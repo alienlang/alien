@@ -10,20 +10,25 @@
 ;;;   - Single-line JSON output reporting QPS, items/sec, p50/p90/p99/p999/max (us), and error counts
 ;;;
 ;;; Compile:
-;;;   build/alien --acr -O1 --lib-dir lib --file examples/ml/loadgen_recsys.aln --bin /tmp/loadgen_recsys
+;;;   build/alien --acr -O2 --lib-dir lib --file examples/ml/loadgen_recsys.aln --bin /tmp/loadgen_recsys
 ;;; Run:
 ;;;   /tmp/loadgen_recsys --port 8080 --mode closed --format binary --concurrency 16 --duration-ms 3000
 ;;;   /tmp/loadgen_recsys --port 8080 --format recommend --query-dim 64 --k 64 --top-n 10 --num-dense 13
 
-(import acr_http :as http)
+(import acr_net :as net)
 (import str :as strx)
 (import cli :as cli)
-(import ml.recsys_serve :as rs)
+(import ml.recsys_serve_codec :as rsc)
 (import ml.serve_pool :as sp)
 
 ;; ---------------------------------------------------------------------------
 ;; Synthetic Payload Generation (JSON and application/x-alien-recsys Binary)
 ;; ---------------------------------------------------------------------------
+
+;; Local synthetic prediction item holding dense f64 values and per-table sparse ID bags.
+(struct LgItem
+  (dense (list f64))
+  (sparse (list (list i64))))
 
 ;; Parses comma-separated positive integers into (list i64), returning nil on parse failure.
 (def- parse-csv-i64-loop ((parts (list str)) (acc (list i64))) -> (? (list i64))
@@ -67,17 +72,17 @@
     (gen-sparse-bags-loop idx (fx+ tidx 1) (cdr tsizes) bag-len
                           (cons (gen-one-bag-loop idx tidx (car tsizes) 0 bag-len nil) acc))))
 
-;; Generates B PredictItem structs starting at base-idx.
-(def- gen-predict-items-loop ((base-idx i64) (i i64) (b i64) (nd i64)
-                              (tsizes (list i64)) (bag-len i64)
-                              (acc (list rs/PredictItem))) -> (list rs/PredictItem)
+;; Generates B LgItem structs starting at base-idx.
+(def- gen-items-loop ((base-idx i64) (i i64) (b i64) (nd i64)
+                      (tsizes (list i64)) (bag-len i64)
+                      (acc (list LgItem))) -> (list LgItem)
   (if (fx>= i b)
     (reverse acc)
     (let* ((sidx (fx+ base-idx i))
            (dn (gen-dense-loop sidx 0 nd nil))
            (sp-bags (gen-sparse-bags-loop sidx 0 tsizes bag-len nil)))
-      (gen-predict-items-loop base-idx (fx+ i 1) b nd tsizes bag-len
-                              (cons (rs/make-predictitem dn sp-bags) acc)))))
+      (gen-items-loop base-idx (fx+ i 1) b nd tsizes bag-len
+                      (cons (make-lgitem dn sp-bags) acc)))))
 
 ;; Formats a list of f64 values as comma-separated JSON numbers.
 (def- fmt-f64-list-loop ((xs (list f64)) (first-p bool) (acc (list str))) -> str
@@ -100,21 +105,67 @@
     (let ((a1 (if first-p acc (cons "," acc))))
       (fmt-bags-json-loop (cdr bags) nil (cons (cat "[" (fmt-i64-list-loop (car bags) t nil) "]") a1)))))
 
-;; Formats a PredictItem list as a JSON items array body.
-(def- fmt-items-json-loop ((items (list rs/PredictItem)) (first-p bool) (acc (list str))) -> str
+;; Formats an LgItem list as a JSON items array body.
+(def- fmt-items-json-loop ((items (list LgItem)) (first-p bool) (acc (list str))) -> str
   (if (null items)
     (bytes-concat (reverse acc))
     (let* ((it (car items))
            (a1 (if first-p acc (cons "," acc)))
-           (obj (cat "{\"dense\":[" (fmt-f64-list-loop (rs/predictitem-dense it) t nil)
-                     "],\"sparse\":[" (fmt-bags-json-loop (rs/predictitem-sparse it) t nil) "]}")))
+           (obj (cat "{\"dense\":[" (fmt-f64-list-loop (lgitem-dense it) t nil)
+                     "],\"sparse\":[" (fmt-bags-json-loop (lgitem-sparse it) t nil) "]}")))
       (fmt-items-json-loop (cdr items) nil (cons obj a1)))))
 
-;; Encodes a PredictRequest into either JSON or application/x-alien-recsys binary payload bytes.
-(def- encode-payload ((req rs/PredictRequest) (nd i64) (ns i64) (is-bin bool)) -> str
+;; Appends all dense rows of items as little-endian IEEE-754 f32 values to sb.
+(def- sb-push-items-dense ((sb !strbuf) (items (list LgItem))) -> !strbuf
+  (if (null items)
+    sb
+    (let (((s1 !strbuf) (rsc/sb-push-f64-rne-list sb (lgitem-dense (car items)))))
+      (sb-push-items-dense s1 (cdr items)))))
+
+;; Appends cumulative u64 CSR offsets for sparse feature f across items to sb.
+(def- sb-push-feature-offs ((sb !strbuf) (items (list LgItem)) (f i64) (off i64)) -> !strbuf
+  (if (null items)
+    sb
+    (let* ((bag (nth f (lgitem-sparse (car items))))
+           (nxt (fx+ off (len bag)))
+           ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+      (sb-push-feature-offs s1 (cdr items) f nxt))))
+
+;; Appends u64 sparse IDs for feature f across items to sb.
+(def- sb-push-feature-vals ((sb !strbuf) (items (list LgItem)) (f i64)) -> !strbuf
+  (if (null items)
+    sb
+    (let* ((bag (nth f (lgitem-sparse (car items))))
+           ((s1 !strbuf) (rsc/sb-push-i64-list sb bag)))
+      (sb-push-feature-vals s1 (cdr items) f))))
+
+;; Appends CSR offset and value blocks for sparse features [f, num-sparse) to sb.
+(def- sb-push-bin-sparse ((sb !strbuf) (items (list LgItem)) (f i64) (num-sparse i64)) -> !strbuf
+  (if (fx>= f num-sparse)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 0)))
+           ((s2 !strbuf) (sb-push-feature-offs s1 items f 0))
+           ((s3 !strbuf) (sb-push-feature-vals s2 items f)))
+      (sb-push-bin-sparse s3 items (fx+ f 1) num-sparse))))
+
+;; Encodes items into the little-endian application/x-alien-recsys binary wire format.
+(def- encode-predict-binary-items ((items (list LgItem)) (nd i64) (ns i64)) -> str
+  (let* ((b (len items))
+         ((s0 !strbuf) (strbuf-new (fx+ 20 (fx+ (fx* (fx* b nd) 4) (fx* (fx* ns (fx+ (fx* b 3) 1)) 8)))))
+         ((s1 !strbuf) (strbuf-push-str! s0 "AREC"))
+         ((s2 !strbuf) (strbuf-push-str! s1 (bytes-u32 1)))
+         ((s3 !strbuf) (strbuf-push-str! s2 (bytes-u32 b)))
+         ((s4 !strbuf) (strbuf-push-str! s3 (bytes-u32 nd)))
+         ((s5 !strbuf) (strbuf-push-str! s4 (bytes-u32 ns)))
+         ((s6 !strbuf) (sb-push-items-dense s5 items))
+         ((s7 !strbuf) (sb-push-bin-sparse s6 items 0 ns)))
+    (strbuf-to-str s7)))
+
+;; Encodes items into either JSON or application/x-alien-recsys binary payload bytes.
+(def- encode-payload ((items (list LgItem)) (nd i64) (ns i64) (is-bin bool)) -> str
   (if is-bin
-    (rs/encode-predict-binary req nd ns)
-    (cat "{\"items\":[" (fmt-items-json-loop (rs/predictrequest-items req) t nil) "]}")))
+    (encode-predict-binary-items items nd ns)
+    (cat "{\"items\":[" (fmt-items-json-loop items t nil) "]}")))
 
 ;; Generates a deterministic ANN query vector of length qd in [-1, 1) for sample index idx.
 (def- gen-query-loop ((idx i64) (j i64) (qd i64) (acc (list f64))) -> (list f64)
@@ -126,31 +177,428 @@
       (gen-query-loop idx (fx+ j 1) qd (cons (f64- (f64/ (f64 h) 1000.0) 1.0) acc)))))
 
 ;; Encodes one /v1/recommend body: query vector, k, top_n, and the first item's context features.
-(def- encode-recommend ((req rs/PredictRequest) (idx i64) (qd i64) (k i64) (top-n i64)) -> str
-  (let ((it (car (rs/predictrequest-items req))))
+(def- encode-recommend ((items (list LgItem)) (idx i64) (qd i64) (k i64) (top-n i64)) -> str
+  (let ((it (car items)))
     (cat "{\"query\":[" (fmt-f64-list-loop (gen-query-loop idx 0 qd nil) t nil) "]"
          ",\"k\":" (str k) ",\"top_n\":" (str top-n)
-         ",\"dense\":[" (fmt-f64-list-loop (rs/predictitem-dense it) t nil) "]"
-         ",\"sparse\":[" (fmt-bags-json-loop (rs/predictitem-sparse it) t nil) "]}")))
+         ",\"dense\":[" (fmt-f64-list-loop (lgitem-dense it) t nil) "]"
+         ",\"sparse\":[" (fmt-bags-json-loop (lgitem-sparse it) t nil) "]}")))
 
-;; Pre-generates a pvec of pool-sz deterministic request payloads to keep loadgen CPU overhead minimal;
-;; rec is (query-dim k top-n) in recommend mode, nil otherwise.
-(def- build-payload-pool-loop ((i i64) (pool-sz i64) (seed i64) (batch-items i64)
-                               (nd i64) (ns i64) (tsizes (list i64)) (bag-len i64)
-                               (is-bin bool) (rec (? (list i64))) (acc (pvec str))) -> (pvec str)
+;; Wraps a payload body in a complete HTTP/1.1 keep-alive POST request frame.
+(def- build-http-frame ((host str) (port i64) (path str) (ct str) (body str)) -> str
+  (cat "POST " path " HTTP/1.1\r\n"
+       "Host: " host ":" (str port) "\r\n"
+       "Content-Type: " ct "\r\n"
+       "Accept: " ct "\r\n"
+       "Content-Length: " (str (len body)) "\r\n"
+       "Connection: keep-alive\r\n\r\n"
+       body))
+
+;; Pre-generates a pvec of pool-sz complete HTTP/1.1 request frames to minimize loadgen CPU overhead.
+(def- build-frame-pool-loop ((i i64) (pool-sz i64) (seed i64) (batch-items i64)
+                             (nd i64) (ns i64) (tsizes (list i64)) (bag-len i64)
+                             (is-bin bool) (rec (? (list i64)))
+                             (host str) (port i64) (path str) (ct str)
+                             (acc (pvec str))) -> (pvec str)
   (if (fx>= i pool-sz)
     acc
     (let* ((base (fx+ (fx* (fxand seed 1073741823) 997) (fx* i (fx+ batch-items 1))))
-           (items (gen-predict-items-loop base 0 batch-items nd tsizes bag-len nil))
-           (req (rs/make-predictrequest items ""))
-           (pay (if (null rec)
-                  (encode-payload req nd ns is-bin)
-                  (encode-recommend req base (nth 0 rec) (nth 1 rec) (nth 2 rec)))))
-      (build-payload-pool-loop (fx+ i 1) pool-sz seed batch-items nd ns tsizes bag-len
-                               is-bin rec (pvec-push acc pay)))))
+           (items (gen-items-loop base 0 batch-items nd tsizes bag-len nil))
+           (body (if (null rec)
+                   (encode-payload items nd ns is-bin)
+                   (encode-recommend items base (nth 0 rec) (nth 1 rec) (nth 2 rec))))
+           (frame (build-http-frame host port path ct body)))
+      (build-frame-pool-loop (fx+ i 1) pool-sz seed batch-items nd ns tsizes bag-len
+                             is-bin rec host port path ct (pvec-push acc frame)))))
 
 ;; ---------------------------------------------------------------------------
-;; Result Aggregation & HTTP Execution Helpers
+;; Lean Plaintext HTTP/1.1 Keep-Alive Client over acr_net (Zero TLS/X.509 Bloat)
+;; ---------------------------------------------------------------------------
+
+;; Returns t iff s is non-empty and contains only visible non-space ASCII bytes [33, 126].
+(def- valid-http-field-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (and (fx>= b 33) (fx<= b 126))
+        (valid-http-field-loop s (fx+ i 1) n)
+        nil))))
+
+;; Validates --host and --path against CR/LF/CTL/SP header injection.
+(def- valid-http-field-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0) (valid-http-field-loop s 0 n))))
+
+;; Writes all bytes of data to TCP socket fd, returning t on full write or nil on error.
+(def- write-all! ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) data (sub data off n)) timeout-ms)))
+      (if (or (null w) (fx<= w 0))
+        nil
+        (write-all! fd data (fx+ off w) n timeout-ms)))))
+
+;; Finds the first occurrence of "\r\n\r\n" in s starting at pos, or -1 if absent.
+(def- find-hdr-end ((s str) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 4) n) -1)
+    ((and (fx= (byte s pos) 13) (fx= (byte s (fx+ pos 1)) 10)
+          (fx= (byte s (fx+ pos 2)) 13) (fx= (byte s (fx+ pos 3)) 10))
+     pos)
+    (t (find-hdr-end s (fx+ pos 1) n))))
+
+;; Finds the first occurrence of "\r\n" in s starting at pos, or -1 if absent.
+(def- find-crlf ((s str) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 2) n) -1)
+    ((and (fx= (byte s pos) 13) (fx= (byte s (fx+ pos 1)) 10)) pos)
+    (t (find-crlf s (fx+ pos 1) n))))
+
+;; Parses an HTTP/1.x status line into (status . http10-p), or (0 . nil) on malformed lines.
+(def- parse-http-status-line ((line str)) -> (pair i64 bool)
+  (let ((n (len line)))
+    (cond
+      ((fx< n 12) (cons 0 nil))
+      ((not (or (equal (sub line 0 9) "HTTP/1.1 ") (equal (sub line 0 9) "HTTP/1.0 ")))
+       (cons 0 nil))
+      (t
+       (let* ((http10 (equal (sub line 0 9) "HTTP/1.0 "))
+              (rest (sub line 9 n))
+              (sp (strx/index-of rest " "))
+              (tok (if (fx< sp 0) rest (sub rest 0 sp)))
+              (v (if (fx= (len tok) 3) (strx/parse-int-strict tok) nil)))
+         (if (and (not (null v)) (fx>= v 100) (fx<= v 599))
+           (cons v http10)
+           (cons 0 nil)))))))
+
+;; Compares ASCII strings a and b case-insensitively at index i..n.
+(def- ascii-eq-ci-loop ((a str) (b str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ca (byte a i))
+           (cb (byte b i))
+           (la (if (and (fx>= ca 65) (fx<= ca 90)) (fx+ ca 32) ca))
+           (lb (if (and (fx>= cb 65) (fx<= cb 90)) (fx+ cb 32) cb)))
+      (if (fx= la lb) (ascii-eq-ci-loop a b (fx+ i 1) n) nil))))
+
+;; Returns t iff ASCII strings a and b match case-insensitively.
+(def- ascii-eq-ci ((a str) (b str)) -> bool
+  (let ((n (len a)))
+    (and (fx= n (len b)) (ascii-eq-ci-loop a b 0 n))))
+
+;; Checks whether any comma-separated trimmed token in parts matches tok case-insensitively.
+(def- token-list-has-ci ((parts (list str)) (tok str)) -> bool
+  (cond
+    ((null parts) nil)
+    ((ascii-eq-ci (strx/trim (car parts)) tok) t)
+    (t (token-list-has-ci (cdr parts) tok))))
+
+;; Returns t iff a comma-separated HTTP header value contains tok (case-insensitive).
+(def- header-has-token-ci ((val str) (tok str)) -> bool
+  (token-list-has-ci (strx/split-char val 44) tok))
+
+;; Returns the last non-empty trimmed token from a comma-split header value, or cur if none.
+(def- last-nonempty-token ((parts (list str)) (cur str)) -> str
+  (if (null parts)
+    cur
+    (let ((t1 (strx/trim (car parts))))
+      (last-nonempty-token (cdr parts) (if (fx> (len t1) 0) t1 cur)))))
+
+;; Scans HTTP response header lines, returning (list ok-p has-cl cl has-te is-chunked close-p ka-p).
+(def- parse-resp-headers-loop ((lines (list str)) (has-cl bool) (cl i64) (has-te bool)
+                               (is-chunked bool) (close-p bool) (ka-p bool)) -> (list any)
+  (if (null lines)
+    (list t has-cl cl has-te is-chunked close-p ka-p)
+    (let* ((ln (strx/trim (car lines)))
+           (colon (strx/index-of ln ":")))
+      (cond
+        ((fx= (len ln) 0)
+         (parse-resp-headers-loop (cdr lines) has-cl cl has-te is-chunked close-p ka-p))
+        ((fx<= colon 0)
+         (list nil nil 0 nil nil t nil))
+        (t
+         (let ((k (strx/trim (sub ln 0 colon)))
+               (v (strx/trim (sub ln (fx+ colon 1) (len ln)))))
+           (cond
+             ((ascii-eq-ci k "content-length")
+              (let ((n (strx/parse-int-strict v)))
+                (if (or (null n) (fx< n 0) (and has-cl (not (fx= n cl))))
+                  (list nil nil 0 nil nil t nil)
+                  (parse-resp-headers-loop (cdr lines) t n has-te is-chunked close-p ka-p))))
+             ((ascii-eq-ci k "transfer-encoding")
+              (let* ((last-tok (last-nonempty-token (strx/split-char v 44) ""))
+                     (next-ch (if (fx> (len last-tok) 0)
+                                (ascii-eq-ci last-tok "chunked")
+                                is-chunked)))
+                (parse-resp-headers-loop (cdr lines) has-cl cl t next-ch close-p ka-p)))
+             ((ascii-eq-ci k "connection")
+              (parse-resp-headers-loop (cdr lines) has-cl cl has-te is-chunked
+                                       (or close-p (header-has-token-ci v "close"))
+                                       (or ka-p (header-has-token-ci v "keep-alive"))))
+             (t
+              (parse-resp-headers-loop (cdr lines) has-cl cl has-te is-chunked close-p ka-p)))))))))
+
+;; Reads from fd until "\r\n\r\n" appears (capped at 64 KiB), returning (list tag hdr-end buf).
+;; Tag is 'ok on complete headers, 'stale on immediate 0-byte EOF, or 'err on timeout/overflow/partial EOF.
+(def- read-headers! ((fd i64) (buf str) (timeout-ms i64)) -> (list any) !io
+  (let ((idx (find-hdr-end buf 0 (len buf))))
+    (cond
+      ((fx>= idx 0) (list 'ok idx buf))
+      ((fx> (len buf) 65536) (list 'err 0 ""))
+      (t
+       (let ((chunk (net/acr-tcp-read-opt fd 16384 timeout-ms)))
+         (cond
+           ((null chunk) (list 'err 0 ""))
+           ((fx= (len chunk) 0)
+            (if (fx= (len buf) 0) (list 'stale 0 "") (list 'err 0 "")))
+           ((fx> (fx+ (len buf) (len chunk)) 65536) (list 'err 0 ""))
+           (t (read-headers! fd (cat buf chunk) timeout-ms))))))))
+
+;; Reads into reversed chunk list until at least need bytes are buffered, returning full bytes or nil.
+(def- read-exact-loop! ((fd i64) (chunks (list str)) (got i64)
+                        (need i64) (timeout-ms i64)) -> (? str) !io
+  (if (fx>= got need)
+    (bytes-concat (reverse chunks))
+    (let* ((rem (fx- need got))
+           (ask (if (fx> rem 65536) 65536 rem))
+           (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (read-exact-loop! fd (cons chunk chunks) (fx+ got (len chunk)) need timeout-ms)))))
+
+;; Reads an exact Content-Length body capped at 64 MiB, returning (body . has-extra) or nil.
+(def- read-exact-body! ((fd i64) (init str) (need i64) (timeout-ms i64)) -> (? (pair str bool)) !io
+  (cond
+    ((or (fx< need 0) (fx> need 67108864)) nil)
+    ((fx= need 0) (cons "" (fx> (len init) 0)))
+    ((fx>= (len init) need) (cons (sub init 0 need) (fx> (len init) need)))
+    (t
+     (let ((full (read-exact-loop! fd (if (fx> (len init) 0) (list init) nil)
+                                   (len init) need timeout-ms)))
+       (if (null full) nil (cons (sub full 0 need) (fx> (len full) need)))))))
+
+;; Reads a close-delimited body until clean EOF, capped at 64 MiB with linear accumulation.
+(def- read-eof-loop! ((fd i64) (chunks (list str)) (got i64) (timeout-ms i64)) -> (? str) !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 timeout-ms)))
+    (cond
+      ((null chunk) nil)
+      ((fx= (len chunk) 0) (bytes-concat (reverse chunks)))
+      ((fx> (fx+ got (len chunk)) 67108864) nil)
+      (t (read-eof-loop! fd (cons chunk chunks) (fx+ got (len chunk)) timeout-ms)))))
+
+;; Reads a close-delimited response body starting from init until clean EOF (capped at 64 MiB).
+(def- read-until-eof! ((fd i64) (init str) (timeout-ms i64)) -> (? str) !io
+  (if (fx> (len init) 67108864)
+    nil
+    (read-eof-loop! fd (if (fx> (len init) 0) (list init) nil) (len init) timeout-ms)))
+
+;; Reads one CRLF-terminated line (excluding CRLF) bounded by max-len, returning (line . rest) or nil.
+(def- read-crlf-line! ((fd i64) (buf str) (max-len i64) (timeout-ms i64)) -> (? (pair str str)) !io
+  (let ((idx (find-crlf buf 0 (len buf))))
+    (cond
+      ((fx>= idx 0)
+       (if (fx> idx max-len)
+         nil
+         (cons (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf)))))
+      ((fx> (len buf) (fx+ max-len 2)) nil)
+      (t
+       (let ((chunk (net/acr-tcp-read-opt fd 4096 timeout-ms)))
+         (if (or (null chunk) (fx= (len chunk) 0))
+           nil
+           (read-crlf-line! fd (cat buf chunk) max-len timeout-ms)))))))
+
+;; Parses hexadecimal digits in s[i..n) into a non-negative i64, returning -1 on invalid syntax.
+(def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((b (byte s i))
+           (d (cond
+                ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Parses an HTTP/1.1 chunk-size line (stripping optional ;extensions), returning -1 on error.
+(def- parse-chunk-size ((line str)) -> i64
+  (let* ((semi (strx/index-of line ";"))
+         (tok (strx/trim (if (fx< semi 0) line (sub line 0 semi))))
+         (n (len tok)))
+    (if (or (fx= n 0) (fx> n 15))
+      -1
+      (parse-hex-loop tok 0 n 0))))
+
+;; Consumes HTTP/1.1 chunked trailer lines until the terminating empty CRLF line, returning leftover bytes or nil.
+(def- consume-trailers! ((fd i64) (buf str) (seen i64) (timeout-ms i64)) -> (? str) !io
+  (let ((lr (read-crlf-line! fd buf 4096 timeout-ms)))
+    (cond
+      ((null lr) nil)
+      ((fx= (len (car lr)) 0) (cdr lr))
+      ((fx> (fx+ seen (fx+ (len (car lr)) 2)) 65536) nil)
+      (t (consume-trailers! fd (cdr lr) (fx+ seen (fx+ (len (car lr)) 2)) timeout-ms)))))
+
+;; Reads exactly sz chunk payload bytes plus trailing CRLF, returning (payload . rest) or nil.
+(def- read-chunk-data! ((fd i64) (buf str) (sz i64) (timeout-ms i64)) -> (? (pair str str)) !io
+  (let* ((need (fx+ sz 2))
+         (full (if (fx>= (len buf) need)
+                 buf
+                 (read-exact-loop! fd (if (fx> (len buf) 0) (list buf) nil)
+                                   (len buf) need timeout-ms))))
+    (if (or (null full)
+            (not (fx= (byte full sz) 13))
+            (not (fx= (byte full (fx+ sz 1)) 10)))
+      nil
+      (cons (sub full 0 sz) (sub full need (len full))))))
+
+;; Decodes an HTTP/1.1 Transfer-Encoding: chunked body capped at 64 MiB, returning (body . has-extra) or nil.
+(def- read-chunked-loop! ((fd i64) (buf str) (chunks (list str))
+                          (tot i64) (timeout-ms i64)) -> (? (pair str bool)) !io
+  (let ((lr (read-crlf-line! fd buf 4096 timeout-ms)))
+    (if (null lr)
+      nil
+      (let ((sz (parse-chunk-size (car lr))))
+        (cond
+          ((fx< sz 0) nil)
+          ((fx= sz 0)
+           (let ((rem (consume-trailers! fd (cdr lr) 0 timeout-ms)))
+             (if (null rem)
+               nil
+               (cons (bytes-concat (reverse chunks)) (fx> (len rem) 0)))))
+          ((fx> (fx+ tot sz) 67108864) nil)
+          (t
+           (let ((dr (read-chunk-data! fd (cdr lr) sz timeout-ms)))
+             (if (null dr)
+               nil
+               (read-chunked-loop! fd (cdr dr) (cons (car dr) chunks)
+                                   (fx+ tot sz) timeout-ms)))))))))
+
+;; Reads the HTTP/1.1 response body per RFC 9112 framing, closing fd on error, 1xx, extra trailing bytes, or EOF.
+(def- read-resp-body! ((fd i64) (status i64) (body0 str) (has-cl bool) (cl i64)
+                       (has-te bool) (is-chunked bool) (must-close bool) (timeout-ms i64)) -> (list any) !io
+  (cond
+    ((or (fx= status 204) (fx= status 304) (fx< status 200))
+     (let* ((close-now (or must-close (fx< status 200) (fx> (len body0) 0)))
+            (nfd (if close-now (progn (net/acr-tcp-close fd) -1) fd)))
+       (list 'ok status "" nfd)))
+    (is-chunked
+     (let ((br (read-chunked-loop! fd body0 nil 0 timeout-ms)))
+       (if (null br)
+         (progn (net/acr-tcp-close fd) (list 'err 0 "" -1))
+         (let ((nfd (if (or must-close has-cl (cdr br)) (progn (net/acr-tcp-close fd) -1) fd)))
+           (list 'ok status (car br) nfd)))))
+    ((and has-cl (not has-te))
+     (let ((br (read-exact-body! fd body0 cl timeout-ms)))
+       (if (null br)
+         (progn (net/acr-tcp-close fd) (list 'err 0 "" -1))
+         (let ((nfd (if (or must-close (cdr br)) (progn (net/acr-tcp-close fd) -1) fd)))
+           (list 'ok status (car br) nfd)))))
+    (t
+     (let ((b (read-until-eof! fd body0 timeout-ms)))
+       (net/acr-tcp-close fd)
+       (if (null b) (list 'err 0 "" -1) (list 'ok status b -1))))))
+
+;; Sends one HTTP/1.1 frame on fd and reads the response, returning (list tag status body next-fd).
+;; Always closes fd and returns next-fd=-1 on any write/parse/protocol/timeout error.
+(def- http-exchange-fd! ((fd i64) (frame str) (timeout-ms i64)) -> (list any) !io
+  (if (not (write-all! fd frame 0 (len frame) timeout-ms))
+    (progn (net/acr-tcp-close fd) (list 'err 0 "" -1))
+    (let* ((hr (read-headers! fd "" timeout-ms))
+           (htag (nth 0 hr)))
+      (if (not (eq htag 'ok))
+        (progn (net/acr-tcp-close fd) (list htag 0 "" -1))
+        (let* ((hend (nth 1 hr))
+               (buf (nth 2 hr))
+               (hdr-str (sub buf 0 hend))
+               (body0 (sub buf (fx+ hend 4) (len buf)))
+               (lines (strx/split-char hdr-str 10))
+               (sl (if (null lines) (cons 0 nil) (parse-http-status-line (strx/trim (car lines)))))
+               (status (car sl))
+               (http10 (cdr sl))
+               (meta (if (fx= status 0)
+                       (list nil nil 0 nil nil t nil)
+                       (parse-resp-headers-loop (cdr lines) nil 0 nil nil nil nil))))
+          (if (or (fx= status 0) (not (nth 0 meta)))
+            (progn (net/acr-tcp-close fd) (list 'err 0 "" -1))
+            (let* ((has-cl (nth 1 meta))
+                   (cl (nth 2 meta))
+                   (has-te (nth 3 meta))
+                   (is-chunked (nth 4 meta))
+                   (close-p (nth 5 meta))
+                   (ka-p (nth 6 meta))
+                   (must-close (or close-p (and http10 (not ka-p)))))
+              (read-resp-body! fd status body0 has-cl cl has-te is-chunked must-close timeout-ms))))))))
+
+;; Validates a response status/body pair for JSON or binary predict mode.
+(def- response-valid-p ((status i64) (rbody str) (is-bin bool)) -> bool
+  (cond
+    ((or (fx< status 200) (fx>= status 300)) nil)
+    (is-bin (eq (car (rsc/decode-predict-response-binary-impl rbody)) 'ok))
+    (t (fx> (len rbody) 0))))
+
+;; Issues one HTTP/1.1 request reusing fd (or connecting fresh).
+;; Retries once ONLY when a reused keep-alive socket returns immediate 0-byte EOF ('stale).
+;; Resets and timeouts on a reused socket are not retried because acr_net returns nil for both.
+(def- http-post-keepalive! ((fd i64) (host str) (port i64) (frame str)
+                            (is-bin bool) (timeout-ms i64)) -> (list any) !io
+  (let* ((reused (fx>= fd 0))
+         (use-fd (if reused
+                   fd
+                   (let ((c (net/acr-tcp-connect-opt host port timeout-ms)))
+                     (if (null c) -1 c)))))
+    (if (fx< use-fd 0)
+      (list 0 nil -1)
+      (let* ((ex (http-exchange-fd! use-fd frame timeout-ms))
+             (tag (nth 0 ex))
+             (st (nth 1 ex))
+             (rb (nth 2 ex))
+             (nfd (nth 3 ex)))
+        (if (and reused (eq tag 'stale))
+          (progn
+            (if (fx>= nfd 0) (net/acr-tcp-close nfd) nil)
+            (let ((c2 (net/acr-tcp-connect-opt host port timeout-ms)))
+              (if (null c2)
+                (list 0 nil -1)
+                (let* ((ex2 (http-exchange-fd! c2 frame timeout-ms))
+                       (tag2 (nth 0 ex2))
+                       (st2 (nth 1 ex2))
+                       (rb2 (nth 2 ex2))
+                       (nfd2 (nth 3 ex2)))
+                  (list st2 (and (eq tag2 'ok) (response-valid-p st2 rb2 is-bin)) nfd2)))))
+          (list st (and (eq tag 'ok) (response-valid-p st rb is-bin)) nfd))))))
+
+;; Waits selectively for the 'stopped acknowledgement from the fd-pool actor, ignoring stale messages.
+(def- await-pool-stopped () -> bool (!io !actors)
+  (if (eq (recv) 'stopped) t (await-pool-stopped)))
+
+;; Closes all idle TCP sockets in fds.
+(def- close-fd-list! ((fds (list i64))) -> bool !io
+  (if (null fds)
+    t
+    (progn (net/acr-tcp-close (car fds)) (close-fd-list! (cdr fds)))))
+
+;; Idle keep-alive TCP socket pool actor for open-loop request actors.
+(def- fd-pool-loop ((idle (list i64)) (n-idle i64) (max-idle i64)) -> sym (!io !actors)
+  (let ((msg (recv)))
+    (cond
+      ((and (pairp msg) (eq (car msg) 'get))
+       (let ((reply-to (cdr msg)))
+         (if (null idle)
+           (progn (send reply-to -1) (fd-pool-loop idle 0 max-idle))
+           (progn (send reply-to (car idle)) (fd-pool-loop (cdr idle) (fx- n-idle 1) max-idle)))))
+      ((and (pairp msg) (eq (car msg) 'put))
+       (let ((fd (cdr msg)))
+         (if (and (fx>= fd 0) (fx< n-idle max-idle))
+           (fd-pool-loop (cons fd idle) (fx+ n-idle 1) max-idle)
+           (progn (if (fx>= fd 0) (net/acr-tcp-close fd) nil)
+                  (fd-pool-loop idle n-idle max-idle)))))
+      ((and (pairp msg) (eq (car msg) 'stop))
+       (close-fd-list! idle)
+       (send (cdr msg) 'stopped)
+       'done)
+      (t (fd-pool-loop idle n-idle max-idle)))))
+
+;; ---------------------------------------------------------------------------
+;; Result Aggregation & Load Generation Loops
 ;; ---------------------------------------------------------------------------
 
 ;; Per-worker or merged load generator counters and microsecond latency list.
@@ -212,54 +660,27 @@
     (fx+ (loadstats-err-net a) (loadstats-err-net b))
     (prepend-i64-loop (loadstats-lats b) (loadstats-lats a))))
 
-;; Structural record view of an acr_http client response.
-(type HttpClientResp (record (:status i64) (:body str) &open))
-
-;; Issues one pooled POST request and validates its structural response record (or nil on failure).
-(def- pool-post-req! ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
-                      (hdrs (map str str)) (body str) (timeout-ms i64)) -> (? HttpClientResp) (!io !actors)
-  (http/acr-http-pool-request pool host port "POST" path hdrs body timeout-ms))
-
-;; Sends one POST request over the persistent HTTP/1.1 connection pool and validates binary replies.
-(def- fire-one-req! ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
-                     (hdrs (map str str)) (body str) (is-bin bool)
-                     (timeout-ms i64)) -> (pair i64 bool) (!io !actors)
-  (let ((resp (pool-post-req! pool host port path hdrs body timeout-ms)))
-    (if (null resp)
-      (cons 0 nil)
-      (let* ((status (get resp ':status))
-             (rbody (get resp ':body))
-             (ok-pay (cond
-                       ((or (fx< status 200) (fx>= status 300)) nil)
-                       (is-bin (eq (car (rs/decode-predict-response-binary rbody)) 'ok))
-                       (t (fx> (len rbody) 0)))))
-        (cons status ok-pay)))))
-
-;; ---------------------------------------------------------------------------
-;; Closed-Loop Load Generator (C concurrent keep-alive connections)
-;; ---------------------------------------------------------------------------
-
-;; Runs a single closed-loop worker actor until end-ns or quota reaches 0 (quota < 0 = time-bounded).
-(def- closed-worker-loop ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
-                          (hdrs (map str str)) (payloads (pvec str)) (pool-sz i64)
+;; Runs a single closed-loop worker actor holding one persistent keep-alive TCP socket.
+(def- closed-worker-loop ((fd i64) (host str) (port i64)
+                          (frames (pvec str)) (pool-sz i64)
                           (is-bin bool) (timeout-ms i64) (end-ns i64)
                           (quota i64) (idx i64) (st LoadStats)) -> LoadStats (!io !actors)
   (if (or (fx= quota 0) (and (fx< quota 0) (>= (sys-time-ns) end-ns)))
-    st
-    (let* ((body (pvec-ref payloads (fxmod idx pool-sz)))
+    (progn (if (fx>= fd 0) (net/acr-tcp-close fd) nil) st)
+    (let* ((frame (pvec-ref frames (fxmod idx pool-sz)))
            (t0 (sys-time-ns))
-           (res (fire-one-req! pool host port path hdrs body is-bin timeout-ms))
+           (res (http-post-keepalive! fd host port frame is-bin timeout-ms))
            (lat-us (/ (- (sys-time-ns) t0) 1000))
-           (st1 (record-outcome st (car res) lat-us (cdr res)))
+           (st1 (record-outcome st (nth 0 res) lat-us (nth 1 res)))
            (q1 (if (fx> quota 0) (fx- quota 1) quota)))
-      (closed-worker-loop pool host port path hdrs payloads pool-sz is-bin timeout-ms
+      (closed-worker-loop (nth 2 res) host port frames pool-sz is-bin timeout-ms
                           end-ns q1 (fx+ idx 1) st1))))
 
 ;; Spawns C closed-loop worker actors dividing total-reqs (when > 0) evenly across workers.
-(def- spawn-closed-workers! ((i i64) (c i64) (parent pid) (pool (pid http/HttpPoolCmd))
-                             (host str) (port i64) (path str) (hdrs (map str str))
-                             (payloads (pvec str)) (pool-sz i64) (is-bin bool)
-                             (timeout-ms i64) (end-ns i64) (total-reqs i64)) -> bool (!io !actors)
+(def- spawn-closed-workers! ((i i64) (c i64) (parent pid)
+                             (host str) (port i64) (frames (pvec str)) (pool-sz i64)
+                             (is-bin bool) (timeout-ms i64) (end-ns i64)
+                             (total-reqs i64)) -> bool (!io !actors)
   (if (fx>= i c)
     t
     (let* ((quota (if (fx<= total-reqs 0)
@@ -269,12 +690,12 @@
                       (if (fx< i rem) (fx+ base 1) base))))
            (start-idx (fx* i 7)))
       (spawn (lambda ()
-               (let ((st (closed-worker-loop pool host port path hdrs payloads pool-sz
+               (let ((st (closed-worker-loop -1 host port frames pool-sz
                                              is-bin timeout-ms end-ns quota start-idx (empty-stats))))
                  (send parent (cons 'worker-stats st))
                  'done))
              nil)
-      (spawn-closed-workers! (fx+ i 1) c parent pool host port path hdrs payloads pool-sz
+      (spawn-closed-workers! (fx+ i 1) c parent host port frames pool-sz
                              is-bin timeout-ms end-ns total-reqs))))
 
 ;; Collects C worker LoadStats messages and merges them.
@@ -285,10 +706,6 @@
       (if (and (pairp m) (eq (car m) 'worker-stats))
         (collect-closed-stats (fx- rem 1) (merge-stats acc (cdr m)))
         (collect-closed-stats rem acc)))))
-
-;; ---------------------------------------------------------------------------
-;; Open-Loop Load Generator (Poisson arrivals, coordinated-omission-safe)
-;; ---------------------------------------------------------------------------
 
 ;; Drains all currently queued completion messages from collector without blocking, returning (inflight . stats).
 (def- drain-open-completions ((inflight i64) (st LoadStats)) -> (pair i64 LoadStats) (!io !actors)
@@ -326,13 +743,12 @@
                   (sleep-until-drain target-ns (fx- inflight 1)
                                      (record-outcome st (nth 1 m) (nth 2 m) (nth 3 m)))
                   (sleep-until-drain target-ns inflight st)))))
-          ;; Sub-millisecond remainder: drain mailbox once and check clock.
           (let ((dr (drain-open-completions inflight st)))
             (sleep-until-drain target-ns (car dr) (cdr dr))))))))
 
 ;; Runs the Poisson open-loop pacer measuring coordinated-omission-safe latency (completion_ns - sched_ns).
-(def- open-loop-run! ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
-                      (hdrs (map str str)) (payloads (pvec str)) (pool-sz i64)
+(def- open-loop-run! ((pool pid) (host str) (port i64)
+                      (frames (pvec str)) (pool-sz i64)
                       (is-bin bool) (timeout-ms i64) (target-qps f64)
                       (end-ns i64) (total-reqs i64) (sent i64) (seed i64)
                       (next-sched-ns i64) (inflight i64) (max-inflight i64)
@@ -350,20 +766,22 @@
              (seed1 (cdr pr))
              (sched-next (+ next-sched-ns delay-ns)))
         (if (fx>= infl1 max-inflight)
-          ;; Hard cap prevents unbounded actor growth if the server is completely dead.
-          (open-loop-run! pool host port path hdrs payloads pool-sz is-bin timeout-ms
+          (open-loop-run! pool host port frames pool-sz is-bin timeout-ms
                           target-qps end-ns total-reqs (fx+ sent 1) seed1 sched-next
                           infl1 max-inflight (record-outcome st1 0 0 nil))
           (let ((parent (self))
                 (sched-this next-sched-ns)
-                (body (pvec-ref payloads (fxmod sent pool-sz))))
+                (frame (pvec-ref frames (fxmod sent pool-sz))))
             (spawn (lambda ()
-                     (let* ((res (fire-one-req! pool host port path hdrs body is-bin timeout-ms))
+                     (send pool (cons 'get (self)))
+                     (let* ((fd (recv))
+                            (res (http-post-keepalive! fd host port frame is-bin timeout-ms))
                             (lat-us (/ (- (sys-time-ns) sched-this) 1000)))
-                       (send parent (list 'open-done (car res) lat-us (cdr res)))
+                       (send pool (cons 'put (nth 2 res)))
+                       (send parent (list 'open-done (nth 0 res) lat-us (nth 1 res)))
                        'done))
                    nil)
-            (open-loop-run! pool host port path hdrs payloads pool-sz is-bin timeout-ms
+            (open-loop-run! pool host port frames pool-sz is-bin timeout-ms
                             target-qps end-ns total-reqs (fx+ sent 1) seed1 sched-next
                             (fx+ infl1 1) max-inflight st1)))))))
 
@@ -442,6 +860,54 @@
     (list "k" 'pos-int nil 32 "Candidates retrieved per /v1/recommend request")
     (list "top-n" 'pos-int nil 10 "Ranked candidates returned per /v1/recommend request")))
 
+;; Executes warmup and measurement phases and prints the JSON summary.
+(def- run-loadgen! ((opts (map str any)) (host str) (port i64) (path str)
+                    (tsizes (list i64))) -> i64 (!io !actors)
+  (let* ((mode (get opts "mode"))
+         (fmt (get opts "format"))
+         (conc (get opts "concurrency"))
+         (target-qps (get opts "qps"))
+         (dur-ms (get opts "duration-ms"))
+         (total-reqs (get opts "requests"))
+         (warmup-ms (get opts "warmup-ms"))
+         (batch-items (get opts "batch-items"))
+         (nd (get opts "num-dense"))
+         (ns (get opts "num-sparse"))
+         (bag-len (get opts "bag-len"))
+         (seed (get opts "seed"))
+         (timeout-ms (get opts "timeout-ms"))
+         (pool-sz (get opts "payload-pool"))
+         (is-bin (equal fmt "binary"))
+         (eff-batch (if (equal fmt "recommend") 1 batch-items))
+         (ct (if is-bin "application/x-alien-recsys" "application/json"))
+         (rec (if (equal fmt "recommend") (list (get opts "query-dim") (get opts "k") (get opts "top-n")) nil))
+         (frames (build-frame-pool-loop 0 pool-sz seed eff-batch nd ns tsizes
+                                        bag-len is-bin rec host port path ct (pvec-empty))))
+    (if (fx> warmup-ms 0)
+      (let* ((w-end (+ (sys-time-ns) (* warmup-ms 1000000)))
+             (w-c (if (fx< conc 4) conc 4)))
+        (spawn-closed-workers! 0 w-c (self) host port frames pool-sz is-bin timeout-ms w-end -1)
+        (collect-closed-stats w-c (empty-stats)))
+      nil)
+    (let* ((t0 (sys-time-ns))
+           (end-ns (+ t0 (* dur-ms 1000000)))
+           (final-st (if (equal mode "closed")
+                       (progn
+                         (spawn-closed-workers! 0 conc (self) host port frames pool-sz
+                                                is-bin timeout-ms end-ns total-reqs)
+                         (collect-closed-stats conc (empty-stats)))
+                       (let* ((max-idle (let ((m (fx* conc 2))) (if (fx< m 64) 64 m)))
+                              (pool (spawn (lambda () (fd-pool-loop nil 0 max-idle)) nil))
+                              (st (open-loop-run! pool host port frames pool-sz
+                                                  is-bin timeout-ms (f64 target-qps) end-ns
+                                                  total-reqs 0 seed t0 0 2048 (empty-stats))))
+                         (send pool (cons 'stop (self)))
+                         (await-pool-stopped)
+                         st)))
+           (elapsed-ns (- (sys-time-ns) t0)))
+      (print (format-result-json mode fmt conc target-qps eff-batch elapsed-ns final-st))
+      0)))
+
 ;; Runs the RecSys load generator and prints a single JSON metrics summary to stdout.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((specs (cli-specs))
@@ -458,83 +924,32 @@
             0)
           (let* ((host (get opts "host"))
                  (port (get opts "port"))
-                 (fmt0 (get opts "format"))
-                 (path0 (get opts "path"))
-                 (path (cond ((fx> (len path0) 0) path0) ((equal fmt0 "recommend") "/v1/recommend") (t "/v1/predict")))
-                 (mode (get opts "mode"))
                  (fmt (get opts "format"))
-                 (conc (get opts "concurrency"))
-                 (target-qps (get opts "qps"))
-                 (dur-ms (get opts "duration-ms"))
-                 (total-reqs (get opts "requests"))
-                 (warmup-ms (get opts "warmup-ms"))
-                 (batch-items (get opts "batch-items"))
-                 (nd (get opts "num-dense"))
+                 (path0 (get opts "path"))
+                 (path (cond ((fx> (len path0) 0) path0) ((equal fmt "recommend") "/v1/recommend") (t "/v1/predict")))
+                 (mode (get opts "mode"))
                  (ns (get opts "num-sparse"))
                  (vocab-sz (get opts "vocab-size"))
                  (ts-str (get opts "table-sizes"))
-                 (bag-len (get opts "bag-len"))
-                 (seed (get opts "seed"))
-                 (timeout-ms (get opts "timeout-ms"))
-                 (pool-sz (get opts "payload-pool"))
+                 (warmup-ms (get opts "warmup-ms"))
+                 (total-reqs (get opts "requests"))
                  (tsizes (if (fx> (len ts-str) 0)
                            (parse-csv-i64-loop (strx/split-char ts-str 44) nil)
                            (repeat-i64-loop ns vocab-sz nil))))
             (cond
-              ((fx= (len host) 0)
-               (print-err "loadgen_recsys: --host must be non-empty")
-               1)
-              ((fx> port 65535)
-               (print-err "loadgen_recsys: --port must be in [1, 65535]")
-               1)
+              ((not (valid-http-field-p host))
+               (print-err "loadgen_recsys: --host must be non-empty printable ASCII without spaces/CR/LF") 1)
+              ((not (valid-http-field-p path))
+               (print-err "loadgen_recsys: --path must be non-empty printable ASCII without spaces/CR/LF") 1)
+              ((fx> port 65535) (print-err "loadgen_recsys: --port must be in [1, 65535]") 1)
               ((not (or (equal mode "closed") (equal mode "open")))
-               (print-err "loadgen_recsys: --mode must be closed or open")
-               1)
+               (print-err "loadgen_recsys: --mode must be closed or open") 1)
               ((not (or (equal fmt "json") (equal fmt "binary") (equal fmt "recommend")))
-               (print-err "loadgen_recsys: --format must be json, binary, or recommend")
-               1)
+               (print-err "loadgen_recsys: --format must be json, binary, or recommend") 1)
               ((and (equal fmt "recommend") (fx> (get opts "top-n") (get opts "k")))
-               (print-err "loadgen_recsys: --top-n must be <= --k")
-               1)
+               (print-err "loadgen_recsys: --top-n must be <= --k") 1)
               ((or (null tsizes) (not (fx= (len tsizes) ns)))
-               (print-err "loadgen_recsys: --table-sizes must have exactly --num-sparse positive ints")
-               1)
-              ((fx< warmup-ms 0)
-               (print-err "loadgen_recsys: --warmup-ms must be >= 0")
-               1)
-              ((fx< total-reqs 0)
-               (print-err "loadgen_recsys: --requests must be >= 0")
-               1)
-              (t
-               (let* ((is-bin (equal fmt "binary"))
-                      (eff-batch (if (equal fmt "recommend") 1 batch-items))
-                      (ct (if is-bin "application/x-alien-recsys" "application/json"))
-                      (hdrs (map "content-type" ct "accept" ct))
-                      (rec (if (equal fmt "recommend") (list (get opts "query-dim") (get opts "k") (get opts "top-n")) nil))
-                      (payloads (build-payload-pool-loop 0 pool-sz seed eff-batch nd ns tsizes
-                                                         bag-len is-bin rec (pvec-empty)))
-                      (max-idle (let ((m (fx* conc 2))) (if (fx< m 64) 64 m)))
-                      (pool (http/acr-http-pool-start max-idle 30000)))
-                 ;; Warmup phase (closed-loop brief warmup).
-                 (if (fx> warmup-ms 0)
-                   (let* ((w-end (+ (sys-time-ns) (* warmup-ms 1000000)))
-                          (w-c (if (fx< conc 4) conc 4)))
-                     (spawn-closed-workers! 0 w-c (self) pool host port path hdrs payloads pool-sz
-                                            is-bin timeout-ms w-end -1)
-                     (collect-closed-stats w-c (empty-stats)))
-                   nil)
-                 (let* ((t0 (sys-time-ns))
-                        (end-ns (+ t0 (* dur-ms 1000000)))
-                        (final-st (if (equal mode "closed")
-                                    (progn
-                                      (spawn-closed-workers! 0 conc (self) pool host port path hdrs
-                                                             payloads pool-sz is-bin timeout-ms
-                                                             end-ns total-reqs)
-                                      (collect-closed-stats conc (empty-stats)))
-                                    (open-loop-run! pool host port path hdrs payloads pool-sz
-                                                    is-bin timeout-ms (f64 target-qps) end-ns
-                                                    total-reqs 0 seed t0 0 2048 (empty-stats))))
-                        (elapsed-ns (- (sys-time-ns) t0)))
-                   (http/acr-http-pool-stop pool)
-                   (print (format-result-json mode fmt conc target-qps eff-batch elapsed-ns final-st))
-                   0))))))))))
+               (print-err "loadgen_recsys: --table-sizes must have exactly --num-sparse positive ints") 1)
+              ((fx< warmup-ms 0) (print-err "loadgen_recsys: --warmup-ms must be >= 0") 1)
+              ((fx< total-reqs 0) (print-err "loadgen_recsys: --requests must be >= 0") 1)
+              (t (run-loadgen! opts host port path tsizes)))))))))
