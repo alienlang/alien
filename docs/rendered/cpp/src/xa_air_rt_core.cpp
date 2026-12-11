@@ -2443,11 +2443,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
                     al_sym("call"),
                     "rt_str_append2",
                     al_sym("m2"),
-                    sexp(
-                      al_sym("call"),
-                      "rt_b_number_to_string",
-                      sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("ar"), int64_t{3}))
-                    )
+                    sexp(al_sym("call"), "rt_w1n_fmt_u64", al_sym("ar"), int64_t{0})
                   )
                 ),
                 sexp(
@@ -2487,11 +2483,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
                     al_sym("call"),
                     "rt_str_append2",
                     al_sym("m6"),
-                    sexp(
-                      al_sym("call"),
-                      "rt_b_number_to_string",
-                      sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("got"), int64_t{3}))
-                    )
+                    sexp(al_sym("call"), "rt_w1n_fmt_u64", al_sym("got"), int64_t{0})
                   )
                 ),
                 sexp(
