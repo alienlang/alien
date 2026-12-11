@@ -991,7 +991,7 @@ end ++ " does not support --caps (other than all), --check-contracts or -g"));
                                                     false -> case al_truthy(maps:get("fast", Opts, nil)) of
                                                         true -> al_cons("compile", "--acr cannot be combined with --fast");
                                                         false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
-                                                            al_truthy(xac_a64_target_p(Opts))) of
+                                                            (not (xac_xao_link_target(Opts) =:= "x86_64-linux"))) of
                                                             true -> al_cons("compile", "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only");
                                                             false -> case ((al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) andalso
                                                                 al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
@@ -1202,7 +1202,10 @@ xac_first_wasm_flag(Opts) ->
                                     true -> "--wasm-min-pages";
                                     false -> case (not al_null(maps:get("wasm-max-pages", Opts, nil))) of
                                         true -> "--wasm-max-pages";
-                                        false -> nil
+                                        false -> case (not al_null(maps:get("wasm-stack-size", Opts, nil))) of
+                                            true -> "--wasm-stack-size";
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -1401,7 +1404,11 @@ xac_mt_conflict_err(Opts) ->
                                     (not al_truthy(xac_has_action_after_assemble(Opts))) andalso
                                     (not (MtFlag =:= nil orelse MtFlag =:= []))) of
                                     true -> al_cons("cli", (MtFlag ++ " cannot be combined with --assemble"));
-                                    false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso (not al_null(maps:get("bin", Opts, nil)))) of
+                                    false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso
+                                        (not al_null(maps:get("bin", Opts, nil))) andalso
+                                        (not (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+                                                al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                            al_truthy(xac_xao_target_p(Opts))))) of
                                         true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
                                         false -> case (al_truthy(Wasm) andalso (not al_null(xac_link_mode(Opts)))) of
                                             true -> al_cons("compile", ("--" ++ xac_link_mode(Opts) ++ " is not supported on " ++ Tgt ++ " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)"));
@@ -1469,15 +1476,24 @@ end ++ " is only supported on AArch64 targets; got " ++ Tgt));
                                                                                                                             true -> al_cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
                                                                                                                             false -> case (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
                                                                                                                                     al_truthy(maps:get("auto-xao", Opts, nil))) andalso
-                                                                                                                                (al_truthy(xac_obj_mode_p(Opts)) orelse (not al_truthy(xac_elf_exe_target_p(Opts))))) of
-                                                                                                                                true -> al_cons("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)");
-                                                                                                                                false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso
-                                                                                                                                    (NcFlag =:= nil orelse NcFlag =:= []) andalso
-                                                                                                                                    (not al_truthy(xac_obj_mode_p(Opts))) andalso
-                                                                                                                                    ((not al_null(maps:get("file", Opts, nil))) orelse
-                                                                                                                                        (not al_null(maps:get("manifest", Opts, nil))))) of
-                                                                                                                                    true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
-                                                                                                                                    false -> nil
+                                                                                                                                (al_truthy(xac_obj_mode_p(Opts)) orelse (not al_truthy(xac_xao_target_p(Opts))))) of
+                                                                                                                                true -> al_cons("compile", "--xao-cache/--auto-xao supports Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets (without --out-obj/--link-*/--lib)");
+                                                                                                                                false -> case (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+                                                                                                                                        al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                                                                                                                    (not al_truthy(xac_elf_exe_target_p(Opts))) andalso
+                                                                                                                                    (not al_null(maps:get("gc-size", Opts, nil)))) of
+                                                                                                                                    true -> al_cons("compile", "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets");
+                                                                                                                                    false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso
+                                                                                                                                        (NcFlag =:= nil orelse NcFlag =:= []) andalso
+                                                                                                                                        (not al_truthy(xac_obj_mode_p(Opts))) andalso
+                                                                                                                                        (not (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+                                                                                                                                                al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                                                                                                                            al_truthy(xac_xao_target_p(Opts)))) andalso
+                                                                                                                                        ((not al_null(maps:get("file", Opts, nil))) orelse
+                                                                                                                                            (not al_null(maps:get("manifest", Opts, nil))))) of
+                                                                                                                                        true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
+                                                                                                                                        false -> nil
+                                                                                                                                    end
                                                                                                                                 end
                                                                                                                             end
                                                                                                                         end

@@ -139,7 +139,8 @@ fn xac_mc_hashed_opt_keys() -> XacStrlist {
         "wasm-import-memory",
         "wasm-embedded",
         "wasm-min-pages",
-        "wasm-max-pages"
+        "wasm-max-pages",
+        "wasm-stack-size"
     ]
 }
 
@@ -1565,6 +1566,7 @@ pub fn xac_push_wasm_flags(opts: XacOpts, rev: XacStrlist) -> XacStrlist {
     let r5 = xac_push_opt_flag(r4, "--wasm-strip", opts.get("wasm-strip"));
     let r6 = xac_push_opt_flag(r5, "--wasm-import-memory", opts.get("wasm-import-memory"));
     let r7 = xac_push_opt_kv(r6, "--wasm-min-pages", opts.get("wasm-min-pages"));
-    xac_push_opt_kv(r7, "--wasm-max-pages", opts.get("wasm-max-pages"))
+    let r8 = xac_push_opt_kv(r7, "--wasm-max-pages", opts.get("wasm-max-pages"));
+    xac_push_opt_kv(r8, "--wasm-stack-size", opts.get("wasm-stack-size"))
 }
 

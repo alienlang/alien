@@ -1197,7 +1197,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const __th_43 = xaBeWasmMput("has-hnd", hasHnd, __th_42);
   const __th_44 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_43);
   const __th_45 = xaBeWasmMput("across", across, __th_44);
-  const __th_46 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_45);
+  const __th_46 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, head(sl)), __th_45);
   const __th_47 = xaBeWasmMput("bidx", nth(1n, cfg), __th_46);
   const __th_48 = xaBeWasmMput("bparams", bparams, __th_47);
   const __th_49 = xaBeWasmMput("nb", nb, __th_48);

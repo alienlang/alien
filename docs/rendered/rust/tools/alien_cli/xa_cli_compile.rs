@@ -863,8 +863,9 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             } else {
                                 r0
                             };
-                            let r2 = if al_truthy(&(xac_a64_target_p(opts))) {
-                                xac_push_opt_kv(r1, "--target", "aarch64-linux")
+                            let xtgt = xac_xao_link_target(opts);
+                            let r2 = if (stringp(xtgt) && (!(xtgt == "x86_64-linux"))) {
+                                xac_push_opt_kv(r1, "--target", xtgt)
                             } else {
                                 r1
                             };
@@ -914,7 +915,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                                 }
                             } else {
                                 let gcsz_s = opts.get("gc-size");
-                                let pr = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
+                                let pr = if (al_truthy(&(xac_elf_exe_target_p(opts))) && al_truthy(&(xac_pos_uint_str(gcsz_s)))) {
                                     xac_patch_elf_gc_size(bin_path, gcsz_s)
                                 } else {
                                     cons(true, "")
@@ -1038,9 +1039,8 @@ pub fn xac_debug_info_err(opts: XacOpts) -> Val {
         ((!opts.get("link-exe").is_none()) || (!opts.get("link-shared").is_none()))) {
         concat("-g is not supported with ", (if (!opts.get("link-shared").is_none()) { "--link-shared" } else { "--link-exe" }), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)")
     } else if ((al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) &&
-        al_truthy(&(xac_non_x64_target_p(opts))) &&
-        (!al_truthy(&(xac_a64_target_p(opts))))) {
-        "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
+        (!al_truthy(&(xac_xao_target_p(opts))))) {
+        "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets"
     } else {
         None
     }

@@ -270326,8 +270326,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; Lowest address of the shadow root stack (1 MiB, 192 KiB under --wasm-compact; grows down from xa-be-wasm-shadow-hi).
 (def xa-be-wasm-shadow-lo () 135168)
 
-;; One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
-(def xa-be-wasm-shadow-hi (mc) (if (xa-be-wasm-o mc "compact") 331776 1183744))
+;; One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
+(def xa-be-wasm-shadow-hi (mc)
+  (let ((sk (xa-be-wasm-o mc "stack-kib")))
+    (cond
+      ((numberp sk) (fx+ (xa-be-wasm-shadow-lo) (fx* sk 1024)))
+      ((xa-be-wasm-o mc "compact") 331776)
+      (t 1183744))))
 
 ;; Output capture buffer used by wasm32-unknown-unknown writes, right above the shadow stack.
 (def xa-be-wasm-outbuf (mc) (xa-be-wasm-shadow-hi mc))
@@ -271149,18 +271154,12 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (let ((ks (map-keys slots)))
     (if (null ks) (map) (xa-be-wasm-slot-res-loop ks slots (xa-be-wasm-slot-mult ks slots (map)) (xa-be-wasm-across-counts (map-keys across) across blks (map)) uses (map)))))
 
-;; Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+;; Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 (def xa-be-wasm-assign-slots (keys across m k)
   (if (null keys)
     (cons m k)
-    (let ((r (xa-be-wasm-assign-names (get across (car keys)) m k)))
-      (xa-be-wasm-assign-slots (cdr keys) across (car r) (cdr r)))))
-
-;; Assign slots to fresh names.
-(def xa-be-wasm-assign-names (names m k)
-  (cond ((null names) (cons m k))
-        ((not (null (get m (car names)))) (xa-be-wasm-assign-names (cdr names) m k))
-        (t (xa-be-wasm-assign-names (cdr names) (put m (car names) k) (fx+ k 1)))))
+    (let ((adj (xa-be-wasm-build-adj keys across (map))))
+      (xa-be-wasm-color-loop (map-keys adj) adj m k k))))
 
 ;;; Constant rematerialization (as on native, docs/AIR.md): an h.const of nil or of a fixnum is never a heap pointer,
 ;;; so each use can re-emit its tagged word as an i64.const instead of reading a local. Such a value then needs no
@@ -271258,29 +271257,32 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-be-wasm-alloc-imm-p (op-n)
   (and (eq (xa-air-v-op-tag op-n) 'imm-i) (> (xa-air-v-op-arg1 op-n) 0) (<= (xa-air-v-op-arg1 op-n) 536870912)))
 
-;; Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-;; alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-;; instruction's destinations are redefined.
-(def xa-be-wasm-ssync-step (ins k s across)
+;; Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+;; with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+;; and kills redefined destinations.
+(def xa-be-wasm-ssync-step (ins k s across slots)
   (let* ((op (str (xa-air-inst-op ins)))
          (xs (get across k))
+         (s0 (if (or (null xs) (null slots) (fx= (map-len s) 0))
+               s
+               (xa-be-wasm-ssync-kill-clob (map-keys s) s slots (xa-be-wasm-ssync-owners xs slots (map)))))
          (s1 (cond
                ((equal op "h.arena.exit") (xa-be-wasm-set-add-list xs (map)))
                ((and (equal op "l.alloc") (xa-be-wasm-alloc-imm-p (car (xa-air-inst-args ins))))
-                s)
-               (t (xa-be-wasm-set-add-list xs s)))))
+                s0)
+               (t (xa-be-wasm-set-add-list xs s0)))))
     (xa-be-wasm-set-del-list (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) s1)))
 
 ;; Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 ;; each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-(def xa-be-wasm-ssync-insts (insts i n bi s across skip)
+(def xa-be-wasm-ssync-insts (insts i n bi s across slots skip)
   (if (fx>= i n)
     (cons s skip)
     (let* ((k (fx+ (fx* bi 100000) i))
            (xs (get across k))
            (skip1 (if (or (null skip) (null xs)) skip (put skip k (xa-be-wasm-ssync-inter xs s (map))))))
-      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step (xa-air-v-inst-at insts i) k s across)
-        across skip1))))
+      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step (xa-air-v-inst-at insts i) k s across slots)
+        across slots skip1))))
 
 ;; Set of the names in list ks that set map b holds.
 (def xa-be-wasm-ssync-inter (ks b acc)
@@ -271315,42 +271317,42 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 ;; Sets only shrink once known, so an unchanged size means an unchanged set.
-(def xa-be-wasm-ssync-sweep (blks i n preds bparams across outs changed)
+(def xa-be-wasm-ssync-sweep (blks i n preds bparams across slots outs changed)
   (if (fx>= i n)
     (cons changed outs)
     (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
       (if (null s)
-        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across outs changed)
+        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots outs changed)
         (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i)))
-               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across nil)))
+               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across slots nil)))
                (old (get outs i))
                (same (and (not (null old)) (fx= (map-len (car old)) (map-len out)))))
-          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across (if same outs (put outs i (list out)))
+          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots (if same outs (put outs i (list out)))
             (or changed (not same))))))))
 
 ;; Iterate sweeps to the greatest fixed point.
-(def xa-be-wasm-ssync-fix (blks n preds bparams across outs)
-  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across outs nil)))
-    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across (cdr r)) (cdr r))))
+(def xa-be-wasm-ssync-fix (blks n preds bparams across slots outs)
+  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across slots outs nil)))
+    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across slots (cdr r)) (cdr r))))
 
 ;; Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-(def xa-be-wasm-ssync-record (blks i n preds bparams across outs skip)
+(def xa-be-wasm-ssync-record (blks i n preds bparams across slots outs skip)
   (if (fx>= i n)
     skip
     (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
-      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across outs
+      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across slots outs
         (if (null s)
           skip
           (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
-            (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across skip))))))))
+            (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across slots skip))))))))
 
 ;; Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-(def xa-be-wasm-ssync-skip (blks infos n across bparams)
+(def xa-be-wasm-ssync-skip (blks infos n across bparams slots)
   (if (fx= (map-len across) 0)
     (map)
     (let* ((preds (xa-be-wasm-ssync-preds infos 0 n (map)))
-           (outs (xa-be-wasm-ssync-fix blks n preds bparams across (map))))
-      (xa-be-wasm-ssync-record blks 0 n preds bparams across outs (map)))))
+           (outs (xa-be-wasm-ssync-fix blks n preds bparams across slots (map))))
+      (xa-be-wasm-ssync-record blks 0 n preds bparams across slots outs (map)))))
 
 ;;; ============================================================================
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
@@ -275632,7 +275634,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-be-wasm-mput "slots" (car sl)) (xa-be-wasm-mput "slot-res" srm) (xa-be-wasm-mput "K" k) (xa-be-wasm-mput "S" s) (xa-be-wasm-mput "N" (fx+ k s)) (xa-be-wasm-mput "R" (fx+ (xa-be-wasm-align r 16) nat))
       (xa-be-wasm-mput "alloca" (nth 2 scan)) (xa-be-wasm-mput "framed" framed) (xa-be-wasm-mput "has-hnd" has-hnd)
       (xa-be-wasm-mput "noguard" (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
-      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams))
+      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams (car sl)))
       (xa-be-wasm-mput "bidx" (nth 1 cfg)) (xa-be-wasm-mput "bparams" bparams) (xa-be-wasm-mput "nb" nb)
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)
@@ -279584,6 +279586,124 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                                             'lt (xa-be-wasm-verify-bin bad-ltype) 'pr (car pr-sh)
                                             'rej sh-rej 'ok sh-ok 'irv irv-bad))))
              1))))
+
+;; Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+(def xa-be-wasm-adj-peers (u xs s)
+  (cond
+    ((null xs) s)
+    ((equal (car xs) u) (xa-be-wasm-adj-peers u (cdr xs) s))
+    (t (xa-be-wasm-adj-peers u (cdr xs) (put s (car xs) t)))))
+
+;; Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+(def xa-be-wasm-adj-set (rem xs adj)
+  (if (null rem)
+    adj
+    (let* ((u (car rem))
+           (cur (let ((v (get adj u))) (if (null v) (map) v))))
+      (xa-be-wasm-adj-set (cdr rem) xs (put adj u (xa-be-wasm-adj-peers u xs cur))))))
+
+;; Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+(def xa-be-wasm-build-adj (keys across adj)
+  (if (null keys)
+    adj
+    (let ((xs (get across (car keys))))
+      (xa-be-wasm-build-adj (cdr keys) across (xa-be-wasm-adj-set xs xs adj)))))
+
+;; Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+(def xa-be-wasm-used-colors (nbrs m used)
+  (if (null nbrs)
+    used
+    (let ((c (get m (car nbrs))))
+      (xa-be-wasm-used-colors (cdr nbrs) m (if (null c) used (put used c t))))))
+
+;; Find the smallest non-negative shadow slot index absent from `used`.
+(def xa-be-wasm-first-free-color (c used)
+  (if (null (get used c)) c (xa-be-wasm-first-free-color (fx+ c 1) used)))
+
+;; Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+(def xa-be-wasm-color-loop (names adj m base k)
+  (cond
+    ((null names) (cons m k))
+    ((not (null (get m (car names)))) (xa-be-wasm-color-loop (cdr names) adj m base k))
+    (t
+     (let* ((u (car names))
+            (nbrs (let ((v (get adj u))) (if (null v) nil (map-keys v))))
+            (used (xa-be-wasm-used-colors nbrs m (map)))
+            (c (xa-be-wasm-first-free-color base used))
+            (k1 (if (fx>= c k) (fx+ c 1) k)))
+       (xa-be-wasm-color-loop (cdr names) adj (put m u c) base k1)))))
+
+;; Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+(def xa-be-wasm-ssync-owners (xs slots m)
+  (if (null xs)
+    m
+    (let ((sl (get slots (car xs))))
+      (xa-be-wasm-ssync-owners (cdr xs) slots (if (null sl) m (put m sl (car xs)))))))
+
+;; Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+(def xa-be-wasm-ssync-kill-clob (ks s slots owners)
+  (if (null ks)
+    s
+    (let* ((u (car ks))
+           (sl (get slots u))
+           (ow (if (null sl) nil (get owners sl))))
+      (xa-be-wasm-ssync-kill-clob (cdr ks)
+        (if (and (not (null ow)) (not (equal ow u))) (del s u) s)
+        slots owners))))
+
+;; CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+;; same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+(def xa-be-wasm-slot-compact-selftest-cli () !io
+  (let* ((seq-ac (->> (map)
+                   (xa-be-wasm-mput 1 (list "v0")) (xa-be-wasm-mput 2 (list "v1"))
+                   (xa-be-wasm-mput 3 (list "v2")) (xa-be-wasm-mput 4 (list "v3"))
+                   (xa-be-wasm-mput 5 (list "v4")) (xa-be-wasm-mput 6 (list "v5"))
+                   (xa-be-wasm-mput 7 (list "v6")) (xa-be-wasm-mput 8 (list "v7"))
+                   (xa-be-wasm-mput 9 (list "v8")) (xa-be-wasm-mput 10 (list "v9"))))
+         (r-seq (xa-be-wasm-assign-slots (map-keys seq-ac) seq-ac (map) 0))
+         (sim-ac (put (put (map) 1 (list "a" "b" "c" "d")) 2 (list "b" "e")))
+         (r-sim (xa-be-wasm-assign-slots (map-keys sim-ac) sim-ac (map) 0))
+         (sl-sim (car r-sim))
+         ;; Same-slot ssync kill check: v0 and v1 share slot 0, spilling v1 must kill v0 from sync set
+         (sl-sh (put (put (put (map) "v0" 0) "v1" 0) "v2" 1))
+         (s-init (put (put (map) "v0" t) "v2" t))
+         (ac-sp (put (map) 5 (list "v1")))
+         (fake-call (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_cons")) nil nil nil))
+         (fake-alloc (xa-air-mk-inst nil "l.alloc" (list (list 'imm-i 16)) nil nil nil))
+         (s-after-call (xa-be-wasm-ssync-step fake-call 5 s-init ac-sp sl-sh))
+         (s-after-alloc (xa-be-wasm-ssync-step fake-alloc 5 s-init ac-sp sl-sh))
+         ;; Stack size override check
+         (hi-512 (xa-be-wasm-shadow-hi (put (map) "wo" (put (map) "stack-kib" 512))))
+         (hi-2048 (xa-be-wasm-shadow-hi (put (map) "wo" (put (map) "stack-kib" 2048))))
+         ;; XIF1 raw-f64-v2 & raw-mv abi-entry check
+         (obj "0000000000000000000000000000000000000000000000000000000000000000")
+         (e-v2 (xa-xif-abi-entry-mk "k10" "m1" "raw-f64-v2"
+                 (list 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64) (list 'f64) nil "x86_64-linux" "o2" obj))
+         (e-mv (xa-xif-abi-entry-mk "pair2" "m1" "raw-mv"
+                 (list 'i64 'i64) (list 'i64 'i64) nil "aarch64-linux" "o2" obj))
+         (e-bad (xa-xif-abi-entry-mk "badk" "m1" "bogus-abi" (list 'val) (list 'val) nil "x86_64-linux" "o2" obj))
+         (e-bad-mv (xa-xif-abi-entry-mk "badmv" "m1" "raw-mv" (list 'i64) (list 'i64) nil "aarch64-linux" "o2" obj))
+         (e-bad-v2 (xa-xif-abi-entry-mk "badv2" "m1" "raw-f64-v2" (list 'val 'val) (list 'val) nil "x86_64-linux" "o2" obj))
+         (ok (and (fx= (cdr r-seq) 1)
+                  (fx= (cdr r-sim) 4)
+                  (not (fx= (get sl-sim "a") (get sl-sim "b")))
+                  (not (fx= (get sl-sim "b") (get sl-sim "e")))
+                  (null (get s-after-call "v0"))
+                  (not (null (get s-after-call "v1")))
+                  (not (null (get s-after-call "v2")))
+                  (null (get s-after-alloc "v0"))
+                  (null (get s-after-alloc "v1"))
+                  (not (null (get s-after-alloc "v2")))
+                  (fx= hi-512 (fx+ (xa-be-wasm-shadow-lo) (fx* 512 1024)))
+                  (fx= hi-2048 (fx+ (xa-be-wasm-shadow-lo) (fx* 2048 1024)))
+                  (xa-xif-abi-entry-valid-p e-v2)
+                  (xa-xif-abi-entry-valid-p e-mv)
+                  (not (xa-xif-abi-entry-valid-p e-bad))
+                  (not (xa-xif-abi-entry-valid-p e-bad-mv))
+                  (not (xa-xif-abi-entry-valid-p e-bad-v2)))))
+    (if ok
+      (progn (print "[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv") 0)
+      (progn (print "[FAIL] xa-be-wasm-slot-compact-selftest-cli failed") 1))))
 
 ;;; src/xa_be_wasm_diet.aln -- Wasm32 Diet Runtime Overrides, Single-Pass Shaking & String-Print Specialization
 ;;;
@@ -373925,8 +374045,28 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     ((and (pairp (car xs)) (numberp (car (car xs))) (>= (car (car xs)) 0) (pairp (cdr (car xs)))) (xa-xif-abi-guards-p (cdr xs)))
     (t nil)))
 
+;; True when rep list `rs` contains at least one `f64` representation.
+(def xa-xif-abi-has-f64-p (rs)
+  (cond ((null rs) nil) ((equal (str (car rs)) "f64") t) (t (xa-xif-abi-has-f64-p (cdr rs)))))
+
+;; True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+(def xa-xif-abi-worker-kind-ok-p (k ps rs)
+  (let ((nrs (xa-list-len rs))
+        (nps (xa-list-len ps)))
+    (cond
+      ((or (equal k "raw-f64") (equal k "raw-f64+unchecked"))
+       (and (fx= nrs 1) (or (xa-xif-abi-has-f64-p ps) (xa-xif-abi-has-f64-p rs))))
+      ((equal k "unchecked") (fx= nrs 1))
+      ((or (equal k "raw-f64-v2") (equal k "raw-f64-v2+unchecked"))
+       (and (fx= nrs 1) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
+      ((or (equal k "raw-mv") (equal k "raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8)))
+      ((or (equal k "raw-f64-v2+raw-mv") (equal k "raw-f64-v2+raw-mv+unchecked"))
+       (and (fx>= nrs 2) (fx<= nrs 8) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
+      (t nil))))
+
 ;; True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-;; `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+;; `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 (def xa-xif-abi-entry-valid-p (m)
   (let ((ab (xa-xif-abi-field m "abi"))
         (pv (xa-xif-abi-field m "provider"))
@@ -373940,8 +374080,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (and (xa-xif-abi-entry-p m) (xa-proper-list-p m) (stringp (nth 1 m)) (stringp (nth 2 m))
          (pairp ab) (equal (nth 1 ab) 1) (pairp pv) (stringp (nth 1 pv)) (fx> (len (nth 1 pv)) 0) (pairp tg) (stringp (nth 1 tg)) (pairp op) (stringp (nth 1 op))
          (pairp ob) (stringp (nth 1 ob)) (fx= (len (nth 1 ob)) 64)
-         (pairp wk) (let ((k (str (nth 1 wk)))) (or (equal k "raw-f64") (equal k "unchecked") (equal k "raw-f64+unchecked")))
          (pairp ps) (xa-xif-abi-reps-p (cdr ps)) (pairp rs) (xa-xif-abi-reps-p (cdr rs)) (pairp dg) (xa-xif-abi-guards-p (cdr dg))
+         (pairp wk) (xa-xif-abi-worker-kind-ok-p (str (nth 1 wk)) (cdr ps) (cdr rs))
          (equal (nth 2 m) (xa-xif-abi-entry-wsym m)))))
 
 ;; True for an interface item `(xif-meta (abi-entry ...))`.
@@ -390142,9 +390282,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (error (cat flag " expects a page count from 1 to 65536, got: " raw))
       n)))
 
+;; Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+(def xa-obj-cli-wasm-stack-kib (raw flag)
+  (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 10) (not (equal (string-find raw ":" 0) -1)))
+             nil
+             (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
+    (if (or (null n) (fx< n 128) (fx> n 16384))
+      (error (cat flag " expects a KiB stack size from 128 to 16384, got: " raw))
+      n)))
+
 ;; Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 ;; --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-;; and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+;; --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 (def xa-obj-cli-wasm-opt (a rest opts)
   (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
          (k (sub a 7 (len a))))
@@ -390153,6 +390302,10 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
        (let* ((raw (if (null rest) "" (car rest)))
               (n (xa-obj-cli-wasm-pages raw a)))
          (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo k n)))))
+      ((equal k "stack-size")
+       (let* ((raw (if (null rest) "" (car rest)))
+              (n (xa-obj-cli-wasm-stack-kib raw a)))
+         (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "stack-kib" n)))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
          (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
