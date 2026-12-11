@@ -1939,7 +1939,57 @@
         (list (list 0 "xfn_fp3p7") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
               (list 1 6 7) (list 31 6 7) (list 5 "ne" 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 4 0 7)
               (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (a) `mov rdx, rcx; and rdx, 7; je` proves pre-`and` copy rcx is fixnum on ZF=1 (t50 fan-sum shape).
+    (list "fp3-pos-and-ri-copy-fx7" t
+      (xav-pol-dump "xfn_fp3p8" 2
+        (list (list 0 "xfn_fp3p8") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 5 "e" 9)
+              (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 9) (list 23 1 1) (list 3 5 -24 1) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (a) `mov rdx, rcx; and rdx, 7; sete sil; movzx rsi, sil; jne` proves rcx fixnum on fallthrough and rsi=0 at target.
+    (list "fp3-pos-and-ri-setcc-movzx-jne" t
+      (xav-pol-dump "xfn_fp3p9" 2
+        (list (list 0 "xfn_fp3p9") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 140 "e" 6) (list 141 6) (list 5 "ne" 9)
+              (list 23 1 1) (list 3 5 -24 1) (list 4 6 7) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    ;; (d) `mov rcx, [rbp-56]; mov rdx, [rbp-48]; test rcx, 7; jne` refines slot [rbp-56] across the unrelated load (t29 shape).
+    (list "fp3-pos-fx-guard-slot-intervening-load" t
+      (xav-pol-dump "xfn_fp3p10" 2
+        (list (list 0 "xfn_fp3p10") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 3 5 -48 6) (list 3 5 -56 7) (list 2 1 5 -56) (list 2 2 5 -48) (list 13 1 7) (list 5 "ne" 9)
+              (list 9 "rt_b_cons") (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
               (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+
+;; Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+;; store / register-clobber boundaries.
+(def- xav-pol-neg-fp3b-cases () -> list
+  (list
+    ;; (a4) `and rdx, 7; sete cl; movzx rcx, cl; jne`: setcc overwrites copy rcx with raw 1 on ZF=1 -> MUST reject.
+    (list "fp3-neg-and-ri-setcc-clobbers-copy" t
+      (xav-pol-dump "xfn_fp3n3b" 2
+        (list (list 0 "xfn_fp3n3b") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 140 "e" 1) (list 141 1) (list 5 "ne" 9)
+              (list 3 5 -24 1) (list 9 "rt_b_cons")
+              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+      "R1 violation")
+    ;; (d1) intervening store overwrites [rbp-56] between reload and `test rcx, 7; jne` -> slot MUST NOT be refined.
+    (list "fp3-neg-fx-guard-slot-intervening-store" t
+      (xav-pol-dump "xfn_fp3n3c" 2
+        (list (list 0 "xfn_fp3n3c") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 4 6 7) (list 3 5 -56 7) (list 2 1 5 -56) (list 3 5 -56 6) (list 13 1 7) (list 5 "ne" 9)
+              (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
+              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+      "R1 violation")
+    ;; (d2) intervening reload into `tr` (rcx) from [rbp-64] clobbers the [rbp-56] reload -> [rbp-56] MUST NOT be refined.
+    (list "fp3-neg-fx-guard-slot-intervening-clobber-tr" t
+      (xav-pol-dump "xfn_fp3n3d" 2
+        (list (list 0 "xfn_fp3n3d") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+              (list 4 6 7) (list 3 5 -56 6) (list 3 5 -64 7) (list 2 1 5 -56) (list 2 1 5 -64) (list 13 1 7) (list 5 "ne" 9)
+              (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
+              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+      "R1 violation")))
 
 ;; Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
 (def- xav-pol-neg-fp3-cases () -> list
@@ -1951,11 +2001,12 @@
               (list 1 6 7) (list 31 6 7) (list 5 "e" 9) (list 3 5 -24 6) (list 9 "rt_b_cons")
               (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
       "R1 violation")
-    ;; (a2) `and r1, 7; je` overwrites r1, so a pre-`and` copy r2 (raw 3) must NOT be refined on ZF=1.
+    ;; (a2) `and r1, 8; je` (non-tag mask) overwrites r1, so a pre-`and` copy r2 (raw 3, where 3 & 8 == 0) must NOT be
+    ;;      refined on ZF=1 (mask 7 is a full fixnum tag guard proven by xav-fx-guard-edge).
     (list "fp3-neg-and-ri-copy-not-refined" t
       (xav-pol-dump "xfn_fp3n2" 2
         (list (list 0 "xfn_fp3n2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 4 2 8) (list 31 2 1) (list 1 6 2) (list 31 6 7) (list 5 "e" 9)
+              (list 4 2 8) (list 31 2 1) (list 1 6 2) (list 31 6 8) (list 5 "e" 9)
               (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
               (list 0 9) (list 3 5 -24 2) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
       "R1 violation")
@@ -2912,7 +2963,7 @@
                                   (append (xav-pol-neg-s1-ipra-cases)
                                     (append (xav-pol-neg-s1-r2-cases)
                                       (append (xav-pol-neg-isr-cases)
-                                        (append (append (xav-pol-neg-tsv-all) (xav-pol-neg-fp3-cases))
+                                        (append (append (xav-pol-neg-tsv-all) (append (xav-pol-neg-fp3-cases) (xav-pol-neg-fp3b-cases)))
                                           (append (xav-pol-neg-bsx-cases)
                                             (append (append (xav-pol-neg-link-cases-a) (xav-pol-neg-link-cases-b))
                                               (append (xav-pol-neg-link-adr-cases)
