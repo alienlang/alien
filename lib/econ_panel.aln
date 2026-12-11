@@ -13,23 +13,23 @@
   (struct EconFit (coefficients f64-vec) (residuals f64-vec) (covariance f64-vec)
     (se (vec (r/Option f64))) (df int) (absorbed int))
 
-  ;; Add the squares of one thin-Q column to every row's running hat diagonal.
-  (def- add-squares ((col f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len col)) out
+  ;; Add the squares of one thin-Q column to every row's running hat diagonal (param 0 = !f64-vec, #505 BCE).
+  (def- add-squares ((out !f64-vec) (col f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
       (let ((x (f64-vec-ref col i)))
-        (add-squares col (fx+ i 1) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* x x)))))))
+        (add-squares (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* x x))) col (fx+ i 1) n))))
 
   ;; Exact hat diagonals: each row's squared Q entries summed in ascending column order.
   (def- leverages ((qc (vec f64-vec)) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx= j (len qc)) out (leverages qc (fx+ j 1) (add-squares (at qc j) 0 out))))
+    (if (fx>= j (len qc)) out
+      (let ((col (at qc j))) (leverages qc (fx+ j 1) (add-squares out col 0 (len col))))))
 
   ;; HC2 divides scores by sqrt(1-h), while HC3 divides by 1-h.
-  (def- hc-adjust ((lev f64-vec) (u f64-vec) (i i64) (hc3 bool) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx= i (len u)) (r/Ok out)
+  (def- hc-adjust ((out !f64-vec) (lev f64-vec) (u f64-vec) (i i64) (n i64) (hc3 bool)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
       (let ((den (f64- 1.0 (f64-vec-ref lev i))))
         (if (not (f64> den 2.0e-14)) (r/Err "econ: leverage too close to one for HC2/HC3")
-          (hc-adjust lev u (fx+ i 1) hc3
-            (put out i (f64/ (f64-vec-ref u i) (if hc3 den (f64sqrt den)))))))))
+          (hc-adjust (f64-vec-set out i (f64/ (f64-vec-ref u i) (if hc3 den (f64sqrt den)))) lev u (fx+ i 1) n hc3)))))
 
   ;; Negative CGM diagonal entries have no real standard error; preserve the exact covariance.
   (def- standard-errors ((v f64-vec) (k i64) (i i64) (out (list (r/Option f64)))) -> (vec (r/Option f64))
@@ -64,7 +64,7 @@
                                      (pred (e/econ-gemv-cols xc beta lim)))
           (let ((u (f64-vec-axpy -1.0 pred y)) (qc (e/econqr-q q)))
             (mac/let-result (r/Ok r/Err)
-              ((adj (if hc (hc-adjust (leverages qc 0 (f64-vec-make n 0.0)) u 0 (eq mode 'hc3) (f64-vec-make n 0.0))
+              ((adj (if hc (hc-adjust (f64-vec-make n 0.0) (leverages qc 0 (f64-vec-make n 0.0)) u 0 n (eq mode 'hc3))
                       (r/Ok u)))
                (vc (c/econ-covariance-map qc adj (transpose-sq (m/matrix-data ri) k 0 (f64-vec-make (fx* k k) 0.0)) k df
                      (if hc 'hc0 mode) lag ids other lim)))
@@ -106,101 +106,154 @@
     (if (fx= i (len g)) v
       (let ((j (i64-vec-ref g i))) (counts g (fx+ i 1) (put v j (fx+ (i64-vec-ref v j) 1))))))
 
-  ;; Accumulate group sums for a single projection pass (sequential in observation order).
-  (def- group-sums ((x &f64-vec) (g i64-vec) (i i64) (v !f64-vec)) -> !f64-vec
-    (if (fx= i (len g)) v
-      (let ((j (i64-vec-ref g i)))
-        (group-sums x g (fx+ i 1) (put v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i)))))))
+  ;; Zeroes lanes [i..n) of a reusable scratch buffer in place (#505 BCE).
+  (def- zero-f64! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (zero-f64! (f64-vec-set v i 0.0) (fx+ i 1) n)))
 
-  ;; Group sums of x[i..n) over labels lb in observation order with the open run's bin held in a register: every bin
-  ;; receives exactly the additions bin + x[i] of group-sums in the same order, but a run of equal labels reads and
-  ;; writes its bin only at the run's ends, so long runs (a panel sorted by unit) do not chain a store-to-load round
-  ;; trip through every observation. On entry cur = lb[i] and acc holds bin cur.
-  (def- run-sums ((x &f64-vec) (lb i64-vec) (i i64) (n i64) (cur i64) (acc f64) (sums !f64-vec)) -> f64-vec
+  ;; Converts integer group counts to f64 once per partition (zero rt_b_f64 in hot projection loops).
+  (def- counts->f64 ((out !f64-vec) (c i64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((ci (i64-vec-ref c i)))
+        (counts->f64 (f64-vec-set out i (if (fixnump ci) (f64 (fx+ ci 0)) 0.0)) c (fx+ i 1) n))))
+
+  ;; Accumulate group sums using compact i32 codes (halves index bandwidth, zero rt_b_i64_vec_ref, param 0 = !f64-vec).
+  (def- group-sums32 ((v !f64-vec) (x &f64-vec) (c i32-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((j (i32-vec-ref c i)))
+        (group-sums32 (f64-vec-set v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i))) x c (fx+ i 1) n))))
+
+  ;; Accumulate group sums for partitions exceeding the i32-code bin limit (param 0 = !f64-vec).
+  (def- group-sums ((v !f64-vec) (x &f64-vec) (g i64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((j (i64-vec-ref g i)))
+        (group-sums (f64-vec-set v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i))) x g (fx+ i 1) n))))
+
+  ;; Group sums of x[i..n) over i32 codes in observation order with the open run's bin held in an XMM register.
+  (def- run-sums32 ((sums !f64-vec) (x &f64-vec) (c i32-vec) (i i64) (n i64) (cur i64) (acc f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set sums cur acc)
+      (let ((k (i32-vec-ref c i)) (v (f64-vec-ref x i)))
+        (if (fx= k cur) (run-sums32 sums x c (fx+ i 1) n cur (f64+ acc v))
+          (let* (((s !f64-vec) (f64-vec-set sums cur acc)) (na (f64+ (f64-vec-ref s k) v)))
+            (run-sums32 s x c (fx+ i 1) n k na))))))
+
+  ;; Group sums of x[i..n) over i64 labels when i32 codes are absent (param 0 = !f64-vec).
+  (def- run-sums ((sums !f64-vec) (x &f64-vec) (lb i64-vec) (i i64) (n i64) (cur i64) (acc f64)) -> !f64-vec
     (if (fx>= i n) (f64-vec-set sums cur acc)
       (let ((c (i64-vec-ref lb i)) (v (f64-vec-ref x i)))
-        (if (fx= c cur) (run-sums x lb (fx+ i 1) n cur (f64+ acc v) sums)
-          (let (((s !f64-vec) (f64-vec-set sums cur acc)))
-            (run-sums x lb (fx+ i 1) n c (f64+ (f64-vec-ref s c) v) s))))))
+        (if (fx= c cur) (run-sums sums x lb (fx+ i 1) n cur (f64+ acc v))
+          (let* (((s !f64-vec) (f64-vec-set sums cur acc)) (na (f64+ (f64-vec-ref s c) v)))
+            (run-sums s x lb (fx+ i 1) n c na))))))
 
   ;; Number of maximal runs of equal labels in g[i..), counting from the label prev before i.
   (def- label-runs ((g i64-vec) (i i64) (prev i64) (runs i64)) -> i64
     (if (fx>= i (len g)) runs
       (let ((c (i64-vec-ref g i))) (label-runs g (fx+ i 1) c (if (fx= c prev) runs (fx+ runs 1))))))
 
-  ;; Convert group sums to means and track the maximum absolute correction (|z| as max(z * 1.0, 0 - z)).
-  (def- means ((count i64-vec) (sums f64-vec) (i i64) (peak f64) (out !f64-vec)) -> (pair f64-vec f64)
-    (if (fx= i (len count)) (cons out peak)
-      (let* ((z (f64/ (f64-vec-ref sums i) (f64 (i64-vec-ref count i))))
-             (a (let ((p (f64* z 1.0)) (q (f64- 0.0 z))) (if (f64> p q) p q))))
-        (if (f64> a peak) (means count sums (fx+ i 1) a (put out i z))
-          (means count sums (fx+ i 1) peak (put out i z))))))
+  ;; Divides sums[0..g-1] in place by precomputed counts-f64, storing peak |mean| in sums[g] (and NaN if non-finite).
+  (def- means-in! ((sums !f64-vec) (cf f64-vec) (i i64) (g i64) (peak f64) (ok bool)) -> !f64-vec
+    (if (fx>= i g) (f64-vec-set sums g (if ok peak (f64/ 0.0 0.0)))
+      (let* ((z (f64/ (f64-vec-ref sums i) (f64-vec-ref cf i)))
+             (p (f64* z 1.0)) (q (f64- 0.0 z)) (a (if (f64> p q) p q))
+             (fin (f64= (f64- z z) 0.0)))
+        (means-in! (f64-vec-set sums i z) cf (fx+ i 1) g (if (f64> a peak) a peak) (and ok fin)))))
 
-  ;; Apply the orthogonal projection off one group-incidence space, writing x minus its group means into v.
-  (def- subtract-means ((g i64-vec) (mu f64-vec) (x f64-vec) (i i64) (v !f64-vec)) -> !f64-vec
-    (if (fx= i (len g)) v
-      (subtract-means g mu x (fx+ i 1) (put v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i64-vec-ref g i)))))))
-
-  ;; The same projection applied in place to lanes i..n-1 of a vector this pass owns.
-  (def- subtract-own ((g i64-vec) (mu f64-vec) (i i64) (n i64) (v !f64-vec)) -> !f64-vec
+  ;; First-pass projection writing x[i] - mu[c[i]] using compact i32 codes (param 0 = !f64-vec).
+  (def- subtract-means32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
-      (subtract-own g mu (fx+ i 1) n (f64-vec-set v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i64-vec-ref g i)))))))
+      (subtract-means32 (f64-vec-set v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i32-vec-ref c i)))) c mu x (fx+ i 1) n)))
 
-  ;; Store each compressed dimension, its observed counts, (up to 2^20 groups) 32-bit codes for the scatter-add
-  ;; builtin, not the range of raw IDs, and the number of runs of equal consecutive labels.
-  (struct Partition (labels i64-vec) (counts i64-vec) (codes i32-vec) (runs i64))
+  ;; First-pass projection writing x[i] - mu[g[i]] when i32 codes are absent (param 0 = !f64-vec).
+  (def- subtract-means ((v !f64-vec) (g i64-vec) (mu &f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (subtract-means (f64-vec-set v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i64-vec-ref g i)))) g mu x (fx+ i 1) n)))
 
-  ;; Build a partition from compressed labels.
-  (def- partition ((g i64-vec) (ng i64)) -> Partition
-    (make-partition g (counts g 0 (i64-vec-make ng 0))
-      (if (fx<= ng 1048576) (codes32 g 0 (i32-vec-make (len g) 0)) (i32-vec-make 0 0)) (label-runs g 0 -1 0)))
+  ;; In-place projection using compact i32 codes (halves index bandwidth, zero rt_b_i64_vec_ref, param 0 = !f64-vec).
+  (def- subtract-own32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (subtract-own32 (f64-vec-set v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i32-vec-ref c i)))) c mu (fx+ i 1) n)))
+
+  ;; Run-aware in-place projection over i32 codes holding mu[cur] in an XMM register across runs of equal labels.
+  (def- subtract-runs32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (i i64) (n i64) (cur i64) (m f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((k (i32-vec-ref c i)))
+        (if (fx= k cur)
+          (subtract-runs32 (f64-vec-set v i (f64- (f64-vec-ref v i) m)) c mu (fx+ i 1) n cur m)
+          (let ((nm (f64-vec-ref mu k)))
+            (subtract-runs32 (f64-vec-set v i (f64- (f64-vec-ref v i) nm)) c mu (fx+ i 1) n k nm))))))
+
+  ;; In-place projection over i64 labels when i32 codes are absent (param 0 = !f64-vec).
+  (def- subtract-own ((v !f64-vec) (g i64-vec) (mu &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (subtract-own (f64-vec-set v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i64-vec-ref g i)))) g mu (fx+ i 1) n)))
+
+  ;; Store each compressed dimension, its f64 counts, 32-bit codes, and run count.
+  (struct Partition (labels i64-vec) (counts f64-vec) (codes i32-vec) (runs i64))
 
   ;; Copy compressed labels into 32-bit lanes.
-  (def- codes32 ((g i64-vec) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len g)) out (codes32 g (fx+ i 1) (i32-vec-set out i (i64-vec-ref g i)))))
+  (def- codes32 ((out !i32-vec) (g i64-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) out (codes32 (i32-vec-set out i (i64-vec-ref g i)) g (fx+ i 1) n)))
 
-  ;; Group means of x and the largest absolute mean. Labels in runs averaging four or more observations take
-  ;; run-sums, others the scatter-add builtin, which adds in observation order as group-sums does (group-sums serves
-  ;; partitions beyond the builtin's bin limit); all three give the same sums bit for bit.
-  (defmacro group-means (x p)
-    `(let* ((c# (partition-counts ,p)) (codes# (partition-codes ,p)) (lb# (partition-labels ,p)) (n# (len ,x))
-            (g# (len c#)))
-       (means c# (cond ((and (fx> n# 0) (fx= (len lb#) n#) (fx<= (fxshl (partition-runs ,p) 2) n#))
-                        (run-sums ,x lb# 0 n# (i64-vec-ref lb# 0) 0.0 (f64-vec-make g# 0.0)))
-                       ((fx> (len codes#) 0) (f64-vec-scatter-add codes# ,x 0 n# g#))
-                       (t (group-sums ,x lb# 0 (f64-vec-make g# 0.0))))
-         0 0.0 (f64-vec-make g# 0.0))))
+  ;; Build a partition from compressed labels with precomputed f64 counts (zero rt_b_f64 per projection).
+  (def- partition ((g i64-vec) (ng i64)) -> Partition
+    (let ((n (len g)) (cnt (counts g 0 (i64-vec-make ng 0))))
+      (make-partition g (counts->f64 (f64-vec-make ng 0.0) cnt 0 ng)
+        (if (fx<= ng 1048576) (codes32 (i32-vec-make n 0) g 0 n) (i32-vec-make 0 0)) (label-runs g 0 -1 0))))
 
-  ;; group-means of a vector the projection owns and keeps updating: only the borrowing loops read it.
-  (defmacro group-means-own (x p)
-    `(let* ((c# (partition-counts ,p)) (lb# (partition-labels ,p)) (n# (len ,x)) (g# (len c#)))
-       (means c# (if (and (fx> n# 0) (fx= (len lb#) n#) (fx<= (fxshl (partition-runs ,p) 2) n#))
-                   (run-sums ,x lb# 0 n# (i64-vec-ref lb# 0) 0.0 (f64-vec-make g# 0.0))
-                   (group-sums ,x lb# 0 (f64-vec-make g# 0.0)))
-         0 0.0 (f64-vec-make g# 0.0))))
+  ;; Computes group means of borrowed x in place inside reusable scratch buf (length g+1; buf[g] holds peak or NaN).
+  (def- group-means-into! ((buf !f64-vec) (x &f64-vec) (p Partition) (n i64)) -> !f64-vec
+    (let* ((cf (partition-counts p)) (g (len cf)) (codes (partition-codes p)) (lb (partition-labels p))
+           (has32 (fx> (len codes) 0)) (run-p (and (fx> n 0) (fx<= (fxshl (partition-runs p) 2) n)))
+           ((z !f64-vec) (zero-f64! buf 0 g))
+           ((s !f64-vec)
+            (cond
+              ((and run-p has32) (run-sums32 z x codes 0 n (i32-vec-ref codes 0) 0.0))
+              (run-p (run-sums z x lb 0 n (i64-vec-ref lb 0) 0.0))
+              (has32 (group-sums32 z x codes 0 n))
+              (t (group-sums z x lb 0 n)))))
+      (means-in! s cf 0 g 0.0 t)))
 
-  ;; Alternate orthogonal projections, stopping only when both updates are small. The first projection writes one
-  ;; fresh vector, so the input is never copied first; every later projection updates that vector in place.
+  ;; Subtracts group means mu from owned v in place, picking run-aware or i32-code fast paths.
+  (def- subtract-part-own! ((v !f64-vec) (mu &f64-vec) (p Partition) (n i64)) -> !f64-vec
+    (let ((codes (partition-codes p)))
+      (if (fx> (len codes) 0)
+        (if (and (fx> n 0) (fx<= (fxshl (partition-runs p) 2) n))
+          (let ((c0 (i32-vec-ref codes 0))) (subtract-runs32 v codes mu 0 n c0 (f64-vec-ref mu c0)))
+          (subtract-own32 v codes mu 0 n))
+        (subtract-own v (partition-labels p) mu 0 n))))
+
+  ;; Zero-allocation alternating projection loop reusing scratch buffers sa (ga+1) and sb (gb+1).
+  (def- within-loop ((v !f64-vec) (sa !f64-vec) (sb !f64-vec) (a Partition) (b Partition)
+                     (tol f64) (steps i64) (n i64) (ga i64) (gb i64)) -> (r/Result f64-vec str)
+    (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
+      (let* (((sa1 !f64-vec) (group-means-into! sa v a n))
+             (pa (f64-vec-ref sa1 ga))
+             ((ax !f64-vec) (subtract-part-own! v sa1 a n))
+             ((sb1 !f64-vec) (group-means-into! sb ax b n))
+             (pb (f64-vec-ref sb1 gb))
+             ((bx !f64-vec) (subtract-part-own! ax sb1 b n)))
+        (cond
+          ((not (and (f64= (f64- pa pa) 0.0) (f64= (f64- pb pb) 0.0)))
+           (r/Err "econ: group projection overflow"))
+          ((and (not (f64> pa tol)) (not (f64> pb tol))) (r/Ok bx))
+          (t (within-loop bx sa1 sb1 a b tol (fx- steps 1) n ga gb))))))
+
+  ;; Alternate orthogonal projections: first pass writes fresh v, then reuses sa/sb with zero per-step allocations.
   (def- within ((x f64-vec) (a Partition) (b Partition) (tol f64) (steps i64)) -> (r/Result f64-vec str)
     (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
-      (let ((am (group-means x a)))
-        (within-b (subtract-means (partition-labels a) (car am) x 0 (f64-vec-make (len x) 0.0)) am a b tol steps))))
-
-  ;; A later step of within on the vector the previous step produced.
-  (def- within-own ((v !f64-vec) (a Partition) (b Partition) (tol f64) (steps i64)) -> (r/Result f64-vec str)
-    (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
-      (let* ((n (len v)) (am (group-means-own v a)))
-        (within-b (subtract-own (partition-labels a) (car am) 0 n v) am a b tol steps))))
-
-  ;; Second projection of a step, then the overflow and convergence tests on both steps' corrections.
-  (def- within-b ((ax !f64-vec) (am (pair f64-vec f64)) (a Partition) (b Partition) (tol f64) (steps i64))
-    -> (r/Result f64-vec str)
-    (let* ((n (len ax)) (bm (group-means-own ax b)) ((bx !f64-vec) (subtract-own (partition-labels b) (car bm) 0 n ax)))
-      (cond
-        ((not (and (m/f64-vec-all-finite-p (car am)) (m/f64-vec-all-finite-p (car bm))))
-         (r/Err "econ: group projection overflow"))
-        ((and (not (f64> (cdr am) tol)) (not (f64> (cdr bm) tol))) (r/Ok bx))
-        (t (within-own bx a b tol (fx- steps 1))))))
+      (let* ((n (len x)) (ga (len (partition-counts a))) (gb (len (partition-counts b)))
+             ((sa !f64-vec) (group-means-into! (f64-vec-make (fx+ ga 1) 0.0) x a n))
+             (pa (f64-vec-ref sa ga)) (ac (partition-codes a))
+             ((ax !f64-vec)
+              (if (fx> (len ac) 0) (subtract-means32 (f64-vec-make n 0.0) ac sa x 0 n)
+                (subtract-means (f64-vec-make n 0.0) (partition-labels a) sa x 0 n)))
+             ((sb !f64-vec) (group-means-into! (f64-vec-make (fx+ gb 1) 0.0) ax b n))
+             (pb (f64-vec-ref sb gb))
+             ((bx !f64-vec) (subtract-part-own! ax sb b n)))
+        (cond
+          ((not (and (f64= (f64- pa pa) 0.0) (f64= (f64- pb pb) 0.0)))
+           (r/Err "econ: group projection overflow"))
+          ((and (not (f64> pa tol)) (not (f64> pb tol))) (r/Ok bx))
+          (t (within-loop bx sa sb a b tol (fx- steps 1) n ga gb))))))
 
   ;; Center every design column independently so convergence is unit invariant. Also returns the largest
   ;; magnitude over the projected columns, which the QR prescaling test needs.

@@ -46,20 +46,17 @@
     (let* ((a (math/exp (f64- 0.0 (abs-m v)))) (d0 (f64+ 1.0 a)))
       (f64/ (if (f64< v 0.0) a 1.0) d0)))
 
-  ;; First pass of a Bernoulli evaluation: a = exp(-|z|) of every linear predictor into the lanes of w (later the
-  ;; working weights), in a loop whose only call is the exponential; a row whose argument equals the previous
-  ;; row's (key, never equal to the initial NaN) reuses its value, as for the all-zero predictor of a fresh fit.
-  (def- logistic-exps ((eta f64-vec) (i i64) (n i64) (w !f64-vec) (key f64) (val f64)) -> !f64-vec
+  ;; First pass of a Bernoulli evaluation (param 0 = !f64-vec, #505 BCE): a = exp(-|z|) into w.
+  (def- logistic-exps ((w !f64-vec) (eta f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
     (if (fx>= i n) w
       (let* ((k (f64- 0.0 (abs-m (f64-vec-ref eta i)))) (a (if (f64= k key) val (math/exp k))))
-        (logistic-exps eta (fx+ i 1) n (f64-vec-set w i a) k a))))
+        (logistic-exps (f64-vec-set w i a) eta (fx+ i 1) n k a))))
 
-  ;; Second pass: log1p(a) of every lane a of w into the lanes of g (later the scores), reusing the previous
-  ;; lane's value for an equal argument as logistic-exps does.
-  (def- logistic-logs ((w &f64-vec) (i i64) (n i64) (g !f64-vec) (key f64) (val f64)) -> !f64-vec
+  ;; Second pass (param 0 = !f64-vec, #505 BCE): log1p(a) of every lane a of w into g.
+  (def- logistic-logs ((g !f64-vec) (w &f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
     (if (fx>= i n) g
       (let* ((x (f64-vec-ref w i)) (l (if (f64= x key) val (log1p x))))
-        (logistic-logs w (fx+ i 1) n (f64-vec-set g i l) x l))))
+        (logistic-logs (f64-vec-set g i l) w (fx+ i 1) n x l))))
 
   ;; The smaller of two non-NaN values, as a minsd select.
   (defmacro fmin-m (a b) `(let* ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
@@ -75,13 +72,10 @@
   ;; that a random condition cannot mispredict.
   (defmacro gate-pick (g ng a b) `(fmax-m (fmin-m ,a ,g) (fmin-m ,b ,ng)))
 
-  ;; Compute exact Bernoulli score and curvature without subtracting two near-one probabilities, from a = exp(-|z|)
-  ;; (lanes of w) and log1p(a) (lanes of g) of the first two passes, each lane read before it is overwritten: the
-  ;; row arithmetic and the loss order of a one-pass sweep, in a loop free of calls. The labels are 0 or 1
-  ;; (econ-logit's check), so the sign of z, the label and their mismatch pick values through gates instead of
-  ;; branches.
-  (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (p !f64-vec) (g !f64-vec) (w !f64-vec) (loss f64)) -> Bernoulli
-    (if (fx= i (len eta)) (make-bernoulli p g w loss)
+  ;; Computes exact Bernoulli score, probability, curvature and loss in one call-free #505-BCE loop (fx>= i n).
+  (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (n i64) (p !f64-vec) (g !f64-vec) (w !f64-vec)
+                       (loss f64)) -> Bernoulli
+    (if (fx>= i n) (make-bernoulli p g w loss)
       (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i))
              (a (f64-vec-ref w i)) (lg (f64-vec-ref g i)) (den (f64+ 1.0 a))
              (sm (f64/ a den)) (bg (f64/ 1.0 den))
@@ -89,15 +83,16 @@
              (gm (f64* ga gb)) (nm (f64- 0.0 gm)) (pz (gate-pick ga na sm bg))
              (s (gate-pick gb nb (gate-pick ga na bg sm) (f64- 0.0 pz)))
              (loss1 (f64+ loss (f64+ (gate-pick gm nm (abs-m z) 0.0) lg))))
-        (logistic-rows eta y (fx+ i 1) (put p i pz) (put g i s) (put w i (f64/ (f64sqrt a) den)) loss1))))
+        (logistic-rows eta y (fx+ i 1) n (f64-vec-set p i pz) (f64-vec-set g i s)
+          (f64-vec-set w i (f64/ (f64sqrt a) den)) loss1))))
 
   ;; Score and loss are always evaluated on the same finite predictor vector.
   (def- (evaluate a) ((x m/Matrix) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
     (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv (m/matrix-data x) b lim)))
       (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
-             (m (len z)) (nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps z 0 m (f64-vec-make n 0.0) nan 0.0))
-             ((g0 !f64-vec) (logistic-logs w0 0 m (f64-vec-make n 0.0) nan 0.0))
-             (state (logistic-rows z y 0 (f64-vec-make n 0.0) g0 w0 penalty)))
+             (m (len z)) (nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps (f64-vec-make n 0.0) z 0 m nan 0.0))
+             ((g0 !f64-vec) (logistic-logs (f64-vec-make n 0.0) w0 0 m nan 0.0))
+             (state (logistic-rows z y 0 m (f64-vec-make n 0.0) g0 w0 penalty)))
         (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.
@@ -136,8 +131,7 @@
          (if (information-ok? (m/matrix-data l) initial (len score) 0) (d/chol-solve h score)
            (r/Err "econ logit: unpenalized information collapsed; possible separation"))))))
 
-  ;; Stop only when both the Newton decrement and the parameter movement are small. xt holds the columns of X
-  ;; (the rows of its transpose), split once per fit for the score and information products.
+  ;; Stop only when both the Newton decrement and the parameter movement are small.
   (def- (logit-loop a) ((x m/Matrix) (xt (vec f64-vec)) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
                         (tol f64) (i i64) (max-iter i64) (initial f64-vec) (lim a)) -> (r/Result EconLogit str)
     (let* ((n (len y)) (k (len b)) (empty (i64-vec-make 0 0)))
@@ -190,10 +184,11 @@
         (let ((x (f64-vec-ref p i)))
           (and (finite-m x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
 
-  ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments.
-  (def- aipw-loop ((treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec) (augment bool)
-                   (clip f64) (hi f64) (i i64) (mean f64) (ss f64) (nc i64) (scores !f64-vec)) -> (r/Result EconATE str)
-    (if (fx= i (len y))
+  ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments (#505 BCE).
+  (def- aipw-loop ((scores !f64-vec) (treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec)
+                   (augment bool) (clip f64) (hi f64) (i i64) (n i64) (mean f64) (ss f64) (nc i64))
+    -> (r/Result EconATE str)
+    (if (fx>= i n)
       (let ((se (f64sqrt (f64/ (f64/ ss (f64 (fx- i 1))) (f64 i)))))
         (if (and (finite-m mean) (finite-m se)) (r/Ok (make-econate mean se scores nc i))
           (r/Err "econ AIPW: score variance overflow")))
@@ -206,8 +201,8 @@
              (d0 (f64- v mean)) (next (f64+ mean (f64/ d0 (f64 (fx+ i 1)))))
              (ns (f64+ ss (f64* d0 (f64- v next)))))
         (if (and (finite-m ns) (finite-m v))
-          (aipw-loop treat y p m0 m1 augment clip hi (fx+ i 1) next ns
-            (if (f64= raw pi) nc (fx+ nc 1)) (put scores i v))
+          (aipw-loop (f64-vec-set scores i v) treat y p m0 m1 augment clip hi (fx+ i 1) n next ns
+            (if (f64= raw pi) nc (fx+ nc 1)))
           (r/Err "econ AIPW: nonfinite score or moment")))))
 
   ;; Validate overlap policy and the full nuisance-prediction vectors before allocating influence scores.
@@ -221,7 +216,7 @@
                (m/f64-vec-all-finite-p y) (probabilities? p 0))
         (let ((ones (treated-count treat 0 0.0)))
           (if (and (fx> ones 0) (fx< ones n))
-            (aipw-loop treat y p m0 m1 augment clip hi 0 0.0 0.0 0 (f64-vec-make n 0.0))
+            (aipw-loop (f64-vec-make n 0.0) treat y p m0 m1 augment clip hi 0 n 0.0 0.0 0)
             (r/Err "econ ATE: need both binary treatment arms")))
         (r/Err "econ ATE: invalid nuisance predictions, clipping or limit"))))
 
