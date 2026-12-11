@@ -383,44 +383,71 @@ private func xaAcrRtCoreSlabAlloc() -> Any? {
                     ],
                     [
                         "let",
+                        [["chunk_sz", "i64", ["*", "slot_sz", 256]]],
                         [
-                            ["cur", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0]],
-                            ["end", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0]],
-                            ["drop_m", "i64", 0],
-                            ["chunk_sz", "i64", ["*", "slot_sz", 256]]
-                        ],
-                        [
-                            "if",
-                            ["or", ["==", "cur", 0], ["u>", ["+", "cur", "slot_sz"], "end"]],
+                            "while",
+                            ["==", 1, 1],
                             [
-                                "progn",
+                                "let",
+                                [
+                                    ["cur", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0]],
+                                    ["end", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0]]
+                                ],
+                                [
+                                    "if",
+                                    ["and", ["!=", "cur", 0], ["u<=", ["+", "cur", "slot_sz"], "end"]],
+                                    [
+                                        "progn",
+                                        ["set!", "stk", "cur"],
+                                        ["store", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0, ["+", "cur", "slot_sz"]],
+                                        ["call-void", "rt_spin_unlock", "lk"],
+                                        ["break"]
+                                    ]
+                                ],
+                                [
+                                    "if",
+                                    ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0], 0],
+                                    [
+                                        "progn",
+                                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0, 1],
+                                        ["call-void", "rt_spin_unlock", "lk"],
+                                        [
+                                            "let",
+                                            [["m", "i64", ["sys", "mmap", 0, "chunk_sz", 3, 34, -1, 0]]],
+                                            ["call-void", "rt_acr_pool_lock", "lk"],
+                                            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0, 0],
+                                            [
+                                                "if",
+                                                ["or", ["<=", "m", 0], ["u>", "m", -4096]],
+                                                ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", 0, 0, 0, 0]]
+                                            ],
+                                            ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "m", "chunk_sz"]]],
+                                            ["store", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0, ["+", "m", "chunk_sz"]],
+                                            ["store", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0, ["+", "m", "slot_sz"]],
+                                            ["set!", "stk", "m"],
+                                            ["call-void", "rt_spin_unlock", "lk"],
+                                            ["break"]
+                                        ]
+                                    ]
+                                ],
                                 ["call-void", "rt_spin_unlock", "lk"],
                                 [
                                     "let",
-                                    [["m", "i64", ["sys", "mmap", 0, "chunk_sz", 3, 34, -1, 0]]],
-                                    ["if", ["or", ["<=", "m", 0], ["u>", "m", -4096]], ["ret", 0, 0, 0, 0]],
-                                    ["call-void", "rt_acr_pool_lock", "lk"],
-                                    ["set!", "cur", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0]],
-                                    ["set!", "end", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0]],
+                                    [["spn", "i64", 0]],
                                     [
-                                        "if",
-                                        ["and", ["!=", "cur", 0], ["u<=", ["+", "cur", "slot_sz"], "end"]],
-                                        ["set!", "drop_m", "m"],
+                                        "while",
+                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0], 0],
                                         [
-                                            "progn",
-                                            ["set!", "cur", "m"],
-                                            ["set!", "end", ["+", "m", "chunk_sz"]],
-                                            ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "m", "chunk_sz"]]],
-                                            ["store", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0, "end"]
+                                            "if",
+                                            ["<", "spn", 64],
+                                            ["progn", ["spin-hint"], ["set!", "spn", ["+", "spn", 1]]],
+                                            ["progn", ["sys-void", "sched_yield"], ["set!", "spn", 0]]
                                         ]
                                     ]
-                                ]
+                                ],
+                                ["call-void", "rt_acr_pool_lock", "lk"]
                             ]
-                        ],
-                        ["set!", "stk", "cur"],
-                        ["store", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0, ["+", "cur", "slot_sz"]],
-                        ["call-void", "rt_spin_unlock", "lk"],
-                        ["if", ["!=", "drop_m", 0], ["sys-void", "munmap", "drop_m", "chunk_sz"]]
+                        ]
                     ],
                     [
                         "let",
@@ -452,7 +479,11 @@ private func xaAcrRtCoreSlabRelease() -> Any? {
                     ["b", "i64", ["+", ["+", "stk", "ssz"], 2560]],
                     ["cns", "i64", ["if", ["==", "slab", 0], ["+", "tc", 123008], ["+", "b", 896]]]
                 ],
-                ["if", ["and", ["!=", "ns", 0], ["!=", "ns", "cns"]], ["sys-void", "munmap", "ns", "nsz"]],
+                [
+                    "if",
+                    ["and", ["!=", "ns", 0], ["!=", "ns", "cns"]],
+                    ["call-void", "rt_acr_nur_free", "ns", "nsz"]
+                ],
                 [
                     "if",
                     ["and", ["!=", "rb", 0], ["!=", "rb", ["+", "cns", "nsz"]]],
@@ -513,7 +544,8 @@ private func xaAcrRtCoreSlabRelease() -> Any? {
             [
                 "let",
                 [["p", "ptr", ["i64->ptr", ["sym-addr", "acr_slab_warm_count"]]]],
-                ["store-rel", "i64", "p", 0, ["+", ["load", "i64", "p", 0], "delta"]]
+                ["store-rel", "i64", "p", 0, ["+", ["load", "i64", "p", 0], "delta"]],
+                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_slab_act"]], 0, 1]
             ]
         ],
         [
@@ -685,13 +717,19 @@ private func xaAcrRtCoreSlabIdle() -> Any? {
                     ["nsz", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_bytes"]], 0]],
                     ["slot_sz", "i64", ["+", ["+", "ssz", "nsz"], ["if", ["==", ["arch-id"], 1], 16384, 12288]]],
                     ["pcap", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_pool_cap"]], 0]],
-                    ["keep", "i64", ["if", ["<=", "pcap", 16], 0, 64]],
+                    ["nw_r", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                    [
+                        "keep",
+                        "i64",
+                        ["if", ["<=", "pcap", 16], 0, ["if", [">", "nw_r", 16], ["shl", "nw_r", 2], 64]]
+                    ],
                     ["warm", "i64", ["sym-addr", "acr_slab_warm_count"]],
                     ["lk", "i64", ["sym-addr", "acr_slab_lock"]],
                     ["gb", "i64", ["sym-addr", "acr_slab_batches"]],
                     ["fp", "i64", ["sym-addr", "acr_slab_free"]],
                     ["sp_buf", "i64", ["ptr->i64", ["alloca", 256]]],
-                    ["epfd", "i64", -1]
+                    ["epfd", "i64", -1],
+                    ["trim_ok", "i64", 0]
                 ],
                 xaAcrRtCoreIdleEpfd(),
                 [
@@ -725,9 +763,19 @@ private func xaAcrRtCoreSlabIdle() -> Any? {
                     ]
                 ],
                 [
+                    "if",
+                    [
+                        "or",
+                        [">", ["load-acq", "i64", ["i64->ptr", "warm"], 0], "keep"],
+                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_batches"]], 0], 0]
+                    ],
+                    ["set!", "trim_ok", ["call", "rt_acr_slab_trim_ready"]]
+                ],
+                [
                     "while",
                     [
                         "and",
+                        ["!=", "trim_ok", 0],
                         [">", ["load-acq", "i64", ["i64->ptr", "warm"], 0], "keep"],
                         ["==", ["call", "rt_acr_slab_reclaim_yield", "w", "wseq_s", "dl", "epfd"], 0]
                     ],
@@ -808,12 +856,17 @@ private func xaAcrRtCoreSlabIdle() -> Any? {
                     [
                         ["tlk", "i64", ["sym-addr", "acr_tcp_lock"]],
                         ["tgb", "i64", ["sym-addr", "acr_tcp_batches"]],
-                        ["keep_b", "i64", ["if", ["<=", "pcap", 16], 0, 2]]
+                        [
+                            "keep_b",
+                            "i64",
+                            ["if", ["<=", "pcap", 16], 0, ["if", [">", "nw_r", 16], ["shr", ["+", "nw_r", 15], 4], 2]]
+                        ]
                     ],
                     [
                         "while",
                         [
                             "and",
+                            ["!=", "trim_ok", 0],
                             ["!=", ["load-acq", "i64", ["i64->ptr", "tgb"], 0], 0],
                             ["==", ["call", "rt_acr_slab_reclaim_yield", "w", "wseq_s", "dl", "epfd"], 0]
                         ],
@@ -896,8 +949,22 @@ private func xaAcrRtCoreSlabIdle() -> Any? {
                         ]
                     ]
                 ],
+                [
+                    "if",
+                    ["!=", "trim_ok", 0],
+                    [
+                        "if",
+                        [
+                            "and",
+                            ["<=", ["load-acq", "i64", ["i64->ptr", "warm"], 0], "keep"],
+                            ["==", ["call", "rt_acr_slab_reclaim_yield", "w", "wseq_s", "dl", "epfd"], 0]
+                        ],
+                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_trim_ns"]], 0, 0]
+                    ]
+                ],
                 ["call-void", "rt_acr_msg_pool_trim_idle", "w", "wseq_s", "dl", "epfd"],
-                ["call-void", "rt_acr_old_pool_trim_idle", "w", "wseq_s", "dl", "epfd"]
+                ["call-void", "rt_acr_old_pool_trim_idle", "w", "wseq_s", "dl", "epfd"],
+                ["call-void", "rt_acr_nur_pool_trim_idle", "w", "wseq_s", "dl", "epfd"]
             ]
         ]
     ]
@@ -1018,35 +1085,55 @@ private func xaAcrRtCoreTcPoolGet() -> Any? {
                     ["if", ["!=", "tc", 0], ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", "tc", 0]]]
                 ],
                 [
-                    "let",
-                    [["tc", "i64", ["call", "rt_acr_tc_bump", "cp"]]],
-                    ["if", ["!=", "tc", 0], ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", "tc", 1]]]
-                ],
-                ["call-void", "rt_spin_unlock", "lk"],
-                [
-                    "let",
-                    [["m", "i64", ["sys", "mmap", 0, 4325376, 3, 34, -1, 0]]],
-                    ["if", ["or", ["<=", "m", 0], ["u>", "m", -4096]], ["ret", 0, 0]],
-                    ["call-void", "rt_acr_pool_lock", "lk"],
+                    "while",
+                    ["==", 1, 1],
                     [
                         "let",
-                        [["tc2", "i64", ["call", "rt_acr_tc_bump", "cp"]]],
+                        [["tc", "i64", ["call", "rt_acr_tc_bump", "cp"]]],
+                        ["if", ["!=", "tc", 0], ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", "tc", 1]]]
+                    ],
+                    [
+                        "if",
+                        ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0], 0],
                         [
-                            "if",
-                            ["!=", "tc2", 0],
+                            "progn",
+                            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0, 1],
+                            ["call-void", "rt_spin_unlock", "lk"],
                             [
-                                "progn",
+                                "let",
+                                [["m", "i64", ["sys", "mmap", 0, 4325376, 3, 34, -1, 0]]],
+                                ["call-void", "rt_acr_pool_lock", "lk"],
+                                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0, 0],
+                                [
+                                    "if",
+                                    ["or", ["<=", "m", 0], ["u>", "m", -4096]],
+                                    ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret", 0, 0]]
+                                ],
+                                ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "m", ["or", 4325376, ["shl", 1, 62]]]]],
+                                ["store-rel", "i64", ["i64->ptr", "cp"], 0, ["+", "m", 1]],
                                 ["call-void", "rt_spin_unlock", "lk"],
-                                ["sys-void", "munmap", "m", 4325376],
-                                ["ret", "tc2", 1]
+                                ["ret", "m", 1]
                             ]
                         ]
                     ],
-                    ["impl", ["acr-lib", ["call-void", "rt_acr_lib_track", "m", ["or", 4325376, ["shl", 1, 62]]]]],
-                    ["store-rel", "i64", ["i64->ptr", "cp"], 0, ["+", "m", 1]],
                     ["call-void", "rt_spin_unlock", "lk"],
-                    ["ret", "m", 1]
-                ]
+                    [
+                        "let",
+                        [["spn", "i64", 0]],
+                        [
+                            "while",
+                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0], 0],
+                            [
+                                "if",
+                                ["<", "spn", 64],
+                                ["progn", ["spin-hint"], ["set!", "spn", ["+", "spn", 1]]],
+                                ["progn", ["sys-void", "sched_yield"], ["set!", "spn", 0]]
+                            ]
+                        ]
+                    ],
+                    ["call-void", "rt_acr_pool_lock", "lk"]
+                ],
+                ["ret", 0, 0]
             ]
         ],
         [
@@ -3299,7 +3386,12 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                         [
                             "if",
                             ["==", "gbatch", ["sym-addr", "acr_slab_batches"]],
-                            ["call-void", "rt_acr_slab_warm_add_locked", -32]
+                            ["call-void", "rt_acr_slab_warm_add_locked", -32],
+                            [
+                                "if",
+                                ["==", "gbatch", ["sym-addr", "acr_tcp_batches"]],
+                                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_slab_act"]], 0, 1]
+                            ]
                         ]
                     ]
                 ],
@@ -3366,7 +3458,12 @@ private func xaAcrRtCoreDescriptors() -> Any? {
                     [
                         "if",
                         ["==", "gbatch", ["sym-addr", "acr_slab_batches"]],
-                        ["call-void", "rt_acr_slab_warm_add_locked", 32]
+                        ["call-void", "rt_acr_slab_warm_add_locked", 32],
+                        [
+                            "if",
+                            ["==", "gbatch", ["sym-addr", "acr_tcp_batches"]],
+                            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_slab_act"]], 0, 1]
+                        ]
                     ],
                     ["call-void", "rt_spin_unlock", "glock"]
                 ]
@@ -4848,16 +4945,22 @@ private func xaAcrRtCoreIoWake() -> Any? {
                     ],
                     ["if", ["or", ["<", "wid", 0], [">=", "wid", "nsh"]], ["ret", 0]],
                     [
-                        "let",
-                        [["sh", "i64", ["+", "shs", ["shl", "wid", 7]]]],
+                        "let*",
+                        [
+                            ["sh", "i64", ["+", "shs", ["shl", "wid", 7]]],
+                            ["r", "i64", ["load-acq", "i64", ["i64->ptr", "sh"], 48]]
+                        ],
+                        ["if", [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0], ["ret", 1]],
+                        ["if", ["==", "r", 0], ["ret", 0]],
                         [
                             "ret",
                             [
                                 "if",
                                 [
                                     "or",
-                                    [">", ["load-acq", "i64", ["i64->ptr", "sh"], 32], 0],
-                                    ["!=", ["load-acq", "i64", ["i64->ptr", "sh"], 48], 0]
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 232], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 392], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0]
                                 ],
                                 1,
                                 0
@@ -5283,6 +5386,13 @@ private func xaAcrRtCoreCapPool() -> Any? {
                             "progn",
                             ["store", "i64", ["i64->ptr", "fp"], 0, ["load", "i64", ["i64->ptr", "hd"], 0]],
                             ["store", "i64", ["i64->ptr", "cp"], 0, ["-", ["load", "i64", ["i64->ptr", "cp"], 0], 1]],
+                            [
+                                "store-rel",
+                                "i64",
+                                ["i64->ptr", ["sym-addr", "acr_cap_act"]],
+                                0,
+                                ["+", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0], 1]
+                            ],
                             ["call-void", "rt_spin_unlock", "lk"],
                             ["ret", "hd"]
                         ]
@@ -5323,7 +5433,7 @@ private func xaAcrRtCoreCapPool() -> Any? {
                             "let",
                             [
                                 ["mslot", "i64", ["call", "rt_acr_mag_slot", 127520]],
-                                ["wcap", "i64", ["if", ["<", "pcap", 4], "pcap", 4]]
+                                ["wcap", "i64", ["if", ["<", "pcap", 16], "pcap", 16]]
                             ],
                             [
                                 "if",
@@ -5346,12 +5456,14 @@ private func xaAcrRtCoreCapPool() -> Any? {
                             ]
                         ],
                         [
-                            "let",
+                            "let*",
                             [
                                 ["lk", "i64", ["sym-addr", "acr_cap_lock"]],
                                 ["fp", "i64", ["sym-addr", "acr_cap_free"]],
                                 ["cp", "i64", ["sym-addr", "acr_cap_cnt"]],
-                                ["gcap", "i64", ["if", ["<", "pcap", 128], "pcap", 128]]
+                                ["nw_c", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                                ["gmax", "i64", ["if", [">", "nw_c", 16], ["shl", "nw_c", 4], 256]],
+                                ["gcap", "i64", ["if", ["<", "pcap", 16], "pcap", "gmax"]]
                             ],
                             ["call-void", "rt_spin_lock", "lk"],
                             [
@@ -5365,6 +5477,13 @@ private func xaAcrRtCoreCapPool() -> Any? {
                                         ["store", "i64", ["i64->ptr", "base"], 0, ["load", "i64", ["i64->ptr", "fp"], 0]],
                                         ["store", "i64", ["i64->ptr", "fp"], 0, "base"],
                                         ["store", "i64", ["i64->ptr", "cp"], 0, ["+", "gcnt", 1]],
+                                        [
+                                            "store-rel",
+                                            "i64",
+                                            ["i64->ptr", ["sym-addr", "acr_cap_act"]],
+                                            0,
+                                            ["+", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0], 1]
+                                        ],
                                         ["call-void", "rt_spin_unlock", "lk"],
                                         ["ret"]
                                     ]
@@ -5395,6 +5514,17 @@ private func xaAcrRtCoreCapPool() -> Any? {
                     ["mslot", "i64", ["+", ["load", "i64", ["i64->ptr", "w"], 48], 127520]]
                 ],
                 xaAcrRtCoreIdleEpfd(),
+                [
+                    "if",
+                    [
+                        "and",
+                        [">", "keep", 0],
+                        ["<=", ["load", "i64", ["i64->ptr", "mslot"], 8], "keep"],
+                        ["<=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_cap_cnt"]], 0], "keep"]
+                    ],
+                    ["progn", ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0], ["ret"]]
+                ],
+                ["if", ["and", [">", "keep", 0], ["==", ["call", "rt_acr_cap_trim_ready"], 0]], ["ret"]],
                 [
                     "while",
                     [
@@ -5472,6 +5602,16 @@ private func xaAcrRtCoreCapPool() -> Any? {
                                 ]
                             ]
                         ]
+                    ],
+                    [
+                        "if",
+                        [
+                            "and",
+                            [">", "keep", 0],
+                            ["<=", ["load-acq", "i64", ["i64->ptr", "cp"], 0], "keep"],
+                            ["<=", ["load", "i64", ["i64->ptr", "mslot"], 8], "keep"]
+                        ],
+                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0]
                     ]
                 ],
                 ["ret"]

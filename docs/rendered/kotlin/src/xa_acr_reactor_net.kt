@@ -3117,7 +3117,8 @@ private fun xaAcrReactorTcpWriteRoutines(): Any? {
                                 listOf("!=", listOf("and", "st", 2097151L), 0L),
                                 listOf("==", listOf("and", "st", 6291456L), 4194304L),
                                 listOf("==", listOf("and", listOf("shr", "st", 54L), 511L), listOf("+", "wid", 1L)),
-                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ep"), 0L), listOf("shr", "th", 20L))
+                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ep"), 0L), listOf("shr", "th", 20L)),
+                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ep"), 40L), 0L)
                             ),
                             listOf(
                                 "let",
@@ -3271,20 +3272,43 @@ private fun xaAcrReactorTcpWriteRoutines(): Any? {
                                 listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122896L)), 0L),
                                 0L
                             )
-                        )
+                        ),
+                        listOf(
+                            "on",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_uring_pbuf_on")), 0L)
+                        ),
+                        listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("-", "dw", 2L)), 8L))
                     ),
                     listOf(
                         "if",
                         listOf(
                             "and",
                             listOf("!=", "cw", 0L),
-                            listOf(
-                                "==",
-                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_uring_pbuf_on")), 0L),
-                                0L
-                            ),
                             listOf(">=", "th", 1048576L),
-                            listOf("u<", "th", 1152921504606846976L)
+                            listOf("u<", "th", 1152921504606846976L),
+                            listOf(
+                                "or",
+                                listOf("==", "on", 0L),
+                                listOf(
+                                    "and",
+                                    listOf("==", listOf("and", "on", 65536L), 0L),
+                                    listOf("<=", "slen", 65536L),
+                                    listOf(
+                                        "or",
+                                        listOf("<", "slen", 16384L),
+                                        listOf(
+                                            "==",
+                                            listOf(
+                                                "and",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_uring_p3_ok")), 0L),
+                                                4L
+                                            ),
+                                            0L
+                                        )
+                                    )
+                                )
+                            )
                         ),
                         listOf("tailcall", "rt_acr_tcp_write_pinned", "th", "data_str", "tmo_ms", "pins", "cw")
                     ),

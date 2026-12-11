@@ -2224,6 +2224,7 @@ private func xaAcrLibStopRoutines() -> Any? {
                                     ["store", "i64", ["i64->ptr", ["+", "tc", 127600]], 0, 0],
                                     ["store", "i64", ["i64->ptr", ["+", "tc", 127600]], 8, 0],
                                     ["call-void", "rt_acr_lib_drain_old_mags", "tc"],
+                                    ["call-void", "rt_acr_lib_drain_nur_mags", "tc"],
                                     ["call-void", "rt_acr_lib_zero_words", ["+", "tc", 127616], 22],
                                     ["call-void", "rt_lib_tc_free", "tc"],
                                     ["if", ["!=", "etc", 0], ["call-void", "rt_pal_munmap_raw", "etc", 131072]]
@@ -2465,6 +2466,44 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
         ],
         [
             "routine",
+            "rt_acr_lib_drain_nur_mags",
+            [["tc", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard", "no-tc"],
+            [
+                "let",
+                [["b", "i64", 0]],
+                [
+                    "while",
+                    ["<", "b", 4],
+                    [
+                        "let*",
+                        [
+                            ["mslot", "i64", ["+", "tc", ["+", 130176, ["shl", "b", 4]]]],
+                            ["hd", "i64", ["load", "i64", ["i64->ptr", "mslot"], 0]],
+                            ["sz", "i64", ["shl", 32768, "b"]]
+                        ],
+                        ["store", "i64", ["i64->ptr", "mslot"], 0, 0],
+                        ["store", "i64", ["i64->ptr", "mslot"], 8, 0],
+                        [
+                            "while",
+                            ["!=", "hd", 0],
+                            [
+                                "let",
+                                [["nx", "i64", ["load", "i64", ["i64->ptr", "hd"], 0]]],
+                                ["call-void", "rt_pal_munmap_raw", "hd", "sz"],
+                                ["set!", "hd", "nx"]
+                            ]
+                        ]
+                    ],
+                    ["set!", "b", ["+", "b", 1]]
+                ],
+                ["ret"]
+            ]
+        ],
+        [
+            "routine",
             "rt_acr_lib_free_sched",
             nil,
             "->",
@@ -2564,6 +2603,7 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                 ],
                 ["call-void", "rt_acr_msg_pool_drain"],
                 ["call-void", "rt_acr_old_pool_drain"],
+                ["call-void", "rt_acr_nur_pool_drain"],
                 ["tailcall", "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -2601,6 +2641,14 @@ private func xaAcrLibGateRoutines() -> Any? {
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_batches"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cold_pages"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_warm_count"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_act"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_trim_seen"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_trim_ns"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_seen"]], 0, 0],
+            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_free"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_ptr"]], 0, 0],
             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_end"]], 0, 0],
@@ -2882,6 +2930,7 @@ func xaAcrLibExpectedSigs() -> Any? {
         ["rt_acr_lib_zero_words", ["i64", "i64"], nil],
         ["rt_acr_lib_drain_cap_list", ["i64"], nil],
         ["rt_acr_lib_drain_old_mags", ["i64"], nil],
+        ["rt_acr_lib_drain_nur_mags", ["i64"], nil],
         ["rt_acr_lib_free_sched", nil, nil],
         ["rt_acr_lib_reset_sched", nil, nil],
         ["rt_acr_lib_precheck", nil, ["i64"]],
