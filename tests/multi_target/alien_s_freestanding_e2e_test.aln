@@ -204,6 +204,10 @@
       (list irv "--target" "x86-64-none" "--air-file" (cat d "/c_x64.mir")))
     (e2e-fail "L-c: alien-ir-verify rejects duplicate --target flag" "duplicate --target"
       (list irv "--target" "x86-64-none" "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/c_x64.mir")))
+    (e2e-fail "L2-dup: build/alien rejects duplicate --target flag" "duplicate --target"
+      (list alien "--target" "x86-64-none" "--target" "aarch64-none" "--file" core-f "--out-bin" (cat d "/dup.bin")))
+    (e2e-fail "L4: alien-ir-verify rejects hosted --target with --strict-unpriv --allow-priv-isa" "freestanding *-none --target"
+      (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-priv-isa" "--air-file" (cat d "/c_x64.mir")))
     (e2e-fail "L5: build/alien rejects --ir-verify-bin without --verify-ir" "--verify-ir"
       (list alien "--target" "x86-64-none" "--file" core-f "--out-bin" (cat d "/l5.bin") "--ir-verify-bin" irv))
     (e2e-fail "L6: build/alien --lean --alien-s rejects --lean-out alias" "accepts only --out"
@@ -838,6 +842,136 @@
       (check-footprint-rec "migrated footprint --audit-t0 aarch64-none (4 leaves)"
         (get (cdr pt0) "aarch64_none") "layer1_t0_audited" 4))))
 
+;; Build AArch64 _start runner executing all 5 multi-exit ISR leaves of isr_atomics_fixture.aln and checking x9 preservation.
+(def- build-a64-isr-atomics-runner ((sm (map str any))) -> (list i64)
+  (let* ((st (cons nil 0))
+         ;; Seed caller-saved x9 with sentinel 12345 to verify every multi-exit ISR leaf preserves x9 intact.
+         (st (a64-emit st (a64-load-imm 9 12345)))
+         ;; isr_spin_trylock: short slice -> -1; acquire -> 1; already held -> 0
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 4))))
+         (st (a64-emit-bl st sm "isr_spin_trylock"))
+         (st (a64-emit st (a64-assert-eq 0 -1 1)))
+         (st (a64-emit st (a64-assert-eq 9 12345 2)))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 8))))
+         (st (a64-emit-bl st sm "isr_spin_trylock"))
+         (st (a64-emit st (a64-assert-eq 0 1 3)))
+         (st (a64-emit-chk64 st 5242880 1 4))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 8))))
+         (st (a64-emit-bl st sm "isr_spin_trylock"))
+         (st (a64-emit st (a64-assert-eq 0 0 5)))
+         ;; isr_spin_lock_wait: timeout while held -> 0; unlock -> 0; wait acquires -> 1
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 8) (a64-load-imm 2 3))))
+         (st (a64-emit-bl st sm "isr_spin_lock_wait"))
+         (st (a64-emit st (a64-assert-eq 0 0 6)))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 4))))
+         (st (a64-emit-bl st sm "isr_spin_unlock"))
+         (st (a64-emit st (a64-assert-eq 0 -1 7)))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 8))))
+         (st (a64-emit-bl st sm "isr_spin_unlock"))
+         (st (a64-emit st (a64-assert-eq 0 0 8)))
+         (st (a64-emit-chk64 st 5242880 0 9))
+         (st (a64-emit st (append (a64-load-imm 0 5242880) (a64-load-imm 1 8) (a64-load-imm 2 3))))
+         (st (a64-emit-bl st sm "isr_spin_lock_wait"))
+         (st (a64-emit st (a64-assert-eq 0 1 10)))
+         ;; isr_counter_inc & isr_counter_read at 0x500100 (5243136)
+         (st (a64-emit st (append (a64-load-imm 0 5243136) (a64-load-imm 1 8) (a64-load-imm 2 7))))
+         (st (a64-emit-bl st sm "isr_counter_inc"))
+         (st (a64-emit st (a64-assert-eq 0 0 11)))
+         (st (a64-emit st (append (a64-load-imm 0 5243136) (a64-load-imm 1 8) (a64-load-imm 2 3))))
+         (st (a64-emit-bl st sm "isr_counter_inc"))
+         (st (a64-emit st (a64-assert-eq 0 7 12)))
+         (st (a64-emit st (append (a64-load-imm 0 5243136) (a64-load-imm 1 8))))
+         (st (a64-emit-bl st sm "isr_counter_read"))
+         (st (a64-emit st (a64-assert-eq 0 10 13)))
+         (st (a64-emit st (append (a64-load-imm 0 5243136) (a64-load-imm 1 4))))
+         (st (a64-emit-bl st sm "isr_counter_read"))
+         (st (a64-emit st (a64-assert-eq 0 -1 14)))
+         ;; Verify x9 sentinel survived all 5 multi-exit ISR leaves
+         (st (a64-emit st (a64-assert-eq 9 12345 15)))
+         ;; exit_group(0)
+         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793))))
+    (reverse (car st))))
+
+;; Build AArch64 _start runner testing tail-position call-leaf l1(41)==42 and l1(-1)==0.
+(def- build-a64-tail-call-runner ((sm (map str any))) -> (list i64)
+  (let* ((st (cons nil 0))
+         (st (a64-emit st (a64-load-imm 0 41)))
+         (st (a64-emit-bl st sm "l1"))
+         (st (a64-emit st (a64-assert-eq 0 42 1)))
+         (st (a64-emit st (a64-load-imm 0 -1)))
+         (st (a64-emit-bl st sm "l1"))
+         (st (a64-emit st (a64-assert-eq 0 0 2)))
+         (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793))))
+    (reverse (car st))))
+
+;; Compile and verify tail-position call-leaf at one optimization level (`-O1` or `-O2`) on both targets with live runs.
+(def- test-tail-call-level ((alien str) (irv str) (d str) (tf str) (opt str) (tag str)) -> bool (!io !fs !exec)
+  (let* ((x-o (cat d "/tc_x64_" tag ".o"))
+         (x-h (cat d "/tc_x64_" tag ".h"))
+         (a-b (cat d "/tc_a64_" tag ".bin"))
+         (a-s (cat d "/tc_a64_" tag ".json"))
+         (gcc (sh/which "gcc"))
+         (qemu (e2e-find-qemu-a64)))
+    (e2e-ok (cat "M1: tail call-leaf x86-64-none " opt " (.o/.elf/.bin + --verify-ir)")
+      (list alien "--target" "x86-64-none" opt "--file" tf
+            "--out-obj" x-o "--out-elf" (cat d "/tc_x64_" tag ".elf") "--out-bin" (cat d "/tc_x64_" tag ".bin")
+            "--emit-header" x-h "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok (cat "M1: tail call-leaf aarch64-none " opt " (.o/.elf/.bin + --verify-ir)")
+      (list alien "--target" "aarch64-none" opt "--file" tf "--leaf-align" "4"
+            "--out-obj" (cat d "/tc_a64_" tag ".o") "--out-elf" (cat d "/tc_a64_" tag ".elf") "--out-bin" a-b
+            "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
+    (if (and (equal (e2e-host-arch) "x86_64") (stringp gcc))
+      (let ((c-src (cat d "/tc_" tag ".c"))
+            (c-exe (cat d "/tc_" tag)))
+        (write-file c-src
+          (cat "#include <stdint.h>\n#include \"tc_x64_" tag ".h\"\n"
+               "int main(void) { return (l1(41) == 42 && l1(-1) == 0 && l0(10) == 11) ? 0 : 1; }\n"))
+        (e2e-ok (cat "M1: tail call-leaf x86-64 C99 link " opt)
+          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe))
+        (e2e-ok (cat "M1: tail call-leaf live x86-64 execution " opt) (list c-exe)))
+      (print (cat "[SKIP] M1 live x86-64 tail call-leaf " opt ": host/gcc unavailable")))
+    (if (null qemu)
+      (print (cat "[SKIP] M1 live qemu-aarch64 tail call-leaf " opt ": qemu-aarch64 not found"))
+      (let ((r-elf (cat d "/run_tc_a64_" tag ".elf")))
+        (write-a64-runner-elf r-elf (build-a64-tail-call-runner (e2e-parse-json a-s)) (read-file a-b))
+        (sys-exec (list "/bin/chmod" "+x" r-elf) "")
+        (e2e-ok (cat "M1: tail call-leaf live qemu-aarch64 execution " opt) (list qemu r-elf))))
+    t))
+
+;; Test 8: H1 multi-exit ISR leaves (isr_multi + isr_atomics_fixture.aln + live qemu-aarch64) & M1 tail call-leaf (-O1/-O2).
+(def- test-isr-multi-and-tail-call ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/t8"))
+         (mf (cat d "/isr_multi.aln"))
+         (tf (cat d "/tail_leaf.aln"))
+         (fix "bench/verify/alien_s/isr_atomics_fixture.aln")
+         (a-bin (cat d "/isr_fix_a64.bin"))
+         (a-sym (cat d "/isr_fix_a64.json"))
+         (qemu (e2e-find-qemu-a64)))
+    (sh/mkdir-p d)
+    (write-file mf
+      "(def isr_multi ((s (slice u8))) -> i64 (attrs isr)\n  (if (< (len s) 8) (return -1))\n  (return 0))\n")
+    (write-file tf
+      "(def l0 ((x i64)) -> i64 (return (+ x 1)))\n(def l1 ((x i64)) -> i64 (return (call-leaf l0 x)))\n")
+    (e2e-ok "H1: isr_multi x86-64-none + --verify-ir"
+      (list alien "--target" "x86-64-none" "--file" mf "--out-obj" (cat d "/im_x64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok "H1: isr_multi aarch64-none + --verify-ir"
+      (list alien "--target" "aarch64-none" "--file" mf "--out-obj" (cat d "/im_a64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok "H1: isr_atomics_fixture.aln (5 ISR leaves) x86-64-none + --verify-ir"
+      (list alien "--target" "x86-64-none" "--file" fix "--out-obj" (cat d "/isr_fix_x64.o") "--verify-ir" "--ir-verify-bin" irv))
+    (e2e-ok "H1: isr_atomics_fixture.aln (5 ISR leaves) aarch64-none + --verify-ir"
+      (list alien "--target" "aarch64-none" "--file" fix "--leaf-align" "4"
+            "--out-obj" (cat d "/isr_fix_a64.o") "--out-bin" a-bin "--emit-symmap" a-sym
+            "--verify-ir" "--ir-verify-bin" irv))
+    (if (null qemu)
+      (print "[SKIP] H1 live qemu-aarch64 isr_atomics_fixture.aln: qemu-aarch64 not found")
+      (let ((r-elf (cat d "/run_isr_fix_a64.elf")))
+        (write-a64-runner-elf r-elf (build-a64-isr-atomics-runner (e2e-parse-json a-sym)) (read-file a-bin))
+        (sys-exec (list "/bin/chmod" "+x" r-elf) "")
+        (e2e-ok "H1: live qemu-aarch64 isr_atomics_fixture.aln (all 5 ISR leaves + x9 preservation)" (list qemu r-elf))))
+    (test-tail-call-level alien irv d tf "-O1" "o1")
+    (test-tail-call-level alien irv d tf "-O2" "o2")
+    t))
+
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien (e2e-bin "ALIEN_CLI" "./build/alien"))
@@ -852,6 +986,7 @@
     (test-a64-live-qemu alien irv dir core-f)
     (test-stage1-and-hal-priv alien irv dir)
     (test-migrated-footprint dir)
+    (test-isr-multi-and-tail-call alien irv dir)
     (sh/rm-rf dir)
     (print "[OK] Track A freestanding E2E integration suite passed!")
     0))

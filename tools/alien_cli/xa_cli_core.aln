@@ -1474,15 +1474,17 @@
 (def xac-target-expected-msg () -> str
   "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none")
 
-;; Consume and normalize the --target flag against all supported canonical triples and aliases.
+;; Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
-  (if (null rest)
-    (cons nil (cat "missing value for --target (" (xac-target-expected-msg) ")"))
-    (let* ((tgt (car rest))
-           (canon (xac-normalize-target tgt)))
-      (if (null canon)
-        (cons nil (cat "invalid --target value: " tgt " (" (xac-target-expected-msg) ")"))
-        (xac-parse-args-loop (cdr rest) (put (put opts "target" canon) "target-set" t))))))
+  (cond
+    ((get opts "target-set") (cons nil "duplicate --target flag"))
+    ((null rest) (cons nil (cat "missing value for --target (" (xac-target-expected-msg) ")")))
+    (t
+     (let* ((tgt (car rest))
+            (canon (xac-normalize-target tgt)))
+       (if (null canon)
+         (cons nil (cat "invalid --target value: " tgt " (" (xac-target-expected-msg) ")"))
+         (xac-parse-args-loop (cdr rest) (put (put opts "target" canon) "target-set" t)))))))
 
 ;; Consume and validate --android-api <N> (Android API level 21..99; 64-bit NDK targets start at API 21).
 (def xac-take-android-api ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
