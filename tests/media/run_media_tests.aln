@@ -32,6 +32,7 @@
         (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
         (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
         (list "tests/media/r4_simd_test.aln" "MEDIA_R4_SIMD_OK")
+        (list "tests/media/r5_simd_test.aln" "MEDIA_R5_SIMD_OK")
         (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")
         (list "tests/media/exif_test.aln" "MEDIA_EXIF_OK")
         (list "tests/media/webp_vp8_enc_test.aln" "MEDIA_WEBP_VP8_ENC_OK")
@@ -202,7 +203,9 @@
          ""
          "malformed MEDIA_WEBP_VP8_OK record"))
       ((equal marker "MEDIA_R4_SIMD_OK")
-       (if (and (fx= (length ws) 2) (fx= (len (nth 1 ws)) 64)) "" "malformed MEDIA_R4_SIMD_OK record"))
+       (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R4_SIMD_OK record"))
+      ((equal marker "MEDIA_R5_SIMD_OK")
+       (if (and (fx= (length ws) 2) (hex64? (nth 1 ws))) "" "malformed MEDIA_R5_SIMD_OK record"))
       ((equal marker "MEDIA_R5_POOL_CAP_OK")
        (if (keys-exact? (cdr ws) (list "threads" "sum" "fut")) "" "fields are not exactly threads= sum= fut="))
       ((equal marker "MEDIA_ORACLES_OK")
@@ -255,6 +258,8 @@
                       (list (cat "MEDIA_PNG_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=" t64) "MEDIA_PNG_MUTANTS_OK" nil)
                       (list (cat "MEDIA_VP8L_MUTANTS_OK n=2000 seed=20261208 ok=133 err=1867 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_VP8L_MUTANTS_OK" nil)
                       (list (cat "MEDIA_VP8L_MUTANTS_OK n=2000 seed=20261209 ok=133 err=1867 huffman=1,3,4 transcript=" t64 " set=" t64 " outcomes=" t64) "MEDIA_VP8L_MUTANTS_OK" t)
+                      (list (cat "MEDIA_R5_SIMD_OK " t64) "MEDIA_R5_SIMD_OK" t)
+                      (list "MEDIA_R5_SIMD_OK bad" "MEDIA_R5_SIMD_OK" nil)
                       (list "MEDIA_CHARTS_OK 7 generated files are fresh" "MEDIA_CHARTS_OK" t)))
          (bad (count-wrong cases g 0)))
     (cond ((not (equal (terminal-record "x\n\"MEDIA_GOLDEN_OK a=1\"\n") "MEDIA_GOLDEN_OK a=1"))
@@ -329,6 +334,7 @@
     (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
     (let* ((caps (cond
                    ((equal file "tests/media/r4_simd_test.aln") "io,fs,try")
+                   ((equal file "tests/media/r5_simd_test.aln") "io,try")
                    ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
                    (t "io,fs")))
            (r (sh/exec-cmd (append (list (timeout-path) secs alien)
@@ -935,6 +941,77 @@
           (t (progn (print (cat "[PASS] r4_simd_test dispatch + sandbox: avx2==ssse3==scalar " d0 " + mode-2 immutability & fuel"))
                     (list 0 0))))))))
 
+;; Runs one R5 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
+(def- r5-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
+  (let* ((env (if (fx> (len env-val) 0) (list (cons "ALIEN_NO_HW_MEDIA" env-val)) nil))
+         (r (sh/exec-in-dir "." env (list (timeout-path) "180" bin "--call" "main") ""))
+         (rec (terminal-record (at r 1)))
+         (ws (words rec 0 nil)))
+    (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R5_SIMD_OK") (hex64? (nth 1 ws)))
+      (nth 1 ws)
+      (progn (print (cat "[FAIL] r5_simd_test env ALIEN_NO_HW_MEDIA=" (if (fx= (len env-val) 0) "<unset>" env-val) " (rc=" (str (at r 0)) ")"))
+             (show (at r 1) (at r 2)) ""))))
+
+;; Pure sandbox mode-2 probe source (no !try/!io) testing R5 immutability and 1080p fuel exhaustion.
+(def- r5-sandbox-probe-src () -> str
+  (cat
+    "(def main-sb-ok () -> str\n"
+    "  (let* ((raw (u8-vec-make 64 11))\n"
+    "         (prev (u8-vec-make 64 22))\n"
+    "         (u0 (u8-vec-make 256 120))\n"
+    "         (i0 (i32-vec-make 64 17))\n"
+    "         (w0 (i64-vec-make 128 99))\n"
+    "         (q1 (i64-vec-make 64 4))\n"
+    "         (r-png (u8-vec-png-unfilter-row 4 4 u0 0 raw 0 prev 0 64))\n"
+    "         (r-vp8l (i32-vec-vp8l-xform 0 i0 0 i0 0 64))\n"
+    "         (r-idct (i32-vec-jpeg-idct8x8 i0 0 4 w0 0))\n"
+    "         (r-fdct (i64-vec-jpeg-fdct8x8 w0 64 u0 0 16 q1 0))\n"
+    "         (r-lpf (u8-vec-vp8-lpf 0 (u8-vec-set u0 128 130) 128 16 16 1315841)))\n"
+    "    (if (and (fx= (u8-vec-ref u0 0) 120) (fx= (i32-vec-ref i0 0) 17) (fx= (i64-vec-ref w0 0) 99)\n"
+    "             (not (fx= (u8-vec-ref r-png 0) 120)) (fx>= (i32-vec-ref r-vp8l 0) -2147483648)\n"
+    "             (fx>= (i32-vec-ref r-idct 0) -2147483648) (fx>= (i64-vec-ref r-fdct 0) 0)\n"
+    "             (fx>= (u8-vec-ref r-lpf 128) 0))\n"
+    "      \"R5_SB_OK\"\n"
+    "      (error \"R5_SB_FAIL\"))))\n"
+    "(def main-sb-fuel () -> str\n"
+    "  (let* ((rb 7680)\n"
+    "         (dst (u8-vec-make rb 0))\n"
+    "         (raw (u8-vec-make rb 1))\n"
+    "         (prev (u8-vec-make rb 2))\n"
+    "         (out (u8-vec-png-unfilter-row 4 4 dst 0 raw 0 prev 0 rb)))\n"
+    "    (str (u8-vec-ref out 0))))\n"))
+
+;; Runs R5 dispatch parity across AVX2 (default), SSSE3 (ALIEN_NO_HW_MEDIA=2), and scalar (ALIEN_NO_HW_MEDIA=1),
+;; plus --sandbox mode-2 immutability and 1080p fuel exhaustion checks. Returns (failures skips).
+(def- r5-env-and-sandbox-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((wdir (sh/path-join tmp "r5simdenv"))
+         (_ (sh/mkdir-p wdir))
+         (bin (sh/path-join wdir "r5_simd_env"))
+         (sb-src (sh/path-join wdir "r5_sb_probe.aln"))
+         (_ (write-file sb-src (r5-sandbox-probe-src)))
+         (b (build-quiet alien (list "-O2") "tests/media/r5_simd_test.aln" bin "180")))
+    (if (fx> (len (nth 0 b)) 0)
+      (progn (print (cat "[FAIL] r5 env/sandbox build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+      (let* ((d0 (r5-env-run bin ""))
+             (d2 (r5-env-run bin "2"))
+             (d1 (r5-env-run bin "1"))
+             (sb-ok (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                       "--max-steps" "500000" "--max-bytes" "16777216" "--run" "main-sb-ok") ""))
+             (sb-fuel (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                         "--max-steps" "50" "--max-bytes" "16777216" "--run" "main-sb-fuel") "")))
+        (cond
+          ((or (fx= (len d0) 0) (fx= (len d2) 0) (fx= (len d1) 0)) (list 1 0))
+          ((or (not (equal d0 d2)) (not (equal d0 d1)))
+           (progn (print (cat "[FAIL] r5_simd_test dispatch digest mismatch: avx2=" d0 " ssse3=" d2 " scalar=" d1)) (list 1 0)))
+          ((not (and (= (at sb-ok 0) 0) (equal (terminal-record (at sb-ok 1)) "R5_SB_OK")))
+           (progn (print (cat "[FAIL] r5_simd_test --sandbox main-sb-ok (rc=" (str (at sb-ok 0)) ")"))
+                  (show (at sb-ok 1) (at sb-ok 2)) (list 1 0)))
+          ((= (at sb-fuel 0) 0)
+           (progn (print "[FAIL] r5_simd_test --sandbox main-sb-fuel unexpectedly succeeded under --max-steps 50")
+                  (show (at sb-fuel 1) (at sb-fuel 2)) (list 1 0)))
+          (t (progn (print (cat "[PASS] r5_simd_test dispatch + sandbox: avx2==ssse3==scalar " d0 " + mode-2 immutability & fuel"))
+                    (list 0 0))))))))
+
 ;; Checks one ALIEN_POOL_MAX_WORKERS setting in an isolated child; returns (fails skips ref-sum ref-fut).
 (def- r5-cap-step ((bin str) (cases (list (list str))) (ref-sum str) (ref-fut str) (fails i64) (skips i64)) -> (list i64) (!io !fs-ro !exec)
   (if (null cases)
@@ -1049,6 +1126,7 @@
          (rs (sh/run-parallel 5 (suite-specs self alien tmp full (suites) nil)))
          (fs (collect rs (if full "full" "fast") 0 0))
          (r4e (r4-env-and-sandbox-check alien tmp))
+         (r5s (r5-env-and-sandbox-check alien tmp))
          (r5e (r5-pool-cap-matrix-check alien tmp))
          (sdkc (sdk-c-check alien tmp))
          (rsl (routing-scale alien tmp full))
@@ -1062,10 +1140,10 @@
          (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))))))
+         (c1 (+ (nth 0 r4e) (+ (nth 0 r5s) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
-         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct))))))))))))))))
+         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5s) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))))))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
       ((> skips 0)
