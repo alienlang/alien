@@ -1029,6 +1029,10 @@
 
       ;; Clean shutdown of all surviving nodes
       (stop-all-nodes survivors)
+      (assert-ok "swim-dead-retention-ns clamps 61-bit overflow"
+        (fx> (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 100000000000 3 3)) 0))
+      (assert-ok "swim-dead-retention-ns clamps negative timeout"
+        (fx= (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 -5 3 3)) 0))
       t)))
 
 ;; Entry point: run randomized CRDT property tests and live 5-node SWIM cluster tests.

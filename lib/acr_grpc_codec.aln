@@ -12,6 +12,7 @@
     gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len
     header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok)
   (import acr_h2 :as h2)
+  (import http1_lex :as h1x)
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status Mapping
@@ -165,13 +166,16 @@
         nil
         (b64-dec-loop s 0 n 0 0 nil))))
 
-  ;; Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+  ;; Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
   (def parse-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((c (byte s i)))
         (if (and (fx>= c 48) (fx<= c 57))
-          (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          (let ((d (fx- c 48)))
+            (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+              -1
+              (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d))))
           -1))))
 
   ;; Ceiling division for non-negative operands.
@@ -418,12 +422,17 @@
   (def- pseudo-scheme-ok ((s str)) -> bool
     (and (fx> (len s) 0) (ascii-alpha-p (byte s 0)) (pseudo-scheme-loop s 1 (len s))))
 
-  ;; True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+  ;; True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
   (def- pseudo-authority-ok ((a str)) -> bool
-    (let ((n (len a)))
-      (and (fx> n 0) (path-ok-loop a 0 n)
-           (fx< (bytes-find-byte a 0 64) 0) (fx< (bytes-find-byte a 0 47) 0)
-           (fx< (bytes-find-byte a 0 63) 0) (fx< (bytes-find-byte a 0 35) 0))))
+    (and (fx> (len a) 0) (h1x/valid-host-value? a)))
+
+  ;; True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+  (def- gs-forbidden-trailer-p ((k str)) -> bool
+    (or (equal k "content-length") (equal k "host") (equal k "te")))
+
+  ;; Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+  (def- gs-parse-clen ((v str)) -> i64
+    (if (fx= (len v) 0) -1 (parse-digits v 0 (len v) 0)))
 
   ;; True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
   (def- pseudo-path-ok ((method str) (scheme str) (path str)) -> bool
@@ -468,7 +477,23 @@
              (t (gs-parse-hdrs (cdr pairs) trailers-p nil (gsreqhdrs-with-pseudo r (put ps k v)) frags))))
           ((not (hn-ok-loop k 0 (len k))) (make-gsreqhdrs-err ps hs "invalid header name"))
           ((conn-specific-p k) (make-gsreqhdrs-err ps hs (cat "connection-specific header " k)))
-          ((and (equal k "te") (not (equal v "trailers"))) (make-gsreqhdrs-err ps hs "te other than trailers"))
+          ((and trailers-p (gs-forbidden-trailer-p k)) (make-gsreqhdrs-err ps hs (cat "forbidden trailer header " k)))
+          ((equal k "te")
+           (if (or (not (equal v "trailers")) (has frags "te"))
+             (make-gsreqhdrs-err ps hs "te other than single trailers")
+             (gs-parse-hdrs (cdr pairs) trailers-p t r (put frags k (list v)))))
+          ((and (not trailers-p) (equal k "host"))
+           (if (or (has frags "host") (not (pseudo-authority-ok v)))
+             (make-gsreqhdrs-err ps hs "duplicate or invalid host header")
+             (gs-parse-hdrs (cdr pairs) trailers-p t r (put frags k (list v)))))
+          ((and (not trailers-p) (equal k "content-length"))
+           (let ((n (gs-parse-clen v))
+                 (prev (get-or frags "content-length" nil)))
+             (cond
+               ((fx< n 0) (make-gsreqhdrs-err ps hs "invalid content-length"))
+               ((and (not (null prev)) (not (fx= (gs-parse-clen (car prev)) n)))
+                (make-gsreqhdrs-err ps hs "conflicting content-length"))
+               (t (gs-parse-hdrs (cdr pairs) trailers-p t r (if (null prev) (put frags k (list v)) frags))))))
           (t
            (let* ((prev (get-or frags k nil))
                   (parts (if (null prev) (list v) (cons v (cons (if (equal k "cookie") "; " ", ") prev)))))
@@ -477,7 +502,8 @@
   ;; Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
   (def gs-req-hdrs ((pairs (list (pair str str)))) -> GsReqHdrs
     (let* ((r (gs-parse-hdrs pairs nil nil (make-gsreqhdrs "" (map) (map)) (map)))
-           (ps (gsreqhdrs-pseudo r)))
+           (ps (gsreqhdrs-pseudo r))
+           (hs (gsreqhdrs-headers r)))
       (cond
         ((not (equal (gsreqhdrs-err r) "")) r)
         ((not (and (has ps ":method") (has ps ":scheme") (has ps ":path")))
@@ -492,6 +518,9 @@
              ((not (pseudo-path-ok m sc p)) (gsreqhdrs-with-err r "invalid :path pseudo-header"))
              ((and (has ps ":authority") (not (pseudo-authority-ok (get ps ":authority"))))
               (gsreqhdrs-with-err r "invalid :authority pseudo-header"))
+             ((and (has ps ":authority") (has hs "host")
+                   (not (equal (string-downcase (get ps ":authority")) (string-downcase (get hs "host")))))
+              (gsreqhdrs-with-err r "conflicting :authority and host"))
              (t r)))))))
 
   ;; Skip a length-prefixed HPACK literal without decoding its string bytes.
