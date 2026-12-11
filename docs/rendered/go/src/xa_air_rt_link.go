@@ -4158,6 +4158,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_proc_lock",
 		"rt_proc_generation",
 		"rt_rl_stdin_poison",
+		"rt_media_hw_flags",
 		"rt_proc_tab",
 		"rt_has_avx2_fma",
 		"rt_has_f16c",

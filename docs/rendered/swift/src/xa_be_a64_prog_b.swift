@@ -3847,23 +3847,25 @@ private func xaA64mdCrcFoldReg(_ acc: Any?, _ src: Any?, _ dst: Any?, _ kv: Any?
     return (["v-eor", dst, dst, 7], __th_4)
 }
 
-/// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-/// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+/// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+/// 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 private func xaA64mdCrc32IeeeIr(_ lbl: Any?) -> Any? {
     let a0 = ({
         let __th_1 = [["lbl", lbl]]
-        let __th_2 = (["ldr-q", 0, 1, 0], __th_1)
-        let __th_3 = (["ldr-q", 1, 1, 16], __th_2)
-        let __th_4 = (["ldr-q", 2, 1, 32], __th_3)
-        let __th_5 = (["ldr-q", 3, 1, 48], __th_4)
-        let __th_6 = (["mvn-r", 0, 0], __th_5)
-        let __th_7 = (["ubfm", 0, 0, 0, 31], __th_6)
-        let __th_8 = (["fmov-dx", 4, 0], __th_7)
-        let __th_9 = (["v-eor", 0, 0, 4], __th_8)
-        let __th_10 = (["add-i", 1, 1, 64], __th_9)
-        let __th_11 = (["sub-i", 2, 2, 64], __th_10)
-        let __th_12 = (["cmp-i", 2, 64], __th_11)
-        return (["bcond", "lo", ".La_crc_f4"], __th_12)
+        let __th_2 = (["cmp-i", 2, 64], __th_1)
+        let __th_3 = (["bcond", "lo", ".La_crc_short"], __th_2)
+        let __th_4 = (["ldr-q", 0, 1, 0], __th_3)
+        let __th_5 = (["ldr-q", 1, 1, 16], __th_4)
+        let __th_6 = (["ldr-q", 2, 1, 32], __th_5)
+        let __th_7 = (["ldr-q", 3, 1, 48], __th_6)
+        let __th_8 = (["mvn-r", 0, 0], __th_7)
+        let __th_9 = (["ubfm", 0, 0, 0, 31], __th_8)
+        let __th_10 = (["fmov-dx", 4, 0], __th_9)
+        let __th_11 = (["v-eor", 0, 0, 4], __th_10)
+        let __th_12 = (["add-i", 1, 1, 64], __th_11)
+        let __th_13 = (["sub-i", 2, 2, 64], __th_12)
+        let __th_14 = (["cmp-i", 2, 64], __th_13)
+        return (["bcond", "lo", ".La_crc_f4"], __th_14)
     }())
     let a1 = (["lbl", ".La_crc_lp64"], xaA64mdLoadQ(a0, 5, 5708721108, 7631803798))
     let a2 = xaA64mdCrcFoldMem(
@@ -3886,8 +3888,25 @@ private func xaA64mdCrc32IeeeIr(_ lbl: Any?) -> Any? {
         3433693342
     )
     let a4 = xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+    let a4s = xaA64mdLoadQ(
+        ({
+            let __th_1 = a4
+            let __th_2 = (["b", ".La_crc_lp16"], __th_1)
+            let __th_3 = (["lbl", ".La_crc_short"], __th_2)
+            let __th_4 = (["ldr-q", 3, 1, 0], __th_3)
+            let __th_5 = (["mvn-r", 0, 0], __th_4)
+            let __th_6 = (["ubfm", 0, 0, 0, 31], __th_5)
+            let __th_7 = (["fmov-dx", 4, 0], __th_6)
+            let __th_8 = (["v-eor", 3, 3, 4], __th_7)
+            let __th_9 = (["add-i", 1, 1, 16], __th_8)
+            return (["sub-i", 2, 2, 16], __th_9)
+        }()),
+        6,
+        6259578832,
+        3433693342
+    )
     let a5 = ({
-        let __th_1 = (["lbl", ".La_crc_lp16"], a4)
+        let __th_1 = (["lbl", ".La_crc_lp16"], a4s)
         let __th_2 = (["cmp-i", 2, 16], __th_1)
         let __th_3 = (["bcond", "lo", ".La_crc_red"], __th_2)
         let __th_4 = (["v-pmull", 4, 3, 6], __th_3)

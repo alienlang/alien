@@ -527,7 +527,8 @@ private fun xavAmirRtDataGlobalP(lbl: String, c3: Long): Boolean {
                 lbl == "rt_msg_slab_lock" ||
                 lbl == "rt_msg_slab_head" ||
                 lbl == "rt_msg_slab_cnt" ||
-                lbl == "rt_mmap_tab")
+                lbl == "rt_mmap_tab" ||
+                lbl == "rt_media_hw_flags")
         }
         110L -> {
             return (lbl == "rt_node_id" ||

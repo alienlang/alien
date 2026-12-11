@@ -1085,7 +1085,8 @@ template <typename V = AlVal>
         al_equal(lbl, "rt_msg_slab_lock") ||
         al_equal(lbl, "rt_msg_slab_head") ||
         al_equal(lbl, "rt_msg_slab_cnt") ||
-        al_equal(lbl, "rt_mmap_tab"));
+        al_equal(lbl, "rt_mmap_tab") ||
+        al_equal(lbl, "rt_media_hw_flags"));
     }
     case int64_t{110}:
     {

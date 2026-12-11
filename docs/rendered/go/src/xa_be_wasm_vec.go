@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 179 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -375,7 +375,7 @@ func xaBeWasmSdotFixtureBytes(src any) any {
 
 // Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 // local
-// !caps: (!io !fs-ro !try !jit)
+// !caps: (!io !fs-ro !exec !try !jit)
 func xaBeWasmFpxFixtureBytes(src any) any {
 	parsed := xaAirParseStr(src)
 	raw := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
@@ -421,7 +421,7 @@ func xaBeWasmFpxFixtureBytes(src any) any {
 }
 
 // Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaBeWasmSdotFixtureCli() any {
 	args := xaObjCliAfterDd(sysArgv())
 	src := readFile(alHead(args))
@@ -943,8 +943,121 @@ func xaBeWasmBuildTailRev(mod any, refFinal any) any {
 	}
 }
 
+// True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate.
+// local
+func xaBeWasmImmLblP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(
+				stringEqAt(nm, 0, "xstr_"),
+				func() any {
+					return alOr(
+						stringEqAt(nm, 0, "xsymn_"),
+						func() any {
+							return alOr(
+								stringEqAt(nm, 0, "xbign_"),
+								func() any {
+									return alOr(
+										stringEqAt(nm, 0, "xen_"),
+										func() any {
+											return alOr(
+												stringEqAt(nm, 0, "xbw_df64_"),
+												func() any {
+													return alOr(stringEqAt(nm, 0, "xbw_qsf64_"), func() any { return stringEqAt(nm, 0, "xbw_dtv_") })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`.
+// local
+func xaBeWasmDedupTake(xs any, acc any) any {
+	if (xs == nil) {
+		return []any{(!(acc == nil)), reverse(acc), nil}
+	} else {
+		op := alHead(alHead(xs))
+		if ((op == 0) || (op == 50) || (op == 51)) {
+			return []any{(!(acc == nil)), reverse(acc), xs}
+		} else if ((op == 46) || (op == 48) || (op == 49)) {
+			return xaBeWasmDedupTake(alTail(xs), alCons(alHead(xs), acc))
+		} else {
+			return []any{nil, nil, xs}
+		}
+	}
+}
+
+// Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
+func xaBeWasmDedupLoop(xs any, pendAl any, seen any, aliases any, acc any) any {
+	if (xs == nil) {
+		return alCons(reverse(acc), aliases)
+	} else {
+		x := alHead(xs)
+		op := alHead(x)
+		if ((op == 50) || (op == 51)) {
+			return xaBeWasmDedupLoop(alTail(xs), op, seen, aliases, alCons(x, acc))
+		} else if ((op == 0) && alTruthy(xaBeWasmImmLblP(nth(1, x)))) {
+			lbl := nth(1, x)
+			tk := xaBeWasmDedupTake(alTail(xs), nil)
+			if (!(alTruthy(nth(0, tk)))) {
+				return xaBeWasmDedupLoop(alTail(xs), 0, seen, aliases, alCons(x, acc))
+			} else {
+				al := func() any {
+					if (pendAl > 0) {
+						return pendAl
+					} else if alTruthy(stringEqAt(lbl, 0, "xstr_")) {
+						return 50
+					} else {
+						return 0
+					}
+				}()
+				key := formatSexp(alCons(al, nth(1, tk)))
+				canon := alGet(seen, key)
+				if (canon == nil) {
+					return xaBeWasmDedupLoop(
+						nth(2, tk),
+						0,
+						alPut(seen, key, lbl),
+						aliases,
+						xaRevPrepend(nth(1, tk), alCons(x, acc)),
+					)
+				} else {
+					return xaBeWasmDedupLoop(nth(2, tk), 0, seen, alPut(aliases, lbl, canon), acc)
+				}
+			}
+		} else {
+			return xaBeWasmDedupLoop(alTail(xs), 0, seen, aliases, alCons(x, acc))
+		}
+	}
+}
+
+// Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`.
+// local
+func xaBeWasmApplyAliases(ks any, aliases any, amap any) any {
+	if (ks == nil) {
+		return amap
+	} else {
+		lbl := alHead(ks)
+		a := alGet(amap, alGet(aliases, lbl))
+		return xaBeWasmApplyAliases(
+			alTail(ks),
+			aliases,
+			func() any { if (a == nil) { return amap }; return alPut(amap, lbl, a) }(),
+		)
+	}
+}
+
 // Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
-// Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+// Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
 func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs any, mc3 any) any {
 	mod := alGet(mc3, "cmod")
 	oobFidx := xaBeWasmFidx("rt_wasm_oob_trap", mc3)
@@ -1004,14 +1117,18 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 		__th_6 := reverse(__th_5)
 		return xaNormInsts(__th_6)
 	}()
-	dataAll := xaAppendFast(rtdata, xaAppendFast(udata, owndata))
+	dataRaw := xaAppendFast(rtdata, xaAppendFast(udata, owndata))
+	dd := xaBeWasmDedupLoop(dataRaw, 0, map[any]any{}, map[any]any{}, nil)
+	dataAll := alHead(dd)
+	daliases := alTail(dd)
 	base := xaBeWasmDataBase(mc3b)
 	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
 	ffiBase := xaBeWasmAlign(alHead(p1), 65536)
 	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3b))
 	mmapBase := ffiLimit
+	amap0 := xaBeWasmApplyAliases(mapKeys(daliases), daliases, alTail(p1))
 	amap := func() any {
-		__th_1 := alTail(p1)
+		__th_1 := amap0
 		__th_2 := xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3b), __th_1)
 		__th_3 := xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2)
 		__th_4 := xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3)
@@ -1020,43 +1137,6 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	p2 := xaBeWasmDataPass2(dataAll, base, amap, mc3b, nil)
 	segs := xaBeWasmSegments(reverse(alHead(p2)), base)
 	return []any{segs, amap, ffiBase, ffiLimit, mmapBase, alTail(p2), liveSeen}
-}
-
-// Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
-func xaBeWasmFinishFuncsLive(recs any, idx any, thunkBase any, liveSeen any, amap any, mc any, acc any, names any) any {
-	if (recs == nil) {
-		return []any{reverse(acc), mc, reverse(names)}
-	} else {
-		r := alHead(recs)
-		if ((idx < thunkBase) && (alGet(liveSeen, idx) == nil)) {
-			return xaBeWasmFinishFuncsLive(
-				alTail(recs),
-				alWrap((idx + 1)),
-				thunkBase,
-				liveSeen,
-				amap,
-				mc,
-				alCons([]any{0, nil, nil, nil, nil}, acc),
-				alCons(nth(0, r), names),
-			)
-		} else {
-			tr := xaBeWasmTypeIdx(nth(1, r), nth(2, r), mc)
-			np := xaObjWasmLen(nth(1, r))
-			res0 := xaBeWasmResolveBody(nth(4, r), amap, alGet(mc, "thunks"), nil)
-			res1 := xaBeWasmPeepSetget(res0, np)
-			pp := xaObjWasmPpBody(res1, np, nth(3, r), nth(2, r), xaBeWasmFidx("rt_wasm_oob_trap", mc))
-			return xaBeWasmFinishFuncsLive(
-				alTail(recs),
-				alWrap((idx + 1)),
-				thunkBase,
-				liveSeen,
-				amap,
-				alTail(tr),
-				alCons([]any{alHead(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)}, acc),
-				alCons(nth(0, r), names),
-			)
-		}
-	}
 }
 
 // Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name.
@@ -3113,49 +3193,6 @@ func xaBeWasmPeepCount(xs any, gc any, sc any, tc any) any {
 	} else {
 		return xaBeWasmPeepCount(alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)), gc, sc, tc)
 	}
-}
-
-// Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees.
-// local
-func xaBeWasmPeepRw(xs any, np any, gc any, sc any, tc any, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
-	} else if pairp(alHead(xs)) {
-		return xaBeWasmPeepRw(alTail(xs), np, gc, sc, tc, alCons(alHead(xs), acc))
-	} else if (alHead(xs) == 33) {
-		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
-		idx := alHead(r1)
-		rest := alTail(r1)
-		sk := xaObjWasmPpSkipDbg(rest, acc)
-		rest2 := alHead(sk)
-		if ((idx >= np) &&
-			alEqual(alGet(sc, idx), 1) &&
-			alEqual(alGet(gc, idx), 1) &&
-			(alGet(tc, idx) == nil) &&
-			pairp(rest2) &&
-			(!pairp(alHead(rest2))) &&
-			(alHead(rest2) == 32)) {
-			r2 := xaObjWasmPpUleb(alTail(rest2), 0, 1)
-			if (alHead(r2) == idx) {
-				return xaBeWasmPeepRw(alTail(r2), np, gc, sc, tc, alTail(sk))
-			} else {
-				cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
-				return xaBeWasmPeepRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-			}
-		} else {
-			cp := xaObjWasmPpCopyImm(33, alTail(xs), alCons(33, acc))
-			return xaBeWasmPeepRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-		}
-	} else {
-		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
-		return xaBeWasmPeepRw(alHead(cp), np, gc, sc, tc, alTail(cp))
-	}
-}
-
-// Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body.
-func xaBeWasmPeepSetget(body any, np any) any {
-	cnt := xaBeWasmPeepCount(body, map[any]any{}, map[any]any{}, map[any]any{})
-	return xaBeWasmPeepRw(body, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil)
 }
 
 // Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).

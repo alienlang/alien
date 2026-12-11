@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -236,7 +236,7 @@ def xa_be_wasm_sdot_fixture_bytes(src):
 
 # Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 # local
-# !caps: (!io !fs-ro !try !jit)
+# !caps: (!io !fs-ro !exec !try !jit)
 def xa_be_wasm_fpx_fixture_bytes(src):
     parsed = xa_air_parse_str(src)
     raw = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
@@ -281,7 +281,7 @@ def xa_be_wasm_fpx_fixture_bytes(src):
     )
 
 # Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_be_wasm_sdot_fixture_cli():
     args = xa_obj_cli_after_dd(sys_argv())
     src = read_file(head(args))
@@ -699,8 +699,81 @@ def xa_be_wasm_build_tail_rev(mod, ref_final):
     else:
         return xa_emit_data_prof_table(mod, t0)
 
+# True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate.
+# local
+def xa_be_wasm_imm_lbl_p(nm):
+    return (
+        al_or(
+            string_eq_at(nm, 0, "xstr_"),
+            lambda: al_or(
+                string_eq_at(nm, 0, "xsymn_"),
+                lambda: al_or(
+                    string_eq_at(nm, 0, "xbign_"),
+                    lambda: al_or(
+                        string_eq_at(nm, 0, "xen_"),
+                        lambda: al_or(
+                            string_eq_at(nm, 0, "xbw_df64_"),
+                            lambda: al_or(string_eq_at(nm, 0, "xbw_qsf64_"), lambda: string_eq_at(nm, 0, "xbw_dtv_"))
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(nm)
+        else None
+    )
+
+# Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`.
+# local
+def xa_be_wasm_dedup_take(xs, acc):
+    if (xs is None):
+        return [al_bool((not (acc is None))), reverse(acc), None]
+    else:
+        op = head(head(xs))
+        if (al_num_eq(op, 0) or al_num_eq(op, 50) or al_num_eq(op, 51)):
+            return [al_bool((not (acc is None))), reverse(acc), xs]
+        elif (al_num_eq(op, 46) or al_num_eq(op, 48) or al_num_eq(op, 49)):
+            return xa_be_wasm_dedup_take(tail(xs), cons(head(xs), acc))
+        else:
+            return [None, None, xs]
+
+# Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
+def xa_be_wasm_dedup_loop(xs, pend_al, seen, aliases, acc):
+    if (xs is None):
+        return cons(reverse(acc), aliases)
+    else:
+        x = head(xs)
+        op = head(x)
+        if (al_num_eq(op, 50) or al_num_eq(op, 51)):
+            return xa_be_wasm_dedup_loop(tail(xs), op, seen, aliases, cons(x, acc))
+        elif (al_num_eq(op, 0) and al_truthy(xa_be_wasm_imm_lbl_p(nth(1, x)))):
+            lbl = nth(1, x)
+            tk = xa_be_wasm_dedup_take(tail(xs), None)
+            if (not al_truthy(nth(0, tk))):
+                return xa_be_wasm_dedup_loop(tail(xs), 0, seen, aliases, cons(x, acc))
+            else:
+                al = (pend_al if (pend_al > 0) else (50 if al_truthy(string_eq_at(lbl, 0, "xstr_")) else 0))
+                key = format_sexp(cons(al, nth(1, tk)))
+                canon = seen.get(key)
+                if (canon is None):
+                    return xa_be_wasm_dedup_loop(nth(2, tk), 0, map_put(seen, key, lbl), aliases, xa_rev_prepend(nth(1, tk), cons(x, acc)))
+                else:
+                    return xa_be_wasm_dedup_loop(nth(2, tk), 0, seen, map_put(aliases, lbl, canon), acc)
+        else:
+            return xa_be_wasm_dedup_loop(tail(xs), 0, seen, aliases, cons(x, acc))
+
+# Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`.
+# local
+def xa_be_wasm_apply_aliases(ks, aliases, amap):
+    if (ks is None):
+        return amap
+    else:
+        lbl = head(ks)
+        a = amap.get(aliases.get(lbl))
+        return xa_be_wasm_apply_aliases(tail(ks), aliases, (amap if (a is None) else map_put(amap, lbl, a)))
+
 # Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
-# Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+# Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
 def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     mod = mc3.get("cmod")
     oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3)
@@ -739,12 +812,16 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
                     )(xa_rev_prepend(raw_kept, __th_2))
             )(xa_emit_data_strs(nth(2, jf), mod, __th_1))
     )(d7)
-    data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata))
+    data_raw = xa_append_fast(rtdata, xa_append_fast(udata, owndata))
+    dd = xa_be_wasm_dedup_loop(data_raw, 0, {}, {}, None)
+    data_all = head(dd)
+    daliases = tail(dd)
     base = xa_be_wasm_data_base(mc3b)
     p1 = xa_be_wasm_data_pass1(data_all, base, {})
     ffi_base = xa_be_wasm_align(head(p1), 65536)
     ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b))
     mmap_base = ffi_limit
+    amap0 = xa_be_wasm_apply_aliases(map_keys(daliases), daliases, tail(p1))
     amap = (
         lambda __th_1:
             (
@@ -757,26 +834,10 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
                             )(xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, __th_3))
                     )(xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, __th_2))
             )(xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3b), __th_1))
-    )(tail(p1))
+    )(amap0)
     p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3b, None)
     segs = xa_be_wasm_segments(reverse(head(p2)), base)
     return [segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2), live_seen]
-
-# Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
-def xa_be_wasm_finish_funcs_live(recs, idx, thunk_base, live_seen, amap, mc, acc, names):
-    if (recs is None):
-        return [reverse(acc), mc, reverse(names)]
-    else:
-        r = head(recs)
-        if ((idx < thunk_base) and (live_seen.get(idx) is None)):
-            return xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, mc, cons([0, None, None, None, None], acc), cons(nth(0, r), names))
-        else:
-            tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc)
-            np = xa_obj_wasm_len(nth(1, r))
-            res0 = xa_be_wasm_resolve_body(nth(4, r), amap, mc.get("thunks"), None)
-            res1 = xa_be_wasm_peep_setget(res0, np)
-            pp = xa_obj_wasm_pp_body(res1, np, nth(3, r), nth(2, r), xa_be_wasm_fidx("rt_wasm_oob_trap", mc))
-            return xa_be_wasm_finish_funcs_live(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, amap, tail(tr), cons([head(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)], acc), cons(nth(0, r), names))
 
 # Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name.
 # local
@@ -2612,44 +2673,6 @@ def xa_be_wasm_peep_count(xs, gc, sc, tc):
         return xa_be_wasm_peep_count(tail(r), gc, sc, map_put(tc, idx, (1 if (c is None) else al_wrap((c + 1)))))
     else:
         return xa_be_wasm_peep_count(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gc, sc, tc)
-
-# Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees.
-# local
-def xa_be_wasm_peep_rw(xs, np, gc, sc, tc, acc):
-    if (xs is None):
-        return reverse(acc)
-    elif pairp(head(xs)):
-        return xa_be_wasm_peep_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
-    elif al_num_eq(head(xs), 33):
-        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
-        idx = head(r1)
-        rest = tail(r1)
-        sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
-        rest2 = head(sk)
-        if ((idx >= np) and
-            al_equal(sc.get(idx), 1) and
-            al_equal(gc.get(idx), 1) and
-            (tc.get(idx) is None) and
-            pairp(rest2) and
-            (not pairp(head(rest2))) and
-            al_num_eq(head(rest2), 32)):
-            r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1)
-            if al_num_eq(head(r2), idx):
-                return xa_be_wasm_peep_rw(tail(r2), np, gc, sc, tc, tail(sk))
-            else:
-                cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
-                return xa_be_wasm_peep_rw(head(cp), np, gc, sc, tc, tail(cp))
-        else:
-            cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
-            return xa_be_wasm_peep_rw(head(cp), np, gc, sc, tc, tail(cp))
-    else:
-        cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
-        return xa_be_wasm_peep_rw(head(cp), np, gc, sc, tc, tail(cp))
-
-# Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body.
-def xa_be_wasm_peep_setget(body, np):
-    cnt = xa_be_wasm_peep_count(body, {}, {}, {})
-    return xa_be_wasm_peep_rw(body, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), None)
 
 # Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
 def xa_be_wasm_diet_stub_specs():

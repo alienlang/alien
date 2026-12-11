@@ -3239,7 +3239,7 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                                         ((lbl == "rt_msg_slab_head") || (lbl == "rt_msg_slab_lock"))
                                     }
                                     17 => {
-                                        (lbl == "rt_main_stk_limit")
+                                        ((lbl == "rt_main_stk_limit") || (lbl == "rt_media_hw_flags"))
                                     }
                                     19 => {
                                         (lbl == "rt_multicore_active")

@@ -520,6 +520,10 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Source/tooling utilities: `--lean`, `--render`, `--fmt` (`--fmt-in-place`/`--fmt-check`), `--expand-macros` (`--macroexpand`), `--setup-git-diff`, `--reader-self-test`, standalone `--assemble`
   - Daemon lifecycle commands: `--daemon-start`, `--daemon-stop`, `--daemon-status` *(pass `--strict-types` per request on `--fast` or `--eval-fast` instead)*
 
+### Compiler Environment Variables
+
+- **`ALIEN_PAR_WORKERS=<N>`:** Controls parallel Wasm32 lowering/finishing worker count. `1` forces deterministic sequential lowering, `2..64` sets an explicit worker count with overflow-safe decimal parsing that clamps values above `64` to `64`, and `0`, empty, or non-digit values select automatic chunking. Read from `/proc/self/environ` without forking on Linux, with `/bin/sh` fallback when procfs is absent; on macOS/Darwin where `/proc/cpuinfo` is absent, automatic mode probes `/usr/sbin/sysctl -n hw.ncpu` (capped to `1..16`). Output is bit-identical across all worker counts.
+
 ### Common Recipes
 
 ```bash
