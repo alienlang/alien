@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1590,13 +1590,43 @@ export function xaGtrecNarrowHasEnv(vnm: unknown, k: unknown, env: unknown, dyn:
   }
 }
 
+/** True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container. */
+// local
+function xaAirPtwParamFactsOkP(fs: unknown): unknown {
+  if ((fs === null)) {
+    return true;
+  } else {
+    const f = head(fs);
+    if ((al_equal(al_str(f), "fix") || al_equal(al_str(f), "non-ptr"))) {
+      return null;
+    } else if ((pairp(f) && al_equal(al_str(head(f)), "tag") && pairp(tail(f)) && (!(nth(1n, f) === 5n)))) {
+      return null;
+    } else if ((pairp(f) && al_equal(al_str(head(f)), "kind") && pairp(tail(f)))) {
+      const k = al_str(nth(1n, f));
+      if ((al_equal(k, "f64-vec") ||
+        al_equal(k, "f32-vec") ||
+        al_equal(k, "i64-vec") ||
+        al_equal(k, "i32-vec") ||
+        al_equal(k, "u8-vec") ||
+        al_equal(k, "strbuf"))) {
+        return xaAirPtwParamFactsOkP(tail(fs));
+      } else {
+        return null;
+      }
+    } else {
+      return xaAirPtwParamFactsOkP(tail(fs));
+    }
+  }
+}
+
 /** Multi-param PTW helpers shared with `xa_comp_rec.aln`. */
 export function xaAirPtwPickParams(params: unknown, idx: unknown, limit: unknown, acc: unknown): unknown {
   if (((params === null) || (limit <= 0n))) {
     return reverse(acc);
   } else {
     const p = head(params);
-    if (al_equal(al_str(xaAirVParamType(p)), "val")) {
+    if ((al_equal(al_str(xaAirVParamType(p)), "val") &&
+      al_truthy(xaAirPtwParamFactsOkP(xaAirVParamFacts(p))))) {
       return xaAirPtwPickParams(tail(params), al_wrap((idx + 1n)), al_wrap((limit - 1n)), cons(cons(idx, xaAirVParamName(p)), acc));
     } else {
       return xaAirPtwPickParams(tail(params), al_wrap((idx + 1n)), limit, acc);
@@ -1758,6 +1788,57 @@ export function xaAirPtwWrapChecks(plist: unknown, k: unknown, bid: unknown, wvs
       null
     );
     return xaAirPtwWrapChecks(tail(plist), al_wrap((k + 1n)), al_wrap((bid + 3n)), wvs, sub, fbref, cons(bOw, cons(bHd, cons(bTg, acc))));
+  }
+}
+
+/** True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`. */
+// local
+function xaAirPtwHasExtTcP(cs: unknown, cands: unknown, roFns: unknown, extTc: unknown): unknown {
+  if ((cs === null)) {
+    return null;
+  } else {
+    const c = head(cs);
+    const tag = head(c);
+    const cn = head(tail(c));
+    if ((extTc.has(cn) || (al_eq(tag, sym("tc")) && (!cands.has(cn)) && (!roFns.has(cn))))) {
+      return true;
+    } else {
+      return xaAirPtwHasExtTcP(tail(cs), cands, roFns, extTc);
+    }
+  }
+}
+
+/** One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`. */
+// local
+function xaAirPtwExtTcStep(ks: unknown, cands: unknown, roFns: unknown, extTc: unknown, chg: unknown): unknown {
+  if ((ks === null)) {
+    return cons(extTc, chg);
+  } else {
+    const nm = head(ks);
+    if (extTc.has(nm)) {
+      return xaAirPtwExtTcStep(tail(ks), cands, roFns, extTc, chg);
+    } else {
+      const r = (cands.get(nm) ?? null);
+      if (al_truthy(xaAirPtwHasExtTcP(al_vec_ref(r, 5n), cands, roFns, extTc))) {
+        return xaAirPtwExtTcStep(tail(ks), cands, roFns, mapPut(extTc, nm, true), true);
+      } else {
+        return xaAirPtwExtTcStep(tail(ks), cands, roFns, extTc, chg);
+      }
+    }
+  }
+}
+
+/** Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed). */
+export function xaAirPtwExtTcSet(cands: unknown, roFns: unknown, extTc: unknown, rounds: unknown): unknown {
+  if ((rounds <= 0n)) {
+    return cands;
+  } else {
+    const pr = xaAirPtwExtTcStep(mapKeys(cands), cands, roFns, extTc, null);
+    if (al_truthy(tail(pr))) {
+      return xaAirPtwExtTcSet(cands, roFns, head(pr), al_wrap((rounds - 1n)));
+    } else {
+      return head(pr);
+    }
   }
 }
 

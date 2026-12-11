@@ -3239,8 +3239,8 @@ private fun xaAirPtwPropKinds(cands: Any?, rounds: Any?): Any? {
     }
 }
 
-// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
-private fun xaAirPtwCalleesInP(cs: Any?, cands: Any?, roFns: Any?): Any? {
+// Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
+private fun xaAirPtwCalleesInP(cs: Any?, cands: Any?, roFns: Any?, extTc: Any?): Any? {
     if (cs == null) {
         return true
     } else {
@@ -3249,10 +3249,10 @@ private fun xaAirPtwCalleesInP(cs: Any?, cands: Any?, roFns: Any?): Any? {
         val cn = c.second.first
         when {
             tag == "tc" -> {
-                return xaAirPtwCalleesInP(cs.second, cands, roFns)
+                return xaAirPtwCalleesInP(cs.second, cands, roFns, extTc)
             }
-            (cands.containsKey(cn) || roFns.containsKey(cn)) -> {
-                return xaAirPtwCalleesInP(cs.second, cands, roFns)
+            ((cands.containsKey(cn) && !extTc.containsKey(cn)) || roFns.containsKey(cn)) -> {
+                return xaAirPtwCalleesInP(cs.second, cands, roFns, extTc)
             }
             else -> {
                 return null
@@ -3261,16 +3261,16 @@ private fun xaAirPtwCalleesInP(cs: Any?, cands: Any?, roFns: Any?): Any? {
     }
 }
 
-private fun xaAirPtwPruneCallees(ks: Any?, cands: Any?, roFns: Any?, chg: Any?): Any? {
+private fun xaAirPtwPruneCallees(ks: Any?, cands: Any?, roFns: Any?, extTc: Any?, chg: Any?): Any? {
     if (ks == null) {
         return Pair(cands, chg)
     } else {
         val nm = ks.first
         val r = cands[nm]
-        if (r[3] != null && xaAirPtwCalleesInP(r[5], cands, roFns) != null) {
-            return xaAirPtwPruneCallees(ks.second, cands, roFns, chg)
+        if (r[3] != null && xaAirPtwCalleesInP(r[5], cands, roFns, extTc) != null) {
+            return xaAirPtwPruneCallees(ks.second, cands, roFns, extTc, chg)
         } else {
-            return xaAirPtwPruneCallees(ks.second, (cands - nm), roFns, true)
+            return xaAirPtwPruneCallees(ks.second, (cands - nm), roFns, extTc, true)
         }
     }
 }
@@ -3720,7 +3720,8 @@ private fun xaAirPtwGfpPair(cands: Any?, roFns: Any?, retp: Any?, rounds: Any?):
             return Pair(emptyMap(), emptyMap())
         }
         else -> {
-            val p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, null)
+            val extTc = xaAirPtwExtTcSet(cands, roFns, emptyMap(), 16L)
+            val p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, extTc, null)
             val c1 = p0.first
             val st = xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, p0.second)
             if (nth(2L, st) != null) {

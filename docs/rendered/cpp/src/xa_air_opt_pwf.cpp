@@ -1453,7 +1453,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
     return xa_air_pwf_ro_fns(
       al_tail(fns),
-      al_if(((nb > int64_t{0}) && al_truthy(xa_air_pwf_ro_blks_p(blks, int64_t{0}, nb))), [&]() { return al_put(acc, xa_air_fn_name(fn), true); }, [&]() { return acc; })
+      al_if(((nb > int64_t{0}) && al_truthy(xa_air_pwf_ro_blks_p(blks, int64_t{0}, nb))), [&]() { return al_put(acc, al_str(xa_air_fn_name(fn)), true); }, [&]() { return acc; })
     );
   }
 }
