@@ -2857,6 +2857,7 @@ func xalStR16Malformed() -> Any? {
     let e6 = xalErrOf(xalParseXao1("XAO1 o1_\nXAO1 o2_\nEND\n"))
     let e7 = xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n"))
     let e8 = xalErrOf(xalParseXao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n"))
+    let e9 = xalErrOf(xalParseXao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n"))
     let ex1 = xalErrOf(xalDecodeXao2Safe("XAO7" + xalZeros(88)))
     let ex2 = xalErrOf(xalDecodeXao2Safe(bytesConcat(["XAO7", bytesU32(32), bytesU32(3), xalZeros(80), "o1_"])))
     let ex3 = xalErrOf(xalDecodeXao2Safe(bytesConcat(["XAO7", bytesU32(16), bytesU32(3), bytesU32(0), bytesU32(5), xalZeros(72), "o1_12345"])))
@@ -2878,6 +2879,7 @@ func xalStR16Malformed() -> Any? {
         e6 != nil &&
         e7 != nil &&
         e8 != nil &&
+        e9 != nil &&
         ex1 != nil &&
         ex2 != nil &&
         ex3 != nil &&

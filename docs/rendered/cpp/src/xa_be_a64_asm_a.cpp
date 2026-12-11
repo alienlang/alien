@@ -279,8 +279,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -386,7 +385,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3250,19 +3254,34 @@ template <typename V = AlVal>
   }
 }
 
-/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+/// only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
 // local
-[[nodiscard]] AlVal xa_be_a64_peep_pair_rq_loop(auto xs, auto a16, auto acc) {
+[[nodiscard]] AlVal xa_be_a64_peep_pair_rq_loop(auto xs, auto a16, auto x16_ok, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
   } else {
     const auto i0 = al_head(xs);
     const auto r1 = al_tail(xs);
-    const auto pr = al_if(al_is_pair(r1), [&]() { return xa_be_a64_peep_try_pair_rq(i0, al_head(r1), a16); }, [&]() { return nullptr; });
+    const auto tail = al_if(al_is_pair(r1), [&]() { return al_tail(r1); }, [&]() { return nullptr; });
+    const auto pr = [&]() -> AlVal {
+      if (al_is_pair(r1) &&
+        (al_truthy(xa_be_a64_peep_gpr_dead_in_p(tail, int64_t{16}, int64_t{16})) ||
+          al_truthy(xa_be_a64_peep_x16_dead_tail_p(tail, x16_ok, int64_t{16})))) {
+        return xa_be_a64_peep_try_pair_rq(i0, al_head(r1), a16);
+      } else {
+        return nullptr;
+      }
+    }();
     if (!al_is_null(pr)) {
-      return xa_be_a64_peep_pair_rq_loop(al_tail(r1), a16, xa_rev_prepend(pr, acc));
+      return xa_be_a64_peep_pair_rq_loop(tail, a16, x16_ok, xa_rev_prepend(pr, acc));
     } else {
-      return xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), al_cons(i0, acc));
+      return xa_be_a64_peep_pair_rq_loop(
+        r1,
+        xa_be_a64_peep_a16_step(i0, a16),
+        x16_ok,
+        al_cons(i0, acc)
+      );
     }
   }
 }
@@ -3702,7 +3721,18 @@ template <typename V = AlVal>
   const auto x17_ok = ((!al_truthy(fp_only)) && (!(al_truthy(xa_be_a64_peep_reg_ue_p(xs, int64_t{17}, nullptr)))));
   const auto xs1 = al_if((al_is_null(acc) && (!(al_truthy(xa_be_a64_peep_has_pair_p(xs, fp_only, x17_ok))))), [&]() { return xs; }, [&]() { return xa_be_a64_peep_pair_ldst_loop(xs, acc, fp_only, x17_ok); });
   const auto xs2 = al_if(((!(al_eq(xs1, xs))) && al_truthy(xa_be_a64_peep_has_pair_p(xs1, fp_only, x17_ok))), [&]() { return xa_be_a64_peep_pair_ldst_loop(xs1, nullptr, fp_only, x17_ok); }, [&]() { return xs1; });
-  const auto xs3 = al_if(((!al_truthy(fp_only)) && al_truthy(xa_be_a64_peep_has_rq_p(xs2))), [&]() { return xa_be_a64_peep_pair_rq_loop(xs2, AlMap{}, nullptr); }, [&]() { return xs2; });
+  const auto xs3 = [&]() -> AlVal {
+    if ((!al_truthy(fp_only)) && al_truthy(xa_be_a64_peep_has_rq_p(xs2))) {
+      return xa_be_a64_peep_pair_rq_loop(
+        xs2,
+        AlMap{},
+        (!(al_truthy(xa_be_a64_peep_x16_ue_p(xs2, nullptr)))),
+        nullptr
+      );
+    } else {
+      return xs2;
+    }
+  }();
   const auto xs4 = al_if(((!al_truthy(fp_only)) && al_is_null(acc)), [&]() { return xa_be_a64_peep_fold_dead_fp_init(xs3, nullptr); }, [&]() { return xs3; });
   if ((!al_truthy(fp_only)) && al_is_null(acc)) {
     return xa_be_a64_peep_merge_epilogues(xs4);

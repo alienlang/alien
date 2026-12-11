@@ -3273,6 +3273,45 @@ fun xaBeA64W256Selftest(): Any? {
         null,
         true
     )
+    val live16 = xaBeA64PeepPairLdstEx(
+        listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("ldr-rq", 0L, 20L, 1L, 0L),
+            listOf("ldr-rq", 1L, 20L, 2L, 0L),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
+        ),
+        null,
+        null
+    )
+    val live16Br = xaBeA64PeepPairLdstEx(
+        listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("ldr-rq", 0L, 20L, 1L, 0L),
+            listOf("ldr-rq", 1L, 20L, 2L, 0L),
+            listOf("b", ".Luse16"),
+            listOf("lbl", ".Luse16"),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
+        ),
+        null,
+        null
+    )
+    val dead16Ok = xaBeA64PeepPairLdstEx(
+        listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("ldr-rq", 0L, 20L, 1L, 0L),
+            listOf("ldr-rq", 1L, 20L, 2L, 0L),
+            listOf("movz", 16L, 99L, 0L),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
+        ),
+        null,
+        null
+    )
     val pr = xaAirParseStr(xaBeA64W256SelftestSrc())
     val fn0 = if (pr.first != null) xaAirModFuncs(pr.second).first else null
     val fn1 = if (fn0 == null) null else xaBeA64NeonW256Fn(fn0)
@@ -3346,6 +3385,33 @@ fun xaBeA64W256Selftest(): Any? {
             listOf("add-i", 2L, 1L, 16L),
             listOf("ldr-rq", 0L, 20L, 1L, 0L),
             listOf("ldr-rq", 1L, 20L, 2L, 0L)
+        ) &&
+        live16 == listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("ldr-rq", 0L, 20L, 1L, 0L),
+            listOf("ldr-rq", 1L, 20L, 2L, 0L),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
+        ) &&
+        live16Br == listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("ldr-rq", 0L, 20L, 1L, 0L),
+            listOf("ldr-rq", 1L, 20L, 2L, 0L),
+            listOf("b", ".Luse16"),
+            listOf("lbl", ".Luse16"),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
+        ) &&
+        dead16Ok == listOf(
+            listOf("add-i", 2L, 1L, 16L),
+            listOf("movz", 16L, 42L, 0L),
+            listOf("add-r", 16L, 20L, 1L),
+            listOf("ldp-q-off", 0L, 1L, 16L, 0L),
+            listOf("movz", 16L, 99L, 0L),
+            listOf("add-r", 0L, 0L, 16L),
+            listOf("ret")
         ) &&
         fn1 != null &&
         !(xaAirOptLvAvx2P(fn1) != null) &&

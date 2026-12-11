@@ -2959,6 +2959,7 @@ pub fn xal_st_r16_malformed() -> Val {
     let e6 = xal_err_of(xal_parse_xao1("XAO1 o1_\nXAO1 o2_\nEND\n"));
     let e7 = xal_err_of(xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n"));
     let e8 = xal_err_of(xal_parse_xao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n"));
+    let e9 = xal_err_of(xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n"));
     let ex1 = xal_err_of(xal_decode_xao2_safe(concat("XAO7", xal_zeros(88))));
     let ex2 = xal_err_of(xal_decode_xao2_safe(bytes_concat(vec!["XAO7", bytes_u32(32), bytes_u32(3), xal_zeros(80), "o1_"])));
     let ex3 = xal_err_of(xal_decode_xao2_safe(bytes_concat(vec!["XAO7", bytes_u32(16), bytes_u32(3), bytes_u32(0), bytes_u32(5), xal_zeros(72), "o1_12345"])));
@@ -3000,6 +3001,7 @@ pub fn xal_st_r16_malformed() -> Val {
         al_truthy(&(e6)) &&
         al_truthy(&(e7)) &&
         al_truthy(&(e8)) &&
+        al_truthy(&(e9)) &&
         al_truthy(&(ex1)) &&
         al_truthy(&(ex2)) &&
         al_truthy(&(ex3)) &&

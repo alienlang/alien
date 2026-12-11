@@ -3897,6 +3897,45 @@ xa_be_a64_w256_selftest() ->
         nil,
         true
     ),
+    Live16 = xa_be_a64_peep_pair_ldst_ex(
+        [
+            ['add-i', 2, 1, 16],
+            [movz, 16, 42, 0],
+            ['ldr-rq', 0, 20, 1, 0],
+            ['ldr-rq', 1, 20, 2, 0],
+            ['add-r', 0, 0, 16],
+            [ret]
+        ],
+        nil,
+        nil
+    ),
+    Live16Br = xa_be_a64_peep_pair_ldst_ex(
+        [
+            ['add-i', 2, 1, 16],
+            [movz, 16, 42, 0],
+            ['ldr-rq', 0, 20, 1, 0],
+            ['ldr-rq', 1, 20, 2, 0],
+            [b, ".Luse16"],
+            [lbl, ".Luse16"],
+            ['add-r', 0, 0, 16],
+            [ret]
+        ],
+        nil,
+        nil
+    ),
+    Dead16Ok = xa_be_a64_peep_pair_ldst_ex(
+        [
+            ['add-i', 2, 1, 16],
+            [movz, 16, 42, 0],
+            ['ldr-rq', 0, 20, 1, 0],
+            ['ldr-rq', 1, 20, 2, 0],
+            [movz, 16, 99, 0],
+            ['add-r', 0, 0, 16],
+            [ret]
+        ],
+        nil,
+        nil
+    ),
     Pr = xa_air_parse_str(xa_be_a64_w256_selftest_src()),
     Fn0 = case al_truthy(al_car(Pr)) of
         true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
@@ -3977,29 +4016,65 @@ xa_be_a64_w256_selftest() ->
                                                         true ->
                                                             case (Vol =:= [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]]) of
                                                                 true ->
-                                                                    case (not (Fn1 =:= nil orelse Fn1 =:= [])) of
+                                                                    case (Live16 =:= [
+                                                                        ['add-i', 2, 1, 16],
+                                                                        [movz, 16, 42, 0],
+                                                                        ['ldr-rq', 0, 20, 1, 0],
+                                                                        ['ldr-rq', 1, 20, 2, 0],
+                                                                        ['add-r', 0, 0, 16],
+                                                                        [ret]
+                                                                    ]) of
                                                                         true ->
-                                                                            case (not al_truthy(xa_air_opt_lv_avx2_p(Fn1))) of
+                                                                            case (Live16Br =:= [
+                                                                                ['add-i', 2, 1, 16],
+                                                                                [movz, 16, 42, 0],
+                                                                                ['ldr-rq', 0, 20, 1, 0],
+                                                                                ['ldr-rq', 1, 20, 2, 0],
+                                                                                [b, ".Luse16"],
+                                                                                [lbl, ".Luse16"],
+                                                                                ['add-r', 0, 0, 16],
+                                                                                [ret]
+                                                                            ]) of
                                                                                 true ->
-                                                                                    case (not (Bfn1 =:= nil orelse Bfn1 =:= [])) of
+                                                                                    case (Dead16Ok =:= [
+                                                                                        ['add-i', 2, 1, 16],
+                                                                                        [movz, 16, 42, 0],
+                                                                                        ['add-r', 16, 20, 1],
+                                                                                        ['ldp-q-off', 0, 1, 16, 0],
+                                                                                        [movz, 16, 99, 0],
+                                                                                        ['add-r', 0, 0, 16],
+                                                                                        [ret]
+                                                                                    ]) of
                                                                                         true ->
-                                                                                            case (not al_truthy(xa_air_opt_lv_avx2_p(Bfn1))) of
+                                                                                            case (not (Fn1 =:= nil orelse Fn1 =:= [])) of
                                                                                                 true ->
-                                                                                                    case al_truthy(BStrip) of
+                                                                                                    case (not al_truthy(xa_air_opt_lv_avx2_p(Fn1))) of
                                                                                                         true ->
-                                                                                                            case al_truthy(BNoH4) of
+                                                                                                            case (not (Bfn1 =:= nil orelse Bfn1 =:= [])) of
                                                                                                                 true ->
-                                                                                                                    case al_truthy(LfOk) of
+                                                                                                                    case (not al_truthy(xa_air_opt_lv_avx2_p(Bfn1))) of
                                                                                                                         true ->
-                                                                                                                            case al_truthy(DvOk) of
+                                                                                                                            case al_truthy(BStrip) of
                                                                                                                                 true ->
-                                                                                                                                    case (not (Ir =:= nil orelse Ir =:= [])) of
+                                                                                                                                    case al_truthy(BNoH4) of
                                                                                                                                         true ->
-                                                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'ldp-q-off')) of
+                                                                                                                                            case al_truthy(LfOk) of
                                                                                                                                                 true ->
-                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'stp-q-off')) of
+                                                                                                                                                    case al_truthy(DvOk) of
                                                                                                                                                         true ->
-                                                                                                                                                            xa_be_a64_ir_has_op_p(Ir, 'v-fadd');
+                                                                                                                                                            case (not (Ir =:= nil orelse Ir =:= [])) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'ldp-q-off')) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'stp-q-off')) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    xa_be_a64_ir_has_op_p(Ir, 'v-fadd');
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
                                                                                                                                                         false -> nil
                                                                                                                                                     end;
                                                                                                                                                 false -> nil

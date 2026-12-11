@@ -3297,6 +3297,7 @@ xal_st_r16_malformed() ->
     E6 = xal_err_of(xal_parse_xao1("XAO1 o1_\nXAO1 o2_\nEND\n")),
     E7 = xal_err_of(xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n")),
     E8 = xal_err_of(xal_parse_xao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")),
+    E9 = xal_err_of(xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n")),
     Ex1 = xal_err_of(xal_decode_xao2_safe(("XAO7" ++ xal_zeros(88)))),
     Ex2 = xal_err_of(xal_decode_xao2_safe(bytes_concat(["XAO7", bytes_u32(32), bytes_u32(3), xal_zeros(80), "o1_"]))),
     Ex3 = xal_err_of(xal_decode_xao2_safe(bytes_concat(["XAO7", bytes_u32(16), bytes_u32(3), bytes_u32(0), bytes_u32(5), xal_zeros(72), "o1_12345"]))),
@@ -3318,6 +3319,7 @@ xal_st_r16_malformed() ->
         al_truthy(E6) andalso
         al_truthy(E7) andalso
         al_truthy(E8) andalso
+        al_truthy(E9) andalso
         al_truthy(Ex1) andalso
         al_truthy(Ex2) andalso
         al_truthy(Ex3) andalso
