@@ -1362,9 +1362,41 @@ export function xaBeA64R12Selftest(): unknown {
       [sym("ret")]
     ]
   );
+  const thrBpIr = xaBeA64PeepThreadJmpsBp(
+    [
+      [sym("tbnz"), 23n, 63n, 10n],
+      [sym("tbnz"), 23n, 63n, 30n],
+      [sym("tbnz"), 23n, 63n, 40n],
+      [sym("ret")],
+      [sym("lbl"), 10n],
+      [sym("tbnz"), 23n, 63n, 20n],
+      [sym("ret")],
+      [sym("lbl"), 30n],
+      [sym("tbnz"), 23n, 63n, 20n],
+      [sym("ret")],
+      [sym("lbl"), 40n],
+      [sym("tbnz"), 23n, 63n, 10n],
+      [sym("ret")],
+      [sym("lbl"), 20n],
+      [sym("ret")]
+    ],
+    mapPut(new Map(), 10n, true)
+  );
   const thrOk = (
     al_truthy(xaBeA64IrHasExactOpP(thrIr, [sym("cbnz"), 0n, 11n]))
-      ? xaBeA64IrHasExactOpP(thrIr, [sym("cbz"), 0n, 20n])
+      ? (
+        al_truthy(xaBeA64IrHasExactOpP(thrIr, [sym("cbz"), 0n, 20n]))
+          ? (
+            al_truthy(xaBeA64IrHasExactOpP(thrBpIr, [sym("tbnz"), 23n, 63n, 10n]))
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(thrBpIr, [sym("tbnz"), 23n, 63n, 20n]))
+                  ? xaBeA64IrHasExactOpP(thrBpIr, [sym("tbnz"), 23n, 63n, 40n])
+                  : null
+              )
+              : null
+          )
+          : null
+      )
       : null
   );
   const smOut = xaBeA64Peephole(

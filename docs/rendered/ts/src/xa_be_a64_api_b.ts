@@ -2579,11 +2579,11 @@ function xaBeA64PeepBuildJmpOnly(xs: unknown, jmpM: unknown, hasFt: unknown): un
   }
 }
 
-/** Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs. */
+/** Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`. */
 // local
-function xaBeA64PeepThreadJmpsLate(irList: unknown): unknown {
+function xaBeA64PeepThreadJmpsLate(irList: unknown, bpLbls: unknown): unknown {
   const r = xaBeA64PeepBuildJmpOnly(irList, new Map(), null);
-  const jm = head(r);
+  const jm = xaBeA64PeepDropKeys(head(r), bpLbls);
   const hasJm = al_bool((al_len(jm) > 0n));
   if ((!(al_truthy(hasJm) || al_truthy(tail(r))))) {
     return irList;
@@ -4451,11 +4451,12 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
     const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
     const rawMvP = xaAirIntFnRawMvP(airLFn);
+    const bpLbls = xaBeA64BpLblMap(blks, 0n, nblks, blkLblMap, new Map());
     const irPre = (al_truthy(isrP) ? head(em) : xaBeA64PeepPre(head(em)));
     const irPeep = (
       al_truthy(isrP)
         ? irPre
-        : xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP)
+        : xaBeA64PeepholeCoreSvBp(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls)
     );
     const irTco = (
       (al_truthy(isrP) || al_truthy(rawMvP))
@@ -4481,10 +4482,10 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em))
     );
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
-    const irThr = xaBeA64PeepThreadJmpsLate(irScm);
+    const irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
     const irPost = xaBeA64PeepPost(irThr);
-    const irPair = xaBeA64PeepPairLdstEx(irPost, null, hasVol);
+    const irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls);
     const irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
     const singleRetP = (
