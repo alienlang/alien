@@ -8,6 +8,7 @@
 (import png_zlib :as pz)
 (import image :as img)
 (import jpeg :as jpeg)
+(import jpeg_idct :as jidct)
 
 ;; Value of one lowercase hex digit.
 (def- hex-val ((b i64)) -> i64
@@ -336,6 +337,48 @@
                       (jerr? (jpeg/jpeg-decode prog-k49)))))
     (and p12-tight-ok zrl-ok)))
 
+;; Regressions for O(1) Wasm32 --wasm-no-tail-call stack safety (progressive DC/AC, generic baseline, 0xFF 0x00 flood)
+;; and 61-bit fixnum saturation in the scalar IDCT overflow fallback on extreme 16-bit DQT DC accumulation.
+(def- test-o1-stack-and-idct-sat () -> bool
+  (let* ((hdr (min-jpg-hdr 1))
+         (z1k (rep-s (bytes-byte 0) 1024))
+         (z4k (rep-s (bytes-byte 0) 4096))
+         ;; 1. 512x1024 Gray8 progressive JPEG (8192 blocks) with DC + AC first + AC refine scans.
+         (prog-big (cat hdr (unhex "ffc2000b080200040001011100")
+                        (unhex "ffda0008010100000001") z1k
+                        (unhex "ffda0008010100013f01") z1k
+                        (unhex "ffda0008010100013f10") z1k
+                        (unhex "ffd9")))
+         (prog-ok (match (jpeg/jpeg-decode prog-big)
+                    ((res/Ok d) (and (fx= (img/image-width (jpeg/jpegdecoded-image d)) 1024)
+                                     (fx= (img/image-height (jpeg/jpegdecoded-image d)) 512)))
+                    ((res/Err _) nil)))
+         ;; 2. 512x512 4-component CMYK generic baseline JPEG (4096 MCUs).
+         (base-cmyk (cat hdr (unhex "ffc00014080200020004011100021100031100041100")
+                         (unhex "ffda000e040100020003000400003f00") z4k (unhex "ffd9")))
+         (cmyk-ok (not (jerr? (jpeg/jpeg-decode base-cmyk))))
+         ;; 3. 15,000 stuffed 0xFF 0x00 pairs after scan before EOI.
+         (ff-flood (cat hdr (unhex "ffc0000b080008000801011100ffda0008010100003f0000")
+                        (rep-s (unhex "ff00") 15000) (unhex "ffd9")))
+         (ff-ok (not (jerr? (jpeg/jpeg-decode ff-flood))))
+         ;; 4. Scalar IDCT 61-bit saturation: huge positive DC (6.5e13) + non-zero AC must saturate to 255, never wrap to 0.
+         ((st0 !i64-vec) (i64-vec-make 144 0))
+         ((st1 !i64-vec) (i64-vec-set st0 16 65000000000000))
+         ((st2 !i64-vec) (i64-vec-set st1 17 65535))
+         ((p0 !i32-vec) (i32-vec-make 16 0))
+         ((p1 !i32-vec) (jidct/idct-full-8x8-i32-base! st2 p0 0 2))
+         (sat-pos-ok (and (fx= (fxand (i32-vec-ref p1 0) 255) 255)
+                          (fx= (fxand (fxshr (i32-vec-ref p1 15) 24) 255) 255)))
+         ;; Negative huge DC (-6.5e13) must saturate to 0, never wrap to 255.
+         ((sn0 !i64-vec) (i64-vec-make 144 0))
+         ((sn1 !i64-vec) (i64-vec-set sn0 16 -65000000000000))
+         ((sn2 !i64-vec) (i64-vec-set sn1 17 -65535))
+         ((pn0 !i32-vec) (i32-vec-make 16 0))
+         ((pn1 !i32-vec) (jidct/idct-full-8x8-i32-base! sn2 pn0 0 2))
+         (sat-neg-ok (and (fx= (fxand (i32-vec-ref pn1 0) 255) 0)
+                          (fx= (fxand (fxshr (i32-vec-ref pn1 15) 24) 255) 0))))
+    (and prog-ok cmyk-ok ff-ok sat-pos-ok sat-neg-ok)))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
@@ -343,4 +386,5 @@
     ((not (test-security-rejections)) "FAIL: test-security-rejections")
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w10-hardening)) "FAIL: test-w10-hardening")
+    ((not (test-o1-stack-and-idct-sat)) "FAIL: test-o1-stack-and-idct-sat")
     (t "ALL_TESTS_PASSED")))
