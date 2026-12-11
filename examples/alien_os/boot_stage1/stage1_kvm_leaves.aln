@@ -284,21 +284,79 @@
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
          (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
          (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
-         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (seq (append '((0 "_start")) ir trap))
+         (rel1 (xa-relax-code-chunk seq 0 33554432 nil))
+         (rel2 (xa-relax-code-chunk seq 0 1107296288 nil))
+         (c1 (xa-obj-chunks-str (xa-pass2-raw-loop (nth 2 rel1) 0 33554432 (nth 1 rel1) nil)))
+         (c2 (xa-obj-chunks-str (xa-pass2-raw-loop (nth 2 rel2) 0 1107296288 (nth 1 rel2) nil)))
+         (_p2 (if (not (equal c1 c2)) (error "bpk-s1 x86-64 two-base relocatable parity mismatch") t))
+         (core (xa-emit-elf-core seq nil 0))
          (tbl (nth 4 core))
          (base (xa-lbl-get-val "_start" tbl))
-         (size (nth 2 core)))
+         (off (- base 4194304))
+         (codesz (nth 2 core)))
+    (if (not (equal codesz (len c1))) (error "bpk-s1 x86-64 emitted code length mismatch"))
     (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
     (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "bpk-s1 leaves need a separate constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (if (not (equal (sub (read-file raw) off (+ off codesz)) c1))
+      (error "bpk-s1 x86-64 shipped ELF code span differs from two-base parity encoding"))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
     (write-file wrapper
-      (xa-bpk-s1-asm-symbols (xa-bpk-s1-names routines nil) "bpk_s1_leaves" tbl base size
+      (xa-bpk-s1-asm-symbols (xa-bpk-s1-names routines nil) "bpk_s1_leaves" tbl base codesz
         (cat ".section .alien.bpk_s1,\"ax\",@progbits\nbpk_s1_leaves:\n"
-             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str off) "," (str codesz) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))
 
 ;; Emits AArch64 Typed Alien-S MIR dump for cross-architecture alien-ir-verify --strict-unpriv.
 (def xa-bpk-s1-emit-a64-dump (out) (!fs-rw !jit !io !try)
   (xa-dump-air-a64-s-mir-to (xa-bpk-s1-mod-src) out))
+
+;; Flatten AArch64 compiled function MIR lists into one contiguous instruction stream.
+(def xa-bpk-s1-a64-flat (fns)
+  (if (null fns) nil (append (car fns) (xa-bpk-s1-a64-flat (cdr fns)))))
+
+;; Emit n zero bytes using pure tail recursion.
+(def xa-bpk-s1-zero-pad (n sb)
+  (if (<= n 0) (strbuf-to-str sb) (xa-bpk-s1-zero-pad (- n 1) (strbuf-push-byte! sb 0))))
+
+;; Little-endian u16 byte string.
+(def xa-bpk-s1-u16 (v)
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Build a minimal standalone zero-libc ELF64 ET_EXEC carrying `code` in 1 PT_LOAD RX segment at `base` (off=0x1000).
+(def xa-bpk-s1-wrap-elf64 (mach base code)
+  (let* ((clen (len code))
+         (hdr (bytes-concat (list
+                (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                (bytes-u64 0) (xa-bpk-s1-u16 2) (xa-bpk-s1-u16 mach) (bytes-u32 1)
+                (bytes-u64 base) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0)
+                (xa-bpk-s1-u16 64) (xa-bpk-s1-u16 56) (xa-bpk-s1-u16 1) (xa-bpk-s1-u16 64) (xa-bpk-s1-u16 0) (xa-bpk-s1-u16 0)
+                (bytes-u32 1) (bytes-u32 5) (bytes-u64 4096) (bytes-u64 base) (bytes-u64 base)
+                (bytes-u64 clen) (bytes-u64 clen) (bytes-u64 4096))))
+         (pad-n (- 4096 (len hdr)))
+         (pad (xa-bpk-s1-zero-pad pad-n (strbuf-new pad-n))))
+    (bytes-concat (list hdr pad code))))
+
+;; Emit freestanding zero-libc aarch64-none ELF64 (9 Stage-1 leaves), verifying zero data pool & two-base parity.
+(def xa-bpk-s1-emit-a64 (out-elf out-sz) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-bpk-s1-mod-src)))
+         (m0 (xa-air-rt-lower-mod "bpk_s1_a64" routines "aarch64"))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (vr (xa-air-verify-mod-opts lmod t))
+         (_chk (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) t))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-a64-compile-mod-opts lmod labels (xa-cmod-new) nil t))
+         (fns (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (_nd (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "bpk-s1 aarch64 leaves need zero data pool") t))
+         (ir (append (xa-bpk-s1-a64-flat fns) '((lbl "rt_prim_oob") (brk 1))))
+         (lay1 (xa-be-a64-layout-code-fixpoint ir 0 33554432))
+         (lay2 (xa-be-a64-layout-code-fixpoint ir 0 1107296256))
+         (code1 (xa-obj-chunks-str (xa-be-a64-encode-loop (nth 2 lay1) 0 33554432 (nth 1 lay1) nil)))
+         (code2 (xa-obj-chunks-str (xa-be-a64-encode-loop (nth 2 lay2) 0 1107296256 (nth 1 lay2) nil))))
+    (if (not (equal code1 code2)) (error "bpk-s1 aarch64 two-base relocatable parity mismatch"))
+    (write-file out-elf (xa-bpk-s1-wrap-elf64 183 33554432 code1))
+    (write-file out-sz (str (len code1)))
+    "ok"))

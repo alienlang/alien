@@ -16,16 +16,28 @@
 (import os_boot_sig :as sg)
 (import os_init :as ini)
 
-;; Convert single lowercase ASCII hex digit byte to 0..15.
-(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+;; Standard Base64 sextet value (0..63), or -1 on '=' / invalid byte.
+(def- b64-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+    ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+    ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+    ((fx= c 43) 62)
+    ((fx= c 47) 63)
+    (t -1)))
 
-;; Decode lowercase hex string into raw bytes.
-(def- hex-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+;; Decode canonical Base64 string into raw bytes (33% smaller fixture Data section than hex).
+(def- b64-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
-    (hex-dec-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+    (let* ((a (b64-val (byte s i))) (b (b64-val (byte s (fx+ i 1))))
+           (c (b64-val (byte s (fx+ i 2)))) (d (b64-val (byte s (fx+ i 3))))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxor (fxshl a 2) (fxshr b 4))))
+           ((sb !strbuf) (if (fx>= c 0) (strbuf-push-byte! sb (fxand (fxor (fxshl b 4) (fxshr c 2)) 255)) sb))
+           ((sb !strbuf) (if (fx>= d 0) (strbuf-push-byte! sb (fxand (fxor (fxshl c 6) d) 255)) sb)))
+      (b64-dec-loop s (fx+ i 4) n sb))))
 
-;; Decode canonical hex string s into raw byte string.
-(def- hex-dec ((s str)) -> str (hex-dec-loop s 0 (len s) (strbuf-new (fx/ (len s) 2))))
+;; Decode canonical Base64 string s into raw byte string.
+(def- b64-dec ((s str)) -> str (b64-dec-loop s 0 (len s) (strbuf-new (fx* (fx/ (len s) 4) 3))))
 
 ;; Build n repeated copies of byte ch.
 (def- mk-fill ((ch i64) (n i64) (sb !strbuf)) -> str
@@ -130,141 +142,20 @@
 (def- blob-exact-p ((pay str) (cid str) (exp-sz i64) (chunk i64)) -> bool
   (and (fx= (len pay) exp-sz) (res/ok-p (bb/bpk-blob-check pay cid chunk))))
 
-;; Canonical demo T3-Wasm AOST1 anchor set hex (demo:1 PLATFORM + demo:2 RELEASE Ed25519 + ML-DSA-65).
-(def- fix-aost1-hex () -> str
-  (cat
-    "414f535431000100010000000100000001010000000000000000000000000000000000000000000000000000000000000000000002000124ff7d44611221ba2038c94556e9e83b69"
-    "d237fd505195d7a52c70f3b222526e89e67befacec55cc6524e3c38bd5de5142b311426d4f6cf0bd249e0cd5a4e5561550de6196a8c8635369598b752281f751c07e6d5e3c89fa55"
-    "9b75bb8012337b51d1a201cd32b916f1fdf6badde79d9e6eb361397b4aea60530278fff412f7b586371858b35c3a994ed72937a51795a46739a44eb84ca2d2264bffc975d4ad29d3"
-    "9eef6d944cf36c1c6070e3481f738c48eee04bc6a9336b53a4610b23eaf531c2b93a733dd0fe0fa08d9347556e801bdde69a64a916472bc88709d09952b9e51ca47510418289ac6d"
-    "7fa7065d86f50c56f70084dfb285efc1c35482c10052a85ed6fb402e88ee83952988ccddade91154f853ab49125af9ef2fce6ec70b76de82fdf1db1733073867a3b77e1580e21cdd"
-    "cea38d41507e81f27df5f01387d55230025e3991be2841f3544c32bc3503c3327cc819405d1cc178d652963e8e9d8752fde06f96b11d13346912528b23e1964c4523006ada51a4e4"
-    "d53cb5fd5fbfcabe5aae81176b68dabfcc1ad7d6e3ce452fcb1bf97be52dde2836b9c4a5fac725ee2618c9e4b7aa283a6ac00002ee2f403aa253158a7abfe9f4a2468b21190112e6"
-    "ee237ccb80a1ba28fc5ea2f727416cf8d4e81a0d573a3157e0d48ad256b4a109a627247b1855c3f459278e445cd4eb414ac52c3892dfcdf6f216ec9c9fdb634e17e66c380496c60e"
-    "fde25a1e599ef4c9283f323cc34757da512744b20f78b2d9911b3625d3afdd08601e3d75fa0ba96dbd346870a538ba04b5bf5a629fab98613f0c09e698a07d3104b425b9f719bbbc"
-    "ca2120c481c2e7a8f9e05a7be3cc95f5df6bb2660d56c899bb0a99725c36129da0a85ccde7898b67eabc3c902bb9e817e02ec04aebbee6ba37769e166644a775492d57ade0ba6453"
-    "da0366669d7045acf576b0fbe44572472f7dace4d1d26aed51a3f067ca093d752a07420bc94dbea7ad72a6348023ad19e179629c8f136f2995a314a72868ee1ce5c7735fb337a1b8"
-    "fc7281da7f57b84cdd4ccbb0cf94bf4994b232d5642f68c32110a766683389815ddd6376c3f8d7f7230240ae3157b741242d13d88510f9af1d2ea1c96d85439a74a0bae10701bc29"
-    "bc70164dbf99042a7d7d6958732b88a8bc250d381e5fbab7d7eb624623e76406e4d3de23412e437246f1ee50073fb3a07614c38f9f64c8724a2e9c915517b42a4d70356cd28bb62b"
-    "7cc778fb4b890cfd70cd9da87372beadc4f8ebaba032a704d7b2fbacd34b9593a3a3d1d26b0998bd0d47837f11902bc473cb865a7071bd012989755dfca3d7ecf607f24a52612c98"
-    "83f205d9f836f98c5e1d1d03ba1954695162dc259a089fa09909a9b445c7467db7ade6304e66e55b344f1271cdc34a3651cc6aa375eec789297ccc9207d43df8624cccdff0b51a9b"
-    "5994425bf2fd8bdb4e13e17dc9d5e1fdc5a89a8e357b62430de368e55b4c3090fdda215ae7a0aa24471c0e56379800bd4f25330d0dcd0eac464012b709bd3909d6ff8d9f300fe673"
-    "b0804f257b09b89a449addc196c496535d52559852308cb5a6ef1820e9b882380f0b711211fbfa0b8182fbdb1c655872b9ee1bcad9db7623b66a49a466edc2cb9ca9b125c7c8c6b1"
-    "a5bd9de5ce3e6dce80e6b594ceba488072cd70dcd03bd08f6239bc5c93e00fd78d6f9def82b3a069e41dd10370c6d911629904e492f36b4f960277cdcf65f79d8a277479c2057c6d"
-    "5b6d4cd2c19bd408b3d2bdca1b2e277f3e69b99d14ed0e6a32eec4e7f695fa895b78c1efa34115a1820293ae0f64e03ac7690668d4aec6f57768cd9566bf92342ec32beb1e901713"
-    "287b4d55c36e970acf1d9d959120d471d5ddc3155423f7f1f3c5ccee6c0c4f4e1dcf970cf975d4f3221c7684a6b4363d2d584f797cfd5aa88c35d228152e2c4c170d586af3d546ff"
-    "d912925ff706f9adf635a0174de566944a61c159ebd1cd8229e2017923f9a65549e93128f953528e9e5eed2877415dd17bc5f898003970c1fa43d29c5b5d4dd8d272b8631903e4f5"
-    "c94649e890797545d0c4dddcd1b445456c1b4cbc317dbce8d6f6e1e8db8ebc3111f32aff67774981856786df970a67e52316f4e93f8e642a7740f8282e0a8d69fd3126fb15a55e0e"
-    "15ff2cd3f8f3da80dd05b33bbbeaacae1914a13fb80aa28b01577d1becd6bba5322da2aa96787dae546ffab72fd3f30723b7ca508dec2bb3afdad410da7b6d1e15cee99d9d43de26"
-    "00c30734ad089c7ab4a38dd9d03d6ccce049d62c2db69c421834b5e611f512ef7f00f326a36f514f70ede2193e1343c4b5b757e598c5a3cbe5d413b677b86625a6bf091dbcecc118"
-    "7fe6140e28f84fe0e6db0aace5a26ba271ddcbe6a90bb70db8f75f7ee13dd1c4783391b259f4805c31324fd9c0b21abc7d26bd882d95bb606d97471142170e8f9612868a1bba4938"
-    "ee6bcf3b863342286474584cfe38d10c316964122b70ee16eadc5d1d7076673eb334b89cbaf1b62d9fbabbd9f604908a9dbe935f93267ca95318ac058c0a8c2e373db23786950945"
-    "8fa2440da7ca42581b573b03e949fb63bfef53e8d628504e8fe8feca11ca1950382290935c0b09b0aae22605b63414074b809b4fd585fee2d4598ac780901b0e7740ebaf1db6d7bd"
-    "9e0048a816445bcd7f57bba78c50daa157d299db92441227a7fcd25e6b7618bc48cecabe5f75dfbb71f45746a2a953f3cc58716e0d493dbe528c66f7b16be5d244ba42ed21f4c0dc"
-    "36b9894eb68bc54dc5facbd8a1b1ea4629190d52084588023608cf521df241a05e22ab53b7386456034519d360ba43a76bfb1535c782ae3747cdb823a83acef91c7e18eaed9a43ab"
-    "67426c73065c07fe442e801c0267a27f79881df73903dfc063118d9190b945e31f73d970c4bde1195a79bbd3c8ea5aa5b63e4718da8bdfdcfd122a421d601f5386d2cf764c52dc8a"
-    "b7dbb44759ff5e94f56e1f5134d10450278007159a5349c59928bb5928625cfcfff1232656b16b3b85f3405a752868c5656eb638b43998856b5792285835a2facff7a737f886889c"
-    "6b2a50e8d930bb87cabf2023ba4721e09f8ed77de2c72aa2c4001ae9f70dfa36a8e1abd5cc551a822acf19f42fdd65632581152d5959a0145853d20944d476cdfc424f17efdfb601"
-    "21b214938432a63e10f56090910a3bc3d77300124a2494d5073a269063b60f9bf590dc2e265d67b327a5aa587f386bb776b59b046833d96cce52ac389bf31a0075ab349af7fd8f13"
-    "4d246438e408d16f3d9b5a67bb79dffa11ef4f2d598ec160a3d56da3e5bf61ceb002b9d58342fc5346633ae95da396e2f2b18a76d895653ccc67dd9c071427a4b544298361cfb7de"
-    "36ba3507dd7714bdfc0ed1d1f1544147cd3550dc63a0bc44913281d78be3683d2a7030280053080801e2419bfe9e5cc5d0507ae43d73e3c40514d6212c5d23ba1d77ec44aa31ae1c"
-    "b7db972c8600bd458266a69b4254a43d34c43c4d0bfabfa475ecf0228d5eddefe48c77185bbc0d42ebd7196db2db1c03a1d8c4b58965d3974c4c493da8f85717fd5f624a4dafb3ee"
-    "3fae0d215a49011f19fc60551498af8ce2024b15b6a15e5f7de0a445393f21fbabac3529221acbd3c3fec143dad200dc7d72e2c89c87d0abde31cab43c3293157db075e929e9f169"
-    "c1fd155a405baf27b094c7434edbd4fdbe85ec453bfe351cf6c3d2c66df05a3392880a7a7bc30a5060aac403a1161e519ff3b9619f072dea6621cdcfedacfed5e4ec258484a84422"
-    "55f209a076fccfc3ac1c3de6b565c2de265265028a1310cdf43c88f23ec80dee52cad264edbf66ff6550141803ebbd6cdb0c25a74a8e7fbfbb137b25080eff96779bfc52f856b8d7"
-    "e37d95919f1b0be9fe1b4f2c2fceae70f110b9d42de3f54cd76d197b6dce8d431342dd7c674bdf0f651845b71d2560193ea7c6be82bfdc040362ad779c9f7d501f0c629a474018d0"
-    "510ab7c4ce4329067f3273b62849c1a7a61866f4651e5f46a6104d3025860a243aba8611a69f7a48f6d9d1bacc845effbdad25f532c9943a555b8babfea84d67b0cb9038c7170ca5"
-    "edd0b15bb005bdb1279a4f43113b658a86a976a317ad40673e33848356c2c888f1314a308bc673315c0b23f45c29bb9d44400bac30f621cc62d0e8cfef5113b8a22828fe7c5507c0"
-    "486589ec58df0af4a15135ac314a446c6185293c93a9f19611ca4893c0540401c47b5e80aee09af367a293b12da17acc0366bb473a4a4d0b471da3848a1c797d1eca6379fbade098"
-    "8a18be3f027a8f259bfb45f157077859fb814ff98da10d9d7b50eb57d05a856a4e3c013d101c242e0fbc13abd901f255b8df92e3078df3d50ea18022bce67bbcd631ff06c4244df5"
-    "0e6dd3a7f989810c8a117b3fc56dca09fb27495a02a456dbb26b094f01799d6f1e62826e59ab63ceda1baccfaee0abb85e0f5b7e767e4040afb3ae672e58e8950fb90f3b29b91ee6"
-    "5009e1675b437b682f898dfc09baf5378af0afa9621792f9b0617dccde30ed92bf2f6e702ec4db538f579c70b8a110ef8bffb5879f8db6df6b1860721b902cd854e2da5126b7c966"
-    "90b2ee9d21b67164d7d6e6cba06f486164d5918c841c1acb448a09319be457a4f3ff807fa17e061b04a1b071e87ecc5e7aaf96dc4227d5973cd61ece973df88f7b29f4ccc1fda711"
-    "3bb942b76eea16179c4a192b59e9da9b382191f200760f7d315d888edd698876ed86b486295aff1228445359cb8ecae9382b013923f5d86b8cfcfcfa6ea2f04d91b39dd6b1956617"
-    "ad5b436df2436a712167ad76ee8e4a295fbc3810434d25033475ea0b3754db19d6e0d52a55ef25f43e96bc27ed7c2e7a96fc027c608d52c5d3e121fc5160f0732e8a8367e554a212"
-    "ce779f4a13ae929d37ee0c938c676e73fa8095b2f0eaf70414cc4de1c0f501fc479c5351c556e7f5646d5ac950227aba42a2864772f69cd4b7dfb442a75105b0b2b98df64dde7c69"
-    "b8e09331557bcaa81554959ecfdde210b2a3718f1a84e611e92e2a7f211ce9223dae086d34afe31627a0a57d8ff3181ef436ceaafe7ce92cdef5d7bb3bed0046e7c79ba1b6135a5b"
-    "b8b5ee935ea1db3bee579b854ee11102f3a39b73c32ad26b92801c51fcd741c057767366ac2fd5f79bbd16cfa4d1c0ecf2666365f8c3422a1eba6083929ce8fcdcf6d7bc701db8fc"
-    "d3a23906a5329e88f03f0fa75acc229f8f5c16f60f2b8d42fff0a985146a8a1caaaf6e3bd420bde1c03b3e4c0a2065ca2010bfa8dbb31ab38931b9de0f0810437bbff4f7173ebd96"
-    "dd18f8e638171891b799ecd30014a014cc95c7185c7419263b77e44bcc417e9354b0f5c25ed0373d25fcdf063b048666dbd517cc0c60e19cfc89dd19194e85ca5524952131412f68"
-    "792d147d58acc2204115daddb2bf497f9d603b28b97e8add5ee35608c5eeb1f5b81f12786a5d1c4771b46828437800373318757d85546115562c994574cf06218d6eab2bd05e2e80"
-    "c2bcce9be79869aed9e2ffb1a838109598d1ae5df75c16c59191160e4d202ccaa4f9d045e72ff148449ec86dcb7f7bd1beb5fe9657cf8533fe41329dc1d6f266"))
+;; Base64-encoded canonical demo T3-Wasm AOST1 anchor set fixture.
+(def- fix-aost1-b64 () -> str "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")
 
-;; Canonical demo T3-Wasm AOSU1 release manifest hex (distinct kernel/init/app CIDs, non-zero aosh1, zero aosn1/aosp1/aosbs1).
-(def- fix-aosu1-hex () -> str
-  (cat
-    "414f5355310001000105010000000100000001000000000000000100000001000000010000000000010003c0d4010000000000680f91b94a65d741c06be6d132f56665db87ab0026"
-    "ed45cca08651239f6f67720010000000000000bb55f80349e53c99e2b4f0ca8a478977eedc36e99114daaba8543684ae5b7b36001000000000000000000000000000000000000000"
-    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-    "00000000000000000000008955417bf10b5c05439e52c4583e450f1de79cce93a07c334403d2c2eab1989e0000000000000000000000000000000000000000000000000000000000"
-    "0000008751822c878680bd7ef8216c753190a022b65b61a9f9855bcf38b77ec126e96300000000000000000000000000000000000000000000000000000000000000000000000000"
-    "000000000000000000000000000000000000000000000000000000010014006578616d706c652e616c69656e6f732e7761736d729dae271a97aedf5332a8c4aefc18f83360f89249"
-    "653fb806cb65b813c56f6d0020000000000000dc100400000000000a0074332d7761736d2d7631"))
+;; Base64-encoded canonical demo T3-Wasm AOSU1 release manifest fixture.
+(def- fix-aosu1-b64 () -> str "QU9TVTEAAQABBQEAAAABAAAAAQAAAAAAAAABAAAAAQAAAAEAAAAAAAEAA8DUAQAAAAAAaA+RuUpl10HAa+bRMvVmZduHqwAm7UXMoIZRI59vZ3IAEAAAAAAAALtV+ANJ5TyZ4rTwyopHiXfu3DbpkRTaq6hUNoSuW3s2ABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACJVUF78QtcBUOeUsRYPkUPHeeczpOgfDNEA9LC6rGYngAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAh1GCLIeGgL1++CFsdTGQoCK2W2Gp+YVbzzi3fsEm6WMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAUAGV4YW1wbGUuYWxpZW5vcy53YXNtcp2uJxqXrt9TMqjErvwY+DNg+JJJZT+4BstluBPFb20AIAAAAAAAANwQBAAAAAAACgB0My13YXNtLXYx")
 
-;; Canonical demo T3-Wasm mixed-entry AOSA1 manifest hex (ENT-ELF=1 + ENT-WASM32=4).
-(def- fix-aosa1-hex () -> str
-  (cat
-    "414f53413100010014006578616d706c652e616c69656e6f732e7761736d010000000000000000000000010000000100000000000100200000000000000000000000000000000000"
-    "000000000000000000000000000000000100003f010002000162289622fba9b3cfe4e362495ff496e110944f85a6225173961a1e7ad4da5811001000000000000008006d61696e2d"
-    "656c66043969be51955ee0a87df8fd263a77e3dc53372e2239059d6bac108b650ec3e803000004000000000004006d61696e00000000000000000000000900416c69656e5761736d"))
+;; Base64-encoded canonical demo T3-Wasm AOSA1 app manifest fixture.
+(def- fix-aosa1-b64 () -> str "QU9TQTEAAQAUAGV4YW1wbGUuYWxpZW5vcy53YXNtAQAAAAAAAAAAAAAAAQAAAAEAAAAAAAEAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAD8BAAIAAWIoliL7qbPP5ONiSV/0luEQlE+FpiJRc5YaHnrU2lgRABAAAAAAAAAIAG1haW4tZWxmBDlpvlGVXuCoffj9Jjp349xTNy4iOQWda6wQi2UOw+gDAAAEAAAAAAAEAG1haW4AAAAAAAAAAAAAAAkAQWxpZW5XYXNt")
 
-;; Canonical demo T3-Wasm AOSI1 init policy hex bound by AOSU1.aosi1.
-(def- fix-aosi1-hex () -> str
-  (cat
-    "414f5349310001000100030000000000000004007761736d0114006578616d706c652e616c69656e6f732e7761736d01010000030060ea000064000000e803000088130000102700"
-    "003f100000001000000064000000000000100000000000000000000000000000000000"))
+;; Base64-encoded canonical demo T3-Wasm AOSI1 init policy fixture.
+(def- fix-aosi1-b64 () -> str "QU9TSTEAAQABAAMAAAAAAAAABAB3YXNtARQAZXhhbXBsZS5hbGllbm9zLndhc20BAQAAAwBg6gAAZAAAAOgDAACIEwAAECcAAD8QAAAAEAAAAGQAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAA=")
 
-;; Canonical demo T3-Wasm SIG-HYBRID-1 SigBlock hex over AOSU1.
-(def- fix-sig-hex () -> str
-  (cat
-    "016370c11d1426efc955027cf90834480c730119ac87bf50360a473148c3eb3bac40aaa34cdc10fdec24ca6759e97676589be3874b3bdcf933f6325fab3928c221e8c0e78995bc34"
-    "75bc1496c569bf731caf0c6ce7852c0f1515a535eca4401d0766400838a718051f66384ba57333b0ccc18f0321aa5486746ed5584c319ec891b80b4cbda4fd7dddfcc370e5c7e2de"
-    "9f0f1fe3d8eeca53938034a33b2598349164f9896bc2b8487c499f2338c9f26749b68759ab2ff4f58b6b85b1ffbae94a594d59eb17a420c0423482058cdea377f11ac76bc7c1c0b9"
-    "628aa1ee12124e32e23786ecbe0703982238a1cef96339df63fc6d38df9aced26b6f0879b895f3fb81c4e2af8cdde0935781517c92d11d7336ebf764f62446011260f2bf35c44f8f"
-    "0bf61de2c22a693ae98edf9b5998891f2c4772b6b3cb4b6f8a71e2ba9b719804e1c9e5a737b6fae4b097c81b89af69dcfa25c96cab4e7e504daaf5c7a78b5de097c866894423f143"
-    "4e821bb7ed20a05e71dfe588b78a1538510db48840a4e3f3c106c3d7baf4f79f9bcd299ed5f7769897384d8688044ff774ae660a0e42697350ad3571281065afda4bdb81ef636b51"
-    "050939a2493e228ff1404b1dd835d6d485fa537fb1b213cc475cc6704676ead6d4be87a6ee2fb0e153c98990c9969c83d65cfad3e9e0ba776468dfc7eed824dc08cee38d31af1c74"
-    "02deb57beef880b80fc66c2f62b0c8b0743f75a207c14073a748c80686c2718f6cff3e4fc7f995061f90a2f3282cc1087591c2351eaf426f36424ef685d9004be1a0b037852ab804"
-    "0c8cf129a8d31061299c11d6331e326a897320a3ce82007f35e7ba006095dae2b702bf51e9f5f0506d5cdb5ef4709fca00daa435515f96fb93491543070c41e519d00b8c8bab75ae"
-    "14f292d3684c9eabd5a4cc40f2575ce873b8abd8208692348096bf644674d361998469eb6957fe9df5bb56b6b5c01deaf37b95870b192753bd95d7f1f83c3c08e897fcef283ceca5"
-    "8566c859d3ea26cea642f793d031f96c172e26b12473edb8746a7f3f95c4ab355a5e02ac2b3d0557a32fa195345b7953f5d21d5e8bd197fa7fe91bca03ca90c71d787284eee61873"
-    "459889c93d4262ff01b1831fa7e0fbd59114b1ec03d6d0ed8b73bfb637aaa77e508931a32025cd8277acbcd94bbc13be6e02c27cef1229495573d95f46e1c210dc7653512e24fb6b"
-    "880f1962916b10b1c834dd2d93d03b8f246b35d4a8fe306382726fddc691eecb407f4c2633e6bc10363b07452aaa718a07d31a6752695813ad1c6d209395ab482d5f87a515952e5d"
-    "9af8018543479099a224a9ec8e842d8c6c75d33149be741deb3a17d10be2508156bd3cd7f59aad39597b9734a09092df06e945649063fea52c20d634752512ac23b8ab71eac46b36"
-    "77334cfc488889315e942d1f841d854e94e562b4bb3f7700bf113ddd4ac317a01fd11a057334511f02ca774c09c516387ead541bacec45d5b70be93ee4e4971328433478ca4718fa"
-    "0832a4e93d382a1589b4139478f7de49715c787af9dc32edcacb1656eae3c7ff2744a19d77daeb01602511e6dce09a76720eab20b814924664c161b3bb21d3fa1808f49e476b5fcc"
-    "3a4bc01cedc9b783f0e03be89e06a12759763bb6af470cc90d7e91316aec1f3de830a469da19c99748983bfbdb701eedb9214dbf179bcf058c5149daec214613c82f802e58bc25e1"
-    "a46d7665728028043eb44d26994114cf992b2c23785affe010db6f2defcc748fb0cbf51da85eabf9d33e940c28d3af12e645d5171ffadef948c83c70558ad987fbb1720751b95c0f"
-    "eb2f6f73f8a76086df90ae6fef7cf010c14fe3d60f90f4288b9aa2aa26d42bc2e1f869ab049633788abd86cc15eebc6a473e9d53f58646e844f1571670f97e6ab29e4c387f3931f2"
-    "68d4535dcc1c4b1ff042f7dc70dfab4c520e266125f111efe04336026e7d5678134f95105fe97a06ebc63d5190bcbba3a8b37431dcb7b77b1736dbb85b6f92b363afed5ab9ac5f96"
-    "9c06057a202390c395fe337a366f3825be9088b5001c73d2198670f4d9bf2be649b8d45ad13a18638dff437fecdb66dd3c81ee2d41dec080fad22c41a4a1d0657dd69ef5748d6592"
-    "0e209cfc6ecbcb96b54cf7b78561b491a109102d2163c3b9c1e2ee7bd9fab82766904269b98b01b3c59de2e84d3a85c2fb98cb7666b28010a819982885b7877a447d5554c5261753"
-    "bcc35a1ab5b9789ff121c76454754a1f294b2494fef14039a426049d516405ba48495e8137b69861ca6b4cb104fdca069314769953a1161b173612cd9c18f5c1ecdcf4516d38449b"
-    "b09eb4724c38ee4015a9eb2af65aab0ff634f7a2f598aa9b4253abe1fe299cb866822537e0e54f826c5c68e22d68193e647c3f13d322016eca18cdf53f97c916e05c10ec0c4166b3"
-    "ce0358225917439ff1a4a234cf66a18a443cc92055af692a689dbb0525921390a1ff33c353607e0c48c532a000d1aca992b3aa92bec7a67a529c76645c0fcef57d3144d7ac2a7b83"
-    "128615e062f68c163bccc355adbc1cfebe7bb98a0b2acd47effc47af56d103957b4e5c825c32b5c98ed6b514e297ac152f26d8c0178f6426a16503402c5837a7634f7ae60d4fbb51"
-    "11f0dca23a8a712479188c3ef8e62c855865f1fe4dfd53ea3bd30c551441d1992a64a9537c6560a0febaffe980336c950aa894b6a3d1086415001678bad7fcd37a475e6ec408b776"
-    "50be9a3312f80ce66d411feffad37f3944afd184a4ed3f75ed9e32633e5c0df76feea92f813be3e390296930bd12e266544ae5d56fb607085a9921fd1b572a1d1dd9aa370f4fea93"
-    "de2b4f65db1244c960a2a62f06b5dae9e52ad5a8d7362fdc885c0a85c92eb9e880316420fc8376d23724bfc37231cad01b1b79ab947e467393ec21713fb552bf4dbee7ec12b9d370"
-    "7c88263c2e4b658b57d0aeb23a13eeee2773af4d927e9a172fdc5dcea0a68c8e3ccd2a84a10208c0719e3f67eab52b0ee069e1dfe60474663c561a33e50e68a9c2b1ab6ce1372014"
-    "6a85053b2a81ecacc42f759226ecbc49cc16689961c4e9941d6847386b9b208bdb3aff9a5d14b57f159c720705c43da814638455b433b0ffd93aa211434c4262d028d739310c7435"
-    "38269d6a739ba04dea4808bba6435f66e927bbe6b66d8e46e7938750125d7325a623efa116f46c8b024d58ccd41f545f7899d5f3f940d8ae69a5d9b9662c44d902198455dfe2222c"
-    "94128a89c4d0c2cc36f70f25f6fca1564f45f8d6e4059a1a920436496e221537f0b4e7e69b4494e6b456d0e6a288fac7e061b2c8edacf7bfd5ae081b06af0cc81bf4cff78690e1a7"
-    "026d432a5949debc64622cc59687d31b28f53a8304ef29c087c06a4bfc3a5a3bdcb63930c74b073b30fa67f03012a0562ba8e40df5e43d36d4b7f06c867dac6697ae52bd5cf30918"
-    "e6dac25f9b0c06be2b9e2d1d1181fcaaf7c5fe38dfa3ba467d0306282daafe383150b902e9e1a6173f4e25d0146f0f2658595822ce9599b9d70484eca3e79f19e00088a6b6660cdf"
-    "901f37c4ae16be3bb19a0e713edbe8ab06d6c5caceb5fc24b66e6a7db74706d52a43ece0d678c904589b74958a428f5d46cde2701f09e184718a553330eb01187ad7b0b6e1f729da"
-    "4abeefb5e7ecb385762409754a9fc56466188ef0c17cff98ec86e63e0679ad52607e0854c97f9457bfed3870486b36b06b8a70434314141fb9ae4bfb48a949d7bc71ee1258d7056a"
-    "0fb31f73ae8eee46812966e1c4e16610f819bd0d89c7bc8989745ada2c1ed699a3161a6a02d4508b3e9fd6ad41df142bdaa77aea4aca0e61f58f53147ff8d1a7ed837589b10cbfe5"
-    "4570049802d0d95657826723e7b98b77a362ab30bba19c45e50bfab658afa71c4ff7d026cdb74c0b7d0b1cce589b816c82c48352f12af7347b9680e5138d8af8d0d9a3e133472147"
-    "6965d123bea814bf14f97c4c4643d2192940cffa350c144aefca5ed970dd6aba1b3dcd2723a6a4f7ea0411a22a28a308b5ded34fd0351124dd49bd08fc13097829a4bc4af7d68a3d"
-    "ce91a5ecd992bffff0af35d576e35784ee7d66fab513feb630d776c542f324a55197799a30fbd8c414b3476e9ea0f77f1d534fae8e38501284e19ed8eead5caefc8d7b7d7f1db8b5"
-    "666d15455c9f032167f8d4377e24eb6c1b8a0d03044c3abb0f309b849d2ce5e65131c6ce1a1a23b5f3f4bc84aa87a5f6339e3345df4bd90023517e2daecf8d100a1af52137018664"
-    "8292809e2cacd9069a1ec57dd387f004ca8a5ee636b1c7972fc732070abad9f01abae503a52fede967bcdb1c78bd9dc83d71f47c99b92d3eecffd06cfcf6ffc1464e4e234782b39e"
-    "5f03412ba94229e3e003c891e59d2e06db586dfeb740d8a72ab8c84200fb2ce975dd835a6114b1ce0b7584fdd4f473315f74643f22d8e203d5eef8e1c1c03dfa782e5fbd8b133d2c"
-    "4f132e2381dbd8504e63c47e209ae37c27a50bfde1572a209064e0980b3690ac96fcf460a26964ddc85e433a3141686b93ebf7fb75890b070ae3ec99a441053e7bcfbfa34331ec9b"
-    "da6ac021dd24376014206c036f8bccb027d1f41ec2ea7a28670e0bc9d8ed3412e56f338e55451fa7c9ff66dcdce35b1e520b6a6a72e188942e3651123d9b72eff3d5c69bea75d0ff"
-    "6793c25bf0ac0e755da92861861581461cb5ad4c6c7c48c29555f6c182000f50d7526ee2051516255f6c748dabbcd6edf405595c5d87e10183c34b5aa3f2090f405e6a6e80d3d600"
-    "00000000000000000000000000000000031016191d26"))
+;; Base64-encoded canonical demo T3-Wasm SIG-HYBRID-1 SigBlock fixture.
+(def- fix-sig-b64 () -> str "AWNwwR0UJu/JVQJ8+Qg0SAxzARmsh79QNgpHMUjD6zusQKqjTNwQ/ewkymdZ6XZ2WJvjh0s73Pkz9jJfqzkowiHowOeJlbw0dbwUlsVpv3Mcrwxs54UsDxUVpTXspEAdB2ZACDinGAUfZjhLpXMzsMzBjwMhqlSGdG7VWEwxnsiRuAtMvaT9fd38w3Dlx+Lenw8f49juylOTgDSjOyWYNJFk+YlrwrhIfEmfIzjJ8mdJtodZqy/09YtrhbH/uulKWU1Z6xekIMBCNIIFjN6jd/Eax2vHwcC5Yoqh7hISTjLiN4bsvgcDmCI4oc75YznfY/xtON+aztJrbwh5uJXz+4HE4q+M3eCTV4FRfJLRHXM26/dk9iRGARJg8r81xE+PC/Yd4sIqaTrpjt+bWZiJHyxHcrazy0tvinHiuptxmAThyeWnN7b65LCXyBuJr2nc+iXJbKtOflBNqvXHp4td4JfIZolEI/FDToIbt+0goF5x3+WIt4oVOFENtIhApOPzwQbD17r095+bzSme1fd2mJc4TYaIBE/3dK5mCg5CaXNQrTVxKBBlr9pL24HvY2tRBQk5okk+Io/xQEsd2DXW1IX6U3+xshPMR1zGcEZ26tbUvoem7i+w4VPJiZDJlpyD1lz60+ngundkaN/H7tgk3AjO440xrxx0At61e+74gLgPxmwvYrDIsHQ/daIHwUBzp0jIBobCcY9s/z5Px/mVBh+QovMoLMEIdZHCNR6vQm82Qk72hdkAS+GgsDeFKrgEDIzxKajTEGEpnBHWMx4yaolzIKPOggB/Nee6AGCV2uK3Ar9R6fXwUG1c2170cJ/KANqkNVFflvuTSRVDBwxB5RnQC4yLq3WuFPKS02hMnqvVpMxA8ldc6HO4q9gghpI0gJa/ZEZ002GZhGnraVf+nfW7Vra1wB3q83uVhwsZJ1O9ldfx+Dw8COiX/O8oPOylhWbIWdPqJs6mQveT0DH5bBcuJrEkc+24dGp/P5XEqzVaXgKsKz0FV6MvoZU0W3lT9dIdXovRl/p/6RvKA8qQxx14coTu5hhzRZiJyT1CYv8BsYMfp+D71ZEUsewD1tDti3O/tjeqp35QiTGjICXNgnesvNlLvBO+bgLCfO8SKUlVc9lfRuHCENx2U1EuJPtriA8ZYpFrELHINN0tk9A7jyRrNdSo/jBjgnJv3caR7stAf0wmM+a8EDY7B0UqqnGKB9MaZ1JpWBOtHG0gk5WrSC1fh6UVlS5dmvgBhUNHkJmiJKnsjoQtjGx10zFJvnQd6zoX0QviUIFWvTzX9ZqtOVl7lzSgkJLfBulFZJBj/qUsINY0dSUSrCO4q3HqxGs2dzNM/EiIiTFelC0fhB2FTpTlYrS7P3cAvxE93UrDF6Af0RoFczRRHwLKd0wJxRY4fq1UG6zsRdW3C+k+5OSXEyhDNHjKRxj6CDKk6T04KhWJtBOUePfeSXFceHr53DLtyssWVurjx/8nRKGdd9rrAWAlEebc4Jp2cg6rILgUkkZkwWGzuyHT+hgI9J5Ha1/MOkvAHO3Jt4Pw4DvongahJ1l2O7avRwzJDX6RMWrsHz3oMKRp2hnJl0iYO/vbcB7tuSFNvxebzwWMUUna7CFGE8gvgC5YvCXhpG12ZXKAKAQ+tE0mmUEUz5krLCN4Wv/gENtvLe/MdI+wy/UdqF6r+dM+lAwo068S5kXVFx/63vlIyDxwVYrZh/uxcgdRuVwP6y9vc/inYIbfkK5v73zwEMFP49YPkPQoi5qiqibUK8Lh+GmrBJYzeIq9hswV7rxqRz6dU/WGRuhE8VcWcPl+arKeTDh/OTHyaNRTXcwcSx/wQvfccN+rTFIOJmEl8RHv4EM2Am59VngTT5UQX+l6BuvGPVGQvLujqLN0Mdy3t3sXNtu4W2+Ss2Ov7Vq5rF+WnAYFeiAjkMOV/jN6Nm84Jb6QiLUAHHPSGYZw9Nm/K+ZJuNRa0ToYY43/Q3/s22bdPIHuLUHewID60ixBpKHQZX3WnvV0jWWSDiCc/G7Ly5a1TPe3hWG0kaEJEC0hY8O5weLue9n6uCdmkEJpuYsBs8Wd4uhNOoXC+5jLdmaygBCoGZgohbeHekR9VVTFJhdTvMNaGrW5eJ/xIcdkVHVKHylLJJT+8UA5pCYEnVFkBbpISV6BN7aYYcprTLEE/coGkxR2mVOhFhsXNhLNnBj1wezc9FFtOESbsJ60ckw47kAVqesq9lqrD/Y096L1mKqbQlOr4f4pnLhmgiU34OVPgmxcaOItaBk+ZHw/E9MiAW7KGM31P5fJFuBcEOwMQWazzgNYIlkXQ5/xpKI0z2ahikQ8ySBVr2kqaJ27BSWSE5Ch/zPDU2B+DEjFMqAA0aypkrOqkr7HpnpSnHZkXA/O9X0xRNesKnuDEoYV4GL2jBY7zMNVrbwc/r57uYoLKs1H7/xHr1bRA5V7TlyCXDK1yY7WtRTil6wVLybYwBePZCahZQNALFg3p2NPeuYNT7tREfDcojqKcSR5GIw++OYshVhl8f5N/VPqO9MMVRRB0ZkqZKlTfGVgoP66/+mAM2yVCqiUtqPRCGQVABZ4utf803pHXm7ECLd2UL6aMxL4DOZtQR/v+tN/OUSv0YSk7T917Z4yYz5cDfdv7qkvgTvj45ApaTC9EuJmVErl1W+2BwhamSH9G1cqHR3ZqjcPT+qT3itPZdsSRMlgoqYvBrXa6eUq1ajXNi/ciFwKhckuueiAMWQg/IN20jckv8NyMcrQGxt5q5R+RnOT7CFxP7VSv02+5+wSudNwfIgmPC5LZYtX0K6yOhPu7idzr02SfpoXL9xdzqCmjI48zSqEoQIIwHGeP2fqtSsO4Gnh3+YEdGY8Vhoz5Q5oqcKxq2zhNyAUaoUFOyqB7KzEL3WSJuy8ScwWaJlhxOmUHWhHOGubIIvbOv+aXRS1fxWccgcFxD2oFGOEVbQzsP/ZOqIRQ0xCYtAo1zkxDHQ1OCadanOboE3qSAi7pkNfZuknu+a2bY5G55OHUBJdcyWmI++hFvRsiwJNWMzUH1RfeJnV8/lA2K5ppdm5ZixE2QIZhFXf4iIslBKKicTQwsw29w8l9vyhVk9F+NbkBZoakgQ2SW4iFTfwtOfmm0SU5rRW0OaiiPrH4GGyyO2s97/VrggbBq8MyBv0z/eGkOGnAm1DKllJ3rxkYizFlofTGyj1OoME7ynAh8BqS/w6Wjvctjkwx0sHOzD6Z/AwEqBWK6jkDfXkPTbUt/Bshn2sZpeuUr1c8wkY5trCX5sMBr4rni0dEYH8qvfF/jjfo7pGfQMGKC2q/jgxULkC6eGmFz9OJdAUbw8mWFlYIs6VmbnXBITso+efGeAAiKa2ZgzfkB83xK4Wvjuxmg5xPtvoqwbWxcrOtfwktm5qfbdHBtUqQ+zg1njJBFibdJWKQo9dRs3icB8J4YRxilUzMOsBGHrXsLbh9ynaSr7vtefss4V2JAl1Sp/FZGYYjvDBfP+Y7IbmPgZ5rVJgfghUyX+UV7/tOHBIazawa4pwQ0MUFB+5rkv7SKlJ17xx7hJY1wVqD7Mfc66O7kaBKWbhxOFmEPgZvQ2Jx7yJiXRa2iwe1pmjFhpqAtRQiz6f1q1B3xQr2qd66krKDmH1j1MUf/jRp+2DdYmxDL/lRXAEmALQ2VZXgmcj57mLd6NiqzC7oZxF5Qv6tlivpxxP99AmzbdMC30LHM5Ym4FsgsSDUvEq9zR7loDlE42K+NDZo+EzRyFHaWXRI76oFL8U+XxMRkPSGSlAz/o1DBRK78pe2XDdarobPc0nI6ak9+oEEaIqKKMItd7TT9A1ESTdSb0I/BMJeCmkvEr31oo9zpGl7NmSv//wrzXVduNXhO59Zvq1E/62MNd2xULzJKVRl3maMPvYxBSzR26eoPd/HVNPro44UBKE4Z7Y7q1crvyNe31/Hbi1Zm0VRVyfAyFn+NQ3fiTrbBuKDQMETDq7DzCbhJ0s5eZRMcbOGhojtfP0vISqh6X2M54zRd9L2QAjUX4trs+NEAoa9SE3AYZkgpKAniys2QaaHsV904fwBMqKXuY2sceXL8cyBwq62fAauuUDpS/t6We82xx4vZ3IPXH0fJm5LT7s/9Bs/Pb/wUZOTiNHgrOeXwNBK6lCKePgA8iR5Z0uBttYbf63QNinKrjIQgD7LOl13YNaYRSxzgt1hP3U9HMxX3RkPyLY4gPV7vjhwcA9+nguX72LEz0sTxMuI4Hb2FBOY8R+IJrjfCelC/3hVyogkGTgmAs2kKyW/PRgomlk3cheQzoxQWhrk+v3+3WJCwcK4+yZpEEFPnvPv6NDMeyb2mrAId0kN2AUIGwDb4vMsCfR9B7C6nooZw4LydjtNBLlbzOOVUUfp8n/Ztzc41seUgtqanLhiJQuNlESPZty7/PVxpvqddD/Z5PCW/CsDnVdqShhhhWBRhy1rUxsfEjClVX2wYIAD1DXUm7iBRUWJV9sdI2rvNbt9AVZXF2H4QGDw0tao/IJD0Beam6A09YAAAAAAAAAAAAAAAAAAAAAAAMQFhkdJg==")
 
 ;; End-to-end pure T3-Wasm verification chain (strict P2 authenticate-before-parse: threshold verified BEFORE aosu1 decode):
 ;; SIG-HYBRID-1 >= thr -> AOSU1 decode -> Root 3 admission -> Section 6.4 board aosh1 pin & companion rules ->
@@ -314,15 +205,15 @@
 
 ;; Initialize Wasm32 T3-Wasm fixture (P2: authenticate AOSU1 & pin AOSA1 digest BEFORE decoding either manifest).
 (def bpk-wasm-init () -> i64 !ffi
-  (let* ((aost1-w (hex-dec (fix-aost1-hex)))
+  (let* ((aost1-w (b64-dec (fix-aost1-b64)))
          (dset-r (bc/bpk-aost1-decode aost1-w)))
     (if (res/err-p dset-r) 0
       (let* ((dset (res/ok-val dset-r))
              (pk (sg/bpk-sig-prepare dset)))
         (if (res/err-p pk) 0
           (let* ((ks (res/ok-val pk))
-                 (aosu1 (hex-dec (fix-aosu1-hex))) (aosa1 (hex-dec (fix-aosa1-hex)))
-                 (aosi1 (hex-dec (fix-aosi1-hex))) (sig (hex-dec (fix-sig-hex)))
+                 (aosu1 (b64-dec (fix-aosu1-b64))) (aosa1 (b64-dec (fix-aosa1-b64)))
+                 (aosi1 (b64-dec (fix-aosi1-b64))) (sig (b64-dec (fix-sig-b64)))
                  (sv (sg/bpk-sig-count-doc ks 2 aosu1 sig)))
             (if (or (res/err-p sv) (not (sg/bpk-sig-meets (res/ok-val sv) (bc/trustanchorset-thr-release dset)))) 0
               (let ((dr (bc/bpk-aosu1-decode aosu1 nil)))
@@ -418,47 +309,62 @@
           (let ((hx (bytes-to-hex (sha256 (cat "AOSV1-T3WASM" (sha256 (at st 1)) (sha256 (at st 2)) (sha256 (at st 7)))) 0 "")))
             (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) hx)) 1))))))
 
+;; Build a mutated ReleaseManifest for isolated negative checks (preserving exact label).
+(def- mk-rel-neg ((k i64) (tr i64) (s1 i64) (an str) (ad str) (ah str) (tp str) (lbl str)) -> bc/ReleaseManifest
+  (let ((z (bc/bpk-zero32)))
+    (bc/make-releasemanifest k tr 1 1 1 1 s1 1 65536 3 120000 0 z 0 z 0 z z an z ad ah tp z nil lbl)))
+
+;; Build a mutated AppManifest for isolated negative checks.
+(def- mk-am-neg ((am bc/AppManifest) (chk i64) (tm i64) (sk i64)
+                 (fs (list bc/FsRequest)) (ns (list bc/NetRequest)) (is (list bc/IpcRequest)) (us (list bc/UiRequest))) -> bc/AppManifest
+  (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 chk tm 0 (bc/bpk-zero32) 1 0 0 sk 1
+                       (bc/appmanifest-entries am) nil fs ns is nil us "W"))
+
+;; Build a mutated ServiceSpec for isolated negative checks.
+(def- mk-svc-neg ((dom i64) (nm str) (aid str) (sk i64) (crit i64) (sc i64) (iso i64) (rq (list i64))) -> bc/ServiceSpec
+  (bc/make-servicespec dom nm sk aid 1 crit sc iso 3 60000 100 1000 5000 10000 63 16 16 rq))
+
+;; Build a mutated InitPolicy for isolated negative checks.
+(def- mk-ip-neg ((ss (list bc/ServiceSpec)) (ic i64) (ug i64)) -> bc/InitPolicy
+  (bc/make-initpolicy ss 100 ic 1048576 ug nil nil nil nil))
+
+;; True when bundle-join-ok-p refuses the mutated manifest/policy pair.
+(def- bjo-fail-p ((m bc/AppManifest) (a str) (p bc/InitPolicy)) -> bool
+  (not (bundle-join-ok-p m a 65536 1 p)))
+
+;; True when boot-verify-once refuses the mutated boot artifact tuple.
+(def- bvo-fail-p ((ds bc/TrustAnchorSet) (ks (list sg/SigKey)) (bpin str) (u str) (a str) (i str) (sg str)
+                  (pk str) (pi str) (pa str)) -> bool
+  (fx= (boot-verify-once ds ks bpin u a i sg pk pi pa) 0))
+
 ;; Pure isolated negative regression checks over Root 3, Section 6.4 companion digests, InitPolicy & AOSA1/AOSI1 join.
-(def- neg-isolated-ok-p ((dset bc/TrustAnchorSet) (board-aosh1 str) (rel bc/ReleaseManifest) (am bc/AppManifest)
-                         (ip bc/InitPolicy) (pay-a str) (cid-a str)) -> bool
-  (let* ((z32 (bc/bpk-zero32)) (h1 board-aosh1) (h-other (sha256 "UNRELATED-AOSH1")) (svcs (bc/initpolicy-services ip))
-         (mk-ip (lambda ((ss (list bc/ServiceSpec))) -> bc/InitPolicy (bc/make-initpolicy ss 100 0 1048576 0 nil nil nil nil)))
-         (rel-bad-kind (bc/make-releasemanifest 2 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 h1 z32 z32 nil "k"))
-         (rel-bad-tier (bc/make-releasemanifest 1 4 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 h1 z32 z32 nil "t"))
-         (rel-rot-unco (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 h1 h1 z32 nil "r"))
-         (rel-bad-s1 (bc/make-releasemanifest 1 5 1 1 1 1 2 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 h1 z32 z32 nil "s"))
-         (rel-bad-net (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 h1 z32 z32 h1 z32 z32 nil "n"))
-         (rel-bad-aosd (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 h1 h1 z32 z32 nil "d"))
-         (rel-zero-h (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 z32 z32 z32 nil "z"))
-         (rel-wrong-h (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 z32 0 z32 0 z32 z32 z32 z32 z32 h-other z32 z32 nil "w"))
-         (am-bad-tier (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 16 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil nil nil nil nil nil "W"))
-         (am-bad-chk (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 4096 32 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil nil nil nil nil nil "W"))
-         (am-bad-sinks (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 32 0 z32 1 0 0 62 1 (bc/appmanifest-entries am) nil nil nil nil nil nil "W"))
-         (am-bad-fs (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 32 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil (list (bc/make-fsrequest 1 "s" 1 1 1 1 0 0 0)) nil nil nil nil "W"))
-         (am-bad-net (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 32 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil nil (list (bc/make-netrequest 1 1 1 1 1 0 0 443 443 1 0 1024 1024 0 "" "a.example" 0)) nil nil nil "W"))
-         (am-bad-ipc (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 32 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil nil nil (list (bc/make-ipcrequest "files" 1)) nil nil "W"))
-         (am-bad-ui (bc/make-appmanifest "example.alienos.wasm" 1 0 0 1 1 65536 32 0 z32 1 0 0 63 1 (bc/appmanifest-entries am) nil nil nil nil nil (list (bc/make-uirequest 1 1 1 0 0 0 0 1 65536 "W" z32)) "W"))
-         (ip-iso2 (funcall mk-ip (list (bc/make-servicespec 3 "wasm" 1 "example.alienos.wasm" 1 1 0 2 3 60000 100 1000 5000 10000 63 16 16 nil))))
-         (ip-bad-sk (funcall mk-ip (list (bc/make-servicespec 3 "wasm" 2 "example.alienos.wasm" 1 1 0 0 3 60000 100 1000 5000 10000 63 16 16 nil))))
-         (ip-bad-sc (funcall mk-ip (list (bc/make-servicespec 3 "wasm" 1 "example.alienos.wasm" 1 1 1 0 3 60000 100 1000 5000 10000 63 16 16 nil))))
-         (ip-bad-req (funcall mk-ip (list (bc/make-servicespec 3 "wasm" 1 "example.alienos.wasm" 1 1 0 0 3 60000 100 1000 5000 10000 63 16 16 (list 4)))))
-         (ip-extra (funcall mk-ip (append svcs (list (bc/make-servicespec 4 "extra" 1 "example.alienos.extra" 1 0 1 0 3 60000 100 1000 5000 10000 63 16 16 nil)))))
-         (ip-bad-ugid (bc/make-initpolicy svcs 100 0 1048576 1 nil nil nil nil))
-         (ip-bad-icls (bc/make-initpolicy svcs 100 2 1048576 0 nil nil nil nil))
-         (ip-empty (funcall mk-ip nil)))
-    (and (not (blob-exact-p pay-a cid-a (fx+ (len pay-a) 1) 65536)) (not (admit-release-root3 1 dset rel-bad-kind))
-         (not (admit-release-root3 1 dset rel-bad-tier)) (not (admit-release-root3 1 dset rel-rot-unco))
-         (not (admit-release-root3 1 dset rel-bad-s1)) (not (rel-companion-ok-p rel-bad-net board-aosh1))
-         (not (rel-companion-ok-p rel-bad-aosd board-aosh1)) (not (rel-companion-ok-p rel-zero-h board-aosh1))
-         (not (rel-companion-ok-p rel-wrong-h board-aosh1)) (not (bundle-join-ok-p am "example.alienos.other" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-tier "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-chk "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-sinks "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-fs "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-net "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-ipc "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-ui "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-iso2)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sk))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sc)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-req))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-extra)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-ugid))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-icls)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-empty)))))
+(def- neg-isolated-ok-p ((dset bc/TrustAnchorSet) (h1 str) (am bc/AppManifest) (ip bc/InitPolicy) (pay-a str) (cid-a str)) -> bool
+  (let ((z (bc/bpk-zero32)) (svcs (bc/initpolicy-services ip)) (aid "example.alienos.wasm"))
+    (and (not (blob-exact-p pay-a cid-a (fx+ (len pay-a) 1) 65536))
+         (not (admit-release-root3 1 dset (mk-rel-neg 2 5 1 z z h1 z "k")))
+         (not (admit-release-root3 1 dset (mk-rel-neg 1 4 1 z z h1 z "t")))
+         (not (admit-release-root3 1 dset (mk-rel-neg 1 5 1 z z h1 h1 "r")))
+         (not (admit-release-root3 1 dset (mk-rel-neg 1 5 2 z z h1 z "s")))
+         (not (rel-companion-ok-p (mk-rel-neg 1 5 1 h1 z h1 z "n") h1))
+         (not (rel-companion-ok-p (mk-rel-neg 1 5 1 z h1 h1 z "d") h1))
+         (not (rel-companion-ok-p (mk-rel-neg 1 5 1 z z z z "z") h1))
+         (not (rel-companion-ok-p (mk-rel-neg 1 5 1 z z (sha256 "UNRELATED-AOSH1") z "w") h1))
+         (bjo-fail-p am "example.alienos.other" ip)
+         (bjo-fail-p (mk-am-neg am 65536 16 63 nil nil nil nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 4096 32 63 nil nil nil nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 65536 32 62 nil nil nil nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 65536 32 63 (list (bc/make-fsrequest 1 "s" 1 1 1 1 0 0 0)) nil nil nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 65536 32 63 nil (list (bc/make-netrequest 1 1 1 1 1 0 0 443 443 1 0 1024 1024 0 "" "a.example" 0)) nil nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 65536 32 63 nil nil (list (bc/make-ipcrequest "files" 1)) nil) aid ip)
+         (bjo-fail-p (mk-am-neg am 65536 32 63 nil nil nil (list (bc/make-uirequest 1 1 1 0 0 0 0 1 65536 "W" z))) aid ip)
+         (bjo-fail-p am aid (mk-ip-neg (list (mk-svc-neg 3 "wasm" aid 1 1 0 2 nil)) 0 0))
+         (bjo-fail-p am aid (mk-ip-neg (list (mk-svc-neg 3 "wasm" aid 2 1 0 0 nil)) 0 0))
+         (bjo-fail-p am aid (mk-ip-neg (list (mk-svc-neg 3 "wasm" aid 1 1 1 0 nil)) 0 0))
+         (bjo-fail-p am aid (mk-ip-neg (list (mk-svc-neg 3 "wasm" aid 1 1 0 0 (list 4))) 0 0))
+         (bjo-fail-p am aid (mk-ip-neg (append svcs (list (mk-svc-neg 4 "extra" "example.alienos.extra" 1 0 1 0 nil))) 0 0))
+         (bjo-fail-p am aid (mk-ip-neg svcs 0 1))
+         (bjo-fail-p am aid (mk-ip-neg svcs 2 0))
+         (bjo-fail-p am aid (mk-ip-neg nil 0 0)))))
 
 ;; Verify 36 independent negative regression cases inside Wasm32 (11 full boot-verify-once cases + 25 isolated checks).
 (def bpk-wasm-neg-checks () -> i64 !ffi
@@ -468,27 +374,25 @@
              (pay-a (at st 4)) (cid-a (at st 5)) (dset (at st 6)) (aosi1 (at st 7))
              (pay-k (at st 9)) (pay-i (at st 10)) (bpin (at st 11))
              (bad-aosi1 (flip-bit0 aosi1 (fx- (len aosi1) 25)))
-             (aosi1-still-decodes (res/ok-p (bc/bpk-aosi1-decode bad-aosi1)))
              (bad-aosu1 (flip-bit0 aosu1 (fx- (len aosu1) 1)))
-             (ds-ep (bc/make-trustanchorset 1 2 1 1 1 0 0 (bc/bpk-zero32) (bc/trustanchorset-anchors dset)))
-             (ds-dc (bc/make-trustanchorset 1 1 2 1 1 0 0 (bc/bpk-zero32) (bc/trustanchorset-anchors dset)))
-             (ds-th (bc/make-trustanchorset 1 1 1 1 2 0 0 (bc/bpk-zero32) (bc/trustanchorset-anchors dset)))
-             (dr (bc/bpk-aosu1-decode aosu1 nil)) (dm (bc/bpk-aosa1-decode aosa1)) (di (bc/bpk-aosi1-decode aosi1))
-             (c1 (fx= (boot-verify-once dset ks bpin aosu1 aosa1 aosi1 (flip-bit0 sig 50) pay-k pay-i pay-a) 0))
-             (c2 (fx= (boot-verify-once dset ks bpin aosu1 aosa1 aosi1 (flip-bit0 sig 120) pay-k pay-i pay-a) 0))
-             (c3 (and (res/ok-p (bc/bpk-aosu1-decode bad-aosu1 nil))
-                      (fx= (boot-verify-once dset ks bpin bad-aosu1 aosa1 aosi1 sig pay-k pay-i pay-a) 0)))
-             (c4 (fx= (boot-verify-once dset ks bpin aosu1 (flip-bit0 aosa1 (fx- (len aosa1) 1)) aosi1 sig pay-k pay-i pay-a) 0))
-             (c5 (and aosi1-still-decodes (fx= (boot-verify-once dset ks bpin aosu1 aosa1 bad-aosi1 sig pay-k pay-i pay-a) 0)))
-             (c6 (fx= (boot-verify-once dset ks bpin aosu1 aosa1 aosi1 sig (flip-bit0 pay-k 0) pay-i pay-a) 0))
-             (c7 (fx= (boot-verify-once dset ks bpin aosu1 aosa1 aosi1 sig pay-k (flip-bit0 pay-i 0) pay-a) 0))
-             (c8 (fx= (boot-verify-once dset ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i (flip-bit0 pay-a 0)) 0))
-             (c9 (fx= (boot-verify-once ds-ep ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a) 0))
-             (c10 (fx= (boot-verify-once ds-dc ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a) 0))
-             (c11 (fx= (boot-verify-once ds-th ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a) 0))
-             (iso (and (res/ok-p dr) (res/ok-p dm) (res/ok-p di)
-                       (neg-isolated-ok-p dset bpin (res/ok-val dr) (res/ok-val dm) (res/ok-val di) pay-a cid-a))))
-        (if (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 iso) 1 0)))))
+             (anc (bc/trustanchorset-anchors dset)) (z (bc/bpk-zero32))
+             (dm (bc/bpk-aosa1-decode aosa1)) (di (bc/bpk-aosi1-decode aosi1)))
+        (if (and (bvo-fail-p dset ks bpin aosu1 aosa1 aosi1 (flip-bit0 sig 50) pay-k pay-i pay-a)
+                 (bvo-fail-p dset ks bpin aosu1 aosa1 aosi1 (flip-bit0 sig 120) pay-k pay-i pay-a)
+                 (res/ok-p (bc/bpk-aosu1-decode bad-aosu1 nil))
+                 (bvo-fail-p dset ks bpin bad-aosu1 aosa1 aosi1 sig pay-k pay-i pay-a)
+                 (bvo-fail-p dset ks bpin aosu1 (flip-bit0 aosa1 (fx- (len aosa1) 1)) aosi1 sig pay-k pay-i pay-a)
+                 (res/ok-p (bc/bpk-aosi1-decode bad-aosi1))
+                 (bvo-fail-p dset ks bpin aosu1 aosa1 bad-aosi1 sig pay-k pay-i pay-a)
+                 (bvo-fail-p dset ks bpin aosu1 aosa1 aosi1 sig (flip-bit0 pay-k 0) pay-i pay-a)
+                 (bvo-fail-p dset ks bpin aosu1 aosa1 aosi1 sig pay-k (flip-bit0 pay-i 0) pay-a)
+                 (bvo-fail-p dset ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i (flip-bit0 pay-a 0))
+                 (bvo-fail-p (bc/make-trustanchorset 1 2 1 1 1 0 0 z anc) ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a)
+                 (bvo-fail-p (bc/make-trustanchorset 1 1 2 1 1 0 0 z anc) ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a)
+                 (bvo-fail-p (bc/make-trustanchorset 1 1 1 1 2 0 0 z anc) ks bpin aosu1 aosa1 aosi1 sig pay-k pay-i pay-a)
+                 (res/ok-p (bc/bpk-aosu1-decode aosu1 nil)) (res/ok-p dm) (res/ok-p di)
+                 (neg-isolated-ok-p dset bpin (res/ok-val dm) (res/ok-val di) pay-a cid-a))
+          1 0)))))
 
 (export-c "bpk_wasm_init" bpk-wasm-init () -> i64) (export-c "bpk_wasm_verify_sig" bpk-wasm-verify-sig ((n i64)) -> i64)
 (export-c "bpk_wasm_verify_blob" bpk-wasm-verify-blob ((n i64)) -> i64) (export-c "bpk_wasm_verify_aosa1" bpk-wasm-verify-aosa1 ((n i64)) -> i64)

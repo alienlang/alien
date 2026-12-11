@@ -839,8 +839,8 @@
           (and (fx= rc 0) (has-sub out "PQ-ZERO-SIMD PASS"))
           (and (not (fx= rc 0)) (has-sub out "FAIL:")))))))
 
-;; Adversarial negative checks for PQ-ZERO-SIMD: prefixed x87 (`data16 fnstcw`), `fbld`, AMX (`tilezero`/`ldtilecfg`),
-;; unrecognized VEX/AMX bytes (`(bad)`/`.byte`), and empty `.text` must fail closed.
+;; Adversarial negative checks for PQ-ZERO-SIMD: prefixed x87 (`data16 fnstcw`), `fbld`, `fnsetpm`/`fdisi`/`feni`,
+;; AMX (`tilezero`/`ldtilecfg`), unrecognized VEX/AMX bytes (`(bad)`/`.byte`), and empty `.text` must fail closed.
 (def- check-pq-zero-simd-neg ((work str)) -> sym (!fs !fs-ro !io !exec)
   (let ((as-bin (sh/which "as"))
         (od-bin (sh/which "objdump")))
@@ -848,17 +848,23 @@
       (progn (print "[SKIP] pq_zero_simd_neg: as or objdump not found") 'skip)
       (let* ((ok-pref (run-zero-simd-probe work as-bin "pref" ".text\ndata16 fnstcw (%rsp)\nret\n" ".text" nil))
              (ok-fbld (run-zero-simd-probe work as-bin "fbld" ".text\nfbld (%rdi)\nret\n" ".text" nil))
+             (ok-fnsetpm (run-zero-simd-probe work as-bin "fnsetpm" ".text\nfnsetpm\nret\n" ".text" nil))
+             (ok-fdisi (run-zero-simd-probe work as-bin "fdisi" ".text\nfdisi\nret\n" ".text" nil))
+             (ok-feni (run-zero-simd-probe work as-bin "feni" ".text\nfeni\nret\n" ".text" nil))
              (ok-amx (run-zero-simd-probe work as-bin "amx" ".text\ntilezero %tmm0\nret\n" ".text" nil))
              (ok-ldtile (run-zero-simd-probe work as-bin "ldtile" ".text\nldtilecfg (%rsp)\nret\n" ".text" nil))
              (ok-bad (run-zero-simd-probe work as-bin "bad" ".text\n.byte 0xc4, 0xe2, 0x73, 0x5c, 0xc2\nret\n" ".text" nil))
              (ok-empty (run-zero-simd-probe work as-bin "empty" ".section .text,\"ax\",@progbits\n" ".text" nil))
              (ok-clean (run-zero-simd-probe work as-bin "clean" ".text\nxor %eax, %eax\nret\n" ".text" t))
-             (ok (and ok-pref ok-fbld ok-amx ok-ldtile ok-bad ok-empty ok-clean)))
+             (ok (and ok-pref ok-fbld ok-fnsetpm ok-fdisi ok-feni ok-amx ok-ldtile ok-bad ok-empty ok-clean)))
         (report ok "pq_zero_simd_neg"
                 (if ok
-                  "prefixed x87 + fbld + AMX + (bad)/.byte + empty section rejected; clean scalar accepted"
+                  "prefixed x87 + fbld + fnsetpm/fdisi/feni + AMX + (bad)/.byte + empty section rejected; clean scalar accepted"
                   (cat "pref=" (if ok-pref "ok" "FAIL")
                        " fbld=" (if ok-fbld "ok" "FAIL")
+                       " fnsetpm=" (if ok-fnsetpm "ok" "FAIL")
+                       " fdisi=" (if ok-fdisi "ok" "FAIL")
+                       " feni=" (if ok-feni "ok" "FAIL")
                        " amx=" (if ok-amx "ok" "FAIL")
                        " ldtile=" (if ok-ldtile "ok" "FAIL")
                        " bad=" (if ok-bad "ok" "FAIL")

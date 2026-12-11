@@ -2601,7 +2601,7 @@
 ;; Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
 ;; with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 (def xa-be-x64-compact-raw-frame (ir air-fn fr noguard-p has-fp-get-p)
-  (let* ((ir0 (xa-be-x64-strip-sv-nomv ir air-fn))
+  (let* ((ir0 (xa-be-x64-dedup-lea-r11 (xa-be-x64-strip-sv-nomv ir air-fn)))
          (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "no-tc"))
          (raw-ok (and noguard-p no-tc-p))
          (fname (xa-air-fn-name air-fn))
