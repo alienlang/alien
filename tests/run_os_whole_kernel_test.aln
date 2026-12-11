@@ -24,6 +24,9 @@
 (import os_access :as acc)
 (import os_net_access :as net)
 (import os_whole_access :as wc)
+(import os_whole_v4_access :as v4)
+(import os_media_sm :as med)
+(import os_hal_flash_ej :as ej)
 (import os_fs_wire)
 (import os_fs_log)
 (import os_fs_store)
@@ -1223,6 +1226,109 @@
                   "T-V3-COH-BIND: Roots 40..44 clipboard, TC-STORE, media slots & V3 coherence/revocation" ok)))
     ok))
 
+;; Opt-in V4 runtime adapter helpers (Approved v13.1 Sections 1 & 3) exercised end-to-end:
+;; 1. v4-pq-commit-step: quorum-before-unwrap (bit 28 + candidate-bound op=2 permit + attachment hash check).
+(def- v4-pq-commit-step ((dom i64) (h4 i64) (att-bytes str) (cert-att-hash str)
+                         (cand-eq bool) (fence-eq bool) (lock-st i64)) -> (pair bool str)
+  (let* ((dom-ok (v4/os-whole-v4-manifest-domain-ok dom h4 1 0 0 0 1 0 321))
+         (op2-ok (and dom-ok (v4/os-whole-v4-vault-pq-op-ok 2 h4 321 0 0 0 lock-st lock-st 1 1 0 0 1 0 0
+                               1 1 0 32 1 1 1088 12 48 1 1 1 3 2 2 0 0 1 1 1 1 1 1 0 0 0)))
+         (pre-inv-ok (and op2-ok (not (fx= (fxand h4 268435456) 0)) cand-eq fence-eq
+                          (equal (s/bytes-to-hex (sha256 att-bytes)) cert-att-hash)))
+         (op1-ok (and pre-inv-ok (v4/os-whole-v4-vault-pq-op-ok 1 h4 321 0 0 0 lock-st lock-st 1 1 0 0 1 1 1
+                                   1 1 0 32 1 1 1088 12 48 1 1 1 3 2 2 0 0 1 1 1 1 1 1 0 0 1)))
+         (op3-ok (and op1-ok (v4/os-whole-v4-vault-pq-op-ok 3 h4 321 0 0 0 lock-st lock-st 1 1 0 0 1 1 1
+                               1 1 0 32 1 1 1088 12 48 1 1 1 3 2 2 0 0 1 1 1 1 1 1 0 0 1))))
+    (cond ((not op2-ok) (cons nil "pre_quorum_failed"))
+          ((not pre-inv-ok) (cons nil "pre_unwrap_gate_denied"))
+          ((not op3-ok) (cons nil "commit_denied"))
+          (t (cons t "committed")))))
+
+;; 2. v4-shutter-step: one-shot Root-11 ev_id retirement, session/preview binding, budget/staging debit,
+;;    session-bound still_resv_id creation and atomic removal at op=2 still delivery.
+(def- v4-shutter-mint ((used-evs (map i64 bool)) (ev-id i64) (sess-id i64) (prev-ep i64) (vis-ok bool)
+                       (budget i64) (staging i64)) -> (pair bool (pair (map i64 bool) (vec i64)))
+  (if (or (has used-evs ev-id) (not vis-ok) (fx<= budget 0) (fx<= staging 0))
+    (cons nil (cons used-evs (vec 0 0 0 0 0)))
+    (cons t (cons (put used-evs ev-id t) (vec ev-id sess-id prev-ep (fx- budget 1) (fx- staging 1))))))
+
+;; 3. v4-lock-fence-step: unified framed/unframed lock-frame latch ({0,2} evidence-only & 3 LOCKING joint barrier),
+;;    independent lock_evidence_gen + verdict generation freshness + framed_ro=0 at {0,2}->4 commit.
+(def- v4-unlock-commit-ok ((lock-st i64) (framed-ro i64) (saved-fgen i64) (saved-evgen i64)
+                           (verd-fgen i64) (verd-evgen i64) (live-fgen i64) (live-evgen i64)) -> bool
+  (and (or (fx= lock-st 0) (fx= lock-st 2))
+       (fx= framed-ro 0)
+       (fx= saved-fgen live-fgen) (fx= saved-evgen live-evgen)
+       (fx= verd-fgen live-fgen) (fx= verd-evgen live-evgen)))
+
+;; 4. v4-flash-step4-step: canonical ej-encode-record + stride-padded exact command hash binding for
+;;    below-floor Step-4 (mode=1, incl. pre-spare BAD on remapped block & non-metadata DONE.b=0) and
+;;    4->3 terminal RETIRE (mode=2), returning (admitted . next-state) latching ERR_RO with nil writer.
+(def- v4-flash-step4-step ((mode i64) (usegs i64) (qual-trans bool) (op i64) (blk i64) (meta-gen i64)
+                           (seq i64) (sub-seq i64) (sub-b i64)) -> (pair bool str)
+  (let* ((exp-b (if (fx< blk 4) (fx+ meta-gen 1) 0))
+         (exp-rec (res/ok-val (ej/ej-encode-record (ej/make-ejrecord (if (fx= mode 2) 10 4) seq blk 0 exp-b ""))))
+         (sub-rec (res/ok-val (ej/ej-encode-record (ej/make-ejrecord (if (fx= mode 2) 10 4) sub-seq blk 0 sub-b ""))))
+         (tbound (if (and qual-trans (equal (sha256 sub-rec) (sha256 exp-rec))) 1 0))
+         (ok (v4/os-whole-v4-flash-silicon-write-ok
+               549755813888 8 0 0 2 0 5 5 1 0 1 usegs mode 1 1 1 tbound
+               op 0 16 4096 16 256 65536 0 0 0 1 0 0 0 0 0)))
+    (cons ok (if ok "ERR_RO_LATCHED_NO_WRITER" "DENIED"))))
+
+;; Approved v13.1 V4 roots (Roots 45..56) and all 4 opt-in runtime adapter suites.
+(def- test-v4-roots-and-adapters () -> bool !io
+  (let* ((ok t)
+         ;; 1. PQ commit adapter: dom=18 vaultd pass, missing bit 28 fail, tampered attachment fail, locked fail
+         (att "mlkem768-ct-valid") (att-h (s/bytes-to-hex (sha256 att)))
+         (pq-ok (v4-pq-commit-step 18 805306368 att att-h t t 1))
+         (pq-no28 (v4-pq-commit-step 18 536870912 att att-h t t 1))
+         (pq-tamp (v4-pq-commit-step 18 805306368 "tampered" att-h t t 1))
+         (pq-lck (v4-pq-commit-step 18 805306368 att att-h t t 2))
+         (ok (chk (and (car pq-ok) (not (car pq-no28)) (equal (cdr pq-no28) "pre_unwrap_gate_denied")
+                       (not (car pq-tamp)) (not (car pq-lck)))
+                  "T-V4-PQ-ADAPTER: dom=18 vaultd pre-quorum->unwrap->commit + bit28/attachment/lock denials" ok))
+         ;; 2. Shutter adapter: one-shot ev_id retirement, duplicate mint denied, budget exhaustion, burn & seq advance
+         (m1 (v4-shutter-mint (map) 77 10 5 t 1 1))
+         (m-dup (v4-shutter-mint (car (cdr m1)) 77 10 5 t 1 1))
+         (m-exh (v4-shutter-mint (car (cdr m1)) 78 10 5 t (at (cdr (cdr m1)) 3) (at (cdr (cdr m1)) 4)))
+         (sh-ok (v4/os-whole-v4-media-capture-ok 4 137438953984 384 0 0 1 1 1 1 0 3 2 2 1 1 5 5 1 1 1 1 1 100 200 1 10 10 0 1024 4096 1 960 1 2 1 1 0))
+         (tok-burned (med/os-media-sm-shutter-next-token 1 1))
+         (seq-adv (med/os-media-sm-shutter-next-seq 2 1 1))
+         (st-ok (v4/os-whole-v4-media-capture-ok 2 137438953984 384 0 0 1 1 1 1 0 3 2 2 1 1 5 5 1 1 1 1 1 100 200 1 10 10 0 1024 4096 1 960 0 2 2 1 0))
+         (st-unrel (v4/os-whole-v4-media-capture-ok 2 137438953984 384 0 0 1 1 1 1 0 3 2 2 1 1 5 5 1 1 1 1 1 100 200 1 10 10 0 1024 4096 1 960 0 2 2 0 0))
+         (ok (chk (and (car m1) (not (car m-dup)) (not (car m-exh)) sh-ok (fx= tok-burned 0) (fx= seq-adv 2) st-ok (not st-unrel))
+                  "T-V4-SHUTTER-ADAPTER: one-shot ev_id mint, budget exhaustion, token burn & still_resv_id match" ok))
+         ;; 3. Lock-fence adapter: 0->0 boot latch -> 0->4 commit -> 4->1 neutral latch; scheduling-gap evgen bump;
+         ;;    fresh re-latched frame + stale pre-gap verdict; framed-ro=1 commit rejection; LOCKING(3) joint barrier
+         (lf-boot (v4/os-whole-v4-ui-session-sak-ok 2 192 256 0 1 64 1 1 0 0 0 0 1 5 5 7 7 1 1 0 0 0 1 9 9 1 0 0 1 0 0 0))
+         (lf-com-ok (v4-unlock-commit-ok 0 0 9 3 9 3 9 3))
+         (lf-com-gap (v4-unlock-commit-ok 0 0 9 3 9 3 9 4))
+         (lf-com-stalev (v4-unlock-commit-ok 0 0 9 4 9 3 9 4))
+         (lf-com-fro (v4-unlock-commit-ok 0 1 9 3 9 3 9 3))
+         (lf-neut (v4/os-whole-v4-ui-session-sak-ok 2 192 256 0 1 64 1 1 0 0 0 0 1 6 6 8 8 2 2 4 1 0 1 9 9 0 0 0 0 1 0 0))
+         (lf-wait (v4/os-whole-v4-ui-session-sak-ok 2 192 256 0 1 64 1 1 0 0 0 0 1 5 5 7 7 1 1 3 3 0 1 9 9 1 0 0 0 0 0 0))
+         (lf-done (v4/os-whole-v4-ui-session-sak-ok 2 192 256 0 1 64 1 1 0 0 0 0 1 5 5 7 7 1 1 3 2 0 1 9 9 1 1 9 0 0 0 0))
+         (lf-bad-unl (v4/os-whole-v4-ui-session-sak-ok 2 192 256 0 1 64 1 1 0 0 0 0 1 5 5 7 7 1 1 1 2 0 1 9 9 1 1 9 0 0 0 0))
+         (ok (chk (and lf-boot lf-com-ok (not lf-com-gap) (not lf-com-stalev) (not lf-com-fro)
+                       lf-neut lf-wait lf-done (not lf-bad-unl))
+                  "T-V4-LOCK-FENCE-ADAPTER: 0->0->4->1 unlock, evgen gap, stale verdict, framed_ro commit & LOCKING joint barrier" ok))
+         ;; 4. Flash Step-4 & 4->3 RETIRE adapter: non-metadata DONE.b=0, metadata meta_gen+1, wrong meta_gen, stale seq,
+         ;;    4->3 terminal RETIRE pass, byte-exact RETIRE without qualifying transition rejected, usable=2 rejected
+         (fl-meta (v4-flash-step4-step 1 3 t 2 2 5 10 10 6))
+         (fl-nonm (v4-flash-step4-step 1 3 t 2 8 5 10 10 0))
+         (fl-wgen (v4-flash-step4-step 1 3 t 2 2 5 10 10 5))
+         (fl-wseq (v4-flash-step4-step 1 3 t 2 2 5 10 9 6))
+         (fl-ret (v4-flash-step4-step 2 3 t 2 8 0 11 11 0))
+         (fl-ret-nq (v4-flash-step4-step 2 3 nil 2 8 0 11 11 0))
+         (fl-ret-u2 (v4-flash-step4-step 2 2 t 2 8 0 11 11 0))
+         ;; 5. TLS CA per-member interval validity (all-members-valid=0 rejected even with valid [100,500])
+         (tls-bad-m (v4/os-whole-v4-net-tcp-tls-ok 2 8589934592 8 0 0 3 1 1 0 1 24 1 1 1 4 0 0 16 0 3 1 1 1 0 1 10 1000 1000 1 1 0 100 500 200 250 3))
+         (ok (chk (and (car fl-meta) (equal (cdr fl-meta) "ERR_RO_LATCHED_NO_WRITER")
+                       (car fl-nonm) (not (car fl-wgen)) (not (car fl-wseq))
+                       (car fl-ret) (not (car fl-ret-nq)) (not (car fl-ret-u2)) (not tls-bad-m))
+                  "T-V4-FLASH-STEP4-AND-TLS: Step-4 non-meta/meta DONE, 4->3 RETIRE, stale seq/gen & TLS all-members-valid" ok)))
+    ok))
+
 ;; The gate itself.
 (def- main-gate ((args (list str))) -> i64 (!io !fs !exec !try)
   (let* (
@@ -1236,8 +1342,9 @@
          (ok5 (test-scalar-parity))
          (ok5b (test-v2-roots))
          (ok5c (test-v3-roots))
+         (ok5d (test-v4-roots-and-adapters))
          (ok6 (test-no-alloc root))
          (ze (test-zero-edit root (base-ref args) strict)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok5b ok5c ok6 (fx>= ze 0))
-      (progn (print "[PASS] run_os_whole_kernel_test: discipline, adapters, Appendix C, V2+V3 Roots 21..44, scalar parity and zero-edit OK") 0)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok5b ok5c ok5d ok6 (fx>= ze 0))
+      (progn (print "[PASS] run_os_whole_kernel_test: discipline, adapters, Appendix C, V2+V3+V4 Roots 21..56, scalar parity and zero-edit OK") 0)
       1)))
