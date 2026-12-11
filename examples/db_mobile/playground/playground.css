@@ -1,3 +1,7 @@
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --bg: #0b1120;
   --surface: #11182c;
@@ -66,7 +70,6 @@ body {
   padding: 0;
   width: 100%;
   min-height: 100dvh;
-  overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font);
@@ -192,9 +195,9 @@ code {
   border: 1px solid var(--border);
   color: var(--text);
   max-width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .pill-ready {
@@ -262,15 +265,16 @@ code {
 }
 
 .tele-val {
-  font-size: 14px;
+  font-size: 13.5px;
   font-family: var(--mono);
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.error-banner {
+.error-banner,
+.noscript-banner {
   padding: 12px 14px;
   border-radius: var(--radius-sm);
   background: var(--danger-bg);
@@ -278,7 +282,8 @@ code {
   color: var(--danger);
   font-weight: 600;
   font-size: 14px;
-  word-break: break-word;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .pg-grid {
@@ -362,7 +367,7 @@ code {
   background: var(--surface-alt);
   color: var(--text);
   font-family: var(--font);
-  font-size: 15px;
+  font-size: 16px;
 }
 
 .text-input:focus-visible {
@@ -484,6 +489,13 @@ code {
   border: 1px solid var(--border);
   font-size: 13px;
   color: var(--muted);
+  min-width: 0;
+}
+
+.metric-bar span,
+.metric-bar strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .metric-bar strong {
@@ -522,7 +534,8 @@ code {
   font-weight: 700;
   font-size: 14px;
   color: var(--text);
-  word-break: break-word;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .result-score {
@@ -541,7 +554,8 @@ code {
   margin-top: 4px;
   font-size: 12px;
   color: var(--muted);
-  word-break: break-word;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .result-empty {
@@ -587,6 +601,8 @@ code {
 .stat-pill strong {
   font-size: 14px;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .replicas-grid {
@@ -641,9 +657,9 @@ code {
 }
 
 .btn-mini {
-  min-height: 36px;
-  padding: 4px 10px;
-  font-size: 12px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 13px;
 }
 
 .inline-toggle,
@@ -755,6 +771,13 @@ code {
   justify-content: space-between;
   gap: 4px 10px;
   font-size: 13px;
+  min-width: 0;
+}
+
+.detail-row strong {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .detail-k {
@@ -766,6 +789,8 @@ code {
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hex-head {
