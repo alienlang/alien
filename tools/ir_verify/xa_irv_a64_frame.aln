@@ -241,6 +241,8 @@
              (cat fn-name "@" (str idx) ": invalid " (str op) " register operand"))
             ((fx= (xav-i1 ins) 28)
              (cat fn-name "@" (str idx) ": forbidden " (str op) " from x28"))
+            ((and (eq op 'dc-ivac) (fx= (xav-i1 ins) 29))
+             (cat fn-name "@" (str idx) ": forbidden dc-ivac from frame pointer x29"))
             (t "")))
          ((tlbi-aside1is tlbi-vae1is)
           (cond
@@ -916,8 +918,10 @@
          (cond
            ((and strict-p (or (not allow-priv) (not (xav-a64-fs-priv-op-p op))))
             (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op)))
+           ((and (eq op 'dc-ivac) (xav-a64-frame-addr-reg-p (xav-i1 ins) st))
+            (cat fn-name "@" (str idx) ": forbidden dc-ivac from frame/stack/TC/unknown pointer x" (str (xav-i1 ins))))
            ((and (or (eq op 'msr-sysreg) (eq op 'tlbi-aside1is) (eq op 'tlbi-vae1is)
-                     (eq op 'dc-cvac) (eq op 'dc-civac) (eq op 'dc-ivac) (eq op 'ic-ivau))
+                     (eq op 'dc-cvac) (eq op 'dc-civac) (eq op 'ic-ivau))
                  (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
             (cat fn-name "@" (str idx) ": forbidden " (str op) " from TC/unknown pointer x" (str (xav-i1 ins))))
            (t ""))))
@@ -1463,8 +1467,8 @@
        (cat "catch unwind tail delivers a forged closure (an exact tag-4 constant) in x" (str (xav-first-bit-loop fm 0))))
       (t ""))))
 
-;; Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
-;; `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+;; Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+;; `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
 (def- xav-a64-mark-cd-stp ((ins list) (st vec) (nst vec)) -> vec
   (let* ((cd (at st 33))
          (es0 (at nst 23))
