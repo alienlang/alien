@@ -591,8 +591,28 @@
                          (and (= (at r-rel 0) 0) (>= p1 0) (>= p2 0)
                               (sh/file-p (cat rel-out "/ios-arm64.o"))
                               (sh/file-p (cat rel-out "/android-arm64.o"))
-                              (sh/file-p (cat rel-out "/app.aot.wasm"))))))))
-    (+ f1 f2 f3)))
+                              (sh/file-p (cat rel-out "/app.aot.wasm")))))))
+         (r-sim-bad (sh/exec-cmd (list cli "build" "tests/touch/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                       "--profile" "ui-v1" "--out" (cat out "/sim_c11_bad")) ""))
+         (f4 (result "CLI build rejects --profile without --direct-arm64" r-sim-bad
+                     (and (not (= (at r-sim-bad 0) 0))
+                          (s/contains (at r-sim-bad 2) "--profile requires --direct-arm64"))))
+         (sim-out (cat out "/sim_uiv1"))
+         (r-sim (sh/exec-cmd (list cli "build" "tests/touch/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                   "--profile" "ui-v1" "--direct-arm64" "--release" "--out" sim-out) ""))
+         (sim-obj (cat sim-out "/ios-sim.o"))
+         (sim-ok (if (and (= (at r-sim 0) 0) (sh/file-p sim-obj))
+                   (let* ((bs (read-file sim-obj))
+                          (plat (bytes-u32-at bs 352))
+                          (ro-off (bytes-u32-at bs 232))
+                          (prof (bytes-u32-at bs ro-off)))
+                     (and (= (bytes-u32-at bs 0) 4277009103)
+                          (= plat 7) (= prof 2)
+                          (s/contains bs "_am_aot_surface_profile")))
+                   nil))
+         (f5 (result "CLI build --target ios-sim --profile ui-v1 --direct-arm64 emits PLATFORM_IOSSIMULATOR=7 & profile=2"
+                     r-sim sim-ok)))
+    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
 
 ;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
 (def- release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)

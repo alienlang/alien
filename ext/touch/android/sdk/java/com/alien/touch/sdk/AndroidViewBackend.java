@@ -82,6 +82,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private boolean isDarkSurface = false;
     private boolean hasThemeInit = false;
     private boolean chromeDirty = false;
+    private int applyBatchDepth = 0;
     private int dirtyImageCount = 0;
 
     private final AlienNativeRegistries.ViewRegistry<View> nativeViewRegistry =
@@ -183,6 +184,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private static final int MAX_DRAWABLE_ID_CACHE = 1024;
     private final HashMap<String, Integer> drawableIdCache = new HashMap<String, Integer>(64);
     private final AmProtocol.LongSet tintedChromeNodes = new AmProtocol.LongSet(8);
+    private final AmProtocol.LongSet dirtyBackgroundNodes = new AmProtocol.LongSet(16);
 
     private float density;
     private float fontScale;
@@ -528,6 +530,49 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return false;
     }
 
+    private void markBackgroundDirty(long nodeId, NodeRecord rec) {
+        if (applyBatchDepth > 0) {
+            if (!rec.bgDirty) {
+                rec.bgDirty = true;
+                dirtyBackgroundNodes.add(nodeId);
+            }
+            return;
+        }
+        AndroidViewChromeStyle.applyBackground(rec, viewPool);
+    }
+
+    private void flushDirtyBackgrounds() {
+        if (dirtyBackgroundNodes.isEmpty()) {
+            return;
+        }
+        int cap = dirtyBackgroundNodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!dirtyBackgroundNodes.isSlotOccupied(i)) continue;
+            NodeRecord rec = nodes.get(dirtyBackgroundNodes.keyAt(i));
+            if (rec != null && rec.bgDirty) {
+                AndroidViewChromeStyle.applyBackground(rec, viewPool);
+            }
+        }
+        dirtyBackgroundNodes.clear();
+    }
+
+    @Override
+    public void beginApplyBatch() {
+        checkUiThread();
+        applyBatchDepth++;
+    }
+
+    @Override
+    public void endApplyBatch() {
+        checkUiThread();
+        if (applyBatchDepth > 0) {
+            applyBatchDepth--;
+        }
+        if (applyBatchDepth == 0) {
+            flushDirtyBackgrounds();
+        }
+    }
+
     private void applyChromeRole(long nodeId, NodeRecord rec, String role) {
         boolean wasTinted = AndroidViewTypes.isTintedChromeRole(rec.chromeRole);
         boolean nowTinted = AndroidViewTypes.isTintedChromeRole(role);
@@ -540,7 +585,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 AndroidViewChromeStyle.clearM3ChildTints(rec.view);
             }
         }
-        AndroidViewChromeStyle.applyChromeRole(rec, role, isDarkSurface, density, themeSyncCallback);
+        if (AndroidViewChromeStyle.applyChromeRole(rec, role, isDarkSurface, density, themeSyncCallback)) {
+            markBackgroundDirty(nodeId, rec);
+        }
     }
 
     private void syncSystemBarsForTheme(boolean dark) {
@@ -591,7 +638,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
         switch (kind) {
             case AmProtocol.VIEW_BUTTON: {
-                v = viewPool.obtainButton(context, fontQ4ToPx(DEFAULT_FONT_SIZE_Q4));
+                v = viewPool.obtainButton(context, DEFAULT_FONT_SIZE_Q4, scaledDensity);
                 break;
             }
             case AmProtocol.VIEW_TEXT: {
@@ -734,6 +781,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             return;
         }
         tintedChromeNodes.remove(id);
+        if (rec.bgDirty) {
+            rec.bgDirty = false;
+            dirtyBackgroundNodes.remove(id);
+        }
         if (rec.kind == AmProtocol.VIEW_NATIVE) {
             destroyNativeHostedView(rec);
         }
@@ -765,18 +816,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.view.getParent() instanceof ViewGroup) {
             ((ViewGroup) rec.view.getParent()).removeView(rec.view);
         }
+        boolean viewRecycled = false;
         if (rec.view.getParent() == null) {
             if (rec.kind == AmProtocol.VIEW_TEXT) {
-                viewPool.recycleTextView(rec);
+                viewRecycled = viewPool.recycleTextView(rec);
             } else if (rec.kind == AmProtocol.VIEW_IMAGE) {
-                viewPool.recycleImageView(rec);
+                viewRecycled = viewPool.recycleImageView(rec);
             } else if (rec.kind == AmProtocol.VIEW_BUTTON) {
-                viewPool.recycleButton(rec);
+                viewRecycled = viewPool.recycleButton(rec);
             } else if (rec.kind == AmProtocol.VIEW_SPACER) {
-                viewPool.recycleSpacerView(rec);
+                viewRecycled = viewPool.recycleSpacerView(rec);
             } else if (!rec.hasSyntheticChild && rec.view instanceof AlienLayoutViewGroup) {
-                viewPool.recycleLayoutGroup(rec);
+                viewRecycled = viewPool.recycleLayoutGroup(rec);
             }
+        }
+        if (!viewRecycled) {
+            viewPool.releaseUnpooledDecorations(rec);
         }
         viewPool.recycleRecord(rec);
     }
@@ -824,6 +879,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void onCandidateAborted() {
         checkUiThread();
+        applyBatchDepth = 0;
+        /* Flush any staged background writes so View state stays consistent with NodeRecord fields
+         * even if a caller aborts without calling clearAll(). */
+        flushDirtyBackgrounds();
         modalPresenter.onCandidateAborted();
         if (dirtyImageCount > 0) {
             int cap = nodes.capacity();
@@ -840,6 +899,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void onCommitPublished(final long codeEpoch, final long viewEpoch, final long frameSeq) {
         checkUiThread();
+        applyBatchDepth = 0;
+        flushDirtyBackgrounds();
         if (chromeDirty) {
             chromeDirty = false;
             if (!tintedChromeNodes.isEmpty()) {
@@ -1549,7 +1610,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     syncSystemBarsForTheme(AndroidViewTypes.argbIsDark(rec.bgColor));
                 }
                 if (!unchanged && !AndroidViewTypes.chromeOwnsBackground(rec.chromeRole)) {
-                    AndroidViewChromeStyle.applyBackground(rec);
+                    markBackgroundDirty(id, rec);
                 }
                 break;
             }
@@ -1560,6 +1621,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (v instanceof PooledTextView) {
                     /* PooledTextView.applyColor deduplicates against its live color (updated by tintM3Children). */
                     ((PooledTextView) v).applyColor(rec.fgColorArgb);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applyColor(rec.fgColorArgb);
                 } else if (v instanceof TextView) {
                     /* Skip only when the live list is already this single color: a stateful theme list whose
                      * current color happens to match must still be replaced, or disabled/pressed states keep it. */
@@ -1582,6 +1645,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_FONT_SIZE_Q4:
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applySize(value, scaledDensity);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applySize(value, scaledDensity);
                 } else if (v instanceof TextView) {
                     ((TextView) v).setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(value));
                 }
@@ -1602,7 +1667,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (rec.hasRadius && rec.radiusPx == rPx) break;
                 rec.hasRadius = true;
                 rec.radiusPx = rPx;
-                AndroidViewChromeStyle.applyBackground(rec);
+                markBackgroundDirty(id, rec);
                 break;
             }
             case AmProtocol.PROP_BORDER_W_Q4: {
@@ -1610,7 +1675,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (rec.hasBorderWidth && rec.borderWidthPx == bwPx) break;
                 rec.hasBorderWidth = true;
                 rec.borderWidthPx = bwPx;
-                AndroidViewChromeStyle.applyBackground(rec);
+                markBackgroundDirty(id, rec);
                 break;
             }
             case AmProtocol.PROP_BORDER_RGBA: {
@@ -1618,7 +1683,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (rec.hasBorderColor && rec.borderColor == bdArgb) break;
                 rec.hasBorderColor = true;
                 rec.borderColor = bdArgb;
-                AndroidViewChromeStyle.applyBackground(rec);
+                markBackgroundDirty(id, rec);
                 break;
             }
             case AmProtocol.PROP_OPACITY_Q8: {
@@ -1695,7 +1760,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     ((ViewGroup) v).setClipChildren(clip);
                     ((ViewGroup) v).setClipToPadding(clip);
                     rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, clip);
-                    if (rec.appliedClipRadius <= 0f) {
+                    if (!(rec.hasRadius && rec.radiusPx > 0f && AndroidViewChromeStyle.usesRoundedClip(rec))
+                            && rec.appliedClipRadius <= 0f) {
                         if (clip) {
                             v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
                             v.setClipToOutline(true);
@@ -1720,6 +1786,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 int lines = value == 0 ? Integer.MAX_VALUE : value;
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applyMaxLines(lines);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applyMaxLines(lines);
                 } else if (v instanceof TextView) {
                     ((TextView) v).setMaxLines(lines);
                 }
@@ -1730,6 +1798,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 g |= Gravity.CENTER_VERTICAL;
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applyGravity(g);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applyGravity(g);
                 } else if (v instanceof TextView) {
                     ((TextView) v).setGravity(g);
                 }
@@ -1928,7 +1998,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
                             }
                         }
                     }
-                    AndroidViewChromeStyle.applyRoundedClip(rec);
+                    if (applyBatchDepth > 0) {
+                        markBackgroundDirty(id, rec);
+                    } else {
+                        AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);
+                    }
                 }
                 break;
             case AmProtocol.PROP_IMAGE_URI:
@@ -2013,16 +2087,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (propId == AmProtocol.PROP_BG_RGBA) {
             rec.hasBgColor = false;
-            AndroidViewChromeStyle.applyBackground(rec);
+            markBackgroundDirty(id, rec);
         } else if (propId == AmProtocol.PROP_BORDER_W_Q4) {
             rec.hasBorderWidth = false;
-            AndroidViewChromeStyle.applyBackground(rec);
+            markBackgroundDirty(id, rec);
         } else if (propId == AmProtocol.PROP_BORDER_RGBA) {
             rec.hasBorderColor = false;
-            AndroidViewChromeStyle.applyBackground(rec);
+            markBackgroundDirty(id, rec);
         } else if (propId == AmProtocol.PROP_RADIUS_Q4) {
             rec.hasRadius = false;
-            AndroidViewChromeStyle.applyBackground(rec);
+            markBackgroundDirty(id, rec);
         } else if (AmProtocol.isProfileI32Prop(profile, propId)) {
             setPropInt(id, propId, AmProtocol.i32PropDefault(propId));
         } else if (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_PLACEHOLDER
@@ -2231,6 +2305,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
         dirtyImageCount = 0;
+        applyBatchDepth = 0;
+        dirtyBackgroundNodes.clear();
         tintedChromeNodes.clear();
         mainLayer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         mainLayer.removeAllViews();
