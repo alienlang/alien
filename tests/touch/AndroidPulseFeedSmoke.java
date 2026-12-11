@@ -786,6 +786,33 @@ public final class AndroidPulseFeedSmoke {
                 check("log-1".equals(p1.effects.get(0).payloadUtf8), "effect payload == log-1");
                 check(p1.effects.get(0).effectId == p2.effects.get(0).effectId, "retryable read idempotent");
 
+                /* Verify nativeReadEffectsInto zero-alloc fit, undersized overflow, and null-outBuf parity. */
+                long eh = host.getHandle();
+                int[] outLen = new int[1];
+                byte[] fitBuf = new byte[256];
+                byte[] fitRet = AlienJniBridge.nativeReadEffectsInto(eh, fitBuf, outLen);
+                check(fitRet == null && outLen[0] >= AmProtocol.AM_AMEF_HDR_SIZE, "readEffectsInto scratch fit");
+                AmProtocol.AmEffectPacket pFit = AmProtocol.decodeAmef(fitBuf, outLen[0]);
+                check(pFit.effects.size() == 1 && "log-1".equals(pFit.effects.get(0).payloadUtf8),
+                    "readEffectsInto scratch payload matches");
+                int exactLen = outLen[0];
+                byte[] exactBuf = new byte[exactLen];
+                outLen[0] = 0;
+                check(AlienJniBridge.nativeReadEffectsInto(eh, exactBuf, outLen) == null && outLen[0] == exactLen,
+                    "readEffectsInto exact-capacity scratch fit");
+                byte[] tinyBuf = new byte[exactLen - 1];
+                outLen[0] = 0;
+                byte[] ovf = AlienJniBridge.nativeReadEffectsInto(eh, tinyBuf, outLen);
+                check(ovf != null && ovf.length == exactLen && outLen[0] == exactLen,
+                    "readEffectsInto undersized scratch allocates exact overflow");
+                AmProtocol.AmEffectPacket pOvf = AmProtocol.decodeAmef(ovf, outLen[0]);
+                check(pOvf.effects.size() == 1 && "log-1".equals(pOvf.effects.get(0).payloadUtf8),
+                    "readEffectsInto overflow payload matches");
+                outLen[0] = 0;
+                byte[] nullBufRet = AlienJniBridge.nativeReadEffectsInto(eh, null, outLen);
+                check(nullBufRet != null && nullBufRet.length == exactLen && outLen[0] == exactLen,
+                    "readEffectsInto null outBuf allocates exact overflow");
+
                 /* Stepping BEFORE ackEffects() must fail closed with AM_ERR_EFFECTS_PENDING (-17). */
                 int blocked = host.sendTap(button, 1, host.getReconciler().getCommittedViewEpoch());
                 check(blocked == AmProtocol.AM_ERR_EFFECTS_PENDING,
