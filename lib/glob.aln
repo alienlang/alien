@@ -683,13 +683,14 @@
                          (compile-tokens-loop pat j n icase lit-sep strict?
                                               (cons (op-star-any) ops-rev) (cons 0 args-rev) cls-rev
                                               (fx+ ns 1) nc (op-star-any) t t has-gs min-l scnt)))
-                      ;; Entire pattern is "**/": require trailing '/' via STAR-ANY + LIT('/').
-                      ((and (fx= i 0) (fx= (fx+ j 1) n))
+                      ;; Entire pattern is "**/" (or repeated "**/**/"): require trailing '/' via STAR-ANY + LIT('/').
+                      ((and (fx= (fx+ j 1) n)
+                            (or (fx= i 0) (and (fx= ns 2) (fx= last-op (op-gs-loop)))))
                        (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict?
-                                            (cons (op-lit) (cons (op-star-any) ops-rev))
-                                            (cons 47 (cons 0 args-rev))
+                                            (list (op-lit) (op-star-any))
+                                            (list 47 0)
                                             cls-rev
-                                            (fx+ ns 2) nc (op-lit) t t t (fx+ min-l 1) (fx+ scnt 1)))
+                                            2 nc (op-lit) t t t 1 1))
                       ;; "**/" followed by more pattern, or "a/**/": 0+ segments ending in '/'.
                       (t
                        (if (fx= last-op (op-gs-loop))

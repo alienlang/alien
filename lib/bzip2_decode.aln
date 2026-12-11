@@ -206,7 +206,10 @@
                              (pos0 (if (fx= rem-b 0) b0 (fx+ b0 1)))
                              (bb0 (if (fx= rem-b 0) 0 (byte s b0)))
                              (bc0 (if (fx= rem-b 0) 0 (fx- 8 rem-b)))
-                             (init-cap (if (fx< (fx* n 50) cap) (fx* n 50) cap)))
+                             (rem-in (fx- (len s) pos0))
+                             (in-cap (let ((sc (fxshl rem-in 5))) (if (fx< sc 4096) 4096 sc)))
+                             (est-cap (if (fx< (fx* n 50) cap) (fx* n 50) cap))
+                             (init-cap (if (fx< est-cap in-cap) est-cap in-cap)))
                         (payload s (len s) pos0 bb0 bc0 sel 0 0 0 tab
                                  (alphabet-mtf alpha 0 (u8-vec-make (len alpha) 0))
                                  (fx- a 1) 0 1 0 cap (strbuf-new init-cap) (i32-vec-make 256 0) stride))))))))))
