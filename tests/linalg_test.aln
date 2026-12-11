@@ -9,6 +9,7 @@
 (import linalg :as la)
 (import linalg_core :as lc)
 (import ml.bin_codec :as bc)
+(import raster_math :as rm)
 (import result :as r)
 
 ;; Fails the suite with msg when cond-v is nil.
@@ -550,6 +551,40 @@
     (assert-true (f64< (qr-tiny-col-err 1.0e55) 1.0e-13) "R78 qr 1e55 column beside 1e-270 column")
     (assert-true (f64< (qr-tiny-col-err 1.0e-59) 1.0e-13) "R78 qr 1e-59 column beside 1e-270 column")))
 
+;; Fills deterministic cosine matrix C_ij = cos(0.37 * (i+1) * (j+1)) for geometric-spectrum SVD regression.
+(def- svd-geom-fill-c ((v !f64-vec) (k i64) (n i64)) -> f64-vec
+  (if (fx>= k (fx* n n))
+    v
+    (let ((val (rm/f64-cos (f64* 0.37 (f64 (fx* (fx+ (fx/ k n) 1) (fx+ (fxmod k n) 1)))))))
+      (svd-geom-fill-c (f64-vec-set v k val) (fx+ k 1) n))))
+
+;; Fills diagonal matrix D_kk = 2^(-k) for geometric-spectrum SVD regression.
+(def- svd-geom-fill-d ((v !f64-vec) (k i64) (n i64) (p f64)) -> f64-vec
+  (if (fx>= k n)
+    v
+    (svd-geom-fill-d (f64-vec-set v (fx+ (fx* k n) k) p) (fx+ k 1) n (f64* p 0.5))))
+
+;; Verifies Jacobi SVD stays orthonormal and preserves exact numerical rank on decaying geometric spectra.
+(def- test-svd-geometric-spectrum () -> bool
+  (let* ((n 36)
+         (c (lc/make-matrix n n (svd-geom-fill-c (f64-vec-make (fx* n n) 0.0) 0 n)))
+         (d (lc/make-matrix n n (svd-geom-fill-d (f64-vec-make (fx* n n) 0.0) 0 n 1.0)))
+         (cd (ok-m (la/mat-mul c d) "geom c*d"))
+         (ct (ok-m (la/mat-transpose c) "geom c^t"))
+         (a (ok-m (la/mat-mul cd ct) "geom a"))
+         (sv (match (la/svd a) ((r/Ok x) x) ((r/Err e) (error (cat "geom svd: " e)))))
+         (u (la/svdresult-u sv))
+         (ut (ok-m (la/mat-transpose u) "geom u^t"))
+         (utu (ok-m (la/mat-mul ut u) "geom u^t*u"))
+         (eye (ok-m (la/mat-eye n) "geom eye"))
+         (err (match (la/mat-norm-fro (ok-m (la/mat-sub utu eye) "geom diff"))
+                ((r/Ok x) x)
+                ((r/Err e) (error e))))
+         (rk (match (la/mat-rank a) ((r/Ok x) x) ((r/Err e) (error e)))))
+    (progn
+      (assert-true (f64< err 1.0e-12) "geom svd U^T*U orthonormal")
+      (assert-true (fx= rk 29) "geom svd mat-rank == 29"))))
+
 ;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -566,4 +601,5 @@
     (test-review-regressions)
     (test-qr-mixed-columns)
     (test-qr-tiny-column)
+    (test-svd-geometric-spectrum)
     "ALL_TESTS_PASSED"))
