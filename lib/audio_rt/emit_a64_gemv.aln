@@ -228,6 +228,25 @@
                (parse-xcorr4x4-groups env vn s0 s1 s2 s3 (cdr (cdr (cdr (cdr ss))))
                                       w0 w1 w2 w3 iv fu (cons r seen) (cons g0 acc)))))))))
 
+  ;; Emit 4 hoisted base pointers `(x1, x4, x5, x6) = x19 + o_p + sxtw(inv) * 4`, evaluating `inv` once into `x17`.
+  (def- emit-inv-ptrs4 ((b buf/A64Buf) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (inv ir/IExpr)
+                        (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> buf/A64Buf
+    (match inv
+      ((ir/IConst c)
+       (let* ((d (fx* c 4))
+              (b0 (buf/b-add-off b 1 19 (fx+ o0 d) 16))
+              (b1 (buf/b-add-off b0 4 19 (fx+ o1 d) 16))
+              (b2 (buf/b-add-off b1 5 19 (fx+ o2 d) 16)))
+         (buf/b-add-off b2 6 19 (fx+ o3 d) 16)))
+      (_
+       (let* ((b0 (eval-ix-fn b inv 8))
+              (b1 (buf/buf-emit b0 (enc/enc-sxtw 8 8)))
+              (b2 (buf/buf-emit b1 (enc/enc-lsl-imm 1 17 8 2)))
+              (b3 (buf/buf-emit (buf/b-add-off b2 16 19 o0 16) (enc/enc-add-reg 1 1 16 17)))
+              (b4 (buf/buf-emit (buf/b-add-off b3 16 19 o1 16) (enc/enc-add-reg 1 4 16 17)))
+              (b5 (buf/buf-emit (buf/b-add-off b4 16 19 o2 16) (enc/enc-add-reg 1 5 16 17))))
+         (buf/buf-emit (buf/b-add-off b5 16 19 o3 16) (enc/enc-add-reg 1 6 16 17))))))
+
   ;; Emit one phase of NEON 4-phase aligned xcorr (`dup v1.4s, v0.s[lane]`, `x16 = x-y + x17`, `fmla`).
   (def- emit-xcorr4x4-phase ((b buf/A64Buf) (steps (list GemvStep)) (lane i64) (x-y i64) (fused bool)) -> buf/A64Buf
     (let* ((b1 (buf/buf-emit b (enc/enc-vdup-4s-elem 1 0 lane)))
@@ -261,10 +280,7 @@
                           (not (fx= (fxand o2 15) 0)) (not (fx= (fxand o3 15) 0)))
                     nil
                     (let* ((g0 (car steps)) (inv (GemvStep-inv g0)) (fused (GemvStep-fused g0))
-                           (b0 (emit-inv-ptr b 1 o0 inv eval-ix-fn))
-                           (b1 (emit-inv-ptr b0 4 o1 inv eval-ix-fn))
-                           (b2 (emit-inv-ptr b1 5 o2 inv eval-ix-fn))
-                           (b3 (emit-inv-ptr b2 6 o3 inv eval-ix-fn))
+                           (b3 (emit-inv-ptrs4 b o0 o1 o2 o3 inv eval-ix-fn))
                            (b4 (buf/b-add-off b3 0 19 src-off 16))
                            (b5 (buf/b-mov-u32 b4 0 2 0))
                            (hp (emit-loop-hdr b5 n))

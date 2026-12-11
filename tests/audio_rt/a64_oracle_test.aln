@@ -232,9 +232,53 @@
 (def- deep-add-expr ((n i64) (leaf ir/Expr)) -> ir/Expr
   (if (fx<= n 0) leaf (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XF32 (fe/f32-bits 0.01)) (deep-add-expr (fx- n 1) leaf))))
 
+;; M2 regression statements: `xcorr4x4` loop with compound `inv = 8*lg + 4*h` (must not clobber hoisted `x1/x4/x5/x6`!).
+(def- xcorr4x4-regress-stmts () -> (list ir/Stmt)
+  (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32))
+         (inv (ir/IAdd (ir/IMulc 8 (ir/IVar "lg")) (ir/IMulc 4 (ir/IVar "h"))))
+         (k4 (ir/IMulc 4 (ir/IVar "k")))
+         (mk-fma (lambda ((anm str) (snm str) (ynm str) (coff i64)) -> ir/Stmt
+                   (ir/SSet anm (ir/XFma f32x4 (ir/XVar snm)
+                                         (ir/XLoad f32x4 ynm (ir/IAdd (ir/IAdd inv k4) (ir/IConst coff)))
+                                         (ir/XVar anm))))))
+    (list
+      (ir/SFor "wi" 8
+        (list (ir/SStore f32 "xc_s" (ir/IVar "wi")
+                         (ir/XFBin (ir/FAdd) f32 (ir/XVar "x")
+                                   (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "wi")))
+                                             (ir/XF32 (fe/f32-bits 0.0625)))))))
+      (ir/SFor "wj" 32
+        (list (ir/SLet "fv" f32 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "wj")))
+                                          (ir/XF32 (fe/f32-bits 0.03125))))
+              (ir/SStore f32 "xc_y0" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.1))))
+              (ir/SStore f32 "xc_y1" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.2))))
+              (ir/SStore f32 "xc_y2" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.3))))
+              (ir/SStore f32 "xc_y3" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.4))))))
+      (ir/SLet "ac0" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
+      (ir/SLet "ac1" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
+      (ir/SFor "lg" 2
+        (list
+          (ir/SFor "h" 3
+            (list
+              (ir/SFor "k" 2
+                (list
+                  (ir/SLet "xs0" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 0)))))
+                  (ir/SLet "xs1" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 1)))))
+                  (ir/SLet "xs2" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 2)))))
+                  (ir/SLet "xs3" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 3)))))
+                  (funcall mk-fma "ac0" "xs0" "xc_y0" 0)
+                  (funcall mk-fma "ac0" "xs1" "xc_y1" 0)
+                  (funcall mk-fma "ac0" "xs2" "xc_y2" 0)
+                  (funcall mk-fma "ac0" "xs3" "xc_y3" 0)
+                  (funcall mk-fma "ac1" "xs0" "xc_y0" 4)
+                  (funcall mk-fma "ac1" "xs1" "xc_y1" 4)
+                  (funcall mk-fma "ac1" "xs2" "xc_y2" 4)
+                  (funcall mk-fma "ac1" "xs3" "xc_y3" 4)))))))
+      (ir/SLet "xc_sum" f32 (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "ac0") (ir/XVar "ac1")))))))
+
 ;; `adsp_edge_f`: regression kernel exercising `IMask` k=0,2,3 (non-1 bit widths!), `XDelayRead` at `d=cap`/`cap+5`
-;; before write AND `d=0`/`-1` after write, 36-level deep right-nested `FAdd`, and an odd-count `EI16` (`count=3`,
-;; 6 bytes) bank state region reset!
+;; before write AND `d=0`/`-1` after write, 36-level deep right-nested `FAdd`, an odd-count `EI16` (`count=3`,
+;; 6 bytes) bank state region reset, and M2 `xcorr4x4` with compound `inv`!
 (def- edge-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
          (regs (list (ir/make-region "ct8" (ir/EF32) 8 16 (ir/KConst) "")
@@ -243,27 +287,38 @@
                      (ir/make-region "bt" (ir/EF32) 2 16 (ir/KBank) "")
                      (ir/make-region "bp" (ir/EF32) 2 16 (ir/KBank) "")
                      (ir/make-region "bs" (ir/EF32) 2 16 (ir/KStage) "")
-                     (ir/make-region "st_odd" (ir/EI16) 3 16 (ir/KState) "n0")))
-         (body (list
-                 (ir/SLet "x" f32 (ir/XIn 0))
-                 (ir/SLet "ix" i32 (ir/XInt i32 13))
-                 (ir/SLet "m0" f32 (ir/XLoad f32 "ct8" (ir/IMask 0 (ir/IVar "ix"))))
-                 (ir/SLet "m2" f32 (ir/XLoad f32 "ct8" (ir/IMask 2 (ir/IVar "ix"))))
-                 (ir/SLet "m3" f32 (ir/XLoad f32 "ct8" (ir/IMask 3 (ir/IVar "ix"))))
-                 (ir/SLet "dr_cap" f32 (ir/XDelayRead "dl" (ir/XInt i32 8)))
-                 (ir/SLet "dr_ov" f32 (ir/XDelayRead "dl" (ir/XInt i32 13)))
-                 (ir/SLet "b0" f32 (ir/XLoad f32 "ba" (ir/IConst 0)))
-                 (ir/SLet "b1" f32 (ir/XLoad f32 "ba" (ir/IConst 1)))
-                 (ir/SDelayWrite "dl" (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "b1")) (ir/XF32 0))))
-                 (ir/SLet "dr_0" f32 (ir/XDelayRead "dl" (ir/XInt i32 0)))
-                 (ir/SLet "dr_neg" f32 (ir/XDelayRead "dl" (ir/XInt i32 -1)))
-                 (ir/SLet "deep" f32 (deep-add-expr 36 (ir/XVar "x")))
-                 (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
-                 (ir/SLet "s1" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "m0") (ir/XVar "m2"))
-                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "m3") (ir/XVar "b0"))))
-                 (ir/SLet "s2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_cap") (ir/XVar "dr_ov"))
-                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_0") (ir/XVar "dr_neg"))))
-                 (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "s1") (ir/XVar "s2")) (ir/XVar "deep")))))
+                     (ir/make-region "st_odd" (ir/EI16) 3 16 (ir/KState) "n0")
+                     (ir/make-region "xc_s" (ir/EF32) 8 16 (ir/KScratch) "n0")
+                     (ir/make-region "xc_y0" (ir/EF32) 32 16 (ir/KScratch) "n0")
+                     (ir/make-region "xc_y1" (ir/EF32) 32 16 (ir/KScratch) "n0")
+                     (ir/make-region "xc_y2" (ir/EF32) 32 16 (ir/KScratch) "n0")
+                     (ir/make-region "xc_y3" (ir/EF32) 32 16 (ir/KScratch) "n0")))
+         (body (append
+                 (list
+                   (ir/SLet "x" f32 (ir/XIn 0))
+                   (ir/SLet "ix" i32 (ir/XInt i32 13))
+                   (ir/SLet "m0" f32 (ir/XLoad f32 "ct8" (ir/IMask 0 (ir/IVar "ix"))))
+                   (ir/SLet "m2" f32 (ir/XLoad f32 "ct8" (ir/IMask 2 (ir/IVar "ix"))))
+                   (ir/SLet "m3" f32 (ir/XLoad f32 "ct8" (ir/IMask 3 (ir/IVar "ix"))))
+                   (ir/SLet "dr_cap" f32 (ir/XDelayRead "dl" (ir/XInt i32 8)))
+                   (ir/SLet "dr_ov" f32 (ir/XDelayRead "dl" (ir/XInt i32 13)))
+                   (ir/SLet "b0" f32 (ir/XLoad f32 "ba" (ir/IConst 0)))
+                   (ir/SLet "b1" f32 (ir/XLoad f32 "ba" (ir/IConst 1)))
+                   (ir/SDelayWrite "dl" (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "b1")) (ir/XF32 0))))
+                   (ir/SLet "dr_0" f32 (ir/XDelayRead "dl" (ir/XInt i32 0)))
+                   (ir/SLet "dr_neg" f32 (ir/XDelayRead "dl" (ir/XInt i32 -1)))
+                   (ir/SLet "deep" f32 (deep-add-expr 36 (ir/XVar "x")))
+                   (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
+                   (ir/SLet "s1" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "m0") (ir/XVar "m2"))
+                                               (ir/XFBin (ir/FAdd) f32 (ir/XVar "m3") (ir/XVar "b0"))))
+                   (ir/SLet "s2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_cap") (ir/XVar "dr_ov"))
+                                               (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_0") (ir/XVar "dr_neg")))))
+                 (append
+                   (xcorr4x4-regress-stmts)
+                   (list
+                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
+                                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "s1") (ir/XVar "s2"))
+                                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "deep") (ir/XVar "xc_sum"))))))))
          (k (ir/make-kernel "adsp_edge_f" 16 1 1 (list 48000) 4 8 4 t 32768 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
          (bk (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 2 2 nil 10.0 0.001 nil (list 0 1) (list 0.5 0.1) (list "st_odd") 0 0))

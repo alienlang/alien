@@ -89,11 +89,56 @@
 ;; Helper: i64 constant expression.
 (def- i64c ((v int)) -> ir/Expr (ir/XInt (ir/TI64) v))
 
+;; M5-1 adversarial regression statements for `adsp_x64_ops`: H1 (`eval-gpr-icmp-select` `a` in `dst`)
+;; and H2 (`FNeg(XVar)` FMA `v` in `dst`).
+(def- x64-m5-regress-stmts () -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+    (list
+      ;; H1: `SSet "c" (XSelect TI32 (XICmp ILtS TI32 (XVar "k") (XInt 10)) (XVar "c") (XInt 0))` (both true & false!)
+      (ir/SLet "c_t" i32 (i32c 77))
+      (ir/SLet "k_t" i32 (i32c 3))
+      (ir/SSet "c_t" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "k_t") (i32c 10)) (ir/XVar "c_t") (i32c 0)))
+      (ir/SStore i32 "o32" (ir/IConst 22) (ir/XVar "c_t"))
+      (ir/SLet "c_f" i32 (i32c 99))
+      (ir/SLet "k_f" i32 (i32c 12))
+      (ir/SSet "c_f" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "k_f") (i32c 10)) (ir/XVar "c_f") (i32c 0)))
+      (ir/SStore i32 "o32" (ir/IConst 23) (ir/XVar "c_f"))
+      ;; H2: `SSet s (XFma (FNeg s) g (x*0.5))` and `SSet s (XFma g (FNeg s) (x*0.5))` where `s` lives in `dst`!
+      (ir/SLet "g_h2" f32 (f32b 1077936128))
+      (ir/SLet "s_h2a" f32 (f32b 1073741824))
+      (ir/SSet "s_h2a" (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "s_h2a")) (ir/XVar "g_h2")
+                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x") (f32b 1056964608))))
+      (ir/SStore i32 "o32" (ir/IConst 24)
+                 (ir/XCvt (ir/BitsFI) f32 i32
+                          (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "s_h2a") (f32b 0))))))
+      (ir/SLet "s_h2b" f32 (f32b 1084227584))
+      (ir/SSet "s_h2b" (ir/XFma f32 (ir/XVar "g_h2") (ir/XFUn (ir/FNeg) f32 (ir/XVar "s_h2b"))
+                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x") (f32b 1056964608))))
+      (ir/SStore i32 "o32" (ir/IConst 25)
+                 (ir/XCvt (ir/BitsFI) f32 i32
+                          (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "s_h2b") (f32b 0)))))))))
+
+;; Build `adsp_x64_m1`: M1 regression kernel for `IAdd (IClamp -4 10 d) (IConst 4)` with negative `d = -4`
+;; (must emit `movsxd` and index slot 0, never `slab + 16 GiB`!).
+(def- x64-m1-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "m1_st" (ir/EI32) 20 16 (ir/KState) "n0")))
+         (body (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
+                     (ir/SStore i32 "m1_st" (ir/IConst 4) (i32c 505))
+                     (ir/SLet "d" i32 (i32c -4))
+                     (ir/SLet "a" i32 (ir/XLoad i32 "m1_st" (ir/IAdd (ir/IClamp -4 10 (ir/IVar "d")) (ir/IConst 4))))
+                     (ir/SLet "b" i32 (ir/XLoad i32 "m1_st" (ir/IAdd (ir/IClamp -4 10 (ir/IVar "d")) (ir/IConst 8))))
+                     (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "a")))
+                     (ir/SOut 1 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "b")))))
+         (step (ir/make-step "n0" (ir/SKFrame) 0 2 body))
+         (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 4096 regs (list step))))
+    (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
 ;; Build `adsp_x64_ops`: exercises every corner case in section 2.4 (`FPmin`/`FPmax` NaN/`±0`, `CvtFI32`,
 ;; `CvtU(2^64-1)`, `IAddSatS`/`ISubSatS` across `TI32`/`TI32x4`/`TI16x8`, `IMulhi`/`IMul64`, `IDivS`/`IRemS`,
 ;; `IClz`, shift-by-33, `XHadd` on all 4 non-mask vectors including `TI16x8` all `-1 -> -8`, `TMask8`,
 ;; mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `BitsFI`/`BitsIF`, NaN `SIf` branches) storing exact
-;; bit results into persistent state regions (`out_i32[24]`, `out_i64[8]`, `out_f32[8]`, `out_f64[4]`).
+;; bit results into persistent state regions (`out_i32[27]`, `out_i64[4]`, `d0..d3`).
 (def- x64-ops-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64))
          (f32x4 (ir/TF32x4)) (f64x2 (ir/TF64x2)) (i32x4 (ir/TI32x4)) (i16x8 (ir/TI16x8))
@@ -104,7 +149,7 @@
          (m0 (f32b 2147483648))        ;; -0.0f
          (pinf (f32b 2139095040))      ;; +Inf
          (minf (f32b 4286578688))      ;; -Inf
-         (regs (list (ir/make-region "o32" (ir/EI32) 22 16 (ir/KState) "n0")
+         (regs (list (ir/make-region "o32" (ir/EI32) 26 16 (ir/KState) "n0")
                      (ir/make-region "o64" (ir/EI64) 4 16 (ir/KState) "n0")
                      (ir/make-region "d0" (ir/EI64) 1 16 (ir/KState) "n0")
                      (ir/make-region "d1" (ir/EI64) 1 16 (ir/KState) "n0")
@@ -211,7 +256,7 @@
              ;; Trigger runtime FP invalid (`0.0f / 0.0f`) inside kernel to verify hardware `#XM` trap masking!
              (ir/SLet "nan_op" f32 (ir/XFBin (ir/FDiv) f32 p0 p0))
              (ir/SStore i32 "b_nanop" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "nan_op"))))))
-         (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 s2)))
+         (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 (append s2 (x64-m5-regress-stmts)))))
          (k (ir/make-kernel "adsp_x64_ops" 64 1 8 (list 48000) 5 8 4 t 32768 regs (list step))))
     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
                       (list (sc/WireOut 0 0) (sc/WireOut 0 1) (sc/WireOut 0 2) (sc/WireOut 0 3)
@@ -365,6 +410,7 @@
       "ADSP_DECLARE_KERNEL(adsp_flanger_48k);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_ops);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_bif);\n"
+      "ADSP_DECLARE_KERNEL(adsp_x64_m1);\n"
       "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
       "ADSP_DECLARE_KERNEL(adsp_disp_gm);\n"
       "ADSP_DECLARE_KERNEL(adsp_c11_biquad8);\n"
@@ -535,8 +581,13 @@
       "  adsp_x64_bif_init(sbif, 48000u);\n"
       "  if(adsp_x64_bif_process(sbif, NULL, pout2, 1u) != 0) return 31;\n"
       "  dump_f32(\"OPS_BIF\", o0+1, 1); dump_f32(\"OPS_BIF64\", o1+1, 1);\n"
+      "  void *sm1 = mk_slab(adsp_x64_m1_slab_align(), adsp_x64_m1_slab_bytes());\n"
+      "  adsp_x64_m1_init(sm1, 48000u);\n"
+      "  if(adsp_x64_m1_process(sm1, NULL, pout2, 1u) != 0) return 32;\n"
+      "  dump_f32(\"OPS_M1A\", o0+1, 1); dump_f32(\"OPS_M1B\", o1+1, 1);\n"
+      "  free(sm1);\n"
       "  const uint8_t *opb = (const uint8_t*)sops;\n"
-      "  printf(\"REG_o32\"); for(int i=0;i<22;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
+      "  printf(\"REG_o32\"); for(int i=0;i<26;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
       "  printf(\"REG_o64\"); for(int i=0;i<4;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
       "  {uint64_t a,b,c,d; uint32_t e,f; memcpy(&a,opb+" (str d0-off) ",8); memcpy(&b,opb+" (str d1-off) ",8); memcpy(&c,opb+" (str d2-off) ",8); memcpy(&d,opb+" (str d3-off) ",8); memcpy(&e,opb+" (str bs-off) ",4); memcpy(&f,opb+" (str bn-off) ",4);\n"
       "   printf(\"REG_d %016llx %016llx %016llx %016llx %08x %08x\\n\",(unsigned long long)a,(unsigned long long)b,(unsigned long long)c,(unsigned long long)d,e,f);}\n"
@@ -646,6 +697,7 @@
          (r-v9 (run-ref p-v9 16000 (list a0 a1 a2) 128))
          (r-ops (run-ref p-ops 48000 (list (take-n i0 1 nil)) 1))
          (r-bif (run-ref p-bif 48000 nil 1))
+         (r-m1 (run-ref (x64-m1-program) 48000 nil 1))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
     (append
       (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
@@ -666,7 +718,9 @@
                                         (car (nth 6 (cdr r-ops))) (car (nth 7 (cdr r-ops)))))
               (fmt-line "OPS_BIF" (nth 0 (cdr r-bif)))
               (fmt-line "OPS_BIF64" (nth 1 (cdr r-bif)))
-              (fmt-region-hex p-ops (car r-ops) "o32" 22)
+              (fmt-line "OPS_M1A" (nth 0 (cdr r-m1)))
+              (fmt-line "OPS_M1B" (nth 1 (cdr r-m1)))
+              (fmt-region-hex p-ops (car r-ops) "o32" 26)
               (fmt-region-hex p-ops (car r-ops) "o64" 4)
               (cat "REG_d "
                    (sub (fmt-region-hex p-ops (car r-ops) "d0" 1) 7 23) " "
@@ -845,6 +899,7 @@
               (p-fl (nst/flanger-program 48000 t))
               (p-ops (x64-ops-program))
               (p-bif (x64-bif-program))
+              (p-m1 (x64-m1-program))
               (p-gm (kw1/w1-gain-mix t))
               (o-bq (write-x64-obj p-bq dir))
               (o-sv (write-x64-obj p-sv dir))
@@ -860,6 +915,7 @@
                           (write-x64-obj p-fl dir)))
               (o-ops (write-x64-obj p-ops dir))
               (o-bif (write-x64-obj p-bif dir))
+              (o-m1 (write-x64-obj p-m1 dir))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
               (o-race (build-disp-race-objs p-gm dir cc root))
               (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
@@ -879,7 +935,7 @@
                    (_ (write-file drv-c (build-c-driver p-bq p-ops dir)))
                    (r-lnk (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                                      (cat "-I" root "/ext/audio_rt")
-                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif
+                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1
                                                      o-wrap (cat dir "/gm_c11.o") cbq-o)
                                                (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin))))) "")))
               (cond
