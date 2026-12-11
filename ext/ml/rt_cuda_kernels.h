@@ -436,6 +436,16 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.xform_mod);
             st->cu.xform_mod = NULL;
         }
+        if (st->cu.xform_det_mod) {
+            st->cu.cuModuleUnload(st->cu.xform_det_mod);
+            st->cu.xform_det_mod = NULL;
+            st->cu.xform_det_fn = NULL;
+        }
+        if (st->cu.flash.det_mod) {
+            st->cu.cuModuleUnload(st->cu.flash.det_mod);
+            st->cu.flash.det_mod = NULL;
+            memset(st->cu.flash.det_fn, 0, sizeof(st->cu.flash.det_fn));
+        }
         if (st->cu.flash.mod) {
             st->cu.cuModuleUnload(st->cu.flash.mod);
             st->cu.flash.mod = NULL;
