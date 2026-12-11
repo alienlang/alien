@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2525,21 +2525,134 @@ export function xaBeA64CspOwnPeepSelftest(): unknown {
   const cm = [cons(10n, 3n), cons(12n, 3n)];
   const fpd8 = xaBeA64PeepGbit(8n);
   return (
-    al_equal(nth(1n, cselOout), o8) &&
-    (
-      al_equal(nth(1n, csnegOout), o8) &&
-      (
-        al_equal(nth(1n, brOout), o12c) &&
-        (
-          al_bool((nth(2n, swOout) === null)) &&
-          (
-            al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 17n, 0n], cm, 0n), [sym("str-x"), 10n, 17n, 0n]) &&
-            (
-              al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 8n, 0n], cm, fpd8), [sym("str-x"), 10n, 8n, 0n]) &&
-              (
-                al_equal(xaBeA64PeepCopyPropFpd([sym("stp-off"), 10n, 12n, 8n, -2n], cm, fpd8), [sym("stp-off"), 10n, 12n, 8n, -2n]) &&
-                al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 5n, 0n], cm, fpd8), [sym("str-x"), 3n, 5n, 0n])
+    al_equal(nth(1n, cselOout), o8)
+      ? (
+        al_equal(nth(1n, csnegOout), o8)
+          ? (
+            al_equal(nth(1n, brOout), o12c)
+              ? (
+                (nth(2n, swOout) === null)
+                  ? (
+                    al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 17n, 0n], cm, 0n), [sym("str-x"), 10n, 17n, 0n])
+                      ? (
+                        al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 8n, 0n], cm, fpd8), [sym("str-x"), 10n, 8n, 0n])
+                          ? (
+                            al_equal(xaBeA64PeepCopyPropFpd([sym("stp-off"), 10n, 12n, 8n, -2n], cm, fpd8), [sym("stp-off"), 10n, 12n, 8n, -2n])
+                              ? (
+                                al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 5n, 0n], cm, fpd8), [sym("str-x"), 3n, 5n, 0n])
+                                  ? xaBeA64TdX1617Selftest()
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
               )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+ * internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+ */
+export function xaBeA64TdX1617Selftest(): unknown {
+  const ref = mapPut(new Map(), 10n, 1n);
+  const bm = new Map();
+  const br = [sym("bcond"), "gt", 10n];
+  const tdX16 = [
+    [sym("mov-rr"), 0n, 16n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("ldur-x"), 16n, 29n, -64n],
+    [sym("mov-rr"), 0n, 16n],
+    [sym("lbl"), 11n]
+  ];
+  const tdX17 = [
+    [sym("mov-rr"), 0n, 17n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("ldur-x"), 17n, 29n, -64n],
+    [sym("mov-rr"), 0n, 17n],
+    [sym("lbl"), 11n]
+  ];
+  const tdMovk = [
+    [sym("movk"), 16n, 1n, 1n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("ldur-x"), 16n, 29n, -64n],
+    [sym("movk"), 16n, 1n, 1n],
+    [sym("lbl"), 11n]
+  ];
+  const tdDef16 = [
+    [sym("movz"), 16n, 42n, 0n],
+    [sym("mov-rr"), 0n, 16n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("neg-r"), 2n, 2n],
+    [sym("movz"), 16n, 42n, 0n],
+    [sym("mov-rr"), 0n, 16n],
+    [sym("lbl"), 11n]
+  ];
+  const tdDef16k = [
+    [sym("movz"), 16n, 42n, 0n],
+    [sym("movk"), 16n, 1n, 1n],
+    [sym("mov-rr"), 0n, 16n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("neg-r"), 2n, 2n],
+    [sym("movz"), 16n, 42n, 0n],
+    [sym("movk"), 16n, 1n, 1n],
+    [sym("mov-rr"), 0n, 16n],
+    [sym("lbl"), 11n]
+  ];
+  const tdOk = [
+    [sym("mov-rr"), 0n, 1n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    [sym("neg-r"), 1n, 1n],
+    [sym("mov-rr"), 0n, 1n],
+    [sym("lbl"), 11n]
+  ];
+  const iSt = [sym("stur-x"), 1n, 0n, 24n];
+  const iB = [sym("b"), 3n];
+  const o4 = [6n, 4n, null];
+  const o5 = [6n, 5n, null];
+  const o6 = [6n, 6n, null];
+  const o8 = [6n, 8n, null];
+  const o10 = [6n, 10n, null];
+  const ownIn = [
+    iSt,
+    [sym("add-i"), 1n, 0n, 5n],
+    [sym("ldur-x"), 19n, 1n, 19n],
+    [sym("mov-rr"), 2n, 20n],
+    [sym("add-i"), 2n, 2n, 8n],
+    [sym("mov-rr"), 20n, 2n],
+    iB
+  ];
+  const ownOin = [o4, o5, o6, [6n, 7n, null], o8, o10, o10];
+  const ownOut = [iSt, [sym("ldr-x"), 19n, 0n, 24n], [sym("add-i"), 20n, 20n, 8n], iB];
+  const ownRes = xaBeA64OwnStep(ownIn, ownOin, ownOut);
+  return (
+    al_bool((xaBeA64PeepFoldTailDiamond(br, tdX16, 10n, ref, bm) === null)) &&
+    (
+      al_bool((xaBeA64PeepFoldTailDiamond(br, tdX17, 10n, ref, bm) === null)) &&
+      (
+        al_bool((xaBeA64PeepFoldTailDiamond(br, tdMovk, 10n, ref, bm) === null)) &&
+        (
+          pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10n, ref, bm)) &&
+          (
+            pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10n, ref, bm)) &&
+            (
+              pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10n, ref, bm)) &&
+              (al_equal(nth(1n, ownRes), o6) && al_equal(nth(2n, ownRes), o8))
             )
           )
         )
