@@ -1277,9 +1277,24 @@ def xa_air_rt_w1s_gc_arena_routines_part_03():
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
                     ],
                     [
-                        sym("re"),
+                        sym("re0"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                    ],
+                    [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
+                    [
+                        sym("re"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">"), sym("mcap"), 0],
+                                [sym("u>"), [sym("-"), sym("re0"), sym("ns")], sym("mcap")]
+                            ],
+                            [sym("+"), sym("ns"), sym("mcap")],
+                            sym("re0")
+                        ]
                     ]
                 ],
                 [
@@ -3737,7 +3752,11 @@ def xa_air_rt_w1s_los_routines():
                 [sym("wasm32"), [sym("ret"), 0]],
                 [
                     sym("portable"),
-                    [sym("if"), [sym("=="), sym("is_maj"), 0], [sym("ret"), 0]],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("=="), sym("is_maj"), 0], [sym(">"), [sym("call"), "rt_w1s_max_heap_cap"], 0]],
+                        [sym("ret"), 0]
+                    ],
                     [
                         sym("let*"),
                         [

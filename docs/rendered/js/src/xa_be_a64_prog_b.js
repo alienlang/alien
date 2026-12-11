@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 165 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 166 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1671,6 +1671,22 @@ function xaBeA64BuildElfFromAir(forms, capsStr, shk, pure, o2) {
 /** @caps (!jit !io !try) */
 function xaBeA64CompileElfPacked(forms) {
   return xaBeA64BuildElfFromAir(forms, "all", true, true, null);
+}
+
+/**
+ * Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+ * stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+ */
+/** @caps (!jit !io !try) */
+function xaBeA64CompileElfEval(forms) {
+  const tcMode = (al_truthy(xaCliNoTypecheckP()) ? true : (al_truthy(xaCliStrictTypesP()) ? sym("strict") : null));
+  return xaBeA64BuildElfFromCmod(xaBeA64CmodWithDotprod(
+    xaBeA64CmodWithLse(
+      xaAirPrepCmodCore(forms, "all", true, null, true, null, null, null, true, tcMode, null, true, null),
+      xaBeA64CliLseP()
+    ),
+    xaBeA64CliDotprodP()
+  ), null);
 }
 
 /** Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk. */

@@ -852,7 +852,9 @@ xa_air_rt_w1s_gc_arena_routines_part_03() ->
                     [ne, i64, ['tc-load', 'nursery-end']],
                     [step, i64, ['tc-load', 'nursery-size']],
                     [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
-                    [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]]
+                    [re0, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]],
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                    [re, i64, ['if', ['and', ['>', mcap, 0], ['u>', ['-', re0, ns], mcap]], ['+', ns, mcap], re0]]
                 ],
                 [
                     'if',
@@ -2423,7 +2425,7 @@ xa_air_rt_w1s_los_routines() ->
                 [wasm32, [ret, 0]],
                 [
                     portable,
-                    ['if', ['==', is_maj, 0], [ret, 0]],
+                    ['if', ['or', ['==', is_maj, 0], ['>', [call, "rt_w1s_max_heap_cap"], 0]], [ret, 0]],
                     [
                         'let*',
                         [
