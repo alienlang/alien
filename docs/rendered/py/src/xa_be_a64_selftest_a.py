@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 45 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2331,64 +2331,136 @@ def xa_be_a64_r5_local_peep_selftest():
     wide = reverse(nth(0, xa_be_a64_init_nil_slots(0, 10, [None, None, None])))
     wide_edge = reverse(nth(0, xa_be_a64_init_nil_slots(119, 127, [None, None, None])))
     return (
-        al_equal(xa_be_a64_peep_rotate_loops(loop_ir, None), loop_out) and
         (
-            al_equal(xa_be_a64_peep_rotate_loops(no_rotate, None), no_rotate) and
             (
-                al_equal(xa_be_a64_peep_branch_select(
-                    [sym("bcond"), "eq", 12],
-                    [[sym("add-i"), 0, 1, 1], [sym("lbl"), 12]],
-                    12
-                ), [sym("csinc"), 0, 0, 1, "eq"]) and
                 (
-                    al_equal(xa_be_a64_peep_branch_select(
-                        [sym("bcond"), "ne", 12],
-                        [[sym("movn"), 2, 0, 0], [sym("lbl"), 12]],
-                        12
-                    ), [sym("csinv"), 2, 2, 31, "ne"]) and
                     (
-                        al_bool((xa_be_a64_peep_branch_select(
-                            [sym("bcond"), "eq", 12],
-                            [[sym("mov-rr"), 0, 31], [sym("lbl"), 12]],
-                            12
-                        ) is None)) and
                         (
-                            al_bool((xa_be_a64_peep_branch_select(
-                                [sym("bcond"), "eq", 12],
-                                [[sym("lbl"), 11], [sym("mov-rr"), 0, 1], [sym("lbl"), 12]],
-                                12
-                            ) is None)) and
                             (
-                                al_equal(xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0), [sym("str-rx"), 14, 8, 12, 1]) and
                                 (
-                                    al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 8, 9, 12, 0], mem, 0) is None)) and
                                     (
-                                        al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 14, 9, 13, 0], mem, 0) is None)) and
                                         (
-                                            al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13)) is None)) and
                                             (
-                                                al_equal(xa_be_a64_peep_final_reloads(store_ir, -64, None), store_out) and
                                                 (
-                                                    al_equal(xa_be_a64_peep_final_reloads(store_ir, -8, None), store_ir) and
                                                     (
-                                                        al_equal(wide, [
+                                                        (
+                                                            xa_be_a64_csp_own_peep_selftest()
+                                                            if al_equal(wide_edge, [
+                                                                [sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                                [sym("stp-q-off"), 31, 31, 29, -62],
+                                                                [sym("stp-q-off"), 31, 31, 29, -64]
+                                                            ])
+                                                            else None
+                                                        )
+                                                        if al_equal(wide, [
                                                             [sym("stur-x"), 16, 29, -16],
                                                             [sym("v-dup-gpr"), sym("d2"), 31, 16],
                                                             [sym("stp-q-off"), 31, 31, 29, -3],
                                                             [sym("stp-q-off"), 31, 31, 29, -5],
                                                             [sym("stur-x"), 16, 29, -88]
-                                                        ]) and
-                                                        al_equal(wide_edge, [
-                                                            [sym("v-dup-gpr"), sym("d2"), 31, 16],
-                                                            [sym("stp-q-off"), 31, 31, 29, -62],
-                                                            [sym("stp-q-off"), 31, 31, 29, -64]
                                                         ])
+                                                        else None
                                                     )
+                                                    if al_equal(xa_be_a64_peep_final_reloads(store_ir, -8, None), store_ir)
+                                                    else None
                                                 )
+                                                if al_equal(xa_be_a64_peep_final_reloads(store_ir, -64, None), store_out)
+                                                else None
                                             )
+                                            if (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13)) is None)
+                                            else None
                                         )
+                                        if (xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 14, 9, 13, 0], mem, 0) is None)
+                                        else None
                                     )
+                                    if (xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 8, 9, 12, 0], mem, 0) is None)
+                                    else None
                                 )
+                                if al_equal(xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0), [sym("str-rx"), 14, 8, 12, 1])
+                                else None
+                            )
+                            if (xa_be_a64_peep_branch_select(
+                                [sym("bcond"), "eq", 12],
+                                [[sym("lbl"), 11], [sym("mov-rr"), 0, 1], [sym("lbl"), 12]],
+                                12
+                            ) is None)
+                            else None
+                        )
+                        if (xa_be_a64_peep_branch_select(
+                            [sym("bcond"), "eq", 12],
+                            [[sym("mov-rr"), 0, 31], [sym("lbl"), 12]],
+                            12
+                        ) is None)
+                        else None
+                    )
+                    if al_equal(xa_be_a64_peep_branch_select(
+                        [sym("bcond"), "ne", 12],
+                        [[sym("movn"), 2, 0, 0], [sym("lbl"), 12]],
+                        12
+                    ), [sym("csinv"), 2, 2, 31, "ne"])
+                    else None
+                )
+                if al_equal(xa_be_a64_peep_branch_select(
+                    [sym("bcond"), "eq", 12],
+                    [[sym("add-i"), 0, 1, 1], [sym("lbl"), 12]],
+                    12
+                ), [sym("csinc"), 0, 0, 1, "eq"])
+                else None
+            )
+            if al_equal(xa_be_a64_peep_rotate_loops(no_rotate, None), no_rotate)
+            else None
+        )
+        if al_equal(xa_be_a64_peep_rotate_loops(loop_ir, None), loop_out)
+        else None
+    )
+
+# Verify csp-v1 owner tracking across diamond csel/csneg and fused tbnz, plus fpd/x17 cold-safepoint save preservation.
+def xa_be_a64_csp_own_peep_selftest():
+    o7 = [7, 1, None]
+    o8 = [8, 0, None]
+    o9 = [9, 0, None]
+    o12a = [12, 0, None]
+    o12b = [12, 3, None]
+    o12c = [12, 4, None]
+    o16 = [16, 0, None]
+    i_movz = [sym("movz"), 21, 8192, 1]
+    i_ldur = [sym("ldur-x"), 0, 19, 6]
+    csel_in = [
+        [sym("bcond"), "gt", 10],
+        [sym("mov-rr"), 21, 1],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        i_movz,
+        [sym("lbl"), 11],
+        i_ldur
+    ]
+    csel_oin = [o7, o7, o7, o8, o8, o9, o9]
+    csel_out = [i_movz, [sym("csel"), 21, 21, 1, "gt"], i_ldur]
+    csel_oout = xa_be_a64_own_step(csel_in, csel_oin, csel_out)
+    csneg_oout = xa_be_a64_own_step(csel_in, csel_oin, [i_movz, [sym("csneg"), 21, 21, 21, "le"], i_ldur])
+    i_bl = [sym("bl"), "xfn_1"]
+    i_lbl16 = [sym("lbl"), 20]
+    br_in = [i_bl, [sym("tst-bm"), 0, 54, 0], [sym("bcond"), "ne", 21], i_lbl16]
+    br_oin = [o12a, o12b, o12c, o16]
+    br_oout = xa_be_a64_own_step(br_in, br_oin, [i_bl, [sym("tbnz"), 0, 10, 21], i_lbl16])
+    sw_oout = xa_be_a64_own_step(br_in, br_oin, [i_bl, [sym("cmp-i"), 0, 7], [sym("cbnz"), 0, 21], i_lbl16])
+    cm = [cons(10, 3), cons(12, 3)]
+    fpd8 = xa_be_a64_peep_gbit(8)
+    return (
+        al_equal(nth(1, csel_oout), o8) and
+        (
+            al_equal(nth(1, csneg_oout), o8) and
+            (
+                al_equal(nth(1, br_oout), o12c) and
+                (
+                    al_bool((nth(2, sw_oout) is None)) and
+                    (
+                        al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 17, 0], cm, 0), [sym("str-x"), 10, 17, 0]) and
+                        (
+                            al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 8, 0], cm, fpd8), [sym("str-x"), 10, 8, 0]) and
+                            (
+                                al_equal(xa_be_a64_peep_copy_prop_fpd([sym("stp-off"), 10, 12, 8, -2], cm, fpd8), [sym("stp-off"), 10, 12, 8, -2]) and
+                                al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 5, 0], cm, fpd8), [sym("str-x"), 3, 5, 0])
                             )
                         )
                     )

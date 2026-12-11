@@ -1673,7 +1673,7 @@ func xaBeA64PeepRunR6(_ xs: Any?, _ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: An
         )
     } else {
         let ins0 = xs.0
-        let ins = (copyM == nil ? ins0 : xaBeA64PeepCopyProp(ins0, copyM))
+        let ins = (copyM == nil ? ins0 : xaBeA64PeepCopyPropFpd(ins0, copyM, fpd))
         let r1 = xs.1
         let op = ins.0
         let fpdHit = (!(fpd == 0) && xaBeA64PeepFpdStoreHitP(ins, fpd) != nil)

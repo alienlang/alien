@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -465,8 +465,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 [[nodiscard]] AlVal xa_be_a64_peep_leading_lbl_p(auto xs, auto target_lbl);
+[[nodiscard]] AlVal xa_be_a64_peep_copy_prop_fpd(auto ins, auto copy_m, auto fpd);
 [[nodiscard]] AlVal xa_be_a64_peep_pair_ldst_loop(auto xs, auto acc, auto fp_only, auto x16_ok, auto x17_ok);
 [[nodiscard]] AlVal xa_be_a64_peep_single_gpr_def_p(auto op);
+[[nodiscard]] AlVal xa_be_a64_peep_fpd_src_p(auto r, auto fpd);
 [[nodiscard]] AlVal xa_be_a64_post_mids_no_write_p(auto mids, auto wbit);
 
 /// Peephole pass on lowered AArch64 IR list (tail-recursive, O(n)):
@@ -2198,8 +2200,15 @@ template <typename V = AlVal>
   }
 }
 
-/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`.
+/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper).
 [[nodiscard]] AlVal xa_be_a64_peep_copy_prop(auto ins, auto copy_m) {
+  return xa_be_a64_peep_copy_prop_fpd(ins, copy_m, int64_t{0});
+}
+
+/// Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+/// registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+/// save/reload plans keep exact register identity.
+[[nodiscard]] AlVal xa_be_a64_peep_copy_prop_fpd(auto ins, auto copy_m, auto fpd) {
   if (al_is_null(copy_m)) {
     return ins;
   } else {
@@ -2336,7 +2345,8 @@ template <typename V = AlVal>
     } else if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("str-b"))) {
       const auto a = al_nth(int64_t{1}, ins);
       const auto b = al_nth(int64_t{2}, ins);
-      const auto na = al_if((b == int64_t{29}), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
+      const auto fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), [&]() -> AlVal { return (b == int64_t{17}); });
+      const auto na = al_if(al_truthy(fp_base), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
       const auto nb = xa_be_a64_peep_cp_reg(b, copy_m);
       if ((na == a) && (nb == b)) {
         return ins;
@@ -2368,8 +2378,9 @@ template <typename V = AlVal>
       const auto a = al_nth(int64_t{1}, ins);
       const auto b = al_nth(int64_t{2}, ins);
       const auto c = al_nth(int64_t{3}, ins);
-      const auto na = al_if((c == int64_t{29}), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
-      const auto nb = al_if((c == int64_t{29}), [&]() { return b; }, [&]() { return xa_be_a64_peep_cp_reg(b, copy_m); });
+      const auto fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), [&]() -> AlVal { return (c == int64_t{17}); });
+      const auto na = al_if(al_truthy(fp_base), [&]() { return a; }, [&]() { return xa_be_a64_peep_cp_reg(a, copy_m); });
+      const auto nb = al_if(al_truthy(fp_base), [&]() { return b; }, [&]() { return xa_be_a64_peep_cp_reg(b, copy_m); });
       const auto nc = xa_be_a64_peep_cp_reg(c, copy_m);
       if ((na == a) && (nb == b) && (nc == c)) {
         return ins;
