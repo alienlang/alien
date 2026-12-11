@@ -5156,6 +5156,725 @@ theorem p19_tile_work_mem_caps (iw sbpp scnt mv mwb : Int)
     omega
 
 -- ===========================================================================
+-- P20: Scaled JPEG IDCT Thumbnail Geometry (jpeg_thumb_geom)
+-- ===========================================================================
+
+theorem p20_scale_valid (s : Int)
+    (hs0 : -1152921504606846976 ≤ s) (hs1 : s < 1152921504606846976) :
+    jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true →
+      s = 1 ∨ s = 2 ∨ s = 4 ∨ s = 8 := by
+  intro hok
+  unfold jpeg_thumb_geom_jpeg_scale_ok_p_typed at hok
+  simp only [Bool.or_eq_true, decide_eq_true_eq, wrap_id s hs0 hs1,
+             wrap_c 1, wrap_c 2, wrap_c 4, wrap_c 8] at hok
+  omega
+
+private theorem p20_scale_ok_aval (s : Int) (hs : s = 1 ∨ s = 2 ∨ s = 4 ∨ s = 8) :
+    jpeg_thumb_geom_jpeg_scale_ok_p (AVal.int s) = aTrue := by
+  rcases hs with rfl | rfl | rfl | rfl <;> decide
+
+theorem p20_scaled_dim_bounds (dim s : Int)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 65535)
+    (hs0 : -1152921504606846976 ≤ s) (hs1 : s < 1152921504606846976)
+    (hok : jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true) :
+    jpeg_thumb_geom_jpeg_scaled_dim (AVal.int dim) (AVal.int s) = AVal.int ((dim + (s - 1)) / s) ∧
+      1 ≤ (dim + (s - 1)) / s ∧ (dim + (s - 1)) / s ≤ dim ∧
+      (s = 1 → (dim + (s - 1)) / s = dim) := by
+  have hsv := p20_scale_valid s hs0 hs1 hok
+  have hs_lo : 1 ≤ s := by rcases hsv with rfl | rfl | rfl | rfl <;> omega
+  have hs_hi : s ≤ 8 := by rcases hsv with rfl | rfl | rfl | rfl <;> omega
+  have hs_ok_av := p20_scale_ok_aval s hsv
+  have hgd := in61_of_bounds dim (by omega) (by omega)
+  have hgs := in61_of_bounds s hs0 hs1
+  have hfd := isFix_of_bounds dim (by omega) (by omega)
+  have hfs := isFix_of_bounds s hs0 hs1
+  have hlt1 : (decide (dim < 1)) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hs_ne : (s == 0) = false := by rcases hsv with rfl | rfl | rfl | rfl <;> decide
+  have hsub_eq : aFxSubInt s 1 = s - 1 := sub_id s 1 hs0 hs1 (by decide) (by decide) (by omega) (by omega)
+  have hsub_fix : aIsFix (s - 1) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hadd_eq : aFxAddInt dim (s - 1) = dim + (s - 1) :=
+    add_id dim (s - 1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have hadd_fix : aIsFix (dim + (s - 1)) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hdiv_eq : Int.fdiv (dim + (s - 1)) s = (dim + (s - 1)) / s :=
+    Int.fdiv_eq_ediv_of_nonneg (dim + (s - 1)) (by omega)
+  have hq_lo : 1 ≤ (dim + (s - 1)) / s := by rcases hsv with rfl | rfl | rfl | rfl <;> omega
+  have hq_hi : (dim + (s - 1)) / s ≤ dim := by rcases hsv with rfl | rfl | rfl | rfl <;> omega
+  have hq_wrap : aFxWrap ((dim + (s - 1)) / s) = (dim + (s - 1)) / s := wrap_id _ (by omega) (by omega)
+  have hq_in61 : aIn61 (AVal.int ((dim + (s - 1)) / s)) = true := in61_of_bounds _ (by omega) (by omega)
+  have heq : jpeg_thumb_geom_jpeg_scaled_dim (AVal.int dim) (AVal.int s) = AVal.int ((dim + (s - 1)) / s) := by
+    unfold jpeg_thumb_geom_jpeg_scaled_dim
+    simp only [aGuard, hgd, hgs, ite_true, aFxLt, hfd, isFix_c 1, Bool.and_self, hlt1, aBool,
+               Bool.false_eq_true, ite_false, aTruth, hs_ok_av, aNot, aFxSub, hfs, hsub_eq,
+               aFxAdd, hsub_fix, hadd_eq, aFxDiv, hadd_fix, hs_ne, Bool.not_true, hdiv_eq,
+               hq_wrap, aRet61, hq_in61]
+  refine ⟨heq, hq_lo, hq_hi, ?_⟩
+  intro h1; subst h1; omega
+
+theorem p20_thumb_fit_bounds (dw dh mw mh : Int)
+    (hdw0 : 1 ≤ dw) (hdw1 : dw ≤ 65535)
+    (hdh0 : 1 ≤ dh) (hdh1 : dh ≤ 65535)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535)
+    (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    let tw := jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh
+    let th := jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh
+    1 ≤ tw ∧ tw ≤ dw ∧ tw ≤ mw ∧ 1 ≤ th ∧ th ≤ dh ∧ th ≤ mh := by
+  dsimp only []
+  unfold jpeg_thumb_geom_jpeg_thumb_fit_w_typed jpeg_thumb_geom_jpeg_thumb_fit_h_typed
+  have hp1_lo : 0 ≤ dw * mh := Int.mul_nonneg (by omega) (by omega)
+  have hp1_hi : dw * mh ≤ 65535 * 65535 := mul_le_prod (by omega) hdw1 (by omega) hmh1
+  have hp2_lo : 0 ≤ mw * dh := Int.mul_nonneg (by omega) (by omega)
+  have hp2_hi : mw * dh ≤ 65535 * 65535 := mul_le_prod (by omega) hmw1 (by omega) hdh1
+  have hp3_lo : 0 ≤ dh * mw := Int.mul_nonneg (by omega) (by omega)
+  have hp3_hi : dh * mw ≤ 65535 * 65535 := mul_le_prod (by omega) hdh1 (by omega) hmw1
+  rw [wrap_id dw (by omega) (by omega), wrap_id dh (by omega) (by omega),
+      wrap_id mw (by omega) (by omega), wrap_id mh (by omega) (by omega), wrap_c 1,
+      mul_id dw mh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id mw dh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      mul_id dh mw (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (dw * mh) (by omega) (by omega), wrap_id (mw * dh) (by omega) (by omega)]
+  have hbad : ((((decide (dw < 1) || decide (dh < 1)) || decide (mw < 1)) || decide (mh < 1))) = false := by
+    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+  simp only [hbad, Bool.false_eq_true, dite_false]
+  by_cases hfit : dw ≤ mw ∧ dh ≤ mh
+  · have hf : (decide (dw ≤ mw) && decide (dh ≤ mh)) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; exact hfit
+    simp only [hf, dite_true]; omega
+  · have hf : (decide (dw ≤ mw) && decide (dh ≤ mh)) = false := by
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+    simp only [hf, Bool.false_eq_true, dite_false]
+    by_cases hge : dw * mh ≥ mw * dh
+    · simp only [hge, dite_true]
+      have hdiv_eq : aFxDivInt (dh * mw) dw = (dh * mw) / dw :=
+        div_id (dh * mw) dw hp3_lo (by omega) hdw0 (by omega)
+      have hq_lo0 : 0 ≤ (dh * mw) / dw := Int.ediv_nonneg hp3_lo (by omega)
+      have hq_hi0 : (dh * mw) / dw ≤ dh * mw := Int.ediv_le_self dw hp3_lo
+      rw [hdiv_eq, wrap_id ((dh * mw) / dw) (by omega) (by omega)]
+      have hmw_le_dw : mw ≤ dw := by
+        by_cases hle : mw ≤ dw
+        · exact hle
+        · have h1 : dw < mw := by omega
+          have h2 : dw * dh < mw * dh := Int.mul_lt_mul_of_pos_right h1 (by omega)
+          have h3 : dh > mh := by omega
+          have h4 : dw * mh < dw * dh := Int.mul_lt_mul_of_pos_left h3 (by omega)
+          omega
+      have hdh_mw_le_dw_mh : dh * mw ≤ dw * mh := by rw [Int.mul_comm dh mw]; omega
+      have hq_le_mh : (dh * mw) / dw ≤ mh := by
+        have h1 : (dh * mw) / dw ≤ (dw * mh) / dw := Int.ediv_le_ediv (by omega) hdh_mw_le_dw_mh
+        have h2 : (dw * mh) / dw = mh := by rw [Int.mul_comm dw mh, Int.mul_ediv_cancel mh (by omega)]
+        omega
+      have hq_le_dh : (dh * mw) / dw ≤ dh := by
+        have h1 : dh * mw ≤ dh * dw := Int.mul_le_mul_of_nonneg_left hmw_le_dw (by omega)
+        have h2 : (dh * mw) / dw ≤ (dh * dw) / dw := Int.ediv_le_ediv (by omega) h1
+        have h3 : (dh * dw) / dw = dh := Int.mul_ediv_cancel dh (by omega)
+        omega
+      split <;> omega
+    · simp only [hge, dite_false]
+      have hdiv_eq : aFxDivInt (dw * mh) dh = (dw * mh) / dh :=
+        div_id (dw * mh) dh hp1_lo (by omega) hdh0 (by omega)
+      have hq_lo0 : 0 ≤ (dw * mh) / dh := Int.ediv_nonneg hp1_lo (by omega)
+      have hq_hi0 : (dw * mh) / dh ≤ dw * mh := Int.ediv_le_self dh hp1_lo
+      rw [hdiv_eq, wrap_id ((dw * mh) / dh) (by omega) (by omega)]
+      have hmh_le_dh : mh ≤ dh := by
+        by_cases hle : mh ≤ dh
+        · exact hle
+        · have h1 : dh < mh := by omega
+          have h2 : dw * dh < dw * mh := Int.mul_lt_mul_of_pos_left h1 (by omega)
+          have h3 : dw > mw := by omega
+          have h4 : mw * dh < dw * dh := Int.mul_lt_mul_of_pos_right h3 (by omega)
+          omega
+      have hq_le_mw : (dw * mh) / dh ≤ mw := by
+        have h1 : (dw * mh) / dh ≤ (mw * dh) / dh := Int.ediv_le_ediv (by omega) (by omega)
+        have h2 : (mw * dh) / dh = mw := Int.mul_ediv_cancel mw (by omega)
+        omega
+      have hq_le_dw : (dw * mh) / dh ≤ dw := by
+        have h1 : dw * mh ≤ dw * dh := Int.mul_le_mul_of_nonneg_left hmh_le_dh (by omega)
+        have h2 : (dw * mh) / dh ≤ (dw * dh) / dh := Int.ediv_le_ediv (by omega) h1
+        have h3 : (dw * dh) / dh = dw := Int.mul_ediv_cancel dw (by omega)
+        omega
+      split <;> omega
+
+private theorem fit_w_aval_eq (dw dh mw mh : Int)
+    (hdw0 : 1 ≤ dw) (hdw1 : dw ≤ 65535) (hdh0 : 1 ≤ dh) (hdh1 : dh ≤ 65535)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535) (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    jpeg_thumb_geom_jpeg_thumb_fit_w (AVal.int dw) (AVal.int dh) (AVal.int mw) (AVal.int mh) =
+      AVal.int (jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh) := by
+  have hb := p20_thumb_fit_bounds dw dh mw mh hdw0 hdw1 hdh0 hdh1 hmw0 hmw1 hmh0 hmh1
+  unfold jpeg_thumb_geom_jpeg_thumb_fit_w jpeg_thumb_geom_jpeg_thumb_fit_w_typed
+  have hp1_lo : 0 ≤ dw * mh := Int.mul_nonneg (by omega) (by omega)
+  have hp1_hi : dw * mh ≤ 65535 * 65535 := mul_le_prod (by omega) hdw1 (by omega) hmh1
+  have hp2_lo : 0 ≤ mw * dh := Int.mul_nonneg (by omega) (by omega)
+  have hp2_hi : mw * dh ≤ 65535 * 65535 := mul_le_prod (by omega) hmw1 (by omega) hdh1
+  have hgdw := in61_of_bounds dw (by omega) (by omega)
+  have hgdh := in61_of_bounds dh (by omega) (by omega)
+  have hgmw := in61_of_bounds mw (by omega) (by omega)
+  have hgmh := in61_of_bounds mh (by omega) (by omega)
+  have hfdw := isFix_of_bounds dw (by omega) (by omega)
+  have hfdh := isFix_of_bounds dh (by omega) (by omega)
+  have hfmw := isFix_of_bounds mw (by omega) (by omega)
+  have hfmh := isFix_of_bounds mh (by omega) (by omega)
+  have hn1 : decide (dw < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn2 : decide (dh < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn3 : decide (mw < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn4 : decide (mh < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  rw [wrap_id dw (by omega) (by omega), wrap_id dh (by omega) (by omega),
+      wrap_id mw (by omega) (by omega), wrap_id mh (by omega) (by omega), wrap_c 1]
+  have hbad_lt : aTruth (let x := aFxLt (AVal.int dw) (AVal.int 1); if aTruth x then x else
+      let x := aFxLt (AVal.int dh) (AVal.int 1); if aTruth x then x else
+      let x := aFxLt (AVal.int mw) (AVal.int 1); if aTruth x then x else
+      aFxLt (AVal.int mh) (AVal.int 1)) = false := by
+    simp only [aFxLt, hfdw, hfdh, hfmw, hfmh, isFix_c 1, Bool.and_self, ite_true,
+               hn1, hn2, hn3, hn4, aBool, Bool.false_eq_true, ite_false, aTruth]
+  simp only [aGuard, hgdw, hgdh, hgmw, hgmh, ite_true, hbad_lt, hn1, hn2, hn3, hn4,
+             Bool.false_or, Bool.false_eq_true, ite_false, dite_false]
+  by_cases hfit : dw ≤ mw ∧ dh ≤ mh
+  · have h1 : decide (dw ≤ mw) = true := by simp only [decide_eq_true_eq]; exact hfit.1
+    have h2 : decide (dh ≤ mh) = true := by simp only [decide_eq_true_eq]; exact hfit.2
+    simp only [aFxLe, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, h1, h2, aBool, aTruth,
+               Bool.and_self, dite_true, aRet61, hgdw]
+  · have h12 : (decide (dw ≤ mw) && decide (dh ≤ mh)) = false := by
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+    have h12_av : aTruth (if aTruth (aFxLe (AVal.int dw) (AVal.int mw)) then aFxLe (AVal.int dh) (AVal.int mh) else AVal.nil) = false := by
+      by_cases hw : dw ≤ mw
+      · have hdh : ¬(dh ≤ mh) := by omega
+        simp only [aFxLe, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hw, hdh, decide_true, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+      · simp only [aFxLe, hfdw, hfmw, Bool.and_self, ite_true, hw, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+    simp only [h12, h12_av, Bool.false_eq_true, dite_false, ite_false]
+    have hm1 := mul_id dw mh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hm2 := mul_id mw dh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hfm1 : aIsFix (dw * mh) = true := isFix_of_bounds _ (by omega) (by omega)
+    have hfm2 : aIsFix (mw * dh) = true := isFix_of_bounds _ (by omega) (by omega)
+    have hw1 : aFxWrap (dw * mh) = dw * mh := wrap_id (dw * mh) (by omega) (by omega)
+    have hw2 : aFxWrap (mw * dh) = mw * dh := wrap_id (mw * dh) (by omega) (by omega)
+    rw [hm1, hm2, hw1, hw2]
+    by_cases hge : dw * mh ≥ mw * dh
+    · simp only [aFxMul, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hm1, hm2, hw1, hw2,
+                 aFxGe, hfm1, hfm2, hge, decide_true, aBool, aTruth, dite_true, aRet61, hgmw]
+    · have hdh_ne : (dh == 0) = false := by
+        cases h : (dh == 0)
+        · rfl
+        · have : dh = 0 := eq_of_beq h; omega
+      have hdv := div_id (dw * mh) dh hp1_lo (by omega) hdh0 (by omega)
+      have hfdv : Int.fdiv (dw * mh) dh = (dw * mh) / dh := Int.fdiv_eq_ediv_of_nonneg (dw * mh) (by omega)
+      have hq_lo : 0 ≤ (dw * mh) / dh := Int.ediv_nonneg hp1_lo (by omega)
+      have hq_hi : (dw * mh) / dh ≤ dw * mh := Int.ediv_le_self dh hp1_lo
+      have hqw : aFxWrap ((dw * mh) / dh) = (dw * mh) / dh := wrap_id _ (by omega) (by omega)
+      have hqf : aIsFix ((dw * mh) / dh) = true := isFix_of_bounds _ (by omega) (by omega)
+      have hqg : aIn61 (AVal.int ((dw * mh) / dh)) = true := in61_of_bounds _ (by omega) (by omega)
+      have h1g : aIn61 (AVal.int 1) = true := in61_of_bounds 1 (by decide) (by decide)
+      rw [hdv, hqw]
+      simp only [aFxMul, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hm1, hm2, hw1, hw2,
+                 aFxGe, hfm1, hfm2, hge, decide_false, aBool, Bool.false_eq_true, aTruth, dite_false, ite_false,
+                 aFxDiv, hdh_ne, Bool.not_true, hfdv, hqw, aFxLt, hqf, isFix_c 1]
+      by_cases hlt : (dw * mh) / dh < 1
+      · simp only [hlt, decide_true, aBool, aTruth, ite_true, dite_true, aRet61, h1g]
+      · simp only [hlt, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false, dite_false, aRet61, hqg, ite_true]
+
+private theorem fit_h_aval_eq (dw dh mw mh : Int)
+    (hdw0 : 1 ≤ dw) (hdw1 : dw ≤ 65535) (hdh0 : 1 ≤ dh) (hdh1 : dh ≤ 65535)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535) (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    jpeg_thumb_geom_jpeg_thumb_fit_h (AVal.int dw) (AVal.int dh) (AVal.int mw) (AVal.int mh) =
+      AVal.int (jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh) := by
+  unfold jpeg_thumb_geom_jpeg_thumb_fit_h jpeg_thumb_geom_jpeg_thumb_fit_h_typed
+  have hp1_lo : 0 ≤ dw * mh := Int.mul_nonneg (by omega) (by omega)
+  have hp1_hi : dw * mh ≤ 65535 * 65535 := mul_le_prod (by omega) hdw1 (by omega) hmh1
+  have hp2_lo : 0 ≤ mw * dh := Int.mul_nonneg (by omega) (by omega)
+  have hp2_hi : mw * dh ≤ 65535 * 65535 := mul_le_prod (by omega) hmw1 (by omega) hdh1
+  have hp3_lo : 0 ≤ dh * mw := Int.mul_nonneg (by omega) (by omega)
+  have hp3_hi : dh * mw ≤ 65535 * 65535 := mul_le_prod (by omega) hdh1 (by omega) hmw1
+  have hgdw := in61_of_bounds dw (by omega) (by omega)
+  have hgdh := in61_of_bounds dh (by omega) (by omega)
+  have hgmw := in61_of_bounds mw (by omega) (by omega)
+  have hgmh := in61_of_bounds mh (by omega) (by omega)
+  have hfdw := isFix_of_bounds dw (by omega) (by omega)
+  have hfdh := isFix_of_bounds dh (by omega) (by omega)
+  have hfmw := isFix_of_bounds mw (by omega) (by omega)
+  have hfmh := isFix_of_bounds mh (by omega) (by omega)
+  have hn1 : decide (dw < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn2 : decide (dh < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn3 : decide (mw < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  have hn4 : decide (mh < 1) = false := by simp only [decide_eq_false_iff_not]; omega
+  rw [wrap_id dw (by omega) (by omega), wrap_id dh (by omega) (by omega),
+      wrap_id mw (by omega) (by omega), wrap_id mh (by omega) (by omega), wrap_c 1]
+  have hbad_lt : aTruth (let x := aFxLt (AVal.int dw) (AVal.int 1); if aTruth x then x else
+      let x := aFxLt (AVal.int dh) (AVal.int 1); if aTruth x then x else
+      let x := aFxLt (AVal.int mw) (AVal.int 1); if aTruth x then x else
+      aFxLt (AVal.int mh) (AVal.int 1)) = false := by
+    simp only [aFxLt, hfdw, hfdh, hfmw, hfmh, isFix_c 1, Bool.and_self, ite_true,
+               hn1, hn2, hn3, hn4, aBool, Bool.false_eq_true, ite_false, aTruth]
+  simp only [aGuard, hgdw, hgdh, hgmw, hgmh, ite_true, hbad_lt, hn1, hn2, hn3, hn4,
+             Bool.false_or, Bool.false_eq_true, ite_false, dite_false]
+  by_cases hfit : dw ≤ mw ∧ dh ≤ mh
+  · have h1 : decide (dw ≤ mw) = true := by simp only [decide_eq_true_eq]; exact hfit.1
+    have h2 : decide (dh ≤ mh) = true := by simp only [decide_eq_true_eq]; exact hfit.2
+    simp only [aFxLe, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, h1, h2, aBool, aTruth,
+               Bool.and_self, dite_true, aRet61, hgdh]
+  · have h12 : (decide (dw ≤ mw) && decide (dh ≤ mh)) = false := by
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+    have h12_av : aTruth (if aTruth (aFxLe (AVal.int dw) (AVal.int mw)) then aFxLe (AVal.int dh) (AVal.int mh) else AVal.nil) = false := by
+      by_cases hw : dw ≤ mw
+      · have hdh : ¬(dh ≤ mh) := by omega
+        simp only [aFxLe, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hw, hdh, decide_true, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+      · simp only [aFxLe, hfdw, hfmw, Bool.and_self, ite_true, hw, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+    simp only [h12, h12_av, Bool.false_eq_true, dite_false, ite_false]
+    have hm1 := mul_id dw mh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hm2 := mul_id mw dh (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hm3 := mul_id dh mw (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hfm1 : aIsFix (dw * mh) = true := isFix_of_bounds _ (by omega) (by omega)
+    have hfm2 : aIsFix (mw * dh) = true := isFix_of_bounds _ (by omega) (by omega)
+    have hfm3 : aIsFix (dh * mw) = true := isFix_of_bounds _ (by omega) (by omega)
+    have hw1 : aFxWrap (dw * mh) = dw * mh := wrap_id (dw * mh) (by omega) (by omega)
+    have hw2 : aFxWrap (mw * dh) = mw * dh := wrap_id (mw * dh) (by omega) (by omega)
+    have hw3 : aFxWrap (dh * mw) = dh * mw := wrap_id (dh * mw) (by omega) (by omega)
+    rw [hm1, hm2, hw1, hw2]
+    by_cases hge : dw * mh ≥ mw * dh
+    · have hdw_ne : (dw == 0) = false := by
+        cases h : (dw == 0)
+        · rfl
+        · have : dw = 0 := eq_of_beq h; omega
+      have hdv := div_id (dh * mw) dw hp3_lo (by omega) hdw0 (by omega)
+      have hfdv : Int.fdiv (dh * mw) dw = (dh * mw) / dw := Int.fdiv_eq_ediv_of_nonneg (dh * mw) (by omega)
+      have hq_lo : 0 ≤ (dh * mw) / dw := Int.ediv_nonneg hp3_lo (by omega)
+      have hq_hi : (dh * mw) / dw ≤ dh * mw := Int.ediv_le_self dw hp3_lo
+      have hqw : aFxWrap ((dh * mw) / dw) = (dh * mw) / dw := wrap_id _ (by omega) (by omega)
+      have hqf : aIsFix ((dh * mw) / dw) = true := isFix_of_bounds _ (by omega) (by omega)
+      have hqg : aIn61 (AVal.int ((dh * mw) / dw)) = true := in61_of_bounds _ (by omega) (by omega)
+      have h1g : aIn61 (AVal.int 1) = true := in61_of_bounds 1 (by decide) (by decide)
+      rw [hm3, hdv, hqw]
+      simp only [aFxMul, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hm1, hm2, hm3, hw1, hw2, hw3,
+                 aFxGe, hfm1, hfm2, hge, decide_true, aBool, aTruth, dite_true,
+                 aFxDiv, hfm3, hdw_ne, Bool.not_true, Bool.false_eq_true, ite_false, hfdv, hqw, aFxLt, hqf, isFix_c 1]
+      by_cases hlt : (dh * mw) / dw < 1
+      · simp only [hlt, decide_true, aBool, aTruth, ite_true, dite_true, aRet61, h1g]
+      · simp only [hlt, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false, dite_false, aRet61, hqg, ite_true]
+    · simp only [aFxMul, hfdw, hfdh, hfmw, hfmh, Bool.and_self, ite_true, hm1, hm2, hw1, hw2,
+                 aFxGe, hfm1, hfm2, hge, decide_false, aBool, Bool.false_eq_true, aTruth, dite_false, ite_false, aRet61, hgmh]
+
+theorem p20_choose_scale_covers_target (sw sh ori mw mh : Int) (auto_ori : Bool)
+    (hsw0 : 1 ≤ sw) (hsw1 : sw ≤ 65535)
+    (hsh0 : 1 ≤ sh) (hsh1 : sh ≤ 65535)
+    (ho0 : 0 ≤ ori) (ho1 : ori ≤ 8)
+    (hmw0 : 1 ≤ mw) (hmw1 : mw ≤ 65535)
+    (hmh0 : 1 ≤ mh) (hmh1 : mh ≤ 65535) :
+    let swap := auto_ori && decide (5 ≤ ori) && decide (ori ≤ 8)
+    let dw := if swap then sh else sw
+    let dh := if swap then sw else sh
+    let tw := jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh
+    let th := jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh
+    let ao : AVal := if auto_ori then aTrue else AVal.nil
+    ∃ s : Int,
+      jpeg_thumb_geom_jpeg_choose_scale (AVal.int sw) (AVal.int sh) (AVal.int ori) ao (AVal.int mw) (AVal.int mh) = AVal.int s ∧
+      jpeg_thumb_geom_jpeg_scale_ok_p_typed s = true ∧
+      (dw + (s - 1)) / s ≥ tw ∧ (dh + (s - 1)) / s ≥ th := by
+  dsimp only []
+  let swap := auto_ori && decide (5 ≤ ori) && decide (ori ≤ 8)
+  let dw := if swap then sh else sw
+  let dh := if swap then sw else sh
+  let tw := jpeg_thumb_geom_jpeg_thumb_fit_w_typed dw dh mw mh
+  let th := jpeg_thumb_geom_jpeg_thumb_fit_h_typed dw dh mw mh
+  have hdw0 : 1 ≤ dw := by dsimp [dw]; split <;> omega
+  have hdw1 : dw ≤ 65535 := by dsimp [dw]; split <;> omega
+  have hdh0 : 1 ≤ dh := by dsimp [dh]; split <;> omega
+  have hdh1 : dh ≤ 65535 := by dsimp [dh]; split <;> omega
+  have hfit := p20_thumb_fit_bounds dw dh mw mh hdw0 hdw1 hdh0 hdh1 hmw0 hmw1 hmh0 hmh1
+  have htw_fix : aIsFix tw = true := isFix_of_bounds tw (by omega) (by omega)
+  have hth_fix : aIsFix th = true := isFix_of_bounds th (by omega) (by omega)
+  have hsd8w := (p20_scaled_dim_bounds dw 8 hdw0 hdw1 (by decide) (by decide) (by decide)).1
+  have hsd8h := (p20_scaled_dim_bounds dh 8 hdh0 hdh1 (by decide) (by decide) (by decide)).1
+  have hsd4w := (p20_scaled_dim_bounds dw 4 hdw0 hdw1 (by decide) (by decide) (by decide)).1
+  have hsd4h := (p20_scaled_dim_bounds dh 4 hdh0 hdh1 (by decide) (by decide) (by decide)).1
+  have hsd2w := (p20_scaled_dim_bounds dw 2 hdw0 hdw1 (by decide) (by decide) (by decide)).1
+  have hsd2h := (p20_scaled_dim_bounds dh 2 hdh0 hdh1 (by decide) (by decide) (by decide)).1
+  have hswap_av : aTruth (if aTruth (if auto_ori then aTrue else AVal.nil) then
+      if aTruth (aFxGe (AVal.int ori) (AVal.int 5)) then aFxLe (AVal.int ori) (AVal.int 8) else AVal.nil
+      else AVal.nil) = swap := by
+    have hfo := isFix_of_bounds ori (by omega) (by omega)
+    cases auto_ori
+    · simp only [swap, Bool.false_and, Bool.false_eq_true, ite_false, aTruth]
+    · simp only [swap, Bool.true_and, ite_true, aTruth, aFxGe, aFxLe, hfo, isFix_c 5, isFix_c 8, Bool.and_self]
+      by_cases h5 : 5 ≤ ori
+      · have h5' : ori ≥ 5 := by omega
+        have h8 : ori ≤ 8 := ho1
+        simp only [h5, h5', h8, decide_true, aBool, aTruth, ite_true, Bool.and_self]
+      · have h5' : ¬(ori ≥ 5) := by omega
+        simp only [h5, h5', decide_false, aBool, Bool.false_eq_true, aTruth, ite_false, Bool.false_and]
+  have hbad_av : aTruth (let x := aFxLe (AVal.int sw) (AVal.int 0); if aTruth x then x else
+      let x := aFxLe (AVal.int sh) (AVal.int 0); if aTruth x then x else
+      let x := aFxLe (AVal.int mw) (AVal.int 0); if aTruth x then x else
+      let x := aFxLe (AVal.int mh) (AVal.int 0); if aTruth x then x else
+      let x := aFxGt (AVal.int sw) (AVal.int 65535); if aTruth x then x else
+      let x := aFxGt (AVal.int sh) (AVal.int 65535); if aTruth x then x else
+      let x := aFxGt (AVal.int mw) (AVal.int 65535); if aTruth x then x else
+      aFxGt (AVal.int mh) (AVal.int 65535)) = false := by
+    have hfsw := isFix_of_bounds sw (by omega) (by omega)
+    have hfsh := isFix_of_bounds sh (by omega) (by omega)
+    have hfmw := isFix_of_bounds mw (by omega) (by omega)
+    have hfmh := isFix_of_bounds mh (by omega) (by omega)
+    have c1 : decide (sw ≤ 0) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c2 : decide (sh ≤ 0) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c3 : decide (mw ≤ 0) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c4 : decide (mh ≤ 0) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c5 : decide (sw > 65535) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c6 : decide (sh > 65535) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c7 : decide (mw > 65535) = false := by simp only [decide_eq_false_iff_not]; omega
+    have c8 : decide (mh > 65535) = false := by simp only [decide_eq_false_iff_not]; omega
+    simp only [aFxLe, aFxGt, hfsw, hfsh, hfmw, hfmh, isFix_c 0, isFix_c 65535, Bool.and_self,
+               ite_true, c1, c2, c3, c4, c5, c6, c7, c8, aBool, Bool.false_eq_true, aTruth, ite_false]
+  have hdw_av : (if swap = true then AVal.int sh else AVal.int sw) = AVal.int dw := by
+    dsimp [dw]; split <;> rfl
+  have hdh_av : (if swap = true then AVal.int sw else AVal.int sh) = AVal.int dh := by
+    dsimp [dh]; split <;> rfl
+  have hgsw := in61_of_bounds sw (by omega) (by omega)
+  have hgsh := in61_of_bounds sh (by omega) (by omega)
+  have hgo := in61_of_bounds ori (by omega) (by omega)
+  have hgmw := in61_of_bounds mw (by omega) (by omega)
+  have hgmh := in61_of_bounds mh (by omega) (by omega)
+  have hfw := fit_w_aval_eq dw dh mw mh hdw0 hdw1 hdh0 hdh1 hmw0 hmw1 hmh0 hmh1
+  have hfh := fit_h_aval_eq dw dh mw mh hdw0 hdw1 hdh0 hdh1 hmw0 hmw1 hmh0 hmh1
+  have hf8w : aIsFix ((dw + (8 - 1)) / 8) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hf8h : aIsFix ((dh + (8 - 1)) / 8) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hf4w : aIsFix ((dw + (4 - 1)) / 4) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hf4h : aIsFix ((dh + (4 - 1)) / 4) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hf2w : aIsFix ((dw + (2 - 1)) / 2) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hf2h : aIsFix ((dh + (2 - 1)) / 2) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hg8 : aIn61 (AVal.int 8) = true := in61_of_bounds 8 (by decide) (by decide)
+  have hg4 : aIn61 (AVal.int 4) = true := in61_of_bounds 4 (by decide) (by decide)
+  have hg2 : aIn61 (AVal.int 2) = true := in61_of_bounds 2 (by decide) (by decide)
+  have hg1 : aIn61 (AVal.int 1) = true := in61_of_bounds 1 (by decide) (by decide)
+  have hstep : jpeg_thumb_geom_jpeg_choose_scale (AVal.int sw) (AVal.int sh) (AVal.int ori)
+      (if auto_ori then aTrue else AVal.nil) (AVal.int mw) (AVal.int mh) =
+      aRet61 (if aTruth (if aTruth (aFxGe (AVal.int ((dw + (8 - 1)) / 8)) (AVal.int tw))
+                         then aFxGe (AVal.int ((dh + (8 - 1)) / 8)) (AVal.int th) else AVal.nil)
+              then AVal.int 8
+              else if aTruth (if aTruth (aFxGe (AVal.int ((dw + (4 - 1)) / 4)) (AVal.int tw))
+                              then aFxGe (AVal.int ((dh + (4 - 1)) / 4)) (AVal.int th) else AVal.nil)
+              then AVal.int 4
+              else if aTruth (if aTruth (aFxGe (AVal.int ((dw + (2 - 1)) / 2)) (AVal.int tw))
+                              then aFxGe (AVal.int ((dh + (2 - 1)) / 2)) (AVal.int th) else AVal.nil)
+              then AVal.int 2
+              else AVal.int 1) := by
+    unfold jpeg_thumb_geom_jpeg_choose_scale
+    simp only [aGuard, hgsw, hgsh, hgo, hgmw, hgmh, ite_true]
+    rw [hbad_av]
+    simp only [Bool.false_eq_true, ite_false]
+    rw [hswap_av]
+    simp only [hdw_av, hdh_av, hfw, hfh, hsd8w, hsd8h, hsd4w, hsd4h, hsd2w, hsd2h]
+    rfl
+  by_cases h8 : (dw + (8 - 1)) / 8 ≥ tw ∧ (dh + (8 - 1)) / 8 ≥ th
+  · refine ⟨8, ?_, by decide, h8.1, h8.2⟩
+    rw [hstep]
+    simp only [aFxGe, hf8w, hf8h, htw_fix, hth_fix, Bool.and_self, ite_true, h8.1, h8.2, decide_true, aBool, aTruth, aRet61, hg8]
+  · have h8f : aTruth (if aTruth (aFxGe (AVal.int ((dw + (8 - 1)) / 8)) (AVal.int tw)) then
+        aFxGe (AVal.int ((dh + (8 - 1)) / 8)) (AVal.int th) else AVal.nil) = false := by
+      by_cases hw : (dw + (8 - 1)) / 8 ≥ tw
+      · have hh : ¬((dh + (8 - 1)) / 8 ≥ th) := by omega
+        simp only [aFxGe, hf8w, hf8h, htw_fix, hth_fix, Bool.and_self, ite_true, hw, hh, decide_true, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+      · simp only [aFxGe, hf8w, htw_fix, Bool.and_self, ite_true, hw, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+    by_cases h4 : (dw + (4 - 1)) / 4 ≥ tw ∧ (dh + (4 - 1)) / 4 ≥ th
+    · refine ⟨4, ?_, by decide, h4.1, h4.2⟩
+      rw [hstep, h8f]
+      simp only [Bool.false_eq_true, ite_false, aFxGe, hf4w, hf4h, htw_fix, hth_fix, Bool.and_self, ite_true, h4.1, h4.2, decide_true, aBool, aTruth, aRet61, hg4]
+    · have h4f : aTruth (if aTruth (aFxGe (AVal.int ((dw + (4 - 1)) / 4)) (AVal.int tw)) then
+          aFxGe (AVal.int ((dh + (4 - 1)) / 4)) (AVal.int th) else AVal.nil) = false := by
+        by_cases hw : (dw + (4 - 1)) / 4 ≥ tw
+        · have hh : ¬((dh + (4 - 1)) / 4 ≥ th) := by omega
+          simp only [aFxGe, hf4w, hf4h, htw_fix, hth_fix, Bool.and_self, ite_true, hw, hh, decide_true, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+        · simp only [aFxGe, hf4w, htw_fix, Bool.and_self, ite_true, hw, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+      by_cases h2 : (dw + (2 - 1)) / 2 ≥ tw ∧ (dh + (2 - 1)) / 2 ≥ th
+      · refine ⟨2, ?_, by decide, h2.1, h2.2⟩
+        rw [hstep, h8f, h4f]
+        simp only [Bool.false_eq_true, ite_false, aFxGe, hf2w, hf2h, htw_fix, hth_fix, Bool.and_self, ite_true, h2.1, h2.2, decide_true, aBool, aTruth, aRet61, hg2]
+      · have h2f : aTruth (if aTruth (aFxGe (AVal.int ((dw + (2 - 1)) / 2)) (AVal.int tw)) then
+            aFxGe (AVal.int ((dh + (2 - 1)) / 2)) (AVal.int th) else AVal.nil) = false := by
+          by_cases hw : (dw + (2 - 1)) / 2 ≥ tw
+          · have hh : ¬((dh + (2 - 1)) / 2 ≥ th) := by omega
+            simp only [aFxGe, hf2w, hf2h, htw_fix, hth_fix, Bool.and_self, ite_true, hw, hh, decide_true, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+          · simp only [aFxGe, hf2w, htw_fix, Bool.and_self, ite_true, hw, decide_false, aBool, Bool.false_eq_true, aTruth, ite_false]
+        have htw_le : tw ≤ dw := hfit.2.1
+        have hth_le : th ≤ dh := hfit.2.2.2.2.1
+        refine ⟨1, ?_, by decide, ?_, ?_⟩
+        · rw [hstep, h8f, h4f, h2f]
+          simp only [Bool.false_eq_true, ite_false, aRet61, hg1, ite_true]
+        · simp only [Int.sub_self, Int.add_zero, Int.ediv_one]; exact htw_le
+        · simp only [Int.sub_self, Int.add_zero, Int.ediv_one]; exact hth_le
+
+theorem p20_choose_scale_nonpos_fallback (sw sh ori mw mh : Int) (auto_ori : Bool)
+    (hsw0 : -1152921504606846976 ≤ sw) (hsw1 : sw < 1152921504606846976)
+    (hsh0 : -1152921504606846976 ≤ sh) (hsh1 : sh < 1152921504606846976)
+    (ho0 : -1152921504606846976 ≤ ori) (ho1 : ori < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mw) (hmw1 : mw < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ mh) (hmh1 : mh < 1152921504606846976)
+    (hbad : mw ≤ 0 ∨ mh ≤ 0) :
+    let ao : AVal := if auto_ori then aTrue else AVal.nil
+    jpeg_thumb_geom_jpeg_choose_scale (AVal.int sw) (AVal.int sh) (AVal.int ori) ao (AVal.int mw) (AVal.int mh) = AVal.int 1 := by
+  dsimp only []
+  unfold jpeg_thumb_geom_jpeg_choose_scale
+  have hgsw := in61_of_bounds sw hsw0 hsw1
+  have hgsh := in61_of_bounds sh hsh0 hsh1
+  have hgo := in61_of_bounds ori ho0 ho1
+  have hgmw := in61_of_bounds mw hmw0 hmw1
+  have hgmh := in61_of_bounds mh hmh0 hmh1
+  have hfsw := isFix_of_bounds sw hsw0 hsw1
+  have hfsh := isFix_of_bounds sh hsh0 hsh1
+  have hfmw := isFix_of_bounds mw hmw0 hmw1
+  have hfmh := isFix_of_bounds mh hmh0 hmh1
+  have hg1 : aIn61 (AVal.int 1) = true := in61_of_bounds 1 (by decide) (by decide)
+  simp only [aGuard, hgsw, hgsh, hgo, hgmw, hgmh, ite_true]
+  by_cases c1 : sw ≤ 0
+  · simp only [aFxLe, hfsw, isFix_c 0, Bool.and_self, ite_true, c1, decide_true, aBool, aTruth, aRet61, hg1]
+  · by_cases c2 : sh ≤ 0
+    · simp only [aFxLe, hfsw, hfsh, isFix_c 0, Bool.and_self, ite_true, c1, c2, decide_false, decide_true, aBool, Bool.false_eq_true, aTruth, ite_false, aRet61, hg1]
+    · rcases hbad with c3 | c4
+      · simp only [aFxLe, hfsw, hfsh, hfmw, isFix_c 0, Bool.and_self, ite_true, c1, c2, c3, decide_false, decide_true, aBool, Bool.false_eq_true, aTruth, ite_false, aRet61, hg1]
+      · by_cases c3 : mw ≤ 0
+        · simp only [aFxLe, hfsw, hfsh, hfmw, isFix_c 0, Bool.and_self, ite_true, c1, c2, c3, decide_false, decide_true, aBool, Bool.false_eq_true, aTruth, ite_false, aRet61, hg1]
+        · simp only [aFxLe, hfsw, hfsh, hfmw, hfmh, isFix_c 0, Bool.and_self, ite_true, c1, c2, c3, c4, decide_false, decide_true, aBool, Bool.false_eq_true, aTruth, ite_false, aRet61, hg1]
+
+-- ===========================================================================
+-- P21: Tiled Progressive JPEG (SOF2), VP8, and VP8L Region Admission
+-- ===========================================================================
+
+private theorem dite_false_eq_true {P : Prop} [Decidable P] {f : P → Bool}
+    (h : (if hp : P then f hp else false) = true) : ∃ hp : P, f hp = true := by
+  by_cases hp : P
+  · simp only [hp, dite_true] at h; exact ⟨hp, h⟩
+  · simp only [hp, dite_false] at h; cases h
+
+theorem p21_prog_work_ok_exact (iw mv tblks nf mwb : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hmv0 : -1152921504606846976 ≤ mv) (hmv1 : mv < 1152921504606846976)
+    (htb0 : -1152921504606846976 ≤ tblks) (htb1 : tblks < 1152921504606846976)
+    (hnf0 : -1152921504606846976 ≤ nf) (hnf1 : nf < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mwb) (hmw1 : mwb < 1152921504606846976) :
+    jpeg_thumb_geom_tile_prog_work_ok_p_typed iw mv tblks nf mwb = true →
+      ((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf + 132 * tblks ≤ mwb := by
+  intro hok
+  unfold jpeg_thumb_geom_tile_prog_work_ok_p_typed at hok
+  rw [wrap_id iw hiw0 hiw1, wrap_id mv hmv0 hmv1, wrap_id tblks htb0 htb1,
+      wrap_id nf hnf0 hnf1, wrap_id mwb hmw0 hmw1,
+      wrap_c 1, wrap_c 3, wrap_c 4, wrap_c 0, wrap_c 65535, wrap_c 16777212, wrap_c 1073741824] at hok
+  have ⟨hiw_lo, hok⟩ := dite_false_eq_true hok
+  have ⟨hiw_hi, hok⟩ := dite_false_eq_true hok
+  have ⟨hmv_lo, hok⟩ := dite_false_eq_true hok
+  have ⟨hmv_hi, hok⟩ := dite_false_eq_true hok
+  have ⟨htb_lo, hok⟩ := dite_false_eq_true hok
+  have ⟨htb_hi, hok⟩ := dite_false_eq_true hok
+  have ⟨hnf_v, hok⟩ := dite_false_eq_true hok
+  have ⟨hmw_lo, hok⟩ := dite_false_eq_true hok
+  have ⟨hmw_hi, hok⟩ := dite_false_eq_true hok
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at hnf_v
+  have hnf_b : 1 ≤ nf ∧ nf ≤ 4 := by omega
+  have hscr_lo : 0 ≤ (iw + 32) * (12 * (8 * mv + 4)) := Int.mul_nonneg (by omega) (by omega)
+  have hscr_hi : (iw + 32) * (12 * (8 * mv + 4)) ≤ 65567 * (12 * 36) :=
+    mul_le_prod (by omega) (by omega) (by omega) (by omega)
+  have hscr_eq : jpeg_thumb_geom_tile_jpeg_scratch_bytes_typed iw mv =
+      (iw + 32) * (12 * (8 * mv + 4)) + 393216 := by
+    unfold jpeg_thumb_geom_tile_jpeg_scratch_bytes_typed
+    rw [add_id iw 32 hiw0 hiw1 (by decide) (by decide) (by omega) (by omega),
+        mul_id 8 mv (by decide) (by decide) hmv0 hmv1 (by omega) (by omega),
+        add_id (8 * mv) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 12 (8 * mv + 4) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (iw + 32) (12 * (8 * mv + 4)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id ((iw + 32) * (12 * (8 * mv + 4))) 393216 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  have hbase_eq : aFxAddInt (jpeg_thumb_geom_tile_jpeg_scratch_bytes_typed iw mv) (aFxMulInt 16 nf) =
+      ((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf := by
+    rw [hscr_eq, mul_id 16 nf (by decide) (by decide) hnf0 hnf1 (by omega) (by omega),
+        add_id ((iw + 32) * (12 * (8 * mv + 4)) + 393216) (16 * nf) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  dsimp only [] at hok
+  rw [hbase_eq] at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨hble, htle⟩
+  rw [wrap_id (((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf) (by omega) (by omega)] at hble
+  have hsub_eq : aFxSubInt mwb (((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf) =
+      mwb - (((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf) :=
+    sub_id _ _ hmw0 hmw1 (by omega) (by omega) (by omega) (by omega)
+  have hdiv_eq : aFxDivInt (mwb - (((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf)) 132 =
+      (mwb - (((iw + 32) * (12 * (8 * mv + 4)) + 393216) + 16 * nf)) / 132 :=
+    div_id _ 132 (by omega) (by omega) (by decide) (by decide)
+  rw [hsub_eq, hdiv_eq, wrap_id _ (by omega) (by omega)] at htle
+  omega
+
+theorem p21_vp8_mb_end_covers_luma_and_chroma_halo (h y0 y1 y : Int)
+    (hh0 : 1 ≤ h) (hh1 : h ≤ 16383)
+    (hy0 : 0 ≤ y0) (hylt : y0 < y1) (hy1 : y1 ≤ h)
+    (hy_lo : y0 ≤ y) (hy_hi : y < y1) :
+    let mb_end := media_tile_geom_tile_vp8_mb_end_typed h y1
+    1 ≤ mb_end ∧ mb_end ≤ (h + 15) / 16 ∧
+      (if y + 3 < h - 1 then y + 3 else h - 1) < mb_end * 16 ∧
+      (if (y + 1) / 2 + 3 < (h + 1) / 2 - 1 then (y + 1) / 2 + 3 else (h + 1) / 2 - 1) < mb_end * 8 := by
+  dsimp only []
+  unfold media_tile_geom_tile_vp8_mb_end_typed
+  rw [add_id h 15 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      div_id (h + 15) 16 (by omega) (by omega) (by decide) (by decide),
+      add_id y1 22 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      div_id (y1 + 22) 16 (by omega) (by omega) (by decide) (by decide)]
+  dsimp only []
+  rw [wrap_id ((y1 + 22) / 16) (by omega) (by omega), wrap_id ((h + 15) / 16) (by omega) (by omega)]
+  by_cases hlt : (y1 + 22) / 16 < (h + 15) / 16
+  · simp only [hlt, dite_true]
+    refine ⟨by omega, by omega, ?_, ?_⟩
+    · split <;> omega
+    · split <;> omega
+  · simp only [hlt, dite_false]
+    refine ⟨by omega, by omega, ?_, ?_⟩
+    · split <;> omega
+    · split <;> omega
+
+theorem p21_vp8_work_ok_exact (mb_w mb_end mwb : Int)
+    (hw0 : -1152921504606846976 ≤ mb_w) (hw1 : mb_w < 1152921504606846976)
+    (he0 : -1152921504606846976 ≤ mb_end) (he1 : mb_end < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ mwb) (hm1 : mwb < 1152921504606846976) :
+    media_tile_geom_tile_vp8_work_ok_p (AVal.int mb_w) (AVal.int mb_end) (AVal.int mwb) = aTrue →
+      mb_w * (mb_end * 388 + 408) + 65536 ≤ mwb := by
+  intro hok
+  unfold media_tile_geom_tile_vp8_work_ok_p at hok
+  have hgw := in61_of_bounds mb_w hw0 hw1
+  have hge := in61_of_bounds mb_end he0 he1
+  have hgm := in61_of_bounds mwb hm0 hm1
+  have hfw := isFix_of_bounds mb_w hw0 hw1
+  have hfe := isFix_of_bounds mb_end he0 he1
+  have hfm := isFix_of_bounds mwb hm0 hm1
+  simp only [aGuard, hgw, hge, hgm, ite_true] at hok
+  have ⟨h1, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h2, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h3, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h4, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h5, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h6, h7⟩ := ite_nil_eq_aTrue hok
+  simp only [aFxGe, aFxLe, hfw, hfe, hfm, isFix_c 1, isFix_c 1024, isFix_c 65536, isFix_c 67108864,
+             Bool.and_self, ite_true] at h1 h2 h3 h4 h5 h6
+  have hmbw_lo : 1 ≤ mb_w := by have := aTruth_aBool_eq_true h1; simp only [decide_eq_true_eq] at this; omega
+  have hmbw_hi : mb_w ≤ 1024 := by have := aTruth_aBool_eq_true h2; simp only [decide_eq_true_eq] at this; omega
+  have hmbe_lo : 1 ≤ mb_end := by have := aTruth_aBool_eq_true h3; simp only [decide_eq_true_eq] at this; omega
+  have hmbe_hi : mb_end ≤ 1024 := by have := aTruth_aBool_eq_true h4; simp only [decide_eq_true_eq] at this; omega
+  have hmwb_lo : 65536 ≤ mwb := by have := aTruth_aBool_eq_true h5; simp only [decide_eq_true_eq] at this; omega
+  have hmwb_hi : mwb ≤ 67108864 := by have := aTruth_aBool_eq_true h6; simp only [decide_eq_true_eq] at this; omega
+  have hm_eq : aFxMulInt mb_end 388 = mb_end * 388 :=
+    mul_id mb_end 388 he0 he1 (by decide) (by decide) (by omega) (by omega)
+  have hm_fix : aIsFix (mb_end * 388) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hp_eq : aFxAddInt (mb_end * 388) 408 = mb_end * 388 + 408 :=
+    add_id (mb_end * 388) 408 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hp_fix : aIsFix (mb_end * 388 + 408) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hp_ne : ((mb_end * 388 + 408) == 0) = false := by
+    cases h : ((mb_end * 388 + 408) == 0)
+    · rfl
+    · have : mb_end * 388 + 408 = 0 := eq_of_beq h; omega
+  have hs_eq : aFxSubInt mwb 65536 = mwb - 65536 :=
+    sub_id mwb 65536 hm0 hm1 (by decide) (by decide) (by omega) (by omega)
+  have hs_fix : aIsFix (mwb - 65536) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hfd_b := fdiv_nonneg_bounds (mwb - 65536) (mb_end * 388 + 408) (by omega) (by omega)
+  have hfd_wrap : aFxWrap (Int.fdiv (mwb - 65536) (mb_end * 388 + 408)) =
+      Int.fdiv (mwb - 65536) (mb_end * 388 + 408) := wrap_id _ (by omega) (by omega)
+  have hfd_fix : aIsFix (Int.fdiv (mwb - 65536) (mb_end * 388 + 408)) = true :=
+    isFix_of_bounds _ (by omega) (by omega)
+  simp only [aFxMul, aFxAdd, aFxSub, hfe, hfm, isFix_c 388, isFix_c 408, isFix_c 65536,
+             Bool.and_self, ite_true, hm_eq, hm_fix, hp_eq, hs_eq,
+             aFxDiv, hs_fix, hp_fix, hp_ne, Bool.not_true, Bool.false_eq_true, ite_false,
+             hfd_wrap, aFxLe, hfw, hfd_fix, aBool_eq_aTrue_iff, decide_eq_true_eq] at h7
+  rw [Int.fdiv_eq_ediv_of_nonneg (mwb - 65536) (by omega)] at h7
+  have hmul_le : mb_w * (mb_end * 388 + 408) ≤ mwb - 65536 :=
+    mul_le_of_le_ediv (by omega) h7
+  omega
+
+theorem p21_vp8l_work_ok_exact (w h mwb : Int) (may_unbundle : Bool)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ mwb) (hm1 : mwb < 1152921504606846976) :
+    let mu : AVal := if may_unbundle then aTrue else AVal.nil
+    media_tile_geom_tile_vp8l_work_ok_p (AVal.int w) (AVal.int h) mu (AVal.int mwb) = aTrue →
+      (if may_unbundle then 8 else 4) * (w * h) + 12 * (((w + 3) / 4) * ((h + 3) / 4)) + 655360 ≤ mwb := by
+  dsimp only []
+  intro hok
+  unfold media_tile_geom_tile_vp8l_work_ok_p at hok
+  have hgw := in61_of_bounds w hw0 hw1
+  have hgh := in61_of_bounds h hh0 hh1
+  have hgm := in61_of_bounds mwb hm0 hm1
+  have hfw := isFix_of_bounds w hw0 hw1
+  have hfh := isFix_of_bounds h hh0 hh1
+  have hfm := isFix_of_bounds mwb hm0 hm1
+  simp only [aGuard, hgw, hgh, hgm, ite_true] at hok
+  have ⟨h1, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h2, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h3, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h4, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h5, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h6, h7⟩ := ite_nil_eq_aTrue hok
+  simp only [aFxGe, aFxLe, hfw, hfh, hfm, isFix_c 1, isFix_c 16384, isFix_c 655360, isFix_c 67108864,
+             Bool.and_self, ite_true] at h1 h2 h3 h4 h5 h6
+  have hw_lo : 1 ≤ w := by have := aTruth_aBool_eq_true h1; simp only [decide_eq_true_eq] at this; omega
+  have hw_hi : w ≤ 16384 := by have := aTruth_aBool_eq_true h2; simp only [decide_eq_true_eq] at this; omega
+  have hh_lo : 1 ≤ h := by have := aTruth_aBool_eq_true h3; simp only [decide_eq_true_eq] at this; omega
+  have hh_hi : h ≤ 16384 := by have := aTruth_aBool_eq_true h4; simp only [decide_eq_true_eq] at this; omega
+  have hm_lo : 655360 ≤ mwb := by have := aTruth_aBool_eq_true h5; simp only [decide_eq_true_eq] at this; omega
+  have hm_hi : mwb ≤ 67108864 := by have := aTruth_aBool_eq_true h6; simp only [decide_eq_true_eq] at this; omega
+  have hsw_add : aFxAddInt w 3 = w + 3 := add_id w 3 hw0 hw1 (by decide) (by decide) (by omega) (by omega)
+  have hsh_add : aFxAddInt h 3 = h + 3 := add_id h 3 hh0 hh1 (by decide) (by decide) (by omega) (by omega)
+  have hsw_f : aIsFix (w + 3) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hsh_f : aIsFix (h + 3) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hsw_d : Int.fdiv (w + 3) 4 = (w + 3) / 4 := Int.fdiv_eq_ediv_of_nonneg (w + 3) (by omega)
+  have hsh_d : Int.fdiv (h + 3) 4 = (h + 3) / 4 := Int.fdiv_eq_ediv_of_nonneg (h + 3) (by omega)
+  have hsw_w : aFxWrap ((w + 3) / 4) = (w + 3) / 4 := wrap_id _ (by omega) (by omega)
+  have hsh_w : aFxWrap ((h + 3) / 4) = (h + 3) / 4 := wrap_id _ (by omega) (by omega)
+  have hsw_fx : aIsFix ((w + 3) / 4) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hsh_fx : aIsFix ((h + 3) / 4) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hsp_lo : 0 ≤ ((w + 3) / 4) * ((h + 3) / 4) := Int.mul_nonneg (by omega) (by omega)
+  have hsp_hi : ((w + 3) / 4) * ((h + 3) / 4) ≤ 4096 * 4096 := mul_le_prod (by omega) (by omega) (by omega) (by omega)
+  have hsp_eq : aFxMulInt ((w + 3) / 4) ((h + 3) / 4) = ((w + 3) / 4) * ((h + 3) / 4) :=
+    mul_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have hsp_fx : aIsFix (((w + 3) / 4) * ((h + 3) / 4)) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hsb_eq : aFxMulInt 12 (((w + 3) / 4) * ((h + 3) / 4)) = 12 * (((w + 3) / 4) * ((h + 3) / 4)) :=
+    mul_id 12 _ (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+  have hsb_fx : aIsFix (12 * (((w + 3) / 4) * ((h + 3) / 4))) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hfix_eq : aFxAddInt (12 * (((w + 3) / 4) * ((h + 3) / 4))) 655360 =
+      12 * (((w + 3) / 4) * ((h + 3) / 4)) + 655360 :=
+    add_id _ 655360 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hfix_fx : aIsFix (12 * (((w + 3) / 4) * ((h + 3) / 4)) + 655360) = true :=
+    isFix_of_bounds _ (by omega) (by omega)
+  have hbpp_av : (if aTruth (if may_unbundle then aTrue else AVal.nil) then AVal.int 8 else AVal.int 4) =
+      AVal.int (if may_unbundle then 8 else 4) := by cases may_unbundle <;> rfl
+  let fixed : Int := 12 * (((w + 3) / 4) * ((h + 3) / 4)) + 655360
+  let bpp : Int := if may_unbundle then 8 else 4
+  have hbpp_pos : 1 ≤ bpp := by cases may_unbundle <;> simp [bpp]
+  have hbpp_hi : bpp ≤ 8 := by cases may_unbundle <;> simp [bpp]
+  have hbpp_fx : aIsFix bpp = true := isFix_of_bounds bpp (by omega) (by omega)
+  have hbpp_ne : (bpp == 0) = false := by cases may_unbundle <;> decide
+  have hh_ne : (h == 0) = false := by
+    cases h0 : (h == 0)
+    · rfl
+    · have : h = 0 := eq_of_beq h0; omega
+  have h4_ne : ((4 : Int) == 0) = false := by decide
+  simp only [aFxAdd, aFxDiv, aFxMul, hfw, hfh, isFix_c 3, isFix_c 4, isFix_c 12, isFix_c 655360,
+             Bool.and_self, ite_true, hsw_add, hsh_add, hsw_f, hsh_f, h4_ne, Bool.not_true,
+             Bool.false_eq_true, ite_false, hsw_d, hsh_d, hsw_w, hsh_w, hsw_fx, hsh_fx,
+             hsp_eq, hsp_fx, hsb_eq, hsb_fx, hfix_eq, hbpp_av] at h7
+  have ⟨hfix_le_av, hdiv_av⟩ := ite_nil_eq_aTrue h7
+  simp only [aFxLe, hfix_fx, hfm, Bool.and_self, ite_true] at hfix_le_av
+  have hfix_le : fixed ≤ mwb := by
+    have := aTruth_aBool_eq_true hfix_le_av; simp only [decide_eq_true_eq] at this; exact this
+  have hsub_eq : aFxSubInt mwb fixed = mwb - fixed :=
+    sub_id mwb fixed hm0 hm1 (by omega) (by omega) (by omega) (by omega)
+  have hsub_fx : aIsFix (mwb - fixed) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hd1_b := fdiv_nonneg_bounds (mwb - fixed) bpp (by omega) hbpp_pos
+  have hd1_e : Int.fdiv (mwb - fixed) bpp = (mwb - fixed) / bpp :=
+    Int.fdiv_eq_ediv_of_nonneg (mwb - fixed) (by omega)
+  have hd1_w : aFxWrap ((mwb - fixed) / bpp) = (mwb - fixed) / bpp := wrap_id _ (by omega) (by omega)
+  have hd1_fx : aIsFix ((mwb - fixed) / bpp) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hd2_b := fdiv_nonneg_bounds ((mwb - fixed) / bpp) h (by omega) hh_lo
+  have hd2_e : Int.fdiv ((mwb - fixed) / bpp) h = ((mwb - fixed) / bpp) / h :=
+    Int.fdiv_eq_ediv_of_nonneg _ (by omega)
+  have hd2_w : aFxWrap (((mwb - fixed) / bpp) / h) = ((mwb - fixed) / bpp) / h := wrap_id _ (by omega) (by omega)
+  have hd2_fx : aIsFix (((mwb - fixed) / bpp) / h) = true := isFix_of_bounds _ (by omega) (by omega)
+  dsimp only [fixed, bpp] at hsub_eq hsub_fx hd1_e hd1_w hd1_fx hd2_e hd2_w hd2_fx hbpp_fx hbpp_ne
+  simp only [aFxSub, hfm, hfix_fx, Bool.and_self, ite_true, hsub_eq,
+             aFxDiv, hsub_fx, hbpp_fx, hbpp_ne, Bool.not_true, Bool.false_eq_true, ite_false,
+             hd1_e, hd1_w, hd1_fx, hfh, hh_ne, hd2_e, hd2_w,
+             aFxLe, hfw, hd2_fx, aBool_eq_aTrue_iff, decide_eq_true_eq] at hdiv_av
+  have hwh_le : w * h ≤ (mwb - fixed) / bpp := mul_le_of_le_ediv hh_lo hdiv_av
+  have htot_le : (w * h) * bpp ≤ mwb - fixed := mul_le_of_le_ediv hbpp_pos hwh_le
+  have hcomm : bpp * (w * h) = (w * h) * bpp := Int.mul_comm _ _
+  dsimp only [fixed, bpp] at htot_le hcomm
+  omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -5256,6 +5975,43 @@ private theorem p19_nonvacuous_witness :
     media_tile_geom_strip_height_for_int 64 0 16 = 16 ∧
     media_tile_geom_tile_png_work_mem_ok_p_typed 8000 3 16 16777216 = true ∧
     media_tile_geom_tile_jpeg_work_mem_ok_p_typed 8000 2 16777216 = true := by
+  decide
+
+#print axioms p20_scale_valid
+#print axioms p20_scaled_dim_bounds
+#print axioms p20_thumb_fit_bounds
+#print axioms p20_choose_scale_covers_target
+#print axioms p20_choose_scale_nonpos_fallback
+#print axioms p21_prog_work_ok_exact
+#print axioms p21_vp8_mb_end_covers_luma_and_chroma_halo
+#print axioms p21_vp8_work_ok_exact
+#print axioms p21_vp8l_work_ok_exact
+
+private theorem p20_witness_ok :
+    jpeg_thumb_geom_jpeg_scale_ok_p_typed 8 = true ∧
+    jpeg_thumb_geom_jpeg_scaled_dim (AVal.int 4000) (AVal.int 8) = AVal.int 500 ∧
+    jpeg_thumb_geom_jpeg_thumb_fit_w_typed 4000 3000 200 200 = 200 ∧
+    jpeg_thumb_geom_jpeg_thumb_fit_h_typed 4000 3000 200 200 = 150 ∧
+    jpeg_thumb_geom_jpeg_choose_scale (AVal.int 4000) (AVal.int 3000) (AVal.int 6) aTrue (AVal.int 200) (AVal.int 200) = AVal.int 8 := by
+  decide
+
+private theorem p20_witness_rej :
+    jpeg_thumb_geom_jpeg_scale_ok_p_typed 3 = false ∧
+    jpeg_thumb_geom_jpeg_choose_scale (AVal.int 4000) (AVal.int 3000) (AVal.int 1) aTrue (AVal.int 0) (AVal.int 200) = AVal.int 1 := by
+  decide
+
+private theorem p21_witness_ok :
+    jpeg_thumb_geom_tile_prog_work_ok_p_typed 4000 2 282000 3 41943040 = true ∧
+    media_tile_geom_tile_vp8_mb_end_typed 100 9 = 1 ∧
+    media_tile_geom_tile_vp8_mb_end_typed 100 10 = 2 ∧
+    aTruth (media_tile_geom_tile_vp8_work_ok_p (AVal.int 1024) (AVal.int 2) (AVal.int 16777216)) = true ∧
+    aTruth (media_tile_geom_tile_vp8l_work_ok_p (AVal.int 1) (AVal.int 16384) aTrue (AVal.int 16777216)) = true := by
+  decide
+
+private theorem p21_witness_rej :
+    jpeg_thumb_geom_tile_prog_work_ok_p_typed 4000 2 282000 3 16777216 = false ∧
+    aTruth (media_tile_geom_tile_vp8_work_ok_p (AVal.int 1024) (AVal.int 1024) (AVal.int 16777216)) = false ∧
+    aTruth (media_tile_geom_tile_vp8l_work_ok_p (AVal.int 4096) (AVal.int 4096) aTrue (AVal.int 16777216)) = false := by
   decide
 
 end MediaProofs

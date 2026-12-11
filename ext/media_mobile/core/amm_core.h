@@ -146,6 +146,10 @@ AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_
 /* Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
 AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out);
 
+/* Decodes an aspect-preserving, no-upscale thumbnail fitting within (max_w, max_h) (AMM_PROFILE=1; disabled stub in AMM_PROFILE=0). */
+AmmError amm_decode_thumbnail(const uint8_t *data, size_t len, uint32_t max_w, uint32_t max_h,
+                              const AmmLimits *limits, AmmImage *out);
+
 /* Returns thread-local UTF-8 diagnostic string for the most recent error on the calling thread. */
 const char *amm_last_error(void);
 
