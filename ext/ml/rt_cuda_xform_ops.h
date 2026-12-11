@@ -22820,31 +22820,38 @@ static bool rt_xf_need(const XfArg *a, bool required, int allowed, int64_t need,
     return true;
 }
 
-/* True iff the element ranges [a, a+na) and [b, b+nb) of two present tensors overlap in memory. */
+/* True iff the byte ranges [a, a+na*es_a) and [b, b+nb*es_b) of two present tensors overlap in memory. */
 static bool rt_xf_overlaps(const XfArg *a, int64_t na, const XfArg *b, int64_t nb) {
-    if (!a->present || !b->present || a->slot != b->slot || na <= 0 || nb <= 0) return false;
-    uint64_t a0 = a->ptr, a1 = a0 + (uint64_t)na * rt_dtype_size(a->dt);
-    uint64_t b0 = b->ptr, b1 = b0 + (uint64_t)nb * rt_dtype_size(b->dt);
-    return a0 < b1 && b0 < a1;
+    if (!a->present || !b->present || na <= 0 || nb <= 0) return false;
+    uint64_t ab = (uint64_t)na * (uint64_t)rt_dtype_size(a->dt);
+    uint64_t bb = (uint64_t)nb * (uint64_t)rt_dtype_size(b->dt);
+    uint64_t a0 = (uint64_t)a->ptr, b0 = (uint64_t)b->ptr;
+    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
 }
 
-/* Equal-stride rectangular views can share a backing slot without sharing any elements.
+/* Equal-stride rectangular views can share a backing allocation without sharing any elements.
  * Test both neighboring row alignments, but only for row deltas that actually exist. */
 static bool rt_xf_strided_overlap(const XfArg *a, const XfArg *b, int64_t ld, int64_t w, int64_t T) {
-    if (!a->present || !b->present || a->slot != b->slot) return false;
-    uint64_t delta = a->ptr < b->ptr ? b->ptr - a->ptr : a->ptr - b->ptr;
-    uint64_t diff = delta / rt_dtype_size(a->dt);
+    if (!a->present || !b->present || w <= 0 || T <= 0) return false;
+    size_t esa = rt_dtype_size(a->dt);
+    uint64_t delta = a->ptr < b->ptr ? (uint64_t)(b->ptr - a->ptr) : (uint64_t)(a->ptr - b->ptr);
+    if (a->dt != b->dt || (delta % esa) != 0) {
+        int64_t span = (T - 1) * ld + w;
+        return rt_xf_overlaps(a, span, b, span);
+    }
+    uint64_t diff = delta / esa;
     uint64_t rows = diff / (uint64_t)ld;
     int64_t rem = (int64_t)(diff % (uint64_t)ld);
     return (rows < (uint64_t)T && rem < w) || (rows + 1 < (uint64_t)T && ld - rem < w);
 }
 
-/* Elementwise and row-local kernels can overwrite an input only with an exact view. */
+/* Elementwise and row-local kernels can overwrite an input only with an exact same-width view. */
 static bool rt_xf_check_exact_alias(const char *verb, const XfArg *out, int64_t n,
                                     const XfArg *in, int64_t ni, bool exact_allowed,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (!rt_xf_overlaps(out, n, in, ni) ||
-        (exact_allowed && out->ptr == in->ptr && n == ni)) return true;
+        (exact_allowed && out->ptr == in->ptr && n == ni &&
+         rt_dtype_size(out->dt) == rt_dtype_size(in->dt))) return true;
     XF_ERR("ERR_INVALID_ARG", "%s: incompatible output/input overlap", verb);
     return false;
 }
@@ -22891,7 +22898,7 @@ static bool rt_xf_f64(const char *s, double *out) {
     char *end = NULL;
     errno = 0;
     double v = strtod(s, &end);
-    if (!end || *end != '\0' || errno == ERANGE) return false;
+    if (!end || *end != '\0' || errno == ERANGE || !isfinite(v)) return false;
     *out = v;
     return true;
 }
@@ -23263,7 +23270,7 @@ static bool rt_xf_softmax_fwd(RtState *st, char **toks, int ntoks, char *errcode
     int C = 0, causal = 0, Sq = 1, kv_add = 0;
     double scale = 1.0;
     if (!rt_parse_i64(toks[5], &R) || R <= 0 || !rt_xf_int(toks[6], 1, XF_MAX_DIM, &C) ||
-        !rt_xf_f64(toks[7], &scale) || !rt_xf_int(toks[8], 0, 1, &causal) ||
+        !rt_xf_f64(toks[7], &scale) || !isfinite((float)scale) || !rt_xf_int(toks[8], 0, 1, &causal) ||
         !rt_xf_int(toks[9], 1, XF_MAX_DIM, &Sq) || !rt_xf_int(toks[11], -1000000000, 1000000000, &kv_add)) {
         XF_ERR("ERR_PARSE", "XFORM_SOFTMAX_FWD: bad R/C/scale/causal/Sq/kv_add");
         return false;
@@ -23298,7 +23305,7 @@ static bool rt_xf_softmax_bwd(RtState *st, char **toks, int ntoks, char *errcode
     int C = 0;
     double scale = 1.0;
     if (!rt_parse_i64(toks[6], &R) || R <= 0 || !rt_xf_int(toks[7], 1, XF_MAX_DIM, &C) ||
-        !rt_xf_f64(toks[8], &scale)) {
+        !rt_xf_f64(toks[8], &scale) || !isfinite((float)scale)) {
         XF_ERR("ERR_PARSE", "XFORM_SOFTMAX_BWD: bad R/C/scale");
         return false;
     }
@@ -23333,7 +23340,7 @@ static bool rt_xf_xent(RtState *st, char **toks, int ntoks, char *errcode, char 
     int64_t ignore = -100, NV = 0;
     double gs = 1.0;
     if (!rt_xf_int(toks[7], 1, XF_MAX_DIM, &N) || !rt_xf_int(toks[8], 1, XF_MAX_DIM, &V) ||
-        !rt_parse_i64(toks[9], &ignore) || !rt_xf_f64(toks[10], &gs) || !rt_xf_mul(N, V, &NV)) {
+        !rt_parse_i64(toks[9], &ignore) || !rt_xf_f64(toks[10], &gs) || !isfinite((float)gs) || !rt_xf_mul(N, V, &NV)) {
         XF_ERR("ERR_PARSE", "XFORM_XENT_FWD_BWD: bad N/V/ignore_index/grad_scale");
         return false;
     }
@@ -23645,12 +23652,17 @@ static bool rt_xf_rope(RtState *st, bool bwd, char **toks, int ntoks, char *errc
             bool hit = strided ? rt_xf_strided_overlap(&A[3 + g], &A[h], old, (int64_t)H * Dh, (int64_t)B * S)
                                : rt_xf_overlaps(&A[3 + g], eout, &A[h], eh);
             if (!hit) continue;
-            bool inplace = (h == g) && A[3 + g].ptr == A[g].ptr && il == ol && (il == 1 || ild == old);
+            bool inplace = (h == g) && A[3 + g].ptr == A[g].ptr && il == ol && (il == 1 || ild == old) &&
+                           rt_dtype_size(A[3 + g].dt) == rt_dtype_size(A[g].dt);
             if (!inplace) {
                 XF_ERR("ERR_INVALID_ARG", "XFORM_ROPE: out%d overlaps tensor %d (only exact same-layout in-place is safe)",
                        g, h);
                 return false;
             }
+        }
+        if (rt_xf_overlaps(&A[3 + g], eout, &pos, 1)) {
+            XF_ERR("ERR_INVALID_ARG", "XFORM_ROPE: out%d overlaps pos_ptr", g);
+            return false;
         }
     }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
@@ -23724,9 +23736,9 @@ static bool rt_xf_kv_append(RtState *st, char **toks, int ntoks, char *errcode, 
         P = (int)(pp > INT_MAX ? INT_MAX : pp);
     }
     {
-        const XfArg *outs[3] = {&A[2], &A[3], &A[4]}, *ins[4] = {&A[0], &A[1], &A[5], &A[6]};
-        int64_t no[3] = {qn, cn, cn}, ni[4] = {ext, cols, A[5].avail, A[6].avail};
-        if (!rt_xf_check_disjoint("XFORM_KV_APPEND", outs, no, 3, ins, ni, 4, errcode, errbuf, errsz)) return false;
+        const XfArg *outs[3] = {&A[2], &A[3], &A[4]}, *ins[5] = {&A[0], &A[1], &A[5], &A[6], &A[7]};
+        int64_t no[3] = {qn, cn, cn}, ni[5] = {ext, cols, A[5].avail, A[6].avail, 1};
+        if (!rt_xf_check_disjoint("XFORM_KV_APPEND", outs, no, 3, ins, ni, 5, errcode, errbuf, errsz)) return false;
     }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2) | rt_xf_bit(&A[3], 3) |
@@ -23752,7 +23764,7 @@ static bool rt_xf_decode_attn(RtState *st, char **toks, int ntoks, char *errcode
     if (!rt_xf_int(toks[8], 1, XF_MAX_DIM, &B) || !rt_xf_int(toks[9], 1, XF_MAX_DIM, &S) ||
         !rt_xf_int(toks[10], 1, 65536, &H) || !rt_xf_int(toks[11], 1, 65536, &Hkv) ||
         !rt_xf_int(toks[12], 1, 256, &Dh) || !rt_xf_int(toks[13], 1, 8192, &max_seq) ||
-        !rt_xf_f64(toks[14], &scale) || (H % Hkv) != 0) {
+        !rt_xf_f64(toks[14], &scale) || !isfinite((float)scale) || (H % Hkv) != 0) {
         XF_ERR("ERR_PARSE", "XFORM_DECODE_ATTN: bad B/S/H/Hkv/Dh/max_seq/scale (Dh <= 256, max_seq <= 8192)");
         return false;
     }
@@ -23942,8 +23954,8 @@ static bool rt_xf_opt_begin(RtState *st, char **toks, int ntoks, char *errcode, 
     double lr = 0, b1 = 0, b2 = 0;
     if (!rt_xf_arg(st, toks[3], &s, errcode, errbuf, errsz)) return false;
     if (!rt_xf_f64(toks[4], &lr) || !rt_xf_f64(toks[5], &b1) || !rt_xf_f64(toks[6], &b2) ||
-        !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0)) {
-        XF_ERR("ERR_PARSE", "XFORM_OPT_BEGIN: bad lr/b1/b2 (0 <= beta < 1)");
+        !(lr >= 0.0) || !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0)) {
+        XF_ERR("ERR_PARSE", "XFORM_OPT_BEGIN: bad lr/b1/b2 (lr >= 0, 0 <= beta < 1)");
         return false;
     }
     if (!rt_xf_need_state(&s, errcode, errbuf, errsz)) return false;
@@ -23993,7 +24005,9 @@ static bool rt_xf_adamw(RtState *st, char **toks, int ntoks, char *errcode, char
     double lr = 0, b1 = 0, b2 = 0, eps = 0, wd = 0, mn = 0;
     if (!rt_parse_i64(toks[8], &n) || n < 0 || !rt_xf_f64(toks[10], &lr) || !rt_xf_f64(toks[11], &b1) ||
         !rt_xf_f64(toks[12], &b2) || !rt_xf_f64(toks[13], &eps) || !rt_xf_f64(toks[14], &wd) ||
-        !rt_xf_f64(toks[15], &mn)) {
+        !rt_xf_f64(toks[15], &mn) || !(lr >= 0.0) || !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) ||
+        !(eps >= 0.0) || !(wd >= 0.0) || !(mn >= 0.0) ||
+        !isfinite((float)(1.0 - lr * wd)) || !isfinite((float)eps) || !isfinite((float)mn)) {
         XF_ERR("ERR_PARSE", "XFORM_ADAMW: bad n/lr/b1/b2/eps/wd/max_norm");
         return false;
     }
@@ -24072,6 +24086,7 @@ static bool rt_xf_argmax(RtState *st, char **toks, int ntoks, char *errcode, cha
         !rt_xf_need(&ids, true, XF_IDX, ext, "ids", errcode, errbuf, errsz) ||
         !rt_xf_need(&pos, false, XF_I32, 1, "pos_ptr", errcode, errbuf, errsz) ||
         !rt_xf_check_exact_alias("XFORM_ARGMAX", &ids, ext, &pos, 1, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_ARGMAX", &ids, ext, &lg, NV, false, errcode, errbuf, errsz) ||
         !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&lg, 0) | rt_xf_bit(&ids, 1);
     int T = ids_ld;
@@ -24113,7 +24128,7 @@ static bool rt_xf_attn_shape(char **toks, int at, int *B, int *H, int *S, float 
     double sc = 1.0;
     if (!rt_xf_int(toks[at], 1, XF_MAX_DIM, B) || !rt_xf_int(toks[at + 1], 1, 65535, H) ||
         !rt_xf_int(toks[at + 2], 1, XF_MAX_DIM, S) || !rt_xf_int(toks[at + 3], 1, 4096, &Dh) ||
-        !rt_xf_f64(toks[at + 4], &sc) || !rt_xf_int(toks[at + 5], 0, 1, causal)) {
+        !rt_xf_f64(toks[at + 4], &sc) || !isfinite((float)sc) || !rt_xf_int(toks[at + 5], 0, 1, causal)) {
         XF_ERR("ERR_PARSE", "attn: bad B/H/S/Dh/scale/causal");
         return false;
     }
@@ -24293,7 +24308,8 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         }
     }
     double alpha = 1.0, beta = 0.0;
-    if (!rt_xf_f64(toks[18], &alpha) || !rt_xf_f64(toks[19], &beta)) {
+    if (!rt_xf_f64(toks[18], &alpha) || !rt_xf_f64(toks[19], &beta) ||
+        !isfinite((float)alpha) || !isfinite((float)beta)) {
         XF_ERR("ERR_PARSE", "XFORM_GEMM: bad alpha/beta");
         return false;
     }
