@@ -154,11 +154,7 @@
       (res/Ok (cons (byte b pos) (fx+ pos 1)))))
 
   ;; Direct bounds-checked u32_le & u64_le (<= 52-bit; returns -1 on top-12-bit overflow). Caller checks len upfront!
-  (def- u32-at ((b str) (pos i64)) -> i64
-    (fxor (byte b pos)
-          (fxor (fxshl (byte b (fx+ pos 1)) 8)
-                (fxor (fxshl (byte b (fx+ pos 2)) 16)
-                      (fxshl (byte b (fx+ pos 3)) 24)))))
+  (def- u32-at ((b str) (pos i64)) -> i64 (bytes-u32-at b pos))
 
   (def- u64-52-at ((b str) (pos i64)) -> i64
     (let ((b6 (byte b (fx+ pos 6))) (b7 (byte b (fx+ pos 7))))

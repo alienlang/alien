@@ -314,6 +314,8 @@
          (h-icon (copy-web-asset "docs/assets" out-dir "alien-os-icon-dark.svg"))
          (h-ak-icon (copy-web-asset "docs/assets" out-dir "alien-key-icon-dark.svg"))
          (h-vbr (copy-web-asset web-dir out-dir "desktop_vault_bridge.mjs"))
+         (h-vrt (copy-web-asset web-dir out-dir "desktop_vault_runtime.mjs"))
+         (h-vui (copy-web-asset web-dir out-dir "desktop_vault_ui.mjs"))
          (h-vwrk (copy-web-asset web-dir out-dir "desktop_vault_worker.mjs"))
          (h-fsbr (copy-web-asset web-dir out-dir "desktop_fs_sync_bridge.mjs"))
          (h-fslb (copy-web-asset web-dir out-dir "desktop_fs_lab_ui.mjs"))
@@ -339,7 +341,8 @@
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "desktop_store_bridge.mjs" h-stbr "desktop_v2_shell.mjs" h-v2sh
-                      "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr "desktop_vault_worker.mjs" h-vwrk
+                      "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr
+                      "desktop_vault_runtime.mjs" h-vrt "desktop_vault_ui.mjs" h-vui "desktop_vault_worker.mjs" h-vwrk
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
          (aosd1-dg (prof/os-ui-prof-bytes-to-hex
                      (sha256 (res/ok-val (prof/os-ui-aosd1-bytes
