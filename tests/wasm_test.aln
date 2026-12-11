@@ -1347,6 +1347,11 @@
       (ck "host import" "i32:43" (out-str (w/wasm-invoke hi "f0" (list (w/wasm-i32 40) (w/wasm-i32 2)))))
       (ck "host import constant args" "i32:3" (out-str (w/wasm-invoke hi "f1" nil)))
       (ck "re-exported host import" "i32:7" (out-str (w/wasm-invoke hi "addx" (list (w/wasm-i32 3) (w/wasm-i32 4)))))
+      (ck "re-exported host import with zero fuel traps" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel hi "addx" (list (w/wasm-i32 3) (w/wasm-i32 4)) 0)))
+      (ck "re-exported host import charges fuel" "9"
+        (match (w/wasm-invoke-fuel hi "addx" (list (w/wasm-i32 3) (w/wasm-i32 4)) 10)
+          ((r/Ok o) (str (w/wasmoutcome-fuel o))) ((r/Err e) e)))
       (ck "host error traps" "wasm: host: boom" (out-str (w/wasm-invoke (inst-of hm (map "env.add" host-fail)) "f1" nil)))
       (ck "host result mismatch" "wasm: host: result type mismatch"
         (out-str (w/wasm-invoke (inst-of hm (map "env.add" host-wrong)) "f1" nil)))
