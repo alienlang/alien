@@ -869,6 +869,7 @@ static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opt
     if (lay.eff_threads > 1u) {
         m->pool = slab + m_sz;
         m->par_run = ampk_pool_run;
+        m->par_run_dyn = ampk_pool_run_dyn;
         m->record_sp = ampk_pool_record_sp;
         rc = ampk_pool_init(m->pool, lay.eff_threads, (size_t)stack_b,
                             opts ? (int)opts->disable_thread_pinning : 0, &m->max_stack_used);

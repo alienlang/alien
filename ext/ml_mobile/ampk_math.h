@@ -78,7 +78,12 @@ static ampk_vf32x4 ampk_x64_f16x4_slow(const uint8_t *p) {
 }
 
 static inline ampk_vf32x4 ampk_x64_f16x4_to_f32x4(const uint8_t *p) {
-#if defined(__F16C__)
+#if defined(__F16C__) && defined(__clang__) && defined(__FLT16_MANT_DIG__)
+    typedef _Float16 ampk_vf16x4 __attribute__((vector_size(8)));
+    ampk_vf16x4 hv;
+    AMPK_MEMCPY(&hv, p, 8);
+    return __builtin_convertvector(hv, ampk_vf32x4);
+#elif defined(__F16C__) && !defined(__clang__)
     typedef short ampk_vh16x8 __attribute__((vector_size(16)));
     uint16_t h[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     AMPK_MEMCPY(h, p, 8);
@@ -422,8 +427,8 @@ static inline void ampk_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uin
 static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
 #if defined(__aarch64__)
     float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
-    size_t e = 0;
-    for (; e + 8u <= n; e += 8u) {
+    size_t n8 = n & ~(size_t)7u, e = 0;
+    for (; e < n8; e += 8u) {
         uint16_t tmp[8];
         AMPK_MEMCPY(tmp, w_f16 + 2u * e, 16);
         uint16x8_t h8 = vld1q_u16(tmp);
@@ -435,15 +440,16 @@ static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_
     float p[8];
     vst1q_f32(p, p03);
     vst1q_f32(p + 4, p47);
-    for (; e < n; e++) {
-        float wv = ampk_neon_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
-        p[e & 7u] += wv * x[e];
+    for (size_t k = 0; k < (n - n8); k++) {
+        size_t idx = n8 + k;
+        float wv = ampk_neon_f16_to_f32(ampk_load_u16(w_f16 + 2u * idx));
+        p[k] += wv * x[idx];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 #elif defined(__wasm_simd128__)
     v128_t p03 = wasm_f32x4_splat(0.0f), p47 = wasm_f32x4_splat(0.0f);
-    size_t e = 0;
-    for (; e + 8u <= n; e += 8u) {
+    size_t n8 = n & ~(size_t)7u, e = 0;
+    for (; e < n8; e += 8u) {
         v128_t w0, w1;
         ampk_wasm_f16x8_to_f32x4x2(w_f16 + 2u * e, &w0, &w1);
         p03 = wasm_f32x4_add(p03, wasm_f32x4_mul(w0, wasm_v128_load(x + e)));
@@ -452,24 +458,26 @@ static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_
     float p[8];
     wasm_v128_store(p, p03);
     wasm_v128_store(p + 4, p47);
-    for (; e < n; e++) {
-        float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
-        p[e & 7u] += wv * x[e];
+    for (size_t k = 0; k < (n - n8); k++) {
+        size_t idx = n8 + k;
+        float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * idx));
+        p[k] += wv * x[idx];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 #elif defined(AMPK_X64_SIMD)
     ampk_vf32x4 p03 = ampk_x64_splat(0.0f), p47 = ampk_x64_splat(0.0f);
-    size_t e = 0;
-    for (; e + 8u <= n; e += 8u) {
+    size_t n8 = n & ~(size_t)7u, e = 0;
+    for (; e < n8; e += 8u) {
         p03 = p03 + ampk_x64_f16x4_to_f32x4(w_f16 + 2u * e) * ampk_x64_ld4(x + e);
         p47 = p47 + ampk_x64_f16x4_to_f32x4(w_f16 + 2u * (e + 4u)) * ampk_x64_ld4(x + e + 4u);
     }
     float p[8];
     ampk_x64_st4(p, p03);
     ampk_x64_st4(p + 4, p47);
-    for (; e < n; e++) {
-        float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e));
-        p[e & 7u] += wv * x[e];
+    for (size_t k = 0; k < (n - n8); k++) {
+        size_t idx = n8 + k;
+        float wv = ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * idx));
+        p[k] += wv * x[idx];
     }
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 #else
