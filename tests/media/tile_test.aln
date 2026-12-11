@@ -794,6 +794,42 @@
       (expect-probe bmp32 'bmp 12 9 4 8 nil nil 1 "bmp32")))
   0)
 
+;; Adversarial parser & container hardening regressions (dup SOI/SOF, VP8X size/dup, BMP DIB bounds, PNG dup IHDR/tail).
+(def- test-adversarial-tile-hardening () -> i64 (!io)
+  (let* ((lim (mt/tile-default-limits))
+         (lim-tail (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t))
+         (sof0 (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-byte 1)
+                                 (bytes-byte 1) (bytes-byte 17) (bytes-byte 0))))
+         ;; Duplicate JPEG SOI and duplicate JPEG SOF in probe.
+         (j-dup-soi (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) (bytes-byte 216)
+                         (bytes-byte 0) (bytes-byte 2) sof0 (bytes-byte 255) (bytes-byte 217)))
+         (j-dup-sof (cat (bytes-byte 255) (bytes-byte 216) sof0 sof0 (bytes-byte 255) (bytes-byte 217)))
+         ;; Invalid VP8X chunk size (12 != 10) and duplicate VP8X in WebP probe.
+         (vp8x-10 (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (u24le 15) (u24le 15)))
+         (vp8x-12 (cat vp8x-10 (bytes-byte 0) (bytes-byte 0)))
+         (w-bad-sz (cat "RIFF" (u32le 24) "WEBP" "VP8X" (u32le 12) vp8x-12))
+         (w-dup-vp8x (cat "RIFF" (u32le 40) "WEBP" "VP8X" (u32le 10) vp8x-10 "VP8X" (u32le 10) vp8x-10))
+         ;; Truncated BMP DIB header (dib=40 in 30-byte buffer) and bogus dib=0xFFFFFFFF.
+         (bmp-trunc (cat "BM" (u32le 54) (u32le 0) (u32le 54) (u32le 40) (u32le 8) (u32le 8)
+                         (u16le 1) (u16le 24)))
+         (bmp-huge (cat "BM" (u32le 54) (u32le 0) (u32le 54) (u32le 4294967295) (u32le 8) (u32le 8)
+                        (u16le 1) (u16le 24) (repeat-byte 0 24)))
+         ;; Duplicate PNG IHDR and trailing bytes after PNG IEND under validate-tail=t.
+         (z1 (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 42)) 1))
+         (ihdr-body (cat (u32be 1) (u32be 1) (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (p-dup-ihdr (make-raw-png 1 1 8 0 0 (list (png-chunk "IHDR" ihdr-body) (png-chunk "IDAT" z1))))
+         (p-ok (make-raw-png 1 1 8 0 0 (list (png-chunk "IDAT" z1))))
+         (p-trail (cat p-ok "JUNK")))
+    (check-err (mt/media-probe j-dup-soi lim) "probe rejects duplicate JPEG SOI")
+    (check-err (mt/media-probe j-dup-sof lim) "probe rejects duplicate JPEG SOF")
+    (check-err (mt/media-probe w-bad-sz lim) "probe rejects VP8X size != 10")
+    (check-err (mt/media-probe w-dup-vp8x lim) "probe rejects duplicate VP8X")
+    (check-err (mt/media-probe bmp-trunc lim) "probe rejects truncated BMP DIB header")
+    (check-err (mt/media-probe bmp-huge lim) "probe rejects bogus BMP DIB size")
+    (check-err (mt/media-decode-region p-dup-ihdr 0 0 1 1 lim) "decode-region rejects duplicate PNG IHDR")
+    (check-err (mt/media-decode-region p-trail 0 0 1 1 lim-tail) "decode-region validate-tail rejects bytes after IEND"))
+  0)
+
 ;; Entrypoint executing all Wave 12 Part C tests and returning "MEDIA_TILE_OK".
 (def main () -> str (!io)
   (test-geom)
@@ -804,4 +840,5 @@
   (test-validate-tail)
   (test-decode-strips)
   (test-probe-and-refusals)
+  (test-adversarial-tile-hardening)
   "MEDIA_TILE_OK")
