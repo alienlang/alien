@@ -6081,8 +6081,9 @@ xa_be_a64_peep_live_ud(Ins, BlUse, TrapLive, CallUseM) ->
         'adr-str-x' -> (xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor al_wrap((xa_be_a64_peep_gbit(al_nth(2, Ins)) bsl 29)));
         'ldp-off' -> (xa_be_a64_peep_gbit(al_nth(3, Ins)) bor al_wrap(((xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor xa_be_a64_peep_gbit(al_nth(2, Ins))) bsl 29)));
         'ldp-post' -> (xa_be_a64_peep_gbit(al_nth(3, Ins)) bor al_wrap(((xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor (xa_be_a64_peep_gbit(al_nth(2, Ins)) bor xa_be_a64_peep_gbit(al_nth(3, Ins)))) bsl 29)));
-        AlCase_13 when AlCase_13 =:= 'stp-off'; AlCase_13 =:= 'stp-pre' -> (xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor (xa_be_a64_peep_gbit(al_nth(2, Ins)) bor xa_be_a64_peep_gbit(al_nth(3, Ins))));
-        AlCase_14 when AlCase_14 =:= 'stp-d-off'; AlCase_14 =:= 'ldp-d-off'; AlCase_14 =:= 'stp-q-off'; AlCase_14 =:= 'ldp-q-off'; AlCase_14 =:= 'v-dup-gpr' -> xa_be_a64_peep_gbit(al_nth(3, Ins));
+        'stp-off' -> (xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor (xa_be_a64_peep_gbit(al_nth(2, Ins)) bor xa_be_a64_peep_gbit(al_nth(3, Ins))));
+        'stp-pre' -> ((xa_be_a64_peep_gbit(al_car(al_cdr(Ins))) bor (xa_be_a64_peep_gbit(al_nth(2, Ins)) bor xa_be_a64_peep_gbit(al_nth(3, Ins)))) bor al_wrap((xa_be_a64_peep_gbit(al_nth(3, Ins)) bsl 29)));
+        AlCase_13 when AlCase_13 =:= 'stp-d-off'; AlCase_13 =:= 'ldp-d-off'; AlCase_13 =:= 'stp-q-off'; AlCase_13 =:= 'ldp-q-off'; AlCase_13 =:= 'v-dup-gpr' -> xa_be_a64_peep_gbit(al_nth(3, Ins));
         bl -> Lbl = al_car(al_cdr(Ins)),
         V = case ((not (CallUseM =:= nil orelse CallUseM =:= [])) andalso maps:is_key(Lbl, CallUseM)) of
             true -> maps:get(Lbl, CallUseM, nil);

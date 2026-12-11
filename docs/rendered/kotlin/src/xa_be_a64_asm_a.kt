@@ -2547,7 +2547,10 @@ private fun xaBeA64PeepPairCopy16(xs: Any?, x16Ok: Any?, x17Ok: Any?): Any? {
                 xaBeA64PeepGprDeadInP(tail, 17L, 8L) != null) {
                 val dlo = if (dfwd != null) d0 else d1
                 val dq = if ((dlo % 8L) == 0L) dlo / 8L else 999L
-                val dqOk = (dq >= -64L && dq <= 63L && (!(nth(3L, m1) == 28L) || dlo >= 232L))
+                val dqOk = (dq >= -64L &&
+                    dq <= 63L &&
+                    (!(nth(3L, m1) == 28L) || dlo >= 232L) &&
+                    !(nth(3L, m1) == 29L && dlo >= -16L && dlo <= 8L))
                 when {
                     !(dqOk != null) -> {
                         return null
@@ -4376,7 +4379,10 @@ private fun xaBeA64PostFindCsetDef(revTail: Any?, bop: Any?, r: Any?, rbit: Any?
                 nth(1L, ins) == r &&
                 nth(4L, ins) == 0L &&
                 nth(2L, ins) < 31L &&
-                xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2L, ins))) != null) -> {
+                (midsFwd == null ||
+                    (nth(2L, ins) >= 0L &&
+                        nth(2L, ins) <= 28L &&
+                        xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2L, ins))) != null))) -> {
                 val bit = (64L - nth(3L, ins)) and 63L
                 return Pair(listOf(if (bop == "cbz") "tbz" else "tbnz", nth(2L, ins), bit, tgt), xaRevPrepend(midsFwd, revTail.second))
             }
@@ -4448,6 +4454,9 @@ private fun xaBeA64PostB1Step(ins: Any?, b1m: Any?): Any? {
             op == "movk" -> {
                 xaBeA64PeepGbit(nth(1L, ins))
             }
+            (op == "bl" || op == "blr") -> {
+                (ud shr 29L) or 262144L
+            }
             ud == 536870911L -> {
                 536870911L
             }
@@ -4461,7 +4470,11 @@ private fun xaBeA64PostB1Step(ins: Any?, b1m: Any?): Any? {
         (op == "cset" && nth(1L, ins) < 29L) -> {
             return b1a or xaBeA64PeepGbit(nth(1L, ins))
         }
-        (op == "movz" && nth(1L, ins) < 29L && nth(3L, ins) == 0L && nth(2L, ins) <= 1L) -> {
+        (op == "movz" &&
+            nth(1L, ins) < 29L &&
+            nth(3L, ins) == 0L &&
+            nth(2L, ins) >= 0L &&
+            nth(2L, ins) <= 1L) -> {
             return b1a or xaBeA64PeepGbit(nth(1L, ins))
         }
         (op == "and-bm" && nth(1L, ins) < 29L && nth(3L, ins) == 0L && nth(4L, ins) == 0L) -> {

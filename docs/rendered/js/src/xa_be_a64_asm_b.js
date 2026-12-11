@@ -4474,9 +4474,12 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
       return (xaBeA64PeepGbit(nth(3n, ins)) | al_wrap(((xaBeA64PeepGbit(head(tail(ins))) | (xaBeA64PeepGbit(nth(2n, ins)) | xaBeA64PeepGbit(nth(3n, ins)))) << 29n)));
     }
     case sym("stp-off"):
-    case sym("stp-pre"):
     {
       return (xaBeA64PeepGbit(head(tail(ins))) | (xaBeA64PeepGbit(nth(2n, ins)) | xaBeA64PeepGbit(nth(3n, ins))));
+    }
+    case sym("stp-pre"):
+    {
+      return ((xaBeA64PeepGbit(head(tail(ins))) | (xaBeA64PeepGbit(nth(2n, ins)) | xaBeA64PeepGbit(nth(3n, ins)))) | al_wrap((xaBeA64PeepGbit(nth(3n, ins)) << 29n)));
     }
     case sym("stp-d-off"):
     case sym("ldp-d-off"):
