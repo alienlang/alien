@@ -408,13 +408,16 @@
                                                                               160 100 10 10 180 100 10 10))) "ERR_ARG")
                        (equal (dcode (disp/os-display-reserve-rects d1 w (vec 90 100 10 10))) "ERR_ARG"))
                   "reserved rectangles: at most 4, inside the content (ERR_ARG), overlapping an existing child is ERR_STATE" ok))
-         (ok (chk (let* ((rp (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 160 120)) (dp (dmade d1 rp)))
+         (ok (chk (let* ((rp (disp/os-display-create-sub d1 w 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 300 250 160 120))
+                         (dp (dmade d1 rp)))
                     (and (equal (dcode rp) "OK")
-                         (equal (dcode (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 159 120)) "ERR_ARG")
+                         (equal (dcode (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 160 120)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-sub d1 w 3 1 (ui/KIND-MEDIA-PROTECTED) 5 8 300 250 160 120)) "ERR_RIGHTS")
+                         (equal (dcode (disp/os-display-create-sub d1 w 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 300 250 159 120)) "ERR_ARG")
                          (equal (dcode (funcall sub dp (ui/KIND-SUB) 350 350 50 50)) "ERR_ARG")
-                         (equal (dcode (funcall sub d2 (ui/KIND-MEDIA-PROTECTED) 150 200 160 120)) "ERR_ARG")
+                         (equal (dcode (disp/os-display-create-sub d2 w 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 150 200 160 120)) "ERR_ARG")
                          (equal (dcode (disp/os-display-create-sub d2 c 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 100 150 160 120)) "ERR_ARG")))
-                  "previews: >=160x120, WINDOW-only parent, and no child overlaps a protected preview either way" ok))
+                  "previews: dom=16 only (Root 5), >=160x120, WINDOW-only parent, and no child overlaps a protected preview" ok))
          (ok (chk (let* ((rb (win d2 3 8 600 100)) (d3 (dmade d2 rb)) (b (dsid rb))
                          (rc3 (win d3 6 8 700 100)) (d3c (dmade d3 rc3)) (w3 (dsid rc3))
                          (c-ep0 (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d3 c))))
@@ -440,8 +443,9 @@
                          (fx> (disp/surface-geom-ep (res/ok-val (disp/os-display-surface d4m c))) c-ep0)
                          (equal (dcode (disp/os-display-raise d3 c)) "ERR_ARG")))
                   "stacking: raise/minimize bump descendant geom_ep; restack-below preserves higher z-order; dom 14/16/17 confinement" ok))
-         (ok (chk (let* ((rp (funcall sub d2 (ui/KIND-MEDIA-PROTECTED) 300 360 160 120))
-                         (rq (funcall sub d1 (ui/KIND-MEDIA-PROTECTED) 300 250 160 120)) (dq (dmade d1 rq))
+         (ok (chk (let* ((rp (disp/os-display-create-sub d2 w 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 300 360 160 120))
+                         (rq (disp/os-display-create-sub d1 w 16 1 (ui/KIND-MEDIA-PROTECTED) 5 8 300 250 160 120))
+                         (dq (dmade d1 rq))
                          (rk (funcall sub dq (ui/KIND-SUB) 120 120 100 100)) (dk (dmade dq rk)))
                     (and (equal (dcode rp) "ERR_ARG")
                          (equal (disp/os-display-stack-order dk) (list w (dsid rk) (dsid rq)))))
@@ -2465,6 +2469,57 @@
                   "wm2-reg: invalid pid (0/-1/>V2-MAX-ID) and invalid ptr-type drop cleanly without consuming slots" ok)))
     ok))
 
+;; R429 adversarial security/bounds regressions: compact commit owner/gen enforcement, OOB tile-signature guard,
+;; WM secure-mode CANCEL drag cancellation, maximize/app-geom drag clearing, stale drag unwedging, shell bounds.
+(def- test-r429-adversarial-regress () -> bool !io
+  (let* ((d-init (d0))
+         (ra (disp/os-display-create-window d-init 3 1 8 80 100 400 300))
+         (d1 (dmade d-init ra)) (a (dsid ra))
+         (dc (dnext d1 (disp/os-display-ack-configure (dnext d1 (disp/os-display-configure d1 a)) a 1)))
+         (c1 (compact 1 400 300))
+         ;; 1. os-display-commit-compact rejects foreign dom and wrong gen with ERR_PERM
+         (r-fdom (disp/os-display-commit-compact dc a 100 1 1 c1 5000000))
+         (r-fgen (disp/os-display-commit-compact dc a 3 2 1 c1 5000000))
+         (r-ok (disp/os-display-commit-compact dc a 3 1 1 c1 5000000))
+         ;; 2. os-display-tile-signature returns "" on negative or OOB tile index
+         (sc1 (disp/os-display-scene d1))
+         (tc (disp/os-display-tile-count sc1))
+         (sig-neg (disp/os-display-tile-signature sc1 -1))
+         (sig-oob (disp/os-display-tile-signature sc1 tc))
+         ;; 3. WM: secure-mode/locked/quarantined CANCEL on another pointer MUST cancel active drag
+         (ex1 (disp/os-display-expose (disp/os-display-scene d-init) sc1 (map) 1000 nil))
+         (w0 (wm/os-wm-new 48))
+         (id1 (wm/os-wm-ingress-stamp w0 (wm/WM-EV-DOWN) 1 (wm/WM-PTR-MOUSE) 0 120 82 500000))
+         (id2 (wm/os-wm-ingress-stamp (wm/uiwmingressout-wm id1) (wm/WM-EV-CANCEL) 2 (wm/WM-PTR-MOUSE) 0 10 10 501000))
+         (r-dn (res/ok-val (wm/os-wm-dispatch-event (wm/uiwmingressout-wm id2) d1 sc1 ex1
+                                                    (car (wm/uiwmingressout-events id1)) a (wm/WM-DRAG-MOVE) 1 nil nil nil)))
+         (r-sec-can (res/ok-val (wm/os-wm-dispatch-event (wm/uiwmstep-wm r-dn) (wm/uiwmstep-display r-dn) sc1 ex1
+                                                         (car (wm/uiwmingressout-events id2)) 0 0 1 t nil nil)))
+         ;; 4. WM: toggle-maximize and app-geometry-req clear active drag on sid
+         (r-max (res/ok-val (wm/os-wm-toggle-maximize (wm/uiwmstep-wm r-dn) (wm/uiwmstep-display r-dn) a)))
+         (r-appg (res/ok-val (wm/os-wm-app-geometry-req (wm/uiwmstep-wm r-dn) (wm/uiwmstep-display r-dn) 3 t a 350 220)))
+         ;; 5. WM: dispatch-move clears stale/dead drag (display-epoch bump) so new dispatch-down is NOT wedged
+         (im1 (wm/os-wm-ingress-stamp (wm/uiwmstep-wm r-dn) (wm/WM-EV-MOVE) 1 (wm/WM-PTR-MOUSE) -1 140 92 502000))
+         (r-stale-mv (res/ok-val (wm/os-wm-dispatch-event (wm/uiwmingressout-wm im1) (wm/uiwmstep-display r-dn) sc1 ex1
+                                                          (car (wm/uiwmingressout-events im1)) 0 0 2 nil nil nil)))
+         ;; 6. Shell: launcher-hit & dock-hit reject negative strip-h and > UI-MAX-ID dimensions
+         (sh0 (shell/os-shell-open-launcher (res/ok-val (shell/os-shell-from-rows (prof/os-ui-prof-demo-rows) t))))
+         (h-neg-strip (shell/os-shell-launcher-hit sh0 1024 600 -100 50 -50))
+         (h-big-sw (shell/os-shell-launcher-hit sh0 1152921504606846975 600 40 50 100))
+         (h-big-dock (shell/os-shell-dock-hit sh0 1152921504606846975 1152921504606846975 10 1152921504606846950))
+         (ok t)
+         (ok (chk (and (equal (dcode r-fdom) "ERR_PERM") (equal (dcode r-fgen) "ERR_PERM") (equal (dcode r-ok) "OK")
+                       (equal sig-neg "") (equal sig-oob ""))
+                  "r429: compact commit enforces owner (dom, gen) and tile-signature rejects OOB/negative k" ok))
+         (ok (chk (and (not (null (wm/uiwm-drag (wm/uiwmstep-wm r-dn))))
+                       (null (wm/uiwm-drag (wm/uiwmstep-wm r-sec-can)))
+                       (null (wm/uiwm-drag (wm/uiwmstep-wm r-max)))
+                       (null (wm/uiwm-drag (wm/uiwmstep-wm r-appg)))
+                       (null (wm/uiwm-drag (wm/uiwmstep-wm r-stale-mv)))
+                       (fx= h-neg-strip 0) (fx= h-big-sw 0) (fx= h-big-dock (shell/DOCK-HIT-NONE)))
+                  "r429: WM clears drag on secure CANCEL/maximize/app-geom/stale MOVE; shell guards negative/huge dims" ok)))
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; Named skips for the cases whose modules land in later tracks (Section 11.3)
 ;; ---------------------------------------------------------------------------
@@ -2502,8 +2557,9 @@
          (ok25 (test-wm-v2-snap-and-geom))
          (ok26 (test-wm-v2-ingress-and-parity))
          (ok27 (test-wm-v2-adversarial-regress))
+         (ok28 (test-r429-adversarial-regress))
          (_ (print-skips)))
     (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15
-             ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26 ok27)
-      (progn (print "[PASS] run_os_desktop_test: all 27 DISP, INPUT, WM, WM2, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
+             ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26 ok27 ok28)
+      (progn (print "[PASS] run_os_desktop_test: all 28 DISP, INPUT, WM, WM2, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
       1)))
