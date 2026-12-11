@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2547,18 +2547,75 @@ pub fn xa_be_a64_own_unused(i: Val, lo: Val, used: Val, acc: Val) -> Val {
 pub fn xa_be_a64_own_source(ins: Val, iv: Val, dv: Val, nth: Val) -> Val {
     let ds = xa_be_a64_ev_dst_regs(ins);
     let kw = (if ds.is_none() { -1 } else { xa_be_a64_own_last_writes(head(ds), iv, dv, dv.len()) });
+    let km0 = (if pairp(tail(tail(ins))) { xa_be_a64_own_same_tail(ins, iv, dv, dv.len()) } else { -1 });
+    let km = (if (km0 >= 0) { km0 } else { (if (pairp(tail(tail(tail(ins)))) &&
+        al_truthy(&(member(
+            head(ins),
+            vec![
+                sym("add-i"),
+                sym("sub-i"),
+                sym("adds-i"),
+                sym("subs-i"),
+                sym("add-i12"),
+                sym("sub-i12"),
+                sym("ldur-x"),
+                sym("ldr-x"),
+                sym("ldur-w"),
+                sym("ldr-w"),
+                sym("ldur-d"),
+                sym("ldr-d"),
+                sym("ubfm"),
+                sym("sbfm"),
+                sym("and-bm"),
+                sym("orr-bm"),
+                sym("eor-bm"),
+                sym("tst-bm")
+            ]
+        )))) { xa_be_a64_own_same_imm(ins, iv, dv, dv.len()) } else { -1 }) });
     let k0 = xa_be_a64_own_nth_op(head(ins), iv, dv, 0, nth);
     let k = (if (k0 >= 0) { k0 } else { xa_be_a64_own_last_op(head(ins), iv, dv, dv.len()) });
     if (al_truthy(&(member(head(ins), vec![sym("mov-rr"), sym("fmov-dd")]))) && (kw >= 0)) {
         kw
     } else if ((kw >= 0) && al_eq(head(al_at(iv, kw)), head(ins))) {
         kw
+    } else if (km >= 0) {
+        km
     } else if (k >= 0) {
         k
     } else if (kw >= 0) {
         kw
     } else {
         al_at(dv, 0)
+    }
+}
+
+/// Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+pub fn xa_be_a64_own_same_tail(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
+    if (e <= 0) {
+        -1
+    } else {
+        let prev = al_at(iv, al_at(dv, al_wrap((e - 1))));
+        if (al_eq(head(prev), head(ins)) && (tail(tail(prev)) == tail(tail(ins)))) {
+            al_at(dv, al_wrap((e - 1)))
+        } else {
+            xa_be_a64_own_same_tail(ins, iv, dv, al_wrap((e - 1)))
+        }
+    }
+}
+
+/// Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+pub fn xa_be_a64_own_same_imm(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
+    if (e <= 0) {
+        -1
+    } else {
+        let prev = al_at(iv, al_at(dv, al_wrap((e - 1))));
+        if (al_eq(head(prev), head(ins)) &&
+            pairp(tail(tail(tail(prev)))) &&
+            (tail(tail(tail(prev))) == tail(tail(tail(ins))))) {
+            al_at(dv, al_wrap((e - 1)))
+        } else {
+            xa_be_a64_own_same_imm(ins, iv, dv, al_wrap((e - 1)))
+        }
     }
 }
 

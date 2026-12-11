@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 23 structs | 75 effectful]
+// [Alien pure view (go) | 105 fns, 23 structs | 80 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -804,6 +804,19 @@ func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, dead
 	panic("non-exhaustive")
 }
 
+// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+// registration-free local actor liveness check (no monitor allocation per send/recv).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
 // Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
 // local
 // !caps: !actors
@@ -820,28 +833,79 @@ func wsFlushWriteAcks() bool {
 	}
 }
 
-// Synchronously request writer actor to transmit one frame, returning t on success.
+// Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+// crashed writer returns nil promptly instead of stalling for 30 s.
+// local
+// !caps: !actors
+func wsAwaitWriteAck(writer AlPid[WsWriterCmd], sliceMs int64, remMs int64) bool {
+	if (remMs <= 0) {
+		return nil
+	} else {
+		w := func() any { if (remMs < sliceMs) { return remMs }; return sliceMs }()
+		st := func() any {
+			__xar_msg := alRecvTimeout(w) // recv-match
+			if __xar_msg == nil {
+				return alSym("wait")
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(WsWriteAck); ok {
+					from := __xar_v.From
+					_ = from
+					ok := __xar_v.Ok
+					_ = ok
+					if alEqual(from, writer) {
+						if alTruthy(ok) {
+							return alSym("ok")
+						} else {
+							return alSym("fail")
+						}
+					}
+				}
+				return nil
+			}
+		}()
+		if alEq(st, alSym("ok")) {
+			return true
+		} else if alEq(st, alSym("fail")) {
+			return nil
+		} else if alTruthy(__acr_rt_pid_alive(writer)) {
+			return wsAwaitWriteAck(
+				writer,
+				func() any { if (sliceMs < 500) { return alWrap((sliceMs * 2)) }; return 500 }(),
+				alWrap((remMs - w)),
+			)
+		} else {
+			__xar_msg := alRecvTimeout(0) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(WsWriteAck); ok {
+					from := __xar_v.From
+					_ = from
+					ok := __xar_v.Ok
+					_ = ok
+					if alEqual(from, writer) {
+						return ok
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+}
+
+// Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
 // local
 // !caps: !actors
 func writerSendFrame(writer AlPid[WsWriterCmd], opcode int64, fin bool, payload string) bool {
 	wsFlushWriteAcks()
-	me := self()
-	send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: fin, Payload: payload})
-	__xar_msg := alRecvTimeout(30000) // recv-match
-	if __xar_msg == nil {
+	if (!alTruthy(__acr_rt_pid_alive(writer))) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(WsWriteAck); ok {
-			from := __xar_v.From
-			_ = from
-			ok := __xar_v.Ok
-			_ = ok
-			if alEqual(from, writer) {
-				return ok
-			}
-		}
-		panic("non-exhaustive")
+		me := self()
+		send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: fin, Payload: payload})
+		return wsAwaitWriteAck(writer, 50, 30000)
 	}
 }
 
@@ -1361,10 +1425,10 @@ func ws101Wire(accept any) any {
 	return alQuasiquote(alList(alSym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", alUnquote(accept), "\r\n\r\n"))
 }
 
-// The client Upgrade request for host:port at req-path with key ws-key.
+// The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
 // macro
 func wsClientReqWire(reqPath any, host any, port any, wsKey any) any {
-	return alQuasiquote(alList(alSym("cat"), "GET ", alUnquote(reqPath), " HTTP/1.1\r\n", "Host: ", alUnquote(host), ":", alList(alSym("str"), alUnquote(port)), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", alUnquote(wsKey), "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"))
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("host-hdr#"), alList(alSym("if"), alList(alSym("and"), alList(alSym("fx>"), alList(alSym("len"), alUnquote(host)), 0), alList(alSym("fx>="), alList(alSym("bytes-find-byte"), alUnquote(host), 0, 58), 0), alList(alSym("not"), alList(alSym("fx="), alList(alSym("byte"), alUnquote(host), 0), 91))), alList(alSym("cat"), "[", alUnquote(host), "]"), alUnquote(host)))), alList(alSym("cat"), "GET ", alUnquote(reqPath), " HTTP/1.1\r\n", "Host: ", alSym("host-hdr#"), ":", alList(alSym("str"), alUnquote(port)), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", alUnquote(wsKey), "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n")))
 }
 
 // t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
@@ -1586,31 +1650,38 @@ func wsAbandonReader(reader AlPid[WsReaderCmd]) bool {
 	return wsFlushReadAnswers()
 }
 
-// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-// Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-// timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+// Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+// local
 // !caps: !actors
-func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
-	me := self()
-	reader := wsconnReader(conn)
-	wsFlushReadAnswers()
-	send(reader, WsReadMsg{ReplyTo: me, TimeoutMs: timeoutMs})
-	if ((timeoutMs < 0) || (timeoutMs > 1000000000000)) {
-		__xar_msg := alRecv() // recv-match
-		if __xar_v, ok := __xar_msg.(WsReadAns); ok {
-			from := __xar_v.From
-			_ = from
-			msg := __xar_v.Msg
-			_ = msg
-			if alEqual(from, reader) {
-				return msg
-			}
-		}
-		panic("non-exhaustive")
-	} else {
-		__xar_msg := alRecvTimeout(alWrap((timeoutMs + 5000))) // recv-match
+func wsAwaitReadInf(reader AlPid[WsReaderCmd], sliceMs int64) *WsMessage {
+	got := func() any {
+		__xar_msg := alRecvTimeout(sliceMs) // recv-match
 		if __xar_msg == nil {
-			wsAbandonReader(reader)
+			return alCons(nil, nil)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(WsReadAns); ok {
+				from := __xar_v.From
+				_ = from
+				msg := __xar_v.Msg
+				_ = msg
+				if alEqual(from, reader) {
+					return alCons(true, msg)
+				}
+			}
+			return nil
+		}
+	}()
+	if alTruthy(alHead(got)) {
+		return alTail(got)
+	} else if alTruthy(__acr_rt_pid_alive(reader)) {
+		return wsAwaitReadInf(
+			reader,
+			func() any { if (sliceMs < 500) { return alWrap((sliceMs * 2)) }; return 1000 }(),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
 			return nil
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
@@ -1624,6 +1695,85 @@ func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
 				}
 			}
 			panic("non-exhaustive")
+		}
+	}
+}
+
+// Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+// local
+// !caps: !actors
+func wsAwaitReadBounded(reader AlPid[WsReaderCmd], sliceMs int64, remMs int64) *WsMessage {
+	if (remMs <= 0) {
+		wsAbandonReader(reader)
+		return nil
+	} else {
+		w := func() any { if (remMs < sliceMs) { return remMs }; return sliceMs }()
+		got := func() any {
+			__xar_msg := alRecvTimeout(w) // recv-match
+			if __xar_msg == nil {
+				return alCons(nil, nil)
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(WsReadAns); ok {
+					from := __xar_v.From
+					_ = from
+					msg := __xar_v.Msg
+					_ = msg
+					if alEqual(from, reader) {
+						return alCons(true, msg)
+					}
+				}
+				return nil
+			}
+		}()
+		if alTruthy(alHead(got)) {
+			return alTail(got)
+		} else if (alWrap((remMs - w)) <= 0) {
+			wsAbandonReader(reader)
+			return nil
+		} else if alTruthy(__acr_rt_pid_alive(reader)) {
+			return wsAwaitReadBounded(
+				reader,
+				func() any { if (sliceMs < 500) { return alWrap((sliceMs * 2)) }; return 1000 }(),
+				alWrap((remMs - w)),
+			)
+		} else {
+			__xar_msg := alRecvTimeout(0) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(WsReadAns); ok {
+					from := __xar_v.From
+					_ = from
+					msg := __xar_v.Msg
+					_ = msg
+					if alEqual(from, reader) {
+						return msg
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+}
+
+// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+// Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+// other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
+// !caps: !actors
+func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
+	me := self()
+	reader := wsconnReader(conn)
+	wsFlushReadAnswers()
+	if (!alTruthy(__acr_rt_pid_alive(reader))) {
+		return nil
+	} else {
+		send(reader, WsReadMsg{ReplyTo: me, TimeoutMs: timeoutMs})
+		if ((timeoutMs < 0) || (timeoutMs > 1000000000000)) {
+			return wsAwaitReadInf(reader, 50)
+		} else {
+			return wsAwaitReadBounded(reader, 50, alWrap((timeoutMs + 5000)))
 		}
 	}
 }
@@ -2651,16 +2801,21 @@ func wssRdCloseFrame(writer AlPid[WsWriterCmd], payload string) WssRdOut {
 	}
 }
 
-// Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-// chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-// returned with a nil message.
+// True when a non-negative WSS deadline has elapsed.
+// local
+// !caps: !io
+func wssDeadlineExpiredP(deadlineNs int64) bool {
+	return ((deadlineNs >= 0) && (wssMsLeft(deadlineNs) == 0))
+}
+
+// Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+// pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+// writer acknowledgement; on timeout the state is returned with a nil message.
 // local
 // !caps: (!io !actors)
 func wssRdWait(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
 	ms := func() any { if (deadlineNs < 0) { return -1 }; return wssMsLeft(deadlineNs) }()
-	if (ms == 0) {
-		return makeWssrdout(st, nil)
-	} else if (ms < 0) {
+	if (ms < 0) {
 		__xar_msg := alRecv() // recv-match
 		if __xar_v, ok := __xar_msg.(WsReaderPumpData); ok {
 			chunk := __xar_v.Chunk
@@ -2719,18 +2874,20 @@ func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, is
 	off1 := alWrap((wssrdOff(st) + used))
 	plen := alLen(payload)
 	if (opcode == 9) {
-		return wssRdNext(
-			wssRdQueuePong(wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount), writer, payload),
-			isClient,
-			maxFrameBytes,
-			writer,
-			pump,
-			deadlineNs,
-		)
+		st1 := wssRdQueuePong(wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount), writer, payload)
+		if alTruthy(wssDeadlineExpiredP(deadlineNs)) {
+			return makeWssrdout(st1, nil)
+		} else {
+			return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
 	} else if (opcode == 10) {
 		st1 := wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount)
 		if (fragOp > 0) {
-			return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+			if alTruthy(wssDeadlineExpiredP(deadlineNs)) {
+				return makeWssrdout(st1, nil)
+			} else {
+				return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
 		} else {
 			return makeWssrdout(st1, makeWsmessage(alSym("pong"), payload, 0))
 		}
@@ -2758,23 +2915,21 @@ func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, is
 				)
 			}
 		} else {
-			return wssRdNext(
-				wssRdWith(
-					st,
-					buf,
-					off1,
-					2,
-					fragOp,
-					alWrap((fragLen + plen)),
-					func() any { if (plen == 0) { return parts }; return alCons(payload, parts) }(),
-					alWrap((fcount + 1)),
-				),
-				isClient,
-				maxFrameBytes,
-				writer,
-				pump,
-				deadlineNs,
+			st1 := wssRdWith(
+				st,
+				buf,
+				off1,
+				2,
+				fragOp,
+				alWrap((fragLen + plen)),
+				func() any { if (plen == 0) { return parts }; return alCons(payload, parts) }(),
+				alWrap((fcount + 1)),
 			)
+			if alTruthy(wssDeadlineExpiredP(deadlineNs)) {
+				return makeWssrdout(st1, nil)
+			} else {
+				return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
 		}
 	} else if (fragOp > 0) {
 		return wssRdFail(writer, 1002, "data frame interleaved in fragmented message")
@@ -2792,23 +2947,21 @@ func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, is
 			)
 		}
 	} else {
-		return wssRdNext(
-			wssRdWith(
-				st,
-				buf,
-				off1,
-				2,
-				opcode,
-				plen,
-				func() any { if (plen == 0) { return nil }; return []any{payload} }(),
-				1,
-			),
-			isClient,
-			maxFrameBytes,
-			writer,
-			pump,
-			deadlineNs,
+		st1 := wssRdWith(
+			st,
+			buf,
+			off1,
+			2,
+			opcode,
+			plen,
+			func() any { if (plen == 0) { return nil }; return []any{payload} }(),
+			1,
 		)
+		if alTruthy(wssDeadlineExpiredP(deadlineNs)) {
+			return makeWssrdout(st1, nil)
+		} else {
+			return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
 	}
 }
 

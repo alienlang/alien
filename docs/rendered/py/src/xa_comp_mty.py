@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1493,9 +1493,28 @@ def xa_mty_info_missing(d, info):
     else:
         return xa_mty_info_missing(d, tail(info))
 
-# Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists.
+# True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+# variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+def xa_mty_gradual_any_p(atoms, ms):
+    if (atoms is None):
+        return None
+    elif (al_equal(tail(head(atoms)), "ANY") and
+        al_truthy((
+            lambda m:
+                (
+                    True
+                    if (m is None)
+                    else al_or(xa_gtyp_ea_p(m), lambda: (pairp(m) and al_equal(head(m), "uv")))
+                )
+        )(nth(head(head(atoms)), ms)))):
+        return True
+    else:
+        return xa_mty_gradual_any_p(tail(atoms), ms)
+
+# Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+# exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 def xa_mty_chk_exhaust(res, atoms, ms, st, info, cx):
-    if al_truthy(xa_mty_has_any_p(atoms)):
+    if ((xa_gtyp_subst_strict_p(nth(0, cx)) is None) and al_truthy(xa_mty_gradual_any_p(atoms, ms))):
         return True
     elif (res is None):
         return True

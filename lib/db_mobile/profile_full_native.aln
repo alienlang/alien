@@ -91,15 +91,24 @@
                   (not (null (core/corestate-last-dropped-pks c))))
             -999
             (with-arena
-              (let ((hdr16 (ffi-read-str req-ptr 16)))
+              (let* ((hdr16 (ffi-read-str req-ptr 16))
+                     (op (bytes-u32-at hdr16 12)))
                 (if (or (not (equal (sub hdr16 0 4) "ADMQ"))
-                        (not (fx= (bytes-u32-at hdr16 12) (pr/OP-VECTOR-SEARCH))))
+                        (and (not (fx= op (pr/OP-VECTOR-SEARCH))) (not (fx= op (pr/OP-SEARCH)))))
                   -999
                   (let* ((raw (ffi-read-str req-ptr req-len))
                          (out (fstep/full-step-raw st raw))
+                         (st1 (fstep/fullstepout-state out))
+                         (ss0 (fstep/fullstate-search st))
+                         (ss1 (fstep/fullstate-search st1))
                          (resp (fstep/fullstepout-resp out))
                          (rlen (len resp)))
                     (if (or (fstep/fullstepout-poisoned out)
+                            (not (eq (sstep/searchstate-core ss1) c))
+                            (not (eq (sstep/searchstate-indexes ss1) (sstep/searchstate-indexes ss0)))
+                            (not (eq (sstep/searchstate-caches ss1) (sstep/searchstate-caches ss0)))
+                            (not (eq (fstep/fullstate-vectors st1) (fstep/fullstate-vectors st)))
+                            (not (eq (fstep/fullstate-vec-tids st1) (fstep/fullstate-vec-tids st)))
                             (fx< rlen (pr/ADMP-MIN-BYTES))
                             (fx> rlen (pr/ADMR-MAX-BYTES))
                             (fx< cap rlen))
@@ -113,13 +122,29 @@
       fast
       (flib/r1-adm-exec-into h req-ptr req-len dst cap full-step-cb))))
 
-;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
-(def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk-v2 h tid pk dst cap full-get-cb))
+;; Step 1 prepare callback bridging FullState to fast-get-prepare-vcache.
+(def- full-get-prep-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (values (? fstep/FullState) i64 i64 i64)
+  (let ((ss0 (fstep/fullstate-search st)))
+    (bind (nc status o0 o1) (loc/fast-get-prepare-vcache (sstep/searchstate-core ss0) tid pk)
+      (values (if (null nc) nil (fstep/full-state-with-search st (sstep/search-state-with-core ss0 nc)))
+              status o0 o1))))
 
-;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
+;; Step 2 emit callback bridging FullState to fast-get-emit-span (runs inside with-arena).
+(def- full-get-emit-cb ((st fstep/FullState) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64))
+    -> (res/Result str i64)
+  (loc/fast-get-emit-span (sstep/searchstate-core (fstep/fullstate-search st)) tid pk status o0 o1))
+
+;; Stateless range check bridging FullState to fast-range-is-stateless-p.
+(def- full-range-stateless-cb ((st fstep/FullState) (tid i64)) -> bool
+  (loc/fast-range-is-stateless-p (sstep/searchstate-core (fstep/fullstate-search st)) tid))
+
+;; Direct point PK lookup on per-thread R1 handle h (zero-GC with-arena decode/encode + VerifiedCache commit).
+(def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-get-pk-arena h tid pk dst cap full-get-prep-cb full-get-emit-cb full-get-cb))
+
+;; Direct PK range scan on per-thread R1 handle h (zero-GC with-arena on stateless scans + VerifiedCache commit).
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap full-range-cb))
+  (flib/r1-adm-range-pk-arena h tid lo hi lim dst cap full-range-stateless-cb full-range-cb))
 
 ;; Pure ext-bytes open-load callback bridging FullState to step-load-ext.
 (def- full-load-ext-cb ((st fstep/FullState) (nm str) (eb ext-bytes) (hm bool))

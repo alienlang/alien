@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 78 fns, 2 structs | 0 effectful]
+// [Alien pure view (cpp) | 79 fns, 2 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -490,7 +490,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 namespace acr_grpc_codec {
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // namespace h2 = acr_h2  (import acr_h2)
 // namespace h1x = http1_lex  (import http1_lex)
@@ -1221,6 +1221,15 @@ struct GsFlood;
     return int64_t{-1};
   } else {
     return parse_digits(v, int64_t{0}, al_len(v), int64_t{0});
+  }
+}
+
+/// Declared request content-length from validated headers, or -1 when absent.
+[[nodiscard]] int64_t gs_hdr_clen(std::unordered_map<std::string, std::string> hs) {
+  if (al_has(hs, "content-length")) {
+    return gs_parse_clen(al_narrow<std::string>(al_get(hs, "content-length")));
+  } else {
+    return int64_t{-1};
   }
 }
 

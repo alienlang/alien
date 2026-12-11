@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 170 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4109,5 +4109,99 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_null(xa_air_v_param_facts(al_nth(int64_t{0}, ps))) &&
     al_equal(xa_air_v_param_facts(al_nth(int64_t{1}, ps)), al_list(al_list("len-of", "a"))) &&
     al_eq(xa_air_wproof_peer_drop(d), d));
+}
+
+/// Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+/// and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+[[nodiscard]] AlVal xa_air_wproof_ipa_st_p() {
+  const auto lr_src = al_cat("(air-module st_wp_lr\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n", "      (= (r1 val) (call (sym f) o)) (ret r1))))");
+  const auto tc_src = al_cat("(air-module st_wp_tc\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n", "      (tailcall (sym __air_u_f) z))))");
+  const auto pl_src = al_cat("(air-module st_wp_pl\n", "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n", "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n", "      (= (r1 val) (call (sym f) e)) (ret r1))))");
+  const auto sv_src = al_cat("(air-module st_wp_sv\n", "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n", "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n", "  (func __air_u_f ((x val)) -> (val)\n", "    (block entry ((x val)) (ret x)))\n", "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))");
+  const auto kd_src = al_cat("(air-module st_wp_kd\n", "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n", "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n", "      (= (r1 val) (call (sym f) b)) (ret r1))))");
+  const auto lr_p = xa_air_parse_str(lr_src);
+  const auto tc_p = xa_air_parse_str(tc_src);
+  const auto pl_p = xa_air_parse_str(pl_src);
+  const auto sv_p = xa_air_parse_str(sv_src);
+  const auto kd_p = xa_air_parse_str(kd_src);
+  const auto lr_fns = al_if(al_truthy(xa_air_err_p(lr_p)), [&]() { return nullptr; }, [&]() { return xa_air_ipa_len_range_l_mod(xa_air_mod_funcs(al_tail(lr_p)), nullptr); });
+  const auto tc_fns = al_if(al_truthy(xa_air_err_p(tc_p)), [&]() { return nullptr; }, [&]() { return xa_air_ipa_len_range_l_mod(xa_air_mod_funcs(al_tail(tc_p)), nullptr); });
+  const auto pl_fns = al_if(al_truthy(xa_air_err_p(pl_p)), [&]() { return nullptr; }, [&]() { return xa_air_ipa_plist_mod(xa_air_mod_funcs(al_tail(pl_p)), AlMap{}); });
+  const auto sv_fns0 = al_if(al_truthy(xa_air_err_p(sv_p)), [&]() { return nullptr; }, [&]() { return xa_air_mod_funcs(al_tail(sv_p)); });
+  const auto sv_c0 = [&]() -> AlVal {
+    if (al_is_pair(sv_fns0) &&
+      al_is_pair(al_tail(sv_fns0)) &&
+      al_is_pair(al_tail(al_tail(sv_fns0)))) {
+      return al_nth(int64_t{2}, sv_fns0);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto sv_c1 = [&]() -> AlVal {
+    if (al_is_null(sv_c0)) {
+      return nullptr;
+    } else {
+      return xa_air_mk_fn(
+        xa_air_fn_name(sv_c0),
+        xa_air_fn_params(sv_c0),
+        xa_air_fn_rets(sv_c0),
+        xa_air_fn_effects(sv_c0),
+        xa_air_fn_caps(sv_c0),
+        xa_air_fn_blocks(sv_c0),
+        xa_air_fn_valtbl(sv_c0),
+        xa_air_fn_valord(sv_c0),
+        xa_air_fn_blkidx(sv_c0),
+        al_cons("sv-nomv-a64", xa_air_fn_attrs(sv_c0))
+      );
+    }
+  }();
+  const auto sv_fns = al_if(al_is_null(sv_c1), [&]() { return nullptr; }, [&]() { return xa_air_ipa_svnm_promote_x64(al_list(al_nth(int64_t{0}, sv_fns0), al_nth(int64_t{1}, sv_fns0), sv_c1)); });
+  const auto kd_sr = al_if(al_truthy(xa_air_err_p(kd_p)), [&]() { return nullptr; }, [&]() { return xa_air_opt_kd_collect_seeds(xa_air_mod_funcs(al_tail(kd_p)), nullptr); });
+  const auto lr_r = al_if(al_is_pair(lr_fns), [&]() { return xa_air_opt_kb_param_rng(xa_air_v_param_facts(al_head(xa_air_fn_params(al_head(lr_fns))))); }, [&]() { return nullptr; });
+  const auto tc_r = al_if(al_is_pair(tc_fns), [&]() { return xa_air_opt_kb_param_rng(xa_air_v_param_facts(al_head(xa_air_fn_params(al_head(tc_fns))))); }, [&]() { return nullptr; });
+  const auto pl_fs = al_if(al_is_pair(pl_fns), [&]() { return xa_air_v_param_facts(al_head(xa_air_fn_params(al_head(pl_fns)))); }, [&]() { return nullptr; });
+  const auto sv_ok = (al_is_pair(sv_fns) &&
+    al_is_pair(al_tail(al_tail(sv_fns))) &&
+    (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_nth(int64_t{2}, sv_fns)), "sv-nomv")))));
+  const auto kd_tup = al_if(al_is_pair(kd_sr), [&]() { return al_get(al_tail(kd_sr), "f"); }, [&]() { return nullptr; });
+  const auto kd_ok = (al_is_pair(kd_tup) &&
+    al_is_pair(al_head(kd_tup)) &&
+    (al_head(al_head(kd_tup)) <= int64_t{-40}));
+  return al_and(
+    al_is_pair(lr_r),
+    [&]() -> AlVal {
+      return al_and(
+        (al_head(lr_r) <= int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_tail(lr_r) >= int64_t{1}),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_pair(tc_r),
+                [&]() -> AlVal {
+                  return al_and(
+                    (al_head(tc_r) <= int64_t{0}),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (al_tail(tc_r) >= int64_t{2}),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_is_null(pl_fs),
+                            [&]() -> AlVal {
+                              return al_and(sv_ok, [&]() -> AlVal { return kd_ok; });
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 

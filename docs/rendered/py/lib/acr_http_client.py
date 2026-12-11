@@ -153,6 +153,9 @@ def acr_http_client__read_http_response_cap(fd: int, buf: str, method: str, time
                     return cons(None, None)
                 else:
                     return acr_http_client__read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
+            elif ((al_num_eq(status, 101) or al_num_eq(status, 204)) and
+                (al_truthy(has_te) or al_truthy(has_cl))):
+                return cons(None, None)
             elif al_truthy(no_body):
                 return cons(
                     {
@@ -298,6 +301,9 @@ def acr_http_client__tls_read_http_response_cap(conn: tls.Tlsconnection, buf: st
                     return [sym("err"), None, "", c1]
                 else:
                     return acr_http_client__tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
+            elif ((al_num_eq(status, 101) or al_num_eq(status, 204)) and
+                (al_truthy(has_te) or al_truthy(has_cl))):
+                return [sym("err"), None, "", c1]
             elif al_truthy(no_body):
                 return [
                     sym("ok"),
@@ -708,11 +714,11 @@ def acr_http_client__resp_ex_body(s: Dlsrc, rest: str, method: str, dl: int, max
             )
         )
     )
-    br = (make_dlres(sym("ok"), "", rest, s) if al_truthy(no_body) else (make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) if (al_truthy(has_te) and al_truthy(has_cl)) else ((
+    br = (make_dlres(sym("bad"), "framing header in 204 response", "", s) if (al_num_eq(status, 204) and (al_truthy(has_te) or al_truthy(has_cl))) else (make_dlres(sym("ok"), "", rest, s) if al_truthy(no_body) else (make_dlres(sym("bad"), "transfer-encoding with content-length", "", s) if (al_truthy(has_te) and al_truthy(has_cl)) else ((
         read_chunked_loop_dl(s, rest, max_body, dl, 0, None)
         if al_equal(http_ascii_lower(http_trim_ows(te)), "chunked")
         else make_dlres(sym("bad"), "unsupported transfer encoding", "", s)
-    ) if al_truthy(has_te) else (make_dlres(sym("bad"), "invalid content length", "", s) if (al_truthy(has_cl) and (cl < 0)) else (make_dlres(sym("too-large"), "body too large", "", s) if (al_truthy(has_cl) and (cl > max_body)) else (read_exact_loop_dl(s, rest, cl, dl) if al_truthy(has_cl) else read_until_eof_dl(s, (None if al_equal(rest, "") else [rest]), al_len(rest), max_body, dl)))))))
+    ) if al_truthy(has_te) else (make_dlres(sym("bad"), "invalid content length", "", s) if (al_truthy(has_cl) and (cl < 0)) else (make_dlres(sym("too-large"), "body too large", "", s) if (al_truthy(has_cl) and (cl > max_body)) else (read_exact_loop_dl(s, rest, cl, dl) if al_truthy(has_cl) else read_until_eof_dl(s, (None if al_equal(rest, "") else [rest]), al_len(rest), max_body, dl))))))))
     if (not al_eq(dlres_tag(br), sym("ok"))):
         return acr_http_client__ex_fail(br, None, sym("body-too-large"))
     else:

@@ -3729,73 +3729,73 @@ xa_air_rt_w1d_simd_part_07() ->
                     ['if', ['==', pa, pb], [ret, 1]],
                     [
                         'if',
-                        ['and', ['>=', n, 64], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
-                        [tailcall, "rt_w1x_eq_bytes_avx", pa, pb, n]
-                    ],
-                    [
-                        'if',
                         ['>=', n, 16],
                         [
                             'let',
                             [[a, ptr, ['i64->ptr', pa]], [b, ptr, ['i64->ptr', pb]]],
                             [
                                 'if',
-                                ['>=', n, 32],
+                                ['<=', n, 32],
                                 [
-                                    'let',
-                                    [[k, i64, [shr, ['-', n, 1], 5]]],
+                                    ret,
+                                    [
+                                        select,
+                                        [
+                                            '==',
+                                            [
+                                                'and',
+                                                [vmask, [veq, [vload, [vec, i8, 16], a, 0], [vload, [vec, i8, 16], b, 0]]],
+                                                [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 16]], [vload, [vec, i8, 16], b, ['-', n, 16]]]]
+                                            ],
+                                            65535
+                                        ],
+                                        1,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['and', ['>=', n, 64], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
+                                [tailcall, "rt_w1x_eq_bytes_avx", pa, pb, n]
+                            ],
+                            [
+                                'let',
+                                [[a0, ptr, a], [b0, ptr, b], [k, i64, [shr, ['-', n, 1], 5]]],
+                                [
+                                    'if',
+                                    [
+                                        '!=',
+                                        [
+                                            'and',
+                                            [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 32]], [vload, [vec, i8, 16], b, ['-', n, 32]]]],
+                                            [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 16]], [vload, [vec, i8, 16], b, ['-', n, 16]]]]
+                                        ],
+                                        65535
+                                    ],
+                                    [ret, 0]
+                                ],
+                                [
+                                    while,
+                                    ['>', k, 0],
                                     [
                                         'if',
                                         [
                                             '!=',
                                             [
                                                 'and',
-                                                [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 32]], [vload, [vec, i8, 16], b, ['-', n, 32]]]],
-                                                [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 16]], [vload, [vec, i8, 16], b, ['-', n, 16]]]]
+                                                [vmask, [veq, [vload, [vec, i8, 16], a, 0], [vload, [vec, i8, 16], b, 0]]],
+                                                [vmask, [veq, [vload, [vec, i8, 16], a, 16], [vload, [vec, i8, 16], b, 16]]]
                                             ],
                                             65535
                                         ],
                                         [ret, 0]
                                     ],
-                                    [
-                                        while,
-                                        ['>', k, 0],
-                                        [
-                                            'if',
-                                            [
-                                                '!=',
-                                                [
-                                                    'and',
-                                                    [vmask, [veq, [vload, [vec, i8, 16], a, 0], [vload, [vec, i8, 16], b, 0]]],
-                                                    [vmask, [veq, [vload, [vec, i8, 16], a, 16], [vload, [vec, i8, 16], b, 16]]]
-                                                ],
-                                                65535
-                                            ],
-                                            [ret, 0]
-                                        ],
-                                        ['set!', a, ['ptr+', a, 32]],
-                                        ['set!', b, ['ptr+', b, 32]],
-                                        ['set!', k, ['-', k, 1]]
-                                    ],
-                                    [ret, 1]
-                                ]
-                            ],
-                            [
-                                ret,
-                                [
-                                    select,
-                                    [
-                                        '==',
-                                        [
-                                            'and',
-                                            [vmask, [veq, [vload, [vec, i8, 16], a, 0], [vload, [vec, i8, 16], b, 0]]],
-                                            [vmask, [veq, [vload, [vec, i8, 16], a, ['-', n, 16]], [vload, [vec, i8, 16], b, ['-', n, 16]]]]
-                                        ],
-                                        65535
-                                    ],
-                                    1,
-                                    0
-                                ]
+                                    ['set!', a, ['ptr+', a, 32]],
+                                    ['set!', b, ['ptr+', b, 32]],
+                                    ['set!', k, ['-', k, 1]]
+                                ],
+                                [ret, 1]
                             ]
                         ]
                     ],

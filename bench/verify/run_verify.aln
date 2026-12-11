@@ -1814,7 +1814,7 @@
                          "ReaderM" "Relation" "ReprAtom" "ReprTuple" "Runtime" "ShareCommon" "ShareCommonM"
                          "ShareCommonT" "ST" "StateCpsT" "StateRefT'" "StdGen" "Stream" "STWorld" "Subarray"
                          "SubarrayIterator" "System" "ToBool" "ToStream" "TypeName" "TypeNameData" "Void"
-                         "WeaklyLawfulMonadAttach" "Subset" "SSubset"))
+                         "WeaklyLawfulMonadAttach" "Subset" "SSubset" "_ContractCheck"))
       (and (s/starts-with base "Lawful") (fx> (len base) 6))))
 
 ;; True when base names a core namespace that holds no Lean 4.36 declaration and is no type: `Init` (no `Init.*`
@@ -3553,9 +3553,11 @@
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
     (rv-tls-quic-extraction)
     (rv-tls-sansio-extraction)
+    (rv-noise-extraction)
     (rv-db-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
+    (rv-game-extraction)
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -3688,7 +3690,17 @@
     (vec "OsWholeSystemSafetyV4" 'proof "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" nil nil)
     (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
-    (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
+    (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)
+    (vec "InterlockFsm" 'proof "bench/verify/interlock/InterlockFsm.lean" nil nil)
+    (vec "DspSignalExtracted" 'extracted "bench/verify/interlock/DspSignalExtracted.lean"
+         "examples/wasm_embedded/dsp_signal.aln" "dsp-ema-step,dsp-clamp")
+    (vec "InterlockExtracted" 'extracted "bench/verify/interlock/InterlockExtracted.lean"
+         "examples/wasm_embedded/interlock_fsm.aln" "interlock-pack,interlock-step,interlock-is-safe")
+    (vec "Crc8FrameExtracted" 'extracted "bench/verify/interlock/Crc8FrameExtracted.lean"
+         "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
+    (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
+         "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
+    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)))
 
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
@@ -4099,7 +4111,8 @@
             "max-cert-chain-bytes,max-classical-certs,max-pqc-certs,"
             "grp-x25519,grp-x25519-mlkem768,"
             "ctag->cipher,cipher->ctag,cipher->halg,cipher->suite-id,cipher->aead-limit,"
-            "qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial,qso-space-handshake,qso-space-1rtt")
+            "qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial,qso-space-handshake,qso-space-1rtt,"
+            "max-hs-buf,bswap32")
        (list "  (def SANSIO-CS-AES128-GCM " "  (def SANSIO-CS-AES256-GCM " "  (def SANSIO-CS-CHACHA20 "
              "  (def SANSIO-SUITE-GCM " "  (def SANSIO-SUITE-CHACHA "
              "  (def SANSIO-LIMIT-GCM " "  (def SANSIO-LIMIT-CHACHA "
@@ -4113,7 +4126,25 @@
              "  (def- ctag->cipher " "  (def- cipher->ctag " "  (def- cipher->halg "
              "  (def- cipher->suite-id " "  (def- cipher->aead-limit "
              "  (def QSO-SUITE-GCM128 " "  (def QSO-AEAD-LIMIT-GCM "
-             "  (def QSO-SPACE-INITIAL " "  (def QSO-SPACE-HANDSHAKE " "  (def QSO-SPACE-1RTT ")))
+             "  (def QSO-SPACE-INITIAL " "  (def QSO-SPACE-HANDSHAKE " "  (def QSO-SPACE-1RTT "
+             "  (def- MAX-HS-BUF " "  (def- bswap32 ")))
+
+;; Extract pure Noise Protocol Framework rev 34 (AESGCM + ChaChaPoly, SHA256 + BLAKE2b) constants,
+;; 64-bit nonce-monotonicity / exhaustion guards, big-endian bswap32, cipher/hash/slot mappings,
+;; and handshake pattern wire-overhead functions directly from lib/noise.aln.
+(def rv-noise-extraction ()
+  (vec "NoiseExtracted" 'extracted "bench/verify/crypto/NoiseExtracted.lean"
+       "lib/noise.aln"
+       (cat "noise-max-message-len,noise-max-transport-plaintext,noise-max-prologue-len,u32-max,"
+            "hash-len,cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,"
+            "pattern-msg-count,pattern-tokens,write-overhead,slot-aead-alg,inc-nonce-pair")
+       (list "  (def noise-max-message-len " "  (def noise-max-transport-plaintext "
+             "  (def noise-max-prologue-len " "  (def- u32-max "
+             "  (def- hash-len " "  (def- cipher-alg-valid? "
+             "  (def- nonce-halves-valid? " "  (def- nonce-exhausted? "
+             "  (def- bswap32 " "  (def- pattern-msg-count "
+             "  (def- pattern-tokens " "  (def- write-overhead "
+             "  (def- slot-aead-alg " "  (def- inc-nonce-pair ")))
 
 ;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
 ;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and
@@ -4247,6 +4278,19 @@
   (vec "TouchExtracted" 'extracted "bench/verify/touch/TouchExtracted.lean"
        "lib/touch/proto_ids.aln,lib/touch/aot_arm64_enc.aln,lib/touch/layout_v2.aln"
        (rv-touch-roots)))
+
+;; AlienGames extracted module covering all 21 leaf guard modules under lib/game/*.aln (G-P1..G-P20).
+(def rv-game-extraction ()
+  (vec "GameExtracted" 'extracted "bench/verify/game/GameExtracted.lean"
+       (cat "lib/game/core_step.aln,lib/game/agin_frame.aln,lib/game/agdl_frame.aln,"
+            "lib/game/agst_frame.aln,lib/game/agmp_guard.aln,lib/game/rollback.aln,"
+            "lib/game/math3d_guard.aln,lib/game/net_frame_guard.aln,lib/game/audio_guard.aln,"
+            "lib/game/cam3d_guard.aln,lib/game/lockstep_guard.aln,lib/game/agmp_v2_guard.aln,"
+            "lib/game/depth3d_guard.aln,lib/game/metal_depth_guard.aln,lib/game/remote_agmp_guard.aln,"
+            "lib/game/studio_replay_guard.aln,lib/game/wasm_iv32_guard.aln,"
+            "lib/game/wasm_frame_elision_guard.aln,lib/game/android_jni_guard.aln,"
+            "lib/game/wasm_f64x2_guard.aln,lib/game/ptw_ipa_guard.aln")
+       nil))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -6215,7 +6259,13 @@
          (ok (rv-st-check ok (and (eq (car w-static) 'err) (s/contains (cdr w-static) "missing required theorem"))
                "static contract gate must reject an incomplete contract file"))
          (ok (rv-st-check ok (and (eq (car w-kernel) 'err) (s/contains (cdr w-kernel) "missing required theorem"))
-               "clean-scope contract gate must reject an incomplete contract file before running Lean")))
+               "clean-scope contract gate must reject an incomplete contract file before running Lean"))
+         (cc-ns (rv-static-gate "namespace _ContractCheck\ndef helper : Nat := 0\nend _ContractCheck\n" "cc_ns.lean" t))
+         (cc-def (rv-static-gate "def _root_._ContractCheck.helper : Nat := 0\n" "cc_def.lean" t))
+         (ok (rv-st-check ok (and (eq (car cc-ns) 'err) (s/contains (cdr cc-ns) "_ContractCheck"))
+               "static gate must reject declaring into the reserved _ContractCheck namespace"))
+         (ok (rv-st-check ok (and (eq (car cc-def) 'err) (s/contains (cdr cc-def) "_ContractCheck"))
+               "static gate must reject _root_._ContractCheck.* declarations")))
     ok))
 
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
@@ -9004,8 +9054,10 @@
           (let* ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode)))
                  (mc (cond
                        ((or (not (eq (car cov) 'ok)) scan-mode) cov)
-                       ((or (equal label "MediaProofs.lean")
+                       ((or (not (null (rv-contract-relpath label)))
+                            (equal label "MediaProofs.lean")
                             (equal label "TouchExtractedProof.lean")
+                            (equal label "GameProofs.lean")
                             (equal label "AlienDbExtractedProof.lean")
                             (equal label "AlienDbSafety.lean"))
                         (rv-check-proof-file-gates raw (at (cdr g) 0) (at (cdr g) 3) label root))
@@ -9779,6 +9831,14 @@
     ((equal label "AlienOsWholeSystemCert.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsAccessExtracted" "OsNetAccessExtracted"
            "OsUiAccessExtracted" "OsDevAccessExtracted" "OsBootAccessExtracted"))
+    ((equal label "InterlockFsm.lean") (list "Init"))
+    ((equal label "DspSignalExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "InterlockExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "Crc8FrameExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "PowerBudgetExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "EmbeddedKitProofs.lean")
+     (list "Init" "AlienPrelude" "InterlockFsm" "DspSignalExtracted" "InterlockExtracted"
+           "Crc8FrameExtracted" "PowerBudgetExtracted"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS whole-OS, boot, HW-HAL, desktop, AlienNet or AlienFS).
@@ -9823,6 +9883,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienTouch Init-only allowlist")))
          ((null (member "TouchExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import TouchExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "GameProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "GameExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienGames Init-only allowlist")))
+         ((null (member "GameExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import GameExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbExtractedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
@@ -10207,6 +10276,7 @@
   (cond
     ((equal label "MediaProofs.lean") "bench/verify/media/MediaContract.txt")
     ((equal label "TouchExtractedProof.lean") "bench/verify/touch/TouchExtractedContract.txt")
+    ((equal label "GameProofs.lean") "bench/verify/game/GameContract.txt")
     ((equal label "AlienDbExtractedProof.lean") "bench/verify/db/AlienDbExtractedContract.txt")
     ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
     (t nil)))
@@ -10432,6 +10502,10 @@
      (cat "import AlienPrelude\nimport TouchExtracted\nimport TouchExtractedProof\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
           "namespace _ContractCheck\nopen AlienPrelude\nopen TouchExtracted\n\n"))
+    ((equal label "GameProofs.lean")
+     (cat "import AlienPrelude\nimport GameExtracted\nimport GameProofs\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen GameExtracted\n\n"))
     ((equal label "AlienDbSafety.lean")
      (cat "import AlienDbSafety\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
@@ -10629,6 +10703,54 @@
           "t30_layout_mirror_rtl_x_involutive" "t31_legacy_prop_helpers_and_i_mob_range"
           "t32_ins_mov_u32_injective_and_distinct" "t33_aval_proto_ids_bridge"
           "t34_aval_arm64_enc_bridge" "t35_aval_layout_v2_bridge")))
+
+;; Required public theorems of bench/verify/game/GameProofs.lean (130 extracted-code theorems across 19 lib/game modules, G-P1..G-P18).
+(def rv-game-required-theorems ()
+  (rv-prefix-names "GameProofs."
+    (list "gp1_clamp_dt_bounds" "gp1_step_count_bounded" "gp1_next_accum_bounded" "gp1_alpha_q16_bounds"
+          "gp1_step_return_mode_switch_rejected" "gp1_u32_wrap_checkpoint" "gp2_agin_expected_bytes_valid"
+          "gp2_agin_continuation_drops_ended_and_cancelled" "gp2_agin_continuation_rewrites_active_to_moved"
+          "gp2_agdl_fixed_op_bounds" "gp2_agdl_text_record_bounds" "gp2_agdl_can_append_preserves_cap"
+          "gp3_fuel_step_strict_descent" "gp3_fuel_exhaustion_traps" "gp3_depth_enter_fail_closed"
+          "gp3_total_ops_ceiling" "gp3_canon_rejects_neg_zero_and_nonfinite" "gp3_canon_idempotent"
+          "gp4_agst_expected_bytes_exact" "gp4_agst_oversize_returns_limit" "gp4_agst_saucer_breaker_sizes"
+          "gp1_valid_dt_rejects_negative" "gp1_valid_fixed_dt_range" "gp1_latch_edges_idempotent"
+          "gp2_agin_rejects_out_of_range_touches" "gp2_agdl_rejects_invalid_opcodes" "gp3_fuel_zero_immediate_trap"
+          "gp4_agst_rejects_unaligned_body" "gp4_agst_kepler_dash_sizes" "gp4_agst_titan_defense_sizes"
+          "gp5_rb_window_positive" "gp5_rb_slot_negative_safe" "gp5_rb_slot_window_bijective"
+          "gp5_rb_clamp_target_bounded" "gp5_rb_next_confirmed_monotonic" "gp5_rb_no_mispredict_zero_resim"
+          "gp5_rb_resim_steps_bounded" "gp5_rb_mispredict_reflexive_false" "gp5_rb_ghost_next_idx_bounded"
+          "gp5_rb_valid_window_rejects_excess_horizon" "gp6_m3g_frustum_positive" "gp6_m3g_z_visible_positive_denom"
+          "gp6_m3g_z_visible_rejects_behind_camera" "gp6_m3g_clamp_focal_bounds" "gp6_m3g_clamp_focal_idempotent"
+          "gp6_m3g_clamp_screen_px_bounds" "gp6_m3g_depth_ordered_implies_visible" "gp6_m3g_can_emit_tri_preserves_cap"
+          "gp6_m3g_fog_q8_bounds" "gp6_m3g_clamp_shade_q8_bounds" "gp7_nf_limits_positive"
+          "gp7_nf_payload_ok_bounds" "gp7_nf_bundle_len_ok_bounds" "gp7_nf_tick_in_horizon_rejects_future_dos"
+          "gp7_nf_clamp_latency_and_loss_bounds" "gp8_au_constants_exact" "gp8_au_voice_valid_range"
+          "gp8_au_clamp_gain_bounds" "gp8_au_wasm_out_rejects_overflow" "gp8_au_clamp_bpm_bounds"
+          "gp9_cam3d_constants_positive" "gp9_clamp_bank_mrad_bounds" "gp9_clamp_boost_permille_bounds"
+          "gp9_clamp_combo_bounds" "gp9_ring_visible_positive_depth" "gp9_clamp_ring_rad_mm_bounds"
+          "gp9_clamp_canyon_slices_bounds" "gp9_particle_budget_bounded" "gp10_lockstep_constants_exact"
+          "gp10_ring_slot_bounded" "gp10_replay_len_valid_caps_wire_bytes" "gp10_clamp_dt_us_bounds"
+          "gp10_norm_seed_nonzero" "gp10_rollback_window_valid_bounds" "gp10_pacer_window_clamp_bounds"
+          "gp11_agmp2_constants_exact" "gp11_tel_alias_valid_bounds" "gp11_cond_depth_ok_bounds"
+          "gp11_branch_fuel_strict_descent" "gp11_lerp_node_cost_bounded" "gp11_pulse_node_cost_bounded"
+          "gp11_clamp_node_budget_bounds" "gp11_reactive_gen_next_positive" "gp12_depth3d_constants_exact"
+          "gp12_clamp_z16_bounds" "gp12_depth_ordered_strict" "gp12_light_radius_ok_strict"
+          "gp12_clamp_shield_hp_bounds" "gp12_boss_max_hp_bounds" "gp12_clamp_bolt_count_and_pwa_bounds"
+          "gp13_depth32_u16_valid_iff" "gp13_metal_vert_cap_bounds" "gp13_audio_pcm_frames_bounds"
+          "gp13_audio_sr_clamp_bounds" "gp13_sfx_freq_hz_audible_bounds" "gp13_game_slot_mod_bounds"
+          "gp13_gles3_dl_bounds_iff" "gp13_gamepad_mask_bounds" "gp14_remote_game_id_valid_iff"
+          "gp14_remote_seq_monotonic_rejects_replay" "gp14_remote_sig_len_exact" "gp14_remote_payload_cap_iff"
+          "gp14_remote_session_match_iff" "gp14_pwa_icon_size_valid_bounds" "gp14_bloom_reduced_pct_bounds"
+          "gp15_snap_ring_cap_ok_iff" "gp15_scrub_idx_clamp_bounds" "gp15_replay_log_cap_ok_iff"
+          "gp15_tel_slot_valid_iff" "gp15_snap_stride_ok_iff" "gp15_gif_size_ok_iff"
+          "gp15_alpha_q16_valid_iff" "gp15_studio_epoch_inc_positive" "gp16_b32_slot_limit_bounds"
+          "gp16_iv32_byte_offset_safe_no_i32_overflow" "gp16_stride_pow2_ok_bounds" "gp16_moff_inline_ok_iff"
+          "gp16_tlim8_guard_page_bounds" "gp16_diff_cases_valid_iff" "gp16_diff_ulp_zero_iff"
+          "gp17_frame_elide_ok_iff" "gp17_bfs_grid_valid_bounds" "gp17_bfs_idx_in_range"
+          "gp17_bfs_step_cardinal_unit" "gp17_wasm_size_ok_iff" "gp18_jni_agin_and_agov_bounds"
+          "gp18_jni_agdl_retry_ok_iff" "gp18_jni_pcm_len_ok_iff" "gp18_jni_sfx_clamp_bounds"
+          "gp18_jni_sr_clamp_bounds")))
 
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()
@@ -10839,8 +10961,17 @@
     ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
     ((equal label "MediaProofs.lean") (rv-media-required-theorems))
     ((equal label "TouchExtractedProof.lean") (rv-touch-extracted-required-theorems))
+    ((equal label "GameProofs.lean") (rv-game-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
+    ((equal label "PlaygroundGuardProofs.lean")
+     (rv-prefix-names "PlaygroundGuardProofs."
+       (list "wh_guard_sound_rows" "wh_guard_sound_cols" "wh_guard_sound_joins"
+             "wh_guard_sound_ctes" "wh_guard_all_windows_bounded" "wh_guard_join_no_cartesian"
+             "os_framed_ro_sticky_step" "os_framed_ro_sticky_trace" "os_boot_id_monotone_step"
+             "os_boot_id_monotone_trace" "os_safe_inv_step" "os_nonfaulted_enforces_revocations"
+             "os_failed_recovery_halts_fail_closed" "os_faulted_blocks_exec"
+             "wasm_region_no_wrap32" "wasm_disjoint_no_byte_alias" "wasm_resize_cap_bounded")))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
@@ -11285,6 +11416,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
                     ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
                     ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
@@ -11618,6 +11750,7 @@
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       ((get opts "media-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/media/"))
       ((get opts "touch-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/touch/"))
+      ((get opts "game-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/game/"))
       ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
       (t 1))))
 
@@ -11641,6 +11774,7 @@
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
                   (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")
+                  (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
@@ -11692,39 +11826,48 @@
            ((and (get opts "alienfs-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienhal-extract") (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract")
+                     (get opts "alienhal-extract") (get opts "media-extract") (get opts "db-extract")
+                     (get opts "touch-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
            ((and (get opts "alienhal-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract")
+                     (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
            ((and (get opts "media-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "db-extract") (get opts "touch-extract")
+                     (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
            ((and (get opts "db-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "touch-extract")
+                     (get opts "touch-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --db-extract cannot be combined with other mode flags") 2))
            ((and (get opts "touch-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract")
+                     (get opts "db-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --touch-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "game-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "db-extract") (get opts "touch-extract")
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --game-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract") (not (null acr-file)))
+                (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract")
+                (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))

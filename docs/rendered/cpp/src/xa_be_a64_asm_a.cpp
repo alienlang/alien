@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5032,6 +5032,27 @@ template <typename V = AlVal>
   }
 }
 
+/// True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+/// (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_td_s_no_x1617_ue_p(auto xs, auto defd) {
+  if (al_is_null(xs)) {
+    return true;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto ud = xa_be_a64_peep_live_ud(ins, int64_t{477630463}, int64_t{477626369}, nullptr);
+    const auto u = (ud & int64_t{536870911});
+    const auto d = al_if(al_eq(op, al_sym("movk")), [&]() { return xa_be_a64_peep_gbit(al_nth(int64_t{1}, ins)); }, [&]() { return al_shr(ud, int64_t{29}); });
+    if ((ud == int64_t{536870911}) ||
+      (!(((u & (defd ^ int64_t{536870911})) & int64_t{196608}) == int64_t{0}))) {
+      return nullptr;
+    } else {
+      return xa_be_a64_peep_td_s_no_x1617_ue_p(al_tail(xs), (defd | d));
+    }
+  }
+}
+
 /// Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 /// `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 [[nodiscard]] AlVal xa_be_a64_peep_fold_tail_diamond(auto br, auto r1, auto tgt, auto ref_m, auto back_m) {
@@ -5043,7 +5064,8 @@ template <typename V = AlVal>
     return nullptr;
   } else {
     const auto sp = xa_be_a64_peep_td_take_s(r1, tgt, int64_t{4}, nullptr);
-    if (al_is_null(sp)) {
+    if (al_is_null(sp) ||
+      (!(al_truthy(xa_be_a64_peep_td_s_no_x1617_ue_p(al_nth(int64_t{0}, sp), int64_t{0}))))) {
       return nullptr;
     } else {
       return xa_be_a64_peep_td_scan_t(

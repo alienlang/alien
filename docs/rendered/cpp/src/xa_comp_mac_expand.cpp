@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 94 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,6 +187,8 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -403,6 +405,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_mac_rw_cont(auto val, auto kstk, auto stbl, auto gid);
 [[nodiscard]] AlVal xa_mac_rw_gen_defun(auto f, auto stbl, auto gid);
 [[nodiscard]] AlVal xa_mac_rw_ret_pred(auto hasret, auto rawret, auto stbl, auto gid);
+[[nodiscard]] AlVal xa_mac_pat_syms_avl(auto stk, auto acc);
 [[nodiscard]] AlVal xa_mac_expand_top_counted(auto forms, auto stbl, auto gid, auto acc, auto lim, auto cnt);
 [[nodiscard]] AlVal xa_chk_internal_form_b(auto hd, auto hn, auto args, auto istop, auto rem, auto allow_stash);
 [[nodiscard]] AlVal xa_check_internal_loop(auto stk, auto allow_stash);
@@ -429,45 +432,45 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-/// args) or `append`.
+/// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+/// `__xa_b_list` (<=64 args) or `__xa_b_append`.
 [[nodiscard]] AlVal xa_qq_mk_cons(auto a, auto b) {
   if (al_truthy(xa_qq_const_p(a)) && al_truthy(xa_qq_const_p(b))) {
     return al_list(al_sym("quote"), al_cons(xa_qq_const_val(a), xa_qq_const_val(b)));
   } else if (al_is_null(b)) {
-    return al_list(al_sym("list"), a);
+    return al_list(al_sym("__xa_b_list"), a);
   } else if (al_is_pair(b) &&
-    al_eq(al_head(b), al_sym("list")) &&
+    al_eq(al_head(b), al_sym("__xa_b_list")) &&
     (xa_list_len(al_tail(b)) < int64_t{64})) {
-    return al_cons(al_sym("list"), al_cons(a, al_tail(b)));
-  } else if (al_is_pair(b) && al_eq(al_head(b), al_sym("list"))) {
-    return al_list(al_sym("append"), al_list(al_sym("list"), a), b);
+    return al_cons(al_sym("__xa_b_list"), al_cons(a, al_tail(b)));
+  } else if (al_is_pair(b) && al_eq(al_head(b), al_sym("__xa_b_list"))) {
+    return al_list(al_sym("__xa_b_append"), al_list(al_sym("__xa_b_list"), a), b);
   } else if (al_is_pair(b) &&
-    al_eq(al_head(b), al_sym("append")) &&
+    al_eq(al_head(b), al_sym("__xa_b_append")) &&
     al_is_pair(al_tail(b)) &&
     al_is_pair(al_tail(al_tail(b))) &&
     al_is_null(al_tail(al_tail(al_tail(b)))) &&
     al_is_pair(al_nth(int64_t{1}, b)) &&
-    al_eq(al_head(al_nth(int64_t{1}, b)), al_sym("list"))) {
+    al_eq(al_head(al_nth(int64_t{1}, b)), al_sym("__xa_b_list"))) {
     if (xa_list_len(al_tail(al_nth(int64_t{1}, b))) < int64_t{64}) {
       return al_list(
-        al_sym("append"),
-        al_cons(al_sym("list"), al_cons(a, al_tail(al_nth(int64_t{1}, b)))),
+        al_sym("__xa_b_append"),
+        al_cons(al_sym("__xa_b_list"), al_cons(a, al_tail(al_nth(int64_t{1}, b)))),
         al_nth(int64_t{2}, b)
       );
     } else {
-      return al_list(al_sym("append"), al_list(al_sym("list"), a), b);
+      return al_list(al_sym("__xa_b_append"), al_list(al_sym("__xa_b_list"), a), b);
     }
-  } else if (al_is_pair(b) && al_eq(al_head(b), al_sym("append"))) {
-    return al_list(al_sym("append"), al_list(al_sym("list"), a), b);
+  } else if (al_is_pair(b) && al_eq(al_head(b), al_sym("__xa_b_append"))) {
+    return al_list(al_sym("__xa_b_append"), al_list(al_sym("__xa_b_list"), a), b);
   } else if (al_is_pair(b) &&
     al_eq(al_head(b), al_sym("quote")) &&
     al_is_pair(al_tail(b)) &&
     al_is_null(al_tail(al_tail(b))) &&
     al_truthy(xa_proper_list_p(al_nth(int64_t{1}, b)))) {
-    return al_list(al_sym("append"), al_list(al_sym("list"), a), b);
+    return al_list(al_sym("__xa_b_append"), al_list(al_sym("__xa_b_list"), a), b);
   } else {
-    return al_list(al_sym("cons"), a, b);
+    return al_list(al_sym("__xa_b_cons"), a, b);
   }
 }
 
@@ -600,11 +603,11 @@ inline std::string al_string_downcase(std::string s) {
     } else if (al_equal(kind, int64_t{2})) {
       const auto spl = xa_qq_splice_chk(al_nth(int64_t{1}, fr));
       return xa_qq_cont(
-        al_if(al_is_null(val), [&]() { return spl; }, [&]() { return al_list(al_sym("append"), spl, val); }),
+        al_if(al_is_null(val), [&]() { return spl; }, [&]() { return al_list(al_sym("__xa_b_append"), spl, val); }),
         rem
       );
     } else if (al_equal(kind, int64_t{4})) {
-      const auto vres = al_if(al_truthy(xa_qq_const_p(val)), [&]() { return al_cons(al_sym("__xa_vec_lit"), xa_qq_const_val(val)); }, [&]() { return al_list(al_sym("apply"), al_sym("vec"), val); });
+      const auto vres = al_if(al_truthy(xa_qq_const_p(val)), [&]() { return al_cons(al_sym("__xa_vec_lit"), xa_qq_const_val(val)); }, [&]() { return al_list(al_sym("__xa_b_apply"), al_sym("__xa_b_vec"), val); });
       return xa_qq_cont(vres, rem);
     } else if (al_equal(kind, int64_t{5})) {
       return xa_qq_vec_eval(
@@ -634,11 +637,11 @@ inline std::string al_string_downcase(std::string s) {
       al_list(al_sym("xa-std-proper-list-p"), al_sym("__xa_qs")),
       al_sym("__xa_qs"),
       al_list(
-        al_sym("error"),
+        al_sym("__xa_b_error"),
         al_list(
-          al_sym("cat"),
+          al_sym("__xa_b_cat"),
           "unquote-splicing: expected proper list, got ",
-          al_list(al_sym("format-sexp"), al_sym("__xa_qs"))
+          al_list(al_sym("__xa_b_format-sexp"), al_sym("__xa_qs"))
         )
       )
     )
@@ -659,6 +662,88 @@ inline std::string al_string_downcase(std::string s) {
   const auto form = xa_qq_expand_args(args);
   [[maybe_unused]] const auto _sbx = xa_mac_sbx_chk(form, stbl);
   return xa_mac_rw_eval(form, kstk, stbl, gid);
+}
+
+/// True when `x` is the symbol `map` (case-insensitive).
+[[nodiscard]] AlVal xa_mac_sym_is_map_p(auto x) {
+  return (al_is_sym(x) && (!al_is_null(x)) && al_equal(al_string_downcase(al_str(x)), "map"));
+}
+
+/// True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+[[nodiscard]] AlVal xa_mac_params_bind_map_p(auto ps) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else if (al_is_sym(ps)) {
+    return xa_mac_sym_is_map_p(ps);
+  } else if (al_is_null(al_is_pair(ps))) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto p = al_head(ps);
+    return al_or(
+      xa_mac_sym_is_map_p(p),
+      [&]() -> AlVal {
+        return al_and(al_is_pair(p), [&]() -> AlVal { return xa_mac_sym_is_map_p(al_head(p)); });
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_mac_params_bind_map_p(al_tail(ps));
+  }
+}
+
+/// True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+[[nodiscard]] AlVal xa_mac_bnds_bind_map_p(auto bs) {
+  if (al_is_null(al_is_pair(bs))) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto b = al_head(bs);
+    return al_and(al_is_pair(b), [&]() -> AlVal { return xa_mac_sym_is_map_p(xa_mac_bnd_var(b)); });
+  }())) {
+    return true;
+  } else {
+    return xa_mac_bnds_bind_map_p(al_tail(bs));
+  }
+}
+
+/// True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+[[nodiscard]] AlVal xa_mac_pat_binds_map_p(auto pat) {
+  return (!(al_is_null(xa_sb_has_p("map", xa_mac_pat_syms_avl(al_list(pat), nullptr)))));
+}
+
+/// True when any top-level definition in `forms` defines a bare function or global named `map`.
+[[nodiscard]] AlVal xa_mac_forms_def_map_p(auto forms) {
+  if (al_is_null(al_is_pair(forms))) {
+    return nullptr;
+  } else {
+    const auto f = al_head(forms);
+    if (al_is_pair(f) &&
+      al_is_sym(al_head(f)) &&
+      al_is_pair(al_tail(f)) &&
+      al_truthy(xa_str_in(
+        al_string_downcase(al_str(al_head(f))),
+        "def",
+        "def-",
+        "defun",
+        "defun-local",
+        "defvar"
+      )) &&
+      al_truthy(xa_mac_sym_is_map_p(xa_def_hdr_name(al_nth(int64_t{1}, f))))) {
+      return true;
+    } else {
+      return xa_mac_forms_def_map_p(al_tail(forms));
+    }
+  }
+}
+
+/// Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+/// `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+[[nodiscard]] AlVal xa_mac_with_map_shad(auto cond_p, auto stbl, auto kstk) {
+  if (al_truthy(cond_p) && al_is_null(xa_sb_get_val(" ?map_shad", stbl))) {
+    return al_cons(xa_avl_put(" ?map_shad", true, stbl), al_cons(al_list(int64_t{13}, stbl), kstk));
+  } else {
+    return al_cons(stbl, kstk);
+  }
 }
 
 /// Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
@@ -694,20 +779,31 @@ inline std::string al_string_downcase(std::string s) {
       } else if (al_equal(hn, "lambda")) {
         const auto lh = xa_parse_lambda_hdr(args);
         const auto pfx = al_if(al_truthy(al_nth(int64_t{2}, lh)), [&]() { return al_list(hd, al_nth(int64_t{0}, lh), al_sym("->"), al_nth(int64_t{3}, lh)); }, [&]() { return al_list(hd, al_nth(int64_t{0}, lh)); });
-        return xa_mac_rw_list(
-          al_nth(int64_t{4}, lh),
-          al_cons(al_list(int64_t{1}, pfx), kstk),
+        const auto sc = xa_mac_with_map_shad(
+          xa_mac_params_bind_map_p(al_nth(int64_t{0}, lh)),
           stbl,
-          gid
+          al_cons(al_list(int64_t{1}, pfx), kstk)
         );
+        return xa_mac_rw_list(al_nth(int64_t{4}, lh), al_tail(sc), al_head(sc), gid);
       } else if (al_equal(hn, "mv-let") || al_equal(hn, "bind")) {
         const auto nhd = al_if(al_equal(hn, "bind"), [&]() { return al_sym("mv-let"); }, [&]() { return hd; });
-        return xa_mac_rw_list(
-          al_tail(args),
-          al_cons(al_list(int64_t{1}, al_list(nhd, al_head(args))), kstk),
-          stbl,
-          gid
-        );
+        if (al_is_pair(args) &&
+          al_is_pair(al_tail(args)) &&
+          al_truthy(xa_mac_params_bind_map_p(al_head(args)))) {
+          return xa_mac_rw_eval(
+            al_nth(int64_t{1}, args),
+            al_cons(al_list(int64_t{14}, nhd, al_head(args), al_tail(al_tail(args))), kstk),
+            stbl,
+            gid
+          );
+        } else {
+          return xa_mac_rw_list(
+            al_tail(args),
+            al_cons(al_list(int64_t{1}, al_list(nhd, al_head(args))), kstk),
+            stbl,
+            gid
+          );
+        }
       } else if (al_equal(hn, "__xa_setq")) {
         return xa_mac_rw_list(
           al_tail(args),
@@ -734,15 +830,18 @@ inline std::string al_string_downcase(std::string s) {
         return xa_mac_rw_eval(al_head(bf), kstk, stbl, al_tail(bf));
       } else if (al_equal(hn, "recv-match")) {
         const auto parsed = xa_mac_parse_recv_raw(args, nullptr, nullptr, nullptr);
-        return xa_mac_rw_clauses(
+        return xa_mac_rw_clauses_mode(
           xa_mac_recv_to_clauses(parsed),
+          true,
           al_cons(al_list(int64_t{9}), kstk),
           stbl,
           gid
         );
-      } else if (al_equal(hn, "map") && al_truthy(xa_mac_even_len_p(args))) {
+      } else if (al_equal(hn, "map") &&
+        al_truthy(xa_mac_even_len_p(args)) &&
+        al_is_null(xa_sb_get_val(" ?map_shad", stbl))) {
         if (al_is_null(args)) {
-          return xa_mac_rw_cont(al_list(al_sym("make-map")), kstk, stbl, gid);
+          return xa_mac_rw_cont(al_list(al_sym("__xa_b_make-map")), kstk, stbl, gid);
         } else {
           return xa_mac_rw_list(args, al_cons(al_list(int64_t{8}), kstk), stbl, gid);
         }
@@ -795,15 +894,21 @@ inline std::string al_string_downcase(std::string s) {
       const auto ndone = al_cons(al_list(al_nth(int64_t{5}, fr), bval), al_nth(int64_t{2}, fr));
       const auto btodo = al_nth(int64_t{3}, fr);
       const auto body = al_nth(int64_t{4}, fr);
+      const auto is_star = al_equal(al_string_downcase(al_str(hd)), "let*");
       if (al_is_null(btodo)) {
-        return xa_mac_rw_list(
-          body,
-          al_cons(al_list(int64_t{1}, al_list(hd, al_reverse(ndone))), rem),
+        const auto sc = xa_mac_with_map_shad(
+          al_if(al_truthy(is_star), [&]() { return xa_mac_sym_is_map_p(al_nth(int64_t{5}, fr)); }, [&]() { return xa_mac_bnds_bind_map_p(ndone); }),
           stbl,
-          gid
+          al_cons(al_list(int64_t{1}, al_list(hd, al_reverse(ndone))), rem)
         );
+        return xa_mac_rw_list(body, al_tail(sc), al_head(sc), gid);
       } else {
         const auto bn = al_head(btodo);
+        const auto sc = xa_mac_with_map_shad(
+          al_and(is_star, [&]() -> AlVal { return xa_mac_sym_is_map_p(al_nth(int64_t{5}, fr)); }),
+          stbl,
+          rem
+        );
         return xa_mac_rw_eval(
           al_nth(int64_t{1}, bn),
           al_cons(al_list(
@@ -813,9 +918,9 @@ inline std::string al_string_downcase(std::string s) {
             al_tail(btodo),
             body,
             xa_mac_bnd_var(bn),
-            xa_mac_rw_bnd_type_in(bn, stbl)
-          ), rem),
-          stbl,
+            xa_mac_rw_bnd_type_in(bn, al_head(sc))
+          ), al_tail(sc)),
+          al_head(sc),
           gid
         );
       }
@@ -836,16 +941,18 @@ inline std::string al_string_downcase(std::string s) {
       const auto ncl = al_cons(al_nth(int64_t{3}, fr), val);
       const auto ndone = al_cons(ncl, al_nth(int64_t{1}, fr));
       const auto todo = al_nth(int64_t{2}, fr);
+      const auto pat_p = xa_nth_safe(int64_t{4}, fr);
       if (al_is_null(todo)) {
         return xa_mac_rw_cont(al_reverse(ndone), rem, stbl, gid);
       } else {
         const auto nxt = al_head(todo);
-        return xa_mac_rw_list(
-          al_tail(nxt),
-          al_cons(al_list(int64_t{4}, ndone, al_tail(todo), al_head(nxt)), rem),
+        const auto k1 = al_cons(al_list(int64_t{4}, ndone, al_tail(todo), al_head(nxt), pat_p), rem);
+        const auto sc = xa_mac_with_map_shad(
+          al_and(pat_p, [&]() -> AlVal { return xa_mac_pat_binds_map_p(al_head(nxt)); }),
           stbl,
-          gid
+          k1
         );
+        return xa_mac_rw_list(al_tail(nxt), al_tail(sc), al_head(sc), gid);
       }
     } else if (al_equal(kind, int64_t{5})) {
       return xa_mac_rw_clauses(
@@ -855,8 +962,9 @@ inline std::string al_string_downcase(std::string s) {
         gid
       );
     } else if (al_equal(kind, int64_t{6})) {
-      return xa_mac_rw_clauses(
+      return xa_mac_rw_clauses_mode(
         al_nth(int64_t{1}, fr),
+        true,
         al_cons(al_list(int64_t{7}, val), rem),
         stbl,
         gid
@@ -865,7 +973,12 @@ inline std::string al_string_downcase(std::string s) {
       const auto mr = xa_mac_expand_match(al_nth(int64_t{1}, fr), val, stbl, gid);
       return xa_mac_rw_cont(al_head(mr), rem, stbl, al_tail(mr));
     } else if (al_equal(kind, int64_t{8})) {
-      return xa_mac_rw_cont(xa_mac_build_map_put(val, al_list(al_sym("make-map"))), rem, stbl, gid);
+      return xa_mac_rw_cont(
+        xa_mac_build_map_put(val, al_list(al_sym("__xa_b_make-map"))),
+        rem,
+        stbl,
+        gid
+      );
     } else if (al_equal(kind, int64_t{9})) {
       const auto mr = xa_mac_expand_recv_match(val, stbl, gid);
       return xa_mac_rw_cont(al_head(mr), rem, stbl, al_tail(mr));
@@ -879,12 +992,12 @@ inline std::string al_string_downcase(std::string s) {
       const auto lhss = al_nth(int64_t{3}, fr);
       const auto body = al_nth(int64_t{4}, fr);
       if (al_is_null(btodo)) {
-        return xa_mac_rw_list(
-          body,
-          al_cons(al_list(int64_t{12}, al_reverse(lhss), al_reverse(ndone)), rem),
+        const auto sc = xa_mac_with_map_shad(
+          xa_mac_params_bind_map_p(lhss),
           stbl,
-          gid
+          al_cons(al_list(int64_t{12}, al_reverse(lhss), al_reverse(ndone)), rem)
         );
+        return xa_mac_rw_list(body, al_tail(sc), al_head(sc), gid);
       } else {
         const auto bn = al_head(btodo);
         return xa_mac_rw_eval(
@@ -894,6 +1007,15 @@ inline std::string al_string_downcase(std::string s) {
           gid
         );
       }
+    } else if (al_equal(kind, int64_t{13})) {
+      return xa_mac_rw_cont(val, rem, al_nth(int64_t{1}, fr), gid);
+    } else if (al_equal(kind, int64_t{14})) {
+      const auto sc = xa_mac_with_map_shad(
+        true,
+        stbl,
+        al_cons(al_list(int64_t{1}, al_list(al_nth(int64_t{1}, fr), al_nth(int64_t{2}, fr), val)), rem)
+      );
+      return xa_mac_rw_list(al_nth(int64_t{3}, fr), al_tail(sc), al_head(sc), gid);
     } else {
       const auto lhss = al_nth(int64_t{1}, fr);
       const auto vals = al_nth(int64_t{2}, fr);
@@ -1307,18 +1429,16 @@ inline std::string al_string_downcase(std::string s) {
         } else {
           const auto rwp = xa_mac_rw_param_preds(al_nth(int64_t{2}, f), fnstbl, gid, nullptr);
           const auto rwr = xa_mac_rw_ret_pred(hasret, rawret, fnstbl, al_tail(rwp));
-          const auto rw = [&]() -> AlVal {
-            if (al_truthy(body_needs)) {
-              return xa_mac_rw_list(
-                body,
-                nullptr,
-                xa_mac_def_scope_stbl(al_nth(int64_t{2}, f), body, fnstbl),
-                al_tail(rwr)
-              );
+          const auto body_stbl = [&]() -> AlVal {
+            const auto s0 = xa_mac_def_scope_stbl(al_nth(int64_t{2}, f), body, fnstbl);
+            if (al_truthy(xa_mac_params_bind_map_p(al_nth(int64_t{2}, f))) &&
+              al_is_null(xa_sb_get_val(" ?map_shad", s0))) {
+              return xa_avl_put(" ?map_shad", true, s0);
             } else {
-              return al_cons(body, al_tail(rwr));
+              return s0;
             }
           }();
+          const auto rw = al_if(al_truthy(body_needs), [&]() { return xa_mac_rw_list(body, nullptr, body_stbl, al_tail(rwr)); }, [&]() { return al_cons(body, al_tail(rwr)); });
           const auto withcap = al_if(al_truthy(hascap), [&]() { return al_cons(rawcap, al_head(rw)); }, [&]() { return al_head(rw); });
           const auto nrest = al_if(al_truthy(hasret), [&]() { return al_cons(al_sym("->"), al_cons(al_head(rwr), withcap)); }, [&]() { return withcap; });
           const auto nf = al_cons(normhd, al_cons(hdr, al_cons(al_head(rwp), nrest)));
@@ -1341,13 +1461,14 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 [[nodiscard]] AlVal xa_mac_expand_top_loop(auto forms, auto stbl, auto gid, auto acc) {
-  const auto hit = xa_avl_get("__sbx_nodelim", stbl);
+  const auto stbl1 = al_if((al_truthy(xa_mac_forms_def_map_p(forms)) && al_is_null(xa_sb_get_val(" ?map_shad", stbl))), [&]() { return xa_avl_put(" ?map_shad", true, stbl); }, [&]() { return stbl; });
+  const auto hit = xa_avl_get("__sbx_nodelim", stbl1);
   const auto lim = al_tail(hit);
   const auto cnt = al_if(al_is_null(hit), [&]() { return int64_t{0}; }, [&]() { return xa_mac_count_nodes_spine(acc, nullptr, int64_t{0}, lim); });
   if (al_truthy(hit) && (cnt > lim)) {
     throw std::runtime_error(al_str("Sandbox error: expanded expression too large"));
   } else {
-    return xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt);
+    return xa_mac_expand_top_counted(forms, stbl1, gid, acc, lim, cnt);
   }
 }
 

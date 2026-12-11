@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2528,22 +2528,133 @@ pub fn xa_be_a64_csp_own_peep_selftest() -> Val {
     );
     let cm = vec![cons(10, 3), cons(12, 3)];
     let fpd8 = xa_be_a64_peep_gbit(8);
+    if (nth(1, csel_oout) == o8) {
+        if (nth(1, csneg_oout) == o8) {
+            if (nth(1, br_oout) == o12c) {
+                if (nth(2, sw_oout)).is_none() {
+                    if (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 17, 0], cm, 0) == vec![sym("str-x"), 10, 17, 0]) {
+                        if (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 8, 0], cm, fpd8) == vec![sym("str-x"), 10, 8, 0]) {
+                            if (xa_be_a64_peep_copy_prop_fpd(vec![sym("stp-off"), 10, 12, 8, -2], cm, fpd8) == vec![sym("stp-off"), 10, 12, 8, -2]) {
+                                if (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 5, 0], cm, fpd8) == vec![sym("str-x"), 3, 5, 0]) {
+                                    xa_be_a64_td_x1617_selftest()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+/// internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+pub fn xa_be_a64_td_x1617_selftest() -> Val {
+    let ref_ = map_put(HashMap::new(), 10, 1);
+    let bm = HashMap::new();
+    let br = vec![sym("bcond"), "gt", 10];
+    let td_x16 = vec![
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("ldur-x"), 16, 29, -64],
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("lbl"), 11]
+    ];
+    let td_x17 = vec![
+        vec![sym("mov-rr"), 0, 17],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("ldur-x"), 17, 29, -64],
+        vec![sym("mov-rr"), 0, 17],
+        vec![sym("lbl"), 11]
+    ];
+    let td_movk = vec![
+        vec![sym("movk"), 16, 1, 1],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("ldur-x"), 16, 29, -64],
+        vec![sym("movk"), 16, 1, 1],
+        vec![sym("lbl"), 11]
+    ];
+    let td_def16 = vec![
+        vec![sym("movz"), 16, 42, 0],
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("neg-r"), 2, 2],
+        vec![sym("movz"), 16, 42, 0],
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("lbl"), 11]
+    ];
+    let td_def16k = vec![
+        vec![sym("movz"), 16, 42, 0],
+        vec![sym("movk"), 16, 1, 1],
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("neg-r"), 2, 2],
+        vec![sym("movz"), 16, 42, 0],
+        vec![sym("movk"), 16, 1, 1],
+        vec![sym("mov-rr"), 0, 16],
+        vec![sym("lbl"), 11]
+    ];
+    let td_ok = vec![
+        vec![sym("mov-rr"), 0, 1],
+        vec![sym("b"), 11],
+        vec![sym("lbl"), 10],
+        vec![sym("neg-r"), 1, 1],
+        vec![sym("mov-rr"), 0, 1],
+        vec![sym("lbl"), 11]
+    ];
+    let i_st = vec![sym("stur-x"), 1, 0, 24];
+    let i_b = vec![sym("b"), 3];
+    let o4 = vec![6, 4, None];
+    let o5 = vec![6, 5, None];
+    let o6 = vec![6, 6, None];
+    let o8 = vec![6, 8, None];
+    let o10 = vec![6, 10, None];
+    let own_in = vec![
+        i_st,
+        vec![sym("add-i"), 1, 0, 5],
+        vec![sym("ldur-x"), 19, 1, 19],
+        vec![sym("mov-rr"), 2, 20],
+        vec![sym("add-i"), 2, 2, 8],
+        vec![sym("mov-rr"), 20, 2],
+        i_b
+    ];
+    let own_oin = vec![o4, o5, o6, vec![6, 7, None], o8, o10, o10];
+    let own_out = vec![i_st, vec![sym("ldr-x"), 19, 0, 24], vec![sym("add-i"), 20, 20, 8], i_b];
+    let own_res = xa_be_a64_own_step(own_in, own_oin, own_out);
     (
-        (nth(1, csel_oout) == o8) &&
+        (xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref_, bm)).is_none() &&
         (
-            (nth(1, csneg_oout) == o8) &&
+            (xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref_, bm)).is_none() &&
             (
-                (nth(1, br_oout) == o12c) &&
+                (xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref_, bm)).is_none() &&
                 (
-                    (nth(2, sw_oout)).is_none() &&
+                    pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref_, bm)) &&
                     (
-                        (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 17, 0], cm, 0) == vec![sym("str-x"), 10, 17, 0]) &&
+                        pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref_, bm)) &&
                         (
-                            (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 8, 0], cm, fpd8) == vec![sym("str-x"), 10, 8, 0]) &&
-                            (
-                                (xa_be_a64_peep_copy_prop_fpd(vec![sym("stp-off"), 10, 12, 8, -2], cm, fpd8) == vec![sym("stp-off"), 10, 12, 8, -2]) &&
-                                (xa_be_a64_peep_copy_prop_fpd(vec![sym("str-x"), 10, 5, 0], cm, fpd8) == vec![sym("str-x"), 3, 5, 0])
-                            )
+                            pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref_, bm)) &&
+                            ((nth(1, own_res) == o6) && (nth(2, own_res) == o8))
                         )
                     )
                 )

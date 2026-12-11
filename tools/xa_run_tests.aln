@@ -1807,6 +1807,7 @@
       (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/gc_los_nonmoving_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-hamt-str-perf" "" (xrt-aln-script repo "tests/multi_target/rt_hamt_str_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-gc-num-perf" "" (xrt-aln-script repo "tests/multi_target/rt_gc_num_perf_test.aln" nil) env wd 180)
+      (xrt-cmd-job "rt-scan-strbuf-gc-fastpath" "" (xrt-aln-script repo "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-ext-bytes" "" (xrt-aln-script repo "tests/multi_target/r2_ext_bytes_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-bss-gc-cap" "" (xrt-aln-script repo "tests/multi_target/lib_bss_gc_cap_test.aln" nil) env wd 180)
       (xrt-cmd-job "p5-a64-leaf-export" "" (xrt-aln-script repo "tests/multi_target/p5_a64_leaf_export_test.aln" nil) env wd 180)
@@ -1984,6 +1985,8 @@
       (vec repo need-cd "m8t3" (xrt-aln-script repo "tests/multi_target/m8_xao_wasm_stack_warn_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p9-a64-lib-simd-ffi" ""
       (vec repo need-cd "p9a64lib" (xrt-aln-script repo "tests/multi_target/p9_a64_lib_simd_ffi_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-wasm-frame-f64-acr-obj" ""
+      (vec repo need-cd "p9t1" (xrt-aln-script repo "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "m8-simd-copy-bce-a64" ""
       (vec repo need-cd "m8t4" (xrt-aln-script repo "tests/compiler/m8_simd_copy_bce_a64_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""
@@ -1993,7 +1996,11 @@
     (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
       (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "zero-gap-codegen" ""
-      (vec repo need-cd "zerogapcg" (xrt-aln-script repo "tests/multi_target/zero_gap_codegen_test.aln" nil) env-s))))
+      (vec repo need-cd "zerogapcg" (xrt-aln-script repo "tests/multi_target/zero_gap_codegen_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "r434-frontend-soundness-hygiene" ""
+      (vec repo need-cd "r434fe" (xrt-aln-script repo "tests/compiler/r434_frontend_soundness_hygiene_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o1-mv-leaf-abi-r4" ""
+      (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

@@ -2097,6 +2097,27 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_ext_bytes_crc32c") ||
 			alEqual(rtn, "rt_ext_bytes_cmp_str_range")) {
 			return "fix"
+		} else if (alEqual(rtn, "rt_b_i64_vec_ref") ||
+			alEqual(rtn, "rt_i64_to_val") ||
+			alEqual(rtn, "rt_u64_to_val") ||
+			alEqual(rtn, "rt_b_f64_to_int") ||
+			alEqual(rtn, "rt_b_int") ||
+			alEqual(rtn, "rt_ffi_i64_to_val") ||
+			alEqual(rtn, "rt_ffi_u64_to_val") ||
+			alEqual(rtn, "rt_ffi_read_i64") ||
+			alEqual(rtn, "rt_ffi_read_i32") ||
+			alEqual(rtn, "rt_ffi_read_u32") ||
+			alEqual(rtn, "rt_ffi_read_u8") ||
+			alEqual(rtn, "rt_ffi_read_u32_be") ||
+			alEqual(rtn, "rt_ffi_read_u64_be")) {
+			return "int"
+		} else if (alEqual(rtn, "rt_add2") ||
+			alEqual(rtn, "rt_sub2") ||
+			alEqual(rtn, "rt_mul2") ||
+			alEqual(rtn, "rt_div2") ||
+			alEqual(rtn, "rt_mod2") ||
+			alEqual(rtn, "rt_neg")) {
+			return "number"
 		} else if alEqual(rtn, "rt_b_future") {
 			return "future"
 		} else if (alEqual(rtn, "rt_b_len") ||

@@ -327,7 +327,18 @@
               (and (null pc7)
                    (not (null pc8))
                    (fx= (len (cd/packedchunk-data pc8)) (fx* 8 (cd/row-mv-wire-size r-pos0)))
-                   (null pc-big))))))
+                   (null pc-big)))
+         (chk "flush-dirty-chunks monotone zero-HAMT fast path matches non-monotone fallback"
+              (let* ((d0 (put (put (put (put (put (put (put (put (map) 0 r-pos0) 1 r-pos0) 2 r-pos0) 3 r-pos0)
+                                        4 r-pos0) 5 r-pos0) 6 r-pos0) 7 r-pos0))
+                     (d1 (put (put (put (put (put (put (put (put d0 64 r-pos0) 65 r-pos0) 66 r-pos0) 67 r-pos0)
+                                        68 r-pos0) 69 r-pos0) 70 r-pos0) 71 r-pos0))
+                     (mono (list 71 70 69 68 67 66 65 64 7 6 5 4 3 2 1 0))
+                     (shuf (list 3 70 0 65 7 64 1 71 4 68 2 66 5 69 6 67)))
+                (bind (c1 p1 b1 s1) (cd/flush-dirty-chunks d1 (map) (map) 0 mono)
+                  (bind (c2 p2 b2 s2) (cd/flush-dirty-chunks d1 (map) (map) 0 shuf)
+                    (and (fx= b1 b2) (fx= s1 s2) (fx> b1 0)
+                         (equal c1 c2) (equal p1 p2)))))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64

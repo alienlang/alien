@@ -28,7 +28,7 @@
     SegBadPadding SegBadStruct SegBadSeg SegBadLog SegNoGenesis SegActiveLogMissing SegDupEntry SegNoValidSlot
     SegSlotConflict SegPayloadTooLarge seg-err-msg seg-err-code
     durability-valid-p seg-filename-valid-p log-filename-valid-p
-    admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-select
+    admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-decode-at admn-select
     adms-v2-block-count adms-v2-file-len adms-v2-extra-bytes adms-envelope-version-ext
     compute-feat-flags seg-vers-update-for-segs
     adms-encode adms-encode-v2 adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext
@@ -344,24 +344,30 @@
          (fx= (bytes-crc32c slot 0 (fx- (ADMN-SLOT-BYTES) 4))
               (bytes-u32-at slot (fx- (ADMN-SLOT-BYTES) 4)))))
 
+  ;; Zero-copy extraction of SlotHeader from raw[base .. base + 65536) (verifies magic, version, CRC32C, gen & mode).
+  (def- admn-slot-header-at ((raw str) (base i64)) -> (res/Result SlotHeader SegErr)
+    (let ((rlen (len raw))
+          (sbytes (ADMN-SLOT-BYTES)))
+      (cond
+        ((or (fx< base 0) (fx< rlen sbytes) (fx> base (fx- rlen sbytes))) (res/Err (SegBadLength)))
+        ((not (string-eq-at raw base "ADMN")) (res/Err (SegBadMagic)))
+        ((not (fx= (bytes-u32-at raw (fx+ base 4)) (ADMN-VERSION))) (res/Err (SegBadVersion)))
+        ((not (fx= (bytes-crc32c raw base (fx- sbytes 4)) (bytes-u32-at raw (fx+ base (fx- sbytes 4)))))
+         (res/Err (SegBadCrc)))
+        (t (let ((gen (read-u60 raw (fx+ base 8)))
+                 (mode (at raw (fx+ base 16)))
+                 (cls (at raw (fx+ base 17)))
+                 (bud (read-u60 raw (fx+ base 20))))
+             (cond
+               ((fx< gen 1) (res/Err (SegBadHeader)))
+               ((not (durability-valid-p mode cls)) (res/Err (SegBadDurability)))
+               (t (res/Ok (make-slotheader gen mode cls bud)))))))))
+
   ;; Engine-free extraction of (generation, dur-mode, dur-class, heap-budget) from a structurally valid slot
   ;; (storage design sections 3.2 and 5.3): returns Ok iff admn-structurally-valid-p is true (note: heap-budget is
   ;; returned raw, or -1 if its top 4 bits are set, and validated semantically by admn-decode).
   (def admn-slot-header ((slot str)) -> (res/Result SlotHeader SegErr)
-    (cond
-      ((not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)))
-      ((not (string-eq-at slot 0 "ADMN")) (res/Err (SegBadMagic)))
-      ((not (fx= (bytes-u32-at slot 4) (ADMN-VERSION))) (res/Err (SegBadVersion)))
-      ((not (fx= (bytes-crc32c slot 0 (fx- (ADMN-SLOT-BYTES) 4)) (bytes-u32-at slot (fx- (ADMN-SLOT-BYTES) 4))))
-       (res/Err (SegBadCrc)))
-      (t (let ((gen (read-u60 slot 8))
-               (mode (at slot 16))
-               (cls (at slot 17))
-               (bud (read-u60 slot 20)))
-           (cond
-             ((fx< gen 1) (res/Err (SegBadHeader)))
-             ((not (durability-valid-p mode cls)) (res/Err (SegBadDurability)))
-             (t (res/Ok (make-slotheader gen mode cls bud))))))))
+    (if (not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)) (admn-slot-header-at slot 0)))
 
   ;; True iff x is in xs.
   (def- i64-mem-p ((x i64) (xs (list i64))) -> bool
@@ -607,21 +613,21 @@
                        (cons (make-logentry sq (sub raw (fx+ off 34) (fx+ (fx+ off 34) nlen)) salt fl re)
                              acc)))))))
 
-  ;; Decode and fully validate a 64 KiB ADMN v1 manifest slot.
-  (def admn-decode ((slot str)) -> (res/Result Manifest SegErr)
-    (match (admn-slot-header slot)
+  ;; Decode and fully validate a 64 KiB ADMN v1 manifest slot directly at raw[base .. base + 65536) (zero slice copy).
+  (def admn-decode-at ((raw str) (base i64)) -> (res/Result Manifest SegErr)
+    (match (admn-slot-header-at raw base)
       ((res/Err e) (res/Err e))
       ((res/Ok hdr)
-       (let ((r1 (read-u16 slot 18))
-             (r2 (read-u16 slot 94))
-             (fp (sub slot 28 60))
-             (sv (bytes-u32-at slot 60))
-             (cut (read-u60 slot 64))
-             (fr (read-u60 slot 72))
-             (aseq (read-u60 slot 80))
-             (ns (read-u16 slot 88))
-             (ng (read-u16 slot 90))
-             (nl (read-u16 slot 92)))
+       (let ((r1 (read-u16 raw (fx+ base 18)))
+             (r2 (read-u16 raw (fx+ base 94)))
+             (fp (sub raw (fx+ base 28) (fx+ base 60)))
+             (sv (bytes-u32-at raw (fx+ base 60)))
+             (cut (read-u60 raw (fx+ base 64)))
+             (fr (read-u60 raw (fx+ base 72)))
+             (aseq (read-u60 raw (fx+ base 80)))
+             (ns (read-u16 raw (fx+ base 88)))
+             (ng (read-u16 raw (fx+ base 90)))
+             (nl (read-u16 raw (fx+ base 92))))
          (cond
            ((or (and (not (fx= r1 0)) (not (fx= r1 (ADMN-FEAT-ADMS-V2)))) (not (fx= r2 0)))
             (res/Err (SegBadPadding)))
@@ -629,18 +635,18 @@
             (res/Err (SegBadCounts)))
            ((or (fx< (slotheader-heap-budget hdr) 1) (fx< sv 1) (fx< cut 0) (fx< fr cut) (fx< aseq 1))
             (res/Err (SegBadHeader)))
-           (t (let* ((off-segs (fx+ (ADMN-HEADER-BYTES) (fx* ns (ADMN-STRUCT-BYTES))))
+           (t (let* ((off-segs (fx+ (fx+ base (ADMN-HEADER-BYTES)) (fx* ns (ADMN-STRUCT-BYTES))))
                      (off-logs (fx+ off-segs (fx* ng (ADMN-SEG-BYTES))))
                      (off-pad (fx+ off-logs (fx* nl (ADMN-LOG-BYTES)))))
-                (if (not (all-zero-p slot off-pad (fx- (ADMN-SLOT-BYTES) 4)))
+                (if (not (all-zero-p raw off-pad (fx+ base (fx- (ADMN-SLOT-BYTES) 4))))
                   (res/Err (SegBadPadding))
-                  (match (dec-structs slot (ADMN-HEADER-BYTES) ns nil)
+                  (match (dec-structs raw (fx+ base (ADMN-HEADER-BYTES)) ns nil)
                     ((res/Err e) (res/Err e))
                     ((res/Ok structs)
-                     (match (dec-segs slot off-segs ng nil)
+                     (match (dec-segs raw off-segs ng nil)
                        ((res/Err e) (res/Err e))
                        ((res/Ok segs)
-                        (match (dec-logs slot off-logs nl nil)
+                        (match (dec-logs raw off-logs nl nil)
                           ((res/Err e) (res/Err e))
                           ((res/Ok logs)
                            (let* ((m (make-manifest-feat (slotheader-generation hdr) (slotheader-dur-mode hdr)
@@ -648,6 +654,10 @@
                                                          cut fr aseq structs segs logs r1))
                                   (verr (validate-manifest m)))
                              (if (not (null verr)) (res/Err verr) (res/Ok m)))))))))))))))))
+
+  ;; Decode and fully validate a 64 KiB ADMN v1 manifest slot.
+  (def admn-decode ((slot str)) -> (res/Result Manifest SegErr)
+    (if (not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)) (admn-decode-at slot 0)))
 
   ;; Select the current manifest slot from (slot0, slot1) using the shared admn-structurally-valid-p predicate
   ;; (storage design section 3.2 and parent section 6.7): highest generation wins; equal generation with differing

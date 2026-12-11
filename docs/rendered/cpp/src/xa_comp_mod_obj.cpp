@@ -3982,8 +3982,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return mr;
         } else {
           const auto fns0 = al_head(al_tail(mr));
-          const auto fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
-          const auto mattrs = al_if(al_truthy(has_ext), [&]() { return al_list("target-independent", "privileged"); }, [&]() { return al_list("target-independent"); });
+          const auto fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, nullptr), cmod, tfn, cb_map);
+          const auto mattrs = al_list("target-independent");
           return xa_air_ok(xa_air_mk_mod("module", al_tail(al_tail(mr)), fns, mattrs));
         }
       }

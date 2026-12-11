@@ -1351,10 +1351,9 @@ dns_parse_response(Pkt, ExpectedTxid, ExpectedQname, WantQtype) ->
                     Ancount = dns_read_u16(Pkt, 6),
                     Nscount = dns_read_u16(Pkt, 8),
                     Arcount = dns_read_u16(Pkt, 10),
-                    Aoff = case (Qdcount =:= 0) of
-                        true -> 12;
-                        false -> case (Qdcount =:= 1) of
-                            true -> Qend = dns_match_qname(Pkt, 12, Plen, ExpectedQname, 0, al_len(ExpectedQname)),
+                    Aoff = case (Qdcount =:= 1) of
+                        true ->
+                            Qend = dns_match_qname(Pkt, 12, Plen, ExpectedQname, 0, al_len(ExpectedQname)),
                             case ((Qend < 0) orelse (al_wrap((Qend + 4)) > Plen)) of
                                 true -> -1;
                                 false ->
@@ -1365,8 +1364,7 @@ dns_parse_response(Pkt, ExpectedTxid, ExpectedQname, WantQtype) ->
                                         false -> -1
                                     end
                             end;
-                            false -> -1
-                        end
+                        false -> -1
                     end,
                     TotalRrs = al_wrap((Ancount + al_wrap((Nscount + Arcount)))),
                     case ((Aoff < 0) orelse (al_wrap((TotalRrs * 11)) > al_wrap((Plen - Aoff)))) of

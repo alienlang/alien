@@ -263,6 +263,7 @@ fun xaUmacReservedP(hn: Any?): Any? {
         hn == "t" ||
         hn == "quote" ||
         hn == "quasiquote" ||
+        hn == "dyn" ||
         hn == "pack-dyn" ||
         hn == "unquote" ||
         hn == "unquote-splicing" ||

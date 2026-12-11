@@ -1295,7 +1295,8 @@ func xaTrmpPtys(_ ps: Any?, _ acc: Any?) -> Any? {
 
 /// Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 /// table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-func xaTrmpWantCtor(_ hn: Any?, _ n: Any?, _ w0: Any?, _ ctx: Any?) -> Any? {
+func xaTrmpWantCtor(_ hn0: Any?, _ n: Any?, _ w0: Any?, _ ctx: Any?) -> Any? {
+    let hn = xaBiName(hn0)
     let w = xaTrmpUnopt(w0)
     let wh = ((pairp(w) && symbolp(w.0)) ? stringDowncase(String(w.0)) : nil)
     let wa = (pairp(w) ? w.1 : nil)
@@ -1336,7 +1337,7 @@ func xaTrmpWantCtor(_ hn: Any?, _ n: Any?, _ w0: Any?, _ ctx: Any?) -> Any? {
             return nil
         }
     } else {
-        return xaTrmpWantFields(hn, w, ctx)
+        return xaTrmpWantFields(hn0, w, ctx)
     }
 }
 

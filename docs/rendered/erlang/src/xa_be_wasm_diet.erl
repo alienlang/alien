@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -818,71 +818,6 @@ xa_be_wasm_diet_fmt_num_routines(HasBig, CompactP) ->
                 ]
             ]
     end.
-
-%% Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
-% local
-xa_be_wasm_diet_strbuf_i64_routines() ->
-    [
-        [
-            routine,
-            "rt_w1d_strbuf_push_i64",
-            [[sb, val], [value, val], [unique, i64]],
-            '->',
-            [val],
-            [
-                'let*',
-                [
-                    [x, i64, [call, "rt_w1d_val_to_i64", value]],
-                    [neg, i64, ['if', ['<', x, 0], 1, 0]],
-                    [u, i64, ['if', ['<', x, 0], ['-', 0, x], x]],
-                    [buf, ptr, [alloca, 24]],
-                    [idx, i64, 24]
-                ],
-                [
-                    'if',
-                    ['==', u, 0],
-                    [progn, ['set!', idx, 23], [store, i8, buf, 23, [trunc, i8, 48]]],
-                    [
-                        while,
-                        ['!=', u, 0],
-                        ['set!', idx, ['-', idx, 1]],
-                        [store, i8, buf, idx, [trunc, i8, ['+', [urem, u, 10], 48]]],
-                        ['set!', u, [udiv, u, 10]]
-                    ]
-                ],
-                [
-                    'if',
-                    ['!=', neg, 0],
-                    [progn, ['set!', idx, ['-', idx, 1]], [store, i8, buf, idx, [trunc, i8, 45]]]
-                ],
-                [
-                    'let',
-                    [[cnt, i64, ['-', 24, idx]]],
-                    [
-                        'let-mv',
-                        [[out, val], [n, i64]],
-                        [call, "rt_w1d_strbuf_reserve", sb, cnt, unique],
-                        [
-                            'let',
-                            [[p, ptr, ['i64->ptr', ['val->i64', out]]]],
-                            [memcpy, ['ptr+', p, ['+', n, 19]], ['ptr+', buf, idx], cnt],
-                            [store, i64, p, 3, ['+', n, cnt]],
-                            [ret, out]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_fbip_strbuf_push_i64",
-            [[sb, val], [x, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
-        ]
-    ].
 
 %% Compact Wasm32 `rt_crc32c_sw` building its 4x256 slice-by-4 Castagnoli table lazily in BSS (0 B in `.data`, full speed).
 % local
@@ -4973,7 +4908,10 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP) ->
                 xa_be_wasm_diet_crc32c_routines(),
                 xa_append_fast(
                     xa_be_wasm_diet_error_routines(),
-                    xa_append_fast(xa_be_wasm_diet_has_nan_routines(HasFlt), R2)
+                    xa_append_fast(
+                        xa_be_wasm_diet_sget_routines(),
+                        xa_append_fast(xa_be_wasm_diet_has_nan_routines(HasFlt), R2)
+                    )
                 )
             )
         )

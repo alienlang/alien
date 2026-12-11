@@ -2326,37 +2326,41 @@ fun xaAirIpaAnySpecP(ks: Any?, specs: Any?): Any? {
 // Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 // `data-kinds` name the `f64` literals).
 fun xaAirIpaRetSroa(funcs: Any?, dataKinds: Any?): Any? {
-    val fm = xaAirSroaFnMap(funcs, emptyMap())
-    val lcs = xaAirIpaRetLocals(
-        mapKeys(xaAirIpaCalledNames(funcs, emptyMap())),
-        fm,
-        dataKinds,
-        emptyMap(),
-        emptyMap()
-    )
-    if (lcs.size == 0L) {
+    if (pairp(funcs) && xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "wasm-compact") != null) {
         return funcs
     } else {
-        val specs = xaAirIpaSpecFix(mapKeys(lcs), lcs, emptyMap(), fm, lcs.size + 1L)
-        if (!(xaAirIpaAnySpecP(mapKeys(specs), specs) != null)) {
+        val fm = xaAirSroaFnMap(funcs, emptyMap())
+        val lcs = xaAirIpaRetLocals(
+            mapKeys(xaAirIpaCalledNames(funcs, emptyMap())),
+            fm,
+            dataKinds,
+            emptyMap(),
+            emptyMap()
+        )
+        if (lcs.size == 0L) {
             return funcs
         } else {
-            val p1 = xaAirIpaRetSroaLoop(
-                funcs,
-                true,
-                listOf(fm, specs, emptyMap(), 0L, 0L, 0L, null, lcs),
-                null,
-                null
-            )
-            val p2 = xaAirIpaRetSroaLoop(nth(0L, p1), null, nth(1L, p1), null, null)
-            val c1 = reverse(nth(6L, nth(1L, p2)))
-            val st2 = xaAirIpaStNewFns(nth(1L, p2), null)
-            val p3 = xaAirIpaRetSroaLoop(c1, true, st2, null, null)
-            val p4 = xaAirIpaRetSroaLoop(nth(0L, p3), null, nth(1L, p3), null, null)
-            if (nth(2L, p1) != null || nth(2L, p2) != null) {
-                return xaAppendFast(nth(0L, p2), xaAppendFast(nth(0L, p4), reverse(nth(6L, nth(1L, p4)))))
-            } else {
+            val specs = xaAirIpaSpecFix(mapKeys(lcs), lcs, emptyMap(), fm, lcs.size + 1L)
+            if (!(xaAirIpaAnySpecP(mapKeys(specs), specs) != null)) {
                 return funcs
+            } else {
+                val p1 = xaAirIpaRetSroaLoop(
+                    funcs,
+                    true,
+                    listOf(fm, specs, emptyMap(), 0L, 0L, 0L, null, lcs),
+                    null,
+                    null
+                )
+                val p2 = xaAirIpaRetSroaLoop(nth(0L, p1), null, nth(1L, p1), null, null)
+                val c1 = reverse(nth(6L, nth(1L, p2)))
+                val st2 = xaAirIpaStNewFns(nth(1L, p2), null)
+                val p3 = xaAirIpaRetSroaLoop(c1, true, st2, null, null)
+                val p4 = xaAirIpaRetSroaLoop(nth(0L, p3), null, nth(1L, p3), null, null)
+                if (nth(2L, p1) != null || nth(2L, p2) != null) {
+                    return xaAppendFast(nth(0L, p2), xaAppendFast(nth(0L, p4), reverse(nth(6L, nth(1L, p4)))))
+                } else {
+                    return funcs
+                }
             }
         }
     }

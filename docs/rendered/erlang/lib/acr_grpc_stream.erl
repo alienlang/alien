@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 118 fns, 21 structs | 70 effectful]
+% [Alien pure view (erlang) | 120 fns, 21 structs | 70 effectful]
 % effects: spawn=4
 -module(acr_grpc_stream).
 -export([grpc_status_name_impl/1, grpc_code_impl/1, gs_decode_frame_impl/1, gs_write_loop_impl/4, tls_opts_ok_impl/3, gs_hs_ms_impl/2, grpc_msgs_bytes/2, mq_empty/0, mq_empty_p/1, mq_push_one/2, mq_push_list/2, mq_pop/1, mq_peek/1, mq_to_list/1, mq_pressure_bytes/1, mq_max_queued_msgs/0, grpc_max_conn_buf/0, grpc_in_buffered/2, grpc_buf_sub/2, grpc_input_empty/0, grpc_input_pending_p/1, grpc_feed_frames/4, grpc_h2_tls_transport/1, grpc_tls_link/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_call_raw_impl/5, grpc_connect_impl/2, grpc_connect_tls_impl/4, grpc_call_stream_impl/6, grpc_call_impl/6, grpc_rekey_impl/2, grpc_close_impl/1, grpc_stream_connect_opts/4, grpc_stream_connect/2, grpc_stream_connect_tls_opts/6, grpc_stream_connect_tls/4, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv_timeout/2, grpc_client_recv/1, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1, gs_tls_accept_loop/5, gs_tcp_accept_loop/2]).
@@ -35,7 +35,7 @@
 -record(grpcclientstream, {coord, sid, deadline}).
 
 %% Per-stream state tracked inside the streaming client connection coordinator.
--record(gcstream, {send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, interim, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter}).
+-record(gcstream, {send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, interim, clen, recv_bytes, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter}).
 
 %% Complete state of a streaming client connection coordinator.
 -record(gcconn, {tr, scheme, authority, dec, enc, streams, next_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, peer_max_streams, goaway_in, got_settings, ctl_recv, max_recv, max_send, wbuf}).
@@ -56,7 +56,7 @@
 %% -type gcreadack() :: {gcreadnext}.
 
 %% Commands accepted by the streaming client connection coordinator actor.
-%% -type gcmsg() :: {gcinframe, acr_h2:h2frame()} | {gcinend, integer(), string()} | {gcopen, string(), #{string() => string()}, integer(), pid(), integer()} | {gcsend, integer(), string(), pid(), integer()} | {gcclosesend, integer(), pid(), integer()} | {gcrecv, integer(), pid(), integer()} | {gcrecvcancel, integer(), integer()} | {gccancel, integer()} | {gcfinish, integer(), pid(), integer()} | {gcclose, pid(), integer()}.
+%% -type gcmsg() :: {gcinframe, acr_h2:h2frame()} | {gcinend, integer(), string()} | {gcopen, string(), #{string() => string()}, integer(), pid(), integer()} | {gcsend, integer(), string(), pid(), integer()} | {gcsendcancel, integer(), integer()} | {gcclosesend, integer(), pid(), integer()} | {gcclosesendcancel, integer(), integer()} | {gcrecv, integer(), pid(), integer()} | {gcrecvcancel, integer(), integer()} | {gccancel, integer()} | {gcfinish, integer(), pid(), integer()} | {gcclose, pid(), integer()}.
 
 %% Messages handled by the server manager actor that owns every live connection.
 %% -type gsmgrmsg() :: {gsmgraccept, acr_h2:h2transport(), string(), pid(), integer()} | {gsmgracceptordone} | {gsmgrstop, pid()}.
@@ -906,7 +906,7 @@ grpcclientstream_with_sid(Rec, Val) -> Rec#grpcclientstream{sid = Val}.
 grpcclientstream_deadline(#grpcclientstream{deadline = Val}) -> Val.
 grpcclientstream_with_deadline(Rec, Val) -> Rec#grpcclientstream{deadline = Val}.
 
-make_gcstream(SendWin, Out, OutOff, OutBytes, LocalClosing, LocalClosed, RecvWin, Unacked, HeadersDone, HttpStatus, Interim, Headers, Trailers, InBuf, InMsgs, Done, Status, Message, Deadline, SendWaiter, CloseWaiter, RecvWaiter, FinishWaiter) -> #gcstream{send_win = SendWin, out = Out, out_off = OutOff, out_bytes = OutBytes, local_closing = LocalClosing, local_closed = LocalClosed, recv_win = RecvWin, unacked = Unacked, headers_done = HeadersDone, http_status = HttpStatus, interim = Interim, headers = Headers, trailers = Trailers, in_buf = InBuf, in_msgs = InMsgs, done = Done, status = Status, message = Message, deadline = Deadline, send_waiter = SendWaiter, close_waiter = CloseWaiter, recv_waiter = RecvWaiter, finish_waiter = FinishWaiter}.
+make_gcstream(SendWin, Out, OutOff, OutBytes, LocalClosing, LocalClosed, RecvWin, Unacked, HeadersDone, HttpStatus, Interim, Clen, RecvBytes, Headers, Trailers, InBuf, InMsgs, Done, Status, Message, Deadline, SendWaiter, CloseWaiter, RecvWaiter, FinishWaiter) -> #gcstream{send_win = SendWin, out = Out, out_off = OutOff, out_bytes = OutBytes, local_closing = LocalClosing, local_closed = LocalClosed, recv_win = RecvWin, unacked = Unacked, headers_done = HeadersDone, http_status = HttpStatus, interim = Interim, clen = Clen, recv_bytes = RecvBytes, headers = Headers, trailers = Trailers, in_buf = InBuf, in_msgs = InMsgs, done = Done, status = Status, message = Message, deadline = Deadline, send_waiter = SendWaiter, close_waiter = CloseWaiter, recv_waiter = RecvWaiter, finish_waiter = FinishWaiter}.
 gcstream_p(X) -> is_record(X, gcstream).
 gcstream_send_win(#gcstream{send_win = Val}) -> Val.
 gcstream_with_send_win(Rec, Val) -> Rec#gcstream{send_win = Val}.
@@ -930,6 +930,10 @@ gcstream_http_status(#gcstream{http_status = Val}) -> Val.
 gcstream_with_http_status(Rec, Val) -> Rec#gcstream{http_status = Val}.
 gcstream_interim(#gcstream{interim = Val}) -> Val.
 gcstream_with_interim(Rec, Val) -> Rec#gcstream{interim = Val}.
+gcstream_clen(#gcstream{clen = Val}) -> Val.
+gcstream_with_clen(Rec, Val) -> Rec#gcstream{clen = Val}.
+gcstream_recv_bytes(#gcstream{recv_bytes = Val}) -> Val.
+gcstream_with_recv_bytes(Rec, Val) -> Rec#gcstream{recv_bytes = Val}.
 gcstream_headers(#gcstream{headers = Val}) -> Val.
 gcstream_with_headers(Rec, Val) -> Rec#gcstream{headers = Val}.
 gcstream_trailers(#gcstream{trailers = Val}) -> Val.
@@ -1362,6 +1366,8 @@ gc_on_open(St, Path, Md, TimeoutMs, ReplyTo, Tok) ->
                 nil,
                 0,
                 0,
+                -1,
+                0,
                 #{},
                 #{},
                 grpc_input_empty(),
@@ -1510,6 +1516,38 @@ gc_on_recv_cancel(St, Sid, Tok) ->
             end
     end.
 
+%% Retract a timed-out send waiter so subsequent sends are not wedged.
+% local
+% -spec gc_on_send_cancel(gcconn(), integer(), integer()) -> gcconn().
+gc_on_send_cancel(St, Sid, Tok) ->
+    Ss = gcconn_streams(St),
+    case (not maps:is_key(Sid, Ss)) of
+        true -> St;
+        false ->
+            S = maps:get(Sid, Ss, nil),
+            Sw = gcstream_send_waiter(S),
+            case ((not (Sw =:= nil orelse Sw =:= [])) andalso (al_cdr(Sw) =:= Tok)) of
+                true -> gc_put(St, Sid, gcstream_with_send_waiter(S, nil));
+                false -> St
+            end
+    end.
+
+%% Retract a timed-out close-send waiter without wedging the stream.
+% local
+% -spec gc_on_close_send_cancel(gcconn(), integer(), integer()) -> gcconn().
+gc_on_close_send_cancel(St, Sid, Tok) ->
+    Ss = gcconn_streams(St),
+    case (not maps:is_key(Sid, Ss)) of
+        true -> St;
+        false ->
+            S = maps:get(Sid, Ss, nil),
+            Cw = gcstream_close_waiter(S),
+            case ((not (Cw =:= nil orelse Cw =:= [])) andalso (al_cdr(Cw) =:= Tok)) of
+                true -> gc_put(St, Sid, gcstream_with_close_waiter(S, nil));
+                false -> St
+            end
+    end.
+
 %% Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately.
 % local
 % !caps: (!actors !try)
@@ -1619,6 +1657,7 @@ gc_finish_headers(St, Sid, Block, Es) ->
                     true -> Ph = acr_h2_conn:parse_header_block(pairs, 1),
                     Perr = acr_h2_conn:h2parsedheaders_err(Ph),
                     Hst = acr_h2_conn:h2parsedheaders_status(Ph),
+                    Clen = acr_h2_conn:h2parsedheaders_clen(Ph),
                     Hdrs = acr_grpc_codec:md_decode(acr_h2_conn:h2parsedheaders_headers(Ph)),
                     case (not (Perr =:= "")) of
                         true -> gc_complete_stream(
@@ -1648,15 +1687,30 @@ gc_finish_headers(St, Sid, Block, Es) ->
                                     false -> gc_put(St1, Sid, gcstream_with_interim(S, al_wrap((gcstream_interim(S) + 1))))
                                 end
                             end;
-                            false -> case al_truthy(Es) of
-                                true -> StMsg = gc_resolve_status(Hst, Hdrs, #{}, true),
-                                S1 = gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs),
-                                gc_complete_stream(gc_put(St1, Sid, S1), Sid, al_car(StMsg), al_cdr(StMsg), #{});
-                                false -> gc_put(
-                                    St1,
+                            false -> case (al_truthy(Es) andalso (Clen > 0)) of
+                                true -> gc_complete_stream(
+                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
                                     Sid,
-                                    gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs)
-                                )
+                                    13,
+                                    "content-length mismatch",
+                                    #{}
+                                );
+                                false -> case al_truthy(Es) of
+                                    true -> StMsg = gc_resolve_status(Hst, Hdrs, #{}, true),
+                                    S1 = gcstream_with_clen(
+                                        gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs),
+                                        Clen
+                                    ),
+                                    gc_complete_stream(gc_put(St1, Sid, S1), Sid, al_car(StMsg), al_cdr(StMsg), #{});
+                                    false -> gc_put(
+                                        St1,
+                                        Sid,
+                                        gcstream_with_clen(
+                                            gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs),
+                                            Clen
+                                        )
+                                    )
+                                end
                             end
                         end
                     end;
@@ -1668,28 +1722,37 @@ gc_finish_headers(St, Sid, Block, Es) ->
                             "trailers without END_STREAM",
                             #{}
                         );
-                        false -> Ph_1 = acr_h2_conn:parse_header_block(pairs, 2),
-                        Perr_1 = acr_h2_conn:h2parsedheaders_err(Ph_1),
-                        case (not (Perr_1 =:= "")) of
-                            true ->
-                                gc_complete_stream(
-                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
-                                    Sid,
-                                    13,
-                                    ("malformed trailers: " ++ Perr_1),
-                                    #{}
-                                );
-                            false ->
-                                Trl = acr_grpc_codec:md_decode(acr_h2_conn:h2parsedheaders_headers(Ph_1)),
-                                Fr = case al_truthy(grpc_input_pending_p(gcstream_in_buf(S))) of
-                                    true -> al_cons(13, "truncated grpc response frame");
-                                    false -> nil
-                                end,
-                                StMsg_1 = case (not (Fr =:= nil orelse Fr =:= [])) of
-                                    true -> Fr;
-                                    false -> gc_resolve_status(gcstream_http_status(S), gcstream_headers(S), Trl, nil)
-                                end,
-                                gc_complete_stream(St1, Sid, al_car(StMsg_1), al_cdr(StMsg_1), Trl)
+                        false -> case ((gcstream_clen(S) >= 0) andalso (not (gcstream_recv_bytes(S) =:= gcstream_clen(S)))) of
+                            true -> gc_complete_stream(
+                                gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
+                                Sid,
+                                13,
+                                "content-length mismatch",
+                                #{}
+                            );
+                            false -> Ph_1 = acr_h2_conn:parse_header_block(pairs, 2),
+                            Perr_1 = acr_h2_conn:h2parsedheaders_err(Ph_1),
+                            case (not (Perr_1 =:= "")) of
+                                true ->
+                                    gc_complete_stream(
+                                        gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
+                                        Sid,
+                                        13,
+                                        ("malformed trailers: " ++ Perr_1),
+                                        #{}
+                                    );
+                                false ->
+                                    Trl = acr_grpc_codec:md_decode(acr_h2_conn:h2parsedheaders_headers(Ph_1)),
+                                    Fr = case al_truthy(grpc_input_pending_p(gcstream_in_buf(S))) of
+                                        true -> al_cons(13, "truncated grpc response frame");
+                                        false -> nil
+                                    end,
+                                    StMsg_1 = case (not (Fr =:= nil orelse Fr =:= [])) of
+                                        true -> Fr;
+                                        false -> gc_resolve_status(gcstream_http_status(S), gcstream_headers(S), Trl, nil)
+                                    end,
+                                    gc_complete_stream(St1, Sid, al_car(StMsg_1), al_cdr(StMsg_1), Trl)
+                            end
                         end
                     end
                 end
@@ -1750,48 +1813,64 @@ gc_on_data(St, Frame) ->
                                 #{}
                             );
                             false -> Data = acr_grpc_codec:strip_data(Flags, Payload),
-                            Fr = grpc_feed_frames(gcstream_in_buf(S), Data, gcconn_max_recv(St0), Es),
-                            Ferr = grpcfeedres_err(Fr),
-                            Mq1 = mq_push_list(gcstream_in_msgs(S), grpcfeedres_msgs(Fr)),
-                            Rw = gcstream_recv_waiter(S),
-                            Deliver = ((not (Rw =:= nil orelse Rw =:= [])) andalso (not al_truthy(mq_empty_p(Mq1)))),
-                            PopRes = case al_truthy(Deliver) of
-                                true -> mq_pop(Mq1);
-                                false -> al_cons(nil, Mq1)
-                            end,
-                            PopM = al_car(PopRes),
-                            RemMq = al_cdr(PopRes),
-                            S1 = gcstream_with_recv_waiter(
-                                gcstream_with_in_msgs(
-                                    gcstream_with_in_buf(
-                                        gcstream_with_unacked(gcstream_with_recv_win(S, Swin), al_wrap((gcstream_unacked(S) + N))),
-                                        grpcfeedres_buf(Fr)
+                            Nbytes = al_wrap((gcstream_recv_bytes(S) + al_len(Data))),
+                            Clen = gcstream_clen(S),
+                            case ((Clen >= 0) andalso ((Nbytes > Clen) orelse (al_truthy(Es) andalso (not (Nbytes =:= Clen))))) of
+                                true ->
+                                    gc_complete_stream(
+                                        gc_push(St0, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
+                                        Sid,
+                                        13,
+                                        "content-length mismatch",
+                                        #{}
+                                    );
+                                false ->
+                                    Fr = grpc_feed_frames(gcstream_in_buf(S), Data, gcconn_max_recv(St0), Es),
+                                    Ferr = grpcfeedres_err(Fr),
+                                    Mq1 = mq_push_list(gcstream_in_msgs(S), grpcfeedres_msgs(Fr)),
+                                    Rw = gcstream_recv_waiter(S),
+                                    Deliver = ((not (Rw =:= nil orelse Rw =:= [])) andalso (not al_truthy(mq_empty_p(Mq1)))),
+                                    PopRes = case al_truthy(Deliver) of
+                                        true -> mq_pop(Mq1);
+                                        false -> al_cons(nil, Mq1)
+                                    end,
+                                    PopM = al_car(PopRes),
+                                    RemMq = al_cdr(PopRes),
+                                    S1 = gcstream_with_recv_bytes(
+                                        gcstream_with_recv_waiter(
+                                            gcstream_with_in_msgs(
+                                                gcstream_with_in_buf(
+                                                    gcstream_with_unacked(gcstream_with_recv_win(S, Swin), al_wrap((gcstream_unacked(S) + N))),
+                                                    grpcfeedres_buf(Fr)
+                                                ),
+                                                RemMq
+                                            ),
+                                            case al_truthy(Deliver) of
+                                                true -> nil;
+                                                false -> Rw
+                                            end
+                                        ),
+                                        Nbytes
                                     ),
-                                    RemMq
-                                ),
-                                case al_truthy(Deliver) of
-                                    true -> nil;
-                                    false -> Rw
-                                end
-                            ),
-                            St1 = gc_credit_stream(gc_put(St0, Sid, S1), Sid),
-                            case (al_truthy(Deliver) andalso (not (PopM =:= nil orelse PopM =:= []))) of
-                                true -> gc_ack_recv(Rw, {grpcrecvmsg, PopM});
-                                false -> nil
-                            end,
-                            case (not (Ferr =:= nil orelse Ferr =:= [])) of
-                                true -> gc_complete_stream(
-                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 8)),
-                                    Sid,
-                                    al_car(Ferr),
-                                    al_cdr(Ferr),
-                                    #{}
-                                );
-                                false -> case al_truthy(Es) of
-                                    true -> StMsg = gc_resolve_status(gcstream_http_status(S1), gcstream_headers(S1), #{}, true),
-                                    gc_complete_stream(St1, Sid, al_car(StMsg), al_cdr(StMsg), #{});
-                                    false -> St1
-                                end
+                                    St1 = gc_credit_stream(gc_put(St0, Sid, S1), Sid),
+                                    case (al_truthy(Deliver) andalso (not (PopM =:= nil orelse PopM =:= []))) of
+                                        true -> gc_ack_recv(Rw, {grpcrecvmsg, PopM});
+                                        false -> nil
+                                    end,
+                                    case (not (Ferr =:= nil orelse Ferr =:= [])) of
+                                        true -> gc_complete_stream(
+                                            gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 8)),
+                                            Sid,
+                                            al_car(Ferr),
+                                            al_cdr(Ferr),
+                                            #{}
+                                        );
+                                        false -> case al_truthy(Es) of
+                                            true -> StMsg = gc_resolve_status(gcstream_http_status(S1), gcstream_headers(S1), #{}, (Nbytes =:= 0)),
+                                            gc_complete_stream(St1, Sid, al_car(StMsg), al_cdr(StMsg), #{});
+                                            false -> St1
+                                        end
+                                    end
                             end
                         end
                     end
@@ -2185,24 +2264,30 @@ gc_handle_msg(St, Reader, Until) ->
                 gc_shutdown(St, "reader unavailable"),
                 nil
         end;
-        {gcinend, _Code, Detail} -> St1 = gc_shutdown(St, Detail),
-        gc_closed_loop(St1),
-        nil;
+        {gcinend, Code, Detail} -> case (Code =:= 0) of
+            true ->
+                St1 = gc_shutdown(St, Detail),
+                gc_closed_loop(St1),
+                nil;
+            false -> gc_fatal(St, Code, Detail)
+        end;
         [down, P, _] when (P =:= Reader) -> St1_1 = gc_shutdown(St, "connection closed"),
         gc_closed_loop(St1_1),
         nil;
         {gcopen, Path, Md, Tmo, ReplyTo, Tok} -> gc_on_open(St, Path, Md, Tmo, ReplyTo, Tok);
         {gcsend, Sid, Payload, ReplyTo_1, Tok_1} -> gc_on_send(St, Sid, Payload, ReplyTo_1, Tok_1);
-        {gcclosesend, Sid_1, ReplyTo_2, Tok_2} -> gc_on_close_send(St, Sid_1, ReplyTo_2, Tok_2);
-        {gcrecv, Sid_2, ReplyTo_3, Tok_3} -> gc_on_recv(St, Sid_2, ReplyTo_3, Tok_3);
-        {gcrecvcancel, Sid_3, Tok_4} -> gc_on_recv_cancel(St, Sid_3, Tok_4);
-        {gccancel, Sid_4} -> gc_on_cancel(St, Sid_4);
-        {gcfinish, Sid_5, ReplyTo_4, Tok_5} -> gc_on_finish(St, Sid_5, ReplyTo_4, Tok_5);
-        {gcclose, ReplyTo_5, Tok_6} -> St1_2 = gc_push(St, acr_h2:acr_h2_frame_goaway(0, 0, "client close")),
+        {gcsendcancel, Sid_1, Tok_2} -> gc_on_send_cancel(St, Sid_1, Tok_2);
+        {gcclosesend, Sid_2, ReplyTo_2, Tok_3} -> gc_on_close_send(St, Sid_2, ReplyTo_2, Tok_3);
+        {gcclosesendcancel, Sid_3, Tok_4} -> gc_on_close_send_cancel(St, Sid_3, Tok_4);
+        {gcrecv, Sid_4, ReplyTo_3, Tok_5} -> gc_on_recv(St, Sid_4, ReplyTo_3, Tok_5);
+        {gcrecvcancel, Sid_5, Tok_6} -> gc_on_recv_cancel(St, Sid_5, Tok_6);
+        {gccancel, Sid_6} -> gc_on_cancel(St, Sid_6);
+        {gcfinish, Sid_7, ReplyTo_4, Tok_7} -> gc_on_finish(St, Sid_7, ReplyTo_4, Tok_7);
+        {gcclose, ReplyTo_5, Tok_8} -> St1_2 = gc_push(St, acr_h2:acr_h2_frame_goaway(0, 0, "client close")),
         gc_flush(St1_2),
         Ok = acr_grpc_tls:tr_close(gcconn_tr(St1_2)),
         gc_fail_streams(St1_2, maps:keys(gcconn_streams(St1_2)), 0, 14, "client closed"),
-        acr_grpc_tls:grpc_send(ReplyTo_5, {gcboolres, Tok_6, Ok}),
+        acr_grpc_tls:grpc_send(ReplyTo_5, {gcboolres, Tok_8, Ok}),
         nil
     after WaitMs ->
         St
@@ -2391,13 +2476,15 @@ stream_wait_ms(Cs, CapMs) ->
 % -spec grpc_client_send(grpcclientstream(), string()) -> boolean().
 grpc_client_send(Cs, Payload) ->
     Coord = grpcclientstream_coord(Cs),
+    Sid = grpcclientstream_sid(Cs),
     Tok = acr_net:acr_monotonic_ns(),
     Me = self(),
     Wait = stream_wait_ms(Cs, 60000),
-    (Coord ! {gcsend, grpcclientstream_sid(Cs), Payload, Me, Tok}),
+    (Coord ! {gcsend, Sid, Payload, Me, Tok}),
     receive
         {gcboolres, T0, Ok} when (T0 =:= Tok) -> Ok
     after Wait ->
+        (Coord ! {gcsendcancel, Sid, Tok}),
         nil
     end.
 
@@ -2406,13 +2493,15 @@ grpc_client_send(Cs, Payload) ->
 % -spec grpc_client_close_send(grpcclientstream()) -> boolean().
 grpc_client_close_send(Cs) ->
     Coord = grpcclientstream_coord(Cs),
+    Sid = grpcclientstream_sid(Cs),
     Tok = acr_net:acr_monotonic_ns(),
     Me = self(),
     Wait = stream_wait_ms(Cs, 30000),
-    (Coord ! {gcclosesend, grpcclientstream_sid(Cs), Me, Tok}),
+    (Coord ! {gcclosesend, Sid, Me, Tok}),
     receive
         {gcboolres, T0, Ok} when (T0 =:= Tok) -> Ok
     after Wait ->
+        (Coord ! {gcclosesendcancel, Sid, Tok}),
         nil
     end.
 

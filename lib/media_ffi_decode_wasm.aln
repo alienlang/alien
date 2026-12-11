@@ -139,7 +139,7 @@
 
 ;; Parses EXIF orientation (1..8) from encoded image bytes; returns 1..8 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-exif-orient ((in-ptr int) (in-len int)) -> i64 !ffi
-  (if (or (<= in-len 0) (not (span-range-ok? in-ptr in-len)))
+  (if (or (not (span-range-ok? in-ptr in-len)) (fx<= (to-fx in-len) 0))
     (set-err -1 "amm: invalid input span")
     (let ((n (to-fx in-len)))
       (check-span-live! in-ptr n)
@@ -195,8 +195,8 @@
 ;; Decodes an image into caller-owned out_ptr and 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-decode ((in-ptr int) (in-len int) (limits-ptr int)
                       (out-ptr int) (out-cap int) (meta-ptr int)) -> i64 !ffi
-  (if (or (<= in-len 0)
-          (not (span-range-ok? in-ptr in-len))
+  (if (or (not (span-range-ok? in-ptr in-len))
+          (fx<= (to-fx in-len) 0)
           (not (span-range-ok? limits-ptr 56))
           (not (span-range-ok? out-ptr out-cap))
           (not (span-range-ok? meta-ptr 24))

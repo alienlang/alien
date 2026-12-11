@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2486,12 +2486,12 @@ pub fn xa_mac_rw_list(xs: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
 }
 
 /// Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+/// Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
 pub fn xa_mac_rw_clauses(cls: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
     if cls.is_none() {
         xa_mac_rw_cont(None, kstk, stbl, gid)
     } else {
-        let cl0 = head(cls);
-        xa_mac_rw_list(tail(cl0), cons(vec![4, None, tail(cls), head(cl0)], kstk), stbl, gid)
+        xa_mac_rw_clauses_mode(cls, None, kstk, stbl, gid)
     }
 }
 
@@ -3396,6 +3396,23 @@ pub fn xa_mac_rw_thread(args: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
             let _sbx = xa_mac_sbx_chk(form, stbl);
             xa_mac_rw_eval(form, kstk, stbl, gid1)
         }
+    }
+}
+
+/// Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+/// binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+pub fn xa_mac_rw_clauses_mode(cls: Val, pat_p: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
+    if cls.is_none() {
+        xa_mac_rw_cont(None, kstk, stbl, gid)
+    } else {
+        let cl0 = head(cls);
+        let k1 = cons(vec![4, None, tail(cls), head(cl0), pat_p], kstk);
+        let sc = xa_mac_with_map_shad(
+            (if al_truthy(&(pat_p)) { xa_mac_pat_binds_map_p(head(cl0)) } else { None }),
+            stbl,
+            k1
+        );
+        xa_mac_rw_list(tail(cl0), tail(sc), head(sc), gid)
     }
 }
 

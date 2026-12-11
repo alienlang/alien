@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 230 fns, 26 structs | 133 effectful]
+// [Alien pure view (cpp) | 231 fns, 26 structs | 134 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -927,8 +927,7 @@ struct GsInState {
   return GsInState{std::move(active), std::move(buf), std::move(msgs), std::move(err), std::move(waiter)};
 }
 
-/// Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-/// response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
+/// Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input.
 struct GsStream {
   std::string path;
   std::unordered_map<std::string, std::string> headers;
@@ -948,11 +947,13 @@ struct GsStream {
   std::optional<std::pair<AlPid<GsAck>, int64_t>> waiter;
   int64_t deadline;
   int64_t rx_at;
+  int64_t clen;
+  int64_t data_bytes;
   GsInState in;
 };
 
-[[nodiscard]] inline GsStream make_gsstream(std::string path, std::unordered_map<std::string, std::string> headers, std::vector<std::string> chunks, int64_t recv_bytes, int64_t recv_win, int64_t unacked, bool remote_closed, std::optional<AlPid<GsWatchMsg>> watcher, int64_t send_win, bool resp_started, std::vector<std::string> out, int64_t out_off, int64_t out_bytes, std::optional<std::vector<std::pair<std::string, std::string>>> trailers, bool finished, std::optional<std::pair<AlPid<GsAck>, int64_t>> waiter, int64_t deadline, int64_t rx_at, GsInState in) {
-  return GsStream{std::move(path), std::move(headers), std::move(chunks), std::move(recv_bytes), std::move(recv_win), std::move(unacked), std::move(remote_closed), std::move(watcher), std::move(send_win), std::move(resp_started), std::move(out), std::move(out_off), std::move(out_bytes), std::move(trailers), std::move(finished), std::move(waiter), std::move(deadline), std::move(rx_at), std::move(in)};
+[[nodiscard]] inline GsStream make_gsstream(std::string path, std::unordered_map<std::string, std::string> headers, std::vector<std::string> chunks, int64_t recv_bytes, int64_t recv_win, int64_t unacked, bool remote_closed, std::optional<AlPid<GsWatchMsg>> watcher, int64_t send_win, bool resp_started, std::vector<std::string> out, int64_t out_off, int64_t out_bytes, std::optional<std::vector<std::pair<std::string, std::string>>> trailers, bool finished, std::optional<std::pair<AlPid<GsAck>, int64_t>> waiter, int64_t deadline, int64_t rx_at, int64_t clen, int64_t data_bytes, GsInState in) {
+  return GsStream{std::move(path), std::move(headers), std::move(chunks), std::move(recv_bytes), std::move(recv_win), std::move(unacked), std::move(remote_closed), std::move(watcher), std::move(send_win), std::move(resp_started), std::move(out), std::move(out_off), std::move(out_bytes), std::move(trailers), std::move(finished), std::move(waiter), std::move(deadline), std::move(rx_at), std::move(clen), std::move(data_bytes), std::move(in)};
 }
 
 /// Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
@@ -1077,7 +1078,7 @@ struct GsMgr;
 [[nodiscard]] AlSym gs_watch_idle(AlPid<GsMsg> coord, GsDisp dispatch);
 [[nodiscard]] AlPid<GsAck> gs_spawn_handler(AlPid<GsMsg> coord, GsDisp disp, int64_t sid, std::string path, std::string req, std::unordered_map<std::string, std::string> md, int64_t deadline);
 [[nodiscard]] GsConn gs_bump(GsConn st);
-[[nodiscard]] GsConn gs_on_data_stream(GsConn st, int64_t sid, GsStream s, std::string data, int64_t n, bool es, int64_t at_ns);
+[[nodiscard]] std::optional<GsConn> gs_on_data_stream(GsConn st, int64_t sid, GsStream s, std::string data, int64_t n, bool es, int64_t at_ns);
 [[nodiscard]] bool gs_idle_sid_p(GsConn st, int64_t sid);
 [[nodiscard]] bool gs_shutdown(GsConn st);
 [[nodiscard]] bool gs_stop_idle(std::vector<AlPid<GsWatchMsg>> ws);
@@ -1809,6 +1810,18 @@ struct GsMgr;
 // effects: (!actors !e)
 [[nodiscard]] GsConn gs_reset(GsConn st, int64_t sid, int64_t err_code) {
   return gs_drop(gs_push(st, h2::acr_h2_frame_rst_stream(sid, err_code)), sid);
+}
+
+/// Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM).
+// local
+// effects: (!io !actors !try !e)
+[[nodiscard]] std::optional<GsConn> gs_reset_checked(GsConn st, int64_t sid, int64_t err_code) {
+  const auto fl = gc::gs_flood_reset(st.flood);
+  if (al_is_null(fl)) {
+    return gs_fatal(st, int64_t{11}, "rapid reset flood");
+  } else {
+    return gs_reset(gsconn_with_flood(st, fl), sid, err_code);
+  }
 }
 
 /// Send an HTTP-level error response (no gRPC status) and end the stream.
@@ -2886,15 +2899,18 @@ struct GsMgr;
 /// (dispatching immediately when the HEADERS already ended the stream).
 // local
 // effects: (!io !actors !e !try)
-[[nodiscard]] GsConn gs_open_stream(GsConn st, int64_t sid, std::vector<std::pair<std::string, std::string>> pairs, bool es, int64_t at_ns) {
+[[nodiscard]] std::optional<GsConn> gs_open_stream(GsConn st, int64_t sid, std::vector<std::pair<std::string, std::string>> pairs, bool es, int64_t at_ns) {
   const auto r = gc::gs_req_hdrs(pairs);
   const auto ps = gc::gsreqhdrs_pseudo(r);
   const auto hs = gc::gsreqhdrs_headers(r);
   const auto path = al_map_get_or(ps, ":path", "");
   const auto tmo_s = al_map_get_or(hs, "grpc-timeout", "");
   const auto enc = al_map_get_or(hs, "grpc-encoding", "identity");
+  const auto clen = gc::gs_hdr_clen(hs);
   if (!(al_equal(gc::gsreqhdrs_err(r), ""))) {
-    return gs_push(st, h2::acr_h2_frame_rst_stream(sid, int64_t{1}));
+    return gs_reset_checked(st, sid, int64_t{1});
+  } else if (es && (clen > int64_t{0})) {
+    return gs_reset_checked(st, sid, int64_t{1});
   } else if (!(al_equal(al_get(ps, ":method"), "POST"))) {
     return gs_reject_http(st, sid, es, int64_t{405});
   } else if (!(al_truthy(gc::grpc_content_type_p(al_map_get_or(hs, "content-type", ""))))) {
@@ -2928,10 +2944,14 @@ struct GsMgr;
       nullptr,
       gs_deadline(st, hs, at_ns),
       at_ns,
+      clen,
+      int64_t{0},
       make_gsinstate(stream_in, gs::grpc_input_empty(), gs::mq_empty(), nullptr, nullptr)
     );
     const auto st1 = gs_put(st, sid, s);
-    if (gs_expired_p(s, net::acr_monotonic_ns())) {
+    if ((!al_truthy(stream_in)) && (clen > al_fx_add(st.opts.max_recv, int64_t{5}))) {
+      return gs_reject(st1, sid, es, int64_t{8}, "request exceeds max receive message size");
+    } else if (gs_expired_p(s, net::acr_monotonic_ns())) {
       return gs_expire(st1, sid, s);
     } else if (al_truthy(stream_in)) {
       if (gs_busy_handlers(st1) >= st1.opts.max_streams) {
@@ -2969,9 +2989,9 @@ struct GsMgr;
     if (al_has(ss, sid)) {
       const auto s = al_get(ss, sid);
       if (al_truthy(s.remote_closed)) {
-        return gs_reset(st1, sid, int64_t{5});
+        return gs_reset_checked(st1, sid, int64_t{5});
       } else if (!es) {
-        return gs_reset(st1, sid, int64_t{1});
+        return gs_reset_checked(st1, sid, int64_t{1});
       } else if (!(al_equal(gc::gsreqhdrs_err(
         gc::gs_parse_hdrs(
           pairs,
@@ -2981,7 +3001,9 @@ struct GsMgr;
           AlMap{}
         )
       ), ""))) {
-        return gs_reset(st1, sid, int64_t{1});
+        return gs_reset_checked(st1, sid, int64_t{1});
+      } else if ((s.clen >= int64_t{0}) && (!(s.data_bytes == s.clen))) {
+        return gs_reset_checked(st1, sid, int64_t{1});
       } else if (al_truthy(s.finished)) {
         return gs_put(st1, sid, gsstream_with_remote_closed(s, true));
       } else if (al_truthy(s.in.active)) {
@@ -2993,14 +3015,14 @@ struct GsMgr;
     } else if ((sid & int64_t{1}) == int64_t{0}) {
       return gs_fatal(st1, int64_t{1}, "even stream id from client");
     } else if (sid <= st1.last_sid) {
-      return gs_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{5}));
+      return gs_fatal(st1, int64_t{1}, "HEADERS on closed or non-increasing stream ID");
     } else {
       const auto st2 = gsconn_with_flood(gsconn_with_last_sid(st1, sid), gc::gs_flood_open(st1.flood));
       if (al_truthy(st2.goaway_in)) {
-        return gs_push(st2, h2::acr_h2_frame_rst_stream(sid, int64_t{7}));
+        return gs_reset_checked(st2, sid, int64_t{7});
       } else if ((al_len(st2.streams) >= st2.opts.max_streams) ||
         (gs_busy_handlers(st2) >= st2.opts.max_streams)) {
-        return gs_push(st2, h2::acr_h2_frame_rst_stream(sid, int64_t{7}));
+        return gs_reset_checked(st2, sid, int64_t{7});
       } else {
         return gs_open_stream(st2, sid, pairs, es, at_ns);
       }
@@ -3107,13 +3129,13 @@ struct GsMgr;
 /// Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
 /// enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
 // local
-// effects: (!actors !e)
-[[nodiscard]] GsConn gs_on_data_stream(GsConn st, int64_t sid, GsStream s, std::string data, int64_t n, bool es, int64_t at_ns) {
+// effects: (!io !actors !try !e)
+[[nodiscard]] std::optional<GsConn> gs_on_data_stream(GsConn st, int64_t sid, GsStream s, std::string data, int64_t n, bool es, int64_t at_ns) {
   const auto in = s.in;
   const auto pw = in.waiter;
   const auto base_buf = gs::grpc_buf_sub(st.buf_bytes, s.recv_bytes);
   if (al_is_null(pw) && (al_fx_add(st.buf_bytes, al_len(data)) > gs::grpc_max_conn_buf())) {
-    return gs_reset(st, sid, int64_t{11});
+    return gs_reset_checked(st, sid, int64_t{11});
   } else {
     const auto fr = gs::grpc_feed_frames(in.buf, data, st.opts.max_recv, es);
     const auto ferr = gs::grpcfeedres_err(fr);
@@ -3136,7 +3158,7 @@ struct GsMgr;
     const auto new_held = gs::grpc_in_buffered(gs::grpcfeedres_buf(fr), al_tail(pop_res));
     const auto nbuf = al_fx_add(base_buf, new_held);
     if (nbuf > gs::grpc_max_conn_buf()) {
-      return gs_reset(st, sid, int64_t{11});
+      return gs_reset_checked(st, sid, int64_t{11});
     } else {
       const auto in1 = make_gsinstate(
         true,
@@ -3181,7 +3203,7 @@ struct GsMgr;
 }
 
 /// Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-/// buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+/// buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
 // local
 // effects: (!io !actors !e !try)
 [[nodiscard]] std::optional<GsConn> gs_on_data(GsConn st, h2::H2frame frame, int64_t at_ns) {
@@ -3202,70 +3224,76 @@ struct GsMgr;
     } else if (al_is_null(s0)) {
       return st0;
     } else if (al_truthy(s0.remote_closed)) {
-      return gs_reset(st0, sid, int64_t{5});
+      return gs_reset_checked(st0, sid, int64_t{5});
     } else if (al_fx_sub(s0.recv_win, n) < int64_t{0}) {
-      return gs_reset(st0, sid, int64_t{3});
+      return gs_reset_checked(st0, sid, int64_t{3});
     } else if (al_truthy(s0.finished)) {
       return gs_put(
         st0,
         sid,
         gsstream_with_remote_closed(gsstream_with_recv_win(s0, al_fx_sub(s0.recv_win, n)), es)
       );
-    } else if (al_truthy(s0.in.active)) {
-      return gs_on_data_stream(st0, sid, s0, gc::strip_data(flags, payload), n, al_truthy(es), at_ns);
     } else {
-      const auto s = s0;
       const auto data = gc::strip_data(flags, payload);
       const auto dlen = al_len(data);
-      const auto total = al_fx_add(s.recv_bytes, dlen);
-      const auto nbuf = al_fx_add(st0.buf_bytes, dlen);
-      if (total > al_fx_add(st0.opts.max_recv, int64_t{5})) {
-        return gs_reject(
-          st0,
-          sid,
-          al_truthy(es),
-          int64_t{8},
-          "request exceeds max receive message size"
-        );
-      } else if (nbuf > gs::grpc_max_conn_buf()) {
-        return gs_reset(st0, sid, int64_t{11});
+      const auto dtot = al_fx_add(s0.data_bytes, dlen);
+      const auto clen = s0.clen;
+      const auto s = gsstream_with_data_bytes(s0, dtot);
+      if ((clen >= int64_t{0}) && ((dtot > clen) || (al_truthy(es) && (!(dtot == clen))))) {
+        return gs_reset_checked(st0, sid, int64_t{1});
+      } else if (al_truthy(s.in.active)) {
+        return gs_on_data_stream(st0, sid, s, data, n, al_truthy(es), at_ns);
       } else {
-        const auto un = al_fx_add(s.unacked, n);
-        const auto credit = ((!al_truthy(es)) && (un >= al_fx_div(gs_stream_window(), int64_t{4})));
-        const auto s1 = gsstream_with_rx_at(
-          gsstream_with_remote_closed(
-            gsstream_with_unacked(
-              gsstream_with_recv_win(
-                gsstream_with_recv_bytes(
-                  gsstream_with_chunks(
-                    s,
-                    al_if((dlen > int64_t{0}), [&]() { return al_cons(data, s.chunks); }, [&]() { return s.chunks; })
-                  ),
-                  total
-                ),
-                al_fx_add(al_fx_sub(s.recv_win, n), al_if(al_truthy(credit), [&]() { return un; }, [&]() { return int64_t{0}; }))
-              ),
-              al_if(al_truthy(credit), [&]() { return int64_t{0}; }, [&]() { return un; })
-            ),
-            es
-          ),
-          al_if((dlen > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
-        );
-        const auto st1 = gs_put(
-          gs_rx_credit(
-            gsconn_with_buf_bytes(
-              al_if(al_truthy(credit), [&]() { return gs_push(st0, h2::acr_h2_frame_window_update(sid, un)); }, [&]() { return st0; }),
-              nbuf
-            ),
-            dlen
-          ),
-          sid,
-          s1
-        );
-        if (al_truthy(es)) {
-          return gs_dispatch(st1, sid, s1);
+        const auto total = al_fx_add(s.recv_bytes, dlen);
+        const auto nbuf = al_fx_add(st0.buf_bytes, dlen);
+        if (total > al_fx_add(st0.opts.max_recv, int64_t{5})) {
+          return gs_reject(
+            st0,
+            sid,
+            al_truthy(es),
+            int64_t{8},
+            "request exceeds max receive message size"
+          );
+        } else if (nbuf > gs::grpc_max_conn_buf()) {
+          return gs_reset_checked(st0, sid, int64_t{11});
         } else {
-          return st1;
+          const auto un = al_fx_add(s.unacked, n);
+          const auto credit = ((!al_truthy(es)) && (un >= al_fx_div(gs_stream_window(), int64_t{4})));
+          const auto s1 = gsstream_with_rx_at(
+            gsstream_with_remote_closed(
+              gsstream_with_unacked(
+                gsstream_with_recv_win(
+                  gsstream_with_recv_bytes(
+                    gsstream_with_chunks(
+                      s,
+                      al_if((dlen > int64_t{0}), [&]() { return al_cons(data, s.chunks); }, [&]() { return s.chunks; })
+                    ),
+                    total
+                  ),
+                  al_fx_add(al_fx_sub(s.recv_win, n), al_if(al_truthy(credit), [&]() { return un; }, [&]() { return int64_t{0}; }))
+                ),
+                al_if(al_truthy(credit), [&]() { return int64_t{0}; }, [&]() { return un; })
+              ),
+              es
+            ),
+            al_if((dlen > int64_t{0}), [&]() { return at_ns; }, [&]() { return s.rx_at; })
+          );
+          const auto st1 = gs_put(
+            gs_rx_credit(
+              gsconn_with_buf_bytes(
+                al_if(al_truthy(credit), [&]() { return gs_push(st0, h2::acr_h2_frame_window_update(sid, un)); }, [&]() { return st0; }),
+                nbuf
+              ),
+              dlen
+            ),
+            sid,
+            s1
+          );
+          if (al_truthy(es)) {
+            return gs_dispatch(st1, sid, s1);
+          } else {
+            return st1;
+          }
         }
       }
     }
@@ -3354,7 +3382,7 @@ struct GsMgr;
   } else if ((inc == int64_t{0}) && (!(al_has(ss, sid))) && gs_idle_sid_p(st, sid)) {
     return gs_fatal(st, int64_t{1}, "WINDOW_UPDATE on idle stream");
   } else if (inc == int64_t{0}) {
-    return gs_reset(st, sid, int64_t{1});
+    return gs_reset_checked(st, sid, int64_t{1});
   } else if (sid == int64_t{0}) {
     const auto nw = al_fx_add(st.conn_send_win, inc);
     if (nw > int64_t{2147483647}) {
@@ -3365,7 +3393,7 @@ struct GsMgr;
   } else if (al_has(ss, sid)) {
     const auto nw = al_fx_add((al_get(ss, sid)).send_win, inc);
     if (nw > int64_t{2147483647}) {
-      return gs_reset(st, sid, int64_t{3});
+      return gs_reset_checked(st, sid, int64_t{3});
     } else {
       return gs_drain(gs_put(st, sid, gsstream_with_send_win(al_get(ss, sid), nw)));
     }

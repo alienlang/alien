@@ -1,0 +1,148 @@
+;;; lib/ml/recsys_cfg.aln -- Pure RecSys configuration structs and lightweight CSR/PyTree helpers.
+;;;
+;;; Extracted from lib/ml/recsys.aln so serving and quantization modules can share DlrmCfg,
+;;; CsrBag, dlrm-triu-indices, and param-tree helpers without pulling autograd, ops, or optim.
+;;; 100% pure (--caps none).
+
+(module ml.recsys_cfg
+  (import ml.tensor :as ten)
+  (import ml.recsys_dlrm_cfg :as dcfg)
+  (export CsrBag make-csrbag csrbag-p
+          csrbag-batch-size csrbag-values csrbag-offsets csrbag-weights
+          csr-bag-from-offsets csr-bag-from-lengths
+          DlrmCfg make-dlrmcfg dlrmcfg-p
+          dlrmcfg-num-dense-features dlrmcfg-embedding-dim
+          dlrmcfg-table-names dlrmcfg-table-sizes
+          dlrmcfg-dense-arch-layers dlrmcfg-over-arch-layers
+          dlrmcfg-pooling-mode
+          dlrm-triu-indices dlrm-triu-indices-list
+          flatten-param-tree unflatten-param-tree)
+
+  ;; Re-export DlrmCfg from zero-tensor ml.recsys_dlrm_cfg.
+  (type DlrmCfg dcfg/DlrmCfg)
+
+  ;; Constructs a DLRM hyperparameter configuration.
+  (def make-dlrmcfg ((num-dense-features i64) (embedding-dim i64)
+                     (table-names (list str)) (table-sizes (list i64))
+                     (dense-arch-layers (list i64)) (over-arch-layers (list i64))
+                     (pooling-mode sym)) -> DlrmCfg
+    (dcfg/make-dlrmcfg num-dense-features embedding-dim table-names table-sizes
+                       dense-arch-layers over-arch-layers pooling-mode))
+  ;; Type predicate for DlrmCfg.
+  (def (dlrmcfg-p a) ((x a)) -> bool (dcfg/dlrmcfg-p x))
+  ;; Dense feature count accessor for DlrmCfg.
+  (def dlrmcfg-num-dense-features ((c DlrmCfg)) -> i64 (dcfg/dlrmcfg-num-dense-features c))
+  ;; Embedding dimension accessor for DlrmCfg.
+  (def dlrmcfg-embedding-dim ((c DlrmCfg)) -> i64 (dcfg/dlrmcfg-embedding-dim c))
+  ;; Sparse table names accessor for DlrmCfg.
+  (def dlrmcfg-table-names ((c DlrmCfg)) -> (list str) (dcfg/dlrmcfg-table-names c))
+  ;; Sparse table sizes accessor for DlrmCfg.
+  (def dlrmcfg-table-sizes ((c DlrmCfg)) -> (list i64) (dcfg/dlrmcfg-table-sizes c))
+  ;; Dense MLP layer widths accessor for DlrmCfg.
+  (def dlrmcfg-dense-arch-layers ((c DlrmCfg)) -> (list i64) (dcfg/dlrmcfg-dense-arch-layers c))
+  ;; Over-arch MLP layer widths accessor for DlrmCfg.
+  (def dlrmcfg-over-arch-layers ((c DlrmCfg)) -> (list i64) (dcfg/dlrmcfg-over-arch-layers c))
+  ;; EmbeddingBag pooling mode accessor for DlrmCfg.
+  (def dlrmcfg-pooling-mode ((c DlrmCfg)) -> sym (dcfg/dlrmcfg-pooling-mode c))
+
+  ;; Returns flat upper-triangular index list for F sparse features and one dense feature.
+  (def dlrm-triu-indices-list ((num-sparse i64)) -> (list i64)
+    (dcfg/dlrm-triu-indices-list num-sparse))
+
+  ;; Compact CSR bag batch descriptor backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
+  (struct CsrBag
+    (batch-size i64)
+    (values ten/Tensor)
+    (offsets ten/Tensor)
+    (weights (? ten/Tensor)))
+
+  ;; Converts non-negative per-bag lengths into a monotonic offsets list starting at 0.
+  (def- lengths-to-offsets-loop ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null lens)
+      (reverse acc)
+      (let ((l (car lens)))
+        (if (or (fx< l 0) (fx> l (fx- 1152921504606846975 cur)))
+          (error "jagged-bag-from-lengths: invalid or overflowing bag length")
+          (let ((nxt (fx+ cur l)))
+            (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
+
+  ;; Validates monotonic CSR offsets in [0, total-len] and returns the final offset.
+  (def- validate-csr-offsets-loop ((prev i64) (rest (list i64))) -> i64
+    (if (null rest)
+      prev
+      (let ((nxt (car rest)))
+        (if (fx< nxt prev)
+          (error "csr-bag-from-offsets: offsets must be non-decreasing")
+          (validate-csr-offsets-loop nxt (cdr rest))))))
+
+  ;; Builds a compact validated CsrBag backed by fused C11 EMBEDDING_BAG / EMBEDDING_BAG_BWD ops.
+  (def csr-bag-from-offsets ((offsets (list i64)) (values (list i64))
+                             (weights-opt (? (list f64)))) -> CsrBag
+    (cond
+      ((or (null offsets) (null (cdr offsets)))
+       (error "csr-bag-from-offsets: offsets must have length B+1 >= 2"))
+      ((not (fx= (car offsets) 0))
+       (error "csr-bag-from-offsets: first offset must be 0"))
+      (t
+       (let* ((total-len (validate-csr-offsets-loop 0 (cdr offsets)))
+              (b (fx- (len offsets) 1))
+              (val-len (len values)))
+         (cond
+           ((not (fx= total-len val-len))
+            (error "csr-bag-from-offsets: last offset must equal length of values"))
+           ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
+            (error "csr-bag-from-offsets: weights length must equal values length"))
+           (t
+            (make-csrbag b
+                         (ten/tensor-from-i64-list (list val-len) values)
+                         (ten/tensor-from-i64-list (list (fx+ b 1)) offsets)
+                         (if (null weights-opt)
+                           nil
+                           (ten/tensor-from-f32-list (list val-len) weights-opt)))))))))
+
+  ;; Builds a compact validated CsrBag from per-bag lengths, flat values, and optional weights.
+  (def csr-bag-from-lengths ((lengths (list i64)) (values (list i64))
+                             (weights-opt (? (list f64)))) -> CsrBag
+    (csr-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
+
+  ;; Returns flat upper-triangular indices for F sparse features and one dense feature.
+  (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
+    (let* ((idxs (dcfg/dlrm-triu-indices-list num-sparse))
+           (m (fx+ num-sparse 1)))
+      (ten/tensor-from-i64-list (list (fx/ (fx* m num-sparse) 2)) idxs)))
+
+  ;; Inserts all entries from sub-map into flat map acc with string prefix.
+  (def- flatten-sub-loop ((prefix str) (sub (map str ten/Tensor))
+                          (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (flatten-sub-loop prefix sub (cdr ks)
+                          (put acc (cat prefix k) (get sub k))))))
+
+  ;; Flattens a 2-level {"sparse": {...}, "dense": {...}} PyTree into flat "sparse.*" / "dense.*" keys.
+  (def flatten-param-tree ((params (map str (map str ten/Tensor)))) -> (map str ten/Tensor)
+    (let* ((sp (map-get-or params "sparse" (map)))
+           (dn (map-get-or params "dense" (map)))
+           (m1 (flatten-sub-loop "sparse." sp (map-keys sp) (map))))
+      (flatten-sub-loop "dense." dn (map-keys dn) m1)))
+
+  ;; Splits flat "sparse.*" and "dense.*" keys back into a 2-level {"sparse": {...}, "dense": {...}} PyTree.
+  (def- unflatten-loop ((flat (map str ten/Tensor)) (ks (list str))
+                        (sp (map str ten/Tensor)) (dn (map str ten/Tensor))) -> (map str (map str ten/Tensor))
+    (if (null ks)
+      (put (put (map) "sparse" sp) "dense" dn)
+      (let* ((k (car ks))
+             (v (get flat k))
+             (n (len k)))
+        (cond
+          ((and (fx> n 7) (equal (sub k 0 7) "sparse."))
+           (unflatten-loop flat (cdr ks) (put sp (sub k 7 n) v) dn))
+          ((and (fx> n 6) (equal (sub k 0 6) "dense."))
+           (unflatten-loop flat (cdr ks) sp (put dn (sub k 6 n) v)))
+          (t
+           (error (cat "unflatten-param-tree: unexpected key prefix: " k)))))))
+
+  ;; Reconstructs a 2-level {"sparse": {...}, "dense": {...}} PyTree from a flat safetensors map.
+  (def unflatten-param-tree ((flat (map str ten/Tensor))) -> (map str (map str ten/Tensor))
+    (unflatten-loop flat (map-keys flat) (map) (map))))

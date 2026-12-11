@@ -34,7 +34,8 @@
           agsnapshotheader-tick agsnapshotheader-score agsnapshotheader-world-id
           agsnapshotheader-pending-edges agsnapshotheader-accum-us agsnapshotheader-catchup-rem
           agsnapshotheader-fixed-dt agsnapshotheader-body-len agsnapshotheader-commit-seq
-          ag-encode-agst ag-decode-agst-header ag-verify-agst-envelope ag-agst-extract-params-agov ag-agst-body)
+          ag-encode-agst ag-decode-agst-header ag-verify-agst-envelope ag-agst-extract-params-agov ag-agst-body
+          ag-read-u8-vec-chk ag-read-f64-vec-chk ag-pack-u8-vec ag-pack-f64-vec)
 
   ;; Disjoint status codes (Section 4.1).
   (def ag-err-internal () -> i64 -1)
@@ -58,7 +59,7 @@
 
   ;; Fixnum -> f64 without pulling in decimal string parser (`rt_f64_parse_exact`).
   (def ag-i64->f64 ((n i64)) -> f64
-    (at (f64-vec-make 1 n) 0))
+    (f64-vec-ref (f64-vec-make 1 n) 0))
 
   ;; Exact byte-slice equality using pure fixnum indexing (avoids `rt_w1d_eq_rec`).
   (def- bytes-eq-loop ((a str) (ao i64) (b str) (bo i64) (i i64) (n i64)) -> bool
@@ -223,9 +224,9 @@
                              (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i 64)
       sb
-      (let ((lo (if (fx< i n) (ag-norm0 (at mins i)) 0.0))
-            (hi (if (fx< i n) (ag-norm0 (at maxs i)) 0.0))
-            (dv (if (fx< i n) (ag-norm0 (at defs i)) 0.0)))
+      (let ((lo (if (fx< i n) (ag-norm0 (f64-vec-ref mins i)) 0.0))
+            (hi (if (fx< i n) (ag-norm0 (f64-vec-ref maxs i)) 0.0))
+            (dv (if (fx< i n) (ag-norm0 (f64-vec-ref defs i)) 0.0)))
         (let* (((sb1 !strbuf) (strbuf-push-f64! sb lo))
                ((sb2 !strbuf) (strbuf-push-f64! sb1 hi))
                ((sb3 !strbuf) (strbuf-push-f64! sb2 dv)))
@@ -380,7 +381,7 @@
   (def- validate-params-loop ((params f64-vec) (contract str) (i i64)) -> bool
     (if (fx>= i 64)
       t
-      (let* ((v (at params i))
+      (let* ((v (f64-vec-ref params i))
              (off (fx+ 8 (fx* i 24)))
              (lo (bytes-f64-at contract off))
              (hi (bytes-f64-at contract (fx+ off 8))))
@@ -484,7 +485,7 @@
   (def- push-f64-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i 64)
       sb
-      (let ((val (if (fx< i n) (ag-norm0 (at v i)) 0.0)))
+      (let ((val (if (fx< i n) (ag-norm0 (f64-vec-ref v i)) 0.0)))
         (push-f64-vec v (fx+ i 1) n (strbuf-push-f64! sb val)))))
 
   (def ag-encode-agov-params-only ((gen i64) (params f64-vec)) -> str
@@ -603,4 +604,35 @@
                (end (fx+ off blen)))
           (if (or (fx< off 68) (fx< blen 0) (fx> end (fx- n 4)))
             ""
-            (sub buf off end)))))))
+            (sub buf off end))))))
+
+  ;; Zero-Option binary unpack/pack helpers shared across games to avoid per-field ADT match bloat.
+  (def- read-u8-loop ((b str) (off i64) (i i64) (n i64) (mx i64) (v u8-vec)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((x (byte b (fx+ off i))))
+        (if (fx> x mx) (u8-vec-make 0 0)
+          (read-u8-loop b off (fx+ i 1) n mx (u8-vec-set v i x))))))
+
+  (def ag-read-u8-vec-chk ((b str) (off i64) (n i64) (mx i64)) -> u8-vec
+    (if (or (fx< off 0) (fx< n 0) (fx> (fx+ off n) (len b)))
+      (u8-vec-make 0 0)
+      (read-u8-loop b off 0 n mx (u8-vec-make n 0))))
+
+  (def- read-f64-loop ((b str) (off i64) (i i64) (n i64) (lo f64) (hi f64) (v f64-vec)) -> f64-vec
+    (if (fx>= i n) v
+      (let* ((p (fx+ off (fx* i 8)))
+             (x (bytes-f64-at b p)))
+        (if (or (not (ag-f64-canonical? x)) (and (not (f64> lo hi)) (or (f64< x lo) (f64> x hi))))
+          (f64-vec-make 0 0.0)
+          (read-f64-loop b off (fx+ i 1) n lo hi (f64-vec-set v i x))))))
+
+  (def ag-read-f64-vec-chk ((b str) (off i64) (n i64) (cap i64) (lo f64) (hi f64)) -> f64-vec
+    (if (or (fx< off 0) (fx< n 0) (fx< cap n) (fx> (fx+ off (fx* n 8)) (len b)))
+      (f64-vec-make 0 0.0)
+      (read-f64-loop b off 0 n lo hi (f64-vec-make cap 0.0))))
+
+  (def ag-pack-u8-vec ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (ag-pack-u8-vec (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+  (def ag-pack-f64-vec ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (ag-pack-f64-vec (strbuf-push-f64! sb (f64-vec-ref v i)) v (fx+ i 1) n))))

@@ -2661,7 +2661,17 @@ def xa_infer_types_mod_core(mod, do_chk, do_f64abi, defer):
                                 if al_truthy(strict_p)
                                 else al_or(
                                     xa_sb_has_p(" ?has_gen", st0),
-                                    lambda: al_or(xa_sb_has_p(" ?has_ho", st0), lambda: xa_sb_has_p(" ?has_ho_strong", st0))
+                                    lambda: al_or(
+                                        xa_sb_has_p(" ?has_ho", st0),
+                                        lambda: al_or(
+                                            xa_sb_has_p(" ?has_ho_strong", st0),
+                                            lambda: (
+                                                al_bool((xa_sb_has_p(" ?nt_erased", st0) is None))
+                                                if al_truthy(xa_nte_needed_p(st0))
+                                                else None
+                                            )
+                                        )
+                                    )
                                 )
                             ))
                             else None

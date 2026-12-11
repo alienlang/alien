@@ -2726,11 +2726,11 @@ func xaBeA64PeepBuildJmpOnly(xs any, jmpM any, hasFt any) any {
 	}
 }
 
-// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
 // local
-func xaBeA64PeepThreadJmpsLate(irList any) any {
+func xaBeA64PeepThreadJmpsLate(irList any, bpLbls any) any {
 	r := xaBeA64PeepBuildJmpOnly(irList, map[any]any{}, nil)
-	jm := alHead(r)
+	jm := xaBeA64PeepDropKeys(alHead(r), bpLbls)
 	hasJm := (alLen(jm) > 0)
 	if (!(alTruthy(hasJm) || alTruthy(alTail(r)))) {
 		return irList
@@ -4405,8 +4405,9 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		}()
 		isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
 		rawMvP := xaAirIntFnRawMvP(airLFn)
+		bpLbls := xaBeA64BpLblMap(blks, 0, nblks, blkLblMap, map[any]any{})
 		irPre := func() any { if alTruthy(isrP) { return alHead(em) }; return xaBeA64PeepPre(alHead(em)) }()
-		irPeep := func() any { if alTruthy(isrP) { return irPre }; return xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP) }()
+		irPeep := func() any { if alTruthy(isrP) { return irPre }; return xaBeA64PeepholeCoreSvBp(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls) }()
 		irTco := func() any { if (alTruthy(isrP) || alTruthy(rawMvP)) { return irPeep }; return xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM) }()
 		irRcs := func() any { if alTruthy(isrP) { return irTco }; return xaBeA64RemapCalleeSavedEx(irTco, fr, cloSelfVids, hasFp, callUseM, rawMvP) }()
 		irDss := func() any { if alTruthy(isrP) { return irRcs }; return xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp) }()
@@ -4421,10 +4422,10 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			}
 		}()
 		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
-		irThr := xaBeA64PeepThreadJmpsLate(irScm)
+		irThr := xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
 		irPost := xaBeA64PeepPost(irThr)
-		irPair := xaBeA64PeepPairLdstEx(irPost, nil, hasVol)
+		irPair := xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
 		irRelo := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
 		noTcP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
 		singleRetP := alAnd(

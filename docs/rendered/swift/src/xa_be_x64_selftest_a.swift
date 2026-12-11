@@ -1597,6 +1597,7 @@ func xaBeX64Selftest() -> Any? {
     let _dssNhrCheck = xaBeX64DssNhrSelftest()
     let _vsibCheck = xaBeX64VsibSelftest()
     let _rawMvPeepCheck = xaBeX64RawMvPeepSelftest()
+    let _noopTmpsaveCheck = xaBeX64NoopTmpsaveSelftest()
     let _wordAbiCheck = xaWordAbiSelftest()
     let abiVec = xaBeX64RtAbi("rt_b_vec")
     let abiCons = xaBeX64RtAbi("rt_b_cons")

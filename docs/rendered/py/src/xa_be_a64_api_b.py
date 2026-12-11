@@ -2080,11 +2080,11 @@ def xa_be_a64_peep_build_jmp_only(xs, jmp_m, has_ft):
         else:
             return xa_be_a64_peep_build_jmp_only(r1, jmp_m, has_ft)
 
-# Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+# Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
 # local
-def xa_be_a64_peep_thread_jmps_late(ir_list):
+def xa_be_a64_peep_thread_jmps_late(ir_list, bp_lbls):
     r = xa_be_a64_peep_build_jmp_only(ir_list, {}, None)
-    jm = head(r)
+    jm = xa_be_a64_peep_drop_keys(head(r), bp_lbls)
     has_jm = al_bool((al_len(jm) > 0))
     if (not (al_truthy(has_jm) or al_truthy(tail(r)))):
         return ir_list
@@ -3415,11 +3415,12 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
         isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
         raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn)
+        bp_lbls = xa_be_a64_bp_lbl_map(blks, 0, nblks, blk_lbl_map, {})
         ir_pre = (head(em) if al_truthy(isr_p) else xa_be_a64_peep_pre(head(em)))
         ir_peep = (
             ir_pre
             if al_truthy(isr_p)
-            else xa_be_a64_peephole_core_sv_ex(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p)
+            else xa_be_a64_peephole_core_sv_bp(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p, bp_lbls)
         )
         ir_tco = (
             ir_peep
@@ -3446,10 +3447,10 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             else xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
         )
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
-        ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
+        ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
         ir_post = xa_be_a64_peep_post(ir_thr)
-        ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, None, has_vol)
+        ir_pair = xa_be_a64_peep_pair_ldst_bp(ir_post, has_vol, bp_lbls)
         ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
         single_ret_p = (

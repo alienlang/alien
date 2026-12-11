@@ -6,11 +6,11 @@
 ;;; /v1/workers, /v1/metrics, /v1/shutdown, /v1/bench-rpc).
 
 (module ml.recsys_serve_http
-  (import acr_http :as http)
+  (import ml.recsys_http1_plain :as http)
   (import acr_net :as net)
   (import sjson :as sjson)
   (import str :as strx)
-  (import ml.recsys_serve :as rs)
+  (import ml.recsys_serve_core :as rs)
   (import ml.serve_pool :as sp)
   (import ml.serve_quant :as sq)
   (import ml.recsys_serve_cli :as rsc)
@@ -1181,17 +1181,17 @@
        (let ((nt (nth 7 ans)))
          (if (nth 6 ans)
            (let ((l0 (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
-             (http/acr-http-response 200
+             (http/http1-response 200
                (map "content-type" "application/x-alien-recsys")
                (rs/encode-predict-response-binary l0 (rs/logits-to-probs l0) (nth 3 ans) (nth 4 ans) (nth 5 ans))))
-           (http/acr-http-json 200
+           (http/http1-json 200
              (rs/format-predict-response-tasks (nth 1 ans) nt (nth 3 ans) (nth 4 ans) (nth 5 ans))))))
-      ((eq (car ans) 'overloaded) (http/acr-http-json 429 (rs/format-error-response "queue overloaded")))
-      ((eq (car ans) 'bad-request) (http/acr-http-json 400 (rs/format-error-response (str (nth 1 ans)))))
+      ((eq (car ans) 'overloaded) (http/http1-json 429 (rs/format-error-response "queue overloaded")))
+      ((eq (car ans) 'bad-request) (http/http1-json 400 (rs/format-error-response (str (nth 1 ans)))))
       ((eq (car ans) 'timeout) (json-close-response 504 (rs/format-error-response (str (nth 1 ans)))))
-      ((eq (car ans) 'unavailable) (http/acr-http-json 503 (rs/format-error-response (str (nth 1 ans)))))
-      ((eq (car ans) 'error) (http/acr-http-json 500 (rs/format-error-response (str (nth 1 ans)))))
-      (t (http/acr-http-json 500 (rs/format-error-response "inference failed")))))
+      ((eq (car ans) 'unavailable) (http/http1-json 503 (rs/format-error-response (str (nth 1 ans)))))
+      ((eq (car ans) 'error) (http/http1-json 500 (rs/format-error-response (str (nth 1 ans)))))
+      (t (http/http1-json 500 (rs/format-error-response "inference failed")))))
 
   ;; Handles POST /v1/predict (JSON or application/x-alien-recsys) with a finite per-request deadline.
   (def handle-predict ((req map) (coord pid) (tmo-ms i64)) -> map (!io !actors)
@@ -1208,7 +1208,7 @@
 
   ;; Builds a JSON response with Connection: close for main's timeout and shutdown semantics.
   (def- json-close-response ((status i64) (body str)) -> map
-    (http/acr-http-response status (map "content-type" "application/json; charset=utf-8" "connection" "close") body))
+    (http/http1-response status (map "content-type" "application/json; charset=utf-8" "connection" "close") body))
 
   ;; Compares the full reply address when cancelling a queued request.
   (def- http-reply-equal-p ((a rsc/HttpReply) (b rsc/HttpReply)) -> bool
@@ -1219,18 +1219,18 @@
     (cond
       ((null ans) (json-close-response 503 (rs/format-error-response "reload outcome unconfirmed")))
       ((eq (car ans) 'ok)
-       (http/acr-http-json 200 (cat "{\"status\":\"reloaded\",\"version\":" (str (nth 1 ans)) "}")))
+       (http/http1-json 200 (cat "{\"status\":\"reloaded\",\"version\":" (str (nth 1 ans)) "}")))
       ((eq (car ans) 'cancelled)
        (json-close-response 504 (rs/format-error-response "reload timed out (cancelled, not applied)")))
-      ((eq (car ans) 'overloaded) (http/acr-http-json 429 (rs/format-error-response "reload queue overloaded")))
-      ((eq (car ans) 'unavailable) (http/acr-http-json 503 (rs/format-error-response (nth 1 ans))))
-      (t (http/acr-http-json 422 (rs/format-error-response (nth 1 ans))))))
+      ((eq (car ans) 'overloaded) (http/http1-json 429 (rs/format-error-response "reload queue overloaded")))
+      ((eq (car ans) 'unavailable) (http/http1-json 503 (rs/format-error-response (nth 1 ans))))
+      (t (http/http1-json 422 (rs/format-error-response (nth 1 ans))))))
 
   ;; Handles the coordinator's deadline fence without replying 504 after commit has begun.
   (def handle-reload ((req map) (coord pid) (tmo i64)) -> map (!io !actors)
     (let ((rp (rs/parse-reload-request (get req ':body))))
       (if (eq (car rp) 'err)
-        (http/acr-http-json 400 (rs/format-error-response (str (cdr rp))))
+        (http/http1-json 400 (rs/format-error-response (str (cdr rp))))
         (let ((reply (rsc/http-reply-target)))
           (send coord (list 'reload reply (cdr rp) (+ (sys-time-ns) (* tmo 1000000))))
           (let ((ans (await-http-reply reply tmo)))
@@ -1241,7 +1241,7 @@
 
   ;; Handles GET /healthz returning 200 ok JSON.
   (def handle-healthz () -> map
-    (http/acr-http-json 200 "{\"status\":\"ok\"}"))
+    (http/http1-json 200 "{\"status\":\"ok\"}"))
 
   ;; Reports fresh INFO counts from a live worker, never cached counts from a retired session.
   (def handle-readyz ((coord pid)) -> map (!io !actors)
@@ -1251,11 +1251,11 @@
         (cond
           ((null ans) (json-close-response 503 "{\"ready\":false,\"reason\":\"readiness probe timed out\"}"))
           ((eq (car ans) 'ok)
-           (http/acr-http-json 200
+           (http/http1-json 200
              (cat "{\"ready\":true,\"version\":" (str (nth 1 ans)) ",\"active_handles\":" (str (nth 2 ans))
                   ",\"active_blobs\":" (str (nth 3 ans)) ",\"healthy_workers\":" (str (nth 4 ans))
                   ",\"total_workers\":" (str (nth 5 ans)) "}")))
-          (t (http/acr-http-json 503 (cat "{\"ready\":false,\"reason\":\"" (sjson/json-escape (nth 1 ans)) "\"}")))))))
+          (t (http/http1-json 503 (cat "{\"ready\":false,\"reason\":\"" (sjson/json-escape (nth 1 ans)) "\"}")))))))
 
   ;; Handles GET /v1/workers returning live multi-daemon pool diagnostics as JSON.
   (def handle-workers ((coord pid)) -> map (!io !actors)
@@ -1263,8 +1263,8 @@
       (send coord (list 'workers reply))
       (let ((ans (await-http-reply reply 5000)))
         (if (and (not (null ans)) (eq (car ans) 'ok))
-          (http/acr-http-json 200 (nth 1 ans))
-          (http/acr-http-json 503 (rs/format-error-response "workers unavailable"))))))
+          (http/http1-json 200 (nth 1 ans))
+          (http/http1-json 503 (rs/format-error-response "workers unavailable"))))))
 
   ;; Handles GET /v1/bench-rpc measuring live in-server per-RPC latency on a healthy worker.
   (def handle-bench-rpc ((req map) (coord pid)) -> map (!io !actors)
@@ -1274,7 +1274,7 @@
       (let ((ans (await-http-reply reply 30000)))
         (cond
           ((null ans)
-           (http/acr-http-json 503 (rs/format-error-response "bench-rpc timed out")))
+           (http/http1-json 503 (rs/format-error-response "bench-rpc timed out")))
           ((eq (car ans) 'ok)
            (let* ((tr (nth 1 ans))
                   (ni (nth 2 ans))
@@ -1283,12 +1283,12 @@
                   (whole (/ us100 100))
                   (frac (mod us100 100))
                   (frac-s (if (< frac 10) (cat "0" (str frac)) (str frac))))
-             (http/acr-http-json 200
+             (http/http1-json 200
                (cat "{\"transport\":\"" tr "\",\"iters\":" (str ni)
                     ",\"total_ns\":" (str ns)
                     ",\"us_per_rpc\":" (str whole) "." frac-s "}"))))
           (t
-           (http/acr-http-json 503 (rs/format-error-response (str (nth 1 ans)))))))))
+           (http/http1-json 503 (rs/format-error-response (str (nth 1 ans)))))))))
 
   ;; Handles GET /metrics (JSON default, or Prometheus text when ?format=prom).
   (def handle-metrics ((req map) (coord pid)) -> map (!io !actors)
@@ -1298,11 +1298,11 @@
       (let ((ans (await-http-reply reply 5000)))
         (if (and (not (null ans)) (eq (car ans) 'ok))
           (if prom-p
-            (http/acr-http-response 200
+            (http/http1-response 200
               (map "content-type" "text/plain; version=0.0.4; charset=utf-8")
               (nth 1 ans))
-            (http/acr-http-json 200 (nth 1 ans)))
-          (http/acr-http-json 503 (rs/format-error-response "metrics unavailable"))))))
+            (http/http1-json 200 (nth 1 ans)))
+          (http/http1-json 503 (rs/format-error-response "metrics unavailable"))))))
 
   ;; Handles POST /v1/shutdown by scheduling graceful server teardown after writing the HTTP 200 reply.
   (def handle-shutdown ((main-pid pid)) -> map (!io !actors)
@@ -1315,7 +1315,7 @@
 
   ;; Builds an HTTP 405 Method Not Allowed JSON response carrying the required Allow header.
   (def- method-not-allowed ((allow str)) -> map
-    (http/acr-http-response 405
+    (http/http1-response 405
       (map "content-type" "application/json; charset=utf-8"
            "allow" allow)
       (rs/format-error-response "method not allowed")))
@@ -1360,7 +1360,7 @@
            (if (equal method "POST")
              (handle-shutdown main-pid)
              (method-not-allowed "POST")))
-          (t (http/acr-http-json 404 (rs/format-error-response "not found")))))))
+          (t (http/http1-json 404 (rs/format-error-response "not found")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Live two-stage /v1/recommend: retrieval actor (feature preparation + ANN) and ranking
@@ -1392,10 +1392,10 @@
   (def handle-recommend ((req map) (coord pid) (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)
                           (tmo-ms i64)) -> map (!io !actors)
     (if (or (null rv-pid) (null rcfg))
-      (http/acr-http-json 404 (rs/format-error-response "recommend endpoint not enabled (start with --ann-index)"))
+      (http/http1-json 404 (rs/format-error-response "recommend endpoint not enabled (start with --ann-index)"))
       (let ((rp (rs/parse-recommend-request (get req ':body) dim (rs/recommendcfg-k-max rcfg))))
         (if (eq (car rp) 'err)
-          (http/acr-http-json 400 (rs/format-error-response (str (cdr rp))))
+          (http/http1-json 400 (rs/format-error-response (str (cdr rp))))
           (let* ((rq (cdr rp))
                  (t0 (sys-time-ns))
                  (eff-tmo (effective-predict-timeout-ms req tmo-ms))
@@ -1409,12 +1409,12 @@
                      (req-sparse (rs/recommendreq-sparse rq)))
                 (cond
                   ((not (recommend-slots-fit-p rcfg num-sparse))
-                   (http/acr-http-json 503 (rs/format-error-response
-                                             "recommend candidate/featprep feature slots do not fit the active ranking model")))
+                   (http/http1-json 503 (rs/format-error-response
+                                          "recommend candidate/featprep feature slots do not fit the active ranking model")))
                   ((and (not (null req-sparse)) (fx> (len req-sparse) num-sparse))
-                   (http/acr-http-json 400 (rs/format-error-response
-                                             (cat "'sparse' holds more bags than the active ranking model's "
-                                                  (str num-sparse) " sparse features"))))
+                   (http/http1-json 400 (rs/format-error-response
+                                          (cat "'sparse' holds more bags than the active ranking model's "
+                                               (str num-sparse) " sparse features"))))
                   (t (recommend-retrieve-rank! rq coord rv-pid rcfg (nth 1 sa) schema t0 eff-tmo))))))))))
 
   ;; Second half of /v1/recommend: retrieval, context validation against the active schema, and ranking.
@@ -1429,8 +1429,8 @@
            (num-dense (rs/serveschema-num-dense schema)))
       (cond
         ((null res) (json-close-response 504 (rs/format-error-response "retrieval timed out")))
-        ((eq (car res) 'bad) (http/acr-http-json 400 (rs/format-error-response (str (cdr res)))))
-        ((eq (car res) 'err) (http/acr-http-json 503 (rs/format-error-response "retrieval stage unavailable")))
+        ((eq (car res) 'bad) (http/http1-json 400 (rs/format-error-response (str (cdr res)))))
+        ((eq (car res) 'err) (http/http1-json 503 (rs/format-error-response "retrieval stage unavailable")))
         (t
          (let* ((r (cdr res))
                 (ids (nth 0 r))
@@ -1439,14 +1439,14 @@
                 (dense (if (null fp-dense) (rs/recommendreq-dense rq) fp-dense)))
            (cond
              ((null dense)
-              (http/acr-http-json 400 (rs/format-error-response "'dense' (or a featprep dense spec) is required")))
+              (http/http1-json 400 (rs/format-error-response "'dense' (or a featprep dense spec) is required")))
              ((not (fx= (len dense) num-dense))
-              (http/acr-http-json 400 (rs/format-error-response
-                                        (cat "'dense' must hold " (str num-dense) " values for the active ranking model"))))
+              (http/http1-json 400 (rs/format-error-response
+                                     (cat "'dense' must hold " (str num-dense) " values for the active ranking model"))))
              ((null ids)
-              (http/acr-http-json 200 (rs/format-recommend-response (rs/recommendreq-request-id rq) nil nil nil
-                                                                    (rs/recommendreq-top-n rq) ver
-                                                                    (/ (- t1 t0) 1000) 0)))
+              (http/http1-json 200 (rs/format-recommend-response (rs/recommendreq-request-id rq) nil nil nil
+                                                                 (rs/recommendreq-top-n rq) ver
+                                                                 (/ (- t1 t0) 1000) 0)))
              (t
               (let* ((bags (rs/merge-context-bags (rs/recommendreq-sparse rq) (len (rs/serveschema-table-names schema))
                                                   (rs/recommendcfg-fp-sparse-slots rcfg) (nth 3 r)))
@@ -1462,7 +1462,7 @@
                     ((eq (car ans) 'ok)
                      (let* ((nt (nth 7 ans))
                             (scores (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
-                       (http/acr-http-json 200
+                       (http/http1-json 200
                          (rs/format-recommend-response (rs/recommendreq-request-id rq) ids anns scores
                                                        (rs/recommendreq-top-n rq) (nth 3 ans)
                                                        (/ (- t1 t0) 1000) (/ (- (sys-time-ns) t1) 1000)))))

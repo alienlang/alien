@@ -1,0 +1,33 @@
+;;; lib/game/ptw_ipa_guard.aln -- Pure integer guard kernel for AIR-L 2-param PTW,
+;;; read-only PWF preservation, polymorphic lpres, and Cousot threshold widening (G-P20).
+;;;
+;;; Mechanically extracted to Lean 4 via `alien-lean` (bench/verify/game/GameExtracted.lean).
+;;; Pure (--caps none --strict-types), zero floats, zero I/O, zero lib/os_* imports.
+
+(module game.ptw_ipa_guard
+  (export g20-ro-callee-preserves-pwf? g20-ptw-two-param-ok?
+          g20-ptw-ext-tailcall-retk g20-lpres-len-ok? g20-widen-hi-thresh)
+
+  ;; A strictly read-only leaf callee (0 writes, 0 allocs, 0 calls, 0 handlers) preserves PWF proofs.
+  (def g20-ro-callee-preserves-pwf? ((writes i64) (allocs i64) (calls i64) (handlers i64)) -> i64
+    (if (and (fx= writes 0) (fx= allocs 0) (fx= calls 0) (fx= handlers 0)) 1 0))
+
+  ;; Two-parameter PTW wrapper guard: sandbox != 2 and both p0, p1 have tag=5, matching subtag, and writable=1.
+  (def g20-ptw-two-param-ok? ((sb i64) (t0 i64) (s0 i64) (w0 i64) (t1 i64) (s1 i64) (w1 i64) (sub i64)) -> i64
+    (if (and (not (fx= sb 2))
+             (fx= t0 5) (fx= s0 sub) (not (fx= w0 0))
+             (fx= t1 5) (fx= s1 sub) (not (fx= w1 0)))
+      1 0))
+
+  ;; External tailcall exit from a __pwf twin: returns 0 (unknown return-kind) whenever callee is outside twin set.
+  (def g20-ptw-ext-tailcall-retk ((in-cands i64) (callee-rk i64)) -> i64
+    (if (fx= in-cands 1) callee-rk 0))
+
+  ;; Polymorphic length-preserving summary soundness: when lpres=1 and arg0 has known length k >= 0, ret has length k.
+  (def g20-lpres-len-ok? ((lpres i64) (arg-len i64) (ret-len i64)) -> i64
+    (if (and (fx= lpres 1) (fx>= arg-len 0) (fx= ret-len arg-len)) 1 0))
+
+  ;; Cousot threshold widening upper bound: promotes growing hi <= 1048576 to 1048576 (else -1 = +inf sentinel).
+  (def g20-widen-hi-thresh ((hi i64)) -> i64
+    (if (fx<= hi 1048576) 1048576 -1))
+)

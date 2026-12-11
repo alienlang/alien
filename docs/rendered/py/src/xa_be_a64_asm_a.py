@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3541,6 +3541,23 @@ def xa_be_a64_peep_td_scan_t(xs, br, tgt, seq_s, ljoin, rem, t_acc):
         else:
             return xa_be_a64_peep_td_scan_t(nxt, br, tgt, seq_s, ljoin, al_wrap((rem - 1)), t1)
 
+# True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+# (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+# local
+def xa_be_a64_peep_td_s_no_x1617_ue_p(xs, defd):
+    if (xs is None):
+        return True
+    else:
+        ins = head(xs)
+        op = head(ins)
+        ud = xa_be_a64_peep_live_ud(ins, 477630463, 477626369, None)
+        u = (ud & 536870911)
+        d = (xa_be_a64_peep_gbit(nth(1, ins)) if al_eq(op, sym("movk")) else (ud >> 29))
+        if (al_num_eq(ud, 536870911) or (not al_num_eq(((u & (defd ^ 536870911)) & 196608), 0))):
+            return None
+        else:
+            return xa_be_a64_peep_td_s_no_x1617_ue_p(tail(xs), (defd | d))
+
 # Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 # `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 def xa_be_a64_peep_fold_tail_diamond(br, r1, tgt, ref_m, back_m):
@@ -3552,7 +3569,7 @@ def xa_be_a64_peep_fold_tail_diamond(br, r1, tgt, ref_m, back_m):
         return None
     else:
         sp = xa_be_a64_peep_td_take_s(r1, tgt, 4, None)
-        if (sp is None):
+        if ((sp is None) or (not al_truthy(xa_be_a64_peep_td_s_no_x1617_ue_p(nth(0, sp), 0)))):
             return None
         else:
             return xa_be_a64_peep_td_scan_t(nth(2, sp), br, tgt, nth(0, sp), nth(1, sp), 6, None)

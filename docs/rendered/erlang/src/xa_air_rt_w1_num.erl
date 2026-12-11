@@ -2084,9 +2084,8 @@ xa_air_rt_w1n_flt_part_2() ->
                         ]
                     ],
                     [
-                        'let*',
+                        'let',
                         [
-                            [qvr0, i64, [shr, [umulh, vr, -3689348814741910323], 3]],
                             [qvp2, i64, [shr, [umulh, qvp1, -3689348814741910323], 3]],
                             [qvm2, i64, [shr, [umulh, qvm1, -3689348814741910323], 3]]
                         ],
@@ -2096,8 +2095,8 @@ xa_air_rt_w1n_flt_part_2() ->
                             [
                                 'let*',
                                 [
-                                    [qvr1, i64, [shr, [umulh, qvr0, -3689348814741910323], 3]],
-                                    [ru1, i64, [select, ['u>=', ['-', qvr0, ['*', qvr1, 10]], 5], 1, 0]]
+                                    [qvr1, i64, [shr, [umulh, [shr, vr, 2], 2951479051793528259], 2]],
+                                    [ru1, i64, [select, ['u>=', ['-', vr, ['*', qvr1, 100]], 50], 1, 0]]
                                 ],
                                 [
                                     tailcall,
@@ -2109,15 +2108,7 @@ xa_air_rt_w1n_flt_part_2() ->
                                 ]
                             ]
                         ],
-                        [
-                            tailcall,
-                            "rt_w1n_ryu_shorten_long",
-                            [shr, [umulh, qvr0, -3689348814741910323], 3],
-                            qvp1,
-                            qvm1,
-                            ['+', jf, 131072],
-                            buf
-                        ]
+                        [tailcall, "rt_w1n_ryu_shorten_long", vr, qvp2, qvm2, ['+', ['and', jf, -16], 196608], buf]
                     ]
                 ]
             ]
@@ -2137,26 +2128,17 @@ xa_air_rt_w1n_flt_part_3() ->
             [attrs, noguard],
             [
                 'let',
-                [[vr, i64, vr_in], [vp, i64, vp_in], [vm, i64, vm_in], [jf, i64, jf_in], [round_up, i64, 0]],
+                [[vp, i64, vp_in], [vm, i64, vm_in], [jf, i64, jf_in]],
                 [
-                    while,
-                    ['==', 1, 1],
+                    'let',
                     [
-                        'let',
-                        [
-                            [qvp, i64, [shr, [umulh, vp, -6067343680855748867], 26]],
-                            [qvm, i64, [shr, [umulh, vm, -6067343680855748867], 26]]
-                        ],
-                        ['if', ['u<=', qvp, qvm], [break]],
-                        [
-                            'let',
-                            [[qvr, i64, [shr, [umulh, vr, -6067343680855748867], 26]]],
-                            ['set!', round_up, [select, ['u>=', ['-', vr, ['*', qvr, 100000000]], 50000000], 1, 0]],
-                            ['set!', vr, qvr],
-                            ['set!', vp, qvp],
-                            ['set!', vm, qvm],
-                            ['set!', jf, ['+', jf, 524288]]
-                        ]
+                        [qvp, i64, [shr, [umulh, vp, -6067343680855748867], 26]],
+                        [qvm, i64, [shr, [umulh, vm, -6067343680855748867], 26]]
+                    ],
+                    [
+                        'if',
+                        ['u>', qvp, qvm],
+                        [progn, ['set!', vp, qvp], ['set!', vm, qvm], ['set!', jf, ['+', jf, 524296]]]
                     ]
                 ],
                 [
@@ -2168,15 +2150,7 @@ xa_air_rt_w1n_flt_part_3() ->
                     [
                         'if',
                         ['u>', qvp, qvm],
-                        [
-                            'let',
-                            [[qvr, i64, [shr, [umulh, vr, 3777893186295716171], 11]]],
-                            ['set!', round_up, [select, ['u>=', ['-', vr, ['*', qvr, 10000]], 5000], 1, 0]],
-                            ['set!', vr, qvr],
-                            ['set!', vp, qvp],
-                            ['set!', vm, qvm],
-                            ['set!', jf, ['+', jf, 262144]]
-                        ]
+                        [progn, ['set!', vp, qvp], ['set!', vm, qvm], ['set!', jf, ['+', jf, 262148]]]
                     ]
                 ],
                 [
@@ -2188,15 +2162,7 @@ xa_air_rt_w1n_flt_part_3() ->
                     [
                         'if',
                         ['u>', qvp, qvm],
-                        [
-                            'let',
-                            [[qvr, i64, [shr, [umulh, [shr, vr, 2], 2951479051793528259], 2]]],
-                            ['set!', round_up, [select, ['u>=', ['-', vr, ['*', qvr, 100]], 50], 1, 0]],
-                            ['set!', vr, qvr],
-                            ['set!', vp, qvp],
-                            ['set!', vm, qvm],
-                            ['set!', jf, ['+', jf, 131072]]
-                        ]
+                        [progn, ['set!', vp, qvp], ['set!', vm, qvm], ['set!', jf, ['+', jf, 131074]]]
                     ]
                 ],
                 [
@@ -2208,24 +2174,39 @@ xa_air_rt_w1n_flt_part_3() ->
                     [
                         'if',
                         ['u>', qvp, qvm],
-                        [
-                            'let',
-                            [[qvr, i64, [shr, [umulh, vr, -3689348814741910323], 3]]],
-                            ['set!', round_up, [select, ['u>=', ['-', vr, ['*', qvr, 10]], 5], 1, 0]],
-                            ['set!', vr, qvr],
-                            ['set!', vp, qvp],
-                            ['set!', vm, qvm],
-                            ['set!', jf, ['+', jf, 65536]]
-                        ]
+                        [progn, ['set!', vp, qvp], ['set!', vm, qvm], ['set!', jf, ['+', jf, 65537]]]
                     ]
                 ],
                 [
-                    tailcall,
-                    "rt_ryu_emit_digits",
-                    ['+', vr, [select, ['==', vr, vm], 1, round_up]],
-                    [sar, jf, 16],
-                    ['and', [shr, jf, 8], 1],
-                    buf
+                    'let',
+                    [[vr, i64, [shr, [umulh, [shr, vr_in, 3], 2361183241434822607], 4]], ['rem', i64, ['and', jf, 15]]],
+                    ['if', ['!=', ['and', 'rem', 8], 0], ['set!', vr, [shr, [umulh, vr, -6067343680855748867], 26]]],
+                    ['if', ['!=', ['and', 'rem', 4], 0], ['set!', vr, [shr, [umulh, vr, 3777893186295716171], 11]]],
+                    [
+                        'if',
+                        ['!=', ['and', 'rem', 2], 0],
+                        ['set!', vr, [shr, [umulh, [shr, vr, 2], 2951479051793528259], 2]]
+                    ],
+                    ['if', ['!=', ['and', 'rem', 1], 0], ['set!', vr, [shr, [umulh, vr, -3689348814741910323], 3]]],
+                    [
+                        'let*',
+                        [
+                            [
+                                p10,
+                                i64,
+                                [loadx, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ryu_pow10_u64"]]], ['+', 'rem', 3], 8, 0]
+                            ],
+                            [ru, i64, [select, ['u>=', ['-', vr_in, ['*', vr, p10]], [shr, p10, 1]], 1, 0]]
+                        ],
+                        [
+                            tailcall,
+                            "rt_ryu_emit_digits",
+                            ['+', vr, [select, ['==', vr, vm], 1, ru]],
+                            [sar, jf, 16],
+                            ['and', [shr, jf, 8], 1],
+                            buf
+                        ]
+                    ]
                 ]
             ]
         ],

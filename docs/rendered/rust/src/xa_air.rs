@@ -1474,7 +1474,10 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
             (f == "fix") ||
             (
                 (f == "nonzero") ||
-                ((f == "immutable") || ((f == "unique") || ((f == "young") || (f == "noescape"))))
+                (
+                    (f == "immutable") ||
+                    ((f == "unique") || ((f == "young") || ((f == "noescape") || (f == "nogc-imm"))))
+                )
             )
         )
     } else if (pairp(f) && al_truthy(&(xa_air_proper_list_p(f)))) {

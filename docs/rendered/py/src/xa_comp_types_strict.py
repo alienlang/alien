@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -249,6 +249,64 @@ def xa_gtyp_type_has_fn_p(t0, subst):
         return None
     else:
         return xa_gtyp_type_has_fn_loop([d], subst)
+
+# Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+# generic newtype application).
+def xa_gtyp_type_has_nt_loop(stk, st0, subst):
+    if (stk is None):
+        return None
+    else:
+        d = xa_gtyp_deref(head(stk), subst)
+        rem = tail(stk)
+        if (d is None):
+            return xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        elif stringp(d):
+            if al_truthy(xa_nt_code_p(d)):
+                return True
+            else:
+                return xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        elif (not pairp(d)):
+            return xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        elif (al_equal(head(d), "g") or al_equal(head(d), "m")):
+            if (stringp(nth(1, d)) and (not (xa_nt_rep(nth(1, d), st0) is None))):
+                return True
+            else:
+                s1 = xa_rev_prepend(nth(2, d), rem)
+                lits = xa_nth_safe(3, d)
+                s2 = (xa_rev_prepend(lits, s1) if pairp(lits) else s1)
+                return xa_gtyp_type_has_nt_loop(s2, st0, subst)
+        elif al_equal(head(d), "h"):
+            lits = xa_nth_safe(2, d)
+            return xa_gtyp_type_has_nt_loop((xa_rev_prepend(lits, rem) if pairp(lits) else rem), st0, subst)
+        elif (al_equal(head(d), "?") and pairp(tail(d))):
+            return xa_gtyp_type_has_nt_loop(cons(nth(1, d), rem), st0, subst)
+        elif al_truthy(xa_gtyp_or_p(d)):
+            return xa_gtyp_type_has_nt_loop(xa_rev_prepend(nth(1, d), rem), st0, subst)
+        elif al_truthy(xa_gtyp_vn_p(d)):
+            return xa_gtyp_type_has_nt_loop(cons(nth(2, d), rem), st0, subst)
+        elif (al_equal(head(d), "u") and pairp(tail(tail(d)))):
+            return xa_gtyp_type_has_nt_loop(cons(nth(1, d), cons(nth(2, d), rem)), st0, subst)
+        elif (al_equal(head(d), "fn") and pairp(tail(tail(d)))):
+            return xa_gtyp_type_has_nt_loop(cons(nth(2, d), xa_rev_prepend(nth(1, d), rem)), st0, subst)
+        elif (al_equal(head(d), "values") and pairp(tail(d))):
+            return xa_gtyp_type_has_nt_loop(xa_rev_prepend(nth(1, d), rem), st0, subst)
+        else:
+            return xa_gtyp_type_has_nt_loop(rem, st0, subst)
+
+# True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+def xa_gtyp_type_has_nt_p(t0, st0, subst):
+    if (xa_nte_needed_p(st0) is None):
+        return None
+    else:
+        d = xa_gtyp_deref(t0, subst)
+        if (d is None):
+            return None
+        elif stringp(d):
+            return xa_nt_code_p(d)
+        elif (not pairp(d)):
+            return None
+        else:
+            return xa_gtyp_type_has_nt_loop([d], st0, subst)
 
 # Returns the flow-refined kind string of a refined rigid type parameter `("tp" name kind)`, else `nil`.
 def xa_gtyp_tp_ref_kind(tp):
