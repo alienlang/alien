@@ -2443,7 +2443,10 @@ fn xa_be_wasm_tree_scan_insts(insts: Val, i: Val, n: Val, bi: Val, ep: Val, ust:
         let ds = xa_air_inst_dsts(ins);
         let dst1 = if (pairp(ds) &&
                 tail(ds).is_none() &&
-                al_truthy(&(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(head(ds)))))) {
+                al_truthy(&(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(head(ds))))) &&
+                (!((op == "l.fix.word") &&
+                    (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none()) &&
+                    (!(al_truthy(&(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")))))))) {
             {
                 let nm = xa_air_v_dst_name(head(ds));
                 vec![map_put(nth(0, dst), nm, bi), map_put(nth(1, dst), nm, ep1), map_put(nth(2, dst), nm, ins)]

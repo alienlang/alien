@@ -6799,7 +6799,7 @@ xa_be_wasm_emit_slot_op(Ins, Op, D0, Fx, Mc, Acc) ->
                 R = xa_be_wasm_op(al_car(Args), Vt, true, Fx, Mc, xa_be_wasm_slot_pre(Sk, Fx, Acc)),
                 al_cons(xa_be_wasm_set_pre(D0, Sk, Vt, Fx, al_car(R)), al_cdr(R))
         end),
-        ("l.fix.word")(case (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"))) of
+        ("l.fix.word")(case al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(Ins), "tag0")) of
             true -> xa_be_wasm_move(Ins, Fx, Mc, Acc);
             false ->
                 R_1 = xa_be_wasm_op(al_car(Args), 126, nil, Fx, Mc, xa_be_wasm_slot_pre(Sk, Fx, Acc)),
