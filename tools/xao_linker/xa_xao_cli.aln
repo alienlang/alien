@@ -47,9 +47,9 @@
        (cond
          ((and (fx>= (string-find tcm "+dmap:" 0) 0) (fx< (string-find tcm "+dbg" 0) 0))
           (values nil "CLI error: --debug-prefix-map requires -g"))
-         ((and (fx>= (string-find tcm "+dbg" 0) 0)
+         ((and (not (equal (vec-get-or opts 13 "") ""))
                (not (or (equal tgt "x86_64-linux") (equal tgt "aarch64-linux"))))
-          (values nil (cat "CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " tgt)))
+          (values nil (cat "CLI error: --acr / --acr-coop is not supported on --target " tgt " in alien-link")))
          (t (values opts nil)))))
     (t
      (let ((flag (car args))
@@ -1886,7 +1886,7 @@
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
   (let ((rerr
-          (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests))))
+          (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests) (xal-st-dbg-parity))))
     (progn
       (if (null (xal-rc-corpus-path))
         (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")

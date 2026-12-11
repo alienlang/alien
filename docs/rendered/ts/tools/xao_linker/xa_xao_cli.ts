@@ -120,9 +120,9 @@ export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown
     const tgt = al_at(opts, 8n);
     if (((stringFind(tcm, "+dmap:", 0n) >= 0n) && (stringFind(tcm, "+dbg", 0n) < 0n))) {
       return [null, "CLI error: --debug-prefix-map requires -g"];
-    } else if (((stringFind(tcm, "+dbg", 0n) >= 0n) &&
+    } else if (((!(al_equal(al_vec_get_or(opts, 13n, ""), ""))) &&
       (!(al_equal(tgt, "x86_64-linux") || al_equal(tgt, "aarch64-linux"))))) {
-      return [null, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt)];
+      return [null, ("CLI error: --acr / --acr-coop is not supported on --target " + tgt + " in alien-link")];
     } else {
       return [opts, null];
     }
@@ -3189,7 +3189,10 @@ function xalStVerifyIr(comp: string): string | null {
 export function xalRunSelfTestAll(comp: string): unknown {
   const rerr = al_or(
     xalStReaderParity(),
-    () => al_or(xalStNameEscape(), () => al_or(xalStCacheChecks(), () => xalStA64Tests()))
+    () => al_or(
+      xalStNameEscape(),
+      () => al_or(xalStCacheChecks(), () => al_or(xalStA64Tests(), () => xalStDbgParity()))
+    )
   );
   if ((xalRcCorpusPath() === null)) {
     print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");

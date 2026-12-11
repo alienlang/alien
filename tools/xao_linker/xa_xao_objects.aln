@@ -2421,8 +2421,31 @@
     (reverse acc)
     (xal-macho-idx-field (cdr idxs) fvec slot (cons (at (at fvec (car idxs)) slot) acc))))
 
+;; Push repeated `flag val` pairs onto `acc` in original list order.
+(def- xal-dbg-push-kv-loop ((flag str) (xs xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null xs)
+    (reverse acc)
+    (xal-dbg-push-kv-loop flag (cdr xs) (cons (car xs) (cons flag acc)))))
+
+;; Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order.
+(def- xal-dbg-push-map-loop ((ps (list xal-StrPair)) (acc xal-StrList)) -> xal-StrList
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xal-dbg-push-map-loop (cdr ps) (cons (cat (car p) "=" (cdr p)) (cons "--debug-map" acc))))))
+
+;; Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off.
+(def xal-dbg-obj-cli-flags ((tc-mode str) (cwd str) (dbg-srcs xal-StrList)) -> xal-StrList
+  (if (not (xal-dbg-mode-p tc-mode))
+    nil
+    (let* ((pmaps (xal-dbg-extract-maps tc-mode 0 nil))
+           (s-flags (xal-dbg-push-kv-loop "--debug-src" dbg-srcs nil))
+           (m-flags (xal-dbg-push-map-loop pmaps nil)))
+      (append (list "--debug-comp-dir" cwd) (append s-flags m-flags)))))
+
 ;; Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
-(def- xal-macho-obj-argv ((comp-bin str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)) -> xal-StrList
+(def- xal-macho-obj-argv ((comp-bin str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)
+                          (cwd str) (dbg-srcs xal-StrList)) -> xal-StrList
   (let* ((b0 (list comp-bin "--call" "xa-compile-air-obj-cli" "--"
                    "--target" "aarch64-apple-darwin" "--out-obj" out-obj))
          (b1 (if (xal-o2-mode-p tc-mode) (append b0 (list "-O2")) (append b0 (list "-O1"))))
@@ -2435,8 +2458,10 @@
          (lse (xal-a64-lse-dd-flag tc-mode))
          (dp (xal-a64-dp-dd-flag tc-mode))
          (b5 (if lse (append b4 (list lse)) b4))
-         (b6 (if dp (append b5 (list dp)) b5)))
-    (append b6 (list in-flag in-val))))
+         (b6 (if dp (append b5 (list dp)) b5))
+         (dflags (xal-dbg-obj-cli-flags tc-mode cwd dbg-srcs))
+         (b7 (if dflags (append b6 dflags) b6)))
+    (append b7 (list in-flag in-val))))
 
 ;; Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 (def- xal-macho-man-lines ((ps xal-StrList) (acc xal-StrList)) -> xal-StrList
@@ -2457,7 +2482,7 @@
       (cat out-path ".out"))))
 
 ;; Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
-(def- xal-macho-link-plan-json ((out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool)) -> str
+(def- xal-macho-link-plan-json ((out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool) (dbg-p bool)) -> str
   (let* ((exe-out (xal-macho-exe-out-path out-path))
          (cmd (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" exe-out)))
     (bytes-concat
@@ -2469,7 +2494,8 @@
             "  \"link_cmd\": " (xal-macho-json-arr cmd nil) ",\n"
             "  \"mod_parse_hits\": " (str parse-hits) ",\n"
             "  \"mod_parse_misses\": " (str parse-misses) ",\n"
-            "  \"obj_hit\": " (if obj-hit "true" "false") "\n"
+            "  \"obj_hit\": " (if obj-hit "true" "false") ",\n"
+            "  \"debug\": " (if dbg-p "true" "false") "\n"
             "}\n"))))
 
 ;; True when running natively on macOS (`uname -s` == "Darwin") so `clang -arch arm64 -Wl,-dead_strip` can link directly.
@@ -2508,7 +2534,15 @@
 (def- xal-macho-ensure-obj ((topo-idxs (list i64)) (fvec vec) (ordered-hashes xal-StrList) (src-map any)
                             (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
   (let* ((comp-key (at compiler 1))
-         (okey (xal-hash16-multi (cons "macho-obj-v2" (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode ordered-hashes))))))
+         (dbg-p (xal-dbg-mode-p tc-mode))
+         (cwd (if dbg-p (xal-dbg-cwd) ""))
+         (abs-paths (if dbg-p (xal-dbg-abs-paths cwd (xal-macho-idx-field topo-idxs fvec 1 nil) nil) nil))
+         (dbg-srcs (if dbg-p (reverse abs-paths) nil))
+         (okey (if dbg-p
+                 (xal-hash16-multi
+                   (cons "macho-obj-dbg-v1"
+                     (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode (cons cwd (append abs-paths ordered-hashes)))))))
+                 (xal-hash16-multi (cons "macho-obj-v2" (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode ordered-hashes)))))))
          (obj-path (xal-path-join cache-dir (cat "macho_" okey ".o")))
          (sha-path (xal-path-join cache-dir (cat "macho_" okey ".sha256")))
          (c-obj (xal-read-input obj-path))
@@ -2544,7 +2578,7 @@
                          (argv (xal-macho-obj-argv comp-bin tc-mode
                                  (if tmp-man "--aln-manifest" "--file")
                                  (or tmp-man (car staged-paths))
-                                 tmp-obj))
+                                 tmp-obj cwd dbg-srcs))
                          (ex (sys-exec argv "")))
                     (if tmp-man (sys-unlink tmp-man) nil)
                     (xal-macho-unlink-list staged-paths)
@@ -2638,6 +2672,97 @@
         (if (or have-stage priv) nil (xal-rm-empty-stage staging))
         err))))
 
+;; True when `p` is an absolute path to a regular executable file accessible via `sys-stat`.
+(def- xal-darwin-exec-file-p ((p str)) -> bool (!fs-ro !try)
+  (and (stringp p) (fx> (len p) 0) (fx= (at p 0) 47)
+       (let ((st (xal-stat-quiet p)))
+         (and (pairp st)
+              (fx= (fxand (nth 2 st) 61440) 32768)
+              (not (fx= (fxand (nth 2 st) 73) 0))))))
+
+;; Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent.
+(def- xal-darwin-find-dsymutil () -> str (!fs-ro !exec !try)
+  (let ((ev (xal-getenv "DSYMUTIL")))
+    (cond
+      ((and (stringp ev) (xal-darwin-exec-file-p ev)) ev)
+      ((xal-darwin-exec-file-p "/usr/bin/dsymutil") "/usr/bin/dsymutil")
+      ((xal-darwin-exec-file-p "/opt/llvm/bin/dsymutil") "/opt/llvm/bin/dsymutil")
+      (t
+       (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v dsymutil 2>/dev/null || true") ""))
+              (o0 (if (fx= (car r) 0) (cadr r) ""))
+              (n (len o0))
+              (o (if (and (fx> n 1) (fx= (at o0 (fx- n 1)) 10)) (sub o0 0 (fx- n 1)) o0)))
+         (if (xal-darwin-exec-file-p o) o ""))))))
+
+;; Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely.
+(def- xal-darwin-finish-dsym ((dsymutil str) (staged-exe str) (staged-dsym str) (staged-obj str) (out-dst str)) -> any (!fs !exec !try)
+  (let* ((dsym-dst (cat out-dst ".dSYM"))
+         (dx (sys-exec (list dsymutil "-o" staged-dsym staged-exe) "")))
+    (xa-try (lambda () (sys-unlink staged-obj)))
+    (cond
+      ((not (fx= (car dx) 0))
+       (cat "dsymutil failed: " (nth 2 dx) (cadr dx)))
+      ((null (xal-stat-quiet staged-dsym))
+       (cat "dsymutil did not produce expected bundle: " dsym-dst))
+      ((xal-lstat-symlink-p out-dst)
+       (cat "Refusing symlinked Darwin output: " out-dst))
+      ((let ((ost (xal-lstat-or-err out-dst))) (and (pairp ost) (nth 3 ost)))
+       (cat "Darwin output is a directory: " out-dst))
+      ((xal-lstat-symlink-p dsym-dst)
+       (cat "Refusing symlinked dSYM output: " dsym-dst))
+      (t
+       (if (pairp (xal-lstat-or-err dsym-dst)) (xal-rm-temp-dir dsym-dst) nil)
+       (cond
+         ((not (sys-rename staged-dsym dsym-dst))
+          (cat "Cannot publish dSYM bundle: " dsym-dst))
+         ((not (sys-rename staged-exe out-dst))
+          (xal-rm-temp-dir dsym-dst)
+          (cat "Cannot publish Darwin executable: " out-dst))
+         (t nil))))))
+
+;; Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`.
+(def- xal-darwin-link-dbg ((out-path str) (obj-bytes str) (stage-info any)) -> any (!io !fs !exec !try)
+  (let ((dsym-out (cat out-path ".dSYM"))
+        (base (xal-path-basename out-path))
+        (dsymutil (xal-darwin-find-dsymutil)))
+    (cond
+      ((or (equal base "") (equal base ".") (equal base ".."))
+       (cat "Invalid Darwin output path: " out-path))
+      ((xal-lstat-symlink-p out-path)
+       (cat "Refusing symlinked Darwin output: " out-path))
+      ((xal-lstat-symlink-p dsym-out)
+       (cat "Refusing symlinked dSYM output: " dsym-out))
+      ((equal dsymutil "")
+       "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)")
+      (t
+       (let* ((have-stage (and stage-info (eq (at stage-info 0) 'stage)))
+              (st-res (if have-stage
+                        (cons (at stage-info 1) nil)
+                        (bind (d e) (xal-output-staging out-path) (cons d e))))
+              (staging (car st-res))
+              (serr (cdr st-res)))
+         (if serr
+           serr
+           (let* ((odir (xal-path-dirname staging))
+                  (ts (str (sys-time-ns)))
+                  (staged-obj (xal-path-join staging (cat ".tmp_mobj_" ts ".o")))
+                  (staged-exe (xal-path-join staging base))
+                  (staged-dsym (xal-path-join staging (cat base ".dSYM")))
+                  (out-dst (xal-path-join odir base))
+                  (w-obj (xa-try (lambda () (bytes-write-file obj-bytes staged-obj 384))))
+                  (err
+                    (if (not (and (eq (at w-obj 0) 'ok) (at w-obj 1)))
+                      (cat "Cannot stage Mach-O -g object for Darwin link: " staged-obj)
+                      (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" staged-obj "-o" staged-exe) "")))
+                        (if (not (fx= (car lx) 0))
+                          (cat "clang arm64 link failed: " (nth 2 lx) (cadr lx))
+                          (xal-darwin-finish-dsym dsymutil staged-exe staged-dsym staged-obj out-dst))))))
+             (cond
+               (err (xal-rm-temp-dir staging))
+               (have-stage nil)
+               (t (xal-rm-empty-stage staging)))
+             err)))))))
+
 ;; Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 ;; Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 ;; Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -2651,6 +2776,7 @@
          (stage-info (vec-get-or compiler 8 nil))
          (pre-upaths (vec-get-or compiler 9 nil))
          (tc-mode (vec-get-or compiler 10 ""))
+         (dbg-p (xal-dbg-mode-p tc-mode))
          (acr-m (xal-acr-mode-of tc-mode))
          (t-scan0 (sys-time-ns)))
     (if (not (equal acr-m ""))
@@ -2686,12 +2812,16 @@
                             (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
                                    (t-lnk0 (sys-time-ns))
                                    (link-err
-                                     (if use-darwin-ld
-                                       (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
-                                         (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx))))
-                                       (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
-                                              (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit)))
-                                         (xal-macho-publish-pair out-path ar-bytes plan-p plan-json stage-info)))))
+                                     (cond
+                                       ((and use-darwin-ld dbg-p)
+                                        (xal-darwin-link-dbg out-path obj-bytes stage-info))
+                                       (use-darwin-ld
+                                        (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
+                                          (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx)))))
+                                       (t
+                                        (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
+                                               (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit dbg-p)))
+                                          (xal-macho-publish-pair out-path ar-bytes plan-p plan-json stage-info))))))
                               (if link-err
                                 (xal-fail-staged stage-info link-err)
                                 (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))

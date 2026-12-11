@@ -1983,10 +1983,6 @@
        (xal-fail-staged stage-info "Invalid workers (must be 0..64)"))
       ((or (fx< bss-size 0) (fx> bss-size 268435456))
        (xal-fail-staged stage-info "Invalid bss-size (must be 0..268435456)"))
-      ((and (xal-dbg-mode-p tc-mode)
-            (not (or (equal target "x86_64-linux") (equal target "aarch64-linux"))))
-       (xal-fail-staged stage-info
-         (cat "-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " target)))
       ((equal target "aarch64-apple-darwin")
        (xal-build-macho-manifest manifest-path out-elf compiler cache-dir wb-pair t-tot0))
       ((or (equal target "aarch64-apple-ios")
@@ -2387,15 +2383,6 @@
 ;;; Expanded target parity: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-pc-windows-msvc
 ;;; ---------------------------------------------------------------------------
 
-;; Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
-(def- xal-coff-u16le ((bs str) (off i64)) -> i64
-  (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8)))
-
-;; Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
-(def- xal-coff-u32le ((bs str) (off i64)) -> i64
-  (fxor (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8))
-        (fxor (fxshl (at bs (fx+ off 2)) 16) (fxshl (at bs (fx+ off 3)) 24))))
-
 ;; Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 (def- xal-coff-u32be ((v i64)) -> str
   (xal-bytes-of
@@ -2409,9 +2396,9 @@
   (let ((n (len bs)))
     (if (fx< n 20)
       nil
-      (let* ((mach (xal-coff-u16le bs 0))
-             (sym-off (xal-coff-u32le bs 8))
-             (nsyms (xal-coff-u32le bs 12)))
+      (let* ((mach (xal-elf-u16le bs 0))
+             (sym-off (xal-u32-le bs 8))
+             (nsyms (xal-u32-le bs 12)))
         (and (fx= mach 34404)
              (or (fx= sym-off 0)
                  (and (fx>= sym-off 20)
@@ -2423,8 +2410,8 @@
 
 ;; Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
 (def- xal-coff-sym-name ((bs str) (pos i64) (strtab-off i64) (n i64)) -> str
-  (if (fx= (xal-coff-u32le bs pos) 0)
-    (let* ((soff (fx+ strtab-off (xal-coff-u32le bs (fx+ pos 4)))))
+  (if (fx= (xal-u32-le bs pos) 0)
+    (let* ((soff (fx+ strtab-off (xal-u32-le bs (fx+ pos 4)))))
       (if (or (fx< soff strtab-off) (fx>= soff n))
         ""
         (sub bs soff (xal-coff-nul-end bs soff n))))
@@ -2435,7 +2422,7 @@
   (if (fx>= idx nsyms)
     (reverse acc)
     (let* ((pos (fx+ sym-off (fx* idx 18)))
-           (sec (xal-coff-u16le bs (fx+ pos 12)))
+           (sec (xal-elf-u16le bs (fx+ pos 12)))
            (sclass (at bs (fx+ pos 16)))
            (naux (at bs (fx+ pos 17)))
            (next-idx (fx+ idx (fx+ 1 naux))))
@@ -2476,8 +2463,8 @@
 ;; Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
 (def- xal-coff-lib-pack ((member-name str) (obj-bytes str)) -> str
   (let* ((n (len obj-bytes))
-         (sym-off (xal-coff-u32le obj-bytes 8))
-         (nsyms (xal-coff-u32le obj-bytes 12))
+         (sym-off (xal-u32-le obj-bytes 8))
+         (nsyms (xal-u32-le obj-bytes 12))
          (strtab-off (fx+ sym-off (fx* nsyms 18)))
          (syms (if (and (fx> sym-off 0) (fx> nsyms 0))
                  (xal-coff-ext-syms-loop obj-bytes sym-off nsyms strtab-off n 0 nil)
@@ -2499,7 +2486,8 @@
             obj-pad))))
 
 ;; Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
-(def- xal-ext-obj-argv ((comp-bin str) (target str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)) -> xal-StrList
+(def- xal-ext-obj-argv ((comp-bin str) (target str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)
+                        (cwd str) (dbg-srcs xal-StrList)) -> xal-StrList
   (let* ((is-ios (or (equal target "aarch64-apple-ios") (equal target "aarch64-apple-ios-sim")))
          (b0 (append (list comp-bin "--call" "xa-compile-air-obj-cli" "--" "--target" target)
                      (if is-ios (list "--lib" "--out-obj" out-obj) (list "--out-obj" out-obj))))
@@ -2513,8 +2501,10 @@
          (lse (if is-ios (xal-a64-lse-dd-flag tc-mode) nil))
          (dp (if is-ios (xal-a64-dp-dd-flag tc-mode) nil))
          (b5 (if lse (append b4 (list lse)) b4))
-         (b6 (if dp (append b5 (list dp)) b5)))
-    (append b6 (list in-flag in-val))))
+         (b6 (if dp (append b5 (list dp)) b5))
+         (dflags (xal-dbg-obj-cli-flags tc-mode cwd dbg-srcs))
+         (b7 (if dflags (append b6 dflags) b6)))
+    (append b7 (list in-flag in-val))))
 
 ;; Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
 ;; TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
@@ -2522,7 +2512,15 @@
                           (src-map any) (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
   (let* ((is-win (equal target "x86_64-pc-windows-msvc"))
          (comp-key (at compiler 1))
-         (okey (xal-hash16-multi (cons "ext-obj-v1" (cons comp-key (cons target (cons tc-mode ord-hashes))))))
+         (dbg-p (xal-dbg-mode-p tc-mode))
+         (cwd (if dbg-p (xal-dbg-cwd) ""))
+         (abs-paths (if dbg-p (xal-dbg-abs-paths cwd (xal-macho-idx-field topo-idxs fvec 1 nil) nil) nil))
+         (dbg-srcs (if dbg-p (reverse abs-paths) nil))
+         (okey (if dbg-p
+                 (xal-hash16-multi
+                   (cons "ext-obj-dbg-v1"
+                     (cons comp-key (cons target (cons tc-mode (cons cwd (append abs-paths ord-hashes)))))))
+                 (xal-hash16-multi (cons "ext-obj-v1" (cons comp-key (cons target (cons tc-mode ord-hashes)))))))
          (pfx (if is-win "coff_" "ios_"))
          (ext (if is-win ".obj" ".o"))
          (dom (if is-win "COFF-OBJ-V1\n" "IOS-OBJ-V1\n"))
@@ -2553,7 +2551,8 @@
                          (single-p (and (pairp staged-paths) (null (cdr staged-paths))))
                          (tmp-man (if single-p nil (cat obj-path ".man." tmp-tag)))
                          (_wm (if tmp-man (bytes-write-file (bytes-concat (xal-macho-man-lines staged-paths nil)) tmp-man 384) nil))
-                         (argv (xal-ext-obj-argv comp-bin target tc-mode (if tmp-man "--aln-manifest" "--file") (or tmp-man (car staged-paths)) tmp-obj))
+                         (argv (xal-ext-obj-argv comp-bin target tc-mode (if tmp-man "--aln-manifest" "--file")
+                                 (or tmp-man (car staged-paths)) tmp-obj cwd dbg-srcs))
                          (ex (sys-exec argv "")))
                     (if tmp-man (sys-unlink tmp-man) nil)
                     (xal-macho-unlink-list staged-paths)
@@ -2578,12 +2577,14 @@
                                 (values nil nil nil (cat "Cannot publish cached object: " obj-path))))))))))))))))))
 
 ;; Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
-(def- xal-ext-link-plan-json ((target str) (out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool)) -> str
+(def- xal-ext-link-plan-json ((target str) (out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool) (dbg-p bool)) -> str
   (let* ((cmd (cond
                 ((equal target "aarch64-apple-ios")
                  (list "clang" "-arch" "arm64" "-mios-version-min=17.0" "-Wl,-dead_strip" out-path))
                 ((equal target "aarch64-apple-ios-sim")
                  (list "clang" "-arch" "arm64" "-mios-simulator-version-min=17.0" "-Wl,-dead_strip" out-path))
+                (dbg-p
+                 (list "lld-link" "/nologo" "/debug:dwarf" "/subsystem:console" out-path "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "libcmt.lib"))
                 (t
                  (list "lld-link" "/nologo" "/subsystem:console" out-path "kernel32.lib" "ws2_32.lib" "bcrypt.lib" "libcmt.lib")))))
     (bytes-concat
@@ -2594,7 +2595,8 @@
             "  \"link_cmd\": " (xal-macho-json-arr cmd nil) ",\n"
             "  \"mod_parse_hits\": " (str parse-hits) ",\n"
             "  \"mod_parse_misses\": " (str parse-misses) ",\n"
-            "  \"obj_hit\": " (if obj-hit "true" "false") "\n"
+            "  \"obj_hit\": " (if obj-hit "true" "false") ",\n"
+            "  \"debug\": " (if dbg-p "true" "false") "\n"
             "}\n"))))
 
 ;; Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
@@ -2642,7 +2644,7 @@
                                    (ar-bytes (if is-win
                                                (xal-coff-lib-pack "app.obj" obj-bytes)
                                                (xal-bsd-ar-pack "app.o" obj-bytes)))
-                                   (plan-json (xal-ext-link-plan-json target out-path obj-path parse-hits parse-misses obj-hit))
+                                   (plan-json (xal-ext-link-plan-json target out-path obj-path parse-hits parse-misses obj-hit (xal-dbg-mode-p tc-mode)))
                                    (link-err (xal-macho-publish-pair out-path ar-bytes plan-p plan-json stage-info)))
                               (if link-err
                                 (xal-fail-staged stage-info link-err)
@@ -2804,57 +2806,23 @@
     ((null (xal-read-matching-source (car ps) (car hs))) nil)
     (t (xal-dbg-hashes-match-p (cdr ps) (cdr hs)))))
 
-;; Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
-(def- xal-dbg-rd-u64-le ((bs str) (off i64)) -> i64
-  (fxor (at bs off)
-    (fxor (fxshl (at bs (fx+ off 1)) 8)
-      (fxor (fxshl (at bs (fx+ off 2)) 16)
-        (fxor (fxshl (at bs (fx+ off 3)) 24)
-          (fxor (fxshl (at bs (fx+ off 4)) 32)
-            (fxor (fxshl (at bs (fx+ off 5)) 40)
-              (fxor (fxshl (at bs (fx+ off 6)) 48)
-                (fxshl (at bs (fx+ off 7)) 56)))))))))
-
-;; Encode a 64-bit integer as 8 little-endian bytes.
-(def- xal-dbg-wr-u64-le ((v i64)) -> str
-  (bytes-concat
-    (list (bytes-byte (fxand v 255))
-          (bytes-byte (fxand (fxshr v 8) 255))
-          (bytes-byte (fxand (fxshr v 16) 255))
-          (bytes-byte (fxand (fxshr v 24) 255))
-          (bytes-byte (fxand (fxshr v 32) 255))
-          (bytes-byte (fxand (fxshr v 40) 255))
-          (bytes-byte (fxand (fxshr v 48) 255))
-          (bytes-byte (fxand (fxshr v 56) 255)))))
-
-;; Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+;; Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
 (def- xal-dbg-patch-bss-size ((bs str) (bss-size i64)) -> (? str)
-  (cond
-    ((fx= bss-size 180224) bs)
-    ((or (fx< (len bs) 176)
-         (not (fx= (at bs 120) 1)) (not (fx= (at bs 121) 0))
-         (not (fx= (at bs 122) 0)) (not (fx= (at bs 123) 0))
-         (not (fx= (at bs 124) 6)) (not (fx= (at bs 125) 0))
-         (not (fx= (at bs 126) 0)) (not (fx= (at bs 127) 0)))
-     nil)
-    (t
-     (let* ((old-memsz (xal-dbg-rd-u64-le bs 160))
-            (new-memsz (fx+ old-memsz (fx- bss-size 180224))))
-       (bytes-concat (list (sub bs 0 160) (xal-dbg-wr-u64-le new-memsz) (sub bs 168 (len bs))))))))
+  (xal-dbg-patch-elf-bss-size bs bss-size))
 
 ;; Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
 (def- xal-dbg-ensure-elf ((target str) (abs-paths xal-StrList) (ord-hashes xal-StrList) (compiler vec)
                           (tc-mode str) (bss-size i64) (cache-dir str) (cwd str)) (!io !fs !exec !try)
   (let* ((comp-key (at compiler 1))
          (dkey (xal-hash16-multi
-                 (cons "elf-dbg-v1"
+                 (cons "elf-dbg-v2"
                    (cons comp-key (cons target (cons tc-mode (cons (str bss-size) (cons cwd (append abs-paths ord-hashes)))))))))
          (elf-path (xal-path-join cache-dir (cat "elfdbg_" dkey ".elf")))
          (sha-path (xal-path-join cache-dir (cat "elfdbg_" dkey ".sha256")))
          (c-elf (xal-read-input elf-path))
          (c-sha (xal-read-input sha-path))
          (hit-p (and (xal-dbg-elf-valid-p c-elf) (stringp c-sha)
-                     (equal (xal-sha256-hex (cat "ELF-DBG-V1\n" dkey "\n" c-elf)) c-sha))))
+                     (equal (xal-sha256-hex (cat "ELF-DBG-V2\n" dkey "\n" c-elf)) c-sha))))
     (if hit-p
       (values c-elf t nil)
       (let* ((snap0 (at compiler 0))
@@ -2899,9 +2867,9 @@
                          (if (null bs)
                            (progn
                              (xa-try (lambda () (sys-unlink tmp-elf)))
-                             (values nil nil "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"))
+                             (values nil nil "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64"))
                            (let* ((wrote-p (or (fx= bss-size 180224) (bytes-write-file bs tmp-elf 384)))
-                                  (dig (xal-sha256-hex (cat "ELF-DBG-V1\n" dkey "\n" bs)))
+                                  (dig (xal-sha256-hex (cat "ELF-DBG-V2\n" dkey "\n" bs)))
                                   (ch-ok (and wrote-p (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-elf) "")) 0)))
                                   (pub-ok (and ch-ok
                                                (bytes-write-file dig tmp-sha 384)
