@@ -146,12 +146,11 @@
           (if (and (equal (ir/region-kind r) (ir/KState)) (fx<= (ir/region-count r) 64))
             (fx+ acc (ir/region-count r)) acc)))))
 
-  ;; True when any `SKFrame` step uses SIMD vectors AND has high XMM register demand (`> 6` or `ks >= 16`).
+  ;; True when any step uses SIMD vectors AND has high XMM register demand (`> 6` or `ks >= 16`).
   (def- steps-high-vec-p ((sts (list ir/Step)) (ks i64)) -> bool
     (cond
       ((null sts) nil)
-      ((and (equal (ir/step-kind (car sts)) (ir/SKFrame))
-            (stmts-has-vec-p (ir/step-body (car sts)))
+      ((and (stmts-has-vec-p (ir/step-body (car sts)))
             (or (fx>= ks 16) (fx> (car (ra/stmts-peak-regs (ir/step-body (car sts)))) 6))) t)
       (t (steps-high-vec-p (cdr sts) ks))))
 
@@ -468,8 +467,10 @@
                  (lsk-p (enc/buf-new-lbl b)) (l-sk (car lsk-p)) (b1 (cdr lsk-p))
                  (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RBX) coff) 7 0 (enc/RAX) per) (enc/CC-B) l-sk))
                  (rns (find-blk-rns (sc/program-block-bufs p) si))
-                 (ctx (ex/stepctx-with-pin
-                        (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p))
+                 (ctx (ex/stepctx-with-r15
+                        (ex/stepctx-with-pin
+                          (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p)
+                        t))
                  (rb (ex/emit-step-body b2 ctx lp (map) (ir/step-body st)))
                  (b3 (enc/x-mov-mr (enc/x-alu-rr (car rb) 6 0 (enc/RAX) (enc/RAX)) 0 (enc/RBX) coff (enc/RAX))))
             (emit-phase2-per (enc/buf-def-lbl b3 l-sk) p (cdr sts) (fx+ si 1)
