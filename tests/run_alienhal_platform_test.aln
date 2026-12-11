@@ -2930,7 +2930,13 @@
          (cf-mask (iom/iommu-vtd-consume-fault vu1 r2 512 0 0 0 0 65282 7))
          (fsts-wr (car (iom/iommufaultres-bus-ops cf-mask)))
          ;; Loan with owner == holder rejected by iommu-map!
-         (bad-loan (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 40 40 10 100) 0 63)))
+         (bad-loan (iom/iommu-map vu1 r3 100 1 40 1 1 65536 4096 3 (mk-pf 1048576 4096 2 40 40 10 100) 0 63))
+         ;; Negative/wrapping/unaligned IOVA & unaligned len rejected ERR_ARG; small/large SMMU sidsize safe!
+         (bad-neg-iova (iom/iommu-map vu1 r3 100 1 40 1 1 -1152921504606846976 4096 3 (mk-pf 1048576 4096 0 40 40 10 100) 0 63))
+         (bad-unaligned-iova (iom/iommu-map vu1 r3 100 1 40 1 1 65537 4096 3 (mk-pf 1048576 4096 0 40 40 10 100) 0 63))
+         (bad-unaligned-len (iom/iommu-map vu1 r3 100 1 40 1 1 65536 100 3 (mk-pf 1048576 4096 0 40 40 10 100) 0 63))
+         (smmu-small (iom/iommu-smmu-strtab-bytes 4 t))
+         (smmu-clamp (iom/iommu-smmu-strtab-bytes 64 nil)))
     (chk st (and (res/err-p un2-tk0) (res/err-p ab-tk0)
                  (has-halact-p (hc/halres-acts (cdr to-shared)) (hc/ACT-LOST))
                  (null (iom/iommuunit-pending-invs (car to-shared)))
@@ -2942,8 +2948,12 @@
                            (iom/iommuunit-plan-digest (iom/iommuplan-unit sp-b))))
                  (not (hc/halres-ok (iom/iommufaultres-hal cf-oob)))
                  (match fsts-wr ((ht/MmioWr _ _ _ lo _) (fx= lo 2)) (_ nil))
-                 (res/err-p bad-loan))
-         "r4: ticket-0 guard, shared-ticket timeout, FIFO status, ring occupancy, CR1/2 digest, FRCD/FSTS & loan")))
+                 (res/err-p bad-loan)
+                 (res/err-p bad-neg-iova) (equal (res/err-err bad-neg-iova) "ERR_ARG")
+                 (res/err-p bad-unaligned-iova) (equal (res/err-err bad-unaligned-iova) "ERR_ARG")
+                 (res/err-p bad-unaligned-len) (equal (res/err-err bad-unaligned-len) "ERR_ARG")
+                 (fx= smmu-small 4096) (fx> smmu-clamp 4096))
+         "r4: ticket-0 guard, shared-ticket timeout, FIFO status, ring occupancy, CR1/2 digest, FRCD/FSTS, loan & iova/smmu bounds")))
 
 ;; Round-4 PCI & simulator regressions: ambiguous bridge/root topologies,
 ;; uncovered/unregistered Root 3/4 refusal, and strict Fence-before-doorbell & WaitEvent order.
