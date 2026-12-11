@@ -2636,7 +2636,7 @@ func xaBeX64ShrinkWrapEx(ir any, airLFn any, fr any, fnLbl any, noguardP any, sv
 			spillM := nth(3, sp)
 			forbidWm := (61496 | spillM)
 			candM := xaBeX64SwPrefixCands(rest, map[any]any{}, forbidWm, 0, nil)
-			if (candM == nil) {
+			if ((candM == nil) || ((!(cmod == nil)) && alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))))) {
 				return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
 			} else {
 				allowEt := alAnd(
@@ -4172,6 +4172,7 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 		(xaBeX64FrAllocaBase(fr) < 0) ||
 		pairp(cloSelfVids) ||
 		((!(airLFn == nil)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)) ||
+		((!(cmod == nil)) && alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) ||
 		alTruthy(xaCmodSandboxP(cmod))) {
 		return alCons(ir, cmod)
 	} else {
