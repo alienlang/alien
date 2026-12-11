@@ -565,6 +565,75 @@
         t)
       nil)))
 
+;; Test 11: Closed/dead WS reader/writer must return nil promptly (no infinite recv-timeout -1 deadlock or 30s send stall),
+;; WSS non-blocking poll (timeout-ms = 0) must deliver already-queued pump frames, and IPv6 literal Host must be bracketed.
+(def- test-ws-dead-actor-and-wss-poll0 () -> bool (!io !fs-ro !actors)
+  ;; A. Closed ws:// connection: recv-timeout -1, recv-timeout 5000, and send-text must all return nil in < 500 ms.
+  (let ((srv (ws/acr-ws-serve 0 (lambda ((c ws/WsConn)) -> bool
+                                  (ws/acr-ws-send-text c "hi")
+                                  (ws/acr-ws-close c 1000 "")))))
+    (check "ws-closed server started" (not (null srv)))
+    (if (not (null srv))
+      (let* ((port (ws/acr-ws-port srv))
+             (conn (ws/acr-ws-connect "127.0.0.1" port "/closed")))
+        (check "ws-closed connected" (not (null conn)))
+        (if (not (null conn))
+          (progn
+            (ws/acr-ws-close conn 1000 "")
+            (let* ((t0 (sys-time-ns))
+                   (r-inf (ws/acr-ws-recv-timeout conn -1))
+                   (r-fin (ws/acr-ws-recv-timeout conn 5000))
+                   (s-ok (ws/acr-ws-send-text conn "after-close"))
+                   (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+              (check "ws closed recv(-1) returns nil" (null r-inf))
+              (check "ws closed recv(5000) returns nil" (null r-fin))
+              (check "ws closed send returns nil" (not s-ok))
+              (check (cat "ws closed ops return promptly (< 500ms, got " (str ms) "ms)") (fx< ms 500))))
+          nil)
+        (ws/acr-ws-stop srv))
+      nil))
+
+  ;; B. WSS non-blocking poll (timeout-ms = 0) MUST deliver an already-arrived plaintext frame from the TLS pump.
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert))
+         (srv (ws/acr-wss-serve 0 cert seed
+                (lambda ((c ws/WsConn)) -> bool
+                  (ws/acr-ws-send-text c "wss-poll0-ok")
+                  (sleep-ms 400)
+                  (ws/acr-ws-close c 1000 "")))))
+    (check "wss-poll0 server started" (and (not (null srv)) (not (null pub))))
+    (if (and (not (null srv)) (not (null pub)))
+      (let* ((port (ws/acr-ws-port srv))
+             (conn (ws/acr-wss-connect-pinned "127.0.0.1" port "/poll0" pub (ws/acr-ws-default-opts))))
+        (check "wss-poll0 connected" (not (null conn)))
+        (if (not (null conn))
+          (progn
+            (sleep-ms 150)
+            (let ((m (ws/acr-ws-recv-timeout conn 0)))
+              (check "wss timeout-ms=0 delivers queued pump frame"
+                (and (not (null m))
+                     (eq (ws/wsmessage-kind m) 'text)
+                     (equal (ws/wsmessage-data m) "wss-poll0-ok"))))
+            (ws/acr-ws-close conn 1000 ""))
+          nil)
+        (ws/acr-ws-stop srv))
+      nil))
+
+  ;; C. WS server accepts bracketed IPv6 Host: [::1]:8080 and rejects unbracketed Host: ::1:8080.
+  (let ((srv (ws/acr-ws-serve 0 (lambda ((c ws/WsConn)) -> bool (ws/acr-ws-close c 1000 "")))))
+    (check "ws-v6-host server started" (not (null srv)))
+    (if (not (null srv))
+      (let ((port (ws/acr-ws-port srv)))
+        (check "ws server accepts bracketed IPv6 Host"
+          (fx>= (string-find (ws-raw-upgrade-status port "[::1]:8080") "101" 0) 0))
+        (check "ws server rejects unbracketed IPv6 Host"
+          (fx>= (string-find (ws-raw-upgrade-status port "::1:8080") "400" 0) 0))
+        (ws/acr-ws-stop srv))
+      nil))
+  t)
+
 (test-ws-ping-timeout-deadline)
 (test-ws-slowloris-frame-deadline)
 (test-wss-64bit-len-overflow)
@@ -575,4 +644,5 @@
 (test-ws-poll-zero-ping-flood)
 (test-ws-ping-flood-peer-never-reads)
 (test-ws-handshake-host-and-101-ctl)
+(test-ws-dead-actor-and-wss-poll0)
 (print "PASS t_w8f_ws_hardening")
