@@ -332,7 +332,7 @@
                   (rb (if (null xb) ra
                         (xf/emit-xf-frame-tail (car ra) p xb st ws a-slot
                                                (or (map-get xf-map si) (error (cat "emit_x64: missing xf-slot " (str si))))
-                                               eval-base loc-base out-base out-map dmap (cdr ra) pin-p))))
+                                               eval-base loc-base out-base out-map dmap (cdr ra) stride pin-p))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
                                eval-base loc-base out-base out-map xf-map dmap dregs (cdr rb) vconsts stride direct-io pin-p)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
@@ -831,9 +831,13 @@
            (b10 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rr b9 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) (enc/R14))
                               0 (enc/RSP) (fx+ tmp-off 40) (enc/RAX)))
            (b11 (rt/emit-drain-inline b10 p tmp-off))
-           ;; Pin `safe32` constants ONCE per `process` iff `pin-p` (`nil` unlocks `xmm14/15` -> 12 local XMM regs!)
+           ;; Pin `safe32` constants ONCE per `process` iff `pin-p` (256-bit YMM load when `stride == 32` so lanes 4..7 stay intact!).
            (pin-p (prog-pin-safe32-p p sts))
-           (b11a (if pin-p (enc/x-vmov-rip (enc/x-vmov-rip b11 18 14 "Lx64_abs_f32") 18 15 "Lx64_span_f32") b11))
+           (b11a (if pin-p
+                   (if (fx= stride 32)
+                     (enc/x-vmov256-rip (enc/x-vmov256-rip b11 18 14 "Lx64_abs_f32") 18 15 "Lx64_span_f32")
+                     (enc/x-vmov-rip (enc/x-vmov-rip b11 18 14 "Lx64_abs_f32") 18 15 "Lx64_span_f32"))
+                   b11))
            ;; Init `ev_idx` (@ +36) = 0, `seg_start` (@ +44) = 0
            (b12 (enc/x-mov-mr (enc/x-mov-mr (enc/x-alu-rr b11a 6 0 (enc/RAX) (enc/RAX))
                                            0 (enc/RSP) (fx+ tmp-off 36) (enc/RAX))
