@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3453,10 +3453,12 @@ fn xa_air_lv_fs_match_hdr(blocks: Vec<Val>, hbi: i64, nb: i64, blkidx: Val, vt: 
                     pairp(xa_air_inst_dsts(hi1)) &&
                     pairp(xa_air_inst_args(hi1)) &&
                     al_eq(xa_air_v_op_tag(head(xa_air_inst_args(hi1))), sym("var"))) {
-                    cons(
-                        xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))),
-                        xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(head(xa_air_inst_args(hi1))), 0)
-                    )
+                    let pidx = xa_air_lv_fs_pidx(hps, xa_air_v_op_arg1(head(xa_air_inst_args(hi1))), 0);
+                    if numberp(pidx) {
+                        cons(xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))), pidx)
+                    } else {
+                        cons(xa_air_v_dst_name(head(xa_air_inst_dsts(hi1))), head(xa_air_inst_args(hi1)))
+                    }
                 } else {
                     None
                 }
@@ -3687,6 +3689,20 @@ fn xa_air_lv_fs_clone_ps(hps: Val, pfx: Val, i: i64, pacc: Val, vacc: Val) -> Va
     }
 }
 
+/// Check whether two AIR block-param lists share exact arity and parameter types.
+// local
+fn xa_air_lv_fs_ptys_match_p(ps1: Val, ps2: Val) -> Val {
+    if (ps1.is_none() && ps2.is_none()) {
+        true
+    } else if (ps1.is_none() || ps2.is_none()) {
+        None
+    } else if (xa_air_v_param_type(head(ps1)) == xa_air_v_param_type(head(ps2))) {
+        xa_air_lv_fs_ptys_match_p(tail(ps1), tail(ps2))
+    } else {
+        None
+    }
+}
+
 /// Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`.
 // local
 fn xa_air_lv_fs_apply(fn_: Val, spec: Val) -> Val {
@@ -3715,8 +3731,11 @@ fn xa_air_lv_fs_apply(fn_: Val, spec: Val) -> Val {
             let alt = (if (xa_air_v_op_arg1(ta1) == hnm) { ta2 } else { ta1 });
             let anm = (if al_eq(xa_air_v_op_tag(alt), sym("blk-ref")) { xa_air_v_op_arg1(alt) } else { None });
             let abi = (if anm.is_none() { None } else { xa_air_fn_blkidx(fn_).get(anm) });
-            if ((!abi.is_none()) &&
-                (xa_list_len(xa_air_blk_params(al_vec_ref(blocks, abi))) == xa_list_len(hps))) {
+            let ablk = (if abi.is_none() { None } else { al_vec_ref(blocks, abi) });
+            if ((!ablk.is_none()) &&
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(ablk), "loop-header"))) &&
+                (xa_air_v_op_arg2(ta1) == xa_air_v_op_arg2(ta2)) &&
+                al_truthy(&(xa_air_lv_fs_ptys_match_p(xa_air_blk_params(ablk), hps)))) {
                 anm
             } else {
                 hnm
@@ -3735,21 +3754,17 @@ fn xa_air_lv_fs_apply(fn_: Val, spec: Val) -> Val {
     let vp = xa_air_lv_fs_clone_ps(hps, concat(pfx, "vp"), 0, None, None);
     let lim_b_nm = concat(pfx, "lb");
     let lim2_nm = concat(pfx, "l2");
-    let pre_i0 = if numberp(lim_pidx) {
-        vec![
-            xa_air_mk_inst(
-                vec![vec![lim_b_nm, "i64"]],
-                "l.val.bits",
-                vec![nth(lim_pidx, tail(pp))],
-                None,
-                None,
-                None
-            )
-        ]
-    } else {
-        None
-    };
-    let lim_src = (if numberp(lim_pidx) { vec![sym("var"), lim_b_nm] } else { lim_op });
+    let pre_i0 = (if numberp(lim_pidx) { vec![
+        xa_air_mk_inst(
+            vec![vec![lim_b_nm, "i64"]],
+            "l.val.bits",
+            vec![nth(lim_pidx, tail(pp))],
+            None,
+            None,
+            None
+        )
+    ] } else { (if pairp(lim_pidx) { vec![xa_air_mk_inst(vec![vec![lim_b_nm, "i64"]], "l.val.bits", vec![lim_pidx], None, None, None)] } else { None }) });
+    let lim_src = (if (!lim_pidx.is_none()) { vec![sym("var"), lim_b_nm] } else { lim_op });
     let pre_i1 = cons(
         xa_air_mk_inst(
             vec![vec![lim2_nm, "i64"]],

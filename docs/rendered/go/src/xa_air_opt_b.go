@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4081,7 +4081,12 @@ func xaAirLvFsMatchHdr(blocks []any, hbi int64, nb int64, blkidx any, vt any) an
 					pairp(xaAirInstDsts(hi1)) &&
 					pairp(xaAirInstArgs(hi1)) &&
 					alEq(xaAirVOpTag(alHead(xaAirInstArgs(hi1))), alSym("var"))) {
-					return alCons(xaAirVDstName(alHead(xaAirInstDsts(hi1))), xaAirLvFsPidx(hps, xaAirVOpArg1(alHead(xaAirInstArgs(hi1))), 0))
+					pidx := xaAirLvFsPidx(hps, xaAirVOpArg1(alHead(xaAirInstArgs(hi1))), 0)
+					if numberp(pidx) {
+						return alCons(xaAirVDstName(alHead(xaAirInstDsts(hi1))), pidx)
+					} else {
+						return alCons(xaAirVDstName(alHead(xaAirInstDsts(hi1))), alHead(xaAirInstArgs(hi1)))
+					}
 				} else {
 					return nil
 				}
@@ -4322,6 +4327,20 @@ func xaAirLvFsClonePs(hps any, pfx any, i int64, pacc any, vacc any) any {
 	}
 }
 
+// Check whether two AIR block-param lists share exact arity and parameter types.
+// local
+func xaAirLvFsPtysMatchP(ps1 any, ps2 any) any {
+	if ((ps1 == nil) && (ps2 == nil)) {
+		return true
+	} else if ((ps1 == nil) || (ps2 == nil)) {
+		return nil
+	} else if alEqual(xaAirVParamType(alHead(ps1)), xaAirVParamType(alHead(ps2))) {
+		return xaAirLvFsPtysMatchP(alTail(ps1), alTail(ps2))
+	} else {
+		return nil
+	}
+}
+
 // Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`.
 // local
 func xaAirLvFsApply(fn any, spec any) any {
@@ -4350,7 +4369,11 @@ func xaAirLvFsApply(fn any, spec any) any {
 			alt := func() any { if alEqual(xaAirVOpArg1(ta1), hnm) { return ta2 }; return ta1 }()
 			anm := func() any { if alEq(xaAirVOpTag(alt), alSym("blk-ref")) { return xaAirVOpArg1(alt) }; return nil }()
 			abi := func() any { if (anm == nil) { return nil }; return alGet(xaAirFnBlkidx(fn), anm) }()
-			if ((!(abi == nil)) && (xaListLen(xaAirBlkParams(alVecRef(blocks, abi))) == xaListLen(hps))) {
+			ablk := func() any { if (abi == nil) { return nil }; return alVecRef(blocks, abi) }()
+			if ((!(ablk == nil)) &&
+				alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(ablk), "loop-header")) &&
+				alEqual(xaAirVOpArg2(ta1), xaAirVOpArg2(ta2)) &&
+				alTruthy(xaAirLvFsPtysMatchP(xaAirBlkParams(ablk), hps))) {
 				return anm
 			} else {
 				return hnm
@@ -4381,11 +4404,13 @@ func xaAirLvFsApply(fn any, spec any) any {
 					nil,
 				),
 			}
+		} else if pairp(limPidx) {
+			return []any{xaAirMkInst([]any{[]any{limBNm, "i64"}}, "l.val.bits", []any{limPidx}, nil, nil, nil)}
 		} else {
 			return nil
 		}
 	}()
-	limSrc := func() any { if numberp(limPidx) { return []any{alSym("var"), limBNm} }; return limOp }()
+	limSrc := func() any { if (!(limPidx == nil)) { return []any{alSym("var"), limBNm} }; return limOp }()
 	preI1 := alCons(xaAirMkInst(
 		[]any{[]any{lim2Nm, "i64"}},
 		"l.sub",

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3409,10 +3409,12 @@ function xaAirLvFsMatchHdr(blocks: readonly unknown[], hbi: bigint, nb: bigint, 
             pairp(xaAirInstDsts(hi1)) &&
             pairp(xaAirInstArgs(hi1)) &&
             al_eq(xaAirVOpTag(head(xaAirInstArgs(hi1))), sym("var")))) {
-            return cons(
-              xaAirVDstName(head(xaAirInstDsts(hi1))),
-              xaAirLvFsPidx(hps, xaAirVOpArg1(head(xaAirInstArgs(hi1))), 0n)
-            );
+            const pidx = xaAirLvFsPidx(hps, xaAirVOpArg1(head(xaAirInstArgs(hi1))), 0n);
+            if (numberp(pidx)) {
+              return cons(xaAirVDstName(head(xaAirInstDsts(hi1))), pidx);
+            } else {
+              return cons(xaAirVDstName(head(xaAirInstDsts(hi1))), head(xaAirInstArgs(hi1)));
+            }
           } else {
             return null;
           }
@@ -3634,6 +3636,20 @@ function xaAirLvFsClonePs(hps: unknown, pfx: unknown, i: bigint, pacc: unknown, 
   }
 }
 
+/** Check whether two AIR block-param lists share exact arity and parameter types. */
+// local
+function xaAirLvFsPtysMatchP(ps1: unknown, ps2: unknown): unknown {
+  if (((ps1 === null) && (ps2 === null))) {
+    return true;
+  } else if (((ps1 === null) || (ps2 === null))) {
+    return null;
+  } else if (al_equal(xaAirVParamType(head(ps1)), xaAirVParamType(head(ps2)))) {
+    return xaAirLvFsPtysMatchP(tail(ps1), tail(ps2));
+  } else {
+    return null;
+  }
+}
+
 /** Apply 2-wide `(vec f64 2)` early-exit search vectorization to matched loop `spec` in `fn`. */
 // local
 function xaAirLvFsApply(fn: unknown, spec: unknown): unknown {
@@ -3663,7 +3679,11 @@ function xaAirLvFsApply(fn: unknown, spec: unknown): unknown {
         const alt = (al_equal(xaAirVOpArg1(ta1), hnm) ? ta2 : ta1);
         const anm = (al_eq(xaAirVOpTag(alt), sym("blk-ref")) ? xaAirVOpArg1(alt) : null);
         const abi = ((anm === null) ? null : (xaAirFnBlkidx(fn).get(anm) ?? null));
-        if (((!(abi === null)) && (xaListLen(xaAirBlkParams(al_vec_ref(blocks, abi))) === xaListLen(hps)))) {
+        const ablk = ((abi === null) ? null : al_vec_ref(blocks, abi));
+        if (((!(ablk === null)) &&
+          al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(ablk), "loop-header")) &&
+          al_equal(xaAirVOpArg2(ta1), xaAirVOpArg2(ta2)) &&
+          al_truthy(xaAirLvFsPtysMatchP(xaAirBlkParams(ablk), hps)))) {
           return anm;
         } else {
           return hnm;
@@ -3681,12 +3701,8 @@ function xaAirLvFsApply(fn: unknown, spec: unknown): unknown {
   const vp = xaAirLvFsClonePs(hps, (pfx + "vp"), 0n, null, null);
   const limBNm = (pfx + "lb");
   const lim2Nm = (pfx + "l2");
-  const preI0 = (
-    numberp(limPidx)
-      ? [xaAirMkInst([[limBNm, "i64"]], "l.val.bits", [nth(limPidx, tail(pp))], null, null, null)]
-      : null
-  );
-  const limSrc = (numberp(limPidx) ? [sym("var"), limBNm] : limOp);
+  const preI0 = (numberp(limPidx) ? [xaAirMkInst([[limBNm, "i64"]], "l.val.bits", [nth(limPidx, tail(pp))], null, null, null)] : (pairp(limPidx) ? [xaAirMkInst([[limBNm, "i64"]], "l.val.bits", [limPidx], null, null, null)] : null));
+  const limSrc = ((!(limPidx === null)) ? [sym("var"), limBNm] : limOp);
   const preI1 = cons(xaAirMkInst([[lim2Nm, "i64"]], "l.sub", [limSrc, [sym("imm-i"), 8n]], null, null, null), preI0);
   const bc = xaAirLvFsEmitBcasts(nth(0n, sc), pfx, 0n, preI1, new Map());
   const preBlk = xaAirMkBlk(

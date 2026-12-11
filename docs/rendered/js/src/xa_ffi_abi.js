@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 207 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2762,17 +2762,31 @@ function xaFfiAlignUp(off, align) {
   }
 }
 
-/** Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`. */
-function xaFfiClassifyWin64Loop(ps, idx, acc) {
+/** Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots). */
+function xaFfiClassifyWin64At(ps, idx, pos, acc) {
   if ((ps === null)) {
     return reverse(acc);
   } else {
     const ty = xaFfiParamTyOf(head(ps));
     const sz = xaFfiTypeSize(ty);
-    const cls = ((idx < 4n) ? (al_truthy(xaFfiTypeIsFprP(ty)) ? "fpr" : "gpr") : "stack");
-    const slot = ((idx < 4n) ? idx : al_wrap((32n + al_wrap((al_wrap((idx - 4n)) * 8n)))));
-    return xaFfiClassifyWin64Loop(tail(ps), al_wrap((idx + 1n)), cons([idx, cls, slot, sz], acc));
+    if (al_equal(ty, "c-bytes")) {
+      const pCls = ((pos < 4n) ? "gpr" : "stack");
+      const pSlot = ((pos < 4n) ? pos : al_wrap((32n + al_wrap((al_wrap((pos - 4n)) * 8n)))));
+      const p1 = al_wrap((pos + 1n));
+      const lCls = ((p1 < 4n) ? "gpr" : "stack");
+      const lSlot = ((p1 < 4n) ? p1 : al_wrap((32n + al_wrap((al_wrap((p1 - 4n)) * 8n)))));
+      return xaFfiClassifyWin64At(tail(ps), al_wrap((idx + 1n)), al_wrap((pos + 2n)), cons([idx, "cbytes", cons(pCls, pSlot), cons(lCls, lSlot)], acc));
+    } else {
+      const cls = ((pos < 4n) ? (al_truthy(xaFfiTypeIsFprP(ty)) ? "fpr" : "gpr") : "stack");
+      const slot = ((pos < 4n) ? pos : al_wrap((32n + al_wrap((al_wrap((pos - 4n)) * 8n)))));
+      return xaFfiClassifyWin64At(tail(ps), al_wrap((idx + 1n)), al_wrap((pos + 1n)), cons([idx, cls, slot, sz], acc));
+    }
   }
+}
+
+/** Wrapper for Win64 argument classification starting at positional slot `idx`. */
+function xaFfiClassifyWin64Loop(ps, idx, acc) {
+  return xaFfiClassifyWin64At(ps, idx, idx, acc);
 }
 
 /** Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8). */

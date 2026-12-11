@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1257,42 +1257,77 @@ func xaBeX64TrampMarshalArgsSysv(params any, idx any, gi any, fi any, so any, ou
 	}
 }
 
-// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
-func xaBeX64TrampMarshalArgsWin64(params any, idx any, outerOff any, acc any) any {
+// Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
+// local
+func xaBeX64Win64SlotOff(slot any, isFp any) any {
+	if (slot < 4) {
+		return alWrap((func() any { if alTruthy(isFp) { return 224 }; return 192 }() + alWrap((slot * 8))))
+	} else {
+		return alWrap((368 + alWrap((alWrap((slot - 4)) * 8))))
+	}
+}
+
+// Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots).
+// local
+func xaBeX64TrampMarshalArgsWin64At(params any, idx any, slot any, outerOff any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
 		gcOff := alWrap((-16 - alWrap((idx * 8))))
 		isFp := (alEqual(fty, "f64") || alEqual(fty, "f32"))
-		srcOff := func() any { if (idx < 4) { return alWrap((func() any { if alTruthy(isFp) { return 224 }; return 192 }() + alWrap((idx * 8)))) }; return alWrap((368 + alWrap((alWrap((idx - 4)) * 8)))) }()
+		srcOff := xaBeX64Win64SlotOff(slot, isFp)
 		a0 := alCons([]any{2, 10, 5, outerOff}, acc)
 		if (alEqual(fty, "i64") || alEqual(fty, "int")) {
 			__th_1 := a0
 			__th_2 := alCons([]any{2, 7, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{9, "rt_ffi_i64_to_val"}, __th_2)
 			__th_4 := alCons([]any{3, 5, gcOff, 0}, __th_3)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_4)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_4,
+			)
 		} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
 			__th_1 := a0
 			__th_2 := alCons([]any{2, 7, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{9, "rt_ffi_u64_to_val"}, __th_2)
 			__th_4 := alCons([]any{3, 5, gcOff, 0}, __th_3)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_4)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_4,
+			)
 		} else if alEqual(fty, "i32") {
 			__th_1 := a0
 			__th_2 := alCons([]any{2, 0, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{145, 32, 0, 0}, __th_2)
 			__th_4 := alCons([]any{34, 0, 3}, __th_3)
 			__th_5 := alCons([]any{3, 5, gcOff, 0}, __th_4)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_5)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_5,
+			)
 		} else if alEqual(fty, "u32") {
 			__th_1 := a0
 			__th_2 := alCons([]any{2, 0, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{56, 0, 0}, __th_2)
 			__th_4 := alCons([]any{34, 0, 3}, __th_3)
 			__th_5 := alCons([]any{3, 5, gcOff, 0}, __th_4)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_5)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_5,
+			)
 		} else if alEqual(fty, "bool") {
 			__th_1 := a0
 			__th_2 := alCons([]any{38, 0, 10, srcOff}, __th_1)
@@ -1302,30 +1337,73 @@ func xaBeX64TrampMarshalArgsWin64(params any, idx any, outerOff any, acc any) an
 			__th_6 := alCons([]any{16, 10, "rt_val_t"}, __th_5)
 			__th_7 := alCons([]any{76, "ne", 11, 10}, __th_6)
 			__th_8 := alCons([]any{3, 5, gcOff, 11}, __th_7)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_8)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_8,
+			)
 		} else if alEqual(fty, "f64") {
 			__th_1 := a0
 			__th_2 := alCons([]any{95, 0, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{9, "rt_ffi_box_f64"}, __th_2)
 			__th_4 := alCons([]any{3, 5, gcOff, 0}, __th_3)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_4)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_4,
+			)
 		} else if alEqual(fty, "f32") {
 			__th_1 := a0
 			__th_2 := alCons([]any{114, 0, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{116, 0, 0}, __th_2)
 			__th_4 := alCons([]any{9, "rt_ffi_box_f64"}, __th_3)
 			__th_5 := alCons([]any{3, 5, gcOff, 0}, __th_4)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_5)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_5,
+			)
 		} else if alEqual(fty, "c-str") {
 			__th_1 := a0
 			__th_2 := alCons([]any{2, 7, 10, srcOff}, __th_1)
 			__th_3 := alCons([]any{9, "rt_ffi_cstr_to_val"}, __th_2)
 			__th_4 := alCons([]any{3, 5, gcOff, 0}, __th_3)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_4)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 1)),
+				outerOff,
+				__th_4,
+			)
+		} else if alEqual(fty, "c-bytes") {
+			lenOff := xaBeX64Win64SlotOff(alWrap((slot + 1)), nil)
+			__th_1 := a0
+			__th_2 := alCons([]any{2, 7, 10, srcOff}, __th_1)
+			__th_3 := alCons([]any{2, 6, 10, lenOff}, __th_2)
+			__th_4 := alCons([]any{9, "rt_ffi_cbytes_to_val"}, __th_3)
+			__th_5 := alCons([]any{3, 5, gcOff, 0}, __th_4)
+			return xaBeX64TrampMarshalArgsWin64At(
+				alTail(params),
+				alWrap((idx + 1)),
+				alWrap((slot + 2)),
+				outerOff,
+				__th_5,
+			)
 		} else {
 			panic(alCat("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: ", fty))
 		}
 	}
+}
+
+// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+func xaBeX64TrampMarshalArgsWin64(params any, idx any, outerOff any, acc any) any {
+	return xaBeX64TrampMarshalArgsWin64At(params, idx, idx, outerOff, acc)
 }
 
 // Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].

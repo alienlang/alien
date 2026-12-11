@@ -1831,7 +1831,7 @@ private func xaFfiCstrDefsRegP(_ ins: Any?, _ r: Any?) -> Any? {
             !(r == 1) &&
             !(r == 8) &&
             !(r == 9))
-    } else if op == 15 {
+    } else if (op == 15 || op == 70) {
         return nth(1, ins) == r
     } else if (op == 2 || op == 38) {
         return (nth(1, ins) == r && !(nth(2, ins) == r))
@@ -1842,17 +1842,17 @@ private func xaFfiCstrDefsRegP(_ ins: Any?, _ r: Any?) -> Any? {
     }
 }
 
-/// Worklist check proving GPR `r` is dead on every path in `wl`.
+/// Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 private func xaFfiCstrRegDeadWl(_ wl: Any?, _ r: Any?, _ tails: Any?, _ seen: Any?) -> Any? {
     if wl == nil {
         return true
     } else {
         let xs = wl.0
         let rest = wl.1
-        if xs == nil {
-            return xaFfiCstrRegDeadWl(rest, r, tails, seen)
-        } else if !pairp(xs.0) {
+        if (xs == nil || !pairp(xs.0)) {
             return nil
+        } else if ((r == 0 || r == 10 || r == 11) && xaFfiCstrMirBailBlkP(xs) != nil) {
+            return xaFfiCstrRegDeadWl(rest, r, tails, seen)
         } else if xs.0.0 == 21 {
             if r == 0 {
                 return nil
@@ -2245,8 +2245,8 @@ private func xaFfiCstrEmitByteLd(_ dst: Any?, _ base: Any?, _ idx: Any?, _ disp:
 }
 
 /// Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
-private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?, _ dead: Any?, _ acc: Any?) -> Any? {
+/// `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
+private func xaFfiCstrEmitInsts(_ xs: Any?, _ fall: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?, _ dead: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return [acc, cnt, ub]
     } else {
@@ -2264,7 +2264,15 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
         let rest = xs.1
         let op = (pairp(ins) ? ins.0 : nil)
         if dead != nil {
-            return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ((ins == [51] || ins == [191]) ? (ins, acc) : acc))
+            return xaFfiCstrEmitInsts(
+                rest,
+                fall,
+                cfg,
+                cnt,
+                ub,
+                true,
+                ((ins == [51] || ins == [191]) ? (ins, acc) : acc)
+            )
         } else if xaFfiCstrMirBailBlkP(xs) != nil {
             return [([7, lBail], acc), cnt, true]
         } else if (dropFr != nil &&
@@ -2279,47 +2287,55 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
             if mp == nil {
                 return "fail"
             } else {
-                return xaFfiCstrEmitInsts(cddr(rest).1, cfg, cnt, ub, true, ([7, mp], acc))
+                return xaFfiCstrEmitInsts(cddr(rest).1, fall, cfg, cnt, ub, true, ([7, mp], acc))
             }
         } else if (framedP != nil && ins == [1, 4, 5] && pairp(rest) && rest.0 == [19, 5] && pairp(rest.1)) {
             let ex = nth(1, rest)
             let eop = (pairp(ex) ? ex.0 : nil)
             let acc1 = (dropFr != nil ? acc : ([19, 5], ([1, 4, 5], acc)))
             if eop == 21 {
-                return xaFfiCstrEmitInsts(rest.1.1, cfg, cnt, ub, true, (ex, acc1))
+                return xaFfiCstrEmitInsts(rest.1.1, fall, cfg, cnt, ub, true, (ex, acc1))
             } else if eop == 7 {
                 let mp = xaFfiCstrMapCallee(nth(1, ex), clMap)
                 if mp == nil {
                     return "fail"
                 } else {
-                    return xaFfiCstrEmitInsts(rest.1.1, cfg, cnt, ub, true, ([7, mp], acc1))
+                    return xaFfiCstrEmitInsts(rest.1.1, fall, cfg, cnt, ub, true, ([7, mp], acc1))
                 }
             } else {
                 return "fail"
             }
         } else if (!(framedP != nil) && op == 21) {
-            return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, (ins, acc))
+            return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, (ins, acc))
         } else if (op == 7 || op == 8) {
             let tg = nth(1, ins)
             if (lm.index(forKey: tg) != nil) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ([7, lm[tg]], acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, ([7, lm[tg]], acc))
             } else if (!(framedP != nil) && (xaFfiCstrMapCallee(tg, clMap)) != nil) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ([7, xaFfiCstrMapCallee(tg, clMap)], acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, ([7, xaFfiCstrMapCallee(tg, clMap)], acc))
             } else {
                 return "fail"
             }
         } else if (op == 5 || op == 6) {
             if (stringp(nth(1, ins)) && (lm.index(forKey: nth(2, ins)) != nil)) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, ([5, nth(1, ins), lm[nth(2, ins)]], acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, ([5, nth(1, ins), lm[nth(2, ins)]], acc))
             } else {
                 return "fail"
             }
-        } else if op == 9 {
+        } else if (framedP != nil && !(dropFr != nil) && op == 9) {
             let mp = xaFfiCstrMapCallee(nth(1, ins), clMap)
             if mp == nil {
                 return "fail"
             } else {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, true, nil, ([5, "e", lBail], ([10, 0, 15], ([9, mp], acc))))
+                return xaFfiCstrEmitInsts(
+                    rest,
+                    fall,
+                    cfg,
+                    cnt,
+                    true,
+                    nil,
+                    ([5, "e", lBail], ([10, 0, 15], ([9, mp], acc)))
+                )
             }
         } else if op == 2 {
             let d = nth(1, ins)
@@ -2329,7 +2345,7 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
                 numberp(disp) &&
                 ((framedP != nil && !(dropFr != nil) && b == 5 && disp < 0) ||
                     (xaFfiCstrRegOkP(b, allowed) != nil && (disp == 6 || (d == b && b == hreg && disp == 14))))) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, (ins, acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, (ins, acc))
             } else {
                 return "fail"
             }
@@ -2340,7 +2356,7 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
                 numberp(nth(2, ins)) &&
                 nth(2, ins) < 0 &&
                 xaFfiCstrRegOkP(nth(3, ins), allowed) != nil) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, (ins, acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, (ins, acc))
             } else {
                 return "fail"
             }
@@ -2351,7 +2367,7 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
                 numberp(nth(2, ins)) &&
                 nth(2, ins) < 0 &&
                 numberp(nth(3, ins))) {
-                return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, (ins, acc))
+                return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, (ins, acc))
             } else {
                 return "fail"
             }
@@ -2364,11 +2380,23 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
                 !(b == 11) &&
                 numberp(disp) &&
                 disp >= 14) {
-                let br = xaFfiCstrEmitByteLd(d, b, nil, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+                let br = xaFfiCstrEmitByteLd(
+                    d,
+                    b,
+                    nil,
+                    disp,
+                    onlyBor,
+                    hreg,
+                    pfx,
+                    cnt,
+                    xaAppendFast(rest, fall),
+                    tails,
+                    acc
+                )
                 if br == "fail" {
                     return "fail"
                 } else {
-                    return xaFfiCstrEmitInsts(rest, cfg, br.0, ub, nil, br.1)
+                    return xaFfiCstrEmitInsts(rest, fall, cfg, br.0, ub, nil, br.1)
                 }
             } else {
                 return "fail"
@@ -2385,17 +2413,29 @@ private func xaFfiCstrEmitInsts(_ xs: Any?, _ cfg: Any?, _ cnt: Any?, _ ub: Any?
                 !(ix == 11) &&
                 numberp(disp) &&
                 disp >= 14) {
-                let br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc)
+                let br = xaFfiCstrEmitByteLd(
+                    d,
+                    b,
+                    ix,
+                    disp,
+                    onlyBor,
+                    hreg,
+                    pfx,
+                    cnt,
+                    xaAppendFast(rest, fall),
+                    tails,
+                    acc
+                )
                 if br == "fail" {
                     return "fail"
                 } else {
-                    return xaFfiCstrEmitInsts(rest, cfg, br.0, ub, nil, br.1)
+                    return xaFfiCstrEmitInsts(rest, fall, cfg, br.0, ub, nil, br.1)
                 }
             } else {
                 return "fail"
             }
         } else if xaFfiCstrAluOkP(ins, allowed) != nil {
-            return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, nil, (ins, acc))
+            return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, nil, (ins, acc))
         } else {
             return "fail"
         }
@@ -2413,12 +2453,15 @@ private func xaFfiCstrEmitBlks(_ blks: Any?, _ seen: Any?, _ bailBm: Any?, _ cfg
         let lbl = b.0
         let lm = nth(0, cfg)
         let lBail = nth(7, cfg)
+        let tails = nth(9, cfg)
+        let nxt = nth(10, cfg)
+        let fall = ((nxt.index(forKey: lbl) != nil) ? ([0, nxt[lbl]], tails[nxt[lbl]]) : nil)
         let acc0 = ([0, lm[lbl]], acc)
         let acc1 = (lbl == entry ? xaRevPrepend(proIr, acc0) : acc0)
         if bailBm[lbl] != nil {
             return xaFfiCstrEmitBlks(blks.1, seen, bailBm, cfg, proIr, entry, cnt, true, ([7, lBail], acc1))
         } else {
-            let r = xaFfiCstrEmitInsts(b.1, cfg, cnt, ub, nil, acc1)
+            let r = xaFfiCstrEmitInsts(b.1, fall, cfg, cnt, ub, nil, acc1)
             if r == "fail" {
                 return "fail"
             } else {
@@ -2492,7 +2535,8 @@ func xaFfiCstrCloneOne(_ hlbl: Any?, _ uIr: Any?, _ clMap: Any?, _ onlyBor: Any?
             hreg,
             lBail,
             pfx,
-            tails
+            tails,
+            nxt0
         ]
         let er = (seen == "fail" ? "fail" : xaFfiCstrEmitBlks(blks, seen, bailBm, cfg, proIr, hlbl, 0, nil, nil))
         if er == "fail" {
