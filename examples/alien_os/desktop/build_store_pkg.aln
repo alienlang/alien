@@ -1,0 +1,369 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/desktop/build_store_pkg.aln -- Deterministic TC1 AlienCalc Store package builder.
+;;;
+;;; Compiles examples/alien_os/desktop/apps/alien_calc_app.aln into a TC1 --wasm-import-memory
+;;; Wasm32 module (<= 35 KiB gz, <= 64 pages, exporting alien_lib_init () -> i32 and
+;;; worker_step (i64, i64) -> i64), deterministically derives the pinned demo fixture Store
+;;; hybrid Ed25519 + ML-DSA-65 keypair, builds AOSA1 + AOSSIG1 + AOSPKG2 via bpk-aospkg2-encode,
+;;; and writes alien_calc.wasm, alien_calc.aospkg2, store_anchor.json, and store_cids.json.
+;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Sections 2.2.3 and 5 (Wave V2-1).
+
+(import sh :as sh)
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os_boot_codec :as bc)
+(import os_boot_sig :as sg)
+(import os_boot_blob :as bb)
+(import os_ui_profiles :as prof)
+
+;; Abort build when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_store_pkg: " msg))))
+
+;; Minimal JSON string literal quoting for output metadata files.
+(def- qstr-loop ((s0 str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
+    (let ((ch (byte s0 i)))
+      (cond ((fx= ch 34) (qstr-loop s0 (fx+ i 1) n (cons "\\\"" acc)))
+            ((fx= ch 92) (qstr-loop s0 (fx+ i 1) n (cons "\\\\" acc)))
+            ((fx< ch 32) (qstr-loop s0 (fx+ i 1) n (cons " " acc)))
+            (t (qstr-loop s0 (fx+ i 1) n (cons (bytes-byte ch) acc)))))))
+
+;; Quote string s0 as a JSON string literal.
+(def- qstr ((s0 str)) -> str
+  (qstr-loop s0 0 (len s0) (list "\"")))
+
+;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
+    (let ((x (byte b i)))
+      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0))) (vec -1 i)
+        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
+          (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
+
+;; Accumulated pre-sign TC1 Wasm inspection state.
+(struct Tc1Check
+  (last-sec i64)
+  (type-tags (vec i64))
+  (fn-tidxs (vec i64))
+  (nimp i64)
+  (ndef i64)
+  (code-cnt i64)
+  (fn-mask i64)
+  (pe-ti i64)
+  (pr-ti i64)
+  (pw-ti i64)
+  (mem-cnt i64)
+  (mem-min i64)
+  (mem-max i64)
+  (init-idx i64)
+  (step-idx i64))
+
+;; Classify Wasm functype: 1=()->i32, 2=(i64,i64)->i64, 3=(i64)->i64, 0=other.
+(def- tc1-ftag ((b str) (p0 i64) (pc i64) (p2 i64) (rc i64)) -> i64
+  (cond
+    ((and (fx= pc 0) (fx= rc 1) (fx= (byte b p2) 127)) 1)
+    ((and (fx= pc 2) (fx= (byte b p0) 126) (fx= (byte b (fx+ p0 1)) 126) (fx= rc 1) (fx= (byte b p2) 126)) 2)
+    ((and (fx= pc 1) (fx= (byte b p0) 126) (fx= rc 1) (fx= (byte b p2) 126)) 3)
+    (t 0)))
+
+;; Parse Section 1 (Type) entries for pre-sign TC1 check.
+(def- tc1-parse-types ((b str) (p i64) (end i64) (rem i64) (tags (vec i64))) -> (vec i64)
+  (if (fx= rem 0) (progn (need (fx= p end) "type section trailing bytes") tags)
+    (progn
+      (need (and (fx< p end) (fx= (byte b p) 96)) "bad functype tag")
+      (let* ((np (leb-u32 b (fx+ p 1) end 0 0)) (pc (at np 0)) (p0 (at np 1))
+             (_ok1 (need (and (fx>= pc 0) (fx<= (fx+ p0 pc) end)) "truncated type params"))
+             (nr (leb-u32 b (fx+ p0 pc) end 0 0)) (rc (at nr 0)) (p2 (at nr 1))
+             (_ok2 (need (and (fx>= rc 0) (fx<= (fx+ p2 rc) end)) "truncated type results")))
+        (tc1-parse-types b (fx+ p2 rc) end (fx- rem 1) (vec-push tags (tc1-ftag b p0 pc p2 rc)))))))
+
+;; Parse Section 2 (Import) entries enforcing env.{port_exec,port_read,port_wait,memory} for TC1.
+(def- tc1-parse-imps ((b str) (p i64) (end i64) (rem i64) (st Tc1Check)) -> Tc1Check
+  (if (fx= rem 0) (progn (need (fx= p end) "import section trailing bytes") st)
+    (let* ((ml (leb-u32 b p end 0 0)) (mn (at ml 0)) (mp (at ml 1))
+           (_m1 (need (and (fx>= mn 0) (fx<= (fx+ mp mn) end)) "truncated import mod"))
+           (mnm (sub b mp (fx+ mp mn)))
+           (fl (leb-u32 b (fx+ mp mn) end 0 0)) (fnl (at fl 0)) (fp (at fl 1))
+           (_f1 (need (and (fx>= fnl 0) (fx< (fx+ fp fnl) end)) "truncated import field"))
+           (fnm (sub b fp (fx+ fp fnl)))
+           (kp (fx+ fp fnl)) (kind (byte b kp)) (q (fx+ kp 1)))
+      (need (equal mnm "env") (cat "forbidden import module: " mnm))
+      (cond
+        ((fx= kind 0)
+         (let* ((bit (cond ((equal fnm "port_exec") 1) ((equal fnm "port_read") 2) ((equal fnm "port_wait") 4) (t 0)))
+                (ti (leb-u32 b q end 0 0)))
+           (need (and (fx> bit 0) (fx= (fxand (tc1check-fn-mask st) bit) 0) (fx>= (at ti 0) 0))
+                 (cat "invalid TC1 function import env." fnm))
+           (tc1-parse-imps b (at ti 1) end (fx- rem 1)
+             (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st)
+                            (vec-push (tc1check-fn-tidxs st) (at ti 0))
+                            (fx+ (tc1check-nimp st) 1) (tc1check-ndef st) (tc1check-code-cnt st)
+                            (fxor (tc1check-fn-mask st) bit)
+                            (if (fx= bit 1) (at ti 0) (tc1check-pe-ti st))
+                            (if (fx= bit 2) (at ti 0) (tc1check-pr-ti st))
+                            (if (fx= bit 4) (at ti 0) (tc1check-pw-ti st))
+                            (tc1check-mem-cnt st) (tc1check-mem-min st) (tc1check-mem-max st)
+                            (tc1check-init-idx st) (tc1check-step-idx st)))))
+        ((fx= kind 2)
+         (need (and (equal fnm "memory") (fx< q end) (fx= (byte b q) 1)) "env.memory import requires flags==1")
+         (let* ((mnr (leb-u32 b (fx+ q 1) end 0 0)) (mmin (at mnr 0))
+                (mxr (leb-u32 b (at mnr 1) end 0 0)) (mmax (at mxr 0)))
+           (need (and (fx>= mmin 1) (fx>= mmax mmin) (fx<= mmax 64)) "env.memory limits must be 1..64 pages")
+           (tc1-parse-imps b (at mxr 1) end (fx- rem 1)
+             (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st) (tc1check-fn-tidxs st)
+                            (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
+                            (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
+                            (fx+ (tc1check-mem-cnt st) 1) mmin mmax
+                            (tc1check-init-idx st) (tc1check-step-idx st)))))
+        (t (need nil "forbidden wasm import kind") st)))))
+
+;; Parse Section 3 (Function) type indices.
+(def- tc1-parse-fns ((b str) (p i64) (end i64) (rem i64) (fns (vec i64))) -> (vec i64)
+  (if (fx= rem 0) (progn (need (fx= p end) "function section trailing bytes") fns)
+    (let ((ti (leb-u32 b p end 0 0)))
+      (need (fx>= (at ti 0) 0) "bad function typeidx")
+      (tc1-parse-fns b (at ti 1) end (fx- rem 1) (vec-push fns (at ti 0))))))
+
+;; Parse Section 7 (Export) entries capturing alien_lib_init and worker_step FUNC indices.
+(def- tc1-parse-exps ((b str) (p i64) (end i64) (rem i64) (st Tc1Check)) -> Tc1Check
+  (if (fx= rem 0) (progn (need (fx= p end) "export section trailing bytes") st)
+    (let* ((nl (leb-u32 b p end 0 0)) (nlen (at nl 0)) (np (at nl 1))
+           (_n1 (need (and (fx>= nlen 0) (fx< (fx+ np nlen) end)) "truncated export name"))
+           (nm (sub b np (fx+ np nlen))) (kp (fx+ np nlen)) (kind (byte b kp))
+           (ir (leb-u32 b (fx+ kp 1) end 0 0)) (idx (at ir 0)) (nxt (at ir 1)))
+      (need (fx>= idx 0) "bad export index")
+      (cond
+        ((equal nm "alien_lib_init")
+         (need (fx= kind 0) "alien_lib_init export must be FUNC")
+         (tc1-parse-exps b nxt end (fx- rem 1)
+           (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st) (tc1check-fn-tidxs st)
+                          (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
+                          (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
+                          (tc1check-mem-cnt st) (tc1check-mem-min st) (tc1check-mem-max st)
+                          idx (tc1check-step-idx st))))
+        ((equal nm "worker_step")
+         (need (fx= kind 0) "worker_step export must be FUNC")
+         (tc1-parse-exps b nxt end (fx- rem 1)
+           (make-tc1check (tc1check-last-sec st) (tc1check-type-tags st) (tc1check-fn-tidxs st)
+                          (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
+                          (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
+                          (tc1check-mem-cnt st) (tc1check-mem-min st) (tc1check-mem-max st)
+                          (tc1check-init-idx st) idx)))
+        (t (tc1-parse-exps b nxt end (fx- rem 1) st))))))
+
+;; Scan all Wasm 1.0 sections in strict ascending order 1..11 for pre-sign TC1 verification.
+(def- tc1-scan-secs ((b str) (pos i64) (n i64) (st Tc1Check)) -> Tc1Check
+  (if (fx>= pos n) st
+    (let* ((id (byte b pos))
+           (_idok (need (fx<= id 11) "invalid wasm section id"))
+           (_ord (need (or (fx= id 0) (fx> id (tc1check-last-sec st))) "out-of-order or duplicate wasm section"))
+           (_no58 (need (and (not (fx= id 5)) (not (fx= id 8))) "Section 5/8 forbidden in TC1"))
+           (szr (leb-u32 b (fx+ pos 1) n 0 0)) (sz (at szr 0)) (bs (at szr 1))
+           (_szok (need (and (fx>= sz 0) (fx<= sz (fx- n bs))) "truncated wasm section"))
+           (be (fx+ bs sz))
+           (lsec (if (fx= id 0) (tc1check-last-sec st) id))
+           (st1 (make-tc1check lsec (tc1check-type-tags st) (tc1check-fn-tidxs st)
+                               (tc1check-nimp st) (tc1check-ndef st) (tc1check-code-cnt st)
+                               (tc1check-fn-mask st) (tc1check-pe-ti st) (tc1check-pr-ti st) (tc1check-pw-ti st)
+                               (tc1check-mem-cnt st) (tc1check-mem-min st) (tc1check-mem-max st)
+                               (tc1check-init-idx st) (tc1check-step-idx st)))
+           (st2 (cond
+                  ((fx= id 1)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (fx>= (at c 0) 0) "bad type count")
+                     (make-tc1check lsec (tc1-parse-types b (at c 1) be (at c 0) (vec)) (tc1check-fn-tidxs st1)
+                                    (tc1check-nimp st1) (tc1check-ndef st1) (tc1check-code-cnt st1)
+                                    (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
+                                    (tc1check-mem-cnt st1) (tc1check-mem-min st1) (tc1check-mem-max st1)
+                                    (tc1check-init-idx st1) (tc1check-step-idx st1))))
+                  ((fx= id 2)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (fx>= (at c 0) 0) "bad import count")
+                     (tc1-parse-imps b (at c 1) be (at c 0) st1)))
+                  ((fx= id 3)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (fx>= (at c 0) 0) "bad func count")
+                     (make-tc1check lsec (tc1check-type-tags st1)
+                                    (tc1-parse-fns b (at c 1) be (at c 0) (tc1check-fn-tidxs st1))
+                                    (tc1check-nimp st1) (at c 0) (tc1check-code-cnt st1)
+                                    (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
+                                    (tc1check-mem-cnt st1) (tc1check-mem-min st1) (tc1check-mem-max st1)
+                                    (tc1check-init-idx st1) (tc1check-step-idx st1))))
+                  ((fx= id 7)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (fx>= (at c 0) 0) "bad export count")
+                     (tc1-parse-exps b (at c 1) be (at c 0) st1)))
+                  ((fx= id 10)
+                   (let ((c (leb-u32 b bs be 0 0)))
+                     (need (fx>= (at c 0) 0) "bad code count")
+                     (make-tc1check lsec (tc1check-type-tags st1) (tc1check-fn-tidxs st1)
+                                    (tc1check-nimp st1) (tc1check-ndef st1) (at c 0)
+                                    (tc1check-fn-mask st1) (tc1check-pe-ti st1) (tc1check-pr-ti st1) (tc1check-pw-ti st1)
+                                    (tc1check-mem-cnt st1) (tc1check-mem-min st1) (tc1check-mem-max st1)
+                                    (tc1check-init-idx st1) (tc1check-step-idx st1))))
+                  (t st1))))
+      (tc1-scan-secs b be n st2))))
+
+;; Verify full pre-sign TC1 Wasm 1.0 ABI (imports, env.memory <= 64p, no Sec 5/8, defined exports).
+(def- check-wasm-tc1-presign ((b str)) -> bool
+  (need (and (fx>= (len b) 8) (fx= (byte b 0) 0) (fx= (byte b 1) 97)
+             (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+             (fx= (byte b 4) 1) (fx= (byte b 5) 0)
+             (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+        "invalid wasm 1.0 magic/version")
+  (let* ((st (tc1-scan-secs b 8 (len b) (make-tc1check 0 (vec) (vec) 0 0 -1 0 -1 -1 -1 0 0 0 -1 -1)))
+         (tags (tc1check-type-tags st)) (fidxs (tc1check-fn-tidxs st))
+         (nimp (tc1check-nimp st)) (iidx (tc1check-init-idx st)) (sidx (tc1check-step-idx st)))
+    (need (fx= (tc1check-mem-cnt st) 1) "TC1 requires exactly 1 env.memory import")
+    (need (and (fx= (tc1check-fn-mask st) 7) (fx= nimp 3)) "TC1 requires env.{port_exec,port_read,port_wait}")
+    (need (fx= (at tags (tc1check-pe-ti st)) 2) "env.port_exec signature must be (i64,i64)->i64")
+    (need (fx= (at tags (tc1check-pr-ti st)) 3) "env.port_read signature must be (i64)->i64")
+    (need (fx= (at tags (tc1check-pw-ti st)) 3) "env.port_wait signature must be (i64)->i64")
+    (need (fx= (tc1check-code-cnt st) (tc1check-ndef st)) "wasm code section count mismatch")
+    (need (and (fx>= iidx nimp) (fx< iidx (vec-len fidxs)) (fx= (at tags (at fidxs iidx)) 1))
+          "alien_lib_init must be defined FUNC ()->i32")
+    (need (and (fx>= sidx nimp) (fx< sidx (vec-len fidxs)) (fx= (at tags (at fidxs sidx)) 2))
+          "worker_step must be defined FUNC (i64,i64)->i64")))
+
+;; Generate the TC1 --wasm-import-memory wrapper importing alien_calc_app with exact 3 env.port_* imports.
+(def- calc-worker-entry-src () -> str
+  (cat "(import alien_calc_app :as calc)\n"
+       "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+       "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+       "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+       "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+       "  (let* ((app (calc/calc-app-new w h))\n"
+       "         (s (calc/calc-app-eval-bin w \"+\" h))\n"
+       "         (r1 (port-exec 64 (fx+ (fx+ (calc/calcapp-w app) (calc/calcapp-h app)) (len s))))\n"
+       "         (r2 (port-read r1)))\n"
+       "    (port-wait r2)))\n"
+       "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"))
+
+;; Measure gzip byte size of file path using gzip -c directly without a shell pipeline.
+(def- gzip-size ((path str)) -> i64 (!io !fs-ro !exec)
+  (let ((gz-bin (sh/which "gzip")))
+    (need (not (null gz-bin)) "gzip not found")
+    (let ((r (sh/exec-cmd (list gz-bin "-c" path) "")))
+      (need (fx= (at r 0) 0) (cat "gzip failed for " path))
+      (len (at r 1)))))
+
+;; Parse CLI arguments (--out-dir, --app-svn, --display-name) into a config map.
+(def- parse-args ((xs (list str)) (cfg (map str any))) -> (map str any)
+  (if (null xs) cfg
+    (let ((a (car xs)) (rest (cdr xs)))
+      (cond
+        ((and (equal a "--out-dir") (not (null rest)))
+         (parse-args (cdr rest) (put cfg "out_dir" (car rest))))
+        ((and (equal a "--app-svn") (not (null rest)))
+         (parse-args (cdr rest) (put cfg "app_svn" (int (car rest)))))
+        ((and (equal a "--display-name") (not (null rest)))
+         (parse-args (cdr rest) (put cfg "display_name" (car rest))))
+        (t (parse-args rest cfg))))))
+
+;; Compile alien_calc_app.aln into a TC1 Wasm32 module <= 35 KiB gz and <= 64 pages.
+(def- compile-calc-wasm ((tdir str) (out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tdir "alien_calc_tc1_entry.aln"))
+         (out (sh/path-join out-dir "alien_calc.wasm"))
+         (_w (write-file src (calc-worker-entry-src)))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
+                               "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                               "--wasm-import-memory" "--wasm-min-pages" "16" "--wasm-max-pages" "64"
+                               "--lib-dir" "examples/alien_os/desktop/apps"
+                               "--file" src "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for alien_calc.wasm: " (at r 2))))
+         (wb (read-file out))
+         (_tc1 (check-wasm-tc1-presign wb))
+         (gzb (gzip-size out))
+         (_gzcap (need (fx<= gzb 35840) (cat "alien_calc.wasm gzip exceeds 35 KiB budget: " (str gzb)))))
+    (map "path" out "bytes" wb "len" (len wb) "gzip_bytes" gzb)))
+
+;; Build AOSA1 manifest, kind-4 hybrid Ed25519 + ML-DSA-65 signature, AOSPKG2, and anchor/CID JSON files.
+(def- build-and-sign ((out-dir str) (wb str) (gzb i64) (app-svn i64) (disp-name str)) -> i64 (!io !fs)
+  (let* ((ed-seed (sha256 "alienos-v2-demo-store-ed25519-fixture-seed-v1"))
+         (ml-xi (sha256 "alienos-v2-demo-store-mldsa65-fixture-seed-v1"))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-seed)))
+         (ml-kp (res/ok-val (md/mldsa-keygen 65 ml-xi)))
+         (ml-pk (md/keypair-pk ml-kp))
+         (kid (bc/bpk-key-id ed-pk ml-pk))
+         (kid-hex (prof/os-ui-prof-bytes-to-hex kid))
+         (ed-pk-hex (prof/os-ui-prof-bytes-to-hex ed-pk))
+         (ml-pk-hex (prof/os-ui-prof-bytes-to-hex ml-pk))
+         (blob-cid (bb/bpk-blob-cid wb 65536))
+         (blob-cid-hex (prof/os-ui-prof-bytes-to-hex blob-cid))
+         (wasm-dig (sha256 wb))
+         (wasm-hex (prof/os-ui-prof-bytes-to-hex wasm-dig))
+         (man (bc/make-appmanifest "org.alien.calc" 1 0 0 app-svn 1 65536 32 1 (bc/bpk-zero32) 2 2 1 2 0
+                                   (list (bc/make-appentry 4 blob-cid (len wb) "worker_step"))
+                                   nil nil nil nil nil
+                                   (list (bc/make-uirequest 1 3 1 0 0 0 0 2 4096000 disp-name (bc/bpk-zero32)))
+                                   disp-name))
+         (_sc (need (res/ok-p (bc/bpk-aosa1-store-check man)) "AOSA1 store check failed"))
+         (aosa1-w (bc/bpk-aosa1-encode man))
+         (man-hex (prof/os-ui-prof-bytes-to-hex (sha256 aosa1-w)))
+         (doc (cat aosa1-w wasm-dig))
+         (stmt (bc/bpk-stmt (sg/BPK-KIND-STORE-APP) (sha256 doc)))
+         (ed-sig (res/ok-val (c/ed25519-sign ed-seed stmt)))
+         (ml-sig (res/ok-val (md/mldsa-sign-deterministic 65 ml-xi stmt (sg/bpk-sig-ctx))))
+         (sigblk (bc/bpk-sigblock-encode (list (bc/make-sigentry kid ed-sig ml-sig))))
+         (pkg-res (bc/bpk-aospkg2-encode aosa1-w wb sigblk))
+         (_pok (need (res/ok-p pkg-res) "bpk-aospkg2-encode failed"))
+         (pkg (res/ok-val pkg-res))
+         (_ver (let* ((dec (res/ok-val (bc/bpk-aospkg2-decode pkg)))
+                      (_p1 (need (res/ok-p (bc/bpk-aosa1-store-check (bc/aospkg2-manifest dec)))
+                                 "emitted AOSPKG2 store check failed"))
+                      (_p2 (need (res/ok-p (bb/bpk-blob-check (bc/aospkg2-wasm-bytes dec) blob-cid 65536))
+                                 "emitted AOSPKG2 blob CID check failed"))
+                      (tk (bc/make-trustkey kid (sg/BPK-ROLE-STORE) ed-pk ml-pk))
+                      (tas (bc/make-trustanchorset 1 1 1 0 0 1 0 (bc/bpk-zero32) (list tk)))
+                      (sks (res/ok-val (sg/bpk-sig-prepare tas)))
+                      (nst (res/ok-val (sg/bpk-sig-count-store-doc sks
+                                         (cat (bc/aospkg2-aosa1-wire dec) (sha256 (bc/aospkg2-wasm-bytes dec)))
+                                         (bc/aospkg2-store-sigblock dec)))))
+                 (need (sg/bpk-sig-meets nst 1) "emitted AOSPKG2 hybrid signature self-verify failed")))
+         (pkg-hex (prof/os-ui-prof-bytes-to-hex (sha256 pkg)))
+         (pkg-path (sh/path-join out-dir "alien_calc.aospkg2"))
+         (anc-path (sh/path-join out-dir "store_anchor.json"))
+         (cid-path (sh/path-join out-dir "store_cids.json"))
+         (anc-json (cat "{\n"
+                        "  \"format\": \"alien-os-store-anchor-v1\",\n"
+                        "  \"demo_label\": \"DEMO-TEST-SIGNED (public test key, not publisher-authenticated)\",\n"
+                        "  \"role\": 4,\n"
+                        "  \"thr_store\": 1,\n"
+                        "  \"key_id\": " (qstr kid-hex) ",\n"
+                        "  \"ed25519_pk_hex\": " (qstr ed-pk-hex) ",\n"
+                        "  \"mldsa65_pk_hex\": " (qstr ml-pk-hex) "\n"
+                        "}\n"))
+         (cid-json (cat "{\n"
+                        "  \"app_id\": \"org.alien.calc\",\n"
+                        "  \"display_name\": " (qstr disp-name) ",\n"
+                        "  \"app_svn\": " (str app-svn) ",\n"
+                        "  \"wasm_bytes\": " (str (len wb)) ",\n"
+                        "  \"wasm_gzip_bytes\": " (str gzb) ",\n"
+                        "  \"wasm_sha256\": " (qstr wasm-hex) ",\n"
+                        "  \"blob_cid\": " (qstr blob-cid-hex) ",\n"
+                        "  \"manifest_sha256\": " (qstr man-hex) ",\n"
+                        "  \"pkg_bytes\": " (str (len pkg)) ",\n"
+                        "  \"pkg_sha256\": " (qstr pkg-hex) ",\n"
+                        "  \"store_key_id\": " (qstr kid-hex) "\n"
+                        "}\n")))
+    (write-file pkg-path pkg)
+    (write-file anc-path anc-json)
+    (write-file cid-path cid-json)
+    (print (cat "[OK] build_store_pkg: alien_calc.wasm=" (str (len wb)) " B (" (str gzb) " B gz), "
+                "alien_calc.aospkg2=" (str (len pkg)) " B, key_id=" (sub kid-hex 0 16) "...\n"))
+    0))
+
+;; CLI entry point: compile AlienCalc TC1 Wasm32 module and emit signed AOSPKG2 + store_anchor.json + store_cids.json.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cfg (parse-args (cdr (sys-argv))
+                          (map "out_dir" "dist/alien-os-desktop/store" "app_svn" 1 "display_name" "AlienCalc")))
+         (out-dir (get cfg "out_dir"))
+         (app-svn (get cfg "app_svn"))
+         (disp-name (get cfg "display_name"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" out-dir) "")))
+    (sh/with-temp-dir "alien-store-pkg-"
+      (lambda ((tdir str)) -> i64
+        (let ((cw (compile-calc-wasm tdir out-dir)))
+          (build-and-sign out-dir (get cw "bytes") (get cw "gzip_bytes") app-svn disp-name))))))
