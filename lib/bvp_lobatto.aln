@@ -117,18 +117,16 @@
         ((finite-f64? (f64-vec-sum v)) t)
         (t (vec-fin-loop v 0 n)))))
 
-  ;; Scans mesh nodes [i..len-1] carrying previous node x0 in an XMM register (1 load/node, 2x unrolled).
+  ;; Allocates a 2-lane f64-vec using static constant 0.0 (avoids boxing a variable f64 fill arg).
+  (def- mk2 ((a f64) (b f64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 a) 1 b))
+
+  ;; Single-IV #505-BCE scan of mesh nodes [i..len-1] carrying previous node x0 in an XMM register.
   (def- mesh-mono-loop ((x f64-vec) (i i64) (len-x i64) (x0 f64)) -> bool
-    (cond
-      ((fx<= (fx+ i 2) len-x)
-       (let* ((x1 (f64-vec-ref x i)) (h1 (f64- x1 x0))
-              (x2 (f64-vec-ref x (fx+ i 1))) (h2 (f64- x2 x1)))
-         (and (finite-f64? x1) (f64< x0 x1) (finite-f64? h1) (f64> h1 0.0)
-              (finite-f64? x2) (f64< x1 x2) (finite-f64? h2) (f64> h2 0.0)
-              (mesh-mono-loop x (fx+ i 2) len-x x2))))
-      ((fx>= i len-x) t)
-      (t (let* ((x1 (f64-vec-ref x i)) (h (f64- x1 x0)))
-           (and (finite-f64? x1) (f64< x0 x1) (finite-f64? h) (f64> h 0.0))))))
+    (if (fx>= i len-x) t
+      (let* ((x1 (f64-vec-ref x i)) (h (f64- x1 x0)))
+        (and (finite-f64? x1) (f64< x0 x1) (finite-f64? h) (f64> h 0.0)
+          (mesh-mono-loop x (fx+ i 1) len-x x1)))))
 
   ;; Returns t iff x has at least 2 finite strictly increasing nodes within max-nodes.
   (def bvp-mesh-valid? ((x f64-vec) (max-nodes int)) -> bool
@@ -260,8 +258,7 @@
   ;; Extracts a contiguous node slice of length n starting at y[off], with inline fast paths for n=2, 3.
   (def- extract-node ((y f64-vec) (off i64) (n i64)) -> f64-vec
     (cond
-      ((fx= n 2)
-       (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64-vec-ref y off)) 1 (f64-vec-ref y (fx+ off 1))))
+      ((fx= n 2) (mk2 (f64-vec-ref y off) (f64-vec-ref y (fx+ off 1))))
       ((fx= n 3)
        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64-vec-ref y off))
                       1 (f64-vec-ref y (fx+ off 1)))
@@ -272,9 +269,7 @@
   (def- extract-node-perturbed ((y f64-vec) (off i64) (n i64) (col i64) (vp f64)) -> f64-vec
     (cond
       ((fx= n 2)
-       (if (fx= col 0)
-         (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 vp) 1 (f64-vec-ref y (fx+ off 1)))
-         (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64-vec-ref y off)) 1 vp)))
+       (if (fx= col 0) (mk2 vp (f64-vec-ref y (fx+ off 1))) (mk2 (f64-vec-ref y off) vp)))
       ((fx= n 3)
        (let ((v0 (if (fx= col 0) vp (f64-vec-ref y off)))
              (v1 (if (fx= col 1) vp (f64-vec-ref y (fx+ off 1))))
@@ -294,7 +289,7 @@
                           (i i64) (nx i64)) -> (r/Result f64-vec str)
     (if (fx>= i nx) (r/Ok fn)
       (let* ((off (fx* i 2)) (off1 (fx+ off 1))
-             (yi (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64-vec-ref y off)) 1 (f64-vec-ref y off1)))
+             (yi (mk2 (f64-vec-ref y off) (f64-vec-ref y off1)))
              (fi (fun (f64-vec-ref x i) yi p)))
         (if (and (fx= (f64-vec-len fi) 2) (finite-f64? (f64-vec-ref fi 0)) (finite-f64? (f64-vec-ref fi 1)))
           (eval-all-nodes-2 fun x y p
@@ -352,7 +347,7 @@
              (ym1 (f64+ (f64* 0.5 (f64+ ya1 yb1)) (f64* h8 (f64- fa1 fb1)))))
         (if (not (and (finite-f64? xm) (finite-f64? ym0) (finite-f64? ym1)))
           (r/Err "bvp: nonfinite ODE evaluation point")
-          (let* ((ym (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 ym0) 1 ym1))
+          (let* ((ym (mk2 ym0 ym1))
                  (fm (fun xm ym p)))
             (if (not (and (fx= (f64-vec-len fm) 2) (finite-f64? (f64-vec-ref fm 0)) (finite-f64? (f64-vec-ref fm 1))))
               (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
@@ -668,8 +663,8 @@
             (if (or (f64= d0 0.0) (not (finite-f64? d0)) (not (finite-f64? vp0))
                     (f64= d1 0.0) (not (finite-f64? d1)) (not (finite-f64? vp1)))
               (r/Err "bvp: zero finite-difference step")
-              (let* ((fa0 (fun x1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 vp0) 1 y11) p))
-                     (fa1 (fun x1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 y10) 1 vp1) p)))
+              (let* ((fa0 (fun x1 (mk2 vp0 y11) p))
+                     (fa1 (fun x1 (mk2 y10 vp1) p)))
                 (if (not (and (vec-ok-n? fa0 2) (vec-ok-n? fa1 2)))
                   (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
                   (let* ((f10 (f64-vec-ref fn o1)) (f11 (f64-vec-ref fn (fx+ o1 1)))
@@ -681,8 +676,8 @@
                     (if (or (f64= md0 0.0) (not (finite-f64? md0)) (not (finite-f64? mp0))
                             (f64= md1 0.0) (not (finite-f64? md1)) (not (finite-f64? mp1)))
                       (r/Err "bvp: zero finite-difference step")
-                      (let* ((fm0 (fun xm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 mp0) 1 ym1) p))
-                             (fm1 (fun xm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 ym0) 1 mp1) p)))
+                      (let* ((fm0 (fun xm (mk2 mp0 ym1) p))
+                             (fm1 (fun xm (mk2 ym0 mp1) p)))
                         (if (not (and (vec-ok-n? fm0 2) (vec-ok-n? fm1 2)))
                           (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
                           (let* ((g0 (f64-vec-ref fm-all o0)) (g1 (f64-vec-ref fm-all (fx+ o0 1)))
@@ -730,9 +725,9 @@
             (if (or (f64= d0 0.0) (not (finite-f64? d0)) (not (finite-f64? vp0))
                     (f64= d1 0.0) (not (finite-f64? d1)) (not (finite-f64? vp1)))
               (r/Err "bvp: zero finite-difference step")
-              (let* ((fa0 (fun x1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 vp0) 1 y11) p))
-                     (fa1 (fun x1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 y10) 1 vp1) p))
-                     (fp1 (fun x1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 y10) 1 y11) pp)))
+              (let* ((fa0 (fun x1 (mk2 vp0 y11) p))
+                     (fa1 (fun x1 (mk2 y10 vp1) p))
+                     (fp1 (fun x1 (mk2 y10 y11) pp)))
                 (if (not (and (vec-ok-n? fa0 2) (vec-ok-n? fa1 2) (vec-ok-n? fp1 2)))
                   (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
                   (let* ((f10 (f64-vec-ref fn o1)) (f11 (f64-vec-ref fn (fx+ o1 1)))
@@ -745,9 +740,9 @@
                     (if (or (f64= md0 0.0) (not (finite-f64? md0)) (not (finite-f64? mp0))
                             (f64= md1 0.0) (not (finite-f64? md1)) (not (finite-f64? mp1)))
                       (r/Err "bvp: zero finite-difference step")
-                      (let* ((fm0 (fun xm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 mp0) 1 ym1) p))
-                             (fm1 (fun xm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 ym0) 1 mp1) p))
-                             (fpm (fun xm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 ym0) 1 ym1) pp)))
+                      (let* ((fm0 (fun xm (mk2 mp0 ym1) p))
+                             (fm1 (fun xm (mk2 ym0 mp1) p))
+                             (fpm (fun xm (mk2 ym0 ym1) pp)))
                         (if (not (and (vec-ok-n? fm0 2) (vec-ok-n? fm1 2) (vec-ok-n? fpm 2)))
                           (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
                           (let* ((g0 (f64-vec-ref fm-all o0)) (g1 (f64-vec-ref fm-all (fx+ o0 1)))
@@ -1034,14 +1029,14 @@
              (s1b (f64+ y0b (f64* t1 (f64+ a1b (f64* t1 (f64+ a2b (f64* t1 a3b))))))))
         (if (not (and (finite-f64? xq1) (finite-f64? s1a) (finite-f64? s1b)))
           (r/Err "bvp: nonfinite ODE evaluation point")
-          (let ((f1 (fun xq1 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 s1a) 1 s1b) p)))
+          (let ((f1 (fun xq1 (mk2 s1a s1b) p)))
             (if (not (and (fx= (f64-vec-len f1) 2) (finite-f64? (f64-vec-ref f1 0)) (finite-f64? (f64-vec-ref f1 1))))
               (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
               (let ((s3a (f64+ y0a (f64* t3 (f64+ a1a (f64* t3 (f64+ a2a (f64* t3 a3a)))))))
                     (s3b (f64+ y0b (f64* t3 (f64+ a1b (f64* t3 (f64+ a2b (f64* t3 a3b))))))))
                 (if (not (and (finite-f64? xq3) (finite-f64? s3a) (finite-f64? s3b)))
                   (r/Err "bvp: nonfinite ODE evaluation point")
-                  (let ((f3 (fun xq3 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 s3a) 1 s3b) p)))
+                  (let ((f3 (fun xq3 (mk2 s3a s3b) p)))
                     (if (not (and (fx= (f64-vec-len f3) 2) (finite-f64? (f64-vec-ref f3 0)) (finite-f64? (f64-vec-ref f3 1))))
                       (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
                       (let* ((sp1a (f64* inv-h (f64+ a1a (f64* t1 (f64+ (f64* 2.0 a2a) (f64* 3.0 (f64* t1 a3a)))))))
