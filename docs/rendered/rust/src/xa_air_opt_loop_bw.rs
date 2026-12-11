@@ -453,10 +453,9 @@ pub fn xa_air_opt_bw_count(n: Val, b: i64, cx: Val) -> Val {
 /// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 /// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 pub fn xa_air_opt_bw_bound(n: Val, b: i64, cx: Val) -> Val {
+    let op = xa_air_opt_loop_def_op(n, cx);
     let as_ = xa_air_opt_loop_def_args(n, cx);
-    if ((xa_air_opt_loop_def_op(n, cx) == "l.shl") &&
-        (xa_list_len(as_) == 2) &&
-        (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
+    if ((op == "l.shl") && (xa_list_len(as_) == 2) && (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
         let v = xa_air_opt_bw_count(nth(0, as_), b, cx);
         if (!v.is_none()) {
             cons(v, true)
@@ -467,6 +466,18 @@ pub fn xa_air_opt_bw_bound(n: Val, b: i64, cx: Val) -> Val {
             } else {
                 cons(sv, sym("ts"))
             }
+        }
+    } else if ((op == "l.sub") && (xa_list_len(as_) == 2) && al_truthy(&(xa_air_opt_licm_var_p(nth(0, as_))))) {
+        let k = xa_air_opt_loop_imm(nth(1, as_));
+        let v = xa_air_opt_bw_count(nth(0, as_), b, cx);
+        if (numberp(k) &&
+            (k >= 1) &&
+            (k <= 15) &&
+            (!v.is_none()) &&
+            al_truthy(&(xa_air_opt_bw_ule_dom_p(v, k, b, cx, 16)))) {
+            cons(v, k)
+        } else {
+            None
         }
     } else {
         let v = xa_air_opt_bw_count(n, b, cx);
@@ -744,18 +755,26 @@ pub fn xa_air_opt_bw_root_avail_p(r: Val, h: i64, cx: Val) -> Val {
 /// has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 pub fn xa_air_opt_bw_elig_p(s: Val, h: i64, cx: Val) -> Val {
     if al_truthy(&((if (nth(7, s)).is_none() { true } else { xa_air_opt_bw_root_avail_p(nth(7, s), h, cx) }))) {
-        al_or(
-            xa_air_opt_bw_avail_p(nth(9, s), h, cx),
-            || if al_truthy(&(xa_air_opt_bw_avail_p(nth(4, s), h, cx))) {
-                if (al_eq(nth(5, s), sym("rs")) || al_eq(nth(5, s), sym("ts"))) {
-                    xa_air_opt_bw_str_p(nth(4, s), cx)
-                } else {
-                    xa_air_opt_bw_vec_p(nth(4, s), h, cx)
-                }
+        if al_truthy(&(if (!(numberp(nth(5, s)))) {
+                true
             } else {
-                None
-            }
-        )
+                xa_air_opt_bw_ule_dom_p(nth(4, s), nth(5, s), h, cx, 16)
+            })) {
+            al_or(
+                xa_air_opt_bw_avail_p(nth(9, s), h, cx),
+                || if al_truthy(&(xa_air_opt_bw_avail_p(nth(4, s), h, cx))) {
+                    if (al_eq(nth(5, s), sym("rs")) || al_eq(nth(5, s), sym("ts"))) {
+                        xa_air_opt_bw_str_p(nth(4, s), cx)
+                    } else {
+                        xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                    }
+                } else {
+                    None
+                }
+            )
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -1838,13 +1857,20 @@ pub fn xa_air_opt_bw_g_bound(s: Val, h: i64, cx: Val, gname: Val, acc: Val) -> V
             None,
             None
         );
-        if (al_eq(lk, true) || al_eq(lk, sym("ts"))) {
+        let op2 = if (al_eq(lk, true) || al_eq(lk, sym("ts"))) {
+            "l.shl"
+        } else {
+            (if numberp(lk) { "l.sub" } else { None })
+        };
+        if op2.is_none() {
+            cons(cons(ld, acc), vec![sym("var"), gname])
+        } else {
             cons(
                 cons(
                     xa_air_mk_inst(
                         vec![vec![concat(gname, "s"), "i64"]],
-                        "l.shl",
-                        vec![vec![sym("var"), gname], vec![sym("imm-i"), 3]],
+                        op2,
+                        vec![vec![sym("var"), gname], vec![sym("imm-i"), (if numberp(lk) { lk } else { 3 })]],
                         None,
                         None,
                         None
@@ -1853,8 +1879,6 @@ pub fn xa_air_opt_bw_g_bound(s: Val, h: i64, cx: Val, gname: Val, acc: Val) -> V
                 ),
                 vec![sym("var"), concat(gname, "s")]
             )
-        } else {
-            cons(cons(ld, acc), vec![sym("var"), gname])
         }
     }
 }

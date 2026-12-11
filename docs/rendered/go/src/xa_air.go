@@ -1633,7 +1633,8 @@ func xaAirFactValidP(f any) any {
 			alEqual(f, "immutable") ||
 			alEqual(f, "unique") ||
 			alEqual(f, "young") ||
-			alEqual(f, "noescape"))
+			alEqual(f, "noescape") ||
+			alEqual(f, "nogc-imm"))
 	} else if (pairp(f) && alTruthy(xaAirProperListP(f))) {
 		hd := alHead(f)
 		n := xaListLen(f)

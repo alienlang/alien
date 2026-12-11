@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -455,8 +455,54 @@ def xa_be_wasm_diet_stub_specs():
             None,
             [127, 127, 127, 127, 127, 127],
             None
-        ]
+        ],
+        ["__wasm_r0", None, ["i64"], None, [126]],
+        ["__wasm_r1", None, ["i64"], None, [126]],
+        ["__wasm_r2", None, ["i64"], None, [126]],
+        ["__wasm_r3", None, ["i64"], None, [126]],
+        ["__wasm_r4", None, ["i64"], None, [126]],
+        ["__wasm_r5", None, ["i64"], None, [126]],
+        ["__wasm_r6", None, ["i64"], None, [126]],
+        ["__wasm_r7", None, ["i64"], None, [126]],
+        ["__wasm_r8", None, ["i64"], None, [126]],
+        ["__wasm_r9", None, ["i64"], None, [126]],
+        ["__wasm_r10", None, ["i64"], None, [126]],
+        ["__wasm_r11", None, ["i64"], None, [126]],
+        ["__wasm_r12", None, ["i64"], None, [126]],
+        ["__wasm_r13", None, ["i64"], None, [126]],
+        ["__wasm_r14", None, ["i64"], None, [126]],
+        ["__wasm_r15", None, ["i64"], None, [126]],
+        ["__wasm_w0", ["i64"], None, [126], None],
+        ["__wasm_w1", ["i64"], None, [126], None],
+        ["__wasm_w2", ["i64"], None, [126], None],
+        ["__wasm_w3", ["i64"], None, [126], None],
+        ["__wasm_w4", ["i64"], None, [126], None],
+        ["__wasm_w5", ["i64"], None, [126], None],
+        ["__wasm_w6", ["i64"], None, [126], None],
+        ["__wasm_w7", ["i64"], None, [126], None],
+        ["__wasm_w8", ["i64"], None, [126], None],
+        ["__wasm_w9", ["i64"], None, [126], None],
+        ["__wasm_w10", ["i64"], None, [126], None],
+        ["__wasm_w11", ["i64"], None, [126], None]
     ]
+
+# Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
+# local
+def xa_be_wasm_rslot_body(k):
+    return [None, xa_be_wasm_asm(None, gget(xa_be_wasm_g_tsb()), mem(41, 3, al_wrap((8 * k))))]
+
+# Body of outlined shadow-stack root store `__wasm_w<k>` `(i64) -> ()`: stores `arg0` to `[$g_tsb + 8*k]`.
+# local
+def xa_be_wasm_wslot_body(k):
+    return [None, xa_be_wasm_asm(None, gget(xa_be_wasm_g_tsb()), lget(0), mem(55, 3, al_wrap((8 * k))))]
+
+# Build map `k -> fidx` for outlined shadow-stack load/store helpers (`__wasm_r0..15` / `__wasm_w0..11`).
+def xa_be_wasm_slot_fidx_map(pfx, k, lim, mc, m):
+    if (k >= lim):
+        return m
+    else:
+        info = xa_be_wasm_fn_info((pfx + str(k)), mc)
+        return xa_be_wasm_slot_fidx_map(pfx, al_wrap((k + 1)), lim, mc, (m if (info is None) else map_put(m, k, nth(0, info))))
 
 # Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
 # local
@@ -504,6 +550,34 @@ def xa_be_wasm_diet_stub_body(nm, mc):
     return xa_be_wasm_str_case(
         nm,
         "rt_wasm_qs_unpack"(xa_be_wasm_qs_unpack_body()),
+        "__wasm_r0"(xa_be_wasm_rslot_body(0)),
+        "__wasm_r1"(xa_be_wasm_rslot_body(1)),
+        "__wasm_r2"(xa_be_wasm_rslot_body(2)),
+        "__wasm_r3"(xa_be_wasm_rslot_body(3)),
+        "__wasm_r4"(xa_be_wasm_rslot_body(4)),
+        "__wasm_r5"(xa_be_wasm_rslot_body(5)),
+        "__wasm_r6"(xa_be_wasm_rslot_body(6)),
+        "__wasm_r7"(xa_be_wasm_rslot_body(7)),
+        "__wasm_r8"(xa_be_wasm_rslot_body(8)),
+        "__wasm_r9"(xa_be_wasm_rslot_body(9)),
+        "__wasm_r10"(xa_be_wasm_rslot_body(10)),
+        "__wasm_r11"(xa_be_wasm_rslot_body(11)),
+        "__wasm_r12"(xa_be_wasm_rslot_body(12)),
+        "__wasm_r13"(xa_be_wasm_rslot_body(13)),
+        "__wasm_r14"(xa_be_wasm_rslot_body(14)),
+        "__wasm_r15"(xa_be_wasm_rslot_body(15)),
+        "__wasm_w0"(xa_be_wasm_wslot_body(0)),
+        "__wasm_w1"(xa_be_wasm_wslot_body(1)),
+        "__wasm_w2"(xa_be_wasm_wslot_body(2)),
+        "__wasm_w3"(xa_be_wasm_wslot_body(3)),
+        "__wasm_w4"(xa_be_wasm_wslot_body(4)),
+        "__wasm_w5"(xa_be_wasm_wslot_body(5)),
+        "__wasm_w6"(xa_be_wasm_wslot_body(6)),
+        "__wasm_w7"(xa_be_wasm_wslot_body(7)),
+        "__wasm_w8"(xa_be_wasm_wslot_body(8)),
+        "__wasm_w9"(xa_be_wasm_wslot_body(9)),
+        "__wasm_w10"(xa_be_wasm_wslot_body(10)),
+        "__wasm_w11"(xa_be_wasm_wslot_body(11)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(True, mc)),
         "__wasm_ld32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
@@ -2616,7 +2690,23 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
             else:
                 return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt, nid, cons(xa_air_mk_blk(xa_air_blk_id(b), bn, xa_air_blk_params(b), insts, tm, xa_air_blk_attrs(b)), acc))
         else:
-            return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt, nid, cons(xa_air_mk_blk(xa_air_blk_id(b), bn, xa_air_blk_params(b), insts, tm, xa_air_blk_attrs(b)), acc))
+            mg = xa_be_wasm_gd_match_map_raw(insts, ni, tm, bmap, uc, blks, nb)
+            if (not (mg is None)):
+                p0 = xa_be_wasm_gd_prefix_rev(insts, 0, al_wrap((ni - 3)), None)
+                p1 = cons(nth(0, mg), p0)
+                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt, nid, cons(
+                    xa_air_mk_blk(
+                        xa_air_blk_id(b),
+                        bn,
+                        xa_air_blk_params(b),
+                        xa_air_list_to_vec(reverse(p1)),
+                        xa_air_mk_term("jump", [[sym("blk-ref"), nth(1, mg), [[sym("var"), nth(2, mg)]]]], tsrc, None),
+                        xa_air_blk_attrs(b)
+                    ),
+                    acc
+                ))
+            else:
+                return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt, nid, cons(xa_air_mk_blk(xa_air_blk_id(b), bn, xa_air_blk_params(b), insts, tm, xa_air_blk_attrs(b)), acc))
 
 # Match `tag == 5` subtype guard `b_sub` (`[h.refine v] + l.load -5 + l.and 248 + l.eq sub -> br ok err`); return `(cons sub ok)` or nil.
 # local
@@ -2895,6 +2985,273 @@ def xa_be_wasm_gd_apply_redir(blks, bi, nb, redir, acc):
             acc
         ))
 
+# Count incoming terminator edges across `blks[i..nb-1]` targeting block name `tgt` (capped at 2).
+# local
+def xa_be_wasm_gd_pred_of_ops(args, tgt, c: int):
+    if ((not pairp(args)) or (c >= 2)):
+        return c
+    elif (pairp(head(args)) and
+        al_eq(head(head(args)), sym("blk-ref")) and
+        al_equal(nth(1, head(args)), tgt)):
+        return xa_be_wasm_gd_pred_of_ops(tail(args), tgt, al_wrap((c + 1)))
+    elif (pairp(head(args)) and
+        al_eq(head(head(args)), sym("sw-arm")) and
+        pairp(nth(2, head(args))) and
+        al_equal(nth(1, nth(2, head(args))), tgt)):
+        return xa_be_wasm_gd_pred_of_ops(tail(args), tgt, al_wrap((c + 1)))
+    else:
+        return xa_be_wasm_gd_pred_of_ops(tail(args), tgt, c)
+
+# Count incoming edges to block name `tgt` across `blks[i..nb-1]` (capped at 2).
+# local
+def xa_be_wasm_gd_pred_of(blks, i: int, nb: int, tgt, c: int):
+    if ((i >= nb) or (c >= 2)):
+        return c
+    else:
+        tm = xa_air_blk_term(xa_air_v_blk_at(blks, i))
+        c1 = (c if (tm is None) else xa_be_wasm_gd_pred_of_ops(xa_air_term_args(tm), tgt, c))
+        return xa_be_wasm_gd_pred_of(blks, al_wrap((i + 1)), nb, tgt, c1)
+
+# Collapse empty-root diamond around `rt_b_map_get_raw` / `rt_b_map_has_raw` (which already return `nil` on empty root),
+# strictly requiring both arms to have a single incoming edge so hoisting never creates duplicate SSA defs.
+# Returns `(list call-inst join-blk res-var)` or nil.
+# local
+def xa_be_wasm_gd_match_map_raw(insts, ni, tm, bmap, uc, blks, nb):
+    if ((ni < 3) or (tm is None) or (not al_equal(str(xa_air_term_op(tm)), "br"))):
+        return None
+    else:
+        ta = xa_air_term_args(tm)
+        i0 = xa_air_v_inst_at(insts, al_wrap((ni - 3)))
+        i1 = xa_air_v_inst_at(insts, al_wrap((ni - 2)))
+        i2 = xa_air_v_inst_at(insts, al_wrap((ni - 1)))
+        r0 = xa_be_wasm_gd_dst(i0)
+        r1 = xa_be_wasm_gd_dst(i1)
+        r2 = xa_be_wasm_gd_dst(i2)
+        a0 = xa_air_inst_args(i0)
+        a1 = xa_air_inst_args(i1)
+        a2 = xa_air_inst_args(i2)
+        if (al_truthy(r0) and
+            al_truthy(r1) and
+            al_truthy(r2) and
+            al_num_eq(xa_list_len(ta), 3) and
+            al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(nth(0, ta)), r2) and
+            (nth(2, nth(1, ta)) is None) and
+            (nth(2, nth(2, ta)) is None) and
+            al_equal(uc.get(r0), 1) and
+            al_equal(uc.get(r1), 1) and
+            al_equal(uc.get(r2), 1) and
+            al_equal(str(xa_air_inst_op(i0)), "l.load") and
+            al_num_eq(xa_list_len(a0), 3) and
+            al_equal(xa_air_v_op_arg1(nth(0, a0)), "val") and
+            al_equal(xa_air_v_op_arg1(nth(2, a0)), 11) and
+            al_equal(str(xa_air_inst_op(i1)), "l.val.bits") and
+            al_num_eq(xa_list_len(a1), 1) and
+            al_eq(xa_air_v_op_tag(nth(0, a1)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(nth(0, a1)), r0) and
+            al_equal(str(xa_air_inst_op(i2)), "l.eq") and
+            al_num_eq(xa_list_len(a2), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(nth(0, a2)), r1) and
+            al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(nth(1, a2)), 7)):
+            eb_nm = nth(1, nth(1, ta))
+            sb_nm = nth(1, nth(2, ta))
+            eb = bmap.get(eb_nm)
+            sb = bmap.get(sb_nm)
+            if ((not (eb is None)) and
+                (not (sb is None)) and
+                (not al_equal(eb_nm, sb_nm)) and
+                al_num_eq(xa_be_wasm_gd_pred_of(blks, 0, nb, eb_nm, 0), 1) and
+                al_num_eq(xa_be_wasm_gd_pred_of(blks, 0, nb, sb_nm, 0), 1) and
+                (xa_air_blk_params(eb) is None) and
+                (xa_air_blk_params(sb) is None) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(eb), "handler"))) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(sb), "handler"))) and
+                al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(sb)), 1) and
+                (not (xa_air_blk_term(eb) is None)) and
+                al_equal(str(xa_air_term_op(xa_air_blk_term(eb))), "jump") and
+                (not (xa_air_blk_term(sb) is None)) and
+                al_equal(str(xa_air_term_op(xa_air_blk_term(sb))), "jump")):
+                ea = xa_air_term_args(xa_air_blk_term(eb))
+                sa = xa_air_term_args(xa_air_blk_term(sb))
+                ej = nth(1, head(ea))
+                sj = nth(1, head(sa))
+                eops = nth(2, head(ea))
+                sops = nth(2, head(sa))
+                sc = xa_air_v_inst_at(xa_air_blk_insts(sb), 0)
+                scn = (
+                    xa_air_v_callee_name(xa_air_inst_args(sc))
+                    if al_equal(str(xa_air_inst_op(sc)), "call.rt")
+                    else None
+                )
+                sdst = xa_be_wasm_gd_dst(sc)
+                eni = xa_air_v_ninsts(xa_air_blk_insts(eb))
+                e_nil_p = (True if (al_num_eq(eni, 0) and
+                    al_num_eq(xa_list_len(eops), 1) and
+                    al_eq(xa_air_v_op_tag(head(eops)), sym("imm-nil"))) else ((
+                    lambda ei0:
+                        (
+                            al_equal(str(xa_air_inst_op(ei0)), "h.const") and
+                            (
+                                al_equal(xa_be_wasm_gd_dst(ei0), xa_air_v_op_arg1(head(eops))) and
+                                al_eq(xa_air_v_op_tag(head(xa_air_inst_args(ei0))), sym("imm-nil"))
+                            )
+                        )
+                )(xa_air_v_inst_at(xa_air_blk_insts(eb), 0)) if (al_num_eq(eni, 1) and
+                    al_num_eq(xa_list_len(eops), 1) and
+                    al_eq(xa_air_v_op_tag(head(eops)), sym("var"))) else None))
+                if (al_truthy(e_nil_p) and
+                    al_equal(ej, sj) and
+                    al_truthy(sdst) and
+                    (al_equal(scn, "rt_b_map_get_raw") or al_equal(scn, "rt_b_map_has_raw")) and
+                    al_num_eq(xa_list_len(xa_air_inst_args(sc)), 3) and
+                    al_equal(nth(1, xa_air_inst_args(sc)), nth(1, a0)) and
+                    al_num_eq(xa_list_len(sops), 1) and
+                    al_eq(xa_air_v_op_tag(head(sops)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(head(sops)), sdst)):
+                    return [sc, sj, sdst]
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+
+# Rewrite a 1-block struct field getter (`chk_struct` + `l.load` + optional `chk_*` + `ret`) to a frameless
+# `tailcall.rt rt_wasm_sget_*`, eliminating `__wasm_pro_nat`, `__wasm_epi1`, and locals.
+# local
+def xa_be_wasm_gd_sget_blks(fn, blks):
+    if ((not al_num_eq(xa_air_v_nblks(blks), 1)) or
+        (not al_num_eq(xa_list_len(xa_air_fn_params(fn)), 1)) or
+        (not al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1)) or
+        (not al_equal(head(xa_air_fn_rets(fn)), "val"))):
+        return blks
+    else:
+        b = xa_air_v_blk_at(blks, 0)
+        insts = xa_air_blk_insts(b)
+        ni = xa_air_v_ninsts(insts)
+        tm = xa_air_blk_term(b)
+        if (((not al_num_eq(ni, 3)) and (not al_num_eq(ni, 4))) or
+            (tm is None) or
+            (not al_equal(str(xa_air_term_op(tm)), "ret")) or
+            (not al_num_eq(xa_list_len(xa_air_term_args(tm)), 1)) or
+            (not al_eq(xa_air_v_op_tag(head(xa_air_term_args(tm))), sym("var")))):
+            return blks
+        else:
+            p0 = xa_air_v_param_name(head(xa_air_fn_params(fn)))
+            rv = xa_air_v_op_arg1(head(xa_air_term_args(tm)))
+            i0 = xa_air_v_inst_at(insts, 0)
+            i1 = xa_air_v_inst_at(insts, 1)
+            i2 = xa_air_v_inst_at(insts, 2)
+            svar = xa_be_wasm_gd_dst(i0)
+            a1 = xa_air_inst_args(i1)
+            a2 = xa_air_inst_args(i2)
+            fv = xa_be_wasm_gd_dst(i2)
+            ok0 = (
+                (
+                    (
+                        al_equal(fv, rv) and
+                        (
+                            al_equal(str(xa_air_inst_op(i0)), "h.const") and
+                            (
+                                al_equal(str(xa_air_inst_op(i1)), "call.rt") and
+                                (
+                                    al_equal(xa_air_v_callee_name(a1), "rt_wasm_chk_struct") and
+                                    (
+                                        al_bool(al_num_eq(xa_list_len(a1), 4)) and
+                                        (
+                                            al_eq(xa_air_v_op_tag(nth(1, a1)), sym("var")) and
+                                            (
+                                                al_equal(xa_air_v_op_arg1(nth(1, a1)), p0) and
+                                                (
+                                                    al_eq(xa_air_v_op_tag(nth(2, a1)), sym("imm-i")) and
+                                                    (
+                                                        al_eq(xa_air_v_op_tag(nth(3, a1)), sym("var")) and
+                                                        (
+                                                            al_equal(xa_air_v_op_arg1(nth(3, a1)), svar) and
+                                                            (
+                                                                al_equal(str(xa_air_inst_op(i2)), "l.load") and
+                                                                (
+                                                                    al_bool(al_num_eq(xa_list_len(a2), 3)) and
+                                                                    (
+                                                                        al_equal(xa_air_v_op_arg1(nth(0, a2)), "val") and
+                                                                        (
+                                                                            al_eq(xa_air_v_op_tag(nth(1, a2)), sym("var")) and
+                                                                            (
+                                                                                al_equal(xa_air_v_op_arg1(nth(1, a2)), p0) and
+                                                                                al_eq(xa_air_v_op_tag(nth(2, a2)), sym("imm-i"))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if al_truthy(fv)
+                    else None
+                )
+                if al_truthy(svar)
+                else None
+            )
+            if (not al_truthy(ok0)):
+                return blks
+            else:
+                base_args = [[sym("var"), p0], nth(2, a1), [sym("var"), svar], nth(2, a2)]
+                tcall = (
+                    cons([sym("imm-sym"), "rt_wasm_sget_any"], base_args)
+                    if al_num_eq(ni, 3)
+                    else (
+                        lambda i3:
+                            (
+                                lambda a3:
+                                    (
+                                        lambda c3:
+                                            (cons([sym("imm-sym"), "rt_wasm_sget_i64"], base_args) if (al_equal(c3, "rt_wasm_chk_i64") and
+                                                al_num_eq(xa_list_len(a3), 2) and
+                                                al_eq(xa_air_v_op_tag(nth(1, a3)), sym("var")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, a3)), fv)) else (cons([sym("imm-sym"), "rt_wasm_sget_int"], base_args) if (al_equal(c3, "rt_wasm_chk_int") and
+                                                al_num_eq(xa_list_len(a3), 2) and
+                                                al_eq(xa_air_v_op_tag(nth(1, a3)), sym("var")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, a3)), fv)) else (cons([sym("imm-sym"), "rt_wasm_sget_tag2"], base_args) if (al_equal(c3, "rt_wasm_chk_tag2") and
+                                                al_num_eq(xa_list_len(a3), 2) and
+                                                al_eq(xa_air_v_op_tag(nth(1, a3)), sym("var")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, a3)), fv)) else (cons([sym("imm-sym"), "rt_wasm_sget_pair"], base_args) if (al_equal(c3, "rt_wasm_chk_pair") and
+                                                al_num_eq(xa_list_len(a3), 2) and
+                                                al_eq(xa_air_v_op_tag(nth(1, a3)), sym("var")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, a3)), fv)) else (cons([sym("imm-sym"), "rt_wasm_sget_sub"], xa_append_fast(base_args, [nth(2, a3)])) if (al_equal(c3, "rt_wasm_chk_sub") and
+                                                al_num_eq(xa_list_len(a3), 3) and
+                                                al_eq(xa_air_v_op_tag(nth(1, a3)), sym("var")) and
+                                                al_equal(xa_air_v_op_arg1(nth(1, a3)), fv) and
+                                                al_eq(xa_air_v_op_tag(nth(2, a3)), sym("imm-i"))) else None)))))
+                                    )((xa_air_v_callee_name(a3) if al_equal(str(xa_air_inst_op(i3)), "call.rt") else None))
+                            )(xa_air_inst_args(i3))
+                    )(xa_air_v_inst_at(insts, 3))
+                )
+                if (tcall is None):
+                    return blks
+                else:
+                    return xa_air_list_to_vec(
+                        [
+                            xa_air_mk_blk(
+                                xa_air_blk_id(b),
+                                xa_air_blk_name(b),
+                                xa_air_blk_params(b),
+                                xa_air_list_to_vec([i0]),
+                                xa_air_mk_term("tailcall.rt", tcall, xa_air_term_src(tm), None),
+                                xa_air_blk_attrs(b)
+                            )
+                        ]
+                    )
+
 # Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 # local
 def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
@@ -2924,7 +3281,7 @@ def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
         in3 = xa_be_wasm_gd_pred_counts(blks3, 0, nb3, {})
         m2r = xa_be_wasm_gd_match2_blks(blks3, 0, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0, None)
         blks4 = nth(0, m2r)
-        blks5 = (
+        __th_1 = (
             blks4
             if al_num_eq(nth(2, m2r), 0)
             else (
@@ -2938,7 +3295,8 @@ def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
                     )(xa_be_wasm_cfg_reach([entry], {}, nth(3, st4)))
             )(xa_be_wasm_sf_blks(blks4, 0, nb3, None, {}, {}, {}, {}))
         )
-        return xa_air_opt_rebuild_fn(fn, blks5)
+        __th_2 = xa_be_wasm_gd_sget_blks(fn, __th_1)
+        return xa_air_opt_rebuild_fn(fn, __th_2)
 
 # Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 # local
@@ -2948,14 +3306,14 @@ def xa_be_wasm_diet_guards_fns(fns, dm, dbg_p, acc):
     else:
         return xa_be_wasm_diet_guards_fns(tail(fns), dm, dbg_p, cons(xa_be_wasm_diet_guards_fn(head(fns), dm, dbg_p), acc))
 
-# Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, and jump-chain merging across module `lmod`.
+# Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 def xa_be_wasm_diet_guards_mod(lmod, dm, dbg_p):
-    return xa_air_mk_mod(
-        xa_air_mod_name(lmod),
-        xa_air_mod_data(lmod),
-        xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, dbg_p, None),
-        xa_air_mod_attrs(lmod)
-    )
+    fns1 = xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, dbg_p, None)
+    eng = {}
+    if1 = xa_be_wasm_imm_ret_round(fns1, {}, {}, eng)
+    if2 = xa_be_wasm_imm_ret_round(fns1, if1, if1, eng)
+    fns2 = xa_be_wasm_stamp_imm_fns(fns1, if2, eng, None)
+    return xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns2, xa_air_mod_attrs(lmod))
 
 # Map Wasm section ID to its canonical Wasm spec order rank (0 for custom, -1 for unknown).
 # local

@@ -446,31 +446,42 @@ fun xaAirOptBwCount(n: Any?, b: Long, cx: Any?): Any? {
 // `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 // that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 fun xaAirOptBwBound(n: Any?, b: Long, cx: Any?): Any? {
+    val op = xaAirOptLoopDefOp(n, cx)
     val `as` = xaAirOptLoopDefArgs(n, cx)
-    if (xaAirOptLoopDefOp(n, cx) == "l.shl" &&
-        xaListLen(`as`) == 2L &&
-        xaAirOptLoopImm(nth(1L, `as`)) == 3L) {
-        val v = xaAirOptBwCount(nth(0L, `as`), b, cx)
-        if (v != null) {
-            return Pair(v, true)
-        } else {
-            val sv = xaAirOptBwStrCount(nth(0L, `as`), cx)
-            if (sv == null) {
-                return null
+    when {
+        (op == "l.shl" && xaListLen(`as`) == 2L && xaAirOptLoopImm(nth(1L, `as`)) == 3L) -> {
+            val v = xaAirOptBwCount(nth(0L, `as`), b, cx)
+            if (v != null) {
+                return Pair(v, true)
             } else {
-                return Pair(sv, "ts")
+                val sv = xaAirOptBwStrCount(nth(0L, `as`), cx)
+                if (sv == null) {
+                    return null
+                } else {
+                    return Pair(sv, "ts")
+                }
             }
         }
-    } else {
-        val v = xaAirOptBwCount(n, b, cx)
-        if (v != null) {
-            return Pair(v, "r")
-        } else {
-            val sv = xaAirOptBwStrCount(n, cx)
-            if (sv == null) {
-                return null
+        (op == "l.sub" && xaListLen(`as`) == 2L && xaAirOptLicmVarP(nth(0L, `as`)) != null) -> {
+            val k = xaAirOptLoopImm(nth(1L, `as`))
+            val v = xaAirOptBwCount(nth(0L, `as`), b, cx)
+            if (numberp(k) && k >= 1L && k <= 15L && v != null && xaAirOptBwUleDomP(v, k, b, cx, 16L) != null) {
+                return Pair(v, k)
             } else {
-                return Pair(sv, "rs")
+                return null
+            }
+        }
+        else -> {
+            val v = xaAirOptBwCount(n, b, cx)
+            if (v != null) {
+                return Pair(v, "r")
+            } else {
+                val sv = xaAirOptBwStrCount(n, cx)
+                if (sv == null) {
+                    return null
+                } else {
+                    return Pair(sv, "rs")
+                }
             }
         }
     }
@@ -758,6 +769,7 @@ fun xaAirOptBwRootAvailP(r: Any?, h: Long, cx: Any?): Any? {
 // has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 fun xaAirOptBwEligP(s: Any?, h: Long, cx: Any?): Any? {
     return (((nth(7L, s)) == null || xaAirOptBwRootAvailP(nth(7L, s), h, cx) != null) &&
+        (!(numberp(nth(5L, s))) || xaAirOptBwUleDomP(nth(4L, s), nth(5L, s), h, cx, 16L) != null) &&
         (xaAirOptBwAvailP(nth(9L, s), h, cx) != null ||
             (xaAirOptBwAvailP(nth(4L, s), h, cx) != null &&
                 if (nth(5L, s) == "rs" || nth(5L, s) == "ts") xaAirOptBwStrP(nth(4L, s), cx) else xaAirOptBwVecP(nth(4L, s), h, cx) != null)))
@@ -2063,17 +2075,18 @@ fun xaAirOptBwGBound(s: Any?, h: Long, cx: Any?, gname: Any?, acc: Any?): Any? {
             null,
             null
         )
-        if (lk == true || lk == "ts") {
+        val op2 = if (lk == true || lk == "ts") "l.shl" else if (numberp(lk)) "l.sub" else null
+        if (op2 == null) {
+            return Pair(Pair(ld, acc), listOf("var", gname))
+        } else {
             return Pair(Pair(xaAirMkInst(
                 listOf(listOf(gname + "s", "i64")),
-                "l.shl",
-                listOf(listOf("var", gname), listOf("imm-i", 3L)),
+                op2,
+                listOf(listOf("var", gname), listOf("imm-i", if (numberp(lk)) lk else 3L)),
                 null,
                 null,
                 null
             ), Pair(ld, acc)), listOf("var", gname + "s"))
-        } else {
-            return Pair(Pair(ld, acc), listOf("var", gname))
         }
     }
 }

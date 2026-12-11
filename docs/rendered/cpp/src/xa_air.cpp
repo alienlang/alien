@@ -2071,7 +2071,8 @@ template <typename A = AlVal, typename B = AlVal>
       al_equal(f, "immutable") ||
       al_equal(f, "unique") ||
       al_equal(f, "young") ||
-      al_equal(f, "noescape"));
+      al_equal(f, "noescape") ||
+      al_equal(f, "nogc-imm"));
   } else if (al_is_pair(f) && xa_air_proper_list_p(f)) {
     const auto hd = al_head(f);
     const auto n = xa_list_len(f);

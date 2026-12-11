@@ -1,0 +1,249 @@
+;;; examples/alien_os/desktop/desktop_core_wasm.aln -- Lean cold-boot !ffi wasm32-web kernel
+;;; module for the zero-server T3-Wasm AlienOS Desktop Shell (zero os_fs_* dependencies).
+;;;
+;;; Exposes the exact 3 normative Section 10.1 / 10.2 stateful kernel ABI entry points
+;;; (`os_k_boot`, `os_k_exec`, `os_k_read`) over GC-rooted kernel state (`ffi-state-get` /
+;;; `ffi-state-set`). Live AlienFS persistence (`fs_mode=live`, `host_fs_*`, `afs_*`) is
+;;; served by the lazy companion `alien_fs_kernel.wasm` (built from `desktop_wasm.aln`).
+
+(import result :as res)
+(import os_ui_json_lite :as json)
+(import os_sys :as y)
+(import os_consent :as con)
+(import os_ui_svc_state :as svc)
+(import os_ui_svc_io :as svcio)
+(import os_ui_service :as uisvc)
+(import os_ui_session_sm :as ssm)
+(import os_ui_svc_wm :as dwm)
+
+;; Write byte string s into host linear memory out-ptr/out-cap; returns written len or (-1 - len) on resize.
+(def- write-out ((s str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (cond
+      ((or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr))) -1)
+      ((fx< out-cap n) (fx- -1 n))
+      (t (progn (ffi-write-bytes out-ptr out-cap s) n)))))
+
+;; Encode host service op string to Lean-verified SSM op class (1..5).
+(def- host-op-kind ((op str)) -> i64
+  (cond
+    ((equal op "ui_host_visibility") (ssm/SSM-OP-VISIBILITY))
+    ((equal op "ui_host_present") (ssm/SSM-OP-PRESENT))
+    ((equal op "ui_host_sak") (ssm/SSM-OP-SAK))
+    ((equal op "ui_host_input") (ssm/SSM-OP-INPUT))
+    (t (ssm/SSM-OP-AUTHORITY))))
+
+;; Boot the lean cold-boot T3-Wasm desktop kernel service (delegates pure init to os_ui_svc_wm & os_ui_session_sm).
+(def os-k-boot ((boot-id i64) (flags i64) (man-ptr any) (man-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< out-cap 0) (fx< man-len 0) (not (dwm/safe-id-p boot-id 1))
+         (and (fx> out-cap 0) (ffi-ptr-null? out-ptr)) (and (fx> man-len 0) (ffi-ptr-null? man-ptr))) -1)
+    ((fx> man-len 524288) -3)
+    (t
+     (let ((pr (json/parse-unique-capped (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)) 16)))
+       (if (or (not (car pr)) (not (mapp (cdr pr)))) -2
+         (let ((br (dwm/boot-desktop-state-core (ffi-state-get) boot-id flags (cdr pr))))
+           (if (fixnump br) br
+             (progn (ffi-state-set (car br)) (write-out (cdr br) out-ptr out-cap)))))))))
+
+;; True when a ui_host_input JSON args value carries valid typed normalized input fields.
+(def- valid-host-input-args-p ((args any)) -> bool
+  (let ((v (cond ((vecp args) args) ((pairp args) (apply vec args)) (t (vec)))))
+    (and (fx>= (vec-len v) 5) (stringp (vec-ref v 0))
+         (not (null (member (vec-ref v 0) '("PTR-DOWN" "PTR-UP" "PTR-MOVE" "PTR-RETIRE" "KEY-DOWN" "KEY-UP" "SAK" "REGAIN"))))
+         (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3)) (fixnump (vec-ref v 4))
+         (or (fx< (vec-len v) 6) (stringp (vec-ref v 5))))))
+
+;; Build standard ui_host_* service envelope reply map.
+(def- host-svc-reply ((g (map str any)) (rid i64) (status str) (committed bool) (res-m (map str any)))
+    -> (pair (map str any) i64)
+  (let ((m0 (map "ui_version" 1 "req_id" rid "status" status "committed" committed "result" res-m)))
+    (dwm/put-host-resp g (json/stringify (if (equal status "OK") m0 (put m0 "code" status))))))
+
+;; Finalize a routed ui_host_input execution after os-ui-service-k-exec rate/replay checks.
+(def- finish-routed-host-input ((g (map str any)) (sv1 uisvc/UiServiceState) (ex-js str) (rid i64)
+                                (is-replay bool) (body-obj any)) -> (pair (map str any) i64)
+  (let* ((epr (json/parse-capped ex-js 16))
+         (st-code (if (and (car epr) (mapp (cdr epr))) (dwm/jm-str (cdr epr) "status" "") ""))
+         (cur-cnt (get g "input_count")) (kst1 (uisvc/uiservicestate-kst sv1))
+         (foc (if (null kst1) nil (svc/uikernelstate-focus kst1)))
+         (fsid (if (null foc) 0 (svc/kernelfocusrecord-surface foc)))
+         (fdom (if (null foc) 0 (svc/kernelfocusrecord-dom foc)))
+         (routed (and (not (null kst1)) (not (dwm/fenced-p g (dwm/kst-sa kst1))) (equal (dwm/jm-str g "overlay_mode" "none") "none") (fx> fsid 0)))
+         (g0 (put g "svc" sv1)))
+    (cond
+      ((equal st-code "OK") (dwm/put-host-resp (if is-replay g0 (put g0 "input_count" (fx+ cur-cnt 1))) ex-js))
+      ((equal st-code "ERR_NOSYS")
+       (let ((args (if (and (mapp body-obj) (has body-obj "args")) (get body-obj "args") nil)))
+         (cond
+           ((not (valid-host-input-args-p args))
+            (host-svc-reply g0 rid "ERR_ARG" t (map "code" "ERR_ARG" "detail" "invalid ui_host_input args")))
+           (is-replay
+            (host-svc-reply g0 rid "OK" t (map "accepted" t "replayed" t "input_count" cur-cnt
+                                               "routed" (json/json-false) "focused_dom" 0 "focused_sid" 0)))
+           (t
+            (let ((cnt (fx+ cur-cnt 1)))
+              (host-svc-reply (put g0 "input_count" cnt) rid "OK" t
+                              (map "accepted" t "input_count" cnt
+                                   "routed" (if routed t (json/json-false))
+                                   "focused_dom" (if routed fdom 0) "focused_sid" (if routed fsid 0))))))))
+      (t (dwm/put-host-resp g0 ex-js)))))
+
+;; Execute an authenticated ui_host_* service envelope (clock & framed_ro gated by os_ui_session_sm).
+(def- exec-host-service ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((sv (get g "svc")) (kst0 (uisvc/uiservicestate-kst sv)))
+    (if (null kst0) (dwm/put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "unbooted kst")))
+      (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (now-ms (dwm/jm-i64 m "now_ms" cur-now))
+             (wall-ms (dwm/jm-i64 m "wall_ms" (svc/uikernelstate-wall-ms kst0)))
+             (rid (dwm/jm-i64 m "req_id" 1)) (body (dwm/jm-str m "body" "{}"))
+             (bpr (json/parse-unique-capped body 16))
+             (bobj (if (and (car bpr) (mapp (cdr bpr))) (cdr bpr) nil))
+             (op (if (not (null bobj)) (dwm/jm-str bobj "op" "") "")))
+        (cond
+          ((or (not (dwm/safe-id-p rid 1))
+               (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms wall-ms) 1)))
+           (host-svc-reply g rid "ERR_ARG" nil (map "code" "ERR_ARG" "detail" "invalid clock or id")))
+          ((not (fx= (ssm/os-ui-ssm-host-op-allowed (if (get g "framed_ro") 1 0) (host-op-kind op)) 1))
+           (host-svc-reply g rid "ERR_STATE" t (map "code" "ERR_STATE" "detail" "framed_ro refuses host op")))
+          (t
+           (let* ((prev-ls (con/scanoutauthority-lock-state (dwm/kst-sa kst0)))
+                  (sv0 (uisvc/os-ui-service-update-kst sv (svcio/os-ui-svc-set-time kst0 now-ms wall-ms)))
+                  (eps0 (uisvc/uiservicestate-endpoints sv0))
+                  (is-replay (fx<= rid (if (has eps0 "host") (uisvc/uiendpointstate-hwm-req-id (get eps0 "host")) 0)))
+                  (env (uisvc/make-uienvelope "host" (dwm/jm-i64 m "inc" 1)
+                         (y/make-principal (get g "boot_id") "host" (dwm/jm-i64 m "gen" 1))
+                         rid body (dwm/jm-i64 m "move_id" 0) (dwm/jm-bool m "minimal" nil)))
+                  (ex (uisvc/os-ui-service-k-exec sv0 env)) (ex-js (uisvc/uiexecout-json ex))
+                  (sv1 (uisvc/uiexecout-svc ex))
+                  (sak-ok (and (not is-replay) (equal op "ui_host_sak") (not (uisvc/uiexecout-clean-err ex))
+                               (let ((epr (json/parse-capped ex-js 16)))
+                                 (and (car epr) (mapp (cdr epr)) (equal (dwm/jm-str (cdr epr) "status" "") "OK"))))))
+             (cond
+               ((equal op "ui_host_input") (finish-routed-host-input g sv1 ex-js rid is-replay bobj))
+               (sak-ok (dwm/put-host-resp (dwm/run-sak-lock-barrier-core g sv1 prev-ls) ex-js))
+               (t (dwm/put-host-resp (put g "svc" sv1) ex-js))))))))))
+
+;; Handle an explicit app deferred read request.
+(def- exec-app-k-read ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((sv (get g "svc")) (kst (uisvc/uiservicestate-kst sv))
+         (ep (dwm/jm-str m "ep" "")) (inc (dwm/jm-i64 m "inc" 1))
+         (dom (dwm/jm-str m "dom" "")) (gen (dwm/jm-i64 m "gen" 1))
+         (rid (dwm/jm-i64 m "req_id" 1)) (hid (dwm/jm-i64 m "k_read_id" 0)))
+    (cond
+      ((null kst) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "unbooted"))
+      ((dwm/host-handle-p hid) (dwm/app-err g ep inc dom gen rid "ERR_PERM" "app cannot read host handle"))
+      ((not (has (get g "app_handles") hid)) (dwm/app-err g ep inc dom gen rid "ERR_PRINCIPAL" "unknown app handle"))
+      (t
+       (let* ((rec (get (get g "app_handles") hid)) (h-resp-id (vec-ref rec 4)))
+         (cond
+           ((or (not (equal (vec-ref rec 0) ep)) (not (fx= (vec-ref rec 1) inc))
+                (not (equal (vec-ref rec 2) dom)) (not (fx= (vec-ref rec 3) gen)))
+            (dwm/app-err g ep inc dom gen rid "ERR_PRINCIPAL" "cross-endpoint handle read refused"))
+           ((dwm/fenced-p g (dwm/kst-sa kst)) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "deferred read fenced"))
+           ((or (vec-ref rec 5) (fx<= h-resp-id 0)) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "unreadable handle"))
+           (t
+            (let ((rr (uisvc/os-ui-service-k-read sv ep inc (y/make-principal (get g "boot_id") dom gen) h-resp-id)))
+              (if (res/err-p rr)
+                (dwm/app-err g ep inc dom gen rid "ERR_PRINCIPAL" (res/err-err rr))
+                (dwm/put-app-handle g ep inc dom gen h-resp-id nil ""))))))))))
+
+;; Execute a non-host app service envelope (clock gated by os_ui_session_sm).
+(def- exec-app-service ((g (map str any)) (m (map str any)) (tok-ok bool)) -> (pair (map str any) i64)
+  (let* ((sv (get g "svc")) (kst0 (uisvc/uiservicestate-kst sv))
+         (ep (dwm/jm-str m "ep" "")) (inc (dwm/jm-i64 m "inc" 1))
+         (dom (dwm/jm-str m "dom" "")) (gen (dwm/jm-i64 m "gen" 1)) (rid (dwm/jm-i64 m "req_id" 1))
+         (body (dwm/jm-str m "body" "{}")) (bpr (json/parse-capped body 16))
+         (bobj (if (and (car bpr) (mapp (cdr bpr))) (cdr bpr) (map)))
+         (op (dwm/jm-str bobj "op" "")))
+    (cond
+      ((null kst0) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "unbooted"))
+      ((and (fx>= (len op) 4) (equal (sub op 0 4) "afs_"))
+       (dwm/app-err g ep inc dom gen rid "ERR_STATE" "afs_* requires alien_fs_kernel.wasm"))
+      (t
+       (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
+              (req-now (dwm/jm-i64 m "now_ms" cur-now)) (req-wall (dwm/jm-i64 m "wall_ms" cur-wall))
+              (now-ms (ssm/os-ui-ssm-clock-next-now (if tok-ok 1 0) cur-now req-now))
+              (wall-ms (if tok-ok req-wall cur-wall)))
+         (if (or (not (dwm/safe-id-p rid 1))
+                 (and tok-ok (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now req-now req-wall) 1))))
+           (dwm/put-app-handle g ep inc dom gen 0 t
+             (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_ARG" "code" "ERR_ARG"
+                                  "committed" nil "result" (map "code" "ERR_ARG" "detail" "invalid clock or id"))))
+           (let* ((kst-t0 (if tok-ok (svcio/os-ui-svc-set-time kst0 now-ms wall-ms) kst0))
+                  (sv0 (if tok-ok (uisvc/os-ui-service-update-kst sv kst-t0) sv))
+                  (env (uisvc/make-uienvelope ep inc (y/make-principal (get g "boot_id") dom gen) rid
+                         body (dwm/jm-i64 m "move_id" 0) (dwm/jm-bool m "minimal" nil)))
+                  (ex (uisvc/os-ui-service-k-exec sv0 env))
+                  (g1 (put g "svc" (uisvc/uiexecout-svc ex))))
+             (dwm/put-app-handle g1 ep inc dom gen (uisvc/uiexecout-resp-id ex) (uisvc/uiexecout-clean-err ex) (uisvc/uiexecout-json ex)))))))))
+
+;; Execute one JSON request envelope through os_ui_service (or host_token-authenticated host_ctrl / ui_host_*).
+(def os-k-exec ((req-ptr any) (req-len i64)) -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (cond
+      ((or (null g) (not (get g "booted"))) -5)
+      ((or (fx<= req-len 0) (fx> req-len 524288) (ffi-ptr-null? req-ptr)) -1)
+      (t
+       (let ((pr (json/parse-unique-capped (ffi-read-str req-ptr req-len) 16)))
+         (if (or (not (car pr)) (not (mapp (cdr pr)))) -2
+           (let* ((m (cdr pr))
+                  (is-host (or (equal (dwm/jm-str m "ep" "") "host") (equal (dwm/jm-str m "dom" "") "host")))
+                  (tok-ok (equal (dwm/jm-str m "host_token" "") (get g "host_token")))
+                  (rp (cond
+                        ((and is-host (not tok-ok))
+                         (dwm/put-app-handle g "" 0 "" 0 0 t
+                           (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM" "detail" "invalid host_token"))))
+                        ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl"))) (dwm/exec-host-ctrl-core g (get m "host_ctrl")))
+                        (is-host (exec-host-service g m))
+                        ((has m "k_read_id") (exec-app-k-read g m))
+                        (t (exec-app-service g m tok-ok)))))
+             (ffi-state-set (car rp))
+             (cdr rp))))))))
+
+;; Read a previously committed response by unguessable MAC handle.
+(def os-k-read ((req-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (cond
+      ((or (null g) (not (get g "booted"))) -5)
+      ((or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr))) -1)
+      ((fx<= req-id 0) -2)
+      ((dwm/host-handle-p req-id)
+       (cond
+         ((has (get g "fb_slices") req-id)
+          (let* ((sr (get (get g "fb_slices") req-id)) (off (vec-ref sr 0)) (cnt (vec-ref sr 1))
+                 (fb (get g "fb")) (fl (len fb)))
+            (cond
+              ((or (not (fx= (vec-ref sr 2) (get g "sub_id"))) (not (fx= (vec-ref sr 3) (get g "auth_gen")))
+                   (fx< off 0) (fx< cnt 0) (fx> (fx+ off cnt) fl))
+               (write-out (json/stringify (map "ok" nil "code" "ERR_STALE" "detail" "slice superseded")) out-ptr out-cap))
+              ((and (fx= off 0) (fx= cnt fl)) (write-out fb out-ptr out-cap))
+              (t (write-out (sub fb off (fx+ off cnt)) out-ptr out-cap)))))
+         ((not (has (get g "host_resps") req-id)) -2)
+         (t (write-out (get (get g "host_resps") req-id) out-ptr out-cap))))
+      ((not (has (get g "app_handles") req-id)) -2)
+      (t
+       (let* ((rec (get (get g "app_handles") req-id))
+              (resp-id (vec-ref rec 4)))
+         (if (or (vec-ref rec 5) (fx<= resp-id 0))
+           (write-out (vec-ref rec 6) out-ptr out-cap)
+           (let* ((sv (get g "svc"))
+                  (kst (uisvc/uiservicestate-kst sv)))
+             (cond
+               ((null kst) -5)
+               ((dwm/fenced-p g (dwm/kst-sa kst))
+                (write-out (json/stringify (map "ui_version" 1 "req_id" resp-id "status" "ERR_STATE" "code" "ERR_STATE" "committed" t)) out-ptr out-cap))
+               (t
+                (let ((rr (uisvc/os-ui-service-k-read sv (vec-ref rec 0) (vec-ref rec 1)
+                                                      (y/make-principal (get g "boot_id") (vec-ref rec 2) (vec-ref rec 3)) resp-id)))
+                  (if (res/err-p rr)
+                    (write-out (json/stringify (map "ui_version" 1 "req_id" resp-id "status" "ERR_PRINCIPAL" "code" "ERR_PRINCIPAL" "detail" (res/err-err rr))) out-ptr out-cap)
+                    (write-out (res/ok-val rr) out-ptr out-cap))))))))))))
+
+(export-c "os_k_boot" os-k-boot
+  ((boot-id i64) (flags i64) (man-ptr c-ptr) (man-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_k_exec" os-k-exec
+  ((req-ptr c-ptr) (req-len i64)) -> i64)
+
+(export-c "os_k_read" os-k-read
+  ((req-id i64) (out-ptr c-ptr) (out-cap i64)) -> i64)

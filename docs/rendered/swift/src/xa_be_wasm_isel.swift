@@ -302,7 +302,13 @@ func xaBeWasmOp(_ op: Any?, _ want: Any?, _ boxed: Any?, _ fx: Any?, _ mc: Any?,
                 let srm = fx["slot-res"]
                 let sk = (srm == nil ? nil : srm[a1])
                 if sk != nil {
-                    return (xaBeWasmConv(126, want, xaObjWasmMem(41, 3, 8 * sk, xaObjWasmLocalGet(fx["tsb"], acc))), mc)
+                    let rm = fx["rslot-m"]
+                    let rf = (rm == nil ? nil : rm[sk])
+                    return (xaBeWasmConv(
+                        126,
+                        want,
+                        (rf != nil ? xaObjWasmCall(rf, acc) : xaObjWasmMem(41, 3, 8 * sk, xaObjWasmLocalGet(fx["tsb"], acc)))
+                    ), mc)
                 } else {
                     return (xaBeWasmConv(xaBeWasmLvt(a1, fx), want, xaObjWasmLocalGet(xaBeWasmLoc(a1, fx), acc)), mc)
                 }
@@ -371,12 +377,19 @@ func xaBeWasmSet(_ name: Any?, _ from: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
     let srm = fx["slot-res"]
     let sk = (srm == nil ? nil : srm[name])
     if sk != nil {
-        let ta = fx["ta"]
-        let __th_1 = xaBeWasmConv(from, 126, acc)
-        let __th_2 = xaObjWasmLocalSet(ta, __th_1)
-        let __th_3 = xaObjWasmLocalGet(fx["tsb"], __th_2)
-        let __th_4 = xaObjWasmLocalGet(ta, __th_3)
-        return xaObjWasmMem(55, 3, 8 * sk, __th_4)
+        let wm = fx["wslot-m"]
+        let wf = (wm == nil ? nil : wm[sk])
+        let a0 = xaBeWasmConv(from, 126, acc)
+        if wf != nil {
+            return xaObjWasmCall(wf, a0)
+        } else {
+            let ta = fx["ta"]
+            let __th_1 = a0
+            let __th_2 = xaObjWasmLocalSet(ta, __th_1)
+            let __th_3 = xaObjWasmLocalGet(fx["tsb"], __th_2)
+            let __th_4 = xaObjWasmLocalGet(ta, __th_3)
+            return xaObjWasmMem(55, 3, 8 * sk, __th_4)
+        }
     } else {
         return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc))
     }
@@ -740,14 +753,20 @@ func xaBeWasmSpill(_ names: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
             return xaBeWasmSpill(names.1, fx, acc)
         } else {
             let k = fx["slots"][nm]
+            let wm = fx["wslot-m"]
+            let wf = (wm == nil ? nil : wm[k])
             return xaBeWasmSpill(
                 names.1,
                 fx,
                 ({
-                    let __th_1 = acc
-                    let __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
-                    let __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
-                    return xaObjWasmMem(55, 3, 8 * k, __th_3)
+                    if wf != nil {
+                        return xaObjWasmCall(wf, xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), acc))
+                    } else {
+                        let __th_1 = acc
+                        let __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
+                        let __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
+                        return xaObjWasmMem(55, 3, 8 * k, __th_3)
+                    }
                 }())
             )
         }
@@ -765,14 +784,20 @@ func xaBeWasmReload(_ names: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
             return xaBeWasmReload(names.1, fx, acc)
         } else {
             let k = fx["slots"][nm]
+            let rm = fx["rslot-m"]
+            let rf = (rm == nil ? nil : rm[k])
             return xaBeWasmReload(
                 names.1,
                 fx,
                 ({
-                    let __th_1 = acc
-                    let __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
-                    let __th_3 = xaObjWasmMem(41, 3, 8 * k, __th_2)
-                    return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+                    if rf != nil {
+                        return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), xaObjWasmCall(rf, acc))
+                    } else {
+                        let __th_1 = acc
+                        let __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
+                        let __th_3 = xaObjWasmMem(41, 3, 8 * k, __th_2)
+                        return xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+                    }
                 }())
             )
         }
