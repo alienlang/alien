@@ -487,15 +487,14 @@
            (mag (i64-vec-ref sm 6)))
       (bd/bool-st-sign! s sm mag)))
 
-  ;; Decodes sign bit for a known magnitude in registers (exact range==255 0-ULP parity, zero norm lookup).
+  ;; Decodes sign bit for a known magnitude in registers (exact upstream libwebp VP8GetSigned unconditional 1-bit shift).
   (def- finish-mag-sign! ((st !i64-vec) (pos i64) (val i64) (rng i64) (bits i64) (mag i64)) -> !i64-vec
     (let* ((sp (fxshr (fx+ rng 1) 1))
            (bsp (fxshl sp bits))
            (neg (fx>= val bsp))
            (r1 (if neg (fx- rng sp) sp))
-           (v1 (if neg (fx- val bsp) val))
-           (sh (fx- 1 (fxshr r1 7))))
-      (store-bool-st! st pos v1 (fxshl r1 sh) (fx- bits sh) 0 (if neg (fx- 0 mag) mag))))
+           (v1 (if neg (fx- val bsp) val)))
+      (store-bool-st! st pos v1 (fxshl r1 1) (fx- bits 1) 0 (if neg (fx- 0 mag) mag))))
 
   ;; Slow EOF-safe fallback for magnitude >= 2 + sign bit operating on st[0..6].
   (def- decode-mag-ge2-slow! ((s str) (st !i64-vec) (probs u8-vec) (pbase i64) (t0 Vp8Tables)) -> !i64-vec
@@ -693,12 +692,11 @@
                 (neg# (fx>= v3# bsp#))
                 (r4# (if neg# (fx- r3# sp#) sp#))
                 (v4# (if neg# (fx- v3# bsp#) v3#))
-                (sh# (fx- 1 (fxshr r4# 7)))
                 (c# (if neg# (fx- 0 dq#) dq#))
                 (dst# (if (fx= ,bidx 24) 8 (fx+ 64 (fxshl ,bidx 4)))))
            (parse-mb-blocks-fast! ,s (i64-vec-set ,mbst (fx+ dst# (zz-inl ,n)) c#) ,probs ,norm256 ,t0 ,dq-f
                                   (fxor ,bidx (fxor (fxshl (fx+ ,n 1) 8) 1507328))
-                                  ,pos v4# (fxshl r4# sh#) (fx- bi3# sh#)))
+                                  ,pos v4# (fxshl r4# 1) (fx- bi3# 1)))
          (parse-mb-ge2! ,s ,mbst ,probs ,norm256 ,t0 ,dq-f ,bidx ,n ,pbase ,pos v3# r3# bi3#))))
 
   ;; Cold tail-called EOF fallback for mid-block slow residual decoding (keeps parse-mb-blocks-fast! 100% call-free!).

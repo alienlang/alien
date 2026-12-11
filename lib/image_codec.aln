@@ -46,7 +46,7 @@
 
   ;; Projects codec limits onto the shared Netpbm decoder's raster checks.
   (def codec-image-limits ((lim CodecLimits)) -> img/ImageLimits
-    (img/image-limits (codeclimits-max-width lim) (codeclimits-max-height lim)
+    (img/image-limits-i64 (codeclimits-max-width lim) (codeclimits-max-height lim)
                       (codeclimits-max-pixels lim) (codeclimits-max-bytes lim)))
 
   ;; Reads a little-endian word from a caller-validated two-byte span.
