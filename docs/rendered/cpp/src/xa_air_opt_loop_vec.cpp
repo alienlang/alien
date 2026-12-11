@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -214,6 +214,12 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -264,8 +270,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -383,7 +388,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -512,6 +522,10 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_lv_done_vhs(auto done, auto vhs);
 [[nodiscard]] AlVal xa_air_opt_lv_st_fmm(auto name, auto win, auto exit);
 [[nodiscard]] AlVal xa_air_opt_lv_st_fn(auto name, auto body, auto back);
+[[nodiscard]] AlVal xa_air_opt_lv_st_sar_ovf_ok_p();
+[[nodiscard]] AlVal xa_air_opt_lv_st_vsum_dom_ok_p();
+[[nodiscard]] AlVal xa_air_opt_loop_idx_sar_u_base(auto a, auto iv, auto fx);
+[[nodiscard]] AlVal xa_air_opt_loop_lin_sar_u(auto x, auto iv, auto fx);
 
 /// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
 /// either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
@@ -7483,8 +7497,8 @@ inline std::string al_string_downcase(std::string s) {
   return al_cat("  (func ", name, " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n", "      (jump (hdr d (i 0))))\n", "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", body, "    (block st ()\n", "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xm f64) (l.fmul xa k))\n", "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n", "      (jump (lat dv)))\n", "    (block lat ((mv val ((kind f64-vec))))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump ", back, "))\n", "    (block done ()\n", "      (ret dv)))\n");
 }
 
-/// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
-/// min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+/// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+/// min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
 [[nodiscard]] AlVal xa_air_opt_lv_st_checks(auto m) {
   return xa_air_opt_licm_st_fails(
     al_list(
@@ -7516,9 +7530,133 @@ inline std::string al_string_downcase(std::string s) {
       xa_air_opt_licm_st_check(
         (xa_air_opt_loop_st_n(m, "lp_fcache", "v.min") == int64_t{1}),
         "loop-vec-fmm-cache"
-      )
+      ),
+      xa_air_opt_licm_st_check(xa_air_opt_lv_st_sar_ovf_ok_p(), "loop-sar-u-ovf-kept"),
+      xa_air_opt_licm_st_check(xa_air_opt_lv_st_vsum_dom_ok_p(), "vsum-jump-dom-kept")
     ),
     nullptr
   );
+}
+
+/// Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_st_sar_ovf_ok_p() {
+  const auto s = "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))";
+  const auto m0 = al_tail(xa_air_parse_mod(al_head(xa_std_parse_lisp(s))));
+  const auto f1 = xa_air_opt_loop_fn(al_head(xa_air_mod_funcs(m0)));
+  return (xa_air_opt_loop_st_count(
+    xa_air_fn_blocks(f1),
+    int64_t{0},
+    al_len(xa_air_fn_blocks(f1)),
+    al_sym("loop-header"),
+    int64_t{0}
+  ) == int64_t{1});
+}
+
+/// Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_st_vsum_dom_ok_p() {
+  const auto s = "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))";
+  const auto m0 = al_tail(xa_air_parse_mod(al_head(xa_std_parse_lisp(s))));
+  const auto f0 = al_head(xa_air_mod_funcs(m0));
+  const auto f1 = xa_air_opt_licm_vsum_fn(f0);
+  const auto m1 = xa_air_mk_mod(
+    xa_air_mod_name(m0),
+    xa_air_mod_attrs(m0),
+    xa_air_mod_data(m0),
+    al_list(f1)
+  );
+  return al_and(al_eq(f1, f0), [&]() -> AlVal { return al_head(xa_air_verify_mod(m1)); });
+}
+
+/// Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+/// constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+[[nodiscard]] AlVal xa_air_opt_loop_idx_sar_u(auto i, auto iv, auto fx) {
+  const auto op = xa_air_opt_loop_def_op(i, fx);
+  const auto as = xa_air_opt_loop_def_args(i, fx);
+  if (!(xa_list_len(as) == int64_t{2})) {
+    return nullptr;
+  } else if (al_equal(op, "l.sar") && al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, as)), int64_t{3})) {
+    return xa_air_opt_loop_lin_sar_u(al_nth(int64_t{0}, as), iv, fx);
+  } else if (al_equal(op, "l.add") || al_equal(op, "l.sub")) {
+    const auto sub_p = al_equal(op, "l.sub");
+    const auto a0 = al_nth(int64_t{0}, as);
+    const auto a1 = al_nth(int64_t{1}, as);
+    const auto k0 = xa_air_opt_loop_imm(a0);
+    const auto k1 = xa_air_opt_loop_imm(a1);
+    const auto sr = [&]() -> AlVal {
+      if (al_is_int(k1) && (k1 >= int64_t{-1048576}) && (k1 <= int64_t{1048576})) {
+        return al_cons(a0, al_if(al_truthy(sub_p), [&]() { return (int64_t{0} - k1); }, [&]() { return k1; }));
+      } else if ((!al_truthy(sub_p)) &&
+        al_is_int(k0) &&
+        (k0 >= int64_t{-1048576}) &&
+        (k0 <= int64_t{1048576})) {
+        return al_cons(a1, k0);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto base = al_if(al_is_null(sr), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_idx_sar_u_base(al_head(sr), iv, fx); });
+    if (al_is_null(base)) {
+      return nullptr;
+    } else {
+      return al_list(int64_t{1}, nullptr, nullptr, al_fx_add(al_nth(int64_t{3}, base), al_tail(sr)));
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_idx_sar_u_base(auto a, auto iv, auto fx) {
+  const auto as = xa_air_opt_loop_def_args(a, fx);
+  if (al_equal(xa_air_opt_loop_def_op(a, fx), "l.sar") &&
+    (xa_list_len(as) == int64_t{2}) &&
+    al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, as)), int64_t{3})) {
+    return xa_air_opt_loop_lin_sar_u(al_nth(int64_t{0}, as), iv, fx);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+/// unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+[[nodiscard]] AlVal xa_air_opt_loop_lin_sar_u(auto x, auto iv, auto fx) {
+  const auto op = xa_air_opt_loop_def_op(x, fx);
+  const auto as = xa_air_opt_loop_def_args(x, fx);
+  const auto sub_p = al_equal(op, "l.sub");
+  if (!((al_equal(op, "l.add") || al_truthy(sub_p)) && (xa_list_len(as) == int64_t{2}))) {
+    return nullptr;
+  } else {
+    const auto a0 = al_nth(int64_t{0}, as);
+    const auto a1 = al_nth(int64_t{1}, as);
+    const auto k0 = xa_air_opt_loop_imm(a0);
+    const auto k1 = xa_air_opt_loop_imm(a1);
+    const auto pn = al_at_c<1>(iv);
+    const auto k = [&]() -> AlVal {
+      if (al_is_int(k1) && al_truthy(xa_air_opt_loop_x_p(a0, pn, true, fx))) {
+        if (al_truthy(sub_p)) {
+          return (int64_t{0} - k1);
+        } else {
+          return k1;
+        }
+      } else if ((!al_truthy(sub_p)) && al_is_int(k0) && al_truthy(xa_air_opt_loop_x_p(a1, pn, true, fx))) {
+        return k0;
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_int(k) && ((k & int64_t{7}) == int64_t{0})) {
+      const auto q = al_shr(k, int64_t{3});
+      if ((q >= int64_t{-1048576}) && (q <= int64_t{1048576})) {
+        return al_list(int64_t{1}, nullptr, nullptr, q);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
 }
 

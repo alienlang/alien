@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -32,7 +30,8 @@ function al_idx(i: any): number { // integer index (BigInt) -> JS Number for arr
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -1842,9 +1841,12 @@ export function xaAirOptLoopLin1(a: unknown, b: unknown, lp: unknown, iv: unknow
  */
 export function xaAirOptLoopIdx(i: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const l = xaAirOptLoopLin(i, sym("u"), lp, iv, fx, 0n);
+  const su = (al_truthy(al_vec_ref(iv, 2n)) ? xaAirOptLoopIdxSarU(i, iv, fx) : null);
   const sa = xaAirOptLoopDefArgs(i, fx);
   if ((!(l === null))) {
     return [l, sym("u"), null];
+  } else if ((!(su === null))) {
+    return [su, sym("u"), null];
   } else if ((!(al_truthy(al_vec_ref(iv, 2n))))) {
     return null;
   } else if ((al_equal(xaAirOptLoopDefOp(i, fx), "l.sar") && al_equal(nth(1n, sa), [sym("imm-i"), 3n]))) {
@@ -2169,7 +2171,7 @@ export function xaAirOptLoopBceCond(cks: unknown, fcks: unknown, wf: unknown, lp
   const b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(al_vec_ref(dk, 3n)), fx);
   const ml = xaAirOptLoopMat(al_vec_ref(iv, 4n), lp, fx, am, tail(b0), 0n);
   const le = ((ml === null) ? null : xaAirOptLoopLeff(iv, head(ml), [null, null, tail(ml)], fx, null));
-  if ((le === null)) {
+  if (((le === null) || al_truthy(xaAirOptLoopShortTripP(head(le), iv, fx, c)))) {
     return null;
   } else {
     const lim = head(le);
@@ -2645,12 +2647,30 @@ export function xaAirOptLoopSetRtP(rtn: unknown): unknown {
             (
               al_equal(rtn, "rt_fbip_u8_vec_set") ||
               (
-                al_equal(rtn, "rt_b_i64_vec_set") ||
+                al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
                 (
-                  al_equal(rtn, "rt_b_f64_vec_set") ||
+                  al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
                   (
-                    al_equal(rtn, "rt_b_i32_vec_set") ||
-                    (al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_b_u8_vec_set"))
+                    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+                    (
+                      al_equal(rtn, "rt_b_i64_vec_set") ||
+                      (
+                        al_equal(rtn, "rt_b_f64_vec_set") ||
+                        (
+                          al_equal(rtn, "rt_b_i32_vec_set") ||
+                          (
+                            al_equal(rtn, "rt_b_f32_vec_set") ||
+                            (
+                              al_equal(rtn, "rt_b_u8_vec_set") ||
+                              (
+                                al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+                                (al_equal(rtn, "rt_b_u8_vec_set_u32") || al_equal(rtn, "rt_b_u8_vec_set_u56"))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
                   )
                 )
               )

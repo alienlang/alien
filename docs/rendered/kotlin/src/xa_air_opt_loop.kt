@@ -2014,10 +2014,14 @@ fun xaAirOptLoopLin1(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): A
 // shifted left by 3); else nil.
 fun xaAirOptLoopIdx(i: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
     val l = xaAirOptLoopLin(i, "u", lp, iv, fx, 0L)
+    val su = if (iv[2] != null) xaAirOptLoopIdxSarU(i, iv, fx) else null
     val sa = xaAirOptLoopDefArgs(i, fx)
     when {
         l != null -> {
             return listOf(l, "u", null)
+        }
+        su != null -> {
+            return listOf(su, "u", null)
         }
         !(iv[2] != null) -> {
             return null
@@ -2350,7 +2354,7 @@ fun xaAirOptLoopBceCond(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, fx:
     val b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
     val ml = xaAirOptLoopMat(iv[4], lp, fx, am, b0.second, 0L)
     val le = if (ml == null) null else xaAirOptLoopLeff(iv, ml.first, listOf(null, null, ml.second), fx, null)
-    if (le == null) {
+    if (le == null || xaAirOptLoopShortTripP(le.first, iv, fx, c) != null) {
         return null
     } else {
         val lim = le.first
@@ -2961,11 +2965,17 @@ fun xaAirOptLoopSetRtP(rtn: Any?): Any? {
             rtn == "rt_fbip_i32_vec_set" ||
             rtn == "rt_fbip_f32_vec_set" ||
             rtn == "rt_fbip_u8_vec_set" ||
+            rtn == "rt_fbip_u8_vec_set_u16" ||
+            rtn == "rt_fbip_u8_vec_set_u32" ||
+            rtn == "rt_fbip_u8_vec_set_u56" ||
             rtn == "rt_b_i64_vec_set" ||
             rtn == "rt_b_f64_vec_set" ||
             rtn == "rt_b_i32_vec_set" ||
             rtn == "rt_b_f32_vec_set" ||
-            rtn == "rt_b_u8_vec_set"))
+            rtn == "rt_b_u8_vec_set" ||
+            rtn == "rt_b_u8_vec_set_u16" ||
+            rtn == "rt_b_u8_vec_set_u32" ||
+            rtn == "rt_b_u8_vec_set_u56"))
 }
 
 // Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto
