@@ -17,7 +17,7 @@
     "alien_flags": "-O2 --verify-ir",
     "trials": 7,
     "before_trials": 3,
-    "order": "ABBA interleaved after 1 warmup"
+    "order": "forward/reverse interleaved (A,B,C / C,B,A; A,B,C,D / D,C,B,A for xxh64) after 1 warmup; BEFORE runs separately (default 3 trials; set U64_BENCH_BEFORE_TRIALS=7 for matched-N)"
   },
   "benchmarks": {
     "sm64": {
@@ -175,7 +175,7 @@
           12.605
         ],
         "median_ms": 14.149,
-        "iqr_ms": 2.208,
+        "iqr_ms": 2.207,
         "min_ms": 12.51,
         "max_ms": 16.453
       },
