@@ -3320,6 +3320,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             "zerogapcg",
             xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", vec![
+            repo,
+            need_cd,
+            "r434fe",
+            xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", None),
+            env_s
         ])
     ]
 }

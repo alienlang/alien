@@ -4845,6 +4845,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", nullptr),
         env_s,
       }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "r434-frontend-soundness-hygiene",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "r434fe",
+        xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nullptr),
+        env_s,
+      }
     )
   );
 }

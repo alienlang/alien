@@ -3716,6 +3716,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
                 xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", nil),
                 envS
             ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "r434-frontend-soundness-hygiene",
+            "",
+            [
+                repo,
+                needCd,
+                "r434fe",
+                xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nil),
+                envS
+            ]
         )
     ]
 }
