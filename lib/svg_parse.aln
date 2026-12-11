@@ -215,17 +215,18 @@
         (bind (ok v np) (m/parse-f64-scan s 0 n)
           (if (not ok)
             default-val
-            (let ((u (bytes-ascii-downcase (trim-ws (sub s np n)))))
-              (cond
-                ((or (equal u "") (equal u "px")) v)
-                ((equal u "%") (f64* (f64* v 0.01) ref-size))
-                ((equal u "pt") (f64* v 1.3333333333333333))
-                ((equal u "pc") (f64* v 16.0))
-                ((equal u "in") (f64* v 96.0))
-                ((equal u "cm") (f64* v 37.79527559055118))
-                ((equal u "mm") (f64* v 3.779527559055118))
-                ((equal u "em") (f64* v 16.0))
-                (t v))))))))
+            (let* ((u (bytes-ascii-downcase (trim-ws (sub s np n))))
+                   (scaled (cond
+                             ((or (equal u "") (equal u "px")) v)
+                             ((equal u "%") (f64* (f64* v 0.01) ref-size))
+                             ((equal u "pt") (f64* v 1.3333333333333333))
+                             ((equal u "pc") (f64* v 16.0))
+                             ((equal u "in") (f64* v 96.0))
+                             ((equal u "cm") (f64* v 37.79527559055118))
+                             ((equal u "mm") (f64* v 3.779527559055118))
+                             ((equal u "em") (f64* v 16.0))
+                             (t v))))
+              (if (m/f64-finite? scaled) scaled default-val)))))))
 
   ;; Parses a single finite f64 from raw, returning default-val if missing or invalid.
   (def svg-parse-f64-default ((raw str) (default-val f64)) -> f64
@@ -292,9 +293,10 @@
                 cur
                 (let* ((fname (trim-ws (sub low p op)))
                        (args (scan-num-list low (fx+ op 1) cp 8 nil))
-                       (nxt (eval-transform-fn fname args)))
-                  (if (m/mat-finite? nxt)
-                    (parse-xform-loop low (fx+ cp 1) n (m/mat-mul cur nxt) (fx- rem 1))
+                       (nxt (eval-transform-fn fname args))
+                       (prod (m/mat-mul cur nxt)))
+                  (if (and (m/mat-finite? nxt) (m/mat-finite? prod))
+                    (parse-xform-loop low (fx+ cp 1) n prod (fx- rem 1))
                     cur)))))))))
 
   ;; Parses an SVG transform="..." attribute into a composed 3x2 affine Matrix (identity on empty/malformed).
