@@ -49,7 +49,7 @@
     (remaining-uses i64)
     (submitted-sha256 str))
 
-  ;; Verify full immutable browser form/ceremony snapshot parity between Phase-1 ctx and Phase-3 live-ctx.
+  ;; Verify full immutable 22-field browser form/ceremony snapshot parity between Phase-1 ctx and Phase-3 live-ctx.
   (def- ctx-snapshot-equal-p ((a VaultBrowserCtx) (b VaultBrowserCtx)) -> bool
     (and (fx= (vaultbrowserctx-sink-ep a) (vaultbrowserctx-sink-ep b))
          (fx= (vaultbrowserctx-tab-gen a) (vaultbrowserctx-tab-gen b))
@@ -62,18 +62,50 @@
          (equal (vaultbrowserctx-top-site a) (vaultbrowserctx-top-site b))
          (equal (vaultbrowserctx-action-origin a) (vaultbrowserctx-action-origin b))
          (equal (vaultbrowserctx-action-path a) (vaultbrowserctx-action-path b))
-         (equal (vaultbrowserctx-method-is-post a) (vaultbrowserctx-method-is-post b))
-         (equal (vaultbrowserctx-top-level-frame a) (vaultbrowserctx-top-level-frame b))
-         (equal (vaultbrowserctx-doc-direct-https a) (vaultbrowserctx-doc-direct-https b))
-         (equal (vaultbrowserctx-target-visible a) (vaultbrowserctx-target-visible b))
-         (equal (vaultbrowserctx-tab-drained a) (vaultbrowserctx-tab-drained b))
+         (eq (vaultbrowserctx-method-is-post a) (vaultbrowserctx-method-is-post b))
+         (eq (vaultbrowserctx-top-level-frame a) (vaultbrowserctx-top-level-frame b))
+         (eq (vaultbrowserctx-doc-direct-https a) (vaultbrowserctx-doc-direct-https b))
+         (eq (vaultbrowserctx-target-visible a) (vaultbrowserctx-target-visible b))
+         (eq (vaultbrowserctx-tab-drained a) (vaultbrowserctx-tab-drained b))
          (fx= (vaultbrowserctx-ceremony-id a) (vaultbrowserctx-ceremony-id b))
          (equal (vaultbrowserctx-rp-id a) (vaultbrowserctx-rp-id b))
+         (equal (vaultbrowserctx-rp-challenge a) (vaultbrowserctx-rp-challenge b))
+         (eq (vaultbrowserctx-client-data-chrome-built a) (vaultbrowserctx-client-data-chrome-built b))
+         (eq (vaultbrowserctx-uv-required a) (vaultbrowserctx-uv-required b))
+         (fx= (vaultbrowserctx-max-redirects a) (vaultbrowserctx-max-redirects b))
          (fx= (vaultbrowserctx-max-redirects b) 0)))
 
-  ;; Derive canonical sink_epoch hash-id for live browser state comparison.
+  ;; Derive canonical 52-bit positive sink_epoch hash-id over ALL 22 immutable VaultBrowserCtx fields.
   (def- ctx-sink-id ((c VaultBrowserCtx)) -> i64
-    (vaultbrowserctx-sink-ep c))
+    (if (or (fx<= (vaultbrowserctx-sink-ep c) 0) (not (fx= (vaultbrowserctx-max-redirects c) 0)))
+      0
+      (let* ((raw (cat "AOSVLT-BSINK|"
+                       (str (vaultbrowserctx-sink-ep c)) "|" (str (vaultbrowserctx-tab-gen c)) "|"
+                       (str (vaultbrowserctx-nav-token c)) "|" (str (vaultbrowserctx-doc-gen c)) "|"
+                       (str (vaultbrowserctx-form-id c)) "|" (str (vaultbrowserctx-ctl-id c)) "|"
+                       (str (vaultbrowserctx-ctl-kind c)) "|"
+                       (str (len (vaultbrowserctx-origin-str c))) ":" (vaultbrowserctx-origin-str c) "|"
+                       (str (len (vaultbrowserctx-top-site c))) ":" (vaultbrowserctx-top-site c) "|"
+                       (str (len (vaultbrowserctx-action-origin c))) ":" (vaultbrowserctx-action-origin c) "|"
+                       (str (len (vaultbrowserctx-action-path c))) ":" (vaultbrowserctx-action-path c) "|"
+                       (if (vaultbrowserctx-method-is-post c) "1" "0")
+                       (if (vaultbrowserctx-top-level-frame c) "1" "0")
+                       (if (vaultbrowserctx-doc-direct-https c) "1" "0")
+                       (if (vaultbrowserctx-target-visible c) "1" "0")
+                       (if (vaultbrowserctx-tab-drained c) "1" "0") "|"
+                       (str (vaultbrowserctx-ceremony-id c)) "|"
+                       (str (len (vaultbrowserctx-rp-id c))) ":" (vaultbrowserctx-rp-id c) "|"
+                       (str (len (vaultbrowserctx-rp-challenge c))) ":" (vaultbrowserctx-rp-challenge c) "|"
+                       (if (vaultbrowserctx-client-data-chrome-built c) "1" "0")
+                       (if (vaultbrowserctx-uv-required c) "1" "0")))
+             (h (cr/sha256 raw))
+             (lo (fxor (byte h 0)
+                       (fxor (fxshl (byte h 1) 8)
+                             (fxor (fxshl (byte h 2) 16) (fxshl (byte h 3) 24)))))
+             (hi (fxor (byte h 4)
+                       (fxor (fxshl (byte h 5) 8) (fxshl (fxand (byte h 6) 15) 16))))
+             (v (fxor lo (fxshl hi 32))))
+        (if (fx= v 0) 1 v))))
 
   ;; Execute 3-phase blind browser auth (Form Password=1, Passkey=2, TOTP=3) over simulated chrome sink.
   ;; Optional mid-hook allows adversarial tests to mutate kernel/sink state between Phase 1 and Phase 3!
@@ -124,11 +156,12 @@
            (act-path-match (if (and (abi/vlt-path-valid-p (vaultbrowserctx-action-path ctx) 96)
                                     (equal (vaultbrowserctx-action-path ctx)
                                            (abi/vaultplainentry-path ent))) 1 0))
+           (tper (abi/vaultplainentry-totp-period ent))
            (totp-ok (if (and (fx= mode (ui/VLT-AUTH-TOTP))
-                             (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent)))
+                             (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms tper))
                       1 0))
-           (tstep (if (fx= mode (ui/VLT-AUTH-TOTP))
-                    (fx/ t-lo-ms (fx* (abi/vaultplainentry-totp-period ent) 1000)) 0))
+           (tstep (if (fx= totp-ok 1)
+                    (fx/ t-lo-ms (fx* tper 1000)) 0))
            (rp-match (if (and (fx= mode (ui/VLT-AUTH-PASSKEY))
                               (equal (vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent))) 1 0))
            (chal-match (if (and (fx= mode (ui/VLT-AUTH-PASSKEY))

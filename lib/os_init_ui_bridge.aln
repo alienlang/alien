@@ -47,6 +47,30 @@
       (if (res/err-p cf) (cons kst (res/Err (res/err-err cf)))
         (cons (uis/st-set-ledger kst (res/ok-val cf)) (res/Ok t)))))
 
+  ;; Revoke one minted UiReceipt inside lg when immediate P8 receipt-burn fails (prevents replay of failed ceremony).
+  (def- revoke-minted-receipt ((lg con/UiConsentLedger) (rcpt con/UiReceipt)) -> con/UiConsentLedger
+    (let* ((rid (con/uireceipt-receipt-id rcpt))
+           (rev (con/make-uireceipt rid (con/uireceipt-boot-id rcpt) (con/uireceipt-consent-id rcpt)
+                                    (con/uireceipt-kind rcpt) (con/uireceipt-display-epoch rcpt)
+                                    (con/uireceipt-request-id rcpt) (con/uireceipt-action-digest rcpt)
+                                    (con/uireceipt-row-decisions rcpt) (con/uireceipt-target-kind rcpt)
+                                    (con/uireceipt-target-a rcpt) (con/uireceipt-target-b rcpt)
+                                    (con/uireceipt-target-c rcpt) (con/uireceipt-target-digest rcpt)
+                                    (con/uireceipt-consumer-dom rcpt) (con/uireceipt-consumer-epoch rcpt)
+                                    (con/uireceipt-expires-ms rcpt) nil t)))
+      (con/make-uiconsentledger
+        (con/uiconsentledger-boot-id lg) (con/uiconsentledger-display-epoch lg)
+        (con/uiconsentledger-cooldown-base-ms lg) (con/uiconsentledger-next-consent-id lg)
+        (con/uiconsentledger-next-ticket-id lg) (con/uiconsentledger-next-receipt-id lg)
+        (con/uiconsentledger-next-owner-handle lg) (con/uiconsentledger-next-ep-handles lg)
+        (con/uiconsentledger-active lg) (con/uiconsentledger-tiles lg)
+        (con/uiconsentledger-selected-tile lg) (con/uiconsentledger-tickets lg)
+        (con/uiconsentledger-outcomes lg) (put (con/uiconsentledger-receipts lg) rid rev)
+        (con/uiconsentledger-history lg) (con/uiconsentledger-cooldowns lg)
+        (con/uiconsentledger-streaks lg) (con/uiconsentledger-recent-admits lg)
+        (con/uiconsentledger-owner-handles lg) (con/uiconsentledger-req-handles lg)
+        (con/uiconsentledger-scanout lg))))
+
   ;; Step 3 of Desktop Shell P8 ceremony: mint single-use UiReceipt from confirmed consent & immediately execute
   ;; kernel-serialized P8 receipt-burn bound to (req-id, consumer-dom, action-dig, live-target) at kernel clock now-ms.
   (def init-ui-decide-and-burn ((kst uis/UiKernelState) (source-ok bool) (live-target-ok bool)
@@ -65,7 +89,7 @@
                    (brn (con/os-consent-receipt-burn lg1 rid req-id consumer-dom consumer-epoch
                                                      action-dig tgt-kind tgt-a tgt-b tgt-c tgt-dig now-ms)))
               (if (res/err-p brn)
-                  (cons (uis/st-set-ledger kst lg1) (res/Err (res/err-err brn)))
+                  (cons (uis/st-set-ledger kst (revoke-minted-receipt lg1 rcpt)) (res/Err (res/err-err brn)))
                 (cons (uis/st-set-ledger kst (res/ok-val brn)) (res/Ok rid)))))))))
 
   ;; Verify signed AOSD1 companion policy wire digest + decode via os_boot_policy_wire AND enforce X19-M7/Z19-M3

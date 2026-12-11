@@ -162,7 +162,12 @@
                           (vaultnetreq-method req) pu
                           (append (vaultnetreq-caller-headers req) (list ahdr))
                           (vaultnetreq-body req) (VLT-NET-MAX-WIRE-BYTES))
-                   ((res/Err e) (res/Err (cat "ERR_LIMIT: http1 codec: " e)))
+                   ((res/Err e)
+                    (res/Err (cat (if (or (starts-with-p e "ERR_LIMIT")
+                                          (starts-with-p e "ERR_SIZE")
+                                          (starts-with-p e "ERR_QUOTA"))
+                                    "ERR_LIMIT: http1 codec: "
+                                    "ERR_FORMAT: http1 codec: ") e)))
                    ((res/Ok hreq)
                     (if (fx> (len (h1/http1codecrequest-raw hreq)) (VLT-NET-MAX-WIRE-BYTES))
                       (res/Err "ERR_LIMIT: finalized wire request exceeds 65,536 B cap")
@@ -219,19 +224,30 @@
            (org-ok (if (and (res/ok-p po) (res/ok-p pe)
                             (abi/vlt-origin-equal-p (res/ok-val po) (res/ok-val pe))) 1 0))
            (path-ok (if (and (abi/vlt-path-valid-p (vaultnetreq-path req) 96)
-                             (abi/vlt-path-prefix-match-p (vaultnetreq-path req) (abi/vaultplainentry-path ent)))
+                             (abi/vlt-path-prefix-match-p (vaultnetreq-path req) (abi/vaultplainentry-path ent))
+                             (abi/vlt-query-valid-p (vaultnetreq-query req) allow-q mbit))
                       1 0))
            (meth-ok (if (and (fx> mbit 0) (not (fx= (fxand (vl/vaultauthlease-method-mask l) mbit) 0))) 1 0))
-           (hdrs-ok (if (vlt-net-caller-headers-safe-p (vaultnetreq-caller-headers req)) 1 0)))
-      ;; Pre-validate query & framing shape BEFORE Phase-1 debit so bad agent requests don't burn uses or leak tokens!
-      (if (not (abi/vlt-query-valid-p (vaultnetreq-query req) allow-q mbit))
-        (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "query disallowed by AOSVP1 policy" nil)))
-        ;; Phase 1: Root 13 reserve & burn 1 use
-        (match (vl/vlt-k-phase1-reserve-net
+           (hdrs-ok (if (vlt-net-caller-headers-safe-p (vaultnetreq-caller-headers req)) 1 0))
+           ;; Phase 1: Root 13 reserve & burn 1 use, evaluated on immutable k0 (committed only below).
+           (p1 (vl/vlt-k-phase1-reserve-net
                  k0 (vl/vaultauthlease-lease-id l) caller-dom
                  (abi/vaultwirerecord-entry-id rec) (abi/vaultwirerecord-policy-ver rec)
                  now-ms sink-ep tls-mode sni-ok dial-ok sess-ok redir-hop
-                 (vaultnetreq-max-redirects req) org-ok path-ok meth-ok hdrs-ok 1)
+                 (vaultnetreq-max-redirects req) org-ok path-ok meth-ok hdrs-ok 1))
+           ;; Section 5.2 custody preflight (1-byte min secret lower bound), only once Root 13 admits the
+           ;; caller: a dead lease keeps its uniform Root 13 denial, and ERR_LIMIT returns b (no use burned).
+           (pre-lim
+             (cond
+               ((res/err-p p1) "")
+               ((fx> (len (vaultnetreq-body req)) (VLT-NET-MAX-WIRE-BYTES))
+                "ERR_LIMIT: request body exceeds 65,536 B wire cap")
+               (t (match (vlt-net-build-blind-wire req ent pol "x")
+                    ((res/Err e) (if (starts-with-p e "ERR_LIMIT") e ""))
+                    ((res/Ok _) ""))))))
+      (if (not (equal pre-lim ""))
+        (res/Err (cons b (abi/make-vaultcommittederr "ERR_LIMIT" pre-lim nil)))
+        (match p1
           ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" e nil))))
           ((res/Ok kp)
            (let* ((k1 (car kp)) (pt (cdr kp))
@@ -252,7 +268,7 @@
                 (let ((b2 (mid-b-fn (car bs)))
                       (staged-sec (cdr bs)))
                   (match (vlt-net-build-blind-wire req ent pol (vl/vaultstagedpayload-bytes staged-sec))
-                    ((res/Err e) (cancel-b b2 "ERR_PERM" e))
+                    ((res/Err e) (cancel-b b2 (if (starts-with-p e "ERR_LIMIT") "ERR_LIMIT" "ERR_PERM") e))
                     ((res/Ok hreq)
                      (let* ((wire (h1/http1codecrequest-raw hreq))
                             (wlen (len wire)))
