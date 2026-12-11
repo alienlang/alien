@@ -746,9 +746,9 @@
 (def- w3-run-case ((engine str) (js str) (mode str) (wasm str) (want (? str))) -> i64 (!exec !io)
   (w3-run-case-args engine nil nil js mode wasm want))
 
-;; Engine flags for the r15-reset case: a 200 KB V8 stack overflows well inside the shadow-stack bound.
+;; Engine flags for the r15-reset case: a 128 KB V8 stack overflows well inside the shadow-stack bound across V8 versions.
 (def- w3-small-stack-args ((name str)) -> (list str)
-  (if (equal name "node") (list "--stack-size=200") nil))
+  (if (equal name "node") (list "--stack-size=128") nil))
 
 ;; Environment prefix for the r15-reset case: the same 200 KB JavaScriptCore stack budget for Bun.
 (def- w3-small-stack-env ((name str)) -> (list str)
