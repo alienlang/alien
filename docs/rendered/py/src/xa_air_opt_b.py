@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2420,7 +2420,7 @@ def xa_air_opt_l_dp_rpo(rpo, cfg, in_m, exit_m, gsubst, edits, cfg_chg):
         return xa_air_opt_l_dp_rpo(tail(rpo), cfg, nth(1, tr), map_put(exit_m, b, st1), gsubst1, nedits, (cfg_chg if al_truthy(cfg_chg) else fc))
 
 # AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-def xa_air_opt_l_dom_prop_fn(fn):
+def xa_air_opt_l_dom_prop_core(fn):
     attrs = xa_air_fn_attrs(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
@@ -2453,6 +2453,10 @@ def xa_air_opt_l_dom_prop_fn(fn):
                 return xa_air_opt_l_cfg_dce(nfn)
             else:
                 return nfn
+
+# (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.)
+def xa_air_opt_l_dom_prop_fn(fn):
+    return xa_air_opt_l_norm_idx_fn(xa_air_opt_l_dom_prop_core(fn))
 
 # True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
 # `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
@@ -4080,11 +4084,7 @@ def xa_air_opt_licm_want_p(c, skip_p, cx):
                     else None
                 ),
                 lambda: (
-                    (
-                        True
-                        if ((not al_truthy(cx[5])) and (not al_truthy(cx[10])))
-                        else (xa_air_opt_licm_lut_str_p(c) if (not al_truthy(cx[11])) else None)
-                    )
+                    (True if ((not al_truthy(cx[5])) and (not al_truthy(cx[10]))) else xa_air_opt_licm_lut_str_p(c))
                     if al_truthy(xa_air_opt_licm_dconst_p(c))
                     else None
                 )
@@ -4100,10 +4100,10 @@ def xa_air_opt_licm_want_p(c, skip_p, cx):
 def xa_air_opt_licm_small_hot_p(bids, bm, blocks, nb: int, ni: int):
     return xa_air_opt_licm_small_hot_loop(bids, bm, blocks, nb, ni, 0)
 
-# Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops).
+# Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64).
 # local
 def xa_air_opt_licm_small_hot_loop(bids, bm, blocks, nb: int, ni: int, tot: int):
-    if ((nb > 32) or (ni > 200) or (tot > 100)):
+    if ((nb > 64) or (ni > 700) or (tot > 220)):
         return None
     elif (bids is None):
         return True

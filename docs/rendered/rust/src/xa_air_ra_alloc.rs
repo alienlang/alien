@@ -957,12 +957,8 @@ pub fn xa_air_ra_lx_copy_fits_p(occ: Val, iv: Val, rs: Val, s: Val) -> Val {
     let r = xa_air_ra_iv_croot(iv);
     if (!r.is_none()) {
         if iv[4].is_none() {
-            if iv[5].is_none() {
-                if (!(al_eq(xa_air_ra_iv_xp(iv), sym("csp")))) {
-                    xa_air_ra_lx_fits_class_p(occ, rs, s, r)
-                } else {
-                    None
-                }
+            if (!(al_eq(xa_air_ra_iv_xp(iv), sym("csp")))) {
+                xa_air_ra_lx_fits_class_p(occ, rs, s, r)
             } else {
                 None
             }
@@ -1096,13 +1092,13 @@ pub fn xa_air_ra_alloc_slot(act_heap: Val, free_heap: Val, next_idx: Val, s: Val
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 // local
 fn xa_air_ra_spill_cc_key(iv: Val, allow_gc_p: Val) -> Val {
     let rk = xa_air_ra_rep_kind(iv[1]);
     if (al_eq(rk, sym("simd")) || (iv.len() < 6)) {
         None
-    } else if (al_truthy(&(iv[4])) || al_truthy(&(iv[5])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp"))) {
+    } else if (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp"))) {
         None
     } else {
         cons(
@@ -2142,7 +2138,10 @@ fn xa_air_ra_lx_step_hints_u(iv: Val, s: i64, rs: Val, cm: Val, cands: Val, cmas
         let t2_ok = if (t2i >= 0) {
             if (!(t2i == ti)) {
                 if ((cm & al_wrap((1 << (t2i & 63)))) == 0) {
-                    xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s)
+                    {
+                        let t2occ = al_vec_ref(active, t2i);
+                        al_or(xa_air_ra_lx_fits_p(t2occ, rs, s), || xa_air_ra_lx_copy_fits_p(t2occ, iv, rs, s))
+                    }
                 } else {
                     None
                 }

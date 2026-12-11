@@ -3471,6 +3471,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return (al_is_str(rtn) &&
     (al_equal(rtn, "rt_b_u8_vec_ref") ||
       al_equal(rtn, "rt_b_i32_vec_ref") ||
+      al_equal(rtn, "rt_b_u8_vec_u16_at") ||
+      al_equal(rtn, "rt_b_u8_vec_u32_at") ||
+      al_equal(rtn, "rt_b_u8_vec_u56_at") ||
       al_equal(rtn, "rt_b_char_code_at") ||
       al_equal(rtn, "rt_b_u8_vec_eq_range") ||
       al_equal(rtn, "rt_b_car") ||
@@ -3832,13 +3835,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           } else {
             const auto rr = xa_air_opt_blks_rpo(blocks, blkidx);
             const auto p1 = al_list(al_head(vps));
+            const auto p2 = al_if(al_is_pair(al_tail(vps)), [&]() { return al_list(al_head(al_tail(vps))); }, [&]() { return nullptr; });
             const auto plist = [&]() -> AlVal {
-              if (al_is_pair(sites) &&
-                al_is_pair(al_tail(vps)) &&
-                (!(al_truthy(xa_air_ptw_local_sites_ok_p(al_head(rr), blocks, preds, deadf, sites, p1, sk))))) {
-                return vps;
-              } else {
+              if (al_is_null(sites) || al_list_empty(p2)) {
                 return p1;
+              } else if (al_truthy(xa_air_ptw_local_sites_ok_p(al_head(rr), blocks, preds, deadf, sites, p1, sk))) {
+                return p1;
+              } else if (al_truthy(xa_air_ptw_local_sites_ok_p(al_head(rr), blocks, preds, deadf, sites, p2, sk))) {
+                return p2;
+              } else {
+                return vps;
               }
             }();
             return std::vector<AlVal>{fn, plist, vps, sk, sites, al_tail(sr), blkidx, rr, preds, deadf};
@@ -3899,8 +3905,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto nk = al_head(pr);
     const auto nnp = al_tail(pr);
     const auto new_k = al_if((al_is_null(k0) && (!al_is_null(nk)) && (!(al_eq(nk, al_sym("mix"))))), [&]() { return nk; }, [&]() { return k0; });
-    const auto new_pl = al_if(((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)), [&]() { return vps; }, [&]() { return pl0; });
-    if ((!(al_eq(new_k, k0))) || (!(xa_list_len(new_pl) == xa_list_len(pl0)))) {
+    const auto new_pl = xa_air_ptw_infer_caller_pl(al_at_c<5>(r), cands, vps, pl0, al_at_c<4>(r), nnp);
+    if ((!(al_eq(new_k, k0))) || (!(al_equal(new_pl, pl0)))) {
       return xa_air_ptw_prop_kinds_step(
         al_tail(ks),
         al_put(cands, nm, std::vector<AlVal>{
@@ -6696,7 +6702,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn_post_ro(auto fn, auto ro_fns) {
-  return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))));
+  return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns))))));
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn_post(auto fn) {

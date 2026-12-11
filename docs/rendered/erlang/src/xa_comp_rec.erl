@@ -2635,6 +2635,9 @@ xa_air_ptw_ro_rt_p(Rtn) ->
     (is_list(Rtn) andalso
         ((Rtn =:= "rt_b_u8_vec_ref") orelse
             (Rtn =:= "rt_b_i32_vec_ref") orelse
+            (Rtn =:= "rt_b_u8_vec_u16_at") orelse
+            (Rtn =:= "rt_b_u8_vec_u32_at") orelse
+            (Rtn =:= "rt_b_u8_vec_u56_at") orelse
             (Rtn =:= "rt_b_char_code_at") orelse
             (Rtn =:= "rt_b_u8_vec_eq_range") orelse
             (Rtn =:= "rt_b_car") orelse
@@ -2982,11 +2985,19 @@ xa_air_ptw_analyze_fn(Fn, AllNames) ->
                                         false ->
                                             Rr = xa_air_opt_blks_rpo(Blocks, Blkidx),
                                             P1 = [al_car(Vps)],
-                                            Plist = case ((is_list(Sites) andalso Sites =/= []) andalso
-                                                al_pairp(al_cdr(Vps)) andalso
-                                                (not al_truthy(xa_air_ptw_local_sites_ok_p(al_car(Rr), Blocks, Preds, Deadf, Sites, P1, Sk)))) of
-                                                true -> Vps;
-                                                false -> P1
+                                            P2 = case al_pairp(al_cdr(Vps)) of
+                                                true -> [al_car(al_cdr(Vps))];
+                                                false -> nil
+                                            end,
+                                            Plist = case ((Sites =:= nil orelse Sites =:= []) orelse (P2 =:= nil orelse P2 =:= [])) of
+                                                true -> P1;
+                                                false -> case al_truthy(xa_air_ptw_local_sites_ok_p(al_car(Rr), Blocks, Preds, Deadf, Sites, P1, Sk)) of
+                                                    true -> P1;
+                                                    false -> case al_truthy(xa_air_ptw_local_sites_ok_p(al_car(Rr), Blocks, Preds, Deadf, Sites, P2, Sk)) of
+                                                        true -> P2;
+                                                        false -> Vps
+                                                    end
+                                                end
                                             end,
                                             al_vec([Fn, Plist, Vps, Sk, Sites, al_cdr(Sr), Blkidx, Rr, Preds, Deadf])
                                     end
@@ -3061,11 +3072,8 @@ xa_air_ptw_prop_kinds_step(Ks, Cands, Chg) ->
                 true -> Nk;
                 false -> K0
             end,
-            NewPl = case ((Nnp > xa_list_len(Pl0)) andalso (xa_list_len(Vps) >= Nnp)) of
-                true -> Vps;
-                false -> Pl0
-            end,
-            case ((not (NewK =:= K0)) orelse (not (xa_list_len(NewPl) =:= xa_list_len(Pl0)))) of
+            NewPl = xa_air_ptw_infer_caller_pl(al_at(R, 5), Cands, Vps, Pl0, al_at(R, 4), Nnp),
+            case ((not (NewK =:= K0)) orelse (not (NewPl =:= Pl0))) of
                 true ->
                     xa_air_ptw_prop_kinds_step(
                         al_cdr(Ks),
@@ -5107,7 +5115,7 @@ xa_air_opt_bw_ule_dom_p(Vr, K, B, Cx, N) ->
     end.
 
 xa_air_opt_l_fn_post_ro(Fn, RoFns) ->
-    xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(Fn, RoFns))))).
+    xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(Fn, RoFns)))))).
 
 xa_air_opt_l_fn_post(Fn) ->
     xa_air_opt_l_fn_post_ro(Fn, nil).
