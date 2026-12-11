@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1214,6 +1214,16 @@ func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any
 	)
 }
 
+// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+// local
+func xaBeX64NhrUnionNogc(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaBeX64NhrUnionNogc(alTail(ks), alPut(acc, alHead(ks), true))
+	}
+}
+
 // Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
 	if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf")) &&
@@ -1274,7 +1284,13 @@ func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			if (!alTruthy(isNhr)) {
 				return nogcFns
 			} else if (nogcFns == nil) {
-				return alPut(map[any]any{}, fn0Name, true)
+				if alTruthy(xaCmodMapP(nhrTag)) {
+					return nhrTag
+				} else {
+					return alPut(map[any]any{}, fn0Name, true)
+				}
+			} else if alTruthy(xaCmodMapP(nhrTag)) {
+				return xaBeX64NhrUnionNogc(mapKeys(nhrTag), nogcFns)
 			} else if alHas(nogcFns, fn0Name) {
 				return nogcFns
 			} else {
