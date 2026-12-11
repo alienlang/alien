@@ -9,7 +9,7 @@
 
 (module titan_defense
   (import result :as r)
-  (import pathfind_grid :as pg)
+  (import game.grid_path :as gp)
   (import game.core :as gcore)
   (import game.worlds :as gworld)
   (import game.draw :as gdraw)
@@ -104,15 +104,8 @@
   (def- next-cell-to-core ((pfg u8-vec) (cx i64) (cy i64)) -> (values i64 i64)
     (if (and (fx= cx 4) (fx= cy 12))
       (values 4 12)
-      (match (pg/grid-from-u8-vec 9 13 pfg)
-        ((r/Err _) (values cx (if (fx< cy 12) (fx+ cy 1) 12)))
-        ((r/Ok gm)
-         (match (pg/grid-astar gm cx cy 4 12)
-           ((r/Ok gp)
-            (if (and (pg/gridpath-found gp) (fx>= (len (pg/gridpath-xs gp)) 2))
-              (values (i32-vec-ref (pg/gridpath-xs gp) 1) (i32-vec-ref (pg/gridpath-ys gp) 1))
-              (values cx (if (fx< cy 12) (fx+ cy 1) 12))))
-           ((r/Err _) (values cx (if (fx< cy 12) (fx+ cy 1) 12))))))))
+      (mv-let (ok nx ny) (gp/grid-bfs-next-step 9 13 pfg cx cy 4 12)
+        (if ok (values nx ny) (values cx (if (fx< cy 12) (fx+ cy 1) 12))))))
 
   (def- build-init-grid () -> u8-vec
     (let* ((g (u8-vec-make 117 0))
@@ -186,27 +179,23 @@
                 (cr (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es (fx+ b 1)) 96.0) 36.0)) 0 12)))
             (if (and (fx= cc col) (fx= cr row)) t (enemy-in-cell? es col row (fx+ i 1))))))))
 
-  ;; True when every active enemy retains a valid A* path to Core (4, 12) on gm.
-  (def- enemies-can-reach-core? ((gm pg/GridMap) (es f64-vec) (i i64)) -> bool
+  ;; True when every active enemy retains a valid shortest path to Core (4, 12) on pfg.
+  (def- enemies-can-reach-core? ((pfg u8-vec) (es f64-vec) (i i64)) -> bool
     (if (fx>= i 32) t
       (let* ((b (fx* i 5)) (hp (f64-vec-ref es (fx+ b 2))))
         (if (not (f64> hp 0.0))
-          (enemies-can-reach-core? gm es (fx+ i 1))
+          (enemies-can-reach-core? pfg es (fx+ i 1))
           (let ((cc (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es b) 18.0) 36.0)) 0 8))
                 (cr (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es (fx+ b 1)) 96.0) 36.0)) 0 12)))
-            (match (pg/grid-astar gm cc cr 4 12)
-              ((r/Ok gp) (if (pg/gridpath-found gp) (enemies-can-reach-core? gm es (fx+ i 1)) nil))
-              ((r/Err _) nil)))))))
+            (if (gp/grid-bfs-reachable? 9 13 pfg cc cr 4 12)
+              (enemies-can-reach-core? pfg es (fx+ i 1))
+              nil))))))
 
   ;; True when Rift (4, 0) and every active enemy can still reach Core (4, 12) on candidate grid g.
   (def- path-and-enemies-open? ((g u8-vec) (es f64-vec)) -> bool
     (let ((pfg (grid-to-pf g 0 (u8-vec-make 117 0))))
-      (match (pg/grid-from-u8-vec 9 13 pfg)
-        ((r/Err _) nil)
-        ((r/Ok gm)
-         (match (pg/grid-astar gm 4 0 4 12)
-           ((r/Ok gp) (and (pg/gridpath-found gp) (enemies-can-reach-core? gm es 0)))
-           ((r/Err _) nil))))))
+      (and (gp/grid-bfs-reachable? 9 13 pfg 4 0 4 12)
+           (enemies-can-reach-core? pfg es 0))))
 
   (def- try-place-turret ((st TdState) (col i64) (row i64)) -> TdState
     (let* ((sc (tdstate-sc st)) (g (tdstate-grid st)) (ts (tdstate-turrets st))

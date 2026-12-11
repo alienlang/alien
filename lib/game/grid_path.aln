@@ -1,0 +1,74 @@
+;;; lib/game/grid_path.aln -- Compact pure 4-connected shortest-path BFS for bounded AlienGames tile grids.
+;;;
+;;; Replaces heavy JPS/batch A* dependencies in tile-based Wasm32 games while guaranteeing exact
+;;; shortest cardinal paths, O(W*H) worst-case time, and deterministic tie-breaking.
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+
+(module game.grid_path
+  (export grid-bfs-next-step grid-bfs-reachable?)
+
+  (def- grid-valid? ((w i64) (h i64) (cells u8-vec)) -> bool
+    (and (fx> w 0) (fx> h 0)
+         (fx<= (fx* w h) 4096)
+         (fx>= (len cells) (fx* w h))))
+
+  (def- in-bounds? ((w i64) (h i64) (x i64) (y i64)) -> bool
+    (and (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)))
+
+  (def- try-enq ((w i64) (h i64) (cells u8-vec) (cur i64) (nx i64) (ny i64)
+                 (par i32-vec) (q i32-vec) (tail i64)) -> (values i32-vec i32-vec i64)
+    (if (not (in-bounds? w h nx ny))
+      (values par q tail)
+      (let ((ni (fx+ (fx* ny w) nx)))
+        (if (and (fx= (u8-vec-ref cells ni) 0) (fx= (i32-vec-ref par ni) -1))
+          (values (i32-vec-set par ni cur) (i32-vec-set q tail ni) (fx+ tail 1))
+          (values par q tail)))))
+
+  ;; Reverse BFS starting at goal (tx, ty) until start index si is discovered or queue empties.
+  ;; Because BFS expands outward from the goal, par[si] directly holds the next step toward goal.
+  (def- bfs-loop ((w i64) (h i64) (cells u8-vec) (si i64)
+                  (par i32-vec) (q i32-vec) (head i64) (tail i64)) -> (values bool i32-vec)
+    (if (fx>= head tail)
+      (values nil par)
+      (let ((cur (i32-vec-ref q head)))
+        (if (fx= cur si)
+          (values t par)
+          (let ((cx (fxmod cur w)) (cy (fx/ cur w)))
+            (mv-let (p1 q1 t1) (try-enq w h cells cur cx (fx- cy 1) par q tail)
+              (mv-let (p2 q2 t2) (try-enq w h cells cur cx (fx+ cy 1) p1 q1 t1)
+                (mv-let (p3 q3 t3) (try-enq w h cells cur (fx- cx 1) cy p2 q2 t2)
+                  (mv-let (p4 q4 t4) (try-enq w h cells cur (fx+ cx 1) cy p3 q3 t3)
+                    (bfs-loop w h cells si p4 q4 (fx+ head 1) t4))))))))))
+
+  ;; Compute exact shortest-path next cardinal cell (nx, ny) from (sx, sy) toward (tx, ty).
+  ;; Returns (values found nx ny).
+  (def grid-bfs-next-step ((w i64) (h i64) (cells u8-vec)
+                           (sx i64) (sy i64) (tx i64) (ty i64)) -> (values bool i64 i64)
+    (if (or (not (grid-valid? w h cells))
+            (not (in-bounds? w h sx sy))
+            (not (in-bounds? w h tx ty)))
+      (values nil sx sy)
+      (let ((si (fx+ (fx* sy w) sx))
+            (ti (fx+ (fx* ty w) tx))
+            (n (fx* w h)))
+        (cond
+          ((or (not (fx= (u8-vec-ref cells si) 0))
+               (not (fx= (u8-vec-ref cells ti) 0)))
+           (values nil sx sy))
+          ((fx= si ti)
+           (values t sx sy))
+          (t
+           (let* ((par (i32-vec-set (i32-vec-make n -1) ti ti))
+                  (q (i32-vec-set (i32-vec-make n 0) 0 ti)))
+             (mv-let (ok p-fin) (bfs-loop w h cells si par q 0 1)
+               (if (not ok)
+                 (values nil sx sy)
+                 (let ((nxt (i32-vec-ref p-fin si)))
+                   (values t (fxmod nxt w) (fx/ nxt w)))))))))))
+
+  ;; True when a valid 4-connected walkable path connects (sx, sy) to (tx, ty).
+  (def grid-bfs-reachable? ((w i64) (h i64) (cells u8-vec)
+                            (sx i64) (sy i64) (tx i64) (ty i64)) -> bool
+    (mv-let (ok _nx _ny) (grid-bfs-next-step w h cells sx sy tx ty)
+      ok))
+)
