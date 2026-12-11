@@ -306,7 +306,6 @@
                (preview (fx= kind (ui/KIND-MEDIA-PROTECTED)))
                (holder
                  (cond
-                   (preview (ui/HOLDER-MEDIA))
                    ((fx= dom 14) (ui/HOLDER-DISPLAY))
                    ((fx= dom 16) (ui/HOLDER-MEDIA))
                    ((fx>= dom 100) (ui/HOLDER-UNTRUSTED))
