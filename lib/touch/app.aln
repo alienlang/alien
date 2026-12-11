@@ -997,15 +997,17 @@
 
   ;; Check whether new-clamped preserves visible row span [vis-first, vis-end) vs old-clamped.
   (def- same-vis-span? ((total i64) (h i64) (ih i64) (old-c i64) (new-c i64)) -> bool
-    (if (or (= total 0) (<= h 0))
-      t
-      (let* ((ovf (fx/ old-c ih))
-             (nvf (fx/ new-c ih))
-             (ove0 (fx/ (fx+ (fx+ old-c h) (fx- ih 1)) ih))
-             (nve0 (fx/ (fx+ (fx+ new-c h) (fx- ih 1)) ih))
-             (ove (if (< ove0 total) ove0 total))
-             (nve (if (< nve0 total) nve0 total)))
-        (and (= ovf nvf) (= ove nve)))))
+    (cond
+      ((or (= total 0) (<= h 0)) t)
+      ((<= ih 0) nil)
+      (t
+       (let* ((ovf (fx/ old-c ih))
+              (nvf (fx/ new-c ih))
+              (ove0 (fx/ (fx+ (fx+ old-c h) (fx- ih 1)) ih))
+              (nve0 (fx/ (fx+ (fx+ new-c h) (fx- ih 1)) ih))
+              (ove (if (< ove0 total) ove0 total))
+              (nve (if (< nve0 total) nve0 total)))
+         (and (= ovf nvf) (= ove nve))))))
 
   ;; Build and stage the AMBP packet, shallow-updated TreeSnapshot, and StagedTurn for a verified
   ;; intra-window single-LazyList scroll. Returns None if AMBP encoding declines.
@@ -1095,6 +1097,8 @@
               (not (= (len (appruntime-list-states rt)) 1))
               (not (= (len (batchacc-list-states b1)) 1))
               (>= fseq1 (p/AM-ROLLOVER-LIMIT))
+              (>= (rec/treesnapshot-next-node-id snap) (p/AM-ROLLOVER-LIMIT))
+              (>= (appruntime-next-view-epoch rt) (p/AM-ROLLOVER-LIMIT))
               (not (= (batchacc-mgen b1) (appruntime-committed-measure-env-gen rt))))
         (res/None)
         (match (rec/treesnapshot-root snap)

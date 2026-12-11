@@ -1682,8 +1682,16 @@
        (let ((b (nth 2 ins)) (ix (nth 3 ins)))
          (and (not (fx= b 5)) (not (fx= ix 5)) (or (fx= b r) (fx= ix r))))))
 
+;; True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+;; either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+(def- xa-be-x64-dcl-err-tgt-ok-p (tgt)
+  (or (xa-be-x64-peep-local-lbl-p tgt)
+      (and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_")
+           (not (equal tgt "rt_tail_guard"))
+           (not (equal tgt "rt_tail_guard_chk")))))
+
 ;; Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-;; invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+;; invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 (def- xa-be-x64-dcl-scan (xs cold-first seen-m bad-m cjmp-m cand-m)
   (if (null xs)
     (vec bad-m cjmp-m cand-m)
@@ -1701,7 +1709,8 @@
         ((or (fx= op 5) (fx= op 6))
          (let ((tgt (nth 2 ins)))
            (if (and (xa-be-x64-peep-local-lbl-p tgt) (has seen-m tgt)
-                    (xa-be-x64-invertible-cc-p (nth 1 ins)) (pairp r1) (fx= (car (car r1)) 7))
+                    (xa-be-x64-invertible-cc-p (nth 1 ins)) (pairp r1) (fx= (car (car r1)) 7)
+                    (xa-be-x64-dcl-err-tgt-ok-p (cadr (car r1))))
              (xa-be-x64-dcl-scan (cdr r1) cold-first seen-m
                (put bad-m (cadr (car r1)) t)
                (put cjmp-m tgt (fx+ (if (has cjmp-m tgt) (get cjmp-m tgt) 0) 1)) cand-m)
@@ -1713,7 +1722,9 @@
         ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 0) (pairp (cdr r1)))
          (let* ((r (nth 1 ins)) (s (nth 2 ins)) (lbl (cadr (car r1))) (ld (cadr r1)))
            (if (and (not (fx= r s)) (not (fx= r 4)) (not (fx= r 5)) (not (fx= s 4)) (not (fx= s 5))
-                    (xa-be-x64-peep-local-lbl-p lbl) (not (equal lbl cold-first)) (xa-be-x64-dcl-sib-load-p ld r))
+                    (xa-be-x64-peep-local-lbl-p lbl)
+                    (not (equal (car r1) cold-first)) (not (equal lbl cold-first))
+                    (xa-be-x64-dcl-sib-load-p ld r))
              (xa-be-x64-dcl-scan r1 cold-first seen-m
                (if (has cand-m lbl) (put bad-m lbl t) bad-m) cjmp-m (put cand-m lbl ld))
              (xa-be-x64-dcl-scan r1 cold-first seen-m bad-m cjmp-m cand-m))))
@@ -1731,7 +1742,7 @@
         (xa-be-x64-dcl-keep (cdr ks) bad-m cjmp-m cand-m keep-m)))))
 
 ;; Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-;; `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+;; `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 (def- xa-be-x64-dcl-rw (xs keep-m acc)
   (if (null xs)
     (reverse acc)
@@ -1752,6 +1763,8 @@
                 (inv (list 5 (xa-be-x64-invert-cc (nth 1 ins)) (cadr (car r1)))))
            (xa-be-x64-dcl-rw (cdr r1) keep-m
              (cons (list 7 (cdr ent)) (cons (car ent) (cons inv acc))))))
+        ((fx= op 6) (xa-be-x64-dcl-rw r1 keep-m (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
+        ((fx= op 8) (xa-be-x64-dcl-rw r1 keep-m (cons (list 7 (cadr ins)) acc)))
         (t (xa-be-x64-dcl-rw r1 keep-m (cons ins acc)))))))
 
 ;; Update `ref-m` by replacing each duplicated cold-join label with its fresh post-load label.

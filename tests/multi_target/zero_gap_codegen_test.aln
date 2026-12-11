@@ -170,7 +170,15 @@
          (l1-jcc (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
                    "(((0 \"f\") (1 0 7) (0 10) (42 1 0 6) (21) (0 20) (10 6 0) (6 \"e\" 10) (7 \"rt_prim_oob\")) t nil)") ""))
          (c1-cm (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-kill-mask" "--args"
-                  "(2 ((3 . 6) (1 . 7)) ((-40 . 6) (-48 . 1)))") "")))
+                  "(2 ((3 . 6) (1 . 7)) ((-40 . 6) (-48 . 1)))") ""))
+         (dcl-cf (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
+                   "(((0 \"f\") (1 8 7) (0 10) (44 0 8 9) (21) (0 20) (7 10)) t (0 10))") ""))
+         (dcl-tg (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
+                   "(((0 \"f\") (1 8 7) (0 10) (44 0 8 9) (21) (0 20) (5 \"e\" 10) (7 \"rt_tail_guard\")) t nil)") ""))
+         (dcl-xfn (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
+                    "(((0 \"f\") (1 8 7) (0 10) (44 0 8 9) (21) (0 20) (5 \"e\" 10) (7 \"xfn_other\")) t nil)") ""))
+         (dcl-w8 (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-dup-cold-load" "--args"
+                   "(((0 \"f\") (1 8 7) (0 10) (44 0 8 9) (8 30) (0 20) (6 \"e\" 10) (7 30) (0 30) (21)) t nil)") "")))
     (fx+ (ck (and (fx= (at h1-adj 0) 0) (s/contains (at h1-adj 1) "(140"))
              "IR-unit(H1): sink-setcc-cold rejects adjacent-label fallthrough target" (at h1-adj 1))
          (fx+ (ck (and (fx= (at h2-adj 0) 0) (equal (s/trim (at h2-adj 1)) "#<map:0>"))
@@ -179,8 +187,22 @@
                        "IR-unit(M1): local-slots rejects NHR declared r12/r13 save slot" (at m1-nhr 1))
                    (fx+ (ck (and (fx= (at l1-jcc 0) 0) (s/contains (at l1-jcc 1) "(5 \"ne\" \"rt_prim_oob\")"))
                             "IR-unit(L1): dup-cold-load widens inverted short jcc to near op 5" (at l1-jcc 1))
-                        (ck (and (fx= (at c1-cm 0) 0) (equal (s/trim (at c1-cm 1)) "(((3 . 6)) (-40 . 6))"))
-                            "IR-unit(C1): peep-kill-mask filters copy-m/slot-m without relink" (at c1-cm 1))))))))
+                        (fx+ (ck (and (fx= (at c1-cm 0) 0) (equal (s/trim (at c1-cm 1)) "(((3 . 6)) (-40 . 6))"))
+                                 "IR-unit(C1): peep-kill-mask filters copy-m/slot-m without relink" (at c1-cm 1))
+                             (fx+ (ck (and (fx= (at dcl-cf 0) 0)
+                                           (s/contains (at dcl-cf 1) "(0 10)")
+                                           (not (s/contains (at dcl-cf 1) ".Ldcl_10")))
+                                      "IR-unit(DCL1): dup-cold-load preserves cold-first (0 lbl) boundary" (at dcl-cf 1))
+                                  (fx+ (ck (and (fx= (at dcl-tg 0) 0)
+                                                (not (s/contains (at dcl-tg 1) "(5 \"ne\" \"rt_tail_guard\")")))
+                                           "IR-unit(DCL2): dup-cold-load rejects jcc inversion into rt_tail_guard" (at dcl-tg 1))
+                                       (fx+ (ck (and (fx= (at dcl-xfn 0) 0)
+                                                     (not (s/contains (at dcl-xfn 1) "(5 \"ne\" \"xfn_other\")")))
+                                                "IR-unit(DCL3): dup-cold-load rejects cross-function jcc into xfn_*" (at dcl-xfn 1))
+                                            (ck (and (fx= (at dcl-w8 0) 0)
+                                                     (s/contains (at dcl-w8 1) "(7 30)")
+                                                     (not (s/contains (at dcl-w8 1) "(8 30)")))
+                                                "IR-unit(DCL4): dup-cold-load widens spanning jmp-s (8->7) to prevent rel8 overflow" (at dcl-w8 1))))))))))))
 
 ;; Verify AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
 (def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
