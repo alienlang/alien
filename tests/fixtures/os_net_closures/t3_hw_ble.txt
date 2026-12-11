@@ -28,6 +28,7 @@ os_net_wl_abi
 os_net_wl_access
 os_net_wl_crypto_port
 os_net_wl_profiles
+os_net_wl_v4_access
 os_sys
 result
 result_io
