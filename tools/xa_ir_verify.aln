@@ -157,6 +157,8 @@
       ((get cfg "help") (cons t cfg))
       ((and (get cfg "allow-priv-isa") (not (get cfg "strict-unpriv")))
        (cons nil "--allow-priv-isa requires --strict-unpriv"))
+      ((and (get cfg "allow-priv-isa") (not (get cfg "fs-target")))
+       (cons nil "--allow-priv-isa requires a freestanding *-none --target (x86-64-none or aarch64-none)"))
       ((and (get cfg "fs-target") (not (get cfg "strict-unpriv")))
        (cons nil (cat "freestanding --target " (str (get cfg "target-val")) " requires --strict-unpriv")))
       (t (cons t cfg)))

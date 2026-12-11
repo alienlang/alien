@@ -188,6 +188,13 @@
       (list alien "--lean" "--alien-s" "--file" src "--check"))
     (aslt-fail "reject path alias --file F --out F" "path alias"
       (list alien "--lean" "--alien-s" "--file" src "--out" src))
+    (let ((colon-f (cat d "/col:on.aln")))
+      (write-file colon-f "(def my_def ((x i64)) -> i64 (return x))\n")
+      (aslt-fail "L1: reject path alias --source with colon in filename" "path alias"
+        (list alien "--lean" "--alien-s" "--source" (cat colon-f ":my_def") "--out" colon-f)))
+    (aslt-fail "L3: fail closed on non-existent explicit --lean-exe" "not found or not executable"
+      (list alien "--lean" "--alien-s" "--file" src "--out" out-a "--verify-lean" "--lean-exe"
+            (cat d "/no_such_lean_binary")))
     t))
 
 ;; Shared positive unprivileged fixture covering bounds, natural + packed structs, MMIO, atomics, ISR, and variable-capture.
