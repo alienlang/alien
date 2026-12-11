@@ -431,31 +431,33 @@
     (become-leader-voters st (rs/voters-init n)))
 
   ;; Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-  ;; or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+  ;; or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
   (def- merge-contiguous ((st RaftNodeState) (entries (list RaftLogEntry))
-                          (expected-index i64)) -> (? (pair RaftNodeState i64))
+                          (expected-index i64) (rpc-term i64)) -> (? (pair RaftNodeState i64))
     (if (null entries)
       (cons st (fx- expected-index 1))
       (let* ((e (car entries))
-             (i (raftlogentry-index e)))
-        (if (not (fx= i expected-index))
+             (i (raftlogentry-index e))
+             (et (raftlogentry-term e)))
+        (if (or (not (fx= i expected-index)) (fx< et 0))
           nil
           (let ((snap (raftnodestate-snapshot-index st))
                 (last (raftnodestate-last-index st))
                 (next-exp (fx+ expected-index 1)))
             (cond
-              ((fx< i snap) (merge-contiguous st (cdr entries) next-exp))
+              ((fx< i snap) (merge-contiguous st (cdr entries) next-exp rpc-term))
+              ((fx> et rpc-term) nil)
               ((fx= i snap)
-               (if (fx= (raftlogentry-term e) (raftnodestate-snapshot-term st))
-                 (merge-contiguous st (cdr entries) next-exp)
+               (if (fx= et (raftnodestate-snapshot-term st))
+                 (merge-contiguous st (cdr entries) next-exp rpc-term)
                  nil))
               ((fx> i (fx+ last 1)) nil)
-              ((fx= i (fx+ last 1)) (merge-contiguous (st-append st e) (cdr entries) next-exp))
-              ((fx= (raft-term-at st i) (raftlogentry-term e))
-               (merge-contiguous st (cdr entries) next-exp))
+              ((fx= i (fx+ last 1)) (merge-contiguous (st-append st e) (cdr entries) next-exp rpc-term))
+              ((fx= (raft-term-at st i) et)
+               (merge-contiguous st (cdr entries) next-exp rpc-term))
               ((fx<= i (raftnodestate-commit-index st)) nil)
               (t (merge-contiguous (st-append (st-truncate-after st (fx- i 1)) e)
-                   (cdr entries) next-exp))))))))
+                   (cdr entries) next-exp rpc-term))))))))
 
   ;; Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
   ;; truncation, and a monotonic commit-index bounded by the last new entry, then apply.
@@ -466,12 +468,13 @@
       (cons st nil)
       (let ((st1 (become-follower (step-down-if-higher st term))))
         (cond
-          ((fx< prev-index 0) (cons st1 nil))
+          ((or (fx< prev-index 0) (fx< prev-term 0) (fx> prev-index (raftnodestate-last-index st1)))
+           (cons st1 nil))
           ((and (fx>= prev-index (raftnodestate-snapshot-index st1))
                 (not (fx= (raft-term-at st1 prev-index) prev-term)))
            (cons st1 nil))
           (t
-           (let ((res (merge-contiguous st1 entries (fx+ prev-index 1))))
+           (let ((res (merge-contiguous st1 entries (fx+ prev-index 1) term)))
              (if (null res)
                (cons st1 nil)
                (let* ((merged (car res))
@@ -1039,12 +1042,13 @@
         ((or (null store) (not ok) (null entries)) mpr)
         (t
          (let* ((rt2 (car mpr))
+                (fail-rt (if meta-chg (raftnodert-with-st rt (become-follower (step-down-if-higher old (raftnodestate-term st1)))) rt))
                 (old-last (raftnodestate-last-index old))
                 (new-last (raftnodestate-last-index st1))
                 (conflict (if (fx< prev-index old-last) (first-conflict old entries) 0))
                 (tpr (if (fx> conflict 0) (persist-truncate rt2 (fx- conflict 1)) (cons rt2 t))))
            (if (not (cdr tpr))
-             (cons (raftnodert-with-store-seq rt (raftnodert-store-seq (car tpr))) nil)
+             (cons (raftnodert-with-store-seq fail-rt (raftnodert-store-seq (car tpr))) nil)
              (let* ((rt3 (car tpr))
                     (append-from (if (fx> conflict 0) conflict (fx+ old-last 1)))
                     (to-write (if (fx<= append-from new-last)
@@ -1052,7 +1056,7 @@
                                 nil))
                     (apr (persist-append rt3 to-write)))
                (if (not (cdr apr))
-                 (cons (raftnodert-with-store-seq rt (raftnodert-store-seq (car apr))) nil)
+                 (cons (raftnodert-with-store-seq fail-rt (raftnodert-store-seq (car apr))) nil)
                  apr))))))))
 
   ;; Persist a higher-term step-down meta change; on storage failure, drop leadership without faking persistence.
