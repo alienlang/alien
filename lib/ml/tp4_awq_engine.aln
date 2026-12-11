@@ -212,20 +212,34 @@
           (error (cat "tp4_awq_engine: write failed: " (car cmds)))
           (send-all! (cdr ss) (cdr cmds) rid tmo)))))
 
-  ;; Reads and verifies one V1 reply line from each session socket, returning payload list.
-  (def- recv-all! ((ss (list rt/RtSession)) (rid str) (ctx str) (tmo i64) (acc (list str))) -> (list str) (!net !try)
+  ;; Reads one raw V1 reply line from every session in ss so an error on rank 0 never leaves unread replies on ranks 1..3.
+  (def- recv-raw-all! ((ss (list rt/RtSession)) (tmo i64) (had-err bool) (acc (list (pair sym str))))
+    -> (list (pair sym str)) (!net !try)
     (if (null ss) (reverse acc)
       (let* ((fd (rt/rtsession-sock (car ss)))
-             (tm (imin (imax tmo 1) 60000))
+             (tm0 (imin (imax tmo 1) 60000))
+             (tm (if had-err (imin tm0 1000) tm0))
              (rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 tm)))))
-        (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+        (if (or (not (eq (at rd 0) 'ok)) (not (stringp (at rd 1))))
+          (recv-raw-all! (cdr ss) tmo t (cons (cons 'err "read failed") acc))
+          (recv-raw-all! (cdr ss) tmo had-err (cons (cons 'ok (s/rstrip-nl (at rd 1))) acc))))))
+
+  ;; Verifies drained per-rank reply lines against rid, returning all payloads or raising the first error.
+  (def- parse-replies ((rs (list (pair sym str))) (rid str) (ctx str) (acc (list str))) -> (list str)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (if (not (eq (car r) 'ok))
           (error (cat "tp4_awq_engine: read failed on " ctx))
-          (let ((line (s/rstrip-nl (at rd 1))) (okp (cat "OK " rid)))
+          (let ((line (cdr r)) (okp (cat "OK " rid)))
             (cond
-              ((equal line okp) (recv-all! (cdr ss) rid ctx tmo (cons "" acc)))
+              ((equal line okp) (parse-replies (cdr rs) rid ctx (cons "" acc)))
               ((s/starts-with line (cat okp " "))
-               (recv-all! (cdr ss) rid ctx tmo (cons (sub line (fx+ (len okp) 1) (len line)) acc)))
+               (parse-replies (cdr rs) rid ctx (cons (sub line (fx+ (len okp) 1) (len line)) acc)))
               (t (error (cat "tp4_awq_engine: " ctx " -> " line)))))))))
+
+  ;; Reads and verifies one V1 reply line from each session socket, draining all 4 ranks before raising any error.
+  (def- recv-all! ((ss (list rt/RtSession)) (rid str) (ctx str) (tmo i64) (acc (list str))) -> (list str) (!net !try)
+    (parse-replies (recv-raw-all! ss tmo nil nil) rid ctx acc))
 
   ;; Executes per-rank commands concurrently on all 4 GPU daemons, returning 4 payload strings.
   (def- rpc-each! ((ss (list rt/RtSession)) (cmds (list str)) (tmo i64)) -> (list str) (!io !net !try)
@@ -265,12 +279,16 @@
   (def- shm-any-p ((ss (list rt/RtSession))) -> bool
     (cond ((null ss) nil) ((fx> (rt/rtsession-shm-handle (car ss)) 0) t) (t (shm-any-p (cdr ss)))))
 
-  ;; Starts CUDA daemons on devices d..3, stopping every already-started daemon in acc if device d fails to start.
+  ;; Starts CUDA daemons on devices d..3, failing fast on SHM-attached sessions and stopping started daemons on any error.
   (def- start-ranks! ((rt-bin str) (d i64) (acc (list rt/RtSession))) -> (list rt/RtSession) (!io !fs !net !exec !try)
     (if (fx>= d 4) (reverse acc)
       (let ((r (rt/rt-start-device rt-bin "cuda" d)))
         (if (eq (car r) 'ok)
-          (start-ranks! rt-bin (fx+ d 1) (cons (cdr r) acc))
+          (let ((s (cdr r)))
+            (if (fx> (rt/rtsession-shm-handle s) 0)
+              (progn (stop-each! (cons s acc))
+                     (error "tp4_awq_engine: TP4 pipelines raw AF_UNIX socket RPCs; run with ALIEN_ML_SHM=0 (SHM ring sessions)"))
+              (start-ranks! rt-bin (fx+ d 1) (cons s acc))))
           (progn (stop-each! acc)
                  (error (cat "tp4_awq_engine: daemon start failed on device " (str d) ": " (str (cdr r)))))))))
 
@@ -923,13 +941,23 @@
                   (cons (list (join-ext-multi (car c0)) (join-ext-multi (car c1))
                               (join-ext-multi (car c2)) (join-ext-multi (car c3))) acc))))
 
-  ;; Compiles a 4-rank command accumulator into pre-formatted EXT_MULTI batches (<= max-ops ops each).
+  ;; Compiles a 4-rank command accumulator into pre-formatted EXT_MULTI batches (<= max-ops ops each), failing closed on invalid max-ops or rank skew.
   (def tp4-batch-compile ((acc (list (list str))) (max-ops i64)) -> (list (list str))
-    (let ((c0 (split-chunks (reverse (nth 0 acc)) max-ops nil))
-          (c1 (split-chunks (reverse (nth 1 acc)) max-ops nil))
-          (c2 (split-chunks (reverse (nth 2 acc)) max-ops nil))
-          (c3 (split-chunks (reverse (nth 3 acc)) max-ops nil)))
-      (zip-batch4 c0 c1 c2 c3 nil)))
+    (cond
+      ((fx< max-ops 1)
+       (error (cat "tp4_awq_engine: batch max-ops must be >= 1, got " (str max-ops))))
+      ((not (fx= (length acc) 4))
+       (error (cat "tp4_awq_engine: batch accumulator must have 4 ranks, got " (str (length acc)))))
+      (t
+       (let* ((r0 (nth 0 acc)) (r1 (nth 1 acc)) (r2 (nth 2 acc)) (r3 (nth 3 acc))
+              (n0 (length r0)))
+         (if (not (and (fx= (length r1) n0) (fx= (length r2) n0) (fx= (length r3) n0)))
+           (error "tp4_awq_engine: batch accumulator rank op counts differ")
+           (let ((c0 (split-chunks (reverse r0) max-ops nil))
+                 (c1 (split-chunks (reverse r1) max-ops nil))
+                 (c2 (split-chunks (reverse r2) max-ops nil))
+                 (c3 (split-chunks (reverse r3) max-ops nil)))
+             (zip-batch4 c0 c1 c2 c3 nil)))))))
 
   ;; Executes a pre-compiled list of 4-rank EXT_MULTI command batches in order.
   (def tp4-batch-run! ((ss (list rt/RtSession)) (batches (list (list str)))) -> bool (!io !net !try)
@@ -996,8 +1024,10 @@
 
   ;; Returns sorted compact LM-head row buckets up to max-rr so mixed steps skip wasted 64-row GEMMs.
   (def tp4-head-rr-list ((max-rr i64)) -> (list i64)
-    (let ((base (filter-le (list 1 16 32 64) max-rr nil)))
-      (if (in-i64-list-p max-rr base) base (append base (list max-rr)))))
+    (if (fx< max-rr 1)
+      (error (cat "tp4_awq_engine: head max-rr must be >= 1, got " (str max-rr)))
+      (let ((base (filter-le (list 1 16 32 64) max-rr nil)))
+        (if (in-i64-list-p max-rr base) base (append base (list max-rr))))))
 
   ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows, failing closed (never
   ;; skipping the head and returning stale tokens) when no bucket in rrs, or no compiled batch, covers nl.
@@ -1296,28 +1326,43 @@
         t
         (error (cat "tp4_awq_engine: SV_PREP fault err=" (str vs))))))
 
-  ;; Reads one raw reply line from rank 0's socket fd0 (transport errors only; payload is not checked).
-  (def- recv-line0! ((fd0 i64)) -> str (!net !try)
-    (s/rstrip-nl (unix-read-line-bounded fd0 65536 30000)))
+  ;; Writes one or more V1 wire lines to rank 0's socket fd0, failing closed on write failure or timeout.
+  (def- write-sock0! ((fd0 i64) (wire str)) -> bool (!net !try)
+    (let ((wr (xa-try (lambda () (unix-write-bounded fd0 wire 30000)))))
+      (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+        (error "tp4_awq_engine: tok write failed on rank 0")
+        t)))
 
-  ;; Parses an "OK <rid> <csv>" SV_GET_I32 reply line into token ids, failing closed on any other reply.
-  (def- parse-toks-line ((ln str) (rid str)) -> (list i64)
-    (let ((okp (cat "OK " rid " ")))
-      (if (s/starts-with ln okp)
-        (parse-csv-i (sub ln (len okp) (len ln)))
-        (error (cat "tp4_awq_engine: tok read failed: " ln)))))
+  ;; Reads one raw reply line from rank 0's socket fd0 as (ok . line) or (err . msg) without raising on EOF/timeout.
+  (def- recv-line0! ((fd0 i64)) -> (pair sym str) (!net !try)
+    (let ((rd (xa-try (lambda () (unix-read-line-bounded fd0 65536 30000)))))
+      (if (and (eq (at rd 0) 'ok) (stringp (at rd 1)))
+        (cons 'ok (s/rstrip-nl (at rd 1)))
+        (cons 'err "tp4_awq_engine: tok read failed: EOF/timeout"))))
+
+  ;; Parses a drained "OK <rid> <csv>" SV_GET_I32 reply into exactly nl token ids, failing closed on any mismatch.
+  (def- parse-toks-line ((res (pair sym str)) (rid str) (nl i64)) -> (list i64)
+    (if (not (eq (car res) 'ok))
+      (error (cdr res))
+      (let ((ln (cdr res)) (okp (cat "OK " rid " ")))
+        (if (s/starts-with ln okp)
+          (let ((toks (parse-csv-i (sub ln (len okp) (len ln)))))
+            (if (fx= (length toks) nl)
+              toks
+              (error (cat "tp4_awq_engine: tok read expected " (str nl) " tokens, got " (str (length toks))))))
+          (error (cat "tp4_awq_engine: tok read failed: " ln))))))
 
   ;; Reads and parses one SV_GET_I32 reply line from rank 0's socket fd0.
-  (def- recv-toks0! ((fd0 i64) (rid str)) -> (list i64) (!net !try)
-    (parse-toks-line (recv-line0! fd0) rid))
+  (def- recv-toks0! ((fd0 i64) (rid str) (nl i64)) -> (list i64) (!net !try)
+    (parse-toks-line (recv-line0! fd0) rid nl))
 
   ;; Downloads nl winning token IDs from rank 0's tok handle.
   (def- read-toks0! ((ss (list rt/RtSession)) (tok0 i64) (nl i64)) -> (list i64) (!io !net !try)
     (if (fx<= nl 0) nil
       (let* ((rid (next-rid))
              (fd0 (rt/rtsession-sock (nth 0 ss)))
-             (_w (unix-write-bounded fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n") 30000)))
-        (recv-toks0! fd0 rid))))
+             (_w (write-sock0! fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n"))))
+        (recv-toks0! fd0 rid nl))))
 
   ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits); both reply lines are
   ;; always read before either is parsed, so an error reply on the first never desyncs rank 0's socket.
@@ -1332,10 +1377,10 @@
               (fd0 (rt/rtsession-sock (nth 0 ss)))
               (wire (cat "V1 " r0 " SV_GET_I32 " (str tok0) " " (str nl0) "\n"
                          "V1 " r1 " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))
-              (_w (unix-write-bounded fd0 wire 30000))
+              (_w (write-sock0! fd0 wire))
               (l0 (recv-line0! fd0))
-              (l1 (recv-line0! fd0)))
-         (append (parse-toks-line l0 r0) (parse-toks-line l1 r1))))))
+              (l1 (if (eq (car l0) 'ok) (recv-line0! fd0) l0)))
+         (append (parse-toks-line l0 r0 nl0) (parse-toks-line l1 r1 nl1))))))
 
   ;; True iff segs is a pure-decode batch (all segments have 1 token and count <= 32).
   (def- pure-decode-p ((segs (list any)) (cnt i64)) -> bool
@@ -1404,7 +1449,8 @@
            (r0 (if (null segs) -1 (nth 0 (car segs))))
            (contig (and (fx> k 0) (contiguous-from-p segs r0)))
            (ids-csv (if (null ids) "" (csv ids)))
-           (lidx-csv (if (null lidx) "" (csv lidx)))
+           (lidx-w (imin rows rmax))
+           (lidx-csv (if (fx<= lidx-w 0) "" (csv (pad0 lidx lidx-w))))
            (srow-csv (if (null srows) "" (csv srows)))
            (sp0-csv (if (null sp0) "" (csv sp0)))
            (sn-csv (csv sn))

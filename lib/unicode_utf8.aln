@@ -148,39 +148,62 @@
                                                (fxor 128 (fxand (fxshr cp 6) 63)))
                             (fxor 128 (fxand cp 63))))))
 
-  ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence. ASCII runs go
-  ;; through the SIMD scanner after 16 bytes; two- and three-byte sequences are checked inline.
+  ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence.
+  ;; Uses 7-byte SWAR ASCII + hardware i64-ctz + AVX2 bytes-find-non-ascii, and word-at-a-time 2/3-byte validation.
   (def valid-to ((s str) (i i64) (n i64)) -> i64
-    (valid-run s i n 0))
+    (valid-word s i n))
 
-  ;; valid-to from byte i; run counts the ASCII bytes just passed.
-  (def- valid-run ((s str) (i i64) (n i64) (run i64)) -> i64
+  ;; Single-load 4-byte word UTF-8 validator while at least 4 bytes remain, entering SIMD on ASCII runs.
+  (def- valid-word ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      (valid-tail s i n)
+      (let ((w (bytes-u32-at s i)))
+        (cond
+          ((fx= (fxand w 128) 0) (valid-word s (ascii-step s n i w) n))
+          ((and (w2? w) (fx> (fxand w 30) 0))
+           (let ((h1 (fxshr w 16)))
+             (if (and (w2? h1) (fx> (fxand h1 30) 0))
+               (valid-word s (fx+ i 4) n)
+               (valid-word s (fx+ i 2) n))))
+          ((w3? w)
+           (let ((cp (fxor (fxor (fxshl (fxand w 15) 12) (fxand (fxshr w 2) 4032)) (fxand (fxshr w 16) 63))))
+             (if (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343)))
+               (valid-word s (fx+ i 3) n)
+               i)))
+          (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-word s (fx+ i (fxand d 7)) n))))))))
+
+  ;; Byte-by-byte tail of valid-to for the final < 7 bytes of s[i..n).
+  (def- valid-tail ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
       (let ((b (byte s i)))
         (cond
-          ((fx< b 128) (if (fx< run 16) (valid-run s (fx+ i 1) n (fx+ run 1)) (valid-run s (bytes-find-non-ascii s i) n 0)))
+          ((fx< b 128) (valid-tail s (fx+ i 1) n))
           ((and (fx>= b 194) (fx< b 224))
-           (if (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) (valid-run s (fx+ i 2) n 0) i))
+           (if (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) (valid-tail s (fx+ i 2) n) i))
           ((and (fx>= b 224) (fx< b 240))
            (if (and (fx< (fx+ i 2) n) (ok3 b (byte s (fx+ i 1))) (fx= (fxand (byte s (fx+ i 2)) 192) 128))
-             (valid-run s (fx+ i 3) n 0)
+             (valid-tail s (fx+ i 3) n)
              i))
-          (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-run s (fx+ i (fxand d 7)) n 0))))))))
+          (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-tail s (fx+ i (fxand d 7)) n))))))))
 
-  ;; Number of scalars in well-formed s[i..n), counting lead bytes (long ASCII runs through the SIMD scanner).
+  ;; Number of scalars in well-formed s[i..n): skips sustained ASCII runs via SIMD bytes-find-non-ascii when
+  ;; scanning to (len s), and counts non-continuation bytes 7 at a time via hardware i64-popcnt on non-ASCII.
   (def count-cps ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (let ((j (if (and (fx< (fx+ i 16) n) (fx< (byte s (fx+ i 16)) 128)) (bytes-find-non-ascii s i) (fx+ i 1))))
-            (count-cps s (if (fx> j n) n j) n (fx+ acc (fx- (if (fx> j n) n j) i))))
-          (count-cps s (fx+ i (cp-len-at b)) n (fx+ acc 1))))))
-
-  ;; Sequence length announced by the lead byte b of a well-formed sequence.
-  (def- cp-len-at ((b i64)) -> i64
-    (cond ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (let ((w (bytes-u56-at s i)))
+         (if (fx= (fxand w 36170086419038336) 0)
+           (if (and (fx<= (fx+ i 14) n) (fx= (fxand (bytes-u56-at s (fx+ i 7)) 36170086419038336) 0))
+             (if (fx= n (len s))
+               (let ((j (bytes-find-non-ascii s i)))
+                 (count-cps s j n (fx+ acc (fx- j i))))
+               (count-cps s (fx+ i 14) n (fx+ acc 14)))
+             (count-cps s (fx+ i 7) n (fx+ acc 7)))
+           (let ((conts (i64-popcnt (fxand (fxand w 36170086419038336) (fxxor (fxshl w 1) -1)))))
+             (count-cps s (fx+ i 7) n (fx+ acc (fx- 7 conts)))))))
+      ((fx>= i n) acc)
+      (t (count-cps s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1))))))
 
   ;; Copies s[i..n) to out, replacing each maximal ill-formed subpart with U+FFFD (EF BF BD).
   (def- repair ((s str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)

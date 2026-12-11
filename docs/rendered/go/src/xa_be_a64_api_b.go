@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1405,7 +1405,7 @@ func xaBeA64CcswInsnsMask(xs any, callUseM any, mask any) any {
 	}
 }
 
-// Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+// Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 // `items`, returning `(cons entry-copy-alist remaining-items)`.
 func xaBeA64CcswEntryCopies(items any, acc any) any {
 	if (items == nil) {
@@ -1416,11 +1416,9 @@ func xaBeA64CcswEntryCopies(items any, acc any) any {
 			(nth(1, it) >= 19) &&
 			(nth(1, it) <= 25) &&
 			(nth(2, it) >= 0) &&
-			(nth(2, it) <= 7)) {
-			return xaBeA64CcswEntryCopies(
-				alTail(items),
-				func() any { if (nth(2, it) >= 1) { return alCons(alCons(nth(1, it), nth(2, it)), acc) }; return acc }(),
-			)
+			(nth(2, it) <= 7) &&
+			(xaBeA64PeepAlGet(nth(1, it), acc) == nil)) {
+			return xaBeA64CcswEntryCopies(alTail(items), alCons(alCons(nth(1, it), nth(2, it)), acc))
 		} else {
 			return alCons(reverse(acc), items)
 		}
@@ -1438,28 +1436,71 @@ func xaBeA64CcswCsList(m any, r any, acc any) any {
 	}
 }
 
-// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
-// preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
-func xaBeA64CcswAssign(csList any, ecAl any, restMask any, usedM any, remapM any) any {
+// Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`.
+// local
+func xaBeA64CcswEcSrcMask(ecAl any, m any) any {
+	if (ecAl == nil) {
+		return m
+	} else {
+		r := alTail(alHead(ecAl))
+		return xaBeA64CcswEcSrcMask(
+			alTail(ecAl),
+			func() any { if (r >= 1) { return (m | alWrap(alShl(1, r))) }; return m }(),
+		)
+	}
+}
+
+// Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`.
+// local
+func xaBeA64CcswAssignPrefs(csList any, ecAl any, restMask any, usedM any, remapM any) any {
 	if (csList == nil) {
-		return remapM
+		return alCons(usedM, remapM)
 	} else {
 		cs := alHead(csList)
 		ec := xaBeA64PeepAlGet(cs, ecAl)
-		pref := func() any { if ((!(ec == nil)) && (((restMask | usedM) & alWrap(alShl(1, ec))) == 0)) { return ec }; return -1 }()
-		tr := func() any { if (pref >= 0) { return pref }; return xaBeA64RcsPickFree((restMask | usedM), []any{9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1}) }()
+		ok := ((!(ec == nil)) && (ec >= 1) && (((restMask | usedM) & alWrap(alShl(1, ec))) == 0))
+		return xaBeA64CcswAssignPrefs(
+			alTail(csList),
+			ecAl,
+			restMask,
+			func() any { if alTruthy(ok) { return (usedM | alWrap(alShl(1, ec))) }; return usedM }(),
+			func() any { if alTruthy(ok) { return alPut(remapM, cs, ec) }; return remapM }(),
+		)
+	}
+}
+
+// Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources).
+// local
+func xaBeA64CcswAssignRest(csList any, forbidM any, usedM any, remapM any) any {
+	if (csList == nil) {
+		return remapM
+	} else if alHas(remapM, alHead(csList)) {
+		return xaBeA64CcswAssignRest(alTail(csList), forbidM, usedM, remapM)
+	} else {
+		tr := xaBeA64RcsPickFree((forbidM | usedM), []any{9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1})
 		if (tr < 0) {
 			return nil
 		} else {
-			return xaBeA64CcswAssign(
+			return xaBeA64CcswAssignRest(
 				alTail(csList),
-				ecAl,
-				restMask,
+				forbidM,
 				(usedM | alWrap(alShl(1, tr))),
-				alPut(remapM, cs, tr),
+				alPut(remapM, alHead(csList), tr),
 			)
 		}
 	}
+}
+
+// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+// coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+func xaBeA64CcswAssign(csList any, ecAl any, restMask any, usedM any, remapM any) any {
+	p1 := xaBeA64CcswAssignPrefs(csList, ecAl, restMask, usedM, remapM)
+	return xaBeA64CcswAssignRest(
+		csList,
+		(restMask | xaBeA64CcswEcSrcMask(ecAl, 0)),
+		alHead(p1),
+		alTail(p1),
+	)
 }
 
 // Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil

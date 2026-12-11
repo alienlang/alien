@@ -34,16 +34,28 @@
   (def- zero-bytes ((n i64)) -> str
     (if (fx<= n 0) "" (strbuf-to-str (zero-bytes-push! (strbuf-new n) n))))
 
+  ;; Copy bytes s[i..end) into sb via constant-time strbuf writes (never calls rt_b_substring / rt_d_byte_strs).
+  (def- ct-push-slice! ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end) sb (ct-push-slice! (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end)))
+
+  ;; Extract s[start..end) using constant-time strbuf writes (public length, zero 1-byte intern lookup).
+  (def- ct-slice ((s str) (start i64) (end i64)) -> str
+    (let ((n (fx- end start)))
+      (if (fx<= n 0) "" (strbuf-to-str (ct-push-slice! (strbuf-new n) s start end)))))
+
   ;; XOR equal-length byte strings a and b from index i up to n into sb.
   (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (xor-bytes-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
 
+  ;; XOR two equal-length byte strings byte-for-byte with explicit public length n.
+  (def- xor-bytes-n ((a str) (b str) (n i64)) -> str
+    (xor-bytes-loop a b 0 n (strbuf-new n)))
+
   ;; XOR two equal-length byte strings byte-for-byte.
   (def- xor-bytes ((a str) (b str)) -> str
-    (let ((n (len a)))
-      (xor-bytes-loop a b 0 n (strbuf-new n))))
+    (xor-bytes-n a b (len a)))
 
   ;; XOR every byte of s[i..n) with constant mask into sb.
   (def- xor-const-loop ((s str) (mask i64) (i i64) (n i64) (sb !strbuf)) -> str
@@ -94,36 +106,57 @@
            (last (fxxor (fxand (fxshl (byte x 15) 1) 255) mask)))
       (strbuf-to-str (strbuf-push-byte! sb last))))
 
-  ;; Pad a partial block (< 16 bytes) with 0x80 followed by zero bytes to 16 bytes.
-  (def- cmac-pad16 ((blk str)) -> str
-    (let* ((rem (len blk))
-           (pad-zeros (fx- 15 rem)))
-      (cat blk (bytes-byte 128) (zero-bytes pad-zeros))))
+  ;; XOR 16-byte a[0..16) with b[boff..boff+16) in constant time with zero intermediate slice.
+  (def- xor16-at-loop ((a str) (b str) (boff i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 16)
+      (strbuf-to-str sb)
+      (xor16-at-loop a b boff (fx+ i 1)
+                     (strbuf-push-byte! sb (fxxor (byte a i) (byte b (fx+ boff i)))))))
 
-  ;; Run CBC-MAC over full blocks starting at off until off >= end-off.
+  ;; XOR 16-byte a with 16 bytes of b starting at boff.
+  (def- xor16-at ((a str) (b str) (boff i64)) -> str
+    (xor16-at-loop a b boff 0 (strbuf-new 16)))
+
+  ;; Pad msg[off..off+rem) (< 16 bytes) with 0x80 followed by zero bytes to 16 bytes, XORed directly with k2.
+  (def- cmac-pad16-xor-loop ((msg str) (off i64) (rem i64) (k2 str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 16)
+      (strbuf-to-str sb)
+      (let ((mb (cond
+                  ((fx< i rem) (byte msg (fx+ off i)))
+                  ((fx= i rem) 128)
+                  (t 0))))
+        (cmac-pad16-xor-loop msg off rem k2 (fx+ i 1)
+                             (strbuf-push-byte! sb (fxxor mb (byte k2 i)))))))
+
+  ;; Run CBC-MAC over full blocks starting at off until off >= end-off with zero per-block slice allocations.
   (def- cmac-cbc-loop ((ks i64-vec) (msg str) (off i64) (end-off i64) (acc str)) -> str
     (if (fx>= off end-off)
       acc
-      (let* ((blk (sub msg off (fx+ off 16)))
-             (next (aes/aes-ct-encrypt-block ks (xor-bytes acc blk))))
-        (cmac-cbc-loop ks msg (fx+ off 16) end-off next))))
+      (cmac-cbc-loop ks msg (fx+ off 16) end-off
+                     (aes/aes-ct-encrypt-block ks (xor16-at acc msg off)))))
+
+  ;; Raw 16-byte RFC 4493 AES-128-CMAC core (caller guarantees 16-byte key; no Result wrapper taint).
+  (def- aes128-cmac-raw ((key str) (msg str)) -> str
+    (let* ((n (len msg))
+           (m (if (fx= n 0) 1 (fx/ (fx+ n 15) 16)))
+           (last-off (fx* (fx- m 1) 16))
+           (rem (fx- n last-off))
+           (ks (aes/aes-ct-key-schedule key))
+           (l-blk (aes/aes-ct-encrypt-block ks (zero-bytes 16)))
+           (k1 (cmac-dbl l-blk))
+           (k2 (cmac-dbl k1))
+           (m-last (if (and (fx> n 0) (fx= rem 16))
+                     (xor16-at k1 msg last-off)
+                     (cmac-pad16-xor-loop msg last-off rem k2 0 (strbuf-new 16))))
+           (x (cmac-cbc-loop ks msg 0 last-off (zero-bytes 16))))
+      (aes/aes-ct-encrypt-block ks (xor16-at x m-last 0))))
 
   ;; Compute the 16-byte RFC 4493 AES-128-CMAC of msg under 16-byte key.
+  ;; ct-check: 0s,1s
   (def aes128-cmac ((key str) (msg str)) -> (res/Result str str)
     (if (not (fx= (len key) 16))
       (res/Err "crypto_wl: aes128-cmac requires a 16-byte key")
-      (let* ((ks (aes/aes-ct-key-schedule key))
-             (l-blk (aes/aes-ct-encrypt-block ks (zero-bytes 16)))
-             (k1 (cmac-dbl l-blk))
-             (k2 (cmac-dbl k1))
-             (n (len msg))
-             (m (if (fx= n 0) 1 (fx/ (fx+ n 15) 16)))
-             (complete (and (fx> n 0) (fx= (fxmod n 16) 0)))
-             (last-off (fx* (fx- m 1) 16))
-             (raw-last (sub msg last-off n))
-             (m-last (if complete (xor-bytes raw-last k1) (xor-bytes (cmac-pad16 raw-last) k2)))
-             (x (cmac-cbc-loop ks msg 0 last-off (zero-bytes 16))))
-        (res/Ok (aes/aes-ct-encrypt-block ks (xor-bytes x m-last))))))
+      (res/Ok (aes128-cmac-raw key msg))))
 
   ;; Compute a truncated RFC 4493 AES-128-CMAC tag of length tag-len (1..16 bytes).
   (def aes128-cmac-tag ((key str) (msg str) (tag-len i64)) -> (res/Result str str)
@@ -131,20 +164,25 @@
       (res/Err "crypto_wl: aes128-cmac-tag requires tag-len in 1..16")
       (match (aes128-cmac key msg)
         ((res/Err e) (res/Err e))
-        ((res/Ok mac) (res/Ok (if (fx= tag-len 16) mac (sub mac 0 tag-len)))))))
+        ((res/Ok mac) (res/Ok (if (fx= tag-len 16) mac (ct-slice mac 0 tag-len)))))))
 
   ;; ==========================================================================
   ;; 3. Bluetooth Core 5.4 Vol 3 Part H 2.2 LESC Crypto Toolbox (C-WL2)
   ;; ==========================================================================
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.6 confirm value generation f4(U, V, X, Z).
+  ;; ct-check: 0s,1s,2s
   (def ble-f4 ((u32 str) (v32 str) (x16 str) (z i64)) -> (res/Result str str)
     (cond
       ((not (fx= (len u32) 32)) (res/Err "crypto_wl: ble-f4 requires 32-byte U"))
       ((not (fx= (len v32) 32)) (res/Err "crypto_wl: ble-f4 requires 32-byte V"))
       ((not (fx= (len x16) 16)) (res/Err "crypto_wl: ble-f4 requires 16-byte X"))
       ((or (fx< z 0) (fx> z 255)) (res/Err "crypto_wl: ble-f4 requires Z in 0..255"))
-      (t (aes128-cmac x16 (cat u32 v32 (bytes-byte z))))))
+      (t
+       (let* (((sb !strbuf) (ct-push-slice! (strbuf-new 65) u32 0 32))
+              ((sb !strbuf) (ct-push-slice! sb v32 0 32))
+              ((sb !strbuf) (strbuf-push-byte! sb z)))
+         (aes128-cmac x16 (strbuf-to-str sb))))))
 
   ;; Return the fixed 16-byte Bluetooth f5 salt 0x6C888391AAF5A53860370BDB5A6083BE.
   (def- ble-f5-salt () -> str
@@ -168,6 +206,7 @@
       (strbuf-to-str sb)))
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.7 key generation f5(W, N1, N2, A1, A2) -> (MacKey . LTK).
+  ;; ct-check: 0s
   (def ble-f5 ((w32 str) (n1-16 str) (n2-16 str) (a1-7 str) (a2-7 str)) -> (res/Result (pair str str) str)
     (cond
       ((not (fx= (len w32) 32)) (res/Err "crypto_wl: ble-f5 requires 32-byte W"))
@@ -176,18 +215,24 @@
       ((not (fx= (len a1-7) 7)) (res/Err "crypto_wl: ble-f5 requires 7-byte A1"))
       ((not (fx= (len a2-7) 7)) (res/Err "crypto_wl: ble-f5 requires 7-byte A2"))
       (t
-       (match (aes128-cmac (ble-f5-salt) w32)
-         ((res/Err e) (res/Err e))
-         ((res/Ok t-key)
-          (let ((tail (cat "btle" n1-16 n2-16 a1-7 a2-7 (bytes-byte 1) (bytes-byte 0))))
-            (match (aes128-cmac t-key (cat (bytes-byte 0) tail))
-              ((res/Err e) (res/Err e))
-              ((res/Ok mackey)
-               (match (aes128-cmac t-key (cat (bytes-byte 1) tail))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok ltk) (res/Ok (cons mackey ltk))))))))))))
+       (let* ((t-key (aes128-cmac-raw (ble-f5-salt) w32))
+              ((sb0 !strbuf) (strbuf-push-byte! (strbuf-new 53) 0))
+              ((sb0 !strbuf) (ct-push-slice! sb0 "btle" 0 4))
+              ((sb0 !strbuf) (ct-push-slice! sb0 n1-16 0 16))
+              ((sb0 !strbuf) (ct-push-slice! sb0 n2-16 0 16))
+              ((sb0 !strbuf) (ct-push-slice! sb0 a1-7 0 7))
+              ((sb0 !strbuf) (ct-push-slice! sb0 a2-7 0 7))
+              ((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb0 1) 0))
+              (m0 (strbuf-to-str sb0))
+              ((sb1 !strbuf) (strbuf-push-byte! (strbuf-new 53) 1))
+              ((sb1 !strbuf) (ct-push-slice! sb1 m0 1 53))
+              (m1 (strbuf-to-str sb1))
+              (mackey (aes128-cmac-raw t-key m0))
+              (ltk (aes128-cmac-raw t-key m1)))
+         (res/Ok (cons mackey ltk))))))
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.8 check value generation f6(W, N1, N2, R, IOcap, A1, A2).
+  ;; ct-check: 0s
   (def ble-f6 ((w16 str) (n1-16 str) (n2-16 str) (r16 str) (iocap3 str) (a1-7 str) (a2-7 str)) -> (res/Result str str)
     (cond
       ((not (fx= (len w16) 16)) (res/Err "crypto_wl: ble-f6 requires 16-byte W"))
@@ -197,9 +242,17 @@
       ((not (fx= (len iocap3) 3)) (res/Err "crypto_wl: ble-f6 requires 3-byte IOcap"))
       ((not (fx= (len a1-7) 7)) (res/Err "crypto_wl: ble-f6 requires 7-byte A1"))
       ((not (fx= (len a2-7) 7)) (res/Err "crypto_wl: ble-f6 requires 7-byte A2"))
-      (t (aes128-cmac w16 (cat n1-16 n2-16 r16 iocap3 a1-7 a2-7)))))
+      (t
+       (let* (((sb !strbuf) (ct-push-slice! (strbuf-new 65) n1-16 0 16))
+              ((sb !strbuf) (ct-push-slice! sb n2-16 0 16))
+              ((sb !strbuf) (ct-push-slice! sb r16 0 16))
+              ((sb !strbuf) (ct-push-slice! sb iocap3 0 3))
+              ((sb !strbuf) (ct-push-slice! sb a1-7 0 7))
+              ((sb !strbuf) (ct-push-slice! sb a2-7 0 7)))
+         (aes128-cmac w16 (strbuf-to-str sb))))))
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.9 numeric comparison g2(U, V, X, Y) returning full u32.
+  ;; ct-check: 2s
   (def ble-g2-u32 ((u32 str) (v32 str) (x16 str) (y16 str)) -> (res/Result i64 str)
     (cond
       ((not (fx= (len u32) 32)) (res/Err "crypto_wl: ble-g2 requires 32-byte U"))
@@ -207,9 +260,11 @@
       ((not (fx= (len x16) 16)) (res/Err "crypto_wl: ble-g2 requires 16-byte X"))
       ((not (fx= (len y16) 16)) (res/Err "crypto_wl: ble-g2 requires 16-byte Y"))
       (t
-       (match (aes128-cmac x16 (cat u32 v32 y16))
-         ((res/Err e) (res/Err e))
-         ((res/Ok mac) (res/Ok (u32-be-at mac 12)))))))
+       (let* (((sb !strbuf) (ct-push-slice! (strbuf-new 80) u32 0 32))
+              ((sb !strbuf) (ct-push-slice! sb v32 0 32))
+              ((sb !strbuf) (ct-push-slice! sb y16 0 16))
+              (mac (aes128-cmac-raw x16 (strbuf-to-str sb))))
+         (res/Ok (u32-be-at mac 12))))))
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.9 6-digit numeric comparison value (g2 mod 10^6).
   (def ble-g2 ((u32 str) (v32 str) (x16 str) (y16 str)) -> (res/Result i64 str)
@@ -218,15 +273,17 @@
       ((res/Ok v) (res/Ok (fxmod v 1000000)))))
 
   ;; Bluetooth Core 5.4 Vol 3 Part H 2.2.2 RPA hash ah(IRK, prand) -> 3-byte big-endian hash.
+  ;; ct-check: 0s
   (def ble-ah ((irk16 str) (prand3 str)) -> (res/Result str str)
     (cond
       ((not (fx= (len irk16) 16)) (res/Err "crypto_wl: ble-ah requires 16-byte IRK"))
       ((not (fx= (len prand3) 3)) (res/Err "crypto_wl: ble-ah requires 3-byte prand"))
       (t
        (let* ((ks (aes/aes-ct-key-schedule irk16))
-              (r-prime (cat (zero-bytes 13) prand3))
-              (enc (aes/aes-ct-encrypt-block ks r-prime)))
-         (res/Ok (sub enc 13 16))))))
+              ((sb !strbuf) (zero-bytes-push! (strbuf-new 16) 13))
+              ((sb !strbuf) (ct-push-slice! sb prand3 0 3))
+              (enc (aes/aes-ct-encrypt-block ks (strbuf-to-str sb))))
+         (res/Ok (ct-slice enc 13 16))))))
 
   ;; Reverse 3 bytes from s[off..off+3) into a 3-byte big-endian string.
   (def- rev3 ((s str) (off i64)) -> str
@@ -548,6 +605,7 @@
           (strbuf-to-str sb)))))
 
   ;; Constant-time bitsliced AES-128 single-block decryption (zero lookup tables).
+  ;; ct-check: 0s,1s
   (def aes128-ct-decrypt-block ((key str) (block str)) -> (res/Result str str)
     (cond
       ((not (fx= (len key) 16)) (res/Err "crypto_wl: aes128-ct-decrypt-block requires a 16-byte key"))
@@ -555,6 +613,7 @@
       (t (res/Ok (ct-decrypt-block-ks (aes/aes-ct-key-schedule key) block)))))
 
   ;; Constant-time bitsliced AES-256 single-block decryption (zero lookup tables).
+  ;; ct-check: 0s,1s
   (def aes256-ct-decrypt-block ((key str) (block str)) -> (res/Result str str)
     (cond
       ((not (fx= (len key) 32)) (res/Err "crypto_wl: aes256-ct-decrypt-block requires a 32-byte key"))
@@ -669,6 +728,7 @@
   ;; ==========================================================================
 
   ;; Compute the 48-byte RFC 2104 / RFC 4231 HMAC-SHA-384 MAC of msg under key (128-byte block).
+  ;; ct-check: 0s,1s
   (def hmac-sha384 ((key str) (msg str)) -> str
     (let* ((k-raw (if (fx> (len key) 128) (cr/sha384 key) key))
            (k-blk (cat k-raw (zero-bytes (fx- 128 (len k-raw)))))
@@ -677,6 +737,7 @@
       (cr/sha384 (cat opad (cr/sha384 (cat ipad msg))))))
 
   ;; Perform RFC 5869 HKDF-Extract with SHA-384 (empty salt defaults to 48 zero bytes).
+  ;; ct-check: 0s,1s
   (def hkdf-sha384-extract ((salt str) (ikm str)) -> str
     (hmac-sha384 (if (fx= (len salt) 0) (zero-bytes 48) salt) ikm))
 

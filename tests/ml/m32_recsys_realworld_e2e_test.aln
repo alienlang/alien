@@ -1,0 +1,134 @@
+;;; tests/ml/m32_recsys_realworld_e2e_test.aln -- Real-World CTR & Sequential Ranking E2E
+;;; validation + decomposed serve_recsys library unit/integration test suite.
+;;;
+;;; Gate 1 (CPU / pure):
+;;;   - Verifies lib/ml/recsys_serve_cli.aln & lib/ml/recsys_serve_http.aln helpers & bounds
+;;;   - Verifies examples/ml/serve_recsys.aln compiles cleanly with --acr -O1
+;;;   - Verifies bench/ml/results_a100_recsys_realworld_e2e.json schema & invariants
+;;; Gate 2 (Live GPU E2E, [SKIP] if no CUDA GPU):
+;;;   - Compiles & runs bench/ml/bench_recsys_realworld_e2e.aln on CUDA covering:
+;;;     Stage A (DLRM-V2 + HSTU convergence), Stage B (mid-epoch checkpoint exact resume),
+;;;     Stage C (INT8/INT4 quantization accuracy), Stage D (live HTTP soak + hot reload).
+;;;
+;;; Run:
+;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m32_recsys_realworld_e2e_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.recsys_serve_cli :as rsc)
+(import ml.recsys_serve_http :as rsh)
+
+;; Asserts cond is true or raises with descriptive failure label.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m32_recsys_realworld_e2e_test FAIL: " label))))
+
+;; Converts a JSON integer or float to f64.
+(def- jnum ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Gate 1: Tests decomposed recsys_serve_cli & recsys_serve_http helpers + results JSON invariants.
+(def- gate1-cpu-and-results! () -> bool (!io !fs !fs-ro !exec !try)
+  ;; Verify recsys_serve_cli pure helpers
+  (check "shm-wait-capacity > 0" (fx> (rsc/shm-wait-capacity) 0))
+  (check "int-in-bounds-p accepts boundary" (and (rsc/int-in-bounds-p 0 0 65535) (rsc/int-in-bounds-p 65535 0 65535)))
+  (check "int-in-bounds-p rejects out of range" (not (rsc/int-in-bounds-p 65536 0 65535)))
+  (check "parse-i64-res ok" (equal (rsc/parse-i64-res "42" "t") (cons 'ok 42)))
+  (check "parse-i64-res err" (eq (car (rsc/parse-i64-res "abc" "t")) 'err))
+  (check "resolve-engine legacy" (equal (rsc/resolve-engine "legacy" "none" "cpu") (cons 'ok 'legacy)))
+  (check "resolve-engine fused int8" (equal (rsc/resolve-engine "fused" "int8" "cpu") (cons 'ok 'int8)))
+  (check "resolve-engine rejects cuda int8" (eq (car (rsc/resolve-engine "fused" "int8" "cuda")) 'err))
+  (check "cli-specs non-empty" (fx> (length (rsc/cli-specs)) 10))
+  ;; Verify recsys_serve_http pure helpers
+  (check "any-ge-loop true" (rsh/any-ge-loop (list 1 5 2) 5))
+  (check "any-ge-loop false" (not (rsh/any-ge-loop (list 1 4 2) 5)))
+  (let ((hz (rsh/handle-healthz)))
+    (check "handle-healthz 200" (fx= (get hz ':status) 200)))
+  ;; Verify decomposed examples/ml/serve_recsys.aln compiles cleanly with --acr -O1
+  (let* ((ctmp (sh/mktemp-dir "m32_srv_compile_"))
+         (sbin (sh/path-join ctmp "serve_recsys_check"))
+         (rc (sh/exec-timeout 120 nil
+               (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                     "--file" "examples/ml/serve_recsys.aln" "--bin" sbin) ""))
+         (_rm (sh/rm-rf ctmp)))
+    (check (cat "compile examples/ml/serve_recsys.aln (--acr -O1): " (at rc 2)) (fx= (at rc 0) 0)))
+  ;; Verify checked-in real-world E2E results JSON schema & invariants
+  (let* ((raw (read-file "bench/ml/results_a100_recsys_realworld_e2e.json"))
+         (jr (sj/decode raw))
+         (_ok (check "results JSON parses" (eq (car jr) 'ok)))
+         (j (cdr jr))
+         (sa-d (get j "stage_a_dlrm_v2"))
+         (sa-h (get j "stage_a_hstu_seq"))
+         (sb (get j "stage_b_checkpoint_resume"))
+         (sc (get j "stage_c_quantization"))
+         (sd (get j "stage_d_http_serving_soak")))
+    (check "results suite tag" (equal (get j "suite") "recsys_realworld_e2e_v1"))
+    (check "results pytorch_device cuda" (equal (get j "pytorch_device") "cuda"))
+    (check "DLRM Alien AUC >= 0.80" (not (f64< (jnum (get (get sa-d "alien") "final_val_auc")) 0.80)))
+    (check "DLRM LogLoss parity <= 0.005" (not (f64> (jnum (get (get sa-d "parity") "logloss_diff")) 0.005)))
+    (check "DLRM AUC parity <= 0.003" (not (f64> (jnum (get (get sa-d "parity") "auc_diff")) 0.003)))
+    (check "HSTU Alien AUC >= 0.80" (not (f64< (jnum (get (get sa-h "alien") "final_val_auc")) 0.80)))
+    (check "HSTU Val LogLoss dropped"
+           (f64< (jnum (get (get sa-h "alien") "final_val_logloss"))
+                 (f64- (jnum (get (get sa-h "alien") "init_val_logloss")) 0.10)))
+    (check "HSTU LogLoss parity <= 0.005" (not (f64> (jnum (get (get sa-h "parity") "logloss_diff")) 0.005)))
+    (check "HSTU AUC parity <= 0.003" (not (f64> (jnum (get (get sa-h "parity") "auc_diff")) 0.003)))
+    (check "HSTU NDCG@10 parity <= 1e-4" (not (f64> (jnum (get (get sa-h "parity") "ndcg10_diff")) 1.0e-4)))
+    (check "Stage B resume loss_diff <= 1e-6" (not (f64> (jnum (get sb "loss_diff")) 1.0e-6)))
+    (check "Stage B resume max_param_diff <= 1e-6" (not (f64> (jnum (get sb "max_param_diff")) 1.0e-6)))
+    (check "Stage C INT8 AUC delta <= 0.001" (not (f64> (jnum (get sc "int8_auc_delta")) 0.001)))
+    (check "Stage C INT4 AUC delta <= 0.005" (not (f64> (jnum (get sc "int4_auc_delta")) 0.005)))
+    (check "Stage D 0 failed requests" (fx= (get sd "requests_failed") 0))
+    (check "Stage D served_v2 >= 1" (fx>= (get sd "served_v2") 1))
+    (check "Stage D v1 + v2 == ok" (fx= (fx+ (get sd "served_v1") (get sd "served_v2")) (get sd "requests_ok")))
+    (check "Stage D hot_reload_ok" (sj/json-true-p (get sd "hot_reload_ok")))
+    (check "Stage D max_score_drift <= 1e-4" (not (f64> (jnum (get sd "max_score_drift")) 1.0e-4))))
+  (print "  [OK] Gate 1: decomposed recsys_serve_{cli,http} helpers + serve_recsys --acr compile + results JSON invariants")
+  t)
+
+;; Resolves alien-ml-rt binary if present.
+(def- find-rt-bin () -> str (!fs-ro !exec)
+  (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((and (fx> (len env-b) 0) (sh/file-p env-b)) env-b)
+      ((sh/file-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+      (t ""))))
+
+;; Gate 2: Runs live GPU 4-stage E2E validation when CUDA daemon is available (honest [SKIP] on CPU-only hosts).
+(def- gate2-live-gpu-e2e! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((rt-bin (find-rt-bin)))
+    (if (fx= (len rt-bin) 0)
+      (progn (print "[SKIP] m32_recsys_realworld_e2e Gate 2: alien-ml-rt not found") t)
+      (let ((probe (rt/rt-start rt-bin "cuda")))
+        (if (eq (car probe) 'err)
+          (progn (print "[SKIP] m32_recsys_realworld_e2e Gate 2: CUDA device unavailable") t)
+          (let* ((_st (rt/rt-stop (cdr probe)))
+                 (tmp (sh/mktemp-dir "m32_gpu_e2e_"))
+                 (ebin (sh/path-join tmp "bench_e2e"))
+                 (rb (sh/exec-timeout 120 nil
+                       (list "./build/alien" "-O1" "--lib-dir" "lib"
+                             "--file" "bench/ml/bench_recsys_realworld_e2e.aln"
+                             "--bin" ebin) ""))
+                 (_cb (check (cat "compile bench_recsys_realworld_e2e: " (at rb 2)) (fx= (at rb 0) 0)))
+                 (py-bin (sh/getenv-or "ALIEN_PY_BIN" ""))
+                 (_sp (if (fx= (len py-bin) 0)
+                        (print "[SKIP] PyTorch parity: ALIEN_PY_BIN not set")
+                        nil))
+                 (run-args (if (fx> (len py-bin) 0)
+                             (list ebin "--backend" "cuda" "--py-bin" py-bin)
+                             (list ebin "--backend" "cuda" "--skip-pt")))
+                 (rr (sh/exec-timeout 240 nil run-args ""))
+                 (_rm (sh/rm-rf tmp)))
+            (check (cat "live GPU E2E failed: " (at rr 2) " out=" (at rr 1))
+                   (and (fx= (at rr 0) 0) (s/contains (at rr 1) "REALWORLD_RECSYS_E2E_ALL_PASSED")))
+            (print "  [OK] Gate 2: live CUDA 4-stage E2E validation (DLRM+HSTU, Resume, INT8/INT4, HTTP Soak+Reload)")
+            t))))))
+
+;; Entrypoint for m32_recsys_realworld_e2e_test.aln.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M32 Real-World RecSys E2E Validation Test Suite ===")
+  (gate1-cpu-and-results!)
+  (gate2-live-gpu-e2e!)
+  (print "M32_RECSYS_REALWORLD_E2E_PASS")
+  0)

@@ -3149,6 +3149,13 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       xrtAlnScript(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "m8-simd-copy-bce-a64", "", [
+      repo,
+      needCd,
+      "m8t4",
+      xrtAlnScript(repo, "tests/compiler/m8_simd_copy_bce_a64_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
       repo,
       needCd,

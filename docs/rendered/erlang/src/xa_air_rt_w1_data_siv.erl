@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_siv_data/0, xa_air_rt_w1d_simd_x64_stubs/0, xa_air_rt_w1d_siv_routines/0]).
 
@@ -1132,7 +1132,7 @@ xa_air_rt_w1d_sslot_gcm_cache() ->
             '->',
             [i64],
             [attrs, noguard],
-            [impl, ['x86-64-linux', [ret, 1]], [portable, [ret, 0]]]
+            [impl, ['x86-64', [ret, 1]], [aarch64, [ret, 1]], [portable, [ret, 0]]]
         ],
         [
             routine,
@@ -2433,7 +2433,48 @@ xa_air_rt_w1d_sslot_tls13_ops() ->
                                 ]
                             ],
                             ['if', ['<', rc, 0], [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]],
-                            ['if', ['and', ['==', rc, 1], ['==', hbad, 0]], [ret, out]],
+                            [
+                                'if',
+                                ['and', ['==', rc, 1], ['==', hbad, 0]],
+                                [
+                                    'let',
+                                    [[i, i64, ['-', clen, 1]]],
+                                    [
+                                        while,
+                                        ['and', ['>=', i, 0], ['==', [zext, i64, [load, i8, ['i64->ptr', ['+', op, i]], 0]], 0]],
+                                        ['set!', i, ['-', i, 1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', i, 0],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_w1d_sslot_zero_bytes", ['i64->ptr', op], clen],
+                                            [tailcall, "rt_b_cons", ['fix-word', 0], [data, "rt_d_empty"]]
+                                        ],
+                                        [
+                                            'let',
+                                            [[ict, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', op, i]], 0]]], [j, i64, i]],
+                                            [
+                                                while,
+                                                ['<', j, clen],
+                                                [store, i8, ['i64->ptr', ['+', op, j]], 0, [trunc, i8, 0]],
+                                                ['set!', j, ['+', j, 1]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', i, 0],
+                                                [tailcall, "rt_b_cons", ['fix-word', [shl, ict, 3]], [data, "rt_d_empty"]],
+                                                [
+                                                    progn,
+                                                    [store, i64, ['i64->ptr', ['-', ['val->i64', out], 2]], 8, i],
+                                                    [tailcall, "rt_b_cons", ['fix-word', [shl, ict, 3]], out]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
                             ['if', ['>', clen, 0], ['call-void', "rt_w1d_sslot_zero_bytes", ['i64->ptr', op], clen]],
                             [ret, [nil]]
                         ]
@@ -3970,6 +4011,80 @@ xa_air_rt_w1d_ext_bytes_prescan() ->
         ]
     ].
 
+%% Windows x64 2-accumulator AVX2+FMA arm of `rt_w1x_f32_dot_ext_simd` (stays within Win64's 6 volatile xmm0..xmm5).
+% local
+xa_air_rt_w1d_ext_bytes_f32_dot_win() ->
+    [
+        windows,
+        [
+            'let',
+            [[pa, ptr, ['i64->ptr', pa_i]], [pb, ptr, ['i64->ptr', pb_i]], [k, i64, 0], [acc, f64, [f, 0.0]]],
+            [
+                'if',
+                ['and', ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0], ['>=', dim, 8]],
+                [
+                    'let',
+                    [
+                        [y0, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [y1, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [lim16, i64, ['and', dim, -16]]
+                    ],
+                    [
+                        while,
+                        ['<', k, lim16],
+                        ['set!', y0, [vfma, [vload, [vec, f32, 8], pa, 0], [vload, [vec, f32, 8], pb, 0], y0]],
+                        ['set!', y1, [vfma, [vload, [vec, f32, 8], pa, 32], [vload, [vec, f32, 8], pb, 32], y1]],
+                        ['set!', pa, ['ptr+', pa, 64]],
+                        ['set!', pb, ['ptr+', pb, 64]],
+                        ['set!', k, ['+', k, 16]]
+                    ],
+                    [
+                        'if',
+                        ['<=', ['+', k, 8], dim],
+                        [
+                            progn,
+                            ['set!', y0, [vfma, [vload, [vec, f32, 8], pa, 0], [vload, [vec, f32, 8], pb, 0], y0]],
+                            ['set!', pa, ['ptr+', pa, 32]],
+                            ['set!', pb, ['ptr+', pb, 32]],
+                            ['set!', k, ['+', k, 8]]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [sv, [vec, f32, 8], [vadd, y0, y1]],
+                            [
+                                wv,
+                                [vec, f64, 4],
+                                [
+                                    vadd,
+                                    [vwiden, [vec, f64, 4], [vget, [vec, f32, 4], sv, 0]],
+                                    [vwiden, [vec, f64, 4], [vget, [vec, f32, 4], sv, 1]]
+                                ]
+                            ],
+                            [hv, [vec, f64, 2], [vadd, [vget, [vec, f64, 2], wv, 0], [vget, [vec, f64, 2], wv, 1]]]
+                        ],
+                        [vzeroupper],
+                        ['set!', acc, [fadd, [vget, f64, hv, 0], [vget, f64, hv, 1]]]
+                    ]
+                ]
+            ],
+            [
+                while,
+                ['<', k, dim],
+                [
+                    'set!',
+                    acc,
+                    [fadd, acc, [fmul, ['f32->f64', [load, f32, pa, 0]], ['f32->f64', [load, f32, pb, 0]]]]
+                ],
+                ['set!', pa, ['ptr+', pa, 4]],
+                ['set!', pb, ['ptr+', pb, 4]],
+                ['set!', k, ['+', k, 1]]
+            ],
+            [ret, acc]
+        ]
+    ].
+
 %% Wave P2-1b SIMD f32 dot kernel over unaligned raw byte pointer `pa` (`ext-bytes`) and `pb` (`f32-vec`).
 % local
 xa_air_rt_w1d_ext_bytes_f32_dot_simd() ->
@@ -3983,6 +4098,7 @@ xa_air_rt_w1d_ext_bytes_f32_dot_simd() ->
             [attrs, noguard],
             [
                 impl,
+                xa_air_rt_w1d_ext_bytes_f32_dot_win(),
                 [
                     'x86-64',
                     [
@@ -4205,6 +4321,93 @@ xa_air_rt_w1d_ext_bytes_f32_dot_simd() ->
         ]
     ].
 
+%% Windows x64 2-accumulator AVX2+FMA arm of `rt_w1x_f32_l2_ext_simd` (peak 5 YMMs, fits Win64 xmm0..xmm5).
+% local
+xa_air_rt_w1d_ext_bytes_f32_l2_win() ->
+    [
+        windows,
+        [
+            'let',
+            [[pa, ptr, ['i64->ptr', pa_i]], [pb, ptr, ['i64->ptr', pb_i]], [k, i64, 0], [acc, f64, [f, 0.0]]],
+            [
+                'if',
+                ['and', ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0], ['>=', dim, 8]],
+                [
+                    'let',
+                    [
+                        [y0, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [y1, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [neg1, [vec, f32, 8], [vbcast, [vec, f32, 8], ['f64->f32', [f, -1.0]]]],
+                        [lim16, i64, ['and', dim, -16]]
+                    ],
+                    [
+                        while,
+                        ['<', k, lim16],
+                        [
+                            'let',
+                            [[d0, [vec, f32, 8], [vfma, neg1, [vload, [vec, f32, 8], pb, 0], [vload, [vec, f32, 8], pa, 0]]]],
+                            ['set!', y0, [vfma, d0, d0, y0]]
+                        ],
+                        [
+                            'let',
+                            [[d1, [vec, f32, 8], [vfma, neg1, [vload, [vec, f32, 8], pb, 32], [vload, [vec, f32, 8], pa, 32]]]],
+                            ['set!', y1, [vfma, d1, d1, y1]]
+                        ],
+                        ['set!', pa, ['ptr+', pa, 64]],
+                        ['set!', pb, ['ptr+', pb, 64]],
+                        ['set!', k, ['+', k, 16]]
+                    ],
+                    [
+                        'if',
+                        ['<=', ['+', k, 8], dim],
+                        [
+                            progn,
+                            [
+                                'let',
+                                [[d0, [vec, f32, 8], [vfma, neg1, [vload, [vec, f32, 8], pb, 0], [vload, [vec, f32, 8], pa, 0]]]],
+                                ['set!', y0, [vfma, d0, d0, y0]]
+                            ],
+                            ['set!', pa, ['ptr+', pa, 32]],
+                            ['set!', pb, ['ptr+', pb, 32]],
+                            ['set!', k, ['+', k, 8]]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [sv, [vec, f32, 8], [vadd, y0, y1]],
+                            [
+                                wv,
+                                [vec, f64, 4],
+                                [
+                                    vadd,
+                                    [vwiden, [vec, f64, 4], [vget, [vec, f32, 4], sv, 0]],
+                                    [vwiden, [vec, f64, 4], [vget, [vec, f32, 4], sv, 1]]
+                                ]
+                            ],
+                            [hv, [vec, f64, 2], [vadd, [vget, [vec, f64, 2], wv, 0], [vget, [vec, f64, 2], wv, 1]]]
+                        ],
+                        [vzeroupper],
+                        ['set!', acc, [fadd, [vget, f64, hv, 0], [vget, f64, hv, 1]]]
+                    ]
+                ]
+            ],
+            [
+                while,
+                ['<', k, dim],
+                [
+                    'let',
+                    [[df, f64, [fsub, ['f32->f64', [load, f32, pa, 0]], ['f32->f64', [load, f32, pb, 0]]]]],
+                    ['set!', acc, [fadd, acc, [fmul, df, df]]]
+                ],
+                ['set!', pa, ['ptr+', pa, 4]],
+                ['set!', pb, ['ptr+', pb, 4]],
+                ['set!', k, ['+', k, 1]]
+            ],
+            [ret, acc]
+        ]
+    ].
+
 %% Wave P2-1b SIMD f32 squared L2 kernel over unaligned raw byte pointer `pa` (`ext-bytes`) and `pb` (`f32-vec`).
 % local
 xa_air_rt_w1d_ext_bytes_f32_l2_simd() ->
@@ -4218,6 +4421,7 @@ xa_air_rt_w1d_ext_bytes_f32_l2_simd() ->
             [attrs, noguard],
             [
                 impl,
+                xa_air_rt_w1d_ext_bytes_f32_l2_win(),
                 [
                     'x86-64',
                     [

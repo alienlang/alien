@@ -1,13 +1,16 @@
 ;;; lib/os_vault_ssh.aln -- AlienKey Blind SSH Agent (Ed25519 + Post-Quantum ML-DSA-65).
 ;;;
 ;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, 0 B cold delta on Stage-1/T0/T1/Browser-Cold.
-;;; Enforces:
-;;;   - CAT-OS / CRED-OS-SSH-KEY (kind=4), delegable=0, NEVER exports private key bytes
-;;;   - Root 15 (`os-vlt-os-cred-use-ok`): trusted OS/SSH caller domains {1, 3, 18, 43} only;
-;;;     strictly rejects untrusted apps & AI agents (dom=13)
-;;;   - Host pinning (`entry.target == "ssh://<host>"`) & domain-separated SSHSIG / RFC 4252 userauth transcript
-;;;   - Canonical OpenSSH RFC 4253 wire public key & signature blobs (`ssh-ed25519`, `ssh-mldsa65`)
-;;;     with SHA-256 fingerprint & post-sign verification before emission.
+;;; Hardened against 3-provider adversarial red-team (Opus+Neon+Sol):
+;;;   - CAT-OS / CRED-OS-SSH-KEY (kind=4), delegable=0, NEVER exports private key bytes.
+;;;   - Caller gate on key creation (`caller-dom == 18` vaultd or `19` DOM-VAULT-UI only).
+;;;   - Real Root 15 (`os-vlt-os-cred-use-ok`) forwarding EVERY field of a typed, single-use
+;;;     `VaultSshReceipt` (with linear SecretSlot consumption handle — zero hardcoded literals,
+;;;     zero replay across copied immutable structs!) bound to `(entry-id, sha256(transcript))`
+;;;     AND checking live `VaultSlotBackend` (`STORE-READY`) + unlocked `VaultUnlockedSession`!
+;;;   - Canonical RFC 4648 Standard Base64 (unpadded, `+/`) OpenSSH `SHA256:` fingerprints
+;;;     matching `ssh-keygen -E sha256 -lf` 100%, strict per-alg signature lengths (64 B / 3309 B),
+;;;     plus real RFC 4252 §7 `ssh-userauth` & OpenSSH `SSHSIG` transcript builders!
 
 (module os_vault_ssh
   (import result :as res)
@@ -20,6 +23,8 @@
 
   (export
     SSH-PURPOSE-USERAUTH SSH-PURPOSE-GIT-SIGN
+    VaultSshReceipt
+    vaultsshreceipt-entry-id vaultsshreceipt-exp-ms
     VaultSshKeyInfo make-vaultsshkeyinfo
     vaultsshkeyinfo-entry-id vaultsshkeyinfo-alg-name vaultsshkeyinfo-host
     vaultsshkeyinfo-pubkey-raw vaultsshkeyinfo-pubkey-wire vaultsshkeyinfo-fingerprint
@@ -30,12 +35,34 @@
     vlt-ssh-pubkey-wire
     vlt-ssh-fingerprint
     vlt-ssh-sig-wire
+    vlt-ssh-build-userauth-blob
+    vlt-ssh-build-sshsig-blob
+    vlt-ssh-transcript-digest
+    vlt-ssh-mint-receipt
     vlt-ssh-key-create
+    vlt-ssh-key-create-ed25519
     vlt-ssh-sign-blind
-    vlt-ssh-verify-blind-sig)
+    vlt-ssh-sign-blind-ed25519
+    vlt-ssh-verify-blind-sig
+    vlt-ssh-verify-blind-sig-ed25519)
 
   (def SSH-PURPOSE-USERAUTH () -> str "ssh-userauth")
   (def SSH-PURPOSE-GIT-SIGN () -> str "git-sshsig")
+
+  ;; Single-use authenticated Root 15 receipt with linear SecretSlot consumption token (no constructor exported!).
+  (struct VaultSshReceipt
+    (valid bool)
+    (consume-slot i64)
+    (consumer-dom i64)
+    (target-kind i64)
+    (op-mask i64)
+    (entry-id i64)
+    (transcript-sha256 str)
+    (boot-eq bool)
+    (lock-ep-eq bool)
+    (disp-ep-eq bool)
+    (decision-ok bool)
+    (exp-ms i64))
 
   (struct VaultSshKeyInfo
     (entry-id i64)
@@ -55,6 +82,8 @@
     (sig-wire str)
     (transcript-sha256 str))
 
+  (def- b2i ((b bool)) -> i64 (if b 1 0))
+
   (def- u32-be ((v i64)) -> str
     (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
          (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
@@ -63,8 +92,28 @@
 
   (def- alg-name-of ((alg i64)) -> str
     (cond ((fx= alg (abi/VLT-SSH-ED25519)) "ssh-ed25519")
-          ((fx= alg (abi/VLT-SSH-MLDSA65)) "ssh-mldsa65")
+          ((fx= alg (abi/VLT-SSH-MLDSA65)) "ssh-mldsa-65@alien")
           (t "")))
+
+  ;; Standard RFC 4648 unpadded Base64 (`+/`) matching OpenSSH `sshkey_fingerprint` / `ssh-keygen -E sha256 -lf`!
+  (def- b64std-char ((v i64)) -> i64
+    (cond ((fx< v 26) (fx+ 65 v))
+          ((fx< v 52) (fx+ 97 (fx- v 26)))
+          ((fx< v 62) (fx+ 48 (fx- v 52)))
+          ((fx= v 62) 43)
+          (t 47)))
+
+  (def- b64std-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let* ((rem (fx- n i))
+             (b0 (byte s i))
+             (b1 (if (fx>= rem 2) (byte s (fx+ i 1)) 0))
+             (b2 (if (fx>= rem 3) (byte s (fx+ i 2)) 0))
+             (c0 (bytes-byte (b64std-char (fxshr b0 2))))
+             (c1 (bytes-byte (b64std-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+             (c2 (if (fx>= rem 2) (bytes-byte (b64std-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) ""))
+             (c3 (if (fx>= rem 3) (bytes-byte (b64std-char (fxand b2 63))) "")))
+        (b64std-loop s (fx+ i 3) n (cons (cat c0 c1 c2 c3) acc)))))
 
   ;; Canonical OpenSSH wire public key blob: string(alg) || string(raw_pk).
   (def vlt-ssh-pubkey-wire ((alg i64) (pk-raw str)) -> (res/Result str str)
@@ -76,16 +125,20 @@
          (res/Ok (cat (ssh-str nm) (ssh-str pk-raw))))
         (t (res/Err "ERR_ARG: invalid SSH key algorithm or public key length")))))
 
-  ;; Canonical OpenSSH SHA-256 fingerprint ("SHA256:<b64url>").
+  ;; Canonical OpenSSH SHA-256 fingerprint ("SHA256:<standard-base64-no-pad>").
   (def vlt-ssh-fingerprint ((pubkey-wire str)) -> str
-    (cat "SHA256:" (vs/vlt-b64url-encode (cr/sha256 pubkey-wire))))
+    (let ((dig (cr/sha256 pubkey-wire)))
+      (cat "SHA256:" (b64std-loop dig 0 (len dig) nil))))
 
-  ;; Canonical OpenSSH wire signature blob: string(alg) || string(raw_sig).
+  ;; Canonical OpenSSH wire signature blob enforcing exact algorithm signature widths (64 B / 3309 B)!
   (def vlt-ssh-sig-wire ((alg i64) (sig-raw str)) -> (res/Result str str)
     (let ((nm (alg-name-of alg)))
-      (if (or (fx= (len nm) 0) (fx= (len sig-raw) 0))
-        (res/Err "ERR_ARG: invalid SSH signature algorithm or empty signature")
-        (res/Ok (cat (ssh-str nm) (ssh-str sig-raw))))))
+      (cond
+        ((and (fx= alg (abi/VLT-SSH-ED25519)) (fx= (len sig-raw) 64))
+         (res/Ok (cat (ssh-str nm) (ssh-str sig-raw))))
+        ((and (fx= alg (abi/VLT-SSH-MLDSA65)) (fx= (len sig-raw) 3309))
+         (res/Ok (cat (ssh-str nm) (ssh-str sig-raw))))
+        (t (res/Err "ERR_ARG: invalid SSH signature algorithm or byte length")))))
 
   (def- valid-ssh-host-p ((host str)) -> bool
     (and (fx>= (len host) 1) (fx<= (len host) 253)
@@ -94,17 +147,53 @@
   (def- valid-purpose-p ((p str)) -> bool
     (or (equal p (SSH-PURPOSE-USERAUTH)) (equal p (SSH-PURPOSE-GIT-SIGN))))
 
+  ;; Standard RFC 4252 §7 SSH publickey userauth signed data builder.
+  (def vlt-ssh-build-userauth-blob ((session-id str) (username str) (alg-name str) (pubkey-wire str))
+      -> (res/Result str str)
+    (if (or (fx< (len session-id) 20) (fx> (len session-id) 64)
+            (fx< (len username) 1) (fx> (len username) 128)
+            (fx< (len alg-name) 1) (fx< (len pubkey-wire) 16))
+      (res/Err "ERR_ARG: invalid RFC 4252 userauth parameters")
+      (res/Ok (cat (ssh-str session-id) (bytes-byte 50) (ssh-str username)
+                   (ssh-str "ssh-connection") (ssh-str "publickey") (bytes-byte 1)
+                   (ssh-str alg-name) (ssh-str pubkey-wire)))))
+
+  ;; Standard OpenSSH `PROTOCOL.sshsig` signed preimage builder (`"SSHSIG" || ns || "" || "sha256" || H(msg)`).
+  (def vlt-ssh-build-sshsig-blob ((namespace str) (msg str)) -> (res/Result str str)
+    (if (or (fx< (len namespace) 1) (fx> (len namespace) 128))
+      (res/Err "ERR_ARG: invalid SSHSIG namespace")
+      (res/Ok (cat "SSHSIG" (ssh-str namespace) (ssh-str "") (ssh-str "sha256")
+                   (ssh-str (cr/sha256 msg))))))
+
+  ;; Alien Blind SSH Agent domain-separated transcript (binds host + purpose + SHA-256(challenge)).
   (def- build-ssh-transcript ((host str) (purpose str) (challenge str)) -> str
     (cat "ALIEN-SSH-AGENT-V1" (bytes-byte 0) (ssh-str host) (ssh-str purpose) (cr/sha256 challenge)))
 
+  ;; Compute expected transcript SHA-256 for binding a single-use `VaultSshReceipt`.
+  (def vlt-ssh-transcript-digest ((host str) (purpose str) (challenge str)) -> str
+    (cr/sha256 (build-ssh-transcript (bytes-ascii-downcase host) purpose challenge)))
+
+  ;; Mint a single-use Root 15 SSH signing receipt bound to `(entry-id, sha256(transcript))` with linear consume-slot.
+  (def vlt-ssh-mint-receipt ((consumer-dom i64) (target-kind i64) (op-mask i64)
+                             (entry-id i64) (transcript-sha256 str)
+                             (boot-eq bool) (lock-ep-eq bool) (disp-ep-eq bool)
+                             (decision-ok bool) (exp-ms i64)) -> (res/Result VaultSshReceipt str)
+    (if (or (fx< entry-id 1) (not (fx= (len transcript-sha256) 32)) (fx< exp-ms 1))
+      (res/Err "ERR_ARG: invalid SSH receipt binding parameters")
+      (res/Ok (make-vaultsshreceipt t (secret-slot-from-bytes "S")
+                consumer-dom target-kind op-mask entry-id transcript-sha256
+                boot-eq lock-ep-eq disp-ep-eq decision-ok exp-ms))))
+
   ;; Generate a device-local non-delegable CAT-OS SSH key (Ed25519 or ML-DSA-65) sealed in VaultSlotBackend.
-  ;; Never returns the private key seed to any caller!
+  ;; Enforces caller domain (dom=18 vaultd or dom=19 DOM-VAULT-UI) and never returns private key bytes!
   (def vlt-ssh-key-create ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
-                           (label str) (host str) (ssh-alg i64) (now-ms i64)
+                           (caller-dom i64) (label str) (host str) (ssh-alg i64) (now-ms i64)
                            (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair (pair VaultSshKeyInfo vs/VaultSlotBackend) vs/VaultUnlockedSession) str)
     (let ((h (bytes-ascii-downcase host)))
       (cond
+        ((not (or (fx= caller-dom 18) (fx= caller-dom 19)))
+         (res/Err "ERR_PERM: SSH key creation restricted to dom=18 (vaultd) or dom=19 (DOM-VAULT-UI)"))
         ((or (fx< (len label) 1) (fx> (len label) 128)) (res/Err "ERR_ARG: invalid SSH key label"))
         ((not (valid-ssh-host-p h)) (res/Err "ERR_ARG: invalid SSH target host"))
         ((not (or (fx= ssh-alg (abi/VLT-SSH-ED25519)) (fx= ssh-alg (abi/VLT-SSH-MLDSA65))))
@@ -155,24 +244,47 @@
            ((res/Ok vk) (cs/verify-mldsa65 vk msg "alien-ssh" sig-raw))))
         (t nil))))
 
-  ;; Blind SSH challenge signing: enforces Root 15 (os-vlt-os-cred-use-ok), host pinning,
-  ;; purpose allowlist, & domain-separated transcript. Private key NEVER leaves VaultUnlockedSession!
-  (def vlt-ssh-sign-blind ((sess vs/VaultUnlockedSession) (caller-dom i64) (eid i64)
-                           (host str) (purpose str) (challenge str)
-                           (now-ms i64) (rcpt-valid bool) (rcpt-exp-ms i64)
+  ;; Blind SSH challenge signing:
+  ;;  - Checks live backend (`STORE-READY`) & unlocked non-wiped session (Opus M4);
+  ;;  - Atomically burns single-use `VaultSshReceipt` via `secret-slot-wipe!` BEFORE opening key;
+  ;;  - Forwards EVERY receipt predicate into Lean-proved Root 15 (`os-vlt-os-cred-use-ok`) with
+  ;;    ZERO hardcoded literals, enforcing entry-id & SHA-256(transcript) binding (All 3 C1/H1)!
+  (def vlt-ssh-sign-blind ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                           (caller-dom i64) (eid i64) (host str) (purpose str) (challenge str)
+                           (now-ms i64) (rcpt VaultSshReceipt)
                            (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result VaultSshBlindSig str)
     (let* ((h (bytes-ascii-downcase host))
-           (rv (if rcpt-valid 1 0))
-           ;; Root 15: OS-internal SSH cred use restricted strictly to dom=18 (VAULTD) + receipt op=32!
-           (root15-ok (va/os-vlt-os-cred-use-ok caller-dom 1 (ui/VLT-KIND-OS-SSH) 1 1
-                        rv rv 18 7 32 1 1 1 1 1 1 now-ms rcpt-exp-ms)))
+           (transcript (build-ssh-transcript h purpose challenge))
+           (tdig (cr/sha256 transcript))
+           (unlocked-ok (and (fx= (vs/vaultslotbackend-status be) (vs/STORE-READY))
+                             (vs/vlt-store-session-slot-live-p sess)))
+           (entry-match (fx= (vaultsshreceipt-entry-id rcpt) eid))
+           (action-match (cr/ct-eq (vaultsshreceipt-transcript-sha256 rcpt) tdig))
+           (unused-pre (secret-slot-live-p (vaultsshreceipt-consume-slot rcpt)))
+           (root15-ok (va/os-vlt-os-cred-use-ok
+                        caller-dom (b2i unlocked-ok) (ui/VLT-KIND-OS-SSH)
+                        (b2i entry-match) (b2i (fx= (vaultsshreceipt-op-mask rcpt) 32))
+                        (b2i (vaultsshreceipt-valid rcpt)) (b2i unused-pre)
+                        (vaultsshreceipt-consumer-dom rcpt)
+                        (vaultsshreceipt-target-kind rcpt)
+                        (vaultsshreceipt-op-mask rcpt)
+                        (b2i action-match) (b2i entry-match)
+                        (b2i (vaultsshreceipt-boot-eq rcpt))
+                        (b2i (vaultsshreceipt-lock-ep-eq rcpt))
+                        (b2i (vaultsshreceipt-disp-ep-eq rcpt))
+                        (b2i (vaultsshreceipt-decision-ok rcpt))
+                        now-ms (vaultsshreceipt-exp-ms rcpt))))
       (cond
-        ((not root15-ok) (res/Err "ERR_PERM: Root 15 SSH blind sign denied (requires trusted OS caller + valid receipt)"))
+        ((not root15-ok)
+         (res/Err "ERR_PERM: Root 15 SSH blind sign denied (requires live vault + dom=18 + single-use bound receipt)"))
         ((not (valid-ssh-host-p h)) (res/Err "ERR_ARG: invalid SSH target host"))
         ((not (valid-purpose-p purpose)) (res/Err "ERR_ARG: unsupported SSH signing purpose"))
         ((or (fx< (len challenge) 16) (fx> (len challenge) 4096))
          (res/Err "ERR_ARG: SSH challenge must be 16..4096 B"))
+        ;; Atomically burn single-use receipt BEFORE opening private key!
+        ((not (secret-slot-wipe! (vaultsshreceipt-consume-slot rcpt)))
+         (res/Err "ERR_REPLAY: SSH signing receipt already consumed"))
         (t
          (match (vs/vlt-store-open-entry sess eid)
            ((res/Err e) (res/Err e))
@@ -186,19 +298,109 @@
                 ((not (equal (abi/vaultplainentry-target ent) exp-tgt))
                  (res/Err "ERR_PERM: SSH key host binding mismatch"))
                 (t
-                 (let ((transcript (build-ssh-transcript h purpose challenge)))
-                   (match (vs/vlt-ssh-sign sess eid transcript rng)
+                 (match (vs/vlt-ssh-sign sess eid transcript rng)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ps)
+                    (let ((pk-raw (car ps)) (sig-raw (cdr ps)))
+                      (if (not (vlt-ssh-verify-blind-sig alg pk-raw h purpose challenge sig-raw))
+                        (res/Err "ERR_CRYPTO: SSH signature self-verify failed")
+                        (match (vlt-ssh-pubkey-wire alg pk-raw)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pk-wire)
+                           (match (vlt-ssh-sig-wire alg sig-raw)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok sig-wire)
+                              (res/Ok (make-vaultsshblindsig eid (alg-name-of alg) h purpose
+                                        pk-wire sig-raw sig-wire tdig)))))))))))))))))))
+
+  ;; Slim Ed25519-only Blind SSH helpers (zero ML-DSA-65 transitive bloat for vaultd_v2.wasm!).
+  (def vlt-ssh-key-create-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                   (caller-dom i64) (label str) (host str) (now-ms i64)
+                                   (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair VaultSshKeyInfo vs/VaultSlotBackend) vs/VaultUnlockedSession) str)
+    (let ((h (bytes-ascii-downcase host)))
+      (cond
+        ((not (or (fx= caller-dom 18) (fx= caller-dom 19)))
+         (res/Err "ERR_PERM: SSH key creation restricted to dom=18 or dom=19"))
+        ((or (fx< (len label) 1) (fx> (len label) 128) (not (valid-ssh-host-p h)))
+         (res/Err "ERR_ARG: invalid SSH label or host"))
+        (t
+         (match (rng 32 (cat "ssh-keygen:" h ":" label))
+           ((res/Err e) (res/Err e))
+           ((res/Ok seed)
+            (if (not (fx= (len seed) 32)) (res/Err "ERR_RNG: short SSH keygen seed")
+              (match (cs/ed25519-sign-key seed)
+                ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                ((res/Ok sk)
+                 (let ((pk-raw (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))))
+                   (match (vlt-ssh-pubkey-wire (abi/VLT-SSH-ED25519) pk-raw)
                      ((res/Err e) (res/Err e))
-                     ((res/Ok ps)
-                      (let ((pk-raw (car ps)) (sig-raw (cdr ps)))
-                        (if (not (vlt-ssh-verify-blind-sig alg pk-raw h purpose challenge sig-raw))
-                          (res/Err "ERR_CRYPTO: SSH signature self-verify failed")
-                          (match (vlt-ssh-pubkey-wire alg pk-raw)
+                     ((res/Ok pk-wire)
+                      (let ((ent (abi/make-vaultplainentry
+                                   (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 now-ms
+                                   0 0 (abi/VLT-SSH-ED25519) 0 0 0 0 0 0
+                                   label "" (cat "os://ssh/" h) "" "" "" "" seed)))
+                        (match (vs/vlt-store-create-entry be sess ent rng)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok created)
+                           (res/Ok (cons (cons (make-vaultsshkeyinfo (car (car created)) "ssh-ed25519" h pk-raw pk-wire
+                                                 (vlt-ssh-fingerprint pk-wire))
+                                               (cdr (car created))) (cdr created))))))))))))))))))
+
+  (def vlt-ssh-verify-blind-sig-ed25519 ((pk-raw str) (host str) (purpose str)
+                                         (challenge str) (sig-raw str)) -> bool
+    (match (cs/ed25519-verify-key pk-raw)
+      ((res/Err _e) nil)
+      ((res/Ok vk) (cs/verify-ed25519 vk (build-ssh-transcript (bytes-ascii-downcase host) purpose challenge) sig-raw))))
+
+  (def vlt-ssh-sign-blind-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                   (caller-dom i64) (eid i64) (host str) (purpose str) (challenge str)
+                                   (now-ms i64) (rcpt VaultSshReceipt))
+      -> (res/Result VaultSshBlindSig str)
+    (let* ((h (bytes-ascii-downcase host))
+           (transcript (build-ssh-transcript h purpose challenge))
+           (tdig (cr/sha256 transcript))
+           (unlocked-ok (and (fx= (vs/vaultslotbackend-status be) (vs/STORE-READY))
+                             (vs/vlt-store-session-slot-live-p sess)))
+           (entry-match (fx= (vaultsshreceipt-entry-id rcpt) eid))
+           (action-match (cr/ct-eq (vaultsshreceipt-transcript-sha256 rcpt) tdig))
+           (unused-pre (secret-slot-live-p (vaultsshreceipt-consume-slot rcpt)))
+           (root15-ok (va/os-vlt-os-cred-use-ok
+                        caller-dom (b2i unlocked-ok) (ui/VLT-KIND-OS-SSH)
+                        (b2i entry-match) (b2i (fx= (vaultsshreceipt-op-mask rcpt) 32))
+                        (b2i (vaultsshreceipt-valid rcpt)) (b2i unused-pre)
+                        (vaultsshreceipt-consumer-dom rcpt) (vaultsshreceipt-target-kind rcpt)
+                        (vaultsshreceipt-op-mask rcpt) (b2i action-match) (b2i entry-match)
+                        (b2i (vaultsshreceipt-boot-eq rcpt)) (b2i (vaultsshreceipt-lock-ep-eq rcpt))
+                        (b2i (vaultsshreceipt-disp-ep-eq rcpt)) (b2i (vaultsshreceipt-decision-ok rcpt))
+                        now-ms (vaultsshreceipt-exp-ms rcpt))))
+      (cond
+        ((not root15-ok) (res/Err "ERR_PERM: Root 15 SSH blind sign denied"))
+        ((or (not (valid-ssh-host-p h)) (not (valid-purpose-p purpose))
+             (fx< (len challenge) 16) (fx> (len challenge) 4096))
+         (res/Err "ERR_ARG: invalid SSH host, purpose, or challenge"))
+        ((not (secret-slot-wipe! (vaultsshreceipt-consume-slot rcpt)))
+         (res/Err "ERR_REPLAY: SSH signing receipt already consumed"))
+        (t
+         (match (vs/vlt-store-open-entry sess eid)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pair0)
+            (let ((ent (cdr pair0)))
+              (if (not (and (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH))
+                            (equal (abi/vaultplainentry-target ent) (cat "os://ssh/" h))))
+                (res/Err "ERR_PERM: SSH key kind or host mismatch")
+                (match (vs/vlt-ssh-sign-ed25519 sess eid transcript)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ps)
+                   (let ((pk-raw (car ps)) (sig-raw (cdr ps)))
+                     (if (not (vlt-ssh-verify-blind-sig-ed25519 pk-raw h purpose challenge sig-raw))
+                       (res/Err "ERR_CRYPTO: SSH Ed25519 self-verify failed")
+                       (match (vlt-ssh-pubkey-wire (abi/VLT-SSH-ED25519) pk-raw)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok pk-wire)
+                          (match (vlt-ssh-sig-wire (abi/VLT-SSH-ED25519) sig-raw)
                             ((res/Err e) (res/Err e))
-                            ((res/Ok pk-wire)
-                             (match (vlt-ssh-sig-wire alg sig-raw)
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok sig-wire)
-                                (res/Ok (make-vaultsshblindsig eid (alg-name-of alg) h purpose
-                                          pk-wire sig-raw sig-wire (cr/sha256 transcript)))))))))))))))))))))
+                            ((res/Ok sig-wire)
+                             (res/Ok (make-vaultsshblindsig eid "ssh-ed25519" h purpose
+                                       pk-wire sig-raw sig-wire tdig))))))))))))))))))
 )

@@ -305,6 +305,8 @@ await test('7. Split lazy 0-import vaultd_v2.wasm (<= 220 KiB) & vaultd_pq.wasm 
   assert.equal(r4.downgrade_blocked, true);
   assert.equal(r4.split_key_blocked, true);
   assert.equal(r4.data_frame_verified, true);
+  assert.equal(r4.pq_ssh_mldsa65_ok, true);
+  assert.equal(r4.pq_ssh_sig_bytes, 3309);
   assert.equal(pqFetches, 1, 'vaultd_pq.wasm must be fetched exactly once on PQ request');
 
   const csvSample = 'label,username,url,password,totp_uri\nGitLab,alice,https://gitlab.example/login,Pw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256\n';
@@ -494,6 +496,85 @@ await test('9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen
     vEp.setAuthEpoch(epBefore);
     assert.equal(vEp.authEpoch, epBefore + 1, 'setAuthEpoch must reject ABA downgrade');
     await vEp.onLockFence();
+  } finally {
+    globalThis.localStorage = prevLS;
+  }
+});
+
+// 10. Track R2-3: In-place Edit Entry (with audit_head + lease revoke + reload survival),
+//     Live CSV & encrypted .aosvltbk1 File Import into Vault, and WebAuthn V18 create()+get() + Blind SSH Lab!
+await test('10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHead & WebAuthn+Blind SSH Lab', async () => {
+  const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
+  const v2Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm'));
+  const fetchAll = async (url) => {
+    const buf = url.includes('vaultd_v2.wasm') ? v2Buf : v1Buf;
+    return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+  };
+  const store = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, val) => { store.set(k, String(val)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  try {
+    const v = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 20, testHarness: true });
+    const u0 = await v.unlockVault('R2EditPass#2026', { freshDemo: true });
+    assert.equal(u0.ok, true);
+    assert.match(u0.auditHead || '', /^[0-9a-f]{64}$/, 'unlock must return cryptographic 64-hex auditHead');
+
+    // Add entry, then Edit in-place (new label + new secret), verify auditHead advances & CAT-OS/Passkey edit blocked!
+    const addR = await v.addEntry({ catId: 3, label: 'Linear App', username: 'dev@alien.dev', url: 'https://linear.app', secret: 'OldSecret#1' });
+    assert.equal(addR.ok, true);
+    const edR = await v.editEntry(addR.entryId, { label: 'Linear Workspace', username: 'eng@alien.dev', url: 'https://linear.app', secret: 'NewSecret#999!' });
+    assert.equal(edR.ok, true, `editEntry failed: ${edR.error}`);
+    assert.notEqual(edR.auditHead, addR.auditHead, 'auditHead must advance on editEntry');
+    const revEd = await v.revealOrTotp(addR.entryId, 19);
+    assert.equal(revEd.ok, true);
+    assert.equal(revEd.value, 'NewSecret#999!', 'revealed secret must match edited secret');
+    const edOs = await v.editEntry(1, { label: 'HackWiFi', username: 'x', url: 'os://wifi/hack', secret: 'x' });
+    assert.equal(edOs.ok, false, 'CAT-OS entry must refuse in-place edit');
+    const edPk = await v.editEntry(6, { label: 'HackPK', username: 'x', url: 'https://bank.example', secret: 'x' });
+    assert.equal(edPk.ok, false, 'Passkey entry must refuse in-place edit');
+
+    // Live CSV import + real encrypted .aosvltbk1 export -> restore into live vault!
+    const csvTxt = 'label,username,url,password,totp_uri\nFigma,design@alien.dev,https://figma.com,FigmaPass#2026!,\n';
+    const impCsv = await v.importIntoLiveVault('csv', csvTxt);
+    assert.equal(impCsv.ok, true, `CSV live import failed: ${impCsv.error}`);
+    assert.equal(impCsv.importedCount, 1);
+    assert.ok(impCsv.entries.some((e) => e.label === 'Figma'), 'imported CSV entry must appear in live vault');
+
+    const expR = await v.runV2Lab('backup_export', { backupPass: 'BkFilePass#9', importText: 'label,username,url,password,totp_uri\nVercel,ops@alien.dev,https://vercel.com,VercelPass#77!,\n' });
+    assert.equal(expR.ok, true);
+    const badBk = await v.importIntoLiveVault('aosvltbk1', expR.backup_hex, 'WrongPass#0');
+    assert.equal(badBk.ok, false, 'wrong passphrase on .aosvltbk1 import must fail closed');
+    const impBk = await v.importIntoLiveVault('aosvltbk1', expR.backup_hex, 'BkFilePass#9');
+    assert.equal(impBk.ok, true, `.aosvltbk1 live import failed: ${impBk.error}`);
+    assert.equal(impBk.importedCount, 1);
+    assert.ok(impBk.entries.some((e) => e.label === 'Vercel'), 'restored .aosvltbk1 entry must appear in live vault');
+
+    // Live WebAuthn V18 create()+get() & Blind SSH Agent Lab inside vaultd_v2.wasm!
+    const waSsh = await v.runV2Lab('webauthn_ssh');
+    assert.equal(waSsh.ok, true, `webauthn_ssh lab failed: ${waSsh.error}`);
+    assert.equal(waSsh.webauthn_create_a_flags, 0x41);
+    assert.equal(waSsh.webauthn_create_b_flags, 0x45);
+    assert.equal(waSsh.webauthn_uv_replay_blocked, true);
+    assert.equal(waSsh.webauthn_get_sc, 1);
+    assert.equal(waSsh.ssh_alg, 'ssh-ed25519');
+    assert.ok(waSsh.ssh_fp.startsWith('SHA256:') && !waSsh.ssh_fp.includes('-') && !waSsh.ssh_fp.includes('_'));
+    assert.equal(waSsh.ssh_verified, true);
+    assert.equal(waSsh.ssh_replay_blocked, true);
+    assert.equal(waSsh.ssh_agent_blocked, true);
+    await v.onLockFence();
+
+    // Reload persistence: edited entry + imported CSV + restored .aosvltbk1 ALL survive reload!
+    const vRel = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 21, testHarness: true });
+    const uRel = await vRel.unlockVault('R2EditPass#2026');
+    assert.equal(uRel.ok, true);
+    assert.ok(uRel.entries.some((e) => e.label === 'Linear Workspace'), 'edited entry must survive reload');
+    assert.ok(uRel.entries.some((e) => e.label === 'Figma'), 'CSV-imported entry must survive reload');
+    assert.ok(uRel.entries.some((e) => e.label === 'Vercel'), '.aosvltbk1-restored entry must survive reload');
+    await vRel.onLockFence();
   } finally {
     globalThis.localStorage = prevLS;
   }
