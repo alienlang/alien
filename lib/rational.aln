@@ -48,29 +48,53 @@
   ;; Narrows an int already proven to lie in the fixnum range (0 for anything wider).
   (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; Euclid on fixnums (a, b >= 0).
-  (def- gcd-fix ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-fix b (fxmod a b))))
+  ;; Euclid remainder loop on fixnums (a, b >= 0).
+  (def- gcd-euclid ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-euclid b (fxmod a b))))
 
-  ;; Euclid on exact integers (a, b >= 0), switching to fixnums once both fit.
+  ;; Fixnum GCD: strips powers of two via hardware i64-ctz only when even, then finishes with Euclid.
+  (def- gcd-fix ((a i64) (b i64)) -> i64
+    (cond
+      ((fx= a 0) b)
+      ((fx= b 0) a)
+      ((fx= (fxand (fxor a b) 1) 0)
+       (let* ((ta (i64-ctz a)) (tb (i64-ctz b)) (tz (if (fx< ta tb) ta tb)))
+         (fxshl (gcd-euclid (fxshr a ta) (fxshr b tb)) tz)))
+      (t (gcd-euclid a b))))
+
+  ;; Euclid on exact integers (a, b >= 0), switching to binary Stein GCD once both fit in fixnums.
   (def- gcd-big ((a int) (b int)) -> int
     (cond ((= b 0) a) ((and (fixnump a) (fixnump b)) (gcd-fix a b)) (t (gcd-big b (mod a b)))))
 
   ;; The greatest common divisor of |a| and |b| (gcd(0, 0) = 0).
   (def igcd ((a int) (b int)) -> int
-    (let ((x (iabs a)) (y (iabs b))) (if (< x y) (gcd-big y x) (gcd-big x y))))
+    (if (and (fixnump a) (fixnump b) (fx> a -1152921504606846975) (fx> b -1152921504606846975))
+      (gcd-fix (if (fx< a 0) (fx- 0 a) a) (if (fx< b 0) (fx- 0 b) b))
+      (let ((x (iabs a)) (y (iabs b))) (if (< x y) (gcd-big y x) (gcd-big x y)))))
 
   ;; The least common multiple of |a| and |b| (0 when either is zero).
   (def ilcm ((a int) (b int)) -> int
-    (if (or (= a 0) (= b 0)) 0 (* (/ (iabs a) (igcd a b)) (iabs b))))
+    (cond
+      ((or (= a 0) (= b 0)) 0)
+      ((and (fixnump a) (fixnump b) (fx>= a -1073741823) (fx<= a 1073741823) (fx>= b -1073741823) (fx<= b 1073741823))
+       (let ((ua (if (fx< a 0) (fx- 0 a) a)) (ub (if (fx< b 0) (fx- 0 b) b)))
+         (fx* (fx/ ua (gcd-fix ua ub)) ub)))
+      (t (* (/ (iabs a) (igcd a b)) (iabs b)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Construction
   ;; ---------------------------------------------------------------------------
 
-  ;; The canonical num/den for den != 0.
+  ;; The canonical num/den for den != 0, with an exact fixnum fast path.
   (def- canon ((n int) (d int)) -> Rat
-    (let* ((g (igcd n d)) (s (if (< d 0) -1 1)))
-      (if (= n 0) (make-rat 0 1) (make-rat (* s (/ n g)) (* s (/ d g))))))
+    (cond
+      ((= n 0) (make-rat 0 1))
+      ((and (fixnump n) (fixnump d) (fx> n -1152921504606846975) (fx> d -1152921504606846975))
+       (let* ((an (if (fx< n 0) (fx- 0 n) n)) (ad (if (fx< d 0) (fx- 0 d) d))
+              (g (gcd-fix an ad))
+              (qn (fx/ n g)) (qd (fx/ d g)))
+         (if (fx< qd 0) (make-rat (fx- 0 qn) (fx- 0 qd)) (make-rat qn qd))))
+      (t (let* ((g (igcd n d)) (s (if (< d 0) -1 1)))
+           (make-rat (* s (/ n g)) (* s (/ d g)))))))
 
   ;; num/den in lowest terms; Err for a zero denominator.
   (def rat-make ((n int) (d int)) -> (r/Result Rat str)
@@ -89,12 +113,30 @@
   ;; Arithmetic (Fraction._add, _sub, _mul, _div)
   ;; ---------------------------------------------------------------------------
 
-  ;; a + s * b with Knuth's gcd-saving formula (s = 1 or -1).
-  (def- add-signed ((a Rat) (b Rat) (s int)) -> Rat
-    (let* ((na (rat-num a)) (da (rat-den a)) (nb (* s (rat-num b))) (db (rat-den b)) (g (igcd da db)))
-      (if (= g 1) (make-rat-or-zero (+ (* na db) (* da nb)) (* da db))
-        (let* ((sa (/ da g)) (tt (+ (* na (/ db g)) (* nb sa))) (g2 (igcd tt g)))
-          (if (= g2 1) (make-rat-or-zero tt (* sa db)) (make-rat-or-zero (/ tt g2) (* sa (/ db g2))))))))
+  ;; True when fixnum x satisfies |x| <= 536870911 (2^29 - 1), so a*b + c*d never overflows 61-bit fixnums.
+  (defmacro small29? (x) `(and (fx>= ,x -536870911) (fx<= ,x 536870911)))
+  ;; True when fixnum x satisfies |x| <= 1073741823 (2^30 - 1), so a*b never overflows 61-bit fixnums.
+  (defmacro small30? (x) `(and (fx>= ,x -1073741823) (fx<= ,x 1073741823)))
+
+  ;; a + s * b with Knuth's gcd-saving formula (s = 1 or -1), fast-pathing 29-bit fixnum operands.
+  (def- add-signed ((a Rat) (b Rat) (s i64)) -> Rat
+    (let ((da (rat-den a)) (db (rat-den b)) (na (rat-num a)) (nb0 (rat-num b)))
+      (if (and (fixnump da) (fixnump db) (fixnump na) (fixnump nb0)
+               (fx<= da 536870911) (fx<= db 536870911) (small29? na) (small29? nb0))
+        (let* ((nb (if (fx< s 0) (fx- 0 nb0) nb0))
+               (g (gcd-fix da db)))
+          (if (fx= g 1)
+            (let ((num (fx+ (fx* na db) (fx* da nb))))
+              (if (fx= num 0) (make-rat 0 1) (make-rat num (fx* da db))))
+            (let* ((sa (fx/ da g)) (tt (fx+ (fx* na (fx/ db g)) (fx* nb sa))))
+              (if (fx= tt 0) (make-rat 0 1)
+                (let ((g2 (gcd-fix (if (fx< tt 0) (fx- 0 tt) tt) g)))
+                  (if (fx= g2 1) (make-rat tt (fx* sa db))
+                    (make-rat (fx/ tt g2) (fx* sa (fx/ db g2)))))))))
+        (let* ((nb (* s nb0)) (g (igcd da db)))
+          (if (= g 1) (make-rat-or-zero (+ (* na db) (* da nb)) (* da db))
+            (let* ((sa (/ da g)) (tt (+ (* na (/ db g)) (* nb sa))) (g2 (igcd tt g)))
+              (if (= g2 1) (make-rat-or-zero tt (* sa db)) (make-rat-or-zero (/ tt g2) (* sa (/ db g2))))))))))
 
   ;; num/den already coprime, except that a zero numerator becomes 0/1.
   (def- make-rat-or-zero ((n int) (d int)) -> Rat (if (= n 0) (make-rat 0 1) (make-rat n d)))
@@ -105,19 +147,32 @@
   ;; a - b.
   (def rat-sub ((a Rat) (b Rat)) -> Rat (add-signed a b -1))
 
-  ;; a * b, cancelling cross gcds first.
+  ;; a * b, cancelling cross gcds first (fast-pathing 30-bit fixnum operands).
   (def rat-mul ((a Rat) (b Rat)) -> Rat
-    (let* ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b))
-           (g1 (igcd na db)) (g2 (igcd nb da)))
-      (if (or (= na 0) (= nb 0)) (make-rat 0 1)
-        (make-rat (* (/ na g1) (/ nb g2)) (* (/ db g1) (/ da g2))))))
+    (let ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b)))
+      (cond
+        ((or (= na 0) (= nb 0)) (make-rat 0 1))
+        ((and (fixnump na) (fixnump da) (fixnump nb) (fixnump db)
+              (small30? na) (fx<= da 1073741823) (small30? nb) (fx<= db 1073741823))
+         (let ((g1 (gcd-fix (if (fx< na 0) (fx- 0 na) na) db))
+               (g2 (gcd-fix (if (fx< nb 0) (fx- 0 nb) nb) da)))
+           (make-rat (fx* (fx/ na g1) (fx/ nb g2)) (fx* (fx/ db g1) (fx/ da g2)))))
+        (t (let ((g1 (igcd na db)) (g2 (igcd nb da)))
+             (make-rat (* (/ na g1) (/ nb g2)) (* (/ db g1) (/ da g2))))))))
 
-  ;; a / b; Err when b is zero.
+  ;; a / b; Err when b is zero (fast-pathing 30-bit fixnum operands).
   (def rat-div ((a Rat) (b Rat)) -> (r/Result Rat str)
     (let ((nb (rat-num b)) (db (rat-den b)) (na (rat-num a)) (da (rat-den a)))
       (cond
         ((= nb 0) (r/Err "rational: ZeroDivisionError: division by zero"))
         ((= na 0) (r/Ok (make-rat 0 1)))
+        ((and (fixnump na) (fixnump da) (fixnump nb) (fixnump db)
+              (small30? na) (fx<= da 1073741823) (small30? nb) (fx<= db 1073741823))
+         (let* ((g1 (gcd-fix (if (fx< na 0) (fx- 0 na) na) (if (fx< nb 0) (fx- 0 nb) nb)))
+                (g2 (gcd-fix db da))
+                (n (fx* (fx/ na g1) (fx/ db g2)))
+                (d (fx* (fx/ nb g1) (fx/ da g2))))
+           (r/Ok (if (fx< d 0) (make-rat (fx- 0 n) (fx- 0 d)) (make-rat n d)))))
         (t (let* ((g1 (igcd na nb)) (g2 (igcd db da)) (n (* (/ na g1) (/ db g2))) (d (* (/ nb g1) (/ da g2))))
              (r/Ok (if (< d 0) (make-rat (- 0 n) (- 0 d)) (make-rat n d))))))))
 
@@ -181,14 +236,15 @@
   ;; Comparison and rounding
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact comparison: -1, 0 or 1.
+  ;; Exact comparison: -1, 0 or 1 (fast-pathing 30-bit fixnum operands).
   (def rat-cmp ((a Rat) (b Rat)) -> i64
-    (let ((l (* (rat-num a) (rat-den b)))
-          (rr (* (rat-num b) (rat-den a))))
-      (cond
-        ((< l rr) -1)
-        ((> l rr) 1)
-        (t 0))))
+    (let ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b)))
+      (if (and (fixnump na) (fixnump da) (fixnump nb) (fixnump db)
+               (small30? na) (fx<= da 1073741823) (small30? nb) (fx<= db 1073741823))
+        (let ((l (fx* na db)) (rr (fx* nb da)))
+          (cond ((fx< l rr) -1) ((fx> l rr) 1) (t 0)))
+        (let ((l (* na db)) (rr (* nb da)))
+          (cond ((< l rr) -1) ((> l rr) 1) (t 0))))))
 
   ;; Equality (canonical forms make it structural).
   (def rat-eq ((a Rat) (b Rat)) -> bool (and (= (rat-num a) (rat-num b)) (= (rat-den a) (rat-den b))))
@@ -373,8 +429,8 @@
   (def- f64-split ((x f64) (e i64)) -> (pair int i64)
     (cond
       ((not (f64< x 9007199254740992.0)) (f64-split (f64* x 0.5) (fx+ e 1)))
-      ((f64= x (f64 (f64->int x))) (cons (f64->int x) e))
-      (t (f64-split (f64* x 2.0) (fx- e 1)))))
+      (t (let ((q (ix (f64->int x))))
+           (if (f64= x (f64 q)) (cons q e) (f64-split (f64* x 2.0) (fx- e 1)))))))
 
   ;; The exact value of a finite f64 (Python Fraction(float)); Err for infinities and NaN.
   (def rat-from-f64 ((x f64)) -> (r/Result Rat str)
@@ -393,8 +449,14 @@
           ((fx>= k 0) (f64* x (pow2-f k)))
           (t (f64* x (f64/ 1.0 (pow2-f (fx- 0 k)))))))
 
-  ;; 2^k as an f64 for 0 <= k <= 600 (exact).
-  (def- pow2-f ((k i64)) -> f64 (f64 (pow2 k)))
+  ;; Exact 2^k in f64 by squaring for 0 <= k <= 600 (every intermediate is an exact IEEE-754 power of two).
+  (def- pow2-f-loop ((k i64) (base f64) (acc f64)) -> f64
+    (cond ((fx= k 0) acc)
+          ((fx= (fxand k 1) 1) (pow2-f-loop (fxshr k 1) (f64* base base) (f64* acc base)))
+          (t (pow2-f-loop (fxshr k 1) (f64* base base) acc))))
+
+  ;; 2^k as an exact f64 for 0 <= k <= 600 (zero BigInt allocation, zero rt_b_f64).
+  (def- pow2-f ((k i64)) -> f64 (pow2-f-loop k 2.0 1.0))
 
   ;; The correctly rounded f64 of n/d for n, d > 0 (ties to even, subnormals included); Err on overflow.
   (def- quot-f64 ((n int) (d int)) -> (r/Result f64 str)
@@ -408,7 +470,7 @@
       (cond
         ((fx< prec 0) (r/Ok 0.0))
         ((fx> (fx+ ex (if (= q2 (pow2 (if (fx> prec 0) prec 0))) 1 0)) 1023) (r/Err "rational: OverflowError: too large for an f64"))
-        (t (r/Ok (ldexp (f64 q2) (fx- 0 sh)))))))
+        (t (r/Ok (ldexp (f64 (ix q2)) (fx- 0 sh)))))))
 
   ;; The correctly rounded f64 nearest a (Python float(Fraction)); Err when it overflows. Values certainly beyond
   ;; the f64 range (by digit counts, before any power of two is built) overflow or flush to a signed zero, and a

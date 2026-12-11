@@ -209,16 +209,8 @@
       (and (f64> hi (f64+ (f64* (f64* 100.0 (eps-f64)) (f64+ (ab ci) hi)) (f64* 1000.0 (uflow-f64))))
            (not (f64= lo ci)) (not (f64= hi2 ci)))))
 
-  ;; Returns index of the lowest set bit of positive 12-bit integer mask (zero recursion/call overhead).
-  (defmacro ctz12 (mask)
-    `(let* ((cm-m# ,mask)
-            (cm-b0# (if (fx= (fxand cm-m# 255) 0) 8 0))
-            (cm-m1# (fxshr cm-m# cm-b0#))
-            (cm-b1# (if (fx= (fxand cm-m1# 15) 0) 4 0))
-            (cm-m2# (fxshr cm-m1# cm-b1#))
-            (cm-b2# (if (fx= (fxand cm-m2# 3) 0) 2 0))
-            (cm-m3# (fxshr cm-m2# cm-b2#)))
-       (fx+ (fx+ (fx+ cm-b0# cm-b1#) cm-b2#) (if (fx= (fxand cm-m3# 1) 0) 1 0))))
+  ;; Returns index of the lowest set bit of positive 12-bit integer mask via hardware i64-ctz.
+  (defmacro ctz12 (mask) `(i64-ctz ,mask))
 
   ;; Evaluates f at 3D point (x0, x1, x2) via a single compact helper (prevents L1i bloat across 33 box points).
   (def- eval3 ((f QuadNdFn) (x0 f64) (x1 f64) (x2 f64)) -> f64
@@ -561,7 +553,7 @@
          (f64-vec-ref h 0) (f64-vec-ref h 1) (f64-vec-ref h 2) (f64-vec-ref h 3)))
       ((fx= d 1)
        (let* ((c0 (f64-vec-ref c 0)) (h0 (f64-vec-ref h 0))
-              (f1 (lambda ((x f64)) -> f64 (f (f64-vec-make 1 x)))))
+              (f1 (lambda ((x f64)) -> f64 (let ((y (f (f64-vec-make 1 x)))) y))))
          (bind ((v f64) (e f64) (ra f64) (sc f64) (ok bool))
            (qk/quad-gk15-raw f1 (f64- c0 h0) (f64+ c0 h0))
            (values v e (if (axis-splittable? c h 0) 0 -1) ok))))
@@ -797,9 +789,9 @@
                        (buf !f64-vec) (hp !f64-vec) (bcap i64) (n i64) (neval i64) (area f64) (errsum f64))
     -> (r/Result qk/QuadResult str)
     (let* ((voff (fxshl d 1))
-           (e0 (f64-vec-ref hp 0)) (top (f64->int (f64-vec-ref hp 1)))
+           (e0 (f64-vec-ref hp 0)) (top (to-fx (f64->int (f64-vec-ref hp 1))))
            (off (fx* top stride)) (v0 (f64-vec-ref buf (fx+ off voff)))
-           (ax (f64->int (f64-vec-ref buf (fx+ off (fx+ voff 2))))))
+           (ax (to-fx (f64->int (f64-vec-ref buf (fx+ off (fx+ voff 2)))))))
       (cond
         ((fx< ax 0)
          (bind ((sv f64) (se f64)) (iheap-resum buf hp 0 n stride voff 0.0 0.0)

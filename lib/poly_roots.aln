@@ -394,10 +394,10 @@
        (or (f64< rl-ax rl-bx) (and (f64= rl-ax rl-bx) (fle-m (f64-vec-ref ,z (fx+ rl-a 1)) (f64-vec-ref ,z (fx+ rl-b 1)))))))
 
   ;; Copy tail of one sorted merge run of root indices.
-  (def- copy-idx ((src i32-vec) (dst !i32-vec) (i i64) (end i64) (k i64)) -> !i32-vec
+  (def- copy-idx ((src &i32-vec) (dst !i32-vec) (i i64) (end i64) (k i64)) -> !i32-vec
     (if (fx= i end) dst (copy-idx src (i32-vec-set dst k (i32-vec-ref src i)) (fx+ i 1) end (fx+ k 1))))
   ;; Merge two sorted runs of root indices into dst.
-  (def- merge-roots ((src i32-vec) (dst !i32-vec) (z f64-vec) (i i64) (mid i64) (j i64) (end i64) (k i64)) -> !i32-vec
+  (def- merge-roots ((src &i32-vec) (dst !i32-vec) (z f64-vec) (i i64) (mid i64) (j i64) (end i64) (k i64)) -> !i32-vec
     (cond
       ((fx= i mid) (copy-idx src dst j end k))
       ((fx= j end) (copy-idx src dst i mid k))
@@ -406,18 +406,19 @@
              (merge-roots src (i32-vec-set dst k a) z (fx+ i 1) mid j end (fx+ k 1))
              (merge-roots src (i32-vec-set dst k b) z i mid (fx+ j 1) end (fx+ k 1)))))))
   ;; One width-w merge pass over root indices.
-  (def- merge-root-pass ((src i32-vec) (dst !i32-vec) (z f64-vec) (i i64) (w i64) (n i64)) -> !i32-vec
+  (def- merge-root-pass ((src &i32-vec) (dst !i32-vec) (z f64-vec) (i i64) (w i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst
       (let ((mid (fx+ i w)))
         (if (fx>= mid n) (copy-idx src dst i n i)
           (let* ((end0 (fx+ mid w)) (end (if (fx< end0 n) end0 n)))
             (merge-root-pass src (merge-roots src dst z i mid mid end i) z end w n))))))
-  ;; Bottom-up merge sort over root indices 0..n-1.
-  (def- sort-root-ids ((src i32-vec) (z f64-vec) (w i64) (n i64)) -> i32-vec
+  ;; Bottom-up merge sort over root indices 0..n-1 ping-ponging two reusable buffers (zero per-pass allocation).
+  (def- sort-root-ids ((src !i32-vec) (dst !i32-vec) (z f64-vec) (w i64) (n i64)) -> i32-vec
     (if (fx>= w n) src
-      (sort-root-ids (merge-root-pass src (i32-vec-make n 0) z 0 w n) z (fxshl w 1) n)))
+      (let (((d1 !i32-vec) (merge-root-pass src dst z 0 w n)))
+        (sort-root-ids d1 src z (fxshl w 1) n))))
   ;; Initialize root indices 0..n-1.
-  (def- iota-ids ((dst !i32-vec) (i i64) (n i64)) -> i32-vec
+  (def- iota-ids ((dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx= i n) dst (iota-ids (i32-vec-set dst i i) (fx+ i 1) n)))
   ;; Build final sorted (list (pair f64 f64)) in one reverse pass, inserting lo deflated zeros in place.
   (def- emit-sorted ((z f64-vec) (ord i32-vec) (k i64) (lo i64) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
@@ -443,7 +444,7 @@
              (match (iterate p z nz tol iters)
                ((res/Err msg) (res/Err msg))
                ((res/Ok out)
-                (let ((ord (sort-root-ids (iota-ids (i32-vec-make d 0) 0 d) out 1 d)))
+                (let ((ord (sort-root-ids (iota-ids (i32-vec-make d 0) 0 d) (i32-vec-make d 0) out 1 d)))
                   (res/Ok (emit-sorted out ord (fx- d 1) lo nil))))))))))
 
   ;; Validates integer limits while they are still lossless; no wide integer reaches a fixnum intrinsic.
