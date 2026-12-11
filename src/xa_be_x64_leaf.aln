@@ -2270,8 +2270,9 @@
          (m (xa-md-modrm reg rm)))
     (xa-md-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
-;; Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
-;; `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+;; Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+;; bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+;; `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
 (def- xa-rt-media-probe-x64-ir ()
   (reverse
     (xa-asm nil
@@ -2296,8 +2297,11 @@
       (label 3)
       (movzx-rm8 0 9 1) (cmp-ri 0 0) (jcc "ne" 1)
       (movzx-rm8 0 9 0) (cmp-ri 0 49) (jcc "e" 9)
-      (cmp-ri 0 50) (jcc "ne" 1)
-      (mov-ri 6 -5) (jmp 4)
+      (cmp-ri 0 50) (jcc "e" 10)
+      (cmp-ri 0 51) (jcc "ne" 1)
+      (mov-ri 6 -17) (jmp 4)
+      (label 10)
+      (mov-ri 6 -21) (jmp 4)
       (label 9)
       (add-ri 4 24) (mov-ri 0 1) (ret)
       (label 4)
@@ -2316,55 +2320,11 @@
       (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" 8)
       (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" 8)
       (or-ri 8 4)
+      (test-ri 1 1024) (jcc "e" 8)
+      (test-ri 8 2) (jcc "e" 8)
+      (or-ri 8 16)
       (label 8)
       (and-rr 8 6) (pop 3) (mov-rr 0 8) (ret))))
-
-;; Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
-(def- xa-md-crc-fold-mem (acc reg keyreg off)
-  (let* ((a0 (xa-asm acc (movdqa-xx 4 reg)))
-         (a1 (xa-md-pclmul (xa-md-pclmul a0 reg keyreg 0) 4 keyreg 17)))
-    (xa-asm a1 (movdqu-xm 7 6 off) (pxor-xx reg 4) (pxor-xx reg 7))))
-
-;; Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
-(def- xa-md-crc-fold-reg (acc src dst keyreg)
-  (let* ((a0 (xa-asm acc (movdqa-xx 4 src)))
-         (a1 (xa-md-pclmul (xa-md-pclmul a0 src keyreg 0) 4 keyreg 17)))
-    (xa-asm a1 (pxor-xx dst src) (pxor-xx dst 4))))
-
-;; Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
-;; 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
-(def- xa-rt-crc32-ieee-x64-ir ()
-  (let* ((a0 (xa-asm nil
-               (label "rt_crc32_ieee_hw")
-               (sub-ri 4 24)
-               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
-               (mov-rr32 0 7) (mov-ri 1 4294967295) (xor-rr 0 1)
-               (movq-xr 4 0) (pxor-xx 0 4)
-               (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "b" 2)))
-         (a1 (xa-asm (xa-md-load-xmm128 a0 5 0 0 '(1413753812 1 3336836502 1)) (label 1)))
-         (a2 (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
-         (a3 (xa-md-load-xmm128 (xa-asm a2 (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "ae" 1) (label 2))
-               6 0 0 '(1964611536 1 3433693342 0)))
-         (a4 (xa-md-crc-fold-reg (xa-md-crc-fold-reg (xa-md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
-         (a5 (xa-asm (xa-md-crc-fold-mem (xa-asm a4 (label 3) (cmp-ri 2 16) (jcc "b" 4)) 3 6 0)
-               (add-ri 6 16) (sub-ri 2 16) (jmp 3) (label 4)))
-         (a6 (xa-asm (xa-md-pclmul (xa-md-sse-shift (xa-asm a5 (movdqa-xx 4 3)) 115 3 4 8) 3 6 16) (pxor-xx 3 4)))
-         (a7 (xa-md-load-xmm128 a6 5 0 0 '(1674404132 1 0 0)))
-         (a8 (xa-asm (xa-md-pclmul
-                       (xa-md-sse2 (xa-md-sse-shift (xa-asm a7 (mov-ri 0 4294967295) (movq-xr 7 0) (movdqa-xx 4 3)) 115 3 4 4)
-                         219 3 7)
-                       3 5 0)
-               (pxor-xx 3 4)))
-         (a9 (xa-md-load-xmm128 a8 5 0 0 '(4144043585 1 3681617473 1)))
-         (a10 (xa-md-pclmul
-                (xa-md-sse2
-                  (xa-md-pclmul (xa-md-sse2 (xa-asm a9 (movdqa-xx 4 3)) 219 3 7) 3 5 0)
-                  219 3 7)
-                3 5 16)))
-    (reverse
-      (xa-asm a10
-        (pxor-xx 3 4) (movq-rx 0 3) (shr-ri 0 32)
-        (mov-ri 1 4294967295) (xor-rr 0 1) (add-ri 4 24) (ret)))))
 
 ;; Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops.
 (def- xa-md-adler-avx-hsum (acc ymm dst)
@@ -2437,7 +2397,7 @@
     (cond
       ((not (null r4)) r4)
       ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
-      ((equal fname "rt_crc32_ieee_hw") (xa-rt-crc32-ieee-x64-ir))
+      ((equal fname "rt_crc32_ieee_hw") (xa-x64-crc32-ieee-ir))
       ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
       (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname))))))
 

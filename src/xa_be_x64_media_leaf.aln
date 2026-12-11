@@ -444,3 +444,172 @@
     ((equal fname "rt_r4_resample_h_hw") (xa-r4x-resample-h-ir))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4x-resample-v16-ir))
     (t nil)))
+
+;;; ----------------------------------------------------------------------------
+;;; Hardware IEEE CRC-32 Leaf: Short-Buffer PCLMULQDQ + 256-bit AVX2 VPCLMULQDQ
+;;; ----------------------------------------------------------------------------
+;;; Frameless, zero-STLF pure register constants and zero-memory pshufb tail fold.
+;;; Uses numeric local labels 1..13 (within the 32 labels reserved by xa-x64-compile-media-leaf).
+
+;; Emit legacy `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+(def- xa-crcx-pclmul (acc dst src imm)
+  (let ((rex (xa-r4x-rex dst src)) (m (xa-r4x-mrm dst src)))
+    (xa-r4x-raw acc (if (= rex 0) (list 102 15 58 68 m imm) (list 102 rex 15 58 68 m imm)))))
+
+;; Emit 3-byte VEX `vpclmulqdq dst, src1, src2, imm8` (`l = 0` for XMM, `l = 1` for YMM).
+(def- xa-crcx-vpclmul (acc l dst src1 src2 imm)
+  (xa-r4x-vex acc 3 0 l src1 68 dst src2 imm))
+
+;; Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`).
+(def- xa-crcx-vpxor-ym (acc dst src base disp)
+  (let* ((r-inv (if (>= dst 8) 0 128))
+         (b-inv (if (>= base 8) 0 32))
+         (b1 (+ r-inv 64 b-inv 1))
+         (b2 (+ (* (- 15 src) 8) 5)))
+    (if (= disp 0)
+      (xa-r4x-raw acc (list 196 b1 b2 239 (+ (* (mod dst 8) 8) (mod base 8))))
+      (xa-r4x-raw acc (list 196 b1 b2 239 (+ 64 (* (mod dst 8) 8) (mod base 8)) disp)))))
+
+;; Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp).
+(def- xa-crcx-load-xmm-q (acc xmm tmp lo64 hi64)
+  (xa-asm acc
+    (mov-ri 9 lo64) (movq-xr xmm 9)
+    (mov-ri 9 hi64) (movq-xr tmp 9)
+    (punpcklqdq-xx xmm tmp)))
+
+;; Broadcast 128-bit `{lo64, hi64}` into both lanes of `ymm` via VEX `vmovq` + `vpunpcklqdq` + `vinserti128` (clobbers r9, tmp).
+(def- xa-crcx-load-ymm-bcast (acc ymm tmp lo64 hi64)
+  (let* ((a0 (xa-r4x-vmovq-xr (xa-asm acc (mov-ri 9 lo64)) ymm 9))
+         (a1 (xa-r4x-vmovq-xr (xa-asm a0 (mov-ri 9 hi64)) tmp 9))
+         (a2 (xa-r4x-vex a1 1 0 0 ymm 108 ymm tmp -1)))
+    (xa-r4x-vex a2 3 0 1 ymm 56 ymm ymm 1)))
+
+;; Fold legacy XMM `reg` by `key` (`[k_lo, k_hi]`) and XOR with `[rsi + off]` (clobbers xmm4, xmm7).
+(def- xa-crcx-sse-fold-mem (acc reg key off)
+  (let* ((a0 (xa-asm acc (movdqa-xx 4 reg)))
+         (a1 (xa-crcx-pclmul (xa-crcx-pclmul a0 reg key 0) 4 key 17)))
+    (xa-asm a1 (movdqu-xm 7 6 off) (pxor-xx reg 4) (pxor-xx reg 7))))
+
+;; Fold two independent 256-bit YMM accumulators (`r0`, `r1`) by `key` (`ymm5`) and XOR with `[rsi + o0/o1]`.
+(def- xa-crcx-vfold2-mem (acc r0 r1 o0 o1)
+  (let* ((a0 (xa-crcx-vpclmul (xa-crcx-vpclmul acc 1 4 r0 5 0) 1 r0 r0 5 17))
+         (a1 (xa-crcx-vpclmul (xa-crcx-vpclmul a0 1 6 r1 5 0) 1 r1 r1 5 17))
+         (a2 (xa-asm a1 (vpxor-yyy r0 r0 4) (vpxor-yyy r1 r1 6))))
+    (xa-crcx-vpxor-ym (xa-crcx-vpxor-ym a2 r0 r0 6 o0) r1 r1 6 o1)))
+
+;; Emit the 256-bit AVX2 + VPCLMULQDQ path (`label 1` entry when `len >= 128`, gated on bit 4 of `rcx`).
+;; Runs 128 B/iter 4-YMM fold, 64B->32B->16B tree-fold, 32 B/iter tail, `vzeroupper`, then jumps to `label 3`.
+(def- xa-crcx-vpclmul-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (label 1) (test-ri 1 16) (jcc "e" 6)
+               (vmovdqu-ym 0 6 0) (vmovdqu-ym 1 6 32) (vmovdqu-ym 2 6 64) (vmovdqu-ym 3 6 96)))
+         (a1 (xa-asm (xa-r4x-vmovq-xr a0 4 0)
+               (vpxor-yyy 0 0 4) (add-ri 6 128) (sub-ri 2 128) (cmp-ri 2 128) (jcc "b" 2)))
+         ;; k1024 = [rk_1056=0x1e88ef372, rk_992=0x14a7fe880] broadcast across both 128-bit lanes.
+         (a2 (xa-asm (xa-crcx-load-ymm-bcast a1 5 6 8196649842 5544863872) (label 11)))
+         (a3 (xa-asm (xa-crcx-vfold2-mem (xa-crcx-vfold2-mem a2 0 1 0 32) 2 3 64 96)
+               (add-ri 6 128) (sub-ri 2 128) (cmp-ri 2 128) (jcc "ae" 11) (label 2)))
+         ;; Tree-fold 128B -> 64B (ymm0->ymm2 and ymm1->ymm3 in parallel) using k512 = [0x154442bd4, 0x1c6e41596].
+         (a4 (xa-crcx-load-ymm-bcast a3 5 6 5708721108 7631803798))
+         (a5 (xa-crcx-vpclmul (xa-crcx-vpclmul (xa-crcx-vpclmul (xa-crcx-vpclmul a4 1 4 0 5 0) 1 0 0 5 17)
+                                1 6 1 5 0) 1 1 1 5 17))
+         (a6 (xa-asm a5 (vpxor-yyy 2 2 4) (vpxor-yyy 2 2 0) (vpxor-yyy 3 3 6) (vpxor-yyy 3 3 1)))
+         ;; Tree-fold 64B -> 32B (ymm2->ymm3) + 32B/iter loop using k256 = [0x0f1da05aa, 0x15a546366].
+         (a7 (xa-crcx-load-ymm-bcast a6 5 6 4057597354 5810447206))
+         (a8 (xa-asm (xa-crcx-vpclmul (xa-crcx-vpclmul a7 1 4 2 5 0) 1 2 2 5 17)
+               (vpxor-yyy 3 3 4) (vpxor-yyy 3 3 2)
+               (label 12) (cmp-ri 2 32) (jcc "b" 13)))
+         (a9 (xa-asm (xa-crcx-vpxor-ym (xa-asm (xa-crcx-vpclmul (xa-crcx-vpclmul a8 1 4 3 5 0) 1 3 3 5 17)
+                                         (vpxor-yyy 3 3 4))
+                       3 3 6 0)
+               (add-ri 6 32) (sub-ri 2 32) (jmp 12) (label 13)))
+         ;; Tree-fold 32B -> 16B: extract upper 128b to xmm0, fold lower xmm3 by k128 into xmm0, then vzeroupper.
+         (a10 (xa-r4x-vex a9 3 0 1 0 57 3 0 1))
+         (a11 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vmovq-xr (xa-asm a10 (mov-ri 9 6259578832)) 6 9)
+                                             (mov-ri 9 3433693342)) 7 9)
+                1 0 0 6 108 6 7 -1))
+         (a12 (xa-crcx-vpclmul (xa-crcx-vpclmul a11 0 4 3 6 0) 0 3 3 6 17)))
+    (xa-asm (xa-r4x-vex (xa-r4x-vex a12 1 0 0 3 239 3 4 -1) 1 0 0 3 239 3 0 -1)
+      (vzeroupper) (jmp 3))))
+
+;; Emit the 4-way 64B SSE PCLMULQDQ path (`label 6` entry for 64..127 B or non-VPCLMULQDQ CPUs >= 128 B).
+;; Uses a 2-step parallel tree-fold (xmm0->xmm2, xmm1->xmm3 by k256; xmm2->xmm3 by k128), then jumps to `label 3`.
+(def- xa-crcx-sse64-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (label 6)
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+               (movq-xr 4 0) (pxor-xx 0 4)
+               (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "b" 8)))
+         (a1 (xa-asm (xa-crcx-load-xmm-q a0 5 6 5708721108 7631803798) (label 7)))
+         (a2 (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem (xa-crcx-sse-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a3 (xa-crcx-load-xmm-q (xa-asm a2 (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "ae" 7) (label 8))
+               5 7 4057597354 5810447206))
+         (a4 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a3 (movdqa-xx 4 0)) 0 5 0) 4 5 17))
+         (a5 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a4 (movdqa-xx 7 1)) 1 5 0) 7 5 17))
+         (a6 (xa-crcx-load-xmm-q (xa-asm a5 (pxor-xx 2 0) (pxor-xx 2 4) (pxor-xx 3 1) (pxor-xx 3 7))
+               6 7 6259578832 3433693342))
+         (a7 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a6 (movdqa-xx 4 2)) 2 6 0) 4 6 17)))
+    (xa-asm a7 (pxor-xx 3 2) (pxor-xx 3 4) (jmp 3))))
+
+;; Emit shared 16B fold loop (`label 3`), zero-memory overlapping pshufb tail (`label 4`), and Barrett (`label 5`).
+;; Expects `xmm3` = 128-bit folded state, `xmm6` = k128, `rsi` = remaining ptr, `rdx` = remaining len (`0..63`).
+(def- xa-crcx-tail-barrett-onto (acc)
+  (let* ((a0 (xa-asm (xa-crcx-sse-fold-mem (xa-asm acc (label 3) (cmp-ri 2 16) (jcc "b" 4)) 3 6 0)
+               (add-ri 6 16) (sub-ri 2 16) (jmp 3)
+               (label 4) (cmp-ri 2 0) (jcc "e" 5)
+               ;; Overlapping 16B tail at [rsi + rem - 16] (in-bounds since total len >= 16); build masks in registers.
+               (mov-rr 9 6) (add-rr 9 2) (sub-ri 9 16) (movdqu-xm 7 9 0)))
+         (a1 (xa-crcx-load-xmm-q a0 5 4 506097522914230528 1084818905618843912))
+         (a2 (xa-asm a1
+               (mov-rr 9 2) (add-ri 9 112) (movq-xr 4 9)
+               (pxor-xx 0 0) (pshufb-xx 4 0) (paddb-xx 5 4)
+               (mov-ri 9 2155905152) (movq-xr 1 9) (pshufd-xxi 1 1 0) (pxor-xx 1 5)
+               (movdqa-xx 2 3) (pshufb-xx 2 1) (pshufb-xx 3 5)
+               (pcmpgtb-xx 0 1) (pandn-xx 0 7) (pxor-xx 3 0)
+               (movdqa-xx 4 2)))
+         (a3 (xa-asm (xa-crcx-pclmul (xa-crcx-pclmul a2 2 6 0) 4 6 17)
+               (pxor-xx 3 2) (pxor-xx 3 4)
+               ;; Barrett 128 -> 64 -> 32 reduction for IEEE 0xEDB88320 (r8 still holds 0xffffffff from entry).
+               (label 5) (movdqa-xx 4 3)))
+         (a4 (xa-asm (xa-crcx-pclmul (xa-r4x-sse-imm a3 115 3 4 8) 3 6 16)
+               (pxor-xx 3 4) (movq-xr 7 8)
+               (mov-ri 9 5969371428) (movq-xr 5 9) (movdqa-xx 4 3)))
+         (a5 (xa-asm (xa-crcx-pclmul (xa-r4x-sse2 (xa-r4x-sse-imm a4 115 3 4 4) 219 3 7) 3 5 0)
+               (pxor-xx 3 4)))
+         (a6 (xa-crcx-load-xmm-q a5 5 4 8439010881 7976584769))
+         (a7 (xa-crcx-pclmul (xa-r4x-sse2 (xa-crcx-pclmul (xa-r4x-sse2 (xa-asm a6 (movdqa-xx 4 3)) 219 3 7) 3 5 0) 219 3 7) 3 5 16)))
+    (xa-asm a7 (pxor-xx 3 4) (movq-rx 0 3) (shr-ri 0 32) (xor-rr 0 8) (ret))))
+
+;; Emit the parallel 48..63 B 2-way SSE PCLMULQDQ path (`label 9`): folds block0 by k256 and block1 by k128
+;; into block2 in one latency step, then jumps straight to `label 4` (`0 <= rem <= 15`).
+(def- xa-crcx-sse48-onto (acc)
+  (let* ((a0 (xa-asm acc
+               (label 9)
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 3 6 32)
+               (movq-xr 4 0) (pxor-xx 0 4)
+               (add-ri 6 48) (sub-ri 2 48)))
+         (a1 (xa-crcx-load-xmm-q a0 5 7 4057597354 5810447206))
+         (a2 (xa-crcx-load-xmm-q a1 6 7 6259578832 3433693342))
+         (a3 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a2 (movdqa-xx 4 0)) 0 5 0) 4 5 17))
+         (a4 (xa-crcx-pclmul (xa-crcx-pclmul (xa-asm a3 (movdqa-xx 7 1)) 1 6 0) 7 6 17)))
+    (xa-asm a4 (pxor-xx 3 0) (pxor-xx 3 4) (pxor-xx 3 1) (pxor-xx 3 7) (jmp 4))))
+
+;; Emit frameless `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len, rcx=flags) -> rax=crc_u32` (`len >= 16`).
+;; 16..47 B uses 16B PCLMULQDQ + pshufb tail; 48..63 B uses parallel 2-way fold; >= 64 B uses 4-way SSE64;
+;; >= 128 B uses 256-bit AVX2 VPCLMULQDQ (128 B/iter + tree-fold + vzeroupper) when bit 4 of `flags` is set.
+(def xa-x64-crc32-ieee-ir ()
+  (let ((a0 (xa-asm nil
+              (label "rt_crc32_ieee_hw")
+              (mov-rr32 0 7) (mov-ri 8 4294967295) (xor-rr 0 8)
+              (cmp-ri 2 128) (jcc "ae" 1)
+              (cmp-ri 2 64) (jcc "ae" 6)
+              (cmp-ri 2 48) (jcc "ae" 9)
+              ;; Short-buffer path (16 <= len < 48): load first 16B, XOR ~seed, load k128, fall into label 3.
+              (movdqu-xm 3 6 0) (movq-xr 4 0) (pxor-xx 3 4)
+              (add-ri 6 16) (sub-ri 2 16))))
+    (->> (xa-crcx-load-xmm-q a0 6 7 6259578832 3433693342)
+      xa-crcx-tail-barrett-onto
+      xa-crcx-sse48-onto
+      xa-crcx-sse64-onto
+      xa-crcx-vpclmul-onto
+      reverse)))
