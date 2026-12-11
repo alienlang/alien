@@ -1,0 +1,223 @@
+;;; lib/acr_quic_sansio.aln -- Pure sans-I/O RFC 9001 QuicCryptoPort provider over acr_quic_sansio_core.
+;;;
+;;; Pure (--caps none --strict-types), ZERO acr_net, ZERO os_sys imports.
+;;; Bridges lib/acr_quic_sansio_core.aln (SecretSlot-backed Initial/Handshake/1-RTT AES-128-GCM,
+;;; AES-128-ECB HP, RFC 9001 Section 5.8 Retry Integrity Tag, RFC 9001 Section 6 KeyUpdate,
+;;; X25519MLKEM768 + X25519 TLS-over-QUIC 1.3 handshake) onto os_net_quic_v1/QuicCryptoPort.
+;;; Drop-in compatible with os_net_quic_host/os-net-quic-host-execute-h3-with-io and net_t2_quic_h3.
+
+(module acr_quic_sansio
+  (export
+    acr-quic-sansio-init-ctx
+    acr-quic-sansio-port
+    acr-quic-sansio-discard-hs-keys!
+    acr-quic-sansio-ku-retire-prev!
+    acr-quic-sansio-slots-live-p
+    ;; Deterministic RFC 9001 server flight re-exports for zero-I/O loopback and boot qualification
+    acr-quic-sansio-build-server-flight
+    acr-quic-sansio-srv-seal-1rtt
+    acr-quic-sansio-srv-open-1rtt
+    acr-quic-sansio-srv-ku-advance!)
+
+  (import result :as res)
+  (import os_net_quic_access :as qa)
+  (import os_net_quic_v1 :as qv1)
+  (import acr_quic_sansio_core :as core)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Zero-Loss Struct Converters (os_net_quic_v1 <-> acr_quic_sansio_core)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert os_net_quic_v1 QuicCryptoCtx into core QsoCtx.
+  (def- to-core-ctx ((cr qv1/QuicCryptoCtx)) -> core/QsoCtx
+    (core/make-qsoctx
+      (qv1/quiccryptoctx-session-id cr) (qv1/quiccryptoctx-gen cr)
+      (qv1/quiccryptoctx-suite-id cr) (qv1/quiccryptoctx-aead-limit cr)
+      (qv1/quiccryptoctx-rx-ku-epoch cr) (qv1/quiccryptoctx-tx-ku-epoch cr)
+      (qv1/quiccryptoctx-cur-rx-phase cr) (qv1/quiccryptoctx-cur-tx-phase cr)
+      (qv1/quiccryptoctx-prev-key-live cr) (qv1/quiccryptoctx-scrubbed cr)
+      (qv1/quiccryptoctx-opaque-handle cr) (qv1/quiccryptoctx-hs-state cr)))
+
+  ;; Convert core QsoCtx back into os_net_quic_v1 QuicCryptoCtx.
+  (def- from-core-ctx ((cr core/QsoCtx)) -> qv1/QuicCryptoCtx
+    (qv1/make-quiccryptoctx
+      (core/qsoctx-session-id cr) (core/qsoctx-gen cr)
+      (core/qsoctx-suite-id cr) (core/qsoctx-aead-limit cr)
+      (core/qsoctx-rx-ku-epoch cr) (core/qsoctx-tx-ku-epoch cr)
+      (core/qsoctx-cur-rx-phase cr) (core/qsoctx-cur-tx-phase cr)
+      (core/qsoctx-prev-key-live cr) (core/qsoctx-scrubbed cr)
+      (core/qsoctx-opaque-handle cr) (core/qsoctx-hs-state cr)))
+
+  ;; Convert os_net_quic_v1 QuicTlsPolicy into core QsoPolicy.
+  (def- to-core-pol ((pol qv1/QuicTlsPolicy)) -> core/QsoPolicy
+    (core/make-qsopolicy (qv1/quictlspolicy-sni pol) (qv1/quictlspolicy-pins pol)
+      (qv1/quictlspolicy-kex-policy pol)))
+
+  ;; Convert core QsoFacts into os_net_quic_v1 QuicTlsFacts.
+  (def- from-core-facts ((f core/QsoFacts)) -> qv1/QuicTlsFacts
+    (qv1/make-quictlsfacts
+      (core/qsofacts-tls-ver f) (core/qsofacts-chain-ok f) (core/qsofacts-san-ok f)
+      (core/qsofacts-pin-ok f) (core/qsofacts-kex-hybrid f) (core/qsofacts-alpn f)
+      (core/qsofacts-resumed f) (core/qsofacts-key-ok f)))
+
+  ;; Convert core QsoTlsStep into os_net_quic_v1 QuicTlsStep.
+  (def- from-core-step ((st core/QsoTlsStep)) -> qv1/QuicTlsStep
+    (qv1/make-quictlsstep
+      (core/qsotlsstep-tx-crypto-init st) (core/qsotlsstep-tx-crypto-hs st)
+      (core/qsotlsstep-hs-keys-ready st) (core/qsotlsstep-app-keys-ready st)
+      (core/qsotlsstep-verified-id-fin st) (core/qsotlsstep-alpn st)
+      (core/qsotlsstep-tp-init-scid st) (core/qsotlsstep-tp-orig-dcid st)
+      (core/qsotlsstep-tp-retry-scid st) (core/qsotlsstep-tp-max-data st)
+      (core/qsotlsstep-tp-max-stream-data st) (core/qsotlsstep-tp-max-bidi st)
+      (core/qsotlsstep-tp-max-uni st) (core/qsotlsstep-tp-reset-token st)
+      (from-core-facts (core/qsotlsstep-facts st))))
+
+  ;; Convert core QsoCandToken into os_net_quic_v1 VerifiedCandToken.
+  (def- from-core-tok ((tok core/QsoCandToken)) -> qv1/VerifiedCandToken
+    (qv1/make-verifiedcandtoken
+      (core/qsocandtoken-session-id tok) (core/qsocandtoken-gen tok)
+      (core/qsocandtoken-prev-rx-epoch tok) (core/qsocandtoken-next-rx-epoch tok)
+      (core/qsocandtoken-next-phase tok) (core/qsocandtoken-trigger-pn tok)
+      (core/qsocandtoken-valid tok)))
+
+  ;; Map a core (Result (pair QsoCtx str) str) into (Result (pair QuicCryptoCtx str) str).
+  (def- map-ctx-bytes ((r0 (res/Result (pair core/QsoCtx str) str)))
+      -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+    (match r0
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cons (from-core-ctx (car pr)) (cdr pr))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Public Lifecycle Helpers & QuicCryptoPort Constructor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a SecretSlot-backed os_net_quic_v1 QuicCryptoCtx directly from (orig-dcid, client-scid, seed32).
+  (def acr-quic-sansio-init-ctx ((session-id i64) (gen i64) (orig-dcid str) (client-scid str)
+                                 (seed32 str)) -> (res/Result qv1/QuicCryptoCtx str)
+    (match (core/qso-init-ctx session-id gen orig-dcid client-scid seed32)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cr) (res/Ok (from-core-ctx cr)))))
+
+  ;; Explicitly discard retained Handshake keys on HANDSHAKE_DONE (clears hs-state == "").
+  (def acr-quic-sansio-discard-hs-keys! ((cr qv1/QuicCryptoCtx)) -> qv1/QuicCryptoCtx
+    (from-core-ctx (core/qso-discard-hs-keys! (to-core-ctx cr))))
+
+  ;; Explicitly retire previous-epoch 1-RTT RX SecretSlot after 3-PTO window (restores hs-state == "").
+  (def acr-quic-sansio-ku-retire-prev! ((cr qv1/QuicCryptoCtx)) -> qv1/QuicCryptoCtx
+    (from-core-ctx (core/qso-ku-retire-prev! (to-core-ctx cr))))
+
+  ;; True iff cr is unwiped and its SecretSlot opaque-handle is live.
+  (def acr-quic-sansio-slots-live-p ((cr qv1/QuicCryptoCtx)) -> bool
+    (core/qso-slots-live-p (to-core-ctx cr)))
+
+  ;; Construct a pure (--caps none --strict-types) os_net_quic_v1/QuicCryptoPort backed by SecretSlot.
+  ;; Supports both pre-initialized contexts (acr-quic-sansio-init-ctx) and drop-in bootstrap from
+  ;; os_net_quic_host placeholder contexts (hs-state == "" on first Initial tls-step).
+  (def acr-quic-sansio-port ((orig-dcid str) (client-scid str) (eph-seed32 str)) -> qv1/QuicCryptoPort
+    (let* ((open-init-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (ct str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-open-initial (to-core-ctx cr) pn hdr ct))))
+           (seal-init-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (pt str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-seal-initial (to-core-ctx cr) pn hdr pt))))
+           (open-hs-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (ct str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-open-hs (to-core-ctx cr) pn hdr ct))))
+           (seal-hs-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (pt str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-seal-hs (to-core-ctx cr) pn hdr pt))))
+           (open-1rtt-cur-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (ct str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-open-1rtt-cur (to-core-ctx cr) pn hdr ct))))
+           (open-1rtt-prev-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (ct str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-open-1rtt-prev (to-core-ctx cr) pn hdr ct))))
+           (open-1rtt-cand-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (ct str))
+               -> (res/Result (pair str qv1/VerifiedCandToken) str)
+               (match (core/qso-open-1rtt-cand (to-core-ctx cr) pn hdr ct)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr) (res/Ok (cons (car pr) (from-core-tok (cdr pr))))))))
+           (ku-commit-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (tok qv1/VerifiedCandToken))
+               -> (res/Result qv1/QuicCryptoCtx str)
+               (match (core/qso-ku-commit-port-epoch! (to-core-ctx cr)
+                        (qv1/verifiedcandtoken-session-id tok) (qv1/verifiedcandtoken-gen tok)
+                        (qv1/verifiedcandtoken-prev-rx-epoch tok) (qv1/verifiedcandtoken-next-rx-epoch tok)
+                        (qv1/verifiedcandtoken-next-phase tok) (qv1/verifiedcandtoken-trigger-pn tok)
+                        (qv1/verifiedcandtoken-valid tok))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok cr2) (res/Ok (from-core-ctx cr2))))))
+           (ku-adv-tx-fn
+             (lambda ((cr qv1/QuicCryptoCtx)) -> (res/Result qv1/QuicCryptoCtx str)
+               (match (core/qso-ku-advance-tx-port! (to-core-ctx cr))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok cr2) (res/Ok (from-core-ctx cr2))))))
+           (seal-1rtt-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (hdr str) (pt str))
+               -> (res/Result (pair qv1/QuicCryptoCtx str) str)
+               (map-ctx-bytes (core/qso-seal-1rtt (to-core-ctx cr) pn hdr pt))))
+           (retry-fn
+             (lambda ((od str) (rp str)) -> bool (core/qso-verify-retry-tag od rp)))
+           (hp-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (sp i64) (s16 str)) -> (res/Result str str)
+               (core/qso-hp-mask (to-core-ctx cr) sp s16)))
+           (tls-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (sp i64) (in-c str) (pol qv1/QuicTlsPolicy))
+               -> (res/Result (pair qv1/QuicCryptoCtx qv1/QuicTlsStep) str)
+               (let* ((q-in (to-core-ctx cr))
+                      (is-placeholder
+                        (and (not (qv1/quiccryptoctx-scrubbed cr))
+                             (fx= (len (qv1/quiccryptoctx-hs-state cr)) 0)
+                             (not (core/qso-slots-live-p q-in))
+                             (fx= (qv1/quiccryptoctx-rx-ku-epoch cr) 0)
+                             (fx= (qv1/quiccryptoctx-tx-ku-epoch cr) 0)
+                             (fx= sp (qa/QUIC-SPACE-INITIAL)) (fx= (len in-c) 0)))
+                      (c-init-r
+                        (if is-placeholder
+                          (core/qso-init-ctx (qv1/quiccryptoctx-session-id cr) (qv1/quiccryptoctx-gen cr)
+                            orig-dcid client-scid eph-seed32)
+                          (res/Ok q-in))))
+                 (match c-init-r
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok q0)
+                    (match (core/qso-tls-step q0 sp in-c (to-core-pol pol) eph-seed32)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr) (res/Ok (cons (from-core-ctx (car pr)) (from-core-step (cdr pr)))))))))))
+           (rekey-fn
+             (lambda ((cr qv1/QuicCryptoCtx) (rscid str)) -> (res/Result qv1/QuicCryptoCtx str)
+               (match (core/qso-rekey-initial! (to-core-ctx cr) rscid)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok cr2) (res/Ok (from-core-ctx cr2))))))
+           (scrub-fn
+             (lambda ((cr qv1/QuicCryptoCtx)) -> qv1/QuicCryptoCtx
+               (from-core-ctx (core/qso-scrub-keys! (to-core-ctx cr))))))
+      (qv1/make-quiccryptoport
+        open-init-fn seal-init-fn open-hs-fn seal-hs-fn
+        open-1rtt-cur-fn open-1rtt-prev-fn open-1rtt-cand-fn
+        ku-commit-fn ku-adv-tx-fn seal-1rtt-fn
+        retry-fn hp-fn tls-fn rekey-fn scrub-fn)))
+
+  ;; Build a deterministic RFC 9001 server flight bundle for zero-I/O loopback and boot self-tests.
+  (def acr-quic-sansio-build-server-flight ((client-ch str) (sni str) (orig-dcid str) (srv-scid str)
+                                            (retry-scid str) (reset-tok16 str) (srv-seed32 str))
+      -> (res/Result core/QsoSrvFlight str)
+    (core/qso-build-server-flight client-ch sni orig-dcid srv-scid retry-scid reset-tok16 srv-seed32))
+
+  ;; Seal a server-side 1-RTT packet using the server 96 B SecretSlot from QsoSrvFlight.
+  (def acr-quic-sansio-srv-seal-1rtt ((srv-app-sl i64) (pn i64) (hdr str) (pt str)) -> (? str)
+    (core/qso-srv-seal-1rtt srv-app-sl pn hdr pt))
+
+  ;; Open a client-side 1-RTT packet using the server 96 B SecretSlot from QsoSrvFlight.
+  (def acr-quic-sansio-srv-open-1rtt ((srv-app-sl i64) (pn i64) (hdr str) (ct str)) -> (? str)
+    (core/qso-srv-open-1rtt srv-app-sl pn hdr ct))
+
+  ;; Advance server 96 B SecretSlot across one RFC 9001 Section 6 Key Update generation, wiping the old slot.
+  (def acr-quic-sansio-srv-ku-advance! ((srv-app-sl i64) (adv-tx bool) (adv-rx bool)) -> i64
+    (core/qso-srv-ku-advance! srv-app-sl adv-tx adv-rx)))
