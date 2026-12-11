@@ -251,6 +251,7 @@ final class AndroidViewTypes {
         String pendingText;
         String committedText = "";
         boolean suppressCallback;
+        boolean desiredFocused;
         boolean propEnabled = true;
         long changeHandlerId;
         long submitHandlerId;

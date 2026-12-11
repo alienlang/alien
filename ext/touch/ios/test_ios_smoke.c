@@ -637,7 +637,33 @@ static void test_compact_slab_tiers(AmMockUIKit *m, const char *counter_path,
   need(am_ios_host_send_lifecycle(hu, AM_LIFECYCLE_THEME_DARK, 3) == AM_OK, "ios ui_v1 lifecycle theme_dark ok");
   need(am_ios_host_send_lifecycle(hu, 5U, 4) == AM_ERR_INVALID, "ios ui_v1 lifecycle out-of-range rejected");
   am_ios_host_destroy(hu);
-  puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + fail-closed");
+  /* Wave 26D regression: AMUIKitMockRuntime props 30..32 set/unset must not overflow AmMockView.props[] */
+  am_mock_uikit_init(m);
+  need(o.create_view(m, 99U, AM_VIEW_TEXT_FIELD) == AM_OK, "mock create text_field");
+  need(o.set_prop_i32(m, 99U, AM_PROP_BG_RGBA, (int32_t)0x112233FFU) == AM_OK, "mock set bg");
+  need(o.set_prop_i32(m, 99U, AM_PROP_FG_RGBA, (int32_t)0x445566FFU) == AM_OK, "mock set fg");
+  need(o.set_prop_i32(m, 99U, AM_PROP_FONT_SIZE_Q4, 320) == AM_OK, "mock set font_size");
+  need(o.set_prop_i32(m, 99U, AM_PROP_INPUT_TYPE, AM_INPUT_PASSWORD) == AM_OK, "mock set INPUT_TYPE");
+  need(o.set_prop_i32(m, 99U, AM_PROP_RETURN_KEY, AM_RETURN_SEND) == AM_OK, "mock set RETURN_KEY");
+  need(o.set_prop_i32(m, 99U, AM_PROP_FOCUSED, 1) == AM_OK, "mock set FOCUSED");
+  {
+    const AmMockView *mv = am_mock_uikit_find(m, 99U);
+    need(mv && mv->props[AM_PROP_INPUT_TYPE] == AM_INPUT_PASSWORD &&
+         mv->props[AM_PROP_RETURN_KEY] == AM_RETURN_SEND &&
+         mv->props[AM_PROP_FOCUSED] == 1 &&
+         mv->bg_rgba == (int32_t)0x112233FFU &&
+         mv->fg_rgba == (int32_t)0x445566FFU &&
+         mv->font_size_q4 == 320,
+         "mock props 30..32 preserve adjacent AmMockView fields");
+    need(o.unset_prop(m, 99U, AM_PROP_INPUT_TYPE) == AM_OK &&
+         o.unset_prop(m, 99U, AM_PROP_RETURN_KEY) == AM_OK &&
+         o.unset_prop(m, 99U, AM_PROP_FOCUSED) == AM_OK &&
+         mv->props[AM_PROP_INPUT_TYPE] == 0 && mv->props[AM_PROP_RETURN_KEY] == 0 &&
+         mv->props[AM_PROP_FOCUSED] == 0 &&
+         mv->bg_rgba == (int32_t)0x112233FFU && mv->font_size_q4 == 320,
+         "mock unset props 30..32 reset cleanly without OOB");
+  }
+  puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + mock props 30..32 + fail-closed");
 }
 
 int main(int argc, char **argv) {
