@@ -1,6 +1,12 @@
 /* AMPK scalar tier: the portable C11 kernels every other tier must match bit for bit
- * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.3, 5.4 and 5.5). */
+ * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.3, 5.4 and 5.5).
+ * On AArch64 (where NEON is mandatory), scalar is strictly a reference/test fallback so compiling it
+ * minsize saves ~5 KB of shipped code without affecting production tiers or x86-64 scalar performance. */
 #include "ampk_kernels.h"
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 
 /* Quantize one block of 32 inputs to one A8_32 block (Section 5.4). */
 static int quant_block_a8_32(const float *x, uint8_t *blk) {
@@ -309,6 +315,32 @@ static float dot_q6_k_strided_scalar(const uint8_t *hdr, size_t h_stride, const 
     return acc[0] + acc[1];
 }
 
+#if defined(__clang__)
+#define AMPK_SCALAR_MT_COLD __attribute__((minsize))
+#else
+#define AMPK_SCALAR_MT_COLD
+#endif
+
+AMPK_SCALAR_MT_COLD
+void ampk_dot_q8_0_l1_mt_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                      size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t i = 0; i < m * 4u; i++) out[i] = 0.0f;
+        return;
+    }
+    for (size_t t = 0; t < m; t++) ampk_dot_q8_0_l1_a8_32_scalar(wq, ws, a_ptrs[t], nb, out + t * 4u);
+}
+
+AMPK_SCALAR_MT_COLD
+void ampk_dot_q4_k_mt_a8_256_scalar(const uint8_t *hdr, size_t h_stride, const uint8_t *qs, size_t q_stride,
+                                    const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t i = 0; i < m; i++) out[i] = 0.0f;
+        return;
+    }
+    for (size_t t = 0; t < m; t++) out[t] = dot_q4_k_strided_scalar(hdr, h_stride, qs, q_stride, a_ptrs[t], nb);
+}
+
 float ampk_dot_q6_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb) {
     if (nb == 0u) return 0.0f;
     return dot_q6_k_strided_scalar(w + 192, AMPK_Q6_K_BYTES, w, AMPK_Q6_K_BYTES, a, nb);
@@ -316,6 +348,16 @@ float ampk_dot_q6_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb)
 
 float ampk_dot_q6_k_l3_a8_256_scalar(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) {
     return dot_q6_k_strided_scalar(wh, AMPK_Q6_K_HDR_BYTES, wq, AMPK_Q6_K_Q_BYTES, a, nb);
+}
+
+AMPK_SCALAR_MT_COLD
+void ampk_dot_q6_k_mt_a8_256_scalar(const uint8_t *hdr, size_t h_stride, const uint8_t *qs, size_t q_stride,
+                                    const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t i = 0; i < m; i++) out[i] = 0.0f;
+        return;
+    }
+    for (size_t t = 0; t < m; t++) out[t] = dot_q6_k_strided_scalar(hdr, h_stride, qs, q_stride, a_ptrs[t], nb);
 }
 
 /* Eight interleaved partial sums, element e into p[e mod 8], combined pairwise (Section 5.5). */
@@ -335,12 +377,19 @@ const ampk_tier ampk_tier_scalar = {
     ampk_dot_q8_0_a8_32_scalar,
     ampk_dot_q4_0_a8_32_scalar,
     ampk_dot_q8_0_l1_a8_32_scalar,
+    ampk_dot_q8_0_l1_mt_a8_32_scalar,
     ampk_dot_q4_0_l1_a8_32_scalar,
     ampk_dot_q8_0_l2_a8_32_scalar,
     ampk_dot_q4_0_l2_a8_32_scalar,
     ampk_dot_q4_k_a8_256_scalar,
     ampk_dot_q4_k_l3_a8_256_scalar,
+    ampk_dot_q4_k_mt_a8_256_scalar,
     ampk_dot_q6_k_a8_256_scalar,
     ampk_dot_q6_k_l3_a8_256_scalar,
+    ampk_dot_q6_k_mt_a8_256_scalar,
     ampk_dot_f32_scalar,
 };
+
+#if defined(__aarch64__) && defined(__clang__)
+#pragma clang attribute pop
+#endif

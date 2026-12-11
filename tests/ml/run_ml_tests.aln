@@ -900,6 +900,8 @@
         nil "M10_SERVE_RECSYS_E2E_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
+      (run-modes repo-dir alien "m32_recsys_realworld_e2e_test" "tests/ml/m32_recsys_realworld_e2e_test.aln"
+        nil "M32_RECSYS_REALWORLD_E2E_PASS" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
@@ -1813,6 +1815,9 @@
       (run-marker-check repo-dir "MSL-14 2x H100 NV18 (sm_90a) artifact & live parity (JSON audit + GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_2xh100_sm90a_oss_parity_test.aln") nil
         "m15_msl_2xh100_sm90a_oss_parity_test")
+      (run-marker-check repo-dir "Sparse replay marks for graph-captured NCCL collectives: exact replays, hang bound, refusal (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_dist_graph_sparse_marks_test.aln") nil
+        "m15_dist_graph_sparse_marks_test")
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
         (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
         "M15_TP4_OAI_HARDENING_PASS")

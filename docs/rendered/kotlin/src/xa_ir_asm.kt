@@ -1435,21 +1435,36 @@ fun xaRtActShaKList(): Any? {
 }
 
 // Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
+// xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
+// Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
 fun xaRtActEmitShaniGroupOnto(g: Any?, acc: Any?): Any? {
     val m0 = 3L + (g and 3L)
     val m1 = 3L + ((g + 1L) and 3L)
     val m3 = 3L + ((g + 3L) and 3L)
     val koff = g * 16L
-    val a1 = if (g < 4L) xaAsm(acc, movdquXm(m0, 6L, koff), pshufbXx(m0, 8L)) else acc
-    val a2 = xaAsm(a1, movdquXm(0L, 8L, koff), padddXx(0L, m0), sha256rnds2Xx(2L, 1L))
-    val a3 = if (g >= 3L && g <= 14L) xaAsm(a2, movdqaXx(7L, m0), palignrXxi(7L, m3, 4L), padddXx(m1, 7L), sha256msg2Xx(m1, m0)) else a2
-    val a4 = xaAsm(a3, pshufdXxi(0L, 0L, 14L), sha256rnds2Xx(1L, 2L))
-    if (g >= 1L && g <= 12L) {
-        return xaAsm(a4, sha256msg1Xx(m3, m0))
-    } else {
-        return a4
+    val a2 = run {
+        if (g < 4L) {
+            xaAsm(
+                acc,
+                movdqaXx(0L, 11L + g),
+                padddXx(0L, m0),
+                sha256rnds2Xx(2L, 1L),
+                pshufdXxi(0L, 0L, 14L)
+            )
+        } else {
+            xaAsm(
+                acc,
+                movdquXm(0L, 8L, koff),
+                padddXx(0L, m0),
+                sha256rnds2Xx(2L, 1L),
+                pshufdXxi(0L, 0L, 14L)
+            )
+        }
     }
+    val a3 = if (g >= 3L && g <= 14L) xaAsm(a2, movdqaXx(7L, m0), palignrXxi(7L, m3, 4L), padddXx(m1, 7L), sha256msg2Xx(m1, m0)) else a2
+    val a4 = if (g >= 1L && g <= 12L) xaAsm(a3, sha256msg1Xx(m3, m0)) else a3
+    return xaAsm(a4, sha256rnds2Xx(1L, 2L))
 }
 
 // Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
@@ -1461,10 +1476,23 @@ fun xaRtActEmitShaniGroupsLoop(g: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-// Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+// Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
+// saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
+// and accumulates back into xmm1/xmm2. Preserves GPRs, xmm8, and xmm11..xmm14; clobbers xmm0, xmm3..7, xmm9..10.
 fun xaRtActEmitShani64roundsOnto(acc: Any?): Any? {
-    val __th_1 = xaAsm(acc, movdqaXx(9L, 1L), movdqaXx(10L, 2L))
+    val __th_1 = xaAsm(
+        acc,
+        movdquXm(3L, 6L, 0L),
+        movdquXm(4L, 6L, 16L),
+        movdquXm(5L, 6L, 32L),
+        movdquXm(6L, 6L, 48L),
+        pshufbXx(3L, 8L),
+        pshufbXx(4L, 8L),
+        pshufbXx(5L, 8L),
+        pshufbXx(6L, 8L),
+        movdqaXx(9L, 1L),
+        movdqaXx(10L, 2L)
+    )
     val __th_2 = xaRtActEmitShaniGroupsLoop(0L, __th_1)
     val __th_3 = xaOp2("paddd-xx", 1L, 9L, __th_2)
     return xaOp2("paddd-xx", 2L, 10L, __th_3)
@@ -1590,8 +1618,8 @@ fun xaRtCrc32cDetectOnto(acc: Any?): Any? {
         cmpRi(10L, 402653184L),
         jcc("ne", ".Lrt_sse42_store"),
         movRrip(8L, "rt_has_sse42"),
-        cmpRi(8L, 4L),
-        jcc("e", ".Lrt_sse42_store"),
+        testRi(8L, 8L),
+        jcc("ne", ".Lrt_sse42_cap3_sticky"),
         movRrip(8L, "rt_cli_envp"),
         cmpRi(8L, 0L),
         jcc("e", ".Lrt_sse42_vpchk"),
@@ -1648,6 +1676,9 @@ fun xaRtCrc32cDetectOnto(acc: Any?): Any? {
         label(".Lrt_sse42_novp"),
         pop(3L),
         movRi(0L, 3L),
+        jmp(".Lrt_sse42_store"),
+        label(".Lrt_sse42_cap3_sticky"),
+        movRi(0L, 11L),
         label(".Lrt_sse42_store"),
         movRipr("rt_has_sse42", 0L),
         ret(),

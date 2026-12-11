@@ -745,7 +745,7 @@
                       "spec" "docs/ALIEN-OS-WIRELESS-DESIGN.md#8.2"
                       "arch" "x86-64"
                       "optimization" "-O2"
-                      "crypto_mode" "stub_crypto_port_and_pure_codecs_cwl_pending"
+                      "crypto_mode" "live_cwl1_cwl6_and_pure_codecs"
                       "warmup_iters" 1000
                       "wired_wireless_closure_modules" wired-wl-cnt
                       "command" (REPRO-CMD)
@@ -796,7 +796,7 @@
          (live-wl-cnt (measure-wired-wireless-closure-count)))
     (if (not (equal (get data "schema") "aliennet_wireless_bench_v1"))
       (error "unexpected schema in aliennet_wireless_results.json"))
-    (if (not (equal (get data "crypto_mode") "stub_crypto_port_and_pure_codecs_cwl_pending"))
+    (if (not (equal (get data "crypto_mode") "live_cwl1_cwl6_and_pure_codecs"))
       (error "unexpected crypto_mode in aliennet_wireless_results.json"))
     (if (not (and (fx= (get data "wired_wireless_closure_modules") 0)
                   (fx= (get fp "wired_wireless_closure_modules") 0)

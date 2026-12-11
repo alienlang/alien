@@ -1,0 +1,199 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/m8_simd_copy_bce_a64_test.aln -- Verifies Phase 8 Track M4 compiler codegen speed & size passes:
+;;; 1. Disjoint-bit `l.or` -> `l.add` linearization in loop BCE and straight-line bounds-window collapsing
+;;;    (positive BCE/window check + non-disjoint `(fxor (fxshl i 1) 3)` soundness edge + OOB trap edge).
+;;; 2. AArch64 NEON 64B-unrolled `u8-vec-copy` & `u8-vec-fill` across all boundary sizes 0..1025 (aligned,
+;;;    unaligned, overlapping, affine + shared, sentinel guard bytes) on x86-64, qemu-aarch64, and Wasm32.
+;;; 3. AArch64 pure-FP peephole (GPR cache preservation across FP ops, self-move drop, dead-temp FP retarget)
+;;;    with live `-O2 --verify-ir` + `qemu-aarch64` parity.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Build fixture exercising disjoint-bit `l.or` loop BCE, straight-line window collapse, and non-disjoint edge.
+(def- bce-or-src () -> str
+  (string-join
+    (list
+      "(def- init-u8 ((i i64) (n i64) (u !u8-vec)) -> !u8-vec"
+      "  (if (fx>= i n) u (init-u8 (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 31) 11) 255)))))"
+      "(def sum-or-shl ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((base (fxshl i 2))"
+      "           (b0 (u8-vec-ref u (fxor base 0)))"
+      "           (b1 (u8-vec-ref u (fxor base 1)))"
+      "           (b2 (u8-vec-ref u (fxor base 2)))"
+      "           (b3 (u8-vec-ref u (fxor base 3))))"
+      "      (sum-or-shl (fx+ i 1) n u (fx+ acc (fx+ (fx+ b0 (fx* b1 2)) (fx+ (fx* b2 3) (fx* b3 5))))))))"
+      "(def- sum-or-and ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((base (fxand (fx* i 4) -4))"
+      "           (b0 (u8-vec-ref u (fxor base 1)))"
+      "           (b1 (u8-vec-ref u (fxor base 3))))"
+      "      (sum-or-and (fx+ i 1) n u (fx+ acc (fx+ b0 (fx* b1 7)))))))"
+      "(def- nondisjoint-or ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let ((idx (fxor (fxshl i 1) 3)))"
+      "      (nondisjoint-or (fx+ i 1) n u (fx+ acc (u8-vec-ref u idx))))))"
+      "(def- straight-hdr ((u u8-vec) (k i64)) -> i64"
+      "  (let ((base (fxshl k 2)))"
+      "    (fx+ (fx+ (u8-vec-ref u (fxor base 0)) (u8-vec-ref u (fxor base 1)))"
+      "         (fx+ (u8-vec-ref u (fxor base 2)) (u8-vec-ref u (fxor base 3))))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((u (init-u8 0 256 (u8-vec-make 256 0)))"
+      "         (r1 (sum-or-shl 0 64 u 0))"
+      "         (r2 (sum-or-and 0 64 u 0))"
+      "         (r3 (nondisjoint-or 0 60 u 0))"
+      "         (r4 (straight-hdr u 17)))"
+      "    (print (cat \"BCEOR:\" (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4))) 0))")
+    "\n"))
+
+;; Build fixture stressing u8-vec-copy & u8-vec-fill across all SIMD boundary sizes 0..1025 with sentinel guards.
+(def- neon-copy-fill-src () -> str
+  (string-join
+    (list
+      "(def- init-src ((i i64) (n i64) (u !u8-vec)) -> !u8-vec"
+      "  (if (fx>= i n) u (init-src (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 19) 5) 255)))))"
+      "(def- hash-u8 ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (hash-u8 (fx+ i 1) n u (fxand (fx+ (fx* acc 31) (u8-vec-ref u i)) 1073741823))))"
+      "(def- test-sizes ((szs (list i64)) (src u8-vec) (acc i64)) -> i64"
+      "  (if (null szs) acc"
+      "    (let* ((cnt (car szs))"
+      "           (doff (fx+ 3 (fxmod cnt 7)))"
+      "           (soff (fx+ 1 (fxmod cnt 5)))"
+      "           (fv (fxand (fx+ cnt 73) 255))"
+      "           (d0 (u8-vec-make 1100 170))"
+      "           (d1 (u8-vec-copy d0 doff src soff cnt))"
+      "           (d2 (u8-vec-fill d1 doff cnt fv))"
+      "           (d3 (u8-vec-copy d2 doff src soff cnt))"
+      "           (s-ok (if (and (fx= (u8-vec-ref d3 (fx- doff 1)) 170)"
+      "                          (fx= (u8-vec-ref d3 (fx+ doff cnt)) 170)) 1 0))"
+      "           (h (fx+ (hash-u8 0 1100 d3 s-ok) (hash-u8 0 1100 d2 cnt))))"
+      "      (test-sizes (cdr szs) src (fxand (fx+ (fx* acc 13) h) 1073741823)))))"
+      "(def- fp-mix ((i i64) (n i64) (v f64-vec) (a f64) (b f64)) -> f64"
+      "  (if (fx>= i n) (f64+ a b)"
+      "    (let* ((x (f64-vec-ref v i))"
+      "           (na (f64+ (f64* a 0.75) (f64- x b)))"
+      "           (nb (f64- (f64* b 0.5) (f64* x 0.25))))"
+      "      (fp-mix (fx+ i 1) n v na nb))))"
+      "(def- init-fv ((i i64) (n i64) (v !f64-vec)) -> !f64-vec"
+      "  (if (fx>= i n) v (init-fv (fx+ i 1) n (f64-vec-set v i (f64* (f64 (fx+ i 1)) 0.125)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((src (init-src 0 1100 (u8-vec-make 1100 0)))"
+      "         (szs (list 0 1 2 3 7 8 15 16 17 31 32 33 63 64 65 127 128 129 255 256 257 513 1025))"
+      "         (hc (test-sizes szs src 9))"
+      "         (ov1 (u8-vec-copy src 12 src 4 200))"
+      "         (ov2 (u8-vec-copy ov1 4 ov1 12 200))"
+      "         (ho (hash-u8 0 300 ov2 3))"
+      "         (fv (init-fv 0 48 (f64-vec-make 48 0.0)))"
+      "         (fr (f64->int (f64* (fp-mix 0 48 fv 1.5 -0.25) 10000.0))))"
+      "    (print (cat \"M4SIMD:\" (str hc) \":\" (str ho) \":\" (str fr))) 0))")
+    "\n"))
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- count-sub-loop ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find hay needle i)))
+    (if (fx< p 0) acc (count-sub-loop hay needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Entry point: verify disjoint-or BCE, AArch64 NEON copy/fill, and AArch64 FP peephole parity.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien"))
+    (if (not (sh/exec-p alien))
+      (progn (print "[FAIL] m8_simd_copy_bce_a64_test requires ./build/alien") 1)
+      (let* ((tdir (sh/mktemp-dir "m8_t4"))
+             (qemu (sh/which "qemu-aarch64"))
+             (node (sh/which "node"))
+             ;; 1. Disjoint-bit l.or BCE & window collapsing check
+             (fbce (sh/path-join tdir "bce_or.aln"))
+             (_wb (write-file fbce (bce-or-src)))
+             (b1 (sh/path-join tdir "bce_o1"))
+             (b2 (sh/path-join tdir "bce_o2"))
+             (ba (sh/path-join tdir "bce_a64"))
+             (bw (sh/path-join tdir "bce.wasm"))
+             (rair (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" fbce) ""))
+             (c1 (sh/exec-cmd (list alien "-O1" "--file" fbce "--bin" b1) ""))
+             (c2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" fbce "--bin" b2) ""))
+             (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" fbce "--bin" ba) ""))
+             (cw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" fbce "--out-obj" bw) ""))
+             (f1 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0)
+                              (fx= (vec-ref ca 0) 0) (fx= (vec-ref cw 0) 0))
+                         "disjoint-or BCE compiles with --verify-ir across x86-64, AArch64, and Wasm32"
+                         (cat (vec-ref c2 2) " " (vec-ref ca 2) " " (vec-ref cw 2))))
+             (air-txt (vec-ref rair 1))
+             (pos-shl (string-find air-txt "(func sum-or-shl" 0))
+             (pos-lf0 (if (fx>= pos-shl 0) (string-find air-txt "(block body_0_lf0" pos-shl) -1))
+             (pos-end (if (fx>= pos-lf0 0) (string-find air-txt "(block thn_0_lf0" pos-lf0) -1))
+             (lf0-body (if (and (fx>= pos-lf0 0) (fx> pos-end pos-lf0)) (sub air-txt pos-lf0 pos-end) ""))
+             (f2 (report (and (fx= (vec-ref rair 0) 0) (fx> (len lf0-body) 0)
+                              (not (s/contains lf0-body "l.ult"))
+                              (s/contains air-txt "bw0#g1"))
+                         "disjoint-or `(fxor (fxshl i 2) 0..3)` achieves 0 `l.ult` in fast loop + bw0 window collapse"
+                         (cat "rc=" (str (vec-ref rair 0)) " pos-lf0=" (str pos-lf0) " len=" (str (len lf0-body)))))
+             (r1 (if (fx= f1 0) (sh/exec-cmd (list b1) "") (vec 1 "" "")))
+             (r2 (if (fx= f1 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
+             (o1 (s/trim (vec-ref r1 1)))
+             (o2 (s/trim (vec-ref r2 1)))
+             (f3 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0) (equal o1 o2) (s/starts-with o1 "BCEOR:"))
+                         (cat "disjoint-or + nondisjoint-or x86-64 -O1 == -O2 parity (" o1 ")")
+                         (cat "o1=" o1 " o2=" o2)))
+             (f4 (cond
+                   ((fx> f1 0) 0)
+                   ((null qemu) (progn (print "[SKIP] disjoint-or qemu-aarch64 parity: qemu-aarch64 not found") 0))
+                   (t (let* ((ra (sh/exec-cmd (list qemu ba) ""))
+                             (oa (s/trim (vec-ref ra 1))))
+                        (report (and (fx= (vec-ref ra 0) 0) (equal oa o1))
+                                "disjoint-or + nondisjoint-or qemu-aarch64 -O2 == x86-64 parity"
+                                (cat "a64=" oa " x64=" o1))))))
+             ;; 2. AArch64 NEON copy/fill + FP peephole parity across x86-64, AArch64, and Wasm32
+             (fsim (sh/path-join tdir "simd_cf.aln"))
+             (_ws (write-file fsim (neon-copy-fill-src)))
+             (s1 (sh/path-join tdir "sim_o1"))
+             (s2 (sh/path-join tdir "sim_o2"))
+             (sa (sh/path-join tdir "sim_a64"))
+             (sw (sh/path-join tdir "sim.wasm"))
+             (sc1 (sh/exec-cmd (list alien "-O1" "--file" fsim "--bin" s1) ""))
+             (sc2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" fsim "--bin" s2) ""))
+             (sca (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" fsim "--bin" sa) ""))
+             (scw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" fsim "--out-obj" sw) ""))
+             (f5 (report (and (fx= (vec-ref sc1 0) 0) (fx= (vec-ref sc2 0) 0)
+                              (fx= (vec-ref sca 0) 0) (fx= (vec-ref scw 0) 0))
+                         "NEON copy/fill + FP peephole fixture compiles with --verify-ir on x86-64/AArch64/Wasm32"
+                         (cat (vec-ref sc2 2) " " (vec-ref sca 2) " " (vec-ref scw 2))))
+             (sr1 (if (fx= f5 0) (sh/exec-cmd (list s1) "") (vec 1 "" "")))
+             (sr2 (if (fx= f5 0) (sh/exec-cmd (list s2) "") (vec 1 "" "")))
+             (so1 (s/trim (vec-ref sr1 1)))
+             (so2 (s/trim (vec-ref sr2 1)))
+             (f6 (report (and (fx= (vec-ref sr1 0) 0) (fx= (vec-ref sr2 0) 0) (equal so1 so2) (s/starts-with so1 "M4SIMD:"))
+                         (cat "u8-vec-copy/fill (0..1025B + overlap) & FP mix x86-64 -O1 == -O2 parity (" so1 ")")
+                         (cat "so1=" so1 " so2=" so2)))
+             (f7 (cond
+                   ((fx> f5 0) 0)
+                   ((null qemu) (progn (print "[SKIP] NEON copy/fill qemu-aarch64 parity: qemu-aarch64 not found") 0))
+                   (t (let* ((sra (sh/exec-cmd (list qemu sa) ""))
+                             (soa (s/trim (vec-ref sra 1))))
+                        (report (and (fx= (vec-ref sra 0) 0) (equal soa so1))
+                                "AArch64 NEON u8-vec-copy/fill (0..1025B) + FP peephole qemu-aarch64 == x86-64 parity"
+                                (cat "a64=" soa " x64=" so1))))))
+             (f8 (cond
+                   ((or (fx> f1 0) (fx> f5 0)) 0)
+                   ((null node) (progn (print "[SKIP] Track M4 Wasm32 node parity: node not found") 0))
+                   (t (let* ((js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+                             (nw1 (sh/exec-cmd (list node "-e" js bw) ""))
+                             (nw2 (sh/exec-cmd (list node "-e" js sw) ""))
+                             (wo1 (s/trim (vec-ref nw1 1)))
+                             (wo2 (s/trim (vec-ref nw2 1))))
+                        (report (and (fx= (vec-ref nw1 0) 0) (fx= (vec-ref nw2 0) 0)
+                                     (equal wo1 o1) (equal wo2 so1))
+                                "Track M4 Wasm32 --verify-ir Node parity == native (BCEOR & M4SIMD)"
+                                (cat "w1=" wo1 " w2=" wo2))))))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8)))))))))
+        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
+        (print (cat "=== m8_simd_copy_bce_a64_test: " (if (fx= fails 0) "PASS" "FAIL")
+                    " (" (str fails) " failures) ==="))
+        (if (fx= fails 0) 0 1)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 104 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2224,7 +2224,11 @@ function xaAirOptLDpInsts(insts, i, n, st, gsubst, valtbl, noTcP, blocks, acc, c
     const keepPtr = ((al_truthy(hasPtr) || al_truthy(hasAdd)) ? xaAirOptLDpNoncallNogcP(op, attrs) : true);
     const keepAdd = (al_truthy(keepPtr) ? keepPtr : (al_truthy(noTcP) ? xaAirOptLDpNogcCallP(op, attrs) : null));
     const ptrM0 = (((!al_truthy(hasPtr)) || al_truthy(keepPtr)) ? ptrM : new Map());
-    const addM0 = (((!al_truthy(hasAdd)) || al_truthy(keepAdd)) ? addM : new Map());
+    const addM0 = (
+      ((!al_truthy(hasAdd)) || al_truthy(keepAdd))
+        ? addM
+        : xaAirOptDpKeepVbits(mapKeys(addM), addM, new Map())
+    );
     const srng1 = (
       (al_truthy(one) && al_equal(dty, "i64"))
         ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng)
@@ -2237,8 +2241,19 @@ function xaAirOptLDpInsts(insts, i, n, st, gsubst, valtbl, noTcP, blocks, acc, c
     );
     const ptrM1 = ((dpEx === null) ? ptrM0 : head(dpEx));
     const srng2 = ((dpEx === null) ? srng1 : tail(dpEx));
+    const fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, addM0);
     const keepAcc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-    if ((al_truthy(one) &&
+    if ((!(fsub === null))) {
+      const ft = head(fsub);
+      const fv = tail(fsub);
+      if (al_eq(ft, sym("imm"))) {
+        return xaAirOptLDpInsts(insts, al_wrap((i + 1n)), n, [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, mapPut(srng2, d0, cons(fv, fv))], mapPut(gsubst, d0, [sym("imm-i"), fv]), valtbl, noTcP, blocks, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true);
+      } else if (al_eq(ft, sym("hit"))) {
+        return xaAirOptLDpInsts(insts, al_wrap((i + 1n)), n, [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2], mapPut(gsubst, d0, [sym("var"), fv]), valtbl, noTcP, blocks, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true);
+      } else {
+        return xaAirOptLDpInsts(insts, al_wrap((i + 1n)), n, [lsubst, ubnd, zext32, add1, ptrM1, mapPut(addM0, fv, d0), cmpM, srng2], gsubst, valtbl, noTcP, blocks, keepAcc, subChg);
+      }
+    } else if ((al_truthy(one) &&
       al_equal(op, "l.i64.to.ptr") &&
       al_equal(dty, "ptr") &&
       (facts === null) &&
@@ -2315,7 +2330,7 @@ function xaAirOptLDpInsts(insts, i, n, st, gsubst, valtbl, noTcP, blocks, acc, c
       const i64Cmp = (
         (!al_truthy(ubHit))
           ? (
-            (attrs === null)
+            al_truthy(xaAirOptLSrCmpAttrsOkP(attrs))
               ? (
                 al_truthy(xaAirOptLCmpOpP(op))
                   ? (al_truthy(xaAirOptLDpI64OpP(a0, valtbl)) ? xaAirOptLDpI64OpP(a1, valtbl) : null)
@@ -2654,6 +2669,73 @@ function xaAirOptLDomPropFn(fn) {
       } else {
         return nfn;
       }
+    }
+  }
+}
+
+/**
+ * True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+ * `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+ */
+function xaAirOptTag0I64P(y, fx_2) {
+  if ((!al_truthy(xaAirOptLicmVarP(y)))) {
+    return null;
+  } else {
+    const op = xaAirOptLoopDefOp(y, fx_2);
+    const as = xaAirOptLoopDefArgs(y, fx_2);
+    const n = xaListLen(as);
+    if ((al_equal(op, "l.val.bits") && (n === 1n) && al_truthy(xaAirOptLicmVarP(nth(0n, as))))) {
+      return xaAirOptTagsHasP(xaAirOptLicmFactsOf(nth(1n, nth(0n, as)), al_vec_ref(fx_2, 2n)), "fix");
+    } else if ((al_equal(op, "l.shl") && (n === 2n))) {
+      const k = xaAirOptLoopImm(nth(1n, as));
+      return (numberp(k) && (al_bool((k >= 3n)) && al_bool((k <= 60n))));
+    } else if ((al_equal(op, "l.and") && (n === 2n))) {
+      const k1 = xaAirOptLoopImm(nth(1n, as));
+      const k0 = xaAirOptLoopImm(nth(0n, as));
+      return (
+        (numberp(k1) && al_bool((al_mod(k1, 8n) === 0n))) ||
+        (numberp(k0) && al_bool((al_mod(k0, 8n) === 0n)))
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks. */
+function xaAirOptLow20(m) {
+  const r = al_mod(m, 1048576n);
+  if ((r < 0n)) {
+    return (r + 1048576n);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+ * (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+ * so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+ */
+function xaAirOptOrDisjointP(x, c, fx_2) {
+  if (((!numberp(c)) || (c < 0n) || (c >= 1048576n) || (!al_truthy(xaAirOptLicmVarP(x))))) {
+    return null;
+  } else {
+    const op = xaAirOptLoopDefOp(x, fx_2);
+    const args = xaAirOptLoopDefArgs(x, fx_2);
+    const n = xaListLen(args);
+    const k1 = ((n === 2n) ? xaAirOptLoopImm(nth(1n, args)) : null);
+    const k0 = ((n === 2n) ? xaAirOptLoopImm(nth(0n, args)) : null);
+    if ((al_equal(op, "l.shl") && numberp(k1) && (k1 >= 1n) && (k1 <= 20n))) {
+      const extra = (al_truthy(xaAirOptTag0I64P(nth(0n, args), fx_2)) ? 3n : 0n);
+      const tz = al_wrap((k1 + extra));
+      return al_bool((c < al_wrap((1n << (((tz > 20n) ? 20n : tz) & 63n)))));
+    } else if ((al_equal(op, "l.and") && numberp(k1))) {
+      return al_bool(((xaAirOptLow20(k1) & c) === 0n));
+    } else if ((al_equal(op, "l.and") && numberp(k0))) {
+      return al_bool(((xaAirOptLow20(k0) & c) === 0n));
+    } else {
+      return null;
     }
   }
 }

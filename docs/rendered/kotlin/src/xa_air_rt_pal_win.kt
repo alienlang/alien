@@ -130,7 +130,7 @@ private fun xaAirRtPalWinCore(): Any? {
                     listOf(
                         "if",
                         listOf("!=", "no_avx", 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L, 4L)
+                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L, 8L)
                     )
                 ),
                 listOf(

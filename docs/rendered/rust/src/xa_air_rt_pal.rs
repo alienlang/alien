@@ -372,7 +372,7 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("!="), sym("no_avx"), 0],
-                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sse42"]], 0, 4]
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sse42"]], 0, 8]
                             ]
                         ],
                         vec![

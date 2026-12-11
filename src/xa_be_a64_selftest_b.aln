@@ -719,6 +719,46 @@
          (equal (cadr wide) (list 'cbnz-far 1 2))
          (equal wide-raw wide))))
 
+;; Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+;; when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+(def xa-be-a64-ccsw-ec-clobber-selftest ()
+  (let* ((fr2 (vec 'a64-frame nil nil 0 0 0 0 nil '(("x19" . -16) ("x20" . -24))
+                nil nil nil -48 -64 -80 -96 32 nil nil nil nil 0 0 nil 24 nil 0 nil))
+         (fr3 (vec 'a64-frame nil nil 0 0 0 0 nil '(("x19" . -16) ("x20" . -24) ("x21" . -32))
+                nil nil nil -48 -64 -80 -96 32 nil nil nil nil 0 0 nil 32 nil 0 nil))
+         (body '((add-i 8 1 1) (add-i 9 2 1) (add-i 10 3 1) (add-i 11 4 1) (add-i 12 4 2)
+                 (add-r 13 8 9) (add-r 14 10 11) (add-r 15 12 13) (add-r 0 14 15) (cbnz 1 99)))
+         (ir2 (xa-append-fast
+                '((lbl "ccsw_ec2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                  (stur-x 31 29 -8) (stur-x 19 29 -16) (stur-x 20 29 -24) (mov-rr 19 0) (mov-rr 20 7))
+                (xa-append-fast body
+                  '((add-r 0 19 20) (str-x 31 28 224) (ldur-x 19 29 -16) (ldur-x 20 29 -24)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl 99) (mov-rr 0 19) (mov-rr 1 20) (bl "rt_add2") (add-r 0 0 19) (add-r 0 0 20)
+                    (str-x 31 28 224) (ldur-x 19 29 -16) (ldur-x 20 29 -24)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         (out2 (xa-be-a64-cold-call-sw ir2 fr2 nil nil nil (xa-cmod-new)))
+         (ok2 (and (xa-be-a64-ir-has-exact-op-p out2 '(mov-rr 6 0))
+                   (not (xa-be-a64-ir-has-exact-op-p out2 '(mov-rr 7 0)))
+                   (not (xa-be-a64-ir-has-exact-op-p out2 '(mov-rr 6 7)))
+                   (xa-be-a64-ir-has-exact-op-p out2 '(add-r 0 6 7))))
+         (ir3 (xa-append-fast
+                '((lbl "ccsw_ec3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                  (stur-x 31 29 -8) (stur-x 19 29 -16) (stur-x 20 29 -24) (stur-x 21 29 -32)
+                  (mov-rr 19 0) (mov-rr 20 7) (mov-rr 21 7))
+                (xa-append-fast body
+                  '((add-r 0 19 20) (add-r 0 0 21) (str-x 31 28 224)
+                    (ldur-x 19 29 -16) (ldur-x 20 29 -24) (ldur-x 21 29 -32)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl 99) (mov-rr 0 19) (mov-rr 1 20) (bl "rt_add2") (add-r 0 0 21)
+                    (str-x 31 28 224) (ldur-x 19 29 -16) (ldur-x 20 29 -24) (ldur-x 21 29 -32)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         (out3 (xa-be-a64-cold-call-sw ir3 fr3 nil nil nil (xa-cmod-new)))
+         (ok3 (and (not (xa-be-a64-ir-has-exact-op-p out3 '(mov-rr 7 0)))
+                   (xa-be-a64-ir-has-exact-op-p out3 '(mov-rr 6 0))
+                   (xa-be-a64-ir-has-exact-op-p out3 '(mov-rr 5 7)))))
+    (and ok2 ok3)))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
@@ -796,7 +836,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok

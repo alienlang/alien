@@ -301,6 +301,20 @@
          ((res/Err e) (res/Err e))
          ((res/Ok pk) (res/Ok (cons (cdr (car pk)) (cdr pk)))))))))
 
+;; Compact shared JSON formatter for committed store mutations (saves Wasm code size + includes audit_head!).
+(def- commit-json ((extra-kv str) (be vs/VaultSlotBackend) (s vs/VaultUnlockedSession) (with-entries bool)) -> str
+  (let* ((raw (backend-active-raw be))
+         (hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s)))
+         (gen (abi/vaultheader-vault-gen hdr))
+         (ah (abi/vlt-bytes-to-hex (abi/vaultheader-audit-head hdr))))
+    (cat "{\"ok\":true" extra-kv
+         ",\"vault_gen\":" (i64-str gen)
+         ",\"audit_head\":" (qstr ah)
+         ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
+         ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
+         (if with-entries (cat ",\"entries\":" (entries-json (vs/vaultunlockedsession-dir s))) "")
+         "}")))
+
 ;; 1. Genesis + seed 6 synthetic showcase entries & install live unlocked session in Wasm state!
 (def vlt-wasm-init-demo ((pass-p any) (pass-n i64) (seed-p any) (seed-n i64) (prod-kdf i64)
                          (out-b any) (out-cap i64)) -> i64 !ffi
@@ -321,14 +335,8 @@
            ((res/Err e) (let ((_w (vs/vlt-store-lock-wipe! (cdr p0)))) (err-out e out-b out-cap)))
            ((res/Ok p1)
             (let* ((be1 (car p1)) (s1 (cdr p1))
-                   (raw (backend-active-raw be1))
-                   (dig (abi/vlt-bytes-to-hex (cr/sha256 raw)))
-                   (gen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
                    (_ins (state-install! be1 s1 seed)))
-              (write-out (cat "{\"ok\":true,\"vault_gen\":" (i64-str gen)
-                              ",\"anchor_sha256\":" (qstr dig)
-                              ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
-                              ",\"entries\":" (entries-json (vs/vaultunlockedsession-dir s1)) "}") out-b out-cap)))))))))
+              (write-out (commit-json "" be1 s1 t) out-b out-cap)))))))))
 
 ;; 2. Unlock & verify AOSVLT1 image (anchor-checked!) & install live unlocked session in Wasm state!
 (def vlt-wasm-unlock-list ((hex-p any) (hex-n i64) (anc-p any) (anc-n i64)
@@ -349,10 +357,13 @@
             (match (vs/vlt-store-unlock be (wasm-policy prod-kdf) (ffi-read-str pass-p pass-n) (host-seed-rng seed))
               ((res/Err e) (err-out e out-b out-cap))
               ((res/Ok sess)
-               (let* ((gen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img sess))))
+               (let* ((hdr (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img sess)))
+                      (gen (abi/vaultheader-vault-gen hdr))
+                      (ah (abi/vlt-bytes-to-hex (abi/vaultheader-audit-head hdr)))
                       (dir (vs/vaultunlockedsession-dir sess))
                       (_ins (state-install! be sess seed)))
                  (write-out (cat "{\"ok\":true,\"vault_gen\":" (i64-str gen)
+                                 ",\"audit_head\":" (qstr ah)
                                  ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
                                  ",\"entry_count\":" (i64-str (len dir))
                                  ",\"entries\":" (entries-json dir) "}") out-b out-cap)))))))))))
@@ -574,15 +585,60 @@
            ((res/Err e) (err-out e out-b out-cap))
            ((res/Ok cr)
             (let* ((eid (car (car cr))) (be1 (cdr (car cr))) (s1 (cdr cr))
-                   (raw (backend-active-raw be1))
-                   (ngen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
                    (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st) (wasmvaultstate-leases st)
                          (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
-              (write-out (cat "{\"ok\":true,\"entry_id\":" (i64-str eid)
-                              ",\"vault_gen\":" (i64-str ngen)
-                              ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
-                              ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
-                              ",\"entries\":" (entries-json (vs/vaultunlockedsession-dir s1)) "}") out-b out-cap)))))))))
+              (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))
+
+;; 9b. Track R2-3 Interactive Production CRUD: In-Place Edit Entry (bumps policy_ver, revokes stale leases & receipts!).
+(def vlt-wasm-edit-entry ((eid i64) (lbl-p any) (lbl-n i64) (usr-p any) (usr-n i64)
+                          (url-p any) (url-n i64) (sec-p any) (sec-n i64)
+                          (seed-p any) (seed-n i64) (now-ms i64)
+                          (out-b any) (out-cap i64)) -> i64 !ffi
+  (let ((st (state-get)))
+    (cond
+      ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
+      ((or (fx< eid 1) (ffi-ptr-null? lbl-p) (fx<= lbl-n 0) (fx> lbl-n 128)
+           (ffi-ptr-null? url-p) (fx<= url-n 0) (fx> url-n 256)
+           (fx< sec-n 0) (fx> sec-n 4096)
+           (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 256))
+       (err-out "ERR_ARG: invalid edit-entry arguments" out-b out-cap))
+      ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
+      (t
+       (match (vs/vlt-store-open-entry (wasmvaultstate-sess st) eid)
+         ((res/Err e) (err-out e out-b out-cap))
+         ((res/Ok re)
+          (let* ((rec (car re)) (old (cdr re))
+                 (cid (abi/vaultplainentry-category old))
+                 (ck (abi/vaultplainentry-cred-kind old)))
+            (if (or (fx= cid (ui/VLT-CAT-OS)) (fx= ck (ui/VLT-KIND-SITE-PASSKEY)))
+              (err-out "ERR_PERM: cannot edit CAT-OS or Passkey entry in-place" out-b out-cap)
+              (let* ((lbl (ffi-read-str lbl-p lbl-n))
+                     (usr (if (or (ffi-ptr-null? usr-p) (fx<= usr-n 0)) ""
+                            (ffi-read-str usr-p (if (fx> usr-n 128) 128 usr-n))))
+                     (url (ffi-read-str url-p url-n))
+                     (sec (if (or (ffi-ptr-null? sec-p) (fx<= sec-n 0))
+                            (abi/vaultplainentry-secret old) (ffi-read-str sec-p sec-n)))
+                     (upd (abi/make-vaultplainentry
+                            cid ck (abi/vaultplainentry-conf-cls old) (abi/vaultplainentry-delegable old)
+                            (abi/vaultplainentry-group-id old) (abi/vaultplainentry-rec-flags old) now-ms
+                            (abi/vaultplainentry-method-mask old) (abi/vaultplainentry-header-kind old)
+                            (abi/vaultplainentry-ssh-alg old) (abi/vaultplainentry-passkey-alg old)
+                            (abi/vaultplainentry-totp-alg old) (abi/vaultplainentry-totp-period old)
+                            (abi/vaultplainentry-totp-digits old) (abi/vaultplainentry-vol-id old)
+                            (abi/vaultplainentry-prof-id old)
+                            lbl usr url (abi/vaultplainentry-path old) (abi/vaultplainentry-rp-id old)
+                            (abi/vaultplainentry-webauthn-cred-id old) (abi/vaultplainentry-webauthn-user-handle old)
+                            sec)))
+                (match (vs/vlt-store-update-entry (wasmvaultstate-be st) (wasmvaultstate-sess st) eid
+                         (abi/vaultwirerecord-policy-ver rec) nil upd (host-seed-rng (ffi-read-str seed-p seed-n)))
+                  ((res/Err e) (err-out e out-b out-cap))
+                  ((res/Ok p)
+                   (let* ((be1 (car p)) (s1 (cdr p))
+                          (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
+                                (revoke-entry-leases (wasmvaultstate-leases st) eid nil)
+                                (wasmvaultstate-next-rcpt-id st)
+                                (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil))))
+                     (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))))))
 
 ;; 10. Track M4 Interactive Production CRUD: Delete Entry (persisted via A/B vault_hex + authenticated vault_gen!).
 (def vlt-wasm-delete-entry ((eid i64) (seed-p any) (seed-n i64) (now-ms i64)
@@ -604,17 +660,11 @@
               ((res/Err e) (err-out e out-b out-cap))
               ((res/Ok p)
                (let* ((be1 (car p)) (s1 (cdr p))
-                      (raw (backend-active-raw be1))
-                      (ngen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
                       (_u (state-update! st be1 s1 now-ms (wasmvaultstate-next-lease-id st)
                             (revoke-entry-leases (wasmvaultstate-leases st) eid nil)
                             (wasmvaultstate-next-rcpt-id st)
                             (burn-entry-rcpts (wasmvaultstate-receipts st) eid nil))))
-                 (write-out (cat "{\"ok\":true,\"deleted_id\":" (i64-str eid)
-                                 ",\"vault_gen\":" (i64-str ngen)
-                                 ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
-                                 ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
-                                 ",\"entries\":" (entries-json (vs/vaultunlockedsession-dir s1)) "}") out-b out-cap)))))))))))
+                 (write-out (commit-json (cat ",\"deleted_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))))
 
 ;; 11. Track M4 CSPRNG Password Generator (`vs/vlt-generate-password`).
 (def vlt-wasm-gen-password ((plen i64) (seed-p any) (seed-n i64) (out-b any) (out-cap i64)) -> i64 !ffi
@@ -667,13 +717,9 @@
                 ((res/Err e) (err-out e out-b out-cap))
                 ((res/Ok p)
                  (let* ((be1 (car p)) (s1 (cdr p))
-                        (raw (backend-active-raw be1))
-                        (ngen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
                         (_u (state-update! st be1 s1 (wasmvaultstate-last-now-ms st) (wasmvaultstate-next-lease-id st)
                               (wasmvaultstate-leases st) (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
-                   (write-out (cat "{\"ok\":true,\"vault_gen\":" (i64-str ngen)
-                                   ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 raw)))
-                                   ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw)) "}") out-b out-cap))))))))))))
+                   (write-out (commit-json "" be1 s1 nil) out-b out-cap))))))))))))
 
 (export-c "vlt_wasm_init_demo" vlt-wasm-init-demo
   ((pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64) (out-b c-ptr) (out-cap i64)) -> i64)
@@ -695,6 +741,10 @@
 (export-c "vlt_wasm_wipe_ack" vlt-wasm-wipe-ack () -> i64)
 (export-c "vlt_wasm_add_entry" vlt-wasm-add-entry
   ((cat-id i64) (lbl-p c-ptr) (lbl-n i64) (usr-p c-ptr) (usr-n i64)
+   (url-p c-ptr) (url-n i64) (sec-p c-ptr) (sec-n i64)
+   (seed-p c-ptr) (seed-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
+(export-c "vlt_wasm_edit_entry" vlt-wasm-edit-entry
+  ((eid i64) (lbl-p c-ptr) (lbl-n i64) (usr-p c-ptr) (usr-n i64)
    (url-p c-ptr) (url-n i64) (sec-p c-ptr) (sec-n i64)
    (seed-p c-ptr) (seed-n i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
 (export-c "vlt_wasm_delete_entry" vlt-wasm-delete-entry

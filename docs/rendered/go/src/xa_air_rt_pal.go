@@ -503,7 +503,7 @@ func xaAirRtPalCoreOpenFlags() any {
 									alSym("i64"),
 									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sse42"}},
 									0,
-									4,
+									8,
 								},
 							},
 						},

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1840,6 +1840,191 @@ func xaBeA64R16BranchSelftest() any {
 	)
 }
 
+// Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+// when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+func xaBeA64CcswEcClobberSelftest() any {
+	fr2 := []any{
+		alSym("a64-frame"),
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		0,
+		nil,
+		[]any{alCons("x19", -16), alCons("x20", -24)},
+		nil,
+		nil,
+		nil,
+		-48,
+		-64,
+		-80,
+		-96,
+		32,
+		nil,
+		nil,
+		nil,
+		nil,
+		0,
+		0,
+		nil,
+		24,
+		nil,
+		0,
+		nil,
+	}
+	fr3 := []any{
+		alSym("a64-frame"),
+		nil,
+		nil,
+		0,
+		0,
+		0,
+		0,
+		nil,
+		[]any{alCons("x19", -16), alCons("x20", -24), alCons("x21", -32)},
+		nil,
+		nil,
+		nil,
+		-48,
+		-64,
+		-80,
+		-96,
+		32,
+		nil,
+		nil,
+		nil,
+		nil,
+		0,
+		0,
+		nil,
+		32,
+		nil,
+		0,
+		nil,
+	}
+	body := []any{
+		[]any{alSym("add-i"), 8, 1, 1},
+		[]any{alSym("add-i"), 9, 2, 1},
+		[]any{alSym("add-i"), 10, 3, 1},
+		[]any{alSym("add-i"), 11, 4, 1},
+		[]any{alSym("add-i"), 12, 4, 2},
+		[]any{alSym("add-r"), 13, 8, 9},
+		[]any{alSym("add-r"), 14, 10, 11},
+		[]any{alSym("add-r"), 15, 12, 13},
+		[]any{alSym("add-r"), 0, 14, 15},
+		[]any{alSym("cbnz"), 1, 99},
+	}
+	ir2 := xaAppendFast(
+		[]any{
+			[]any{alSym("lbl"), "ccsw_ec2"},
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("sub-i"), 31, 31, 32},
+			[]any{alSym("stur-x"), 31, 29, -8},
+			[]any{alSym("stur-x"), 19, 29, -16},
+			[]any{alSym("stur-x"), 20, 29, -24},
+			[]any{alSym("mov-rr"), 19, 0},
+			[]any{alSym("mov-rr"), 20, 7},
+		},
+		xaAppendFast(
+			body,
+			[]any{
+				[]any{alSym("add-r"), 0, 19, 20},
+				[]any{alSym("str-x"), 31, 28, 224},
+				[]any{alSym("ldur-x"), 19, 29, -16},
+				[]any{alSym("ldur-x"), 20, 29, -24},
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+				[]any{alSym("lbl"), 99},
+				[]any{alSym("mov-rr"), 0, 19},
+				[]any{alSym("mov-rr"), 1, 20},
+				[]any{alSym("bl"), "rt_add2"},
+				[]any{alSym("add-r"), 0, 0, 19},
+				[]any{alSym("add-r"), 0, 0, 20},
+				[]any{alSym("str-x"), 31, 28, 224},
+				[]any{alSym("ldur-x"), 19, 29, -16},
+				[]any{alSym("ldur-x"), 20, 29, -24},
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			},
+		),
+	)
+	out2 := xaBeA64ColdCallSw(ir2, fr2, nil, nil, nil, xaCmodNew())
+	ok2 := alAnd(
+		xaBeA64IrHasExactOpP(out2, []any{alSym("mov-rr"), 6, 0}),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xaBeA64IrHasExactOpP(out2, []any{alSym("mov-rr"), 7, 0})))),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaBeA64IrHasExactOpP(out2, []any{alSym("mov-rr"), 6, 7})))),
+						func() any {
+							return xaBeA64IrHasExactOpP(out2, []any{alSym("add-r"), 0, 6, 7})
+						},
+					)
+				},
+			)
+		},
+	)
+	ir3 := xaAppendFast(
+		[]any{
+			[]any{alSym("lbl"), "ccsw_ec3"},
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("sub-i"), 31, 31, 32},
+			[]any{alSym("stur-x"), 31, 29, -8},
+			[]any{alSym("stur-x"), 19, 29, -16},
+			[]any{alSym("stur-x"), 20, 29, -24},
+			[]any{alSym("stur-x"), 21, 29, -32},
+			[]any{alSym("mov-rr"), 19, 0},
+			[]any{alSym("mov-rr"), 20, 7},
+			[]any{alSym("mov-rr"), 21, 7},
+		},
+		xaAppendFast(
+			body,
+			[]any{
+				[]any{alSym("add-r"), 0, 19, 20},
+				[]any{alSym("add-r"), 0, 0, 21},
+				[]any{alSym("str-x"), 31, 28, 224},
+				[]any{alSym("ldur-x"), 19, 29, -16},
+				[]any{alSym("ldur-x"), 20, 29, -24},
+				[]any{alSym("ldur-x"), 21, 29, -32},
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+				[]any{alSym("lbl"), 99},
+				[]any{alSym("mov-rr"), 0, 19},
+				[]any{alSym("mov-rr"), 1, 20},
+				[]any{alSym("bl"), "rt_add2"},
+				[]any{alSym("add-r"), 0, 0, 21},
+				[]any{alSym("str-x"), 31, 28, 224},
+				[]any{alSym("ldur-x"), 19, 29, -16},
+				[]any{alSym("ldur-x"), 20, 29, -24},
+				[]any{alSym("ldur-x"), 21, 29, -32},
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			},
+		),
+	)
+	out3 := xaBeA64ColdCallSw(ir3, fr3, nil, nil, nil, xaCmodNew())
+	ok3 := alAnd(
+		(!(alTruthy(xaBeA64IrHasExactOpP(out3, []any{alSym("mov-rr"), 7, 0})))),
+		func() any {
+			return alAnd(
+				xaBeA64IrHasExactOpP(out3, []any{alSym("mov-rr"), 6, 0}),
+				func() any {
+					return xaBeA64IrHasExactOpP(out3, []any{alSym("mov-rr"), 5, 7})
+				},
+			)
+		},
+	)
+	return alAnd(ok2, func() any { return ok3 })
+}
+
 // Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 // full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 func xaBeA64Selftest() any {
@@ -1971,6 +2156,7 @@ func xaBeA64Selftest() any {
 		alTruthy(xaBeA64Cmp0TstSelftest()) &&
 		alTruthy(xaBeA64ShcmpReuseSelftest()) &&
 		alTruthy(xaBeA64R12Selftest()) &&
+		alTruthy(xaBeA64CcswEcClobberSelftest()) &&
 		stringp(xaBeA64LeafSelftest()) &&
 		(alHead(badChk) == nil) &&
 		(alHead(badBig) == nil) &&

@@ -3459,6 +3459,36 @@ function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
       );
       return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, null, null, null, null, null, xaBeA64PeepKtBl(kt), null, mv1, edgeM, cons(ins, acc));
     }
+    case sym("fadd-d"):
+    case sym("fsub-d"):
+    case sym("fmul-d"):
+    case sym("fdiv-d"):
+    case sym("fsqrt-d"):
+    case sym("fmadd-d"):
+    case sym("fmsub-d"):
+    case sym("fmov-dd"):
+    case sym("fadd-s"):
+    case sym("fsub-s"):
+    case sym("fmul-s"):
+    case sym("fdiv-s"):
+    case sym("fsqrt-s"):
+    case sym("fmadd-s"):
+    case sym("fmsub-s"):
+    case sym("fmov-ss"):
+    case sym("fcvt-ds"):
+    case sym("fcvt-sd"):
+    {
+      if ((al_eq(op, sym("fmov-dd")) && al_equal(nth(1n, ins), nth(2n, ins)))) {
+        return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, null, extM, kt, cmpSig, mvclrP, edgeM, acc);
+      } else {
+        const fret = xaBeA64PeepTryFpRetarget(ins, r1);
+        if ((!(fret === null))) {
+          return xaBeA64PeepRunR6(cons(fret, tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, null, extM, kt, cmpSig, mvclrP, edgeM, acc);
+        } else {
+          return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, null, extM, kt, cmpSig, mvclrP, edgeM, cons(ins, acc));
+        }
+      }
+    }
     default:
     {
       return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, null, null, null, null, null, cons(null, null), null, null, edgeM, cons(ins, acc));
