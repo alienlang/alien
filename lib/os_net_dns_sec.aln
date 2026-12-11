@@ -320,7 +320,8 @@
     (cond
       ((not (fx= status 200)) (res/Err (abi/net-err-proto)))
       ((not (doh-content-type-headers-ok-p headers nil)) (res/Err (abi/net-err-proto)))
-      ((fx> (len body) (DNS-SEC-DOH-MAX-BODY)) (res/Err (abi/net-err-proto)))
+      ((or (fx< (len body) (DNS-SEC-DOT-MIN-MSG)) (fx> (len body) (DNS-SEC-DOH-MAX-BODY)))
+       (res/Err (abi/net-err-proto)))
       (t
        (match (os-net-dns-sec-parse-http-age headers)
          ((res/Err e) (res/Err e))
@@ -364,15 +365,17 @@
 
   ;; Decode one RFC 7858 2-byte big-endian length-prefixed DNS message from buf starting at off.
   (def os-net-dns-sec-dot-decode-frame ((buf str) (off i64)) -> DotFrameStep
-    (let ((avail (fx- (len buf) off)))
-      (if (fx< avail 2)
-        (DotFrameNeedMore)
-        (let ((mlen (fxor (fxshl (byte buf off) 8) (byte buf (fx+ off 1)))))
-          (cond
-            ((or (fx< mlen (DNS-SEC-DOT-MIN-MSG)) (fx> mlen (DNS-SEC-DOT-MAX-MSG)))
-             (DotFrameErr (abi/net-err-proto)))
-            ((fx< avail (fx+ 2 mlen)) (DotFrameNeedMore))
-            (t (DotFrameOk (sub buf (fx+ off 2) (fx+ (fx+ off 2) mlen)) (fx+ (fx+ off 2) mlen))))))))
+    (if (or (fx< off 0) (fx> off (len buf)))
+      (DotFrameErr (abi/net-err-proto))
+      (let ((avail (fx- (len buf) off)))
+        (if (fx< avail 2)
+          (DotFrameNeedMore)
+          (let ((mlen (fxor (fxshl (byte buf off) 8) (byte buf (fx+ off 1)))))
+            (cond
+              ((or (fx< mlen (DNS-SEC-DOT-MIN-MSG)) (fx> mlen (DNS-SEC-DOT-MAX-MSG)))
+               (DotFrameErr (abi/net-err-proto)))
+              ((fx< avail (fx+ 2 mlen)) (DotFrameNeedMore))
+              (t (DotFrameOk (sub buf (fx+ off 2) (fx+ (fx+ off 2) mlen)) (fx+ (fx+ off 2) mlen)))))))))
 
   ;; Create a new DoT connection state bound to resolver-id, conn-gen, query-net-ep, and interface epoch.
   (def os-net-dns-sec-dot-new ((resolver-id i64) (conn-gen i64) (query-net-ep i64)
