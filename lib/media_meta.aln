@@ -461,6 +461,7 @@
              (cond
                ((or (fx= mk 218) (fx= mk 217)) (jpeg-ext-finish st lim))
                ((fx= mk 0) (res/Err "meta: invalid JPEG 0xFF00 marker in header"))
+               ((fx= mk 216) (res/Err "meta: duplicate JPEG SOI marker"))
                ((or (fx= mk 1) (and (fx>= mk 208) (fx<= mk 215)))
                 (jpeg-ext-walk data p n lim st))
                ((fx> (fx+ p 2) n) (res/Err "meta: truncated JPEG segment length"))
@@ -548,6 +549,7 @@
                ((or (fx= mk 218) (fx= mk 217))
                 (res/Ok (cons lead (reverse (cons (sub data pos n) kept)))))
                ((fx= mk 0) (res/Err "meta: invalid JPEG 0xFF00 marker in header"))
+               ((fx= mk 216) (res/Err "meta: duplicate JPEG SOI marker"))
                ((or (fx= mk 1) (and (fx>= mk 208) (fx<= mk 215)))
                 (jpeg-inj-walk data p n nil lead (cons (sub data pos p) kept)))
                ((fx> (fx+ p 2) n) (res/Err "meta: truncated JPEG segment length"))
@@ -703,15 +705,18 @@
                (if (not (valid-xmp-utf8? xs))
                  (res/Err "meta: invalid XMP UTF-8")
                  (res/Ok (make-pngextst t nil (pngextst-icc st) (pngextst-exif st) xs (fx- rw tlen)))))))
-        (match (inflate-meta (sub data toff pend) clen (metalimits-max-xmp-bytes lim) already lim rw)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pair)
-           (let ((xs (car pair))
-                 (rw2 (cdr pair)))
-             (cond
-               ((fx> (len xs) rw2) (res/Err "meta: work budget exceeded"))
-               ((not (valid-xmp-utf8? xs)) (res/Err "meta: invalid XMP UTF-8"))
-               (t (res/Ok (make-pngextst t nil (pngextst-icc st) (pngextst-exif st) xs (fx- rw2 (len xs))))))))))))
+        (let ((cap (metalimits-max-xmp-bytes lim)))
+          (if (fx> (fx+ already (fx+ tlen (fx+ (fx* 3 cap) 262144))) (metalimits-max-working-bytes lim))
+            (res/Err "meta: working memory budget exceeded")
+            (match (inflate-meta (sub data toff pend) clen cap (fx+ already tlen) lim rw)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pair)
+               (let ((xs (car pair))
+                     (rw2 (cdr pair)))
+                 (cond
+                   ((fx> (len xs) rw2) (res/Err "meta: work budget exceeded"))
+                   ((not (valid-xmp-utf8? xs)) (res/Err "meta: invalid XMP UTF-8"))
+                   (t (res/Ok (make-pngextst t nil (pngextst-icc st) (pngextst-exif st) xs (fx- rw2 (len xs))))))))))))))
 
   ;; Walks PNG chunks starting at pos, validating IHDR, IEND, bounds, and metadata CRCs.
   (def- png-ext-walk ((data str) (pos i64) (n i64) (lim MetaLimits) (st PngExtSt)) -> (res/Result MediaMeta str)
@@ -898,6 +903,10 @@
              (let ((nxt (fx+ poff padded))
                    (already (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp)))))
                (cond
+                 ((string-eq-at data pos "VP8X")
+                  (if (or (not (fx= pos 12)) (not (fx= clen 10)))
+                    (res/Err "meta: invalid or misplaced WebP VP8X chunk")
+                    (webp-ext-walk data nxt rend (fx+ cnt 1) lim icc exif xmp rem-work)))
                  ((and (string-eq-at data pos "ICCP") (null icc))
                   (cond
                     ((not (geom/meta-chunk-len-ok? clen (metalimits-max-icc-bytes lim)))
@@ -1010,8 +1019,8 @@
              (let ((nxt (fx+ poff padded)))
                (cond
                  ((string-eq-at data pos "VP8X")
-                  (if (not (fx= clen 10))
-                    (res/Err "meta: invalid WebP VP8X chunk size")
+                  (if (or (not (fx= pos 12)) (not (fx= clen 10)))
+                    (res/Err "meta: invalid or misplaced WebP VP8X chunk")
                     (webp-inj-walk data nxt rend (fx+ cnt 1)
                                    (make-webpinjst t (byte data poff)
                                                    (u24le-at data (fx+ poff 4))

@@ -112,7 +112,7 @@
         (ir/SStore v4 buf wr-ix (ir/XVar wv)))))
 
   ;; Emit 4 fused stereo 2-lane `TF32x4` series allpass stages (`ap0..3`, feedback `0.5`, lane 0 = L, lane 1 = R)
-  ;; mutating `vxy`, omitting redundant `safe-t` barriers on `vxy` (`bv` and buffer writes are already guarded).
+  ;; mutating `vxy`, with `safe-t` guards on both delay writes and `vxy` to contain comb-sum overflow and flush subnormals.
   (def- emit-allpass4-stereo ((fused bool) (pfx str) (llens (list i64)) (rlens (list i64))
                               (i i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null llens)
@@ -132,7 +132,7 @@
             (list
               (ir/SLet bv v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (kv4 0.0) bl) br))
               (ir/SStore v4 ap wr-ix (safe-t v4 (fmac fused v4 (ir/XVar bv) (kv4 0.5) (ir/XVar "vxy"))))
-              (ir/SSet "vxy" (ir/XFBin (ir/FSub) v4 (ir/XVar bv) (ir/XVar "vxy")))))))))
+              (ir/SSet "vxy" (safe-t v4 (ir/XFBin (ir/FSub) v4 (ir/XVar bv) (ir/XVar "vxy"))))))))))
 
   ;; Lower Freeverb (2 in -> 2 out) at sample rate `sr` (`44100` or `48000 Hz`).
   ;; All parameter-only calculations sit in `head` before any `SStore` so `opt_licm` hoists them out of frame loops.
