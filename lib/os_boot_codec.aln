@@ -826,8 +826,19 @@
                 (q (if (fx<= (fx+ 10 id-len) wlen) (fx+ 10 id-len) -1))
                 (id-s (if (and (fx>= q 0) (fx<= id-len 96)) (sub w 10 q) ""))
                 (p0 (if (and (fx>= q 0) (fx<= (fx+ q 64) wlen)) (fx+ q 64) -1))
-                (es (rd-counted rd-entry w p0 43))
-                (p1 (cdr es))
+                (n-ent (if (and (fx>= p0 0) (fx<= (fx+ p0 2) wlen)) (bytes-u16-at w p0) -1))
+                (e1-p (if (and (fx= n-ent 1) (fx<= (fx+ p0 45) wlen)) (fx+ p0 2) -1))
+                (e1-sz (if (fx>= e1-p 0) (bpk-rd-u64 w (fx+ e1-p 33)) -1))
+                (e1-sl (if (fx>= e1-sz 0) (bytes-u16-at w (fx+ e1-p 41)) -1))
+                (e1-end (if (and (fx>= e1-sl 0) (fx<= (fx+ (fx+ e1-p 43) e1-sl) wlen)) (fx+ (fx+ e1-p 43) e1-sl) -1))
+                (es (if (fx= n-ent 1) nil (rd-counted rd-entry w p0 43)))
+                (e-list (if (fx= n-ent 1)
+                            (if (fx>= e1-end 0)
+                                (list (make-appentry (byte w e1-p) (sub w (fx+ e1-p 1) (fx+ e1-p 33)) e1-sz
+                                                     (if (fx= e1-sl 0) "" (sub w (fx+ e1-p 43) e1-end))))
+                              nil)
+                          (car es)))
+                (p1 (if (fx= n-ent 1) e1-end (cdr es)))
                 (z-tail (and (fx>= p1 0) (fx<= (fx+ p1 11) wlen)
                              (fx= (fxor (bytes-u32-at w p1) (bytes-u32-at w (fx+ p1 4))) 0)
                              (fx= (bytes-u16-at w (fx+ p1 8)) 0) (fx= (byte w (fx+ p1 10)) 0)))
@@ -856,20 +867,18 @@
                                                  (byte w (fx+ q 24)) (byte w (fx+ q 25)) (sub w (fx+ q 26) (fx+ q 58))
                                                  (byte w (fx+ q 58)) (byte w (fx+ q 59)) (byte w (fx+ q 60))
                                                  (byte w (fx+ q 61)) (bytes-u16-at w (fx+ q 62))
-                                                 (car es) (if z-tail nil (car rs-p)) (if z-tail nil (car fs-p))
+                                                 e-list (if z-tail nil (car rs-p)) (if z-tail nil (car fs-p))
                                                  (if z-tail nil (car ns-p)) (if z-tail nil (car is-p))
                                                  (if z-tail nil (car ks-p)) (if z-tail nil (car us-p)) dn-s))))))))))
 
-  ;; The rules of AOSA1 after decoding: names first (ERR_ARG, Section 5.2), then ranges and canonical order
-  ;; (ERR_CORRUPT, Appendix B.4). Short-circuits empty sections without extra calls.
+  ;; The rules of AOSA1 after decoding: names first (ERR_ARG), then ranges and canonical order (ERR_CORRUPT).
   (def- aosa1-check ((m AppManifest)) -> (res/Result AppManifest str)
     (let ((fs (appmanifest-fs m)) (rs (appmanifest-resources m)) (ns (appmanifest-net m))
           (is (appmanifest-ipc m)) (ks (appmanifest-ks m)) (us (appmanifest-ui m))
           (dn (appmanifest-display-name m)))
       (cond
         ((not (bpk-app-id-p (appmanifest-app-id m))) (bpk-arg "AOSA1 app_id"))
-        ((not (and (fx>= (len dn) 1) (fx<= (len dn) 64) (bpk-printable-p dn)))
-         (bpk-arg "AOSA1 display_name"))
+        ((not (and (fx>= (len dn) 1) (fx<= (len dn) 64) (bpk-printable-p dn))) (bpk-arg "AOSA1 display_name"))
         ((and (not (null fs)) (not (fs-names-ok-p fs))) (bpk-arg "AOSA1 space_name"))
         ((not (chunk-size-p (appmanifest-chunk-size m))) (bpk-corrupt "AOSA1 chunk_size"))
         ((or (fx> (appmanifest-tier-mask m) 127) (fx> (appmanifest-sig-policy m) 7) (fx> (appmanifest-isolation m) 2)
@@ -980,24 +989,21 @@
   ;; every resource public (conf_cls 0) and at most 1 MiB, a non-empty tier_mask of one chunk class and the
   ;; chunk_size pinned for that class (4,096 B for T0..T1-TLS, 65,536 B for T2..T3-HW).
   (def bpk-aosa1-v1-check ((m AppManifest)) -> (res/Result AppManifest str)
-    (let ((tm (appmanifest-tier-mask m)))
+    (let ((tm (appmanifest-tier-mask m)) (fs (appmanifest-fs m)) (ns (appmanifest-net m)) (rs (appmanifest-resources m)))
       (cond
         ((not (fx= (appmanifest-sig-policy m) 0)) (bpk-arg "v1 system bundle needs sig_policy 0"))
         ((not (bpk-zero32-p (appmanifest-publisher-key-id m))) (bpk-arg "v1 system bundle needs no publisher key"))
         ((not (fx= (appmanifest-trust-class m) 1)) (bpk-arg "v1 system bundle needs TC-SYSTEM"))
         ((not (fx= (appmanifest-session-scope m) 0)) (bpk-arg "v1 needs SCOPE-DEVICE"))
         ((not (null (appmanifest-ks m))) (bpk-arg "v1 refuses keystore requests"))
-        ((not (requests-mandatory-p m)) (bpk-arg "v1 needs optional 0 on every request"))
-        ((not (resources-v1-p (appmanifest-resources m))) (bpk-arg "v1 resources must be public and at most 1 MiB"))
+        ((or (and (not (null fs)) (not (fs-mandatory-p fs))) (and (not (null ns)) (not (net-mandatory-p ns))))
+         (bpk-arg "v1 needs optional 0 on every request"))
+        ((and (not (null rs)) (not (resources-v1-p rs))) (bpk-arg "v1 resources must be public and at most 1 MiB"))
         ((or (fx= tm 0) (and (not (fx= (fxand tm 15) 0)) (not (fx= (fxand tm 112) 0))))
          (bpk-arg "tier_mask must name tiers of one chunk class"))
         ((not (fx= (appmanifest-chunk-size m) (if (fx= (fxand tm 112) 0) 4096 65536)))
          (bpk-arg "chunk_size differs from the tier's pinned chunk size"))
         (t (res/Ok m)))))
-
-  ;; No AlienFS or AlienNet request is optional.
-  (def- requests-mandatory-p ((m AppManifest)) -> bool
-    (and (fs-mandatory-p (appmanifest-fs m)) (net-mandatory-p (appmanifest-net m))))
 
   ;; Every AlienFS request has optional 0.
   (def- fs-mandatory-p ((fs (list FsRequest))) -> bool
