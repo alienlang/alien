@@ -1,0 +1,786 @@
+;;; xa_lean_alien_s_emit_b.aln -- Pure Typed Alien-S statement, loop, and module Lean 4 emitter
+;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
+
+;; Removes binding names declared by `let`/`let*`/`let-mv` from `scope` when scanning shadowed inner bodies.
+(def- xal-as-drop-bind-names ((bs (list any)) (scope (map str i64))) -> (map str i64)
+  (if (null bs)
+    scope
+    (let ((b (car bs)))
+      (xal-as-drop-bind-names (cdr bs)
+        (if (and (pairp b) (symbolp (car b)))
+          (let ((nm (symbol-to-string (car b))))
+            (if (has scope nm) (del scope nm) scope))
+          scope)))))
+
+;; Collects ordered distinct outer lexical `lid`s assigned by `set!` in a statement list, respecting shadowing.
+(def- xal-as-assigned-lids-loop ((stmts (list any)) (scope (map str i64))
+                                 (seen (map i64 bool)) (acc (list i64))) -> (pair (list i64) (map i64 bool))
+  (if (null stmts)
+    (cons acc seen)
+    (let ((s (car stmts))
+          (rest (cdr stmts)))
+      (if (not (and (pairp s) (symbolp (car s))))
+        (xal-as-assigned-lids-loop rest scope seen acc)
+        (let ((op (car s)))
+          (cond
+            ((eq op 'set!)
+             (let* ((nm (symbol-to-string (nth 1 s)))
+                    (lid (get-or scope nm -1)))
+               (if (and (fx>= lid 0) (not (has seen lid)))
+                 (xal-as-assigned-lids-loop rest scope (put seen lid t) (cons lid acc))
+                 (xal-as-assigned-lids-loop rest scope seen acc))))
+            ((or (eq op 'let) (eq op 'let*))
+             (let* ((sc1 (xal-as-drop-bind-names (nth 1 s) scope))
+                    (r1 (xal-as-assigned-lids-loop (cdr (cdr s)) sc1 seen acc)))
+               (xal-as-assigned-lids-loop rest scope (cdr r1) (car r1))))
+            ((eq op 'let-mv)
+             (let* ((sc1 (xal-as-drop-bind-names (nth 1 s) scope))
+                    (r1 (xal-as-assigned-lids-loop (cdr (cdr (cdr s))) sc1 seen acc)))
+               (xal-as-assigned-lids-loop rest scope (cdr r1) (car r1))))
+            ((eq op 'if)
+             (let* ((r1 (xal-as-assigned-lids-loop (list (nth 2 s)) scope seen acc))
+                    (r2 (if (fx= (xal-proper-list-len s) 4)
+                          (xal-as-assigned-lids-loop (list (nth 3 s)) scope (cdr r1) (car r1))
+                          r1)))
+               (xal-as-assigned-lids-loop rest scope (cdr r2) (car r2))))
+            ((eq op 'while)
+             (let ((r1 (xal-as-assigned-lids-loop (cdr (cdr s)) scope seen acc)))
+               (xal-as-assigned-lids-loop rest scope (cdr r1) (car r1))))
+            ((eq op 'progn)
+             (let ((r1 (xal-as-assigned-lids-loop (cdr s) scope seen acc)))
+               (xal-as-assigned-lids-loop rest scope (cdr r1) (car r1))))
+            (t (xal-as-assigned-lids-loop rest scope seen acc))))))))
+
+;; Returns ordered list of outer lexical `lid`s assigned by `set!` in `stmts`.
+(def- xal-as-assigned-lids ((stmts (list any)) (scope (map str i64))) -> (list i64)
+  (reverse (car (xal-as-assigned-lids-loop stmts scope (map) nil))))
+
+;; Returns true if `stmts` contains a `(break)` outside any nested `(while ...)`.
+(def- xal-as-has-break-p ((stmts (list any))) -> bool
+  (if (null stmts)
+    nil
+    (let ((s (car stmts)))
+      (if (not (and (pairp s) (symbolp (car s))))
+        (xal-as-has-break-p (cdr stmts))
+        (let ((op (car s)))
+          (cond
+            ((eq op 'break) t)
+            ((eq op 'while) (xal-as-has-break-p (cdr stmts)))
+            ((or (eq op 'let) (eq op 'let*))
+             (or (xal-as-has-break-p (cdr (cdr s))) (xal-as-has-break-p (cdr stmts))))
+            ((eq op 'let-mv)
+             (or (xal-as-has-break-p (cdr (cdr (cdr s)))) (xal-as-has-break-p (cdr stmts))))
+            ((eq op 'if)
+             (or (xal-as-has-break-p (list (nth 2 s)))
+                 (and (fx= (xal-proper-list-len s) 4) (xal-as-has-break-p (list (nth 3 s))))
+                 (xal-as-has-break-p (cdr stmts))))
+            ((eq op 'progn)
+             (or (xal-as-has-break-p (cdr s)) (xal-as-has-break-p (cdr stmts))))
+            (t (xal-as-has-break-p (cdr stmts)))))))))
+
+;; Returns true if `stmt` definitely exits via `return` or `break` on all control-flow paths.
+(def- xal-as-stmt-exits-p ((s any)) -> bool
+  (if (not (and (pairp s) (symbolp (car s))))
+    nil
+    (let ((op (car s)))
+      (cond
+        ((or (eq op 'return) (eq op 'break)) t)
+        ((and (eq op 'if) (fx= (xal-proper-list-len s) 4))
+         (and (xal-as-stmt-exits-p (nth 2 s)) (xal-as-stmt-exits-p (nth 3 s))))
+        ((or (eq op 'let) (eq op 'let*)) (xal-as-stmts-exit-p (cdr (cdr s))))
+        ((eq op 'let-mv) (xal-as-stmts-exit-p (cdr (cdr (cdr s)))))
+        ((eq op 'progn) (xal-as-stmts-exit-p (cdr s)))
+        (t nil)))))
+
+;; Returns true if any statement in `stmts` definitely exits before falling through.
+(def- xal-as-stmts-exit-p ((stmts (list any))) -> bool
+  (if (null stmts)
+    nil
+    (or (xal-as-stmt-exits-p (car stmts)) (xal-as-stmts-exit-p (cdr stmts)))))
+
+;; Returns true if any expression or statement in worklist `wl` invokes an `io-active-p` op or `uses-io` callee.
+(def- xal-as-uses-oracle-p ((wl (list any)) (ectx vec)) -> bool
+  (if (null wl)
+    nil
+    (let ((x (car wl))
+          (rest (cdr wl)))
+      (if (not (and (pairp x) (xal-proper-list-p x) (symbolp (car x))))
+        (xal-as-uses-oracle-p rest ectx)
+        (let ((op (car x)))
+          (cond
+            ((xal-as-io-active-p op (at ectx 3) (at ectx 4)) t)
+            ((eq op 'call-leaf)
+             (let ((cal (get (at ectx 2) (symbol-to-string (nth 1 x)))))
+               (if (at cal 4) t (xal-as-uses-oracle-p (xal-append-fast (cdr (cdr x)) rest) ectx))))
+            ((or (eq op 'let) (eq op 'let*))
+             (xal-as-uses-oracle-p (xal-as-push-let-inits (nth 1 x) (xal-append-fast (cdr (cdr x)) rest)) ectx))
+            ((eq op 'let-mv) t)
+            (t (xal-as-uses-oracle-p (xal-append-fast (cdr x) rest) ectx))))))))
+
+;; Builds a membership map `lid -> t` for a list of `lid`s.
+(def- xal-as-lid-set ((lids (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null lids) acc (xal-as-lid-set (cdr lids) (put acc (car lids) t))))
+
+;; Collects all symbol names occurring anywhere inside forms `wl` into a set for conservative outer-ref filtering.
+(def- xal-as-collect-syms ((wl (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null wl)
+    acc
+    (let ((x (car wl))
+          (rest (cdr wl)))
+      (cond
+        ((symbolp x) (xal-as-collect-syms rest (put acc (symbol-to-string x) t)))
+        ((pairp x) (xal-as-collect-syms (cons (car x) (cons (cdr x) rest)) acc))
+        (t (xal-as-collect-syms rest acc))))))
+
+;; Collects outer read-only scalar `(cons 'scalar lid)` and slice `(cons 'slice snm)` bindings referenced by a loop.
+(def- xal-as-loop-outer-refs ((scope (map str i64)) (ro-slices (map str str)) (mut-set (map i64 bool))
+                              (syms (map str bool))) -> (list (pair sym any))
+  (let* ((sks (map-keys scope))
+         (sc-refs (xal-as-filter-sc-refs sks scope mut-set syms (map) nil))
+         (sl-refs (xal-as-filter-sl-refs (map-keys ro-slices) syms nil)))
+    (xal-append-fast sc-refs sl-refs)))
+
+;; Filters outer read-only scalar `lid`s referenced in `syms`.
+(def- xal-as-filter-sc-refs ((ks (list str)) (scope (map str i64)) (mut-set (map i64 bool))
+                             (syms (map str bool)) (seen (map i64 bool))
+                             (acc (list (pair sym any)))) -> (list (pair sym any))
+  (if (null ks)
+    (reverse acc)
+    (let* ((nm (car ks))
+           (lid (get scope nm)))
+      (if (and (has syms nm) (not (has mut-set lid)) (not (has seen lid)))
+        (xal-as-filter-sc-refs (cdr ks) scope mut-set syms (put seen lid t) (cons (cons 'scalar lid) acc))
+        (xal-as-filter-sc-refs (cdr ks) scope mut-set syms seen acc)))))
+
+;; Filters outer read-only slice names referenced in `syms`.
+(def- xal-as-filter-sl-refs ((ks (list str)) (syms (map str bool)) (acc (list (pair sym any)))) -> (list (pair sym any))
+  (if (null ks)
+    (reverse acc)
+    (let ((nm (car ks)))
+      (xal-as-filter-sl-refs (cdr ks) syms (if (has syms nm) (cons (cons 'slice nm) acc) acc)))))
+
+;; Collects current Lean variable strings for a list of `lid`s from `est.vals`.
+(def- xal-as-lid-vars ((lids (list i64)) (vals (map i64 str)) (acc (list str))) -> (list str)
+  (if (null lids) (reverse acc) (xal-as-lid-vars (cdr lids) vals (cons (get vals (car lids)) acc))))
+
+;; Builds a list of `"Word"` type strings matching the length of `lids`.
+(def- xal-as-word-types ((lids (list i64)) (acc (list str))) -> (list str)
+  (if (null lids) acc (xal-as-word-types (cdr lids) (cons "Word" acc))))
+
+;; Allocates fresh Lean variable names for every `lid` in `lids`, returning `(vec vars-list new-vals est')`.
+(def- xal-as-fresh-lids ((lids (list i64)) (vals (map i64 str)) (est vec) (acc (list str))) -> vec
+  (if (null lids)
+    (vec (reverse acc) vals est)
+    (let ((fv (xal-as-fresh-var "lv" est)))
+      (xal-as-fresh-lids (cdr lids) (put vals (car lids) (car fv)) (cdr fv) (cons (car fv) acc)))))
+
+;; Emits a return expression `v` with MutState `ms` in the active control-flow `mode`.
+(def- xal-as-emit-ret-val ((v str) (ms str) (mode vec)) -> str
+  (let ((k (at mode 0)))
+    (cond
+      ((eq k 'fn) (cat "SRes.ok " v " " ms))
+      ((eq k 'loop) (cat "SRes.ok (Flow.ret " v ") " ms))
+      ((eq k 'join-brk) (cat "SRes.ok (Flow.ret (Flow.ret " v ")) " ms))
+      (t (cat "SRes.ok (Flow.ret " v ") " ms)))))
+
+;; Emits a break exit with loop state `ls` and MutState `ms` in the active control-flow `mode`.
+(def- xal-as-emit-break-val ((ls str) (ms str) (mode vec)) -> str
+  (if (eq (at mode 0) 'join-brk)
+    (cat "SRes.ok (Flow.ret (Flow.next " ls ")) " ms)
+    (cat "SRes.ok (Flow.next " ls ") " ms)))
+
+;; Emits the fallthrough exit at the end of a statement sequence for the active `mode`.
+(def- xal-as-emit-fallthrough ((ectx vec) (est vec) (mode vec)) -> (pair str vec)
+  (let ((k (at mode 0))
+        (ms (xal-as-pack-ms (at ectx 5) (at est 4))))
+    (cond
+      ((eq k 'loop)
+       (let* ((lfn (at mode 1))
+              (fvar (at mode 2))
+              (use-io (at mode 3))
+              (inv-args (at mode 4))
+              (mlids (at mode 5))
+              (mvars (xal-as-lid-vars mlids (at est 3) nil))
+              (msvars (xal-as-live-vars (at ectx 5) (at est 4) nil))
+              (a0 (if use-io (cons fvar (cons "oracle" inv-args)) (cons fvar inv-args)))
+              (all-args (xal-append-fast a0 (xal-append-fast mvars msvars))))
+         (cons (cat lfn " " (xal-join all-args " ")) est)))
+      ((or (eq k 'join) (eq k 'join-brk))
+       (let ((jv (xal-as-tuple-val (xal-as-lid-vars (at mode 1) (at est 3) nil))))
+         (cons (cat "SRes.ok (Flow.next " jv ") " ms) est)))
+      (t (cons (cat "SRes.trap " ms) est)))))
+
+;; Evaluates parallel `let` initializers in `outer-est`, then binds all fresh `lid`s simultaneously.
+(def- xal-as-emit-let-inits ((bs (list any)) (ectx vec) (outer-scope (map str i64)) (est vec)
+                             (steps (list vec)) (inits (list (pair str str)))) -> vec
+  (if (null bs)
+    (vec (reverse inits) est steps)
+    (let* ((b (car bs))
+           (nm (symbol-to-string (car b)))
+           (r (xal-as-emit-expr (nth 2 b) ectx (xal-as-replace-scope est outer-scope) steps))
+           (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+           (step (vec 'let-val (car fv) "Word" (at r 0))))
+      (xal-as-emit-let-inits (cdr bs) ectx outer-scope (cdr fv) (cons step (at r 2))
+        (cons (cons nm (car fv)) inits)))))
+
+;; Applies collected `(src-nm . lean-var)` pairs to `est` to create the body scope of parallel `let`.
+(def- xal-as-apply-let-binds ((inits (list (pair str str))) (est vec)) -> vec
+  (if (null inits)
+    est
+    (xal-as-apply-let-binds (cdr inits) (xal-as-bind-scalar est (car (car inits)) (cdr (car inits))))))
+
+;; Evaluates sequential `let*` bindings left-to-right, extending `est` after each binding.
+(def- xal-as-emit-letstar-binds ((bs (list any)) (ectx vec) (est vec) (steps (list vec))) -> (pair vec (list vec))
+  (if (null bs)
+    (cons est steps)
+    (let* ((b (car bs))
+           (nm (symbol-to-string (car b)))
+           (r (xal-as-emit-expr (nth 2 b) ectx est steps))
+           (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+           (e2 (xal-as-bind-scalar (cdr fv) nm (car fv)))
+           (step (vec 'let-val (car fv) "Word" (at r 0))))
+      (xal-as-emit-letstar-binds (cdr bs) ectx e2 (cons step (at r 2))))))
+
+;; Emits a `let-mv` multi-value ISA binding step (`x64-cpuid`, `x64-rdrand`, `x64-rdseed`, `a64-rndr`, `a64-rndrrs`).
+(def- xal-as-emit-let-mv ((bs (list any)) (mve (list any)) (ectx vec) (est vec) (steps (list vec))) -> (pair vec (list vec))
+  (let* ((op (car mve))
+         (ar (xal-as-emit-expr-list (cdr mve) ectx est steps nil))
+         (avals (at ar 0))
+         (e1 (at ar 1))
+         (st1 (at ar 2))
+         (io-cur (get (at e1 4) "io"))
+         (op-s (cond
+                 ((eq op 'x64-cpuid) (cat "(IoOp.x64Cpuid " (nth 0 avals) " " (nth 1 avals) ")"))
+                 ((eq op 'x64-rdrand) "IoOp.x64Rdrand")
+                 ((eq op 'x64-rdseed) "IoOp.x64Rdseed")
+                 ((eq op 'a64-rndr) "IoOp.a64Rndr")
+                 (t "IoOp.a64Rndrrs")))
+         (helper (if (eq op 'x64-cpuid) "sIsaQuad" "sIsaPair"))
+         (br (xal-as-alloc-mv-vars bs e1 nil))
+         (bvars (car br))
+         (e2 (cdr br))
+         (nio (xal-as-fresh-var "io" e2))
+         (e3 (xal-as-set-live (cdr nio) "io" (car nio)))
+         (rhs (cat helper " oracle " op-s " " io-cur))
+         (tup-var (xal-as-fresh-var "mv" e3))
+         (e4 (cdr tup-var))
+         (s-call (vec 'let-tuple (list (car tup-var) (car nio)) rhs))
+         (s-unp (vec 'let-tuple bvars (car tup-var))))
+    (cons e4 (cons s-unp (cons s-call st1)))))
+
+;; Allocates fresh Lean vars and binds `lid`s for `(let-mv ((nm i64) ...) ...)`.
+(def- xal-as-alloc-mv-vars ((bs (list any)) (est vec) (acc (list str))) -> (pair (list str) vec)
+  (if (null bs)
+    (cons (reverse acc) est)
+    (let* ((nm (symbol-to-string (car (car bs))))
+           (fv (xal-as-fresh-var (xal-as-var-base nm) est))
+           (e1 (xal-as-bind-scalar (cdr fv) nm (car fv))))
+      (xal-as-alloc-mv-vars (cdr bs) e1 (cons (car fv) acc)))))
+
+;; Emits a list of `i64` argument expressions left-to-right, returning `(vec vals-list est' steps')`.
+(def- xal-as-emit-expr-list ((xs (list any)) (ectx vec) (est vec) (steps (list vec)) (acc (list str))) -> vec
+  (if (null xs)
+    (vec (reverse acc) est steps)
+    (let ((r (xal-as-emit-expr (car xs) ectx est steps)))
+      (xal-as-emit-expr-list (cdr xs) ectx (at r 1) (at r 2) (cons (at r 0) acc)))))
+
+;; Emits a void ISA statement (`a64-msr!`, `x64-out*!`, `x64-wrmsr!`, cache maintenance, AArch64 barriers).
+(def- xal-as-emit-isa-stmt ((s (list any)) (op sym) (ectx vec) (est vec) (steps (list vec))) -> (pair vec (list vec))
+  (let* ((r (cond
+              ((eq op 'a64-msr!)
+               (let* ((si (xal-as-sysreg-info (symbol-to-string (nth 1 s))))
+                      (sr (if (null si) "" (car si)))
+                      (rv (xal-as-emit-expr (nth 2 s) ectx est steps)))
+                 (vec (cat "(IoOp.a64Msr \"" sr "\" " (at rv 0) ")") (at rv 1) (at rv 2))))
+              ((or (eq op 'x64-out8!) (eq op 'x64-out16!) (eq op 'x64-out32!) (eq op 'x64-wrmsr!))
+               (let* ((r1 (xal-as-emit-expr (nth 1 s) ectx est steps))
+                      (r2 (xal-as-emit-expr (nth 2 s) ectx (at r1 1) (at r1 2)))
+                      (ops (cond
+                             ((eq op 'x64-out8!) (cat "(IoOp.x64Out 1 " (at r1 0) " " (at r2 0) ")"))
+                             ((eq op 'x64-out16!) (cat "(IoOp.x64Out 2 " (at r1 0) " " (at r2 0) ")"))
+                             ((eq op 'x64-out32!) (cat "(IoOp.x64Out 4 " (at r1 0) " " (at r2 0) ")"))
+                             (t (cat "(IoOp.x64Wrmsr " (at r1 0) " " (at r2 0) ")")))))
+                 (vec ops (at r2 1) (at r2 2))))
+              ((or (eq op 'a64-dc-cvac) (eq op 'a64-dc-civac) (eq op 'a64-ic-ivau))
+               (let* ((r1 (xal-as-emit-expr (nth 1 s) ectx est steps))
+                      (ctor (cond ((eq op 'a64-dc-cvac) "IoOp.a64DcCvac")
+                                  ((eq op 'a64-dc-civac) "IoOp.a64DcCivac")
+                                  (t "IoOp.a64IcIvau"))))
+                 (vec (cat "(" ctor " " (at r1 0) ")") (at r1 1) (at r1 2))))
+              (t
+               (let ((ctor (cond ((eq op 'a64-dsb-sy) "IoOp.a64DsbSy")
+                                 ((eq op 'a64-dsb-ish) "IoOp.a64DsbIsh")
+                                 ((eq op 'a64-dsb-ishst) "IoOp.a64DsbIshst")
+                                 (t "IoOp.a64Isb"))))
+                 (vec ctor est steps)))))
+         (e1 (at r 1))
+         (st1 (at r 2))
+         (io-cur (get (at e1 4) "io"))
+         (nio (xal-as-fresh-var "io" e1))
+         (e2 (xal-as-set-live (cdr nio) "io" (car nio)))
+         (step (vec 'let-val (car nio) "IoEnv σ" (cat "sIsaVoid oracle " (at r 0) " " io-cur))))
+    (cons e2 (cons step st1))))
+
+;; Emits a memory-write, MMIO-write, atomic, or fence statement, returning `(cons est' steps')`.
+(def- xal-as-emit-mem-stmt ((s (list any)) (op sym) (ectx vec) (est vec) (steps (list vec))) -> (pair vec (list vec))
+  (cond
+    ((or (eq op 'put!) (eq op 'put-u16!) (eq op 'put-u32!) (eq op 'put-u64!))
+     (let* ((w (cond ((eq op 'put!) 1) ((eq op 'put-u16!) 2) ((eq op 'put-u32!) 4) (t 8)))
+            (snm (symbol-to-string (nth 1 s)))
+            (ri (xal-as-emit-expr (nth 2 s) ectx est steps))
+            (rv (xal-as-emit-expr (nth 3 s) ectx (at ri 1) (at ri 2)))
+            (e1 (at rv 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (ns (xal-as-fresh-var (xal-as-var-base snm) e1))
+            (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+            (step (vec 'opt-val (car ns) (cat "Slice.store " (str w) " " svar " " (at ri 0) " " (at rv 0)) ms)))
+       (cons e2 (cons step (at rv 2)))))
+    ((eq op 'field-put!)
+     (let* ((srec (get (at ectx 1) (symbol-to-string (nth 1 s))))
+            (frec (get (at srec 5) (symbol-to-string (nth 2 s))))
+            (snm (symbol-to-string (nth 3 s)))
+            (ri (xal-as-emit-expr (nth 4 s) ectx est steps))
+            (rv (xal-as-emit-expr (nth 5 s) ectx (at ri 1) (at ri 2)))
+            (e1 (at rv 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (ns (xal-as-fresh-var (xal-as-var-base snm) e1))
+            (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+            (expr (cat "Slice.fieldStore " (str (at frec 1)) " " (str (at frec 2)) " " svar " " (at ri 0) " " (at rv 0)))
+            (step (vec 'opt-val (car ns) expr ms)))
+       (cons e2 (cons step (at rv 2)))))
+    ((or (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!) (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!))
+     (let* ((w (cond ((eq op 'mmio-put-u8!) 1) ((eq op 'mmio-put-u16!) 2) ((eq op 'mmio-put-u32!) 4) (t 8)))
+            (snm (symbol-to-string (nth 1 s)))
+            (ri (xal-as-emit-expr (nth 2 s) ectx est steps))
+            (rv (xal-as-emit-expr (nth 3 s) ectx (at ri 1) (at ri 2)))
+            (e1 (at rv 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4))))
+       (if (equal (at ectx 3) "trace")
+         (let* ((io-cur (get (at e1 4) "io"))
+                (nio (xal-as-fresh-var "io" e1))
+                (e2 (xal-as-set-live (cdr nio) "io" (car nio)))
+                (expr (cat "Slice.mmioStore " (str w) " oracle " svar " " (at ri 0) " " (at rv 0) " " io-cur))
+                (step (vec 'opt-val (car nio) expr ms)))
+           (cons e2 (cons step (at rv 2))))
+         (let* ((ns (xal-as-fresh-var (xal-as-var-base snm) e1))
+                (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+                (expr (cat "Slice.mmioStoreRam " (str w) " " svar " " (at ri 0) " " (at rv 0)))
+                (step (vec 'opt-val (car ns) expr ms)))
+           (cons e2 (cons step (at rv 2)))))))
+    ((eq op 'atomic-store-rel-u64!)
+     (let* ((snm (symbol-to-string (nth 1 s)))
+            (ri (xal-as-emit-expr (nth 2 s) ectx est steps))
+            (rv (xal-as-emit-expr (nth 3 s) ectx (at ri 1) (at ri 2)))
+            (e1 (at rv 1))
+            (svar (xal-as-slice-cur-var snm ectx e1))
+            (ms (xal-as-pack-ms (at ectx 5) (at e1 4)))
+            (ns (xal-as-fresh-var (xal-as-var-base snm) e1))
+            (e2 (xal-as-set-live (cdr ns) snm (car ns)))
+            (step (vec 'opt-val (car ns) (cat "Slice.atomicStoreRel " svar " " (at ri 0) " " (at rv 0)) ms)))
+       (cons e2 (cons step (at rv 2)))))
+    ((or (eq op 'atomic-xadd-u64!) (eq op 'atomic-cas-u64!))
+     (let ((r (xal-as-emit-expr s ectx est steps)))
+       (cons (at r 1) (at r 2))))
+    ((or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq))
+     (if (xal-as-io-active-p op (at ectx 3) (at ectx 4))
+       (let* ((kind (cond ((eq op 'fence-acq) "FenceKind.acq")
+                          ((eq op 'fence-rel) "FenceKind.rel")
+                          (t "FenceKind.seq")))
+              (io-cur (get (at est 4) "io"))
+              (nio (xal-as-fresh-var "io" est))
+              (e2 (xal-as-set-live (cdr nio) "io" (car nio)))
+              (step (vec 'let-val (car nio) "IoEnv σ" (cat "sFence oracle " kind " " io-cur))))
+         (cons e2 (cons step steps)))
+       (cons est steps)))
+    (t (xal-as-emit-isa-stmt s op ectx est steps))))
+
+;; Formats a single Lean parameter binding `(nm : Ty)`, prefixing `_` when unused in `body`.
+(def- xal-as-fmt-param ((nm str) (ty str) (body str)) -> str
+  (let ((pnm (if (xal-as-ident-used-p nm body) nm (cat "_" nm))))
+    (cat "(" pnm " : " ty ")")))
+
+;; Builds the parameter declarations and caller argument list for a `while` loop helper.
+(def- xal-as-setup-loop-outer ((refs (list (pair sym any))) (ectx vec) (caller-est vec)
+                               (loop-vals (map i64 str)) (loop-ro (map str str)) (est vec)
+                               (p-decls (list (pair str str))) (c-args (list str))) -> vec
+  (if (null refs)
+    (vec (reverse p-decls) (reverse c-args) loop-vals loop-ro est)
+    (let* ((rf (car refs))
+           (k (car rf))
+           (id (cdr rf)))
+      (if (eq k 'scalar)
+        (let* ((fv (xal-as-fresh-var "lp" est))
+               (cval (get (at caller-est 3) id)))
+          (xal-as-setup-loop-outer (cdr refs) ectx caller-est (put loop-vals id (car fv)) loop-ro (cdr fv)
+            (cons (cons (car fv) "Word") p-decls) (cons cval c-args)))
+        (let* ((fv (xal-as-fresh-var (xal-as-var-base id) est))
+               (cval (get (at ectx 8) id)))
+          (xal-as-setup-loop-outer (cdr refs) ectx caller-est loop-vals (put loop-ro id (car fv)) (cdr fv)
+            (cons (cons (car fv) "Slice") p-decls) (cons cval c-args)))))))
+
+;; Builds mutable scalar parameter declarations for a `while` loop helper.
+(def- xal-as-setup-loop-mut ((mlids (list i64)) (caller-est vec) (loop-vals (map i64 str)) (est vec)
+                             (p-decls (list (pair str str))) (c-args (list str))) -> vec
+  (if (null mlids)
+    (vec (reverse p-decls) (reverse c-args) loop-vals est)
+    (let* ((lid (car mlids))
+           (fv (xal-as-fresh-var "lm" est))
+           (cval (get (at caller-est 3) lid)))
+      (xal-as-setup-loop-mut (cdr mlids) caller-est (put loop-vals lid (car fv)) (cdr fv)
+        (cons (cons (car fv) "Word") p-decls) (cons cval c-args)))))
+
+;; Builds MutState slot parameter declarations for a `while` loop helper.
+(def- xal-as-setup-loop-ms ((mslots (list (pair str sym))) (caller-est vec) (loop-live (map str str)) (est vec)
+                            (p-decls (list (pair str str))) (c-args (list str))) -> vec
+  (if (null mslots)
+    (vec (reverse p-decls) (reverse c-args) loop-live est)
+    (let* ((sl (car mslots))
+           (k (car sl))
+           (is-io (eq (cdr sl) 'io))
+           (fv (xal-as-fresh-var (if is-io "io" (xal-as-var-base k)) est))
+           (cval (get (at caller-est 4) k)))
+      (xal-as-setup-loop-ms (cdr mslots) caller-est (put loop-live k (car fv)) (cdr fv)
+        (cons (cons (car fv) (if is-io "IoEnv σ" "Slice")) p-decls) (cons cval c-args)))))
+
+;; Formats `(name . type)` parameter list into Lean signature arguments, blanking unused ones.
+(def- xal-as-fmt-param-list ((ps (list (pair str str))) (body str) (acc (list str))) -> (list str)
+  (if (null ps)
+    (reverse acc)
+    (xal-as-fmt-param-list (cdr ps) body
+      (cons (xal-as-fmt-param (car (car ps)) (cdr (car ps)) body) acc))))
+
+;; Extracts just the Lean parameter name strings from a `(name . type)` list.
+(def- xal-as-param-names ((ps (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null ps) (reverse acc) (xal-as-param-names (cdr ps) (cons (car (car ps)) acc))))
+
+;; Emits a `(while cond body...)` loop as an exported `<fn>_loop_<k> (fuel : Nat)` helper plus caller match.
+(def- xal-as-emit-while ((s (list any)) (rest (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+  (let* ((cond-e (nth 1 s))
+         (body (cdr (cdr s)))
+         (mlids (xal-as-assigned-lids body (at est 2)))
+         (syms (xal-as-collect-syms (cons cond-e body) (map)))
+         (orefs (xal-as-loop-outer-refs (at est 2) (at ectx 8) (xal-as-lid-set mlids (map)) syms))
+         (loop-io (and (at ectx 6) (xal-as-uses-oracle-p (cons cond-e body) ectx)))
+         (k (at est 6))
+         (lfn (cat (at ectx 0) "_loop_" (str k)))
+         (e0 (vec (at est 0) (at est 1) (at est 2) (at est 3) (at est 4) (at est 5) (fx+ k 1)))
+         (fvr (xal-as-fresh-var "f" e0))
+         (fvar (car fvr))
+         (outr (xal-as-setup-loop-outer orefs ectx est (map) (map) (cdr fvr) nil nil))
+         (mutr (xal-as-setup-loop-mut mlids est (at outr 2) (at outr 4) nil nil))
+         (msr (xal-as-setup-loop-ms (at ectx 5) est (map) (at mutr 3) nil nil))
+         (l-ectx (vec (at ectx 0) (at ectx 1) (at ectx 2) (at ectx 3) (at ectx 4)
+                      (at ectx 5) (at ectx 6) (at ectx 7) (at outr 3)))
+         (l-est0 (vec (at (at msr 3) 0) (at (at msr 3) 1) (at est 2) (at mutr 2) (at msr 2)
+                      (at (at msr 3) 5) (at (at msr 3) 6)))
+         (l-mode (vec 'loop lfn fvar loop-io (xal-as-param-names (at outr 0) nil) mlids))
+         (rc (xal-as-emit-expr cond-e l-ectx l-est0 nil))
+         (est-c (at rc 1))
+         (rb (xal-as-emit-stmts body l-ectx est-c l-mode))
+         (est-b (cdr rb))
+         (exit-ls (xal-as-tuple-val (xal-as-lid-vars mlids (at est-c 3) nil)))
+         (exit-ms (xal-as-pack-ms (at ectx 5) (at est-c 4)))
+         (step-body (xal-as-wrap-steps (at rc 2)
+                      (cat "if !(" (at rc 0) ") then\n"
+                           "  SRes.ok (Flow.next " exit-ls ") " exit-ms "\n"
+                           "else\n"
+                           (xal-as-indent (car rb) "  "))))
+         (f-pat (if (xal-as-ident-used-p fvar step-body) fvar "_"))
+         (zero-ms (xal-as-pack-ms (at ectx 5) (at l-est0 4)))
+         (l-body (cat "match fuel with\n"
+                      "| 0 => SRes.outOfFuel " zero-ms "\n"
+                      "| " f-pat " + 1 =>\n"
+                      (xal-as-indent step-body "  ")))
+         (all-pdecls (xal-append-fast (at outr 0) (xal-append-fast (at mutr 0) (at msr 0))))
+         (sig-parts (xal-append-fast
+                      (xal-append-fast
+                        (if (at ectx 6) (list "{σ : Type}") nil)
+                        (cons "(fuel : Nat)" (if loop-io (list "(oracle : σ → IoOp → IoReply × σ)") nil)))
+                      (xal-as-fmt-param-list all-pdecls l-body nil)))
+         (l-ty (xal-as-tuple-type (xal-as-word-types mlids nil)))
+         (ldef (cat "def " lfn " " (xal-join sig-parts " ")
+                    " : SRes (Flow Word (" l-ty ")) (" (at ectx 7) ") :=\n"
+                    (xal-as-indent l-body "  ")))
+         (est-after-def (vec (at est-b 0) (at est-b 1) (at est 2) (at est 3) (at est 4)
+                             (cons ldef (at est-b 5)) (at est-b 6)))
+         (call-args (xal-append-fast
+                      (cons "defaultFuel" (if loop-io (list "oracle") nil))
+                      (xal-append-fast (at outr 1) (xal-append-fast (at mutr 1) (at msr 1)))))
+         (call-s (cat lfn " " (xal-join call-args " ")))
+         (fl (xal-as-fresh-lids mlids (at est-after-def 3) est-after-def nil))
+         (fm (xal-as-fresh-slots (at ectx 5) (at (at fl 2) 4) (at fl 2) nil))
+         (e-next (vec (at (at fm 2) 0) (at (at fm 2) 1) (at est 2) (at fl 1) (at fm 1)
+                      (at (at fm 2) 5) (at (at fm 2) 6)))
+         (rr (xal-as-emit-stmts rest ectx e-next mode))
+         (ret-arm (xal-as-emit-ret-val "rv_w" "ms_w" mode))
+         (match-s (cat "match " call-s " with\n"
+                       "| SRes.trap ms_t => SRes.trap ms_t\n"
+                       "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n"
+                       "| SRes.ok (Flow.ret rv_w) ms_w => " ret-arm "\n"
+                       "| SRes.ok (Flow.next " (xal-as-tuple-pat (at fl 0) (car rr)) ") "
+                                             (xal-as-tuple-pat (at fm 0) (car rr)) " =>\n"
+                       (xal-as-indent (car rr) "  "))))
+    (cons match-s (cdr rr))))
+
+;; Emits an `(if cond then [else])` statement followed by `rest`, avoiding Flow joins on single-fallthrough guards.
+(def- xal-as-emit-if-stmt ((s (list any)) (rest (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+  (let* ((has-else (fx= (xal-proper-list-len s) 4))
+         (rc (xal-as-emit-expr (nth 1 s) ectx est nil))
+         (cv (at rc 0))
+         (e1 (at rc 1))
+         (stc (at rc 2))
+         (t-arm (nth 2 s))
+         (e-arm (if has-else (nth 3 s) nil))
+         (t-exits (xal-as-stmt-exits-p t-arm))
+         (e-exits (and has-else (xal-as-stmt-exits-p e-arm))))
+    (cond
+      ((or (null rest) (and t-exits e-exits))
+       (let* ((rt (xal-as-emit-stmts (list t-arm) ectx e1 mode))
+              (et (cdr rt))
+              (e1b (vec (at et 0) (at et 1) (at e1 2) (at e1 3) (at e1 4) (at et 5) (at et 6)))
+              (re (xal-as-emit-stmts (if has-else (list e-arm) nil) ectx e1b mode)))
+         (cons (xal-as-wrap-steps stc
+                 (cat "if " cv " then\n" (xal-as-indent (car rt) "  ") "\nelse\n" (xal-as-indent (car re) "  ")))
+               (cdr re))))
+      (t-exits
+       (let* ((rt (xal-as-emit-stmts (list t-arm) ectx e1 mode))
+              (et (cdr rt))
+              (e1b (vec (at et 0) (at et 1) (at e1 2) (at e1 3) (at e1 4) (at et 5) (at et 6)))
+              (re (xal-as-emit-stmts (if has-else (cons e-arm rest) rest) ectx e1b mode)))
+         (cons (xal-as-wrap-steps stc
+                 (cat "if " cv " then\n" (xal-as-indent (car rt) "  ") "\nelse\n" (xal-as-indent (car re) "  ")))
+               (cdr re))))
+      (e-exits
+       (let* ((rt (xal-as-emit-stmts (cons t-arm rest) ectx e1 mode))
+              (et (cdr rt))
+              (e1b (vec (at et 0) (at et 1) (at e1 2) (at e1 3) (at e1 4) (at et 5) (at et 6)))
+              (re (xal-as-emit-stmts (list e-arm) ectx e1b mode)))
+         (cons (xal-as-wrap-steps stc
+                 (cat "if " cv " then\n" (xal-as-indent (car rt) "  ") "\nelse\n" (xal-as-indent (car re) "  ")))
+               (cdr re))))
+      (t
+       (xal-as-emit-if-join cv stc t-arm e-arm has-else rest ectx e1 mode)))))
+
+;; Emits a two-way falling-through `if` statement joined cleanly via `SRes (Flow ... JoinState) MutState`.
+(def- xal-as-emit-if-join ((cv str) (stc (list vec)) (t-arm any) (e-arm any) (has-else bool)
+                           (rest (list any)) (ectx vec) (e1 vec) (mode vec)) -> (pair str vec)
+  (let* ((both (if has-else (list t-arm e-arm) (list t-arm)))
+         (jlids (xal-as-assigned-lids both (at e1 2)))
+         (in-loop (or (eq (at mode 0) 'loop) (eq (at mode 0) 'join-brk)))
+         (has-brk (and in-loop (xal-as-has-break-p both)))
+         (loop-mlids (cond ((eq (at mode 0) 'loop) (at mode 5))
+                           ((eq (at mode 0) 'join-brk) (at mode 2))
+                           (t nil)))
+         (jmode (if has-brk (vec 'join-brk jlids loop-mlids) (vec 'join jlids)))
+         (rt (xal-as-emit-stmts (list t-arm) ectx e1 jmode))
+         (et (cdr rt))
+         (e1b (vec (at et 0) (at et 1) (at e1 2) (at e1 3) (at e1 4) (at et 5) (at et 6)))
+         (re (xal-as-emit-stmts (if has-else (list e-arm) nil) ectx e1b jmode))
+         (ee (cdr re))
+         (e-join (vec (at ee 0) (at ee 1) (at e1 2) (at e1 3) (at e1 4) (at ee 5) (at ee 6)))
+         (fl (xal-as-fresh-lids jlids (at e-join 3) e-join nil))
+         (fm (xal-as-fresh-slots (at ectx 5) (at (at fl 2) 4) (at fl 2) nil))
+         (e-next (vec (at (at fm 2) 0) (at (at fm 2) 1) (at e1 2) (at fl 1) (at fm 1)
+                      (at (at fm 2) 5) (at (at fm 2) 6)))
+         (rr (xal-as-emit-stmts rest ectx e-next mode))
+         (if-expr (cat "(if " cv " then\n" (xal-as-indent (car rt) "  ") "\nelse\n" (xal-as-indent (car re) "  ") ")"))
+         (arms (if has-brk
+                 (cat "| SRes.ok (Flow.ret (Flow.ret rv_j)) ms_j => " (xal-as-emit-ret-val "rv_j" "ms_j" mode) "\n"
+                      "| SRes.ok (Flow.ret (Flow.next ls_j)) ms_j => " (xal-as-emit-break-val "ls_j" "ms_j" mode) "\n")
+                 (cat "| SRes.ok (Flow.ret rv_j) ms_j => " (xal-as-emit-ret-val "rv_j" "ms_j" mode) "\n")))
+         (match-s (cat "match " if-expr " with\n"
+                       "| SRes.trap ms_t => SRes.trap ms_t\n"
+                       "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n"
+                       arms
+                       "| SRes.ok (Flow.next " (xal-as-tuple-pat (at fl 0) (car rr)) ") "
+                                             (xal-as-tuple-pat (at fm 0) (car rr)) " =>\n"
+                       (xal-as-indent (car rr) "  "))))
+    (cons (xal-as-wrap-steps stc match-s) (cdr rr))))
+
+;; Emits a Typed Alien-S statement sequence in `mode`, returning `(cons lean-expr-str est')`.
+(def xal-as-emit-stmts ((stmts (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+  (if (null stmts)
+    (xal-as-emit-fallthrough ectx est mode)
+    (let* ((s (car stmts))
+           (rest (cdr stmts))
+           (op (car s)))
+      (cond
+        ((eq op 'xa-as-restore-scope)
+         (xal-as-emit-stmts rest ectx (xal-as-replace-scope est (nth 1 s)) mode))
+        ((eq op 'return)
+         (let* ((r (xal-as-emit-expr (nth 1 s) ectx est nil))
+                (e1 (at r 1))
+                (ms (xal-as-pack-ms (at ectx 5) (at e1 4))))
+           (cons (xal-as-wrap-steps (at r 2) (xal-as-emit-ret-val (at r 0) ms mode)) e1)))
+        ((eq op 'break)
+         (let* ((mlids (if (eq (at mode 0) 'loop) (at mode 5) (at mode 2)))
+                (ls (xal-as-tuple-val (xal-as-lid-vars mlids (at est 3) nil)))
+                (ms (xal-as-pack-ms (at ectx 5) (at est 4))))
+           (cons (xal-as-emit-break-val ls ms mode) est)))
+        ((eq op 'set!)
+         (let* ((nm (symbol-to-string (nth 1 s)))
+                (lid (get (at est 2) nm))
+                (r (xal-as-emit-expr (nth 2 s) ectx est nil))
+                (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+                (e2 (xal-as-set-val (cdr fv) lid (car fv)))
+                (rr (xal-as-emit-stmts rest ectx e2 mode))
+                (step (vec 'let-val (car fv) "Word" (at r 0))))
+           (cons (xal-as-wrap-steps (cons step (at r 2)) (car rr)) (cdr rr))))
+        ((eq op 'progn)
+         (xal-as-emit-stmts (xal-append-fast (cdr s) rest) ectx est mode))
+        ((eq op 'let)
+         (let* ((saved (at est 2))
+                (ir (xal-as-emit-let-inits (nth 1 s) ectx saved est nil nil))
+                (e1 (xal-as-apply-let-binds (at ir 0) (at ir 1)))
+                (rr (xal-as-emit-stmts
+                      (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
+                      ectx e1 mode)))
+           (cons (xal-as-wrap-steps (at ir 2) (car rr)) (cdr rr))))
+        ((eq op 'let*)
+         (let* ((saved (at est 2))
+                (br (xal-as-emit-letstar-binds (nth 1 s) ectx est nil))
+                (rr (xal-as-emit-stmts
+                      (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
+                      ectx (car br) mode)))
+           (cons (xal-as-wrap-steps (cdr br) (car rr)) (cdr rr))))
+        ((eq op 'let-mv)
+         (let* ((saved (at est 2))
+                (br (xal-as-emit-let-mv (nth 1 s) (nth 2 s) ectx est nil))
+                (rr (xal-as-emit-stmts
+                      (xal-append-fast (cdr (cdr (cdr s))) (cons (list 'xa-as-restore-scope saved) rest))
+                      ectx (car br) mode)))
+           (cons (xal-as-wrap-steps (cdr br) (car rr)) (cdr rr))))
+        ((eq op 'if) (xal-as-emit-if-stmt s rest ectx est mode))
+        ((eq op 'while) (xal-as-emit-while s rest ectx est mode))
+        (t
+         (let* ((mr (xal-as-emit-mem-stmt s op ectx est nil))
+                (rr (xal-as-emit-stmts rest ectx (car mr) mode)))
+           (cons (xal-as-wrap-steps (cdr mr) (car rr)) (cdr rr))))))))
+
+;; Seeds initial emitter state `(scope vals live ro-slices param-decls)` from a leaf's parameter list.
+(def- xal-as-seed-leaf-params ((params (list vec)) (ms-set (map str bool)) (est vec) (ro (map str str))
+                               (pdecls (list (pair str str)))) -> vec
+  (if (null params)
+    (vec est ro (reverse pdecls))
+    (let* ((p (car params))
+           (nm (at p 0))
+           (k (at p 1))
+           (lnm (xal-as-var-base nm)))
+      (cond
+        ((eq k 'i64)
+         (xal-as-seed-leaf-params (cdr params) ms-set (xal-as-bind-scalar est nm lnm) ro
+           (cons (cons lnm "Word") pdecls)))
+        ((has ms-set nm)
+         (xal-as-seed-leaf-params (cdr params) ms-set (xal-as-set-live est nm lnm) ro
+           (cons (cons lnm "Slice") pdecls)))
+        (t
+         (xal-as-seed-leaf-params (cdr params) ms-set est (put ro nm lnm)
+           (cons (cons lnm "Slice") pdecls)))))))
+
+;; Builds a membership map `slot-key -> t` from `mslots`.
+(def- xal-as-mslot-set ((mslots (list (pair str sym))) (acc (map str bool))) -> (map str bool)
+  (if (null mslots) acc (xal-as-mslot-set (cdr mslots) (put acc (car (car mslots)) t))))
+
+;; Emits all `<fn>_loop_<k>` helpers and the top-level Lean `def` for one analyzed leaf record.
+(def- xal-as-emit-leaf ((lrec vec) (smap (map str vec)) (lmap (map str vec))
+                        (mmio-model str) (isa-oracle (? str))) -> str
+  (let* ((nm (at lrec 0))
+         (params (at lrec 1))
+         (isr-p (at lrec 2))
+         (body (at lrec 3))
+         (uses-io (at lrec 4))
+         (mslots (at lrec 6))
+         (fn-id (xal-as-fn-ident nm))
+         (ms-ty (xal-as-tuple-type (xal-as-mslots-types mslots nil)))
+         (est0 (vec 0 0 (map) (map) (if uses-io (put (map) "io" "io") (map)) nil 0))
+         (seed (xal-as-seed-leaf-params params (xal-as-mslot-set mslots (map)) est0 (map) nil))
+         (ectx (vec fn-id smap lmap mmio-model isa-oracle mslots uses-io ms-ty (at seed 1)))
+         (rr (xal-as-emit-stmts body ectx (at seed 0) (vec 'fn)))
+         (body-s (car rr))
+         (loops (reverse (at (cdr rr) 5)))
+         (p-base (xal-as-fmt-param-list (at seed 2) body-s nil))
+         (p-io (if uses-io
+                 (list (xal-as-fmt-param "oracle" "σ → IoOp → IoReply × σ" body-s)
+                       (xal-as-fmt-param "io" "IoEnv σ" body-s))
+                 nil))
+         (p-all (xal-append-fast (if uses-io (list "{σ : Type}") nil) (xal-append-fast p-base p-io)))
+         (sig-args (if (null p-all) "" (cat " " (xal-join p-all " "))))
+         (isr-hdr (if isr-p "-- (attrs isr)\n" ""))
+         (fdef (cat isr-hdr "def " fn-id sig-args " : SRes Word (" ms-ty ") :=\n"
+                    (xal-as-indent body-s "  ")))
+         (blocks (xal-append-fast loops (list fdef))))
+    (xal-join blocks "\n\n")))
+
+;; Emits `sizeof` and per-field `off_<field>` Lean `Word` constants for one `struct-layout`.
+(def- xal-as-emit-struct-consts ((srec vec)) -> str
+  (let* ((snm (xal-as-fn-ident (at srec 0)))
+         (sz (at srec 1))
+         (flist (at srec 4))
+         (hdr (cat "def " snm "_sizeof : Word := " (xal-as-emit-lit sz)))
+         (fdefs (xal-as-emit-field-consts snm flist nil)))
+    (xal-join (cons hdr fdefs) "\n")))
+
+;; Emits `def <Struct>_off_<field> : Word := ...` lines for all fields of a struct.
+(def- xal-as-emit-field-consts ((snm str) (flist (list vec)) (acc (list str))) -> (list str)
+  (if (null flist)
+    (reverse acc)
+    (let* ((f (car flist))
+           (fid (xal-lean-ident (at f 0))))
+      (xal-as-emit-field-consts snm (cdr flist)
+        (cons (cat "def " snm "_off_" fid " : Word := " (xal-as-emit-lit (at f 1))) acc)))))
+
+;; Emits Lean code for all structs in `slist`.
+(def- xal-as-emit-structs ((slist (list vec)) (acc (list str))) -> (list str)
+  (if (null slist) (reverse acc) (xal-as-emit-structs (cdr slist) (cons (xal-as-emit-struct-consts (car slist)) acc))))
+
+;; Emits Lean code for all leaves in topological order.
+(def- xal-as-emit-leaves ((leaves (list vec)) (smap (map str vec)) (lmap (map str vec))
+                          (mmio-model str) (isa-oracle (? str)) (acc (list str))) -> (list str)
+  (if (null leaves)
+    (reverse acc)
+    (xal-as-emit-leaves (cdr leaves) smap lmap mmio-model isa-oracle
+      (cons (xal-as-emit-leaf (car leaves) smap lmap mmio-model isa-oracle) acc))))
+
+;; Counts ISR and privileged leaves in an analyzed leaf list for `--stats`.
+(def- xal-as-count-leaf-flags ((leaves (list vec)) (isr i64) (priv i64)) -> (pair i64 i64)
+  (if (null leaves)
+    (cons isr priv)
+    (let ((l (car leaves)))
+      (xal-as-count-leaf-flags (cdr leaves)
+        (if (at l 2) (fx+ isr 1) isr)
+        (if (at l 7) (fx+ priv 1) priv)))))
+
+;; Translates an analyzed Typed Alien-S module into complete Lean 4 source and returns `(vec lean-str stats-vec)`.
+(def xal-as-emit-module ((amod vec) (cfg (map str any))) -> vec
+  (let* ((slist (at amod 0))
+         (smap (at amod 1))
+         (leaves (at amod 2))
+         (lmap (at amod 3))
+         (uses-unchk (at amod 4))
+         (mod-name (get-or cfg "module" "AlienSExtracted"))
+         (import-pre (get-or cfg "import-prelude" nil))
+         (pre-mod (get-or cfg "prelude-module" "AlienSModel"))
+         (mmio-model (get-or cfg "mmio-model" "trace"))
+         (isa-oracle (get-or cfg "isa-oracle" nil))
+         (hdr (cat "-- Generated by alien-lean --alien-s (AlienSModel v1, Init-only Lean 4.36.0)\n"
+                   "-- mmio_model=" mmio-model
+                   " isa_oracle=" (if (null isa-oracle) "none" isa-oracle) "\n"
+                   (if uses-unchk
+                     "-- PROVENANCE: --model-unchecked-as-checked enabled; at-unchecked modeled as checked Slice.load 1.\n"
+                     "")
+                   "\n"
+                   (if import-pre
+                     (cat "import " pre-mod "\n\nnamespace " mod-name "\n\nopen " pre-mod "\n\n")
+                     (cat "namespace " mod-name "\n\n" (xal-as-prelude-body) "\n"))))
+         (s-parts (xal-as-emit-structs slist nil))
+         (l-parts (xal-as-emit-leaves leaves smap lmap mmio-model isa-oracle nil))
+         (all-parts (xal-append-fast s-parts l-parts))
+         (body (xal-join all-parts "\n\n"))
+         (out (cat hdr body "\n\nend " mod-name "\n"))
+         (fcnt (xal-as-count-leaf-flags leaves 0 0))
+         (stats (vec (xal-proper-list-len slist) (xal-proper-list-len leaves)
+                     (car fcnt) (cdr fcnt) (xal-count-lines out))))
+    (vec out stats)))
