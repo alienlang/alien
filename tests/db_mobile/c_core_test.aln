@@ -87,7 +87,37 @@
       (progn (print (s/rstrip-nl (at rr 1))) 0)
       (progn (print-err (cat "[FAIL] " label ": " (cat (at rr 1) (at rr 2)))) 1))))
 
-;; Build and execute core, search, cross-profile rejection, and full native integration suites.
+;; Build and run full-engine R2 mmap + ADME v1 sealed crash-matrix inside posix_fault_test.c.
+(def- run-fault-crash-matrix ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (core-obj (sh/path-join wd "profile_core_native.o"))
+         (seal-obj (sh/path-join wd "profile_seal_native.o"))
+         (exe (sh/path-join wd "posix_fault_crash_matrix"))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                                 "--lib" "--lib-prefix" "adm_seal_" "--lib-dir" lib-dir
+                                 "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
+                                 "--out-obj" seal-obj) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] profile_seal_native.o compile: " (at rc1 2))) 1)
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                         (sh/path-join root "tests/db_mobile/posix_fault_test.c")
+                         core-obj seal-obj))
+             (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL"
+                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                          (append srcs (list "-pthread" "-lm" "-o" exe))))
+             (rc2 (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] posix_fault_crash_matrix link: " (at rc2 2))) 1)
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] posix_fault_test"))
+              (progn (print (cat "[PASS] posix_fault_crash_matrix: " (s/rstrip-nl (at rr 1)))) 0)
+              (progn (print-err (cat "[FAIL] posix_fault_crash_matrix run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
+;; Build and execute core, search, cross-profile rejection, full integration, and crash-matrix suites.
 (def- run-integration ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (not (equal arch "x86_64"))
@@ -105,8 +135,9 @@
                        (run-int-cmd (list core-exe "--expect-reject" keep-dir "search_e2e_db")
                                     "integration-core-rejects-search")
                        r2))
-                 (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3)))
-            r4))))))
+                 (r4 (if (fx= r3 0) (run-int-cmd (list full-exe) "integration-full") r3))
+                 (r5 (if (fx= r4 0) (run-fault-crash-matrix root wd cc) r4)))
+            r5))))))
 
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
