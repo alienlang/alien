@@ -956,3 +956,94 @@
       env
       (let ((nt (xa-gtrec-narrow-has (cdr hit) k (car dyn))))
         (if (null nt) env (xa-gtyp-env-put vnm nt env))))))
+
+;; Multi-param PTW helpers shared with `xa_comp_rec.aln`.
+(def xa-air-ptw-pick-params (params idx limit acc)
+  (if (or (null params) (fx<= limit 0))
+    (reverse acc)
+    (let ((p (car params)))
+      (if (equal (str (xa-air-v-param-type p)) "val")
+        (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) (fx- limit 1) (cons (cons idx (xa-air-v-param-name p)) acc))
+        (xa-air-ptw-pick-params (cdr params) (fx+ idx 1) limit acc)))))
+
+(def xa-air-ptw-seed-est (plist sk acc)
+  (if (null plist) acc (xa-air-ptw-seed-est (cdr plist) sk (put acc (cdr (car plist)) sk))))
+
+(def- xa-air-ptw-local-xfer (insts i n st)
+  (if (fx>= i n) st
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-pwf-op ins))
+           (args (xa-air-inst-args ins))
+           (dst (xa-air-pwf-dst ins)))
+      (cond
+        ((or (equal op "l.copy") (equal op "h.refine"))
+         (let* ((v (if (pairp args) (xa-air-pwf-var (car args)) nil))
+                (vk (if (null v) nil (get st v)))
+                (st1 (cond ((null dst) st) ((null vk) (xa-air-pwf-kill st dst)) (t (put st dst vk)))))
+           (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
+        ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
+         (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
+                (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
+                (st1 (if (and (not (null v)) (eq (get st v) fk) (not (null dst))) (put st dst fk)
+                       (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st))))
+           (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
+        (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
+
+(def- xa-air-ptw-local-pass (rpo blocks preds deadf exits entry-st strict-p)
+  (if (null rpo) exits
+    (let ((b (car rpo)))
+      (if (has deadf b)
+        (xa-air-ptw-local-pass (cdr rpo) blocks preds deadf exits entry-st strict-p)
+        (let* ((blk (vec-ref blocks b))
+               (es (get preds b))
+               (bps (xa-air-blk-params blk))
+               (st0 (cond
+                      ((and (fx= b 0) (null es)) entry-st)
+                      ((fx= b 0) (cdr (xa-air-ptw-join-edges es exits bps entry-st (map) nil strict-p deadf)))
+                      (t (let ((jr (xa-air-ptw-join-edges es exits bps (map) (map) t strict-p deadf)))
+                           (xa-air-ptw-merge-params (map-keys (cdr jr)) (cdr jr)
+                             (xa-air-ptw-kill-params bps (car jr)))))))
+               (insts (xa-air-blk-insts blk))
+               (st1 (xa-air-ptw-local-xfer insts 0 (xa-air-v-ninsts insts) st0)))
+          (xa-air-ptw-local-pass (cdr rpo) blocks preds deadf (put exits b st1) entry-st strict-p))))))
+
+(def- xa-air-ptw-local-fp (rpo blocks preds deadf est exits prev rounds)
+  (if (fx<= rounds 0) nil
+    (let ((nex (xa-air-ptw-local-pass rpo blocks preds deadf exits est (not (null prev)))))
+      (if (and (not (null prev)) (equal nex prev)) nex
+        (xa-air-ptw-local-fp rpo blocks preds deadf est nex nex (fx- rounds 1))))))
+
+(def xa-air-ptw-local-sites-ok-p (rpo blocks preds deadf sites plist sk)
+  (let* ((est (xa-air-ptw-seed-est plist sk (map)))
+         (ex (xa-air-ptw-local-fp rpo blocks preds deadf est (map) nil 8)))
+    (and (not (null ex)) (xa-air-ptw-sites-ok-p sites ex))))
+
+;; Emit chained `(tag==5, subtag==sub, rt_w1d_vec_writable)` guard blocks for each `(pidx . _)` in `plist`.
+(def xa-air-ptw-wrap-checks (plist k bid wvs sub fbref acc)
+  (if (null plist)
+    (reverse acc)
+    (let* ((vp (nth (car (car plist)) wvs))
+           (ks (if (fx= k 0) "" (cat "_" (str k))))
+           (nxt (if (null (cdr plist)) "ptw_go" (cat "ptw_tg_" (str (fx+ k 1)))))
+           (v-vb (cat "ptw_vb" ks)) (v-t (cat "ptw_t" ks)) (v-tc (cat "ptw_tc" ks))
+           (v-h (cat "ptw_h" ks)) (v-st (cat "ptw_st" ks)) (v-hc (cat "ptw_hc" ks))
+           (v-ob (cat "ptw_ob" ks)) (v-ow (cat "ptw_ow" ks)) (v-oc (cat "ptw_oc" ks))
+           (b-tg (xa-air-mk-blk bid (cat "ptw_tg" ks) nil
+                   (xa-air-list-to-vec (list
+                     (xa-air-mk-inst (list (list v-vb "i64")) "l.val.bits" (list vp) nil nil nil)
+                     (xa-air-mk-inst (list (list v-t "i64")) "l.and" (list (list 'var v-vb) (list 'imm-i 7)) nil nil nil)
+                     (xa-air-mk-inst (list (list v-tc "b1")) "l.eq" (list (list 'var v-t) (list 'imm-i 5)) nil nil nil)))
+                   (xa-air-mk-term "br" (list (list 'var v-tc) (list 'blk-ref (cat "ptw_hd" ks) nil) fbref) nil nil) nil))
+           (b-hd (xa-air-mk-blk (fx+ bid 1) (cat "ptw_hd" ks) nil
+                   (xa-air-list-to-vec (list
+                     (xa-air-mk-inst (list (list v-h "i64")) "l.load" (list (list 'imm-type "i64") vp (list 'imm-i -5)) nil nil nil)
+                     (xa-air-mk-inst (list (list v-st "i64")) "l.and" (list (list 'var v-h) (list 'imm-i 248)) nil nil nil)
+                     (xa-air-mk-inst (list (list v-hc "b1")) "l.eq" (list (list 'var v-st) (list 'imm-i sub)) nil nil nil)))
+                   (xa-air-mk-term "br" (list (list 'var v-hc) (list 'blk-ref (cat "ptw_ow" ks) nil) fbref) nil nil) nil))
+           (b-ow (xa-air-mk-blk (fx+ bid 2) (cat "ptw_ow" ks) nil
+                   (xa-air-list-to-vec (list
+                     (xa-air-mk-inst (list (list v-ob "i64")) "l.sub" (list (list 'var v-vb) (list 'imm-i 5)) nil nil nil)
+                     (xa-air-mk-inst (list (list v-ow "i64")) "call.rt" (list (list 'imm-sym "rt_w1d_vec_writable") (list 'var v-ob)) nil nil nil)
+                     (xa-air-mk-inst (list (list v-oc "b1")) "l.ne" (list (list 'var v-ow) (list 'imm-i 0)) nil nil nil)))
+                   (xa-air-mk-term "br" (list (list 'var v-oc) (list 'blk-ref nxt nil) fbref) nil nil) nil)))
+      (xa-air-ptw-wrap-checks (cdr plist) (fx+ k 1) (fx+ bid 3) wvs sub fbref (cons b-ow (cons b-hd (cons b-tg acc)))))))

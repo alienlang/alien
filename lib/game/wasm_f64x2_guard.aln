@@ -1,0 +1,34 @@
+;;; lib/game/wasm_f64x2_guard.aln -- Pure integer guard kernel for Wasm32 SIMD128 f64x2
+;;; early-exit 2D distance pre-loop wrap/tlim/bitmask/alignment/tail invariants (G-P19).
+;;;
+;;; Mechanically extracted to Lean 4 via `alien-lean` (bench/verify/game/GameExtracted.lean).
+;;; Pure (--caps none --strict-types), zero floats, zero I/O, zero lib/os_* imports.
+
+(module game.wasm_f64x2_guard
+  (export g19-u32-no-wrap? g19-tlim-safe? g19-bitmask-hit-offset
+          g19-lane-pair-in-bounds? g19-tail-at-most-one?)
+
+  ;; Pre-loop guard: 0 <= iv <= 2^31-16 and 0 <= end <= 2^31-16 guarantees tiv + 16 cannot wrap u32.
+  (def g19-u32-no-wrap? ((iv i64) (end-b i64)) -> i64
+    (if (and (fx>= iv 0) (fx<= iv 2147483632) (fx>= end-b 0) (fx<= end-b 2147483632)) 1 0))
+
+  ;; Hoisted tlim = end - 16 precondition: non-negative iv, iv + 16 <= end <= 2^31-16.
+  (def g19-tlim-safe? ((tiv i64) (end-b i64)) -> i64
+    (if (and (fx>= tiv 0) (fx<= (fx+ tiv 16) end-b) (fx<= end-b 2147483632)) 1 0))
+
+  ;; Exact hit byte offset from 2-bit i64x2.bitmask m in {1, 2, 3}: tiv if lane 0 hit, else tiv + 8.
+  (def g19-bitmask-hit-offset ((tiv i64) (m i64)) -> i64
+    (if (fx= (fxmod m 2) 1) tiv (fx+ tiv 8)))
+
+  ;; Aligned 2-wide lane pair bounds: 8-byte aligned tiv, end with tiv + 16 <= end <= vec-len * 8.
+  (def g19-lane-pair-in-bounds? ((tiv i64) (end-b i64) (vlen i64)) -> i64
+    (if (and (fx>= tiv 0) (fx= (fxmod tiv 8) 0) (fx= (fxmod end-b 8) 0)
+             (fx<= (fx+ tiv 16) end-b) (fx<= end-b (fx* vlen 8)))
+      1 0))
+
+  ;; Post-loop scalar tail invariant: when tiv <= end < tiv + 16 (both 8-byte aligned), at most 1 element remains.
+  (def g19-tail-at-most-one? ((tiv i64) (end-b i64)) -> i64
+    (if (and (fx>= tiv 0) (fx= (fxmod tiv 8) 0) (fx= (fxmod end-b 8) 0)
+             (fx<= tiv end-b) (fx< end-b (fx+ tiv 16)))
+      1 0))
+)
