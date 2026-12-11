@@ -11,8 +11,8 @@
 ;;;
 ;;; Usage:
 ;;;   emit_kernel.aln --list
-;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64|x64]
-;;;   emit_kernel.aln --kernel <k> --out <dir> [--target c11|wasm|a64|x64]
+;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64|x64|coff]
+;;;   emit_kernel.aln --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff]
 
 (import result :as res)
 (import sh :as sh)
@@ -250,6 +250,25 @@
         (print (cat "  manifest:    " (sh/path-join dir (cat stem ".x64.manifest.json"))))
         0))))
 
+;; Atomically emit an audited Win64 COFF x86-64 AVX2/FMA bundle into `out-dir`.
+(def- write-x64-coff-bundle ((out-dir str) (b man/X64Bundle)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((dir (strip-trailing-slashes out-dir))
+         (stem (man/xbundle-stem b))
+         (items (list (cons (cat stem ".x86_64.obj") (man/xbundle-elf b))
+                      (cons (cat stem ".h") (man/xbundle-header b))
+                      (cons (cat stem ".cert.lean") (man/xbundle-cert b))
+                      (cons (cat stem ".coff.manifest.json") (man/xbundle-manifest b))))
+         (rc (publish-staged dir items)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (print (cat "[OK] emitted " stem " (fused, x86_64-coff) into " out-dir))
+        (print (cat "  coff_x64:    " (sh/path-join dir (cat stem ".x86_64.obj")) " (sha256=" (man/xbundle-elf-sha b) ")"))
+        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/xbundle-header-sha b) ")"))
+        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/xbundle-cert-sha b) ")"))
+        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".coff.manifest.json"))))
+        0))))
+
 ;; Parse named flags (`--kernel`, `--target`, `--out` / `--out-dir`), rejecting unknown/duplicate/empty/dangling flags.
 (def- parse-named ((args (list str)) (kn str) (od str) (tg str)) -> (res/Result CliReq str)
   (if (null args)
@@ -286,7 +305,7 @@
     ((null args) (res/Err "missing arguments"))
     ((starts-with-p (car args) "-") (parse-named args "" "" ""))
     ((or (fx< (len args) 2) (fx> (len args) 3))
-     (res/Err "expected <kernel> <out-dir> [c11|wasm|a64|x64]"))
+     (res/Err "expected <kernel> <out-dir> [c11|wasm|a64|x64|coff]"))
     ((or (starts-with-p (nth 1 args) "-")
          (and (fx= (len args) 3) (starts-with-p (nth 2 args) "-")))
      (res/Err "cannot mix positional arguments with named flags"))
@@ -316,6 +335,13 @@
         (if (not (man/verify-x64-bundle b))
           (progn (print-err "emit_kernel: internal x64 bundle digest check failed") 1)
           (write-x64-bundle out-dir b)))))
+    ((equal tgt "coff")
+     (match (man/build-x64-coff-bundle prog model-text)
+       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+       ((res/Ok b)
+        (if (not (man/verify-x64-coff-bundle b))
+          (progn (print-err "emit_kernel: internal x64 COFF bundle digest check failed") 1)
+          (write-x64-coff-bundle out-dir b)))))
     (t
      (match (man/build-c11-bundle prog model-text)
        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
@@ -336,8 +362,9 @@
                   raw-kname))
          (root (find-root (sh/cwd))))
     (cond
-      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64")) (not (equal tgt "x64")))
-       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64, x64): " tgt)) 2))
+      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64"))
+            (not (equal tgt "x64")) (not (equal tgt "coff")))
+       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64, x64, coff): " tgt)) 2))
       ((null root)
        (progn (print-err "emit_kernel: run from inside the Alien checkout so AdspModel.lean.in can be read") 1))
       (t
@@ -371,6 +398,6 @@
         ((res/Err m)
          (progn
            (print-err (cat "emit_kernel: " m))
-           (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64|x64] | --kernel <k> --out <dir> [--target c11|wasm|a64|x64])")
+           (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64|x64|coff] | --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff])")
            2))
         ((res/Ok req) (emit-main req))))))
