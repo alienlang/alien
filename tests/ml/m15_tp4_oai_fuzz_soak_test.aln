@@ -1,0 +1,1231 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_tp4_oai_fuzz_soak_test.aln -- Adversarial fuzz, staggered-arrival soak & live multi-row
+;;; dec-DMA parity for the 4-GPU TP4 OpenAI server (ml.tp4_oai_server) and engines (ml.tp4_awq_engine).
+;;;
+;;; Verifies (CPU sections always run; the live section skips cleanly with exit 0 without 4 GPUs + checkpoint):
+;;;   1. Pure helpers: tp4-batch-dma-ar-add padding (pad iff cap >= 131072, np == max(n, 131072) <= cap, fail-closed
+;;;      n outside [1, cap]), tp4-batch-compile <= 4000-op batches and order-preserving multi-batch splits, and
+;;;      tp4-run-head-map! failing closed when no head bucket covers nl.
+;;;   2. 60+ adversarial OpenAI request cases plus seeded random field/byte-mutation fuzz over
+;;;      tp4-validate-comp-req / tp4-validate-chat-req (never throws; every accepted spec is in range), SSE / JSON
+;;;      framing fuzz (quotes, newlines, CR, control bytes, UTF-8 multibyte), and --pf-mode parsing.
+;;;   3. A deterministic 200+ step staggered-arrival soak per policy (aged-srpf, fcfs, rr) mixing short, medium and
+;;;      long prompts with shared prefixes, duplicate prompts and mid-prefill / mid-decode / waiting abort storms:
+;;;      exact KV block partition and 0 orphan rows every step, 0 leaks after every abort wave (abort-all fork) and
+;;;      at drain, exact prefill/decode/prompt token accounting, and bounded completion of every surviving request.
+;;;   4. Live 4xA100 70B AWQ non-identical multi-row pure-decode parity on the T = 20/24/28/32 SHM DMA buckets
+;;;      (distinct prompts, KV positions, block tables and row orders, then a post-pad all-row pass, vs single-request
+;;;      T = 1 references), plus the L3 rank-0 pipelined token-read drain regression and active_handles == 0.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_oai_server :as srv)
+
+;; Asserts ok is truthy or aborts with label.
+(def- check! ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "m15_tp4_oai_fuzz_soak_test FAILED: " lbl))))
+
+;; Asserts an xa-try result r is an error.
+(def- throws! ((lbl str) (r any)) -> bool
+  (check! (cat "expected error: " lbl) (not (eq (at r 0) 'ok))))
+
+;; Builds deterministic integer list [start .. start + n - 1].
+(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
+
+;; Next MINSTD (Park-Miller) state; products stay below 2^47 so fixnum arithmetic never overflows.
+(def- rng-next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Uniform-ish integer in [0, n) from rng state x.
+(def- rng-pick ((x i64) (n i64)) -> i64 (fxmod (fx/ x 7) (if (fx< n 1) 1 n)))
+
+;; Counts non-overlapping occurrences of needle in hay from byte offset i.
+(def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((k (string-find hay needle i)))
+    (if (fx< k 0) acc (count-sub hay needle (fx+ k (len needle)) (fx+ acc 1)))))
+
+;; Last space-separated token of s.
+(def- last-tok ((st str)) -> str
+  (let ((ws (s/split-ws st))) (if (null ws) "" (nth (fx- (length ws) 1) ws))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure helper units: DMA AR padding, EXT_MULTI batch splitting, fail-closed head map
+;; ---------------------------------------------------------------------------
+
+;; Returns rank r's ops (in emission order) of a single tp4-batch-dma-ar-add call with n and cap.
+(def- dma-ops ((n i64) (cap i64) (r i64)) -> (list str)
+  (reverse (nth r (tp4/tp4-batch-dma-ar-add (tp4/tp4-batch-empty) (list 11 12 13 14) n cap
+                                            (list 21 22 23 24) (list 31 32 33 34)))))
+
+;; Padded element count np emitted by tp4-batch-dma-ar-add for n and cap.
+(def- dma-np ((n i64) (cap i64)) -> i64
+  (let ((v (s/parse-int-strict (last-tok (nth 1 (dma-ops n cap 0)))))) (if (null v) -1 v)))
+
+;; Checks np == max(n, 131072) when cap >= 131072 (and np <= cap), else np == n, over n x cap sweeps.
+(def- dma-sweep! ((ns (list i64)) (caps (list i64))) -> bool
+  (if (null ns) t
+    (let ((n (car ns)))
+      (dma-sweep-caps! n caps)
+      (dma-sweep! (cdr ns) caps))))
+
+;; Inner cap loop of dma-sweep! (skips caps below n, which the engine never emits).
+(def- dma-sweep-caps! ((n i64) (caps (list i64))) -> bool
+  (if (null caps) t
+    (let ((cap (car caps)))
+      (if (fx>= cap n)
+        (let ((np (dma-np n cap)) (want (if (fx>= cap 131072) (if (fx> n 131072) n 131072) n)))
+          (check! (cat "dma np n=" (str n) " cap=" (str cap) " -> " (str np)) (and (fx= np want) (fx<= np cap))))
+        t)
+      (dma-sweep-caps! n (cdr caps)))))
+
+;; Engine-geometry property: every half width hb of every bucket <= tmax/2 pads in-bounds for d in (4096 8192).
+(def- dma-geometry! ((ds (list i64)) (tmaxs (list i64))) -> bool
+  (if (null ds) t
+    (progn
+      (dma-geom-tmax! (car ds) tmaxs)
+      (dma-geometry! (cdr ds) tmaxs))))
+
+;; Inner tmax loop of dma-geometry! over the mb=2 half widths hb (tb >= 12) of tp4-buckets plus decode buckets.
+(def- dma-geom-tmax! ((d i64) (tmaxs (list i64))) -> bool
+  (if (null tmaxs) t
+    (let* ((tmax (car tmaxs)) (mhalf (if (fx> (fx/ tmax 2) 64) (fx/ tmax 2) 64)) (cap (fx* mhalf d))
+           (bs (append (tp4/tp4-buckets tmax) (tp4/tp4-filter-le (list 12 16 20 24 28 32) tmax))))
+      (dma-geom-bs! d cap bs)
+      (dma-geom-tmax! d (cdr tmaxs)))))
+
+;; Checks each bucket's padded half slice stays within cap.
+(def- dma-geom-bs! ((d i64) (cap i64) (bs (list i64))) -> bool
+  (if (null bs) t
+    (progn
+      (if (fx>= (car bs) 12)
+        (let* ((n (fx* (fx/ (car bs) 2) d)) (np (dma-np n cap)))
+          (check! (cat "dma geometry d=" (str d) " tb=" (str (car bs))) (and (fx>= np n) (fx<= np cap))))
+        t)
+      (dma-geom-bs! d cap (cdr bs)))))
+
+;; Unit-tests tp4-batch-dma-ar-add padding boundaries, exact op text, and fail-closed slice bounds.
+(def- test-dma-ar-add () -> bool (!io !try)
+  (let ((ops0 (dma-ops 131071 131072 0)) (ops3 (dma-ops 131071 131072 3)))
+    (check! "dma rank0 op count == 2" (fx= (length ops0) 2))
+    (check! "dma rank0 EVENT_RECORD text" (equal (nth 0 ops0) "EVENT_RECORD 21 0"))
+    (check! "dma rank0 SHM_DMA_AR_ASYNC text" (equal (nth 1 ops0) "SHM_DMA_AR_ASYNC 0 11 11 sum 21 31 0 131072"))
+    (check! "dma rank3 SHM_DMA_AR_ASYNC text" (equal (nth 1 ops3) "SHM_DMA_AR_ASYNC 0 14 14 sum 24 34 0 131072")))
+  (check! "dma n=131072 cap=131072 -> 131072" (fx= (dma-np 131072 131072) 131072))
+  (check! "dma n=131071 cap=131072 pads -> 131072" (fx= (dma-np 131071 131072) 131072))
+  (check! "dma n=196608 cap=196608 -> 196608" (fx= (dma-np 196608 196608) 196608))
+  (check! "dma n=196608 cap=8388608 -> 196608" (fx= (dma-np 196608 8388608) 196608))
+  (check! "dma n=1 cap=262144 pads -> 131072" (fx= (dma-np 1 262144) 131072))
+  (check! "dma n=1000 cap=131071 no pad" (fx= (dma-np 1000 131071) 1000))
+  (check! "dma n=131071 cap=131071 no pad" (fx= (dma-np 131071 131071) 131071))
+  (check! "dma n=65536 cap=65536 no pad" (fx= (dma-np 65536 65536) 65536))
+  (check! "dma 70B T=20 hb=10 pads 81920 -> 131072" (fx= (dma-np 81920 8388608) 131072))
+  (check! "dma 235B T=48 hb=24 pads 98304 -> 131072" (fx= (dma-np 98304 4194304) 131072))
+  (throws! "dma n=0" (xa-try (lambda () (dma-np 0 131072))))
+  (throws! "dma n=-5" (xa-try (lambda () (dma-np -5 131072))))
+  (throws! "dma n=cap+1" (xa-try (lambda () (dma-np 131073 131072))))
+  (throws! "dma n=cap+1 small cap" (xa-try (lambda () (dma-np 1025 1024))))
+  (dma-sweep! (list 1 4096 65535 65536 81920 98304 131071 131072 131073 196608 262144)
+              (list 1024 65536 131071 131072 131073 196608 262144 524288 8388608))
+  (dma-geometry! (list 4096 8192) (list 16 32 64 128 256 512 1024 2048))
+  (print "  [PASS] tp4-batch-dma-ar-add padding, boundaries, geometry & fail-closed bounds")
+  t)
+
+;; Builds a 4-rank accumulator holding k ops "OP <r> <i>" per rank.
+(def- ops-acc ((i i64) (k i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx>= i k) acc
+    (ops-acc (fx+ i 1) k
+             (tp4/tp4-batch-add4 acc (list (cat "OP 0 " (str i)) (cat "OP 1 " (str i))
+                                           (cat "OP 2 " (str i)) (cat "OP 3 " (str i)))))))
+
+;; Splits one EXT_MULTI wire string back into its ops.
+(def- unbatch ((w str)) -> (list str)
+  (s/split-str w " ; "))
+
+;; Concatenates rank r's ops across all compiled batches, checking each batch's prefix and <= max-ops size.
+(def- flatten-rank ((bs (list (list str))) (r i64) (max-ops i64) (acc (list str))) -> (list str)
+  (if (null bs) acc
+    (let ((w (nth r (car bs))))
+      (check! "batch starts with EXT_MULTI" (s/starts-with w "EXT_MULTI "))
+      (check! "batch op count <= max-ops" (fx<= (fx+ 1 (count-sub w " ; " 0 0)) max-ops))
+      (flatten-rank (cdr bs) r max-ops (append acc (unbatch (sub w 10 (len w))))))))
+
+;; Checks tp4-batch-compile of k ops yields want batches whose ops reassemble the exact rank streams in order.
+(def- check-split! ((k i64) (max-ops i64) (want i64)) -> bool
+  (let* ((bs (tp4/tp4-batch-compile (ops-acc 0 k (tp4/tp4-batch-empty)) max-ops)))
+    (check! (cat "batch-compile k=" (str k) " -> " (str want) " batches") (fx= (length bs) want))
+    (check! (cat "batch-compile k=" (str k) " rank0 order") (equal (flatten-rank bs 0 max-ops nil) (op-list 0 0 k nil)))
+    (check! (cat "batch-compile k=" (str k) " rank3 order") (equal (flatten-rank bs 3 max-ops nil) (op-list 3 0 k nil)))
+    t))
+
+;; Expected "OP <r> <i>" list for i in [i, k).
+(def- op-list ((r i64) (i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx>= i k) (reverse acc) (op-list r (fx+ i 1) k (cons (cat "OP " (str r) " " (str i)) acc))))
+
+;; Unit-tests the <= 4000-op single-batch invariant and multi-batch split correctness.
+(def- test-batch-compile () -> bool (!io)
+  (check! "batch-compile k=0 -> nil" (null (tp4/tp4-batch-compile (tp4/tp4-batch-empty) 4000)))
+  (check-split! 1 4000 1)
+  (check-split! 3999 4000 1)
+  (check-split! 4000 4000 1)
+  (check-split! 4001 4000 2)
+  (check-split! 8000 4000 2)
+  (check-split! 8001 4000 3)
+  (check-split! 7 3 3)
+  (let ((bs (tp4/tp4-batch-compile (ops-acc 0 4001 (tp4/tp4-batch-empty)) 4000)))
+    (check! "4001 split: first batch holds exactly 4000 ops" (fx= (fx+ 1 (count-sub (nth 0 (nth 0 bs)) " ; " 0 0)) 4000))
+    (check! "4001 split: tail batch is the single 4001st op" (equal (nth 2 (nth 1 bs)) "EXT_MULTI OP 2 4000")))
+  (print "  [PASS] tp4-batch-compile <= 4000-op batches & order-preserving multi-batch splits")
+  t)
+
+;; Unit-tests tp4-run-head-map! fail-closed behavior (L2) and tp4-head-rr-list coverage.
+(def- test-head-map () -> bool (!io !net !try)
+  (let* ((rrs (tp4/tp4-head-rr-list 16)) (hm (map 1 nil 16 nil)))
+    (check! "head-rr-list 16 == (1 16)" (equal rrs (list 1 16)))
+    (check! "head-rr-list 64 == (1 16 32 64)" (equal (tp4/tp4-head-rr-list 64) (list 1 16 32 64)))
+    (check! "head-rr-list 12 == (1 12)" (equal (tp4/tp4-head-rr-list 12) (list 1 12)))
+    (check! "head-rr-list 1 == (1)" (equal (tp4/tp4-head-rr-list 1) (list 1)))
+    (check! "head-map nl=0 is a no-op" (tp4/tp4-run-head-map! nil hm rrs 0))
+    (check! "head-map nl=-3 is a no-op" (tp4/tp4-run-head-map! nil hm rrs -3))
+    (check! "head-map nl=1 runs bucket 1" (tp4/tp4-run-head-map! nil hm rrs 1))
+    (check! "head-map nl=5 runs bucket 16" (tp4/tp4-run-head-map! nil hm rrs 5))
+    (check! "head-map nl=16 runs bucket 16" (tp4/tp4-run-head-map! nil hm rrs 16))
+    (throws! "head-map nl=17 exceeds every bucket" (xa-try (lambda () (tp4/tp4-run-head-map! nil hm rrs 17))))
+    (throws! "head-map nl=1000 exceeds every bucket" (xa-try (lambda () (tp4/tp4-run-head-map! nil hm rrs 1000))))
+    (throws! "head-map empty bucket list" (xa-try (lambda () (tp4/tp4-run-head-map! nil hm nil 1))))
+    (throws! "head-map missing compiled batch" (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 nil) rrs 5))))
+    (throws! "head-map 12-row list nl=13" (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 nil 12 nil) (list 1 12) 13))))
+    (print "  [PASS] tp4-run-head-map! fails closed when no bucket covers nl (L2)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. Adversarial OpenAI validator, SSE framing fuzz & --pf-mode parsing
+;; ---------------------------------------------------------------------------
+
+;; /v1/completions body with prompt "hi" plus raw extra JSON members.
+(def- cb ((extra str)) -> str (cat "{\"prompt\":\"hi\"" extra "}"))
+
+;; /v1/chat/completions body with one user message plus raw extra JSON members.
+(def- hb ((extra str)) -> str (cat "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]" extra "}"))
+
+;; Runs the validator selected by kind ('comp or 'chat) on body with max-ctx 4096.
+(def- vrun ((kind sym) (body str)) -> (pair sym any)
+  (if (eq kind 'chat) (srv/tp4-validate-chat-req body 4096 "m") (srv/tp4-validate-comp-req body 4096 "m")))
+
+;; Table of (label kind body expect) adversarial validator cases.
+(def- adv-cases () -> (list any)
+  (list
+    (list "empty body" 'comp "" 'err)
+    (list "json array body" 'comp "[1,2]" 'err)
+    (list "json string body" 'comp "\"hi\"" 'err)
+    (list "truncated object" 'comp "{\"prompt\":\"hi\"" 'err)
+    (list "missing prompt" 'comp "{\"max_tokens\":4}" 'err)
+    (list "null prompt" 'comp "{\"prompt\":null}" 'err)
+    (list "numeric prompt" 'comp "{\"prompt\":42}" 'err)
+    (list "object prompt" 'comp "{\"prompt\":{\"a\":1}}" 'err)
+    (list "bool prompt" 'comp "{\"prompt\":true}" 'err)
+    (list "empty token array" 'comp "{\"prompt\":[]}" 'err)
+    (list "string array prompt" 'comp "{\"prompt\":[\"a\",\"b\"]}" 'err)
+    (list "nested token arrays" 'comp "{\"prompt\":[[1,2],[3]]}" 'err)
+    (list "float token" 'comp "{\"prompt\":[1,2.5]}" 'err)
+    (list "null token" 'comp "{\"prompt\":[1,null]}" 'err)
+    (list "token array at cap 4095" 'comp (cat "{\"prompt\":[" (string-join (map-strs (iota 1 4095 nil) nil) ",") "]}") 'ok)
+    (list "token array over cap 4096" 'comp (cat "{\"prompt\":[" (string-join (map-strs (iota 1 4096 nil) nil) ",") "]}") 'err)
+    (list "empty string prompt" 'comp "{\"prompt\":\"\"}" 'ok)
+    (list "utf8 prompt" 'comp "{\"prompt\":\"h\\u00e9llo \\ud83d\\ude00 \\u4e16\\u754c\"}" 'ok)
+    (list "control-char prompt" 'comp "{\"prompt\":\"a\\u0000b\\u001fc\\r\\n\\t\"}" 'ok)
+    (list "max_tokens 0" 'comp (cb ",\"max_tokens\":0") 'err)
+    (list "max_tokens -1" 'comp (cb ",\"max_tokens\":-1") 'err)
+    (list "max_tokens 1" 'comp (cb ",\"max_tokens\":1") 'ok)
+    (list "max_tokens 4095" 'comp (cb ",\"max_tokens\":4095") 'ok)
+    (list "max_tokens 4096" 'comp (cb ",\"max_tokens\":4096") 'err)
+    (list "max_tokens huge" 'comp (cb ",\"max_tokens\":9223372036854775807") 'err)
+    (list "max_tokens bigint" 'comp (cb ",\"max_tokens\":123456789012345678901234567890") 'err)
+    (list "max_tokens float" 'comp (cb ",\"max_tokens\":8.5") 'err)
+    (list "max_tokens string" 'comp (cb ",\"max_tokens\":\"8\"") 'err)
+    (list "max_tokens null" 'comp (cb ",\"max_tokens\":null") 'err)
+    (list "temperature -0.5" 'comp (cb ",\"temperature\":-0.5") 'err)
+    (list "temperature 2.0001" 'comp (cb ",\"temperature\":2.0001") 'err)
+    (list "temperature 2" 'comp (cb ",\"temperature\":2") 'ok)
+    (list "temperature 0" 'comp (cb ",\"temperature\":0") 'ok)
+    (list "temperature 1e400 (inf)" 'comp (cb ",\"temperature\":1e400") 'err)
+    (list "temperature bool" 'comp (cb ",\"temperature\":true") 'err)
+    (list "top_p 0" 'comp (cb ",\"top_p\":0") 'err)
+    (list "top_p 1" 'comp (cb ",\"top_p\":1") 'ok)
+    (list "top_p 1.5" 'comp (cb ",\"top_p\":1.5") 'err)
+    (list "top_p -1e-9" 'comp (cb ",\"top_p\":-1e-9") 'err)
+    (list "top_p 1e-9" 'comp (cb ",\"top_p\":1e-9") 'ok)
+    (list "top_k null" 'comp (cb ",\"top_k\":null") 'err)
+    (list "stop string" 'comp (cb ",\"stop\":\"\\n\"") 'ok)
+    (list "stop null" 'comp (cb ",\"stop\":null") 'ok)
+    (list "stop 4 strings" 'comp (cb ",\"stop\":[\"a\",\"b\",\"c\",\"d\"]") 'ok)
+    (list "stop empty array" 'comp (cb ",\"stop\":[]") 'ok)
+    (list "stop 5 strings" 'comp (cb ",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]") 'ok)
+    (list "stop 64 strings" 'comp (cb (cat ",\"stop\":[" (rep-join "\"s\"" 64) "]")) 'ok)
+    (list "stop 65 strings" 'comp (cb (cat ",\"stop\":[" (rep-join "\"s\"" 65) "]")) 'err)
+    (list "stop number" 'comp (cb ",\"stop\":5") 'err)
+    (list "stop object" 'comp (cb ",\"stop\":{\"a\":1}") 'err)
+    (list "stop bool" 'comp (cb ",\"stop\":false") 'err)
+    (list "stop empty string" 'comp (cb ",\"stop\":\"\"") 'err)
+    (list "stop array with number" 'comp (cb ",\"stop\":[\"a\",1]") 'err)
+    (list "stop array with empty string" 'comp (cb ",\"stop\":[\"a\",\"\"]") 'err)
+    (list "stop string 1024 bytes" 'comp (cb (cat ",\"stop\":\"" (rep-str "x" 1024 "") "\"")) 'ok)
+    (list "stop string 1025 bytes" 'comp (cb (cat ",\"stop\":\"" (rep-str "x" 1025 "") "\"")) 'err)
+    (list "n 1" 'comp (cb ",\"n\":1") 'ok)
+    (list "n 2" 'comp (cb ",\"n\":2") 'err)
+    (list "n 0" 'comp (cb ",\"n\":0") 'err)
+    (list "n string" 'comp (cb ",\"n\":\"1\"") 'err)
+    (list "stream string" 'comp (cb ",\"stream\":\"true\"") 'err)
+    (list "stream 1" 'comp (cb ",\"stream\":1") 'err)
+    (list "model null" 'comp (cb ",\"model\":null") 'err)
+    (list "unknown fields ignored" 'comp (cb ",\"logit_bias\":{},\"user\":\"u\",\"echo\":false") 'ok)
+    (list "chat messages missing" 'chat "{\"max_tokens\":4}" 'err)
+    (list "chat messages object" 'chat "{\"messages\":{\"role\":\"user\",\"content\":\"hi\"}}" 'err)
+    (list "chat messages empty" 'chat "{\"messages\":[]}" 'err)
+    (list "chat content null" 'chat "{\"messages\":[{\"role\":\"user\",\"content\":null}]}" 'err)
+    (list "chat content array" 'chat "{\"messages\":[{\"role\":\"user\",\"content\":[\"hi\"]}]}" 'err)
+    (list "chat role uppercase" 'chat "{\"messages\":[{\"role\":\"USER\",\"content\":\"hi\"}]}" 'err)
+    (list "chat role empty" 'chat "{\"messages\":[{\"role\":\"\",\"content\":\"hi\"}]}" 'err)
+    (list "chat tool role ok" 'chat "{\"messages\":[{\"role\":\"tool\",\"content\":\"r\"}]}" 'ok)
+    (list "chat utf8 + quotes content" 'chat "{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"q\\\" \\u00e9\\n\"}]}" 'ok)
+    (list "chat max_tokens 0" 'chat (hb ",\"max_tokens\":0") 'err)
+    (list "chat temperature 3" 'chat (hb ",\"temperature\":3") 'err)
+    (list "chat top_p 2" 'chat (hb ",\"top_p\":2") 'err)
+    (list "chat stop 5 strings" 'chat (hb ",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]") 'ok)
+    (list "chat stop 65 strings" 'chat (hb (cat ",\"stop\":[" (rep-join "\"s\"" 65) "]")) 'err)
+    (list "chat stop number" 'chat (hb ",\"stop\":7") 'err)
+    (list "chat stop ok" 'chat (hb ",\"stop\":[\"</s>\"]") 'ok)
+    (list "chat n 3" 'chat (hb ",\"n\":3") 'err)
+    (list "chat stream bool ok" 'chat (hb ",\"stream\":true") 'ok)))
+
+;; Converts integers to decimal strings.
+(def- map-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Comma-joins n copies of item.
+(def- rep-join ((item str) (n i64)) -> str
+  (string-join (rep-list item n nil) ","))
+
+;; List of n copies of item.
+(def- rep-list ((item str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-list item (fx- n 1) (cons item acc))))
+
+;; Repeats st n times onto acc.
+(def- rep-str ((st str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str st (fx- n 1) (cat acc st))))
+
+;; Runs every adversarial table case, returning the number executed.
+(def- run-adv-cases ((cs (list any)) (n i64)) -> i64 (!io !try)
+  (if (null cs) n
+    (let* ((c (car cs)) (lbl (nth 0 c)) (kind (nth 1 c)) (body (nth 2 c)) (want (nth 3 c))
+           (r (xa-try (lambda () (vrun kind body)))))
+      (check! (cat "validator never throws: " lbl) (eq (at r 0) 'ok))
+      (check! (cat "validator " (symbol-to-string want) ": " lbl) (eq (car (at r 1)) want))
+      (if (eq want 'ok) (progn (check-spec! lbl kind (cdr (at r 1))) (check-body-extras! lbl body)) t)
+      (run-adv-cases (cdr cs) (fx+ n 1)))))
+
+;; True when every element of xs is an integer in [0, 2^31) and the list holds at most 4095 tokens.
+(def- ids-ok-p ((xs (list any)) (n i64)) -> bool
+  (cond ((null xs) (fx<= n 4095))
+        ((and (fixnump (car xs)) (fx>= (car xs) 0) (fx< (car xs) 2147483648)) (ids-ok-p (cdr xs) (fx+ n 1)))
+        (t nil)))
+
+;; Checks an accepted spec's invariants (kind, model, max-tokens, temperature, prompt shape).
+(def- check-spec! ((lbl str) (kind sym) (sp any)) -> bool
+  (let ((mt (get sp 'max-tokens)) (tp (get sp 'temp)))
+    (check! (cat "spec kind: " lbl) (eq (get sp 'kind) kind))
+    (check! (cat "spec model string: " lbl) (stringp (get sp 'model)))
+    (check! (cat "spec max-tokens in [1, 4095]: " lbl) (and (fixnump mt) (fx>= mt 1) (fx<= mt 4095)))
+    (check! (cat "spec temperature in [0, 2]: " lbl) (and (f64p tp) (not (f64< tp 0.0)) (not (f64> tp 2.0))))
+    (if (eq kind 'comp)
+      (check! (cat "spec prompt shape: " lbl)
+              (or (and (stringp (get sp 'prompt-str)) (null (get sp 'prompt-ids)))
+                  (and (not (null (get sp 'prompt-ids))) (ids-ok-p (get sp 'prompt-ids) 0))))
+      (check! (cat "spec messages non-empty: " lbl) (not (null (get sp 'messages)))))))
+
+;; True when every element of vector v in [i, n) is a 1..1024-byte string.
+(def- stop-vec-ok-p ((v any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((and (stringp (at v i)) (fx>= (len (at v i)) 1) (fx<= (len (at v i)) 1024)) (stop-vec-ok-p v (fx+ i 1) n))
+        (t nil)))
+
+;; Independently re-checks an accepted body's 'stop' (absent/null, 1..1024-byte string, or <= 64 such strings)
+;; and 'n' (absent/null or 1) by decoding it again.
+(def- check-body-extras! ((lbl str) (body str)) -> bool
+  (let* ((dr (sj/decode body)) (obj (cdr dr)) (sv (map-get-or obj "stop" nil)) (nv (map-get-or obj "n" nil)))
+    (check! (cat "accepted body decodes: " lbl) (and (eq (car dr) 'ok) (mapp obj)))
+    (check! (cat "accepted stop shape: " lbl)
+            (or (null sv) (sj/json-null-p sv) (and (stringp sv) (fx>= (len sv) 1) (fx<= (len sv) 1024))
+                (and (vecp sv) (fx<= (len sv) 64) (stop-vec-ok-p sv 0 (len sv)))))
+    (check! (cat "accepted n == 1: " lbl) (or (null nv) (sj/json-null-p nv) (and (fixnump nv) (fx= nv 1))))))
+
+;; Adversarial JSON member values used by the random field fuzzer.
+(def- fuzz-vals () -> (list str)
+  (list "0" "-1" "1" "16" "4095" "4096" "1e400" "-0" "0.5" "1.5" "2" "2.5" "\"x\"" "\"\"" "null" "true" "false"
+        "[]" "{}" "[1,2]" "[-1]" "[2147483648]" "[\"a\",\"b\"]" "[\"\",\"b\"]" "[\"a\",\"b\",\"c\",\"d\",\"e\"]"
+        "123456789012345678901234567890" "\"\\u0000\\n\\r\"" "[[1]]" "[{\"role\":\"user\",\"content\":\"x\"}]"
+        "[{\"role\":\"bad\",\"content\":\"x\"}]" "[{\"role\":\"user\"}]" "\"\\ud83d\\ude00\""))
+
+;; Field names exercised by the random field fuzzer.
+(def- fuzz-keys () -> (list str)
+  (list "prompt" "messages" "max_tokens" "temperature" "top_p" "top_k" "stream" "ignore_eos" "model" "stop" "n"))
+
+;; A valid value for field key kk (used for half of the fuzzed members so many bodies pass validation).
+(def- fuzz-good ((kk str) (x i64)) -> str
+  (let ((pick (lambda ((xs (list str))) (nth (rng-pick x (length xs)) xs))))
+    (cond
+      ((equal kk "prompt") (pick (list "\"hi\"" "\"\"" "[1,2,3]" "\"\\u00e9\\n\\\"q\\\"\"")))
+      ((equal kk "messages") (pick (list "[{\"role\":\"user\",\"content\":\"x\"}]"
+                                         "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"u\"}]")))
+      ((equal kk "max_tokens") (pick (list "1" "16" "4095")))
+      ((equal kk "temperature") (pick (list "0" "0.7" "2")))
+      ((equal kk "top_p") (pick (list "1" "0.9" "1e-9")))
+      ((equal kk "top_k") (pick (list "1" "40")))
+      ((or (equal kk "stream") (equal kk "ignore_eos")) (pick (list "true" "false")))
+      ((equal kk "model") (pick (list "\"m\"" "\"\"")))
+      ((equal kk "stop") (pick (list "null" "\"\\n\"" "[\"a\",\"b\"]" "[]")))
+      (t (pick (list "1" "null"))))))
+
+;; Builds a body from a valid base member (prompt for 'comp, messages for 'chat) plus k random members (half
+;; drawn from per-field valid values, half adversarial) from rng state x, returning (body . x1).
+(def- fuzz-members ((x i64) (k i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= k 0) (cons (cat "{" (string-join acc ",") "}") x)
+    (let* ((x1 (rng-next x)) (x2 (rng-next x1)) (x3 (rng-next x2))
+           (ks (fuzz-keys)) (vs (fuzz-vals))
+           (kk (nth (rng-pick x1 (length ks)) ks))
+           (vv (if (fx= (rng-pick x3 2) 0) (fuzz-good kk x2) (nth (rng-pick x2 (length vs)) vs))))
+      (fuzz-members x3 (fx- k 1) (cons (cat "\"" kk "\":" vv) acc)))))
+
+;; Mutates body with a random truncation or byte overwrite from rng state x, returning (body . x1).
+(def- fuzz-mutate ((body str) (x i64)) -> (pair str i64)
+  (let* ((x1 (rng-next x)) (x2 (rng-next x1)) (n (len body)) (mode (rng-pick x1 4)) (i (rng-pick x2 (if (fx> n 0) n 1))))
+    (cond
+      ((or (fx= n 0) (fx< mode 2)) (cons body x2))
+      ((fx= mode 2) (cons (sub body 0 i) x2))
+      (t (cons (cat (sub body 0 i) (bytes-byte (rng-pick (rng-next x2) 256)) (sub body (fx+ i 1) n)) (rng-next x2))))))
+
+;; Runs iters seeded random validator fuzz iterations, returning (n-ok . n-err) after invariant checks.
+(def- fuzz-validators ((x i64) (iters i64) (nok i64) (nerr i64)) -> (pair i64 i64) (!try)
+  (if (fx<= iters 0) (cons nok nerr)
+    (let* ((x1 (rng-next x))
+           (kind (if (fx= (fxmod iters 2) 0) 'comp 'chat))
+           (base (if (eq kind 'comp) "\"prompt\":\"fz\"" "\"messages\":[{\"role\":\"user\",\"content\":\"fz\"}]"))
+           (fm (fuzz-members x1 (rng-pick x1 4) (list base)))
+           (mu (fuzz-mutate (car fm) (cdr fm)))
+           (body (car mu))
+           (r (xa-try (lambda () (vrun kind body)))))
+      (check! (cat "fuzz validator never throws: " body) (eq (at r 0) 'ok))
+      (let ((res (at r 1)))
+        (check! "fuzz result is (ok|err . _)" (or (eq (car res) 'ok) (eq (car res) 'err)))
+        (if (eq (car res) 'ok)
+          (progn (check-spec! body kind (cdr res)) (check-body-extras! body body)
+                 (fuzz-validators (cdr mu) (fx- iters 1) (fx+ nok 1) nerr))
+          (progn (check! "fuzz err carries a message" (stringp (cdr res)))
+                 (fuzz-validators (cdr mu) (fx- iters 1) nok (fx+ nerr 1))))))))
+
+;; String fragments used by the SSE framing fuzzer (quotes, escapes, newlines, CR, control bytes, UTF-8).
+(def- sse-frags () -> (list str)
+  (list "a" "Z" " " "\"" "\\" "\n" "\r" "\t" "\r\n" "\n\n" "data: " "[DONE]" "</s>" "{}" "é" "€" "😀" "世界"
+        (bytes-byte 0) (bytes-byte 1) (bytes-byte 8) (bytes-byte 12) (bytes-byte 27) (bytes-byte 31) (bytes-byte 127)))
+
+;; Builds a random fragment string of k pieces from rng state x, returning (txt . x1).
+(def- sse-text ((x i64) (k i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= k 0) (cons (bytes-concat acc) x)
+    (let ((x1 (rng-next x)) (fr (sse-frags)))
+      (sse-text x1 (fx- k 1) (cons (nth (rng-pick x1 (length fr)) fr) acc)))))
+
+;; Checks one SSE frame: "data: " prefix, "\n\n" suffix, no raw LF/CR in the payload, exact JSON round-trip.
+(def- check-sse-frame! ((fr str) (txt str) (reason any) (usage any)) -> bool
+  (let* ((n (len fr)) (pl (sub fr 6 (fx- n 2))))
+    (check! "sse frame prefix" (s/starts-with fr "data: "))
+    (check! "sse frame suffix" (equal (sub fr (fx- n 2) n) "\n\n"))
+    (check! "sse payload has no raw LF" (fx< (bytes-find-byte pl 0 10) 0))
+    (check! "sse payload has no raw CR" (fx< (bytes-find-byte pl 0 13) 0))
+    (let* ((dr (sj/decode pl)) (obj (cdr dr)))
+      (check! "sse payload decodes" (and (eq (car dr) 'ok) (mapp obj)))
+      (let ((ch (at (get obj "choices") 0)))
+        (check! "sse text round-trips byte-exact" (equal (get ch "text") txt))
+        (check! "sse object text_completion" (equal (get obj "object") "text_completion"))
+        (check! "sse finish_reason round-trips"
+                (if (null reason) (sj/json-null-p (get ch "finish_reason")) (equal (get ch "finish_reason") reason)))
+        (check! "sse usage presence" (if (null usage) (not (has obj "usage")) (has obj "usage")))))))
+
+;; Runs iters random SSE / JSON framing fuzz iterations.
+(def- fuzz-sse ((x i64) (iters i64)) -> bool
+  (if (fx<= iters 0) t
+    (let* ((x1 (rng-next x)) (tx (sse-text x1 (rng-pick x1 24) nil)) (txt (car tx))
+           (usage (map "prompt_tokens" 3 "completion_tokens" 2 "total_tokens" 5))
+           (f1 (srv/tp4-build-comp-sse "cmpl-1" 1700000000 "m\"\n" txt nil nil))
+           (f2 (srv/tp4-build-comp-sse "cmpl-1" 1700000000 "m" txt "stop" usage))
+           (jb (sj/decode (srv/tp4-build-comp-json "cmpl-1" 1700000000 "m" txt "length" 7 3 5))))
+      (check-sse-frame! f1 txt nil nil)
+      (check-sse-frame! f2 txt "stop" usage)
+      (check! "comp json decodes" (eq (car jb) 'ok))
+      (let ((o (cdr jb)))
+        (check! "comp json text round-trips" (equal (get (at (get o "choices") 0) "text") txt))
+        (check! "comp json total_tokens == ptoks + ctoks" (fx= (get (get o "usage") "total_tokens") 12))
+        (check! "comp json cached_tokens" (fx= (get (get (get o "usage") "prompt_tokens_details") "cached_tokens") 3)))
+      (fuzz-sse (cdr tx) (fx- iters 1)))))
+
+;; Checks --pf-mode parsing accepts exactly aged-srpf, fcfs and rr and set-policy rejects other symbols.
+(def- test-pf-mode () -> bool (!io !try)
+  (check! "pf-mode aged-srpf" (eq (srv/tp4-parse-pf-mode "aged-srpf") 'aged-srpf))
+  (check! "pf-mode fcfs" (eq (srv/tp4-parse-pf-mode "fcfs") 'fcfs))
+  (check! "pf-mode rr" (eq (srv/tp4-parse-pf-mode "rr") 'rr))
+  (throws! "pf-mode empty" (xa-try (lambda () (srv/tp4-parse-pf-mode ""))))
+  (throws! "pf-mode uppercase" (xa-try (lambda () (srv/tp4-parse-pf-mode "FCFS"))))
+  (throws! "pf-mode trailing space" (xa-try (lambda () (srv/tp4-parse-pf-mode "rr "))))
+  (throws! "pf-mode trailing newline" (xa-try (lambda () (srv/tp4-parse-pf-mode "fcfs\n"))))
+  (throws! "pf-mode srpf" (xa-try (lambda () (srv/tp4-parse-pf-mode "srpf"))))
+  (throws! "pf-mode lifo" (xa-try (lambda () (srv/tp4-parse-pf-mode "lifo"))))
+  (throws! "pf-mode garbage bytes" (xa-try (lambda () (srv/tp4-parse-pf-mode (cat "rr" (bytes-byte 0))))))
+  (throws! "set-policy bogus symbol" (xa-try (lambda () (srv/tp4-sched-set-policy (srv/tp4-sched-new 4 64 128 16 t nil) 64 'lifo 4))))
+  t)
+
+;; Runs every validator, SSE framing and --pf-mode adversarial check.
+(def- test-oai-fuzz () -> bool (!io !try)
+  (let* ((n (run-adv-cases (adv-cases) 0))
+         (fz (fuzz-validators 20261211 3000 0 0)))
+    (check! "adversarial validator table holds >= 50 cases" (fx>= n 50))
+    (check! "over-cap prompt array error names entries"
+            (s/contains (str (cdr (vrun 'comp (cat "{\"prompt\":[" (rep-join "\"a\"" 4096) "]}")))) "at most 4095 entries"))
+    (check! "random validator fuzz accepts some bodies" (fx> (car fz) 0))
+    (check! "random validator fuzz rejects some bodies" (fx> (cdr fz) 0))
+    (fuzz-sse 777 1500)
+    (test-pf-mode)
+    (print (cat "  [PASS] OpenAI validator: " (str n) " adversarial cases + 3000 random fuzz bodies ("
+                (str (car fz)) " ok / " (str (cdr fz)) " err), 1500 SSE/JSON framing fuzz rounds, pf-mode parsing"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Staggered-arrival heterogeneous soak with abort storms (pure scheduler)
+;; ---------------------------------------------------------------------------
+
+;; Soak constants: rows, KV blocks, step token budget, chunk, mix budget, stop id, arrival window, latency bound.
+(def- soak-rows () -> i64 16)
+(def- soak-blocks () -> i64 4352)
+(def- soak-stop () -> i64 128001)
+(def- soak-arrive-steps () -> i64 200)
+(def- soak-lat-bound () -> i64 400)
+
+;; Shared system-prefix tokens for prefix class k (0..3 -> 32, 128, 256, 512 tokens).
+(def- soak-prefix ((k i64)) -> (list i64)
+  (iota (fx+ 50000 (fx* k 10000)) (nth k (list 32 128 256 512)) nil))
+
+;; Unique request suffix tokens of length n for rid.
+(def- soak-suffix ((rid i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (soak-suffix rid (fx+ i 1) n (cons (fx+ 1000 (fxmod (fx+ (fx* rid 7919) (fx* i 13)) 40000)) acc))))
+
+;; Draws one prompt (short 16-64, medium 256-512, long 2048-4096 tokens; optional shared prefix), returning
+;; (prompt . x1); with probability 1/12 reuses the previous prompt exactly to exercise in-flight dedup.
+(def- soak-prompt ((rid i64) (x i64) (last any)) -> (pair (list i64) i64)
+  (let* ((x1 (rng-next x)) (x2 (rng-next x1)) (x3 (rng-next x2)) (cls (rng-pick x1 10)) (pv (rng-pick x2 3)))
+    (cond
+      ((and (not (null last)) (fx= (rng-pick x3 12) 0)) (cons last x3))
+      ((fx< cls 4)
+       (if (fx= pv 0)
+         (cons (soak-suffix rid 0 (fx+ 16 (rng-pick x3 49)) nil) x3)
+         (cons (append (soak-prefix 0) (soak-suffix rid 0 (fx+ 16 (rng-pick x3 17)) nil)) x3)))
+      ((fx< cls 8)
+       (let ((pl (fx+ 256 (rng-pick x3 257))))
+         (cond ((fx= pv 0) (cons (soak-suffix rid 0 pl nil) x3))
+               ((fx= pv 1) (cons (append (soak-prefix 1) (soak-suffix rid 0 (fx- pl 128) nil)) x3))
+               (t (cons (append (soak-prefix 2) (soak-suffix rid 0 (fx- pl 256) nil)) x3)))))
+      (t (let ((pl (fx+ 2048 (rng-pick x3 2049))))
+           (cons (append (soak-prefix (if (fx= pv 0) 2 3)) (soak-suffix rid 0 (fx- pl (if (fx= pv 0) 256 512)) nil)) x3))))))
+
+;; Submits one request into soak state st (scheduler + driver bookkeeping).
+(def- soak-submit-one ((st any)) -> any
+  (let* ((rid (get st 'next-rid)) (pr (soak-prompt rid (get st 'rng) (get st 'last)))
+         (x1 (rng-next (cdr pr))) (x2 (rng-next x1)) (x3 (rng-next x2))
+         (mx (fx+ 1 (rng-pick x1 32))) (ign (not (fx= (rng-pick x2 3) 0)))
+         (stop-at (if (fx= (rng-pick x3 2) 0) (rng-pick (rng-next x3) mx) -1))
+         (rq (map 'plen (length (car pr)) 'max-new mx 'ign ign 'stop-at stop-at 'sub (get st 'step) 'gen 0 'status 'live)))
+    (put (put (put (put (put (put (put st 'sc (srv/tp4-sched-submit (get st 'sc) rid (car pr) mx ign))
+                                  'reqs (put (get st 'reqs) rid rq))
+                             'next-rid (fx+ rid 1))
+                        'rng (rng-next x3))
+                   'last (car pr))
+              'n-sub (fx+ (get st 'n-sub) 1))
+         'live (cons rid (get st 'live)))))
+
+;; Staggered arrivals: 1-2 requests every 1-4 steps during the arrival window.
+(def- soak-arrivals ((st any)) -> any
+  (let ((step (get st 'step)))
+    (if (or (fx>= step (soak-arrive-steps)) (fx< step (get st 'next-arrive)))
+      st
+      (let* ((x1 (rng-next (get st 'rng))) (k (fx+ 1 (rng-pick x1 2)))
+             (st1 (soak-submit-one (put st 'rng x1)))
+             (st2 (if (fx= k 2) (soak-submit-one st1) st1))
+             (x2 (rng-next (get st2 'rng))))
+        (put (put st2 'rng x2) 'next-arrive (fx+ step (fx+ 1 (rng-pick x2 4))))))))
+
+;; Live rids of st whose sequence satisfies kind ('pf mid-prefill, 'dec mid-decode, 'wait not admitted).
+(def- soak-cands ((st any) (rids (list i64)) (kind sym) (acc (list i64))) -> (list i64)
+  (if (null rids) (reverse acc)
+    (let* ((rid (car rids)) (sq (map-get-or (get (get st 'sc) 'seqs) rid nil))
+           (rq (get (get st 'reqs) rid))
+           (hit (and (not (null sq))
+                     (cond ((eq kind 'wait) (fx< (get sq 'row) 0))
+                           ((eq kind 'pf) (and (fx>= (get sq 'row) 0) (fx< (get sq 'ncomp) (get sq 'plen))))
+                           (t (fx>= (get rq 'gen) 1))))))
+      (soak-cands st (cdr rids) kind (if hit (cons rid acc) acc)))))
+
+;; Aborts rid in st, booking its computed-prefill progress (ncomp - hit) into 'abort-pref.
+(def- soak-abort-one ((st any) (rid i64)) -> any
+  (let* ((sq (get (get (get st 'sc) 'seqs) rid)) (prog (fx- (get sq 'ncomp) (get sq 'hit))))
+    (put (put (put (put (put st 'sc (srv/tp4-sched-abort (get st 'sc) rid))
+                        'reqs (put (get st 'reqs) rid (put (get (get st 'reqs) rid) 'status 'aborted)))
+                   'abort-pref (fx+ (get st 'abort-pref) prog))
+              'n-abort (fx+ (get st 'n-abort) 1))
+         'live (del-rid (get st 'live) rid nil))))
+
+;; Removes rid from xs.
+(def- del-rid ((xs (list i64)) (rid i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc)) ((fx= (car xs) rid) (del-rid (cdr xs) rid acc)) (t (del-rid (cdr xs) rid (cons (car xs) acc)))))
+
+;; Aborts up to k rids chosen pseudo-randomly from cands.
+(def- soak-abort-some ((st any) (cands (list i64)) (k i64)) -> any
+  (if (or (fx<= k 0) (null cands)) st
+    (let* ((x1 (rng-next (get st 'rng))) (rid (nth (rng-pick x1 (length cands)) cands)))
+      (soak-abort-some (soak-abort-one (put st 'rng x1) rid) (del-rid cands rid nil) (fx- k 1)))))
+
+;; Abort storm every 19 steps: up to 2 mid-prefill, 2 mid-decode and 1 waiting request, then a block partition
+;; check, an abort-all fork leak check, and an idempotent re-abort of an already-aborted rid.
+(def- soak-abort-wave ((st any)) -> any
+  (if (not (fx= (fxmod (get st 'step) 19) 7)) st
+    (let* ((s1 (soak-abort-some st (soak-cands st (get st 'live) 'pf nil) 2))
+           (s2 (soak-abort-some s1 (soak-cands s1 (get s1 'live) 'dec nil) 2))
+           (s3 (soak-abort-some s2 (soak-cands s2 (get s2 'live) 'wait nil) 1))
+           (n-new (fx- (get s3 'n-abort) (get st 'n-abort))))
+      (soak-check-blocks! (get s3 'sc) "abort wave")
+      (soak-fork-leak! (get s3 'sc) (map-keys (get (get s3 'sc) 'seqs)))
+      (if (fx> n-new 0)
+        (check! "abort of an unknown rid is a no-op"
+                (equal (srv/tp4-sched-stats (srv/tp4-sched-abort (get s3 'sc) (fx- (get s3 'next-rid) 100000)))
+                       (srv/tp4-sched-stats (get s3 'sc))))
+        t)
+      (put s3 'waves (if (fx> n-new 0) (fx+ (get s3 'waves) 1) (get s3 'waves))))))
+
+;; Aborts every live rid on a copy of sc and requires a 0-leak, idle scheduler.
+(def- soak-fork-leak! ((sc any) (rids (list any))) -> bool
+  (let* ((sc1 (abort-all sc rids)) (lc (srv/tp4-sched-leak-check sc1)))
+    (check! "abort-all fork is idle" (srv/tp4-sched-idle-p sc1))
+    (check! (cat "abort-all fork leaks 0 KV blocks/rows (free " (str (nth 1 lc)) "/" (str (nth 3 lc)) ")") (nth 0 lc))))
+
+;; Aborts every rid in rids.
+(def- abort-all ((sc any) (rids (list any))) -> any
+  (if (null rids) sc (abort-all (srv/tp4-sched-abort sc (car rids)) (cdr rids))))
+
+;; Adds k to cnt[b] for every block b in bs.
+(def- mark-add ((bs (list i64)) (k i64) (cnt !i64-vec)) -> !i64-vec
+  (if (null bs) cnt
+    (let* ((b (car bs)) (old (at cnt b)))
+      (mark-add (cdr bs) k (i64-vec-set cnt b (fx+ old k))))))
+
+;; Adds 1000 for each radix node's physical block.
+(def- mark-nodes ((nodes any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
+  (if (null ks) cnt
+    (let* ((b (get (get nodes (car ks)) 'block)) (old (at cnt b)))
+      (mark-nodes nodes (cdr ks) (i64-vec-set cnt b (fx+ old 1000))))))
+
+;; Adds 1 for each private (non-radix-node) block of every live sequence.
+(def- mark-seqs ((seqs any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
+  (if (null ks) cnt
+    (mark-seqs seqs (cdr ks) (mark-priv (pv-list (get (get seqs (car ks)) 'blocks)) cnt))))
+
+;; Adds 1 for each block of bs not already tagged as a radix node block (>= 1000).
+(def- mark-priv ((bs (list i64)) (cnt !i64-vec)) -> !i64-vec
+  (if (null bs) cnt
+    (let* ((b (car bs)) (old (at cnt b)))
+      (mark-priv (cdr bs) (if (fx>= old 1000) cnt (i64-vec-set cnt b (fx+ old 1)))))))
+
+;; Converts a pvec to a list.
+(def- pv-list ((pv any)) -> (list i64) (pv-list-go pv (fx- (pvec-len pv) 1) nil))
+
+;; Tail helper of pv-list.
+(def- pv-list-go ((pv any) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (pv-list-go pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Counts blocks whose tag is not exactly 1 (free xor one private owner) or 1000 (one radix node).
+(def- bad-blocks ((cnt i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((v (at cnt i))) (bad-blocks cnt (fx+ i 1) n (if (or (fx= v 1) (fx= v 1000)) acc (fx+ acc 1))))))
+
+;; Exact KV block partition: free list, radix node blocks and live private blocks tile [0, nblocks) with no
+;; overlap, no double ownership and no leaked (unowned) block; nfree must equal the free-list length.
+(def- soak-check-blocks! ((sc any) (ctx str)) -> bool
+  (let* ((c (get sc 'cache)) (nb (get sc 'nblocks)) (nodes (get c 'nodes)) (seqs (get sc 'seqs))
+         ((c0 !i64-vec) (i64-vec-make nb 0))
+         ((c1 !i64-vec) (mark-add (get c 'free) 1 c0))
+         ((c2 !i64-vec) (mark-nodes nodes (map-keys nodes) c1))
+         ((c3 !i64-vec) (mark-seqs seqs (map-keys seqs) c2))
+         (bad (bad-blocks c3 0 nb 0)))
+    (check! (cat ctx ": nfree == |free list|") (fx= (get c 'nfree) (length (get c 'free))))
+    (check! (cat ctx ": exact KV block partition (" (str bad) " bad blocks)") (fx= bad 0))))
+
+;; Rows held by live admitted sequences plus the free-row list must be exactly [0, rows) with no duplicates.
+(def- soak-check-rows! ((sc any)) -> bool
+  (let* ((seqs (get sc 'seqs)) (held (held-rows seqs (map-keys seqs) nil))
+         (all (sort-i64 (append held (get sc 'rows)))))
+    (check! "0 orphan rows: held + free rows == [0, max-seqs)" (equal all (iota 0 (get sc 'max-seqs) nil)))
+    (check! "free rows sorted ascending" (equal (get sc 'rows) (sort-i64 (get sc 'rows))))))
+
+;; Rows of admitted (row >= 0) sequences.
+(def- held-rows ((seqs any) (ks (list any)) (acc (list i64))) -> (list i64)
+  (if (null ks) acc
+    (let ((r (get (get seqs (car ks)) 'row))) (held-rows seqs (cdr ks) (if (fx>= r 0) (cons r acc) acc)))))
+
+;; Ascending insertion sort of small integer lists.
+(def- sort-i64 ((xs (list i64))) -> (list i64) (sort-go xs nil))
+
+;; Tail helper of sort-i64.
+(def- sort-go ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-go (cdr xs) (ins-i64 (car xs) acc))))
+
+;; Inserts x into ascending list ys.
+(def- ins-i64 ((x i64) (ys (list i64))) -> (list i64)
+  (cond ((null ys) (list x)) ((fx<= x (car ys)) (cons x ys)) (t (cons (car ys) (ins-i64 x (cdr ys))))))
+
+;; Sum over live sequences of computed-beyond-hit prefill tokens (ncomp - hit).
+(def- live-pref ((seqs any) (ks (list any)) (acc i64)) -> i64
+  (if (null ks) acc
+    (let ((sq (get seqs (car ks)))) (live-pref seqs (cdr ks) (fx+ acc (fx- (get sq 'ncomp) (get sq 'hit)))))))
+
+;; Exact token accounting: prefill-toks == done + aborted + live prefill progress, decode-toks == emissions,
+;; prompt-toks == sum of completed prompt lengths.
+(def- soak-check-accounting! ((st any)) -> bool
+  (let* ((sc (get st 'sc)) (seqs (get sc 'seqs)))
+    (check! "prefill-toks exact accounting"
+            (fx= (get sc 'prefill-toks) (fx+ (get st 'done-pref) (fx+ (get st 'abort-pref) (live-pref seqs (map-keys seqs) 0)))))
+    (check! "decode-toks == emitted tokens" (fx= (get sc 'decode-toks) (get st 'emits)))
+    (check! "prompt-toks == completed prompt lengths" (fx= (get sc 'prompt-toks) (get st 'done-plen)))))
+
+;; Fake greedy model output for rid at generation index g (STOP at the request's stop-at index).
+(def- soak-tok ((st any) (rid i64)) -> i64
+  (let* ((rq (get (get st 'reqs) rid)) (g (get rq 'gen)))
+    (if (fx= g (get rq 'stop-at)) (soak-stop) (fx+ 1000 (fxmod (fx+ (fx* rid 31) (fx* g 7)) 30000)))))
+
+;; Fake model outputs for every logit rid.
+(def- soak-outs ((st any) (lrids (list i64)) (acc (list i64))) -> (list i64)
+  (if (null lrids) (reverse acc) (soak-outs st (cdr lrids) (cons (soak-tok st (car lrids)) acc))))
+
+;; Checks one planned step: <= budget tokens, unique segment rows in [0, max-seqs), and <= max-seqs logit rows.
+(def- soak-check-plan! ((sc any) (segs (list any)) (lrids (list i64))) -> bool
+  (let* ((rows (seg-rows segs nil)) (ntok (seg-ntoks segs 0)))
+    (check! "step tokens <= budget" (fx<= ntok (get sc 'budget)))
+    (check! "step rows unique" (equal (sort-i64 rows) (dedup-sorted (sort-i64 rows) nil)))
+    (check! "step rows in [0, max-seqs)" (rows-in-p rows (get sc 'max-seqs)))
+    (check! "step logit rows <= max-seqs" (fx<= (length lrids) (get sc 'max-seqs)))))
+
+;; Rows of segments.
+(def- seg-rows ((segs (list any)) (acc (list i64))) -> (list i64)
+  (if (null segs) acc (seg-rows (cdr segs) (cons (nth 0 (car segs)) acc))))
+
+;; Token count of segments.
+(def- seg-ntoks ((segs (list any)) (acc i64)) -> i64
+  (if (null segs) acc (seg-ntoks (cdr segs) (fx+ acc (length (nth 2 (car segs)))))))
+
+;; Removes adjacent duplicates of a sorted list.
+(def- dedup-sorted ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc))
+        ((and (not (null acc)) (fx= (car acc) (car xs))) (dedup-sorted (cdr xs) acc))
+        (t (dedup-sorted (cdr xs) (cons (car xs) acc)))))
+
+;; True when every row is in [0, n).
+(def- rows-in-p ((rows (list i64)) (n i64)) -> bool
+  (cond ((null rows) t) ((or (fx< (car rows) 0) (fx>= (car rows) n)) nil) (t (rows-in-p (cdr rows) n))))
+
+;; Applies emissions to driver state: checks gen, token, finish flag and reason against the request model.
+(def- soak-apply-emits ((st any) (ems (list any))) -> any
+  (if (null ems) st
+    (let* ((em (car ems)) (rid (nth 0 em)) (tk (nth 1 em)) (rq (get (get st 'reqs) rid))
+           (gen1 (fx+ (get rq 'gen) 1))
+           (eos (and (fx= tk (soak-stop)) (not (get rq 'ign))))
+           (lenp (fx>= gen1 (get rq 'max-new))) (fin (or eos lenp))
+           (reason (cond (eos "stop") (lenp "length") (t ""))))
+      (check! "emission from a live request" (eq (get rq 'status) 'live))
+      (check! "emission gen == driver gen + 1" (fx= (nth 6 em) gen1))
+      (check! "emission plen" (fx= (nth 4 em) (get rq 'plen)))
+      (check! "emission finish flag" (eq (nth 2 em) fin))
+      (check! (cat "emission reason " reason) (equal (nth 3 em) reason))
+      (let* ((rq1 (put (put rq 'gen gen1) 'status (if fin 'done 'live)))
+             (st1 (put (put st 'reqs (put (get st 'reqs) rid rq1)) 'emits (fx+ (get st 'emits) 1))))
+        (soak-apply-emits
+          (if fin
+            (put (put (put (put (put (put st1 'done-pref (fx+ (get st1 'done-pref) (fx- (nth 4 em) (nth 5 em))))
+                                     'done-plen (fx+ (get st1 'done-plen) (nth 4 em)))
+                                'n-done (fx+ (get st1 'n-done) 1))
+                           'max-lat (let ((l (fx- (get st1 'step) (get rq 'sub)))) (if (fx> l (get st1 'max-lat)) l (get st1 'max-lat))))
+                      'hit-done (fx+ (get st1 'hit-done) (nth 5 em)))
+                 'live (del-rid (get st1 'live) rid nil))
+            st1)
+          (cdr ems))))))
+
+;; Executes one soak step: arrivals, abort storm, plan, per-step invariants, fake outputs, apply.
+(def- soak-step ((st0 any)) -> any
+  (let* ((st (soak-abort-wave (soak-arrivals st0)))
+         (sc (get st 'sc))
+         (work0 (fx+ (get sc 'prefill-toks) (get sc 'decode-toks))))
+    (if (srv/tp4-sched-idle-p sc)
+      (put st 'step (fx+ (get st 'step) 1))
+      (let* ((pl (srv/tp4-sched-plan sc))
+             (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lrids (nth 2 pl)) (pinfo (nth 3 pl))
+             (_np (check! (cat "non-idle step plans work (no deadlock) at step " (str (get st 'step))) (not (null segs))))
+             (_cp (soak-check-plan! sc1 segs lrids))
+             (ar (srv/tp4-sched-apply-outs sc1 lrids (soak-outs st lrids nil) pinfo))
+             (st1 (soak-apply-emits (put st 'sc (car ar)) (cdr ar)))
+             (sc2 (get st1 'sc)))
+        (check! "prefill + decode tokens strictly increase on a non-empty step"
+                (fx> (fx+ (get sc2 'prefill-toks) (get sc2 'decode-toks)) work0))
+        (soak-check-rows! sc2)
+        (soak-check-accounting! st1)
+        (if (fx= (fxmod (get st1 'step) 3) 0) (soak-check-blocks! sc2 "step") t)
+        (put st1 'step (fx+ (get st1 'step) 1))))))
+
+;; Runs soak steps until arrivals end and the scheduler drains idle (bounded by cap).
+(def- soak-loop ((st any) (cap i64)) -> any
+  (cond
+    ((and (fx>= (get st 'step) (soak-arrive-steps)) (srv/tp4-sched-idle-p (get st 'sc))) st)
+    ((fx>= (get st 'step) cap) (error (cat "soak did not drain within " (str cap) " steps")))
+    (t (soak-loop (soak-step st) cap))))
+
+;; Every submitted request ends done or aborted, never live.
+(def- reqs-settled-p ((reqs any) (ks (list any))) -> bool
+  (cond ((null ks) t)
+        ((eq (get (get reqs (car ks)) 'status) 'live) nil)
+        (t (reqs-settled-p reqs (cdr ks)))))
+
+;; Runs the deterministic staggered-arrival soak under pf-mode policy and checks drain invariants.
+(def- soak-policy! ((policy sym) (seed i64)) -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-set-policy (srv/tp4-sched-new (soak-rows) (soak-blocks) 256 256 t (list (soak-stop)))
+                                        192 policy 12))
+         (st0 (map 'sc sc0 'step 0 'rng seed 'reqs (map) 'next-rid 1 'last nil 'next-arrive 0 'live nil
+                   'n-sub 0 'n-done 0 'n-abort 0 'waves 0 'emits 0 'done-pref 0 'abort-pref 0 'done-plen 0
+                   'max-lat 0 'hit-done 0))
+         (st (soak-loop st0 20000))
+         (sc (get st 'sc))
+         (lc (srv/tp4-sched-leak-check sc)))
+    (check! (cat (symbol-to-string policy) ": >= 200 soak steps") (fx>= (get st 'step) 200))
+    (check! (cat (symbol-to-string policy) ": drained idle") (srv/tp4-sched-idle-p sc))
+    (check! (cat (symbol-to-string policy) ": 0 KV block / row leaks at drain") (nth 0 lc))
+    (check! (cat (symbol-to-string policy) ": every request settled") (reqs-settled-p (get st 'reqs) (map-keys (get st 'reqs))))
+    (check! (cat (symbol-to-string policy) ": done + aborted == submitted")
+            (fx= (fx+ (get st 'n-done) (get st 'n-abort)) (get st 'n-sub)))
+    (check! (cat (symbol-to-string policy) ": >= 8 abort waves") (fx>= (get st 'waves) 8))
+    (check! (cat (symbol-to-string policy) ": shared-prefix cache hits") (fx> (get st 'hit-done) 0))
+    (check! (cat (symbol-to-string policy) ": starvation-free (max latency " (str (get st 'max-lat)) " steps)")
+            (fx<= (get st 'max-lat) (soak-lat-bound)))
+    (soak-check-blocks! sc "drain")
+    (soak-check-accounting! st)
+    (print (cat "  [PASS] soak " (symbol-to-string policy) ": steps=" (str (get st 'step)) " submitted=" (str (get st 'n-sub))
+                " done=" (str (get st 'n-done)) " aborted=" (str (get st 'n-abort)) " waves=" (str (get st 'waves))
+                " max_lat=" (str (get st 'max-lat)) " prefix_hit_toks=" (str (get st 'hit-done))
+                " prefill_toks=" (str (get sc 'prefill-toks)) " decode_toks=" (str (get sc 'decode-toks))))
+    t))
+
+;; Starvation scenario state step: 2 fresh 32-token shorts (max-new 1) arrive every step before step 300, saturating
+;; the 64-token budget, while one 1024-token long request (rid 1) waits; returns the updated state map.
+(def- starve-step ((st any)) -> any
+  (let* ((step (get st 'step)) (rid (get st 'next-rid))
+         (sc0 (if (fx< step 300)
+                (srv/tp4-sched-submit (srv/tp4-sched-submit (get st 'sc) rid (soak-suffix rid 0 32 nil) 1 t)
+                                      (fx+ rid 1) (soak-suffix (fx+ rid 1) 0 32 nil) 1 t)
+                (get st 'sc)))
+         (subs (if (fx< step 300) (put (put (get st 'subs) rid step) (fx+ rid 1) step) (get st 'subs)))
+         (pl (srv/tp4-sched-plan sc0))
+         (outs (iota 2000 (length (nth 2 pl)) nil))
+         (ar (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) outs (nth 3 pl)))
+         (st1 (starve-emits (put (put st 'subs subs) 'sc (car ar)) (cdr ar))))
+    (put (put st1 'step (fx+ step 1)) 'next-rid (if (fx< step 300) (fx+ rid 2) rid))))
+
+;; Records finish latencies (long rid 1 separately) from step emissions.
+(def- starve-emits ((st any) (ems (list any))) -> any
+  (if (null ems) st
+    (let* ((em (car ems)) (rid (nth 0 em)))
+      (starve-emits
+        (cond ((not (nth 2 em)) st)
+              ((fx= rid 1) (put st 'long-done (get st 'step)))
+              (t (let ((l (fx- (get st 'step) (map-get-or (get st 'subs) rid 0))))
+                   (put (put st 'n-short (fx+ (get st 'n-short) 1)) 'max-short (if (fx> l (get st 'max-short)) l (get st 'max-short))))))
+        (cdr ems)))))
+
+;; Runs the starvation scenario until arrivals end and the scheduler drains (bounded).
+(def- starve-loop ((st any)) -> any
+  (cond ((and (fx>= (get st 'step) 300) (srv/tp4-sched-idle-p (get st 'sc))) st)
+        ((fx>= (get st 'step) 5000) (error "starvation scenario did not drain"))
+        (t (starve-loop (starve-step st)))))
+
+;; Starvation-freedom under sustained short-prompt saturation: the long request must finish while arrivals are
+;; still running (aging, FCFS or RR fairness), every short completes, and the drained scheduler leaks 0 blocks.
+(def- starve-policy! ((policy sym)) -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 8 1024 64 64 nil (list (soak-stop))) 64 policy 12))
+         (sc1 (srv/tp4-sched-submit sc0 1 (iota 60000 1024 nil) 4 t))
+         (st (starve-loop (map 'sc sc1 'step 0 'next-rid 2 'subs (map) 'long-done -1 'n-short 0 'max-short 0)))
+         (lc (srv/tp4-sched-leak-check (get st 'sc)))
+         (ld (get st 'long-done)) (nm (symbol-to-string policy)))
+    (check! (cat nm ": long request finishes during sustained short arrivals (step " (str ld) ")") (and (fx>= ld 0) (fx<= ld 200)))
+    (check! (cat nm ": all 600 shorts complete") (fx= (get st 'n-short) 600))
+    (check! (cat nm ": bounded short latency") (fx<= (get st 'max-short) 300))
+    (check! (cat nm ": 0 leaks after starvation scenario") (nth 0 lc))
+    (print (cat "  [PASS] starvation " nm ": long 1024-tok request done at step " (str ld) " (arrivals until 300), "
+                (str (get st 'n-short)) " shorts, max short latency " (str (get st 'max-short)) " steps"))
+    t))
+
+;; Runs the staggered-arrival abort-storm soak and the starvation scenario under all three prefill policies.
+(def- test-soak () -> bool (!io)
+  (soak-policy! 'aged-srpf 4242)
+  (soak-policy! 'fcfs 4242)
+  (soak-policy! 'rr 4242)
+  (starve-policy! 'aged-srpf)
+  (starve-policy! 'fcfs)
+  (starve-policy! 'rr)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 4. Live 4xA100 70B AWQ non-identical multi-row T = 20/24/28/32 dec-DMA parity
+;; ---------------------------------------------------------------------------
+
+;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
+(def- count-cuda-gpus () -> i64 (!io !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    0
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+      (if (fx= (at r 0) 0)
+        (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v))
+        0))))
+
+;; Resolves the CUDA daemon binary ($ALIEN_ML_RT_BIN, $ALIEN_ML_RT, or a fresh rt-build-daemon).
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (let ((r (rt/rt-build-daemon "." nil)))
+               (if (eq (car r) 'ok) (str (cdr r)) (error (cat "build daemon failed: " (str (cdr r))))))))))
+
+;; Slices [lo, lo + n) of xs.
+(def- take-from ((xs (list i64)) (lo i64) (n i64)) -> (list i64)
+  (take-n (drop-n xs lo) n nil))
+
+;; Drops the first n elements of xs.
+(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; First n elements of xs.
+(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Distinct natural-text prompt for row i: BOS + a body slice at a row-specific offset with length 24 + 7i
+;; (distinct lengths give distinct KV positions; distinct offsets give distinct token sequences).
+(def- live-prompt ((body (list i64)) (i i64)) -> (list i64)
+  (cons 128000 (take-from body (fxmod (fx* i 37) 300) (fx+ 24 (fx* 7 i)))))
+
+;; Distinct copy-continuation prompt for row i: BOS + X + X[0, m) with X a 30 + 6i token body slice and
+;; m = 4 + (i mod 5), so greedy decode confidently continues copying X (lengths 35 + 6i + (i mod 5) are distinct).
+(def- live-copy-prompt ((body (list i64)) (i i64)) -> (list i64)
+  (let ((x (take-from body (fxmod (fx* i 37) 300) (fx+ 30 (fx* 6 i)))))
+    (cons 128000 (append x (take-n x (fx+ 4 (fxmod i 5)) nil)))))
+
+;; Block table interleaved across rows: row i's block j is j * 32 + (7i mod 32) (16 blocks = 256 tokens per row).
+(def- live-blocks ((i i64) (j i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j 16) (reverse acc) (live-blocks i (fx+ j 1) (cons (fx+ (fx* j 32) (fxmod (fx* i 7) 32)) acc))))
+
+;; Publishes the distinct block tables of rows [i, n).
+(def- live-set-rows! ((ss (list rt/RtSession)) (e any) (i i64) (n i64)) -> bool (!io !net !try)
+  (if (fx>= i n) t (progn (tp4/tp4-set-row! ss e i (live-blocks i 0 nil)) (live-set-rows! ss e (fx+ i 1) n))))
+
+;; Single-request prefill of every row's prompt, returning the first greedy token per row.
+(def- live-prefill! ((ss (list rt/RtSession)) (e any) (prompts (list any)) (i i64) (acc (list i64)))
+  -> (list i64) (!io !net !try)
+  (if (null prompts) (reverse acc)
+    (let ((f (car (tp4/tp4-step! ss e (list (list i 0 (car prompts) t))))))
+      (live-prefill! ss e (cdr prompts) (fx+ i 1) (cons f acc)))))
+
+;; Single-request T = 1 greedy decode of k tokens on row from (pos, tok).
+(def- live-ref-row! ((ss (list rt/RtSession)) (e any) (row i64) (pos i64) (tok i64) (k i64) (acc (list i64)))
+  -> (list i64) (!io !net !try)
+  (if (fx<= k 0) (reverse acc)
+    (let ((nt (car (tp4/tp4-step! ss e (list (list row pos (list tok) t))))))
+      (live-ref-row! ss e row (fx+ pos 1) nt (fx- k 1) (cons nt acc)))))
+
+;; T = 1 references (k tokens) for every row.
+(def- live-refs! ((ss (list rt/RtSession)) (e any) (plens (list i64)) (firsts (list i64)) (i i64) (k i64)
+                  (acc (list any))) -> (list any) (!io !net !try)
+  (if (null plens) (reverse acc)
+    (live-refs! ss e (cdr plens) (cdr firsts) (fx+ i 1) k
+                (cons (live-ref-row! ss e i (car plens) (car firsts) k nil) acc))))
+
+;; Teacher-forced decode segments of step k for rows (in the given order).
+(def- live-segs ((rows (list i64)) (k i64) (plens (list i64)) (firsts (list i64)) (refs (list any))
+                 (acc (list any))) -> (list any)
+  (if (null rows) (reverse acc)
+    (let* ((r (car rows)) (tok (if (fx= k 0) (nth r firsts) (nth (fx- k 1) (nth r refs)))))
+      (live-segs (cdr rows) k plens firsts refs (cons (list r (fx+ (nth r plens) k) (list tok) t) acc)))))
+
+;; Appends (row k got ref) records for rows whose batched output differs from the T = 1 reference at step k.
+(def- live-mismatch ((rows (list i64)) (outs (list i64)) (k i64) (refs (list any)) (acc (list any))) -> (list any)
+  (if (or (null rows) (null outs)) acc
+    (let ((want (nth k (nth (car rows) refs))))
+      (live-mismatch (cdr rows) (cdr outs) k refs
+                     (if (fx= (car outs) want) acc (cons (list (car rows) k (car outs) want) acc))))))
+
+;; Runs k teacher-forced batched pure-decode steps over rows, returning all mismatch records.
+(def- live-batch! ((ss (list rt/RtSession)) (e any) (rows (list i64)) (plens (list i64)) (firsts (list i64))
+                   (refs (list any)) (k i64) (kmax i64) (acc (list any))) -> (list any) (!io !net !try)
+  (if (fx>= k kmax) (reverse acc)
+    (let ((outs (tp4/tp4-step! ss e (live-segs rows k plens firsts refs nil))))
+      (check! (cat "multi-row step returns one token per row (n=" (str (length rows)) ")") (fx= (length outs) (length rows)))
+      (live-batch! ss e rows plens firsts refs (fx+ k 1) kmax (live-mismatch rows outs k refs acc)))))
+
+;; Spacing of bf16 values near x (2^(e-7) for |x| in [2^e, 2^(e+1)), floored at 2^-7).
+(def- bf16-ulp ((x f64)) -> f64
+  (bf16-ulp-go (if (f64< x 0.0) (f64- 0.0 x) x) 1.0 0.0078125))
+
+;; Tail helper of bf16-ulp.
+(def- bf16-ulp-go ((ax f64) (p f64) (u f64)) -> f64
+  (if (f64< ax (f64* 2.0 p)) u (bf16-ulp-go ax (f64* 2.0 p) (f64* 2.0 u))))
+
+;; Row-0 local logit of token tok after the last single-row step (downloaded from its vocab shard's rank).
+(def- shard-logit ((ss (list rt/RtSession)) (e any) (tok i64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((vl (fx/ (get (get e 'cfg) 'vocab) 4)) (rk (fx/ tok vl))
+         (r (rt/rt-download-bf16 (nth rk ss) (nth rk (get e 'local-logits)))))
+    (if (eq (car r) 'ok) (f64 (at (cdr r) (fxmod tok vl))) (error (cat "logit download failed: " (str (cdr r)))))))
+
+;; Re-runs mismatch m's T = 1 step on the row and returns (gap . ulp) with gap = |L[ref] - L[got]| and ulp the bf16
+;; spacing at L[ref]. Step 0 reads only prefill KV, so its re-run must reproduce ref exactly; steps k > 0 read KV
+;; the batched run wrote (bf16-rounded per batch shape), so their re-run may pick any of the near-tied tokens.
+(def- live-logit-gap! ((ss (list rt/RtSession)) (e any) (plens (list i64)) (firsts (list i64)) (refs (list any))
+                       (m (list i64))) -> (pair f64 f64) (!io !fs-ro !net !try)
+  (let* ((r (nth 0 m)) (k (nth 1 m)) (got (nth 2 m)) (ref (nth 3 m))
+         (tok (if (fx= k 0) (nth r firsts) (nth (fx- k 1) (nth r refs))))
+         (t1 (car (tp4/tp4-step! ss e (list (list r (fx+ (nth r plens) k) (list tok) t)))))
+         (lr (shard-logit ss e ref)) (lg (shard-logit ss e got)) (d (f64- lr lg)))
+    (check! "step-0 T=1 re-run reproduces the reference token" (or (fx> k 0) (fx= t1 ref)))
+    (cons (if (f64< d 0.0) (f64- 0.0 d) d) (bf16-ulp lr))))
+
+;; Checks every mismatch is a bf16 near-tie (reference margin <= 2 ulp), printing each; returns the count checked.
+(def- live-near-ties! ((ss (list rt/RtSession)) (e any) (lbl str) (plens (list i64)) (firsts (list i64))
+                       (refs (list any)) (mms (list any)) (n i64)) -> i64 (!io !fs-ro !net !try)
+  (if (null mms) n
+    (let* ((m (car mms)) (g (live-logit-gap! ss e plens firsts refs m)))
+      (print (cat "      near-tie " lbl ": row=" (str (nth 0 m)) " step=" (str (nth 1 m)) " got=" (str (nth 2 m))
+                  " ref=" (str (nth 3 m)) " margin=" (str (car g)) " bf16_ulp=" (str (cdr g))))
+      (check! (cat lbl ": mismatch is a bf16 logit near-tie (|margin| <= 2 ulp)") (not (f64> (car g) (f64* 2.0 (cdr g)))))
+      (live-near-ties! ss e lbl plens firsts refs (cdr mms) (fx+ n 1)))))
+
+;; Runs one multi-row configuration (label, row order, expected DMA bucket): strict-p requires 0 mismatches;
+;; otherwise at most 5% of tokens may differ and each difference must be a bf16 logit near-tie.
+(def- live-config! ((ss (list rt/RtSession)) (e any) (lbl str) (rows (list i64)) (tb i64) (strict-p bool)
+                    (plens (list i64)) (firsts (list i64)) (refs (list any)) (kmax i64)) -> (pair (list i64) (list any))
+  (!io !fs-ro !net !try)
+  (let ((b (tp4/tp4-bucket-of (get e 'dec-buckets) (length rows))) (ntok (fx* (length rows) kmax)))
+    (check! (cat lbl ": selects pure-decode bucket T=" (str tb)) (fx= b tb))
+    (check! (cat lbl ": T=" (str tb) " runs the 1-RPC SHM DMA batch") (not (null (map-get-or (get e 'dec-dma-batches) tb nil))))
+    (let ((mms (live-batch! ss e rows plens firsts refs 0 kmax nil)))
+      (print (cat "    " lbl ": rows=" (str (length rows)) " T=" (str tb) " steps=" (str kmax)
+                  " tokens=" (str ntok) " mismatches=" (str (length mms))))
+      (live-near-ties! ss e lbl plens firsts refs mms 0)
+      (if strict-p
+        (check! (cat lbl ": non-identical multi-row tokens == T=1 references") (null mms))
+        (check! (cat lbl ": <= 5% bf16 near-tie flips") (fx<= (fx* 20 (length mms)) ntok)))
+      (cons rows mms))))
+
+;; Runs the six row-order configurations plus a final unpadded all-row T=32 pass (re-checking the rows the padded
+;; configs excluded, so a padding-slot KV write into another row's blocks is caught) over one prompt set.
+(def- live-configs! ((ss (list rt/RtSession)) (e any) (set str) (strict-p bool) (plens (list i64)) (firsts (list i64))
+                     (refs (list any)) (kmax i64)) -> (list any) (!io !fs-ro !net !try)
+  (list (live-config! ss e (cat set " T=20 contiguous rows 0..19") (iota 0 20 nil) 20 strict-p plens firsts refs kmax)
+        (live-config! ss e (cat set " T=24 reversed rows 23..0") (reverse (iota 0 24 nil)) 24 strict-p plens firsts refs kmax)
+        (live-config! ss e (cat set " T=28 offset rows 4..31") (iota 4 28 nil) 28 strict-p plens firsts refs kmax)
+        (live-config! ss e (cat set " T=32 interleaved odd/even rows") (append (odd-rows 0 32 nil) (even-rows 0 32 nil))
+                      32 strict-p plens firsts refs kmax)
+        (live-config! ss e (cat set " T=24 padded 21 rows (12/9 half split)") (live-sparse 0 32 nil) 24 strict-p
+                      plens firsts refs kmax)
+        (live-config! ss e (cat set " T=32 padded 30 rows reversed 31..2") (reverse (iota 2 30 nil)) 32 strict-p
+                      plens firsts refs kmax)
+        (live-config! ss e (cat set " T=32 post-pad all rows 0..31 (pad KV never clobbers excluded rows)") (iota 0 32 nil) 32
+                      strict-p plens firsts refs kmax)))
+
+;; Sort key of a mismatch record (row k got ref).
+(def- mm-key ((m (list i64))) -> i64 (fx+ (fx* (nth 0 m) 1000) (nth 1 m)))
+
+;; Mismatch records sorted by (row, step).
+(def- sort-mms ((ms (list any)) (acc (list any))) -> (list any)
+  (if (null ms) acc (sort-mms (cdr ms) (ins-mm (car ms) acc))))
+
+;; Inserts m into (row, step)-sorted records ms.
+(def- ins-mm ((m (list i64)) (ms (list any))) -> (list any)
+  (cond ((null ms) (list m)) ((fx<= (mm-key m) (mm-key (car ms))) (cons m ms)) (t (cons (car ms) (ins-mm m (cdr ms))))))
+
+;; Union of every config's mismatch records (deduplicated by row and step).
+(def- mm-union ((rs (list any)) (acc (list any))) -> (list any)
+  (if (null rs) (sort-mms acc nil) (mm-union (cdr rs) (mm-add (cdr (car rs)) acc))))
+
+;; Adds records of ms not already present (same row and step) to acc.
+(def- mm-add ((ms (list any)) (acc (list any))) -> (list any)
+  (cond ((null ms) acc)
+        ((mm-has-p (car ms) acc) (mm-add (cdr ms) acc))
+        (t (mm-add (cdr ms) (cons (car ms) acc)))))
+
+;; True when a record with m's row and step is in acc.
+(def- mm-has-p ((m (list i64)) (acc (list any))) -> bool
+  (cond ((null acc) nil) ((fx= (mm-key m) (mm-key (car acc))) t) (t (mm-has-p m (cdr acc)))))
+
+;; Union records whose row is in rows.
+(def- mm-for-rows ((u (list any)) (rows (list i64)) (acc (list any))) -> (list any)
+  (cond ((null u) (reverse acc))
+        ((member-i64-p (nth 0 (car u)) rows) (mm-for-rows (cdr u) rows (cons (car u) acc)))
+        (t (mm-for-rows (cdr u) rows acc))))
+
+;; True when x is in xs.
+(def- member-i64-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i64-p x (cdr xs)))))
+
+;; Cross-bucket consistency: every batched configuration (T = 20/24/28/32, any row order or padding) yields the
+;; exact same tokens for every shared row, i.e. each config's mismatch set is the union restricted to its rows.
+(def- live-cross-check! ((set str) (rs (list any))) -> i64
+  (let ((u (mm-union rs nil)))
+    (live-cross-go set u rs)
+    (length u)))
+
+;; CPU self-test of the cross-bucket consistency oracle (accepts consistent sets, rejects a divergent config).
+(def- test-cross-check-oracle () -> bool (!io !try)
+  (let ((ok-rs (list (cons (list 0 1 2) (list (list 1 0 5 6))) (cons (list 3 2 1) (list (list 1 0 5 6) (list 3 2 7 8)))
+                     (cons (list 0 2) nil)))
+        (bad-rs (list (cons (list 0 1 2) (list (list 1 0 5 6))) (cons (list 1 2) nil)))
+        (bad-tok (list (cons (list 0 1) (list (list 1 0 5 6))) (cons (list 1) (list (list 1 0 9 6))))))
+    (check! "cross-check oracle accepts consistent configs" (fx= (live-cross-check! "oracle" ok-rs) 2))
+    (throws! "cross-check oracle rejects a config missing a shared-row flip" (xa-try (lambda () (live-cross-check! "oracle" bad-rs))))
+    (throws! "cross-check oracle rejects a divergent token" (xa-try (lambda () (live-cross-check! "oracle" bad-tok))))
+    (print "  [PASS] live cross-bucket consistency oracle self-test")
+    t))
+
+;; Tail helper of live-cross-check!.
+(def- live-cross-go ((set str) (u (list any)) (rs (list any))) -> bool
+  (if (null rs) t
+    (progn
+      (check! (cat set ": batched T=20/24/28/32 tokens identical across buckets, row orders and padding")
+              (equal (sort-mms (cdr (car rs)) nil) (mm-for-rows u (car (car rs)) nil)))
+      (live-cross-go set u (cdr rs)))))
+
+;; Prefills one 32-row prompt set, builds k-token T = 1 references, and runs every configuration.
+(def- live-set! ((ss (list rt/RtSession)) (e any) (set str) (strict-p bool) (prompts (list any)) (kmax i64))
+  -> i64 (!io !fs-ro !net !try)
+  (let* ((plens (map-len-list prompts nil))
+         (_d (check! (cat set ": 32 distinct prompt lengths") (equal (sort-i64 plens) (dedup-sorted (sort-i64 plens) nil))))
+         (firsts (live-prefill! ss e prompts 0 nil))
+         (refs (live-refs! ss e plens firsts 0 kmax nil)))
+    (live-cross-check! set (live-configs! ss e set strict-p plens firsts refs kmax))))
+
+;; L3 regression: an error reply on the first pipelined rank-0 token read must not desync rank 0's socket.
+(def- live-l3-drain! ((ss (list rt/RtSession)) (e any)) -> bool (!io !net !try)
+  (let ((r (xa-try (lambda () (tp4/tp4-read-toks0-pair! ss 987654321 1 (nth 0 (get (get e 'mh1) 'tok)) 1)))))
+    (check! "L3: bogus first tok handle fails closed" (not (eq (at r 0) 'ok)))
+    (check! "L3: rank-0 socket stays in sync after the error (INFO rpc succeeds)" (fx> (tp4/tp4-active-handles! ss) 0))
+    (check! "L3: SV_PREP error flag still clean" (tp4/tp4-check-err! ss e))))
+
+;; Live 70B AWQ multi-row dec-DMA parity probe over T = 20/24/28/32 (contiguous, reversed, offset, interleaved,
+;; and padded half-split row orders): exact on copy-continuation prompts, bf16 near-tie tolerant on free text.
+(def- run-live-multirow! ((ss (list rt/RtSession)) (ckpt str)) -> bool (!io !fs-ro !net !try)
+  (let* ((tr (l3t/l3tok-load-hf (cat ckpt "/tokenizer.json")))
+         (tok (if (eq (car tr) 'ok) (cdr tr) (error "70B tokenizer load failed")))
+         (body (l3t/l3tok-encode tok (cat (live-body-text) (live-body-text))))
+         (_bl (check! "live body spans >= 560 tokens" (fx>= (length body) 560)))
+         (md (tp4/tp4-load-awq! ss ckpt))
+         (e (tp4/tp4-engine-new! ss md (map 'max-seqs 32 'max-ctx 1024 'tmax 256 'rmax 32 'nblocks 640
+                                            'dense-prefill t 'graphs t)))
+         (_rows (live-set-rows! ss e 0 32))
+         (mm-copy (live-set! ss e "copy" t (live-prompts body 0 32 'copy nil) 6))
+         (mm-text (live-set! ss e "text" nil (live-prompts body 0 32 'text nil) 6)))
+    (print (cat "    multi-row totals: copy mismatches=" (str mm-copy) " (strict), text distinct near-tie flips=" (str mm-text)
+                " (identical across every batched bucket and row order)"))
+    (live-l3-drain! ss e)
+    (tp4/tp4-engine-free! ss e)
+    (tp4/tp4-model-free! ss md)
+    (print "  [PASS] Live 4xA100 70B AWQ non-identical multi-row T=20/24/28/32 dec-DMA parity + L3 drain OK")
+    t))
+
+;; Prompts of kind ('copy or 'text) for rows [i, n).
+(def- live-prompts ((body (list i64)) (i i64) (n i64) (kind sym) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (live-prompts body (fx+ i 1) n kind (cons (if (eq kind 'copy) (live-copy-prompt body i) (live-prompt body i)) acc))))
+
+;; Lengths of each prompt.
+(def- map-len-list ((xs (list any)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (map-len-list (cdr xs) (cons (length (car xs)) acc))))
+
+;; Odd rows in [i, n).
+(def- odd-rows ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (odd-rows (fx+ i 1) n (if (fx= (fxmod i 2) 1) (cons i acc) acc))))
+
+;; Even rows in [i, n).
+(def- even-rows ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (even-rows (fx+ i 1) n (if (fx= (fxmod i 2) 0) (cons i acc) acc))))
+
+;; 21 non-contiguous rows: every row in [i, n) with row mod 3 != 0.
+(def- live-sparse ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (live-sparse (fx+ i 1) n (if (fx= (fxmod i 3) 0) acc (cons i acc)))))
+
+;; Natural-language body text tokenized into the shared source of the distinct live prompts.
+(def- live-body-text () -> str
+  (cat "Rivers carve valleys over thousands of years as water moves sediment from mountains toward the sea. "
+       "In the spring, melting snow swells the current and floods the low meadows along the banks. "
+       "Farmers learned long ago to plant after the floods receded, using the rich silt left behind. "
+       "Cities grew where rivers met, because boats could carry grain, timber, and stone between them. "
+       "Bridges, mills, and canals followed, each one changing how people lived and worked near the water. "
+       "Today engineers measure flow rates with sensors and satellites to predict droughts and floods. "
+       "A library is a quiet place where knowledge waits patiently on shelves for curious readers. "
+       "Some visitors come for history, others for poetry, and many simply want a calm room to think. "
+       "Librarians organize books by subject so that related ideas sit close together on the shelves. "
+       "Digital catalogs now let readers search millions of titles in seconds from anywhere in the world. "
+       "The night sky has guided travelers for centuries, long before compasses and maps were common. "
+       "Sailors memorized the positions of bright stars to hold a steady course across open oceans. "
+       "Astronomers later built telescopes that revealed moons, rings, and distant galaxies beyond counting. "
+       "Modern observatories sit high on mountains where the air is thin, dry, and free of city lights. "
+       "Cooking is both chemistry and art, turning simple ingredients into meals that bring people together. "
+       "Heat changes proteins and sugars, creating new flavors and aromas that did not exist before. "
+       "Every culture has dishes passed down through generations, each family adding its own small twist. "
+       "Learning to cook well takes patience, practice, and a willingness to taste and adjust as you go. "
+       "Mountains shape the weather by forcing moist air upward, where it cools and falls as rain or snow. "
+       "Their slopes host forests, meadows, and glaciers that store water for the dry summer months. "
+       "Climbers prepare for months before attempting the highest peaks, training their bodies and minds. "
+       "Music travels across borders easily, carrying emotions that words alone often fail to express. "
+       "A simple melody can recall a memory from childhood or the feeling of a summer evening long ago. "
+       "Orchestras combine dozens of instruments, each player listening closely to stay in perfect time. "))
+
+;; Runs the live 4-GPU section: starts daemons on GPUs 0..3, runs the multi-row probe, and checks 0 leaks.
+(def- test-live-4gpu! ((ckpt str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt))
+         (port (fx+ 30410 (fxmod (fxand (sys-time-ns) 1023) 400)))
+         (ss (tp4/tp4-start! rt-bin port)))
+    (check! "0 handles after tp4-start!" (fx= (tp4/tp4-active-handles! ss) 0))
+    (run-live-multirow! ss ckpt)
+    (let ((ah (tp4/tp4-active-handles! ss)))
+      (tp4/tp4-stop! ss)
+      (check! "active_handles == 0 after the live multi-row probe" (fx= ah 0))
+      (print "  [PASS] Live 4-GPU active_handles == 0")
+      t)))
+
+;; Entrypoint: CPU helper, fuzz and soak sections always; live 4-GPU section with 4 GPUs + checkpoint, else [SKIP].
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== m15_tp4_oai_fuzz_soak_test ===")
+  (test-dma-ar-add)
+  (test-batch-compile)
+  (test-head-map)
+  (test-cross-check-oracle)
+  (test-oai-fuzz)
+  (test-soak)
+  (let ((ngpus (count-cuda-gpus))
+        (ckpt (sh/getenv-or "ALIEN_70B_CKPT" "/tmp/ckpts/llama3_3_70b_awq_int4")))
+    (cond
+      ((fx< ngpus 4)
+       (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: requires 4 CUDA GPUs (found " (str ngpus) ")")))
+      ((not (sh/file-p (cat ckpt "/config.json")))
+       (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: checkpoint absent at " ckpt)))
+      (t (test-live-4gpu! ckpt))))
+  (print "M15_TP4_OAI_FUZZ_SOAK_PASS")
+  0)

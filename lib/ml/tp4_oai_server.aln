@@ -123,6 +123,26 @@
       ((not (j/json-bool-p igeos-v)) "field 'ignore_eos' must be a boolean")
       (t nil)))
 
+  ;; True when every element of vector v in [i, n) is a string of 1..1024 bytes.
+  (def- stop-strs-ok-p ((v any) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((and (stringp (at v i)) (fx>= (len (at v i)) 1) (fx<= (len (at v i)) 1024)) (stop-strs-ok-p v (fx+ i 1) n))
+          (t nil)))
+
+  ;; Returns the error message for a malformed OpenAI 'stop' (absent/null, a 1..1024-byte string, or an array of
+  ;; at most 64 such strings, so vLLM / lm-eval clients sending 5+ stop strings stay compatible) or 'n' (absent/null or exactly 1, since one choice is generated), or nil when valid.
+  ;; Valid stop strings are shape-checked only: generation still ends on EOS ids or max_tokens.
+  (def- extra-params-err ((obj any)) -> any
+    (let ((sv (map-get-or obj "stop" nil)) (nv (map-get-or obj "n" nil)))
+      (cond
+        ((not (or (null sv) (j/json-null-p sv)
+                  (and (stringp sv) (fx>= (len sv) 1) (fx<= (len sv) 1024))
+                  (and (vecp sv) (fx<= (len sv) 64) (stop-strs-ok-p sv 0 (len sv)))))
+         "field 'stop' must be a 1..1024-byte string or an array of at most 64 such strings")
+        ((not (or (null nv) (j/json-null-p nv) (and (fixnump nv) (fx= nv 1))))
+         "field 'n' must be 1")
+        (t nil))))
+
   ;; Validates POST /v1/completions JSON body: (ok . spec) | (err . msg).
   (def tp4-validate-comp-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
     (let ((dr (j/decode body)))
@@ -135,10 +155,13 @@
                (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
-               (e (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
-                                     (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v)))
+               (e0 (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
+                                      (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v))
+               (e (if (null e0) (extra-params-err obj) e0)))
           (cond
             ((not (null e)) (cons 'err e))
+            ((and (vecp pr) (fx> (len pr) (fx- max-ctx 1)))
+             (cons 'err (cat "field 'prompt' array must hold at most " (str (fx- max-ctx 1)) " entries")))
             ((stringp pr)
              (cons 'ok (map 'kind 'comp 'model model 'prompt-str pr 'prompt-ids nil 'max-tokens mt 'temp temp
                             'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))
@@ -224,8 +247,9 @@
                        (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                        (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                        (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
-                       (e (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
-                                             (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v)))
+                       (e0 (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
+                                              (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v))
+                       (e (if (null e0) (extra-params-err obj) e0)))
                   (if (not (null e))
                     (cons 'err e)
                     (cons 'ok (map 'kind 'chat 'model model 'messages (cdr mr) 'max-tokens mt 'temp temp
