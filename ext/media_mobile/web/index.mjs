@@ -797,9 +797,15 @@ export class AlienMediaWasm {
     if (data.byteLength > this._inCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
     }
+    if (options === null || typeof options !== 'object') {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: options must be an object');
+    }
+    if (options.autoOrient !== undefined && typeof options.autoOrient !== 'boolean') {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: autoOrient must be a boolean');
+    }
     const mw = validateU32(maxW, 1, 65535, 'maxW');
     const mh = validateU32(maxH, 1, 65535, 'maxH');
-    const autoOrient = options && options.autoOrient !== undefined ? Boolean(options.autoOrient) : true;
+    const autoOrient = options.autoOrient !== undefined ? options.autoOrient : true;
     const flagsBig = autoOrient ? 1n : 0n;
     const inLenBig = BigInt(data.byteLength);
     const mwBig = BigInt(mw);
