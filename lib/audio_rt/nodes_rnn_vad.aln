@@ -855,7 +855,7 @@
                             nil))
                     nil)
                   (ir/SLet "ip48" i32 (ir/XIBin (ir/ISubW) i32 (ki32 768)
-                                                (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b24_0") (ki32 1))
+                                                (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b24_0") (ki32 1))
                                                           (ir/XVar "ioff"))))
                   ;; Sliding frame square energies `rv_yy[0..384]` (initial 480-pt sum via 4-wide `TF32x4` dot!).
                   (ir/SLet "svy" (ir/TF32x4) (kf32x4 0.0))
