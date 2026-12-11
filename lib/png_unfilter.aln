@@ -440,37 +440,28 @@
              (v (fxand (fx+ (byte raw (fx+ si i)) pred) 255)))
         (s-gen-row-to-u8! raw si (u8-vec-set dst (fx+ row-off i) v) row-off prev-off has-prev rb bpp ft (fx+ i 1)))))
 
+  ;; Maps PNG filter type (0..4) and has-prev flag to R5 filter code (0..6).
+  (def- png-r5-flt ((ft i64) (has-prev bool)) -> i64
+    (cond
+      ((fx= ft 0) 0)
+      ((fx= ft 1) 1)
+      ((fx= ft 2) (if has-prev 2 0))
+      ((fx= ft 3) (if has-prev 3 5))
+      (t (if has-prev 4 6))))
+
   ;; Unfilters one pre-validated flat-string PNG scanline directly into affine dst[row-off..row-off+rb).
   ;; Caller MUST validate via unfilter-check-str-u8 before calling.
   (def unfilter-str-to-u8-unchecked! ((raw str) (pos i64) (dst !u8-vec) (row-off i64) (prev-off i64)
                                       (has-prev bool) (rb i64) (bpp i64)) -> !u8-vec
     (let* ((ft (byte raw pos))
-           (si (fx+ pos 1))
-           (end (fx+ si rb)))
-      (cond
-        ((or (fx= ft 0) (and (fx= ft 2) (not has-prev)))
-         (u8-copy-str! raw si end dst row-off))
-        ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
-         (cond
-           ((fx= bpp 3) (u8-sub3-str! raw si end 0 dst row-off))
-           ((fx= bpp 4) (u8-sub4-str! raw si end 0 dst row-off))
-           ((fx= bpp 2) (u8-sub2-str! raw si end 0 dst row-off))
-           ((fx= bpp 1) (u8-sub1-str! raw si end 0 dst row-off))
-           (t (s-gen-row-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))))
-        ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
-        ((fx= ft 3)
-         (cond
-           ((and has-prev (fx= bpp 3)) (u8-avg3-str! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 4)) (u8-avg4-str! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 2)) (u8-avg2-str! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 1)) (u8-avg1-str! raw si end 0 dst row-off prev-off))
-           (t (s-gen-row-to-u8! raw si dst row-off prev-off has-prev rb bpp 3 0))))
-        (t (cond
-             ((fx= bpp 3) (u8-paeth3-str! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 4) (u8-paeth4-str! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 2) (u8-paeth2-str! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 1) (u8-paeth1-str! raw si end 0 0 dst row-off prev-off))
-             (t (s-gen-row-to-u8! raw si dst row-off prev-off t rb bpp 4 0)))))))
+           (si (fx+ pos 1)))
+      (if (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8))
+        (u8-vec-png-unfilter-row (png-r5-flt ft has-prev) bpp dst row-off raw si dst (if has-prev prev-off 0) rb)
+        (let ((end (fx+ si rb)))
+          (cond
+            ((or (fx= ft 0) (and (fx= ft 2) (not has-prev))) (u8-copy-str! raw si end dst row-off))
+            ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
+            (t (s-gen-row-to-u8! raw si dst row-off prev-off has-prev rb bpp ft 0)))))))
 
   ;; Unfilters one flat-string PNG scanline at raw[pos .. pos+1+rb) directly into affine dst[row-off..row-off+rb).
   ;; Validates all spans, bpp, filter type, and strict disjointness before writing; traps on invalid input.
@@ -822,31 +813,13 @@
   (def unfilter-u8-to-u8-unchecked! ((raw u8-vec) (pos i64) (dst !u8-vec) (row-off i64) (prev-off i64)
                                      (has-prev bool) (rb i64) (bpp i64)) -> !u8-vec
     (let* ((ft (u8-vec-ref raw pos))
-           (si (fx+ pos 1))
-           (end (fx+ si rb)))
-      (cond
-        ((or (fx= ft 0) (and (fx= ft 2) (not has-prev))) (u8-vec-copy dst row-off raw si rb))
-        ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
-         (cond
-           ((fx= bpp 3) (u8-sub3-u8! raw si end 0 dst row-off))
-           ((fx= bpp 4) (u8-sub4-u8! raw si end 0 dst row-off))
-           ((fx= bpp 2) (u8-sub2-u8! raw si end 0 dst row-off))
-           ((fx= bpp 1) (u8-sub1-u8! raw si end 0 dst row-off))
-           (t (s-gen-u8-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))))
-        ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
-        ((fx= ft 3)
-         (cond
-           ((and has-prev (fx= bpp 3)) (u8-avg3-u8! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 4)) (u8-avg4-u8! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 2)) (u8-avg2-u8! raw si end 0 dst row-off prev-off))
-           ((and has-prev (fx= bpp 1)) (u8-avg1-u8! raw si end 0 dst row-off prev-off))
-           (t (s-gen-u8-to-u8! raw si dst row-off prev-off has-prev rb bpp 3 0))))
-        (t (cond
-             ((fx= bpp 3) (u8-paeth3-u8! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 4) (u8-paeth4-u8! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 2) (u8-paeth2-u8! raw si end 0 0 dst row-off prev-off))
-             ((fx= bpp 1) (u8-paeth1-u8! raw si end 0 0 dst row-off prev-off))
-             (t (s-gen-u8-to-u8! raw si dst row-off prev-off t rb bpp 4 0)))))))
+           (si (fx+ pos 1)))
+      (if (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8))
+        (u8-vec-png-unfilter-row (png-r5-flt ft has-prev) bpp dst row-off raw si dst (if has-prev prev-off 0) rb)
+        (cond
+          ((or (fx= ft 0) (and (fx= ft 2) (not has-prev))) (u8-vec-copy dst row-off raw si rb))
+          ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
+          (t (s-gen-u8-to-u8! raw si dst row-off prev-off has-prev rb bpp ft 0))))))
 
   ;; Unfilters one u8-vec PNG scanline at raw[pos .. pos+1+rb) directly into affine dst[row-off..row-off+rb).
   ;; Validates all spans, bpp, filter type, and strict disjointness before writing; traps on invalid input.

@@ -215,6 +215,9 @@
     ((and (equal argc 7) (equal hn "secret-slot-aead-seal-into")) "u8-vec")
     ((and (equal argc 7) (equal hn "secret-slot-aead-open-into")) "opt:u8-vec")
     ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block")) "i32-vec")
+    ((and (equal argc 6) (equal hn "i32-vec-vp8l-xform")) "i32-vec")
+    ((and (equal argc 5) (equal hn "i32-vec-jpeg-idct8x8")) "i32-vec")
+    ((and (equal argc 7) (equal hn "i64-vec-jpeg-fdct8x8")) "i64-vec")
     ((and (equal argc 3) (equal hn "secret-slot-hmac-into")) 1)
     ((and (equal argc 4) (equal hn "secret-slot-hkdf-expand")) 1)
     ((and (equal argc 3) (equal hn "secret-slot-hkdf-iv12")) "str")
@@ -261,6 +264,12 @@
      (cond ((or (equal idx 0) (equal idx 5)) "u8-vec") ((or (equal idx 3) (equal idx 4)) "str") (t 1)))
     ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block"))
      (cond ((equal idx 0) "i32-vec") ((or (equal idx 2) (equal idx 4)) 0) (t 1)))
+    ((and (equal argc 6) (equal hn "i32-vec-vp8l-xform"))
+     (if (or (equal idx 1) (equal idx 3)) "i32-vec" 1))
+    ((and (equal argc 5) (equal hn "i32-vec-jpeg-idct8x8"))
+     (cond ((equal idx 0) "i32-vec") ((equal idx 3) "i64-vec") (t 1)))
+    ((and (equal argc 7) (equal hn "i64-vec-jpeg-fdct8x8"))
+     (cond ((or (equal idx 0) (equal idx 5)) "i64-vec") ((equal idx 2) "u8-vec") (t 1)))
     ((and (equal argc 3) (xa-str-in hn "secret-slot-hmac-into" "secret-slot-hkdf-iv12")) (if (fx< idx 2) 1 "str"))
     ((and (equal argc 4) (equal hn "secret-slot-hkdf-expand")) (if (equal idx 2) "str" 1))
     ((and (equal argc 2) (equal hn "secret-slot-aes128-ecb")) (if (equal idx 0) 1 "str"))
@@ -346,9 +355,14 @@
                     "rt_b_u8_vec_deinterleave" "rt_fbip_u8_vec_deinterleave"
                     "rt_b_u8_vec_interleave" "rt_fbip_u8_vec_interleave"
                     "rt_b_u8_vec_macc_u8" "rt_fbip_u8_vec_macc_u8"
-                    "rt_b_u8_vec_resample_v16" "rt_fbip_u8_vec_resample_v16") "u8-vec")
+                    "rt_b_u8_vec_resample_v16" "rt_fbip_u8_vec_resample_v16"
+                    "rt_b_u8_vec_png_unfilter_row" "rt_fbip_u8_vec_png_unfilter_row"
+                    "rt_b_u8_vec_vp8_lpf" "rt_fbip_u8_vec_vp8_lpf") "u8-vec")
     ((xa-str-in rtn "rt_b_u8_vec_resample_h" "rt_fbip_u8_vec_resample_h"
-                    "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block") "i32-vec")
+                    "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block"
+                    "rt_b_i32_vec_vp8l_xform" "rt_fbip_i32_vec_vp8l_xform"
+                    "rt_b_i32_vec_jpeg_idct8x8" "rt_fbip_i32_vec_jpeg_idct8x8") "i32-vec")
+    ((xa-str-in rtn "rt_b_i64_vec_jpeg_fdct8x8" "rt_fbip_i64_vec_jpeg_fdct8x8") "i64-vec")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
 
@@ -363,7 +377,8 @@
 ;; fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 (def xa-word-rt-kind-fact (rtn)
   (let ((k (xa-word-rt-kind rtn)))
-    (if (or (equal k "vec") (equal k "strbuf") (equal k "u8-vec") (equal k "i32-vec")) (list "kind" k) nil)))
+    (if (or (equal k "vec") (equal k "strbuf") (equal k "u8-vec") (equal k "i32-vec") (equal k "i64-vec"))
+      (list "kind" k) nil)))
 
 ;; Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 (def xa-word-rt-fix-p (rtn)
@@ -386,6 +401,8 @@
                      "rt_media_hw_probe" "rt_crc32_ieee_hw" "rt_adler32_hw"
                      "rt_r4_byte_op_hw" "rt_r4_swizzle4_hw" "rt_r4_deinterleave_hw"
                      "rt_r4_interleave_hw" "rt_r4_macc_u8_hw" "rt_r4_resample_h_hw" "rt_r4_resample_v16_hw"
+                     "rt_r5_png_unfilter_hw" "rt_r5_vp8l_xform_hw" "rt_r5_idct8x8_hw"
+                     "rt_r5_fdct8x8_hw" "rt_r5_vp8_lpf_hw"
                      "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
                      "rt_b_adler32_update" "rt_b_adler32_combine"
                      "rt_ext_bytes_len" "rt_ext_bytes_u8_at" "rt_ext_bytes_u16_at" "rt_ext_bytes_u32_at"
@@ -442,20 +459,24 @@
 (def xa-word-rt-arity5-p (rtn)
   (xa-str-in rtn "rt_b_bytes_blake2b_param" "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aead_open"
              "rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy" "rt_b_u8_vec_eq_range"
-             "rt_keccak1x_absorb_avx512" "rt_r4_swizzle4_hw" "rt_r4_macc_u8_hw"))
+             "rt_keccak1x_absorb_avx512" "rt_r4_swizzle4_hw" "rt_r4_macc_u8_hw"
+             "rt_r5_png_unfilter_hw" "rt_b_i32_vec_jpeg_idct8x8" "rt_fbip_i32_vec_jpeg_idct8x8"))
 
-;; Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+;; Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves.
 (def xa-word-rt-arity6-p (rtn)
   (xa-str-in rtn "rt_b_u8_vec_lut256" "rt_fbip_u8_vec_lut256"
              "rt_b_u8_vec_swizzle4" "rt_fbip_u8_vec_swizzle4"
              "rt_r4_byte_op_hw" "rt_r4_deinterleave_hw" "rt_r4_interleave_hw"
-             "rt_r4_resample_h_hw" "rt_r4_resample_v16_hw"))
+             "rt_r4_resample_h_hw" "rt_r4_resample_v16_hw"
+             "rt_r5_fdct8x8_hw" "rt_b_i32_vec_vp8l_xform" "rt_fbip_i32_vec_vp8l_xform"
+             "rt_b_u8_vec_vp8_lpf" "rt_fbip_u8_vec_vp8_lpf"))
 
-;; Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+;; Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins.
 (def xa-word-rt-arity7-p (rtn)
   (xa-str-in rtn "rt_b_u8_vec_deinterleave" "rt_fbip_u8_vec_deinterleave"
              "rt_b_u8_vec_interleave" "rt_fbip_u8_vec_interleave"
-             "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block"))
+             "rt_b_i32_vec_argon2_fill_block" "rt_fbip_i32_vec_argon2_fill_block"
+             "rt_b_i64_vec_jpeg_fdct8x8" "rt_fbip_i64_vec_jpeg_fdct8x8"))
 
 ;; Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
 (def xa-word-rt-arity8-p (rtn)
@@ -481,7 +502,8 @@
              "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
              "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
              "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_crc32_ieee_hw" "rt_b_adler32_update" "rt_adler32_hw"
-             "rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill"))
+             "rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill"
+             "rt_r5_vp8l_xform_hw" "rt_r5_idct8x8_hw" "rt_r5_vp8_lpf_hw"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)

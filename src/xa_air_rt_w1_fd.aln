@@ -1885,4 +1885,5 @@
           (xa-air-rt-w1f-resample-v16-routine))
     (append (xa-air-rt-w1f-r4-hw-stubs)
             (append (xa-air-rt-w1f-u8-interleave-sw-routines)
-                    (xa-air-rt-w1f-r4-entries)))))
+                    (append (xa-air-rt-w1f-r4-entries)
+                            (xa-air-rt-w1r5-routines))))))
