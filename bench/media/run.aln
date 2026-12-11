@@ -209,11 +209,19 @@
     (step "." (controlled (list (tools-cmake t0) "--build" bdir "-j" "4")))
     (step "." (controlled (list (tools-cmake t0) "--install" bdir)))))
 
-;; argv under a controlled environment: env -i keeps only a fixed PATH of the standard tool directories (the compilers
-;; and CMake are passed by absolute path) and LC_ALL=C, so no inherited variable (CFLAGS, CMAKE_TOOLCHAIN_FILE,
+;; Returns the directory containing rootless nasm/yasm (e.g. ~/.local/bin) when not in standard system dirs, or "".
+(def- local-nasm-dir () -> str (!fs-ro !exec)
+  (let* ((p (let ((n (sh/which "nasm"))) (if (not (null n)) n (let ((y (sh/which "yasm"))) (if (not (null y)) y "")))))
+         (d (if (fx> (len p) 0) (sh/dirname p) "")))
+    (if (or (fx= (len d) 0) (equal d "/usr/bin") (equal d "/bin") (equal d "/usr/local/bin")) "" d)))
+
+;; argv under a controlled environment: env -i keeps only a fixed PATH of the standard tool directories (plus a
+;; rootless nasm/yasm bin dir if present) and LC_ALL=C, so no inherited variable (CFLAGS, CMAKE_TOOLCHAIN_FILE,
 ;; CMAKE_GENERATOR, ...) can change a dependency build without changing its stamp; the stamp records env=controlled.
 (def- controlled ((argv (list str))) -> (list str) (!fs-ro !exec !try)
-  (append (list (let ((e (tool "ENV_BIN" "/usr/bin/env"))) (if (fx> (len e) 0) e "/usr/bin/env")) "-i" "PATH=/usr/local/bin:/usr/bin:/bin" "LC_ALL=C") argv))
+  (let* ((nd (local-nasm-dir))
+         (cpath (if (fx> (len nd) 0) (cat "PATH=" nd ":/usr/local/bin:/usr/bin:/bin") "PATH=/usr/local/bin:/usr/bin:/bin")))
+    (append (list (let ((e (tool "ENV_BIN" "/usr/bin/env"))) (if (fx> (len e) 0) e "/usr/bin/env")) "-i" cpath "LC_ALL=C") argv)))
 
 ;; The canonical recipe of a flavor: (project source-dir cmake-flags) for each library it builds, in build order. The
 ;; build runs exactly these flags and the stamp records them, so changing any option invalidates a cached prefix.
