@@ -265,7 +265,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - 100k warm reopen: **15.36 ms** (**9.34x** faster than heap-backed).
   - Unboxed CSR `CompactSeg` prefix + MaxScore BM25: **35x-18,799x** faster than SQLite3 FTS5 on 100k keystrokes.
   - Direct C-API durable POSIX OLTP vs SQLite3 WAL: PK read **0.66** vs `3.42 us` (**5.18x**), 50-row range **10.11** vs `22.54 us` (**2.23x**), and 1k-row batch commit **6.92** vs `15.13 ms` (**2.19x**).
-  - Persistent `ADMH-v1` HNSW: **17.4x-18.7x** faster reopen than rebuild.
+  - Persistent `ADMH-v1` HNSW: **17.4x-18.7x** faster reopen than rebuild; zero-copy `mmap` `VectorSegView` reopens in **4.96 ms** (**20.1x** faster than heap) at **2,448 KiB** anon RAM (**33.9x** lower).
   - Wasm32 `-O1` profiles: **189.3-395.4 KiB** gz9.
 
 ### AlienWeb and AlienMVC ([`ALIEN-WEB-GUIDE.md`](ALIEN-WEB-GUIDE.md), [`ALIEN-MVC-GUIDE.md`](ALIEN-MVC-GUIDE.md))
@@ -324,8 +324,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **AlienAudio:**
   - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **217 public / 217 total** Lean 4 proofs) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
-  - Direct x86-64 AVX2 vs Alien's freestanding C11 AVX2: **1.22x-1.31x** faster.
-  - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON runs **1.30x-2.10x** faster across `W1/W2/W6` (trailing on `W3_synth64` at `27.00` vs `17.38 us`), while Clang-compiled freestanding Alien C11 runs **1.54x-2.64x** faster on `W1/W2/W6` and edges `W3_synth64` (**1.01x**).
+  - Direct x86-64 AVX2/FMA beats bare C++ `-O3` on `W3_synth64` (**37.00** vs `38.86 us` SIMD / `46.48 us` scalar) and `W6_comp_lim` (**5.80** vs `6.38 us` scalar); direct Wasm32 SIMD128 beats bare C++ `-O3` Wasm across all 8 Node V8 & Bun JSC runs (**1.03x-2.83x**).
+  - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON runs **1.28x-2.58x** faster across `W1/W2/W5/W6` and hits **19.00 us** on `W3_synth64` (**1.25x** bare C++ scalar, faster than Clang-compiled Alien C11 `22.75 us`, within `5.5%` of bare C++ SIMD `18.00 us`), while freestanding Alien C11 runs **1.38x-2.84x** faster than JUCE on `W1/W2/W6`.
   - Voice vs WebRTC 1.3: **7.05x** faster AEC (`11.05` vs `77.93 us/10ms`, `59.17` vs `29.51 dB` ERLE), **1.76x-1.93x** RNN-VAD (`F1=1.0`), and **1.53x-1.82x** full APM.
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
@@ -398,7 +398,7 @@ A rigorous performance survey must also state where Alien does not yet win or de
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
   - Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), 1080p camera primitives vs AVX2 `libyuv`, and `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) still trail hand-written C/assembly loops.
 - **Extreme register pressure and strict IEEE-754 determinism:**
-  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`27.00 us`) trails Clang-compiled Alien C11 (`17.25 us`), JUCE 8.0.6 (`17.38 us`), and `-ffast-math` C++ (`13.0 us`) due to linear-scan spills and Alien's strict `-fno-fast-math` 0-ULP determinism.
+  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`19.00 us`) sits within `5.5%` of bare C++ SIMD (`18.00 us`) but still trails `-ffast-math` C++ (`13.0 us`) because Alien strictly enforces `-fno-fast-math` 0-ULP IEEE-754 determinism and inline NaN/denormal guards.
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and lazy-paging opens:**
   - Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
   - Dynamically linked C (`64.9 KB`) is smaller than static zero-libc `mini_alien` (`362.9 KB`).
