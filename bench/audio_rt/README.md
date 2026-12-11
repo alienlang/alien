@@ -193,6 +193,10 @@ cmake -S bench/audio_rt -B /tmp/adsp_juce_build -DJUCE_DIR="$JUCE_SRC"
 - `CMakeLists.juce.txt` -- headless direct-module CMake build for `bench_juce.cc` (no `juceaide`/X11/freetype).
 - `fetch_juce.aln` -- pinned SHA-256 fetcher for JUCE 8.0.6 (never committed to the repo).
 - `fetch_webrtc.aln` -- pinned SHA-256 fetcher for `webrtc-audio-processing 1.3` (atomic private-stage verify, never committed).
+- `fetch_rnnoise.aln` -- pinned SHA-256 fetcher for `xiph/rnnoise v0.1.1` (atomic private-stage verify, never committed).
+- `bench_rnnoise.cc` -- parity and interleaved real-time benchmark comparing `W8b_neural_ns` (direct x86-64/AArch64/C11) against pinned `xiph/rnnoise v0.1.1`.
+- `fetch_opus.aln` -- pinned SHA-256 fetcher for `libopus 1.5.2` and optional RFC 8251 vectors (never committed).
+- `bench_opus_ref.c`, `bench_opus.aln`, `bench_opus_dsp.cc` -- pure-Alien RFC 6716 Opus codec (`opus_compare` quality + throughput) and audited ADSP IR SIMD hot-kernel benchmarks against pinned `libopus 1.5.2`.
 - `gen_charts.aln` -- responsive mobile-friendly Light/Dark SVG generator (`docs/assets/bench/audio-rt-{mac,voice}-{light,dark}.svg`, supports `--check`).
 - `run_bench.aln` -- CLI driver that emits Alien kernels, audits freestanding `.o` files with `nm -u`, generates `audio_rt.sched` golden refs, compiles comparators, runs native/V8/JSC suites, and writes `results.json`.
 - `results.json` -- latest checked-in `[LINUX]` W1/W2/W3/W6 measurement snapshot.
