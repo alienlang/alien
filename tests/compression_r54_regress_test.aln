@@ -1,6 +1,7 @@
 ;;; Round-54 regressions for the frame and member loops of lz4, zstd and deflate gzip. Runs with
 ;;; --strict-types --caps none. main returns its marker; the *-many cases are PEAK_LIVE / ALLOC_BYTES gates.
 (import result :as res)
+(import compress_bytes :as cb)
 (import deflate :as d)
 (import zstd :as z)
 (import lz4 :as l)
@@ -135,6 +136,16 @@
          (wire (repeat-to one (fx* (len one) n))))
     (if (expect "tiny gzip members" (d/gzip-decompress wire) (repeat-to "x" n)) "COMPRESSION_R54_OK gzip-many" "FAIL")))
 
+;; Checks compress_bytes skip-frame rejects negative and overflowing offsets cleanly without raising.
+(def- skip-frame-bounds () -> bool
+  (let ((skip (hex "5f2a4d180300000058595a")))
+    (and (fx= (cb/skip-frame skip 0) 11)
+         (fx= (cb/skip-frame skip -1) -1)
+         (fx= (cb/skip-frame skip -4) -1)
+         (fx= (cb/skip-frame skip -5) -1)
+         (fx= (cb/skip-frame skip 4) -1)
+         (fx= (cb/skip-frame skip 1152921504606846975) -1))))
+
 ;; Pure functional checks (the 128 MiB and many-frame gates run as separate cases).
 (def main () -> str
-  (if (and (frame-joins) (member-joins)) "COMPRESSION_R54_OK ALL_TESTS_PASSED" "FAIL compression r54"))
+  (if (and (frame-joins) (member-joins) (skip-frame-bounds)) "COMPRESSION_R54_OK ALL_TESTS_PASSED" "FAIL compression r54"))
