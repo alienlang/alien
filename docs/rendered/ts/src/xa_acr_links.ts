@@ -5088,6 +5088,17 @@ function xaAcrLinksNurPoolCore(): unknown {
                     ],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n, sym("p")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n, [sym("+"), sym("cnt"), 1n]],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("cnt"), [sym("if"), [sym("=="), sym("b"), 0n], 1n, 0n]],
+                      [
+                        sym("xadd"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "acr_nur_bkt_act"], [sym("shl"), sym("b"), 3n]]],
+                        0n,
+                        1n
+                      ]
+                    ],
                     [sym("ret")]
                   ]
                 ]
@@ -5928,11 +5939,29 @@ function xaAcrLinksSlabHyst(): unknown {
             sym("ts"),
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_ns"]], 0n]
-          ]
+          ],
+          [sym("ms"), sym("i64"), [sym("call"), "rt_acr_mag_slot", 127520n]]
         ],
         [
           sym("if"),
           [sym("or"), [sym("=="), sym("ts"), 0n], [sym("<="), sym("pcap"), 16n]],
+          [sym("ret"), 0n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [
+              sym("<="),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_cnt"]], 0n],
+              4n
+            ],
+            [
+              sym("or"),
+              [sym("=="), sym("ms"), 0n],
+              [sym("<="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ms")], 8n], 4n]
+            ]
+          ],
           [sym("ret"), 0n]
         ],
         [
