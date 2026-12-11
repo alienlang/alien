@@ -27,11 +27,15 @@
   ;; The HKDF salt (the crypto_safe version label).
   (def bpk-kdf-salt () -> str "alien.crypto_safe.v1")
 
-  ;; The HKDF info for a domain: the GcmSiv256Key type tag, a zero byte, then the domain.
+  ;; The HKDF info for a domain: the GcmSiv256Key type tag, a zero byte, then the domain (single !strbuf).
   (def bpk-kdf-info ((domain str)) -> str
-    (cat "gcm-siv256" (bytes-byte 0) domain))
+    (let* (((sb !strbuf) (strbuf-new (fx+ 11 (len domain))))
+           ((sb !strbuf) (strbuf-push-str! sb "gcm-siv256"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-str! sb domain)))
+      (strbuf-to-str sb)))
 
-  ;; The 32-byte subkey of a 32-byte key for a non-empty domain.
+  ;; The 32-byte subkey of a 32-byte key for a non-empty domain (strictly over crypto/hkdf-sha256 per CS-3).
   (def bpk-kdf-derive ((key str) (domain str)) -> (res/Result str str)
     (cond
       ((not (fx= (len key) 32)) (res/Err (sys/os-err "ERR_ARG" "derivation key must be 32 bytes")))

@@ -21,9 +21,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WasmDesktopKernel, DesktopHostShim, mountRecoveryControls } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
 import { DesktopFsBridge, selectPinnedDesktopBackend } from '../../examples/alien_os/desktop/web/desktop_fs_bridge.mjs';
+import { AlienFsSyncBridge, mapWasmSentinel, SYNC_ATTACK_KINDS } from '../../examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs';
+import { mountFsLabPanel } from '../../examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs';
 import { OpfsPersistBackend, IdbPersistBackend, MemoryPersistBackend, crc32c } from '../../examples/alien_os/web_fs_persist.mjs';
 
 // Test-only trusted-gesture capability (production uses the default `ev instanceof Event && ev.isTrusted` check).
@@ -1319,6 +1323,368 @@ async function testRealBrowserPersistence() {
   }
 }
 
+// Minimal DOM stub for headless Node testing of mountFsLabPanel (trusted/untrusted clicks, 600ms delay, fences).
+function makeMiniDom() {
+  const mkNode = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(), className: '', textContent: '', value: '', placeholder: '', type: '',
+      disabled: false, hidden: false, dataset: {}, children: [], _listeners: new Map(), ownerDocument: null,
+      setAttribute(k, v) { this[k] = v; },
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { for (const c of cs) this.children.push(c); },
+      replaceChildren(...cs) { this.children = [...cs]; },
+      addEventListener(ev, fn) { if (!this._listeners.has(ev)) this._listeners.set(ev, []); this._listeners.get(ev).push(fn); },
+      dispatch(evName, evObj = {}) { for (const fn of (this._listeners.get(evName) || [])) fn(evObj); },
+    };
+    return node;
+  };
+  const doc = {
+    _listeners: new Map(),
+    createElement(tag) { const n = mkNode(tag); n.ownerDocument = doc; return n; },
+    addEventListener(ev, fn) { if (!this._listeners.has(ev)) this._listeners.set(ev, []); this._listeners.get(ev).push(fn); },
+    dispatch(evName, evObj = {}) { for (const fn of (this._listeners.get(evName) || [])) fn(evObj); },
+  };
+  return doc;
+}
+function findButtons(root, pred, out = []) {
+  if (root.tagName === 'BUTTON' && pred(root)) out.push(root);
+  for (const c of (root.children || [])) findButtons(c, pred, out);
+  return out;
+}
+
+// E2E 7 (Track 4 afs-live-sync-ui): Zero-sink gate, CoW snapshot/delete/rollback + cold reload,
+// 3 paused-beginWriteIntent execution-fence tests (lock->unlock, UI-only fence, confirm expiry),
+// Space 1 slot-revoke cache-retirement, Space 2 slot-revoke ephemerality across durable write + reload,
+// Space 2 durable 3:FENCE revoke + rollback non-reversal + reload, and lazy alien_fs_sync.wasm
+// (0-fetch before Tab 3, CID tamper, extra-export reject, -3n/0n post-compute atomicity, 4 exact probes, reset).
+async function testTrack4FsLabAndSyncWasm() {
+  // 1. Static zero-DOM-sink & LOC checks on both new JS modules
+  const brSrc = fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs'), 'utf8');
+  assert.ok(brSrc.split('\n').length <= 245, `desktop_fs_sync_bridge.mjs LOC ${brSrc.split('\n').length} > 245`);
+  for (const [nm, src] of [['desktop_fs_sync_bridge.mjs', brSrc], ['desktop_fs_lab_ui.mjs', uiSrc]]) {
+    assert.ok(!/(\.(innerHTML|outerHTML|insertAdjacentHTML)|document\.write|\beval\s*\(|\bnew\s+Function\s*\()/.test(src), `forbidden DOM/eval sink in ${nm}`);
+  }
+
+  // 2. CoW Snapshot -> Delete -> Time-Travel Rollback -> Cold Reload persistence
+  const be1 = new MemoryPersistBackend({ desktopMeta: true });
+  let { k, shim } = await bootLiveKernel(2000);
+  await shim.restoreFsPersistence(2100, { backend: be1, requireWebLock: false });
+  unlockLive(shim, 2200);
+  const putR = await shim.mutateFs(() => shim._afs('shim:files', 'afs_put', {
+    space_id: 2, type_bit: 32, req_cls: 3, req_sinks: 7, label: 'tt.md', tags: ['v2'], payload_hex: '68656c6c6f',
+  }));
+  assert.equal(putR.ok, true);
+  const snapR = await shim.mutateFs(() => shim._afs('shim:files', 'afs_snapshot', { space_id: 2, name: 'before-del' }));
+  assert.equal(snapR.ok, true);
+  const delR = await shim.mutateFs(() => shim._afs('shim:files', 'afs_delete', { space_id: 2, obj_id: putR.obj_id }));
+  assert.equal(delR.ok, true);
+  const qGone = shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 32 });
+  assert.ok(!qGone.rows.some((r) => r.label === 'tt.md'), 'deleted object must be absent before rollback');
+  const rbR = await shim.mutateFs(() => shim._afs('shim:files', 'afs_rollback', { space_id: 2, snap_id: snapR.snap_id }));
+  assert.equal(rbR.ok, true);
+  const qBack = shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 32 });
+  assert.ok(qBack.rows.some((r) => r.label === 'tt.md'), 'rollback must resurrect deleted object');
+  await shim.destroy();
+  // Cold reload verifies rollback survived durability
+  ({ k, shim } = await bootLiveKernel(3000));
+  await shim.restoreFsPersistence(3100, { backend: be1, requireWebLock: false });
+  unlockLive(shim, 3200);
+  const qReload = shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 32 });
+  assert.ok(qReload.rows.some((r) => r.label === 'tt.md'), 'rolled-back object must survive cold reload');
+
+  // 3. Space 1 slot-revoke cache retirement (AlienFiles open -> drops _liveRows immediately)
+  const itemsBefore = shim._fileItems();
+  assert.ok(itemsBefore.length >= 1, 'Space 1 AlienFiles should have seeded objects');
+  const insp1 = shim._afs('shim:inspector', 'afs_inspect_caps', { cap_offset: 0, cap_limit: 64, snap_offset: 0, snap_limit: 16 });
+  const sp1Slot = insp1.caps.find((c) => c.owner_dom === 3 && c.space_id === 1 && c.active);
+  assert.ok(sp1Slot, 'Space 1 dom=3 working slot must exist');
+  const armS1 = k.execHostCtrl({ op: 'host_fs_confirm_begin', action: 'revoke_slot', space_id: 1, target_slot: sp1Slot.slot_id, now_ms: shim._nextHostNowMs() });
+  assert.equal(armS1.ok, true);
+  const revS1 = k.execHostCtrl({ op: 'host_fs_revoke_slot', space_id: 1, target_slot: sp1Slot.slot_id, confirm_token: armS1.confirm_token, now_ms: shim._nextHostNowMs() });
+  assert.equal(revS1.ok, true);
+  shim.bumpUiFence('fs_revoke_slot');
+  assert.deepEqual(shim._fileItems(), [], 'AlienFiles cached Space 1 rows must immediately retire after slot revoke');
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 1, limit: 1 }).code, 'ERR_RIGHTS');
+  await shim.destroy();
+
+  // 4. Space 2 boot-local slot-revoke ephemerality across durable write on Space 1 + cold reload
+  ({ k, shim } = await bootLiveKernel(4000));
+  await shim.restoreFsPersistence(4100, { backend: be1, requireWebLock: false });
+  unlockLive(shim, 4200);
+  const insp2 = shim._afs('shim:inspector', 'afs_inspect_caps', { cap_offset: 0, cap_limit: 64, snap_offset: 0, snap_limit: 16 });
+  const sp2Slot = insp2.caps.find((c) => c.owner_dom === 3 && c.space_id === 2 && c.active);
+  assert.ok(sp2Slot, 'Space 2 dom=3 slot must be active after cold reload');
+  const armS2 = k.execHostCtrl({ op: 'host_fs_confirm_begin', action: 'revoke_slot', space_id: 2, target_slot: sp2Slot.slot_id, now_ms: shim._nextHostNowMs() });
+  const revS2 = k.execHostCtrl({ op: 'host_fs_revoke_slot', space_id: 2, target_slot: sp2Slot.slot_id, confirm_token: armS2.confirm_token, now_ms: shim._nextHostNowMs() });
+  assert.equal(revS2.ok, true);
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).code, 'ERR_RIGHTS');
+  // Durable write on Space 1 persists image after Space 2 slot revocation
+  const sp1Put = await shim.mutateFs(() => shim._afs('shim:files', 'afs_put', {
+    space_id: 1, type_bit: 1, req_cls: 3, req_sinks: 7, label: 'persist_other.txt', tags: ['p'], payload_hex: '6f6b',
+  }));
+  assert.equal(sp1Put.ok, true);
+  await shim.destroy();
+  // Cold reload must re-mint Space 2 working slot cleanly (CapTable is ephemeral / boot-local!)
+  ({ k, shim } = await bootLiveKernel(5000));
+  await shim.restoreFsPersistence(5100, { backend: be1, requireWebLock: false });
+  unlockLive(shim, 5200);
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).ok, true, 'Space 2 boot-local slot revoke must restore after cold reload');
+
+  // 5. Three paused-beginWriteIntent execution-time fencing tests (lock->unlock, UI-only fence, confirm expiry) + untrusted click & 600ms delay!
+  const bePause = new MemoryPersistBackend({ desktopMeta: true });
+  let pauseRelease = null, pauseArmed = null;
+  const origBegin = bePause.beginWriteIntent.bind(bePause);
+  bePause.beginWriteIntent = async (opts) => {
+    const r = await origBegin(opts);
+    if (pauseArmed) { const gate = pauseArmed; pauseArmed = null; await gate; }
+    return r;
+  };
+  await shim.destroy();
+  ({ k, shim } = await bootLiveKernel(6000));
+  await shim.restoreFsPersistence(6100, { backend: bePause, requireWebLock: false });
+  unlockLive(shim, 6200);
+  const doc = makeMiniDom();
+  const panel = doc.createElement('section');
+  let fetchCount = 0;
+  const syncPath = path.join(path.dirname(WASM_PATH), 'alien_fs_sync.wasm');
+  let syncWasmBytes;
+  if (fs.existsSync(syncPath)) {
+    syncWasmBytes = new Uint8Array(fs.readFileSync(syncPath));
+  } else {
+    const tmpW = path.join('/tmp', `e2e_fs_sync_${process.pid}.wasm`);
+    execFileSync(path.join(REPO_ROOT, 'build/alien'), [
+      '--target', 'wasm32-web', '--lib', '-O1', '--wasm-compact', '--wasm-strip', '--wasm-no-eh',
+      '--wasm-min-pages', '32', '--wasm-max-pages', '512', '--lib-dir', path.join(REPO_ROOT, 'lib'),
+      '--file', path.join(REPO_ROOT, 'examples/alien_os/desktop/fs_sync_wasm.aln'), '--out-obj', tmpW,
+    ]);
+    syncWasmBytes = new Uint8Array(fs.readFileSync(tmpW));
+    fs.unlinkSync(tmpW);
+  }
+  const syncCid = crypto.createHash('sha256').update(syncWasmBytes).digest('hex');
+  const fsSync = new AlienFsSyncBridge({
+    manifest: { fs_sync: { file: 'alien_fs_sync.wasm', cid: syncCid } },
+    testHarness: true,
+    fetchFn: function (u) {
+      // Safari/WebKit regression: Window.fetch throws if called with `this === AlienFsSyncBridge`!
+      assert.notEqual(this, fsSync, 'fetchFn must never be called with AlienFsSyncBridge as `this` (Safari Window.fetch)');
+      fetchCount++;
+      return Promise.resolve({ ok: true, arrayBuffer: async () => syncWasmBytes.buffer.slice(syncWasmBytes.byteOffset, syncWasmBytes.byteOffset + syncWasmBytes.byteLength) });
+    },
+  });
+  fsSync.setAuthEpoch(shim.authEpoch);
+  const ctrl = mountFsLabPanel(panel, shim, fsSync, {});
+  assert.equal(fetchCount, 0, 'cold mount + Tab 1 must perform ZERO fetches of alien_fs_sync.wasm');
+
+  // Untrusted click must be dropped and counted
+  const dropBefore = shim.input.droppedUntrusted;
+  const putBtn0 = findButtons(panel, (b) => b.textContent === '+ Put File')[0];
+  putBtn0.dispatch('click', { isTrusted: false });
+  assert.equal(shim.input.droppedUntrusted, dropBefore + 1, 'untrusted click must be dropped');
+
+  // (5a) Paused beginWriteIntent + lock -> unlock (authEpoch advance) -> zero mutation, NOT poisoned!
+  const countBefore5a = shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 32 }).total_matched;
+  pauseArmed = new Promise((r) => { pauseRelease = r; });
+  putBtn0.dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 15));
+  shim.authEpoch++; // simulates lock -> unlock session generation advance
+  pauseRelease();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(k.execHostCtrl({ op: 'host_fs_status' }).mount_phase, 'writable', '5a stale lock->unlock must clear write intent without poisoning');
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 32 }).total_matched, countBefore5a, '5a must commit zero kernel mutation');
+  assert.equal(panel.children.length, 0, '5a lock-fence cleanup must clear drawer DOM behind lock screen');
+  ctrl.refresh(); // simulates reopening drawer after re-unlock
+
+  // Switch to Tab 2 (Revoke & Caps) — STILL 0 fetches of alien_fs_sync.wasm!
+  findButtons(panel, (b) => b.textContent === 'Revoke & Caps')[0].dispatch('click', { isTrusted: true });
+  assert.equal(fetchCount, 0, 'Tab 2 must still perform ZERO fetches of alien_fs_sync.wasm');
+
+  // Arm Space 2 revoke -> verify 600ms ghost-tap guard blocks immediate click
+  const armBtns = findButtons(panel, (b) => b.textContent === 'Arm Space Revoke');
+  armBtns[1].dispatch('click', { isTrusted: true });
+  let cfBtn = findButtons(panel, (b) => b.dataset.alienConfirm === 'revoke-space')[0];
+  assert.equal(cfBtn.disabled, true, 'confirm button must start disabled for 600 ms ghost-tap guard');
+  cfBtn.dispatch('click', { isTrusted: true }); // handler enforces 600ms even if invoked directly
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).ok, true, '600ms handler guard must prevent premature revoke');
+
+  // (5b) Wait 650ms, pause beginWriteIntent, trigger UI-only fence (uiGen advance, authEpoch unchanged!) -> zero revoke, NOT poisoned!
+  await new Promise((r) => setTimeout(r, 660));
+  cfBtn = findButtons(panel, (b) => b.dataset.alienConfirm === 'revoke-space')[0];
+  assert.equal(cfBtn.disabled, false);
+  pauseArmed = new Promise((r) => { pauseRelease = r; });
+  cfBtn.dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 15));
+  ctrl.onFence('fs_mutation'); // UI-only fence: bumps uiGen WITHOUT changing authEpoch
+  pauseRelease();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(k.execHostCtrl({ op: 'host_fs_status' }).mount_phase, 'writable', '5b UI-only fence must not poison mount');
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).ok, true, '5b UI-only fence must prevent Space 2 revocation');
+
+  // (5c) Paused beginWriteIntent + confirmation deadline expiry (expiresAtMs passes during pause) -> ERR_STALE, zero revoke, NOT poisoned!
+  const panelExp = doc.createElement('section');
+  mountFsLabPanel(panelExp, shim, fsSync, { confirmDelayMs: 20, confirmTtlMs: 80 });
+  findButtons(panelExp, (b) => b.textContent === 'Revoke & Caps')[0].dispatch('click', { isTrusted: true });
+  findButtons(panelExp, (b) => b.textContent === 'Arm Space Revoke')[1].dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 30));
+  pauseArmed = new Promise((r) => { pauseRelease = r; });
+  findButtons(panelExp, (b) => b.dataset.alienConfirm === 'revoke-space')[0].dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 75)); // expiresAtMs (80ms) passes while paused in beginWriteIntent!
+  pauseRelease();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(k.execHostCtrl({ op: 'host_fs_status' }).mount_phase, 'writable', '5c paused expiry must not poison mount');
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).ok, true, '5c expired confirm inside queued callback must NOT revoke Space 2');
+
+  // (5d) Durable Space 2 3:FENCE revocation via UI + rollback non-reversal + cold reload!
+  const snapPreRev = await shim.mutateFs(() => shim._afs('shim:files', 'afs_snapshot', { space_id: 2, name: 'pre-revoke' }));
+  assert.equal(snapPreRev.ok, true);
+  const fencePre = k.execHostCtrl({ op: 'host_fs_status' }).fence_seq;
+  findButtons(panel, (b) => b.textContent === 'Arm Space Revoke')[1].dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 660));
+  findButtons(panel, (b) => b.dataset.alienConfirm === 'revoke-space')[0].dispatch('click', { isTrusted: true });
+  await new Promise((r) => setTimeout(r, 15));
+  await shim.fsBridge.runSerialized(() => {}); // deterministically wait for durable write + receipt!
+  assert.ok(k.execHostCtrl({ op: 'host_fs_status' }).fence_seq > fencePre, 'durable Space revoke must bump fence_seq');
+  assert.equal(shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 }).code, 'ERR_RIGHTS');
+  assert.equal(shim._afs('shim:files', 'afs_rollback', { space_id: 2, snap_id: snapPreRev.snap_id }).code, 'ERR_RIGHTS', 'rollback MUST NOT undo 3:FENCE Space revocation');
+  await shim.destroy();
+  // Cold reload confirms durable Space 2 revocation persists!
+  ({ k, shim } = await bootLiveKernel(7000));
+  await shim.restoreFsPersistence(7100, { backend: bePause, requireWebLock: false });
+  unlockLive(shim, 7200);
+  const inspAfter = shim._afs('shim:inspector', 'afs_inspect_caps', { cap_offset: 0, cap_limit: 64, snap_offset: 0, snap_limit: 16 });
+  assert.equal(inspAfter.spaces.find((s) => s.space_id === 2).op_revoked, true, 'durable Space 2 revocation must survive cold reload');
+  await shim.destroy();
+
+  // 6. Lazy alien_fs_sync.wasm: CID tamper, extra-export reject, sentinels, -3n/0n post-compute atomicity, 4 exact probes, reset
+  const badBytes = syncWasmBytes.slice(); badBytes[12] ^= 1;
+  const badBridge = new AlienFsSyncBridge({
+    manifest: { fs_sync: { file: 'alien_fs_sync.wasm', cid: syncCid } },
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => badBytes.buffer }),
+  });
+  await assert.rejects(() => badBridge.ensureLoaded(), /ERR_CORRUPT/, 'tampered alien_fs_sync.wasm SHA-256 must fail closed');
+  // N2 regression: execCmd resolves with structured {ok:false, code:'ERR_CORRUPT'} instead of rejecting on load failure!
+  const rBadExec = await badBridge.execCmd({ op: 'init' });
+  assert.equal(rBadExec.ok, false, 'N2: execCmd must resolve to structured error on tampered Wasm');
+  assert.equal(rBadExec.code, 'ERR_CORRUPT');
+  // Extra-export Wasm module (minimal valid 0-import module with 1 memory + 1 unexpected export "evil")
+  const extraModBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x08, 0x01, 0x04, 0x65, 0x76, 0x69, 0x6c, 0x02, 0x00]);
+  const extraCid = crypto.createHash('sha256').update(extraModBytes).digest('hex');
+  const extraBridge = new AlienFsSyncBridge({
+    manifest: { fs_sync: { file: 'alien_fs_sync.wasm', cid: extraCid } },
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => extraModBytes.buffer }),
+  });
+  await assert.rejects(() => extraBridge.ensureLoaded(), /ERR_CORRUPT/, 'extra/mismatched export set must fail closed');
+  // Negative sentinel mapping
+  assert.equal(mapWasmSentinel(-1n).code, 'ERR_ARG');
+  assert.equal(mapWasmSentinel(-3n).code, 'ERR_SIZE');
+  assert.equal(mapWasmSentinel(-4n).code, 'ERR_NOMEM');
+
+  // Full live 2-node sync via AlienFsSyncBridge (fetch happens now!)
+  const rInit = await fsSync.initDemo();
+  assert.equal(fetchCount, 1, 'alien_fs_sync.wasm must be fetched once lazily on first sync use');
+  assert.equal(rInit.ok, true);
+  assert.equal(rInit.node_a.obj_count, 3);
+  assert.equal(rInit.node_b.obj_count, 0);
+
+  // Deterministic post-compute guest-side reply-failure atomicity (raw BigInt === -3n and === 0n!)
+  const rawE = fsSync.rawExports;
+  const atomicReq = new TextEncoder().encode(JSON.stringify({ op: 'put_a', label: 'atomic.md', text: 'hello', syncable: true, max_resp_bytes: 16 }));
+  const aPtr = Number(rawE.fs_sync_req_ptr(BigInt(atomicReq.byteLength)));
+  new Uint8Array(rawE.memory.buffer, aPtr, atomicReq.byteLength).set(atomicReq);
+  assert.equal(rawE.fs_sync_cmd(BigInt(atomicReq.byteLength)), -3n, 'post-compute tight max_resp_bytes MUST return raw -3n');
+  assert.equal(rawE.fs_sync_resp_len(), 0n, 'failed fs_sync_cmd MUST leave fs_sync_resp_len() === 0n');
+  const stAfterAtom = await fsSync.fetchState();
+  assert.equal(stAfterAtom.node_a.obj_count, 3, 'failed post-compute reply must leave Node A obj_count unchanged');
+  assert.ok(!stAfterAtom.node_a.objects.some((o) => o.label === 'atomic.md'), 'atomic.md must be ABSENT after -3n reply failure');
+  // Retry exact same put_a without tight cap -> commits cleanly!
+  const rPutOk = await fsSync.putNodeA('atomic.md', 'hello', true);
+  assert.equal(rPutOk.ok, true);
+  assert.ok(rPutOk.node_a.objects.some((o) => o.label === 'atomic.md'));
+
+  // Multi-chunk Round 1 -> separated import/ACK -> Round 2 partial CID reuse -> tombstone -> 4 exact probes -> onLockFence reset!
+  const rExp1 = await fsSync.exportDelta();
+  assert.equal(rExp1.export.nodes_sent, 1);
+  assert.equal(rExp1.export.leaves_sent, 4);
+  assert.equal(rExp1.export.filtered_local_only, 1);
+  const rImp1 = await fsSync.importNodeB();
+  assert.equal(rImp1.phase, 'applied_unacked');
+  assert.equal((await fsSync.exportDelta()).code, 'ERR_PRECONDITION');
+  const rAck1 = await fsSync.ackNodeA();
+  assert.equal(rAck1.phase, 'idle');
+  assert.equal(rAck1.outbound_acked, 3);
+  const rPutR2 = await fsSync.putNodeA('r2.md', 'reuse', true);
+  assert.equal(rPutR2.ok, true);
+  const rExp2 = await fsSync.exportDelta();
+  assert.equal(rExp2.export.cids_reused, 5, 'Round 2 must reuse all 5 existing Merkle CIDs (incl. internal node)');
+  assert.equal(rExp2.export.leaves_sent, 1);
+  assert.equal(rExp2.export.nodes_sent, 0);
+  const probes = await fsSync.runAllAttackProbes();
+  assert.equal(probes.length, 4);
+  for (const p of probes) assert.equal(p.exact_match, true, `probe ${p.kind} failed exact match: ${JSON.stringify(p)}`);
+  fsSync.onLockFence();
+  assert.equal(rawE.fs_sync_resp_len(), 0n, 'onLockFence fs_sync_reset() must zero resp_len');
+  assert.equal((await fsSync.fetchState()).ready, false, 'onLockFence fs_sync_reset() must clear sandbox state');
+
+  // M1 regression: strictly monotonic authEpoch prevents ABA under interleaved onLockFence + setAuthEpoch!
+  const ep0 = fsSync.authEpoch;
+  fsSync.onLockFence(); fsSync.onLockFence();
+  const epHigh = fsSync.authEpoch;
+  assert.ok(epHigh >= ep0 + 2);
+  fsSync.setAuthEpoch(1); // lower host value must NEVER move bridge epoch backwards!
+  assert.ok(fsSync.authEpoch > epHigh, 'setAuthEpoch must be strictly monotonic (no ABA wrap-back)');
+
+  // M2 regression: Wasm trap discards poisoned instance and next call cleanly re-instantiates from cached verified module!
+  let instCount = 0;
+  const trapBridge = new AlienFsSyncBridge({
+    manifest: { fs_sync: { file: 'alien_fs_sync.wasm', cid: syncCid } },
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => syncWasmBytes.buffer.slice(syncWasmBytes.byteOffset, syncWasmBytes.byteOffset + syncWasmBytes.byteLength) }),
+    instantiateFn: async (mod) => {
+      instCount++;
+      const inst = await WebAssembly.instantiate(mod, {});
+      if (instCount === 1) {
+        return { exports: { ...inst.exports, fs_sync_cmd: () => { throw new WebAssembly.RuntimeError('simulated OOM trap'); } } };
+      }
+      return inst;
+    },
+  });
+  const rTrap = await trapBridge.initDemo();
+  assert.equal(rTrap.ok, false);
+  assert.equal(rTrap.code, 'ERR_STATE');
+  assert.equal(trapBridge.loaded, false, 'M2: Wasm trap must discard poisoned instance');
+  const rRecover = await trapBridge.initDemo();
+  assert.equal(rRecover.ok, true, 'M2: next call must cleanly re-instantiate from cached verified module');
+  assert.equal(instCount, 2, 'M2: verified re-instantiation occurred after trap');
+  assert.equal(trapBridge.loaded, true);
+
+  // L6 regression: rawExports is hidden unless testHarness === true
+  const prodBridge = new AlienFsSyncBridge({ manifest: { fs_sync: { file: 'alien_fs_sync.wasm', cid: syncCid } } });
+  assert.equal(prodBridge.rawExports, null, 'L6: rawExports must be null outside testHarness');
+
+  // Mobile Safari regression: unlock syncs watchdog_ms & 250 ms tickHost() keeps live mode alive past 1,500 ms without false lock!
+  const beTick = new MemoryPersistBackend({ desktopMeta: true });
+  ({ k, shim } = await bootLiveKernel(10000));
+  await shim.restoreFsPersistence(10100, { backend: beTick, requireWebLock: false });
+  // Simulate user taking 5 seconds on lock screen before unlocking!
+  unlockLive(shim, 15200);
+  // Advance 1,600 ms in 250 ms tickHost() steps (like startTickTimer(250)): must stay unlocked and afs_put must succeed!
+  let simT = 15200;
+  shim._nextHostNowMs = (minMs) => (shim._lastHostNowMs = Math.max(minMs || simT, shim._lastHostNowMs + 1));
+  for (let i = 0; i < 7; i++) { simT += 250; const tr = shim.tickHost(); assert.equal(tr.ok, true); assert.equal(shim.locked, false); }
+  simT += 50;
+  const rAfterTicks = await shim.mutateFs(() => shim._afs('shim:files', 'afs_put', {
+    space_id: 2, type_bit: 32, req_cls: 3, req_sinks: 7, label: 'after_idle.md', tags: ['t'], payload_hex: '6f6b',
+  }));
+  assert.equal(rAfterTicks.ok, true, 'live afs_put must succeed after 5s lock-screen pause + 1.75s ticked idle');
+  // Genuine >1,000 ms unticked stall must STILL trigger the real kernel watchdog lock fence!
+  simT += 1500;
+  const rStall = shim._afs('shim:files', 'afs_query', { space_id: 2, limit: 1 });
+  assert.equal(shim.locked, true, 'genuine >1000 ms unticked stall must still fire kernel watchdog lock fence');
+  assert.equal(rStall, null, 'fenced delivery must drop response on watchdog lock');
+  await shim.destroy();
+
+  console.log('[PASS] Node E2E 7 (Track 4 afs-live-sync-ui): zero-sink, CoW rollback+reload, 3 paused-queue fences, Space 1/2 slot & Space 3:FENCE revoke, lazy alien_fs_sync.wasm -3n/0n atomicity, M1/M2/L6, watchdog-tick, partial CID reuse & 4 exact probes');
+}
+
 async function main() {
   if (BROWSER_ONLY) { await testRealBrowserPersistence(); return; }
   await testAbiAllowlist();
@@ -1327,6 +1693,7 @@ async function main() {
   await testKernelFences();
   await testBridgeAndBackendHardening();
   await testPeakMemory();
+  await testTrack4FsLabAndSyncWasm();
   const ran = await testRealBrowserPersistence();
   console.log(ran ? '[PASS] desktop_fs_sync_e2e: ALL Node v24 Wasm32 persistence & crash-recovery checks + real-browser persistence gate passed'
     : '[PASS] desktop_fs_sync_e2e: ALL Node v24 Wasm32 persistence & crash-recovery checks passed (real-browser gate skipped)');
