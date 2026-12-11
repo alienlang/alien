@@ -59,10 +59,8 @@
 
   ;; Default output cap of the decoders without an explicit limit: 16 MiB.
   (def default-max-out-bytes () -> i64 16777216)
-
   ;; Error text of every decoder whose output would pass its cap.
   (def- limit-msg () -> str "deflate: output exceeds limit")
-
   ;; Error text for input that ends inside a block.
   (def- eof-msg () -> str "deflate: unexpected end of stream")
 
@@ -413,10 +411,12 @@
   ;; Cold slow-path state bundled into one pointer to keep inf-codes down to 9 parameters.
   (struct InfTail (cx DeflateCtx) (n i64) (fin bool) (lim i64))
 
-  ;; Enter fast branchless bit-cursor loop from (pos, bb, bc) state.
+  ;; Enter fast branchless bit-cursor loop from (pos, bb, bc) state (refines lt/dt to i32-vec for LUT BCE).
   (defmacro enter-inf-codes (src n pos bc out cx olen lim lt dt fin)
-    `(inf-codes ,src (fxshl (fx- ,n 7) 3) (fx- (fxshl ,pos 3) ,bc) ,out ,olen (fx- ,lim 262)
-                ,lt ,dt (make-inftail ,cx ,n ,fin ,lim)))
+    `(let ((lt# ,lt) (dt# ,dt))
+       (if (and (i32-vecp lt#) (i32-vecp dt#))
+         (inf-codes ,src (fxshl (fx- ,n 7) 3) (fx- (fxshl ,pos 3) ,bc) ,out ,olen (fx- ,lim 262) lt# dt# (make-inftail ,cx ,n ,fin ,lim))
+         (inf-fail "deflate: invalid huffman table"))))
 
   ;; Leave fast bit-cursor loop back to (pos, bb, bc) state for checked tail / EOB / long-code handling.
   (def- exit-inf-slow ((src str) (bp i64) (out !strbuf) (olen i64)
