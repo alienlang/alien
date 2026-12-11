@@ -1015,8 +1015,14 @@
         s
         r))))
 
-;; Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`.
+;; Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins` (`fpd` = 0 wrapper).
 (def xa-be-a64-peep-copy-prop (ins copy-m)
+  (xa-be-a64-peep-copy-prop-fpd ins copy-m 0))
+
+;; Forward-propagate active register copies from `copy-m` into read-only GPR operands of `ins`, preserving stored value
+;; registers of frame stores (through `x29`, `x17` far-frame addresses, or any `fpd` x29-derived base) so cold-safepoint
+;; save/reload plans keep exact register identity.
+(def xa-be-a64-peep-copy-prop-fpd (ins copy-m fpd)
   (if (null copy-m)
     ins
     (let ((op (car ins)))
@@ -1078,7 +1084,8 @@
            (if (and (fx= na a) (fx= nb b) (fx= nc c)) ins (list op (nth 1 ins) na nb nc))))
         ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b)
          (let* ((a (nth 1 ins)) (b (nth 2 ins))
-                (na (if (fx= b 29) a (xa-be-a64-peep-cp-reg a copy-m)))
+                (fp-base (or (xa-be-a64-peep-fpd-src-p b fpd) (fx= b 17)))
+                (na (if fp-base a (xa-be-a64-peep-cp-reg a copy-m)))
                 (nb (xa-be-a64-peep-cp-reg b copy-m)))
            (if (and (fx= na a) (fx= nb b)) ins (list op na nb (nth 3 ins)))))
         ((str-rx str-rw str-rh str-rb)
@@ -1092,8 +1099,9 @@
            (if (or (fx= na a) (fx= na rd)) ins (list 'adr-str-x na rd (nth 3 ins)))))
         (stp-off
          (let* ((a (nth 1 ins)) (b (nth 2 ins)) (c (nth 3 ins))
-                (na (if (fx= c 29) a (xa-be-a64-peep-cp-reg a copy-m)))
-                (nb (if (fx= c 29) b (xa-be-a64-peep-cp-reg b copy-m)))
+                (fp-base (or (xa-be-a64-peep-fpd-src-p c fpd) (fx= c 17)))
+                (na (if fp-base a (xa-be-a64-peep-cp-reg a copy-m)))
+                (nb (if fp-base b (xa-be-a64-peep-cp-reg b copy-m)))
                 (nc (xa-be-a64-peep-cp-reg c copy-m)))
            (if (and (fx= na a) (fx= nb b) (fx= nc c)) ins (list 'stp-off na nb nc (nth 4 ins)))))
         ((ldp-off stp-d-off ldp-d-off stp-q-off ldp-q-off)
