@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **188** Lean 4 proof files prove **9,836 public / 12,312 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **190** Lean 4 proof files prove **9,886 public / 12,413 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -675,20 +675,26 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 105
-  - **Total Theorems:** 112
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 15 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard}.aln` + 105 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot bounds G-P4, rollback & ghost replay G-P5, 3D projection near-plane G-P6, P2P packet bounds G-P7, AudioWorklet synth64 G-P8, 6-DOF camera/ring bounds G-P9, cross-ISA lockstep G-P10, AGMP v2 reactive bounds G-P11, WebGL2 Z-buffer/point-light G-P12, Metal Z32/GLES3 depth-stencil & native audio/gamepad guards G-P13, and multi-game signed AGMP1 remote & PWA icon/accessibility guards G-P14; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 120
+  - **Total Theorems:** 127
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 17 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard,studio_replay_guard,wasm_iv32_guard}.aln` + 120 Init-only theorems covering G-P1..G-P16 including Studio timeline scrubber/telemetry/GIF bounds G-P15 and Wasm32 b32/tiv32 hoist & differential-oracle bounds G-P16; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
   - **Files:** 13
   - **Public Theorems:** 169
   - **Total Theorems:** 210
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, stateful `lib/os_vault_v2_sm.aln`, and 7 PQ hybrid roots `PQ-0..PQ-6` of `lib/os_vault_pq_access.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md), [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md), and [AlienKey v2.1 PQ Hybrid Amendment](ALIEN-OS-VAULT-V2-PQ-DESIGN.md))
+- **AlienTouch (Extracted):**
+  - **Directory / Files:** [`bench/verify/touch/`](../bench/verify/touch/) (`TouchExtracted`, `TouchExtractedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 35
+  - **Total Theorems:** 86
+  - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **188**
-  - **Public Theorems:** **9,836**
-  - **Total Theorems:** **12,312**
+  - **Files:** **190**
+  - **Public Theorems:** **9,886**
+  - **Total Theorems:** **12,413**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
