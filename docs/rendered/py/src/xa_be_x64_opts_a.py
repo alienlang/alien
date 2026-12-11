@@ -1047,6 +1047,7 @@ def xa_be_x64_lv_try_mov_next(ins, op, rem, o0, l0, out, out_lives, lbl_to_bid, 
         elif ((al_num_eq(op, 11) or al_num_eq(op, 12)) and
             al_num_eq(nth(1, ins), r) and
             al_num_eq((l0 & 65536), 0) and
+            (not (pairp(rem) and al_num_eq(head(head(rem)), 15) and al_num_eq(nth(1, head(rem)), r))) and
             al_truthy((
                 lambda disp:
                     xa_be_x64_i32_fits(disp)
@@ -1166,7 +1167,7 @@ def xa_be_x64_lv_retarget_scan(ins, r, xs, ls, touched, steps, mid_rev, lbl_to_b
 
 # Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 # returning `(list nlive new-out new-lives)` or nil.
-def xa_be_x64_lv_try_mov_next2(ins, op, o0, o1, l1, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+def xa_be_x64_lv_try_mov_next2(ins, op, rem, o0, o1, l1, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
     op0 = head(o0)
     dst = (nth(1, o1) if pairp(o1) else -1)
     r = (nth(2, o1) if pairp(o1) else -1)
@@ -1180,6 +1181,7 @@ def xa_be_x64_lv_try_mov_next2(ins, op, o0, o1, l1, out, out_lives, lbl_to_bid, 
         al_num_eq((l1 & al_wrap((1 << (r & 63)))), 0) and
         (al_num_eq(op, 11) or al_num_eq(op, 12)) and
         al_num_eq(nth(1, ins), r) and
+        (not (pairp(rem) and al_num_eq(head(head(rem)), 15) and al_num_eq(nth(1, head(rem)), r))) and
         al_num_eq((l1 & 65536), 0) and
         (al_num_eq(op0, 1) or al_num_eq(op0, 2) or al_num_eq(op0, 4) or al_num_eq(op0, 14)) and
         (not al_num_eq(nth(1, o0), r)) and
@@ -1799,7 +1801,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                         return xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r, local_slot_m)
                     else:
                         mv2 = (
-                            xa_be_x64_lv_try_mov_next2(ins, op, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+                            xa_be_x64_lv_try_mov_next2(ins, op, rem, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                             if pairp(tail(out))
                             else None
                         )

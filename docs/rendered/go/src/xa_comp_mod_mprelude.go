@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 219 fns, 0 structs | 38 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 39 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4100,10 +4100,9 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, facts a
 	}
 }
 
-// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
-// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
+// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
 // !caps: (!jit !io !try)
-func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
+func xaDumpAirMirSexpChunks(forms any, m4bP any, o2 any) any {
 	cmod0 := func() any { if alTruthy(m4bP) { return xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true) }; return xaAirPrepCmod(forms, "all", nil, nil, true, o2, nil, nil) }()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -4143,44 +4142,53 @@ func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
 			return "\"air\""
 		}
 	}()
-	return xaCat5(
-		xaCat5("(", xaBeX64MirDumpRoot(), " ", modeStr, alCat("\n", sh)),
+	return []any{
+		xaCat5("(", xaBeX64MirDumpRoot(), " ", modeStr, "\n"),
+		sh,
 		"\n",
 		sl,
 		"\n",
-		xaCat3(smir, xaBeX64MirDumpRtAir(lmod), ")\n"),
+		smir,
+		xaBeX64MirDumpRtAir(lmod),
+		")\n",
+	}
+}
+
+// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string.
+// !caps: (!jit !io !try)
+func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
+	cs := xaDumpAirMirSexpChunks(forms, m4bP, o2)
+	return xaCat5(
+		xaCat3(nth(0, cs), nth(1, cs), nth(2, cs)),
+		nth(3, cs),
+		nth(4, cs),
+		nth(5, cs),
+		alCat(nth(6, cs), nth(7, cs)),
 	)
 }
 
 // Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirMirTo(forms any, outPath any) any {
-	src := xaDumpAirMirSexpCore(forms, nil, nil)
-	_ = writeFile(outPath, src)
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, nil, nil))
 }
 
 // Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirMirO2To(forms any, outPath any) any {
-	src := xaDumpAirMirSexpCore(forms, nil, true)
-	_ = writeFile(outPath, src)
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, nil, true))
 }
 
 // Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirM4bMirTo(forms any, outPath any) any {
-	src := xaDumpAirMirSexpCore(forms, true, nil)
-	_ = writeFile(outPath, src)
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, true, nil))
 }
 
 // Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirM4bMirO2To(forms any, outPath any) any {
-	_ = writeFile(outPath, xaDumpAirMirSexpCore(forms, true, true))
-	return "OK"
+	return xaDumpAirA64Write(outPath, xaDumpAirMirSexpChunks(forms, true, true))
 }
 
 // Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.

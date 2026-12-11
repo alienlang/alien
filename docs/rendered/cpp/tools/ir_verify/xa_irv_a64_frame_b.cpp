@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -523,9 +523,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::tuple<int64_t, int64_t> xav_a64_sa_loadw(int64_t b, int64_t off, int64_t w, int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t p4, int64_t p5, int64_t spm, int64_t tcm, auto tc, auto sp_sa, int64_t sp_unk, int64_t sp_rel, auto sp_off, int64_t tc_probe);
 [[nodiscard]] int64_t xav_a64_spm_pack(int64_t spm31, int64_t z0, int64_t wr, int64_t z11, int64_t okw);
 [[nodiscard]] bool xav_a64_gc_inst_has_fix_fact_p(auto clauses);
+[[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi);
 [[nodiscard]] XaiIntIntMap xav_a64_gc_del_mask(std::vector<AlVal> ks, XaiIntIntMap cs, int64_t wm);
 [[nodiscard]] std::tuple<std::vector<AlVal>, AlMap> xav_a64_gc_push_lbls(std::vector<AlVal> lbls, std::vector<AlVal> st, XaiStrIntMap l2b, std::vector<AlVal> wl, AlMap in_m);
-[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_mod_loop(std::vector<AlVal> fents, auto lmod, AlMap cfgm, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf);
+[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_mod_loop(std::vector<AlVal> fents, auto lmod, AlMap cfgm, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf);
 
 /// Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
 /// (xav-a64-dead-spill-p) marks its stack word (eslots bit 4), a call-clobbered-dead own-stack spill marks
@@ -5083,38 +5084,64 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when every `ret` in `blks` returns a single proven-fixnum in `fvars` and every `tailcall` stays in `cand`.
+/// Return `t` when every parameter/return type in AIR-L return-type list `rtys` is `"val"` (so return index == GPR `x0..x7`).
 // local
-[[nodiscard]] bool xav_a64_gc_fn_rets_fix_blks_p(auto blks, XaiStrSet fvars, XaiStrSet cand) {
-  if (!al_is_pair(blks)) {
+[[nodiscard]] bool xav_a64_gc_all_val_rtys_p(auto rtys) {
+  if (!al_is_pair(rtys)) {
     return true;
+  } else if (al_equal(xav_air_id(al_head(rtys)), "val")) {
+    return xav_a64_gc_all_val_rtys_p(al_tail(rtys));
+  } else {
+    return false;
+  }
+}
+
+/// Compute 8-bit proven-fixnum bitmask (`x0..x7`) of `ret`/`ret.u` operands `args` given proven-fixnum SSA set `fvars`.
+// local
+[[nodiscard]] int64_t xav_a64_gc_ret_args_fix_mask(auto args, int64_t i, XaiStrSet fvars, int64_t acc) {
+  if ((!al_is_pair(args)) || (i >= int64_t{8})) {
+    return acc;
+  } else {
+    const auto arg = al_head(args);
+    const auto is_fx = al_or(
+      (al_is_pair(arg) && al_equal(xav_air_id(al_head(arg)), "i")),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto vn = xav_air_id(arg);
+          return (al_is_str(vn) && al_has(fvars, vn));
+        }();
+      }
+    );
+    return xav_a64_gc_ret_args_fix_mask(
+      al_tail(args),
+      al_fx_add(i, int64_t{1}),
+      fvars,
+      al_if(al_truthy(is_fx), [&]() { return (acc | xav_bit(i)); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Intersect 8-bit proven-fixnum return bitmask (`x0..x7`) across every `ret`/`tailcall` terminator in `blks`.
+// local
+[[nodiscard]] int64_t xav_a64_gc_fn_rets_fix_mask(auto blks, XaiStrSet fvars, XaiStrIntMap cand, int64_t acc) {
+  if ((!al_is_pair(blks)) || (acc == int64_t{0})) {
+    return acc;
   } else {
     const auto b = al_head(blks);
     if (!(al_is_pair(b) &&
       al_equal(xav_air_id(al_head(b)), "block") &&
       (xav_list_len(b) >= int64_t{4}))) {
-      return xav_a64_gc_fn_rets_fix_blks_p(al_tail(blks), fvars, cand);
+      return xav_a64_gc_fn_rets_fix_mask(al_tail(blks), fvars, cand, acc);
     } else {
       const auto tm = xav_a64_gc_last_elem(al_tail(al_tail(al_tail(b))));
       const auto top = al_if(al_is_pair(tm), [&]() { return xav_air_id(al_head(tm)); }, [&]() { return ""; });
       if (al_equal(top, "ret") || al_equal(top, "ret.u")) {
-        if ((xav_list_len(tm) == int64_t{2}) &&
-          al_truthy([&]() -> AlVal {
-            const auto arg = al_nth(int64_t{1}, tm);
-            return al_or(
-              (al_is_pair(arg) && al_equal(xav_air_id(al_head(arg)), "i")),
-              [&]() -> AlVal {
-                return [&]() -> AlVal {
-                  const auto vn = xav_air_id(arg);
-                  return (al_is_str(vn) && al_has(fvars, vn));
-                }();
-              }
-            );
-          }())) {
-          return xav_a64_gc_fn_rets_fix_blks_p(al_tail(blks), fvars, cand);
-        } else {
-          return false;
-        }
+        return xav_a64_gc_fn_rets_fix_mask(
+          al_tail(blks),
+          fvars,
+          cand,
+          (acc & xav_a64_gc_ret_args_fix_mask(al_tail(tm), int64_t{0}, fvars, int64_t{0}))
+        );
       } else if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) {
         const auto tc = [&]() -> AlVal {
           if (al_is_pair(al_tail(tm)) &&
@@ -5125,67 +5152,78 @@ template <typename C> inline auto al_reverse(const C& xs) {
             return "";
           }
         }();
-        if (al_has(cand, tc)) {
-          return xav_a64_gc_fn_rets_fix_blks_p(al_tail(blks), fvars, cand);
-        } else {
-          return false;
-        }
+        return xav_a64_gc_fn_rets_fix_mask(
+          al_tail(blks),
+          fvars,
+          cand,
+          (acc & al_map_get_or(cand, tc, int64_t{0}))
+        );
       } else if (al_equal(top, "tailcall.rt") || al_equal(top, "tailcall.clo")) {
-        return false;
+        return int64_t{0};
       } else {
-        return xav_a64_gc_fn_rets_fix_blks_p(al_tail(blks), fvars, cand);
+        return xav_a64_gc_fn_rets_fix_mask(al_tail(blks), fvars, cand, acc);
       }
     }
   }
 }
 
-/// Collect all AIR-L function names in `afns` as the initial optimistic set for greatest-fixpoint fixnum-return proof.
+/// Collect all AIR-L functions with `val` or all-`val` MV return signature mapped to initial optimistic mask `255` for GFP.
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_air_fn_names(auto afns, XaiStrSet acc) {
+[[nodiscard]] XaiStrIntMap xav_a64_gc_air_fn_masks(auto afns, XaiStrIntMap acc) {
   if (!al_is_pair(afns)) {
     return acc;
   } else {
     const auto f = al_head(afns);
-    const auto fnm = al_if((al_is_pair(f) && al_is_pair(al_tail(f))), [&]() { return xav_air_id(al_nth(int64_t{1}, f)); }, [&]() { return nullptr; });
-    return xav_a64_gc_air_fn_names(
+    const auto fnm = al_if((al_is_pair(f) && (xav_list_len(f) >= int64_t{6})), [&]() { return xav_air_id(al_nth(int64_t{1}, f)); }, [&]() { return nullptr; });
+    const auto rtys = al_if((al_is_pair(f) && (xav_list_len(f) >= int64_t{6})), [&]() { return al_nth(int64_t{4}, f); }, [&]() { return nullptr; });
+    const auto ok = al_or(
+      al_equal(xav_air_id(rtys), "val"),
+      [&]() -> AlVal {
+        return (al_is_pair(rtys) && xav_a64_gc_all_val_rtys_p(rtys));
+      }
+    );
+    return xav_a64_gc_air_fn_masks(
       al_tail(afns),
-      al_if(al_is_str(fnm), [&]() { return al_put(acc, fnm, true); }, [&]() { return acc; })
+      al_if((al_is_str(fnm) && al_truthy(ok)), [&]() { return al_put(acc, fnm, int64_t{255}); }, [&]() { return acc; })
     );
   }
 }
 
-/// One greatest-fixpoint pruning pass over `afns`, dropping any function whose `ret`/`tailcall` escapes `cand`.
+/// One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_gfp_fixret_pass(auto afns, XaiStrSet cand, XaiStrSet acc) {
+[[nodiscard]] std::tuple<XaiStrIntMap, bool> xav_a64_gc_gfp_fixret_pass(auto afns, XaiStrIntMap cand, XaiStrIntMap acc, bool chg) {
   if (!al_is_pair(afns)) {
-    return acc;
+    return std::make_tuple(acc, chg);
   } else {
     const auto f = al_head(afns);
     if (al_is_pair(f) && (xav_list_len(f) >= int64_t{5})) {
       const auto fnm = xav_air_id(al_nth(int64_t{1}, f));
-      const auto blks = al_tail(al_tail(al_tail(al_tail(f))));
-      if (al_is_str(fnm) && al_has(cand, fnm)) {
+      const auto old = al_if(al_is_str(fnm), [&]() { return al_map_get_or(cand, fnm, int64_t{0}); }, [&]() { return int64_t{0}; });
+      if (old > int64_t{0}) {
+        const auto blks = al_tail(al_tail(al_tail(al_tail(f))));
         const auto fvars = xav_a64_gc_fn_fix_vars_blks(
           blks,
           xav_a64_gc_fn_fix_vars_params(al_nth(int64_t{2}, f), AlMap{})
         );
+        const auto nm = (old & xav_a64_gc_fn_rets_fix_mask(blks, fvars, cand, old));
         return xav_a64_gc_gfp_fixret_pass(
           al_tail(afns),
           cand,
-          al_if(xav_a64_gc_fn_rets_fix_blks_p(blks, fvars, cand), [&]() { return al_put(acc, fnm, true); }, [&]() { return acc; })
+          al_if((nm > int64_t{0}), [&]() { return al_put(acc, fnm, nm); }, [&]() { return acc; }),
+          (chg || (!(nm == old)))
         );
       } else {
-        return xav_a64_gc_gfp_fixret_pass(al_tail(afns), cand, acc);
+        return xav_a64_gc_gfp_fixret_pass(al_tail(afns), cand, acc, chg);
       }
     } else {
-      return xav_a64_gc_gfp_fixret_pass(al_tail(afns), cand, acc);
+      return xav_a64_gc_gfp_fixret_pass(al_tail(afns), cand, acc, chg);
     }
   }
 }
 
-/// Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles like scan16 -> scan4 -> scan-scalar -> scan16).
+/// Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles across single & multi-value returns).
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_gfp_fixret_loop(auto afns, XaiStrSet cand, int64_t rem) {
+[[nodiscard]] XaiStrIntMap xav_a64_gc_gfp_fixret_loop(auto afns, XaiStrIntMap cand, int64_t rem) {
   if ((rem <= int64_t{0}) || (al_len(cand) == int64_t{0})) {
     if (rem <= int64_t{0}) {
       return AlMap{};
@@ -5193,12 +5231,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return cand;
     }
   } else {
-    const auto nxt = xav_a64_gc_gfp_fixret_pass(afns, cand, AlMap{});
-    if (al_len(nxt) == al_len(cand)) {
+    const auto [nxt, chg] = xav_a64_gc_gfp_fixret_pass(afns, cand, AlMap{}, false);
+    if (!al_truthy(chg)) {
       return nxt;
     } else {
       return xav_a64_gc_gfp_fixret_loop(afns, nxt, al_fx_sub(rem, int64_t{1}));
     }
+  }
+}
+
+/// Merge verified `(facts fix)` direct call targets (bit 0 = `x0`) into 8-bit fixnum return mask map `acc`.
+// local
+[[nodiscard]] XaiStrIntMap xav_a64_gc_merge_fixcalls(std::vector<AlVal> ks, XaiStrIntMap acc) {
+  if (al_list_empty(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    return xav_a64_gc_merge_fixcalls(
+      al_tail(ks),
+      al_put(acc, k, (al_map_get_or(acc, k, int64_t{0}) | int64_t{1}))
+    );
   }
 }
 
@@ -5216,9 +5268,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Map verified AIR-L fixnum-returning function names in `air-fix` onto MIR labels of `fents`.
+/// Map verified AIR-L 8-bit fixnum-return masks in `air-fix` onto MIR labels of `fents`.
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_map_fixret_mir(std::vector<AlVal> fents, XaiStrSet air_fix, XaiStrSet acc) {
+[[nodiscard]] XaiStrIntMap xav_a64_gc_map_fixret_mir(std::vector<AlVal> fents, XaiStrIntMap air_fix, XaiStrIntMap acc) {
   if (al_list_empty(fents)) {
     return acc;
   } else {
@@ -5226,25 +5278,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto mnm = al_if((al_is_pair(fe) && al_is_str(al_nth(int64_t{0}, fe))), [&]() { return al_nth(int64_t{0}, fe); }, [&]() { return nullptr; });
     const auto ev = al_if((al_is_pair(fe) && (xav_list_len(fe) >= int64_t{7})), [&]() { return al_nth(int64_t{6}, fe); }, [&]() { return nullptr; });
     const auto anm = al_if((al_is_pair(ev) && al_eq(al_head(ev), al_sym("ev"))), [&]() { return xav_t2_find_air_fn_tag(ev); }, [&]() { return nullptr; });
-    const auto hit = ((al_is_str(anm) && al_has(air_fix, anm)) || (al_is_str(mnm) && al_has(air_fix, mnm)));
+    const auto m = [&]() -> AlVal {
+      if (al_is_str(anm) && al_has(air_fix, anm)) {
+        return al_get(air_fix, anm);
+      } else if (al_is_str(mnm) && al_has(air_fix, mnm)) {
+        return al_get(air_fix, mnm);
+      } else {
+        return int64_t{0};
+      }
+    }();
     return xav_a64_gc_map_fixret_mir(
       al_tail(fents),
       air_fix,
-      al_if((al_truthy(hit) && al_is_str(mnm)), [&]() { return al_put(acc, mnm, true); }, [&]() { return acc; })
+      al_if(((m > int64_t{0}) && al_is_str(mnm)), [&]() { return al_put(acc, mnm, m); }, [&]() { return acc; })
     );
   }
 }
 
-/// Build set of MIR labels in `mir-fns` proven to return fixnums in verified AIR-L module `lmod`.
+/// Build map `mir-name -> 8-bit x0..x7 fixnum return mask` over `mir-fns` from verified AIR-L module `lmod`.
 // local
-[[nodiscard]] XaiStrSet xav_a64_gc_local_fixret(std::vector<AlVal> mir_fns, auto lmod) {
+[[nodiscard]] XaiStrIntMap xav_a64_gc_local_fixret(std::vector<AlVal> mir_fns, auto lmod) {
   if (!al_is_pair(lmod)) {
     return AlMap{};
   } else {
     const auto afns = xav_t2_lmod_funcs(lmod);
-    const auto c0 = xav_a64_gc_air_fn_names(afns, AlMap{});
-    const auto gfp = xav_a64_gc_gfp_fixret_loop(afns, c0, al_fx_add(al_len(c0), int64_t{2}));
-    const auto af = xav_a64_gc_scan_fixcalls_fns(afns, gfp);
+    const auto c0 = xav_a64_gc_air_fn_masks(afns, AlMap{});
+    const auto gfp = xav_a64_gc_gfp_fixret_loop(
+      afns,
+      c0,
+      al_fx_add(al_fx_mul(al_len(c0), int64_t{8}), int64_t{4})
+    );
+    const auto fcs = xav_a64_gc_scan_fixcalls_fns(afns, AlMap{});
+    const auto af = xav_a64_gc_merge_fixcalls(al_map_keys(fcs), gfp);
     if (al_len(af) == int64_t{0}) {
       return AlMap{};
     } else {
@@ -5803,7 +5868,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Compute post-call `xav-a64-gc-mk` state after checking R1/R4 at a `bl`/`blr` instruction `ins`.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_gc_step_call(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_gc_step_call(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf, std::string fn_name, int64_t idx) {
   const auto op = al_head(ins);
   const auto tgt = al_if(al_eq(op, al_sym("bl")), [&]() { return xav_i1(ins); }, [&]() { return nullptr; });
   const auto is_gc = (!(al_eq(op, al_sym("bl")) && xav_a64_gc_nogc_call_p(tgt, sn, ln)));
@@ -5818,7 +5883,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto sp_rel = al_fx_sub(al_at_c<0>(st), al_at_c<2>(st));
   const auto bad_sl = al_if((al_truthy(is_gc) && (hn > int64_t{0})), [&]() { return xav_a64_gc_bad_slot(int64_t{-16}, gc_lo, sl); }, [&]() { return int64_t{0}; });
   const auto bad_rr = al_if(al_truthy(is_gc), [&]() { return xav_a64_gc_bad_rootreg(int64_t{19}, rr); }, [&]() { return int64_t{-1}; });
-  const auto bad_cs = al_if((al_truthy(is_gc) && al_truthy(need_hdr)), [&]() { return xav_a64_gc_bad_csroot(int64_t{19}, cd, csl, gc_lo); }, [&]() { return int64_t{-1}; });
+  const auto bad_cs = al_if(al_truthy(is_gc), [&]() { return xav_a64_gc_bad_csroot(int64_t{19}, cd, csl, gc_lo); }, [&]() { return int64_t{-1}; });
   const auto tname = al_if(al_is_str(tgt), [&]() { return tgt; }, [&]() { return "<indirect>"; });
   if (al_truthy(is_gc) && al_truthy(need_hdr) && ((!al_truthy(fr)) || (hn < int64_t{0}))) {
     return std::make_tuple(false, st, al_cat(fn_name, "@", al_str(idx), ": R4 violation: GC-capable call ", tname, " without counted frame header [x29-8]"));
@@ -5851,7 +5916,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     );
     const auto nfx1 = (al_at_c<5>(st) & (int64_t{262143} ^ int64_t{-1}));
     const auto pfix0 = (al_at_c<14>(st) & (int64_t{262143} ^ int64_t{-1}));
-    const auto pfix1 = al_if((al_is_str(tgt) && (xav_a64_gc_rt_fix_ret_p(tgt) || al_has(lf, tgt))), [&]() { return (pfix0 | int64_t{1}); }, [&]() { return pfix0; });
+    const auto fmask = al_if(al_is_str(tgt), [&]() { return ((xav_a64_gc_rt_fix_ret_p(tgt) ? int64_t{1} : int64_t{0}) | (al_map_get_or(lf, tgt, int64_t{0}) & int64_t{255})); }, [&]() { return int64_t{0}; });
+    const auto pfix1 = (pfix0 | fmask);
     const auto am1 = [&]() -> AlVal {
       if (al_truthy(is_gc)) {
         if (al_truthy(is_alloc)) {
@@ -5951,6 +6017,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sl
     );
     const auto csl1 = xav_a64_gc_inval_cs(al_map_keys(csl), csl, lo, hi);
+    const auto om1 = xav_a64_gc_orrm_kill_stk(al_map_keys(al_at_c<15>(st)), al_at_c<15>(st), lo, hi);
     return std::make_tuple(true, xav_a64_gc_mk(
       al_at_c<0>(st),
       al_truthy(al_at_c<1>(st)),
@@ -5967,7 +6034,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_at_c<12>(st),
       al_at_c<13>(st),
       al_at_c<14>(st),
-      al_at_c<15>(st)
+      om1
     ), "");
   } else if (al_eq(op, al_sym("stp-off"))) {
     const auto r0 = xav_i1(ins);
@@ -6033,6 +6100,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }();
       const auto sl1 = al_put(sl0, lo, k0);
       const auto sl2 = al_if((al_truthy(hdr_at1) && (nhn >= int64_t{0})), [&]() { return sl1; }, [&]() { return al_put(sl1, al_fx_add(lo, int64_t{8}), k1); });
+      const auto om0 = xav_a64_gc_orrm_kill_stk(al_map_keys(al_at_c<15>(st)), al_at_c<15>(st), lo, hi);
+      const auto om1 = al_if(((r0 >= int64_t{0}) && (r0 < int64_t{31}) && (lo <= int64_t{-16}) && (!(r0 == r1))), [&]() { return al_put(om0, al_fx_add(r0, int64_t{512}), lo); }, [&]() { return om0; });
+      const auto om2 = [&]() -> AlVal {
+        if ((!(al_truthy(hdr_at1) && (nhn >= int64_t{0}))) &&
+          (r1 >= int64_t{0}) &&
+          (r1 < int64_t{31}) &&
+          (al_fx_add(lo, int64_t{8}) <= int64_t{-16})) {
+          return al_put(om1, al_fx_add(r1, int64_t{512}), al_fx_add(lo, int64_t{8}));
+        } else {
+          return om1;
+        }
+      }();
       return std::make_tuple(true, xav_a64_gc_mk(
         al_at_c<0>(st),
         al_truthy(al_at_c<1>(st)),
@@ -6049,7 +6128,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_at_c<12>(st),
         al_at_c<13>(st),
         al_at_c<14>(st),
-        al_at_c<15>(st)
+        om2
       ), "");
     }
   } else {
@@ -6103,6 +6182,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
         }
       }();
       const auto sl1 = al_if((al_truthy(is_hdr) && (nhn >= int64_t{0})), [&]() { return sl0; }, [&]() { return al_put(sl0, lo, ks); });
+      const auto om0 = xav_a64_gc_orrm_kill_stk(al_map_keys(al_at_c<15>(st)), al_at_c<15>(st), lo, hi);
+      const auto om1 = [&]() -> AlVal {
+        if ((!(al_truthy(is_hdr) && (nhn >= int64_t{0}))) &&
+          (rs >= int64_t{0}) &&
+          (rs < int64_t{31}) &&
+          (lo <= int64_t{-16})) {
+          return al_put(om0, al_fx_add(rs, int64_t{512}), lo);
+        } else {
+          return om0;
+        }
+      }();
       return std::make_tuple(true, xav_a64_gc_mk(
         al_at_c<0>(st),
         al_truthy(al_at_c<1>(st)),
@@ -6119,13 +6209,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_at_c<12>(st),
         al_at_c<13>(st),
         al_at_c<14>(st),
-        al_at_c<15>(st)
+        om1
       ), "");
     }
   }
 }
 
-/// Drop any `orr-m` entry whose key is `rd` (or `rd + 64` for fp-derived offset) or whose input mask mentions `rd`.
+/// Drop any `orr-m` entry whose key is `rd` (or `rd + 64`/`rd + 256`/`rd + 512`) or whose input mask mentions `rd`.
 // local
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill(std::vector<AlVal> ks, XaiIntIntMap om, int64_t wm) {
   if (al_list_empty(ks)) {
@@ -6134,7 +6224,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto k = al_head(ks);
     const auto v = al_get(om, k);
     const auto hit = [&]() -> AlVal {
-      if ((k >= int64_t{64}) && (k < int64_t{95})) {
+      if ((k >= int64_t{512}) && (k < int64_t{543})) {
+        return (!((wm & xav_bit(al_fx_sub(k, int64_t{512}))) == int64_t{0}));
+      } else if ((k >= int64_t{256}) && (k < int64_t{287})) {
+        return ((!((wm & xav_bit(al_fx_sub(k, int64_t{256}))) == int64_t{0})) ||
+          (!((wm & xav_bit(v)) == int64_t{0})));
+      } else if ((k >= int64_t{64}) && (k < int64_t{95})) {
         return (!((wm & xav_bit(al_fx_sub(k, int64_t{64}))) == int64_t{0}));
       } else if ((k >= int64_t{0}) && (k < int64_t{31})) {
         return ((!((wm & xav_bit(k)) == int64_t{0})) || (!((wm & v) == int64_t{0})));
@@ -6150,7 +6245,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
+// local
+[[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi) {
+  if (al_list_empty(ks)) {
+    return om;
+  } else {
+    const auto k = al_head(ks);
+    const auto w = al_get(om, k);
+    const auto hit = ((k >= int64_t{512}) && (k < int64_t{543}) && (w < hi) && (al_fx_add(w, int64_t{8}) > lo));
+    return xav_a64_gc_orrm_kill_stk(
+      al_tail(ks),
+      al_if(al_truthy(hit), [&]() { return al_del(om, k); }, [&]() { return om; }),
+      lo,
+      hi
+    );
+  }
+}
+
 /// Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
+/// When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
+/// if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_gc_upd_gpr(std::vector<AlVal> st, int64_t rd, bool is_tag, bool is_nfx, bool is_pfix, bool is_alloc, AlVal cval, int64_t cfxm, int64_t cinv) {
   if ((rd < int64_t{0}) || (rd >= int64_t{31})) {
@@ -6163,6 +6278,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto cs = al_if(al_truthy(fixnump(cval)), [&]() { return al_put(al_at_c<9>(st), rd, cval); }, [&]() { return al_del(al_at_c<9>(st), rd); });
     const auto cd = al_if(((rd >= int64_t{19}) && (rd <= int64_t{22})), [&]() { return (al_at_c<10>(st) | xav_bit(al_fx_sub(rd, int64_t{19}))); }, [&]() { return al_at_c<10>(st); });
     const auto om = xav_a64_gc_orrm_kill(al_map_keys(al_at_c<15>(st)), al_at_c<15>(st), xav_bit(rd));
+    const auto keep_gpr_ci = ((cfxm == int64_t{0}) &&
+      (cinv == int64_t{-2}) &&
+      (al_at_c<13>(st) >= int64_t{0}) &&
+      (!(rd == al_at_c<13>(st))) &&
+      ((al_at_c<12>(st) & xav_bit(rd)) == int64_t{0}));
+    const auto ncfxm = al_if(al_truthy(keep_gpr_ci), [&]() { return al_at_c<12>(st); }, [&]() { return cfxm; });
+    const auto ncinv = al_if(al_truthy(keep_gpr_ci), [&]() { return al_at_c<13>(st); }, [&]() { return cinv; });
     return xav_a64_gc_mk(
       al_at_c<0>(st),
       al_truthy(al_at_c<1>(st)),
@@ -6176,8 +6298,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       cs,
       cd,
       al_at_c<11>(st),
-      cfxm,
-      cinv,
+      ncfxm,
+      ncinv,
       pfix,
       om
     );
@@ -6194,7 +6316,145 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto cs = al_at_c<9>(st0);
   const auto pfix = al_at_c<14>(st0);
   const auto om = al_at_c<15>(st0);
-  if (al_eq(op, al_sym("neg-r"))) {
+  if (al_eq(op, al_sym("and-r-lsl")) ||
+    al_eq(op, al_sym("and-r-lsr")) ||
+    al_eq(op, al_sym("and-r-asr"))) {
+    const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
+    const auto rm = xav_i3(ins);
+    const auto sh = xav_i4(ins);
+    if (!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(rn)) &&
+      al_truthy(fixnump(rm)) &&
+      al_truthy(fixnump(sh)))) {
+      return st0;
+    } else {
+      const auto is_pf = al_or(
+        xav_a64_gc_reg_pfix_p(rn, pfix),
+        [&]() -> AlVal {
+          return al_and(
+            al_eq(op, al_sym("and-r-lsl")),
+            [&]() -> AlVal {
+              return ((sh >= int64_t{3}) || xav_a64_gc_reg_pfix_p(rm, pfix));
+            }
+          );
+        }
+      );
+      return xav_a64_gc_upd_gpr(
+        st0,
+        rd,
+        al_truthy(is_pf),
+        false,
+        al_truthy(is_pf),
+        false,
+        nullptr,
+        int64_t{0},
+        int64_t{-2}
+      );
+    }
+  } else if (al_eq(op, al_sym("orr-r-lsl")) ||
+    al_eq(op, al_sym("eor-r-lsl")) ||
+    al_eq(op, al_sym("add-r-lsl")) ||
+    al_eq(op, al_sym("sub-r-lsl"))) {
+    const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
+    const auto rm = xav_i3(ins);
+    const auto sh = xav_i4(ins);
+    if (!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(rn)) &&
+      al_truthy(fixnump(rm)) &&
+      al_truthy(fixnump(sh)))) {
+      return st0;
+    } else {
+      const auto is_pf = al_and(
+        xav_a64_gc_reg_pfix_p(rn, pfix),
+        [&]() -> AlVal {
+          return ((sh >= int64_t{3}) || xav_a64_gc_reg_pfix_p(rm, pfix));
+        }
+      );
+      return xav_a64_gc_upd_gpr(
+        st0,
+        rd,
+        al_truthy(is_pf),
+        false,
+        al_truthy(is_pf),
+        false,
+        nullptr,
+        int64_t{0},
+        int64_t{-2}
+      );
+    }
+  } else if (al_eq(op, al_sym("bic-r")) ||
+    al_eq(op, al_sym("bic-r-lsl")) ||
+    al_eq(op, al_sym("bic-r-lsr")) ||
+    al_eq(op, al_sym("bic-r-asr"))) {
+    const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
+    if (!(al_truthy(fixnump(rd)) && al_truthy(fixnump(rn)))) {
+      return st0;
+    } else {
+      const auto is_pf = xav_a64_gc_reg_pfix_p(rn, pfix);
+      return xav_a64_gc_upd_gpr(
+        st0,
+        rd,
+        al_truthy(is_pf),
+        false,
+        al_truthy(is_pf),
+        false,
+        nullptr,
+        int64_t{0},
+        int64_t{-2}
+      );
+    }
+  } else if (al_eq(op, al_sym("madd")) || al_eq(op, al_sym("msub"))) {
+    const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
+    const auto rm = xav_i3(ins);
+    const auto ra = xav_i4(ins);
+    if (!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(rn)) &&
+      al_truthy(fixnump(rm)) &&
+      al_truthy(fixnump(ra)))) {
+      return st0;
+    } else {
+      const auto is_pf = al_and(
+        xav_a64_gc_reg_pfix_p(ra, pfix),
+        [&]() -> AlVal {
+          return (xav_a64_gc_reg_pfix_p(rn, pfix) || xav_a64_gc_reg_pfix_p(rm, pfix));
+        }
+      );
+      return xav_a64_gc_upd_gpr(
+        st0,
+        rd,
+        al_truthy(is_pf),
+        false,
+        al_truthy(is_pf),
+        false,
+        nullptr,
+        int64_t{0},
+        int64_t{-2}
+      );
+    }
+  } else if (al_eq(op, al_sym("lslv"))) {
+    const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
+    if (!(al_truthy(fixnump(rd)) && al_truthy(fixnump(rn)))) {
+      return st0;
+    } else {
+      const auto is_pf = xav_a64_gc_reg_pfix_p(rn, pfix);
+      return xav_a64_gc_upd_gpr(
+        st0,
+        rd,
+        al_truthy(is_pf),
+        false,
+        al_truthy(is_pf),
+        false,
+        nullptr,
+        int64_t{0},
+        int64_t{-2}
+      );
+    }
+  } else if (al_eq(op, al_sym("neg-r"))) {
     const auto rd = xav_i1(ins);
     const auto rn = xav_i2(ins);
     if (!(al_truthy(fixnump(rd)) && al_truthy(fixnump(rn)))) {
@@ -6435,7 +6695,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           );
         }
       );
-      return xav_a64_gc_upd_gpr(
+      const auto s1 = xav_a64_gc_upd_gpr(
         st0,
         rd,
         al_truthy(tag_p),
@@ -6446,6 +6706,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         int64_t{-2}
       );
+      if (al_truthy(is_fp) &&
+        (w <= int64_t{-16}) &&
+        ((w & int64_t{7}) == int64_t{0}) &&
+        (rd >= int64_t{0}) &&
+        (rd < int64_t{31})) {
+        return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{512}), w));
+      } else {
+        return s1;
+      }
     }
   } else if (al_eq(op, al_sym("ldp-off"))) {
     const auto r0 = xav_i1(ins);
@@ -6487,7 +6756,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }();
       const auto p0 = al_and(is_fp, [&]() -> AlVal { return ((w0 < int64_t{16}) && (sk0 == int64_t{3})); });
       const auto p1 = al_and(is_fp, [&]() -> AlVal { return ((w1 < int64_t{16}) && (sk1 == int64_t{3})); });
-      return xav_a64_gc_upd_gpr(
+      const auto s1 = xav_a64_gc_upd_gpr(
         xav_a64_gc_upd_gpr(
           st0,
           r0,
@@ -6508,6 +6777,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         int64_t{-2}
       );
+      const auto om0 = al_at_c<15>(s1);
+      const auto om1 = [&]() -> AlVal {
+        if (al_truthy(is_fp) &&
+          (w0 <= int64_t{-16}) &&
+          ((w0 & int64_t{7}) == int64_t{0}) &&
+          (r0 >= int64_t{0}) &&
+          (r0 < int64_t{31}) &&
+          (!(r0 == r1))) {
+          return al_put(om0, al_fx_add(r0, int64_t{512}), w0);
+        } else {
+          return om0;
+        }
+      }();
+      const auto om2 = [&]() -> AlVal {
+        if (al_truthy(is_fp) &&
+          (w1 <= int64_t{-16}) &&
+          ((w1 & int64_t{7}) == int64_t{0}) &&
+          (r1 >= int64_t{0}) &&
+          (r1 < int64_t{31})) {
+          return al_put(om1, al_fx_add(r1, int64_t{512}), w1);
+        } else {
+          return om1;
+        }
+      }();
+      return al_put(s1, int64_t{15}, om2);
     }
   } else {
     const auto wm = (xav_a64_gpr_write_mask(ins) & int64_t{1073741823});
@@ -6619,7 +6913,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto keep_ci = ((!(rd == al_at_c<13>(st0))) && ((al_at_c<12>(st0) & xav_bit(rd)) == int64_t{0}));
       const auto ncfxm = al_if(al_truthy(keep_ci), [&]() { return al_at_c<12>(st0); }, [&]() { return int64_t{0}; });
       const auto ncinv = al_if(al_truthy(keep_ci), [&]() { return al_at_c<13>(st0); }, [&]() { return int64_t{-2}; });
-      return xav_a64_gc_upd_gpr(
+      const auto orig = al_if(((rs >= int64_t{0}) && (rs < int64_t{31}) && al_has(om, al_fx_add(rs, int64_t{256}))), [&]() { return al_get(om, al_fx_add(rs, int64_t{256})); }, [&]() { return rs; });
+      const auto s1 = xav_a64_gc_upd_gpr(
         st0,
         rd,
         xav_a64_gc_reg_tag_p(rs, rr),
@@ -6638,6 +6933,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ncfxm,
         ncinv
       );
+      const auto [is_fp, boff] = [&]() -> std::tuple<AlVal, AlVal> {
+        if (al_truthy(al_at_c<1>(st0)) && (rd >= int64_t{0}) && (rd < int64_t{31})) {
+          return xav_a64_gc_fp_base(rs, st0);
+        } else {
+          return std::make_tuple(nullptr, int64_t{0});
+        }
+      }();
+      if (al_truthy(is_fp)) {
+        return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{64}), boff));
+      } else if ((rd >= int64_t{0}) &&
+        (rd < int64_t{31}) &&
+        (orig >= int64_t{0}) &&
+        (orig < int64_t{31}) &&
+        (!(rd == orig))) {
+        return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{256}), orig));
+      } else {
+        return s1;
+      }
     }
   } else if (al_eq(op, al_sym("csel"))) {
     const auto rd = xav_i1(ins);
@@ -6746,12 +7059,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else if (al_eq(op, al_sym("ubfm"))) {
     const auto rd = xav_i1(ins);
+    const auto rn = xav_i2(ins);
     const auto ir = xav_i3(ins);
     const auto is = xav_i4(ins);
-    if (!(al_truthy(fixnump(rd)) && al_truthy(fixnump(ir)) && al_truthy(fixnump(is)))) {
+    if (!(al_truthy(fixnump(rd)) &&
+      al_truthy(fixnump(rn)) &&
+      al_truthy(fixnump(ir)) &&
+      al_truthy(fixnump(is)))) {
       return st0;
     } else {
-      const auto fxp = xav_a64_gc_ubfm_fix_p(ir, is);
+      const auto fxp = al_or(
+        xav_a64_gc_ubfm_fix_p(ir, is),
+        [&]() -> AlVal {
+          return ((ir == al_fx_add(is, int64_t{1})) &&
+            (is >= int64_t{0}) &&
+            (is <= int64_t{62}) &&
+            xav_a64_gc_reg_pfix_p(rn, pfix));
+        }
+      );
       return xav_a64_gc_upd_gpr(
         st0,
         rd,
@@ -6810,16 +7135,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         int64_t{-2}
       );
-      if (al_truthy(al_at_c<1>(st0)) &&
+      const auto is_fp_op = al_and(
+        al_at_c<1>(st0),
+        [&]() -> AlVal {
+          return ((rd >= int64_t{0}) &&
+            (rd < int64_t{31}) &&
+            (al_eq(op, al_sym("add-i")) ||
+              al_eq(op, al_sym("sub-i")) ||
+              al_eq(op, al_sym("add-i12")) ||
+              al_eq(op, al_sym("sub-i12"))));
+        }
+      );
+      const auto [is_fp, boff] = [&]() -> std::tuple<AlVal, AlVal> {
+        if (al_truthy(is_fp_op)) {
+          return xav_a64_gc_fp_base(rn, st0);
+        } else {
+          return std::make_tuple(nullptr, int64_t{0});
+        }
+      }();
+      if (al_truthy(is_fp)) {
+        return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{64}), al_if((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_sub(boff, imm); }, [&]() { return al_fx_add(boff, imm); })));
+      } else if (al_truthy(imm8) &&
+        (!al_truthy(rn_am)) &&
         (rd >= int64_t{0}) &&
-        (rd < int64_t{31}) &&
-        (al_eq(op, al_sym("add-i")) ||
-          al_eq(op, al_sym("sub-i")) ||
-          al_eq(op, al_sym("add-i12")) ||
-          al_eq(op, al_sym("sub-i12")))) {
-        const auto [is_fp, boff] = xav_a64_gc_fp_base(rn, st0);
-        if (al_truthy(is_fp)) {
-          return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{64}), al_if((al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12"))), [&]() { return al_fx_sub(boff, imm); }, [&]() { return al_fx_add(boff, imm); })));
+        (rd < int64_t{26}) &&
+        (rn >= int64_t{0}) &&
+        (rn < int64_t{26}) &&
+        (!(al_has(om, al_fx_add(rn, int64_t{64}))))) {
+        const auto orig = al_if(al_has(om, al_fx_add(rn, int64_t{256})), [&]() { return al_get(om, al_fx_add(rn, int64_t{256})); }, [&]() { return rn; });
+        if ((orig >= int64_t{0}) && (orig < int64_t{26}) && (!(rd == orig))) {
+          return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(rd, int64_t{256}), orig));
         } else {
           return s1;
         }
@@ -6834,7 +7179,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_gc_step_inst(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string> xav_a64_gc_step_inst(std::vector<AlVal> ins, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf, std::string fn_name, int64_t idx) {
   const auto op = al_head(ins);
   const auto rr = al_at_c<4>(st);
   const auto nfx = al_at_c<5>(st);
@@ -7183,7 +7528,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Step instructions `[i, lim)` of one basic block for R1-R4 GC-root verification.
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, bool> xav_a64_gc_step_blk(std::vector<AlVal> imap, int64_t i, int64_t lim, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf, std::string fn_name) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, bool> xav_a64_gc_step_blk(std::vector<AlVal> imap, int64_t i, int64_t lim, std::vector<AlVal> st, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf, std::string fn_name) {
   if (i >= lim) {
     return std::make_tuple(true, st, "", false);
   } else {
@@ -7246,10 +7591,63 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm` is proven fixnum: tagged, non-nfx, and pfix).
+/// Expand fixnum-proven bitmask `rm` across live exact register copies (`om[256+rd] == rs` implies `reg[rd] == reg[rs]`).
+// local
+[[nodiscard]] int64_t xav_a64_gc_expand_copies(std::vector<AlVal> ks, XaiIntIntMap om, int64_t rm, int64_t acc) {
+  if (al_list_empty(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    if ((k >= int64_t{256}) && (k < int64_t{287})) {
+      const auto rd = al_fx_sub(k, int64_t{256});
+      const auto rs = al_get(om, k);
+      const auto bd = xav_bit(rd);
+      const auto bs = xav_bit(rs);
+      const auto hit = ((!((rm & bd) == int64_t{0})) || (!((rm & bs) == int64_t{0})));
+      return xav_a64_gc_expand_copies(
+        al_tail(ks),
+        om,
+        rm,
+        al_if(al_truthy(hit), [&]() { return (acc | (bd | bs)); }, [&]() { return acc; })
+      );
+    } else {
+      return xav_a64_gc_expand_copies(al_tail(ks), om, rm, acc);
+    }
+  }
+}
+
+/// Upgrade tagged stack slots aliased to a newly proven-fixnum register (`om[512+r] == off`) to slot kind `3` (`pfix`).
+// local
+[[nodiscard]] XaiIntIntMap xav_a64_gc_refine_fx_slots(std::vector<AlVal> ks, XaiIntIntMap om, int64_t okm, XaiIntIntMap sl) {
+  if (al_list_empty(ks)) {
+    return sl;
+  } else {
+    const auto k = al_head(ks);
+    if ((k >= int64_t{512}) &&
+      (k < int64_t{543}) &&
+      (!((okm & xav_bit(al_fx_sub(k, int64_t{512}))) == int64_t{0}))) {
+      const auto w = al_get(om, k);
+      const auto sk = al_map_get_or(sl, w, int64_t{2});
+      return xav_a64_gc_refine_fx_slots(
+        al_tail(ks),
+        om,
+        okm,
+        al_if((sk == int64_t{1}), [&]() { return al_put(sl, w, int64_t{3}); }, [&]() { return sl; })
+      );
+    } else {
+      return xav_a64_gc_refine_fx_slots(al_tail(ks), om, okm, sl);
+    }
+  }
+}
+
+/// Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm`, its live reg copies, and aliased tagged stack slots).
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_gc_refine_fx(std::vector<AlVal> st, int64_t rm) {
-  const auto okm = (rm & ((al_at_c<6>(st) | int64_t{1006632960}) ^ int64_t{-1}));
+  const auto om = al_at_c<15>(st);
+  const auto ks = al_map_keys(om);
+  const auto rm1 = xav_a64_gc_expand_copies(ks, om, rm, rm);
+  const auto rm2 = xav_a64_gc_expand_copies(ks, om, rm1, rm1);
+  const auto okm = (rm2 & ((al_at_c<6>(st) | int64_t{1040187392}) ^ int64_t{-1}));
   if (okm == int64_t{0}) {
     return st;
   } else {
@@ -7262,14 +7660,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_at_c<5>(st) & (okm ^ int64_t{-1})),
       al_at_c<6>(st),
       al_at_c<7>(st),
-      al_at_c<8>(st),
+      xav_a64_gc_refine_fx_slots(ks, om, okm, al_at_c<8>(st)),
       al_at_c<9>(st),
       al_at_c<10>(st),
       al_at_c<11>(st),
       int64_t{0},
       int64_t{-2},
       (al_at_c<14>(st) | okm),
-      al_at_c<15>(st)
+      om
     );
   }
 }
@@ -7324,7 +7722,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Worklist CFG fixpoint for AArch64 GC-root value-kind R1-R4 verification on one function.
 // local
-[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_wl(std::vector<AlVal> wl, AlMap in_m, std::vector<AlVal> bmap, std::vector<AlVal> imap, XaiStrIntMap l2b, std::vector<AlVal> jtbls, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf, std::string fn_name, int64_t steps, int64_t lim) {
+[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_wl(std::vector<AlVal> wl, AlMap in_m, std::vector<AlVal> bmap, std::vector<AlVal> imap, XaiStrIntMap l2b, std::vector<AlVal> jtbls, int64_t meta_ngc, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf, std::string fn_name, int64_t steps, int64_t lim) {
   if (al_list_empty(wl)) {
     return std::make_tuple(true, "OK");
   } else if (steps >= lim) {
@@ -7556,7 +7954,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent`.
 // local
-[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_fn(std::vector<AlVal> fent, auto lmod, auto cfg, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf) {
+[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_fn(std::vector<AlVal> fent, auto lmod, auto cfg, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf) {
   const auto fn_name = al_nth(int64_t{0}, fent);
   const auto meta_ngc = al_nth(int64_t{1}, fent);
   const auto insts = al_nth(int64_t{4}, fent);
@@ -7608,7 +8006,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Loop verifying every function in `fents` under `xav-a64-gc-verify-fn`.
 // local
-[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_mod_loop(std::vector<AlVal> fents, auto lmod, AlMap cfgm, XaiStrSet sn, XaiStrSet ln, XaiStrSet lf) {
+[[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_mod_loop(std::vector<AlVal> fents, auto lmod, AlMap cfgm, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf) {
   if (al_list_empty(fents)) {
     return std::make_tuple(true, "OK");
   } else {

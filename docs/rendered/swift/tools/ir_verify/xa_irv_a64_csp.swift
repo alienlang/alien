@@ -2152,6 +2152,8 @@ private func xavA64CspRename(_ st: [Any], _ pairs: [Any], _ gcs: [AnyHashable: A
                     return m
                 } else if (pairp(xavA64CspTnames(fr)) && xavA64CspTokHasP(x, xavA64CspTnames(fr).0)) {
                     return m.merging([pr.0: tn(pr)]) { _, new in new }
+                } else if (pairp(fr) && fr.0 == "k" && x == fr) {
+                    return m.merging([pr.0: tn(pr)]) { _, new in new }
                 } else if (pairp(fr) && fr.0 == "c" && xavA64CspGcSafeP(x, fr.1)) {
                     return m.merging([pr.0: tn(pr)]) { _, new in new }
                 } else if (pairp(fr) && fr.0 == "sel" && xavA64CspSelMatchP(x, fr.1, gcs) != nil) {

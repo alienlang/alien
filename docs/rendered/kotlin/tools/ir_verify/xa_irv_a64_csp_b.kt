@@ -423,6 +423,18 @@ private fun xavA64CspArgRen(`as`: Any?, ps: List<Any?>, acc: List<Any?>, ax: Lis
                             Pair(Pair(Pair("v", fa), Pair("v", tp)), Pair(Pair(Pair("w", fa), Pair("w", tp)), acc0))
                         }
                     }
+                } else if (pairp(`as`.first) &&
+                    `as`.first.first == "i" &&
+                    pairp(`as`.first.second) &&
+                    fixnump(cadr(`as`.first)) != null) {
+                    val al = ax[3]
+                    val tp = xavA64CspRoot(al, ps.first.first, 16L)
+                    val sl = ax[6].getOrDefault(ps.first.first, -1L)
+                    if (!(sl == -1L)) {
+                        Pair(Pair(sl, Pair(Pair("k", cadr(`as`.first)), Pair("v", tp))), acc)
+                    } else {
+                        acc
+                    }
                 } else {
                     acc
                 }

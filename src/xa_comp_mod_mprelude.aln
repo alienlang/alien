@@ -2444,9 +2444,8 @@
           (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
             (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
-;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
-;; stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
-(def xa-dump-air-mir-sexp-core (forms m4b-p o2) (!jit !io !try)
+;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
+(def xa-dump-air-mir-sexp-chunks (forms m4b-p o2) (!jit !io !try)
   (let* ((cmod0 (if m4b-p
                   (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t)
                   (xa-air-prep-cmod forms "all" nil nil t o2 nil nil)))
@@ -2476,35 +2475,30 @@
              (m4b-p (if o2 "\"air-m4b-o2\"" "\"air-m4b\""))
              (o2 "\"air-o2\"")
              (t "\"air\""))))
-    (xa-cat5
-      (xa-cat5 "(" (xa-be-x64-mir-dump-root) " " mode-str (cat "\n" sh))
-      "\n"
-      sl
-      "\n"
-      (xa-cat3 smir (xa-be-x64-mir-dump-rt-air lmod) ")\n"))))
+    (list
+      (xa-cat5 "(" (xa-be-x64-mir-dump-root) " " mode-str "\n")
+      sh "\n" sl "\n" smir (xa-be-x64-mir-dump-rt-air lmod) ")\n")))
+
+;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string.
+(def xa-dump-air-mir-sexp-core (forms m4b-p o2) (!jit !io !try)
+  (let ((cs (xa-dump-air-mir-sexp-chunks forms m4b-p o2)))
+    (xa-cat5 (xa-cat3 (nth 0 cs) (nth 1 cs) (nth 2 cs)) (nth 3 cs) (nth 4 cs) (nth 5 cs) (cat (nth 6 cs) (nth 7 cs)))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 (def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-mir-sexp-core forms nil nil))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-mir-sexp-chunks forms nil nil)))
 
 ;; Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
 (def xa-dump-air-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-mir-sexp-core forms nil t))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-mir-sexp-chunks forms nil t)))
 
 ;; Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
 (def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit !io !try)
-  (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
-         (_ (write-file out-path src)))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-mir-sexp-chunks forms t nil)))
 
 ;; Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
 (def xa-dump-air-m4b-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
-  (let ((_ (write-file out-path (xa-dump-air-mir-sexp-core forms t t))))
-    "OK"))
+  (xa-dump-air-a64-write out-path (xa-dump-air-mir-sexp-chunks forms t t)))
 
 ;; Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
 (def xa-dump-air-a64-inst (ins)

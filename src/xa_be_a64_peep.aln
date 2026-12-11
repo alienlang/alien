@@ -495,7 +495,7 @@
         ((and (eq op 'mov-rr) (pairp ins1) (xa-be-a64-peep-dead-mov-p ins ins1))
          (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m acc t))
         ((and (eq op 'mov-rr) (pairp ins1) (fx< (nth 1 ins) 31) (fx< (nth 2 ins) 31)
-              (not (fx= (nth 1 ins) 29)) (not (fx= (nth 1 ins) (nth 2 ins)))
+              (not (fx= (nth 1 ins) 29)) (not (fx= (nth 1 ins) 9)) (not (fx= (nth 1 ins) (nth 2 ins)))
               (let ((fmo (or (xa-be-a64-peep-fold-mov-op (nth 1 ins) (nth 2 ins) ins1)
                              (xa-be-a64-peep-fold-mov-mem (nth 1 ins) (nth 2 ins) ins1 (cdr rest)))))
                 (not (null fmo))))
@@ -2696,8 +2696,8 @@
             (jr (if c0 (xa-be-a64-ev-run-of hs j0) nil))
             (j (cond (alias-p -1) ((not c0) j0) ((null jr) -1) (t (xa-be-a64-ev-last-free v (nth 1 jr) (nth 2 jr) claimed))))
             (src (if alias-p (xa-be-a64-ev-copy-src ins) nil))
-            ;; the anchors of the value in the duplicates of its position (copy `K` code computing it again)
-            (dsa (if (or (null d0) (xa-be-a64-ev-call-op-p op) (not (null src)) (fx= pass 1)) nil
+            ;; the anchors of the value in the duplicates of its position (copy `K` code computing it again; never on identity copy ops)
+            (dsa (if (or (null d0) (xa-be-a64-ev-call-op-p op) (not (null (xa-be-a64-ev-copy-src ins))) (fx= pass 1)) nil
                    (let ((x (get (at bind 11) (cons (at o 0) (at o 1))))) (if (null x) nil x))))
             (anch0 (cond
                      ((null d0) nil)
@@ -2737,7 +2737,8 @@
       (if (and (xa-be-a64-ev-dup-p o) (fx> (at o 3) 0))
         (let* ((e (xa-be-a64-ev-same-run own j n o))
                (ins (xa-be-a64-ev-air-ins afn (at o 0) (at o 1)))
-               (ds (if (or (null ins) (xa-be-a64-ev-term-p afn (at o 0) (at o 1))) nil (xa-air-inst-dsts ins)))
+               (ds (if (or (null ins) (xa-be-a64-ev-term-p afn (at o 0) (at o 1))
+                           (not (null (xa-be-a64-ev-copy-src ins)))) nil (xa-air-inst-dsts ins)))
                (ja (if (pairp ds) (xa-be-a64-ev-last-nonaddr v j e) -1))
                (r (if (fx>= ja 0) (xa-be-a64-ev-anchor-reg (at v ja) "") ""))
                (k (cons (at o 0) (at o 1))))

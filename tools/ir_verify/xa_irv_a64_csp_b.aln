@@ -205,7 +205,14 @@
              (let ((a1 (cons (cons sl (cons (cons 'v fa) (cons 'v tp))) (cons (cons sl (cons (cons 'w fa) (cons 'w tp))) acc0))))
                (if uniq (cons (cons (cons 'v fa) (cons 'v tp)) (cons (cons (cons 'w fa) (cons 'w tp)) a1)) a1)))
             (t (cons (cons (cons 'v fa) (cons 'v tp)) (cons (cons (cons 'w fa) (cons 'w tp)) acc0)))))
-        acc)
+        (if (and (pairp (car as)) (eq (car (car as)) 'i) (pairp (cdr (car as))) (fixnump (cadr (car as))))
+          (let* ((al (at ax 3))
+                 (tp (xav-a64-csp-root al (car (car ps)) 16))
+                 (sl (get-or (at ax 6) (car (car ps)) -1)))
+            (if (not (fx= sl -1))
+              (cons (cons sl (cons (cons 'k (cadr (car as))) (cons 'v tp))) acc)
+              acc))
+          acc))
       ax uniq)))
 
 ;; Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in

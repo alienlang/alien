@@ -2195,9 +2195,10 @@ template <typename V = AlVal>
   }
 }
 
-/// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+/// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+/// lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 [[nodiscard]] AlVal xa_be_a64_peep_cp_reg(auto r, auto copy_m) {
-  if (al_is_null(copy_m) || (!(r < int64_t{31})) || (r == int64_t{29})) {
+  if (al_is_null(copy_m) || (!(r < int64_t{31})) || (r == int64_t{29}) || (r == int64_t{9})) {
     return r;
   } else {
     const auto s = xa_be_a64_peep_al_get(r, copy_m);

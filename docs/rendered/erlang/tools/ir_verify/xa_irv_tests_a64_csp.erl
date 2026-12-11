@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -1888,6 +1888,203 @@ xav_a64_neg_gc_r14_cases() ->
                 ]
             ),
             "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots"
+        ],
+        [
+            "a64-r14-neg-r4-uncounted-csroot",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n17",
+                0,
+                [
+                    [lbl, "xfn_r14n17"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['stur-x', 19, 29, -16],
+                    ['mov-rr', 19, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot"
+        ],
+        [
+            "a64-r14-neg-r2-movrr-fp-alias",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n18",
+                2,
+                [
+                    [lbl, "xfn_r14n18"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['mov-rr', 8, 29],
+                    ['stur-d', 0, 8, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R2 violation: unboxed float/narrow write"
+        ]
+    ].
+
+%% Extra P9-2 R1-R4 negative fixtures pinning strict pfix closure on ubfm/lslv/madd/and-r-lsl & killed mod-8 aliases.
+% local
+% -spec xav_a64_neg_gc_r14_cases_b() -> list().
+xav_a64_neg_gc_r14_cases_b() ->
+    [
+        [
+            "a64-r14-neg-r1-ubfm-lsl1-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n17",
+                2,
+                [
+                    [lbl, "xfn_r14n17"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 8, 1, 0],
+                    [ubfm, 8, 8, 63, 62],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-lslv-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n18",
+                2,
+                [
+                    [lbl, "xfn_r14n18"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 8, 1, 0],
+                    [movz, 1, 3, 0],
+                    [lslv, 8, 8, 1],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-madd-raw-acc",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n19",
+                2,
+                [
+                    [lbl, "xfn_r14n19"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 1, 8, 0],
+                    [movz, 2, 3, 0],
+                    [movz, 8, 1, 0],
+                    [madd, 8, 1, 2, 8],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-and-r-lsl-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n20",
+                2,
+                [
+                    [lbl, "xfn_r14n20"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 8, 5, 0],
+                    [movz, 1, 1, 0],
+                    ['and-r-lsl', 8, 8, 1, 2],
+                    ['stur-x', 8, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-mod8-alias-killed",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r14n21",
+                2,
+                [
+                    [lbl, "xfn_r14n21"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['add-i', 3, 0, 32],
+                    [movz, 0, 0, 0],
+                    ['tst-bm', 0, 0, 2],
+                    [bcond, "ne", ".Ltrap"],
+                    ['stur-x', 3, 29, -24],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Ltrap"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
         ]
     ].
 
@@ -1895,7 +2092,7 @@ xav_a64_neg_gc_r14_cases() ->
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_l2_cases() ++ xav_a64_neg_x27_pin_cases()))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_l2_cases() ++ xav_a64_neg_x27_pin_cases())))))).
 
 %% `xs` without its first `k` elements.
 % local

@@ -413,7 +413,27 @@ def xav_a64_csp_arg_ren(as_: Any, ps: list[Any], acc: list[Any], ax: list[Any], 
                     )(xav_a64_csp_root(al, str(head(as_)), 16))
             )(al_at(ax, 3))
             if symbolp(head(as_))
-            else acc
+            else (
+                (
+                    lambda al:
+                        (
+                            lambda tp:
+                                (
+                                    lambda sl:
+                                        (
+                                            cons(cons(sl, cons(cons(sym("k"), head(tail(head(as_)))), cons(sym("v"), tp))), acc)
+                                            if (not al_num_eq(sl, -1))
+                                            else acc
+                                        )
+                                )(al_map_get_or(al_at(ax, 6), head(head(ps)), -1))
+                        )(xav_a64_csp_root(al, head(head(ps)), 16))
+                )(al_at(ax, 3))
+                if (pairp(head(as_)) and
+                    al_eq(head(head(as_)), sym("i")) and
+                    pairp(tail(head(as_))) and
+                    al_truthy(fixnump(head(tail(head(as_))))))
+                else acc
+            )
         ), ax, uniq)
 
 # Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
