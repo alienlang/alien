@@ -652,7 +652,7 @@
       ((ir/IMulc c a) (or (fx< c 0) (iexpr-has-neg-mul-p a)))
       ((ir/IAdd a b) (or (iexpr-has-neg-mul-p a) (iexpr-has-neg-mul-p b)))
       ((ir/IMask _ a) (iexpr-has-neg-mul-p a))
-      ((ir/IClamp _ _ a) (iexpr-has-neg-mul-p a))
+      ((ir/IClamp lo _ a) (or (fx< lo 0) (iexpr-has-neg-mul-p a)))
       (_ nil)))
 
   ;; Peel non-negative constant addend out of `ix` (unchecked recursive helper; caller verified no neg `IMulc`).

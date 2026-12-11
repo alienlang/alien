@@ -484,7 +484,7 @@
       ((ir/IMulc c a) (or (fx< c 0) (ix-neg-p a)))
       ((ir/IAdd a b) (or (ix-neg-p a) (ix-neg-p b)))
       ((ir/IMask _ a) (ix-neg-p a))
-      ((ir/IClamp _ _ a) (ix-neg-p a))
+      ((ir/IClamp lo _ a) (or (fx< lo 0) (ix-neg-p a)))
       (_ nil)))
 
   ;; Peel non-negative constant from `ix`, returning base `(? IExpr)` (nil if pure constant).
