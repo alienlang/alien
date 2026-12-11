@@ -1500,6 +1500,14 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ## 9. Additional A/B Harnesses
 
+- **Freestanding Typed Alien-S (`--target x86-64-none -O2 --verify-ir` vs GCC 11.5 / Clang 23.1 / Rust 1.99 `#![no_std]` `-O3`, 15 interleaved rounds on AMD EPYC Genoa, 5/5 bit-exact parity; [`results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md)):**
+  - `eq_bytes` (256 B): **10.42 ns** (`24.57 GB/s`; **1.38x** faster than Clang `15.04 ns`, **1.45x** faster than GCC `15.14 ns`, **1.91x** faster than Rust `19.95 ns`).
+  - `find_byte` (256 B): **21.65 ns** (`11.82 GB/s`; **1.23x** faster than Clang `26.60 ns`, **1.24x** faster than GCC `27.06 ns`, **1.31x** faster than Rust `28.33 ns`).
+  - `cmp_bytes` (256 B): **16.33 ns** (`15.68 GB/s`; faster than Clang `17.17 ns`, **1.07x** faster than GCC `17.39 ns`, **1.31x** faster than Rust `21.40 ns`).
+  - `scan_dec_exp` (10 B batch): **5.53 ns** (`180.93 Mcalls/s`; **1.16x** faster than Clang `6.39 ns`, **1.20x** faster than Rust `6.65 ns`, within 0.16 ns of GCC `5.37 ns`).
+  - `crc32c_sw` (256 B, zero LUT): **1,305.14 ns** (`196.15 MB/s`; **1.13x** faster than Rust `1,475.07 ns`, **1.20x** faster than Clang `1,561.52 ns`, **2.27x** faster than GCC `2,993.68 ns`).
+  - Compiled `.text` footprint: **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, smaller than Rust `1,355 B` with `2` panic relocations) and **1,340 B** on `aarch64-none -O2` (GCC `1,243 B`, Clang `995 B`).
+
 - **Live Multi-Pillar Wasm32 Playground ([`bench/playground/results.json`](../bench/playground/results.json), [Live Playground](https://alienlang.github.io/alien/playground/)):** 7 zero-import `--verify-ir` Wasm32 binaries totaling **1.04 MiB** gz9 (`2.81 MiB` raw, `10.75 MiB` total init RAM; eager cold shell **528.1 KiB** gz9 / `3.31 MiB` RAM, `alienpic_ml.wasm` **108.2 KiB**, `alienpic_llm.wasm` **151.4 KiB**, `alienpic_warehouse.wasm` **379.4 KiB**), 40K star join **8.34 / 8.79 ms** warm, 40K CTE+Window **6.55 / 7.78 ms** warm, 48-row DCNv2+MLP AdamW step **2.49 / 3.36 ms**, Mini-GPT INT8 **602.4 / 596.1 tok/s** warm, Node v24 + Bun 1.3.11 E2E pass, **30** Playground Lean 4.36.0 proofs, and iOS 27.0 Mobile Safari / Apple WebKit zero-error verification.
 
 - **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 14.4 / Clang 21.1 `-O3`, 7 interleaved quiet-host trials on AMD EPYC Genoa, exact checksum & Wasm32 parity; [`results.json`](../bench/u64/results.json), [Design](ALIEN-U64-DESIGN.md)):**

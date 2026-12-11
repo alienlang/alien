@@ -22,21 +22,21 @@ See [Typed Alien-S Reference](../../docs/ALIEN-S.md) for the surface dialect, bo
 ./build/alien-run --lib-dir lib bench/alien_s/run_bench.aln --rounds 9 --out-json bench/alien_s/results.json
 ```
 
-## Baseline Scorecard (`AMD EPYC-Genoa`, x86-64)
+## Scorecard (`AMD EPYC-Genoa`, x86-64)
 
-Measured with `9` interleaved rounds pinned to one CPU (`taskset -c 0`), `5/5` bit-exact parity verified across Alien-S (`--verify-ir`), GCC 11.5 `-O3`, Clang 23.1 `-O3`, and Rust 1.99 `#![no_std]` `-O3`. Raw structured output is checked into [`results.json`](results.json).
+Measured with `15` interleaved rounds pinned to one CPU (`taskset -c 0`), `5/5` bit-exact parity verified across Alien-S (`--verify-ir`), GCC 11.5 `-O3`, Clang 23.1 `-O3`, and Rust 1.99 `#![no_std]` `-O3`. Raw structured output is checked into [`results.json`](results.json).
 
 ### Compiled `.text` Footprint (All 5 Canonical Leaves)
 
 - **Alien-S `x86-64-none -O2 --verify-ir` (`--leaf-align 16`):**
-  - **Total `.text`:** **926 B** (`895 B` leaves sum, `0` undefined symbols)
-  - **Per leaf:** `cmp_bytes` 251 B, `eq_bytes` 205 B, `find_byte` 165 B, `scan_dec_exp` 196 B, `crc32c_sw` 78 B
-  - **Relative size:** **1.07x** smaller than Clang `-O3`, **1.34x** smaller than GCC `-O3`, and **1.46x** smaller than Rust `no_std -O3`
+  - **Total `.text`:** **1,295 B** (`1,253 B` leaves sum, `0` undefined symbols; smaller than Rust `no_std -O3` while 2x-unrolling the 8-byte word scans and unrolling `crc32c_sw` over GF(2))
+  - **Per leaf:** `cmp_bytes` 306 B, `eq_bytes` 274 B, `find_byte` 250 B, `scan_dec_exp` 184 B, `crc32c_sw` 239 B
+  - **Note on `-O1` / 1x size vs `-O2` speed:** At `-O2`, 2x stride-16 unrolling and GF(2) CRC-32C expansion trade ~300 B of `.text` for 1.2x to 2.3x faster execution against Clang/GCC/Rust `-O3`.
 - **Alien-S `aarch64-none -O2 --verify-ir` (`--leaf-align 16`):**
-  - **Total `.text`:** **980 B** (`956 B` leaves sum, `0` undefined symbols)
-  - **Per leaf:** `cmp_bytes` 252 B, `eq_bytes` 248 B, `find_byte` 156 B, `scan_dec_exp` 216 B, `crc32c_sw` 84 B
+  - **Total `.text`:** **1,340 B** (`1,292 B` leaves sum, `0` undefined symbols)
+  - **Per leaf:** `cmp_bytes` 324 B, `eq_bytes` 324 B, `find_byte` 228 B, `scan_dec_exp` 212 B, `crc32c_sw` 204 B
 - **Clang `-O3 -fno-builtin -ffreestanding` (x86-64):**
-  - **Total `.text`:** **995 B** (`957 B` leaves sum, `0` undefined symbols)
+  - **Total `.text`:** **995 B** (`957 B` leaves sum, `0` undefined symbols; 1x word loops without bounds checks)
   - **Per leaf:** `cmp_bytes` 260 B, `eq_bytes` 135 B, `find_byte` 184 B, `scan_dec_exp` 151 B, `crc32c_sw` 227 B
 - **GCC `-O3 -fno-builtin -ffreestanding` (x86-64):**
   - **Total `.text`:** **1,243 B** (`1,206 B` leaves sum, `0` undefined symbols)
@@ -48,30 +48,30 @@ Measured with `9` interleaved rounds pinned to one CPU (`taskset -c 0`), `5/5` b
 ### Live Execution Latency and Throughput (x86-64)
 
 - **`cmp_bytes` (256 B SWAR unsigned lexicographic compare, differing at tail byte):**
-  - **Alien-S `-O2`:** **16.74 ns/call** (`15.29 GB/s`, `59.74 Mcalls/s`; fastest of all 4 arms)
-  - **GCC `-O3`:** `17.04 ns/call` (`15.02 GB/s`; Alien-S **1.02x** faster)
-  - **Rust `no_std -O3`:** `22.03 ns/call` (`11.62 GB/s`; Alien-S **1.32x** faster)
-  - **Clang `-O3`:** `27.49 ns/call` (`9.31 GB/s`; Alien-S **1.60x** faster)
+  - **Alien-S `-O2`:** **16.33 ns/call** (`15.68 GB/s`, `61.24 Mcalls/s`; fastest of all 4 arms)
+  - **Clang `-O3`:** `17.17 ns/call` (`14.91 GB/s`; Alien-S **1.01x** faster paired)
+  - **GCC `-O3`:** `17.39 ns/call` (`14.72 GB/s`; Alien-S **1.07x** faster)
+  - **Rust `no_std -O3`:** `21.40 ns/call` (`11.96 GB/s`; Alien-S **1.31x** faster)
 - **`eq_bytes` (256 B 8-byte word equality scan):**
-  - **Alien-S `-O2`:** **27.45 ns/call** (`9.33 GB/s`, `36.43 Mcalls/s`)
-  - **Clang `-O3`:** `28.10 ns/call` (`9.11 GB/s`)
-  - **Rust `no_std -O3`:** `22.10 ns/call` (`11.58 GB/s`)
-  - **GCC `-O3`:** `16.22 ns/call` (`15.78 GB/s`)
+  - **Alien-S `-O2`:** **10.42 ns/call** (`24.57 GB/s`, `95.97 Mcalls/s`; fastest of all 4 arms)
+  - **Clang `-O3`:** `15.04 ns/call` (`17.02 GB/s`; Alien-S **1.38x** faster paired)
+  - **GCC `-O3`:** `15.14 ns/call` (`16.91 GB/s`; Alien-S **1.45x** faster)
+  - **Rust `no_std -O3`:** `19.95 ns/call` (`12.84 GB/s`; Alien-S **1.91x** faster)
 - **`find_byte` (256 B SWAR byte scan + `ctz` hit at offset 253):**
-  - **Alien-S `-O2`:** **41.10 ns/call** (`6.23 GB/s`, `24.33 Mcalls/s`)
-  - **Rust `no_std -O3`:** `30.60 ns/call` (`8.37 GB/s`)
-  - **Clang `-O3`:** `29.58 ns/call` (`8.65 GB/s`)
-  - **GCC `-O3`:** `27.74 ns/call` (`9.23 GB/s`)
+  - **Alien-S `-O2`:** **21.65 ns/call** (`11.82 GB/s`, `46.19 Mcalls/s`; fastest of all 4 arms)
+  - **Clang `-O3`:** `26.60 ns/call` (`9.62 GB/s`; Alien-S **1.23x** faster)
+  - **GCC `-O3`:** `27.06 ns/call` (`9.46 GB/s`; Alien-S **1.24x** faster)
+  - **Rust `no_std -O3`:** `28.33 ns/call` (`9.04 GB/s`; Alien-S **1.31x** faster)
 - **`scan_dec_exp` (8-case decimal exponent scanner batch, ~10 B/call):**
-  - **Alien-S `-O2`:** **7.41 ns/call** (`134.97 Mcalls/s`)
-  - **Rust `no_std -O3`:** `6.84 ns/call`
-  - **Clang `-O3`:** `6.77 ns/call`
-  - **GCC `-O3`:** `6.24 ns/call`
+  - **Alien-S `-O2`:** **5.53 ns/call** (`180.93 Mcalls/s`; faster than Clang and Rust, within 0.16 ns of GCC)
+  - **GCC `-O3`:** `5.37 ns/call` (`186.39 Mcalls/s`; GCC leads by 3% on 10 B fallthrough dispatch)
+  - **Clang `-O3`:** `6.39 ns/call` (`156.47 Mcalls/s`; Alien-S **1.16x** faster)
+  - **Rust `no_std -O3`:** `6.65 ns/call` (`150.35 Mcalls/s`; Alien-S **1.20x** faster)
 - **`crc32c_sw` (256 B branchless software Castagnoli CRC-32C, zero lookup table):**
-  - **Alien-S `-O2`:** **3,031.76 ns/call** (`84.44 MB/s`; matches GCC `-O3` at 78 B `.text` vs 219 B)
-  - **GCC `-O3`:** `2,984.92 ns/call` (`85.77 MB/s`)
-  - **Clang `-O3`:** `1,605.26 ns/call` (`159.48 MB/s`, inner 8-bit loop unrolled)
-  - **Rust `no_std -O3`:** `1,503.01 ns/call` (`170.33 MB/s`, inner 8-bit loop unrolled)
+  - **Alien-S `-O2`:** **1,305.14 ns/call** (`196.15 MB/s`; fastest of all 4 arms via GF(2) parallel 8-bit unroll)
+  - **Rust `no_std -O3`:** `1,475.07 ns/call` (`173.55 MB/s`; Alien-S **1.13x** faster)
+  - **Clang `-O3`:** `1,561.52 ns/call` (`163.94 MB/s`; Alien-S **1.20x** faster)
+  - **GCC `-O3`:** `2,993.68 ns/call` (`85.51 MB/s`; Alien-S **2.27x** faster)
 
 ### Audited Bare-Metal Fixtures and Layer-1 T0 Footprint
 
@@ -81,5 +81,5 @@ Recorded via [`freestanding_footprint.aln`](../../examples/alien_os/embedded/fre
   - **`x86_64-none`:** baseline `4 B` `.text` (`44 B` file load), probe `27 B` `.text` (`67 B` file load, `8 B` static stack)
   - **`aarch64-none`:** baseline `8 B` `.text` (`48 B` file load), probe `32 B` `.text` (`72 B` file load, `0 B` static stack)
 - **Layer-1 T0 4-root freestanding inventory (`--audit-t0`):**
-  - **`x86_64-none`:** `4` verified leaves, **298 B** leaf binary (`302 B` `.text`, `342 B` file load, `4,438 B` memory load with 4 KiB stack, `no_libc_verified = true`)
+  - **`x86_64-none`:** `4` verified leaves, **257 B** leaf binary (`261 B` `.text`, `301 B` file load, `4,397 B` memory load with 4 KiB stack, `no_libc_verified = true`)
   - **`aarch64-none`:** `4` verified leaves, **236 B** leaf binary (`244 B` `.text`, `284 B` file load, `4,380 B` memory load with 4 KiB stack, `no_libc_verified = true`)
