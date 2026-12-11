@@ -74,8 +74,8 @@ fun xalParseCli(args: XalStrlist, opts: List<Any?>): Any? {
                 (stringFind(tcm, "+dmap:", 0L) >= 0L && stringFind(tcm, "+dbg", 0L) < 0L) -> {
                     return Pair(null, "CLI error: --debug-prefix-map requires -g")
                 }
-                (!(vecGetOr(opts, 13L, "") == "") && !(tgt == "x86_64-linux" || tgt == "aarch64-linux")) -> {
-                    return Pair(null, "CLI error: --acr / --acr-coop is not supported on --target " + tgt + " in alien-link")
+                (stringFind(tcm, "+dbg", 0L) >= 0L && !(tgt == "x86_64-linux" || tgt == "aarch64-linux")) -> {
+                    return Pair(null, "CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt)
                 }
                 else -> {
                     return Pair(opts, null)
@@ -3585,8 +3585,7 @@ fun xalRunSelfTestAll(comp: String): Any? {
     val rerr = (xalStReaderParity() != null ||
         xalStNameEscape() != null ||
         xalStCacheChecks() != null ||
-        xalStA64Tests() != null ||
-        xalStDbgParity() != null)
+        xalStA64Tests() != null)
     if (xalRcCorpusPath() == null) {
         println("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     }

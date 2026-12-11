@@ -1013,7 +1013,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto so = al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}));
       const auto s1 = al_fx_sub(fsz, so);
       const auto s2 = al_fx_sub(fsz, al_fx_add(so, int64_t{8}));
-      if ((s2 > int64_t{0}) && ((s1 & int64_t{7}) == int64_t{0})) {
+      if ((so >= int64_t{0}) && (s2 > int64_t{0}) && ((s1 & int64_t{7}) == int64_t{0})) {
         return xa_dwa_ffi_scan_saves(
           s,
           off,
@@ -1033,7 +1033,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto so = al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}));
       const auto s1 = al_fx_sub(fsz, so);
       const auto s2 = al_fx_sub(fsz, al_fx_add(so, int64_t{8}));
-      if ((s2 > int64_t{0}) && ((s1 & int64_t{7}) == int64_t{0})) {
+      if ((so >= int64_t{0}) && (s2 > int64_t{0}) && ((s1 & int64_t{7}) == int64_t{0})) {
         return xa_dwa_ffi_scan_saves(
           s,
           off,
@@ -1207,12 +1207,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_cons(int64_t{14}, xa_dwc_emit_advance(al_shr(p1, int64_t{2}), nullptr))
         );
         const auto r1 = xa_dwa_ffi_emit_saves(saves, p1, o0);
-        const auto r2 = xa_dwa_ffi_emit_loads(loads, al_head(r1), al_tail(r1));
         const auto p_end = al_fx_add(add_p, int64_t{4});
-        return xa_dwc_uleb(
-          int64_t{0},
-          al_cons(int64_t{14}, xa_dwc_emit_advance(al_shr(al_fx_sub(p_end, al_head(r2)), int64_t{2}), al_tail(r2)))
-        );
+        if (al_head(al_head(loads)) < al_head(r1)) {
+          return nullptr;
+        } else {
+          const auto r2 = xa_dwa_ffi_emit_loads(loads, al_head(r1), al_tail(r1));
+          if (p_end < al_head(r2)) {
+            return nullptr;
+          } else {
+            return xa_dwc_uleb(
+              int64_t{0},
+              al_cons(int64_t{14}, xa_dwc_emit_advance(al_shr(al_fx_sub(p_end, al_head(r2)), int64_t{2}), al_tail(r2)))
+            );
+          }
+        }
       }
     }
   }

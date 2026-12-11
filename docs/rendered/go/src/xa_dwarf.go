@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3396,8 +3410,27 @@ func xaDwX64FfiSweep(pts any, evs any, all any, pending any, fnlen any, pro any,
 			arg := xaDwcPkArg(pk)
 			cfa1 := xaDwcStepEv(alHead(in), pk, kind, alTail(evs), all, fnlen, nil)
 			bit := xaDwX64FfiBit(arg)
+			expSp := func() any {
+				if (arg == 3) {
+					return 16
+				} else if (arg == 12) {
+					return 32
+				} else if (arg == 13) {
+					return 40
+				} else if (arg == 14) {
+					return 48
+				} else if (arg == 15) {
+					return 56
+				} else {
+					return -1
+				}
+			}()
 			cm1 := func() any {
-				if ((kind == 1) && (p >= pro) && (p < alWrap((pro + 10))) && (!(bit == 0))) {
+				if ((kind == 1) &&
+					(p >= pro) &&
+					(p < alWrap((pro + 10))) &&
+					(!(bit == 0)) &&
+					(xaDwcStSp(cfa1) == expSp)) {
 					return (alTail(in) | bit)
 				} else if ((kind == 2) && (!(bit == 0))) {
 					return (alTail(in) & (bit ^ 31))

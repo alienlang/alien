@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -379,7 +393,7 @@ func xaDwlInvWalk(wl any, fname any, pnames any, inv any, mut any) any {
 			args := alTail(expr)
 			if alEqual(hn, "quote") {
 				return xaDwlInvWalk(rest, fname, pnames, inv, mut)
-			} else if alEqual(hn, "setq") {
+			} else if (alEqual(hn, "setq") || alEqual(hn, "__xa_setq")) {
 				vs := func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return nil }()
 				idx := func() any { if ((!(vs == nil)) && (!(alHas(sh, vs)))) { return xaDwlParamIdx(vs, pnames, 0) }; return -1 }()
 				bit := func() any { if ((idx >= 0) && (idx < 30)) { return xaDwlBit(idx) }; return 0 }()
@@ -387,7 +401,7 @@ func xaDwlInvWalk(wl any, fname any, pnames any, inv any, mut any) any {
 				mut1 := (mut | bit)
 				wl1 := func() any { if pairp(args) { return xaDwlInvPushExprs(alTail(args), sh, rest) }; return rest }()
 				return xaDwlInvWalk(wl1, fname, pnames, inv1, mut1)
-			} else if alEqual(hn, "let") {
+			} else if (alEqual(hn, "let") || alEqual(hn, "par-let")) {
 				if pairp(args) {
 					lr := xaDwlInvPushLet(alHead(args), sh, rest, sh)
 					wl1 := xaDwlInvPushExprs(alTail(args), alTail(lr), alHead(lr))
@@ -410,7 +424,7 @@ func xaDwlInvWalk(wl any, fname any, pnames any, inv any, mut any) any {
 				} else {
 					return xaDwlInvWalk(rest, fname, pnames, inv, mut)
 				}
-			} else if (alEqual(hn, "mv-let") || alEqual(hn, "multiple-value-bind")) {
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "multiple-value-bind")) {
 				if (pairp(args) && pairp(alTail(args))) {
 					wl1 := alCons(alCons(alHead(alTail(args)), sh), rest)
 					wl2 := xaDwlInvPushExprs(alTail(alTail(args)), xaDwlShAddList(alHead(args), sh), wl1)
@@ -977,14 +991,14 @@ func xaDwlA64FpMemOps(w any, x16o any, x17o any, loadP any) any {
 		if ((w & 4292873216) == func() any { if alTruthy(loadP) { return 4164943872 }; return 4160749568 }()) {
 			imm9 := (alShr(w, 12) & 511)
 			d := alWrap((boff + func() any { if (imm9 >= 256) { return alWrap((imm9 - 512)) }; return imm9 }()))
-			if (rt < 31) {
+			if ((!alTruthy(loadP)) || (rt < 31)) {
 				return []any{alCons(rt, d)}
 			} else {
 				return nil
 			}
 		} else if ((w & 4290772992) == func() any { if alTruthy(loadP) { return 4181721088 }; return 4177526784 }()) {
 			d := alWrap((boff + alWrap((8 * (alShr(w, 10) & 4095)))))
-			if (rt < 31) {
+			if ((!alTruthy(loadP)) || (rt < 31)) {
 				return []any{alCons(rt, d)}
 			} else {
 				return nil
@@ -992,8 +1006,8 @@ func xaDwlA64FpMemOps(w any, x16o any, x17o any, loadP any) any {
 		} else if ((w & 4290772992) == func() any { if alTruthy(loadP) { return 2839543808 }; return 2835349504 }()) {
 			imm7 := (alShr(w, 15) & 127)
 			d := alWrap((boff + alWrap((8 * func() any { if (imm7 >= 64) { return alWrap((imm7 - 128)) }; return imm7 }()))))
-			a1 := func() any { if (rt2 < 31) { return []any{alCons(rt2, alWrap((d + 8)))} }; return nil }()
-			if (rt < 31) {
+			a1 := func() any { if ((!alTruthy(loadP)) || (rt2 < 31)) { return []any{alCons(rt2, alWrap((d + 8)))} }; return nil }()
+			if ((!alTruthy(loadP)) || (rt < 31)) {
 				return alCons(alCons(rt, d), a1)
 			} else {
 				return a1
@@ -1178,7 +1192,7 @@ func xaDwlApplySpills(mask any, slots any, spills any) any {
 		r := alHead(sp)
 		d := alTail(sp)
 		s1 := xaDwlSlotKillRng(slots, d, alWrap((d + 8)), nil)
-		s2 := func() any { if (!((mask & xaDwlBit(r)) == 0)) { return xaDwlSlotAdd(s1, d, nil) }; return s1 }()
+		s2 := func() any { if ((r >= 0) && (r < 31) && (!((mask & xaDwlBit(r)) == 0))) { return xaDwlSlotAdd(s1, d, nil) }; return s1 }()
 		return xaDwlApplySpills(mask, s2, alTail(spills))
 	}
 }

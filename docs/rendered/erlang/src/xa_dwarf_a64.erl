@@ -606,7 +606,7 @@ xa_dwa_ffi_scan_saves(S, Off, Fnlen, P, Fsz, Gmask, Fmask, Acc) ->
                 true -> So = al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))),
                 S1 = al_wrap((Fsz - So)),
                 S2 = al_wrap((Fsz - al_wrap((So + 8)))),
-                case ((S2 > 0) andalso ((S1 band 7) =:= 0)) of
+                case ((So >= 0) andalso (S2 > 0) andalso ((S1 band 7) =:= 0)) of
                     true ->
                         xa_dwa_ffi_scan_saves(
                             S,
@@ -626,7 +626,7 @@ xa_dwa_ffi_scan_saves(S, Off, Fnlen, P, Fsz, Gmask, Fmask, Acc) ->
                     true -> So_1 = al_wrap((8 * xa_dwa_sext(((W bsr 15) band 127), 7))),
                     S1_1 = al_wrap((Fsz - So_1)),
                     S2_1 = al_wrap((Fsz - al_wrap((So_1 + 8)))),
-                    case ((S2_1 > 0) andalso ((S1_1 band 7) =:= 0)) of
+                    case ((So_1 >= 0) andalso (S2_1 > 0) andalso ((S1_1 band 7) =:= 0)) of
                         true ->
                             xa_dwa_ffi_scan_saves(
                                 S,
@@ -784,9 +784,16 @@ xa_dwa_ffi_fn_ops(S, Off, Fnlen) ->
                             P1 = al_wrap((P0 + 4)),
                             O0 = xa_dwc_uleb(Fsz, al_cons(14, xa_dwc_emit_advance((P1 bsr 2), nil))),
                             R1 = xa_dwa_ffi_emit_saves(Saves, P1, O0),
-                            R2 = xa_dwa_ffi_emit_loads(Loads, al_car(R1), al_cdr(R1)),
                             PEnd = al_wrap((AddP + 4)),
-                            xa_dwc_uleb(0, al_cons(14, xa_dwc_emit_advance((al_wrap((PEnd - al_car(R2))) bsr 2), al_cdr(R2))))
+                            case (al_car(al_car(Loads)) < al_car(R1)) of
+                                true -> nil;
+                                false ->
+                                    R2 = xa_dwa_ffi_emit_loads(Loads, al_car(R1), al_cdr(R1)),
+                                    case (PEnd < al_car(R2)) of
+                                        true -> nil;
+                                        false -> xa_dwc_uleb(0, al_cons(14, xa_dwc_emit_advance((al_wrap((PEnd - al_car(R2))) bsr 2), al_cdr(R2))))
+                                    end
+                            end
                     end
             end
     end.

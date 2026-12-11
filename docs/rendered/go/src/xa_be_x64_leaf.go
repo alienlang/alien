@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4379,10 +4393,12 @@ func xaRtMediaProbeX64Ir() any {
 			subRi(11, 1),
 			jmp(2),
 			label(3),
-			movzxRm8(0, 9, 1),
-			cmpRi(0, 0),
-			jcc("ne", 1),
 			movzxRm8(0, 9, 0),
+			cmpRi(0, 0),
+			jcc("e", 1),
+			movzxRm8(2, 9, 1),
+			cmpRi(2, 0),
+			jcc("ne", 1),
 			cmpRi(0, 49),
 			jcc("e", 9),
 			cmpRi(0, 50),
@@ -5661,7 +5677,7 @@ func xaBeX64SdotTemp(avoid any) any {
 	return xaBeX64PickTempLoop([]any{15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, avoid)
 }
 
-// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+// Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 // local
 func xaBeX64SdotUsedXmms(xm any, i int64, n int64, mask int64) any {
 	if (!vecp(xm)) {
@@ -5674,7 +5690,7 @@ func xaBeX64SdotUsedXmms(xm any, i int64, n int64, mask int64) any {
 			xm,
 			alWrap((i + 1)),
 			n,
-			func() any { if (pairp(xl) && alEq(alHead(xl), alSym("xmm"))) { return (mask | alWrap(alShl(1, alTail(xl)))) }; return mask }(),
+			func() any { if (pairp(xl) && (alEq(alHead(xl), alSym("xmm")) || alEq(alHead(xl), alSym("ymm")))) { return (mask | alWrap(alShl(1, alTail(xl)))) }; return mask }(),
 		)
 	}
 }

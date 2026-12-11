@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 41 effectful]
-# effects: sys-exec=9, spawn=1
+# [Alien pure view (python) | 245 fns, 0 structs | 37 effectful]
+# effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3018,36 +3018,9 @@ def xal_macho_idx_field(idxs: list[int], fvec: list[Any], slot: int, acc: XalStr
     else:
         return xal_macho_idx_field(tail(idxs), fvec, slot, cons(al_at(al_at(fvec, head(idxs)), slot), acc))
 
-# Push repeated `flag val` pairs onto `acc` in original list order.
-# local
-def xal_dbg_push_kv_loop(flag: str, xs: XalStrList, acc: XalStrList) -> XalStrList:
-    if (xs is None):
-        return reverse(acc)
-    else:
-        return xal_dbg_push_kv_loop(flag, tail(xs), cons(head(xs), cons(flag, acc)))
-
-# Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order.
-# local
-def xal_dbg_push_map_loop(ps: list[XalStrPair], acc: XalStrList) -> XalStrList:
-    if (ps is None):
-        return reverse(acc)
-    else:
-        p = head(ps)
-        return xal_dbg_push_map_loop(tail(ps), cons((head(p) + "=" + tail(p)), cons("--debug-map", acc)))
-
-# Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off.
-def xal_dbg_obj_cli_flags(tc_mode: str, cwd: str, dbg_srcs: XalStrList) -> XalStrList:
-    if (not al_truthy(xal_dbg_mode_p(tc_mode))):
-        return None
-    else:
-        pmaps = xal_dbg_extract_maps(tc_mode, 0, None)
-        s_flags = xal_dbg_push_kv_loop("--debug-src", dbg_srcs, None)
-        m_flags = xal_dbg_push_map_loop(pmaps, None)
-        return append(["--debug-comp-dir", cwd], append(s_flags, m_flags))
-
 # Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
 # local
-def xal_macho_obj_argv(comp_bin: str, tc_mode: str, in_flag: str, in_val: str, out_obj: str, cwd: str, dbg_srcs: XalStrList) -> XalStrList:
+def xal_macho_obj_argv(comp_bin: str, tc_mode: str, in_flag: str, in_val: str, out_obj: str) -> XalStrList:
     b0 = [
         comp_bin,
         "--call",
@@ -3070,9 +3043,7 @@ def xal_macho_obj_argv(comp_bin: str, tc_mode: str, in_flag: str, in_val: str, o
     dp = xal_a64_dp_dd_flag(tc_mode)
     b5 = (append(b4, [lse]) if al_truthy(lse) else b4)
     b6 = (append(b5, [dp]) if al_truthy(dp) else b5)
-    dflags = xal_dbg_obj_cli_flags(tc_mode, cwd, dbg_srcs)
-    b7 = (append(b6, dflags) if al_truthy(dflags) else b6)
-    return append(b7, [in_flag, in_val])
+    return append(b6, [in_flag, in_val])
 
 # Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 # local
@@ -3101,7 +3072,7 @@ def xal_macho_exe_out_path(out_path: str) -> str:
 
 # Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
 # local
-def xal_macho_link_plan_json(out_path: str, obj_path: str, parse_hits: int, parse_misses: int, obj_hit: bool, dbg_p: bool) -> str:
+def xal_macho_link_plan_json(out_path: str, obj_path: str, parse_hits: int, parse_misses: int, obj_hit: bool) -> str:
     exe_out = xal_macho_exe_out_path(out_path)
     cmd = ["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", exe_out]
     return bytes_concat(
@@ -3128,9 +3099,6 @@ def xal_macho_link_plan_json(out_path: str, obj_path: str, parse_hits: int, pars
             ",\n",
             "  \"obj_hit\": ",
             ("true" if al_truthy(obj_hit) else "false"),
-            ",\n",
-            "  \"debug\": ",
-            ("true" if al_truthy(dbg_p) else "false"),
             "\n",
             "}\n"
         ]
@@ -3188,25 +3156,7 @@ def xal_macho_stage_srcs(idxs: list[int], fvec: list[Any], src_map: Any, stage_d
 # !caps: (!io !fs !exec !try)
 def xal_macho_ensure_obj(topo_idxs: list[int], fvec: list[Any], ordered_hashes: XalStrList, src_map: Any, compiler: list[Any], tc_mode: str, cache_dir: str):
     comp_key = al_at(compiler, 1)
-    dbg_p = xal_dbg_mode_p(tc_mode)
-    cwd = (xal_dbg_cwd() if al_truthy(dbg_p) else "")
-    abs_paths = (
-        xal_dbg_abs_paths(cwd, xal_macho_idx_field(topo_idxs, fvec, 1, None), None)
-        if al_truthy(dbg_p)
-        else None
-    )
-    dbg_srcs = (reverse(abs_paths) if al_truthy(dbg_p) else None)
-    okey = (
-        xal_hash16_multi(cons(
-            "macho-obj-dbg-v1",
-            cons(
-                comp_key,
-                cons("aarch64-apple-darwin", cons(tc_mode, cons(cwd, append(abs_paths, ordered_hashes))))
-            )
-        ))
-        if al_truthy(dbg_p)
-        else xal_hash16_multi(cons("macho-obj-v2", cons(comp_key, cons("aarch64-apple-darwin", cons(tc_mode, ordered_hashes)))))
-    )
+    okey = xal_hash16_multi(cons("macho-obj-v2", cons(comp_key, cons("aarch64-apple-darwin", cons(tc_mode, ordered_hashes)))))
     obj_path = xal_path_join(cache_dir, ("macho_" + okey + ".o"))
     sha_path = xal_path_join(cache_dir, ("macho_" + okey + ".sha256"))
     c_obj = xal_read_input(obj_path)
@@ -3252,7 +3202,7 @@ def xal_macho_ensure_obj(topo_idxs: list[int], fvec: list[Any], ordered_hashes: 
                         if al_truthy(tmp_man)
                         else None
                     )
-                    argv = xal_macho_obj_argv(comp_bin, tc_mode, ("--aln-manifest" if al_truthy(tmp_man) else "--file"), (tmp_man if al_truthy(tmp_man) else head(staged_paths)), tmp_obj, cwd, dbg_srcs)
+                    argv = xal_macho_obj_argv(comp_bin, tc_mode, ("--aln-manifest" if al_truthy(tmp_man) else "--file"), (tmp_man if al_truthy(tmp_man) else head(staged_paths)), tmp_obj)
                     ex = sys_exec(argv, "")
                     if al_truthy(tmp_man):
                         sys_unlink(tmp_man)
@@ -3359,140 +3309,6 @@ def xal_macho_publish_pair(out_path: str, ar_bytes: str, plan_p: str, plan_json:
             xal_rm_empty_stage(staging)
         return err
 
-# True when `p` is an absolute path to a regular executable file accessible via `sys-stat`.
-# local
-# !caps: (!fs-ro !try)
-def xal_darwin_exec_file_p(p: str) -> bool:
-    return (
-        (
-            (
-                (
-                    lambda st:
-                        (
-                            pairp(st) and
-                            (
-                                al_bool(al_num_eq((nth(2, st) & 61440), 32768)) and
-                                al_bool((not al_num_eq((nth(2, st) & 73), 0)))
-                            )
-                        )
-                )(xal_stat_quiet(p))
-                if al_num_eq(al_at(p, 0), 47)
-                else None
-            )
-            if (al_len(p) > 0)
-            else None
-        )
-        if stringp(p)
-        else None
-    )
-
-# Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent.
-# local
-# !caps: (!fs-ro !exec !try)
-def xal_darwin_find_dsymutil() -> str:
-    ev = xal_getenv("DSYMUTIL")
-    if (stringp(ev) and al_truthy(xal_darwin_exec_file_p(ev))):
-        return ev
-    elif al_truthy(xal_darwin_exec_file_p("/usr/bin/dsymutil")):
-        return "/usr/bin/dsymutil"
-    elif al_truthy(xal_darwin_exec_file_p("/opt/llvm/bin/dsymutil")):
-        return "/opt/llvm/bin/dsymutil"
-    else:
-        r = sys_exec(["/bin/sh", "-c", "command -v dsymutil 2>/dev/null || true"], "")
-        o0 = (head(tail(r)) if al_num_eq(head(r), 0) else "")
-        n = al_len(o0)
-        o = (
-            al_sub(o0, 0, al_wrap((n - 1)))
-            if ((n > 1) and al_num_eq(al_at(o0, al_wrap((n - 1))), 10))
-            else o0
-        )
-        if al_truthy(xal_darwin_exec_file_p(o)):
-            return o
-        else:
-            return ""
-
-# Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely.
-# local
-# !caps: (!fs !exec !try)
-def xal_darwin_finish_dsym(dsymutil: str, staged_exe: str, staged_dsym: str, staged_obj: str, out_dst: str) -> Any:
-    dsym_dst = (out_dst + ".dSYM")
-    dx = sys_exec([dsymutil, "-o", staged_dsym, staged_exe], "")
-    xa_try((lambda : sys_unlink(staged_obj)))
-    if (not al_num_eq(head(dx), 0)):
-        return ("dsymutil failed: " + nth(2, dx) + head(tail(dx)))
-    elif (xal_stat_quiet(staged_dsym) is None):
-        return ("dsymutil did not produce expected bundle: " + dsym_dst)
-    elif al_truthy(xal_lstat_symlink_p(out_dst)):
-        return ("Refusing symlinked Darwin output: " + out_dst)
-    elif al_truthy((lambda ost: (nth(3, ost) if pairp(ost) else None))(xal_lstat_or_err(out_dst))):
-        return ("Darwin output is a directory: " + out_dst)
-    elif al_truthy(xal_lstat_symlink_p(dsym_dst)):
-        return ("Refusing symlinked dSYM output: " + dsym_dst)
-    else:
-        if pairp(xal_lstat_or_err(dsym_dst)):
-            xal_rm_temp_dir(dsym_dst)
-        if (not al_truthy(sys_rename(staged_dsym, dsym_dst))):
-            return ("Cannot publish dSYM bundle: " + dsym_dst)
-        elif (not al_truthy(sys_rename(staged_exe, out_dst))):
-            xal_rm_temp_dir(dsym_dst)
-            return ("Cannot publish Darwin executable: " + out_dst)
-        else:
-            return None
-
-# Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`.
-# local
-# !caps: (!io !fs !exec !try)
-def xal_darwin_link_dbg(out_path: str, obj_bytes: str, stage_info: Any) -> Any:
-    dsym_out = (out_path + ".dSYM")
-    base = xal_path_basename(out_path)
-    dsymutil = xal_darwin_find_dsymutil()
-    if (al_equal(base, "") or al_equal(base, ".") or al_equal(base, "..")):
-        return ("Invalid Darwin output path: " + out_path)
-    elif al_truthy(xal_lstat_symlink_p(out_path)):
-        return ("Refusing symlinked Darwin output: " + out_path)
-    elif al_truthy(xal_lstat_symlink_p(dsym_out)):
-        return ("Refusing symlinked dSYM output: " + dsym_out)
-    elif al_equal(dsymutil, ""):
-        return "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"
-    else:
-        have_stage = (al_eq(al_at(stage_info, 0), sym("stage")) if al_truthy(stage_info) else None)
-        st_res = (
-            cons(al_at(stage_info, 1), None)
-            if al_truthy(have_stage)
-            else (lambda d, e: cons(d, e))(*(xal_output_staging(out_path)))
-        )
-        staging = head(st_res)
-        serr = tail(st_res)
-        if al_truthy(serr):
-            return serr
-        else:
-            odir = xal_path_dirname(staging)
-            ts = str(sys_time_ns())
-            staged_obj = xal_path_join(staging, (".tmp_mobj_" + ts + ".o"))
-            staged_exe = xal_path_join(staging, base)
-            staged_dsym = xal_path_join(staging, (base + ".dSYM"))
-            out_dst = xal_path_join(odir, base)
-            w_obj = xa_try((lambda : bytes_write_file(obj_bytes, staged_obj, 384)))
-            err = (
-                ("Cannot stage Mach-O -g object for Darwin link: " + staged_obj)
-                if (not (al_eq(al_at(w_obj, 0), sym("ok")) and al_truthy(al_at(w_obj, 1))))
-                else (
-                    lambda lx:
-                        (
-                            ("clang arm64 link failed: " + nth(2, lx) + head(tail(lx)))
-                            if (not al_num_eq(head(lx), 0))
-                            else xal_darwin_finish_dsym(dsymutil, staged_exe, staged_dsym, staged_obj, out_dst)
-                        )
-                )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", staged_obj, "-o", staged_exe], ""))
-            )
-            if al_truthy(err):
-                xal_rm_temp_dir(staging)
-            elif al_truthy(have_stage):
-                None
-            else:
-                xal_rm_empty_stage(staging)
-            return err
-
 # Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 # Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 # Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -3506,7 +3322,6 @@ def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[A
     stage_info = al_vec_get_or(compiler, 8, None)
     pre_upaths = al_vec_get_or(compiler, 9, None)
     tc_mode = al_vec_get_or(compiler, 10, "")
-    dbg_p = xal_dbg_mode_p(tc_mode)
     acr_m = xal_acr_mode_of(tc_mode)
     t_scan0 = sys_time_ns()
     if (not al_equal(acr_m, "")):
@@ -3550,16 +3365,20 @@ def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[A
                     else:
                         comp_ns = al_wrap((sys_time_ns() - t_comp0))
                         t_lnk0 = sys_time_ns()
-                        link_err = (xal_darwin_link_dbg(out_path, obj_bytes, stage_info) if (al_truthy(use_darwin_ld) and al_truthy(dbg_p)) else ((
-                            lambda lx:
-                                (None if al_num_eq(head(lx), 0) else ("clang arm64 link failed: " + nth(2, lx)))
-                        )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "")) if al_truthy(use_darwin_ld) else (
-                            lambda ar_bytes:
-                                (
-                                    lambda plan_json:
-                                        xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
-                                )(xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit, dbg_p))
-                        )(xal_bsd_ar_pack("app.o", obj_bytes))))
+                        link_err = (
+                            (
+                                lambda lx:
+                                    (None if al_num_eq(head(lx), 0) else ("clang arm64 link failed: " + nth(2, lx)))
+                            )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], ""))
+                            if al_truthy(use_darwin_ld)
+                            else (
+                                lambda ar_bytes:
+                                    (
+                                        lambda plan_json:
+                                            xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
+                                    )(xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit))
+                            )(xal_bsd_ar_pack("app.o", obj_bytes))
+                        )
                         if al_truthy(link_err):
                             return xal_fail_staged(stage_info, link_err)
                         else:

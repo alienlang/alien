@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 166 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,14 +9,16 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
-  if (a === null || typeof a !== "object") return a === b ? true : null;
-  if (b === null || typeof b !== "object") return null;
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a.constructor !== b.constructor) return null;
-  const ka = Object.keys(a), kb = Object.keys(b);
-  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,8 +40,7 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
-  if (v === null) return 0n;
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -4012,166 +4013,5 @@ function xalLinkEmitElf64(st) {
       nRel64
     ], null] : [null, ("Failed to write ELF64 atomically to " + outElf)]))
   );
-}
-
-/** Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`. */
-// local
-/** @param {string} bs @param {bigint} off @returns {bigint} */
-function xalElfU16le(bs, off) {
-  return (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1n))) << 8n)));
-}
-
-/** Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`. */
-// local
-/** @param {string} bs @param {bigint} off @returns {bigint} */
-function xalElfU64le(bs, off) {
-  return (xalU32Le(bs, off) | al_wrap((xalU32Le(bs, al_wrap((off + 4n))) << 32n)));
-}
-
-/** True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`. */
-// local
-/** @param {string} bs @param {bigint} pos @param {bigint} lim @returns {boolean} */
-function xalElfShstrEqBssP(bs, pos, lim) {
-  return (
-    al_bool((pos >= 0n)) &&
-    (
-      al_bool((al_wrap((pos + 5n)) <= lim)) &&
-      (
-        al_bool((al_at(bs, pos) === 46n)) &&
-        (
-          al_bool((al_at(bs, al_wrap((pos + 1n))) === 98n)) &&
-          (
-            al_bool((al_at(bs, al_wrap((pos + 2n))) === 115n)) &&
-            (
-              al_bool((al_at(bs, al_wrap((pos + 3n))) === 115n)) &&
-              al_bool((al_at(bs, al_wrap((pos + 4n))) === 0n))
-            )
-          )
-        )
-      )
-    )
-  );
-}
-
-/** Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1. */
-// local
-/** @param {string} bs @param {bigint} shoff @param {bigint} i @param {bigint} shnum @param {bigint} strOff @param {bigint} strEnd @returns {bigint} */
-function xalElfFindBssShdrLoop(bs, shoff, i, shnum, strOff, strEnd) {
-  if ((i >= shnum)) {
-    return -1n;
-  } else {
-    const hdr = al_wrap((shoff + al_wrap((i * 64n))));
-    const shName = xalU32Le(bs, hdr);
-    const shType = xalU32Le(bs, al_wrap((hdr + 4n)));
-    if (((shType === 8n) && al_truthy(xalElfShstrEqBssP(bs, al_wrap((strOff + shName)), strEnd)))) {
-      return hdr;
-    } else {
-      return xalElfFindBssShdrLoop(bs, shoff, al_wrap((i + 1n)), shnum, strOff, strEnd);
-    }
-  }
-}
-
-/** Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid. */
-// local
-/** @param {string} bs @returns {bigint} */
-function xalElfFindBssShdr(bs) {
-  const n = al_len(bs);
-  if ((n < 176n)) {
-    return -1n;
-  } else {
-    const shoff = xalElfU64le(bs, 40n);
-    const shent = xalElfU16le(bs, 58n);
-    const shnum = xalElfU16le(bs, 60n);
-    const shstr = xalElfU16le(bs, 62n);
-    const tblSz = al_wrap((shnum * 64n));
-    if (((!(shent === 64n)) ||
-      (shnum <= 0n) ||
-      (shstr >= shnum) ||
-      (shoff < 176n) ||
-      (shoff > al_wrap((n - tblSz))))) {
-      return -1n;
-    } else {
-      const shstrHdr = al_wrap((shoff + al_wrap((shstr * 64n))));
-      const strType = xalU32Le(bs, al_wrap((shstrHdr + 4n)));
-      const strOff = xalElfU64le(bs, al_wrap((shstrHdr + 24n)));
-      const strSz = xalElfU64le(bs, al_wrap((shstrHdr + 32n)));
-      if (((!(strType === 3n)) ||
-        (strOff < 0n) ||
-        (strSz < 0n) ||
-        (strOff > n) ||
-        (strSz > al_wrap((n - strOff))))) {
-        return -1n;
-      } else {
-        return xalElfFindBssShdrLoop(bs, shoff, 0n, shnum, strOff, al_wrap((strOff + strSz)));
-      }
-    }
-  }
-}
-
-/** True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120. */
-// local
-/** @param {string} bs @returns {boolean} */
-function xalElf64RwHdrOkP(bs) {
-  return (
-    al_bool((al_len(bs) >= 176n)) &&
-    (
-      al_bool((al_at(bs, 0n) === 127n)) &&
-      (
-        al_bool((al_at(bs, 1n) === 69n)) &&
-        (
-          al_bool((al_at(bs, 2n) === 76n)) &&
-          (
-            al_bool((al_at(bs, 3n) === 70n)) &&
-            (
-              al_bool((al_at(bs, 4n) === 2n)) &&
-              (
-                al_bool((al_at(bs, 5n) === 1n)) &&
-                (al_bool((xalU32Le(bs, 120n) === 1n)) && al_bool((xalU32Le(bs, 124n) === 6n)))
-              )
-            )
-          )
-        )
-      )
-    )
-  );
-}
-
-/** Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64. */
-/** @param {string} bs @param {bigint} bssSize @returns {(string | null)} */
-function xalDbgPatchElfBssSize(bs, bssSize) {
-  if ((bssSize === 180224n)) {
-    return bs;
-  } else if (((bssSize < 180224n) || (!al_truthy(xalElf64RwHdrOkP(bs))))) {
-    return null;
-  } else {
-    const bssHdr = xalElfFindBssShdr(bs);
-    if (((bssHdr < 176n) || (al_wrap((bssHdr + 64n)) > al_len(bs)))) {
-      return null;
-    } else {
-      const pVaddr = xalElfU64le(bs, 136n);
-      const pMemsz = xalElfU64le(bs, 160n);
-      const shAddr = xalElfU64le(bs, al_wrap((bssHdr + 16n)));
-      const shSzOff = al_wrap((bssHdr + 32n));
-      const shSz = xalElfU64le(bs, shSzOff);
-      if ((!((shAddr >= pVaddr) &&
-        (shSz >= 0n) &&
-        (al_wrap((shAddr + shSz)) === al_wrap((pVaddr + pMemsz)))))) {
-        return null;
-      } else {
-        const delta = al_wrap((bssSize - 180224n));
-        const newMemsz = al_wrap((pMemsz + delta));
-        const newShSz = al_wrap((shSz + delta));
-        return bytesConcat(
-          [
-            al_sub(bs, 0n, 160n),
-            bytesU64(newMemsz),
-            al_sub(bs, 168n, shSzOff),
-            bytesU64(newShSz),
-            al_sub(bs, al_wrap((shSzOff + 8n)), al_len(bs))
-          ]
-        );
-      }
-    }
-  }
 }
 

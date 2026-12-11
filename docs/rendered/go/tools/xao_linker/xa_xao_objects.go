@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 41 effectful]
-// effects: sys-exec=9, spawn=1
+// [Alien pure view (go) | 245 fns, 0 structs | 37 effectful]
+// effects: sys-exec=6, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -4014,45 +4014,9 @@ func xalMachoIdxField(idxs []int64, fvec []any, slot int64, acc XalStrList) XalS
 	}
 }
 
-// Push repeated `flag val` pairs onto `acc` in original list order.
-// local
-func xalDbgPushKvLoop(flag string, xs XalStrList, acc XalStrList) XalStrList {
-	if (xs == nil) {
-		return reverse(acc)
-	} else {
-		return xalDbgPushKvLoop(flag, alTail(xs), alCons(alHead(xs), alCons(flag, acc)))
-	}
-}
-
-// Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order.
-// local
-func xalDbgPushMapLoop(ps []XalStrPair, acc XalStrList) XalStrList {
-	if (ps == nil) {
-		return reverse(acc)
-	} else {
-		p := alHead(ps)
-		return xalDbgPushMapLoop(
-			alTail(ps),
-			alCons(alCat(alHead(p), "=", alTail(p)), alCons("--debug-map", acc)),
-		)
-	}
-}
-
-// Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off.
-func xalDbgObjCliFlags(tcMode string, cwd string, dbgSrcs XalStrList) XalStrList {
-	if (!alTruthy(xalDbgModeP(tcMode))) {
-		return nil
-	} else {
-		pmaps := xalDbgExtractMaps(tcMode, 0, nil)
-		sFlags := xalDbgPushKvLoop("--debug-src", dbgSrcs, nil)
-		mFlags := xalDbgPushMapLoop(pmaps, nil)
-		return append([]any{"--debug-comp-dir", cwd}, append(sFlags, mFlags))
-	}
-}
-
 // Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
 // local
-func xalMachoObjArgv(compBin string, tcMode string, inFlag string, inVal string, outObj string, cwd string, dbgSrcs XalStrList) XalStrList {
+func xalMachoObjArgv(compBin string, tcMode string, inFlag string, inVal string, outObj string) XalStrList {
 	b0 := []any{
 		compBin,
 		"--call",
@@ -4079,9 +4043,7 @@ func xalMachoObjArgv(compBin string, tcMode string, inFlag string, inVal string,
 	dp := xalA64DpDdFlag(tcMode)
 	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
 	b6 := func() any { if alTruthy(dp) { return append(b5, []any{dp}) }; return b5 }()
-	dflags := xalDbgObjCliFlags(tcMode, cwd, dbgSrcs)
-	b7 := func() any { if alTruthy(dflags) { return append(b6, dflags) }; return b6 }()
-	return append(b7, []any{inFlag, inVal})
+	return append(b6, []any{inFlag, inVal})
 }
 
 // Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
@@ -4120,7 +4082,7 @@ func xalMachoExeOutPath(outPath string) string {
 
 // Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
 // local
-func xalMachoLinkPlanJson(outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool, dbgP bool) string {
+func xalMachoLinkPlanJson(outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool) string {
 	exeOut := xalMachoExeOutPath(outPath)
 	cmd := []any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", exeOut}
 	return bytesConcat(
@@ -4147,9 +4109,6 @@ func xalMachoLinkPlanJson(outPath string, objPath string, parseHits int64, parse
 			",\n",
 			"  \"obj_hit\": ",
 			func() any { if alTruthy(objHit) { return "true" }; return "false" }(),
-			",\n",
-			"  \"debug\": ",
-			func() any { if alTruthy(dbgP) { return "true" }; return "false" }(),
 			"\n",
 			"}\n",
 		},
@@ -4219,11 +4178,7 @@ func xalMachoStageSrcs(idxs []int64, fvec []any, srcMap any, stageDir string, ou
 // !caps: (!io !fs !exec !try)
 func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, srcMap any, compiler []any, tcMode string, cacheDir string) (any, any, any, any) {
 	compKey := alAt(compiler, 1)
-	dbgP := xalDbgModeP(tcMode)
-	cwd := func() any { if alTruthy(dbgP) { return xalDbgCwd() }; return "" }()
-	absPaths := func() any { if alTruthy(dbgP) { return xalDbgAbsPaths(cwd, xalMachoIdxField(topoIdxs, fvec, 1, nil), nil) }; return nil }()
-	dbgSrcs := func() any { if alTruthy(dbgP) { return reverse(absPaths) }; return nil }()
-	okey := func() any { if alTruthy(dbgP) { return xalHash16Multi(alCons("macho-obj-dbg-v1", alCons(compKey, alCons("aarch64-apple-darwin", alCons(tcMode, alCons(cwd, append(absPaths, orderedHashes))))))) }; return xalHash16Multi(alCons("macho-obj-v2", alCons(compKey, alCons("aarch64-apple-darwin", alCons(tcMode, orderedHashes))))) }()
+	okey := xalHash16Multi(alCons("macho-obj-v2", alCons(compKey, alCons("aarch64-apple-darwin", alCons(tcMode, orderedHashes)))))
 	objPath := xalPathJoin(cacheDir, alCat("macho_", okey, ".o"))
 	shaPath := xalPathJoin(cacheDir, alCat("macho_", okey, ".sha256"))
 	cObj := xalReadInput(objPath)
@@ -4282,8 +4237,6 @@ func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, s
 						func() any { if alTruthy(tmpMan) { return "--aln-manifest" }; return "--file" }(),
 						alOr(tmpMan, func() any { return alHead(stagedPaths) }),
 						tmpObj,
-						cwd,
-						dbgSrcs,
 					)
 					ex := sysExec(argv, "")
 					if alTruthy(tmpMan) {
@@ -4453,147 +4406,6 @@ func xalMachoPublishPair(outPath string, arBytes string, planP string, planJson 
 	}
 }
 
-// True when `p` is an absolute path to a regular executable file accessible via `sys-stat`.
-// local
-// !caps: (!fs-ro !try)
-func xalDarwinExecFileP(p string) bool {
-	return (stringp(p) &&
-		(alLen(p) > 0) &&
-		(alAt(p, 0) == 47) &&
-		alTruthy(func() any {
-			st := xalStatQuiet(p)
-			return (pairp(st) && ((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0)))
-		}()))
-}
-
-// Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent.
-// local
-// !caps: (!fs-ro !exec !try)
-func xalDarwinFindDsymutil() string {
-	ev := xalGetenv("DSYMUTIL")
-	if (stringp(ev) && alTruthy(xalDarwinExecFileP(ev))) {
-		return ev
-	} else if alTruthy(xalDarwinExecFileP("/usr/bin/dsymutil")) {
-		return "/usr/bin/dsymutil"
-	} else if alTruthy(xalDarwinExecFileP("/opt/llvm/bin/dsymutil")) {
-		return "/opt/llvm/bin/dsymutil"
-	} else {
-		r := sysExec([]any{"/bin/sh", "-c", "command -v dsymutil 2>/dev/null || true"}, "")
-		o0 := func() any { if (alHead(r) == 0) { return alHead(alTail(r)) }; return "" }()
-		n := alLen(o0)
-		o := func() any { if ((n > 1) && (alAt(o0, alWrap((n - 1))) == 10)) { return alSub(o0, 0, alWrap((n - 1))) }; return o0 }()
-		if alTruthy(xalDarwinExecFileP(o)) {
-			return o
-		} else {
-			return ""
-		}
-	}
-}
-
-// Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely.
-// local
-// !caps: (!fs !exec !try)
-func xalDarwinFinishDsym(dsymutil string, stagedExe string, stagedDsym string, stagedObj string, outDst string) any {
-	dsymDst := alCat(outDst, ".dSYM")
-	dx := sysExec([]any{dsymutil, "-o", stagedDsym, stagedExe}, "")
-	xaTry(
-		func() any {
-			return sysUnlink(stagedObj)
-		},
-	)
-	if (!(alHead(dx) == 0)) {
-		return alCat("dsymutil failed: ", nth(2, dx), alHead(alTail(dx)))
-	} else if (xalStatQuiet(stagedDsym) == nil) {
-		return alCat("dsymutil did not produce expected bundle: ", dsymDst)
-	} else if alTruthy(xalLstatSymlinkP(outDst)) {
-		return alCat("Refusing symlinked Darwin output: ", outDst)
-	} else if alTruthy(func() any {
-		ost := xalLstatOrErr(outDst)
-		return alAnd(pairp(ost), func() any { return nth(3, ost) })
-	}()) {
-		return alCat("Darwin output is a directory: ", outDst)
-	} else if alTruthy(xalLstatSymlinkP(dsymDst)) {
-		return alCat("Refusing symlinked dSYM output: ", dsymDst)
-	} else {
-		if pairp(xalLstatOrErr(dsymDst)) {
-			xalRmTempDir(dsymDst)
-		}
-		if (!(alTruthy(sysRename(stagedDsym, dsymDst)))) {
-			return alCat("Cannot publish dSYM bundle: ", dsymDst)
-		} else if (!(alTruthy(sysRename(stagedExe, outDst)))) {
-			xalRmTempDir(dsymDst)
-			return alCat("Cannot publish Darwin executable: ", outDst)
-		} else {
-			return nil
-		}
-	}
-}
-
-// Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`.
-// local
-// !caps: (!io !fs !exec !try)
-func xalDarwinLinkDbg(outPath string, objBytes string, stageInfo any) any {
-	dsymOut := alCat(outPath, ".dSYM")
-	base := xalPathBasename(outPath)
-	dsymutil := xalDarwinFindDsymutil()
-	if (alEqual(base, "") || alEqual(base, ".") || alEqual(base, "..")) {
-		return alCat("Invalid Darwin output path: ", outPath)
-	} else if alTruthy(xalLstatSymlinkP(outPath)) {
-		return alCat("Refusing symlinked Darwin output: ", outPath)
-	} else if alTruthy(xalLstatSymlinkP(dsymOut)) {
-		return alCat("Refusing symlinked dSYM output: ", dsymOut)
-	} else if alEqual(dsymutil, "") {
-		return "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"
-	} else {
-		haveStage := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("stage")) })
-		stRes := func() any {
-			if alTruthy(haveStage) {
-				return alCons(alAt(stageInfo, 1), nil)
-			} else {
-				d, e := xalOutputStaging(outPath)
-				return alCons(d, e)
-			}
-		}()
-		staging := alHead(stRes)
-		serr := alTail(stRes)
-		if alTruthy(serr) {
-			return serr
-		} else {
-			odir := xalPathDirname(staging)
-			ts := alStr(sysTimeNs())
-			stagedObj := xalPathJoin(staging, alCat(".tmp_mobj_", ts, ".o"))
-			stagedExe := xalPathJoin(staging, base)
-			stagedDsym := xalPathJoin(staging, alCat(base, ".dSYM"))
-			outDst := xalPathJoin(odir, base)
-			wObj := xaTry(
-				func() any {
-					return bytesWriteFile(objBytes, stagedObj, 384)
-				},
-			)
-			err := func() any {
-				if (!(alEq(alAt(wObj, 0), alSym("ok")) && alTruthy(alAt(wObj, 1)))) {
-					return alCat("Cannot stage Mach-O -g object for Darwin link: ", stagedObj)
-				} else {
-					lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", stagedObj, "-o", stagedExe}, "")
-					if (!(alHead(lx) == 0)) {
-						return alCat("clang arm64 link failed: ", nth(2, lx), alHead(alTail(lx)))
-					} else {
-						return xalDarwinFinishDsym(dsymutil, stagedExe, stagedDsym, stagedObj, outDst)
-					}
-				}
-			}()
-			if alTruthy(err) {
-				xalRmTempDir(staging)
-			} else if alTruthy(haveStage) {
-				_ = nil
-			} else {
-				xalRmEmptyStage(staging)
-			}
-			return err
-		}
-	}
-}
-
 // Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 // Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 // Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -4607,7 +4419,6 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 	stageInfo := alVecGetOr(compiler, 8, nil)
 	preUpaths := alVecGetOr(compiler, 9, nil)
 	tcMode := alVecGetOr(compiler, 10, "")
-	dbgP := xalDbgModeP(tcMode)
 	acrM := xalAcrModeOf(tcMode)
 	tScan0 := sysTimeNs()
 	if (!(alEqual(acrM, ""))) {
@@ -4660,9 +4471,7 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 						compNs := alWrap((sysTimeNs() - tComp0))
 						tLnk0 := sysTimeNs()
 						linkErr := func() any {
-							if (alTruthy(useDarwinLd) && alTruthy(dbgP)) {
-								return xalDarwinLinkDbg(outPath, objBytes, stageInfo)
-							} else if alTruthy(useDarwinLd) {
+							if alTruthy(useDarwinLd) {
 								lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath}, "")
 								if (alHead(lx) == 0) {
 									return nil
@@ -4671,7 +4480,7 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 								}
 							} else {
 								arBytes := xalBsdArPack("app.o", objBytes)
-								planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit, dbgP)
+								planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit)
 								return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo)
 							}
 						}()

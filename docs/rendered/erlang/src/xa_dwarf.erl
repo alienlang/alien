@@ -3439,7 +3439,27 @@ xa_dw_x64_ffi_sweep(Pts, Evs, All, Pending, Fnlen, Pro, Cur, PrevR, PrevCm, Loc,
                     Arg = xa_dwc_pk_arg(Pk),
                     Cfa1 = xa_dwc_step_ev(al_car(In), Pk, Kind, al_cdr(Evs), All, Fnlen, nil),
                     Bit = xa_dw_x64_ffi_bit(Arg),
-                    Cm1 = case ((Kind =:= 1) andalso (P >= Pro) andalso (P < al_wrap((Pro + 10))) andalso (not (Bit =:= 0))) of
+                    ExpSp = case (Arg =:= 3) of
+                        true -> 16;
+                        false -> case (Arg =:= 12) of
+                            true -> 32;
+                            false -> case (Arg =:= 13) of
+                                true -> 40;
+                                false -> case (Arg =:= 14) of
+                                    true -> 48;
+                                    false -> case (Arg =:= 15) of
+                                        true -> 56;
+                                        false -> -1
+                                    end
+                                end
+                            end
+                        end
+                    end,
+                    Cm1 = case ((Kind =:= 1) andalso
+                        (P >= Pro) andalso
+                        (P < al_wrap((Pro + 10))) andalso
+                        (not (Bit =:= 0)) andalso
+                        (xa_dwc_st_sp(Cfa1) =:= ExpSp)) of
                         true -> (al_cdr(In) bor Bit);
                         false -> case ((Kind =:= 2) andalso (not (Bit =:= 0))) of
                             true -> (al_cdr(In) band (Bit bxor 31));

@@ -298,8 +298,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -423,7 +422,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -5547,10 +5551,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     sub_ri(int64_t{11}, int64_t{1}),
     jmp(int64_t{2}),
     label(int64_t{3}),
-    movzx_rm8(int64_t{0}, int64_t{9}, int64_t{1}),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("ne", int64_t{1}),
     movzx_rm8(int64_t{0}, int64_t{9}, int64_t{0}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", int64_t{1}),
+    movzx_rm8(int64_t{2}, int64_t{9}, int64_t{1}),
+    cmp_ri(int64_t{2}, int64_t{0}),
+    jcc("ne", int64_t{1}),
     cmp_ri(int64_t{0}, int64_t{49}),
     jcc("e", int64_t{9}),
     cmp_ri(int64_t{0}, int64_t{50}),
@@ -7192,7 +7198,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+/// Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 // local
 [[nodiscard]] AlVal xa_be_x64_sdot_used_xmms(auto xm, int64_t i, int64_t n, int64_t mask) {
   if (!al_is_vec(xm)) {
@@ -7205,7 +7211,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       xm,
       al_fx_add(i, int64_t{1}),
       n,
-      al_if((al_is_pair(xl) && al_eq(al_head(xl), al_sym("xmm"))), [&]() { return (mask | al_shl(int64_t{1}, al_tail(xl))); }, [&]() { return mask; })
+      al_if((al_is_pair(xl) && (al_eq(al_head(xl), al_sym("xmm")) || al_eq(al_head(xl), al_sym("ymm")))), [&]() { return (mask | al_shl(int64_t{1}, al_tail(xl))); }, [&]() { return mask; })
     );
   }
 }
