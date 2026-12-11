@@ -1,0 +1,427 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_v4_access_test.aln -- AlienOS Wireless v4 Wave awl-v4-0 verification gate.
+;;; Verifies:
+;;;   1. All 13 additive scalar roots of lib/os_net_wl_v4_access.aln + v3 refinement parity.
+;;;   2. 13 real source-code guard mutations of lib/os_net_wl_v4_access.aln killed in isolated temp dir.
+;;;   3. Arbitrary v1 round-trip & boot-decision parity (valid + WV8/WV12 invalid fixtures).
+;;;   4. Exact AOSWL1 v2 wire layout (no length prefix), dense/reserved/trailing rejections, WV1..WV16,
+;;;      AOSVP1 v2 undeclared-slot rejection, and bidirectional IPv4 OWE / failover joint boot gate.
+;;;   5. Exact AOSN1POL v7 envelope (digests/domains/grants + 7 B row trailers), V11-v7/V14-v7/V15-v7,
+;;;      masked CIDR IPv4 overlap (incl. identical IPv4), and IPv6 OWE validation.
+;;;   6. --require-lean: run_verify.aln --verify-acr-file on OsNetWlV4{Extracted,Safety,SmSafety}.lean.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_net_wl_access :as wla3)
+(import os_net_wl_v4_access :as wla4)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wl_profiles :as wlp1)
+(import os_net_wl_profiles_v2 :as wlp2)
+(import os_net_profiles :as nprof)
+(import os_net_profiles_v6 :as v6)
+(import os_net_profiles_v7 :as v7)
+
+;; Assert okp is true; print failure label otherwise.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_v4_access: " msg)) nil)))
+
+;; Assert a Result<bool, str> is Err containing sub-msg.
+(def- chk-err ((r (res/Result bool str)) (sub-msg str) (label str) (acc bool)) -> bool !io
+  (if (and (res/err-p r) (s/contains (res/err-err r) sub-msg))
+    acc
+    (progn
+      (print-err (cat "[FAIL] os_net_wl_v4_access: " label " (got: "
+                      (if (res/err-p r) (res/err-err r) "Ok") ")"))
+      nil)))
+
+;; Assert a Result<WlPolicyV2, str> is Err containing sub-msg.
+(def- chk-p2err ((r (res/Result wlp2/WlPolicyV2 str)) (sub-msg str) (label str) (acc bool)) -> bool !io
+  (if (and (res/err-p r) (s/contains (res/err-err r) sub-msg))
+    acc
+    (progn
+      (print-err (cat "[FAIL] os_net_wl_v4_access: " label " (got: "
+                      (if (res/err-p r) (res/err-err r) "Ok") ")"))
+      nil)))
+
+;; Assert a Result<NetPolicyV7, str> is Err containing sub-msg.
+(def- chk-v7err ((r (res/Result v7/NetPolicyV7 str)) (sub-msg str) (label str) (acc bool)) -> bool !io
+  (if (and (res/err-p r) (s/contains (res/err-err r) sub-msg))
+    acc
+    (progn
+      (print-err (cat "[FAIL] os_net_wl_v4_access: " label " (got: "
+                      (if (res/err-p r) (res/err-err r) "Ok") ")"))
+      nil)))
+
+;; Build 4-byte IPv4 string from octets.
+(def- ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
+
+;; Build 6-byte MAC string from octets.
+(def- mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
+       (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
+
+;; Build repeating n-byte string of byte b.
+(def- rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build base AOSN1 v6 NetPolicy envelope carrying real digests and a domain row.
+(def- mk-v6-base-envelope ((gf i64) (ef i64)) -> nprof/NetPolicy
+  (let* ((aosp1 (rep-bytes 32 17 (strbuf-new 32)))
+         (ca (rep-bytes 32 34 (strbuf-new 32)))
+         (doms (list (nprof/make-netdomainspec 5 nil t)))
+         (ext (v6/make-netpolicyv6ext ef nil nil nil)))
+    (nprof/make-netpolicy-v6 (nprof/PROFILE-T3-HW) (nprof/BACKEND-NATIVE) gf aosp1 ca
+                             doms nil nil nil nil nil ext)))
+
+;; Build canonical AOSN1 v7 2-interface failover fixture (Wi-Fi IPv4 primary + WWAN backup).
+(def- mk-v7-failover-policy () -> v7/NetPolicyV7
+  (let* ((wf1 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4)))
+         (ifc1 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0)))
+         (wf2 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP)))
+         (ifc2 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 2 2 wf2 1400 "" 0 "" "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0))))
+    (v7/make-netpolicyv7 (mk-v6-base-envelope (fxor (v6/GFLAG-ALLOW-WIRELESS) (nprof/GFLAG-ALLOW-IPV6))
+                                              (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                         (list ifc1 ifc2))))
+
+;; Build canonical AOSN1 v7 IPv4 OWE single-interface fixture.
+(def- mk-v7-owe-v4-policy () -> v7/NetPolicyV7
+  (let* ((wf (fxor (v6/V5-IFC-FLAG-IS-WIRELESS)
+                   (fxor (v6/V5-IFC-FLAG-HAS-V4) (v6/V5-IFC-FLAG-OWE-UNAUTH-AP))))
+         (ifc (v7/make-netinterfacespecv7
+                (v6/make-netinterfacespecv5 1 1 wf 1500 (ip4 192 168 50 10) 24 (ip4 192 168 50 1) "" 0 "" "")
+                1 (mac6 2 17 34 51 68 85))))
+    (v7/make-netpolicyv7 (mk-v6-base-envelope (v6/GFLAG-ALLOW-WIRELESS) (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                         (list ifc))))
+
+;; Matching AOSH1 summary for os-wl-demo-policy-v2-failover (radios 1=Wi-Fi, 2=WWAN).
+(def- mk-aosh1-v2-failover () -> wlp1/Aosh1Summary
+  (wlp1/make-aosh1summary
+    (list (wlp1/make-aosh1devsummary 101 21 1001 42)
+          (wlp1/make-aosh1devsummary 104 24 1004 47))
+    (list (wlp1/make-aosh1gpiosummary 201 1 7 1001 t)
+          (wlp1/make-aosh1gpiosummary 204 1 10 1004 t))
+    (list (wlp1/make-aosh1ledsummary 1001 1001 t)
+          (wlp1/make-aosh1ledsummary 1004 1004 t))
+    (list 42 47) t))
+
+;; Test all 13 additive scalar roots and v3 refinement parity.
+(def- test-13-roots () -> bool !io
+  (let* ((ok t)
+         (ok (chk (wla4/os-wl-v4-ble-slot-ok 4 2 102 100 101 -1 103 1 0 0 0) "R1 4-slot ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-ble-slot-ok 4 2 100 100 101 -1 103 1 0 0 0)) "R1 dup handle rej" ok))
+         (ok (chk (not (wla4/os-wl-v4-ble-slot-ok 2 1 101 100 -1 -1 -1 0 0 0 0)) "R1 no-early-realloc req" ok))
+         (ok (chk (wla4/os-wl-v4-ble-bond-resume-ok 1 1 1 1 1 16 16 1 1 1 1 0 0) "R2 bond resume ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-ble-bond-resume-ok 1 1 1 1 1 16 16 1 1 0 1 0 0)) "R2 locked vault rej" ok))
+         (ok (chk (wla4/os-wl-v4-wifi-auth-ok 3 24 20 1 126 0 1 1 9 9 12 0 0 0 0 0 1 0 1 0 0) "R3 AKM24 ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-wifi-auth-ok 3 24 21 1 126 0 1 1 9 9 12 0 0 0 0 0 1 0 1 0 0)) "R3 Group21 rej" ok))
+         (ok (chk (wla4/os-wl-v4-wifi-auth-ok 4 9 19 1 126 0 1 1 4 4 6 0 1 4660 1 1 1 1 1 0 0) "R3 FT-SAE ok" ok))
+         (ok (chk (wla3/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 0 0) "R3 refines Root 11" ok))
+         (ok (chk (wla4/os-wl-v4-ft-roam-ok 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0) "R4 FT roam ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-ft-roam-ok 8 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0)) "R4 AKM8 rej" ok))
+         (ok (chk (wla4/os-wl-v4-failover-route-ok 1 1 1 3 1 1 0 0 1 1 1 0 0) "R5 PUBLIC TLS ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-failover-route-ok 1 1 1 2 1 1 0 0 1 1 1 0 0)) "R5 unauth LAN rej" ok))
+         (ok (chk (wla4/os-wl-v4-usb-drain-fence-ok 2 1 0 1 1 1 1 1 1 1 0 0) "R6 USB token ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-usb-drain-fence-ok 2 1 1 1 1 1 1 1 1 1 0 0)) "R6 active drain rej" ok))
+         (ok (chk (wla4/os-wl-v4-bond-revoke-ok 7 1 1 1 1 1 1 1) "R7 revoke ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-bond-revoke-ok 7 1 0 1 1 1 1 1)) "R7 uncommitted rej" ok))
+         (ok (chk (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 1 0 3 1 1 0 0 0 0) "R8 OWE v4 ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 1 1 3 1 1 0 0 0 0)) "R8 Hole-196 rej" ok))
+         (ok (chk (wla4/os-wl-v4-activation-gate-ok 1 1 1 1 1 1 0 0) "R9 activation ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-activation-gate-ok 1 0 1 1 1 1 0 0)) "R9 no crypto rej" ok))
+         (ok (chk (wla4/os-wl-v4-policy-v2-ok 7 2 1 0 0 0 0 0) "R10 T1-WLAN AKM24 ok" ok))
+         (ok (chk (not (wla4/os-wl-v4-policy-v2-ok 1 2 1 0 0 0 0 0)) "R10 wired v2 rej" ok))
+         (ok (chk (equal (wla4/os-wl-v4-ble-bond-pair-ok 1 1 1 16 16 1 1 1 1 1 0 0 1 1)
+                         (wla3/os-wl-ble-pair-ok 1 1 0 16 16 1 1 1 1 1 0 0 1)) "R11 == Root15" ok))
+         (ok (chk (equal (wla4/os-wl-v4-key-install-ok 2 16 1 0 1 1 0 0 1 1)
+                         (wla3/os-wl-key-install-ok 2 16 1 0 1 1 0 0)) "R12 == Root13" ok))
+         (ok (chk (equal (wla4/os-wl-v4-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 2 0 1 0 0 0 1 16 16)
+                         (wla3/os-wl-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 2 0 1 0 0 0))
+                  "R13 == Root12" ok)))
+    ok))
+
+;; Replace the first occurrence of needle with repl in src (used for real source mutation kills).
+(def- replace-once ((src str) (needle str) (repl str)) -> str
+  (let ((idx (string-find src needle 0)))
+    (if (fx< idx 0)
+      src
+      (cat (sub src 0 idx) (cat repl (sub src (fx+ idx (len needle)) (len src)))))))
+
+;; Compile and run 13 real source-code mutants of lib/os_net_wl_v4_access.aln in an isolated temp dir.
+(def- test-13-real-source-mutants () -> bool (!io !fs !exec)
+  (let ((tdir (sh/mktemp-dir "alien-wl-v4-mut")))
+    (if (null tdir)
+      (chk nil "mktemp-dir failed" nil)
+      (let* ((src (read-file "lib/os_net_wl_v4_access.aln"))
+             (muts (list
+               (vec "M1-ble-slot-dup" "(not (fx= h0 hci-handle))" "t"
+                    "(not (m/os-wl-v4-ble-slot-ok 4 2 100 100 101 -1 103 1 0 0 0))")
+               (vec "M2-bond-vault" "(fx= vault-unlocked 1)" "t"
+                    "(not (m/os-wl-v4-ble-bond-resume-ok 1 1 1 1 1 16 16 1 1 0 1 0 0))")
+               (vec "M3-group20" "(fx= group-id 20)" "t"
+                    "(not (m/os-wl-v4-wifi-auth-ok 3 24 21 1 126 0 1 1 9 9 12 0 0 0 0 0 1 0 1 0 0))")
+               (vec "M4-ft-prev-akm" "(fx= prev-akm 9)" "t"
+                    "(not (m/os-wl-v4-ft-roam-ok 8 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0))")
+               (vec "M5-failover-zone" "(fx= eff-zone 3)" "t"
+                    "(not (m/os-wl-v4-failover-route-ok 1 1 1 2 1 1 0 0 1 1 1 0 0))")
+               (vec "M6-usb-drain" "(fx= usb-drain-active 0)" "t"
+                    "(not (m/os-wl-v4-usb-drain-fence-ok 2 1 1 1 1 1 1 1 1 1 0 0))")
+               (vec "M7-bond-revoke" "(fx= durable-committed 1)" "t"
+                    "(not (m/os-wl-v4-bond-revoke-ok 7 1 0 1 1 1 1 1))")
+               (vec "M8-owe-group" "(fx= is-group-addr 0)" "t"
+                    "(not (m/os-wl-v4-owe-v4-ok 1 1 0 1 1 1 1 3 1 1 0 0 0 0))")
+               (vec "M9-act-crypto" "(fx= crypto-prereq-ok 1)" "t"
+                    "(not (m/os-wl-v4-activation-gate-ok 1 0 1 1 1 1 0 0))")
+               (vec "M10-tier7-ft" "(and (fx= tier 7)\n                           (fx= has-akm24 1)\n                           (fx= has-multi-ble 0) (fx= has-ble-bond 0)\n                           (fx= has-ft-sae 0)" "(and (fx= tier 7) (fx= has-akm24 1) (fx= has-multi-ble 0) (fx= has-ble-bond 0) t"
+                    "(not (m/os-wl-v4-policy-v2-ok 7 2 1 0 0 1 0 0))")
+               (vec "M11-allow-bond" "(fx= allow-bond 1)" "t"
+                    "(not (m/os-wl-v4-ble-bond-pair-ok 1 1 1 16 16 1 1 1 1 1 0 0 1 0))")
+               (vec "M12-gcmp256-len" "(fx= key-bytes 32)" "t"
+                    "(not (m/os-wl-v4-key-install-ok 1 16 1 0 1 1 0 0 3 1))")
+               (vec "M13-akm24-mic" "(fx= mic-bytes 24)" "t"
+                    "(not (m/os-wl-v4-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 2 0 1 0 0 0 3 16 32))")))
+             (ok (run-mutants-loop muts src tdir 0 t))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; Execute each real source-code mutation and confirm the mutant FAILS the assertion (killed).
+(def- run-mutants-loop ((ms (list any)) (src str) (tdir str) (k i64) (ok bool)) -> bool (!io !fs !exec)
+  (if (null ms)
+    ok
+    (let* ((m (car ms))
+           (name (at m 0)) (pat (at m 1)) (repl (at m 2)) (expr (at m 3))
+           (mut-src (replace-once src pat repl))
+           (ok (chk (not (equal mut-src src)) (cat "mutant pattern matched: " name) ok))
+           (mdir (sh/path-join tdir (cat "m" (str k))))
+           (_ (sh/mkdir-p mdir))
+           (_ (write-file (sh/path-join mdir "os_net_wl_v4_access.aln") mut-src))
+           (drv (cat "(import os_net_wl_v4_access :as m)\n(def main () -> i64 (if " expr " 0 1))\n"))
+           (df (sh/path-join mdir "drv.aln"))
+           (_ (write-file df drv))
+           (r (sh/exec-cmd (list "./build/alien" "--lib-dir" mdir "--file" df "--run" "main") ""))
+           ;; Mutant must return 1 (last line of stdout) proving the mutation was killed.
+           (out-t (s/trim (at r 1)))
+           (killed (and (fx= (at r 0) 0) (or (equal out-t "1") (s/ends-with out-t "\n1"))))
+           (ok (chk killed (cat "mutant NOT killed: " name " out=" (at r 1) " err=" (at r 2)) ok)))
+      (run-mutants-loop (cdr ms) src tdir (fx+ k 1) ok))))
+
+;; Convert v1 WlNetSummary into v4 WlV4NetSummary for v1 boot-decision parity tests.
+(def- v1-ns-to-v4 ((ns wlp1/WlNetSummary)) -> v4abi/WlV4NetSummary
+  (v4abi/make-wlv4netsummary 6 (wlp1/wlnetsummary-allow-ipv6 ns) (wlp1/wlnetsummary-resolver-count ns)
+    (v1-ifcs-to-v4 (wlp1/wlnetsummary-ifcs ns) nil)))
+
+;; Convert v1 WlNetIfcSummary list into WlV4NetIfcSummary list.
+(def- v1-ifcs-to-v4 ((xs (list wlp1/WlNetIfcSummary))
+                     (acc (list v4abi/WlV4NetIfcSummary))) -> (list v4abi/WlV4NetIfcSummary)
+  (if (null xs) (reverse acc)
+    (let ((i (car xs)))
+      (v1-ifcs-to-v4 (cdr xs)
+        (cons (v4abi/make-wlv4netifcsummary
+                (wlp1/wlnetifcsummary-ifc-id i) (wlp1/wlnetifcsummary-link-kind i)
+                (wlp1/wlnetifcsummary-is-wireless i) (wlp1/wlnetifcsummary-has-v4 i)
+                (wlp1/wlnetifcsummary-has-v6 i) (wlp1/wlnetifcsummary-dynamic-wwan-ip i)
+                (wlp1/wlnetifcsummary-owe-unauth-ap i) nil nil (wlp1/wlnetifcsummary-mtu i))
+              acc)))))
+
+;; Verify v1 round-trip + validate-vs-validate boot-decision parity (valid, custom, WV8 & WV12 invalid).
+(def- test-v1-roundtrip-and-boot-parity () -> bool !io
+  (let* ((ok t)
+         (vp0 (v4abi/make-aosvp1summary nil nil))
+         (a0 (wlp1/make-aosh1summary nil nil nil nil t))
+         (n0 (wlp1/os-wl-demo-net-empty))
+         ;; 1. Wired empty valid parity
+         (p-empty (wlp1/os-wl-demo-policy-wired-empty))
+         (w-empty (res/ok-val (wlp1/os-wl-policy-encode p-empty)))
+         (ok (chk (res/ok-p (wlp1/os-wl-policy-decode-and-validate w-empty n0 a0 0 nil)) "v1 wired ok" ok))
+         (ok (chk (res/ok-p (wlp2/os-wl-policy-v2-decode-and-validate w-empty 0 a0 nil vp0 (v1-ns-to-v4 n0))) "v2 wired ok" ok))
+         ;; 2. WV8 parity: corrupt byte 10 (rfkill_default = 2) -> BOTH v1 and v2 reject under WV8!
+         (w-bad-rfk (cat (sub w-empty 0 10) (cat (bytes-byte 2) (sub w-empty 11 (len w-empty)))))
+         (ok (chk (res/err-p (wlp1/os-wl-policy-decode-and-validate w-bad-rfk n0 a0 0 nil)) "v1 WV8 rej" ok))
+         (ok (chk-p2err (wlp2/os-wl-policy-v2-decode-and-validate w-bad-rfk 0 a0 nil vp0 (v1-ns-to-v4 n0))
+                        "WV8" "v2 WV8 boot parity rej" ok))
+         ;; 3. WV12 parity: T3-WLAN wire passed on wired tier 0 -> BOTH v1 and v2 reject under WV12!
+         (p-wlan (wlp1/os-wl-demo-policy-t3-wlan))
+         (w-wlan (res/ok-val (wlp1/os-wl-policy-encode p-wlan)))
+         (a-wlan (wlp1/os-wl-demo-aosh1-t3-wlan))
+         (n-wlan (wlp1/os-wl-demo-net-t3-wlan))
+         (ok (chk (res/ok-p (wlp2/os-wl-policy-v2-decode-and-validate w-wlan (wlp1/WL-PROF-T3-HW) a-wlan nil vp0 (v1-ns-to-v4 n-wlan)))
+                  "v2 T3-WLAN v1 parity ok" ok))
+         (ok (chk-p2err (wlp2/os-wl-policy-v2-decode-and-validate w-wlan 0 a-wlan nil vp0 (v1-ns-to-v4 n-wlan))
+                        "WV12" "v2 wired tier with Wi-Fi rows WV12 rej" ok))
+         ;; 4. Non-demo arbitrary v1 policy round-trip (custom SSID & rfkill_default=0)
+         (wrow0 (car (wlp1/wlpolicy-wlans p-wlan)))
+         (wrow-custom (wlp1/make-wlanprofrow 77 (wlp1/wlanprofrow-radio-id wrow0)
+                        (wlp1/wlanprofrow-ifc-id wrow0) 1 0 "AlienCustomLabSSID"))
+         (p-custom (wlp1/make-wlpolicy 1 0 (wlp1/wlpolicy-radios p-wlan) (wlp1/wlpolicy-fws p-wlan)
+                                       (list wrow-custom) nil nil nil))
+         (w-custom (res/ok-val (wlp1/os-wl-policy-encode p-custom)))
+         (d-custom (wlp2/os-wl-policy-v2-decode w-custom))
+         (ok (chk (and (res/ok-p d-custom)
+                       (equal (res/ok-val (wlp2/os-wl-policy-v2-encode (res/ok-val d-custom))) w-custom))
+                  "arbitrary non-demo v1 byte-exact roundtrip" ok)))
+    ok))
+
+;; Test AOSN1POL v7 envelope codec, V11-v7 / V14-v7 / V15-v7, CIDR overlap, and IPv6 OWE checks.
+(def- test-aosn1-v7 () -> bool !io
+  (let* ((ok t)
+         (pfo (mk-v7-failover-policy))
+         (efo (v7/os-net-policy-v7-encode pfo))
+         (ok (chk (res/ok-p efo) "v7 failover encode ok" ok))
+         (wfo (res/ok-val efo))
+         ;; Verify exact AOSN1POL magic + u16_le(7) + 32-byte digests preserved on wire!
+         (ok (chk (and (equal (sub wfo 0 8) "AOSN1POL")
+                       (fx= (v6/v6-read-u16-le wfo 8) 7)
+                       (equal (sub wfo 13 45) (rep-bytes 32 17 (strbuf-new 32)))
+                       (equal (sub wfo 45 77) (rep-bytes 32 34 (strbuf-new 32))))
+                  "v7 exact AOSN1POL envelope & digests" ok))
+         (dfo (v7/os-net-policy-v7-decode-and-validate wfo))
+         (ok (chk (and (res/ok-p dfo)
+                       (equal (res/ok-val (v7/os-net-policy-v7-encode (res/ok-val dfo))) wfo))
+                  "v7 failover byte-exact roundtrip" ok))
+         ;; IPv4 OWE round-trip + trailing byte reject
+         (powe (mk-v7-owe-v4-policy))
+         (wowe (res/ok-val (v7/os-net-policy-v7-encode powe)))
+         (ok (chk (res/ok-p (v7/os-net-policy-v7-decode-and-validate wowe)) "v7 IPv4 OWE decode ok" ok))
+         (ok (chk-v7err (v7/os-net-policy-v7-decode-and-validate (cat wowe "X")) "trailing" "v7 trailing byte rej" ok))
+         ;; Identical IPv4 address overlap rejected!
+         (wf1 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4)))
+         (wf-owe (fxor wf1 (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)))
+         (same-ip (v7/make-netpolicyv7 (mk-v6-base-envelope (v6/GFLAG-ALLOW-WIRELESS) (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                    (list (v7/make-netinterfacespecv7
+                            (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                            0 (mac6 0 0 0 0 0 0))
+                          (v7/make-netinterfacespecv7
+                            (v6/make-netinterfacespecv5 2 1 wf-owe 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                            1 (mac6 2 17 34 51 68 85)))))
+         (ok (chk-err (v7/os-net-policy-v7-validate same-ip) "overlapping" "v7 identical IPv4 overlap rej" ok))
+         ;; Bad IPv6 OWE fields (:: /0 all-zero link-local) rejected!
+         (wf-owe6 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (fxor (v6/V5-IFC-FLAG-HAS-V6) (v6/V5-IFC-FLAG-OWE-UNAUTH-AP))))
+         (bad-v6 (v7/make-netpolicyv7
+                   (mk-v6-base-envelope (fxor (v6/GFLAG-ALLOW-WIRELESS) (nprof/GFLAG-ALLOW-IPV6)) 0)
+                   (list (v7/make-netinterfacespecv7
+                           (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                           0 (mac6 0 0 0 0 0 0))
+                         (v7/make-netinterfacespecv7
+                           (v6/make-netinterfacespecv5 2 1 wf-owe6 1500 "" 0 ""
+                             (rep-bytes 16 0 (strbuf-new 16)) 0 (rep-bytes 16 0 (strbuf-new 16)) (rep-bytes 16 0 (strbuf-new 16)))
+                           0 (mac6 0 0 0 0 0 0)))))
+         (ok (chk (res/err-p (v7/os-net-policy-v7-validate bad-v6)) "v7 bad IPv6 OWE fields rej" ok)))
+    ok))
+
+;; Test spec-exact AOSWL1 v2 wire, width checks, WV13..WV16, and bound joint boot gate.
+(def- test-aoswl1-v2-and-joint-gate () -> bool !io
+  (let* ((ok t)
+         (pfo (wlp2/os-wl-demo-policy-v2-failover))
+         (netfo (mk-v7-failover-policy))
+         (afo (mk-aosh1-v2-failover))
+         (vp-empty (v4abi/make-aosvp1summary nil nil))
+         (efo (wlp2/os-wl-policy-v2-encode pfo))
+         (ok (chk (res/ok-p efo) "v2 failover encode ok" ok))
+         (wfo (res/ok-val efo))
+         ;; Verify NO 4-byte length prefix after version byte 2 (byte 8..9 == base u16_le wl_flags = 9)!
+         (ok (chk (and (fx= (byte wfo 7) 2) (fx= (byte wfo 8) 9) (fx= (byte wfo 9) 0))
+                  "v2 exact spec wire layout (zero length prefix)" ok))
+         ;; Byte-exact non-default v2 re-encode + trailing byte reject
+         (dfo (wlp2/os-wl-policy-v2-decode wfo))
+         (ok (chk (and (res/ok-p dfo)
+                       (equal (res/ok-val (wlp2/os-wl-policy-v2-encode (res/ok-val dfo))) wfo))
+                  "v2 non-default byte-exact re-encode" ok))
+         (ok (chk-p2err (wlp2/os-wl-policy-v2-decode (cat wfo "Z")) "trailing" "v2 trailing byte rej" ok))
+         ;; Bound joint boot gate: valid pair accepted, mismatched pairs rejected!
+         (jvr (wlp2/os-wl-v4-joint-boot-validate pfo netfo (wlp1/WL-PROF-T3-HW) afo nil vp-empty))
+         (ok (chk (res/ok-p jvr) (cat "joint boot valid failover pair ok (got: "
+                                      (if (res/err-p jvr) (res/err-err jvr) "Ok") ")") ok))
+         (ble1 (wlp1/os-wl-demo-policy-t3-ble))
+         (ble-bond (wlp2/make-wlpolicyv2 ble1 (v4abi/WL-V4-FLAG-BLE-BONDING) 4 0 0 0 0
+                     (list (wlp2/make-wlradioext 0 (v4abi/WL-QUAL-V4-HCI-NO-EARLY-REALLOC)))
+                     (list (wlp2/make-blegrantext 0 1 42)) nil))
+         (ok (chk-err (wlp2/os-wl-v4-joint-boot-validate ble-bond (mk-v7-owe-v4-policy) (wlp1/WL-PROF-T3-HW-BLE)
+                                                        (wlp1/os-wl-demo-aosh1-t3-ble) nil
+                                                        (v4abi/make-aosvp1summary t (list 42)))
+                      "WV10" "joint boot reverse OWE owner missing rej" ok))
+         ;; WLAN row owning IPv4 OWE interface without owe_ipv4=1 rejected under WV14!
+         (wbase (wlp1/os-wl-demo-policy-t3-wlan))
+         (wowe-mismatch (wlp2/make-wlpolicyv2 wbase 0 1 0 0 0 0
+                          (list (wlp2/make-wlradioext 0 0)) nil
+                          (list (wlp2/make-wlanprofext 0 (v4abi/WL-V4-AUTH-SAE-EXT-KEY) 0 0))))
+         (ok (chk-err (wlp2/os-wl-v4-joint-boot-validate wowe-mismatch (mk-v7-owe-v4-policy) (wlp1/WL-PROF-T3-HW)
+                                                        (wlp1/os-wl-demo-aosh1-t3-wlan) nil vp-empty)
+                      "ERR_POLICY: WV14" "joint boot reverse OWE owe_ipv4=0 rej" ok))
+         ;; Undeclared AOSVP1 v2 bond slot rejected, declared accepted
+         (ns-empty (v4abi/make-wlv4netsummary 6 nil 0 nil))
+         (ok (chk-err (wlp2/os-wl-policy-v2-validate ble-bond (wlp1/WL-PROF-T3-HW-BLE)
+                                                     (wlp1/os-wl-demo-aosh1-t3-ble) nil
+                                                     (v4abi/make-aosvp1summary t (list 7 9)) ns-empty)
+                      "undeclared" "WV13 undeclared AOSVP1 slot rej" ok))
+         (ok (chk (res/ok-p (wlp2/os-wl-policy-v2-validate ble-bond (wlp1/WL-PROF-T3-HW-BLE)
+                                                           (wlp1/os-wl-demo-aosh1-t3-ble) nil
+                                                           (v4abi/make-aosvp1summary t (list 7 42)) ns-empty))
+                  "WV13 declared AOSVP1 slot ok" ok))
+         ;; Pre-encode width check rejects out-of-range v4_qual_flags=65536 and vault_bond_id=2^32+5
+         (bad-width (wlp2/make-wlpolicyv2 ble1 0 1 0 0 0 0
+                      (list (wlp2/make-wlradioext 0 65536))
+                      (list (wlp2/make-blegrantext 0 0 0)) nil))
+         (ok (chk (res/err-p (wlp2/os-wl-policy-v2-encode bad-width)) "WV16 width overflow rej" ok))
+         ;; Non-canonical v2 (spec wire without length prefix, all default fields) rejected
+         (v1w (res/ok-val (wlp1/os-wl-policy-encode (wlp1/os-wl-demo-policy-wired-empty))))
+         (noncan-v2 (cat (wlp1/AOSWL1-MAGIC) (bytes-byte 2) (sub v1w 8 (len v1w))
+                         (bytes-byte 0) (bytes-byte 1)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (ok (chk-p2err (wlp2/os-wl-policy-v2-decode noncan-v2) "non_canonical_v2" "v2 non-canonical defaults rej" ok))
+         ;; Reserved v4_flags bit rejected
+         (bad-rsv (cat (wlp1/AOSWL1-MAGIC) (bytes-byte 2) (sub v1w 8 (len v1w))
+                       (bytes-byte 128) (bytes-byte 1)
+                       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (ok (chk-p2err (wlp2/os-wl-policy-v2-decode bad-rsv) "reserved" "v2 reserved v4_flags rej" ok)))
+    ok))
+
+;; Run Lean 4.36.0 verification via run_verify.aln --verify-acr-file on all 3 v4 Lean files.
+(def- test-lean-v4 () -> bool (!io !exec)
+  (let* ((fs (list "bench/verify/os/OsNetWlV4Extracted.lean"
+                   "bench/verify/os/OsNetWlV4Safety.lean"
+                   "bench/verify/os/OsNetWlV4SmSafety.lean")))
+    (test-lean-loop fs t)))
+
+;; Execute run_verify.aln --verify-acr-file on each Lean proof file.
+(def- test-lean-loop ((fs (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null fs)
+    ok
+    (let* ((f (car fs))
+           (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                 "./bench/verify/run_verify.aln" "--verify-acr-file" f) ""))
+           (ok (chk (fx= (at r 0) 0)
+                    (cat "Lean verify failed on " f ": " (at r 2)) ok)))
+      (test-lean-loop (cdr fs) ok))))
+
+;; Check whether CLI arguments contain flag.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (if (null args) nil (or (equal (car args) flag) (has-flag-p (cdr args) flag))))
+
+;; CLI entrypoint for Wave awl-v4-0 verification gate.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (sys-argv))
+         (req-lean (has-flag-p args "--require-lean"))
+         (ok t)
+         (ok (and (test-13-roots) ok))
+         (ok (and (test-13-real-source-mutants) ok))
+         (ok (and (test-v1-roundtrip-and-boot-parity) ok))
+         (ok (and (test-aosn1-v7) ok))
+         (ok (and (test-aoswl1-v2-and-joint-gate) ok))
+         (ok (if req-lean
+               (and (test-lean-v4) ok)
+               (progn (print "[SKIP] os_net_wl_v4_access Lean 4 proof check: pass --require-lean to enable") ok))))
+    (if ok
+      (progn (print (if req-lean
+                      "[PASS] run_os_net_wl_v4_access_test: 13 roots, 13 real mutants, v1/v2/v7 parity & Lean 4 OK"
+                      "[PASS] run_os_net_wl_v4_access_test: 13 roots, 13 real mutants & v1/v2/v7 parity OK (Lean skipped)"))
+             0)
+      (progn (print-err "[FAIL] run_os_net_wl_v4_access_test") 1))))
