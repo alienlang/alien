@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 130 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4271,6 +4271,23 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// Read integer counter `k` from binary-verifier state map `st` (defaulting to 0).
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_sget(auto st, auto k) {
+  const auto v = al_get(st, k);
+  if (al_is_null(v)) {
+    return int64_t{0};
+  } else {
+    return v;
+  }
+}
+
+/// True when Wasm options map `wo` enables flag `k`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_wo(auto wo, auto k) {
+  return ((!al_is_null(wo)) && (!(al_is_null(al_get(wo, k)))));
+}
+
 /// Decode an unsigned LEB128 integer (up to 5 bytes, <= 2^32-1) from byte vector `bv[pos..end)`; returns `(val . next-pos)` or error string.
 // local
 [[nodiscard]] AlVal xa_be_wasm_v_uleb(auto bv, auto pos, auto end, auto sh, auto acc) {
@@ -4331,6 +4348,27 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// Skip a signed LEB128 i64 immediate (up to 10 bytes, validating 10th-byte sign bits) from `bv[pos..end)`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_skip_sleb64(auto bv, auto pos, auto end, auto k) {
+  if (pos >= end) {
+    return "truncated SLEB64";
+  } else if (k >= int64_t{10}) {
+    return "overlong SLEB64 (>10 bytes)";
+  } else {
+    const auto b = al_vec_ref(bv, pos);
+    if ((k == int64_t{9}) && (!((b & int64_t{128}) == int64_t{0}))) {
+      return "overlong SLEB64 (>10 bytes)";
+    } else if ((k == int64_t{9}) && (!((b == int64_t{0}) || (b == int64_t{127})))) {
+      return "SLEB64 10th byte has invalid sign extension bits";
+    } else if ((b & int64_t{128}) == int64_t{0}) {
+      return al_fx_add(pos, int64_t{1});
+    } else {
+      return xa_be_wasm_v_skip_sleb64(bv, al_fx_add(pos, int64_t{1}), end, al_fx_add(k, int64_t{1}));
+    }
+  }
+}
+
 /// True when `vt` is a valid Wasm value type byte (i32/i64/f32/f64/v128/funcref/externref).
 // local
 [[nodiscard]] AlVal xa_be_wasm_v_valtype_p(auto vt) {
@@ -4343,9 +4381,84 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     (vt == int64_t{111}));
 }
 
-/// Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; validates each valtype byte.
+/// True when `vt` is a valid Wasm value type allowed under options `wo` (rejecting `v128` under `--wasm-no-simd`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_skip_locals(auto bv, auto pos, auto end, auto rem) {
+[[nodiscard]] AlVal xa_be_wasm_v_valtype_ok_p(auto vt, auto wo) {
+  return al_and(
+    xa_be_wasm_v_valtype_p(vt),
+    [&]() -> AlVal {
+      return ((!(vt == int64_t{123})) || (!(al_truthy(xa_be_wasm_v_wo(wo, "no-simd")))));
+    }
+  );
+}
+
+/// True when `rt` is a valid Wasm reference type byte (`funcref` 0x70 or `externref` 0x6F).
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_reftype_p(auto rt) {
+  return ((rt == int64_t{112}) || (rt == int64_t{111}));
+}
+
+/// Skip `rem` value type bytes in `bv[pos..end)`, validating each against `wo`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_valtypes(auto bv, auto pos, auto end, auto rem, auto wo) {
+  if (rem <= int64_t{0}) {
+    return pos;
+  } else if (pos >= end) {
+    return "truncated valtype vector";
+  } else if (!(al_truthy(xa_be_wasm_v_valtype_ok_p(al_vec_ref(bv, pos), wo)))) {
+    return al_cat("invalid or forbidden valtype byte ", al_str(al_vec_ref(bv, pos)));
+  } else {
+    return xa_be_wasm_v_valtypes(
+      bv,
+      al_fx_add(pos, int64_t{1}),
+      end,
+      al_fx_sub(rem, int64_t{1}),
+      wo
+    );
+  }
+}
+
+/// Verify all `rem` function type entries in Wasm Type section (`id == 1`); returns nil or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_types(auto bv, auto pos, auto end, auto rem, auto wo) {
+  if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Type section";
+    }
+  } else if (pos >= end) {
+    return "truncated Type section entry";
+  } else if (!(al_vec_ref(bv, pos) == int64_t{96})) {
+    return al_cat("invalid Type section form byte ", al_str(al_vec_ref(bv, pos)));
+  } else {
+    const auto pr = xa_be_wasm_v_uleb(bv, al_fx_add(pos, int64_t{1}), end, int64_t{0}, int64_t{0});
+    if (al_is_str(pr)) {
+      return al_cat("Type params: ", pr);
+    } else {
+      const auto p1 = xa_be_wasm_v_valtypes(bv, al_tail(pr), end, al_head(pr), wo);
+      if (al_is_str(p1)) {
+        return al_cat("Type params: ", p1);
+      } else {
+        const auto rr = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+        if (al_is_str(rr)) {
+          return al_cat("Type results: ", rr);
+        } else {
+          const auto p2 = xa_be_wasm_v_valtypes(bv, al_tail(rr), end, al_head(rr), wo);
+          if (al_is_str(p2)) {
+            return al_cat("Type results: ", p2);
+          } else {
+            return xa_be_wasm_v_types(bv, p2, end, al_fx_sub(rem, int64_t{1}), wo);
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; checks valtypes and u32 total cap.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_skip_locals(auto bv, auto pos, auto end, auto rem, auto tot, auto wo) {
   if (rem <= int64_t{0}) {
     return pos;
   } else {
@@ -4354,20 +4467,30 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       return cr;
     } else {
       const auto p1 = al_tail(cr);
-      if (p1 >= end) {
+      const auto ntot = (tot + al_head(cr));
+      if (ntot > int64_t{4294967295LL}) {
+        return "local count sum exceeds u32 in Code body";
+      } else if (p1 >= end) {
         return "truncated local valtype in Code body";
-      } else if (!(al_truthy(xa_be_wasm_v_valtype_p(al_vec_ref(bv, p1))))) {
-        return al_cat("invalid local valtype byte ", al_str(al_vec_ref(bv, p1)));
+      } else if (!(al_truthy(xa_be_wasm_v_valtype_ok_p(al_vec_ref(bv, p1), wo)))) {
+        return al_cat("invalid or forbidden local valtype byte ", al_str(al_vec_ref(bv, p1)));
       } else {
-        return xa_be_wasm_v_skip_locals(bv, al_fx_add(p1, int64_t{1}), end, al_fx_sub(rem, int64_t{1}));
+        return xa_be_wasm_v_skip_locals(
+          bv,
+          al_fx_add(p1, int64_t{1}),
+          end,
+          al_fx_sub(rem, int64_t{1}),
+          ntot,
+          wo
+        );
       }
     }
   }
 }
 
-/// Skip `rem` ULEB128 type indices inside the Wasm Function section and verify exact section boundary.
+/// Verify `rem` ULEB128 type indices inside the Wasm Function section against `ntypes` and exact section boundary.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_func_sec(auto bv, auto pos, auto end, auto rem) {
+[[nodiscard]] AlVal xa_be_wasm_v_func_sec(auto bv, auto pos, auto end, auto rem, auto ntypes) {
   if (rem <= int64_t{0}) {
     if (pos == end) {
       return nullptr;
@@ -4378,8 +4501,10 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     const auto tr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
     if (al_is_str(tr)) {
       return al_cat("Function section type index: ", tr);
+    } else if (al_head(tr) >= ntypes) {
+      return al_cat("Function section type index ", al_cat(al_str(al_head(tr)), al_cat(" out of bounds (ntypes=", al_cat(al_str(ntypes), ")"))));
     } else {
-      return xa_be_wasm_v_func_sec(bv, al_tail(tr), end, al_fx_sub(rem, int64_t{1}));
+      return xa_be_wasm_v_func_sec(bv, al_tail(tr), end, al_fx_sub(rem, int64_t{1}), ntypes);
     }
   }
 }
@@ -4439,69 +4564,139 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_be_wasm_v_skip_name(auto bv, auto pos, auto end) {
   const auto lr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
   if (al_is_str(lr)) {
-    return al_cat("import name: ", lr);
+    return al_cat("name: ", lr);
   } else {
     const auto p1 = al_fx_add(al_tail(lr), al_head(lr));
     if (p1 > end) {
-      return "import name overruns section";
+      return "name overruns section";
     } else {
       return p1;
     }
   }
 }
 
-/// Parse `rem` Import section entries (`id == 2`), extracting imported memory `min-pages` when kind == 2.
+/// Collect bytes `bv[pos..end)` into a forward byte list for injective export-name deduplication.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_imports(auto bv, auto pos, auto end, auto rem, auto imp_min) {
+[[nodiscard]] AlVal xa_be_wasm_v_slice_bs(auto bv, auto pos, auto end, auto acc) {
+  if (pos >= end) {
+    return al_reverse(acc);
+  } else {
+    return xa_be_wasm_v_slice_bs(
+      bv,
+      al_fx_add(pos, int64_t{1}),
+      end,
+      al_cons(al_vec_ref(bv, pos), acc)
+    );
+  }
+}
+
+/// Verify a Custom section (`id == 0`) name framing and `--wasm-strip` `"name"` omission.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_custom(auto bv, auto p0, auto p1, auto wo) {
+  const auto lr = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+  if (al_is_str(lr)) {
+    return al_cat("Custom section name: ", lr);
+  } else {
+    const auto nlen = al_head(lr);
+    const auto ns = al_tail(lr);
+    const auto ne = al_fx_add(ns, nlen);
+    if (ne > p1) {
+      return "Custom section name overruns section";
+    } else if (al_truthy(xa_be_wasm_v_wo(wo, "strip")) &&
+      (nlen == int64_t{4}) &&
+      (al_vec_ref(bv, ns) == int64_t{110}) &&
+      (al_vec_ref(bv, al_fx_add(ns, int64_t{1})) == int64_t{97}) &&
+      (al_vec_ref(bv, al_fx_add(ns, int64_t{2})) == int64_t{109}) &&
+      (al_vec_ref(bv, al_fx_add(ns, int64_t{3})) == int64_t{101})) {
+      return "Custom \"name\" section emitted under --wasm-strip";
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Parse `rem` Import section entries (`id == 2`), validating descriptors, type indices, and single-memory uniqueness.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_imports(auto bv, auto pos, auto end, auto rem, auto st, auto wo) {
   if (rem <= int64_t{0}) {
     if (pos == end) {
-      return al_cons(imp_min, nullptr);
+      return st;
     } else {
       return "trailing bytes in Import section";
     }
   } else {
     const auto p1 = xa_be_wasm_v_skip_name(bv, pos, end);
     if (al_is_str(p1)) {
-      return p1;
+      return al_cat("import module ", p1);
     } else {
       const auto p2 = xa_be_wasm_v_skip_name(bv, p1, end);
       if (al_is_str(p2)) {
-        return p2;
+        return al_cat("import field ", p2);
       } else if (p2 >= end) {
         return "truncated import descriptor";
       } else {
         const auto kind = al_vec_ref(bv, p2);
         const auto p3 = al_fx_add(p2, int64_t{1});
+        const auto ntypes = xa_be_wasm_v_sget(st, "ntypes");
         if (kind == int64_t{0}) {
           const auto tr = xa_be_wasm_v_uleb(bv, p3, end, int64_t{0}, int64_t{0});
           if (al_is_str(tr)) {
             return tr;
+          } else if (al_head(tr) >= ntypes) {
+            return "function import type index out of bounds";
           } else {
-            return xa_be_wasm_v_imports(bv, al_tail(tr), end, al_fx_sub(rem, int64_t{1}), imp_min);
+            return xa_be_wasm_v_imports(
+              bv,
+              al_tail(tr),
+              end,
+              al_fx_sub(rem, int64_t{1}),
+              al_put(st, "nimp-fn", al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), int64_t{1})),
+              wo
+            );
           }
         } else if (kind == int64_t{1}) {
           if (p3 >= end) {
             return "truncated table import";
+          } else if (!(al_truthy(xa_be_wasm_v_reftype_p(al_vec_ref(bv, p3))))) {
+            return "invalid table import reftype";
           } else {
             const auto lr = xa_be_wasm_v_limits(bv, al_fx_add(p3, int64_t{1}), end, nullptr, int64_t{4294967295LL});
             if (al_is_str(lr)) {
               return lr;
             } else {
-              return xa_be_wasm_v_imports(bv, al_tail(lr), end, al_fx_sub(rem, int64_t{1}), imp_min);
+              return xa_be_wasm_v_imports(
+                bv,
+                al_tail(lr),
+                end,
+                al_fx_sub(rem, int64_t{1}),
+                al_put(st, "nimp-tab", al_fx_add(xa_be_wasm_v_sget(st, "nimp-tab"), int64_t{1})),
+                wo
+              );
             }
           }
         } else if (kind == int64_t{2}) {
-          const auto lr = xa_be_wasm_v_limits(bv, p3, end, true, int64_t{65536});
-          if (al_is_str(lr)) {
-            return lr;
+          if (xa_be_wasm_v_sget(st, "nmem") > int64_t{0}) {
+            return "multiple linear memories declared/imported";
           } else {
-            return xa_be_wasm_v_imports(bv, al_tail(lr), end, al_fx_sub(rem, int64_t{1}), al_head(lr));
+            const auto lr = xa_be_wasm_v_limits(bv, p3, end, true, int64_t{65536});
+            if (al_is_str(lr)) {
+              return lr;
+            } else {
+              return xa_be_wasm_v_imports(
+                bv,
+                al_tail(lr),
+                end,
+                al_fx_sub(rem, int64_t{1}),
+                al_put(al_put(st, "nmem", int64_t{1}), "min-pages", al_head(lr)),
+                wo
+              );
+            }
           }
         } else if (kind == int64_t{3}) {
           if (al_fx_add(p3, int64_t{2}) > end) {
             return "truncated global import";
-          } else if (!(al_truthy(xa_be_wasm_v_valtype_p(al_vec_ref(bv, p3))))) {
-            return "invalid global import valtype";
+          } else if (!(al_truthy(xa_be_wasm_v_valtype_ok_p(al_vec_ref(bv, p3), wo)))) {
+            return "invalid or forbidden global import valtype";
           } else if ((!(al_vec_ref(bv, al_fx_add(p3, int64_t{1})) == int64_t{0})) &&
             (!(al_vec_ref(bv, al_fx_add(p3, int64_t{1})) == int64_t{1}))) {
             return "invalid global import mutability flag";
@@ -4511,18 +4706,32 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
               al_fx_add(p3, int64_t{2}),
               end,
               al_fx_sub(rem, int64_t{1}),
-              imp_min
+              al_put(st, "nimp-glob", al_fx_add(xa_be_wasm_v_sget(st, "nimp-glob"), int64_t{1})),
+              wo
             );
           }
         } else if (kind == int64_t{4}) {
-          if (p3 >= end) {
+          if (al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+            return "tag import emitted under --wasm-no-eh";
+          } else if (p3 >= end) {
             return "truncated tag import";
+          } else if (!(al_vec_ref(bv, p3) == int64_t{0})) {
+            return "invalid tag import attribute byte";
           } else {
             const auto tr = xa_be_wasm_v_uleb(bv, al_fx_add(p3, int64_t{1}), end, int64_t{0}, int64_t{0});
             if (al_is_str(tr)) {
               return tr;
+            } else if (al_head(tr) >= ntypes) {
+              return "tag import type index out of bounds";
             } else {
-              return xa_be_wasm_v_imports(bv, al_tail(tr), end, al_fx_sub(rem, int64_t{1}), imp_min);
+              return xa_be_wasm_v_imports(
+                bv,
+                al_tail(tr),
+                end,
+                al_fx_sub(rem, int64_t{1}),
+                al_put(st, "ntag", al_fx_add(xa_be_wasm_v_sget(st, "ntag"), int64_t{1})),
+                wo
+              );
             }
           }
         } else {
@@ -4533,9 +4742,756 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: exact framing, valid locals, trailing `0x0B` (`end`).
+/// Verify `rem` Table section (`id == 4`) entries; returns nil or error string.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_code_bodies(auto bv, auto pos, auto end, auto rem, auto idx) {
+[[nodiscard]] AlVal xa_be_wasm_v_tables(auto bv, auto pos, auto end, auto rem) {
+  if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Table section";
+    }
+  } else if (pos >= end) {
+    return "truncated Table entry";
+  } else if (!(al_truthy(xa_be_wasm_v_reftype_p(al_vec_ref(bv, pos))))) {
+    return "invalid Table reftype byte";
+  } else {
+    const auto lr = xa_be_wasm_v_limits(bv, al_fx_add(pos, int64_t{1}), end, nullptr, int64_t{4294967295LL});
+    if (al_is_str(lr)) {
+      return al_cat("Table limits: ", lr);
+    } else {
+      return xa_be_wasm_v_tables(bv, al_tail(lr), end, al_fx_sub(rem, int64_t{1}));
+    }
+  }
+}
+
+/// Verify `rem` Tag section (`id == 13`) entries against `ntypes` and `--wasm-no-eh`; returns nil or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_tags(auto bv, auto pos, auto end, auto rem, auto ntypes, auto wo) {
+  if (al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+    return "Tag section emitted under --wasm-no-eh";
+  } else if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Tag section";
+    }
+  } else if (pos >= end) {
+    return "truncated Tag entry";
+  } else if (!(al_vec_ref(bv, pos) == int64_t{0})) {
+    return "invalid Tag attribute byte";
+  } else {
+    const auto tr = xa_be_wasm_v_uleb(bv, al_fx_add(pos, int64_t{1}), end, int64_t{0}, int64_t{0});
+    if (al_is_str(tr)) {
+      return al_cat("Tag type index: ", tr);
+    } else if (al_head(tr) >= ntypes) {
+      return "Tag type index out of bounds";
+    } else {
+      return xa_be_wasm_v_tags(bv, al_tail(tr), end, al_fx_sub(rem, int64_t{1}), ntypes, wo);
+    }
+  }
+}
+
+/// Verify one constant expression in `bv[pos..end)` ending in `0x0B`; returns next offset after `0x0B` or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_const_expr(auto bv, auto pos, auto end, auto st, auto wo) {
+  if (pos >= end) {
+    return "truncated constant expression";
+  } else {
+    const auto op = al_vec_ref(bv, pos);
+    const auto p1 = al_fx_add(pos, int64_t{1});
+    if (op == int64_t{11}) {
+      return p1;
+    } else if (op == int64_t{65}) {
+      const auto r = xa_be_wasm_v_sleb32(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r)) {
+        return r;
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_tail(r), end, st, wo);
+      }
+    } else if (op == int64_t{66}) {
+      const auto p2 = xa_be_wasm_v_skip_sleb64(bv, p1, end, int64_t{0});
+      if (al_is_str(p2)) {
+        return p2;
+      } else {
+        return xa_be_wasm_v_const_expr(bv, p2, end, st, wo);
+      }
+    } else if (op == int64_t{67}) {
+      if (al_fx_add(p1, int64_t{4}) > end) {
+        return "truncated f32.const";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_fx_add(p1, int64_t{4}), end, st, wo);
+      }
+    } else if (op == int64_t{68}) {
+      if (al_fx_add(p1, int64_t{8}) > end) {
+        return "truncated f64.const";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_fx_add(p1, int64_t{8}), end, st, wo);
+      }
+    } else if (op == int64_t{35}) {
+      const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r)) {
+        return r;
+      } else if (al_head(r) >= xa_be_wasm_v_sget(st, "nimp-glob")) {
+        return "const expr global.get out of imported-global bounds";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_tail(r), end, st, wo);
+      }
+    } else if (op == int64_t{208}) {
+      if ((p1 >= end) || (!(al_truthy(xa_be_wasm_v_reftype_p(al_vec_ref(bv, p1)))))) {
+        return "invalid ref.null reftype in const expr";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_fx_add(p1, int64_t{1}), end, st, wo);
+      }
+    } else if (op == int64_t{210}) {
+      const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      const auto nf = al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), xa_be_wasm_v_sget(st, "nfunc"));
+      if (al_is_str(r)) {
+        return r;
+      } else if (al_head(r) >= nf) {
+        return "const expr ref.func index out of bounds";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_tail(r), end, st, wo);
+      }
+    } else if (op == int64_t{253}) {
+      if (al_truthy(xa_be_wasm_v_wo(wo, "no-simd"))) {
+        return "SIMD v128.const emitted under --wasm-no-simd";
+      } else if ((p1 >= end) ||
+        (!(al_vec_ref(bv, p1) == int64_t{12})) ||
+        (al_fx_add(p1, int64_t{17}) > end)) {
+        return "invalid or truncated SIMD const expr";
+      } else {
+        return xa_be_wasm_v_const_expr(bv, al_fx_add(p1, int64_t{17}), end, st, wo);
+      }
+    } else {
+      return al_cat("invalid opcode ", al_cat(al_str(op), " in constant expression"));
+    }
+  }
+}
+
+/// Verify `rem` Global section (`id == 6`) entries; returns nil or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_globals(auto bv, auto pos, auto end, auto rem, auto st, auto wo) {
+  if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Global section";
+    }
+  } else if (al_fx_add(pos, int64_t{2}) > end) {
+    return "truncated Global entry";
+  } else if (!(al_truthy(xa_be_wasm_v_valtype_ok_p(al_vec_ref(bv, pos), wo)))) {
+    return "invalid or forbidden Global valtype";
+  } else if ((!(al_vec_ref(bv, al_fx_add(pos, int64_t{1})) == int64_t{0})) &&
+    (!(al_vec_ref(bv, al_fx_add(pos, int64_t{1})) == int64_t{1}))) {
+    return "invalid Global mutability flag";
+  } else {
+    const auto p2 = xa_be_wasm_v_const_expr(bv, al_fx_add(pos, int64_t{2}), end, st, wo);
+    if (al_is_str(p2)) {
+      return al_cat("Global init: ", p2);
+    } else {
+      return xa_be_wasm_v_globals(bv, p2, end, al_fx_sub(rem, int64_t{1}), st, wo);
+    }
+  }
+}
+
+/// Verify `rem` Export section (`id == 7`) entries: unique names, valid kind, and in-bounds index.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_exports(auto bv, auto pos, auto end, auto rem, auto st, auto seen) {
+  if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Export section";
+    }
+  } else {
+    const auto lr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(lr)) {
+      return al_cat("Export name: ", lr);
+    } else {
+      const auto ns = al_tail(lr);
+      const auto ne = al_fx_add(ns, al_head(lr));
+      if (ne > end) {
+        return "Export name overruns section";
+      } else if (ne >= end) {
+        return "truncated Export descriptor";
+      } else {
+        const auto nk = al_format_sexp(xa_be_wasm_v_slice_bs(bv, ns, ne, nullptr));
+        const auto kind = al_vec_ref(bv, ne);
+        const auto ir = xa_be_wasm_v_uleb(bv, al_fx_add(ne, int64_t{1}), end, int64_t{0}, int64_t{0});
+        if (!(al_is_null(al_get(seen, nk)))) {
+          return "duplicate Export name";
+        } else if (al_is_str(ir)) {
+          return al_cat("Export index: ", ir);
+        } else {
+          const auto idx = al_head(ir);
+          const auto lim = [&]() -> AlVal {
+            if (kind == int64_t{0}) {
+              return al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), xa_be_wasm_v_sget(st, "nfunc"));
+            } else if (kind == int64_t{1}) {
+              return al_fx_add(xa_be_wasm_v_sget(st, "nimp-tab"), xa_be_wasm_v_sget(st, "ntab"));
+            } else if (kind == int64_t{2}) {
+              return xa_be_wasm_v_sget(st, "nmem");
+            } else if (kind == int64_t{3}) {
+              return al_fx_add(xa_be_wasm_v_sget(st, "nimp-glob"), xa_be_wasm_v_sget(st, "nglob"));
+            } else if (kind == int64_t{4}) {
+              return xa_be_wasm_v_sget(st, "ntag");
+            } else {
+              return int64_t{-1};
+            }
+          }();
+          if (lim < int64_t{0}) {
+            return al_cat("unknown Export kind ", al_str(kind));
+          } else if (idx >= lim) {
+            return al_cat("Export index ", al_cat(al_str(idx), al_cat(" out of bounds for kind ", al_str(kind))));
+          } else {
+            return xa_be_wasm_v_exports(
+              bv,
+              al_tail(ir),
+              end,
+              al_fx_sub(rem, int64_t{1}),
+              st,
+              al_put(seen, nk, true)
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Verify `rem` function indices in an Element segment against total function count `nf`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_elem_fidxs(auto bv, auto pos, auto end, auto rem, auto nf) {
+  if (rem <= int64_t{0}) {
+    return pos;
+  } else {
+    const auto fr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(fr)) {
+      return al_cat("Element func index: ", fr);
+    } else if (al_head(fr) >= nf) {
+      return "Element func index out of bounds";
+    } else {
+      return xa_be_wasm_v_elem_fidxs(bv, al_tail(fr), end, al_fx_sub(rem, int64_t{1}), nf);
+    }
+  }
+}
+
+/// Verify `rem` active Element segments (`id == 9`); returns nil or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_elems(auto bv, auto pos, auto end, auto rem, auto st) {
+  if (rem <= int64_t{0}) {
+    if (pos == end) {
+      return nullptr;
+    } else {
+      return "trailing bytes in Element section";
+    }
+  } else if (al_fx_add(xa_be_wasm_v_sget(st, "nimp-tab"), xa_be_wasm_v_sget(st, "ntab")) <= int64_t{0}) {
+    return "Element segment present without table";
+  } else {
+    const auto fr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(fr)) {
+      return al_cat("Element flag: ", fr);
+    } else if (!(al_head(fr) == int64_t{0})) {
+      return "unsupported non-active Element segment flag";
+    } else if ((al_tail(fr) >= end) || (!(al_vec_ref(bv, al_tail(fr)) == int64_t{65}))) {
+      return "Element segment expected i32.const offset";
+    } else {
+      const auto or1 = xa_be_wasm_v_sleb32(bv, al_fx_add(al_tail(fr), int64_t{1}), end, int64_t{0}, int64_t{0});
+      if (al_is_str(or1)) {
+        return al_cat("Element offset: ", or1);
+      } else if ((al_tail(or1) >= end) || (!(al_vec_ref(bv, al_tail(or1)) == int64_t{11}))) {
+        return "Element offset missing 0x0B end";
+      } else {
+        const auto nr = xa_be_wasm_v_uleb(bv, al_fx_add(al_tail(or1), int64_t{1}), end, int64_t{0}, int64_t{0});
+        if (al_is_str(nr)) {
+          return al_cat("Element func count: ", nr);
+        } else {
+          const auto p2 = xa_be_wasm_v_elem_fidxs(
+            bv,
+            al_tail(nr),
+            end,
+            al_head(nr),
+            al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), xa_be_wasm_v_sget(st, "nfunc"))
+          );
+          if (al_is_str(p2)) {
+            return p2;
+          } else {
+            return xa_be_wasm_v_elems(bv, p2, end, al_fx_sub(rem, int64_t{1}), st);
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Verify `rem` ULEB128 branch labels in `br_table` are each `< depth`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_br_tbl(auto bv, auto pos, auto end, auto rem, auto depth) {
+  if (rem <= int64_t{0}) {
+    return pos;
+  } else {
+    const auto lr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(lr)) {
+      return al_cat("br_table label: ", lr);
+    } else if (al_head(lr) >= depth) {
+      return "br_table label exceeds block nesting depth";
+    } else {
+      return xa_be_wasm_v_br_tbl(bv, al_tail(lr), end, al_fx_sub(rem, int64_t{1}), depth);
+    }
+  }
+}
+
+/// Verify 16 `i8x16.shuffle` lane bytes in `bv[pos..pos+16)` are all `< 32`; returns `pos+16` or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_shuf_lanes(auto bv, auto pos, auto end, auto k) {
+  if (k >= int64_t{16}) {
+    return pos;
+  } else if (pos >= end) {
+    return "truncated i8x16.shuffle lane mask";
+  } else if (al_vec_ref(bv, pos) >= int64_t{32}) {
+    return "i8x16.shuffle lane index >= 32";
+  } else {
+    return xa_be_wasm_v_shuf_lanes(bv, al_fx_add(pos, int64_t{1}), end, al_fx_add(k, int64_t{1}));
+  }
+}
+
+/// Maximum valid lane index for a SIMD128 lane extract/replace/load/store sub-opcode, or 0 if not a lane op.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_simd_lane_max(auto sub) {
+  if (((sub >= int64_t{21}) && (sub <= int64_t{23})) ||
+    (sub == int64_t{84}) ||
+    (sub == int64_t{88})) {
+    return int64_t{16};
+  } else if (((sub >= int64_t{24}) && (sub <= int64_t{26})) ||
+    (sub == int64_t{85}) ||
+    (sub == int64_t{89})) {
+    return int64_t{8};
+  } else if (((sub >= int64_t{27}) && (sub <= int64_t{28})) ||
+    ((sub >= int64_t{31}) && (sub <= int64_t{32})) ||
+    (sub == int64_t{86}) ||
+    (sub == int64_t{90})) {
+    return int64_t{4};
+  } else if (((sub >= int64_t{29}) && (sub <= int64_t{30})) ||
+    ((sub >= int64_t{33}) && (sub <= int64_t{34})) ||
+    (sub == int64_t{87}) ||
+    (sub == int64_t{91})) {
+    return int64_t{2};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Verify immediates of a `0xFD` SIMD128 instruction starting after `0xFD`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_inst_simd(auto bv, auto pos, auto end, auto st, auto wo) {
+  if (al_truthy(xa_be_wasm_v_wo(wo, "no-simd"))) {
+    return "SIMD128 opcode emitted under --wasm-no-simd";
+  } else {
+    const auto sr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(sr)) {
+      return al_cat("SIMD sub-opcode: ", sr);
+    } else {
+      const auto sub = al_head(sr);
+      const auto p = al_tail(sr);
+      const auto nmem = xa_be_wasm_v_sget(st, "nmem");
+      if ((sub <= int64_t{11}) || (sub == int64_t{92}) || (sub == int64_t{93})) {
+        if (nmem <= int64_t{0}) {
+          return "SIMD memory op without linear memory";
+        } else {
+          const auto r1 = xa_be_wasm_v_uleb(bv, p, end, int64_t{0}, int64_t{0});
+          if (al_is_str(r1)) {
+            return r1;
+          } else {
+            const auto r2 = xa_be_wasm_v_uleb(bv, al_tail(r1), end, int64_t{0}, int64_t{0});
+            if (al_is_str(r2)) {
+              return r2;
+            } else {
+              return al_tail(r2);
+            }
+          }
+        }
+      } else if (sub == int64_t{12}) {
+        if (al_fx_add(p, int64_t{16}) > end) {
+          return "truncated v128.const";
+        } else {
+          return al_fx_add(p, int64_t{16});
+        }
+      } else if (sub == int64_t{13}) {
+        return xa_be_wasm_v_shuf_lanes(bv, p, end, int64_t{0});
+      } else if ((sub >= int64_t{21}) && (sub <= int64_t{34})) {
+        if (p >= end) {
+          return "truncated SIMD lane immediate";
+        } else if (al_vec_ref(bv, p) >= xa_be_wasm_v_simd_lane_max(sub)) {
+          return "SIMD lane index out of range";
+        } else {
+          return al_fx_add(p, int64_t{1});
+        }
+      } else if ((sub >= int64_t{84}) && (sub <= int64_t{91})) {
+        if (nmem <= int64_t{0}) {
+          return "SIMD lane memory op without linear memory";
+        } else {
+          const auto r1 = xa_be_wasm_v_uleb(bv, p, end, int64_t{0}, int64_t{0});
+          if (al_is_str(r1)) {
+            return r1;
+          } else {
+            const auto r2 = xa_be_wasm_v_uleb(bv, al_tail(r1), end, int64_t{0}, int64_t{0});
+            if (al_is_str(r2)) {
+              return r2;
+            } else if (al_tail(r2) >= end) {
+              return "truncated SIMD memory lane byte";
+            } else if (al_vec_ref(bv, al_tail(r2)) >= xa_be_wasm_v_simd_lane_max(sub)) {
+              return "SIMD memory lane out of range";
+            } else {
+              return al_fx_add(al_tail(r2), int64_t{1});
+            }
+          }
+        }
+      } else if (sub <= int64_t{255}) {
+        return p;
+      } else {
+        return al_cat("unknown SIMD128 sub-opcode ", al_str(sub));
+      }
+    }
+  }
+}
+
+/// Verify immediates of a `0xFC` prefixed instruction starting after `0xFC`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_inst_fc(auto bv, auto pos, auto end, auto st) {
+  const auto sr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+  if (al_is_str(sr)) {
+    return al_cat("0xFC sub-opcode: ", sr);
+  } else {
+    const auto sub = al_head(sr);
+    const auto p = al_tail(sr);
+    const auto nmem = xa_be_wasm_v_sget(st, "nmem");
+    if (sub <= int64_t{7}) {
+      return p;
+    } else if (sub == int64_t{8}) {
+      if (nmem <= int64_t{0}) {
+        return "memory.init without linear memory";
+      } else {
+        const auto r1 = xa_be_wasm_v_uleb(bv, p, end, int64_t{0}, int64_t{0});
+        if (al_is_str(r1)) {
+          return r1;
+        } else if ((al_tail(r1) >= end) || (!(al_vec_ref(bv, al_tail(r1)) == int64_t{0}))) {
+          return "bad memory.init memidx";
+        } else {
+          return al_fx_add(al_tail(r1), int64_t{1});
+        }
+      }
+    } else if (sub == int64_t{9}) {
+      const auto r1 = xa_be_wasm_v_uleb(bv, p, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r1)) {
+        return r1;
+      } else {
+        return al_tail(r1);
+      }
+    } else if (sub == int64_t{10}) {
+      if (nmem <= int64_t{0}) {
+        return "memory.copy without linear memory";
+      } else if ((al_fx_add(p, int64_t{2}) > end) ||
+        (!(al_vec_ref(bv, p) == int64_t{0})) ||
+        (!(al_vec_ref(bv, al_fx_add(p, int64_t{1})) == int64_t{0}))) {
+        return "bad memory.copy memidx";
+      } else {
+        return al_fx_add(p, int64_t{2});
+      }
+    } else if (sub == int64_t{11}) {
+      if (nmem <= int64_t{0}) {
+        return "memory.fill without linear memory";
+      } else if ((p >= end) || (!(al_vec_ref(bv, p) == int64_t{0}))) {
+        return "bad memory.fill memidx";
+      } else {
+        return al_fx_add(p, int64_t{1});
+      }
+    } else {
+      return al_cat("unknown 0xFC sub-opcode ", al_str(sub));
+    }
+  }
+}
+
+/// Verify block-type immediate of `block`/`loop`/`if`/`try` at `bv[pos..end)`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_blocktype(auto bv, auto pos, auto end, auto st, auto wo) {
+  if (pos >= end) {
+    return "truncated blocktype";
+  } else {
+    const auto b = al_vec_ref(bv, pos);
+    if ((b == int64_t{64}) || al_truthy(xa_be_wasm_v_valtype_ok_p(b, wo))) {
+      return al_fx_add(pos, int64_t{1});
+    } else if (b == int64_t{123}) {
+      return "v128 blocktype emitted under --wasm-no-simd";
+    } else {
+      const auto sr = xa_be_wasm_v_sleb32(bv, pos, end, int64_t{0}, int64_t{0});
+      if (al_is_str(sr)) {
+        return al_cat("blocktype: ", sr);
+      } else if ((al_head(sr) < int64_t{0}) || (al_head(sr) >= xa_be_wasm_v_sget(st, "ntypes"))) {
+        return "blocktype type index out of bounds";
+      } else {
+        return al_tail(sr);
+      }
+    }
+  }
+}
+
+/// Decode and verify one non-structural Wasm instruction at `bv[pos..end)` with opcode `op`; returns next offset or error string.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_inst_step(auto op, auto bv, auto p1, auto end, auto depth, auto st, auto wo) {
+  const auto nf = al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), xa_be_wasm_v_sget(st, "nfunc"));
+  const auto ntab = al_fx_add(xa_be_wasm_v_sget(st, "nimp-tab"), xa_be_wasm_v_sget(st, "ntab"));
+  const auto nglob = al_fx_add(xa_be_wasm_v_sget(st, "nimp-glob"), xa_be_wasm_v_sget(st, "nglob"));
+  const auto ntypes = xa_be_wasm_v_sget(st, "ntypes");
+  const auto ntag = xa_be_wasm_v_sget(st, "ntag");
+  if ((op <= int64_t{1}) ||
+    (op == int64_t{15}) ||
+    (op == int64_t{26}) ||
+    (op == int64_t{27}) ||
+    (op == int64_t{209}) ||
+    ((op >= int64_t{69}) && (op <= int64_t{196}))) {
+    return p1;
+  } else if (op == int64_t{28}) {
+    const auto cr = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(cr)) {
+      return cr;
+    } else {
+      return xa_be_wasm_v_valtypes(bv, al_tail(cr), end, al_head(cr), wo);
+    }
+  } else if ((op == int64_t{12}) || (op == int64_t{13}) || (op == int64_t{9})) {
+    if ((op == int64_t{9}) && al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+      return "rethrow emitted under --wasm-no-eh";
+    } else {
+      const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r)) {
+        return r;
+      } else if (al_head(r) >= depth) {
+        return "branch label exceeds nesting depth";
+      } else {
+        return al_tail(r);
+      }
+    }
+  } else if (op == int64_t{14}) {
+    const auto cr = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(cr)) {
+      return cr;
+    } else {
+      return xa_be_wasm_v_br_tbl(bv, al_tail(cr), end, al_fx_add(al_head(cr), int64_t{1}), depth);
+    }
+  } else if (op == int64_t{8}) {
+    if (al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+      return "throw emitted under --wasm-no-eh";
+    } else {
+      const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r)) {
+        return r;
+      } else if (al_head(r) >= ntag) {
+        return "throw tag index out of bounds";
+      } else {
+        return al_tail(r);
+      }
+    }
+  } else if ((op == int64_t{16}) || (op == int64_t{18}) || (op == int64_t{210})) {
+    if ((op == int64_t{18}) && al_truthy(xa_be_wasm_v_wo(wo, "no-tail-call"))) {
+      return "return_call emitted under --wasm-no-tail-call";
+    } else {
+      const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r)) {
+        return r;
+      } else if (al_head(r) >= nf) {
+        return "call/ref.func function index out of bounds";
+      } else {
+        return al_tail(r);
+      }
+    }
+  } else if ((op == int64_t{17}) || (op == int64_t{19})) {
+    if ((op == int64_t{19}) && al_truthy(xa_be_wasm_v_wo(wo, "no-tail-call"))) {
+      return "return_call_indirect emitted under --wasm-no-tail-call";
+    } else {
+      const auto r1 = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r1)) {
+        return r1;
+      } else if (al_head(r1) >= ntypes) {
+        return "call_indirect type index out of bounds";
+      } else {
+        const auto r2 = xa_be_wasm_v_uleb(bv, al_tail(r1), end, int64_t{0}, int64_t{0});
+        if (al_is_str(r2)) {
+          return r2;
+        } else if (al_head(r2) >= ntab) {
+          return "call_indirect table index out of bounds";
+        } else {
+          return al_tail(r2);
+        }
+      }
+    }
+  } else if ((op >= int64_t{32}) && (op <= int64_t{34})) {
+    const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return r;
+    } else {
+      return al_tail(r);
+    }
+  } else if ((op == int64_t{35}) || (op == int64_t{36})) {
+    const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return r;
+    } else if (al_head(r) >= nglob) {
+      return "global.get/set index out of bounds";
+    } else {
+      return al_tail(r);
+    }
+  } else if ((op == int64_t{37}) || (op == int64_t{38})) {
+    const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return r;
+    } else if (al_head(r) >= ntab) {
+      return "table.get/set index out of bounds";
+    } else {
+      return al_tail(r);
+    }
+  } else if ((op >= int64_t{40}) && (op <= int64_t{62})) {
+    if (xa_be_wasm_v_sget(st, "nmem") <= int64_t{0}) {
+      return "memory load/store without linear memory";
+    } else {
+      const auto r1 = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+      if (al_is_str(r1)) {
+        return r1;
+      } else {
+        const auto r2 = xa_be_wasm_v_uleb(bv, al_tail(r1), end, int64_t{0}, int64_t{0});
+        if (al_is_str(r2)) {
+          return r2;
+        } else {
+          return al_tail(r2);
+        }
+      }
+    }
+  } else if ((op == int64_t{63}) || (op == int64_t{64})) {
+    if (xa_be_wasm_v_sget(st, "nmem") <= int64_t{0}) {
+      return "memory.size/grow without linear memory";
+    } else if ((p1 >= end) || (!(al_vec_ref(bv, p1) == int64_t{0}))) {
+      return "invalid memory.size/grow index";
+    } else {
+      return al_fx_add(p1, int64_t{1});
+    }
+  } else if (op == int64_t{65}) {
+    const auto r = xa_be_wasm_v_sleb32(bv, p1, end, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return r;
+    } else {
+      return al_tail(r);
+    }
+  } else if (op == int64_t{66}) {
+    return xa_be_wasm_v_skip_sleb64(bv, p1, end, int64_t{0});
+  } else if (op == int64_t{67}) {
+    if (al_fx_add(p1, int64_t{4}) > end) {
+      return "truncated f32.const";
+    } else {
+      return al_fx_add(p1, int64_t{4});
+    }
+  } else if (op == int64_t{68}) {
+    if (al_fx_add(p1, int64_t{8}) > end) {
+      return "truncated f64.const";
+    } else {
+      return al_fx_add(p1, int64_t{8});
+    }
+  } else if (op == int64_t{208}) {
+    if ((p1 >= end) || (!(al_truthy(xa_be_wasm_v_reftype_p(al_vec_ref(bv, p1)))))) {
+      return "invalid ref.null";
+    } else {
+      return al_fx_add(p1, int64_t{1});
+    }
+  } else if (op == int64_t{252}) {
+    return xa_be_wasm_v_inst_fc(bv, p1, end, st);
+  } else if (op == int64_t{253}) {
+    return xa_be_wasm_v_inst_simd(bv, p1, end, st, wo);
+  } else {
+    return al_cat("unknown Wasm opcode ", al_str(op));
+  }
+}
+
+/// Independently walk and verify a function body's instruction stream `bv[pos..end)` checking opcodes, immediates,
+/// control-flow block nesting, index bounds, and `--wasm-no-*` feature gates.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_code_insts(auto bv, auto pos, auto end, auto depth, auto st, auto wo) {
+  if (pos >= end) {
+    return "unterminated Wasm function body (missing end opcode)";
+  } else {
+    const auto op = al_vec_ref(bv, pos);
+    const auto p1 = al_fx_add(pos, int64_t{1});
+    if ((op == int64_t{2}) || (op == int64_t{3}) || (op == int64_t{4}) || (op == int64_t{6})) {
+      if ((op == int64_t{6}) && al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+        return "try opcode emitted under --wasm-no-eh";
+      } else {
+        const auto p2 = xa_be_wasm_v_blocktype(bv, p1, end, st, wo);
+        if (al_is_str(p2)) {
+          return p2;
+        } else {
+          return xa_be_wasm_v_code_insts(bv, p2, end, al_fx_add(depth, int64_t{1}), st, wo);
+        }
+      }
+    } else if ((op == int64_t{5}) || (op == int64_t{25})) {
+      if ((op == int64_t{25}) && al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+        return "catch_all emitted under --wasm-no-eh";
+      } else if (depth < int64_t{2}) {
+        return "else/catch_all outside structured block";
+      } else {
+        return xa_be_wasm_v_code_insts(bv, p1, end, depth, st, wo);
+      }
+    } else if (op == int64_t{7}) {
+      if (al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+        return "catch emitted under --wasm-no-eh";
+      } else if (depth < int64_t{2}) {
+        return "catch outside try block";
+      } else {
+        const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+        if (al_is_str(r)) {
+          return r;
+        } else if (al_head(r) >= xa_be_wasm_v_sget(st, "ntag")) {
+          return "catch tag index out of bounds";
+        } else {
+          return xa_be_wasm_v_code_insts(bv, al_tail(r), end, depth, st, wo);
+        }
+      }
+    } else if (op == int64_t{24}) {
+      if (al_truthy(xa_be_wasm_v_wo(wo, "no-eh"))) {
+        return "delegate emitted under --wasm-no-eh";
+      } else if (depth < int64_t{2}) {
+        return "delegate outside try block";
+      } else {
+        const auto r = xa_be_wasm_v_uleb(bv, p1, end, int64_t{0}, int64_t{0});
+        if (al_is_str(r)) {
+          return r;
+        } else if (al_head(r) >= al_fx_sub(depth, int64_t{1})) {
+          return "delegate depth out of bounds";
+        } else {
+          return xa_be_wasm_v_code_insts(bv, al_tail(r), end, al_fx_sub(depth, int64_t{1}), st, wo);
+        }
+      }
+    } else if (op == int64_t{11}) {
+      const auto nd = al_fx_sub(depth, int64_t{1});
+      if (nd == int64_t{0}) {
+        if (p1 == end) {
+          return nullptr;
+        } else {
+          return "trailing bytes after function body end";
+        }
+      } else {
+        return xa_be_wasm_v_code_insts(bv, p1, end, nd, st, wo);
+      }
+    } else {
+      const auto p2 = xa_be_wasm_v_inst_step(op, bv, p1, end, depth, st, wo);
+      if (al_is_str(p2)) {
+        return p2;
+      } else {
+        return xa_be_wasm_v_code_insts(bv, p2, end, depth, st, wo);
+      }
+    }
+  }
+}
+
+/// Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: framing, locals, and full instruction walk.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_code_bodies(auto bv, auto pos, auto end, auto rem, auto idx, auto st, auto wo) {
   if (rem <= int64_t{0}) {
     if (pos == end) {
       return nullptr;
@@ -4559,19 +5515,26 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         if (al_is_str(lr)) {
           return al_cat("Code body ", al_cat(al_str(idx), al_cat(" locals: ", lr)));
         } else {
-          const auto pcode = xa_be_wasm_v_skip_locals(bv, al_tail(lr), bend, al_head(lr));
+          const auto pcode = xa_be_wasm_v_skip_locals(bv, al_tail(lr), bend, al_head(lr), int64_t{0}, wo);
           if (al_is_str(pcode)) {
             return al_cat("Code body ", al_cat(al_str(idx), al_cat(": ", pcode)));
           } else if (pcode >= bend) {
             return al_cat("Code body ", al_cat(al_str(idx), " has empty instruction stream"));
           } else {
-            return xa_be_wasm_v_code_bodies(
-              bv,
-              bend,
-              end,
-              al_fx_sub(rem, int64_t{1}),
-              al_fx_add(idx, int64_t{1})
-            );
+            const auto ierr = xa_be_wasm_v_code_insts(bv, pcode, bend, int64_t{1}, st, wo);
+            if (!al_is_null(ierr)) {
+              return al_cat("Code body ", al_cat(al_str(idx), al_cat(": ", ierr)));
+            } else {
+              return xa_be_wasm_v_code_bodies(
+                bv,
+                bend,
+                end,
+                al_fx_sub(rem, int64_t{1}),
+                al_fx_add(idx, int64_t{1}),
+                st,
+                wo
+              );
+            }
           }
         }
       }
@@ -4579,22 +5542,28 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Verify Wasm Memory section (`id == 5`) limits: returns `(min-pages . nil)` or error string.
+/// Verify Wasm Memory section (`id == 5`) limits and single-memory / `--wasm-import-memory` invariants.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_memory(auto bv, auto pos, auto end) {
-  const auto cr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
-  if (al_is_str(cr)) {
-    return al_cat("Memory section: ", cr);
-  } else if (!(al_head(cr) == int64_t{1})) {
-    return "Memory section must declare exactly 1 memory";
+[[nodiscard]] AlVal xa_be_wasm_v_memory(auto bv, auto pos, auto end, auto st, auto wo) {
+  if (al_truthy(xa_be_wasm_v_wo(wo, "import-memory"))) {
+    return "Memory section emitted under --wasm-import-memory";
+  } else if (xa_be_wasm_v_sget(st, "nmem") > int64_t{0}) {
+    return "Memory section present alongside imported linear memory";
   } else {
-    const auto lr = xa_be_wasm_v_limits(bv, al_tail(cr), end, true, int64_t{65536});
-    if (al_is_str(lr)) {
-      return al_cat("Memory section: ", lr);
-    } else if (!(al_tail(lr) == end)) {
-      return "trailing bytes in Memory section";
+    const auto cr = xa_be_wasm_v_uleb(bv, pos, end, int64_t{0}, int64_t{0});
+    if (al_is_str(cr)) {
+      return al_cat("Memory section: ", cr);
+    } else if (!(al_head(cr) == int64_t{1})) {
+      return "Memory section must declare exactly 1 memory";
     } else {
-      return al_cons(al_head(lr), nullptr);
+      const auto lr = xa_be_wasm_v_limits(bv, al_tail(cr), end, true, int64_t{65536});
+      if (al_is_str(lr)) {
+        return al_cat("Memory section: ", lr);
+      } else if (!(al_tail(lr) == end)) {
+        return "trailing bytes in Memory section";
+      } else {
+        return al_put(al_put(st, "nmem", int64_t{1}), "min-pages", al_head(lr));
+      }
     }
   }
 }
@@ -4614,6 +5583,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       return al_cat("Data segment ", al_cat(al_str(idx), al_cat(": ", fr)));
     } else if (!(al_head(fr) == int64_t{0})) {
       return al_cat("Data segment ", al_cat(al_str(idx), " unsupported non-active flag"));
+    } else if (min_bytes < int64_t{0}) {
+      return al_cat("Data segment ", al_cat(al_str(idx), " active segment without declared/imported memory"));
     } else if ((al_tail(fr) >= end) || (!(al_vec_ref(bv, al_tail(fr)) == int64_t{65}))) {
       return al_cat("Data segment ", al_cat(al_str(idx), " expected i32.const offset expression"));
     } else {
@@ -4634,7 +5605,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             return al_cat("Data segment ", al_cat(al_str(idx), " has negative i32 offset"));
           } else if (dend > end) {
             return al_cat("Data segment ", al_cat(al_str(idx), " payload out of section bounds"));
-          } else if ((min_bytes >= int64_t{0}) && ((off + dlen) > min_bytes)) {
+          } else if ((off + dlen) > min_bytes) {
             return al_cat("Data segment ", al_cat(al_str(idx), " exceeds initial memory min-pages limit"));
           } else {
             return xa_be_wasm_v_datas(
@@ -4652,14 +5623,179 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Walk all Wasm sections in `bv[pos..n)` checking canonical order, Function/Code count parity, Code bodies, Imports, Memory, and Data.
+/// Verify one Wasm section payload `bv[p0..p1)` with section `id`; returns updated state map `st` or error string.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_secs(auto bv, auto pos, auto n, auto prev_rk, auto nfunc, auto ncode, auto min_pages) {
+[[nodiscard]] AlVal xa_be_wasm_v_sec_body(auto id, auto bv, auto p0, auto p1, auto st, auto wo) {
+  if (id == int64_t{0}) {
+    const auto e = xa_be_wasm_v_custom(bv, p0, p1, wo);
+    if (al_is_null(e)) {
+      return st;
+    } else {
+      return e;
+    }
+  } else if (id == int64_t{1}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Type section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_types(bv, al_tail(r), p1, al_head(r), wo);
+      if (al_is_null(e)) {
+        return al_put(st, "ntypes", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{2}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Import section: ", r);
+    } else {
+      return xa_be_wasm_v_imports(bv, al_tail(r), p1, al_head(r), st, wo);
+    }
+  } else if (id == int64_t{3}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Function section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_func_sec(bv, al_tail(r), p1, al_head(r), xa_be_wasm_v_sget(st, "ntypes"));
+      if (al_is_null(e)) {
+        return al_put(st, "nfunc", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{4}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Table section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_tables(bv, al_tail(r), p1, al_head(r));
+      if (al_is_null(e)) {
+        return al_put(st, "ntab", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{5}) {
+    return xa_be_wasm_v_memory(bv, p0, p1, st, wo);
+  } else if (id == int64_t{13}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Tag section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_tags(bv, al_tail(r), p1, al_head(r), xa_be_wasm_v_sget(st, "ntypes"), wo);
+      if (al_is_null(e)) {
+        return al_put(st, "ntag", al_fx_add(xa_be_wasm_v_sget(st, "ntag"), al_head(r)));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{6}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Global section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_globals(bv, al_tail(r), p1, al_head(r), st, wo);
+      if (al_is_null(e)) {
+        return al_put(st, "nglob", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{7}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Export section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_exports(bv, al_tail(r), p1, al_head(r), st, AlMap{});
+      if (al_is_null(e)) {
+        return st;
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{8}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    const auto nf = al_fx_add(xa_be_wasm_v_sget(st, "nimp-fn"), xa_be_wasm_v_sget(st, "nfunc"));
+    if (al_is_str(r)) {
+      return al_cat("Start section: ", r);
+    } else if (!(al_tail(r) == p1)) {
+      return "trailing bytes in Start section";
+    } else if (al_head(r) >= nf) {
+      return "Start section function index out of bounds";
+    } else {
+      return st;
+    }
+  } else if (id == int64_t{9}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Element section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_elems(bv, al_tail(r), p1, al_head(r), st);
+      if (al_is_null(e)) {
+        return st;
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{12}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("DataCount section: ", r);
+    } else if (!(al_tail(r) == p1)) {
+      return "trailing bytes in DataCount section";
+    } else {
+      return al_put(st, "ndcnt", al_head(r));
+    }
+  } else if (id == int64_t{10}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    if (al_is_str(r)) {
+      return al_cat("Code section: ", r);
+    } else {
+      const auto e = xa_be_wasm_v_code_bodies(bv, al_tail(r), p1, al_head(r), int64_t{0}, st, wo);
+      if (al_is_null(e)) {
+        return al_put(st, "ncode", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if (id == int64_t{11}) {
+    const auto r = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
+    const auto ndcnt = al_get(st, "ndcnt");
+    if (al_is_str(r)) {
+      return al_cat("Data section: ", r);
+    } else if ((!al_is_null(ndcnt)) && (!(al_head(r) == ndcnt))) {
+      return "DataCount section count != Data section count";
+    } else {
+      const auto nmem = xa_be_wasm_v_sget(st, "nmem");
+      const auto mb = al_if((nmem > int64_t{0}), [&]() { return (xa_be_wasm_v_sget(st, "min-pages") * int64_t{65536}); }, [&]() { return int64_t{-1}; });
+      const auto e = xa_be_wasm_v_datas(bv, al_tail(r), p1, al_head(r), mb, int64_t{0});
+      if (al_is_null(e)) {
+        return al_put(st, "ndata", al_head(r));
+      } else {
+        return e;
+      }
+    }
+  } else {
+    return st;
+  }
+}
+
+/// Walk all Wasm sections in `bv[pos..n)` checking canonical order, section contents, cross-section counts, and options.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_secs(auto bv, auto pos, auto n, auto prev_rk, auto st, auto wo) {
   if (pos == n) {
-    if ((nfunc > int64_t{0}) && (!(nfunc == ncode))) {
+    const auto nfunc = xa_be_wasm_v_sget(st, "nfunc");
+    const auto ncode = xa_be_wasm_v_sget(st, "ncode");
+    const auto ndcnt = al_get(st, "ndcnt");
+    const auto ndata = xa_be_wasm_v_sget(st, "ndata");
+    if (!(nfunc == ncode)) {
       return al_cat("Function section count (", al_cat(al_str(nfunc), al_cat(") != Code section count (", al_cat(al_str(ncode), ")"))));
-    } else if ((nfunc <= int64_t{0}) && (ncode > int64_t{0})) {
-      return "Code section present without Function section";
+    } else if ((!al_is_null(ndcnt)) && (!(ndcnt == ndata))) {
+      return "DataCount section count != Data section count";
+    } else if (al_truthy(xa_be_wasm_v_wo(wo, "import-memory")) &&
+      (xa_be_wasm_v_sget(st, "nmem") <= int64_t{0})) {
+      return "--wasm-import-memory enabled but no imported linear memory found";
     } else {
       return nullptr;
     }
@@ -4674,76 +5810,18 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     } else if (al_is_str(sr)) {
       return al_cat("section ", al_cat(al_str(id), al_cat(" size: ", sr)));
     } else {
-      const auto sz = al_head(sr);
       const auto p0 = al_tail(sr);
-      const auto p1 = al_fx_add(p0, sz);
+      const auto p1 = al_fx_add(p0, al_head(sr));
       const auto nrk = al_if((rk > int64_t{0}), [&]() { return rk; }, [&]() { return prev_rk; });
       if (p1 > n) {
         return al_cat("section ", al_cat(al_str(id), " overruns EOF"));
-      } else if (id == int64_t{2}) {
-        const auto ir = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
-        if (al_is_str(ir)) {
-          return al_cat("Import section: ", ir);
-        } else {
-          const auto imr = xa_be_wasm_v_imports(bv, al_tail(ir), p1, al_head(ir), min_pages);
-          if (al_is_str(imr)) {
-            return imr;
-          } else {
-            return xa_be_wasm_v_secs(bv, p1, n, nrk, nfunc, ncode, al_head(imr));
-          }
-        }
-      } else if (id == int64_t{3}) {
-        const auto fr = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
-        if (al_is_str(fr)) {
-          return al_cat("Function section: ", fr);
-        } else {
-          const auto ferr = xa_be_wasm_v_func_sec(bv, al_tail(fr), p1, al_head(fr));
-          if (!al_is_null(ferr)) {
-            return ferr;
-          } else {
-            return xa_be_wasm_v_secs(bv, p1, n, nrk, al_head(fr), ncode, min_pages);
-          }
-        }
-      } else if (id == int64_t{5}) {
-        const auto mr = xa_be_wasm_v_memory(bv, p0, p1);
-        if (al_is_str(mr)) {
-          return mr;
-        } else {
-          return xa_be_wasm_v_secs(bv, p1, n, nrk, nfunc, ncode, al_head(mr));
-        }
-      } else if (id == int64_t{10}) {
-        const auto cr = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
-        if (al_is_str(cr)) {
-          return al_cat("Code section: ", cr);
-        } else {
-          const auto berr = xa_be_wasm_v_code_bodies(bv, al_tail(cr), p1, al_head(cr), int64_t{0});
-          if (!al_is_null(berr)) {
-            return berr;
-          } else {
-            return xa_be_wasm_v_secs(bv, p1, n, nrk, nfunc, al_head(cr), min_pages);
-          }
-        }
-      } else if (id == int64_t{11}) {
-        const auto dr = xa_be_wasm_v_uleb(bv, p0, p1, int64_t{0}, int64_t{0});
-        if (al_is_str(dr)) {
-          return al_cat("Data section: ", dr);
-        } else {
-          const auto derr = xa_be_wasm_v_datas(
-            bv,
-            al_tail(dr),
-            p1,
-            al_head(dr),
-            al_if((min_pages >= int64_t{0}), [&]() { return (min_pages * int64_t{65536}); }, [&]() { return int64_t{-1}; }),
-            int64_t{0}
-          );
-          if (!al_is_null(derr)) {
-            return derr;
-          } else {
-            return xa_be_wasm_v_secs(bv, p1, n, nrk, nfunc, ncode, min_pages);
-          }
-        }
       } else {
-        return xa_be_wasm_v_secs(bv, p1, n, nrk, nfunc, ncode, min_pages);
+        const auto st1 = xa_be_wasm_v_sec_body(id, bv, p0, p1, st, wo);
+        if (al_is_str(st1)) {
+          return st1;
+        } else {
+          return xa_be_wasm_v_secs(bv, p1, n, nrk, st1, wo);
+        }
       }
     }
   }
@@ -4759,8 +5837,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Independently verify a Wasm32 binary byte list or string; returns nil on pass or an error description string.
-[[nodiscard]] AlVal xa_be_wasm_verify_bin(auto bytes) {
+/// Independently verify a Wasm32 binary byte list or string under optional Wasm flags `wo`; returns nil on pass or error string.
+[[nodiscard]] AlVal xa_be_wasm_verify_bin_opts(auto bytes, auto wo) {
   const auto bv = [&]() -> AlVal {
     if (al_is_str(bytes)) {
       const auto n = al_len(bytes);
@@ -4782,8 +5860,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     (al_at_c<7>(bv) == int64_t{0}))) {
     return "invalid Wasm magic/version header";
   } else {
-    return xa_be_wasm_v_secs(bv, int64_t{8}, n, int64_t{0}, int64_t{-1}, int64_t{-1}, int64_t{-1});
+    return xa_be_wasm_v_secs(bv, int64_t{8}, n, int64_t{0}, AlMap{}, wo);
   }
+}
+
+/// Independently verify a Wasm32 binary byte list or string with default options; returns nil on pass or an error description string.
+[[nodiscard]] AlVal xa_be_wasm_verify_bin(auto bytes) {
+  return xa_be_wasm_verify_bin_opts(bytes, nullptr);
 }
 
 /// Independently bound every lowered user AIR-L function's total `val` SSA defs against target shadow-stack `max-slots`.
@@ -4798,40 +5881,113 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Verify every lowered user AIR-L function's worst-case shadow-stack demand fits within `max-slots`.
+/// Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_v_shadow_fns(auto fns, auto max_slots) {
+[[nodiscard]] AlVal xa_be_wasm_v_shadow_one(auto f, auto max_slots, auto avail_bytes, auto mc) {
+  const auto vt = xa_air_fn_valtbl(f);
+  const auto nv = xa_be_wasm_v_count_vals(al_map_keys(vt), vt, int64_t{0});
+  const auto blks = xa_air_fn_blocks(f);
+  const auto nb = xa_air_v_nblks(blks);
+  const auto nogc = [&]() -> AlVal {
+    if (al_is_null(mc)) {
+      return AlMap{};
+    } else {
+      const auto g = al_get(mc, "nogc");
+      if (al_is_null(g)) {
+        return AlMap{};
+      } else {
+        return g;
+      }
+    }
+  }();
+  const auto scan = [&]() -> AlVal {
+    if (avail_bytes <= int64_t{0}) {
+      return nullptr;
+    } else {
+      return xa_be_wasm_scan_fn(
+        blks,
+        int64_t{0},
+        nb,
+        mc,
+        int64_t{0},
+        int64_t{0},
+        AlMap{},
+        nullptr,
+        nullptr
+      );
+    }
+  }();
+  const auto s = al_if(al_is_null(scan), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{0}, scan); });
+  const auto r = al_if(al_is_null(scan), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{1}, scan); });
+  const auto has_call = al_if(al_is_null(scan), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, scan); });
+  const auto nat = [&]() -> AlVal {
+    if (!al_truthy(has_call)) {
+      return int64_t{0};
+    } else {
+      const auto fps = xa_air_fn_params(f);
+      const auto np = xa_list_len(fps);
+      const auto eps = al_if((nb > int64_t{0}), [&]() { return xa_air_blk_params(xa_air_v_blk_at(blks, int64_t{0})); }, [&]() { return nullptr; });
+      const auto sp = xa_be_wasm_seed_params(fps, eps, int64_t{0}, AlMap{}, AlMap{});
+      const auto al = xa_be_wasm_assign_locals(blks, int64_t{0}, nb, al_head(sp), al_tail(sp), np, nullptr);
+      const auto ntemp = [&]() -> AlVal {
+        if (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al))) ||
+          al_truthy(xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb))) {
+          return int64_t{16};
+        } else {
+          return int64_t{14};
+        }
+      }();
+      return xa_be_wasm_native_reserve(al_fx_add(np, al_fx_add(ntemp, xa_list_len(al_nth(int64_t{3}, al)))));
+    }
+  }();
+  const auto rb = al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat);
+  const auto worst_tot = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(nv, s), int64_t{2})), rb);
+  if ((nv <= max_slots) && ((avail_bytes <= int64_t{0}) || (worst_tot <= avail_bytes))) {
+    return nullptr;
+  } else {
+    const auto cfg = xa_be_wasm_cfg_info(blks, vt);
+    const auto livein = xa_be_wasm_live_fix(al_nth(int64_t{2}, cfg), AlMap{}, nb);
+    const auto across = xa_be_wasm_across_all(
+      blks,
+      al_nth(int64_t{2}, cfg),
+      livein,
+      int64_t{0},
+      nb,
+      vt,
+      nogc,
+      AlMap{}
+    );
+    const auto k = al_tail(xa_be_wasm_assign_slots(al_map_keys(across), across, AlMap{}, int64_t{0}));
+    const auto tot = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(k, s), int64_t{2})), rb);
+    if (k > max_slots) {
+      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f)), al_cat(" requires ", al_cat(al_str(k), al_cat(" shadow slots exceeding target cap ", al_str(max_slots))))));
+    } else if ((avail_bytes > int64_t{0}) && (tot > avail_bytes)) {
+      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f)), al_cat(" requires ", al_cat(al_str(tot), al_cat(" shadow-frame bytes exceeding target cap ", al_str(avail_bytes))))));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Verify every lowered user AIR-L function's shadow-root slots and total shadow-frame bytes fit within target limits.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_shadow_fns_mc(auto fns, auto max_slots, auto avail_bytes, auto mc) {
   if (al_is_null(fns)) {
     return nullptr;
   } else {
-    const auto f = al_head(fns);
-    const auto vt = xa_air_fn_valtbl(f);
-    const auto nv = xa_be_wasm_v_count_vals(al_map_keys(vt), vt, int64_t{0});
-    if (nv > max_slots) {
-      const auto blks = xa_air_fn_blocks(f);
-      const auto nb = xa_air_v_nblks(blks);
-      const auto cfg = xa_be_wasm_cfg_info(blks, vt);
-      const auto livein = xa_be_wasm_live_fix(al_nth(int64_t{2}, cfg), AlMap{}, nb);
-      const auto across = xa_be_wasm_across_all(
-        blks,
-        al_nth(int64_t{2}, cfg),
-        livein,
-        int64_t{0},
-        nb,
-        vt,
-        AlMap{},
-        AlMap{}
-      );
-      const auto sr = xa_be_wasm_assign_slots(al_map_keys(across), across, AlMap{}, int64_t{0});
-      if (al_tail(sr) > max_slots) {
-        return al_cat("function ", al_cat(al_str(xa_air_fn_name(f)), al_cat(" requires ", al_cat(al_str(al_tail(sr)), al_cat(" shadow slots exceeding target cap ", al_str(max_slots))))));
-      } else {
-        return xa_be_wasm_v_shadow_fns(al_tail(fns), max_slots);
-      }
+    const auto err = xa_be_wasm_v_shadow_one(al_head(fns), max_slots, avail_bytes, mc);
+    if (!al_is_null(err)) {
+      return err;
     } else {
-      return xa_be_wasm_v_shadow_fns(al_tail(fns), max_slots);
+      return xa_be_wasm_v_shadow_fns_mc(al_tail(fns), max_slots, avail_bytes, mc);
     }
   }
+}
+
+/// Verify every lowered user AIR-L function's worst-case shadow-stack slot demand fits within `max-slots`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_shadow_fns(auto fns, auto max_slots) {
+  return xa_be_wasm_v_shadow_fns_mc(fns, max_slots, int64_t{0}, nullptr);
 }
 
 /// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
@@ -4839,11 +5995,19 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return al_fx_sub(al_shr(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{4}), int64_t{2});
 }
 
-/// Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames against the target's actual shadow stack and independently verifies emitted `.wasm` binary structure.
+/// Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
+[[nodiscard]] AlVal xa_be_wasm_v_avail_bytes(auto mc) {
+  return al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{16384});
+}
+
+/// Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +
+/// alloca + native reserve) against the target's actual shadow stack and independently verifies emitted `.wasm` binary
+/// sections, instruction streams, index bounds, and `--wasm-*` feature gates.
 [[nodiscard]] AlVal xa_be_wasm_verify_ir_mod(auto ufns, auto wasm_bytes, auto mc) {
   const auto max_slots = xa_be_wasm_v_max_slots(mc);
-  const auto serr = xa_be_wasm_v_shadow_fns(ufns, max_slots);
-  const auto berr = al_if(al_is_null(serr), [&]() { return xa_be_wasm_verify_bin(wasm_bytes); }, [&]() { return serr; });
+  const auto avail_bytes = xa_be_wasm_v_avail_bytes(mc);
+  const auto serr = xa_be_wasm_v_shadow_fns_mc(ufns, max_slots, avail_bytes, mc);
+  const auto berr = al_if(al_is_null(serr), [&]() { return xa_be_wasm_verify_bin_opts(wasm_bytes, al_get(mc, "wo")); }, [&]() { return serr; });
   if (!al_is_null(berr)) {
     throw std::runtime_error(al_str(al_cat("Wasm --verify-ir failed: ", berr)));
   } else {
@@ -4851,7 +6015,503 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 10 binary mutants, and shadow-slot cap enforcement.
+/// Run the extra binary-mutant checks (sections, instruction stream, index bounds, and `--wasm-*` feature gates).
+// local
+[[nodiscard]] AlVal xa_be_wasm_v_selftest_extra() {
+  const auto bad_dnomem = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{11},
+    int64_t{7},
+    int64_t{1},
+    int64_t{0},
+    int64_t{65},
+    int64_t{16},
+    int64_t{11},
+    int64_t{1},
+    int64_t{42}
+  );
+  const auto bad_dupmem = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{2},
+    int64_t{10},
+    int64_t{1},
+    int64_t{3},
+    int64_t{101},
+    int64_t{110},
+    int64_t{118},
+    int64_t{1},
+    int64_t{109},
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{5},
+    int64_t{3},
+    int64_t{1},
+    int64_t{0},
+    int64_t{1}
+  );
+  const auto bad_tidx = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{5},
+    int64_t{10},
+    int64_t{4},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    int64_t{11}
+  );
+  const auto bad_tform = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{97},
+    int64_t{0},
+    int64_t{0}
+  );
+  const auto bad_tval = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{5},
+    int64_t{1},
+    int64_t{96},
+    int64_t{1},
+    int64_t{153},
+    int64_t{0}
+  );
+  const auto bad_opc = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{5},
+    int64_t{1},
+    int64_t{3},
+    int64_t{0},
+    int64_t{255},
+    int64_t{11}
+  );
+  const auto bad_unbal = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{6},
+    int64_t{1},
+    int64_t{4},
+    int64_t{0},
+    int64_t{2},
+    int64_t{64},
+    int64_t{11}
+  );
+  const auto bad_dupexp = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{7},
+    int64_t{9},
+    int64_t{2},
+    int64_t{1},
+    int64_t{102},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{102},
+    int64_t{0},
+    int64_t{0},
+    int64_t{10},
+    int64_t{4},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    int64_t{11}
+  );
+  const auto bad_oobexp = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{7},
+    int64_t{5},
+    int64_t{1},
+    int64_t{1},
+    int64_t{102},
+    int64_t{0},
+    int64_t{99},
+    int64_t{10},
+    int64_t{4},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    int64_t{11}
+  );
+  const auto bad_cust = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{10}
+  );
+  const auto bad_oobcall = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{6},
+    int64_t{1},
+    int64_t{4},
+    int64_t{0},
+    int64_t{16},
+    int64_t{99},
+    int64_t{11}
+  );
+  const auto bad_loovf = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{12},
+    int64_t{1},
+    int64_t{10},
+    int64_t{2},
+    int64_t{255},
+    int64_t{255},
+    int64_t{255},
+    int64_t{255},
+    int64_t{15},
+    int64_t{127},
+    int64_t{1},
+    int64_t{127},
+    int64_t{11}
+  );
+  const auto bad_dcnt = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{5},
+    int64_t{3},
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{12},
+    int64_t{1},
+    int64_t{2},
+    int64_t{11},
+    int64_t{7},
+    int64_t{1},
+    int64_t{0},
+    int64_t{65},
+    int64_t{16},
+    int64_t{11},
+    int64_t{1},
+    int64_t{42}
+  );
+  const auto has_rcall = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{6},
+    int64_t{1},
+    int64_t{4},
+    int64_t{0},
+    int64_t{18},
+    int64_t{0},
+    int64_t{11}
+  );
+  const auto has_simd = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{3},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{10},
+    int64_t{23},
+    int64_t{1},
+    int64_t{21},
+    int64_t{0},
+    int64_t{253},
+    int64_t{12},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{26},
+    int64_t{11}
+  );
+  const auto has_tag = sexp(
+    int64_t{0},
+    int64_t{97},
+    int64_t{115},
+    int64_t{109},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{1},
+    int64_t{96},
+    int64_t{0},
+    int64_t{0},
+    int64_t{13},
+    int64_t{3},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0}
+  );
+  const auto pr_alloca = xa_air_parse_mod(
+    sexp(
+      al_sym("air-module"),
+      al_sym("m"),
+      sexp(
+        al_sym("func"),
+        al_sym("big_a"),
+        nullptr,
+        al_sym("->"),
+        sexp(al_sym("i64")),
+        sexp(al_sym("attrs"), sexp(al_sym("effects"))),
+        sexp(
+          al_sym("block"),
+          al_sym("entry"),
+          nullptr,
+          sexp(
+            al_sym("="),
+            sexp(al_sym("p"), al_sym("ptr")),
+            sexp(al_sym("l.alloca"), sexp(al_sym("i"), int64_t{200000}))
+          ),
+          sexp(
+            al_sym("="),
+            sexp(al_sym("x"), al_sym("i64")),
+            sexp(al_sym("l.ptr.to.i64"), al_sym("p"))
+          ),
+          sexp(al_sym("ret"), al_sym("x"))
+        )
+      )
+    )
+  );
+  const auto fns_a = al_if(al_truthy(xa_air_err_p(pr_alloca)), [&]() { return nullptr; }, [&]() { return xa_air_mod_funcs(al_tail(pr_alloca)); });
+  const auto mc_cmp = al_put(AlMap{}, "wo", al_put(AlMap{}, "compact", true));
+  const auto alloca_rej = [&]() -> AlVal {
+    if (al_is_null(fns_a)) {
+      return nullptr;
+    } else {
+      return xa_be_wasm_v_shadow_fns_mc(
+        fns_a,
+        xa_be_wasm_v_max_slots(mc_cmp),
+        xa_be_wasm_v_avail_bytes(mc_cmp),
+        mc_cmp
+      );
+    }
+  }();
+  return (al_is_str(xa_be_wasm_verify_bin(bad_dnomem)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_dupmem)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_tidx)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_tform)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_tval)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_opc)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_unbal)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_dupexp)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_oobexp)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_cust)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_oobcall)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_loovf)) &&
+    al_is_str(xa_be_wasm_verify_bin(bad_dcnt)) &&
+    al_is_null(xa_be_wasm_verify_bin_opts(has_rcall, nullptr)) &&
+    al_is_str(xa_be_wasm_verify_bin_opts(has_rcall, al_put(AlMap{}, "no-tail-call", true))) &&
+    al_is_null(xa_be_wasm_verify_bin_opts(has_simd, nullptr)) &&
+    al_is_str(xa_be_wasm_verify_bin_opts(has_simd, al_put(AlMap{}, "no-simd", true))) &&
+    al_is_null(xa_be_wasm_verify_bin_opts(has_tag, nullptr)) &&
+    al_is_str(xa_be_wasm_verify_bin_opts(has_tag, al_put(AlMap{}, "no-eh", true))) &&
+    al_is_str(alloca_rej) &&
+    (al_string_find(alloca_rej, "shadow-frame bytes exceeding target cap", int64_t{0}) >= int64_t{0}));
+}
+
+/// CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 26 binary/feature mutants, and shadow-frame cap enforcement.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_be_wasm_verify_bin_selftest_cli() {
   const auto valid = al_list(
@@ -5187,24 +6847,85 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto irv_bad = al_try([=]() -> AlVal {
     return xa_be_wasm_verify_ir_mod(nullptr, bad_end, al_put(AlMap{}, "wo", AlMap{}));
   });
-  const auto ok = (al_is_null(xa_be_wasm_verify_bin(valid)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_magic)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_trunc)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_order)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_count)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_end)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_mem)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_sleb5)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_dmin)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_ftrail)) &&
-    al_is_str(xa_be_wasm_verify_bin(bad_ltype)) &&
-    (cap_cmp < cap_def) &&
-    al_is_str(sh_rej) &&
-    (al_string_find(sh_rej, "shadow slots exceeding target cap", int64_t{0}) >= int64_t{0}) &&
-    al_is_null(sh_ok) &&
-    al_eq(al_at_c<0>(irv_bad), al_sym("err")));
+  const auto extra_ok = xa_be_wasm_v_selftest_extra();
+  const auto ok = al_and(
+    al_is_null(xa_be_wasm_verify_bin(valid)),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_str(xa_be_wasm_verify_bin(bad_magic)),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_str(xa_be_wasm_verify_bin(bad_trunc)),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_str(xa_be_wasm_verify_bin(bad_order)),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_str(xa_be_wasm_verify_bin(bad_count)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_is_str(xa_be_wasm_verify_bin(bad_end)),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_is_str(xa_be_wasm_verify_bin(bad_mem)),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_is_str(xa_be_wasm_verify_bin(bad_sleb5)),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    al_is_str(xa_be_wasm_verify_bin(bad_dmin)),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        al_is_str(xa_be_wasm_verify_bin(bad_ftrail)),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            al_is_str(xa_be_wasm_verify_bin(bad_ltype)),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                (cap_cmp < cap_def),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    al_is_str(sh_rej),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        (al_string_find(sh_rej, "shadow slots exceeding target cap", int64_t{0}) >= int64_t{0}),
+                                                        [&]() -> AlVal {
+                                                          return al_and(
+                                                            al_is_null(sh_ok),
+                                                            [&]() -> AlVal {
+                                                              return al_and(al_eq(al_at_c<0>(irv_bad), al_sym("err")), [&]() -> AlVal { return extra_ok; });
+                                                            }
+                                                          );
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   if (al_truthy(ok)) {
-    (void)(al_print("[PASS] xa-be-wasm-verify-bin positive + 10 binary mutants + shadow-slot cap reject/fallback"));
+    (void)(al_print("[PASS] xa-be-wasm-verify-bin positive + 26 binary/feature mutants + shadow-frame cap reject/fallback"));
     return int64_t{0};
   } else {
     (void)(al_print(al_cat("[FAIL] xa-be-wasm-verify-bin self-test failed: ", al_format_sexp(al_list(
@@ -5225,7 +6946,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       al_sym("ok"),
       sh_ok,
       al_sym("irv"),
-      irv_bad
+      irv_bad,
+      al_sym("extra"),
+      extra_ok
     )))));
     return int64_t{1};
   }

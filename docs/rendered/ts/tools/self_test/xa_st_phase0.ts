@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 20 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 22 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2359,10 +2359,62 @@ function xatIrvpReadDefs(root: unknown, rel: unknown, names: unknown): unknown {
   return xatIrvpDefs(xaStdParseLisp(readFile(xatPathJoin(root, rel))), names, null);
 }
 
-/** Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal). */
+/** True when string `s` is an `l.*` AIR-L opcode literal. */
+// local
+function xatIrvpLopP(s: unknown): unknown {
+  return (al_bool((al_len(s) > 2n)) && al_equal(al_sub(s, 0n, 2n), "l."));
+}
+
+/** Return the first relative path in `rels` missing under `root`, or nil. */
+// local
+/** @caps !fs-ro */
+function xatIrvpMissingFile(root: unknown, rels: unknown): unknown {
+  if ((rels === null)) {
+    return null;
+  } else if ((!(al_truthy(xatStatExists(xatPathJoin(root, head(rels))))))) {
+    return head(rels);
+  } else {
+    return xatIrvpMissingFile(root, tail(rels));
+  }
+}
+
+/** Check bidirectional AArch64 NHR runtime-exclusion and forbidden `l.*` opcode parity between compiler and verifier. */
+// local
+/** @caps !fs-ro */
+function xatIrvpCheckNhr(root: unknown): unknown {
+  const nhrSrc = xatIrvpStrs(append(
+    xatIrvpReadDefs(root, "src/xa_be_a64_peep.aln", ["xa-be-a64-rt-nhr-p"]),
+    xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-variadic-p"])
+  ), xatIrvpRtP, new Map());
+  const nhrIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nhr-excl-p"]), xatIrvpRtP, new Map());
+  const mNhr = xatIrvpFirstMissing(mapKeys(nhrSrc), nhrIrv);
+  const xNhr = xatIrvpFirstMissing(mapKeys(nhrIrv), nhrSrc);
+  const lopSrc = xatIrvpStrs(xatIrvpReadDefs(root, "src/xa_be_a64_peep.aln", ["xa-be-a64-nhr-l-op-ok-p"]), xatIrvpLopP, new Map());
+  const lopIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-nhr-l-bad-p"]), xatIrvpLopP, new Map());
+  const mLop = xatIrvpFirstMissing(mapKeys(lopSrc), lopIrv);
+  const xLop = xatIrvpFirstMissing(mapKeys(lopIrv), lopSrc);
+  if ((al_len(nhrSrc) < 20n)) {
+    return "failed to extract AArch64 NHR exclusions from src/";
+  } else if ((al_len(lopSrc) < 10n)) {
+    return "failed to extract AArch64 NHR forbidden l.* ops from src/xa_be_a64_peep.aln";
+  } else if ((!(mNhr === null))) {
+    return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) missing compiler NHR exclusion: " + mNhr);
+  } else if ((!(xNhr === null))) {
+    return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) has stale NHR exclusion absent from src/: " + xNhr);
+  } else if ((!(mLop === null))) {
+    return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) missing forbidden NHR l.* op: " + mLop);
+  } else if ((!(xLop === null))) {
+    return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) has stale NHR l.* op absent from src/: " + xLop);
+  } else {
+    return null;
+  }
+}
+
+/** Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & fail-closed guards). */
 // local
 function xatIrvpSelfcheck(): unknown {
   const srcM = xatIrvpStrs(xatIrvpDefs(xaStdParseLisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"), ["f"], null), xatIrvpRtP, new Map());
+  const lopM = xatIrvpStrs(xatIrvpDefs(xaStdParseLisp("(def g () (or (equal op \"l.alloc\") (equal op \"l.sys\")))"), ["g"], null), xatIrvpLopP, new Map());
   const irvOk = mapPut(mapPut(new Map(), "rt_a", true), "rt_b", true);
   const irvMiss = mapPut(new Map(), "rt_a", true);
   const irvExtra = mapPut(mapPut(mapPut(new Map(), "rt_a", true), "rt_b", true), "rt_stale", true);
@@ -2380,6 +2432,11 @@ function xatIrvpSelfcheck(): unknown {
           : "irv-parity missed stale verifier helper"
       ),
       (
+        al_equal(xatIrvpFirstMissing(mapKeys(lopM), mapPut(new Map(), "l.alloc", true)), "l.sys")
+          ? null
+          : "irv-parity missed dropped l.sys"
+      ),
+      (
         al_equal(xatIrvpBcloMissing([cons("foo", "rt_clo_foo")], mapPut(new Map(), "rt_clo_foo", true), new Map()), "foo")
           ? null
           : "irv-parity missed dropped builtin closure"
@@ -2389,52 +2446,72 @@ function xatIrvpSelfcheck(): unknown {
 }
 
 /**
- * Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
- * x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+ * Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc & NHR equality,
+ * x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing verifier files or empty defs.
  */
 /** @caps !fs-ro */
 export function xatPhase0IrvParity(root: unknown): unknown {
-  if (((!(al_truthy(xatStatExists(xatPathJoin(root, "tools/ir_verify/xa_irv_a64_csp.aln"))))) ||
-    (!(al_truthy(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln"))))))) {
+  if ((!(al_truthy(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln")))))) {
     return null;
   } else {
-    const a64Src = xatIrvpStrs(append(
-      xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
-      append(
-        xatIrvpReadDefs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
-        xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
-      )
-    ), xatIrvpRtP, new Map());
-    const a64Irv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xatIrvpRtP, new Map());
-    const mA64 = xatIrvpFirstMissing(mapKeys(a64Src), a64Irv);
-    const xA64 = xatIrvpFirstMissing(mapKeys(a64Irv), a64Src);
-    const fpxSrc = xatIrvpStrs(xatIrvpReadDefs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xatIrvpRtP, new Map());
-    const fpxIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xatIrvpRtP, new Map());
-    const mFpx = xatIrvpFirstMissing(mapKeys(fpxSrc), fpxIrv);
-    const biPairs = xatIrvpBiPairs(xaStdParseLisp(readFile(xatPathJoin(root, "src/xa_comp_mac.aln"))), null);
-    const bcloDescs = xatIrvpBcloDescs(xatIrvpReadDefs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]), new Map());
-    const bcloIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), ((s) => {
-      return stringp(s);
-    }), new Map());
-    const mBclo = xatIrvpBcloMissing(biPairs, bcloDescs, bcloIrv);
-    if ((al_len(a64Src) < 150n)) {
-      return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
-    } else if ((al_len(fpxSrc) < 8n)) {
-      return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
-    } else if ((xatListLen(biPairs) < 100n)) {
-      return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
-    } else if ((al_len(bcloDescs) < 100n)) {
-      return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
-    } else if ((!(mA64 === null))) {
-      return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + mA64);
-    } else if ((!(xA64 === null))) {
-      return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + xA64);
-    } else if ((!(mFpx === null))) {
-      return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + mFpx);
-    } else if ((!(mBclo === null))) {
-      return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + mBclo);
+    const missF = xatIrvpMissingFile(root, [
+      "src/xa_be_a64_peep.aln",
+      "src/xa_air.aln",
+      "src/xa_comp_word.aln",
+      "src/xa_be_x64.aln",
+      "src/xa_comp_mac.aln",
+      "src/xa_air_rt_link.aln",
+      "tools/ir_verify/xa_irv_a64_csp.aln",
+      "tools/ir_verify/xa_irv_core.aln",
+      "tools/ir_verify/xa_irv_air.aln"
+    ]);
+    if ((!(missF === null))) {
+      return ("missing required compiler/verifier parity source file: " + missF);
     } else {
-      return null;
+      const a64Src = xatIrvpStrs(append(
+        xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
+        append(
+          xatIrvpReadDefs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
+          xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+        )
+      ), xatIrvpRtP, new Map());
+      const a64Irv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xatIrvpRtP, new Map());
+      const mA64 = xatIrvpFirstMissing(mapKeys(a64Src), a64Irv);
+      const xA64 = xatIrvpFirstMissing(mapKeys(a64Irv), a64Src);
+      const nhrErr = xatIrvpCheckNhr(root);
+      const fpxSrc = xatIrvpStrs(xatIrvpReadDefs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xatIrvpRtP, new Map());
+      const fpxIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xatIrvpRtP, new Map());
+      const mFpx = xatIrvpFirstMissing(mapKeys(fpxSrc), fpxIrv);
+      const biPairs = xatIrvpBiPairs(xaStdParseLisp(readFile(xatPathJoin(root, "src/xa_comp_mac.aln"))), null);
+      const bcloDescs = xatIrvpBcloDescs(append(
+        xatIrvpReadDefs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]),
+        xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-u64-bclo-specs"])
+      ), new Map());
+      const bcloIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), ((s) => {
+        return stringp(s);
+      }), new Map());
+      const mBclo = xatIrvpBcloMissing(biPairs, bcloDescs, bcloIrv);
+      if ((al_len(a64Src) < 150n)) {
+        return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
+      } else if ((al_len(fpxSrc) < 8n)) {
+        return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
+      } else if ((xatListLen(biPairs) < 100n)) {
+        return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
+      } else if ((al_len(bcloDescs) < 100n)) {
+        return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
+      } else if ((!(mA64 === null))) {
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + mA64);
+      } else if ((!(xA64 === null))) {
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + xA64);
+      } else if ((!(nhrErr === null))) {
+        return nhrErr;
+      } else if ((!(mFpx === null))) {
+        return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + mFpx);
+      } else if ((!(mBclo === null))) {
+        return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + mBclo);
+      } else {
+        return null;
+      }
     }
   }
 }

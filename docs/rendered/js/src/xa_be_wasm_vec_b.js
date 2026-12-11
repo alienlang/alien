@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 130 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3156,6 +3156,23 @@ function xaBeWasmVSecRank(id) {
   }
 }
 
+/** Read integer counter `k` from binary-verifier state map `st` (defaulting to 0). */
+// local
+function xaBeWasmVSget(st, k) {
+  const v = (st.get(k) ?? null);
+  if ((v === null)) {
+    return 0n;
+  } else {
+    return v;
+  }
+}
+
+/** True when Wasm options map `wo` enables flag `k`. */
+// local
+function xaBeWasmVWo(wo, k) {
+  return (al_bool((!(wo === null))) && al_bool((!((wo.get(k) ?? null) === null))));
+}
+
 /** Decode an unsigned LEB128 integer (up to 5 bytes, <= 2^32-1) from byte vector `bv[pos..end)`; returns `(val . next-pos)` or error string. */
 // local
 function xaBeWasmVUleb(bv, pos, end, sh, acc) {
@@ -3209,6 +3226,27 @@ function xaBeWasmVSleb32(bv, pos, end, sh, acc) {
   }
 }
 
+/** Skip a signed LEB128 i64 immediate (up to 10 bytes, validating 10th-byte sign bits) from `bv[pos..end)`; returns next offset or error string. */
+// local
+function xaBeWasmVSkipSleb64(bv, pos, end, k) {
+  if ((pos >= end)) {
+    return "truncated SLEB64";
+  } else if ((k >= 10n)) {
+    return "overlong SLEB64 (>10 bytes)";
+  } else {
+    const b = al_vec_ref(bv, pos);
+    if (((k === 9n) && (!((b & 128n) === 0n)))) {
+      return "overlong SLEB64 (>10 bytes)";
+    } else if (((k === 9n) && (!((b === 0n) || (b === 127n))))) {
+      return "SLEB64 10th byte has invalid sign extension bits";
+    } else if (((b & 128n) === 0n)) {
+      return al_wrap((pos + 1n));
+    } else {
+      return xaBeWasmVSkipSleb64(bv, al_wrap((pos + 1n)), end, al_wrap((k + 1n)));
+    }
+  }
+}
+
 /** True when `vt` is a valid Wasm value type byte (i32/i64/f32/f64/v128/funcref/externref). */
 // local
 function xaBeWasmVValtypeP(vt) {
@@ -3227,9 +3265,77 @@ function xaBeWasmVValtypeP(vt) {
   );
 }
 
-/** Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; validates each valtype byte. */
+/** True when `vt` is a valid Wasm value type allowed under options `wo` (rejecting `v128` under `--wasm-no-simd`). */
 // local
-function xaBeWasmVSkipLocals(bv, pos, end, rem) {
+function xaBeWasmVValtypeOkP(vt, wo) {
+  return (
+    al_truthy(xaBeWasmVValtypeP(vt))
+      ? (al_bool((!(vt === 123n))) || al_bool((!(al_truthy(xaBeWasmVWo(wo, "no-simd"))))))
+      : null
+  );
+}
+
+/** True when `rt` is a valid Wasm reference type byte (`funcref` 0x70 or `externref` 0x6F). */
+// local
+function xaBeWasmVReftypeP(rt) {
+  return (al_bool((rt === 112n)) || al_bool((rt === 111n)));
+}
+
+/** Skip `rem` value type bytes in `bv[pos..end)`, validating each against `wo`; returns next offset or error string. */
+// local
+function xaBeWasmVValtypes(bv, pos, end, rem, wo) {
+  if ((rem <= 0n)) {
+    return pos;
+  } else if ((pos >= end)) {
+    return "truncated valtype vector";
+  } else if ((!(al_truthy(xaBeWasmVValtypeOkP(al_vec_ref(bv, pos), wo))))) {
+    return ("invalid or forbidden valtype byte " + al_str(al_vec_ref(bv, pos)));
+  } else {
+    return xaBeWasmVValtypes(bv, al_wrap((pos + 1n)), end, al_wrap((rem - 1n)), wo);
+  }
+}
+
+/** Verify all `rem` function type entries in Wasm Type section (`id == 1`); returns nil or error string. */
+// local
+function xaBeWasmVTypes(bv, pos, end, rem, wo) {
+  if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Type section";
+    }
+  } else if ((pos >= end)) {
+    return "truncated Type section entry";
+  } else if ((!(al_vec_ref(bv, pos) === 96n))) {
+    return ("invalid Type section form byte " + al_str(al_vec_ref(bv, pos)));
+  } else {
+    const pr = xaBeWasmVUleb(bv, al_wrap((pos + 1n)), end, 0n, 0n);
+    if (stringp(pr)) {
+      return ("Type params: " + pr);
+    } else {
+      const p1 = xaBeWasmVValtypes(bv, tail(pr), end, head(pr), wo);
+      if (stringp(p1)) {
+        return ("Type params: " + p1);
+      } else {
+        const rr = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+        if (stringp(rr)) {
+          return ("Type results: " + rr);
+        } else {
+          const p2 = xaBeWasmVValtypes(bv, tail(rr), end, head(rr), wo);
+          if (stringp(p2)) {
+            return ("Type results: " + p2);
+          } else {
+            return xaBeWasmVTypes(bv, p2, end, al_wrap((rem - 1n)), wo);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; checks valtypes and u32 total cap. */
+// local
+function xaBeWasmVSkipLocals(bv, pos, end, rem, tot, wo) {
   if ((rem <= 0n)) {
     return pos;
   } else {
@@ -3238,20 +3344,23 @@ function xaBeWasmVSkipLocals(bv, pos, end, rem) {
       return cr;
     } else {
       const p1 = tail(cr);
-      if ((p1 >= end)) {
+      const ntot = (tot + head(cr));
+      if ((ntot > 4294967295n)) {
+        return "local count sum exceeds u32 in Code body";
+      } else if ((p1 >= end)) {
         return "truncated local valtype in Code body";
-      } else if ((!(al_truthy(xaBeWasmVValtypeP(al_vec_ref(bv, p1)))))) {
-        return ("invalid local valtype byte " + al_str(al_vec_ref(bv, p1)));
+      } else if ((!(al_truthy(xaBeWasmVValtypeOkP(al_vec_ref(bv, p1), wo))))) {
+        return ("invalid or forbidden local valtype byte " + al_str(al_vec_ref(bv, p1)));
       } else {
-        return xaBeWasmVSkipLocals(bv, al_wrap((p1 + 1n)), end, al_wrap((rem - 1n)));
+        return xaBeWasmVSkipLocals(bv, al_wrap((p1 + 1n)), end, al_wrap((rem - 1n)), ntot, wo);
       }
     }
   }
 }
 
-/** Skip `rem` ULEB128 type indices inside the Wasm Function section and verify exact section boundary. */
+/** Verify `rem` ULEB128 type indices inside the Wasm Function section against `ntypes` and exact section boundary. */
 // local
-function xaBeWasmVFuncSec(bv, pos, end, rem) {
+function xaBeWasmVFuncSec(bv, pos, end, rem, ntypes) {
   if ((rem <= 0n)) {
     if ((pos === end)) {
       return null;
@@ -3262,8 +3371,10 @@ function xaBeWasmVFuncSec(bv, pos, end, rem) {
     const tr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
     if (stringp(tr)) {
       return ("Function section type index: " + tr);
+    } else if ((head(tr) >= ntypes)) {
+      return ("Function section type index " + (al_str(head(tr)) + (" out of bounds (ntypes=" + (al_str(ntypes) + ")"))));
     } else {
-      return xaBeWasmVFuncSec(bv, tail(tr), end, al_wrap((rem - 1n)));
+      return xaBeWasmVFuncSec(bv, tail(tr), end, al_wrap((rem - 1n)), ntypes);
     }
   }
 }
@@ -3312,84 +3423,134 @@ function xaBeWasmVLimits(bv, pos, end, allowShared, maxLim) {
 function xaBeWasmVSkipName(bv, pos, end) {
   const lr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
   if (stringp(lr)) {
-    return ("import name: " + lr);
+    return ("name: " + lr);
   } else {
     const p1 = al_wrap((tail(lr) + head(lr)));
     if ((p1 > end)) {
-      return "import name overruns section";
+      return "name overruns section";
     } else {
       return p1;
     }
   }
 }
 
-/** Parse `rem` Import section entries (`id == 2`), extracting imported memory `min-pages` when kind == 2. */
+/** Collect bytes `bv[pos..end)` into a forward byte list for injective export-name deduplication. */
 // local
-function xaBeWasmVImports(bv, pos, end, rem, impMin) {
+function xaBeWasmVSliceBs(bv, pos, end, acc) {
+  if ((pos >= end)) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmVSliceBs(bv, al_wrap((pos + 1n)), end, cons(al_vec_ref(bv, pos), acc));
+  }
+}
+
+/** Verify a Custom section (`id == 0`) name framing and `--wasm-strip` `"name"` omission. */
+// local
+function xaBeWasmVCustom(bv, p0, p1, wo) {
+  const lr = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+  if (stringp(lr)) {
+    return ("Custom section name: " + lr);
+  } else {
+    const nlen = head(lr);
+    const ns = tail(lr);
+    const ne = al_wrap((ns + nlen));
+    if ((ne > p1)) {
+      return "Custom section name overruns section";
+    } else if ((al_truthy(xaBeWasmVWo(wo, "strip")) &&
+      (nlen === 4n) &&
+      (al_vec_ref(bv, ns) === 110n) &&
+      (al_vec_ref(bv, al_wrap((ns + 1n))) === 97n) &&
+      (al_vec_ref(bv, al_wrap((ns + 2n))) === 109n) &&
+      (al_vec_ref(bv, al_wrap((ns + 3n))) === 101n))) {
+      return "Custom \"name\" section emitted under --wasm-strip";
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parse `rem` Import section entries (`id == 2`), validating descriptors, type indices, and single-memory uniqueness. */
+// local
+function xaBeWasmVImports(bv, pos, end, rem, st, wo) {
   if ((rem <= 0n)) {
     if ((pos === end)) {
-      return cons(impMin, null);
+      return st;
     } else {
       return "trailing bytes in Import section";
     }
   } else {
     const p1 = xaBeWasmVSkipName(bv, pos, end);
     if (stringp(p1)) {
-      return p1;
+      return ("import module " + p1);
     } else {
       const p2 = xaBeWasmVSkipName(bv, p1, end);
       if (stringp(p2)) {
-        return p2;
+        return ("import field " + p2);
       } else if ((p2 >= end)) {
         return "truncated import descriptor";
       } else {
         const kind = al_vec_ref(bv, p2);
         const p3 = al_wrap((p2 + 1n));
+        const ntypes = xaBeWasmVSget(st, "ntypes");
         if ((kind === 0n)) {
           const tr = xaBeWasmVUleb(bv, p3, end, 0n, 0n);
           if (stringp(tr)) {
             return tr;
+          } else if ((head(tr) >= ntypes)) {
+            return "function import type index out of bounds";
           } else {
-            return xaBeWasmVImports(bv, tail(tr), end, al_wrap((rem - 1n)), impMin);
+            return xaBeWasmVImports(bv, tail(tr), end, al_wrap((rem - 1n)), mapPut(st, "nimp-fn", al_wrap((xaBeWasmVSget(st, "nimp-fn") + 1n))), wo);
           }
         } else if ((kind === 1n)) {
           if ((p3 >= end)) {
             return "truncated table import";
+          } else if ((!(al_truthy(xaBeWasmVReftypeP(al_vec_ref(bv, p3)))))) {
+            return "invalid table import reftype";
           } else {
             const lr = xaBeWasmVLimits(bv, al_wrap((p3 + 1n)), end, null, 4294967295n);
             if (stringp(lr)) {
               return lr;
             } else {
-              return xaBeWasmVImports(bv, tail(lr), end, al_wrap((rem - 1n)), impMin);
+              return xaBeWasmVImports(bv, tail(lr), end, al_wrap((rem - 1n)), mapPut(st, "nimp-tab", al_wrap((xaBeWasmVSget(st, "nimp-tab") + 1n))), wo);
             }
           }
         } else if ((kind === 2n)) {
-          const lr = xaBeWasmVLimits(bv, p3, end, true, 65536n);
-          if (stringp(lr)) {
-            return lr;
+          if ((xaBeWasmVSget(st, "nmem") > 0n)) {
+            return "multiple linear memories declared/imported";
           } else {
-            return xaBeWasmVImports(bv, tail(lr), end, al_wrap((rem - 1n)), head(lr));
+            const lr = xaBeWasmVLimits(bv, p3, end, true, 65536n);
+            if (stringp(lr)) {
+              return lr;
+            } else {
+              return xaBeWasmVImports(bv, tail(lr), end, al_wrap((rem - 1n)), mapPut(mapPut(st, "nmem", 1n), "min-pages", head(lr)), wo);
+            }
           }
         } else if ((kind === 3n)) {
           if ((al_wrap((p3 + 2n)) > end)) {
             return "truncated global import";
-          } else if ((!(al_truthy(xaBeWasmVValtypeP(al_vec_ref(bv, p3)))))) {
-            return "invalid global import valtype";
+          } else if ((!(al_truthy(xaBeWasmVValtypeOkP(al_vec_ref(bv, p3), wo))))) {
+            return "invalid or forbidden global import valtype";
           } else if (((!(al_vec_ref(bv, al_wrap((p3 + 1n))) === 0n)) &&
             (!(al_vec_ref(bv, al_wrap((p3 + 1n))) === 1n)))) {
             return "invalid global import mutability flag";
           } else {
-            return xaBeWasmVImports(bv, al_wrap((p3 + 2n)), end, al_wrap((rem - 1n)), impMin);
+            return xaBeWasmVImports(bv, al_wrap((p3 + 2n)), end, al_wrap((rem - 1n)), mapPut(st, "nimp-glob", al_wrap((xaBeWasmVSget(st, "nimp-glob") + 1n))), wo);
           }
         } else if ((kind === 4n)) {
-          if ((p3 >= end)) {
+          if (al_truthy(xaBeWasmVWo(wo, "no-eh"))) {
+            return "tag import emitted under --wasm-no-eh";
+          } else if ((p3 >= end)) {
             return "truncated tag import";
+          } else if ((!(al_vec_ref(bv, p3) === 0n))) {
+            return "invalid tag import attribute byte";
           } else {
             const tr = xaBeWasmVUleb(bv, al_wrap((p3 + 1n)), end, 0n, 0n);
             if (stringp(tr)) {
               return tr;
+            } else if ((head(tr) >= ntypes)) {
+              return "tag import type index out of bounds";
             } else {
-              return xaBeWasmVImports(bv, tail(tr), end, al_wrap((rem - 1n)), impMin);
+              return xaBeWasmVImports(bv, tail(tr), end, al_wrap((rem - 1n)), mapPut(st, "ntag", al_wrap((xaBeWasmVSget(st, "ntag") + 1n))), wo);
             }
           }
         } else {
@@ -3400,9 +3561,725 @@ function xaBeWasmVImports(bv, pos, end, rem, impMin) {
   }
 }
 
-/** Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: exact framing, valid locals, trailing `0x0B` (`end`). */
+/** Verify `rem` Table section (`id == 4`) entries; returns nil or error string. */
 // local
-function xaBeWasmVCodeBodies(bv, pos, end, rem, idx) {
+function xaBeWasmVTables(bv, pos, end, rem) {
+  if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Table section";
+    }
+  } else if ((pos >= end)) {
+    return "truncated Table entry";
+  } else if ((!(al_truthy(xaBeWasmVReftypeP(al_vec_ref(bv, pos)))))) {
+    return "invalid Table reftype byte";
+  } else {
+    const lr = xaBeWasmVLimits(bv, al_wrap((pos + 1n)), end, null, 4294967295n);
+    if (stringp(lr)) {
+      return ("Table limits: " + lr);
+    } else {
+      return xaBeWasmVTables(bv, tail(lr), end, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Verify `rem` Tag section (`id == 13`) entries against `ntypes` and `--wasm-no-eh`; returns nil or error string. */
+// local
+function xaBeWasmVTags(bv, pos, end, rem, ntypes, wo) {
+  if (al_truthy(xaBeWasmVWo(wo, "no-eh"))) {
+    return "Tag section emitted under --wasm-no-eh";
+  } else if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Tag section";
+    }
+  } else if ((pos >= end)) {
+    return "truncated Tag entry";
+  } else if ((!(al_vec_ref(bv, pos) === 0n))) {
+    return "invalid Tag attribute byte";
+  } else {
+    const tr = xaBeWasmVUleb(bv, al_wrap((pos + 1n)), end, 0n, 0n);
+    if (stringp(tr)) {
+      return ("Tag type index: " + tr);
+    } else if ((head(tr) >= ntypes)) {
+      return "Tag type index out of bounds";
+    } else {
+      return xaBeWasmVTags(bv, tail(tr), end, al_wrap((rem - 1n)), ntypes, wo);
+    }
+  }
+}
+
+/** Verify one constant expression in `bv[pos..end)` ending in `0x0B`; returns next offset after `0x0B` or error string. */
+// local
+function xaBeWasmVConstExpr(bv, pos, end, st, wo) {
+  if ((pos >= end)) {
+    return "truncated constant expression";
+  } else {
+    const op = al_vec_ref(bv, pos);
+    const p1 = al_wrap((pos + 1n));
+    if ((op === 11n)) {
+      return p1;
+    } else if ((op === 65n)) {
+      const r = xaBeWasmVSleb32(bv, p1, end, 0n, 0n);
+      if (stringp(r)) {
+        return r;
+      } else {
+        return xaBeWasmVConstExpr(bv, tail(r), end, st, wo);
+      }
+    } else if ((op === 66n)) {
+      const p2 = xaBeWasmVSkipSleb64(bv, p1, end, 0n);
+      if (stringp(p2)) {
+        return p2;
+      } else {
+        return xaBeWasmVConstExpr(bv, p2, end, st, wo);
+      }
+    } else if ((op === 67n)) {
+      if ((al_wrap((p1 + 4n)) > end)) {
+        return "truncated f32.const";
+      } else {
+        return xaBeWasmVConstExpr(bv, al_wrap((p1 + 4n)), end, st, wo);
+      }
+    } else if ((op === 68n)) {
+      if ((al_wrap((p1 + 8n)) > end)) {
+        return "truncated f64.const";
+      } else {
+        return xaBeWasmVConstExpr(bv, al_wrap((p1 + 8n)), end, st, wo);
+      }
+    } else if ((op === 35n)) {
+      const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r)) {
+        return r;
+      } else if ((head(r) >= xaBeWasmVSget(st, "nimp-glob"))) {
+        return "const expr global.get out of imported-global bounds";
+      } else {
+        return xaBeWasmVConstExpr(bv, tail(r), end, st, wo);
+      }
+    } else if ((op === 208n)) {
+      if (((p1 >= end) || (!(al_truthy(xaBeWasmVReftypeP(al_vec_ref(bv, p1))))))) {
+        return "invalid ref.null reftype in const expr";
+      } else {
+        return xaBeWasmVConstExpr(bv, al_wrap((p1 + 1n)), end, st, wo);
+      }
+    } else if ((op === 210n)) {
+      const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      const nf = al_wrap((xaBeWasmVSget(st, "nimp-fn") + xaBeWasmVSget(st, "nfunc")));
+      if (stringp(r)) {
+        return r;
+      } else if ((head(r) >= nf)) {
+        return "const expr ref.func index out of bounds";
+      } else {
+        return xaBeWasmVConstExpr(bv, tail(r), end, st, wo);
+      }
+    } else if ((op === 253n)) {
+      if (al_truthy(xaBeWasmVWo(wo, "no-simd"))) {
+        return "SIMD v128.const emitted under --wasm-no-simd";
+      } else if (((p1 >= end) || (!(al_vec_ref(bv, p1) === 12n)) || (al_wrap((p1 + 17n)) > end))) {
+        return "invalid or truncated SIMD const expr";
+      } else {
+        return xaBeWasmVConstExpr(bv, al_wrap((p1 + 17n)), end, st, wo);
+      }
+    } else {
+      return ("invalid opcode " + (al_str(op) + " in constant expression"));
+    }
+  }
+}
+
+/** Verify `rem` Global section (`id == 6`) entries; returns nil or error string. */
+// local
+function xaBeWasmVGlobals(bv, pos, end, rem, st, wo) {
+  if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Global section";
+    }
+  } else if ((al_wrap((pos + 2n)) > end)) {
+    return "truncated Global entry";
+  } else if ((!(al_truthy(xaBeWasmVValtypeOkP(al_vec_ref(bv, pos), wo))))) {
+    return "invalid or forbidden Global valtype";
+  } else if (((!(al_vec_ref(bv, al_wrap((pos + 1n))) === 0n)) &&
+    (!(al_vec_ref(bv, al_wrap((pos + 1n))) === 1n)))) {
+    return "invalid Global mutability flag";
+  } else {
+    const p2 = xaBeWasmVConstExpr(bv, al_wrap((pos + 2n)), end, st, wo);
+    if (stringp(p2)) {
+      return ("Global init: " + p2);
+    } else {
+      return xaBeWasmVGlobals(bv, p2, end, al_wrap((rem - 1n)), st, wo);
+    }
+  }
+}
+
+/** Verify `rem` Export section (`id == 7`) entries: unique names, valid kind, and in-bounds index. */
+// local
+function xaBeWasmVExports(bv, pos, end, rem, st, seen) {
+  if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Export section";
+    }
+  } else {
+    const lr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(lr)) {
+      return ("Export name: " + lr);
+    } else {
+      const ns = tail(lr);
+      const ne = al_wrap((ns + head(lr)));
+      if ((ne > end)) {
+        return "Export name overruns section";
+      } else if ((ne >= end)) {
+        return "truncated Export descriptor";
+      } else {
+        const nk = formatSexp(xaBeWasmVSliceBs(bv, ns, ne, null));
+        const kind = al_vec_ref(bv, ne);
+        const ir = xaBeWasmVUleb(bv, al_wrap((ne + 1n)), end, 0n, 0n);
+        if ((!((seen.get(nk) ?? null) === null))) {
+          return "duplicate Export name";
+        } else if (stringp(ir)) {
+          return ("Export index: " + ir);
+        } else {
+          const idx = head(ir);
+          const lim = ((kind === 0n) ? al_wrap((xaBeWasmVSget(st, "nimp-fn") + xaBeWasmVSget(st, "nfunc"))) : ((kind === 1n) ? al_wrap((xaBeWasmVSget(st, "nimp-tab") + xaBeWasmVSget(st, "ntab"))) : ((kind === 2n) ? xaBeWasmVSget(st, "nmem") : ((kind === 3n) ? al_wrap((xaBeWasmVSget(st, "nimp-glob") + xaBeWasmVSget(st, "nglob"))) : ((kind === 4n) ? xaBeWasmVSget(st, "ntag") : -1n)))));
+          if ((lim < 0n)) {
+            return ("unknown Export kind " + al_str(kind));
+          } else if ((idx >= lim)) {
+            return ("Export index " + (al_str(idx) + (" out of bounds for kind " + al_str(kind))));
+          } else {
+            return xaBeWasmVExports(bv, tail(ir), end, al_wrap((rem - 1n)), st, mapPut(seen, nk, true));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Verify `rem` function indices in an Element segment against total function count `nf`. */
+// local
+function xaBeWasmVElemFidxs(bv, pos, end, rem, nf) {
+  if ((rem <= 0n)) {
+    return pos;
+  } else {
+    const fr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(fr)) {
+      return ("Element func index: " + fr);
+    } else if ((head(fr) >= nf)) {
+      return "Element func index out of bounds";
+    } else {
+      return xaBeWasmVElemFidxs(bv, tail(fr), end, al_wrap((rem - 1n)), nf);
+    }
+  }
+}
+
+/** Verify `rem` active Element segments (`id == 9`); returns nil or error string. */
+// local
+function xaBeWasmVElems(bv, pos, end, rem, st) {
+  if ((rem <= 0n)) {
+    if ((pos === end)) {
+      return null;
+    } else {
+      return "trailing bytes in Element section";
+    }
+  } else if ((al_wrap((xaBeWasmVSget(st, "nimp-tab") + xaBeWasmVSget(st, "ntab"))) <= 0n)) {
+    return "Element segment present without table";
+  } else {
+    const fr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(fr)) {
+      return ("Element flag: " + fr);
+    } else if ((!(head(fr) === 0n))) {
+      return "unsupported non-active Element segment flag";
+    } else if (((tail(fr) >= end) || (!(al_vec_ref(bv, tail(fr)) === 65n)))) {
+      return "Element segment expected i32.const offset";
+    } else {
+      const or1 = xaBeWasmVSleb32(bv, al_wrap((tail(fr) + 1n)), end, 0n, 0n);
+      if (stringp(or1)) {
+        return ("Element offset: " + or1);
+      } else if (((tail(or1) >= end) || (!(al_vec_ref(bv, tail(or1)) === 11n)))) {
+        return "Element offset missing 0x0B end";
+      } else {
+        const nr = xaBeWasmVUleb(bv, al_wrap((tail(or1) + 1n)), end, 0n, 0n);
+        if (stringp(nr)) {
+          return ("Element func count: " + nr);
+        } else {
+          const p2 = xaBeWasmVElemFidxs(bv, tail(nr), end, head(nr), al_wrap((xaBeWasmVSget(st, "nimp-fn") + xaBeWasmVSget(st, "nfunc"))));
+          if (stringp(p2)) {
+            return p2;
+          } else {
+            return xaBeWasmVElems(bv, p2, end, al_wrap((rem - 1n)), st);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Verify `rem` ULEB128 branch labels in `br_table` are each `< depth`; returns next offset or error string. */
+// local
+function xaBeWasmVBrTbl(bv, pos, end, rem, depth) {
+  if ((rem <= 0n)) {
+    return pos;
+  } else {
+    const lr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(lr)) {
+      return ("br_table label: " + lr);
+    } else if ((head(lr) >= depth)) {
+      return "br_table label exceeds block nesting depth";
+    } else {
+      return xaBeWasmVBrTbl(bv, tail(lr), end, al_wrap((rem - 1n)), depth);
+    }
+  }
+}
+
+/** Verify 16 `i8x16.shuffle` lane bytes in `bv[pos..pos+16)` are all `< 32`; returns `pos+16` or error string. */
+// local
+function xaBeWasmVShufLanes(bv, pos, end, k) {
+  if ((k >= 16n)) {
+    return pos;
+  } else if ((pos >= end)) {
+    return "truncated i8x16.shuffle lane mask";
+  } else if ((al_vec_ref(bv, pos) >= 32n)) {
+    return "i8x16.shuffle lane index >= 32";
+  } else {
+    return xaBeWasmVShufLanes(bv, al_wrap((pos + 1n)), end, al_wrap((k + 1n)));
+  }
+}
+
+/** Maximum valid lane index for a SIMD128 lane extract/replace/load/store sub-opcode, or 0 if not a lane op. */
+// local
+function xaBeWasmVSimdLaneMax(sub) {
+  if ((((sub >= 21n) && (sub <= 23n)) || (sub === 84n) || (sub === 88n))) {
+    return 16n;
+  } else if ((((sub >= 24n) && (sub <= 26n)) || (sub === 85n) || (sub === 89n))) {
+    return 8n;
+  } else if ((((sub >= 27n) && (sub <= 28n)) ||
+    ((sub >= 31n) && (sub <= 32n)) ||
+    (sub === 86n) ||
+    (sub === 90n))) {
+    return 4n;
+  } else if ((((sub >= 29n) && (sub <= 30n)) ||
+    ((sub >= 33n) && (sub <= 34n)) ||
+    (sub === 87n) ||
+    (sub === 91n))) {
+    return 2n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Verify immediates of a `0xFD` SIMD128 instruction starting after `0xFD`; returns next offset or error string. */
+// local
+function xaBeWasmVInstSimd(bv, pos, end, st, wo) {
+  if (al_truthy(xaBeWasmVWo(wo, "no-simd"))) {
+    return "SIMD128 opcode emitted under --wasm-no-simd";
+  } else {
+    const sr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(sr)) {
+      return ("SIMD sub-opcode: " + sr);
+    } else {
+      const sub = head(sr);
+      const p = tail(sr);
+      const nmem = xaBeWasmVSget(st, "nmem");
+      if (((sub <= 11n) || (sub === 92n) || (sub === 93n))) {
+        if ((nmem <= 0n)) {
+          return "SIMD memory op without linear memory";
+        } else {
+          const r1 = xaBeWasmVUleb(bv, p, end, 0n, 0n);
+          if (stringp(r1)) {
+            return r1;
+          } else {
+            const r2 = xaBeWasmVUleb(bv, tail(r1), end, 0n, 0n);
+            if (stringp(r2)) {
+              return r2;
+            } else {
+              return tail(r2);
+            }
+          }
+        }
+      } else if ((sub === 12n)) {
+        if ((al_wrap((p + 16n)) > end)) {
+          return "truncated v128.const";
+        } else {
+          return al_wrap((p + 16n));
+        }
+      } else if ((sub === 13n)) {
+        return xaBeWasmVShufLanes(bv, p, end, 0n);
+      } else if (((sub >= 21n) && (sub <= 34n))) {
+        if ((p >= end)) {
+          return "truncated SIMD lane immediate";
+        } else if ((al_vec_ref(bv, p) >= xaBeWasmVSimdLaneMax(sub))) {
+          return "SIMD lane index out of range";
+        } else {
+          return al_wrap((p + 1n));
+        }
+      } else if (((sub >= 84n) && (sub <= 91n))) {
+        if ((nmem <= 0n)) {
+          return "SIMD lane memory op without linear memory";
+        } else {
+          const r1 = xaBeWasmVUleb(bv, p, end, 0n, 0n);
+          if (stringp(r1)) {
+            return r1;
+          } else {
+            const r2 = xaBeWasmVUleb(bv, tail(r1), end, 0n, 0n);
+            if (stringp(r2)) {
+              return r2;
+            } else if ((tail(r2) >= end)) {
+              return "truncated SIMD memory lane byte";
+            } else if ((al_vec_ref(bv, tail(r2)) >= xaBeWasmVSimdLaneMax(sub))) {
+              return "SIMD memory lane out of range";
+            } else {
+              return al_wrap((tail(r2) + 1n));
+            }
+          }
+        }
+      } else if ((sub <= 255n)) {
+        return p;
+      } else {
+        return ("unknown SIMD128 sub-opcode " + al_str(sub));
+      }
+    }
+  }
+}
+
+/** Verify immediates of a `0xFC` prefixed instruction starting after `0xFC`; returns next offset or error string. */
+// local
+function xaBeWasmVInstFc(bv, pos, end, st) {
+  const sr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+  if (stringp(sr)) {
+    return ("0xFC sub-opcode: " + sr);
+  } else {
+    const sub = head(sr);
+    const p = tail(sr);
+    const nmem = xaBeWasmVSget(st, "nmem");
+    if ((sub <= 7n)) {
+      return p;
+    } else if ((sub === 8n)) {
+      if ((nmem <= 0n)) {
+        return "memory.init without linear memory";
+      } else {
+        const r1 = xaBeWasmVUleb(bv, p, end, 0n, 0n);
+        if (stringp(r1)) {
+          return r1;
+        } else if (((tail(r1) >= end) || (!(al_vec_ref(bv, tail(r1)) === 0n)))) {
+          return "bad memory.init memidx";
+        } else {
+          return al_wrap((tail(r1) + 1n));
+        }
+      }
+    } else if ((sub === 9n)) {
+      const r1 = xaBeWasmVUleb(bv, p, end, 0n, 0n);
+      if (stringp(r1)) {
+        return r1;
+      } else {
+        return tail(r1);
+      }
+    } else if ((sub === 10n)) {
+      if ((nmem <= 0n)) {
+        return "memory.copy without linear memory";
+      } else if (((al_wrap((p + 2n)) > end) ||
+        (!(al_vec_ref(bv, p) === 0n)) ||
+        (!(al_vec_ref(bv, al_wrap((p + 1n))) === 0n)))) {
+        return "bad memory.copy memidx";
+      } else {
+        return al_wrap((p + 2n));
+      }
+    } else if ((sub === 11n)) {
+      if ((nmem <= 0n)) {
+        return "memory.fill without linear memory";
+      } else if (((p >= end) || (!(al_vec_ref(bv, p) === 0n)))) {
+        return "bad memory.fill memidx";
+      } else {
+        return al_wrap((p + 1n));
+      }
+    } else {
+      return ("unknown 0xFC sub-opcode " + al_str(sub));
+    }
+  }
+}
+
+/** Verify block-type immediate of `block`/`loop`/`if`/`try` at `bv[pos..end)`; returns next offset or error string. */
+// local
+function xaBeWasmVBlocktype(bv, pos, end, st, wo) {
+  if ((pos >= end)) {
+    return "truncated blocktype";
+  } else {
+    const b = al_vec_ref(bv, pos);
+    if (((b === 64n) || al_truthy(xaBeWasmVValtypeOkP(b, wo)))) {
+      return al_wrap((pos + 1n));
+    } else if ((b === 123n)) {
+      return "v128 blocktype emitted under --wasm-no-simd";
+    } else {
+      const sr = xaBeWasmVSleb32(bv, pos, end, 0n, 0n);
+      if (stringp(sr)) {
+        return ("blocktype: " + sr);
+      } else if (((head(sr) < 0n) || (head(sr) >= xaBeWasmVSget(st, "ntypes")))) {
+        return "blocktype type index out of bounds";
+      } else {
+        return tail(sr);
+      }
+    }
+  }
+}
+
+/** Decode and verify one non-structural Wasm instruction at `bv[pos..end)` with opcode `op`; returns next offset or error string. */
+// local
+function xaBeWasmVInstStep(op, bv, p1, end, depth, st, wo) {
+  const nf = al_wrap((xaBeWasmVSget(st, "nimp-fn") + xaBeWasmVSget(st, "nfunc")));
+  const ntab = al_wrap((xaBeWasmVSget(st, "nimp-tab") + xaBeWasmVSget(st, "ntab")));
+  const nglob = al_wrap((xaBeWasmVSget(st, "nimp-glob") + xaBeWasmVSget(st, "nglob")));
+  const ntypes = xaBeWasmVSget(st, "ntypes");
+  const ntag = xaBeWasmVSget(st, "ntag");
+  if (((op <= 1n) ||
+    (op === 15n) ||
+    (op === 26n) ||
+    (op === 27n) ||
+    (op === 209n) ||
+    ((op >= 69n) && (op <= 196n)))) {
+    return p1;
+  } else if ((op === 28n)) {
+    const cr = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+    if (stringp(cr)) {
+      return cr;
+    } else {
+      return xaBeWasmVValtypes(bv, tail(cr), end, head(cr), wo);
+    }
+  } else if (((op === 12n) || (op === 13n) || (op === 9n))) {
+    if (((op === 9n) && al_truthy(xaBeWasmVWo(wo, "no-eh")))) {
+      return "rethrow emitted under --wasm-no-eh";
+    } else {
+      const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r)) {
+        return r;
+      } else if ((head(r) >= depth)) {
+        return "branch label exceeds nesting depth";
+      } else {
+        return tail(r);
+      }
+    }
+  } else if ((op === 14n)) {
+    const cr = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+    if (stringp(cr)) {
+      return cr;
+    } else {
+      return xaBeWasmVBrTbl(bv, tail(cr), end, al_wrap((head(cr) + 1n)), depth);
+    }
+  } else if ((op === 8n)) {
+    if (al_truthy(xaBeWasmVWo(wo, "no-eh"))) {
+      return "throw emitted under --wasm-no-eh";
+    } else {
+      const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r)) {
+        return r;
+      } else if ((head(r) >= ntag)) {
+        return "throw tag index out of bounds";
+      } else {
+        return tail(r);
+      }
+    }
+  } else if (((op === 16n) || (op === 18n) || (op === 210n))) {
+    if (((op === 18n) && al_truthy(xaBeWasmVWo(wo, "no-tail-call")))) {
+      return "return_call emitted under --wasm-no-tail-call";
+    } else {
+      const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r)) {
+        return r;
+      } else if ((head(r) >= nf)) {
+        return "call/ref.func function index out of bounds";
+      } else {
+        return tail(r);
+      }
+    }
+  } else if (((op === 17n) || (op === 19n))) {
+    if (((op === 19n) && al_truthy(xaBeWasmVWo(wo, "no-tail-call")))) {
+      return "return_call_indirect emitted under --wasm-no-tail-call";
+    } else {
+      const r1 = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r1)) {
+        return r1;
+      } else if ((head(r1) >= ntypes)) {
+        return "call_indirect type index out of bounds";
+      } else {
+        const r2 = xaBeWasmVUleb(bv, tail(r1), end, 0n, 0n);
+        if (stringp(r2)) {
+          return r2;
+        } else if ((head(r2) >= ntab)) {
+          return "call_indirect table index out of bounds";
+        } else {
+          return tail(r2);
+        }
+      }
+    }
+  } else if (((op >= 32n) && (op <= 34n))) {
+    const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+    if (stringp(r)) {
+      return r;
+    } else {
+      return tail(r);
+    }
+  } else if (((op === 35n) || (op === 36n))) {
+    const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+    if (stringp(r)) {
+      return r;
+    } else if ((head(r) >= nglob)) {
+      return "global.get/set index out of bounds";
+    } else {
+      return tail(r);
+    }
+  } else if (((op === 37n) || (op === 38n))) {
+    const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+    if (stringp(r)) {
+      return r;
+    } else if ((head(r) >= ntab)) {
+      return "table.get/set index out of bounds";
+    } else {
+      return tail(r);
+    }
+  } else if (((op >= 40n) && (op <= 62n))) {
+    if ((xaBeWasmVSget(st, "nmem") <= 0n)) {
+      return "memory load/store without linear memory";
+    } else {
+      const r1 = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+      if (stringp(r1)) {
+        return r1;
+      } else {
+        const r2 = xaBeWasmVUleb(bv, tail(r1), end, 0n, 0n);
+        if (stringp(r2)) {
+          return r2;
+        } else {
+          return tail(r2);
+        }
+      }
+    }
+  } else if (((op === 63n) || (op === 64n))) {
+    if ((xaBeWasmVSget(st, "nmem") <= 0n)) {
+      return "memory.size/grow without linear memory";
+    } else if (((p1 >= end) || (!(al_vec_ref(bv, p1) === 0n)))) {
+      return "invalid memory.size/grow index";
+    } else {
+      return al_wrap((p1 + 1n));
+    }
+  } else if ((op === 65n)) {
+    const r = xaBeWasmVSleb32(bv, p1, end, 0n, 0n);
+    if (stringp(r)) {
+      return r;
+    } else {
+      return tail(r);
+    }
+  } else if ((op === 66n)) {
+    return xaBeWasmVSkipSleb64(bv, p1, end, 0n);
+  } else if ((op === 67n)) {
+    if ((al_wrap((p1 + 4n)) > end)) {
+      return "truncated f32.const";
+    } else {
+      return al_wrap((p1 + 4n));
+    }
+  } else if ((op === 68n)) {
+    if ((al_wrap((p1 + 8n)) > end)) {
+      return "truncated f64.const";
+    } else {
+      return al_wrap((p1 + 8n));
+    }
+  } else if ((op === 208n)) {
+    if (((p1 >= end) || (!(al_truthy(xaBeWasmVReftypeP(al_vec_ref(bv, p1))))))) {
+      return "invalid ref.null";
+    } else {
+      return al_wrap((p1 + 1n));
+    }
+  } else if ((op === 252n)) {
+    return xaBeWasmVInstFc(bv, p1, end, st);
+  } else if ((op === 253n)) {
+    return xaBeWasmVInstSimd(bv, p1, end, st, wo);
+  } else {
+    return ("unknown Wasm opcode " + al_str(op));
+  }
+}
+
+/**
+ * Independently walk and verify a function body's instruction stream `bv[pos..end)` checking opcodes, immediates,
+ * control-flow block nesting, index bounds, and `--wasm-no-*` feature gates.
+ */
+// local
+function xaBeWasmVCodeInsts(bv, pos, end, depth, st, wo) {
+  if ((pos >= end)) {
+    return "unterminated Wasm function body (missing end opcode)";
+  } else {
+    const op = al_vec_ref(bv, pos);
+    const p1 = al_wrap((pos + 1n));
+    if (((op === 2n) || (op === 3n) || (op === 4n) || (op === 6n))) {
+      if (((op === 6n) && al_truthy(xaBeWasmVWo(wo, "no-eh")))) {
+        return "try opcode emitted under --wasm-no-eh";
+      } else {
+        const p2 = xaBeWasmVBlocktype(bv, p1, end, st, wo);
+        if (stringp(p2)) {
+          return p2;
+        } else {
+          return xaBeWasmVCodeInsts(bv, p2, end, al_wrap((depth + 1n)), st, wo);
+        }
+      }
+    } else if (((op === 5n) || (op === 25n))) {
+      if (((op === 25n) && al_truthy(xaBeWasmVWo(wo, "no-eh")))) {
+        return "catch_all emitted under --wasm-no-eh";
+      } else if ((depth < 2n)) {
+        return "else/catch_all outside structured block";
+      } else {
+        return xaBeWasmVCodeInsts(bv, p1, end, depth, st, wo);
+      }
+    } else if ((op === 7n)) {
+      if (al_truthy(xaBeWasmVWo(wo, "no-eh"))) {
+        return "catch emitted under --wasm-no-eh";
+      } else if ((depth < 2n)) {
+        return "catch outside try block";
+      } else {
+        const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+        if (stringp(r)) {
+          return r;
+        } else if ((head(r) >= xaBeWasmVSget(st, "ntag"))) {
+          return "catch tag index out of bounds";
+        } else {
+          return xaBeWasmVCodeInsts(bv, tail(r), end, depth, st, wo);
+        }
+      }
+    } else if ((op === 24n)) {
+      if (al_truthy(xaBeWasmVWo(wo, "no-eh"))) {
+        return "delegate emitted under --wasm-no-eh";
+      } else if ((depth < 2n)) {
+        return "delegate outside try block";
+      } else {
+        const r = xaBeWasmVUleb(bv, p1, end, 0n, 0n);
+        if (stringp(r)) {
+          return r;
+        } else if ((head(r) >= al_wrap((depth - 1n)))) {
+          return "delegate depth out of bounds";
+        } else {
+          return xaBeWasmVCodeInsts(bv, tail(r), end, al_wrap((depth - 1n)), st, wo);
+        }
+      }
+    } else if ((op === 11n)) {
+      const nd = al_wrap((depth - 1n));
+      if ((nd === 0n)) {
+        if ((p1 === end)) {
+          return null;
+        } else {
+          return "trailing bytes after function body end";
+        }
+      } else {
+        return xaBeWasmVCodeInsts(bv, p1, end, nd, st, wo);
+      }
+    } else {
+      const p2 = xaBeWasmVInstStep(op, bv, p1, end, depth, st, wo);
+      if (stringp(p2)) {
+        return p2;
+      } else {
+        return xaBeWasmVCodeInsts(bv, p2, end, depth, st, wo);
+      }
+    }
+  }
+}
+
+/** Verify all `rem` function bodies in Wasm Code section `bv[pos..end)`: framing, locals, and full instruction walk. */
+// local
+function xaBeWasmVCodeBodies(bv, pos, end, rem, idx, st, wo) {
   if ((rem <= 0n)) {
     if ((pos === end)) {
       return null;
@@ -3426,13 +4303,18 @@ function xaBeWasmVCodeBodies(bv, pos, end, rem, idx) {
         if (stringp(lr)) {
           return ("Code body " + (al_str(idx) + (" locals: " + lr)));
         } else {
-          const pcode = xaBeWasmVSkipLocals(bv, tail(lr), bend, head(lr));
+          const pcode = xaBeWasmVSkipLocals(bv, tail(lr), bend, head(lr), 0n, wo);
           if (stringp(pcode)) {
             return ("Code body " + (al_str(idx) + (": " + pcode)));
           } else if ((pcode >= bend)) {
             return ("Code body " + (al_str(idx) + " has empty instruction stream"));
           } else {
-            return xaBeWasmVCodeBodies(bv, bend, end, al_wrap((rem - 1n)), al_wrap((idx + 1n)));
+            const ierr = xaBeWasmVCodeInsts(bv, pcode, bend, 1n, st, wo);
+            if ((!(ierr === null))) {
+              return ("Code body " + (al_str(idx) + (": " + ierr)));
+            } else {
+              return xaBeWasmVCodeBodies(bv, bend, end, al_wrap((rem - 1n)), al_wrap((idx + 1n)), st, wo);
+            }
           }
         }
       }
@@ -3440,22 +4322,28 @@ function xaBeWasmVCodeBodies(bv, pos, end, rem, idx) {
   }
 }
 
-/** Verify Wasm Memory section (`id == 5`) limits: returns `(min-pages . nil)` or error string. */
+/** Verify Wasm Memory section (`id == 5`) limits and single-memory / `--wasm-import-memory` invariants. */
 // local
-function xaBeWasmVMemory(bv, pos, end) {
-  const cr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
-  if (stringp(cr)) {
-    return ("Memory section: " + cr);
-  } else if ((!(head(cr) === 1n))) {
-    return "Memory section must declare exactly 1 memory";
+function xaBeWasmVMemory(bv, pos, end, st, wo) {
+  if (al_truthy(xaBeWasmVWo(wo, "import-memory"))) {
+    return "Memory section emitted under --wasm-import-memory";
+  } else if ((xaBeWasmVSget(st, "nmem") > 0n)) {
+    return "Memory section present alongside imported linear memory";
   } else {
-    const lr = xaBeWasmVLimits(bv, tail(cr), end, true, 65536n);
-    if (stringp(lr)) {
-      return ("Memory section: " + lr);
-    } else if ((!(tail(lr) === end))) {
-      return "trailing bytes in Memory section";
+    const cr = xaBeWasmVUleb(bv, pos, end, 0n, 0n);
+    if (stringp(cr)) {
+      return ("Memory section: " + cr);
+    } else if ((!(head(cr) === 1n))) {
+      return "Memory section must declare exactly 1 memory";
     } else {
-      return cons(head(lr), null);
+      const lr = xaBeWasmVLimits(bv, tail(cr), end, true, 65536n);
+      if (stringp(lr)) {
+        return ("Memory section: " + lr);
+      } else if ((!(tail(lr) === end))) {
+        return "trailing bytes in Memory section";
+      } else {
+        return mapPut(mapPut(st, "nmem", 1n), "min-pages", head(lr));
+      }
     }
   }
 }
@@ -3475,6 +4363,8 @@ function xaBeWasmVDatas(bv, pos, end, rem, minBytes, idx) {
       return ("Data segment " + (al_str(idx) + (": " + fr)));
     } else if ((!(head(fr) === 0n))) {
       return ("Data segment " + (al_str(idx) + " unsupported non-active flag"));
+    } else if ((minBytes < 0n)) {
+      return ("Data segment " + (al_str(idx) + " active segment without declared/imported memory"));
     } else if (((tail(fr) >= end) || (!(al_vec_ref(bv, tail(fr)) === 65n)))) {
       return ("Data segment " + (al_str(idx) + " expected i32.const offset expression"));
     } else {
@@ -3495,7 +4385,7 @@ function xaBeWasmVDatas(bv, pos, end, rem, minBytes, idx) {
             return ("Data segment " + (al_str(idx) + " has negative i32 offset"));
           } else if ((dend > end)) {
             return ("Data segment " + (al_str(idx) + " payload out of section bounds"));
-          } else if (((minBytes >= 0n) && ((off + dlen) > minBytes))) {
+          } else if (((off + dlen) > minBytes)) {
             return ("Data segment " + (al_str(idx) + " exceeds initial memory min-pages limit"));
           } else {
             return xaBeWasmVDatas(bv, dend, end, al_wrap((rem - 1n)), minBytes, al_wrap((idx + 1n)));
@@ -3506,14 +4396,178 @@ function xaBeWasmVDatas(bv, pos, end, rem, minBytes, idx) {
   }
 }
 
-/** Walk all Wasm sections in `bv[pos..n)` checking canonical order, Function/Code count parity, Code bodies, Imports, Memory, and Data. */
+/** Verify one Wasm section payload `bv[p0..p1)` with section `id`; returns updated state map `st` or error string. */
 // local
-function xaBeWasmVSecs(bv, pos, n, prevRk, nfunc, ncode, minPages) {
+function xaBeWasmVSecBody(id, bv, p0, p1, st, wo) {
+  if ((id === 0n)) {
+    const e = xaBeWasmVCustom(bv, p0, p1, wo);
+    if ((e === null)) {
+      return st;
+    } else {
+      return e;
+    }
+  } else if ((id === 1n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Type section: " + r);
+    } else {
+      const e = xaBeWasmVTypes(bv, tail(r), p1, head(r), wo);
+      if ((e === null)) {
+        return mapPut(st, "ntypes", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 2n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Import section: " + r);
+    } else {
+      return xaBeWasmVImports(bv, tail(r), p1, head(r), st, wo);
+    }
+  } else if ((id === 3n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Function section: " + r);
+    } else {
+      const e = xaBeWasmVFuncSec(bv, tail(r), p1, head(r), xaBeWasmVSget(st, "ntypes"));
+      if ((e === null)) {
+        return mapPut(st, "nfunc", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 4n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Table section: " + r);
+    } else {
+      const e = xaBeWasmVTables(bv, tail(r), p1, head(r));
+      if ((e === null)) {
+        return mapPut(st, "ntab", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 5n)) {
+    return xaBeWasmVMemory(bv, p0, p1, st, wo);
+  } else if ((id === 13n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Tag section: " + r);
+    } else {
+      const e = xaBeWasmVTags(bv, tail(r), p1, head(r), xaBeWasmVSget(st, "ntypes"), wo);
+      if ((e === null)) {
+        return mapPut(st, "ntag", al_wrap((xaBeWasmVSget(st, "ntag") + head(r))));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 6n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Global section: " + r);
+    } else {
+      const e = xaBeWasmVGlobals(bv, tail(r), p1, head(r), st, wo);
+      if ((e === null)) {
+        return mapPut(st, "nglob", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 7n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Export section: " + r);
+    } else {
+      const e = xaBeWasmVExports(bv, tail(r), p1, head(r), st, new Map());
+      if ((e === null)) {
+        return st;
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 8n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    const nf = al_wrap((xaBeWasmVSget(st, "nimp-fn") + xaBeWasmVSget(st, "nfunc")));
+    if (stringp(r)) {
+      return ("Start section: " + r);
+    } else if ((!(tail(r) === p1))) {
+      return "trailing bytes in Start section";
+    } else if ((head(r) >= nf)) {
+      return "Start section function index out of bounds";
+    } else {
+      return st;
+    }
+  } else if ((id === 9n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Element section: " + r);
+    } else {
+      const e = xaBeWasmVElems(bv, tail(r), p1, head(r), st);
+      if ((e === null)) {
+        return st;
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 12n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("DataCount section: " + r);
+    } else if ((!(tail(r) === p1))) {
+      return "trailing bytes in DataCount section";
+    } else {
+      return mapPut(st, "ndcnt", head(r));
+    }
+  } else if ((id === 10n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    if (stringp(r)) {
+      return ("Code section: " + r);
+    } else {
+      const e = xaBeWasmVCodeBodies(bv, tail(r), p1, head(r), 0n, st, wo);
+      if ((e === null)) {
+        return mapPut(st, "ncode", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else if ((id === 11n)) {
+    const r = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
+    const ndcnt = (st.get("ndcnt") ?? null);
+    if (stringp(r)) {
+      return ("Data section: " + r);
+    } else if (((!(ndcnt === null)) && (!(head(r) === ndcnt)))) {
+      return "DataCount section count != Data section count";
+    } else {
+      const nmem = xaBeWasmVSget(st, "nmem");
+      const mb = ((nmem > 0n) ? (xaBeWasmVSget(st, "min-pages") * 65536n) : -1n);
+      const e = xaBeWasmVDatas(bv, tail(r), p1, head(r), mb, 0n);
+      if ((e === null)) {
+        return mapPut(st, "ndata", head(r));
+      } else {
+        return e;
+      }
+    }
+  } else {
+    return st;
+  }
+}
+
+/** Walk all Wasm sections in `bv[pos..n)` checking canonical order, section contents, cross-section counts, and options. */
+// local
+function xaBeWasmVSecs(bv, pos, n, prevRk, st, wo) {
   if ((pos === n)) {
-    if (((nfunc > 0n) && (!(nfunc === ncode)))) {
+    const nfunc = xaBeWasmVSget(st, "nfunc");
+    const ncode = xaBeWasmVSget(st, "ncode");
+    const ndcnt = (st.get("ndcnt") ?? null);
+    const ndata = xaBeWasmVSget(st, "ndata");
+    if ((!(nfunc === ncode))) {
       return ("Function section count (" + (al_str(nfunc) + (") != Code section count (" + (al_str(ncode) + ")"))));
-    } else if (((nfunc <= 0n) && (ncode > 0n))) {
-      return "Code section present without Function section";
+    } else if (((!(ndcnt === null)) && (!(ndcnt === ndata)))) {
+      return "DataCount section count != Data section count";
+    } else if ((al_truthy(xaBeWasmVWo(wo, "import-memory")) && (xaBeWasmVSget(st, "nmem") <= 0n))) {
+      return "--wasm-import-memory enabled but no imported linear memory found";
     } else {
       return null;
     }
@@ -3528,69 +4582,18 @@ function xaBeWasmVSecs(bv, pos, n, prevRk, nfunc, ncode, minPages) {
     } else if (stringp(sr)) {
       return ("section " + (al_str(id) + (" size: " + sr)));
     } else {
-      const sz = head(sr);
       const p0 = tail(sr);
-      const p1 = al_wrap((p0 + sz));
+      const p1 = al_wrap((p0 + head(sr)));
       const nrk = ((rk > 0n) ? rk : prevRk);
       if ((p1 > n)) {
         return ("section " + (al_str(id) + " overruns EOF"));
-      } else if ((id === 2n)) {
-        const ir = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
-        if (stringp(ir)) {
-          return ("Import section: " + ir);
-        } else {
-          const imr = xaBeWasmVImports(bv, tail(ir), p1, head(ir), minPages);
-          if (stringp(imr)) {
-            return imr;
-          } else {
-            return xaBeWasmVSecs(bv, p1, n, nrk, nfunc, ncode, head(imr));
-          }
-        }
-      } else if ((id === 3n)) {
-        const fr = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
-        if (stringp(fr)) {
-          return ("Function section: " + fr);
-        } else {
-          const ferr = xaBeWasmVFuncSec(bv, tail(fr), p1, head(fr));
-          if ((!(ferr === null))) {
-            return ferr;
-          } else {
-            return xaBeWasmVSecs(bv, p1, n, nrk, head(fr), ncode, minPages);
-          }
-        }
-      } else if ((id === 5n)) {
-        const mr = xaBeWasmVMemory(bv, p0, p1);
-        if (stringp(mr)) {
-          return mr;
-        } else {
-          return xaBeWasmVSecs(bv, p1, n, nrk, nfunc, ncode, head(mr));
-        }
-      } else if ((id === 10n)) {
-        const cr = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
-        if (stringp(cr)) {
-          return ("Code section: " + cr);
-        } else {
-          const berr = xaBeWasmVCodeBodies(bv, tail(cr), p1, head(cr), 0n);
-          if ((!(berr === null))) {
-            return berr;
-          } else {
-            return xaBeWasmVSecs(bv, p1, n, nrk, nfunc, head(cr), minPages);
-          }
-        }
-      } else if ((id === 11n)) {
-        const dr = xaBeWasmVUleb(bv, p0, p1, 0n, 0n);
-        if (stringp(dr)) {
-          return ("Data section: " + dr);
-        } else {
-          const derr = xaBeWasmVDatas(bv, tail(dr), p1, head(dr), ((minPages >= 0n) ? (minPages * 65536n) : -1n), 0n);
-          if ((!(derr === null))) {
-            return derr;
-          } else {
-            return xaBeWasmVSecs(bv, p1, n, nrk, nfunc, ncode, minPages);
-          }
-        }
       } else {
-        return xaBeWasmVSecs(bv, p1, n, nrk, nfunc, ncode, minPages);
+        const st1 = xaBeWasmVSecBody(id, bv, p0, p1, st, wo);
+        if (stringp(st1)) {
+          return st1;
+        } else {
+          return xaBeWasmVSecs(bv, p1, n, nrk, st1, wo);
+        }
       }
     }
   }
@@ -3606,8 +4609,8 @@ function xaBeWasmVStrToVec(s, i, n, acc) {
   }
 }
 
-/** Independently verify a Wasm32 binary byte list or string; returns nil on pass or an error description string. */
-function xaBeWasmVerifyBin(bytes) {
+/** Independently verify a Wasm32 binary byte list or string under optional Wasm flags `wo`; returns nil on pass or error string. */
+function xaBeWasmVerifyBinOpts(bytes, wo) {
   const bv = (
     stringp(bytes)
       ? (() => {
@@ -3629,8 +4632,13 @@ function xaBeWasmVerifyBin(bytes) {
     (al_vec_ref(bv, 7n) === 0n)))) {
     return "invalid Wasm magic/version header";
   } else {
-    return xaBeWasmVSecs(bv, 8n, n, 0n, -1n, -1n, -1n);
+    return xaBeWasmVSecs(bv, 8n, n, 0n, new Map(), wo);
   }
+}
+
+/** Independently verify a Wasm32 binary byte list or string with default options; returns nil on pass or an error description string. */
+function xaBeWasmVerifyBin(bytes) {
+  return xaBeWasmVerifyBinOpts(bytes, null);
 }
 
 /** Independently bound every lowered user AIR-L function's total `val` SSA defs against target shadow-stack `max-slots`. */
@@ -3645,31 +4653,85 @@ function xaBeWasmVCountVals(ks, vt, n) {
   }
 }
 
-/** Verify every lowered user AIR-L function's worst-case shadow-stack demand fits within `max-slots`. */
+/** Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`. */
 // local
-function xaBeWasmVShadowFns(fns, maxSlots) {
+function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
+  const vt = xaAirFnValtbl(f);
+  const nv = xaBeWasmVCountVals(mapKeys(vt), vt, 0n);
+  const blks = xaAirFnBlocks(f);
+  const nb = xaAirVNblks(blks);
+  const nogc = (
+    (mc === null)
+      ? new Map()
+      : (() => {
+        const g = (mc.get("nogc") ?? null);
+        if ((g === null)) {
+          return new Map();
+        } else {
+          return g;
+        }
+      })()
+  );
+  const scan = ((availBytes <= 0n) ? null : xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null));
+  const s = ((scan === null) ? 0n : nth(0n, scan));
+  const r = ((scan === null) ? 0n : nth(1n, scan));
+  const hasCall = ((scan === null) ? null : nth(4n, scan));
+  const nat = (
+    (!al_truthy(hasCall))
+      ? 0n
+      : (() => {
+        const fps = xaAirFnParams(f);
+        const np = xaListLen(fps);
+        const eps = ((nb > 0n) ? xaAirBlkParams(xaAirVBlkAt(blks, 0n)) : null);
+        const sp = xaBeWasmSeedParams(fps, eps, 0n, new Map(), new Map());
+        const al = xaBeWasmAssignLocals(blks, 0n, nb, head(sp), tail(sp), np, null);
+        const ntemp = (
+          (al_truthy(xaBeWasmHasV128LocalP(nth(3n, al))) || al_truthy(xaBeWasmFnHasSdotP(blks, 0n, nb)))
+            ? 16n
+            : 14n
+        );
+        return xaBeWasmNativeReserve(al_wrap((np + al_wrap((ntemp + xaListLen(nth(3n, al)))))));
+      })()
+  );
+  const rb = al_wrap((xaBeWasmAlign(r, 16n) + nat));
+  const worstTot = al_wrap((al_wrap((8n * al_wrap((al_wrap((nv + s)) + 2n)))) + rb));
+  if (((nv <= maxSlots) && ((availBytes <= 0n) || (worstTot <= availBytes)))) {
+    return null;
+  } else {
+    const cfg = xaBeWasmCfgInfo(blks, vt);
+    const livein = xaBeWasmLiveFix(nth(2n, cfg), new Map(), nb);
+    const across = xaBeWasmAcrossAll(blks, nth(2n, cfg), livein, 0n, nb, vt, nogc, new Map());
+    const k = tail(xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n));
+    const tot = al_wrap((al_wrap((8n * al_wrap((al_wrap((k + s)) + 2n)))) + rb));
+    if ((k > maxSlots)) {
+      return ("function " + (al_str(xaAirFnName(f)) + (" requires " + (al_str(k) + (" shadow slots exceeding target cap " + al_str(maxSlots))))));
+    } else if (((availBytes > 0n) && (tot > availBytes))) {
+      return ("function " + (al_str(xaAirFnName(f)) + (" requires " + (al_str(tot) + (" shadow-frame bytes exceeding target cap " + al_str(availBytes))))));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Verify every lowered user AIR-L function's shadow-root slots and total shadow-frame bytes fit within target limits. */
+// local
+function xaBeWasmVShadowFnsMc(fns, maxSlots, availBytes, mc) {
   if ((fns === null)) {
     return null;
   } else {
-    const f = head(fns);
-    const vt = xaAirFnValtbl(f);
-    const nv = xaBeWasmVCountVals(mapKeys(vt), vt, 0n);
-    if ((nv > maxSlots)) {
-      const blks = xaAirFnBlocks(f);
-      const nb = xaAirVNblks(blks);
-      const cfg = xaBeWasmCfgInfo(blks, vt);
-      const livein = xaBeWasmLiveFix(nth(2n, cfg), new Map(), nb);
-      const across = xaBeWasmAcrossAll(blks, nth(2n, cfg), livein, 0n, nb, vt, new Map(), new Map());
-      const sr = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
-      if ((tail(sr) > maxSlots)) {
-        return ("function " + (al_str(xaAirFnName(f)) + (" requires " + (al_str(tail(sr)) + (" shadow slots exceeding target cap " + al_str(maxSlots))))));
-      } else {
-        return xaBeWasmVShadowFns(tail(fns), maxSlots);
-      }
+    const err = xaBeWasmVShadowOne(head(fns), maxSlots, availBytes, mc);
+    if ((!(err === null))) {
+      return err;
     } else {
-      return xaBeWasmVShadowFns(tail(fns), maxSlots);
+      return xaBeWasmVShadowFnsMc(tail(fns), maxSlots, availBytes, mc);
     }
   }
+}
+
+/** Verify every lowered user AIR-L function's worst-case shadow-stack slot demand fits within `max-slots`. */
+// local
+function xaBeWasmVShadowFns(fns, maxSlots) {
+  return xaBeWasmVShadowFnsMc(fns, maxSlots, 0n, null);
 }
 
 /** Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190). */
@@ -3677,11 +4739,21 @@ function xaBeWasmVMaxSlots(mc) {
   return al_wrap(((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) >> 4n) - 2n));
 }
 
-/** Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames against the target's actual shadow stack and independently verifies emitted `.wasm` binary structure. */
+/** Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`). */
+function xaBeWasmVAvailBytes(mc) {
+  return al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) - 16384n));
+}
+
+/**
+ * Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +
+ * alloca + native reserve) against the target's actual shadow stack and independently verifies emitted `.wasm` binary
+ * sections, instruction streams, index bounds, and `--wasm-*` feature gates.
+ */
 function xaBeWasmVerifyIrMod(ufns, wasmBytes, mc) {
   const maxSlots = xaBeWasmVMaxSlots(mc);
-  const serr = xaBeWasmVShadowFns(ufns, maxSlots);
-  const berr = ((serr === null) ? xaBeWasmVerifyBin(wasmBytes) : serr);
+  const availBytes = xaBeWasmVAvailBytes(mc);
+  const serr = xaBeWasmVShadowFnsMc(ufns, maxSlots, availBytes, mc);
+  const berr = ((serr === null) ? xaBeWasmVerifyBinOpts(wasmBytes, (mc.get("wo") ?? null)) : serr);
   if ((!(berr === null))) {
     throw new Error(("Wasm --verify-ir failed: " + berr));
   } else {
@@ -3689,7 +4761,447 @@ function xaBeWasmVerifyIrMod(ufns, wasmBytes, mc) {
   }
 }
 
-/** CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 10 binary mutants, and shadow-slot cap enforcement. */
+/** Run the extra binary-mutant checks (sections, instruction stream, index bounds, and `--wasm-*` feature gates). */
+// local
+function xaBeWasmVSelftestExtra() {
+  const badDnomem = [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 11n, 7n, 1n, 0n, 65n, 16n, 11n, 1n, 42n];
+  const badDupmem = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    2n,
+    10n,
+    1n,
+    3n,
+    101n,
+    110n,
+    118n,
+    1n,
+    109n,
+    2n,
+    0n,
+    1n,
+    5n,
+    3n,
+    1n,
+    0n,
+    1n
+  ];
+  const badTidx = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    5n,
+    10n,
+    4n,
+    1n,
+    2n,
+    0n,
+    11n
+  ];
+  const badTform = [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 1n, 4n, 1n, 97n, 0n, 0n];
+  const badTval = [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 1n, 5n, 1n, 96n, 1n, 153n, 0n];
+  const badOpc = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    5n,
+    1n,
+    3n,
+    0n,
+    255n,
+    11n
+  ];
+  const badUnbal = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    6n,
+    1n,
+    4n,
+    0n,
+    2n,
+    64n,
+    11n
+  ];
+  const badDupexp = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    7n,
+    9n,
+    2n,
+    1n,
+    102n,
+    0n,
+    0n,
+    1n,
+    102n,
+    0n,
+    0n,
+    10n,
+    4n,
+    1n,
+    2n,
+    0n,
+    11n
+  ];
+  const badOobexp = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    7n,
+    5n,
+    1n,
+    1n,
+    102n,
+    0n,
+    99n,
+    10n,
+    4n,
+    1n,
+    2n,
+    0n,
+    11n
+  ];
+  const badCust = [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 0n, 1n, 10n];
+  const badOobcall = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    6n,
+    1n,
+    4n,
+    0n,
+    16n,
+    99n,
+    11n
+  ];
+  const badLoovf = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    12n,
+    1n,
+    10n,
+    2n,
+    255n,
+    255n,
+    255n,
+    255n,
+    15n,
+    127n,
+    1n,
+    127n,
+    11n
+  ];
+  const badDcnt = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    5n,
+    3n,
+    1n,
+    0n,
+    1n,
+    12n,
+    1n,
+    2n,
+    11n,
+    7n,
+    1n,
+    0n,
+    65n,
+    16n,
+    11n,
+    1n,
+    42n
+  ];
+  const hasRcall = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    6n,
+    1n,
+    4n,
+    0n,
+    18n,
+    0n,
+    11n
+  ];
+  const hasSimd = [
+    0n,
+    97n,
+    115n,
+    109n,
+    1n,
+    0n,
+    0n,
+    0n,
+    1n,
+    4n,
+    1n,
+    96n,
+    0n,
+    0n,
+    3n,
+    2n,
+    1n,
+    0n,
+    10n,
+    23n,
+    1n,
+    21n,
+    0n,
+    253n,
+    12n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    0n,
+    26n,
+    11n
+  ];
+  const hasTag = [0n, 97n, 115n, 109n, 1n, 0n, 0n, 0n, 1n, 4n, 1n, 96n, 0n, 0n, 13n, 3n, 1n, 0n, 0n];
+  const prAlloca = xaAirParseMod(
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        sym("big_a"),
+        null,
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), [sym("effects")]],
+        [
+          sym("block"),
+          sym("entry"),
+          null,
+          [sym("="), [sym("p"), sym("ptr")], [sym("l.alloca"), [sym("i"), 200000n]]],
+          [sym("="), [sym("x"), sym("i64")], [sym("l.ptr.to.i64"), sym("p")]],
+          [sym("ret"), sym("x")]
+        ]
+      ]
+    ]
+  );
+  const fnsA = (al_truthy(xaAirErrP(prAlloca)) ? null : xaAirModFuncs(tail(prAlloca)));
+  const mcCmp = mapPut(new Map(), "wo", mapPut(new Map(), "compact", true));
+  const allocaRej = (
+    (fnsA === null)
+      ? null
+      : xaBeWasmVShadowFnsMc(fnsA, xaBeWasmVMaxSlots(mcCmp), xaBeWasmVAvailBytes(mcCmp), mcCmp)
+  );
+  return (
+    stringp(xaBeWasmVerifyBin(badDnomem)) &&
+    (
+      stringp(xaBeWasmVerifyBin(badDupmem)) &&
+      (
+        stringp(xaBeWasmVerifyBin(badTidx)) &&
+        (
+          stringp(xaBeWasmVerifyBin(badTform)) &&
+          (
+            stringp(xaBeWasmVerifyBin(badTval)) &&
+            (
+              stringp(xaBeWasmVerifyBin(badOpc)) &&
+              (
+                stringp(xaBeWasmVerifyBin(badUnbal)) &&
+                (
+                  stringp(xaBeWasmVerifyBin(badDupexp)) &&
+                  (
+                    stringp(xaBeWasmVerifyBin(badOobexp)) &&
+                    (
+                      stringp(xaBeWasmVerifyBin(badCust)) &&
+                      (
+                        stringp(xaBeWasmVerifyBin(badOobcall)) &&
+                        (
+                          stringp(xaBeWasmVerifyBin(badLoovf)) &&
+                          (
+                            stringp(xaBeWasmVerifyBin(badDcnt)) &&
+                            (
+                              al_bool((xaBeWasmVerifyBinOpts(hasRcall, null) === null)) &&
+                              (
+                                stringp(xaBeWasmVerifyBinOpts(hasRcall, mapPut(new Map(), "no-tail-call", true))) &&
+                                (
+                                  al_bool((xaBeWasmVerifyBinOpts(hasSimd, null) === null)) &&
+                                  (
+                                    stringp(xaBeWasmVerifyBinOpts(hasSimd, mapPut(new Map(), "no-simd", true))) &&
+                                    (
+                                      al_bool((xaBeWasmVerifyBinOpts(hasTag, null) === null)) &&
+                                      (
+                                        stringp(xaBeWasmVerifyBinOpts(hasTag, mapPut(new Map(), "no-eh", true))) &&
+                                        (
+                                          stringp(allocaRej) &&
+                                          al_bool((stringFind(allocaRej, "shadow-frame bytes exceeding target cap", 0n) >= 0n))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** CLI self-test (`--call xa-be-wasm-verify-bin-selftest-cli`) verifying valid Wasm, 26 binary/feature mutants, and shadow-frame cap enforcement. */
 /** @caps (!io !try) */
 function xaBeWasmVerifyBinSelftestCli() {
   const valid = [
@@ -3946,51 +5458,66 @@ function xaBeWasmVerifyBinSelftestCli() {
       return xaBeWasmVerifyIrMod(null, badEnd, mapPut(new Map(), "wo", new Map()));
     })
   );
+  const extraOk = xaBeWasmVSelftestExtra();
   const ok = (
-    al_bool((xaBeWasmVerifyBin(valid) === null)) &&
-    (
-      stringp(xaBeWasmVerifyBin(badMagic)) &&
-      (
-        stringp(xaBeWasmVerifyBin(badTrunc)) &&
-        (
-          stringp(xaBeWasmVerifyBin(badOrder)) &&
-          (
-            stringp(xaBeWasmVerifyBin(badCount)) &&
-            (
-              stringp(xaBeWasmVerifyBin(badEnd)) &&
-              (
-                stringp(xaBeWasmVerifyBin(badMem)) &&
-                (
-                  stringp(xaBeWasmVerifyBin(badSleb5)) &&
-                  (
-                    stringp(xaBeWasmVerifyBin(badDmin)) &&
-                    (
-                      stringp(xaBeWasmVerifyBin(badFtrail)) &&
-                      (
-                        stringp(xaBeWasmVerifyBin(badLtype)) &&
-                        (
-                          al_bool((capCmp < capDef)) &&
-                          (
-                            stringp(shRej) &&
-                            (
-                              al_bool((stringFind(shRej, "shadow slots exceeding target cap", 0n) >= 0n)) &&
-                              (al_bool((shOk === null)) && al_eq(al_at(irvBad, 0n), sym("err")))
-                            )
+    (xaBeWasmVerifyBin(valid) === null)
+      ? (
+        stringp(xaBeWasmVerifyBin(badMagic))
+          ? (
+            stringp(xaBeWasmVerifyBin(badTrunc))
+              ? (
+                stringp(xaBeWasmVerifyBin(badOrder))
+                  ? (
+                    stringp(xaBeWasmVerifyBin(badCount))
+                      ? (
+                        stringp(xaBeWasmVerifyBin(badEnd))
+                          ? (
+                            stringp(xaBeWasmVerifyBin(badMem))
+                              ? (
+                                stringp(xaBeWasmVerifyBin(badSleb5))
+                                  ? (
+                                    stringp(xaBeWasmVerifyBin(badDmin))
+                                      ? (
+                                        stringp(xaBeWasmVerifyBin(badFtrail))
+                                          ? (
+                                            stringp(xaBeWasmVerifyBin(badLtype))
+                                              ? (
+                                                (capCmp < capDef)
+                                                  ? (
+                                                    stringp(shRej)
+                                                      ? (
+                                                        (stringFind(shRej, "shadow slots exceeding target cap", 0n) >= 0n)
+                                                          ? ((shOk === null) ? (al_eq(al_at(irvBad, 0n), sym("err")) ? extraOk : null) : null)
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
                           )
-                        )
+                          : null
                       )
-                    )
+                      : null
                   )
-                )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
   if (al_truthy(ok)) {
-    print("[PASS] xa-be-wasm-verify-bin positive + 10 binary mutants + shadow-slot cap reject/fallback");
+    print("[PASS] xa-be-wasm-verify-bin positive + 26 binary/feature mutants + shadow-frame cap reject/fallback");
     return 0n;
   } else {
     print(
@@ -4013,7 +5540,9 @@ function xaBeWasmVerifyBinSelftestCli() {
           sym("ok"),
           shOk,
           sym("irv"),
-          irvBad
+          irvBad,
+          sym("extra"),
+          extraOk
         ]
       ))
     );

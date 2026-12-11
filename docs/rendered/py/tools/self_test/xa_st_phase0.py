@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 22 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2016,10 +2016,57 @@ def xat_irvp_bclo_missing(pairs, descs, have):
 def xat_irvp_read_defs(root, rel, names):
     return xat_irvp_defs(xa_std_parse_lisp(read_file(xat_path_join(root, rel))), names, None)
 
-# Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+# True when string `s` is an `l.*` AIR-L opcode literal.
+# local
+def xat_irvp_lop_p(s):
+    return (al_bool((al_len(s) > 2)) and al_equal(al_sub(s, 0, 2), "l."))
+
+# Return the first relative path in `rels` missing under `root`, or nil.
+# local
+# !caps: !fs-ro
+def xat_irvp_missing_file(root, rels):
+    if (rels is None):
+        return None
+    elif (not al_truthy(xat_stat_exists(xat_path_join(root, head(rels))))):
+        return head(rels)
+    else:
+        return xat_irvp_missing_file(root, tail(rels))
+
+# Check bidirectional AArch64 NHR runtime-exclusion and forbidden `l.*` opcode parity between compiler and verifier.
+# local
+# !caps: !fs-ro
+def xat_irvp_check_nhr(root):
+    nhr_src = xat_irvp_strs(append(
+        xat_irvp_read_defs(root, "src/xa_be_a64_peep.aln", ["xa-be-a64-rt-nhr-p"]),
+        xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-variadic-p"])
+    ), xat_irvp_rt_p, {})
+    nhr_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nhr-excl-p"]), xat_irvp_rt_p, {})
+    m_nhr = xat_irvp_first_missing(map_keys(nhr_src), nhr_irv)
+    x_nhr = xat_irvp_first_missing(map_keys(nhr_irv), nhr_src)
+    lop_src = xat_irvp_strs(xat_irvp_read_defs(root, "src/xa_be_a64_peep.aln", ["xa-be-a64-nhr-l-op-ok-p"]), xat_irvp_lop_p, {})
+    lop_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-nhr-l-bad-p"]), xat_irvp_lop_p, {})
+    m_lop = xat_irvp_first_missing(map_keys(lop_src), lop_irv)
+    x_lop = xat_irvp_first_missing(map_keys(lop_irv), lop_src)
+    if (al_len(nhr_src) < 20):
+        return "failed to extract AArch64 NHR exclusions from src/"
+    elif (al_len(lop_src) < 10):
+        return "failed to extract AArch64 NHR forbidden l.* ops from src/xa_be_a64_peep.aln"
+    elif (not (m_nhr is None)):
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) missing compiler NHR exclusion: " + m_nhr)
+    elif (not (x_nhr is None)):
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) has stale NHR exclusion absent from src/: " + x_nhr)
+    elif (not (m_lop is None)):
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) missing forbidden NHR l.* op: " + m_lop)
+    elif (not (x_lop is None)):
+        return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) has stale NHR l.* op absent from src/: " + x_lop)
+    else:
+        return None
+
+# Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & fail-closed guards).
 # local
 def xat_irvp_selfcheck():
     src_m = xat_irvp_strs(xat_irvp_defs(xa_std_parse_lisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"), ["f"], None), xat_irvp_rt_p, {})
+    lop_m = xat_irvp_strs(xat_irvp_defs(xa_std_parse_lisp("(def g () (or (equal op \"l.alloc\") (equal op \"l.sys\")))"), ["g"], None), xat_irvp_lop_p, {})
     irv_ok = map_put(map_put({}, "rt_a", True), "rt_b", True)
     irv_miss = map_put({}, "rt_a", True)
     irv_extra = map_put(map_put(map_put({}, "rt_a", True), "rt_b", True), "rt_stale", True)
@@ -2042,55 +2089,79 @@ def xat_irvp_selfcheck():
             ),
             (
                 None
+                if al_equal(xat_irvp_first_missing(map_keys(lop_m), map_put({}, "l.alloc", True)), "l.sys")
+                else "irv-parity missed dropped l.sys"
+            ),
+            (
+                None
                 if al_equal(xat_irvp_bclo_missing([cons("foo", "rt_clo_foo")], map_put({}, "rt_clo_foo", True), {}), "foo")
                 else "irv-parity missed dropped builtin closure"
             )
         ]
     )
 
-# Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
-# x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+# Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc & NHR equality,
+# x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing verifier files or empty defs.
 # !caps: !fs-ro
 def xat_phase0_irv_parity(root):
-    if ((not al_truthy(xat_stat_exists(xat_path_join(root, "tools/ir_verify/xa_irv_a64_csp.aln")))) or
-        (not al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln"))))):
+    if (not al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln")))):
         return None
     else:
-        a64_src = xat_irvp_strs(append(
-            xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
-            append(
-                xat_irvp_read_defs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
-                xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
-            )
-        ), xat_irvp_rt_p, {})
-        a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, {})
-        m_a64 = xat_irvp_first_missing(map_keys(a64_src), a64_irv)
-        x_a64 = xat_irvp_first_missing(map_keys(a64_irv), a64_src)
-        fpx_src = xat_irvp_strs(xat_irvp_read_defs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xat_irvp_rt_p, {})
-        fpx_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xat_irvp_rt_p, {})
-        m_fpx = xat_irvp_first_missing(map_keys(fpx_src), fpx_irv)
-        bi_pairs = xat_irvp_bi_pairs(xa_std_parse_lisp(read_file(xat_path_join(root, "src/xa_comp_mac.aln"))), None)
-        bclo_descs = xat_irvp_bclo_descs(xat_irvp_read_defs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]), {})
-        bclo_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), (lambda s: stringp(s)), {})
-        m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv)
-        if (al_len(a64_src) < 150):
-            return "failed to extract AArch64 nogc helpers from src/ (check predicate names)"
-        elif (al_len(fpx_src) < 8):
-            return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln"
-        elif (xat_list_len(bi_pairs) < 100):
-            return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln"
-        elif (al_len(bclo_descs) < 100):
-            return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln"
-        elif (not (m_a64 is None)):
-            return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + m_a64)
-        elif (not (x_a64 is None)):
-            return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + x_a64)
-        elif (not (m_fpx is None)):
-            return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + m_fpx)
-        elif (not (m_bclo is None)):
-            return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + m_bclo)
+        miss_f = xat_irvp_missing_file(root, [
+            "src/xa_be_a64_peep.aln",
+            "src/xa_air.aln",
+            "src/xa_comp_word.aln",
+            "src/xa_be_x64.aln",
+            "src/xa_comp_mac.aln",
+            "src/xa_air_rt_link.aln",
+            "tools/ir_verify/xa_irv_a64_csp.aln",
+            "tools/ir_verify/xa_irv_core.aln",
+            "tools/ir_verify/xa_irv_air.aln"
+        ])
+        if (not (miss_f is None)):
+            return ("missing required compiler/verifier parity source file: " + miss_f)
         else:
-            return None
+            a64_src = xat_irvp_strs(append(
+                xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
+                append(
+                    xat_irvp_read_defs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
+                    xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+                )
+            ), xat_irvp_rt_p, {})
+            a64_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xat_irvp_rt_p, {})
+            m_a64 = xat_irvp_first_missing(map_keys(a64_src), a64_irv)
+            x_a64 = xat_irvp_first_missing(map_keys(a64_irv), a64_src)
+            nhr_err = xat_irvp_check_nhr(root)
+            fpx_src = xat_irvp_strs(xat_irvp_read_defs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xat_irvp_rt_p, {})
+            fpx_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xat_irvp_rt_p, {})
+            m_fpx = xat_irvp_first_missing(map_keys(fpx_src), fpx_irv)
+            bi_pairs = xat_irvp_bi_pairs(xa_std_parse_lisp(read_file(xat_path_join(root, "src/xa_comp_mac.aln"))), None)
+            bclo_descs = xat_irvp_bclo_descs(append(
+                xat_irvp_read_defs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]),
+                xat_irvp_read_defs(root, "src/xa_comp_word.aln", ["xa-word-u64-bclo-specs"])
+            ), {})
+            bclo_irv = xat_irvp_strs(xat_irvp_read_defs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), (lambda s: stringp(s)), {})
+            m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv)
+            if (al_len(a64_src) < 150):
+                return "failed to extract AArch64 nogc helpers from src/ (check predicate names)"
+            elif (al_len(fpx_src) < 8):
+                return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln"
+            elif (xat_list_len(bi_pairs) < 100):
+                return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln"
+            elif (al_len(bclo_descs) < 100):
+                return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln"
+            elif (not (m_a64 is None)):
+                return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + m_a64)
+            elif (not (x_a64 is None)):
+                return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + x_a64)
+            elif (not (nhr_err is None)):
+                return nhr_err
+            elif (not (m_fpx is None)):
+                return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + m_fpx)
+            elif (not (m_bclo is None)):
+                return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + m_bclo)
+            else:
+                return None
 
 # Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 def xat_phase0_size_lint_selfcheck():
