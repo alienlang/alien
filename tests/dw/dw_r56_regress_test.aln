@@ -575,8 +575,18 @@
                       (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name 1 :order ((asc 0))) p)))"))
                       (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name :order ((asc 0))) p)))"))))
          (un-bad (match (aql/dw-aql-parse-plan tabs "(union (query :from t :select (id)) (query :from t :select (id name)))")
+                   ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+         (setop-bad (and (match (aql/dw-aql-parse-plan tabs "(union-all (query :from t :select (id)) (query :from t :select (id name)))")
+                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                         (match (aql/dw-aql-parse-plan tabs "(intersect (query :from t :select (id name)) (query :from t :select (id)))")
+                           ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+                         (match (aql/dw-aql-parse-plan tabs "(except (query :from t :select (id)) (query :from t :select (name id)))")
                    ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))))
-    (and col-hi col-neg flt-ovf flt-prec lag-ok un-bad)))
+         (lag-bool (match (aql/dw-aql-query (s/dw-default-config) tabs "(query :from t :window ((as (lag id 1 true :order ((asc 0))) p)))")
+                     ((res/Ok qr) (let ((rs (aql/dwaqlresult-rows qr)))
+                                    (and (not (null rs)) (match (pvec-ref (car rs) 2) ((s/DwValBool b) b) (_ nil)))))
+                     (_ nil))))
+    (and col-hi col-neg flt-ovf flt-prec lag-ok un-bad setop-bad lag-bool)))
 
 ;; Runs every group; any failure raises with its label.
 (def main () -> str

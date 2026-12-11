@@ -2,10 +2,75 @@
  * CAPSTONE-A64-V1 Tier-2 kernel_a64.c + mmu_a64.c + virtio_mmio_a64.c + gicv3_a64.c linked
  * directly against the real compiled Typed Alien-S leaves (x64_leaves.o + x64_hal_leaves.o). */
 #include "unified_a64.h"
+#include "capstone_a64_mlpk.h"
+#include "capstone_a64_sigblk.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Syscall hook satisfied for linked user_a64_files.c (-DA64_USER_UNIT_TEST). */
+static uint32_t g_host_files_svc_cnt = 0U;
+int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
+  (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  g_host_files_svc_cnt++;
+  if (out_x1 != NULL) {
+    *out_x1 = 0ULL;
+  }
+  return 0LL;
+}
+
+/* Linked from user_a64_files.c (-DA64_USER_UNIT_TEST) for host-side Section 2.2 IFC, AOSKBLK1,
+ * and live a64_files_handle_req dispatch regression checks. */
+extern uint32_t a64_files_ifc_admit(uint16_t op, uint32_t conf_cls, uint32_t dom_hwm,
+                                    uint32_t dom_sinks_ceil, uint32_t req_sinks,
+                                    uint32_t store_fenced, uint32_t bitmap_ready,
+                                    uint32_t *out_hwm, uint32_t *out_sinks);
+extern uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
+                                         uint64_t active_fresh_gen,
+                                         uint32_t require_exact_fresh,
+                                         uint32_t *out_plen, uint64_t *out_fgen,
+                                         uint64_t *out_bgen,
+                                         uint32_t *out_bseq, uint32_t *out_wctr);
+extern void     a64_files_state_init(void);
+extern uint32_t a64_files_get_dom_hwm(uint32_t dom_id);
+extern uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id);
+extern uint32_t a64_files_get_store_fenced(void);
+extern uint32_t a64_files_get_mounted(void);
+extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
+                                     const uint8_t *sec_opt, uint32_t sec_len,
+                                     uint64_t *out_rep, uint32_t *out_sinks);
+
+#define HT_DOM_KERNEL          1U
+#define HT_OP_FS_STAT          0x0100U
+#define HT_OP_FS_READ          0x0101U
+#define HT_OP_FS_CREATE        0x0102U
+#define HT_OP_FS_WRITE         0x0103U
+#define HT_OP_FS_LIST          0x0104U
+#define HT_OP_FS_CTL_SET_OBJ   0x0110U
+#define HT_OP_FS_CTL_SET_POL   0x0111U
+#define HT_OP_FS_CTL_FENCE     0x0112U
+#define HT_OP_FS_CTL_MOUNT     0x0113U
+#define HT_ERR_OK              0U
+#define HT_ERR_ARG             1U
+#define HT_ERR_RIGHTS          3U
+#define HT_ERR_STALE           5U
+#define HT_ERR_STATE           7U
+#define HT_ERR_PERM            9U
+#define HT_ERR_SIZE            17U
+#define HT_ERR_LIMIT           18U
+#define HT_ERR_NOSYS           19U
+#define HT_ERR_CORRUPT         21U
+#define HT_ERR_AOSK_STALE      31U
+
+static uint64_t ht_pack_req(uint16_t op, uint16_t aux16, uint32_t arg30) {
+  return (uint64_t)op | ((uint64_t)aux16 << 16) | ((uint64_t)(arg30 & 0x3fffffffU) << 32);
+}
+
+static uint32_t ht_rep_val24(uint64_t rep) {
+  return (uint32_t)((rep >> 36) & 0xffffffU);
+}
 
 /* Privileged AArch64 D4a GICv3 sysreg leaves are host-stubbed; all 8 unpriv HW-HAL leaves and
  * all 64 Tier-2 Capstone/platform leaves are the real compiled Typed Alien-S objects. */
@@ -1121,12 +1186,365 @@ int main(int argc, char **argv) {
   TEST_ASSERT(g_health_state == HEALTH_DEGRADED,
               "L4b: critical service death after commit must transition HEALTH_COMMITTED -> HEALTH_DEGRADED");
 
+  /* ---- Test 17 (C-PQ1): Real Hybrid ML-DSA-65 Stage-1, 64 KiB scratch zeroization & NEG-13 ---- */
+  TEST_ASSERT(sizeof(a64_pq_scratch) == A64_MLDSA65_SCRATCH_BYTES &&
+              (((uintptr_t)a64_pq_scratch) & (A64_PG_SZ - 1U)) == 0U,
+              "C-PQ1: a64_pq_scratch must be 64 KiB and 4 KiB page-aligned");
+  /* Confirm full 64 KiB scratch zeroization after valid Stage-1 hybrid boot */
+  a64_host_reset_kernel_state();
+  memset(a64_pq_scratch, 0xa5, sizeof(a64_pq_scratch));
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "C-PQ1: valid hybrid Ed25519+ML-DSA-65 Stage-1 boot failed");
+  uint8_t pq_nz = 0U;
+  for (size_t zi = 0U; zi < sizeof(a64_pq_scratch); zi++) {
+    pq_nz |= a64_pq_scratch[zi];
+  }
+  TEST_ASSERT(pq_nz == 0U, "C-PQ1: a64_pq_scratch not fully zeroized after valid Stage-1 verification");
+
+  /* Locate Slot A AOSU1_wire and SigBlock on real disk */
+  const size_t s17_slot_off = 8192U;
+  uint32_t s17_n1 = rd32(disk_slot_a, s17_slot_off + 8U);
+  uint32_t s17_n2 = rd32(disk_slot_a, s17_slot_off + 12U + (size_t)s17_n1);
+  size_t s17_sigblk_off = s17_slot_off + 16U + (size_t)s17_n1;
+  TEST_ASSERT(s17_n2 == 1U + 3405U && disk_slot_a[s17_sigblk_off] == 1U,
+              "C-PQ1: unexpected SigBlock framing in real packed CAPSTONE-A64-V1 disk");
+
+  /* 17a: 1-bit flip inside 3,309-byte ML-DSA-65 signature (Ed25519 intact!) -> AOS_EPQ_SIG + 64 KiB zeroized */
+  uint8_t *disk_pq_bad = (uint8_t *)malloc(disk_sz);
+  TEST_ASSERT(disk_pq_bad != NULL, "malloc disk_pq_bad failed");
+  memcpy(disk_pq_bad, disk_slot_a, disk_sz);
+  disk_pq_bad[s17_sigblk_off + 1U + 96U + 100U] ^= 0x01U;
+  a64_host_reset_kernel_state();
+  memset(a64_pq_scratch, 0x5a, sizeof(a64_pq_scratch));
+  g_rel_disk = disk_pq_bad;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == -3, "C-PQ1 NEG-13a: 1-bit ML-DSA-65 flip must fail a64_boot_or_halt (-3)");
+  TEST_ASSERT(a64_capstone_stage1_verify() == (int)AOS_EPQ_SIG,
+              "C-PQ1 NEG-13a: 1-bit ML-DSA-65 flip must return AOS_EPQ_SIG (-122)");
+  TEST_ASSERT(g_kernel_snapshot_valid == 0U && count_live_or_used_domains() == 0U,
+              "C-PQ1 NEG-13a: ML-DSA-65 failure must spawn 0 domains");
+  pq_nz = 0U;
+  for (size_t zi = 0U; zi < sizeof(a64_pq_scratch); zi++) {
+    pq_nz |= a64_pq_scratch[zi];
+  }
+  TEST_ASSERT(pq_nz == 0U, "C-PQ1 NEG-13a: a64_pq_scratch must be fully zeroized after ML-DSA-65 rejection");
+
+  /* 17b: 1-bit flip inside 64-byte Ed25519 signature (ML-DSA-65 intact!) -> fail closed (-16) */
+  memcpy(disk_pq_bad, disk_slot_a, disk_sz);
+  disk_pq_bad[s17_sigblk_off + 1U + 32U] ^= 0x01U;
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_pq_bad;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == -3 && a64_capstone_stage1_verify() == -16 &&
+              count_live_or_used_domains() == 0U,
+              "C-PQ1: 1-bit Ed25519 flip with valid ML-DSA-65 must fail hybrid conjunction (-16)");
+  free(disk_pq_bad);
+
+  /* 17c: Direct a64_stage1_verify_hybrid_pq NEG-13d + M3 framing (-14), dup/unsorted (-15),
+   * unknown/wrong-role skip, and missed release threshold (-17) on real kernel_a64.c path */
+  uint8_t u1_hash17[32];
+  TEST_ASSERT(cap_sha256(disk_slot_a + s17_slot_off + 12U, (uint64_t)s17_n1,
+                         u1_hash17, 32ULL, scratch, sizeof(scratch)) == 0LL,
+              "C-PQ1: sha256(AOSU1_wire) failed");
+  uint64_t nv17 = 99ULL;
+
+  /* M3: -14 framing errors (NULL, len=0, sig_cnt=0, sig_cnt=17, truncated, trailing byte) */
+  uint8_t bad_cnt0_sb[1] = { 0U };
+  uint8_t bad_cnt17_sb[1U + 3405U];
+  bad_cnt17_sb[0] = 17U;
+  memset(bad_cnt17_sb + 1U, 0, 3405U);
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(NULL, disk_slot_a + s17_sigblk_off, (uint64_t)s17_n2, &nv17) == -14LL,
+              "M3: NULL aosu1_hash must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, NULL, (uint64_t)s17_n2, &nv17) == -14LL,
+              "M3: NULL sig_buf must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, bad_cnt0_sb, 0ULL, &nv17) == -14LL,
+              "M3: sig_buf_len=0 must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, bad_cnt0_sb, 1ULL, &nv17) == -14LL,
+              "M3: sig_cnt=0 must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, bad_cnt17_sb, sizeof(bad_cnt17_sb), &nv17) == -14LL,
+              "M3: sig_cnt=17 must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, disk_slot_a + s17_sigblk_off, (uint64_t)s17_n2 - 1ULL, &nv17) == -14LL,
+              "M3: truncated sig_buf_len must return -14");
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, disk_slot_a + s17_sigblk_off, (uint64_t)s17_n2 + 1ULL, &nv17) == -14LL,
+              "M3: oversized sig_buf_len must return -14");
+
+  /* Duplicate & unsorted key_ids -> -15 */
+  uint8_t multi_sb[1U + 3U * 3405U];
+  multi_sb[0] = 2U;
+  memcpy(multi_sb + 1U, disk_slot_a + s17_sigblk_off + 1U, 3405U);
+  memcpy(multi_sb + 1U + 3405U, disk_slot_a + s17_sigblk_off + 1U, 3405U);
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 2ULL * 3405ULL, &nv17) == -15LL && nv17 == 0ULL,
+              "C-PQ1 NEG-13d: duplicate key_id (valid+valid) must return -15 (ERR_CORRUPT)");
+  multi_sb[1U + 3405U + 96U] ^= 0x01U;
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 2ULL * 3405ULL, &nv17) == -15LL,
+              "C-PQ1 NEG-13d: duplicate key_id (valid+invalid) must return -15 (ERR_CORRUPT)");
+  multi_sb[1U] = 0xffU;
+  multi_sb[1U + 3405U] = 0x00U;
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 2ULL * 3405ULL, &nv17) == -15LL,
+              "C-PQ1 NEG-13d: unsorted key_ids must return -15 (ERR_CORRUPT)");
+
+  /* M3: Unknown key_id skip + wrong-role platform key_id skip + missed release threshold (-17) */
+  multi_sb[0] = 1U;
+  memset(multi_sb + 1U, 0x11, 3405U); /* unknown key_id only -> -17 */
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 3405ULL, &nv17) == -17LL && nv17 == 0ULL,
+              "M3: unknown key_id only must miss release threshold (-17)");
+  memcpy(multi_sb + 1U, CAP_A64_AOST1_PLAT_KEY_ID, 32U); /* known wrong-role platform key only -> -17 */
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 3405ULL, &nv17) == -17LL && nv17 == 0ULL,
+              "M3: wrong-role platform key_id only must miss release threshold (-17)");
+  multi_sb[0] = 2U; /* [unknown(0x11..), wrong-role platform(0xf2..)] -> both skipped -> -17 */
+  memset(multi_sb + 1U, 0x11, 3405U);
+  memset(multi_sb + 1U + 3405U, 0x22, 3405U);
+  memcpy(multi_sb + 1U + 3405U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 2ULL * 3405ULL, &nv17) == -17LL && nv17 == 0ULL,
+              "M3: unknown + wrong-role without release key must return -17");
+  multi_sb[0] = 3U; /* [unknown(0x11..), valid release(0xe7..), wrong-role platform(0xf2..)] -> 0 (nv=1) */
+  memset(multi_sb + 1U, 0x11, 3405U);
+  memcpy(multi_sb + 1U + 3405U, disk_slot_a + s17_sigblk_off + 1U, 3405U);
+  memset(multi_sb + 1U + 2U * 3405U, 0x22, 3405U);
+  memcpy(multi_sb + 1U + 2U * 3405U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
+  TEST_ASSERT(a64_stage1_verify_hybrid_pq(u1_hash17, multi_sb, 1ULL + 3ULL * 3405ULL, &nv17) == 0LL && nv17 == 1ULL,
+              "M3: mixed sorted [unknown, valid release, wrong-role platform] must skip non-release and succeed");
+
+  /* 17d: Insufficient scratch (16383 B) -> cap_mldsa65_verify returns 2 with scratch untouched */
+  uint8_t msg_sig17[4U + 40U + A64_MLDSA65_SIG_BYTES];
+  wr32(msg_sig17, 0U, 40U);
+  msg_sig17[4] = 'A'; msg_sig17[5] = 'O'; msg_sig17[6] = 'S'; msg_sig17[7] = 'T';
+  msg_sig17[8] = 'S'; msg_sig17[9] = '1'; msg_sig17[10] = 0U; msg_sig17[11] = 2U;
+  memcpy(msg_sig17 + 12U, u1_hash17, 32U);
+  memcpy(msg_sig17 + 44U, disk_slot_a + s17_sigblk_off + 1U + 96U, (size_t)A64_MLDSA65_SIG_BYTES);
+  memset(a64_pq_scratch, 0xc3, sizeof(a64_pq_scratch));
+  TEST_ASSERT(cap_mldsa65_verify(CAP_A64_AOST1_ML_PK, A64_MLDSA65_PK_BYTES,
+                                 msg_sig17, sizeof(msg_sig17),
+                                 a64_pq_scratch, 16383ULL) == 2LL,
+              "C-PQ1 NEG-13c: scratch_len=16383 must return 2");
+  uint32_t untouched17 = 0U;
+  for (size_t zi = 0U; zi < sizeof(a64_pq_scratch); zi++) {
+    if (a64_pq_scratch[zi] == 0xc3U) {
+      untouched17++;
+    }
+  }
+  TEST_ASSERT(untouched17 == sizeof(a64_pq_scratch),
+              "C-PQ1 NEG-13c: scratch must remain completely untouched on return 2");
+
+  /* 17e: Direct cap_hybrid_sig_count + L3 monotonic ordinal key_id relation checks */
+  uint8_t h_args17[24U + 2U * 40U];
+  memset(h_args17, 0, sizeof(h_args17));
+  wr64(h_args17, 0U, 1ULL); wr64(h_args17, 8U, 1ULL); wr64(h_args17, 16U, 1ULL);
+  wr64(h_args17, 24U, 1ULL); wr64(h_args17, 32U, 1ULL); wr64(h_args17, 40U, 1ULL);
+  wr64(h_args17, 48U, 1ULL); wr64(h_args17, 56U, 1ULL);
+  TEST_ASSERT(cap_hybrid_sig_count(h_args17, 64ULL) == 1LL, "cap_hybrid_sig_count(ed=1,pq=1) must return 1");
+  wr64(h_args17, 56U, 0ULL);
+  TEST_ASSERT(cap_hybrid_sig_count(h_args17, 64ULL) == 0LL, "cap_hybrid_sig_count(ed=1,pq=0) must return 0");
+  wr64(h_args17, 48U, 0ULL); wr64(h_args17, 56U, 1ULL);
+  TEST_ASSERT(cap_hybrid_sig_count(h_args17, 64ULL) == 0LL, "cap_hybrid_sig_count(ed=0,pq=1) must return 0");
+  /* L3: verify a64_sigblk_next_ordinal preserves ascending/duplicate/out-of-order into cap_hybrid_sig_count */
+  multi_sb[0] = 2U;
+  memset(multi_sb + 1U, 0x10, 32U);
+  memset(multi_sb + 1U + 3405U, 0x20, 32U);
+  uint64_t o0 = a64_sigblk_next_ordinal(multi_sb, 0U, 0ULL);
+  uint64_t o1_asc = a64_sigblk_next_ordinal(multi_sb, 1U, o0);
+  TEST_ASSERT(o0 == 1ULL && o1_asc == 2ULL, "L3: ascending key_ids must produce ordinals 1, 2");
+  memset(multi_sb + 1U + 3405U, 0x10, 32U); /* duplicate */
+  uint64_t o1_dup = a64_sigblk_next_ordinal(multi_sb, 1U, o0);
+  TEST_ASSERT(o1_dup == 1ULL, "L3: duplicate key_id must preserve prev_ord (1)");
+  wr64(h_args17, 8U, 2ULL);
+  wr64(h_args17, 24U, o0); wr64(h_args17, 32U, 1ULL); wr64(h_args17, 40U, 1ULL);
+  wr64(h_args17, 48U, 1ULL); wr64(h_args17, 56U, 1ULL);
+  wr64(h_args17, 64U, o1_dup); wr64(h_args17, 72U, 1ULL); wr64(h_args17, 80U, 1ULL);
+  wr64(h_args17, 88U, 1ULL); wr64(h_args17, 96U, 1ULL);
+  TEST_ASSERT(cap_hybrid_sig_count(h_args17, 104ULL) == 0LL,
+              "L3: duplicate ordinal fed into cap_hybrid_sig_count must return 0");
+  memset(multi_sb + 1U + 3405U, 0x05, 32U); /* out-of-order */
+  uint64_t o1_ooo = a64_sigblk_next_ordinal(multi_sb, 1U, o0);
+  TEST_ASSERT(o1_ooo == 0ULL, "L3: out-of-order key_id must produce ordinal 0");
+  wr64(h_args17, 64U, o1_ooo);
+  TEST_ASSERT(cap_hybrid_sig_count(h_args17, 104ULL) == 0LL,
+              "L3: out-of-order ordinal fed into cap_hybrid_sig_count must return 0");
+
+  /* ---- Test 18: Section 2.2 IFC + AOSKBLK1 (L2) + live a64_files_handle_req dispatch (H1/M1/M2) ---- */
+  uint32_t ifc_hwm = 99U, ifc_sinks = 99U;
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_READ, 2U, 0U, 0x1fU, 0x05U, 0U, 1U, &ifc_hwm, &ifc_sinks) == HT_ERR_OK &&
+              ifc_hwm == 2U && ifc_sinks == 0x05U,
+              "IFC: READ taint fold 0 -> 2 and sink confinement failed");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_READ, 0U, 2U, 0x1fU, 0x01U, 0U, 1U, &ifc_hwm, &ifc_sinks) == HT_ERR_OK &&
+              ifc_hwm == 2U,
+              "IFC: READ must never downgrade dom_hwm");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_WRITE, 2U, 2U, 0x07U, 0x05U, 0U, 1U, &ifc_hwm, &ifc_sinks) == HT_ERR_OK,
+              "IFC: WRITE at conf_cls == dom_hwm must succeed");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_WRITE, 1U, 2U, 0x3fU, 0x01U, 0U, 1U, NULL, NULL) == HT_ERR_PERM,
+              "IFC: WRITE write-down (conf_cls < dom_hwm) must return CAP_ERR_PERM");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_CREATE, 0U, 1U, 0x3fU, 0x01U, 0U, 1U, NULL, NULL) == HT_ERR_PERM,
+              "IFC: CREATE write-down (conf_cls < dom_hwm) must return CAP_ERR_PERM");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_READ, 1U, 0U, 0x05U, 0x07U, 0U, 1U, NULL, NULL) == HT_ERR_RIGHTS,
+              "IFC: sink-subset violation must return CAP_ERR_RIGHTS");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_READ, 0U, 0U, 0x3fU, 0x01U, 1U, 1U, NULL, NULL) == HT_ERR_STATE,
+              "IFC: store_fenced=1 must return CAP_ERR_STATE");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_STAT, 0U, 0U, 0x3fU, 0x00U, 0U, 0U, NULL, NULL) == HT_ERR_STATE,
+              "IFC: bitmap_ready=0 must return CAP_ERR_STATE");
+  TEST_ASSERT(a64_files_ifc_admit(HT_OP_FS_LIST, 4U, 0U, 0x3fU, 0x00U, 0U, 1U, NULL, NULL) == HT_ERR_ARG &&
+              a64_files_ifc_admit(0x9999U, 0U, 0U, 0x3fU, 0x00U, 0U, 1U, NULL, NULL) == HT_ERR_NOSYS,
+              "IFC: invalid conf_cls / opcode must return CAP_ERR_ARG / CAP_ERR_NOSYS");
+
+  /* AOSKBLK1 encrypted sector framing (L2: flags, block_gen, R9-01(b) retained vs fresh) */
+  uint8_t aosk_sec[4096];
+  memset(aosk_sec, 0, sizeof(aosk_sec));
+  memcpy(aosk_sec, "AOSKBLK1", 8U);
+  aosk_sec[0x08] = 1U; aosk_sec[0x09] = 0U; /* version = 0x0001 */
+  aosk_sec[0x0a] = 1U; aosk_sec[0x0b] = 0U; /* flags = SUPERBLOCK (bit 0) */
+  wr32(aosk_sec, 0x0cU, 4032U);             /* plen = 4032 */
+  wr64(aosk_sec, 0x10U, 77ULL);             /* fgen = 77 */
+  wr64(aosk_sec, 0x18U, 77ULL);             /* bgen = 77 */
+  wr32(aosk_sec, 0x20U, (1U << 24) - 1U);   /* bseq < 2^24 */
+  wr32(aosk_sec, 0x24U, (1U << 24) - 1U);   /* wctr < 2^24 */
+  memcpy(aosk_sec + 0x28U, "AAD1", 4U);
+  wr32(aosk_sec, 0x2cU, 0U);
+  uint32_t out_plen = 0U, out_bseq = 0U, out_wctr = 0U;
+  uint64_t out_fgen = 0ULL, out_bgen = 0ULL;
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U,
+                                       &out_plen, &out_fgen, &out_bgen, &out_bseq, &out_wctr) == HT_ERR_OK &&
+              out_plen == 4032U && out_fgen == 77ULL && out_bgen == 77ULL &&
+              out_bseq == ((1U << 24) - 1U) && out_wctr == ((1U << 24) - 1U),
+              "AOSKBLK1: valid fresh 4 KiB sector framing check failed");
+  /* L2 R9-01(b): retained immutable block (fgen < active_fresh_gen, bgen <= fgen) */
+  aosk_sec[0x0a] = 0U;
+  wr64(aosk_sec, 0x10U, 20ULL);
+  wr64(aosk_sec, 0x18U, 15ULL);
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 0U,
+                                       &out_plen, &out_fgen, &out_bgen, &out_bseq, &out_wctr) == HT_ERR_OK &&
+              out_fgen == 20ULL && out_bgen == 15ULL,
+              "L2: retained immutable block must pass when require_exact_fresh=0");
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_AOSK_STALE,
+              "L2: older fgen must fail when require_exact_fresh=1");
+  /* L2: reserved flags bits & block_gen checks */
+  aosk_sec[0x0a] = 0x02U;
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 0U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_CORRUPT,
+              "L2: non-zero reserved flags bits must return CAP_ERR_CORRUPT");
+  aosk_sec[0x0a] = 0x00U;
+  wr64(aosk_sec, 0x18U, (1ULL << 48));
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 0U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_LIMIT,
+              "L2: block_gen >= 2^48 must return CAP_ERR_LIMIT");
+  wr64(aosk_sec, 0x18U, 21ULL); /* bgen(21) > fgen(20) */
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 0U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_AOSK_STALE,
+              "L2: block_gen > fgen must return CAP_ERR_AOSK_STALE");
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr64(aosk_sec, 0x18U, 78ULL); /* bgen > active_fresh_gen */
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_AOSK_STALE,
+              "L2: block_gen > active_fresh_gen must return CAP_ERR_AOSK_STALE");
+  wr64(aosk_sec, 0x18U, 77ULL);
+  aosk_sec[0] = 'X';
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_CORRUPT,
+              "AOSKBLK1: bad magic must return CAP_ERR_CORRUPT");
+  aosk_sec[0] = 'A';
+  aosk_sec[0x08] = 2U;
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_CORRUPT,
+              "AOSKBLK1: bad version must return CAP_ERR_CORRUPT");
+  aosk_sec[0x08] = 1U;
+  wr32(aosk_sec, 0x0cU, 4033U);
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_SIZE,
+              "AOSKBLK1: plen > 4032 must return CAP_ERR_SIZE");
+  wr32(aosk_sec, 0x0cU, 4032U);
+  wr64(aosk_sec, 0x10U, (1ULL << 48));
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_LIMIT,
+              "AOSKBLK1: fgen >= 2^48 must return CAP_ERR_LIMIT");
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr32(aosk_sec, 0x20U, (1U << 24));
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_LIMIT,
+              "AOSKBLK1: bseq >= 2^24 must return CAP_ERR_LIMIT");
+  wr32(aosk_sec, 0x20U, 0U);
+  wr32(aosk_sec, 0x24U, (1U << 24));
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_LIMIT,
+              "AOSKBLK1: wctr >= 2^24 must return CAP_ERR_LIMIT");
+  wr32(aosk_sec, 0x24U, 0U);
+  TEST_ASSERT(a64_files_aoskblk1_check(aosk_sec, 512U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_SIZE &&
+              a64_files_aoskblk1_check(NULL, 4096U, 77ULL, 1U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_ARG &&
+              a64_files_aoskblk1_check(aosk_sec, 4096U, 77ULL, 2U, NULL, NULL, NULL, NULL, NULL) == HT_ERR_ARG,
+              "AOSKBLK1: short sector / NULL / bad require_exact_fresh must return SIZE / ARG");
+
+  /* H1 + M1 + M2: Direct live a64_files_handle_req tests on x86-64 host */
+  uint64_t f_rep = 0ULL;
+  uint32_t f_sinks = 0U;
+  a64_files_state_init();
+  TEST_ASSERT(a64_files_get_mounted() == 0U && a64_files_get_store_fenced() == 1U,
+              "M2: Files must boot unmounted and fenced");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_STATE,
+              "M2: mutating write before mount-seal must return CAP_ERR_STATE");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_CTL_FENCE, 0U, 0U),
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_PERM,
+              "H1/M2: unprivileged INIT cannot clear store fence");
+  aosk_sec[0x0a] = 1U; /* superblock flag */
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr64(aosk_sec, 0x18U, 77ULL);
+  TEST_ASSERT(a64_files_handle_req(HT_DOM_KERNEL, 1ULL, ht_pack_req(HT_OP_FS_CTL_MOUNT, 0U, 77U),
+                                   aosk_sec, 4096U, &f_rep, NULL) == HT_ERR_OK &&
+              a64_files_get_mounted() == 1U && a64_files_get_store_fenced() == 0U,
+              "M2: KERNEL OP_FS_CTL_MOUNT_SEAL with valid AOSKBLK1 superblock must open store");
+  /* Latch & clear store fence via OP_FS_CTL_STORE_FENCE */
+  TEST_ASSERT(a64_files_handle_req(HT_DOM_KERNEL, 1ULL, ht_pack_req(HT_OP_FS_CTL_FENCE, 0U, 1U),
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_OK &&
+              a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_STATE &&
+              a64_files_handle_req(HT_DOM_KERNEL, 1ULL, ht_pack_req(HT_OP_FS_CTL_FENCE, 0U, 0U),
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_OK,
+              "M2: OP_FS_CTL_STORE_FENCE must gate live client ops");
+  /* H1: Client-supplied arg30 IFC bits ignored; Files resolves obj 3 (cls=2, sinks=0x01, retained) */
+  aosk_sec[0x0a] = 0U;
+  wr64(aosk_sec, 0x10U, 20ULL);
+  wr64(aosk_sec, 0x18U, 15ULL);
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 3U | (0U << 28)),
+                                   aosk_sec, 4096U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              f_sinks == 0x01U && (ht_rep_val24(f_rep) >> 16) == 0x01U &&
+              a64_files_get_dom_last_sinks(A64_DOM_INIT) == 0x01U &&
+              a64_files_get_dom_hwm(A64_DOM_INIT) == 2U,
+              "H1: live READ must resolve obj metadata, raise INIT hwm=2, and track out_sinks=0x01");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U | (3U << 28)),
+                                   NULL, 0U, &f_rep, NULL) == HT_ERR_PERM,
+              "H1: spoofed client cls=3 must NOT bypass write-down prohibition on cls=0 obj 2");
+  wr64(aosk_sec, 0x10U, 77ULL);
+  wr64(aosk_sec, 0x18U, 77ULL);
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_READ, 3U, 4U),
+                                   aosk_sec, 4096U, &f_rep, NULL) == HT_ERR_RIGHTS,
+              "H1: per-domain dom_sinks_ceil[INIT]=0x01 must deny obj 4 (sinks=0x05)");
+  /* M1: Per-domain isolation (FILES gen 1 hwm=0) + INIT respawn gen=2 reset + stale gen=1 reject */
+  TEST_ASSERT(a64_files_get_dom_hwm(A64_DOM_FILES) == 0U &&
+              a64_files_handle_req(A64_DOM_FILES, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK,
+              "M1: FILES gen 1 HWM must be isolated from INIT HWM");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_OK &&
+              a64_files_get_dom_hwm(A64_DOM_INIT) == 0U,
+              "M1: INIT respawn (gen 2 > 1) must reset per-domain HWM to 0");
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 1ULL, ht_pack_req(HT_OP_FS_WRITE, 3U, 2U),
+                                   NULL, 0U, &f_rep, &f_sinks) == HT_ERR_STALE,
+              "M1: stale INIT gen 1 < 2 must return CAP_ERR_STALE");
+  /* M2: Live AOSKBLK1 stale sector rejected by a64_files_handle_req on fresh-ptr obj 2 */
+  wr64(aosk_sec, 0x10U, 76ULL);
+  wr64(aosk_sec, 0x18U, 76ULL);
+  TEST_ASSERT(a64_files_handle_req(A64_DOM_INIT, 2ULL, ht_pack_req(HT_OP_FS_READ, 3U, 2U),
+                                   aosk_sec, 4096U, &f_rep, &f_sinks) == HT_ERR_AOSK_STALE,
+              "M2: live READ of fresh-ptr obj 2 with stale fgen must return CAP_ERR_AOSK_STALE");
+
   free(disk_failover);
   free(disk_tamper_merkle);
   free(disk_slot_b);
   free(disk_slot_a);
   free(kelf);
   printf("PASS A64 Tier-2 host unit harness (%u assertions): real CAPSTONE-A64-V1 disk + 4 real EL0 ELFs, "
+         "C-PQ1 ML-DSA-65 + cap_hybrid_sig_count (L3 ordinals) + NEG-13 + M3 (-14/-15/-17/skip), "
+         "Section 2.2 IFC + AOSKBLK1 (L2 flags/bgen/R9-01(b)) + live a64_files_handle_req (H1/M1/M2), "
          "AOSFLR1 (dual/CRC/NEG-3b-512B/4-state-CAS/TOCTOU/INDETERMINATE/L4-post-flush), Stage-1 Slot A + Slot B failover, "
          "H1 cap/caller auth, C2 owner_slot+dom_id+dom_gen, M1/M2 IPC heap move + reap-clear, L-8a/L1 EL1 fatal fault, "
          "H2 dup-EEXIST + Cut-2 reap, H3 quarantine, M-R2-1 topology/DMA quarantine, tamper rejections\n",

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_find_ev_sec/2, xav_t2_find_section/1, xav_t2_find_air_fn_tag/1, xav_t2_conv_has_p/2, xav_t2_recompute_layout/3, xav_t2_bytes/1, xav_t2_lmod_funcs/1, xav_t2_find_air_fn/2, xav_t2_air_fn_parts/1, xav_t2_check_air_abi_mod/1, xav_t2_scan_air_calls/5, xav_a64_tier2_check/4, xav_t2_seed_raw_mv_mvmin/4, xav_tier2_verify_mod/4, xav_x64_tier2_verify_mod/3, xav_a64_tier2_verify_mod/3]).
+-export([xav_t2_find_ev_sec/2, xav_t2_find_section/1, xav_t2_find_air_fn_tag/1, xav_t2_conv_has_p/2, xav_t2_recompute_layout/3, xav_t2_bytes/1, xav_t2_lmod_funcs/1, xav_t2_find_air_fn/2, xav_t2_air_fn_parts/1, xav_t2_check_air_abi_mod/1, xav_t2_scan_air_calls/5, xav_a64_tier2_check/4, xav_t2_seed_raw_mv_mvmin/4, xav_tier2_verify_mod/4, xav_t2_raw_mv_set/2, xav_x64_tier2_verify_mod/3, xav_a64_tier2_verify_mod/3]).
 
 %% Extract the first section tagged `tag` from an `(ev 1 ...)` evidence element, or nil.
 % -spec xav_t2_find_ev_sec(any(), string()) -> any().
@@ -1049,51 +1049,31 @@ xav_t2_check_no_stray_in_loads(Arch, FnName, Imap, I, N, S0, E0, MIn) ->
             true -> xav_t2_check_no_stray_in_loads(Arch, FnName, Imap, al_wrap((I + 1)), N, S0, E0, MIn);
             false -> Ins = al_at(Imap, I),
             Hi = al_wrap((16 + al_wrap((8 * MIn)))),
-            Hit = case (Arch =:= "a64") of
-                true ->
-                    case (is_list(Ins) andalso Ins =/= []) of
+            Hit = case (not (is_list(Ins) andalso Ins =/= [])) of
+                true -> nil;
+                false -> case (Arch =:= "a64") of
+                    true -> Op = al_car(Ins),
+                    W = xav_a64_load_width(Op),
+                    Di = xav_a64_dyn_index(Ins),
+                    case ((W > 0) andalso (Di < 0)) of
                         true ->
-                            case ((al_car(Ins) =:= 'ldr-d') orelse (al_car(Ins) =:= 'ldr-x')) of
-                                true ->
-                                    case (xav_list_len(Ins) >= 4) of
-                                        true ->
-                                            case (al_nth(2, Ins) =:= 29) of
-                                                true ->
-                                                    case al_truthy(fixnump(al_nth(3, Ins))) of
-                                                        true ->
-                                                            ((al_nth(3, Ins) >= 16) andalso (al_nth(3, Ins) < Hi));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
+                            B = case ((Op =:= 'ldp-off') orelse
+                                (Op =:= 'ldp-post') orelse
+                                (Op =:= 'ldp-d-off') orelse
+                                (Op =:= 'ldp-q-off')) of
+                                true -> xav_i3(Ins);
+                                false -> xav_i2(Ins)
+                            end,
+                            Lo = xav_a64_load_off(Ins),
+                            ((B =:= 29) andalso (Lo < Hi) andalso (al_wrap((Lo + W)) > 16));
                         false -> nil
                     end;
-                false ->
-                    case (is_list(Ins) andalso Ins =/= []) of
-                        true ->
-                            case ((al_car(Ins) =:= 2) orelse (al_car(Ins) =:= 95)) of
-                                true ->
-                                    case (xav_list_len(Ins) >= 4) of
-                                        true ->
-                                            case (al_nth(2, Ins) =:= 5) of
-                                                true ->
-                                                    case al_truthy(fixnump(al_nth(3, Ins))) of
-                                                        true ->
-                                                            ((al_nth(3, Ins) >= 16) andalso (al_nth(3, Ins) < Hi));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end
+                    false -> {values, Mk, Base, Disp, W_1} = xav_amir_mem_info(Ins),
+                    (((Mk =:= 1) orelse (Mk =:= 2)) andalso
+                        (Base =:= 5) andalso
+                        (Disp < Hi) andalso
+                        (al_wrap((Disp + W_1)) > 16))
+                end
             end,
             case al_truthy(Hit) of
                 true -> {values, nil, (FnName ++ "@" ++ al_str(I) ++ ": Tier-2 incoming slot read outside entry-copy window")};
@@ -1175,29 +1155,79 @@ xav_t2_bar_inst_p(Arch, Ins) ->
                 (Op =:= bcond) orelse
                 (Op =:= cbz) orelse
                 (Op =:= cbnz) orelse
+                (Op =:= tbz) orelse
+                (Op =:= tbnz) orelse
                 (Op =:= bl) orelse
                 (Op =:= blr) orelse
+                (Op =:= br) orelse
                 (Op =:= ret) orelse
+                (Op =:= brk) orelse
+                (Op =:= 'stp-pre') orelse
+                (Op =:= 'ldp-post') orelse
                 (((Op =:= 'sub-i') orelse
                         (Op =:= 'add-i') orelse
+                        (Op =:= 'sub-i12') orelse
+                        (Op =:= 'add-i12') orelse
                         (Op =:= 'sub-r') orelse
                         (Op =:= 'add-r') orelse
+                        (Op =:= 'sub-ext') orelse
+                        (Op =:= 'add-ext') orelse
                         (Op =:= 'mov-rr')) andalso
                     al_pairp(al_cdr(Ins)) andalso
                     (al_nth(1, Ins) =:= 31)));
             false -> Op_1 = al_car(Ins),
-            ((Op_1 =:= 0) orelse
-                (Op_1 =:= 5) orelse
-                (Op_1 =:= 7) orelse
-                (Op_1 =:= 9) orelse
-                (Op_1 =:= 18) orelse
-                (Op_1 =:= 19) orelse
-                (Op_1 =:= 21) orelse
-                (Op_1 =:= 59) orelse
-                (Op_1 =:= 60) orelse
-                (((Op_1 =:= 1) orelse (Op_1 =:= 11) orelse (Op_1 =:= 12) orelse (Op_1 =:= 14)) andalso
-                    al_pairp(al_cdr(Ins)) andalso
-                    (al_nth(1, Ins) =:= 4)))
+            case (Op_1 =:= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Op_1 =:= 5) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (Op_1 =:= 6) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Op_1 =:= 7) of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (Op_1 =:= 8) of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Op_1 =:= 9) of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (Op_1 =:= 18) of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case (Op_1 =:= 19) of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case (Op_1 =:= 20) of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case (Op_1 =:= 21) of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            case (Op_1 =:= 59) of
+                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                                _ ->
+                                                                                                    case (Op_1 =:= 60) of
+                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                        _ ->
+                                                                                                            begin
+                                                                                                                {values, _Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
+                                                                                                                (not ((Wm band 16) =:= 0))
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
         end
     end.
 
@@ -4769,7 +4799,7 @@ xav_t2_check_calls_loop(Arch, FnName, Recs, Acs, Imap, N, OutBytes, Pset, Snaps,
             end
     end.
 
-%% Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+%% Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 %% AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
 % local
 % -spec xav_t2_check_no_stray_out_stores(string(), string(), any(), integer(), integer(), integer(), any()) -> any().
@@ -4786,75 +4816,20 @@ xav_t2_check_no_stray_out_stores(Arch, FnName, Imap, I, N, OutBytes, Used) ->
             A64TmpSpill = ((Arch =:= "a64") andalso
                 (Ins =:= ['str-x', 16, 31, 0]) andalso
                 (Prev =:= ['sub-i', 31, 31, 16])),
-            Hit = case al_truthy(A64TmpSpill) of
+            Hit = case (al_truthy(A64TmpSpill) orelse (not (is_list(Ins) andalso Ins =/= []))) of
                 true -> nil;
                 false -> case (Arch =:= "a64") of
-                    true -> case case (is_list(Ins) andalso Ins =/= []) of
+                    true -> {values, IsSt, Base, Lo, Hi} = xav_t2_a64_store_span(Ins),
+                    case al_truthy(IsSt) of
                         true ->
-                            case ((al_car(Ins) =:= 'str-d') orelse (al_car(Ins) =:= 'str-x')) of
-                                true ->
-                                    case (xav_list_len(Ins) >= 4) of
-                                        true ->
-                                            case (al_nth(2, Ins) =:= 31) of
-                                                true ->
-                                                    case al_truthy(fixnump(al_nth(3, Ins))) of
-                                                        true ->
-                                                            ((al_nth(3, Ins) >= 0) andalso (al_nth(3, Ins) < OutBytes));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
+                            ((Base =:= 31) andalso (Lo < OutBytes) andalso (Hi > 0));
                         false -> nil
-                    end of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (is_list(Ins) andalso Ins =/= []) of
-                                true ->
-                                    case ((al_car(Ins) =:= 'stp-d-off') orelse (al_car(Ins) =:= 'stp-off')) of
-                                        true ->
-                                            case (xav_list_len(Ins) >= 5) of
-                                                true ->
-                                                    case (al_nth(3, Ins) =:= 31) of
-                                                        true ->
-                                                            case al_truthy(fixnump(al_nth(4, Ins))) of
-                                                                true ->
-                                                                    ((al_nth(4, Ins) >= 0) andalso (al_wrap((al_nth(4, Ins) * 8)) < OutBytes));
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end
                     end;
-                    false -> case (is_list(Ins) andalso Ins =/= []) of
-                        true ->
-                            case ((al_car(Ins) =:= 3) orelse (al_car(Ins) =:= 96)) of
-                                true ->
-                                    case (xav_list_len(Ins) >= 4) of
-                                        true ->
-                                            case (al_nth(1, Ins) =:= 4) of
-                                                true ->
-                                                    case al_truthy(fixnump(al_nth(2, Ins))) of
-                                                        true ->
-                                                            ((al_nth(2, Ins) >= 0) andalso (al_nth(2, Ins) < OutBytes));
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end
+                    false -> {values, Mk, Base_1, Disp, W} = xav_amir_mem_info(Ins),
+                    (((Mk =:= 3) orelse (Mk =:= 4) orelse (Mk =:= 5)) andalso
+                        (Base_1 =:= 4) andalso
+                        (Disp < OutBytes) andalso
+                        (al_wrap((Disp + W)) > 0))
                 end
             end,
             case al_truthy(Hit) of
@@ -4897,62 +4872,43 @@ xav_t2_check_raw_mv_no_tc_loop(Arch, FnName, Imap, I, N, HasCall) ->
         true -> {values, true, "OK"};
         false ->
             Ins = al_at(Imap, I),
-            Hit = case (Arch =:= "a64") of
-                true -> case ((is_list(Ins) andalso Ins =/= []) andalso
-                    (al_car(Ins) =:= 'str-x') andalso
-                    (xav_list_len(Ins) >= 4) andalso
-                    (al_nth(2, Ins) =:= 28) andalso
-                    al_truthy(fixnump(al_nth(3, Ins)))) of
-                    true -> Off = al_nth(3, Ins),
-                    case ((Off =:= 216) orelse ((Off >= 232) andalso (Off < 264))) of
-                        true -> true;
-                        false -> case (Off =:= 224) of
-                            true -> ((not (al_nth(1, Ins) =:= 31)) orelse (not al_truthy(HasCall)));
+            Hit = case (not (is_list(Ins) andalso Ins =/= [])) of
+                true -> nil;
+                false -> case (Arch =:= "a64") of
+                    true -> {values, IsSt, Base, Lo, Hi} = xav_t2_a64_store_span(Ins),
+                    case (al_truthy(IsSt) andalso (Base =:= 28) andalso (Lo < 264) andalso (Hi > 216)) of
+                        true ->
+                            (not (al_truthy(HasCall) andalso
+    ((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) andalso
+    (al_nth(1, Ins) =:= 31) andalso
+    (Lo =:= 224)));
+                        false -> nil
+                    end;
+                    false -> case ((al_car(Ins) =:= 71) andalso
+                        (xav_list_len(Ins) >= 3) andalso
+                        al_truthy(fixnump(al_nth(1, Ins))) andalso
+                        (al_nth(1, Ins) < 264) andalso
+                        (al_wrap((al_nth(1, Ins) + 8)) > 216)) of
+                        true -> Off = al_nth(1, Ins),
+                        Reg = al_nth(2, Ins),
+                        Prev = case (I > 0) of
+                            true -> al_at(Imap, al_wrap((I - 1)));
+                            false -> nil
+                        end,
+                        ZeroClr = case al_truthy(HasCall) of
+                            true ->
+                                ((Off =:= 224) andalso (Prev =:= [163, Reg, Reg]));
+                            false -> nil
+                        end,
+                        (not al_truthy(ZeroClr));
+                        false -> case ((al_car(Ins) =:= 150) andalso
+                            (xav_list_len(Ins) >= 3) andalso
+                            al_truthy(fixnump(al_nth(1, Ins))) andalso
+                            (al_nth(1, Ins) < 264) andalso
+                            (al_wrap((al_nth(1, Ins) + 8)) > 216)) of
+                            true -> (not (al_truthy(HasCall) andalso (al_nth(1, Ins) =:= 224) andalso (al_nth(2, Ins) =:= 0)));
                             false -> nil
                         end
-                    end;
-                    false -> case ((is_list(Ins) andalso Ins =/= []) andalso
-                        (al_car(Ins) =:= 'stp-off') andalso
-                        (xav_list_len(Ins) >= 5) andalso
-                        (al_nth(3, Ins) =:= 28) andalso
-                        al_truthy(fixnump(al_nth(4, Ins))) andalso
-                        (al_wrap((al_nth(4, Ins) * 8)) >= 216) andalso
-                        (al_wrap((al_nth(4, Ins) * 8)) < 264)) of
-                        true -> true;
-                        false -> nil
-                    end
-                end;
-                false -> case ((is_list(Ins) andalso Ins =/= []) andalso
-                    (al_car(Ins) =:= 71) andalso
-                    (xav_list_len(Ins) >= 3) andalso
-                    al_truthy(fixnump(al_nth(1, Ins))) andalso
-                    (al_nth(1, Ins) >= 216) andalso
-                    (al_nth(1, Ins) < 264)) of
-                    true -> Off_1 = al_nth(1, Ins),
-                    Reg = al_nth(2, Ins),
-                    Prev = case (I > 0) of
-                        true -> al_at(Imap, al_wrap((I - 1)));
-                        false -> nil
-                    end,
-                    ZeroClr = case al_truthy(HasCall) of
-                        true ->
-                            ((Off_1 =:= 224) andalso (Prev =:= [163, Reg, Reg]));
-                        false -> nil
-                    end,
-                    (not al_truthy(ZeroClr));
-                    false -> case ((is_list(Ins) andalso Ins =/= []) andalso
-                        (al_car(Ins) =:= 150) andalso
-                        (xav_list_len(Ins) >= 3) andalso
-                        al_truthy(fixnump(al_nth(1, Ins)))) of
-                        true -> Off_2 = al_nth(1, Ins),
-                        case ((Off_2 =:= 216) orelse ((Off_2 >= 232) andalso (Off_2 < 264))) of
-                            true -> true;
-                            false -> case (Off_2 =:= 224) of
-                                true -> ((not (al_nth(2, Ins) =:= 0)) orelse (not al_truthy(HasCall)));
-                                false -> nil
-                            end
-                        end;
-                        false -> nil
                     end
                 end
             end,
@@ -5676,32 +5632,53 @@ xav_t2_merge_mvmin(Ks, Cand, Mvmin) ->
             )
     end.
 
-%% Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`).
+%% Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+%% target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
 % local
-xav_t2_x64_tail_edges(Insts, Fset, Acc) ->
-    case (not (is_list(Insts) andalso Insts =/= [])) of
+% -spec xav_t2_x64_tail_edges(any(), integer(), integer(), any(), any(), any()) -> any().
+xav_t2_x64_tail_edges(Imap, I, N, L2b, Fset, Acc) ->
+    case (I >= N) of
         true -> Acc;
         false ->
-            Ins = al_car(Insts),
+            Ins = al_at(Imap, I),
             Op = case (is_list(Ins) andalso Ins =/= []) of
                 true -> al_car(Ins);
                 false -> -1
             end,
-            case ((Op =:= 7) andalso
-                al_pairp(al_cdr(Ins)) andalso
-                is_list(al_nth(1, Ins)) andalso
-                maps:is_key(al_nth(1, Ins), Fset)) of
-                true -> xav_t2_x64_tail_edges(al_cdr(Insts), Fset, al_cons(al_nth(1, Ins), Acc));
+            case ((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 7) orelse (Op =:= 8)) of
+                true -> Tgt = case ((Op =:= 5) orelse (Op =:= 6)) of
+                    true -> case (xav_list_len(Ins) >= 3) of
+                        true -> al_nth(2, Ins);
+                        false -> nil
+                    end;
+                    false -> case al_pairp(al_cdr(Ins)) of
+                        true -> al_nth(1, Ins);
+                        false -> nil
+                    end
+                end,
+                case ((Tgt =:= nil orelse Tgt =:= []) orelse
+                    maps:is_key(xav_lbl_key(Tgt), L2b) orelse
+                    al_truthy(xav_trap_label_p(Tgt))) of
+                    true -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, Acc);
+                    false -> case (is_list(Tgt) andalso maps:is_key(Tgt, Fset)) of
+                        true -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, al_cons(Tgt, Acc));
+                        false -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, al_cons(indirect, Acc))
+                    end
+                end;
                 false -> case (Op =:= 60) of
-                    true -> xav_t2_x64_tail_edges(al_cdr(Insts), Fset, al_cons(indirect, Acc));
-                    false -> xav_t2_x64_tail_edges(al_cdr(Insts), Fset, Acc)
+                    true -> {values, _Jl, Tlbl} = xav_amir_jtbl_load_site(Imap, 0, al_wrap((I - 1)), xav_i1(Ins), 3),
+                    case (Tlbl =:= nil orelse Tlbl =:= []) of
+                        true -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, al_cons(indirect, Acc));
+                        false -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, Acc)
+                    end;
+                    false -> xav_t2_x64_tail_edges(Imap, al_wrap((I + 1)), N, L2b, Fset, Acc)
                 end
             end
     end.
 
-%% Collect `(fn-name . targets)` tail-edge list across `fents`.
+%% Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`.
 % local
-xav_t2_collect_tail_edges(Fents, Fset, Acc) ->
+xav_t2_collect_tail_edges(Fents, Fset, Icache, Acc) ->
     case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> Acc;
         false ->
@@ -5710,17 +5687,24 @@ xav_t2_collect_tail_edges(Fents, Fset, Acc) ->
                 true -> al_nth(0, Fe);
                 false -> nil
             end,
-            Insts = case ((is_list(Fe) andalso Fe =/= []) andalso (xav_list_len(Fe) >= 5)) of
-                true -> al_nth(4, Fe);
+            IdxRes = case (is_list(FnName) andalso
+                (not (Icache =:= nil orelse Icache =:= [])) andalso
+                maps:is_key(FnName, Icache)) of
+                true -> maps:get(FnName, Icache, nil);
                 false -> nil
             end,
-            Ts = case (is_list(FnName) andalso (is_list(Insts) andalso Insts =/= [])) of
-                true -> xav_t2_x64_tail_edges(Insts, Fset, nil);
-                false -> nil
+            Ts = case (IdxRes =:= nil orelse IdxRes =:= []) of
+                true ->
+                    case is_list(FnName) of
+                        true -> [indirect];
+                        false -> nil
+                    end;
+                false -> xav_t2_x64_tail_edges(al_nth(1, IdxRes), 0, al_nth(0, IdxRes), al_nth(4, IdxRes), Fset, nil)
             end,
             xav_t2_collect_tail_edges(
                 al_cdr(Fents),
                 Fset,
+                Icache,
                 case (Ts =:= nil orelse Ts =:= []) of
                     true -> Acc;
                     false -> al_cons(al_cons(FnName, Ts), Acc)
@@ -5830,7 +5814,7 @@ xav_t2_seed_raw_mv_mvmin(Fents, Lmod, Mvmin, Icache) ->
                     Cand1 = xav_t2_mvmin_cfg_fix(Meta, Cand0, Mvmin, Icache, al_wrap((2 + al_len(Cand0)))),
                     M1 = xav_t2_merge_mvmin(maps:keys(Cand1), Cand1, Mvmin),
                     Fset = xav_t2_fn_name_set(Fents, #{}),
-                    Edges = xav_t2_collect_tail_edges(Fents, Fset, nil),
+                    Edges = xav_t2_collect_tail_edges(Fents, Fset, Icache, nil),
                     case (Edges =:= nil orelse Edges =:= []) of
                         true -> M1;
                         false -> xav_t2_mvmin_fix(Edges, M1, al_wrap((2 + al_wrap((3 * xav_list_len(Fents))))))
@@ -5919,6 +5903,71 @@ xav_tier2_verify_loop(Arch, Fents, PosAfns, Fmap, SeenAfns, V2P, HasLmod, LblToA
                             end
                     end
             end
+    end.
+
+%% Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
+% local
+% -spec xav_t2_raw_mv_set_loop(any(), any(), any(), xai_str_set()) -> xai_str_set().
+xav_t2_raw_mv_set_loop(Fents, PosAfns, Fmap, Acc) ->
+    case (not (is_list(Fents) andalso Fents =/= [])) of
+        true -> Acc;
+        false ->
+            Fe = al_car(Fents),
+            Pafn = case (is_list(PosAfns) andalso PosAfns =/= []) of
+                true -> al_car(PosAfns);
+                false -> nil
+            end,
+            NextP = case (is_list(PosAfns) andalso PosAfns =/= []) of
+                true -> al_cdr(PosAfns);
+                false -> nil
+            end,
+            FnName = case ((is_list(Fe) andalso Fe =/= []) andalso is_list(al_nth(0, Fe))) of
+                true -> al_nth(0, Fe);
+                false -> nil
+            end,
+            case (not is_list(FnName)) of
+                true -> xav_t2_raw_mv_set_loop(al_cdr(Fents), NextP, Fmap, Acc);
+                false ->
+                    {values, Ok, _Msg, Afn} = xav_t2_bind_one_air_fn(Fe, FnName, Fmap, Pafn, true),
+                    Parts = case (al_truthy(Ok) andalso (not (Afn =:= nil orelse Afn =:= []))) of
+                        true -> xav_t2_air_fn_parts(Afn);
+                        false -> nil
+                    end,
+                    Conv = case (Parts =:= nil orelse Parts =:= []) of
+                        true -> "legacy";
+                        false -> xav_t2_air_conv(al_nth(2, Parts))
+                    end,
+                    xav_t2_raw_mv_set_loop(
+                        al_cdr(Fents),
+                        NextP,
+                        Fmap,
+                        case al_truthy(xav_t2_conv_has_p(Conv, "raw-mv")) of
+                            true -> al_put(Acc, FnName, true);
+                            false -> Acc
+                        end
+                    )
+            end
+    end.
+
+%% Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+% -spec xav_t2_raw_mv_set(any(), any()) -> xai_str_set().
+xav_t2_raw_mv_set(Fents, Lmod) ->
+    Afns = case (Lmod =:= nil orelse Lmod =:= []) of
+        true -> nil;
+        false -> xav_t2_lmod_funcs(Lmod)
+    end,
+    case ((Afns =:= nil orelse Afns =:= []) orelse (not (is_list(Fents) andalso Fents =/= []))) of
+        true -> #{};
+        false ->
+            xav_t2_raw_mv_set_loop(
+                Fents,
+                case (xav_list_len(Fents) =:= xav_list_len(Afns)) of
+                    true -> Afns;
+                    false -> nil
+                end,
+                xav_t2_air_fn_map(Afns, #{}),
+                #{}
+            )
     end.
 
 %% Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed MIR<->AIR binding across all x86-64 entries.

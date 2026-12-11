@@ -1,30 +1,56 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib
 ;;; examples/audio_rt/studio/publish_pages.aln -- Reproducible GitHub Pages verifier for /audio/.
 ;;; Runs build_studio.aln into --out-dir (default build/audio-studio-pages) unless --check-only is set,
-;;; and verifies strict offline CSP, zero external URLs, non-symlink regular files, exact SHA-256 digests
-;;; in studio_manifest.json, and Wasm32 magic header on every deployed module.
+;;; and verifies strict offline CSP via real HTML tag/attribute parsing (zero inline scripts, zero on*=
+;;; handlers, zero style= attributes, zero frame-ancestors/unsafe-inline/unsafe-eval/*), exact 12-module
+;;; key set, lexical path containment, non-symlink regular files, exact directory inventory (zero stray
+;;; files or subdirs), distinct SHA-256 across all 24 wasm binaries, and per-module manifest schemas.
 
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import json :as json)
 
-;; Abort with a clear message when ok is false.
+;; Parsed CLI options for publish_pages.aln.
+(struct PubOpts (out-dir str) (check-only bool) (exp-sha str))
+
+;; Abort with a clear message when `ok` is false.
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "audio_rt publish_pages: " msg))))
 
-;; Parse CLI flag value or default.
-(def- parse-flag ((args (list str)) (flag str) (defv str)) -> str
-  (cond
-    ((null args) defv)
-    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
-    (t (parse-flag (cdr args) flag defv))))
+;; Exact required 12 audited Studio module keys.
+(def- required-modules () -> (list str)
+  (list "synth64" "biquad8" "freeverb" "convolver_1s" "ns_48k" "vad_48k"
+        "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"))
 
-;; True when flag is present in args.
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag-p (cdr args) flag))))
+;; Exact required 6 static web assets.
+(def- required-assets () -> (list str)
+  (list "index.html" "studio.css" "studio_app.mjs" "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
+
+;; Strictly parse CLI flags (`--out-dir <dir>`, `--check-only`, `--expected-manifest-sha <hex>`).
+(def- parse-args ((args (list str)) (seen-out bool) (out-dir str) (chk bool)
+                  (seen-sha bool) (exp-sha str)) -> (res/Result PubOpts str)
+  (if (null args)
+    (res/Ok (make-PubOpts out-dir chk exp-sha))
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--check-only")
+         (if chk (res/Err "duplicate --check-only flag")
+           (parse-args rest seen-out out-dir t seen-sha exp-sha)))
+        ((equal a "--out-dir")
+         (cond
+           ((null rest) (res/Err "dangling --out-dir flag"))
+           (seen-out (res/Err "duplicate --out-dir flag"))
+           ((equal (car rest) "") (res/Err "--out-dir cannot be empty"))
+           (t (parse-args (cdr rest) t (car rest) chk seen-sha exp-sha))))
+        ((equal a "--expected-manifest-sha")
+         (cond
+           ((null rest) (res/Err "dangling --expected-manifest-sha flag"))
+           (seen-sha (res/Err "duplicate --expected-manifest-sha flag"))
+           ((not (fx= (len (car rest)) 64)) (res/Err "--expected-manifest-sha must be 64 hex chars"))
+           (t (parse-args (cdr rest) seen-out out-dir chk t (car rest)))))
+        (t (res/Err (cat "unknown or unexpected argument: " a)))))))
 
 ;; Convert raw 32-byte sha256 to 64-char lowercase hex.
 (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
@@ -35,23 +61,265 @@
       (bytes-to-hex-loop b (fx+ i 1) n
         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4))) (byte hx (fxand v 15)))))))
 
-;; Lowercase hex SHA-256 of string s.
-(def- sha256-hex ((s str)) -> str
-  (let ((h (sha256 s))) (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+;; Lowercase hex SHA-256 of string `raw`.
+(def- sha256-hex ((raw str)) -> str
+  (let ((h (sha256 raw))) (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
 
-;; Lowercase ASCII copy of s.
-(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb any)) -> str
+;; Lowercase ASCII copy of `src`.
+(def- ascii-lower-loop ((src str) (i i64) (n i64) (sb any)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
-    (let ((b (byte s i)))
-      (ascii-lower-loop s (fx+ i 1) n
+    (let ((b (byte src i)))
+      (ascii-lower-loop src (fx+ i 1) n
         (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
 
 ;; Lowercase ASCII string.
-(def- ascii-lower ((s str)) -> str
-  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+(def- ascii-lower ((src str)) -> str
+  (ascii-lower-loop src 0 (len src) (strbuf-new (len src))))
 
-;; Reject any forbidden external URL or smuggling substring in text asset.
+;; Strip trailing `/` characters (preserving root `"/"`).
+(def- strip-trailing-slashes ((path str)) -> str
+  (let ((n (len path)))
+    (if (and (fx> n 1) (fx= (byte path (fx- n 1)) 47))
+      (strip-trailing-slashes (sub path 0 (fx- n 1)))
+      path)))
+
+;; True when `path` and every existing ancestor component of `path` is not a symlink.
+(def- path-no-symlinks ((path str)) -> bool (!fs-ro !try)
+  (let* ((clean (strip-trailing-slashes path))
+         (sym-r (xa-try (lambda () -> bool (sh/symlink-p clean)))))
+    (if (or (not (eq (at sym-r 0) 'ok)) (at sym-r 1))
+      nil
+      (let ((par (sh/dirname clean)))
+        (if (or (equal par clean) (equal par "") (equal par "."))
+          t
+          (path-no-symlinks par))))))
+
+;; Validate a safe single-component relative filename (no `/`, `\`, `..`, NUL, empty).
+(def- safe-filename-p ((name str)) -> bool
+  (and (fx> (len name) 0)
+       (not (equal name "."))
+       (not (equal name ".."))
+       (not (s/contains name "/"))
+       (not (s/contains name "\\"))
+       (not (s/contains name ".."))
+       (fx< (bytes-find-byte name 0 0) 0)))
+
+;; Validate that `out-dir/fname` is lexically safe, non-symlink, and a regular file, then read it.
+(def- read-safe-regular ((out-dir str) (fname str) (label str)) -> str (!fs-ro !try)
+  (need (safe-filename-p fname) (cat "unsafe manifest filename (" label "): " fname))
+  (let ((fp (sh/path-join out-dir fname)))
+    (need (not (sh/symlink-p fp)) (cat "symlink refused for " label ": " fname))
+    (need (sh/file-p fp) (cat "missing or non-regular file for " label ": " fname))
+    (read-file fp)))
+
+;; ---- Real HTML Comment Stripper & Tag/Attribute/CSP Parser ----
+
+;; True when byte `c` is ASCII whitespace.
+(def- ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12)))
+
+;; Strip all `<!-- ... -->` comments from HTML (fails closed on unclosed comment).
+(def- strip-comments-loop ((html str) (pos i64) (n i64) (sb any)) -> str
+  (if (fx>= pos n)
+    (strbuf-to-str sb)
+    (let ((idx (string-find html "<!--" pos)))
+      (if (fx< idx 0)
+        (strbuf-to-str (strbuf-push-str! sb (sub html pos n)))
+        (let* ((sb1 (strbuf-push-str! sb (sub html pos idx)))
+               (end (string-find html "-->" (fx+ idx 4))))
+          (need (fx>= end 0) "unclosed HTML comment in index.html")
+          (strip-comments-loop html (fx+ end 3) n sb1))))))
+
+;; Advance index past ASCII whitespace.
+(def- skip-ws ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte src i))) (skip-ws src (fx+ i 1) n) i))
+
+;; Advance index across a tag or attribute name token (`a-z`, `0-9`, `-`, `_`, `:`).
+(def- scan-name-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte src i)))
+      (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 95) (fx= c 58))
+        (scan-name-end src (fx+ i 1) n)
+        i))))
+
+;; Find closing quote byte `q` starting at `i`, or -1 if unclosed.
+(def- find-quote ((src str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte src i) q) i)
+    (t (find-quote src (fx+ i 1) n q))))
+
+;; Scan an unquoted HTML attribute value until whitespace or `>`.
+(def- scan-unquoted-end ((src str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (ws-p (byte src i)) (fx= (byte src i) 62))
+    i
+    (scan-unquoted-end src (fx+ i 1) n)))
+
+;; Parse all attributes inside an HTML open tag body `body` (`<tag body>`) into `(list (pair lower-name value))`.
+(def- parse-attrs ((body str) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (let ((p (skip-ws body i n)))
+    (if (or (fx>= p n) (fx= (byte body p) 47))
+      (reverse acc)
+      (let* ((ne (scan-name-end body p n))
+             (_ok (need (fx> ne p) (cat "malformed HTML attribute in tag: " body)))
+             (aname (ascii-lower (sub body p ne)))
+             (p1 (skip-ws body ne n)))
+        (if (and (fx< p1 n) (fx= (byte body p1) 61))
+          (let ((p2 (skip-ws body (fx+ p1 1) n)))
+            (if (and (fx< p2 n) (or (fx= (byte body p2) 34) (fx= (byte body p2) 39)))
+              (let* ((q (byte body p2))
+                     (qe (find-quote body (fx+ p2 1) n q)))
+                (need (fx>= qe 0) (cat "unclosed attribute quote for " aname))
+                (parse-attrs body (fx+ qe 1) n (cons (cons aname (sub body (fx+ p2 1) qe)) acc)))
+              (let ((ve (scan-unquoted-end body p2 n)))
+                (parse-attrs body ve n (cons (cons aname (sub body p2 ve)) acc)))))
+          (parse-attrs body p1 n (cons (cons aname "") acc)))))))
+
+;; Find the closing `>` of a tag starting at `i`, respecting single/double quoted attribute values.
+(def- find-tag-end ((html str) (i i64) (n i64) (in-q i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (byte html i)))
+      (cond
+        ((not (fx= in-q 0))
+         (find-tag-end html (fx+ i 1) n (if (fx= c in-q) 0 in-q)))
+        ((or (fx= c 34) (fx= c 39))
+         (find-tag-end html (fx+ i 1) n c))
+        ((fx= c 62) i)
+        (t (find-tag-end html (fx+ i 1) n 0))))))
+
+;; Lookup attribute value by lowercase name in `attrs`, or `nil` if absent.
+(def- attr-get ((attrs (list (pair str str))) (nm str)) -> (? str)
+  (cond
+    ((null attrs) nil)
+    ((equal (car (car attrs)) nm) (cdr (car attrs)))
+    (t (attr-get (cdr attrs) nm))))
+
+;; Reject any `style` or `on*` event handler attribute on any HTML element.
+(def- check-safe-attrs ((attrs (list (pair str str))) (tag str)) -> bool
+  (if (null attrs)
+    t
+    (let ((nm (car (car attrs))))
+      (need (not (equal nm "style")) (cat "forbidden inline style= attribute on <" tag ">"))
+      (need (not (and (fx>= (len nm) 2) (equal (sub nm 0 2) "on")))
+            (cat "forbidden inline event handler '" nm "=' on <" tag ">"))
+      (check-safe-attrs (cdr attrs) tag))))
+
+;; Split a string by single ASCII delimiter byte `delim`, trimming each non-empty piece.
+(def- split-byte ((src str) (delim i64) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((tail (s/trim (sub src st n))))
+       (reverse (if (equal tail "") acc (cons tail acc)))))
+    ((fx= (byte src i) delim)
+     (let ((seg (s/trim (sub src st i))))
+       (split-byte src delim (fx+ i 1) n (fx+ i 1) (if (equal seg "") acc (cons seg acc)))))
+    (t (split-byte src delim (fx+ i 1) n st acc))))
+
+;; Split a string by ASCII whitespace into non-empty tokens.
+(def- split-ws-loop ((src str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((p (skip-ws src i n)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((e (scan-nonws src p n)))
+        (split-ws-loop src e n (cons (sub src p e) acc))))))
+
+;; Advance past non-whitespace bytes.
+(def- scan-nonws ((src str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (ws-p (byte src i))) i (scan-nonws src (fx+ i 1) n)))
+
+;; Parse CSP directive string into a `directive-name -> (list token)` map, rejecting forbidden tokens/directives.
+(def- parse-csp-dirs ((parts (list str)) (acc (map str (list str)))) -> (map str (list str))
+  (if (null parts)
+    acc
+    (let* ((toks (split-ws-loop (ascii-lower (car parts)) 0 (len (car parts)) nil))
+           (_ok (need (not (null toks)) "empty CSP directive"))
+           (dname (car toks))
+           (vals (cdr toks)))
+      (need (not (equal dname "frame-ancestors")) "forbidden frame-ancestors directive in <meta> CSP")
+      (need (null (member "'unsafe-inline'" vals)) (cat "forbidden 'unsafe-inline' in CSP " dname))
+      (need (null (member "'unsafe-eval'" vals)) (cat "forbidden 'unsafe-eval' in CSP " dname))
+      (need (null (member "*" vals)) (cat "forbidden wildcard '*' in CSP " dname))
+      (need (not (has acc dname)) (cat "duplicate CSP directive: " dname))
+      (parse-csp-dirs (cdr parts) (put acc dname vals)))))
+
+;; True when two lists of strings contain the exact same set of elements (same length, every item present).
+(def- str-set-eq-p ((a (list str)) (b (list str))) -> bool
+  (and (fx= (len a) (len b)) (all-in-list-p a b)))
+
+;; True when every string in `xs` is a member of `ys`.
+(def- all-in-list-p ((xs (list str)) (ys (list str))) -> bool
+  (if (null xs) t (and (not (null (member (car xs) ys))) (all-in-list-p (cdr xs) ys))))
+
+;; Verify parsed CSP directives match the strict offline AudioWorklet policy.
+(def- verify-csp-content ((csp str)) -> bool
+  (let* ((parts (split-byte csp 59 0 (len csp) 0 nil))
+         (dm (parse-csp-dirs parts (map))))
+    (need (str-set-eq-p (or (get dm "default-src") nil) (list "'none'")) "CSP default-src must be 'none'")
+    (need (str-set-eq-p (or (get dm "script-src") nil) (list "'self'" "'wasm-unsafe-eval'"))
+          "CSP script-src must be 'self' 'wasm-unsafe-eval'")
+    (need (str-set-eq-p (or (get dm "style-src") nil) (list "'self'")) "CSP style-src must be 'self'")
+    (need (str-set-eq-p (or (get dm "connect-src") nil) (list "'self'")) "CSP connect-src must be 'self'")
+    (need (str-set-eq-p (or (get dm "img-src") nil) (list "'self'" "data:")) "CSP img-src must be 'self' data:")
+    (need (str-set-eq-p (or (get dm "worker-src") nil) (list "'self'")) "CSP worker-src must be 'self'")
+    (need (str-set-eq-p (or (get dm "base-uri") nil) (list "'none'")) "CSP base-uri must be 'none'")
+    (need (str-set-eq-p (or (get dm "form-action") nil) (list "'none'")) "CSP form-action must be 'none'")
+    t))
+
+;; Scan all tags in comment-stripped HTML, rejecting inline scripts/styles/handlers and collecting CSP metas.
+(def- scan-html-tags ((html str) (pos i64) (n i64) (csps (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse csps)
+    (let ((lt (string-find html "<" pos)))
+      (if (fx< lt 0)
+        (reverse csps)
+        (let* ((p1 (fx+ lt 1))
+               (c1 (if (fx< p1 n) (byte html p1) 0)))
+          (if (or (fx= c1 33) (fx= c1 47))
+            (let ((gt (find-tag-end html p1 n 0)))
+              (need (fx>= gt 0) "unclosed HTML tag")
+              (scan-html-tags html (fx+ gt 1) n csps))
+            (let* ((te (scan-name-end html p1 n))
+                   (tname (ascii-lower (sub html p1 te)))
+                   (gt (find-tag-end html te n 0))
+                   (_ok (need (fx>= gt 0) (cat "unclosed HTML tag <" tname ">")))
+                   (attrs (parse-attrs (sub html te gt) 0 (fx- gt te) nil))
+                   (_sa (check-safe-attrs attrs tname)))
+              (cond
+                ((equal tname "meta")
+                 (let ((he (attr-get attrs "http-equiv"))
+                       (ct (attr-get attrs "content")))
+                   (if (and (not (null he)) (equal (ascii-lower (or he "")) "content-security-policy"))
+                     (if-some (ct-str ct)
+                       (scan-html-tags html (fx+ gt 1) n (cons ct-str csps))
+                       (error "audio_rt publish_pages: CSP meta tag missing content attribute"))
+                     (scan-html-tags html (fx+ gt 1) n csps))))
+                ((equal tname "script")
+                 (let* ((src (attr-get attrs "src"))
+                        (lo-html (ascii-lower html))
+                        (close-idx (string-find lo-html "</script" (fx+ gt 1))))
+                   (if-some (src-str src)
+                     (progn
+                       (need (not (equal (s/trim src-str) ""))
+                             "inline <script> without src= attribute is forbidden")
+                       (need (fx>= close-idx 0) "unclosed <script> tag")
+                       (need (equal (s/trim (sub html (fx+ gt 1) close-idx)) "")
+                             "non-empty inline <script> body is forbidden")
+                       (scan-html-tags html (fx+ close-idx 8) n csps))
+                     (error "audio_rt publish_pages: inline <script> without src= attribute is forbidden"))))
+                (t (scan-html-tags html (fx+ gt 1) n csps))))))))))
+
+;; Verify `index.html` via comment stripping + full tag/attribute/CSP AST inspection.
+(def- verify-index-html ((html str)) -> bool
+  (let* ((clean (strip-comments-loop html 0 (len html) (strbuf-new (len html))))
+         (csps (scan-html-tags clean 0 (len clean) nil)))
+    (need (fx= (len csps) 1) (cat "expected exactly 1 active CSP <meta> tag, found " (str (len csps))))
+    (verify-csp-content (car csps))))
+
+;; Reject any forbidden external URL or CDN substring in a text asset.
 (def- reject-needles ((lo str) (needles (list str)) (label str)) -> bool
   (if (null needles)
     t
@@ -59,55 +327,97 @@
       (need (not (s/contains lo nd)) (cat "forbidden external pattern '" nd "' in " label))
       (reject-needles lo (cdr needles) label))))
 
-;; Verify all required CSP directives exist in index.html.
-(def- verify-csp ((html str)) -> bool
-  (let ((lo (ascii-lower html)))
-    (need (s/contains lo "content-security-policy") "missing CSP meta tag in index.html")
-    (need (s/contains lo "default-src 'none'") "missing default-src 'none'")
-    (need (s/contains lo "script-src 'self' 'wasm-unsafe-eval'") "missing script-src 'self' 'wasm-unsafe-eval'")
-    (need (s/contains lo "style-src 'self'") "missing style-src 'self'")
-    (need (s/contains lo "connect-src 'self'") "missing connect-src 'self'")
-    (need (s/contains lo "worker-src 'self'") "missing worker-src 'self'")
-    (need (s/contains lo "base-uri 'none'") "missing base-uri 'none'")
-    (need (s/contains lo "frame-ancestors 'none'") "missing frame-ancestors 'none'")
-    t))
-
-;; Verify a single text asset contains zero external URLs or CDN references.
-(def- verify-text-offline ((out-dir str) (fname str)) -> bool (!fs-ro)
-  (let* ((raw (read-file (sh/path-join out-dir fname)))
-         (lo (ascii-lower raw)))
+;; Verify a single text asset contains zero external URLs or CDN references (and valid CSP for index.html).
+(def- verify-text-offline ((raw str) (fname str)) -> bool
+  (let ((lo (ascii-lower raw)))
     (reject-needles lo (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis" "unpkg.com" "jsdelivr") fname)
-    (if (equal fname "index.html") (verify-csp raw) t)))
+    (if (equal fname "index.html") (verify-index-html raw) t)))
+
+;; ---- Module, Wasm, Schema & Directory Inventory Verification ----
 
 ;; Verify Wasm binary magic header (`\0asm\x01\0\0\0`) and exact SHA-256 / byte length.
-(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool (!fs-ro)
-  (let* ((fp (sh/path-join out-dir fname))
-         (raw (read-file fp)))
+(def- verify-wasm-file ((out-dir str) (fname str) (exp-bytes i64) (exp-sha str)) -> bool (!fs-ro !try)
+  (let ((raw (read-safe-regular out-dir fname "wasm")))
     (need (fx= (len raw) exp-bytes) (cat "byte mismatch for " fname))
     (need (equal (sha256-hex raw) exp-sha) (cat "sha256 mismatch for " fname))
     (need (and (fx>= (len raw) 8) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
-               (fx= (byte raw 2) 115) (fx= (byte raw 3) 109) (fx= (byte raw 4) 1))
+               (fx= (byte raw 2) 115) (fx= (byte raw 3) 109) (fx= (byte raw 4) 1)
+               (fx= (byte raw 5) 0) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
           (cat "invalid wasm magic header in " fname))
     t))
 
-;; Verify all static text assets listed in the manifest.
-(def- verify-assets ((out-dir str) (ks (list str)) (assets any)) -> i64 (!fs-ro)
+;; True when JSON value `x` is a JSON array (`vec`).
+(def- arr-val-p ((x any)) -> bool
+  (vecp x))
+
+;; True when JSON integer array (`vec`) `xs` contains `target` at index `>= i`.
+(def- json-ints-has-loop ((xs any) (i i64) (n i64) (target i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (fixnump (at xs i)) (fx= (at xs i) target)) t)
+    (t (json-ints-has-loop xs (fx+ i 1) n target))))
+
+;; True when JSON integer array `xs` contains `target`.
+(def- json-ints-has-p ((xs any) (target i64)) -> bool
+  (and (vecp xs) (json-ints-has-loop xs 0 (len xs) target)))
+
+;; Verify per-module `adsp-wasm32-bundle-v1` manifest schema, canonical offsets, 48 kHz support, and artifact SHAs.
+(def- verify-module-manifest ((k str) (mraw str) (us str) (ss str)) -> bool
+  (let* ((pr (json/parse mraw))
+         (_ok (need (car pr) (cat "invalid per-module manifest JSON for " k)))
+         (doc (cdr pr))
+         (ho (get doc "header_offsets"))
+         (wo (get doc "wasm_offsets"))
+         (bs (get doc "buses"))
+         (arts (get doc "artifacts"))
+         (au (get arts "wasm_unshared"))
+         (as (get arts "wasm_shared"))
+         (ts (get doc "tables"))
+         (bks (get doc "banks")))
+    (need (equal (json/get-str doc "schema" "") "adsp-wasm32-bundle-v1")
+          (cat "wrong per-module manifest schema for " k))
+    (need (equal (json/get-str doc "target" "") "wasm32") (cat "wrong target in manifest for " k))
+    (need (equal (json/get-str doc "fp_profile" "") "unfused") (cat "wrong fp_profile in manifest for " k))
+    (need (fx= (json/get-int doc "abi_version" 0) 1) (cat "wrong abi_version in manifest for " k))
+    (need (and (mapp ho)
+               (fx= (json/get-int ho "magic" -1) 0) (fx= (json/get-int ho "init" -1) 4)
+               (fx= (json/get-int ho "hash" -1) 8) (fx= (json/get-int ho "size" -1) 16)
+               (fx= (json/get-int ho "prod" -1) 128) (fx= (json/get-int ho "cons" -1) 256)
+               (fx= (json/get-int ho "pos" -1) 260))
+          (cat "non-canonical header_offsets in manifest for " k))
+    (need (and (mapp wo) (mapp bs) (arr-val-p (get bs "inputs")) (arr-val-p (get bs "outputs")))
+          (cat "missing wasm_offsets or buses in manifest for " k))
+    (need (and (arr-val-p ts) (fx= (len ts) (json/get-int doc "table_count" -1)))
+          (cat "table_count mismatch in manifest for " k))
+    (need (and (arr-val-p bks) (fx= (len bks) (json/get-int doc "bank_count" -1)))
+          (cat "bank_count mismatch in manifest for " k))
+    (need (json-ints-has-p (get doc "sample_rates") 48000)
+          (cat "studio module manifest missing 48000 Hz sample rate for " k))
+    (need (and (mapp au) (equal (json/get-str au "sha256" "") us))
+          (cat "per-module unshared sha256 disagrees with studio_manifest for " k))
+    (need (and (mapp as) (equal (json/get-str as "sha256" "") ss))
+          (cat "per-module shared sha256 disagrees with studio_manifest for " k))
+    t))
+
+;; Verify all 6 static text assets, returning `(list expected-filename)`.
+(def- verify-assets ((out-dir str) (ks (list str)) (assets any) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null ks)
-    0
+    acc
     (let* ((k (car ks))
            (ent (get assets k))
            (exp-b (json/get-int ent "bytes" -1))
            (exp-s (json/get-str ent "sha256" ""))
-           (raw (read-file (sh/path-join out-dir k))))
+           (raw (read-safe-regular out-dir k "asset")))
       (need (fx= (len raw) exp-b) (cat "asset byte mismatch: " k))
       (need (equal (sha256-hex raw) exp-s) (cat "asset sha256 mismatch: " k))
-      (verify-text-offline out-dir k)
-      (fx+ 1 (verify-assets out-dir (cdr ks) assets)))))
+      (verify-text-offline raw k)
+      (verify-assets out-dir (cdr ks) assets (cons k acc)))))
 
-;; Verify all Wasm modules listed in the manifest.
-(def- verify-modules ((out-dir str) (ks (list str)) (mods any)) -> i64 (!fs-ro)
+;; Verify all 12 Wasm modules, distinct Wasm digests, and per-module manifests; return expected filenames.
+(def- verify-modules ((out-dir str) (ks (list str)) (mods any)
+                      (seen-shas (map str str)) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null ks)
-    0
+    acc
     (let* ((k (car ks))
            (ent (get mods k))
            (uf (json/get-str ent "unshared" ""))
@@ -119,40 +429,92 @@
            (mf (json/get-str ent "manifest" ""))
            (mb (json/get-int ent "manifest_bytes" -1))
            (ms (json/get-str ent "manifest_sha256" ""))
-           (mraw (read-file (sh/path-join out-dir mf))))
-      (verify-wasm-file out-dir uf ub us)
-      (verify-wasm-file out-dir sf sb ss)
-      (need (fx= (len mraw) mb) (cat "manifest byte mismatch: " mf))
-      (need (equal (sha256-hex mraw) ms) (cat "manifest sha256 mismatch: " mf))
-      (fx+ 1 (verify-modules out-dir (cdr ks) mods)))))
+           (_vu (verify-wasm-file out-dir uf ub us))
+           (_vs (verify-wasm-file out-dir sf sb ss))
+           (mraw (read-safe-regular out-dir mf "module manifest")))
+      (need (not (equal us ss)) (cat "unshared and shared wasm digests collide for " k))
+      (need (not (has seen-shas us)) (cat "duplicate unshared wasm digest across modules: " k))
+      (let ((seen1 (put seen-shas us (cat k ":unshared"))))
+        (need (not (has seen1 ss)) (cat "duplicate shared wasm digest across modules: " k))
+        (need (fx= (len mraw) mb) (cat "manifest byte mismatch: " mf))
+        (need (equal (sha256-hex mraw) ms) (cat "manifest sha256 mismatch: " mf))
+        (verify-module-manifest k mraw us ss)
+        (verify-modules out-dir (cdr ks) mods (put seen1 ss (cat k ":shared"))
+                        (cons mf (cons sf (cons uf acc))))))))
 
-;; Main verification entrypoint.
-(def- run-publish-check () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cli-args))
-         (out-dir (parse-flag args "--out-dir" "build/audio-studio-pages"))
-         (check-only (has-flag-p args "--check-only")))
+;; Filter out `.` and `..` from `sys-readdir` results.
+(def- filter-dot-entries ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((e (car xs)))
+      (if (or (equal e ".") (equal e ".."))
+        (filter-dot-entries (cdr xs) acc)
+        (filter-dot-entries (cdr xs) (cons e acc))))))
+
+;; Verify every directory entry is an expected non-symlink regular file with zero stray files or subdirectories.
+(def- verify-dir-inventory ((out-dir str) (actual (list str)) (expected (list str))) -> bool (!fs-ro !try)
+  (need (str-set-eq-p actual expected)
+        (cat "directory inventory mismatch in " out-dir ": found " (str (len actual))
+             " entries, expected exactly " (str (len expected)) " (zero stray files or subdirs allowed)"))
+  (verify-all-regular out-dir actual))
+
+;; Confirm every entry in `entries` is a regular non-symlink file.
+(def- verify-all-regular ((out-dir str) (entries (list str))) -> bool (!fs-ro !try)
+  (if (null entries)
+    t
+    (let ((fp (sh/path-join out-dir (car entries))))
+      (need (not (sh/symlink-p fp)) (cat "symlink entry found in output dir: " (car entries)))
+      (need (sh/file-p fp) (cat "non-regular or directory entry found in output dir: " (car entries)))
+      (verify-all-regular out-dir (cdr entries)))))
+
+;; Run build (unless `--check-only`) and execute full fail-closed supply-chain & CSP verification.
+(def- run-publish-check ((opts PubOpts)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((out-dir (strip-trailing-slashes (PubOpts-out-dir opts)))
+        (check-only (PubOpts-check-only opts))
+        (exp-sha (PubOpts-exp-sha opts)))
     (if (not check-only)
       (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
-                                   "examples/audio_rt/studio/build_studio.aln" "--" "--out-dir" out-dir) ""))
+                                   "examples/audio_rt/studio/build_studio.aln" "--out-dir" out-dir) ""))
              (rc (at r 0)))
         (if (not (equal (s/trim (at r 1)) "")) (print (s/trim (at r 1))) nil)
         (need (fx= rc 0) (cat "build_studio failed:\n" (at r 2))))
       nil)
-    (let* ((mraw (read-file (sh/path-join out-dir "studio_manifest.json")))
+    (need (path-no-symlinks out-dir) (cat "refused symlinked output directory or ancestor: " out-dir))
+    (need (sh/dir-p out-dir) (cat "output directory missing or not a directory: " out-dir))
+    (let* ((mraw (read-safe-regular out-dir "studio_manifest.json" "studio_manifest"))
+           (_es (if (not (equal exp-sha ""))
+                  (need (equal (sha256-hex mraw) exp-sha) "studio_manifest.json SHA-256 differs from --expected-manifest-sha")
+                  t))
            (pr (json/parse mraw))
            (_ok (need (car pr) (cat "invalid studio_manifest.json: " (str (cdr pr)))))
            (doc (cdr pr))
+           (_sc (need (equal (json/get-str doc "schema" "") "alien.audio_rt.studio.v1")
+                      "unexpected studio_manifest.json schema"))
            (mods (get doc "modules"))
            (assets (get doc "assets"))
+           (_tm (need (and (mapp mods) (mapp assets)) "studio_manifest.json missing modules or assets object"))
            (mkeys (map-keys mods))
            (akeys (map-keys assets))
-           (nm (verify-modules out-dir mkeys mods))
-           (na (verify-assets out-dir akeys assets)))
-      (need (fx>= nm 12) "expected at least 12 audited wasm32 DSP modules")
-      (need (fx>= na 6) "expected at least 6 static offline web assets")
-      (print (cat "[PASS] audio_rt publish_pages: verified " (str nm) " wasm32 SIMD128 modules + "
-                  (str na) " offline CSP-clean assets in " out-dir))
+           (_mk (need (str-set-eq-p mkeys (required-modules))
+                      "studio_manifest.json modules key set must match the exact 12 required modules"))
+           (_ak (need (str-set-eq-p akeys (required-assets))
+                      "studio_manifest.json assets key set must match the exact 6 required web assets"))
+           (mod-files (verify-modules out-dir mkeys mods (map) nil))
+           (asset-files (verify-assets out-dir akeys assets nil))
+           (expected-files (cons "studio_manifest.json" (append mod-files asset-files)))
+           (actual-files (filter-dot-entries (sys-readdir out-dir) nil)))
+      (verify-dir-inventory out-dir actual-files expected-files)
+      (print (cat "[PASS] audio_rt publish_pages: verified 12 distinct wasm32 SIMD128 modules (24 binaries) + "
+                  "6 strict-CSP offline assets + exact 43-file inventory in " out-dir))
       0)))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (run-publish-check))
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (match (parse-args args nil "build/audio-studio-pages" nil nil "")
+      ((res/Err m)
+       (progn
+         (print-err (cat "publish_pages: " m))
+         (print-err "usage: publish_pages.aln [--out-dir <dir>] [--check-only] [--expected-manifest-sha <64-hex>]")
+         2))
+      ((res/Ok opts) (run-publish-check opts)))))

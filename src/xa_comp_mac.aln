@@ -2521,7 +2521,7 @@
     ((equal argc 1)
      (if (xa-str-in hname "null" "not" "pairp" "numberp" "integerp" "fixnump" "stringp" "symbolp"
            "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p" "i64-vecp" "f64-vecp" "f32-vecp"
-           "i32-vecp" "u8-vecp" "strbufp" "ext-bytes-p" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close")
+           "i32-vecp" "u8-vecp" "strbufp" "ext-bytes-p" "functionp" "futurep" "unix-close" "ffi-ptr-null?" "shm-ring-close" "secret-slot-live-p")
        "bool" 0))
     ((equal argc 2)
      (if (xa-str-in hname "eq" "equal" "map-has" "has" "slice-eq" "ext-bytes-eq" "unix-write"
