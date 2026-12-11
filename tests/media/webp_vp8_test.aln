@@ -452,7 +452,8 @@
 (def- clone-st7 ((st i64-vec) (i i64) (dst !i64-vec)) -> !i64-vec
   (if (fx>= i 7) dst (clone-st7 st (fx+ i 1) (i64-vec-set dst i (i64-vec-ref st i)))))
 
-;; Exhaustive step-down sweep verifying bool-get-sign and bool-st-sign! match bool-get-bit(..., 128) across range 255..128.
+;; Exhaustive step-down sweep verifying bool-get-sign and bool-st-sign! across range 255..128:
+;; step 0 (range=255, bit=0) transitions to libwebp's rng=256 (bits-1); steps 1..129 (range=254..128) match get_bit(128).
 (def- check-sign-range-sweep ((src str) (bd bd/BoolDec) (st i64-vec) (norm u8-vec) (step i64)) -> i64 (!io)
   (if (fx>= step 130)
     0
@@ -464,24 +465,28 @@
            ((st-cpy !i64-vec) (clone-st7 st 0 (i64-vec-make 7 0)))
            ((st-s !i64-vec) (bd/bool-st-sign! src st-cpy 7))
            (st-sv (i64-vec-ref st-s 6))
+           (st-sr (i64-vec-ref st-s 3))
            ((st-n !i64-vec) (bd/bool-st-bit! src st-s 129 norm))
            (st-nv (i64-vec-ref st-n 6))
            (st-np (i64-vec-ref st-n 0))
-           (ok (and (fx= (car got) exp-v) (fx= st-sv exp-v)
-                    (fx= (car got-n) (car ref-n)) (fx= st-nv (car ref-n))
-                    (fx= (bd/booldec-pos (cdr got-n)) (bd/booldec-pos (cdr ref-n)))
-                    (fx= st-np (bd/booldec-pos (cdr ref-n)))))
+           (ok (if (fx= step 0)
+                 (and (fx= (car got) 7) (fx= st-sv 7) (fx= st-sr 256)
+                      (fx= (car got-n) st-nv) (fx= (bd/booldec-pos (cdr got-n)) st-np))
+                 (and (fx= (car got) exp-v) (fx= st-sv exp-v)
+                      (fx= (car got-n) (car ref-n)) (fx= st-nv (car ref-n))
+                      (fx= (bd/booldec-pos (cdr got-n)) (bd/booldec-pos (cdr ref-n)))
+                      (fx= st-np (bd/booldec-pos (cdr ref-n))))))
            ;; Advance both readers by prob=255 (bit=0 steps range down by 1 from 255 -> 254 -> ... -> 128).
            (nxt-bd (cdr (bd/bool-get-bit bd 255 norm)))
            (nxt-st (bd/bool-st-bit! src (clone-st7 st 0 (i64-vec-make 7 0)) 255 norm)))
       (fx+ (check ok (cat "VP8GetSigned range sweep step=" (str step)))
            (check-sign-range-sweep src nxt-bd nxt-st norm (fx+ step 1))))))
 
-;; Regression test: VP8GetSigned range==255 1-ULP sign parity vs RFC 6386 / libwebp 1.6.0.
+;; Regression test: VP8GetSigned range==255 exact upstream libwebp 1.6.0 parity (bit_reader_inl_utils.h:143).
 (def- test-vp8-get-signed-range255 () -> i64 (!io)
   (let* ((norm (tbl/vp8-norm-shift))
-         ;; Exact 2-byte trigger: 0x40 0x00 at range==255 -> sign bit=0 (+5), then prob=129 MUST decode bit=1 (pos=1),
-         ;; whereas naive range'=256 (bits-1) refills 0x00 and decodes bit=0 (pos=2) due to 1-ULP split mismatch (129 vs 128).
+         ;; Exact 2-byte trigger: 0x40 0x00 at range==255 -> libwebp VP8GetSigned produces rng=256, bits=-1 (+5),
+         ;; so subsequent prob=129 refills 0x00 (split=129) and decodes bit=0 (pos=2), whereas generic prob=128 yields bit=1 (pos=1).
          (trig (cat (bytes-u8 64) (bytes-u8 0)))
          (f0 (match (bd/bool-init trig 0 2)
                ((res/Err _) 1)
@@ -493,6 +498,7 @@
                        ((s0 !i64-vec) (bd/bool-st-make 0 2))
                        ((s1 !i64-vec) (bd/bool-st-sign! trig s0 5))
                        (sv1 (i64-vec-ref s1 6))
+                       (sr1 (i64-vec-ref s1 3))
                        ((s2 !i64-vec) (bd/bool-st-bit! trig s1 129 norm))
                        (sv2 (i64-vec-ref s2 6))
                        (sp2 (i64-vec-ref s2 0))
@@ -500,21 +506,23 @@
                        ((s4 !i64-vec) (bd/bool-st-bit! trig s3 129 norm))
                        (sv4 (i64-vec-ref s4 6))
                        (sp4 (i64-vec-ref s4 0)))
-                  (check (and (fx= (car r1) 5) (fx= (car r2) 1) (fx= (bd/booldec-pos (cdr r2)) 1)
-                              (fx= (car r3) 0) (fx= (car r4) 1) (fx= (bd/booldec-pos (cdr r4)) 1)
-                              (fx= sv1 5) (fx= sv2 1) (fx= sp2 1)
-                              (fx= sv4 1) (fx= sp4 1))
-                         "VP8GetSigned range==255 0x40 0x00 prob=129 1-ULP parity")))))
-         ;; Encoder roundtrip: bit0=0 @ prob=128 from range==255, bit1=1 @ prob=129, bit2=1 @ prob=255.
-         (enc (be-finish (be-put (be-put (be-put (be-new) 0 128) 1 129) 1 255)))
+                  (check (and (fx= (car r1) 5)
+                              (fx= (car r2) 0) (fx= (bd/booldec-pos (cdr r2)) 2)
+                              (fx= (car r3) 0) (fx= (car r4) 0) (fx= (bd/booldec-pos (cdr r4)) 2)
+                              (fx= sv1 5) (fx= sr1 256) (fx= sv2 0) (fx= sp2 2)
+                              (fx= sv4 0) (fx= sp4 2))
+                         "VP8GetSigned range==255 0x40 0x00 prob=129 libwebp parity")))))
+         ;; Subsequent bit roundtrip after a real leading bit (so range < 255 before sign, matching VP8 streams).
+         (enc (be-finish (be-put (be-put (be-put (be-put (be-new) 0 145) 0 128) 1 129) 1 255)))
          (f1 (match (bd/bool-init enc 0 (len enc))
                ((res/Err _) 1)
                ((res/Ok b0)
-                (let* ((r1 (bd/bool-get-sign b0 9))
+                (let* ((r0 (bd/bool-get-bit b0 145 norm))
+                       (r1 (bd/bool-get-sign (cdr r0) 9))
                        (r2 (bd/bool-get-bit (cdr r1) 129 norm))
                        (r3 (bd/bool-get-bit (cdr r2) 255 norm)))
-                  (check (and (fx= (car r1) 9) (fx= (car r2) 1) (fx= (car r3) 1))
-                         "VP8GetSigned range==255 encoder roundtrip")))))
+                  (check (and (fx= (car r0) 0) (fx= (car r1) 9) (fx= (car r2) 1) (fx= (car r3) 1))
+                         "VP8GetSigned post-header encoder roundtrip")))))
          ;; Sweep across all ranges 255..128 with all-zero stream (steps range down by 1 via prob=255 bit=0).
          (zeros (bytes-from-tvec (u8-vec-make 64 0) 0 64))
          (f2 (match (bd/bool-init zeros 0 64)

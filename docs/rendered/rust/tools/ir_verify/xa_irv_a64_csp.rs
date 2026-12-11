@@ -2456,6 +2456,8 @@ fn xav_a64_csp_rename(st: Vec<Val>, pairs: Vec<Val>, gcs: HashMap<Val, Val>) -> 
                 } else if (pairp(xav_a64_csp_tnames(fr)) &&
                     al_truthy(&(xav_a64_csp_tok_has_p(x, head(xav_a64_csp_tnames(fr)))))) {
                     map_put(m, head(pr), tn(pr))
+                } else if (pairp(fr) && al_eq(head(fr), sym("k")) && (x == fr)) {
+                    map_put(m, head(pr), tn(pr))
                 } else if (pairp(fr) && al_eq(head(fr), sym("c")) && al_truthy(&(xav_a64_csp_gc_safe_p(x, tail(fr))))) {
                     map_put(m, head(pr), tn(pr))
                 } else if (pairp(fr) &&

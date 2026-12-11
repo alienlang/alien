@@ -298,6 +298,85 @@
              (make-emitres t (cat fc (cat (strbuf-to-str pre) (cat (emitres-code rb) (strbuf-to-str post))))
                            (emitres-next-local rb))))))))
 
+  ;; Emits fuel-metered Wasm bytecode for (if cond then else).
+  (def- emit-if ((fc str) (ce gast/AgmpExpr) (te gast/AgmpExpr) (fe gast/AgmpExpr)
+                 (env (list (pair str i64))) (nl i64) (ld i64)) -> EmitRes
+    (let ((rc (emit-expr ce env nl ld fc)))
+      (if (not (emitres-ok rc)) rc
+        (let ((rt (emit-expr te env nl ld fc)))
+          (if (not (emitres-ok rt)) rt
+            (let ((rf (emit-expr fe env nl ld fc)))
+              (if (not (emitres-ok rf)) rf
+                (let* (((pre !strbuf) (strbuf-new 16))
+                       ((pre !strbuf) (b3 (op-f64-const pre 0.0) 98 4 124))) ;; f64.ne 0.0, if f64
+                  (make-emitres t
+                    (cat fc (cat (emitres-code rc) (cat (strbuf-to-str pre)
+                      (cat (emitres-code rt) (cat (strbuf-to-str (b1 (strbuf-new 2) 5))
+                        (cat (emitres-code rf) (strbuf-to-str (b1 (strbuf-new 2) 11))))))))
+                    nl)))))))))
+
+  ;; Emits fuel-metered Wasm bytecode for a binary scalar operator.
+  (def- emit-binop ((fc str) (op i64) (ae gast/AgmpExpr) (be gast/AgmpExpr)
+                    (env (list (pair str i64))) (nl i64) (ld i64)) -> EmitRes
+    (let ((ra (emit-expr ae env nl ld fc)))
+      (if (not (emitres-ok ra)) ra
+        (let ((rb (emit-expr be env nl ld fc)))
+          (if (not (emitres-ok rb)) rb
+            (let* (((s !strbuf) (strbuf-new 24))
+                   ((s !strbuf)
+                    (cond
+                      ((fx= op 1) (op-call (b1 s 160) 0)) ;; f64.add
+                      ((fx= op 2) (op-call (b1 s 161) 0)) ;; f64.sub
+                      ((fx= op 3) (op-call (b1 s 162) 0)) ;; f64.mul
+                      ((fx= op 4) (op-call s 1))          ;; safe_div
+                      ((fx= op 5) (op-call (b1 s 164) 0)) ;; f64.min
+                      ((fx= op 6) (op-call (b1 s 165) 0)) ;; f64.max
+                      ((fx= op 7) (b2 s 99 183))          ;; f64.lt -> f64
+                      ((fx= op 8) (b2 s 101 183))         ;; f64.le -> f64
+                      ((fx= op 9) (b2 s 100 183))         ;; f64.gt -> f64
+                      ((fx= op 10) (b2 s 102 183))        ;; f64.ge -> f64
+                      ((fx= op 11) (b2 s 97 183))         ;; f64.eq -> f64
+                      (t (b2 s 98 183)))))                ;; f64.ne -> f64
+              (make-emitres t (cat fc (cat (emitres-code ra) (cat (emitres-code rb) (strbuf-to-str s)))) nl)))))))
+
+  ;; Emits fuel-metered Wasm bytecode for (spawn kind flags x y vx vy aux).
+  (def- emit-spawn ((fc str) (kind i64) (flags i64) (xe gast/AgmpExpr) (ye gast/AgmpExpr)
+                    (vxe gast/AgmpExpr) (vye gast/AgmpExpr) (auxe gast/AgmpExpr)
+                    (env (list (pair str i64))) (nl i64) (ld i64)) -> EmitRes
+    (let ((rx (emit-expr xe env nl ld fc)))
+      (if (not (emitres-ok rx)) rx
+        (let ((ry (emit-expr ye env nl ld fc)))
+          (if (not (emitres-ok ry)) ry
+            (let ((rvx (emit-expr vxe env nl ld fc)))
+              (if (not (emitres-ok rvx)) rvx
+                (let ((rvy (emit-expr vye env nl ld fc)))
+                  (if (not (emitres-ok rvy)) rvy
+                    (let ((raux (emit-expr auxe env nl ld fc)))
+                      (if (not (emitres-ok raux)) raux
+                        (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) flags)))
+                          (make-emitres t
+                            (cat fc (cat (strbuf-to-str pre)
+                              (cat (emitres-code rx) (cat (emitres-code ry)
+                                (cat (emitres-code rvx) (cat (emitres-code rvy)
+                                  (cat (emitres-code raux) (strbuf-to-str (op-call (strbuf-new 8) 5)))))))))
+                            nl)))))))))))))
+
+  ;; Emits fuel-metered Wasm bytecode for (fx kind rgba x y sz).
+  (def- emit-fx ((fc str) (kind i64) (rgba i64) (xe gast/AgmpExpr) (ye gast/AgmpExpr) (sze gast/AgmpExpr)
+                 (env (list (pair str i64))) (nl i64) (ld i64)) -> EmitRes
+    (let ((rx (emit-expr xe env nl ld fc)))
+      (if (not (emitres-ok rx)) rx
+        (let ((ry (emit-expr ye env nl ld fc)))
+          (if (not (emitres-ok ry)) ry
+            (let ((rsz (emit-expr sze env nl ld fc)))
+              (if (not (emitres-ok rsz)) rsz
+                (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) rgba)))
+                  (make-emitres t
+                    (cat fc (cat (strbuf-to-str pre)
+                      (cat (emitres-code rx) (cat (emitres-code ry)
+                        (cat (emitres-code rsz) (strbuf-to-str (op-call (strbuf-new 8) 6)))))))
+                    nl)))))))))
+
   ;; Emits fuel-metered Wasm bytecode for one AGMP expression node.
   (def- emit-expr ((e gast/AgmpExpr) (env (list (pair str i64))) (nl i64) (ld i64) (fc str)) -> EmitRes
     (match e
@@ -320,20 +399,7 @@
                    (cat fc (cat (emitres-code rv)
                      (cat (strbuf-to-str (op-local-set (strbuf-new 8) slot)) (emitres-code rb))))
                    nl)))))))
-      ((gast/AgmpIf ce te fe)
-       (let ((rc (emit-expr ce env nl ld fc)))
-         (if (not (emitres-ok rc)) rc
-           (let ((rt (emit-expr te env nl ld fc)))
-             (if (not (emitres-ok rt)) rt
-               (let ((rf (emit-expr fe env nl ld fc)))
-                 (if (not (emitres-ok rf)) rf
-                   (let* (((pre !strbuf) (strbuf-new 16))
-                          ((pre !strbuf) (b3 (op-f64-const pre 0.0) 98 4 124))) ;; f64.ne 0.0, if f64
-                     (make-emitres t
-                       (cat fc (cat (emitres-code rc) (cat (strbuf-to-str pre)
-                         (cat (emitres-code rt) (cat (strbuf-to-str (b1 (strbuf-new 2) 5))
-                           (cat (emitres-code rf) (strbuf-to-str (b1 (strbuf-new 2) 11))))))))
-                       nl)))))))))
+      ((gast/AgmpIf ce te fe) (emit-if fc ce te fe env nl ld))
       ((gast/AgmpSeq es) (emit-seq es env nl ld fc fc))
       ((gast/AgmpUnOp op ae)
        (let ((ra (emit-expr ae env nl ld fc)))
@@ -347,28 +413,7 @@
                      ((fx= op 4) (op-call (b1 (op-f64-const s 1.5707963267948966) 160) 3)) ;; cos(x)=sin(x+pi/2)
                      (t (op-call (b1 s 154) 0))))) ;; neg (0x9a)
              (make-emitres t (cat fc (cat (emitres-code ra) (strbuf-to-str s))) nl)))))
-      ((gast/AgmpBinOp op ae be)
-       (let ((ra (emit-expr ae env nl ld fc)))
-         (if (not (emitres-ok ra)) ra
-           (let ((rb (emit-expr be env nl ld fc)))
-             (if (not (emitres-ok rb)) rb
-               (let* (((s !strbuf) (strbuf-new 24))
-                      ((s !strbuf)
-                       (cond
-                         ((fx= op 1) (op-call (b1 s 160) 0)) ;; f64.add
-                         ((fx= op 2) (op-call (b1 s 161) 0)) ;; f64.sub
-                         ((fx= op 3) (op-call (b1 s 162) 0)) ;; f64.mul
-                         ((fx= op 4) (op-call s 1))          ;; safe_div
-                         ((fx= op 5) (op-call (b1 s 164) 0)) ;; f64.min
-                         ((fx= op 6) (op-call (b1 s 165) 0)) ;; f64.max
-                         ((fx= op 7) (b2 s 99 183))          ;; f64.lt -> f64
-                         ((fx= op 8) (b2 s 101 183))         ;; f64.le -> f64
-                         ((fx= op 9) (b2 s 100 183))         ;; f64.gt -> f64
-                         ((fx= op 10) (b2 s 102 183))        ;; f64.ge -> f64
-                         ((fx= op 11) (b2 s 97 183))         ;; f64.eq -> f64
-                         (t (b2 s 98 183)))))                ;; f64.ne -> f64
-                 (make-emitres t (cat fc (cat (emitres-code ra) (cat (emitres-code rb) (strbuf-to-str s))))
-                               nl)))))))
+      ((gast/AgmpBinOp op ae be) (emit-binop fc op ae be env nl ld))
       ((gast/AgmpClamp xe loe hie) (emit-clamp fc xe loe hie env nl ld))
       ((gast/AgmpTel idx)
        (make-emitres t (cat fc (strbuf-to-str (op-call (op-f64-load (op-i32-const (strbuf-new 16) (fx* idx 8)) 0) 0))) nl))
@@ -381,37 +426,8 @@
              (cat fc (cat (strbuf-to-str (op-i32-const (strbuf-new 8) idx))
                (cat (emitres-code rv) (strbuf-to-str (op-call (strbuf-new 8) 4)))))
              nl))))
-      ((gast/AgmpSpawn kind flags xe ye vxe vye auxe)
-       (let ((rx (emit-expr xe env nl ld fc)))
-         (if (not (emitres-ok rx)) rx
-           (let ((ry (emit-expr ye env nl ld fc)))
-             (if (not (emitres-ok ry)) ry
-               (let ((rvx (emit-expr vxe env nl ld fc)))
-                 (if (not (emitres-ok rvx)) rvx
-                   (let ((rvy (emit-expr vye env nl ld fc)))
-                     (if (not (emitres-ok rvy)) rvy
-                       (let ((raux (emit-expr auxe env nl ld fc)))
-                         (if (not (emitres-ok raux)) raux
-                           (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) flags)))
-                             (make-emitres t
-                               (cat fc (cat (strbuf-to-str pre)
-                                 (cat (emitres-code rx) (cat (emitres-code ry)
-                                   (cat (emitres-code rvx) (cat (emitres-code rvy)
-                                     (cat (emitres-code raux) (strbuf-to-str (op-call (strbuf-new 8) 5)))))))))
-                               nl)))))))))))))
-      ((gast/AgmpFx kind rgba xe ye sze)
-       (let ((rx (emit-expr xe env nl ld fc)))
-         (if (not (emitres-ok rx)) rx
-           (let ((ry (emit-expr ye env nl ld fc)))
-             (if (not (emitres-ok ry)) ry
-               (let ((rsz (emit-expr sze env nl ld fc)))
-                 (if (not (emitres-ok rsz)) rsz
-                   (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) rgba)))
-                     (make-emitres t
-                       (cat fc (cat (strbuf-to-str pre)
-                         (cat (emitres-code rx) (cat (emitres-code ry)
-                           (cat (emitres-code rsz) (strbuf-to-str (op-call (strbuf-new 8) 6)))))))
-                       nl)))))))))
+      ((gast/AgmpSpawn kind flags xe ye vxe vye auxe) (emit-spawn fc kind flags xe ye vxe vye auxe env nl ld))
+      ((gast/AgmpFx kind rgba xe ye sze) (emit-fx fc kind rgba xe ye sze env nl ld))
       ((gast/AgmpRepeat cnt body) (emit-repeat fc cnt body env nl ld))))
 
   ;; Build f7: agmp_mutate(gen: i32) -> i32

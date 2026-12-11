@@ -359,12 +359,21 @@
               (not (xa-air-v-type-is-p (xa-air-v-val-type (car pair) valtbl) "i64")))
         nil
         (let ((prev (get add-m (car pair))))
-          (if (null prev)
+          (if (or (null prev) (eq (car prev) 'shl))
             pair
             (let ((sum (+ (cdr prev) (cdr pair))))
               (if (xa-air-l-fixnum-fits sum) (cons (car prev) sum) pair))))))))
 
-;; Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+;; Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+(def- xa-air-opt-l-idx-shl-scale (tyop (k i64)) -> i64
+  (let ((ts (str (xa-air-v-op-arg1 tyop))))
+    (cond
+      ((and (fx= k 2) (equal ts "i32")) 4)
+      ((and (fx= k 3) (or (equal ts "i64") (equal ts "val") (equal ts "ptr") (equal ts "f64"))) 8)
+      (t 0))))
+
+;; Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+;; and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 (def- xa-air-opt-l-idx-fold-loadx (ins args add-m)
   (let ((n (xa-list-len args)))
     (if (or (fx< n 4) (fx> n 5) (not (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type))
@@ -376,16 +385,26 @@
              (d (cond ((fx= n 4) 0)
                       ((eq (xa-air-v-op-tag (nth 4 args)) 'imm-i) (xa-air-v-op-arg1 (nth 4 args)))
                       (t nil))))
-        (if (or (null hit) (null d) (not (numberp sc)) (f64p sc) (not (xa-air-l-fixnum-fits sc))
-                (not (numberp d)) (f64p d)
-                (not (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8))))
-          nil
-          (let ((nd (+ d (* (cdr hit) sc))))
-            (if (and (>= nd 0) (<= nd 4095))
-              (xa-air-mk-inst (xa-air-inst-dsts ins) "l.loadx"
-                (list (nth 0 args) (nth 1 args) (list 'var (car hit)) (nth 3 args) (list 'imm-i nd))
-                (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
-              nil)))))))
+        (cond
+          ((or (null hit) (null d) (not (numberp sc)) (f64p sc) (not (xa-air-l-fixnum-fits sc))
+               (not (numberp d)) (f64p d))
+           nil)
+          ((eq (car hit) 'shl)
+           (let ((nsc (if (fx= sc 1) (xa-air-opt-l-idx-shl-scale (nth 0 args) (nth 2 hit)) 0)))
+             (if (fx> nsc 0)
+               (xa-air-mk-inst (xa-air-inst-dsts ins) "l.loadx"
+                 (if (fx= n 5)
+                   (list (nth 0 args) (nth 1 args) (list 'var (nth 1 hit)) (list 'imm-i nsc) (nth 4 args))
+                   (list (nth 0 args) (nth 1 args) (list 'var (nth 1 hit)) (list 'imm-i nsc)))
+                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+               nil)))
+          ((not (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8))) nil)
+          (t (let ((nd (+ d (* (cdr hit) sc))))
+               (if (and (>= nd 0) (<= nd 4095))
+                 (xa-air-mk-inst (xa-air-inst-dsts ins) "l.loadx"
+                   (list (nth 0 args) (nth 1 args) (list 'var (car hit)) (nth 3 args) (list 'imm-i nd))
+                   (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                 nil))))))))
 
 ;; Folds `(l.storex (type T) base (l.add x k) sc [d] val)` into `(l.storex (type T) base x sc (d + k*sc) val)`.
 (def- xa-air-opt-l-idx-fold-storex (ins args add-m)
@@ -400,7 +419,7 @@
                       ((eq (xa-air-v-op-tag (nth 4 args)) 'imm-i) (xa-air-v-op-arg1 (nth 4 args)))
                       (t nil)))
              (vop (if (fx= n 6) (nth 5 args) (nth 4 args))))
-        (if (or (null hit) (null d) (not (numberp sc)) (f64p sc) (not (xa-air-l-fixnum-fits sc))
+        (if (or (null hit) (eq (car hit) 'shl) (null d) (not (numberp sc)) (f64p sc) (not (xa-air-l-fixnum-fits sc))
                 (not (numberp d)) (f64p d)
                 (not (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8))))
           nil
@@ -438,6 +457,12 @@
                          (equal (xa-air-v-dst-type (car dsts)) "i64"))
                     (let ((e (xa-air-opt-l-idx-add-entry op args add-m valtbl)))
                       (if (null e) add-m (put add-m (xa-air-v-dst-name (car dsts)) e))))
+                   ((and (equal op "l.shl") (null attrs) (pairp dsts) (null (cdr dsts))
+                         (equal (xa-air-v-dst-type (car dsts)) "i64") (pairp args) (pairp (cdr args))
+                         (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                         (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 (nth 0 args)) valtbl) "i64")
+                         (let ((k (xa-air-v-op-arg1 (nth 1 args)))) (and (numberp k) (not (f64p k)) (or (= k 2) (= k 3)))))
+                    (put add-m (xa-air-v-dst-name (car dsts)) (list 'shl (xa-air-v-op-arg1 (nth 0 args)) (xa-air-v-op-arg1 (nth 1 args)))))
                    (t add-m))))
       (xa-air-opt-l-idx-insts insts (fx+ i 1) n valtbl nadd nacc chg1))))
 
@@ -1386,7 +1411,7 @@
                               (cons (xa-air-v-op-arg1 p1) (xa-air-v-op-arg1 p0)))
                              (t nil)))
                    (hx (if (and (not (null vk)) (numberp (cdr vk)) (not (f64p (cdr vk)))
-                                (xa-air-l-fixnum-fits (cdr vk)) (fx>= (cdr vk) 0) (fx<= (cdr vk) 64))
+                                (xa-air-l-fixnum-fits (cdr vk)) (fx>= (cdr vk) 0) (fx<= (cdr vk) 65536))
                          (xa-air-opt-l-kb-nonneg-hi (get av-m (car vk)) max-hi)
                          nil)))
               (if (and (not (null hx)) (<= (+ hx (cdr vk)) max-hi)) (+ hx (cdr vk)) nil))
@@ -1420,15 +1445,6 @@
                      (list (car ls) (cdr ls) (if (> hi (nth 2 old)) hi (nth 2 old)) (cons b (nth 3 old))))))
           (xa-air-opt-l-lut-collect (cdr bids) h body largs fx av-m (put grp gk ne)))))))
 
-;; Picks the LUT group with the most check blocks (requiring at least 3 checks).
-(def- xa-air-opt-l-lut-best-grp (ks grp best)
-  (if (null ks)
-    best
-    (let* ((e (get grp (car ks)))
-           (n (xa-list-len (nth 3 e)))
-           (bn (if (null best) 2 (xa-list-len (nth 3 best)))))
-      (xa-air-opt-l-lut-best-grp (cdr ks) grp (if (fx> n bn) e best)))))
-
 ;; Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 (def- xa-air-opt-l-lut-try-hdr (h fn fx av-m)
   (let* ((blocks (vec-ref fx 0))
@@ -1439,7 +1455,7 @@
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil))
          (hname (xa-air-blk-name (vec-ref blocks h)))
          (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)))
-    (if (or (null pre) (fx> (xa-list-len bids) 200) (fx>= (string-find hname "_lut" 0) 0))
+    (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0))
       nil
       (let* ((lp (vec h body bids (car latches) pre hname nil nil))
              (rg (xa-air-opt-loop-region lp fx))
@@ -1449,24 +1465,14 @@
           nil
           (let* ((largs (xa-air-opt-licm-edge-args latches blocks hname nil))
                  (grp (xa-air-opt-l-lut-collect bids h body largs fx av-m (map)))
-                 (best (xa-air-opt-l-lut-best-grp (map-keys grp) grp nil)))
-            (if (null best)
+                 (gs (xa-air-opt-l-lut-pick-groups (map-keys grp) grp nil 0 0)))
+            (if (null gs)
               nil
-              (let* ((v (nth 0 best))
-                     (form (nth 1 best))
-                     (umax (nth 2 best))
-                     (ck-bids (nth 3 best))
+              (let* ((ck-bids (xa-air-opt-l-lut-all-bids gs nil))
                      (dk (xa-air-opt-loop-disp lp fx (map)))
                      (am (vec-ref dk 2))
-                     (vop (if (has am v) (get am v) (list 'var v)))
-                     (tk0 (vec-ref dk 3))
-                     (ms0 (xa-air-opt-loop-ms tk0))
-                     (l0 (xa-air-opt-loop-emit ms0 "lut_l" "i64" "l.load"
-                           (list '(imm-type "i64") vop (list 'imm-i (if (eq form 'str6) 6 3))) fx))
-                     (l1 (if (eq form 'pvec3s)
-                           (xa-air-opt-loop-emit (cdr l0) "lut_s" "i64" "l.shl" (list (car l0) '(imm-i 3)) fx)
-                           l0))
-                     (ok (xa-air-opt-loop-emit (cdr l1) "lut_ok" "b1" "l.ult" (list (list 'imm-i umax) (car l1)) fx))
+                     (ms0 (xa-air-opt-loop-ms (vec-ref dk 3)))
+                     (ok (xa-air-opt-l-lut-emit-conds gs am ms0 nil fx))
                      (cl (xa-air-opt-loop-clone (xa-air-opt-loop-cur-blks (cdr rg) (map) blocks nil) fx "_lut" (vec-ref (cdr ok) 1)))
                      (bmap (vec-ref cl 1))
                      (cblks (xa-air-opt-loop-force (vec-ref cl 0) ck-bids blocks bmap 1))
@@ -1494,8 +1500,8 @@
         (let ((r (xa-air-opt-l-lut-try-hdr h fn fx av-m)))
           (if (not (null r)) r (xa-air-opt-l-lut-loop-hdrs (cdr hdrs) fn fx av-m)))))))
 
-;; `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-;; into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+;; `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+;; into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 (def xa-air-opt-l-lut-bce-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
@@ -1520,11 +1526,11 @@
     fn
     (xa-air-opt-l-lut-bce-fn (xa-air-opt-l-ubnd-fuse-fn (xa-air-opt-l-fabs-fn fn)))))
 
-;; Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+;; Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 (def xa-air-opt-l-o2-post (fn)
   (if (not (xa-air-opt-loop-enabled-p fn))
     fn
-    (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn fn))))
+    (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn (xa-air-opt-l-shl-factor-fn fn)))))
 
 ;; Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.
 (def- xa-air-opt-h-mv-op-fact (opnd valtbl)

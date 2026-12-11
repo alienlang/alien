@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 92 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3]).
+-export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2]).
 
 %% `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 xa_be_x64_peep_arm_11_12(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
@@ -3683,6 +3683,92 @@ end, case (Sm =:= nil orelse Sm =:= []) of
     true -> nil;
     false -> xa_be_x64_peep_sm_mask(Mask, Sm, nil)
 end)
+    end.
+
+%% True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+%% immediately followed by `(75)` (`pause` unreachable trap tail).
+xa_be_x64_trap_call_only_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case (((Op =:= 5) orelse (Op =:= 6)) andalso (al_nth(2, Ins) =:= "rt_prim_oob")) of
+                true -> nil;
+                false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso (al_nth(1, Ins) =:= "rt_prim_oob")) of
+                    true -> nil;
+                    false -> case ((Op =:= 9) andalso (al_nth(1, Ins) =:= "rt_prim_oob")) of
+                        true -> case ((is_list(R1) andalso R1 =/= []) andalso (al_car(R1) =:= [75])) of
+                            true -> xa_be_x64_trap_call_only_p(al_cdr(R1));
+                            false -> nil
+                        end;
+                        false -> xa_be_x64_trap_call_only_p(R1)
+                    end
+                end
+            end
+    end.
+
+%% Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`).
+% local
+xa_be_x64_trap_scan(Xs, Mx, Framed, Prev) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(Mx, Framed);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            Mx1 = case ((Op =:= 0) andalso is_number(al_nth(1, Ins)) andalso (al_nth(1, Ins) > Mx)) of
+                true -> al_nth(1, Ins);
+                false -> Mx
+            end,
+            Fr1 = case Framed of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((Ins =:= [1, 5, 4]) andalso (Prev =:= [18, 5]))
+            end,
+            xa_be_x64_trap_scan(al_cdr(Xs), Mx1, Fr1, Ins)
+    end.
+
+%% Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched.
+% local
+xa_be_x64_trap_redir(Xs, StubLbl, Hit, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Hit);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (((Op =:= 5) orelse (Op =:= 6)) andalso (al_nth(2, Ins) =:= "rt_prim_oob")) of
+                true -> xa_be_x64_trap_redir(al_cdr(Xs), StubLbl, true, al_cons([Op, al_nth(1, Ins), StubLbl], Acc));
+                false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso (al_nth(1, Ins) =:= "rt_prim_oob")) of
+                    true -> xa_be_x64_trap_redir(al_cdr(Xs), StubLbl, true, al_cons([Op, StubLbl], Acc));
+                    false -> xa_be_x64_trap_redir(al_cdr(Xs), StubLbl, Hit, al_cons(Ins, Acc))
+                end
+            end
+    end.
+
+%% Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+%% templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+xa_be_x64_peep_keep_call_trap(Ir, KeepCallTrapP) ->
+    case ((KeepCallTrapP =:= nil orelse KeepCallTrapP =:= []) orelse
+        al_truthy(xa_be_x64_trap_call_only_p(Ir))) of
+        true -> Ir;
+        false ->
+            Sc = xa_be_x64_trap_scan(Ir, 10000, nil, nil),
+            StubLbl = al_wrap((al_car(Sc) + 1)),
+            Framed = al_cdr(Sc),
+            Rd = xa_be_x64_trap_redir(Ir, StubLbl, nil, nil),
+            Stub = case al_truthy(Framed) of
+                true -> [[0, StubLbl], [9, "rt_prim_oob"], [75]];
+                false -> [[0, StubLbl], [18, 5], [1, 5, 4], [9, "rt_prim_oob"], [75]]
+            end,
+            Out = case al_truthy(al_cdr(Rd)) of
+                true -> xa_append_fast(al_car(Rd), Stub);
+                false -> al_car(Rd)
+            end,
+            case al_truthy(xa_be_x64_trap_call_only_p(Out)) of
+                true -> Out;
+                false -> error("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail")
+            end
     end.
 
 %% Alien semantics helpers

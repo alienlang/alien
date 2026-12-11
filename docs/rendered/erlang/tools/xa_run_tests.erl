@@ -1782,6 +1782,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_mod_m4b.aln",
         "src/xa_comp_mod_m4b_b.aln",
         "src/xa_comp_mod_obj.aln",
+        "src/xa_comp_mod_freestanding.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
@@ -3093,6 +3094,22 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "alien-s-freestanding-core",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/alien_s_freestanding_core_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
+            "alien-s-freestanding-e2e",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 
@@ -3302,6 +3319,14 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         EnvS,
         Wd,
         nil
+    ),
+    xrt_cmd_job(
+        "alien-s-lean-extract",
+        "",
+        xrt_aln_script(Repo, "tests/run_alien_s_lean_extract_test.aln", nil),
+        EnvS,
+        Wd,
+        180
     ),
     xrt_mk_job(
         'temp-cmd',
@@ -4031,6 +4056,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "o2-air-midlevel-opt",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2airmid",
+                xrt_aln_script(Repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "x64-uarch-codegen",
             "",
             al_vec([
@@ -4624,7 +4661,7 @@ xrt_cmd_examples(Cfg, Jobs) ->
             al_car(xrt_summary(St))
     end.
 
-%% Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+%% Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 % !caps: (!io !fs !exec !try)
 xrt_cmd_verify(Cfg) ->
     Drc = xrt_ensure_deps(Cfg),
@@ -4643,8 +4680,32 @@ xrt_cmd_verify(Cfg) ->
                     nil
                 ])
             ),
-            St = xrt_run_serial_step(xrt_new_state(nil), Job),
-            al_car(xrt_summary(St))
+            St1 = xrt_run_serial_step(xrt_new_state(nil), Job),
+            AsJob = xrt_mk_job(
+                'verify-cmd',
+                "verify-alien-s-extract",
+                "",
+                al_vec([
+                    maps:get("repo", Cfg, nil),
+                    maps:get("need-cd", Cfg, nil),
+                    maps:get("script-path", Cfg, nil),
+                    ["--alien-s-extract"],
+                    nil
+                ])
+            ),
+            St2 = case al_null(sh:find_lean()) of
+                true ->
+                    xrt_record_step(
+                        St1,
+                        "verify-alien-s-extract",
+                        "",
+                        0,
+                        "[SKIP] verify-alien-s-extract: lean not found\n",
+                        ""
+                    );
+                false -> xrt_run_serial_step(St1, AsJob)
+            end,
+            al_car(xrt_summary(St2))
     end.
 
 %% Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
@@ -4686,8 +4747,32 @@ xrt_cmd_all(Cfg, Jobs) ->
                         ])
                     ),
                     St3 = xrt_run_serial_step(St2, Vjob),
+                    AsJob = xrt_mk_job(
+                        'verify-cmd',
+                        "verify-alien-s-extract",
+                        "",
+                        al_vec([
+                            maps:get("repo", Cfg, nil),
+                            maps:get("need-cd", Cfg, nil),
+                            maps:get("script-path", Cfg, nil),
+                            ["--alien-s-extract"],
+                            nil
+                        ])
+                    ),
+                    St4 = case al_null(sh:find_lean()) of
+                        true ->
+                            xrt_record_step(
+                                St3,
+                                "verify-alien-s-extract",
+                                "",
+                                0,
+                                "[SKIP] verify-alien-s-extract: lean not found\n",
+                                ""
+                            );
+                        false -> xrt_run_serial_step(St3, AsJob)
+                    end,
                     sh:rm_rf(Vdir),
-                    al_car(xrt_summary(St3))
+                    al_car(xrt_summary(St4))
             end
     end.
 

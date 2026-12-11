@@ -359,57 +359,6 @@
             (make-work-buf gu gt store-pos)
             (make-work-buf max-u dtoks store-pos))))))
 
-  ;; Flushes aggregated per-doc buffer w1 into tm, rpost, rpos, dl, drend and advances to doc d+1.
-  (def- flush-doc-and-next ((ctx BuildCtx) (d i64) (dtoks i64) (tot-tok i64) (nt i64) (tblen i64) (np i64) (npos i64)
-                            (ht !i32-vec) (tb !u8-vec) (tm !i32-vec) (dl !i32-vec) (drend !i32-vec)
-                            (rpost !i32-vec) (rpos !i32-vec) (docbuf !i32-vec)
-                            (w1 !i32-vec) (loc-off i64) (pn-off i64)
-                            (other !i32-vec) (is-small bool)) -> (res/Result core/Bm25Index str)
-    (let ((lcnt (i32-vec-ref w1 0)))
-      (cond
-        ((fx> (fx+ np lcnt) (buildctx-max-posts ctx))
-         (res/Err "bm25: posting count exceeds max-postings limit"))
-        ((and (buildctx-store-pos ctx) (fx> (fx+ npos dtoks) (buildctx-max-pos ctx)))
-         (res/Err "bm25: position count exceeds max-positions limit"))
-        (t
-         (let* (((tm1 !i32-vec) (flush-tm w1 loc-off 0 lcnt tm))
-                ((rpost1 !i32-vec) (flush-rpost w1 loc-off lcnt rpost))
-                (rp1 (i32-vec-ref rpost1 0))
-                ((rpos1 !i32-vec) (if (buildctx-store-pos ctx)
-                                    (flush-rpos w1 (fxor (fxshl loc-off 28) pn-off) lcnt npos dtoks rpos)
-                                    rpos))
-                ((dl1 !i32-vec) (i32-vec-set dl d dtoks))
-                ((drend1 !i32-vec) (i32-vec-set drend d rp1)))
-           (if is-small
-             (index-docs-loop ctx (fx+ d 1) (fx+ tot-tok dtoks) nt tblen (fx+ np lcnt)
-                              (if (buildctx-store-pos ctx) (fx+ npos dtoks) npos)
-                              ht tb tm1 dl1 drend1 rpost1 rpos1 docbuf w1 other)
-             (index-docs-loop ctx (fx+ d 1) (fx+ tot-tok dtoks) nt tblen (fx+ np lcnt)
-                              (if (buildctx-store-pos ctx) (fx+ npos dtoks) npos)
-                              ht tb tm1 dl1 drend1 rpost1 rpos1 docbuf other w1)))))))
-
-  ;; Aggregates docbuf[8..8+dtoks) using small L1 work (<=256 tokens) or reusable generation-stamped lwork (>256).
-  (def- finish-doc ((ctx BuildCtx) (d i64) (dtoks i64) (tot-tok i64) (nt i64) (tblen i64) (np i64) (npos i64)
-                    (ht !i32-vec) (tb !u8-vec) (tm !i32-vec) (dl !i32-vec) (drend !i32-vec)
-                    (rpost !i32-vec) (rpos !i32-vec) (docbuf !i32-vec) (work !i32-vec) (lwork !i32-vec)) -> (res/Result core/Bm25Index str)
-    (cond
-      ((fx= dtoks 0)
-       (let* ((rp (i32-vec-ref rpost 0))
-              ((dl1 !i32-vec) (i32-vec-set dl d 0))
-              ((drend1 !i32-vec) (i32-vec-set drend d rp)))
-         (index-docs-loop ctx (fx+ d 1) tot-tok nt tblen np npos ht tb tm dl1 drend1 rpost rpos docbuf work lwork)))
-      ((fx<= dtoks 256)
-       (let (((w1 !i32-vec) (agg-doc docbuf 0 dtoks (fxor (fxshl (fx+ d 1) 27) 511) 0 work)))
-         (flush-doc-and-next ctx d dtoks tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf w1 1032 2056 lwork t)))
-      (t
-       (let* ((max-u (if (fx< dtoks nt) dtoks nt))
-              ((lw0 !i32-vec) (ensure-large-work lwork max-u dtoks (buildctx-store-pos ctx)))
-              (gm (fxor (fxshl (fx+ d 1) 27) (i32-vec-ref lw0 1)))
-              ((lw1 !i32-vec) (agg-doc docbuf 0 dtoks gm 0 lw0))
-              (lo (i32-vec-ref lw1 2))
-              (po (i32-vec-ref lw1 3)))
-         (flush-doc-and-next ctx d dtoks tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf lw1 lo po work nil)))))
-
   ;; Inserts new term bytes (ASCII if is-ascii else raw) into tb, growing tb if needed.
   (def- append-term-bytes ((s str) (lo i64) (hi i64) (is-ascii bool) (tblen i64) (tb !u8-vec)) -> !u8-vec
     (let* ((tblen1 (fx+ tblen (fx- hi lo)))
@@ -440,106 +389,132 @@
           (rehash-ht h4 tb tm 0 (fx- nnslots 1) (i32-vec-make (fxshl nnslots 2) -1)))
         h4)))
 
-  ;; Drives zero-spill ASCII scanning for doc d, handling rare new-term insertions, >8 B tokens, and rehashing.
-  (def- drive-ascii-doc ((ctx BuildCtx) (d i64) (s str) (slen i64) (i i64) (pos0 i64)
+  ;; Computes packed short-ASCII key fields (values alen k0 k1) for a token slice s[lo..hi).
+  (def- short-key-fields ((s str) (lo i64) (hi i64) (is-asc bool) (case-mask i64)) -> (values i64 i64 i64)
+    (let ((wlen (fx- hi lo)))
+      (cond
+        ((and is-asc (fx>= wlen 4) (fx<= wlen 8))
+         (let ((m (if (fx= case-mask 32) 538976288 0)))
+           (values wlen (fxor (bytes-u32-at s lo) m) (fxor (bytes-u32-at s (fx- hi 4)) m))))
+        ((and is-asc (fx>= wlen 1) (fx< wlen 4))
+         (values wlen (pack-short-u8 s lo wlen case-mask) 0))
+        (t (values -1 0 0)))))
+
+  ;; Aggregates >256-token docbuf into reusable generation-stamped lwork.
+  (def- agg-large-doc ((docbuf &i32-vec) (d i64) (dtoks i64) (nt i64) (store-pos bool) (lwork !i32-vec)) -> !i32-vec
+    (let* ((max-u (if (fx< dtoks nt) dtoks nt))
+           ((lw0 !i32-vec) (ensure-large-work lwork max-u dtoks store-pos))
+           (gm (fxor (fxshl (fx+ d 1) 27) (i32-vec-ref lw0 1))))
+      (agg-doc docbuf 0 dtoks gm 0 lw0)))
+
+  ;; Flushes aggregated per-doc buffer wbuf and self-tail-recurses into index-docs-loop at doc d+1.
+  (defmacro flush-doc-step! (ctx d dtoks tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf
+                             wbuf lo po work-next lwork-next)
+    `(let ((lcnt# (i32-vec-ref ,wbuf 0)))
+       (cond
+         ((fx> (fx+ ,np lcnt#) (buildctx-max-posts ,ctx))
+          (res/Err "bm25: posting count exceeds max-postings limit"))
+         ((and (buildctx-store-pos ,ctx) (fx> (fx+ ,npos ,dtoks) (buildctx-max-pos ,ctx)))
+          (res/Err "bm25: position count exceeds max-positions limit"))
+         (t
+          (let* (((tm1# !i32-vec) (flush-tm ,wbuf ,lo 0 lcnt# ,tm))
+                 ((rpost1# !i32-vec) (flush-rpost ,wbuf ,lo lcnt# ,rpost))
+                 (rp1# (i32-vec-ref rpost1# 0))
+                 ((rpos1# !i32-vec) (if (buildctx-store-pos ,ctx)
+                                      (flush-rpos ,wbuf (fxor (fxshl ,lo 28) ,po) lcnt# ,npos ,dtoks ,rpos)
+                                      ,rpos)))
+            (index-docs-loop ,ctx 0 (fx+ ,d 1) "" 0 0 0 nil (fx+ ,tot-tok ,dtoks) ,nt ,tblen (fx+ ,np lcnt#)
+                             (if (buildctx-store-pos ,ctx) (fx+ ,npos ,dtoks) ,npos)
+                             ,ht ,tb tm1# (i32-vec-set ,dl ,d ,dtoks) (i32-vec-set ,drend ,d rp1#)
+                             rpost1# rpos1# ,docbuf ,work-next ,lwork-next))))))
+
+  ;; Single pure self-tail-recursive document+token builder (phases 0=next-doc, 1=ascii, 2=list, 3=finish; O(1) Wasm32 stack).
+  (def- index-docs-loop ((ctx BuildCtx) (phase i64) (d i64) (s str) (slen i64) (i i64) (pos0 i64) (toks (list str))
                          (tot-tok i64) (nt i64) (tblen i64) (np i64) (npos i64)
                          (ht !i32-vec) (tb !u8-vec) (tm !i32-vec) (dl !i32-vec) (drend !i32-vec)
                          (rpost !i32-vec) (rpos !i32-vec) (docbuf !i32-vec) (work !i32-vec)
                          (lwork !i32-vec)) -> (res/Result core/Bm25Index str)
-    (let* ((mp (if (buildctx-store-pos ctx) (buildctx-max-pos ctx) 134217728))
-           (lims (fxor (fxshl mp 26) (fxor (fxshl (buildctx-max-tlen ctx) 13) (buildctx-min-len ctx))))
-           ((db1 !i32-vec) (scan-known-ascii s ht lims i pos0 docbuf))
-           (ps (i32-vec-ref db1 0))
-           (pos (fxshr ps 2))
-           (st (fxand ps 3)))
-      (cond
-        ((fx= st 0)
-         (finish-doc ctx d pos tot-tok nt tblen np npos ht tb tm dl drend rpost rpos db1 work lwork))
-        ((fx= st 2)
-         (res/Err "bm25: position count exceeds max-positions limit"))
-        (t
-         (let* ((lo (i32-vec-ref db1 1))
-                (hi (i32-vec-ref db1 2))
-                (slot0 (i32-vec-ref db1 3))
-                (wlen (fx- hi lo))
-                (nxt (if (fx< hi slen) (fx+ hi 1) hi))
-                (probe-res (if (fx= st 3)
-                             (probe-long s tb tm ht (fxor (fxshl 1 45) (fxor (fxshl lo 16) wlen)) slot0)
-                             (fx- -1 slot0))))
-           (cond
-             ((fx>= probe-res 0)
-              (drive-ascii-doc ctx d s slen nxt (fx+ pos 1) tot-tok nt tblen np npos
-                               ht tb tm dl drend rpost rpos (docbuf-push db1 pos probe-res) work lwork))
-             ((fx>= nt (buildctx-max-terms ctx)) (res/Err "bm25: vocabulary exceeds max-terms limit"))
-             ((fx> (fx+ tblen wlen) (buildctx-max-bytes ctx)) (res/Err "bm25: term bytes exceed max-bytes limit"))
-             (t
-              (let* ((tblen1 (fx+ tblen wlen))
-                     ((tb1 !u8-vec) (append-term-bytes s lo hi t tblen tb))
-                     ((tm1 !i32-vec) (append-term-meta tm nt tblen tblen1))
-                     (alen (if (and (fx>= wlen 1) (fx<= wlen 8)) wlen -1))
-                     (k0 (cond ((and (fx>= wlen 4) (fx<= wlen 8)) (fxor (bytes-u32-at s lo) 538976288))
-                               ((and (fx>= wlen 1) (fx< wlen 4)) (pack-short-u8 s lo wlen 32))
-                               (t 0)))
-                     (k1 (if (and (fx>= wlen 4) (fx<= wlen 8)) (fxor (bytes-u32-at s (fx- hi 4)) 538976288) 0))
-                     ((ht1 !i32-vec) (insert-ht-maybe-rehash ht (fx- -1 probe-res) nt alen k0 k1 tb1 tm1))
-                     ((db2 !i32-vec) (docbuf-push db1 pos nt)))
-                (drive-ascii-doc ctx d s slen nxt (fx+ pos 1)
-                                 tot-tok (fx+ nt 1) tblen1 np npos ht1 tb1 tm1 dl drend rpost rpos db2 work lwork)))))))))
-
-  ;; General token-list ingestion loop for Unicode text, stemming, or stopword filtering.
-  (def- drive-list-doc ((ctx BuildCtx) (d i64) (toks (list str)) (pos i64)
-                        (tot-tok i64) (nt i64) (tblen i64) (np i64) (npos i64)
-                        (ht !i32-vec) (tb !u8-vec) (tm !i32-vec) (dl !i32-vec) (drend !i32-vec)
-                        (rpost !i32-vec) (rpos !i32-vec) (docbuf !i32-vec) (work !i32-vec)
-                        (lwork !i32-vec)) -> (res/Result core/Bm25Index str)
     (cond
-      ((null toks)
-       (finish-doc ctx d pos tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork))
-      ((and (buildctx-store-pos ctx) (fx>= pos (buildctx-max-pos ctx)))
-       (res/Err "bm25: position count exceeds max-positions limit"))
-      (t
-       (let* ((w (car toks))
-              (rest (cdr toks))
-              (wlen (len w))
-              (mask (fx- (fxshr (i32-vec-len ht) 2) 1))
-              (is-short-asc (and (fx>= wlen 1) (fx<= wlen 8) (fx>= (bytes-find-non-ascii w 0) wlen)))
-              (k0 (cond ((and is-short-asc (fx>= wlen 4)) (bytes-u32-at w 0))
-                        (is-short-asc (pack-short-u8 w 0 wlen 0))
-                        (t 0)))
-              (k1 (if (and is-short-asc (fx>= wlen 4)) (bytes-u32-at w (fx- wlen 4)) 0))
-              (res (if is-short-asc
-                     (probe-fast ht wlen k0 k1 (fxand (hash-short wlen k0 k1) mask))
-                     (probe-long w tb tm ht wlen (fxand (tok/hash-bytes-str w 0 wlen) mask)))))
+      ((fx= phase 0)
+       (if (fx>= d (buildctx-nd ctx))
+         (finalize-index (buildctx-cfg ctx) (buildctx-nd ctx) tot-tok nt tblen np npos
+                         (buildctx-store-pos ctx) tb tm dl drend rpost rpos)
+         (let* ((doc (vec-ref (buildctx-docs ctx) d))
+                (dlen (len doc)))
+           (if (and (buildctx-fast-ascii ctx) (fx>= (bytes-find-non-ascii doc 0) dlen))
+             (index-docs-loop ctx 1 d doc dlen 0 0 nil tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork)
+             (index-docs-loop ctx 2 d "" 0 0 0 (tok/tokenize-opts doc (core/bm25config-tok-opts (buildctx-cfg ctx)))
+                              tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork)))))
+      ((fx= phase 1)
+       (let* ((mp (if (buildctx-store-pos ctx) (buildctx-max-pos ctx) 134217728))
+              (lims (fxor (fxshl mp 26) (fxor (fxshl (buildctx-max-tlen ctx) 13) (buildctx-min-len ctx))))
+              ((db1 !i32-vec) (scan-known-ascii s ht lims i pos0 docbuf))
+              (ps (i32-vec-ref db1 0))
+              (pos (fxshr ps 2))
+              (st (fxand ps 3)))
          (cond
-           ((fx>= res 0)
-            (drive-list-doc ctx d rest (fx+ pos 1) tot-tok nt tblen np npos
-                            ht tb tm dl drend rpost rpos (docbuf-push docbuf pos res) work lwork))
-           ((fx>= nt (buildctx-max-terms ctx)) (res/Err "bm25: vocabulary exceeds max-terms limit"))
-           ((fx> (fx+ tblen wlen) (buildctx-max-bytes ctx)) (res/Err "bm25: term bytes exceed max-bytes limit"))
+           ((fx= st 0)
+            (index-docs-loop ctx 3 d "" 0 0 pos nil tot-tok nt tblen np npos ht tb tm dl drend rpost rpos db1 work lwork))
+           ((fx= st 2) (res/Err "bm25: position count exceeds max-positions limit"))
            (t
-            (let* ((tblen1 (fx+ tblen wlen))
-                   ((tb1 !u8-vec) (append-term-bytes w 0 wlen nil tblen tb))
-                   ((tm1 !i32-vec) (append-term-meta tm nt tblen tblen1))
-                   (alen (if is-short-asc wlen -1))
-                   ((ht1 !i32-vec) (insert-ht-maybe-rehash ht (fx- -1 res) nt alen k0 k1 tb1 tm1))
-                   ((db1 !i32-vec) (docbuf-push docbuf pos nt)))
-              (drive-list-doc ctx d rest (fx+ pos 1) tot-tok (fx+ nt 1) tblen1 np npos
-                              ht1 tb1 tm1 dl drend rpost rpos db1 work lwork))))))))
-
-  ;; Main document loop dispatching ASCII fast path vs Unicode/stemmed path, then finalizing CSR layout.
-  (def- index-docs-loop ((ctx BuildCtx) (d i64) (tot-tok i64) (nt i64) (tblen i64) (np i64) (npos i64)
-                         (ht !i32-vec) (tb !u8-vec) (tm !i32-vec) (dl !i32-vec) (drend !i32-vec)
-                         (rpost !i32-vec) (rpos !i32-vec) (docbuf !i32-vec) (work !i32-vec)
-                         (lwork !i32-vec)) -> (res/Result core/Bm25Index str)
-    (if (fx>= d (buildctx-nd ctx))
-      (finalize-index (buildctx-cfg ctx) (buildctx-nd ctx) tot-tok nt tblen np npos
-                      (buildctx-store-pos ctx) tb tm dl drend rpost rpos)
-      (let* ((doc (vec-ref (buildctx-docs ctx) d))
-             (dlen (len doc)))
-        (if (and (buildctx-fast-ascii ctx) (fx>= (bytes-find-non-ascii doc 0) dlen))
-          (drive-ascii-doc ctx d doc dlen 0 0 tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork)
-          (let ((toks (tok/tokenize-opts doc (core/bm25config-tok-opts (buildctx-cfg ctx)))))
-            (drive-list-doc ctx d toks 0 tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork))))))
+            (let* ((lo (i32-vec-ref db1 1)) (hi (i32-vec-ref db1 2)) (slot0 (i32-vec-ref db1 3))
+                   (wlen (fx- hi lo)) (nxt (if (fx< hi slen) (fx+ hi 1) hi))
+                   (pres (if (fx= st 3) (probe-long s tb tm ht (fxor (fxshl 1 45) (fxor (fxshl lo 16) wlen)) slot0) (fx- -1 slot0))))
+              (cond
+                ((fx>= pres 0)
+                 (index-docs-loop ctx 1 d s slen nxt (fx+ pos 1) nil tot-tok nt tblen np npos
+                                  ht tb tm dl drend rpost rpos (docbuf-push db1 pos pres) work lwork))
+                ((fx>= nt (buildctx-max-terms ctx)) (res/Err "bm25: vocabulary exceeds max-terms limit"))
+                ((fx> (fx+ tblen wlen) (buildctx-max-bytes ctx)) (res/Err "bm25: term bytes exceed max-bytes limit"))
+                (t
+                 (bind ((alen i64) (k0 i64) (k1 i64)) (short-key-fields s lo hi t 32)
+                   (let* ((tblen1 (fx+ tblen wlen))
+                          ((tb1 !u8-vec) (append-term-bytes s lo hi t tblen tb))
+                          ((tm1 !i32-vec) (append-term-meta tm nt tblen tblen1))
+                          ((ht1 !i32-vec) (insert-ht-maybe-rehash ht (fx- -1 pres) nt alen k0 k1 tb1 tm1)))
+                     (index-docs-loop ctx 1 d s slen nxt (fx+ pos 1) nil tot-tok (fx+ nt 1) tblen1 np npos
+                                      ht1 tb1 tm1 dl drend rpost rpos (docbuf-push db1 pos nt) work lwork))))))))))
+      ((fx= phase 2)
+       (cond
+         ((null toks)
+          (index-docs-loop ctx 3 d "" 0 0 pos0 nil tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf work lwork))
+         ((and (buildctx-store-pos ctx) (fx>= pos0 (buildctx-max-pos ctx)))
+          (res/Err "bm25: position count exceeds max-positions limit"))
+         (t
+          (let* ((w (car toks)) (rest (cdr toks)) (wlen (len w))
+                 (mask (fx- (fxshr (i32-vec-len ht) 2) 1))
+                 (is-sa (and (fx>= wlen 1) (fx<= wlen 8) (fx>= (bytes-find-non-ascii w 0) wlen))))
+            (bind ((alen i64) (k0 i64) (k1 i64)) (short-key-fields w 0 wlen is-sa 0)
+              (let ((res (if is-sa
+                           (probe-fast ht wlen k0 k1 (fxand (hash-short wlen k0 k1) mask))
+                           (probe-long w tb tm ht wlen (fxand (tok/hash-bytes-str w 0 wlen) mask)))))
+                (cond
+                  ((fx>= res 0)
+                   (index-docs-loop ctx 2 d "" 0 0 (fx+ pos0 1) rest tot-tok nt tblen np npos
+                                    ht tb tm dl drend rpost rpos (docbuf-push docbuf pos0 res) work lwork))
+                  ((fx>= nt (buildctx-max-terms ctx)) (res/Err "bm25: vocabulary exceeds max-terms limit"))
+                  ((fx> (fx+ tblen wlen) (buildctx-max-bytes ctx)) (res/Err "bm25: term bytes exceed max-bytes limit"))
+                  (t
+                   (let* ((tblen1 (fx+ tblen wlen))
+                          ((tb1 !u8-vec) (append-term-bytes w 0 wlen nil tblen tb))
+                          ((tm1 !i32-vec) (append-term-meta tm nt tblen tblen1))
+                          ((ht1 !i32-vec) (insert-ht-maybe-rehash ht (fx- -1 res) nt alen k0 k1 tb1 tm1)))
+                     (index-docs-loop ctx 2 d "" 0 0 (fx+ pos0 1) rest tot-tok (fx+ nt 1) tblen1 np npos
+                                      ht1 tb1 tm1 dl drend rpost rpos (docbuf-push docbuf pos0 nt) work lwork))))))))))
+      (t
+       (cond
+         ((fx= pos0 0)
+          (let ((rp (i32-vec-ref rpost 0)))
+            (index-docs-loop ctx 0 (fx+ d 1) "" 0 0 0 nil tot-tok nt tblen np npos
+                             ht tb tm (i32-vec-set dl d 0) (i32-vec-set drend d rp) rpost rpos docbuf work lwork)))
+         ((fx<= pos0 256)
+          (let (((w1 !i32-vec) (agg-doc docbuf 0 pos0 (fxor (fxshl (fx+ d 1) 27) 511) 0 work)))
+            (flush-doc-step! ctx d pos0 tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf w1 1032 2056 w1 lwork)))
+         (t
+          (let* (((lw1 !i32-vec) (agg-large-doc docbuf d pos0 nt (buildctx-store-pos ctx) lwork))
+                 (lo (i32-vec-ref lw1 2))
+                 (po (i32-vec-ref lw1 3)))
+            (flush-doc-step! ctx d pos0 tot-tok nt tblen np npos ht tb tm dl drend rpost rpos docbuf lw1 lo po work lw1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Finalization: worst-case O(V log V) heapsort + zero-dest typed CSR scatter
@@ -746,7 +721,7 @@
                                       (lim/searchlimits-max-bytes sl)))
                   ((rpost0 !i32-vec) (i32-vec-set (i32-vec-make est-rp 0) 0 1))
                   ((work0 !i32-vec) (make-work-buf 256 256 store-pos)))
-             (index-docs-loop ctx 0 0 0 0 0 0
+             (index-docs-loop ctx 0 0 "" 0 0 0 nil 0 0 0 0 0
                               (i32-vec-make (fxshl 1024 2) -1)
                               (u8-vec-make 8192 0)
                               (i32-vec-make (fxshl 512 2) 0)

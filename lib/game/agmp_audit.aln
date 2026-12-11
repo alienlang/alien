@@ -229,17 +229,17 @@
            (skip-locals b (fx+ p 1) end (fx- rem 1) tot1))
           (t -1)))))
 
-  ;; Matches the exact canonical fuel-decrement-and-return sequence at `pos`; returns next-pos or -1.
-  (def- match-fuel-check ((b str) (pos i64) (end i64) (wmax i64)) -> i64
+  ;; Matches the exact canonical fuel-decrement-and-return sequence at `pos`; returns (w . next-pos) or (0 . -1).
+  (def- match-fuel-check ((b str) (pos i64) (end i64) (wmax i64)) -> (pair i64 i64)
     (if (or (fx> (fx+ pos 16) end)
             (not (fx= (byte b pos) 35)) (not (fx= (byte b (fx+ pos 1)) 0))
             (not (fx= (byte b (fx+ pos 2)) 65)))
-      -1
+      (cons 0 -1)
       (let* ((rs (read-sleb32 b (fx+ pos 3) end))
              (w (car rs))
              (p (cdr rs)))
         (cond
-          ((or (fx< p 0) (fx< w 1) (fx> w wmax) (fx> (fx+ p 14) end)) -1)
+          ((or (fx< p 0) (fx< w 1) (fx> w wmax) (fx> (fx+ p 14) end)) (cons 0 -1))
           ((and (fx= (byte b p) 107)            ;; i32.sub
                 (fx= (byte b (fx+ p 1)) 36)     ;; global.set 0
                 (fx= (byte b (fx+ p 2)) 0)
@@ -254,135 +254,197 @@
                 (fx= (byte b (fx+ p 11)) 118)
                 (fx= (byte b (fx+ p 12)) 15)    ;; return
                 (fx= (byte b (fx+ p 13)) 11)) ;; end
-           (fx+ p 14))
-          (t -1)))))
+           (cons w (fx+ p 14)))
+          (t (cons 0 -1))))))
 
-  ;; Audits `i32.const` plus an optional immediately following `global.set` (prologue/epilogue reset only).
-  (def- audit-i32-const ((b str) (p1 i64) (end i64) (func-idx i64)
-                         (depth i64) (lmask i64) (fmask i64) (imask i64) (resets i64) (nc i64)) -> bool
+  ;; Smaller of two fixnums for pessimistic credit joins.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Pack (op-credit in [0..1024], helper-call-credit in [0..64]) into one fixnum.
+  (def- pack-cr ((ops i64) (hc i64)) -> i64 (fxor (fxshl ops 8) hc))
+  ;; Unpack op-credit from packed credit word.
+  (def- un-ops ((cr i64)) -> i64 (fxshr cr 8))
+  ;; Unpack helper-call-credit from packed credit word.
+  (def- un-hc ((cr i64)) -> i64 (fxand cr 255))
+  ;; Component-wise minimum of two packed credit words (pessimistic control-flow join).
+  (def- min-cr ((a i64) (b i64)) -> i64 (pack-cr (min2 (un-ops a) (un-ops b)) (min2 (un-hc a) (un-hc b))))
+  ;; Credit amortized op (+32*w, cap 1024) and helper-call (+w, cap 64) allowance on a canonical fuel check.
+  (def- add-cr ((cr i64) (w i64)) -> i64
+    (let* ((op-add (if (fx> w 32) 1024 (fx* w 32)))
+           (hc-add (if (fx> w 64) 64 w)))
+      (pack-cr (min2 1024 (fx+ (un-ops cr) op-add)) (min2 64 (fx+ (un-hc cr) hc-add)))))
+  ;; Spend one metered opcode (or return cr unchanged outside loops/non-exported user funcs); -1 on exhaustion.
+  (def- spend-op ((metered bool) (cr i64)) -> i64
+    (cond
+      ((not metered) cr)
+      ((fx<= (un-ops cr) 0) -1)
+      (t (pack-cr (fx- (un-ops cr) 1) (un-hc cr)))))
+  ;; Spend one metered helper call (1 op + 1 helper-call credit); -1 on exhaustion.
+  (def- spend-hc ((metered bool) (cr i64)) -> i64
+    (cond
+      ((not metered) cr)
+      ((or (fx<= (un-ops cr) 0) (fx<= (un-hc cr) 0)) -1)
+      (t (pack-cr (fx- (un-ops cr) 1) (fx- (un-hc cr) 1)))))
+  ;; Update the d-th control frame's branch-exit minimum credit (depth <= 58).
+  (def- bstk-br ((stk (list (pair i64 i64))) (d i64) (cr i64)) -> (list (pair i64 i64))
+    (cond
+      ((null stk) stk)
+      ((fx= d 0)
+       (let* ((fr (car stk)) (old (cdr fr)) (nv (if (fx< old 0) cr (min-cr old cr))))
+         (cons (cons (car fr) nv) (cdr stk))))
+      (t (cons (car stk) (bstk-br (cdr stk) (fx- d 1) cr)))))
+
+  ;; Audits `i32.const` plus an optional immediately following `global.set` (prologue/epilogue reset only);
+  ;; returns (next-pos . next-resets) or (-1 . 0) on reject.
+  (def- step-i32-const ((b str) (p1 i64) (end i64) (func-idx i64) (depth i64) (lmask i64) (resets i64)) -> (pair i64 i64)
     (let* ((rs (read-sleb32 b p1 end))
            (val (car rs))
            (np (cdr rs)))
       (cond
-        ((fx< np 0) nil)
+        ((fx< np 0) (cons -1 0))
         ((and (fx< (fx+ np 1) end) (fx= (byte b np) 36))
          (let* ((rg (read-uleb b (fx+ np 1) end))
                 (g (car rg))
                 (gp (cdr rg)))
            (cond
-             ((or (fx< g 0) (fx>= g 4)) nil)
+             ((or (fx< g 0) (fx>= g 4)) (cons -1 0))
              ((fx= g 0)
               (if (and (fx>= func-idx 7) (fx= lmask 0) (fx< resets 16) (fx< (fxand resets 3) 2)
                        (fx>= val 1) (fx<= val 250000))
-                (audit-opcodes b gp end func-idx depth lmask fmask imask
-                  (fxor (fx+ resets 1) (if (fx= depth 0) 4 0)) nc)
-                nil))
-             ((and (fx>= func-idx 7) (fx= lmask 0) (fx= val 0))
-              (audit-opcodes b gp end func-idx depth lmask fmask imask resets nc))
-             ((fx< func-idx 7)
-              (audit-opcodes b gp end func-idx depth lmask fmask imask resets nc))
-             (t nil))))
-        (t (audit-opcodes b np end func-idx depth lmask fmask imask resets nc)))))
+                (cons gp (fxor (fx+ resets 1) (if (fx= depth 0) 4 0)))
+                (cons -1 0)))
+             ((and (fx>= func-idx 7) (fx= lmask 0) (fx= val 0)) (cons gp resets))
+             ((fx< func-idx 7) (cons gp resets))
+             (t (cons -1 0)))))
+        (t (cons np resets)))))
 
-  ;; Closed MVP opcode allowlist walker with zero-alloc bitmask control stack & loop fuel enforcement.
+  ;; Closed MVP opcode allowlist walker with control-stack, loop fuel, and amortized per-fuel op/helper-call credit checks.
   (def- audit-opcodes ((b str) (pos i64) (end i64) (func-idx i64)
-                       (depth i64) (lmask i64) (fmask i64) (imask i64) (resets i64) (nc i64)) -> bool
+                       (depth i64) (lmask i64) (fmask i64) (imask i64) (resets i64) (nc i64)
+                       (cr i64) (bstk (list (pair i64 i64)))) -> bool
     (if (fx>= pos end)
       nil
-      (let ((op (byte b pos))
-            (p1 (fx+ pos 1)))
+      (let* ((op (byte b pos))
+             (p1 (fx+ pos 1))
+             (met (or (not (fx= lmask 0)) (and (fx>= func-idx 7) (fx>= resets 16)))))
         (cond
-          ;; end(11): pops control frame or closes function body cleanly at exact `end`
+          ;; end(11): pops control frame (merging branch/skipped-if credits pessimistically) or closes body cleanly
           ((fx= op 11)
            (if (fx= depth 0)
              (fx= p1 end)
-             (audit-opcodes b p1 end func-idx (fx- depth 1) (fxshr lmask 1) (fxshr fmask 1) (fxshr imask 1) resets nc)))
-          ;; else(5): only inside an active `if` then-branch (at most once)
+             (let* ((fr (car bstk)) (ent (car fr)) (brm (cdr fr))
+                    (is-loop (fx= (fxand lmask 1) 1))
+                    (no-else (fx= (fxand imask 1) 1))
+                    (cr1 (cond
+                           (is-loop cr)
+                           (no-else (min-cr cr (if (fx< brm 0) ent (min-cr ent brm))))
+                           ((fx< brm 0) cr)
+                           (t (min-cr cr brm)))))
+               (audit-opcodes b p1 end func-idx (fx- depth 1) (fxshr lmask 1) (fxshr fmask 1) (fxshr imask 1) resets nc cr1 (cdr bstk)))))
+          ;; else(5): only inside an active `if` then-branch (at most once); saves then-exit credit and restores entry credit
           ((fx= op 5)
            (if (and (fx> depth 0) (fx= (fxand imask 1) 1))
-             (audit-opcodes b p1 end func-idx depth lmask fmask (fxand imask -2) resets nc)
+             (let* ((fr (car bstk)) (ent (car fr)) (brm (cdr fr))
+                    (brm1 (if (fx< brm 0) cr (min-cr cr brm))))
+               (audit-opcodes b p1 end func-idx depth lmask fmask (fxand imask -2) resets nc ent (cons (cons ent brm1) (cdr bstk))))
              nil))
+          ;; global.get(35): detect canonical fuel-decrement block on g0 (replenishing credit), else allow valid g0..g3 read
+          ((fx= op 35)
+           (let* ((fc (if (fx>= func-idx 7) (match-fuel-check b pos end 250000) (cons 0 -1)))
+                  (fw (car fc)) (fp (cdr fc)))
+             (cond
+               ((and (fx>= fp 0) (fx< resets 4)) nil)
+               ((fx>= fp 0)
+                (let ((fmask1 (if (and (fx> depth 0) (fx= (fxand lmask 1) 1)) (fxor fmask 1) fmask)))
+                  (audit-opcodes b fp end func-idx depth lmask fmask1 imask resets nc (add-cr cr fw) bstk)))
+               (t
+                (let ((ru (read-uleb b p1 end)) (cr1 (spend-op met cr)))
+                  (if (or (fx< cr1 0) (fx< (car ru) 0) (fx>= (car ru) 4))
+                    nil
+                    (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc cr1 bstk)))))))
           ;; 0-immediate control/value ops: nop(1), return(15), drop(26), select(27)
           ((or (fx= op 1) (fx= op 15) (fx= op 26) (fx= op 27))
-           (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc))
+           (let ((cr1 (spend-op met cr)))
+             (if (fx< cr1 0) nil (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; block(2), loop(3), if(4) + 1-byte blocktype (0x40, 0x7c..0x7f), max depth 58
           ((or (fx= op 2) (fx= op 3) (fx= op 4))
-           (if (or (fx>= p1 end) (fx>= depth 58) (and (fx= op 3) (fx< func-idx 7)))
-             nil
-             (let ((bt (byte b p1)))
-               (if (or (fx= bt 64) (valtype-ok? bt))
-                 (audit-opcodes b (fx+ p1 1) end func-idx (fx+ depth 1)
-                   (if (fx= op 3) (fxor (fxshl lmask 1) 1) (fxshl lmask 1))
-                   (fxshl fmask 1)
-                   (if (fx= op 4) (fxor (fxshl imask 1) 1) (fxshl imask 1))
-                   resets nc)
-                 nil))))
+           (let ((cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx>= p1 end) (fx>= depth 58) (and (fx= op 3) (fx< func-idx 7)))
+               nil
+               (let ((bt (byte b p1)))
+                 (if (or (fx= bt 64) (valtype-ok? bt))
+                   (let ((cr-in (if (and (fx= op 3) (not met)) (pack-cr 8 0) cr1)))
+                     (audit-opcodes b (fx+ p1 1) end func-idx (fx+ depth 1)
+                       (if (fx= op 3) (fxor (fxshl lmask 1) 1) (fxshl lmask 1))
+                       (fxshl fmask 1)
+                       (if (fx= op 4) (fxor (fxshl imask 1) 1) (fxshl imask 1))
+                       resets nc cr-in (cons (cons cr-in -1) bstk)))
+                   nil)))))
           ;; br(12), br_if(13): check depth bounds; any back-edge to a loop MUST already be fueled!
           ((or (fx= op 12) (fx= op 13))
-           (let* ((ru (read-uleb b p1 end))
-                  (d (car ru)))
+           (let* ((ru (read-uleb b p1 end)) (d (car ru)) (cr1 (spend-op met cr)))
              (cond
-               ((or (fx< d 0) (fx> d depth)) nil)
+               ((or (fx< cr1 0) (fx< d 0) (fx> d depth)) nil)
                ((and (fx< d depth) (fx= (fxand (fxshr lmask d) 1) 1)
                      (fx= (fxand (fxshr fmask d) 1) 0))
                 nil)
-               (t (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc)))))
-          ;; call(16): strictly acyclic target < func-idx; agmp_mutate calls user funcs only after its depth-0 reset
+               (t
+                (let ((bstk1 (if (and (fx< d depth) (fx= (fxand (fxshr lmask d) 1) 0))
+                               (bstk-br bstk d cr1) bstk)))
+                  (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc cr1 bstk1))))))
+          ;; call(16): strictly acyclic target < func-idx; metered helper calls spend 1 helper-call credit
           ((fx= op 16)
-           (let ((ru (read-uleb b p1 end)))
-             (if (or (fx< (car ru) 0) (fx>= (car ru) func-idx)
-                     (and (fx< func-idx 7) (not (fx= (car ru) 0)))
-                     (and (fx>= (car ru) 7) (fx< resets 4))
-                     (and (fx< (car ru) 7) (fx>= nc (if (fx< func-idx 7) 8 1024))))
+           (let* ((ru (read-uleb b p1 end))
+                  (tgt (car ru))
+                  (cr1 (if (fx< tgt 7) (spend-hc met cr) (spend-op met cr))))
+             (if (or (fx< cr1 0) (fx< tgt 0) (fx>= tgt func-idx)
+                     (and (fx< func-idx 7) (not (fx= tgt 0)))
+                     (and (fx>= tgt 7) (fx< resets 4))
+                     (and (fx< tgt 7) (fx>= nc (if (fx< func-idx 7) 8 1024))))
                nil
                (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets
-                 (if (fx< (car ru) 7) (fx+ nc 1) nc)))))
+                 (if (fx< tgt 7) (fx+ nc 1) nc) cr1 bstk))))
           ;; local.get/set/tee(32..34)
           ((and (fx>= op 32) (fx<= op 34))
-           (let ((ru (read-uleb b p1 end)))
-             (if (fx< (car ru) 0) nil (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc))))
-          ;; global.get(35): detect canonical fuel-decrement block on g0, else allow valid g0..g3 read
-          ((fx= op 35)
-           (let ((fc (if (fx>= func-idx 7) (match-fuel-check b pos end 250000) -1)))
-             (cond
-               ((and (fx>= fc 0) (fx< resets 4)) nil) ;; agmp_mutate fuel use before its depth-0 g0 reset
-               ((fx>= fc 0)
-                (let ((fmask1 (if (and (fx> depth 0) (fx= (fxand lmask 1) 1)) (fxor fmask 1) fmask)))
-                  (audit-opcodes b fc end func-idx depth lmask fmask1 imask resets nc)))
-               (t
-                (let ((ru (read-uleb b p1 end)))
-                  (if (or (fx< (car ru) 0) (fx>= (car ru) 4))
-                    nil
-                    (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc)))))))
+           (let ((ru (read-uleb b p1 end)) (cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx< (car ru) 0)) nil
+               (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; standalone global.set(36): never allowed on g0, and only on g1..g3 in loop-free helpers 0..6
           ((fx= op 36)
-           (let ((ru (read-uleb b p1 end)))
-             (if (or (fx>= func-idx 7) (fx< (car ru) 1) (fx>= (car ru) 4))
+           (let ((ru (read-uleb b p1 end)) (cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx>= func-idx 7) (fx< (car ru) 1) (fx>= (car ru) 4))
                nil
-               (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc))))
-          ;; mem load/store (40..62) + align ULEB <= 3 + offset ULEB (rejects memory.size 63 & memory.grow 64!);
-          ;; align bit 6 is the multi-memory memidx flag: the engine then reads one more ULEB than this walk
+               (audit-opcodes b (cdr ru) end func-idx depth lmask fmask imask resets nc cr1 bstk))))
+          ;; mem load/store (40..62) + align ULEB <= 3 + offset ULEB (rejects memory.size 63 & memory.grow 64!)
           ((and (fx>= op 40) (fx<= op 62))
-           (let ((ra (read-uleb b p1 end)))
-             (if (or (fx< (car ra) 0) (fx> (car ra) 3)) nil
+           (let ((ra (read-uleb b p1 end)) (cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx< (car ra) 0) (fx> (car ra) 3)) nil
                (let ((ro (read-uleb b (cdr ra) end)))
                  (if (fx< (car ro) 0) nil
-                   (audit-opcodes b (cdr ro) end func-idx depth lmask fmask imask resets nc))))))
+                   (audit-opcodes b (cdr ro) end func-idx depth lmask fmask imask resets nc cr1 bstk))))))
           ;; i32.const (65) + validated SLEB32 (+ checked prologue/epilogue reset)
-          ((fx= op 65) (audit-i32-const b p1 end func-idx depth lmask fmask imask resets nc))
+          ((fx= op 65)
+           (let ((sr (step-i32-const b p1 end func-idx depth lmask resets)) (cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx< (car sr) 0)) nil
+               (audit-opcodes b (car sr) end func-idx depth lmask fmask imask (cdr sr) nc cr1 bstk))))
           ;; i64.const (66) + strict SLEB64
           ((fx= op 66)
-           (let ((np (skip-sleb64 b p1 end 0)))
-             (if (fx< np 0) nil (audit-opcodes b np end func-idx depth lmask fmask imask resets nc))))
+           (let ((np (skip-sleb64 b p1 end 0)) (cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx< np 0)) nil
+               (audit-opcodes b np end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; f32.const (67) + 4 bytes
           ((fx= op 67)
-           (if (fx> (fx+ p1 4) end) nil (audit-opcodes b (fx+ p1 4) end func-idx depth lmask fmask imask resets nc)))
+           (let ((cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx> (fx+ p1 4) end)) nil
+               (audit-opcodes b (fx+ p1 4) end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; f64.const (68) + 8 bytes
           ((fx= op 68)
-           (if (fx> (fx+ p1 8) end) nil (audit-opcodes b (fx+ p1 8) end func-idx depth lmask fmask imask resets nc)))
+           (let ((cr1 (spend-op met cr)))
+             (if (or (fx< cr1 0) (fx> (fx+ p1 8) end)) nil
+               (audit-opcodes b (fx+ p1 8) end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; Pure scalar numeric ops (69..191)
           ((and (fx>= op 69) (fx<= op 191))
-           (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc))
+           (let ((cr1 (spend-op met cr)))
+             (if (fx< cr1 0) nil (audit-opcodes b p1 end func-idx depth lmask fmask imask resets nc cr1 bstk))))
           ;; Everything else REJECTED fail-closed
           (t nil)))))
 
@@ -401,10 +463,10 @@
             (cond
               ((or (fx< code-start 0) (fx>= code-start bend)) nil)
               ((and (fx< idx 7) (fx> bsz (if (fx= idx 0) 256 512))) nil)
-              ((and (fx>= idx 7) (not (fx= idx xidx)) (fx< (match-fuel-check b code-start bend 4096) 0)) nil)
+              ((and (fx>= idx 7) (not (fx= idx xidx)) (fx< (cdr (match-fuel-check b code-start bend 4096)) 0)) nil)
               ;; resets: agmp_mutate = reset count (bits 0-1) + bit 2 once a depth-0 reset ran; others 16 (none);
-              ;; the last arg counts calls to helpers f0..f6 (<= 8 in a helper, <= 1,024 in a user function)
-              ((audit-opcodes b code-start bend idx 0 0 0 0 (if (fx= idx xidx) 0 16) 0)
+              ;; the last args track helper-call count, packed op/helper credits, and control-frame credit stack
+              ((audit-opcodes b code-start bend idx 0 0 0 0 (if (fx= idx xidx) 0 16) 0 0 nil)
                (audit-code-loop b bend end (fx+ idx 1) cnt xidx))
               (t nil)))))))
 

@@ -1,23 +1,17 @@
-;;; examples/alienpic/playground/ml_wasm.aln -- Browser wasm32-web Alien-ML Training & Inference Engine
-;;; Runs real pure Alien-ML (ml.{tensor,ops,autograd,nn,optim,recsys,recsys_models,math_pure})
-;;; and ALNM1 kind=1 binary checkpoints directly inside playground_ml_worker.mjs:
+;;; examples/alienpic/playground/ml_wasm.aln -- Browser wasm32-web Alien-ML Flat f32-vec Engine
+;;; 100% pure-Alien flat f32-vec forward, exact reverse-mode backprop, AdamW/SGD, tie-aware ROC-AUC,
+;;; and ALNM1 kind=1 binary checkpoints running directly inside playground_ml_worker.mjs:
+;;;   - Zero dependency on ml.{tensor,ops,autograd,nn,optim,recsys_models} or parse-lisp
+;;;   - Cross-target verified against native ml.autograd + ml.recsys_models + ml.optim via
+;;;     examples/alienpic/playground/native_oracle.aln --ml-parity across dcnv2, mlp & linear
+;;;     (loss < 1e-6, SGD weights < 1e-6, AdamW weights < 5e-4)
 ;;;   - Live model.aln parser & bounds validator (matching ALNM1 metadata bounds)
-;;;   - Real reverse-mode AD mini-batch training steps (DCNv2 / MLP / Linear + AdamW / SGD)
-;;;   - Offline evaluation with exact ROC-AUC, BCE LogLoss, Accuracy & explicit heuristic baselines
 ;;;   - Online candidate scoring directly from GET /api/feed?candidates=1 JSON (zero train/serve skew)
-;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_ml.wasm
 
 (import result :as res)
 (import crypto :as crypto)
 (import json :as json)
 (import ml.math_pure :as mp)
-(import ml.tensor :as ten)
-(import ml.ops :as ops)
-(import ml.autograd :as ag)
-(import ml.nn :as nn)
-(import ml.optim :as opt)
-(import ml.recsys :as rec)
-(import ml.recsys_models :as rm)
 (import alnm_codec :as alnm)
 
 ;; Hard request envelope cap (16 MiB).
@@ -35,8 +29,16 @@
   (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}"))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Live-Editable model.aln Parser & Validator
+;; 1. Zero-Dependency model.aln S-Expression Reader & Bounds Validator
 ;; ---------------------------------------------------------------------------
+
+;; Typed S-expression node for live-editable model.aln configuration files.
+(data MExpr
+  (MInt (v i64))
+  (MFlt (v f64))
+  (MStr (v str))
+  (MSym (v str))
+  (MList (xs (list MExpr))))
 
 ;; Parsed live model.aln configuration.
 (struct ModelSpec
@@ -54,210 +56,840 @@
 (def- default-model-spec () -> ModelSpec
   (make-modelspec "dcnv2" 1 (list 12 6) "adamw" 0.035 10 48 480 (list 1 1 1 1 1 1 1 1)))
 
-;; Convert symbol or string atom to printable name.
-(def- atom-str ((x any)) -> str
-  (cond ((symbolp x) (str x)) ((stringp x) x) (t "")))
+;; Skip ASCII whitespace and ';' comments.
+(def- m-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (m-skip-ws s (fx+ i 1) n))
+        ((fx= b 59)
+         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0) n (m-skip-ws s (fx+ nl 1) n))))
+        (t i)))))
+
+;; Scan end of atom token until whitespace or delimiter.
+(def- m-atom-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59))
+        i
+        (m-atom-end s (fx+ i 1) n)))))
+
+;; Check whether tok[i..n) is all decimal digits.
+(def- m-digits-p ((tok str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((b (byte tok i))) (and (fx>= b 48) (fx<= b 57))) (m-digits-p tok (fx+ i 1) n))
+    (t nil)))
+
+;; Fold unsigned decimal digits into i64 (capped against overflow).
+(def- m-parse-uint ((tok str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (m-parse-uint tok (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte tok i) 48)))))
+
+;; Find exponent marker 'e' or 'E' in tok[i..n), or -1 if absent.
+(def- m-find-exp ((tok str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((let ((b (byte tok i))) (or (fx= b 101) (fx= b 69))) i)
+    (t (m-find-exp tok (fx+ i 1) n))))
+
+;; Parse decimal/scientific float [+-]?(D+(\.D*)?|\.\D+)([eE][+-]?D+)? (no BigInt/parse-lisp dependency).
+(def- m-parse-float ((tok str) (n i64)) -> (? f64)
+  (if (fx<= n 0)
+    nil
+    (let* ((neg (fx= (byte tok 0) 45))
+           (st (if (or neg (fx= (byte tok 0) 43)) 1 0))
+           (epos (m-find-exp tok st n))
+           (mend (if (fx< epos 0) n epos))
+           (dot0 (bytes-find-byte tok st 46))
+           (dot (if (and (fx>= dot0 st) (fx< dot0 mend)) dot0 -1)))
+      (if (and (fx< dot 0) (fx< epos 0))
+        nil
+        (let* ((ilen (if (fx< dot 0) (fx- mend st) (fx- dot st)))
+               (flen (if (fx< dot 0) 0 (fx- mend (fx+ dot 1))))
+               (ip-ok (and (fx<= ilen 12) (or (fx= ilen 0) (m-digits-p tok st (fx+ st ilen)))))
+               (fp-ok (and (fx<= flen 12) (or (fx= flen 0) (m-digits-p tok (fx+ dot 1) mend)))))
+          (if (or (fx= (fx+ ilen flen) 0) (not ip-ok) (not fp-ok))
+            nil
+            (let* ((ip (if (fx= ilen 0) 0.0 (f64 (m-parse-uint tok st (fx+ st ilen) 0))))
+                   (fp (if (fx= flen 0) 0.0
+                         (f64/ (f64 (m-parse-uint tok (fx+ dot 1) mend 0)) (mp/pow 10.0 (f64 flen)))))
+                   (mant (f64+ ip fp))
+                   (v0
+                     (if (fx< epos 0)
+                       (cons t mant)
+                       (let* ((es0 (fx+ epos 1))
+                              (eneg (and (fx< es0 n) (fx= (byte tok es0) 45)))
+                              (es (if (and (fx< es0 n) (or eneg (fx= (byte tok es0) 43))) (fx+ es0 1) es0))
+                              (elen (fx- n es)))
+                         (if (or (fx<= elen 0) (fx> elen 3) (not (m-digits-p tok es n)))
+                           (cons nil 0.0)
+                           (let ((ev (m-parse-uint tok es n 0)))
+                             (if (fx> ev 38)
+                               (cons nil 0.0)
+                               (cons t (f64* mant (mp/pow 10.0 (f64 (if eneg (fx- 0 ev) ev))))))))))))
+              (cond
+                ((or (not (car v0)) (not (alnm/f32-finite-p (cdr v0)))) nil)
+                (neg (f64- 0.0 (cdr v0)))
+                (t (cdr v0))))))))))
+
+;; Classify a bare token into MInt, MFlt, or MSym.
+(def- m-classify ((tok str)) -> MExpr
+  (let* ((n (len tok))
+         (neg (and (fx> n 1) (fx= (byte tok 0) 45)))
+         (pos (and (fx> n 1) (fx= (byte tok 0) 43)))
+         (st (if (or neg pos) 1 0)))
+    (cond
+      ((and (fx> n st) (fx<= (fx- n st) 15) (m-digits-p tok st n))
+       (let ((v (m-parse-uint tok st n 0)))
+         (MInt (if neg (fx- 0 v) v))))
+      (t
+       (let ((fv (m-parse-float tok n)))
+         (if (null fv) (MSym tok) (MFlt fv)))))))
+
+;; Parse a double-quoted string literal starting after opening '"'.
+(def- m-parse-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair MExpr i64) str)
+  (if (fx>= i n)
+    (res/Err "model.aln: unterminated string literal")
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (res/Ok (cons (MStr (strbuf-to-str sb)) (fx+ i 1))))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           (res/Err "model.aln: unterminated escape")
+           (let* ((e (byte s (fx+ i 1)))
+                  (ch (cond ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) (t e))))
+             (m-parse-str s (fx+ i 2) n (strbuf-push-byte! sb ch)))))
+        (t (m-parse-str s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Parse list items until ')' with nesting depth cap <= 32.
+(def- m-parse-list ((s str) (i i64) (n i64) (depth i64) (acc (list MExpr)))
+  -> (res/Result (pair MExpr i64) str)
+  (if (fx> depth 32)
+    (res/Err "model.aln: nesting depth exceeds 32")
+    (let ((p0 (m-skip-ws s i n)))
+      (cond
+        ((fx>= p0 n) (res/Err "model.aln: unterminated '('"))
+        ((fx= (byte s p0) 41) (res/Ok (cons (MList (reverse acc)) (fx+ p0 1))))
+        (t
+         (match (m-parse-one s p0 n depth)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (m-parse-list s (cdr pr) n depth (cons (car pr) acc)))))))))
+
+;; Parse one MExpr from s[i..n).
+(def- m-parse-one ((s str) (i i64) (n i64) (depth i64)) -> (res/Result (pair MExpr i64) str)
+  (let ((p0 (m-skip-ws s i n)))
+    (if (fx>= p0 n)
+      (res/Err "model.aln: unexpected end of input")
+      (let ((b (byte s p0)))
+        (cond
+          ((fx= b 40) (m-parse-list s (fx+ p0 1) n (fx+ depth 1) nil))
+          ((fx= b 41) (res/Err "model.aln: unexpected ')'"))
+          ((fx= b 34) (m-parse-str s (fx+ p0 1) n (strbuf-new 32)))
+          (t
+           (let ((end (m-atom-end s p0 n)))
+             (if (fx= end p0)
+               (res/Err "model.aln: unexpected byte")
+               (res/Ok (cons (m-classify (sub s p0 end)) end))))))))))
+
+;; Parse all top-level MExpr forms in s.
+(def- m-parse-all ((s str) (i i64) (n i64) (acc (list MExpr))) -> (res/Result (list MExpr) str)
+  (let ((p0 (m-skip-ws s i n)))
+    (if (fx>= p0 n)
+      (res/Ok (reverse acc))
+      (match (m-parse-one s p0 n 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (m-parse-all s (cdr pr) n (cons (car pr) acc)))))))
 
 ;; Strip leading ':' from keyword symbol name.
-(def- kw-name ((x any)) -> str
-  (let ((s (atom-str x)))
+(def- kw-name ((x MExpr)) -> str
+  (let ((s (match x ((MSym w) w) ((MStr w) w) (_ ""))))
     (if (and (fx> (len s) 0) (fx= (byte s 0) 58)) (sub s 1 (len s)) s)))
 
-;; Parse integer list from S-expression with element bounds [lo, hi].
-(def- parse-int-list ((xs any) (lo i64) (hi i64) (acc (list i64))) -> (res/Result (list i64) str)
-  (cond
-    ((null xs) (res/Ok (reverse acc)))
-    ((not (pairp xs)) (res/Err "model.aln: expected proper integer list"))
-    ((not (fixnump (car xs))) (res/Err "model.aln: expected integer element"))
-    ((or (fx< (car xs) lo) (fx> (car xs) hi))
-     (res/Err (cat "model.aln: integer out of bounds [" (str lo) ".." (str hi) "]")))
-    (t (parse-int-list (cdr xs) lo hi (cons (car xs) acc)))))
+;; Parse integer list from MExpr list with element bounds [lo, hi].
+(def- parse-int-list ((xs (list MExpr)) (lo i64) (hi i64) (acc (list i64))) -> (res/Result (list i64) str)
+  (if (null xs)
+    (res/Ok (reverse acc))
+    (match (car xs)
+      ((MInt v)
+       (if (or (fx< v lo) (fx> v hi))
+         (res/Err (cat "model.aln: integer out of bounds [" (str lo) ".." (str hi) "]"))
+         (parse-int-list (cdr xs) lo hi (cons v acc))))
+      (_ (res/Err "model.aln: expected integer element")))))
 
 ;; Apply one (:key val) clause to ModelSpec.
-(def- apply-spec-clause ((sp ModelSpec) (cl any)) -> (res/Result ModelSpec str)
-  (if (not (and (pairp cl) (pairp (cdr cl)) (null (cdr (cdr cl)))))
-    (res/Err "model.aln: each directive must be (:key val)")
-    (let ((k (kw-name (car cl)))
-          (v (car (cdr cl))))
-      (cond
-        ((equal k "arch")
-         (if (and (stringp v) (or (equal v "dcnv2") (equal v "mlp") (equal v "linear")))
-           (res/Ok (make-modelspec v (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                     (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                     (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :arch must be \"dcnv2\", \"mlp\", or \"linear\"")))
-        ((equal k "cross-layers")
-         (if (and (fixnump v) (fx>= v 1) (fx<= v 2))
-           (res/Ok (make-modelspec (modelspec-arch sp) v (modelspec-hidden-dims sp)
-                     (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                     (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :cross-layers must be 1..2")))
-        ((equal k "hidden-dims")
-         (match (parse-int-list v 1 32 nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok ds)
-            (if (fx> (len ds) 4)
-              (res/Err "model.aln: :hidden-dims allows at most 4 layers")
-              (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) ds
-                        (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                        (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))))))
-        ((equal k "optimizer")
-         (if (and (stringp v) (or (equal v "adamw") (equal v "sgd")))
-           (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                     v (modelspec-lr sp) (modelspec-epochs sp)
-                     (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :optimizer must be \"adamw\" or \"sgd\"")))
-        ((equal k "lr")
-         (let ((fv
-                 (cond
-                   ((f64p v) v)
-                   ((fixnump v) (f64 v))
-                   (t -1.0))))
-           (if (and (alnm/f32-finite-p fv) (f64> fv 0.0) (not (f64> fv 1.0)))
-             (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                       (modelspec-optimizer sp) fv (modelspec-epochs sp)
-                       (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-             (res/Err "model.aln: :lr must be finite in (0, 1.0]"))))
-        ((equal k "epochs")
-         (if (and (fixnump v) (fx>= v 1) (fx<= v 30))
-           (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                     (modelspec-optimizer sp) (modelspec-lr sp) v
-                     (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :epochs must be 1..30")))
-        ((equal k "batch-size")
-         (if (and (fixnump v) (fx>= v 16) (fx<= v 64))
-           (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                     (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                     v (modelspec-train-rows sp) (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :batch-size must be 16..64")))
-        ((equal k "train-rows")
-         (if (and (fixnump v) (fx>= v 100) (fx<= v 1200))
-           (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                     (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                     (modelspec-batch-size sp) v (modelspec-feat-mask sp)))
-           (res/Err "model.aln: :train-rows must be 100..1200")))
-        ((equal k "features")
-         (match (parse-int-list v 0 1 nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok fm)
-            (if (not (fx= (len fm) 8))
-              (res/Err "model.aln: :features mask must have exactly 8 entries (0 or 1)")
-              (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
-                        (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
-                        (modelspec-batch-size sp) (modelspec-train-rows sp) fm))))))
-        (t (res/Err (cat "model.aln: unknown directive :" k)))))))
+(def- apply-spec-clause ((sp ModelSpec) (cl MExpr)) -> (res/Result ModelSpec str)
+  (match cl
+    ((MList xs)
+     (if (not (and (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs)))))
+       (res/Err "model.aln: each directive must be (:key val)")
+       (let ((k (kw-name (car xs)))
+             (v (car (cdr xs))))
+         (cond
+           ((equal k "arch")
+            (match v
+              ((MStr av)
+               (if (or (equal av "dcnv2") (equal av "mlp") (equal av "linear"))
+                 (res/Ok (make-modelspec av (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                           (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                           (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :arch must be \"dcnv2\", \"mlp\", or \"linear\"")))
+              (_ (res/Err "model.aln: :arch must be \"dcnv2\", \"mlp\", or \"linear\""))))
+           ((equal k "cross-layers")
+            (match v
+              ((MInt iv)
+               (if (and (fx>= iv 1) (fx<= iv 2))
+                 (res/Ok (make-modelspec (modelspec-arch sp) iv (modelspec-hidden-dims sp)
+                           (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                           (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :cross-layers must be 1..2")))
+              (_ (res/Err "model.aln: :cross-layers must be 1..2"))))
+           ((equal k "hidden-dims")
+            (match v
+              ((MList dvs)
+               (match (parse-int-list dvs 1 32 nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ds)
+                  (if (fx> (len ds) 4)
+                    (res/Err "model.aln: :hidden-dims allows at most 4 layers")
+                    (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) ds
+                              (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                              (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))))))
+              (_ (res/Err "model.aln: expected proper integer list"))))
+           ((equal k "optimizer")
+            (match v
+              ((MStr ov)
+               (if (or (equal ov "adamw") (equal ov "sgd"))
+                 (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                           ov (modelspec-lr sp) (modelspec-epochs sp)
+                           (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :optimizer must be \"adamw\" or \"sgd\"")))
+              (_ (res/Err "model.aln: :optimizer must be \"adamw\" or \"sgd\""))))
+           ((equal k "lr")
+            (let ((fv (match v ((MFlt x) x) ((MInt n) (f64 n)) (_ -1.0))))
+              (if (and (alnm/f32-finite-p fv) (f64> fv 0.0) (not (f64> fv 1.0)))
+                (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                          (modelspec-optimizer sp) fv (modelspec-epochs sp)
+                          (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                (res/Err "model.aln: :lr must be finite in (0, 1.0]"))))
+           ((equal k "epochs")
+            (match v
+              ((MInt iv)
+               (if (and (fx>= iv 1) (fx<= iv 30))
+                 (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                           (modelspec-optimizer sp) (modelspec-lr sp) iv
+                           (modelspec-batch-size sp) (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :epochs must be 1..30")))
+              (_ (res/Err "model.aln: :epochs must be 1..30"))))
+           ((equal k "batch-size")
+            (match v
+              ((MInt iv)
+               (if (and (fx>= iv 16) (fx<= iv 64))
+                 (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                           (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                           iv (modelspec-train-rows sp) (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :batch-size must be 16..64")))
+              (_ (res/Err "model.aln: :batch-size must be 16..64"))))
+           ((equal k "train-rows")
+            (match v
+              ((MInt iv)
+               (if (and (fx>= iv 100) (fx<= iv 1200))
+                 (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                           (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                           (modelspec-batch-size sp) iv (modelspec-feat-mask sp)))
+                 (res/Err "model.aln: :train-rows must be 100..1200")))
+              (_ (res/Err "model.aln: :train-rows must be 100..1200"))))
+           ((equal k "features")
+            (match v
+              ((MList fvs)
+               (match (parse-int-list fvs 0 1 nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok fm)
+                  (if (not (fx= (len fm) 8))
+                    (res/Err "model.aln: :features mask must have exactly 8 entries (0 or 1)")
+                    (res/Ok (make-modelspec (modelspec-arch sp) (modelspec-cross-layers sp) (modelspec-hidden-dims sp)
+                              (modelspec-optimizer sp) (modelspec-lr sp) (modelspec-epochs sp)
+                              (modelspec-batch-size sp) (modelspec-train-rows sp) fm))))))
+              (_ (res/Err "model.aln: expected proper integer list"))))
+           (t (res/Err (cat "model.aln: unknown directive :" k)))))))
+    (_ (res/Err "model.aln: each directive must be (:key val)"))))
 
 ;; Fold all (:key val) clauses inside (ml-model ...).
-(def- parse-spec-clauses ((cls any) (sp ModelSpec)) -> (res/Result ModelSpec str)
-  (cond
-    ((null cls)
-     (let ((arch (modelspec-arch sp))
-           (hs (modelspec-hidden-dims sp)))
-       (cond
-         ((and (or (equal arch "dcnv2") (equal arch "mlp")) (null hs))
-          (res/Err "model.aln: dcnv2 and mlp require non-empty :hidden-dims (1..4 layers)"))
-         ((and (equal arch "linear") (not (null hs)))
-          (res/Err "model.aln: linear arch requires empty :hidden-dims ()"))
-         (t (res/Ok sp)))))
-    ((not (pairp cls)) (res/Err "model.aln: malformed clause list"))
-    (t
-     (match (apply-spec-clause sp (car cls))
-       ((res/Err e) (res/Err e))
-       ((res/Ok sp2) (parse-spec-clauses (cdr cls) sp2))))))
+(def- parse-spec-clauses ((cls (list MExpr)) (sp ModelSpec)) -> (res/Result ModelSpec str)
+  (if (null cls)
+    (let ((arch (modelspec-arch sp))
+          (hs (modelspec-hidden-dims sp)))
+      (cond
+        ((and (or (equal arch "dcnv2") (equal arch "mlp")) (null hs))
+         (res/Err "model.aln: dcnv2 and mlp require non-empty :hidden-dims (1..4 layers)"))
+        ((and (equal arch "linear") (not (null hs)))
+         (res/Err "model.aln: linear arch requires empty :hidden-dims ()"))
+        (t (res/Ok sp))))
+    (match (apply-spec-clause sp (car cls))
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp2) (parse-spec-clauses (cdr cls) sp2)))))
 
 ;; Parse and validate model.aln source text.
 (def- parse-model-spec ((src str)) -> (res/Result ModelSpec str)
   (if (fx> (len src) 16384)
     (res/Err "model.aln exceeds 16 KiB limit")
-    (let ((pr (try-parse-lisp src)))
-      (if (not (at pr 0))
-        (res/Err (cat "model.aln parse error: " (str (at pr 1))))
-        (let ((forms (at pr 1)))
-          (if (or (null forms) (not (pairp (car forms))) (not (equal (atom-str (car (car forms))) "ml-model")))
-            (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")
-            (parse-spec-clauses (cdr (car forms)) (default-model-spec))))))))
+    (match (m-parse-all src 0 (len src) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok forms)
+       (if (null forms)
+         (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")
+         (match (car forms)
+           ((MList xs)
+            (if (and (pairp xs) (match (car xs) ((MSym h) (equal h "ml-model")) (_ nil)))
+              (parse-spec-clauses (cdr xs) (default-model-spec))
+              (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form")))
+           (_ (res/Err "model.aln must define a top-level (ml-model (:arch ...) ...) form"))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Tensor <-> ALNM1 Conversion (Exact [d_out, d_in] Library Layout, Zero Transpose)
+;; 2. Flat f32-vec Forward, Exact Reverse-Mode AD, AdamW/SGD & Weight Init
 ;; ---------------------------------------------------------------------------
 
-;; Convert f32-vec [0..n) into a list of f64 values for ten/tensor-from-f32-list.
-(def- f32-vec-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32-vec-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+;; Deterministic 30-bit fixnum-overflow-free LCG (29773421 = 1103515245 mod 2^30; max product 3.2e16 < 2^55).
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* (fxand s 1073741823) 29773421) 12345) 1073741823))
 
-;; Convert a list of f64 into a freshly populated f32-vec.
-(def- list-to-f32-vec ((xs (list f64)) (i i64) (out !f32-vec)) -> f32-vec
-  (if (null xs) out (list-to-f32-vec (cdr xs) (fx+ i 1) (f32-vec-set out i (car xs)))))
+;; Fill an f32-vec of length n with deterministic zero-mean fan-in scaled Box-Muller weights.
+;; Extracts top 23 bits of each 30-bit LCG state via (fxshr s 7) so u1 in (0, 1) and u2 in [0, 2*pi).
+(def- init-gauss-loop ((i i64) (n i64) (std f64) (st i64) (out !f32-vec)) -> (pair f32-vec i64)
+  (if (fx>= i n)
+    (cons out st)
+    (let* ((s1 (lcg-next st))
+           (s2 (lcg-next s1))
+           (u1 (f64+ 1e-7 (f64* (f64 (fxand (fxshr s1 7) 8388607)) (f64/ 0.9999998 8388608.0))))
+           (u2 (f64* (f64 (fxand (fxshr s2 7) 8388607)) (f64/ 6.283185307179586 8388608.0)))
+           (r (f64sqrt (f64* -2.0 (mp/log u1))))
+           (z0 (f64* (f64* r (mp/cos u2)) std))
+           ((o1 !f32-vec) (f32-vec-set out i z0)))
+      (if (fx< (fx+ i 1) n)
+        (let ((z1 (f64* (f64* r (mp/sin u2)) std)))
+          (init-gauss-loop (fx+ i 2) n std s2 (f32-vec-set o1 (fx+ i 1) z1)))
+        (cons o1 s2)))))
 
-;; Extract tensors whose names start with pfx ("eng." or "vir.") into a library param map with prefix stripped.
-(def- extract-sub-params ((ks (list str)) (ts (map str alnm/AlnmTensor)) (pfx str) (plen i64)
-                          (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (if (and (fx> (len k) plen) (string-eq-at k 0 pfx))
-        (let* ((t0 (get ts k))
-               (subk (sub k plen (len k)))
-               (fv (alnm/alnmtensor-data t0))
-               (ten (ten/tensor-from-f32-list (alnm/alnmtensor-dims t0)
-                      (f32-vec-to-list fv (fx- (f32-vec-len fv) 1) nil))))
-          (extract-sub-params (cdr ks) ts pfx plen (put acc subk ten)))
-        (extract-sub-params (cdr ks) ts pfx plen acc)))))
+;; Add a freshly initialized linear layer (w [out_d, in_d], b [out_d]) to ALNM tensor list.
+(def- init-linear-ts ((pfx str) (in-d i64) (out-d i64) (st i64) (acc (list alnm/AlnmTensor)))
+  -> (pair (list alnm/AlnmTensor) i64)
+  (let* ((std (f64sqrt (f64/ 2.0 (f64 in-d))))
+         (wp (init-gauss-loop 0 (fx* out-d in-d) std st (f32-vec-make (fx* out-d in-d) 0.0)))
+         (tw (alnm/make-alnmtensor (cat pfx ".w") (alnm/ALNM-DTYPE-F32) (list out-d in-d) (car wp)))
+         (tb (alnm/make-alnmtensor (cat pfx ".b") (alnm/ALNM-DTYPE-F32) (list out-d) (f32-vec-make out-d 0.0))))
+    (cons (cons tb (cons tw acc)) (cdr wp))))
 
-;; Convert library param map entries into AlnmTensor records prefixed by pfx ("eng." or "vir.").
-(def- pack-sub-params ((ks (list str)) (ps (map str ten/Tensor)) (pfx str) (acc (list alnm/AlnmTensor)))
+;; Initialize MLP layers [0..len(hdims)) under pfx.
+(def- init-mlp-ts ((pfx str) (k i64) (in-d i64) (hs (list i64)) (st i64) (acc (list alnm/AlnmTensor)))
+  -> (vec any)
+  (if (null hs)
+    (vec acc in-d st)
+    (let* ((od (car hs))
+           (pr (init-linear-ts (cat pfx "." (str k)) in-d od st acc)))
+      (init-mlp-ts pfx (fx+ k 1) od (cdr hs) (cdr pr) (car pr)))))
+
+;; Initialize DCNv2 cross layers [0..n) under eng.cross.l.{w,b}.
+(def- init-cross-ts ((l i64) (n i64) (st i64) (acc (list alnm/AlnmTensor)))
+  -> (pair (list alnm/AlnmTensor) i64)
+  (if (fx>= l n)
+    (cons acc st)
+    (let ((pr (init-linear-ts (cat "eng.cross." (str l)) 8 8 st acc)))
+      (init-cross-ts (fx+ l 1) n (cdr pr) (car pr)))))
+
+;; Initialize full kind=1 RecSys ALNM tensor list for eng + vir models.
+(def- init-all-tensors ((arch str) (xl i64) (edims (list i64)) (vdims (list i64)) (seed i64))
   -> (list alnm/AlnmTensor)
+  (let* ((s0 (lcg-next (fx+ seed 1337)))
+         (eng-pr
+           (cond
+             ((equal arch "dcnv2")
+              (let* ((cr (init-cross-ts 0 xl s0 nil))
+                     (dp (init-mlp-ts "eng.deep" 0 8 edims (cdr cr) (car cr)))
+                     (hd (init-linear-ts "eng.head" (fx+ 8 (at dp 1)) 1 (at dp 2) (at dp 0))))
+                hd))
+             ((equal arch "mlp")
+              (let* ((mp0 (init-mlp-ts "eng.mlp" 0 8 edims s0 nil))
+                     (hd (init-linear-ts "eng.head" (at mp0 1) 1 (at mp0 2) (at mp0 0))))
+                hd))
+             (t (init-linear-ts "eng.head" 8 1 s0 nil))))
+         (vm (init-mlp-ts "vir.mlp" 0 8 vdims (cdr eng-pr) (car eng-pr)))
+         (vh (init-linear-ts "vir.head" (at vm 1) 2 (at vm 2) (at vm 0))))
+    (reverse (car vh))))
+
+;; Dot product of a[a-off..+n) and b[b-off..+n) in f64.
+(def- dot-f32 ((a f32-vec) (a-off i64) (b f32-vec) (b-off i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (dot-f32 a a-off b b-off (fx+ i 1) n
+      (f64+ acc (f64* (f32-vec-ref a (fx+ a-off i)) (f32-vec-ref b (fx+ b-off i)))))))
+
+;; Linear forward: Y[b, o] = bias[o] + dot(X[b, :], W[o, :]) for X [B, in_d], W [out_d, in_d], bias [out_d].
+(def- lin-fwd-col ((x f32-vec) (w f32-vec) (bias f32-vec) (b i64) (o i64) (out-d i64) (in-d i64)
+                   (out !f32-vec)) -> !f32-vec
+  (if (fx>= o out-d) out
+    (let ((v (f64+ (f32-vec-ref bias o) (dot-f32 x (fx* b in-d) w (fx* o in-d) 0 in-d 0.0))))
+      (lin-fwd-col x w bias b (fx+ o 1) out-d in-d (f32-vec-set out (fx+ (fx* b out-d) o) v)))))
+
+(def- lin-fwd-row ((x f32-vec) (w f32-vec) (bias f32-vec) (b i64) (nb i64) (out-d i64) (in-d i64)
+                   (out !f32-vec)) -> f32-vec
+  (if (fx>= b nb) out
+    (let (((o1 !f32-vec) (lin-fwd-col x w bias b 0 out-d in-d out)))
+      (lin-fwd-row x w bias (fx+ b 1) nb out-d in-d o1))))
+
+(def- linear-fwd ((x f32-vec) (w f32-vec) (bias f32-vec) (nb i64) (in-d i64) (out-d i64)) -> f32-vec
+  (lin-fwd-row x w bias 0 nb out-d in-d (f32-vec-make (fx* nb out-d) 0.0)))
+
+;; Elementwise ReLU forward.
+(def- relu-fwd-loop ((x f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let ((v (f32-vec-ref x i)))
+      (relu-fwd-loop x (fx+ i 1) n (f32-vec-set out i (if (f64> v 0.0) v 0.0))))))
+
+;; Elementwise ReLU backward (slope 1 iff pre > 0 else 0, matching ml.autograd).
+(def- relu-bwd-loop ((pre f32-vec) (dy f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let ((g (if (f64> (f32-vec-ref pre i) 0.0) (f32-vec-ref dy i) 0.0)))
+      (relu-bwd-loop pre dy (fx+ i 1) n (f32-vec-set out i g)))))
+
+;; Linear backward dW[o, k] = sum_b dY[b, o] * X[b, k].
+(def- lin-dw-b ((dy f32-vec) (x f32-vec) (o i64) (k i64) (b i64) (nb i64) (out-d i64) (in-d i64) (acc f64)) -> f64
+  (if (fx>= b nb) acc
+    (lin-dw-b dy x o k (fx+ b 1) nb out-d in-d
+      (f64+ acc (f64* (f32-vec-ref dy (fx+ (fx* b out-d) o)) (f32-vec-ref x (fx+ (fx* b in-d) k)))))))
+
+(def- lin-dw-k ((dy f32-vec) (x f32-vec) (o i64) (k i64) (nb i64) (out-d i64) (in-d i64) (dw !f32-vec)) -> !f32-vec
+  (if (fx>= k in-d) dw
+    (let ((v (lin-dw-b dy x o k 0 nb out-d in-d 0.0)))
+      (lin-dw-k dy x o (fx+ k 1) nb out-d in-d (f32-vec-set dw (fx+ (fx* o in-d) k) v)))))
+
+(def- lin-dw-o ((dy f32-vec) (x f32-vec) (o i64) (nb i64) (out-d i64) (in-d i64) (dw !f32-vec)) -> f32-vec
+  (if (fx>= o out-d) dw
+    (let (((d1 !f32-vec) (lin-dw-k dy x o 0 nb out-d in-d dw)))
+      (lin-dw-o dy x (fx+ o 1) nb out-d in-d d1))))
+
+;; Linear backward db[o] = sum_b dY[b, o].
+(def- lin-db-b ((dy f32-vec) (o i64) (b i64) (nb i64) (out-d i64) (acc f64)) -> f64
+  (if (fx>= b nb) acc
+    (lin-db-b dy o (fx+ b 1) nb out-d (f64+ acc (f32-vec-ref dy (fx+ (fx* b out-d) o))))))
+
+(def- lin-db-o ((dy f32-vec) (o i64) (nb i64) (out-d i64) (db !f32-vec)) -> f32-vec
+  (if (fx>= o out-d) db
+    (lin-db-o dy (fx+ o 1) nb out-d (f32-vec-set db o (lin-db-b dy o 0 nb out-d 0.0)))))
+
+;; Linear backward dX[b, k] = sum_o dY[b, o] * W[o, k].
+(def- lin-dx-o ((dy f32-vec) (w f32-vec) (b i64) (k i64) (o i64) (out-d i64) (in-d i64) (acc f64)) -> f64
+  (if (fx>= o out-d) acc
+    (lin-dx-o dy w b k (fx+ o 1) out-d in-d
+      (f64+ acc (f64* (f32-vec-ref dy (fx+ (fx* b out-d) o)) (f32-vec-ref w (fx+ (fx* o in-d) k)))))))
+
+(def- lin-dx-k ((dy f32-vec) (w f32-vec) (b i64) (k i64) (out-d i64) (in-d i64) (dx !f32-vec)) -> !f32-vec
+  (if (fx>= k in-d) dx
+    (let ((v (lin-dx-o dy w b k 0 out-d in-d 0.0)))
+      (lin-dx-k dy w b (fx+ k 1) out-d in-d (f32-vec-set dx (fx+ (fx* b in-d) k) v)))))
+
+(def- lin-dx-b ((dy f32-vec) (w f32-vec) (b i64) (nb i64) (out-d i64) (in-d i64) (dx !f32-vec)) -> f32-vec
+  (if (fx>= b nb) dx
+    (let (((d1 !f32-vec) (lin-dx-k dy w b 0 out-d in-d dx)))
+      (lin-dx-b dy w (fx+ b 1) nb out-d in-d d1))))
+
+;; DCNv2 full-rank cross forward matching ml.recsys_models/dcnv2-cross-layer-fwd:
+;; lin[b, j] = b[j] + sum_k xl[b, k] * W[k, j]  (W shape [8, 8], NO transpose!), y = x0 * lin + xl.
+(def- cross-dot-col ((xl f32-vec) (w f32-vec) (b i64) (j i64) (k i64) (d i64) (acc f64)) -> f64
+  (if (fx>= k d) acc
+    (cross-dot-col xl w b j (fx+ k 1) d
+      (f64+ acc (f64* (f32-vec-ref xl (fx+ (fx* b d) k)) (f32-vec-ref w (fx+ (fx* k d) j)))))))
+
+(def- cross-fwd-col ((x0 f32-vec) (xl f32-vec) (w f32-vec) (bias f32-vec) (b i64) (j i64) (d i64)
+                     (out !f32-vec)) -> !f32-vec
+  (if (fx>= j d) out
+    (let* ((idx (fx+ (fx* b d) j))
+           (lin (f64+ (f32-vec-ref bias j) (cross-dot-col xl w b j 0 d 0.0)))
+           (yv (f64+ (f64* (f32-vec-ref x0 idx) lin) (f32-vec-ref xl idx))))
+      (cross-fwd-col x0 xl w bias b (fx+ j 1) d (f32-vec-set out idx yv)))))
+
+(def- cross-fwd-row ((x0 f32-vec) (xl f32-vec) (w f32-vec) (bias f32-vec) (b i64) (nb i64) (d i64)
+                     (out !f32-vec)) -> f32-vec
+  (if (fx>= b nb) out
+    (let (((o1 !f32-vec) (cross-fwd-col x0 xl w bias b 0 d out)))
+      (cross-fwd-row x0 xl w bias (fx+ b 1) nb d o1))))
+
+;; DCNv2 cross backward: dLin = dY * x0; dW[k,j] = sum_b xl[b,k]*dLin[b,j]; db[j] = sum_b dLin[b,j];
+;; dxl[b,k] = dY[b,k] + sum_j dLin[b,j] * W[k,j].
+(def- mul-f32-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (mul-f32-loop a b (fx+ i 1) n (f32-vec-set out i (f64* (f32-vec-ref a i) (f32-vec-ref b i))))))
+
+(def- cross-dw-b ((xl f32-vec) (dlin f32-vec) (k i64) (j i64) (b i64) (nb i64) (d i64) (acc f64)) -> f64
+  (if (fx>= b nb) acc
+    (cross-dw-b xl dlin k j (fx+ b 1) nb d
+      (f64+ acc (f64* (f32-vec-ref xl (fx+ (fx* b d) k)) (f32-vec-ref dlin (fx+ (fx* b d) j)))))))
+
+(def- cross-dw-j ((xl f32-vec) (dlin f32-vec) (k i64) (j i64) (nb i64) (d i64) (dw !f32-vec)) -> !f32-vec
+  (if (fx>= j d) dw
+    (cross-dw-j xl dlin k (fx+ j 1) nb d (f32-vec-set dw (fx+ (fx* k d) j) (cross-dw-b xl dlin k j 0 nb d 0.0)))))
+
+(def- cross-dw-k ((xl f32-vec) (dlin f32-vec) (k i64) (nb i64) (d i64) (dw !f32-vec)) -> f32-vec
+  (if (fx>= k d) dw
+    (let (((d1 !f32-vec) (cross-dw-j xl dlin k 0 nb d dw)))
+      (cross-dw-k xl dlin (fx+ k 1) nb d d1))))
+
+(def- cross-dxl-k ((dy f32-vec) (dlin f32-vec) (w f32-vec) (b i64) (k i64) (d i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= k d) out
+    (let* ((idx (fx+ (fx* b d) k))
+           (v (f64+ (f32-vec-ref dy idx) (dot-f32 dlin (fx* b d) w (fx* k d) 0 d 0.0))))
+      (cross-dxl-k dy dlin w b (fx+ k 1) d (f32-vec-set out idx v)))))
+
+(def- cross-dxl-b ((dy f32-vec) (dlin f32-vec) (w f32-vec) (b i64) (nb i64) (d i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= b nb) out
+    (let (((o1 !f32-vec) (cross-dxl-k dy dlin w b 0 d out)))
+      (cross-dxl-b dy dlin w (fx+ b 1) nb d o1))))
+
+;; Concatenate [A (B, da), B (B, db)] along last axis -> [B, da + db].
+(def- copy-row-slice ((src f32-vec) (soff i64) (dst !f32-vec) (doff i64) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (copy-row-slice src soff (f32-vec-set dst (fx+ doff i) (f32-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+(def- concat2-rows ((a f32-vec) (da i64) (bm f32-vec) (db i64) (r i64) (nb i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r nb) out
+    (let* ((dtot (fx+ da db))
+           ((o1 !f32-vec) (copy-row-slice a (fx* r da) out (fx* r dtot) 0 da))
+           ((o2 !f32-vec) (copy-row-slice bm (fx* r db) o1 (fx+ (fx* r dtot) da) 0 db)))
+      (concat2-rows a da bm db (fx+ r 1) nb o2))))
+
+;; Split gradient [B, da + db] into slice [B, w] starting at column offset col-off.
+(def- split-rows ((src f32-vec) (dtot i64) (col-off i64) (w i64) (r i64) (nb i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r nb) out
+    (let (((o1 !f32-vec) (copy-row-slice src (fx+ (fx* r dtot) col-off) out (fx* r w) 0 w)))
+      (split-rows src dtot col-off w (fx+ r 1) nb o1))))
+
+;; Numerically stable sigmoid(x).
+(def- sigmoid-f64 ((x f64)) -> f64
+  (if (not (f64< x 0.0))
+    (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x))))
+    (let ((ex (mp/exp x))) (f64/ ex (f64+ 1.0 ex)))))
+
+;; Stable mean BCE-with-logits loss + exact dLogits = (sigmoid(x) - y) / N.
+(def- bce-loss-grad-loop ((logits f32-vec) (targets f32-vec) (i i64) (n i64) (inv-n f64)
+                          (lsum f64) (dg !f32-vec)) -> (pair f64 f32-vec)
+  (if (fx>= i n)
+    (cons (f64* lsum inv-n) dg)
+    (let* ((x (f32-vec-ref logits i))
+           (y (f32-vec-ref targets i))
+           (ax (if (f64< x 0.0) (f64- 0.0 x) x))
+           (pos-x (if (f64> x 0.0) x 0.0))
+           (li (f64+ (f64- pos-x (f64* x y)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 ax))))))
+           (g (f64* (f64- (sigmoid-f64 x) y) inv-n)))
+      (bce-loss-grad-loop logits targets (fx+ i 1) n inv-n (f64+ lsum li) (f32-vec-set dg i g)))))
+
+;; Apply 1-step AdamW (m0=0, v0=0, b1=0.9, b2=0.999, eps=1e-8, wd=0.001) matching ml.optim/adamw-step.
+(def- adamw-vec-loop ((p f32-vec) (g f32-vec) (lr f64) (decay f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let* ((pv (f32-vec-ref p i))
+           (gv (f32-vec-ref g i))
+           (m1 (f64* 0.1 gv))
+           (v1 (f64* (f64* 0.001 gv) gv))
+           (m-hat (f64/ m1 0.1))
+           (sv-hat (f64/ (f64sqrt v1) (f64sqrt 0.001)))
+           (np (f64- (f64* pv decay) (f64* lr (f64/ m-hat (f64+ sv-hat 1e-8))))))
+      (adamw-vec-loop p g lr decay (fx+ i 1) n (f32-vec-set out i np)))))
+
+;; Apply 1-step SGD (momentum=0.0, wd=0.0001) matching ml.optim/sgd-step.
+(def- sgd-vec-loop ((p f32-vec) (g f32-vec) (lr f64) (wd f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let* ((pv (f32-vec-ref p i))
+           (gv (f32-vec-ref g i))
+           (np (f64- pv (f64* lr (f64+ gv (f64* wd pv))))))
+      (sgd-vec-loop p g lr wd (fx+ i 1) n (f32-vec-set out i np)))))
+
+;; Update every parameter in param map ps using matching gradient in gs (adamw | sgd).
+(def- apply-opt-map ((ks (list str)) (ps (map str alnm/AlnmTensor)) (gs (map str f32-vec))
+                     (opt-name str) (lr f64) (acc (list alnm/AlnmTensor))) -> (list alnm/AlnmTensor)
   (if (null ks)
     (reverse acc)
     (let* ((k (car ks))
            (t0 (get ps k))
-           (vs (ten/tensor-to-list t0))
-           (fv (list-to-f32-vec vs 0 (f32-vec-make (len vs) 0.0)))
-           (at0 (alnm/make-alnmtensor (cat pfx k) (alnm/ALNM-DTYPE-F32) (ten/tensor-shape t0) fv)))
-      (pack-sub-params (cdr ks) ps pfx (cons at0 acc)))))
+           (pv (alnm/alnmtensor-data t0))
+           (n (f32-vec-len pv))
+           (nv (if (has gs k)
+                 (let ((gv (get gs k)))
+                   (if (equal opt-name "sgd")
+                     (sgd-vec-loop pv gv lr 0.0001 0 n (f32-vec-make n 0.0))
+                     (adamw-vec-loop pv gv lr (f64- 1.0 (f64* lr 0.001)) 0 n (f32-vec-make n 0.0))))
+                 pv)))
+      (apply-opt-map (cdr ks) ps gs opt-name lr
+        (cons (alnm/make-alnmtensor k (alnm/ALNM-DTYPE-F32) (alnm/alnmtensor-dims t0) nv) acc)))))
 
-;; Last integer in a non-empty list.
-(def- last-int ((xs (list i64))) -> i64
-  (if (null (cdr xs)) (car xs) (last-int (cdr xs))))
+;; ---------------------------------------------------------------------------
+;; 3. DCNv2 / MLP / Linear Forward & Exact Reverse-Mode Training Helpers
+;; ---------------------------------------------------------------------------
 
-;; Initialize engagement model params (dcnv2 | mlp | linear) matching ALNM1 kind=1 manifest.
-(def- init-eng-params ((arch str) (xl i64) (hdims (list i64)) (seed i64)) -> (map str ten/Tensor)
+;; Cached activation frame for one ReLU MLP layer (prefix.idx.{w,b}).
+(struct MlpAct
+  (key-pfx str)
+  (in-d i64)
+  (out-d i64)
+  (x-in f32-vec)
+  (pre f32-vec)
+  (w f32-vec))
+
+;; Run MLP forward collecting activation frames in reverse order for backprop.
+(def- mlp-fwd-acts ((ts (map str alnm/AlnmTensor)) (pfx str) (k i64) (in-d i64) (hs (list i64))
+                    (nb i64) (x f32-vec) (acts (list MlpAct))) -> (vec any)
+  (if (null hs)
+    (vec x in-d acts)
+    (let* ((od (car hs))
+           (lp (cat pfx "." (str k)))
+           (w (alnm/alnmtensor-data (get ts (cat lp ".w"))))
+           (b (alnm/alnmtensor-data (get ts (cat lp ".b"))))
+           (pre (linear-fwd x w b nb in-d od))
+           (out (relu-fwd-loop pre 0 (f32-vec-len pre) (f32-vec-make (f32-vec-len pre) 0.0)))
+           (act (make-mlpact lp in-d od x pre w)))
+      (mlp-fwd-acts ts pfx (fx+ k 1) od (cdr hs) nb out (cons act acts)))))
+
+;; Run MLP backward over reversed activation frames accumulating dW/db into gs.
+(def- mlp-bwd-acts ((acts (list MlpAct)) (nb i64) (dy f32-vec) (gs (map str f32-vec))) -> (map str f32-vec)
+  (if (null acts)
+    gs
+    (let* ((a (car acts))
+           (lp (mlpact-key-pfx a))
+           (in-d (mlpact-in-d a))
+           (od (mlpact-out-d a))
+           (dpre (relu-bwd-loop (mlpact-pre a) dy 0 (f32-vec-len dy) (f32-vec-make (f32-vec-len dy) 0.0)))
+           (dw (lin-dw-o dpre (mlpact-x-in a) 0 nb od in-d (f32-vec-make (fx* od in-d) 0.0)))
+           (db (lin-db-o dpre 0 nb od (f32-vec-make od 0.0)))
+           (g1 (put (put gs (cat lp ".w") dw) (cat lp ".b") db)))
+      (if (null (cdr acts))
+        g1
+        (let ((dx (lin-dx-b dpre (mlpact-w a) 0 nb od in-d (f32-vec-make (fx* nb in-d) 0.0))))
+          (mlp-bwd-acts (cdr acts) nb dx g1))))))
+
+;; Cached activation frame for one DCNv2 cross layer.
+(struct CrossAct
+  (key-pfx str)
+  (xl f32-vec)
+  (w f32-vec))
+
+;; Run DCNv2 cross stack forward collecting activation frames in reverse order.
+(def- cross-fwd-acts ((ts (map str alnm/AlnmTensor)) (l i64) (n i64) (nb i64)
+                      (x0 f32-vec) (xl f32-vec) (acts (list CrossAct))) -> (pair f32-vec (list CrossAct))
+  (if (fx>= l n)
+    (cons xl acts)
+    (let* ((lp (cat "eng.cross." (str l)))
+           (w (alnm/alnmtensor-data (get ts (cat lp ".w"))))
+           (b (alnm/alnmtensor-data (get ts (cat lp ".b"))))
+           (yn (cross-fwd-row x0 xl w b 0 nb 8 (f32-vec-make (fx* nb 8) 0.0))))
+      (cross-fwd-acts ts (fx+ l 1) n nb x0 yn (cons (make-crossact lp xl w) acts)))))
+
+;; Run DCNv2 cross stack backward accumulating dW/db into gs.
+(def- cross-bwd-acts ((acts (list CrossAct)) (nb i64) (x0 f32-vec) (dy f32-vec) (gs (map str f32-vec)))
+  -> (map str f32-vec)
+  (if (null acts)
+    gs
+    (let* ((a (car acts))
+           (lp (crossact-key-pfx a))
+           (n-el (fx* nb 8))
+           (dlin (mul-f32-loop dy x0 0 n-el (f32-vec-make n-el 0.0)))
+           (dw (cross-dw-k (crossact-xl a) dlin 0 nb 8 (f32-vec-make 64 0.0)))
+           (db (lin-db-o dlin 0 nb 8 (f32-vec-make 8 0.0)))
+           (g1 (put (put gs (cat lp ".w") dw) (cat lp ".b") db)))
+      (if (null (cdr acts))
+        g1
+        (let ((dxl (cross-dxl-b dy dlin (crossact-w a) 0 nb 8 (f32-vec-make n-el 0.0))))
+          (cross-bwd-acts (cdr acts) nb x0 dxl g1))))))
+
+;; Forward-only inference logits [B, 1] for engagement model (dcnv2 | mlp | linear).
+(def- eng-fwd-logits ((arch str) (xl i64) (edims (list i64)) (ts (map str alnm/AlnmTensor))
+                      (x f32-vec) (nb i64)) -> f32-vec
+  (let ((hw (alnm/alnmtensor-data (get ts "eng.head.w")))
+        (hb (alnm/alnmtensor-data (get ts "eng.head.b"))))
+    (cond
+      ((equal arch "dcnv2")
+       (let* ((cr (cross-fwd-acts ts 0 xl nb x x nil))
+              (dp (mlp-fwd-acts ts "eng.deep" 0 8 edims nb x nil))
+              (dd (at dp 1))
+              (feat (concat2-rows (car cr) 8 (at dp 0) dd 0 nb (f32-vec-make (fx* nb (fx+ 8 dd)) 0.0))))
+         (linear-fwd feat hw hb nb (fx+ 8 dd) 1)))
+      ((equal arch "mlp")
+       (let ((mp0 (mlp-fwd-acts ts "eng.mlp" 0 8 edims nb x nil)))
+         (linear-fwd (at mp0 0) hw hb nb (at mp0 1) 1)))
+      (t (linear-fwd x hw hb nb 8 1)))))
+
+;; Forward-only inference logits [B, 2] for 2-head virality/saved MLP.
+(def- vir-fwd-logits ((vdims (list i64)) (ts (map str alnm/AlnmTensor)) (x f32-vec) (nb i64)) -> f32-vec
+  (let* ((mp0 (mlp-fwd-acts ts "vir.mlp" 0 8 vdims nb x nil))
+         (hw (alnm/alnmtensor-data (get ts "vir.head.w")))
+         (hb (alnm/alnmtensor-data (get ts "vir.head.b"))))
+    (linear-fwd (at mp0 0) hw hb nb (at mp0 1) 2)))
+
+;; Forward + exact reverse-mode backward for engagement model -> (loss . grad-map).
+(def- eng-value-and-grad ((arch str) (xl i64) (edims (list i64)) (ts (map str alnm/AlnmTensor))
+                          (x f32-vec) (ye f32-vec) (nb i64)) -> (pair f64 (map str f32-vec))
+  (let ((hw (alnm/alnmtensor-data (get ts "eng.head.w")))
+        (hb (alnm/alnmtensor-data (get ts "eng.head.b"))))
+    (cond
+      ((equal arch "dcnv2")
+       (let* ((cr (cross-fwd-acts ts 0 xl nb x x nil))
+              (dp (mlp-fwd-acts ts "eng.deep" 0 8 edims nb x nil))
+              (dd (at dp 1))
+              (hdim (fx+ 8 dd))
+              (feat (concat2-rows (car cr) 8 (at dp 0) dd 0 nb (f32-vec-make (fx* nb hdim) 0.0)))
+              (logits (linear-fwd feat hw hb nb hdim 1))
+              (lg (bce-loss-grad-loop logits ye 0 nb (f64/ 1.0 (f64 nb)) 0.0 (f32-vec-make nb 0.0)))
+              (dl (cdr lg))
+              (dhw (lin-dw-o dl feat 0 nb 1 hdim (f32-vec-make hdim 0.0)))
+              (dhb (lin-db-o dl 0 nb 1 (f32-vec-make 1 0.0)))
+              (dfeat (lin-dx-b dl hw 0 nb 1 hdim (f32-vec-make (fx* nb hdim) 0.0)))
+              (dcr (split-rows dfeat hdim 0 8 0 nb (f32-vec-make (fx* nb 8) 0.0)))
+              (ddp (split-rows dfeat hdim 8 dd 0 nb (f32-vec-make (fx* nb dd) 0.0))))
+         (->> dhb
+           (put (put (map) "eng.head.w" dhw) "eng.head.b")
+           (cross-bwd-acts (cdr cr) nb x dcr)
+           (mlp-bwd-acts (at dp 2) nb ddp)
+           (cons (car lg)))))
+      ((equal arch "mlp")
+       (let* ((mp0 (mlp-fwd-acts ts "eng.mlp" 0 8 edims nb x nil))
+              (hdim (at mp0 1))
+              (logits (linear-fwd (at mp0 0) hw hb nb hdim 1))
+              (lg (bce-loss-grad-loop logits ye 0 nb (f64/ 1.0 (f64 nb)) 0.0 (f32-vec-make nb 0.0)))
+              (dl (cdr lg))
+              (dhw (lin-dw-o dl (at mp0 0) 0 nb 1 hdim (f32-vec-make hdim 0.0)))
+              (dhb (lin-db-o dl 0 nb 1 (f32-vec-make 1 0.0)))
+              (dh (lin-dx-b dl hw 0 nb 1 hdim (f32-vec-make (fx* nb hdim) 0.0)))
+              (g0 (put (put (map) "eng.head.w" dhw) "eng.head.b" dhb)))
+         (cons (car lg) (mlp-bwd-acts (at mp0 2) nb dh g0))))
+      (t
+       (let* ((logits (linear-fwd x hw hb nb 8 1))
+              (lg (bce-loss-grad-loop logits ye 0 nb (f64/ 1.0 (f64 nb)) 0.0 (f32-vec-make nb 0.0)))
+              (dl (cdr lg))
+              (dhw (lin-dw-o dl x 0 nb 1 8 (f32-vec-make 8 0.0)))
+              (dhb (lin-db-o dl 0 nb 1 (f32-vec-make 1 0.0))))
+         (cons (car lg) (put (put (map) "eng.head.w" dhw) "eng.head.b" dhb)))))))
+
+;; Forward + exact reverse-mode backward for 2-head virality/saved MLP -> (loss . grad-map).
+(def- vir-value-and-grad ((vdims (list i64)) (ts (map str alnm/AlnmTensor))
+                          (x f32-vec) (yv f32-vec) (nb i64)) -> (pair f64 (map str f32-vec))
+  (let* ((mp0 (mlp-fwd-acts ts "vir.mlp" 0 8 vdims nb x nil))
+         (hdim (at mp0 1))
+         (hw (alnm/alnmtensor-data (get ts "vir.head.w")))
+         (hb (alnm/alnmtensor-data (get ts "vir.head.b")))
+         (logits (linear-fwd (at mp0 0) hw hb nb hdim 2))
+         (n2 (fx* nb 2))
+         (lg (bce-loss-grad-loop logits yv 0 n2 (f64/ 1.0 (f64 n2)) 0.0 (f32-vec-make n2 0.0)))
+         (dl (cdr lg))
+         (dhw (lin-dw-o dl (at mp0 0) 0 nb 2 hdim (f32-vec-make (fx* 2 hdim) 0.0)))
+         (dhb (lin-db-o dl 0 nb 2 (f32-vec-make 2 0.0)))
+         (dh (lin-dx-b dl hw 0 nb 2 hdim (f32-vec-make (fx* nb hdim) 0.0)))
+         (g0 (put (put (map) "vir.head.w" dhw) "vir.head.b" dhb)))
+    (cons (car lg) (mlp-bwd-acts (at mp0 2) nb dh g0))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Exact Tie-Aware ROC-AUC, Evaluation Metrics & Train/Serve Feature Parity
+;; ---------------------------------------------------------------------------
+
+;; Merge two ascending lists of (score . label) pairs.
+(def- merge-sl ((a (list (pair f64 f64))) (b (list (pair f64 f64))) (acc (list (pair f64 f64))))
+  -> (list (pair f64 f64))
   (cond
-    ((equal arch "dcnv2")
-     (rm/init-dcnv2 (rm/make-dcnv2cfg 8 xl hdims 'parallel 1) (cons seed 0)))
-    ((equal arch "mlp")
-     (let* ((p0 (rec/init-mlp (cons seed 1) "mlp" 8 hdims (map)))
-            (hd (nn/init-linear (cons seed 2) (last-int hdims) 1 t)))
-       (put (put p0 "head.w" (get hd "w")) "head.b" (get hd "b"))))
-    (t
-     (let ((hd (nn/init-linear (cons seed 3) 8 1 t)))
-       (put (put (map) "head.w" (get hd "w")) "head.b" (get hd "b"))))))
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((not (f64> (car (car a)) (car (car b))))
+     (merge-sl (cdr a) b (cons (car a) acc)))
+    (t (merge-sl a (cdr b) (cons (car b) acc)))))
 
-;; Initialize 2-head virality MLP params (8 -> hdims -> 2) matching ALNM1 kind=1 manifest.
-(def- init-vir-params ((hdims (list i64)) (seed i64)) -> (map str ten/Tensor)
-  (let* ((p0 (rec/init-mlp (cons seed 11) "mlp" 8 hdims (map)))
-         (hd (nn/init-linear (cons seed 12) (last-int hdims) 2 t)))
-    (put (put p0 "head.w" (get hd "w")) "head.b" (get hd "b"))))
-
-;; Forward pass returning logits [B, 1] for engagement model (dcnv2 | mlp | linear).
-(def- eng-forward ((arch str) (xl i64) (hdims (list i64)) (ps (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+;; Split list into two halves for bottom-up/top-down O(N log N) merge sort.
+(def- split-sl ((xs (list (pair f64 f64))) (l (list (pair f64 f64))) (r (list (pair f64 f64))))
+  -> (pair (list (pair f64 f64)) (list (pair f64 f64)))
   (cond
-    ((equal arch "dcnv2")
-     (rm/dcnv2-forward (rm/make-dcnv2cfg 8 xl hdims 'parallel 1) ps x))
-    ((equal arch "mlp")
-     (let ((h (rec/mlp-fwd ps "mlp" (len hdims) 'relu t x)))
-       (ops/t-linear h (get ps "head.w") (get ps "head.b"))))
+    ((null xs) (cons l r))
+    ((null (cdr xs)) (cons (cons (car xs) l) r))
+    (t (split-sl (cdr (cdr xs)) (cons (car xs) l) (cons (car (cdr xs)) r)))))
+
+(def- sort-sl ((xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (if (or (null xs) (null (cdr xs))) xs
+    (let ((sp (split-sl xs nil nil)))
+      (merge-sl (sort-sl (car sp)) (sort-sl (cdr sp)) nil))))
+
+;; Consume all consecutive elements tied with score s, returning (rest cnt pos-cnt).
+(def- tie-group ((xs (list (pair f64 f64))) (s f64) (cnt i64) (pos i64)) -> (vec any)
+  (if (or (null xs) (not (f64= (car (car xs)) s)))
+    (vec xs cnt pos)
+    (let ((p1 (if (not (f64< (cdr (car xs)) 0.5)) (fx+ pos 1) pos)))
+      (tie-group (cdr xs) s (fx+ cnt 1) p1))))
+
+;; Accumulate Mann-Whitney average-tie positive rank sum over ascending sorted (score . label) pairs.
+;; Always consumes the head pair unconditionally so recursion strictly decreases even on adversarial NaN.
+(def- roc-rank-sum ((xs (list (pair f64 f64))) (rank i64) (acc f64)) -> f64
+  (if (null xs) acc
+    (let* ((hd (car xs))
+           (p0 (if (not (f64< (cdr hd) 0.5)) 1 0))
+           (g (tie-group (cdr xs) (car hd) 1 p0))
+           (cnt (at g 1))
+           (pos (at g 2))
+           (avg-r (f64* 0.5 (f64+ (f64 rank) (f64 (fx- (fx+ rank cnt) 1))))))
+      (roc-rank-sum (at g 0) (fx+ rank cnt) (f64+ acc (f64* (f64 pos) avg-r))))))
+
+;; Check whether all elements in an f64 list are finite.
+(def- f64-list-finite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (alnm/f32-finite-p (car xs))) nil)
+    (t (f64-list-finite-p (cdr xs)))))
+
+;; Check whether all elements in an f32-vec are finite.
+(def- f32-vec-finite-p ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (alnm/f32-finite-p (f32-vec-ref v i))) nil)
+    (t (f32-vec-finite-p v (fx+ i 1) n))))
+
+;; Check whether all tensors in a list carry strictly finite f32 weights.
+(def- tensors-finite-p ((ts (list alnm/AlnmTensor))) -> bool
+  (if (null ts)
+    t
+    (let ((v (alnm/alnmtensor-data (car ts))))
+      (if (f32-vec-finite-p v 0 (f32-vec-len v))
+        (tensors-finite-p (cdr ts))
+        nil))))
+
+;; Validate one 11-column feature+label JSON row for length >= 11 and finite f32-range numeric entries.
+(def- row11-finite-p ((r any) (j i64)) -> bool
+  (cond
+    ((fx>= j 11) t)
     (t
-     (ops/t-linear x (get ps "head.w") (get ps "head.b")))))
+     (let ((x (at r j)))
+       (if (and (or (f64p x) (fixnump x)) (alnm/f32-finite-p (jnum x)))
+         (row11-finite-p r (fx+ j 1))
+         nil)))))
 
-;; Forward pass returning logits [B, 2] for 2-head virality/saved MLP.
-(def- vir-forward ((hdims (list i64)) (ps (map str ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
-  (let ((h (rec/mlp-fwd ps "mlp" (len hdims) 'relu t x)))
-    (ops/t-linear h (get ps "head.w") (get ps "head.b"))))
+;; Validate all JSON training/eval rows before allocating or running forward/backward math.
+(def- rows-finite-p ((rows any) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((r (at rows i)))
+      (if (and (vecp r) (fx>= (len r) 11) (row11-finite-p r 0))
+        (rows-finite-p rows (fx+ i 1) n)
+        nil))))
 
-;; Numerically stable mean BCE-with-logits loss for arbitrary shape [B, C] logits and targets.
-(def- bce-loss ((logits ten/Tensor) (targets ten/Tensor)) -> ten/Tensor
-  (rec/bce-with-logits logits targets nil 'mean))
+;; Build (score . label) list and count positives/negatives for exact tie-aware ROC-AUC.
+(def- build-sl ((ps (list f64)) (ys (list f64)) (np i64) (nn i64) (acc (list (pair f64 f64)))) -> (vec any)
+  (if (or (null ps) (null ys))
+    (vec acc np nn)
+    (let ((is-p (not (f64< (car ys) 0.5))))
+      (build-sl (cdr ps) (cdr ys) (if is-p (fx+ np 1) np) (if is-p nn (fx+ nn 1))
+        (cons (cons (car ps) (car ys)) acc)))))
+
+;; Exact tie-aware ROC-AUC matching ml.recsys_models/roc-auc (0.5 on single-class inputs).
+(def- roc-auc ((scores (list f64)) (labels (list f64))) -> f64
+  (let* ((b (build-sl scores labels 0 0 nil))
+         (np (at b 1))
+         (nn (at b 2)))
+    (if (or (fx= np 0) (fx= nn 0))
+      0.5
+      (let* ((rs (roc-rank-sum (sort-sl (at b 0)) 1 0.0))
+             (fp (f64 np))
+             (fn (f64 nn))
+             (u (f64- rs (f64* 0.5 (f64* fp (f64+ fp 1.0))))))
+        (f64/ u (f64* fp fn))))))
 
 ;; Serialize integer list to JSON array.
 (def- ints-json ((xs (list i64)) (first bool) (acc str)) -> str
@@ -274,7 +906,7 @@
        ",\"world_priors\":" priors-js
        ",\"feat_mask\":" (ints-json fm t "") "}"))
 
-;; Extract integer list from JSON vec in map.
+;; Extract integer list from JSON vec.
 (def- jvec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (jvec-ints v (fx+ i 1) n (cons (at v i) acc))))
 
@@ -282,31 +914,36 @@
 (def- jnum ((x any)) -> f64
   (cond ((f64p x) x) ((fixnump x) (f64 x)) (t 0.0)))
 
-;; Apply 8-element binary feature mask while flattening row vectors [f0..f7, eng, vir, sav] into lists.
-(def- extract-xy-loop ((rows any) (i i64) (n i64) (fm (vec i64))
-                       (ax (list f64)) (ae (list f64)) (av (list f64))) -> (vec (list f64))
+;; Fill flat f32-vec matrices X [N, 8], Ye [N, 1], Yv [N, 2] directly from JSON rows + 8-bit feature mask.
+(def- extract-xy-vecs ((rows any) (i i64) (n i64) (fm (vec i64))
+                       (vx !f32-vec) (ve !f32-vec) (vv !f32-vec)) -> (vec f32-vec)
   (if (fx>= i n)
-    (vec (reverse ax) (reverse ae) (reverse av))
+    (vec vx ve vv)
     (let* ((r (at rows i))
-           (f0 (if (fx= (at fm 0) 1) (jnum (at r 0)) 0.0))
-           (f1 (if (fx= (at fm 1) 1) (jnum (at r 1)) 0.0))
-           (f2 (if (fx= (at fm 2) 1) (jnum (at r 2)) 0.0))
-           (f3 (if (fx= (at fm 3) 1) (jnum (at r 3)) 0.0))
-           (f4 (if (fx= (at fm 4) 1) (jnum (at r 4)) 0.0))
-           (f5 (if (fx= (at fm 5) 1) (jnum (at r 5)) 0.0))
-           (f6 (if (fx= (at fm 6) 1) (jnum (at r 6)) 0.0))
-           (f7 (if (fx= (at fm 7) 1) (jnum (at r 7)) 0.0))
-           (ye (jnum (at r 8)))
-           (yv (jnum (at r 9)))
-           (ys (jnum (at r 10)))
-           (ax1 (cons f7 (cons f6 (cons f5 (cons f4 (cons f3 (cons f2 (cons f1 (cons f0 ax))))))))))
-      (extract-xy-loop rows (fx+ i 1) n fm ax1 (cons ye ae) (cons ys (cons yv av))))))
+           (b (fx* i 8))
+           ((x1 !f32-vec) (f32-vec-set vx b (if (fx= (at fm 0) 1) (jnum (at r 0)) 0.0)))
+           ((x2 !f32-vec) (f32-vec-set x1 (fx+ b 1) (if (fx= (at fm 1) 1) (jnum (at r 1)) 0.0)))
+           ((x3 !f32-vec) (f32-vec-set x2 (fx+ b 2) (if (fx= (at fm 2) 1) (jnum (at r 2)) 0.0)))
+           ((x4 !f32-vec) (f32-vec-set x3 (fx+ b 3) (if (fx= (at fm 3) 1) (jnum (at r 3)) 0.0)))
+           ((x5 !f32-vec) (f32-vec-set x4 (fx+ b 4) (if (fx= (at fm 4) 1) (jnum (at r 4)) 0.0)))
+           ((x6 !f32-vec) (f32-vec-set x5 (fx+ b 5) (if (fx= (at fm 5) 1) (jnum (at r 5)) 0.0)))
+           ((x7 !f32-vec) (f32-vec-set x6 (fx+ b 6) (if (fx= (at fm 6) 1) (jnum (at r 6)) 0.0)))
+           ((x8 !f32-vec) (f32-vec-set x7 (fx+ b 7) (if (fx= (at fm 7) 1) (jnum (at r 7)) 0.0)))
+           ((e1 !f32-vec) (f32-vec-set ve i (jnum (at r 8))))
+           ((v1 !f32-vec) (f32-vec-set vv (fx* i 2) (jnum (at r 9))))
+           ((v2 !f32-vec) (f32-vec-set v1 (fx+ (fx* i 2) 1) (jnum (at r 10)))))
+      (extract-xy-vecs rows (fx+ i 1) n fm x8 e1 v2))))
 
-;; Extract interleaved column c from 2-column flat list [a0, b0, a1, b1, ...].
-(def- take-col2 ((xs (list f64)) (want i64) (acc (list f64))) -> (list f64)
-  (if (or (null xs) (null (cdr xs)))
-    (reverse acc)
-    (take-col2 (cdr (cdr xs)) want (cons (if (fx= want 0) (car xs) (car (cdr xs))) acc))))
+;; Convert f32-vec logits to sigmoid probability list (stride 1 or 2, column off).
+(def- logits-sigmoid-col ((v f32-vec) (stride i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (logits-sigmoid-col v stride off (fx- i 1)
+      (cons (sigmoid-f64 (f32-vec-ref v (fx+ (fx* i stride) off))) acc))))
+
+;; Convert f32-vec labels to f64 list (stride 1 or 2, column off).
+(def- f32-col-list ((v f32-vec) (stride i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (f32-col-list v stride off (fx- i 1) (cons (f32-vec-ref v (fx+ (fx* i stride) off)) acc))))
 
 ;; Compute accuracy@0.5 and mean BCE logloss over predicted probabilities and binary labels.
 (def- eval-metrics-loop ((ps (list f64)) (ys (list f64)) (n i64) (ok i64) (ll f64)) -> (pair f64 f64)
@@ -314,11 +951,7 @@
     (let ((d (if (fx> n 0) (f64 n) 1.0)))
       (cons (f64/ (f64 ok) d) (f64/ ll d)))
     (let* ((p0 (car ps))
-           (p
-             (cond
-               ((f64< p0 1e-6) 1e-6)
-               ((f64> p0 0.999999) 0.999999)
-               (t p0)))
+           (p (cond ((f64< p0 1e-6) 1e-6) ((f64> p0 0.999999) 0.999999) (t p0)))
            (y (car ys))
            (hit (if (or (and (not (f64< p 0.5)) (not (f64< y 0.5))) (and (f64< p 0.5) (f64< y 0.5))) 1 0))
            (loss (f64- 0.0 (f64+ (f64* y (mp/log p)) (f64* (f64- 1.0 y) (mp/log (f64- 1.0 p)))))))
@@ -332,21 +965,14 @@
     (let* ((r (at rows i))
            (fresh (jnum (at r 2)))
            (pop (jnum (at r 3)))
-           (likes (jnum (at r 6)))
-           (be (f64+ (f64* 0.5 fresh) (f64* 0.5 likes)))
-           (bv (f64+ (f64* 0.5 likes) (f64* 0.5 pop))))
-      (baseline-scores-loop rows (fx+ i 1) n (cons be ae) (cons bv av)))))
-
-;; ---------------------------------------------------------------------------
-;; 3. Train/Serve-Identical Online Feature Extractor From /api/feed?candidates=1
-;; ---------------------------------------------------------------------------
+           (likes (jnum (at r 6))))
+      (baseline-scores-loop rows (fx+ i 1) n
+        (cons (f64+ (f64* 0.5 fresh) (f64* 0.5 likes)) ae)
+        (cons (f64+ (f64* 0.5 likes) (f64* 0.5 pop)) av)))))
 
 ;; Clamp x to [0.0, 1.0].
 (def- clamp01 ((x f64)) -> f64
-  (cond
-    ((f64> x 1.0) 1.0)
-    ((f64< x 0.0) 0.0)
-    (t x)))
+  (cond ((f64> x 1.0) 1.0) ((f64< x 0.0) 0.0) (t x)))
 
 ;; Compute exact 8-D pre-exposure feature vector for one /api/feed?candidates=1 post JSON object.
 (def- post-online-features ((post (map str any)) (now-u i64) (explorer-world str) (priors (map str any)))
@@ -364,20 +990,11 @@
          (f1 (if (has priors cw) (jnum (get priors cw)) 0.5))
          (f2 (f64/ 1.0 (f64+ 1.0 (f64/ (f64 age-hr) 12.0))))
          (f3 (clamp01 (f64/ (f64 apop) 100.0)))
-         (f4 (cond ((and (fx>= hr 18) (fx<= hr 23)) 1.0)
-                   ((and (fx>= hr 11) (fx<= hr 17)) 0.5)
-                   (t 0.2)))
+         (f4 (cond ((and (fx>= hr 18) (fx<= hr 23)) 1.0) ((and (fx>= hr 11) (fx<= hr 17)) 0.5) (t 0.2)))
          (f5 (clamp01 (f64/ (f64 cap-len) 120.0)))
          (f6 (clamp01 (f64/ (mp/log (f64+ 1.0 (f64 (if (fx< likes 0) 0 likes)))) 6.5)))
          (f7 (clamp01 (f64/ (f64 cmts) 10.0))))
     (vec f0 f1 f2 f3 f4 f5 f6 f7)))
-
-;; Return the name of the highest-magnitude feature for lightweight online attribution.
-(def- top-feature-name ((fv (vec f64))) -> str
-  (let* ((names (vec "same_world" "world_prior" "freshness" "author_pop"
-                     "hour_peak" "caption_len" "prior_likes" "prior_comments"))
-         (best (top-feat-loop fv 1 8 0 (at fv 0))))
-    (at names best)))
 
 ;; Argmax over 8-element f64 feature vector.
 (def- top-feat-loop ((fv (vec f64)) (i i64) (n i64) (bi i64) (bv f64)) -> i64
@@ -385,24 +1002,27 @@
     (let ((v (at fv i)))
       (if (f64> v bv) (top-feat-loop fv (fx+ i 1) n i v) (top-feat-loop fv (fx+ i 1) n bi bv)))))
 
-;; Build flat [N*8] feature list and per-post feature vectors for online candidate scoring.
+(def- top-feature-name ((fv (vec f64))) -> str
+  (at (vec "same_world" "world_prior" "freshness" "author_pop"
+           "hour_peak" "caption_len" "prior_likes" "prior_comments")
+      (top-feat-loop fv 1 8 0 (at fv 0))))
+
+;; Build flat [N, 8] f32-vec and per-post feature vectors for online candidate scoring.
 (def- build-online-x ((posts any) (i i64) (n i64) (now-u i64) (ew str) (priors (map str any))
-                      (fm (vec i64)) (ax (list f64)) (af (list (vec f64))))
-  -> (pair (list f64) (list (vec f64)))
+                      (fm (vec i64)) (vx !f32-vec) (af (list (vec f64)))) -> (pair f32-vec (list (vec f64)))
   (if (fx>= i n)
-    (cons (reverse ax) (reverse af))
-    (let* ((p (at posts i))
-           (fv (post-online-features p now-u ew priors))
-           (f0 (if (fx= (at fm 0) 1) (at fv 0) 0.0))
-           (f1 (if (fx= (at fm 1) 1) (at fv 1) 0.0))
-           (f2 (if (fx= (at fm 2) 1) (at fv 2) 0.0))
-           (f3 (if (fx= (at fm 3) 1) (at fv 3) 0.0))
-           (f4 (if (fx= (at fm 4) 1) (at fv 4) 0.0))
-           (f5 (if (fx= (at fm 5) 1) (at fv 5) 0.0))
-           (f6 (if (fx= (at fm 6) 1) (at fv 6) 0.0))
-           (f7 (if (fx= (at fm 7) 1) (at fv 7) 0.0))
-           (ax1 (cons f7 (cons f6 (cons f5 (cons f4 (cons f3 (cons f2 (cons f1 (cons f0 ax))))))))))
-      (build-online-x posts (fx+ i 1) n now-u ew priors fm ax1 (cons fv af)))))
+    (cons vx (reverse af))
+    (let* ((fv (post-online-features (at posts i) now-u ew priors))
+           (b (fx* i 8))
+           ((x1 !f32-vec) (f32-vec-set vx b (if (fx= (at fm 0) 1) (at fv 0) 0.0)))
+           ((x2 !f32-vec) (f32-vec-set x1 (fx+ b 1) (if (fx= (at fm 1) 1) (at fv 1) 0.0)))
+           ((x3 !f32-vec) (f32-vec-set x2 (fx+ b 2) (if (fx= (at fm 2) 1) (at fv 2) 0.0)))
+           ((x4 !f32-vec) (f32-vec-set x3 (fx+ b 3) (if (fx= (at fm 3) 1) (at fv 3) 0.0)))
+           ((x5 !f32-vec) (f32-vec-set x4 (fx+ b 4) (if (fx= (at fm 4) 1) (at fv 4) 0.0)))
+           ((x6 !f32-vec) (f32-vec-set x5 (fx+ b 5) (if (fx= (at fm 5) 1) (at fv 5) 0.0)))
+           ((x7 !f32-vec) (f32-vec-set x6 (fx+ b 6) (if (fx= (at fm 6) 1) (at fv 6) 0.0)))
+           ((x8 !f32-vec) (f32-vec-set x7 (fx+ b 7) (if (fx= (at fm 7) 1) (at fv 7) 0.0))))
+      (build-online-x posts (fx+ i 1) n now-u ew priors fm x8 (cons fv af)))))
 
 ;; Format online scored posts JSON array.
 (def- format-online-scores ((posts any) (i i64) (n i64) (scores (list f64)) (fvs (list (vec f64)))
@@ -434,8 +1054,12 @@
            (if (fixnump (at fm 6)) (at fm 6) 1) (if (fixnump (at fm 7)) (at fm 7) 1))
       (vec 1 1 1 1 1 1 1 1))))
 
+;; Merge two gradient maps (disjoint eng.* and vir.* keys).
+(def- merge-grad-maps ((ks (list str)) (src (map str f32-vec)) (dst (map str f32-vec))) -> (map str f32-vec)
+  (if (null ks) dst (merge-grad-maps (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
 ;; ---------------------------------------------------------------------------
-;; 4. Exported C-ABI Entrypoints for playground_ml_worker.mjs
+;; 5. Exported C-ABI Entrypoints for playground_ml_worker.mjs
 ;; ---------------------------------------------------------------------------
 
 ;; Validate live-edited model.aln source and return parsed config JSON.
@@ -456,22 +1080,6 @@
               ",\"train_rows\":" (str (modelspec-train-rows sp))
               ",\"features\":" (ints-json (modelspec-feat-mask sp) t "") "}")
          out-buf out-cap)))))
-
-;; Collect param tensors in key order for single-pass shared-memo DAG realization.
-(def- collect-param-tensors ((ks (list str)) (ps (map str ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
-  (if (null ks) (reverse acc) (collect-param-tensors (cdr ks) ps (cons (get ps (car ks)) acc))))
-
-;; Rebuild a realized param map from matching keys and realized tensor list.
-(def- rebuild-param-map ((ks (list str)) (ts (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (or (null ks) (null ts)) acc (rebuild-param-map (cdr ks) (cdr ts) (put acc (car ks) (car ts)))))
-
-;; Realize scalar loss and every updated param tensor in ONE shared-memo ml-eval-pure pass (O(V+E)).
-(def- realize-loss-and-params ((loss ten/Tensor) (ps (map str ten/Tensor))) -> (pair f64 (map str ten/Tensor))
-  (let* ((ks (map-keys ps))
-         (ts (collect-param-tensors ks ps nil))
-         (real (ten/ml-eval-pure (cons loss ts)))
-         (lval (car (ten/tensor-to-list (car real)))))
-    (cons lval (rebuild-param-map ks (cdr real) (map)))))
 
 ;; Validate an ALNM1 kind=1 binary pack and return its metadata + tensor count.
 (def ml-validate-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -505,10 +1113,7 @@
                     (xl (modelspec-cross-layers sp))
                     (edims (modelspec-hidden-dims sp))
                     (vdims (list 12 6))
-                    (ep (init-eng-params arch xl edims seed))
-                    (vp (init-vir-params vdims seed))
-                    (ts (append (pack-sub-params (map-keys ep) ep "eng." nil)
-                                (pack-sub-params (map-keys vp) vp "vir." nil)))
+                    (ts (init-all-tensors arch xl edims vdims seed))
                     (mjs (make-recsys-meta-json arch xl edims vdims priors-js (modelspec-feat-mask sp)))
                     (raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) mjs ts)))
                (write-out
@@ -516,7 +1121,7 @@
                       ",\"bytes\":" (str (len raw)) "}")
                  out-buf out-cap)))))))))
 
-;; Run 1 real ml.autograd mini-batch step on both engagement & virality models, returning updated ALNM1 pack.
+;; Run 1 exact reverse-mode AD mini-batch step on both engagement & virality models, returning updated ALNM1 pack.
 (def ml-train-step ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -528,52 +1133,51 @@
                (opt-name (json/json-get-str obj "optimizer" "adamw"))
                (lr (jnum (get-or obj "lr" 0.035)))
                (rows (get-or obj "batch" (vec))))
-          (if (or (not (vecp rows)) (fx= (len rows) 0))
-            (write-out (err-json "ml_train_step: empty batch") out-buf out-cap)
-            (match (crypto/base64-decode pb64)
-              ((res/Err e) (write-out (err-json e) out-buf out-cap))
-              ((res/Ok raw-pk)
-               (match (alnm/alnm-decode-recsys raw-pk "ml_train_step: expected ALNM1 kind=1 (recsys_bundle)")
-                 ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-                 ((res/Ok pk)
-                  (let* ((meta (alnm/alnmpack-meta pk))
-                         (ts (alnm/alnmpack-tensors pk))
-                         (ecfg (get meta "eng_cfg"))
-                         (vcfg (get meta "vir_cfg"))
-                         (arch (json/json-get-str ecfg "arch" "dcnv2"))
-                         (xl (json/json-get-int ecfg "cross_layers" 1))
-                         (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
-                         (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
-                         (fm (meta-feat-mask meta))
-                         (nb (len rows))
-                         (xy (extract-xy-loop rows 0 nb fm nil nil nil))
-                         (x (ten/tensor-from-f32-list (list nb 8) (at xy 0)))
-                         (ye (ten/tensor-from-f32-list (list nb 1) (at xy 1)))
-                         (yv (ten/tensor-from-f32-list (list nb 2) (at xy 2)))
-                         (ep0 (extract-sub-params (map-keys ts) ts "eng." 4 (map)))
-                         (vp0 (extract-sub-params (map-keys ts) ts "vir." 4 (map)))
-                         (evg (ag/value-and-grad (lambda (p) (bce-loss (eng-forward arch xl edims p x) ye)) ep0))
-                         (ep1-lazy (if (equal opt-name "sgd")
-                                     (car (opt/sgd-step ep0 (cdr evg) (opt/sgd-init ep0) lr 0.0 0.0001))
-                                     (car (opt/adamw-step ep0 (cdr evg) (opt/adamw-init ep0) lr 0.9 0.999 1e-8 0.001))))
-                         (ep-real (realize-loss-and-params (car evg) ep1-lazy))
-                         (eloss (car ep-real))
-                         (ep1 (cdr ep-real))
-                         (vvg (ag/value-and-grad (lambda (p) (bce-loss (vir-forward vdims p x) yv)) vp0))
-                         (vp1-lazy (if (equal opt-name "sgd")
-                                     (car (opt/sgd-step vp0 (cdr vvg) (opt/sgd-init vp0) lr 0.0 0.0001))
-                                     (car (opt/adamw-step vp0 (cdr vvg) (opt/adamw-init vp0) lr 0.9 0.999 1e-8 0.001))))
-                         (vp-real (realize-loss-and-params (car vvg) vp1-lazy))
-                         (vloss (car vp-real))
-                         (vp1 (cdr vp-real))
-                         (new-ts (append (pack-sub-params (map-keys ep1) ep1 "eng." nil)
-                                         (pack-sub-params (map-keys vp1) vp1 "vir." nil)))
-                         (out-raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts)))
-                    (write-out
-                      (cat "{\"ok\":true,\"eng_loss\":" (str eloss)
-                           ",\"vir_loss\":" (str vloss)
-                           ",\"pack_b64\":" (json/quote-str (crypto/base64-encode out-raw)) "}")
-                      out-buf out-cap))))))))))))
+          (cond
+            ((or (not (vecp rows)) (fx= (len rows) 0))
+             (write-out (err-json "ml_train_step: empty batch") out-buf out-cap))
+            ((or (not (alnm/f32-finite-p lr)) (not (f64> lr 0.0)) (f64> lr 1.0))
+             (write-out (err-json "ml_train_step: lr must be finite in (0, 1.0]") out-buf out-cap))
+            ((not (rows-finite-p rows 0 (len rows)))
+             (write-out (err-json "ml_train_step: non-finite or malformed batch row") out-buf out-cap))
+            (t
+             (match (crypto/base64-decode pb64)
+               ((res/Err e) (write-out (err-json e) out-buf out-cap))
+               ((res/Ok raw-pk)
+                (match (alnm/alnm-decode-recsys raw-pk "ml_train_step: expected ALNM1 kind=1 (recsys_bundle)")
+                  ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                  ((res/Ok pk)
+                   (let* ((meta (alnm/alnmpack-meta pk))
+                          (ts (alnm/alnmpack-tensors pk))
+                          (ecfg (get meta "eng_cfg"))
+                          (vcfg (get meta "vir_cfg"))
+                          (arch (json/json-get-str ecfg "arch" "dcnv2"))
+                          (xl (json/json-get-int ecfg "cross_layers" 1))
+                          (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
+                          (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
+                          (fm (meta-feat-mask meta))
+                          (nb (len rows))
+                          (xy (extract-xy-vecs rows 0 nb fm
+                                (f32-vec-make (fx* nb 8) 0.0)
+                                (f32-vec-make nb 0.0)
+                                (f32-vec-make (fx* nb 2) 0.0)))
+                          (x (at xy 0))
+                          (ye (at xy 1))
+                          (yv (at xy 2))
+                          (evg (eng-value-and-grad arch xl edims ts x ye nb))
+                          (vvg (vir-value-and-grad vdims ts x yv nb))
+                          (all-gs (merge-grad-maps (map-keys (cdr vvg)) (cdr vvg) (cdr evg)))
+                          (new-ts (apply-opt-map (map-keys ts) ts all-gs opt-name lr nil)))
+                     (if (or (not (alnm/f32-finite-p (car evg)))
+                             (not (alnm/f32-finite-p (car vvg)))
+                             (not (tensors-finite-p new-ts)))
+                       (write-out (err-json "ml_train_step: non-finite loss or weights (diverged)") out-buf out-cap)
+                       (let ((out-raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts)))
+                         (write-out
+                           (cat "{\"ok\":true,\"eng_loss\":" (str (car evg))
+                                ",\"vir_loss\":" (str (car vvg))
+                                ",\"pack_b64\":" (json/quote-str (crypto/base64-encode out-raw)) "}")
+                           out-buf out-cap)))))))))))))))
 
 ;; Evaluate ALNM1 kind=1 models on a validation/test split vs explicit heuristic baselines.
 (def ml-eval-split ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -585,57 +1189,63 @@
         (let* ((obj (cdr pr))
                (pb64 (json/json-get-str obj "pack_b64" ""))
                (rows (get-or obj "rows" (vec))))
-          (if (or (not (vecp rows)) (fx= (len rows) 0))
-            (write-out (err-json "ml_eval_split: empty rows") out-buf out-cap)
-            (match (crypto/base64-decode pb64)
-              ((res/Err e) (write-out (err-json e) out-buf out-cap))
-              ((res/Ok raw-pk)
-               (match (alnm/alnm-decode-recsys raw-pk "ml_eval_split: expected ALNM1 kind=1 (recsys_bundle)")
-                 ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-                 ((res/Ok pk)
-                  (let* ((meta (alnm/alnmpack-meta pk))
-                         (ts (alnm/alnmpack-tensors pk))
-                         (ecfg (get meta "eng_cfg"))
-                         (vcfg (get meta "vir_cfg"))
-                         (arch (json/json-get-str ecfg "arch" "dcnv2"))
-                         (xl (json/json-get-int ecfg "cross_layers" 1))
-                         (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
-                         (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
-                         (fm (meta-feat-mask meta))
-                         (n (len rows))
-                         (xy (extract-xy-loop rows 0 n fm nil nil nil))
-                         (x (ten/tensor-from-f32-list (list n 8) (at xy 0)))
-                         (ep (extract-sub-params (map-keys ts) ts "eng." 4 (map)))
-                         (vp (extract-sub-params (map-keys ts) ts "vir." 4 (map)))
-                         (both (ten/ml-eval-pure (list (ops/t-sigmoid (eng-forward arch xl edims ep x))
-                                                       (ops/t-sigmoid (vir-forward vdims vp x)))))
-                         (epreds (ten/tensor-to-list (car both)))
-                         (vpreds-all (ten/tensor-to-list (car (cdr both))))
-                         (vpreds (take-col2 vpreds-all 0 nil))
-                         (spreds (take-col2 vpreds-all 1 nil))
-                         (yl-eng (at xy 1))
-                         (yl-vir (take-col2 (at xy 2) 0 nil))
-                         (yl-sav (take-col2 (at xy 2) 1 nil))
-                         (eng-auc (rm/roc-auc epreds yl-eng))
-                         (vir-auc (rm/roc-auc vpreds yl-vir))
-                         (sav-auc (rm/roc-auc spreds yl-sav))
-                         (em (eval-metrics-loop epreds yl-eng 0 0 0.0))
-                         (vm (eval-metrics-loop vpreds yl-vir 0 0 0.0))
-                         (bases (baseline-scores-loop rows 0 n nil nil))
-                         (base-eng-auc (rm/roc-auc (car bases) yl-eng))
-                         (base-vir-auc (rm/roc-auc (cdr bases) yl-vir)))
-                    (write-out
-                      (cat "{\"ok\":true,\"rows\":" (str n)
-                           ",\"arch\":" (json/quote-str arch)
-                           ",\"eng_auc\":" (str eng-auc)
-                           ",\"eng_acc\":" (str (car em))
-                           ",\"eng_logloss\":" (str (cdr em))
-                           ",\"base_eng_auc\":" (str base-eng-auc)
-                           ",\"vir_auc\":" (str vir-auc)
-                           ",\"vir_acc\":" (str (car vm))
-                           ",\"sav_auc\":" (str sav-auc)
-                           ",\"base_vir_auc\":" (str base-vir-auc) "}")
-                      out-buf out-cap))))))))))))
+          (cond
+            ((or (not (vecp rows)) (fx= (len rows) 0))
+             (write-out (err-json "ml_eval_split: empty rows") out-buf out-cap))
+            ((not (rows-finite-p rows 0 (len rows)))
+             (write-out (err-json "ml_eval_split: non-finite or malformed eval row") out-buf out-cap))
+            (t
+             (match (crypto/base64-decode pb64)
+               ((res/Err e) (write-out (err-json e) out-buf out-cap))
+               ((res/Ok raw-pk)
+                (match (alnm/alnm-decode-recsys raw-pk "ml_eval_split: expected ALNM1 kind=1 (recsys_bundle)")
+                  ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+                  ((res/Ok pk)
+                   (let* ((meta (alnm/alnmpack-meta pk))
+                          (ts (alnm/alnmpack-tensors pk))
+                          (ecfg (get meta "eng_cfg"))
+                          (vcfg (get meta "vir_cfg"))
+                          (arch (json/json-get-str ecfg "arch" "dcnv2"))
+                          (xl (json/json-get-int ecfg "cross_layers" 1))
+                          (edims (jvec-ints (get ecfg "hidden_dims") 0 (len (get ecfg "hidden_dims")) nil))
+                          (vdims (jvec-ints (get vcfg "hidden_dims") 0 (len (get vcfg "hidden_dims")) nil))
+                          (fm (meta-feat-mask meta))
+                          (n (len rows))
+                          (xy (extract-xy-vecs rows 0 n fm
+                                (f32-vec-make (fx* n 8) 0.0)
+                                (f32-vec-make n 0.0)
+                                (f32-vec-make (fx* n 2) 0.0)))
+                          (x (at xy 0))
+                          (el (eng-fwd-logits arch xl edims ts x n))
+                          (vl (vir-fwd-logits vdims ts x n)))
+                     (if (or (not (f32-vec-finite-p el 0 n)) (not (f32-vec-finite-p vl 0 (fx* n 2))))
+                       (write-out (err-json "ml_eval_split: non-finite model logits") out-buf out-cap)
+                       (let* ((epreds (logits-sigmoid-col el 1 0 (fx- n 1) nil))
+                              (vpreds (logits-sigmoid-col vl 2 0 (fx- n 1) nil))
+                              (spreds (logits-sigmoid-col vl 2 1 (fx- n 1) nil))
+                              (yl-eng (f32-col-list (at xy 1) 1 0 (fx- n 1) nil))
+                              (yl-vir (f32-col-list (at xy 2) 2 0 (fx- n 1) nil))
+                              (yl-sav (f32-col-list (at xy 2) 2 1 (fx- n 1) nil))
+                              (eng-auc (roc-auc epreds yl-eng))
+                              (vir-auc (roc-auc vpreds yl-vir))
+                              (sav-auc (roc-auc spreds yl-sav))
+                              (em (eval-metrics-loop epreds yl-eng 0 0 0.0))
+                              (vm (eval-metrics-loop vpreds yl-vir 0 0 0.0))
+                              (bases (baseline-scores-loop rows 0 n nil nil))
+                              (base-eng-auc (roc-auc (car bases) yl-eng))
+                              (base-vir-auc (roc-auc (cdr bases) yl-vir)))
+                         (write-out
+                           (cat "{\"ok\":true,\"rows\":" (str n)
+                                ",\"arch\":" (json/quote-str arch)
+                                ",\"eng_auc\":" (str eng-auc)
+                                ",\"eng_acc\":" (str (car em))
+                                ",\"eng_logloss\":" (str (cdr em))
+                                ",\"base_eng_auc\":" (str base-eng-auc)
+                                ",\"vir_auc\":" (str vir-auc)
+                                ",\"vir_acc\":" (str (car vm))
+                                ",\"sav_auc\":" (str sav-auc)
+                                ",\"base_vir_auc\":" (str base-vir-auc) "}")
+                           out-buf out-cap)))))))))))))))
 
 ;; Score live /api/feed?candidates=1 posts online using exact train/serve-identical 8-D pre-exposure features.
 (def ml-score-online ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -669,18 +1279,17 @@
                          (priors (let ((p0 (get-or meta "world_priors" nil))) (if (mapp p0) p0 (map))))
                          (fm (meta-feat-mask meta))
                          (n (len posts))
-                         (ox (build-online-x posts 0 n now-u ew priors fm nil nil))
-                         (x (ten/tensor-from-f32-list (list n 8) (car ox)))
+                         (ox (build-online-x posts 0 n now-u ew priors fm (f32-vec-make (fx* n 8) 0.0) nil))
                          (scores
                            (if (equal mode "virality")
-                             (let ((vp (extract-sub-params (map-keys ts) ts "vir." 4 (map))))
-                               (take-col2 (ten/tensor-to-list (ops/t-sigmoid (vir-forward vdims vp x))) 0 nil))
-                             (let ((ep (extract-sub-params (map-keys ts) ts "eng." 4 (map))))
-                               (ten/tensor-to-list (ops/t-sigmoid (eng-forward arch xl edims ep x))))))
-                         (sjs (format-online-scores posts 0 n scores (cdr ox)
-                                (strbuf-push-str! (strbuf-new 512) "["))))
-                    (write-out (cat "{\"ok\":true,\"mode\":" (json/quote-str mode) ",\"scores\":" sjs "}")
-                      out-buf out-cap))))))))))))
+                             (logits-sigmoid-col (vir-fwd-logits vdims ts (car ox) n) 2 0 (fx- n 1) nil)
+                             (logits-sigmoid-col (eng-fwd-logits arch xl edims ts (car ox) n) 1 0 (fx- n 1) nil))))
+                    (if (not (f64-list-finite-p scores))
+                      (write-out (err-json "ml_score_online: non-finite online scores") out-buf out-cap)
+                      (let ((sjs (format-online-scores posts 0 n scores (cdr ox)
+                                   (strbuf-push-str! (strbuf-new 512) "["))))
+                        (write-out (cat "{\"ok\":true,\"mode\":" (json/quote-str mode) ",\"scores\":" sjs "}")
+                          out-buf out-cap))))))))))))))
 
 (export-c "ml_check_config" ml-check-config
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

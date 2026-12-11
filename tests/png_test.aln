@@ -867,6 +867,71 @@
                  ((res/Ok d) (img/image-equal? im d))
                  ((res/Err _) nil)))))))))
 
+;; Builds a 256-entry RGB palette where entry i has RGB = (i, (i*3)&255, (255-i)).
+(def- mk-pal256 ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb i))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fx* i 3) 255))))
+      (mk-pal256 (fx+ i 1) (strbuf-push-byte! s2 (fx- 255 i))))))
+
+;; Verifies direct 1-pass 8-bit palette decoder across RGB/RGBA(tRNS), tail widths (5px), None->Up/Avg/Paeth transitions,
+;; pn=256 high-bit indices in byte 3 of u32 groups, and out-of-range index rejection in both body and tail pixels.
+(def- test-pal8-fast-path () -> bool
+  (let* ((plte (bytes-of (list 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150) (strbuf-new 15)))
+         (trns (bytes-of (list 0 128 200 255) (strbuf-new 4)))
+         ;; 5x3 RGB pal8: row 0 None [0,1,2,3,4], row 1 Up [1,1,0,0,0] -> [1,2,2,3,4], row 2 None [4,3,2,1,0]
+         (raw-ok (bytes-of (list 0 0 1 2 3 4  2 1 1 0 0 0  0 4 3 2 1 0) (strbuf-new 18)))
+         (p-rgb (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 3 8 3 0))
+                     (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-ok)) (mk-chunk "IEND" "")))
+         (p-rgba (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 3 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "tRNS" trns)
+                      (mk-chunk "IDAT" (z/zlib-compress raw-ok)) (mk-chunk "IEND" "")))
+         ;; None -> Avg (row 1: avg([0,4,2,2,4], left) + [1,0,1,1,0] -> [1,2,3,3,3]) and None -> Paeth (row 3)
+         (raw-ap (bytes-of (list 0 0 4 2 2 4  3 1 0 1 1 0  0 2 3 1 4 0  4 0 0 0 0 1) (strbuf-new 24)))
+         (p-ap (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 4 8 3 0))
+                    (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-ap)) (mk-chunk "IEND" "")))
+         ;; pn=256 with high-bit (>= 128) index in byte 3 of bytes-u32-at group (idx 200, 255) and 2px tail
+         (plte256 (mk-pal256 0 (strbuf-new 768)))
+         (raw-256 (bytes-of (list 0 1 2 3 200 128 255  0 10 20 30 255 0 199) (strbuf-new 14)))
+         (p-256 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 6 2 8 3 0))
+                     (mk-chunk "PLTE" plte256) (mk-chunk "IDAT" (z/zlib-compress raw-256)) (mk-chunk "IEND" "")))
+         ;; Out-of-range index 5 in 1..3px tail of None row (pixel 4 of width 5) and on Up row
+         (raw-oob0 (bytes-of (list 0 0 1 2 3 5) (strbuf-new 6)))
+         (raw-oob1 (bytes-of (list 0 0 1 2 3 4  2 0 0 0 0 1) (strbuf-new 12)))
+         (p-oob0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob0)) (mk-chunk "IEND" "")))
+         (p-oob1 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 2 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob1)) (mk-chunk "IEND" "")))
+         (im-rgb (png/pngdecoded-image (ok-dec (png/png-decode p-rgb) "pal8-rgb")))
+         (im-rgba (png/pngdecoded-image (ok-dec (png/png-decode p-rgba) "pal8-rgba")))
+         (im-ap (png/pngdecoded-image (ok-dec (png/png-decode p-ap) "pal8-ap")))
+         (im-256 (png/pngdecoded-image (ok-dec (png/png-decode p-256) "pal8-256"))))
+    (and (fx= (img/image-channels im-rgb) 3)
+         (fx= (img/image-byte-at im-rgb 0) 10)
+         (fx= (img/image-byte-at im-rgb 14) 150)
+         (fx= (img/image-byte-at im-rgb 15) 40)
+         (fx= (img/image-byte-at im-rgb 29) 150)
+         (fx= (img/image-byte-at im-rgb 30) 130)
+         (fx= (img/image-byte-at im-rgb 44) 30)
+         (fx= (img/image-channels im-rgba) 4)
+         (fx= (img/image-byte-at im-rgba 3) 0)
+         (fx= (img/image-byte-at im-rgba 7) 128)
+         (fx= (img/image-byte-at im-rgba 11) 200)
+         (fx= (img/image-byte-at im-rgba 15) 255)
+         (fx= (img/image-byte-at im-rgba 19) 255)
+         (fx= (img/image-byte-at im-rgba 23) 128)
+         (fx= (img/image-byte-at im-ap 15) 40)
+         (fx= (img/image-byte-at im-ap 21) 100)
+         (fx= (img/image-byte-at im-ap 45) 70)
+         (fx= (img/image-byte-at im-ap 57) 40)
+         (fx= (img/image-byte-at im-256 9) 200)
+         (fx= (img/image-byte-at im-256 11) 55)
+         (fx= (img/image-byte-at im-256 15) 255)
+         (fx= (img/image-byte-at im-256 27) 255)
+         (match (png/png-decode-image p-oob0) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob1) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -881,4 +946,5 @@
     ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")
     ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
     ((not (test-wide-row-64k)) "FAIL: test-wide-row-64k")
+    ((not (test-pal8-fast-path)) "FAIL: test-pal8-fast-path")
     (t "ALL_TESTS_PASSED")))

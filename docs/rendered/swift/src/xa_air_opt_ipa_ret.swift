@@ -428,9 +428,9 @@ func xaAirIpaResolve(_ op: Any?, _ vt: Any?, _ blocks: Any?, _ inc1: Any?, _ fue
     }
 }
 
-/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-/// runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-/// proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+/// or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+/// 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 func xaAirIpaF64Class(_ op: Any?, _ ctx: Any?) -> Any? {
     let r = xaAirIpaResolve(op, nth(0, ctx), nth(1, ctx), nth(2, ctx), 16)
     if !(xaAirVOpTag(r) == "var") {
@@ -453,9 +453,13 @@ func xaAirIpaF64Class(_ op: Any?, _ ctx: Any?) -> Any? {
             if !(xaAirSroaBxDefF64P(ins, opstr, args, nth(3, ctx)) != nil) {
                 return nil
             } else if (opstr == "h.f64.box" || (opstr == "call.rt" && xaAirSroaBxRawDefP(opstr, args, true) != nil)) {
-                return "fresh"
+                return xaAirIpaFreshCls(op, ctx)
             } else if opstr == "h.const" {
-                return "const"
+                if xaAirIpaFreshCls(op, ctx) == "fresh" {
+                    return "const"
+                } else {
+                    return "f64"
+                }
             } else {
                 return "f64"
             }
@@ -867,7 +871,7 @@ func xaAirIpaRetLocal(_ fn: Any?, _ dk: Any?) -> Any? {
         } else {
             let vt = xaAirFnValtbl(fn)
             let useCnt = xaAirOptCountUsesBlks(blocks, 0, nb, [:])
-            let ctx = [vt, blocks, xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(blocks[0]), [:]), dk]
+            let ctx = [vt, blocks, xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(blocks[0]), [:]), dk, useCnt]
             let sp = ((nth(0, sf)) == nil ? nil : xaAirIpaSitesSpec(nth(0, sf), n, fn, useCnt, ctx))
             return [nth(0, sf), nth(1, sf), joins, sp, ctx, useCnt]
         }

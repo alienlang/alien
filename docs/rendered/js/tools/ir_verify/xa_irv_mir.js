@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1098,17 +1098,38 @@ function xavAmirCheckUnprivD4aFns(mirFns) {
   }
 }
 
-/** Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`). */
+/** True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask). */
 // local
-/** @param {string} fnName @param {bigint} idx @param {boolean} strictP @param {bigint} op @param {bigint} alen @returns {(string | null)} */
-function xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen) {
+/** @returns {boolean} */
+function xavBoptsFpxP(bopts) {
+  return (
+    al_eq(bopts, true)
+      ? true
+      : (al_truthy(fixnump(bopts)) ? al_bool((!((bopts & 1n) === 0n))) : null)
+  );
+}
+
+/** True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`. */
+// local
+/** @returns {boolean} */
+function xavBoptsPrivP(bopts) {
+  return (al_truthy(fixnump(bopts)) ? al_bool((!((bopts & 2n) === 0n))) : null);
+}
+
+/**
+ * Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
+ * unless `--allow-priv-isa` is also active).
+ */
+// local
+/** @param {string} fnName @param {bigint} idx @param {boolean} strictP @param {boolean} allowPriv @param {bigint} op @param {bigint} alen @returns {(string | null)} */
+function xavAmirCheckD4aIsa(ins, fnName, idx, strictP, allowPriv, op, alen) {
   if (((op === 235n) || (op === 236n))) {
     if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
       return null;
     } else {
       return (fnName + "@" + al_str(idx) + ": invalid rdrand/rdseed operand in op " + al_str(op));
     }
-  } else if (al_truthy(strictP)) {
+  } else if ((al_truthy(strictP) && (!al_truthy(allowPriv)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged ISA op under --strict-unpriv: " + al_str(op));
   } else if ((!(alen === 1n))) {
     return (fnName + "@" + al_str(idx) + ": unexpected operands on 0-arg op " + al_str(op));
@@ -1124,8 +1145,8 @@ function xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen) {
  * SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
  * probe 182); label ops route to `xav-amir-check-inst-labels`.
  */
-/** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {boolean} allowFpx */
-function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, allowFpx) {
+/** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
+function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, bopts) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": MIR instruction is not a list");
   } else {
@@ -1201,7 +1222,7 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
           return al_or(
             xavCheckFpxInst(ins, fnName, idx, op, alen),
             () => (
-              al_truthy(allowFpx)
+              al_truthy(xavBoptsFpxP(bopts))
                 ? null
                 : (fnName + "@" + al_str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
             )
@@ -1500,7 +1521,7 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         case 236n:
         case 237n:
         {
-          return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen);
+          return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, xavBoptsPrivP(bopts), op, alen);
         }
         case 183n:
         {
@@ -1727,16 +1748,16 @@ function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls
 }
 
 /** Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function. */
-/** @template V @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {boolean} allowFpx */
-function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls, strictP, allowFpx) {
+/** @template V @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
+function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls, strictP, bopts) {
   if ((insts === null)) {
     return null;
   } else {
-    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP, allowFpx);
+    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP, bopts);
     if ((!(e === null))) {
       return e;
     } else {
-      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP, allowFpx);
+      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP, bopts);
     }
   }
 }

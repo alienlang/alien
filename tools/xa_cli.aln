@@ -138,7 +138,7 @@
     "xa_comp_mod_mir.aln"
     "xa_comp_mod_tramp.aln"
     "xa_comp_mod_m4b.aln" "xa_comp_mod_m4b_b.aln"
-    "xa_comp_mod_obj.aln"
+    "xa_comp_mod_obj.aln" "xa_comp_mod_freestanding.aln"
     "xa_comp_modscope.aln"
     "xa_comp_word.aln"
     "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln"
@@ -170,6 +170,8 @@
     ((equal k "aln-manifest") "--aln-manifest")
     ((equal k "link-libs-rev") "--link-lib")
     ((equal k "link-dirs-rev") "--link-dir")
+    ((equal k "quoted-defs-rev") "--quoted-def")
+    ((equal k "sources-rev") "--source")
     ((equal k "a64-lse") (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse"))
     ((equal k "a64-dotprod") (if (equal (get opts "a64-dotprod") "off") "--no-a64-dotprod" "--a64-dotprod"))
     (t (cat "--" k))))
@@ -267,6 +269,8 @@
   (cond
     ((get opts "help")
      (xac-print-help))
+    ((and (xac-freestanding-target-p opts) (not (get opts "lean")))
+     (xac-dispatch-freestanding opts self-dir t0))
     ((and (get opts "native") (null (get opts "verify")) (null (get opts "verify-native")))
      (xac-err-opts opts "cli" "--native is only valid with --verify (use --verify --native or --verify-native)" 1 t0))
     ((or (get opts "verify-native") (and (get opts "verify") (get opts "native")))
@@ -290,6 +294,8 @@
 ;; Dispatch parsed CLI options with optional cached sys-stat tuple for --file.
 (def- xac-dispatch-build-st ((opts xac-Opts) (self-dir str) (t0 i64) (file-st any)) -> i64 (!io !fs !net !exec !try)
   (cond
+    ((and (xac-freestanding-target-p opts) (not (get opts "lean")))
+     (xac-dispatch-freestanding opts self-dir t0))
     ((get opts "reader-self-test")
      (xac-reader-self-test))
     ((and (get opts "native") (null (get opts "verify")) (null (get opts "verify-native")))
@@ -845,6 +851,7 @@
            (not (get opts "check-only"))
            (not (get opts "assemble"))
            (not (get opts "help"))
+           (not (xac-freestanding-target-p opts))
            (xac-any-a64-target-p opts))
     (let ((lse-env (xac-getenv "ALIEN_A64_LSE")))
       (cond
@@ -878,6 +885,14 @@
                 (pre-err
                  (cond
                    ((get opts0 "help") nil)
+                   ((and (get opts0 "lean") (get opts0 "alien-s"))
+                    (xac-lean-alien-s-pre-err opts0))
+                   ((and (xac-freestanding-target-p opts0) (get opts0 "lean"))
+                    (cons "lean" (cat "--lean on freestanding target " (get opts0 "target") " requires --alien-s")))
+                   ((xac-freestanding-target-p opts0)
+                    (xac-fs-pre-err opts0))
+                   ((not (null (xac-hosted-fs-flag-err opts0)))
+                    (xac-hosted-fs-flag-err opts0))
                    ((and (get opts0 "strict-types") (get opts0 "no-typecheck"))
                     (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
                    (source-output-err (cons "cli" source-output-err))

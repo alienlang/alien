@@ -513,9 +513,9 @@
 ;; block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
 ;; stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 ;; rarely runs.
-(def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) av cold subst tests acc chg hi valtbl vctx)
+(def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) av cold subst tests acc chg hi valtbl vctx lb1)
   (if (fx>= i n)
-    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg vctx)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg vctx lb1)
     (let* ((orig (vec-ref insts i))
            (ins (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
            (op0 (xa-air-inst-op ins))
@@ -559,7 +559,7 @@
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))
-          (xa-air-opt-gvn-insts insts (fx+ i 1) n next cold subst tests nacc sub-chg hi valtbl vctx1))
+          (xa-air-opt-gvn-insts insts (fx+ i 1) n next cold subst tests nacc sub-chg hi valtbl vctx1 (xa-air-opt-gvn-lb1-next op attrs lb1)))
         (let* ((dst (car dsts))
                (name (xa-air-v-dst-name dst))
                (hit (if av-nonempty (get av-m key) nil))
@@ -578,11 +578,11 @@
                    (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                (xa-air-opt-gvn-insts insts (fx+ i 1) n av cold subst (put tests name known)
                  (cons (if hi (xa-air-opt-h-b1-fold-inst dsts src attrs truth)
-                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) prefix) t hi valtbl vctx1)))
-            ((and (pairp hit) (xa-air-type-eq-p (xa-air-v-dst-type dst) (nth 1 hit))
+                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) prefix) t hi valtbl vctx1 lb1)))
+            ((and (pairp hit) (xa-air-type-eq-p (xa-air-v-dst-type dst) (nth 1 hit)) (or hi (not pred) (has lb1 (car hit)))
                   (or (null facts) (equal facts (nth 2 hit))))
              (xa-air-opt-gvn-insts insts (fx+ i 1) n av cold (put subst name (list 'var (car hit)))
-               tests (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t hi valtbl vctx1))
+               tests (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t hi valtbl vctx1 lb1))
             (t
              (let ((nacc (cond (chg (cons ins acc))
                                (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
@@ -592,7 +592,7 @@
                ;; Availability entries are always non-nil; don't probe the same key twice.
                (xa-air-opt-gvn-insts insts (fx+ i 1) n
                  (if (null hit) (xa-air-opt-gvn-av-add av key (xa-air-opt-gvn-def dst facts)) av) cold
-                 subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl vctx2)))))))))
+                 subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl vctx2 (if (and (not hi) pred) (put lb1 name t) lb1))))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
 (def xa-air-opt-gvn-in-edge (state bname)
@@ -714,7 +714,7 @@
                 (if (and (eq ni2 insts) (eq nt2 term0)) edits (put edits b (xa-air-mk-blk b bname bparams ni2 nt2 battrs)))
                 cfg-chg hi valtbl has-hnd vctx))
             (let* ((ir (xa-air-opt-gvn-insts insts 0 ni in (and (not hi) (xa-air-opt-tags-has-p battrs "cold")) subst tests
-                         nil nil hi valtbl vctx))
+                         nil nil hi valtbl vctx (map)))
                    (av (nth 1 ir))
                    (nsubst (nth 2 ir))
                    (ntests (nth 3 ir))
@@ -724,7 +724,7 @@
                    (ed-p (or (nth 4 ir) (not (eq nterm term0))))
                    (no-s (xa-air-opt-gvn-no-succ-p nterm))
                    (folded-j (and (not no-s) (not (eq nterm term)) (equal (str (xa-air-term-op nterm)) "jump")))
-                   (br0 (if (or no-s folded-j) nil (xa-air-opt-gvn-branch nterm av ntests)))
+                   (br0 (if (or no-s folded-j) nil (xa-air-opt-gvn-branch-ex nterm av ntests (nth 6 ir))))
                    (br1 (cond
                           (folded-j (cons 'only (xa-air-v-op-arg1 (car (xa-air-term-args nterm)))))
                           ((or (null br0) (null nvctx) (fx= (map-len (nth 3 nvctx)) 0)) br0)
@@ -802,7 +802,7 @@
               (battrs (xa-air-blk-attrs blk))
               (ir (xa-air-opt-gvn-insts insts 0 (vec-len insts) (xa-air-opt-gvn-av-empty)
                     (xa-air-opt-tags-has-p battrs "cold") (map) (map) nil nil nil valtbl
-                    (if vtrack-p (list (map) (map) (map) (map)) nil)))
+                    (if vtrack-p (list (map) (map) (map) (map)) nil) (map)))
               (nsubst (nth 2 ir))
               (term (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst))))
          (if (or (nth 4 ir) (not (eq term term0)))
@@ -2916,7 +2916,8 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns1 (xa-air-ptw-post-fns-data (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) (xa-air-mod-data lmod)))
+           (fns0b (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)))
+           (fns1 (xa-air-ptw-post-fns-data fns0b (xa-air-mod-data lmod)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))

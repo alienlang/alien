@@ -410,13 +410,13 @@
   (def- mm-fail ((mk !u8-vec) (k i64)) -> !u8-vec
     (u8-vec-set mk (fx- (len mk) 1) k))
 
-  ;; Runs forward and backward steps k = 1, 2, ... inside one trimmed box until the frontiers meet or a cap fails.
-  (def- ms-step ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
+  ;; Runs forward and backward steps k = 1, 2, ... inside one trimmed box, returning vv with tail=w, tail+1=xm (or -1/-2 on cap), tail+2=ym.
+  (def- ms-step ((c MCtx) (vv !i64-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
                  (y1 i64) (odd bool) (bw i64) (foff i64) (tail i64) (k i64) (fmin i64) (fmax i64)
-                 (bmin i64) (bmax i64)) -> !u8-vec
+                 (bmin i64) (bmax i64)) -> !i64-vec
     (cond
-      ((fx> w (mctx-maxw c)) (mm-fail mk 1))
-      ((fx> (fx- k 1) (mctx-maxd c)) (mm-fail mk 2))
+      ((fx> w (mctx-maxw c)) (i64-vec-set vv (fx+ tail 1) -1))
+      ((fx> (fx- k 1) (mctx-maxd c)) (i64-vec-set vv (fx+ tail 1) -2))
       (t
        (let* ((xv (mctx-xv c))
               (yv (mctx-yv c))
@@ -432,7 +432,7 @@
                   (hx (i64-vec-ref v3 (fx+ tail 1)))
                   (hd (i64-vec-ref v3 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (mm-split c stk v3 mk w2 x0 x1 y0 y1 hx (fx- hx hd))
+               (i64-vec-set (i64-vec-set (i64-vec-set v3 tail w2) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
                (let* ((blo (fx> bmin (fx- x0 y1)))
                       (nbmin (if blo (fx- bmin 1) (fx+ bmin 1)))
                       ((v4 !i64-vec) (if blo (set-diag v3 bw 2 (fx+ (fx- nbmin 1) foff) 1073741822) v3))
@@ -441,7 +441,7 @@
                       ((v5 !i64-vec) (if bhi (set-diag v4 bw 2 (fx+ (fx+ nbmax 1) foff) 1073741822) v4))
                       ((v6 !i64-vec) (bwd-scan-no xv yv v5 bw foff tail x0 y0 nbmin nbmax))
                       (w3 (fx+ w2 (i64-vec-ref v6 tail))))
-                 (ms-step c stk v6 mk w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))
+                 (ms-step c v6 w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))
            (let* (((v3 !i64-vec) (fwd-scan-no xv yv v2 bw foff tail x1 y1 nfmin nfmax))
                   (w2 (fx+ w (i64-vec-ref v3 tail)))
                   (blo (fx> bmin (fx- x0 y1)))
@@ -455,29 +455,18 @@
                   (hx (i64-vec-ref v6 (fx+ tail 1)))
                   (hd (i64-vec-ref v6 (fx+ tail 2))))
              (if (fx>= hx 0)
-               (mm-split c stk v6 mk w3 x0 x1 y0 y1 hx (fx- hx hd))
-               (ms-step c stk v6 mk w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))))))
+               (i64-vec-set (i64-vec-set (i64-vec-set v6 tail w3) (fx+ tail 1) hx) (fx+ tail 2) (fx- hx hd))
+               (ms-step c v6 w3 x0 x1 y0 y1 odd bw foff tail (fx+ k 1) nfmin nfmax nbmin nbmax))))))))
 
-  ;; Splits the box at (xm, ym) into two boxes for the driver; a non-shrinking split sets status 3.
-  (def- mm-split ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64) (x0 i64) (x1 i64) (y0 i64)
-                  (y1 i64) (xm i64) (ym i64)) -> !u8-vec
-    (if (or (fx< xm x0) (fx> xm x1) (fx< ym y0) (fx> ym y1) (and (fx= xm x0) (fx= ym y0)) (and (fx= xm x1) (fx= ym y1)))
-      (mm-fail mk 3)
-      (mm-run c (cons (make-dbox x0 xm y0 ym) (cons (make-dbox xm x1 ym y1) stk)) vv mk w)))
+  ;; Marks a[x..x1) deleted through the original positions, returning updated mk.
+  (def- mm-mark-a ((xi i32-vec) (mk !u8-vec) (x i64) (x1 i64)) -> !u8-vec
+    (if (fx>= x x1) mk (mm-mark-a xi (u8-vec-set mk (fx+ 1 (i32-vec-ref xi x)) 1) (fx+ x 1) x1)))
 
-  ;; Marks a[x..x1) deleted through the original positions, then resumes the box driver.
-  (def- mm-mark-a ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64) (x i64) (x1 i64)) -> !u8-vec
-    (if (fx>= x x1)
-      (mm-run c stk vv mk w)
-      (mm-mark-a c stk vv (u8-vec-set mk (fx+ 1 (i32-vec-ref (mctx-xi c) x)) 1) (fx+ w 1) (fx+ x 1) x1)))
+  ;; Marks b[y..y1) inserted through the original positions, returning updated mk.
+  (def- mm-mark-b ((yi i32-vec) (mb i64) (mk !u8-vec) (y i64) (y1 i64)) -> !u8-vec
+    (if (fx>= y y1) mk (mm-mark-b yi mb (u8-vec-set mk (fx+ mb (i32-vec-ref yi y)) 1) (fx+ y 1) y1)))
 
-  ;; Marks b[y..y1) inserted through the original positions, then resumes the box driver.
-  (def- mm-mark-b ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64) (y i64) (y1 i64)) -> !u8-vec
-    (if (fx>= y y1)
-      (mm-run c stk vv mk w)
-      (mm-mark-b c stk vv (u8-vec-set mk (fx+ (mctx-mb c) (i32-vec-ref (mctx-yi c) y)) 1) (fx+ w 1) (fx+ y 1) y1)))
-
-  ;; Driver: pops a box, trims equal ends, marks one-sided boxes directly, and splits others at their middle snake.
+  ;; Self-tail-recursive Myers driver: pops a box, trims equal ends, marks one-sided boxes, or splits at middle snake.
   (def- mm-run ((c MCtx) (stk (list DBox)) (vv !i64-vec) (mk !u8-vec) (w i64)) -> !u8-vec
     (cond
       ((null stk) mk)
@@ -496,122 +485,95 @@
               (y1 (fx- by1 (fx- bx1 x1)))
               (w2 (fx+ w (fx+ 1 (fx+ (fx- x0 bx0) (fx- bx1 x1))))))
          (cond
-           ((fx= x0 x1) (mm-mark-b c (cdr stk) vv mk w2 y0 y1))
-           ((fx= y0 y1) (mm-mark-a c (cdr stk) vv mk w2 x0 x1))
+           ((fx= x0 x1)
+            (mm-run c (cdr stk) vv (mm-mark-b (mctx-yi c) (mctx-mb c) mk y0 y1) (fx+ w2 (fx- y1 y0))))
+           ((fx= y0 y1)
+            (mm-run c (cdr stk) vv (mm-mark-a (mctx-xi c) mk x0 x1) (fx+ w2 (fx- x1 x0))))
            (t
             (let* ((bw (mctx-bo c))
                    (foff (fx+ (mctx-m c) 4))
+                   (tail (fx* 4 bw))
                    (fmid (fx- x0 y0))
                    (bmid (fx- x1 y1))
                    (odd (fx= (fxand (fx- fmid bmid) 1) 1))
                    ((v1 !i64-vec) (set-diag vv bw 0 (fx+ fmid foff) x0))
-                   ((v2 !i64-vec) (set-diag v1 bw 2 (fx+ bmid foff) x1)))
-              (ms-step c (cdr stk) v2 mk w2 x0 x1 y0 y1 odd bw foff (fx* 4 bw) 1 fmid fmid bmid bmid))))))))
+                   ((v2 !i64-vec) (set-diag v1 bw 2 (fx+ bmid foff) x1))
+                   ((v3 !i64-vec) (ms-step c v2 w2 x0 x1 y0 y1 odd bw foff tail 1 fmid fmid bmid bmid))
+                   (xm (i64-vec-ref v3 (fx+ tail 1)))
+                   (ym (i64-vec-ref v3 (fx+ tail 2)))
+                   (w3 (i64-vec-ref v3 tail)))
+              (cond
+                ((fx= xm -1) (mm-fail mk 1))
+                ((fx= xm -2) (mm-fail mk 2))
+                ((or (fx< xm x0) (fx> xm x1) (fx< ym y0) (fx> ym y1)
+                     (and (fx= xm x0) (fx= ym y0)) (and (fx= xm x1) (fx= ym y1)))
+                 (mm-fail mk 3))
+                (t
+                 (mm-run c (cons (make-dbox x0 xm y0 ym) (cons (make-dbox xm x1 ym y1) (cdr stk))) v3 mk w3))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Boundary shifting (GNU diff's shift_boundaries) via direct tail-call loops
+  ;; Boundary shifting (GNU diff's shift_boundaries) via single self-tail-recursive loop
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans forward over clear entries on this side while keeping j aligned on the other side.
-  (def- sb-scan-clear ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (i i64) (j i64)) -> !u8-vec
+  ;; Advances idx forward while mk[base + idx] != 0.
+  (def- sb-fwd-marked ((mk &u8-vec) (base i64) (idx i64)) -> i64
+    (if (fx= (u8-vec-ref mk (fx+ base idx)) 0) idx (sb-fwd-marked mk base (fx+ idx 1))))
+
+  ;; Retreats idx backward while mk[base + idx] != 0.
+  (def- sb-bwd-marked ((mk &u8-vec) (base i64) (idx i64)) -> i64
+    (if (fx= (u8-vec-ref mk (fx+ base idx)) 0) idx (sb-bwd-marked mk base (fx- idx 1))))
+
+  ;; Retreats start backward while mk[fb + start - 1] != 0.
+  (def- sb-bwd-prev ((mk &u8-vec) (fb i64) (start i64)) -> i64
+    (if (fx= (u8-vec-ref mk (fx+ fb (fx- start 1))) 0) start (sb-bwd-prev mk fb (fx- start 1))))
+
+  ;; Self-tail-recursive boundary shifter: phase 0=scan-clear, 1=pull-back, 2=push-fwd, 3=align (O(1) Wasm32 stack).
+  (def- sb-loop ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec)
+                 (phase i64) (start i64) (i i64) (j i64) (rl i64) (corr i64)) -> !u8-vec
     (cond
-      ((fx>= i iend) mk)
-      ((fx= (u8-vec-ref mk (fx+ fb i)) 0)
-       (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-         (sb-scan-clear ids eo fb ob iend mk (fx+ i 1) (fx+ j 1))
-         (sb-skip-other-clear ids eo fb ob iend mk i (fx+ j 1))))
-      (t (sb-run-end ids eo fb ob iend mk i (fx+ i 1) j))))
-
-  ;; Inner loop skipping marked entries on the other side during clear scanning.
-  (def- sb-skip-other-clear ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (i i64)
-                             (j i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-      (sb-scan-clear ids eo fb ob iend mk (fx+ i 1) (fx+ j 1))
-      (sb-skip-other-clear ids eo fb ob iend mk i (fx+ j 1))))
-
-  ;; Finds the end of the current marked run on this side.
-  (def- sb-run-end ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                    (j i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ fb i)) 0)
-      (sb-skip-other-run ids eo fb ob iend mk start i j)
-      (sb-run-end ids eo fb ob iend mk start (fx+ i 1) j)))
-
-  ;; Advances j past the corresponding marked run on the other side, then starts the merge loop.
-  (def- sb-skip-other-run ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64)
-                           (i i64) (j i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-      (sb-pull-back ids eo fb ob iend mk start i j (fx- i start))
-      (sb-skip-other-run ids eo fb ob iend mk start i (fx+ j 1))))
-
-  ;; Moves the change run [start..i) backwards while the token before start matches its last token.
-  (def- sb-pull-back ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                      (j i64) (rl i64)) -> !u8-vec
-    (if (and (fx> start 0) (fx= (i32-vec-ref ids (fx+ eo (fx- start 1))) (i32-vec-ref ids (fx+ eo (fx- i 1)))))
-      (let (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb (fx- start 1)) 1) (fx+ fb (fx- i 1)) 0)))
-        (sb-back-run ids eo fb ob iend m1 (fx- start 1) (fx- i 1) j rl))
-      (let ((corr (if (fx= (u8-vec-ref mk (fx+ ob (fx- j 1))) 0) iend i)))
-        (sb-push-fwd ids eo fb ob iend mk start i j rl corr))))
-
-  ;; Retreats start across an adjacent earlier marked run that just merged.
-  (def- sb-back-run ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                     (j i64) (rl i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ fb (fx- start 1))) 0)
-      (sb-back-other ids eo fb ob iend mk start i (fx- j 1) rl)
-      (sb-back-run ids eo fb ob iend mk (fx- start 1) i j rl)))
-
-  ;; Retreats j over marked entries on the other side, then continues pull-back.
-  (def- sb-back-other ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                       (j i64) (rl i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-      (sb-pull-back ids eo fb ob iend mk start i j rl)
-      (sb-back-other ids eo fb ob iend mk start i (fx- j 1) rl)))
-
-  ;; Moves the change run [start..i) forward while its first token matches the token at i.
-  (def- sb-push-fwd ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                     (j i64) (rl i64) (corr i64)) -> !u8-vec
-    (cond
-      ((and (fx< i iend) (fx= (i32-vec-ref ids (fx+ eo start)) (i32-vec-ref ids (fx+ eo i))))
-       (let (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb start) 0) (fx+ fb i) 1)))
-         (sb-fwd-run ids eo fb ob iend m1 (fx+ start 1) (fx+ i 1) j rl corr)))
-      ((fx= rl (fx- i start))
-       (sb-align ids eo fb ob iend mk start i j corr))
-      (t (sb-pull-back ids eo fb ob iend mk start i j (fx- i start)))))
-
-  ;; Advances i across an adjacent later marked run that just merged.
-  (def- sb-fwd-run ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                    (j i64) (rl i64) (corr i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ fb i)) 0)
-      (sb-fwd-other ids eo fb ob iend mk start i (fx+ j 1) rl corr)
-      (sb-fwd-run ids eo fb ob iend mk start (fx+ i 1) j rl corr)))
-
-  ;; Advances j over marked entries on the other side, updating corr, then continues push-fwd.
-  (def- sb-fwd-other ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                      (j i64) (rl i64) (corr i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-      (sb-push-fwd ids eo fb ob iend mk start i j rl corr)
-      (sb-fwd-other ids eo fb ob iend mk start i (fx+ j 1) rl i)))
-
-  ;; Moves the merged run back to align with the last corresponding run on the other side.
-  (def- sb-align ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                  (j i64) (corr i64)) -> !u8-vec
-    (if (fx< corr i)
-      (let (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb (fx- start 1)) 1) (fx+ fb (fx- i 1)) 0)))
-        (sb-align-other ids eo fb ob iend m1 (fx- start 1) (fx- i 1) (fx- j 1) corr))
-      (sb-scan-clear ids eo fb ob iend mk i j)))
-
-  ;; Retreats j over marked entries on the other side during final alignment.
-  (def- sb-align-other ((ids i32-vec) (eo i64) (fb i64) (ob i64) (iend i64) (mk !u8-vec) (start i64) (i i64)
-                        (j i64) (corr i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref mk (fx+ ob j)) 0)
-      (sb-align ids eo fb ob iend mk start i j corr)
-      (sb-align-other ids eo fb ob iend mk start i (fx- j 1) corr)))
+      ((fx= phase 0)
+       (cond
+         ((fx>= i iend) mk)
+         ((fx= (u8-vec-ref mk (fx+ fb i)) 0)
+          (let ((j1 (if (fx= (u8-vec-ref mk (fx+ ob j)) 0) j (sb-fwd-marked mk ob (fx+ j 1)))))
+            (sb-loop ids eo fb ob iend mk 0 0 (fx+ i 1) (fx+ j1 1) 0 0)))
+         (t
+          (let* ((i1 (sb-fwd-marked mk fb (fx+ i 1)))
+                 (j1 (sb-fwd-marked mk ob j)))
+            (sb-loop ids eo fb ob iend mk 1 i i1 j1 (fx- i1 i) 0)))))
+      ((fx= phase 1)
+       (if (and (fx> start 0) (fx= (i32-vec-ref ids (fx+ eo (fx- start 1))) (i32-vec-ref ids (fx+ eo (fx- i 1)))))
+         (let* (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb (fx- start 1)) 1) (fx+ fb (fx- i 1)) 0))
+                (s1 (sb-bwd-prev m1 fb (fx- start 1)))
+                (j1 (sb-bwd-marked m1 ob (fx- j 1))))
+           (sb-loop ids eo fb ob iend m1 1 s1 (fx- i 1) j1 rl corr))
+         (let ((c1 (if (fx= (u8-vec-ref mk (fx+ ob (fx- j 1))) 0) iend i)))
+           (sb-loop ids eo fb ob iend mk 2 start i j rl c1))))
+      ((fx= phase 2)
+       (cond
+         ((and (fx< i iend) (fx= (i32-vec-ref ids (fx+ eo start)) (i32-vec-ref ids (fx+ eo i))))
+          (let* (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb start) 0) (fx+ fb i) 1))
+                 (i1 (sb-fwd-marked m1 fb (fx+ i 1)))
+                 (j0 (fx+ j 1))
+                 (j1 (sb-fwd-marked m1 ob j0))
+                 (c1 (if (fx> j1 j0) i1 corr)))
+            (sb-loop ids eo fb ob iend m1 2 (fx+ start 1) i1 j1 rl c1)))
+         ((fx= rl (fx- i start))
+          (sb-loop ids eo fb ob iend mk 3 start i j rl corr))
+         (t (sb-loop ids eo fb ob iend mk 1 start i j (fx- i start) corr))))
+      (t
+       (if (fx< corr i)
+         (let* (((m1 !u8-vec) (u8-vec-set (u8-vec-set mk (fx+ fb (fx- start 1)) 1) (fx+ fb (fx- i 1)) 0))
+                (j1 (sb-bwd-marked m1 ob (fx- j 1))))
+           (sb-loop ids eo fb ob iend m1 3 (fx- start 1) (fx- i 1) j1 rl corr))
+         (sb-loop ids eo fb ob iend mk 0 0 i j 0 0)))))
 
   ;; Shifts runs of a against b, then runs of b against a, inside region rg.
   (def shift-all ((ids i32-vec) (na i64) (rg DBox) (mk !u8-vec)) -> !u8-vec
     (let* ((p0 (dbox-x0 rg))
            (p1 (dbox-y0 rg))
-           ((m1 !u8-vec) (sb-scan-clear ids p0 (fx+ 1 p0) (fx+ (fx+ na 3) p1) (fx- (dbox-x1 rg) p0) mk 0 0)))
-      (sb-scan-clear ids (fx+ na p1) (fx+ (fx+ na 3) p1) (fx+ 1 p0) (fx- (dbox-y1 rg) p1) m1 0 0)))
+           ((m1 !u8-vec) (sb-loop ids p0 (fx+ 1 p0) (fx+ (fx+ na 3) p1) (fx- (dbox-x1 rg) p0) mk 0 0 0 0 0 0)))
+      (sb-loop ids (fx+ na p1) (fx+ (fx+ na 3) p1) (fx+ 1 p0) (fx- (dbox-y1 rg) p1) m1 0 0 0 0 0 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Search pipelines: exact Myers, patience, and GNU diff compatibility
@@ -721,66 +683,51 @@
                   (pat-run ids na (pat-gaps xs ys (lis-chain v k top nil) x0 y0 x1 y1 (cdr todo)) out
                            (fx+ w2 (fx* 2 k)) maxw))))))))))
 
-  ;; Packs remaining patience fallback boxes into contiguous kept-token slices and runs Myers on them.
-  (def- pat-pack ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
-                  (seen !i32-vec) (xv !i32-vec) (xi !i32-vec) (yv !i32-vec) (yi !i32-vec) (cx i64) (cy i64)
-                  (cboxes (list DBox)) (mk !u8-vec)) -> !u8-vec
-    (if (null boxes)
-      (let* ((bw (band-words cx cy))
-             (c (make-mctx xv yv xi yi cx cy (fx+ na 3) bw maxd maxw)))
-        (mm-run c cboxes (i64-vec-make (fx+ (fx* 4 bw) 3) 0) mk 0))
-      (let ((bx (car boxes)))
-        (pat-stamp-a maxd maxw ids na nb (cdr boxes) st (dbox-x0 bx) (dbox-x1 bx) (dbox-y0 bx) (dbox-y1 bx)
-                     (dbox-x0 bx) seen xv xi yv yi cx cy cboxes mk))))
-
   ;; Marks the ids occurring in a[x..x1) with stamp st on side 0 of seen.
-  (def- pat-stamp-a ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
-                     (x0 i64) (x1 i64) (y0 i64) (y1 i64) (x i64) (seen !i32-vec) (xv !i32-vec) (xi !i32-vec)
-                     (yv !i32-vec) (yi !i32-vec) (cx i64) (cy i64) (cboxes (list DBox)) (mk !u8-vec)) -> !u8-vec
-    (if (fx>= x x1)
-      (pat-stamp-b maxd maxw ids na nb boxes st x0 x1 y0 y1 y0 seen xv xi yv yi cx cy cboxes mk)
-      (let ((id (i32-vec-ref ids x)))
-        (pat-stamp-a maxd maxw ids na nb boxes st x0 x1 y0 y1 (fx+ x 1) (i32-vec-set seen (fx* 2 id) st)
-                     xv xi yv yi cx cy cboxes mk))))
+  (def- pat-stamp-a ((ids i32-vec) (st i64) (x i64) (x1 i64) (seen !i32-vec)) -> !i32-vec
+    (if (fx>= x x1) seen
+      (pat-stamp-a ids st (fx+ x 1) x1 (i32-vec-set seen (fx* 2 (i32-vec-ref ids x)) st))))
 
   ;; Marks the ids occurring in b[y..y1) with stamp st on side 1 of seen.
-  (def- pat-stamp-b ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
-                     (x0 i64) (x1 i64) (y0 i64) (y1 i64) (y i64) (seen !i32-vec) (xv !i32-vec) (xi !i32-vec)
-                     (yv !i32-vec) (yi !i32-vec) (cx i64) (cy i64) (cboxes (list DBox)) (mk !u8-vec)) -> !u8-vec
-    (if (fx>= y y1)
-      (pat-scan-a maxd maxw ids na nb boxes st x0 x1 y0 y1 x0 seen xv xi yv yi cx cx cy cboxes mk)
-      (let ((id (i32-vec-ref ids (fx+ na y))))
-        (pat-stamp-b maxd maxw ids na nb boxes st x0 x1 y0 y1 (fx+ y 1) (i32-vec-set seen (fx+ (fx* 2 id) 1) st)
-                     xv xi yv yi cx cy cboxes mk))))
+  (def- pat-stamp-b ((ids i32-vec) (na i64) (st i64) (y i64) (y1 i64) (seen !i32-vec)) -> !i32-vec
+    (if (fx>= y y1) seen
+      (pat-stamp-b ids na st (fx+ y 1) y1 (i32-vec-set seen (fx+ (fx* 2 (i32-vec-ref ids (fx+ na y))) 1) st))))
 
-  ;; Splits a[x..x1) into box-local matched tokens and unmatched marks in mk.
-  (def- pat-scan-a ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
-                    (x0 i64) (x1 i64) (y0 i64) (y1 i64) (x i64) (seen !i32-vec) (xv !i32-vec) (xi !i32-vec)
-                    (yv !i32-vec) (yi !i32-vec) (cx0 i64) (cx i64) (cy i64) (cboxes (list DBox))
-                    (mk !u8-vec)) -> !u8-vec
-    (if (fx>= x x1)
-      (pat-scan-b maxd maxw ids na nb boxes st y0 y1 y0 seen xv xi yv yi cx0 cx cy cy cboxes mk)
-      (let ((id (i32-vec-ref ids x)))
-        (if (fx= (i32-vec-ref seen (fx+ (fx* 2 id) 1)) st)
-          (pat-scan-a maxd maxw ids na nb boxes st x0 x1 y0 y1 (fx+ x 1) seen
-                      (i32-vec-set xv cx id) (i32-vec-set xi cx x) yv yi cx0 (fx+ cx 1) cy cboxes mk)
-          (pat-scan-a maxd maxw ids na nb boxes st x0 x1 y0 y1 (fx+ x 1) seen
-                      xv xi yv yi cx0 cx cy cboxes (u8-vec-set mk (fx+ 1 x) 1))))))
-
-  ;; Splits b[y..y1) into box-local matched tokens and unmatched marks in mk, then queues the box.
-  (def- pat-scan-b ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
-                    (y0 i64) (y1 i64) (y i64) (seen !i32-vec) (xv !i32-vec) (xi !i32-vec) (yv !i32-vec)
-                    (yi !i32-vec) (cx0 i64) (cx i64) (cy0 i64) (cy i64) (cboxes (list DBox))
-                    (mk !u8-vec)) -> !u8-vec
-    (if (fx>= y y1)
-      (let ((nbx (if (and (fx> cx cx0) (fx> cy cy0)) (cons (make-dbox cx0 cx cy0 cy) cboxes) cboxes)))
-        (pat-pack maxd maxw ids na nb boxes (fx+ st 1) seen xv xi yv yi cx cy nbx mk))
-      (let ((id (i32-vec-ref ids (fx+ na y))))
-        (if (fx= (i32-vec-ref seen (fx* 2 id)) st)
-          (pat-scan-b maxd maxw ids na nb boxes st y0 y1 (fx+ y 1) seen
-                      xv xi (i32-vec-set yv cy id) (i32-vec-set yi cy y) cx0 cx cy0 (fx+ cy 1) cboxes mk)
-          (pat-scan-b maxd maxw ids na nb boxes st y0 y1 (fx+ y 1) seen
-                      xv xi yv yi cx0 cx cy0 cy cboxes (u8-vec-set mk (fx+ (fx+ na 3) y) 1))))))
+  ;; Self-tail-recursive patience packer: phase 0 pops box & stamps seen, 1 scans a, 2 scans b (O(1) Wasm32 stack).
+  (def- pat-pack ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (boxes (list DBox)) (st i64)
+                  (phase i64) (cur i64) (hi i64) (y0 i64) (y1 i64)
+                  (seen !i32-vec) (xv !i32-vec) (xi !i32-vec) (yv !i32-vec) (yi !i32-vec)
+                  (cx0 i64) (cx i64) (cy0 i64) (cy i64) (cboxes (list DBox)) (mk !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= phase 0)
+       (if (null boxes)
+         (let* ((bw (band-words cx cy))
+                (c (make-mctx xv yv xi yi cx cy (fx+ na 3) bw maxd maxw)))
+           (mm-run c cboxes (i64-vec-make (fx+ (fx* 4 bw) 3) 0) mk 0))
+         (let* ((bx (car boxes))
+                (ax0 (dbox-x0 bx)) (ax1 (dbox-x1 bx)) (by0 (dbox-y0 bx)) (by1 (dbox-y1 bx))
+                ((s1 !i32-vec) (pat-stamp-a ids st ax0 ax1 seen))
+                ((s2 !i32-vec) (pat-stamp-b ids na st by0 by1 s1)))
+           (pat-pack maxd maxw ids na nb (cdr boxes) st 1 ax0 ax1 by0 by1 s2 xv xi yv yi cx cx cy cy cboxes mk))))
+      ((fx= phase 1)
+       (if (fx>= cur hi)
+         (pat-pack maxd maxw ids na nb boxes st 2 y0 y1 y0 y1 seen xv xi yv yi cx0 cx cy0 cy cboxes mk)
+         (let ((id (i32-vec-ref ids cur)))
+           (if (fx= (i32-vec-ref seen (fx+ (fx* 2 id) 1)) st)
+             (pat-pack maxd maxw ids na nb boxes st 1 (fx+ cur 1) hi y0 y1 seen
+                       (i32-vec-set xv cx id) (i32-vec-set xi cx cur) yv yi cx0 (fx+ cx 1) cy0 cy cboxes mk)
+             (pat-pack maxd maxw ids na nb boxes st 1 (fx+ cur 1) hi y0 y1 seen
+                       xv xi yv yi cx0 cx cy0 cy cboxes (u8-vec-set mk (fx+ 1 cur) 1))))))
+      (t
+       (if (fx>= cur hi)
+         (let ((nbx (if (and (fx> cx cx0) (fx> cy cy0)) (cons (make-dbox cx0 cx cy0 cy) cboxes) cboxes)))
+           (pat-pack maxd maxw ids na nb boxes (fx+ st 1) 0 0 0 0 0 seen xv xi yv yi cx cx cy cy nbx mk))
+         (let ((id (i32-vec-ref ids (fx+ na cur))))
+           (if (fx= (i32-vec-ref seen (fx* 2 id)) st)
+             (pat-pack maxd maxw ids na nb boxes st 2 (fx+ cur 1) hi y0 y1 seen
+                       xv xi (i32-vec-set yv cy id) (i32-vec-set yi cy cur) cx0 cx cy0 (fx+ cy 1) cboxes mk)
+             (pat-pack maxd maxw ids na nb boxes st 2 (fx+ cur 1) hi y0 y1 seen
+                       xv xi yv yi cx0 cx cy0 cy cboxes (u8-vec-set mk (fx+ (fx+ na 3) cur) 1))))))))
 
   ;; Patience marks: anchors first, then box-local unmatched stripping and exact Myers on remaining boxes.
   (def patience-marks ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64)) -> !u8-vec
@@ -789,8 +736,8 @@
         ((res/Err _e) (mm-fail (u8-vec-make (fx+ n 5) 0) 1))
         ((res/Ok boxes)
          (let ((k (i32-vec-ref ids n)))
-           (pat-pack maxd maxw ids na nb boxes 1 (i32-vec-make (fx+ (fx* 2 k) 2) 0) (i32-vec-make na 0)
-                     (i32-vec-make na 0) (i32-vec-make nb 0) (i32-vec-make nb 0) 0 0 nil
+           (pat-pack maxd maxw ids na nb boxes 1 0 0 0 0 0 (i32-vec-make (fx+ (fx* 2 k) 2) 0) (i32-vec-make na 0)
+                     (i32-vec-make na 0) (i32-vec-make nb 0) (i32-vec-make nb 0) 0 0 0 0 nil
                      (u8-vec-make (fx+ n 5) 0)))))))
 
   ;; ---------------------------------------------------------------------------

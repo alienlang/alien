@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 134 fns, 4 structs | 37 effectful]
+% [Alien pure view (erlang) | 147 fns, 4 structs | 37 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, http_intern_method/1, http_no_ctl_p/3, http_trim_left/3, http_trim_right/3, http_common_prefix_len/4, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, try_delta_step/5, repeat_http_request/3, make_prev_req/2, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
--export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0, deltamemo/0]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, http_intern_method/1, http_no_ctl_p/3, http_trim_left/3, http_trim_right/3, http_common_prefix_len/4, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, try_delta_step/5, repeat_http_request/3, make_prev_req/2, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3, status_no_body_p/1, status_interim_p/1, valid_http_status/1, headers_closes_conn_p/1, hdrs_closes_conn_p/1, canonical_content_type_line/1, format_simple_response/6, format_http_response_parts/5, strip_framing_loop/2, copy_str_headers/3, stream_head_wire/5]).
+-export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0, deltamemo/0, httprespheaders/0]).
 
 %% -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
 %% 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
@@ -46,6 +46,9 @@
 
 %% Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
 -type deltamemo() :: {string(), string(), integer(), integer(), string()}.
+
+%% Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+-type httprespheaders() :: #{string() => string() | list(string()) | nil}.
 
 % module acr_http_parse
 
@@ -2816,6 +2819,326 @@ tls_read_http_request(Conn, Buf, Cfg) ->
         end;
         _ -> nil
     end.
+
+%% Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
+% -spec status_no_body_p(integer()) -> boolean().
+status_no_body_p(Status) ->
+    (((Status >= 100) andalso (Status < 200)) orelse (Status =:= 204) orelse (Status =:= 304)).
+
+%% Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+% -spec status_interim_p(integer()) -> boolean().
+status_interim_p(Status) ->
+    ((Status >= 100) andalso (Status < 200)).
+
+%% Normalizes an HTTP status code to an RFC 9110 3-digit code (100..999), defaulting invalid values to 200.
+% -spec valid_http_status(integer()) -> integer().
+valid_http_status(Status) ->
+    case ((Status >= 100) andalso (Status =< 999)) of
+        true -> Status;
+        false -> 200
+    end.
+
+%% Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+% local
+% -spec headers_close_loop(#{K => U}, list(K)) -> boolean().
+headers_close_loop(Hdrs, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> nil;
+        false ->
+            K0 = al_car(Keys),
+            Name = trim_ows(al_str(K0)),
+            case ((al_len(Name) =:= 10) andalso
+                al_truthy(eq_ci_slice_p(Name, 0, 10, "connection")) andalso
+                al_truthy(header_has_token_ci_p(sanitize_hdr_str(al_str(maps:get(K0, Hdrs, nil))), "close"))) of
+                true -> true;
+                false -> headers_close_loop(Hdrs, al_cdr(Keys))
+            end
+    end.
+
+%% Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+% -spec headers_closes_conn_p(#{K => U}) -> boolean().
+headers_closes_conn_p(Hdrs) ->
+    headers_close_loop(Hdrs, maps:keys(Hdrs)).
+
+%% Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
+% -spec hdrs_closes_conn_p(httprespheaders()) -> boolean().
+hdrs_closes_conn_p(Hdrs) ->
+    case (al_len(Hdrs) > 0) of
+        true ->
+            case (not ((al_len(Hdrs) =:= 1) andalso maps:is_key("content-type", Hdrs))) of
+                true ->
+                    headers_closes_conn_p(Hdrs);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Returns a complete wire line for either built-in media type without converting or sanitizing it.
+% -spec canonical_content_type_line(U) -> string() | nil.
+canonical_content_type_line(Ct) ->
+    case (Ct =:= "application/json; charset=utf-8") of
+        true -> "content-type: application/json; charset=utf-8\r\n";
+        false -> case (Ct =:= "text/plain; charset=utf-8") of
+            true -> "content-type: text/plain; charset=utf-8\r\n";
+            false -> nil
+        end
+    end.
+
+%% Small responses can reuse decimal length strings instead of allocating a conversion per write.
+% local
+% -spec body_length_text(integer()) -> string().
+body_length_text(Size) ->
+    case (Size < 100) of
+        true ->
+            al_at(al_vec([
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "57",
+    "58",
+    "59",
+    "60",
+    "61",
+    "62",
+    "63",
+    "64",
+    "65",
+    "66",
+    "67",
+    "68",
+    "69",
+    "70",
+    "71",
+    "72",
+    "73",
+    "74",
+    "75",
+    "76",
+    "77",
+    "78",
+    "79",
+    "80",
+    "81",
+    "82",
+    "83",
+    "84",
+    "85",
+    "86",
+    "87",
+    "88",
+    "89",
+    "90",
+    "91",
+    "92",
+    "93",
+    "94",
+    "95",
+    "96",
+    "97",
+    "98",
+    "99"
+]), Size);
+        false -> al_str(Size)
+    end.
+
+%% Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+% -spec format_simple_response(string(), string(), string(), string(), integer(), boolean()) -> string().
+format_simple_response(StatusLine, TypeLine, ConnLine, Body, BodySize, NoBody) ->
+    case al_truthy(NoBody) of
+        true -> (StatusLine ++ TypeLine ++ ConnLine);
+        false -> (StatusLine ++ TypeLine ++ "content-length: " ++ body_length_text(BodySize) ++ "\r\n" ++ ConnLine ++ Body)
+    end.
+
+%% Serializes a complete non-chunked HTTP/1.1 response into a single wire string.
+% -spec format_http_response_parts(integer(), httprespheaders(), string(), boolean(), boolean()) -> string().
+format_http_response_parts(Status0, Hdrs, Body0, KeepAlive, HeadP) ->
+    Status = valid_http_status(Status0),
+    NoBody = status_no_body_p(Status),
+    Body = case (al_truthy(HeadP) orelse al_truthy(NoBody)) of
+        true -> "";
+        false -> Body0
+    end,
+    StatusLine = format_status_line(Status),
+    Hlen = al_len(Hdrs),
+    ConnHdr = case al_truthy(KeepAlive) of
+        true -> "connection: keep-alive\r\n\r\n";
+        false -> "connection: close\r\n\r\n"
+    end,
+    case (Hlen =:= 0) of
+        true -> format_simple_response(StatusLine, "", ConnHdr, Body, al_len(Body0), NoBody);
+        false -> case ((Hlen =:= 1) andalso maps:is_key("content-type", Hdrs)) of
+            true -> Ct = maps:get("content-type", Hdrs, nil),
+            format_simple_response(
+                StatusLine,
+                begin
+                    _XarT18Tmp529 = canonical_content_type_line(Ct),
+                    case (_XarT18Tmp529 =:= nil orelse _XarT18Tmp529 =:= false) of
+                        true -> ("content-type: " ++ sanitize_hdr_str(al_str(Ct)) ++ "\r\n");
+                        false ->
+                            Line = _XarT18Tmp529,
+                            Line
+                    end
+                end,
+                ConnHdr,
+                Body,
+                al_len(Body0),
+                NoBody
+            );
+            false -> KeepCl = case case al_truthy(HeadP) of true -> (not al_truthy(NoBody)); false -> nil end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (Status =:= 304)
+            end,
+            Ft = format_headers_tracked(
+                Hdrs,
+                maps:keys(Hdrs),
+                [StatusLine],
+                nil,
+                nil,
+                nil,
+                nil,
+                (not al_truthy(KeepCl)),
+                true
+            ),
+            H1 = al_at(Ft, 0),
+            HasCl = al_at(Ft, 1),
+            HasConn = al_at(Ft, 2),
+            HasTe = al_at(Ft, 3),
+            H2 = case (al_truthy(NoBody) orelse al_truthy(HasCl) orelse al_truthy(HasTe)) of
+                true -> H1;
+                false -> al_cons(("content-length: " ++ al_str(al_len(Body0)) ++ "\r\n"), H1)
+            end,
+            H3 = case al_truthy(HasConn) of
+                true -> H2;
+                false ->
+                    al_cons(case al_truthy(KeepAlive) of
+    true -> "connection: keep-alive\r\n";
+    false -> "connection: close\r\n"
+end, H2)
+            end,
+            Parts = case (al_len(Body) > 0) of
+                true -> [Body | al_cons("\r\n", H3)];
+                false -> al_cons("\r\n", H3)
+            end,
+            bytes_concat(lists:reverse(Parts))
+        end
+    end.
+
+%% Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
+% -spec strip_framing_loop(#{K => U}, list(K)) -> #{K => U}.
+strip_framing_loop(Hdrs, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Hdrs;
+        false ->
+            K0 = al_car(Keys),
+            Name = trim_ows(al_str(K0)),
+            N = al_len(Name),
+            Drop = case case (N =:= 14) of true -> eq_ci_slice_p(Name, 0, 14, "content-length"); false -> nil end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case (N =:= 17) of true -> eq_ci_slice_p(Name, 0, 17, "transfer-encoding"); false -> nil end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (N =:= 10) of true -> eq_ci_slice_p(Name, 0, 10, "connection"); false -> nil end
+                    end
+            end,
+            strip_framing_loop(
+                case al_truthy(Drop) of
+                    true -> maps:remove(K0, Hdrs);
+                    false -> Hdrs
+                end,
+                al_cdr(Keys)
+            )
+    end.
+
+%% Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+% -spec copy_str_headers(#{K => U}, list(K), #{string() => string()}) -> #{string() => string()}.
+copy_str_headers(Hdrs, Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            K0 = al_car(Keys),
+            copy_str_headers(Hdrs, al_cdr(Keys), al_put(Acc, al_str(K0), al_str(maps:get(K0, Hdrs, nil))))
+    end.
+
+%% Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+% -spec stream_head_wire(integer(), #{K => U}, boolean(), boolean(), boolean()) -> string().
+stream_head_wire(Status, Hdrs, NoBody, Raw, KaEff) ->
+    StatusLine = format_status_line(Status),
+    HdrsOut = case al_truthy(Raw) of
+        true -> strip_framing_loop(Hdrs, maps:keys(Hdrs));
+        false -> Hdrs
+    end,
+    Ft = format_headers_tracked(HdrsOut, maps:keys(HdrsOut), [StatusLine], nil, nil, nil, nil, true, true),
+    H1 = al_at(Ft, 0),
+    HasConn = al_at(Ft, 2),
+    H2 = case (al_truthy(NoBody) orelse al_truthy(Raw)) of
+        true -> H1;
+        false -> al_cons("transfer-encoding: chunked\r\n", H1)
+    end,
+    H3 = case al_truthy(HasConn) of
+        true -> H2;
+        false ->
+            al_cons(case al_truthy(KaEff) of
+    true -> "connection: keep-alive\r\n";
+    false -> "connection: close\r\n"
+end, H2)
+    end,
+    bytes_concat(lists:reverse(al_cons("\r\n", H3))).
 
 %% Alien semantics helpers
 

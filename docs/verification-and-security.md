@@ -490,12 +490,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **207** Lean 4 proof files prove **10,256 public / 12,951 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **214** Lean 4 proof files prove **10,377 public / 13,199 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, interlock, audio, games & mobile ML:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`
+- **OS, Typed Alien-S, interlock, audio, games & mobile ML:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -701,14 +701,20 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienPic Playground:**
   - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`)
   - **Files:** 1
-  - **Public Theorems:** 25
-  - **Total Theorems:** 26
-  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` resource bounds (rows, cols, no-Cartesian joins, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, `opRevokedObjs` preservation, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, and `fe_sexpr` depth bounds (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
+  - **Public Theorems:** 30
+  - **Total Theorems:** 31
+  - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` resource bounds (rows, cols, no-Cartesian joins, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, `opRevokedObjs` preservation, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
+- **Typed Alien-S (Direct Extracted Leaves):**
+  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`)
+  - **Files:** 7
+  - **Public Theorems:** 116
+  - **Total Theorems:** 243
+  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; byte-exact `build/alien-lean --alien-s ... --check` freshness across 4 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, and full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), with 116/116 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **207**
-  - **Public Theorems:** **10,256**
-  - **Total Theorems:** **12,951**
+  - **Files:** **214**
+  - **Public Theorems:** **10,377**
+  - **Total Theorems:** **13,199**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

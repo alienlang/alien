@@ -1165,6 +1165,10 @@
          (vec-set (vec-set nsks n2 (vec-ref osks o2)) (fx+ n2 1) (vec-ref osks (fx+ o2 1)))))
       (t nsks)))
 
+  ;; Canonical Mode-2 single-string hash shared identically by grp-hash-fill-gids and lazy grp-strdict-fill!
+  (def- grp-str-hash ((s0 str)) -> i64
+    (bytes-xxh64-low s0 0 (len s0) 0))
+
   ;; Hash a 2-string key pair with explicit 2-bit nullability flag (1=NN, 2=0N, 3=N0, 4=00), strictly fixnum-overflow-free.
   (def- str2-hash ((flg i64) (s0 str) (s1 str)) -> i64
     (let ((h0 (if (or (fx= flg 2) (fx= flg 4)) 2654435761 (bytes-xxh64-low s0 0 (len s0) 0)))
@@ -1386,7 +1390,7 @@
                       (t (grp-hash-probe-str2 pl items lo hi gcol cols idx i n start-i h flg s0 s1 (fxand (fx+ sl 1) mask) mask
                                               gids cap cnt ks sks us iv fv cv)))))
                  (t
-                  (let* ((s0 (c/dw-col-str-at gcol r)) (h (bytes-xxh64-low s0 0 (len s0) 0)) (sl (au/dw-hash-i64-slot h mask)))
+                  (let* ((s0 (c/dw-col-str-at gcol r)) (h (grp-str-hash s0)) (sl (au/dw-hash-i64-slot h mask)))
                     (cond
                       ((fx= (u8-vec-ref us sl) 0)
                        (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
@@ -1406,6 +1410,54 @@
     (if (fx>= j sub-n) out
       (let ((r (if (null idx) (fx+ start-i j) (i32-vec-ref idx (fx+ start-i j)))))
         (slice-sel-idx idx start-i sub-n (i32-vec-set out j r) (fx+ j 1)))))
+  ;; Linear-probe string s0 into unique (ks/sks/us), record d2s[c0] & gids[i], and continue grp-strdict-fill!
+  (def- grp-strdict-probe ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
+                           (cols (pvec c/DwColChunk)) (codes i32-vec) (dict (pvec str)) (bm (? i64-vec))
+                           (idx (? i32-vec)) (i i64) (n i64) (c0 i64) (h i64) (s0 str) (sl i64) (mask i64)
+                           (d2s !i32-vec) (gids !i32-vec)
+                           (cap i64) (cnt i64) (ks !i64-vec) (sks (!vec str)) (us !u8-vec)
+                           (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
+    (cond
+      ((fx= (u8-vec-ref us sl) 0)
+       (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n
+                         (i32-vec-set d2s c0 sl) (i32-vec-set gids i sl) cap (fx+ cnt 1)
+                         (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl 1) iv fv cv))
+      ((and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0))
+       (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n
+                         (i32-vec-set d2s c0 sl) (i32-vec-set gids i sl) cap cnt ks sks us iv fv cv))
+      (t
+       (grp-strdict-probe pl items lo hi cols codes dict bm idx i n c0 h s0 (fxand (fx+ sl 1) mask) mask
+                          d2s gids cap cnt ks sks us iv fv cv))))
+
+  ;; Lazy ChunkStrDict Mode-2 gids fill: hashes each actually-seen dict code AT MOST ONCE per chunk!
+  (def- grp-strdict-fill ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
+                          (cols (pvec c/DwColChunk)) (codes i32-vec) (dict (pvec str)) (bm (? i64-vec))
+                          (idx (? i32-vec)) (i i64) (n i64) (d2s !i32-vec) (gids !i32-vec)
+                          (cap i64) (cnt i64) (ks !i64-vec) (sks (!vec str)) (us !u8-vec)
+                          (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
+    (if (fx>= i n)
+      (let* ((gf (i32-vec-freeze gids))
+             (nslots (fx+ cap 1))
+             (na (dwgrpplan-na pl))
+             ((iv1 !i64-vec) (scatter-chunk-iv pl cols gf nil idx n nslots 0 na iv))
+             ((fv1 !f64-vec) (scatter-chunk-fv pl cols gf idx n nslots 0 na fv))
+             ((cv1 !i64-vec) (scatter-chunk-cv pl cols gf nil idx n nslots 0 na cv)))
+        (grp-hash-chunk-run pl items (fx+ lo 1) hi cap cnt ks sks us iv1 fv1 cv1 0))
+      (let ((r (if (null idx) i (i32-vec-ref idx i))))
+        (if (and (not (null bm)) (not (c/dw-valid-get bm r)))
+          (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n d2s
+                            (i32-vec-set gids i cap) cap cnt ks sks (u8-vec-set us cap 1) iv fv cv)
+          (let* ((c0 (i32-vec-ref codes r))
+                 (hit (i32-vec-ref d2s c0)))
+            (if (fx>= hit 0)
+              (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n d2s
+                                (i32-vec-set gids i hit) cap cnt ks sks us iv fv cv)
+              (let* ((s0 (pvec-ref dict c0))
+                     (h (grp-str-hash s0))
+                     (mask (fx- cap 1)))
+                (grp-strdict-probe pl items lo hi cols codes dict bm idx i n c0 h s0
+                                   (au/dw-hash-i64-slot h mask) mask d2s gids cap cnt ks sks us iv fv cv))))))))
+
   (def- grp-hash-chunk-run ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                             (cap i64) (cnt i64) (ks !i64-vec) (sks (!vec str)) (us !u8-vec)
                             (iv !i64-vec) (fv !f64-vec) (cv !i64-vec) (row-i i64)) -> DwGrpResult
@@ -1420,8 +1472,20 @@
              (cols (c/dwchunk-cols ch)))
         (if (fx>= row-i n)
           (grp-hash-chunk-run pl items (fx+ lo 1) hi cap cnt ks sks us iv fv cv 0)
-          (grp-hash-fill-gids pl items lo hi (pvec-ref cols (dwgrpplan-gcol0 pl)) cols idx row-i n row-i
-                              (i32-vec-make (fx- n row-i) 0) cap cnt ks sks us iv fv cv)))))
+          (let ((gcol (pvec-ref cols (dwgrpplan-gcol0 pl))))
+            (if (and (fx= (dwgrpplan-mode pl) 2) (fx= row-i 0))
+              (match gcol
+                ((c/ChunkStrDict codes dict bm)
+                 (let ((nd (pvec-len dict)))
+                   (if (and (fx> nd 0) (fx<= nd 4096) (fx< (fx* (fx+ cnt nd) 2) cap))
+                     (grp-strdict-fill pl items lo hi cols codes dict bm idx 0 n
+                                       (i32-vec-make nd -1) (i32-vec-make n 0) cap cnt ks sks us iv fv cv)
+                     (grp-hash-fill-gids pl items lo hi gcol cols idx row-i n row-i
+                                         (i32-vec-make (fx- n row-i) 0) cap cnt ks sks us iv fv cv))))
+                (_ (grp-hash-fill-gids pl items lo hi gcol cols idx row-i n row-i
+                                       (i32-vec-make (fx- n row-i) 0) cap cnt ks sks us iv fv cv)))
+              (grp-hash-fill-gids pl items lo hi gcol cols idx row-i n row-i
+                                  (i32-vec-make (fx- n row-i) 0) cap cnt ks sks us iv fv cv)))))))
 
   ;; Fused 1-pass DirectArray (COUNT(*), SUM(non-null f64)) over ChunkI32/ChunkI64 keys (0 gids alloc, 0 cv pass!).
   (def- fast-direct-c-s-i32 ((kd i32-vec) (fd f64-vec) (min0 i64) (i i64) (n i64)

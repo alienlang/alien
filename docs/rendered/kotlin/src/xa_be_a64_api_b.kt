@@ -4051,12 +4051,12 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
                 xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, em.second)
             }
         }
-        val irScm = xaBeA64PeepSinkColdMov(swRes.first)
+        val irScm = if (isrP != null) swRes.first else xaBeA64PeepSinkColdMov(swRes.first)
         val irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         val hasVol = xaBeA64FnHasVolP(blks, 0L, nblks)
-        val irPost = xaBeA64PeepPost(irThr)
-        val irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
-        val irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null)
+        val irPost = if (isrP != null) irThr else xaBeA64PeepPost(irThr)
+        val irPair = xaBeA64PeepPairLdstBp(irPost, (hasVol != null || isrP != null), bpLbls)
+        val irRelo = if (isrP != null) irPair else xaBeA64PeepFinalReloads(irPair, safeSlotMin, null)
         val noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         val singleRetP = (noTcP != null &&
             !(rawMvP != null) &&

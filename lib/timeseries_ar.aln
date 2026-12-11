@@ -129,20 +129,20 @@
              (fx+ a 1) (fx- b 1) v)))))
 
   ;; Computes the numerator while only borrowing the affine coefficient buffer.
+  ;; Computes the dot product residual r[k] - sum_{j=1..k-1} phi[j]*r[k-j] via read-only borrow &f64-vec.
+  (def- levinson-dot-val ((r f64-vec) (phi &f64-vec) (k i64) (j i64) (acc f64)) -> f64
+    (if (fx>= j k) acc
+      (levinson-dot-val r phi k (fx+ j 1) (f64- acc (f64* (f64-vec-ref phi j) (f64-vec-ref r (fx- k j)))))))
+
+  ;; Self-tail-recursive Levinson-Durbin recursion for Yule-Walker AR coefficients (O(1) Wasm32 stack).
   (def- levinson ((r f64-vec) (p i64) (k i64) (err f64) (phi !f64-vec) (pacf !f64-vec)) -> (res/Result YuleWalker str)
     (if (fx> k p)
       (let ((v (core/window phi 1 p)))
         (if (num/finite-vector? v) (res/Ok (make-yulewalker v pacf err))
           (res/Err "yule-walker: coefficient overflow")))
-      (levinson-dot r p k err phi pacf 1 (f64-vec-ref r k))))
-
-  ;; Inlines the dot over the unique vector so the subsequent reflection update stays in place.
-  (def- levinson-dot ((r f64-vec) (p i64) (k i64) (err f64) (phi !f64-vec) (pacf !f64-vec)
-                      (j i64) (acc f64)) -> (res/Result YuleWalker str)
-    (if (fx< j k)
-      (let ((v (f64- acc (f64* (f64-vec-ref phi j) (f64-vec-ref r (fx- k j))))))
-        (levinson-dot r p k err phi pacf (fx+ j 1) v))
-      (let* ((v (f64/ acc err)) (next (f64* err (f64- 1.0 (f64* v v)))))
+      (let* ((acc (levinson-dot-val r phi k 1 (f64-vec-ref r k)))
+             (v (f64/ acc err))
+             (next (f64* err (f64- 1.0 (f64* v v)))))
         (if (and (num/finite? next) (f64> next 0.0))
           (levinson r p (fx+ k 1) next (f64-vec-set (reflect phi 1 (fx- k 1) v) k v) (f64-vec-set pacf k v))
           (res/Err "yule-walker: singular or non-positive Toeplitz covariance")))))

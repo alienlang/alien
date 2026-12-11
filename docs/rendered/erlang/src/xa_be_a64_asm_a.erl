@@ -1522,9 +1522,10 @@ xa_be_a64_peep_movn_ext(Imm, Hw) ->
         end
     end.
 
-%% Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+%% Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+%% lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 xa_be_a64_peep_cp_reg(R, CopyM) ->
-    case ((CopyM =:= nil orelse CopyM =:= []) orelse (not (R < 31)) orelse (R =:= 29)) of
+    case ((CopyM =:= nil orelse CopyM =:= []) orelse (not (R < 31)) orelse (R =:= 29) orelse (R =:= 9)) of
         true -> R;
         false ->
             S = xa_be_a64_peep_al_get(R, CopyM),

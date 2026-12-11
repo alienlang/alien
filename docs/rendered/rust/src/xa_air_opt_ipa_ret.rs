@@ -407,9 +407,9 @@ pub fn xa_air_ipa_resolve(op: Val, vt: Val, blocks: Val, inc1: Val, fuel: i64) -
     }
 }
 
-/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk)`): 'fresh for an `h.f64.box` result or an `f64`
-/// runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for an `f64` datum, 'f64 for any other
-/// proven `f64` (a parameter or field passed through, whose box already exists), or nil.
+/// Box class of slot operand `op` (`ctx` = `(vt blocks inc1 dk use-cnt)`): 'fresh for a single-use `h.f64.box` result
+/// or an `f64` runtime result that H-to-L boxes (`rt_b_f64*`, `rt_b_f32_vec*`), 'const for a single-use `f64` datum,
+/// 'f64 for any other proven `f64` (a shared box or datum, parameter, or field whose box already exists), or nil.
 pub fn xa_air_ipa_f64_class(op: Val, ctx: Val) -> Val {
     let r = xa_air_ipa_resolve(op, nth(0, ctx), nth(1, ctx), nth(2, ctx), 16);
     if (!(al_eq(xa_air_v_op_tag(r), sym("var")))) {
@@ -433,9 +433,13 @@ pub fn xa_air_ipa_f64_class(op: Val, ctx: Val) -> Val {
                 None
             } else if ((opstr == "h.f64.box") ||
                 ((opstr == "call.rt") && al_truthy(&(xa_air_sroa_bx_raw_def_p(opstr, args, true))))) {
-                sym("fresh")
+                xa_air_ipa_fresh_cls(op, ctx)
             } else if (opstr == "h.const") {
-                sym("const")
+                if al_eq(xa_air_ipa_fresh_cls(op, ctx), sym("fresh")) {
+                    sym("const")
+                } else {
+                    sym("f64")
+                }
             } else {
                 sym("f64")
             }
@@ -833,7 +837,8 @@ pub fn xa_air_ipa_ret_local(fn_: Val, dk: Val) -> Val {
                 vt,
                 blocks,
                 xa_air_ipa_inc1(map_keys(inc), inc, xa_air_blk_name(blocks[0]), HashMap::new()),
-                dk
+                dk,
+                use_cnt
             ];
             let sp = if (nth(0, sf)).is_none() {
                 None

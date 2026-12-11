@@ -966,9 +966,9 @@ function xaAirOptGvnSandboxKey(args, attrs) {
  */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, valtbl, vctx) {
+function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, valtbl, vctx, lb1) {
   if ((i >= n)) {
-    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg, vctx];
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg, vctx, lb1];
   } else {
     const orig = al_vec_ref(insts, i);
     const ins = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
@@ -1031,7 +1031,7 @@ function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, val
     if ((key === null)) {
       const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (((!al_truthy(hi)) && (attrs === null) && (al_equal(op, "l.store") || al_equal(op, "l.storex"))) ? xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl) : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl) : av))));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1);
+      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1, xaAirOptGvnLb1Next(op, attrs, lb1));
     } else {
       const dst = head(dsts);
       const name = xaAirVDstName(dst);
@@ -1071,11 +1071,12 @@ function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, val
               : xaAirOptLB1FoldInst(dsts, src, attrs, truth)
           ),
           prefix
-        ), true, hi, valtbl, vctx1);
+        ), true, hi, valtbl, vctx1, lb1);
       } else if ((pairp(hit) &&
         al_truthy(xaAirTypeEqP(xaAirVDstType(dst), nth(1n, hit))) &&
+        (al_truthy(hi) || (!al_truthy(pred)) || lb1.has(head(hit))) &&
         ((facts === null) || al_equal(facts, nth(2n, hit))))) {
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl, vctx1);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl, vctx1, lb1);
       } else {
         const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
         const vctx2 = (
@@ -1083,7 +1084,7 @@ function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, val
             ? vctx1
             : [nth(0n, vctx1), nth(1n, vctx1), nth(2n, vctx1), mapPut(nth(3n, vctx1), name, vinfo)]
         );
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), cold, subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl, vctx2);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), cold, subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl, vctx2, (((!al_truthy(hi)) && al_truthy(pred)) ? mapPut(lb1, name, true) : lb1));
       }
     }
   }
@@ -1263,7 +1264,7 @@ function xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, edits, cfgCh
             : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, ni2, nt2, battrs))
         ), cfgChg, hi, valtbl, hasHnd, vctx);
       } else {
-        const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, ((!al_truthy(hi)) ? xaAirOptTagsHasP(battrs, "cold") : null), subst, tests, null, null, hi, valtbl, vctx);
+        const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, ((!al_truthy(hi)) ? xaAirOptTagsHasP(battrs, "cold") : null), subst, tests, null, null, hi, valtbl, vctx, new Map());
         const av = nth(1n, ir);
         const nsubst = nth(2n, ir);
         const ntests = nth(3n, ir);
@@ -1276,7 +1277,11 @@ function xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, edits, cfgCh
           al_bool((!al_truthy(noS))) &&
           (al_bool((!(al_eq(nterm, term)))) && al_equal(al_str(xaAirTermOp(nterm)), "jump"))
         );
-        const br0 = ((al_truthy(noS) || al_truthy(foldedJ)) ? null : xaAirOptGvnBranch(nterm, av, ntests));
+        const br0 = (
+          (al_truthy(noS) || al_truthy(foldedJ))
+            ? null
+            : xaAirOptGvnBranchEx(nterm, av, ntests, nth(6n, ir))
+        );
         const br1 = (al_truthy(foldedJ) ? cons(sym("only"), xaAirVOpArg1(head(xaAirTermArgs(nterm)))) : (((br0 === null) || (nvctx === null) || (al_len(nth(3n, nvctx)) === 0n)) ? br0 : (() => {
           const vi = ((nth(3n, nvctx)).get(xaAirVOpArg1(head(xaAirTermArgs(nterm)))) ?? null);
           if ((vi === null)) {
@@ -1371,7 +1376,7 @@ function xaAirOptGvnOptAuxV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP
     const insts = xaAirBlkInsts(blk);
     const term0 = xaAirBlkTerm(blk);
     const battrs = xaAirBlkAttrs(blk);
-    const ir = xaAirOptGvnInsts(insts, 0n, al_len(insts), xaAirOptGvnAvEmpty(), xaAirOptTagsHasP(battrs, "cold"), new Map(), new Map(), null, null, null, valtbl, (al_truthy(vtrackP) ? [new Map(), new Map(), new Map(), new Map()] : null));
+    const ir = xaAirOptGvnInsts(insts, 0n, al_len(insts), xaAirOptGvnAvEmpty(), xaAirOptTagsHasP(battrs, "cold"), new Map(), new Map(), null, null, null, valtbl, (al_truthy(vtrackP) ? [new Map(), new Map(), new Map(), new Map()] : null), new Map());
     const nsubst = nth(2n, ir);
     const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
     if ((al_truthy(nth(4n, ir)) || (!(al_eq(term, term0))))) {
@@ -4599,10 +4604,8 @@ function xaAirOptLMod(lmod) {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
-    const fns1 = xaAirPtwPostFnsData(
-      xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)),
-      xaAirModData(lmod)
-    );
+    const fns0b = xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod));
+    const fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod));
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));

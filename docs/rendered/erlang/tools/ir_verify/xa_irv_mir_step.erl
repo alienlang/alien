@@ -1356,9 +1356,25 @@ end)),
                 true -> xav_i3(Ins);
                 false -> 0
             end,
-            Soffs1 = case al_truthy(IsUncountedCsSave) of
+            Soffs0 = case al_truthy(IsUncountedCsSave) of
                 true -> xav_amir_soffs_put(Soffs, xav_i3(Ins), Disp);
                 false -> Soffs
+            end,
+            IsRmRest3 = case (al_at(St, 1) =:= 0) of
+                true ->
+                    case (RmDst =:= 3) of
+                        true ->
+                            begin
+                                O = al_at(Soffs0, 0),
+                                ((not (O =:= 0)) andalso (RmOff =:= O))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Soffs1 = case al_truthy(IsRmRest3) of
+                true -> xav_amir_soffs_del(Soffs0, 3);
+                false -> Soffs0
             end,
             InMirNhr = xav_rt_in_nhr_p(RtTbls, FnName),
             FpmBare = xav_fpm_bare_p(Fpm),
@@ -1378,8 +1394,8 @@ end)),
                     case (RmDst =:= 3) of
                         true ->
                             begin
-                                O = al_at(Soffs1, 0),
-                                ((not (O =:= 0)) andalso (RmOff =:= O))
+                                O_1 = al_at(Soffs0, 0),
+                                ((not (O_1 =:= 0)) andalso (RmOff =:= O_1))
                             end;
                         false -> nil
                     end
@@ -1390,8 +1406,8 @@ end)),
                     case (RmDst =:= 14) of
                         true ->
                             begin
-                                O_1 = al_at(Soffs1, 3),
-                                ((not (O_1 =:= 0)) andalso (RmOff =:= O_1))
+                                O_2 = al_at(Soffs1, 3),
+                                ((not (O_2 =:= 0)) andalso (RmOff =:= O_2))
                             end;
                         false -> nil
                     end
@@ -1402,8 +1418,8 @@ end)),
                     case (RmDst =:= 15) of
                         true ->
                             begin
-                                O_2 = al_at(Soffs1, 4),
-                                ((not (O_2 =:= 0)) andalso (RmOff =:= O_2))
+                                O_3 = al_at(Soffs1, 4),
+                                ((not (O_3 =:= 0)) andalso (RmOff =:= O_3))
                             end;
                         false -> nil
                     end
@@ -1495,7 +1511,10 @@ end)),
             end,
             F4 = case (al_truthy(IsUncountedCsSave) andalso (not (xav_amir_cs_saved_bit(xav_i3(Ins)) =:= 0))) of
                 true -> xav_flag_set(F3c, xav_amir_cs_saved_bit(xav_i3(Ins)));
-                false -> F3c
+                false -> case al_truthy(IsRmRest3) of
+                    true -> xav_flag_clr(F3c, 8);
+                    false -> F3c
+                end
             end,
             W12 = (not ((Wmask band 4096) =:= 0)),
             W13 = (not ((Wmask band 8192) =:= 0)),
@@ -4816,8 +4835,8 @@ xav_amir_has_guard_p(Insts, MinFrame) ->
 %% Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 %% label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 % local
-% -spec xav_amir_fn_bounds_err(any(), any(), xai_str_set(), xai_str_set(), boolean(), boolean()) -> any().
-xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, AllowFpx) ->
+% -spec xav_amir_fn_bounds_err(any(), any(), xai_str_set(), xai_str_set(), boolean(), any()) -> any().
+xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, Bopts) ->
     Flen = case (is_list(Fent) andalso Fent =/= []) of
         true -> xav_list_len(Fent);
         false -> -1
@@ -4851,7 +4870,7 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, AllowFpx) ->
                         FnEntries,
                         CodeLbls,
                         StrictP,
-                        AllowFpx
+                        Bopts
                     )
                 end
             end
@@ -5429,7 +5448,13 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                             true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR] malformed mir-fns list (dotted tail)"), al_wrap((NfH + NfL)), 0, 0};
                                             false -> FnEntries = xav_amir_collect_entries(MirFns, #{}),
                                             StrictP = xav_rt_strict_unpriv_p(RtTbls),
-                                            AllowFpx = xav_rt_image_fpx_p(RtTbls),
+                                            Bopts = (case al_truthy(xav_rt_image_fpx_p(RtTbls)) of
+    true -> 1;
+    false -> 0
+end bor case al_truthy(xav_rt_allow_priv_isa_p(RtTbls)) of
+    true -> 2;
+    false -> 0
+end),
                                             D4aErr = case ((not al_truthy(StrictP)) andalso
                                                 ((not (Hmod =:= nil orelse Hmod =:= [])) orelse (not (Lmod =:= nil orelse Lmod =:= [])))) of
                                                 true -> xav_amir_check_unpriv_d4a_fns(MirFns);
@@ -5440,7 +5465,7 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                 false ->
                                                     {values, BErr, FnAmasks, FnMvmin, Icache, EnvCallers, EnvRoots, EnvExt} = case ((MirFns =:= nil orelse MirFns =:= []) orelse (not (DupErr =:= nil orelse DupErr =:= []))) of
                                                         true -> {values, nil, #{}, #{}, #{}, #{}, #{}, #{}};
-                                                        false -> xav_amir_compute_interproc(MirFns, Llmaps, [FnEntries, CodeLbls, StrictP, AllowFpx])
+                                                        false -> xav_amir_compute_interproc(MirFns, Llmaps, [FnEntries, CodeLbls, StrictP, Bopts])
                                                     end,
                                                     FnMvmin1 = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
                                                         (DupErr =:= nil orelse DupErr =:= []) andalso

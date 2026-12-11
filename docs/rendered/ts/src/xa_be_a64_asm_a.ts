@@ -2548,9 +2548,12 @@ export function xaBeA64PeepMovnExt(imm: unknown, hw: unknown): unknown {
   }
 }
 
-/** Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes. */
+/**
+ * Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+ * lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
+ */
 export function xaBeA64PeepCpReg(r: unknown, copyM: unknown): unknown {
-  if (((copyM === null) || (!(r < 31n)) || (r === 29n))) {
+  if (((copyM === null) || (!(r < 31n)) || (r === 29n) || (r === 9n))) {
     return r;
   } else {
     const s = xaBeA64PeepAlGet(r, copyM);

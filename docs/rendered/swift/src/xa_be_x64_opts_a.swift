@@ -1165,6 +1165,7 @@ func xaBeX64LvTryMovNext(_ ins: Any?, _ op: Any?, _ rem: Any?, _ o0: Any?, _ l0:
         } else if ((op == 11 || op == 12) &&
             nth(1, ins) == r &&
             (l0 & 65536) == 0 &&
+            !(pairp(rem) && rem.0.0 == 15 && nth(1, rem.0) == r) &&
             ({
                 let disp = (op == 11 ? nth(2, ins) : 0 - nth(2, ins))
                 return xaBeX64I32Fits(disp)
@@ -1283,7 +1284,7 @@ private func xaBeX64LvRetargetScan(_ ins: Any?, _ r: Any?, _ xs: Any?, _ ls: Any
 
 /// Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 /// returning `(list nlive new-out new-lives)` or nil.
-func xaBeX64LvTryMovNext2(_ ins: Any?, _ op: Any?, _ o0: Any?, _ o1: Any?, _ l1: Any?, _ out: Any?, _ outLives: Any?, _ lblToBid: Any?, _ liveInM: Any?, _ callArityM: Any?, _ retMask: Any?) -> Any? {
+func xaBeX64LvTryMovNext2(_ ins: Any?, _ op: Any?, _ rem: Any?, _ o0: Any?, _ o1: Any?, _ l1: Any?, _ out: Any?, _ outLives: Any?, _ lblToBid: Any?, _ liveInM: Any?, _ callArityM: Any?, _ retMask: Any?) -> Any? {
     let op0 = o0.0
     let dst = (pairp(o1) ? nth(1, o1) : -1)
     let r = (pairp(o1) ? nth(2, o1) : -1)
@@ -1297,6 +1298,7 @@ func xaBeX64LvTryMovNext2(_ ins: Any?, _ op: Any?, _ o0: Any?, _ o1: Any?, _ l1:
         (l1 & (1 << r)) == 0 &&
         (op == 11 || op == 12) &&
         nth(1, ins) == r &&
+        !(pairp(rem) && rem.0.0 == 15 && nth(1, rem.0) == r) &&
         (l1 & 65536) == 0 &&
         (op0 == 1 || op0 == 2 || op0 == 4 || op0 == 14) &&
         !(nth(1, o0) == r) &&
@@ -1986,6 +1988,7 @@ func xaBeX64LvRewriteBlk(_ revInsts: Any?, _ live: Any?, _ out: Any?, _ outLives
                                 return xaBeX64LvTryMovNext2(
                                     ins,
                                     op,
+                                    rem,
                                     o0,
                                     nth(1, out),
                                     nth(1, outLives),

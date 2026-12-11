@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1610,24 +1610,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
-[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_win64(auto params, auto idx, auto outer_off, auto acc) {
+/// Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
+// local
+[[nodiscard]] AlVal xa_be_x64_win64_slot_off(auto slot, auto is_fp) {
+  if (slot < int64_t{4}) {
+    return al_fx_add((al_truthy(is_fp) ? int64_t{224} : int64_t{192}), al_fx_mul(slot, int64_t{8}));
+  } else {
+    return al_fx_add(int64_t{368}, al_fx_mul(al_fx_sub(slot, int64_t{4}), int64_t{8}));
+  }
+}
+
+/// Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots).
+// local
+[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_win64_at(auto params, auto idx, auto slot, auto outer_off, auto acc) {
   if (al_is_null(params)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
     const auto gc_off = al_fx_sub(int64_t{-16}, al_fx_mul(idx, int64_t{8}));
     const auto is_fp = (al_equal(fty, "f64") || al_equal(fty, "f32"));
-    const auto src_off = al_if((idx < int64_t{4}), [&]() { return al_fx_add((al_truthy(is_fp) ? int64_t{224} : int64_t{192}), al_fx_mul(idx, int64_t{8})); }, [&]() { return al_fx_add(int64_t{368}, al_fx_mul(al_fx_sub(idx, int64_t{4}), int64_t{8})); });
+    const auto src_off = xa_be_x64_win64_slot_off(slot, is_fp);
     const auto a0 = al_cons(al_list(int64_t{2}, int64_t{10}, int64_t{5}, outer_off), acc);
     if (al_equal(fty, "i64") || al_equal(fty, "int")) {
       [[maybe_unused]] const auto _x_th_1 = a0;
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_i64_to_val"), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_4
       );
@@ -1636,9 +1648,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_u64_to_val"), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_4
       );
@@ -1648,9 +1661,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{145}, int64_t{32}, int64_t{0}, int64_t{0}), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
       [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_5
       );
@@ -1660,9 +1674,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{56}, int64_t{0}, int64_t{0}), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{34}, int64_t{0}, int64_t{3}), _x_th_3);
       [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_5
       );
@@ -1675,9 +1690,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(int64_t{16}, int64_t{10}, "rt_val_t"), _x_th_5);
       [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(int64_t{76}, "ne", int64_t{11}, int64_t{10}), _x_th_6);
       [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{11}), _x_th_7);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_8
       );
@@ -1686,9 +1702,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{95}, int64_t{0}, int64_t{10}, src_off), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_4
       );
@@ -1698,9 +1715,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{116}, int64_t{0}, int64_t{0}), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{9}, "rt_ffi_box_f64"), _x_th_3);
       [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_5
       );
@@ -1709,16 +1727,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{9}, "rt_ffi_cstr_to_val"), _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_3);
-      return xa_be_x64_tramp_marshal_args_win64(
+      return xa_be_x64_tramp_marshal_args_win64_at(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{1}),
         outer_off,
         _x_th_4
+      );
+    } else if (al_equal(fty, "c-bytes")) {
+      const auto len_off = xa_be_x64_win64_slot_off(al_fx_add(slot, int64_t{1}), nullptr);
+      [[maybe_unused]] const auto _x_th_1 = a0;
+      [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, len_off), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{9}, "rt_ffi_cbytes_to_val"), _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(int64_t{3}, int64_t{5}, gc_off, int64_t{0}), _x_th_4);
+      return xa_be_x64_tramp_marshal_args_win64_at(
+        al_tail(params),
+        al_fx_add(idx, int64_t{1}),
+        al_fx_add(slot, int64_t{2}),
+        outer_off,
+        _x_th_5
       );
     } else {
       throw std::runtime_error(al_str(al_cat("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: ", fty)));
     }
   }
+}
+
+/// Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+[[nodiscard]] AlVal xa_be_x64_tramp_marshal_args_win64(auto params, auto idx, auto outer_off, auto acc) {
+  return xa_be_x64_tramp_marshal_args_win64_at(params, idx, idx, outer_off, acc);
 }
 
 /// Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].

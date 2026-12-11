@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3804,6 +3804,22 @@ func xaBeA64ArgsAllGprP(args any, valtbl any) any {
 	}
 }
 
+// Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+// local
+func xaBeA64StageArgvRegsLoop(j any, argc any, fr any, st any) any {
+	if (j >= argc) {
+		return st
+	} else {
+		off := xaBeA64GcSlotOff(alWrap((xaBeA64FrStageStart(fr) + alWrap((alWrap((argc - 1)) - j)))))
+		return xaBeA64StageArgvRegsLoop(
+			alWrap((j + 1)),
+			argc,
+			fr,
+			xaBeA64EmitStoreOff(alSym("x"), j, 29, off, 17, st),
+		)
+	}
+}
+
 // Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 // falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 func xaBeA64EmitCallCloEx(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, useCntM any, st any) any {
@@ -3816,45 +3832,40 @@ func xaBeA64EmitCallCloEx(dsts any, args any, locMap any, vmap any, fr any, valt
 		ldoneR := xaBeA64NewLbl(".Lccdn_", alTail(lslowR))
 		ldone := alHead(ldoneR)
 		st0 := alTail(ldoneR)
-		st1a := func() any {
-			__th_1 := st0
-			__th_2 := xaBeA64LoadOpGpr(opClo, 16, locMap, vmap, fr, nil, dataMap, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("and-bm"), 17, 16, 0, 2}, __th_2)
-			__th_4 := xaBeA64Emit([]any{alSym("cmp-i"), 17, 4}, __th_3)
-			__th_5 := xaBeA64Emit([]any{alSym("bcond"), "ne", lslow}, __th_4)
-			return xaBeA64Emit([]any{alSym("ldur-x"), 17, 16, 12}, __th_5)
+		cloPair := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return []any{alCons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))} }; return nil }()
+		st1 := xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st0)
+		st2 := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return st1 }; return xaBeA64LoadOpGpr(opClo, 9, locMap, vmap, fr, nil, dataMap, st1) }()
+		st3a := func() any {
+			__th_1 := st2
+			__th_2 := xaBeA64Emit([]any{alSym("and-bm"), 17, 9, 0, 2}, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("cmp-i"), 17, 4}, __th_2)
+			__th_4 := xaBeA64Emit([]any{alSym("bcond"), "ne", lslow}, __th_3)
+			return xaBeA64Emit([]any{alSym("ldur-x"), 17, 9, 12}, __th_4)
 		}()
-		st1 := func() any {
+		st3 := func() any {
 			if (argc == 0) {
-				return xaBeA64Emit([]any{alSym("cbnz"), 17, lslow}, st1a)
+				return xaBeA64Emit([]any{alSym("cbnz"), 17, lslow}, st3a)
 			} else {
-				__th_1 := st1a
+				__th_1 := st3a
 				__th_2 := xaBeA64Emit([]any{alSym("cmp-i"), 17, argc}, __th_1)
 				return xaBeA64Emit([]any{alSym("bcond"), "ne", lslow}, __th_2)
 			}
 		}()
-		cloPair := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return []any{alCons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))} }; return nil }()
-		st2 := xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1)
-		st3 := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return st2 }; return xaBeA64LoadOpGpr(opClo, 9, locMap, vmap, fr, nil, dataMap, st2) }()
 		st4 := func() any {
 			__th_1 := st3
 			__th_2 := xaBeA64Emit([]any{alSym("ldur-x"), 16, 9, 4}, __th_1)
 			__th_3 := xaBeA64Emit([]any{alSym("blr"), 16}, __th_2)
 			return xaBeA64Emit([]any{alSym("lbl"), ldone}, __th_3)
 		}()
-		st5a := xaBeA64StageArgvLoop(
-			cargs,
+		st5a := xaBeA64StageArgvRegsLoop(
 			0,
 			argc,
 			fr,
-			locMap,
-			vmap,
-			dataMap,
 			[]any{alCons([]any{alSym("lbl"), lslow}, nth(1, st4)), nth(0, st4), nth(2, st4)},
 		)
 		st5b := func() any {
 			__th_1 := st5a
-			__th_2 := xaBeA64LoadOpGpr(opClo, 0, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_2 := xaBeA64Emit([]any{alSym("mov-rr"), 0, 9}, __th_1)
 			__th_3 := xaBeA64EmitImm64(1, argc, __th_2)
 			__th_4 := xaBeA64EmitArgvPtr(2, argc, fr, __th_3)
 			__th_5 := xaBeA64Emit([]any{alSym("bl"), "rt_call_clo"}, __th_4)

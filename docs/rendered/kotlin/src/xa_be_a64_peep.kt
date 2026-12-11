@@ -813,6 +813,7 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
                 nth(1L, ins) < 31L &&
                 nth(2L, ins) < 31L &&
                 !(nth(1L, ins) == 29L) &&
+                !(nth(1L, ins) == 9L) &&
                 !(nth(1L, ins) == nth(2L, ins)) &&
                 run {
                     val fmo = (xaBeA64PeepFoldMovOp(nth(1L, ins), nth(2L, ins), ins1) != null ||
@@ -5321,7 +5322,7 @@ fun xaBeA64EvDefsLoop(hr: Any?, hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: 
             }
             val src = if (aliasP != null) xaBeA64EvCopySrc(ins) else null
             val dsa = run {
-                if (d0 == null || xaBeA64EvCallOpP(op) != null || src != null || pass == 1L) {
+                if (d0 == null || xaBeA64EvCallOpP(op) != null || xaBeA64EvCopySrc(ins) != null || pass == 1L) {
                     null
                 } else {
                     val x = bind[11][Pair(o[0], o[1])]
@@ -5423,7 +5424,7 @@ fun xaBeA64EvDupAnchors(v: Any?, own: Any?, afn: Any?, j: Any?, n: Any?, m: Any?
         if (xaBeA64EvDupP(o) != null && o[3] > 0L) {
             val e = xaBeA64EvSameRun(own, j, n, o)
             val ins = xaBeA64EvAirIns(afn, o[0], o[1])
-            val ds = if (ins == null || xaBeA64EvTermP(afn, o[0], o[1]) != null) null else xaAirInstDsts(ins)
+            val ds = if (ins == null || xaBeA64EvTermP(afn, o[0], o[1]) != null || xaBeA64EvCopySrc(ins) != null) null else xaAirInstDsts(ins)
             val ja = if (pairp(ds)) xaBeA64EvLastNonaddr(v, j, e) else -1L
             val r = if (ja >= 0L) xaBeA64EvAnchorReg(v[ja.toInt()], "") else ""
             val k = Pair(o[0], o[1])

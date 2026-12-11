@@ -673,7 +673,7 @@
       ((equal role "dg") (tr-dgrad! sess w bu kind 0 dy (if (equal kind "qkv") (get bu "dh") (get bu "datt"))))
       (t (tr-wgrad! sess bu kind dy x (get gm (lname 0 (cat kind "_w"))))))))
 
-;; Times one (role, kind) GEMM in layout lay (3 eager runs, then a captured graph): median ms.
+;; Times one (role, kind) GEMM in layout lay (3 eager runs, then a captured graph): median ms of 20 windows.
 (def- tr-time! ((sess rt/RtSession) (st (map str any)) (bu (map str any)) (acts (list any)) (role str) (kind str)
                 (lay str)) -> f64 (!io !net !try)
   (let ((b2 (put bu "lay" (put (get bu "lay") (cat role ":" kind) lay))))
@@ -683,7 +683,7 @@
     (must (rt/rt-sync sess) "sync-ttune")
     (must (cg/cg-begin! sess) "cg-begin-ttune")
     (tr-emit-role! sess st b2 acts role kind)
-    (let* ((gid (must (cg/cg-end! sess) "cg-end-ttune")) (ms (median (time-windows! sess gid 5 3 nil))))
+    (let* ((gid (must (cg/cg-end! sess) "cg-end-ttune")) (ms (median (time-windows! sess gid 20 3 nil))))
       (must (cg/cg-free! sess gid) "cg-free-ttune")
       ms)))
 

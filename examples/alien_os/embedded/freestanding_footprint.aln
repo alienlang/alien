@@ -78,27 +78,63 @@
     (if (null mkdir) (error "mkdir not found")
       (progn (tools/exec-ok (list mkdir "-m" "700" "--" path)) path))))
 
-;; Compile the host-only emitter once per fixture run, shared across the two carriers.
-(def- make-emitter ((root str) (out str)) -> str (!fs-ro !fs !exec)
-  (let* ((compiler (sh/path-join root "build/alien-compiler"))
-         (driver (sh/path-join out "driver.aln"))
-         (binary (sh/path-join out "emitter")))
-    (require (sh/exec-p compiler) "build/alien-compiler missing; run make first")
-    (write-file driver (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
-                                          (read-file (source-path root "emit_probe.aln")))))
-    (tools/exec-ok (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" driver "--out-elf" binary))
-    binary))
+;; Resolve the first-class freestanding alien CLI binary, failing closed if absent.
+(def- alien-cli-path ((root str)) -> str (!fs-ro !exec)
+  (let ((cli (sh/path-join root "build/alien")))
+    (require (sh/exec-p cli) "build/alien missing; run make first")
+    cli))
 
-;; Wrap the exact encoded bytes in a sized ELF relocatable and retain its verified MIR dump.
-(def- emit-leaf ((root str) (dir str) (emitter str) (x64 bool)) -> str (!fs-ro !fs !exec)
-  (let* ((src (source-path root "audit_probe.aln")) (verify (sh/path-join root "build/alien-ir-verify"))
-         (raw (sh/path-join dir "probe.bin")) (mir (sh/path-join dir "probe.mir"))
-         (wrapper (sh/path-join dir "probe.S")))
+;; Parse and validate a JSON --emit-symmap manifest emitted by build/alien.
+(def- parse-symmap ((path str)) -> (map str any) !fs-ro
+  (let ((p (json/parse (read-file path))))
+    (require (and (car p) (mapp (cdr p))) (cat "invalid JSON symmap: " path))
+    (cdr p)))
+
+;; Format ELF assembler .globl/.type/.set/.size directives from the parsed symmap leaves vector.
+(def- symmap-asm-syms ((leaves (vec any)) (i i64) (n i64) (base-lbl str) (x64 bool) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((leaf (at leaves i))
+           (nm (get leaf "symbol"))
+           (off (get leaf "offset"))
+           (sz (get leaf "size"))
+           (ty (if x64 "@function" "%function")))
+      (symmap-asm-syms leaves (fx+ i 1) n base-lbl x64
+        (cat acc ".globl " nm "\n.type " nm ", " ty "\n.set " nm ", " base-lbl " + " (str off)
+             "\n.size " nm ", " (str sz) "\n")))))
+
+;; Compile one freestanding Typed Alien-S source via build/alien --target {x86-64-none,aarch64-none} --verify-ir.
+(def- compile-fs-leaves ((root str) (alien str) (src str) (x64 bool)
+                         (raw str) (sym-path str) (mir str)) -> (map str any) (!fs-ro !exec)
+  (let* ((tgt (if x64 "x86-64-none" "aarch64-none"))
+         (align (if x64 "1" "4"))
+         (verify (sh/path-join root "build/alien-ir-verify")))
     (require (sh/exec-p verify) "build/alien-ir-verify missing; run make first")
-    (tools/exec-ok (list emitter "--call" "xa-afp-emit-probe" "--args" (str (list src (if x64 "x86-64" "aarch64") dir))))
-    (let ((verified (tools/exec-ok (list verify "--strict-unpriv" "--air-file" mir))))
+    (tools/exec-ok (list alien "--target" tgt "--file" src "--leaf-align" align "--sym-prefix" "xfn_"
+                         "--out-bin" raw "--emit-symmap" sym-path "--emit-mir" mir
+                         "--verify-ir" "--ir-verify-bin" verify))
+    (let ((sm (parse-symmap sym-path)))
+      (require (equal (get sm "code_sha256") (tools/sha256-file raw))
+               "symmap code_sha256 does not match emitted raw binary")
+      (require (fx= (get sm "code_size") (len (read-file raw)))
+               "symmap code_size does not match emitted raw binary length")
+      sm)))
+
+;; Wrap the exact encoded probe leaf in a sized ELF relocatable and retain its verified MIR dump.
+(def- emit-leaf ((root str) (dir str) (alien str) (x64 bool)) -> str (!fs-ro !fs !exec)
+  (let* ((src (source-path root "audit_probe.aln")) (verify (sh/path-join root "build/alien-ir-verify"))
+         (tgt (if x64 "x86-64-none" "aarch64-none"))
+         (raw (sh/path-join dir "probe.bin")) (sym-path (sh/path-join dir "probe.symmap.json"))
+         (mir (sh/path-join dir "probe.mir")) (wrapper (sh/path-join dir "probe.S"))
+         (sm (compile-fs-leaves root alien src x64 raw sym-path mir))
+         (leaves (get sm "leaves")))
+    (require (and (vecp leaves) (fx= (vec-len leaves) 1)
+                  (equal (get (at leaves 0) "symbol") "xfn_footprint_probe")
+                  (fx= (get (at leaves 0) "offset") 0))
+             "unexpected probe symmap entry")
+    (let ((verified (tools/exec-ok (list verify "--target" tgt "--strict-unpriv" "--air-file" mir))))
       (require (and (s/starts-with verified "IR-VERIFY PASS (")
-                    (s/ends-with (s/trim verified) " air_fns=0 mir_fns=1 mir_insts=3")) "unexpected strict MIR verifier result")
+                    (s/ends-with (s/trim verified) " air_fns=0 mir_fns=1 mir_insts=3"))
+               "unexpected strict MIR verifier result")
       (write-file (sh/path-join dir "probe.verify") verified))
     (write-file wrapper
       (cat ".section .text.afs_leaves,\"ax\",%progbits\n.globl xfn_footprint_probe\n"
@@ -171,12 +207,12 @@
     dst))
 
 ;; Build both distinct audit fixtures or give a concrete tool skip for this carrier.
-(def- build-target ((root str) (out str) (emitter str) (target str) (cfg (map str any))) -> (map str any) (!fs-ro !fs !exec)
+(def- build-target ((root str) (out str) (alien str) (target str) (cfg (map str any))) -> (map str any) (!fs-ro !fs !exec)
   (if (not (equal (get cfg "reason") ""))
     (map "status" "skipped" "target" target "reason" (get cfg "reason"))
     (let* ((dir (new-directory (sh/path-join out target))) (x64 (target-x64 target))
            (baseline (build-image root dir cfg target nil))
-           (wrapper (emit-leaf root dir emitter x64))
+           (wrapper (emit-leaf root dir alien x64))
            (probe (build-image root dir cfg target wrapper))
            (run-reason (if (null (get cfg "qemu")) (cat (get cfg "qemu_name") " not found")
                          "exact-ELF system loader and guard audit not implemented"))
@@ -203,18 +239,17 @@
 (def- run-fixtures ((root str) (path str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((x (tools/tools-for "x86_64-none")) (a (tools/tools-for "aarch64-none"))
          (out (new-directory (sh/abs-path path)))
-         (emitter (if (and (not (equal (get x "reason") "")) (not (equal (get a "reason") ""))) ""
-                    (make-emitter root out))))
-    (if (equal emitter "") t
+         (alien (if (and (not (equal (get x "reason") "")) (not (equal (get a "reason") ""))) ""
+                  (alien-cli-path root))))
+    (if (equal alien "") t
       (write-file (sh/path-join out "inputs.json")
         (cat (json/stringify
-               (map "fixture_sources" (source-digests root (list "audit_probe.aln" "emit_probe.aln" "result.inc"
+               (map "fixture_sources" (source-digests root (list "audit_probe.aln" "result.inc"
                                                                 "start_x64.S" "start_a64.S" "image.ld") (map))
-                    "bundle_sha256" (tools/sha256-file (sh/path-join root "src/xa_compiler_all.aln"))
-                    "compiler" (tools/tool-manifest (sh/path-join root "build/alien-compiler") nil)
-                    "emitter_sha256" (tools/sha256-file emitter))) "\n")))
-    (print (json/stringify (map "x86_64_none" (build-target root out emitter "x86_64-none" x)
-                                "aarch64_none" (build-target root out emitter "aarch64-none" a))))
+                    "alien_cli" (tools/tool-manifest alien nil)
+                    "compiler" (tools/tool-manifest (sh/path-join root "build/alien-compiler") nil))) "\n")))
+    (print (json/stringify (map "x86_64_none" (build-target root out alien "x86_64-none" x)
+                                "aarch64_none" (build-target root out alien "aarch64-none" a))))
     0))
 
 ;; Return a Section 3.2 skip only for a missing build tool; incomplete inventories fail closed.
@@ -237,22 +272,31 @@
       (require (not bad) (cat "forbidden dynamic/libc/pthread edge detected in " dst)))))
 
 ;; Build and audit the real 4-root freestanding T0 leaf inventory on x86_64-none or aarch64-none.
-(def- build-t0-target ((root str) (out str) (emitter str) (target str) (cfg (map str any))) -> (map str any) (!fs-ro !fs !exec)
+(def- build-t0-target ((root str) (out str) (alien str) (target str) (cfg (map str any))) -> (map str any) (!fs-ro !fs !exec)
   (if (not (equal (get cfg "reason") ""))
     (map "status" "skipped" "target" target "reason" (get cfg "reason"))
     (let* ((dir (new-directory (sh/path-join out (cat target "_t0"))))
            (x64 (target-x64 target))
+           (tgt (if x64 "x86-64-none" "aarch64-none"))
            (src (source-path root "t0_leaves.aln"))
            (verify (sh/path-join root "build/alien-ir-verify"))
            (mir (sh/path-join dir "t0.mir"))
            (raw-bin (sh/path-join dir "t0.bin"))
+           (sym-path (sh/path-join dir "t0.symmap.json"))
            (wrap (sh/path-join dir "t0.S"))
            (dst (sh/path-join dir "t0.elf"))
            (asm (get cfg "assembler"))
            (start-o (assemble root asm x64 nil (source-path root (if x64 "start_x64.S" "start_a64.S"))
-                              (sh/path-join dir "t0-start.o"))))
-      (tools/exec-ok (list emitter "--call" "xa-afp-emit-t0" "--args" (str (list src (if x64 "x86-64" "aarch64") dir))))
-      (let ((verified (tools/exec-ok (list verify "--strict-unpriv" "--air-file" mir))))
+                              (sh/path-join dir "t0-start.o")))
+           (sm (compile-fs-leaves root alien src x64 raw-bin sym-path mir))
+           (leaves (get sm "leaves")))
+      (require (and (vecp leaves) (fx= (vec-len leaves) 4)) "expected 4 leaves in T0 symmap")
+      (write-file wrap
+        (cat ".section .text.afs_leaves,\"ax\",%progbits\n_t0_leaves_base:\n.incbin "
+             (json/stringify raw-bin) "\n"
+             (symmap-asm-syms leaves 0 (vec-len leaves) "_t0_leaves_base" x64 "")
+             ".section .note.GNU-stack,\"\",%progbits\n"))
+      (let ((verified (tools/exec-ok (list verify "--target" tgt "--strict-unpriv" "--air-file" mir))))
         (require (and (s/starts-with verified "IR-VERIFY PASS (") (s/contains verified "mir_fns=4"))
                  (cat "unexpected strict MIR result for T0 4-root inventory: " verified))
         (write-file (sh/path-join dir "t0.verify") verified))
@@ -288,14 +332,15 @@
              "elf_sha256" (tools/sha256-file dst)
              "leaf_sha256" (tools/sha256-file raw-bin))))))
 
+;; Run the Layer-1 T0 4-root leaf audit on both freestanding architectures.
 (def- run-t0-audit ((root str) (path str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((x (tools/tools-for "x86_64-none")) (a (tools/tools-for "aarch64-none"))
          (out (new-directory (sh/abs-path path)))
-         (emitter (if (and (not (equal (get x "reason") "")) (not (equal (get a "reason") ""))) ""
-                    (make-emitter root out))))
+         (alien (if (and (not (equal (get x "reason") "")) (not (equal (get a "reason") ""))) ""
+                  (alien-cli-path root))))
     (print (json/stringify (map "schema" "layer1_t0_audit_v1"
-                                "x86_64_none" (build-t0-target root out emitter "x86_64-none" x)
-                                "aarch64_none" (build-t0-target root out emitter "aarch64-none" a))))
+                                "x86_64_none" (build-t0-target root out alien "x86_64-none" x)
+                                "aarch64_none" (build-t0-target root out alien "aarch64-none" a))))
     0))
 
 ;; Keep publication separate from the diagnostic fixture runner.

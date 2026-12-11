@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 295 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -900,6 +900,11 @@ pub fn xa_tgt_cap_deny_wasm_wasi() -> AlienInt {
     xa_tgt_cap_deny_wasm_unknown()
 }
 
+/// Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
+pub fn xa_tgt_cap_deny_freestanding() -> AlienInt {
+    1023
+}
+
 /// Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 pub fn xa_tgt_lookup(raw_name: Val) -> Val {
     if (!stringp(raw_name)) {
@@ -1025,6 +1030,35 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 xa_tgt_cap_deny_wasm_wasi(),
                 vec!["wasm32-wasi", "wasi", "wasm32", "portable"]
             ]
+        } else if ((s == "x86-64-none") ||
+            (s == "x86_64-none") ||
+            (s == "x86_64-unknown-none") ||
+            (s == "x86-64-unknown-none") ||
+            (s == "x86_64-none-elf")) {
+            vec![
+                "x86-64-none",
+                "x86-64",
+                "none",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_freestanding(),
+                vec!["x86-64-none", "freestanding", "x86-64", "portable"]
+            ]
+        } else if ((s == "aarch64-none") ||
+            (s == "arm64-none") ||
+            (s == "aarch64-unknown-none") ||
+            (s == "aarch64-none-elf")) {
+            vec![
+                "aarch64-none",
+                "aarch64",
+                "none",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_freestanding(),
+                vec!["aarch64-none", "freestanding", "aarch64", "portable"]
+            ]
         } else {
             None
         }
@@ -1147,6 +1181,11 @@ pub fn xa_tgt_x64_p(td: Val) -> Val {
 /// Return true when target descriptor uses the AArch64 ISA.
 pub fn xa_tgt_a64_p(td: Val) -> Val {
     (nth(1, td) == "aarch64")
+}
+
+/// Return true when target descriptor represents a freestanding bare-metal target (os = "none").
+pub fn xa_tgt_freestanding_p(td: Val) -> Val {
+    (nth(2, td) == "none")
 }
 
 /// Validates that a trap reason name belongs to the fixed set of AIR runtime traps.

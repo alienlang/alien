@@ -406,8 +406,26 @@ xa_air_rt_w1r5_png_routine() ->
                                 ]
                             ],
                             [
-                                'let',
-                                [[fb, i64, ['or', flt, [shl, bpp, 4]]]],
+                                'let*',
+                                [
+                                    [
+                                        disj,
+                                        i64,
+                                        [
+                                            'if',
+                                            [
+                                                'or',
+                                                ['==', rtg, 2],
+                                                ['!=', ['val->i64', out], ['val->i64', raw]],
+                                                ['u<=', ['+', doff, rb], roff],
+                                                ['u<=', ['+', roff, rb], doff]
+                                            ],
+                                            4096,
+                                            0
+                                        ]
+                                    ],
+                                    [fb, i64, ['or', flt, ['or', [shl, bpp, 4], disj]]]
+                                ],
                                 [
                                     impl,
                                     [
@@ -572,7 +590,7 @@ xa_air_rt_w1r5_vp8l_clamp_routine() ->
         ]
     ].
 
-%% Portable exact scalar VP8L inverse transform (op 0..13) on live LE 0xAARRGGBB i32-vec payload.
+%% Portable exact scalar VP8L inverse transform (op 0..14) on live LE 0xAARRGGBB i32-vec payload.
 % local
 xa_air_rt_w1r5_vp8l_sw_routine() ->
     [
@@ -606,55 +624,76 @@ xa_air_rt_w1r5_vp8l_sw_routine() ->
                     ['set!', i, ['+', i, 1]]
                 ],
                 [
-                    while,
-                    ['<', i, px],
+                    'if',
+                    ['==', op, 14],
                     [
                         'let*',
-                        [[off, i64, [shl, i, 2]], [res, i64, [zext, i64, [load, i32, ['i64->ptr', dp], off]]], [p, i64, 0]],
                         [
-                            'if',
-                            ['==', op, 1],
-                            ['set!', p, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
+                            [k, i64, [zext, i64, [load, i32, ['i64->ptr', pp], 0]]],
+                            [g2r, i64, [sar, [shl, ['and', k, 255], 56], 56]],
+                            [g2b, i64, [sar, [shl, ['and', [shr, k, 8], 255], 56], 56]],
+                            [r2b, i64, [sar, [shl, ['and', [shr, k, 16], 255], 56], 56]]
+                        ],
+                        [
+                            while,
+                            ['<', i, px],
+                            [
+                                'let*',
+                                [
+                                    [off, i64, [shl, i, 2]],
+                                    [w, i64, [zext, i64, [load, i32, ['i64->ptr', dp], off]]],
+                                    [gs, i64, [sar, [shl, ['and', [shr, w, 8], 255], 56], 56]],
+                                    [r, i64, ['and', ['+', ['and', [shr, w, 16], 255], [sar, ['*', g2r, gs], 5]], 255]],
+                                    [rs, i64, [sar, [shl, r, 56], 56]],
+                                    [
+                                        b,
+                                        i64,
+                                        ['and', ['+', ['and', w, 255], ['+', [sar, ['*', g2b, gs], 5], [sar, ['*', r2b, rs], 5]]], 255]
+                                    ],
+                                    [nw, i64, ['or', ['and', w, 4278255360], ['or', b, [shl, r, 16]]]]
+                                ],
+                                [store, i32, ['i64->ptr', dp], off, [trunc, i32, nw]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ],
+                    [
+                        while,
+                        ['<', i, px],
+                        [
+                            'let*',
+                            [[off, i64, [shl, i, 2]], [res, i64, [zext, i64, [load, i32, ['i64->ptr', dp], off]]], [p, i64, 0]],
                             [
                                 'if',
-                                ['==', op, 2],
-                                ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
+                                ['==', op, 1],
+                                ['set!', p, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
                                 [
                                     'if',
-                                    ['==', op, 3],
-                                    ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]],
+                                    ['==', op, 2],
+                                    ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
                                     [
                                         'if',
-                                        ['==', op, 4],
-                                        ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
+                                        ['==', op, 3],
+                                        ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]],
                                         [
                                             'if',
-                                            ['==', op, 5],
-                                            [
-                                                'let',
-                                                [
-                                                    [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
-                                                    [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
-                                                    [tr, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]]
-                                                ],
-                                                ['set!', p, [call, "rt_w1r5_vp8l_avg2", [call, "rt_w1r5_vp8l_avg2", l, tr], tp]]
-                                            ],
+                                            ['==', op, 4],
+                                            ['set!', p, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
                                             [
                                                 'if',
-                                                ['==', op, 6],
+                                                ['==', op, 5],
                                                 [
-                                                    'set!',
-                                                    p,
+                                                    'let',
                                                     [
-                                                        call,
-                                                        "rt_w1r5_vp8l_avg2",
-                                                        [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]],
-                                                        [zext, i64, [load, i32, ['i64->ptr', pp], off]]
-                                                    ]
+                                                        [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
+                                                        [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
+                                                        [tr, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]]
+                                                    ],
+                                                    ['set!', p, [call, "rt_w1r5_vp8l_avg2", [call, "rt_w1r5_vp8l_avg2", l, tr], tp]]
                                                 ],
                                                 [
                                                     'if',
-                                                    ['==', op, 7],
+                                                    ['==', op, 6],
                                                     [
                                                         'set!',
                                                         p,
@@ -662,86 +701,100 @@ xa_air_rt_w1r5_vp8l_sw_routine() ->
                                                             call,
                                                             "rt_w1r5_vp8l_avg2",
                                                             [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]],
-                                                            [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]
+                                                            [zext, i64, [load, i32, ['i64->ptr', pp], off]]
                                                         ]
                                                     ],
                                                     [
                                                         'if',
-                                                        ['==', op, 8],
+                                                        ['==', op, 7],
                                                         [
                                                             'set!',
                                                             p,
                                                             [
                                                                 call,
                                                                 "rt_w1r5_vp8l_avg2",
-                                                                [zext, i64, [load, i32, ['i64->ptr', pp], off]],
+                                                                [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]],
                                                                 [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]
                                                             ]
                                                         ],
                                                         [
                                                             'if',
-                                                            ['==', op, 9],
+                                                            ['==', op, 8],
                                                             [
                                                                 'set!',
                                                                 p,
                                                                 [
                                                                     call,
                                                                     "rt_w1r5_vp8l_avg2",
-                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]],
-                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]
+                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], off]],
+                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]
                                                                 ]
                                                             ],
                                                             [
                                                                 'if',
-                                                                ['==', op, 10],
+                                                                ['==', op, 9],
                                                                 [
-                                                                    'let',
+                                                                    'set!',
+                                                                    p,
                                                                     [
-                                                                        [
-                                                                            a1,
-                                                                            i64,
-                                                                            [
-                                                                                call,
-                                                                                "rt_w1r5_vp8l_avg2",
-                                                                                [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]],
-                                                                                [zext, i64, [load, i32, ['i64->ptr', pp], off]]
-                                                                            ]
-                                                                        ],
-                                                                        [
-                                                                            a2,
-                                                                            i64,
-                                                                            [
-                                                                                call,
-                                                                                "rt_w1r5_vp8l_avg2",
-                                                                                [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]],
-                                                                                [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]
-                                                                            ]
-                                                                        ]
-                                                                    ],
-                                                                    ['set!', p, [call, "rt_w1r5_vp8l_avg2", a1, a2]]
+                                                                        call,
+                                                                        "rt_w1r5_vp8l_avg2",
+                                                                        [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]],
+                                                                        [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]
+                                                                    ]
                                                                 ],
                                                                 [
                                                                     'if',
-                                                                    ['==', op, 11],
-                                                                    [
-                                                                        'let*',
-                                                                        [
-                                                                            [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
-                                                                            [tl, i64, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
-                                                                            [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
-                                                                            [pl, i64, [call, "rt_w1r5_vp8l_sad", tp, tl]],
-                                                                            [pt, i64, [call, "rt_w1r5_vp8l_sad", l, tl]]
-                                                                        ],
-                                                                        ['set!', p, ['if', ['<', pl, pt], l, tp]]
-                                                                    ],
+                                                                    ['==', op, 10],
                                                                     [
                                                                         'let',
                                                                         [
-                                                                            [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
-                                                                            [tl, i64, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
-                                                                            [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]]
+                                                                            [
+                                                                                a1,
+                                                                                i64,
+                                                                                [
+                                                                                    call,
+                                                                                    "rt_w1r5_vp8l_avg2",
+                                                                                    [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]],
+                                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], off]]
+                                                                                ]
+                                                                            ],
+                                                                            [
+                                                                                a2,
+                                                                                i64,
+                                                                                [
+                                                                                    call,
+                                                                                    "rt_w1r5_vp8l_avg2",
+                                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]],
+                                                                                    [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 8]]]
+                                                                                ]
+                                                                            ]
                                                                         ],
-                                                                        ['set!', p, [call, "rt_w1r5_vp8l_clamp", op, l, tp, tl]]
+                                                                        ['set!', p, [call, "rt_w1r5_vp8l_avg2", a1, a2]]
+                                                                    ],
+                                                                    [
+                                                                        'if',
+                                                                        ['==', op, 11],
+                                                                        [
+                                                                            'let*',
+                                                                            [
+                                                                                [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
+                                                                                [tl, i64, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
+                                                                                [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]],
+                                                                                [pl, i64, [call, "rt_w1r5_vp8l_sad", tp, tl]],
+                                                                                [pt, i64, [call, "rt_w1r5_vp8l_sad", l, tl]]
+                                                                            ],
+                                                                            ['set!', p, ['if', ['<', pl, pt], l, tp]]
+                                                                        ],
+                                                                        [
+                                                                            'let',
+                                                                            [
+                                                                                [l, i64, [zext, i64, [load, i32, ['i64->ptr', dp], ['-', off, 4]]]],
+                                                                                [tl, i64, [zext, i64, [load, i32, ['i64->ptr', pp], off]]],
+                                                                                [tp, i64, [zext, i64, [load, i32, ['i64->ptr', pp], ['+', off, 4]]]]
+                                                                            ],
+                                                                            ['set!', p, [call, "rt_w1r5_vp8l_clamp", op, l, tp, tl]]
+                                                                        ]
                                                                     ]
                                                                 ]
                                                             ]
@@ -752,11 +805,11 @@ xa_air_rt_w1r5_vp8l_sw_routine() ->
                                         ]
                                     ]
                                 ]
-                            ]
+                            ],
+                            [store, i32, ['i64->ptr', dp], off, [trunc, i32, [call, "rt_w1r5_vp8l_add", res, p]]]
                         ],
-                        [store, i32, ['i64->ptr', dp], off, [trunc, i32, [call, "rt_w1r5_vp8l_add", res, p]]]
-                    ],
-                    ['set!', i, ['+', i, 1]]
+                        ['set!', i, ['+', i, 1]]
+                    ]
                 ]
             ]
         ]
@@ -807,7 +860,7 @@ xa_air_rt_w1r5_vp8l_routine() ->
                 ],
                 [
                     'if',
-                    ['or', ['u>', op, 13], ['u>', doff, dlen], ['u>', px, ['-', dlen, doff]], ['u>', poff, plen]],
+                    ['or', ['u>', op, 14], ['u>', doff, dlen], ['u>', px, ['-', dlen, doff]], ['u>', poff, plen]],
                     [tailcall, "rt_prim_oob_val"]
                 ],
                 ['if', ['==', px, 0], [ret, dst]],
@@ -839,31 +892,36 @@ xa_air_rt_w1r5_vp8l_routine() ->
                     ['if', ['and', ['!=', rd_l, 0], ['<', doff, 1]], [tailcall, "rt_prim_oob_val"]],
                     [
                         'if',
-                        ['or', ['==', op, 4], ['==', op, 6]],
-                        [progn, ['if', ['u>', px, ['-', plen, poff]], [tailcall, "rt_prim_oob_val"]], ['set!', pspan, px]],
+                        ['==', op, 14],
+                        [progn, ['if', ['u>=', poff, plen], [tailcall, "rt_prim_oob_val"]], ['set!', pspan, 1]],
                         [
                             'if',
-                            ['or', ['==', op, 2], ['==', op, 7], ['==', op, 8], ['==', op, 11], ['==', op, 12], ['==', op, 13]],
-                            [
-                                progn,
-                                [
-                                    'if',
-                                    ['or', ['u>=', poff, plen], ['u>', px, ['-', ['-', plen, poff], 1]]],
-                                    [tailcall, "rt_prim_oob_val"]
-                                ],
-                                ['set!', pspan, ['+', px, 1]]
-                            ],
+                            ['or', ['==', op, 4], ['==', op, 6]],
+                            [progn, ['if', ['u>', px, ['-', plen, poff]], [tailcall, "rt_prim_oob_val"]], ['set!', pspan, px]],
                             [
                                 'if',
-                                ['or', ['==', op, 3], ['==', op, 5], ['==', op, 9], ['==', op, 10]],
+                                ['or', ['==', op, 2], ['==', op, 7], ['==', op, 8], ['==', op, 11], ['==', op, 12], ['==', op, 13]],
                                 [
                                     progn,
                                     [
                                         'if',
-                                        ['or', ['<', plen, 2], ['u>', poff, ['-', plen, 2]], ['u>', px, ['-', ['-', plen, 2], poff]]],
+                                        ['or', ['u>=', poff, plen], ['u>', px, ['-', ['-', plen, poff], 1]]],
                                         [tailcall, "rt_prim_oob_val"]
                                     ],
-                                    ['set!', pspan, ['+', px, 2]]
+                                    ['set!', pspan, ['+', px, 1]]
+                                ],
+                                [
+                                    'if',
+                                    ['or', ['==', op, 3], ['==', op, 5], ['==', op, 9], ['==', op, 10]],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['or', ['<', plen, 2], ['u>', poff, ['-', plen, 2]], ['u>', px, ['-', ['-', plen, 2], poff]]],
+                                            [tailcall, "rt_prim_oob_val"]
+                                        ],
+                                        ['set!', pspan, ['+', px, 2]]
+                                    ]
                                 ]
                             ]
                         ]
@@ -967,7 +1025,7 @@ xa_air_rt_w1r5_vp8l_routine() ->
                                 "rt_w1r5_vp8l_xform_sw",
                                 op,
                                 ['+', dp, [shl, done, 2]],
-                                ['+', pp, [shl, done, 2]],
+                                ['if', ['==', op, 14], pp, ['+', pp, [shl, done, 2]]],
                                 ['-', px, done]
                             ]
                         ],

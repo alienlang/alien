@@ -2922,6 +2922,8 @@ private func xavFxGuardSlotScan(_ imap: XaiInstVec, _ s: Int64, _ j: Int64, _ tr
             } else {
                 return nil
             }
+        } else if (op == 1 && nth(1, ins) == tr && numberp(nth(2, ins)) && !(nth(2, ins) == 5)) {
+            return xavFxGuardSlotScan(imap, s, j - 1, nth(2, ins))
         } else if xavFxSlotSkipP(ins, tr) {
             return xavFxGuardSlotScan(imap, s, j - 1, tr)
         } else {
@@ -2970,7 +2972,20 @@ func xavFxGuardSlot(_ imap: XaiInstVec, _ s: Int64, _ e: Int64) -> Any? {
             if (tr < 0 || tr == 5 || !((killM & xavBitm(tr)) == 0)) {
                 return nil
             } else {
-                return xavFxGuardSlotScan(imap, s, k - 1, tr)
+                let prev = imap[k - 1]
+                if (prev.0 == 25 && nth(1, prev) == tr && (k - 2) >= s) {
+                    let r2 = nth(2, prev)
+                    let s1 = xavFxGuardSlotScan(imap, s, k - 2, tr)
+                    if s1 != nil {
+                        return s1
+                    } else if (numberp(r2) && !(r2 == 5)) {
+                        return xavFxGuardSlotScan(imap, s, k - 2, r2)
+                    } else {
+                        return nil
+                    }
+                } else {
+                    return xavFxGuardSlotScan(imap, s, k - 1, tr)
+                }
             }
         }
     }

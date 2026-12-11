@@ -12,10 +12,16 @@
             (stop (if (or (fx< b 32) (fx= b 34) (fx= b 92) (fx>= b 128)) offset (len s))))
        (and (fx= (scan/scan-plain s 0 (len s)) stop) (check-bytes offset (fx+ b 1)))))))
 
-;; Pins the scan at both complete and truncated UTF-8 slice boundaries.
+;; Repeats unit n times into an affine !strbuf for long-UTF-8 scanner stack-safety tests.
+(def- rep-u8 ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-u8 unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Pins the scan at both complete and truncated UTF-8 slice boundaries plus 10,000-byte UTF-8 stack safety.
 (def main () -> str
-  (if (and (check-bytes 0 0)
-           (fx= (scan/scan-plain "a雪😀!" 1 8) 8)
-           (fx= (scan/scan-plain "a雪😀!" 1 7) 4))
-    "ALL_TESTS_PASSED"
-    (error "JSON scanner regression")))
+  (let ((long-utf8 (rep-u8 "雪ab" 2000 (strbuf-new 12000))))
+    (if (and (check-bytes 0 0)
+             (fx= (scan/scan-plain "a雪😀!" 1 8) 8)
+             (fx= (scan/scan-plain "a雪😀!" 1 7) 4)
+             (fx= (scan/scan-utf8 long-utf8 0 (len long-utf8)) (len long-utf8)))
+      "ALL_TESTS_PASSED"
+      (error "JSON scanner regression"))))

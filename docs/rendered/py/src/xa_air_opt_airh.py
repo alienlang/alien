@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1846,7 +1846,10 @@ def xa_air_opt_h_cfold_insts(insts, i, n, cval_m, cb1_m, acc, chg):
             return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (cval_m if (cv is None) else map_put(cval_m, d0, cv)), cb1_m, cons(ins, acc), chg)
         elif (al_equal(opstr, "h.refine") and stringp(d0) and pairp(args)):
             cv = xa_air_opt_h_resolve_cval(head(args), cval_m)
-            return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (map_put(cval_m, d0, cv) if al_eq(head(cv), sym("vec")) else cval_m), cb1_m, cons(ins, acc), chg)
+            if (pairp(cv) and al_eq(head(cv), sym("fix")) and (attrs is None)):
+                return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv), cb1_m, cons(xa_air_mk_inst(dsts, "h.const", [[sym("imm-i"), tail(cv)]], ["fix"], src, None), acc), True)
+            else:
+                return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (map_put(cval_m, d0, cv) if (not (cv is None)) else cval_m), cb1_m, cons(ins, acc), chg)
         elif (stringp(d0) and pairp(args) and (al_equal(opstr, "h.vec.len") or al_equal(opstr, "h.vec.ref"))):
             cv = xa_air_opt_h_cfold_vec_read(opstr, args, cval_m)
             if (cv is None):
@@ -3665,14 +3668,42 @@ def xa_air_opt_h_tc_devirt_fns_loop(fns, orig, cand_map, acc, chg):
         nfn = xa_air_opt_h_tc_devirt_fn(fn, cand_map)
         return xa_air_opt_h_tc_devirt_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
-# Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-# tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
-# become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
-# actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
-def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
-    rets_map = xa_air_opt_h_inline_build_rets_map(funcs, {})
-    cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, {})
-    if al_num_eq(al_len(cand_map), 0):
+# At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions.
+# local
+def xa_air_opt_h_inline_fold_one(fn):
+    f1 = xa_air_opt_h_fn_with_literals(fn, None)
+    bs = xa_air_fn_blocks(f1)
+    nb = al_len(bs)
+    if ((nb <= 1) or al_truthy(xa_air_opt_has_handler_p(bs, 0, nb))):
+        return f1
+    else:
+        sc = xa_air_opt_l_simp_cfg_core(bs, bs, xa_air_fn_blkidx(f1), xa_air_fn_valtbl(f1), None, None, True)
+        if (nth(2, sc) is None):
+            return f1
+        else:
+            return xa_air_opt_h_fn_with_literals(xa_air_opt_rebuild_fn_bi(f1, nth(0, sc), nth(1, sc)), None)
+
+# local
+def xa_air_opt_h_inline_fold_o2(old, new, acc, chg):
+    if ((old is None) or (new is None)):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return None
+    else:
+        f0 = head(old)
+        f1 = head(new)
+        nf = (
+            xa_air_opt_h_inline_fold_one(f1)
+            if ((not al_eq(f0, f1)) and al_truthy(xa_air_ipa_loop_opt_p(f1)))
+            else f1
+        )
+        return xa_air_opt_h_inline_fold_o2(tail(old), tail(new), cons(nf, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nf, f1)))))
+
+# Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2).
+# local
+def xa_air_opt_h_inline_pass_loop(funcs, data_kinds, rets_map, cand_map, rem):
+    if ((rem <= 0) or al_num_eq(al_len(cand_map), 0)):
         return funcs
     else:
         devirt_fns = xa_air_opt_par_tc_devirt_fns(funcs, funcs, cand_map)
@@ -3681,35 +3712,24 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
             if al_eq(devirt_fns, funcs)
             else xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map)
         )
-        fix_m1 = (
+        fix_m = (
             xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt_fns, None))
             if al_truthy(xa_air_opt_h_mv_cands_p(map_keys(cand_map2), cand_map2))
             else {}
         )
-        pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None)
-        if al_eq(pass1, devirt_fns):
+        pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m, None, None)
+        if (al_eq(pass1, devirt_fns) or (rem <= 1)):
             return pass1
         else:
-            cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2)
-            devirt2 = (
-                pass1
-                if al_num_eq(al_len(cand_p1), 0)
-                else xa_air_opt_par_tc_devirt_fns(pass1, pass1, cand_p1)
-            )
-            cand_map3 = (
-                cand_p1
-                if al_eq(devirt2, pass1)
-                else xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1)
-            )
-            fix_m2 = (
-                xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt2, None))
-                if al_truthy(xa_air_opt_h_mv_cands_p(map_keys(cand_map3), cand_map3))
-                else {}
-            )
-            if al_num_eq(al_len(cand_map3), 0):
-                return devirt2
-            else:
-                return xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, fix_m2, None, None)
+            p1f0 = xa_air_opt_h_inline_fold_o2(devirt_fns, pass1, None, None)
+            pass1b = (pass1 if (p1f0 is None) else p1f0)
+            cand_next = xa_air_opt_h_inline_update_cands(devirt_fns, pass1b, data_kinds, rets_map, cand_map2)
+            return xa_air_opt_h_inline_pass_loop(pass1b, data_kinds, rets_map, cand_next, al_wrap((rem - 1)))
+
+def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
+    rets_map = xa_air_opt_h_inline_build_rets_map(funcs, {})
+    cand_map = xa_air_opt_h_inline_build_cands_loop(funcs, data_kinds, rets_map, {})
+    return xa_air_opt_h_inline_pass_loop(funcs, data_kinds, rets_map, cand_map, (4 if al_truthy(xa_air_opt_par_any_loop_opt_p(funcs)) else 2))
 
 # Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 def xa_air_opt_h_known_clo_origin(opnd, caller):

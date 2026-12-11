@@ -806,7 +806,7 @@
 
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
   (def- am-unsafe-use-line? ((ln str)) -> bool
-    (if (or (str-starts-with ln "import ") (equal ln "export { AM };") (str-starts-with ln "//"))
+    (if (or (str-starts-with ln "import ") (equal ln "export { AM };") (equal ln "export {AM};") (str-starts-with ln "//"))
       nil
       (let ((n (len ln)))
         (am-unsafe-scan ln 0 n))))
@@ -829,15 +829,25 @@
       (t (am-unsafe-use-lines? (cdr lines)))))
 
   ;; Check whether any consumer module imports from ./am_web_protocol.mjs using anything
-  ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or uses dynamic/shadowed/template AM.
+  ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or accesses ./am_web_codec.mjs
+  ;; via namespace import, export-star, dynamic import, or aliased AM binding (which can expose AM[key]).
   (def- proto-fold-safe-lines? ((lines (list str))) -> bool
     (if (null lines) t
       (let ((ln (str-trim (car lines))))
-        (if (and (str-starts-with ln "import ") (str-contains ln "\"./am_web_protocol.mjs\""))
-          (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
-            (proto-fold-safe-lines? (cdr lines))
-            nil)
-          (proto-fold-safe-lines? (cdr lines))))))
+        (cond
+          ((and (str-starts-with ln "import ") (str-contains ln "\"./am_web_protocol.mjs\""))
+           (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
+             (proto-fold-safe-lines? (cdr lines))
+             nil))
+          ((str-contains ln "\"./am_web_codec.mjs\"")
+           (if (and (str-starts-with ln "import ")
+                    (str-contains ln "{") (str-contains ln "}")
+                    (not (str-contains ln "*"))
+                    (not (str-contains ln "import("))
+                    (not (str-contains ln " as ")))
+             (proto-fold-safe-lines? (cdr lines))
+             nil))
+          (t (proto-fold-safe-lines? (cdr lines)))))))
 
   (def- proto-fold-safe-mods? ((mods (list (pair str str)))) -> bool
     (if (null mods) t
@@ -954,7 +964,8 @@
     (if (null lines) nil
       (let ((ln (str-trim (car lines))))
         (cond
-          ((or (equal ln "") (str-starts-with ln "//") (str-starts-with ln "import ") (equal ln "export { AM };"))
+          ((or (equal ln "") (str-starts-with ln "//") (str-starts-with ln "import ")
+               (equal ln "export { AM };") (equal ln "export {AM};"))
            (body-uses-am? (cdr lines)))
           ((contains-word? ln "AM" 0) t)
           (t (body-uses-am? (cdr lines)))))))
@@ -1303,7 +1314,7 @@
   ;; True when a leading prelude line executes no user code (blank, // comment, static import, export { AM };).
   (def- prelude-pass-line? ((tln str)) -> bool
     (or (equal tln "") (str-starts-with tln "//") (str-starts-with tln "import ")
-        (equal tln "export { AM };")))
+        (equal tln "export { AM };") (equal tln "export {AM};")))
 
   ;; Collect top-level ALL_CAPS integer const declarations strictly in the leading module prelude
   ;; (stopping at the first non-prelude line so TDZ semantics and declaration positions are preserved).

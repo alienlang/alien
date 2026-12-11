@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 2 structs | 15 effectful]
+// [Alien pure view (go) | 31 fns, 2 structs | 19 effectful]
 package acr_http_client
 
 // Alien semantics helpers used below
@@ -156,6 +156,7 @@ func alStr(x any) string {
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -177,6 +178,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -202,7 +210,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex, httppoolidle, pool-expire-entries, pool-idle-count, pool-expire-idle, pool-exchange, pool-pop-live, pool-headers-safe-p
 
 // import acr_net as net
 
@@ -973,6 +981,91 @@ func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ve
 			dlresRest(br),
 			dlresSrc(br),
 		)
+	}
+}
+
+// Each origin has a bounded list of truly idle sockets with monotonic expiries.
+type HttpPoolIdle = map[string][]struct{ Head int64; Tail int64 }
+
+// Closes expired entries without probing TCP or waiting for network activity.
+// !caps: !io
+func poolExpireEntries(entries []struct{ Head int64; Tail int64 }, now int64, stop bool) []struct{ Head int64; Tail int64 } {
+	if (entries == nil) {
+		return nil
+	} else if (alTruthy(stop) || (alTail(alHead(entries)) <= now)) {
+		net.acrTcpClose(alHead(alHead(entries)))
+		return poolExpireEntries(alTail(entries), now, stop)
+	} else {
+		return alCons(alHead(entries), poolExpireEntries(alTail(entries), now, stop))
+	}
+}
+
+// Counts sockets rather than origins for the public idle statistic.
+func poolIdleCount(idle HttpPoolIdle, keys []string) int64 {
+	if (keys == nil) {
+		return 0
+	} else {
+		return alWrap((alLen(alGet(idle, alHead(keys))) + poolIdleCount(idle, alTail(keys))))
+	}
+}
+
+// Releases expired sockets during a sweep, or all sockets on graceful stop.
+// !caps: !io
+func poolExpireIdle(idle HttpPoolIdle, keys []string, nowNs int64, stop bool) HttpPoolIdle {
+	if (keys == nil) {
+		return idle
+	} else {
+		key := alHead(keys)
+		entries := poolExpireEntries(alGet(idle, key), nowNs, stop)
+		return poolExpireIdle(
+			func() any { if (entries == nil) { return alDel(idle, key) }; return alPut(idle, key, entries) }(),
+			alTail(keys),
+			nowNs,
+			stop,
+		)
+	}
+}
+
+// Reports write completion separately so stale-cache failures are not counted as hits.
+// !caps: !io
+func poolExchange(fd int64, wire string, method string, timeoutMs int64) []any {
+	__xar_t18_tmp304 := net.acrTcpWriteOpt(fd, wire, timeoutMs)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp304) {
+		return []any{nil, nil, nil}
+	} else {
+		nw := __xar_t18_tmp304
+		if (nw == alLen(wire)) {
+			result := readHttpResponseLoop(fd, "", method, timeoutMs, 16)
+			return []any{alHead(result), alTail(result), true}
+		} else {
+			return []any{nil, nil, nil}
+		}
+	}
+}
+
+// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+// !caps: !io
+func poolPopLive(entries []struct{ Head int64; Tail int64 }, now int64) struct{ Head *int64; Tail []struct{ Head int64; Tail int64 } } {
+	if (entries == nil) {
+		return struct{ Head *int64; Tail []struct{ Head int64; Tail int64 } }{Head: nil, Tail: nil}
+	} else if (alTail(alHead(entries)) <= now) {
+		net.acrTcpClose(alHead(alHead(entries)))
+		return poolPopLive(alTail(entries), now)
+	} else {
+		return struct{ Head *int64; Tail []struct{ Head int64; Tail int64 } }{Head: alHead(alHead(entries)), Tail: alTail(entries)}
+	}
+}
+
+// Rejects caller-controlled framing and connection headers, including case aliases and lists.
+func poolHeadersSafeP[K any, U any](headers map[K]U, keys []K) bool {
+	if (keys == nil) {
+		return true
+	} else {
+		name := httpAsciiLower(httpTrimOws(alStr(alHead(keys))))
+		return ((!(alEqual(name, "transfer-encoding") ||
+				alEqual(name, "content-length") ||
+				alEqual(name, "connection"))) &&
+			alTruthy(poolHeadersSafeP(headers, alTail(keys))))
 	}
 }
 

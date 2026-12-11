@@ -1445,7 +1445,7 @@ private func xaAcrRtSchedReap() -> Any? {
                         [
                             "if",
                             ["and", ["!=", "saved_ns", 0], ["!=", "saved_ns", "cns"]],
-                            ["progn", ["sys-void", "munmap", "saved_ns", "bnsz"], ["set!", "saved_ns", 0]]
+                            ["progn", ["call-void", "rt_acr_nur_free", "saved_ns", "bnsz"], ["set!", "saved_ns", 0]]
                         ],
                         [
                             "if",
@@ -2500,20 +2500,11 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                     ["call-void", "rt_acr_slab_reclaim_idle", "w", "wseq_s", "min_dl"],
                                     [
                                         "let",
-                                        [["td", "i64", ["call", "rt_acr_msg_trim_due"]]],
+                                        [["td", "i64", ["call", "rt_acr_all_trim_due"]]],
                                         [
                                             "if",
                                             ["and", [">", "td", 0], ["or", ["==", "min_dl", 0], ["<", "td", "min_dl"]]],
                                             ["set!", "min_dl", "td"]
-                                        ]
-                                    ],
-                                    [
-                                        "let",
-                                        [["tdo", "i64", ["call", "rt_acr_old_trim_due"]]],
-                                        [
-                                            "if",
-                                            ["and", [">", "tdo", 0], ["or", ["==", "min_dl", 0], ["<", "tdo", "min_dl"]]],
-                                            ["set!", "min_dl", "tdo"]
                                         ]
                                     ]
                                 ]
@@ -4223,6 +4214,7 @@ private func xaAcrRtSchedStartup() -> Any? {
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, "tc_cache"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_msg_cap"]], 0, ["+", "msg_cap", 1]],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_old_pool_cap"]], 0, ["+", "old_cap", 1]],
+                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nur_pool_cap"]], 0, 0],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_pool_cap"]], 0, "pool_cap"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_steal_enabled"]], 0, "steal_en"],
                     ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0, "nw"],
@@ -4757,13 +4749,14 @@ private func xaAcrRtSchedActorExit() -> Any? {
                                         "if",
                                         ["and", ["!=", "ns", 0], [">", "nsz", 0]],
                                         [
-                                            "progn",
-                                            ["sys-void", "munmap", "ns", "nsz"],
+                                            "if",
+                                            ["!=", "slab1", 0],
                                             [
-                                                "if",
-                                                ["!=", "slab1", 0],
+                                                "progn",
+                                                ["call-void", "rt_acr_nur_free", "ns", "nsz"],
                                                 ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_nur_grown"]], 0, ["-", 0, "nsz"]]
-                                            ]
+                                            ],
+                                            ["sys-void", "munmap", "ns", "nsz"]
                                         ]
                                     ]
                                 ]

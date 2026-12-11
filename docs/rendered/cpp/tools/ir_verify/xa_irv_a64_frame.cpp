@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 83 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -744,14 +744,23 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
+/// Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF).
+[[nodiscard]] bool xav_a64_fs_priv_op_p(auto op) {
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
 // local
-[[nodiscard]] bool xav_a64_sysreg_readable_p(int64_t enc) {
+[[nodiscard]] bool xav_a64_fs_sysreg_readable_p(int64_t enc) {
   const auto xar_case_k = enc;
   switch (al_int(xar_case_k)) {
     case int64_t{16389}:
     case int64_t{16432}:
-    case int64_t{16640}:
     case int64_t{16944}:
     case int64_t{17984}:
     case int64_t{17986}:
@@ -780,12 +789,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
 // local
-[[nodiscard]] bool xav_a64_sysreg_writable_p(int64_t enc) {
+[[nodiscard]] bool xav_a64_fs_sysreg_writable_p(int64_t enc) {
   const auto xar_case_k = enc;
   switch (al_int(xar_case_k)) {
-    case int64_t{16640}:
     case int64_t{16944}:
     case int64_t{17985}:
     case int64_t{17987}:
@@ -811,14 +819,29 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access.
+// local
+[[nodiscard]] bool xav_a64_sysreg_readable_p(int64_t enc) {
+  return ((enc == int64_t{16640}) || xav_a64_fs_sysreg_readable_p(enc));
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access.
+// local
+[[nodiscard]] bool xav_a64_sysreg_writable_p(int64_t enc) {
+  return ((enc == int64_t{16640}) || xav_a64_fs_sysreg_writable_p(enc));
+}
+
 /// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
-/// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
-[[nodiscard]] std::string xav_a64_chk_d4a_op(std::vector<AlVal> ins, std::string fn_name, int64_t idx, bool strict_p) {
-  if (strict_p) {
+/// reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
+[[nodiscard]] std::string xav_a64_chk_d4a_op(std::vector<AlVal> ins, std::string fn_name, int64_t idx, bool strict_p, bool allow_priv) {
+  if (strict_p && (!allow_priv)) {
     return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", al_str(al_head(ins)));
+  } else if (strict_p && allow_priv && (!xav_a64_fs_priv_op_p(al_head(ins)))) {
+    return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: ", al_str(al_head(ins)));
   } else {
     const auto op = al_head(ins);
     const auto n = xav_list_len(ins);
+    const auto fs_p = al_and(strict_p, [&]() -> AlVal { return allow_priv; });
     const auto xar_case_k = op;
     if (al_equal(xar_case_k, al_sym("mrs-sysreg"))) {
       if (!((n == int64_t{3}) &&
@@ -827,7 +850,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         (xav_i2(ins) >= int64_t{0}) &&
         (xav_i2(ins) <= int64_t{65535}))) {
         return al_cat(fn_name, "@", al_str(idx), ": invalid mrs-sysreg operands");
-      } else if (!xav_a64_sysreg_readable_p(xav_i2(ins))) {
+      } else if (!(al_truthy((al_truthy(fs_p) ? xav_a64_fs_sysreg_readable_p(xav_i2(ins)) : xav_a64_sysreg_readable_p(xav_i2(ins)))))) {
         return al_cat(fn_name, "@", al_str(idx), ": disallowed mrs-sysreg encoding: ", al_str(xav_i2(ins)));
       } else {
         return "";
@@ -841,19 +864,21 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return al_cat(fn_name, "@", al_str(idx), ": invalid msr-sysreg operands");
       } else if (xav_i1(ins) == int64_t{28}) {
         return al_cat(fn_name, "@", al_str(idx), ": forbidden msr-sysreg from x28");
-      } else if (!xav_a64_sysreg_writable_p(xav_i2(ins))) {
+      } else if (!(al_truthy((al_truthy(fs_p) ? xav_a64_fs_sysreg_writable_p(xav_i2(ins)) : xav_a64_sysreg_writable_p(xav_i2(ins)))))) {
         return al_cat(fn_name, "@", al_str(idx), ": disallowed msr-sysreg encoding: ", al_str(xav_i2(ins)));
       } else {
         return "";
       }
     } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
-      if ((n == int64_t{2}) &&
+      if (!((n == int64_t{2}) &&
         al_truthy(xav_a64_fx_p(xav_i1(ins))) &&
         (xav_i1(ins) >= int64_t{0}) &&
-        (xav_i1(ins) <= int64_t{65535})) {
-        return "";
-      } else {
+        (xav_i1(ins) <= int64_t{65535}))) {
         return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " immediate");
+      } else if (al_truthy(fs_p) && (!(xav_i1(ins) == int64_t{0}))) {
+        return al_cat(fn_name, "@", al_str(idx), ": disallowed ", al_str(op), " immediate under --allow-priv-isa (only #0 allowed): ", al_str(xav_i1(ins)));
+      } else {
+        return "";
       }
     } else if (al_equal(xar_case_k, al_sym("wfi"))) {
       if (n == int64_t{1}) {
@@ -862,10 +887,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return al_cat(fn_name, "@", al_str(idx), ": unexpected operand on wfi");
       }
     } else if (al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
-      if ((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins)))) {
-        return "";
-      } else {
+      if (!((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins))))) {
         return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " register operand");
+      } else if (xav_i1(ins) == int64_t{28}) {
+        return al_cat(fn_name, "@", al_str(idx), ": forbidden ", al_str(op), " from x28");
+      } else if (al_eq(op, al_sym("dc-ivac")) && (xav_i1(ins) == int64_t{29})) {
+        return al_cat(fn_name, "@", al_str(idx), ": forbidden dc-ivac from frame pointer x29");
+      } else {
+        return "";
       }
     } else if (al_equal(xar_case_k, al_sym("tlbi-aside1is")) || al_equal(xar_case_k, al_sym("tlbi-vae1is"))) {
       if (!((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins))))) {
@@ -1574,15 +1603,18 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+/// True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+/// save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
 [[nodiscard]] bool xav_a64_cd_stp_pre_p(std::vector<AlVal> ins) {
   return (al_eq(al_head(ins), al_sym("stp-pre")) &&
     al_equal(xav_i3(ins), int64_t{31}) &&
     al_equal(xav_i4(ins), int64_t{-2}) &&
-    ((al_equal(xav_i1(ins), int64_t{0}) && al_equal(xav_i2(ins), int64_t{1})) ||
-      (al_equal(xav_i1(ins), int64_t{2}) && al_equal(xav_i2(ins), int64_t{3})) ||
-      (al_equal(xav_i1(ins), int64_t{4}) && al_equal(xav_i2(ins), int64_t{5})) ||
-      (al_equal(xav_i1(ins), int64_t{6}) && al_equal(xav_i2(ins), int64_t{7}))));
+    al_truthy(fixnump(xav_i1(ins))) &&
+    al_truthy(fixnump(xav_i2(ins))) &&
+    (xav_i1(ins) >= int64_t{0}) &&
+    (xav_i1(ins) < int64_t{16}) &&
+    (xav_i2(ins) >= int64_t{0}) &&
+    (xav_i2(ins) < int64_t{16}));
 }
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
@@ -1962,11 +1994,17 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       return "";
     }
   } else if (al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("tlbi-aside1is")) || al_equal(xar_case_k, al_sym("tlbi-vae1is")) || al_equal(xar_case_k, al_sym("msr-daifset")) || al_equal(xar_case_k, al_sym("msr-daifclr"))) {
-    if (strict_p) {
+    const auto allow_priv = ((al_len(ctx) > int64_t{11}) && (!al_is_null(al_at_c<11>(ctx))));
+    if (strict_p && ((!al_truthy(allow_priv)) || (!xav_a64_fs_priv_op_p(op)))) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", al_str(op));
+    } else if (al_eq(op, al_sym("dc-ivac")) && xav_a64_frame_addr_reg_p(xav_i1(ins), st)) {
+      return al_cat(fn_name, "@", al_str(idx), ": forbidden dc-ivac from frame/stack/TC/unknown pointer x", al_str(xav_i1(ins)));
     } else if ((al_eq(op, al_sym("msr-sysreg")) ||
         al_eq(op, al_sym("tlbi-aside1is")) ||
-        al_eq(op, al_sym("tlbi-vae1is"))) &&
+        al_eq(op, al_sym("tlbi-vae1is")) ||
+        al_eq(op, al_sym("dc-cvac")) ||
+        al_eq(op, al_sym("dc-civac")) ||
+        al_eq(op, al_sym("ic-ivau"))) &&
       (xav_a64_tc_reg_p(xav_i1(ins), st) || xav_a64_unk_ptr_reg_p(xav_i1(ins), st))) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden ", al_str(op), " from TC/unknown pointer x", al_str(xav_i1(ins)));
     } else {
@@ -3034,8 +3072,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
-/// `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+/// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+/// `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_mark_cd_stp(std::vector<AlVal> ins, std::vector<AlVal> st, std::vector<AlVal> nst) {
   const auto cd = al_at_c<33>(st);

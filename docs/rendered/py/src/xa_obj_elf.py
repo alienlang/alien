@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1003,28 +1003,32 @@ def xa_obj_elf_next_map(starts, end, m):
         return xa_obj_elf_next_map(tail(starts), end, map_put(m, head(starts), head(tail(starts))))
 
 # `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
-# extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
-def xa_obj_elf_size_funcs(defs, nxt, acc):
+# extent its DWARF `DW_AT_high_pc` covers; when `explicit-m` names a symbol, its exact non-padded size wins.
+def xa_obj_elf_size_funcs_ex(defs, nxt, explicit_m, acc):
     if (defs is None):
         return reverse(acc)
     else:
         d = head(defs)
+        nm = xa_obj_sym_name(d)
+        ex = (explicit_m.get(nm) if ((not (explicit_m is None)) and (nm in explicit_m)) else None)
         nx = (
             nxt.get(xa_obj_sym_off(d))
-            if (al_equal(xa_obj_sym_size(d), 0) and al_truthy(xa_obj_elf_entry_func_p(d)))
+            if ((ex is None) and al_equal(xa_obj_sym_size(d), 0) and al_truthy(xa_obj_elf_entry_func_p(d)))
             else None
         )
-        return xa_obj_elf_size_funcs(tail(defs), nxt, cons(
+        nsz = (ex if numberp(ex) else ((nx - xa_obj_sym_off(d)) if (numberp(nx) and (nx > xa_obj_sym_off(d))) else None))
+        return xa_obj_elf_size_funcs_ex(tail(defs), nxt, explicit_m, cons(
             (
-                xa_append_fast(
-                    [nth(0, d), nth(1, d), nth(2, d), (nx - xa_obj_sym_off(d)), nth(4, d)],
-                    tail(tail(tail(tail(tail(d)))))
-                )
-                if (numberp(nx) and (nx > xa_obj_sym_off(d)))
+                xa_append_fast([nth(0, d), nth(1, d), nth(2, d), nsz, nth(4, d)], tail(tail(tail(tail(tail(d))))))
+                if numberp(nsz)
                 else d
             ),
             acc
         ))
+
+# Backwards-compatible wrapper sizing zero-size code-entry `func` symbols without an explicit size override map.
+def xa_obj_elf_size_funcs(defs, nxt, acc):
+    return xa_obj_elf_size_funcs_ex(defs, nxt, None, acc)
 
 # True when a symbol/reloc section tag denotes `.bss`.
 # local
@@ -1212,10 +1216,68 @@ def xa_obj_prune_bss_bundle(bundle):
                         tail_2
                     )
 
+# Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).
+# local
+def xa_obj_elf_build_shstr(text_sec_name):
+    rt_name = (".rela" + text_sec_name)
+    o_text = 1
+    o_data = al_wrap((o_text + al_wrap((al_len(text_sec_name) + 1))))
+    o_bss = al_wrap((o_data + 6))
+    o_rt = al_wrap((o_bss + 5))
+    o_rd = al_wrap((o_rt + al_wrap((al_len(rt_name) + 1))))
+    o_sym = al_wrap((o_rd + 11))
+    o_str = al_wrap((o_sym + 8))
+    o_shstr = al_wrap((o_str + 8))
+    o_gnu = al_wrap((o_shstr + 10))
+    shstr_rev = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            xa_obj_elf_push_cstr(".note.GNU-stack", __th_9)
+                                                                    )(xa_obj_elf_push_cstr(".shstrtab", __th_8))
+                                                            )(xa_obj_elf_push_cstr(".strtab", __th_7))
+                                                    )(xa_obj_elf_push_cstr(".symtab", __th_6))
+                                            )(xa_obj_elf_push_cstr(".rela.data", __th_5))
+                                    )(xa_obj_elf_push_cstr(rt_name, __th_4))
+                            )(xa_obj_elf_push_cstr(".bss", __th_3))
+                    )(xa_obj_elf_push_cstr(".data", __th_2))
+            )(xa_obj_elf_push_cstr(text_sec_name, __th_1))
+    )([0])
+    shstr_str = xa_obj_elf_blist_str_loop(reverse(shstr_rev), None, 0, None)
+    return [shstr_str, o_text, o_data, o_bss, o_rt, o_rd, o_sym, o_str, o_shstr, o_gnu]
+
+# Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 32 nil)`.
+# local
+def xa_obj_elf_tail_meta(bundle):
+    tail_2 = xa_obj_bss_drop(bundle, 15)
+    m = (head(tail_2) if (pairp(tail_2) and pairp(head(tail_2))) else None)
+    sec = (nth(0, m) if (pairp(m) and stringp(nth(0, m)) and (al_len(nth(0, m)) > 0)) else ".text")
+    al = (nth(1, m) if (pairp(m) and pairp(tail(m)) and numberp(nth(1, m)) and (nth(1, m) > 0)) else 32)
+    szm = (nth(2, m) if (pairp(m) and pairp(tail(m)) and pairp(tail(tail(m)))) else None)
+    return [sec, al, szm]
+
 # Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 # Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 def xa_obj_elf_emit(bundle0):
     bundle = xa_obj_prune_bss_bundle(bundle0)
+    tmeta = xa_obj_elf_tail_meta(bundle)
+    text_sec_name = nth(0, tmeta)
+    text_align = nth(1, tmeta)
+    explicit_sz_m = nth(2, tmeta)
     arch = xa_obj_b_arch(bundle)
     text_p = xa_obj_b_text(bundle)
     data_p = xa_obj_b_data(bundle)
@@ -1242,7 +1304,7 @@ def xa_obj_elf_emit(bundle0):
     gseen = xa_obj_elf_check_globals(global_defs, text_sz, data_sz, bss_sz, {})
     __2 = xa_obj_elf_check_exts(ext_syms, gseen)
     nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(xa_obj_elf_func_offs(local_defs, xa_obj_elf_func_offs(global_defs, None))), text_sz, {})
-    emit_locals = xa_obj_elf_size_funcs(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, None)
+    emit_locals = xa_obj_elf_size_funcs_ex(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, explicit_sz_m, None)
     str_st0 = [{}, 1, [bytes_byte(0)], 1, None]
     sym0 = (
         lambda __th_1:
@@ -1259,7 +1321,7 @@ def xa_obj_elf_emit(bundle0):
     )([None, 0, None])
     loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, 0, sym0, str_st0)
     first_global = al_wrap((4 + xa_list_len(emit_locals)))
-    glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs(global_defs, nxt, None), 1, head(loc_r), tail(loc_r))
+    glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs_ex(global_defs, nxt, explicit_sz_m, None), 1, head(loc_r), tail(loc_r))
     ext_start = al_wrap((first_global + xa_list_len(global_defs)))
     ext_r = xa_obj_elf_emit_ext_syms_blk(ext_syms, ext_start, {}, head(glob_r), tail(glob_r))
     ext_idx_m = nth(0, ext_r)
@@ -1272,35 +1334,8 @@ def xa_obj_elf_emit(bundle0):
     rd_str = xa_obj_elf_emit_drelocs_str(drelocs, (1 if al_truthy(is_x64) else 257), data_sz, local_m, ext_idx_m, [None, 0, None])
     rt_sz = al_len(rt_str)
     rd_sz = al_len(rd_str)
-    shstr_rev = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            xa_obj_elf_push_cstr(".note.GNU-stack", __th_9)
-                                                                    )(xa_obj_elf_push_cstr(".shstrtab", __th_8))
-                                                            )(xa_obj_elf_push_cstr(".strtab", __th_7))
-                                                    )(xa_obj_elf_push_cstr(".symtab", __th_6))
-                                            )(xa_obj_elf_push_cstr(".rela.data", __th_5))
-                                    )(xa_obj_elf_push_cstr(".rela.text", __th_4))
-                            )(xa_obj_elf_push_cstr(".bss", __th_3))
-                    )(xa_obj_elf_push_cstr(".data", __th_2))
-            )(xa_obj_elf_push_cstr(".text", __th_1))
-    )([0])
-    shstr_str = xa_obj_elf_blist_str_loop(reverse(shstr_rev), None, 0, None)
+    shs = xa_obj_elf_build_shstr(text_sec_name)
+    shstr_str = nth(0, shs)
     shstr_sz = al_len(shstr_str)
     text_off = 64
     data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16)
@@ -1337,15 +1372,15 @@ def xa_obj_elf_emit(bundle0):
                                                                         lambda __th_9:
                                                                             (
                                                                                 lambda __th_10:
-                                                                                    xa_obj_elf_push_shdr(66, 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10)
-                                                                            )(xa_obj_elf_push_shdr(56, 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9))
-                                                                    )(xa_obj_elf_push_shdr(48, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8))
-                                                            )(xa_obj_elf_push_shdr(40, 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7))
-                                                    )(xa_obj_elf_push_shdr(29, 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6))
-                                            )(xa_obj_elf_push_shdr(18, 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5))
-                                    )(xa_obj_elf_push_shdr(13, 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4))
-                            )(xa_obj_elf_push_shdr(7, 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3))
-                    )(xa_obj_elf_push_shdr(1, 1, 6, 0, text_off, text_sz, 0, 0, 32, 0, __th_2))
+                                                                                    xa_obj_elf_push_shdr(nth(9, shs), 1, 0, 0, gnustack_off, 0, 0, 0, 1, 0, __th_10)
+                                                                            )(xa_obj_elf_push_shdr(nth(8, shs), 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0, __th_9))
+                                                                    )(xa_obj_elf_push_shdr(nth(7, shs), 3, 0, 0, str_off, str_sz, 0, 0, 1, 0, __th_8))
+                                                            )(xa_obj_elf_push_shdr(nth(6, shs), 2, 0, 0, sym_off, sym_sz, 7, first_global, 8, 24, __th_7))
+                                                    )(xa_obj_elf_push_shdr(nth(5, shs), 4, 64, 0, rd_off, rd_sz, 6, 2, 8, 24, __th_6))
+                                            )(xa_obj_elf_push_shdr(nth(4, shs), 4, 64, 0, rt_off, rt_sz, 6, 1, 8, 24, __th_5))
+                                    )(xa_obj_elf_push_shdr(nth(3, shs), 8, 3, 0, bss_off, bss_sz, 0, 0, 16, 0, __th_4))
+                            )(xa_obj_elf_push_shdr(nth(2, shs), 1, 3, 0, data_off, data_sz, 0, 0, 16, 0, __th_3))
+                    )(xa_obj_elf_push_shdr(nth(1, shs), 1, 6, 0, text_off, text_sz, 0, 0, text_align, 0, __th_2))
             )(xa_obj_elf_push_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1))
     )(None)
     shdr_str = xa_obj_elf_blist_str_loop(reverse(shdr_rev), None, 0, None)

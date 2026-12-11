@@ -80,6 +80,18 @@ build/alien-run --lib-dir lib tools/os_unified_extract.aln --check    # fail on 
 make verify-os-unified-extract                                        # full gate (fails closed without lean)
 ```
 
+## Direct Mechanized Typed Alien-S Extraction (`alien-lean --alien-s`)
+
+While `tools/os_lean_extract.aln` and `tools/os_unified_extract.aln` remain pinned to their frozen Layer-0 and `unified_x64` suites above, `build/alien --lean --alien-s` and `build/alien-lean --alien-s` provide a general first-class Typed Alien-S extractor directly inside the native Lean tool (full specification in [`ALIEN-S-FREESTANDING-LEAN-DESIGN.md`](ALIEN-S-FREESTANDING-LEAN-DESIGN.md)):
+
+- **Operational model (`AlienSModel`):**
+  - Emits the shared Init-only `AlienSModel` prelude (`--emit-prelude` / `--import-prelude`) defining `Word` (`BitVec 64`), `Slice`, explicit three-way `SRes` outcomes (`ok` / `trap` / `outOfFuel`), `Flow`, and unified stepped `IoEnv` device/ISA transaction traces (`--mmio-model trace|ram`, `--isa-oracle x86-64|aarch64`).
+  - Enforces strict RAM-vs-MMIO slice partitioning, separate base and offset alignment checks on MMIO and 64-bit atomics, interprocedural `call-leaf` writeback on all three `SRes` outcomes, `(attrs isr)` safety, and byte-exact `--check` drift detection.
+- **Extracted suites in `bench/verify/alien_s/`:**
+  - **AArch64 HW-HAL (`examples/alien_os/unified_a64/a64_hal_leaves.aln`):** all 13 leaves (8 unprivileged GICv3/VirtIO-MMIO + 5 privileged D4a leaves) extracted with `--target aarch64-none` (`--isa-oracle aarch64`) and `--mmio-model trace`.
+  - **ISR atomics fixture:** checked 64-bit atomic operations (`atomic-cas-u64!`, `atomic-xadd-u64!`, acquire/release loads and stores), `(attrs isr)` discipline, and `sPopcntSwar_eq_sPopcnt`.
+  - **4 standalone portable runtime leaves (`--standalone-leaves`):** `rt_w1d_cmp_bytes`, `rt_w1d_eq_bytes_raw` (portable body), `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp`. Scope note: `ExtractedRuntimeLeaves` models the portable `xa-air-rt-w1d-eq-bytes-raw-portable` body used on AArch64; on x86-64, `rt_w1d_eq_bytes_raw` dispatches to the hand-written SSE2 fast path `rt_w1x_eq_bytes`, which is validated differentially rather than via Lean extraction.
+
 ## Running the Gate
 
 ```sh

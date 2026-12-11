@@ -1600,9 +1600,10 @@
   (def mmoe-dwt0-splits ((dt sym) (bb i64) (tw i64) (dd i64)) -> i64
     (let ((mn (fx* tw dd)))
       (cond
-        ((or (not (eq dt 'f32)) (fx< bb 2048) (fx> mn 262144)) 1)
-        ((fx= (fxmod bb 16) 0) 16)
-        ((fx= (fxmod bb 8) 0) 8)
+        ((or (fx< bb 2048) (fx> mn 262144)) 1)
+        ((eq dt 'f32)
+         (cond ((fx= (fxmod bb 16) 0) 16) ((fx= (fxmod bb 8) 0) 8) (t 1)))
+        ((fx= (fxmod bb 4) 0) 4)
         (t 1))))
 
   ;; Entry name of mmoe-splitk-sum for dtype dt.

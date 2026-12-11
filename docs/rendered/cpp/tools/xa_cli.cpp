@@ -641,6 +641,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_comp_mod_m4b.aln",
     "xa_comp_mod_m4b_b.aln",
     "xa_comp_mod_obj.aln",
+    "xa_comp_mod_freestanding.aln",
     "xa_comp_modscope.aln",
     "xa_comp_word.aln",
     "xa_comp_aead_x64.aln",
@@ -701,6 +702,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--link-lib";
   } else if (al_equal(k, "link-dirs-rev")) {
     return "--link-dir";
+  } else if (al_equal(k, "quoted-defs-rev")) {
+    return "--quoted-def";
+  } else if (al_equal(k, "sources-rev")) {
+    return "--source";
   } else if (al_equal(k, "a64-lse")) {
     if (al_equal(al_get(opts, "a64-lse"), "off")) {
       return "--no-a64-lse";
@@ -840,6 +845,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] int64_t xac_dispatch_st(XacOpts opts, std::string self_dir, int64_t t0, AlVal file_st) {
   if (al_truthy(al_get(opts, "help"))) {
     return xac_print_help();
+  } else if (al_truthy(xac_freestanding_target_p(opts)) && (!(al_truthy(al_get(opts, "lean"))))) {
+    return xac_dispatch_freestanding(opts, self_dir, t0);
   } else if (al_truthy(al_get(opts, "native")) &&
     al_is_null(al_get(opts, "verify")) &&
     al_is_null(al_get(opts, "verify-native"))) {
@@ -880,7 +887,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 // local
 // effects: (!io !fs !net !exec !try)
 [[nodiscard]] int64_t xac_dispatch_build_st(XacOpts opts, std::string self_dir, int64_t t0, AlVal file_st) {
-  if (al_truthy(al_get(opts, "reader-self-test"))) {
+  if (al_truthy(xac_freestanding_target_p(opts)) && (!(al_truthy(al_get(opts, "lean"))))) {
+    return xac_dispatch_freestanding(opts, self_dir, t0);
+  } else if (al_truthy(al_get(opts, "reader-self-test"))) {
     return xac_reader_self_test();
   } else if (al_truthy(al_get(opts, "native")) &&
     al_is_null(al_get(opts, "verify")) &&
@@ -1716,6 +1725,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (!(al_truthy(al_get(opts, "check-only")))) &&
     (!(al_truthy(al_get(opts, "assemble")))) &&
     (!(al_truthy(al_get(opts, "help")))) &&
+    (!al_truthy(xac_freestanding_target_p(opts))) &&
     al_truthy(xac_any_a64_target_p(opts))) {
     const auto lse_env = xac_getenv("ALIEN_A64_LSE");
     if (al_equal(lse_env, "1")) {
@@ -1764,6 +1774,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         const auto pre_err = [&]() -> AlVal {
           if (al_truthy(al_get(opts0, "help"))) {
             return nullptr;
+          } else if (al_truthy(al_get(opts0, "lean")) && al_truthy(al_get(opts0, "alien-s"))) {
+            return xac_lean_alien_s_pre_err(opts0);
+          } else if (al_truthy(xac_freestanding_target_p(opts0)) && al_truthy(al_get(opts0, "lean"))) {
+            return al_cons("lean", al_cat("--lean on freestanding target ", al_get(opts0, "target"), " requires --alien-s"));
+          } else if (al_truthy(xac_freestanding_target_p(opts0))) {
+            return xac_fs_pre_err(opts0);
+          } else if (!al_is_null(xac_hosted_fs_flag_err(opts0))) {
+            return xac_hosted_fs_flag_err(opts0);
           } else if (al_truthy(al_get(opts0, "strict-types")) && al_truthy(al_get(opts0, "no-typecheck"))) {
             return al_cons("cli", "--strict-types cannot be combined with --no-typecheck");
           } else if (al_truthy(source_output_err)) {

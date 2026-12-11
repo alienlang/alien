@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -666,11 +666,11 @@ def xav_a64_chk_inst_g2(ins: list[Any], fn_name: str, idx: int, op, n: int) -> s
         return (fn_name + "@" + str(idx) + ": unknown or disallowed AArch64 opcode: " + str(op))
 
 # Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-def xav_a64_check_inst_op(ins, fn_name: str, idx: int, prev_trap_bl: bool, strict_p: bool) -> str:
+def xav_a64_check_inst_op(ins, fn_name: str, idx: int, prev_trap_bl: bool, strict_p: bool, allow_priv: bool) -> str:
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": non-list AArch64 instruction")
     elif al_truthy(xav_a64_d4a_priv_op_p(head(ins))):
-        return xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p)
+        return xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p, allow_priv)
     elif al_truthy(xav_a64_priv_op_p(head(ins))):
         return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction: " + str(head(ins)))
     elif (al_eq(head(ins), sym("brk")) and (not al_truthy(prev_trap_bl))):
@@ -3349,14 +3349,14 @@ def xav_a64_index_loop(insts: list[Any], idx: int, cur_s: int, nb: int, prev_ter
         ll1 = (map_put(llbls, lk, True) if al_truthy(is_lbl) else llbls)
         return xav_a64_index_loop(tail(insts), al_wrap((idx + 1)), ns, nb1, xav_a64_term_op_p(op), blks1, l2b1, ll1)
 
-# Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+# Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
 # local
-def xav_a64_precheck_loop(imap: list[Any], i: int, n: int, prev_trap_bl: bool, fn_name: str, strict_p: bool) -> str:
+def xav_a64_precheck_loop_opts(imap: list[Any], i: int, n: int, prev_trap_bl: bool, fn_name: str, strict_p: bool, allow_priv: bool) -> str:
     if (i >= n):
         return ""
     else:
         ins = al_at(imap, i)
-        e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p)
+        e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p, allow_priv)
         if (not al_equal(e, "")):
             return e
         else:
@@ -3365,7 +3365,12 @@ def xav_a64_precheck_loop(imap: list[Any], i: int, n: int, prev_trap_bl: bool, f
                 if pairp(ins)
                 else None
             )
-            return xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name, strict_p)
+            return xav_a64_precheck_loop_opts(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name, strict_p, allow_priv)
+
+# Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+# local
+def xav_a64_precheck_loop(imap: list[Any], i: int, n: int, prev_trap_bl: bool, fn_name: str, strict_p: bool) -> str:
+    return xav_a64_precheck_loop_opts(imap, i, n, prev_trap_bl, fn_name, strict_p, None)
 
 # Clone an AArch64 34-slot abstract state vector for an edge refinement.
 # local
@@ -4363,7 +4368,12 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
                 al_equal(nth(1, entry_ins), fn_name))):
                 return (None, (fn_name + ": AArch64 function must start with (lbl \"" + fn_name + "\")"), 0)
             else:
-                pe = ("" if pairp(cfg) else xav_a64_precheck_loop(imap, 0, n, None, fn_name, strict_p))
+                allow_priv = (al_bool((al_len(ctx) > 11)) and al_bool((not (al_at(ctx, 11) is None))))
+                pe = (
+                    ""
+                    if (pairp(cfg) and (not al_truthy(allow_priv)))
+                    else xav_a64_precheck_loop_opts(imap, 0, n, None, fn_name, strict_p, allow_priv)
+                )
                 if (not al_equal(pe, "")):
                     return (None, pe, 0)
                 else:
@@ -4399,7 +4409,8 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
     mv_en,
     mv_wr,
     al_at(ctx, 9),
-    al_bool((fn_name in al_at(ctx, 10)))
+    al_bool((fn_name in al_at(ctx, 10))),
+    allow_priv
 ])
                     ok1, msg1 = (xav_a64_csp_check(fent, imap, cfg, lmod) if al_truthy(ok) else (ok, msg))
                     return (ok1, msg1, n)
@@ -4448,6 +4459,7 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
         lmod = nth(3, form)
         mir_fns = nth(4, form)
         strict_p = xav_rt_strict_unpriv_p(rt_tbls)
+        allow_priv = xav_rt_allow_priv_isa_p(rt_tbls)
         ok_h, msg_h, nf_h = (
     (True, "OK", 0)
     if (hmod is None)
@@ -4479,7 +4491,11 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                 if (not (dup is None)):
                     return (None, ("[" + mode + " A64-MIR] " + dup), al_wrap((nf_h + nf_l)), 0, 0)
                 else:
-                    cfgs, env1, added = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, {}), strict_p)
+                    cfgs, env1, added = xav_a64_env_cfgs(
+    mir_fns,
+    xav_a64_collect_entries(mir_fns, {}),
+    (al_bool((not al_truthy(allow_priv))) if al_truthy(strict_p) else None)
+)
                     entries = (env1 if al_num_eq(al_len(added), 0) else xav_a64_env_fix_rounds(cfgs, env1, added, 63))
                     roots, am = xav_a64_alloc_roots_am(
     cfgs,
@@ -4511,7 +4527,20 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                     v2_p = al_equal(nth(1, xav_mir_dump_root_of(form, "a64")), 2)
                     rmv_m, t2_pm = xav_t2_a64_air_maps(mir_fns, lmod)
                     sa_info = xav_a64_build_sa_ret(cfgs, cfgm, mv_sets, rmv_m, mir_fns, lmod)
-                    ctx = [am1, rmv_m, cfgm, None, mv_sets, t2_pm, 1, None, None, sa_info, xav_t2_raw_mv_set(mir_fns, lmod)]
+                    ctx = [
+                        am1,
+                        rmv_m,
+                        cfgm,
+                        None,
+                        mv_sets,
+                        t2_pm,
+                        1,
+                        None,
+                        None,
+                        sa_info,
+                        xav_t2_raw_mv_set(mir_fns, lmod),
+                        allow_priv
+                    ]
                     ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls))
                     if (not al_truthy(ok_m)):
                         return (None, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_wrap((nf_h + nf_l)), mf, mi)

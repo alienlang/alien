@@ -2767,10 +2767,15 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 }
 
 /// Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
+/// Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
 // effects: (!fs-ro !exec)
 [[nodiscard]] AlVal xal_resolve_lean(auto explicit_) {
-  if ((!al_is_null(explicit_)) && al_truthy(xal_executable_p(explicit_))) {
-    return explicit_;
+  if (!al_is_null(explicit_)) {
+    if (al_truthy(xal_executable_p(explicit_))) {
+      return explicit_;
+    } else {
+      return nullptr;
+    }
   } else {
     const auto sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ?\?\?\?\?\?\?\?w*) return 1;; ?\?\?\?\?w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac";
     const auto ex = al_sys_exec(al_list("/bin/sh", "-c", sh_cmd), "");

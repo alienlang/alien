@@ -2582,6 +2582,8 @@ func xavA64CspRename(st []any, pairs []any, gcs map[any]any) []any {
 					return m
 				} else if (pairp(xavA64CspTnames(fr)) && alTruthy(xavA64CspTokHasP(x, alHead(xavA64CspTnames(fr))))) {
 					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
+				} else if (pairp(fr) && alEq(alHead(fr), alSym("k")) && alEqual(x, fr)) {
+					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
 				} else if (pairp(fr) && alEq(alHead(fr), alSym("c")) && alTruthy(xavA64CspGcSafeP(x, alTail(fr)))) {
 					return alNarrow[map[any]any](alPut(m, alHead(pr), tn(pr)))
 				} else if (pairp(fr) &&

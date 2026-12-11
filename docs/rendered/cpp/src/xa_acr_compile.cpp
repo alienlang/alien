@@ -5151,6 +5151,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                     int64_t{0}
                   ),
                   sexp(al_sym("call-void"), "rt_acr_lib_drain_old_mags", al_sym("tc")),
+                  sexp(al_sym("call-void"), "rt_acr_lib_drain_nur_mags", al_sym("tc")),
                   sexp(
                     al_sym("call-void"),
                     "rt_acr_lib_zero_words",
@@ -5774,6 +5775,79 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     ),
     sexp(
       al_sym("routine"),
+      "rt_acr_lib_drain_nur_mags",
+      sexp(sexp(al_sym("tc"), al_sym("i64"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
+      sexp(
+        al_sym("let"),
+        sexp(sexp(al_sym("b"), al_sym("i64"), int64_t{0})),
+        sexp(
+          al_sym("while"),
+          sexp(al_sym("<"), al_sym("b"), int64_t{4}),
+          sexp(
+            al_sym("let*"),
+            sexp(
+              sexp(
+                al_sym("mslot"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("+"),
+                  al_sym("tc"),
+                  sexp(al_sym("+"), int64_t{130176}, sexp(al_sym("shl"), al_sym("b"), int64_t{4}))
+                )
+              ),
+              sexp(
+                al_sym("hd"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("mslot")),
+                  int64_t{0}
+                )
+              ),
+              sexp(al_sym("sz"), al_sym("i64"), sexp(al_sym("shl"), int64_t{32768}, al_sym("b")))
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("mslot")),
+              int64_t{0},
+              int64_t{0}
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("mslot")),
+              int64_t{8},
+              int64_t{0}
+            ),
+            sexp(
+              al_sym("while"),
+              sexp(al_sym("!="), al_sym("hd"), int64_t{0}),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("nx"),
+                    al_sym("i64"),
+                    sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("hd")), int64_t{0})
+                  )
+                ),
+                sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("hd"), al_sym("sz")),
+                sexp(al_sym("set!"), al_sym("hd"), al_sym("nx"))
+              )
+            )
+          ),
+          sexp(al_sym("set!"), al_sym("b"), sexp(al_sym("+"), al_sym("b"), int64_t{1}))
+        ),
+        sexp(al_sym("ret"))
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_acr_lib_free_sched",
       nullptr,
       al_sym("->"),
@@ -6031,6 +6105,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         ),
         sexp(al_sym("call-void"), "rt_acr_msg_pool_drain"),
         sexp(al_sym("call-void"), "rt_acr_old_pool_drain"),
+        sexp(al_sym("call-void"), "rt_acr_nur_pool_drain"),
         sexp(al_sym("tailcall"), "rt_acr_lib_reset_sched")
       )
     )
@@ -6188,6 +6263,62 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_sym("store-rel"),
         al_sym("i64"),
         sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_slab_warm_count")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_slab_growing")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_growing")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_slab_act")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_slab_trim_seen")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_slab_trim_ns")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_cap_act")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_cap_trim_seen")),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store-rel"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_cap_trim_ns")),
         int64_t{0},
         int64_t{0}
       ),
@@ -6857,6 +6988,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_list("rt_acr_lib_zero_words", al_list("i64", "i64"), nullptr),
     al_list("rt_acr_lib_drain_cap_list", al_list("i64"), nullptr),
     al_list("rt_acr_lib_drain_old_mags", al_list("i64"), nullptr),
+    al_list("rt_acr_lib_drain_nur_mags", al_list("i64"), nullptr),
     al_list("rt_acr_lib_free_sched", nullptr, nullptr),
     al_list("rt_acr_lib_reset_sched", nullptr, nullptr),
     al_list("rt_acr_lib_precheck", nullptr, al_list("i64")),

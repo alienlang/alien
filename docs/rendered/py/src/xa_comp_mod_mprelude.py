@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 219 fns, 0 structs | 38 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 39 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3075,10 +3075,9 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, facts, ipra, acc
             )
             return xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
 
-# Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
-# stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
+# Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
 # !caps: (!jit !io !try)
-def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
+def xa_dump_air_mir_sexp_chunks(forms, m4b_p, o2):
     cmod0 = (
         xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True)
         if al_truthy(m4b_p)
@@ -3106,40 +3105,48 @@ def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     )
     smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (xa_be_x64_ipra_init(lfuncs, nhr) if al_truthy(production_p) else None), cons("(\n", None))
     mode_str = (("\"air-m4b-o2\"" if al_truthy(o2) else "\"air-m4b\"") if al_truthy(m4b_p) else ("\"air-o2\"" if al_truthy(o2) else "\"air\""))
-    return xa_cat5(
-        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, ("\n" + sh)),
+    return [
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, "\n"),
+        sh,
         "\n",
         sl,
         "\n",
-        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+        smir,
+        xa_be_x64_mir_dump_rt_air(lmod),
+        ")\n"
+    ]
+
+# Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing into one S-expression string.
+# !caps: (!jit !io !try)
+def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
+    cs = xa_dump_air_mir_sexp_chunks(forms, m4b_p, o2)
+    return xa_cat5(
+        xa_cat3(nth(0, cs), nth(1, cs), nth(2, cs)),
+        nth(3, cs),
+        nth(4, cs),
+        nth(5, cs),
+        (nth(6, cs) + nth(7, cs))
     )
 
 # Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_mir_to(forms, out_path):
-    src = xa_dump_air_mir_sexp_core(forms, None, None)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, None, None))
 
 # Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_mir_o2_to(forms, out_path):
-    src = xa_dump_air_mir_sexp_core(forms, None, True)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, None, True))
 
 # Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_m4b_mir_to(forms, out_path):
-    src = xa_dump_air_mir_sexp_core(forms, True, None)
-    _ = write_file(out_path, src)
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, True, None))
 
 # Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
 # !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_m4b_mir_o2_to(forms, out_path):
-    _ = write_file(out_path, xa_dump_air_mir_sexp_core(forms, True, True))
-    return "OK"
+    return xa_dump_air_a64_write(out_path, xa_dump_air_mir_sexp_chunks(forms, True, True))
 
 # Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
 def xa_dump_air_a64_inst(ins):

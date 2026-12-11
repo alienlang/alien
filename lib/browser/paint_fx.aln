@@ -711,9 +711,14 @@
            (fx+ (fx* (fxand (fxshr rgba 8) 255) eff) 128)
            (fx- 255 eff))))))
 
-  ;; Linearly interpolate a single 0..255 channel between c0 and c1 at step t of denom.
+  ;; Linearly interpolate a single 0..255 channel between c0 and c1 at step t of denom (overflow-safe for large spans).
   (def- lerp-u8 ((c0 i64) (c1 i64) (t0 i64) (den i64)) -> i64
-    (if (fx<= den 0) c0 (clamp-px (fx+ c0 (fx/ (fx* (fx- c1 c0) t0) den)) 0 255)))
+    (cond
+      ((fx<= den 0) c0)
+      ((fx> den 1073741824)
+       (let ((ds (fxshr den 20)) (ts (fxshr t0 20)))
+         (if (fx<= ds 0) c0 (clamp-px (fx+ c0 (fx/ (fx* (fx- c1 c0) ts) ds)) 0 255))))
+      (t (clamp-px (fx+ c0 (fx/ (fx* (fx- c1 c0) t0) den)) 0 255))))
 
   ;; Render vertical 2-stop RGBA linear gradient scanlines [y, y1).
   (def- grad-v-loop! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (ry0 i64) (den i64) (ax0 i64) (rw i64)
@@ -892,7 +897,8 @@
            (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
       (if (or (buf-bad? buf w h) (fx<= rw 0) (fx<= rh 0) (fx>= ax0 ax1) (fx>= ay0 ay1))
         buf
-        (let* ((rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+        (let* ((rcap (let* ((hw (fxshr rw 1)) (hh (fxshr rh 1)) (m (if (fx< hw hh) hw hh)))
+                       (if (fx< m 16777216) m 16777216)))
                (rad (clamp-px rad0 0 rcap))
                (fr (fxand (fxshr fill-rgba 24) 255)) (fg (fxand (fxshr fill-rgba 16) 255))
                (fb (fxand (fxshr fill-rgba 8) 255))  (fa (fxand fill-rgba 255))

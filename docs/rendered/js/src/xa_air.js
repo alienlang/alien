@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 295 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -973,6 +973,12 @@ function xaTgtCapDenyWasmWasi() {
   return xaTgtCapDenyWasmUnknown();
 }
 
+/** Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512). */
+/** @returns {bigint} */
+function xaTgtCapDenyFreestanding() {
+  return 1023n;
+}
+
 /** Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil. */
 function xaTgtLookup(rawName) {
   if ((!stringp(rawName))) {
@@ -1100,6 +1106,35 @@ function xaTgtLookup(rawName) {
         xaTgtCapDenyWasmWasi(),
         ["wasm32-wasi", "wasi", "wasm32", "portable"]
       ];
+    } else if ((al_equal(s, "x86-64-none") ||
+      al_equal(s, "x86_64-none") ||
+      al_equal(s, "x86_64-unknown-none") ||
+      al_equal(s, "x86-64-unknown-none") ||
+      al_equal(s, "x86_64-none-elf"))) {
+      return [
+        "x86-64-none",
+        "x86-64",
+        "none",
+        "elf64",
+        "",
+        0n,
+        xaTgtCapDenyFreestanding(),
+        ["x86-64-none", "freestanding", "x86-64", "portable"]
+      ];
+    } else if ((al_equal(s, "aarch64-none") ||
+      al_equal(s, "arm64-none") ||
+      al_equal(s, "aarch64-unknown-none") ||
+      al_equal(s, "aarch64-none-elf"))) {
+      return [
+        "aarch64-none",
+        "aarch64",
+        "none",
+        "elf64",
+        "",
+        0n,
+        xaTgtCapDenyFreestanding(),
+        ["aarch64-none", "freestanding", "aarch64", "portable"]
+      ];
     } else {
       return null;
     }
@@ -1219,6 +1254,11 @@ function xaTgtX64P(td) {
 /** Return true when target descriptor uses the AArch64 ISA. */
 function xaTgtA64P(td) {
   return al_equal(nth(1n, td), "aarch64");
+}
+
+/** Return true when target descriptor represents a freestanding bare-metal target (os = "none"). */
+function xaTgtFreestandingP(td) {
+  return al_equal(nth(2n, td), "none");
 }
 
 /** Validates that a trap reason name belongs to the fixed set of AIR runtime traps. */

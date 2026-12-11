@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 246 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 248 fns, 0 structs | 54 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2345,6 +2345,19 @@ template <typename A = AlVal>
   );
 }
 
+/// Resolve the native AIR/MIR verifier binary (alien-ir-verify).
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] XacResult<std::string> xac_resolve_ir_verify_bin(XacOpts opts, std::string self_dir) {
+  return xac_resolve_tool(
+    opts,
+    "ir-verify-bin",
+    self_dir,
+    XacStrList{"alien-ir-verify"},
+    "ir verifier",
+    "--ir-verify-bin"
+  );
+}
+
 /// Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 template <typename A = AlVal>
 [[nodiscard]] std::vector<A> xac_rev_append(std::vector<A> rxs, std::vector<A> tail) {
@@ -2422,7 +2435,9 @@ template <typename A = AlVal>
   (void)(al_print("                            aarch64-linux-android (arm64-android, android-arm64),"));
   (void)(al_print("                            x86-64-linux-android (x86_64-linux-android, android-x64),"));
   (void)(al_print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),"));
-  (void)(al_print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)"));
+  (void)(al_print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),"));
+  (void)(al_print("                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),"));
+  (void)(al_print("                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)"));
   (void)(al_print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)"));
   (void)(al_print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)"));
   (void)(al_print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)"));
@@ -2501,6 +2516,7 @@ template <typename A = AlVal>
   (void)(al_print("  --workers <N>             Parallel compile workers for --xao-cache"));
   (void)(al_print("  --compiler, --native-compiler <path>"));
   (void)(al_print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)"));
+  (void)(xac_print_help_freestanding());
   (void)(xac_print_help_run());
   (void)(al_print("  --help, -h                Show this help message"));
   return int64_t{0};
@@ -2755,7 +2771,15 @@ template <typename A = AlVal>
     al_list("x86-64-linux-android", "x86_64-linux-android", "android-x64"),
     al_list("x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"),
     al_list("wasm32-unknown-unknown", "wasm32", "wasm32-web"),
-    al_list("wasm32-wasi", "wasm32-wasip1")
+    al_list("wasm32-wasi", "wasm32-wasip1"),
+    al_list(
+      "x86-64-none",
+      "x86_64-none",
+      "x86_64-unknown-none",
+      "x86-64-unknown-none",
+      "x86_64-none-elf"
+    ),
+    al_list("aarch64-none", "arm64-none", "aarch64-unknown-none", "aarch64-none-elf")
   );
 }
 
@@ -2775,14 +2799,16 @@ template <typename A = AlVal>
   return xac_normalize_target_loop(xac_target_table(), tgt);
 }
 
-/// Human-readable list of the 10 canonical --target triples for diagnostics.
+/// Human-readable list of the 12 canonical --target triples for diagnostics.
 [[nodiscard]] std::string xac_target_expected_msg() {
-  return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi";
+  return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none";
 }
 
-/// Consume and normalize the --target flag against all supported canonical triples and aliases.
+/// Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 [[nodiscard]] XacResult<AlVal> xac_take_target(XacStrList rest, XacOpts opts) {
-  if (al_list_empty(rest)) {
+  if (al_truthy(al_get(opts, "target-set"))) {
+    return al_cons(nullptr, "duplicate --target flag");
+  } else if (al_list_empty(rest)) {
     return al_cons(nullptr, al_cat("missing value for --target (", xac_target_expected_msg(), ")"));
   } else {
     const auto tgt = al_head(rest);
@@ -2835,6 +2861,12 @@ template <typename A = AlVal>
 [[nodiscard]] bool xac_wasm_target_p(XacOpts opts) {
   return (al_equal(al_get(opts, "target"), "wasm32-unknown-unknown") ||
     al_equal(al_get(opts, "target"), "wasm32-wasi"));
+}
+
+/// Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+[[nodiscard]] bool xac_freestanding_target_p(XacOpts opts) {
+  return (al_equal(al_get(opts, "target"), "x86-64-none") ||
+    al_equal(al_get(opts, "target"), "aarch64-none"));
 }
 
 /// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
@@ -3264,6 +3296,24 @@ template <typename A = AlVal>
     return "debug-info";
   } else if (al_equal(a, "-Werror") || al_equal(a, "--warn-error")) {
     return "warn-error";
+  } else if (al_equal(a, "--alien-s")) {
+    return "alien-s";
+  } else if (al_equal(a, "--allow-priv-isa")) {
+    return "allow-priv-isa";
+  } else if (al_equal(a, "--allow-fp-simd")) {
+    return "allow-fp-simd";
+  } else if (al_equal(a, "--standalone-leaves")) {
+    return "standalone-leaves";
+  } else if (al_equal(a, "--emit-prelude")) {
+    return "emit-prelude";
+  } else if (al_equal(a, "--import-prelude")) {
+    return "import-prelude";
+  } else if (al_equal(a, "--model-unchecked-as-checked")) {
+    return "model-unchecked-as-checked";
+  } else if (al_equal(a, "--check")) {
+    return "check";
+  } else if (al_equal(a, "--verify-lean")) {
+    return "verify-lean";
   } else {
     return nullptr;
   }
@@ -3332,6 +3382,38 @@ template <typename A = AlVal>
     return "render-bin";
   } else if (al_equal(a, "--fmt-bin")) {
     return "fmt-bin";
+  } else if (al_equal(a, "--out-bin")) {
+    return "out-bin";
+  } else if (al_equal(a, "--emit-symmap")) {
+    return "emit-symmap";
+  } else if (al_equal(a, "--emit-mir")) {
+    return "emit-mir";
+  } else if (al_equal(a, "--base-addr")) {
+    return "base-addr";
+  } else if (al_equal(a, "--phys-addr")) {
+    return "phys-addr";
+  } else if (al_equal(a, "--entry")) {
+    return "entry";
+  } else if (al_equal(a, "--section")) {
+    return "section";
+  } else if (al_equal(a, "--sym-prefix")) {
+    return "sym-prefix";
+  } else if (al_equal(a, "--leaf-align")) {
+    return "leaf-align";
+  } else if (al_equal(a, "--trap-mode")) {
+    return "trap-mode";
+  } else if (al_equal(a, "--ir-verify-bin")) {
+    return "ir-verify-bin";
+  } else if (al_equal(a, "--roots")) {
+    return "roots";
+  } else if (al_equal(a, "--prelude-module")) {
+    return "prelude-module";
+  } else if (al_equal(a, "--mmio-model")) {
+    return "mmio-model";
+  } else if (al_equal(a, "--isa-oracle")) {
+    return "isa-oracle";
+  } else if (al_equal(a, "--lean-exe")) {
+    return "lean-exe";
   } else {
     return nullptr;
   }
@@ -3517,12 +3599,18 @@ template <typename A = AlVal>
       return xac_take_link_arg(a, rest, opts, "link-dirs-rev");
     } else if (al_equal(a, "--debug-prefix-map")) {
       return xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev");
+    } else if (al_equal(a, "--quoted-def")) {
+      return xac_take_rep_str(a, rest, opts, "quoted-defs-rev");
+    } else if (al_equal(a, "--source")) {
+      return xac_take_rep_str(a, rest, opts, "sources-rev");
     } else if (al_equal(a, "--gc-size")) {
       return xac_take_gc_size(a, rest, opts);
     } else if (al_equal(a, "--gc-max-heap")) {
       return xac_take_gc_bytes(a, rest, opts, "gc-max-heap");
     } else if (al_equal(a, "--lean-out") || al_equal(a, "--out") || al_equal(a, "--render-out")) {
-      return xac_take_str(a, rest, al_put(opts, "lean-out-flag", a), "lean-out");
+      const auto prev = al_get(opts, "lean-out-flag");
+      const auto flg = al_if(((!al_is_null(prev)) && (!(al_equal(prev, "--out")))), [&]() { return prev; }, [&]() { return a; });
+      return xac_take_str(a, rest, al_put(opts, "lean-out-flag", flg), "lean-out");
     } else if (al_equal(a, "--render")) {
       return xac_take_render(rest, opts);
     } else if (al_equal(a, "--fmt-in-place") || al_equal(a, "-i")) {

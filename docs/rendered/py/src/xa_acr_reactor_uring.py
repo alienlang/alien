@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 16 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 18 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1585,7 +1585,7 @@ def xa_acr_reactor_uring_setup_routines():
                     [sym("progn"), [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1], [sym("ret"), 0]]
                 ]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 232, 1],
+            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 232, 1],
             [sym("ret"), 1]
         ]
     ]
@@ -2263,6 +2263,46 @@ def xa_acr_reactor_uring_submit_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("owner"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 64]]],
+                [
+                    sym("if"),
+                    [sym("!="), sym("owner"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("warr"),
+                                sym("i64"),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("warr"), 0],
+                            [
+                                sym("let"),
+                                [[sym("target"), sym("i64"), [sym("+"), sym("warr"), [sym("*"), [sym("-"), sym("owner"), 1], 192]]]],
+                                [sym("fence")],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 176], 1],
+                                    [
+                                        sym("let"),
+                                        [[sym("mode"), sym("i64"), [sym("call"), "rt_acr_claim_worker_wake_ex", sym("target")]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("mode"), 0],
+                                            [sym("call-void"), "rt_acr_signal_worker", sym("target"), sym("mode")]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
             [
                 sym("let"),
                 [
@@ -3421,14 +3461,35 @@ def xa_acr_reactor_uring_wait_routines():
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 272, 0],
             [
                 sym("let"),
-                [[sym("i"), sym("i64"), 0]],
+                [
+                    [
+                        sym("ch"),
+                        sym("ptr"),
+                        [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 96]]
+                    ],
+                    [
+                        sym("ct"),
+                        sym("ptr"),
+                        [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 104]]
+                    ],
+                    [
+                        sym("sqf"),
+                        sym("ptr"),
+                        [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 168]]
+                    ],
+                    [sym("i"), sym("i64"), 0]
+                ],
                 [
                     sym("while"),
                     [
                         sym("and"),
-                        [sym("<"), sym("i"), 32],
-                        [sym("=="), [sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
-                        [sym("=="), [sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
+                        [sym("<"), sym("i"), 8],
+                        [sym("=="), [sym("load"), sym("i32"), sym("ch"), 0], [sym("load-acq"), sym("i32"), sym("ct"), 0]],
+                        [
+                            sym("=="),
+                            [sym("and"), [sym("zext"), sym("i64"), [sym("load-acq"), sym("i32"), sym("sqf"), 0]], 6],
+                            0
+                        ]
                     ],
                     [sym("spin-hint")],
                     [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
@@ -3668,6 +3729,156 @@ def xa_acr_reactor_uring_wait_routines():
         ]
     ]
 
+# Emit hit-adaptive zero-syscall micro-recheck for active green actors parking on an inline io_uring shard.
+# local
+def xa_acr_reactor_uring_repoll_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_uring_repoll",
+            [[sym("w"), sym("i64")], [sym("r"), sym("i64")], [sym("self_act"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("stc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 48]],
+                    [
+                        sym("bud"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128088]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("<="), sym("bud"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("pc"),
+                                sym("i64"),
+                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128096]], 0], 1]
+                            ]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128096]], 0, sym("pc")],
+                        [sym("if"), [sym("!="), [sym("and"), sym("pc"), 15], 0], [sym("ret"), 0]],
+                        [sym("set!"), sym("bud"), 2]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("ch"),
+                            sym("ptr"),
+                            [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 96]]
+                        ],
+                        [
+                            sym("ct"),
+                            sym("ptr"),
+                            [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 104]]
+                        ],
+                        [
+                            sym("sqf"),
+                            sym("ptr"),
+                            [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 168]]
+                        ],
+                        [sym("round"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("round"), sym("bud")],
+                        [
+                            sym("impl"),
+                            [
+                                sym("acr-lib"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("!="),
+                                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0],
+                                        0
+                                    ],
+                                    [sym("ret"), 0]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("let"),
+                            [[sym("s"), sym("i64"), 0]],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("s"), 24],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("or"),
+                                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 8], 0],
+                                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 80], 0],
+                                        [
+                                            sym(">"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128064]], 0],
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128072]], 0]
+                                        ],
+                                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 216], 0],
+                                        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 192], 2]
+                                    ],
+                                    [sym("ret"), 0]
+                                ],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("cqr"),
+                                            sym("i64"),
+                                            [
+                                                sym("if"),
+                                                [sym("!="), [sym("load"), sym("i32"), sym("ch"), 0], [sym("load-acq"), sym("i32"), sym("ct"), 0]],
+                                                1,
+                                                0
+                                            ]
+                                        ],
+                                        [
+                                            sym("ne"),
+                                            sym("i64"),
+                                            [sym("and"), [sym("zext"), sym("i64"), [sym("load-acq"), sym("i32"), sym("sqf"), 0]], 6]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("or"), [sym("!="), sym("cqr"), 0], [sym("!="), sym("ne"), 0]],
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("store"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), [sym("+"), sym("stc"), 128088]],
+                                                0,
+                                                [sym("if"), [sym("<"), sym("bud"), 3], [sym("+"), sym("bud"), 1], 3]
+                                            ],
+                                            [sym("if"), [sym("=="), sym("cqr"), 0], [sym("call-void"), "rt_acr_uring_wait", sym("r"), 0]],
+                                            [sym("ret"), 1]
+                                        ]
+                                    ]
+                                ],
+                                [sym("spin-hint")],
+                                [sym("spin-hint")],
+                                [sym("spin-hint")],
+                                [sym("spin-hint")],
+                                [sym("set!"), sym("s"), [sym("+"), sym("s"), 1]]
+                            ]
+                        ],
+                        [sym("set!"), sym("round"), [sym("+"), sym("round"), 1]]
+                    ]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128088]], 0, 0],
+                [sym("ret"), 0]
+            ]
+        ]
+    ]
+
 # Emit the worker inline poll, cancel slots, SQE fill and waiter token lookup.
 # local
 def xa_acr_reactor_uring_inline_routines():
@@ -3717,14 +3928,19 @@ def xa_acr_reactor_uring_inline_routines():
                         [sym("if"), [sym("!="), sym("ns"), 0], [sym("call-void"), "rt_acr_uring_spin", sym("r"), sym("ns")]],
                         [
                             sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), [sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
+                                [sym("!="), [sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
+                            ],
+                            [sym("call-void"), "rt_acr_uring_wait", sym("r"), 0]
+                        ],
+                        [
+                            sym("if"),
                             [sym("=="), [sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
                             [
                                 sym("if"),
-                                [
-                                    sym("or"),
-                                    [sym("!="), sym("ns"), 0],
-                                    [sym("!="), [sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
-                                ],
+                                [sym("!="), sym("ns"), 0],
                                 [sym("call-void"), "rt_acr_uring_wait", sym("r"), sym("ns")],
                                 [sym("ret"), 0]
                             ]
@@ -3935,14 +4151,19 @@ def xa_acr_reactor_uring_inline_routines():
                     [sym("if"), [sym("!="), sym("wake"), 0], [sym("set!"), sym("may_wait"), 0]],
                     [
                         sym("if"),
+                        [
+                            sym("and"),
+                            [sym("=="), [sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
+                            [sym("!="), [sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
+                        ],
+                        [sym("call-void"), "rt_acr_uring_wait", sym("r"), 0]
+                    ],
+                    [
+                        sym("if"),
                         [sym("=="), [sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
                         [
                             sym("if"),
-                            [
-                                sym("or"),
-                                [sym("!="), sym("may_wait"), 0],
-                                [sym("!="), [sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
-                            ],
+                            [sym("!="), sym("may_wait"), 0],
                             [sym("call-void"), "rt_acr_uring_wait", sym("r"), sym("may_wait")],
                             [sym("ret"), sym("wake")]
                         ]
@@ -3951,7 +4172,13 @@ def xa_acr_reactor_uring_inline_routines():
                 ],
                 [sym("ret"), sym("wake")]
             ]
-        ],
+        ]
+    ]
+
+# Emit cancel slot lookup, SQE encoding and waiter token allocation.
+# local
+def xa_acr_reactor_uring_token_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_uring_cancel_slot",
@@ -4240,6 +4467,11 @@ def xa_acr_reactor_expire_routines():
                                         [
                                             sym("progn"),
                                             [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                            [
+                                                sym("if"),
+                                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112], 2],
+                                                [sym("call-void"), "rt_acr_uring_writer_left_locked", sym("sb"), sym("cur")]
+                                            ],
                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake")],
                                             [sym("set!"), sym("wake"), sym("cur")]
@@ -4250,6 +4482,11 @@ def xa_acr_reactor_expire_routines():
                                     sym("progn"),
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 144, 0],
                                     [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112], 2],
+                                        [sym("call-void"), "rt_acr_uring_writer_left_locked", sym("sb"), sym("cur")]
+                                    ],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48, 0],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("wake")],
                                     [sym("set!"), sym("wake"), sym("cur")]
@@ -5098,7 +5335,9 @@ def xa_acr_reactor_uring_routines():
             xa_acr_reactor_uring_watch_routines(),
             xa_acr_reactor_uring_harvest_routines(),
             xa_acr_reactor_uring_wait_routines(),
+            xa_acr_reactor_uring_repoll_routines(),
             xa_acr_reactor_uring_inline_routines(),
+            xa_acr_reactor_uring_token_routines(),
             xa_acr_reactor_expire_routines(),
             xa_acr_reactor_uring_stage_routines(),
             xa_acr_reactor_uring_entry_routines()

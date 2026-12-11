@@ -4379,6 +4379,126 @@ static void test_intra_window_scroll_fast_path(void) {
     free(bc);
 }
 
+/* Round R1: verify AM_VIEW_SCROLL_VIEW 120 Hz intra-frame scroll fast path
+ * (fast_scroll_state == 3) matches the full pipeline byte-for-byte on normal
+ * scrolls, abort rollback, coalesced multi-event batches, <0 & >max_scroll
+ * clamping, bound-handler bailout, and recovery reset OP_SCROLL_RESTORE. */
+static void test_scroll_view_fast_path(void) {
+    size_t len;
+    uint8_t *bc = app_scroll(&len);
+    AmApp *app_fast = mk_app(0, bc, len);
+    AmApp *app_ref  = mk_app(0, bc, len);
+    Ev e;
+    AmPatchEnvelope pf, pr;
+
+    /* Boot both to content_h = 8080 (pad_t=32 + child_h=8000 + pad_b=48), vp_h=1600 -> max_scroll=6480. */
+    ev_begin(&e, 0, 0, 0);
+    ev_viewport(&e, 16, 1600, 1600, 1);
+    REQUIRE(step_commit(app_fast, &e) == AM_OK);
+    REQUIRE(step_commit(app_ref,  &e) == AM_OK);
+    ev_sync(&e, app_fast, 0);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_fast));
+    REQUIRE(step_commit(app_fast, &e) == AM_OK);
+    ev_sync(&e, app_ref, 0);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
+    REQUIRE(step_commit(app_ref, &e) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].max_scroll, 6480);
+
+    /* 1. Normal smooth scroll y=1200 -> fast_scroll_state == 3U, 0-op 20B AMBP byte-exact vs ref. */
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_fast), 0, 1);
+    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    CHECK_EQ(pf.patch_len, AM_AMBP_HDR_SIZE);
+
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
+    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_ref), 0, 1);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref)); /* same state, forces slow path */
+    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_ref->turn.fast_scroll_state, 1U);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+
+    /* 2. Abort rollback: aborting staged fast_scroll_state == 3U leaves committed eff_scroll untouched (0). */
+    REQUIRE(am_app_abort(app_fast, pf.pending_token, AM_ABORT_VALIDATION) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 0);
+
+    /* Re-run y=1200 and commit both. */
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, 1200, am_app_committed_view_epoch(app_fast), 0, 1);
+    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 1200);
+
+    /* 3. Coalesced multi-scroll batch on same ScrollView (y=2000 then y=2450 -> last offset wins, state 3U). */
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(app_fast), 0, 2);
+    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(app_fast), 0, 3);
+    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
+    ev_scroll_lazy(&e, 1, 2000, am_app_committed_view_epoch(app_ref), 0, 2);
+    ev_scroll_lazy(&e, 1, 2450, am_app_committed_view_epoch(app_ref), 0, 3);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
+    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 2450);
+
+    /* 4. Negative scroll_y fails closed with AM_ERR_INVALID; y=0 clamps to 0 and y=99999 clamps to 6480. */
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, -500, am_app_committed_view_epoch(app_fast), 0, 4);
+    CHECK_EQ(step(app_fast, &e, &pf), AM_ERR_INVALID);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 2450);
+
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, 0, am_app_committed_view_epoch(app_fast), 0, 4);
+    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
+    ev_scroll_lazy(&e, 1, 0, am_app_committed_view_epoch(app_ref), 0, 4);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
+    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 0);
+
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_fast), am_app_committed_frame_seq(app_fast));
+    ev_scroll_lazy(&e, 1, 99999, am_app_committed_view_epoch(app_fast), 0, 5);
+    REQUIRE(step(app_fast, &e, &pf) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(app_fast->turn.fast_scroll_state, 3U);
+    ev_begin(&e, 0, am_app_committed_view_epoch(app_ref), am_app_committed_frame_seq(app_ref));
+    ev_scroll_lazy(&e, 1, 99999, am_app_committed_view_epoch(app_ref), 0, 5);
+    ev_ui(&e, AM_EV_TAP, 1, 1, 8000, 0, am_app_committed_view_epoch(app_ref));
+    REQUIRE(step(app_ref, &e, &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+    CHECK_EQ(am_tree_nodes(app_fast->tree_buf[app_fast->tree_active])[0].eff_scroll, 6480);
+
+    /* 5. Recovery reset after fast-scroll commits restores exact committed eff_scroll=6480 via OP_SCROLL_RESTORE. */
+    REQUIRE(am_app_emit_recovery_reset(app_fast, &pf) == AM_STATUS_PATCH_PENDING);
+    REQUIRE(am_app_emit_recovery_reset(app_ref,  &pr) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pf.patch_len, pr.patch_len);
+    CHECK(memcmp(pf.patch_bytes, pr.patch_bytes, pf.patch_len) == 0);
+    REQUIRE(parse_patch(&pf, &g_patch) == AM_OK);
+    const AmBpOp *sr = patch_find(&g_patch, AM_BP_SCROLL_RESTORE, 1);
+    CHECK(sr != NULL && sr->restore == 6480);
+    REQUIRE(am_app_commit(app_fast, pf.pending_token) == AM_OK);
+    REQUIRE(am_app_commit(app_ref,  pr.pending_token) == AM_OK);
+
+    am_app_destroy(app_fast);
+    am_app_destroy(app_ref);
+    free(bc);
+}
+
 int main(void) {
     printf("am_app_required_bytes = %zu\n", am_app_required_bytes());
     test_lis_kernel();
@@ -4388,7 +4508,8 @@ int main(void) {
     test_flex();
     printf("[ok] flex\n");
     test_scroll_view();
-    printf("[ok] scroll view\n");
+    test_scroll_view_fast_path();
+    printf("[ok] scroll view (+ 120 Hz intra-frame scroll fast path)\n");
     test_lazy_kernel();
     test_lazy_pipeline();
     test_intra_window_scroll_fast_path();

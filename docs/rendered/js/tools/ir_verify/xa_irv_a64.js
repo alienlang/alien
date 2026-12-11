@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1260,12 +1260,12 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
 }
 
 /** Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality. */
-/** @param {string} fnName @param {bigint} idx @param {boolean} prevTrapBl @param {boolean} strictP @returns {string} */
-function xavA64CheckInstOp(ins, fnName, idx, prevTrapBl, strictP) {
+/** @param {string} fnName @param {bigint} idx @param {boolean} prevTrapBl @param {boolean} strictP @param {boolean} allowPriv @returns {string} */
+function xavA64CheckInstOp(ins, fnName, idx, prevTrapBl, strictP, allowPriv) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": non-list AArch64 instruction");
   } else if (al_truthy(xavA64D4aPrivOpP(head(ins)))) {
-    return xavA64ChkD4aOp(ins, fnName, idx, strictP);
+    return xavA64ChkD4aOp(ins, fnName, idx, strictP, allowPriv);
   } else if (al_truthy(xavA64PrivOpP(head(ins)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden privileged/system instruction: " + al_str(head(ins)));
   } else if ((al_eq(head(ins), sym("brk")) && (!al_truthy(prevTrapBl)))) {
@@ -5616,22 +5616,29 @@ function xavA64IndexLoop(insts, idx, curS, nb, prevTerm, blksRev, l2b, llbls) {
   }
 }
 
-/** Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`). */
+/** Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`). */
 // local
-/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {boolean} prevTrapBl @param {string} fnName @param {boolean} strictP @returns {string} */
-function xavA64PrecheckLoop(imap, i, n, prevTrapBl, fnName, strictP) {
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {boolean} prevTrapBl @param {string} fnName @param {boolean} strictP @param {boolean} allowPriv @returns {string} */
+function xavA64PrecheckLoopOpts(imap, i, n, prevTrapBl, fnName, strictP, allowPriv) {
   if ((i >= n)) {
     return "";
   } else {
     const ins = al_at(imap, i);
-    const e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP);
+    const e = xavA64CheckInstOp(ins, fnName, i, prevTrapBl, strictP, allowPriv);
     if ((!(al_equal(e, "")))) {
       return e;
     } else {
       const isTrapBl = (pairp(ins) ? (al_eq(head(ins), sym("bl")) ? xavA64TrapLblP(xavI1(ins)) : null) : null);
-      return xavA64PrecheckLoop(imap, al_wrap((i + 1n)), n, isTrapBl, fnName, strictP);
+      return xavA64PrecheckLoopOpts(imap, al_wrap((i + 1n)), n, isTrapBl, fnName, strictP, allowPriv);
     }
   }
+}
+
+/** Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint). */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {boolean} prevTrapBl @param {string} fnName @param {boolean} strictP @returns {string} */
+function xavA64PrecheckLoop(imap, i, n, prevTrapBl, fnName, strictP) {
+  return xavA64PrecheckLoopOpts(imap, i, n, prevTrapBl, fnName, strictP, null);
 }
 
 /** Clone an AArch64 34-slot abstract state vector for an edge refinement. */
@@ -6883,7 +6890,12 @@ function xavA64VerifyFnCfg(fent, fnEntries, strictP, cfg, lmod, ctx) {
       if ((!(pairp(entryIns) && al_eq(head(entryIns), sym("lbl")) && al_equal(nth(1n, entryIns), fnName)))) {
         return [null, (fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")"), 0n];
       } else {
-        const pe = (pairp(cfg) ? "" : xavA64PrecheckLoop(imap, 0n, n, null, fnName, strictP));
+        const allowPriv = (al_bool((al_len(ctx) > 11n)) && al_bool((!(al_at(ctx, 11n) === null))));
+        const pe = (
+          (pairp(cfg) && (!al_truthy(allowPriv)))
+            ? ""
+            : xavA64PrecheckLoopOpts(imap, 0n, n, null, fnName, strictP, allowPriv)
+        );
         if ((!(al_equal(pe, "")))) {
           return [null, pe, 0n];
         } else {
@@ -6915,7 +6927,8 @@ function xavA64VerifyFnCfg(fent, fnEntries, strictP, cfg, lmod, ctx) {
   mvEn,
   mvWr,
   al_at(ctx, 9n),
-  al_bool((al_at(ctx, 10n)).has(fnName))
+  al_bool((al_at(ctx, 10n)).has(fnName)),
+  allowPriv
 ]);
           const [ok1, msg1] = (al_truthy(ok) ? xavA64CspCheck(fent, imap, cfg, lmod) : [ok, msg]);
           return [ok1, msg1, n];
@@ -6975,6 +6988,7 @@ function xavA64VerifyFormRt(form, rtTbls) {
     const lmod = nth(3n, form);
     const mirFns = nth(4n, form);
     const strictP = xavRtStrictUnprivP(rtTbls);
+    const allowPriv = xavRtAllowPrivIsaP(rtTbls);
     const [okH, msgH, nfH] = ((hmod === null) ? [true, "OK", 0n] : xavAirVerifyModOpts(hmod, al_bool((mirFns === null))));
     if ((okH === null)) {
       return [null, ("[" + mode + " AIR-H] " + msgH), 0n, 0n, 0n];
@@ -6998,7 +7012,11 @@ function xavA64VerifyFormRt(form, rtTbls) {
         if ((!(dup === null))) {
           return [null, ("[" + mode + " A64-MIR] " + dup), al_wrap((nfH + nfL)), 0n, 0n];
         } else {
-          const [cfgs, env1, added] = xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, new Map()), strictP);
+          const [cfgs, env1, added] = xavA64EnvCfgs(
+  mirFns,
+  xavA64CollectEntries(mirFns, new Map()),
+  (al_truthy(strictP) ? al_bool((!al_truthy(allowPriv))) : null)
+);
           const entries = ((al_len(added) === 0n) ? env1 : xavA64EnvFixRounds(cfgs, env1, added, 63n));
           const [roots, am] = xavA64AllocRootsAm(
   cfgs,
@@ -7034,7 +7052,20 @@ function xavA64VerifyFormRt(form, rtTbls) {
           const v2P = al_equal(nth(1n, xavMirDumpRootOf(form, "a64")), 2n);
           const [rmvM, t2Pm] = xavT2A64AirMaps(mirFns, lmod);
           const saInfo = xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod);
-          const ctx = [am1, rmvM, cfgm, null, mvSets, t2Pm, 1n, null, null, saInfo, xavT2RawMvSet(mirFns, lmod)];
+          const ctx = [
+            am1,
+            rmvM,
+            cfgm,
+            null,
+            mvSets,
+            t2Pm,
+            1n,
+            null,
+            null,
+            saInfo,
+            xavT2RawMvSet(mirFns, lmod),
+            allowPriv
+          ];
           const [okM, msgM, mf, mi] = xavA64VerifyFnsLoop(mirFns, entries, strictP, roots, cfgm, ctx, 0n, 0n, xavA64CspPrepForm(form, lmod, mirFns, rtTbls));
           if ((!al_truthy(okM))) {
             return [null, xavA64MirFailMsg(mirFns, lmod, v2P, mode, msgM), al_wrap((nfH + nfL)), mf, mi];

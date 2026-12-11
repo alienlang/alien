@@ -195,6 +195,25 @@
       (check-no-provenance path b
         (list "ssh://" "git@" "/home/" "/Users/" "/data/" "llvm-project" "clang")))))
 
+;; Copy non-custom Wasm sections (id != 0) verbatim, stripping debug/name metadata before final gate.
+(def- wasm-strip-custom-lp ((b str) (pos i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= pos n)
+    (strbuf-to-str sb)
+    (let* ((id (byte b pos))
+           (sz-pr (wasm-u32-leb b (fx+ pos 1) n 1 0))
+           (end (fx+ (cdr sz-pr) (car sz-pr))))
+      (need (fx<= end n) "truncated Wasm section during custom-section strip")
+      (wasm-strip-custom-lp b end n (if (fx= id 0) sb (strbuf-push-str! sb (sub b pos end)))))))
+
+;; Strip all custom sections (id=0, e.g. 'name') from a Wasm binary atomically on disk.
+(def- strip-wasm-custom-file ((path str)) -> bool (!fs-ro !fs !try)
+  (let* ((b (read-file path))
+         (n (len b)))
+    (need (and (fx>= n 8) (fx= (byte b 0) 0) (equal (sub b 1 4) "asm"))
+      (cat "invalid Wasm header before strip: " path))
+    (let ((out (wasm-strip-custom-lp b 8 n (strbuf-push-str! (strbuf-new n) (sub b 0 8)))))
+      (need (sh/write-atomic path out 420) (cat "write stripped wasm failed: " path)))))
+
 ;; Measure gzip-9 byte size of a file on disk.
 (def- gz-bytes ((path str)) -> i64 !exec
   (len (run-cmd (list "gzip" "-9nc" path))))
@@ -289,9 +308,10 @@
                        "--sealed-out" (cat root "/tests/web/alienpic_ml_sealed_test.alndw")))
         (sh/rm-rf trainer-elf))
       t)
-    ;; 1. Build audited Dev alien_touch_vm_dev.wasm (exports am_wasm_hot_reload)
+    ;; 1. Build audited Dev alien_touch_vm_dev.wasm (exports am_wasm_hot_reload) and strip debug 'name' custom section
     (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
+    (strip-wasm-custom-file (cat out-dir "/alien_touch_vm_dev.wasm"))
     ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--verify-ir" "--warn=non-exhaustive"
@@ -306,17 +326,17 @@
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/backend_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
-    ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
+    ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm -- lazy compute worker: --wasm-compact + fused Star-Join/StrDict)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/warehouse_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_warehouse.wasm")))
-    ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
+    ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm -- lazy compute worker: --wasm-compact + flat f32-vec AD)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
                    "--verify-ir" "--warn=non-exhaustive"
-                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/ml_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_ml.wasm")))
@@ -357,15 +377,15 @@
       (need (sh/write-atomic (cat out-dir "/playground_app.mjs") app-js 420) "write playground_app.mjs failed")
       (need (sh/write-atomic (cat out-dir "/playground_live_host.mjs") live-js 420) "write playground_live_host.mjs failed")
       (need (sh/write-atomic (cat out-dir "/playground.css") pg-css 420) "write playground.css failed"))
-    (copy-files web-core out-dir (list "am_web_dev_client.mjs"))
+    (copy-min-js-files web-core out-dir (list "am_web_dev_client.mjs"))
     (copy-files (cat play-dir "/web") out-dir (list "index.html"))
     (copy-min-js-files (cat play-dir "/web") out-dir play-js)
     (copy-files brand-src out-brand brand-svgs)
     (copy-files pic-assets out-assets photos)
     (stage-all-packs packs-src out-packs)
     (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
-    ;; 9. Fail-closed Wasm32 post-build gate across all 7 binaries (0 imports, canonical sections, stripped metadata, required exports, 0 provenance)
-    (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") t
+    ;; 9. Fail-closed Wasm32 post-build gate across all 7 binaries (0 imports, canonical sections, 0 custom sections, required exports, 0 provenance)
+    (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") nil
       (list "memory" "am_wasm_init" "am_wasm_hot_reload") nil)
     (verify-wasm-file (cat out-dir "/alien_touch_compiler.wasm") nil
       (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_schema_hash") nil)

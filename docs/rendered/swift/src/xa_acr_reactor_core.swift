@@ -1380,6 +1380,48 @@ private func xaAcrReactorCoreRepollRoutines() -> Any? {
                 ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 0],
                 ["ret", 0]
             ]
+        ],
+        [
+            "routine",
+            "rt_acr_reactor_arm_rel_idle",
+            [["w", "i64"], ["sh", "i64"], ["stc", "i64"], ["is_own", "i64"], ["take_first", "i64"]],
+            "->",
+            ["i64"],
+            ["attrs", "noguard"],
+            [
+                "let",
+                [["now2", "i64", ["call", "rt_acr_now_ns"]]],
+                [
+                    "if",
+                    [
+                        "and",
+                        ["!=", "is_own", 0],
+                        [">", "now2", 0],
+                        [">", "now2", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]
+                    ],
+                    ["store", "i64", ["i64->ptr", ["+", "stc", 126464]], 0, "now2"]
+                ],
+                ["call-void", "rt_spin_lock", "sh"],
+                [
+                    "let-mv",
+                    [["_nx", "i64"], ["wake", "i64"]],
+                    [
+                        "call",
+                        "rt_acr_reactor_expire_locked",
+                        "sh",
+                        ["if", ["<", "now2", 0], 9223372036854775807, "now2"],
+                        0
+                    ],
+                    ["call-void", "rt_spin_unlock", "sh"],
+                    ["if", ["!=", "is_own", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
+                    [
+                        "if",
+                        ["!=", "wake", 0],
+                        ["ret", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
+                    ],
+                    ["ret", 0]
+                ]
+            ]
         ]
     ]
 }
@@ -1445,12 +1487,7 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                 [
                                     "def_rel",
                                     "i64",
-                                    [
-                                        "if",
-                                        ["and", ["!=", "is_own", 0], ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 2], 0]],
-                                        1,
-                                        0
-                                    ]
+                                    ["if", ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "sh"], 80], 2], 0], 1, 0]
                                 ],
                                 [
                                     "now",
@@ -1500,7 +1537,8 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                             ]
                                         ]
                                     ]
-                                ]
+                                ],
+                                ["if", ["and", ["!=", "def_rel", 0], ["==", "blocking", 0]], ["set!", "arm_now", 1]]
                             ],
                             [
                                 "while",
@@ -1625,8 +1663,55 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                         ],
                                         [
                                             "if",
+                                            [
+                                                "and",
+                                                ["==", "wake", 0],
+                                                ["==", "blocking", 0],
+                                                ["!=", "take_first", 0],
+                                                ["!=", "own", 0],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", "sh"], 48], "ring"],
+                                                ["or", ["==", "ndl", 0], [">", ["-", "ndl", "now"], 1000000]],
+                                                ["!=", ["load-acq", "i64", ["i64->ptr", "ring"], 232], 0],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", "ring"], 216], 0],
+                                                ["==", ["load", "i64", ["i64->ptr", "ring"], 176], 1],
+                                                ["==", ["load-acq", "i64", ["i64->ptr", "ring"], 392], 0]
+                                            ],
+                                            [
+                                                "let",
+                                                [["sa", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122888]], 0]]],
+                                                [
+                                                    "if",
+                                                    ["and", ["!=", "sa", 0], ["!=", ["call", "rt_acr_uring_repoll", "w", "ring", "sa"], 0]],
+                                                    ["set!", "wake", ["call", "rt_acr_uring_inline_poll", "sh", "ring", 0, "own"]]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            "if",
                                             ["!=", "wake", 0],
-                                            ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
+                                            [
+                                                "progn",
+                                                [
+                                                    "if",
+                                                    [
+                                                        "and",
+                                                        ["!=", "blocking", 0],
+                                                        ["!=", "own", 0],
+                                                        ["==", ["load", "i64", ["i64->ptr", ["+", "stc", 128088]], 0], 0]
+                                                    ],
+                                                    ["store", "i64", ["i64->ptr", ["+", "stc", 128088]], 0, 2]
+                                                ],
+                                                ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
+                                            ],
+                                            [
+                                                "if",
+                                                ["and", ["!=", "blocking", 0], ["!=", "def_rel", 0]],
+                                                [
+                                                    "set!",
+                                                    "first_act",
+                                                    ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
+                                                ]
+                                            ]
                                         ],
                                         ["set!", "do_wait", 0]
                                     ]
@@ -1708,37 +1793,9 @@ private func xaAcrReactorCorePollRoutines() -> Any? {
                                             "if",
                                             ["and", ["==", "n", 0], ["!=", "blocking", 0], ["!=", "def_rel", 0]],
                                             [
-                                                "let",
-                                                [["now2", "i64", ["call", "rt_acr_now_ns"]]],
-                                                [
-                                                    "if",
-                                                    [
-                                                        "and",
-                                                        ["!=", "is_own", 0],
-                                                        [">", "now2", 0],
-                                                        [">", "now2", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0]]
-                                                    ],
-                                                    ["store", "i64", ["i64->ptr", ["+", "stc", 126464]], 0, "now2"]
-                                                ],
-                                                ["call-void", "rt_spin_lock", "sh"],
-                                                [
-                                                    "let-mv",
-                                                    [["_nx", "i64"], ["wake", "i64"]],
-                                                    [
-                                                        "call",
-                                                        "rt_acr_reactor_expire_locked",
-                                                        "sh",
-                                                        ["if", ["<", "now2", 0], 9223372036854775807, "now2"],
-                                                        0
-                                                    ],
-                                                    ["call-void", "rt_spin_unlock", "sh"],
-                                                    ["if", ["!=", "is_own", 0], ["store", "i64", ["i64->ptr", ["+", "stc", 127512]], 0, 0]],
-                                                    [
-                                                        "if",
-                                                        ["!=", "wake", 0],
-                                                        ["set!", "first_act", ["call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"]]
-                                                    ]
-                                                ]
+                                                "set!",
+                                                "first_act",
+                                                ["call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first"]
                                             ]
                                         ]
                                     ]
@@ -4281,7 +4338,11 @@ private func xaAcrReactorWaitParkRoutines() -> Any? {
                                     ["store", "i64", ["i64->ptr", "w"], 144, "tns"],
                                     [
                                         "if",
-                                        ["and", ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0], [">=", "tns", 50000000]],
+                                        [
+                                            "and",
+                                            ["or", ["==", ["load", "i64", ["i64->ptr", "sb"], 48], 0], ["==", "events_mask", 1]],
+                                            [">=", "tns", 50000000]
+                                        ],
                                         [
                                             "let",
                                             [["stc", "i64", ["load", "i64", ["i64->ptr", "cw"], 48]]],

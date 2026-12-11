@@ -457,7 +457,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_licm_var_p(auto opnd);
 [[nodiscard]] AlVal xa_air_opt_licm_facts_of(auto vn, auto valtbl);
 [[nodiscard]] AlVal xa_air_opt_licm_cand_op(auto ins, auto dsts, auto dty, auto op, auto cx, auto sel, auto prefix_ok);
-[[nodiscard]] AlVal xa_air_opt_licm_fconst_p(auto ins);
 [[nodiscard]] AlVal xa_air_opt_licm_loop_info_dom(auto h, auto hm, auto preds_m, auto rn, auto rpo, auto idom, auto bm, auto blocks, auto blkidx, auto valtbl);
 [[nodiscard]] AlVal xa_air_opt_licm_args_use_p(auto args, auto vn);
 [[nodiscard]] AlVal xa_air_opt_licm_optional(auto kept, auto want, auto late);
@@ -476,7 +475,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_licm_lv_split(auto ss, auto body, auto in_p, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_lv_exits(auto es, auto bm, auto blocks, auto blkidx, auto body, auto msub, auto sums);
 [[nodiscard]] AlVal xa_air_opt_licm_budget(auto us, auto groups, auto subst, auto opt, auto bids, auto bm, auto cx);
-[[nodiscard]] AlVal xa_air_opt_licm_small_p(auto bids, auto bm, int64_t nb, int64_t ni);
 [[nodiscard]] AlVal xa_air_opt_licm_drop_opt(auto us, auto opt, auto dropped, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_budget_measure(auto us, auto groups, auto subst, auto opt, auto bids, auto bm, auto cx);
 [[nodiscard]] AlVal xa_air_opt_licm_loop_reads(auto bids, auto bm, auto hs, auto msub, auto blocks, auto acc);
@@ -1553,27 +1551,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto const_p = xa_air_opt_licm_no_vars_p(xa_air_inst_args(ins));
     const auto c = al_if((al_truthy(skip_p) && (!al_truthy(const_p))), [&]() { return nullptr; }, [&]() { return xa_air_opt_licm_cand(ins, cx, al_nth(int64_t{1}, st), prefix_ok); });
     const auto dn = al_if(al_is_null(c), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{0}, al_head(xa_air_inst_dsts(ins))); });
-    const auto want = al_and(
-      (!al_is_null(c)),
-      [&]() -> AlVal {
-        return al_and(
-          (!al_truthy(skip_p)),
-          [&]() -> AlVal {
-            return al_and(
-              (!al_truthy(al_at_c<5>(cx))),
-              [&]() -> AlVal {
-                return al_and(
-                  (!al_truthy(al_at_c<10>(cx))),
-                  [&]() -> AlVal {
-                    return xa_air_opt_licm_fconst_p(c);
-                  }
-                );
-              }
-            );
-          }
-        );
-      }
-    );
+    const auto want = xa_air_opt_licm_want_p(c, skip_p, cx);
     const auto late = ((!al_is_null(c)) &&
       (!al_truthy(prefix_ok)) &&
       al_eq(xa_air_opt_licm_op_class(xa_air_opt_licm_opstr(xa_air_inst_op(c))), al_sym("load")));
@@ -2020,11 +1998,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// it and records the merges.
 [[nodiscard]] AlVal xa_air_opt_licm_commit(auto pre, auto bids, auto dd, auto opt, auto bm, auto cx, auto gs) {
   const auto groups = al_nth(int64_t{2}, dd);
-  const auto us = xa_air_opt_licm_budget(
+  const auto opt1 = xa_air_opt_licm_trim_opt(
     al_nth(int64_t{0}, dd),
     groups,
     al_nth(int64_t{1}, dd),
     opt,
+    bids,
+    bm,
+    cx
+  );
+  const auto us = xa_air_opt_licm_budget(
+    al_nth(int64_t{0}, dd),
+    groups,
+    al_nth(int64_t{1}, dd),
+    opt1,
     bids,
     bm,
     cx
@@ -2435,7 +2422,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 /// themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 [[nodiscard]] int64_t xa_air_opt_licm_gp_cap() {
-  return int64_t{8};
+  return int64_t{9};
 }
 
 /// FP register cap (see xa-air-opt-licm-gp-cap).
@@ -2872,7 +2859,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 /// number of simultaneously live GP and FP values at any point of a non-cold block.
 [[nodiscard]] AlVal xa_air_opt_licm_pressure(auto bids, auto bm, auto blocks, auto blkidx, auto body, auto hs, auto msub, auto valtbl) {
-  const auto sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, msub, AlMap{});
+  const auto amap = xa_air_opt_licm_alias_map(bids, bm, blocks, hs, msub);
+  const auto sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, amap, AlMap{});
   const auto lin = xa_air_opt_licm_lv_fix(al_reverse(bids), sums, AlMap{}, int64_t{0});
   return xa_air_opt_licm_pk_blks(
     bids,
@@ -2881,7 +2869,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     sums,
     lin,
     hs,
-    msub,
+    amap,
     valtbl,
     int64_t{0},
     int64_t{0}
@@ -2982,7 +2970,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_licm_budget(auto us, auto groups, auto subst, auto opt, auto bids, auto bm, auto cx) {
   if (al_is_null(us) || (al_len(opt) == int64_t{0})) {
     return us;
-  } else if (!(al_truthy(xa_air_opt_licm_small_p(bids, bm, int64_t{0}, int64_t{0})))) {
+  } else if (!(al_truthy(xa_air_opt_licm_small_hot_p(bids, bm, al_at_c<4>(cx), int64_t{0}, int64_t{0})))) {
     return xa_air_opt_licm_drop_opt(us, opt, AlMap{}, nullptr);
   } else {
     return xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx);

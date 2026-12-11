@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -291,11 +291,21 @@ pub fn xav_a64_d4a_priv_op_p(op: Val) -> bool {
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
+/// Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF).
+pub fn xav_a64_fs_priv_op_p(op: Val) -> bool {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") {
+        true
+    } else {
+        None
+    }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
 // local
-fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
+fn xav_a64_fs_sysreg_readable_p(enc: i64) -> bool {
     match enc {
-        16389 | 16432 | 16640 | 16944 | 17984 | 17986 | 17987 | 18011 | 18016 | 18018 | 18019 | 18020 | 18021 | 18022 | 18023 | 22816 | 22817 | 24320 | 24322 | 24344 | 24345 | 24346 => {
+        16389 | 16432 | 16944 | 17984 | 17986 | 17987 | 18011 | 18016 | 18018 | 18019 | 18020 | 18021 | 18022 | 18023 | 22816 | 22817 | 24320 | 24322 | 24344 | 24345 | 24346 => {
             true
         }
         _ => {
@@ -304,27 +314,44 @@ fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
 // local
-fn xav_a64_sysreg_writable_p(enc: i64) -> bool {
+fn xav_a64_fs_sysreg_writable_p(enc: i64) -> bool {
     match enc {
-        16640 | 16944 | 17985 | 17987 | 18009 | 18013 | 18014 | 18015 | 18017 | 18019 | 18020 | 18021 | 18022 | 18023 | 24344 | 24345 | 24346 => {
+        16944 | 17985 | 17987 | 18009 | 18013 | 18014 | 18015 | 18017 | 18019 | 18020 | 18021 | 18022 | 18023 | 24344 | 24345 | 24346 => {
             true
         }
         _ => {
             None
         }
     }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access.
+// local
+fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
+    (if (enc == 16640) { true } else { xav_a64_fs_sysreg_readable_p(enc) })
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access.
+// local
+fn xav_a64_sysreg_writable_p(enc: i64) -> bool {
+    (if (enc == 16640) { true } else { xav_a64_fs_sysreg_writable_p(enc) })
 }
 
 /// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
-/// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
-pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bool) -> String {
-    if al_truthy(&(strict_p)) {
+/// reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
+pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bool, allow_priv: bool) -> String {
+    if (al_truthy(&(strict_p)) && (!al_truthy(&(allow_priv)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv: ", head(ins).to_string())
+    } else if (al_truthy(&(strict_p)) &&
+        al_truthy(&(allow_priv)) &&
+        (!al_truthy(&(xav_a64_fs_priv_op_p(head(ins)))))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: ", head(ins).to_string())
     } else {
         let op = head(ins);
         let n = xav_list_len(ins);
+        let fs_p = (if al_truthy(&(strict_p)) { allow_priv } else { None });
         let __xar_case_k = op;
         if __xar_case_k == sym("mrs-sysreg") {
             if (!((n == 3) &&
@@ -333,7 +360,11 @@ pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bo
                 (xav_i2(ins) >= 0) &&
                 (xav_i2(ins) <= 65535))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid mrs-sysreg operands")
-            } else if (!al_truthy(&(xav_a64_sysreg_readable_p(xav_i2(ins))))) {
+            } else if (!(al_truthy(&(if al_truthy(&(fs_p)) {
+                xav_a64_fs_sysreg_readable_p(xav_i2(ins))
+            } else {
+                xav_a64_sysreg_readable_p(xav_i2(ins))
+            })))) {
                 concat(fn_name, "@", idx.to_string(), ": disallowed mrs-sysreg encoding: ", xav_i2(ins).to_string())
             } else {
                 ""
@@ -347,19 +378,25 @@ pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bo
                 concat(fn_name, "@", idx.to_string(), ": invalid msr-sysreg operands")
             } else if (xav_i1(ins) == 28) {
                 concat(fn_name, "@", idx.to_string(), ": forbidden msr-sysreg from x28")
-            } else if (!al_truthy(&(xav_a64_sysreg_writable_p(xav_i2(ins))))) {
+            } else if (!(al_truthy(&(if al_truthy(&(fs_p)) {
+                xav_a64_fs_sysreg_writable_p(xav_i2(ins))
+            } else {
+                xav_a64_sysreg_writable_p(xav_i2(ins))
+            })))) {
                 concat(fn_name, "@", idx.to_string(), ": disallowed msr-sysreg encoding: ", xav_i2(ins).to_string())
             } else {
                 ""
             }
         } else if __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") {
-            if ((n == 2) &&
+            if (!((n == 2) &&
                 al_truthy(&(xav_a64_fx_p(xav_i1(ins)))) &&
                 (xav_i1(ins) >= 0) &&
-                (xav_i1(ins) <= 65535)) {
-                ""
-            } else {
+                (xav_i1(ins) <= 65535))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " immediate")
+            } else if (al_truthy(&(fs_p)) && (!(xav_i1(ins) == 0))) {
+                concat(fn_name, "@", idx.to_string(), ": disallowed ", op.to_string(), " immediate under --allow-priv-isa (only #0 allowed): ", xav_i1(ins).to_string())
+            } else {
+                ""
             }
         } else if __xar_case_k == sym("wfi") {
             if (n == 1) {
@@ -368,10 +405,14 @@ pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bo
                 concat(fn_name, "@", idx.to_string(), ": unexpected operand on wfi")
             }
         } else if __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") {
-            if ((n == 2) && al_truthy(&(xav_a64_gpr30_p(xav_i1(ins))))) {
-                ""
-            } else {
+            if (!((n == 2) && al_truthy(&(xav_a64_gpr30_p(xav_i1(ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " register operand")
+            } else if (xav_i1(ins) == 28) {
+                concat(fn_name, "@", idx.to_string(), ": forbidden ", op.to_string(), " from x28")
+            } else if (al_eq(op, sym("dc-ivac")) && (xav_i1(ins) == 29)) {
+                concat(fn_name, "@", idx.to_string(), ": forbidden dc-ivac from frame pointer x29")
+            } else {
+                ""
             }
         } else if __xar_case_k == sym("tlbi-aside1is") || __xar_case_k == sym("tlbi-vae1is") {
             if (!((n == 2) && al_truthy(&(xav_a64_gpr30_p(xav_i1(ins)))))) {
@@ -1037,24 +1078,30 @@ pub fn xav_a64_check_ptr_escape(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64,
     }
 }
 
-/// True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+/// True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+/// save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
 pub fn xav_a64_cd_stp_pre_p(ins: Vec<Val>) -> bool {
-    (
-        al_eq(head(ins), sym("stp-pre")) &&
-        (
-            (xav_i3(ins) == 31) &&
-            (
-                (xav_i4(ins) == -2) &&
-                (
-                    ((xav_i1(ins) == 0) && (xav_i2(ins) == 1)) ||
-                    (
-                        ((xav_i1(ins) == 2) && (xav_i2(ins) == 3)) ||
-                        (((xav_i1(ins) == 4) && (xav_i2(ins) == 5)) || ((xav_i1(ins) == 6) && (xav_i2(ins) == 7)))
-                    )
-                )
-            )
-        )
-    )
+    if al_eq(head(ins), sym("stp-pre")) {
+        if (xav_i3(ins) == 31) {
+            if (xav_i4(ins) == -2) {
+                if al_truthy(&(fixnump(xav_i1(ins)))) {
+                    if al_truthy(&(fixnump(xav_i2(ins)))) {
+                        ((xav_i1(ins) >= 0) && ((xav_i1(ins) < 16) && ((xav_i2(ins) >= 0) && (xav_i2(ins) < 16))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
@@ -1381,11 +1428,18 @@ pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSe
             ""
         }
     } else if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("tlbi-aside1is") || __xar_case_k == sym("tlbi-vae1is") || __xar_case_k == sym("msr-daifset") || __xar_case_k == sym("msr-daifclr") {
-        if al_truthy(&(strict_p)) {
+        let allow_priv = ((ctx.len() > 11) && (!(al_at(ctx, 11)).is_none()));
+        if (al_truthy(&(strict_p)) &&
+            ((!al_truthy(&(allow_priv))) || (!al_truthy(&(xav_a64_fs_priv_op_p(op)))))) {
             concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv: ", op.to_string())
+        } else if (al_eq(op, sym("dc-ivac")) && al_truthy(&(xav_a64_frame_addr_reg_p(xav_i1(ins), st)))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden dc-ivac from frame/stack/TC/unknown pointer x", xav_i1(ins).to_string())
         } else if ((al_eq(op, sym("msr-sysreg")) ||
                 al_eq(op, sym("tlbi-aside1is")) ||
-                al_eq(op, sym("tlbi-vae1is"))) &&
+                al_eq(op, sym("tlbi-vae1is")) ||
+                al_eq(op, sym("dc-cvac")) ||
+                al_eq(op, sym("dc-civac")) ||
+                al_eq(op, sym("ic-ivau"))) &&
             (al_truthy(&(xav_a64_tc_reg_p(xav_i1(ins), st))) ||
                 al_truthy(&(xav_a64_unk_ptr_reg_p(xav_i1(ins), st))))) {
             concat(fn_name, "@", idx.to_string(), ": forbidden ", op.to_string(), " from TC/unknown pointer x", xav_i1(ins).to_string())
@@ -2426,8 +2480,8 @@ pub fn xav_a64_catch_tail_err(st: Vec<Val>, imap: Vec<Val>, s: i64, body_end: i6
     }
 }
 
-/// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
-/// `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+/// Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+/// `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
 // local
 fn xav_a64_mark_cd_stp(ins: Vec<Val>, st: Vec<Val>, nst: Vec<Val>) -> Vec<Val> {
     let cd = al_at(st, 33);

@@ -2448,7 +2448,74 @@
     (chk (and ok-wm ok-clip ok-hos)
          "V2-SEEDED-FUZZ: 520 deterministic PRNG steps (220 WM 2.0 + 120 CLIP-CAP + 180 AlienTerm/hostile IPC, all branches covered) OK" t)))
 
-;; Entry point: runs all 19 osh-3 + V2 verification groups.
+;; Group 20 (V2-R472): Built-in app_id hijack refusal, rep whitelist / double-decide / malformed act, 61-bit timestamp
+;; wraparound & negative clock-skew 400ms guard, concurrent Store/Clipboard isolation, unrevoked receipt teardown,
+;; and host_ctrl ui_wm_snap strict fixnum args.
+(def- test-v2-r472-security-regressions () -> bool !io
+  (let* ((st0 (unlocked-kst nil 1000))
+         (wb "WASM-calc-v1")
+         ;; 1. Built-in app_id ("alien-files", "host") MUST be refused by app-id-collision!
+         (mw-af (mk-aosa1-wire "alien-files" "NotFiles" 1))
+         (n-af (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-af wb (mk-store-rep mw-af wb "alien-files" "NotFiles" 1))))
+         (mw-ho (mk-aosa1-wire "host" "NotHost" 1))
+         (n-ho (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-ho wb (mk-store-rep mw-ho wb "host" "NotHost" 1))))
+         ;; 2. Untrusted rep field injection ("decided"=1, "receipt_unused"=1, "live_ep_gen"=999) MUST be stripped!
+         (mw (mk-aosa1-wire "org.alien.calc" "AlienCalc" 1))
+         (rep-base (mk-store-rep mw wb "org.alien.calc" "AlienCalc" 1))
+         (rep-inj (put (put (put (put rep-base "decided" 1) "receipt_unused" 1) "receipt_id" 77) "live_ep_gen" 999))
+         (p-inj (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb rep-inj)))
+         (st-inj (car p-inj))
+         (stg-inj (get (get (svc/uikernelstate-fs-catalog st-inj) "v2_store") "stg"))
+         ;; Malformed non-fixnum act="no" fails closed ERR_STALE (never defaults to 1)!
+         (st-inj-p (adv-ms (car (v2/os-ui-v2-dispatch st-inj 14 1 "ui_store_present" (vec))) 450))
+         (n-bad-act (v2/os-ui-v2-dispatch st-inj-p 14 1 "ui_store_consent_decide" (vec t "no")))
+         ;; Double ui_store_consent_decide fails ERR_STATE without wiping decided stage!
+         (st-d1 (car (v2/os-ui-v2-dispatch st-inj-p 14 1 "ui_store_consent_decide" (vec t 1))))
+         (n-dup-dec (v2/os-ui-v2-dispatch st-d1 14 1 "ui_store_consent_decide" (vec t 1)))
+         ;; 3. 61-bit timestamp wraparound (valid 52-bit now=2305843009213694) & now=0 rejected on present;
+         ;;    negative now (-2^60) returns ERR_TOO_EARLY without wrapping or wiping stage!
+         (st-big (unlocked-kst nil 2305843009213694))
+         (st-big-s (car (v2/os-ui-v2-dispatch st-big 14 1 "ui_store_stage" (vec mw wb rep-base))))
+         (n-big-pres (v2/os-ui-v2-dispatch st-big-s 14 1 "ui_store_present" (vec)))
+         (st-z-s (car (v2/os-ui-v2-dispatch (svc/os-ui-svc-set-time st0 0 0) 14 1 "ui_store_stage" (vec mw wb rep-base))))
+         (n-z-pres (v2/os-ui-v2-dispatch st-z-s 14 1 "ui_store_present" (vec)))
+         (st-p0 (car (v2/os-ui-v2-dispatch st-inj 14 1 "ui_store_present" (vec))))
+         (n-neg-dec (v2/os-ui-v2-dispatch (svc/os-ui-svc-set-time st-p0 -1152921504606846976 -1152921504606846976)
+                      14 1 "ui_store_consent_decide" (vec t 1)))
+         ;; 4. Concurrent dialog isolation: clip_paste_prompt & idle clip_grant_mint MUST NOT cancel Store consent;
+         ;;    store_stage MUST fail ERR_STATE while clipboard prompt is open!
+         (n-conc-cp (v2/os-ui-v2-dispatch st-inj 14 1 "ui_clip_paste_prompt" (vec 3 1)))
+         (n-idle-gm (v2/os-ui-v2-dispatch st-inj 14 1 "ui_clip_grant_mint" (vec nil)))
+         (st-cp-open (car (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 3 1))))
+         (n-conc-stg (v2/os-ui-v2-dispatch st-cp-open 14 1 "ui_store_stage" (vec mw wb rep-base)))
+         ;; 5. Unrevoked receipt teardown on failed matching-stage commit + strict host_ctrl ui_wm_snap typing!
+         (rid-d1 (get (get (get (svc/uikernelstate-fs-catalog st-d1) "v2_store") "stg") "receipt_id"))
+         (st-fail-com (car (v2/os-ui-v2-dispatch (svc/os-ui-svc-set-time st-d1 99999 99999) 14 1 "ui_store_commit" (vec 1 64))))
+         (rcpt-after (get (con/uiconsentledger-receipts (svc/uikernelstate-ledger st-fail-com)) rid-d1))
+         (n-snap-str (cdr (v2/os-ui-v2-host-ctrl st0 "ui_wm_snap" (map "sid" 1 "snap_mode" 1 "x" "evil" "y" 10 "ev_us" 1000))))
+         (n-stale-gen (v2/os-ui-v2-dispatch st0 3 99 "ui_clip_read" (vec 0))))
+    (chk (and (equal (svc/uioutcome-code (cdr n-af)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-ho)) "ERR_PERM")
+              (fx= (get stg-inj "decided") 0) (fx= (get stg-inj "receipt_id") 0)
+              (not (has stg-inj "live_ep_gen"))
+              (equal (svc/uioutcome-code (cdr n-bad-act)) "ERR_STALE")
+              (equal (svc/uioutcome-code (cdr n-dup-dec)) "ERR_STATE")
+              (fx= (get (get (svc/uikernelstate-fs-catalog (car n-dup-dec)) "v2_store") "ss") 2)
+              (equal (svc/uioutcome-code (cdr n-big-pres)) "ERR_STATE")
+              (equal (svc/uioutcome-code (cdr n-z-pres)) "ERR_STATE")
+              (equal (svc/uioutcome-code (cdr n-neg-dec)) "ERR_TOO_EARLY")
+              (fx= (get (get (svc/uikernelstate-fs-catalog (car n-neg-dec)) "v2_store") "ss") 2)
+              (equal (svc/uioutcome-code (cdr n-conc-cp)) "ERR_STATE")
+              (not (null (con/uiconsentledger-active (svc/uikernelstate-ledger (car n-conc-cp)))))
+              (equal (svc/uioutcome-code (cdr n-idle-gm)) "ERR_STALE")
+              (not (null (con/uiconsentledger-active (svc/uikernelstate-ledger (car n-idle-gm)))))
+              (equal (svc/uioutcome-code (cdr n-conc-stg)) "ERR_STATE")
+              (con/uireceipt-revoked rcpt-after)
+              (equal (get n-snap-str "code") "ERR_ARG")
+              (equal (svc/uioutcome-code (cdr n-stale-gen)) "ERR_PERM"))
+         "V2-R472: app_id collision, rep whitelist, 61-bit ts wrap, concurrent dialog isolation, receipt revoke & host_ctrl typing" t)))
+
+;; Entry point: runs all 20 osh-3 + V2 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((ok t)
          (ok (and (test-keystore-fixture) ok))
@@ -2469,8 +2536,9 @@
          (ok (and (test-v2-term-wo11) ok))
          (ok (and (test-v2-term-mic) ok))
          (ok (and (test-v2-wm-media-hardening) ok))
-         (ok (and (test-v2-seeded-property-fuzz) ok)))
+         (ok (and (test-v2-seeded-property-fuzz) ok))
+         (ok (and (test-v2-r472-security-regressions) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 19 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC, V2-WM-MEDIA-HARDENING and V2-SEEDED-FUZZ groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 20 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC, V2-WM-MEDIA-HARDENING, V2-SEEDED-FUZZ and V2-R472 groups OK")
              0)
       1)))

@@ -2436,6 +2436,95 @@ static void pretrain_optim_safetensors_cases(RtState *st) {
     st->cu.is_mock = saved_mock;
 }
 
+/* Regression cases for SET_DETERMINISTIC backward guards:
+ * 1. FLASH_ATTN_IEEE_BWD under SET_DETERMINISTIC 1 requires 16-byte aligned dQ (flash_det_dq_f32_d64 uses fa_st4).
+ * 2. Unwarmed deterministic XFORM_EMBED_BWD (or unwarmed xform_mod) inside CGRAPH_BEGIN marks capture failed.
+ * 3. Initial launch failure in rt_cuda_flash_train_bwd_det leaves eager state unpoisoned; partial failure poisons. */
+static void det_bwd_guard_cases(RtState *st) {
+    /* PTX oracle: confirm flash_det_dq_f32_d64 performs 16-byte vector stores on dQ. */
+    CHECK(entry_has(RT_CUDA_FLASH_DET_PTX, "flash_det_dq_f32_d64", "st.global.v4.f32", NULL));
+
+    bool saved_det = st->deterministic;
+    uint64_t q = allocate(st, DT_F32, 64), k = allocate(st, DT_F32, 64), v = allocate(st, DT_F32, 64);
+    uint64_t o = allocate(st, DT_F32, 64), dout = allocate(st, DT_F32, 64);
+    uint64_t norm = allocate(st, DT_F32, 2), delta = allocate(st, DT_F32, 1);
+    uint64_t dq = allocate(st, DT_F32, 64), dk = allocate(st, DT_F32, 64), dv = allocate(st, DT_F32, 64);
+    char cmd[384];
+    snprintf(cmd, sizeof(cmd),
+             "FLASH_ATTN_IEEE_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 1 1 1 1 64 1 0",
+             (unsigned long long)q, (unsigned long long)k, (unsigned long long)v, (unsigned long long)o,
+             (unsigned long long)dout, (unsigned long long)norm, (unsigned long long)delta,
+             (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+
+    /* Bug 1: 4-byte and 8-byte aligned dQ rejected under SET_DETERMINISTIC 1, 16-byte aligned accepted. */
+    st->deterministic = true;
+    CUdeviceptr orig_dq = rt_lookup_handle(st, dq)->dev_ptr;
+    rt_lookup_handle(st, dq)->dev_ptr = orig_dq + 4u;
+    reject(st, "ERR_INVALID_ARG", cmd);
+    rt_lookup_handle(st, dq)->dev_ptr = orig_dq + 8u;
+    reject(st, "ERR_INVALID_ARG", cmd);
+    rt_lookup_handle(st, dq)->dev_ptr = orig_dq;
+    CHECK(dispatch(st, cmd) == 1);
+
+    /* Bug 3: initial launch failure on det IEEE bwd leaves !poisoned; partial (2nd/3rd launch) poisons eagerly. */
+    initial_failure(st, cmd);
+    partial_case(st, cmd, 2);
+    partial_case(st, cmd, 3);
+
+    /* Bug 3 (BF16 TRAIN_BWD det): initial failure on non-accum (prep) and accum (kv) leaves !poisoned; partial poisons. */
+    uint64_t bq = allocate(st, DT_BF16, 64), bk = allocate(st, DT_BF16, 64), bv = allocate(st, DT_BF16, 64);
+    uint64_t bo = allocate(st, DT_BF16, 64), bdo = allocate(st, DT_BF16, 64);
+    char bcmd[384], acmd[400];
+    snprintf(bcmd, sizeof(bcmd),
+             "FLASH_ATTN_TRAIN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 1 1 1 1 64 1 0",
+             (unsigned long long)bq, (unsigned long long)bk, (unsigned long long)bv, (unsigned long long)bo,
+             (unsigned long long)bdo, (unsigned long long)norm, (unsigned long long)delta,
+             (unsigned long long)dq, (unsigned long long)dk, (unsigned long long)dv);
+    snprintf(acmd, sizeof(acmd), "%s accum", bcmd);
+    initial_failure(st, bcmd);
+    partial_case(st, bcmd, 2);
+    partial_case(st, bcmd, 3);
+    CHECK(dispatch(st, bcmd) == 1); /* populate delta_ready for accum */
+    initial_failure(st, acmd);
+    partial_case(st, acmd, 2);
+
+    /* Bug 2: unwarmed deterministic XFORM_EMBED_BWD inside CGRAPH_BEGIN marks capture failed (no silent partial graph). */
+    CUmodule saved_xdet_mod = st->cu.xform_det_mod;
+    CUfunction saved_xdet_fn = st->cu.xform_det_fn;
+    st->cu.xform_det_mod = NULL;
+    st->cu.xform_det_fn = NULL;
+    uint64_t xdout = allocate(st, DT_F32, 16), xids = allocate(st, DT_I32, 4), xdt = allocate(st, DT_F32, 16);
+    CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 2 2 1 0 1 0 0",
+             (unsigned long long)xdout, (unsigned long long)xdt);
+    CHECK(dispatch(st, cmd) == 1);
+    snprintf(cmd, sizeof(cmd), "XFORM_EMBED_BWD %llu %llu %llu 2 2 2 2 1",
+             (unsigned long long)xdout, (unsigned long long)xids, (unsigned long long)xdt);
+    reject(st, "ERR_INVALID_ARG", cmd);
+    int gid = rt_cgraph_end(st, code, message, sizeof(message));
+    CHECK(gid == -1 && !st->cu.is_capturing && !st->poisoned);
+    if (gid > 0) CHECK(rt_cgraph_discard(st, rt_cgraph_lookup_slot(st, gid)));
+
+    /* Also verify unwarmed xform_mod inside CGRAPH_BEGIN marks capture failed. */
+    CUmodule saved_xmod = st->cu.xform_mod;
+    st->cu.xform_mod = NULL;
+    CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 2 2 1 0 1 0 0",
+             (unsigned long long)xdout, (unsigned long long)xdt);
+    reject(st, "ERR_INVALID_ARG", cmd);
+    gid = rt_cgraph_end(st, code, message, sizeof(message));
+    CHECK(gid == -1 && !st->cu.is_capturing && !st->poisoned);
+    if (gid > 0) CHECK(rt_cgraph_discard(st, rt_cgraph_lookup_slot(st, gid)));
+    st->cu.xform_mod = saved_xmod;
+    st->cu.xform_det_mod = saved_xdet_mod;
+    st->cu.xform_det_fn = saved_xdet_fn;
+
+    const uint64_t temps[] = {q, k, v, o, dout, norm, delta, dq, dk, dv, bq, bk, bv, bo, bdo, xdout, xids, xdt};
+    for (size_t i = 0; i < sizeof(temps) / sizeof(temps[0]); ++i)
+        rt_free_slot_idx(st, rt_handle_slot(temps[i]));
+    st->deterministic = saved_det;
+}
+
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -2459,6 +2548,7 @@ static void mock_cases(RtState *st) {
     r327_sampling_and_quant_cases(st);
     r327_paged_and_xform_cases(st);
     pretrain_optim_safetensors_cases(st);
+    det_bwd_guard_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 
