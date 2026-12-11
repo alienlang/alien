@@ -139,6 +139,9 @@ public final class AlienGestureClassifier {
             if (s == null || s.cancelled || s.pointerId != down.pointerId) {
                 return Result.NONE;
             }
+            if (i < samples.length - 1 && s.release) {
+                return Result.NONE;
+            }
             if (s.timestampMs < prevTs) {
                 return Result.NONE;
             }
@@ -146,11 +149,15 @@ public final class AlienGestureClassifier {
         }
         Sample last = samples[samples.length - 1];
         long elapsed = last.timestampMs - down.timestampMs;
+        if (elapsed < 0L) {
+            return Result.NONE;
+        }
 
-        // Safe i64 difference check against the q4 envelope.
+        // Safe i64 difference check against overflow and the q4 envelope.
         long dx = last.xQ4 - down.xQ4;
         long dy = last.yQ4 - down.yQ4;
-        if (!inQ4Range(dx) || !inQ4Range(dy)) {
+        if (subOverflows(last.xQ4, down.xQ4, dx) || subOverflows(last.yQ4, down.yQ4, dy)
+            || !inQ4Range(dx) || !inQ4Range(dy)) {
             return Result.NONE;
         }
         long adx = Math.abs(dx);
@@ -197,6 +204,10 @@ public final class AlienGestureClassifier {
         return Result.NONE;
     }
 
+    private static boolean subOverflows(long a, long b, long diff) {
+        return ((a ^ b) & (a ^ diff)) < 0L;
+    }
+
     private static boolean inQ4Range(long v) {
         return v >= AmProtocol.AM_Q4_COORD_MIN && v <= AmProtocol.AM_Q4_COORD_MAX;
     }
@@ -205,7 +216,8 @@ public final class AlienGestureClassifier {
         for (Sample s : samples) {
             long dx = s.xQ4 - baseX;
             long dy = s.yQ4 - baseY;
-            if (!inQ4Range(dx) || !inQ4Range(dy)) return false;
+            if (subOverflows(s.xQ4, baseX, dx) || subOverflows(s.yQ4, baseY, dy)
+                || !inQ4Range(dx) || !inQ4Range(dy)) return false;
             if (Math.max(Math.abs(dx), Math.abs(dy)) > maxMoveQ4) return false;
         }
         return true;
@@ -213,9 +225,9 @@ public final class AlienGestureClassifier {
 
     /** Return 1 (left), 2 (right), 3 (up), 4 (down); dominant axis decides sign. */
     public static int dominantDirection(long dx, long dy) {
-        long adx = Math.abs(dx);
-        long ady = Math.abs(dy);
-        if (adx > ady) {
+        long negAdx = dx > 0L ? -dx : dx;
+        long negAdy = dy > 0L ? -dy : dy;
+        if (negAdx < negAdy) {
             return dx < 0L ? 1 : 2;
         }
         return dy < 0L ? 3 : 4;
