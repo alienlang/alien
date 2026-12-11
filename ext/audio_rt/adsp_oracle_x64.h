@@ -12,14 +12,17 @@
 #define ADSP_X64_MXCSR_STICKY_MASK 0x003Fu
 #define ADSP_X64_MXCSR_IEEE_DEFAULT 0x1F80u
 
+/* Note: call adsp_x64_fp_enter()/adsp_x64_fp_leave() around an external (non-inlined) kernel
+ * invocation or compile with -frounding-math; the volatile asm + cc/memory clobber prevents
+ * code motion across calls and memory accesses. */
 static inline uint32_t adsp_x64_get_mxcsr(void) {
   uint32_t m = 0u;
-  __asm__ volatile("stmxcsr %0" : "=m"(m) : : "memory");
+  __asm__ volatile("stmxcsr %0" : "=m"(m) : : "cc", "memory");
   return m;
 }
 
 static inline void adsp_x64_set_mxcsr(uint32_t m) {
-  __asm__ volatile("ldmxcsr %0" : : "m"(m) : "memory");
+  __asm__ volatile("ldmxcsr %0" : : "m"(m) : "cc", "memory");
 }
 
 /* Enter canonical IEEE FP environment; returns saved MXCSR to pass to adsp_x64_fp_leave(). */

@@ -5,12 +5,14 @@
   Covers:
     1. Wave P2-1 whole-step `SFor` interchange iteration conservation and disjoint linear `KState` indexing.
     2. Wave P2-2 x86-64 AVX2/FMA register allocator bounds (`xmm4..13`), 16-byte stack frame alignment
-       (`<= 4096`), ISA probe fail-closed bitmask soundness, canonical `MXCSR = 0x1F80`, and ring publication.
-    3. Wave P2-3 RNN-VAD 480-pt mixed-radix FFT (`2 * 16 * 3 * 5`) index bounds, `TansigApproximated`
-       201-entry LUT clamp bounds, 4-wide tiled Dense/GRU weight bounds, and 8-frame cepstral ring wrap.
+       (`<= 4080 + 16 = 4096`), ordered CPUID->OSXSAVE->XGETBV ISA probe soundness (zero `#UD` before OSXSAVE),
+       canonical `MXCSR = 0x1F80`, and exact RIP-relative relocation target calculation.
+    3. Wave P2-3 RNN-VAD 480-pt mixed-radix FFT (`2 * (4 * 4 * 3 * 5)`, `q = 1/4/16/48`, 472-float twiddles),
+       `TansigApproximated` 201-entry LUT clamp bounds, 4-wide tiled Dense (`1008`) & split GRU (`1728` x 2 at
+       `g * 576`) weight bounds, and 8-frame cepstral ring wrap.
     4. Wave P2-4 Binaural HRTF `M * P * 528` atlas bounds, Phase-Vocoder `fftshift` involution, `mod 4`
        nominal advance table, 4-hop reversible `0..1024` unity handoff trace invariant, F77 ROI tie-break
-       antisymmetry/determinism, and 3-band LR4 multiband compressor `32`-frame latency alignment.
+       antisymmetry/determinism, and 3-band LR4 multiband compressor equal 32-frame path latency.
 -/
 
 namespace AdspPhase2
@@ -63,22 +65,40 @@ theorem x64_alloc_xmm_range (cap k : Nat) (hcap : cap ≤ 10) (hk : k < cap) :
 /-- Round stack spill size up to a 16-byte System V ABI boundary. -/
 def x64FrameAligned (raw : Nat) : Nat := ((raw + 15) / 16) * 16
 
-/-- Stack frame rounding preserves 16-byte alignment, monotonicity, and the 4096-byte page ceiling. -/
-theorem x64_frame_align_16 (raw : Nat) (hraw : raw ≤ 4096) :
-    raw ≤ x64FrameAligned raw ∧ x64FrameAligned raw % 16 = 0 ∧ x64FrameAligned raw ≤ 4096 := by
+/-- Stack frame rounding preserves 16-byte alignment, monotonicity, and the 4096-byte page ceiling
+    including the 16-byte `push rbp` + return-address ABI overhead (`raw ≤ 4080`, matching `emit_x64.aln`). -/
+theorem x64_frame_align_16 (raw : Nat) (hraw : raw ≤ 4080) :
+    raw ≤ x64FrameAligned raw ∧ x64FrameAligned raw % 16 = 0 ∧ x64FrameAligned raw + 16 ≤ 4096 := by
   unfold x64FrameAligned
   omega
 
-/-- Baseline-SSE2 CPUID + XGETBV runtime capability gate for `AVX2 + FMA3 + OSXSAVE`. -/
-def x64IsaGate (maxLeaf : Nat) (avx fma osxsave avx2 : Bool) (xcr0 : Nat) : Bool :=
-  decide (7 ≤ maxLeaf) && avx && fma && osxsave && decide ((xcr0 &&& 6) == 6) && avx2
+/-- Ordered baseline-SSE2 CPUID -> OSXSAVE -> XGETBV -> AVX2 probe trace (`(executedXgetbv, usable)`).
+    Matches `adsp_x64_has_usable_avx2_fma()` short-circuiting so `xgetbv` never runs before `osxsave`. -/
+def x64IsaProbe (maxLeaf : Nat) (avx fma osxsave avx2 : Bool) (xcr0 : Nat) : Bool × Bool :=
+  if 7 ≤ maxLeaf then
+    if avx && fma && osxsave then
+      (true, decide ((xcr0 &&& 6) == 6) && avx2)
+    else
+      (false, false)
+  else
+    (false, false)
 
-/-- ISA gate returns `true` if and only if every required CPUID and XCR0 condition holds. -/
+/-- Ordered ISA probe returns `usable = true` iff all CPUID/XCR0 flags hold, AND executes `xgetbv`
+    only when `7 ≤ maxLeaf ∧ avx ∧ fma ∧ osxsave` (eliminating `#UD` when OSXSAVE is absent). -/
 theorem x64_isa_gate_iff (maxLeaf : Nat) (avx fma osxsave avx2 : Bool) (xcr0 : Nat) :
-    x64IsaGate maxLeaf avx fma osxsave avx2 xcr0 = true ↔
-      7 ≤ maxLeaf ∧ avx = true ∧ fma = true ∧ osxsave = true ∧ (xcr0 &&& 6) = 6 ∧ avx2 = true := by
-  unfold x64IsaGate
-  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc]
+    ((x64IsaProbe maxLeaf avx fma osxsave avx2 xcr0).2 = true ↔
+      7 ≤ maxLeaf ∧ avx = true ∧ fma = true ∧ osxsave = true ∧ (xcr0 &&& 6) = 6 ∧ avx2 = true) ∧
+      ((x64IsaProbe maxLeaf avx fma osxsave avx2 xcr0).1 = true → osxsave = true) := by
+  unfold x64IsaProbe
+  by_cases h7 : 7 ≤ maxLeaf
+  · simp only [h7, ↓reduceIte]
+    cases avx <;> cases fma <;> cases osxsave <;> simp [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  · simp only [h7, ↓reduceIte]
+    constructor
+    · constructor
+      · intro h; cases h
+      · intro h; exact False.elim h.1
+    · intro h; cases h
 
 /-- Canonical MXCSR value `0x1F80` (8064) masks all 6 IEEE-754 exceptions, sets RNE, clears FTZ/DAZ
     and clears all sticky exception flags (`0x1F80 &&& 0xFFC0 = 0x1F80`). -/
@@ -86,25 +106,31 @@ theorem x64_mxcsr_canonical :
     (8064 &&& 65472) = 8064 ∧ (8064 &&& 63) = 0 ∧ (8064 &&& 32768) = 0 ∧ (8064 &&& 64) = 0 := by
   decide
 
-/-- RIP-relative displacement addend adjustment for instructions with trailing `imm8`/`is4` byte. -/
-theorem x64_rip_reloc_addends :
-    (-4 : Int) - 1 = (-5 : Int) := by
+/-- RIP-relative relocation displacement `disp = target + addend - relocOff` lands exactly on `target`
+    from `nextPC = relocOff + 4 + tailImm` when `addend = -4 - tailImm` (0 for plain, 1 for `imm8`/`is4`). -/
+theorem x64_rip_reloc_addends (target relocOff tailImm : Int) :
+    (relocOff + 4 + tailImm) + (target + (-4 - tailImm) - relocOff) = target := by
   omega
 
 -- ============================================================================
 -- Part 3: Wave P2-3 Certified Neural RNN-VAD (480-pt FFT, LUT, Tiled GEMV)
 -- ============================================================================
 
-/-- Exact 480-pt real FFT factorization via 240-pt complex mixed-radix `16 * 3 * 5` FFT. -/
-theorem rnn_vad_fft480_factor : 2 * (16 * 3 * 5) = 480 ∧ 16 * 3 * 5 = 240 := by
+/-- Exact 480-pt real FFT factorization via 240-pt complex mixed-radix `4 * 4 * 3 * 5` FFT
+    and exact 472-float twiddle table size (`2 * ((4-1)*4 + (3-1)*16 + (5-1)*48)`, `nodes_rnn_vad_fft.aln`). -/
+theorem rnn_vad_fft480_factor :
+    2 * (4 * 4 * 3 * 5) = 480 ∧ 4 * 4 * 3 * 5 = 240 ∧ 2 * (3 * 4 + 2 * 16 + 4 * 48) = 472 := by
   omega
 
-/-- Radix-16, radix-3, and radix-5 stage element indices for the 240-pt complex FFT all stay `< 240`. -/
-theorem rnn_vad_fft240_stage_bounds (g16 r16 g3 r3 g5 r5 : Nat)
-    (hg16 : g16 < 15) (hr16 : r16 < 16)
-    (hg3 : g3 < 80) (hr3 : r3 < 3)
-    (hg5 : g5 < 48) (hr5 : r5 < 5) :
-    r16 * 15 + g16 < 240 ∧ r3 * 80 + g3 < 240 ∧ r5 * 48 + g5 < 240 := by
+/-- Mixed-radix `4 * 4 * 3 * 5` stage indices (`q = 1/4/16/48`) for the 240-pt complex FFT all stay `< 240`
+    (matching `lib/audio_rt/nodes_rnn_vad_fft.aln`). -/
+theorem rnn_vad_fft240_stage_bounds (g1 r1 g2 r2 j2 g3 r3 j3 r4 j4 : Nat)
+    (hg1 : g1 < 60) (hr1 : r1 < 4)
+    (hg2 : g2 < 15) (hr2 : r2 < 4) (hj2 : j2 < 4)
+    (hg3 : g3 < 5) (hr3 : r3 < 3) (hj3 : j3 < 16)
+    (hr4 : r4 < 5) (hj4 : j4 < 48) :
+    4 * g1 + r1 < 240 ∧ 16 * g2 + 4 * r2 + j2 < 240 ∧
+      48 * g3 + 16 * r3 + j3 < 240 ∧ 48 * r4 + j4 < 240 := by
   omega
 
 /-- Signed integer clamp matching `IClamp lo hi x`. -/
@@ -126,11 +152,12 @@ theorem rnn_vad_dense_tile_bounds (tile k lane : Nat)
     4 * (tile * 42 + k) + lane < 1008 := by
   omega
 
-/-- 4-wide SIMD128 tiled `24 -> 24` GRU weight access (`3` gates x `6` tiles x `48` cols x `4` lanes)
-    stays strictly within `3456 = 3 * 24 * 48` floats. -/
+/-- 4-wide SIMD128 tiled `24 -> 24` GRU split weight regions (`rv_wgru_w` and `rv_wgru_u`, each `1728 = 3 * 576`
+    floats with `3` gates x `6` tiles x `24` cols x `4` lanes, matching `nodes_rnn_vad.aln:956,1076-1077`)
+    stay strictly within `1728` floats per region and `3456` combined. -/
 theorem rnn_vad_gru_tile_bounds (gate tile k lane : Nat)
-    (hg : gate < 3) (ht : tile < 6) (hk : k < 48) (hl : lane < 4) :
-    4 * ((gate * 6 + tile) * 48 + k) + lane < 3456 := by
+    (hg : gate < 3) (ht : tile < 6) (hk : k < 24) (hl : lane < 4) :
+    gate * 576 + 4 * (tile * 24 + k) + lane < 1728 ∧ 1728 + 1728 = 3456 := by
   omega
 
 /-- 8-frame cepstral ring buffer `(head + d) % 8` with `22` features per frame stays within `176` slots. -/
@@ -248,12 +275,27 @@ theorem pv_roi_tiebreak_total_det (d1 e1 src1 d2 e2 src2 : Nat) :
   unfold pvRoiBetter
   constructor <;> omega
 
-/-- 3-band LR4 multiband compressor (`Split1 -> Split2 + AP2` zero-sample crossover + 3 parallel
-    16-frame lookahead compressors + final 16-frame limiter) has equal 32-frame latency across all bands. -/
-theorem mbcomp3_latency_equal (crossDelay compLookahead limLookahead : Nat)
-    (hc : crossDelay = 0) (hk : compLookahead = 16) (hl : limLookahead = 16) :
-    crossDelay + compLookahead + limLookahead = 32 := by
-  omega
+/-- 3-band LR4 multiband compressor path latency function (`0=low`, `1=mid`, `2=high`):
+    zero-sample IIR `Split1(250 Hz) -> Split2(2500 Hz) + AP2(2500 Hz)` crossover + `16`-frame per-band
+    lookahead compressor + `16`-frame brickwall limiter. -/
+def mbcomp3BandLatency (band : Nat) (compLa limLa : Nat) : Nat :=
+  match band with
+  | 0 => 0 + compLa + limLa
+  | 1 => 0 + 0 + compLa + limLa
+  | _ => 0 + 0 + compLa + limLa
+
+/-- All three crossover branches (`low`, `mid`, `high`) have identical latency equal to `compLa + limLa`
+    (`32` frames at the `16 + 16` multiband compressor tuning). -/
+theorem mbcomp3_latency_equal (b1 b2 : Nat) :
+    mbcomp3BandLatency b1 16 16 = mbcomp3BandLatency b2 16 16 ∧ mbcomp3BandLatency b1 16 16 = 32 := by
+  have hval : ∀ b, mbcomp3BandLatency b 16 16 = 32 := by
+    intro b
+    unfold mbcomp3BandLatency
+    cases b with
+    | zero => rfl
+    | succ n => cases n <;> rfl
+  rw [hval b1, hval b2]
+  exact ⟨rfl, rfl⟩
 
 end AdspPhase2
 
