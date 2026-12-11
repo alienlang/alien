@@ -1,0 +1,216 @@
+#!/usr/bin/env alien-run
+;;; examples/games/spatial_audio_demo.aln -- AlienGames 3D spatial audio showcase over opt-in
+;;; `lib/game/sfx_spatial.aln`, `audio_rt.nodes_spatial/binaural-hrtf-program`, `audio_rt.kernels_w4/w5-freeverb`,
+;;; `lib/audio_pcm.aln`, and `lib/wav.aln` (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 5, Track C).
+;;;
+;;; Renders a multi-source 3D orbiting game soundscape (two counter-orbiting harmonic SFX beacons with
+;;; clickless azimuth HRIR crossfade and distance-attenuated Freeverb room reverb) and writes a 48 kHz
+;;; stereo 16-bit PCM WAV file.
+;;; Usage:
+;;;   ./examples/games/spatial_audio_demo.aln [--out <path.wav>] [--blocks <N>]
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import game.sfx :as sfx)
+(import game.sfx_spatial :as gsp)
+(import audio_rt.hrtf_synth :as hs)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.sched :as sc)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+
+;; Canonical sample rate (48 kHz) and render quantum (128 frames).
+(def- demo-sr () -> i64 48000)
+
+;; Block size in frames matching `binaural-hrtf-program` and `w5-freeverb`.
+(def- demo-blk () -> i64 128)
+
+;; Number of discrete horizontal HRTF atlas directions.
+(def- demo-dirs () -> i64 24)
+
+;; Two pi in f64.
+(def- two-pi () -> f64 6.283185307179586476925286766559)
+
+;; Clamp f64 into `[lo, hi]`, failing closed to `0.0` on NaN.
+(def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
+  (cond
+    ((not (f64= x x)) 0.0)
+    ((f64< x lo) lo)
+    ((f64> x hi) hi)
+    (t x)))
+
+;; Quantize normalized f64 sample in `[-1.0, 1.0]` to signed 16-bit integer `[-32767, 32767]`.
+(def- f64-to-i16 ((x f64)) -> i64
+  (let* ((c (clamp64 x -1.0 1.0))
+         (scaled (f64* c 32767.0))
+         (biased (if (f64< scaled 0.0) (f64- scaled 0.5) (f64+ scaled 0.5)))
+         (v (f64->int biased)))
+    (cond ((fx< v -32767) -32767) ((fx> v 32767) 32767) (t v))))
+
+;; Generate `n` samples of a harmonic pulsing game-cue waveform scaled by `gain`.
+(def- synth-source-block ((freq f64) (gain f64) (start-fr i64) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((t-sec (f64/ (f64 (fx+ start-fr i)) (f64 (demo-sr))))
+           (ph (f64* (two-pi) (f64* freq t-sec)))
+           (env (f64+ 0.65 (f64* 0.35 (mp/sin (f64* (two-pi) (f64* 4.0 t-sec))))))
+           (sig (f64* gain (f64* env (f64+ (f64* 0.65 (mp/sin ph))
+                                          (f64+ (f64* 0.25 (mp/sin (f64* 2.0 ph)))
+                                                (f64* 0.10 (mp/sin (f64* 3.0 ph)))))))))
+      (synth-source-block freq gain start-fr (fx+ i 1) n (cons sig acc)))))
+
+;; Elementwise sum of two equal-length f64 lists with scale factors `wa`, `wb`.
+(def- mix-lists ((a (list f64)) (b (list f64)) (wa f64) (wb f64) (acc (list f64))) -> (list f64)
+  (if (or (null a) (null b))
+    (reverse acc)
+    (mix-lists (cdr a) (cdr b) wa wb (cons (f64+ (f64* wa (car a)) (f64* wb (car b))) acc))))
+
+;; Initialize one `binaural-hrtf-program` instance and preload the 24-direction HRTF atlas.
+(def- init-hrtf ((prog sc/Program) (atlas (list f64))) -> (res/Result sc/SchedState str)
+  (let ((o0 (sc/sched-init prog (sc/sched-empty prog) (demo-sr))))
+    (if (not (fx= (car o0) (sc/ADSP-OK)))
+      (res/Err "spatial_audio_demo: hrtf sched-init failed")
+      (let ((o1 (sc/sched-table-set prog (cdr o0) 0 atlas)))
+        (if (not (fx= (car o1) (sc/ADSP-OK)))
+          (res/Err "spatial_audio_demo: hrtf atlas table-set failed")
+          (res/Ok (cdr o1)))))))
+
+;; Initialize `w5-freeverb` with room parameters tuned for spatial 3D ambience.
+(def- init-reverb ((prog sc/Program)) -> (res/Result sc/SchedState str)
+  (let ((o0 (sc/sched-init prog (sc/sched-empty prog) (demo-sr))))
+    (if (not (fx= (car o0) (sc/ADSP-OK)))
+      (res/Err "spatial_audio_demo: freeverb sched-init failed")
+      (let* ((st1 (cdr (sc/sched-param-set prog (cdr o0) 0 0.72)))
+             (st2 (cdr (sc/sched-param-set prog st1 1 0.45)))
+             (st3 (cdr (sc/sched-param-set prog st2 2 0.35)))
+             (st4 (cdr (sc/sched-param-set prog st3 3 0.75)))
+             (st5 (cdr (sc/sched-param-set prog st4 4 1.0))))
+        (res/Ok st5)))))
+
+;; Push an azimuth `dir_idx` event and process one 128-frame mono block through `binaural-hrtf-program`.
+(def- step-hrtf ((prog sc/Program) (st sc/SchedState) (cue gsp/SpatialCue) (mono (list f64)))
+    -> (res/Result (pair sc/SchedState (list (list f64))) str)
+  (let* ((o-ev (sc/sched-ring-push-n prog st (list (gsp/spatial-cue-dir-event cue 0))))
+         (st1 (cdr o-ev))
+         (o-pr (sc/sched-process prog st1 (list mono) (demo-blk))))
+    (if (not (fx= (sc/schedout-status o-pr) (sc/ADSP-OK)))
+      (res/Err "spatial_audio_demo: hrtf sched-process failed")
+      (res/Ok (cons (sc/schedout-state o-pr) (sc/schedout-outs o-pr))))))
+
+;; Write stereo block `(ls, rs)` into interleaved i64-vec `dst` starting at frame index `base-fr`.
+(def- write-stereo-i16! ((dst !i64-vec) (ls (list f64)) (rs (list f64)) (idx i64)) -> !i64-vec
+  (if (or (null ls) (null rs))
+    dst
+    (let* (((d1 !i64-vec) (i64-vec-set dst idx (f64-to-i16 (car ls))))
+           ((d2 !i64-vec) (i64-vec-set d1 (fx+ idx 1) (f64-to-i16 (car rs)))))
+      (write-stereo-i16! d2 (cdr ls) (cdr rs) (fx+ idx 2)))))
+
+;; Render blocks `blk .. n-blocks - 1` of the dual-source 3D orbiting trajectory into interleaved i16 PCM.
+(def- render-orbit-loop ((blk i64) (n-blocks i64)
+                         (p-hrtf sc/Program) (st-a sc/SchedState) (st-b sc/SchedState)
+                         (p-rev sc/Program) (st-r sc/SchedState)
+                         (dst !i64-vec)) -> (res/Result i64-vec str)
+  (if (fx>= blk n-blocks)
+    (res/Ok dst)
+    (let* ((frac (f64/ (f64 blk) (f64 (if (fx> n-blocks 0) n-blocks 1))))
+           ;; Source A: counter-clockwise 360-deg orbit around listener with varying radius.
+           (ang-a (f64* (two-pi) frac))
+           (rad-a (f64+ 1.5 (f64* 0.7 (mp/sin (f64* 2.0 ang-a)))))
+           (cue-a (gsp/make-spatial-cue (sfx/SFX_SAUCER_ZAP)
+                                        (f64* rad-a (mp/cos ang-a))
+                                        (f64* rad-a (mp/sin ang-a))
+                                        (f64* 0.4 (mp/sin ang-a))
+                                        0.0 0.0 0.0 0.0 (demo-dirs)))
+           ;; Source B: clockwise counter-orbiting beacon at wider distance.
+           (ang-b (f64- 0.0 (f64* (two-pi) (f64+ frac 0.25))))
+           (rad-b (f64+ 2.2 (f64* 0.6 (mp/cos ang-a))))
+           (cue-b (gsp/make-spatial-cue (sfx/SFX_POWERUP)
+                                        (f64* rad-b (mp/cos ang-b))
+                                        (f64* rad-b (mp/sin ang-b))
+                                        (f64* -0.3 (mp/cos ang-b))
+                                        0.0 0.0 0.0 0.0 (demo-dirs)))
+           (start-fr (fx* blk (demo-blk)))
+           (in-a (synth-source-block (gsp/spatialcue-freq-hz cue-a)
+                                     (f64* 0.45 (gsp/spatialcue-gain cue-a)) start-fr 0 (demo-blk) nil))
+           (in-b (synth-source-block (gsp/spatialcue-freq-hz cue-b)
+                                     (f64* 0.35 (gsp/spatialcue-gain cue-b)) start-fr 0 (demo-blk) nil)))
+      (match (step-hrtf p-hrtf st-a cue-a in-a)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ra)
+         (match (step-hrtf p-hrtf st-b cue-b in-b)
+           ((res/Err e) (res/Err e))
+           ((res/Ok rb)
+            (let* ((oa (cdr ra)) (ob (cdr rb))
+                   ;; Dry binaural sum + distance-weighted stereo room feed into Freeverb.
+                   (mix-l (mix-lists (nth 0 oa) (nth 0 ob) 1.0 1.0 nil))
+                   (mix-r (mix-lists (nth 1 oa) (nth 1 ob) 1.0 1.0 nil))
+                   (o-rev (sc/sched-process p-rev st-r (list mix-l mix-r) (demo-blk))))
+              (if (not (fx= (sc/schedout-status o-rev) (sc/ADSP-OK)))
+                (res/Err "spatial_audio_demo: freeverb sched-process failed")
+                (let* ((ro (sc/schedout-outs o-rev))
+                       (out-l (mix-lists mix-l (nth 0 ro) 0.55 0.65 nil))
+                       (out-r (mix-lists mix-r (nth 1 ro) 0.55 0.65 nil))
+                       ((dst1 !i64-vec) (write-stereo-i16! dst out-l out-r (fx* start-fr 2))))
+                  (render-orbit-loop (fx+ blk 1) n-blocks p-hrtf (car ra) (car rb)
+                                     p-rev (sc/schedout-state o-rev) dst1)))))))))))
+
+;; Pure entry rendering `n-blocks` (128 frames each) of the 3D spatial soundscape into RIFF/WAVE bytes.
+(def render-spatial-wav ((n-blocks i64)) -> (res/Result str str)
+  (if (or (fx<= n-blocks 0) (fx> n-blocks 3000))
+    (res/Err "spatial_audio_demo: blocks must be in 1..3000")
+    (let* ((p-hrtf (nsp/binaural-hrtf-program (demo-sr) (demo-dirs) 1 nil))
+           (p-rev (kw4/w5-freeverb nil)))
+      (match (hs/build-default-hrtf-atlas (demo-sr) 1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok atlas)
+         (match (init-hrtf p-hrtf atlas)
+           ((res/Err e) (res/Err e))
+           ((res/Ok st-a)
+            (match (init-hrtf p-hrtf atlas)
+              ((res/Err e) (res/Err e))
+              ((res/Ok st-b)
+               (match (init-reverb p-rev)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st-r)
+                  (let* ((tot-samples (fx* (fx* n-blocks (demo-blk)) 2))
+                         ((buf !i64-vec) (i64-vec-make tot-samples 0)))
+                    (match (render-orbit-loop 0 n-blocks p-hrtf st-a st-b p-rev st-r buf)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok samples)
+                       (match (pcm/pcm-int (demo-sr) 2 16 samples)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok p) (wav/wav-encode p)))))))))))))))))
+
+;; Parse `--flag value` string option from CLI args, returning `default` when absent.
+(def- arg-str ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-str (cdr args) flag default))))
+
+;; Parse decimal integer string safely, returning `default` on non-digit input.
+(def- parse-pos-int ((s str) (i i64) (acc i64) (default i64)) -> i64
+  (if (fx>= i (len s))
+    (if (fx> acc 0) acc default)
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-pos-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) default)
+        default))))
+
+;; CLI entrypoint rendering the 3D spatial soundscape and writing the WAV artifact to disk.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((args (cli-args))
+         (out-path (arg-str args "--out" "/tmp/alien_spatial_audio_demo.wav"))
+         (blk-str (arg-str args "--blocks" "24"))
+         (n-blocks (parse-pos-int blk-str 0 0 24)))
+    (match (render-spatial-wav n-blocks)
+      ((res/Err e)
+       (progn (print-err (cat "[FAIL] spatial_audio_demo: " e)) 1))
+      ((res/Ok wav-bytes)
+       (progn
+         (write-file out-path wav-bytes)
+         (print (cat "[OK] spatial_audio_demo: wrote " out-path
+                     " (" (str (len wav-bytes)) " B, " (str (fx* n-blocks (demo-blk)))
+                     " frames @ 48000 Hz stereo 16-bit)"))
+         0)))))
