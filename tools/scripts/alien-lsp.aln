@@ -192,10 +192,14 @@
       b
       "buffer.aln")))
 
-;; True when the document's non-symlink regular file on disk holds exactly text (symlinks, FIFOs, devices, oversized
-;; files and size mismatches are never read).
+;; True when every ancestor directory of absolute path p is a real non-symlink directory (no "." or "..").
+(def- parent-ok-p ((p str)) -> bool (!fs-ro !try)
+  (and (> (len p) 0) (= (byte p 0) 47) (root-ok-p "" (path/split-segments (sh/dirname p)))))
+
+;; True when the document's non-symlink regular file on disk (with non-symlink ancestors) holds exactly text
+;; (symlinks, FIFOs, devices, oversized files and size mismatches are never read).
 (def- same-on-disk ((p str) (text str)) -> bool (!fs-ro !try)
-  (let ((st (if (> (len p) 0) (lstat-safe p) nil)))
+  (let ((st (if (parent-ok-p p) (lstat-safe p) nil)))
     (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes)) (= (nth 0 st) (len text))
          (equal (sh/read-file-or p nil) text))))
 
@@ -313,9 +317,9 @@
       ((> (len (env-repo env)) 0) (sh/path-join (env-repo env) "lib"))
       (t ""))))
 
-;; Text of a regular, non-symlink file of at most 16 MiB, or nil.
+;; Text of a regular, non-symlink file (with non-symlink ancestors) of at most 16 MiB, or nil.
 (def- read-capped ((p str)) -> (? str) (!fs-ro !try)
-  (let ((st (if (> (len p) 0) (lstat-safe p) nil)))
+  (let ((st (if (parent-ok-p p) (lstat-safe p) nil)))
     (if (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes))) (sh/read-file-or p nil) nil)))
 
 ;; Text of a regular file (following symlinks for CLI paths/fds) of at most cap bytes, or nil.
@@ -496,6 +500,25 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
           (progn (print "[SKIP] live stdio formatting: alien-fmt not found") t2)
           (check t2 (contains out "\"id\":6,\"result\":[{\"range\"") "live stdio session: formatting edit" cut))))))
 
+;; Verifies read-capped and same-on-disk reject files reached through a symlinked ancestor directory.
+(def- symlink-ancestor-checks ((tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir "alien_lsp_sym")))
+    (if (not (stringp tmp))
+      (check tally nil "symlink-ancestor check: mktemp-dir" "failed")
+      (let* ((real-d (cat tmp "/real"))
+             (link-d (cat tmp "/link"))
+             (real-f (cat real-d "/a.aln"))
+             (link-f (cat link-d "/a.aln"))
+             (_m (sh/mkdir-p real-d))
+             (_w (write-file real-f "(def f () 1)\n"))
+             (_ln (sys-exec (list "/bin/ln" "-s" real-d link-d) ""))
+             (t1 (check tally (equal (read-capped real-f) "(def f () 1)\n") "read-capped reads real file" ""))
+             (t2 (check t1 (same-on-disk real-f "(def f () 1)\n") "same-on-disk matches real file" ""))
+             (t3 (check t2 (null (read-capped link-f)) "read-capped refuses symlinked ancestor" ""))
+             (t4 (check t3 (not (same-on-disk link-f "(def f () 1)\n")) "same-on-disk refuses symlinked ancestor" "")))
+        (sh/rm-rf tmp)
+        t4))))
+
 ;; Self-test entry: pure session, then a live stdio session (compiler diagnostics, formatting) against this binary.
 (def- self-test ((env Env)) -> i64 (!io !fs !exec !try)
   (let* ((o (lsp/session-run (lsp/server-new) (demo-session "file:///tmp/alien-lsp-demo.aln" (demo-text))))
@@ -504,9 +527,10 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
                     "pure session: initialize + documentSymbol" (sub all 0 (min2 300 (len all)))))
          (t2 (check t1 (contains all "Returns x.") "pure session: hover shows the docblock" ""))
          (t3 (check t2 (contains all "\"id\":7,\"result\":null") "pure session: shutdown" ""))
-         (t4 (live-checks env t3)))
-    (print (cat "alien-lsp self-test: " (str (car t4)) " passed, " (str (cdr t4)) " failed"))
-    (if (= (cdr t4) 0) 0 1)))
+         (t4 (live-checks env t3))
+         (t5 (symlink-ancestor-checks t4)))
+    (print (cat "alien-lsp self-test: " (str (car t5)) " passed, " (str (cdr t5)) " failed"))
+    (if (= (cdr t5) 0) 0 1)))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

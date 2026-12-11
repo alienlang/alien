@@ -48,7 +48,7 @@
 ;; and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 (def- xar-t18-aliases (forms (acc map)) -> map
   (if (not (pairp forms)) acc
-    (let* ((f (car forms)) (h (if (pairp f) (car f) nil)) (raw (if (pairp f) (cadr f) nil))
+    (let* ((f (car forms)) (h (if (pairp f) (car f) nil)) (raw (if (and (pairp f) (pairp (cdr f))) (cadr f) nil))
            (name (if (and (pairp raw) (not (eq h 'type)) (not (eq h 'newtype)) (symbolp (car raw))) (car raw) raw)))
       (xar-t18-aliases (cdr forms)
         (cond ((and (eq h 'type) (symbolp name) (pairp (cddr f)))

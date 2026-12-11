@@ -292,7 +292,7 @@
 
 ;; Translate a list of Alien type expressions into Kotlin type strings.
 (def xar-kt-render-type-list (tys kw env stbl tpset acc)
-  (if (null tys)
+  (if (not (pairp tys))
     (reverse acc)
     (xar-kt-render-type-list (cdr tys) kw env stbl tpset
       (cons (xar-kt-render-type-tp (car tys) kw env stbl tpset) acc))))
@@ -645,7 +645,7 @@
 
 ;; Render a list of infix operands in Kotlin with precedence-safe parenthesization.
 (def- xar-kt-render-infix-args (xs env stbl acc)
-  (if (null xs)
+  (if (not (pairp xs))
     (reverse acc)
     (xar-kt-render-infix-args (cdr xs) env stbl (cons (xar-kt-render-infix-arg (car xs) env stbl) acc))))
 

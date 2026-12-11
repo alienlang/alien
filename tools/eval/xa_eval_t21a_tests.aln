@@ -753,6 +753,39 @@
                  (let (((p (P2 (Id any) (Id i64))) (make-p2 (make-id 1) (make-id 2)))) (g p))")
         "Type error: type (id any) does not implement trait w" env))))
 
+;; Part 11: newtype static trait dispatch & pack-dyn through cond/match/if-some/when-some/if-match/when-match.
+(def- xae-test-t21a-traits-ctrl () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (hdr "(newtype Meter i64)
+              (trait (ShowX a) (sx ((x a)) -> str))
+              (impl (ShowX i64) (def sx ((x i64)) -> str (cat \"i:\" (str x))))
+              (impl (ShowX Meter) (def sx ((x Meter)) -> str (cat \"m:\" (str (meter-val x)))))
+              (data BoxM (BM (v Meter)))
+              (data (GBox a) (GB (v a)))
+              (def call-s ((d (dyn ShowX))) -> str (sx d)) "))
+    (and
+      (xae-assert-run "t21a-ctrl-newtype-dispatch"
+        (cat hdr "(def f-cond ((b bool) (m1 Meter) (m2 Meter)) -> str (sx (cond (b m1) (t m2))))
+                  (def f-is ((x (? Meter))) -> str (if-some (m x) (sx m) \"none\"))
+                  (def f-ws ((x (? Meter))) -> (? str) (when-some (m x) (sx m)))
+                  (def f-im ((b BoxM)) -> str (if-match (BM m) b (sx m) \"none\"))
+                  (def f-wm ((b BoxM)) -> (? str) (when-match (BM m) b (sx m)))
+                  (def f-ma ((b BoxM)) -> str (match b ((BM m) (sx m))))
+                  (def f-mg ((b (GBox Meter))) -> str (match b ((GB m) (sx m))))
+                  (def f-me ((k i64) (m1 Meter) (m2 Meter)) -> str (sx (match k (1 m1) (_ m2))))
+                  (def f-pd-c ((b bool) (m1 Meter) (m2 Meter)) -> str (call-s (pack-dyn ShowX (cond (b m1) (t m2)))))
+                  (def f-pd-m ((k i64) (m1 Meter) (m2 Meter)) -> str (call-s (pack-dyn ShowX (match k (1 m1) (_ m2)))))
+                  (let ((m5 (make-meter 5)) (m6 (make-meter 6)))
+                    (list (f-cond t m5 m6) (f-is nil) (f-is m5) (f-ws nil) (f-ws m5)
+                          (f-im (BM m5)) (f-wm (BM m5)) (f-ma (BM m5)) (f-mg (GB m5))
+                          (f-me 1 m5 m6) (f-pd-c t m5 m6) (f-pd-m 2 m5 m6)))")
+        (list "m:5" "none" "m:5" nil "m:5" "m:5" "m:5" "m:5" "m:5" "m:5" "m:5" "m:6")
+        env)
+      (xae-assert-err-msg "t21a-ctrl-match-opt-no-narrow"
+        (cat hdr "(def f ((x (? Meter))) -> str (match x (nil \"none\") (m (sx m)))) (f (make-meter 5))")
+        "Type error: type (? meter) does not implement trait showx"
+        env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
@@ -765,4 +798,5 @@
     (xae-test-t21a-traits-closed)
     (xae-test-t21a-traits-entail)
     (xae-test-t21a-traits-bind)
-    (xae-test-t21a-traits-anyb)))
+    (xae-test-t21a-traits-anyb)
+    (xae-test-t21a-traits-ctrl)))
