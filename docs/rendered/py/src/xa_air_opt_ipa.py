@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -40,8 +40,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -3540,9 +3540,35 @@ def xa_be_x64_ovf_del_overlap(keys, off, m):
         d = al_wrap((k - off))
         return xa_be_x64_ovf_del_overlap(tail(keys), off, (map_del(m, k) if ((d > -8) and (d < 8)) else m))
 
+# Collect all local label definitions `(0 lbl)` in `xs` into map `defs`.
+# local
+def xa_be_x64_ovf_collect_defs(xs, defs):
+    if (xs is None):
+        return defs
+    else:
+        ins = head(xs)
+        return xa_be_x64_ovf_collect_defs(tail(xs), (map_put(defs, nth(1, ins), True) if al_num_eq(head(ins), 0) else defs))
+
+# True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+# local
+def xa_be_x64_r11_ext_clobber_p(tgt, defs):
+    return (
+        stringp(tgt) and
+        (
+            al_bool((not (tgt in defs))) and
+            (
+                al_bool((not al_equal(tgt, "rt_tail_guard"))) and
+                (
+                    al_bool((not al_equal(tgt, "rt_tail_guard_chk"))) and
+                    al_bool((string_find(tgt, "_r11", 0) < 0))
+                )
+            )
+        )
+    )
+
 # True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
 # local
-def xa_be_x64_r11_dead_at_p(xs):
+def xa_be_x64_r11_dead_at_p(xs, defs):
     if (xs is None):
         return None
     else:
@@ -3554,8 +3580,10 @@ def xa_be_x64_r11_dead_at_p(xs):
             return True
         elif ((al_num_eq(op, 4) or al_num_eq(op, 70)) and al_num_eq(nth(1, ins), 11)):
             return True
-        elif (al_num_eq(op, 9) or al_num_eq(op, 7) or al_num_eq(op, 21)):
+        elif al_num_eq(op, 21):
             return True
+        elif (al_num_eq(op, 9) or al_num_eq(op, 7)):
+            return xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs)
         elif (al_num_eq(op, 150) or
             (al_num_eq(op, 1) and (not al_num_eq(nth(2, ins), 11))) or
             (al_num_eq(op, 2) and (not al_num_eq(nth(1, ins), 11)) and (not al_num_eq(nth(2, ins), 11))) or
@@ -3566,7 +3594,7 @@ def xa_be_x64_r11_dead_at_p(xs):
             (al_num_eq(op, 137) and (not al_num_eq(nth(1, ins), 11))) or
             (al_num_eq(op, 31) and (not al_num_eq(nth(1, ins), 11))) or
             (al_num_eq(op, 10) and (not al_num_eq(nth(1, ins), 11)))):
-            return xa_be_x64_r11_dead_at_p(tail(xs))
+            return xa_be_x64_r11_dead_at_p(tail(xs), defs)
         else:
             return None
 
@@ -3593,9 +3621,80 @@ def xa_be_x64_ovf_emit_imm150s(offs, imm, acc):
     else:
         return xa_be_x64_ovf_emit_imm150s(tail(offs), imm, cons([150, head(offs), imm], acc))
 
+# Fail-closed check: true only when `ins` cannot modify `rbp` (reg 5), escape a frame address, or store into `[rbp-k]`.
+# local
+def xa_be_x64_ovf_slot_safe_p(op, ins):
+    u = xa_be_x64_lv_sc_rw_mask(ins, 0)
+    if (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5)):
+        return al_bool((not al_num_eq(nth(1, ins), 5)))
+    elif ((u >= 0) and al_num_eq((u & 32), 0)):
+        return True
+    elif (al_num_eq(op, 75) or
+        al_num_eq(op, 82) or
+        al_num_eq(op, 83) or
+        al_num_eq(op, 85) or
+        al_num_eq(op, 86) or
+        al_num_eq(op, 87) or
+        al_num_eq(op, 88) or
+        al_num_eq(op, 89) or
+        al_num_eq(op, 90) or
+        al_num_eq(op, 91) or
+        al_num_eq(op, 94) or
+        al_num_eq(op, 99) or
+        al_num_eq(op, 100) or
+        al_num_eq(op, 101) or
+        al_num_eq(op, 102) or
+        al_num_eq(op, 116) or
+        al_num_eq(op, 117) or
+        al_num_eq(op, 118) or
+        al_num_eq(op, 119) or
+        al_num_eq(op, 152) or
+        al_num_eq(op, 168) or
+        al_num_eq(op, 179) or
+        al_num_eq(op, 180) or
+        al_num_eq(op, 181) or
+        al_num_eq(op, 184) or
+        al_num_eq(op, 185) or
+        al_num_eq(op, 186) or
+        al_num_eq(op, 191) or
+        al_num_eq(op, 192) or
+        al_num_eq(op, 193) or
+        al_num_eq(op, 194) or
+        al_num_eq(op, 195) or
+        ((op >= 198) and (op <= 206)) or
+        al_num_eq(op, 208) or
+        al_num_eq(op, 209) or
+        ((op >= 212) and (op <= 226))):
+        return True
+    elif (al_num_eq(op, 79) or
+        al_num_eq(op, 81) or
+        al_num_eq(op, 92) or
+        al_num_eq(op, 95) or
+        al_num_eq(op, 97) or
+        al_num_eq(op, 114)):
+        return al_bool((not al_num_eq(nth(2, ins), 5)))
+    elif (al_num_eq(op, 57) or
+        al_num_eq(op, 58) or
+        al_num_eq(op, 63) or
+        al_num_eq(op, 64) or
+        al_num_eq(op, 65) or
+        al_num_eq(op, 66) or
+        al_num_eq(op, 67) or
+        al_num_eq(op, 80) or
+        al_num_eq(op, 84) or
+        al_num_eq(op, 93) or
+        al_num_eq(op, 137) or
+        al_num_eq(op, 138) or
+        al_num_eq(op, 183) or
+        al_num_eq(op, 207) or
+        al_num_eq(op, 238)):
+        return al_bool((not al_num_eq(nth(1, ins), 5)))
+    else:
+        return None
+
 # Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 # local
-def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, reg_m, slot_m, acc, chg):
+def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, defs, reg_m, slot_m, acc, chg):
     if (xs is None):
         return cons((reverse(acc) if al_truthy(chg) else None), chg)
     else:
@@ -3610,10 +3709,10 @@ def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, reg_m, slot_m, acc, chg):
             tk = xa_be_x64_ovf_take_r11_tcstores(r1, None)
             offs = head(tk)
             rest = tail(tk)
-            if (pairp(offs) and al_truthy(xa_be_x64_r11_dead_at_p(rest))):
-                return xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), True)
+            if (pairp(offs) and al_truthy(xa_be_x64_r11_dead_at_p(rest, defs))):
+                return xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), True)
             else:
-                return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+                return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
         elif (al_num_eq(op, 142) and
             al_num_eq(nth(1, ins), 5) and
             (nth(2, ins) < 0) and
@@ -3622,7 +3721,7 @@ def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, reg_m, slot_m, acc, chg):
             imm = nth(3, ins)
             sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
             sm1 = (map_put(sm0, off, imm) if al_truthy(xa_be_x64_ovf_i32_p(imm)) else sm0)
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
         elif (al_num_eq(op, 3) and
             al_num_eq(nth(1, ins), 5) and
             (nth(2, ins) < 0) and
@@ -3631,58 +3730,33 @@ def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, reg_m, slot_m, acc, chg):
             src = nth(3, ins)
             sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
             sm1 = (map_put(sm0, off, reg_m.get(src)) if (src in reg_m) else sm0)
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
         elif (al_num_eq(op, 4) and (not al_num_eq(nth(1, ins), 4)) and (not al_num_eq(nth(1, ins), 5))):
             r = nth(1, ins)
             imm = nth(2, ins)
             rm1 = (map_put(reg_m, r, imm) if al_truthy(xa_be_x64_ovf_i32_p(imm)) else map_del(reg_m, r))
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, rm1, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, cons(ins, acc), chg)
         elif (al_num_eq(op, 163) and
             al_num_eq(nth(1, ins), nth(2, ins)) and
             (not al_num_eq(nth(1, ins), 4)) and
             (not al_num_eq(nth(1, ins), 5))):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
-        elif (al_num_eq(op, 0) or
-            al_num_eq(op, 5) or
-            al_num_eq(op, 6) or
-            al_num_eq(op, 7) or
-            al_num_eq(op, 8) or
-            al_num_eq(op, 9) or
-            al_num_eq(op, 21) or
-            al_num_eq(op, 53) or
-            al_num_eq(op, 59) or
-            al_num_eq(op, 60) or
-            al_num_eq(op, 18) or
-            al_num_eq(op, 19) or
-            al_num_eq(op, 20)):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, {}, cons(ins, acc), chg)
-        elif (((al_num_eq(op, 39) or
-                    al_num_eq(op, 136) or
-                    al_num_eq(op, 144) or
-                    al_num_eq(op, 96) or
-                    al_num_eq(op, 98) or
-                    al_num_eq(op, 115) or
-                    al_num_eq(op, 3) or
-                    al_num_eq(op, 142)) and
-                al_num_eq(nth(1, ins), 5)) or
-            ((al_num_eq(op, 41) or
-                    al_num_eq(op, 43) or
-                    al_num_eq(op, 45) or
-                    al_num_eq(op, 188) or
-                    al_num_eq(op, 211)) and
-                (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)))):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, {}, cons(ins, acc), chg)
-        elif (al_num_eq(op, 71) or al_num_eq(op, 150) or al_num_eq(op, 3) or al_num_eq(op, 142)):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+        elif (al_num_eq(op, 71) or
+            al_num_eq(op, 150) or
+            ((al_num_eq(op, 3) or al_num_eq(op, 142)) and (not al_num_eq(nth(1, ins), 5)))):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, cons(ins, acc), chg)
+        elif al_truthy(xa_be_x64_ovf_slot_safe_p(op, ins)):
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, slot_m, cons(ins, acc), chg)
         else:
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, {}, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, {}, cons(ins, acc), chg)
 
 # Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
 def xa_be_x64_fwd_imm_ovf_stores(ir, safe_slot_min):
     if ((ir is None) or (safe_slot_min >= 0)):
         return ir
     else:
-        r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, {}, {}, None, None)
+        defs = xa_be_x64_ovf_collect_defs(ir, {})
+        r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, {}, {}, None, None)
         if al_truthy(tail(r)):
             return head(r)
         else:
@@ -3843,7 +3917,7 @@ def xa_be_x64_tc_ovf_cfg_build(xs, cur_lbl, defs, succs_m):
                 else succs_m
             )
             return xa_be_x64_tc_ovf_cfg_build(r1, None, defs, sm1)
-        elif (al_num_eq(op, 21) or al_num_eq(op, 75) or al_num_eq(op, 9)):
+        elif (al_num_eq(op, 21) or al_num_eq(op, 9)):
             return xa_be_x64_tc_ovf_cfg_build(r1, None, defs, succs_m)
         else:
             return xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, succs_m)
@@ -3971,8 +4045,6 @@ def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
             al_num_eq(op, 10) or
             al_num_eq(op, 22) or
             al_num_eq(op, 28) or
-            al_num_eq(op, 31) or
-            al_num_eq(op, 137) or
             al_num_eq(op, 150) or
             al_num_eq(op, 71) or
             al_num_eq(op, 18) or
@@ -3987,7 +4059,8 @@ def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
             al_num_eq(op, 16) or
             al_num_eq(op, 70) or
             ((op >= 23) and (op <= 27)) or
-            ((op >= 32) and (op <= 36)) or
+            ((op >= 31) and (op <= 36)) or
+            al_num_eq(op, 137) or
             al_num_eq(op, 163)):
             return xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_del(reg_m, nth(1, ins)), slot_m)
         else:
@@ -3995,7 +4068,7 @@ def xa_be_x64_tc_ovf_find_slots(xs, ref_lbls, wr_cnt, bad_slot, reg_m, slot_m):
 
 # Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 # local
-def xa_be_x64_tc_ovf_rewrite(xs, slot_m, acc):
+def xa_be_x64_tc_ovf_rewrite(xs, slot_m, defs, acc):
     if (xs is None):
         return reverse(acc)
     else:
@@ -4016,14 +4089,14 @@ def xa_be_x64_tc_ovf_rewrite(xs, slot_m, acc):
                         )
                     )
             )(head(r1))) and
-            al_truthy(xa_be_x64_r11_dead_at_p(tail(r1)))):
-            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+            al_truthy(xa_be_x64_r11_dead_at_p(tail(r1), defs))):
+            return xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
         elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and (nth(2, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, acc)
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
         elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) in slot_m)):
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons([70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         else:
-            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(ins, acc))
+            return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
 
 # Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
 def xa_be_x64_tc_ovf_leaf_fwd(ir):
@@ -4043,7 +4116,7 @@ def xa_be_x64_tc_ovf_leaf_fwd(ir):
                 if al_num_eq(al_len(slot_m), 0):
                     return ir
                 else:
-                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, None)
+                    return xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
 
 # Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
 # local
@@ -4184,11 +4257,15 @@ def xa_air_ipa_fix_op_p(opnd, blks, vt, inc_m, fuel: int):
             eds = inc_m.get(xa_air_blk_name(blk))
             return (
                 (
-                    xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
-                    if pairp(eds)
+                    (
+                        xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
+                        if pairp(eds)
+                        else None
+                    )
+                    if (pos >= 0)
                     else None
                 )
-                if (pos >= 0)
+                if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))
                 else None
             )
         else:
