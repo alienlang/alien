@@ -21,9 +21,14 @@
     (if (or (<= n 0) (= (mod n 2) 0)) (r/Err "ntheory: Jacobi denominator must be positive odd")
       (r/Ok (p/jacobi-odd a n))))
 
-  ;; Separate the two-adic contribution from the odd Jacobi factor.
+  ;; Separate the two-adic contribution from the odd Jacobi factor using hardware i64-ctz on fixnum n.
   (def- kronecker-positive ((a int) (n int) (s int)) -> int
     (cond
+      ((and (fixnump n) (fx> n 0) (fx= (fxand n 1) 0))
+       (if (= (mod a 2) 0) 0
+         (let* ((tz (i64-ctz n)) (b (p/floor-mod a 8))
+                (s1 (if (and (fx= (fxand tz 1) 1) (or (= b 3) (= b 5))) (- 0 s) s)))
+           (* s1 (p/jacobi-odd a (fxshr n tz))))))
       ((= (mod n 2) 1) (* s (p/jacobi-odd a n)))
       ((= (mod a 2) 0) 0)
       (t
@@ -36,9 +41,13 @@
       ((< n 0) (kronecker-positive a (- 0 n) (if (< a 0) -1 1)))
       (t (kronecker-positive a n 1))))
 
-  ;; Tonelli-Shanks halves the even part of p-1 until the odd part remains.
+  ;; Tonelli-Shanks halves the even part of p-1 until the odd part remains (one i64-ctz on fixnums).
   (def- odd-part ((n int) (e int)) -> (pair int int)
-    (if (= (mod n 2) 0) (odd-part (/ n 2) (+ e 1)) (cons n e)))
+    (cond
+      ((and (fixnump n) (fx> n 0))
+       (let ((tz (i64-ctz n))) (cons (fxshr n tz) (+ e tz))))
+      ((= (mod n 2) 0) (odd-part (/ n 2) (+ e 1)))
+      (t (cons n e))))
 
   ;; Least i with t^(2^i)=1 under a proven bound; -1 detects inconsistent state.
   (def- order-two ((x int) (p0 int) (i int) (m int)) -> int

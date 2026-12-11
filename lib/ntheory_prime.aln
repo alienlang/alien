@@ -50,16 +50,30 @@
   (def floor-mod ((a int) (m int)) -> int
     (if (<= m 0) 0 (let ((b (mod a m))) (if (< b 0) (+ b m) b))))
 
-  ;; Euclid uses nonnegative remainders after normalizing the original operands.
+  ;; Euclid remainder loop on fixnums (a, b >= 0).
+  (def- gcd-euclid-fx ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-euclid-fx b (fxmod a b))))
+
+  ;; Fixnum GCD stripping shared powers of two via i64-ctz only when both operands are even.
+  (def- gcd-fx ((a i64) (b i64)) -> i64
+    (cond
+      ((fx= a 0) b)
+      ((fx= b 0) a)
+      ((fx= (fxand (fxor a b) 1) 0)
+       (let* ((ta (i64-ctz a)) (tb (i64-ctz b)) (tz (if (fx< ta tb) ta tb)))
+         (fxshl (gcd-euclid-fx (fxshr a ta) (fxshr b tb)) tz)))
+      (t (gcd-euclid-fx a b))))
+
+  ;; Euclid on exact integers (a, b >= 0), switching to binary Stein GCD once both fit in fixnums.
   (def- gcd-loop ((a int) (b int)) -> int
-    (if (= b 0) a (gcd-loop b (mod a b))))
+    (cond ((= b 0) a) ((and (fixnump a) (fixnump b)) (gcd-fx a b)) (t (gcd-loop b (mod a b)))))
 
   ;; Return the nonnegative greatest common divisor, including gcd(0,0)=0.
   (def int-gcd ((a int) (b int)) -> int (gcd-loop (int-abs a) (int-abs b)))
 
-  ;; Consume sixty bits at once while a BigInt is too large to shift as a fixnum.
+  ;; Consume sixty bits at once while a BigInt is too large to shift; finish fixnums in one hardware i64-clz.
   (def- bits-loop ((a int) (n int)) -> int
-    (cond ((= a 0) n) ((fixnump a) (bits-loop (fxshr a 1) (+ n 1)))
+    (cond ((= a 0) n)
+      ((fixnump a) (+ n (fx- 64 (i64-clz a))))
       (t (bits-loop (/ a 1152921504606846976) (+ n 60)))))
 
   ;; Return the bit length of the magnitude (zero has no significant bits).
@@ -91,6 +105,27 @@
       (t (pow-mod-small (fxmod (fx* a a) m) (fxshr n 1) m
            (if (fx= (fxand n 1) 0) acc (fxmod (fx* a acc) m))))))
 
+  ;; Newton iteration for -m^-1 mod 2^60 (odd m).
+  (def- mont-inv-loop ((m i64) (x i64) (k i64)) -> i64
+    (if (fx= k 0) x (mont-inv-loop m (fx* x (fx- 2 (fx* m x))) (fx- k 1))))
+
+  ;; Montgomery product (a * b / 2^60) mod m in [0, m) for odd m < 2^58 and a, b in [0, m).
+  (def- mont-mul ((a i64) (b i64) (m i64) (inv i64)) -> i64
+    (let* ((ab (fx* a b))
+           (q (fxand (fx* inv ab) 1152921504606846975))
+           (r (fx+ (fx- (fxmulhi a b) (fxshr (fx- 0 (fxand ab 1152921504606846975)) 60)) (fxmulhi q m))))
+      (cond
+        ((fx>= r m) (fx- r m))
+        ((fx< r 0) (fx+ r m))
+        (t r))))
+
+  ;; Montgomery modular exponentiation for odd fixnum m < 2^58 (zero BigInt allocations in Miller-Rabin).
+  (def- pow-mod-mont ((a i64) (n i64) (m i64) (inv i64) (acc i64)) -> i64
+    (cond ((fx= n 0) (mont-mul acc 1 m inv))
+      ((fx= n 1) (mont-mul (mont-mul acc a m inv) 1 m inv))
+      (t (pow-mod-mont (mont-mul a a m inv) (fxshr n 1) m inv
+           (if (fx= (fxand n 1) 0) acc (mont-mul acc a m inv))))))
+
   ;; Wide modular squares are exact even when the product cannot fit in a machine word.
   (def- pow-mod-loop ((a int) (n int) (m int) (acc int)) -> int
     (cond ((= n 0) acc) ((= n 1) (mod (* a acc) m))
@@ -100,12 +135,32 @@
   (def pow-mod ((a int) (n int) (m int)) -> int
     (if (or (<= m 1) (< n 0)) 0
       (let ((v (floor-mod a m)))
-        (if (and (fixnump m) (fx<= m 1073741824) (fixnump n) (fixnump v))
-          (pow-mod-small v n m 1) (pow-mod-loop v n m 1)))))
+        (cond
+          ((and (fixnump m) (fx<= m 1073741823) (fixnump n) (fixnump v))
+           (pow-mod-small v n m 1))
+          ((and (fixnump m) (fx< m 288230376151711744) (fx= (fxand m 1) 1) (fixnump n) (fixnump v))
+           (let* ((inv (fxand (fx- 0 (mont-inv-loop m m 5)) 1152921504606846975))
+                  (one (mod 1152921504606846976 m))
+                  (am (mod (* v one) m)))
+             (if (and (fixnump one) (fixnump am))
+               (pow-mod-mont am n m inv one)
+               (pow-mod-loop v n m 1))))
+          (t (pow-mod-loop v n m 1))))))
 
-  ;; Remove factors of two and apply quadratic reciprocity to the odd part.
+  ;; Fixnum Jacobi loop removing all factors of two in one hardware i64-ctz.
+  (def- jacobi-fx ((a i64) (n i64) (s i64)) -> i64
+    (if (fx= a 0) (if (fx= n 1) s 0)
+      (let* ((tz (i64-ctz a))
+             (a1 (fxshr a tz))
+             (j (fxand n 7))
+             (s1 (if (and (fx= (fxand tz 1) 1) (or (fx= j 3) (fx= j 5))) (fx- 0 s) s))
+             (s2 (if (and (fx= (fxand a1 3) 3) (fx= (fxand n 3) 3)) (fx- 0 s1) s1)))
+        (jacobi-fx (fxmod n a1) a1 s2))))
+
+  ;; Remove factors of two and apply quadratic reciprocity to the odd part (fixnum fast path via i64-ctz).
   (def- jacobi-loop ((a int) (n int) (s int)) -> int
     (cond ((= a 0) (if (= n 1) s 0))
+      ((and (fixnump a) (fixnump n) (fixnump s)) (jacobi-fx a n s))
       ((= (mod a 2) 0)
        (let ((j (mod n 8))) (jacobi-loop (/ a 2) n (if (or (= j 3) (= j 5)) (- 0 s) s))))
       (t (jacobi-loop (mod n a) a (if (and (= (mod a 4) 3) (= (mod n 4) 3)) (- 0 s) s)))))
@@ -114,9 +169,13 @@
   (def jacobi-odd ((a int) (n int)) -> int
     (if (or (<= n 0) (= (mod n 2) 0)) 0 (jacobi-loop (floor-mod a n) n 1)))
 
-  ;; Return the odd component of n and its power-of-two valuation.
+  ;; Return the odd component of n and its power-of-two valuation (one hardware i64-ctz on fixnums).
   (def- split-twos ((n int) (s i64)) -> (pair int i64)
-    (if (= (mod n 2) 0) (split-twos (/ n 2) (fx+ s 1)) (cons n s)))
+    (cond
+      ((and (fixnump n) (fx> n 0))
+       (let ((tz (i64-ctz n))) (cons (fxshr n tz) (fx+ s tz))))
+      ((= (mod n 2) 0) (split-twos (/ n 2) (fx+ s 1)))
+      (t (cons n s))))
 
   ;; Only a square root of unity equal to -1 can rescue an initial nontrivial residue.
   (def- mr-squares? ((x int) (n int) (left i64)) -> bool
@@ -290,10 +349,8 @@
                (tail (edge-bits (fx* (fx+ base last) 30) lo hi 0 (u8-vec-ref v last))))
           (u8-vec-set (u8-vec-set v 0 first) last tail)))))
 
-  ;; Count the marked bits using byte-sized parallel sums.
-  (def- pop8 ((v i64)) -> i64
-    (let* ((a (fx- v (fxand (fxshr v 1) 85))) (b (fx+ (fxand a 51) (fxand (fxshr a 2) 51))))
-      (fxand (fx+ b (fxshr b 4)) 15)))
+  ;; Count the marked bits using hardware i64-popcnt.
+  (def- pop8 ((v i64)) -> i64 (i64-popcnt v))
 
   ;; Count the surviving residues in a clipped segment.
   (def- segment-count ((v u8-vec) (i i64) (k i64)) -> i64
@@ -438,28 +495,33 @@
              (k (fx- (u8-vec-len v1) (ix (u8-vec-sum v1)))))
         (fast-count w v1 (fx+ b0 n) lanes (fx+ sum k)))))
 
-  ;; Packs flag lanes i..i+7 into bits 0..7. A macro keeps the loads in the caller's counted loop.
+  ;; Packs four 0/1 flag lanes at v[i..i+3] into bits 0..3 using one 32-bit LE load and SWAR multiply.
+  (defmacro flags4 (v i)
+    `(fxand (fxshr (fx* (u8-vec-u32-at ,v ,i) 16909320) 24) 15))
+
+  ;; Packs eight 0/1 flag lanes at v[i..i+7] into bits 0..7 with two 32-bit LE loads instead of eight byte loads.
   (defmacro flags8 (v i)
     `(let ((i# ,i))
-       (fxor (fxor (fxor (u8-vec-ref ,v i#) (fxshl (u8-vec-ref ,v (fx+ i# 1)) 1))
-                   (fxor (fxshl (u8-vec-ref ,v (fx+ i# 2)) 2) (fxshl (u8-vec-ref ,v (fx+ i# 3)) 3)))
-             (fxor (fxor (fxshl (u8-vec-ref ,v (fx+ i# 4)) 4) (fxshl (u8-vec-ref ,v (fx+ i# 5)) 5))
-                   (fxor (fxshl (u8-vec-ref ,v (fx+ i# 6)) 6) (fxshl (u8-vec-ref ,v (fx+ i# 7)) 7))))))
+       (fxor (flags4 ,v i#) (fxshl (flags4 ,v (fx+ i# 4)) 4))))
 
-  ;; SWAR population count of a 32-bit value.
-  (defmacro pop32 (x)
-    `(let* ((a# ,x) (b# (fx- a# (fxand (fxshr a# 1) 1431655765)))
-            (c# (fx+ (fxand b# 858993459) (fxand (fxshr b# 2) 858993459))) (d# (fxand (fx+ c# (fxshr c# 4)) 252645135)))
-       (fxand (fxshr (fx* d# 16843009) 24) 255)))
+  ;; Single-pass sieving into packed 32-candidate masks ms[0..tot-words), returning exact prime count in ms[tot-words].
+  (def- fast-sieve-all ((w Wheel) (v !u8-vec) (ms !i64-vec) (b0 i64) (doff i64) (lanes i64) (sum i64) (tot-words i64)) -> !i64-vec
+    (if (or (fx>= b0 (wheel-end w)) (fx> sum lanes))
+      (i64-vec-set ms tot-words sum)
+      (let* ((n (span b0 (wheel-end w) (wheel-seg w)))
+             ((v1 !u8-vec) (seg-flags w v b0 n))
+             (ng (fx/ (fx+ n 3) 4))
+             ((m1 !i64-vec) (seg-masks-into v1 0 ng (fx* 8 (wheel-slack w)) doff sum tot-words ms))
+             (sum1 (i64-vec-ref m1 tot-words)))
+        (fast-sieve-all w v1 m1 (fx+ b0 n) (fx+ doff ng) lanes sum1 tot-words))))
 
-  ;; Composite masks of 32 candidates (four wheel bytes) from flag lane s + 32g into lane g of ms, for g < ng; lane
-  ;; ng then holds the count of unmarked candidates. Lanes past a short segment are slack, hence marked.
-  (def- seg-masks ((v &u8-vec) (g i64) (ng i64) (s i64) (c i64) (ms !i64-vec)) -> !i64-vec
-    (if (fx>= g ng) (i64-vec-set ms ng c)
+  ;; Packs 32-candidate composite masks for one segment into ms[doff..doff+ng) and writes running prime sum to ms[tot-words].
+  (def- seg-masks-into ((v &u8-vec) (g i64) (ng i64) (s i64) (doff i64) (c i64) (tot-words i64) (ms !i64-vec)) -> !i64-vec
+    (if (fx>= g ng) (i64-vec-set ms tot-words c)
       (let* ((b (fx+ s (fx* 32 g)))
              (m (fxor (fxor (flags8 v b) (fxshl (flags8 v (fx+ b 8)) 8))
                   (fxor (fxshl (flags8 v (fx+ b 16)) 16) (fxshl (flags8 v (fx+ b 24)) 24)))))
-        (seg-masks v (fx+ g 1) ng s (fx+ c (fx- 32 (pop32 m))) (i64-vec-set ms g m)))))
+        (seg-masks-into v (fx+ g 1) ng s doff (fx+ c (fx- 32 (i64-popcnt m))) tot-words (i64-vec-set ms (fx+ doff g) m)))))
 
   ;; Emits each group's unmarked candidates in ascending order, x being the group's first integer: the lowest set
   ;; bit's de Bruijn hash indexes the table of 30 (b >> 3) + r_(b & 7) for bit b.
@@ -472,11 +534,24 @@
                                                  101 47 71 23 43 19 41 37) (fxand (fxshr (fx* bit 125613361) 27) 31))))
              ms g ng x (fx+ at0 1) (fxxor live bit))))))
 
-  ;; Emission pass: rebuilds each segment as the counting pass did and writes its primes at the counted offset.
+  ;; Emits all cached segments from ms without re-sieving a single prime cycle.
+  (def- emit-cached-segs ((w Wheel) (ms &i64-vec) (out (!vec int)) (b0 i64) (doff i64) (at0 i64)) -> (vec int)
+    (if (fx>= b0 (wheel-end w)) out
+      (let* ((n (span b0 (wheel-end w) (wheel-seg w))) (ng (fx/ (fx+ n 3) 4)))
+        (emit-cached-segs w ms
+          (emit-masks out ms doff (fx+ doff ng) (fx- (fx* 30 b0) 120) at0 0)
+          (fx+ b0 n) (fx+ doff ng) (count-cached-range ms doff (fx+ doff ng) at0)))))
+
+  ;; Counts surviving primes across ms[g..end) using hardware i64-popcnt.
+  (def- count-cached-range ((ms &i64-vec) (g i64) (end i64) (acc i64)) -> i64
+    (if (fx>= g end) acc
+      (count-cached-range ms (fx+ g 1) end (fx+ acc (fx- 32 (i64-popcnt (i64-vec-ref ms g)))))))
+
+  ;; Two-pass emission fallback when the cached mask vector would exceed lanes.
   (def- fast-fill ((w Wheel) (v !u8-vec) (ms !i64-vec) (out (!vec int)) (b0 i64) (at0 i64)) -> (vec int)
     (if (fx>= b0 (wheel-end w)) out
       (let* ((n (span b0 (wheel-end w) (wheel-seg w))) ((v1 !u8-vec) (seg-flags w v b0 n)) (ng (fx/ (fx+ n 3) 4))
-             ((m1 !i64-vec) (seg-masks v1 0 ng (fx* 8 (wheel-slack w)) 0 ms)) (k (i64-vec-ref m1 ng))
+             ((m1 !i64-vec) (seg-masks-into v1 0 ng (fx* 8 (wheel-slack w)) 0 0 ng ms)) (k (i64-vec-ref m1 ng))
              ((o2 (!vec int)) (emit-masks out m1 0 ng (fx- (fx* 30 b0) 120) at0 0)))
         (fast-fill w v1 m1 o2 (fx+ b0 n) (fx+ at0 k)))))
 
@@ -498,7 +573,12 @@
     (if (fx>= o (i32-vec-len off)) off
       (fill-off (i32-vec-set off o (cycle-offset (i32-vec-ref cp (fxshr o 3)) (fxand o 7))) cp (fx+ o 1))))
 
-  ;; Sets up both passes over one reused flag buffer and mask vector.
+  ;; Total 32-candidate mask words needed across all segments of [base, end).
+  (def- total-mask-words ((base i64) (end i64) (seg i64) (acc i64)) -> i64
+    (if (fx>= base end) acc
+      (let ((n (span base end seg))) (total-mask-words (fx+ base n) end seg (fx+ acc (fx/ (fx+ n 3) 4))))))
+
+  ;; Sets up single-pass cached-mask sieving (cuts cyc8 work in half) when mask words fit within lanes, else two-pass.
   (def- sieve-fast ((ps i32-vec) (lo i64) (low i64) (hi i64) (base i64) (end i64) (lanes i64) (tiny i64))
     -> (r/Result (vec int) str)
     (let* ((nc (fx- (cycle-end ps 3) 3)) (ncyc (if (fx< nc 0) 0 nc))
@@ -509,10 +589,16 @@
            (w (make-wheel ps cp rcp off (fx+ ncyc 3) slack seg (bytes-from-tvec (u8-vec-make (fx* 8 slack) 1) 0 (fx* 8 slack))
                 (bytes-from-tvec (u8-vec-make size 1) 0 size) (bytes-from-tvec (u8-vec-make (fx* 8 seg) 0) 0 (fx* 8 seg))
                 low hi end))
-           (n (fast-count w (u8-vec-make size 1) base lanes tiny)))
-      (if (fx> n lanes) (r/Err "ntheory: sieve result limit")
-        (r/Ok (fast-fill w (u8-vec-make size 1) (i64-vec-make (fx+ (fx/ seg 4) 1) 0) (small-fill '(2 3 5) lo hi 0 (vec-make n 0))
-                base tiny)))))
+           (tot-w (total-mask-words base end seg 0)))
+      (if (fx<= (fx+ tot-w 1) lanes)
+        (let* (((ms !i64-vec) (fast-sieve-all w (u8-vec-make size 1) (i64-vec-make (fx+ tot-w 1) 0) base 0 lanes tiny tot-w))
+               (n (i64-vec-ref ms tot-w)))
+          (if (fx> n lanes) (r/Err "ntheory: sieve result limit")
+            (r/Ok (emit-cached-segs w ms (small-fill '(2 3 5) lo hi 0 (vec-make n 0)) base 0 tiny))))
+        (let ((n (fast-count w (u8-vec-make size 1) base lanes tiny)))
+          (if (fx> n lanes) (r/Err "ntheory: sieve result limit")
+            (r/Ok (fast-fill w (u8-vec-make size 1) (i64-vec-make (fx+ (fx/ seg 4) 1) 0) (small-fill '(2 3 5) lo hi 0 (vec-make n 0))
+                    base tiny)))))))
 
   ;; Base and output bounds are checked before their respective allocations.
   (def- sieve-checked ((lo i64) (hi i64) (lanes i64)) -> (r/Result (vec int) str)
