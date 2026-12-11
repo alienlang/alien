@@ -46,9 +46,9 @@
   (let* ((src (read-file "lib/ml/cuda_moe_gate_dispatch.aln"))
          (allk (append (mgd/mgd-all-kernels-for "sm_80") (mgd/mgd-all-kernels-for "sm_90"))))
     (assert-true "0 !dyn in lib" (fx= (count-sub src "!dyn") 0))
-    (assert-true "20 PTX modules" (fx= (len allk) 20))
+    (assert-true "24 PTX modules" (fx= (len allk) 24))
     (chk-ptx-list! allk)
-    (print "[PASS] Gate 1a: ml.cuda_moe_gate_dispatch pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 20 PTX)\n")
+    (print "[PASS] Gate 1a: ml.cuda_moe_gate_dispatch pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 24 PTX)\n")
     t))
 
 (def- run-gate-1b! () -> bool (!io)
@@ -102,7 +102,7 @@
         (ptxas-chk-list! ptxas tmpd "sm_90" k90)
         (ptxas-chk-list! ptxas tmpd "sm_100" k90)
         (sh/exec-cmd (list "rm" "-rf" tmpd) "")
-        (print "[PASS] Gate 1c: 10 kernels x 4 arches (40 compiles) ptxas -v 0-stack/0-spill/0-warn\n")
+        (print "[PASS] Gate 1c: 12 kernels x 4 arches (48 compiles) ptxas -v 0-stack/0-spill/0-warn\n")
         t))))
 
 ;; Live GPU helpers

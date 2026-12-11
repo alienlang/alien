@@ -1,0 +1,36 @@
+{
+  "benchmark": "m40_cuda_moe_gate_dispatch",
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "cuda": "12.8.1",
+  "pytorch_baseline": "2.8.0+cu128 (eager, stable argsort + bincount + softmax + topk)",
+  "alien_mode": "pure-alien --caps none, cgraph=1, S=64 parallel 0-atomic histogram/prefix/slot_map + 128-bit v4.u32 permute",
+  "dtype": "bf16",
+  "certification": {
+    "ptxas": "48/48 PASS (sm_80/86/90/100, 0 errors, 0 warnings, 0 stack, 0 spills)",
+    "live_a100": "M40_CUDA_MOE_GATE_DISPATCH_PASS",
+    "compute_sanitizer": "memcheck=0, racecheck=0, synccheck=0"
+  },
+  "shapes": [
+    {
+      "name": "Mixtral_N4096_D4096_E8_K2",
+      "N": 4096, "D": 4096, "E": 8, "K": 2,
+      "alien_us": 295.0,
+      "pytorch_us": 487.0,
+      "speedup_vs_pytorch": 1.65
+    },
+    {
+      "name": "RecSys_N4096_D1024_E16_K2",
+      "N": 4096, "D": 1024, "E": 16, "K": 2,
+      "alien_us": 181.1,
+      "pytorch_us": 468.2,
+      "speedup_vs_pytorch": 2.59
+    },
+    {
+      "name": "QwenMoE_N4096_D2048_E64_K4",
+      "N": 4096, "D": 2048, "E": 64, "K": 4,
+      "alien_us": 469.3,
+      "pytorch_us": 486.1,
+      "speedup_vs_pytorch": 1.04
+    }
+  ]
+}
