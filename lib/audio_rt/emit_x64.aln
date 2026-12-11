@@ -1009,9 +1009,10 @@
            (b28 (enc/x-mov-mr b27 0 (enc/RSP) (fx+ tmp-off 48) (enc/RAX)))
            (b29 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rm b28 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 44)) 0 0 (enc/RAX) (enc/RCX))
                               0 (enc/RSP) (fx+ tmp-off 52) (enc/RAX)))
-           ;; 3+4. Exact 0-ULP interchanged `SFor`, cascade-stage wavefront, OR general hoisted + frame-loop segment
+           ;; 3+4. Exact 0-ULP interchanged `SFor`, cascade-stage wavefront, bulk YMM readout, OR general hoisted + frame-loop segment
            (sfi-hit (try-sfi p))
            (cas-hit (if (null sfi-hit) (vec/x64-try-cascade p) nil))
+           (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
            (rseg
              (cond
                ((not (null sfi-hit))
@@ -1033,6 +1034,10 @@
                     (cons (enc/buf-def-lbl (car rg) l-dn) (cdr rg)))
                   (vec/emit-x64-cas-seg b29 p cas-hit eval-base loc-base out-base tmp-off
                                         out-map dmap (cdr rev) stride pin-p)))
+               ((not (null ro-hit))
+                (let* ((bro (vec/emit-x64-bulk-readout b29 p ro-hit tmp-off))
+                       (bper (emit-seg-bulk-periodic bro p sts (sc/program-step-wires p) tmp-off 0 0 0 nb)))
+                  (cons bper (cdr rev))))
                (t
                 (emit-gen-seg b29 p sts nb eval-base loc-base out-base tmp-off
                               out-map xf-map dmap ctx-io (cdr rev) stride pin-p))))
