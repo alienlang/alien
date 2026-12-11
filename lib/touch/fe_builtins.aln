@@ -158,7 +158,7 @@
   ;; Pack constant Layout v2 flags (wrap 0..2, align-content 0..5, rtl 0..1) or -1 on range error.
   (def pack-layout-flags-const ((w i64) (ac i64) (r i64)) -> i64
     (if (and (>= w 0) (<= w 2) (>= ac 0) (<= ac 5) (>= r 0) (<= r 1))
-      (+ w (+ (* ac 4) (* r 32)))
+      (fx+ w (fx+ (fx* ac 4) (fx* r 32)))
       -1))
 
   ;; Return true iff symbol name is a supported ui.aln constructor.

@@ -15,7 +15,7 @@
   ;; Pack bytes and ops in one fixnum so the sizing walk needs no accumulator
   ;; allocations. Check after each addition, well before the op field can carry.
   (def reset-cost ((bytes i64) (ops i64)) -> i64
-    (+ (fxshl bytes 20) ops))
+    (fx+ (fxshl bytes 20) ops))
 
   ;; Reject a reset budget that requires the exact encoder to decide the error.
   (def reset-cost-fits? ((cost i64)) -> bool
@@ -33,7 +33,7 @@
                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
           (if (not (p/am-profile-prop-i32-p profile pid))
             -1
-            (let ((na (+ acc (reset-cost 11 1))))
+            (let ((na (fx+ acc (reset-cost 11 1))))
               (if (reset-cost-fits? na) (dry-run-props-i32 profile (cdr ps) na) -1)))
           (dry-run-props-i32 profile (cdr ps) acc)))))
 
@@ -49,7 +49,7 @@
         (if (or (and is-tf (= pid (p/AM-PROP-TEXT))) (> slen 0))
           (if (or (not (p/am-profile-prop-str-p profile pid)) (> slen 65535))
             -1
-            (let ((na (+ acc (reset-cost (+ 9 slen) 1))))
+            (let ((na (fx+ acc (reset-cost (fx+ 9 slen) 1))))
               (if (reset-cost-fits? na) (dry-run-props-str profile (cdr ps) is-tf na) -1)))
           (dry-run-props-str profile (cdr ps) is-tf acc)))))
 
@@ -60,7 +60,7 @@
       ((or (null bs) (< acc 0)) acc)
       ((= (ui/eventbind-handler-id (car bs)) 0) (dry-run-binds profile (cdr bs) acc))
       ((not (p/am-profile-event-admitted-p profile (ui/eventbind-ev-kind (car bs)))) -1)
-      (t (let ((na (+ acc (reset-cost 10 1))))
+      (t (let ((na (fx+ acc (reset-cost 10 1))))
            (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1)))))
 
   ;; Dry-run count and validate one LayoutNode subtree into packed (bytes << 20 | ops), or -1.
@@ -84,12 +84,12 @@
                  ;; CREATE (6) and SET_FRAME (21), plus INSERT_CHILD (13).
                  ;; Budget both synthetic TEXT_REV (11) and empty TEXT (9) on
                  ;; fields; duplicate prop IDs can only reduce the wire cost.
-                 (base-add (+ (if is-child (reset-cost 40 3) (reset-cost 27 2))
+                 (base-add (fx+ (if is-child (reset-cost 40 3) (reset-cost 27 2))
                               (if is-tf (reset-cost 20 2) 0)))
                  (vn-pi (ui/vnode-props-i32 vn))
                  (vn-ps (ui/vnode-props-str vn))
                  (vn-bs (ui/vnode-binds vn))
-                 (a1 (+ acc base-add))
+                 (a1 (fx+ acc base-add))
                  (a2 (if (null vn-pi) a1 (dry-run-props-i32 profile vn-pi a1)))
                  (a3 (if (null vn-ps) a2 (dry-run-props-str profile vn-ps is-tf a2)))
                  (a4 (if (null vn-bs) a3 (dry-run-binds profile vn-bs a3)))
@@ -105,16 +105,16 @@
                                 (ch (lay/listwindowinfo-content-h-q4 lw))
                                 (woy (lay/listwindowinfo-window-origin-y-q4 lw)))
                             (if (or (= lid 0) (< fi 0) (< ei fi)
-                                    (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
+                                    (> (fx- ei fi) (p/AM-MAX-LAZY-ROWS))
                                     (< rsy 0) (< ch 0) (< woy 0))
                               -1
-                              (+ a4 (reset-cost 57 1))))))))
+                              (fx+ a4 (reset-cost 57 1))))))))
                  (a6 (match (lay/layoutnode-scroll-info ln)
                        ((res/None) a5)
                        ((res/Some si)
                         (if (or (< a5 0) (< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
                           -1
-                          (+ a5 (reset-cost 17 1)))))))
+                          (fx+ a5 (reset-cost 17 1)))))))
             (if (reset-cost-fits? a6)
               (let ((kids (lay/layoutnode-children ln)))
                 (if (null kids) a6 (dry-run-children profile kids a6)))
@@ -137,7 +137,7 @@
              (tlen (len title)))
         (if (or (< pk 1) (> pk 3) (> tlen 65535))
           -1
-          (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (+ acc (reset-cost (+ 11 tlen) 0))))))))
+          (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (fx+ acc (reset-cost (fx+ 11 tlen) 0))))))))
 
   ;; Prove a FULL_RESET fits without mounting or encoding it. The sizing walk
   ;; uses conservative bounds; an inconclusive result defers to the encoder.
@@ -146,7 +146,7 @@
     (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
       nil
       (let* ((has-root (res/some-p root))
-             (a0 (reset-cost (+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))
+             (a0 (reset-cost (fx+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))
              (a1 (match root
                    ((res/None) a0)
                    ((res/Some rn) (dry-run-node profile rn nil a0)))))

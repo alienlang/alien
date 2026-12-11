@@ -362,6 +362,17 @@ final class AndroidViewChromeStyle {
         final float targetTy = (rec.translateYQ4 / 16.0f) * density;
         final float targetRot = rec.rotateQ4 / 16.0f;
         final float targetScale = rec.scaleQ8 / 256.0f;
+        /* Lazy-pivot materialization: when a non-identity rotate or scale activates
+         * after setFrame already ran, center the explicit RenderNode pivot on demand. */
+        if ((targetRot != 0f || targetScale != 1f)
+                && (rec.dirtyFlags & AndroidViewTypes.DIRTY_PIVOT) == 0
+                && rec.hasInitialFrame) {
+            int wPx = Math.max(0, Math.round((rec.frameWQ4 / 16.0f) * density));
+            int hPx = Math.max(0, Math.round((rec.frameHQ4 / 16.0f) * density));
+            v.setPivotX(wPx * 0.5f);
+            v.setPivotY(hPx * 0.5f);
+            rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
+        }
         /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0). */
         if (!rec.hasInitialFrame || rec.animDurationMs <= 0) {
             if (rec.transformAnimator != null) {

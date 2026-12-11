@@ -164,7 +164,7 @@
 
   ;; Read the digest already sealed by the shared bytecode assembler.
   (def- digest ((ambc str)) -> str
-    (sub ambc (- (len ambc) 32) (len ambc)))
+    (sub ambc (fx- (len ambc) 32) (len ambc)))
 
   ;; Compile from scratch for initialization, schema changes and incompatible edits.
   ;; `split` holds the reader slices of `src` in order, so module caches line up with fn slots.
@@ -208,7 +208,7 @@
 
   ;; Byte size of the joined program, so the join allocates once.
   (def- joined-size ((mods (list (pair str str))) (n i64)) -> i64
-    (if (null mods) n (joined-size (cdr mods) (+ n 1 (len (cdr (car mods)))))))
+    (if (null mods) n (joined-size (cdr mods) (fx+ (fx+ n 1) (len (cdr (car mods)))))))
 
   ;; The single program the cold compiler sees for an ordered module list.
   (def inc-join-modules ((mods (list (pair str str)))) -> str
@@ -240,7 +240,7 @@
              (forms (split-loop src from (len src) nil))
              (n (len forms))
              (split (or (> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
-        (plan-mods (cdr mods) (+ pos n) (push-forms forms acc)
+        (plan-mods (cdr mods) (fx+ pos n) (push-forms forms acc)
           (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
           (if (or split (not (null bad))) bad (car mods))))))
 
@@ -356,7 +356,7 @@
   ;; Compute the exact delta record size without a pass over code bytes.
   (def- delta-fn-size ((ids (list i64)) (fns (pvec bc/CompiledFn)) (n i64)) -> i64
     (if (null ids) n
-      (delta-fn-size (cdr ids) fns (+ n 12 (len (bc/compiledfn-code (pvec-ref fns (car ids))))))))
+      (delta-fn-size (cdr ids) fns (fx+ (fx+ n 12) (len (bc/compiledfn-code (pvec-ref fns (car ids))))))))
 
   ;; Write the 84-byte AMDP header, then appended pool entries and replacements.
   (def- make-delta ((base IncSession) (target IncSession) (ids (list i64))) -> str
@@ -366,12 +366,12 @@
            (consts (bc/bcpoolbytes-consts packed))
            (raw (bc/bcpoolbytes-str-raw packed))
            (fns (incsession-fns target))
-           (old-cb (* 12 (bc/bcpools-const-count old)))
+           (old-cb (fx* 12 (bc/bcpools-const-count old)))
            (old-sc (bc/bcpools-str-count old))
-           (nc (- (bc/bcpools-const-count pools) (bc/bcpools-const-count old)))
-           (ns (- (bc/bcpools-str-count pools) old-sc))
-           (raw-new (- (len raw) (len (bc/bcpoolbytes-str-raw (incsession-pool-bytes base)))))
-           (size (+ 84 (* nc 12) (* ns 4) raw-new (delta-fn-size ids fns 0)))
+           (nc (fx- (bc/bcpools-const-count pools) (bc/bcpools-const-count old)))
+           (ns (fx- (bc/bcpools-str-count pools) old-sc))
+           (raw-new (fx- (len raw) (len (bc/bcpoolbytes-str-raw (incsession-pool-bytes base)))))
+           (size (fx+ (fx+ (fx+ (fx+ 84 (fx* nc 12)) (fx* ns 4)) raw-new) (delta-fn-size ids fns 0)))
            ((s1 !strbuf) (strbuf-push-str! (strbuf-new size) "AMDP"))
            ((s2 !strbuf) (strbuf-push-u32! s1 1))
            ((s3 !strbuf) (strbuf-push-str! s2 (incsession-ambc-sha256 base)))
@@ -385,8 +385,8 @@
 
   ;; Rebuild instead of retaining indefinitely the literals removed by source edits.
   (def- compact? ((sess IncSession) (pools bc/BcPools)) -> bool
-    (or (> (bc/bcpools-const-count pools) (+ (* 2 (incsession-base-const-count sess)) 1024))
-        (> (bc/bcpools-str-count pools) (+ (* 2 (incsession-base-str-count sess)) 1024))))
+    (or (> (bc/bcpools-const-count pools) (fx+ (fx* 2 (incsession-base-const-count sess)) 1024))
+        (> (bc/bcpools-str-count pools) (fx+ (fx* 2 (incsession-base-str-count sess)) 1024))))
 
   ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit.
   (def- publish ((sess IncSession) (edit StagedEdit) (in ColdInput) (schema str)
