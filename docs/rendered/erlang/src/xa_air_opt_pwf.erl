@@ -945,7 +945,7 @@ xa_air_pwf_ro_fns(Fns, Acc) ->
             xa_air_pwf_ro_fns(
                 al_cdr(Fns),
                 case ((Nb > 0) andalso al_truthy(xa_air_pwf_ro_blks_p(Blks, 0, Nb))) of
-                    true -> al_put(Acc, xa_air_fn_name(Fn), true);
+                    true -> al_put(Acc, al_str(xa_air_fn_name(Fn)), true);
                     false -> Acc
                 end
             )

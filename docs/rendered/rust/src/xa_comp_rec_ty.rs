@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1505,13 +1505,43 @@ pub fn xa_gtrec_narrow_has_env(vnm: Val, k: Val, env: Val, dyn_: Val) -> Val {
     }
 }
 
+/// True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+// local
+fn xa_air_ptw_param_facts_ok_p(fs: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else {
+        let f = head(fs);
+        if ((f.to_string() == "fix") || (f.to_string() == "non-ptr")) {
+            None
+        } else if (pairp(f) && (head(f).to_string() == "tag") && pairp(tail(f)) && (!(nth(1, f) == 5))) {
+            None
+        } else if (pairp(f) && (head(f).to_string() == "kind") && pairp(tail(f))) {
+            let k = (nth(1, f)).to_string();
+            if ((k == "f64-vec") ||
+                (k == "f32-vec") ||
+                (k == "i64-vec") ||
+                (k == "i32-vec") ||
+                (k == "u8-vec") ||
+                (k == "strbuf")) {
+                xa_air_ptw_param_facts_ok_p(tail(fs))
+            } else {
+                None
+            }
+        } else {
+            xa_air_ptw_param_facts_ok_p(tail(fs))
+        }
+    }
+}
+
 /// Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 pub fn xa_air_ptw_pick_params(params: Val, idx: Val, limit: Val, acc: Val) -> Val {
     if (params.is_none() || (limit <= 0)) {
         reverse(acc)
     } else {
         let p = head(params);
-        if (xa_air_v_param_type(p).to_string() == "val") {
+        if ((xa_air_v_param_type(p).to_string() == "val") &&
+            al_truthy(&(xa_air_ptw_param_facts_ok_p(xa_air_v_param_facts(p))))) {
             xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), al_wrap((limit - 1)), cons(cons(idx, xa_air_v_param_name(p)), acc))
         } else {
             xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), limit, acc)
@@ -1734,6 +1764,58 @@ pub fn xa_air_ptw_wrap_checks(plist: Val, k: Val, bid: Val, wvs: Val, sub: Val, 
             None
         );
         xa_air_ptw_wrap_checks(tail(plist), al_wrap((k + 1)), al_wrap((bid + 3)), wvs, sub, fbref, cons(b_ow, cons(b_hd, cons(b_tg, acc))))
+    }
+}
+
+/// True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+// local
+fn xa_air_ptw_has_ext_tc_p(cs: Val, cands: Val, ro_fns: Val, ext_tc: Val) -> Val {
+    if cs.is_none() {
+        None
+    } else {
+        let c = head(cs);
+        let tag = head(c);
+        let cn = head(tail(c));
+        if (ext_tc.contains_key(cn) ||
+            (al_eq(tag, sym("tc")) && (!cands.contains_key(cn)) && (!ro_fns.contains_key(cn)))) {
+            true
+        } else {
+            xa_air_ptw_has_ext_tc_p(tail(cs), cands, ro_fns, ext_tc)
+        }
+    }
+}
+
+/// One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+// local
+fn xa_air_ptw_ext_tc_step(ks: Val, cands: Val, ro_fns: Val, ext_tc: Val, chg: Val) -> Val {
+    if ks.is_none() {
+        cons(ext_tc, chg)
+    } else {
+        let nm = head(ks);
+        if ext_tc.contains_key(nm) {
+            xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, ext_tc, chg)
+        } else {
+            let r = cands.get(nm);
+            if al_truthy(&(xa_air_ptw_has_ext_tc_p(r[5], cands, ro_fns, ext_tc))) {
+                xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, map_put(ext_tc, nm, true), true)
+            } else {
+                xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, ext_tc, chg)
+            }
+        }
+    }
+}
+
+/// Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+pub fn xa_air_ptw_ext_tc_set(cands: Val, ro_fns: Val, ext_tc: Val, rounds: Val) -> Val {
+    if (rounds <= 0) {
+        cands
+    } else {
+        let pr = xa_air_ptw_ext_tc_step(map_keys(cands), cands, ro_fns, ext_tc, None);
+        if al_truthy(&(tail(pr))) {
+            xa_air_ptw_ext_tc_set(cands, ro_fns, head(pr), al_wrap((rounds - 1)))
+        } else {
+            head(pr)
+        }
     }
 }
 

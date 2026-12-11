@@ -3368,7 +3368,7 @@ def xa_air_ipa_lr_lpres_pass(rpo, idom, blks, blkidx, fname, p0nm, bmap, ex_m, o
             return [None, bmap, None]
         else:
             dom_st = (
-                map_put({}, p0nm, True)
+                ({} if al_eq(bmap.get("0:0"), sym("bad")) else map_put({}, p0nm, True))
                 if al_num_eq(b, 0)
                 else (
                     lambda d:

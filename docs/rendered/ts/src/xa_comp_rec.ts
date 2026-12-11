@@ -3096,9 +3096,9 @@ function xaAirPtwPropKinds(cands: unknown, rounds: unknown): unknown {
   }
 }
 
-/** Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function. */
+/** Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere. */
 // local
-function xaAirPtwCalleesInP(cs: unknown, cands: unknown, roFns: unknown): unknown {
+function xaAirPtwCalleesInP(cs: unknown, cands: unknown, roFns: unknown, extTc: unknown): unknown {
   if ((cs === null)) {
     return true;
   } else {
@@ -3106,9 +3106,9 @@ function xaAirPtwCalleesInP(cs: unknown, cands: unknown, roFns: unknown): unknow
     const tag = head(c);
     const cn = head(tail(c));
     if (al_eq(tag, sym("tc"))) {
-      return xaAirPtwCalleesInP(tail(cs), cands, roFns);
-    } else if ((cands.has(cn) || roFns.has(cn))) {
-      return xaAirPtwCalleesInP(tail(cs), cands, roFns);
+      return xaAirPtwCalleesInP(tail(cs), cands, roFns, extTc);
+    } else if (((cands.has(cn) && (!extTc.has(cn))) || roFns.has(cn))) {
+      return xaAirPtwCalleesInP(tail(cs), cands, roFns, extTc);
     } else {
       return null;
     }
@@ -3116,17 +3116,17 @@ function xaAirPtwCalleesInP(cs: unknown, cands: unknown, roFns: unknown): unknow
 }
 
 // local
-function xaAirPtwPruneCallees(ks: unknown, cands: unknown, roFns: unknown, chg: unknown): unknown {
+function xaAirPtwPruneCallees(ks: unknown, cands: unknown, roFns: unknown, extTc: unknown, chg: unknown): unknown {
   if ((ks === null)) {
     return cons(cands, chg);
   } else {
     const nm = head(ks);
     const r = (cands.get(nm) ?? null);
     if (((!(al_vec_ref(r, 3n) === null)) &&
-      al_truthy(xaAirPtwCalleesInP(al_vec_ref(r, 5n), cands, roFns)))) {
-      return xaAirPtwPruneCallees(tail(ks), cands, roFns, chg);
+      al_truthy(xaAirPtwCalleesInP(al_vec_ref(r, 5n), cands, roFns, extTc)))) {
+      return xaAirPtwPruneCallees(tail(ks), cands, roFns, extTc, chg);
     } else {
-      return xaAirPtwPruneCallees(tail(ks), mapDel(cands, nm), roFns, true);
+      return xaAirPtwPruneCallees(tail(ks), mapDel(cands, nm), roFns, extTc, true);
     }
   }
 }
@@ -3412,7 +3412,8 @@ function xaAirPtwGfpPair(cands: unknown, roFns: unknown, retp: unknown, rounds: 
   } else if ((rounds <= 0n)) {
     return cons(new Map(), new Map());
   } else {
-    const p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, null);
+    const extTc = xaAirPtwExtTcSet(cands, roFns, new Map(), 16n);
+    const p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, extTc, null);
     const c1 = head(p0);
     const st = xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, tail(p0));
     if (al_truthy(nth(2n, st))) {

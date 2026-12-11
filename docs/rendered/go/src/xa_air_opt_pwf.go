@@ -1029,7 +1029,7 @@ func xaAirPwfRoFns(fns any, acc any) any {
 		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
 		return xaAirPwfRoFns(
 			alTail(fns),
-			func() any { if ((nb > 0) && alTruthy(xaAirPwfRoBlksP(blks, 0, nb))) { return alPut(acc, xaAirFnName(fn), true) }; return acc }(),
+			func() any { if ((nb > 0) && alTruthy(xaAirPwfRoBlksP(blks, 0, nb))) { return alPut(acc, alStr(xaAirFnName(fn)), true) }; return acc }(),
 		)
 	}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2310,13 +2310,46 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+// local
+[[nodiscard]] AlVal xa_air_ptw_param_facts_ok_p(auto fs) {
+  if (al_is_null(fs)) {
+    return true;
+  } else {
+    const auto f = al_head(fs);
+    if (al_equal(al_str(f), "fix") || al_equal(al_str(f), "non-ptr")) {
+      return nullptr;
+    } else if (al_is_pair(f) &&
+      al_equal(al_str(al_head(f)), "tag") &&
+      al_is_pair(al_tail(f)) &&
+      (!(al_nth(int64_t{1}, f) == int64_t{5}))) {
+      return nullptr;
+    } else if (al_is_pair(f) && al_equal(al_str(al_head(f)), "kind") && al_is_pair(al_tail(f))) {
+      const auto k = al_str(al_nth(int64_t{1}, f));
+      if (al_equal(k, "f64-vec") ||
+        al_equal(k, "f32-vec") ||
+        al_equal(k, "i64-vec") ||
+        al_equal(k, "i32-vec") ||
+        al_equal(k, "u8-vec") ||
+        al_equal(k, "strbuf")) {
+        return xa_air_ptw_param_facts_ok_p(al_tail(fs));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_air_ptw_param_facts_ok_p(al_tail(fs));
+    }
+  }
+}
+
 /// Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 [[nodiscard]] AlVal xa_air_ptw_pick_params(auto params, auto idx, auto limit, auto acc) {
   if (al_is_null(params) || (limit <= int64_t{0})) {
     return al_reverse(acc);
   } else {
     const auto p = al_head(params);
-    if (al_equal(al_str(xa_air_v_param_type(p)), "val")) {
+    if (al_equal(al_str(xa_air_v_param_type(p)), "val") &&
+      al_truthy(xa_air_ptw_param_facts_ok_p(xa_air_v_param_facts(p)))) {
       return xa_air_ptw_pick_params(
         al_tail(params),
         al_fx_add(idx, int64_t{1}),
@@ -2599,6 +2632,58 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       fbref,
       al_cons(b_ow, al_cons(b_hd, al_cons(b_tg, acc)))
     );
+  }
+}
+
+/// True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+// local
+[[nodiscard]] AlVal xa_air_ptw_has_ext_tc_p(auto cs, auto cands, auto ro_fns, auto ext_tc) {
+  if (al_is_null(cs)) {
+    return nullptr;
+  } else {
+    const auto c = al_head(cs);
+    const auto tag = al_head(c);
+    const auto cn = al_head(al_tail(c));
+    if (al_has(ext_tc, cn) ||
+      (al_eq(tag, al_sym("tc")) && (!(al_has(cands, cn))) && (!(al_has(ro_fns, cn))))) {
+      return true;
+    } else {
+      return xa_air_ptw_has_ext_tc_p(al_tail(cs), cands, ro_fns, ext_tc);
+    }
+  }
+}
+
+/// One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+// local
+[[nodiscard]] AlVal xa_air_ptw_ext_tc_step(auto ks, auto cands, auto ro_fns, auto ext_tc, auto chg) {
+  if (al_is_null(ks)) {
+    return al_cons(ext_tc, chg);
+  } else {
+    const auto nm = al_head(ks);
+    if (al_has(ext_tc, nm)) {
+      return xa_air_ptw_ext_tc_step(al_tail(ks), cands, ro_fns, ext_tc, chg);
+    } else {
+      const auto r = al_get(cands, nm);
+      if (al_truthy(xa_air_ptw_has_ext_tc_p(al_at_c<5>(r), cands, ro_fns, ext_tc))) {
+        return xa_air_ptw_ext_tc_step(al_tail(ks), cands, ro_fns, al_put(ext_tc, nm, true), true);
+      } else {
+        return xa_air_ptw_ext_tc_step(al_tail(ks), cands, ro_fns, ext_tc, chg);
+      }
+    }
+  }
+}
+
+/// Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+[[nodiscard]] AlVal xa_air_ptw_ext_tc_set(auto cands, auto ro_fns, auto ext_tc, auto rounds) {
+  if (rounds <= int64_t{0}) {
+    return cands;
+  } else {
+    const auto pr = xa_air_ptw_ext_tc_step(al_map_keys(cands), cands, ro_fns, ext_tc, nullptr);
+    if (al_truthy(al_tail(pr))) {
+      return xa_air_ptw_ext_tc_set(cands, ro_fns, al_head(pr), al_fx_sub(rounds, int64_t{1}));
+    } else {
+      return al_head(pr);
+    }
   }
 }
 
