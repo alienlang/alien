@@ -268,6 +268,7 @@ export class AlienWebGL2Renderer {
     this.fboReady = false;
     this.ready = false;
     this.contextLost = false;
+    this._listenersBound = false;
     this._onLost = (e) => { e.preventDefault?.(); this.contextLost = true; this.ready = false; };
     this._onRestored = () => { this.contextLost = false; this._init(); };
     this._init();
@@ -374,8 +375,13 @@ export class AlienWebGL2Renderer {
 
   _init() {
     if (!this.canvas || typeof this.canvas.getContext !== 'function') return;
+    // Drop stale FBO/renderbuffer handles from any previously lost context before re-initializing.
+    this.sceneFbo = this.blurFboA = this.blurFboB = null;
+    this.sceneTex = this.blurTexA = this.blurTexB = null;
+    this.sceneDepthRb = null;
+    this.fboW = 0; this.fboH = 0; this.fboReady = false;
     let gl = null;
-    try { gl = this.canvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' }); }
+    try { gl = this.canvas.getContext('webgl2', { alpha: false, depth: true, antialias: true, powerPreference: 'high-performance' }); }
     catch (_) { gl = null; }
     if (!gl) return;
 
@@ -452,15 +458,21 @@ export class AlienWebGL2Renderer {
     this.uCompBloom = gl.getUniformLocation(compProg, 'uBloom');
     this.uCompStrength = gl.getUniformLocation(compProg, 'uBloomStrength');
 
-    this.canvas.addEventListener?.('webglcontextlost', this._onLost);
-    this.canvas.addEventListener?.('webglcontextrestored', this._onRestored);
+    if (!this._listenersBound) {
+      this.canvas.addEventListener?.('webglcontextlost', this._onLost);
+      this.canvas.addEventListener?.('webglcontextrestored', this._onRestored);
+      this._listenersBound = true;
+    }
     this.ready = true;
   }
 
   dispose() {
     this.ready = false;
-    this.canvas?.removeEventListener?.('webglcontextlost', this._onLost);
-    this.canvas?.removeEventListener?.('webglcontextrestored', this._onRestored);
+    if (this._listenersBound) {
+      this.canvas?.removeEventListener?.('webglcontextlost', this._onLost);
+      this.canvas?.removeEventListener?.('webglcontextrestored', this._onRestored);
+      this._listenersBound = false;
+    }
     this._freeFbos();
     if (this.gl) {
       const gl = this.gl;
@@ -568,7 +580,8 @@ export class AlienWebGL2Renderer {
           this._push(additive, cx, cy, r + 1.2, r + 1.2, stroke, 1);
         }
         this._push(additive, cx, cy, r, r, rgba, additive ? 4 : 1);
-        if (additive && r > bestLightScore && r < vw * 0.45) {
+        if (additive && Number.isFinite(r) && Number.isFinite(cx) && Number.isFinite(cy) &&
+            r > 0 && r > bestLightScore && r < vw * 0.45) {
           bestLightScore = r;
           this.lightX = cx / vw;
           this.lightY = cy / vh;
@@ -984,8 +997,20 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
   const emitEvents = commitSeq !== lastSfxCommit.seq;
   if (emitEvents) lastSfxCommit.seq = commitSeq;
   let themeBgBot = null, off = 40;
+  let depthTris = null;
+  const flushDepthTris = () => {
+    if (!depthTris || depthTris.length === 0) return;
+    depthTris.sort((u, v) => v.z - u.z);
+    for (let k = 0; k < depthTris.length; k++) {
+      const t = depthTris[k];
+      ctx.beginPath(); ctx.moveTo(t.x0, t.y0); ctx.lineTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.closePath();
+      ctx.fillStyle = rgbaCss(t.col); ctx.fill();
+    }
+    depthTris.length = 0;
+  };
   for (let i = 0; i < cmdCount && off + 4 <= end; i++) {
     const hdr = dv.getUint32(off, true), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
+    if (op !== 5 || b === 0 || (a & 1) !== 0) flushDepthTris();
     if (op === 12) {
       if (off + 20 > end) break;
       themeBgBot = { top: rgbaCss(dv.getUint32(off + 4, true)), bot: rgbaCss(dv.getUint32(off + 8, true)) };
@@ -1044,13 +1069,21 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       off += 28;
     } else if (op === 5) {
       if (off + 32 > end) break;
-      const prev = ctx.globalCompositeOperation;
-      if (a & 1) ctx.globalCompositeOperation = 'lighter';
-      ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
-      ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
-      ctx.lineTo(dv.getFloat32(off + 20, true), dv.getFloat32(off + 24, true)); ctx.closePath();
-      ctx.fillStyle = rgbaCss(dv.getUint32(off + 28, true)); ctx.fill();
-      if (a & 1) ctx.globalCompositeOperation = prev;
+      const x0 = dv.getFloat32(off + 4, true), y0 = dv.getFloat32(off + 8, true);
+      const x1 = dv.getFloat32(off + 12, true), y1 = dv.getFloat32(off + 16, true);
+      const x2 = dv.getFloat32(off + 20, true), y2 = dv.getFloat32(off + 24, true);
+      const col = dv.getUint32(off + 28, true);
+      if (b > 0 && (a & 1) === 0 && (col & 255) >= 252) {
+        if (!depthTris) depthTris = [];
+        depthTris.push({ z: b, x0, y0, x1, y1, x2, y2, col });
+      } else {
+        flushDepthTris();
+        const prev = ctx.globalCompositeOperation;
+        if (a & 1) ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineTo(x2, y2); ctx.closePath();
+        ctx.fillStyle = rgbaCss(col); ctx.fill();
+        if (a & 1) ctx.globalCompositeOperation = prev;
+      }
       off += 32;
     } else if (op === 6) {
       const rec = 24 + ((b + 3) & ~3);
@@ -1092,4 +1125,5 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       off += 12;
     } else break;
   }
+  flushDepthTris();
 }
