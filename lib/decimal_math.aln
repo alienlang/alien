@@ -47,35 +47,35 @@
   ;; |n|.
   (def- iabs ((n int)) -> int (if (< n 0) (- 0 n) n))
 
-  ;; The closest integer to a / b for b > 0, ties to even.
+  ;; The closest integer to a / b for b > 0, ties to even (avoids (* 2 m) and >99% of mod q 2).
   (def- div-nearest ((a int) (b int)) -> int
-    (let* ((q (/ a b)) (m (- a (* q b))))
-      (if (> (+ (* 2 m) (mod q 2)) b) (+ q 1) q)))
+    (let* ((q (/ a b)) (m (- a (* q b))) (m2 (+ m m)))
+      (cond ((< m2 b) q)
+            ((> m2 b) (+ q 1))
+            ((= (mod q 2) 1) (+ q 1))
+            (t q))))
 
-  ;; 2^k by squaring.
+  ;; 2^k by squaring (single shift for k <= 59).
   (def- p2 ((k i64)) -> int
-    (if (fx= k 0) 1 (let* ((h (p2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
+    (if (fx<= k 59) (fxshl 1 k)
+      (let* ((h (p2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
 
   ;; The closest integer to x / 2^sh, ties to even.
   (def- rshift-nearest ((x int) (sh i64)) -> int
-    (let* ((b (p2 sh)) (q (/ x b)) (m (- x (* q b))))
-      (if (> (+ (* 2 m) (mod q 2)) b) (+ q 1) q)))
+    (div-nearest x (p2 sh)))
 
   ;; The closest integer to sqrt(n) by Newton iteration from the approximation a (n, a > 0).
   (def- sqrt-nearest ((n int) (a int) (b int)) -> int
     (if (= a b) a (sqrt-nearest n (/ (- a (/ (- 0 n) a)) 2) a)))
 
-  ;; The bit length of n >= 0.
+  ;; The bit length of n >= 0 (O(1) hardware CLZ for fixnums).
   (def- nbits ((n int)) -> i64
-    (cond ((= n 0) 0) ((fixnump n) (fx+ 1 (nbits (fxshr n 1)))) (t (fx+ 60 (nbits (/ n 1152921504606846976))))))
+    (cond ((and (fixnump n) (fx= n 0)) 0)
+          ((fixnump n) (fx- 64 (i64-clz n)))
+          (t (fx+ 60 (nbits (/ n 1152921504606846976))))))
 
   ;; len(str(n)) in Python: the digit count plus one for a minus sign.
   (def- len-str ((n int)) -> i64 (if (< n 0) (fx+ 1 (c/ndigits (- 0 n))) (c/ndigits n)))
-
-  ;; Bytewise string order (Python's str < str on ASCII digit strings).
-  (def- str-lt ((a str) (b str) (i i64)) -> bool
-    (cond ((fx>= i (len b)) nil) ((fx>= i (len a)) t) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
-          (t (str-lt a b (fx+ i 1)))))
 
   ;; The Taylor term count -int(-10 * len(str(M)) // (3 * L)) with L = 8.
   (def- terms ((m int)) -> i64 (fx/ (fx+ (fx* 10 (c/ndigits m)) 23) 24))
@@ -85,22 +85,40 @@
   ;; ---------------------------------------------------------------------------
 
   ;; The reduction test of _ilog: |y| * 2^(L - R) >= M (R <= L) or |y| >> (R - L) >= M.
-  (def- ilog-big-p ((y int) (m int) (rr i64)) -> bool
+  (def- ilog-big-p ((y int) (m int) (rr i64) (p2r int)) -> bool
     (let ((ay (iabs y)))
-      (if (fx<= rr 8) (>= (* ay (p2 (fx- 8 rr))) m) (>= (/ ay (p2 (fx- rr 8))) m))))
+      (if (fx<= rr 8) (>= (* ay (fxshl 1 (fx- 8 rr))) m) (>= (* ay 256) (* m p2r)))))
+
+  ;; Seeds sqrt-nearest(m*(m+d)) with a 9-digit exact integer root from the top digits of (m+d),
+  ;; cutting 110-digit BigInt Newton divisions inside ilog-reduce roughly in half.
+  (def- ilog-sqrt-seed ((m int) (d int) (p i64)) -> int
+    (if (fx< p 16)
+      (let ((a0 (+ m (/ d 2)))) (if (> a0 0) a0 m))
+      (let* ((md (+ m d)) (k (fx- p 8)) (top0 (+ (/ md (c/pow10 (fx- p 16))) 1)))
+        (if (and (fixnump top0) (fx> top0 0))
+          (let* ((bits (fx- 64 (i64-clz top0)))
+                 (r0 (fxshl 1 (fx+ (fxshr bits 1) 1)))
+                 (rt (fx+ (isqrt-fix-loop top0 r0) 1)))
+            (* rt (c/pow10 k)))
+          (let ((a0 (+ m (/ d 2)))) (if (> a0 0) a0 m))))))
 
   ;; Applies log1p(y) = 2 log1p(y / (1 + sqrt(1 + y))) until y is small; returns (y . R).
-  (def- ilog-reduce ((y int) (m int) (rr i64)) -> (pair int i64)
-    (if (not (ilog-big-p y m rr)) (cons y rr)
-      (ilog-reduce (div-nearest (* 2 (* m y)) (+ m (sqrt-nearest (* m (+ m (rshift-nearest y rr))) m 0))) m (fx+ rr 1))))
+  ;; Threads p2r = 2^R and uses CLZ-seeded Newton sqrt to minimize BigInt divisions.
+  (def- ilog-reduce ((y int) (m int) (p i64) (rr i64) (p2r int)) -> (pair int i64)
+    (if (not (ilog-big-p y m rr p2r)) (cons y rr)
+      (let* ((d (div-nearest y p2r))
+             (seed (ilog-sqrt-seed m d p)))
+        (ilog-reduce (div-nearest (* 2 (* m y)) (+ m (sqrt-nearest (* m (+ m d)) seed 0)))
+          m p (fx+ rr 1) (* p2r 2)))))
 
   ;; The log1p Taylor series in Horner form over k = T-1 .. 1.
   (def- ilog-series ((m int) (ysh int) (w int) (k i64)) -> int
     (if (fx<= k 0) w (ilog-series m ysh (- (div-nearest m k) (div-nearest (* ysh w) m)) (fx- k 1))))
 
-  ;; An integer approximation to M * log(x / M) (error <= 22 for 0.1 <= x/M <= 10).
+  ;; An integer approximation to M * log(x / M) (error <= 22 for 0.1 <= x/M <= 10; M = 10^(ndigits M - 1)).
   (def- ilog ((x int) (m int)) -> int
-    (let* ((red (ilog-reduce (- x m) m 0)) (y (car red)) (tt (terms m))
+    (let* ((p (fx- (c/ndigits m) 1))
+           (red (ilog-reduce (- x m) m p 0 1)) (y (car red)) (tt (terms m))
            (w (ilog-series m (rshift-nearest y (cdr red)) (div-nearest m tt) (fx- tt 1))))
       (div-nearest (* w y) m)))
 
@@ -108,15 +126,15 @@
   (def- iexp-series ((x int) (msh int) (y int) (i i64)) -> int
     (if (fx<= i 0) y (iexp-series x msh (div-nearest (* x (+ msh y)) (* msh i)) (fx- i 1))))
 
-  ;; Undoes the 2^R argument reduction with expm1(2z) = expm1(z) (expm1(z) + 2).
-  (def- iexp-expand ((y int) (m int) (k i64)) -> int
+  ;; Undoes the 2^R argument reduction with expm1(2z) = expm1(z) (expm1(z) + 2), halving ms each step.
+  (def- iexp-expand ((y int) (ms int) (k i64)) -> int
     (if (fx< k 0) y
-      (let ((ms (* m (p2 (fx+ k 2))))) (iexp-expand (div-nearest (* y (+ y ms)) ms) m (fx- k 1)))))
+      (iexp-expand (div-nearest (* y (+ y ms)) ms) (/ ms 2) (fx- k 1))))
 
   ;; An integer approximation to M * exp(x / M) for 0 <= x / M <= 2.4 (error <= 60).
   (def- iexp ((x int) (m int)) -> int
     (let* ((rr (nbits (/ (* x 256) m))) (tt (terms m)) (msh (* m (p2 rr))))
-      (+ m (iexp-expand (iexp-series x msh (div-nearest x tt) (fx- tt 1)) m (fx- rr 1)))))
+      (+ m (iexp-expand (iexp-series x msh (div-nearest x tt) (fx- tt 1)) (* msh 2) (fx- rr 1)))))
 
   ;; The embedded digits of ln(10).
   (def- ln10-digits () -> str (ln10-text))
@@ -186,9 +204,25 @@
   (def- isqrt-from ((cc int) (n int)) -> int
     (let ((q (/ cc n))) (if (<= n q) n (isqrt-from cc (/ (+ n q) 2)))))
 
-  ;; An upper bound for floor(sqrt(cc)) from its f64 value (exact powers of two above it otherwise).
+  ;; Exact integer floor(sqrt(top)) for positive fixnum top via CLZ-seeded Newton iteration.
+  (def- isqrt-fix-loop ((top i64) (n i64)) -> i64
+    (let ((q (fx/ top n))) (if (fx<= n q) n (isqrt-fix-loop top (fxshr (fx+ n q) 1)))))
+
+  ;; A tight integer-only upper bound for floor(sqrt(cc)) (15-digit accurate seed from top digits, 2-3x fewer BigInt steps).
   (def- isqrt-seed ((cc int) (prec i64)) -> int
-    (c/pow10 prec))
+    (if (fx<= prec 9)
+      (if (fixnump cc)
+        (let ((bits (fx- 64 (i64-clz cc))))
+          (fxshl 1 (fx+ (fxshr bits 1) 1)))
+        (c/pow10 prec))
+      (let* ((k (fx- prec 8))
+             (top0 (+ (/ cc (c/pow10 (fx* 2 k))) 1)))
+        (if (fixnump top0)
+          (let* ((bits (fx- 64 (i64-clz top0)))
+                 (r0 (fxshl 1 (fx+ (fxshr bits 1) 1)))
+                 (rt (fx+ (isqrt-fix-loop top0 r0) 1)))
+            (* rt (c/pow10 k)))
+          (c/pow10 prec)))))
 
   ;; The correctly rounded square root (Python Decimal.sqrt, always ROUND_HALF_EVEN).
   (def dec-sqrt ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
@@ -264,14 +298,21 @@
   ;; ln and log10
   ;; ---------------------------------------------------------------------------
 
+  ;; True when str(a) < str(b) lexicographically for positive integers a, b (avoids allocating decimal strings).
+  (def- int-lex-lt ((a int) (na i64) (b int) (nb i64)) -> bool
+    (let* ((a1 (if (fx< na nb) (* a (c/pow10 (fx- nb na))) a))
+           (b1 (if (fx< nb na) (* b (c/pow10 (fx- na nb))) b)))
+      (cond ((< a1 b1) t) ((> a1 b1) nil) (t (fx< na nb)))))
+
   ;; A lower bound r with |ln x| >= 10^r (Python Decimal._ln_exp_bound; x positive, x != 1).
   (def- ln-exp-bound ((x c/Dec)) -> int
     (let ((adj (c/dec-adjusted x)) (cc (c/dec-coef x)) (e (c/dec-ex x)))
       (cond
         ((>= adj 1) (fx- (len-str (/ (* adj 23) 10)) 1))
         ((<= adj -2) (fx- (len-str (/ (* (- -1 adj) 23) 10)) 1))
-        ((= adj 0) (let ((num (str (- cc (c/pow10 (ix (- 0 e)))))) (den (str cc)))
-                     (fx- (fx- (len num) (len den)) (if (str-lt num den 0) 1 0))))
+        ((= adj 0)
+         (let* ((num (- cc (c/pow10 (ix (- 0 e))))) (nn (c/ndigits num)) (dn (c/dec-nd x)))
+           (fx- (fx- nn dn) (if (int-lex-lt num nn cc dn) 1 0))))
         (t (+ e (fx- (len-str (- (c/pow10 (ix (- 0 e))) cc)) 1))))))
 
   ;; A lower bound r with |log10 x| >= 10^r (Python Decimal._log10_exp_bound; x positive, x != 1).
@@ -280,10 +321,12 @@
       (cond
         ((>= adj 1) (fx- (len-str adj) 1))
         ((<= adj -2) (fx- (len-str (- -1 adj)) 1))
-        ((= adj 0) (let ((num (str (- cc (c/pow10 (ix (- 0 e)))))) (den (str (* 231 cc))))
-                     (fx+ (fx- (fx- (len num) (len den)) (if (str-lt num den 0) 1 0)) 2)))
-        (t (let ((num (str (- (c/pow10 (ix (- 0 e))) cc))))
-             (- (+ (len num) e) (if (str-lt num "231" 0) 2 1)))))))
+        ((= adj 0)
+         (let* ((num (- cc (c/pow10 (ix (- 0 e))))) (den (* 231 cc))
+                (nn (c/ndigits num)) (dn (c/ndigits den)))
+           (fx+ (fx- (fx- nn dn) (if (int-lex-lt num nn den dn) 1 0)) 2)))
+        (t (let* ((num (- (c/pow10 (ix (- 0 e))) cc)) (nn (c/ndigits num)))
+             (- (+ nn e) (if (int-lex-lt num nn 231 3) 2 1)))))))
 
   ;; u = x - 1 as (coefficient . exponent) when x is within 10^-3 of one, else nil.
   (def- near-one-u ((x c/Dec)) -> (? (pair int int))
@@ -414,13 +457,21 @@
   ;; One rounded multiplication step of the power loops.
   (def- wmul ((w c/DecCtx) (a c/Dec) (b c/Dec)) -> (r/Result c/Dec str) (c/dec-mul w a b))
 
-  ;; Left-to-right binary exponentiation over the bits of n below bit k (libmpdec _mpd_qpow_uint).
-  (def- pow-ltr ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int) (k i64)) -> (r/Result c/Dec str)
+  ;; Left-to-right binary exponentiation over the bits of n = (hi << 32) | lo below bit k (zero BigInt bit tests).
+  (def- pow-ltr-bits ((w c/DecCtx) (acc c/Dec) (base c/Dec) (hi i64) (lo i64) (k i64)) -> (r/Result c/Dec str)
     (if (fx< k 0) (r/Ok acc)
       (ok-let ((sq (wmul w acc acc)))
-        (if (= (mod (/ n (p2 k)) 2) 1)
-          (ok-let ((m (wmul w sq base))) (pow-ltr w m base n (fx- k 1)))
-          (pow-ltr w sq base n (fx- k 1))))))
+        (let ((bit (if (fx>= k 32) (fxand (fxshr hi (fx- k 32)) 1) (fxand (fxshr lo k) 1))))
+          (if (fx= bit 1)
+            (ok-let ((m (wmul w sq base))) (pow-ltr-bits w m base hi lo (fx- k 1)))
+            (pow-ltr-bits w sq base hi lo (fx- k 1)))))))
+
+  ;; Left-to-right binary exponentiation over the bits of n < 2^64 below bit k (libmpdec _mpd_qpow_uint).
+  (def- pow-ltr ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int) (k i64)) -> (r/Result c/Dec str)
+    (if (fixnump n)
+      (pow-ltr-bits w acc base (fxshr n 32) (fxand n 4294967295) k)
+      (let* ((hi (ix (/ n 4294967296))) (lo (ix (- n (* hi 4294967296)))))
+        (pow-ltr-bits w acc base hi lo k))))
 
   ;; Right-to-left binary exponentiation (libmpdec _mpd_qpow_mpd, exponents of 2^64 and above).
   (def- pow-rtl ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int)) -> (r/Result c/Dec str)

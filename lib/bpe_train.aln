@@ -30,7 +30,7 @@
           (t (pair-heaps (cdr (cdr xs)) (cons (meld (car xs) (car (cdr xs))) out)))))
 
   ;; Identical pieces train once with a multiplicity, so repeated prose is not re-scanned per merge.
-  (def- histogram ((s str) (p pre/Pattern) (i i64) (n i64) (cap i64) (out (map str i64))) -> (res/Result (map str i64) str)
+  (def- histogram ((s str) (p pre/Pattern) (i i64) (n i64) (cap i64) (out (!map str i64))) -> (res/Result (map str i64) str)
     (if (fx= i n) (res/Ok out)
       (let ((j (pre/next-piece p s i n)))
         (if (fx> (fx- j i) cap) (res/Err "bpe: training piece exceeds limit")
@@ -41,8 +41,8 @@
   (def- distinct-bytes ((ks (list str)) (sum i64)) -> i64
     (if (null ks) sum (distinct-bytes (cdr ks) (fx+ sum (len (car ks))))))
 
-  ;; Each index entry stores weighted frequency and reverse-sorted occurrence positions.
-  (type Index (map i64 (pair i64 (list i64))))
+  ;; Each index entry stores weighted frequency and reverse-sorted occurrence positions (affine for in-place updates).
+  (type Index (!map i64 (pair i64 (list i64))))
 
   ;; Borrows lanes, not a frozen alias of the mutable corpus.
   (defmacro key-at (nodes i)
@@ -58,12 +58,15 @@
       (let* ((old (get stats key)) (left (fx- (car old) w)))
         (if (fx= left 0) (del stats key) (put stats key (cons left (cdr old)))))))
 
-  ;; Tracks distinct newly-created keys to seed exactly one heap candidate per key.
-  (def- add-pair ((stats Index) (key i64) (i i64) (w i64) (pending (list i64))) -> (values Index (list i64))
-    (if (fx< key 0) (values stats pending)
+  ;; Updates pair frequency and prepends position i in place on affine stats.
+  (def- add-pair-map ((stats Index) (key i64) (i i64) (w i64)) -> Index
+    (if (fx< key 0) stats
       (let ((old (get-or stats key (cons 0 nil))))
-        (values (put stats key (cons (fx+ (car old) w) (cons i (cdr old))))
-          (if (fx= (car old) 0) (cons key pending) pending)))))
+        (put stats key (cons (fx+ (car old) w) (cons i (cdr old)))))))
+
+  ;; Records key in pending only when it is newly active (currently absent or zero count).
+  (def- add-pair-key ((stats (&map i64 (pair i64 (list i64)))) (key i64) (pending (list i64))) -> (list i64)
+    (if (or (fx< key 0) (fx> (car (get-or stats key (cons 0 nil))) 0)) pending (cons key pending)))
 
   ;; Initializes the bytes in one piece; links cannot cross pre-token boundaries.
   (def- init-piece ((s str) (w i64) (off i64) (i i64) (nodes !i32-vec)) -> !i32-vec
@@ -84,24 +87,31 @@
       (let* ((s (car ks)) ((v !i32-vec) (init-piece s (get-or hist s 0) off 0 nodes)))
         (init-corpus (cdr ks) hist (fx+ off (len s)) v))))
 
-  ;; Populates the initial inverted index from the original piece so no mutable buffer is shared.
-  (def- index-piece ((s str) (i i64) (off i64) (w i64) (stats Index) (pending (list i64))) -> (values Index (list i64))
+  ;; Populates the initial inverted index from the original piece, chaining directly into initial-index.
+  (def- index-piece ((s str) (i i64) (off i64) (w i64) (rest (list str)) (hist (map str i64))
+                     (stats Index) (pending (list i64)) (nodes !i32-vec) (target i64) (cap i64)
+                     (by-id (!map i64 str)) (known (!map str i64)) (ents0 (list (pair str i64))) (left i64))
+    -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
     (let ((j (fx+ i 1)))
-      (if (fx>= j (len s)) (values stats pending)
-        (bind ((out Index) (keys (list i64)))
-          (add-pair stats (m/pair-key (byte s i) (byte s j)) (fx+ off i) w pending)
-          (index-piece s j off w out keys)))))
+      (if (fx>= j (len s))
+        (initial-index rest hist (fx+ off (len s)) stats pending nodes target cap by-id known ents0 left)
+        (let* ((key (m/pair-key (byte s i) (byte s j)))
+               (p2 (add-pair-key stats key pending)))
+          (index-piece s j off w rest hist (add-pair-map stats key (fx+ off i) w) p2 nodes target cap by-id known ents0 left)))))
 
-  ;; Visits the same piece order used by init-corpus, so recorded indices agree with its links.
-  (def- initial-index ((ks (list str)) (hist (map str i64)) (off i64) (stats Index) (pending (list i64)))
-    -> (values Index (list i64))
-    (if (null ks) (values stats pending)
+  ;; Visits the same piece order used by init-corpus, then enters learn with affine stats and vocab maps.
+  (def- initial-index ((ks (list str)) (hist (map str i64)) (off i64) (stats Index) (pending (list i64))
+                       (nodes !i32-vec) (target i64) (cap i64)
+                       (by-id (!map i64 str)) (known (!map str i64)) (ents0 (list (pair str i64))) (left i64))
+    -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
+    (if (null ks)
+      (let ((q0 (enqueue stats pending (Empty))))
+        (learn stats q0 nodes 256 target cap by-id known ents0 nil left))
       (let ((s (car ks)))
-        (bind ((out Index) (keys (list i64))) (index-piece s 0 off (get-or hist s 0) stats pending)
-          (initial-index (cdr ks) hist (fx+ off (len s)) out keys)))))
+        (index-piece s 0 off (get-or hist s 0) (cdr ks) hist stats pending nodes target cap by-id known ents0 left))))
 
-  ;; Each new key is introduced once; later changes only reduce its count.
-  (def- enqueue ((stats Index) (pending (list i64)) (q Queue)) -> Queue
+  ;; Each new key is introduced once; later changes only reduce its count (borrows stats via &map).
+  (def- enqueue ((stats (&map i64 (pair i64 (list i64)))) (pending (list i64)) (q Queue)) -> Queue
     (if (null pending) q
       (let* ((key (car pending)) (count (car (get-or stats key (cons 0 nil)))))
         (enqueue stats (cdr pending) (if (fx> count 0) (meld q (Branch count key nil)) q)))))
@@ -116,47 +126,56 @@
 
   ;; Applies one rule left-to-right and adjusts only the removed and created adjacency edges.
   (def- apply-rule ((pos (list i64)) (key i64) (id i64) (stats Index) (pending (list i64))
-                    (nodes !i32-vec) (rest Queue) (target i64) (cap i64) (out Learned)) -> Learned
-    (if (null pos) (learn stats (enqueue stats pending rest) nodes (fx+ id 1) target cap out)
+                    (nodes !i32-vec) (rest Queue) (target i64) (cap i64)
+                    (by-id (!map i64 str)) (known (!map str i64)) (entries (list (pair str i64)))
+                    (rules (list (tuple i64 i64 i64))) (left i64))
+    -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
+    (if (null pos)
+      (let ((q1 (enqueue stats pending rest)))
+        (learn stats q1 nodes (fx+ id 1) target cap by-id known entries rules left))
       (let ((i (car pos)))
-        (if (not (fx= (key-at nodes i) key)) (apply-rule (cdr pos) key id stats pending nodes rest target cap out)
+        (if (not (fx= (key-at nodes i) key))
+          (apply-rule (cdr pos) key id stats pending nodes rest target cap by-id known entries rules left)
           (let* ((lane (fxshl i 2)) (prev (i32-vec-ref nodes lane)) (right (i32-vec-ref nodes (fx+ lane 1)))
                  (after (i32-vec-ref nodes (fx+ (fxshl right 2) 1))) (w (i32-vec-ref nodes (fx+ lane 3)))
-                 (a (remove-pair (remove-pair (remove-pair stats (key-at nodes prev) w) key w) (key-at nodes right) w))
-                 ((v !i32-vec) (splice nodes i right after id)))
-            (bind ((b Index) (k1 (list i64))) (add-pair a (key-at v prev) prev w pending)
-              (bind ((updated Index) (k2 (list i64))) (add-pair b (key-at v i) i w k1)
-                (apply-rule (cdr pos) key id updated k2 v rest target cap out))))))))
+                 ((a Index) (remove-pair (remove-pair (remove-pair stats (key-at nodes prev) w) key w) (key-at nodes right) w))
+                 ((v !i32-vec) (splice nodes i right after id))
+                 (kp (key-at v prev)) (k1 (add-pair-key a kp pending))
+                 ((b Index) (add-pair-map a kp prev w))
+                 (ki (key-at v i)) (k2 (add-pair-key b ki k1))
+                 ((updated Index) (add-pair-map b ki i w)))
+            (apply-rule (cdr pos) key id updated k2 v rest target cap by-id known entries rules left))))))
 
-  ;; Accumulates the regular vocabulary and explicit merge order without a large rescan per rule.
-  (struct Learned (by-id (map i64 str)) (known (map str i64)) (entries (list (pair str i64)))
-    (rules (list (tuple i64 i64 i64))) (byte-budget i64))
-
-  ;; Installs all 256 byte symbols with stable IDs 0..255.
-  (def- initial-vocab ((i i64) (acc Learned)) -> Learned
-    (if (fx= i 256) acc
+  ;; Installs all 256 byte symbols with stable IDs 0..255 into affine vocab maps, then starts indexing.
+  (def- initial-vocab ((i i64) (by-id (!map i64 str)) (known (!map str i64)) (entries (list (pair str i64)))
+                       (ks (list str)) (hist (map str i64)) (nodes !i32-vec) (target i64) (cap i64) (left i64))
+    -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
+    (if (fx= i 256)
+      (initial-index ks hist 0 (map) nil nodes target cap by-id known entries left)
       (let ((s (bytes-byte i)))
-        (initial-vocab (fx+ i 1)
-          (make-learned (put (learned-by-id acc) i s) (put (learned-known acc) s i)
-            (cons (cons s i) (learned-entries acc)) nil (learned-byte-budget acc))))))
+        (initial-vocab (fx+ i 1) (put by-id i s) (put known s i) (cons (cons s i) entries)
+          ks hist nodes target cap left))))
 
   ;; A stale heap frequency is an upper bound: correct and reinsert it before selecting the next rule.
-  (def- learn ((stats Index) (q Queue) (nodes !i32-vec) (id i64) (target i64) (cap i64) (out Learned)) -> Learned
-    (if (fx= id target) out
+  (def- learn ((stats Index) (q Queue) (nodes !i32-vec) (id i64) (target i64) (cap i64)
+               (by-id (!map i64 str)) (known (!map str i64)) (entries (list (pair str i64)))
+               (rules (list (tuple i64 i64 i64))) (left i64))
+    -> (values (list (pair str i64)) (list (tuple i64 i64 i64)))
+    (if (fx= id target) (values entries rules)
       (match q
-        ((Empty) out)
+        ((Empty) (values entries rules))
         ((Branch old key kids)
          (let* ((rest (pair-heaps kids nil)) (cur (get-or stats key (cons 0 nil))) (count (car cur)))
-           (cond ((fx= count 0) (learn stats rest nodes id target cap out))
-                 ((not (fx= count old)) (learn stats (meld rest (Branch count key nil)) nodes id target cap out))
-                 (t (let* ((a (fxshr key 20)) (b (fxand key 1048575)) (by-id (learned-by-id out))
-                           (x (get-or by-id a "")) (y (get-or by-id b "")) (known (learned-known out))
-                           (size (fx+ (len x) (len y))) (left (learned-byte-budget out))
+           (cond ((fx= count 0) (learn stats rest nodes id target cap by-id known entries rules left))
+                 ((not (fx= count old)) (learn stats (meld rest (Branch count key nil)) nodes id target cap by-id known entries rules left))
+                 (t (let* ((a (fxshr key 20)) (b (fxand key 1048575))
+                           (x (get-or by-id a "")) (y (get-or by-id b ""))
+                           (size (fx+ (len x) (len y)))
                            (s (if (and (fx<= size cap) (fx<= size left)) (cat x y) "")))
-                      (if (or (fx= (len s) 0) (has known s)) (learn stats rest nodes id target cap out)
+                      (if (or (fx= (len s) 0) (has known s)) (learn stats rest nodes id target cap by-id known entries rules left)
                         (apply-rule (reverse (cdr cur)) key id stats nil nodes rest target cap
-                          (make-learned (put by-id id s) (put known s id) (cons (cons s id) (learned-entries out))
-                            (cons (vec a b id) (learned-rules out)) (fx- left size))))))))))))
+                          (put by-id id s) (put known s id) (cons (cons s id) entries)
+                          (cons (vec a b id) rules) (fx- left size)))))))))))
 
   ;; Trains up to the requested size; exhaustion or the token-byte cap can stop earlier.
   (def train ((s str) (target i64) (p pre/Pattern) (l m/BpeLimits)) -> (res/Result m/BpeModel str)
@@ -168,8 +187,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok hist)
          (let* ((ks (map-keys hist)) (size (distinct-bytes ks 0))
-                ((nodes !i32-vec) (init-corpus ks hist 0 (i32-vec-make (fxshl size 2) -1)))
-                (base (initial-vocab 0 (make-learned (map) (map) nil nil (fx- (m/bpelimits-table l) 256)))))
-           (bind ((stats Index) (keys (list i64))) (initial-index ks hist 0 (map) nil)
-             (let ((out (learn stats (enqueue stats keys (Empty)) nodes 256 target (m/bpelimits-token l) base)))
-               (m/build-model (learned-entries out) nil (reverse (learned-rules out)) p 1 l)))))))))
+                ((nodes !i32-vec) (init-corpus ks hist 0 (i32-vec-make (fxshl size 2) -1))))
+           (bind ((ents (list (pair str i64))) (rules (list (tuple i64 i64 i64))))
+             (initial-vocab 0 (map) (map) nil ks hist nodes target (m/bpelimits-token l) (fx- (m/bpelimits-table l) 256))
+             (m/build-model ents nil (reverse rules) p 1 l))))))))

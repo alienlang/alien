@@ -30,9 +30,11 @@
     (let ((n (bucket-count (long-count xs 0) 4)))
       (load xs (fx- n 1) (i64-vec-make n -1))))
 
-  ;; Confirms an exact byte match without materializing either span.
+  ;; Confirms an exact byte match without materializing either span (7-byte words first since long keys have len >= 8).
   (def- same-bytes? ((a str) (i i64) (b str) (j i64) (n i64)) -> bool
-    (cond ((fx>= n 4)
+    (cond ((fx>= n 7)
+           (and (fx= (bytes-u56-at a i) (bytes-u56-at b j)) (same-bytes? a (fx+ i 7) b (fx+ j 7) (fx- n 7))))
+          ((fx>= n 4)
            (and (fx= (bytes-u32-at a i) (bytes-u32-at b j)) (same-bytes? a (fx+ i 4) b (fx+ j 4) (fx- n 4))))
           ((fx= n 0) t)
           (t (and (fx= (byte a i) (byte b j)) (same-bytes? a (fx+ i 1) b (fx+ j 1) (fx- n 1))))))
