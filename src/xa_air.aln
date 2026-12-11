@@ -521,6 +521,9 @@
 (def xa-tgt-cap-deny-wasm-wasi () -> int
   (xa-tgt-cap-deny-wasm-unknown))
 
+;; Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
+(def xa-tgt-cap-deny-freestanding () -> int 1023)
+
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
   (if (not (stringp raw-name))
@@ -557,6 +560,14 @@
         ((or (equal s "wasm32-wasi") (equal s "wasm32-wasip1"))
          (list "wasm32-wasi" "wasm32" "wasi" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-wasi)
                (list "wasm32-wasi" "wasi" "wasm32" "portable")))
+        ((or (equal s "x86-64-none") (equal s "x86_64-none") (equal s "x86_64-unknown-none")
+             (equal s "x86-64-unknown-none") (equal s "x86_64-none-elf"))
+         (list "x86-64-none" "x86-64" "none" "elf64" "" 0 (xa-tgt-cap-deny-freestanding)
+               (list "x86-64-none" "freestanding" "x86-64" "portable")))
+        ((or (equal s "aarch64-none") (equal s "arm64-none") (equal s "aarch64-unknown-none")
+             (equal s "aarch64-none-elf"))
+         (list "aarch64-none" "aarch64" "none" "elf64" "" 0 (xa-tgt-cap-deny-freestanding)
+               (list "aarch64-none" "freestanding" "aarch64" "portable")))
         (t nil)))))
 
 ;; Return the canonical triple name string of a target descriptor.
@@ -605,6 +616,8 @@
 (def xa-tgt-x64-p (td) (equal (nth 1 td) "x86-64"))
 ;; Return true when target descriptor uses the AArch64 ISA.
 (def xa-tgt-a64-p (td) (equal (nth 1 td) "aarch64"))
+;; Return true when target descriptor represents a freestanding bare-metal target (os = "none").
+(def xa-tgt-freestanding-p (td) (equal (nth 2 td) "none"))
 
 ;; Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 (def xa-air-trap-valid-p ((name str)) -> bool
