@@ -259,6 +259,17 @@
       ((and (c/dw-valid-get bm i) (not (fixnump (i64-vec-ref v i)))) nil)
       (t (check-i64-fix-loop v bm (fx+ i 1) n))))
 
+  ;; Copy validated i64-vec into a clean i64-vec with every NULL slot zeroed so no BigInt can survive in ChunkI64.
+  (def- sanitize-i64-nulls-lp ((src i64-vec) (bm i64-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (let ((val (if (c/dw-valid-get bm i) (i64-vec-ref src i) 0)))
+        (sanitize-i64-nulls-lp src bm (fx+ i 1) n (i64-vec-set dst i val)))))
+
+  ;; Sanitize NULL slots of an imported i64-vec when a validity bitmap is present.
+  (def- sanitize-i64-nulls ((iv i64-vec) (bm (? i64-vec)) (n i64)) -> i64-vec
+    (if (null bm) iv (sanitize-i64-nulls-lp iv bm 0 n (i64-vec-make n 0))))
+
   ;; Subtraction-safe check that Arrow Buf `b1` covers byte slice [off*W .. (off+n)*W) inside `buf-src`.
   (def- arrow-buf-ok-p ((b1 am/Buf) (off i64) (n i64) (shift i64)) -> bool
     (let* ((src-len (len (am/buf-src b1)))
@@ -318,7 +329,7 @@
                 (res/Err (s/DwErrCorrupt "arrow i64 buffer out of bounds"))
                 (let ((iv (bytes-to-i64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n)))
                   (if (check-i64-fix-loop iv bm 0 n)
-                    (res/Ok (c/ChunkI64 iv bm))
+                    (res/Ok (c/ChunkI64 (sanitize-i64-nulls iv bm n) bm))
                     (res/Err (s/DwErrOverflow "arrow i64 value exceeds 61-bit fixnum domain"))))))
              (_ (res/Ok (c/ChunkI64 (arrow-uints-slice arr off 0 n (i64-vec-make n 0)) bm)))))
           (s/DwTsUs
@@ -326,7 +337,7 @@
              (res/Err (s/DwErrCorrupt "arrow timestamp buffer out of bounds"))
              (let ((iv (bytes-to-i64-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 3)) n)))
                (if (check-i64-fix-loop iv bm 0 n)
-                 (res/Ok (c/ChunkI64 iv bm))
+                 (res/Ok (c/ChunkI64 (sanitize-i64-nulls iv bm n) bm))
                  (res/Err (s/DwErrOverflow "arrow timestamp exceeds 61-bit fixnum domain"))))))
           (s/DwI32
            (match (am/array-type arr)
