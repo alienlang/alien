@@ -1115,7 +1115,7 @@
 ;; Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 ;; `Box<...>`.
 (def xar-prep-data-fields-in (fields env stbl lang kw tlow acc-n acc-t acc-rt)
-  (if (null fields)
+  (if (not (pairp fields))
     (values (reverse acc-n) (reverse acc-t) (reverse acc-rt))
     (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((fnm (xar-sanitize-ident (str fsym) lang kw))
@@ -1307,7 +1307,7 @@
 
 ;; Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 (def xar-parse-import-opts (opts has-al alias has-on onlys)
-  (if (null opts)
+  (if (not (pairp opts))
     (values has-al alias has-on onlys)
     (let ((kw (car opts)))
       (if (and (symbolp kw) (pairp (cdr opts)))
