@@ -3597,6 +3597,9 @@
     (vec "OsBootCommitSafety" 'proof "bench/verify/os/OsBootCommitSafety.lean" nil nil)
     (vec "OsKeystoreSafety" 'proof "bench/verify/os/OsKeystoreSafety.lean" nil nil)
     (vec "OsInitSafety" 'proof "bench/verify/os/OsInitSafety.lean" nil nil)
+    (vec "OsBootM5SmExtracted" 'extracted "bench/verify/os/OsBootM5SmExtracted.lean" "lib/os_boot_m5_sm.aln"
+         (rv-os-boot-m5-sm-roots))
+    (vec "OsBootM5Safety" 'proof "bench/verify/os/OsBootM5Safety.lean" nil nil)
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
          (rv-os-dev-access-roots))
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
@@ -3708,6 +3711,17 @@
        "os_boot_sm/sm-ks-abort-next-reconciled,os_boot_sm/sm-ks-oneshot-next-active,os_boot_sm/sm-ks-cap-live,"
        "os_boot_sm/sm-init-svc-next,os_boot_sm/sm-init-health-ok,os_boot_sm/sm-init-launch-cut-ok,"
        "os_boot_sm/sm-init-kahn-step-ok,os_boot_sm/sm-init-kahn-next-rem"))
+
+;; The 16 stateful Wave M5 post-v1 state-machine roots in lib/os_boot_m5_sm.aln.
+(def rv-os-boot-m5-sm-roots ()
+  (cat "os_boot_m5_sm/m5-agg-begin-ok,os_boot_m5_sm/m5-agg-finish-ok,"
+       "os_boot_m5_sm/m5-agg-persist-next-frozen,os_boot_m5_sm/m5-agg-persist-next-rec,"
+       "os_boot_m5_sm/m5-uf-unlock-admit,os_boot_m5_sm/m5-uf-display-ack-next,"
+       "os_boot_m5_sm/m5-uf-begin-lock-next,os_boot_m5_sm/m5-uf-finish-lock-next,"
+       "os_boot_m5_sm/m5-uf-aead-class-ok,os_boot_m5_sm/m5-uf-fails-next,"
+       "os_boot_m5_sm/m5-pkg-reserve-next-hwm,os_boot_m5_sm/m5-pkg-rot-admit,"
+       "os_boot_m5_sm/m5-pkg-uninstall-next,os_boot_m5_sm/m5-roll-begin-ok,"
+       "os_boot_m5_sm/m5-roll-step-mask,os_boot_m5_sm/m5-roll-complete-next-gen"))
 
 ;; The 24 boot-pkg decision roots in lib/os_boot_access.aln.
 (def rv-os-boot-access-roots ()
@@ -9500,6 +9514,8 @@
     ((equal label "OsBootCommitSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
     ((equal label "OsKeystoreSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
     ((equal label "OsInitSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
+    ((equal label "OsBootM5SmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsBootM5Safety.lean") (list "Init" "AlienPrelude" "OsBootM5SmExtracted"))
     ((equal label "OsUiAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsUiAccessSafety.lean") (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted"))
     ((equal label "OsUiAccessObligations.lean")
@@ -10634,6 +10650,23 @@
              "init_x19_m13_blocks_unpublished" "init_x19_m13_blocks_retired_slot"
              "init_x19_m13_blocks_quarantined_or_mismatched" "init_kahn_refuses_nonzero_indeg"
              "init_kahn_step_strict_decrease" "init_kahn_terminates_exact")))
+    ((equal label "OsBootM5Safety.lean")
+     (rv-prefix-names "OsBootM5Safety."
+       (list "agg_begin_refuses_frozen" "agg_begin_requires_reconciled" "agg_begin_exclusive_owner"
+             "agg_begin_refuses_ceiling" "agg_begin_iff_valid" "agg_finish_iff_valid" "agg_persist_freeze_sticky"
+             "agg_persist_indet_freezes" "agg_freeze_trace_irreversible" "agg_persist_non_ok_clears_reconciled"
+             "uf_unlock_admit_iff" "uf_unlock_refuses_active_and_transitional" "uf_display_ack_iff_unlocked"
+             "uf_display_ack_no_skip" "uf_begin_lock_iff" "uf_finish_lock_iff" "uf_aead_refuses_cross_boot"
+             "uf_aead_unlocked_exclusive" "uf_aead_afu_refuses_bfu" "uf_aead_refuses_device_class"
+             "uf_fails_mismatch_increments" "uf_fails_exhausted_refused" "uf_wrong_trace_exact"
+             "pkg_reserve_strictly_monotone" "pkg_reserve_independent_of_consent" "pkg_reserve_refuses_ceiling"
+             "pkg_reserve_trace_never_reuses" "pkg_rot_admit_iff" "pkg_rot_missing_any_sig_fails"
+             "pkg_uninstall_refuses_live_caps" "pkg_uninstall_requires_space_purge" "pkg_uninstall_retire_iff"
+             "pkg_retired_terminal" "roll_v1_begin_refused" "roll_v1_step_refused" "roll_v1_complete_refused"
+             "roll_runtime_begin_refused" "roll_runtime_step_refused" "roll_runtime_complete_refused"
+             "roll_step_valid_eq" "roll_step_in_range" "roll_step_idempotent" "roll_step_commutative"
+             "roll_complete_refuses_incomplete" "roll_complete_advances_gen" "roll_19_indices_converge_and_complete"
+             "boxed_agreement_on_witnesses")))
     ((equal label "OsNetAccessSafety.lean")
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))
