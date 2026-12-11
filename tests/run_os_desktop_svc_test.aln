@@ -18,6 +18,7 @@
 (import os_ui_profiles :as prof)
 (import os_ui_caps :as caps)
 (import os_display :as disp)
+(import os_wm :as wm)
 (import os_input :as inp)
 (import os_keystore_fixture :as ks)
 (import os_ui_decode :as dec)
@@ -1479,6 +1480,15 @@
 (def- rep-kb ((n i64) (blk str) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (rep-kb (fx- n 1) blk (cons blk acc))))
 
+;; Advance UiKernelState monotonic and wall clocks by dt ms (for testing real >= 400 ms exposure delay).
+(def- adv-ms ((st svc/UiKernelState) (dt i64)) -> svc/UiKernelState
+  (svc/os-ui-svc-set-time st (fx+ (svc/uikernelstate-now-ms st) dt) (fx+ (svc/uikernelstate-wall-ms st) dt)))
+
+;; Build full 8-element finalize args vector from launch token tok and wasm_sha256 wsha.
+(def- mk-fin-args ((tok (map str any)) (wsha str)) -> (vec any)
+  (vec "finalize" (get tok "token_id") wsha (get tok "boot_id") (get tok "session_fence_gen")
+       (get tok "reg_rev") (get tok "dom") (get tok "endpoint_gen")))
+
 ;; Group 11a: AlienStore negative admission, JSON false denial, chunked >256KiB / >2MiB, and empty wsha finalize.
 (def- test-v2-store-hardening () -> bool !io
   (let* ((st0 (unlocked-kst nil 1000)) (mw (mk-aosa1-wire "org.alien.calc" "AlienCalc" 1)) (wb "WASM-calc-v1")
@@ -1530,35 +1540,43 @@
          (n-esc3 (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb (put rep1 "dom_sinks_cap" 6))))
          (n-name (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb (put rep1 "app_name" "AlienFiles"))))
          (p-stg (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb rep1)))
-         (st1 (car p-stg)) (sp1 (svc/uioutcome-payload (cdr p-stg)))
-         (n-dup (v2/os-ui-v2-dispatch st1 14 1 "ui_store_stage" (vec mw wb rep1)))
+         (st1a (car p-stg)) (sp1 (svc/uioutcome-payload (cdr p-stg)))
+         (n-dup (v2/os-ui-v2-dispatch st1a 14 1 "ui_store_stage" (vec mw wb rep1)))
+         (n-unpres (v2/os-ui-v2-dispatch st1a 14 1 "ui_store_consent_decide" (vec t 1)))
+         (st1p (car (v2/os-ui-v2-dispatch st1a 14 1 "ui_store_present" (vec))))
+         (n-early (v2/os-ui-v2-dispatch (adv-ms st1p 200) 14 1 "ui_store_consent_decide" (vec t 1)))
+         (st1 (adv-ms st1p 450))
          (n-prem (v2/os-ui-v2-dispatch st1 14 1 "ui_store_commit" (vec (get sp1 "op_id") 64)))
          (p-dec (v2/os-ui-v2-dispatch st1 14 1 "ui_store_consent_decide" (vec t 1)))
          (st2 (car p-dec))
          (p-com (v2/os-ui-v2-dispatch st2 14 1 "ui_store_commit" (vec (get sp1 "op_id") 64)))
          (st3 (car p-com)) (cp3 (svc/uioutcome-payload (cdr p-com))) (tok1 (get cp3 "launch_token"))
-         ;; Empty wsha rejected on finalize!
+         ;; Short / empty wsha rejected on finalize!
          (n-emp-wsha (v2/os-ui-v2-dispatch st3 14 1 "ui_store_relaunch" (vec "finalize" (get tok1 "token_id") "")))
-         (p-fin (v2/os-ui-v2-dispatch st3 14 1 "ui_store_relaunch" (vec "finalize" (get tok1 "token_id") (get rep1 "wasm_sha256"))))
+         (p-fin (v2/os-ui-v2-dispatch st3 14 1 "ui_store_relaunch" (mk-fin-args tok1 (get rep1 "wasm_sha256"))))
          (st4 (car p-fin))
+         ;; Endpoint bound on finalize: Principal resolves to dom=64!
+         (p-ep-ok (svcs/os-ui-svc-resolve-principal-dom st4 (y/make-principal 7 "org.alien.calc" (get tok1 "endpoint_gen"))))
          ;; Duplicate relaunch refused while live!
          (n-dup-rel (v2/os-ui-v2-dispatch st4 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
-         (n-rep-tok (v2/os-ui-v2-dispatch st4 14 1 "ui_store_relaunch" (vec "finalize" (get tok1 "token_id") (get rep1 "wasm_sha256"))))
+         (n-rep-tok (v2/os-ui-v2-dispatch st4 14 1 "ui_store_relaunch" (mk-fin-args tok1 (get rep1 "wasm_sha256"))))
          (mw2 (mk-aosa1-wire "org.alien.calc" "AlienCalc" 2)) (wb2 "WASM-calc-v2")
          (rep2 (mk-store-rep mw2 wb2 "org.alien.calc" "AlienCalc" 2))
          (n-live-upd (v2/os-ui-v2-dispatch st4 14 1 "ui_store_stage" (vec mw2 wb2 rep2)))
-         (st4e (v2/os-ui-v2-on-dom-exit st4 64 1))
+         (st4e (v2/os-ui-v2-on-dom-exit st4 64 (get tok1 "endpoint_gen")))
          (p-u-stg (v2/os-ui-v2-dispatch st4e 14 1 "ui_store_stage" (vec mw2 wb2 rep2)))
-         (st5 (car p-u-stg))
-         (n-rel-upd (v2/os-ui-v2-dispatch st5 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
+         (st5a (car p-u-stg))
+         (n-rel-upd (v2/os-ui-v2-dispatch st5a 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
+         (st5 (adv-ms (car (v2/os-ui-v2-dispatch st5a 14 1 "ui_store_present" (vec))) 450))
          (st5d (car (v2/os-ui-v2-dispatch st5 14 1 "ui_store_consent_decide" (vec t 1))))
          (st6 (car (v2/os-ui-v2-dispatch st5d 14 1 "ui_store_commit" (vec (get (svc/uioutcome-payload (cdr p-u-stg)) "op_id") 64))))
          (n-down (v2/os-ui-v2-dispatch st6 14 1 "ui_store_stage" (vec mw wb rep1)))
-         (p-rel (v2/os-ui-v2-dispatch st6 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
-         (st6r (car p-rel)) (tok-pre-un (get (svc/uioutcome-payload (cdr p-rel)) "launch_token"))
-         (p-un (v2/os-ui-v2-dispatch st6r 14 1 "ui_store_uninstall" (vec "org.alien.calc")))
+         ;; Commit already minted 1 pending token; duplicate relaunch before finalize must fail ERR_STATE!
+         (n-pend-rel (v2/os-ui-v2-dispatch st6 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
+         (p-un (v2/os-ui-v2-dispatch st6 14 1 "ui_store_uninstall" (vec "org.alien.calc")))
          (st7 (car p-un))
-         (n-delayed (v2/os-ui-v2-dispatch st7 14 1 "ui_store_relaunch" (vec "finalize" (get tok-pre-un "token_id") (get rep2 "wasm_sha256"))))
+         ;; Endpoint retired on uninstall!
+         (n-ep-gone (svcs/os-ui-svc-resolve-principal-dom st7 (y/make-principal 7 "org.alien.calc" (get tok1 "endpoint_gen"))))
          (p-re-stg (v2/os-ui-v2-dispatch st7 14 1 "ui_store_stage" (vec mw2 wb2 rep2)))
          (ss99 (put (get (svc/uikernelstate-fs-catalog st7) "v2_store") "hwm" 99))
          (st99 (svcs/st-set-fs st7 (put (svc/uikernelstate-fs-catalog st7) "v2_store" ss99)))
@@ -1575,20 +1593,25 @@
               (fx= (svc/uioutcome-kind (cdr p-stg)) (svc/UI-OUT-OK))
               (fx= (get sp1 "reserved_dom") 64) (fx= (get sp1 "dom_hwm") 64)
               (equal (svc/uioutcome-code (cdr n-dup)) "ERR_STATE")
+              (equal (svc/uioutcome-code (cdr n-unpres)) "ERR_STATE")
+              (equal (svc/uioutcome-code (cdr n-early)) "ERR_TOO_EARLY")
               (equal (svc/uioutcome-code (cdr n-prem)) "ERR_STALE")
+              (fx= (get (get (svc/uikernelstate-fs-catalog (car n-prem)) "v2_store") "ss") 0)
               (fx= (svc/uioutcome-kind (cdr p-com)) (svc/UI-OUT-OK))
-              (equal (svc/uioutcome-code (cdr n-emp-wsha)) "ERR_STALE")
+              (equal (svc/uioutcome-code (cdr n-emp-wsha)) "ERR_ARG")
               (fx= (svc/uioutcome-kind (cdr p-fin)) (svc/UI-OUT-OK))
+              (res/ok-p p-ep-ok) (fx= (res/ok-val p-ep-ok) 64)
               (equal (svc/uioutcome-code (cdr n-dup-rel)) "ERR_STATE")
               (equal (svc/uioutcome-code (cdr n-rep-tok)) "ERR_STALE")
               (equal (svc/uioutcome-code (cdr n-live-upd)) "ERR_PERM")
               (equal (svc/uioutcome-code (cdr n-rel-upd)) "ERR_STATE")
               (equal (svc/uioutcome-code (cdr n-down)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-pend-rel)) "ERR_STATE")
               (fx= (svc/uioutcome-kind (cdr p-un)) (svc/UI-OUT-OK))
-              (equal (svc/uioutcome-code (cdr n-delayed)) "ERR_STALE")
+              (res/err-p n-ep-gone)
               (fx= (get (svc/uioutcome-payload (cdr p-re-stg)) "reserved_dom") 65)
               (equal (svc/uioutcome-code (cdr n-ovf)) "ERR_LIMIT"))
-         "V2-T7(a): AlienStore stage/consent/commit/relaunch/update/uninstall + all negative fixtures" t)))
+         "V2-T7(a): AlienStore stage/present/consent/commit/relaunch/update/uninstall + all negative fixtures" t)))
 
 ;; Group 12 (V2-T7(b)): CLIP-CAP dual-layer clipboard, zero oracle, strict Root 18 burn, WM 2.0 snap/ptr-q & IPC deny.
 (def- test-v2-clip-and-wm () -> bool !io
@@ -1610,10 +1633,13 @@
          (st2c (vec-ref (uis/svc-ui-commit drv st2b p3 sh3 1 1 "frame3") 0))
          (st2d (vec-ref (uis/svc-ui-configure-ack drv st2c p6 sh6 1) 0))
          (st2 (vec-ref (uis/svc-ui-commit drv st2d p6 sh6 1 1 "frame6") 0))
-         ;; Snap top unoccluded window sid6 Right (x=642) first, uncovering sid3, then snap sid3 Left (x=4)!
-         (sn-r (v2/os-ui-v2-dispatch st2 14 1 "ui_wm_snap" (vec sid6 2)))
+         (sf6 (get (disp/uidisplay-surfaces (svc/uikernelstate-display st2)) sid6))
+         (sf3 (get (disp/uidisplay-surfaces (svc/uikernelstate-display st2)) sid3))
+         ;; 2-arg ui_wm_snap without hit coords rejected ERR_ARG; explicit 5-arg hits succeed!
+         (n-sn2 (v2/os-ui-v2-dispatch st2 14 1 "ui_wm_snap" (vec sid6 2)))
+         (sn-r (v2/os-ui-v2-dispatch st2 14 1 "ui_wm_snap" (vec sid6 2 (fx+ (disp/surface-x sf6) 8) (fx- (disp/surface-y sf6) 12) 1000000)))
          (st2r (car sn-r)) (pl-r (svc/uioutcome-payload (cdr sn-r)))
-         (sn-l (v2/os-ui-v2-dispatch st2r 14 1 "ui_wm_snap" (vec sid3 1)))
+         (sn-l (v2/os-ui-v2-dispatch st2r 14 1 "ui_wm_snap" (vec sid3 1 (fx+ (disp/surface-x sf3) 8) (fx- (disp/surface-y sf3) 12) 1000000)))
          (st2l (car sn-l)) (pl-l (svc/uioutcome-payload (cdr sn-l)))
          ;; Kernel-owned pointer queue: DOWN + MOVE moves window; stale q_seq rejected!
          (pi1 (v2/os-ui-v2-dispatch st2l 14 1 "ui_ptr_ingress" (vec 1 1 0 0 20 60 500000)))
@@ -1630,7 +1656,8 @@
          ;; Empty clipboard prompt returns ONLY {overlay_opened, ptr_fence_gen} (zero oracle) & grant_mint fails ERR_STALE!
          (pr-emp (v2/os-ui-v2-dispatch st2p 14 1 "ui_clip_paste_prompt" (vec 3 1)))
          (pl-emp (svc/uioutcome-payload (cdr pr-emp)))
-         (mn-emp (v2/os-ui-v2-dispatch (car pr-emp) 14 1 "ui_clip_grant_mint" (vec t)))
+         (pr-emp-p (adv-ms (car (v2/os-ui-v2-dispatch (car pr-emp) 14 1 "ui_clip_paste_present" (vec))) 450))
+         (mn-emp (v2/os-ui-v2-dispatch pr-emp-p 14 1 "ui_clip_grant_mint" (vec t)))
          ;; Focus dom=3, write clipboard (no clip_seq in reply!), revoke SurfaceCap, focus dom=6.
          (f3 (svc/make-kernelfocusrecord 1 2 3 1 sid3 1 2 1 0))
          (gm3 (inp/os-input-gesture-mint (svc/uikernelstate-gestures st2p) 7 3 1 sid3 2 1 1000 1))
@@ -1652,18 +1679,24 @@
          (st5w (svcs/st-upd (car wa-ok) (svc/uikernelstate-domains (car wa-ok)) (svc/uikernelstate-caps (car wa-ok)) (svc/uikernelstate-display (car wa-ok))
                             (svc/uikernelstate-ledger (car wa-ok)) (svc/uikernelstate-media (car wa-ok)) f6
                             (svc/uikernelstate-queues (car wa-ok)) (svc/uikernelstate-gestures (car wa-ok)) (svc/uikernelstate-next-id (car wa-ok))))
-         ;; TCB Paste Prompt (zero oracle!) + Root 18 Confirm+Decide+Burn -> dom=6 read -> replay ERR_STALE -> SAK wipe!
+         ;; TCB Paste Prompt -> Present -> premature ERR_TOO_EARLY -> omitted allow denied -> >=400ms mint -> read -> SAK wipe!
          (pr6 (v2/os-ui-v2-dispatch st5w 14 1 "ui_clip_paste_prompt" (vec 6 1)))
          (pl-pr6 (svc/uioutcome-payload (cdr pr6)))
-         (mn6 (v2/os-ui-v2-dispatch (car pr6) 14 1 "ui_clip_grant_mint" (vec t)))
+         (pr6p (car (v2/os-ui-v2-dispatch (car pr6) 14 1 "ui_clip_paste_present" (vec))))
+         (n-early-m (v2/os-ui-v2-dispatch (adv-ms pr6p 200) 14 1 "ui_clip_grant_mint" (vec t)))
+         (n-omit-m (v2/os-ui-v2-dispatch (adv-ms pr6p 450) 14 1 "ui_clip_grant_mint" (vec)))
+         (mn6 (v2/os-ui-v2-dispatch (adv-ms pr6p 450) 14 1 "ui_clip_grant_mint" (vec t)))
          (rd6 (v2/os-ui-v2-dispatch (car mn6) 6 1 "ui_clip_read" (vec 1)))
          (st6 (car rd6)) (p-rd6 (svc/uioutcome-payload (cdr rd6)))
          (rd6-rep (v2/os-ui-v2-dispatch st6 6 1 "ui_clip_read" (vec 1)))
-         (sak-r (y/os-trap drv st6 ph "ui_host_sak" (vec 1 1000)))
-         (st-sak (vec-ref sak-r 0)))
+         (sak-r (y/os-trap drv st6 ph "ui_host_sak" (vec 1 1450)))
+         (st-sak (vec-ref sak-r 0))
+         ;; Mode-1 read while locked via os-ui-svc-dispatch must return uniform ERR_STALE (not ERR_STATE)!
+         (rd-lk (svc/os-ui-svc-dispatch st-sak p6 "ui_clip_read" (vec 1))))
     (chk (and (equal (get (vec-ref r3-ipc 2) "code") "ERR_RIGHTS")
               (equal (get (vec-ref r6-ipc 2) "code") "ERR_RIGHTS")
               (equal (get n-imp-w "code") "ERR_PERM") (equal (get n-imp-r "code") "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-sn2)) "ERR_ARG")
               (fx= (get pl-l "x") 4) (fx= (get pl-l "y") 72) (fx= (get pl-r "x") 642)
               (equal (svc/uioutcome-code (cdr n-qstale)) "ERR_STALE")
               (fx= (svc/uioutcome-kind (cdr pd2)) (svc/UI-OUT-OK))
@@ -1674,12 +1707,78 @@
               (fx= (svc/uioutcome-kind (cdr w3)) (svc/UI-OUT-OK)) (not (has pl-w3 "clip_seq"))
               (equal (svc/uioutcome-code (cdr r6-uncons)) "ERR_STALE")
               (not (null (get (svc/uioutcome-payload (cdr wa-sm)) "viewport_suspended")))
+              (equal (svc/uioutcome-code (cdr n-early-m)) "ERR_TOO_EARLY")
+              (equal (svc/uioutcome-code (cdr n-omit-m)) "ERR_STALE")
               (fx= (svc/uioutcome-kind (cdr rd6)) (svc/UI-OUT-OK)) (not (has p-rd6 "clip_seq"))
               (equal (get p-rd6 "payload") "hello-from-files")
               (fx= (fxand (get p-rd6 "merged_sinks") 2) 2) (fx= (fxand (get p-rd6 "merged_sinks") 16) 0)
               (equal (svc/uioutcome-code (cdr rd6-rep)) "ERR_STALE")
-              (not (has (get (svc/uikernelstate-fs-catalog st-sak) "v2_clip") "occ")))
+              (not (has (get (svc/uikernelstate-fs-catalog st-sak) "v2_clip") "occ"))
+              (equal (svc/uioutcome-code (cdr rd-lk)) "ERR_STALE"))
          "V2-T7(b): CLIP-CAP zero-oracle/Root18/attenuation/replay/wipe + WM 2.0 snap/ptr-q + IPC/impersonation deny" t)))
+
+;; Helper: enqueue n dummy MOVE events into v2_ptr_q for overflow testing.
+(def- fill-ptrq ((st svc/UiKernelState) (n i64)) -> svc/UiKernelState
+  (if (fx<= n 0) st
+    (fill-ptrq (car (v2/os-ui-v2-dispatch st 14 1 "ui_ptr_ingress" (vec 2 1 0 -1 10 10 (fx+ 1000 n)))) (fx- n 1))))
+
+;; Group 14 (Sol H1/H5/M1/M5 regressions): diverging req_id != consent_id burn, monotonic nseq across wipe,
+;; atomic ptr-q overflow, explicit op_id/dom commit cleanup vs mismatch preserve, and exact (dom, gen) exit!
+(def- test-v2-sol-regressions () -> bool !io
+  (let* ((drv (svc/os-ui-driver)) (st0a (unlocked-kst nil 1000))
+         ;; H1: Advance ledger next-consent-id via an unrelated admit+cancel so consent_id (2,3) != op_id/clip_seq (1)!
+         (ad0 (con/os-consent-admit-sys (svc/uikernelstate-ledger st0a) (con/CONSENT-SYSTEM-ACTION) 14 99 "dummy"
+                (con/SYSTGT-CLIPBOARD) 99 3 6 "00" 14 1 1 t 1000 30000))
+         (lg0 (con/os-consent-cancel (con/uiadmitout-ledger (res/ok-val ad0)) 1000 0))
+         (st0 (svcs/st-set-ledger st0a lg0))
+         ;; H1 Store: consent_id=2 != op_id=1 -> commit burns cleanly!
+         (mw (mk-aosa1-wire "org.alien.calc" "AlienCalc" 1)) (wb "WASM-calc-v1")
+         (rep1 (mk-store-rep mw wb "org.alien.calc" "AlienCalc" 1))
+         (s1 (car (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb rep1))))
+         ;; M1: omitted/non-fixnum commit args -> ERR_ARG & active stage untouched; wrong (op_id,dom) -> ERR_STALE & untouched!
+         (m1-omit (v2/os-ui-v2-dispatch s1 14 1 "ui_store_commit" (vec)))
+         (m1-mis (v2/os-ui-v2-dispatch s1 14 1 "ui_store_commit" (vec 999 64)))
+         (s1p (adv-ms (car (v2/os-ui-v2-dispatch s1 14 1 "ui_store_present" (vec))) 450))
+         (s2 (car (v2/os-ui-v2-dispatch s1p 14 1 "ui_store_consent_decide" (vec t 1))))
+         (s3 (v2/os-ui-v2-dispatch s2 14 1 "ui_store_commit" (vec 1 64)))
+         ;; H1 Clip: consent_id=3 != clip_seq=1 -> grant_mint burns cleanly!
+         (c3 (uis/svc-ui-surface-create drv (car s3) (y/make-principal 7 "alien-files" 1) 1 0 400 260 0))
+         (sh3 (get (vec-ref c3 2) "surface_handle"))
+         (sid3 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps (vec-ref c3 0)) 3 1 sh3))))
+         (st-c0 (vec-ref (uis/svc-ui-commit drv (vec-ref (uis/svc-ui-configure-ack drv (vec-ref c3 0) (y/make-principal 7 "alien-files" 1) sh3 1) 0)
+                           (y/make-principal 7 "alien-files" 1) sh3 1 1 "f3") 0))
+         (f3 (svc/make-kernelfocusrecord 1 2 3 1 sid3 1 2 1 0))
+         (gm3 (inp/os-input-gesture-mint (svc/uikernelstate-gestures st-c0) 7 3 1 sid3 2 1 1450 1))
+         (st-c1 (svcs/st-upd st-c0 (svc/uikernelstate-domains st-c0) (svc/uikernelstate-caps st-c0) (svc/uikernelstate-display st-c0)
+                             (svc/uikernelstate-ledger st-c0) (svc/uikernelstate-media st-c0) f3
+                             (svc/uikernelstate-queues st-c0) (inp/uitokenminted-gestures gm3) (svc/uikernelstate-next-id st-c0)))
+         (st-w (car (v2/os-ui-v2-dispatch st-c1 3 1 "ui_clip_write" (vec "h1-diverge" (inp/uitokenminted-handle gm3) sh3))))
+         ;; M5: wrong gen (3, 99) exit MUST NOT wipe (3, 1) clipboard; exact (3, 1) exit DOES wipe!
+         (st-wg (v2/os-ui-v2-on-dom-exit st-w 3 99))
+         (st-eg (v2/os-ui-v2-on-dom-exit st-w 3 1))
+         (pr (car (v2/os-ui-v2-dispatch st-wg 14 1 "ui_clip_paste_prompt" (vec 6 1))))
+         (prp (adv-ms (car (v2/os-ui-v2-dispatch pr 14 1 "ui_clip_paste_present" (vec))) 450))
+         (mn (v2/os-ui-v2-dispatch prp 14 1 "ui_clip_grant_mint" (vec t)))
+         ;; H5: ptr_next_seq monotonic across clip-wipe & atomic queue overflow >128 fails ERR_LIMIT without mutating contacts!
+         (st-q1 (car (v2/os-ui-v2-dispatch st0 14 1 "ui_ptr_ingress" (vec 1 1 0 0 10 10 1000))))
+         (nseq1 (get (get (svc/uikernelstate-fs-catalog st-q1) "v2_ptr_q") "nseq"))
+         (st-wp (v2/os-ui-v2-clip-wipe st-q1))
+         (nseq2 (get (get (svc/uikernelstate-fs-catalog st-wp) "v2_ptr_q") "nseq"))
+         (st-128 (fill-ptrq st0 128))
+         (ovf-dn (v2/os-ui-v2-dispatch st-128 14 1 "ui_ptr_ingress" (vec 1 9 0 0 10 10 9999))))
+    (chk (and (equal (svc/uioutcome-code (cdr m1-omit)) "ERR_ARG")
+              (fx= (get (get (svc/uikernelstate-fs-catalog (car m1-omit)) "v2_store") "ss") 2)
+              (equal (svc/uioutcome-code (cdr m1-mis)) "ERR_STALE")
+              (fx= (get (get (svc/uikernelstate-fs-catalog (car m1-mis)) "v2_store") "ss") 2)
+              (fx= (svc/uioutcome-kind (cdr s3)) (svc/UI-OUT-OK))
+              (fx= (get (get (svc/uikernelstate-fs-catalog st-wg) "v2_clip") "occ") 1)
+              (not (has (get (svc/uikernelstate-fs-catalog st-eg) "v2_clip") "occ"))
+              (fx= (svc/uioutcome-kind (cdr mn)) (svc/UI-OUT-OK))
+              (fx>= nseq2 nseq1) (fx> nseq2 1)
+              (null (map-keys (wm/uiwm-ingress-contacts (svc/uikernelstate-wm st-wp))))
+              (equal (svc/uioutcome-code (cdr ovf-dn)) "ERR_LIMIT")
+              (null (map-keys (wm/uiwm-ingress-contacts (svc/uikernelstate-wm (car ovf-dn))))))
+         "V2-T7(d): Sol H1/H5/M1/M5 regressions (diverging req_id!=consent_id, monotonic nseq, atomic ptr-q overflow, exact (dom,gen))" t)))
 
 ;; Group 13 (V2-T7(c)): host_tick watchdog gap pet keeps live session unlocked while >1000 ms stall commits FULL lock fence!
 (def- test-v2-host-tick-watchdog () -> bool !io
@@ -1721,8 +1820,9 @@
          (ok (and (test-ui-svc-hardening-regressions) ok))
          (ok (and (test-v2-store-kernel) ok))
          (ok (and (test-v2-clip-and-wm) ok))
+         (ok (and (test-v2-sol-regressions) ok))
          (ok (and (test-v2-host-tick-watchdog) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 13 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM and V2-WATCHDOG groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 14 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL and V2-WATCHDOG groups OK")
              0)
       1)))
