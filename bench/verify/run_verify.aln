@@ -3701,7 +3701,23 @@
          "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
     (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
          "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
-    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)))
+    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)
+    (vec "AlienSModel" 'alien-s-prelude "bench/verify/alien_s/AlienSModel.lean" nil (list "--emit-prelude"))
+    (vec "ExtractedA64Hal" 'alien-s-extracted "bench/verify/alien_s/ExtractedA64Hal.lean"
+         "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+         (list "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+               "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src,xa-a64-hal-priv-src"
+               "--mmio-model" "trace" "--isa-oracle" "aarch64" "--import-prelude"
+               "--module" "AlienOS.ExtractedA64Hal"))
+    (vec "A64HalRefinementProofs" 'proof "bench/verify/alien_s/A64HalRefinementProofs.lean" nil nil)
+    (vec "ExtractedRuntimeLeaves" 'alien-s-extracted "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
+         "src/xa_air_rt_w1_data_hamt_a.aln,src/xa_air_rt_w1_data_pvec.aln,src/xa_air_rt_w1_num.aln"
+         (list "--standalone-leaves"
+               "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
+               "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
+               "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
+               "--import-prelude" "--module" "AlienRuntime.ExtractedLeaves"))
+    (vec "RuntimeLeavesProofs" 'proof "bench/verify/alien_s/RuntimeLeavesProofs.lean" nil nil)))
 
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
@@ -9909,6 +9925,42 @@
        (if (null bad)
          (cons 'ok nil)
          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))))
+    ((equal label "AlienSModel.lean")
+     (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
+       (if (null bad)
+         (cons 'ok nil)
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))))
+    ((or (equal label "ExtractedA64Hal.lean") (equal label "ExtractedRuntimeLeaves.lean"))
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         (t (cons 'ok nil)))))
+    ((equal label "A64HalRefinementProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel" "ExtractedA64Hal"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         ((null (member "ExtractedA64Hal" imps))
+          (cons 'err (cat label ": missing mandatory 'import ExtractedA64Hal'")))
+         (t (cons 'ok nil)))))
+    ((equal label "RuntimeLeavesProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel" "ExtractedRuntimeLeaves"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         ((null (member "ExtractedRuntimeLeaves" imps))
+          (cons 'err (cat label ": missing mandatory 'import ExtractedRuntimeLeaves'")))
+         (t (cons 'ok nil)))))
     ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem"))
      (let* ((imps (rv-lean-file-imports raw)) (allowed (rv-alienfs-allowed-imports label))
             (bad (rv-first-disallowed-import imps allowed))
@@ -10616,7 +10668,9 @@
     (let* ((imp (car imps))
            (entry (rv-crypto-module-entry imp)))
       (cond
-        ((or (null entry) (not (or (eq (at entry 1) 'extracted) (eq (at entry 1) 'prelude))))
+        ((or (null entry)
+             (not (or (eq (at entry 1) 'extracted) (eq (at entry 1) 'prelude)
+                      (eq (at entry 1) 'alien-s-extracted) (eq (at entry 1) 'alien-s-prelude))))
          (rv-check-extracted-imports-loop (cdr imps) proof-keys label root))
         ((null root)
          (cons 'err (cat label ": cannot locate repo root to verify extracted bindings for '" imp "'")))
@@ -11369,12 +11423,35 @@
 (def rv-rev-onto (xs acc)
   (if (null xs) acc (rv-rev-onto (cdr xs) (cons (car xs) acc))))
 
-;; True when a registered bridge module is mechanically generated by alien-lean ('extracted or 'prelude).
+;; True when a registered bridge module is mechanically generated by alien-lean.
 (def rv-crypto-generated-p (kind)
-  (or (eq kind 'extracted) (eq kind 'prelude)))
+  (or (eq kind 'extracted) (eq kind 'prelude) (eq kind 'alien-s-extracted) (eq kind 'alien-s-prelude)))
 
-;; Regenerates an 'extracted or 'prelude bridge module with the repository's own build/alien and
-;; build/alien-lean in work-dir. Returns ('ok . lean-bytes) or ('err . msg).
+;; True when a module name belongs to the Typed Alien-S extracted suite under bench/verify/alien_s/.
+(def rv-alien-s-mod-p (nm)
+  (or (equal nm "AlienSModel")
+      (equal nm "ExtractedA64Hal")
+      (equal nm "A64HalRefinementProofs")
+      (equal nm "ExtractedRuntimeLeaves")
+      (equal nm "RuntimeLeavesProofs")))
+
+;; Resolve repo-relative --file and --source path arguments against root for alien-lean --alien-s.
+(def rv-alien-s-resolve-args (root args acc)
+  (cond
+    ((null args) (reverse acc))
+    ((and (equal (car args) "--file") (not (null (cdr args))))
+     (rv-alien-s-resolve-args root (cdr (cdr args)) (cons (sh/path-join root (car (cdr args))) (cons "--file" acc))))
+    ((and (equal (car args) "--source") (not (null (cdr args))))
+     (let* ((spec (car (cdr args)))
+            (col (string-find spec ":" 0))
+            (resolved (if (fx< col 0)
+                        (sh/path-join root spec)
+                        (cat (sh/path-join root (sub spec 0 col)) (sub spec col (len spec))))))
+       (rv-alien-s-resolve-args root (cdr (cdr args)) (cons resolved (cons "--source" acc)))))
+    (t (rv-alien-s-resolve-args root (cdr args) (cons (car args) acc)))))
+
+;; Regenerates an 'extracted, 'prelude, 'alien-s-prelude, or 'alien-s-extracted bridge module in work-dir.
+;; Returns ('ok . lean-bytes) or ('err . msg).
 (def rv-crypto-regen (root entry work-dir) (!fs !exec !try)
   (let* ((mod (at entry 0))
          (kind (at entry 1))
@@ -11384,6 +11461,15 @@
          (tsecs (rv-detect-acr-timeout)))
     (cond
       ((not (sh/file-p alien-lean)) (cons 'err (cat mod ": build/alien-lean is missing for the provenance check")))
+      ((or (eq kind 'alien-s-prelude) (eq kind 'alien-s-extracted))
+       (let* ((argv (append (list alien-lean "--alien-s")
+                            (append (rv-alien-s-resolve-args root (at entry 4) nil) (list "--out" regen))))
+              (r (sh/exec-timeout tsecs nil argv "")))
+         (if (not (fx= (at r 0) 0))
+           (cons 'err (cat mod ": alien-lean --alien-s failed: " (at r 1) (at r 2)))
+           (let ((rd (rv-read-nonlink-file regen)))
+             (if (car rd) (cons 'ok (cdr rd))
+               (cons 'err (cat mod ": cannot read the regenerated Alien-S file: " (cdr rd))))))))
       ((eq kind 'prelude)
        (let ((r (sh/exec-timeout tsecs nil (list alien-lean "--emit-prelude" "--out" regen) "")))
          (if (not (fx= (at r 0) 0))
@@ -11440,6 +11526,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
                     ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/alien_s/") "./bench/verify/run_verify.aln --alien-s-extract")
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
@@ -11472,7 +11559,8 @@
          (if (equal pfx "")
            (or (s/starts-with (at (car entries) 2) "bench/verify/os/")
                (s/starts-with (at (car entries) 2) "bench/verify/media/")
-               (s/starts-with (at (car entries) 2) "bench/verify/db/"))
+               (s/starts-with (at (car entries) 2) "bench/verify/db/")
+               (s/starts-with (at (car entries) 2) "bench/verify/alien_s/"))
            (not (s/starts-with (at (car entries) 2) pfx))))
      (rv-run-extract-prefix root (cdr entries) pfx))
     (t
@@ -11536,8 +11624,10 @@
          (wr (rv-try-write-file src raw)))
     (if (not (car wr))
       (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
-      (let* ((res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir))
-                                   (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src) ""))
+      (let* ((lcmd (if (rv-alien-s-mod-p mod)
+                     (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
+                     (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src)))
+             (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
              (out (cat (at res 1) (at res 2)))
              (chk (rv-check-acr-lean-output out (at res 0) label audited)))
         (if (eq (car chk) 'ok)
@@ -11728,9 +11818,17 @@
                           1))
                        (t
                        (let* ((tsecs (rv-detect-acr-timeout))
-                              (lean-cmd (if (null olean-path)
-                                          (list lean-bin "-DwarningAsError=true" snap-path)
-                                          (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path)))
+                              (mod-stem (if (s/ends-with label ".lean") (sub label 0 (fx- (len label) 5)) ""))
+                              (as-p (rv-alien-s-mod-p mod-stem))
+                              (lean-cmd (cond
+                                          ((and (null olean-path) as-p)
+                                           (list lean-bin "--tstack=8192" "-DwarningAsError=true" snap-path))
+                                          ((null olean-path)
+                                           (list lean-bin "-DwarningAsError=true" snap-path))
+                                          (as-p
+                                           (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path))
+                                          (t
+                                           (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path))))
                               (res (sh/exec-timeout tsecs (cdr prep) lean-cmd ""))
                               (out (cat (at res 1) (at res 2)))
                               (chk (rv-check-acr-lean-output out (at res 0) label expected-aud))
@@ -11755,6 +11853,124 @@
                                           (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
                               0)))))))))))))))))
 
+;; Run live `build/alien-lean --alien-s ... --check` byte-exact freshness gate on one generated Alien-S Lean module.
+(def rv-alien-s-check-fresh-one (root alien-lean mod) (!io !fs-ro !exec !try)
+  (let ((entry (rv-crypto-module-entry mod)))
+    (if (null entry)
+      (cons 'err (cat mod ": missing registry entry"))
+      (let* ((rel (at entry 2))
+             (abs (sh/path-join root rel))
+             (argv (append (list alien-lean "--alien-s")
+                           (append (rv-alien-s-resolve-args root (at entry 4) nil)
+                                   (list "--check" "--out" abs))))
+             (r (sh/exec-timeout (rv-detect-acr-timeout) nil argv "")))
+        (if (fx= (at r 0) 0)
+          (progn
+            (print (cat "[OK] freshness --check passed: " rel))
+            (cons 'ok nil))
+          (cons 'err (cat rel ": freshness --check failed (drift detected): " (at r 1) (at r 2))))))))
+
+;; Check byte-exact freshness across all generated Alien-S modules in order; fails closed on any 1-byte drift.
+(def rv-alien-s-check-fresh-all (root alien-lean mods) (!io !fs-ro !exec !try)
+  (if (null mods)
+    (cons 'ok nil)
+    (let ((r (rv-alien-s-check-fresh-one root alien-lean (car mods))))
+      (if (eq (car r) 'ok) (rv-alien-s-check-fresh-all root alien-lean (cdr mods)) r))))
+
+;; Audit and compile one Alien-S module inside snap-dir under isolated LEAN_PATH with 1-to-1 #print axioms verification.
+;; Returns ('ok . (pub-count . aud-count)) or ('err . msg).
+(def rv-alien-s-verify-one (root mod emit-olean snap-dir lean-bin) (!io !fs !exec !try)
+  (let ((entry (rv-crypto-module-entry mod)))
+    (if (null entry)
+      (cons 'err (cat mod ": missing registry entry"))
+      (let* ((rel (at entry 2))
+             (abs (sh/path-join root rel))
+             (rd (rv-read-nonlink-file abs)))
+        (if (not (car rd))
+          (cons 'err (cat rel ": cannot read: " (cdr rd)))
+          (let* ((raw (cdr rd))
+                 (label (sh/basename abs))
+                 (proof-p (eq (at entry 1) 'proof))
+                 (g (rv-static-gate raw label t))
+                 (cov (cond
+                        ((not (eq (car g) 'ok)) g)
+                        (proof-p (rv-check-audit-coverage (cdr g) label t))
+                        (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
+                 (mi (if (eq (car cov) 'ok) (rv-check-module-imports raw label) cov))
+                 (sh (if (and (eq (car mi) 'ok) proof-p)
+                       (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)
+                       mi)))
+            (if (not (eq (car sh) 'ok))
+              sh
+              (let* ((pub (at (cdr g) 0))
+                     (file-aud (cdr cov))
+                     (synth-p (and (not proof-p) (null file-aud) (not (null pub))))
+                     (snap-bytes (if synth-p (cat raw "\n" (rv-build-synth-axiom-audits pub nil)) raw))
+                     (expected-aud (if synth-p pub file-aud))
+                     (src (sh/path-join snap-dir (cat mod ".lean")))
+                     (olean (sh/path-join snap-dir (cat mod ".olean")))
+                     (wr (rv-try-write-file src snap-bytes)))
+                (if (not (car wr))
+                  (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
+                  (let* ((lcmd (if emit-olean
+                                 (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
+                                 (list lean-bin "--tstack=8192" "-DwarningAsError=true" src)))
+                         (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
+                         (out (cat (at res 1) (at res 2)))
+                         (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
+                    (if (not (eq (car chk) 'ok))
+                      (cons 'err (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) "")))
+                      (progn
+                        (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
+                                    (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                        (cons 'ok (cons (length pub) (cdr chk)))))))))))))))
+
+;; Run the ordered list of (mod . emit-olean) specs inside snap-dir, accumulating (pub-total . aud-total).
+(def rv-alien-s-verify-all (root items snap-dir lean-bin pub-acc aud-acc) (!io !fs !exec !try)
+  (if (null items)
+    (cons 'ok (cons pub-acc aud-acc))
+    (let* ((it (car items))
+           (r (rv-alien-s-verify-one root (car it) (cdr it) snap-dir lean-bin)))
+      (if (eq (car r) 'ok)
+        (rv-alien-s-verify-all root (cdr items) snap-dir lean-bin
+          (fx+ pub-acc (car (cdr r))) (fx+ aud-acc (cdr (cdr r))))
+        r))))
+
+;; `--alien-s-extract`: verify byte-exact freshness (--check) of all generated Alien-S Lean files against live
+;; `build/alien-lean --alien-s`, then compile and axiom-audit all 5 modules in dependency order under isolated LEAN_PATH.
+(def rv-run-alien-s-extract (root lean-opt) (!io !fs !exec !try)
+  (let* ((alien-lean (sh/path-join root "build/alien-lean"))
+         (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
+    (cond
+      ((not (sh/file-p alien-lean))
+       (progn (print-err (cat "[FAIL] alien-s-extract: missing " alien-lean " (run make all)")) 1))
+      ((null lean-bin)
+       (progn (print-err "[FAIL] alien-s-extract: lean not found in PATH") 1))
+      (t
+       (let ((fr (rv-alien-s-check-fresh-all root alien-lean
+                   (list "AlienSModel" "ExtractedA64Hal" "ExtractedRuntimeLeaves"))))
+         (if (not (eq (car fr) 'ok))
+           (progn (print-err (cat "[FAIL] alien-s-extract: " (cdr fr))) 1)
+           (let ((snap-dir (sh/mktemp-dir "alien_s_extract_snap")))
+             (if (null snap-dir)
+               (progn (print-err "[FAIL] alien-s-extract: failed to create private snapshot directory") 1)
+               (let* ((order (list (cons "AlienSModel" t)
+                                   (cons "ExtractedA64Hal" t)
+                                   (cons "A64HalRefinementProofs" nil)
+                                   (cons "ExtractedRuntimeLeaves" t)
+                                   (cons "RuntimeLeavesProofs" nil)))
+                      (vr (rv-alien-s-verify-all root order snap-dir lean-bin 0 0))
+                      (_rm (sh/rm-rf snap-dir)))
+                 (if (eq (car vr) 'ok)
+                   (progn
+                     (print (cat "[PASS] alien-s-extract: 3/3 freshness --check, 5/5 Init-only modules, "
+                                 (str (car (cdr vr))) " public theorem(s), "
+                                 (str (cdr (cdr vr))) " axiom report(s) verified (0 sorry, 0 warnings)"))
+                     0)
+                   (progn
+                     (print-err (cat "[FAIL] alien-s-extract: " (cdr vr)))
+                     1)))))))))))
+
 ;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
 (def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
   (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
@@ -11763,6 +11979,7 @@
       ((not (null scan-file)) (rv-run-audit-lean-file scan-file t root))
       ((not (null acr-file)) (rv-run-verify-acr-file acr-file lean-opt root))
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
+      ((get opts "alien-s-extract") (rv-run-alien-s-extract root lean-opt))
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
       ((get opts "gen-w8-vectors") (rv-run-gen-w8-vectors root (get opts "check")))
       ((not (null (get opts "check-crypto-extraction")))
@@ -11798,6 +12015,7 @@
                   (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")
                   (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
+                  (list "alien-s-extract" 'flag nil nil "Verify Typed Alien-S extracted Lean 4 suites (byte-exact --check freshness, isolated LEAN_PATH, -DwarningAsError=true, Init-only import scan, 100% #print axioms audit)")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
@@ -11882,11 +12100,18 @@
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "touch-extract")
+                     (get opts "db-extract") (get opts "touch-extract") (get opts "alien-s-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --game-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "alien-s-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract")
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --alien-s-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
-                (not (null (get opts "check-crypto-extraction")))
+                (not (null (get opts "check-crypto-extraction"))) (get opts "alien-s-extract")
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
                 (get opts "media-extract") (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract")
                 (not (null acr-file)))

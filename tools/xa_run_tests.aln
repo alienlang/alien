@@ -2265,15 +2265,22 @@
       (let ((st (xrt-do-examples-body (xrt-new-state nil) cfg jobs)))
         (car (xrt-summary st))))))
 
-;; Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+;; Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 (def xrt-cmd-verify (cfg) (!io !fs !exec !try)
   (let ((drc (xrt-ensure-deps cfg)))
     (if (not (fx= drc 0))
       drc
       (let* ((job (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
                     (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") nil nil)))
-             (st (xrt-run-serial-step (xrt-new-state nil) job)))
-        (car (xrt-summary st))))))
+             (st1 (xrt-run-serial-step (xrt-new-state nil) job))
+             (as-job (xrt-mk-job 'verify-cmd "verify-alien-s-extract" ""
+                       (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
+                            (list "--alien-s-extract") nil)))
+             (st2 (if (null (sh/find-lean))
+                    (xrt-record-step st1 "verify-alien-s-extract" "" 0
+                      "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                    (xrt-run-serial-step st1 as-job))))
+        (car (xrt-summary st2))))))
 
 ;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
 ;; gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
@@ -2299,10 +2306,17 @@
                  (vjob (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
                          (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") vargs2
                               (list (cons "UPDATE_BENCH_DOCS" "0")))))
-                 (st3 (xrt-run-serial-step st2 vjob)))
+                 (st3 (xrt-run-serial-step st2 vjob))
+                 (as-job (xrt-mk-job 'verify-cmd "verify-alien-s-extract" ""
+                           (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path")
+                                (list "--alien-s-extract") nil)))
+                 (st4 (if (null (sh/find-lean))
+                        (xrt-record-step st3 "verify-alien-s-extract" "" 0
+                          "[SKIP] verify-alien-s-extract: lean not found\n" "")
+                        (xrt-run-serial-step st3 as-job))))
             (progn
               (sh/rm-rf vdir)
-              (car (xrt-summary st3)))))))))
+              (car (xrt-summary st4)))))))))
 
 ;; Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary.
 (def xrt-cmd-fuzz (cfg jobs) (!io !fs !exec !try)
