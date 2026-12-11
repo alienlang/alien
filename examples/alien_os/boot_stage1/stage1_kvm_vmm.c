@@ -69,16 +69,17 @@ static uint32_t rd_be32(const uint8_t *p) {
 }
 
 /* Populate a valid 128-byte AOSC record (matching lib/os_boot_codec.aln & lib/os_boot_ctl.aln byte-for-byte) */
-static void build_aosc(uint8_t out[128], uint64_t bcb_seq, uint64_t boot_seq, uint8_t active) {
+static void build_aosc_ex(uint8_t out[128], uint64_t bcb_seq, uint64_t boot_seq, uint8_t active, uint16_t flags,
+                          uint8_t st_a, uint8_t tr_a, uint8_t st_b, uint8_t tr_b) {
     memset(out, 0, 128);
     wr_le32(out + 0, 0x43534F41u); /* "AOSC" */
     wr_le16(out + 4, 1u);          /* ver = 1 */
-    wr_le16(out + 6, 0u);          /* flags = 0 */
+    wr_le16(out + 6, flags);       /* flags (0=normal, 4=BCB-RESET) */
     wr_le64(out + 8, bcb_seq);
     wr_le64(out + 16, boot_seq);
     out[24] = active;
-    out[25] = 2u; out[26] = 3u;    /* Slot A: GOOD, tries=3 (matches canonical lib/os_boot_ctl.aln max_tries) */
-    out[27] = 2u; out[28] = 1u;    /* Slot B: GOOD, tries=1 */
+    out[25] = st_a; out[26] = tr_a;
+    out[27] = st_b; out[28] = tr_b;
     for (int i = 0; i < 32; i++) {
         out[32 + i] = (uint8_t)(0xA0u + i);
         out[64 + i] = (uint8_t)(0xB0u + i);
@@ -88,6 +89,10 @@ static void build_aosc(uint8_t out[128], uint64_t bcb_seq, uint64_t boot_seq, ui
     wr_le64(out + 104, 10u);
     wr_le64(out + 112, 11u);
     wr_le32(out + 124, crc32c_sw(out, 124));
+}
+
+static void build_aosc(uint8_t out[128], uint64_t bcb_seq, uint64_t boot_seq, uint8_t active) {
+    build_aosc_ex(out, bcb_seq, boot_seq, active, 0u, 2u, 3u, 2u, 1u);
 }
 
 static int tpm_startup_clear(void) {
@@ -210,7 +215,7 @@ typedef struct {
 } RunRes;
 
 static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tamper_both,
-                       int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec) {
+                       int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec, int m5_mode) {
     RunRes out;
     memset(&out, 0, sizeof(out));
 
@@ -233,25 +238,33 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
 
     /* Populate BootMedia at 0x200000 */
     uint8_t *bm = ram + MEDIA_ADDR;
-    memset(bm, 0, 512);
-    build_aosc(bm + 0,   7u, 12u, 1u);
-    if (tamper_conflict) build_aosc(bm + 128, 7u, 12u, 0u); /* Same bcb_seq=7, different active slot -> conflict! */
-    else                 build_aosc(bm + 128, 6u, 11u, 1u);
+    memset(bm, 0, 640);
+    if (m5_mode == 1) {
+        /* K8: production ops-recovery-reimage emits flags=4(BCB-RESET), active=target, target=PENDING(1) tries=1! */
+        build_aosc_ex(bm + 0,   8u, 13u, 0u, 4u, 1u, 1u, 2u, 1u); /* Slot A re-image (winner) */
+        build_aosc_ex(bm + 128, 7u, 12u, 1u, 0u, 2u, 3u, 2u, 1u); /* Predecessor (non-BCB-RESET negative) */
+        build_aosc_ex(bm + 428, 9u, 14u, 1u, 4u, 2u, 3u, 1u, 1u); /* Slot B re-image (offset 428 = m5_reimage_b) */
+    } else {
+        build_aosc(bm + 0,   7u, 12u, 1u);
+        if (tamper_conflict) build_aosc(bm + 128, 7u, 12u, 0u); /* Same bcb_seq=7, different active slot -> conflict! */
+        else                 build_aosc(bm + 128, 6u, 11u, 1u);
+    }
     if (tamper_ma || tamper_both) bm[10] ^= 0xFFu;
     if (tamper_both)              bm[128 + 10] ^= 0xFFu;
 
     int64_t admit[18] = {
         2, 2, 0, 0, 0,
-        2, 2, 1, 1,
+        (m5_mode == 1) ? 2 : 1, (m5_mode == 1) ? 2 : 1, 1, 1,
         tamper_rb ? 2 : 4, 3, 100,
         7, 7, 2, 2, 1, 1
     };
     for (int i = 0; i < 18; i++) wr_le64(bm + 256 + i * 8, (uint64_t)admit[i]);
     wr_le64(bm + 400, 12ULL);
-    wr_le32(bm + 408, 1u);
-    wr_le32(bm + 412, 0u);
+    wr_le32(bm + 408, (m5_mode == 1) ? 3u : 1u); /* MODE-RECOVERY(3) for K8, MODE-VENDOR(1) otherwise */
+    wr_le32(bm + 412, (m5_mode == 1) ? 1u : 0u); /* force_recovery=1 for K8 => choice=2 (RECOVERY-A) */
     wr_le32(bm + 416, tamper_ho ? 1u : 0u);
     wr_le32(bm + 420, tamper_dup_sec ? 1u : 0u);
+    wr_le32(bm + 424, (uint32_t)m5_mode);
 
     struct kvm_userspace_memory_region reg = {
         .slot = 0, .flags = 0, .guest_phys_addr = 0, .memory_size = GUEST_RAM_SIZE,
@@ -374,7 +387,7 @@ static int cmp_dbl(const void *a, const void *b) {
 int main(int argc, char **argv) {
     const char *guest_path = NULL;
     const char *state_dir = NULL;
-    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, tamper_dup_sec = 0, bench_n = 0;
+    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, tamper_dup_sec = 0, m5_mode = 0, bench_n = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--guest") == 0 && i + 1 < argc) guest_path = argv[++i];
@@ -385,6 +398,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tamper-rollback") == 0) tamper_rb = 1;
         else if (strcmp(argv[i], "--tamper-handoff") == 0) tamper_ho = 1;
         else if (strcmp(argv[i], "--tamper-dup-secret") == 0) tamper_dup_sec = 1;
+        else if (strcmp(argv[i], "--m5-recovery-reimage") == 0) m5_mode = 1;
+        else if (strcmp(argv[i], "--m5-aospv2-rollover") == 0) m5_mode = 2;
         else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_n = atoi(argv[++i]);
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 2; }
     }
@@ -410,9 +425,9 @@ int main(int argc, char **argv) {
         double samples[200];
         uint64_t peak_mem = 0;
         int all_ok = 1;
-        for (int w = 0; w < 2; w++) (void)run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0);
+        for (int w = 0; w < 2; w++) (void)run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0, 0);
         for (int i = 0; i < bench_n; i++) {
-            RunRes r = run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0);
+            RunRes r = run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0, 0);
             if (!r.ok || !strstr(r.serial, "KERNEL_ENTERED=1") || !strstr(r.serial, "status=OK") ||
                 !strstr(r.serial, "scrub_ok=1") || !strstr(r.serial, "handoff_ok=1") ||
                 !strstr(r.serial, "crb_retired=1") || !r.crb_zero_verified ||
@@ -434,7 +449,7 @@ int main(int argc, char **argv) {
         return all_ok ? 0 : 1;
     }
 
-    RunRes r = run_once(kvm_fd, &img, tamper_ma, tamper_both, tamper_conflict, tamper_rb, tamper_ho, tamper_dup_sec);
+    RunRes r = run_once(kvm_fd, &img, tamper_ma, tamper_both, tamper_conflict, tamper_rb, tamper_ho, tamper_dup_sec, m5_mode);
     close(kvm_fd);
     free(img.buf);
     printf("%s", r.serial);
