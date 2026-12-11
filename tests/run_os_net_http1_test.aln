@@ -473,7 +473,19 @@
          (ok (chk (match hop-res
                     ((res/Ok br) (equal (h1/http1builtrequest-host-header br) "other.test:8443"))
                     ((res/Err _) nil))
-                  "cross-origin hop Host includes non-default :8443" ok)))
+                  "cross-origin hop Host includes non-default :8443" ok))
+         ;; Request-target & Host smuggling via constructed ParsedUrl rejected fail-closed ERR_ARG.
+         (pu-bad-tgt (url/make-parsedurl "https" 2 "example.com" 1 nil 443 "/a HTTP/1.1\r\nHost: evil\r\n\r\nGET /x"
+                                         "" "/a HTTP/1.1\r\nHost: evil\r\n\r\nGET /x" "https://example.com"
+                                         "https://example.com/a"))
+         (pu-empty-tgt (url/make-parsedurl "https" 2 "example.com" 1 nil 443 "" "" "" "https://example.com"
+                                           "https://example.com"))
+         (pu-bad-host (url/make-parsedurl "https" 2 "example.com\r\nX-Inject: 1" 1 nil 443 "/" "" "/"
+                                          "https://example.com" "https://example.com/"))
+         (ok (chk (and (equal (req-err (h1/os-net-http1-build-request "GET" pu-bad-tgt nil "" 0)) "ERR_ARG")
+                       (equal (req-err (h1/os-net-http1-build-request "GET" pu-empty-tgt nil "" 0)) "ERR_ARG")
+                       (equal (req-err (h1/os-net-http1-build-request "GET" pu-bad-host nil "" 0)) "ERR_ARG"))
+                  "constructed ParsedUrl with CRLF/SP/empty target or CRLF host rejected ERR_ARG" ok)))
     ok))
 
 ;; Entrypoint running all Section 6.4 and Section 13.1 item 4 HTTP/1.1 adapter tests.

@@ -182,11 +182,20 @@
   ;; Convert bool to 0/1 scalar flag.
   (def- b01 ((b bool)) -> i64 (if b 1 0))
 
-  ;; Compute remaining tokens in a 1-second RateWindow at now-ms.
+  ;; Count timestamps inside the active 1,000 ms sliding window ending at now-ms.
+  (def- rate-live-count ((evs (list i64)) (now-ms i64) (acc i64)) -> i64
+    (if (null evs)
+      acc
+      (let ((ts (car evs)))
+        (rate-live-count (cdr evs) now-ms
+                         (if (and (fx<= ts now-ms) (fx< (fx- now-ms ts) 1000)) (fx+ acc 1) acc)))))
+
+  ;; Compute remaining tokens in a 1-second sliding RateWindow at now-ms.
   (def- rate-remaining ((rw l2/RateWindow) (now-ms i64)) -> i64
-    (let* ((rw1 (l2/l2l3-rate-window-expire rw now-ms))
-           (rem (fx- (l2/ratewindow-limit rw1) (l2/ratewindow-count rw1))))
-      (if (fx< rem 0) 0 rem)))
+    (let* ((lim (l2/ratewindow-limit rw))
+           (used (rate-live-count (l2/ratewindow-events rw) now-ms 0))
+           (rem (fx- lim used)))
+      (if (or (fx<= lim 0) (fx< rem 0)) 0 rem)))
 
   ;; Map MSS index (0..3) encoded in stateless SYN-cookies to concrete MSS bytes.
   (def- cookie-idx-to-mss ((family i64) (idx i64)) -> i64
