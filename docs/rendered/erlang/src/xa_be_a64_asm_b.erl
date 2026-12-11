@@ -5707,6 +5707,64 @@ xa_be_a64_peep_run_r6_g7(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
             EdgeM,
             al_cons(Ins, Acc)
         );
+        AlCase_4 when AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fsqrt-d'; AlCase_4 =:= 'fmadd-d'; AlCase_4 =:= 'fmsub-d'; AlCase_4 =:= 'fmov-dd'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= 'fsqrt-s'; AlCase_4 =:= 'fmadd-s'; AlCase_4 =:= 'fmsub-s'; AlCase_4 =:= 'fmov-ss'; AlCase_4 =:= 'fcvt-ds'; AlCase_4 =:= 'fcvt-sd' -> case ((Op =:= 'fmov-dd') andalso (al_nth(1, Ins) =:= al_nth(2, Ins))) of
+            true -> xa_be_a64_peep_run_r6(
+                R1,
+                Cfg,
+                SafeSlotMin,
+                FpdEnv,
+                Fpd1,
+                CopyM,
+                AndM,
+                SlotM,
+                nil,
+                ExtM,
+                Kt,
+                CmpSig,
+                MvclrP,
+                EdgeM,
+                Acc
+            );
+            false -> Fret = xa_be_a64_peep_try_fp_retarget(Ins, R1),
+            case (not (Fret =:= nil orelse Fret =:= [])) of
+                true ->
+                    xa_be_a64_peep_run_r6(
+                        al_cons(Fret, al_cdr(R1)),
+                        Cfg,
+                        SafeSlotMin,
+                        FpdEnv,
+                        Fpd1,
+                        CopyM,
+                        AndM,
+                        SlotM,
+                        nil,
+                        ExtM,
+                        Kt,
+                        CmpSig,
+                        MvclrP,
+                        EdgeM,
+                        Acc
+                    );
+                false ->
+                    xa_be_a64_peep_run_r6(
+                        R1,
+                        Cfg,
+                        SafeSlotMin,
+                        FpdEnv,
+                        Fpd1,
+                        CopyM,
+                        AndM,
+                        SlotM,
+                        nil,
+                        ExtM,
+                        Kt,
+                        CmpSig,
+                        MvclrP,
+                        EdgeM,
+                        al_cons(Ins, Acc)
+                    )
+            end
+        end;
         _ -> xa_be_a64_peep_run_r6(
             R1,
             Cfg,

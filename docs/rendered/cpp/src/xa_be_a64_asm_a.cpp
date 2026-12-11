@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1792,6 +1792,75 @@ template <typename V = AlVal>
       return al_cons(al_head(ins), al_cons(rd2, al_tail(al_tail(ins))));
     } else {
       return nullptr;
+    }
+  }
+}
+
+/// True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
+[[nodiscard]] AlVal xa_be_a64_peep_kills_fpr_p(auto ins, auto d) {
+  const auto op = al_head(ins);
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("fmov-di")) || al_equal(xar_case_k, al_sym("fmov-dx")) || al_equal(xar_case_k, al_sym("fmov-sx")) || al_equal(xar_case_k, al_sym("scvtf-dx")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldur-d")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldur-s"))) {
+    return al_equal(al_nth(int64_t{1}, ins), d);
+  } else if (al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), d) && (!(al_equal(al_nth(int64_t{2}, ins), d))));
+  } else if (al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), d) &&
+      (!(al_equal(al_nth(int64_t{2}, ins), d))) &&
+      (!(al_equal(al_nth(int64_t{3}, ins), d))));
+  } else if (al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), d) &&
+      (!(al_equal(al_nth(int64_t{2}, ins), d))) &&
+      (!(al_equal(al_nth(int64_t{3}, ins), d))) &&
+      (!(al_equal(al_nth(int64_t{4}, ins), d))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+[[nodiscard]] AlVal xa_be_a64_peep_try_fp_retarget(auto ins, auto r1) {
+  if (!(al_is_pair(r1) && al_is_pair(al_tail(r1)))) {
+    return nullptr;
+  } else {
+    const auto op = al_head(ins);
+    const auto mv = al_head(r1);
+    const auto mop = al_head(mv);
+    const auto is_d = [&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fcvt-ds"))) {
+        return true;
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto is_s = [&]() -> AlVal {
+      const auto xar_case_k = op;
+      if (al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fcvt-sd"))) {
+        return true;
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ok_mv = al_or(
+      al_and(is_d, [&]() -> AlVal { return al_eq(mop, al_sym("fmov-dd")); }),
+      [&]() -> AlVal {
+        return al_and(is_s, [&]() -> AlVal { return al_eq(mop, al_sym("fmov-ss")); });
+      }
+    );
+    if (!al_truthy(ok_mv)) {
+      return nullptr;
+    } else {
+      const auto rd = al_nth(int64_t{1}, ins);
+      const auto rd2 = al_nth(int64_t{1}, mv);
+      const auto ms = al_nth(int64_t{2}, mv);
+      if (al_equal(ms, rd) &&
+        (!(al_equal(rd2, rd))) &&
+        al_truthy(xa_be_a64_peep_kills_fpr_p(al_head(al_tail(r1)), rd))) {
+        return al_cons(op, al_cons(rd2, al_tail(al_tail(ins))));
+      } else {
+        return nullptr;
+      }
     }
   }
 }

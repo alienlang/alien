@@ -1746,8 +1746,8 @@ pub fn xa_air_opt_loop_lin_str(l: Val, y: Val, lp: Val, fx: Val) -> Val {
 }
 
 /// Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-/// constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+/// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 pub fn xa_air_opt_loop_lin(a: Val, b: Val, lp: Val, iv: Val, fx: Val, d: i64) -> Val {
     let op = xa_air_opt_loop_def_op(a, fx);
     let args = xa_air_opt_loop_def_args(a, fx);
@@ -1770,6 +1770,10 @@ pub fn xa_air_opt_loop_lin(a: Val, b: Val, lp: Val, iv: Val, fx: Val, d: i64) ->
         None
     } else if ((op == "l.add") || (op == "l.sub")) {
         xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), xa_air_opt_loop_lin1(y, b, lp, iv, fx, d), (if (op == "l.add") { 1 } else { -1 }))
+    } else if ((op == "l.or") && numberp(ky) && al_truthy(&(xa_air_opt_or_disjoint_p(x, ky, fx)))) {
+        xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), xa_air_opt_loop_lin_mk(0, None, None, ky), 1)
+    } else if ((op == "l.or") && numberp(kx) && al_truthy(&(xa_air_opt_or_disjoint_p(y, kx, fx)))) {
+        xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(y, b, lp, iv, fx, d), xa_air_opt_loop_lin_mk(0, None, None, kx), 1)
     } else if ((op == "l.shl") && numberp(ky) && (ky >= 0) && (ky <= 20)) {
         xa_air_opt_loop_lin_add(vec![0, None, None, 0], xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), al_wrap((1 << (ky & 63))))
     } else if (!(op == "l.mul")) {

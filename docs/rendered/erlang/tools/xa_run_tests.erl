@@ -3955,6 +3955,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "m8-simd-copy-bce-a64",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "m8t4",
+                xrt_aln_script(Repo, "tests/compiler/m8_simd_copy_bce_a64_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

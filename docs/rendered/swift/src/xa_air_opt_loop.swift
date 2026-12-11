@@ -1737,8 +1737,8 @@ func xaAirOptLoopLinStr(_ l: Any?, _ y: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-/// constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+/// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ d: Int64) -> Any? {
     let op = xaAirOptLoopDefOp(a, fx)
     let args = xaAirOptLoopDefArgs(a, fx)
@@ -1761,6 +1761,10 @@ func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _
             xaAirOptLoopLin1(y, b, lp, iv, fx, d),
             (op == "l.add" ? 1 : -1)
         )
+    } else if (op == "l.or" && numberp(ky) && xaAirOptOrDisjointP(x, ky, fx) != nil) {
+        return xaAirOptLoopLinAdd(xaAirOptLoopLin1(x, b, lp, iv, fx, d), xaAirOptLoopLinMk(0, nil, nil, ky), 1)
+    } else if (op == "l.or" && numberp(kx) && xaAirOptOrDisjointP(y, kx, fx) != nil) {
+        return xaAirOptLoopLinAdd(xaAirOptLoopLin1(y, b, lp, iv, fx, d), xaAirOptLoopLinMk(0, nil, nil, kx), 1)
     } else if (op == "l.shl" && numberp(ky) && ky >= 0 && ky <= 20) {
         return xaAirOptLoopLinAdd([0, nil, nil, 0], xaAirOptLoopLin1(x, b, lp, iv, fx, d), 1 << ky)
     } else if !(op == "l.mul") {
