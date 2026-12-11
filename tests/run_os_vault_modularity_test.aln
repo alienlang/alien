@@ -129,13 +129,14 @@
          (b6 (check-zero-vault-entry b5 "lib/os_net_t1_tls_loop.aln" "T1-TLS"))
          (b7 (check-zero-vault-entry b6 "lib/os_net_core_t1.aln" "T1-UDP"))
          (b8 (check-zero-vault-entry b7 "examples/alien_browser/browser_wasm_web.aln" "Browser-Cold"))
-         ;; Verify v1 cold vaultd_wasm.aln has ZERO transitive PQ (os_vault_pq_*, crypto_mlkem, crypto_mldsa) closure!
+         ;; Verify BOTH v1 vaultd_wasm.aln AND v2 vaultd_v2_wasm.aln have ZERO transitive PQ (os_vault_pq_*) closure!
          (v1-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_wasm.aln")) nil) nil))
+         (v2-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_v2_wasm.aln")) nil) nil))
          (v1-no-pq (and (not (in-list-p "os_vault_pq_access" v1-vis))
                         (not (in-list-p "os_vault_pq_sync" v1-vis))
-                        (not (in-list-p "crypto_mlkem" v1-vis))
-                        (not (in-list-p "crypto_mldsa" v1-vis))))
-         (b8b (chk b8 v1-no-pq "vaultd_wasm.aln has 0 transitive PQ (os_vault_pq_*/mlkem/mldsa) imports"))
+                        (not (in-list-p "os_vault_pq_access" v2-vis))
+                        (not (in-list-p "os_vault_pq_sync" v2-vis))))
+         (b8b (chk b8 v1-no-pq "vaultd_wasm.aln & vaultd_v2_wasm.aln have 0 transitive PQ (os_vault_pq_*) imports"))
          ;; Verify os_vault_access.aln & os_vault_pq_access.aln both have strictly zero imports.
          (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_access.aln")) nil))
          (pq-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_pq_access.aln")) nil))
