@@ -645,27 +645,37 @@
       "mdata_null_verified": true,
       "peak_out": 0.179949
     },
+    "webkit_live_browser_e2e": {
+      "status": "PASS_LIVE_APPLE_WEBKIT_WKWEBVIEW_AND_IOS_26_2_MOBILE_SAFARI",
+      "synth64_worklet_peak": 0.3448,
+      "dual_slot_hotswap_peak": 0.4571,
+      "dual_slot_hotswap_complete": true,
+      "w8b_neural_ns_worklet_finite": true,
+      "worker_opus_audition_bytes": 483,
+      "worker_wav_export_bytes": 11564,
+      "worker_flac_export_bytes": 2087
+    },
     "w8b_neural_ns_vs_xiph_rnnoise": {
       "frames_per_call": 480,
       "sample_rate": 48000,
       "budget_us": 10000.0,
-      "a64_direct_neon_us_median": 53.0,
-      "a64_direct_neon_rtf": 188.7,
-      "a64_direct_speedup_vs_c": 1.51,
-      "c11_native_us_median": 33.0,
-      "c11_native_rtf": 303.0,
-      "c11_native_speedup_vs_c": 2.42,
+      "a64_direct_neon_us_median": 47.0,
+      "a64_direct_neon_rtf": 212.8,
+      "a64_direct_speedup_vs_c": 1.7,
+      "c11_native_us_median": 29.0,
+      "c11_native_rtf": 344.8,
+      "c11_native_speedup_vs_c": 2.76,
       "xiph_c_us_median": 80.0,
       "xiph_c_rtf": 125.0,
-      "macho_bytes": 163768
+      "macho_bytes": 166648
     },
     "synth_fx_p3_128fr_us_median": {
-      "fm4_synth":     { "a64_direct_neon": 55.0, "c11": 23.0, "macho_bytes": 21240 },
+      "fm4_synth":     { "a64_direct_neon": 54.0, "c11": 23.0, "macho_bytes": 21240 },
       "wt_synth":      { "a64_direct_neon": 8.0,  "c11": 5.0,  "macho_bytes": 10776 },
-      "granular":      { "a64_direct_neon": 3.0,  "c11": 3.0,  "macho_bytes": 12952 },
-      "zdf_ladder":    { "a64_direct_neon": 12.0, "c11": 6.0,  "macho_bytes": 13344 },
-      "tape_sat":      { "a64_direct_neon": 4.0,  "c11": 2.0,  "macho_bytes": 14840 },
-      "shimmer_delay": { "a64_direct_neon": 2.0,  "c11": 1.0,  "macho_bytes": 12824 }
+      "granular":      { "a64_direct_neon": 3.0,  "c11": 3.0,  "macho_bytes": 12920 },
+      "zdf_ladder":    { "a64_direct_neon": 12.0, "c11": 6.0,  "macho_bytes": 12960 },
+      "tape_sat":      { "a64_direct_neon": 4.0,  "c11": 2.0,  "macho_bytes": 14744 },
+      "shimmer_delay": { "a64_direct_neon": 2.0,  "c11": 1.0,  "macho_bytes": 12792 }
     }
   }
 }
