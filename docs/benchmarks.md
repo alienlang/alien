@@ -1468,6 +1468,13 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ## 9. Additional A/B Harnesses
 
+- **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 11.5 / Clang 22.1 `-O3`, 7 interleaved trials on AMD EPYC Genoa, exact checksum & Wasm32 parity; [`results.json`](../bench/u64/results.json), [Design](ALIEN-U64-DESIGN.md)):**
+  - `TwangMix64` (100M iters): **516.44 ms** (**3.67x** vs pre-`u64`, **1.07x** faster than GCC `-O3` `552.64 ms`, **1.17x** faster than Clang `-O3` `604.05 ms`).
+  - `MurmurHash64A` (64 MiB): **13.94 ms** (**22.09x** vs pre-`u64`, **1.02x** GCC `-O3` `14.15 ms`; Clang `12.95 ms`).
+  - `SplitMix64` (100M iters): **150.56 ms** (**18.52x** vs pre-`u64`; GCC `145.72 ms`, Clang `146.30 ms`).
+  - `xxHash64` (64 MiB): **7.99 ms** (**39.49x** vs pre-`u64`, builtin **7.16 ms**; GCC `6.67 ms`, Clang `7.32 ms`).
+  - `128-bit mul-accumulate` (100M iters): **154.23 ms** (**13.63x** vs pre-`u64`; GCC `92.54 ms`, Clang `66.54 ms`) and 2-accumulator pair loop **8.04 ms** (GCC `7.63 ms`, Clang `6.67 ms`).
+
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
 - **[`bench/audio_rt/run_bench.aln`](../bench/audio_rt/run_bench.aln)**:

@@ -86,6 +86,7 @@ In Alien, verification does not compete with optimization; it makes aggressive o
   - 3-bit low tags: `0` fixnum (`n<<3`), `1` pair, `2` string, `3` symbol, `4` closure, `5` boxed-other, `6` BigInt, `7` immediate.
   - Tags fold directly into x86-64 ModRM/SIB displacements (`[p+7]`, `[p+15]`, `[v+11+8i]`) and AArch64 unscaled `ldur`/`stur` offsets with zero untag instructions.
 - **Unboxed structs and vectors:** `SUBTAG_RAW_F64_STRUCT` (header kind `120`), `SUBTAG_RAW_I64_STRUCT` (kind `152`), and packed vectors (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, `u8-vec`) keep raw scalars contiguous with zero per-element boxing.
+- **Native unboxed 64-bit wrapping `u64` ALU ([`ALIEN-U64-DESIGN.md`](ALIEN-U64-DESIGN.md), [`bench/u64/results.json`](../bench/u64/results.json)):** Keeps full 64-bit wrapping hash/PRNG accumulators unboxed in machine GPRs across x86-64, AArch64, and Wasm32 (`3.67x-39.49x` faster than boxed emulation, beating GCC/Clang `-O3` on `TwangMix64` at `516.4 ms` and matching GCC `-O3` on `MurmurHash64A` at `13.94 ms`).
 - **Closed-world `def-` functions:** Enable parameter/return guard elision, interprocedural BCE, dead-code elimination, and raw unboxed `f64` calls.
 
 ### Type System and Compiler Interplay
