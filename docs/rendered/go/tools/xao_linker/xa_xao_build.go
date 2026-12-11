@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 204 fns, 0 structs | 67 effectful]
+// [Alien pure view (go) | 205 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 package alien
 
@@ -53,6 +53,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -129,6 +132,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4709,7 +4723,7 @@ func xalDbgExtractMaps(tcMode string, pos int64, acc []XalStrpair) []XalStrpair 
 	}
 }
 
-// Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+// Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls.
 // local
 func xalDbgLispStrLoop(s string, i int64, n int64, acc XalStrlist) string {
 	if (i >= n) {
@@ -4727,6 +4741,12 @@ func xalDbgLispStrLoop(s string, i int64, n int64, acc XalStrlist) string {
 					return alCons("\\\"", acc)
 				} else if (c == 10) {
 					return alCons("\\n", acc)
+				} else if (c == 13) {
+					return alCons("\\r", acc)
+				} else if (c == 9) {
+					return alCons("\\t", acc)
+				} else if ((c < 32) || (c == 127)) {
+					return acc
 				} else {
 					return alCons(bytesByte(c), acc)
 				}
@@ -4808,13 +4828,15 @@ func xalDbgElfValidP(bs any) bool {
 		(alAt(bs, 3) == 70))
 }
 
-// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
 // local
 func xalDbgCompileArgv(compBin string, target string, tcMode string, manPath string, outElf string, dbgSpec string) XalStrlist {
 	isA64 := alEqual(target, "aarch64-linux")
 	o2 := xalO2ModeP(tcMode)
 	acr := xalAcrModeOf(tcMode)
 	vir := xalVerifyIrModeP(tcMode)
+	plus := stringFind(tcMode, "+", 0)
+	tcm := func() any { if (plus < 0) { return tcMode }; return alSub(tcMode, 0, plus) }()
 	entry := func() any {
 		if (!(alEqual(acr, ""))) {
 			if alTruthy(isA64) {
@@ -4834,27 +4856,53 @@ func xalDbgCompileArgv(compBin string, target string, tcMode string, manPath str
 		if (!(alEqual(acr, ""))) {
 			return alCat("(", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), func() any { if alEqual(acr, "acr-coop") { return "nil " }; return "t " }(), "nil \"all\" nil ", dbgSpec, ")")
 		} else if alTruthy(vir) {
-			return alCat("(\"all\" t nil nil ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", func() any { if alTruthy(isA64) { return "t " }; return "nil " }(), dbgSpec, ")")
+			return alCat("(\"all\" t nil t ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", func() any { if alTruthy(isA64) { return "t " }; return "nil " }(), dbgSpec, ")")
 		} else {
-			return alCat("(\"all\" t nil nil ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", dbgSpec, ")")
+			return alCat("(\"all\" t nil t ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", dbgSpec, ")")
 		}
 	}()
 	b0 := []any{compBin, "--call", entry, "--aln-manifest", manPath, "--args", argsS, "--out-elf", outElf}
 	b1 := func() any {
-		if (stringFind(tcMode, "strict", 0) >= 0) {
+		if alEqual(tcm, "strict") {
 			return append(b0, []any{"--strict-types"})
-		} else if (stringFind(tcMode, "notc", 0) >= 0) {
+		} else if alEqual(tcm, "notc") {
 			return append(b0, []any{"--no-typecheck"})
 		} else {
 			return b0
 		}
 	}()
-	b2 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b1, []any{"--fp-contract=fast"}) }; return b1 }()
 	lse := func() any { if alTruthy(isA64) { return xalA64LseDdFlag(tcMode) }; return nil }()
-	if alTruthy(lse) {
-		return append(b2, []any{lse})
+	dp := func() any { if alTruthy(isA64) { return xalA64DpDdFlag(tcMode) }; return nil }()
+	fpc := (stringFind(tcMode, "+fp-contract=fast", 0) >= 0)
+	extra := append(
+		func() any { if alTruthy(vir) { return []any{"--verify-ir"} }; return nil }(),
+		append(
+			func() any { if alTruthy(fpc) { return []any{"--fp-contract=fast"} }; return nil }(),
+			append(
+				func() any { if alTruthy(lse) { return []any{lse} }; return nil }(),
+				func() any { if alTruthy(dp) { return []any{dp} }; return nil }(),
+			),
+		),
+	)
+	if alTruthy(extra) {
+		return append(b1, alCons("--", extra))
 	} else {
-		return b2
+		return b1
+	}
+}
+
+// Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.
+// local
+// !caps: (!fs-ro !try)
+func xalDbgHashesMatchP(ps XalStrlist, hs XalStrlist) bool {
+	if (ps == nil) {
+		return (hs == nil)
+	} else if (hs == nil) {
+		return nil
+	} else if (xalReadMatchingSource(alHead(ps), alHead(hs)) == nil) {
+		return nil
+	} else {
+		return xalDbgHashesMatchP(alTail(ps), alTail(hs))
 	}
 }
 
@@ -4942,72 +4990,88 @@ func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, c
 			tmpSha := alCat(shaPath, ".tmp.", tag)
 			pmaps := xalDbgExtractMaps(tcMode, 0, nil)
 			dspec := alCat("(", xalDbgLispStrLoop(cwd, 0, alLen(cwd), nil), " ", xalDbgLispSlist(reverse(absPaths), nil), " () ", xalDbgLispPlist(pmaps, nil), " nil)")
-			_wm := bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, nil)), tmpMan, 384)
-			ex := sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "")
-			xaTry(
-				func() any {
-					return sysUnlink(tmpMan)
-				},
-			)
-			if (!(alHead(ex) == 0)) {
+			wmOk := bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, nil)), tmpMan, 384)
+			if (!alTruthy(wmOk)) {
 				xaTry(
 					func() any {
-						return sysUnlink(tmpElf)
+						return sysUnlink(tmpMan)
 					},
 				)
-				return nil, nil, alCat("-g ELF64 compile failed: ", nth(2, ex), alHead(alTail(ex)))
+				return nil, nil, "Cannot write temporary manifest for -g ELF64 build"
 			} else {
-				bs0 := xalReadInput(tmpElf)
-				if (!alTruthy(xalDbgElfValidP(bs0))) {
+				ex := sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "")
+				xaTry(
+					func() any {
+						return sysUnlink(tmpMan)
+					},
+				)
+				if (!(alHead(ex) == 0)) {
 					xaTry(
 						func() any {
 							return sysUnlink(tmpElf)
 						},
 					)
-					return nil, nil, "Invalid ELF64 binary emitted for -g build"
+					return nil, nil, alCat("-g ELF64 compile failed: ", nth(2, ex), alHead(alTail(ex)))
+				} else if (!(alTruthy(xalDbgHashesMatchP(absPaths, ordHashes)))) {
+					xaTry(
+						func() any {
+							return sysUnlink(tmpElf)
+						},
+					)
+					return nil, nil, "Source changed during -g ELF64 build"
 				} else {
-					bs := xalDbgPatchBssSize(bs0, bssSize)
-					if (bs == nil) {
+					bs0 := xalReadInput(tmpElf)
+					if (!alTruthy(xalDbgElfValidP(bs0))) {
 						xaTry(
 							func() any {
 								return sysUnlink(tmpElf)
 							},
 						)
-						return nil, nil, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"
+						return nil, nil, "Invalid ELF64 binary emitted for -g build"
 					} else {
-						wroteP := alOr((bssSize == 180224), func() any { return bytesWriteFile(bs, tmpElf, 384) })
-						dig := xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", bs))
-						chOk := alAnd(
-							wroteP,
-							func() any {
-								return (alHead(sysExec([]any{"/bin/chmod", "0600", tmpElf}, "")) == 0)
-							},
-						)
-						pubOk := alAnd(
-							chOk,
-							func() any {
-								return alAnd(
-									bytesWriteFile(dig, tmpSha, 384),
-									func() any {
-										return alAnd(sysRename(tmpElf, elfPath), func() any { return sysRename(tmpSha, shaPath) })
-									},
-								)
-							},
-						)
-						if alTruthy(pubOk) {
-							return bs, nil, nil
-						} else {
+						bs := xalDbgPatchBssSize(bs0, bssSize)
+						if (bs == nil) {
 							xaTry(
 								func() any {
 									return sysUnlink(tmpElf)
 								},
 							)
-							xaTry(
+							return nil, nil, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"
+						} else {
+							wroteP := alOr((bssSize == 180224), func() any { return bytesWriteFile(bs, tmpElf, 384) })
+							dig := xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", bs))
+							chOk := alAnd(
+								wroteP,
 								func() any {
-									return sysUnlink(tmpSha)
+									return (alHead(sysExec([]any{"/bin/chmod", "0600", tmpElf}, "")) == 0)
 								},
 							)
-							return nil, nil, alCat("Cannot publish cached -g ELF64 binary: ", elfPath)
+							pubOk := alAnd(
+								chOk,
+								func() any {
+									return alAnd(
+										bytesWriteFile(dig, tmpSha, 384),
+										func() any {
+											return alAnd(sysRename(tmpElf, elfPath), func() any { return sysRename(tmpSha, shaPath) })
+										},
+									)
+								},
+							)
+							if alTruthy(pubOk) {
+								return bs, nil, nil
+							} else {
+								xaTry(
+									func() any {
+										return sysUnlink(tmpElf)
+									},
+								)
+								xaTry(
+									func() any {
+										return sysUnlink(tmpSha)
+									},
+								)
+								return nil, nil, alCat("Cannot publish cached -g ELF64 binary: ", elfPath)
+							}
 						}
 					}
 				}

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 204 fns, 0 structs | 67 effectful]
+// [Alien pure view (ts) | 205 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -4265,14 +4264,14 @@ function xalDbgExtractMaps(tcMode: string, pos: bigint, acc: readonly XalStrpair
   }
 }
 
-/** Format `s` as an Alien double-quoted string literal escaping `\` and `"`. */
+/** Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls. */
 // local
 function xalDbgLispStrLoop(s: string, i: bigint, n: bigint, acc: XalStrlist): string {
   if ((i >= n)) {
     return ("\"" + bytesConcat(reverse(acc)) + "\"");
   } else {
     const c = al_at(s, i);
-    return xalDbgLispStrLoop(s, al_wrap((i + 1n)), n, ((c === 92n) ? cons("\\\\", acc) : ((c === 34n) ? cons("\\\"", acc) : ((c === 10n) ? cons("\\n", acc) : cons(bytesByte(c), acc)))));
+    return xalDbgLispStrLoop(s, al_wrap((i + 1n)), n, ((c === 92n) ? cons("\\\\", acc) : ((c === 34n) ? cons("\\\"", acc) : ((c === 10n) ? cons("\\n", acc) : ((c === 13n) ? cons("\\r", acc) : ((c === 9n) ? cons("\\t", acc) : (((c < 32n) || (c === 127n)) ? acc : cons(bytesByte(c), acc))))))));
   }
 }
 
@@ -4353,23 +4352,48 @@ function xalDbgElfValidP(bs: unknown): boolean {
   );
 }
 
-/** Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot. */
+/** Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`. */
 // local
 function xalDbgCompileArgv(compBin: string, target: string, tcMode: string, manPath: string, outElf: string, dbgSpec: string): XalStrlist {
   const isA64 = al_equal(target, "aarch64-linux");
   const o2 = xalO2ModeP(tcMode);
   const acr = xalAcrModeOf(tcMode);
   const vir = xalVerifyIrModeP(tcMode);
+  const plus = stringFind(tcMode, "+", 0n);
+  const tcm = ((plus < 0n) ? tcMode : al_sub(tcMode, 0n, plus));
   const entry = ((!(al_equal(acr, ""))) ? (al_truthy(isA64) ? "xa-acr-compile-a64-elf-opts" : "xa-acr-compile-elf-opts") : (al_truthy(vir) ? "xa-compile-air-elf-verified" : (al_truthy(isA64) ? "xa-compile-air-a64-elf-dbg" : "xa-compile-air-m4b-elf-dbg")));
-  const argsS = ((!(al_equal(acr, ""))) ? ("(" + (al_truthy(o2) ? "t " : "nil ") + (al_equal(acr, "acr-coop") ? "nil " : "t ") + "nil \"all\" nil " + dbgSpec + ")") : (al_truthy(vir) ? ("(\"all\" t nil nil " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + (al_truthy(isA64) ? "t " : "nil ") + dbgSpec + ")") : ("(\"all\" t nil nil " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + dbgSpec + ")")));
+  const argsS = ((!(al_equal(acr, ""))) ? ("(" + (al_truthy(o2) ? "t " : "nil ") + (al_equal(acr, "acr-coop") ? "nil " : "t ") + "nil \"all\" nil " + dbgSpec + ")") : (al_truthy(vir) ? ("(\"all\" t nil t " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + (al_truthy(isA64) ? "t " : "nil ") + dbgSpec + ")") : ("(\"all\" t nil t " + (al_truthy(o2) ? "t " : "nil ") + "nil nil " + dbgSpec + ")")));
   const b0 = [compBin, "--call", entry, "--aln-manifest", manPath, "--args", argsS, "--out-elf", outElf];
-  const b1 = ((stringFind(tcMode, "strict", 0n) >= 0n) ? append(b0, ["--strict-types"]) : ((stringFind(tcMode, "notc", 0n) >= 0n) ? append(b0, ["--no-typecheck"]) : b0));
-  const b2 = ((stringFind(tcMode, "+fp-contract=fast", 0n) >= 0n) ? append(b1, ["--fp-contract=fast"]) : b1);
+  const b1 = (al_equal(tcm, "strict") ? append(b0, ["--strict-types"]) : (al_equal(tcm, "notc") ? append(b0, ["--no-typecheck"]) : b0));
   const lse = (al_truthy(isA64) ? xalA64LseDdFlag(tcMode) : null);
-  if (al_truthy(lse)) {
-    return append(b2, [lse]);
+  const dp = (al_truthy(isA64) ? xalA64DpDdFlag(tcMode) : null);
+  const fpc = al_bool((stringFind(tcMode, "+fp-contract=fast", 0n) >= 0n));
+  const extra = append(
+    (al_truthy(vir) ? ["--verify-ir"] : null),
+    append(
+      (al_truthy(fpc) ? ["--fp-contract=fast"] : null),
+      append((al_truthy(lse) ? [lse] : null), (al_truthy(dp) ? [dp] : null))
+    )
+  );
+  if (al_truthy(extra)) {
+    return append(b1, cons("--", extra));
   } else {
-    return b2;
+    return b1;
+  }
+}
+
+/** Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache. */
+// local
+/** @caps (!fs-ro !try) */
+function xalDbgHashesMatchP(ps: XalStrlist, hs: XalStrlist): boolean {
+  if ((ps === null)) {
+    return al_bool((hs === null));
+  } else if ((hs === null)) {
+    return null;
+  } else if ((xalReadMatchingSource(head(ps), head(hs)) === null)) {
+    return null;
+  } else {
+    return xalDbgHashesMatchP(tail(ps), tail(hs));
   }
 }
 
@@ -4456,65 +4480,81 @@ function xalDbgEnsureElf(target: string, absPaths: XalStrlist, ordHashes: XalStr
       const tmpSha = (shaPath + ".tmp." + tag);
       const pmaps = xalDbgExtractMaps(tcMode, 0n, null);
       const dspec = ("(" + xalDbgLispStrLoop(cwd, 0n, al_len(cwd), null) + " " + xalDbgLispSlist(reverse(absPaths), null) + " () " + xalDbgLispPlist(pmaps, null) + " nil)");
-      const _wm = bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, null)), tmpMan, 384n);
-      const ex = sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "");
-      xaTry(
-        (() => {
-          return sysUnlink(tmpMan);
-        })
-      );
-      if ((!(head(ex) === 0n))) {
+      const wmOk = bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, null)), tmpMan, 384n);
+      if ((!al_truthy(wmOk))) {
         xaTry(
           (() => {
-            return sysUnlink(tmpElf);
+            return sysUnlink(tmpMan);
           })
         );
-        return [null, null, ("-g ELF64 compile failed: " + nth(2n, ex) + head(tail(ex)))];
+        return [null, null, "Cannot write temporary manifest for -g ELF64 build"];
       } else {
-        const bs0 = xalReadInput(tmpElf);
-        if ((!al_truthy(xalDbgElfValidP(bs0)))) {
+        const ex = sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "");
+        xaTry(
+          (() => {
+            return sysUnlink(tmpMan);
+          })
+        );
+        if ((!(head(ex) === 0n))) {
           xaTry(
             (() => {
               return sysUnlink(tmpElf);
             })
           );
-          return [null, null, "Invalid ELF64 binary emitted for -g build"];
+          return [null, null, ("-g ELF64 compile failed: " + nth(2n, ex) + head(tail(ex)))];
+        } else if ((!(al_truthy(xalDbgHashesMatchP(absPaths, ordHashes))))) {
+          xaTry(
+            (() => {
+              return sysUnlink(tmpElf);
+            })
+          );
+          return [null, null, "Source changed during -g ELF64 build"];
         } else {
-          const bs = xalDbgPatchBssSize(bs0, bssSize);
-          if ((bs === null)) {
+          const bs0 = xalReadInput(tmpElf);
+          if ((!al_truthy(xalDbgElfValidP(bs0)))) {
             xaTry(
               (() => {
                 return sysUnlink(tmpElf);
               })
             );
-            return [null, null, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"];
+            return [null, null, "Invalid ELF64 binary emitted for -g build"];
           } else {
-            const wroteP = ((bssSize === 180224n) ? true : bytesWriteFile(bs, tmpElf, 384n));
-            const dig = xalSha256Hex(("ELF-DBG-V1\n" + dkey + "\n" + bs));
-            const chOk = (al_truthy(wroteP) ? al_bool((head(sysExec(["/bin/chmod", "0600", tmpElf], "")) === 0n)) : null);
-            const pubOk = (
-              al_truthy(chOk)
-                ? (
-                  al_truthy(bytesWriteFile(dig, tmpSha, 384n))
-                    ? (al_truthy(sysRename(tmpElf, elfPath)) ? sysRename(tmpSha, shaPath) : null)
-                    : null
-                )
-                : null
-            );
-            if (al_truthy(pubOk)) {
-              return [bs, null, null];
-            } else {
+            const bs = xalDbgPatchBssSize(bs0, bssSize);
+            if ((bs === null)) {
               xaTry(
                 (() => {
                   return sysUnlink(tmpElf);
                 })
               );
-              xaTry(
-                (() => {
-                  return sysUnlink(tmpSha);
-                })
+              return [null, null, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"];
+            } else {
+              const wroteP = ((bssSize === 180224n) ? true : bytesWriteFile(bs, tmpElf, 384n));
+              const dig = xalSha256Hex(("ELF-DBG-V1\n" + dkey + "\n" + bs));
+              const chOk = (al_truthy(wroteP) ? al_bool((head(sysExec(["/bin/chmod", "0600", tmpElf], "")) === 0n)) : null);
+              const pubOk = (
+                al_truthy(chOk)
+                  ? (
+                    al_truthy(bytesWriteFile(dig, tmpSha, 384n))
+                      ? (al_truthy(sysRename(tmpElf, elfPath)) ? sysRename(tmpSha, shaPath) : null)
+                      : null
+                  )
+                  : null
               );
-              return [null, null, ("Cannot publish cached -g ELF64 binary: " + elfPath)];
+              if (al_truthy(pubOk)) {
+                return [bs, null, null];
+              } else {
+                xaTry(
+                  (() => {
+                    return sysUnlink(tmpElf);
+                  })
+                );
+                xaTry(
+                  (() => {
+                    return sysUnlink(tmpSha);
+                  })
+                );
+                return [null, null, ("Cannot publish cached -g ELF64 binary: " + elfPath)];
+              }
             }
           }
         }
