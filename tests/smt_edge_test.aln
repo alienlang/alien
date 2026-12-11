@@ -101,8 +101,48 @@
     (unknown? (s/make-smtlimits 16 32 0 16 32) "(declare-const x Real)(assert (> x 0))(check-sat)")
     (rejects? (repeat-text 2049 (repeat-text 1024 " " nil) nil))))
 
+;; Adds constants c0..cL and chain equalities c0=c1=...=cL into EUF.
+(def- euf-chain-add ((u e/Euf) (i i64) (k i64)) -> (r/Result e/Euf str)
+  (if (fx> i k) (r/Ok u)
+    (match (e/euf-const u (cat "c" (str i)))
+      ((r/Err w) (r/Err w))
+      ((r/Ok u1)
+       (if (fx= i 0) (euf-chain-add u1 1 k)
+         (match (e/euf-post-eq u1 (fx- i 1) i i)
+           ((r/Err w) (r/Err w))
+           ((r/Ok u2) (euf-chain-add u2 (fx+ i 1) k))))))))
+
+;; Verifies EUF core minimization succeeds without spurious queue overflow on long equality chains.
+(def- euf-chain-ok? ((k i64)) -> bool
+  (match (e/euf-new (fx+ k 4))
+    ((r/Err _) nil)
+    ((r/Ok u0)
+     (match (euf-chain-add u0 0 k)
+       ((r/Err _) nil)
+       ((r/Ok u1)
+        (match (e/euf-app u1 "f" (list 0))
+          ((r/Err _) nil)
+          ((r/Ok u2)
+           (match (e/euf-app u2 "f" (list k))
+             ((r/Err _) nil)
+             ((r/Ok u3)
+              (match (e/euf-post-neq u3 (fx+ k 1) (fx+ k 2) -1)
+                ((r/Err _) nil)
+                ((r/Ok u4)
+                 (match (e/euf-check u4)
+                   ((r/Ok (e/EufConflict cs)) (fx= (len cs) (fx+ k 1)))
+                   (_ nil)))))))))))))
+
+;; Verifies inline short-comment and vectorized long-comment LF/CR scanning.
+(def- comments-ok? () -> bool
+  (and
+    (r/ok-p (s/smt-parse (s/smt-default-limits) (cat (repeat-text 20000 ";\n" nil) "(set-logic QF_UF)(check-sat)")))
+    (r/ok-p (s/smt-parse (s/smt-default-limits) (cat (repeat-text 20000 ";\r" nil) "(set-logic QF_UF)(check-sat)")))
+    (r/ok-p (s/smt-parse (s/smt-default-limits) (cat (repeat-text 1000 "; short 30-byte comment line\n" nil) "(set-logic QF_UF)(check-sat)")))
+    (r/ok-p (s/smt-parse (s/smt-default-limits) (cat ";" (repeat-text 4096 "aaaaaaaaaaaaaaaa" nil) "\n(set-logic QF_UF)(check-sat)")))))
+
 ;; Runs the exact same corpus under default and 64 KiB GC settings.
 (def main () -> str
   (if (and (wides? '(1152921504606846976 4611686018427387904 -9223372036854775808 1267650600228229401496703205376))
-        (cutoff?))
+        (cutoff?) (euf-chain-ok? 172) (euf-chain-ok? 352) (comments-ok?))
     (fuzz 50000 719) "SMT_EDGE_FAIL limits"))
