@@ -1,0 +1,465 @@
+;;; Opaque, unforgeable VerifiedView and owner-bound VerifiedCache for ADMS v1/v2 segments
+;;; (docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md section 3.4).
+;;; This module is the SOLE creator of VerifiedView, VerifiedSegId, and VerifiedCache; raw struct constructors
+;;; and raw ext-bytes extractors are strictly private so callers can never forge an unverified view or bypass
+;;; per-64 KiB block CRC32C verification. Every lazy lookup checks owner-id, entry presence, AND identity-only
+;;; `(equal entry-raw vv.raw)` to defeat cross-handle and forked-cache reuse.
+;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
+(module db_mobile.verified_view
+  (export
+    VerifiedSegId VerifiedCache VerifiedView VblkResult
+    make-vblkresult vblkresult-vcache vblkresult-dirty vblkresult-corrupt-id vblkresult-val
+    vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-owner-id vv-segid-seg-key
+    vv-cache-owner-id vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
+    vv-cache-new vv-open-eager vv-open-eager-any vv-open-lazy
+    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-i64-at vv-eq-str-at vv-to-str vv-verify-all-blocks
+    vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager
+    vv-evict-seg-key vv-cache-evict-keys vv-clear-cache
+    EngineV2Meta eng-v2-default eng-v2-make eng-v2-feat-flags eng-v2-listed-seg-vers eng-v2-seg-format
+    eng-v2-vcache eng-v2-with-vcache eng-v2-with-seg-format eng-v2-with-manifest-vers)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.segment :as sg)
+
+  ;; Unforgeable per-backing segment identifier minted exclusively by vv-open-lazy (constructor private).
+  (struct VerifiedSegId
+    (owner-id i64)
+    (seg-key str)
+    (meta-crc i64)
+    (gen-tag i64))
+
+  ;; Private lazy block-CRC table copied onto the immutable Alien heap during vv-open-lazy (<= 4,096 B).
+  (struct LazySpec
+    (id VerifiedSegId)
+    (n-blocks i64)
+    (block-crcs str))
+
+  ;; Private VerifiedCache map value storing the backing ext-bytes descriptor alongside its verified-block bitmap.
+  ;; Storing entry-raw strictly in the map value (never as a map key) allows O(1) identity-only `(equal ...)` checks.
+  (struct VerifiedEntry
+    (entry-raw ext-bytes)
+    (bm u8-vec))
+
+  ;; Owner-bound opaque verification cache (constructor private; solely created via vv-cache-new).
+  (struct VerifiedCache
+    (owner-id i64)
+    (next-gen-tag i64)
+    (entries (map VerifiedSegId VerifiedEntry)))
+
+  ;; Opaque verified view over a full ADMS segment (payload bytes always live at raw[80 .. 80 + payload-len)).
+  ;; When spec is nil, all payload bytes were eagerly verified on open; when non-nil, blocks verify lazily via vcache.
+  (struct VerifiedView
+    (raw ext-bytes)
+    (payload-len i64)
+    (spec (? LazySpec)))
+
+  ;; Result wrapper threading updated VerifiedCache, dirty flag, optional corrupt VerifiedSegId, and operation value.
+  (struct (VblkResult a)
+    (vcache VerifiedCache)
+    (dirty bool)
+    (corrupt-id (? VerifiedSegId))
+    (val a))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Read-Only Metadata Accessors (Never Expose Raw ext-bytes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Payload byte length of vv (excludes the 80-byte ADMS header and trailer/footer).
+  (def vv-payload-len ((vv VerifiedView)) -> i64
+    (verifiedview-payload-len vv))
+
+  ;; True iff vv uses lazy 64 KiB block-CRC verification (ADMS v2 lazy-block open).
+  (def vv-is-lazy-p ((vv VerifiedView)) -> bool
+    (not (null (verifiedview-spec vv))))
+
+  ;; Segment key bound to a lazy VerifiedView, or "" for eager views.
+  (def vv-seg-key ((vv VerifiedView)) -> str
+    (let ((sp (verifiedview-spec vv)))
+      (if (null sp) "" (verifiedsegid-seg-key (lazyspec-id sp)))))
+
+  ;; Opaque VerifiedSegId bound to a lazy VerifiedView, or nil for eager views.
+  (def vv-id ((vv VerifiedView)) -> (? VerifiedSegId)
+    (let ((sp (verifiedview-spec vv)))
+      (if (null sp) nil (lazyspec-id sp))))
+
+  ;; Owner handle incarnation id bound to vv (0 for eager views).
+  (def vv-owner-id ((vv VerifiedView)) -> i64
+    (let ((sp (verifiedview-spec vv)))
+      (if (null sp) 0 (verifiedsegid-owner-id (lazyspec-id sp)))))
+
+  ;; Extract seg-key from an opaque VerifiedSegId (for diagnostics and eviction).
+  (def vv-segid-seg-key ((id VerifiedSegId)) -> str
+    (verifiedsegid-seg-key id))
+
+  ;; Return the owner incarnation id of vcache.
+  (def vv-cache-owner-id ((vcache VerifiedCache)) -> i64
+    (verifiedcache-owner-id vcache))
+
+  ;; Return the number of active entries held in vcache (0 after full eviction or clear).
+  (def vv-cache-entry-count ((vcache VerifiedCache)) -> i64
+    (map-len (verifiedcache-entries vcache)))
+
+  ;; Check whether any key in ks has seg-key equal to target (100% tail-recursive).
+  (def- keys-has-seg-p ((ks (list VerifiedSegId)) (target str)) -> bool
+    (cond
+      ((null ks) nil)
+      ((equal (verifiedsegid-seg-key (car ks)) target) t)
+      (t (keys-has-seg-p (cdr ks) target))))
+
+  ;; True iff vcache currently holds any entry for seg-key.
+  (def vv-cache-has-seg-key-p ((vcache VerifiedCache) (seg-key str)) -> bool
+    (keys-has-seg-p (map-keys (verifiedcache-entries vcache)) seg-key))
+
+  ;; True iff block bit b is set in bitmap bm.
+  (def- bm-bit-set-p ((bm u8-vec) (b i64)) -> bool
+    (let* ((byte-idx (fxshr b 3))
+           (mask (fxshl 1 (fxand b 7))))
+      (not (fx= (fxand (u8-vec-ref bm byte-idx) mask) 0))))
+
+  ;; Return a copy of bitmap bm with bit b set (pure functional update; never mutates shared cache snapshots).
+  (def- bm-set-bit ((bm u8-vec) (b i64)) -> u8-vec
+    (let* ((byte-idx (fxshr b 3))
+           (mask (fxshl 1 (fxand b 7)))
+           (old (u8-vec-ref bm byte-idx)))
+      (u8-vec-set bm byte-idx (fxor old mask))))
+
+  ;; True iff block b of lazy view vv is currently marked verified in vcache (respecting owner & raw identity).
+  (def vv-cache-block-verified-p ((vv VerifiedView) (vcache VerifiedCache) (b i64)) -> bool
+    (let ((sp (verifiedview-spec vv)))
+      (if (null sp)
+        t
+        (let ((id (lazyspec-id sp))
+              (nb (lazyspec-n-blocks sp)))
+          (if (or (fx< b 0) (fx>= b nb) (not (fx= (verifiedsegid-owner-id id) (verifiedcache-owner-id vcache))))
+            nil
+            (let ((ent (get-or (verifiedcache-entries vcache) id nil)))
+              (and (not (null ent))
+                   (equal (verifiedentry-entry-raw ent) (verifiedview-raw vv))
+                   (bm-bit-set-p (verifiedentry-bm ent) b))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sole Unforgeable Constructors (Cache, Eager Open, Lazy Open)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create a fresh owner-bound opaque VerifiedCache for a unique handle incarnation id.
+  (def vv-cache-new ((owner-id i64)) -> VerifiedCache
+    (make-verifiedcache owner-id 1 (map)))
+
+  ;; Eagerly verify a full ADMS v1 or v2 segment against exp-kind and optional exp-crc (>= 0), minting an eager view.
+  (def- open-eager-impl ((raw ext-bytes) (check-crc bool) (exp-crc i64) (exp-kind i64))
+      -> (res/Result (pair sg/SegHeader VerifiedView) sg/SegErr)
+    (match (sg/adms-decode-ext raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok seg)
+       (let* ((hdr (sg/segmentext-header seg))
+              (n (ext-bytes-len raw))
+              (trailer (ext-bytes-u32-at raw (fx- n (sg/ADMS-TRAILER-BYTES)))))
+         (cond
+           ((not (fx= (sg/segheader-kind hdr) exp-kind)) (res/Err (sg/SegBadHeader)))
+           ((and check-crc (not (fx= trailer exp-crc))) (res/Err (sg/SegBadCrc)))
+           (t (res/Ok (cons hdr (make-verifiedview raw (sg/segheader-payload-len hdr) nil)))))))))
+
+  ;; Verify full ADMS v1/v2 segment against expected manifest CRC and kind, minting an eager VerifiedView.
+  (def vv-open-eager ((raw ext-bytes) (exp-crc i64) (exp-kind i64))
+      -> (res/Result (pair sg/SegHeader VerifiedView) sg/SegErr)
+    (open-eager-impl raw t exp-crc exp-kind))
+
+  ;; Verify full ADMS v1/v2 segment eagerly against expected kind (for standalone non-manifest callers).
+  (def vv-open-eager-any ((raw ext-bytes) (exp-kind i64))
+      -> (res/Result (pair sg/SegHeader VerifiedView) sg/SegErr)
+    (open-eager-impl raw nil 0 exp-kind))
+
+  ;; Open an ADMS v2 SEG-KIND-ROWS segment in lazy-block mode: verifies 80 B header, ADMB footer, and meta_crc32c
+  ;; (<= 4,192 B), copies block_crcs onto the Alien heap, mints a fresh gen-tag in vcache, and registers (raw, bm=0).
+  (def vv-open-lazy ((raw ext-bytes) (seg-key str) (exp-meta-crc i64) (vcache VerifiedCache))
+      -> (res/Result (pair sg/SegHeader (pair VerifiedView VerifiedCache)) sg/SegErr)
+    (let ((n (ext-bytes-len raw)))
+      (cond
+        ((or (fx< n (sg/ADMS-V2-MIN-BYTES)) (fx> n (sg/ADMS-V2-MAX-FILE-BYTES))) (res/Err (sg/SegBadLength)))
+        ((not (fx= (sg/adms-envelope-version-ext raw) (sg/ADMS-V2-VERSION))) (res/Err (sg/SegBadVersion)))
+        (t
+         (match (sg/adms-header-decode-ext raw)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hdr)
+            (match (sg/adms-v2-verify-footer-ext raw hdr)
+              ((res/Err e) (res/Err e))
+              ((res/Ok mcrc)
+               (if (not (fx= mcrc exp-meta-crc))
+                 (res/Err (sg/SegBadCrc))
+                 (let* ((plen (sg/segheader-payload-len hdr))
+                        (nb (sg/adms-v2-block-count plen))
+                        (tbl-off (fx+ (fx+ (sg/ADMS-HEADER-BYTES) plen) 16))
+                        (bcrcs (if (fx= nb 0) "" (ext-bytes-to-str raw tbl-off (fx* nb 4))))
+                        (oid (verifiedcache-owner-id vcache))
+                        (gen (verifiedcache-next-gen-tag vcache))
+                        (id (make-verifiedsegid oid seg-key mcrc gen))
+                        (bm-len (fxshr (fx+ nb 7) 3))
+                        (bm (u8-vec-make (if (fx< bm-len 1) 1 bm-len) 0))
+                        (ent (make-verifiedentry raw bm))
+                        (vc1 (make-verifiedcache oid (fx+ gen 1) (put (verifiedcache-entries vcache) id ent)))
+                        (vv (make-verifiedview raw plen (make-lazyspec id nb bcrcs))))
+                   (res/Ok (cons hdr (cons vv vc1)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-Block Verification Loop (Preserving Partial Good Progress on Failure)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify blocks [b..b-hi] of lazy view vv, preserving any already-verified bits on mismatch (100% tail-recursive).
+  (def- ensure-blocks-loop ((raw ext-bytes) (plen i64) (bcrcs str) (id VerifiedSegId)
+                            (vcache VerifiedCache) (bm u8-vec) (dirty bool) (b i64) (b-hi i64)) -> (VblkResult (res/Result bool cd/CodecErr))
+    (cond
+      ((fx> b b-hi)
+       (if dirty
+         (let ((vc1 (make-verifiedcache (verifiedcache-owner-id vcache)
+                                        (verifiedcache-next-gen-tag vcache)
+                                        (put (verifiedcache-entries vcache) id (make-verifiedentry raw bm)))))
+           (make-vblkresult vc1 t nil (res/Ok t)))
+         (make-vblkresult vcache nil nil (res/Ok t))))
+      ((bm-bit-set-p bm b)
+       (ensure-blocks-loop raw plen bcrcs id vcache bm dirty (fx+ b 1) b-hi))
+      (t
+       (let* ((blk-off (fxshl b 16))
+              (rem (fx- plen blk-off))
+              (blen (if (fx< rem (sg/ADMS-V2-BLOCK-BYTES)) rem (sg/ADMS-V2-BLOCK-BYTES)))
+              (got (ext-bytes-crc32c 0 raw (fx+ (sg/ADMS-HEADER-BYTES) blk-off) blen))
+              (want (bytes-u32-at bcrcs (fx* b 4))))
+         (if (not (fx= got want))
+           ;; Preserve earlier good blocks verified in this span before returning Err CodecBadPayload.
+           (let ((vc-part (if dirty
+                            (make-verifiedcache (verifiedcache-owner-id vcache)
+                                                (verifiedcache-next-gen-tag vcache)
+                                                (put (verifiedcache-entries vcache) id (make-verifiedentry raw bm)))
+                            vcache)))
+             (make-vblkresult vc-part dirty id (res/Err (cd/CodecBadPayload))))
+           (ensure-blocks-loop raw plen bcrcs id vcache (bm-set-bit bm b) t (fx+ b 1) b-hi))))))
+
+  ;; Verify payload byte range [off, off + length) of vv before any semantic read.
+  ;; Enforces empty/invalid span prechecks BEFORE owner check, block lookup, or raw loads; checks owner-id,
+  ;; entry presence, AND identity-only `(equal entry-raw vv.raw)` on every lazy lookup.
+  (def vv-ensure-range ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
+      -> (VblkResult (res/Result bool cd/CodecErr))
+    (let ((plen (verifiedview-payload-len vv)))
+      (cond
+        ((or (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length)))
+         (make-vblkresult vcache nil (vv-id vv) (res/Err (cd/CodecBadPayload))))
+        ((fx= length 0)
+         (make-vblkresult vcache nil nil (res/Ok t)))
+        (t
+         (let ((sp (verifiedview-spec vv)))
+           (if (null sp)
+             (make-vblkresult vcache nil nil (res/Ok t))
+             (let* ((id (lazyspec-id sp))
+                    (oid (verifiedsegid-owner-id id))
+                    (ent (get-or (verifiedcache-entries vcache) id nil))
+                    (raw (verifiedview-raw vv)))
+               (if (or (not (fx= oid (verifiedcache-owner-id vcache)))
+                       (null ent)
+                       (not (equal (verifiedentry-entry-raw ent) raw)))
+                 (make-vblkresult vcache nil id (res/Err (cd/CodecBadPayload)))
+                 (let ((b-lo (fxshr off 16))
+                       (b-hi (fxshr (fx- (fx+ off length) 1) 16)))
+                   (ensure-blocks-loop raw plen (lazyspec-block-crcs sp) id vcache
+                                       (verifiedentry-bm ent) nil b-lo b-hi))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sole Semantic Verified Read Primitives (All Payload Reads at (+ 80 off))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read verified unsigned byte at payload offset off.
+  (def vv-u8-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (VblkResult (res/Result i64 cd/CodecErr))
+    (let ((vr (vv-ensure-range vv vcache off 1)))
+      (match (vblkresult-val vr)
+        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Ok _)
+         (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                          (res/Ok (ext-bytes-u8-at (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) off))))))))
+
+  ;; Read verified unsigned 32-bit little-endian integer at payload offset off.
+  (def vv-u32-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (VblkResult (res/Result i64 cd/CodecErr))
+    (let ((vr (vv-ensure-range vv vcache off 4)))
+      (match (vblkresult-val vr)
+        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Ok _)
+         (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                          (res/Ok (ext-bytes-u32-at (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) off))))))))
+
+  ;; Read verified canonical signed 61-bit two's-complement integer at payload offset off.
+  (def vv-i61-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (VblkResult (res/Result i64 cd/CodecErr))
+    (let ((vr (vv-ensure-range vv vcache off 8)))
+      (match (vblkresult-val vr)
+        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Ok _)
+         (let* ((raw (verifiedview-raw vv))
+                (pos (fx+ (sg/ADMS-HEADER-BYTES) off))
+                (lo (ext-bytes-u32-at raw pos))
+                (hi (ext-bytes-u32-at raw (fx+ pos 4)))
+                (top4 (fxand hi 4026531840)))
+           (cond
+             ((fx= top4 0)
+              (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                               (res/Ok (fxor lo (fxshl hi 32)))))
+             ((fx= top4 4026531840)
+              (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
+                (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                                 (res/Ok (fx+ (dbt/DB-I61-MIN) low60)))))
+             (t
+              (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vv-id vv)
+                               (res/Err (cd/CodecBadPayload))))))))))
+
+  ;; Alias of vv-i61-at for canonical signed 61-bit integers stored in 8-byte LE slots.
+  (def vv-i64-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (VblkResult (res/Result i64 cd/CodecErr))
+    (vv-i61-at vv vcache off))
+
+  ;; Check whether verified payload bytes at [off, off + len(needle)) equal needle.
+  (def vv-eq-str-at ((vv VerifiedView) (vcache VerifiedCache) (off i64) (needle str))
+      -> (VblkResult (res/Result bool cd/CodecErr))
+    (let* ((nlen (len needle))
+           (vr (vv-ensure-range vv vcache off nlen)))
+      (match (vblkresult-val vr)
+        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Ok _)
+         (if (fx= nlen 0)
+           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil (res/Ok t))
+           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                            (res/Ok (ext-bytes-eq-str-at (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) off) needle))))))))
+
+  ;; Copy verified payload bytes [off, off + length) into a heap str (empty string when length == 0 and valid off).
+  (def vv-to-str ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
+      -> (VblkResult (res/Result str cd/CodecErr))
+    (let ((vr (vv-ensure-range vv vcache off length)))
+      (match (vblkresult-val vr)
+        ((res/Err e) (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) (vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Ok _)
+         (if (fx= length 0)
+           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil (res/Ok ""))
+           (make-vblkresult (vblkresult-vcache vr) (vblkresult-dirty vr) nil
+                            (res/Ok (ext-bytes-to-str (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) off) length))))))))
+
+  ;; Verify all blocks of vv (no-op for eager views or zero-length payloads; full sweep for lazy views).
+  (def vv-verify-all-blocks ((vv VerifiedView) (vcache VerifiedCache))
+      -> (VblkResult (res/Result bool cd/CodecErr))
+    (let ((plen (verifiedview-payload-len vv)))
+      (if (or (null (verifiedview-spec vv)) (fx= plen 0))
+        (make-vblkresult vcache nil nil (res/Ok t))
+        (vv-ensure-range vv vcache 0 plen))))
+
+  ;; Zero-alloc eager PK strict-ascending scan helper (strictly requires spec == nil, all bytes already CRC-verified).
+  (def- scan-pks-eager-loop ((raw ext-bytes) (base-off i64) (i i64) (nrows i64) (has-prev bool) (prev-pk i64)) -> bool
+    (if (fx>= i nrows)
+      t
+      (let* ((pos (fx+ base-off (fx* i 8)))
+             (lo (ext-bytes-u32-at raw pos))
+             (hi (ext-bytes-u32-at raw (fx+ pos 4)))
+             (top4 (fxand hi 4026531840)))
+        (cond
+          ((fx= top4 0)
+           (let ((pk (fxor lo (fxshl hi 32))))
+             (if (and has-prev (fx<= pk prev-pk))
+               nil
+               (scan-pks-eager-loop raw base-off (fx+ i 1) nrows t pk))))
+          ((fx= top4 4026531840)
+           (let ((pk (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32)))))
+             (if (and has-prev (fx<= pk prev-pk))
+               nil
+               (scan-pks-eager-loop raw base-off (fx+ i 1) nrows t pk))))
+          (t nil)))))
+
+  ;; Verify strictly ascending canonical i61 PKs in [0..nrows) with zero allocation on an eager VerifiedView.
+  (def vv-scan-pks-strict-asc-eager ((vv VerifiedView) (pk-off i64) (nrows i64)) -> bool
+    (let ((plen (verifiedview-payload-len vv))
+          (span (fx* nrows 8)))
+      (cond
+        ((not (null (verifiedview-spec vv))) nil)
+        ((or (fx< pk-off 0) (fx< nrows 0) (fx< span 0) (fx> span plen) (fx> pk-off (fx- plen span))) nil)
+        (t (scan-pks-eager-loop (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) pk-off) 0 nrows nil 0)))))
+
+  ;; Zero-alloc eager row-offset monotonicity scan helper (strictly requires spec == nil).
+  (def- scan-offs-eager-loop ((raw ext-bytes) (base-off i64) (i i64) (nrows i64) (prev-o i64) (end-off i64)) -> bool
+    (if (fx> i nrows)
+      (fx= prev-o end-off)
+      (let ((oi (ext-bytes-u32-at raw (fx+ base-off (fx* i 4)))))
+        (if (or (fx< oi prev-o) (fx> oi end-off))
+          nil
+          (scan-offs-eager-loop raw base-off (fx+ i 1) nrows oi end-off)))))
+
+  ;; Verify monotonically non-decreasing row offsets [1..nrows] ending at end-off with zero allocation on an eager view.
+  (def vv-scan-offs-mono-eager ((vv VerifiedView) (offs-off i64) (nrows i64) (dstart i64) (end-off i64)) -> bool
+    (let ((plen (verifiedview-payload-len vv))
+          (span (fx* (fx+ nrows 1) 4)))
+      (cond
+        ((not (null (verifiedview-spec vv))) nil)
+        ((or (fx< offs-off 0) (fx< nrows 0) (fx< span 0) (fx> span plen) (fx> offs-off (fx- plen span))) nil)
+        (t (scan-offs-eager-loop (verifiedview-raw vv) (fx+ (sg/ADMS-HEADER-BYTES) offs-off) 1 nrows dstart end-off)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cache Eviction & Root Release (Required Before may_unmap)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Remove all entries whose seg-key matches target from entries map (100% tail-recursive).
+  (def- evict-seg-loop ((ks (list VerifiedSegId)) (target str) (entries (map VerifiedSegId VerifiedEntry)))
+      -> (map VerifiedSegId VerifiedEntry)
+    (cond
+      ((null ks) entries)
+      ((equal (verifiedsegid-seg-key (car ks)) target)
+       (evict-seg-loop (cdr ks) target (del entries (car ks))))
+      (t (evict-seg-loop (cdr ks) target entries))))
+
+  ;; Evict all cache entries for seg-key (dropping their entry-raw roots while preserving owner-id and next-gen-tag).
+  (def vv-evict-seg-key ((vcache VerifiedCache) (seg-key str)) -> VerifiedCache
+    (let* ((ents (verifiedcache-entries vcache))
+           (ents1 (evict-seg-loop (map-keys ents) seg-key ents)))
+      (make-verifiedcache (verifiedcache-owner-id vcache) (verifiedcache-next-gen-tag vcache) ents1)))
+
+  ;; Evict all cache entries matching any key in seg-keys (100% tail-recursive).
+  (def vv-cache-evict-keys ((vcache VerifiedCache) (seg-keys (list str))) -> VerifiedCache
+    (if (null seg-keys)
+      vcache
+      (vv-cache-evict-keys (vv-evict-seg-key vcache (car seg-keys)) (cdr seg-keys))))
+
+  ;; Clear all entries from vcache (dropping every entry-raw root on close, failed-open, or trap-drain).
+  (def vv-clear-cache ((vcache VerifiedCache)) -> VerifiedCache
+    (make-verifiedcache (verifiedcache-owner-id vcache) (verifiedcache-next-gen-tag vcache) (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact Engine v2 Metadata Bundle (Keeps engine.aln Compact & Below 2000 LOC)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-engine ADMS v2 manifest feature flags, listed segment versions, active seg-format (1 or 2), and vcache.
+  (struct EngineV2Meta
+    (feat-flags i64)
+    (listed-seg-vers (map str i64))
+    (seg-format i64)
+    (vcache VerifiedCache))
+
+  ;; Default EngineV2Meta (ADMS v1, feat-flags = 0, empty seg-vers, fresh owner=0 vcache).
+  (def eng-v2-default () -> EngineV2Meta
+    (make-enginev2meta 0 (map) 1 (vv-cache-new 0)))
+
+  ;; Construct an EngineV2Meta with explicit feat-flags, listed-seg-vers, seg-format, and vcache.
+  (def eng-v2-make ((ff i64) (svers (map str i64)) (fmt i64) (vc VerifiedCache)) -> EngineV2Meta
+    (make-enginev2meta ff svers (if (fx= fmt 2) 2 1) vc))
+
+  ;; Accessors for EngineV2Meta fields.
+  (def eng-v2-feat-flags ((m EngineV2Meta)) -> i64 (enginev2meta-feat-flags m))
+  (def eng-v2-listed-seg-vers ((m EngineV2Meta)) -> (map str i64) (enginev2meta-listed-seg-vers m))
+  (def eng-v2-seg-format ((m EngineV2Meta)) -> i64 (enginev2meta-seg-format m))
+  (def eng-v2-vcache ((m EngineV2Meta)) -> VerifiedCache (enginev2meta-vcache m))
+
+  ;; Update only vcache on EngineV2Meta.
+  (def eng-v2-with-vcache ((m EngineV2Meta) (vc VerifiedCache)) -> EngineV2Meta
+    (make-enginev2meta (enginev2meta-feat-flags m) (enginev2meta-listed-seg-vers m) (enginev2meta-seg-format m) vc))
+
+  ;; Update only seg-format on EngineV2Meta.
+  (def eng-v2-with-seg-format ((m EngineV2Meta) (fmt i64)) -> EngineV2Meta
+    (make-enginev2meta (enginev2meta-feat-flags m) (enginev2meta-listed-seg-vers m) (if (fx= fmt 2) 2 1)
+                       (enginev2meta-vcache m)))
+
+  ;; Update feat-flags and listed-seg-vers on EngineV2Meta upon manifest publication.
+  (def eng-v2-with-manifest-vers ((m EngineV2Meta) (ff i64) (svers (map str i64))) -> EngineV2Meta
+    (make-enginev2meta ff svers (enginev2meta-seg-format m) (enginev2meta-vcache m))))

@@ -293,6 +293,7 @@ class WorkerTransport {
       if (cmd === 'search') return await this._host.search(args.dbId, args.req);
       if (cmd === 'vectorSearch') return await this._host.vectorSearch(args.dbId, args.req);
       if (cmd === 'maintain') return await this._host.maintain(args.dbId, args.args);
+      if (cmd === 'setSegFormat') return await this._host.setSegFormat(args.dbId, args.segFormat);
       if (cmd === 'maintainCheckpoint') {
         return await this._host.maintainCheckpoint(args.dbId, { cancelToken: args.cancelToken });
       }
@@ -532,6 +533,11 @@ export class AlienDBMobile {
 
   async maintain(args) {
     return await this._transport.call('maintain', { dbId: this._dbId, args });
+  }
+
+  /** Atomically switch runtime checkpoint segment format (1 = ADMS v1, 2 = opt-in ADMS v2). */
+  async setSegFormat(segFormat) {
+    return await this._transport.call('setSegFormat', { dbId: this._dbId, segFormat });
   }
 
   /**
