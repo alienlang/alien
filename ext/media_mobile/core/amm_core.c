@@ -290,12 +290,25 @@ void *amm_host_alloc(void *vctx, int64_t nbytes) {
     return p;
 }
 
+#if AMM_PROFILE >= 1
+#ifdef AMM_TESTING
+static int g_amm_fail_meta_slot = -1;
+void amm_test_set_fail_meta_slot(int slot) {
+    g_amm_fail_meta_slot = slot;
+}
+#endif
+
 void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
     AmmMetaAllocCtx *ctx = (AmmMetaAllocCtx *)vctx;
     if (ctx == NULL || slot < 0 || slot >= 3 || nbytes < 0 ||
         (uint64_t)nbytes > AMM_MAX_SPAN_BYTES || ctx->buf[slot] != NULL) {
         return NULL;
     }
+#ifdef AMM_TESTING
+    if (g_amm_fail_meta_slot >= 0 && slot == (int64_t)g_amm_fail_meta_slot) {
+        return NULL;
+    }
+#endif
     size_t sz = (nbytes > 0) ? (size_t)nbytes : 1u;
     uint8_t *p = (uint8_t *)malloc(sz);
     if (p == NULL) {
@@ -305,6 +318,7 @@ void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
     ctx->len[slot] = (size_t)nbytes;
     return p;
 }
+#endif
 
 static void amm_worker_fetch_trap_err(char dst[512]) {
     dst[0] = '\0';
@@ -438,6 +452,7 @@ handle_rc:
         req->alloc_ctx.buf = NULL;
         req->alloc_ctx.len = 0u;
     }
+#if AMM_PROFILE >= 1
     for (int i = 0; i < 3; ++i) {
         if (req->meta_alloc_ctx.buf[i] != NULL) {
             free(req->meta_alloc_ctx.buf[i]);
@@ -445,6 +460,7 @@ handle_rc:
             req->meta_alloc_ctx.len[i] = 0u;
         }
     }
+#endif
     if (raw_rc == 0) {
         *out_trapped = true;
         req->rc = AMM_ERR_TRAPPED;
@@ -1026,10 +1042,6 @@ AmmError amm_probe(const uint8_t *data, size_t len, AmmProbe *out) {
         amm_set_tls_err("amm: out must be non-NULL and initialized via amm_probe_init");
         return AMM_ERR_INVALID_ARG;
     }
-    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
-        amm_set_tls_err("amm: overlapping probe arguments");
-        return AMM_ERR_INVALID_ARG;
-    }
     /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
 #if AMM_PROFILE < 1
     (void)data;
@@ -1037,6 +1049,10 @@ AmmError amm_probe(const uint8_t *data, size_t len, AmmProbe *out) {
     amm_set_tls_err("amm: probe disabled in AMM_PROFILE=0 (decode-only)");
     return AMM_ERR_PROFILE_DISABLED;
 #else
+    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
+        amm_set_tls_err("amm: overlapping probe arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
     /* Step 4: validate raw input span without mutating out. */
     if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES) {
         amm_set_tls_err("amm: invalid input span");
@@ -1079,17 +1095,6 @@ AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_
         amm_set_tls_err("amm: out must be non-NULL, initialized, with out->data == NULL");
         return AMM_ERR_INVALID_ARG;
     }
-    size_t lim_span = 0u;
-    if (limits != NULL) {
-        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
-                       ? sizeof(AmmLimits)
-                       : sizeof(uint32_t);
-    }
-    if ((data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) ||
-        (limits != NULL && amm_spans_overlap(limits, lim_span, out, sizeof(*out)))) {
-        amm_set_tls_err("amm: overlapping decode_region arguments");
-        return AMM_ERR_INVALID_ARG;
-    }
     /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
 #if AMM_PROFILE < 1
     (void)data;
@@ -1102,6 +1107,17 @@ AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_
     amm_set_tls_err("amm: decode_region disabled in AMM_PROFILE=0 (decode-only)");
     return AMM_ERR_PROFILE_DISABLED;
 #else
+    size_t lim_span = 0u;
+    if (limits != NULL) {
+        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
+                       ? sizeof(AmmLimits)
+                       : sizeof(uint32_t);
+    }
+    if ((data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) ||
+        (limits != NULL && amm_spans_overlap(limits, lim_span, out, sizeof(*out)))) {
+        amm_set_tls_err("amm: overlapping decode_region arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
     /* Step 3: validate limits without mutating out. */
     AmmLimits eff;
     uint8_t lwire[56];
@@ -1173,10 +1189,6 @@ AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out) {
         amm_set_tls_err("amm: out must be non-NULL, initialized, with all owned pointers NULL");
         return AMM_ERR_INVALID_ARG;
     }
-    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
-        amm_set_tls_err("amm: overlapping extract_meta arguments");
-        return AMM_ERR_INVALID_ARG;
-    }
     /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
 #if AMM_PROFILE < 1
     (void)data;
@@ -1184,6 +1196,10 @@ AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out) {
     amm_set_tls_err("amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)");
     return AMM_ERR_PROFILE_DISABLED;
 #else
+    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
+        amm_set_tls_err("amm: overlapping extract_meta arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
     /* Step 4: validate raw input span without mutating out. */
     if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES) {
         amm_set_tls_err("amm: invalid input span");
