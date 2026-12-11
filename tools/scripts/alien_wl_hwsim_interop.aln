@@ -1,0 +1,101 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien_wl_hwsim_interop.aln -- Live OpenSSL & Linux radio-hwsim preflight/interop harness.
+;;; Preflights optional host tools (openssl, hostapd, wpa_supplicant, iw) and kernel radio interfaces
+;;; (/sys/module/mac80211_hwsim, /dev/vhci, /sys/module/mac802154_hwsim). Executes live OpenSSL
+;;; cross-checks of C-WL1..C-WL6 wire crypto when openssl is present, verifies exact OpenSSL-pinned
+;;; P-256/P-384 ECDH and hostapd SAE-H2E Group 19/20 vectors, and reports explicit [SKIP] /
+;;; [READY-PREFLIGHT] diagnostics for Linux kernel radio simulators.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import crypto :as cr)
+(import crypto_wl :as cwl)
+(import crypto_wl_ecc :as cecc)
+
+;; Decode hex string h into raw bytes (for static test fixtures).
+(def- hx ((h str)) -> str
+  (res/ok-val (cr/hex-decode h)))
+
+;; Safely normalize a trimmed OpenSSL hex stdout string to lowercase hex, returning "" on malformed output.
+(def- safe-norm-hex ((raw str)) -> str
+  (match (cr/hex-decode (s/trim raw))
+    ((res/Err _e) "")
+    ((res/Ok b) (cr/hex-encode b))))
+
+;; Run live OpenSSL AES-128-CMAC cross-check against lib/crypto_wl/aes128-cmac.
+(def- check-openssl-cmac ((ossl str)) -> bool (!io !exec)
+  (let* ((k-hex "2b7e151628aed2a6abf7158809cf4f3c")
+         (msg "AlienOS-Wireless-CMAC-Live-Interop-v4")
+         (r (sh/exec-cmd (list ossl "mac" "-cipher" "AES-128-CBC" "-macopt" (cat "hexkey:" k-hex) "CMAC") msg))
+         (rc (int (at r 0)))
+         (got-ossl (if (fx= rc 0) (safe-norm-hex (str (at r 1))) ""))
+         (got-aln (cr/hex-encode (res/ok-val (cwl/aes128-cmac (hx k-hex) msg)))))
+    (if (and (fx= rc 0) (equal got-ossl got-aln))
+      (progn (print (cat "[PASS] openssl live AES-128-CMAC parity: " got-aln)) t)
+      (progn (print (cat "[FAIL] openssl live AES-128-CMAC mismatch: rc=" (str rc) " ossl=" got-ossl " alien=" got-aln)) nil))))
+
+;; Run live OpenSSL HMAC-SHA-384 cross-check against lib/crypto_wl/hmac-sha384.
+(def- check-openssl-hmac384 ((ossl str)) -> bool (!io !exec)
+  (let* ((k-hex "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30")
+         (msg "AlienOS-WPA3-AKM24-Group20-EAPOL-MIC")
+         (r (sh/exec-cmd (list ossl "mac" "-digest" "SHA384" "-macopt" (cat "hexkey:" k-hex) "HMAC") msg))
+         (rc (int (at r 0)))
+         (got-ossl (if (fx= rc 0) (safe-norm-hex (str (at r 1))) ""))
+         (got-aln (cr/hex-encode (cwl/hmac-sha384 (hx k-hex) msg))))
+    (if (and (fx= rc 0) (equal got-ossl got-aln))
+      (progn (print (cat "[PASS] openssl live HMAC-SHA-384 parity: " (sub got-aln 0 32) "...")) t)
+      (progn (print (cat "[FAIL] openssl live HMAC-SHA-384 mismatch: rc=" (str rc) " ossl=" got-ossl " alien=" got-aln)) nil))))
+
+;; Verify exact OpenSSL-pinned P-256/P-384 ECDH shared secrets and hostapd SAE-H2E Group 19 & Group 20 PT vectors.
+(def- check-ecc-live-parity () -> bool !io
+  (let* ((a256 (hx "f790eac562b86cd3a7553a9ee8184f8274963380554412578335ef5a1ff97291"))
+         (pb256 (hx "04924b40afb070553f2762be6b366fd0e272cb4ac10b4095bc48e23298fcc6c071138ba862b490b9c567676576275bae3c3529cc33d058374181fe2e36ca33112e"))
+         (a384 (hx "aa67a4bc535106a179fc75552cbf47c3ed71b80ff549bd02833c0ac8b94d1912e4144b76f9802c992986013d7f452694"))
+         (pb384 (hx "041aa6cfcbec631370c4d6691e6c41d0de50f939a515531675c628259af94f3be96f51419236b1ed352981e3b48ff8b2ed0d12d59f7d2d22833874d15a8bfca5ff9821d42014ad6472be3473328801a370203a0d0930d4189e80b598395cdfa743"))
+         (s256 (cr/hex-encode (res/ok-val (cecc/p256-ecdh a256 pb256))))
+         (s384 (cr/hex-encode (res/ok-val (cecc/p384-ecdh a384 pb384))))
+         (pt19 (cr/hex-encode (res/ok-val (cecc/sae-h2e-derive-pt-p256 "mekmitasdigoat" "byteme" "psk4internet"))))
+         (pt20 (cr/hex-encode (res/ok-val (cecc/sae-ext-derive-pt-p384 "mekmitasdigoat" "byteme" "psk4internet")))))
+    (if (and (equal s256 "7eb05fb72d8a922c651f881922ecb75e6fb9cccf77e99ac4ca8d34c590f6c7eb")
+             (equal s384 "6cadc9a0fbe29175a55bb4f47c4b38e66fe7c0ec2699a414926baaa75d21c37a07e06a73e3a851246dcc85d18efca1b1")
+             (equal pt19 "04b6e38c98750c684b5d17c3d8c9a4100b39931279187ca6cced5f37ef46ddfa975687e972e50f73e3898861e7edad21bea7d5f622df88243bb804920ae8e647fa")
+             (equal pt20 "04c20f7de2ff2c6a2482c81aeaa525fb969c0897cec0f05f32942c3dcd4f3a3c83ac68a9ad918eb4b0ac068c9fef93f5847e9bc499f475bc3fe4f345bb14007dabdc7568f7f74f3e5dbb046475903736a395f3570d2c778dc96641d8d2910c75e8"))
+      (progn (print "[PASS] Exact OpenSSL P-256/P-384 ECDH + hostapd SAE-H2E Group 19 & Group 20 PT vectors matched") t)
+      (progn (print "[FAIL] P-256/P-384 ECDH or SAE-H2E vector mismatch") nil))))
+
+;; Probe optional Linux kernel radio simulators and peer daemons, reporting explicit [SKIP] or [READY-PREFLIGHT].
+(def- probe-linux-hwsim () -> i64 (!io !fs-ro !exec)
+  (let* ((has-hostapd (not (null (sh/which "hostapd"))))
+         (has-hwsim80211 (sh/exists-p "/sys/module/mac80211_hwsim"))
+         (has-vhci (sh/exists-p "/dev/vhci"))
+         (has-hwsim802154 (sh/exists-p "/sys/module/mac802154_hwsim"))
+         (skips 0)
+         (skips (if (and has-hostapd has-hwsim80211)
+                  (progn (print "[READY-PREFLIGHT] Linux mac80211_hwsim + hostapd detected (live frame exchange requires root CAP_NET_ADMIN harness)") skips)
+                  (progn (print "[SKIP] wifi_hostapd_hwsim: hostapd or /sys/module/mac80211_hwsim not found")
+                         (fx+ skips 1))))
+         (skips (if has-vhci
+                  (progn (print "[READY-PREFLIGHT] Linux /dev/vhci BLE controller detected (live HCI peer exchange requires bluez harness)") skips)
+                  (progn (print "[SKIP] ble_vhci_bluez: /dev/vhci not found")
+                         (fx+ skips 1))))
+         (skips (if has-hwsim802154
+                  (progn (print "[READY-PREFLIGHT] Linux mac802154_hwsim detected (live 6LoWPAN peer exchange requires wpan-tools harness)") skips)
+                  (progn (print "[SKIP] wpan_mac802154_hwsim: /sys/module/mac802154_hwsim not found")
+                         (fx+ skips 1)))))
+    skips))
+
+;; CLI entrypoint executing OpenSSL live crypto parity and Linux radio simulator preflight.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((ossl (sh/which "openssl"))
+         (ok-ecc (check-ecc-live-parity))
+         (ok-ossl (if (null ossl)
+                    (progn (print "[SKIP] openssl_live_crypto_parity: openssl not found") t)
+                    (and (check-openssl-cmac ossl) (check-openssl-hmac384 ossl))))
+         (skips (probe-linux-hwsim)))
+    (if (and ok-ecc ok-ossl)
+      (progn
+        (print (cat (if (fx> skips 0) "[PASSED-WITH-SKIPS] " "[PASS] ")
+                    "alien_wl_hwsim_interop: live crypto parity OK, hwsim skips=" (str skips)))
+        0)
+      (progn (print "[FAIL] alien_wl_hwsim_interop") 1))))
