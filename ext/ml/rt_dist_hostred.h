@@ -230,8 +230,12 @@ static void rt_hr_numa_mempolicy(int node) {
 #endif
 }
 
+/* Pre-NUMA-pin process CPU affinity count (captured once before the first rt_hr_numa_place or rt_hr_setup). */
+static long g_hr_avail_cpus = 0;
+
 /* Binds [p, p + len) to NUMA node `node` and pins the calling thread to that node's CPUs. Best effort. */
 static void rt_hr_numa_place(void *p, size_t len, int node) {
+    if (g_hr_avail_cpus <= 0) g_hr_avail_cpus = rt_pool_affinity_count();
     if (node < 0) return;
 #if defined(SYS_mbind)
     if (p && len > 0) {
@@ -292,7 +296,7 @@ static bool rt_hr_all_ok(const RtHrChan *c, int W, uint32_t phase) {
     return true;
 }
 
-static void rt_hr_pool_start(int W); /* below */
+static void rt_hr_pool_start(int W, long avail_cpus); /* below */
 
 /* Collective channel setup (first eligible collective, after the agreed schedule exchange). Returns false only when
  * an exchange failed (the communicator is aborted); a local failure marks the channel FAILED on every rank. */
@@ -356,6 +360,8 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     bool ok1 = rt_hr_all_ok(c, c->W, 1);
     bool falloc_ok = false;
     int node = rt_hr_numa_node(st);
+    if (g_hr_avail_cpus <= 0) g_hr_avail_cpus = rt_pool_affinity_count();
+    long avail_cpus = g_hr_avail_cpus;
     if (ok1) {
         char name[64];
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
@@ -437,7 +443,7 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     c->cseq = 0;
     for (unsigned j = 0; j < RT_HR_DEPTH; ++j) c->slot_last[j] = c->pend_prev[j] = UINT64_MAX;
     c->state = RT_HR_READY;
-    rt_hr_pool_start(c->W); /* after rt_hr_numa_place: the helpers inherit the GPU-local CPU mask */
+    rt_hr_pool_start(c->W, avail_cpus); /* after rt_hr_numa_place: the helpers inherit the GPU-local CPU mask */
     return true;
 }
 
@@ -625,12 +631,12 @@ static void *rt_hr_worker(void *arg) {
 }
 
 /* Starts the helpers once (best effort: fewer threads only cost speed). */
-static void rt_hr_pool_start(int W) {
+static void rt_hr_pool_start(int W, long avail_cpus) {
     if (g_hrp.started) return;
     g_hrp.started = true;
     const char *v = getenv("ALIEN_ML_DIST_HOSTRED_THREADS");
     int def_want = 7;
-    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    long nproc = avail_cpus > 0 ? avail_cpus : sysconf(_SC_NPROCESSORS_ONLN);
     if (nproc > 0 && W > 0) {
         long per_rank = nproc / (long)W - 1;
         if (per_rank < 1) per_rank = 1;
