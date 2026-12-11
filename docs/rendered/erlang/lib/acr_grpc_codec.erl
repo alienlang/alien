@@ -1,9 +1,12 @@
-% [Alien pure view (erlang) | 65 fns, 1 structs | 0 effectful]
+% [Alien pure view (erlang) | 76 fns, 2 structs | 0 effectful]
 -module(acr_grpc_codec).
--export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
+-export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
 
 %% Validated request header block: err is "" when well-formed.
 -record(gsreqhdrs, {err, pseudo, headers}).
+
+%% Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+-record(gsflood, {ctl_frames, opened, resets}).
 
 % module acr_grpc_codec
 
@@ -553,6 +556,43 @@ gsreqhdrs_with_pseudo(Rec, Val) -> Rec#gsreqhdrs{pseudo = Val}.
 gsreqhdrs_headers(#gsreqhdrs{headers = Val}) -> Val.
 gsreqhdrs_with_headers(Rec, Val) -> Rec#gsreqhdrs{headers = Val}.
 
+make_gsflood(CtlFrames, Opened, Resets) -> #gsflood{ctl_frames = CtlFrames, opened = Opened, resets = Resets}.
+gsflood_p(X) -> is_record(X, gsflood).
+gsflood_ctl_frames(#gsflood{ctl_frames = Val}) -> Val.
+gsflood_with_ctl_frames(Rec, Val) -> Rec#gsflood{ctl_frames = Val}.
+gsflood_opened(#gsflood{opened = Val}) -> Val.
+gsflood_with_opened(Rec, Val) -> Rec#gsflood{opened = Val}.
+gsflood_resets(#gsflood{resets = Val}) -> Val.
+gsflood_with_resets(Rec, Val) -> Rec#gsflood{resets = Val}.
+
+%% Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+% -spec gs_flood_new() -> gsflood().
+gs_flood_new() ->
+    make_gsflood(0, 0, 0).
+
+%% Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+% -spec gs_flood_ctl(gsflood()) -> gsflood() | nil.
+gs_flood_ctl(Fl) ->
+    N = al_wrap((gsflood_ctl_frames(Fl) + 1)),
+    case (N > 1024) of
+        true -> nil;
+        false -> gsflood_with_ctl_frames(Fl, N)
+    end.
+
+%% Count one newly opened peer stream for rapid-reset ratio accounting.
+% -spec gs_flood_open(gsflood()) -> gsflood().
+gs_flood_open(Fl) ->
+    gsflood_with_opened(Fl, al_wrap((gsflood_opened(Fl) + 1))).
+
+%% Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+% -spec gs_flood_reset(gsflood()) -> gsflood() | nil.
+gs_flood_reset(Fl) ->
+    Nr = al_wrap((gsflood_resets(Fl) + 1)),
+    case (Nr > al_wrap(((gsflood_opened(Fl) bsr 1) + 100))) of
+        true -> nil;
+        false -> gsflood_with_resets(Fl, Nr)
+    end.
+
 %% Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
 % local
 % -spec conn_specific_p(string()) -> boolean().
@@ -563,7 +603,7 @@ conn_specific_p(K) ->
         (K =:= "transfer-encoding") orelse
         (K =:= "upgrade")).
 
-%% True when a header value holds no NUL, CR or LF byte.
+%% True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
 % local
 % -spec hv_ok_loop(string(), integer(), integer()) -> boolean().
 hv_ok_loop(V, I, N) ->
@@ -571,7 +611,7 @@ hv_ok_loop(V, I, N) ->
         true -> true;
         false -> case al_truthy(begin
             C = al_at(V, I),
-            ((C =:= 0) orelse (C =:= 10) orelse (C =:= 13))
+            (((C < 32) andalso (not (C =:= 9))) orelse (C =:= 127))
         end) of
             true -> nil;
             false -> hv_ok_loop(V, al_wrap((I + 1)), N)
@@ -584,8 +624,7 @@ hv_ok_loop(V, I, N) ->
 ws_byte_p(C) ->
     ((C =:= 32) orelse (C =:= 9)).
 
-%% RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-%% SP or HTAB.
+%% RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
 % local
 % -spec hv_ok(string()) -> boolean().
 hv_ok(V) ->
@@ -597,19 +636,132 @@ hv_ok(V) ->
         false -> nil
     end.
 
-%% True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+%% True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+% local
+% -spec hn_tchar_lower_p(integer()) -> boolean().
+hn_tchar_lower_p(C) ->
+    (((C >= 97) andalso (C =< 122)) orelse
+        ((C >= 48) andalso (C =< 57)) orelse
+        (C =:= 45) orelse
+        (C =:= 95) orelse
+        (C =:= 46) orelse
+        (C =:= 33) orelse
+        (C =:= 35) orelse
+        (C =:= 36) orelse
+        (C =:= 37) orelse
+        (C =:= 38) orelse
+        (C =:= 39) orelse
+        (C =:= 42) orelse
+        (C =:= 43) orelse
+        (C =:= 94) orelse
+        (C =:= 96) orelse
+        (C =:= 124) orelse
+        (C =:= 126)).
+
+%% True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
 % local
 % -spec hn_ok_loop(string(), integer(), integer()) -> boolean().
 hn_ok_loop(K, I, N) ->
     case (I >= N) of
         true -> true;
-        false -> case al_truthy(begin
-            C = al_at(K, I),
-            ((C =< 32) orelse (C >= 127) orelse ((C >= 65) andalso (C =< 90)) orelse (C =:= 58))
-        end) of
-            true -> nil;
-            false -> hn_ok_loop(K, al_wrap((I + 1)), N)
+        false -> case al_truthy(hn_tchar_lower_p(al_at(K, I))) of
+            true -> hn_ok_loop(K, al_wrap((I + 1)), N);
+            false -> nil
         end
+    end.
+
+%% True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+% local
+% -spec pseudo_token_loop(string(), integer(), integer()) -> boolean().
+pseudo_token_loop(S, I, N) ->
+    case (I >= N) of
+        true -> (N > 0);
+        false -> case al_truthy(begin
+            C = al_at(S, I),
+            case ((C >= 65) andalso (C =< 90)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    hn_tchar_lower_p(C)
+            end
+        end) of
+            true -> pseudo_token_loop(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% True for an ASCII letter (A-Z or a-z).
+% local
+% -spec ascii_alpha_p(integer()) -> boolean().
+ascii_alpha_p(C) ->
+    (((C >= 65) andalso (C =< 90)) orelse ((C >= 97) andalso (C =< 122))).
+
+%% True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+% local
+% -spec pseudo_scheme_loop(string(), integer(), integer()) -> boolean().
+pseudo_scheme_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(begin
+            C = al_at(S, I),
+            case ascii_alpha_p(C) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (((C >= 48) andalso (C =< 57)) orelse (C =:= 43) orelse (C =:= 45) orelse (C =:= 46))
+            end
+        end) of
+            true -> pseudo_scheme_loop(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% True for a valid RFC 3986 :scheme pseudo-header.
+% local
+% -spec pseudo_scheme_ok(string()) -> boolean().
+pseudo_scheme_ok(S) ->
+    case (al_len(S) > 0) of
+        true ->
+            case al_truthy(ascii_alpha_p(al_at(S, 0))) of
+                true ->
+                    pseudo_scheme_loop(S, 1, al_len(S));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+% local
+% -spec pseudo_authority_ok(string()) -> boolean().
+pseudo_authority_ok(A) ->
+    N = al_len(A),
+    case (N > 0) of
+        true ->
+            case al_truthy(path_ok_loop(A, 0, N)) of
+                true ->
+                    ((bytes_find_byte(A, 0, 64) < 0) andalso
+                        (bytes_find_byte(A, 0, 47) < 0) andalso
+                        (bytes_find_byte(A, 0, 63) < 0) andalso
+                        (bytes_find_byte(A, 0, 35) < 0));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+% local
+% -spec pseudo_path_ok(string(), string(), string()) -> boolean().
+pseudo_path_ok(Method, Scheme, Path) ->
+    N = al_len(Path),
+    Sl = string:lowercase(Scheme),
+    case (N > 0) of
+        true ->
+            case al_truthy(path_ok_loop(Path, 0, N)) of
+                true ->
+                    ((not ((Sl =:= "http") orelse (Sl =:= "https"))) orelse
+                        (al_at(Path, 0) =:= 47) orelse
+                        ((Method =:= "OPTIONS") andalso (Path =:= "*")));
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% A failed header validation result carrying detail d.
@@ -697,7 +849,7 @@ end, Prev)]
             end
     end.
 
-%% Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+%% Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
 % -spec gs_req_hdrs(list({string(), string()})) -> gsreqhdrs().
 gs_req_hdrs(Pairs) ->
     R = gs_parse_hdrs(Pairs, nil, nil, make_gsreqhdrs("", #{}, #{}), #{}),
@@ -706,11 +858,22 @@ gs_req_hdrs(Pairs) ->
         true -> R;
         false -> case (not (maps:is_key(":method", Ps) andalso maps:is_key(":scheme", Ps) andalso maps:is_key(":path", Ps))) of
             true -> gsreqhdrs_with_err(R, "missing required pseudo-header");
-            false -> case ((al_len(maps:get(":method", Ps, nil)) =:= 0) orelse
-                (al_len(maps:get(":scheme", Ps, nil)) =:= 0) orelse
-                (al_len(maps:get(":path", Ps, nil)) =:= 0)) of
-                true -> gsreqhdrs_with_err(R, "empty required pseudo-header");
-                false -> R
+            false -> M = maps:get(":method", Ps, nil),
+            Sc = maps:get(":scheme", Ps, nil),
+            P = maps:get(":path", Ps, nil),
+            case (not al_truthy(pseudo_token_loop(M, 0, al_len(M)))) of
+                true -> gsreqhdrs_with_err(R, "invalid :method pseudo-header");
+                false -> case (not al_truthy(pseudo_scheme_ok(Sc))) of
+                    true -> gsreqhdrs_with_err(R, "invalid :scheme pseudo-header");
+                    false -> case (not al_truthy(pseudo_path_ok(M, Sc, P))) of
+                        true -> gsreqhdrs_with_err(R, "invalid :path pseudo-header");
+                        false -> case (maps:is_key(":authority", Ps) andalso
+                            (not al_truthy(pseudo_authority_ok(maps:get(":authority", Ps, nil))))) of
+                            true -> gsreqhdrs_with_err(R, "invalid :authority pseudo-header");
+                            false -> R
+                        end
+                    end
+                end
             end
         end
     end.

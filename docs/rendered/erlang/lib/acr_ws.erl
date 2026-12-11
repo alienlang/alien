@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 99 fns, 23 structs | 75 effectful]
+% [Alien pure view (erlang) | 100 fns, 23 structs | 75 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -910,11 +910,20 @@ ws_with_req_head(Block, Path, Hdrs, Body) ->
 ws_with_resp_head(Block, Hdrs, Body) ->
     ['let*', [[blen, [len, Block]], ['first-crlf', ['string-find', Block, "\r\n", 0]], [sline, ['if', ['fx>=', 'first-crlf', 0], [sub, Block, 0, 'first-crlf'], Block]], ['hdr-start', ['if', ['fx>=', 'first-crlf', 0], ['fx+', 'first-crlf', 2], blen]], [Hdrs, ['if', ['and', ['wire/head-framing-ok-p', Block], ['ws-status-101-p', sline]], ['wire/parse-headers-loop', Block, 'hdr-start', blen, [map]], nil]]], Body].
 
-%% Validate the Upgrade request in order: request line, version, then headers.
+%% True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+%% (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+% local
+% -spec ws_req_body_framing_p(#{string() => string()}) -> boolean().
+ws_req_body_framing_p(Hdrs) ->
+    (maps:is_key("transfer-encoding", Hdrs) orelse
+        (maps:is_key("content-length", Hdrs) andalso
+            (not (maps:get("content-length", Hdrs, nil) =:= "0")))).
+
+%% Validate the Upgrade request in order: request line, body framing, version, then headers.
 %% Run the matching rejection and return nil, or run the success form.
 % @macro
 ws_upgrade_dispatch(Path, Hdrs, BadReq, BadVer, BadHdrs, Ok) ->
-    ['cond', [['or', [null, Path], [null, Hdrs]], BadReq, nil], [['not', [equal, ['get-or', Hdrs, "sec-websocket-version", ""], "13"]], BadVer, nil], [['not', ['and', ['ws-valid-host-p', ['get-or', Hdrs, "host", ""]], ['wire/header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['wire/header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['wire/ws-valid-client-key-p', ['get-or', Hdrs, "sec-websocket-key", ""]]]], BadHdrs, nil], [true, Ok]].
+    ['cond', [['or', [null, Path], [null, Hdrs], ['ws-req-body-framing-p', Hdrs]], BadReq, nil], [['not', [equal, ['get-or', Hdrs, "sec-websocket-version", ""], "13"]], BadVer, nil], [['not', ['and', ['ws-valid-host-p', ['get-or', Hdrs, "host", ""]], ['wire/header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['wire/header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['wire/ws-valid-client-key-p', ['get-or', Hdrs, "sec-websocket-key", ""]]]], BadHdrs, nil], [true, Ok]].
 
 %% The 101 Switching Protocols response wire text carrying the computed accept value.
 % @macro
@@ -926,11 +935,12 @@ ws_101_wire(Accept) ->
 ws_client_req_wire(ReqPath, Host, Port, WsKey) ->
     [cat, "GET ", ReqPath, " HTTP/1.1\r\n", "Host: ", Host, ":", [str, Port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", WsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"].
 
-%% t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-%% an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+%% t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+%% (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+%% (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
 % @macro
 ws_client_resp_ok_p(Hdrs, ExpectedAccept) ->
-    ['and', ['not', [null, Hdrs]], ['wire/header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['wire/header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['not', [has, Hdrs, "sec-websocket-protocol"]], ['not', [has, Hdrs, "sec-websocket-extensions"]], ['wire/bytes-ct-eq', ['get-or', Hdrs, "sec-websocket-accept", ""], ExpectedAccept]].
+    ['and', ['not', [null, Hdrs]], ['not', [has, Hdrs, "transfer-encoding"]], ['not', [has, Hdrs, "content-length"]], ['wire/header-has-token-ci', ['get-or', Hdrs, "upgrade", ""], "websocket"], ['wire/header-has-token-ci', ['get-or', Hdrs, "connection", ""], "upgrade"], ['not', [has, Hdrs, "sec-websocket-protocol"]], ['not', [has, Hdrs, "sec-websocket-extensions"]], ['wire/bytes-ct-eq', ['get-or', Hdrs, "sec-websocket-accept", ""], ExpectedAccept]].
 
 %% Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 % local

@@ -562,7 +562,8 @@ object AcrGrpc {
         val rxProgress: Long,
         val bufBytes: Long,
         val watchers: Map<Any? /* pid<GsWatchMsg> */, Long>,
-        val idle: List<Any? /* pid<GsWatchMsg> */>
+        val idle: List<Any? /* pid<GsWatchMsg> */>,
+        val flood: Gc.Gsflood
     )
 
     // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -2248,22 +2249,32 @@ object AcrGrpc {
                 if (!st.streams.containsKey(sid) && gsIdleSidP(st, sid)) {
                     return gsFatal(st, 1L, "RST_STREAM on idle stream")
                 } else {
-                    return gsDrop(st, sid)
+                    val fl = Gc.gsFloodReset(st.flood)
+                    if (fl == null) {
+                        return gsFatal(st, 11L, "rapid reset flood")
+                    } else {
+                        return gsDrop(st.copy(flood = fl), sid)
+                    }
                 }
             }
             ftype == 4L -> {
                 if (!((flags and 1L) == 0L)) {
                     return st
                 } else {
-                    val r = gsSettingsLoop(
-                        if (st.gotSettings != null) st else gsBump(st.copy(gotSettings = true)),
-                        payload,
-                        0L
-                    )
-                    if (r.err == 0L) {
-                        return gsDrain(gsPush(r.st, H2.acrH2FrameSettingsAck()))
+                    val fl = Gc.gsFloodCtl(st.flood)
+                    if (fl == null) {
+                        return gsFatal(st, 11L, "control frame flood")
                     } else {
-                        return gsFatal(st, r.err, "invalid SETTINGS")
+                        val r = gsSettingsLoop(
+                            (if (st.gotSettings != null) st else gsBump(st.copy(gotSettings = true))).copy(flood = fl),
+                            payload,
+                            0L
+                        )
+                        if (r.err == 0L) {
+                            return gsDrain(gsPush(r.st, H2.acrH2FrameSettingsAck()))
+                        } else {
+                            return gsFatal(st, r.err, "invalid SETTINGS")
+                        }
                     }
                 }
             }
@@ -2271,10 +2282,15 @@ object AcrGrpc {
                 return gsFatal(st, 1L, "PUSH_PROMISE from client")
             }
             ftype == 6L -> {
-                if ((flags and 1L) == 0L) {
-                    return gsPush(st, H2.acrH2FramePing(payload, true))
-                } else {
+                if (!((flags and 1L) == 0L)) {
                     return st
+                } else {
+                    val fl = Gc.gsFloodCtl(st.flood)
+                    if (fl == null) {
+                        return gsFatal(st, 11L, "control frame flood")
+                    } else {
+                        return gsPush(st.copy(flood = fl), H2.acrH2FramePing(payload, true))
+                    }
                 }
             }
             ftype == 7L -> {
@@ -2675,7 +2691,7 @@ object AcrGrpc {
             null
         )
         val init = H2.acrH2FrameSettings(listOf(Pair(3L, opts.maxStreams), Pair(4L, gsStreamWindow()), Pair(6L, 65536L))) + H2.acrH2FrameWindowUpdate(0L, gsConnWindow() - 65535L)
-        val st = GsConn(tr, H2.acrH2HpackNew(4096L), H2.acrH2HpackNew(4096L), emptyMap(), 0L, 0L, null, null, gsConnWindow(), 0L, 65535L, 65535L, 16384L, null, null, listOf(init), init.length, dispatch, paths, opts, peerCert, until, 0L, now, 0L, 0L, 0L, emptyMap(), null)
+        val st = GsConn(tr, H2.acrH2HpackNew(4096L), H2.acrH2HpackNew(4096L), emptyMap(), 0L, 0L, null, null, gsConnWindow(), 0L, 65535L, 65535L, 16384L, null, null, listOf(init), init.length, dispatch, paths, opts, peerCert, until, 0L, now, 0L, 0L, 0L, emptyMap(), null, Gc.gsFloodNew())
         monitor(reader)
         return gsLoop(st, reader, 0L, 0L)
     }

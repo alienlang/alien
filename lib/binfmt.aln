@@ -155,10 +155,11 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Sniff the binary format from magic bytes without full parsing ('elf, 'macho, 'macho-fat, 'pe, 'coff, or None).
+  ;; 1179403647 = little-endian "\x7fELF".
   (def binfmt-detect ((s str)) -> (r/Option sym)
     (let ((n (len s)))
       (cond
-        ((and (fx>= n 4) (fx= (byte s 0) 127) (fx= (byte s 1) 69) (fx= (byte s 2) 76) (fx= (byte s 3) 70))
+        ((and (fx>= n 4) (fx= (bytes-u32-at s 0) 1179403647))
          (r/Some 'elf))
         ((macho/macho-64-p s) (r/Some 'macho))
         ((macho/macho-fat-p s) (r/Some 'macho-fat))
@@ -317,18 +318,21 @@
     (match doc
       ((BfElf ef _ _ _) (elf/elf-machine-name (elf/elfehdr-machine (elf/elffile-ehdr ef))))
       ((BfMacho mf _ _ _) (macho/macho-cputype-name (macho/machoheader-cputype (macho/machofile-header mf))))
-      ((BfMachoFat archs _) (format-fat-archs archs 0 16 nil))
+      ((BfMachoFat archs _) (format-fat-archs archs 0 (len archs) 16 (strbuf-new 64)))
       ((BfPe pf _) (pe/pe-machine-name (pe/pecoffheader-machine (pe/pefile-coff pf))))))
 
-  ;; Join up to max-n Fat architecture names with "," plus an overflow suffix when truncated.
-  (def- format-fat-archs ((archs (vec macho/MachoFatArch)) (i i64) (max-n i64) (acc (list str))) -> str
-    (let ((n (len archs)))
-      (cond
-        ((fx>= i n) (string-join (reverse acc) ","))
-        ((fx>= i max-n) (cat (string-join (reverse acc) ",") ", ... (+" (str (fx- n i)) " more)"))
-        (t
-         (format-fat-archs archs (fx+ i 1) max-n
-           (cons (macho/macho-cputype-name (macho/machofatarch-cputype (at archs i))) acc))))))
+  ;; Join up to max-n Fat architecture names with "," into one affine strbuf plus an overflow suffix when truncated.
+  (def- format-fat-archs ((archs (vec macho/MachoFatArch)) (i i64) (n i64) (max-n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((fx>= i max-n)
+       (let* (((s1 !strbuf) (strbuf-push-str! sb ", ... (+"))
+              ((s2 !strbuf) (strbuf-push-i64! s1 (fx- n i))))
+         (strbuf-to-str (strbuf-push-str! s2 " more)"))))
+      (t
+       (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+              ((s2 !strbuf) (strbuf-push-str! s1 (macho/macho-cputype-name (macho/machofatarch-cputype (at archs i))))))
+         (format-fat-archs archs (fx+ i 1) n max-n s2)))))
 
   ;; Return the primary entry point address (or file offset for Mach-O LC_MAIN), or None when absent.
   (def binfmt-entry ((doc BinfmtDoc)) -> (r/Option int)
@@ -371,115 +375,117 @@
         (else ""))))
 
   ;; Append normalized ELF symbols from syms onto acc.
-  (def- norm-elf-syms ((syms (vec elf/ElfSym)) (shdrs (vec elf/ElfShdr)) (i i64) (acc (list BinfmtSymbol)))
+  (def- norm-elf-syms ((syms (vec elf/ElfSym)) (shdrs (vec elf/ElfShdr)) (i i64) (n i64) (acc (list BinfmtSymbol)))
     -> (list BinfmtSymbol)
-    (if (fx>= i (len syms))
+    (if (fx>= i n)
       acc
-      (let ((sym (at syms i)))
-        (norm-elf-syms syms shdrs (fx+ i 1)
-          (if (fx> (len (elf/elfsym-name sym)) 0)
-            (cons (make-binfmtsymbol (elf/elfsym-name sym) (elf/elfsym-value sym) (elf/elfsym-size sym)
+      (let* ((sym (at syms i))
+             (nm (elf/elfsym-name sym)))
+        (norm-elf-syms syms shdrs (fx+ i 1) n
+          (if (fx> (len nm) 0)
+            (cons (make-binfmtsymbol nm (elf/elfsym-value sym) (elf/elfsym-size sym)
                     (elf-sym-kind (elf/elfsym-type sym)) (elf-sym-bind (elf/elfsym-bind sym))
                     (elf-sym-sec shdrs sym))
                   acc)
             acc)))))
 
   ;; Flatten Mach-O section names in 1-based section order.
-  (def- macho-sect-names ((segs (vec macho/MachoSegment64)) (i i64) (acc (list str))) -> (vec str)
-    (if (fx>= i (len segs))
+  (def- macho-sect-names ((segs (vec macho/MachoSegment64)) (i i64) (n i64) (acc (list str))) -> (vec str)
+    (if (fx>= i n)
       (w/list-to-vec (reverse acc))
-      (macho-sect-names segs (fx+ i 1)
-        (macho-sect-names-in (macho/machosegment64-sections (at segs i)) 0 acc))))
+      (let ((secs (macho/machosegment64-sections (at segs i))))
+        (macho-sect-names segs (fx+ i 1) n (macho-sect-names-in secs 0 (len secs) acc)))))
 
   ;; Append section names from one Mach-O segment.
-  (def- macho-sect-names-in ((secs (vec macho/MachoSection64)) (j i64) (acc (list str))) -> (list str)
-    (if (fx>= j (len secs))
+  (def- macho-sect-names-in ((secs (vec macho/MachoSection64)) (j i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= j n)
       acc
-      (macho-sect-names-in secs (fx+ j 1) (cons (macho/machosection64-sectname (at secs j)) acc))))
+      (macho-sect-names-in secs (fx+ j 1) n (cons (macho/machosection64-sectname (at secs j)) acc))))
 
   ;; Normalize Mach-O nlist_64 symbols into BinfmtSymbol records.
-  (def- norm-macho-syms ((syms (vec macho/MachoSym)) (snames (vec str)) (i i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
-    (if (fx>= i (len syms))
+  (def- norm-macho-syms ((syms (vec macho/MachoSym)) (snames (vec str)) (i i64) (n i64) (nsecs i64)
+                         (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
+    (if (fx>= i n)
       acc
       (let* ((sym (at syms i))
              (nty (macho/machosym-n-type sym))
-             (ns (macho/machosym-n-sect sym))
-             (ext (not (fx= (fxand nty 1) 0)))
-             (sec
-               (cond
-                 ((and (fx> ns 0) (fx<= ns (len snames)))
-                  (at snames (fx- ns 1)))
-                 ((fx= (fxand nty 14) 0) "UND")
-                 (t "ABS"))))
-        (norm-macho-syms syms snames (fx+ i 1)
-          (if (and (fx= (fxand nty 224) 0) (fx> (len (macho/machosym-name sym)) 0))
-            (cons (make-binfmtsymbol (macho/machosym-name sym) (macho/machosym-n-value sym) 0
-                    'other (if ext 'global 'local) sec)
-                  acc)
-            acc)))))
+             (nm (macho/machosym-name sym)))
+        (if (and (fx= (fxand nty 224) 0) (fx> (len nm) 0))
+          (let* ((ns (macho/machosym-n-sect sym))
+                 (ext (not (fx= (fxand nty 1) 0)))
+                 (sec (cond
+                        ((and (fx> ns 0) (fx<= ns nsecs)) (at snames (fx- ns 1)))
+                        ((fx= (fxand nty 14) 0) "UND")
+                        (t "ABS"))))
+            (norm-macho-syms syms snames (fx+ i 1) n nsecs
+              (cons (make-binfmtsymbol nm (macho/machosym-n-value sym) 0 'other (if ext 'global 'local) sec) acc)))
+          (norm-macho-syms syms snames (fx+ i 1) n nsecs acc)))))
 
   ;; Append PE export symbols onto acc (forwarders get addr 0 and kind 'forwarder).
-  (def- norm-pe-exports ((exps (vec pe/PeExportFn)) (base int) (i i64) (acc (list BinfmtSymbol)))
+  (def- norm-pe-exports ((exps (vec pe/PeExportFn)) (base int) (i i64) (n i64) (acc (list BinfmtSymbol)))
     -> (list BinfmtSymbol)
-    (if (fx>= i (len exps))
+    (if (fx>= i n)
       acc
       (let* ((e (at exps i))
-             (is-fwd (fx> (len (pe/peexportfn-forwarder e)) 0)))
-        (norm-pe-exports exps base (fx+ i 1)
+             (is-fwd (fx> (len (pe/peexportfn-forwarder e)) 0))
+             (ename (pe/peexportfn-name e)))
+        (norm-pe-exports exps base (fx+ i 1) n
           (cons (make-binfmtsymbol
-                  (if (fx> (len (pe/peexportfn-name e)) 0)
-                    (pe/peexportfn-name e)
-                    (cat "#" (str (pe/peexportfn-ordinal e))))
+                  (if (fx> (len ename) 0) ename (cat "#" (str (pe/peexportfn-ordinal e))))
                   (if is-fwd 0 (+ base (pe/peexportfn-rva e))) 0
                   (if is-fwd 'forwarder 'export) 'global ".edata")
                 acc)))))
 
   ;; Append PE imported symbols from one DLL onto acc as (remaining-budget . acc). A "dll!name" (or "dll!#ordinal")
   ;; name is synthesized only while its bytes fit rem; later imports keep the bare name and report the DLL in section.
-  (def- norm-pe-imp-fns ((dll str) (fns (vec pe/PeImportFn)) (j i64) (rem i64) (acc (list BinfmtSymbol)))
-    -> (pair i64 (list BinfmtSymbol))
-    (if (fx>= j (len fns))
+  (def- norm-pe-imp-fns ((dll str) (dlen i64) (fns (vec pe/PeImportFn)) (j i64) (n i64) (rem i64)
+                         (acc (list BinfmtSymbol))) -> (pair i64 (list BinfmtSymbol))
+    (if (fx>= j n)
       (cons rem acc)
       (let* ((f (at fns j))
              (bare (if (pe/peimportfn-is-ordinal f)
                      (cat "#" (str (pe/peimportfn-ordinal f)))
                      (pe/peimportfn-name f)))
-             (need (fx+ (fx+ (len dll) 1) (len bare)))
+             (need (fx+ (fx+ dlen 1) (len bare)))
              (fits (fx<= need rem)))
-        (norm-pe-imp-fns dll fns (fx+ j 1) (if fits (fx- rem need) rem)
+        (norm-pe-imp-fns dll dlen fns (fx+ j 1) n (if fits (fx- rem need) rem)
           (cons (make-binfmtsymbol (if fits (cat dll "!" bare) bare) 0 0 'import 'extern (if fits ".idata" dll))
                 acc)))))
 
   ;; Append PE imported symbols from all DLLs onto acc, sharing one synthesized-name byte budget rem.
-  (def- norm-pe-imports ((dlls (vec pe/PeImportDll)) (i i64) (rem i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
-    (if (fx>= i (len dlls))
+  (def- norm-pe-imports ((dlls (vec pe/PeImportDll)) (i i64) (n i64) (rem i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
+    (if (fx>= i n)
       acc
       (let* ((d (at dlls i))
-             (r (norm-pe-imp-fns (pe/peimportdll-name d) (pe/peimportdll-functions d) 0 rem acc)))
-        (norm-pe-imports dlls (fx+ i 1) (car r) (cdr r)))))
+             (dn (pe/peimportdll-name d))
+             (fns (pe/peimportdll-functions d))
+             (r (norm-pe-imp-fns dn (len dn) fns 0 (len fns) rem acc)))
+        (norm-pe-imports dlls (fx+ i 1) n (car r) (cdr r)))))
 
   ;; Append COFF symbols onto acc.
   (def- norm-coff-syms ((syms (vec pe/PeCoffSym)) (secs (vec pe/PeSection)) (base int)
-                        (i i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
-    (if (fx>= i (len syms))
+                        (i i64) (n i64) (nsecs i64) (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
+    (if (fx>= i n)
       acc
       (let* ((sym (at syms i))
-             (sn (pe/pecoffsym-section-number sym))
-             (sc (pe/pecoffsym-storage-class sym))
-             (sec (cond
-                    ((and (fx> sn 0) (fx<= sn (len secs))) (pe/pesection-name (at secs (fx- sn 1))))
-                    ((fx= sn 0) "UND")
-                    ((fx= sn -1) "ABS")
-                    (t "DEBUG")))
-             (addr (if (and (fx> sn 0) (fx<= sn (len secs)))
-                     (+ base (+ (pe/pesection-virtual-address (at secs (fx- sn 1))) (pe/pecoffsym-value sym)))
-                     (pe/pecoffsym-value sym)))
-             (kind (if (fx= (pe/pecoffsym-sym-type sym) 32) 'func 'other))
-             (bind (case sc ((2) 'global) ((3) 'local) (else 'other))))
-        (norm-coff-syms syms secs base (fx+ i 1)
-          (if (fx> (len (pe/pecoffsym-name sym)) 0)
-            (cons (make-binfmtsymbol (pe/pecoffsym-name sym) addr 0 kind bind sec) acc)
-            acc)))))
+             (nm (pe/pecoffsym-name sym)))
+        (if (fx= (len nm) 0)
+          (norm-coff-syms syms secs base (fx+ i 1) n nsecs acc)
+          (let* ((sn (pe/pecoffsym-section-number sym))
+                 (sc (pe/pecoffsym-storage-class sym))
+                 (in-sec (and (fx> sn 0) (fx<= sn nsecs)))
+                 (sec (cond
+                        (in-sec (pe/pesection-name (at secs (fx- sn 1))))
+                        ((fx= sn 0) "UND")
+                        ((fx= sn -1) "ABS")
+                        (t "DEBUG")))
+                 (addr (if in-sec
+                         (+ base (+ (pe/pesection-virtual-address (at secs (fx- sn 1))) (pe/pecoffsym-value sym)))
+                         (pe/pecoffsym-value sym)))
+                 (kind (if (fx= (pe/pecoffsym-sym-type sym) 32) 'func 'other))
+                 (bind (case sc ((2) 'global) ((3) 'local) (else 'other))))
+            (norm-coff-syms syms secs base (fx+ i 1) n nsecs
+              (cons (make-binfmtsymbol nm addr 0 kind bind sec) acc)))))))
 
   ;; Return normalized symbols across any supported binary format with default limits (see binfmt-symbols-opts).
   (def binfmt-symbols ((doc BinfmtDoc)) -> (vec BinfmtSymbol)
@@ -492,97 +498,112 @@
       ((BfElf ef _ _ _)
        (let* ((shdrs (elf/elffile-shdrs ef))
               (st (elf/elffile-symtab ef))
+              (nst (len st))
               (ds (elf/elffile-dynsym ef))
-              (a1 (norm-elf-syms st shdrs 0 nil))
-              (a2 (if (fx> (len st) 0) a1 (norm-elf-syms ds shdrs 0 a1))))
+              (a2 (if (fx> nst 0)
+                    (norm-elf-syms st shdrs 0 nst nil)
+                    (norm-elf-syms ds shdrs 0 (len ds) nil))))
          (w/list-to-vec (reverse a2))))
       ((BfMacho mf _ _ _)
-       (let ((snames (macho-sect-names (macho/machofile-segments mf) 0 nil)))
-         (w/list-to-vec (reverse (norm-macho-syms (macho/machofile-syms mf) snames 0 nil)))))
+       (let* ((segs (macho/machofile-segments mf))
+              (snames (macho-sect-names segs 0 (len segs) nil))
+              (syms (macho/machofile-syms mf)))
+         (w/list-to-vec (reverse (norm-macho-syms syms snames 0 (len syms) (len snames) nil)))))
       ((BfMachoFat _ slices)
        (if (fx= (len slices) 0)
          (vec)
          (let* ((mf (at slices 0))
-                (snames (macho-sect-names (macho/machofile-segments mf) 0 nil)))
-           (w/list-to-vec (reverse (norm-macho-syms (macho/machofile-syms mf) snames 0 nil))))))
+                (segs (macho/machofile-segments mf))
+                (snames (macho-sect-names segs 0 (len segs) nil))
+                (syms (macho/machofile-syms mf)))
+           (w/list-to-vec (reverse (norm-macho-syms syms snames 0 (len syms) (len snames) nil))))))
       ((BfPe pf _)
        (let* ((base (match (pe/pefile-opt pf) ((r/None) 0) ((r/Some o) (pe/peoptheader-image-base o))))
-              (a1 (norm-coff-syms (pe/pefile-coff-syms pf) (pe/pefile-sections pf) base 0 nil))
+              (csyms (pe/pefile-coff-syms pf))
+              (secs (pe/pefile-sections pf))
+              (a1 (norm-coff-syms csyms secs base 0 (len csyms) (len secs) nil))
               (a2 (match (pe/pefile-exports pf)
                     ((r/None) a1)
-                    ((r/Some ed) (norm-pe-exports (pe/peexportdir-exports ed) base 0 a1))))
-              (a3 (norm-pe-imports (pe/pefile-imports pf) 0 (w/binfmtlimits-max-str-bytes lim) a2)))
+                    ((r/Some ed)
+                     (let ((exps (pe/peexportdir-exports ed)))
+                       (norm-pe-exports exps base 0 (len exps) a1)))))
+              (imps (pe/pefile-imports pf))
+              (a3 (norm-pe-imports imps 0 (len imps) (w/binfmtlimits-max-str-bytes lim) a2)))
          (w/list-to-vec (reverse a3))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unified O(log N) address resolution (symbol + DWARF .debug_line)
   ;; ---------------------------------------------------------------------------
 
-  ;; Resolve addr against an optional DwarfLineTable.
-  (def- resolve-dwarf ((lopt (r/Option dw/DwarfLineTable)) (addr int)) -> (r/Option dw/DwarfLineRange)
+  ;; Build a BinfmtResolution from resolved symbol fields and an optional DwarfLineTable (shared compact core).
+  (def- finish-resolution ((addr int) (sym-opt (r/Option str)) (sym-off int) (lopt (r/Option dw/DwarfLineTable)))
+    -> BinfmtResolution
     (match lopt
-      ((r/None) (r/None))
-      ((r/Some tbl) (dw/dwarf-line-lookup tbl addr))))
+      ((r/None) (make-binfmtresolution addr sym-opt sym-off (r/None) 0 0))
+      ((r/Some tbl)
+       (match (dw/dwarf-line-lookup tbl addr)
+         ((r/None) (make-binfmtresolution addr sym-opt sym-off (r/None) 0 0))
+         ((r/Some rg)
+          (make-binfmtresolution addr sym-opt sym-off
+            (r/Some (dw/dwarflinerange-file rg))
+            (dw/dwarflinerange-line rg)
+            (dw/dwarflinerange-column rg)))))))
 
   ;; Resolve virtual address addr in O(log N) against both symbols and DWARF .debug_line.
   (def binfmt-resolve-addr ((doc BinfmtDoc) (addr int)) -> BinfmtResolution
     (match doc
       ((BfElf _ lopt sidx _)
-       (let ((sh (elf/elf-addr-index-lookup-nearest sidx addr))
-             (lh (resolve-dwarf lopt addr)))
-         (make-binfmtresolution addr
-           (match sh ((r/None) (r/None)) ((r/Some pr) (r/Some (elf/elfsym-name (car pr)))))
-           (match sh ((r/None) 0) ((r/Some pr) (cdr pr)))
-           (match lh ((r/None) (r/None)) ((r/Some rg) (r/Some (dw/dwarflinerange-file rg))))
-           (match lh ((r/None) 0) ((r/Some rg) (dw/dwarflinerange-line rg)))
-           (match lh ((r/None) 0) ((r/Some rg) (dw/dwarflinerange-column rg))))))
+       (match (elf/elf-addr-index-lookup-nearest sidx addr)
+         ((r/None) (finish-resolution addr (r/None) 0 lopt))
+         ((r/Some pr) (finish-resolution addr (r/Some (elf/elfsym-name (car pr))) (cdr pr) lopt))))
       ((BfMacho _ lopt sidx _)
-       (let ((sh (macho/macho-addr-index-lookup sidx addr))
-             (lh (resolve-dwarf lopt addr)))
-         (make-binfmtresolution addr
-           (match sh ((r/None) (r/None)) ((r/Some pr) (r/Some (macho/machosym-name (car pr)))))
-           (match sh ((r/None) 0) ((r/Some pr) (cdr pr)))
-           (match lh ((r/None) (r/None)) ((r/Some rg) (r/Some (dw/dwarflinerange-file rg))))
-           (match lh ((r/None) 0) ((r/Some rg) (dw/dwarflinerange-line rg)))
-           (match lh ((r/None) 0) ((r/Some rg) (dw/dwarflinerange-column rg))))))
+       (match (macho/macho-addr-index-lookup sidx addr)
+         ((r/None) (finish-resolution addr (r/None) 0 lopt))
+         ((r/Some pr) (finish-resolution addr (r/Some (macho/machosym-name (car pr))) (cdr pr) lopt))))
       ((BfMachoFat _ slices)
        (if (fx= (len slices) 0)
          (make-binfmtresolution addr (r/None) 0 (r/None) 0 0)
-         (let ((sh (macho/macho-lookup-addr (at slices 0) addr)))
-           (make-binfmtresolution addr
-             (match sh ((r/None) (r/None)) ((r/Some pr) (r/Some (macho/machosym-name (car pr)))))
-             (match sh ((r/None) 0) ((r/Some pr) (cdr pr)))
-             (r/None) 0 0))))
+         (match (macho/macho-lookup-addr (at slices 0) addr)
+           ((r/None) (make-binfmtresolution addr (r/None) 0 (r/None) 0 0))
+           ((r/Some pr) (make-binfmtresolution addr (r/Some (macho/machosym-name (car pr))) (cdr pr) (r/None) 0 0)))))
       ((BfPe _ sidx)
-       (let ((sh (pe/pe-addr-index-lookup sidx addr)))
-         (make-binfmtresolution addr
-           (match sh ((r/None) (r/None)) ((r/Some pr) (r/Some (pe/peaddrentry-name (car pr)))))
-           (match sh ((r/None) 0) ((r/Some pr) (cdr pr)))
-           (r/None) 0 0)))))
+       (match (pe/pe-addr-index-lookup sidx addr)
+         ((r/None) (make-binfmtresolution addr (r/None) 0 (r/None) 0 0))
+         ((r/Some pr) (make-binfmtresolution addr (r/Some (pe/peaddrentry-name (car pr))) (cdr pr) (r/None) 0 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Strictly bounded zero-raise human-readable summary formatter
   ;; ---------------------------------------------------------------------------
 
-  ;; Clip string s to at most max-n bytes, appending "..." when truncated.
-  (def- clip-str ((s str) (max-n i64)) -> str
-    (if (fx<= (len s) max-n) s (cat (sub s 0 max-n) "...")))
+  ;; Push string s clipped to at most max-n bytes onto sb, appending "..." when truncated.
+  (def- push-clipped ((sb !strbuf) (s str) (max-n i64)) -> !strbuf
+    (if (fx<= (len s) max-n)
+      (strbuf-push-str! sb s)
+      (strbuf-push-str! (strbuf-push-slice! sb s 0 max-n) "...")))
 
-  ;; Join up to max-items strings (each clipped to max-item-len, cumulative <= max-total), appending "+N more" if cut.
+  ;; Append "... (+N more)" onto sb with optional leading separator.
+  (def- push-more ((sb !strbuf) (sep str) (with-sep bool) (rem i64)) -> !strbuf
+    (let* (((s1 !strbuf) (if with-sep (strbuf-push-str! sb sep) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 "... (+"))
+           ((s3 !strbuf) (strbuf-push-i64! s2 rem)))
+      (strbuf-push-str! s3 " more)")))
+
+  ;; Join up to max-items strings (each clipped to max-item, cumulative <= rem-bytes), appending "+N more" if cut.
   (def- join-bounded-loop ((xs (list str)) (sep str) (rem-items i64) (max-item i64) (rem-bytes i64)
                            (first bool) (sb !strbuf)) -> str
     (cond
       ((null xs) (strbuf-to-str sb))
       ((or (fx<= rem-items 0) (fx<= rem-bytes 0))
-       (let* ((tail (cat (if first "" sep) "... (+" (str (length xs)) " more)")))
-         (strbuf-to-str (strbuf-push-str! sb tail))))
+       (strbuf-to-str (push-more sb sep (not first) (length xs))))
       (t
-       (let* ((item (clip-str (car xs) max-item))
-              (need (fx+ (if first 0 (len sep)) (len item))))
+       (let* ((raw (car xs))
+              (rlen (len raw))
+              (ilen (if (fx<= rlen max-item) rlen (fx+ max-item 3)))
+              (need (fx+ (if first 0 (len sep)) ilen)))
          (if (and (not first) (fx> need rem-bytes))
-           (strbuf-to-str (strbuf-push-str! sb (cat sep "... (+" (str (length xs)) " more)")))
+           (strbuf-to-str (push-more sb sep t (length xs)))
            (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
-                  ((s2 !strbuf) (strbuf-push-str! s1 item)))
+                  ((s2 !strbuf) (push-clipped s1 raw max-item)))
              (join-bounded-loop (cdr xs) sep (fx- rem-items 1) max-item (fx- rem-bytes need) nil s2)))))))
 
   ;; Safely join a potentially huge list of strings into a strictly bounded summary line.
@@ -593,7 +614,21 @@
   (def- push-line ((sb !strbuf) (k str) (v str)) -> !strbuf
     (let* (((s1 !strbuf) (strbuf-push-str! sb k))
            ((s2 !strbuf) (strbuf-push-str! s1 ": "))
-           ((s3 !strbuf) (strbuf-push-str! s2 (clip-str v 1088))))
+           ((s3 !strbuf) (push-clipped s2 v 1088)))
+      (strbuf-push-byte! s3 10)))
+
+  ;; Append a key: <i64> line directly to sb without allocating an intermediate string.
+  (def- push-line-i64 ((sb !strbuf) (k str) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb k))
+           ((s2 !strbuf) (strbuf-push-str! s1 ": "))
+           ((s3 !strbuf) (strbuf-push-i64! s2 v)))
+      (strbuf-push-byte! s3 10)))
+
+  ;; Append a key: 0x<hex> line directly to sb.
+  (def- push-line-hex ((sb !strbuf) (k str) (v int)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb k))
+           ((s2 !strbuf) (strbuf-push-str! s1 ": 0x"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (w/int-to-hex v 1))))
       (strbuf-push-byte! s3 10)))
 
   ;; Format bounded summary for an ELF document.
@@ -604,24 +639,31 @@
            ((sb0 !strbuf) (strbuf-new 256))
            ((sb1 !strbuf) (push-line sb0 "Format" (cat cls " " end " " (elf/elf-type-name (elf/elfehdr-type eh)))))
            ((sb2 !strbuf) (push-line sb1 "Arch" (elf/elf-machine-name (elf/elfehdr-machine eh))))
-           ((sb3 !strbuf) (push-line sb2 "Entry" (cat "0x" (w/int-to-hex (elf/elfehdr-entry eh) 1))))
-           ((sb4 !strbuf) (push-line sb3 "Phdrs" (str (len (elf/elffile-phdrs ef)))))
-           ((sb5 !strbuf) (push-line sb4 "Shdrs" (str (len (elf/elffile-shdrs ef)))))
-           ((sb6 !strbuf) (push-line sb5 "Symbols"
-                            (cat (str (len (elf/elffile-symtab ef))) " symtab, "
-                                 (str (len (elf/elffile-dynsym ef))) " dynsym")))
-           ((sb7 !strbuf) (push-line sb6 "Relocations" (str (len (elf/elffile-relas ef)))))
+           ((sb3 !strbuf) (push-line-hex sb2 "Entry" (elf/elfehdr-entry eh)))
+           ((sb4 !strbuf) (push-line-i64 sb3 "Phdrs" (len (elf/elffile-phdrs ef))))
+           ((sb5 !strbuf) (push-line-i64 sb4 "Shdrs" (len (elf/elffile-shdrs ef))))
+           ((sb6 !strbuf)
+            (let* (((a !strbuf) (strbuf-push-str! sb5 "Symbols: "))
+                   ((b !strbuf) (strbuf-push-i64! a (len (elf/elffile-symtab ef))))
+                   ((c !strbuf) (strbuf-push-str! b " symtab, "))
+                   ((d !strbuf) (strbuf-push-i64! c (len (elf/elffile-dynsym ef)))))
+              (strbuf-push-str! d " dynsym\n")))
+           ((sb7 !strbuf) (push-line-i64 sb6 "Relocations" (len (elf/elffile-relas ef))))
            ((sb8 !strbuf) (match (elf/elf-build-id ef)
                             ((r/None) sb7)
-                            ((r/Some bid) (push-line sb7 "Build-ID" (clip-str bid 128)))))
+                            ((r/Some bid)
+                             (strbuf-push-byte! (push-clipped (strbuf-push-str! sb7 "Build-ID: ") bid 128) 10))))
            ((sb9 !strbuf) (let ((nd (elf/elf-needed ef)))
                             (if (null nd) sb8 (push-line sb8 "Needed" (join-bounded nd ", " 16 128 1024)))))
-           ((sb10 !strbuf) (match lopt
-                             ((r/None) sb9)
-                             ((r/Some tbl)
-                              (push-line sb9 "DWARF-Lines"
-                                (cat (str (len (dw/dwarflinetable-ranges tbl))) " ranges ("
-                                     (str (dw/dwarflinetable-unit-count tbl)) " CUs)")))))
+           ((sb10 !strbuf)
+            (match lopt
+              ((r/None) sb9)
+              ((r/Some tbl)
+               (let* (((a !strbuf) (strbuf-push-str! sb9 "DWARF-Lines: "))
+                      ((b !strbuf) (strbuf-push-i64! a (len (dw/dwarflinetable-ranges tbl))))
+                      ((c !strbuf) (strbuf-push-str! b " ranges ("))
+                      ((d !strbuf) (strbuf-push-i64! c (dw/dwarflinetable-unit-count tbl))))
+                 (strbuf-push-str! d " CUs)\n")))))
            ((sb11 !strbuf) (if (null ws) sb10 (push-line sb10 "Warnings" (join-bounded ws "; " 4 128 512)))))
       (strbuf-to-str sb11)))
 
@@ -633,12 +675,13 @@
            ((sb1 !strbuf) (push-line sb0 "Format" (cat "Mach-O 64 " end " "
                                                     (macho/macho-filetype-name (macho/machoheader-filetype hdr)))))
            ((sb2 !strbuf) (push-line sb1 "Arch" (macho/macho-cputype-name (macho/machoheader-cputype hdr))))
-           ((sb3 !strbuf) (push-line sb2 "Load-Cmds" (str (len (macho/machofile-load-cmds mf)))))
-           ((sb4 !strbuf) (push-line sb3 "Segments" (str (len (macho/machofile-segments mf)))))
-           ((sb5 !strbuf) (push-line sb4 "Symbols" (str (len (macho/machofile-syms mf)))))
+           ((sb3 !strbuf) (push-line-i64 sb2 "Load-Cmds" (len (macho/machofile-load-cmds mf))))
+           ((sb4 !strbuf) (push-line-i64 sb3 "Segments" (len (macho/machofile-segments mf))))
+           ((sb5 !strbuf) (push-line-i64 sb4 "Symbols" (len (macho/machofile-syms mf))))
            ((sb6 !strbuf) (match (macho/machofile-uuid mf)
                             ((r/None) sb5)
-                            ((r/Some u) (push-line sb5 "UUID" (clip-str u 64)))))
+                            ((r/Some u)
+                             (strbuf-push-byte! (push-clipped (strbuf-push-str! sb5 "UUID: ") u 64) 10))))
            ((sb7 !strbuf) (match (macho/machofile-build-version mf)
                             ((r/None) sb6)
                             ((r/Some bv)
@@ -647,7 +690,7 @@
                                     (macho/macho-version-str (macho/machobuildversion-minos bv)))))))
            ((sb8 !strbuf) (match lopt
                             ((r/None) sb7)
-                            ((r/Some tbl) (push-line sb7 "DWARF-Lines" (str (len (dw/dwarflinetable-ranges tbl)))))))
+                            ((r/Some tbl) (push-line-i64 sb7 "DWARF-Lines" (len (dw/dwarflinetable-ranges tbl))))))
            ((sb9 !strbuf) (if (null ws) sb8 (push-line sb8 "Warnings" (join-bounded ws "; " 4 128 512)))))
       (strbuf-to-str sb9)))
 
@@ -665,15 +708,15 @@
            ((sb3 !strbuf) (match (pe/pefile-opt pf)
                             ((r/None) sb2)
                             ((r/Some o)
-                             (let (((s1 !strbuf) (push-line sb2 "ImageBase"
-                                                   (cat "0x" (w/int-to-hex (pe/peoptheader-image-base o) 1)))))
-                               (push-line s1 "EntryRVA" (cat "0x" (w/int-to-hex (pe/peoptheader-entry-rva o) 1)))))))
-           ((sb4 !strbuf) (push-line sb3 "Sections" (str (len (pe/pefile-sections pf)))))
-           ((sb5 !strbuf) (push-line sb4 "Imports" (cat (str (len (pe/pefile-imports pf))) " DLLs")))
+                             (let (((s1 !strbuf) (push-line-hex sb2 "ImageBase" (pe/peoptheader-image-base o))))
+                               (push-line-hex s1 "EntryRVA" (pe/peoptheader-entry-rva o))))))
+           ((sb4 !strbuf) (push-line-i64 sb3 "Sections" (len (pe/pefile-sections pf))))
+           ((sb5 !strbuf)
+            (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb4 "Imports: ") (len (pe/pefile-imports pf))) " DLLs\n"))
            ((sb6 !strbuf) (match (pe/pefile-exports pf)
                             ((r/None) sb5)
-                            ((r/Some ed) (push-line sb5 "Exports" (str (len (pe/peexportdir-exports ed)))))))
-           ((sb7 !strbuf) (push-line sb6 "COFF-Symbols" (str (len (pe/pefile-coff-syms pf))))))
+                            ((r/Some ed) (push-line-i64 sb5 "Exports" (len (pe/peexportdir-exports ed))))))
+           ((sb7 !strbuf) (push-line-i64 sb6 "COFF-Symbols" (len (pe/pefile-coff-syms pf)))))
       (strbuf-to-str sb7)))
 
   ;; Format a strictly bounded multi-line inspection summary for any parsed BinfmtDoc (never raises).
@@ -684,7 +727,7 @@
       ((BfMachoFat archs slices)
        (let* (((sb0 !strbuf) (strbuf-new 128))
               ((sb1 !strbuf) (push-line sb0 "Format" "Mach-O Universal Fat"))
-              ((sb2 !strbuf) (push-line sb1 "Slices" (str (len archs))))
-              ((sb3 !strbuf) (push-line sb2 "Archs" (format-fat-archs archs 0 16 nil))))
-         (strbuf-to-str (push-line sb3 "Parsed-64" (str (len slices))))))
+              ((sb2 !strbuf) (push-line-i64 sb1 "Slices" (len archs)))
+              ((sb3 !strbuf) (push-line sb2 "Archs" (format-fat-archs archs 0 (len archs) 16 (strbuf-new 64)))))
+         (strbuf-to-str (push-line-i64 sb3 "Parsed-64" (len slices)))))
       ((BfPe pf _) (format-pe-summary pf)))))
