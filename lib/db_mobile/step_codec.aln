@@ -821,32 +821,38 @@
                  ((sb1 !strbuf) (push-dbrows-mv! sb0 rows)))
             (strbuf-to-str sb1))))))
 
-  ;; Single-pass loop pushing delta rows in [cur..hi] directly into sb (100% tail-recursive, zero cons lists).
-  (def- push-delta-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (lim i64) (cnt i64) (sb !strbuf))
-      -> (values str i64)
+  ;; Single-pass loop pushing delta rows in [cur..hi] directly into sb, failing closed before exceeding rem-bytes.
+  (def- push-delta-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (lim i64) (cnt i64)
+                               (rem-bytes i64) (sb !strbuf)) -> (values str i64 bool)
     (if (fx>= cnt lim)
-      (values (strbuf-to-str sb) cnt)
+      (values (strbuf-to-str sb) cnt t)
       (let ((r (get-or rmap cur nil)))
         (if (null r)
           (if (fx= cur hi)
-            (values (strbuf-to-str sb) cnt)
-            (push-delta-range-loop rmap (fx+ cur 1) hi lim cnt sb))
-          (let (((sb1 !strbuf) (push-dbrow-mv! sb r))
-                (nc (fx+ cnt 1)))
-            (if (fx= cur hi)
-              (values (strbuf-to-str sb1) nc)
-              (push-delta-range-loop rmap (fx+ cur 1) hi lim nc sb1)))))))
+            (values (strbuf-to-str sb) cnt t)
+            (push-delta-range-loop rmap (fx+ cur 1) hi lim cnt rem-bytes sb))
+          (let ((rsz (dbrow-mv-size r)))
+            (if (fx> rsz rem-bytes)
+              (values "" 0 nil)
+              (let (((sb1 !strbuf) (push-dbrow-mv! sb r))
+                    (nc (fx+ cnt 1))
+                    (rb1 (fx- rem-bytes rsz)))
+                (if (fx= cur hi)
+                  (values (strbuf-to-str sb1) nc t)
+                  (push-delta-range-loop rmap (fx+ cur 1) hi lim nc rb1 sb1)))))))))
 
-  ;; Single-pass direct encoder for narrow delta-only PK range [lo..hi] with checked span >= 1 up to lim.
-  (def encode-delta-range-body ((rmap (map i64 dbt/DbRow)) (lo i64) (hi i64) (span i64) (lim i64)) -> str
+  ;; Checked single-pass direct encoder for narrow delta-only PK range [lo..hi] up to lim (returns nil if > ADMR max).
+  (def encode-delta-range-body ((rmap (map i64 dbt/DbRow)) (lo i64) (hi i64) (span i64) (lim i64)) -> (? str)
     (let* ((safe-span (if (fx< span 1) 1 span))
            (eff-lim (cond ((fx<= lim 0) safe-span) ((fx> lim safe-span) safe-span) (t lim)))
+           (max-body (fx- (pr/ADMR-MAX-BYTES) 5))
            ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (fx* eff-lim 96))) 7) eff-lim)))
-      (bind (s cnt) (push-delta-range-loop rmap lo hi eff-lim 0 sb0)
-        (if (fx= cnt eff-lim)
-          s
-          (let ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt))))
-            (cat hdr (sub s 5 (len s))))))))
+      (bind (s cnt ok) (push-delta-range-loop rmap lo hi eff-lim 0 max-body sb0)
+        (cond
+          ((not ok) nil)
+          ((fx= cnt eff-lim) s)
+          (t (let ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt))))
+               (cat hdr (sub s 5 (len s)))))))))
 
   ;; Heap charge of a string/bytes payload matching proto.aln blob-charge: (n + 8) & -8.
   (def- fast-blob-charge ((n i64)) -> i64

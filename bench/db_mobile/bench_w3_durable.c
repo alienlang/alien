@@ -510,6 +510,36 @@ static void run_alien(const char *wdir) {
                      rpk == last_pk && rval == make_row_val(last_pk);
     if (!reopen_ok) die("alien reopen verify failed");
 
+    /* Full post-reopen row digest across all 1..last_pk rows (matches SQLite full reopen scan). */
+    uint64_t reopen_digest = UINT64_C(14695981039346656037);
+    for (int64_t lo = 1; lo <= last_pk; lo += 200) {
+        int64_t hi = lo + 199;
+        if (hi > last_pk) hi = last_pk;
+        size_t blen = 0u;
+        if (adm_db_range_pk(db, 1, lo, hi, 200, resp, rcap, &blen) != ADM_OK) {
+            die("alien reopen range digest");
+        }
+        MvCur rcur = { resp, blen, 0u };
+        uint32_t rows_c = 0u;
+        if (!mv_rd_list(&rcur, &rows_c) || (int64_t)rows_c != (hi - lo + 1)) {
+            die("alien reopen digest row count");
+        }
+        for (uint32_t j = 0u; j < rows_c; j++) {
+            uint32_t rp2 = 0u, cols = 0u;
+            int64_t pkk = 0, dk = 0, dv = 0;
+            const uint8_t *dbp = NULL;
+            size_t dbn = 0u;
+            if (!mv_rd_list(&rcur, &rp2) || rp2 != 2u || !mv_rd_int(&rcur, &pkk) ||
+                !mv_rd_list(&rcur, &cols) || cols != 3u || !mv_rd_int(&rcur, &dk) ||
+                !mv_rd_int(&rcur, &dv) || !mv_rd_span(&rcur, 5u, &dbp, &dbn) ||
+                pkk != dk || dk != lo + (int64_t)j) {
+                die("alien reopen digest row decode");
+            }
+            reopen_digest = hash_row(reopen_digest, dk, dv, dbp, dbn);
+        }
+        if (rcur.pos != rcur.len) die("alien reopen digest trailing");
+    }
+
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
     if (adm_db_close(db) != ADM_OK) die("adm_db_close final");
@@ -521,15 +551,17 @@ static void run_alien(const char *wdir) {
     buf_free(&msg);
     free(resp);
 
-    printf("{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"seed_rows\":%d,\"seed_ms\":%.3f,"
+    printf("{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"mmap_enabled\":true,"
+           "\"seed_rows\":%d,\"seed_ms\":%.3f,"
            "\"point_get_p50_us\":%.2f,\"point_get_p99_us\":%.2f,\"point_get_ops_s\":%.1f,"
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"
            "\"batch1000_commit_ms\":%.3f,\"batch1000_rows_s\":%.1f,"
-           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"vmhwm_kb\":%" PRIu64 ","
+           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"reopen_page_cache\":\"uncontrolled_warm\","
+           "\"reopen_digest\":\"%" PRIu64 "\",\"vmhwm_kb\":%" PRIu64 ","
            "\"point_hash\":\"%" PRIu64 "\",\"range_hash\":\"%" PRIu64 "\"}\n",
            SEED_ROWS, seed_ms, pt_p50, pt_p99, pt_ops, rg_p50, rg_p99, rg_ops,
-           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, vmhwm_kb, pt_hash, rg_hash);
+           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_digest, vmhwm_kb, pt_hash, rg_hash);
 }
 
 /* --------------------------------------------------------------------------
@@ -567,6 +599,8 @@ static void run_sqlite(const char *wdir) {
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open");
     sq_enable_wal(db);
     sq_exec(db, "PRAGMA synchronous=FULL;");
+    /* Match AlienDB Mobile mmap configuration so both engines use mmap fairly. */
+    sq_exec(db, "PRAGMA mmap_size=67108864;");
     /* Disable WAL autocheckpoint so both engines measure pure WAL append+fdatasync without asymmetric checkpoints. */
     sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
     sq_exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, body TEXT NOT NULL);");
@@ -711,11 +745,12 @@ static void run_sqlite(const char *wdir) {
     if (sqlite3_close(db) != SQLITE_OK) die("sqlite3_close pre-reopen");
     db = NULL;
 
-    /* 5. Cold reopen + verify PK=11100 (reading id, val, and body to match Alien's full row decode). */
+    /* 5. Reopen (uncontrolled page cache) + verify PK=11100 + full post-reopen row digest across 1..last_pk. */
     uint64_t t_re0 = now_ns();
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open reopen");
     sq_enable_wal(db);
     sq_exec(db, "PRAGMA synchronous=FULL;");
+    sq_exec(db, "PRAGMA mmap_size=67108864;");
     sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
     if (sqlite3_prepare_v2(db, "SELECT id, val, body FROM items WHERE id = ?;", -1, &st_get, NULL) != SQLITE_OK) {
         die("prepare reopen get");
@@ -733,6 +768,26 @@ static void run_sqlite(const char *wdir) {
     double reopen_ms = (double)(now_ns() - t_re0) / 1e6;
     if (!reopen_ok) die("sqlite reopen verify failed");
 
+    sqlite3_stmt *st_all = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT id, val, body FROM items ORDER BY id ASC;", -1, &st_all, NULL) != SQLITE_OK) {
+        die("prepare reopen digest");
+    }
+    uint64_t reopen_digest = UINT64_C(14695981039346656037);
+    int64_t seen_rows = 0;
+    int arc = SQLITE_OK;
+    while ((arc = sqlite3_step(st_all)) == SQLITE_ROW) {
+        int64_t dk = sqlite3_column_int64(st_all, 0);
+        int64_t dv = sqlite3_column_int64(st_all, 1);
+        const uint8_t *dbp = (const uint8_t *)sqlite3_column_text(st_all, 2);
+        int dbn = sqlite3_column_bytes(st_all, 2);
+        seen_rows++;
+        if (dk != seen_rows || dbp == NULL || dbn < 0) die("sqlite reopen digest row mismatch");
+        reopen_digest = hash_row(reopen_digest, dk, dv, dbp, (size_t)dbn);
+    }
+    sq_check(db, arc, SQLITE_DONE, "sqlite reopen digest done");
+    if (seen_rows != last_pk) die("sqlite reopen digest row count");
+    sq_check(db, sqlite3_finalize(st_all), SQLITE_OK, "finalize reopen digest");
+
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
     sq_check(db, sqlite3_finalize(st_get), SQLITE_OK, "finalize reopen get");
@@ -741,15 +796,16 @@ static void run_sqlite(const char *wdir) {
     free(rg_lat);
     free(pt_lat);
 
-    printf("{\"engine\":\"sqlite3_wal_full\",\"durability\":\"full\",\"seed_rows\":%d,\"seed_ms\":%.3f,"
+    printf("{\"engine\":\"sqlite3_wal_full\",\"durability\":\"full\",\"mmap_size\":67108864,\"seed_rows\":%d,\"seed_ms\":%.3f,"
            "\"point_get_p50_us\":%.2f,\"point_get_p99_us\":%.2f,\"point_get_ops_s\":%.1f,"
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"
            "\"batch1000_commit_ms\":%.3f,\"batch1000_rows_s\":%.1f,"
-           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"vmhwm_kb\":%" PRIu64 ","
+           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"reopen_page_cache\":\"uncontrolled_warm\","
+           "\"reopen_digest\":\"%" PRIu64 "\",\"vmhwm_kb\":%" PRIu64 ","
            "\"point_hash\":\"%" PRIu64 "\",\"range_hash\":\"%" PRIu64 "\"}\n",
            SEED_ROWS, seed_ms, pt_p50, pt_p99, pt_ops, rg_p50, rg_p99, rg_ops,
-           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, vmhwm_kb, pt_hash, rg_hash);
+           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_digest, vmhwm_kb, pt_hash, rg_hash);
 }
 
 int main(int argc, char **argv) {
