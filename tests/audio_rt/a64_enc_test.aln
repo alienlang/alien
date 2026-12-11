@@ -59,6 +59,8 @@
          (fx= w-ldar 2296380448)    ;; 0x88DFFC20
          (fx= w-stlr 2292186144)    ;; 0x889FFC20
          (fx= w-addsp 2432762879)   ;; 0x910103FF (add sp, sp, #64)
+         (fx= (enc/enc-vext-16b 15 15 15 12) 1846501871) ;; 0x6E0F61EF (ext v15.16b, v15.16b, v15.16b, #12)
+         (fx= (enc/enc-vext-16b 0 1 2 4) 1845633056)     ;; 0x6E022020 (ext v0.16b, v1.16b, v2.16b, #4)
          (null (enc/a64-text-forbidden-err raw))
          ;; Forbidden opcodes rejected: svc #0, udf #0, scalar fmin, NEON fmin/fmax/frecpe/frsqrte,
          ;; scalar pairwise fmaxp s0/fminnmp d0, and FP16 fmin/frecpe!
