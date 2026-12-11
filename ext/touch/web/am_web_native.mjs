@@ -32,8 +32,7 @@ export function validateServiceBody(svc, body) {
   if (!r || (r === "url" ? !isHttpsUrl(v) : utf8Len(v) < r[0] || utf8Len(v) > r[1])) return null;
   o[k] = v;
  }
- if ((svc === "native.share" && !("text" in o || "url" in o)) || (svc === "native.open_url" && !("url" in o)) || (svc === "native.clipboard" && !("text" in o))) return null;
- return o;
+ return "text" in o || "url" in o ? o : null;
 }
 export class AlienWebNativeRegistry {
  #v = new Map(); #e = new Map();
@@ -59,7 +58,7 @@ export function installStandardServices(reg, { navigator: nav = globalThis.navig
  const a = (id, fn) => reg.registerEffect(id, (b) => { const o = validateServiceBody(id, b); return o ? fn(o) : -26; }, { activationSensitive: true });
  a("native.share", async (o) => {
   if (typeof nav?.share !== "function") return -31;
-  try { await nav.share(o); return 0; } catch (e) { return mapErr(e, { AbortError: -30, NotAllowedError: -31, InvalidStateError: -26 }); }
+  try { await nav.share(o); return 0; } catch (e) { return mapErr(e, { AbortError: -30, NotAllowedError: -31 }); }
  });
  a("native.clipboard", async (o) => {
   if (typeof nav?.clipboard?.writeText !== "function") return -31;
