@@ -558,7 +558,7 @@
            (const-p (xa-air-opt-licm-no-vars-p (xa-air-inst-args ins)))
            (c (if (and skip-p (not const-p)) nil (xa-air-opt-licm-cand ins cx (nth 1 st) prefix-ok)))
            (dn (if (null c) nil (nth 0 (car (xa-air-inst-dsts ins)))))
-           (want (and (not (null c)) (not skip-p) (not (vec-ref cx 5)) (not (vec-ref cx 10)) (xa-air-opt-licm-fconst-p c)))
+           (want (xa-air-opt-licm-want-p c skip-p cx))
            (late (and (not (null c)) (not prefix-ok)
                       (eq (xa-air-opt-licm-op-class (xa-air-opt-licm-opstr (xa-air-inst-op c))) 'load)))
            (st1 (if (null c)
@@ -763,7 +763,8 @@
 ;; it and records the merges.
 (def xa-air-opt-licm-commit (pre bids dd opt bm cx gs)
   (let* ((groups (nth 2 dd))
-         (us (xa-air-opt-licm-budget (nth 0 dd) groups (nth 1 dd) opt bids bm cx)))
+         (opt1 (xa-air-opt-licm-trim-opt (nth 0 dd) groups (nth 1 dd) opt bids bm cx))
+         (us (xa-air-opt-licm-budget (nth 0 dd) groups (nth 1 dd) opt1 bids bm cx)))
     (if (null us)
       gs
       (let* ((names (xa-air-opt-licm-dst-names us groups nil))
@@ -967,7 +968,7 @@
 ;; Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
 ;; 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 ;; themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
-(def xa-air-opt-licm-gp-cap () -> i64 8)
+(def xa-air-opt-licm-gp-cap () -> i64 9)
 
 ;; FP register cap (see xa-air-opt-licm-gp-cap).
 (def xa-air-opt-licm-fp-cap () -> i64 8)
@@ -1162,9 +1163,10 @@
 ;; fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 ;; number of simultaneously live GP and FP values at any point of a non-cold block.
 (def xa-air-opt-licm-pressure (bids bm blocks blkidx body hs msub valtbl)
-  (let* ((sums (xa-air-opt-licm-lv-sums bids bm blocks blkidx body hs msub (map)))
+  (let* ((amap (xa-air-opt-licm-alias-map bids bm blocks hs msub))
+         (sums (xa-air-opt-licm-lv-sums bids bm blocks blkidx body hs amap (map)))
          (lin (xa-air-opt-licm-lv-fix (reverse bids) sums (map) 0)))
-    (xa-air-opt-licm-pk-blks bids bm blocks sums lin hs msub valtbl 0 0)))
+    (xa-air-opt-licm-pk-blks bids bm blocks sums lin hs amap valtbl 0 0)))
 
 ;; Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
 ;; of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
@@ -1219,7 +1221,7 @@
 (def xa-air-opt-licm-budget (us groups subst opt bids bm cx)
   (cond
     ((or (null us) (fx= (map-len opt) 0)) us)
-    ((not (xa-air-opt-licm-small-p bids bm 0 0)) (xa-air-opt-licm-drop-opt us opt (map) nil))
+    ((not (xa-air-opt-licm-small-hot-p bids bm (vec-ref cx 4) 0 0)) (xa-air-opt-licm-drop-opt us opt (map) nil))
     (t (xa-air-opt-licm-budget-measure us groups subst opt bids bm cx))))
 
 ;; True for a loop of at most 32 blocks and 320 instructions, the size the pressure liveness is computed for.

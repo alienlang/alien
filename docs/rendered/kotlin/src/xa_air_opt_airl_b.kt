@@ -951,9 +951,17 @@ fun xaAirOptGvnSandboxKey(args: Any?, attrs: Any?): Any? {
 // block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
 // stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 // rarely runs.
-private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold: Any?, subst: Any?, tests: Any?, acc: Any?, chg: Any?, hi: Any?, valtbl: Any?, vctx: Any?): Any? {
+private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold: Any?, subst: Any?, tests: Any?, acc: Any?, chg: Any?, hi: Any?, valtbl: Any?, vctx: Any?, lb1: Any?): Any? {
     if (i >= n) {
-        return listOf(if (chg != null) xaAirListToVec(reverse(acc)) else insts, av, subst, tests, chg, vctx)
+        return listOf(
+            if (chg != null) xaAirListToVec(reverse(acc)) else insts,
+            av,
+            subst,
+            tests,
+            chg,
+            vctx,
+            lb1
+        )
     } else {
         val orig = insts[i.toInt()]
         val ins = if (subst.size == 0L) orig else xaAirOptSubstInst(orig, subst)
@@ -1051,7 +1059,21 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                     }
                 }
             }
-            return xaAirOptGvnInsts(insts, i + 1L, n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1)
+            return xaAirOptGvnInsts(
+                insts,
+                i + 1L,
+                n,
+                next,
+                cold,
+                subst,
+                tests,
+                nacc,
+                subChg,
+                hi,
+                valtbl,
+                vctx1,
+                xaAirOptGvnLb1Next(op, attrs, lb1)
+            )
         } else {
             val dst = dsts.first
             val name = xaAirVDstName(dst)
@@ -1091,11 +1113,13 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                         true,
                         hi,
                         valtbl,
-                        vctx1
+                        vctx1,
+                        lb1
                     )
                 }
                 (pairp(hit) &&
                     xaAirTypeEqP(xaAirVDstType(dst), nth(1L, hit)) != null &&
+                    (hi != null || !(pred != null) || lb1.containsKey(hit.first)) &&
                     (facts == null || facts == nth(2L, hit))) -> {
                     return xaAirOptGvnInsts(
                         insts,
@@ -1109,7 +1133,8 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                         true,
                         hi,
                         valtbl,
-                        vctx1
+                        vctx1,
+                        lb1
                     )
                 }
                 else -> {
@@ -1139,7 +1164,8 @@ private fun xaAirOptGvnInsts(insts: List<Any?>, i: Long, n: Long, av: Any?, cold
                         subChg,
                         hi,
                         valtbl,
-                        vctx2
+                        vctx2,
+                        if (!(hi != null) && pred != null) (lb1 + (name to true)) else lb1
                     )
                 }
             }
@@ -1372,7 +1398,8 @@ private fun xaAirOptGvnRpoOpt(rpo: Any?, blocks: List<Any?>, predM: Any?, exitM:
                     null,
                     hi,
                     valtbl,
-                    vctx
+                    vctx,
+                    emptyMap()
                 )
                 val av = nth(1L, ir)
                 val nsubst = nth(2L, ir)
@@ -1383,7 +1410,7 @@ private fun xaAirOptGvnRpoOpt(rpo: Any?, blocks: List<Any?>, predM: Any?, exitM:
                 val edP = (nth(4L, ir) != null || !(nterm == term0))
                 val noS = xaAirOptGvnNoSuccP(nterm)
                 val foldedJ = (!(noS != null) && !(nterm == term) && xaAirTermOp(nterm).toString() == "jump")
-                val br0 = if (noS != null || foldedJ != null) null else xaAirOptGvnBranch(nterm, av, ntests)
+                val br0 = if (noS != null || foldedJ != null) null else xaAirOptGvnBranchEx(nterm, av, ntests, nth(6L, ir))
                 val br1 = run {
                     when {
                         foldedJ != null -> {
@@ -1599,7 +1626,8 @@ private fun xaAirOptGvnOptAuxV(blocks: Any?, blkidx: Any?, rrOpt: Any?, hi: Any?
                 null,
                 null,
                 valtbl,
-                if (vtrackP != null) listOf(emptyMap(), emptyMap(), emptyMap(), emptyMap()) else null
+                if (vtrackP != null) listOf(emptyMap(), emptyMap(), emptyMap(), emptyMap()) else null,
+                emptyMap()
             )
             val nsubst = nth(2L, ir)
             val term = if (nsubst.size == 0L) term0 else xaAirOptSubstTerm(term0, nsubst)
@@ -5729,10 +5757,8 @@ fun xaAirOptLMod(lmod: Any?): Any? {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
         val fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-        val fns1 = xaAirPtwPostFnsData(
-            xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)),
-            xaAirModData(lmod)
-        )
+        val fns0b = xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod))
+        val fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
         val privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         val fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))

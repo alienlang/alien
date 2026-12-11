@@ -2956,6 +2956,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-air-midlevel-opt", "", [
+            repo,
+            need_cd,
+            "o2airmid",
+            xrt_aln_script(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", [
             repo,
             need_cd,

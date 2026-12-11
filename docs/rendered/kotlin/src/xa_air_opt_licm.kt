@@ -944,11 +944,7 @@ fun xaAirOptLicmSelInsts(insts: Any?, i: Long, n: Long, cx: Any?, st: Any?, pref
         val constP = xaAirOptLicmNoVarsP(xaAirInstArgs(ins))
         val c = if (skipP != null && !(constP != null)) null else xaAirOptLicmCand(ins, cx, nth(1L, st), prefixOk)
         val dn = if (c == null) null else nth(0L, xaAirInstDsts(ins).first)
-        val want = (c != null &&
-            !(skipP != null) &&
-            !(cx[5] != null) &&
-            !(cx[10] != null) &&
-            xaAirOptLicmFconstP(c) != null)
+        val want = xaAirOptLicmWantP(c, skipP, cx)
         val late = (c != null &&
             !(prefixOk != null) &&
             xaAirOptLicmOpClass(xaAirOptLicmOpstr(xaAirInstOp(c))) == "load")
@@ -1339,7 +1335,8 @@ fun xaAirOptLicmNeedSet(insts: Any?, need: Any?): Any? {
 // it and records the merges.
 fun xaAirOptLicmCommit(pre: Any?, bids: Any?, dd: Any?, opt: Any?, bm: Any?, cx: Any?, gs: Any?): Any? {
     val groups = nth(2L, dd)
-    val us = xaAirOptLicmBudget(nth(0L, dd), groups, nth(1L, dd), opt, bids, bm, cx)
+    val opt1 = xaAirOptLicmTrimOpt(nth(0L, dd), groups, nth(1L, dd), opt, bids, bm, cx)
+    val us = xaAirOptLicmBudget(nth(0L, dd), groups, nth(1L, dd), opt1, bids, bm, cx)
     if (us == null) {
         return gs
     } else {
@@ -1703,7 +1700,7 @@ fun xaAirOptLicmMergeDups(dups: Any?, dn: Any?, merged: Any?): Any? {
 // 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 // themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 fun xaAirOptLicmGpCap(): Long {
-    return 8L
+    return 9L
 }
 
 // FP register cap (see xa-air-opt-licm-gp-cap).
@@ -2116,9 +2113,10 @@ fun xaAirOptLicmPkBlks(bids: Any?, bm: Any?, blocks: Any?, sums: Any?, lin: Any?
 // fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 // number of simultaneously live GP and FP values at any point of a non-cold block.
 fun xaAirOptLicmPressure(bids: Any?, bm: Any?, blocks: Any?, blkidx: Any?, body: Any?, hs: Any?, msub: Any?, valtbl: Any?): Any? {
-    val sums = xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, emptyMap())
+    val amap = xaAirOptLicmAliasMap(bids, bm, blocks, hs, msub)
+    val sums = xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, amap, emptyMap())
     val lin = xaAirOptLicmLvFix(reverse(bids), sums, emptyMap(), 0L)
-    return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0L, 0L)
+    return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, amap, valtbl, 0L, 0L)
 }
 
 // Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
@@ -2215,7 +2213,7 @@ fun xaAirOptLicmBudget(us: Any?, groups: Any?, subst: Any?, opt: Any?, bids: Any
         (us == null || opt.size == 0L) -> {
             return us
         }
-        !(xaAirOptLicmSmallP(bids, bm, 0L, 0L) != null) -> {
+        !(xaAirOptLicmSmallHotP(bids, bm, cx[4], 0L, 0L) != null) -> {
             return xaAirOptLicmDropOpt(us, opt, emptyMap(), null)
         }
         else -> {

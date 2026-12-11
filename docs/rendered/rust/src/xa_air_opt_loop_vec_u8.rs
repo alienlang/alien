@@ -599,7 +599,7 @@ fn xa_air_opt_l_idx_add_entry(op: Val, args: Val, add_m: Val, valtbl: Val) -> Va
             None
         } else {
             let prev = add_m.get(head(pair));
-            if prev.is_none() {
+            if (prev.is_none() || al_eq(head(prev), sym("shl"))) {
                 pair
             } else {
                 let sum_2 = (tail(prev) + tail(pair));
@@ -613,7 +613,21 @@ fn xa_air_opt_l_idx_add_entry(op: Val, args: Val, add_m: Val, valtbl: Val) -> Va
     }
 }
 
-/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+/// Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+// local
+fn xa_air_opt_l_idx_shl_scale(tyop: Val, k: i64) -> i64 {
+    let ts = xa_air_v_op_arg1(tyop).to_string();
+    if ((k == 2) && (ts == "i32")) {
+        4
+    } else if ((k == 3) && ((ts == "i64") || (ts == "val") || (ts == "ptr") || (ts == "f64"))) {
+        8
+    } else {
+        0
+    }
+}
+
+/// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+/// and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 // local
 fn xa_air_opt_l_idx_fold_loadx(ins: Val, args: Val, add_m: Val) -> Val {
     let n = xa_list_len(args);
@@ -633,8 +647,33 @@ fn xa_air_opt_l_idx_fold_loadx(ins: Val, args: Val, add_m: Val) -> Val {
             f64p(sc) ||
             (!al_truthy(&(xa_air_l_fixnum_fits(sc)))) ||
             (!numberp(d)) ||
-            f64p(d) ||
-            (!((sc == 1) || (sc == 2) || (sc == 4) || (sc == 8)))) {
+            f64p(d)) {
+            None
+        } else if al_eq(head(hit), sym("shl")) {
+            let nsc = (if (sc == 1) { xa_air_opt_l_idx_shl_scale(nth(0, args), nth(2, hit)) } else { 0 });
+            if (nsc > 0) {
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "l.loadx",
+                    if (n == 5) {
+                        vec![
+                            nth(0, args),
+                            nth(1, args),
+                            vec![sym("var"), nth(1, hit)],
+                            vec![sym("imm-i"), nsc],
+                            nth(4, args)
+                        ]
+                    } else {
+                        vec![nth(0, args), nth(1, args), vec![sym("var"), nth(1, hit)], vec![sym("imm-i"), nsc]]
+                    },
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            } else {
+                None
+            }
+        } else if (!((sc == 1) || (sc == 2) || (sc == 4) || (sc == 8))) {
             None
         } else {
             let nd = (d + (tail(hit) * sc));
@@ -670,6 +709,7 @@ fn xa_air_opt_l_idx_fold_storex(ins: Val, args: Val, add_m: Val) -> Val {
         let d = (if (n == 5) { 0 } else { (if al_eq(xa_air_v_op_tag(nth(4, args)), sym("imm-i")) { xa_air_v_op_arg1(nth(4, args)) } else { None }) });
         let vop = (if (n == 6) { nth(5, args) } else { nth(4, args) });
         if (hit.is_none() ||
+            al_eq(head(hit), sym("shl")) ||
             d.is_none() ||
             (!numberp(sc)) ||
             f64p(sc) ||
@@ -730,7 +770,20 @@ fn xa_air_opt_l_idx_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, add_m: V
             } else {
                 map_put(add_m, xa_air_v_dst_name(head(dsts)), e)
             }
-        } } else { add_m }) });
+        } } else { (if ((op == "l.shl") &&
+            attrs.is_none() &&
+            pairp(dsts) &&
+            tail(dsts).is_none() &&
+            (xa_air_v_dst_type(head(dsts)) == "i64") &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+            al_truthy(&(xa_air_v_type_is_p(xa_air_v_val_type(xa_air_v_op_arg1(nth(0, args)), valtbl), "i64"))) &&
+            al_truthy(&({
+                let k = xa_air_v_op_arg1(nth(1, args));
+                (numberp(k) && ((!f64p(k)) && ((k == 2) || (k == 3))))
+            }))) { map_put(add_m, xa_air_v_dst_name(head(dsts)), vec![sym("shl"), xa_air_v_op_arg1(nth(0, args)), xa_air_v_op_arg1(nth(1, args))]) } else { add_m }) }) });
         xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nacc, chg1)
     }
 }
@@ -2439,7 +2492,7 @@ fn xa_air_opt_l_lut_idx_hi(idx_op: Val, av_m: Val, fx: Val, max_hi: i64) -> Val 
                         (!f64p(tail(vk))) &&
                         al_truthy(&(xa_air_l_fixnum_fits(tail(vk)))) &&
                         (tail(vk) >= 0) &&
-                        (tail(vk) <= 64)) {
+                        (tail(vk) <= 65536)) {
                     xa_air_opt_l_kb_nonneg_hi(av_m.get(head(vk)), max_hi)
                 } else {
                     None
@@ -2511,19 +2564,6 @@ fn xa_air_opt_l_lut_collect(bids: Val, h: i64, body: Val, largs: Val, fx: Val, a
     }
 }
 
-/// Picks the LUT group with the most check blocks (requiring at least 3 checks).
-// local
-fn xa_air_opt_l_lut_best_grp(ks: Val, grp: Val, best: Val) -> Val {
-    if ks.is_none() {
-        best
-    } else {
-        let e = grp.get(head(ks));
-        let n = xa_list_len(nth(3, e));
-        let bn = (if best.is_none() { 2 } else { xa_list_len(nth(3, best)) });
-        xa_air_opt_l_lut_best_grp(tail(ks), grp, (if (n > bn) { e } else { best }))
-    }
-}
-
 /// Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 // local
 fn xa_air_opt_l_lut_try_hdr(h: Val, fn_: Val, fx: Val, av_m: Val) -> Val {
@@ -2535,7 +2575,7 @@ fn xa_air_opt_l_lut_try_hdr(h: Val, fn_: Val, fx: Val, av_m: Val) -> Val {
     let outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None);
     let hname = xa_air_blk_name(al_vec_ref(blocks, h));
     let pre = (if (pairp(outs) && tail(outs).is_none()) { head(outs) } else { None });
-    if (pre.is_none() || (xa_list_len(bids) > 200) || (string_find(hname, "_lut", 0) >= 0)) {
+    if (pre.is_none() || (xa_list_len(bids) > 160) || (string_find(hname, "_lut", 0) >= 0)) {
         None
     } else {
         let lp = vec![h, body, bids, head(latches), pre, hname, None, None];
@@ -2547,44 +2587,15 @@ fn xa_air_opt_l_lut_try_hdr(h: Val, fn_: Val, fx: Val, av_m: Val) -> Val {
         } else {
             let largs = xa_air_opt_licm_edge_args(latches, blocks, hname, None);
             let grp = xa_air_opt_l_lut_collect(bids, h, body, largs, fx, av_m, HashMap::new());
-            let best = xa_air_opt_l_lut_best_grp(map_keys(grp), grp, None);
-            if best.is_none() {
+            let gs = xa_air_opt_l_lut_pick_groups(map_keys(grp), grp, None, 0, 0);
+            if gs.is_none() {
                 None
             } else {
-                let v = nth(0, best);
-                let form = nth(1, best);
-                let umax = nth(2, best);
-                let ck_bids = nth(3, best);
+                let ck_bids = xa_air_opt_l_lut_all_bids(gs, None);
                 let dk = xa_air_opt_loop_disp(lp, fx, HashMap::new());
                 let am = dk[2];
-                let vop = (if am.contains_key(v) { am.get(v) } else { vec![sym("var"), v] });
-                let tk0 = dk[3];
-                let ms0 = xa_air_opt_loop_ms(tk0);
-                let l0 = xa_air_opt_loop_emit(
-                    ms0,
-                    "lut_l",
-                    "i64",
-                    "l.load",
-                    vec![
-                        vec![sym("imm-type"), "i64"],
-                        vop,
-                        vec![sym("imm-i"), (if al_eq(form, sym("str6")) { 6 } else { 3 })]
-                    ],
-                    fx
-                );
-                let l1 = if al_eq(form, sym("pvec3s")) {
-                    xa_air_opt_loop_emit(tail(l0), "lut_s", "i64", "l.shl", vec![head(l0), vec![sym("imm-i"), 3]], fx)
-                } else {
-                    l0
-                };
-                let ok = xa_air_opt_loop_emit(
-                    tail(l1),
-                    "lut_ok",
-                    "b1",
-                    "l.ult",
-                    vec![vec![sym("imm-i"), umax], head(l1)],
-                    fx
-                );
+                let ms0 = xa_air_opt_loop_ms(dk[3]);
+                let ok = xa_air_opt_l_lut_emit_conds(gs, am, ms0, None, fx);
                 let cl = xa_air_opt_loop_clone(
                     xa_air_opt_loop_cur_blks(tail(rg), HashMap::new(), blocks, None),
                     fx,
@@ -2645,8 +2656,8 @@ fn xa_air_opt_l_lut_loop_hdrs(hdrs: Val, fn_: Val, fx: Val, av_m: Val) -> Val {
     }
 }
 
-/// `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-/// into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+/// `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+/// into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 pub fn xa_air_opt_l_lut_bce_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
@@ -2686,12 +2697,12 @@ pub fn xa_air_opt_l_o2_pre(fn_: Val) -> Val {
     }
 }
 
-/// Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+/// Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 pub fn xa_air_opt_l_o2_post(fn_: Val) -> Val {
     if (!al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) {
         fn_
     } else {
-        xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(fn_))
+        xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(fn_)))
     }
 }
 
