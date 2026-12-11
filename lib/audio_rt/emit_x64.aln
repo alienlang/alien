@@ -146,12 +146,11 @@
           (if (and (equal (ir/region-kind r) (ir/KState)) (fx<= (ir/region-count r) 64))
             (fx+ acc (ir/region-count r)) acc)))))
 
-  ;; True when any `SKFrame` step uses SIMD vectors AND has high XMM register demand (`> 6` or `ks >= 16`).
+  ;; True when any step uses SIMD vectors AND has high XMM register demand (`> 6` or `ks >= 16`).
   (def- steps-high-vec-p ((sts (list ir/Step)) (ks i64)) -> bool
     (cond
       ((null sts) nil)
-      ((and (equal (ir/step-kind (car sts)) (ir/SKFrame))
-            (stmts-has-vec-p (ir/step-body (car sts)))
+      ((and (stmts-has-vec-p (ir/step-body (car sts)))
             (or (fx>= ks 16) (fx> (car (ra/stmts-peak-regs (ir/step-body (car sts)))) 6))) t)
       (t (steps-high-vec-p (cdr sts) ks))))
 
