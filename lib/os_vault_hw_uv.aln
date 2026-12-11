@@ -39,8 +39,8 @@
     vaultactionrcptv2-digest-match vaultactionrcptv2-boot-eq vaultactionrcptv2-lock-ep-eq
     vaultactionrcptv2-disp-ep-eq vaultactionrcptv2-dec-match vaultactionrcptv2-exp-ms
     VaultUvPending make-vaultuvpending vaultuvpending-chal32 vaultuvpending-target-rp-id
-    VaultUvRegistry make-vaultuvregistry vlt-hw-uv-registry-empty
-    VaultUvEvidence make-vaultuvevidence vaultuvevidence-uv-id vaultuvevidence-unused
+    VaultUvRegistry vlt-hw-uv-registry-empty
+    VaultUvEvidence vaultuvevidence-uv-id vaultuvevidence-unused
     vaultuvevidence-mono-ts vaultuvevidence-rp-hash
     VaultUvVerifyOut make-vaultuvverifyout
     vaultuvverifyout-evidence vaultuvverifyout-factor vaultuvverifyout-registry
@@ -92,14 +92,18 @@
   (struct VaultUvPending
     (chal32 str) (target-rp-id str) (boot-id i64) (lock-ep i64) (caller-dom i64) (exp-mono-ms i64))
 
-  ;; Trusted durable single-use UV ceremony & evidence consumption registry (V2O-01/02/03).
+  ;; Trusted durable single-use UV ceremony & evidence consumption registry (V2O-01/02/03, Sol H2/H3).
+  ;; `live-uv` stores the COMPLETE authoritative verified `VaultUvEvidence` (never just bool!).
   (struct VaultUvRegistry
     (pending (map str VaultUvPending))
-    (live-uv (map str bool))
+    (live-uv (map str VaultUvEvidence))
     (consumed-uv (map str bool)))
 
+  ;; `consume-slot` is a 1-byte linear SecretSlot handle minted inside `hw-verify-rp-uv-with`
+  ;; and atomically wiped on first consumption so copied immutable snapshots CANNOT replay (Sol H3)!
   (struct VaultUvEvidence
-    (uv-id str) (boot-id i64) (lock-ep i64) (caller-dom i64) (rp-hash str) (mono-ts i64) (unused bool))
+    (uv-id str) (boot-id i64) (lock-ep i64) (caller-dom i64) (rp-hash str) (mono-ts i64)
+    (unused bool) (consume-slot i64))
 
   (struct VaultUvVerifyOut
     (evidence VaultUvEvidence) (factor VaultHwFactor) (registry VaultUvRegistry))
@@ -236,14 +240,17 @@
                    (if (fx>= pv n) (res/Err "ERR_FORMAT: missing value")
                      (let* ((c (byte s pv))
                             (vr (cond
-                                  ((fx= c 34) (jparse-str s (fx+ pv 1) n (strbuf-new 64)))
+                                  ((fx= c 34)
+                                   (match (jparse-str s (fx+ pv 1) n (strbuf-new 64))
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok sr) (res/Ok (cons (cat "S:" (car sr)) (cdr sr))))))
                                   ((and (fx<= (fx+ pv 4) n) (equal (sub s pv (fx+ pv 4)) "true"))
-                                   (res/Ok (cons "__BOOL_TRUE__" (fx+ pv 4))))
+                                   (res/Ok (cons "B:true" (fx+ pv 4))))
                                   ((and (fx<= (fx+ pv 5) n) (equal (sub s pv (fx+ pv 5)) "false"))
-                                   (res/Ok (cons "__BOOL_FALSE__" (fx+ pv 5))))
+                                   (res/Ok (cons "B:false" (fx+ pv 5))))
                                   (t (match (jskip-val s pv n 1)
                                        ((res/Err e) (res/Err e))
-                                       ((res/Ok nx) (res/Ok (cons "__OTHER__" nx))))))))
+                                       ((res/Ok nx) (res/Ok (cons "O:" nx))))))))
                        (match vr
                          ((res/Err e) (res/Err e))
                          ((res/Ok vpair)
@@ -258,7 +265,7 @@
                               ((fx= (byte s pe) 44) (jparse-cdj-loop s (fx+ pe 1) n nil seen1 vals1))
                               (t (res/Err "ERR_FORMAT: expected comma or }"))))))))))))))))))
 
-  ;; Verify WebAuthn clientDataJSON strictly: parsed top-level JSON, type=="webauthn.get", ct-eq challenge, exact origin, crossOrigin!=true!
+  ;; Verify WebAuthn clientDataJSON strictly: typed S:/B: tag prevents string-vs-bool spoofing (Sol L4)!
   (def- verify-cdj-strict-p ((cdj str) (chal32 str) (expected-origin str)) -> bool
     (if (or (fx< (len cdj) 16) (fx> (len cdj) 2048) (not (fx= (len chal32) 32))) nil
       (let ((p0 (jws cdj 0 (len cdj))))
@@ -266,10 +273,10 @@
           (match (jparse-cdj-loop cdj (fx+ p0 1) (len cdj) t (map) (map))
             ((res/Err _e) nil)
             ((res/Ok m)
-             (and (has m "type") (equal (get m "type") "webauthn.get")
-                  (has m "challenge") (cr/ct-eq (get m "challenge") (vs/vlt-b64url-encode chal32))
-                  (has m "origin") (equal (get m "origin") expected-origin)
-                  (or (not (has m "crossOrigin")) (equal (get m "crossOrigin") "__BOOL_FALSE__")))))))))
+             (and (has m "type") (equal (get m "type") "S:webauthn.get")
+                  (has m "challenge") (cr/ct-eq (get m "challenge") (cat "S:" (vs/vlt-b64url-encode chal32)))
+                  (has m "origin") (equal (get m "origin") (cat "S:" expected-origin))
+                  (or (not (has m "crossOrigin")) (equal (get m "crossOrigin") "B:false")))))))))
 
   ;; Verify COSE Ed25519 (-8) or ES256 (-7) hardware assertion signature over authData || SHA-256(clientDataJSON).
   (def- verify-hw-cose-sig-p ((hw-alg i64) (pub str) (ad str) (cdj str) (sig str)) -> bool
@@ -562,24 +569,25 @@
       live-attempt-id attempt-state live-boot live-lock-ep live-disp-ep iev-eq broker-gen-eq
       vault-gen-eq img-dig-eq disp-state vault-state quarantined framed-ro verify-hw-ed25519-sig-p))
 
-  ;; Begin a server-issued single-use per-RP UV ceremony bound to boot/lock/caller/target_rp/expiry (V2O-02).
+  ;; Begin a server-issued single-use per-RP UV ceremony bound to canonical lowercase target_rp (Neon M15!).
   (def vlt-hw-begin-rp-uv ((reg VaultUvRegistry) (target-rp-id str)
                            (boot-id i64) (lock-ep i64) (caller-dom i64) (now-mono-ms i64)
                            (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair VaultUvPending VaultUvRegistry) str)
-    (cond
-      ((or (fx< (len target-rp-id) 1) (fx> (len target-rp-id) 253)) (res/Err "ERR_ARG: bad target-rp-id"))
-      ((not (and (fx>= boot-id 1) (fx>= lock-ep 1) (fx= caller-dom 19) (fx>= now-mono-ms 1)))
-       (res/Err "ERR_ARG: bad UV ceremony context"))
-      (t
-       (match (rng-exact rng 32 "uv-rp-chal-nonce")
-         ((res/Err e) (res/Err e))
-         ((res/Ok n32)
-          (let* ((chal32 (cr/sha256 (cat "AOSVLT2-UV-CHAL" (bytes-byte 0) n32 target-rp-id)))
-                 (pend (make-vaultuvpending chal32 target-rp-id boot-id lock-ep caller-dom (fx+ now-mono-ms 60000)))
-                 (reg1 (make-vaultuvregistry (put (vaultuvregistry-pending reg) chal32 pend)
-                                             (vaultuvregistry-live-uv reg) (vaultuvregistry-consumed-uv reg))))
-            (res/Ok (cons pend reg1))))))))
+    (let ((rp (bytes-ascii-downcase target-rp-id)))
+      (cond
+        ((or (fx< (len rp) 1) (fx> (len rp) 253)) (res/Err "ERR_ARG: bad target-rp-id"))
+        ((not (and (fx>= boot-id 1) (fx>= lock-ep 1) (fx= caller-dom 19) (fx>= now-mono-ms 1)))
+         (res/Err "ERR_ARG: bad UV ceremony context"))
+        (t
+         (match (rng-exact rng 32 "uv-rp-chal-nonce")
+           ((res/Err e) (res/Err e))
+           ((res/Ok n32)
+            (let* ((chal32 (cr/sha256 (cat "AOSVLT2-UV-CHAL" (bytes-byte 0) n32 rp)))
+                   (pend (make-vaultuvpending chal32 rp boot-id lock-ep caller-dom (fx+ now-mono-ms 60000)))
+                   (reg1 (make-vaultuvregistry (put (vaultuvregistry-pending reg) chal32 pend)
+                                               (vaultuvregistry-live-uv reg) (vaultuvregistry-consumed-uv reg))))
+              (res/Ok (cons pend reg1)))))))))
 
   (def- hw-verify-rp-uv-with ((reg VaultUvRegistry) (f VaultHwFactor) (chal32 str)
                               (asrt VaultHwAssertion) (live-boot i64) (live-lock-ep i64)
@@ -623,7 +631,8 @@
               ((res/Err e) (res/Err e))
               ((res/Ok uv-id)
                (let* ((ev (make-vaultuvevidence uv-id live-boot live-lock-ep caller-dom
-                                                (cr/sha256 (vaultuvpending-target-rp-id pend)) now-mono-ms t))
+                                                (cr/sha256 (vaultuvpending-target-rp-id pend)) now-mono-ms t
+                                                (secret-slot-from-bytes "U")))
                       (f1 (make-vaulthwfactor
                             (vaulthwfactor-factor-id f) (vaulthwfactor-rp-id f) (vaulthwfactor-cred-id f)
                             (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f) cpol sc-new
@@ -631,7 +640,7 @@
                             (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
                             (vaulthwfactor-wrap-nonce f) (vaulthwfactor-wrapped-vmk f) t))
                       (reg1 (make-vaultuvregistry (del (vaultuvregistry-pending reg) chal32)
-                                                  (put (vaultuvregistry-live-uv reg) uv-id t)
+                                                  (put (vaultuvregistry-live-uv reg) uv-id ev)
                                                   (vaultuvregistry-consumed-uv reg))))
                  (res/Ok (make-vaultuvverifyout ev f1 reg1)))))))))))
 
@@ -655,7 +664,26 @@
           ((fx= (ui/vaultentrysummary-entry-id (car es)) eid) (car es))
           (t (find-summary (cdr es) eid))))
 
+  ;; Authenticate caller-supplied `uv` against the authoritative stored `VaultUvEvidence` in `reg` (Sol H2/H3!).
+  (def- auth-uv-from-reg ((reg VaultUvRegistry) (uv VaultUvEvidence)) -> (? VaultUvEvidence)
+    (let ((uv-id (vaultuvevidence-uv-id uv)))
+      (if (or (not (has (vaultuvregistry-live-uv reg) uv-id))
+              (has (vaultuvregistry-consumed-uv reg) uv-id))
+        nil
+        (let ((stored (get (vaultuvregistry-live-uv reg) uv-id)))
+          (if (and (fx= (vaultuvevidence-boot-id stored) (vaultuvevidence-boot-id uv))
+                   (fx= (vaultuvevidence-lock-ep stored) (vaultuvevidence-lock-ep uv))
+                   (fx= (vaultuvevidence-caller-dom stored) (vaultuvevidence-caller-dom uv))
+                   (cr/ct-eq (vaultuvevidence-rp-hash stored) (vaultuvevidence-rp-hash uv))
+                   (fx= (vaultuvevidence-mono-ts stored) (vaultuvevidence-mono-ts uv))
+                   (fx= (vaultuvevidence-consume-slot stored) (vaultuvevidence-consume-slot uv))
+                   (secret-slot-live-p (vaultuvevidence-consume-slot stored)))
+            stored
+            nil)))))
+
   ;; Single-use verified hardware UV burn for WebAuthn create() / high-sensitivity ceremonies (Root V2-6).
+  ;; Enforces authoritative registry evidence equality (Sol H2), linear SecretSlot burn blocking old-snapshot
+  ;; replay even across errors (Sol H3 / Neon H5), post-cut receipt expiry (Sol M7), & aligned 300s window (Neon H6)!
   (def vlt-hw-consume-rp-uv ((reg VaultUvRegistry)
                              (caller-dom i64) (caller-untrusted bool) (is-agent bool)
                              (rp-id str) (cdj-chrome bool)
@@ -663,42 +691,50 @@
                              (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
                              (post-live-lock-ep i64) (post-now-mono-ms i64))
       -> (res/Result (pair VaultUvEvidence VaultUvRegistry) str)
-    (let* ((uv-id (vaultuvevidence-uv-id uv))
-           (uv-in-reg (and (has (vaultuvregistry-live-uv reg) uv-id)
-                           (not (has (vaultuvregistry-consumed-uv reg) uv-id))))
-           (ok-admit (v2a/os-vlt-v2-passkey-uv1-admit-ok
-                       caller-dom (b2i caller-untrusted) (b2i is-agent) 1
-                       (ui/VLT-KIND-SITE-PASSKEY)
-                       (b2i cdj-chrome) 1
-                       (b2i uv-in-reg) (b2i (and uv-in-reg (vaultuvevidence-unused uv)))
-                       (b2i (fx= (vaultuvevidence-boot-id uv) live-boot))
-                       (vaultuvevidence-caller-dom uv)
-                       (vaultuvevidence-lock-ep uv) live-lock-ep
-                       (b2i (cr/ct-eq (vaultuvevidence-rp-hash uv) (cr/sha256 rp-id)))
-                       (vaultuvevidence-mono-ts uv) now-mono-ms 1 1 0
-                       (b2i (vaultactionrcptv2-valid rcpt)) (b2i (vaultactionrcptv2-unused rcpt))
-                       (vaultactionrcptv2-caller-dom rcpt) (vaultactionrcptv2-token-kind rcpt)
-                       (vaultactionrcptv2-op-mask rcpt) (b2i (vaultactionrcptv2-arg-match rcpt))
-                       (b2i (vaultactionrcptv2-digest-match rcpt)) (b2i (vaultactionrcptv2-boot-eq rcpt))
-                       (b2i (vaultactionrcptv2-lock-ep-eq rcpt)) (b2i (vaultactionrcptv2-disp-ep-eq rcpt))
-                       (b2i (vaultactionrcptv2-dec-match rcpt)) now-mono-ms (vaultactionrcptv2-exp-ms rcpt)))
-           (ok-post (and (fx= (vaultuvevidence-lock-ep uv) post-live-lock-ep)
-                         (fx>= post-now-mono-ms now-mono-ms)
-                         (fx<= (fx- post-now-mono-ms (vaultuvevidence-mono-ts uv)) 30000))))
-      (if (not (and ok-admit ok-post))
-        (res/Err "ERR_PERM: Root V2-6 UV=1 consume denied")
-        (let ((reg-burned (make-vaultuvregistry (vaultuvregistry-pending reg)
-                                                (del (vaultuvregistry-live-uv reg) uv-id)
-                                                (put (vaultuvregistry-consumed-uv reg) uv-id t)))
-              (uv-burned (make-vaultuvevidence uv-id (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
-                                               (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-hash uv)
-                                               (vaultuvevidence-mono-ts uv) nil)))
-          (res/Ok (cons uv-burned reg-burned))))))
+    (let* ((rp (bytes-ascii-downcase rp-id))
+           (auth (auth-uv-from-reg reg uv))
+           (uv-in-reg (not (null auth)))
+           (uv-id (vaultuvevidence-uv-id uv))
+           (ok-admit (if (null auth) nil
+                       (v2a/os-vlt-v2-passkey-uv1-admit-ok
+                         caller-dom (b2i caller-untrusted) (b2i is-agent) 1
+                         (ui/VLT-KIND-SITE-PASSKEY)
+                         (b2i cdj-chrome) 1
+                         1 (b2i (vaultuvevidence-unused auth))
+                         (b2i (fx= (vaultuvevidence-boot-id auth) live-boot))
+                         (vaultuvevidence-caller-dom auth)
+                         (vaultuvevidence-lock-ep auth) live-lock-ep
+                         (b2i (cr/ct-eq (vaultuvevidence-rp-hash auth) (cr/sha256 rp)))
+                         (vaultuvevidence-mono-ts auth) now-mono-ms 1 1 0
+                         (b2i (vaultactionrcptv2-valid rcpt)) (b2i (vaultactionrcptv2-unused rcpt))
+                         (vaultactionrcptv2-caller-dom rcpt) (vaultactionrcptv2-token-kind rcpt)
+                         (vaultactionrcptv2-op-mask rcpt) (b2i (vaultactionrcptv2-arg-match rcpt))
+                         (b2i (vaultactionrcptv2-digest-match rcpt)) (b2i (vaultactionrcptv2-boot-eq rcpt))
+                         (b2i (vaultactionrcptv2-lock-ep-eq rcpt)) (b2i (vaultactionrcptv2-disp-ep-eq rcpt))
+                         (b2i (vaultactionrcptv2-dec-match rcpt)) now-mono-ms (vaultactionrcptv2-exp-ms rcpt))))
+           (ok-post (if (null auth) nil
+                      (and (fx= (vaultuvevidence-lock-ep auth) post-live-lock-ep)
+                           (fx>= post-now-mono-ms now-mono-ms)
+                           (fx<= post-now-mono-ms (vaultactionrcptv2-exp-ms rcpt))
+                           (fx<= (fx- post-now-mono-ms (vaultuvevidence-mono-ts auth)) 300000)))))
+      (cond
+        ((not (and uv-in-reg ok-admit ok-post))
+         (res/Err "ERR_PERM: Root V2-6 UV=1 consume denied"))
+        ((not (secret-slot-wipe! (vaultuvevidence-consume-slot uv)))
+         (res/Err "ERR_REPLAY: UV=1 evidence already consumed"))
+        (t
+         (let ((reg-burned (make-vaultuvregistry (vaultuvregistry-pending reg)
+                                                 (del (vaultuvregistry-live-uv reg) uv-id)
+                                                 (put (vaultuvregistry-consumed-uv reg) uv-id t)))
+               (uv-burned (make-vaultuvevidence uv-id (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
+                                                (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-hash uv)
+                                                (vaultuvevidence-mono-ts uv) nil (vaultuvevidence-consume-slot uv))))
+           (res/Ok (cons uv-burned reg-burned)))))))
 
   ;; Split-cut UV=1 (flags=0x05) Passkey assertion:
-  ;; - Validates real VaultActionRcptV2 + VaultUvRegistry (copies of old structs CANNOT replay!)
-  ;; - Evaluates Root V2-6 BEFORE decrypting passkey secret!
-  ;; - Atomically consumes uv-id in VaultUvRegistry before signing, then evaluates Root V2-7 against live post-CAS state!
+  ;; - Authenticates every field against authoritative stored VaultUvEvidence + linear SecretSlot burn!
+  ;; - Evaluates Root V2-6 BEFORE decrypting passkey secret (V2C-07)!
+  ;; - Atomically consumes uv-id before signing, then evaluates Root V2-7 against live post-CAS state!
   (def vlt-hw-passkey-assert-uv1 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
                                   (reg VaultUvRegistry) (eid i64)
                                   (caller-dom i64) (caller-untrusted bool) (is-agent bool)
@@ -708,82 +744,87 @@
                                   (post-live-lock-ep i64) (post-now-mono-ms i64)
                                   (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result VaultUv1AssertOut str)
-    (let* ((uv-id (vaultuvevidence-uv-id uv))
-           ;; Authority lives in VaultUvRegistry, NOT solely the struct's bool! (V2O-01/V2O-03)
-           (uv-in-reg (and (has (vaultuvregistry-live-uv reg) uv-id)
-                           (not (has (vaultuvregistry-consumed-uv reg) uv-id))))
+    (let* ((rp (bytes-ascii-downcase rp-id))
+           (auth (auth-uv-from-reg reg uv))
+           (uv-id (vaultuvevidence-uv-id uv))
            ;; Read non-secret entry metadata from summary list BEFORE any decryption (V2C-07)!
            (dir-r (vs/vlt-store-list-entries sess))
            (meta-m (match dir-r ((res/Err _e) nil) ((res/Ok rows) (find-summary rows eid))))
            (meta-ok (and (not (null meta-m))
                          (fx= (ui/vaultentrysummary-cred-kind meta-m) (ui/VLT-KIND-SITE-PASSKEY))))
-           (ok-admit (v2a/os-vlt-v2-passkey-uv1-admit-ok
-                       caller-dom (b2i caller-untrusted) (b2i is-agent) 1
-                       (if meta-ok (ui/VLT-KIND-SITE-PASSKEY) 0)
-                       (b2i cdj-chrome) 1
-                       (b2i uv-in-reg) (b2i (and uv-in-reg (vaultuvevidence-unused uv)))
-                       (b2i (fx= (vaultuvevidence-boot-id uv) live-boot))
-                       (vaultuvevidence-caller-dom uv)
-                       (vaultuvevidence-lock-ep uv) live-lock-ep
-                       (b2i (cr/ct-eq (vaultuvevidence-rp-hash uv) (cr/sha256 rp-id)))
-                       (vaultuvevidence-mono-ts uv) now-mono-ms 1 1 0
-                       (b2i (vaultactionrcptv2-valid rcpt)) (b2i (vaultactionrcptv2-unused rcpt))
-                       (vaultactionrcptv2-caller-dom rcpt) (vaultactionrcptv2-token-kind rcpt)
-                       (vaultactionrcptv2-op-mask rcpt) (b2i (vaultactionrcptv2-arg-match rcpt))
-                       (b2i (vaultactionrcptv2-digest-match rcpt)) (b2i (vaultactionrcptv2-boot-eq rcpt))
-                       (b2i (vaultactionrcptv2-lock-ep-eq rcpt)) (b2i (vaultactionrcptv2-disp-ep-eq rcpt))
-                       (b2i (vaultactionrcptv2-dec-match rcpt)) now-mono-ms (vaultactionrcptv2-exp-ms rcpt))))
-      (if (not ok-admit)
-        (res/Err "ERR_PERM: Root V2-6 Passkey UV=1 admit denied")
-        ;; Burn UV evidence in registry BEFORE opening passkey secret!
-        (let ((reg-burned (make-vaultuvregistry (vaultuvregistry-pending reg)
-                                                (del (vaultuvregistry-live-uv reg) uv-id)
-                                                (put (vaultuvregistry-consumed-uv reg) uv-id t)))
-              (uv-burned (make-vaultuvevidence uv-id (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
-                                               (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-hash uv)
-                                               (vaultuvevidence-mono-ts uv) nil)))
-          (match (vs/vlt-store-open-entry sess eid)
-            ((res/Err e) (res/Err e))
-            ((res/Ok pair0)
-             (let ((e0 (cdr pair0)))
-               (if (not (and (equal (abi/vaultplainentry-rp-id e0) rp-id)
-                             (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id e0) cred-id)))
-                 (res/Err "ERR_PERM: Passkey RP/cred-id mismatch")
-                 (match (vs/vlt-passkey-assert be sess eid rp-id origin challenge32 cred-id nil rng)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok pr)
-                    (let* ((ar0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
-                           (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
-                           (old-sc (fx- new-sc 1))
-                           ;; Evaluate Root V2-7 against REAL post-CAS lock-ep & monotonic clock! (V2C-07 / V2O-04)
-                           (ok-sign (v2a/os-vlt-v2-passkey-uv1-sign-ok
-                                      1 (vaultuvevidence-lock-ep uv) post-live-lock-ep
-                                      (vaultuvevidence-mono-ts uv) post-now-mono-ms 1 1 old-sc new-sc)))
-                      (if (not ok-sign)
-                        (res/Err "ERR_PERM: Root V2-7 post-CAS UV=1 sign cut denied")
-                        (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
-                               (cdh (vs/vaultwebauthnassertresult-client-data-hash ar0))
-                               (ad-uv (cat (cr/sha256 rp-id) (bytes-byte 5) (u32-be new-sc)))
-                               (msg (cat ad-uv cdh))
-                               (alg (abi/vaultplainentry-passkey-alg e0))
-                               (sec (abi/vaultplainentry-secret e0))
-                               (sig-r (cond
-                                        ((fx= alg (abi/VLT-PK-ED25519))
-                                         (match (cs/ed25519-sign-key sec)
-                                           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                                           ((res/Ok sk) (res/Ok (cs/sign-ed25519 sk msg)))))
-                                        ((fx= alg (abi/VLT-PK-ES256))
-                                         (match (p256/p256-sign-key sec)
-                                           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                                           ((res/Ok sk) (p256/sign-p256-der sk msg))))
-                                        (t (res/Err "ERR_ARG: unknown passkey alg")))))
-                          (match sig-r
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok sig-uv)
-                             (let ((ar-uv (vs/make-vaultwebauthnassertresult eid new-sc ad-uv cdj cdh sig-uv)))
-                               (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1))))))))))))))))))
+           (ok-admit (if (null auth) nil
+                       (v2a/os-vlt-v2-passkey-uv1-admit-ok
+                         caller-dom (b2i caller-untrusted) (b2i is-agent) 1
+                         (if meta-ok (ui/VLT-KIND-SITE-PASSKEY) 0)
+                         (b2i cdj-chrome) 1
+                         1 (b2i (vaultuvevidence-unused auth))
+                         (b2i (fx= (vaultuvevidence-boot-id auth) live-boot))
+                         (vaultuvevidence-caller-dom auth)
+                         (vaultuvevidence-lock-ep auth) live-lock-ep
+                         (b2i (cr/ct-eq (vaultuvevidence-rp-hash auth) (cr/sha256 rp)))
+                         (vaultuvevidence-mono-ts auth) now-mono-ms 1 1 0
+                         (b2i (vaultactionrcptv2-valid rcpt)) (b2i (vaultactionrcptv2-unused rcpt))
+                         (vaultactionrcptv2-caller-dom rcpt) (vaultactionrcptv2-token-kind rcpt)
+                         (vaultactionrcptv2-op-mask rcpt) (b2i (vaultactionrcptv2-arg-match rcpt))
+                         (b2i (vaultactionrcptv2-digest-match rcpt)) (b2i (vaultactionrcptv2-boot-eq rcpt))
+                         (b2i (vaultactionrcptv2-lock-ep-eq rcpt)) (b2i (vaultactionrcptv2-disp-ep-eq rcpt))
+                         (b2i (vaultactionrcptv2-dec-match rcpt)) now-mono-ms (vaultactionrcptv2-exp-ms rcpt)))))
+      (cond
+        ((not ok-admit)
+         (res/Err "ERR_PERM: Root V2-6 Passkey UV=1 admit denied"))
+        ;; Atomically burn linear SecretSlot BEFORE opening passkey secret (blocks copied-snapshot replay)!
+        ((not (secret-slot-wipe! (vaultuvevidence-consume-slot uv)))
+         (res/Err "ERR_REPLAY: UV=1 evidence already consumed"))
+        (t
+         (let ((reg-burned (make-vaultuvregistry (vaultuvregistry-pending reg)
+                                                 (del (vaultuvregistry-live-uv reg) uv-id)
+                                                 (put (vaultuvregistry-consumed-uv reg) uv-id t)))
+               (uv-burned (make-vaultuvevidence uv-id (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
+                                                (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-hash uv)
+                                                (vaultuvevidence-mono-ts uv) nil (vaultuvevidence-consume-slot uv))))
+           (match (vs/vlt-store-open-entry sess eid)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pair0)
+              (let ((e0 (cdr pair0)))
+                (if (not (and (equal (abi/vaultplainentry-rp-id e0) rp)
+                              (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id e0) cred-id)))
+                  (res/Err "ERR_PERM: Passkey RP/cred-id mismatch")
+                  (match (vs/vlt-passkey-assert be sess eid rp origin challenge32 cred-id nil rng)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let* ((ar0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                            (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
+                            (old-sc (fx- new-sc 1))
+                            ;; Evaluate Root V2-7 against REAL post-CAS lock-ep, receipt expiry & monotonic clock!
+                            (ok-sign (and (fx<= post-now-mono-ms (vaultactionrcptv2-exp-ms rcpt))
+                                          (v2a/os-vlt-v2-passkey-uv1-sign-ok
+                                            1 (vaultuvevidence-lock-ep uv) post-live-lock-ep
+                                            (vaultuvevidence-mono-ts uv) post-now-mono-ms 1 1 old-sc new-sc))))
+                       (if (not ok-sign)
+                         (res/Err "ERR_PERM: Root V2-7 post-CAS UV=1 sign cut denied")
+                         (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
+                                (cdh (vs/vaultwebauthnassertresult-client-data-hash ar0))
+                                (ad-uv (cat (cr/sha256 rp) (bytes-byte 5) (u32-be new-sc)))
+                                (msg (cat ad-uv cdh))
+                                (alg (abi/vaultplainentry-passkey-alg e0))
+                                (sec (abi/vaultplainentry-secret e0))
+                                (sig-r (cond
+                                         ((fx= alg (abi/VLT-PK-ED25519))
+                                          (match (cs/ed25519-sign-key sec)
+                                            ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                                            ((res/Ok sk) (res/Ok (cs/sign-ed25519 sk msg)))))
+                                         ((fx= alg (abi/VLT-PK-ES256))
+                                          (match (p256/p256-sign-key sec)
+                                            ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                                            ((res/Ok sk) (p256/sign-p256-der sk msg))))
+                                         (t (res/Err "ERR_ARG: unknown passkey alg")))))
+                           (match sig-r
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok sig-uv)
+                              (let ((ar-uv (vs/make-vaultwebauthnassertresult eid new-sc ad-uv cdj cdh sig-uv)))
+                                (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1)))))))))))))))))))
 
-  ;; Slim Ed25519-only split-cut UV=1 (flags=0x05) Passkey assertion (zero P-256 comb table for T3-Wasm!).
+  ;; Slim Ed25519-only split-cut UV=1 (flags=0x05) Passkey assertion (restores V2C-07 pre-decryption check!).
   (def vlt-hw-passkey-assert-uv1-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
                                           (reg VaultUvRegistry) (eid i64)
                                           (caller-dom i64) (caller-untrusted bool) (is-agent bool)
@@ -793,37 +834,46 @@
                                           (post-live-lock-ep i64) (post-now-mono-ms i64)
                                           (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result VaultUv1AssertOut str)
-    (match (vlt-hw-consume-rp-uv reg caller-dom caller-untrusted is-agent rp-id cdj-chrome uv rcpt
-             live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms)
-      ((res/Err e) (res/Err e))
-      ((res/Ok burned)
-       (let ((uv-burned (car burned)) (reg-burned (cdr burned)))
-         (match (vs/vlt-store-open-entry sess eid)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pair0)
-            (let ((e0 (cdr pair0)))
-              (if (not (and (equal (abi/vaultplainentry-rp-id e0) rp-id)
-                            (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id e0) cred-id)
-                            (fx= (abi/vaultplainentry-passkey-alg e0) (abi/VLT-PK-ED25519))))
-                (res/Err "ERR_PERM: Passkey RP/cred-id/alg mismatch")
-                (match (vs/vlt-passkey-assert-ed25519 be sess eid rp-id origin challenge32 cred-id nil rng)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok pr)
-                   (let* ((ar0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
-                          (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
-                          (old-sc (fx- new-sc 1))
-                          (ok-sign (v2a/os-vlt-v2-passkey-uv1-sign-ok
-                                     1 (vaultuvevidence-lock-ep uv) post-live-lock-ep
-                                     (vaultuvevidence-mono-ts uv) post-now-mono-ms 1 1 old-sc new-sc)))
-                     (if (not ok-sign)
-                       (res/Err "ERR_PERM: Root V2-7 post-CAS UV=1 sign cut denied")
-                       (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
-                              (cdh (vs/vaultwebauthnassertresult-client-data-hash ar0))
-                              (ad-uv (cat (cr/sha256 rp-id) (bytes-byte 5) (u32-be new-sc))))
-                         (match (cs/ed25519-sign-key (abi/vaultplainentry-secret e0))
-                           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+    (let* ((rp (bytes-ascii-downcase rp-id))
+           ;; V2C-07: Check non-secret entry summary kind BEFORE burning UV or opening any entry!
+           (dir-r (vs/vlt-store-list-entries sess))
+           (meta-m (match dir-r ((res/Err _e) nil) ((res/Ok rows) (find-summary rows eid))))
+           (meta-ok (and (not (null meta-m))
+                         (fx= (ui/vaultentrysummary-cred-kind meta-m) (ui/VLT-KIND-SITE-PASSKEY)))))
+      (if (not meta-ok)
+        (res/Err "ERR_PERM: Root V2-6 Passkey UV=1 admit denied (entry is not CRED-SITE-PASSKEY)")
+        (match (vlt-hw-consume-rp-uv reg caller-dom caller-untrusted is-agent rp cdj-chrome uv rcpt
+                 live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms)
+          ((res/Err e) (res/Err e))
+          ((res/Ok burned)
+           (let ((uv-burned (car burned)) (reg-burned (cdr burned)))
+             (match (vs/vlt-store-open-entry sess eid)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pair0)
+                (let ((e0 (cdr pair0)))
+                  (if (not (and (equal (abi/vaultplainentry-rp-id e0) rp)
+                                (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id e0) cred-id)
+                                (fx= (abi/vaultplainentry-passkey-alg e0) (abi/VLT-PK-ED25519))))
+                    (res/Err "ERR_PERM: Passkey RP/cred-id/alg mismatch")
+                    (match (vs/vlt-passkey-assert-ed25519 be sess eid rp origin challenge32 cred-id nil rng)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr)
+                       (let* ((ar0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                              (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
+                              (old-sc (fx- new-sc 1))
+                              (ok-sign (and (fx<= post-now-mono-ms (vaultactionrcptv2-exp-ms rcpt))
+                                            (v2a/os-vlt-v2-passkey-uv1-sign-ok
+                                              1 (vaultuvevidence-lock-ep uv) post-live-lock-ep
+                                              (vaultuvevidence-mono-ts uv) post-now-mono-ms 1 1 old-sc new-sc))))
+                         (if (not ok-sign)
+                           (res/Err "ERR_PERM: Root V2-7 post-CAS UV=1 sign cut denied")
+                           (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
+                                  (cdh (vs/vaultwebauthnassertresult-client-data-hash ar0))
+                                  (ad-uv (cat (cr/sha256 rp) (bytes-byte 5) (u32-be new-sc))))
+                             (match (cs/ed25519-sign-key (abi/vaultplainentry-secret e0))
+                               ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
                            ((res/Ok sk)
                             (let ((ar-uv (vs/make-vaultwebauthnassertresult eid new-sc ad-uv cdj cdh
                                            (cs/sign-ed25519 sk (cat ad-uv cdh)))))
-                              (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1))))))))))))))))))
+                              (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1))))))))))))))))))))
 )
