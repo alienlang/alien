@@ -46,8 +46,8 @@
                (t (let (((empty (!map (pair int int) i64)) (map)))
                     (r/Ok (code-loop ids other (fx> q 0) n 0 0 empty (i64-vec-make n 0)))))))))))
 
-  ;; Multiply each influence or instrument column by the residuals (SIMD lane products, as row-major scores).
-  (def- score-cols ((x (vec f64-vec)) (u f64-vec) (j i64) (out (list f64-vec))) -> (vec f64-vec)
+  ;; Multiply each influence or instrument column by borrowed residuals u (SIMD lane products).
+  (def- score-cols ((x (vec f64-vec)) (u &f64-vec) (j i64) (out (list f64-vec))) -> (vec f64-vec)
     (if (fx= j (len x)) (apply vec (reverse out))
       (score-cols x u (fx+ j 1) (cons (f64-vec-mul (at x j) u) out))))
 
@@ -167,9 +167,8 @@
                 ((w !f64-vec) (put out p v)))
            (hac-loop s n k lag a (fx+ b 1) (if (fx= p q) w (put w q v)))))))
 
-  ;; Select the meat estimator after all requested workspaces and labels are checked. Each column holds one
-  ;; influence or instrument direction over the n observations.
-  (def- (cov-checked a) ((x (vec f64-vec)) (u f64-vec) (n i64) (k i64) (df i64) (mode sym) (lag i64)
+  ;; Select the meat estimator after all requested workspaces and labels are checked, borrowing u.
+  (def- (cov-checked a) ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64) (df i64) (mode sym) (lag i64)
                          (a i64-vec) (b i64-vec) (lim a)) -> (r/Result f64-vec str)
     (if (eq mode 'iid)
       (match (gram x k)
@@ -216,18 +215,19 @@
       ((r/Err err) (r/Err err))
       ((r/Ok c) (if (m/f64-vec-all-finite-p c) (r/Ok c) (r/Err "econ: nonfinite covariance")))))
 
-  ;; econ-covariance with the k influence directions given as columns of n lanes (same values and errors as
-  ;; the row-major form, without its transpose). Every estimator turns a NaN or infinite score into an error
-  ;; (non-finite scores, group sums or products, or a non-finite iid scale), so the inputs are scanned only when it
-  ;; fails, to report invalid inputs ahead of the estimator's own error.
-  (def (econ-covariance-cols a) ((x (vec f64-vec)) (u f64-vec) (k int) (df int) (mode sym) (lag int)
+  ;; Checks finiteness of a borrowed f64-vec without consuming uniqueness (used only on failure paths).
+  (def- vec-finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (vec-finite-b? v (fx+ i 1) n)))))
+
+  ;; econ-covariance with k influence directions given as columns and borrowed residual vector u.
+  (def (econ-covariance-cols a) ((x (vec f64-vec)) (u &f64-vec) (k int) (df int) (mode sym) (lag int)
                                  (clusters i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (let ((n (len u)))
       (if (and (fixnump k) (fixnump df) (fixnump lag) (fx> df 0) (fx<= df n)
                (econ-cov-inputs? n k mode lag clusters other lim) (fx= (len x) k) (cols-len? x n 0))
         (match (checked-result (cov-checked x u n k df mode lag clusters other lim))
           ((r/Ok v) (r/Ok v))
-          ((r/Err err) (if (and (cols-finite? x 0) (m/f64-vec-all-finite-p u)) (r/Err err)
+          ((r/Err err) (if (and (cols-finite? x 0) (vec-finite-b? u 0 n)) (r/Err err)
                          (r/Err "econ: invalid covariance inputs"))))
         (r/Err "econ: invalid covariance inputs"))))
 
