@@ -107,7 +107,9 @@
                           "lib/os_vault_store_v2.aln"
                           "lib/os_vault_sync_relay.aln"
                           "lib/os_vault_kvm_tpm_bridge.aln"
-                          "lib/os_vault_browser_v18.aln"))
+                          "lib/os_vault_browser_v18.aln"
+                          "lib/os_vault_pq_access.aln"
+                          "lib/os_vault_pq_sync.aln"))
          (caps-mods (list "lib/os_vault_import.aln"
                           "lib/os_vault_lease.aln"
                           "lib/os_vault_broker.aln"
@@ -126,9 +128,17 @@
          (b6 (check-zero-vault-entry b5 "lib/os_net_t1_tls_loop.aln" "T1-TLS"))
          (b7 (check-zero-vault-entry b6 "lib/os_net_core_t1.aln" "T1-UDP"))
          (b8 (check-zero-vault-entry b7 "examples/alien_browser/browser_wasm_web.aln" "Browser-Cold"))
-         ;; Verify os_vault_access.aln has strictly zero imports.
+         ;; Verify v1 cold vaultd_wasm.aln has ZERO transitive PQ (os_vault_pq_*, crypto_mlkem, crypto_mldsa) closure!
+         (v1-vis (closure-bfs (extract-imports-loop (s/split-lines (read-file "examples/alien_os/desktop/vaultd_wasm.aln")) nil) nil))
+         (v1-no-pq (and (not (in-list-p "os_vault_pq_access" v1-vis))
+                        (not (in-list-p "os_vault_pq_sync" v1-vis))
+                        (not (in-list-p "crypto_mlkem" v1-vis))
+                        (not (in-list-p "crypto_mldsa" v1-vis))))
+         (b8b (chk b8 v1-no-pq "vaultd_wasm.aln has 0 transitive PQ (os_vault_pq_*/mlkem/mldsa) imports"))
+         ;; Verify os_vault_access.aln & os_vault_pq_access.aln both have strictly zero imports.
          (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_access.aln")) nil))
-         (b9 (chk b8 (null va-imps) "lib/os_vault_access.aln has zero imports"))
+         (pq-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_pq_access.aln")) nil))
+         (b9 (chk b8b (and (null va-imps) (null pq-imps)) "lib/os_vault_access.aln & lib/os_vault_pq_access.aln have zero imports"))
          ;; Verify alien_key UI ABI has zero crypto / codec imports.
          (ui-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_ui_abi.aln")) nil))
          (b10 (chk b9 (and (fx= (len ui-imps) 1) (equal (car ui-imps) "result"))

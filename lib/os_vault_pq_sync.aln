@@ -1,0 +1,903 @@
+;;; lib/os_vault_pq_sync.aln -- AlienKey v2.1 Post-Quantum Hybrid Sync Engine (`AOSVLTSYNC2`).
+;;;
+;;; Strictly read-only composition over crypto-owned `lib/crypto_mlkem.aln` (FIPS 203 ML-KEM-768),
+;;; `lib/crypto_mldsa.aln` (FIPS 204 ML-DSA-65), `lib/crypto.aln`, and `lib/crypto_safe.aln`.
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, 0 B cold delta on Stage-1/T0/T1/v1-vaultd.
+;;; Specification: docs/ALIEN-OS-VAULT-V2-PQ-DESIGN.md (Approved v9.1).
+
+(module os_vault_pq_sync
+  (import result :as res)
+  (import crypto :as cr)
+  (import crypto_safe :as cs)
+  (import crypto_mlkem :as kem)
+  (import crypto_mldsa :as dsa)
+  (import os_vault_pq_access :as pqa)
+  (import os_vault_hw_uv :as vhw)
+
+  (export
+    AOSVLTSYNC2-CTRL-MAGIC AOSVLTSYNC2-MAX-ENVELOPE AOSVLTSYNC2-MAX-MSG
+    VaultPqMemberPop make-vaultpqmemberpop
+    VaultPqMember make-vaultpqmember
+    vaultpqmember-dev-id vaultpqmember-ed-pk vaultpqmember-x-pk
+    vaultpqmember-mldsa-pk vaultpqmember-mlkem-ek vaultpqmember-slot-quota vaultpqmember-pop
+    VaultPqDeviceKeys make-vaultpqdevicekeys
+    vaultpqdevicekeys-dev-id vaultpqdevicekeys-member
+    VaultPqTombstone make-vaultpqtombstone vaultpqtombstone-dev-id
+    VaultPqEpochWrap make-vaultpqepochwrap
+    vaultpqepochwrap-dev-id vaultpqepochwrap-eph-pk vaultpqepochwrap-kem-ct-hash
+    vaultpqepochwrap-kem-ct vaultpqepochwrap-nonce12 vaultpqepochwrap-wrapped-ek
+    VaultPqSigEntry make-vaultpqsigentry
+    vaultpqsigentry-signer-id vaultpqsigentry-sig-ed vaultpqsigentry-sig-mldsa
+    VaultPqEpochCtrl make-vaultpqepochctrl
+    vaultpqepochctrl-vault-uuid vaultpqepochctrl-epoch vaultpqepochctrl-parent-epoch
+    vaultpqepochctrl-min-sync-epoch vaultpqepochctrl-parent-digest vaultpqepochctrl-pq-enforced
+    vaultpqepochctrl-key-commit vaultpqepochctrl-proposer-id vaultpqepochctrl-members
+    vaultpqepochctrl-enrollment-frozen vaultpqepochctrl-tombstones
+    vaultpqepochctrl-overflow-chain vaultpqepochctrl-wraps
+    vaultpqepochctrl-proposer-sig vaultpqepochctrl-ctrl-digest vaultpqepochctrl-body-bytes
+    VaultPqState make-vaultpqstate
+    vaultpqstate-vault-uuid vaultpqstate-epoch vaultpqstate-min-sync-epoch
+    vaultpqstate-has-pq-keys vaultpqstate-pq-enforced vaultpqstate-enrollment-frozen
+    vaultpqstate-sync-halted vaultpqstate-ckpt-epoch vaultpqstate-ckpt-digest
+    vaultpqstate-ctrl-digest vaultpqstate-key-commit vaultpqstate-members
+    vaultpqstate-tombstones vaultpqstate-overflow-chain vaultpqstate-sender-msg-count
+    vaultpqstate-has-voted vaultpqstate-last-voted-epoch vaultpqstate-last-voted-digest
+    VaultPqDataFrame make-vaultpqdataframe
+    vaultpqdataframe-epoch vaultpqdataframe-sender-id vaultpqdataframe-dev-seq
+    vaultpqdataframe-ct
+    vlt-pq-device-keygen
+    vlt-pq-verify-member-pop
+    vlt-pq-compute-key-commit
+    vlt-pq-wrap-epoch-key
+    vlt-pq-unwrap-epoch-key
+    vlt-pq-envelope-bytes-estimate
+    vlt-pq-genesis
+    vlt-pq-propose-epoch
+    vlt-pq-cast-vote
+    vlt-pq-accept-epoch
+    vlt-pq-seal-data-frame
+    vlt-pq-open-data-frame
+    vlt-pq-record-fork-halt
+    vlt-pq-fork-rotate)
+
+  (def AOSVLTSYNC2-CTRL-MAGIC () -> str (cat "AOSVLTSYNC2-CTRL" (bytes-byte 0)))
+  (def AOSVLTSYNC2-MAX-ENVELOPE () -> i64 262144)
+  (def AOSVLTSYNC2-MAX-MSG () -> i64 2147483648)
+
+  (struct VaultPqMemberPop (sig-ed str) (sig-mldsa str))
+
+  (struct VaultPqMember
+    (dev-id str) (ed-pk str) (x-pk str) (mldsa-pk str) (mlkem-ek str)
+    (slot-quota i64) (pop VaultPqMemberPop))
+
+  (struct VaultPqDeviceKeys
+    (dev-id str) (ed-sk32 str) (x-sk32 str) (mldsa-xi32 str) (mlkem-dk str)
+    (member VaultPqMember))
+
+  (struct VaultPqTombstone
+    (dev-id str) (ed-pk str) (x-pk str) (mldsa-pk-sha str) (mlkem-ek-sha str))
+
+  (struct VaultPqEpochWrap
+    (dev-id str) (eph-pk str) (kem-ct-hash str) (kem-ct str) (nonce12 str) (wrapped-ek str))
+
+  (struct VaultPqSigEntry (signer-id str) (sig-ed str) (sig-mldsa str))
+
+  (struct VaultPqEpochCtrl
+    (vault-uuid str) (epoch i64) (parent-epoch i64) (min-sync-epoch i64)
+    (parent-digest str) (pq-enforced bool) (key-commit str) (proposer-id str)
+    (members (list VaultPqMember)) (enrollment-frozen bool)
+    (tombstones (list VaultPqTombstone)) (overflow-chain str)
+    (wraps (list VaultPqEpochWrap)) (proposer-sig VaultPqSigEntry)
+    (ctrl-digest str) (body-bytes str))
+
+  (struct VaultPqState
+    (vault-uuid str) (my-keys VaultPqDeviceKeys)
+    (epoch i64) (min-sync-epoch i64) (has-pq-keys bool) (pq-enforced bool)
+    (enrollment-frozen bool) (sync-halted bool)
+    (ckpt-epoch i64) (ckpt-digest str) (ctrl-digest str)
+    (key-commit str) (epoch-key32 str)
+    (members (list VaultPqMember)) (tombstones (list VaultPqTombstone)) (overflow-chain str)
+    (sender-msg-count i64) (has-voted bool) (last-voted-epoch i64) (last-voted-digest str))
+
+  (struct VaultPqDataFrame
+    (magic str) (vault-uuid str) (epoch i64) (ctrl-digest str) (key-commit str)
+    (pq-enforced bool) (sender-id str) (dev-seq i64) (hlc-ms i64) (op-kind i64)
+    (entry-uid str) (nonce12 str) (ct str) (sig-ed str))
+
+  (def- b2i ((b bool)) -> i64 (if b 1 0))
+  (def- u16-le ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u64-le ((v i64)) -> str (bytes-u64 v))
+  (def- zero32 () -> str (cat "0000000000000000" "0000000000000000"))
+
+  (def- str-lt-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) (fx< (len a) (len b)))
+          ((fx< (byte a i) (byte b i)) t)
+          ((fx> (byte a i) (byte b i)) nil)
+          (t (str-lt-loop a b (fx+ i 1) n))))
+
+  (def- str-lt ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (if (fx< (len a) (len b)) (len a) (len b))))
+
+  (def- rng-exact ((rng (fn (i64 str) (res/Result str str))) (n i64) (lbl str)) -> (res/Result str str)
+    (match (rng n lbl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b) (if (fx= (len b) n) (res/Ok b) (res/Err "ERR_RNG: short RNG draw")))))
+
+  (def- rcpt-ok-p ((r vhw/VaultActionRcptV2) (now-ms i64)) -> bool
+    (and (vhw/vaultactionrcptv2-valid r) (vhw/vaultactionrcptv2-unused r)
+         (fx= (vhw/vaultactionrcptv2-caller-dom r) 18) (fx= (vhw/vaultactionrcptv2-token-kind r) 7)
+         (fx= (vhw/vaultactionrcptv2-op-mask r) 4096) (vhw/vaultactionrcptv2-arg-match r)
+         (vhw/vaultactionrcptv2-digest-match r) (vhw/vaultactionrcptv2-boot-eq r)
+         (vhw/vaultactionrcptv2-lock-ep-eq r) (vhw/vaultactionrcptv2-disp-ep-eq r)
+         (vhw/vaultactionrcptv2-dec-match r) (fx<= now-ms (vhw/vaultactionrcptv2-exp-ms r))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Device Hybrid Identity Keygen & Dual Proof-of-Possession (Ed25519 + ML-DSA-65)
+  ;; ---------------------------------------------------------------------------
+  (def- pop-digest ((uuid str) (dev-id str) (ed-pk str) (x-pk str) (dsa-pk str) (kem-ek str)) -> str
+    (cr/sha256 (cat "AOSVLTSYNC2-POP" (bytes-byte 0) uuid dev-id ed-pk x-pk
+                    (cr/sha256 dsa-pk) (cr/sha256 kem-ek))))
+
+  (def vlt-pq-verify-member-pop ((uuid str) (m VaultPqMember)) -> bool
+    (let* ((ed-pk (vaultpqmember-ed-pk m))
+           (x-pk (vaultpqmember-x-pk m))
+           (dsa-pk (vaultpqmember-mldsa-pk m))
+           (kem-ek (vaultpqmember-mlkem-ek m))
+           (pop (vaultpqmember-pop m)))
+      (if (or (not (fx= (len (vaultpqmember-dev-id m)) 16))
+              (not (fx= (len ed-pk) 32)) (not (fx= (len x-pk) 32))
+              (not (fx= (len dsa-pk) 1952)) (not (fx= (len kem-ek) 1184))
+              (not (fx= (len (vaultpqmemberpop-sig-ed pop)) 64))
+              (not (fx= (len (vaultpqmemberpop-sig-mldsa pop)) 3309))
+              (not (kem/mlkem768-check-ek kem-ek)))
+        nil
+        (let ((pmsg (pop-digest uuid (vaultpqmember-dev-id m) ed-pk x-pk dsa-pk kem-ek)))
+          (match (cs/ed25519-verify-key ed-pk)
+            ((res/Err _e) nil)
+            ((res/Ok vk)
+             (and (cs/verify-ed25519 vk (cat "AOSVLTSYNC2-POP-ED" (bytes-byte 0) pmsg)
+                                     (vaultpqmemberpop-sig-ed pop))
+                  (dsa/mldsa-verify 65 dsa-pk pmsg "AOSVLTSYNC2-POP-V1"
+                                    (vaultpqmemberpop-sig-mldsa pop)))))))))
+
+  (def vlt-pq-device-keygen ((uuid str) (dev-id str) (quota i64)
+                             (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultPqDeviceKeys str)
+    (cond
+      ((not (fx= (len uuid) 16)) (res/Err "ERR_ARG: vault-uuid must be 16 B"))
+      ((not (fx= (len dev-id) 16)) (res/Err "ERR_ARG: dev-id must be 16 B"))
+      ((or (fx< quota 0) (fx> quota 192)) (res/Err "ERR_ARG: slot-quota out of 0..192"))
+      (t
+       (match (rng-exact rng 32 (cat "pq-kg-ed:" uuid ":" dev-id))
+         ((res/Err e) (res/Err e))
+         ((res/Ok ed-sk)
+          (match (rng-exact rng 32 (cat "pq-kg-x:" uuid ":" dev-id))
+            ((res/Err e) (res/Err e))
+            ((res/Ok x-sk)
+             (match (rng-exact rng 32 (cat "pq-kg-dsa:" uuid ":" dev-id))
+               ((res/Err e) (res/Err e))
+               ((res/Ok dsa-xi)
+                (match (rng-exact rng 64 (cat "pq-kg-kem:" uuid ":" dev-id))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok kem-seed)
+                   (match (rng-exact rng 32 (cat "pq-kg-pop-rnd:" uuid ":" dev-id))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pop-rnd)
+                      (match (cs/ed25519-sign-key ed-sk)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok esk)
+                         (let ((ed-pk (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of esk))))
+                           (match (cr/x25519-base x-sk)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok x-pk)
+                              (match (dsa/mldsa-keygen 65 dsa-xi)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok dkp)
+                                 (match (kem/mlkem768-keygen-seed kem-seed)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok kkp)
+                                    (let* ((dsa-pk (dsa/keypair-pk dkp))
+                                           (kem-ek (kem/kemkeys-ek kkp))
+                                           (kem-dk (kem/kemkeys-dk kkp))
+                                           (pmsg (pop-digest uuid dev-id ed-pk x-pk dsa-pk kem-ek))
+                                           (s-ed (cs/sign-ed25519 esk (cat "AOSVLTSYNC2-POP-ED" (bytes-byte 0) pmsg))))
+                                      (match (dsa/mldsa-sign 65 dsa-xi pmsg "AOSVLTSYNC2-POP-V1" pop-rnd)
+                                        ((res/Err e) (res/Err e))
+                                        ((res/Ok s-dsa)
+                                         (let ((mem (make-vaultpqmember dev-id ed-pk x-pk dsa-pk kem-ek quota
+                                                      (make-vaultpqmemberpop s-ed s-dsa))))
+                                           (if (not (vlt-pq-verify-member-pop uuid mem))
+                                             (res/Err "ERR_CRYPTO: generated PoP failed self-check")
+                                             (res/Ok (make-vaultpqdevicekeys dev-id ed-sk x-sk dsa-xi kem-dk mem)))))))))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Dual-PRF Hybrid Epoch Wrap (ML-KEM-768 + X25519) & 32-Byte Key Commitment
+  ;; ---------------------------------------------------------------------------
+  (def vlt-pq-compute-key-commit ((ek32 str) (uuid str) (ep i64)) -> (res/Result str str)
+    (if (or (not (fx= (len ek32) 32)) (not (fx= (len uuid) 16)) (fx< ep 0))
+      (res/Err "ERR_ARG: invalid key-commit inputs")
+      (let ((salt (cr/sha256 (cat "AOSVLTSYNC2-KC-SALT" (bytes-byte 0) uuid (u64-le ep))))
+            (info (cat "AOSVLTSYNC2-KEYCOMMIT" (bytes-byte 0) uuid (u64-le ep))))
+        (cr/hkdf-sha256 salt ek32 info 32))))
+
+  (def- wrap-info ((uuid str) (ep i64) (dev-id str) (eph-pk str) (x-pk str) (ct-hash str) (ek-hash str)) -> str
+    (cat "AOSVLTSYNC2-HYBRID-WRAP" (bytes-byte 0) uuid (u64-le ep) dev-id eph-pk x-pk ct-hash ek-hash))
+
+  (def- wrap-aad ((uuid str) (ep i64) (dev-id str) (kc str) (ct-hash str) (eph-pk str)) -> str
+    (cat "AOSVLTSYNC2-EWRAP-AAD" (bytes-byte 0) uuid (u64-le ep) dev-id kc ct-hash eph-pk))
+
+  (def vlt-pq-wrap-epoch-key ((uuid str) (ep i64) (m VaultPqMember) (ek32 str) (key-commit str)
+                              (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultPqEpochWrap str)
+    (let ((did (vaultpqmember-dev-id m)) (xpk (vaultpqmember-x-pk m)) (kek (vaultpqmember-mlkem-ek m)))
+      (cond
+        ((or (fx< ep 0) (fx>= ep (pqa/PQ-MAX-EP))) (res/Err "ERR_ARG: epoch out of range"))
+        ((or (not (fx= (len xpk) 32)) (not (fx= (len kek) 1184)) (not (kem/mlkem768-check-ek kek)))
+         (res/Err "ERR_CRYPTO: recipient PQ/X25519 key invalid"))
+        ((or (not (fx= (len ek32) 32)) (not (fx= (len key-commit) 32)))
+         (res/Err "ERR_ARG: bad epoch key or commitment"))
+        (t
+         (match (rng-exact rng 32 (cat "pq-wrap-eph:" uuid ":" (u64-le ep) ":" did))
+           ((res/Err e) (res/Err e))
+           ((res/Ok eph-sk)
+            (match (rng-exact rng 32 (cat "pq-wrap-kem:" uuid ":" (u64-le ep) ":" did))
+              ((res/Err e) (res/Err e))
+              ((res/Ok kem-m)
+               (match (rng-exact rng 12 (cat "pq-wrap-n:" uuid ":" (u64-le ep) ":" did))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok n12)
+                  (match (cr/x25519-base eph-sk)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok eph-pk)
+                     (match (cr/x25519 eph-sk xpk)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ss-x)
+                        (match (kem/mlkem768-encaps-internal kek kem-m)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok ke)
+                           (let* ((kct (kem/kemenc-ct ke))
+                                  (ss-m (kem/kemenc-ss ke))
+                                  (ct-h (cr/sha256 kct))
+                                  (info (wrap-info uuid ep did eph-pk xpk ct-h (cr/sha256 kek))))
+                             ;; Dual-PRF HKDF-Extract(salt=ss_mlkem, ikm=ss_x25519) + transcript-bound Expand!
+                             (match (cr/hkdf-sha256 ss-m ss-x info 32)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok wk32)
+                                (match (cs/gcm-siv256-slot-key wk32)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok wslot)
+                                   (let* ((aad (wrap-aad uuid ep did key-commit ct-h eph-pk))
+                                          (ct-r (cs/gcm-siv256-slot-seal wslot n12 aad ek32))
+                                          (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
+                                     (match ct-r
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok wek)
+                                        (res/Ok (make-vaultpqepochwrap did eph-pk ct-h kct n12 wek))))))))))))))))))))))))))
+
+  ;; Receiver unwrap:
+  ;;  - Checks pre-crypto sha256(kem_ct) == kem_ct_hash -> transient non-latching ERR_FRAME on relay tamper!
+  ;;  - Checks lengths, dual-PRF unwrap, wipes SecretSlot on ALL exits, checks Root PQ-1 + key_commit -> uniform ERR_AUTH!
+  (def vlt-pq-unwrap-epoch-key ((uuid str) (ep i64) (my VaultPqDeviceKeys)
+                                (wr VaultPqEpochWrap) (expected-kc str))
+      -> (res/Result str str)
+    (let* ((did (vaultpqdevicekeys-dev-id my))
+           (mem (vaultpqdevicekeys-member my))
+           (eph-pk (vaultpqepochwrap-eph-pk wr))
+           (ct-h (vaultpqepochwrap-kem-ct-hash wr))
+           (kct (vaultpqepochwrap-kem-ct wr))
+           (n12 (vaultpqepochwrap-nonce12 wr))
+           (wek (vaultpqepochwrap-wrapped-ek wr)))
+      (cond
+        ((not (equal (vaultpqepochwrap-dev-id wr) did)) (res/Err "ERR_FRAME: wrap dev_id mismatch"))
+        ((not (cr/ct-eq (cr/sha256 kct) ct-h)) (res/Err "ERR_FRAME: attachment hash mismatch"))
+        ((or (not (fx= (len eph-pk) 32)) (not (fx= (len kct) 1088))
+             (not (fx= (len n12) 12)) (not (fx= (len wek) 48))
+             (not (fx= (len expected-kc) 32)))
+         (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+        (t
+         (match (cr/x25519 (vaultpqdevicekeys-x-sk32 my) eph-pk)
+           ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+           ((res/Ok ss-x)
+            (match (kem/mlkem768-decaps (vaultpqdevicekeys-mlkem-dk my) kct)
+              ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+              ((res/Ok ss-m)
+               (let ((info (wrap-info uuid ep did eph-pk (vaultpqmember-x-pk mem)
+                                      ct-h (cr/sha256 (vaultpqmember-mlkem-ek mem)))))
+                 (match (cr/hkdf-sha256 ss-m ss-x info 32)
+                   ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                   ((res/Ok wk32)
+                    (match (cs/gcm-siv256-slot-key wk32)
+                      ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                      ((res/Ok wslot)
+                       (let* ((aad (wrap-aad uuid ep did expected-kc ct-h eph-pk))
+                              (pt-r (cs/gcm-siv256-slot-open wslot n12 aad wek))
+                              (_w (cs/gcm-siv256-slot-key-wipe! wslot)))
+                         (match pt-r
+                           ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                           ((res/Ok ek)
+                            (match (vlt-pq-compute-key-commit ek uuid ep)
+                              ((res/Err _e) (res/Err "ERR_AUTH: hybrid wrap unwrap failed"))
+                              ((res/Ok got-kc)
+                               (let ((kc-ok (b2i (cr/ct-eq got-kc expected-kc))))
+                                 (if (pqa/os-vlt-pq-wrap-ok
+                                       ep 1 0 (len eph-pk) 1 (b2i (kem/mlkem768-check-ek (vaultpqmember-mlkem-ek mem)))
+                                       (len kct) (len n12) (len wek) 1 1 kc-ok)
+                                   (res/Ok ek)
+                                   (res/Err "ERR_AUTH: hybrid wrap unwrap failed")))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Canonical Sorting, Tombstone Overflow Folding, & 142-B Header Body Codec
+  ;; ---------------------------------------------------------------------------
+  (def- ins-mem ((m VaultPqMember) (xs (list VaultPqMember))) -> (list VaultPqMember)
+    (cond ((null xs) (list m))
+          ((str-lt (vaultpqmember-dev-id m) (vaultpqmember-dev-id (car xs))) (cons m xs))
+          (t (cons (car xs) (ins-mem m (cdr xs))))))
+
+  (def- sort-mems ((xs (list VaultPqMember))) -> (list VaultPqMember)
+    (if (null xs) nil (ins-mem (car xs) (sort-mems (cdr xs)))))
+
+  (def- ins-tomb ((tb VaultPqTombstone) (xs (list VaultPqTombstone))) -> (list VaultPqTombstone)
+    (cond ((null xs) (list tb))
+          ((str-lt (vaultpqtombstone-dev-id tb) (vaultpqtombstone-dev-id (car xs))) (cons tb xs))
+          (t (cons (car xs) (ins-tomb tb (cdr xs))))))
+
+  (def- sort-tombs ((xs (list VaultPqTombstone))) -> (list VaultPqTombstone)
+    (if (null xs) nil (ins-tomb (car xs) (sort-tombs (cdr xs)))))
+
+  (def- ins-wrap ((w VaultPqEpochWrap) (xs (list VaultPqEpochWrap))) -> (list VaultPqEpochWrap)
+    (cond ((null xs) (list w))
+          ((str-lt (vaultpqepochwrap-dev-id w) (vaultpqepochwrap-dev-id (car xs))) (cons w xs))
+          (t (cons (car xs) (ins-wrap w (cdr xs))))))
+
+  (def- sort-wraps ((xs (list VaultPqEpochWrap))) -> (list VaultPqEpochWrap)
+    (if (null xs) nil (ins-wrap (car xs) (sort-wraps (cdr xs)))))
+
+  (def- mem-to-tomb ((m VaultPqMember)) -> VaultPqTombstone
+    (make-vaultpqtombstone (vaultpqmember-dev-id m) (vaultpqmember-ed-pk m) (vaultpqmember-x-pk m)
+                           (cr/sha256 (vaultpqmember-mldsa-pk m)) (cr/sha256 (vaultpqmember-mlkem-ek m))))
+
+  (def- tomb-bytes ((tb VaultPqTombstone)) -> str
+    (cat (vaultpqtombstone-dev-id tb) (vaultpqtombstone-ed-pk tb) (vaultpqtombstone-x-pk tb)
+         (vaultpqtombstone-mldsa-pk-sha tb) (vaultpqtombstone-mlkem-ek-sha tb)))
+
+  (def- tombs-concat ((ts (list VaultPqTombstone)) (acc (list str))) -> str
+    (if (null ts) (bytes-concat (reverse acc))
+      (tombs-concat (cdr ts) (cons (tomb-bytes (car ts)) acc))))
+
+  (def- tombs-root ((ts (list VaultPqTombstone)) (ovf str)) -> str
+    (cr/sha256 (cat "AOSVLTSYNC2-TOMBS" (bytes-byte 0) (u16-le (len ts)) (tombs-concat ts nil) ovf)))
+
+  (def- mem-bytes ((m VaultPqMember)) -> str
+    ;; Fixed 148 B: 16 + 32 + 32 + 32 + 32 + 4 = 148 B.
+    (cat (vaultpqmember-dev-id m) (vaultpqmember-ed-pk m) (vaultpqmember-x-pk m)
+         (cr/sha256 (vaultpqmember-mldsa-pk m)) (cr/sha256 (vaultpqmember-mlkem-ek m))
+         (u32-le (vaultpqmember-slot-quota m))))
+
+  (def- mems-concat ((ms (list VaultPqMember)) (acc (list str))) -> str
+    (if (null ms) (bytes-concat (reverse acc))
+      (mems-concat (cdr ms) (cons (mem-bytes (car ms)) acc))))
+
+  (def- wrap-bytes ((w VaultPqEpochWrap)) -> str
+    ;; Fixed 140 B: 16 + 32 + 32 + 12 + 48 = 140 B.
+    (cat (vaultpqepochwrap-dev-id w) (vaultpqepochwrap-eph-pk w) (vaultpqepochwrap-kem-ct-hash w)
+         (vaultpqepochwrap-nonce12 w) (vaultpqepochwrap-wrapped-ek w)))
+
+  (def- wraps-concat ((ws (list VaultPqEpochWrap)) (acc (list str))) -> str
+    (if (null ws) (bytes-concat (reverse acc))
+      (wraps-concat (cdr ws) (cons (wrap-bytes (car ws)) acc))))
+
+  ;; Canonical control body (142 B fixed prefix + 148*active + 67 + 140*wraps).
+  (def- build-ctrl-body ((uuid str) (ep i64) (pep i64) (min-ep i64) (pdig str)
+                         (pq-enf bool) (kc str) (prop-id str) (ms (list VaultPqMember))
+                         (frozen bool) (ts (list VaultPqTombstone)) (ovf str)
+                         (ws (list VaultPqEpochWrap))) -> str
+    (cat (AOSVLTSYNC2-CTRL-MAGIC) uuid (u64-le ep) (u64-le pep) (u64-le min-ep)
+         pdig (bytes-byte (b2i pq-enf)) kc (u16-le (len ms)) (u16-le (len ws))
+         prop-id (mems-concat ms nil)
+         (bytes-byte (b2i frozen)) (u16-le (len ts)) ovf (tombs-root ts ovf)
+         (wraps-concat ws nil)))
+
+  ;; Estimate complete bounded wire envelope size (<= 256 KiB cap for up to 16 members!).
+  (def vlt-pq-envelope-bytes-estimate ((ctrl VaultPqEpochCtrl) (sig-count i64)) -> i64
+    (let ((na (len (vaultpqepochctrl-members ctrl)))
+          (nt (len (vaultpqepochctrl-tombstones ctrl)))
+          (nw (len (vaultpqepochctrl-wraps ctrl))))
+      (fx+ (len (vaultpqepochctrl-body-bytes ctrl))
+           (fx+ (fx* na 6509) (fx+ (fx* nt 144) (fx+ (fx* nw 1088)
+                                                      (fx+ 3373 (fx* sig-count 3389))))))))
+
+  (def- find-mem ((id str) (ms (list VaultPqMember))) -> (? VaultPqMember)
+    (cond ((null ms) nil) ((equal (vaultpqmember-dev-id (car ms)) id) (car ms)) (t (find-mem id (cdr ms)))))
+
+  (def- find-wrap ((id str) (ws (list VaultPqEpochWrap))) -> (? VaultPqEpochWrap)
+    (cond ((null ws) nil) ((equal (vaultpqepochwrap-dev-id (car ws)) id) (car ws)) (t (find-wrap id (cdr ws)))))
+
+  (def- str-in-list ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list x (cdr xs)))))
+
+  ;; Check pairwise uniqueness of all 5 identifiers/key digests across active members + tombstones!
+  (def- check-unique-tombs ((ts (list VaultPqTombstone)) (ids (list str)) (eds (list str))
+                            (xs (list str)) (dsas (list str)) (kems (list str))) -> bool
+    (if (null ts) t
+      (let ((tb (car ts)))
+        (if (or (str-in-list (vaultpqtombstone-dev-id tb) ids)
+                (str-in-list (vaultpqtombstone-ed-pk tb) eds)
+                (str-in-list (vaultpqtombstone-x-pk tb) xs)
+                (str-in-list (vaultpqtombstone-mldsa-pk-sha tb) dsas)
+                (str-in-list (vaultpqtombstone-mlkem-ek-sha tb) kems))
+          nil
+          (check-unique-tombs (cdr ts)
+            (cons (vaultpqtombstone-dev-id tb) ids) (cons (vaultpqtombstone-ed-pk tb) eds)
+            (cons (vaultpqtombstone-x-pk tb) xs) (cons (vaultpqtombstone-mldsa-pk-sha tb) dsas)
+            (cons (vaultpqtombstone-mlkem-ek-sha tb) kems))))))
+
+  (def- check-unique-mems ((ms (list VaultPqMember)) (ts (list VaultPqTombstone))
+                           (ids (list str)) (eds (list str)) (xs (list str))
+                           (dsas (list str)) (kems (list str))) -> bool
+    (if (null ms) (check-unique-tombs ts ids eds xs dsas kems)
+      (let* ((m (car ms))
+             (dh (cr/sha256 (vaultpqmember-mldsa-pk m)))
+             (kh (cr/sha256 (vaultpqmember-mlkem-ek m))))
+        (if (or (str-in-list (vaultpqmember-dev-id m) ids)
+                (str-in-list (vaultpqmember-ed-pk m) eds)
+                (str-in-list (vaultpqmember-x-pk m) xs)
+                (str-in-list dh dsas) (str-in-list kh kems))
+          nil
+          (check-unique-mems (cdr ms) ts
+            (cons (vaultpqmember-dev-id m) ids) (cons (vaultpqmember-ed-pk m) eds)
+            (cons (vaultpqmember-x-pk m) xs) (cons dh dsas) (cons kh kems))))))
+
+  (def- check-all-pops ((uuid str) (ms (list VaultPqMember))) -> bool
+    (if (null ms) t (and (vlt-pq-verify-member-pop uuid (car ms)) (check-all-pops uuid (cdr ms)))))
+
+  (def- sum-quotas ((ms (list VaultPqMember)) (tot i64) (mn i64)) -> (pair i64 i64)
+    (if (null ms) (cons tot mn)
+      (let ((q (vaultpqmember-slot-quota (car ms))))
+        (sum-quotas (cdr ms) (fx+ tot q) (if (fx< q mn) q mn)))))
+
+  (def- count-new-and-changed ((par (list VaultPqMember)) (nxt (list VaultPqMember))
+                               (par-had-pq bool) (ne i64) (kc i64) (cl-ok bool) (imm-ok bool))
+      -> (pair (pair i64 i64) (pair bool bool))
+    (if (null nxt) (cons (cons ne kc) (cons cl-ok imm-ok))
+      (let* ((m (car nxt)) (pm (find-mem (vaultpqmember-dev-id m) par)))
+        (if (null pm)
+          (count-new-and-changed par (cdr nxt) par-had-pq (fx+ ne 1) kc cl-ok imm-ok)
+          (let* ((c-eq (and (equal (vaultpqmember-ed-pk m) (vaultpqmember-ed-pk pm))
+                            (equal (vaultpqmember-x-pk m) (vaultpqmember-x-pk pm))))
+                 (p-eq (and c-eq (equal (vaultpqmember-mldsa-pk m) (vaultpqmember-mldsa-pk pm))
+                            (equal (vaultpqmember-mlkem-ek m) (vaultpqmember-mlkem-ek pm))))
+                 (ch (if (if par-had-pq (not p-eq) (not c-eq)) 1 0)))
+            (count-new-and-changed par (cdr nxt) par-had-pq ne (fx+ kc ch)
+                                   (and cl-ok c-eq) (and imm-ok p-eq)))))))
+
+  (def- collect-removed ((par (list VaultPqMember)) (nxt (list VaultPqMember))
+                         (acc (list VaultPqTombstone))) -> (list VaultPqTombstone)
+    (if (null par) (sort-tombs acc)
+      (let ((pm (car par)))
+        (if (null (find-mem (vaultpqmember-dev-id pm) nxt))
+          (collect-removed (cdr par) nxt (cons (mem-to-tomb pm) acc))
+          (collect-removed (cdr par) nxt acc)))))
+
+  ;; Canonical fill-then-fold multi-member tombstone update in ascending dev_id order!
+  (def- apply-tombs-loop ((rems (list VaultPqTombstone)) (ts (list VaultPqTombstone))
+                          (ovf str) (frz bool)) -> (pair (list VaultPqTombstone) (pair str bool))
+    (if (null rems) (cons (sort-tombs ts) (cons ovf frz))
+      (let ((tb (car rems)))
+        (if (fx< (len ts) (pqa/PQ-MAX-TOMBS))
+          (apply-tombs-loop (cdr rems) (cons tb ts) ovf frz)
+          (let ((ovf1 (cr/sha256 (cat "AOSVLTSYNC2-TOMB-OVF" (bytes-byte 0) ovf (tomb-bytes tb)))))
+            (apply-tombs-loop (cdr rems) ts ovf1 t))))))
+
+  (def- wrap-all-members ((uuid str) (ep i64) (ms (list VaultPqMember)) (ek32 str) (kc str)
+                          (rng (fn (i64 str) (res/Result str str))) (acc (list VaultPqEpochWrap)))
+      -> (res/Result (list VaultPqEpochWrap) str)
+    (if (null ms) (res/Ok (sort-wraps acc))
+      (match (vlt-pq-wrap-epoch-key uuid ep (car ms) ek32 kc rng)
+        ((res/Err e) (res/Err e))
+        ((res/Ok w) (wrap-all-members uuid ep (cdr ms) ek32 kc rng (cons w acc))))))
+
+  ;; Sign ctrl_digest under distinct PROPOSE (role=1) or VOTE (role=2) domain!
+  (def- sign-ctrl ((my VaultPqDeviceKeys) (role i64) (next-pq bool) (cdig str)
+                   (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultPqSigEntry str)
+    (let ((ed-pfx (if (fx= role (pqa/PQ-ROLE-PROPOSE)) "AOSVLTSYNC2-PROPOSE-ED" "AOSVLTSYNC2-VOTE-ED"))
+          (dsa-ctx (if (fx= role (pqa/PQ-ROLE-PROPOSE)) "AOSVLTSYNC2-PROPOSE-V1" "AOSVLTSYNC2-VOTE-V1")))
+      (match (cs/ed25519-sign-key (vaultpqdevicekeys-ed-sk32 my))
+        ((res/Err e) (res/Err e))
+        ((res/Ok esk)
+         (let ((s-ed (cs/sign-ed25519 esk (cat ed-pfx (bytes-byte 0) cdig))))
+           (if (not next-pq)
+             (res/Ok (make-vaultpqsigentry (vaultpqdevicekeys-dev-id my) s-ed ""))
+             (match (rng-exact rng 32 (cat "pq-sig-rnd:" (str role) ":" (vaultpqdevicekeys-dev-id my) ":" cdig))
+               ((res/Err e) (res/Err e))
+               ((res/Ok rnd32)
+                (match (dsa/mldsa-sign 65 (vaultpqdevicekeys-mldsa-xi32 my) cdig dsa-ctx rnd32)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok s-dsa)
+                   (res/Ok (make-vaultpqsigentry (vaultpqdevicekeys-dev-id my) s-ed s-dsa))))))))))))
+
+  ;; Verify one domain-separated signature strictly against finalized parent member `pm` via Root PQ-2!
+  (def- verify-ctrl-sig ((pm VaultPqMember) (role i64) (next-pq bool) (cdig str) (se VaultPqSigEntry)) -> bool
+    (let* ((ed-pfx (if (fx= role (pqa/PQ-ROLE-PROPOSE)) "AOSVLTSYNC2-PROPOSE-ED" "AOSVLTSYNC2-VOTE-ED"))
+           (dsa-ctx (if (fx= role (pqa/PQ-ROLE-PROPOSE)) "AOSVLTSYNC2-PROPOSE-V1" "AOSVLTSYNC2-VOTE-V1"))
+           (ed-ok (match (cs/ed25519-verify-key (vaultpqmember-ed-pk pm))
+                    ((res/Err _e) 0)
+                    ((res/Ok vk) (b2i (cs/verify-ed25519 vk (cat ed-pfx (bytes-byte 0) cdig)
+                                                         (vaultpqsigentry-sig-ed se))))))
+           (dsa-ok (if (not next-pq) 0
+                     (b2i (dsa/mldsa-verify 65 (vaultpqmember-mldsa-pk pm) cdig dsa-ctx
+                                            (vaultpqsigentry-sig-mldsa se))))))
+      (pqa/os-vlt-pq-sig-ok role (b2i next-pq) 1 0 1 ed-ok
+                            (len (vaultpqmember-mldsa-pk pm)) (len (vaultpqsigentry-sig-mldsa se))
+                            1 dsa-ok)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. PQ-0 Fresh MIG-2 Genesis, PQ-3 Proposal, Monotonic Vote & PQ-5 Accept
+  ;; ---------------------------------------------------------------------------
+  (def vlt-pq-genesis ((uuid str) (my VaultPqDeviceKeys) (rcpt vhw/VaultActionRcptV2) (now-ms i64)
+                       (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultPqState str)
+    (let ((mem (vaultpqdevicekeys-member my)))
+      (if (not (rcpt-ok-p rcpt now-ms))
+        (res/Err "ERR_PERM: PQ-0 genesis requires valid VaultActionRcptV2")
+        (match (rng-exact rng 32 (cat "pq-gen-ek:" uuid))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ek32)
+           (match (vlt-pq-compute-key-commit ek32 uuid 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok kc)
+              (match (vlt-pq-wrap-epoch-key uuid 0 mem ek32 kc rng)
+                ((res/Err e) (res/Err e))
+                ((res/Ok wr)
+                 (let* ((pdig (cr/sha256 (cat "AOSVLTSYNC2-GENESIS" (bytes-byte 0) uuid)))
+                        (body (build-ctrl-body uuid 0 0 0 pdig t kc (vaultpqdevicekeys-dev-id my)
+                                               (list mem) nil nil (zero32) (list wr)))
+                        (cdig (cr/sha256 body))
+                        (pop-ok (b2i (vlt-pq-verify-member-pop uuid mem)))
+                        (unw-ok (b2i (res/ok-p (vlt-pq-unwrap-epoch-key uuid 0 my wr kc)))))
+                   (if (not (pqa/os-vlt-pq-genesis-ok 0 0 1 1 1 0 0 0 pop-ok 1 unw-ok 1 1))
+                     (res/Err "ERR_POLICY: Root PQ-0 genesis gate denied")
+                     (res/Ok (make-vaultpqstate uuid my 0 0 t t nil nil 0 cdig cdig kc ek32
+                                                (list mem) nil (zero32) 0 nil 0 "")))))))))))))
+
+  ;; Propose next AOSVLTSYNC2 epoch (strict 3-state migration, mandatory hybrid wraps, Root PQ-3!).
+  (def vlt-pq-propose-epoch ((st VaultPqState) (next-mems-raw (list VaultPqMember)) (next-pq bool)
+                             (rcpt vhw/VaultActionRcptV2) (now-ms i64)
+                             (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultPqEpochCtrl str) str)
+    (if (vaultpqstate-sync-halted st) (res/Err "ERR_STATE: vault sync_halted=1 (rotate via PQ-6)")
+      (let* ((uuid (vaultpqstate-vault-uuid st))
+             (pep (vaultpqstate-epoch st))
+             (nep (fx+ pep 1))
+             (pmep (vaultpqstate-min-sync-epoch st))
+             (par-ms (vaultpqstate-members st))
+             (nxt-ms (sort-mems next-mems-raw))
+             (rems (collect-removed par-ms nxt-ms nil))
+             (revoc (not (null rems)))
+             (nmep (if revoc nep pmep))
+             (tb-up (apply-tombs-loop rems (vaultpqstate-tombstones st) (vaultpqstate-overflow-chain st)
+                                      (vaultpqstate-enrollment-frozen st)))
+             (nts (car tb-up)) (novf (car (cdr tb-up))) (nfrz (cdr (cdr tb-up)))
+             (nc (count-new-and-changed par-ms nxt-ms (vaultpqstate-has-pq-keys st) 0 0 t t))
+             (nen (car (car nc))) (kch (cdr (car nc))) (cl-ok (car (cdr nc))) (imm-ok (cdr (cdr nc)))
+             (qs (sum-quotas nxt-ms 0 192))
+             (my (vaultpqstate-my-keys st))
+             (pid (vaultpqdevicekeys-dev-id my)))
+        (match (rng-exact rng 32 (cat "pq-ep-ek:" uuid ":" (u64-le nep)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ek32)
+           (match (vlt-pq-compute-key-commit ek32 uuid nep)
+             ((res/Err e) (res/Err e))
+             ((res/Ok kc)
+              (match (wrap-all-members uuid nep nxt-ms ek32 kc rng nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ws)
+                 (let* ((body (build-ctrl-body uuid nep pep nmep (vaultpqstate-ctrl-digest st)
+                                               next-pq kc pid nxt-ms nfrz nts novf ws))
+                        (cdig (cr/sha256 body)))
+                   (match (sign-ctrl my (pqa/PQ-ROLE-PROPOSE) next-pq cdig rng)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok psig)
+                      (let* ((pm-self (find-mem pid par-ms))
+                             (psig-ok (if (null pm-self) nil
+                                        (verify-ctrl-sig pm-self (pqa/PQ-ROLE-PROPOSE) next-pq cdig psig)))
+                             (ok (pqa/os-vlt-pq-epoch-transition-ok
+                                   1 pep nep pmep nmep (b2i revoc) 1
+                                   (b2i (vaultpqstate-has-pq-keys st)) (b2i (vaultpqstate-pq-enforced st))
+                                   1 (b2i next-pq) (b2i (vaultpqstate-enrollment-frozen st)) (b2i nfrz)
+                                   (b2i cl-ok) (b2i imm-ok) (b2i (not (null pm-self)))
+                                   (len nxt-ms) (len nts) nen kch (cdr qs) (car qs)
+                                   (b2i (check-all-pops uuid nxt-ms))
+                                   (b2i (check-unique-mems nxt-ms nts nil nil nil nil nil))
+                                   1 (b2i (fx= (len ws) (len nxt-ms))) 1 0
+                                   (b2i (rcpt-ok-p rcpt now-ms)) (b2i psig-ok) (b2i psig-ok))))
+                        (if (not ok)
+                          (res/Err "ERR_POLICY: Root PQ-3 transition gate denied")
+                          (let ((ctrl (make-vaultpqepochctrl uuid nep pep nmep (vaultpqstate-ctrl-digest st)
+                                        next-pq kc pid nxt-ms nfrz nts novf ws psig cdig body)))
+                            (if (fx> (vlt-pq-envelope-bytes-estimate ctrl (len par-ms)) (AOSVLTSYNC2-MAX-ENVELOPE))
+                              (res/Err "ERR_LIMIT: AOSVLTSYNC2 envelope exceeds 256 KiB")
+                              (res/Ok (cons ctrl ek32))))))))))))))))))
+
+  ;; Cast a vault-namespaced monotonic finality vote (verifying key commit for continuing voters!).
+  (def vlt-pq-cast-vote ((st VaultPqState) (ctrl VaultPqEpochCtrl)
+                         (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultPqState VaultPqSigEntry) str)
+    (let* ((uuid (vaultpqstate-vault-uuid st))
+           (ep (vaultpqepochctrl-epoch ctrl))
+           (cdig (vaultpqepochctrl-ctrl-digest ctrl))
+           (my (vaultpqstate-my-keys st))
+           (did (vaultpqdevicekeys-dev-id my)))
+      (cond
+        ((vaultpqstate-sync-halted st) (res/Err "ERR_STATE: cannot vote while sync_halted=1"))
+        ((not (equal (vaultpqepochctrl-vault-uuid ctrl) uuid)) (res/Err "ERR_PERM: vault_uuid mismatch"))
+        ((null (find-mem did (vaultpqstate-members st))) (res/Err "ERR_PERM: voter not active in parent"))
+        ((and (vaultpqstate-has-voted st)
+              (or (fx< ep (vaultpqstate-last-voted-epoch st))
+                  (and (fx= ep (vaultpqstate-last-voted-epoch st))
+                       (not (equal cdig (vaultpqstate-last-voted-digest st))))))
+         (res/Err "ERR_EQUIVOCATE: monotonic vote linearization rejected stale/conflicting vote"))
+        (t
+         ;; Continuing voter MUST unwrap & verify epoch_key_commit before voting!
+         (let* ((is-cont (not (null (find-mem did (vaultpqepochctrl-members ctrl)))))
+                (kc-ok (if (not is-cont) t
+                         (let ((wr (find-wrap did (vaultpqepochctrl-wraps ctrl))))
+                           (if (null wr) nil
+                             (res/ok-p (vlt-pq-unwrap-epoch-key uuid ep my wr (vaultpqepochctrl-key-commit ctrl))))))))
+           (if (not kc-ok)
+             (res/Err "ERR_AUTH: continuing voter failed epoch_key_commit verification")
+             (match (sign-ctrl my (pqa/PQ-ROLE-VOTE) (vaultpqepochctrl-pq-enforced ctrl) cdig rng)
+               ((res/Err e) (res/Err e))
+               ((res/Ok vsig)
+                (let ((st1 (make-vaultpqstate uuid my (vaultpqstate-epoch st) (vaultpqstate-min-sync-epoch st)
+                             (vaultpqstate-has-pq-keys st) (vaultpqstate-pq-enforced st)
+                             (vaultpqstate-enrollment-frozen st) (vaultpqstate-sync-halted st)
+                             (vaultpqstate-ckpt-epoch st) (vaultpqstate-ckpt-digest st)
+                             (vaultpqstate-ctrl-digest st) (vaultpqstate-key-commit st) (vaultpqstate-epoch-key32 st)
+                             (vaultpqstate-members st) (vaultpqstate-tombstones st) (vaultpqstate-overflow-chain st)
+                             (vaultpqstate-sender-msg-count st) t ep cdig)))
+                  (res/Ok (cons st1 vsig)))))))))))
+
+  ;; Audit finality certificate against finalized parent roster (strict parent-table lookup!).
+  (def- check-votes-loop ((par (list VaultPqMember)) (nxt (list VaultPqMember))
+                          (next-pq bool) (cdig str) (vs (list VaultPqSigEntry))
+                          (seen (list str)) (vcnt i64) (ccnt i64) (dup i64) (rev i64) (ok-all bool))
+      -> (pair (pair i64 i64) (pair (pair i64 i64) bool))
+    (if (null vs) (cons (cons vcnt ccnt) (cons (cons dup rev) ok-all))
+      (let* ((se (car vs)) (sid (vaultpqsigentry-signer-id se))
+             (is-dup (str-in-list sid seen))
+             (pm (find-mem sid par)))
+        (cond
+          (is-dup (check-votes-loop par nxt next-pq cdig (cdr vs) seen vcnt ccnt 1 rev nil))
+          ((null pm) (check-votes-loop par nxt next-pq cdig (cdr vs) (cons sid seen) vcnt ccnt dup 1 nil))
+          (t (let ((sok (verify-ctrl-sig pm (pqa/PQ-ROLE-VOTE) next-pq cdig se))
+                   (cont (if (null (find-mem sid nxt)) 0 1)))
+               (check-votes-loop par nxt next-pq cdig (cdr vs) (cons sid seen)
+                 (if sok (fx+ vcnt 1) vcnt) (if sok (fx+ ccnt cont) ccnt)
+                 dup rev (and ok-all sok))))))))
+
+  (def- check-wraps-bij-loop ((xs (list VaultPqMember)) (ys (list VaultPqEpochWrap)) (att-ok bool)) -> (pair bool bool)
+    (if (null xs) (cons t att-ok)
+      (let ((m (car xs)) (w (car ys)))
+        (if (not (equal (vaultpqmember-dev-id m) (vaultpqepochwrap-dev-id w)))
+          (cons nil nil)
+          (check-wraps-bij-loop (cdr xs) (cdr ys)
+            (and att-ok (cr/ct-eq (cr/sha256 (vaultpqepochwrap-kem-ct w))
+                                  (vaultpqepochwrap-kem-ct-hash w))))))))
+
+  ;; Verify wraps bijection (1-to-1 with active next members, zero revoked wraps, all kem_ct hash-match!).
+  (def- check-wraps-bijection ((ms (list VaultPqMember)) (ws (list VaultPqEpochWrap))) -> (pair bool bool)
+    (if (not (fx= (len ms) (len ws))) (cons nil nil)
+      (check-wraps-bij-loop ms ws t)))
+
+  ;; Accept a parent-quorum-certified AOSVLTSYNC2 epoch (Root PQ-5, idempotent reinstall, Step B compaction!).
+  ;; Relay-tampered attachment returns transient non-latching ERR_FRAME; certified unwrap failure returns
+  ;; uniform ERR_AUTH (caller latches sync_halted=1 via vlt-pq-record-fork-halt!).
+  (def vlt-pq-accept-epoch ((st VaultPqState) (ctrl VaultPqEpochCtrl)
+                            (votes (list VaultPqSigEntry)) (rcpt vhw/VaultActionRcptV2) (now-ms i64))
+      -> (res/Result VaultPqState str)
+    (let* ((uuid (vaultpqstate-vault-uuid st))
+           (nep (vaultpqepochctrl-epoch ctrl))
+           (cdig (vaultpqepochctrl-ctrl-digest ctrl)))
+      (cond
+        ;; Strictly idempotent reinstall of already-installed (uuid, ep, ctrl_digest): preserves sender_msg_count!
+        ((and (equal (vaultpqepochctrl-vault-uuid ctrl) uuid)
+              (fx= nep (vaultpqstate-epoch st))
+              (equal cdig (vaultpqstate-ctrl-digest st)))
+         (res/Ok st))
+        ((vaultpqstate-sync-halted st) (res/Err "ERR_STATE: sync_halted=1"))
+        ((and (vaultpqstate-pq-enforced st) (not (vaultpqepochctrl-pq-enforced ctrl)))
+         (res/Err "ERR_DOWNGRADE: cannot downgrade pq_enforced 1 -> 0"))
+        (t
+         (let* ((nxt-ms (sort-mems (vaultpqepochctrl-members ctrl)))
+                (nxt-ws (sort-wraps (vaultpqepochctrl-wraps ctrl)))
+                (nxt-ts (sort-tombs (vaultpqepochctrl-tombstones ctrl)))
+                (wb (check-wraps-bijection nxt-ms nxt-ws))
+                (rebuilt (build-ctrl-body uuid nep (vaultpqepochctrl-parent-epoch ctrl)
+                           (vaultpqepochctrl-min-sync-epoch ctrl) (vaultpqepochctrl-parent-digest ctrl)
+                           (vaultpqepochctrl-pq-enforced ctrl) (vaultpqepochctrl-key-commit ctrl)
+                           (vaultpqepochctrl-proposer-id ctrl) nxt-ms (vaultpqepochctrl-enrollment-frozen ctrl)
+                           nxt-ts (vaultpqepochctrl-overflow-chain ctrl) nxt-ws)))
+           (cond
+             ((not (cdr wb)) (res/Err "ERR_FRAME: attachment hash mismatch"))
+             ((not (cr/ct-eq (cr/sha256 rebuilt) cdig)) (res/Err "ERR_FRAME: ctrl_digest mismatch"))
+             (t
+              (let* ((par-ms (vaultpqstate-members st))
+                     (rems (collect-removed par-ms nxt-ms nil))
+                     (revoc (not (null rems)))
+                     (nc (count-new-and-changed par-ms nxt-ms (vaultpqstate-has-pq-keys st) 0 0 t t))
+                     (qs (sum-quotas nxt-ms 0 192))
+                     (pm-prop (find-mem (vaultpqepochctrl-proposer-id ctrl) par-ms))
+                     (psig-ok (if (null pm-prop) nil
+                                (verify-ctrl-sig pm-prop (pqa/PQ-ROLE-PROPOSE)
+                                                 (vaultpqepochctrl-pq-enforced ctrl) cdig
+                                                 (vaultpqepochctrl-proposer-sig ctrl))))
+                     (vr (check-votes-loop par-ms nxt-ms (vaultpqepochctrl-pq-enforced ctrl) cdig votes nil 0 0 0 0 t))
+                     (vcnt (car (car vr))) (ccnt (cdr (car vr)))
+                     (dup (car (car (cdr vr)))) (rev (cdr (car (cdr vr)))) (v-ok (cdr (cdr vr)))
+                     (my (vaultpqstate-my-keys st))
+                     (my-w (find-wrap (vaultpqdevicekeys-dev-id my) nxt-ws))
+                     (unw-r (if (null my-w) (res/Err "ERR_AUTH: hybrid wrap unwrap failed")
+                              (vlt-pq-unwrap-epoch-key uuid nep my my-w (vaultpqepochctrl-key-commit ctrl)))))
+                (match unw-r
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok new-ek)
+                   (let* ((acc-ok
+                            (pqa/os-vlt-pq-epoch-accept-ok
+                              (b2i (equal (vaultpqepochctrl-vault-uuid ctrl) uuid))
+                              (vaultpqstate-epoch st) nep
+                              (vaultpqstate-min-sync-epoch st) (vaultpqepochctrl-min-sync-epoch ctrl)
+                              (b2i revoc)
+                              (b2i (equal (vaultpqepochctrl-parent-digest ctrl) (vaultpqstate-ctrl-digest st)))
+                              (b2i (vaultpqstate-has-pq-keys st)) (b2i (vaultpqstate-pq-enforced st))
+                              1 (b2i (vaultpqepochctrl-pq-enforced ctrl))
+                              (b2i (vaultpqstate-enrollment-frozen st))
+                              (b2i (vaultpqepochctrl-enrollment-frozen ctrl))
+                              (b2i (car (cdr nc))) (b2i (cdr (cdr nc)))
+                              (b2i (not (null pm-prop)))
+                              (len nxt-ms) (len nxt-ts) (car (car nc)) (cdr (car nc))
+                              (cdr qs) (car qs)
+                              (b2i (check-all-pops uuid nxt-ms))
+                              (b2i (check-unique-mems nxt-ms nxt-ts nil nil nil nil nil))
+                              1 (b2i (car wb)) 1 0
+                              (b2i (rcpt-ok-p rcpt now-ms)) (b2i psig-ok) (b2i psig-ok)
+                              (len par-ms) vcnt ccnt dup rev 1 1
+                              (b2i v-ok) (b2i v-ok)
+                              1 1 (b2i (vaultpqstate-has-voted st)) 1 1
+                              (b2i (vaultpqstate-sync-halted st)))))
+                     (if (not acc-ok)
+                       (res/Err "ERR_POLICY: Root PQ-5 acceptance gate denied")
+                       (let* ((adv-ckpt (or (and (not (vaultpqstate-pq-enforced st))
+                                                 (vaultpqepochctrl-pq-enforced ctrl))
+                                            (and (vaultpqepochctrl-pq-enforced ctrl)
+                                                 (fx= (fxmod nep 64) 0))))
+                              (ck-ep (if adv-ckpt nep (vaultpqstate-ckpt-epoch st)))
+                              (ck-dg (if adv-ckpt cdig (vaultpqstate-ckpt-digest st))))
+                         (res/Ok (make-vaultpqstate uuid my nep (vaultpqepochctrl-min-sync-epoch ctrl)
+                                   t (vaultpqepochctrl-pq-enforced ctrl)
+                                   (vaultpqepochctrl-enrollment-frozen ctrl) nil
+                                   ck-ep ck-dg cdig (vaultpqepochctrl-key-commit ctrl) new-ek
+                                   nxt-ms nxt-ts (vaultpqepochctrl-overflow-chain ctrl)
+                                   0 (vaultpqstate-has-voted st)
+                                   (vaultpqstate-last-voted-epoch st) (vaultpqstate-last-voted-digest st))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. AOSVLTSYNC2 Per-Sender Data Frames (Charge-Before-Release + min_sync_epoch)
+  ;; ---------------------------------------------------------------------------
+  (def- data-subkey ((st VaultPqState) (sender-id str)) -> (res/Result cs/GcmSiv256SlotKey str)
+    (let ((salt (cr/sha256 (cat "AOSVLTSYNC2-DATA-SALT" (bytes-byte 0) (vaultpqstate-vault-uuid st)
+                                (u64-le (vaultpqstate-epoch st)) (vaultpqstate-ctrl-digest st))))
+          (info (cat "AOSVLTSYNC2-SENDER" (bytes-byte 0) sender-id (vaultpqstate-key-commit st)
+                     (bytes-byte (b2i (vaultpqstate-pq-enforced st))))))
+      (match (cr/hkdf-sha256 salt (vaultpqstate-epoch-key32 st) info 32)
+        ((res/Err e) (res/Err e))
+        ((res/Ok k32) (cs/gcm-siv256-slot-key k32)))))
+
+  (def- data-aad ((uuid str) (ep i64) (cdig str) (kc str) (pq bool)
+                  (sid str) (dseq i64) (hlc i64) (op i64) (euid str)) -> str
+    (cat "AOSVLTSYNC2-DATA-AAD" (bytes-byte 0) uuid (u64-le ep) cdig kc (bytes-byte (b2i pq))
+         sid (u64-le dseq) (u64-le hlc) (bytes-byte op) euid))
+
+  (def vlt-pq-seal-data-frame ((st VaultPqState) (dev-seq i64) (hlc-ms i64) (op-kind i64)
+                               (entry-uid str) (plaintext str)
+                               (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultPqState VaultPqDataFrame) str)
+    (cond
+      ((vaultpqstate-sync-halted st) (res/Err "ERR_STATE: sync_halted=1"))
+      ((fx>= (vaultpqstate-sender-msg-count st) (AOSVLTSYNC2-MAX-MSG))
+       (res/Err "ERR_LIMIT: epoch msg cap reached"))
+      (t
+       (let* ((my (vaultpqstate-my-keys st))
+              (sid (vaultpqdevicekeys-dev-id my))
+              (mc1 (fx+ (vaultpqstate-sender-msg-count st) 1)))
+         (match (rng-exact rng 12 (cat "pq-data-n:" (vaultpqstate-vault-uuid st) ":"
+                                       (u64-le (vaultpqstate-epoch st)) ":" (u64-le mc1)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok n12)
+            (match (data-subkey st sid)
+              ((res/Err e) (res/Err e))
+              ((res/Ok sk)
+               (let* ((aad (data-aad (vaultpqstate-vault-uuid st) (vaultpqstate-epoch st)
+                                     (vaultpqstate-ctrl-digest st) (vaultpqstate-key-commit st)
+                                     (vaultpqstate-pq-enforced st) sid dev-seq hlc-ms op-kind entry-uid))
+                      (ct-r (cs/gcm-siv256-slot-seal sk n12 aad plaintext))
+                      (_w (cs/gcm-siv256-slot-key-wipe! sk)))
+                 (match ct-r
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ct)
+                    (match (cs/ed25519-sign-key (vaultpqdevicekeys-ed-sk32 my))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok esk)
+                       (let* ((sig (cs/sign-ed25519 esk (cat "AOSVLTSYNC2-DF-ED" (bytes-byte 0) aad ct)))
+                              (fr (make-vaultpqdataframe "AOSVLTSYNC2" (vaultpqstate-vault-uuid st)
+                                    (vaultpqstate-epoch st) (vaultpqstate-ctrl-digest st)
+                                    (vaultpqstate-key-commit st) (vaultpqstate-pq-enforced st)
+                                    sid dev-seq hlc-ms op-kind entry-uid n12 ct sig))
+                              (st1 (make-vaultpqstate (vaultpqstate-vault-uuid st) my
+                                     (vaultpqstate-epoch st) (vaultpqstate-min-sync-epoch st)
+                                     (vaultpqstate-has-pq-keys st) (vaultpqstate-pq-enforced st)
+                                     (vaultpqstate-enrollment-frozen st) (vaultpqstate-sync-halted st)
+                                     (vaultpqstate-ckpt-epoch st) (vaultpqstate-ckpt-digest st)
+                                     (vaultpqstate-ctrl-digest st) (vaultpqstate-key-commit st)
+                                     (vaultpqstate-epoch-key32 st) (vaultpqstate-members st)
+                                     (vaultpqstate-tombstones st) (vaultpqstate-overflow-chain st)
+                                     mc1 (vaultpqstate-has-voted st)
+                                     (vaultpqstate-last-voted-epoch st) (vaultpqstate-last-voted-digest st))))
+                         (res/Ok (cons st1 fr))))))))))))))))
+
+  (def vlt-pq-open-data-frame ((st VaultPqState) (fr VaultPqDataFrame)) -> (res/Result str str)
+    (cond
+      ((vaultpqstate-sync-halted st) (res/Err "ERR_STATE: sync_halted=1"))
+      ((not (equal (vaultpqdataframe-magic fr) "AOSVLTSYNC2"))
+       (res/Err "ERR_DOWNGRADE: legacy AOSVLTSYNC1 frame rejected post-MIG-1"))
+      ((not (equal (vaultpqdataframe-vault-uuid fr) (vaultpqstate-vault-uuid st)))
+       (res/Err "ERR_PERM: vault_uuid mismatch"))
+      ((fx< (vaultpqdataframe-epoch fr) (vaultpqstate-min-sync-epoch st))
+       (res/Err "ERR_EPOCH: frame epoch trails min_sync_epoch (revoked/stale epoch)"))
+      ((not (fx= (vaultpqdataframe-epoch fr) (vaultpqstate-epoch st)))
+       (res/Err "ERR_EPOCH: frame epoch mismatch"))
+      ((not (equal (vaultpqdataframe-ctrl-digest fr) (vaultpqstate-ctrl-digest st)))
+       (res/Err "ERR_EPOCH: frame ctrl_digest mismatch"))
+      (t
+       (let ((sm (find-mem (vaultpqdataframe-sender-id fr) (vaultpqstate-members st))))
+         (if (null sm) (res/Err "ERR_PERM: sender not in active epoch roster")
+           (let ((aad (data-aad (vaultpqdataframe-vault-uuid fr) (vaultpqdataframe-epoch fr)
+                                (vaultpqdataframe-ctrl-digest fr) (vaultpqdataframe-key-commit fr)
+                                (vaultpqdataframe-pq-enforced fr) (vaultpqdataframe-sender-id fr)
+                                (vaultpqdataframe-dev-seq fr) (vaultpqdataframe-hlc-ms fr)
+                                (vaultpqdataframe-op-kind fr) (vaultpqdataframe-entry-uid fr))))
+             (match (cs/ed25519-verify-key (vaultpqmember-ed-pk sm))
+               ((res/Err e) (res/Err e))
+               ((res/Ok vk)
+                (if (not (cs/verify-ed25519 vk (cat "AOSVLTSYNC2-DF-ED" (bytes-byte 0) aad (vaultpqdataframe-ct fr))
+                                            (vaultpqdataframe-sig-ed fr)))
+                  (res/Err "ERR_AUTH: data frame Ed25519 signature invalid")
+                  (match (data-subkey st (vaultpqdataframe-sender-id fr))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok sk)
+                     (let* ((pt-r (cs/gcm-siv256-slot-open sk (vaultpqdataframe-nonce12 fr) aad (vaultpqdataframe-ct fr)))
+                            (_w (cs/gcm-siv256-slot-key-wipe! sk)))
+                       pt-r))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Persistent Fork/Auth Halt & PQ-6 Fresh-Vault MIG-2 Rotation
+  ;; ---------------------------------------------------------------------------
+  (def vlt-pq-record-fork-halt ((st VaultPqState)) -> VaultPqState
+    (make-vaultpqstate (vaultpqstate-vault-uuid st) (vaultpqstate-my-keys st)
+      (vaultpqstate-epoch st) (vaultpqstate-min-sync-epoch st)
+      (vaultpqstate-has-pq-keys st) (vaultpqstate-pq-enforced st)
+      (vaultpqstate-enrollment-frozen st) t
+      (vaultpqstate-ckpt-epoch st) (vaultpqstate-ckpt-digest st)
+      (vaultpqstate-ctrl-digest st) (vaultpqstate-key-commit st) (vaultpqstate-epoch-key32 st)
+      (vaultpqstate-members st) (vaultpqstate-tombstones st) (vaultpqstate-overflow-chain st)
+      (vaultpqstate-sender-msg-count st) (vaultpqstate-has-voted st)
+      (vaultpqstate-last-voted-epoch st) (vaultpqstate-last-voted-digest st)))
+
+  (def vlt-pq-fork-rotate ((old-st VaultPqState) (new-uuid str) (new-keys VaultPqDeviceKeys)
+                           (rcpt vhw/VaultActionRcptV2) (now-ms i64)
+                           (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultPqState str)
+    (let ((fresh-ok (and (fx= (len new-uuid) 16) (not (equal new-uuid (vaultpqstate-vault-uuid old-st))))))
+      (if (not (pqa/os-vlt-pq-fork-rotate-ok (b2i (vaultpqstate-sync-halted old-st)) 1 (b2i fresh-ok)
+                                             0 0 1 1 1 0 0 0 1 1 1 (b2i (rcpt-ok-p rcpt now-ms)) 1))
+        (res/Err "ERR_POLICY: Root PQ-6 fork rotation denied")
+        (vlt-pq-genesis new-uuid new-keys rcpt now-ms rng))))
+)
