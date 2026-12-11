@@ -1089,9 +1089,9 @@
 
 ;; Builds an x86-64 elementwise kernel d[i] = x[i] OP y[i] (or x[i] OP s, s broadcast from the expression `bcast` over
 ;; the f64 param sc) over n lanes: four W-byte vector steps per iteration, single vector steps, then scalar lanes via
-;; `tail`. W = 32 (AVX/AVX2, ending in vzeroupper) or 16 (SSE2); per-lane ops make every width match the portable code.
-;; The 16-byte body is also the AArch64 arm (NEON).
-(def xa-air-rt-w1d-x64-ew-routine (rname vop vt w sh-grp sh-vec msk esz bcast tail)
+;; `tail`. W = 32 (AVX/AVX2, ending in vzeroupper) or 16 (SSE2); when `ret-res` is true, carries and returns `res` for
+;; frameless tail-call dispatch. The 16-byte body is also the AArch64 arm (NEON).
+(def xa-air-rt-w1d-x64-ew-routine (rname vop vt w sh-grp sh-vec msk esz bcast tail ret-res)
   (let* ((step (if bcast
                  (list 'vstore vt 'd 'OFF (list vop (list 'vload vt 'x 'OFF) 'vs))
                  (list 'vstore vt 'd 'OFF (list vop (list 'vload vt 'x 'OFF) (list 'vload vt 'y 'OFF)))))
@@ -1115,23 +1115,26 @@
                      (append (xa-air-rt-w1d-x64-subst-sym-list adv1 'VW w) (list '(set! k (- k 1))))))
          (tail-loop (append (list 'while '(> k 0) tail) (append adve (list '(set! k (- k 1))))))
          (vs-bind (if bcast (list (list 'vs vt (list 'vbcast vt bcast))) nil))
+         (ret-form (if ret-res '(ret res) '(ret)))
+         (rets (if ret-res '(val) '()))
          (body (append (list (list 'set! 'k (list 'shr 'n sh-grp)) grp-loop
                              (list 'set! 'k (list 'and (list 'shr 'n sh-vec) 3)) vec-loop)
                  (append (if (= w 32) (list '(vzeroupper)) nil)
-                   (list (list 'set! 'k (list 'and 'n msk)) tail-loop '(ret)))))
-         (params (if bcast
-                   '((dp i64) (xp i64) (n i64) (sc f64))
-                   '((dp i64) (xp i64) (yp i64) (n i64))))
+                   (list (list 'set! 'k (list 'and 'n msk)) tail-loop ret-form))))
+         (base-params (if bcast
+                        '((dp i64) (xp i64) (n i64) (sc f64))
+                        '((dp i64) (xp i64) (yp i64) (n i64))))
+         (params (if ret-res (append base-params '((res val))) base-params))
          (binds (append (list '(d ptr (i64->ptr dp)) '(x ptr (i64->ptr xp)))
                   (append (if bcast nil (list '(y ptr (i64->ptr yp))))
                     (append (list '(k i64 0)) vs-bind)))))
-    (list 'routine rname params '-> '()
+    (list 'routine rname params '-> rets
       '(attrs noguard)
       (cons 'impl
         (cons (list 'x86-64 (cons 'let (cons binds body)))
           (if (= w 16)
-            (list (list 'aarch64 (cons 'let (cons binds body))) '(portable (ret)))
-            (list '(portable (ret)))))))))
+            (list (list 'aarch64 (cons 'let (cons binds body))) (list 'portable ret-form))
+            (list (list 'portable ret-form))))))))
 
 ;; Replaces the OFF placeholder of a vector step template with a byte offset.
 (def xa-air-rt-w1d-x64-subst-off (step off)
@@ -1170,29 +1173,29 @@
 (def xa-air-rt-w1d-x64-ew-routines ()
   (list
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_add_avx" 'vadd '(vec f64 4) 32 4 2 3 8 nil
-      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))))
+      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_add_sse" 'vadd '(vec f64 2) 16 3 1 1 8 nil
-      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))))
+      '(store f64 d 0 (fadd (load f64 x 0) (load f64 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_mul_avx" 'vmul '(vec f64 4) 32 4 2 3 8 nil
-      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))))
+      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_mul_sse" 'vmul '(vec f64 2) 16 3 1 1 8 nil
-      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))))
+      '(store f64 d 0 (fmul (load f64 x 0) (load f64 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_scale_avx" 'vmul '(vec f64 4) 32 4 2 3 8 'sc
-      '(store f64 d 0 (fmul (load f64 x 0) sc)))
+      '(store f64 d 0 (fmul (load f64 x 0) sc)) nil)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f64_scale_sse" 'vmul '(vec f64 2) 16 3 1 1 8 'sc
-      '(store f64 d 0 (fmul (load f64 x 0) sc)))
+      '(store f64 d 0 (fmul (load f64 x 0) sc)) nil)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_add_avx" 'vadd '(vec f32 8) 32 5 3 7 4 nil
-      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))))
+      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_add_sse" 'vadd '(vec f32 4) 16 4 2 3 4 nil
-      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))))
+      '(store f32 d 0 (f32-add (load f32 x 0) (load f32 y 0))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_scale_avx" 'vmul '(vec f32 8) 32 5 3 7 4 '(f64->f32 sc)
-      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))))
+      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_f32_scale_sse" 'vmul '(vec f32 4) 16 4 2 3 4 '(f64->f32 sc)
-      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))))
+      '(store f32 d 0 (f32-mul (load f32 x 0) (f64->f32 sc))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_i32_add_avx" 'vadd '(vec i32 8) 32 5 3 7 4 nil
-      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))))
+      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_i32_add_sse" 'vadd '(vec i32 4) 16 4 2 3 4 nil
-      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))))))
+      '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))) t)))
 
 ;; Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
 (def xa-air-rt-w1d-a64-shared ()
@@ -1950,20 +1953,40 @@
             (ret 1)))
         (portable (ret 0))))
 
-    ;; AVX2 first index >= start (slen - start >= 64) of byte `target` as a fixnum val (-1 when absent): 64 bytes per
-    ;; iteration (two vpcmpeqb joined by vpor), then 32-byte blocks from the stopping point (re-finding a hit inside the
-    ;; last 64 bytes) and one overlapping block ending at slen with the scanned bytes masked off.
+   ))
+
+;; Part 7b of the register-resident SIMD kernel bundle assembled by xa-air-rt-w1d-x64-simd-routines:
+;; `rt_w1x_find_byte_avx`, verbatim in template order.
+(def- xa-air-rt-w1d-simd-part-07b ()
+  '(
+    ;; AVX2 first index >= start (slen - start >= 64) of byte `target` as a fixnum val (-1 when absent): peels the
+    ;; first 64..96 bytes (zero reload on early hits), then scans 128 bytes/iter (5 YMMs, Win64-safe), 32B steps, and
+    ;; a masked overlapping tail ending at slen; vzeroupper on every exit.
     (routine "rt_w1x_find_byte_avx" ((sp ptr) (start i64) (slen i64) (target i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
           (let* ((tv (vec i8 32) (vbcast (vec i8 32) target))
                  (cur ptr (ptr+ sp start))
-                 (k i64 (shr (- slen start) 6)))
-            (while (> k 0)
-              (if (!= (vmask (vor (veq (vload (vec i8 32) cur 0) tv) (veq (vload (vec i8 32) cur 32) tv))) 0) (break))
-              (set! cur (ptr+ cur 64))
-              (set! k (- k 1)))
+                 (m0 i64 (vmask (veq (vload (vec i8 32) cur 0) tv))))
+            (if (!= m0 0) (progn (vzeroupper) (ret (fix-word (shl (+ start (ctz m0)) 3)))))
+            (let ((m1 i64 (vmask (veq (vload (vec i8 32) cur 32) tv))))
+              (if (!= m1 0) (progn (vzeroupper) (ret (fix-word (shl (+ (+ start 32) (ctz m1)) 3))))))
+            (set! cur (ptr+ cur 64))
+            (if (<= (+ start 96) slen)
+              (let ((m2 i64 (vmask (veq (vload (vec i8 32) cur 0) tv))))
+                (if (!= m2 0) (progn (vzeroupper) (ret (fix-word (shl (+ (+ start 64) (ctz m2)) 3)))))
+                (set! cur (ptr+ cur 32))))
+            (let ((k i64 (shr (- slen (- (ptr->i64 cur) (ptr->i64 sp))) 7)))
+              (while (> k 0)
+                (let* ((e01 (vec i8 32) (vor (veq (vload (vec i8 32) cur 0) tv) (veq (vload (vec i8 32) cur 32) tv)))
+                       (e23 (vec i8 32) (vor (veq (vload (vec i8 32) cur 64) tv) (veq (vload (vec i8 32) cur 96) tv))))
+                  (if (!= (vmask (vor e01 e23)) 0)
+                    (progn
+                      (if (== (vmask e01) 0) (set! cur (ptr+ cur 64)))
+                      (break))))
+                (set! cur (ptr+ cur 128))
+                (set! k (- k 1))))
             (let ((pos i64 (- (ptr->i64 cur) (ptr->i64 sp))))
               (while (<= (+ pos 32) slen)
                 (let ((m i64 (vmask (veq (vload (vec i8 32) sp pos) tv))))
@@ -1983,42 +2006,54 @@
 ;; `rt_w1x_find_byte_sse`, verbatim in template order.
 (def- xa-air-rt-w1d-simd-part-08 ()
   '(
-    ;; SSE2 first index >= start of byte `target` as a fixnum val (-1 when absent): 32 bytes per iteration (two
-    ;; 16-byte pcmpeqb/pmovmskb masks joined), one more 16-byte block, then one overlapping block ending at slen with
-    ;; the scanned bytes masked off; fewer than 16 bytes use a byte loop. Reads stay inside [start, slen).
+    ;; SSE2/NEON first index >= start of byte `target` as a fixnum val (-1 when absent): 32 bytes per iteration (two
+    ;; 16-byte masks joined), one 16-byte block, and a masked overlapping tail; 8..15 bytes use 2-word 8-byte SWAR while
+    ;; 0..7 byte tails and < 8B buffers take the tight byte loop directly with shared rem = slen - start.
     (routine "rt_w1x_find_byte_sse" ((sp ptr) (start i64) (slen i64) (target i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
-          (if (> (+ start 16) slen)
-            (let ((pos i64 start))
-              (while (< pos slen)
-                (if (== (zext i64 (load i8 sp pos)) target)
-                  (ret (fix-word (shl pos 3))))
-                (set! pos (+ pos 1)))
-              (ret (i64->val -8))))
-          (let* ((tv (vec i8 16) (vbcast (vec i8 16) target))
-                 (cur ptr (ptr+ sp start))
-                 (k i64 (shr (- slen start) 5)))
-            (if (> k 0)
-              (while (== 0 0)
-                (let ((m i64 (or (vmask (veq (vload (vec i8 16) cur 0) tv))
-                                 (shl (vmask (veq (vload (vec i8 16) cur 16) tv)) 16))))
-                  (if (!= m 0) (ret (fix-word (shl (+ (- (ptr->i64 cur) (ptr->i64 sp)) (ctz m)) 3)))))
-                (set! cur (ptr+ cur 32))
-                (set! k (- k 1))
-                (if (== k 0) (break))))
-            (let ((pos i64 (- (ptr->i64 cur) (ptr->i64 sp))))
-              (if (<= (+ pos 16) slen)
-                (let ((m i64 (vmask (veq (vload (vec i8 16) cur 0) tv))))
-                  (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3))))
-                  (set! pos (+ pos 16))))
-              (if (< pos slen)
-                (let* ((last i64 (- slen 16))
-                       (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
-                       (m i64 (and (vmask (veq (vload (vec i8 16) sp last) tv)) (load i64 hm (shl (- pos last) 3)))))
-                  (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
-              (ret (i64->val -8)))))
+          (let ((rem i64 (- slen start)))
+            (if (< rem 8)
+              (let ((pos i64 start))
+                (while (< pos slen)
+                  (if (== (zext i64 (load i8 sp pos)) target) (ret (fix-word (shl pos 3))))
+                  (set! pos (+ pos 1)))
+                (ret (i64->val -8))))
+            (if (< rem 16)
+              (let* ((ones i64 72340172838076673)
+                     (highs i64 -9187201950435737472)
+                     (pat i64 (* target ones))
+                     (x0 i64 (xor (load i64 sp start) pat))
+                     (hz0 i64 (and (and (- x0 ones) (xor x0 -1)) highs)))
+                (if (!= hz0 0) (ret (fix-word (shl (+ start (shr (ctz hz0) 3)) 3))))
+                (let* ((last8 i64 (- slen 8))
+                       (x1 i64 (xor (load i64 sp last8) pat))
+                       (hz1 i64 (and (and (- x1 ones) (xor x1 -1)) highs)))
+                  (if (!= hz1 0) (ret (fix-word (shl (+ last8 (shr (ctz hz1) 3)) 3))))
+                  (ret (i64->val -8)))))
+            (let* ((tv (vec i8 16) (vbcast (vec i8 16) target))
+                   (cur ptr (ptr+ sp start))
+                   (k i64 (shr rem 5)))
+              (if (> k 0)
+                (while (== 0 0)
+                  (let ((m i64 (or (vmask (veq (vload (vec i8 16) cur 0) tv))
+                                   (shl (vmask (veq (vload (vec i8 16) cur 16) tv)) 16))))
+                    (if (!= m 0) (ret (fix-word (shl (+ (- (ptr->i64 cur) (ptr->i64 sp)) (ctz m)) 3)))))
+                  (set! cur (ptr+ cur 32))
+                  (set! k (- k 1))
+                  (if (== k 0) (break))))
+              (let ((pos i64 (- (ptr->i64 cur) (ptr->i64 sp))))
+                (if (<= (+ pos 16) slen)
+                  (let ((m i64 (vmask (veq (vload (vec i8 16) cur 0) tv))))
+                    (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                    (set! pos (+ pos 16))))
+                (if (< pos slen)
+                  (let* ((last i64 (- slen 16))
+                         (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                         (m i64 (and (vmask (veq (vload (vec i8 16) sp last) tv)) (load i64 hm (shl (- pos last) 3)))))
+                    (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
+                (ret (i64->val -8))))))
         ;; AArch64 (NEON): 32 bytes per iteration (two CMEQs joined by ORR; SMINV tests for any hit, the bitmasks locate
         ;; it), one more 16-byte block, then the overlapping block ending at slen with the scanned bytes masked off;
         ;; fewer than 16 bytes use a byte loop. Reads stay inside [start, slen).
@@ -2061,8 +2096,8 @@
 ;; `rt_w1x_skip_ws_avx`, verbatim in template order.
 (def- xa-air-rt-w1d-simd-part-08b ()
   '(
-    ;; AVX2 bytes-skip-ws from pos (slen - pos >= 32): 32-byte blocks matched against the 9/10/13/32 splats of
-    ;; rt_d_simd_ws, then one overlapping block ending at slen with the already-scanned bytes masked off.
+    ;; AVX2 bytes-skip-ws from pos (slen - pos >= 32): 64 bytes per iteration matched against the 9/10/13/32 splats of
+    ;; rt_d_simd_ws, one 32-byte block, then one masked overlapping block ending at slen.
     (routine "rt_w1x_skip_ws_avx" ((sp ptr) (pos i64) (slen i64)) -> (val)
       (attrs noguard)
       (impl
@@ -2073,14 +2108,25 @@
                  (k2 (vec i8 32) (vload (vec i8 32) tb 64))
                  (k3 (vec i8 32) (vload (vec i8 32) tb 96))
                  (all i64 4294967295)
-                 (cur ptr (ptr+ sp pos)))
-            (while (<= (+ pos 32) slen)
+                 (cur ptr (ptr+ sp pos))
+                 (k i64 (shr (- slen pos) 6)))
+            (while (> k 0)
+              (let* ((v0 (vec i8 32) (vload (vec i8 32) cur 0))
+                     (v1 (vec i8 32) (vload (vec i8 32) cur 32))
+                     (m0 i64 (vmask (vor (vor (veq v0 k0) (veq v0 k1)) (vor (veq v0 k2) (veq v0 k3)))))
+                     (m1 i64 (vmask (vor (vor (veq v1 k0) (veq v1 k1)) (vor (veq v1 k2) (veq v1 k3))))))
+                (if (!= (and m0 m1) all)
+                  (let ((at i64 (- (ptr->i64 cur) (ptr->i64 sp))))
+                    (vzeroupper)
+                    (if (!= m0 all) (ret (fix-word (shl (+ at (ctz (xor m0 all))) 3))))
+                    (ret (fix-word (shl (+ (+ at 32) (ctz (xor m1 all))) 3))))))
+              (set! cur (ptr+ cur 64)) (set! k (- k 1)))
+            (set! pos (- (ptr->i64 cur) (ptr->i64 sp)))
+            (if (<= (+ pos 32) slen)
               (let* ((v (vec i8 32) (vload (vec i8 32) cur 0))
                      (m i64 (vmask (vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3))))))
-                (if (!= m all)
-                  (progn (vzeroupper) (ret (fix-word (shl (+ pos (ctz (xor m all))) 3))))))
-              (set! cur (ptr+ cur 32))
-              (set! pos (+ pos 32)))
+                (if (!= m all) (progn (vzeroupper) (ret (fix-word (shl (+ pos (ctz (xor m all))) 3)))))
+                (set! pos (+ pos 32))))
             (if (< pos slen)
               (let* ((last i64 (- slen 32))
                      (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
@@ -2147,49 +2193,58 @@
 ;; `rt_w1x_scan_atom_avx`, verbatim in template order.
 (def- xa-air-rt-w1d-simd-part-09 ()
   '(
-    ;; 32-byte/iter (2x16B SSE2 on x86-64, 16B NEON on AArch64) bytes-scan-atom from pos: 3-constant range+eq
-    ;; classifier ((v + 211) | v | (v == 59) | (v == 96)) verified in rt_d_lut_delim, plus masked overlapping tail.
+    ;; 64-byte/iter AVX2 bytes-scan-atom on x86-64 (slen - pos >= 32, rt_has_avx2_fma != 0), 16B SSE2 on Win64, 16B
+    ;; NEON on AArch64: 3-constant signed range+eq classifier ((45 > v) | (v == 59) | (v == 96)) verified in rt_d_lut_delim.
     (routine "rt_w1x_scan_atom_avx" ((sp ptr) (pos i64) (slen i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
           (let* ((ak ptr (i64->ptr (val->i64 (data "rt_d_simd_atom_k"))))
-                 (k211 (vec i8 16) (vload (vec i8 16) ak 0))
-                 (k59 (vec i8 16) (vload (vec i8 16) ak 32))
-                 (k96 (vec i8 16) (vload (vec i8 16) ak 64))
+                 (c45 i64 (or 45 (and pos 0)))
+                 (k45 (vec i8 32) (vbcast (vec i8 32) c45))
+                 (k59 (vec i8 32) (vload (vec i8 32) ak 32))
+                 (k96 (vec i8 32) (vload (vec i8 32) ak 64))
                  (lut ptr (i64->ptr (val->i64 (data "rt_d_lut_delim")))))
-            (while (<= (+ pos 32) slen)
-              (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
-                     (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
-                     (m0 i64 (vmask (vor (vor (vadd v0 k211) v0) (vor (veq v0 k59) (veq v0 k96)))))
-                     (m1 i64 (vmask (vor (vor (vadd v1 k211) v1) (vor (veq v1 k59) (veq v1 k96)))))
-                     (m i64 (or m0 (shl m1 16))))
+            (while (<= (+ pos 64) slen)
+              (let* ((v0 (vec i8 32) (vload (vec i8 32) sp pos))
+                     (v1 (vec i8 32) (vload (vec i8 32) sp (+ pos 32)))
+                     (a0 (vec i8 32) (vor (vgt k45 v0) (vor (veq v0 k59) (veq v0 k96))))
+                     (a1 (vec i8 32) (vor (vgt k45 v1) (vor (veq v1 k59) (veq v1 k96)))))
+                (if (!= (vmask (vor a0 a1)) 0)
+                  (let ((m0 i64 (vmask a0)))
+                    (while (!= m0 0)
+                      (let ((idx i64 (+ pos (ctz m0))))
+                        (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                          (progn (vzeroupper) (ret (fix-word (shl idx 3)))))
+                        (set! m0 (and m0 (- m0 1)))))
+                    (let ((m1 i64 (vmask a1)))
+                      (while (!= m1 0)
+                        (let ((idx i64 (+ (+ pos 32) (ctz m1))))
+                          (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                            (progn (vzeroupper) (ret (fix-word (shl idx 3)))))
+                          (set! m1 (and m1 (- m1 1)))))))))
+              (set! pos (+ pos 64)))
+            (if (<= (+ pos 32) slen)
+              (let* ((v (vec i8 32) (vload (vec i8 32) sp pos))
+                     (m i64 (vmask (vor (vgt k45 v) (vor (veq v k59) (veq v k96))))))
                 (while (!= m 0)
                   (let ((idx i64 (+ pos (ctz m))))
                     (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
-                      (ret (fix-word (shl idx 3))))
-                    (set! m (and m (- m 1))))))
-              (set! pos (+ pos 32)))
-            (if (<= (+ pos 16) slen)
-              (let* ((v (vec i8 16) (vload (vec i8 16) sp pos))
-                     (m i64 (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))))
-                (while (!= m 0)
-                  (let ((idx i64 (+ pos (ctz m))))
-                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
-                      (ret (fix-word (shl idx 3))))
+                      (progn (vzeroupper) (ret (fix-word (shl idx 3)))))
                     (set! m (and m (- m 1)))))
-                (set! pos (+ pos 16))))
+                (set! pos (+ pos 32))))
             (if (< pos slen)
-              (let* ((last i64 (- slen 16))
-                     (v (vec i8 16) (vload (vec i8 16) sp last))
+              (let* ((last i64 (- slen 32))
+                     (v (vec i8 32) (vload (vec i8 32) sp last))
                      (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
-                     (m i64 (and (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))
+                     (m i64 (and (vmask (vor (vgt k45 v) (vor (veq v k59) (veq v k96))))
                                  (load i64 hm (shl (- pos last) 3)))))
                 (while (!= m 0)
                   (let ((idx i64 (+ last (ctz m))))
                     (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
-                      (ret (fix-word (shl idx 3))))
+                      (progn (vzeroupper) (ret (fix-word (shl idx 3)))))
                     (set! m (and m (- m 1)))))))
+            (vzeroupper)
             (ret (fix-word (shl slen 3)))))
         ;; Windows x64 allocates only xmm0..xmm5: run the 3-constant SSE2 range+eq classifier 16 bytes at a time,
         ;; confirming every pmovmskb candidate in rt_d_lut_delim, followed by the masked overlapping tail block.
@@ -2481,6 +2536,7 @@
         (portable (ret))))
    ))
 
+;; Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
 (def xa-air-rt-w1d-x64-simd-routines ()
   (xa-append-fast (xa-air-rt-w1d-x64-ew-routines)
     (xa-air-rt-w1d-share-x64-arms (xa-air-rt-w1d-a64-shared)
@@ -2493,11 +2549,14 @@
           (xa-air-rt-w1d-simd-part-05)
           (xa-air-rt-w1d-simd-part-06)
           (xa-air-rt-w1d-simd-part-07)
+          (xa-air-rt-w1d-simd-part-07b)
           (xa-air-rt-w1d-simd-part-08)
           (xa-air-rt-w1d-simd-part-08b)
           (xa-air-rt-w1d-simd-part-09)
           (xa-air-rt-w1d-simd-filter-i32)
-          (xa-air-rt-w1d-simd-mask-f64)))
+          (xa-air-rt-w1d-simd-mask-f64)
+          (xa-air-rt-w1d-simd-extra-a)
+          (xa-air-rt-w1d-simd-extra-b)))
       nil)))
 
 ;;; ----------------------------------------------------------------------------
