@@ -903,6 +903,37 @@ assert(mlSplit.train.length + mlSplit.val.length < mlSplit.total_rows, "24h emba
 const modelDefaultSrc = fs.readFileSync(path.join(DIST, "model_default.aln"), "utf8");
 assert.equal(mlCall("ml_check_config", TE2.encode(modelDefaultSrc)).ok, true);
 assert.equal(mlCall("ml_check_config", TE2.encode("(model :arch \"bogus\")")).ok, false);
+// Scientific/signed float literals (1e-3, +0.035) must parse cleanly without parse-lisp/BigInt.
+const sciCfg = mlCall("ml_check_config", TE2.encode('(ml-model (:arch "mlp") (:hidden-dims (8)) (:lr 1e-3))'));
+assert.equal(sciCfg.ok, true);
+assert(Math.abs(sciCfg.lr - 0.001) < 1e-9, `expected 1e-3 -> 0.001, got ${sciCfg.lr}`);
+const plusCfg = mlCall("ml_check_config", TE2.encode('(ml-model (:arch "mlp") (:hidden-dims (8)) (:lr +0.035))'));
+assert.equal(plusCfg.ok, true);
+// Adversarial non-finite / f32-overflow feature rows must fail closed (never hang ROC-AUC or emit invalid JSON!).
+const badRow = [1e39, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 0, 0];
+assert.equal(mlCall("ml_eval_split", TE2.encode(JSON.stringify({ pack_b64: recB64, rows: [badRow, mlSplit.val[0]] }))).ok, false, "Non-finite eval row must fail closed");
+assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: recB64, batch: [badRow], lr: 0.035, optimizer: "adamw" }))).ok, false, "Non-finite train row must fail closed");
+// Zero-mean Box-Muller sanity on ml_init_pack: odd-indexed weights (z1 = r*sin(u2)) must include negative values and balanced mean!
+const initBox = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
+  model_src: '(ml-model (:arch "mlp") (:hidden-dims (32 32)))', seed: 99,
+})));
+assert.equal(initBox.ok, true);
+{
+  const rawB = Buffer.from(initBox.pack_b64, "base64");
+  const mlen = rawB.readUInt32LE(20), dlen = rawB.readUInt32LE(24), plen = rawB.readUInt32LE(32);
+  const pStart = 44 + mlen + dlen;
+  const nF32 = Math.floor(plen / 4);
+  let negOdd = 0, posOdd = 0, sumAll = 0, sqAll = 0;
+  for (let i = 0; i < nF32; i++) {
+    const v = rawB.readFloatLE(pStart + i * 4);
+    sumAll += v; sqAll += v * v;
+    if ((i & 1) === 1) { if (v < 0) negOdd++; else if (v > 0) posOdd++; }
+  }
+  const meanAll = sumAll / nF32;
+  const stdAll = Math.sqrt(sqAll / nF32 - meanAll * meanAll);
+  assert(negOdd > 200 && posOdd > 200, `Box-Muller odd-index bias detected: negOdd=${negOdd}, posOdd=${posOdd}`);
+  assert(Math.abs(meanAll) < 0.25 * stdAll, `Box-Muller mean bias: mean=${meanAll}, std=${stdAll}`);
+}
 const initLin = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
   model_src: modelDefaultSrc.replace(':arch "dcnv2"', ':arch "linear"').replace("(:hidden-dims (12 6))", "(:hidden-dims ())"),
   world_priors_json: JSON.stringify(mlSplit.world_priors),
@@ -914,6 +945,52 @@ const trStep = mlCall("ml_train_step", TE2.encode(JSON.stringify({
 })));
 assert.equal(trStep.ok, true);
 assert(Number.isFinite(trStep.eng_loss) && trStep.eng_loss > 0);
+
+// Gate B cross-target parity: Wasm32 flat f32-vec AD + AdamW/SGD vs native x86-64 ml.autograd + ml.recsys_models + ml.optim!
+const gateBAlienRun = path.join(REPO_ROOT, "build", "alien-run");
+const gateBOracle = path.join(REPO_ROOT, "examples", "alienpic", "playground", "native_oracle.aln");
+let gateBMaxSgdW = 0;
+let gateBMaxAdamW = 0;
+if (fs.existsSync(gateBAlienRun) && fs.existsSync(gateBOracle)) {
+  const gateBTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "alienpic-gateb-"));
+  try {
+    const gateBCases = [
+      ["dcnv2", '(ml-model (:arch "dcnv2") (:cross-layers 2) (:hidden-dims (12 6)))', "sgd", 1e-6],
+      ["dcnv2", '(ml-model (:arch "dcnv2") (:cross-layers 2) (:hidden-dims (12 6)))', "adamw", 5e-4],
+      ["mlp", '(ml-model (:arch "mlp") (:hidden-dims (10 6)))', "adamw", 5e-4],
+      ["linear", '(ml-model (:arch "linear") (:hidden-dims ()))', "sgd", 1e-6],
+    ];
+    const gBatch = mlSplit.train.slice(0, 24);
+    for (const [archName, src, opt, wTol] of gateBCases) {
+      const tag = `${archName}_${opt}`;
+      const initR = mlCall("ml_init_pack", TE2.encode(JSON.stringify({ model_src: src, seed: 42 })));
+      assert.equal(initR.ok, true, `Gate B ml_init_pack ${tag} failed`);
+      const pkPath = path.join(gateBTmpDir, `pk_${tag}.alnm`);
+      fs.writeFileSync(pkPath, Buffer.from(initR.pack_b64, "base64"));
+      const reqPath = path.join(gateBTmpDir, `req_${tag}.json`);
+      fs.writeFileSync(reqPath, JSON.stringify({ batch: gBatch, lr: 0.04, optimizer: opt }));
+      const stepR = mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: initR.pack_b64, batch: gBatch, lr: 0.04, optimizer: opt })));
+      assert.equal(stepR.ok, true, `Gate B ml_train_step ${tag} failed`);
+      const stepPath = path.join(gateBTmpDir, `step_${tag}.json`);
+      fs.writeFileSync(stepPath, JSON.stringify(stepR));
+      const rawB = execFileSync(
+        gateBAlienRun,
+        ["--lib-dir", path.join(REPO_ROOT, "lib"), gateBOracle, "--ml-parity", pkPath, reqPath, stepPath],
+        { encoding: "utf8", timeout: 30000 }
+      ).trim();
+      const resB = JSON.parse(rawB);
+      assert.equal(resB.ok, true);
+      assert(resB.max_loss_diff < 1e-6, `Gate B ${tag} loss diff >= 1e-6: ${resB.max_loss_diff}`);
+      assert(resB.max_weight_diff < wTol, `Gate B ${tag} weight diff >= ${wTol}: ${resB.max_weight_diff}`);
+      if (opt === "sgd") gateBMaxSgdW = Math.max(gateBMaxSgdW, resB.max_weight_diff);
+      else gateBMaxAdamW = Math.max(gateBMaxAdamW, resB.max_weight_diff);
+    }
+  } finally {
+    fs.rmSync(gateBTmpDir, { recursive: true, force: true });
+  }
+} else {
+  console.log("[SKIP] Gate B native ML parity: build/alien-run not found");
+}
 
 // Pinned 10-candidate feature & score parity + GET /api/feed?candidates=1 canonical raw caption_len check!
 const parityFix = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests/web/alienpic_ml_feature_parity.json"), "utf8"));
@@ -932,7 +1009,7 @@ for (const p of candsRes.posts.slice(0, 5)) {
   assert(typeof p.author_pop === "number" && p.author_pop > 0, "candidates=1 must include author_pop");
   assert(p.caption_len < p.caption.length, "caption_len must remain canonical raw length before :caption-prefix");
 }
-console.log(`[PASS] 11. Alien-ML RecSys (sealed eng_auc=${sealedEval.eng_auc.toFixed(3)} vs ${sealedEval.base_eng_auc.toFixed(3)}, vir_auc=${sealedEval.vir_auc.toFixed(3)} vs ${sealedEval.base_vir_auc.toFixed(3)}, browser train + parity)`);
+console.log(`[PASS] 11. Alien-ML RecSys (sealed eng_auc=${sealedEval.eng_auc.toFixed(3)} vs ${sealedEval.base_eng_auc.toFixed(3)}, vir_auc=${sealedEval.vir_auc.toFixed(3)} vs ${sealedEval.base_vir_auc.toFixed(3)}, Gate B sgd=${gateBMaxSgdW.toExponential(2)} adamw=${gateBMaxAdamW.toExponential(2)} + parity)`);
 
 // 12. Pure-Alien KV-Cached Mini-GPT (Gate A < 1e-4, 30-Prompt OOD Benchmark, Strict Agentic Confirm Tokens).
 const llmCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_llm.wasm"));
