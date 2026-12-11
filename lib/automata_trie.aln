@@ -8,17 +8,17 @@
   (struct Trie (shape i32-vec) (max-depth i64))
 
   ;; Predicts the exact shape size and enforces sorted, distinct unsigned-byte keys.
-  (def- (preflight a) ((xs (vec (pair str a))) (i i64) (prev str) (nodes i64) (bytes i64)
-                       (limits lim/AutomataLimits)) -> (res/Result i64 str)
-    (if (fx= i (len xs)) (res/Ok nodes)
+  (def- (preflight a) ((xs (vec (pair str a))) (i i64) (nxs i64) (prev str) (nodes i64) (bytes i64)
+                       (max-text i64) (max-bytes i64) (max-lanes i64)) -> (res/Result i64 str)
+    (if (fx= i nxs) (res/Ok nodes)
       (let* ((key (car (at xs i))) (n (len key)) (m (len prev)))
-        (if (or (fx> n (lim/automatalimits-text limits)) (fx> n (fx- (lim/automatalimits-bytes limits) bytes)))
+        (if (or (fx> n max-text) (fx> n (fx- max-bytes bytes)))
           (res/Err "trie: key byte limit")
           (let* ((h (lim/common-prefix prev 0 key 0 (if (fx< m n) m n) 0)) (next (fx+ nodes (fx- n h))))
             (cond ((and (fx> i 0) (or (fx= h n) (and (fx< h m) (fx> (byte prev h) (byte key h)))))
                    (res/Err "trie: keys not strictly ascending"))
-                  ((fx> (fx* next 5) (lim/automatalimits-lanes limits)) (res/Err "trie: node limit"))
-                  (t (preflight xs (fx+ i 1) key next (fx+ bytes n) limits))))))))
+                  ((fx> (fx* next 5) max-lanes) (res/Err "trie: node limit"))
+                  (t (preflight xs (fx+ i 1) nxs key next (fx+ bytes n) max-text max-bytes max-lanes))))))))
 
   ;; A child owns the consecutive keys with the same byte at the next depth.
   (def- (group-end a) ((xs (vec (pair str a))) (i i64) (end i64) (depth i64) (b i64)) -> i64
@@ -35,28 +35,31 @@
         (create-children xs j end depth node (fx+ next 1) s3))))
 
   ;; The exact key, if any, is first in its prefix interval. Complement its lower bound to mark terminal nodes.
-  (def- (expand a) ((xs (vec (pair str a))) (node i64) (level-end i64) (depth i64) (next i64) (shape !i32-vec)) -> Trie
-    (cond ((fx= (fx* node 5) (len shape)) (make-trie shape depth))
-          ((fx= node level-end) (expand xs node next (fx+ depth 1) next shape))
-          (t (let* ((lane (fx* node 5)) (lo (i32-vec-ref shape (fx+ lane 3)))
-                    (hi (i32-vec-ref shape (fx+ lane 4)))
-                    (exact (and (fx< lo hi) (fx= depth (len (car (at xs lo))))))
-                    ((s1 !i32-vec) (i32-vec-set shape lane next))
-                    ((s2 !i32-vec) (if exact (i32-vec-set s1 (fx+ lane 3) (fx- -1 lo)) s1))
-                    ((s3 !i32-vec) (create-children xs (if exact (fx+ lo 1) lo) hi depth node next s2)))
-               (expand xs (fx+ node 1) level-end depth (i32-vec-ref s3 (fx+ lane 1)) s3)))))
+  (def- (expand a) ((xs (vec (pair str a))) (node i64) (level-end i64) (depth i64) (next i64) (slen i64) (shape !i32-vec)) -> Trie
+    (let ((lane (fx* node 5)))
+      (cond ((fx= lane slen) (make-trie shape depth))
+            ((fx= node level-end) (expand xs node next (fx+ depth 1) next slen shape))
+            (t (let* ((lo (i32-vec-ref shape (fx+ lane 3)))
+                      (hi (i32-vec-ref shape (fx+ lane 4)))
+                      (exact (and (fx< lo hi) (fx= depth (len (car (at xs lo))))))
+                      ((s1 !i32-vec) (i32-vec-set shape lane next))
+                      ((s2 !i32-vec) (if exact (i32-vec-set s1 (fx+ lane 3) (fx- -1 lo)) s1))
+                      ((s3 !i32-vec) (create-children xs (if exact (fx+ lo 1) lo) hi depth node next s2)))
+                 (expand xs (fx+ node 1) level-end depth (i32-vec-ref s3 (fx+ lane 1)) slen s3))))))
 
   ;; Shares the exact BFS admission budget with alternate layouts of the same prefixes.
   (def (preflight-count a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result i64 str)
-    (if (fx> (len xs) (lim/automatalimits-lanes limits)) (res/Err "trie: key count limit")
-      (preflight xs 0 "" 1 0 limits)))
+    (let ((nxs (len xs)) (max-lanes (lim/automatalimits-lanes limits)))
+      (if (fx> nxs max-lanes) (res/Err "trie: key count limit")
+        (preflight xs 0 nxs "" 1 0 (lim/automatalimits-text limits) (lim/automatalimits-bytes limits) max-lanes))))
 
   ;; Builds only after exact preflight. The edge labels are unsigned bytes, including NUL.
   (def (build a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result Trie str)
     (match (preflight-count xs limits)
       ((res/Err e) (res/Err e))
       ((res/Ok n)
-       (res/Ok (expand xs 0 1 0 1 (i32-vec-set (i32-vec-make (fx* n 5) 0) 4 (len xs)))))))
+       (let ((slen (fx* n 5)))
+         (res/Ok (expand xs 0 1 0 1 slen (i32-vec-set (i32-vec-make slen 0) 4 (len xs))))))))
 
   ;; Gives callers a bounded row count for auxiliary flat tables.
   (def node-count ((tr Trie)) -> i64 (fx/ (len (trie-shape tr)) 5))
@@ -84,16 +87,24 @@
   (def terminal ((tr Trie) (node i64)) -> i64
     (let ((n (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 3)))) (if (fx< n 0) (fx- -1 n) -1)))
 
-  ;; Binary search stays within a single byte alphabet, independent of dictionary size.
-  (def- arc ((tr Trie) (b i64) (lo i64) (hi i64)) -> i64
+  ;; Binary search directly over the hoisted shape vector stays within a single byte alphabet.
+  (def- arc ((shape i32-vec) (b i64) (lo i64) (hi i64)) -> i64
     (if (fx= lo hi) 0
-      (let* ((m (fxshr (fx+ lo hi) 1)) (c (label tr m)))
-        (cond ((fx= c b) m) ((fx< c b) (arc tr b (fx+ m 1) hi)) (t (arc tr b lo m))))))
+      (let* ((m (fxshr (fx+ lo hi) 1)) (c (fxand (i32-vec-ref shape (fx+ (fx* m 5) 2)) 255)))
+        (cond ((fx= c b) m) ((fx< c b) (arc shape b (fx+ m 1) hi)) (t (arc shape b lo m))))))
 
   ;; Returns zero for an absent edge. No actual edge points to the root.
-  (def child ((tr Trie) (node i64) (b i64)) -> i64 (arc tr b (first-child tr node) (end-child tr node)))
+  (def child ((tr Trie) (node i64) (b i64)) -> i64
+    (let* ((shape (trie-shape tr)) (lane (fx* node 5)))
+      (arc shape b (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)))))
+
+  ;; Walks a key directly over the hoisted shape vector and cached key length.
+  (def- walk-shape ((shape i32-vec) (node i64) (key str) (i i64) (n i64)) -> i64
+    (if (fx= i n) node
+      (let* ((lane (fx* node 5))
+             (next (arc shape (byte key i) (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)))))
+        (if (fx= next 0) -1 (walk-shape shape next key (fx+ i 1) n)))))
 
   ;; Traverses a complete key or prefix, distinguishing the root from an absent path.
   (def walk ((tr Trie) (node i64) (key str) (i i64)) -> i64
-    (if (fx= i (len key)) node
-      (let ((next (child tr node (byte key i)))) (if (fx= next 0) -1 (walk tr next key (fx+ i 1)))))))
+    (walk-shape (trie-shape tr) node key i (len key))))

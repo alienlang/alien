@@ -313,14 +313,28 @@
     (bind ((txt str) (e i64)) (hf/huff-decode-limit (hf/huff-lut-new) h 0 (len h) lim)
       (if (fx= e 0) (fx+ 1000 (len txt)) e))))
 
-;; M9: huff-decode-limit honours lim on padded strings and negative limits.
+;; M9 + Swing 39 M1/M4: huff-decode-limit honours lim on padded strings, negative limits, and >64 MiB limits,
+;; and huff-encode round-trips strings > 256 B without regressing on table rebuilds.
 (def- t-huffman ((tl Tally)) -> Tally
-  (->> tl
-    (ck "repro: \"00000\" with lim 2 fails" (fx= (huff "00000" 2) 4))
-    (ck "repro: \"00000000000\" with lim 0 fails" (fx= (huff "00000000000" 0) 4))
-    (ck "repro: \"a\" with lim -1 fails" (fx= (huff "a" -1) 4))
-    (ck "control: 4 MiB of input with lim 64 fails (its allocation is bounded by huff-alloc)" (bind ((_t str) (e i64)) (hf/huff-decode-limit (hf/huff-lut-new) (rep (bytes-byte 0) 4194304) 0 4194304 64) (fx= e 4)))
-    (ck "control: \"00000\" with lim 5 decodes" (fx= (huff "00000" 5) 1005))))
+  (let* ((s257 (cat (rep "Mozilla/5.0 (X11) " 14) "abcde"))
+         (s512 (rep "accept-encoding: gzip, br; " 19))
+         (e257 (hf/huff-encode s257))
+         (e512 (hf/huff-encode s512))
+         (lut (hf/huff-lut-new)))
+    (->> tl
+      (ck "repro: \"00000\" with lim 2 fails" (fx= (huff "00000" 2) 4))
+      (ck "repro: \"00000000000\" with lim 0 fails" (fx= (huff "00000000000" 0) 4))
+      (ck "repro: \"a\" with lim -1 fails" (fx= (huff "a" -1) 4))
+      (ck "control: 4 MiB of input with lim 64 fails (its allocation is bounded by huff-alloc)"
+          (bind ((_t str) (e i64)) (hf/huff-decode-limit lut (rep (bytes-byte 0) 4194304) 0 4194304 64) (fx= e 4)))
+      (ck "control: \"00000\" with lim 5 decodes" (fx= (huff "00000" 5) 1005))
+      (ck "repro: huff-decode-limit accepts limits above 64 MiB and up to 2^40 without overflow"
+          (and (bind ((t1 str) (e1 i64)) (hf/huff-decode-limit lut e257 0 (len e257) 70000000)
+                 (and (fx= e1 0) (equal t1 s257)))
+               (bind ((t2 str) (e2 i64)) (hf/huff-decode-limit lut e512 0 (len e512) 1099511627776)
+                 (and (fx= e2 0) (equal t2 s512)))
+               (bind ((t3 str) (e3 i64)) (hf/huff-decode-limit lut e512 0 (len e512) 2000000000000)
+                 (and (fx= e3 0) (equal t3 s512))))))))
 
 ;; A server that answered GET on stream 1 after the client's SETTINGS shrank and restored the table size.
 (def- table-cycle-block () -> str

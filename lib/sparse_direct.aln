@@ -695,21 +695,12 @@
                   ((i1 !i32-vec) (ereach-walk par iscr j k n 0)))
              (ldlt-scatter-row ci cd par lp i1 li lx dvec x1 k n (fx+ p 1) end diag (if (f64> av rmax) av rmax) cp)))))))
 
-  ;; Mutual tail-recursive scatter-subtract loop x[li[p]] -= lx[p] * yi keeping li, lx, dvec, x uniquely owned.
-  (def- ldlt-axpy-k ((cp i32-vec) (ci i32-vec) (cd f64-vec) (par i32-vec) (lp i32-vec)
-                     (iscr !i32-vec) (li !i32-vec) (lx !f64-vec) (dvec !f64-vec) (x !f64-vec)
-                     (k i64) (n i64) (idx i64) (i i64) (cii i64) (p i64) (yi f64) (lki f64) (dk f64) (rmax f64))
-      -> (res/Result (tuple i32-vec f64-vec f64-vec) str)
-    (if (fx>= p cii)
-      (let* (((li1 !i32-vec) (i32-vec-set li cii k))
-             ((lx1 !f64-vec) (f64-vec-set lx cii lki))
-             ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 i) (fx+ cii 1))))
-        (ldlt-solve-k cp ci cd par lp i1 li1 lx1 dvec x k n (fx+ idx 1) (f64- dk (f64* lki yi)) rmax))
-      (let* ((r (i32-vec-ref li p))
-             (lpv (f64-vec-ref lx p))
-             (xv (f64-vec-ref x r)))
-        (ldlt-axpy-k cp ci cd par lp iscr li lx dvec (f64-vec-set x r (f64- xv (f64* lpv yi)))
-                     k n idx i cii (fx+ p 1) yi lki dk rmax))))
+  ;; Compact 6-param scatter-subtract x[li[p]] -= lx[p] * yi for LDL^T (zero TLS spills, hoisted bounds/writability).
+  (def- ldlt-axpy-k ((li &i32-vec) (lx &f64-vec) (x !f64-vec) (p i64) (end i64) (yi f64)) -> !f64-vec
+    (if (fx>= p end)
+      x
+      (let ((r (i32-vec-ref li p)))
+        (ldlt-axpy-k li lx (f64-vec-set x r (f64- (f64-vec-ref x r) (f64* (f64-vec-ref lx p) yi))) (fx+ p 1) end yi))))
 
   ;; Solves L[0..k-1, 0..k-1] y = c_k along topological reach, updating D[k] and appending L[k, i] = y[i] / D[i].
   (def- ldlt-solve-k ((cp i32-vec) (ci i32-vec) (cd f64-vec) (par i32-vec) (lp i32-vec)
@@ -739,8 +730,11 @@
              (lki (f64/ yi (f64-vec-ref dvec i))))
         (if (not (finite-m lki))
           (res/Err "sparse_direct: numeric overflow in LDL^T")
-          (ldlt-axpy-k cp ci cd par lp iscr li lx dvec (f64-vec-set x i 0.0)
-                       k n idx i cii (fx+ lpi 1) yi lki dk rmax)))))
+          (let* (((x1 !f64-vec) (ldlt-axpy-k li lx (f64-vec-set x i 0.0) (fx+ lpi 1) cii yi))
+                 ((li1 !i32-vec) (i32-vec-set li cii k))
+                 ((lx1 !f64-vec) (f64-vec-set lx cii lki))
+                 ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 i) (fx+ cii 1))))
+            (ldlt-solve-k cp ci cd par lp i1 li1 lx1 dvec x1 k n (fx+ idx 1) (f64- dk (f64* lki yi)) rmax))))))
 
   ;; Runs single-pass symbolic analysis and numeric LDL^T on permuted symmetric cmat.
   (def- sparse-ldlt-numeric ((cmat sp/CsrMatrix) (perm i32-vec) (invp i32-vec)
@@ -986,20 +980,7 @@
       (let ((r (i32-vec-ref (luctx-bi ctx) p)) (v (f64-vec-ref (luctx-bx ctx) p)))
         (lu-scatter-col ctx iscr rperm lp up li lx ui ux (f64-vec-set x r v) k (fx+ p 1) end top lcap ucap work))))
 
-  ;; Inner scatter-subtract x[li[p]] -= lx[p] * xj during sparse left-looking LU solve.
-  (def- lu-spsolve-axpy ((ctx LuCtx) (iscr !i32-vec) (rperm !i32-vec) (lp !i32-vec) (up !i32-vec)
-                         (li !i32-vec) (lx !f64-vec) (ui !i32-vec) (ux !f64-vec) (x !f64-vec)
-                         (k i64) (top i64) (px i64) (p i64) (pend i64) (xj f64) (lcap i64) (ucap i64) (work i64))
-      -> (res/Result SparseLuFactor str)
-    (if (fx>= p pend)
-      (lu-spsolve-outer ctx iscr rperm lp up li lx ui ux x k top (fx+ px 1) lcap ucap work)
-      (let* ((r (i32-vec-ref li p))
-             (lv (f64-vec-ref lx p))
-             (xv (f64-vec-ref x r)))
-        (lu-spsolve-axpy ctx iscr rperm lp up li lx ui ux (f64-vec-set x r (f64- xv (f64* lv xj)))
-                         k top px (fx+ p 1) pend xj lcap ucap work))))
-
-  ;; Sparse triangular solve along reach xi[px..n-1], enforcing max-work before scanning for partial pivot.
+  ;; Sparse triangular solve along reach xi[px..n-1] using compact 6-param chol-axpy-k (zero TLS spills).
   (def- lu-spsolve-outer ((ctx LuCtx) (iscr !i32-vec) (rperm !i32-vec) (lp !i32-vec) (up !i32-vec)
                           (li !i32-vec) (lx !f64-vec) (ui !i32-vec) (ux !f64-vec) (x !f64-vec)
                           (k i64) (top i64) (px i64) (lcap i64) (ucap i64) (work i64))
@@ -1018,10 +999,11 @@
              (let ((xj (f64-vec-ref x j)))
                (if (f64= xj 0.0)
                  (lu-spsolve-outer ctx iscr rperm lp up li lx ui ux x k top (fx+ px 1) lcap ucap work)
-                 (let ((p0 (fx+ (i32-vec-ref lp jnew) 1))
-                       (p1 (i32-vec-ref lp (fx+ jnew 1))))
-                   (lu-spsolve-axpy ctx iscr rperm lp up li lx ui ux x k top px p0 p1 xj
-                                    lcap ucap (fx+ work (fx- p1 p0))))))))))))
+                 (let* ((p0 (fx+ (i32-vec-ref lp jnew) 1))
+                        (p1 (i32-vec-ref lp (fx+ jnew 1)))
+                        ((x1 !f64-vec) (chol-axpy-k li lx x p0 p1 xj)))
+                   (lu-spsolve-outer ctx iscr rperm lp up li lx ui ux x1 k top (fx+ px 1)
+                                     lcap ucap (fx+ work (fx- p1 p0))))))))))))
 
   ;; Scans xi[px..n) to select threshold partial pivot, col-max, and exact L/U column counts, then prepares emit.
   (def- lu-scan-pivot ((ctx LuCtx) (iscr !i32-vec) (rperm !i32-vec) (lp !i32-vec) (up !i32-vec)

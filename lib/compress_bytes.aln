@@ -2,25 +2,32 @@
 (module compress_bytes
   (export le le16 fcs64 bit-length min-size clamp-output limit-message skip-frame repeat-byte repeat-pattern)
 
-  ;; Reads a checked little-endian field of up to five bytes.
+  ;; Tail-recursive fallback for wide little-endian fields past five bytes.
+  (def- le-tail ((s str) (p i64) (n i64) (sh i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (le-tail s (fx+ p 1) (fx- n 1) (fx+ sh 8) (fxor acc (fxshl (byte s p) sh)))))
+
+  ;; Reads a checked little-endian field of up to five bytes via direct word loads.
   (def le ((s str) (p i64) (n i64)) -> i64
-    (if (fx= n 0) 0 (fxor (byte s p) (fxshl (le s (fx+ p 1) (fx- n 1)) 8))))
+    (case n
+      ((0) 0)
+      ((1) (byte s p))
+      ((2) (bytes-u16-at s p))
+      ((3) (fxor (bytes-u16-at s p) (fxshl (byte s (fx+ p 2)) 16)))
+      ((4) (bytes-u32-at s p))
+      ((5) (fxor (bytes-u32-at s p) (fxshl (byte s (fx+ p 4)) 32)))
+      (else (le-tail s p n 0 0))))
 
   ;; Reads a checked 16-bit little-endian field on the match hot path.
   (def le16 ((s str) (p i64)) -> i64
-    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+    (bytes-u16-at s p))
 
   ;; Saturates a checked u64 size above the string limit before allocating or narrowing it.
   (def fcs64 ((s str) (p i64)) -> i64
     (if (fx= (bytes-u32-at s (fx+ p 4)) 0) (bytes-u32-at s p) 67108865))
 
-  ;; Counts significant bits of a nonnegative value for bitstream markers and tables.
+  ;; Counts significant bits of a nonnegative value via hardware leading-zero count.
   (def bit-length ((n i64)) -> i64
-    (let* ((a (if (fx>= n 4294967296) 32 0)) (x (fxshr n a))
-           (c (if (fx>= x 65536) 16 0)) (y (fxshr x c))
-           (d (if (fx>= y 256) 8 0)) (z (fxshr y d))
-           (e (if (fx>= z 16) 4 0)) (w (fxshr z e)))
-      (fx+ (fx+ (fx+ a c) (fx+ d e)) (cond ((fx>= w 8) 4) ((fx>= w 4) 3) ((fx>= w 2) 2) (t w)))))
+    (if (fx<= n 0) n (fx- 64 (i64-clz n))))
 
   ;; Chooses the stricter of two bounds.
   (def min-size ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -38,10 +45,18 @@
       (let ((end (fx+ (fx+ p 8) (bytes-u32-at s (fx+ p 4)))))
         (if (fx> end (len s)) -1 end))))
 
-  ;; Doubles a nonempty binary pattern until the requested prefix is available.
+  ;; Repeats a nonempty binary pattern to n bytes in one strbuf backref pass.
   (def repeat-pattern ((s str) (n i64)) -> str
-    (cond ((fx= (len s) n) s) ((fx> (len s) n) (sub s 0 n))
-          (t (repeat-pattern (cat s s) n))))
+    (let ((m (len s)))
+      (cond
+        ((fx= m n) s)
+        ((or (fx> m n) (fx= m 0)) (sub s 0 n))
+        (t (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new n) s) m (fx- n m)))))))
 
-  ;; Produces an RLE run without one allocation per byte.
-  (def repeat-byte ((b i64) (n i64)) -> str (repeat-pattern (bytes-byte b) n)))
+  ;; Produces an RLE run in a single strbuf memset pass without intermediate doubling allocations.
+  (def repeat-byte ((b i64) (n i64)) -> str
+    (cond
+      ((fx= n 0) "")
+      ((fx= n 1) (bytes-byte b))
+      ((fx< n 0) (sub (bytes-byte b) 0 n))
+      (t (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) (fxand b 255)) 1 (fx- n 1)))))))
