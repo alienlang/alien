@@ -1576,9 +1576,10 @@ pub fn xa_be_a64_peep_movn_ext(imm: Val, hw: Val) -> Val {
     }
 }
 
-/// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch lifetimes.
+/// Resolve a read GPR operand through `copy-m`, substituting an active canonical source `0..28` without extending scratch
+/// lifetimes or rewriting the closure-environment register `x9` away from its inline `call.clo` tag/arity guard.
 pub fn xa_be_a64_peep_cp_reg(r: Val, copy_m: Val) -> Val {
-    if (copy_m.is_none() || (!(r < 31)) || (r == 29)) {
+    if (copy_m.is_none() || (!(r < 31)) || (r == 29) || (r == 9)) {
         r
     } else {
         let s = xa_be_a64_peep_al_get(r, copy_m);
