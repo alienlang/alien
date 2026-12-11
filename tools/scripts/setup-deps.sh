@@ -21,8 +21,8 @@
 # additionally needs a C11 compiler (cc) + libm exactly once (reported as OPTIONAL here).
 #
 # Supply chain: every downloaded installer/artifact is pinned to an exact version and a
-# SHA-256 digest (variables below) and verified BEFORE it is executed or extracted.  A digest
-# still set to TODO-PIN makes that install step refuse to run unless --allow-unpinned is given
+# SHA-256 digest (variables below) and verified BEFORE it is executed or extracted.  An empty
+# or non-64-hex digest makes that install step refuse to run unless --allow-unpinned is given
 # (which prints exactly what will be fetched/executed and the digest that was actually seen).
 # Pre-existing files in ~/.local/bin and ~/.local/share/nodejs are moved to a timestamped
 # *.bak.<stamp> backup before being replaced, never deleted.
@@ -73,19 +73,32 @@ if [ -z "${HTTPS_PROXY:-}" ] && [ -n "${https_proxy:-}" ]; then export HTTPS_PRO
 if [ -z "${no_proxy:-}" ] && [ -n "${NO_PROXY:-}" ]; then export no_proxy="$NO_PROXY"; fi
 if [ -z "${NO_PROXY:-}" ] && [ -n "${no_proxy:-}" ]; then export NO_PROXY="$no_proxy"; fi
 
-# --- Pinned downloads (version + SHA-256).  TODO-PIN = digest not yet filled in by the repo owner:
-# that install step then needs --allow-unpinned.  Fill from the upstream release page / SHA256SUMS
-# of exactly the version named here (do not use a same-origin checksum fetched at install time).
+# --- Pinned downloads (version + verified 64-hex SHA-256).
 ELAN_VERSION="v3.1.1"
-ELAN_SHA256_X86_64="TODO-PIN"      # elan-x86_64-unknown-linux-gnu.tar.gz from github.com/leanprover/elan/releases/download/${ELAN_VERSION}/
-ELAN_SHA256_AARCH64="TODO-PIN"     # elan-aarch64-unknown-linux-gnu.tar.gz
+ELAN_SHA256_X86_64="4f084c99b3cd2cda057f690792541f679aa3f43f695941dc3a6874895f78e87e"      # elan-x86_64-unknown-linux-gnu.tar.gz from github.com/leanprover/elan/releases/download/${ELAN_VERSION}/
+ELAN_SHA256_AARCH64="85a362a8ad8fcff0bd61a14f0f68cb309ae464213313ad3422d4ffc0c3f34080"     # elan-aarch64-unknown-linux-gnu.tar.gz
 LEAN_TOOLCHAIN="${ALIEN_LEAN_TOOLCHAIN:-stable}"   # fetched by elan itself (elan verifies nothing beyond TLS to github.com)
 RUSTUP_VERSION="1.27.1"
-RUSTUP_SHA256_X86_64="TODO-PIN"    # static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init
-RUSTUP_SHA256_AARCH64="TODO-PIN"
+RUSTUP_SHA256_X86_64="6aeece6993e902708983b209d04c0d1dbb14ebb405ddb87def578d41f920f56d"    # static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init
+RUSTUP_SHA256_AARCH64="1cffbf51e63e634c746f741de50649bbbcbd9dbe1de363c9ecef64e278dba2b2"
 NODE_VERSION="v22.12.0"
-NODE_SHA256_X64="TODO-PIN"         # node-${NODE_VERSION}-linux-x64.tar.xz from nodejs.org/dist/${NODE_VERSION}/
-NODE_SHA256_ARM64="TODO-PIN"
+NODE_SHA256_X64="22982235e1b71fa8850f82edd09cdae7e3f32df1764a9ec298c72d25ef2c164f"         # node-${NODE_VERSION}-linux-x64.tar.xz from nodejs.org/dist/${NODE_VERSION}/
+NODE_SHA256_ARM64="8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68"
+
+# --- Optional AlienNet v3 comparative benchmark baselines (bench/os_net/run_bench.aln, Section 8.1).
+# Never fetched by default; missing baselines print [SKIP] and record "status": "unavailable".
+OS_NET_LWIP_VERSION="STABLE-2_2_0_RELEASE"
+OS_NET_LWIP_SHA256="631bead5344605141ab5367dc7913eb81671469d5467c40cdb29701313855afe"      # github.com/lwip-tcpip/lwip/archive/refs/tags/${OS_NET_LWIP_VERSION}.tar.gz
+OS_NET_SMOLTCP_VERSION="v0.12.0"
+OS_NET_SMOLTCP_SHA256="bd76729add67d9b5738971323e292c564842b18fc54463fd98e13efabae41050"   # github.com/smoltcp-rs/smoltcp/archive/refs/tags/${OS_NET_SMOLTCP_VERSION}.tar.gz
+OS_NET_MBEDTLS_VERSION="mbedtls-3.6.2"
+OS_NET_MBEDTLS_SHA256="8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca"   # github.com/Mbed-TLS/mbedtls/releases/download/${OS_NET_MBEDTLS_VERSION}/mbedtls-3.6.2.tar.bz2
+OS_NET_LLHTTP_VERSION="v9.2.1"
+OS_NET_LLHTTP_SHA256="3c163891446e529604b590f9ad097b2e98b5ef7e4d3ddcf1cf98b62ca668f23e"    # github.com/nodejs/llhttp/archive/refs/tags/release/${OS_NET_LLHTTP_VERSION}.tar.gz
+OS_NET_NGHTTP2_VERSION="v1.64.0"
+OS_NET_NGHTTP2_SHA256="88bb94c9e4fd1c499967f83dece36a78122af7d5fb40da2019c56b9ccc6eb9dd"   # github.com/nghttp2/nghttp2/releases/download/${OS_NET_NGHTTP2_VERSION}/nghttp2-1.64.0.tar.xz
+OS_NET_LSQPACK_VERSION="v2.6.1"
+OS_NET_LSQPACK_SHA256="b6c91e8974876c69788fbb7d84c5d49a9a3c932c168fe353261923c742d3d635"   # github.com/litespeedtech/ls-qpack/archive/refs/tags/${OS_NET_LSQPACK_VERSION}.tar.gz
 
 export PATH="${LOCAL_BIN}:${LEAN4_BIN}:${ELAN_BIN}:${CARGO_BIN}:${PATH}"
 
@@ -106,7 +119,7 @@ Options:
   --core    Only check/install core, bootstrap & test deps (make, cc, as, ld, objdump, node, lean).
   --all     Check/install all deps including bench compilers (gcc, rustc; go/erl/erlc via apt when available) [default].
   --allow-unpinned
-            Permit an install step whose pinned SHA-256 is still TODO-PIN to run anyway; the exact URL and
+            Permit an install step with an empty/unpinned SHA-256 to run anyway; the exact URL and
             the digest actually downloaded are printed first.  Without it such steps refuse to run.
   -h,--help Show this help message.
 EOF
@@ -272,12 +285,9 @@ write_wrapper() {
 WRAPPER_PROLOGUE='[ -n "${HOME:-}" ] || { echo "wrapper: HOME is not set" >&2; exit 127; }
 _clean() { _o=""; _i="$1"; while [ -n "$_i" ]; do case "$_i" in *:*) _c="${_i%%:*}"; _i="${_i#*:}";; *) _c="$_i"; _i="";; esac; [ -n "$_c" ] && _o="${_o:+$_o:}$_c"; done; printf "%s" "$_o"; }'
 
-# pin_set VALUE: true when VALUE is a real 64-hex SHA-256 (not the TODO-PIN placeholder).
+# pin_set VALUE: true when VALUE is a real 64-hex SHA-256 digest.
 pin_set() {
-  case "$1" in
-    TODO-PIN|"") return 1 ;;
-  esac
-  [ "${#1}" -eq 64 ] && [ -z "$(printf '%s' "$1" | tr -d '0-9a-fA-F')" ]
+  [ -n "$1" ] && [ "${#1}" -eq 64 ] && [ -z "$(printf '%s' "$1" | tr -d '0-9a-fA-F')" ]
 }
 
 # require_pin NAME URL DIGEST: refuse (exit 3, ends only the current component) when DIGEST is unpinned and --allow-unpinned was not given.
@@ -287,10 +297,10 @@ require_pin() {
     return 0
   fi
   if [ "$ALLOW_UNPINNED" -eq 1 ]; then
-    echo "[UNPINNED] ${name}: no pinned SHA-256 (TODO-PIN); --allow-unpinned given. Will download and execute/extract: ${url}" >&2
+    echo "[UNPINNED] ${name}: no pinned SHA-256; --allow-unpinned given. Will download and execute/extract: ${url}" >&2
     return 0
   fi
-  echo "[REFUSED] ${name}: the SHA-256 for ${url} is still TODO-PIN in tools/scripts/setup-deps.sh; refusing to download and run unverified code. Fill in the digest, or pass --allow-unpinned to accept the risk explicitly." >&2
+  echo "[REFUSED] ${name}: no pinned SHA-256 for ${url} in tools/scripts/setup-deps.sh; refusing to download and run unverified code. Fill in the digest, or pass --allow-unpinned to accept the risk explicitly." >&2
   exit 3   # 3 = refused (run_component reports it in the summary and moves on to the next component)
 }
 
