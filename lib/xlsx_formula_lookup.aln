@@ -409,28 +409,116 @@
              (nxt (fx+ i step)))
         (if (fx> nxt n) n nxt))))
 
-  ;; Non-backtracking O(N * M) wildcard matcher supporting '*' (0+ chars), '?' (1 UTF-8 char), and '~' escape (ASCII CI).
-  (def- wc-match-loop ((pat str) (pi i64) (pn i64) (txt str) (ti i64) (tn i64) (star-p i64) (star-t i64)) -> bool
+  ;; True iff pattern contains an unescaped '?' wildcard.
+  (def- wc-has-qmark? ((pat str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte pat i)))
+        (cond
+          ((and (fx= b 126) (fx< (fx+ i 1) n)) (wc-has-qmark? pat (fx+ i 2) n))
+          ((fx= b 63) t)
+          (t (wc-has-qmark? pat (fx+ i 1) n))))))
+
+  ;; Extract one ASCII-lowercased literal segment from pat[i .. n) up to the next unescaped '*' or end.
+  (def- wc-next-seg ((pat str) (i i64) (n i64) (sb !strbuf)) -> (values str i64)
+    (if (fx>= i n) (values (strbuf-to-str sb) i)
+      (let ((b (byte pat i)))
+        (cond
+          ((fx= b 42) (values (strbuf-to-str sb) i))
+          ((and (fx= b 126) (fx< (fx+ i 1) n))
+           (wc-next-seg pat (fx+ i 2) n (strbuf-push-byte! sb (ascii-lo (byte pat (fx+ i 1))))))
+          (t (wc-next-seg pat (fx+ i 1) n (strbuf-push-byte! sb (ascii-lo b))))))))
+
+  ;; Skip consecutive '*' bytes starting at i.
+  (def- wc-skip-stars ((pat str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte pat i) 42)) (wc-skip-stars pat (fx+ i 1) n) i))
+
+  ;; Split a '?' -free wildcard pattern into literal segments plus leading/trailing '*' flags.
+  (def- wc-split-segs ((pat str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((j (wc-skip-stars pat i n)))
+      (if (fx>= j n) (reverse acc)
+        (bind (seg k) (wc-next-seg pat j n (strbuf-new 32))
+          (wc-split-segs pat k n (cons seg acc))))))
+
+  ;; Match middle literal segments sequentially in lo-txt[pos .. end) in O(N + M) via SIMD string-find.
+  (def- wc-find-mids ((lo-txt str) (pos i64) (end i64) (segs (list str))) -> bool
+    (if (null segs) t
+      (let* ((seg (car segs)) (sl (len seg)) (k (string-find lo-txt seg pos)))
+        (if (or (fx< k 0) (fx> (fx+ k sl) end)) nil
+          (wc-find-mids lo-txt (fx+ k sl) end (cdr segs))))))
+
+  ;; Drop the last element of a non-empty list, returning (values init-list last-elem).
+  (def- split-last-str ((xs (list str)) (acc (list str))) -> (values (list str) str)
+    (if (null (cdr xs)) (values (reverse acc) (car xs))
+      (split-last-str (cdr xs) (cons (car xs) acc))))
+
+  ;; Linear-time O(N + M) matcher for wildcard patterns containing only '*' and literal/escaped bytes (no '?').
+  (def- wc-match-stars-only ((pat str) (txt str)) -> bool
+    (let* ((pn (len pat))
+           (tn (len txt))
+           (lead-star (and (fx> pn 0) (fx= (byte pat 0) 42)))
+           (segs (wc-split-segs pat 0 pn nil)))
+      (if (null segs)
+        (or lead-star (fx= tn 0))
+        (let* ((trail-star (and (fx> pn 0) (fx= (byte pat (fx- pn 1)) 42)
+                                (not (wc-trailing-escaped-star? pat pn))))
+               (lo (t/xlsx-ascii-lower txt)))
+          (if (and (not lead-star) (not trail-star) (null (cdr segs)))
+            (equal lo (car segs))
+            (let* ((p0 (if lead-star 0 (len (car segs))))
+                   (ok-head (or lead-star (and (fx<= p0 tn) (string-eq-at lo 0 (car segs)))))
+                   (rem1 (if lead-star segs (cdr segs))))
+              (cond
+                ((not ok-head) nil)
+                ((or trail-star (null rem1)) (wc-find-mids lo p0 tn rem1))
+                (t
+                 (bind (mids last-seg) (split-last-str rem1 nil)
+                   (let ((ll (len last-seg)))
+                     (if (or (fx> (fx+ p0 ll) tn) (not (string-eq-at lo (fx- tn ll) last-seg)))
+                       nil
+                       (wc-find-mids lo p0 (fx- tn ll) mids))))))))))))
+
+  ;; True iff the trailing '*' at pat[pn-1] is escaped by an odd run of preceding '~' bytes.
+  (def- wc-trailing-escaped-star? ((pat str) (pn i64)) -> bool
+    (wc-odd-tildes? pat (fx- pn 2) nil))
+
+  ;; Count parity of contiguous '~' bytes walking backwards from i.
+  (def- wc-odd-tildes? ((pat str) (i i64) (odd bool)) -> bool
+    (if (and (fx>= i 0) (fx= (byte pat i) 126))
+      (wc-odd-tildes? pat (fx- i 1) (not odd))
+      odd))
+
+  ;; Step-budgeted wildcard matcher for '?' patterns supporting '*', '?', and '~' escape (ASCII CI).
+  (def- wc-match-loop ((pat str) (pi i64) (pn i64) (txt str) (ti i64) (tn i64)
+                       (star-p i64) (star-t i64) (vrem i64)) -> (values bool i64)
     (cond
-      ((and (fx>= pi pn) (fx>= ti tn)) t)
+      ((fx<= vrem 0) (values nil -1))
+      ((and (fx>= pi pn) (fx>= ti tn)) (values t vrem))
       ((and (fx< pi pn) (fx= (byte pat pi) 42))
-       (wc-match-loop pat (fx+ pi 1) pn txt ti tn (fx+ pi 1) ti))
+       (wc-match-loop pat (fx+ pi 1) pn txt ti tn (fx+ pi 1) ti (fx- vrem 1)))
       ((and (fx< pi pn) (fx< ti tn) (fx= (byte pat pi) 63))
-       (wc-match-loop pat (fx+ pi 1) pn txt (next-cp txt ti tn) tn star-p star-t))
+       (wc-match-loop pat (fx+ pi 1) pn txt (next-cp txt ti tn) tn star-p star-t (fx- vrem 1)))
       ((and (fx< pi pn) (fx= (byte pat pi) 126) (fx< (fx+ pi 1) pn))
        (cond
          ((and (fx< ti tn) (fx= (ascii-lo (byte pat (fx+ pi 1))) (ascii-lo (byte txt ti))))
-          (wc-match-loop pat (fx+ pi 2) pn txt (fx+ ti 1) tn star-p star-t))
+          (wc-match-loop pat (fx+ pi 2) pn txt (fx+ ti 1) tn star-p star-t (fx- vrem 1)))
          ((and (fx>= star-p 0) (fx< star-t tn))
           (let ((nt (next-cp txt star-t tn)))
-            (wc-match-loop pat star-p pn txt nt tn star-p nt)))
-         (t nil)))
+            (wc-match-loop pat star-p pn txt nt tn star-p nt (fx- vrem 1))))
+         (t (values nil (fx- vrem 1)))))
       ((and (fx< pi pn) (fx< ti tn) (fx= (ascii-lo (byte pat pi)) (ascii-lo (byte txt ti))))
-       (wc-match-loop pat (fx+ pi 1) pn txt (fx+ ti 1) tn star-p star-t))
+       (wc-match-loop pat (fx+ pi 1) pn txt (fx+ ti 1) tn star-p star-t (fx- vrem 1)))
       ((and (fx>= star-p 0) (fx< star-t tn))
        (let ((nt (next-cp txt star-t tn)))
-         (wc-match-loop pat star-p pn txt nt tn star-p nt)))
-      (t nil)))
+         (wc-match-loop pat star-p pn txt nt tn star-p nt (fx- vrem 1))))
+      (t (values nil (fx- vrem 1)))))
+
+  ;; Budget-aware wildcard match dispatching '?' -free patterns to O(N + M) search and '?' patterns to budgeted scan.
+  (def- wc-match-budget ((pat str) (txt str) (vrem i64)) -> (values bool i64)
+    (if (not (wc-has-qmark? pat 0 (len pat)))
+      (let* ((cost (fx+ 1 (fxshr (fx+ (len pat) (len txt)) 4)))
+             (nv (fx- vrem cost)))
+        (if (fx< nv 0) (values nil -1) (values (wc-match-stars-only pat txt) nv)))
+      (wc-match-loop pat 0 (len pat) txt 0 (len txt) -1 -1 vrem)))
 
   ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and wildcard flag.
   (struct CritSpec (op sym) (target t/XlsxCellVal) (wildcard bool))
@@ -466,33 +554,36 @@
            (t (mk-crit '= (parse-crit-rhs s))))))
       (_ (make-critspec '= crit nil))))
 
-  ;; Test whether one cell value satisfies a parsed CritSpec (including Excel * / ? / ~ wildcards).
-  (def- crit-matches? ((spec CritSpec) (cell-val t/XlsxCellVal)) -> bool
+  ;; Test whether one cell value satisfies a parsed CritSpec under visit budget vrem, returning (values matched? nv).
+  (def- crit-matches-budget? ((spec CritSpec) (cell-val t/XlsxCellVal) (vrem i64)) -> (values bool i64)
     (let ((op (critspec-op spec)) (tgt (critspec-target spec)))
       (match cell-val
-        ((t/XErr _) nil)
+        ((t/XErr _) (values nil vrem))
         (_ (cond
              ((critspec-wildcard spec)
               (let ((pat (match tgt ((t/XStr p) p) (_ ""))))
                 (match cell-val
                   ((t/XStr txt)
-                   (let ((m (wc-match-loop pat 0 (len pat) txt 0 (len txt) -1 -1)))
-                     (if (eq op '=) m (not m))))
-                  (_ (eq op '<>)))))
+                   (bind (m nv) (wc-match-budget pat txt vrem)
+                     (if (fx< nv 0) (values nil -1) (values (if (eq op '=) m (not m)) nv))))
+                  (_ (values (eq op '<>) vrem)))))
              ((eq op '=)
-              (match cell-val
-                ((t/XEmpty) (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)))
-                (_ (excel-eq? cell-val tgt))))
+              (values (match cell-val
+                        ((t/XEmpty) (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)))
+                        (_ (excel-eq? cell-val tgt)))
+                      vrem))
              ((eq op '<>)
-              (match cell-val
-                ((t/XEmpty) (match tgt ((t/XEmpty) nil) ((t/XStr s) (fx> (len s) 0)) (_ t)))
-                (_ (not (excel-eq? cell-val tgt)))))
-             ((not (same-family? cell-val tgt)) nil)
-             (t (match (excel-cmp cell-val tgt)
-                  ((r/Err _) nil)
-                  ((r/Ok c)
-                   (cond ((eq op '<) (fx< c 0)) ((eq op '<=) (fx<= c 0))
-                         ((eq op '>) (fx> c 0)) (t (fx>= c 0)))))))))))
+              (values (match cell-val
+                        ((t/XEmpty) (match tgt ((t/XEmpty) nil) ((t/XStr s) (fx> (len s) 0)) (_ t)))
+                        (_ (not (excel-eq? cell-val tgt))))
+                      vrem))
+             ((not (same-family? cell-val tgt)) (values nil vrem))
+             (t (values (match (excel-cmp cell-val tgt)
+                          ((r/Err _) nil)
+                          ((r/Ok c)
+                           (cond ((eq op '<) (fx< c 0)) ((eq op '<=) (fx<= c 0))
+                                 ((eq op '>) (fx> c 0)) (t (fx>= c 0)))))
+                        vrem)))))))
 
   ;; Sparse column-major scan of populated cells in criteria range for COUNTIF, returning (values matches pop-cnt vrem).
   (def- countif-col-loop ((ctx EvalCtx) (sidx i64) (ccells (vec t/XlsxCell)) (i i64) (n i64)
@@ -508,11 +599,14 @@
               (countif-col-loop ctx sidx ccells (t/xlsx-col-lower-bound ccells cc r1) n r1 c1 r2 c2 spec hits pops vrem))
              ((fx> rr r2)
               (countif-col-loop ctx sidx ccells (t/xlsx-col-lower-bound ccells (fx+ cc 1) r1) n r1 c1 r2 c2 spec hits pops vrem))
-             (t (let ((cv (cell-live-val ctx sidx cell)) (nv (fx- vrem 1)))
+             (t (let ((cv (cell-live-val ctx sidx cell)) (nv0 (fx- vrem 1)))
                   (if (t/xempty-p cv)
-                    (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec hits pops nv)
-                    (let ((nh (if (crit-matches? spec cv) (fx+ hits 1) hits)))
-                      (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec nh (fx+ pops 1) nv))))))))))
+                    (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec hits pops nv0)
+                    (bind (hit nv) (crit-matches-budget? spec cv nv0)
+                      (if (fx< nv 0)
+                        (values hits pops -1)
+                        (countif-col-loop ctx sidx ccells (fx+ i 1) n r1 c1 r2 c2 spec
+                                          (if hit (fx+ hits 1) hits) (fx+ pops 1) nv)))))))))))
 
   ;; Evaluate COUNTIF(criteria_range, criteria) in O(populated cells) with O(1) empty-cell adjustment and visit cap.
   (def fn-countif ((ctx EvalCtx) (csidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
@@ -529,9 +623,11 @@
                   (if (fx< nv 0)
                     (values (t/XErr "#NUM!") -1)
                     (let* ((area (fx* (fx+ (fx- r2 r1) 1) (fx+ (fx- c2 c1) 1)))
-                           (empty-cnt (if (fx> area pops) (fx- area pops) 0))
-                           (tot (if (crit-matches? spec (t/XEmpty)) (fx+ hits empty-cnt) hits)))
-                      (values (t/XNum (f64 tot)) nv))))))))))
+                           (empty-cnt (if (fx> area pops) (fx- area pops) 0)))
+                      (bind (em nv2) (crit-matches-budget? spec (t/XEmpty) nv)
+                        (if (fx< nv2 0)
+                          (values (t/XErr "#NUM!") -1)
+                          (values (t/XNum (f64 (if em (fx+ hits empty-cnt) hits))) nv2))))))))))))
 
   ;; Sparse scan over populated cells in criteria range (or sum range when crit matches empty) for SUMIF.
   (def- sumif-col-loop ((ctx EvalCtx) (csidx i64) (ssidx i64) (ccells (vec t/XlsxCell)) (i i64) (n i64)
@@ -549,47 +645,55 @@
              ((fx> rr r2)
               (sumif-col-loop ctx csidx ssidx ccells (t/xlsx-col-lower-bound ccells (fx+ cc 1) r1) n
                               r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc vrem))
-             (t (let* ((nv (fx- vrem 1))
+             (t (let* ((nv0 (fx- vrem 1))
                        (cv (if scan-sum
                              (eval-cell-at ctx csidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))
-                             (cell-live-val ctx csidx cell)))
-                       (hit (crit-matches? spec cv)))
-                  (if (not hit)
-                    (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv)
-                    (let ((sv (cond
-                                (scan-sum (cell-live-val ctx ssidx cell))
-                                (same-rng cv)
-                                (t (eval-cell-at ctx ssidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))))))
-                      (match sv
-                        ((t/XNum x)
-                         (let ((na (f64+ acc x)))
-                           (if (not (t/xlsx-f64-finite? na))
-                             (values (t/XErr "#NUM!") nv)
-                             (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
-                        ((t/XDate x)
-                         (let ((na (f64+ acc x)))
-                           (if (not (t/xlsx-f64-finite? na))
-                             (values (t/XErr "#NUM!") nv)
-                             (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
-                        (_ (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv))))))))))))
+                             (cell-live-val ctx csidx cell))))
+                  (bind (hit nv) (crit-matches-budget? spec cv nv0)
+                    (cond
+                      ((fx< nv 0) (values (t/XErr "#NUM!") -1))
+                      ((not hit)
+                       (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv))
+                      (t (let ((sv (cond
+                                     (scan-sum (cell-live-val ctx ssidx cell))
+                                     (same-rng cv)
+                                     (t (eval-cell-at ctx ssidx (fx+ sr1 (fx- rr r1)) (fx+ sc1 (fx- cc c1)))))))
+                           (match sv
+                             ((t/XNum x)
+                              (let ((na (f64+ acc x)))
+                                (if (not (t/xlsx-f64-finite? na))
+                                  (values (t/XErr "#NUM!") nv)
+                                  (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
+                             ((t/XDate x)
+                              (let ((na (f64+ acc x)))
+                                (if (not (t/xlsx-f64-finite? na))
+                                  (values (t/XErr "#NUM!") nv)
+                                  (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec na nv))))
+                             (_ (sumif-col-loop ctx csidx ssidx ccells (fx+ i 1) n r1 c1 r2 c2 sr1 sc1 same-rng scan-sum spec acc nv))))))))))))))
 
   ;; Evaluate SUMIF(criteria_range, criteria [, sum_range]) sparsely with finiteness checking and visit budget.
   (def fn-sumif ((ctx EvalCtx) (csidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                  (crit t/XlsxCellVal) (ssidx i64) (sr1 i64) (sc1 i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (match crit
       ((t/XErr ec) (values (t/XErr ec) vrem))
-      (_ (cond
-           ((or (fx< csidx 0) (fx< ssidx 0)) (values (t/XErr "#REF!") vrem))
-           ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
-           (t (let* ((spec (parse-criteria crit))
-                     (same (and (fx= csidx ssidx) (fx= r1 sr1) (fx= c1 sc1)))
-                     (scan-sum (and (not same) (crit-matches? spec (t/XEmpty)))))
-                (if scan-sum
+      (_
+        (cond
+          ((or (fx< csidx 0) (fx< ssidx 0)) (values (t/XErr "#REF!") vrem))
+          ((not (range-within-limit? ctx r1 c1 r2 c2)) (values (t/XErr "#NUM!") vrem))
+          (t
+           (let* ((spec (parse-criteria crit))
+                  (same (and (fx= csidx ssidx) (fx= r1 sr1) (fx= c1 sc1))))
+             (bind (em nv0)
+               (if same (values nil vrem) (crit-matches-budget? spec (t/XEmpty) vrem))
+               (cond
+                 ((fx< nv0 0) (values (t/XErr "#NUM!") -1))
+                 (em
                   (let* ((sr2 (fx+ sr1 (fx- r2 r1)))
                          (sc2 (fx+ sc1 (fx- c2 c1)))
                          (scells (at (evalctx-col-sheets ctx) ssidx))
                          (st (t/xlsx-col-lower-bound scells sc1 sr1)))
-                    (sumif-col-loop ctx csidx ssidx scells st (len scells) sr1 sc1 sr2 sc2 r1 c1 nil t spec 0.0 vrem))
+                    (sumif-col-loop ctx csidx ssidx scells st (len scells) sr1 sc1 sr2 sc2 r1 c1 nil t spec 0.0 nv0)))
+                 (t
                   (let* ((ccells (at (evalctx-col-sheets ctx) csidx))
                          (st (t/xlsx-col-lower-bound ccells c1 r1)))
-                    (sumif-col-loop ctx csidx ssidx ccells st (len ccells) r1 c1 r2 c2 sr1 sc1 same nil spec 0.0 vrem))))))))))
+                    (sumif-col-loop ctx csidx ssidx ccells st (len ccells) r1 c1 r2 c2 sr1 sc1 same nil spec 0.0 nv0))))))))))))
