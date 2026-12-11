@@ -64,6 +64,27 @@
   (def- wrap-ptx ((body str)) -> str
     (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" body))
 
+  ;; Emits blockDim == (128, 1, 1) and gridDim.z == 1 fail-closed trap (plus gridDim.y == 1 if check-gy1).
+  (def- hstu-block-guard ((check-gy1 bool)) -> str
+    (cat
+      "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128;\n"
+      "  mov.u32 %r0, %ntid.y; setp.ne.u32 %p1, %r0, 1; or.pred %p0, %p0, %p1;\n"
+      "  mov.u32 %r0, %ntid.z; setp.ne.u32 %p1, %r0, 1; or.pred %p0, %p0, %p1;\n"
+      (if check-gy1 "  mov.u32 %r0, %nctaid.y; setp.ne.u32 %p1, %r0, 1; or.pred %p0, %p0, %p1;\n" "")
+      "  mov.u32 %r0, %nctaid.z; setp.ne.u32 %p1, %r0, 1; or.pred %p0, %p0, %p1; @%p0 trap;\n"))
+
+  ;; Emits non-null, 4-byte alignment traps and cvta.to.global.u64 for 5 f32 pointers (%rd0,%rd2,%rd4,%rd6,%rd8).
+  (def- hstu-ptr5-guard () -> str
+    (cat
+      "  setp.eq.u64 %p0, %rd0, 0; setp.eq.u64 %p1, %rd2, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u64 %p1, %rd4, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u64 %p1, %rd6, 0; or.pred %p0, %p0, %p1;\n"
+      "  setp.eq.u64 %p1, %rd8, 0; or.pred %p0, %p0, %p1;\n"
+      "  or.b64 %rd12, %rd0, %rd2; or.b64 %rd12, %rd12, %rd4; or.b64 %rd12, %rd12, %rd6; or.b64 %rd12, %rd12, %rd8;\n"
+      "  and.b64 %rd12, %rd12, 3; setp.ne.u64 %p1, %rd12, 0; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+      "  cvta.to.global.u64 %rd0, %rd0; cvta.to.global.u64 %rd2, %rd2; cvta.to.global.u64 %rd4, %rd4;\n"
+      "  cvta.to.global.u64 %rd6, %rd6; cvta.to.global.u64 %rd8, %rd8;\n"))
+
   ;; Full PTX module packing 4 [R, C] f32 matrices horizontally into [R, 4*C] with 719 launch traps.
   (def hstu-pack4w-ptx () -> str
     (wrap-ptx
@@ -77,18 +98,20 @@
         "  .param .u32 p_R, .param .u32 p_C\n"
         ") {\n"
         "  .reg .pred %p<6>; .reg .b32 %r<14>; .reg .b64 %rd<22>; .reg .f32 %f<6>;\n"
-        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        (hstu-block-guard t)
         "  ld.param.u32 %r1, [p_R]; ld.param.u32 %r2, [p_C];\n"
         "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
         "  setp.gt.u32 %p1, %r1, 65535; or.pred %p0, %p0, %p1;\n"
-        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
-        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 33554431; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1; @%p0 trap;\n"
         "  mul.wide.u32 %rd10, %r1, %r2; shl.b64 %rd11, %rd10, 2;\n"
+        "  add.u64 %rd12, %rd10, 127; shr.u64 %rd12, %rd12, 7;\n"
+        "  mov.u32 %r3, %nctaid.x; cvt.u64.u32 %rd13, %r3; setp.ne.u64 %p0, %rd13, %rd12; @%p0 trap;\n"
         "  ld.param.u64 %rd0, [p_w0]; ld.param.u64 %rd1, [p_w0_len]; setp.lt.u64 %p0, %rd1, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd2, [p_w1]; ld.param.u64 %rd3, [p_w1_len]; setp.lt.u64 %p0, %rd3, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd4, [p_w2]; ld.param.u64 %rd5, [p_w2_len]; setp.lt.u64 %p0, %rd5, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd6, [p_w3]; ld.param.u64 %rd7, [p_w3_len]; setp.lt.u64 %p0, %rd7, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd8, [p_out]; ld.param.u64 %rd9, [p_out_len]; setp.lt.u64 %p0, %rd9, %rd11; @%p0 trap;\n"
+        (hstu-ptr5-guard)
         "  mov.u32 %r3, %ctaid.x; mov.u32 %r8, %tid.x; mad.lo.u32 %r3, %r3, 128, %r8;\n"
         "  mul.lo.u32 %r4, %r1, %r2; setp.ge.u32 %p0, %r3, %r4; @%p0 bra P4_END;\n"
         "  div.u32 %r5, %r3, %r2; rem.u32 %r6, %r3, %r2;\n"
@@ -119,19 +142,21 @@
         "  .param .u32 p_L, .param .u32 p_C\n"
         ") {\n"
         "  .reg .pred %p<6>; .reg .b32 %r<16>; .reg .b64 %rd<24>; .reg .f32 %f<8>;\n"
-        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        (hstu-block-guard nil)
         "  ld.param.u32 %r1, [p_L]; ld.param.u32 %r2, [p_C];\n"
         "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
         "  setp.gt.u32 %p1, %r1, 262140; or.pred %p0, %p0, %p1;\n"
-        "  setp.gt.u32 %p1, %r2, 268435455; or.pred %p0, %p0, %p1;\n"
-        "  mov.u32 %r3, %nctaid.y; setp.gt.u32 %p1, %r3, 65535; or.pred %p0, %p0, %p1;\n"
-        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 2097152; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  setp.gt.u32 %p1, %r2, 268435455; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  add.u32 %r3, %r2, 127; shr.u32 %r3, %r3, 7; mov.u32 %r0, %nctaid.x; setp.ne.u32 %p0, %r0, %r3;\n"
+        "  add.u32 %r3, %r1, 3; shr.u32 %r3, %r3, 2; mov.u32 %r0, %nctaid.y; setp.ne.u32 %p1, %r0, %r3;\n"
+        "  or.pred %p0, %p0, %p1; @%p0 trap;\n"
         "  mul.wide.u32 %rd10, %r1, %r2; shl.b64 %rd11, %rd10, 2;\n"
         "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_in_len]; setp.lt.u64 %p0, %rd1, %rd11; @%p0 trap;\n"
         "  ld.param.u64 %rd2, [p_q]; ld.param.u64 %rd3, [p_q_len]; setp.lt.u64 %p0, %rd3, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd4, [p_k]; ld.param.u64 %rd5, [p_k_len]; setp.lt.u64 %p0, %rd5, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd6, [p_v]; ld.param.u64 %rd7, [p_v_len]; setp.lt.u64 %p0, %rd7, %rd10; @%p0 trap;\n"
         "  ld.param.u64 %rd8, [p_u]; ld.param.u64 %rd9, [p_u_len]; setp.lt.u64 %p0, %rd9, %rd10; @%p0 trap;\n"
+        (hstu-ptr5-guard)
         "  mov.u32 %r4, %tid.x; shr.u32 %r9, %r4, 5; and.b32 %r10, %r4, 31;\n"
         "  mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r9;\n"
         "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra S4_END;\n"

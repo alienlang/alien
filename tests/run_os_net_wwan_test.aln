@@ -1,0 +1,900 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wwan_test.aln -- AlienOS Wireless v3 Wave awl-4 WWAN (USB MBIM) test suite.
+;;;
+;;; Covers docs/ALIEN-OS-WIRELESS-DESIGN.md Section 8.1 WWAN + Section 8.3 dynamic link_kind=2
+;;; settlement requirements:
+;;;   1. wwan_drv RX-only TX rejection (ERR_RIGHTS), alt=1 fw-qualified gating, monotonic
+;;;      (buf-id, gen) URB reuse (ERR_STALE), 0 B / >16384 B drops, delayed old bulk-IN URB across
+;;;      same-session ifc_epoch update (dropped-stale-urb++), and alt=0 pipe-drain qualification.
+;;;   2. AOSWL1 T3-HW WWAN policy + ERR_NOSYS production boot gate, 6-op MBIM REQUAL-INIT allowlist,
+;;;      DEVICE_CAPS SET/non-empty rejection, unassociated GET_ENCAP_RSP rejection, RADIO_ON/CONNECT/
+;;;      ALT1 refusal, stale pre-reset reply rejection, vendor UUID/QMI/AT rejection, FUNCTION_ERROR
+;;;      retirement, INDICATE_STATUS {9,10,12,15} allowlist, and term_latch mid-REQUAL-INIT.
+;;;   3. GET_NTB_PARAMETERS non-default alignment/divisor/remainder, single-MTU fit fail-closed,
+;;;      wrong-format NTB32/NTB16 rejection, asymmetric max_ntb_out < max_ntb_in & wNtbOutMaxDatagrams
+;;;      batch splitting, NTB16/NTB32 declared block_len bounds & overlapping datagram drops.
+;;;   4. Negative IP-family intersection (IPv6 on IPv4-only APN), recorded Section 8.3 dynamic
+;;;      link_kind=2 settlement (net-ifc-update-dynamic-ip, unassigned sibling isolation, own dynamic
+;;;      IPv4/IPv6 DENY, p2p ZONE-PUBLIC route selection, route-unauth-link-ok / RFC-1918 / LISTEN).
+;;;   5. WL-QUAL-MBIM-SESSION-PURGE same-session_id PDN replacement, registration states {0,1,2,6}
+;;;      and live HOME->ROAMING/PARTNER fencing, atomic boot-lifetime TX+RX quota ledger & consent
+;;;      reset, post-debit pause across PDN replacement / RFKILL / Path A reopen, RadioGateWord
+;;;      dual-winner arbitration, single-use tokens, base-rev CAS, SEQ_MAX-1 vs SEQ_MAX|BIT59,
+;;;      and wwand-finalize-terminal.
+
+(import result :as res)
+(import str :as s)
+(import os_net_abi :as nabi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_route :as route)
+(import os_net_hal_link :as hlink)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_profiles :as wlp)
+(import os_net_wwan :as wwan)
+(import os_net_wwan_drv :as wdrv)
+(import os_net_wwand :as wwand)
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Test Helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert okp is true; prints [FAIL] to stderr and returns nil on failure.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wwan: " msg)) nil)))
+
+;; Return true iff r is Err and its error string contains needle.
+(def- err-has-p ((r (res/Result any str)) (needle str)) -> bool
+  (match r
+    ((res/Err e) (s/contains e needle))
+    ((res/Ok _) nil)))
+
+;; Build an n-byte string filled with repeated byte b.
+(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build a 4-byte IPv4 address from four octets.
+(def- mk-v4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 4))
+         ((sb !strbuf) (strbuf-push-byte! sb a))
+         ((sb !strbuf) (strbuf-push-byte! sb b))
+         ((sb !strbuf) (strbuf-push-byte! sb c))
+         ((sb !strbuf) (strbuf-push-byte! sb d)))
+    (strbuf-to-str sb)))
+
+;; Build a 16-byte IPv6 address from 8 big-endian 16-bit hextets.
+(def- mk-v6 ((h0 i64) (h1 i64) (h2 i64) (h3 i64)
+             (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h0 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h0 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h1 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h1 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h2 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h2 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h3 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h3 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h4 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h4 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h5 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h5 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h6 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h6 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr h7 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand h7 255))))
+    (strbuf-to-str sb)))
+
+;; Build an n-byte synthetic IPv4 packet (version nibble = 4, IHL = 5).
+(def- mk-v4-pkt ((n i64) (fill i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new n))
+         ((sb !strbuf) (strbuf-push-byte! sb 69)))
+    (mk-bytes (fx- n 1) fill sb)))
+
+;; Build an n-byte synthetic IPv6 packet (version nibble = 6).
+(def- mk-v6-pkt ((n i64) (fill i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new n))
+         ((sb !strbuf) (strbuf-push-byte! sb 96)))
+    (mk-bytes (fx- n 1) fill sb)))
+
+;; Replace a single byte at offset off in string s with value b.
+(def- set-byte-at ((s str) (off i64) (b i64)) -> str
+  (cat (sub s 0 off) (bytes-byte b) (sub s (fx+ off 1) (len s))))
+
+;; Write a 16-bit little-endian value v at offset off in string s.
+(def- set-u16-le-at ((s str) (off i64) (v i64)) -> str
+  (set-byte-at (set-byte-at s off (fxand v 255)) (fx+ off 1) (fxand (fxshr v 8) 255)))
+
+;; Write a 32-bit little-endian value v at offset off in string s.
+(def- set-u32-le-at ((s str) (off i64) (v i64)) -> str
+  (set-u16-le-at (set-u16-le-at s off (fxand v 65535)) (fx+ off 2) (fxand (fxshr v 16) 65535)))
+
+;; Drive all 6 non-RF MBIM REQUAL-INIT ops on radio r0 at reset-inc and open into ACTIVE (0).
+(def- run-requal-to-active ((r0 wwand/WwandRadioState) (ntbp wwan/NtbParams)
+                            (reset-inc i64)) -> (res/Result wwand/WwandRadioState str)
+  (let* ((uuid (wwan/wwan-basic-connect-uuid))
+         (t1 (wwand/wwandradiostate-next-txn-id r0))
+         (r1 (res/ok-val (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-OPEN) reset-inc 0 0 0 nil)))
+         (r2 (res/ok-val (wwand/wwand-requal-init-step r1 (wwan/WWAN-INIT-GET-ENCAP-RSP) reset-inc 0 0 0 nil)))
+         (r3 (res/ok-val (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-OPEN-DONE) 1 reset-inc t1 "" 0 1 16 0)))
+         (t2 (wwand/wwandradiostate-next-txn-id r3))
+         (r4 (res/ok-val (wwand/wwand-requal-init-step r3 (wwan/WWAN-INIT-DEVICE-CAPS) reset-inc
+                           (wwan/MBIM-CID-DEVICE-CAPS) (wwan/MBIM-CMD-QUERY) 0 nil)))
+         (r5 (res/ok-val (wwand/wwand-on-mbim-reply r4 (wwan/MBIM-COMMAND-DONE) 1 reset-inc t2 uuid
+                           (wwan/MBIM-CID-DEVICE-CAPS) 1 64 0)))
+         (r6 (res/ok-val (wwand/wwand-requal-init-step r5 (wwan/WWAN-INIT-GET-NTB-PARAMS) reset-inc 0 0 0 ntbp)))
+         (r7 (res/ok-val (wwand/wwand-requal-init-step r6 (wwan/WWAN-INIT-SET-NTB-FORMAT) reset-inc 0 0 0 nil)))
+         (r8 (res/ok-val (wwand/wwand-requal-init-step r7 (wwan/WWAN-INIT-SET-NTB-IN-SIZE) reset-inc 0 0 0 nil))))
+    (wwand/wwand-finish-requal-open r8)))
+
+;; Build an ACTIVE, alt=1, HOME-registered, IPv4-configured WWAN radio ready for TX/RX cuts.
+(def- mk-ready-radio ((qual-flags i64) (allowed-fam i64) (roam-allow bool)
+                      (quota i64)) -> wwand/WwandRadioState
+  (let* ((ledg (res/ok-val (wwan/wwan-quota-ledger-new 4 1 quota)))
+         (ntbp (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (r0 (wwand/wwand-radio-new 1 4 1 1 qual-flags allowed-fam roam-allow ledg))
+         (r1 (res/ok-val (run-requal-to-active r0 ntbp 1)))
+         (r2 (res/ok-val (wwand/wwand-activate-data-alt1 r1)))
+         (r3 (wwand/wwand-update-reg-state r2 (wwan/WWAN-REG-HOME) nil nil))
+         (r4 (res/ok-val (wwand/wwand-replace-pdn-session r3 0 t 4 1 0 0))))
+    (res/ok-val (wwand/wwand-apply-ip-config r4 (mk-v4 100 64 1 5) ""))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Group 1 -- wwan_drv RX-Only, Submission-Tagged URB & alt=0 Drain
+;; ---------------------------------------------------------------------------
+
+;; Verify wwan_drv RX-only enforcement, submission-tagged URB stale drop, and alt=0 pipe drain.
+(def- test-wwan-drv-rx-and-drain () -> bool !io
+  (let* ((bad-id (wdrv/wwan-drv-new 0 4 1))
+         (d0 (res/ok-val (wdrv/wwan-drv-new 1 4 1)))
+         (tx-revoked (wdrv/wwan-drv-reject-tx d0 "NTB"))
+         (alt-unqual (wdrv/wwan-drv-set-alt1 d0 nil))
+         (alt-revoked (wdrv/wwan-drv-set-alt1 d0 t))
+         (probe-rev (wdrv/wwan-drv-probe-usb d0))
+         (d1 (wdrv/wwan-drv-grant-rx-slice d0 1 2 3 4))
+         (tx-granted (wdrv/wwan-drv-reject-tx d1 "NTB"))
+         (sub-alt0 (wdrv/wwan-drv-submit-bulk-in d1 0 1))
+         (d2 (res/ok-val (wdrv/wwan-drv-set-alt1 d1 t)))
+         (sub-oob (wdrv/wwan-drv-submit-bulk-in d2 32 1))
+         (d3 (res/ok-val (wdrv/wwan-drv-submit-bulk-in d2 0 1)))
+         (reuse-same (wdrv/wwan-drv-submit-bulk-in d3 0 1))
+         (reuse-lower (wdrv/wwan-drv-submit-bulk-in d3 0 0))
+         (c-empty (res/ok-val (wdrv/wwan-drv-complete-bulk-in d3 0 1 "")))
+         (d4 (car c-empty))
+         (recomplete (wdrv/wwan-drv-complete-bulk-in d4 0 1 "ABCD"))
+         (d5 (res/ok-val (wdrv/wwan-drv-submit-bulk-in d4 0 2)))
+         (big-ntb (mk-bytes 16385 65 (strbuf-new 16385)))
+         (c-over (res/ok-val (wdrv/wwan-drv-complete-bulk-in d5 0 2 big-ntb)))
+         (d6 (car c-over))
+         (d7 (res/ok-val (wdrv/wwan-drv-submit-bulk-in d6 1 1)))
+         (d8 (wdrv/wwan-drv-update-epochs d7 1 2 3 5))
+         (c-stale (res/ok-val (wdrv/wwan-drv-complete-bulk-in d8 1 1 "DELAYED-NTB")))
+         (d9 (car c-stale))
+         (d10 (res/ok-val (wdrv/wwan-drv-submit-bulk-in d9 2 1)))
+         (c-ok (res/ok-val (wdrv/wwan-drv-complete-bulk-in d10 2 1 "LIVE-NTB")))
+         (comp-ok (cdr c-ok))
+         (d11 (wdrv/wwan-drv-modem-buffer-inject (car c-ok) "STALE-MODEM-NTB"))
+         (drain-unqual (wdrv/wwan-drv-alt0-pipe-drain d11 nil))
+         (drain-ok (res/ok-val (wdrv/wwan-drv-alt0-pipe-drain d11 t)))
+         (d12 (car drain-ok))
+         (proof (cdr drain-ok))
+         (probe-ok (wdrv/wwan-drv-probe-usb d12))
+         (d13 (wdrv/wwan-drv-revoke-rx-slice d12))
+         (ok t)
+         (ok (chk (err-has-p bad-id "ERR_ARG") "wwan-drv-new rejects boot-id=0" ok))
+         (ok (chk (and (err-has-p tx-revoked "ERR_RIGHTS") (err-has-p tx-granted "ERR_RIGHTS"))
+                  "wwan-drv-reject-tx fails ERR_RIGHTS" ok))
+         (ok (chk (and (err-has-p alt-unqual "ERR_STATE") (err-has-p alt-revoked "ERR_STATE"))
+                  "wwan-drv-set-alt1 requires fw-qualified and granted slice" ok))
+         (ok (chk (and (err-has-p sub-alt0 "ERR_STATE") (err-has-p sub-oob "ERR_LIMIT"))
+                  "bulk-in requires alt=1 and buf-id in 0..31" ok))
+         (ok (chk (and (err-has-p reuse-same "ERR_STALE")
+                       (err-has-p reuse-lower "ERR_STALE")
+                       (err-has-p recomplete "ERR_STALE"))
+                  "monotonic (buf-id, gen) reuse and double-complete rejected ERR_STALE" ok))
+         (ok (chk (and (null (cdr c-empty)) (null (cdr c-over))
+                       (fx= (wdrv/wwandrvstate-dropped-oversize d6) 2))
+                  "0 B and >16384 B bulk-IN dropped and counted" ok))
+         (ok (chk (and (null (cdr c-stale))
+                       (fx= (wdrv/wwandrvstate-dropped-stale-urb d9) 1))
+                  "delayed bulk-IN across ifc_epoch update discarded with dropped-stale-urb++" ok))
+         (ok (chk (and (not (null comp-ok))
+                       (fx= (wlabi/wlrxcompletion-ifc-epoch comp-ok) 5)
+                       (equal (wlabi/wlrxcompletion-payload comp-ok) "LIVE-NTB"))
+                  "valid bulk-IN stamps live epoch WlRxCompletion" ok))
+         (ok (chk (and (err-has-p drain-unqual "ERR_NOSYS")
+                       (fx= (length (wdrv/wwandrvstate-modem-buffered-ntbs d11)) 1))
+                  "unqualified alt=0 pipe-drain fails ERR_NOSYS leaving modem buffer uncleared" ok))
+         (ok (chk (and (null (wdrv/wwandrvstate-modem-buffered-ntbs d12))
+                       (fx= (wdrv/wwandrvstate-alt-setting d12) 0)
+                       (fx= (wdrv/wwanpipedrainproof-drain-epoch proof) 1)
+                       (fx= (wdrv/wwanpipedrainproof-radio-id proof) 4))
+                  "qualified alt=0 pipe-drain clears modem buffer and mints WwanPipeDrainProof" ok))
+         (ok (chk (and (res/err-p probe-rev) (res/ok-p probe-ok)
+                       (wdrv/wwandrvstate-bus-revoked d13))
+                  "read-only USB probe and slice revoke work cleanly" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Group 2 -- MBIM 6-Op REQUAL-INIT, Per-Class Reply Matching & Vendor UUID
+;; ---------------------------------------------------------------------------
+
+;; Verify AOSWL1 T3-HW WWAN policy, 6-op MBIM REQUAL-INIT, reply matching, and vendor UUID rejection.
+(def- test-mbim-requal-and-replies () -> bool (!io !ffi !fs-ro)
+  (let* ((wpol (wlp/os-wl-demo-policy-t3-wwan))
+         (pol-ok (match (wlp/os-wl-policy-encode wpol)
+                   ((res/Err _) nil)
+                   ((res/Ok w)
+                    (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                                w (wlp/os-wl-demo-net-t3-wwan) (wlp/os-wl-demo-aosh1-t3-wwan)
+                                (wlp/WL-PROF-T3-HW-WWAN) t)))))
+         (nosys-ok (err-has-p (wwand/wwand-boot-production (wwand/wwand-broker-new 1) wpol) "ERR_NOSYS"))
+         (ledg (res/ok-val (wwan/wwan-quota-ledger-new 4 1 65536)))
+         (ntbp (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (r0 (wwand/wwand-radio-new 1 4 1 1 (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil ledg))
+         (uuid (wwan/wwan-basic-connect-uuid))
+         (vendor-uuid (mk-bytes 16 170 (strbuf-new 16)))
+         (rf-deny (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-RADIO-ON) 1 0 0 0 nil))
+         (conn-deny (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-CONNECT) 1 0 0 0 nil))
+         (alt1-deny (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-ALT1) 1 0 0 0 nil))
+         (dc-set (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-DEVICE-CAPS) 1
+                   (wwan/MBIM-CID-DEVICE-CAPS) (wwan/MBIM-CMD-SET) 0 nil))
+         (dc-len (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-DEVICE-CAPS) 1
+                   (wwan/MBIM-CID-DEVICE-CAPS) (wwan/MBIM-CMD-QUERY) 4 nil))
+         (unassoc-rsp (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-GET-ENCAP-RSP) 1 0 0 0 nil))
+         (stale-rinc (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-OPEN) 0 0 0 0 nil))
+         (r1 (res/ok-val (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-OPEN) 1 0 0 0 nil)))
+         (r2 (res/ok-val (wwand/wwand-requal-init-step r1 (wwan/WWAN-INIT-GET-ENCAP-RSP) 1 0 0 0 nil)))
+         (bad-rinc (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-OPEN-DONE) 1 0 1 "" 0 1 16 0))
+         (bad-txn (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-OPEN-DONE) 1 1 99 "" 0 1 16 0))
+         (bad-cls (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-CLOSE-DONE) 1 1 1 "" 0 1 16 0))
+         (ferr-init (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-FUNCTION-ERROR-MSG)
+                      1 1 1 "" 0 1 16 0))
+         (r4 (res/ok-val (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-OPEN-DONE) 1 1 1 "" 0 1 16 0)))
+         (r5 (res/ok-val (wwand/wwand-requal-init-step r4 (wwan/WWAN-INIT-DEVICE-CAPS) 1
+                           (wwan/MBIM-CID-DEVICE-CAPS) (wwan/MBIM-CMD-QUERY) 0 nil)))
+         (vend-cmd (wwand/wwand-on-mbim-reply r5 (wwan/MBIM-COMMAND-DONE) 1 1 2 vendor-uuid
+                     (wwan/MBIM-CID-DEVICE-CAPS) 1 64 0))
+         (bad-cid (wwand/wwand-on-mbim-reply r5 (wwan/MBIM-COMMAND-DONE) 1 1 2 uuid 99 1 64 0))
+         (r6 (res/ok-val (wwand/wwand-on-mbim-reply r5 (wwan/MBIM-COMMAND-DONE) 1 1 2 uuid
+                           (wwan/MBIM-CID-DEVICE-CAPS) 1 64 0)))
+         (ind-vend (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 vendor-uuid 9 1 32 3))
+         (ind-bad-cid (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 uuid 1 1 32 3))
+         (ind-9 (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 uuid 9 1 32 3))
+         (ind-10 (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 uuid 10 1 32 1))
+         (ind-12 (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 uuid 12 1 32 1))
+         (ind-15 (wwand/wwand-on-mbim-reply r6 (wwan/MBIM-INDICATE-STATUS-MSG) 1 1 0 uuid 15 1 32 1))
+         (r-dead-mid (wwand/wwand-rfkill-retire r6 t))
+         (post-term (wwand/wwand-requal-init-step r-dead-mid (wwan/WWAN-INIT-GET-NTB-PARAMS) 1 0 0 0 ntbp))
+         (r7 (res/ok-val (wwand/wwand-requal-init-step r6 (wwan/WWAN-INIT-GET-NTB-PARAMS) 1 0 0 0 ntbp)))
+         (r8 (res/ok-val (wwand/wwand-requal-init-step r7 (wwan/WWAN-INIT-SET-NTB-FORMAT) 1 0 0 0 nil)))
+         (r9 (res/ok-val (wwand/wwand-requal-init-step r8 (wwan/WWAN-INIT-SET-NTB-IN-SIZE) 1 0 0 0 nil)))
+         (r-act (res/ok-val (wwand/wwand-finish-requal-open r9)))
+         (ok t)
+         (ok (chk (and pol-ok nosys-ok) "AOSWL1 T3-HW WWAN policy & ERR_NOSYS boot gate" ok))
+         (ok (chk (and (err-has-p rf-deny "ERR_PERM")
+                       (err-has-p conn-deny "ERR_PERM")
+                       (err-has-p alt1-deny "ERR_PERM"))
+                  "RADIO_ON/CONNECT/ALT1 refused in REQUALIFYING" ok))
+         (ok (chk (and (err-has-p dc-set "ERR_PERM")
+                       (err-has-p dc-len "ERR_PERM")
+                       (err-has-p unassoc-rsp "ERR_PERM")
+                       (err-has-p stale-rinc "ERR_STALE"))
+                  "DEVICE_CAPS SET/non-empty, unassociated GET_ENCAP_RSP, stale reset_inc rejected" ok))
+         (ok (chk (and (err-has-p bad-rinc "ERR_STALE")
+                       (err-has-p bad-txn "ERR_STALE")
+                       (err-has-p bad-cls "ERR_NET_PROTO"))
+                  "stale pre-reset reply, wrong txn_id, and wrong class rejected" ok))
+         (ok (chk (err-has-p ferr-init "ERR_FAULT")
+                  "FUNCTION_ERROR during REQUALIFYING faults (M1) instead of qualifying" ok))
+         (ok (chk (and (err-has-p vend-cmd "ERR_RIGHTS") (err-has-p bad-cid "ERR_RIGHTS"))
+                  "vendor UUID / QMI / AT and disallowed CID rejected ERR_RIGHTS" ok))
+         (ok (chk (and (err-has-p ind-vend "ERR_RIGHTS")
+                       (err-has-p ind-bad-cid "ERR_RIGHTS")
+                       (res/ok-p ind-9) (res/ok-p ind-10)
+                       (res/ok-p ind-12) (res/ok-p ind-15))
+                  "INDICATE_STATUS enforces Basic Connect UUID and {9,10,12,15} allowlist" ok))
+         (ok (chk (err-has-p post-term "ERR_STATE")
+                  "term_latch mid-REQUAL-INIT stops further tickets" ok))
+         (ok (chk (and (fx= (wwand/wwand-radio-state r-act) (wlabi/WL-RADIO-ACTIVE))
+                       (wwand/wwandradiostate-fw-qualified r-act))
+                  "all 6 REQUAL-INIT ops transition to ACTIVE with fw-qualified == t" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. Group 3 -- NTB Params, NTB16/NTB32 Framing, Asymmetric Split & Overlaps
+;; ---------------------------------------------------------------------------
+
+;; Verify GET_NTB_PARAMETERS validation, NTB16/32 round-trip, wrong-format, split, and overlap drops.
+(def- test-ntb-params-and-framing () -> bool !io
+  (let* ((p16-custom (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 16 16 4 16 16 4 8 1420))
+         (p32-custom (wwan/make-ntbparams (wwan/NTB-MODE-32) 4096 4096 8 8 4 8 8 4 8 1420))
+         (p-asym-align (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 16 16 4 8 8 4 8 1420))
+         (p-too-small (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 1520 4 4 0 32 64 60 4 1500))
+         (p-asym (wwan/make-ntbparams (wwan/NTB-MODE-16) 8192 1600 4 4 0 4 4 0 2 1420))
+         (p-dg-cap (wwan/make-ntbparams (wwan/NTB-MODE-16) 8192 4096 4 4 0 4 4 0 2 1420))
+         (pkt-a (mk-v4-pkt 60 11))
+         (pkt-b (mk-v4-pkt 60 22))
+         (pkt-500 (mk-v4-pkt 500 33))
+         (ntb16-list (res/ok-val (wwan/wwan-ntb-frame-batch p16-custom 0 (list pkt-a pkt-b) 4)))
+         (ntb16-blob (car ntb16-list))
+         (defr16 (res/ok-val (wwan/wwan-ntb-deframe p16-custom 0 ntb16-blob 4)))
+         (ntb32-list (res/ok-val (wwan/wwan-ntb-frame-batch p32-custom 0 (list pkt-a pkt-b) 4)))
+         (ntb32-blob (car ntb32-list))
+         (defr32 (res/ok-val (wwan/wwan-ntb-deframe p32-custom 0 ntb32-blob 4)))
+         (wrong-32-on-16 (wwan/wwan-ntb-deframe p16-custom 0 ntb32-blob 4))
+         (wrong-16-on-32 (wwan/wwan-ntb-deframe p32-custom 0 ntb16-blob 4))
+         (wrong-sid (wwan/wwan-ntb-deframe p16-custom 1 ntb16-blob 4))
+         (asym-ntbs (res/ok-val (wwan/wwan-ntb-frame-batch p-asym 0
+                                  (list pkt-500 pkt-500 pkt-500 pkt-500 pkt-500) 4)))
+         (asym-max-ok (and (fx= (length asym-ntbs) 3)
+                           (fx<= (len (car asym-ntbs)) 1600)
+                           (fx<= (len (car (cdr asym-ntbs))) 1600)
+                           (fx<= (len (car (cdr (cdr asym-ntbs)))) 1600)))
+         (dg-cap-ntbs (res/ok-val (wwan/wwan-ntb-frame-batch p-dg-cap 0
+                                    (list pkt-a pkt-b pkt-a pkt-b pkt-a) 4)))
+         (dg-cap-ok (and (fx= (length dg-cap-ntbs) 3)
+                         (fx= (length (res/ok-val (wwan/wwan-ntb-deframe p-dg-cap 0 (car dg-cap-ntbs) 4))) 2)
+                         (fx= (length (res/ok-val (wwan/wwan-ntb-deframe p-dg-cap 0 (car (cdr dg-cap-ntbs)) 4))) 2)
+                         (fx= (length (res/ok-val (wwan/wwan-ntb-deframe p-dg-cap 0 (car (cdr (cdr dg-cap-ntbs))) 4))) 1)))
+         (bad-blk16 (set-u16-le-at ntb16-blob 8 (fx+ (len ntb16-blob) 4)))
+         (bad-blk32 (set-u32-le-at ntb32-blob 8 (fx+ (len ntb32-blob) 4)))
+         (p16-std (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (p32-std (wwan/make-ntbparams (wwan/NTB-MODE-32) 4096 4096 4 4 0 4 4 0 8 1420))
+         (std16 (car (res/ok-val (wwan/wwan-ntb-frame-batch p16-std 0 (list pkt-a pkt-b) 4))))
+         (std32 (car (res/ok-val (wwan/wwan-ntb-frame-batch p32-std 0 (list pkt-a pkt-b) 4))))
+         ;; In std16: NTH=12, NDP at 12 (len=20), entry0 at 20 (off=32, len=60), entry1 at 24 -> point off=32 to overlap!
+         (ovlp16 (set-u16-le-at std16 24 32))
+         ;; In std32: NTH=16, NDP at 16 (len=40), entry0 at 32 (off=56, len=60), entry1 at 40 -> point off=56 to overlap!
+         (ovlp32 (set-u32-le-at std32 40 56))
+         (ledg (res/ok-val (wwan/wwan-quota-ledger-new 4 1 65536)))
+         (r0 (wwand/wwand-radio-new 1 4 1 1 0 4 nil ledg))
+         (open-fail-small (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-GET-NTB-PARAMS)
+                            1 0 0 0 p-too-small))
+         (ok t)
+         (ok (chk (and (res/ok-p (wwan/wwan-validate-ntb-params p16-custom))
+                       (res/ok-p (wwan/wwan-validate-ntb-params p32-custom))
+                       (res/ok-p (wwan/wwan-validate-ntb-params p-asym-align))
+                       (fx= (length defr16) 2) (equal (car defr16) pkt-a)
+                       (fx= (length defr32) 2) (equal (car (cdr defr32)) pkt-b))
+                  "non-default alignment/divisor/remainder NTB16 & NTB32 round-trip" ok))
+         (ok (chk (and (err-has-p (wwan/wwan-validate-ntb-params p-too-small) "ERR_SIZE")
+                       (err-has-p open-fail-small "ERR_SIZE"))
+                  "single-MTU + padding overflow rejected fail-closed at open" ok))
+         (ok (chk (and (err-has-p wrong-32-on-16 "ERR_NET_PROTO")
+                       (err-has-p wrong-16-on-32 "ERR_NET_PROTO")
+                       (err-has-p wrong-sid "ERR_NET_PROTO"))
+                  "wrong NTB format (NTB32 on NTB16 and vice versa) & session_id rejected" ok))
+         (ok (chk (and asym-max-ok dg-cap-ok)
+                  "asymmetric max_ntb_out < max_ntb_in and wNtbOutMaxDatagrams batch splitting" ok))
+         (ok (chk (and (err-has-p (wwan/wwan-ntb-deframe p16-custom 0 bad-blk16 4) "ERR_SIZE")
+                       (err-has-p (wwan/wwan-ntb-deframe p32-custom 0 bad-blk32 4) "ERR_SIZE")
+                       (err-has-p (wwan/wwan-ntb-deframe p16-std 0 ovlp16 4) "ERR_CORRUPT")
+                       (err-has-p (wwan/wwan-ntb-deframe p32-std 0 ovlp32 4) "ERR_CORRUPT"))
+                  "NTB16 & NTB32 declared block_len bounds and overlapping datagram offsets dropped" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 5. Group 4 -- IP-Family Intersection & Section 8.3 Dynamic link_kind = 2
+;; ---------------------------------------------------------------------------
+
+;; Build a NetBrokerState with ifc 1 = unassigned link_kind=2 WWAN and ifc 2 = wired LAN 192.168.10.2/24.
+(def- mk-sec83-broker () -> cs/NetBrokerState
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (wwan-spec (prof/make-netinterfacespec-v5 1 2 15 1420 "" 0 "" "" 0 "" ""))
+         (lan-spec (prof/make-netinterfacespec 2 1 (mk-v4 192 168 10 2) 24 (mk-v4 192 168 10 1) 1500))
+         (pol (prof/make-netpolicy (prof/PROFILE-T3-HW) (prof/BACKEND-NATIVE) 0 z32 z32
+                nil (list wwan-spec lan-spec) nil nil nil nil))
+         (is1 (cs/make-netinterfacestate-v4 1 1 t "" 0 1420 nil "" 0 "" ""))
+         (is2 (cs/make-netinterfacestate 2 1 t (mk-v4 192 168 10 2) 24 1500))
+         (ifcs (put (put (map) 1 is1) 2 is2)))
+    (cs/make-netbrokerstate 1 1 1000 pol (cs/NET-QUAR-NORMAL) "" nil 1 1 1 1
+      (map) (map) (map) (map) (map) (map) (map) ifcs (map) 0 0 0 0 0 nil t 0)))
+
+;; Verify negative IP-family, Section 8.3 dynamic link_kind=2 classifier/p2p routes, and unauth confinement.
+(def- test-ip-family-and-sec83-settlement () -> bool !io
+  (let* ((own-v4 (mk-v4 100 64 1 5))
+         (cgnat-other (mk-v4 100 64 1 6))
+         (pub-v4 (mk-v4 93 184 216 34))
+         (lan-peer (mk-v4 192 168 10 50))
+         (own-v6 (mk-v6 8193 3513 0 0 0 0 0 1))
+         (pub-v6 (mk-v6 9734 10240 544 1 0 0 0 1))
+         (p16 (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (v6-pkt (mk-v6-pkt 48 9))
+         (v6-ntb (car (res/ok-val (wwan/wwan-ntb-frame-batch p16 0 (list v6-pkt) 6))))
+         (v6-on-v4-ip (wwan/wwan-validate-modem-ip 4 own-v4 own-v6))
+         (v6-on-v4-tx (wwan/wwan-ntb-frame-batch p16 0 (list v6-pkt) 4))
+         (v6-on-v4-rx (wwan/wwan-ntb-deframe p16 0 v6-ntb 4))
+         (lan-ip-deny (wwan/wwan-validate-modem-ip 4 (mk-v4 192 168 1 5) ""))
+         (lo-ip-deny (wwan/wwan-validate-modem-ip 4 (mk-v4 127 0 0 1) ""))
+         (st0 (mk-sec83-broker))
+         (ifcs0 (cs/netbrokerstate-ifcs st0))
+         (ks0 (map-keys ifcs0))
+         (z-lan-unassigned (route/pipe-effective-zone-v4 lan-peer t ks0 ifcs0))
+         (rt-lan-unassigned (route/os-net-select-native-route-v4 ks0 ifcs0 lan-peer))
+         (rt-pub-unassigned (route/os-net-select-native-route-v4 ks0 ifcs0 pub-v4))
+         (non-wwan-upd (ifc/net-ifc-update-dynamic-ip st0 2 10 own-v4 own-v6))
+         (st1 (res/ok-val (ifc/net-ifc-update-dynamic-ip st0 1 10 own-v4 own-v6)))
+         (ifcs1 (cs/netbrokerstate-ifcs st1))
+         (ks1 (map-keys ifcs1))
+         (is1-after (get ifcs1 1))
+         (z-own-v4 (route/pipe-effective-zone-v4 own-v4 t ks1 ifcs1))
+         (z-cgnat-other (route/pipe-effective-zone-v4 cgnat-other t ks1 ifcs1))
+         (z-own-v6 (route/os-net-effective-zone-v6 own-v6 t ifcs1))
+         (rt-own-v4 (route/os-net-select-native-route-v4 ks1 ifcs1 own-v4))
+         (rt-own-v6 (route/os-net-select-native-route-v6 ks1 ifcs1 own-v6))
+         (rt-pub-v4 (route/os-net-select-native-route-v4 ks1 ifcs1 pub-v4))
+         (rt-pub-v6 (route/os-net-select-native-route-v6 ks1 ifcs1 pub-v6))
+         (ok t)
+         (ok (chk (and (fx= (wwan/wwan-allowed-families 4 t) 4)
+                       (fx= (wwan/wwan-allowed-families 6 nil) 0)
+                       (fx= (wwan/wwan-allowed-families 10 nil) 4)
+                       (fx= (wwan/wwan-allowed-families 10 t) 10))
+                  "wwan-allowed-families intersects APN family with enabled IPv6" ok))
+         (ok (chk (and (err-has-p v6-on-v4-ip "ERR_RIGHTS")
+                       (err-has-p v6-on-v4-tx "ERR_RIGHTS")
+                       (err-has-p v6-on-v4-rx "ERR_RIGHTS")
+                       (err-has-p lan-ip-deny "ERR_RIGHTS")
+                       (err-has-p lo-ip-deny "ERR_RIGHTS"))
+                  "IPv6 on IPv4-only APN and LAN/loopback modem IPs rejected ERR_RIGHTS" ok))
+         (ok (chk (and (fx= z-lan-unassigned 2)
+                       (not (null rt-lan-unassigned))
+                       (fx= (route/routechoice-ifc-id rt-lan-unassigned) 2)
+                       (null rt-pub-unassigned))
+                  "unassigned link_kind=2 skips only self, does not deny sibling LAN ifc" ok))
+         (ok (chk (and (err-has-p non-wwan-upd "ERR_KIND")
+                       (fx= (cs/netinterfacestate-ifc-epoch is1-after) 2)
+                       (fx= (cs/netinterfacestate-prefix-len is1-after) 0)
+                       (fx= (cs/netinterfacestate-v6-prefix-len is1-after) 0)
+                       (equal (cs/netinterfacestate-addr is1-after) own-v4)
+                       (equal (cs/netinterfacestate-ipv6 is1-after) own-v6))
+                  "net-ifc-update-dynamic-ip updates link_kind=2 CGNAT/IPv6, prefix_len=0, epoch+1" ok))
+         (ok (chk (and (fx= z-own-v4 0) (fx= z-cgnat-other 0) (fx= z-own-v6 0)
+                       (null rt-own-v4) (null rt-own-v6))
+                  "dial to own dynamic IPv4/IPv6 refused (DENY=0) with empty on-link set" ok))
+         (ok (chk (and (not (null rt-pub-v4))
+                       (fx= (route/routechoice-ifc-id rt-pub-v4) 1)
+                       (fx= (route/routechoice-ifc-epoch rt-pub-v4) 2)
+                       (fx= (route/routechoice-eff-zone rt-pub-v4) 3)
+                       (equal (route/routechoice-src-addr rt-pub-v4) own-v4)
+                       (not (null rt-pub-v6))
+                       (fx= (route/routechoice-ifc-id rt-pub-v6) 1)
+                       (fx= (route/routechoice-eff-zone rt-pub-v6) 3)
+                       (equal (route/routechoice-src-addr rt-pub-v6) own-v6))
+                  "public IPv4 & IPv6 select gateway-less p2p ZONE-PUBLIC (3) route" ok))
+         (ok (chk (and (route/route-unauth-link-ok 1 0 3 1)
+                       (not (route/route-unauth-link-ok 1 0 3 0))
+                       (not (route/route-unauth-link-ok 1 0 2 1))
+                       (not (route/route-unauth-link-ok 1 1 3 1))
+                       (fx= (route/route-inbound-peer-zone 1 2) 0)
+                       (not (route/route-listen-allowed-p 1))
+                       (wwan/wwan-route-allowed-p nil 3 1)
+                       (not (wwan/wwan-route-allowed-p t 3 1)))
+                  "route-unauth-link-ok enforces outbound ZONE-PUBLIC+TLS, clamps RFC-1918, denies LISTEN" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 6. Group 5A -- Session Purge, Registration States & Atomic Quota Ledger
+;; ---------------------------------------------------------------------------
+
+;; Verify WL-QUAL-MBIM-SESSION-PURGE, registration fencing, and atomic boot-lifetime quota ledger.
+(def- test-wwand-session-reg-quota () -> bool !io
+  (let* ((r-noq (mk-ready-radio 0 4 t 100))
+         (reuse-noq (wwand/wwand-replace-pdn-session r-noq 0 t 4 1 0 1))
+         (r-q (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 t 100))
+         (reuse-stale (wwand/wwand-replace-pdn-session r-q 0 t 4 1 0 0))
+         (r-q2 (res/ok-val (wwand/wwand-replace-pdn-session r-q 0 t 4 1 0 1)))
+         (r-q3 (res/ok-val (wwand/wwand-apply-ip-config r-q2 (mk-v4 100 64 1 5) "")))
+         (pkt40 (mk-v4-pkt 40 7))
+         (tx1-pr (res/ok-val (wwand/wwand-tx-cut-begin r-q3 nil)))
+         (tx1-out (res/ok-val (wwand/wwand-tx-prepare-and-post (car tx1-pr) (cdr tx1-pr) (list pkt40))))
+         (r-tx1 (car tx1-out))
+         (ntb40 (car (cdr tx1-out)))
+         ;; Enqueue 1 RX packet (used becomes 80/100), then test live HOME -> ROAMING without consent.
+         (comp40 (wlabi/make-wlrxcompletion 1 4 1
+                   (wwand/wwandradiostate-rf-power-epoch r-tx1) 0 0 0 0 0 0 0 0 1 0
+                   (wwand/wwandradiostate-reg-gen r-tx1)
+                   (wwand/wwandradiostate-pdn-gen r-tx1)
+                   (wwand/wwandradiostate-ifc-epoch r-tx1) ntb40))
+         (rx1-pr (res/ok-val (wwand/wwand-rx-cut-begin r-tx1 nil)))
+         (r-rx1 (res/ok-val (wwand/wwand-rx-process-completion (car rx1-pr) (cdr rx1-pr) comp40)))
+         ;; Over-quota (80 + 40 > 100) rejected cleanly!
+         (tx-over-pr (res/ok-val (wwand/wwand-tx-cut-begin r-rx1 nil)))
+         (tx-over (wwand/wwand-tx-prepare-and-post (car tx-over-pr) (cdr tx-over-pr) (list pkt40)))
+         ;; Live HOME -> ROAMING without consent fences PDN and purges l3-queue.
+         (r-roam-deny (wwand/wwand-update-reg-state r-rx1 (wwan/WWAN-REG-ROAMING) nil nil))
+         ;; Consented ROAMING + plmn_match succeeds and preserves quota across PDN reconnect.
+         (r-roam-ok (wwand/wwand-update-reg-state r-roam-deny (wwan/WWAN-REG-ROAMING) t t))
+         (r-reconn (res/ok-val (wwand/wwand-replace-pdn-session r-roam-ok 0 t 4 1 0 2)))
+         (used-after-reconn (wwan/wwanquotaledger-bytes-used (wwand/wwandradiostate-ledger r-reconn)))
+         ;; Quota reset requires valid unexpired single-use WlConsentReservation with WWAN-ACTION-QUOTA-RESET.
+         (dig32 (mk-bytes 32 99 (strbuf-new 32)))
+         (rf-ep (wwand/wwandradiostate-rf-power-epoch r-reconn))
+         (c-exp (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WWAND) 1 (wwan/WWAN-ACTION-QUOTA-RESET)
+                  4 1 1 rf-ep 500 dig32))
+         (c-dom (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WLAND) 1 (wwan/WWAN-ACTION-QUOTA-RESET)
+                  4 1 1 rf-ep 5000 dig32))
+         (c-ok (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WWAND) 1 (wwan/WWAN-ACTION-QUOTA-RESET)
+                 4 1 1 rf-ep 5000 dig32))
+         (rst-exp (wwand/wwand-reset-quota-with-consent r-reconn c-exp 1000))
+         (rst-dom (wwand/wwand-reset-quota-with-consent r-reconn c-dom 1000))
+         (r-rst (res/ok-val (wwand/wwand-reset-quota-with-consent r-reconn c-ok 1000)))
+         (ok t)
+         (ok (chk (and (err-has-p reuse-noq "ERR_NOSYS")
+                       (err-has-p reuse-stale "ERR_STALE")
+                       (fx= (wwand/wwandradiostate-last-drain-epoch r-q2) 1))
+                  "same session_id reuse requires WL-QUAL-MBIM-SESSION-PURGE + fresh drain_epoch" ok))
+         (ok (chk (and (not (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-UNKNOWN) t t t))
+                       (not (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-DEREGISTERED) t t t))
+                       (not (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-SEARCHING) t t t))
+                       (not (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-DENIED) t t t))
+                       (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-ROAMING) t t t)
+                       (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-PARTNER) t t t))
+                  "reg_state {0,1,2,6} fenced even with consent; consented ROAMING/PARTNER admitted" ok))
+         (ok (chk (and (fx= (length (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-rx1))) 1)
+                       (null (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-roam-deny)))
+                       (fx> (wwand/wwandradiostate-pdn-gen r-roam-deny)
+                            (wwand/wwandradiostate-pdn-gen r-rx1)))
+                  "live HOME->ROAMING without consent fences PDN and purges l3-queue" ok))
+         (ok (chk (and (err-has-p tx-over "ERR_PERM")
+                       (fx= used-after-reconn 80)
+                       (err-has-p rst-exp "ERR_STALE")
+                       (err-has-p rst-dom "ERR_PERM")
+                       (fx= (wwan/wwanquotaledger-bytes-used (wwand/wwandradiostate-ledger r-rst)) 0)
+                       (fx= (wwan/wwanquotaledger-ledger-epoch (wwand/wwandradiostate-ledger r-rst)) 2))
+                  "atomic TX+RX ledger survives reconnects, rejects over-quota, resets only via valid consent" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 7. Group 5B -- Post-Debit Pause, Dual-Winner Gate, CAS & SEQ_MAX Partition
+;; ---------------------------------------------------------------------------
+
+;; Verify post-debit pauses across PDN replace, RFKILL, and Path A reopen for both TX and RX.
+(def- test-wwand-post-debit-pauses () -> bool !io
+  (let* ((r0 (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil 65536))
+         (rf0 (wwand/wwandradiostate-rf-power-epoch r0))
+         (rg0 (wwand/wwandradiostate-reg-gen r0))
+         (pg0 (wwand/wwandradiostate-pdn-gen r0))
+         (ie0 (wwand/wwandradiostate-ifc-epoch r0))
+         (pkt (mk-v4-pkt 32 5))
+         (p16 (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (ntb (car (res/ok-val (wwan/wwan-ntb-frame-batch p16 0 (list pkt) 4))))
+         (comp0 (wlabi/make-wlrxcompletion 1 4 1 rf0 0 0 0 0 0 0 0 0 1 0 rg0 pg0 ie0 ntb))
+         ;; Pause across PDN replacement: cut began before replace -> both TX post & RX commit ERR_STALE!
+         (tx-p1 (res/ok-val (wwand/wwand-tx-cut-begin r0 nil)))
+         (r-pdn1 (res/ok-val (wwand/wwand-replace-pdn-session (car tx-p1) 0 t 4 1 0 1)))
+         (r-pdn2 (res/ok-val (wwand/wwand-apply-ip-config r-pdn1 (mk-v4 100 64 1 5) "")))
+         (tx-pdn-stale (wwand/wwand-tx-prepare-and-post r-pdn2 (cdr tx-p1) (list pkt)))
+         (rx-p1 (res/ok-val (wwand/wwand-rx-cut-begin r-pdn2 nil)))
+         (rx-pdn-stale (wwand/wwand-rx-process-completion (car rx-p1) (cdr rx-p1) comp0))
+         ;; Pause across RFKILL: both TX post and RX commit reject!
+         (tx-p2 (res/ok-val (wwand/wwand-tx-cut-begin r0 nil)))
+         (r-rfk-tx (wwand/wwand-rfkill-retire (car tx-p2) nil))
+         (tx-rfk-deny (wwand/wwand-tx-prepare-and-post r-rfk-tx (cdr tx-p2) (list pkt)))
+         (rx-p2 (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (r-rfk-rx (wwand/wwand-rfkill-retire (car rx-p2) nil))
+         (rx-rfk-deny (wwand/wwand-rx-process-completion r-rfk-rx (cdr rx-p2) comp0))
+         ;; Pause across Path A fault recovery + reopen (rf_power_epoch++): old token/comp cannot revive!
+         (tx-p3 (res/ok-val (wwand/wwand-tx-cut-begin r0 nil)))
+         (r-ab3 (res/ok-val (wwand/wwand-cut-abort (car tx-p3) (cdr tx-p3))))
+         (f1 (wwand/wwand-fault-step1-preclose r-ab3))
+         (f3 (res/ok-val (wwand/wwand-fault-step3-publish (car f1) (cdr f1) nil)))
+         (pa (res/ok-val (wwand/wwand-path-a-enter-requal f3 1)))
+         (r-reopen (res/ok-val (run-requal-to-active pa p16 2)))
+         (r-reopen2 (res/ok-val (wwand/wwand-activate-data-alt1 r-reopen)))
+         (r-reopen3 (res/ok-val (wwand/wwand-apply-ip-config r-reopen2 (mk-v4 100 64 1 5) "")))
+         (tx-pa-stale (wwand/wwand-tx-prepare-and-post r-reopen3 (cdr tx-p3) (list pkt)))
+         (rx-p3 (res/ok-val (wwand/wwand-rx-cut-begin r-reopen3 nil)))
+         (rx-pa-stale (wwand/wwand-rx-process-completion (car rx-p3) (cdr rx-p3) comp0))
+         (ok t)
+         (ok (chk (and (err-has-p tx-pdn-stale "ERR_STALE") (err-has-p rx-pdn-stale "ERR_STALE"))
+                  "post-debit pause across PDN replacement aborts both TX post and RX commit" ok))
+         (ok (chk (and (res/err-p tx-rfk-deny) (res/err-p rx-rfk-deny))
+                  "post-debit pause across RFKILL aborts both TX post and RX commit" ok))
+         (ok (chk (and (fx= (wwand/wwandradiostate-rf-power-epoch r-reopen3) (fx+ rf0 1))
+                       (res/err-p tx-pa-stale) (err-has-p rx-pa-stale "ERR_STALE"))
+                  "post-debit pause across Path A reopen (rf_power_epoch++) aborts both TX and RX" ok)))
+    ok))
+
+;; Verify RadioGateWord dual-winner arbitration, single-use tokens, CAS, SEQ_MAX partition & finalize.
+(def- test-wwand-gate-cas-and-seqmax () -> bool !io
+  (let* ((r0 (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil 65536))
+         (pkt (mk-v4-pkt 32 9))
+         ;; Broker exact base-rev CAS & global RFKILL.
+         (br0 (res/ok-val (wwand/wwand-broker-register-radio (wwand/wwand-broker-new 1) r0)))
+         (rev0 (wwand/wwandradiostate-state-rev r0))
+         (r-bump (wwand/wwand-update-reg-state r0 (wwan/WWAN-REG-HOME) nil nil))
+         (cas-stale (wwand/wwand-broker-put-radio br0 (fx- rev0 1) r-bump))
+         (br1 (res/ok-val (wwand/wwand-broker-put-radio br0 rev0 r-bump)))
+         (br-dead (wwand/wwand-broker-rfkill! br1 t))
+         ;; Dual-winner loser: fault preclose closes gate -> RX & TX cut begin fail ERR_STATE.
+         (fc (wwand/wwand-fault-step1-preclose r0))
+         (rx-lose (wwand/wwand-rx-cut-begin (car fc) nil))
+         (tx-lose (wwand/wwand-tx-cut-begin (car fc) nil))
+         (fc3 (res/ok-val (wwand/wwand-fault-step3-publish (car fc) (cdr fc) nil)))
+         (close-reuse (wwand/wwand-fault-step3-publish fc3 (cdr fc) nil))
+         ;; Dual-winner winner + finalize-terminal PENDING -> CONFIRMED_RETIRED / FAILED_CONTAINMENT.
+         (fin-active (wwand/wwand-finalize-terminal r0 t nil))
+         (win-pr (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (r-rfk-win (wwand/wwand-rfkill-retire (car win-pr) t))
+         (fin-hold (res/ok-val (wwand/wwand-finalize-terminal r-rfk-win t nil)))
+         (r-aborted (res/ok-val (wwand/wwand-cut-abort fin-hold (cdr win-pr))))
+         (cut-reuse (wwand/wwand-cut-abort r-aborted (cdr win-pr)))
+         (fin-retired (res/ok-val (wwand/wwand-finalize-terminal r-aborted t nil)))
+         (fin-fail-cont (res/ok-val (wwand/wwand-finalize-terminal fin-hold nil t)))
+         ;; Partitioned pub_word_exhausted: SEQ_MAX - 1 succeeds for read-only RX & TX cuts; SEQ_MAX|BIT59 fails.
+         (r-near (res/ok-val (wwand/wwand-advance-pub-seq-near-max r0)))
+         (tx-near-pr (res/ok-val (wwand/wwand-tx-cut-begin r-near nil)))
+         (tx-near-out (res/ok-val (wwand/wwand-tx-prepare-and-post (car tx-near-pr) (cdr tx-near-pr) (list pkt))))
+         (r-near2 (car tx-near-out))
+         (comp-near (wlabi/make-wlrxcompletion 1 4 1
+                      (wwand/wwandradiostate-rf-power-epoch r-near2) 0 0 0 0 0 0 0 0 1 0
+                      (wwand/wwandradiostate-reg-gen r-near2)
+                      (wwand/wwandradiostate-pdn-gen r-near2)
+                      (wwand/wwandradiostate-ifc-epoch r-near2) (car (cdr tx-near-out))))
+         (rx-near-pr (res/ok-val (wwand/wwand-rx-cut-begin r-near2 nil)))
+         (r-near3 (res/ok-val (wwand/wwand-rx-process-completion (car rx-near-pr) (cdr rx-near-pr) comp-near)))
+         (r-sat (wwand/wwand-saturate-pub-word r-near3))
+         (rx-sat-deny (wwand/wwand-rx-cut-begin r-sat nil))
+         (tx-sat-deny (wwand/wwand-tx-cut-begin r-sat nil))
+         (ok t)
+         (ok (chk (and (err-has-p cas-stale "ERR_CAS")
+                       (wwand/wwandbroker-wl-global-term-latch br-dead))
+                  "wwand-broker-put-radio enforces exact base-rev CAS and global RFKILL" ok))
+         (ok (chk (and (err-has-p rx-lose "ERR_STATE") (err-has-p tx-lose "ERR_STATE")
+                       (err-has-p close-reuse "ERR_ONESHOT") (err-has-p cut-reuse "ERR_ONESHOT"))
+                  "dual-winner loser blocked & single-use WwandCloseToken/WwandCutToken enforced" ok))
+         (ok (chk (and (err-has-p fin-active "ERR_STATE")
+                       (fx= (wwand/wwandradiostate-term-commit-word fin-hold) (wwand/WWAND-TERM-PENDING))
+                       (fx= (wwand/wwandradiostate-term-commit-word fin-retired) (wwand/WWAND-TERM-CONFIRMED-RETIRED))
+                       (fx= (wwand/wwandradiostate-term-commit-word fin-fail-cont) (wwand/WWAND-TERM-FAILED-CONTAINMENT)))
+                  "wwand-finalize-terminal rejects ACTIVE, holds PENDING while cuts>0, commits 1/2" ok))
+         (ok (chk (and (fx= (length (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-near3))) 1)
+                       (err-has-p rx-sat-deny "ERR_STATE")
+                       (err-has-p tx-sat-deny "ERR_STATE")
+                       (fx= (wwand/wwand-radio-state r-sat) (wlabi/WL-RADIO-DEAD)))
+                  "SEQ_MAX-1 read-only RX/TX cuts succeed; SEQ_MAX|BIT59 fails closed with DEAD (3)" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 8. Group 6 -- Review Regression Suite (H1-H3, M1-M5, Sol High 1/2/7, L2/L3, NTH32)
+;; ---------------------------------------------------------------------------
+
+;; Verify H1 (5->6->5 unqualified session reuse), H2 (token-captured epoch guard), and H3 (RX replay).
+(def- test-review-h1-h2-h3 () -> bool !io
+  (let* (;; H1: 5 -> 6 -> 5 on unqualified radio (qual-flags = 0) rejected ERR_NOSYS.
+         (r-unq (mk-ready-radio 0 4 nil 65536))
+         (r-s5 (res/ok-val (wwand/wwand-replace-pdn-session r-unq 5 t 4 1 0 0)))
+         (r-s6 (res/ok-val (wwand/wwand-replace-pdn-session r-s5 6 t 4 1 0 0)))
+         (h1-reuse (wwand/wwand-replace-pdn-session r-s6 5 t 4 1 0 1))
+         ;; H2: cut token captures (rf-ep, reg-gen, pdn-gen, ifc-ep) rejecting post-begin PDN replace.
+         (r0 (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil 65536))
+         (pkt (mk-v4-pkt 32 7))
+         (tx-pr (res/ok-val (wwand/wwand-tx-cut-begin r0 nil)))
+         (r-tx-rep (res/ok-val (wwand/wwand-replace-pdn-session (car tx-pr) 0 t 4 1 0 1)))
+         (r-tx-ip (res/ok-val (wwand/wwand-apply-ip-config r-tx-rep (mk-v4 100 64 1 5) "")))
+         (h2-tx (wwand/wwand-tx-prepare-and-post r-tx-ip (cdr tx-pr) (list pkt)))
+         (rx-pr (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (r-rx-rep (res/ok-val (wwand/wwand-replace-pdn-session (car rx-pr) 0 t 4 1 0 1)))
+         (r-rx-ip (res/ok-val (wwand/wwand-apply-ip-config r-rx-rep (mk-v4 100 64 1 5) "")))
+         (p16 (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (ntb (car (res/ok-val (wwan/wwan-ntb-frame-batch p16 0 (list pkt) 4))))
+         (comp-live (wlabi/make-wlrxcompletion 1 4 1
+                      (wwand/wwandradiostate-rf-power-epoch r-rx-ip) 0 0 0 0 0 0 0 0 1 0
+                      (wwand/wwandradiostate-reg-gen r-rx-ip)
+                      (wwand/wwandradiostate-pdn-gen r-rx-ip)
+                      (wwand/wwandradiostate-ifc-epoch r-rx-ip) ntb))
+         (h2-rx (wwand/wwand-rx-process-completion r-rx-ip (cdr rx-pr) comp-live))
+         ;; H3: one-use RX completion replay defense (sdu-seq == 0 and replayed sdu-seq == 7).
+         (comp-zero (wlabi/make-wlrxcompletion 1 4 1
+                      (wwand/wwandradiostate-rf-power-epoch r0) 0 0 0 0 0 0 0 0 0 0
+                      (wwand/wwandradiostate-reg-gen r0) (wwand/wwandradiostate-pdn-gen r0)
+                      (wwand/wwandradiostate-ifc-epoch r0) ntb))
+         (comp-s7 (wlabi/make-wlrxcompletion 1 4 1
+                    (wwand/wwandradiostate-rf-power-epoch r0) 0 0 0 0 0 0 0 0 7 0
+                    (wwand/wwandradiostate-reg-gen r0) (wwand/wwandradiostate-pdn-gen r0)
+                    (wwand/wwandradiostate-ifc-epoch r0) ntb))
+         (rx-z (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (h3-zero (wwand/wwand-rx-process-completion (car rx-z) (cdr rx-z) comp-zero))
+         (rx-a (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (r-after-s7 (res/ok-val (wwand/wwand-rx-process-completion (car rx-a) (cdr rx-a) comp-s7)))
+         (rx-b (res/ok-val (wwand/wwand-rx-cut-begin r-after-s7 nil)))
+         (h3-replay (wwand/wwand-rx-process-completion (car rx-b) (cdr rx-b) comp-s7))
+         (ok t)
+         (ok (chk (err-has-p h1-reuse "ERR_NOSYS")
+                  "H1: 5->6->5 unqualified session_id reuse rejected ERR_NOSYS" ok))
+         (ok (chk (and (err-has-p h2-tx "ERR_STALE") (err-has-p h2-rx "ERR_STALE"))
+                  "H2: WwandCutToken captured epochs reject post-begin PDN replace on TX & RX" ok))
+         (ok (chk (and (err-has-p h3-zero "ERR_ONESHOT") (err-has-p h3-replay "ERR_ONESHOT"))
+                  "H3: RX completion replay and sdu-seq=0 rejected ERR_ONESHOT" ok)))
+    ok))
+
+;; Verify M1 (FUNCTION_ERROR init), M2 (device NTB caps), M3 (drain proof), and M4 (indication fences).
+(def- test-review-m1-m2-m3-m4 () -> bool !io
+  (let* ((ledg (res/ok-val (wwan/wwan-quota-ledger-new 4 1 65536)))
+         (p16 (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (p32 (wwan/make-ntbparams (wwan/NTB-MODE-32) 4096 4096 4 4 0 4 4 0 8 1420))
+         (p16-big (wwan/make-ntbparams (wwan/NTB-MODE-16) 8192 4096 4 4 0 4 4 0 8 1420))
+         (uuid (wwan/wwan-basic-connect-uuid))
+         ;; M1: OPEN issued without OPEN_DONE does not set OPEN bit; FUNCTION_ERROR returns ERR_FAULT.
+         (r0 (wwand/wwand-radio-new 1 4 1 1 (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil ledg))
+         (r1 (res/ok-val (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-OPEN) 1 0 0 0 nil)))
+         (m1-no-bit (fx= (fxand (wwand/wwandradiostate-requal-ops-seen r1)
+                                (wwand/WWAND-REQUAL-BIT-OPEN)) 0))
+         (m1-ferr (wwand/wwand-on-mbim-reply r1 (wwan/MBIM-FUNCTION-ERROR-MSG) 1 1 1 "" 0 1 16 0))
+         ;; M2: SET_NTB_FORMAT before GET_NTB_PARAMS, NTB32 on NTB16-only device, and oversized SET_NTB_IN_SIZE.
+         (m2-early (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-SET-NTB-FORMAT) 1 0 0 0 p16))
+         (r-got-p16 (res/ok-val (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-GET-NTB-PARAMS) 1 0 0 0 p16)))
+         (m2-ntb32-deny (wwand/wwand-requal-init-step r-got-p16 (wwan/WWAN-INIT-SET-NTB-FORMAT) 1 0 0 0 p32))
+         (m2-in-big (wwand/wwand-requal-init-step r-got-p16 (wwan/WWAN-INIT-SET-NTB-IN-SIZE) 1 0 0 0 p16-big))
+         ;; M3: WwanPipeDrainProof bound to deactivate-acked, radio-id, att-gen, alt=0, fresh drain-epoch.
+         (rq (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil 65536))
+         (m3-no-deact (wwand/wwand-replace-pdn-session rq 0 nil 4 1 0 1))
+         (m3-bad-rid (wwand/wwand-replace-pdn-session rq 0 t 99 1 0 1))
+         (m3-bad-att (wwand/wwand-replace-pdn-session rq 0 t 4 99 0 1))
+         (m3-bad-alt (wwand/wwand-replace-pdn-session rq 0 t 4 1 1 1))
+         (m3-ok (wwand/wwand-replace-pdn-session rq 0 t 4 1 0 1))
+         ;; M4: PACKET_SERVICE detached (!= 2) fences pdn-gen/ifc-epoch & purges l3-queue; IP_CONFIG fences ifc-epoch.
+         (ntb (car (res/ok-val (wwan/wwan-ntb-frame-batch p16 0 (list (mk-v4-pkt 32 3)) 4))))
+         (comp1 (wlabi/make-wlrxcompletion 1 4 1
+                  (wwand/wwandradiostate-rf-power-epoch rq) 0 0 0 0 0 0 0 0 1 0
+                  (wwand/wwandradiostate-reg-gen rq) (wwand/wwandradiostate-pdn-gen rq)
+                  (wwand/wwandradiostate-ifc-epoch rq) ntb))
+         (rx1 (res/ok-val (wwand/wwand-rx-cut-begin rq nil)))
+         (r-q1 (res/ok-val (wwand/wwand-rx-process-completion (car rx1) (cdr rx1) comp1)))
+         (r-ps-att (res/ok-val (wwand/wwand-on-mbim-reply r-q1 (wwan/MBIM-INDICATE-STATUS-MSG)
+                                 1 1 0 uuid (wwan/MBIM-CID-PACKET-SERVICE) 1 32 2)))
+         (r-ps-det (res/ok-val (wwand/wwand-on-mbim-reply r-q1 (wwan/MBIM-INDICATE-STATUS-MSG)
+                                 1 1 0 uuid (wwan/MBIM-CID-PACKET-SERVICE) 1 32 1)))
+         (r-ip-ind (res/ok-val (wwand/wwand-on-mbim-reply r-q1 (wwan/MBIM-INDICATE-STATUS-MSG)
+                                 1 1 0 uuid (wwan/MBIM-CID-IP-CONFIG) 1 32 0)))
+         (ok t)
+         (ok (chk (and m1-no-bit (err-has-p m1-ferr "ERR_FAULT"))
+                  "M1: OPEN not qualified on issue and FUNCTION_ERROR during init faults" ok))
+         (ok (chk (and (err-has-p m2-early "ERR_STATE")
+                       (err-has-p m2-ntb32-deny "ERR_ARG")
+                       (err-has-p m2-in-big "ERR_SIZE"))
+                  "M2: GET_NTB_PARAMS caps reject early SET_NTB, NTB32 on NTB16 device, and oversized IN" ok))
+         (ok (chk (and (err-has-p m3-no-deact "ERR_STATE")
+                       (err-has-p m3-bad-rid "ERR_PERM")
+                       (err-has-p m3-bad-att "ERR_PERM")
+                       (err-has-p m3-bad-alt "ERR_PERM")
+                       (res/ok-p m3-ok))
+                  "M3: WwanPipeDrainProof enforces deactivate-acked + radio-id/att-gen/alt=0 binding" ok))
+         (ok (chk (and (fx= (wwand/wwandradiostate-pdn-gen r-ps-att) (wwand/wwandradiostate-pdn-gen r-q1))
+                       (fx= (length (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-ps-att))) 1)
+                       (fx> (wwand/wwandradiostate-pdn-gen r-ps-det) (wwand/wwandradiostate-pdn-gen r-q1))
+                       (null (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-ps-det)))
+                       (fx> (wwand/wwandradiostate-ifc-epoch r-ip-ind) (wwand/wwandradiostate-ifc-epoch r-q1))
+                       (null (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-ip-ind))))
+                  "M4: PACKET_SERVICE detached & IP_CONFIGURATION indications fence epochs and purge L3" ok)))
+    ok))
+
+;; Build a NetBrokerState with an UP WWAN ifc (1), wired LAN covering 100.64.0.0/16 (2), and S3 ops.
+(def- mk-sol-s3-broker () -> cs/NetBrokerState
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (own-v4 (mk-v4 100 64 1 5))
+         (wwan-spec (prof/make-netinterfacespec-v5 1 2 15 1420 "" 0 "" "" 0 "" ""))
+         (lan-spec (prof/make-netinterfacespec 2 1 (mk-v4 100 64 0 2) 16 (mk-v4 100 64 0 1) 1500))
+         (pol (prof/make-netpolicy (prof/PROFILE-T3-HW) (prof/BACKEND-NATIVE) 0 z32 z32
+                nil (list wwan-spec lan-spec) nil nil nil nil))
+         (is1 (cs/make-netinterfacestate-v4 1 2 t own-v4 0 1420 nil "" 0 "" ""))
+         (is2 (cs/make-netinterfacestate 2 1 t (mk-v4 100 64 0 2) 16 1500))
+         (ifcs (put (put (map) 1 is1) 2 is2))
+         (princ (cs/make-netprincipal 1 10 1 t nil t nil nil 0 0 15 nil nil))
+         (slot-notls (cs/make-netcaprecord 1 1 0 0 0 1 10 1 1 1 1 15 16 4 8 0 0 0 0 0 0 "" 1 65535
+                       4 0 4096 4096 0 16 0 "" 999999 t 0 0 0 0 1))
+         (slot-tls (cs/make-netcaprecord 2 1 0 0 0 1 10 1 1 1 1 15 16 4 1 1 0 0 0 0 0 "" 1 65535
+                     4 0 4096 4096 0 16 0 "" 999999 t 0 0 0 0 1))
+         (o0 (nabi/make-netoutcome (nabi/NetErrClean) "" 0 0 0 0 "" 0 0 nil))
+         (op-notls (cs/make-oprecord 1 1 1 10 1 1 1 1 0 0 0 0 nil 0 0 0 0 0 0 0 "" "" 0 0 0 0 0 0
+                     o0 o0 nil nil nil))
+         (op-tls (cs/make-oprecord 2 1 1 10 1 1 2 1 0 0 0 0 nil 0 0 0 0 0 0 0 "" "" 0 0 0 0 0 0
+                   o0 o0 nil nil nil)))
+    (cs/make-netbrokerstate 1 1 1000 pol (cs/NET-QUAR-NORMAL) "" nil 3 3 1 2
+      (put (map) 10 princ) (put (put (map) 1 slot-notls) 2 slot-tls)
+      (put (put (map) 1 op-notls) 2 op-tls) (map) (map) (map) (map) ifcs (map) 2 2 0 0 0 nil t 0)))
+
+;; Verify M5, Sol High 1/2/7, L2, L3, and NTH32 16-byte wire header layout.
+(def- test-review-m5-sol-l2-l3-nth32 () -> bool !io
+  (let* (;; M5: net-ifc-update-dynamic-ip allowed-families & RFC-1918 / ULA rejection.
+         (st0 (mk-sec83-broker))
+         (m5-v6-on-v4 (ifc/net-ifc-update-dynamic-ip st0 1 4 (mk-v4 100 64 1 5)
+                        (mk-v6 8193 3513 0 0 0 0 0 1)))
+         (m5-v4-on-v6 (ifc/net-ifc-update-dynamic-ip st0 1 6 (mk-v4 100 64 1 5)
+                        (mk-v6 8193 3513 0 0 0 0 0 1)))
+         (m5-rfc1918 (ifc/net-ifc-update-dynamic-ip st0 1 4 (mk-v4 192 168 1 5) ""))
+         (m5-ula (ifc/net-ifc-update-dynamic-ip st0 1 6 "" (mk-v6 64768 0 0 0 0 0 0 1)))
+         ;; Sol High 1 & 2: own dynamic WWAN deny before wired on-link & route-s3-speculative TLS/no-resolver.
+         (s3-st (mk-sol-s3-broker))
+         (s3-ifcs (cs/netbrokerstate-ifcs s3-st))
+         (sol1-rt (route/os-net-select-native-route-v4 (map-keys s3-ifcs) s3-ifcs (mk-v4 100 64 1 5)))
+         (pub-v4 (mk-v4 93 184 216 34))
+         (tkt (route/make-dnssourceticket 2 1 1 2 1 999999 2 1 1))
+         (sol2-notls (route/route-s3-speculative s3-st t 1 (list pub-v4) nil nil 0))
+         (sol2-tkt (route/route-s3-speculative s3-st t 2 (list pub-v4) tkt nil 0))
+         (sol2-ok (route/route-s3-speculative s3-st t 2 (list pub-v4) nil nil 0))
+         ;; Sol High 7: single-use WWAN-ACTION-QUOTA-RESET (wrong action-kind & digest replay rejected).
+         (r0 (mk-ready-radio (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil 65536))
+         (rf0 (wwand/wwandradiostate-rf-power-epoch r0))
+         (dig-a (mk-bytes 32 77 (strbuf-new 32)))
+         (dig-b (mk-bytes 32 88 (strbuf-new 32)))
+         (c-bad-act (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WWAND) 1 1 4 1 1 rf0 5000 dig-a))
+         (c-a (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WWAND) 1 (wwan/WWAN-ACTION-QUOTA-RESET)
+                4 1 1 rf0 5000 dig-a))
+         (c-b (wlabi/make-wlconsentreservation 1 (wlabi/DOM-WWAND) 1 (wwan/WWAN-ACTION-QUOTA-RESET)
+                4 1 1 rf0 5000 dig-b))
+         (sol7-bad-act (wwand/wwand-reset-quota-with-consent r0 c-bad-act 1000))
+         (r-rst1 (res/ok-val (wwand/wwand-reset-quota-with-consent r0 c-a 1000)))
+         (sol7-replay (wwand/wwand-reset-quota-with-consent r-rst1 c-a 1000))
+         (sol7-fresh (wwand/wwand-reset-quota-with-consent r-rst1 c-b 1000))
+         ;; L2: wwand-saturate-pub-word sets term-latch=t so wwand-finalize-terminal commits RETIRED (1).
+         (r-sat (wwand/wwand-saturate-pub-word r0))
+         (l2-fin (res/ok-val (wwand/wwand-finalize-terminal r-sat t nil)))
+         ;; L3: containment-failed==t refuses CONFIRMED_RETIRED (1).
+         (rx-in (res/ok-val (wwand/wwand-rx-cut-begin r0 nil)))
+         (r-rfk (wwand/wwand-rfkill-retire (car rx-in) nil))
+         (r-cfail (res/ok-val (wwand/wwand-finalize-terminal r-rfk nil t)))
+         (r-cfail-ab (res/ok-val (wwand/wwand-cut-abort r-cfail (cdr rx-in))))
+         (r-cfail-rfk (wwand/wwand-rfkill-retire r-cfail-ab t))
+         (r-cfail-fin (res/ok-val (wwand/wwand-finalize-terminal r-cfail-rfk t nil)))
+         ;; NTH32 16-byte wire header verification.
+         (p32 (wwan/make-ntbparams (wwan/NTB-MODE-32) 4096 4096 4 4 0 4 4 0 8 1420))
+         (ntb32 (car (res/ok-val (wwan/wwan-ntb-frame-batch p32 0 (list (mk-v4-pkt 40 5)) 4))))
+         (nth32-hlen (fxor (byte ntb32 4) (fxshl (byte ntb32 5) 8)))
+         (nth32-blen (fxor (fxor (byte ntb32 8) (fxshl (byte ntb32 9) 8))
+                           (fxor (fxshl (byte ntb32 10) 16) (fxshl (byte ntb32 11) 24))))
+         (nth32-ndp (fxor (fxor (byte ntb32 12) (fxshl (byte ntb32 13) 8))
+                          (fxor (fxshl (byte ntb32 14) 16) (fxshl (byte ntb32 15) 24))))
+         (ok t)
+         (ok (chk (and (err-has-p m5-v6-on-v4 "ERR_RIGHTS") (err-has-p m5-v4-on-v6 "ERR_RIGHTS")
+                       (err-has-p m5-rfc1918 "ERR_ARG") (err-has-p m5-ula "ERR_ARG"))
+                  "M5: net-ifc-update-dynamic-ip enforces allowed-families and rejects RFC-1918/ULA" ok))
+         (ok (chk (null sol1-rt)
+                  "Sol High 1: os-net-select-native-route-v4 denies own dynamic WWAN IP before wired on-link" ok))
+         (ok (chk (and (not (route/s3specresult-ok sol2-notls))
+                       (s/contains (route/s3specresult-code sol2-notls) "wwan_unauth_link")
+                       (not (route/s3specresult-ok sol2-tkt))
+                       (s/contains (route/s3specresult-code sol2-tkt) "wwan_unauth_link")
+                       (route/s3specresult-ok sol2-ok))
+                  "Sol High 2: route-s3-speculative enforces WWAN TLS and rejects resolver ticket" ok))
+         (ok (chk (and (err-has-p sol7-bad-act "ERR_PERM")
+                       (err-has-p sol7-replay "ERR_REPLAY")
+                       (res/ok-p sol7-fresh))
+                  "Sol High 7: WWAN-ACTION-QUOTA-RESET is single-use and rejects wrong action/replay" ok))
+         (ok (chk (and (wlabi/scanpubcommit-term-latch (wwand/wwandradiostate-pub-word r-sat))
+                       (fx= (wwand/wwandradiostate-term-commit-word l2-fin)
+                            (wwand/WWAND-TERM-CONFIRMED-RETIRED)))
+                  "L2: wwand-saturate-pub-word sets term-latch and finalizes cleanly" ok))
+         (ok (chk (and (wwand/wwandradiostate-containment-failed r-cfail)
+                       (fx= (wwand/wwandradiostate-term-commit-word r-cfail-rfk)
+                            (wwand/WWAND-TERM-FAILED-CONTAINMENT))
+                       (fx= (wwand/wwandradiostate-term-commit-word r-cfail-fin)
+                            (wwand/WWAND-TERM-FAILED-CONTAINMENT)))
+                  "L3: containment-failed refuses CONFIRMED_RETIRED in rfkill and finalize" ok))
+         (ok (chk (and (equal (sub ntb32 0 4) "ncmh")
+                       (fx= nth32-hlen 16)
+                       (fx= nth32-blen (len ntb32))
+                       (fx>= nth32-ndp 16))
+                  "NTH32 16-byte wire header matches USB-IF MBIM NTH32 layout" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entry Point
+;; ---------------------------------------------------------------------------
+
+;; Run all AlienOS Wireless v3 Wave awl-4 WWAN test groups and exit 0 on full pass.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (let* ((g1 (test-wwan-drv-rx-and-drain))
+         (g2 (test-mbim-requal-and-replies))
+         (g3 (test-ntb-params-and-framing))
+         (g4 (test-ip-family-and-sec83-settlement))
+         (g5a (test-wwand-session-reg-quota))
+         (g5b (test-wwand-post-debit-pauses))
+         (g5c (test-wwand-gate-cas-and-seqmax))
+         (g6a (test-review-h1-h2-h3))
+         (g6b (test-review-m1-m2-m3-m4))
+         (g6c (test-review-m5-sol-l2-l3-nth32)))
+    (if (and g1 g2 g3 g4 g5a g5b g5c g6a g6b g6c)
+      (progn (print "[PASS] run_os_net_wwan_test: all 10 WWAN & Section 8.3 groups passed") 0)
+      (progn (print-err "[FAIL] run_os_net_wwan_test: one or more WWAN groups failed") 1))))
