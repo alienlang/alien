@@ -23,8 +23,9 @@
          (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
          (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)))
          (res (if pre-ok (xal-run-self-test-suites lean-bin tmp-dir njobs threads) (cons nil 0)))
-         (all-ok (car res))
-         (skips (cdr res))
+         (as-res (if pre-ok (xal-st-run-alien-s lean-bin tmp-dir) (cons nil 0)))
+         (all-ok (and (car res) (car as-res)))
+         (skips (fx+ (cdr res) (cdr as-res)))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (print (cat "SELF-TEST " (cond ((not all-ok) "FAILED")
                              ((fx> skips 0) (cat "PASSED WITH " (str skips) " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)"))
@@ -54,20 +55,30 @@
 ;; Prints the `alien-lean` CLI usage summary and flags to stdout and returns exit code 0.
 (def xal-print-help () !io
   (progn
-    (print "Alien -> Lean 4 Mechanized Pure AST Extractor")
+    (print "Alien -> Lean 4 Mechanized Pure AST & Typed Alien-S Extractor")
     (print "")
     (print "Usage: alien-lean [options]")
-    (print "  --file <in.aln>      Input pure Alien source file to translate")
-    (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
-    (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
-    (print "  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
-    (print "  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
-    (print "  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
-    (print "  --lean <path>        Explicit lean4 binary path for --self-test")
-    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
-    (print "  --stats              Print LEAN stats line")
-    (print "  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
-    (print "  --help, -h           Show this help message")
+    (print "  --file <in.aln>                  Input source file to translate")
+    (print "  --out <out.lean>                 Output Lean 4 file path (default: stdout)")
+    (print "  --module <Name>                  Lean 4 namespace name (default: AlienExtracted / AlienSExtracted)")
+    (print "  --roots <a,b,...>                Extract only these definitions and their callees")
+    (print "  --emit-prelude                   Emit standalone shared prelude module")
+    (print "  --import-prelude                 Import shared prelude instead of inlining it")
+    (print "  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
+    (print "  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
+    (print "  --quoted-def <d1,d2,...>         Repeatable quoted-def list for --alien-s --file")
+    (print "  --standalone-leaves              Runtime-leaf mode (no struct-layout/call-leaf, >6 ABI words)")
+    (print "  --prelude-module <Mod>           Custom prelude module name (requires --alien-s --import-prelude)")
+    (print "  --mmio-model <trace|ram>         MMIO model for --alien-s (default: trace)")
+    (print "  --isa-oracle <x86-64|aarch64>    Enable privileged ISA oracle for --alien-s")
+    (print "  --model-unchecked-as-checked     Opt-in modeling of at-unchecked as checked Slice.load 1")
+    (print "  --check                          Compare generated output byte-for-byte with existing --out")
+    (print "  --verify-lean                    Verify emitted Lean 4 with lean -DwarningAsError=true")
+    (print "  --lean <path>                    Explicit lean4 binary path for --self-test / --verify-lean")
+    (print "  --jobs <N>                       Requested Lean workers for --self-test (1..16)")
+    (print "  --stats                          Print stats line")
+    (print "  --self-test                      Extract suite & verify live with Lean 4 kernel (0 sorry)")
+    (print "  --help, -h                       Show this help message")
     0))
 
 ;; Default to a wide-host worker request; execution applies the affinity and thread caps.
@@ -79,6 +90,13 @@
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xal-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Consumes a repeatable string argument and appends it to list `key` in `opts`.
+(def- xal-take-list ((flag str) (rest xal-StrList) (opts (map str any)) (key str)) -> xal-ResPair
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (let ((cur (get-or opts key nil)))
+      (xal-parse-args-loop (cdr rest) (put opts key (xal-append-fast cur (list (car rest))))))))
 
 ;; Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
 (def xal-parse-jobs-str ((s str))
@@ -106,47 +124,248 @@
     (let ((a (car args))
           (rest (cdr args)))
       (cond
-        ((or (equal a "--help") (equal a "-h"))
-         (xal-parse-args-loop rest (put opts "help" t)))
-        ((equal a "--file")
-         (xal-take-str a rest opts "file"))
-        ((equal a "--out")
-         (xal-take-str a rest opts "out"))
+        ((or (equal a "--help") (equal a "-h")) (xal-parse-args-loop rest (put opts "help" t)))
+        ((equal a "--file") (xal-take-str a rest opts "file"))
+        ((equal a "--out") (xal-take-str a rest opts "out"))
         ((equal a "--module")
-         (xal-take-str a rest opts "module"))
-        ((equal a "--roots")
-         (xal-take-str a rest opts "roots"))
-        ((equal a "--emit-prelude")
-         (xal-parse-args-loop rest (put opts "emit-prelude" t)))
-        ((equal a "--import-prelude")
-         (xal-parse-args-loop rest (put opts "import-prelude" t)))
-        ((equal a "--lean")
-         (xal-take-str a rest opts "lean"))
-        ((equal a "--jobs")
-         (xal-take-jobs rest opts))
-        ((equal a "--stats")
-         (xal-parse-args-loop rest (put opts "stats" t)))
-        ((equal a "--self-test")
-         (xal-parse-args-loop rest (put opts "self-test" t)))
-        ((equal a "--")
-         (cons t opts))
-        (t
-         (cons nil (cat "unknown argument: " a)))))))
+         (if (null rest)
+           (cons nil "missing value for --module")
+           (xal-parse-args-loop (cdr rest) (put (put opts "module" (car rest)) "module-set" t))))
+        ((equal a "--roots") (xal-take-str a rest opts "roots"))
+        ((equal a "--emit-prelude") (xal-parse-args-loop rest (put opts "emit-prelude" t)))
+        ((equal a "--import-prelude") (xal-parse-args-loop rest (put opts "import-prelude" t)))
+        ((equal a "--alien-s") (xal-parse-args-loop rest (put opts "alien-s" t)))
+        ((equal a "--source") (xal-take-list a rest opts "sources"))
+        ((equal a "--quoted-def") (xal-take-list a rest opts "quoted-defs"))
+        ((equal a "--standalone-leaves") (xal-parse-args-loop rest (put opts "standalone-leaves" t)))
+        ((equal a "--prelude-module") (xal-take-str a rest opts "prelude-module"))
+        ((equal a "--mmio-model") (xal-take-str a rest opts "mmio-model"))
+        ((equal a "--isa-oracle") (xal-take-str a rest opts "isa-oracle"))
+        ((equal a "--model-unchecked-as-checked") (xal-parse-args-loop rest (put opts "model-unchecked" t)))
+        ((equal a "--check") (xal-parse-args-loop rest (put opts "check" t)))
+        ((equal a "--verify-lean") (xal-parse-args-loop rest (put opts "verify-lean" t)))
+        ((equal a "--lean") (xal-take-str a rest opts "lean"))
+        ((equal a "--jobs") (xal-take-jobs rest opts))
+        ((equal a "--stats") (xal-parse-args-loop rest (put opts "stats" t)))
+        ((equal a "--self-test") (xal-parse-args-loop rest (put opts "self-test" t)))
+        ((equal a "--") (cons t opts))
+        (t (cons nil (cat "unknown argument: " a)))))))
 
 ;; Formats the single-line `LEAN defuns=... pure_ok=... lean_lines=... ms=...` metrics output for `--stats`.
 (def xal-format-stats (dcnt pure-ok lcnt ms)
-  (cat
-    "LEAN defuns=" (str dcnt)
-    " pure_ok=" (if pure-ok "t" "nil")
-    " lean_lines=" (str lcnt)
-    " ms=" (str ms)))
+  (cat "LEAN defuns=" (str dcnt) " pure_ok=" (if pure-ok "t" "nil") " lean_lines=" (str lcnt) " ms=" (str ms)))
 
-;; Splits a `--roots` value at commas, dropping empty segments.
+;; Splits a comma-separated CLI value into non-empty tokens.
 (def- xal-split-commas ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
   (cond
     ((fx= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
     ((fx= (at s i) 44) (xal-split-commas s (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub s start i) acc) acc)))
     (t (xal-split-commas s (fx+ i 1) start acc))))
+
+;; Flattens repeatable `--quoted-def <d1,d2,...>` entries into an ordered list of names, failing on empty entries.
+(def- xal-as-flatten-qdefs ((raws (list str)) (acc (list str))) -> xal-ResPair
+  (if (null raws)
+    (cons t acc)
+    (let ((parts (xal-split-commas (car raws) 0 0 nil)))
+      (if (null parts)
+        (cons nil "--quoted-def requires at least one definition name")
+        (xal-as-flatten-qdefs (cdr raws) (xal-append-fast acc parts))))))
+
+;; Finds the last occurrence of byte `b` in string `s`, or `-1` if absent.
+(def- xal-as-rfind-byte ((s str) (i i64) (b i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at s i) b) i)
+    (t (xal-as-rfind-byte s (fx- i 1) b))))
+
+;; Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+(def- xal-as-parse-source-spec ((spec str)) -> xal-ResPair
+  (let ((col (xal-as-rfind-byte spec (fx- (len spec) 1) 58)))
+    (if (fx< col 0)
+      (if (fx= (len spec) 0)
+        (cons nil "empty --source path")
+        (cons t (cons spec nil)))
+      (let ((p (sub spec 0 col))
+            (ds (xal-split-commas (sub spec (fx+ col 1) (len spec)) 0 0 nil)))
+        (cond
+          ((fx= (len p) 0) (cons nil (cat "empty path in --source " spec)))
+          ((null ds) (cons nil (cat "empty quoted-def list in --source " spec)))
+          (t (cons t (cons p ds))))))))
+
+;; Returns directory prefix of `path` (`"."` when `path` has no `/`).
+(def- xal-as-dirname ((path str)) -> str
+  (let ((sl (xal-as-rfind-byte path (fx- (len path) 1) 47)))
+    (cond
+      ((fx< sl 0) ".")
+      ((fx= sl 0) "/")
+      (t (sub path 0 sl)))))
+
+;; Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
+(def- xal-as-load-one-source ((path str) (qdefs (list str)) (standalone-p bool)) -> xal-ResPair !fs-ro
+  (if (not (xal-regular-file-p path))
+    (cons nil (cat "input file not found: " path))
+    (let ((pr (try-parse-lisp (read-file path))))
+      (cond
+        ((not (eq (at pr 0) 'ok))
+         (cons nil (cat "parse error in " path ": " (str (at pr 1)))))
+        ((null qdefs) (cons t (at pr 1)))
+        (t (xal-as-extract-quoted-defs (at pr 1) qdefs standalone-p))))))
+
+;; Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+(def- xal-as-load-sources ((specs (list str)) (standalone-p bool) (acc (list any))) -> xal-ResPair !fs-ro
+  (if (null specs)
+    (cons t acc)
+    (xal-let-ok ((sp (xal-as-parse-source-spec (car specs)))
+                 (fs (xal-as-load-one-source (car sp) (cdr sp) standalone-p)))
+      (xal-as-load-sources (cdr specs) standalone-p (xal-append-fast acc fs)))))
+
+;; Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
+(def- xal-as-verify-in-tmp ((lean-bin str) (tmp-dir str) (mod-name str) (src str)
+                            (import-pre bool) (pre-mod str) (out-path (? str))) -> xal-ResPair (!fs !exec)
+  (let ((pre-ok
+          (if (not import-pre)
+            (cons t t)
+            (let* ((pre-lean (cat tmp-dir "/" pre-mod ".lean"))
+                   (pre-olean (cat tmp-dir "/" pre-mod ".olean"))
+                   (pre-src
+                     (if (equal pre-mod "AlienSModel")
+                       (cons t (xal-as-emit-prelude-standalone "AlienSModel"))
+                       (let* ((dir (if (null out-path) "." (xal-as-dirname out-path)))
+                              (cand (cat dir "/" pre-mod ".lean")))
+                         (if (xal-regular-file-p cand)
+                           (cons t (read-file cand))
+                           (cons nil (cat "--verify-lean: custom prelude not found at " cand)))))))
+              (if (null (car pre-src))
+                pre-src
+                (let* ((_w (write-file pre-lean (cdr pre-src)))
+                       (ex (xal-as-run-lean-strict lean-bin tmp-dir pre-lean nil pre-olean)))
+                  (if (and (fx= (nth 0 ex) 0) (xal-regular-file-p pre-olean))
+                    (cons t t)
+                    (cons nil (cat "prelude verification failed (rc=" (str (nth 0 ex)) "): " (nth 1 ex) (nth 2 ex))))))))))
+    (if (null (car pre-ok))
+      pre-ok
+      (let* ((target (cat tmp-dir "/" mod-name ".lean"))
+             (_wt (write-file target src))
+             (ex (xal-as-run-lean-strict lean-bin tmp-dir target import-pre nil))
+             (rc (nth 0 ex))
+             (out (nth 1 ex))
+             (err (nth 2 ex)))
+        (cond
+          ((not (fx= rc 0)) (cons nil (cat "Lean verification failed (rc=" (str rc) "):\n" out err)))
+          ((not (xal-st-no-sorry-ax-p out err)) (cons nil "Lean verification failed: sorryAx detected"))
+          (t (cons t t)))))))
+
+;; Allocates a private `0700` temp directory, runs strict Lean 4 verification, and removes the temp directory unconditionally.
+(def- xal-as-verify-lean ((opts (map str any)) (mod-name str) (src str) (import-pre bool) (pre-mod str)) -> xal-ResPair (!fs !exec !try)
+  (let ((lean-bin (xal-resolve-lean (get-or opts "lean" nil))))
+    (if (null lean-bin)
+      (cons nil "--verify-lean requires a lean binary (pass --lean <path> or install ~/.local/bin/lean)")
+      (let* ((ex (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d \"$1\""
+                   "_" "/tmp/alien-s-verify.XXXXXXXX") ""))
+             (tmp-dir (xal-trim-right (nth 1 ex))))
+        (if (or (not (fx= (car ex) 0)) (fx= (len tmp-dir) 0))
+          (cons nil "could not create private --verify-lean temp directory")
+          (let* ((res (xa-try (lambda ()
+                                (xal-as-verify-in-tmp lean-bin tmp-dir mod-name src import-pre pre-mod (get-or opts "out" nil)))))
+                 (clean (sys-exec (list "/usr/bin/rm" "-rf" "--" tmp-dir) "")))
+            (cond
+              ((not (fx= (car clean) 0)) (cons nil "could not remove private --verify-lean temp directory"))
+              ((eq (at res 0) 'ok) (at res 1))
+              (t (cons nil (cat "--verify-lean failed: " (format-sexp (at res 1))))))))))))
+
+;; Finalizes `--alien-s` output: runs `--verify-lean` and `--check` or writes `--out`/stdout and optional `--stats`.
+(def- xal-as-finish-output ((opts (map str any)) (mod-name str) (res str) (import-pre bool)
+                            (pre-mod str) (stats (? vec)) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((out-path (get-or opts "out" nil))
+         (check-p (get-or opts "check" nil))
+         (verify-p (get-or opts "verify-lean" nil))
+         (want-stats (get-or opts "stats" nil))
+         (vres (if verify-p (xal-as-verify-lean opts mod-name res import-pre pre-mod) (cons t t))))
+    (cond
+      ((null (car vres)) (xal-err (cdr vres)))
+      (check-p
+       (cond
+         ((null out-path) (xal-err "--check requires --out <existing.lean>"))
+         ((not (xal-regular-file-p out-path)) (xal-err (cat "--check target not found: " out-path)))
+         ((not (equal (read-file out-path) res))
+          (xal-err (cat "--check drift detected: " out-path " differs from freshly extracted Lean 4")))
+         (t 0)))
+      (t
+       (let ((st-line (if (null stats)
+                        (cat "ALIEN-S prelude=1 lines=" (str (xal-count-lines res)) " ms=" (str (xal-ms-since t0)))
+                        (cat "ALIEN-S structs=" (str (at stats 0)) " leaves=" (str (at stats 1))
+                             " isr_leaves=" (str (at stats 2)) " priv_leaves=" (str (at stats 3))
+                             " lines=" (str (at stats 4)) " ms=" (str (xal-ms-since t0))))))
+         (if (not (null out-path))
+           (progn (write-file out-path res) (if want-stats (print st-line) nil) 0)
+           (progn (xal-write-stdout res) (if want-stats (xal-write-stderr (cat st-line "\n")) nil) 0)))))))
+
+;; Validates `--alien-s` CLI options and dispatches prelude emission or Typed Alien-S module extraction.
+(def- xal-run-alien-s ((opts (map str any))) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (emit-pre (get-or opts "emit-prelude" nil))
+         (import-pre (get-or opts "import-prelude" nil))
+         (pre-mod-raw (get-or opts "prelude-module" nil))
+         (pre-mod (if (null pre-mod-raw) "AlienSModel" pre-mod-raw))
+         (mod-name
+           (cond
+             ((get-or opts "module-set" nil)
+              (get-or opts "module" "AlienSExtracted"))
+             (emit-pre "AlienSModel")
+             (t "AlienSExtracted")))
+         (mmio-model (get-or opts "mmio-model" "trace"))
+         (isa-oracle (get-or opts "isa-oracle" nil))
+         (in-file (get-or opts "file" nil))
+         (sources (get-or opts "sources" nil))
+         (qdefs-raw (get-or opts "quoted-defs" nil))
+         (standalone-p (get-or opts "standalone-leaves" nil)))
+    (cond
+      ((not (xal-as-valid-lean-mod-p mod-name)) (xal-err (cat "invalid Lean --module name: " mod-name)))
+      ((and (not (null pre-mod-raw)) (not import-pre)) (xal-err "--prelude-module requires --import-prelude"))
+      ((not (xal-as-valid-lean-mod-p pre-mod)) (xal-err (cat "invalid --prelude-module name: " pre-mod)))
+      ((not (or (equal mmio-model "trace") (equal mmio-model "ram")))
+       (xal-err (cat "invalid --mmio-model (expected trace or ram): " mmio-model)))
+      ((and (not (null isa-oracle)) (not (or (equal isa-oracle "x86-64") (equal isa-oracle "aarch64"))))
+       (xal-err (cat "invalid --isa-oracle (expected x86-64 or aarch64): " isa-oracle)))
+      (emit-pre
+       (if (or (not (null in-file)) (not (null sources)) import-pre)
+         (xal-err "--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+         (xal-as-finish-output opts mod-name (xal-as-emit-prelude-standalone mod-name) nil pre-mod nil t0)))
+      ((and (not (null in-file)) (not (null sources)))
+       (xal-err "--file and --source are mutually exclusive"))
+      ((and (not (null sources)) (not (null qdefs-raw)))
+       (xal-err "--quoted-def cannot be combined with --source (use --source <path>:<d1,d2>)"))
+      ((and (null in-file) (null sources))
+       (xal-err "--alien-s requires --file <in.aln>, --source <path[:defs]>, or --emit-prelude"))
+      (t
+       (let* ((roots-s (get-or opts "roots" nil))
+              (roots (if (null roots-s) nil (xal-split-commas roots-s 0 0 nil))))
+         (if (and (not (null roots-s)) (null roots))
+           (xal-err "--roots needs at least one name")
+           (let ((forms-res
+                   (cond
+                     ((not (null sources))
+                      (xal-as-load-sources sources standalone-p nil))
+                     ((null qdefs-raw)
+                      (xal-as-load-one-source in-file nil standalone-p))
+                     (t
+                      (let ((qf (xal-as-flatten-qdefs qdefs-raw nil)))
+                        (if (null (car qf)) qf (xal-as-load-one-source in-file (cdr qf) standalone-p)))))))
+             (if (null (car forms-res))
+               (xal-err (cdr forms-res))
+               (let* ((cfg (put (put (put (put (put (put (put (put (map) "module" mod-name)
+                                                              "import-prelude" import-pre)
+                                                         "prelude-module" pre-mod)
+                                                    "mmio-model" mmio-model)
+                                               "isa-oracle" isa-oracle)
+                                          "standalone-leaves" standalone-p)
+                                     "model-unchecked" (get-or opts "model-unchecked" nil))
+                                "roots" roots))
+                      (ares (xal-as-analyze-module (cdr forms-res) cfg)))
+                 (if (null (car ares))
+                   (xal-err (cdr ares))
+                   (let ((em (xal-as-emit-module (cdr ares) cfg)))
+                     (xal-as-finish-output opts mod-name (at em 0) import-pre pre-mod (at em 1) t0))))))))))))
 
 ;; Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
 (def- xal-parse-lisp-for-roots ((src str)) -> xal-ResPair
@@ -156,6 +375,20 @@
       ((xal-has-f64-p (list (at r 1)))
        (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
       (t (cons t (at r 1))))))
+
+;; Returns an error message if any `--alien-s`-only option was passed without `--alien-s`.
+(def- xal-check-no-alien-s-flags ((opts (map str any))) -> (? str)
+  (cond
+    ((not (null (get-or opts "sources" nil))) "--source requires --alien-s")
+    ((not (null (get-or opts "quoted-defs" nil))) "--quoted-def requires --alien-s")
+    ((get-or opts "standalone-leaves" nil) "--standalone-leaves requires --alien-s")
+    ((not (null (get-or opts "prelude-module" nil))) "--prelude-module requires --alien-s")
+    ((not (null (get-or opts "mmio-model" nil))) "--mmio-model requires --alien-s")
+    ((not (null (get-or opts "isa-oracle" nil))) "--isa-oracle requires --alien-s")
+    ((get-or opts "model-unchecked" nil) "--model-unchecked-as-checked requires --alien-s")
+    ((get-or opts "check" nil) "--check requires --alien-s")
+    ((get-or opts "verify-lean" nil) "--verify-lean requires --alien-s")
+    (t nil)))
 
 ;; Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 (def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs)
@@ -208,7 +441,7 @@
         (xal-write-stdout res))
       0)))
 
-;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
+;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv))))
@@ -223,5 +456,10 @@
             (cond
               ((get opts "help") (xal-print-help))
               ((get opts "self-test") (xal-run-self-test opts))
-              ((get opts "emit-prelude") (xal-run-emit-prelude opts))
-              (t (xal-run-extract-file opts)))))))))
+              ((get opts "alien-s") (xal-run-alien-s opts))
+              (t
+               (let ((bad (xal-check-no-alien-s-flags opts)))
+                 (cond
+                   ((not (null bad)) (xal-err bad))
+                   ((get opts "emit-prelude") (xal-run-emit-prelude opts))
+                   (t (xal-run-extract-file opts))))))))))))
