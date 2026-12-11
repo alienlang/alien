@@ -97,13 +97,24 @@
       (clear-bits (replace-byte s j (fxand (byte s j) mask)) (fx+ p 1) (fx- left 1)))))
 
 ;; A one-byte payload has one alphabet group and one selector; its initial Huffman length starts at bit 188.
+;; Also pins exact two-member output-cap clamping and bounded preallocation for 18,002-selector hostile blocks.
 (def- bzip-edges () -> bool
   (match (bz/bzip2-encode "a")
     ((res/Err _) nil)
     ((res/Ok s)
-     (and (res/err-p (bz/bzip2-decode (clear-bits s 188 5)))
-          (res/err-p (bz/bzip2-decode (replace-byte s 10 (fxxor 1 (byte s 10)))))
-          (let ((q (fx- (len s) 2))) (res/err-p (bz/bzip2-decode (replace-byte s q (fxxor 1 (byte s q))))))))))
+     (let* ((big (b/repeat-byte 65 200000))
+            (m1 (res/result-unwrap-or (bz/bzip2-encode big) ""))
+            (m2 (res/result-unwrap-or (bz/bzip2-encode "B") ""))
+            (two (cat m1 m2))
+            (sel-bomb (cat (res/result-unwrap-or (cr/hex-decode "425a6839314159265359000000000000004000400028ca40") "")
+                           (b/repeat-byte 0 2249)
+                           (res/result-unwrap-or (cr/hex-decode "008080") ""))))
+       (and (res/err-p (bz/bzip2-decode (clear-bits s 188 5)))
+            (res/err-p (bz/bzip2-decode (replace-byte s 10 (fxxor 1 (byte s 10)))))
+            (let ((q (fx- (len s) 2))) (res/err-p (bz/bzip2-decode (replace-byte s q (fxxor 1 (byte s q))))))
+            (equal (bz/bzip2-decode-opts two (lim/make-codeclimits 200001 65536 200001)) (res/Ok (cat big "B")))
+            (res/err-p (bz/bzip2-decode-opts two (lim/make-codeclimits 200000 65536 200001)))
+            (res/err-p (bz/bzip2-decode sel-bomb)))))))
 
 ;; Recalculates a checked four-byte CRC over the preceding slice, then preserves all later framing.
 (def- rewrite-crc ((s str) (start i64) (end i64)) -> str
