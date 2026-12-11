@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2153,7 +2153,11 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
             (if al_truthy(&(no_tc_p)) { xa_air_opt_l_dp_nogc_call_p(op, attrs) } else { None })
         };
         let ptr_m0 = (if ((!al_truthy(&(has_ptr))) || al_truthy(&(keep_ptr))) { ptr_m } else { HashMap::new() });
-        let add_m0 = (if ((!al_truthy(&(has_add))) || al_truthy(&(keep_add))) { add_m } else { HashMap::new() });
+        let add_m0 = if ((!al_truthy(&(has_add))) || al_truthy(&(keep_add))) {
+            add_m
+        } else {
+            xa_air_opt_dp_keep_vbits(map_keys(add_m), add_m, HashMap::new())
+        };
         let srng1 = if (al_truthy(&(one)) && (dty == "i64")) {
             xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
         } else {
@@ -2166,8 +2170,19 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
         };
         let ptr_m1 = (if dp_ex.is_none() { ptr_m0 } else { head(dp_ex) });
         let srng2 = (if dp_ex.is_none() { srng1 } else { tail(dp_ex) });
+        let fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0);
         let keep_acc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
-        if (al_truthy(&(one)) &&
+        if (!fsub.is_none()) {
+            let ft = head(fsub);
+            let fv = tail(fsub);
+            if al_eq(ft, sym("imm")) {
+                xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, vec![lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, map_put(srng2, d0, cons(fv, fv))], map_put(gsubst, d0, vec![sym("imm-i"), fv]), valtbl, no_tc_p, blocks, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true)
+            } else if al_eq(ft, sym("hit")) {
+                xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, vec![lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2], map_put(gsubst, d0, vec![sym("var"), fv]), valtbl, no_tc_p, blocks, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true)
+            } else {
+                xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, vec![lsubst, ubnd, zext32, add1, ptr_m1, map_put(add_m0, fv, d0), cmp_m, srng2], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
+            }
+        } else if (al_truthy(&(one)) &&
             (op == "l.i64.to.ptr") &&
             (dty == "ptr") &&
             facts.is_none() &&
@@ -2257,7 +2272,7 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
                 None
             };
             let i64_cmp = if (!al_truthy(&(ub_hit))) {
-                if attrs.is_none() {
+                if al_truthy(&(xa_air_opt_l_sr_cmp_attrs_ok_p(attrs))) {
                     if al_truthy(&(xa_air_opt_l_cmp_op_p(op))) {
                         if al_truthy(&(xa_air_opt_l_dp_i64_op_p(a0, valtbl))) {
                             xa_air_opt_l_dp_i64_op_p(a1, valtbl)
@@ -2636,6 +2651,66 @@ pub fn xa_air_opt_l_dom_prop_fn(fn_: Val) -> Val {
             } else {
                 nfn
             }
+        }
+    }
+}
+
+/// True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+/// `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+pub fn xa_air_opt_tag0_i64_p(y: Val, fx: Val) -> Val {
+    if (!al_truthy(&(xa_air_opt_licm_var_p(y)))) {
+        None
+    } else {
+        let op = xa_air_opt_loop_def_op(y, fx);
+        let as_ = xa_air_opt_loop_def_args(y, fx);
+        let n = xa_list_len(as_);
+        if ((op == "l.val.bits") && (n == 1) && al_truthy(&(xa_air_opt_licm_var_p(nth(0, as_))))) {
+            xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(nth(1, nth(0, as_)), fx[2]), "fix")
+        } else if ((op == "l.shl") && (n == 2)) {
+            let k = xa_air_opt_loop_imm(nth(1, as_));
+            (numberp(k) && ((k >= 3) && (k <= 60)))
+        } else if ((op == "l.and") && (n == 2)) {
+            let k1 = xa_air_opt_loop_imm(nth(1, as_));
+            let k0 = xa_air_opt_loop_imm(nth(0, as_));
+            ((numberp(k1) && (al_mod(k1, 8) == 0)) || (numberp(k0) && (al_mod(k0, 8) == 0)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks.
+pub fn xa_air_opt_low20(m: Val) -> Val {
+    let r = al_mod(m, 1048576);
+    if (r < 0) {
+        (r + 1048576)
+    } else {
+        r
+    }
+}
+
+/// True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+/// (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+/// so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+pub fn xa_air_opt_or_disjoint_p(x: Val, c: Val, fx: Val) -> Val {
+    if ((!numberp(c)) || (c < 0) || (c >= 1048576) || (!al_truthy(&(xa_air_opt_licm_var_p(x))))) {
+        None
+    } else {
+        let op = xa_air_opt_loop_def_op(x, fx);
+        let args = xa_air_opt_loop_def_args(x, fx);
+        let n = xa_list_len(args);
+        let k1 = (if (n == 2) { xa_air_opt_loop_imm(nth(1, args)) } else { None });
+        let k0 = (if (n == 2) { xa_air_opt_loop_imm(nth(0, args)) } else { None });
+        if ((op == "l.shl") && numberp(k1) && (k1 >= 1) && (k1 <= 20)) {
+            let extra = (if al_truthy(&(xa_air_opt_tag0_i64_p(nth(0, args), fx))) { 3 } else { 0 });
+            let tz = al_wrap((k1 + extra));
+            (c < al_wrap((1 << ((if (tz > 20) { 20 } else { tz }) & 63))))
+        } else if ((op == "l.and") && numberp(k1)) {
+            ((xa_air_opt_low20(k1) & c) == 0)
+        } else if ((op == "l.and") && numberp(k0)) {
+            ((xa_air_opt_low20(k0) & c) == 0)
+        } else {
+            None
         }
     }
 }

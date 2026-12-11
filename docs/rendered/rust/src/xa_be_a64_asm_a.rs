@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1214,6 +1214,69 @@ pub fn xa_be_a64_peep_try_retarget(ins: Val, r1: Val) -> Val {
             cons(head(ins), cons(rd2, tail(tail(ins))))
         } else {
             None
+        }
+    }
+}
+
+/// True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
+pub fn xa_be_a64_peep_kills_fpr_p(ins: Val, d: Val) -> Val {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("fmov-di") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") {
+        (nth(1, ins) == d)
+    } else if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") {
+        ((nth(1, ins) == d) && (!(nth(2, ins) == d)))
+    } else if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") {
+        ((nth(1, ins) == d) && ((!(nth(2, ins) == d)) && (!(nth(3, ins) == d))))
+    } else if __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") {
+        (
+            (nth(1, ins) == d) &&
+            ((!(nth(2, ins) == d)) && ((!(nth(3, ins) == d)) && (!(nth(4, ins) == d))))
+        )
+    } else {
+        None
+    }
+}
+
+/// Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+pub fn xa_be_a64_peep_try_fp_retarget(ins: Val, r1: Val) -> Val {
+    if (!(pairp(r1) && pairp(tail(r1)))) {
+        None
+    } else {
+        let op = head(ins);
+        let mv = head(r1);
+        let mop = head(mv);
+        let is_d = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcvt-ds") {
+                true
+            } else {
+                None
+            }
+        };
+        let is_s = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcvt-sd") {
+                true
+            } else {
+                None
+            }
+        };
+        let ok_mv = al_or(
+            (if al_truthy(&(is_d)) { al_eq(mop, sym("fmov-dd")) } else { None }),
+            || (if al_truthy(&(is_s)) { al_eq(mop, sym("fmov-ss")) } else { None })
+        );
+        if (!al_truthy(&(ok_mv))) {
+            None
+        } else {
+            let rd = nth(1, ins);
+            let rd2 = nth(1, mv);
+            let ms = nth(2, mv);
+            if ((ms == rd) && (!(rd2 == rd)) && al_truthy(&(xa_be_a64_peep_kills_fpr_p(head(tail(r1)), rd)))) {
+                cons(op, cons(rd2, tail(tail(ins))))
+            } else {
+                None
+            }
         }
     }
 }

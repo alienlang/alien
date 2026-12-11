@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1419,6 +1419,76 @@ func xaBeA64PeepTryRetarget(ins any, r1 any) any {
 			return alCons(alHead(ins), alCons(rd2, alTail(alTail(ins))))
 		} else {
 			return nil
+		}
+	}
+}
+
+// True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
+func xaBeA64PeepKillsFprP(ins any, d any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("fmov-di"), alSym("fmov-dx"), alSym("fmov-sx"), alSym("scvtf-dx"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"):
+		return alEqual(nth(1, ins), d)
+	case alSym("fmov-dd"), alSym("fmov-ss"), alSym("fsqrt-d"), alSym("fsqrt-s"), alSym("fcvt-ds"), alSym("fcvt-sd"):
+		return (alEqual(nth(1, ins), d) && (!(alEqual(nth(2, ins), d))))
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"):
+		return (alEqual(nth(1, ins), d) && (!(alEqual(nth(2, ins), d))) && (!(alEqual(nth(3, ins), d))))
+	case alSym("fmadd-d"), alSym("fmsub-d"), alSym("fmadd-s"), alSym("fmsub-s"):
+		return (alEqual(nth(1, ins), d) &&
+			(!(alEqual(nth(2, ins), d))) &&
+			(!(alEqual(nth(3, ins), d))) &&
+			(!(alEqual(nth(4, ins), d))))
+	default:
+		return nil
+	}
+}
+
+// Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+func xaBeA64PeepTryFpRetarget(ins any, r1 any) any {
+	if (!(pairp(r1) && pairp(alTail(r1)))) {
+		return nil
+	} else {
+		op := alHead(ins)
+		mv := alHead(r1)
+		mop := alHead(mv)
+		isD := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcvt-ds"):
+				return true
+			default:
+				return nil
+			}
+		}()
+		isS := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcvt-sd"):
+				return true
+			default:
+				return nil
+			}
+		}()
+		okMv := alOr(
+			alAnd(isD, func() any { return alEq(mop, alSym("fmov-dd")) }),
+			func() any {
+				return alAnd(isS, func() any { return alEq(mop, alSym("fmov-ss")) })
+			},
+		)
+		if (!alTruthy(okMv)) {
+			return nil
+		} else {
+			rd := nth(1, ins)
+			rd2 := nth(1, mv)
+			ms := nth(2, mv)
+			if (alEqual(ms, rd) &&
+				(!(alEqual(rd2, rd))) &&
+				alTruthy(xaBeA64PeepKillsFprP(alHead(alTail(r1)), rd))) {
+				return alCons(op, alCons(rd2, alTail(alTail(ins))))
+			} else {
+				return nil
+			}
 		}
 	}
 }

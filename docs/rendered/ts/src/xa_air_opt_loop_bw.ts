@@ -141,6 +141,10 @@ export function xaAirOptBwLin(a: unknown, cx: unknown, k: unknown, d: bigint): u
       return xaAirOptBwLin(nth(1n, as), cx, (k + c0), al_wrap((d + 1n)));
     } else if ((al_equal(op, "l.sub") && numberp(c1) && al_truthy(xaAirOptLicmVarP(nth(0n, as))))) {
       return xaAirOptBwLin(nth(0n, as), cx, (k - c1), al_wrap((d + 1n)));
+    } else if ((al_equal(op, "l.or") && numberp(c1) && al_truthy(xaAirOptOrDisjointP(nth(0n, as), c1, cx)))) {
+      return xaAirOptBwLin(nth(0n, as), cx, (k + c1), al_wrap((d + 1n)));
+    } else if ((al_equal(op, "l.or") && numberp(c0) && al_truthy(xaAirOptOrDisjointP(nth(1n, as), c0, cx)))) {
+      return xaAirOptBwLin(nth(1n, as), cx, (k + c0), al_wrap((d + 1n)));
     } else if ((al_equal(op, "l.val.bits") && (n === 1n) && al_truthy(xaAirOptBwTag0FwP(nth(0n, as), cx)))) {
       return xaAirOptBwLin(head(xaAirOptLoopDefArgs(nth(0n, as), cx)), cx, k, al_wrap((d + 1n)));
     } else if ((al_equal(op, "l.val.bits") &&

@@ -246,6 +246,10 @@ func xaAirOptBwLin(a any, cx any, k any, d int64) any {
 			return xaAirOptBwLin(nth(1, as), cx, (k + c0), alWrap((d + 1)))
 		} else if (alEqual(op, "l.sub") && numberp(c1) && alTruthy(xaAirOptLicmVarP(nth(0, as)))) {
 			return xaAirOptBwLin(nth(0, as), cx, (k - c1), alWrap((d + 1)))
+		} else if (alEqual(op, "l.or") && numberp(c1) && alTruthy(xaAirOptOrDisjointP(nth(0, as), c1, cx))) {
+			return xaAirOptBwLin(nth(0, as), cx, (k + c1), alWrap((d + 1)))
+		} else if (alEqual(op, "l.or") && numberp(c0) && alTruthy(xaAirOptOrDisjointP(nth(1, as), c0, cx))) {
+			return xaAirOptBwLin(nth(1, as), cx, (k + c0), alWrap((d + 1)))
 		} else if (alEqual(op, "l.val.bits") && (n == 1) && alTruthy(xaAirOptBwTag0FwP(nth(0, as), cx))) {
 			return xaAirOptBwLin(alHead(xaAirOptLoopDefArgs(nth(0, as), cx)), cx, k, alWrap((d + 1)))
 		} else if (alEqual(op, "l.val.bits") &&
