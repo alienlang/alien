@@ -238,10 +238,12 @@
   ;; Creates a fresh pure continuous-batching scheduler state (host-testable without GPU).
   (def tp4-sched-new ((max-seqs i64) (nblocks i64) (budget i64) (chunk i64)
                       (prefix-on bool) (stop-ids (list i64))) -> any
-    (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
-         'mix-budget (imin budget 128) 'pf-mode 'aged-srpf 'pf-win 12
-         'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
-         'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0))
+    (if (or (fx< max-seqs 1) (fx< nblocks 1) (fx< budget 1) (fx< chunk 1))
+      (error "tp4-sched-new: max-seqs, nblocks, budget, and chunk must be >= 1")
+      (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
+           'mix-budget (imin budget 128) 'pf-mode 'aged-srpf 'pf-win 12
+           'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
+           'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0)))
 
   ;; Configures decode-aware mixed token budget, prefill ordering ('aged-srpf, 'fcfs, or 'rr), and window.
   (def tp4-sched-set-policy ((sc any) (mix-budget i64) (pf-mode sym) (pf-win i64)) -> any
@@ -420,7 +422,7 @@
   ;; zero equal-slice waste: leftover budget after short prompts flows immediately to the next request).
   (def- plan-prefills ((sc any) (rids (list i64)) (rem i64) (cap i64) (segs (list any))
                        (lrids (list i64)) (pinfo (list any))) -> (list any)
-    (if (or (null rids) (fx<= rem 0))
+    (if (or (null rids) (fx<= rem 0) (fx<= cap 0))
       (list sc rem segs lrids pinfo)
       (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid))
              (nc (get sq 'ncomp)) (plen (get sq 'plen))
@@ -453,12 +455,15 @@
           (collect-pf-rids sc (cdr rids) (cons rid acc))
           (collect-pf-rids sc (cdr rids) acc)))))
 
-  ;; Starvation-free aged priority: remaining prompt tokens minus wait-step aging credit.
+  ;; Starvation-free aged priority: remaining prompt tokens minus overflow-safe wait-step aging credit.
   (def- aged-pf-key ((seqs any) (rid i64) (steps i64) (age-rate i64)) -> i64
     (let* ((sq (get seqs rid))
            (rem (fx- (get sq 'plen) (get sq 'ncomp)))
-           (wait (imax 0 (fx- steps (map-get-or sq 'submit-step steps)))))
-      (fx- rem (fx* wait age-rate))))
+           (rate (imax 1 age-rate))
+           (wait (imax 0 (fx- steps (map-get-or sq 'submit-step steps))))
+           (max-w (fx/ 1000000000000 rate))
+           (credit (if (fx>= wait max-w) 1000000000000 (fx* wait rate))))
+      (fx- rem credit)))
 
   ;; Inserts rid into ascending aged-priority list (stable FIFO tie-breaking).
   (def- insert-aged-pf ((seqs any) (rid i64) (key i64) (steps i64) (age-rate i64)
@@ -509,7 +514,7 @@
                      (t rem-d)))
            (pf-rids (cond
                       ((eq mode 'fcfs) raw-pfs)
-                      ((eq mode 'rr) (fair-pf-order raw-pfs steps 8))
+                      ((eq mode 'rr) (fair-pf-order raw-pfs steps (get sc-d 'pf-win)))
                       (t (sort-aged-pf (get sc-d 'seqs) raw-pfs steps age-rate nil))))
            (pr (plan-prefills sc-d pf-rids pf-rem ch (nth 2 dr) (nth 3 dr) nil))
            (sc2 (nth 0 pr))
@@ -679,12 +684,21 @@
          (let* ((rid (get st 'next-id))
                 (max-new (imin (get spec 'max-tokens) (fx- max-ctx plen)))
                 (sc1 (tp4-sched-submit (get st 'sched) rid prompt max-new (get spec 'ignore-eos)))
-                (cl (map 'pid cpid 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new))))
+                (cl (map 'pid cpid 'tag tag 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new))))
            (monitor cpid)
            (send cpid (list 'submit-ok tag rid))
            (put (put (put (put st 'sched sc1) 'next-id (fx+ rid 1))
                      'clients (put (get st 'clients) rid cl))
                 'pid-to-req (put (get st 'pid-to-req) cpid rid)))))))
+
+  ;; Finds active request id owned by cpid with matching submit tag, or -1 if absent.
+  (def- find-rid-by-tag ((clients any) (ks (list any)) (cpid pid) (tag i64)) -> i64
+    (if (null ks)
+      -1
+      (let* ((rid (car ks)) (cl (get clients rid)))
+        (if (and (equal (get cl 'pid) cpid) (fx= (map-get-or cl 'tag -1) tag))
+          rid
+          (find-rid-by-tag clients (cdr ks) cpid tag)))))
 
   ;; Aborts client rid cleanly if active.
   (def- handle-abort ((st any) (rid i64)) -> any
@@ -701,6 +715,9 @@
        (cons nil (handle-submit! st (nth 1 msg) (nth 2 msg) (nth 3 msg))))
       ((and (pairp msg) (eq (car msg) 'abort))
        (cons nil (handle-abort st (nth 1 msg))))
+      ((and (pairp msg) (eq (car msg) 'abort-tag))
+       (let ((rid (find-rid-by-tag (get st 'clients) (map-keys (get st 'clients)) (nth 1 msg) (nth 2 msg))))
+         (cons nil (if (fx>= rid 0) (handle-abort st rid) st))))
       ((and (pairp msg) (eq (car msg) 'down))
        (let ((rid (map-get-or (get st 'pid-to-req) (nth 1 msg) -1)))
          (cons nil (if (fx>= rid 0) (handle-abort st rid) st))))
@@ -852,6 +869,7 @@
                      (sse-loop eng rid st cid cr mn chat-p t)
                      (progn (send eng (list 'abort rid)) (stream-done->map (http/acr-http-stream-end st))))))))
             ((:after 60000)
+             (send eng (list 'abort-tag me tag))
              (oai-err 503 "server_error" "engine_busy" "engine submit timed out")))))))
 
   ;; Top-level HTTP route dispatcher.
@@ -901,7 +919,8 @@
            (max-ctx (opt opts 'max-ctx 4096))
            (nblocks (opt opts 'nblocks 2048))
            (tmax (tp4/tp4-validate-tmax! (opt opts 'tmax 128)))
-           (chunk (opt opts 'chunk tmax))
+           (raw-chunk (opt opts 'chunk tmax))
+           (chunk (if (fx< raw-chunk 1) (error (cat "tp4_oai_server: chunk must be >= 1, got " (str raw-chunk))) raw-chunk))
            (mix-budget (opt opts 'mix-budget (imin tmax 128)))
            (pf-mode (opt opts 'pf-mode 'aged-srpf))
            (pf-win (opt opts 'pf-win 12))
