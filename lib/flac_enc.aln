@@ -702,6 +702,7 @@
         ((or (fx< (pcm/pcm-channels p) 1) (fx> (pcm/pcm-channels p) 8)) (res/Err "flac: FLAC supports 1..8 channels"))
         ((or (fx< (pcm/pcm-bits p) 4) (fx> (pcm/pcm-bits p) 32)) (res/Err "flac: FLAC supports 4..32 bits per sample"))
         ((or (fx< (pcm/pcm-rate p) 1) (fx> (pcm/pcm-rate p) 1048575)) (res/Err "flac: sample rate must be 1..1048575 Hz"))
+        ((fx< (pcm/pcm-frames p) 0) (res/Err "flac: negative frame count"))
         ((fx>= (pcm/pcm-frames p) 68719476736) (res/Err "flac: too many samples for STREAMINFO"))
         ((not (fx= (len (pcm/pcm-samples p)) (pcm/pcm-count p))) (res/Err "flac: sample count mismatch"))
         ((not (pcm/samples-in-range p)) (res/Err "flac: sample outside the declared bit depth"))
@@ -739,9 +740,11 @@
   (def- max-of ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (max-of (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
 
-  ;; Byte sizes of the frames.
-  (def- frame-sizes ((fs (list EncFrame))) -> (list i64)
-    (if (null fs) nil (cons (len (encframe-bytes (car fs))) (frame-sizes (cdr fs)))))
+  ;; Smallest and largest frame byte sizes across fs (clamped to STREAMINFO's 24-bit bounds).
+  (def- frame-size-bounds ((fs (list EncFrame)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null fs) (cons lo hi)
+      (let ((sz (len (encframe-bytes (car fs)))))
+        (frame-size-bounds (cdr fs) (if (fx< sz lo) sz lo) (if (fx> sz hi) sz hi)))))
 
   ;; Seek points every k samples: the frame holding each target, with its byte offset from the first frame.
   (def- seek-points ((fs (list EncFrame)) (k i64) (next i64) (off i64) (acc (list fm/SeekPoint))) -> (list fm/SeekPoint)
@@ -783,9 +786,9 @@
        (let* ((both (encode-all p o (make-ctx o)))
               (fs (encpart-frames both))
               (bss (if (null (flacencopts-blocksizes o)) (list (flacencopts-blocksize o)) (flacencopts-blocksizes o)))
-              (sizes (frame-sizes fs))
-              (si (fm/make-streaminfo (min-of bss 65535) (max-of bss 16) (if (null sizes) 0 (min-of sizes 16777215))
-                                      (if (null sizes) 0 (max-of sizes 0)) (pcm/pcm-rate p) (pcm/pcm-channels p) (pcm/pcm-bits p)
+              (sbnd (if (null fs) (cons 0 0) (frame-size-bounds fs 16777215 0)))
+              (si (fm/make-streaminfo (min-of bss 65535) (max-of bss 16) (car sbnd) (cdr sbnd)
+                                      (pcm/pcm-rate p) (pcm/pcm-channels p) (pcm/pcm-bits p)
                                       (pcm/pcm-frames p) (encpart-md5 both)))
               (seeks (if (and (fx> (flacencopts-seek-every o) 0) (pairp fs)) (cap-seeks (seek-points fs (flacencopts-seek-every o) 0 0 nil)) nil))
               (extra (append (list (fm/vorbis-block "Alien flac_enc" (flacencopts-comments o) nil))
@@ -797,11 +800,17 @@
               ((s2 !strbuf) (push-strs s1 meta)))
          (res/Ok (strbuf-to-str (push-frames s2 fs)))))))
 
+  ;; Tail loop of mark-last.
+  (def- mark-last-loop ((bs (list str)) (acc (list str))) -> (list str)
+    (cond ((null bs) (reverse acc))
+          ((null (cdr bs))
+           (let ((b (car bs)))
+             (reverse (cons (cat (bytes-byte (fxor (byte b 0) 128)) (sub b 1 (len b))) acc))))
+          (t (mark-last-loop (cdr bs) (cons (car bs) acc)))))
+
   ;; Sets the last-block flag on the final metadata block.
   (def- mark-last ((bs (list str))) -> (list str)
-    (cond ((null bs) nil)
-          ((null (cdr bs)) (let ((b (car bs))) (list (cat (bytes-byte (fxor (byte b 0) 128)) (sub b 1 (len b))))))
-          (t (cons (car bs) (mark-last (cdr bs))))))
+    (mark-last-loop bs nil))
 
   ;; Appends strings.
   (def- push-strs ((sb !strbuf) (xs (list str))) -> !strbuf
