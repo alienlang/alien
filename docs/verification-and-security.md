@@ -86,7 +86,7 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
   (if (> spend balance) 0 (- balance spend)))
 ```
 
-`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2269). Neither route requires handwritten proofs for this example.
+`alien --verify-native` checks the postcondition with Alien's native proof kernel. `alien --verify` generates and checks a Lean 4 theorem like [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2326). Neither route requires handwritten proofs for this example.
 
 Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
 
@@ -148,13 +148,13 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Alien (`--verify-native` / `--verify`):** Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`)
 - **Array / vector bounds without runtime panics:**
   - **Rust (Borrow Checker):** Runtime bounds checks panic on out-of-bounds access
-  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2416), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2439)) with zero runtime panic
+  - **Alien (`--verify-native` / `--verify`):** Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L2473), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2496)) with zero runtime panic
 - **Arbitrary postconditions & business invariants:**
   - **Rust (Borrow Checker):** Runtime `assert!` / `debug_assert!` or unit tests only
   - **Alien (`--verify-native` / `--verify`):** Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`)
 - **Termination of recursive functions:**
   - **Rust (Borrow Checker):** Not checked (infinite loops compile)
-  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2490))
+  - **Alien (`--verify-native` / `--verify`):** Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L2547))
 - **Proof-carrying optimizer rewrites:**
   - **Rust (Borrow Checker):** Trusted LLVM backend (miscompilations are unchecked)
   - **Alien (`--verify-native` / `--verify`):** 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L980) certificates
@@ -170,8 +170,8 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
   - **Source `.aln`:** [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln)
   - **Lean 4 File:** [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean)
   - **Auto-Proved Lean Scope:** **13/13** auto-discharged `theorem *_spec` proofs:
-    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2197), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2220), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2243), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2269), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2295), [`max2_spec`](../bench/verify/contracts_demo.lean#L2321), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2347)
-    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2370), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2393), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2416), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2439), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2462), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2490)
+    - Arithmetic & bounds: [`unwrap_positive_spec`](../bench/verify/contracts_demo.lean#L2254), [`score_result_spec`](../bench/verify/contracts_demo.lean#L2277), [`clamp_spec`](../bench/verify/contracts_demo.lean#L2300), [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L2326), [`abs_val_spec`](../bench/verify/contracts_demo.lean#L2352), [`max2_spec`](../bench/verify/contracts_demo.lean#L2378), [`half_nonneg_spec`](../bench/verify/contracts_demo.lean#L2404)
+    - Containers & termination: [`list_empty_len_spec`](../bench/verify/contracts_demo.lean#L2427), [`make_len_spec`](../bench/verify/contracts_demo.lean#L2450), [`set_len_spec`](../bench/verify/contracts_demo.lean#L2473), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L2496), [`list_nonneg_spec`](../bench/verify/contracts_demo.lean#L2519), [`countdown_spec`](../bench/verify/contracts_demo.lean#L2547)
   - **Native Verifier Scope:** Passes `--verify-native` (**93** VCs, **67** kernel certs; `~7 ms` standalone `alien-verify`).
 - **Mechanically extracted compiler/evaluator targets:**
   - **Source `.aln`:** [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln)

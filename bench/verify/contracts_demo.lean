@@ -1290,6 +1290,63 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
     else AVal.err "not-num"
   | AVal.u8vec _, _, _, _ => AVal.err "oob"
   | _, _, _, _ => AVal.err "type"
+-- Native 64-bit wrapping unsigned ALU builtins, exact UInt64 (mod 2^64) semantics.
+@[simp] def aU64Mod : Int := 18446744073709551616
+@[simp] def aU64OfInt (n : Int) : UInt64 := UInt64.ofNat (Int.emod n aU64Mod).toNat
+@[simp] def aU64Val (u : UInt64) : AVal := AVal.int (Int.ofNat u.toNat)
+@[simp] def aU64 : AVal -> AVal | AVal.int x => aU64Val (aU64OfInt x) | _ => AVal.err "not-num"
+@[simp] def aU64ToI64 : AVal -> AVal
+  | AVal.int x => let u := (aU64OfInt x).toNat; AVal.int (if u >= 9223372036854775808 then Int.ofNat u - aU64Mod else Int.ofNat u)
+  | _ => AVal.err "not-num"
+@[simp] def aU64Not : AVal -> AVal | AVal.int x => aU64Val (~~~(aU64OfInt x)) | _ => AVal.err "not-num"
+@[simp] def aU64BswapU (u : UInt64) : UInt64 :=
+  ((u &&& 0xFF) <<< 56) ||| (((u >>> 8) &&& 0xFF) <<< 48) ||| (((u >>> 16) &&& 0xFF) <<< 40) ||| (((u >>> 24) &&& 0xFF) <<< 32) |||
+  (((u >>> 32) &&& 0xFF) <<< 24) ||| (((u >>> 40) &&& 0xFF) <<< 16) ||| (((u >>> 48) &&& 0xFF) <<< 8) ||| ((u >>> 56) &&& 0xFF)
+@[simp] def aU64Bswap : AVal -> AVal | AVal.int x => aU64Val (aU64BswapU (aU64OfInt x)) | _ => AVal.err "not-num"
+@[simp] def aU64Add : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a + aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Sub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a - aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Mul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a * aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64MulHi : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b => AVal.int (Int.ofNat (((aU64OfInt a).toNat * (aU64OfInt b).toNat) / 18446744073709551616))
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64Div : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b => let ub := aU64OfInt b; if ub == 0 then AVal.err "div0" else aU64Val (aU64OfInt a / ub)
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64Rem : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b => let ub := aU64OfInt b; if ub == 0 then AVal.err "div0" else aU64Val (aU64OfInt a % ub)
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64AddCarry : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b => AVal.int (if (aU64OfInt a).toNat + (aU64OfInt b).toNat >= 18446744073709551616 then 1 else 0)
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64SubBorrow : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b => AVal.int (if (aU64OfInt a).toNat < (aU64OfInt b).toNat then 1 else 0)
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64And : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a &&& aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Or  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a ||| aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Xor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a ^^^ aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Shl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a <<< (aU64OfInt b &&& 63)) | _, _ => AVal.err "not-num"
+@[simp] def aU64Shr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aU64Val (aU64OfInt a >>> (aU64OfInt b &&& 63)) | _, _ => AVal.err "not-num"
+@[simp] def aU64Sar : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b =>
+    let ua := (aU64OfInt a).toNat
+    let sa : Int := if ua >= 9223372036854775808 then Int.ofNat ua - aU64Mod else Int.ofNat ua
+    aU64Val (aU64OfInt (Int.fdiv sa ((2 : Int) ^ ((aU64OfInt b &&& 63).toNat))))
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64Rotl : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b =>
+    let ua := aU64OfInt a; let k := aU64OfInt b &&& 63
+    aU64Val ((ua <<< k) ||| (ua >>> ((64 - k) &&& 63)))
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64Rotr : AVal -> AVal -> AVal
+  | AVal.int a, AVal.int b =>
+    let ua := aU64OfInt a; let k := aU64OfInt b &&& 63
+    aU64Val ((ua >>> k) ||| (ua <<< ((64 - k) &&& 63)))
+  | _, _ => AVal.err "not-num"
+@[simp] def aU64Eq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (aU64OfInt a == aU64OfInt b) | _, _ => AVal.err "not-num"
+@[simp] def aU64Lt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat < (aU64OfInt b).toNat)) | _, _ => AVal.err "not-num"
+@[simp] def aU64Le : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat <= (aU64OfInt b).toNat)) | _, _ => AVal.err "not-num"
+@[simp] def aU64Gt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat > (aU64OfInt b).toNat)) | _, _ => AVal.err "not-num"
+@[simp] def aU64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) | _, _ => AVal.err "not-num"
 @[simp] def aLen : AVal -> AVal
   | AVal.str s => AVal.int (Int.ofNat s.length)
   | AVal.vec xs => AVal.int xs.length
