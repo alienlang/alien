@@ -624,7 +624,8 @@
          (ok2 (and (test-aoswl1-demos root) (test-wv-core-negatives) (test-wv-ble-wwan-aosh1)))
          (ok3 (test-aoswlp1-and-abi))
          (lean-bin (if req-lean (sh/find-lean) nil))
-         (mods (list "OsNetWlExtracted.lean" "OsNetWlSafety.lean" "OsNetWlObligations.lean" "AlienOsWlCert.lean"))
+         (mods (list "OsNetWlExtracted.lean" "OsNetWlSafety.lean" "OsNetWlObligations.lean"
+                     "OsNetWlSmSafety.lean" "AlienOsWlCert.lean"))
          (lg (if req-lean
                (if (null lean-bin)
                  (progn (print-err "[FAIL] verify-wl-lean: lean not found (--require-lean)") nil)
