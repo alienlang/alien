@@ -225,14 +225,20 @@ int32_t am_wasm_register_aot(void) {
     if (state == AM_WASM_STATE_UNINIT) return AM_ERR_INVALID;
     if (state != AM_WASM_STATE_IDLE_NO_CODE) return AM_ERR_BUSY;
     out = (AmWasmOut){0};
-    uint32_t schema_off = (uint32_t)am_aot_app_meta(0U);
-    uint32_t schema_len = (uint32_t)am_aot_app_meta(1U);
+    uint64_t schema_off_u64 = am_aot_app_meta(0U);
+    uint64_t schema_len_u64 = am_aot_app_meta(1U);
     uint64_t schema_hash = am_aot_app_meta(2U);
-    uint32_t cap_mask = (uint32_t)am_aot_app_meta(3U);
-    uint32_t has_rrow = (uint32_t)am_aot_app_meta(4U);
-    if (schema_off > AM_AOT_RODATA_BYTES || schema_len > AM_AOT_RODATA_BYTES - schema_off) {
+    uint64_t cap_mask_u64 = am_aot_app_meta(3U);
+    uint64_t has_rrow_u64 = am_aot_app_meta(4U);
+    if (schema_off_u64 > AM_AOT_RODATA_BYTES ||
+        schema_len_u64 > AM_AOT_RODATA_BYTES - schema_off_u64 ||
+        cap_mask_u64 > UINT32_MAX || has_rrow_u64 > 1U) {
         return finish(AM_ERR_INVALID);
     }
+    uint32_t schema_off = (uint32_t)schema_off_u64;
+    uint32_t schema_len = (uint32_t)schema_len_u64;
+    uint32_t cap_mask = (uint32_t)cap_mask_u64;
+    uint32_t has_rrow = (uint32_t)has_rrow_u64;
     am_memset(&g_aot_vt, 0, sizeof(g_aot_vt));
     g_aot_vt.abi_version = 1U;
     g_aot_vt.cap_mask = cap_mask;

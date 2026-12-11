@@ -389,6 +389,26 @@ public final class AndroidWave3Test {
         check(!AlienGestureClassifier.isSwipeRecordValid(-768, 0, 2, 1), "swipe wire sign mismatch");
         check(AlienGestureClassifier.isRefreshRecordValid(1024), "refresh wire valid 1024");
         check(!AlienGestureClassifier.isRefreshRecordValid(1023), "refresh wire invalid 1023");
+
+        /* R357: overflow/wraparound & Long.MIN_VALUE guards */
+        check(AlienGestureClassifier.dominantDirection(Long.MIN_VALUE, 0L) == 1, "dominantDirection(Long.MIN_VALUE, 0) == LEFT");
+        check(AlienGestureClassifier.dominantDirection(0L, Long.MIN_VALUE) == 3, "dominantDirection(0, Long.MIN_VALUE) == UP");
+        check(AlienGestureClassifier.classify(new AlienGestureClassifier.Sample[]{
+            new AlienGestureClassifier.Sample(0, Long.MAX_VALUE, 0, 1000, false, false),
+            new AlienGestureClassifier.Sample(0, Long.MIN_VALUE, 0, 1600, true, false)
+        }, lp, sw, rf, AlienGestureClassifier.NativeScrollAxis.NONE, 0, false).kind
+            == AlienGestureClassifier.Kind.NONE, "coord subtraction wraparound cannot forge LONG_PRESS");
+        check(AlienGestureClassifier.classify(new AlienGestureClassifier.Sample[]{
+            new AlienGestureClassifier.Sample(0, 0, 0, Long.MIN_VALUE, false, false),
+            new AlienGestureClassifier.Sample(0, 1000, 0, 100L, true, false)
+        }, lp, sw, rf, AlienGestureClassifier.NativeScrollAxis.NONE, 0, false).kind
+            == AlienGestureClassifier.Kind.NONE, "timestamp overflow rejected");
+        check(AlienGestureClassifier.classify(new AlienGestureClassifier.Sample[]{
+            new AlienGestureClassifier.Sample(0, 0, 0, 100, false, false),
+            new AlienGestureClassifier.Sample(0, 10, 0, 200, true, false),
+            new AlienGestureClassifier.Sample(0, 1000, 0, 300, true, false)
+        }, lp, sw, rf, AlienGestureClassifier.NativeScrollAxis.NONE, 0, false).kind
+            == AlienGestureClassifier.Kind.NONE, "intermediate release sample rejected");
     }
 
     /* ===================================================================== */
