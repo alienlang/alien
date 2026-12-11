@@ -47,7 +47,9 @@
                           (cond ((fx= dn 0) (blocks s end lim budget ncrc tab nlen first k dst))
                                 ((fx= k 0) (blocks s end lim budget ncrc tab nlen data 1 dst))
                                 ((fx= k 1)
-                                 (let ((init (fx+ (fx+ (len first) dn) (len first))))
+                                 (let* ((maxo (lim/codeclimits-max-output-bytes lim))
+                                        (want (fx+ (fx+ (len first) dn) (len first)))
+                                        (init (if (fx> want maxo) maxo want)))
                                    (blocks s end lim budget ncrc tab nlen "" 2
                                            (strbuf-push-str! (strbuf-push-str! (strbuf-new init) first) data))))
                                 (t (blocks s end lim budget ncrc tab nlen "" k (strbuf-push-str! dst data))))))))))))))
