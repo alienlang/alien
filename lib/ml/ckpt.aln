@@ -7,7 +7,7 @@
 
 (module ml.ckpt
   (import str :as s)
-  (import sh :as sh)
+  (import ml.recsys_serve_fs :as sh)
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.shape :as sh_m)
@@ -1186,7 +1186,7 @@
                                        (ok (cons (cdr tres) (cdr meta-res))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Atomic file save and mmap-file load
+  ;; Atomic file save and bounded regular-file load (stock + --acr compatible)
   ;; ---------------------------------------------------------------------------
 
   ;; Atomically writes tensor-map and metadata-map to path via temp file and sys-rename.
@@ -1197,12 +1197,12 @@
         ((sh/write-atomic path (cdr enc) nil) (ok path))
         (t (err (cat "safetensors-save: failed to atomically write " path))))))
 
-  ;; Loads and strictly decodes a .safetensors file from path via mmap-file.
+  ;; Loads and strictly decodes a .safetensors file from path via bounded regular-file read.
   (def safetensors-load ((path str)) -> (pair sym any) (!fs-ro !try)
-    (let ((mm (xa-try (lambda () (mmap-file path)))))
-      (if (not (and (vecp mm) (eq (at mm 0) 'ok)))
-        (err (cat "safetensors-load: mmap-file failed: " (str (at mm 1))))
-        (safetensors-decode (at mm 1)))))
+    (let ((mm (sh/read-regular-file! path 536870888)))
+      (if (not (ok-p mm))
+        (err (cat "safetensors-load: read failed: " (str (cdr mm))))
+        (safetensors-decode (cdr mm)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Resumable training checkpoint save and load
@@ -1378,10 +1378,10 @@
     (let ((manifest-path (sh/path-join dir "latest.manifest")))
       (if (or (sh/symlink-p dir) (sh/symlink-p manifest-path))
         (err "ckpt-load-resumable: checkpoint directory and latest.manifest cannot be symlinks")
-        (let ((mm (xa-try (lambda () (mmap-file manifest-path)))))
-          (if (not (and (vecp mm) (eq (at mm 0) 'ok)))
+        (let ((mm (sh/read-regular-file! manifest-path 536870888)))
+          (if (not (ok-p mm))
             (err (cat "ckpt-load-resumable: failed to read " manifest-path))
-            (let ((gen-name (s/trim (at mm 1))))
+            (let ((gen-name (s/trim (cdr mm))))
               (if (not (valid-gen-name-p gen-name))
                 (err "ckpt-load-resumable: invalid generation name in latest.manifest")
                 (let* ((gen-dir (sh/path-join dir gen-name))
@@ -1400,10 +1400,10 @@
                          (let ((ores (safetensors-load opath)))
                            (if (not (ok-p ores))
                              ores
-                             (let ((mraw (xa-try (lambda () (mmap-file meta-path)))))
-                               (if (not (and (vecp mraw) (eq (at mraw 0) 'ok)))
+                             (let ((mraw (sh/read-regular-file! meta-path 536870888)))
+                               (if (not (ok-p mraw))
                                  (err (cat "ckpt-load-resumable: failed to read " meta-path))
-                                 (let ((jres (json-parse-strict (at mraw 1))))
+                                 (let ((jres (json-parse-strict (cdr mraw))))
                                    (if (not (ok-p jres))
                                      jres
                                      (let ((meta (cdr jres)))
