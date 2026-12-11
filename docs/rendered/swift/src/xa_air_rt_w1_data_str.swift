@@ -6329,14 +6329,31 @@ func xaAirRtW1dStrbufFreezeRoutines() -> Any? {
                         ["store", "i64", ["i64->ptr", "w"], 11, "n"],
                         ["store", "i64", ["i64->ptr", "w"], -5, 2064],
                         [
-                            "store",
-                            "i64",
-                            ["i64->ptr", "send"],
-                            -8,
+                            "let",
+                            [["rem", "i64", ["and", "n", 7]], ["sp", "ptr", ["i64->ptr", "send"]]],
                             [
-                                "and",
-                                ["load", "i64", ["i64->ptr", "send"], -8],
-                                ["-", ["shl", 1, ["shl", ["and", "n", 7], 3]], 1]
+                                "if",
+                                ["==", "rem", 0],
+                                ["store", "i64", "sp", -8, 0],
+                                [
+                                    "if",
+                                    ["<=", "rem", 4],
+                                    [
+                                        "progn",
+                                        ["store", "i32", ["ptr+", "sp", ["-", "rem", 8]], 0, ["trunc", "i32", 0]],
+                                        ["store", "i32", "sp", -4, ["trunc", "i32", 0]]
+                                    ],
+                                    [
+                                        "if",
+                                        ["<=", "rem", 6],
+                                        [
+                                            "progn",
+                                            ["store", "i16", ["ptr+", "sp", ["-", "rem", 8]], 0, ["trunc", "i16", 0]],
+                                            ["store", "i16", "sp", -2, ["trunc", "i16", 0]]
+                                        ],
+                                        ["store", "i8", "sp", -1, ["trunc", "i8", 0]]
+                                    ]
+                                ]
                             ]
                         ],
                         ["ret", ["i64->val", ["+", "w", 5]]]

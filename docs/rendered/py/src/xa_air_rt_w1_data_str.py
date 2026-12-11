@@ -8617,14 +8617,46 @@ def xa_air_rt_w1d_strbuf_freeze_routines():
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 11, sym("n")],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], -5, 2064],
                         [
-                            sym("store"),
-                            sym("i64"),
-                            [sym("i64->ptr"), sym("send")],
-                            -8,
+                            sym("let"),
                             [
-                                sym("and"),
-                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("send")], -8],
-                                [sym("-"), [sym("shl"), 1, [sym("shl"), [sym("and"), sym("n"), 7], 3]], 1]
+                                [sym("rem"), sym("i64"), [sym("and"), sym("n"), 7]],
+                                [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("send")]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("rem"), 0],
+                                [sym("store"), sym("i64"), sym("sp"), -8, 0],
+                                [
+                                    sym("if"),
+                                    [sym("<="), sym("rem"), 4],
+                                    [
+                                        sym("progn"),
+                                        [
+                                            sym("store"),
+                                            sym("i32"),
+                                            [sym("ptr+"), sym("sp"), [sym("-"), sym("rem"), 8]],
+                                            0,
+                                            [sym("trunc"), sym("i32"), 0]
+                                        ],
+                                        [sym("store"), sym("i32"), sym("sp"), -4, [sym("trunc"), sym("i32"), 0]]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("<="), sym("rem"), 6],
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("store"),
+                                                sym("i16"),
+                                                [sym("ptr+"), sym("sp"), [sym("-"), sym("rem"), 8]],
+                                                0,
+                                                [sym("trunc"), sym("i16"), 0]
+                                            ],
+                                            [sym("store"), sym("i16"), sym("sp"), -2, [sym("trunc"), sym("i16"), 0]]
+                                        ],
+                                        [sym("store"), sym("i8"), sym("sp"), -1, [sym("trunc"), sym("i8"), 0]]
+                                    ]
+                                ]
                             ]
                         ],
                         [sym("ret"), [sym("i64->val"), [sym("+"), sym("w"), 5]]]

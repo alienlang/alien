@@ -16,11 +16,8 @@
 ;;; so examples/alien_os/web_net_bridge.mjs can drive the compiled net_wasm.wasm guest end-to-end.
 
 (import result :as res)
-(import os_access :as acc-fs)
 (import os_net_abi :as abi)
-(import os_net_access :as acc)
 (import os_net_profiles :as prof)
-(import os_net_url :as url)
 (import os_net_core_state :as cs)
 (import os_net_core :as core)
 (import os_net_wasm_port :as wp)

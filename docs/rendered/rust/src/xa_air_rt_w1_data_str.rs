@@ -9825,14 +9825,46 @@ pub fn xa_air_rt_w1d_strbuf_freeze_routines() -> Val {
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 11, sym("n")],
                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], -5, 2064],
                         vec![
-                            sym("store"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), sym("send")],
-                            -8,
+                            sym("let"),
                             vec![
-                                sym("and"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("send")], -8],
-                                vec![sym("-"), vec![sym("shl"), 1, vec![sym("shl"), vec![sym("and"), sym("n"), 7], 3]], 1]
+                                vec![sym("rem"), sym("i64"), vec![sym("and"), sym("n"), 7]],
+                                vec![sym("sp"), sym("ptr"), vec![sym("i64->ptr"), sym("send")]]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("rem"), 0],
+                                vec![sym("store"), sym("i64"), sym("sp"), -8, 0],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("<="), sym("rem"), 4],
+                                    vec![
+                                        sym("progn"),
+                                        vec![
+                                            sym("store"),
+                                            sym("i32"),
+                                            vec![sym("ptr+"), sym("sp"), vec![sym("-"), sym("rem"), 8]],
+                                            0,
+                                            vec![sym("trunc"), sym("i32"), 0]
+                                        ],
+                                        vec![sym("store"), sym("i32"), sym("sp"), -4, vec![sym("trunc"), sym("i32"), 0]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<="), sym("rem"), 6],
+                                        vec![
+                                            sym("progn"),
+                                            vec![
+                                                sym("store"),
+                                                sym("i16"),
+                                                vec![sym("ptr+"), sym("sp"), vec![sym("-"), sym("rem"), 8]],
+                                                0,
+                                                vec![sym("trunc"), sym("i16"), 0]
+                                            ],
+                                            vec![sym("store"), sym("i16"), sym("sp"), -2, vec![sym("trunc"), sym("i16"), 0]]
+                                        ],
+                                        vec![sym("store"), sym("i8"), sym("sp"), -1, vec![sym("trunc"), sym("i8"), 0]]
+                                    ]
+                                ]
                             ]
                         ],
                         vec![sym("ret"), vec![sym("i64->val"), vec![sym("+"), sym("w"), 5]]]
