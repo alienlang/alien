@@ -691,10 +691,10 @@
         (mk-baseline-s4-row "c_loopback_v6_proc" (at c-lo-v 0) (at c-lo-v 1) (at c-lo-v 2)
                             (list "linux_ipv6_socket")
                             (list "bench/os_net/baselines/c_loopback_v6.c"))
-        (mk-row "T3-Wasm-prod" "ok" "standalone-wasm-bundle" "wasm-fetch-bridge"
+        (mk-row "T3-Wasm-prod" (get-or m-w-prod "status" "ok") "standalone-wasm-bundle" "wasm-fetch-bridge"
                 (list "wasm32_strip_compact_no_eh" "web_net_bridge_mjs")
                 (list "examples/alien_os/net_wasm.aln" bridge) m-w-prod)
-        (mk-row "T3-Wasm-browser-v2" "ok" "standalone-wasm-bundle" "wasm-fetch-bridge"
+        (mk-row "T3-Wasm-browser-v2" (get-or m-w-v2 "status" "ok") "standalone-wasm-bundle" "wasm-fetch-bridge"
                 (list "wasm32_strip_compact_no_eh" "tab_fetch_ticket_v2" "web_net_bridge_mjs")
                 (list "examples/alien_os/net_wasm_browser_v2.aln" bridge) m-w-v2))
       s4-skips)))

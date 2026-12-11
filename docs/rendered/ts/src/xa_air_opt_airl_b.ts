@@ -3098,51 +3098,21 @@ export function xaAirOptLScParamsLoop(bparams: unknown, j: unknown, edges: unkno
     const pty = xaAirVParamType(p);
     const pfacts = xaAirVParamFacts(p);
     const vfacts = xaAirVValFacts(pname, valtbl);
-    const rep = (
-      (al_truthy(xaAirOptLScProtectedFactP(pfacts)) || al_truthy(xaAirOptLScProtectedFactP(vfacts)))
-        ? null
-        : xaAirOptLScCheckParam(edges, j, pname, null)
+    const rootOp = xaWordLScResolveParam(
+      pname,
+      pty,
+      pfacts,
+      vfacts,
+      edges,
+      j,
+      bpSet,
+      bRpo,
+      rpoNum,
+      valtbl,
+      origBlocks,
+      subst
     );
-    const rootOp = (
-      ((!(rep === null)) && (!bpSet.has(rep)))
-        ? xaAirOptSubstResolve([sym("var"), rep], subst, 0n)
-        : null
-    );
-    const rootNm = ((pairp(rootOp) && al_eq(head(rootOp), sym("var"))) ? head(tail(rootOp)) : null);
-    const ve = (((!(rootNm === null)) && (!bpSet.has(rootNm))) ? (valtbl.get(rootNm) ?? null) : null);
-    const defRpo = ((ve === null) ? null : xaAirOptRnGet(rpoNum, nth(3n, ve)));
-    const ok = (
-      (!(ve === null))
-        ? (
-          (!(defRpo === null))
-            ? (
-              (defRpo < bRpo)
-                ? (
-                  al_truthy(xaAirTypeEqP(pty, nth(1n, ve)))
-                    ? (
-                      al_truthy(xaAirOptLScFactsCompatP(pfacts, nth(2n, ve)))
-                        ? (
-                          al_truthy(xaAirOptLScFactsCompatP(vfacts, nth(2n, ve)))
-                            ? (
-                              al_bool((!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "unique"))))) &&
-                              (
-                                al_bool((!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "young"))))) &&
-                                al_bool((!(al_truthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks)))))
-                              )
-                            )
-                            : null
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
-    );
-    if (al_truthy(ok)) {
+    if ((!(rootOp === null))) {
       return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, keptAcc, cons(null, maskAcc), mapPut(subst, pname, rootOp), true);
     } else {
       return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, cons(p, keptAcc), cons(true, maskAcc), subst, anyDrop);
@@ -4430,7 +4400,7 @@ export function xaAirOptLFn(fn0: unknown): unknown {
  * reduction folds the branches they decide.
  */
 export function xaAirOptLFnCore(fn0: unknown): unknown {
-  const fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))));
+  const fn = xaWordLCseAddcFn(xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);

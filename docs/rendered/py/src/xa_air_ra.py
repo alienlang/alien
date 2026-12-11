@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 277 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 290 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1503,22 +1503,28 @@ def xa_air_ra_bridge_is_x64_2addr_p(opstr):
                                         (
                                             al_equal(opstr, "l.sub.ovf") or
                                             (
-                                                al_equal(opstr, "h.fx.add") or
+                                                al_equal(opstr, "l.add.c") or
                                                 (
-                                                    al_equal(opstr, "h.fx.sub") or
+                                                    al_equal(opstr, "l.sub.c") or
                                                     (
-                                                        al_equal(opstr, "h.fx.and") or
+                                                        al_equal(opstr, "h.fx.add") or
                                                         (
-                                                            al_equal(opstr, "h.fx.or") or
+                                                            al_equal(opstr, "h.fx.sub") or
                                                             (
-                                                                al_equal(opstr, "h.fx.xor") or
+                                                                al_equal(opstr, "h.fx.and") or
                                                                 (
-                                                                    al_equal(opstr, "l.fadd") or
+                                                                    al_equal(opstr, "h.fx.or") or
                                                                     (
-                                                                        al_equal(opstr, "l.fsub") or
+                                                                        al_equal(opstr, "h.fx.xor") or
                                                                         (
-                                                                            al_equal(opstr, "l.fmul") or
-                                                                            (al_equal(opstr, "l.fdiv") or (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")))
+                                                                            al_equal(opstr, "l.fadd") or
+                                                                            (
+                                                                                al_equal(opstr, "l.fsub") or
+                                                                                (
+                                                                                    al_equal(opstr, "l.fmul") or
+                                                                                    (al_equal(opstr, "l.fdiv") or (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")))
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2697,7 +2703,7 @@ def xa_air_ra_tgt_cold_calls_p(target):
     )
 
 # `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 # handler, catch or arena region.
 def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     blocks = xa_air_fn_blocks(air_fn)
@@ -3607,4 +3613,209 @@ def xa_air_ra_rpo_sort_hot(ss, al, acc):
     else:
         s = head(ss)
         return xa_air_ra_rpo_sort_hot(tail(ss), al, xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, None))
+
+# Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+# local
+def xa_air_ra_lx_refill_occ(ivs, loc_map, idx_m, occ):
+    if (ivs is None):
+        return occ
+    else:
+        iv = head(ivs)
+        s = iv[2]
+        loc = (None if (s < 0) else loc_map.get(iv[0]))
+        i = (idx_m.get(loc) if stringp(loc) else None)
+        return xa_air_ra_lx_refill_occ(tail(ivs), loc_map, idx_m, (
+            occ
+            if (i is None)
+            else vec_set(occ, i, cons(cons(iv[3], cons(xa_air_ra_iv_ranges(iv), iv)), al_vec_ref(occ, i)))
+        ))
+
+# Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+# local
+def xa_air_ra_lx_refill_tag(spills, wm, acc):
+    if (spills is None):
+        return xa_air_ra_sort_car(acc)
+    else:
+        iv = head(spills)
+        return xa_air_ra_lx_refill_tag(tail(spills), wm, cons(cons(al_wrap((0 - xa_air_ra_iv_weight(iv[0], wm))), iv), acc))
+
+# Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+# local
+def xa_air_ra_lx_refill_pick(cands, elig: int, occ, rs) -> int:
+    if (cands is None):
+        return -1
+    else:
+        r = head(cands)
+        if ((not al_num_eq((elig & al_wrap((1 << (r & 63)))), 0)) and
+            al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs))):
+            return r
+        else:
+            return xa_air_ra_lx_refill_pick(tail(cands), elig, occ, rs)
+
+# Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+# local
+def xa_air_ra_lx_refill_loop(pairs, cx, loc_map, occ, used: int, rem):
+    if (pairs is None):
+        return [loc_map, rem, used]
+    else:
+        p = head(pairs)
+        w = al_wrap((0 - head(p)))
+        iv = tail(p)
+        s = iv[2]
+        code0 = (None if (s < 0) else xa_air_ra_lx_cand_code(iv, cx[3]))
+        if (code0 is None):
+            return xa_air_ra_lx_refill_loop(tail(pairs), cx, loc_map, occ, used, cons(iv, rem))
+        else:
+            rs = xa_air_ra_iv_ranges(iv)
+            rp = cx[12]
+            val_p = al_bool(al_num_eq(code0, 1))
+            hot = ((xa_air_ra_raw_hot_p(rp, rs) if (not (rp is None)) else None) if al_truthy(val_p) else None)
+            code = (9 if al_truthy(hot) else code0)
+            cands = al_vec_ref(cx[6], code)
+            pmask = cx[7]
+            cmask = (pmask[0] if al_truthy(hot) else (xa_air_ra_bm_andnot(pmask[1], pmask[0]) if (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])) else al_vec_ref(pmask, code)))
+            elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx))
+            elig1 = (elig & (cx[10] | used))
+            fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1)
+            r0 = (fi if ((fi >= 0) and al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) else (xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) if (not al_num_eq(elig1, 0)) else -1))
+            r = (
+                xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
+                if ((r0 < 0) and (w >= 40) and (not al_num_eq(elig, elig1)))
+                else r0
+            )
+            if (r < 0):
+                return xa_air_ra_lx_refill_loop(tail(pairs), cx, loc_map, occ, used, cons(iv, rem))
+            else:
+                return xa_air_ra_lx_refill_loop(tail(pairs), cx, map_put(loc_map, iv[0], al_vec_ref(cx[4], r)), vec_set(occ, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ, r))), (used | al_wrap((1 << (r & 63)))), rem)
+
+# Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+# fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+def xa_air_ra_lx_refill_spills(sorted_ivs, cx, st):
+    spills = st[2]
+    wm = st[3]
+    if ((spills is None) or vecp(wm)):
+        return st
+    else:
+        n = al_len(cx[4])
+        occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)))
+        res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None)
+        return [nth(0, res), st[1], nth(1, res), wm, nth(2, res), st[5]]
+
+# True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+# local
+def xa_air_ra_remat_rip_p(ins):
+    return (
+        (
+            (
+                lambda args:
+                    (
+                        (
+                            (
+                                lambda tag:
+                                    (al_eq(tag, sym("imm-t")) or (al_eq(tag, sym("imm-sym")) or al_eq(tag, sym("imm-str"))))
+                            )(head(head(args)))
+                            if pairp(head(args))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+            )(xa_air_inst_args(ins))
+            if al_equal(str(xa_air_inst_op(ins)), "h.const")
+            else None
+        )
+        if (not (ins is None))
+        else None
+    )
+
+# True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+# local
+def xa_air_ra_remat_any_rip_p(ks, defs):
+    if (ks is None):
+        return None
+    elif al_truthy(xa_air_ra_remat_rip_p(defs.get(head(ks)))):
+        return True
+    else:
+        return xa_air_ra_remat_any_rip_p(tail(ks), defs)
+
+# Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+# local
+def xa_air_ra_remat_drop_rips(ks, defs, split):
+    if (ks is None):
+        return split
+    elif al_truthy(xa_air_ra_remat_rip_p(defs.get(head(ks)))):
+        return xa_air_ra_remat_drop_rips(tail(ks), defs, map_del(split, head(ks)))
+    else:
+        return xa_air_ra_remat_drop_rips(tail(ks), defs, split)
+
+# Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+# local
+def xa_air_ra_remat_bump_uses(vns, rips, cnts):
+    if (vns is None):
+        return cnts
+    else:
+        vn = head(vns)
+        return xa_air_ra_remat_bump_uses(tail(vns), rips, (
+            (lambda c: map_put(cnts, vn, (1 if (c is None) else al_wrap((c + 1)))))(cnts.get(vn))
+            if (vn in rips)
+            else cnts
+        ))
+
+# Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+# local
+def xa_air_ra_remat_cnt_insts(insts, i: int, n: int, rips, cnts):
+    if (i >= n):
+        return cnts
+    else:
+        return xa_air_ra_remat_cnt_insts(insts, al_wrap((i + 1)), n, rips, xa_air_ra_remat_bump_uses(xa_air_ra_remat_all_vars(xa_air_inst_args(al_vec_ref(insts, i)), None), rips, cnts))
+
+# Counts uses of RIP-relative candidates across blocks `b..nb`.
+# local
+def xa_air_ra_remat_cnt_blks(blocks, b: int, nb: int, rips, cnts):
+    if (b >= nb):
+        return cnts
+    else:
+        blk = al_vec_ref(blocks, b)
+        is_ = xa_air_blk_insts(blk)
+        c1 = xa_air_ra_remat_cnt_insts(is_, 0, al_len(is_), rips, cnts)
+        tm = xa_air_blk_term(blk)
+        return xa_air_ra_remat_cnt_blks(blocks, al_wrap((b + 1)), nb, rips, (
+            c1
+            if (tm is None)
+            else xa_air_ra_remat_bump_uses(xa_air_ra_remat_all_vars(xa_air_term_args(tm), None), rips, c1)
+        ))
+
+# Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+# local
+def xa_air_ra_remat_prune_rip_uses(ks, defs, cnts, max_uses: int, split):
+    if (ks is None):
+        return split
+    elif (al_truthy(xa_air_ra_remat_rip_p(defs.get(head(ks)))) and
+        al_truthy((lambda c: (al_bool((not (c is None))) and al_bool((c > max_uses))))(cnts.get(head(ks))))):
+        return xa_air_ra_remat_prune_rip_uses(tail(ks), defs, cnts, max_uses, map_del(split, head(ks)))
+    else:
+        return xa_air_ra_remat_prune_rip_uses(tail(ks), defs, cnts, max_uses, split)
+
+# Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+# functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+def xa_air_ra_remat_presplit_keep_blks(split, defs, target, air_fn):
+    if (not al_equal(xa_air_ra_tgt_name(target), "x86-64")):
+        return xa_air_ra_remat_keep_val(map_keys(split), defs, split)
+    else:
+        ks = map_keys(split)
+        if (not al_truthy(xa_air_ra_remat_any_rip_p(ks, defs))):
+            return split
+        else:
+            blocks = xa_air_fn_blocks(air_fn)
+            nb = al_len(blocks)
+            bi0 = xa_air_fn_blkidx(air_fn)
+            bmap = (
+                bi0
+                if (mapp(bi0) and al_num_eq(al_len(bi0), nb))
+                else xa_air_ra_bridge_blk_map_loop(blocks, 0, nb, {})
+            )
+            if al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, bmap)):
+                return xa_air_ra_remat_drop_rips(ks, defs, split)
+            else:
+                return xa_air_ra_remat_prune_rip_uses(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, {}), 3, split)
 

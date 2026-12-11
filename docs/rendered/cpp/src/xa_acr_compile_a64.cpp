@@ -251,8 +251,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -377,7 +376,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1895,7 +1899,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto data_norm0 = al_nth(int64_t{5}, vv);
     const auto user_lfuncs = xa_air_mod_funcs(lmod1);
     const auto u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, nullptr);
-    const auto opt_user_refs0 = al_if(al_is_null(bclo_refs1), [&]() { return u_refs0; }, [&]() { return xa_rev_prepend(bclo_refs1, u_refs0); });
+    const auto has_st_put = xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs0);
+    const auto has_st_take = xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs0);
+    const auto opt_user_refs0 = xa_acr_add_stash_opt_refs(
+      u_refs0,
+      al_if(al_is_null(bclo_refs1), [&]() { return u_refs0; }, [&]() { return xa_rev_prepend(bclo_refs1, u_refs0); })
+    );
     const auto opt_user_refs1 = al_cons("rt_acr_gc_run", opt_user_refs0);
     const auto opt_user_refs = al_if(al_truthy(preempt_p), [&]() { return al_cons("rt_acr_poll_slow", opt_user_refs1); }, [&]() { return opt_user_refs1; });
     const auto asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, nullptr);
@@ -1957,7 +1966,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto bclo_tbl = xa_air_rt_bclo_table();
       const auto bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
       const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, nullptr);
-      const auto u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+      const auto u_refs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0), nullptr);
       const auto asm_refs = xa_acr_rt_stock_asm_refs();
       const auto u_refs = al_if(al_is_null(asm_refs), [&]() { return u_refs1; }, [&]() { return xa_append_fast(asm_refs, u_refs1); });
       const auto extra_roots = xa_append_fast(u_refs, xa_be_a64_extra_roots(cmod0c, bclo_flbls, nullptr));
@@ -1997,9 +2006,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }();
       const auto opt_chunks = al_nth(int64_t{0}, opt_pl);
       const auto cmod2 = xa_be_a64_cmod_reset_code(al_nth(int64_t{1}, opt_pl));
+      const auto st_a64_0 = [&]() -> AlVal {
+        if (al_truthy(has_st_put)) {
+          return sexp(
+            sexp(al_sym("lbl"), "rt_b_recv_stash_put"),
+            sexp(al_sym("b"), "rt_acr_recv_stash_put")
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto st_a64 = [&]() -> AlVal {
+        if (al_truthy(has_st_take)) {
+          return xa_append_fast(
+            st_a64_0,
+            sexp(
+              sexp(al_sym("lbl"), "rt_b_recv_stash_take"),
+              sexp(al_sym("b"), "rt_acr_recv_stash_take")
+            )
+          );
+        } else {
+          return st_a64_0;
+        }
+      }();
       const auto asm_chunk = xa_be_a64_stream_finish_chunk(
         xa_be_a64_stream_add_fn_ir(
-          xa_acr_shake_asm(a64_asm_ir, al_sym("lbl"), shaken),
+          xa_append_fast(st_a64, xa_acr_shake_asm(a64_asm_ir, al_sym("lbl"), shaken)),
           int64_t{0},
           xa_be_a64_stream_new(int64_t{0}, nullptr)
         )

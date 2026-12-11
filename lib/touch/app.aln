@@ -579,7 +579,7 @@
                                       (batchacc-next-async-id acc) (batchacc-emitted-effects acc)))))))
         ((= k (p/AM-EV-INSETS))
          (res/Err (p/AM-ERR-INVALID)))
-        ((= k (p/AM-EV-DEEP-LINK))
+        ((or (= k (p/AM-EV-DEEP-LINK)) (= k (p/AM-EV-LIFECYCLE)))
          (if (or (<= vep 0) (not allow-ui) (not (= (cod/u32-bits (cod/amevrecord-arg3 ev)) cep)))
            (res/Err (p/AM-ERR-INVALID))
            (apply-update (appruntime-profile rt) spec ev acc)))
@@ -1051,7 +1051,8 @@
                  (has-committed (> (appruntime-committed-view-epoch rt) 0))
                  (has-vp (has-viewport-event? evs))
                  (has-insets (has-event-kind? evs (p/AM-EV-INSETS)))
-                 (has-dl (has-event-kind? evs (p/AM-EV-DEEP-LINK)))
+                 (has-dl (or (has-event-kind? evs (p/AM-EV-DEEP-LINK))
+                             (has-event-kind? evs (p/AM-EV-LIFECYCLE))))
                  (dl-ok (and (= (len evs) 1) (= flags 0) has-committed in-sync
                              (= (cod/u32-bits (cod/amevrecord-arg3 (car evs)))
                                 (appruntime-committed-code-epoch rt))))

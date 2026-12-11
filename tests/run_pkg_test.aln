@@ -1969,6 +1969,16 @@
       (list "--strict-types" "--caps" "fs-ro") (http1-mem-cases) "H1_MEM_OK" (mem-limits 100663296 402653184 163840)
       (list 'o1 'o2))))
 
+;; Section base64: standalone RFC 4648 Base64/Base64url codec across all optimization and GC modes.
+(def run-base64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "base64 compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/base64.aln"
+            "--bin" (sh/path-join tmp-dir "base64_core")) nil nil)
+    (run-modes repo-dir alien "base64 --strict-types --caps none" "tests/base64_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "base64" "tests/base64_test.aln")))
+
 ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
 (def run-csv ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
@@ -7654,7 +7664,8 @@
          (t20 (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19))
          (t21 (if (or all-p (equal section "semver")) (run-semver repo-dir alien tmp-dir t20) t20))
          (t22 (if (or all-p (equal section "http1")) (run-http1 repo-dir alien tmp-dir t21) t21))
-         (t23 (if (or all-p (equal section "csv")) (run-csv repo-dir alien tmp-dir t22) t22))
+         (t22b (if (or all-p (equal section "base64")) (run-base64 repo-dir alien tmp-dir t22) t22))
+         (t23 (if (or all-p (equal section "csv")) (run-csv repo-dir alien tmp-dir t22b) t22b))
          (t24 (if (or all-p (equal section "template")) (run-template repo-dir alien tmp-dir t23) t23))
          (t25 (if (or all-p (equal section "glob")) (run-glob repo-dir alien tmp-dir t24) t24))
          (t26 (if (or all-p (equal section "cbor")) (run-cbor repo-dir alien tmp-dir t25) t25))
@@ -8113,7 +8124,7 @@
 (def valid-sections ()
   (list "pv_solar" "rheo_poly" "cryst_xrd" "pelec_motor" "gnss_nav" "combust_cea" "physio_pk" "turbo_cycle" "semi_tcad" "flight_dyn" "mat_constit" "proc_eng" "vib_rotor" "heat_transfer" "plasma_mhd" "cosmo_star" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "optics_ray" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "epi_pop" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
-        "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
+        "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "media" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
@@ -8160,7 +8171,7 @@
 
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
-  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt"))
+  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)

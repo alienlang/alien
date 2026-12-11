@@ -2658,11 +2658,12 @@ xa_air_ra_ls_loop_u(SortedIvs, Cx, LocMap, Active, Spills, Wst, Used, Pm) ->
             end
     end.
 
-%% Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+%% Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+%% earlier-spilled intervals whose blocking occupant was later evicted.
 % local
 xa_air_ra_ls_run(SortedIvs, Cx, Target, Wst) ->
     N = al_len(xa_air_ra_tgt_reg_names(Target)),
-    xa_air_ra_ls_loop_u(
+    St = xa_air_ra_ls_loop_u(
         SortedIvs,
         Cx,
         #{},
@@ -2671,7 +2672,8 @@ xa_air_ra_ls_run(SortedIvs, Cx, Target, Wst) ->
         Wst,
         0,
         al_vec(lists:duplicate(N, -1))
-    ).
+    ),
+    xa_air_ra_lx_refill_spills(SortedIvs, Cx, St).
 
 %% Drives the linear-scan allocator across all intervals sorted by start position.
 xa_air_ra_ls_loop(SortedIvs, Cx, St) ->
@@ -4553,20 +4555,29 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
 xa_air_ra_allocate(Mfn, Target) ->
     xa_air_ra_allocate_opts(Mfn, Target, true).
 
-%% True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-%% fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+%% True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+%% fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 xa_air_ra_remat_imm_p(A, Tname) ->
     case (not (is_list(A) andalso A =/= [])) of
         true -> nil;
         false -> case (al_car(A) =:= 'imm-nil') of
             true -> true;
-            false -> case ((al_car(A) =:= 'imm-i') andalso al_pairp(al_cdr(A)) andalso is_number(al_nth(1, A))) of
-                true -> N = al_nth(1, A),
-                case (Tname =:= "x86-64") of
-                    true -> ((N >= -268435456) andalso (N < 268435456));
-                    false -> ((N >= -8192) andalso (N < 8192))
-                end;
-                false -> nil
+            false -> case ((Tname =:= "x86-64") andalso
+                ((al_car(A) =:= 'imm-t') orelse
+                    (al_car(A) =:= 'imm-sym') orelse
+                    ((al_car(A) =:= 'imm-str') andalso
+                        al_pairp(al_cdr(A)) andalso
+                        is_list(al_nth(1, A)) andalso
+                        (al_len(al_nth(1, A)) =:= 0)))) of
+                true -> true;
+                false -> case ((al_car(A) =:= 'imm-i') andalso al_pairp(al_cdr(A)) andalso is_number(al_nth(1, A))) of
+                    true -> N = al_nth(1, A),
+                    case (Tname =:= "x86-64") of
+                        true -> ((N >= -268435456) andalso (N < 268435456));
+                        false -> ((N >= -8192) andalso (N < 8192))
+                    end;
+                    false -> nil
+                end
             end
         end
     end.
@@ -5332,7 +5343,7 @@ xa_air_ra_remat_presplit(AirFn0, Target) ->
         (al_len(al_nth(0, Sc)) =:= 0)) of
         true -> AirFn;
         false ->
-            Split = xa_air_ra_remat_presplit_keep(
+            Split = xa_air_ra_remat_presplit_keep_blks(
                 xa_air_ra_remat_sp_split_u(
                     Blocks,
                     0,
@@ -5348,7 +5359,8 @@ xa_air_ra_remat_presplit(AirFn0, Target) ->
                     #{}
                 ),
                 al_nth(0, Sc),
-                Target
+                Target,
+                AirFn
             ),
             case (al_len(Split) =:= 0) of
                 true -> AirFn;

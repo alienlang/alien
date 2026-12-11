@@ -3513,7 +3513,7 @@ xa_acr_rt_core_runqueue_pop() ->
 %% Emit idle peer wakeups and runnext probes.
 % local
 xa_acr_rt_core_peer_wake() ->
-    [[routine, "rt_acr_wake_sleeping_peer", [[skip_w, i64]], '->', nil, [attrs, noguard], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_steal_enabled"]], 0], 0], [ret]], ['let', [[cl_q, i64, 0]], xa_acr_cl_len_set_form(skip_w, cl_q), ['let', [[ql, i64, ['+', ['load-acq', i64, ['i64->ptr', skip_w], 152], cl_q]]], ['if', ['<=', ql, 0], [ret]], ['if', ['and', ['!=', ql, 2], ['or', ['<', ql, 256], ['!=', ['and', ql, 255], 0]]], [progn, [fence], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], [ret]]]]]], [tailcall, "rt_acr_signal_sleeping_peer", skip_w]], [routine, "rt_acr_wake_sleeping_peer_io", [[w, i64]], '->', nil, [attrs, noguard], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_steal_enabled"]], 0], 0], [ret]], ['let', [[cl_q, i64, 0]], xa_acr_cl_len_set_form(w, cl_q), ['let', [[ql, i64, ['+', ['load-acq', i64, ['i64->ptr', w], 152], cl_q]]], ['if', ['<=', ql, 0], [ret]], [fence], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], [tailcall, "rt_acr_signal_sleeping_peer", w]], ['if', ['<=', ql, 1], [ret]], ['let', [[ep, i64, ['load-acq', i64, ['i64->ptr', w], 160]], [slot, i64, ['+', [load, i64, ['i64->ptr', w], 48], 124120]]], ['if', ['!=', ep, [load, i64, ['i64->ptr', slot], 0]], [progn, [store, i64, ['i64->ptr', slot], 0, ep], [ret]]]], ['if', ['or', ['==', ql, 2], ['and', ['>=', ql, 256], ['==', ['and', ql, 255], 0]]], [tailcall, "rt_acr_signal_sleeping_peer", w]]]]], [routine, "rt_acr_signal_sleeping_peer", [[skip_w, i64]], '->', nil, [attrs, noguard], ['let', [[nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]]], ['if', ['<=', nw, 1], [ret]], ['let', [[warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]]], ['if', ['==', warr, 0], [ret]], [fence], ['let', [[base_id, i64, [load, i64, ['i64->ptr', skip_w], 72]], [k, i64, 0]], [while, ['<', k, ['-', nw, 1]], ['let*', [[pid, i64, [urem, ['+', ['+', base_id, 1], k], nw]], [peer, i64, ['+', warr, ['*', pid, 192]]], [wk, i64, [call, "rt_acr_claim_worker_wake_ex", peer]]], ['if', ['!=', wk, 0], [progn, ['call-void', "rt_acr_signal_worker", peer, wk], [ret]]]], ['set!', k, ['+', k, 1]]]]]]], [routine, "rt_acr_peer_runnext_locked", [[w, i64]], '->', [i64], [attrs, noguard], ['let', [[nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]], [warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]], [k, i64, 0]], ['if', ['or', ['<=', nw, 1], ['==', warr, 0]], [ret, 0]], [while, ['<', k, nw], ['let', [[peer, i64, ['+', warr, ['*', k, 192]]]], ['if', ['!=', peer, w], [progn, ['call-void', "rt_spin_lock", peer], ['let', [[rn, i64, ['load-acq', i64, ['i64->ptr', peer], 80]]], ['call-void', "rt_spin_unlock", peer], ['if', ['!=', rn, 0], [ret, 1]]]]]], ['set!', k, ['+', k, 1]]], [ret, 0]]], [routine, "rt_acr_rn_tag", [[w, i64]], '->', [i64], [attrs, noguard], [ret, ['or', [shl, ['+', [shl, ['load-acq', i64, ['i64->ptr', w], 144], 7], ['load-acq', i64, ['i64->ptr', w], 120]], 1], 1]]]].
+    [[routine, "rt_acr_wake_sleeping_peer", [[skip_w, i64]], '->', nil, [attrs, noguard], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_steal_enabled"]], 0], 0], [ret]], ['let', [[cl_q, i64, 0]], xa_acr_cl_len_set_form(skip_w, cl_q), ['let', [[ql, i64, ['+', ['load-acq', i64, ['i64->ptr', skip_w], 152], cl_q]]], ['if', ['<=', ql, 0], [ret]], ['if', ['and', ['!=', ql, 2], ['or', ['<', ql, 256], ['!=', ['and', ql, 255], 0]]], [progn, [fence], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], [ret]]]]]], [tailcall, "rt_acr_signal_sleeping_peer", skip_w]], [routine, "rt_acr_wake_sleeping_peer_io", [[w, i64]], '->', nil, [attrs, noguard], ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_steal_enabled"]], 0], 0], [ret]], ['let', [[cl_q, i64, 0]], xa_acr_cl_len_set_form(w, cl_q), ['let', [[ql, i64, ['+', ['load-acq', i64, ['i64->ptr', w], 152], cl_q]]], ['if', ['<=', ql, 0], [ret]], [fence], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], [tailcall, "rt_acr_signal_sleeping_peer", w]], ['if', ['<=', ql, 1], [ret]], ['let', [[ep, i64, ['load-acq', i64, ['i64->ptr', w], 160]], [slot, i64, ['+', [load, i64, ['i64->ptr', w], 48], 124120]]], ['if', ['!=', ep, [load, i64, ['i64->ptr', slot], 0]], [progn, [store, i64, ['i64->ptr', slot], 0, ep], [ret]]]], ['if', ['or', ['==', ql, 2], ['and', ['>=', ql, 256], ['==', ['and', ql, 255], 0]]], [tailcall, "rt_acr_signal_sleeping_peer", w]]]]], [routine, "rt_acr_signal_sleeping_peer", [[skip_w, i64]], '->', nil, [attrs, noguard], ['let', [[nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]]], ['if', ['<=', nw, 1], [ret]], ['let', [[warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]]], ['if', ['==', warr, 0], [ret]], [fence], ['let', [[base_id, i64, [load, i64, ['i64->ptr', skip_w], 72]], [k, i64, 0]], [while, ['<', k, ['-', nw, 1]], ['let*', [[pid, i64, [urem, ['+', ['+', base_id, 1], k], nw]], [peer, i64, ['+', warr, ['*', pid, 192]]], [wk, i64, [call, "rt_acr_claim_worker_wake_ex", peer]]], ['if', ['!=', wk, 0], [progn, ['call-void', "rt_acr_signal_worker", peer, wk], [ret]]]], ['set!', k, ['+', k, 1]]]]]]], [routine, "rt_acr_peer_runnext_locked", [[w, i64]], '->', [i64], [attrs, noguard], ['let', [[nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]], [warr, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_workers_ptr"]], 0]], [k, i64, 0]], ['if', ['or', ['<=', nw, 1], ['==', warr, 0]], [ret, 0]], [fence], [while, ['<', k, nw], ['let', [[peer, i64, ['+', warr, ['*', k, 192]]]], ['if', ['and', ['!=', peer, w], ['!=', ['load-acq', i64, ['i64->ptr', peer], 80], 0]], [ret, 1]]], ['set!', k, ['+', k, 1]]], [ret, 0]]], [routine, "rt_acr_rn_tag", [[w, i64]], '->', [i64], [attrs, noguard], [ret, ['or', [shl, ['+', [shl, ['load-acq', i64, ['i64->ptr', w], 144], 7], ['load-acq', i64, ['i64->ptr', w], 120]], 1], 1]]]].
 
 %% Emit the cross-worker stealing path (lock-free Chase-Lev steal first, then overflow FIFO & runnext rescue).
 % local
@@ -3722,50 +3722,72 @@ xa_acr_rt_core_io_wake_batch() ->
                 ],
                 ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]],
                 [
-                    while,
-                    ['!=', cur, 0],
+                    'let',
+                    [[bh, i64, 0], [bt, i64, 0], [bc, i64, 0]],
                     [
-                        'let*',
-                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [act, i64, [load, i64, ['i64->ptr', cur], 40]]],
+                        while,
+                        ['!=', cur, 0],
                         [
-                            'if',
-                            ['and', ['!=', act, 0], ['==', act, self_act]],
-                            [progn, ['store-rel', i64, ['i64->ptr', act], 216, 1], ['store-rel', i64, ['i64->ptr', cur], 56, 1]],
+                            'let*',
+                            [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [act, i64, [load, i64, ['i64->ptr', cur], 40]]],
                             [
                                 'if',
+                                ['and', ['!=', act, 0], ['==', act, self_act]],
+                                [progn, ['store-rel', i64, ['i64->ptr', act], 216, 1], ['store-rel', i64, ['i64->ptr', cur], 56, 1]],
                                 [
-                                    'and',
-                                    ['!=', act, 0],
-                                    ['==', ['load-acq', i64, ['i64->ptr', act], 8], wid],
-                                    ['==', [load, i64, ['i64->ptr', act], 16], 5]
-                                ],
-                                [
-                                    'let',
-                                    [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
-                                    ['store-rel', i64, ['i64->ptr', cur], 56, 1],
-                                    [store, i64, ['i64->ptr', act], 128, 1],
-                                    [store, i64, ['i64->ptr', act], 16, take],
+                                    'if',
                                     [
-                                        'if',
-                                        ['!=', take, 0],
-                                        ['set!', first_act, act],
-                                        [progn, ['call-void', "rt_acr_runq_push_locked", w, act], ['set!', pushed_w, 1]]
-                                    ]
-                                ],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', cur], 0, 0],
-                                    [
-                                        'if',
-                                        ['==', rest_tail, 0],
-                                        ['set!', rest_head, cur],
-                                        [store, i64, ['i64->ptr', rest_tail], 0, cur]
+                                        'and',
+                                        ['!=', act, 0],
+                                        ['==', ['load-acq', i64, ['i64->ptr', act], 8], wid],
+                                        ['==', [load, i64, ['i64->ptr', act], 16], 5]
                                     ],
-                                    ['set!', rest_tail, cur]
+                                    [
+                                        'let',
+                                        [[take, i64, ['if', ['and', ['==', first_act, 0], ['!=', take_first, 0]], 1, 0]]],
+                                        ['store-rel', i64, ['i64->ptr', cur], 56, 1],
+                                        [store, i64, ['i64->ptr', act], 128, 1],
+                                        [store, i64, ['i64->ptr', act], 16, take],
+                                        [
+                                            'if',
+                                            ['!=', take, 0],
+                                            ['set!', first_act, act],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', act], 56, 0],
+                                                ['if', ['==', bt, 0], ['set!', bh, act], [store, i64, ['i64->ptr', bt], 56, act]],
+                                                ['set!', bt, act],
+                                                ['set!', bc, ['+', bc, 1]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', cur], 0, 0],
+                                        [
+                                            'if',
+                                            ['==', rest_tail, 0],
+                                            ['set!', rest_head, cur],
+                                            [store, i64, ['i64->ptr', rest_tail], 0, cur]
+                                        ],
+                                        ['set!', rest_tail, cur]
+                                    ]
                                 ]
-                            ]
-                        ],
-                        ['set!', cur, nxt]
+                            ],
+                            ['set!', cur, nxt]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['>', bc, 0],
+                        [
+                            'let',
+                            [[wp, ptr, ['i64->ptr', w]], [tl, i64, [load, i64, ['i64->ptr', w], 16]]],
+                            [store, i64, wp, 152, ['+', [load, i64, wp, 152], bc]],
+                            ['if', ['==', tl, 0], [store, i64, wp, 8, bh], [store, i64, ['i64->ptr', tl], 56, bh]],
+                            [store, i64, wp, 16, bt],
+                            ['set!', pushed_w, 1]
+                        ]
                     ]
                 ],
                 ['store-rel', i64, ['i64->ptr', w], 0, 0],

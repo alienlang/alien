@@ -190,6 +190,39 @@
       ((equal (ascii-lower (car (car hdrs))) want-lower) (cdr (car hdrs)))
       (t (find-hdr-lower (cdr hdrs) want-lower))))
 
+  ;; True iff s contains only printable non-whitespace ASCII bytes (0x21..0x7E) without CR/LF/NUL/space.
+  (def- wire-token-safe-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127))) nil)
+      (t (wire-token-safe-p s (fx+ i 1) n))))
+
+  ;; True iff DoH GET path starts with '/' and omits CR/LF/NUL/space, '?', and '#'.
+  (def- doh-get-path-safe-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127) (fx= b 35) (fx= b 63))) nil)
+      (t (doh-get-path-safe-p s (fx+ i 1) n))))
+
+  ;; True iff every Content-Type header (and at least one) matches application/dns-message (no conflicting duplicates).
+  (def- doh-content-type-headers-ok-p ((hdrs (list (pair str str))) (seen bool)) -> bool
+    (if (null hdrs)
+      seen
+      (let ((h (car hdrs)))
+        (cond
+          ((not (equal (ascii-lower (car h)) "content-type"))
+           (doh-content-type-headers-ok-p (cdr hdrs) seen))
+          ((doh-content-type-ok-p (cdr h))
+           (doh-content-type-headers-ok-p (cdr hdrs) t))
+          (t nil)))))
+
+  ;; True iff DnsChainTtlEvidence recorded at least one RR (e.g. a CNAME chain leading to NXDOMAIN/NODATA).
+  (def- ttl-ev-nonempty-p ((ev ndns/DnsChainTtlEvidence)) -> bool
+    (or (ndns/dnschainttlevidence-has-literal-zero ev)
+        (ndns/dnschainttlevidence-has-topbit-norm-zero ev)
+        (fx> (ndns/dnschainttlevidence-min-pos-ttl-s ev) 0)
+        (not (null (ndns/dnschainttlevidence-all-rr-pos-ttls ev)))))
+
   ;; True iff Content-Type matches application/dns-message (case-insensitive, optional OWS).
   (def- doh-content-type-ok-p ((ctype str)) -> bool
     (let* ((n (len ctype))
@@ -238,7 +271,11 @@
     -> (res/Result str str)
     (let ((qlen (len qwire)))
       (cond
-        ((or (fx= (len host) 0) (fx= (len path) 0) (fx< port 1) (fx> port 65535)) (res/Err "ERR_ARG"))
+        ((or (fx= (len host) 0) (fx= (len path) 0) (fx< port 1) (fx> port 65535)
+             (not (fx= (byte path 0) 47))
+             (not (wire-token-safe-p host 0 (len host)))
+             (not (wire-token-safe-p path 0 (len path))))
+         (res/Err "ERR_ARG"))
         ((or (fx< qlen (DNS-SEC-DOT-MIN-MSG)) (fx> qlen (DNS-SEC-DOH-MAX-BODY))) (res/Err "ERR_SIZE"))
         (t
          (let* ((host-hdr (if (fx= port 443) host (cat host ":" (str port))))
@@ -267,7 +304,8 @@
   (def os-net-dns-sec-doh-build-get-path ((path str) (qwire str)) -> (res/Result str str)
     (let ((qlen (len qwire)))
       (cond
-        ((fx= (len path) 0) (res/Err "ERR_ARG"))
+        ((or (fx= (len path) 0) (not (fx= (byte path 0) 47)) (not (doh-get-path-safe-p path 0 (len path))))
+         (res/Err "ERR_ARG"))
         ((or (fx< qlen (DNS-SEC-DOT-MIN-MSG)) (fx> qlen (DNS-SEC-DOH-MAX-BODY))) (res/Err "ERR_SIZE"))
         (t
          (let ((b64 (strbuf-to-str (b64url-loop qwire 0 qlen (strbuf-new (fx* qlen 2))))))
@@ -279,29 +317,33 @@
   (def os-net-dns-sec-doh-validate-resp ((status i64) (headers (list (pair str str))) (body str)
                                          (qname str) (qtype i64) (v6-norm-fn (? (fn (str) i64))))
     -> (res/Result DohValidatedResp str)
-    (let ((ctype (find-hdr-lower headers "content-type")))
-      (cond
-        ((not (fx= status 200)) (res/Err (abi/net-err-proto)))
-        ((not (doh-content-type-ok-p ctype)) (res/Err (abi/net-err-proto)))
-        ((fx> (len body) (DNS-SEC-DOH-MAX-BODY)) (res/Err (abi/net-err-proto)))
-        (t
-         (match (os-net-dns-sec-parse-http-age headers)
-           ((res/Err e) (res/Err e))
-           ((res/Ok age-s)
-            (match (ndns/os-net-dns-validate-doh-with-ev body qname qtype v6-norm-fn)
-              ((res/Err e) (res/Err e))
-              ((res/Ok ov)
-               (let ((out (car ov)) (ev (cdr ov)))
-                 (match out
-                   ((ndns/DnsAnsPositive _fn addrs _et _ct _hops)
+    (cond
+      ((not (fx= status 200)) (res/Err (abi/net-err-proto)))
+      ((not (doh-content-type-headers-ok-p headers nil)) (res/Err (abi/net-err-proto)))
+      ((fx> (len body) (DNS-SEC-DOH-MAX-BODY)) (res/Err (abi/net-err-proto)))
+      (t
+       (match (os-net-dns-sec-parse-http-age headers)
+         ((res/Err e) (res/Err e))
+         ((res/Ok age-s)
+          (match (ndns/os-net-dns-validate-doh-with-ev body qname qtype v6-norm-fn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ov)
+             (let ((out (car ov)) (ev (cdr ov)))
+               (match out
+                 ((ndns/DnsAnsPositive _fn addrs _et _ct _hops)
+                  (let ((av (ndns/os-net-dns-apply-http-age ev age-s)))
+                    (if (not (ndns/dnsageverdict-ok av))
+                      (res/Err (ndns/dnsageverdict-code av))
+                      (res/Ok (make-dohvalidatedresp
+                                out age-s av ev addrs
+                                (ndns/dnsageverdict-capped-ttl-s av)
+                                (ndns/dnsageverdict-eligible-zero-claim av))))))
+                 (_
+                  (if (ttl-ev-nonempty-p ev)
                     (let ((av (ndns/os-net-dns-apply-http-age ev age-s)))
                       (if (not (ndns/dnsageverdict-ok av))
                         (res/Err (ndns/dnsageverdict-code av))
-                        (res/Ok (make-dohvalidatedresp
-                                  out age-s av ev addrs
-                                  (ndns/dnsageverdict-capped-ttl-s av)
-                                  (ndns/dnsageverdict-eligible-zero-claim av))))))
-                   (_
+                        (res/Ok (make-dohvalidatedresp out age-s av ev nil 0 nil))))
                     (res/Ok (make-dohvalidatedresp
                               out age-s (ndns/make-dnsageverdict t "ok" 0 nil) ev nil 0 nil)))))))))))))
 
@@ -429,10 +471,18 @@
                                           (ndns/dnsageverdict-capped-ttl-s av)
                                           (ndns/dnsageverdict-eligible-zero-claim av)))))))
                      (_
-                      (res/Ok (cons st2
-                                    (make-dotvalidatedresp
-                                      rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
-                                      out (ndns/make-dnsageverdict t "ok" 0 nil) ev nil 0 nil)))))))))))))))
+                      (if (ttl-ev-nonempty-p ev)
+                        (let ((av (ndns/os-net-dns-apply-http-age ev 0)))
+                          (if (not (ndns/dnsageverdict-ok av))
+                            (res/Err (cons st-closed (ndns/dnsageverdict-code av)))
+                            (res/Ok (cons st2
+                                          (make-dotvalidatedresp
+                                            rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                                            out av ev nil 0 nil)))))
+                        (res/Ok (cons st2
+                                      (make-dotvalidatedresp
+                                        rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                                        out (ndns/make-dnsageverdict t "ok" 0 nil) ev nil 0 nil))))))))))))))))
 
   ;; Loop decoding all complete RFC 7858 DoT frames from buf starting at off.
   (def- dot-feed-loop ((st DotConnState) (buf str) (off i64) (live-net-ep i64)
@@ -455,8 +505,10 @@
   (def os-net-dns-sec-dot-feed ((st DotConnState) (chunk str) (live-net-ep i64)
                                 (live-ifc-epoch i64) (v6-norm-fn (? (fn (str) i64))))
     -> (res/Result (pair DotConnState (list DotValidatedResp)) (pair DotConnState str))
-    (let ((buf (if (fx= (len (dotconnstate-rx-buf st)) 0) chunk (cat (dotconnstate-rx-buf st) chunk))))
-      (dot-feed-loop (dotconnstate-with-rx-buf st "") buf 0 live-net-ep live-ifc-epoch v6-norm-fn nil)))
+    (if (dotconnstate-closed st)
+      (res/Err (cons st "ERR_STATE"))
+      (let ((buf (if (fx= (len (dotconnstate-rx-buf st)) 0) chunk (cat (dotconnstate-rx-buf st) chunk))))
+        (dot-feed-loop (dotconnstate-with-rx-buf st "") buf 0 live-net-ep live-ifc-epoch v6-norm-fn nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Immutable 9-Field DnsSourceTicket & Joint Deadline Composition (Section 6.3)
@@ -479,5 +531,4 @@
            (tkt (route/make-dnssourceticket
                   source-kind resolver-id ifc-id ifc-epoch query-net-ep
                   exp-ms tkt-op tkt-hop tkt-s3)))
-      (cons tkt is-zero)))
-)
+      (cons tkt is-zero))))

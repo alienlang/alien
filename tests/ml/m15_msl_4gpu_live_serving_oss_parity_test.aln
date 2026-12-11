@@ -86,7 +86,7 @@
     (check "JSON contains cached_tokens" (s/contains js "\"cached_tokens\":8"))
     t))
 
-;; Verifies bucket selection, tmax validation bounds [1, 2048], and mb=2 segment splitting.
+;; Verifies bucket selection, exact-bucket tmax validation (L-B), pf-mode validation (L-E), and mb=2 split.
 (def- test-host-buckets () -> bool (!io !try)
   (let* ((bs (tp4/tp4-buckets 192))
          (bs2k (tp4/tp4-buckets 2048))
@@ -95,20 +95,39 @@
          (s0 (car sp)) (s1 (cdr sp))
          (e0 (xa-try (lambda () (tp4/tp4-validate-tmax! 0))))
          (en (xa-try (lambda () (tp4/tp4-validate-tmax! -1))))
-         (e2k (xa-try (lambda () (tp4/tp4-validate-tmax! 2049)))))
-    (check "buckets up to 192 include 48, 96, 160, 192" (equal bs (list 1 2 4 8 16 32 48 64 96 128 160 192)))
-    (check "buckets up to 2048 include 1536 and 2048"
-           (equal bs2k (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)))
-    (check "tmax=0 rejected" (eq (at e0 0) 'err))
-    (check "tmax=-1 rejected" (eq (at en 0) 'err))
-    (check "tmax=2049 rejected" (eq (at e2k 0) 'err))
-    (check "tmax=1 accepted" (fx= (tp4/tp4-validate-tmax! 1) 1))
-    (check "tmax=2048 accepted" (fx= (tp4/tp4-validate-tmax! 2048) 2048))
+         (e100 (xa-try (lambda () (tp4/tp4-validate-tmax! 100))))
+         (e300 (xa-try (lambda () (tp4/tp4-validate-tmax! 300))))
+         (e2k (xa-try (lambda () (tp4/tp4-validate-tmax! 2049))))
+         (pm-bad1 (xa-try (lambda () (srv/tp4-parse-pf-mode "bogus"))))
+         (pm-bad2 (xa-try (lambda () (srv/tp4-parse-pf-mode ""))))
+         (sc0 (srv/tp4-sched-new 8 64 128 128 t (list 128001)))
+         (pol-bad (xa-try (lambda () (srv/tp4-sched-set-policy sc0 128 'bogus 12)))))
+    (check "buckets up to 192 include 48, 80, 96, 112, 160, 192"
+           (equal bs (list 1 2 4 8 16 32 48 64 80 96 112 128 160 192)))
+    (check "buckets up to 2048 include 80, 112, 1536, 2048"
+           (equal bs2k (list 1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)))
+    (check "L-B: tmax=0 rejected" (eq (at e0 0) 'err))
+    (check "L-B: tmax=-1 rejected" (eq (at en 0) 'err))
+    (check "L-B: non-bucket tmax=100 rejected" (eq (at e100 0) 'err))
+    (check "L-B: non-bucket tmax=300 rejected" (eq (at e300 0) 'err))
+    (check "L-B: tmax=2049 rejected" (eq (at e2k 0) 'err))
+    (check "L-B: tmax=1 accepted" (fx= (tp4/tp4-validate-tmax! 1) 1))
+    (check "L-B: tmax=80 accepted" (fx= (tp4/tp4-validate-tmax! 80) 80))
+    (check "L-B: tmax=2048 accepted" (fx= (tp4/tp4-validate-tmax! 2048) 2048))
+    (check "L-E: parse-pf-mode accepts aged-srpf" (eq (srv/tp4-parse-pf-mode "aged-srpf") 'aged-srpf))
+    (check "L-E: parse-pf-mode accepts fcfs" (eq (srv/tp4-parse-pf-mode "fcfs") 'fcfs))
+    (check "L-E: parse-pf-mode accepts rr" (eq (srv/tp4-parse-pf-mode "rr") 'rr))
+    (check "L-E: parse-pf-mode rejects unknown 'bogus'" (eq (at pm-bad1 0) 'err))
+    (check "L-E: parse-pf-mode rejects empty string" (eq (at pm-bad2 0) 'err))
+    (check "L-E: sched-set-policy rejects unknown symbol" (eq (at pol-bad 0) 'err))
     (check "bucket-of 1 == 1" (fx= (tp4/tp4-bucket-of bs 1) 1))
     (check "bucket-of 5 == 8" (fx= (tp4/tp4-bucket-of bs 5) 8))
     (check "bucket-of 48 == 48" (fx= (tp4/tp4-bucket-of bs 48) 48))
-    (check "bucket-of 100 == 128" (fx= (tp4/tp4-bucket-of bs 100) 128))
+    (check "bucket-of 70 == 80" (fx= (tp4/tp4-bucket-of bs 70) 80))
+    (check "bucket-of 100 == 112" (fx= (tp4/tp4-bucket-of bs 100) 112))
     (check "bucket-of 150 == 160" (fx= (tp4/tp4-bucket-of bs 150) 160))
+    (check "head-rr-list(64) == (1 16 32 64)" (equal (tp4/tp4-head-rr-list 64) (list 1 16 32 64)))
+    (check "head-rr-list(24) == (1 16 24)" (equal (tp4/tp4-head-rr-list 24) (list 1 16 24)))
     (check "split half 0 has 64 tokens" (fx= (length (nth 2 (car s0))) 64))
     (check "split half 0 suppresses want-logits" (not (nth 3 (car s0))))
     (check "split half 1 starts at pos 64" (fx= (nth 1 (car s1)) 64))
@@ -341,8 +360,8 @@
              (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)"))
       (check "world == 4" (fx= (sj/jget-int meta "world" 0) 4))
       (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
-      (check "precision discloses BF16 prefill cache (T>=64) when enabled"
-             (or (not dense-flag) (and (s/contains prec "BF16_prefill_cache") (s/contains prec "T>=64"))))
+      (check "precision discloses BF16 prefill cache (T>=80) when enabled"
+             (or (not dense-flag) (and (s/contains prec "BF16_prefill_cache") (s/contains prec "T>=80"))))
       (check "vllm version recorded" (fx> (len (sj/jget-str vers "vllm" "")) 0))
       (check "sglang version recorded" (fx> (len (sj/jget-str vers "sglang" "")) 0))
       (check "alien_ml_nccl recorded" (fx> (len (sj/jget-str vers "alien_ml_nccl" "")) 0))
@@ -693,13 +712,34 @@
       (check "70B T=2048 DMA prefill bucket matches chunked 16/16 tokens bit-exact" (equal ref2k got2k))
       t)))
 
+;; Builds n replicated pure-decode segments on rows [r0..r0+n-1] sharing identical (pos, tok).
+(def- rep-dec-segs ((r i64) (end i64) (pos i64) (tok i64) (acc (list any))) -> (list any)
+  (if (fx>= r end) (reverse acc)
+    (rep-dec-segs (fx+ r 1) end pos tok (cons (list r pos (list tok) t) acc))))
+
+;; Sets block-table rows [r..end) to identical block list bs (read-only shared decode parity probe).
+(def- set-rows-same! ((ss (list rt/RtSession)) (e any) (r i64) (end i64) (bs (list i64))) -> bool (!io !net !try)
+  (if (fx>= r end) t
+    (progn (tp4/tp4-set-row! ss e r bs) (set-rows-same! ss e (fx+ r 1) end bs))))
+
+;; Verifies 70B T=20..32 pure-decode 1-RPC SHM DMA bucket matches T=1 CUDA Graph decode bit-exact.
+(def- check-70b-dec-dma-parity! ((ss (list rt/RtSession)) (e any) (plen i64) (r0 i64) (ref-tok1 i64))
+  -> bool (!io !net !try)
+  (set-rows-same! ss e 6 26 (iota 0 24 nil))
+  (let* ((segs (rep-dec-segs 6 26 plen r0 nil))
+         (outs (tp4/tp4-step! ss e segs)))
+    (check "70B dec-DMA T=20 returns 20 tokens" (fx= (length outs) 20))
+    (check "70B dec-DMA T=20 row0 matches T=1 CGRAPH bit-exact" (fx= (nth 0 outs) ref-tok1))
+    (check "70B dec-DMA T=20 row19 matches T=1 CGRAPH bit-exact" (fx= (nth 19 outs) ref-tok1))
+    t))
+
 ;; Verifies exact token-for-token greedy parity on real 4xA100 70B AWQ between unchunked prefill
-;; and multi-chunk misaligned prefill interleaved with active decode ticks (T=48, T=64, T=2048).
+;; and multi-chunk misaligned prefill interleaved with active decode ticks (T=20 dec-DMA, T=48/64/2048).
 (def- run-70b-chunked-parity! ((ss (list rt/RtSession)) (ckpt str)) -> bool (!io !fs-ro !net !try)
   (if (not (sh/file-p (cat ckpt "/config.json")))
     (progn (print (cat "  [SKIP] 70B chunked-prefill model parity: checkpoint absent at " ckpt)) t)
     (let* ((md (tp4/tp4-load-awq! ss ckpt))
-           (e (tp4/tp4-engine-new! ss md (map 'max-seqs 16 'max-ctx 2048 'tmax 2048 'rmax 16
+           (e (tp4/tp4-engine-new! ss md (map 'max-seqs 32 'max-ctx 2048 'tmax 2048 'rmax 32
                                               'nblocks 384 'dense-prefill t 'graphs t)))
            (tr (l3t/l3tok-load-hf (cat ckpt "/tokenizer.json")))
            (tok (if (eq (car tr) 'ok) (cdr tr) (error "70B tokenizer load failed")))
@@ -743,9 +783,10 @@
         (check "70B chunked B (T=48 mixed + interleaved decode) matches unchunked 16/16 tokens bit-exact"
                (equal ref-toks chk-toks-b))
         (check-70b-2k-bucket-parity! ss e tok body 2 p2b t2b)
+        (check-70b-dec-dma-parity! ss e plen r0 (nth 1 ref-toks))
         (tp4/tp4-engine-free! ss e)
         (tp4/tp4-model-free! ss md)
-        (print "  [PASS] Live 4xA100 70B AWQ chunked-prefill (T=48/64/2048) 16/16 exact greedy parity OK")
+        (print "  [PASS] Live 4xA100 70B AWQ chunked-prefill (T=20 dec-DMA, T=48/64 W4, T=2048 BF16) 16/16 exact parity OK")
         t))))
 
 ;; Runs live 4-GPU TP4 parity & M1/M2/L1/L3 + chunked-prefill regression checks.

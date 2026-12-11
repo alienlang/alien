@@ -2405,7 +2405,15 @@ private fun xaAirRtW1dSlicePart05(): Any? {
                                 "x86-64",
                                 listOf(
                                     "if",
-                                    listOf("and", listOf(">=", "step", 32L), listOf(">=", "span", 31L)),
+                                    listOf(
+                                        "and",
+                                        listOf(">=", "span", 31L),
+                                        listOf(
+                                            "!=",
+                                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_avx2_fma")), 0L),
+                                            0L
+                                        )
+                                    ),
                                     listOf("tailcall", "rt_w1d_sfind_avx2", "hp", "np", "nxt", "lim", "nlen")
                                 ),
                                 listOf(

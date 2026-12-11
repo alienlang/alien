@@ -774,7 +774,9 @@
               (data-norm0 (nth 5 vv))
               (user-lfuncs (xa-air-mod-funcs lmod1))
               (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-              (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (has-st-put (xa-acr-refs-has-p "rt_b_recv_stash_put" u-refs0))
+              (has-st-take (xa-acr-refs-has-p "rt_b_recv_stash_take" u-refs0))
+              (opt-user-refs0 (xa-acr-add-stash-opt-refs u-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0))))
               (opt-user-refs1 (cons "rt_acr_gc_run" opt-user-refs0))
               (opt-user-refs (if preempt-p (cons "rt_acr_poll_slow" opt-user-refs1) opt-user-refs1))
               (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
@@ -812,7 +814,7 @@
                   (bclo-tbl (xa-air-rt-bclo-table))
                   (bclo-refs2 (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
                   (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
-                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (u-refs1 (xa-acr-drop-stash-refs (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0) nil))
                   (asm-refs (xa-acr-rt-stock-asm-refs))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
                   (extra-roots (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls nil)))
@@ -835,9 +837,11 @@
                   (opt-pl (if (xa-air-err-p opt-res) (error (cdr opt-res)) (cdr opt-res)))
                   (opt-chunks (nth 0 opt-pl))
                   (cmod2 (xa-be-a64-cmod-reset-code (nth 1 opt-pl)))
-                  ;; Stream AArch64 handwritten ASM IR chunk.
+                  ;; Stream AArch64 handwritten ASM IR chunk (with link-time stash wrappers when recv-match is used).
+                  (st-a64-0 (if has-st-put '((lbl "rt_b_recv_stash_put") (b "rt_acr_recv_stash_put")) nil))
+                  (st-a64 (if has-st-take (xa-append-fast st-a64-0 '((lbl "rt_b_recv_stash_take") (b "rt_acr_recv_stash_take"))) st-a64-0))
                   (asm-chunk (xa-be-a64-stream-finish-chunk
-                               (xa-be-a64-stream-add-fn-ir (xa-acr-shake-asm a64-asm-ir 'lbl shaken) 0
+                               (xa-be-a64-stream-add-fn-ir (xa-append-fast st-a64 (xa-acr-shake-asm a64-asm-ir 'lbl shaken)) 0
                                  (xa-be-a64-stream-new 0 nil))))
                   ;; Synthesize init program and trampoline prefix chunk.
                   (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))

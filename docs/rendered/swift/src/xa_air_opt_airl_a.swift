@@ -1176,7 +1176,8 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     nchgKeep
                 )
             } else if (c2 == 108 && opstr == "l.loadx" && pairp(args)) {
-                let lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                let lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                let lxf = (lxf0 == nil ? xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) : lxf0)
                 return xaAirOptLSrInsts(
                     insts,
                     i + 1,
@@ -1196,7 +1197,7 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                 )
             } else if (c2 == 117 &&
                 String(xaAirVDstType(dsts.0)) == "i64" &&
-                (opstr == "l.udiv" || opstr == "l.urem") &&
+                (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
                 pairp(args) &&
                 pairp(args.1) &&
                 String(xaAirVOpType(nth(0, args), valtbl)) == "i64") {
@@ -1855,7 +1856,39 @@ private func xaAirOptLSrUnsignedDivrem(_ insts: [Any], _ i: Int64, _ n: Int64, _
     let d = (cb == nil ? nil : cb.1)
     let dOk = (d != nil && numberp(d) && !f64p(d) && d > 0 && d < "18446744073709551616" /* BigInt */)
     let isRem = opstr == "l.urem"
-    if !(dOk != nil) {
+    if opstr == "l.umulh" {
+        return xaWordLSrUmulhStep(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0M,
+            ci64M,
+            cb1M,
+            notB1M,
+            defM,
+            subst,
+            ext1,
+            tmpId,
+            acc,
+            chg,
+            accKeep,
+            nchgKeep,
+            d0,
+            dsts,
+            a0,
+            a1,
+            ca,
+            cb,
+            facts,
+            isrc,
+            attrs,
+            fit61M,
+            allocM,
+            fstore1
+        )
+    } else if !(dOk != nil) {
         return xaAirOptLSrInsts(
             insts,
             i + 1,

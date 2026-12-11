@@ -4212,20 +4212,14 @@ func xaBeWasmVmemAddr32(base any, off any, fx any, mc any, acc any) any {
 	}
 }
 
-// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+// True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
 // local
-func xaBeWasmVpairSkipP(bop any, oop any, fx any) any {
-	bi := alGet(fx, "cur-bi")
-	if ((!(bi == nil)) && alEq(xaAirVOpTag(bop), alSym("var")) && alEq(xaAirVOpTag(oop), alSym("var"))) {
-		vk := alCat(alStr(bi), ":", alStr(xaAirVOpArg1(bop)), ":", alStr(xaAirVOpArg1(oop)))
-		vp1 := alGet(fx, "vp-skip")
-		sp := alGet(fx, "mchk-span")
-		vp2 := func() any { if (sp == nil) { return nil }; return alGet(sp, "vp-skip") }()
-		return (((!(vp1 == nil)) && (!(alGet(vp1, vk) == nil))) ||
-			((!(vp2 == nil)) && (!(alGet(vp2, vk) == nil))))
-	} else {
-		return nil
-	}
+func xaBeWasmVpairSkipP(k0 any, fx any) any {
+	vp1 := alGet(fx, "vp-skip")
+	sp := alGet(fx, "mchk-span")
+	vp2 := func() any { if (sp == nil) { return nil }; return alGet(sp, "vp-skip") }()
+	return (((!(vp1 == nil)) && (!(alGet(vp1, k0) == nil))) ||
+		((!(vp2 == nil)) && (!(alGet(vp2, k0) == nil))))
 }
 
 // Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
@@ -4240,7 +4234,7 @@ func xaBeWasmEmitVpair(ins0 any, ins1 any, bi any, ii any, fx any, mc any, acc a
 	k0 := alWrap((alWrap((bi * 4294967296)) + ii))
 	unck := ((!(skip == nil)) && (!(alGet(skip, k0) == nil)) && (!(alGet(skip, alWrap((k0 + 1))) == nil)))
 	r0 := func() any {
-		if alTruthy(xaBeWasmVpairSkipP(bop, oop, fx)) {
+		if alTruthy(xaBeWasmVpairSkipP(k0, fx)) {
 			rb := xaBeWasmOp(bop, 126, nil, fx, mc, acc)
 			ro := xaBeWasmOp(oop, 126, nil, fx, alTail(rb), xaObjWasmOp(167, alHead(rb)))
 			return []any{xaObjWasmOp(106, xaObjWasmOp(167, alHead(ro))), alTail(ro), 0}

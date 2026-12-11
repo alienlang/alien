@@ -564,6 +564,10 @@
          (rp-rb (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "example.alienos.m3spine" "--rot-seq" "1"
                                    "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
                                    "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3" "--out" rb-pfx) ""))
+         (rp-bad-aid (sh/exec-cmd (list pkg "rotate-pub" "--app-id" "BAD APP" "--rot-seq" "1"
+                                        "--device-class" "1" "--lineage" rot-lin-hex "--old-key" "demo:5" "--old-thr" "1"
+                                        "--new-key" "demo:6" "--new-thr" "1" "--store-key" "demo:3"
+                                        "--out" (sh/path-join td "rot_badaid")) ""))
          (rb-clean (and (not (sh/exists-p (cat rb-pfx ".aospr1")))
                         (not (sh/exists-p (cat rb-pfx ".old.sig")))
                         (not (sh/exists-p (cat rb-pfx ".new.sig")))
@@ -607,6 +611,7 @@
                 (fx= (at rp-col 0) 1) (s/contains (at rp-col 2) "collides")
                 (fx= (at rp-lck 0) 1) (s/contains (at rp-lck 2) "exclusive lock mkdir failed") lck-safe
                 (fx= (at rp-rb 0) 1) (s/contains (at rp-rb 2) "ln -T failed on")
+                (fx= (at rp-bad-aid 0) 1) (s/contains (at rp-bad-aid 2) "Section 5.2 dotted grammar")
                 (s/contains (at rp-rb 2) ".store.sig") (s/contains (at rp-rb 2) "rolled back 3 created file(s)") rb-clean)
            (cat "S9b: rotate-pub + indep verify + exclusive lock + mid-publish rollback (rc=" (str (at rp-ok 0)) "/"
                 (str (at rp-comp 0)) "/" (str (at rp-occ 0)) "/" (str (at rp-lck 0)) "/" (str (at rp-rb 0))
@@ -702,7 +707,19 @@
          (iv-ipc (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa-ipc-f "--store-sig" sipc-sig "--anchors" aost "--manifest-only") ""))
          (iv3-ok (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-f "--store-sig" s3-sig "--anchors" aost
                                     "--pub-sig" p3-sig "--pub-key" "demo:5" "--pub-thr" "1" "--entry" ent "--resource" res-f) ""))
-         (iv3-nopub (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-f "--store-sig" s3-sig "--anchors" aost "--entry" ent "--resource" res-f) "")))
+         (iv3-nopub (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-f "--store-sig" s3-sig "--anchors" aost "--entry" ent "--resource" res-f) ""))
+         ;; sig_policy=3 MUST refuse reusing a STORE anchor (demo:3) as --pub-key!
+         (tk-st3 (s9-demo-tkey 3 (pi/PKG-ROLE-PUBLISHER)))
+         (pin-st3 (res/ok-val (pi/pkg-pub-set-digest 1 (list tk-st3))))
+         (aosa3-st-f (sh/path-join td "app_sp3_st.aosa1"))
+         (s3-st-sig (sh/path-join td "app_sp3_st.store.sig")) (p3-st-sig (sh/path-join td "app_sp3_st.pub.sig"))
+         (_wa3st (write-file aosa3-st-f (bc/bpk-aosa1-encode
+                                          (bc/make-appmanifest "example.alienos.m3spine" 1 0 0 1 1 65536 16 3 pin-st3 8 1 0 0 1
+                                                               ent-list res-list nil nil nil nil nil "M3SpineApp"))))
+         (sg3st-s (sh/exec-cmd (list pkg "sign" "--kind" "4" "--doc" aosa3-st-f "--key" "demo:3" "--out" s3-st-sig) ""))
+         (sg3st-p (sh/exec-cmd (list pkg "sign" "--kind" "5" "--doc" aosa3-st-f "--key" "demo:3" "--out" p3-st-sig) ""))
+         (iv3-st-reuse (sh/exec-cmd (list pkg "install-verify" "--aosa" aosa3-st-f "--store-sig" s3-st-sig "--anchors" aost
+                                          "--pub-sig" p3-st-sig "--pub-key" "demo:3" "--pub-thr" "1" "--manifest-only") "")))
     (and
       (chk (and (fx= (at ota-ok 0) 0) (s/contains (at ota-ok 1) "ota-stage OK")
                 (fx= (at ota-deny 0) 1) (s/contains (at ota-deny 2) "ERR_SIG")
@@ -731,7 +748,9 @@
                 (fx= (at iv1-xpub 0) 1) (s/contains (at iv1-xpub 2) "forbids")
                 (fx= (at iv-ipc 0) 1) (s/contains (at iv-ipc 2) "forbids ipc, ks, and ui")
                 (fx= (at iv3-ok 0) 0) (s/contains (at iv3-ok 1) "install-verify OK scope=full sig_policy=3")
-                (fx= (at iv3-nopub 0) 1) (s/contains (at iv3-nopub 2) "sig_policy=3 requires PUBLISHER"))
+                (fx= (at iv3-nopub 0) 1) (s/contains (at iv3-nopub 2) "sig_policy=3 requires PUBLISHER")
+                (fx= (at sg3st-s 0) 0) (fx= (at sg3st-p 0) 0)
+                (fx= (at iv3-st-reuse 0) 1) (s/contains (at iv3-st-reuse 2) "STORE anchor key or component"))
            (cat "S9d: install-verify sig_policy=1&3 + 20-anchor AOST1 + ipc/pthr (rc=" (str (at iv1-ok 0)) "/"
                 (str (at iv1-20 0)) "/" (str (at iv-ipc 0)) "/" (str (at iv1-pthr 0)) "/" (str (at iv3-ok 0)) "/"
                 (str (at iv3-nopub 0)) ")") t))))

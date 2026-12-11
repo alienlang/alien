@@ -906,6 +906,25 @@ public final class AlienTouchHost implements AutoCloseable {
         return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
     }
 
+    /**
+     * Dispatch a singleton flags-0 EV_LIFECYCLE(19) system event (foreground/background/memory-warn/theme).
+     * Stamps activeCodeEpoch (updated exclusively from META_CODE_EPOCH on committed patches, matching core committed_code_epoch).
+     */
+    public int sendLifecycle(int lifecycleKind, long timestampMs) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (lifecycleKind < AmProtocol.LIFECYCLE_FOREGROUND || lifecycleKind > AmProtocol.LIFECYCLE_THEME_DARK) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        long committedEpoch = reconciler.getCommittedViewEpoch();
+        if (committedEpoch <= 0L) return AmProtocol.AM_ERR_INVALID;
+        int amevLen = encodeSingleEventScratch(
+            committedEpoch, reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_LIFECYCLE, 0L, 0L, timestampMs,
+            (long) lifecycleKind, 0, 0, (int) activeCodeEpoch, 0, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
     /** Dispatch UI v1 AM_EV_NATIVE_EVENT from a mounted AM_VIEW_NATIVE widget. */
     public int sendNativeEvent(long nodeId, long handlerId, int eventCode, int arg1U, int arg2,
                                String payload, long originViewEpoch) {

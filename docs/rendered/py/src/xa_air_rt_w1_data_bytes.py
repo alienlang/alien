@@ -10435,7 +10435,7 @@ def xa_air_rt_w1d_bytes_xxh64():
                             [sym("v2"), sym("i64"), [sym("+"), sym("k"), sym("p2")]],
                             [sym("v3"), sym("i64"), sym("k")],
                             [sym("v4"), sym("i64"), [sym("-"), sym("k"), sym("p1")]],
-                            [sym("c"), sym("i64"), [sym("shr"), sym("n"), 5]]
+                            [sym("c"), sym("i64"), [sym("shr"), sym("n"), 6]]
                         ],
                         [
                             sym("while"),
@@ -10480,8 +10480,96 @@ def xa_air_rt_w1d_bytes_xxh64():
                                 [[True, sym("i64"), [sym("shr"), sym("v4"), 33]]],
                                 [sym("set!"), sym("v4"), [sym("*"), [sym("or"), [sym("shl"), sym("v4"), 31], True], sym("p1")]]
                             ],
-                            [sym("set!"), sym("q"), [sym("ptr+"), sym("q"), 32]],
+                            [
+                                sym("set!"),
+                                sym("v1"),
+                                [sym("+"), sym("v1"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 32], sym("p2")]]
+                            ],
+                            [
+                                sym("let"),
+                                [[True, sym("i64"), [sym("shr"), sym("v1"), 33]]],
+                                [sym("set!"), sym("v1"), [sym("*"), [sym("or"), [sym("shl"), sym("v1"), 31], True], sym("p1")]]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("v2"),
+                                [sym("+"), sym("v2"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 40], sym("p2")]]
+                            ],
+                            [
+                                sym("let"),
+                                [[True, sym("i64"), [sym("shr"), sym("v2"), 33]]],
+                                [sym("set!"), sym("v2"), [sym("*"), [sym("or"), [sym("shl"), sym("v2"), 31], True], sym("p1")]]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("v3"),
+                                [sym("+"), sym("v3"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 48], sym("p2")]]
+                            ],
+                            [
+                                sym("let"),
+                                [[True, sym("i64"), [sym("shr"), sym("v3"), 33]]],
+                                [sym("set!"), sym("v3"), [sym("*"), [sym("or"), [sym("shl"), sym("v3"), 31], True], sym("p1")]]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("v4"),
+                                [sym("+"), sym("v4"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 56], sym("p2")]]
+                            ],
+                            [
+                                sym("let"),
+                                [[True, sym("i64"), [sym("shr"), sym("v4"), 33]]],
+                                [sym("set!"), sym("v4"), [sym("*"), [sym("or"), [sym("shl"), sym("v4"), 31], True], sym("p1")]]
+                            ],
+                            [sym("set!"), sym("q"), [sym("ptr+"), sym("q"), 64]],
                             [sym("set!"), sym("c"), [sym("-"), sym("c"), 1]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("n"), 32], 0],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("set!"),
+                                    sym("v1"),
+                                    [sym("+"), sym("v1"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 0], sym("p2")]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[True, sym("i64"), [sym("shr"), sym("v1"), 33]]],
+                                    [sym("set!"), sym("v1"), [sym("*"), [sym("or"), [sym("shl"), sym("v1"), 31], True], sym("p1")]]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("v2"),
+                                    [sym("+"), sym("v2"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 8], sym("p2")]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[True, sym("i64"), [sym("shr"), sym("v2"), 33]]],
+                                    [sym("set!"), sym("v2"), [sym("*"), [sym("or"), [sym("shl"), sym("v2"), 31], True], sym("p1")]]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("v3"),
+                                    [sym("+"), sym("v3"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 16], sym("p2")]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[True, sym("i64"), [sym("shr"), sym("v3"), 33]]],
+                                    [sym("set!"), sym("v3"), [sym("*"), [sym("or"), [sym("shl"), sym("v3"), 31], True], sym("p1")]]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("v4"),
+                                    [sym("+"), sym("v4"), [sym("*"), [sym("load"), sym("i64"), sym("q"), 24], sym("p2")]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[True, sym("i64"), [sym("shr"), sym("v4"), 33]]],
+                                    [sym("set!"), sym("v4"), [sym("*"), [sym("or"), [sym("shl"), sym("v4"), 31], True], sym("p1")]]
+                                ],
+                                [sym("set!"), sym("q"), [sym("ptr+"), sym("q"), 32]]
+                            ]
                         ],
                         [
                             sym("set!"),

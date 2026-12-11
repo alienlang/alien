@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Compare AArch64 labels in place, as on x86-64.
@@ -983,7 +983,12 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
         data_norm0 = nth(5, vv)
         user_lfuncs = xa_air_mod_funcs(lmod1)
         u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-        opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        has_st_put = xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs0)
+        has_st_take = xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs0)
+        opt_user_refs0 = xa_acr_add_stash_opt_refs(
+            u_refs0,
+            (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        )
         opt_user_refs1 = cons("rt_acr_gc_run", opt_user_refs0)
         opt_user_refs = (cons("rt_acr_poll_slow", opt_user_refs1) if al_truthy(preempt_p) else opt_user_refs1)
         asm_opt_refs = xa_acr_scan_a64_asm_refs(a64_asm_ir, None)
@@ -1020,7 +1025,7 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
             bclo_tbl = xa_air_rt_bclo_table()
             bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c))
             bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None)
-            u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0)
+            u_refs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0), None)
             asm_refs = xa_acr_rt_stock_asm_refs()
             u_refs = (u_refs1 if (asm_refs is None) else xa_append_fast(asm_refs, u_refs1))
             extra_roots = xa_append_fast(u_refs, xa_be_a64_extra_roots(cmod0c, bclo_flbls, None))
@@ -1041,9 +1046,22 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, d
             opt_pl = (raise_err(tail(opt_res)) if al_truthy(xa_air_err_p(opt_res)) else tail(opt_res))
             opt_chunks = nth(0, opt_pl)
             cmod2 = xa_be_a64_cmod_reset_code(nth(1, opt_pl))
+            st_a64_0 = (
+                [[sym("lbl"), "rt_b_recv_stash_put"], [sym("b"), "rt_acr_recv_stash_put"]]
+                if al_truthy(has_st_put)
+                else None
+            )
+            st_a64 = (
+                xa_append_fast(
+                    st_a64_0,
+                    [[sym("lbl"), "rt_b_recv_stash_take"], [sym("b"), "rt_acr_recv_stash_take"]]
+                )
+                if al_truthy(has_st_take)
+                else st_a64_0
+            )
             asm_chunk = xa_be_a64_stream_finish_chunk(
                 xa_be_a64_stream_add_fn_ir(
-                    xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken),
+                    xa_append_fast(st_a64, xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken)),
                     0,
                     xa_be_a64_stream_new(0, None)
                 )

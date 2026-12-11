@@ -992,6 +992,8 @@
     (list "rt_acr_tcp_peer_format" (list "val" "i64" "i64" "i64") (list "val"))
     (list "rt_acr_tcp_peer_addr" (list "val") (list "val"))
     (list "rt_acr_tcp_write_slow" (list "i64" "val" "i64" "i64") (list "val"))
+    (list "rt_acr_tcp_write_pinned" (list "i64" "val" "i64" "i64" "i64") (list "val"))
+    (list "rt_acr_tcp_write_err" (list "i64") (list "val"))
     (list "rt_acr_tcp_write" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_owner_cas" (list "val" "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_sendfile" (list "val" "val" "val") (list "val"))

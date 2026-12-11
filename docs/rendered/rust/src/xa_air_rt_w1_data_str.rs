@@ -2737,7 +2737,15 @@ fn xa_air_rt_w1d_slice_part_05() -> Val {
                                 sym("x86-64"),
                                 vec![
                                     sym("if"),
-                                    vec![sym("and"), vec![sym(">="), sym("step"), 32], vec![sym(">="), sym("span"), 31]],
+                                    vec![
+                                        sym("and"),
+                                        vec![sym(">="), sym("span"), 31],
+                                        vec![
+                                            sym("!="),
+                                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                            0
+                                        ]
+                                    ],
                                     vec![
                                         sym("tailcall"),
                                         "rt_w1d_sfind_avx2",

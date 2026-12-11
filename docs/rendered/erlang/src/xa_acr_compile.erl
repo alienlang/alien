@@ -671,7 +671,7 @@ xa_acr_cl_park_io_switch_form() ->
 %% When local queues (w+8, w+80, Split Chase-Lev) are all empty, polls the own shard with take_first=1 so the first
 %% woken actor switches directly without a push/pop round-trip on w+8 or a peer-wake fence on single-event batches.
 xa_acr_cl_park_io_handoff_form() ->
-    ['let*', [[stc, i64, [load, i64, ['i64->ptr', w], 48]], [th0, i64, ['load-acq', i64, ['i64->ptr', w], 24]], [slim, i64, ['if', ['or', ['!=', [load, i64, ['i64->ptr', ['+', stc, 126472]], 0], 0], ['and', ['!=', th0, 0], ['!=', ['load-acq', i64, ['i64->ptr', th0], 0], 0]]], 15, 63]]], ['if', ['and', ['==', [load, i64, ['i64->ptr', w], 184], 0], ['<', streak, slim], ['==', [load, i64, ['i64->ptr', act], 144], 0]], [progn, [impl, ['acr-no-reactor', [progn]], [portable, ['if', ['and', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], ['==', ['load-acq', i64, ['i64->ptr', w], 80], 0], ['==', ['load-acq', i64, ['i64->ptr', act], 192], 0], ['<=', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]], ['!=', [call, "rt_acr_reactor_shard_has_waiters", w], 0]], [progn, [store, i64, ['i64->ptr', oa_p], 0, 0], ['call-void', "rt_acr_reactor_poll_shard", w, 0, 0, 1, oa_p], ['let', [[next, i64, [load, i64, ['i64->ptr', oa_p], 0]]], ['if', ['!=', next, 0], ['if', ['and', ['!=', next, act], ['==', ['load-acq', i64, ['i64->ptr', act], 216], 0], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, [store, i64, ['i64->ptr', next], 16, 0], ['call-void', "rt_acr_runq_push_locked", w, next], ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], xa_acr_cl_park_io_switch_form()], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], [store, i64, ['i64->ptr', next], 16, 0], ['call-void', "rt_acr_runq_push_locked", w, next], ['store-rel', i64, ['i64->ptr', w], 0, 0], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [continue]]]], [progn, ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [continue]], ['if', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], [store, i64, ['i64->ptr', ['+', stc, 128080]], 0, 1]]]]]]]]], ['if', ['and', ['==', handed, 0], ['!=', ['load-acq', i64, ['i64->ptr', w], 8], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], ['let', [[next, i64, [load, i64, ['i64->ptr', w], 8]]], ['if', ['and', ['!=', next, 0], ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], ['let', [[nxt, i64, [load, i64, ['i64->ptr', next], 56]]], [store, i64, ['i64->ptr', next], 56, 0], [store, i64, ['i64->ptr', w], 8, nxt], ['call-void', "rt_acr_runq_dec_locked", w, 1], ['if', ['==', nxt, 0], [store, i64, ['i64->ptr', w], 16, 0]], xa_acr_cl_park_io_switch_form()], ['call-void', "rt_spin_unlock", w]]]]], ['if', ['and', ['==', handed, 0], ['>', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]]], ['let', [[next, i64, 0]], xa_acr_cl_pop_top_form(w, next), ['if', ['!=', next, 0], ['if', ['and', ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, xa_acr_cl_push_form(w, next, true), ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], xa_acr_cl_park_io_switch_form()], xa_acr_cl_push_form(w, next, nil)]]]]]]].
+    ['let*', [[stc, i64, [load, i64, ['i64->ptr', w], 48]], [th0, i64, ['load-acq', i64, ['i64->ptr', w], 24]], [slim, i64, ['if', ['or', ['!=', [load, i64, ['i64->ptr', ['+', stc, 126472]], 0], 0], ['and', ['!=', th0, 0], ['!=', ['load-acq', i64, ['i64->ptr', th0], 0], 0]]], 15, 63]]], ['if', ['and', ['==', [load, i64, ['i64->ptr', w], 184], 0], ['<', streak, slim], ['==', [load, i64, ['i64->ptr', act], 144], 0]], [progn, [impl, ['acr-no-reactor', [progn]], [portable, ['if', ['and', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], ['==', ['load-acq', i64, ['i64->ptr', w], 80], 0], ['==', ['load-acq', i64, ['i64->ptr', act], 192], 0], ['<=', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]], ['!=', [call, "rt_acr_reactor_shard_has_waiters", w], 0]], [progn, [store, i64, ['i64->ptr', oa_p], 0, 0], ['call-void', "rt_acr_reactor_poll_shard", w, 0, 0, 1, oa_p], ['let', [[next, i64, [load, i64, ['i64->ptr', oa_p], 0]]], ['if', ['!=', next, 0], ['if', ['and', ['!=', next, act], ['==', ['load-acq', i64, ['i64->ptr', act], 216], 0], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, [store, i64, ['i64->ptr', next], 16, 0], ['call-void', "rt_acr_runq_push_locked", w, next], ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], xa_acr_cl_park_io_switch_form()], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], [store, i64, ['i64->ptr', next], 16, 0], ['call-void', "rt_acr_runq_push_locked", w, next], ['store-rel', i64, ['i64->ptr', w], 0, 0], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [continue]]]], [progn, ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [continue]], ['if', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], [store, i64, ['i64->ptr', ['+', stc, 128080]], 0, 1]]]]]]]]], ['if', ['and', ['==', handed, 0], ['!=', ['load-acq', i64, ['i64->ptr', w], 8], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], ['let', [[next, i64, [load, i64, ['i64->ptr', w], 8]]], ['if', ['and', ['!=', next, 0], ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], ['let', [[nxt, i64, [load, i64, ['i64->ptr', next], 56]], [ql_d, i64, ['-', [load, i64, ['i64->ptr', w], 152], 1]]], [store, i64, ['i64->ptr', next], 56, 0], [store, i64, ['i64->ptr', w], 8, nxt], [store, i64, ['i64->ptr', w], 152, ql_d], ['if', ['==', ql_d, 0], ['if', ['<=', ['load-acq', i64, ['i64->ptr', ['+', stc, 128064]], 0], ['load-acq', i64, ['i64->ptr', ['+', stc, 127936]], 0]], ['store-rel', i64, ['i64->ptr', w], 160, ['+', [load, i64, ['i64->ptr', w], 160], 1]]]], ['if', ['==', nxt, 0], [store, i64, ['i64->ptr', w], 16, 0]], xa_acr_cl_park_io_switch_form()], ['call-void', "rt_spin_unlock", w]]]]], ['if', ['and', ['==', handed, 0], ['>', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]]], ['let', [[next, i64, 0]], xa_acr_cl_pop_top_form(w, next), ['if', ['!=', next, 0], ['if', ['and', ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, xa_acr_cl_push_form(w, next, true), ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], xa_acr_cl_park_io_switch_form()], xa_acr_cl_push_form(w, next, nil)]]]]]]].
 
 %% Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 % local
@@ -933,10 +933,15 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             DataNorm0 = al_nth(5, Vv),
             UserLfuncs = xa_air_mod_funcs(Lmod1),
             URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
-            OptUserRefs0 = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
-                true -> URefs0;
-                false -> xa_rev_prepend(BcloRefs1, URefs0)
-            end,
+            HasStPut = xa_acr_refs_has_p("rt_b_recv_stash_put", URefs0),
+            HasStTake = xa_acr_refs_has_p("rt_b_recv_stash_take", URefs0),
+            OptUserRefs0 = xa_acr_add_stash_opt_refs(
+                URefs0,
+                case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                    true -> URefs0;
+                    false -> xa_rev_prepend(BcloRefs1, URefs0)
+                end
+            ),
             OptUserRefs1 = al_cons("rt_acr_gc_run", OptUserRefs0),
             OptUserRefs = case al_truthy(PreemptP) of
                 true -> al_cons("rt_acr_poll_slow", OptUserRefs1);
@@ -956,7 +961,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             case al_null(al_nth(0, Ver)) of
                 true -> error(("acr-compile: optional AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
                 false ->
-                    URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
+                    URefs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(OptFns, URefs0), nil),
                     AsmRefs = xa_acr_rt_stock_asm_refs(),
                     URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
                         true -> URefs1;
@@ -970,7 +975,19 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
                     Opr = xa_acr_c_compile_opt_fns(OptFns, OptData, MergedLbls, OptDm, Cmod0d, Sst2),
                     CmodOpt = xa_cmod_upd(al_car(Opr), ':code', nil),
                     SstOpt0 = al_cdr(Opr),
-                    AsmLive = xa_acr_shake_asm(AsmNorm, 0, Shaken),
+                    StIr0 = case al_truthy(HasStPut) of
+                        true -> xa_norm_insts([["label", "rt_b_recv_stash_put"], ["jmp", "rt_acr_recv_stash_put"]]);
+                        false -> nil
+                    end,
+                    StIr = case al_truthy(HasStTake) of
+                        true ->
+                            xa_append_fast(
+                                StIr0,
+                                xa_norm_insts([["label", "rt_b_recv_stash_take"], ["jmp", "rt_acr_recv_stash_take"]])
+                            );
+                        false -> StIr0
+                    end,
+                    AsmLive = xa_append_fast(StIr, xa_acr_shake_asm(AsmNorm, 0, Shaken)),
                     SstOpt = case (AsmLive =:= nil orelse AsmLive =:= []) of
                         true -> SstOpt0;
                         false -> xa_stream_add_ir(AsmLive, 4194304, SstOpt0)

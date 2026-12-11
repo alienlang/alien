@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 30 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 30 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -785,14 +785,16 @@ def xa_acr_scan_a64_asm_refs(insts, acc):
             return xa_acr_scan_a64_asm_refs(tail(insts), acc)
 
 # Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+# stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 # local
-def xa_acr_feature_target(target, node_p, reactor_p):
-    if (al_truthy(node_p) and al_truthy(reactor_p)):
+def xa_acr_feature_target(target, node_p, reactor_p, stash_mode):
+    if (al_truthy(node_p) and al_truthy(reactor_p) and al_eq(stash_mode, sym("tracked"))):
         return target
     else:
         td = (xa_tgt_lookup(target) if stringp(target) else target)
         chain = xa_air_rt_target_chain(target)
-        r = (chain if al_truthy(reactor_p) else cons("acr-no-reactor", chain))
+        r0 = (cons("acr-no-recv-stash", chain) if al_eq(stash_mode, sym("none")) else (cons("acr-open-stash", chain) if al_eq(stash_mode, sym("open")) else chain))
+        r = (r0 if al_truthy(reactor_p) else cons("acr-no-reactor", r0))
         return [
             nth(0, td),
             nth(1, td),
@@ -837,6 +839,38 @@ def xa_acr_stock_node_ref_p(refs):
         else None
     )
 
+# Return true iff refs contains string name nm.
+def xa_acr_refs_has_p(nm, refs):
+    return (
+        (True if al_equal(head(refs), nm) else xa_acr_refs_has_p(nm, tail(refs)))
+        if pairp(refs)
+        else None
+    )
+
+# Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+def xa_acr_drop_stash_refs(refs, acc):
+    if (refs is None):
+        return reverse(acc)
+    else:
+        x = head(refs)
+        return xa_acr_drop_stash_refs(tail(refs), (
+            acc
+            if (al_equal(x, "rt_b_recv_stash_put") or al_equal(x, "rt_b_recv_stash_take"))
+            else cons(x, acc)
+        ))
+
+# Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+def xa_acr_add_stash_opt_refs(u_refs, opt_refs):
+    r1 = (
+        cons("rt_acr_recv_stash_put", opt_refs)
+        if al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs))
+        else opt_refs
+    )
+    if al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs)):
+        return cons("rt_acr_recv_stash_take", r1)
+    else:
+        return r1
+
 # Recognize any node routine or remote registration endpoint, even without a node builtin root.
 # local
 def xa_acr_reached_node_p(names):
@@ -856,8 +890,8 @@ def xa_acr_reached_node_p(names):
 # Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 # independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
 # local
-def xa_acr_feature_reach(roots, aliases, bodies, target, node_p, reactor_p):
-    td = xa_acr_feature_target(target, node_p, reactor_p)
+def xa_acr_feature_reach(roots, aliases, bodies, target, node_p, reactor_p, stash_mode):
+    td = xa_acr_feature_target(target, node_p, reactor_p, stash_mode)
     seen = xa_air_rt_raw_worklist(roots, {}, aliases, bodies, td, {})
     node1 = (node_p if al_truthy(node_p) else xa_acr_reached_node_p(map_keys(seen)))
     reactor1 = (
@@ -868,7 +902,7 @@ def xa_acr_feature_reach(roots, aliases, bodies, target, node_p, reactor_p):
     if (al_equal(node1, node_p) and al_equal(reactor1, reactor_p)):
         return cons(seen, td)
     else:
-        return xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1)
+        return xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1, stash_mode)
 
 # Index reactor syscall stubs as graph leaves, so unused assembly does not escape AIR pruning.
 # local
@@ -912,7 +946,9 @@ def xa_acr_shake_opt_bundle(opt_rforms, data_norm, asm_refs, user_refs, fn_lbl_m
     alias_m = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1))
     wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs))
     node_p = (True if pairp(target) else xa_acr_stock_node_ref_p(wl0))
-    reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p)
+    stash_mode = (sym("open") if pairp(target) else (sym("tracked") if (al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", wl0)) or
+        al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", wl0))) else sym("none")))
+    reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p, stash_mode)
     visited = head(reach)
     kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None)
     kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None)

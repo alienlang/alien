@@ -47,7 +47,7 @@
           (values nil 0.0)
           (validate-dashes (cdr xs) (f64+ acc d))))))
 
-  ;; Prepares an even-length dash pattern array as f64-vec per SVG rules (empty if invalid/solid).
+  ;; Prepares an even-length dash pattern array as f64-vec per SVG rules (empty if invalid, zero, or non-finite cycle).
   (def- prepare-dash-vec ((xs (list f64))) -> (values f64-vec i64 f64)
     (if (null xs)
       (values (f64-vec-make 0 0.0) 0 0.0)
@@ -56,10 +56,12 @@
           (values (f64-vec-make 0 0.0) 0 0.0)
           (let* ((n (length xs))
                  (odd (fx= (fxand n 1) 1))
-                 (full (if odd (append xs xs) xs))
-                 (fn (if odd (fxshl n 1) n))
                  (fsum (if odd (f64* 2.0 sum) sum)))
-            (values (f64-vec-from-list full) fn fsum))))))
+            (if (or (not (m/f64-finite? fsum)) (not (f64> fsum 0.0)))
+              (values (f64-vec-make 0 0.0) 0 0.0)
+              (let ((full (if odd (append xs xs) xs))
+                    (fn (if odd (fxshl n 1) n)))
+                (values (f64-vec-from-list full) fn fsum))))))))
 
   ;; Advances initial dash state past normalized offset in [0, cycle).
   (def- init-dash-state ((dv f64-vec) (dn i64) (off f64) (idx i64) (on bool)) -> (values i64 f64 bool)
@@ -367,8 +369,10 @@
              (nsegs (if cl n (fx- n 1))))
         (if (fx<= nsegs 0)
           (dash-all-subs (cdr subs) dv dn cycle doff budget acc)
-          (let* ((norm-off (f64- doff (f64* cycle (m/f64-floor (f64/ doff cycle)))))
-                 (norm-off (if (f64< norm-off 0.0) (f64+ norm-off cycle) norm-off)))
+          (let* ((q (f64/ doff cycle))
+                 (norm0 (if (m/f64-finite? q) (f64- doff (f64* cycle (m/f64-floor q))) 0.0))
+                 (norm1 (if (f64< norm0 0.0) (f64+ norm0 cycle) norm0))
+                 (norm-off (if (and (m/f64-finite? norm1) (not (f64< norm1 0.0)) (f64< norm1 cycle)) norm1 0.0)))
             (bind (didx drem don) (init-dash-state dv dn norm-off 0 t)
               (match (dash-sub-segs (rp/subpath-xs sp) (rp/subpath-ys sp) n nsegs 0
                                     dv dn cycle didx drem don nil nil 0 nil budget)
