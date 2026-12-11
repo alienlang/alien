@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1843,11 +1843,13 @@ def xa_air_ra_ls_loop_u(sorted_ivs, cx, loc_map, active, spills, wst, used: int,
         else:
             return xa_air_ra_lx_step_live_u(iv, s, cands, al_vec_ref(pmask, code), rest, cx, loc_map, active, spills, wst, used, pm)
 
-# Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+# Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+# earlier-spilled intervals whose blocking occupant was later evicted.
 # local
 def xa_air_ra_ls_run(sorted_ivs, cx, target, wst):
     n = al_len(xa_air_ra_tgt_reg_names(target))
-    return xa_air_ra_ls_loop_u(sorted_ivs, cx, {}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n))
+    st = xa_air_ra_ls_loop_u(sorted_ivs, cx, {}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n))
+    return xa_air_ra_lx_refill_spills(sorted_ivs, cx, st)
 
 # Drives the linear-scan allocator across all intervals sorted by start position.
 def xa_air_ra_ls_loop(sorted_ivs, cx, st):
@@ -3133,12 +3135,20 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
 def xa_air_ra_allocate(mfn, target):
     return xa_air_ra_allocate_opts(mfn, target, True)
 
-# True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-# fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+# True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+# fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 def xa_air_ra_remat_imm_p(a, tname):
     if (not pairp(a)):
         return None
     elif al_eq(head(a), sym("imm-nil")):
+        return True
+    elif (al_equal(tname, "x86-64") and
+        (al_eq(head(a), sym("imm-t")) or
+            al_eq(head(a), sym("imm-sym")) or
+            (al_eq(head(a), sym("imm-str")) and
+                pairp(tail(a)) and
+                stringp(nth(1, a)) and
+                al_num_eq(al_len(nth(1, a)), 0)))):
         return True
     elif (al_eq(head(a), sym("imm-i")) and pairp(tail(a)) and numberp(nth(1, a))):
         n = nth(1, a)
@@ -3603,10 +3613,11 @@ def xa_air_ra_remat_presplit(air_fn0, target):
     if ((sc is None) or (not al_truthy(nth(4, sc))) or al_num_eq(al_len(nth(0, sc)), 0)):
         return air_fn
     else:
-        split = xa_air_ra_remat_presplit_keep(
+        split = xa_air_ra_remat_presplit_keep_blks(
             xa_air_ra_remat_sp_split_u(blocks, 0, nb, 0, None, 0, None, 0, nth(2, sc), nth(3, sc), nth(1, sc), {}),
             nth(0, sc),
-            target
+            target,
+            air_fn
         )
         if al_num_eq(al_len(split), 0):
             return air_fn

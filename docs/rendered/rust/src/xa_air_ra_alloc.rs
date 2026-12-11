@@ -2173,11 +2173,13 @@ fn xa_air_ra_ls_loop_u(sorted_ivs: Val, cx: Val, loc_map: Val, active: Val, spil
     }
 }
 
-/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+/// earlier-spilled intervals whose blocking occupant was later evicted.
 // local
 fn xa_air_ra_ls_run(sorted_ivs: Val, cx: Val, target: Val, wst: Val) -> Val {
     let n = xa_air_ra_tgt_reg_names(target).len();
-    xa_air_ra_ls_loop_u(sorted_ivs, cx, HashMap::new(), xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, vec![-1; (n) as usize])
+    let st = xa_air_ra_ls_loop_u(sorted_ivs, cx, HashMap::new(), xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, vec![-1; (n) as usize]);
+    xa_air_ra_lx_refill_spills(sorted_ivs, cx, st)
 }
 
 /// Drives the linear-scan allocator across all intervals sorted by start position.
@@ -3653,12 +3655,20 @@ pub fn xa_air_ra_allocate(mfn: Val, target: Val) -> Val {
     xa_air_ra_allocate_opts(mfn, target, true)
 }
 
-/// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-/// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+/// True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+/// fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 pub fn xa_air_ra_remat_imm_p(a: Val, tname: Val) -> Val {
     if (!pairp(a)) {
         None
     } else if al_eq(head(a), sym("imm-nil")) {
+        true
+    } else if ((tname == "x86-64") &&
+        (al_eq(head(a), sym("imm-t")) ||
+            al_eq(head(a), sym("imm-sym")) ||
+            (al_eq(head(a), sym("imm-str")) &&
+                pairp(tail(a)) &&
+                stringp(nth(1, a)) &&
+                ((nth(1, a)).len() == 0)))) {
         true
     } else if (al_eq(head(a), sym("imm-i")) && pairp(tail(a)) && numberp(nth(1, a))) {
         let n = nth(1, a);
@@ -4190,10 +4200,11 @@ pub fn xa_air_ra_remat_presplit(air_fn0: Val, target: Val) -> Val {
     if (sc.is_none() || (!(al_truthy(&(nth(4, sc))))) || ((nth(0, sc)).len() == 0)) {
         air_fn
     } else {
-        let split = xa_air_ra_remat_presplit_keep(
+        let split = xa_air_ra_remat_presplit_keep_blks(
             xa_air_ra_remat_sp_split_u(blocks, 0, nb, 0, None, 0, None, 0, nth(2, sc), nth(3, sc), nth(1, sc), HashMap::new()),
             nth(0, sc),
-            target
+            target,
+            air_fn
         );
         if (split.len() == 0) {
             air_fn

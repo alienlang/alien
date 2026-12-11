@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,6 +45,14 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -650,6 +658,7 @@ function xaBeX64InsRbpBelowP(ins, limit) {
       case 134n:
       case 135n:
       case 143n:
+      case 245n:
       case 171n:
       {
         return (al_equal(nth(2n, ins), 5n) && (numberp(nth(3n, ins)) && al_bool((nth(3n, ins) < limit))));
@@ -681,6 +690,8 @@ function xaBeX64InsRbpBelowP(ins, limit) {
       case 197n:
       case 210n:
       case 120n:
+      case 246n:
+      case 247n:
       {
         return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
       }
@@ -690,6 +701,7 @@ function xaBeX64InsRbpBelowP(ins, limit) {
       case 188n:
       case 190n:
       case 211n:
+      case 248n:
       {
         return (al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n));
       }
@@ -843,6 +855,7 @@ function xaBeX64RcsCheck(xs, csOffM, hasCall) {
       case 38n:
       case 135n:
       case 143n:
+      case 245n:
       {
         if (((nth(2n, ins) === 5n) && csOffM.has(nth(3n, ins)))) {
           return cons(null, null);
@@ -868,6 +881,8 @@ function xaBeX64RcsCheck(xs, csOffM, hasCall) {
       case 196n:
       case 197n:
       case 120n:
+      case 246n:
+      case 247n:
       {
         if ((nth(2n, ins) === 5n)) {
           return cons(null, null);
@@ -880,6 +895,7 @@ function xaBeX64RcsCheck(xs, csOffM, hasCall) {
       case 45n:
       case 188n:
       case 190n:
+      case 248n:
       case 72n:
       case 73n:
       case 74n:
@@ -955,6 +971,7 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     case 51n:
     case 191n:
     case 71n:
@@ -1122,6 +1139,9 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 42n:
     case 44n:
     case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
     case 56n:
     case 61n:
     case 62n:
@@ -1497,6 +1517,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 77n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return [op, xaBeX64RcsR(nth(1n, ins), remapM), xaBeX64RcsR(nth(2n, ins), remapM), nth(3n, ins)];
     }
@@ -1542,6 +1563,8 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 44n:
     case 187n:
     case 120n:
+    case 246n:
+    case 247n:
     {
       const t4 = tail(tail(tail(tail(ins))));
       if (pairp(t4)) {
@@ -1565,6 +1588,7 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 43n:
     case 45n:
     case 188n:
+    case 248n:
     {
       const t4 = tail(tail(tail(tail(ins))));
       if (pairp(t4)) {
@@ -2038,6 +2062,7 @@ function xaBeX64SwPureInfo(ins, allowGsiP) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return cons(al_wrap((1n << (nth(2n, ins) & 63n))), al_wrap((1n << (nth(1n, ins) & 63n))));
     }
@@ -2047,6 +2072,8 @@ function xaBeX64SwPureInfo(ins, allowGsiP) {
     case 187n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return cons(
         (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))),
@@ -2451,7 +2478,55 @@ function xaBeX64SwPrefixCands(xs, csCopyM, forbidWm, written, candM) {
   }
 }
 
-/** Collect clean direct or 1-hop split early exits, indexing continuations only after a split shape matches. */
+/**
+ * True when `xs` is a cold straight-line noreturn trap body ending in `(9 noreturn-rt) (75)` within `k` ops
+ * and `r11` is dead on entry (never read before overwritten, so `.Lswp_` stack-guard writes to `r11` are safe).
+ */
+function xaBeX64SwTrapBodyP(xs, k, r11DefP) {
+  if (((xs === null) || (k < 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 9n)) {
+      return (
+        al_truthy(xaBeX64GcdNoreturnLblP(nth(1n, ins)))
+          ? (pairp(tail(xs)) && al_equal(head(tail(xs)), [75n]))
+          : null
+      );
+    } else if (((op === 0n) ||
+      (op === 5n) ||
+      (op === 6n) ||
+      (op === 7n) ||
+      (op === 8n) ||
+      (op === 18n) ||
+      (op === 19n) ||
+      (op === 20n) ||
+      (op === 21n) ||
+      (op === 53n) ||
+      (op === 59n) ||
+      (op === 60n))) {
+      return null;
+    } else if (al_truthy(r11DefP)) {
+      return xaBeX64SwTrapBodyP(tail(xs), al_wrap((k - 1n)), true);
+    } else if (((((op === 4n) || (op === 15n) || (op === 16n) || (op === 70n)) && (nth(1n, ins) === 11n)) ||
+      (((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+        (nth(1n, ins) === 11n) &&
+        (!(nth(2n, ins) === 11n))) ||
+      ((op === 163n) && (nth(1n, ins) === 11n) && (nth(2n, ins) === 11n)))) {
+      return xaBeX64SwTrapBodyP(tail(xs), al_wrap((k - 1n)), true);
+    } else {
+      const gm = xaBeX64CcwInsGprMask(ins);
+      if (((gm >= 0n) && ((gm & 2048n) === 0n))) {
+        return xaBeX64SwTrapBodyP(tail(xs), al_wrap((k - 1n)), null);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Collect clean direct, 1-hop split, or cold noreturn trap targets for prefix shrink-wrapping. */
 function xaBeX64SwCollectExits(xs, fullRest, candM, allowEmptyTailP, allowSplitP, tails, m) {
   if ((xs === null)) {
     return m;
@@ -2464,7 +2539,14 @@ function xaBeX64SwCollectExits(xs, fullRest, candM, allowEmptyTailP, allowSplitP
       } else {
         const split = (al_truthy(allowSplitP) ? xaBeX64SwParseSplitExit(tail(xs), 0n, null, allowEmptyTailP) : null);
         if ((split === null)) {
-          return xaBeX64SwCollectExits(tail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, tails, m);
+          const m1 = (
+            (al_truthy(allowSplitP) &&
+              al_truthy(xaBeX64SwTrapBodyP(tail(xs), 16n, null)) &&
+              al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 16n)))
+              ? mapPut(m, nth(1n, ins), sym("trap"))
+              : m
+          );
+          return xaBeX64SwCollectExits(tail(xs), fullRest, candM, allowEmptyTailP, allowSplitP, tails, m1);
         } else {
           const index = ((tails === null) ? xaBeX64SwLocalTails(fullRest, new Map()) : tails);
           const target = (index.get(nth(3n, split)) ?? null);
@@ -2529,13 +2611,19 @@ function xaBeX64SwScanPrefix(xs, cleanExits, csCopyM, sunkMovs, forbidWm, writte
     if ((op === 5n)) {
       const lex = nth(2n, ins);
       const spec = (cleanExits.has(lex) ? (cleanExits.get(lex) ?? null) : null);
-      const built = ((spec === null) ? null : xaBeX64SwBuildStub(spec, csCopyM, forbidWm, sunkMovs, allowEt));
-      if ((built === null)) {
+      if (al_eq(spec, sym("trap"))) {
+        return xaBeX64SwScanPrefix(r1, cleanExits, csCopyM, sunkMovs, forbidWm, written, allowEt, cons([sym("sw-trap"), nth(1n, ins), lex, reverse(sunkMovs)], pfxAcc), best);
+      } else if ((spec === null)) {
         return best;
       } else {
-        const pfx1 = cons([sym("sw-br"), nth(1n, ins), lex, built], pfxAcc);
-        const nbest = (al_truthy(xaBeX64PeepFlagsDeadNextP(r1, null, 16n)) ? [pfx1, r1, reverse(sunkMovs)] : best);
-        return xaBeX64SwScanPrefix(r1, cleanExits, csCopyM, sunkMovs, forbidWm, written, allowEt, pfx1, nbest);
+        const built = xaBeX64SwBuildStub(spec, csCopyM, forbidWm, sunkMovs, allowEt);
+        if ((built === null)) {
+          return best;
+        } else {
+          const pfx1 = cons([sym("sw-br"), nth(1n, ins), lex, built], pfxAcc);
+          const nbest = (al_truthy(xaBeX64PeepFlagsDeadNextP(r1, null, 16n)) ? [pfx1, r1, reverse(sunkMovs)] : best);
+          return xaBeX64SwScanPrefix(r1, cleanExits, csCopyM, sunkMovs, forbidWm, written, allowEt, pfx1, nbest);
+        }
       }
     } else if (((op === 1n) &&
       al_truthy(xaBeX64SwCsRegP(nth(1n, ins))) &&
@@ -2906,15 +2994,29 @@ function xaBeX64SwDropMvclr(xs, acc) {
 }
 
 /**
- * Materialize hoisted prefix `sw-br` entries into fresh frameless local `.Lsw_` direct or split exit stubs
- * (outlining eligible single-value 1-call fast-return split continuations into zero-callee-save `.Lswm_` mini-frames).
+ * Materialize hoisted prefix `sw-br`/`sw-trap` entries into frameless `.Lsw_` exit stubs and deduplicated `.Lswp_`
+ * prologue bridges (outlining eligible single-value 1-call fast-return split continuations into `.Lswm_` mini-frames).
  */
 function xaBeX64SwRewritePfx(xs, pro, rem, airLFn, fr, spillM, svM, useCntM, stubLblM, injM, cmod, pfxAcc, stubsAcc) {
   if ((xs === null)) {
     return [reverse(pfxAcc), reverse(stubsAcc), injM, cmod];
   } else {
     const ins = head(xs);
-    if (al_eq(head(ins), sym("sw-br"))) {
+    if (al_eq(head(ins), sym("sw-trap"))) {
+      const cc = nth(1n, ins);
+      const ltrap = nth(2n, ins);
+      const smovs = nth(3n, ins);
+      const tkey = cons(ltrap, xaListLen(smovs));
+      if (stubLblM.has(tkey)) {
+        return xaBeX64SwRewritePfx(tail(xs), pro, rem, airLFn, fr, spillM, svM, useCntM, stubLblM, injM, cmod, cons([5n, cc, (stubLblM.get(tkey) ?? null)], pfxAcc), stubsAcc);
+      } else {
+        const lp = xaCmodLabel(".Lswp_", cmod);
+        const plbl = head(lp);
+        const cmod1 = tail(lp);
+        const st1 = cons([7n, ltrap], xaRevPrepend(smovs, xaRevPrepend(pro, cons([0n, plbl], stubsAcc))));
+        return xaBeX64SwRewritePfx(tail(xs), pro, rem, airLFn, fr, spillM, svM, useCntM, mapPut(stubLblM, tkey, plbl), injM, cmod1, cons([5n, cc, plbl], pfxAcc), st1);
+      }
+    } else if (al_eq(head(ins), sym("sw-br"))) {
       const cc = nth(1n, ins);
       const lex = nth(2n, ins);
       const built = nth(3n, ins);
@@ -3039,7 +3141,7 @@ function xaBeX64ShrinkWrapEx(ir, airLFn, fr, fnLbl, noguardP, svM, useCntM, cmod
       const forbidWm = (61496n | spillM);
       const candM = xaBeX64SwPrefixCands(rest, new Map(), forbidWm, 0n, null);
       if ((candM === null)) {
-        return cons(ir, cmod);
+        return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
       } else {
         const allowEt = (
           al_truthy(noguardP)
@@ -3058,11 +3160,11 @@ function xaBeX64ShrinkWrapEx(ir, airLFn, fr, fnLbl, noguardP, svM, useCntM, cmod
         const allowSplit = al_bool((xaListLen(pro) <= 16n));
         const cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, new Map());
         if ((al_len(cleanExits) === 0n)) {
-          return cons(ir, cmod);
+          return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
         } else {
           const cut = xaBeX64SwScanPrefix(rest, cleanExits, new Map(), null, forbidWm, 0n, allowEt, null, null);
           if ((cut === null)) {
-            return cons(ir, cmod);
+            return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
           } else {
             const rem = nth(1n, cut);
             const sunkMovs = nth(2n, cut);
@@ -3089,8 +3191,8 @@ function xaBeX64ShrinkWrap(ir, fr, fnLbl, noguardP, cmod) {
 }
 
 /**
- * Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` / `bjoin-m` blocks)
- * Return nil if there is no trailing cold block, so hot blocks do not allocate empty maps.
+ * Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` blocks only;
+ * excludes `bjoin-m` boolean-join blocks so hot paths like `numberp` fixnum joins stay frameless under `cold-call-wrap`).
  */
 function xaBeX64ColdLblSet(ord, blks, bjoinM, blkLblMap, m) {
   if ((ord === null)) {
@@ -3100,10 +3202,7 @@ function xaBeX64ColdLblSet(ord, blks, bjoinM, blkLblMap, m) {
     const blk = xaAirVBlkAt(blks, bid);
     const coldP = (
       (!(bid === 0n))
-        ? al_or(
-          (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null),
-          () => (al_bool((!(bjoinM === null))) && al_bool(bjoinM.has(xaAirBlkName(blk))))
-        )
+        ? (pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null)
         : null
     );
     return xaBeX64ColdLblSet(tail(ord), blks, bjoinM, blkLblMap, (
@@ -3198,11 +3297,11 @@ function xaBeX64ExtJccUsed(xs, tailM, m) {
     return m;
   } else {
     const ins = head(xs);
-    if ((((head(ins) === 5n) || (head(ins) === 6n)) && tailM.has(nth(2n, ins)))) {
-      return xaBeX64ExtJccUsed(tail(xs), tailM, mapPut(m, nth(2n, ins), true));
-    } else {
-      return xaBeX64ExtJccUsed(tail(xs), tailM, m);
-    }
+    return xaBeX64ExtJccUsed(tail(xs), tailM, (
+      (((head(ins) === 5n) || (head(ins) === 6n)) && tailM.has(nth(2n, ins)))
+        ? mapPut(m, nth(2n, ins), true)
+        : m
+    ));
   }
 }
 
@@ -3215,11 +3314,11 @@ function xaBeX64GuardExtTails(xs, guardM, acc) {
     return reverse(acc);
   } else {
     const ins = head(xs);
-    if (((head(ins) === 0n) && guardM.has(nth(1n, ins)))) {
-      return xaBeX64GuardExtTails(tail(xs), guardM, cons([163n, 11n, 11n], cons(ins, acc)));
-    } else {
-      return xaBeX64GuardExtTails(tail(xs), guardM, cons(ins, acc));
-    }
+    return xaBeX64GuardExtTails(tail(xs), guardM, (
+      ((head(ins) === 0n) && guardM.has(nth(1n, ins)))
+        ? cons([163n, 11n, 11n], cons(ins, acc))
+        : cons(ins, acc)
+    ));
   }
 }
 
@@ -3234,9 +3333,8 @@ function xaBeX64FixExtJcc(ir, fr, cmod, strippedP) {
     } else {
       const r1 = xaBeX64FixExtJccLoop(ir, tm, cmod, null);
       const ir1 = head(r1);
-      const cmod1 = tail(r1);
       const gm = xaBeX64ExtJccUsed(ir1, tm, new Map());
-      return cons(((al_len(gm) === 0n) ? ir1 : xaBeX64GuardExtTails(ir1, gm, null)), cmod1);
+      return cons(((al_len(gm) === 0n) ? ir1 : xaBeX64GuardExtTails(ir1, gm, null)), tail(r1));
     }
   }
 }
@@ -3276,10 +3374,50 @@ function xaBeX64CcwEntryMask(gcnt) {
 }
 
 /**
- * Split at the cold boundary only if the hot prefix contains no calls and cannot fall through.
- * Check the last hot instruction on the reversed prefix, before reversing or indexing any labels.
+ * True when a cold-suffix block `xs` has zero calls, touches neither `rsp` nor `rbp` (except canonical epilogue
+ * ops/cs-restores), and ends with an unconditional transfer before the next label (so it stays frameless in `hot-ir`).
  */
-function xaBeX64CcwSplitCold(xs, coldM, acc) {
+// local
+function xaBeX64CcwBlkCallfreeP(xs, lastOp) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      return (
+        al_bool((lastOp === 7n)) ||
+        (al_bool((lastOp === 8n)) || (al_bool((lastOp === 21n)) || al_bool((lastOp === 60n))))
+      );
+    } else if (((op === 21n) ||
+      al_equal(ins, [1n, 4n, 5n]) ||
+      al_equal(ins, [19n, 5n]) ||
+      ((op === 2n) &&
+        (nth(2n, ins) === 5n) &&
+        al_truthy((() => {
+          const d = nth(1n, ins);
+          return (
+            al_bool((d === 3n)) ||
+            (
+              al_bool((d === 12n)) ||
+              (al_bool((d === 13n)) || (al_bool((d === 14n)) || al_bool((d === 15n))))
+            )
+          );
+        })())))) {
+      return xaBeX64CcwBlkCallfreeP(tail(xs), op);
+    } else {
+      const gm = xaBeX64CcwInsGprMask(ins);
+      if (((gm >= 0n) && ((gm & 48n) === 0n))) {
+        return xaBeX64CcwBlkCallfreeP(tail(xs), op);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Split at the first frame-needing cold boundary only if the hot prefix contains no calls and cannot fall through. */
+function xaBeX64CcwSplitColdLoop(xs, coldM, seenCold, acc) {
   if ((xs === null)) {
     return null;
   } else {
@@ -3293,7 +3431,8 @@ function xaBeX64CcwSplitCold(xs, coldM, acc) {
       }
       case 0n:
       {
-        if (coldM.has(nth(1n, ins))) {
+        const sc = (al_truthy(seenCold) ? seenCold : al_bool(coldM.has(nth(1n, ins))));
+        if ((al_truthy(sc) && (!(al_truthy(xaBeX64CcwBlkCallfreeP(tail(xs), -1n)))))) {
           return (
             pairp(acc)
               ? (() => {
@@ -3315,15 +3454,20 @@ function xaBeX64CcwSplitCold(xs, coldM, acc) {
               : null
           );
         } else {
-          return xaBeX64CcwSplitCold(tail(xs), coldM, cons(ins, acc));
+          return xaBeX64CcwSplitColdLoop(tail(xs), coldM, sc, cons(ins, acc));
         }
       }
       default:
       {
-        return xaBeX64CcwSplitCold(tail(xs), coldM, cons(ins, acc));
+        return xaBeX64CcwSplitColdLoop(tail(xs), coldM, seenCold, cons(ins, acc));
       }
     }
   }
+}
+
+/** Backwards-compatible 3-arg wrapper for `xa-be-x64-ccw-split-cold-loop`. */
+function xaBeX64CcwSplitCold(xs, coldM, acc) {
+  return xaBeX64CcwSplitColdLoop(xs, coldM, null, acc);
 }
 
 /**
@@ -3398,7 +3542,7 @@ function xaBeX64CcwSplitPro(xs, phase, preAcc, proAcc, nHdr, csOffs) {
           return null;
         } else {
           const csFwd = reverse(csOffs);
-          if (((!(csFwd === null)) && ((nHdr === 0n) || (nHdr === xaListLen(csFwd))))) {
+          if (((nHdr === 0n) || (nHdr === xaListLen(csFwd)))) {
             return [reverse(preAcc), reverse(proAcc), xs, csFwd];
           } else {
             return null;
@@ -3409,6 +3553,43 @@ function xaBeX64CcwSplitPro(xs, phase, preAcc, proAcc, nHdr, csOffs) {
       {
         return null;
       }
+    }
+  }
+}
+
+/** Prepend `n` nil-slot pushes `(20 7)` onto `acc`. */
+// local
+function xaBeX64CcwPushNils(n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaBeX64CcwPushNils(al_wrap((n - 1n)), cons([20n, 7n], acc));
+  }
+}
+
+/**
+ * Restore a `gcd`-shortened cold prologue `(20 k-cs) ... (12 4 sub)` to full `(20 n-tot) ... (20 7)*extra [(12 4 ns)]`
+ * so `.Lhc_` never sets MIR running-count bit 1024 and `.Lch_` merges cleanly back into frameless hot blocks.
+ */
+// local
+function xaBeX64CcwUnrollGcdPro(xs, nTot, extra, acc) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 20n)) {
+      return xaBeX64CcwUnrollGcdPro(tail(xs), nTot, extra, cons([20n, nTot], acc));
+    } else if (((op === 12n) && (nth(1n, ins) === 4n) && (tail(xs) === null))) {
+      const ns = al_wrap((nth(2n, ins) - al_wrap((8n * extra))));
+      if ((ns < 0n)) {
+        return null;
+      } else {
+        const a1 = xaBeX64CcwPushNils(extra, acc);
+        return reverse(((ns > 0n) ? cons([12n, 4n, ns], a1) : a1));
+      }
+    } else {
+      return xaBeX64CcwUnrollGcdPro(tail(xs), nTot, extra, cons(ins, acc));
     }
   }
 }
@@ -3582,6 +3763,7 @@ function xaBeX64CcwInsGprMask(ins) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -3607,6 +3789,8 @@ function xaBeX64CcwInsGprMask(ins) {
     case 187n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
@@ -3615,6 +3799,7 @@ function xaBeX64CcwInsGprMask(ins) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
@@ -3748,11 +3933,11 @@ function xaBeX64CcwColdFdeadOkP(xs, hcM) {
   if ((xs === null)) {
     return true;
   } else if (((head(head(xs)) === 0n) && hcM.has(nth(1n, head(xs))))) {
-    if (al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 12n))) {
-      return xaBeX64CcwColdFdeadOkP(tail(xs), hcM);
-    } else {
-      return null;
-    }
+    return (
+      al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 12n))
+        ? xaBeX64CcwColdFdeadOkP(tail(xs), hcM)
+        : null
+    );
   } else {
     return xaBeX64CcwColdFdeadOkP(tail(xs), hcM);
   }
@@ -3780,10 +3965,7 @@ function xaBeX64CcwR11DeadP(xs, lvL2b, lvIn, fuel) {
     const op = head(ins);
     if ((op === 21n)) {
       return true;
-    } else if ((op === 0n)) {
-      const bid = (lvL2b.get(nth(1n, ins)) ?? null);
-      return (al_bool((!(bid === null))) && al_bool(((xaBeX64LvGet(lvIn, bid) & 2048n) === 0n)));
-    } else if (((op === 7n) || (op === 8n))) {
+    } else if (((op === 0n) || (op === 7n) || (op === 8n))) {
       const bid = (lvL2b.get(nth(1n, ins)) ?? null);
       return (al_bool((!(bid === null))) && al_bool(((xaBeX64LvGet(lvIn, bid) & 2048n) === 0n)));
     } else if (((op === 5n) || (op === 6n))) {
@@ -3799,7 +3981,13 @@ function xaBeX64CcwR11DeadP(xs, lvL2b, lvIn, fuel) {
       );
     } else if ((((op === 4n) || (op === 15n) || (op === 16n) || (op === 70n)) && (nth(1n, ins) === 11n))) {
       return true;
-    } else if ((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+    } else if ((((op === 1n) ||
+        (op === 2n) ||
+        (op === 14n) ||
+        (op === 38n) ||
+        (op === 135n) ||
+        (op === 143n) ||
+        (op === 245n)) &&
       (nth(1n, ins) === 11n) &&
       (!(nth(2n, ins) === 11n)))) {
       return true;
@@ -4059,14 +4247,9 @@ function xaBeX64CcwBuildHc(tgts, proFrame, csOffs, csRemap, rawOffs, rawRemap, h
     return reverse(acc);
   } else {
     const lc = head(tgts);
-    const blbl = (hcLblM.get(lc) ?? null);
     const bid = (lblToBid.get(lc) ?? null);
     const lr0 = ((bid === null) ? null : xaBeX64LvGet(liveInM, bid));
-    const liveLc = ((lr0 === null) ? 65535n : lr0);
-    const mustLc = (hcR.has(lc) ? (hcM.get(lc) ?? null) : 0n);
-    const a1 = xaRevPrepend(proFrame, cons([0n, blbl], acc));
-    const a2 = xaBeX64CcwHcCsMoves(csOffs, csRemap, liveLc, mustLc, a1);
-    const a3 = xaBeX64CcwHcRawMoves(rawOffs, rawRemap, a2);
+    const a3 = xaBeX64CcwHcRawMoves(rawOffs, rawRemap, xaBeX64CcwHcCsMoves(csOffs, csRemap, ((lr0 === null) ? 65535n : lr0), (hcR.has(lc) ? (hcM.get(lc) ?? null) : 0n), xaRevPrepend(proFrame, cons([0n, (hcLblM.get(lc) ?? null)], acc))));
     return xaBeX64CcwBuildHc(tail(tgts), proFrame, csOffs, csRemap, rawOffs, rawRemap, hcLblM, lblToBid, liveInM, hcR, hcM, cons([7n, lc], a3));
   }
 }
@@ -4078,22 +4261,13 @@ function xaBeX64CcwRwCold(xs, hotLbls, chM, cmod, acc) {
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if ((((op === 5n) || (op === 6n)) && hotLbls.has(nth(2n, ins)))) {
-      const lh = nth(2n, ins);
-      if (chM.has(lh)) {
-        return xaBeX64CcwRwCold(tail(xs), hotLbls, chM, cmod, cons([op, nth(1n, ins), (chM.get(lh) ?? null)], acc));
-      } else {
-        const lp = xaCmodLabel(".Lch_", cmod);
-        return xaBeX64CcwRwCold(tail(xs), hotLbls, mapPut(chM, lh, head(lp)), tail(lp), cons([op, nth(1n, ins), head(lp)], acc));
-      }
-    } else if ((((op === 7n) || (op === 8n)) && hotLbls.has(nth(1n, ins)))) {
-      const lh = nth(1n, ins);
-      if (chM.has(lh)) {
-        return xaBeX64CcwRwCold(tail(xs), hotLbls, chM, cmod, cons([op, (chM.get(lh) ?? null)], acc));
-      } else {
-        const lp = xaCmodLabel(".Lch_", cmod);
-        return xaBeX64CcwRwCold(tail(xs), hotLbls, mapPut(chM, lh, head(lp)), tail(lp), cons([op, head(lp)], acc));
-      }
+    const jccP = (al_bool((op === 5n)) || al_bool((op === 6n)));
+    const lh = (al_truthy(jccP) ? nth(2n, ins) : (((op === 7n) || (op === 8n)) ? nth(1n, ins) : null));
+    if (((!(lh === null)) && hotLbls.has(lh))) {
+      const hasP = al_bool(chM.has(lh));
+      const lp = (al_truthy(hasP) ? cons((chM.get(lh) ?? null), cmod) : xaCmodLabel(".Lch_", cmod));
+      const blbl = head(lp);
+      return xaBeX64CcwRwCold(tail(xs), hotLbls, (al_truthy(hasP) ? chM : mapPut(chM, lh, blbl)), tail(lp), cons((al_truthy(jccP) ? [op, nth(1n, ins), blbl] : [op, blbl]), acc));
     } else {
       return xaBeX64CcwRwCold(tail(xs), hotLbls, chM, cmod, cons(ins, acc));
     }
@@ -4137,11 +4311,120 @@ function xaBeX64CcwBuildCh(lhs, chM, csOffs, csRemap, rawOffs, rawRemap, acc) {
   } else {
     const lh = head(lhs);
     const blbl = (chM.get(lh) ?? null);
-    const a1 = cons([0n, blbl], acc);
-    const a2 = xaBeX64CcwChCsMoves(csOffs, csRemap, a1);
-    const a3 = xaBeX64CcwChRawMoves(rawOffs, rawRemap, a2);
-    const a4 = xaBeX64CcwChRestores(csOffs, a3);
+    const a4 = xaBeX64CcwChRestores(csOffs, xaBeX64CcwChRawMoves(rawOffs, rawRemap, xaBeX64CcwChCsMoves(csOffs, csRemap, cons([0n, blbl], acc))));
     return xaBeX64CcwBuildCh(tail(lhs), chM, csOffs, csRemap, rawOffs, rawRemap, cons([7n, lh], cons([19n, 5n], cons([1n, 4n, 5n], a4))));
+  }
+}
+
+/** Drop running-count `[rbp-8]` header stores `(142 5 -8 _)` from `cold-ir` once `.Lhc_` pushes full `n-tot`. */
+// local
+function xaBeX64CcwStripHdrSt(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    return xaBeX64CcwStripHdrSt(tail(xs), (
+      ((head(ins) === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === -8n))
+        ? acc
+        : cons(ins, acc)
+    ));
+  }
+}
+
+/**
+ * Verify fail-closed that cold-only extra GC slots `[gc-floor .. extra-hi)` in `cold-ir` are never read before
+ * being written in the same straight-line cold block and that every cold `call` has `[rbp-8]` updated to cover them.
+ */
+function xaBeX64CcwColdGcsOkP(xs, gcFloor, extraHi, wrM, maxK, curHdr) {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 7n) || (op === 8n) || (op === 21n) || (op === 75n))) {
+      return xaBeX64CcwColdGcsOkP(tail(xs), gcFloor, extraHi, new Map(), 0n, 0n);
+    } else if (((op === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === -8n) && numberp(nth(3n, ins)))) {
+      return xaBeX64CcwColdGcsOkP(tail(xs), gcFloor, extraHi, wrM, maxK, nth(3n, ins));
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === -8n))) {
+      return null;
+    } else if ((((op === 3n) || (op === 142n)) &&
+      (nth(1n, ins) === 5n) &&
+      (nth(2n, ins) >= gcFloor) &&
+      (nth(2n, ins) < extraHi))) {
+      const off = nth(2n, ins);
+      const k = al_wrap((al_wrap(al_div(al_wrap((0n - off)), 8n)) - 1n));
+      return xaBeX64CcwColdGcsOkP(tail(xs), gcFloor, extraHi, mapPut(wrM, off, true), ((k > maxK) ? k : maxK), curHdr);
+    } else if ((((op === 2n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+      (nth(2n, ins) === 5n) &&
+      (nth(3n, ins) >= gcFloor) &&
+      (nth(3n, ins) < extraHi))) {
+      if (wrM.has(nth(3n, ins))) {
+        return xaBeX64CcwColdGcsOkP(tail(xs), gcFloor, extraHi, wrM, maxK, curHdr);
+      } else {
+        return null;
+      }
+    } else if (((op === 9n) && (maxK > 0n) && (curHdr < maxK))) {
+      return null;
+    } else if (al_truthy((() => {
+      switch (op) {
+        case 14n:
+        {
+          return (
+            al_bool((nth(2n, ins) === 5n)) &&
+            (al_bool((nth(3n, ins) >= gcFloor)) && al_bool((nth(3n, ins) < extraHi)))
+          );
+        }
+        case 39n:
+        case 72n:
+        case 73n:
+        case 74n:
+        case 96n:
+        case 98n:
+        case 115n:
+        case 136n:
+        case 144n:
+        case 151n:
+        {
+          return al_bool((nth(1n, ins) === 5n));
+        }
+        case 81n:
+        case 95n:
+        case 97n:
+        case 114n:
+        {
+          return al_bool((nth(2n, ins) === 5n));
+        }
+        case 40n:
+        case 42n:
+        case 44n:
+        case 120n:
+        case 148n:
+        case 187n:
+        case 196n:
+        case 197n:
+        case 210n:
+        {
+          return (al_bool((nth(2n, ins) === 5n)) || al_bool((nth(3n, ins) === 5n)));
+        }
+        case 41n:
+        case 43n:
+        case 45n:
+        case 188n:
+        case 190n:
+        case 211n:
+        {
+          return (al_bool((nth(1n, ins) === 5n)) || al_bool((nth(2n, ins) === 5n)));
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return null;
+    } else {
+      return xaBeX64CcwColdGcsOkP(tail(xs), gcFloor, extraHi, wrM, maxK, curHdr);
+    }
   }
 }
 
@@ -4149,7 +4432,7 @@ function xaBeX64CcwBuildCh(lhs, chM, csOffs, csRemap, rawOffs, rawRemap, acc) {
  * Cold-call frameless hot-path shrink-wrapping: for functions whose `call` instructions live exclusively in the
  * out-of-line cold suffix (`gcd-cold-m`), remap callee-saved roots and raw slots in the call-free hot path into free
  * caller-saved GPRs, run the hot path 100% frameless, and construct/tear down the canonical counted/uncounted frame
- * strictly on hot<->cold bridge edges.
+ * strictly on hot<->cold bridge edges (supporting zero-CS and cold-safepoint GC save-slot frames).
  */
 function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, hasFpGetP, callArityM, cmod) {
   if (((ir === null) ||
@@ -4162,8 +4445,6 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
     al_truthy(xaBeX64FrHasSimd(fr)) ||
     (xaBeX64FrAllocaBase(fr) < 0n) ||
     pairp(cloSelfVids) ||
-    (al_truthy(xaBeX64FrCountedP(fr)) &&
-      (!(xaBeX64FrNTot(fr) === xaListLen(xaBeX64FrSavedRoots(fr))))) ||
     ((!(airLFn === null)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n)) ||
     al_truthy(xaCmodSandboxP(cmod)))) {
     return cons(ir, cmod);
@@ -4187,10 +4468,27 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
           const proFrame = nth(1n, sp);
           const hotBody = nth(2n, sp);
           const csOffs = nth(3n, sp);
+          const kCs = xaListLen(csOffs);
+          const nTot = xaBeX64FrNTot(fr);
+          const unrollP = (al_truthy(xaBeX64FrCountedP(fr)) ? al_bool((nTot > kCs)) : null);
+          const proUse = (
+            al_truthy(unrollP)
+              ? xaBeX64CcwUnrollGcdPro(proFrame, nTot, al_wrap((nTot - kCs)), null)
+              : proFrame
+          );
           const gcFloor = (
             al_truthy(xaBeX64FrCountedP(fr))
-              ? al_wrap((-8n - al_wrap((8n * xaBeX64FrNTot(fr)))))
-              : al_wrap((-8n - al_wrap((8n * xaListLen(csOffs)))))
+              ? al_wrap((-8n - al_wrap((8n * nTot))))
+              : al_wrap((-8n - al_wrap((8n * kCs))))
+          );
+          const extraGcOk = (
+            (!(proUse === null))
+              ? (
+                (!al_truthy(unrollP))
+                  ? true
+                  : xaBeX64CcwColdGcsOkP(coldIr, gcFloor, al_wrap((-8n - al_wrap((8n * kCs)))), new Map(), 0n, 0n)
+              )
+              : null
           );
           const csSet = xaBeX64CcwCsSet(csOffs, new Map());
           const ec = xaBeX64CcwPeelEntryCopies(hotBody, csSet, new Map());
@@ -4198,7 +4496,11 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
           const hotAfterEc = tail(ec);
           const hotLbls = xaBeX64CcwCollectLbls(hotBody, new Map());
           const coldLbls = xaBeX64CcwCollectLbls(coldIr, new Map());
-          const hs = xaBeX64CcwScanHot(hotAfterEc, csOffs, gcFloor, coldLbls, hotLbls, 0n, new Map(), new Map());
+          const hs = (
+            al_truthy(extraGcOk)
+              ? xaBeX64CcwScanHot(hotAfterEc, csOffs, gcFloor, coldLbls, hotLbls, 0n, new Map(), new Map())
+              : null
+          );
           if (((hs === null) || (al_len(nth(2n, hs)) === 0n))) {
             return cons(ir, cmod);
           } else {
@@ -4236,9 +4538,10 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
                     const hcLblM = head(ha);
                     const cmod1 = tail(ha);
                     const cr = xaBeX64CcwRwCold(coldIr, hotLbls, new Map(), cmod1, null);
-                    const coldRw = nth(0n, cr);
+                    const coldRw0 = nth(0n, cr);
                     const chM = nth(1n, cr);
                     const cmod2 = nth(2n, cr);
+                    const coldRw = (al_truthy(unrollP) ? xaBeX64CcwStripHdrSt(coldRw0, null) : coldRw0);
                     const csAllM = xaBeX64CcwCsMask(csOffs, 0n);
                     const seedCh = xaBeX64CcwDefSeedCh(mapKeys(chM), csAllM, new Map(), new Map(), new Map());
                     const hdefs = xaBeX64CcwDefFix(hotBody, csOffs, csAllM, coldLbls, hotLbls, nth(0n, seedCh), nth(1n, seedCh), nth(2n, seedCh), new Map(), new Map(), new Map(), 16n);
@@ -4247,7 +4550,7 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
                       return cons(ir, cmod);
                     } else {
                       const hotRw = xaBeX64CcwRwHot(hotBody, csOffs, csRemap, rawRemap, hcLblM, lvL2b, lvIn, null);
-                      const hcBr = xaBeX64CcwBuildHc(hcTgts, proFrame, csOffs, csRemap, rawOffs, rawRemap, hcLblM, lvL2b, lvIn, nth(0n, hdefs), nth(1n, hdefs), null);
+                      const hcBr = xaBeX64CcwBuildHc(hcTgts, proUse, csOffs, csRemap, rawOffs, rawRemap, hcLblM, lvL2b, lvIn, nth(0n, hdefs), nth(1n, hdefs), null);
                       const chBr = xaBeX64CcwBuildCh(mapKeys(chM), chM, csOffs, csRemap, rawOffs, rawRemap, null);
                       const outIr = xaAppendFast(prePro, xaAppendFast(hotRw, xaAppendFast(hcBr, xaAppendFast(coldRw, chBr))));
                       return cons(outIr, cmod2);
@@ -4420,6 +4723,7 @@ function xaBeX64CrfAnySpbpP(args, op, p) {
             case 38n:
             case 135n:
             case 143n:
+            case 245n:
             {
               return (al_bool((p === 1n)) || al_bool((p === 2n)));
             }
@@ -4481,6 +4785,8 @@ function xaBeX64CrfAnySpbpP(args, op, p) {
             case 148n:
             case 187n:
             case 190n:
+            case 246n:
+            case 247n:
             {
               return (al_bool((p === 1n)) || (al_bool((p === 2n)) || al_bool((p === 3n))));
             }
@@ -4488,6 +4794,7 @@ function xaBeX64CrfAnySpbpP(args, op, p) {
             case 43n:
             case 45n:
             case 188n:
+            case 248n:
             {
               return (al_bool((p === 1n)) || (al_bool((p === 2n)) || al_bool((p === 3n))));
             }
@@ -4599,6 +4906,7 @@ function xaBeX64CrfArgsCsMask(args, op, p, mask) {
         case 38n:
         case 135n:
         case 143n:
+        case 245n:
         {
           if (((p === 1n) || (p === 2n))) {
             return 1n;
@@ -4672,6 +4980,8 @@ function xaBeX64CrfArgsCsMask(args, op, p, mask) {
         case 148n:
         case 187n:
         case 190n:
+        case 246n:
+        case 247n:
         {
           if (((p === 1n) || (p === 2n) || (p === 3n))) {
             return 1n;
@@ -4683,6 +4993,7 @@ function xaBeX64CrfArgsCsMask(args, op, p, mask) {
         case 43n:
         case 45n:
         case 188n:
+        case 248n:
         {
           if (((p === 1n) || (p === 2n) || (p === 3n))) {
             return 1n;
@@ -5045,7 +5356,8 @@ function xaBeX64PpSkipIndep(r, xs, ltM, fuel, singleRetP, acc) {
         (op === 28n) ||
         (op === 38n) ||
         (op === 135n) ||
-        (op === 143n)) &&
+        (op === 143n) ||
+        (op === 245n)) &&
       (!(head(tail(ins)) === r)) &&
       (!(nth(2n, ins) === r)))) {
       return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
@@ -6152,7 +6464,54 @@ function xaBeX64XsEqP(m, a, b) {
   }
 }
 
-/** True when `(3 5 off r)` precedes `ins` within `fuel` flag/branch-only ops (proving `r` still caches `[rbp+off]`). */
+/**
+ * Collapse `(4/15/16 cr val); (1 t s); (1 s cr); (1 cr t)` (or symmetric `(1 t cr); (1 cr s); (1 s t)`) with dead `t`
+ * into `(1 cr s); (4/15/16 s val)`, eliminating 2-cycle parallel-copy swaps after rematerialized return constants.
+ */
+function xaBeX64LvFoldConstSwap(ins, op, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask) {
+  if ((((op === 4n) || (op === 15n) || (op === 16n)) && pairp(tail(out)) && pairp(tail(tail(out))))) {
+    const cr = nth(1n, ins);
+    const t0 = nth(1n, o0);
+    const s0 = nth(2n, o0);
+    const o1 = nth(1n, out);
+    const o2 = nth(2n, out);
+    const l2 = nth(2n, outLives);
+    const s = (((head(o1) === 1n) &&
+      (head(o2) === 1n) &&
+      (nth(1n, o1) === s0) &&
+      (nth(2n, o1) === cr) &&
+      (nth(1n, o2) === cr) &&
+      (nth(2n, o2) === t0)) ? s0 : (((head(o1) === 1n) &&
+      (head(o2) === 1n) &&
+      (s0 === cr) &&
+      (nth(1n, o1) === cr) &&
+      (nth(1n, o2) === nth(2n, o1)) &&
+      (nth(2n, o2) === t0)) ? nth(2n, o1) : -1n));
+    if (((s >= 0n) &&
+      (!(s === cr)) &&
+      (!(t0 === cr)) &&
+      (!(t0 === s)) &&
+      (!(cr === 4n)) &&
+      (!(cr === 5n)) &&
+      (!(s === 4n)) &&
+      (!(s === 5n)) &&
+      (!(t0 === 4n)) &&
+      (!(t0 === 5n)) &&
+      ((l2 & al_wrap((1n << (t0 & 63n)))) === 0n))) {
+      const n2 = [op, s, nth(2n, ins)];
+      const n1 = [1n, cr, s];
+      const lm = xaBeX64LvStep(n2, l2, lblToBid, liveInM, callArityM, retMask);
+      const nl = xaBeX64LvStep(n1, lm, lblToBid, liveInM, callArityM, retMask);
+      return [rem, nl, cons(n1, cons(n2, tail(tail(tail(out))))), cons(lm, cons(l2, tail(tail(tail(outLives)))))];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when `(3 5 off r)` precedes `ins` within `fuel` non-clobbering ops (proving `r` still caches `[rbp+off]`). */
 // local
 /** @param {bigint} fuel */
 function xaBeX64LvHasPriorSpillP(r, off, rem, fuel) {
@@ -6163,7 +6522,14 @@ function xaBeX64LvHasPriorSpillP(r, off, rem, fuel) {
     const op = head(x);
     if (((op === 3n) && (nth(1n, x) === 5n) && (nth(2n, x) === off) && (nth(3n, x) === r))) {
       return true;
-    } else if (((op === 5n) || (op === 6n) || (op === 10n) || (op === 13n) || (op === 22n) || (op === 28n))) {
+    } else if (((op === 5n) ||
+      (op === 6n) ||
+      (op === 10n) ||
+      (op === 13n) ||
+      (op === 22n) ||
+      (op === 28n) ||
+      (((op === 1n) || (op === 2n) || (op === 4n) || (op === 14n) || (op === 38n) || (op === 135n)) &&
+        (!(nth(1n, x) === r))))) {
       return xaBeX64LvHasPriorSpillP(r, off, tail(rem), al_wrap((fuel - 1n)));
     } else {
       return null;
@@ -6208,7 +6574,7 @@ function xaBeX64LvRwLea(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM
                     (nth(3n, o2) < -8n)
                       ? (
                         (!(nth(1n, o2) === 4n))
-                          ? ((!(nth(1n, o2) === 5n)) ? xaBeX64LvHasPriorSpillP(r, nth(3n, o2), rem, 4n) : null)
+                          ? ((!(nth(1n, o2) === 5n)) ? xaBeX64LvHasPriorSpillP(r, nth(3n, o2), rem, 6n) : null)
                           : null
                       )
                       : null
@@ -6364,6 +6730,7 @@ function xaBeX64XsFrameWrite(ins) {
     case 188n:
     case 190n:
     case 211n:
+    case 248n:
     {
       if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
         return sym("all");
