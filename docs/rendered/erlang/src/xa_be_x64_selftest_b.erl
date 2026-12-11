@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_eb_lifecycle_wrappers/1, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0, xa_be_x64_raw_mv_peep_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_eb_lifecycle_wrappers/1, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0, xa_be_x64_raw_mv_peep_selftest/0, xa_be_x64_noop_tmpsave_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -3091,6 +3091,114 @@ xa_be_x64_raw_mv_peep_selftest() ->
     case al_truthy(Ok) of
         true -> true;
         false -> error("x64 raw-mv peephole/RCS selftest failed")
+    end.
+
+%% Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+%% post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+xa_be_x64_noop_tmpsave_selftest() ->
+    Fr = al_vec([
+        'x64-frame',
+        true,
+        nil,
+        4,
+        0,
+        5,
+        0,
+        nil,
+        nil,
+        al_put(al_put(#{}, 1, -48), 0, -56),
+        -80,
+        -96,
+        -112,
+        -128,
+        144,
+        144,
+        #{},
+        nil,
+        #{},
+        nil,
+        0,
+        0,
+        #{},
+        0,
+        0,
+        #{},
+        nil,
+        0,
+        true
+    ]),
+    IrPos = [[0, "xfn_nts_pos"], [14, 2, 5, -40], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]],
+    OutPos = xa_be_x64_drop_noop_tmpsave(IrPos, Fr, -1000000000, nil),
+    IrWr = [[0, "xfn_nts_wr"], [3, 5, -96, 1], [4, 1, 7], [2, 1, 5, -96], [21]],
+    OutWr = xa_be_x64_drop_noop_tmpsave(IrWr, Fr, -1000000000, nil),
+    IrRd = [[0, "xfn_nts_rd"], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [2, 6, 5, -96], [21]],
+    OutRd = xa_be_x64_drop_noop_tmpsave(IrRd, Fr, -1000000000, nil),
+    IrUe = [
+        [0, "xfn_nts_ue"],
+        [3, 5, -96, 1],
+        [148, 0, 2, 11, 0, 11],
+        [2, 1, 5, -96],
+        [0, 1],
+        [2, 6, 5, -96],
+        [21]
+    ],
+    OutUe = xa_be_x64_drop_noop_tmpsave(IrUe, Fr, -1000000000, nil),
+    IrEsc = [[0, "xfn_nts_esc"], [14, 2, 5, -96], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]],
+    OutEsc = xa_be_x64_drop_noop_tmpsave(IrEsc, Fr, -1000000000, nil),
+    IrDef = [[0, "xfn_nts_def"], [4, 1, 9], [3, 5, -96, 1], [148, 0, 2, 11, 0, 11], [2, 1, 5, -96], [21]],
+    OutDef = xa_be_x64_drop_noop_tmpsave(IrDef, Fr, -1000000000, nil),
+    Ok = case (not al_truthy(xa_be_x64_ir_has_exact_op_p(OutPos, [3, 5, -96, 1]))) of
+        true ->
+            case (not al_truthy(xa_be_x64_ir_has_exact_op_p(OutPos, [2, 1, 5, -96]))) of
+                true ->
+                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutPos, [148, 0, 2, 11, 0, 11])) of
+                        true ->
+                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutWr, [3, 5, -96, 1])) of
+                                true ->
+                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutWr, [2, 1, 5, -96])) of
+                                        true ->
+                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutRd, [3, 5, -96, 1])) of
+                                                true ->
+                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutRd, [2, 1, 5, -96])) of
+                                                        true ->
+                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutUe, [3, 5, -96, 1])) of
+                                                                true ->
+                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutUe, [2, 1, 5, -96])) of
+                                                                        true ->
+                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutEsc, [3, 5, -96, 1])) of
+                                                                                true ->
+                                                                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutEsc, [2, 1, 5, -96])) of
+                                                                                        true ->
+                                                                                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutDef, [3, 5, -96, 1])) of
+                                                                                                true ->
+                                                                                                    xa_be_x64_ir_has_exact_op_p(OutDef, [2, 1, 5, -96]);
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> true;
+        false -> error("x64 noop-tmpsave selftest failed")
     end.
 
 %% Alien semantics helpers

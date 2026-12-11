@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4249,6 +4249,26 @@ func xaBeA64PeepTdScanT(xs any, br any, tgt any, seqS any, ljoin any, rem any, t
 	}
 }
 
+// True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+// (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+// local
+func xaBeA64PeepTdSNoX1617UeP(xs any, defd any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		ud := xaBeA64PeepLiveUd(ins, 477630463, 477626369, nil)
+		u := (ud & 536870911)
+		d := func() any { if alEq(op, alSym("movk")) { return xaBeA64PeepGbit(nth(1, ins)) }; return alShr(ud, 29) }()
+		if ((ud == 536870911) || (!(((u & (defd ^ 536870911)) & 196608) == 0))) {
+			return nil
+		} else {
+			return xaBeA64PeepTdSNoX1617UeP(alTail(xs), (defd | d))
+		}
+	}
+}
+
 // Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 // `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 func xaBeA64PeepFoldTailDiamond(br any, r1 any, tgt any, refM any, backM any) any {
@@ -4260,7 +4280,7 @@ func xaBeA64PeepFoldTailDiamond(br any, r1 any, tgt any, refM any, backM any) an
 		return nil
 	} else {
 		sp := xaBeA64PeepTdTakeS(r1, tgt, 4, nil)
-		if (sp == nil) {
+		if ((sp == nil) || (!(alTruthy(xaBeA64PeepTdSNoX1617UeP(nth(0, sp), 0))))) {
 			return nil
 		} else {
 			return xaBeA64PeepTdScanT(nth(2, sp), br, tgt, nth(0, sp), nth(1, sp), 6, nil)

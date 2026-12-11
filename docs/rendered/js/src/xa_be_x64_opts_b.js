@@ -618,7 +618,8 @@ function xaBeX64PeepholeSvEx(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, c
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
     const p4 = xaBeX64DeadMvClear(p3h, fr, svM);
     const p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin);
-    return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP);
+    const p4n = xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP);
+    return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP);
   }
 }
 

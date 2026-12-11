@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1617,6 +1617,583 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return true;
   } else {
     return xa_be_x64_dss_any_dead_p(al_tail(xs), gc_floor, safe_slot_min, used_m);
+  }
+}
+
+/// Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_kill_ov(auto ks, auto d, auto w, auto sm) {
+  if (al_is_null(ks)) {
+    return sm;
+  } else {
+    const auto off = al_head(ks);
+    return xa_be_x64_nts_kill_ov(
+      al_tail(ks),
+      d,
+      w,
+      al_if(((d < al_fx_add(off, int64_t{8})) && (off < al_fx_add(d, w))), [&]() { return al_del(sm, off); }, [&]() { return sm; })
+    );
+  }
+}
+
+/// Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+/// escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_scan(auto xs, auto gc_floor, auto safe_m, auto wr_m) {
+  if (al_is_null(xs) || (al_len(safe_m) == int64_t{0})) {
+    return safe_m;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    const auto xar_case_k = op;
+    if (al_is_int(xar_case_k)) {
+      switch (al_int(xar_case_k)) {
+        case int64_t{0}:
+        case int64_t{7}:
+        case int64_t{8}:
+        case int64_t{21}:
+        case int64_t{60}:
+        case int64_t{75}:
+        {
+          return xa_be_x64_nts_scan(r1, gc_floor, safe_m, AlMap{});
+        }
+        case int64_t{1}:
+        {
+          if (((al_nth(int64_t{2}, ins) == int64_t{5}) && (!(al_nth(int64_t{1}, ins) == int64_t{4}))) ||
+            ((al_nth(int64_t{2}, ins) == int64_t{4}) && (!(al_nth(int64_t{1}, ins) == int64_t{5})))) {
+            return AlMap{};
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{3}:
+        case int64_t{142}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            const auto d = al_nth(int64_t{2}, ins);
+            if (((d & int64_t{7}) == int64_t{0}) && al_has(safe_m, d)) {
+              return xa_be_x64_nts_scan(r1, gc_floor, safe_m, al_put(wr_m, d, true));
+            } else {
+              return xa_be_x64_nts_scan(
+                r1,
+                gc_floor,
+                xa_be_x64_nts_kill_ov(al_map_keys(safe_m), d, int64_t{8}, safe_m),
+                wr_m
+              );
+            }
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{2}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            const auto d = al_nth(int64_t{3}, ins);
+            if (!((d & int64_t{7}) == int64_t{0})) {
+              return xa_be_x64_nts_scan(
+                r1,
+                gc_floor,
+                xa_be_x64_nts_kill_ov(al_map_keys(safe_m), d, int64_t{8}, safe_m),
+                wr_m
+              );
+            } else if (al_has(safe_m, d) && (!(al_has(wr_m, d)))) {
+              return xa_be_x64_nts_scan(r1, gc_floor, al_del(safe_m, d), wr_m);
+            } else {
+              return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+            }
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{38}:
+        case int64_t{95}:
+        case int64_t{114}:
+        case int64_t{135}:
+        case int64_t{143}:
+        case int64_t{245}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{3}, ins), int64_t{8}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{39}:
+        case int64_t{96}:
+        case int64_t{115}:
+        case int64_t{136}:
+        case int64_t{144}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{2}, ins), int64_t{8}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{81}:
+        case int64_t{97}:
+        case int64_t{111}:
+        case int64_t{126}:
+        case int64_t{134}:
+        case int64_t{171}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{3}, ins), int64_t{16}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{98}:
+        case int64_t{151}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{2}, ins), int64_t{16}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{106}:
+        case int64_t{121}:
+        case int64_t{127}:
+        {
+          if (al_nth(int64_t{2}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{3}, ins), int64_t{32}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{107}:
+        case int64_t{122}:
+        case int64_t{128}:
+        {
+          if (al_nth(int64_t{1}, ins) == int64_t{5}) {
+            return xa_be_x64_nts_scan(
+              r1,
+              gc_floor,
+              xa_be_x64_nts_kill_ov(al_map_keys(safe_m), al_nth(int64_t{2}, ins), int64_t{32}, safe_m),
+              wr_m
+            );
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{14}:
+        {
+          if ((al_nth(int64_t{2}, ins) == int64_t{4}) ||
+            ((al_nth(int64_t{2}, ins) == int64_t{5}) &&
+              ((!(al_is_int(al_nth(int64_t{3}, ins)))) || (al_nth(int64_t{3}, ins) < gc_floor)))) {
+            return AlMap{};
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{148}:
+        {
+          if ((al_nth(int64_t{2}, ins) == int64_t{5}) ||
+            (al_nth(int64_t{3}, ins) == int64_t{5}) ||
+            (al_nth(int64_t{2}, ins) == int64_t{4})) {
+            return AlMap{};
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{40}:
+        case int64_t{42}:
+        case int64_t{44}:
+        case int64_t{120}:
+        case int64_t{187}:
+        case int64_t{196}:
+        case int64_t{197}:
+        case int64_t{210}:
+        case int64_t{246}:
+        case int64_t{247}:
+        {
+          if ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5})) {
+            return AlMap{};
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        case int64_t{41}:
+        case int64_t{43}:
+        case int64_t{45}:
+        case int64_t{72}:
+        case int64_t{73}:
+        case int64_t{74}:
+        case int64_t{188}:
+        case int64_t{190}:
+        case int64_t{211}:
+        case int64_t{248}:
+        {
+          if ((al_nth(int64_t{1}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{5})) {
+            return AlMap{};
+          } else {
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+          }
+        }
+        default: break;
+      }
+    }
+    return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m);
+  }
+}
+
+/// True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+/// nor reads/writes `[rbp+off]` nor transfers control.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_mid_ok_p(auto ins, auto off, auto r) {
+  const auto op = al_head(ins);
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{10}:
+      case int64_t{13}:
+      case int64_t{22}:
+      case int64_t{28}:
+      case int64_t{50}:
+      case int64_t{51}:
+      case int64_t{79}:
+      case int64_t{94}:
+      case int64_t{95}:
+      case int64_t{114}:
+      case int64_t{152}:
+      case int64_t{168}:
+      case int64_t{191}:
+      {
+        return true;
+      }
+      case int64_t{96}:
+      case int64_t{115}:
+      {
+        return (!(al_nth(int64_t{1}, ins) == int64_t{5}));
+      }
+      case int64_t{1}:
+      case int64_t{4}:
+      case int64_t{11}:
+      case int64_t{12}:
+      case int64_t{14}:
+      case int64_t{15}:
+      case int64_t{16}:
+      case int64_t{23}:
+      case int64_t{24}:
+      case int64_t{25}:
+      case int64_t{26}:
+      case int64_t{27}:
+      case int64_t{31}:
+      case int64_t{32}:
+      case int64_t{33}:
+      case int64_t{34}:
+      case int64_t{35}:
+      case int64_t{36}:
+      case int64_t{37}:
+      case int64_t{38}:
+      case int64_t{40}:
+      case int64_t{42}:
+      case int64_t{44}:
+      case int64_t{56}:
+      case int64_t{61}:
+      case int64_t{62}:
+      case int64_t{69}:
+      case int64_t{70}:
+      case int64_t{77}:
+      case int64_t{78}:
+      case int64_t{120}:
+      case int64_t{135}:
+      case int64_t{137}:
+      case int64_t{138}:
+      case int64_t{139}:
+      case int64_t{141}:
+      case int64_t{143}:
+      case int64_t{148}:
+      case int64_t{163}:
+      case int64_t{183}:
+      case int64_t{187}:
+      case int64_t{189}:
+      case int64_t{207}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
+      {
+        const auto d = al_nth(int64_t{1}, ins);
+        return ((!(d == r)) && (!(d == int64_t{5})));
+      }
+      case int64_t{2}:
+      {
+        const auto d = al_nth(int64_t{1}, ins);
+        return ((!(d == r)) &&
+          (!(d == int64_t{5})) &&
+          ((!(al_nth(int64_t{2}, ins) == int64_t{5})) || (!(al_nth(int64_t{3}, ins) == off))));
+      }
+      case int64_t{76}:
+      case int64_t{140}:
+      case int64_t{145}:
+      {
+        const auto d = al_nth(int64_t{2}, ins);
+        return ((!(d == r)) && (!(d == int64_t{5})));
+      }
+      default: break;
+    }
+  }
+  return nullptr;
+}
+
+/// True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_after_dead_p(auto off, auto xs, auto fuel) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (fuel <= int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{0}) ||
+      (op == int64_t{7}) ||
+      (op == int64_t{8}) ||
+      (op == int64_t{21}) ||
+      (op == int64_t{60}) ||
+      (op == int64_t{75})) {
+      return true;
+    } else if (((op == int64_t{3}) || (op == int64_t{142})) &&
+      (al_nth(int64_t{1}, ins) == int64_t{5}) &&
+      (al_nth(int64_t{2}, ins) == off)) {
+      return true;
+    } else if ((op == int64_t{2}) &&
+      (al_nth(int64_t{2}, ins) == int64_t{5}) &&
+      (al_nth(int64_t{3}, ins) == off)) {
+      return nullptr;
+    } else {
+      return xa_be_x64_nts_after_dead_p(off, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
+    }
+  }
+}
+
+/// Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_match(auto xs, auto off, auto r, auto rem, auto rev_mid) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ins = al_head(xs);
+    return ((al_head(ins) == int64_t{2}) &&
+      (al_nth(int64_t{1}, ins) == r) &&
+      (al_nth(int64_t{2}, ins) == int64_t{5}) &&
+      (al_nth(int64_t{3}, ins) == off));
+  }())) {
+    if (al_truthy(xa_be_x64_nts_after_dead_p(off, al_tail(xs), int64_t{64}))) {
+      return al_cons(al_reverse(rev_mid), al_tail(xs));
+    } else {
+      return nullptr;
+    }
+  } else if ((rem <= int64_t{0}) || (!(al_truthy(xa_be_x64_nts_mid_ok_p(al_head(xs), off, r))))) {
+    return nullptr;
+  } else {
+    return xa_be_x64_nts_match(
+      al_tail(xs),
+      off,
+      r,
+      al_fx_sub(rem, int64_t{1}),
+      al_cons(al_head(xs), rev_mid)
+    );
+  }
+}
+
+/// Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_def_bit(auto ins) {
+  const auto op = al_head(ins);
+  const auto xar_case_k = op;
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{1}:
+      case int64_t{2}:
+      case int64_t{4}:
+      case int64_t{11}:
+      case int64_t{12}:
+      case int64_t{14}:
+      case int64_t{15}:
+      case int64_t{16}:
+      case int64_t{19}:
+      case int64_t{23}:
+      case int64_t{24}:
+      case int64_t{25}:
+      case int64_t{26}:
+      case int64_t{27}:
+      case int64_t{29}:
+      case int64_t{30}:
+      case int64_t{31}:
+      case int64_t{32}:
+      case int64_t{33}:
+      case int64_t{34}:
+      case int64_t{35}:
+      case int64_t{36}:
+      case int64_t{37}:
+      case int64_t{38}:
+      case int64_t{40}:
+      case int64_t{42}:
+      case int64_t{44}:
+      case int64_t{56}:
+      case int64_t{57}:
+      case int64_t{58}:
+      case int64_t{61}:
+      case int64_t{62}:
+      case int64_t{67}:
+      case int64_t{69}:
+      case int64_t{70}:
+      case int64_t{77}:
+      case int64_t{78}:
+      case int64_t{80}:
+      case int64_t{84}:
+      case int64_t{93}:
+      case int64_t{120}:
+      case int64_t{132}:
+      case int64_t{135}:
+      case int64_t{137}:
+      case int64_t{138}:
+      case int64_t{139}:
+      case int64_t{141}:
+      case int64_t{143}:
+      case int64_t{148}:
+      case int64_t{163}:
+      case int64_t{183}:
+      case int64_t{187}:
+      case int64_t{189}:
+      case int64_t{207}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
+      {
+        const auto d = al_nth(int64_t{1}, ins);
+        if (al_is_int(d) && (d >= int64_t{0}) && (d <= int64_t{15})) {
+          return al_shl(int64_t{1}, d);
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{76}:
+      case int64_t{140}:
+      case int64_t{145}:
+      {
+        const auto d = al_nth(int64_t{2}, ins);
+        if (al_is_int(d) && (d >= int64_t{0}) && (d <= int64_t{15})) {
+          return al_shl(int64_t{1}, d);
+        } else {
+          return int64_t{0};
+        }
+      }
+      case int64_t{9}:
+      case int64_t{59}:
+      {
+        return int64_t{1};
+      }
+      default: break;
+    }
+  }
+  return int64_t{0};
+}
+
+/// Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+/// defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_rw(auto xs, auto safe_m, auto def_m, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    if ((al_head(ins) == int64_t{3}) &&
+      (al_nth(int64_t{1}, ins) == int64_t{5}) &&
+      al_has(safe_m, al_nth(int64_t{2}, ins)) &&
+      (!(al_nth(int64_t{3}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{3}, ins) == int64_t{5})) &&
+      ((def_m & al_shl(int64_t{1}, al_nth(int64_t{3}, ins))) == int64_t{0})) {
+      const auto hit = xa_be_x64_nts_match(
+        al_tail(xs),
+        al_nth(int64_t{2}, ins),
+        al_nth(int64_t{3}, ins),
+        int64_t{16},
+        nullptr
+      );
+      if (al_is_null(hit)) {
+        return xa_be_x64_nts_rw(al_tail(xs), safe_m, def_m, al_cons(ins, acc));
+      } else {
+        return xa_be_x64_nts_rw(al_tail(hit), safe_m, def_m, xa_rev_prepend(al_head(hit), acc));
+      }
+    } else {
+      return xa_be_x64_nts_rw(
+        al_tail(xs),
+        safe_m,
+        (def_m | xa_be_x64_nts_def_bit(ins)),
+        al_cons(ins, acc)
+      );
+    }
+  }
+}
+
+/// Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+// local
+[[nodiscard]] AlVal xa_be_x64_nts_add_slot(auto m, auto off, auto gc_floor, auto safe_slot_min) {
+  if (al_is_int(off) &&
+    (off < gc_floor) &&
+    (off >= safe_slot_min) &&
+    ((off & int64_t{7}) == int64_t{0})) {
+    return al_put(m, off, true);
+  } else {
+    return m;
+  }
+}
+
+/// Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+/// never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+/// uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+[[nodiscard]] AlVal xa_be_x64_drop_noop_tmpsave(auto ir, auto fr, auto safe_slot_min, auto has_fp_get_p) {
+  const auto gc_floor = al_if(al_truthy(xa_be_x64_fr_counted_p(fr)), [&]() { return al_fx_sub(int64_t{-8}, al_fx_mul(int64_t{8}, xa_be_x64_fr_n_tot(fr))); }, [&]() { return int64_t{-8}; });
+  if (al_is_null(ir) ||
+    al_truthy(has_fp_get_p) ||
+    al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
+    (safe_slot_min >= gc_floor) ||
+    (al_fx_sub(int64_t{0}, xa_be_x64_fr_tot_bytes(fr)) >= gc_floor)) {
+    return ir;
+  } else {
+    const auto m0 = xa_be_x64_nts_add_slot(AlMap{}, xa_be_x64_fr_tmp0(fr), gc_floor, safe_slot_min);
+    const auto m1 = xa_be_x64_nts_add_slot(m0, xa_be_x64_fr_tmp1(fr), gc_floor, safe_slot_min);
+    const auto m2 = xa_be_x64_nts_add_slot(m1, xa_be_x64_fr_tmp2(fr), gc_floor, safe_slot_min);
+    const auto m3 = xa_be_x64_nts_add_slot(m2, xa_be_x64_fr_tmp3(fr), gc_floor, safe_slot_min);
+    if (al_len(m3) == int64_t{0}) {
+      return ir;
+    } else {
+      const auto safe_m = xa_be_x64_nts_scan(ir, gc_floor, m3, AlMap{});
+      if (al_len(safe_m) == int64_t{0}) {
+        return ir;
+      } else {
+        return xa_be_x64_nts_rw(ir, safe_m, int64_t{0}, nullptr);
+      }
+    }
   }
 }
 

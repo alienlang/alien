@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -907,6 +907,518 @@ export function xaBeX64DssAnyDeadP(xs: unknown, gcFloor: unknown, safeSlotMin: u
     return true;
   } else {
     return xaBeX64DssAnyDeadP(tail(xs), gcFloor, safeSlotMin, usedM);
+  }
+}
+
+/** Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`. */
+// local
+function xaBeX64NtsKillOv(ks: unknown, d: unknown, w: unknown, sm: unknown): unknown {
+  if ((ks === null)) {
+    return sm;
+  } else {
+    const off = head(ks);
+    return xaBeX64NtsKillOv(tail(ks), d, w, (((d < al_wrap((off + 8n))) && (off < al_wrap((d + w)))) ? mapDel(sm, off) : sm));
+  }
+}
+
+/**
+ * Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+ * escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+ */
+// local
+function xaBeX64NtsScan(xs: unknown, gcFloor: unknown, safeM: unknown, wrM: unknown): unknown {
+  if (((xs === null) || (al_len(safeM) === 0n))) {
+    return safeM;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    switch (op) {
+      case 0n:
+      case 7n:
+      case 8n:
+      case 21n:
+      case 60n:
+      case 75n:
+      {
+        return xaBeX64NtsScan(r1, gcFloor, safeM, new Map());
+      }
+      case 1n:
+      {
+        if ((((nth(2n, ins) === 5n) && (!(nth(1n, ins) === 4n))) ||
+          ((nth(2n, ins) === 4n) && (!(nth(1n, ins) === 5n))))) {
+          return new Map();
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 3n:
+      case 142n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          const d = nth(2n, ins);
+          if ((((d & 7n) === 0n) && safeM.has(d))) {
+            return xaBeX64NtsScan(r1, gcFloor, safeM, mapPut(wrM, d, true));
+          } else {
+            return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), d, 8n, safeM), wrM);
+          }
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 2n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          const d = nth(3n, ins);
+          if ((!((d & 7n) === 0n))) {
+            return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), d, 8n, safeM), wrM);
+          } else if ((safeM.has(d) && (!wrM.has(d)))) {
+            return xaBeX64NtsScan(r1, gcFloor, mapDel(safeM, d), wrM);
+          } else {
+            return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+          }
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 38n:
+      case 95n:
+      case 114n:
+      case 135n:
+      case 143n:
+      case 245n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3n, ins), 8n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 39n:
+      case 96n:
+      case 115n:
+      case 136n:
+      case 144n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2n, ins), 8n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 81n:
+      case 97n:
+      case 111n:
+      case 126n:
+      case 134n:
+      case 171n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3n, ins), 16n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 98n:
+      case 151n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2n, ins), 16n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 106n:
+      case 121n:
+      case 127n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3n, ins), 32n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 107n:
+      case 122n:
+      case 128n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2n, ins), 32n, safeM), wrM);
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 14n:
+      {
+        if (((nth(2n, ins) === 4n) ||
+          ((nth(2n, ins) === 5n) && ((!(numberp(nth(3n, ins)))) || (nth(3n, ins) < gcFloor))))) {
+          return new Map();
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 148n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n) || (nth(2n, ins) === 4n))) {
+          return new Map();
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 40n:
+      case 42n:
+      case 44n:
+      case 120n:
+      case 187n:
+      case 196n:
+      case 197n:
+      case 210n:
+      case 246n:
+      case 247n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
+          return new Map();
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      case 41n:
+      case 43n:
+      case 45n:
+      case 72n:
+      case 73n:
+      case 74n:
+      case 188n:
+      case 190n:
+      case 211n:
+      case 248n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+          return new Map();
+        } else {
+          return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+        }
+      }
+      default:
+      {
+        return xaBeX64NtsScan(r1, gcFloor, safeM, wrM);
+      }
+    }
+  }
+}
+
+/**
+ * True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+ * nor reads/writes `[rbp+off]` nor transfers control.
+ */
+// local
+function xaBeX64NtsMidOkP(ins: unknown, off: unknown, r: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case 10n:
+    case 13n:
+    case 22n:
+    case 28n:
+    case 50n:
+    case 51n:
+    case 79n:
+    case 94n:
+    case 95n:
+    case 114n:
+    case 152n:
+    case 168n:
+    case 191n:
+    {
+      return true;
+    }
+    case 96n:
+    case 115n:
+    {
+      return al_bool((!(nth(1n, ins) === 5n)));
+    }
+    case 1n:
+    case 4n:
+    case 11n:
+    case 12n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 56n:
+    case 61n:
+    case 62n:
+    case 69n:
+    case 70n:
+    case 77n:
+    case 78n:
+    case 120n:
+    case 135n:
+    case 137n:
+    case 138n:
+    case 139n:
+    case 141n:
+    case 143n:
+    case 148n:
+    case 163n:
+    case 183n:
+    case 187n:
+    case 189n:
+    case 207n:
+    case 245n:
+    case 246n:
+    case 247n:
+    {
+      const d = nth(1n, ins);
+      return (al_bool((!(d === r))) && al_bool((!(d === 5n))));
+    }
+    case 2n:
+    {
+      const d = nth(1n, ins);
+      return (
+        al_bool((!(d === r))) &&
+        (
+          al_bool((!(d === 5n))) &&
+          (al_bool((!(nth(2n, ins) === 5n))) || al_bool((!(nth(3n, ins) === off))))
+        )
+      );
+    }
+    case 76n:
+    case 140n:
+    case 145n:
+    {
+      const d = nth(2n, ins);
+      return (al_bool((!(d === r))) && al_bool((!(d === 5n))));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`. */
+// local
+function xaBeX64NtsAfterDeadP(off: unknown, xs: unknown, fuel: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 7n) || (op === 8n) || (op === 21n) || (op === 60n) || (op === 75n))) {
+      return true;
+    } else if ((((op === 3n) || (op === 142n)) && (nth(1n, ins) === 5n) && (nth(2n, ins) === off))) {
+      return true;
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && (nth(3n, ins) === off))) {
+      return null;
+    } else {
+      return xaBeX64NtsAfterDeadP(off, tail(xs), al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload. */
+// local
+function xaBeX64NtsMatch(xs: unknown, off: unknown, r: unknown, rem: unknown, revMid: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const ins = head(xs);
+    return (
+      al_bool((head(ins) === 2n)) &&
+      (
+        al_bool((nth(1n, ins) === r)) &&
+        (al_bool((nth(2n, ins) === 5n)) && al_bool((nth(3n, ins) === off)))
+      )
+    );
+  })())) {
+    if (al_truthy(xaBeX64NtsAfterDeadP(off, tail(xs), 64n))) {
+      return cons(reverse(revMid), tail(xs));
+    } else {
+      return null;
+    }
+  } else if (((rem <= 0n) || (!(al_truthy(xaBeX64NtsMidOkP(head(xs), off, r)))))) {
+    return null;
+  } else {
+    return xaBeX64NtsMatch(tail(xs), off, r, al_wrap((rem - 1n)), cons(head(xs), revMid));
+  }
+}
+
+/** Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function). */
+// local
+function xaBeX64NtsDefBit(ins: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case 1n:
+    case 2n:
+    case 4n:
+    case 11n:
+    case 12n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 19n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 29n:
+    case 30n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 56n:
+    case 57n:
+    case 58n:
+    case 61n:
+    case 62n:
+    case 67n:
+    case 69n:
+    case 70n:
+    case 77n:
+    case 78n:
+    case 80n:
+    case 84n:
+    case 93n:
+    case 120n:
+    case 132n:
+    case 135n:
+    case 137n:
+    case 138n:
+    case 139n:
+    case 141n:
+    case 143n:
+    case 148n:
+    case 163n:
+    case 183n:
+    case 187n:
+    case 189n:
+    case 207n:
+    case 245n:
+    case 246n:
+    case 247n:
+    {
+      const d = nth(1n, ins);
+      if ((numberp(d) && (d >= 0n) && (d <= 15n))) {
+        return al_wrap((1n << (d & 63n)));
+      } else {
+        return 0n;
+      }
+    }
+    case 76n:
+    case 140n:
+    case 145n:
+    {
+      const d = nth(2n, ins);
+      if ((numberp(d) && (d >= 0n) && (d <= 15n))) {
+        return al_wrap((1n << (d & 63n)));
+      } else {
+        return 0n;
+      }
+    }
+    case 9n:
+    case 59n:
+    {
+      return 1n;
+    }
+    default:
+    {
+      return 0n;
+    }
+  }
+}
+
+/**
+ * Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+ * defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+ */
+// local
+function xaBeX64NtsRw(xs: unknown, safeM: unknown, defM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    if (((head(ins) === 3n) &&
+      (nth(1n, ins) === 5n) &&
+      safeM.has(nth(2n, ins)) &&
+      (!(nth(3n, ins) === 4n)) &&
+      (!(nth(3n, ins) === 5n)) &&
+      ((defM & al_wrap((1n << (nth(3n, ins) & 63n)))) === 0n))) {
+      const hit = xaBeX64NtsMatch(tail(xs), nth(2n, ins), nth(3n, ins), 16n, null);
+      if ((hit === null)) {
+        return xaBeX64NtsRw(tail(xs), safeM, defM, cons(ins, acc));
+      } else {
+        return xaBeX64NtsRw(tail(hit), safeM, defM, xaRevPrepend(head(hit), acc));
+      }
+    } else {
+      return xaBeX64NtsRw(tail(xs), safeM, (defM | xaBeX64NtsDefBit(ins)), cons(ins, acc));
+    }
+  }
+}
+
+/** Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`. */
+// local
+function xaBeX64NtsAddSlot(m: unknown, off: unknown, gcFloor: unknown, safeSlotMin: unknown): unknown {
+  if ((numberp(off) && (off < gcFloor) && (off >= safeSlotMin) && ((off & 7n) === 0n))) {
+    return mapPut(m, off, true);
+  } else {
+    return m;
+  }
+}
+
+/**
+ * Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+ * never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+ * uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+ */
+export function xaBeX64DropNoopTmpsave(ir: unknown, fr: unknown, safeSlotMin: unknown, hasFpGetP: unknown): unknown {
+  const gcFloor = (al_truthy(xaBeX64FrCountedP(fr)) ? al_wrap((-8n - al_wrap((8n * xaBeX64FrNTot(fr))))) : -8n);
+  if (((ir === null) ||
+    al_truthy(hasFpGetP) ||
+    al_truthy(xaBeX64FrFramelessP(fr)) ||
+    (safeSlotMin >= gcFloor) ||
+    (al_wrap((0n - xaBeX64FrTotBytes(fr))) >= gcFloor))) {
+    return ir;
+  } else {
+    const m0 = xaBeX64NtsAddSlot(new Map(), xaBeX64FrTmp0(fr), gcFloor, safeSlotMin);
+    const m1 = xaBeX64NtsAddSlot(m0, xaBeX64FrTmp1(fr), gcFloor, safeSlotMin);
+    const m2 = xaBeX64NtsAddSlot(m1, xaBeX64FrTmp2(fr), gcFloor, safeSlotMin);
+    const m3 = xaBeX64NtsAddSlot(m2, xaBeX64FrTmp3(fr), gcFloor, safeSlotMin);
+    if ((al_len(m3) === 0n)) {
+      return ir;
+    } else {
+      const safeM = xaBeX64NtsScan(ir, gcFloor, m3, new Map());
+      if ((al_len(safeM) === 0n)) {
+        return ir;
+      } else {
+        return xaBeX64NtsRw(ir, safeM, 0n, null);
+      }
+    }
   }
 }
 

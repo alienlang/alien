@@ -488,7 +488,8 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
         let p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
         let p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min);
-        xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
+        let p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p);
+        xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)
     }
 }
 

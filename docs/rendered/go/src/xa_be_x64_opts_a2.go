@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1019,6 +1019,293 @@ func xaBeX64DssAnyDeadP(xs any, gcFloor any, safeSlotMin any, usedM any) any {
 		return true
 	} else {
 		return xaBeX64DssAnyDeadP(alTail(xs), gcFloor, safeSlotMin, usedM)
+	}
+}
+
+// Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+// local
+func xaBeX64NtsKillOv(ks any, d any, w any, sm any) any {
+	if (ks == nil) {
+		return sm
+	} else {
+		off := alHead(ks)
+		return xaBeX64NtsKillOv(
+			alTail(ks),
+			d,
+			w,
+			func() any { if ((d < alWrap((off + 8))) && (off < alWrap((d + w)))) { return alDel(sm, off) }; return sm }(),
+		)
+	}
+}
+
+// Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+// escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+// local
+func xaBeX64NtsScan(xs any, gcFloor any, safeM any, wrM any) any {
+	if ((xs == nil) || (alLen(safeM) == 0)) {
+		return safeM
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 7, 8, 21, 60, 75:
+			return xaBeX64NtsScan(r1, gcFloor, safeM, map[any]any{})
+		case 1:
+			if (((nth(2, ins) == 5) && (!(nth(1, ins) == 4))) || ((nth(2, ins) == 4) && (!(nth(1, ins) == 5)))) {
+				return map[any]any{}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 3, 142:
+			if (nth(1, ins) == 5) {
+				d := nth(2, ins)
+				if (((d & 7) == 0) && alHas(safeM, d)) {
+					return xaBeX64NtsScan(r1, gcFloor, safeM, alPut(wrM, d, true))
+				} else {
+					return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), d, 8, safeM), wrM)
+				}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 2:
+			if (nth(2, ins) == 5) {
+				d := nth(3, ins)
+				if (!((d & 7) == 0)) {
+					return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), d, 8, safeM), wrM)
+				} else if (alHas(safeM, d) && (!(alHas(wrM, d)))) {
+					return xaBeX64NtsScan(r1, gcFloor, alDel(safeM, d), wrM)
+				} else {
+					return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+				}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 38, 95, 114, 135, 143, 245:
+			if (nth(2, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3, ins), 8, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 39, 96, 115, 136, 144:
+			if (nth(1, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2, ins), 8, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 81, 97, 111, 126, 134, 171:
+			if (nth(2, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3, ins), 16, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 98, 151:
+			if (nth(1, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2, ins), 16, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 106, 121, 127:
+			if (nth(2, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(3, ins), 32, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 107, 122, 128:
+			if (nth(1, ins) == 5) {
+				return xaBeX64NtsScan(r1, gcFloor, xaBeX64NtsKillOv(mapKeys(safeM), nth(2, ins), 32, safeM), wrM)
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 14:
+			if ((nth(2, ins) == 4) ||
+				((nth(2, ins) == 5) && ((!(numberp(nth(3, ins)))) || (nth(3, ins) < gcFloor)))) {
+				return map[any]any{}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 148:
+			if ((nth(2, ins) == 5) || (nth(3, ins) == 5) || (nth(2, ins) == 4)) {
+				return map[any]any{}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 40, 42, 44, 120, 187, 196, 197, 210, 246, 247:
+			if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+				return map[any]any{}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		case 41, 43, 45, 72, 73, 74, 188, 190, 211, 248:
+			if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+				return map[any]any{}
+			} else {
+				return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+			}
+		default:
+			return xaBeX64NtsScan(r1, gcFloor, safeM, wrM)
+		}
+	}
+}
+
+// True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+// nor reads/writes `[rbp+off]` nor transfers control.
+// local
+func xaBeX64NtsMidOkP(ins any, off any, r any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 10, 13, 22, 28, 50, 51, 79, 94, 95, 114, 152, 168, 191:
+		return true
+	case 96, 115:
+		return (!(nth(1, ins) == 5))
+	case 1, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 61, 62, 69, 70, 77, 78, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247:
+		d := nth(1, ins)
+		return ((!(d == r)) && (!(d == 5)))
+	case 2:
+		d := nth(1, ins)
+		return ((!(d == r)) && (!(d == 5)) && ((!(nth(2, ins) == 5)) || (!(nth(3, ins) == off))))
+	case 76, 140, 145:
+		d := nth(2, ins)
+		return ((!(d == r)) && (!(d == 5)))
+	default:
+		return nil
+	}
+}
+
+// True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+// local
+func xaBeX64NtsAfterDeadP(off any, xs any, fuel any) any {
+	if (xs == nil) {
+		return true
+	} else if (fuel <= 0) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) || (op == 7) || (op == 8) || (op == 21) || (op == 60) || (op == 75)) {
+			return true
+		} else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5) && (nth(2, ins) == off)) {
+			return true
+		} else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
+			return nil
+		} else {
+			return xaBeX64NtsAfterDeadP(off, alTail(xs), alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+// local
+func xaBeX64NtsMatch(xs any, off any, r any, rem any, revMid any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alHead(xs)
+		return ((alHead(ins) == 2) && (nth(1, ins) == r) && (nth(2, ins) == 5) && (nth(3, ins) == off))
+	}()) {
+		if alTruthy(xaBeX64NtsAfterDeadP(off, alTail(xs), 64)) {
+			return alCons(reverse(revMid), alTail(xs))
+		} else {
+			return nil
+		}
+	} else if ((rem <= 0) || (!(alTruthy(xaBeX64NtsMidOkP(alHead(xs), off, r))))) {
+		return nil
+	} else {
+		return xaBeX64NtsMatch(alTail(xs), off, r, alWrap((rem - 1)), alCons(alHead(xs), revMid))
+	}
+}
+
+// Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+// local
+func xaBeX64NtsDefBit(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1, 2, 4, 11, 12, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247:
+		d := nth(1, ins)
+		if (numberp(d) && (d >= 0) && (d <= 15)) {
+			return alWrap(alShl(1, d))
+		} else {
+			return 0
+		}
+	case 76, 140, 145:
+		d := nth(2, ins)
+		if (numberp(d) && (d >= 0) && (d <= 15)) {
+			return alWrap(alShl(1, d))
+		} else {
+			return 0
+		}
+	case 9, 59:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+// defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+// local
+func xaBeX64NtsRw(xs any, safeM any, defM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		if ((alHead(ins) == 3) &&
+			(nth(1, ins) == 5) &&
+			alHas(safeM, nth(2, ins)) &&
+			(!(nth(3, ins) == 4)) &&
+			(!(nth(3, ins) == 5)) &&
+			((defM & alWrap(alShl(1, nth(3, ins)))) == 0)) {
+			hit := xaBeX64NtsMatch(alTail(xs), nth(2, ins), nth(3, ins), 16, nil)
+			if (hit == nil) {
+				return xaBeX64NtsRw(alTail(xs), safeM, defM, alCons(ins, acc))
+			} else {
+				return xaBeX64NtsRw(alTail(hit), safeM, defM, xaRevPrepend(alHead(hit), acc))
+			}
+		} else {
+			return xaBeX64NtsRw(alTail(xs), safeM, (defM | xaBeX64NtsDefBit(ins)), alCons(ins, acc))
+		}
+	}
+}
+
+// Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+// local
+func xaBeX64NtsAddSlot(m any, off any, gcFloor any, safeSlotMin any) any {
+	if (numberp(off) && (off < gcFloor) && (off >= safeSlotMin) && ((off & 7) == 0)) {
+		return alPut(m, off, true)
+	} else {
+		return m
+	}
+}
+
+// Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+// never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+// uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+func xaBeX64DropNoopTmpsave(ir any, fr any, safeSlotMin any, hasFpGetP any) any {
+	gcFloor := func() any { if alTruthy(xaBeX64FrCountedP(fr)) { return alWrap((-8 - alWrap((8 * xaBeX64FrNTot(fr))))) }; return -8 }()
+	if ((ir == nil) ||
+		alTruthy(hasFpGetP) ||
+		alTruthy(xaBeX64FrFramelessP(fr)) ||
+		(safeSlotMin >= gcFloor) ||
+		(alWrap((0 - xaBeX64FrTotBytes(fr))) >= gcFloor)) {
+		return ir
+	} else {
+		m0 := xaBeX64NtsAddSlot(map[any]any{}, xaBeX64FrTmp0(fr), gcFloor, safeSlotMin)
+		m1 := xaBeX64NtsAddSlot(m0, xaBeX64FrTmp1(fr), gcFloor, safeSlotMin)
+		m2 := xaBeX64NtsAddSlot(m1, xaBeX64FrTmp2(fr), gcFloor, safeSlotMin)
+		m3 := xaBeX64NtsAddSlot(m2, xaBeX64FrTmp3(fr), gcFloor, safeSlotMin)
+		if (alLen(m3) == 0) {
+			return ir
+		} else {
+			safeM := xaBeX64NtsScan(ir, gcFloor, m3, map[any]any{})
+			if (alLen(safeM) == 0) {
+				return ir
+			} else {
+				return xaBeX64NtsRw(ir, safeM, 0, nil)
+			}
+		}
 	}
 }
 

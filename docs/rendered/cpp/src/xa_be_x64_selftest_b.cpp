@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 84 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3985,6 +3985,201 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 raw-mv peephole/RCS selftest failed"));
+  }
+}
+
+/// Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+/// post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+[[nodiscard]] AlVal xa_be_x64_noop_tmpsave_selftest() {
+  const auto fr = std::vector<AlVal>{
+    al_sym("x64-frame"),
+    true,
+    nullptr,
+    int64_t{4},
+    int64_t{0},
+    int64_t{5},
+    int64_t{0},
+    nullptr,
+    nullptr,
+    al_put(al_put(AlMap{}, int64_t{1}, int64_t{-48}), int64_t{0}, int64_t{-56}),
+    int64_t{-80},
+    int64_t{-96},
+    int64_t{-112},
+    int64_t{-128},
+    int64_t{144},
+    int64_t{144},
+    AlMap{},
+    nullptr,
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+    int64_t{0},
+    int64_t{0},
+    AlMap{},
+    nullptr,
+    int64_t{0},
+    true,
+  };
+  const auto ir_pos = al_list(
+    al_list(int64_t{0}, "xfn_nts_pos"),
+    al_list(int64_t{14}, int64_t{2}, int64_t{5}, int64_t{-40}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_pos = xa_be_x64_drop_noop_tmpsave(ir_pos, fr, int64_t{-1000000000}, nullptr);
+  const auto ir_wr = al_list(
+    al_list(int64_t{0}, "xfn_nts_wr"),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{4}, int64_t{1}, int64_t{7}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_wr = xa_be_x64_drop_noop_tmpsave(ir_wr, fr, int64_t{-1000000000}, nullptr);
+  const auto ir_rd = al_list(
+    al_list(int64_t{0}, "xfn_nts_rd"),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{2}, int64_t{6}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_rd = xa_be_x64_drop_noop_tmpsave(ir_rd, fr, int64_t{-1000000000}, nullptr);
+  const auto ir_ue = al_list(
+    al_list(int64_t{0}, "xfn_nts_ue"),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{0}, int64_t{1}),
+    al_list(int64_t{2}, int64_t{6}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_ue = xa_be_x64_drop_noop_tmpsave(ir_ue, fr, int64_t{-1000000000}, nullptr);
+  const auto ir_esc = al_list(
+    al_list(int64_t{0}, "xfn_nts_esc"),
+    al_list(int64_t{14}, int64_t{2}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_esc = xa_be_x64_drop_noop_tmpsave(ir_esc, fr, int64_t{-1000000000}, nullptr);
+  const auto ir_def = al_list(
+    al_list(int64_t{0}, "xfn_nts_def"),
+    al_list(int64_t{4}, int64_t{1}, int64_t{9}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1}),
+    al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96}),
+    al_list(int64_t{21})
+  );
+  const auto out_def = xa_be_x64_drop_noop_tmpsave(ir_def, fr, int64_t{-1000000000}, nullptr);
+  const auto ok = al_and(
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+      out_pos,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+    )))),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+          out_pos,
+          al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+        )))),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_x64_ir_has_exact_op_p(
+              out_pos,
+              al_list(int64_t{148}, int64_t{0}, int64_t{2}, int64_t{11}, int64_t{0}, int64_t{11})
+            ),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_x64_ir_has_exact_op_p(
+                  out_wr,
+                  al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+                ),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_be_x64_ir_has_exact_op_p(
+                      out_wr,
+                      al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+                    ),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_be_x64_ir_has_exact_op_p(
+                          out_rd,
+                          al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+                        ),
+                        [&]() -> AlVal {
+                          return al_and(
+                            xa_be_x64_ir_has_exact_op_p(
+                              out_rd,
+                              al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+                            ),
+                            [&]() -> AlVal {
+                              return al_and(
+                                xa_be_x64_ir_has_exact_op_p(
+                                  out_ue,
+                                  al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+                                ),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    xa_be_x64_ir_has_exact_op_p(
+                                      out_ue,
+                                      al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+                                    ),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        xa_be_x64_ir_has_exact_op_p(
+                                          out_esc,
+                                          al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+                                        ),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            xa_be_x64_ir_has_exact_op_p(
+                                              out_esc,
+                                              al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+                                            ),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                xa_be_x64_ir_has_exact_op_p(
+                                                  out_def,
+                                                  al_list(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{1})
+                                                ),
+                                                [&]() -> AlVal {
+                                                  return xa_be_x64_ir_has_exact_op_p(
+                                                    out_def,
+                                                    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-96})
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str("x64 noop-tmpsave selftest failed"));
   }
 }
 
