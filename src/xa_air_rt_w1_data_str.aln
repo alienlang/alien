@@ -414,8 +414,10 @@
                   (ret (select (== (zext i64 (load i8 a 0)) (zext i64 (load i8 b 0))) (true) (nil))))
                 (ret (true))))
             (impl
-              ;; x86-64: SSE2 32-byte unrolled loop for >= 32B, 2x16B for 16..31B.
+              ;; x86-64: AVX2 128B/iter for >= 64B, SSE2 32B/iter for 32..63B, 2x16B for 16..31B.
               (x86-64
+                (if (and (>= n 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                  (tailcall "rt_w1x_eq_bytes_avx_val" a b n))
                 (if (>= n 32)
                   (let ((k i64 (shr (- n 1) 5)))
                     (if (!= (and (vmask (veq (vload (vec i8 16) a (- n 32)) (vload (vec i8 16) b (- n 32))))
@@ -425,9 +427,7 @@
                       (if (!= (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
                                    (vmask (veq (vload (vec i8 16) a 16) (vload (vec i8 16) b 16)))) 65535)
                         (ret (nil)))
-                      (set! a (ptr+ a 32))
-                      (set! b (ptr+ b 32))
-                      (set! k (- k 1)))
+                      (set! a (ptr+ a 32)) (set! b (ptr+ b 32)) (set! k (- k 1)))
                     (ret (true))))
                 (ret (select (== (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
                                       (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
@@ -463,6 +463,8 @@
           (if (>= n 16)
             (let ((a ptr (i64->ptr pa))
                   (b ptr (i64->ptr pb)))
+              (if (and (>= n 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                (tailcall "rt_w1x_eq_bytes_avx_val" a b n))
               (if (>= n 32)
                 (let ((k i64 (shr (- n 1) 5)))
                   (if (!= (and (vmask (veq (vload (vec i8 16) a (- n 32)) (vload (vec i8 16) b (- n 32))))
@@ -472,9 +474,7 @@
                     (if (!= (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
                                  (vmask (veq (vload (vec i8 16) a 16) (vload (vec i8 16) b 16)))) 65535)
                       (ret (nil)))
-                    (set! a (ptr+ a 32))
-                    (set! b (ptr+ b 32))
-                    (set! k (- k 1)))
+                    (set! a (ptr+ a 32)) (set! b (ptr+ b 32)) (set! k (- k 1)))
                   (ret (true))))
               (ret (select (== (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
                                     (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
@@ -599,37 +599,25 @@
                     (set! pos (+ pos 1))))))
             (ret (i64->val -8))))))
 
-    ;; Scalar tail for multi-byte string-find (nlen >= 2, si <= lim).
+    ;; Frameless scalar tail for multi-byte string-find (nlen >= 2, si <= lim): keeps only last_idx (nlen - 1) live so
+    ;; peak live GPRs <= 7 (zero push/pop, zero spills) and delegates middle verification to rt_w1d_sfind_verify_resume.
     (routine "rt_w1d_sfind_tail" ((hp ptr) (np ptr) (si i64) (lim i64) (nlen i64)) -> (val)
       (attrs noguard)
-      (let* ((last_idx i64 (- nlen 1))
+      (let* ((li i64 (- nlen 1))
              (c0 i64 (zext i64 (load i8 np 0)))
-             (clast i64 (zext i64 (load i8 np last_idx)))
+             (clast i64 (zext i64 (load i8 np li)))
              (pos i64 si))
         (while (<= pos lim)
           (if (and (== (zext i64 (load i8 hp pos)) c0)
-                   (== (zext i64 (load i8 hp (+ pos last_idx))) clast))
-            (let ((k i64 1)
-                  (ok i64 1))
-              (while (<= (+ k 8) last_idx)
-                (if (!= (load i64 hp (+ pos k)) (load i64 np k))
-                  (progn (set! ok 0) (break)))
-                (set! k (+ k 8)))
-              (if (and (!= ok 0) (<= (+ k 4) last_idx))
-                (if (!= (zext i64 (load i32 hp (+ pos k))) (zext i64 (load i32 np k)))
-                  (set! ok 0)
-                  (set! k (+ k 4))))
-              (if (!= ok 0)
-                (while (< k last_idx)
-                  (if (!= (zext i64 (load i8 hp (+ pos k))) (zext i64 (load i8 np k)))
-                    (progn (set! ok 0) (break)))
-                  (set! k (+ k 1))))
-              (if (!= ok 0) (ret (fix-word (shl pos 3))))))
+                   (== (zext i64 (load i8 hp (+ pos li))) clast))
+            (progn
+              (if (== li 1) (ret (fix-word (shl pos 3))))
+              (tailcall "rt_w1d_sfind_verify_resume" hp np pos lim (+ li 1) 1 1)))
           (set! pos (+ pos 1)))
         (ret (i64->val -8))))
 
-    ;; Frameless tail-called verifier for AVX2/SSE2/NEON two-byte string-find: verifies candidate offsets in m
-    ;; and returns immediately on match, or resumes the caller's SIMD loop at pos + step on a rare false positive.
+    ;; Frameless tail-called verifier for AVX2/SSE2/NEON/SWAR two-byte string-find: verifies candidate offsets in m
+    ;; and returns immediately on match, or resumes the caller's scanner at pos + step on a rare false positive.
     (routine "rt_w1d_sfind_verify_resume" ((hp ptr) (np ptr) (pos i64) (lim i64) (nlen i64) (m_in i64) (step i64)) -> (val)
       (attrs noguard)
       (let ((last_idx i64 (- nlen 1))
@@ -650,73 +638,142 @@
           (set! mm (and mm (- mm 1))))
         (let ((nxt i64 (+ pos step)))
           (if (> nxt lim) (ret (i64->val -8)))
-          (impl
-            (x86-64
-              (if (and (== step 32) (>= (- lim nxt) 31))
-                (tailcall "rt_w1d_sfind_avx2" hp np nxt lim nlen))
-              (tailcall "rt_w1d_sfind_sse2" hp np nxt lim nlen))
-            (aarch64
-              (tailcall "rt_w1d_sfind_neon" hp np nxt lim nlen))
-            (portable
-              (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen))))))
+          (let ((span i64 (- lim nxt)))
+            (impl
+              (x86-64
+                (if (and (>= step 32) (>= span 31))
+                  (tailcall "rt_w1d_sfind_avx2" hp np nxt lim nlen))
+                (if (>= span 15) (tailcall "rt_w1d_sfind_sse2" hp np nxt lim nlen))
+                (if (>= span 7) (tailcall "rt_w1d_sfind_tail8" hp np nxt lim nlen))
+                (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen))
+              (aarch64
+                (if (>= span 15) (tailcall "rt_w1d_sfind_neon" hp np nxt lim nlen))
+                (if (>= span 7) (tailcall "rt_w1d_sfind_tail8" hp np nxt lim nlen))
+                (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen))
+              (portable
+                (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen)))))))
    ))
 
-;; Part 6 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-;; `rt_w1d_sfind_sse2` .. `rt_w1d_sfind_swar` (4 routines), verbatim in template order.
-(def- xa-air-rt-w1d-slice-part-06 ()
+;; Part 6a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
+;; `rt_w1d_sfind_tail8` .. `rt_w1d_sfind_avx2` (3 routines), verbatim in template order.
+(def- xa-air-rt-w1d-slice-part-06a ()
   '(
-    ;; Frameless SSE2 16-byte two-byte (first + last) SIMD string-find on x86-64 (nlen >= 2, si <= lim).
-    ;; Zero non-tail calls; false-hit middle verification tail-calls rt_w1d_sfind_verify_resume.
+    ;; Frameless 8-byte SWAR short-range string-find for 8..15 candidate positions (7 <= lim - si < 15):
+    ;; tests two overlapping 8-byte words for c0 with zero callee-saved spills and tail-calls rt_w1d_sfind_tail on hit.
+    (routine "rt_w1d_sfind_tail8" ((hp ptr) (np ptr) (si i64) (lim i64) (nlen i64)) -> (val)
+      (attrs noguard)
+      (let* ((ones i64 72340172838076673)
+             (highs i64 -9187201950435737472)
+             (pat0 i64 (* (zext i64 (load i8 np 0)) ones))
+             (x0 i64 (xor (load i64 hp si) pat0))
+             (hz0 i64 (and (and (- x0 ones) (xor x0 -1)) highs)))
+        (if (!= hz0 0)
+          (tailcall "rt_w1d_sfind_tail" hp np (+ si (shr (ctz hz0) 3)) lim nlen))
+        (let* ((last8 i64 (- lim 7))
+               (y0 i64 (xor (load i64 hp last8) pat0))
+               (hy0 i64 (and (and (- y0 ones) (xor y0 -1)) highs)))
+          (if (!= hy0 0)
+            (let ((cand i64 (+ last8 (shr (ctz hy0) 3)))
+                  (lo i64 (+ si 8)))
+              (tailcall "rt_w1d_sfind_tail" hp np (select (< cand lo) lo cand) lim nlen)))
+          (ret (i64->val -8)))))
+
+    ;; Frameless SSE2 32-byte/iter two-byte (first + last) SIMD string-find on x86-64 (nlen >= 2, lim - si >= 15):
+    ;; joins first- and last-byte pmovmskb masks across 32B (zero extra branch on common c0) + masked overlapping tail.
     (routine "rt_w1d_sfind_sse2" ((hp ptr) (np ptr) (si i64) (lim i64) (nlen i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
-          (if (< (- lim si) 15) (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))
+          (if (< (- lim si) 15)
+            (if (>= (- lim si) 7)
+              (tailcall "rt_w1d_sfind_tail8" hp np si lim nlen)
+              (tailcall "rt_w1d_sfind_tail" hp np si lim nlen)))
           (let* ((cur0 ptr (ptr+ hp si))
                  (cur1 ptr (ptr+ cur0 (- nlen 1)))
-                 (end0 i64 (+ (ptr->i64 hp) (- lim 15)))
+                 (end16 i64 (+ (ptr->i64 hp) (- lim 15)))
                  (vc0 (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np 0))))
                  (vcl (vec i8 16) (vbcast (vec i8 16) (zext i64 (load i8 np (- nlen 1))))))
-            (while (u<= (ptr->i64 cur0) end0)
+            (if (u<= (+ (ptr->i64 cur0) 16) end16)
+              (let ((end32 i64 (- end16 16)))
+                (while (u<= (ptr->i64 cur0) end32)
+                  (let* ((m0 i64 (and (vmask (veq (vload (vec i8 16) cur0 0) vc0))
+                                      (vmask (veq (vload (vec i8 16) cur1 0) vcl))))
+                         (m1 i64 (and (vmask (veq (vload (vec i8 16) cur0 16) vc0))
+                                      (vmask (veq (vload (vec i8 16) cur1 16) vcl))))
+                         (m i64 (or m0 (shl m1 16))))
+                    (if (!= m 0)
+                      (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp)))
+                            (nl i64 (+ (- (ptr->i64 cur1) (ptr->i64 cur0)) 1)))
+                        (if (== nl 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                        (tailcall "rt_w1d_sfind_verify_resume" hp np pos (+ (- end32 (ptr->i64 hp)) 31) nl m 32))))
+                  (set! cur0 (ptr+ cur0 32)) (set! cur1 (ptr+ cur1 32)))
+                (set! end16 (+ end32 16))))
+            (if (u<= (ptr->i64 cur0) end16)
               (let ((m i64 (and (vmask (veq (vload (vec i8 16) cur0 0) vc0))
                                 (vmask (veq (vload (vec i8 16) cur1 0) vcl)))))
                 (if (!= m 0)
-                  (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp))))
-                    (if (== nlen 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
-                    (tailcall "rt_w1d_sfind_verify_resume" hp np pos lim nlen m 16))))
-              (set! cur0 (ptr+ cur0 16))
-              (set! cur1 (ptr+ cur1 16)))
-            (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp))))
-              (if (> pos lim) (ret (i64->val -8)))
-              (tailcall "rt_w1d_sfind_tail" hp np pos lim nlen))))
+                  (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp)))
+                        (nl i64 (+ (- (ptr->i64 cur1) (ptr->i64 cur0)) 1)))
+                    (if (== nl 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                    (tailcall "rt_w1d_sfind_verify_resume" hp np pos (+ (- end16 (ptr->i64 hp)) 15) nl m 16)))
+                (set! cur0 (ptr+ cur0 16)) (set! cur1 (ptr+ cur1 16))))
+            (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp)))
+                  (last i64 (- end16 (ptr->i64 hp))))
+              (if (<= pos (+ last 15))
+                (let* ((nl i64 (+ (- (ptr->i64 cur1) (ptr->i64 cur0)) 1))
+                       (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                       (m i64 (and (and (vmask (veq (vload (vec i8 16) hp last) vc0))
+                                        (vmask (veq (vload (vec i8 16) hp (+ last (- nl 1))) vcl)))
+                                   (load i64 hm (shl (- pos last) 3)))))
+                  (if (!= m 0)
+                    (progn
+                      (if (== nl 2) (ret (fix-word (shl (+ last (ctz m)) 3))))
+                      (tailcall "rt_w1d_sfind_verify_resume" hp np last (+ last 15) nl m 16)))))
+              (ret (i64->val -8)))))
         (portable (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))))
+   ))
 
-    ;; Frameless AVX2 32-byte two-byte (first + last) SIMD string-find on x86-64 (nlen >= 2, lim - si >= 31).
-    ;; Zero non-tail calls; only 7 GPRs live so cur0/cur1 stay register-resident; ends every exit with vzeroupper.
+;; Part 6b of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
+;; `rt_w1d_sfind_avx2` .. `rt_w1d_sfind_swar` (3 routines), verbatim in template order.
+(def- xa-air-rt-w1d-slice-part-06b ()
+  '(
+    ;; Frameless AVX2 32-byte/iter two-byte (first + last) SIMD string-find on x86-64 (nlen >= 2, lim - si >= 31):
+    ;; keeps the hot loop compact (single uop-cache line, 5 live GPRs, zero spills) plus a masked overlapping 32B tail.
     (routine "rt_w1d_sfind_avx2" ((hp ptr) (np ptr) (si i64) (lim i64) (nlen i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
           (let* ((cur0 ptr (ptr+ hp si))
                  (cur1 ptr (ptr+ cur0 (- nlen 1)))
-                 (end0 i64 (+ (ptr->i64 hp) (- lim 31)))
+                 (end32 i64 (+ (ptr->i64 hp) (- lim 31)))
                  (vc0 (vec i8 32) (vbcast (vec i8 32) (zext i64 (load i8 np 0))))
                  (vcl (vec i8 32) (vbcast (vec i8 32) (zext i64 (load i8 np (- nlen 1))))))
-            (while (u<= (ptr->i64 cur0) end0)
+            (while (u<= (ptr->i64 cur0) end32)
               (let ((m i64 (and (vmask (veq (vload (vec i8 32) cur0 0) vc0))
                                 (vmask (veq (vload (vec i8 32) cur1 0) vcl)))))
                 (if (!= m 0)
                   (progn
                     (vzeroupper)
-                    (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp))))
-                      (if (== nlen 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
-                      (tailcall "rt_w1d_sfind_verify_resume" hp np pos lim nlen m 32)))))
-              (set! cur0 (ptr+ cur0 32))
-              (set! cur1 (ptr+ cur1 32)))
-            (vzeroupper)
-            (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp))))
-              (if (> pos lim) (ret (i64->val -8)))
-              (tailcall "rt_w1d_sfind_sse2" hp np pos lim nlen))))
+                    (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp)))
+                          (nl i64 (+ (- (ptr->i64 cur1) (ptr->i64 cur0)) 1)))
+                      (if (== nl 2) (ret (fix-word (shl (+ pos (ctz m)) 3))))
+                      (tailcall "rt_w1d_sfind_verify_resume" hp np pos (+ (- end32 (ptr->i64 hp)) 31) nl m 32)))))
+              (set! cur0 (ptr+ cur0 32)) (set! cur1 (ptr+ cur1 32)))
+            (let ((pos i64 (- (ptr->i64 cur0) (ptr->i64 hp)))
+                  (last i64 (- end32 (ptr->i64 hp))))
+              (if (<= pos (+ last 31))
+                (let* ((nl i64 (+ (- (ptr->i64 cur1) (ptr->i64 cur0)) 1))
+                       (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                       (m i64 (and (and (vmask (veq (vload (vec i8 32) hp last) vc0))
+                                        (vmask (veq (vload (vec i8 32) hp (+ last (- nl 1))) vcl)))
+                                   (load i64 hm (shl (- pos last) 3)))))
+                  (if (!= m 0)
+                    (progn
+                      (vzeroupper)
+                      (if (== nl 2) (ret (fix-word (shl (+ last (ctz m)) 3))))
+                      (tailcall "rt_w1d_sfind_verify_resume" hp np last (+ last 31) nl m 32)))))
+              (vzeroupper)
+              (ret (i64->val -8)))))
         (portable (tailcall "rt_w1d_sfind_tail" hp np si lim nlen))))
 
     ;; Frameless NEON 16-byte two-byte (first + last) SIMD string-find on AArch64 (nlen >= 2, si <= lim).
@@ -805,15 +862,24 @@
             (tailcall "rt_w1d_find_byte_words" (i64->ptr (+ wh 14)) si hlen (zext i64 (load i8 (i64->ptr wn) 14)))))
         (let ((lim i64 (- hlen nlen)))
           (if (> si lim) (ret (i64->val -8)))
-          (impl
-            (x86-64
-              (if (and (>= (- lim si) 31) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-                (tailcall "rt_w1d_sfind_avx2" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
-              (tailcall "rt_w1d_sfind_sse2" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
-            (aarch64
-              (tailcall "rt_w1d_sfind_neon" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
-            (portable
-              (tailcall "rt_w1d_sfind_swar" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))))))
+          (let ((span i64 (- lim si)))
+            (impl
+              (x86-64
+                (if (and (>= span 31) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                  (tailcall "rt_w1d_sfind_avx2" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+                (if (>= span 15)
+                  (tailcall "rt_w1d_sfind_sse2" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+                (if (>= span 7)
+                  (tailcall "rt_w1d_sfind_tail8" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+                (tailcall "rt_w1d_sfind_tail" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+              (aarch64
+                (if (>= span 15)
+                  (tailcall "rt_w1d_sfind_neon" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+                (if (>= span 7)
+                  (tailcall "rt_w1d_sfind_tail8" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+                (tailcall "rt_w1d_sfind_tail" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen))
+              (portable
+                (tailcall "rt_w1d_sfind_swar" (i64->ptr (+ wh 14)) (i64->ptr (+ wn 14)) si lim nlen)))))))
 
     (routine "rt_b_string_find" ((hay val) (needle val) (start val)) -> (val)
       (attrs noguard)
@@ -838,7 +904,8 @@
       (xa-air-rt-w1d-slice-part-03)
       (xa-air-rt-w1d-slice-part-04)
       (xa-air-rt-w1d-slice-part-05)
-      (xa-air-rt-w1d-slice-part-06)
+      (xa-air-rt-w1d-slice-part-06a)
+      (xa-air-rt-w1d-slice-part-06b)
       (xa-air-rt-w1d-slice-part-07))))
 
 ;;; ----------------------------------------------------------------------------
@@ -1292,18 +1359,14 @@
              (k i64 n))
         (store i64 pp 0 (or (shl totb 8) 104))
         (store i64 pp 8 n)
-        (while (> k 0)
-          (store i64 dp 0 wi)
-          (set! dp (ptr+ dp 8))
-          (set! k (- k 1)))
-        (if (and (> n 0) (u< (- (and wi 7) 1) 6)
-                 (or (!= (tc-load arena-depth) 0) (u>= (- p ns) (- ne ns))))
-          (call-void "rt_rem_slot" (+ p 16) wi))
-        (ret (i64->val (or p 5)))))
+        (let ((res val (call "rt_w1x_fill64" dp n wi (i64->val (or p 5)))))
+          (if (and (> n 0) (u< (- (and wi 7) 1) 6)
+                   (or (!= (tc-load arena-depth) 0) (u>= (- p ns) (- ne ns))))
+            (call-void "rt_rem_slot" (+ p 16) wi))
+          (ret res))))
 
     ;; vec of n slots (a fixnum 0..33554432, else "Expected integer" or the vector size error) all holding init.
-    ;; Outside the sandbox and arenas a nursery bump stores eight slots per iteration with no barrier; a full
-    ;; nursery, an arena or the sandbox takes the slow path. Always a fresh vector, n = 0 included.
+    ;; Outside the sandbox and arenas a nursery bump fills < 24 slots inline (unrolled 8/4) and tail-calls rt_w1x_fill64 for >= 24.
     (routine "rt_b_vec_make" ((n_v val) (init val)) -> (val)
       (attrs noguard)
       (let ((wn i64 (val->i64 n_v)))
@@ -1320,26 +1383,21 @@
             (hp-set nxt)
             (let ((pp ptr (i64->ptr cur))
                   (dp ptr (i64->ptr (+ cur 16)))
-                  (wi i64 (val->i64 init))
-                  (k i64 (shr n 3)))
+                  (wi i64 (val->i64 init)))
               (store i64 pp 0 (or (shl totb 8) 104))
               (store i64 pp 8 n)
-              (while (> k 0)
-                (store i64 dp 0 wi)
-                (store i64 dp 8 wi)
-                (store i64 dp 16 wi)
-                (store i64 dp 24 wi)
-                (store i64 dp 32 wi)
-                (store i64 dp 40 wi)
-                (store i64 dp 48 wi)
-                (store i64 dp 56 wi)
-                (set! dp (ptr+ dp 64))
-                (set! k (- k 1)))
-              (set! k (and n 7))
-              (while (> k 0)
-                (store i64 dp 0 wi)
-                (set! dp (ptr+ dp 8))
-                (set! k (- k 1)))
+              (if (>= n 24) (tailcall "rt_w1x_fill64" dp n wi (i64->val (or cur 5))))
+              (let ((k i64 n))
+                (while (>= k 8)
+                  (store i64 dp 0 wi) (store i64 dp 8 wi) (store i64 dp 16 wi) (store i64 dp 24 wi)
+                  (store i64 dp 32 wi) (store i64 dp 40 wi) (store i64 dp 48 wi) (store i64 dp 56 wi)
+                  (set! dp (ptr+ dp 64)) (set! k (- k 8)))
+                (if (>= k 4)
+                  (progn
+                    (store i64 dp 0 wi) (store i64 dp 8 wi) (store i64 dp 16 wi) (store i64 dp 24 wi)
+                    (set! dp (ptr+ dp 32)) (set! k (- k 4))))
+                (while (> k 0)
+                  (store i64 dp 0 wi) (set! dp (ptr+ dp 8)) (set! k (- k 1))))
               (ret (i64->val (or cur 5))))))))
    ))))
 
@@ -2189,40 +2247,34 @@
         (tailcall "rt_b_strbuf_to_str" sb)))
 
     ;; Frameless young-nursery in-place strbuf freeze; old-gen/arena-old builders tailcall rt_w1d_fbip_strbuf_to_str_old.
+    ;; Retires end/tail and header writes before masking the trailing NUL word at send - 8 so peak live GPRs <= 6.
     (routine "rt_fbip_strbuf_to_str" ((sb val)) -> (val)
       (attrs noguard)
       (let ((w i64 (val->i64 sb)))
-        (if (or (!= (and w 7) 5) (== (tc-load sandbox) 2)) (tailcall "rt_b_strbuf_to_str" sb))
-        (let* ((hdr i64 (load i64 (i64->ptr w) -5)))
-          (if (!= (and hdr 248) 208) (tailcall "rt_b_strbuf_to_str" sb))
+        (if (or (!= (and w 7) 5) (== (tc-load sandbox) 2)) (tailcall "rt_b_strbuf_to_str" (i64->val w)))
+        (let ((hdr i64 (load i64 (i64->ptr w) -5)))
+          (if (!= (and hdr 248) 208) (tailcall "rt_b_strbuf_to_str" (i64->val w)))
           (let* ((n i64 (load i64 (i64->ptr w) 3))
                  (wa i64 (and n -8))
                  (end i64 (+ (- w 5) (shr hdr 8)))
-                 (send i64 (+ (- w 5) (+ wa 32))))
-            (if (or (== n 0) (u> send end)) (tailcall "rt_b_strbuf_to_str" sb))
+                 (send i64 (+ (+ w 27) wa)))
+            (if (or (== n 0) (u> send end)) (tailcall "rt_b_strbuf_to_str" (i64->val w)))
             (let* ((ns i64 (tc-load nursery-start))
                    (ab i64 (tc-load arena-base))
                    (lo i64 (select (u< ns ab) ab ns)))
               (if (or (u< (- w 5) lo) (u>= (- w 5) (tc-load nursery-end)))
-                (tailcall "rt_w1d_fbip_strbuf_to_str_old" sb)))
+                (tailcall "rt_w1d_fbip_strbuf_to_str_old" (i64->val w))))
             (if (== end (hp-get))
-              (progn
-                (store i64 (i64->ptr w) (+ wa 19)
-                  (and (load i64 (i64->ptr w) (+ wa 19)) (- (shl 1 (shl (and n 7) 3)) 1)))
-                (store i64 (i64->ptr w) 11 n)
-                (store i64 (i64->ptr w) 3 (or (shl (+ wa 24) 8) 16))
-                (store i64 (i64->ptr w) -5 2064)
-                (hp-set send)
-                (ret (i64->val (+ w 5)))))
-            (let ((tail i64 (- end send)))
-              (if (and (u> tail 4096) (u< n tail)) (tailcall "rt_b_strbuf_to_str" sb))
-              (store i64 (i64->ptr w) (+ wa 19)
-                (and (load i64 (i64->ptr w) (+ wa 19)) (- (shl 1 (shl (and n 7) 3)) 1)))
-              (store i64 (i64->ptr w) 11 n)
-              (store i64 (i64->ptr w) 3 (or (shl (+ wa 24) 8) 16))
-              (store i64 (i64->ptr w) -5 2064)
-              (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16)))
-              (ret (i64->val (+ w 5))))))))
+              (hp-set send)
+              (let ((tail i64 (- end send)))
+                (if (and (u> tail 4096) (u< n tail)) (tailcall "rt_b_strbuf_to_str" (i64->val w)))
+                (if (!= tail 0) (store i64 (i64->ptr send) 0 (or (shl tail 8) 16)))))
+            (store i64 (i64->ptr w) 3 (or (shl (+ wa 24) 8) 16))
+            (store i64 (i64->ptr w) 11 n)
+            (store i64 (i64->ptr w) -5 2064)
+            (store i64 (i64->ptr send) -8
+              (and (load i64 (i64->ptr send) -8) (- (shl 1 (shl (and n 7) 3)) 1)))
+            (ret (i64->val (+ w 5)))))))
 
     ;; Depth-0 / sandbox-2 fallback for rt_w1d_strbuf_alloc when the nursery bump misses or zeroing is needed.
     (routine "rt_w1d_strbuf_alloc_slow" ((cap i64) (n i64) (size i64)) -> (val)
