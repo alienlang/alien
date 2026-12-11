@@ -626,6 +626,8 @@
          (a2 (ds/os-net-ds-srv-on-ack (car s2) hid aa1 "127.0.0.1" 52002 301 401 1 1 30001))
          ;; H03: at sample-ms = 32000, child 1 (t=1001) is expired (>30s), child 2 (t=30001) is live and dequeued!
          (acc-r (ds/os-net-ds-accept (car a2) c9 hid hgen 32000))
+         ;; R593: an unregistered caller domain on a NON-empty accept queue must fail closed ERR_PRINCIPAL (no crash).
+         (acc-unreg (ds/os-net-ds-accept (car a2) (cs/make-netcaller 1 999 1) hid hgen 32000))
          ;; NS7 / H02 live loopback-publish-event: same-domain hwm=2 succeeds, cross-domain hwm=2 fails!
          (pm0 (cs/netbrokerstate-principals st0))
          (p9-hi (cs/net-principal-with-prov (get pm0 9) 2 0 15 nil))
@@ -648,6 +650,9 @@
           (and tw-cap-ok (not (out-ok-p (cdr http-rej))) http-lb-rej))
       (ck "S6: H03/M03 live os-net-ds-listen -> on-syn -> on-ack -> os-net-ds-accept sweeps expired head child"
           (out-ok-p (cdr acc-r)))
+      (ck "S6: os-net-ds-accept refuses an unregistered caller domain ERR_PRINCIPAL on a non-empty queue"
+          (and (not (out-ok-p (cdr acc-unreg)))
+               (equal (abi/netoutcome-code (cdr acc-unreg)) "ERR_PRINCIPAL")))
       (ck "S6: H5/H02 NS7 live loopback-publish-event permits same-domain hwm=2 and blocks cross-domain hwm=2"
           (and (lb/loopbackpubresult-ok pub-same)
                (not (lb/loopbackpubresult-ok pub-cross)))))))
@@ -736,7 +741,112 @@
                (equal (srv/tcpsrvstepout-err-code (cdr ds-rc)) "")
                (has-ack-wnd-p (srv/tcpsrvstepout-cmds (cdr ds-rc)) 65535))))))
 
-;; CLI entrypoint: run all 7 TCP server sections and exit 0 iff every check passes.
+;; Verify R314 TCP server security regressions: NS5 RST cutoff on quarantined/revoked SYN-RCVD,
+;; accept auth-binding verification, listener-family/port enforcement, duplicate FIN idempotence & unknown loopback dom.
+(def- test-s8-adversarial-regressions () -> (list (pair str bool))
+  (let* ((tbl0 (srv/os-net-tcp-srv-table-new 8 16))
+         ;; Dual-stack ListenGrant (family_mask=3) bound to an IPv4 listener (family=4)
+         (la-ds4 (mk-listen-auth 3 1 2 0))
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la-ds4 1 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 4 1000)))
+         (live-ok (mk-live-auth 1 1 1 1 0))
+         ;; 1. on-syn MUST reject peer-family-bit=0, IPv6 peer (2) on IPv4 listener (4), and invalid port 0 / 65536!
+         (syn-f0 (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "10.0.0.2" 50001 100 200 1460 2 0 1000))
+         (syn-v6onv4 (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "2001:db8::2" 50001 100 200 1460 2 2 1000))
+         (syn-p0 (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "10.0.0.2" 0 100 200 1460 2 1 1000))
+         (syn-pbig (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "10.0.0.2" 65536 100 200 1460 2 1 1000))
+         ;; 2. Valid SYN enters SYN-RCVD; bad ACK under QUARANTINED / REVOKED auth MUST emit ZERO RSTs (NS5)!
+         (syn-ok (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "10.0.0.2" 50001 100 200 1460 2 1 1000))
+         (tbl2 (srv/tcpsrvstepout-table syn-ok))
+         (aa-quar (srv/make-srvacceptauth 1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 1 0
+                                          1 12 0 16 3 1 2 1 2 3 1 1 1))
+         (aa-rev (srv/make-srvacceptauth 0 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+                                         1 12 0 16 3 1 2 1 2 3 1 1 1))
+         (r-rst-quar (srv/os-net-tcp-srv-on-ack tbl2 1 aa-quar "10.0.0.2" 50001 101 999 2 1 1001))
+         (r-rst-rev (srv/os-net-tcp-srv-on-ack tbl2 1 aa-rev "10.0.0.2" 50001 101 999 2 1 1001))
+         ;; R593: expired lease, dead ancestor and stale auth ifc-epoch each cut NS5 TX alone; a live auth still RSTs.
+         (aa-lease (srv/make-srvacceptauth 1 1 1 1 11 11 1 1 1 1 1 1 6000 5000 0 0
+                                           1 12 0 16 3 1 2 1 2 3 1 1 1))
+         (aa-anc (srv/make-srvacceptauth 1 0 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+                                         1 12 0 16 3 1 2 1 2 3 1 1 1))
+         (aa-ep (srv/make-srvacceptauth 1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+                                        1 12 0 16 3 1 2 1 2 3 1 99 1))
+         (aa-live (srv/make-srvacceptauth 1 1 1 1 11 11 1 1 1 1 1 1 1000 5000 0 0
+                                          1 12 0 16 3 1 2 1 2 3 1 1 1))
+         (r-rst-lease (srv/os-net-tcp-srv-on-ack tbl2 1 aa-lease "10.0.0.2" 50001 101 999 2 1 1001))
+         (r-rst-anc (srv/os-net-tcp-srv-on-ack tbl2 1 aa-anc "10.0.0.2" 50001 101 999 2 1 1001))
+         (r-rst-ep (srv/os-net-tcp-srv-on-ack tbl2 1 aa-ep "10.0.0.2" 50001 101 999 2 1 1001))
+         (r-rst-live (srv/os-net-tcp-srv-on-ack tbl2 1 aa-live "10.0.0.2" 50001 101 999 2 1 1001))
+         (syn-p65535 (srv/os-net-tcp-srv-on-syn tbl1 1 live-ok "10.0.0.3" 65535 100 200 1460 2 1 1000))
+         ;; 3. Stateful on-ack MUST reject mismatched incoming peer-zone / peer-family-bit!
+         (aa-ok (mk-accept-auth 3 1 2 1 2))
+         (r-ack-badz (srv/os-net-tcp-srv-on-ack tbl2 1 aa-ok "10.0.0.2" 50001 101 201 3 1 1002))
+         (r-ack-badf (srv/os-net-tcp-srv-on-ack tbl2 1 aa-ok "10.0.0.2" 50001 101 201 2 2 1002))
+         ;; 4. Valid ACK promotes child; os-net-tcp-srv-accept MUST reject stale ifc-epoch, listen-gen, peer-zone, peer-family!
+         (r-ack-ok (srv/os-net-tcp-srv-on-ack tbl2 1 aa-ok "10.0.0.2" 50001 101 201 2 1 1003))
+         (tbl3 (srv/tcpsrvstepout-table r-ack-ok))
+         (acc-bad-ep (srv/os-net-tcp-srv-accept tbl3 1 (mk-accept-auth-ep 3 1 2 1 2 99 1) 1004))
+         (acc-bad-lg (srv/os-net-tcp-srv-accept tbl3 1 (mk-accept-auth-ep 3 1 2 1 2 1 99) 1004))
+         (acc-bad-pz (srv/os-net-tcp-srv-accept tbl3 1 (mk-accept-auth 3 1 1 1 2) 1004))
+         (acc-bad-pf (srv/os-net-tcp-srv-accept tbl3 1 (mk-accept-auth 3 2 2 1 2) 1004))
+         (acc-good (res/ok-val (srv/os-net-tcp-srv-accept tbl3 1 aa-ok 1005)))
+         (tbl4 (car acc-good))
+         (c1 (cdr acc-good))
+         (tid (tcp/tcpconn-tcp-id c1))
+         ;; 5. Duplicate FIN in CLOSE-WAIT MUST NOT advance rcv-nxt again or re-deliver EOF!
+         (seg-fin1 (tcp/make-tcpsegment 50001 8080 (tcp/tcpconn-rcv-nxt c1) (tcp/tcpconn-snd-nxt c1)
+                                        20 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 65535 0 0 0 ""))
+         (r-fin1 (srv/os-net-tcp-srv-on-seg tbl4 tid live-ok seg-fin1 1006))
+         (tbl5 (srv/tcpsrvstepout-table r-fin1))
+         (c-cw (get (srv/tcpsrvtable-active-conns tbl5) tid))
+         (rcv-cw (tcp/tcpconn-rcv-nxt c-cw))
+         (seg-fin2 (tcp/make-tcpsegment 50001 8080 rcv-cw (tcp/tcpconn-snd-nxt c-cw)
+                                        20 (fxor (tcp/TCP-FLAG-FIN) (tcp/TCP-FLAG-ACK)) 65535 0 0 0 ""))
+         (r-fin2 (srv/os-net-tcp-srv-on-seg tbl5 tid live-ok seg-fin2 1007))
+         (c-cw2 (get (srv/tcpsrvtable-active-conns (srv/tcpsrvstepout-table r-fin2)) tid))
+         ;; 6. os-net-ds-loopback-connect with unknown client-dom MUST return ERR_PRINCIPAL cleanly (no crash)!
+         (st0 (mk-broker (list (mk-listen-row 11 1 8080 8080 1 1))))
+         (lk (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 82 84 0 1 2 3)
+                                       (prof/os-net-ipv4-bytes 192 168 1 10) 24 1500))
+         (d0 (ds/os-net-ds-init st0 lk nil 1000 nil 4))
+         (reg-unk (lb/loopback-registry-new (list (v6/make-loopbackbindspec 999 11 8080 8080 1 2 0))))
+         (d-unk (ds/make-dualstackstate
+                  (ds/dualstackstate-broker d0) (ds/dualstackstate-link d0)
+                  (ds/dualstackstate-arp d0) (ds/dualstackstate-icmp-rate d0)
+                  (ds/dualstackstate-gw-v4 d0) (ds/dualstackstate-v6-facts d0)
+                  (ds/dualstackstate-ndp d0) (ds/dualstackstate-tcp-clients d0)
+                  (ds/dualstackstate-tcp-srv d0) reg-unk (ds/dualstackstate-next-ip-id d0)
+                  (ds/dualstackstate-ifc-fsm d0) (ds/dualstackstate-tuple-tbl d0)))
+         (lb-unk (ds/os-net-ds-loopback-connect d-unk 1 999 11 10 11 1 1 1 1 8080 0 0 0 0 1000)))
+    (list
+      (ck "S8: on-syn rejects peer-family-bit=0, IPv6 peer on IPv4 listener & out-of-range peer ports"
+          (and (not (equal (srv/tcpsrvstepout-err-code syn-f0) ""))
+               (not (equal (srv/tcpsrvstepout-err-code syn-v6onv4) ""))
+               (not (equal (srv/tcpsrvstepout-err-code syn-p0) ""))
+               (not (equal (srv/tcpsrvstepout-err-code syn-pbig) ""))))
+      (ck "S8: NS5 bad ACK in SYN-RCVD emits ZERO challenge RSTs when quarantined or revoked"
+          (and (null (srv/tcpsrvstepout-cmds r-rst-quar))
+               (null (srv/tcpsrvstepout-cmds r-rst-rev))))
+      (ck "S8: NS5 bad ACK emits ZERO RSTs on expired lease, dead ancestor or stale ifc-epoch; live auth emits one"
+          (and (null (srv/tcpsrvstepout-cmds r-rst-lease)) (null (srv/tcpsrvstepout-cmds r-rst-anc))
+               (null (srv/tcpsrvstepout-cmds r-rst-ep))
+               (fx= (length (srv/tcpsrvstepout-cmds r-rst-live)) 1)))
+      (ck "S8: on-syn admits peer port 65535 (inclusive upper bound)"
+          (and (equal (srv/tcpsrvstepout-err-code syn-p65535) "")
+               (fx= (length (srv/tcpsrvstepout-cmds syn-p65535)) 1)))
+      (ck "S8: stateful on-ack rejects mismatched incoming peer-zone and peer-family-bit"
+          (and (not (equal (srv/tcpsrvstepout-err-code r-ack-badz) ""))
+               (not (equal (srv/tcpsrvstepout-err-code r-ack-badf) ""))))
+      (ck "S8: accept rejects stale ifc-epoch, listen-gen, mismatched peer-zone & peer-family-bit"
+          (and (res-err-p acc-bad-ep) (res-err-p acc-bad-lg)
+               (res-err-p acc-bad-pz) (res-err-p acc-bad-pf)))
+      (ck "S8: duplicate FIN in CLOSE-WAIT does not advance rcv-nxt or re-deliver EOF"
+          (and (fx= (tcp/tcpconn-rcv-nxt c-cw2) rcv-cw)
+               (null (srv/tcpsrvstepout-cmds r-fin2))))
+      (ck "S8: os-net-ds-loopback-connect rejects unknown client-dom with ERR_PRINCIPAL"
+          (and (not (lb/loopbackpubresult-ok (cdr lb-unk)))
+               (equal (lb/loopbackpubresult-code (cdr lb-unk)) "ERR_PRINCIPAL"))))))
+
+;; CLI entrypoint: run all 8 TCP server sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io
   (let* ((rs (list (section "S1: live net-mint-listen-cap -> net-listen -> net-accept" (test-s1-live-listen-accept))
                    (section "S2: 0..9 FSM, caps & separate 64/s buckets" (test-s2-fsm-caps-and-buckets))
@@ -744,7 +854,8 @@
                    (section "S4: max_conns=1 pre_reserved, revocation, TTL, RFC 5961 & adopt" (test-s4-adopt-ttl-revocation-and-rfc5961))
                    (section "S5: wrapper-to-root refinement, decoded fields & mutant-kills" (test-s5-refinement-and-mutants))
                    (section "S6: live dualstack projection, expired-head sweep & NS7 loopback" (test-s6-live-ds-and-loopback-confinement))
-                   (section "S7: > 64 KiB stream + rx-consume window-update ACK (N1)" (test-s7-rx-consume-over-64k))))
+                   (section "S7: > 64 KiB stream + rx-consume window-update ACK (N1)" (test-s7-rx-consume-over-64k))
+                   (section "S8: R314 adversarial TCP server security regressions" (test-s8-adversarial-regressions))))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== os_net_tcp_srv test: " (str tot) " checks, " (str fails) " failed ==="))

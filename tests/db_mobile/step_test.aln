@@ -1073,11 +1073,23 @@
          (big-sid-ok (and (fx= (pr/msg-code (cdr fenc)) (sc/STATUS-OK))
                           (not (null enc-b))
                           (fx>= (len enc-b) 4)
-                          (equal (sub enc-b 0 4) "ADMV"))))
+                          (equal (sub enc-b 0 4) "ADMV")))
+         ;; 5. Action 26 ADMH tid enforcement: mismatched explicit tid rejected, omitted tid derived from header.
+         (admh-t2 (match (vseg/admv-index-new 2 7 (vc/MetricL2) 4 16 100)
+                    ((res/Ok ix) (vseg/admv-encode ix))
+                    ((res/Err _) "")))
+         (fr-bad-tid (f-call fst1 (pr/OP-MAINTAIN)
+                             (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 7) (pr/MvInt 4194304) (pr/MvBytes admh-t2) (pr/MvInt 1)))))
+         (fr-hdr-tid (f-call fst1 (pr/OP-MAINTAIN)
+                             (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 7) (pr/MvInt 4194304) (pr/MvBytes admh-t2)))))
+         (admh-tid-ok (and (fx= (pr/msg-code (cdr fr-bad-tid)) (sc/STATUS-BAD-REQUEST))
+                           (fx= (pr/msg-code (cdr fr-hdr-tid)) (sc/STATUS-OK))
+                           (fx= (get (fstep/fullstate-vec-tids (car fr-hdr-tid)) 7) 2))))
     (and (chk "core-fast-vs-gen-absent-upsert-drops" core-drops-ok)
          (chk "encode-range-body-checked-max-items" over-list-ok)
          (chk "full-empty-admh-reopen-0-shards" empty-reopen-ok)
-         (chk "full-big-sid-falls-back-to-admv" big-sid-ok))))
+         (chk "full-big-sid-falls-back-to-admv" big-sid-ok)
+         (chk "full-admh-reopen-tid-match-and-derive" admh-tid-ok))))
 
 ;; Build OP-CREATE body for a 3-col non-null (int, int, str) table 1 with configurable max text bytes.
 (def- create-iit-body ((max-text i64) (salt str)) -> pr/Mv

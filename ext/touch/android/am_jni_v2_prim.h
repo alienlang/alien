@@ -143,6 +143,10 @@ Java_com_alien_touch_AlienJniBridge_nativeSheetAnchor(JNIEnv *env, jclass cls,
                                        (int64_t)keyboard, (int64_t)peek, (int64_t)top);
 }
 
+static bool jni_u32_range(jlong v) {
+    return v >= 0 && v <= (jlong)UINT32_MAX;
+}
+
 /* Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
 static AmAmbsHostGate *jni_ensure_ambs_gate(uint32_t idx, bool need_buf) {
     if (g_slots[idx].ambs_gate == NULL) {
@@ -195,10 +199,14 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsAdmitDirect(JNIEnv *env, jclass cl
     uint32_t epoch = 0U, seq = 0U;
     /* am_ambp_parse_header reads only hdr_bytes[0, 20); the full array length only bounds op_count. */
     rc = am_ambs_gate_admit_direct(g, (const uint8_t *)hdr_bytes, (size_t)len, &epoch, &seq);
-    if (rc == AM_OK && outEpochSeq != NULL && (*env)->GetArrayLength(env, outEpochSeq) >= 2 &&
-        !(*env)->ExceptionCheck(env)) {
-        jlong pair[2] = {(jlong)epoch, (jlong)seq};
-        (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+    if (rc == AM_OK && outEpochSeq != NULL) {
+        if ((*env)->GetArrayLength(env, outEpochSeq) < 2 || (*env)->ExceptionCheck(env)) {
+            rc = AM_ERR_INVALID;
+        } else {
+            jlong pair[2] = {(jlong)epoch, (jlong)seq};
+            (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+            if ((*env)->ExceptionCheck(env)) rc = AM_ERR_INVALID;
+        }
     }
     slot_release(idx);
     return (jint)rc;
@@ -209,6 +217,7 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitDirect(JNIEnv *env, jclass c
                                                            jlong handle, jlong epoch, jlong seq) {
     (void)env;
     (void)cls;
+    if (!jni_u32_range(epoch) || !jni_u32_range(seq)) return (jint)AM_ERR_INVALID;
     AmApp *app = NULL;
     uint32_t idx = 0U;
     int rc = slot_acquire(handle, &app, &idx);
@@ -261,10 +270,14 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsFeedChunk(JNIEnv *env, jclass cls,
     uint32_t bp_len = 0U, epoch = 0U, seq = 0U;
     rc = am_ambs_gate_feed_chunk(g, tmp, (uint32_t)len, &bp, &bp_len, &epoch, &seq);
     free(tmp);
-    if (rc == AM_OK && outEpochSeq != NULL && (*env)->GetArrayLength(env, outEpochSeq) >= 2 &&
-        !(*env)->ExceptionCheck(env)) {
-        jlong pair[2] = {(jlong)epoch, (jlong)seq};
-        (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+    if (rc == AM_OK && outEpochSeq != NULL) {
+        if ((*env)->GetArrayLength(env, outEpochSeq) < 2 || (*env)->ExceptionCheck(env)) {
+            rc = AM_ERR_INVALID;
+        } else {
+            jlong pair[2] = {(jlong)epoch, (jlong)seq};
+            (*env)->SetLongArrayRegion(env, outEpochSeq, 0, 2, pair);
+            if ((*env)->ExceptionCheck(env)) rc = AM_ERR_INVALID;
+        }
     }
     slot_release(idx);
     return (jint)rc;
@@ -290,6 +303,7 @@ Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitCompleted(JNIEnv *env, jclas
                                                               jlong handle, jlong epoch, jlong seq) {
     (void)env;
     (void)cls;
+    if (!jni_u32_range(epoch) || !jni_u32_range(seq)) return (jint)AM_ERR_INVALID;
     AmApp *app = NULL;
     uint32_t idx = 0U;
     int rc = slot_acquire(handle, &app, &idx);

@@ -247,13 +247,19 @@
         ((res/Err _e) 0)
         ((res/Ok z)
          (let* ((gw6 (ip6/linkfactsv6-gateway-ipv6 v6f))
-                (gw-mac (if (and (fx= (len gw6) 16) (not (ip6/os-net-ipv6-unspecified-p gw6)))
+                (gw-cfg (and (fx= (len gw6) 16) (not (ip6/os-net-ipv6-unspecified-p gw6))))
+                (gw-mac (if gw-cfg
                           (ip6/os-net-ndp-cache-lookup v6f (dualstackstate-ndp ds) gw6 now-ms)
                           nil))
-                (from-gw (and (not (null gw-mac)) (equal src-mac gw-mac))))
+                (from-gw (and (not (null gw-mac)) (equal src-mac gw-mac)))
+                (is-gw-ip (and gw-cfg (equal src-ip gw6))))
            (cond
              ((fx<= z 0) 0)
-             ((fx= z 2) (if (and from-gw (not (equal src-ip gw6))) 0 2))
+             ((fx= z 2)
+              (cond
+                (is-gw-ip (if from-gw 2 0))
+                (from-gw 0)
+                (t 2)))
              ((fx= z 3) (if from-gw 3 0))
              (t 0)))))))
 
@@ -350,20 +356,29 @@
       (fence-srv-listeners-loop
         (cdr ks) (tsrv/os-net-tcp-srv-on-ifc-fence srv (car ks) new-ep) new-ep)))
 
-  ;; Fence the interface: invalidate broker/FSM/tuples, ARP/NDP caches, and rotate SYN-cookie secrets.
+  ;; Fence the interface: invalidate broker/FSM/tuples, LinkFactsV6, ARP/NDP caches, and rotate SYN-cookie secrets.
   (def os-net-ds-on-ifc-fence ((ds DualStackState) (now-ms i64)) -> DualStackState
     (let* ((fo (ncore/native-core-fence-ifc
                  (dualstackstate-broker ds) (dualstackstate-ifc-fsm ds)
                  (dualstackstate-tuple-tbl ds) (dualstackstate-link ds)))
            (lk1 (ncore/nativefenceout-link fo))
            (new-ep (l2/linkfacts-ifc-epoch lk1))
+           (v6f0 (dualstackstate-v6-facts ds))
+           (v6f1 (if (null v6f0)
+                   nil
+                   (ip6/make-linkfactsv6
+                     (ip6/linkfactsv6-ifc-id v6f0) new-ep nil
+                     (ip6/linkfactsv6-quarantined v6f0) (ip6/linkfactsv6-mac v6f0)
+                     (ip6/linkfactsv6-ipv6 v6f0) (ip6/linkfactsv6-v6-prefix-len v6f0)
+                     (ip6/linkfactsv6-gateway-ipv6 v6f0) (ip6/linkfactsv6-link-local-ipv6 v6f0)
+                     (ip6/linkfactsv6-mtu v6f0))))
            (arp1 (l2/l2l3-arp-cache-invalidate-epoch (dualstackstate-arp ds) new-ep))
            (ndp1 (ip6/os-net-ndp-cache-invalidate-epoch (dualstackstate-ndp ds) new-ep now-ms))
            (srv0 (dualstackstate-tcp-srv ds))
            (srv1 (fence-srv-listeners-loop (map-keys (tsrv/tcpsrvtable-listeners srv0)) srv0 new-ep)))
       (make-dualstackstate
         (ncore/nativefenceout-broker fo) lk1 arp1 (dualstackstate-icmp-rate ds)
-        (dualstackstate-gw-v4 ds) (dualstackstate-v6-facts ds) ndp1
+        (dualstackstate-gw-v4 ds) v6f1 ndp1
         (dualstackstate-tcp-clients ds) srv1 (dualstackstate-loopback ds)
         (dualstackstate-next-ip-id ds) (ncore/nativefenceout-ifc-fsm fo)
         (ncore/nativefenceout-tuple-tbl fo))))
@@ -433,7 +448,8 @@
                               (sample-ms i64)) -> tsrv/SrvListenAuth
     (let* ((dom (cs/netcaller-dom-id caller))
            (row (v3/listencap-row lcap))
-           (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+           (pr (get-or (cs/netbrokerstate-principals st) dom nil))
+           (untr (if (null pr) 1 (b01 (cs/netprincipal-untrusted pr))))
            (anc (corev2/net-slot-anc-alive-at st slot-id sample-ms))
            (slot (get (cs/netbrokerstate-slots st) slot-id))
            (q (b01 (core/net-quarantined-p st)))
@@ -513,7 +529,8 @@
     (let* ((dom (cs/netcaller-dom-id caller))
            (slot-id (v3/livelistenerentry-slot-id lsn))
            (row (v3/listencap-row lcap))
-           (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+           (pr (get-or (cs/netbrokerstate-principals st) dom nil))
+           (untr (if (null pr) 1 (b01 (cs/netprincipal-untrusted pr))))
            (anc (corev2/net-slot-anc-alive-at st slot-id sample-ms))
            (slot (get (cs/netbrokerstate-slots st) slot-id))
            (q (b01 (core/net-quarantined-p st)))
@@ -541,6 +558,7 @@
 
   ;; Wire public core/net-accept with bounded native TCP server accept-queue dequeue:
   ;; sweeps expired accept-queue children BEFORE peeking head, and commits srv1 ONLY on NetOk.
+  ;; An unregistered caller domain never reaches the srv projection: core/net-accept refuses it ERR_PRINCIPAL.
   (def os-net-ds-accept ((ds DualStackState) (caller cs/NetCaller) (handle i64)
                          (handle-gen i64) (sample-ms i64)) -> (pair DualStackState abi/NetOutcome)
     (let* ((st0 (cs/net-broker-with-now (dualstackstate-broker ds) sample-ms))
@@ -555,7 +573,8 @@
                (srv-sw (tsrv/os-net-tcp-srv-sweep-accept-queue
                          (dualstackstate-tcp-srv ds) lid sample-ms))
                (ds-sw (ds-with-srv ds srv-sw)))
-          (if (or (null lcap) (not (has (tsrv/tcpsrvtable-listeners srv-sw) lid))
+          (if (or (not (has (cs/netbrokerstate-principals st0) (cs/netcaller-dom-id caller)))
+                  (null lcap) (not (has (tsrv/tcpsrvtable-listeners srv-sw) lid))
                   (null (tsrv/tcplistener-accept-queue (get (tsrv/tcpsrvtable-listeners srv-sw) lid))))
             (let ((cr (core/net-accept st0 caller handle handle-gen)))
               (cons (os-net-ds-with-broker ds-sw (cs/netcallresult-state cr))
@@ -633,27 +652,29 @@
                                    (server-slot i64) (client-lease i64) (server-lease i64)
                                    (sample-ms i64)) -> (pair DualStackState lb/LoopbackPubResult)
     (let* ((st (dualstackstate-broker ds))
-           (reg0 (dualstackstate-loopback ds)))
-      (match (lb/loopback-open-queue reg0 conn-id client-dom server-dom client-rec-id server-rec-id
-                                     client-gen server-gen listen-gen family-bit port)
-        ((res/Err ec)
-         (cons ds (lb/make-loopbackpubresult nil ec st reg0 nil nil nil)))
-        ((res/Ok reg1)
-         (let* ((cp (get (cs/netbrokerstate-principals st) client-dom))
-                (fl (lb/make-provfloor (cs/netprincipal-hwm-cls cp) (cs/netprincipal-foreign-hwm cp)
-                                       (cs/netprincipal-sinks-ceil cp) client-dom))
-                (ev (lb/make-loopbackevent (lb/LB-CLASS-ADMISSION) client-dom server-dom
-                                           client-rec-id server-rec-id client-gen server-gen
-                                           t "" fl)))
-           (match (lb/loopback-enqueue reg1 conn-id ev)
-             ((res/Err ec)
-              (cons ds (lb/make-loopbackpubresult nil ec st reg1 nil nil nil)))
-             ((res/Ok reg2)
-              (let ((pr (lb/loopback-publish-event st reg2 conn-id sample-ms client-slot server-slot
-                                                   client-lease server-lease t t)))
-                (cons (ds-with-broker-lb ds (lb/loopbackpubresult-state pr)
-                                         (lb/loopbackpubresult-registry pr))
-                      pr)))))))))
+           (reg0 (dualstackstate-loopback ds))
+           (cp (get-or (cs/netbrokerstate-principals st) client-dom nil)))
+      (if (null cp)
+        (cons ds (lb/make-loopbackpubresult nil "ERR_PRINCIPAL" st reg0 nil nil nil))
+        (match (lb/loopback-open-queue reg0 conn-id client-dom server-dom client-rec-id server-rec-id
+                                       client-gen server-gen listen-gen family-bit port)
+          ((res/Err ec)
+           (cons ds (lb/make-loopbackpubresult nil ec st reg0 nil nil nil)))
+          ((res/Ok reg1)
+           (let* ((fl (lb/make-provfloor (cs/netprincipal-hwm-cls cp) (cs/netprincipal-foreign-hwm cp)
+                                         (cs/netprincipal-sinks-ceil cp) client-dom))
+                  (ev (lb/make-loopbackevent (lb/LB-CLASS-ADMISSION) client-dom server-dom
+                                             client-rec-id server-rec-id client-gen server-gen
+                                             t "" fl)))
+             (match (lb/loopback-enqueue reg1 conn-id ev)
+               ((res/Err ec)
+                (cons ds (lb/make-loopbackpubresult nil ec st reg1 nil nil nil)))
+               ((res/Ok reg2)
+                (let ((pr (lb/loopback-publish-event st reg2 conn-id sample-ms client-slot server-slot
+                                                     client-lease server-lease t t)))
+                  (cons (ds-with-broker-lb ds (lb/loopbackpubresult-state pr)
+                                           (lb/loopbackpubresult-registry pr))
+                        pr))))))))))
 
   ;; Enqueue and publish one live TCP loopback event (CTRL-ACK, DATA, TERMINAL, or DATA-FIN).
   (def os-net-ds-loopback-send ((ds DualStackState) (conn-id i64) (ev-class i64)

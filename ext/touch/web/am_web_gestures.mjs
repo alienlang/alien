@@ -1,4 +1,4 @@
-import { packVel, capUtf8 } from "./am_web_codec.mjs";
+import { packVel, capUtf8, cl } from "./am_web_codec.mjs";
 const TAP = 2, LONG = 3, TEXT = 4, TOGGLE = 5, PINCH = 15, PAN = 16, DTAP = 17;
 export const touchActionFor = (pinch, pan) => (pan ? "none" : "pan-y");
 export class ActivationPermit { #l = true; tryConsume() { const o = this.#l; this.#l = false; return o; } revoke() { this.#l = false; } }
@@ -28,7 +28,7 @@ const pt = (e) => ({ x: e.clientX || 0, y: e.clientY || 0 });
 const isNat = (x, s) => { for (; x && x !== s; x = x.parentNode) { if (/^(INPUT|TEXTAREA|SELECT)$/.test(x.tagName) || (!x.amG && /^(BUTTON|A)$/.test(x.tagName))) return 1; if (x.amG) return 0; } return 1; };
 export class GestureController {
 constructor(host, { now = () => performance.now(), timers = globalThis } = {}) {
-Object.assign(this, { h: host, now, t: timers || globalThis, taps: new Map(), sess: new Map() });
+Object.assign(this, { h: host, now, t: timers || globalThis, taps: new Map(), sess: new Map(), els: new Set() });
 this.gc = (e) => { if (this.sw(e)) { e.stopPropagation?.(); e.preventDefault?.(); } };
 this.gp = (e) => { if (e.pointerType !== "touch" || isNat(e.target, host.mount)) this.g = 0; };
 host.mount?.addEventListener?.("click", this.gc, true);
@@ -79,7 +79,7 @@ step(id, pts) {
 const s = this.sess.get(id), now = this.now(); if (!s) return;
 if (s.kind === PINCH) {
 const m = mid(...pts), [x, y] = this.h.local(id, m.x, m.y, s.T);
-s.a = { arg0: Math.max(16, Math.min(4096, Math.round((256 * dist(...pts)) / s.d0))), arg1: x >>> 0, arg2: y };
+s.a = { arg0: cl(Math.round((256 * dist(...pts)) / s.d0), 16, 4096), arg1: x >>> 0, arg2: y };
 } else {
 const p = pts[0], dt = Math.max(1, now - s.last.at);
 s.v = s.inv((p.x - s.last.x) * 16000 / dt, (p.y - s.last.y) * 16000 / dt).map((q) => q / 16);
@@ -106,15 +106,18 @@ this.tp = { ev: e, id, pid, ...pt(e) };
 if (this.lpE !== e) { this.clr(this.lp); this.lp = 0; }
 if (h.bound(id, LONG) && !this.lp) { this.lpE = e; this.lp = this.t.setTimeout(() => { this.lp = 0; this.kd(); if (h.epoch() === ep && h.bound(id, LONG)) h.emitDirect(this.rec(LONG, id), null); }, 500); }
 if (!h.bound(id, PAN)) return;
-el.setPointerCapture?.(pid); el.amG.set(pid, pt(e));
-const pts = [...el.amG.values()];
+const g = el.amG, had = g.has(pid);
+if (!had && g.size > 1) return;
+el.setPointerCapture?.(pid); g.set(pid, pt(e)); this.els.add(el);
+if (had) return;
+const pts = [...g.values()];
 if (pts.length === 1) this.begin(id, PAN, pts);
 else if (pts.length === 2 && h.bound(id, PINCH)) { this.kd(); this.end(id, 2); this.begin(id, PINCH, pts); }
 }
 move(e, id, el) {
-const pid = e.pointerId; this.clr(this.lp);
+const pid = e.pointerId, g = el.amG; this.clr(this.lp);
 if (this.tp?.pid === pid && dist(this.tp, pt(e)) > 10) this.kd();
-if (el.amG.has(pid)) { el.amG.set(pid, pt(e)); this.step(id, [...el.amG.values()]); }
+if (g.has(pid)) { g.set(pid, pt(e)); this.step(id, [...g.values()]); }
 }
 up(e, id, el) {
 const tp = this.tp, p = pt(e), own = tp && tp.id === id && tp.pid === e.pointerId;
@@ -124,28 +127,27 @@ this.g = { ...p, u: now + 500, n: g && g.u > now && dist(g, p) <= 28 ? g.n + 1 :
 if (!tp.d && dist(tp, p) <= 10 && !el.disabled) this.click(e, id);
 }
 cancel(e, id, el) { this.lift(e, id, el, 3); }
-lift(e, id, el, ph) { if (ph === 3 && this.tp?.pid === e.pointerId) this.tp = 0; this.clr(this.lp); if (el.amG.delete(e.pointerId)) this.end(id, ph); }
+lift(e, id, el, ph) { const g = el.amG; if (ph === 3 && this.tp?.pid === e.pointerId) this.tp = 0; this.clr(this.lp); if (g.delete(e.pointerId)) { g.size || this.els.delete(el); this.end(id, ph); } }
 touch(e, id) {
 if (!this.h.bound(id, PINCH) || this.h.bound(id, PAN)) return;
 const ts = Array.from(e.touches || [], pt).slice(0, 2);
-if (ts.length > 1) this.kd();
-if (e.type === "touchmove" && ts.length > 1) e.preventDefault();
-if (ts.length > 1) this.sess.has(id) ? this.step(id, ts) : this.begin(id, PINCH, ts);
+if (ts.length > 1) { this.kd(); if (e.type === "touchmove") e.preventDefault(); this.sess.has(id) ? this.step(id, ts) : this.begin(id, PINCH, ts); }
 else this.end(id, e.type === "touchcancel" ? 3 : 2);
 }
 wheel(e, id) {
-if (!e.ctrlKey || !this.h.bound(id, PINCH)) return;
+if (!e.ctrlKey || !this.h.bound(id, PINCH) || !Number.isFinite(e.deltaY)) return;
 e.preventDefault();
 let s = this.sess.get(id); if (s && !s.k) return;
 const c = pt(e), at = (r) => [{ x: c.x - r, y: c.y }, { x: c.x + r, y: c.y }];
 if (!s) { this.begin(id, PINCH, at(50)); (s = this.sess.get(id)).k = 1; }
-s.k *= Math.exp(-e.deltaY / 100); this.step(id, at(50 * s.k));
+s.k = cl(s.k * Math.exp(-e.deltaY / 100), 1 / 16, 16); this.step(id, at(50 * s.k));
 this.clr(s.timer); s.timer = this.t.setTimeout(() => { if (this.sess.get(id) === s) this.end(id, 2); }, 150);
 }
 reset(d) {
 for (const p of [...this.taps.values(), ...this.sess.values()]) this.clr(p.timer);
+for (const el of this.els) el.amG.clear();
 this.clr(this.lp); this.lp = this.lpE = this.tp = 0;
-this.taps.clear(); this.sess.clear();
+this.taps.clear(); this.sess.clear(); this.els.clear();
 if (d) { this.g = 0; this.h.mount?.removeEventListener?.("click", this.gc, true); this.h.mount?.removeEventListener?.("pointerdown", this.gp, true); }
 }
 }

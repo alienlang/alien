@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -741,51 +741,36 @@ def xav_t2_check_no_stray_in_loads(arch: str, fn_name: str, imap, i: int, n: int
     else:
         ins = al_vec_ref(imap, i)
         hi = al_wrap((16 + al_wrap((8 * m_in))))
-        hit = (
-            (
+        hit = (None if (not pairp(ins)) else ((
+            lambda op:
                 (
-                    (
+                    lambda w:
                         (
-                            (
-                                (al_bool((nth(3, ins) >= 16)) and al_bool((nth(3, ins) < hi)))
-                                if al_truthy(fixnump(nth(3, ins)))
-                                else None
-                            )
-                            if al_equal(nth(2, ins), 29)
-                            else None
-                        )
-                        if (xav_list_len(ins) >= 4)
-                        else None
-                    )
-                    if (al_eq(head(ins), sym("ldr-d")) or al_eq(head(ins), sym("ldr-x")))
-                    else None
-                )
-                if pairp(ins)
-                else None
-            )
-            if al_equal(arch, "a64")
-            else (
+                            lambda di:
+                                (
+                                    (
+                                        lambda b, lo:
+                                            (al_equal(b, 29) and (al_bool((lo < hi)) and al_bool((al_wrap((lo + w)) > 16))))
+                                    )((
+                                            xav_i3(ins)
+                                            if (al_eq(op, sym("ldp-off")) or
+                                                al_eq(op, sym("ldp-post")) or
+                                                al_eq(op, sym("ldp-d-off")) or
+                                                al_eq(op, sym("ldp-q-off")))
+                                            else xav_i2(ins)
+                                        ), xav_a64_load_off(ins))
+                                    if ((w > 0) and (di < 0))
+                                    else None
+                                )
+                        )(xav_a64_dyn_index(ins))
+                )(xav_a64_load_width(op))
+        )(head(ins)) if al_equal(arch, "a64") else (
+            lambda mk, base, disp, w:
                 (
-                    (
-                        (
-                            (
-                                (al_bool((nth(3, ins) >= 16)) and al_bool((nth(3, ins) < hi)))
-                                if al_truthy(fixnump(nth(3, ins)))
-                                else None
-                            )
-                            if al_equal(nth(2, ins), 5)
-                            else None
-                        )
-                        if (xav_list_len(ins) >= 4)
-                        else None
-                    )
-                    if (al_equal(head(ins), 2) or al_equal(head(ins), 95))
-                    else None
+                    (al_bool(al_num_eq(mk, 1)) or al_bool(al_num_eq(mk, 2))) and
+                    (al_bool(al_num_eq(base, 5)) and (al_bool((disp < hi)) and al_bool((al_wrap((disp + w)) > 16))))
                 )
-                if pairp(ins)
-                else None
-            )
-        )
+        )(*(xav_amir_mem_info(ins)))))
         if al_truthy(hit):
             return (None, (fn_name + "@" + str(i) + ": Tier-2 incoming slot read outside entry-copy window"))
         else:
@@ -860,20 +845,50 @@ def xav_t2_bar_inst_p(arch: str, ins) -> bool:
                         (
                             al_eq(op, sym("cbnz")) or
                             (
-                                al_eq(op, sym("bl")) or
+                                al_eq(op, sym("tbz")) or
                                 (
-                                    al_eq(op, sym("blr")) or
+                                    al_eq(op, sym("tbnz")) or
                                     (
-                                        al_eq(op, sym("ret")) or
+                                        al_eq(op, sym("bl")) or
                                         (
+                                            al_eq(op, sym("blr")) or
                                             (
-                                                al_eq(op, sym("sub-i")) or
+                                                al_eq(op, sym("br")) or
                                                 (
-                                                    al_eq(op, sym("add-i")) or
-                                                    (al_eq(op, sym("sub-r")) or (al_eq(op, sym("add-r")) or al_eq(op, sym("mov-rr"))))
+                                                    al_eq(op, sym("ret")) or
+                                                    (
+                                                        al_eq(op, sym("brk")) or
+                                                        (
+                                                            al_eq(op, sym("stp-pre")) or
+                                                            (
+                                                                al_eq(op, sym("ldp-post")) or
+                                                                (
+                                                                    (
+                                                                        al_eq(op, sym("sub-i")) or
+                                                                        (
+                                                                            al_eq(op, sym("add-i")) or
+                                                                            (
+                                                                                al_eq(op, sym("sub-i12")) or
+                                                                                (
+                                                                                    al_eq(op, sym("add-i12")) or
+                                                                                    (
+                                                                                        al_eq(op, sym("sub-r")) or
+                                                                                        (
+                                                                                            al_eq(op, sym("add-r")) or
+                                                                                            (al_eq(op, sym("sub-ext")) or (al_eq(op, sym("add-ext")) or al_eq(op, sym("mov-rr"))))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    ) and
+                                                                    (pairp(tail(ins)) and al_equal(nth(1, ins), 31))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
                                                 )
-                                            ) and
-                                            (pairp(tail(ins)) and al_equal(nth(1, ins), 31))
+                                            )
                                         )
                                     )
                                 )
@@ -886,26 +901,44 @@ def xav_t2_bar_inst_p(arch: str, ins) -> bool:
     else:
         op = head(ins)
         return (
-            al_equal(op, 0) or
-            (
-                al_equal(op, 5) or
-                (
-                    al_equal(op, 7) or
-                    (
-                        al_equal(op, 9) or
-                        (
-                            al_equal(op, 18) or
-                            (
-                                al_equal(op, 19) or
-                                (
-                                    al_equal(op, 21) or
-                                    (
-                                        al_equal(op, 59) or
-                                        (
-                                            al_equal(op, 60) or
-                                            (
-                                                (al_equal(op, 1) or (al_equal(op, 11) or (al_equal(op, 12) or al_equal(op, 14)))) and
-                                                (pairp(tail(ins)) and al_equal(nth(1, ins), 4))
+            True
+            if al_equal(op, 0)
+            else (
+                True
+                if al_equal(op, 5)
+                else (
+                    True
+                    if al_equal(op, 6)
+                    else (
+                        True
+                        if al_equal(op, 7)
+                        else (
+                            True
+                            if al_equal(op, 8)
+                            else (
+                                True
+                                if al_equal(op, 9)
+                                else (
+                                    True
+                                    if al_equal(op, 18)
+                                    else (
+                                        True
+                                        if al_equal(op, 19)
+                                        else (
+                                            True
+                                            if al_equal(op, 20)
+                                            else (
+                                                True
+                                                if al_equal(op, 21)
+                                                else (
+                                                    True
+                                                    if al_equal(op, 59)
+                                                    else (
+                                                        True
+                                                        if al_equal(op, 60)
+                                                        else (lambda _rm, wm, _xr, _xw: al_bool((not al_num_eq((wm & 16), 0))))(*(xav_amir_rw_masks(ins)))
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -3232,7 +3265,7 @@ def xav_t2_check_calls_loop(arch: str, fn_name: str, recs, acs, imap, n: int, ou
         else:
             return xav_t2_check_calls_loop(arch, fn_name, tail(recs), (tail(acs) if pairp(acs) else None), imap, n, out_bytes, pset, snaps, uc1, us1)
 
-# Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+# Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 # AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
 # local
 def xav_t2_check_no_stray_out_stores(arch: str, fn_name: str, imap, i: int, n: int, out_bytes: int, used):
@@ -3247,70 +3280,23 @@ def xav_t2_check_no_stray_out_stores(arch: str, fn_name: str, imap, i: int, n: i
             al_equal(arch, "a64") and
             (al_equal(ins, [sym("str-x"), 16, 31, 0]) and al_equal(prev, [sym("sub-i"), 31, 31, 16]))
         )
-        hit = (None if al_truthy(a64_tmp_spill) else (al_or(
-            (
+        hit = (None if (al_truthy(a64_tmp_spill) or (not pairp(ins))) else ((
+            lambda is_st, base, lo, hi:
                 (
-                    (
-                        (
-                            (
-                                (al_bool((nth(3, ins) >= 0)) and al_bool((nth(3, ins) < out_bytes)))
-                                if al_truthy(fixnump(nth(3, ins)))
-                                else None
-                            )
-                            if al_equal(nth(2, ins), 31)
-                            else None
-                        )
-                        if (xav_list_len(ins) >= 4)
-                        else None
-                    )
-                    if (al_eq(head(ins), sym("str-d")) or al_eq(head(ins), sym("str-x")))
+                    (al_bool(al_num_eq(base, 31)) and (al_bool((lo < out_bytes)) and al_bool((hi > 0))))
+                    if al_truthy(is_st)
                     else None
                 )
-                if pairp(ins)
-                else None
-            ),
-            lambda: (
+        )(*(xav_t2_a64_store_span(ins))) if al_equal(arch, "a64") else (
+            lambda mk, base, disp, w:
                 (
+                    (al_bool(al_num_eq(mk, 3)) or (al_bool(al_num_eq(mk, 4)) or al_bool(al_num_eq(mk, 5)))) and
                     (
-                        (
-                            (
-                                (al_bool((nth(4, ins) >= 0)) and al_bool((al_wrap((nth(4, ins) * 8)) < out_bytes)))
-                                if al_truthy(fixnump(nth(4, ins)))
-                                else None
-                            )
-                            if al_equal(nth(3, ins), 31)
-                            else None
-                        )
-                        if (xav_list_len(ins) >= 5)
-                        else None
+                        al_bool(al_num_eq(base, 4)) and
+                        (al_bool((disp < out_bytes)) and al_bool((al_wrap((disp + w)) > 0)))
                     )
-                    if (al_eq(head(ins), sym("stp-d-off")) or al_eq(head(ins), sym("stp-off")))
-                    else None
                 )
-                if pairp(ins)
-                else None
-            )
-        ) if al_equal(arch, "a64") else (
-            (
-                (
-                    (
-                        (
-                            (al_bool((nth(2, ins) >= 0)) and al_bool((nth(2, ins) < out_bytes)))
-                            if al_truthy(fixnump(nth(2, ins)))
-                            else None
-                        )
-                        if al_equal(nth(1, ins), 4)
-                        else None
-                    )
-                    if (xav_list_len(ins) >= 4)
-                    else None
-                )
-                if (al_equal(head(ins), 3) or al_equal(head(ins), 96))
-                else None
-            )
-            if pairp(ins)
-            else None
-        )))
+        )(*(xav_amir_mem_info(ins)))))
         if al_truthy(hit):
             return (None, (fn_name + "@" + str(i) + ": stray store into Tier-2 outgoing stack area"))
         else:
@@ -3346,20 +3332,17 @@ def xav_t2_check_raw_mv_no_tc_loop(arch: str, fn_name: str, imap, i: int, n: int
         return (True, "OK")
     else:
         ins = al_vec_ref(imap, i)
-        hit = (((
-            lambda off:
-                (True if (al_num_eq(off, 216) or ((off >= 232) and (off < 264))) else ((al_bool((not al_equal(nth(1, ins), 31))) or al_bool((not al_truthy(has_call)))) if al_num_eq(off, 224) else None))
-        )(nth(3, ins)) if (pairp(ins) and
-            al_eq(head(ins), sym("str-x")) and
-            (xav_list_len(ins) >= 4) and
-            al_equal(nth(2, ins), 28) and
-            al_truthy(fixnump(nth(3, ins)))) else (True if (pairp(ins) and
-            al_eq(head(ins), sym("stp-off")) and
-            (xav_list_len(ins) >= 5) and
-            al_equal(nth(3, ins), 28) and
-            al_truthy(fixnump(nth(4, ins))) and
-            (al_wrap((nth(4, ins) * 8)) >= 216) and
-            (al_wrap((nth(4, ins) * 8)) < 264)) else None)) if al_equal(arch, "a64") else ((
+        hit = (None if (not pairp(ins)) else ((
+            lambda is_st, base, lo, hi:
+                (
+                    al_bool((not (al_truthy(has_call) and
+                        (al_eq(head(ins), sym("str-x")) or al_eq(head(ins), sym("stur-x"))) and
+                        al_equal(nth(1, ins), 31) and
+                        al_num_eq(lo, 224))))
+                    if (al_truthy(is_st) and al_num_eq(base, 28) and (lo < 264) and (hi > 216))
+                    else None
+                )
+        )(*(xav_t2_a64_store_span(ins))) if al_equal(arch, "a64") else ((
             lambda off:
                 (
                     lambda reg:
@@ -3375,18 +3358,15 @@ def xav_t2_check_raw_mv_no_tc_loop(arch: str, fn_name: str, imap, i: int, n: int
                                     ))
                         )((al_vec_ref(imap, al_wrap((i - 1))) if (i > 0) else None))
                 )(nth(2, ins))
-        )(nth(1, ins)) if (pairp(ins) and
-            al_equal(head(ins), 71) and
+        )(nth(1, ins)) if (al_equal(head(ins), 71) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins))) and
-            (nth(1, ins) >= 216) and
-            (nth(1, ins) < 264)) else ((
-            lambda off:
-                (True if (al_num_eq(off, 216) or ((off >= 232) and (off < 264))) else ((al_bool((not al_equal(nth(2, ins), 0))) or al_bool((not al_truthy(has_call)))) if al_num_eq(off, 224) else None))
-        )(nth(1, ins)) if (pairp(ins) and
-            al_equal(head(ins), 150) and
+            (nth(1, ins) < 264) and
+            (al_wrap((nth(1, ins) + 8)) > 216)) else (al_bool((not (al_truthy(has_call) and al_num_eq(nth(1, ins), 224) and al_equal(nth(2, ins), 0)))) if (al_equal(head(ins), 150) and
             (xav_list_len(ins) >= 3) and
-            al_truthy(fixnump(nth(1, ins)))) else None)))
+            al_truthy(fixnump(nth(1, ins))) and
+            (nth(1, ins) < 264) and
+            (al_wrap((nth(1, ins) + 8)) > 216)) else None))))
         if al_truthy(hit):
             return (None, (fn_name + "@" + str(i) + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"))
         else:
@@ -3855,32 +3835,51 @@ def xav_t2_merge_mvmin(ks, cand, mvmin):
         cur = al_map_get_or(mvmin, k, 0)
         return xav_t2_merge_mvmin(tail(ks), cand, (map_put(mvmin, k, nv) if (nv > cur) else mvmin))
 
-# Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`).
+# Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+# target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
 # local
-def xav_t2_x64_tail_edges(insts, fset, acc):
-    if (not pairp(insts)):
+def xav_t2_x64_tail_edges(imap, i: int, n: int, l2b, fset, acc):
+    if (i >= n):
         return acc
     else:
-        ins = head(insts)
+        ins = al_vec_ref(imap, i)
         op = (head(ins) if pairp(ins) else -1)
-        if (al_equal(op, 7) and pairp(tail(ins)) and stringp(nth(1, ins)) and (nth(1, ins) in fset)):
-            return xav_t2_x64_tail_edges(tail(insts), fset, cons(nth(1, ins), acc))
+        if (al_equal(op, 5) or al_equal(op, 6) or al_equal(op, 7) or al_equal(op, 8)):
+            tgt = ((nth(2, ins) if (xav_list_len(ins) >= 3) else None) if (al_equal(op, 5) or al_equal(op, 6)) else (nth(1, ins) if pairp(tail(ins)) else None))
+            if ((tgt is None) or (xav_lbl_key(tgt) in l2b) or al_truthy(xav_trap_label_p(tgt))):
+                return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
+            elif (stringp(tgt) and (tgt in fset)):
+                return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(tgt, acc))
+            else:
+                return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(sym("indirect"), acc))
         elif al_equal(op, 60):
-            return xav_t2_x64_tail_edges(tail(insts), fset, cons(sym("indirect"), acc))
+            _jl, tlbl = xav_amir_jtbl_load_site(imap, 0, al_wrap((i - 1)), xav_i1(ins), 3)
+            if (tlbl is None):
+                return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(sym("indirect"), acc))
+            else:
+                return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
         else:
-            return xav_t2_x64_tail_edges(tail(insts), fset, acc)
+            return xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
 
-# Collect `(fn-name . targets)` tail-edge list across `fents`.
+# Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`.
 # local
-def xav_t2_collect_tail_edges(fents, fset, acc):
+def xav_t2_collect_tail_edges(fents, fset, icache, acc):
     if (not pairp(fents)):
         return acc
     else:
         fe = head(fents)
         fn_name = (nth(0, fe) if (pairp(fe) and stringp(nth(0, fe))) else None)
-        insts = (nth(4, fe) if (pairp(fe) and (xav_list_len(fe) >= 5)) else None)
-        ts = (xav_t2_x64_tail_edges(insts, fset, None) if (stringp(fn_name) and pairp(insts)) else None)
-        return xav_t2_collect_tail_edges(tail(fents), fset, (acc if (ts is None) else cons(cons(fn_name, ts), acc)))
+        idx_res = (
+            icache.get(fn_name)
+            if (stringp(fn_name) and (not (icache is None)) and (fn_name in icache))
+            else None
+        )
+        ts = (
+            ([sym("indirect")] if stringp(fn_name) else None)
+            if (idx_res is None)
+            else xav_t2_x64_tail_edges(nth(1, idx_res), 0, nth(0, idx_res), nth(4, idx_res), fset, None)
+        )
+        return xav_t2_collect_tail_edges(tail(fents), fset, icache, (acc if (ts is None) else cons(cons(fn_name, ts), acc)))
 
 # Minimum `mvmin` count across tailcall targets `ts` (indirect or unknown -> 1).
 # local
@@ -3944,7 +3943,7 @@ def xav_t2_seed_raw_mv_mvmin(fents, lmod, mvmin, icache):
             cand1 = xav_t2_mvmin_cfg_fix(meta, cand0, mvmin, icache, al_wrap((2 + al_len(cand0))))
             m1 = xav_t2_merge_mvmin(map_keys(cand1), cand1, mvmin)
             fset = xav_t2_fn_name_set(fents, {})
-            edges = xav_t2_collect_tail_edges(fents, fset, None)
+            edges = xav_t2_collect_tail_edges(fents, fset, icache, None)
             if (edges is None):
                 return m1
             else:
@@ -3994,6 +3993,32 @@ def xav_tier2_verify_loop(arch: str, fents, pos_afns, fmap, seen_afns, v2_p: boo
                     return (None, msg)
                 else:
                     return xav_tier2_verify_loop(arch, tail(fents), (tail(pos_afns) if pairp(pos_afns) else None), fmap, (map_put(seen_afns, anm, fn_name) if stringp(anm) else seen_afns), v2_p, has_lmod, lbl_to_air)
+
+# Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
+# local
+def xav_t2_raw_mv_set_loop(fents, pos_afns, fmap, acc: XaiStrSet) -> XaiStrSet:
+    if (not pairp(fents)):
+        return acc
+    else:
+        fe = head(fents)
+        pafn = (head(pos_afns) if pairp(pos_afns) else None)
+        next_p = (tail(pos_afns) if pairp(pos_afns) else None)
+        fn_name = (nth(0, fe) if (pairp(fe) and stringp(nth(0, fe))) else None)
+        if (not stringp(fn_name)):
+            return xav_t2_raw_mv_set_loop(tail(fents), next_p, fmap, acc)
+        else:
+            ok, _msg, afn = xav_t2_bind_one_air_fn(fe, fn_name, fmap, pafn, True)
+            parts = (xav_t2_air_fn_parts(afn) if (al_truthy(ok) and (not (afn is None))) else None)
+            conv = ("legacy" if (parts is None) else xav_t2_air_conv(nth(2, parts)))
+            return xav_t2_raw_mv_set_loop(tail(fents), next_p, fmap, (map_put(acc, fn_name, True) if al_truthy(xav_t2_conv_has_p(conv, "raw-mv")) else acc))
+
+# Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+def xav_t2_raw_mv_set(fents, lmod) -> XaiStrSet:
+    afns = (None if (lmod is None) else xav_t2_lmod_funcs(lmod))
+    if ((afns is None) or (not pairp(fents))):
+        return {}
+    else:
+        return xav_t2_raw_mv_set_loop(fents, (afns if al_num_eq(xav_list_len(fents), xav_list_len(afns)) else None), xav_t2_air_fn_map(afns, {}), {})
 
 # Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed MIR<->AIR binding across all x86-64 entries.
 def xav_x64_tier2_verify_mod(fents, lmod, v2_p: bool) -> tuple[bool, str]:

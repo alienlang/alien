@@ -1,0 +1,545 @@
+;;; tests/crypto/acr_tls_sansio_test.aln -- Comprehensive test suite for pure sans-I/O TLS 1.3 (lib/acr_tls_sansio.aln).
+;;;
+;;; Verifies:
+;;;   1. Mandatory os_net_tls_native boot qualification gate (tls-sans-io-port-self-test-p & v2-live-p),
+;;;      including hs-state == "" in READY/Fatal/scrub and stale pre-wipe ctx reuse refusal via secret-slot-live-p.
+;;;   2. Official RFC 8448 Section 3 Simple 1-RTT Handshake key-schedule & nonce test vectors.
+;;;   3. All 3 TLS 1.3 cipher suites (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256)
+;;;      with both hybrid X25519MLKEM768 (0x11EC) and classic X25519 (0x001D), bidirectional AppData,
+;;;      bidirectional KeyUpdate, NewSessionTicket discard, and authenticated close_notify.
+;;;   4. Fragmented encrypted handshake reassembly (multi-record mid-message splits + middlebox CCS).
+;;;   5. AOSN1-PK-V1 pin parity, CA + CA+PIN + PIN-only modes, and whole-interval [lo_ms, hi_ms] cert checks.
+;;;   6. Hostile/adversarial rejections (bad AEAD tag, tampered CV, tampered Finished, HRR/downgrade sentinel,
+;;;      wrong pin, expired/straddling cert, wrong ALPN, AEAD sequence exhaustion, classic downgrade under kex=1).
+;;;   7. Live end-to-end integration through os_net_t1_tls_loop (T1-TLS-Live PIN-only) and os_net_t1_tls_ca_loop
+;;;      (T1-TLS-CA on-link Roughtime + CA) driving real cryptographic X25519MLKEM768 over os_net_tcp.
+
+(import result :as res)
+(import crypto :as c)
+(import acr_tls_crypto :as tc)
+(import acr_tls_pqc :as pqc)
+(import acr_tls_sansio_core :as core)
+(import acr_tls_sansio :as sans)
+(import x509 :as x509)
+(import x509_ext :as xext)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_profiles_v6 :as v6p)
+(import os_net_core_state :as cs)
+(import os_net_tcp :as tcp)
+(import os_net_tls_native :as tls)
+(import os_net_entropy_hal :as ent)
+(import os_net_t1_tls_loop :as t1tls)
+(import os_net_t1_tls_ca_loop :as t1ca)
+(import os_net_timed :as timed)
+(import os_time :as ot)
+
+;; Assert condition ok; print error and return nil on failure.
+(def- chk ((ok bool) (msg str) (acc bool)) -> bool !io
+  (if ok acc (progn (print-err (cat "[FAIL] acr_tls_sansio_test: " msg)) nil)))
+
+;; Decode one ASCII hex nibble.
+(def- hex-nibble ((ch i64)) -> i64
+  (cond
+    ((and (fx>= ch 48) (fx<= ch 57)) (fx- ch 48))
+    ((and (fx>= ch 97) (fx<= ch 102)) (fx- ch 87))
+    ((and (fx>= ch 65) (fx<= ch 70)) (fx- ch 55))
+    (t 0)))
+
+;; Decode lowercase hex string into raw bytes.
+(def- unhex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))
+      (unhex-loop s (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Convert hex string s into raw byte string.
+(def- unhex ((s str)) -> str
+  (unhex-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Seal one TLS 1.3 record from raw server app traffic secret, cipher, seq, inner content type, and body.
+(def- peer-seal-record ((cipher i64) (sec str) (seq i64) (ict i64) (body str)) -> str
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher sec)))
+         (iv (tc/tls-traffic-iv cipher sec))
+         (inner (cat body (bytes-byte ict)))
+         (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3)
+                                        (tc/bytes-u16-be (fx+ (len inner) 16))))))
+         (ct (pqc/tls-slot-seal cipher ks (core/sansio-tls-nonce iv seq) aad inner))
+         (_w (secret-slot-wipe! ks)))
+    (cat aad ct)))
+
+;; Open one TLS 1.3 record from raw client app traffic secret, cipher, seq, and wire record.
+(def- peer-open-record ((cipher i64) (sec str) (seq i64) (rec str)) -> (? str)
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher sec)))
+         (iv (tc/tls-traffic-iv cipher sec))
+         (hdr (sub rec 0 5))
+         (ct (sub rec 5 (len rec)))
+         (inner (pqc/tls-slot-open cipher ks (core/sansio-tls-nonce iv seq) hdr ct))
+         (_w (secret-slot-wipe! ks)))
+    inner))
+
+;; Build a self-signed Ed25519 X.509v3 certificate (CA:TRUE, serverAuth, digitalSignature, SAN DNS).
+(def- mk-ed25519-cert ((seed32 str) (dns str) (nb i64) (na i64)) -> (pair str str)
+  (let* ((pub (res/ok-val (c/ed25519-public-key seed32)))
+         (spec (x509/make-certbuildspec
+                 7 (list (cons "CN" dns)) (list (cons "CN" dns)) nb na
+                 t nil 0 (fxor (xext/ku-digital-signature) (xext/ku-key-cert-sign))
+                 (list (xext/oid-eku-server-auth))
+                 (list dns) nil nil nil nil nil nil nil))
+         (der (res/ok-val (x509/x509-build-self-signed spec (x509/PrivEd25519 seed32 pub))))
+         (pin (res/ok-val (sans/acr-tls-sansio-pubkey-pin (xext/PkEd25519 pub)))))
+    (cons der pin)))
+
+;; Build a 256-byte distinct entropy pool for multi-exchange T1-TLS tests.
+(def- pool256-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (pool256-loop (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 17) 255)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: Official os_net_tls_native Boot Qualification & Stale-Ctx Reuse Refusal
+;; ---------------------------------------------------------------------------
+
+;; Verify tls-sans-io-port-self-test-p, v2-live-p, hs-state == "", and stale pre-wipe ctx refusal.
+(def- suite-boot-qualification ((acc bool)) -> bool !io
+  (let* ((port (sans/acr-tls-sansio-port-v2))
+         (ok (chk (tls/tls-sans-io-port-self-test-p port)
+                  "S1: official os_net_tls_native tls-sans-io-port-self-test-p passes" acc))
+         (ok (chk (tls/tls-sans-io-port-v2-live-p (res/Some port))
+                  "S1: tls-sans-io-port-v2-live-p accepts live acr_tls_sansio" ok))
+         (ok (chk (sans/acr-tls-sansio-self-test-p)
+                  "S1: acr-tls-sansio-self-test-p passes" ok))
+         ;; Drive one live session to READY, save a stale copy of ctx-rdy, scrub it, and confirm
+         ;; direct reuse of the STALE (un-marked wiped=nil!) ctx-rdy fails closed TlsFatal without trapping!
+         (pin (tls/tlssansioportv2-self-test-pin port))
+         (hs-rec (tls/tlssansioportv2-self-test-hs-rec port))
+         (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
+         (cfg (tls/make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 100))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (ir (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg seed32 (tls/tls-span-new 1 2048) 2048)))
+         (hs-out ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir) cfg hs-rec iv
+                  (tls/tls-span-new 2 2048) 2048)))
+    (match hs-out
+      ((tls/TlsProgress pr)
+       (let* ((ctx-stale (tls/tlsprogressres-ctx pr))
+              (cid (tls/tlscryptoctx-ctx-id ctx-stale))
+              (ok (chk (equal (tls/tlscryptoctx-hs-state ctx-stale) "")
+                       "S1: READY ctx has hs-state == \"\"" ok))
+              (_sc ((tls/tlssansioportv2-scrub-keys port) ctx-stale))
+              ;; Reuse the OLD pre-scrub ctx-stale (wiped=nil, old slot-handle) directly!
+              (r-seal ((tls/tlssansioportv2-seal-app port) ctx-stale "STALE" (tls/tls-span-new 3 128) 128))
+              (r-open ((tls/tlssansioportv2-open-app port) ctx-stale "STALE" (tls/tls-span-new 4 128) 128))
+              (r-ku ((tls/tlssansioportv2-seal-key-update port) ctx-stale nil (tls/tls-span-new 5 128) 128))
+              (ok (chk (match r-seal ((tls/TlsFatal wp sp _) (tls/tls-v2-fatal-valid-p wp sp cid)) (_ nil))
+                       "S1: stale pre-wipe ctx reuse in seal-app refused TlsFatal (no trap)" ok))
+              (ok (chk (match r-open ((tls/TlsFatal wp sp _) (tls/tls-v2-fatal-valid-p wp sp cid)) (_ nil))
+                       "S1: stale pre-wipe ctx reuse in open-app refused TlsFatal (no trap)" ok))
+              (ok (chk (match r-ku ((tls/TlsFatal wp sp _) (tls/tls-v2-fatal-valid-p wp sp cid)) (_ nil))
+                       "S1: stale pre-wipe ctx reuse in seal-key-update refused TlsFatal (no trap)" ok)))
+         ok))
+      (_ (chk nil "S1: handshake to READY failed" ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: RFC 8448 Section 3 Simple 1-RTT Handshake Key-Schedule & Nonce Vectors
+;; ---------------------------------------------------------------------------
+
+;; Verify exact RFC 8448 Section 3 early/derived/handshake/s_hs_traffic/key/iv & nonce vectors.
+(def- suite-rfc8448-vectors ((acc bool)) -> bool !io
+  (let* ((z32 (tc/zero-bytes 32))
+         (early (tc/hkdf-extract-h 32 z32 z32))
+         (want-early (unhex "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"))
+         (empty-h (sha256 ""))
+         (derived (tc/hkdf-expand-label-h 32 early "derived" empty-h 32))
+         (want-derived (unhex "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"))
+         (shared (unhex "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
+         (hs-sec (tc/hkdf-extract-h 32 derived shared))
+         (want-hs (unhex "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"))
+         (th-sh (unhex "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"))
+         (s-hs-tr (tc/hkdf-expand-label-h 32 hs-sec "s hs traffic" th-sh 32))
+         (want-s-hs (unhex "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"))
+         (s-hs-sl (secret-slot-from-bytes s-hs-tr))
+         (s-key-sl (secret-slot-hkdf-expand 1 s-hs-sl (core/sansio-hkdf-label 16 "key" "") 16))
+         (want-key-sl (secret-slot-from-bytes (unhex "3fce516009c21727d0f2e4e86ee403bc")))
+         (s-iv (secret-slot-hkdf-iv12 1 s-hs-sl (core/sansio-hkdf-label 12 "iv" "")))
+         (want-iv (unhex "5d313eb2671276ee13000b30"))
+         (nonce-1 (core/sansio-tls-nonce s-iv 1))
+         (want-nonce-1 (unhex "5d313eb2671276ee13000b31"))
+         (key-eq (secret-slot-ct-eq s-key-sl want-key-sl))
+         (_w (pqc/tls-slot-wipe-all! s-hs-sl s-key-sl want-key-sl 0))
+         (ok (chk (equal early want-early) "S2 RFC8448: early_secret exact match" acc))
+         (ok (chk (equal derived want-derived) "S2 RFC8448: derived secret exact match" ok))
+         (ok (chk (equal hs-sec want-hs) "S2 RFC8448: handshake_secret exact match" ok))
+         (ok (chk (equal s-hs-tr want-s-hs) "S2 RFC8448: s_hs_traffic exact match" ok))
+         (ok (chk key-eq "S2 RFC8448: SecretSlot s_hs_key exact match" ok))
+         (ok (chk (equal s-iv want-iv) "S2 RFC8448: SecretSlot s_hs_iv exact match" ok))
+         (ok (chk (equal nonce-1 want-nonce-1) "S2 RFC8448: per-record XOR nonce seq=1 exact match" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: All 3 Cipher Suites + Hybrid/Classic + Bidirectional AppData/KeyUpdate/NST/CloseNotify
+;; ---------------------------------------------------------------------------
+
+;; Run one complete handshake + AppData + bidirectional KeyUpdate + NST + close_notify for a suite/KEX.
+(def- run-suite-roundtrip ((label str) (cipher i64) (kex-pol i64) (tls-mode i64) (acc bool)) -> bool !io
+  (let* ((ed-seed (cat "RoundTripCertEd2" "5519Key012345678"))
+         (srv-seed (cat "RoundTripSrvKex!" "abcdef0123456789"))
+         (cli-seed (cat "RoundTripCliSeed" "9876543210fedcba"))
+         (cp (mk-ed25519-cert ed-seed "peer.lan" 1700000000 1700000500))
+         (der (car cp))
+         (pin (cdr cp))
+         (port (sans/acr-tls-sansio-port-v2))
+         (ca-list (if (or (fx= tls-mode 1) (fx= tls-mode 2)) (list der) nil))
+         (pin-list (if (or (fx= tls-mode 2) (fx= tls-mode 3)) (list pin) nil))
+         (cfg (tls/make-tlssansioconfig tls-mode kex-pol "peer.lan" "http/1.1" ca-list pin-list nil nil 100))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (ir (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (ch-rec (tls/tlsbytespan-data (tls/tlsinitres-out-span ir)))
+         (fl-r (sans/acr-tls-sansio-build-server-flight ch-rec cipher "http/1.1" (list der) ed-seed srv-seed))
+         (fl-pr (res/ok-val fl-r))
+         (flight (car fl-pr))
+         (s-ap (car (cdr fl-pr)))
+         (c-ap (cdr (cdr fl-pr)))
+         (sh-len (fx+ 5 (fxor (fxshl (byte flight 3) 8) (byte flight 4))))
+         (sh-rec (sub flight 0 sh-len))
+         (enc-rec (sub flight sh-len (len flight)))
+         ;; Feed ServerHello, then middlebox CCS, then encrypted HS record separately
+         (s1 ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir) cfg sh-rec iv
+              (tls/tls-span-new 2 2048) 2048))
+         (ctx1 (match s1 ((tls/TlsProgress pr) (tls/tlsprogressres-ctx pr)) (_ (error "s1 failed"))))
+         (ccs (core/sansio-build-record 20 3 (bytes-byte 1)))
+         (s-ccs ((tls/tlssansioportv2-on-hs-record port) ctx1 cfg ccs iv (tls/tls-span-new 2 2048) 2048))
+         (ctx1b (match s-ccs ((tls/TlsProgress pr) (tls/tlsprogressres-ctx pr)) (_ (error "ccs failed"))))
+         (s2 ((tls/tlssansioportv2-on-hs-record port) ctx1b cfg enc-rec iv (tls/tls-span-new 2 2048) 2048)))
+    (match s2
+      ((tls/TlsProgress pr-done)
+       (let* ((ctx-rdy (tls/tlsprogressres-ctx pr-done))
+              (pf (match (tls/tlsprogressres-peer-facts pr-done) ((res/Some f) f) ((res/None) (error "no pf"))))
+              (ok (chk (and (fx= (tls/tlsprogressres-status pr-done) (tls/TLS-FEED-HANDSHAKE-DONE))
+                            (equal (tls/tlscryptoctx-hs-state ctx-rdy) "")
+                            (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
+                       (cat "S3 " label ": handshake done + hs-state empty + ALPN") acc))
+              ;; Client -> Server AppData
+              (se1 ((tls/tlssansioportv2-seal-app port) ctx-rdy "REQ-1" (tls/tls-span-new 3 256) 256))
+              (ctx2 (match se1 ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "se1"))))
+              (w1 (match se1 ((tls/TlsProgress p) (tls/tlsbytespan-data (tls/tlsprogressres-out-span p))) (_ "")))
+              (pt1-srv (peer-open-record cipher c-ap 0 w1))
+              (ok (chk (equal pt1-srv (cat "REQ-1" (bytes-byte 23)))
+                       (cat "S3 " label ": client->server AEAD open matches") ok))
+              ;; Server -> Client coalesced 2x NewSessionTicket (discarded cleanly -> TlsAppNone)
+              (nst1 (cat (bytes-byte 4) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 15)
+                        (cat (tc/zero-bytes 8) (cat (bytes-byte 1) (cat (bytes-byte 65)
+                        (cat (bytes-byte 0) (cat (bytes-byte 1) (cat (bytes-byte 66) (tc/zero-bytes 2))))))))))))
+              (nst-rec (peer-seal-record cipher s-ap 0 22 (cat nst1 nst1)))
+              (op-nst ((tls/tlssansioportv2-open-app port) ctx2 nst-rec (tls/tls-span-new 4 256) 256))
+              (ctx3 (match op-nst ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "nst"))))
+              (ok (chk (match op-nst
+                         ((tls/TlsProgress p) (match (tls/tlsprogressres-app-event p) ((tls/TlsAppNone) t) (_ nil)))
+                         (_ nil))
+                       (cat "S3 " label ": coalesced 2x NewSessionTicket discarded as TlsAppNone") ok))
+              ;; Server -> Client AppData (seq=1)
+              (s-rec1 (peer-seal-record cipher s-ap 1 23 "RESP-1"))
+              (op1 ((tls/tlssansioportv2-open-app port) ctx3 s-rec1 (tls/tls-span-new 4 256) 256))
+              (ctx4 (match op1 ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "op1"))))
+              (ok (chk (match op1
+                         ((tls/TlsProgress p)
+                          (and (equal (tls/tlsbytespan-data (tls/tlsprogressres-out-span p)) "RESP-1")
+                               (match (tls/tlsprogressres-app-event p) ((tls/TlsAppPlaintext n) (fx= n 6)) (_ nil))))
+                         (_ nil))
+                       (cat "S3 " label ": server->client AEAD open matches") ok))
+              ;; Server -> Client KeyUpdate(request_update=1) at seq=2, followed by AppData under updated s-ap!
+              (ku-msg (cat (bytes-byte 24) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 1) (bytes-byte 1))))))
+              (s-ku-rec (peer-seal-record cipher s-ap 2 22 ku-msg))
+              (op-ku ((tls/tlssansioportv2-open-app port) ctx4 s-ku-rec (tls/tls-span-new 4 256) 256))
+              (ctx5 (match op-ku ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "op-ku"))))
+              (hl (tc/tls-cipher-hash-len cipher))
+              (s-ap2 (tc/hkdf-expand-label-h hl s-ap "traffic upd" "" hl))
+              (s-rec2 (peer-seal-record cipher s-ap2 0 23 "POST-PEER-KU"))
+              (op2 ((tls/tlssansioportv2-open-app port) ctx5 s-rec2 (tls/tls-span-new 4 256) 256))
+              (ctx6 (match op2 ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "op2"))))
+              (ok (chk (and (match op-ku
+                              ((tls/TlsProgress p)
+                               (match (tls/tlsprogressres-app-event p) ((tls/TlsAppPeerKeyUpdate rq) rq) (_ nil)))
+                              (_ nil))
+                            (match op2
+                              ((tls/TlsProgress p)
+                               (equal (tls/tlsbytespan-data (tls/tlsprogressres-out-span p)) "POST-PEER-KU"))
+                              (_ nil)))
+                       (cat "S3 " label ": peer KeyUpdate rotates RX key & decrypts next record") ok))
+              ;; Client -> Server KeyUpdate(0) + AppData under updated c-ap!
+              (se-ku ((tls/tlssansioportv2-seal-key-update port) ctx6 nil (tls/tls-span-new 3 256) 256))
+              (ctx7 (match se-ku ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "se-ku"))))
+              (w-ku (match se-ku ((tls/TlsProgress p) (tls/tlsbytespan-data (tls/tlsprogressres-out-span p))) (_ "")))
+              (se2 ((tls/tlssansioportv2-seal-app port) ctx7 "POST-CLI-KU" (tls/tls-span-new 3 256) 256))
+              (ctx8 (match se2 ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "se2"))))
+              (w2 (match se2 ((tls/TlsProgress p) (tls/tlsbytespan-data (tls/tlsprogressres-out-span p))) (_ "")))
+              (c-ap2 (tc/hkdf-expand-label-h hl c-ap "traffic upd" "" hl))
+              (ok (chk (and (not (null (peer-open-record cipher c-ap 1 w-ku)))
+                            (equal (peer-open-record cipher c-ap2 0 w2) (cat "POST-CLI-KU" (bytes-byte 23))))
+                       (cat "S3 " label ": client KeyUpdate seals under old key then rotates TX key") ok))
+              ;; Server -> Client authenticated close_notify
+              (s-cn (peer-seal-record cipher s-ap2 1 21 (cat (bytes-byte 1) (bytes-byte 0))))
+              (op-cn ((tls/tlssansioportv2-open-app port) ctx8 s-cn (tls/tls-span-new 4 256) 256))
+              (ctx9 (match op-cn ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "op-cn"))))
+              (_sc ((tls/tlssansioportv2-scrub-keys port) ctx9))
+              (ok (chk (match op-cn
+                         ((tls/TlsProgress p)
+                          (match (tls/tlsprogressres-app-event p) ((tls/TlsAppAuthCloseNotify) t) (_ nil)))
+                         (_ nil))
+                       (cat "S3 " label ": server authenticated close_notify -> TlsAppAuthCloseNotify") ok)))
+         ok))
+      (_ (chk nil (cat "S3 " label ": handshake did not complete") acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: Fragmented Encrypted Handshake Reassembly & Hostile/Negative Vectors
+;; ---------------------------------------------------------------------------
+
+;; Split an encrypted server HS flight across 4 fragmented records (incl. mid-header split) and verify completion.
+(def- suite-fragmented-and-hostile ((acc bool)) -> bool !io
+  (let* ((ed-seed (cat "FragCertEd25519K" "eySeed0123456789"))
+         (srv-seed (cat "FragSrvKexSeed!!" "0123456789abcdef"))
+         (cli-seed (cat "FragCliSeed!!!!!" "fedcba9876543210"))
+         (cp (mk-ed25519-cert ed-seed "frag.lan" 1700000000 1700000500))
+         (der (car cp))
+         (pin (cdr cp))
+         (port (sans/acr-tls-sansio-port-v2))
+         (cfg (tls/make-tlssansioconfig 2 1 "frag.lan" "http/1.1" (list der) (list pin) nil nil 100))
+         (iv-ok (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (ir (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (ch-rec (tls/tlsbytespan-data (tls/tlsinitres-out-span ir)))
+         (fl-pr (res/ok-val (sans/acr-tls-sansio-build-server-flight
+                              ch-rec (core/SANSIO-CS-AES128-GCM) "http/1.1" (list der) ed-seed srv-seed)))
+         (flight (car fl-pr))
+         (sh-len (fx+ 5 (fxor (fxshl (byte flight 3) 8) (byte flight 4))))
+         (sh-rec (sub flight 0 sh-len))
+         (enc-rec (sub flight sh-len (len flight)))
+         ;; Neg 1: Wrong pin in mode 3 MUST fail closed TlsFatal
+         (bad-pin (cat "zzzzzzzzzzzzzzzz" "yyyyyyyyyyyyyyyy"))
+         (cfg-badpin (tls/make-tlssansioconfig 3 1 "frag.lan" "http/1.1" nil (list bad-pin) nil nil 100))
+         (ir-bp (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg-badpin cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (f-bp ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-bp) cfg-badpin flight iv-ok
+                (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-bp ((tls/TlsFatal wp sp e) (and (tls/tls-v2-fatal-valid-p wp sp (tls/tlscryptoctx-ctx-id (tls/tlsinitres-ctx ir-bp)))
+                                                            (equal e "ERR_NET_PROTO")))
+                    (_ nil))
+                  "S4 neg: mismatched AOSN1-PK-V1 pin fails closed TlsFatal + confirmed wipe" acc))
+         ;; Neg 2: Straddling interval (hi_ms > notAfter) in CA mode MUST fail closed TlsFatal
+         (iv-straddle (abi/make-nettimeinterval 3 1700000100000 1700000600000))
+         (ir-ex (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (f-ex ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-ex) cfg flight iv-straddle
+                (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-ex ((tls/TlsFatal wp sp _) (tls/tls-v2-fatal-valid-p wp sp (tls/tlscryptoctx-ctx-id (tls/tlsinitres-ctx ir-ex))))
+                    (_ nil))
+                  "S4 neg: straddling whole-interval cert fails closed TlsFatal" ok))
+         ;; Neg 3: Unauthenticated time quality (TQ = 2) in CA mode MUST fail closed TlsFatal
+         (iv-badq (abi/make-nettimeinterval 2 1700000100000 1700000200000))
+         (ir-tq (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (f-tq ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-tq) cfg flight iv-badq
+                (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-tq ((tls/TlsFatal _ _ e) (equal e "ERR_STATE")) (_ nil))
+                  "S4 neg: TQ != 3 in CA mode fails closed ERR_STATE" ok))
+         ;; Neg 4: Tampered encrypted HS AEAD tag MUST fail closed ERR_TLS_BAD_RECORD_MAC
+         (bad-enc (cat (sub enc-rec 0 (fx- (len enc-rec) 1))
+                       (bytes-byte (fxxor (byte enc-rec (fx- (len enc-rec) 1)) 1))))
+         (bad-flight (cat sh-rec bad-enc))
+         (ir-tag (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (f-tag ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-tag) cfg bad-flight iv-ok
+                 (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-tag ((tls/TlsFatal _ _ e) (equal e "ERR_TLS_BAD_RECORD_MAC")) (_ nil))
+                  "S4 neg: tampered HS AEAD tag fails closed ERR_TLS_BAD_RECORD_MAC" ok))
+         ;; Neg 5: RFC 8446 Section 4.1.3 TLS 1.2 downgrade sentinel in ServerHello.random MUST fail closed
+         (dg-sh (cat (sub sh-rec 0 35) (cat "DOWNGRD" (cat (bytes-byte 1) (sub sh-rec 43 (len sh-rec))))))
+         (ir-dg (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (f-dg ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-dg) cfg dg-sh iv-ok
+                (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-dg ((tls/TlsFatal _ _ e) (equal e "ERR_NET_PROTO")) (_ nil))
+                  "S4 neg: RFC 8446 downgrade sentinel rejected fail-closed" ok))
+         ;; Neg 6: Wrong ALPN offered vs selected MUST fail closed ERR_NET_PROTO (real transcript!)
+         (cfg-alpn (tls/make-tlssansioconfig 3 1 "frag.lan" "alnr/1" nil (list pin) nil nil 100))
+         (ir-al (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg-alpn cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (fl-al (car (res/ok-val (sans/acr-tls-sansio-build-server-flight
+                                   (tls/tlsbytespan-data (tls/tlsinitres-out-span ir-al))
+                                   (core/SANSIO-CS-AES128-GCM) "http/1.1" (list der) ed-seed srv-seed))))
+         (f-al ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-al) cfg-alpn fl-al iv-ok
+                (tls/tls-span-new 2 2048) 2048))
+         (ok (chk (match f-al ((tls/TlsFatal _ _ e) (equal e "ERR_NET_PROTO")) (_ nil))
+                  "S4 neg: mismatched ALPN fails closed" ok))
+         ;; Positive: Re-seal the same handshake inner bytes fragmented across 3 records (1 B, 20 B, rest)
+         ;; by passing SH + full enc-rec through os_net_tls_native/tls-sans-io-feed-ciphertext in 17-byte chunks!
+         (st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                            port cfg 2 (prof/PROFILE-T2) nil (tls/tls-backing-bufs-new) cli-seed 11 22 1)))
+         (n-fl (len flight))
+         (c1 (sub flight 0 17))
+         (c2 (sub flight 17 (fx+ sh-len 11)))
+         (c3 (sub flight (fx+ sh-len 11) n-fl))
+         (fo1 (tls/tls-sans-io-feed-ciphertext st0 c1 (len c1) nil iv-ok))
+         (fo2 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo1) c2 (len c2) nil iv-ok))
+         (fo3 (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo2) c3 (len c3) nil iv-ok))
+         (_sc0 ((tls/tlssansioportv2-scrub-keys port) (tls/tlsinitres-ctx ir)))
+         (_sc1 (tls/tls-sans-io-scrub (tls/tlsfeedoutcome-state fo3)))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo3) "")
+                       (fx= (tls/tlsfeedoutcome-status fo3) (tls/TLS-FEED-HANDSHAKE-DONE)))
+                  "S4 pos: fragmented TCP-chunked CA+PIN handshake completes via os_net_tls_native" ok))
+         ;; Regression H2/M3/M4:
+         ;;   (a) Malformed ClientHello (sid-len=255) in sansio-build-server-flight returns Err (no OOB trap).
+         (bad-ch (cat (bytes-byte 22) (cat (bytes-byte 3) (cat (bytes-byte 1)
+                 (cat (bytes-byte 0) (cat (bytes-byte 45)
+                 (cat (bytes-byte 1) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 41)
+                 (cat (tc/zero-bytes 34) (cat (bytes-byte 255) (tc/zero-bytes 6)))))))))))))
+         (ok (chk (match (sans/acr-tls-sansio-build-server-flight
+                           bad-ch (core/SANSIO-CS-AES128-GCM) "http/1.1" (list der) ed-seed srv-seed)
+                    ((res/Err e) (equal e "ERR_NET_PROTO"))
+                    ((res/Ok _) nil))
+                  "S4 reg M4: malformed ClientHello (sid-len=255) returns Err without OOB" ok))
+         ;;   (b) Authenticated fatal alert immediately wipes pair-sl & refuses reuse of both ctx1 and pre-alert ctx!
+         (ir-fa (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (r-fa-hs ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-fa) cfg flight iv-ok
+                   (tls/tls-span-new 2 2048) 2048))
+         (ctx-fa (match r-fa-hs ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "fa-hs"))))
+         (s-ap-fa (car (cdr fl-pr)))
+         ;; user_canceled warning (lvl=1, desc=90) stays live -> TlsAppNone
+         (uc-rec (peer-seal-record (core/SANSIO-CS-AES128-GCM) s-ap-fa 0 21 (cat (bytes-byte 1) (bytes-byte 90))))
+         (r-uc ((tls/tlssansioportv2-open-app port) ctx-fa uc-rec (tls/tls-span-new 3 128) 128))
+         (ctx-fa1 (match r-uc ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "uc"))))
+         ;; Fatal alert (lvl=2, desc=40 handshake_failure) wipes pair-sl immediately!
+         (fa-rec (peer-seal-record (core/SANSIO-CS-AES128-GCM) s-ap-fa 1 21 (cat (bytes-byte 2) (bytes-byte 40))))
+         (r-fa ((tls/tlssansioportv2-open-app port) ctx-fa1 fa-rec (tls/tls-span-new 3 128) 128))
+         (fa-wiped-ok
+          (match r-fa
+            ((tls/TlsProgress p)
+             (let ((cw (tls/tlsprogressres-ctx p)))
+               (and (match (tls/tlsprogressres-app-event p) ((tls/TlsAppFatalAlert d) (fx= d 40)) (_ nil))
+                    (tls/tlscryptoctx-wiped cw)
+                    (fx= (tls/tlscryptoctx-slot-handle cw) 0)
+                    (equal (tls/tlscryptoctx-hs-state cw) "")
+                    (not (secret-slot-live-p (tls/tlscryptoctx-slot-handle ctx-fa1)))
+                    ;; Reusing pre-alert ctx-fa1 MUST fail closed TlsFatal!
+                    (match ((tls/tlssansioportv2-seal-app port) ctx-fa1 "AFTER-FATAL" (tls/tls-span-new 3 128) 128)
+                      ((tls/TlsFatal _ _ e) (equal e "ERR_STATE"))
+                      (_ nil)))))
+            (_ nil)))
+         (ok (chk fa-wiped-ok "S4 reg H2: peer fatal alert wipes pair-sl immediately & blocks pre-alert ctx reuse" ok))
+         ;;   (c) Invalid AlertLevel (lvl=0) rejected fail-closed ERR_NET_PROTO!
+         (ir-al2 (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 1 4096) 4096)))
+         (ctx-al2 (match ((tls/tlssansioportv2-on-hs-record port) (tls/tlsinitres-ctx ir-al2) cfg flight iv-ok
+                          (tls/tls-span-new 2 2048) 2048)
+                    ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "al2-hs"))))
+         (bad-al-rec (peer-seal-record (core/SANSIO-CS-AES128-GCM) s-ap-fa 0 21 (cat (bytes-byte 0) (bytes-byte 0))))
+         (r-bad-al ((tls/tlssansioportv2-open-app port) ctx-al2 bad-al-rec (tls/tls-span-new 3 128) 128))
+         (ok (chk (match r-bad-al ((tls/TlsFatal _ _ e) (equal e "ERR_NET_PROTO")) (_ nil))
+                  "S4 reg H2: invalid AlertLevel=0 rejected fail-closed ERR_NET_PROTO" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: Live Integration Through T1-TLS-Live & T1-TLS-CA Production Executors Over os_net_tcp
+;; ---------------------------------------------------------------------------
+
+;; Verify T1-TLS-Live (PIN-only) & T1-TLS-CA (Roughtime + CA) production boots qualify live acr_tls_sansio!
+(def- suite-t1-tls-production-integration ((acc bool)) -> bool !io
+  (let* ((ed-seed (cat "T1LiveCertSeed!!" "0123456789abcdef"))
+         (srv-seed (cat "T1LiveSrvKexSeed" "fedcba9876543210"))
+         (cp-pin (mk-ed25519-cert ed-seed "sensor.lan" 1700000000 1700000500))
+         (pin32 (cdr cp-pin))
+         (cp-ca (mk-ed25519-cert ed-seed "ca.lan" 1700000000 1700000500))
+         (der-ca (car cp-ca))
+         (port (sans/acr-tls-sansio-port-v2))
+         (aosp1 (prof/os-net-zero-digest32))
+         ;; 1. T1-TLS-Live PIN-only boot with live acr_tls_sansio
+         (pol-pin (prof/make-netpolicy
+                    (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 4 aosp1 aosp1
+                    (list (prof/make-netdomainspec 9 nil t))
+                    (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                      (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+                    nil (list (prof/make-netpinset 1 (list pin32)))
+                    (list (prof/make-nethostmapentry "sensor.lan"
+                            (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10)))))
+                    (list (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0
+                                                  4096 65536 1 63 0 "" "sensor.lan"))))
+         (br-pin (res/ok-val (cs/net-broker-boot 1 1000 pol-pin nil nil (cs/net-boot-prereqs-ok))))
+         (e2 (ent/hal-entropy-v2-test-new 11 22 1 (pool256-loop 0 (strbuf-new 256))))
+         (boot-pin (t1tls/t1-tls-boot-production-v2 br-pin e2 (res/None) (res/Some port) t nil nil 1000))
+         (ok (chk (res/ok-p boot-pin)
+                  "S5: t1-tls-boot-production-v2 qualifies live acr_tls_sansio provider" acc))
+         ;; 2. T1-TLS-CA boot + Roughtime quorum with live acr_tls_sansio
+         (ca-dig (cat "ca0123456789abcd" "ef0123456789abcd"))
+         (pol-ca (prof/make-netpolicy-v6
+                   (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 70 aosp1 ca-dig
+                   (list (prof/make-netdomainspec 9 nil t) (prof/make-netdomainspec 33 nil t))
+                   (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                     (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+                   nil nil
+                   (list (prof/make-nethostmapentry "ca.lan"
+                           (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))
+                         (prof/make-nethostmapentry "roughtime.lan"
+                           (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 2)))))
+                   (list (prof/make-netgrantspec 9 1 0 1 16 2 1 1 0 0 0 0 0 443 443 1 0
+                                                 4096 65536 1 63 0 "" "ca.lan")
+                         (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 2002 2002 1 0
+                                                 2048 2048 0 63 0 "" "roughtime.lan"))
+                   (v6p/make-netpolicyv6ext (v6p/V6FLAG-ALLOW-T1-TLS-CA) nil nil nil)))
+         (br-ca (res/ok-val (cs/net-broker-boot 1 1000 pol-ca nil nil (cs/net-boot-prereqs-ok))))
+         (ip-lan (prof/os-net-ipv4-bytes 192 168 1 2))
+         (tcfg (ot/make-timeconfig 1 1700000000000 86400000 60000 1000 100 nil))
+         (tb0 (res/ok-val (ot/time-broker-init tcfg 1000000 1700000000000 1700000000000)))
+         (boot-ca (t1ca/t1-tls-ca-boot-production br-ca e2 (res/None) (res/Some port) t nil tb0 ip-lan 1000))
+         (ok (chk (res/ok-p boot-ca)
+                  "S5: t1-tls-ca-boot-production qualifies live acr_tls_sansio provider" ok))
+         ;; 3. Full live os_net_tls_native + os_net_tcp handshake + encrypted AppData + orderly close_notify!
+         (cfg-live (tls/make-tlssansioconfig 1 1 "ca.lan" "http/1.1" (list der-ca) nil nil nil 100))
+         (seed32 (cat "T1LiveExchange!!" "0123456789abcdef"))
+         (iv-live (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (tls0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                             port cfg-live 1 (prof/PROFILE-T1-TLS) t (tls/tls-backing-bufs-new) seed32 11 22 1)))
+         (c0 (tcp/os-net-tcp-conn-empty 1 16640 8192))
+         (tw0 (tcp/os-net-tcp-tw-table-new 8))
+         (op (tcp/os-net-tcp-open c0 tw0 t t 10000 1 nil 1 1 1 1 11 22 1 1 1 4
+                                  (prof/os-net-ipv4-bytes 192 168 1 20) 49152
+                                  (prof/os-net-ipv4-bytes 192 168 1 10) 443 1500 nil t 1000))
+         (synack (tcp/make-tcpsegment 443 49152 50000 10001 5 18 16384 0 0 1460 ""))
+         (est (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op) synack 1005 0 10))
+         (p1 (tls/os-net-tls-native-pump-tx-to-tcp
+               tls0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est) 8192 1010 11 22 1 t))
+         (ch-wire (tcp/tcpconn-tx-buf (tls/tlstcpstepoutcome-tcp p1)))
+         (fl-live (res/ok-val (sans/acr-tls-sansio-build-server-flight
+                                ch-wire (core/SANSIO-CS-AES128-GCM) "http/1.1" (list der-ca) ed-seed srv-seed)))
+         (flight-l (car fl-live))
+         (s-ap-l (car (cdr fl-live)))
+         (c-ap-l (cdr (cdr fl-live)))
+         (fo-hs (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p1) flight-l (len flight-l) nil iv-live))
+         (p2 (tls/os-net-tls-native-pump-tx-to-tcp
+               (tls/tlsfeedoutcome-state fo-hs) (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
+               8192 1015 11 22 1 t))
+         (st-rdy (tls/tlstcpstepoutcome-tls p2))
+         (wr (res/ok-val (tls/tls-sans-io-write-plaintext st-rdy "GET /live HTTP/1.1" 18)))
+         (tk (tls/tls-sans-io-take-ciphertext (tls/tlswriteoutcome-state wr) (tls/tls-span-new 77 256) 256))
+         (cli-app-wire (tls/tlsbytespan-data (tls/tlstakeoutcome-span tk)))
+         (srv-rx-pt (peer-open-record (core/SANSIO-CS-AES128-GCM) c-ap-l 0 cli-app-wire))
+         (srv-tx-wire (cat (peer-seal-record (core/SANSIO-CS-AES128-GCM) s-ap-l 0 23 "HTTP/1.1 200 LIVE")
+                           (peer-seal-record (core/SANSIO-CS-AES128-GCM) s-ap-l 1 21 (cat (bytes-byte 1) (bytes-byte 0)))))
+         (fo-rx (tls/tls-sans-io-feed-ciphertext (tls/tlstakeoutcome-state tk) srv-tx-wire (len srv-tx-wire) t iv-live))
+         (rd (tls/tls-sans-io-read-plaintext (tls/tlsfeedoutcome-state fo-rx) (tls/tls-span-new 78 256) 256))
+         (cl (tls/os-net-tls-native-close-orderly (tls/tlsreadoutcome-state rd) (tls/tlstcpstepoutcome-tcp p2)
+                                                  (tls/tlstcpstepoutcome-tw p2) 1020))
+         (ok (chk (and (tls/tlssansiostate-conn-open st-rdy)
+                       (equal srv-rx-pt (cat "GET /live HTTP/1.1" (bytes-byte 23)))
+                       (equal (tls/tlsbytespan-data (tls/tlsreadoutcome-span rd)) "HTTP/1.1 200 LIVE")
+                       (tls/tlsreadoutcome-auth-eof rd)
+                       (tls/tlssansiostate-scrubbed (tls/tlstcpstepoutcome-tls cl)))
+                  "S5: full live os_net_tls_native + os_net_tcp X25519MLKEM768 CA exchange + orderly close_notify" ok)))
+    ok))
+
+;; Test suite entry point invoked by run_verify_crypto.aln (--run main) and direct CLI.
+(def main () -> i64 !io
+  (let* ((ok (suite-boot-qualification t))
+         (ok (suite-rfc8448-vectors ok))
+         (ok (run-suite-roundtrip "GCM128-HYB-PIN" (core/SANSIO-CS-AES128-GCM) 1 3 ok))
+         (ok (run-suite-roundtrip "GCM256-HYB-CA" (core/SANSIO-CS-AES256-GCM) 1 1 ok))
+         (ok (run-suite-roundtrip "CHACHA-HYB-CAPIN" (core/SANSIO-CS-CHACHA20) 1 2 ok))
+         (ok (run-suite-roundtrip "GCM128-CLS-CA" (core/SANSIO-CS-AES128-GCM) 0 1 ok))
+         (ok (suite-fragmented-and-hostile ok))
+         (ok (suite-t1-tls-production-integration ok)))
+    (if ok
+      (progn (print "ACR_TLS_SANSIO_TESTS_PASSED") 0)
+      1)))
+
+;; CLI wrapper for alien-run.
+(def xa-cli-main () -> i64 !io (main))

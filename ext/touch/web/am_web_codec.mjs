@@ -1,7 +1,8 @@
 import * as AM from "./am_web_protocol.mjs";
 export { AM };
 const Q4MIN = AM.AM_Q4_COORD_MIN, Q4MAX = AM.AM_Q4_COORD_MAX;
-const inQ4 = (v) => v >= Q4MIN && v <= Q4MAX;
+const q4 = (v, m = Q4MIN) => v >= m && v <= Q4MAX;
+export const cl = (v, a, b) => Math.max(a, Math.min(b, v));
 const isI32 = (v) => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
 export const viewCount = AM.amProfileViewCount, propIsI32 = AM.amProfilePropI32Admitted, propIsStr = AM.amProfilePropStrAdmitted;
 export const evAdmitted = AM.amProfileEventAdmitted;
@@ -22,7 +23,7 @@ const r = (rot / 16) * Math.PI / 180, s = sc / 256, c = Math.cos(r), n = Math.si
 return [w / 2 + (dx * c + dy * n) / s, h / 2 + (-dx * n + dy * c) / s];
 }
 export const cssTransform = (tx, ty, rot, sc) => `translate3d(${tx / 16}px, ${ty / 16}px, 0) rotate(${rot / 16}deg) scale(${sc / 256})`;
-export function packVel(vx, vy) { const c = (v) => Math.max(-32767, Math.min(32767, Math.round(v))) & 0xffff; return ((c(vx) << 16) | c(vy)) >>> 0; }
+export function packVel(vx, vy) { const c = (v) => cl(Math.round(v), -32767, 32767) & 0xffff; return ((c(vx) << 16) | c(vy)) >>> 0; }
 export class AmInvalid extends Error { constructor(m, st = -1) { super(m); this.status = st; } }
 const fail = (m, st) => { throw new AmInvalid(m, st); };
 export function reader(b, p = 0) {
@@ -33,15 +34,16 @@ bytes: (l) => b.subarray(at(l), c.p), str: (l) => utf8Decode(c.bytes(l)) ?? fail
 return c;
 }
 function writer(n) {
-const b = new Uint8Array(n), v = new DataView(b.buffer), w = { b, p: 0 }, at = (k) => (w.p += k) - k;
-return Object.assign(w, { u8: (x) => (b[at(1)] = x), u16: (x) => v.setUint16(at(2), x, 1), u32: (x) => v.setUint32(at(4), x >>> 0, 1),
+const b = new Uint8Array(n), v = new DataView(b.buffer), at = (k) => (w.p += k) - k;
+const w = { b, p: 0, u8: (x) => (b[at(1)] = x), u16: (x) => v.setUint16(at(2), x, 1), u32: (x) => v.setUint32(at(4), x >>> 0, 1),
 i32: (x) => v.setInt32(at(4), x | 0, 1), i64: (x) => v.setBigInt64(at(8), BigInt(x), 1), u64: (x) => v.setBigUint64(at(8), BigInt(x), 1),
-bytes: (x) => b.set(x, at(x.length)) });
+bytes: (x) => b.set(x, at(x.length)) };
+return w;
 }
 const header = (r, m) => { if (r.u32() !== m || r.u16() !== 1) fail("h"); };
 const done = (r) => { if (r.left()) fail("t"); };
 export function encodeEv(r) {
-const s = r.str == null ? new Uint8Array(0) : utf8(r.str), w = writer(44 + s.length);
+const s = utf8(r.str ?? ""), w = writer(44 + s.length);
 if (s.length > 65535) fail("str_len");
 w.u8(r.kind); w.u8(0); w.u16(s.length);
 [r.target, r.handler, r.ts | 0].forEach(w.u32);
@@ -65,10 +67,11 @@ if (flags & ~1 || n > 65536) fail("fl");
 for (let i = 0; i < n; i++) {
 const op = r.u8(), o = { op }, L = OPS[op];
 if (op === 3) {
-const d = r.u8(); o.entries = [];
+const d = r.u8(); if (d > 8) fail("pr");
+o.entries = [];
 for (let j = 0; j < d; j++) {
 const e = { screen: r.u32(), root: r.u32(), pres: r.u8(), title: r.str(r.u16()) };
-if (d > 8 || e.pres < 1 || e.pres > 3 || !e.root || o.entries.some((x) => x.screen === e.screen || x.root === e.root)) fail("pr");
+if (e.pres < 1 || e.pres > 3 || !e.root || o.entries.some((x) => x.screen === e.screen || x.root === e.root)) fail("pr");
 o.entries.push(e);
 }
 } else if (!L) fail("op");
@@ -76,7 +79,7 @@ else for (const f of L.split(" ")) { const [k, t] = f.split(":"); o[k] = t === "
 const bad = {
 1: o.kind >= viewCount(profile), 2: 0, 3: 0, 4: !o.parent || !o.child || o.parent === o.child || o.index >= 65536,
 8: !propValid(profile, o.prop, o.val), 9: !propIsStr(profile, o.prop), 10: !propIsI32(profile, o.prop) && !propIsStr(profile, o.prop),
-11: !evBindable(profile, o.ev), 12: !inQ4(o.x) || !inQ4(o.y) || o.w < 0 || o.h < 0,
+11: !evBindable(profile, o.ev), 12: !q4(o.x) || !q4(o.y) || !q4(o.w, 0) || !q4(o.h, 0),
 13: o.total > 16777216 || o.itemH < 16 || o.itemH > 65536 || o.first > o.end || o.end > o.total || o.end - o.first > 256
 || o.contentH !== o.total * o.itemH || o.origin !== o.first * o.itemH || o.restore < 0 || o.restore > o.contentH || o.scrollGen >= 0xffffff00 || !o.list,
 14: o.target < 0,
