@@ -147,6 +147,7 @@ static void ktpm_hmac_sha256(const u8 *key, u64 klen, const u8 *msg, u64 mlen, u
     ktpm_cpy(hbuf + 64, inner, 32);
     ktpm_sha256(hbuf, 96, out);
     ktpm_zero(hbuf, (64 + mlen > 96) ? (64 + mlen) : 96);
+    ktpm_zero(g_tpm_sha_scratch, sizeof g_tpm_sha_scratch);
     ktpm_zero(kblk, 64);
     ktpm_zero(ipad, 64);
     ktpm_zero(opad, 64);
@@ -310,7 +311,7 @@ static i64 ktpm_start_session(u8 stype, ktpm_sess_t *s) {
     ktpm_wr32(c + p, KTPM_RH_NULL); p += 4; /* tpmKey */
     ktpm_wr32(c + p, KTPM_RH_NULL); p += 4; /* bind */
     ktpm_wr16(c + p, 32u); p += 2;
-    for (int i = 0; i < 32; i++) s->nonce_caller[i] = (u8)(0x31u + i);
+    for (u32 i = 0; i < 32u; i++) s->nonce_caller[i] = (u8)(0x31u + i);
     ktpm_cpy(c + p, s->nonce_caller, 32); p += 32;
     ktpm_wr16(c + p, 0u); p += 2; /* encryptedSalt */
     c[p++] = stype;
@@ -321,7 +322,8 @@ static i64 ktpm_start_session(u8 stype, ktpm_sess_t *s) {
     ktpm_wr32(c + 6, KTPM_CC_START_AUTH_SESSION);
     u32 rlen = 0;
     i64 rc = ktpm_transact(c, p, g_tpm_rsp_buf, &rlen);
-    if (rc != 0 || rlen < 48u || ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_SUCCESS) return AOS_ETPM_FAULT;
+    if (rc != 0 || rlen < 48u || ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_SUCCESS ||
+        ktpm_be16(g_tpm_rsp_buf + 14) != 32u) return AOS_ETPM_FAULT;
     s->handle = ktpm_be32(g_tpm_rsp_buf + 10);
     ktpm_cpy(s->nonce_tpm, g_tpm_rsp_buf + 16, 32);
     return 0;
@@ -533,7 +535,8 @@ static i64 ktpm_read_public_obj(ktpm_sess_t *s, u32 handle, u8 *pub_out, u32 pub
     if (rc == KTPM_RC_HANDLE || rc == KTPM_RC_HANDLE_1) return 1; /* absent */
     if (rc != KTPM_RC_SUCCESS || rlen < 12u) return AOS_ETPM_FAULT;
     u16 plen = ktpm_be16(g_tpm_rsp_buf + 10);
-    if ((u32)plen > pub_cap || (u32)plen > rlen - 12u || (rlen - 12u - (u32)plen) < 36u)
+    if ((u32)plen > pub_cap || (u32)plen > rlen - 12u || (rlen - 12u - (u32)plen) < 36u ||
+        ktpm_be16(g_tpm_rsp_buf + 12u + plen) != 34u)
         return AOS_ETPM_TAMPER;
     ktpm_cpy(pub_out, g_tpm_rsp_buf + 12, plen);
     *pub_len_out = plen;
@@ -564,7 +567,8 @@ static i64 ktpm_nv_read_public(u32 handle, ktpm_nv_info_t *info) {
     if (rc == KTPM_RC_HANDLE || rc == KTPM_RC_HANDLE_1) return 1; /* absent */
     if (rc != KTPM_RC_SUCCESS || rlen < 28u) return AOS_ETPM_FAULT;
     u16 pub_len = ktpm_be16(g_tpm_rsp_buf + 10);
-    if (pub_len < 14u || (u32)pub_len > rlen - 12u || (rlen - 12u - (u32)pub_len) < 36u)
+    if (pub_len < 14u || (u32)pub_len > rlen - 12u || (rlen - 12u - (u32)pub_len) < 36u ||
+        ktpm_be16(g_tpm_rsp_buf + 12u + pub_len) != 34u)
         return AOS_ETPM_TAMPER;
     const u8 *pp = g_tpm_rsp_buf + 12;
     info->present = 1;
@@ -610,6 +614,7 @@ static i64 ktpm_nv_write(ktpm_sess_t *s, u32 handle, const u8 nv_name[34], const
 }
 
 static i64 ktpm_nv_define(ktpm_sess_t *s, u32 handle, u32 attrs, const u8 *pol, u16 pol_len, u16 dsz) {
+    if (pol_len > 32u || (pol_len > 0u && !pol)) return AOS_EINVAL;
     u32 hs[1] = {KTPM_RH_OWNER};
     u8 hnames[4];
     ktpm_wr32(hnames, KTPM_RH_OWNER);
@@ -1172,6 +1177,12 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
         }
         nv_counter = ktpm_be64(ctr_b);
         svn_base = ktpm_le64(mkb + 8);
+        if (!ktpm_ct_eq(mkb, (const u8 *)"AOSV21M1", 8) || nv_counter < svn_base) {
+            ktpm_flush_context(hs.handle);
+            *err_tag = "ERR_TPM_TAMPERED";
+            *err_reason = "post_prov_marker_invalid";
+            return AOS_ETPM_TAMPER;
+        }
     }
 
     /* Normal boot admission: rel_svn >= effective_svn = nv_counter - svn_base */
@@ -1199,10 +1210,13 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
 
     /* Extend PCR 12 (close before init!) and PCR 13 (tpm_mode + pq_stage1_active), then confirm both
      * in a single HMAC-authenticated TPM2_PCR_Read({12, 13}). */
-    u8 p12_in[14 + 32], p12_dig[32], p12_val[32];
+    u8 p12_in[14 + 32], p12_dig[32], p12_exp_cat[64], p12_exp[32], p12_val[32];
     ktpm_cpy(p12_in, "AOSV21P12CLOSE", 14);
     ktpm_cpy(p12_in + 14, aosu1_hash, 32);
     ktpm_sha256(p12_in, sizeof p12_in, p12_dig);
+    ktpm_zero(p12_exp_cat, 32);
+    ktpm_cpy(p12_exp_cat + 32, p12_dig, 32);
+    ktpm_sha256(p12_exp_cat, 64, p12_exp);
     if (ktpm_pcr_extend(&hs, 12u, p12_dig) != 0) {
         ktpm_zero(g_tpm_cdi_auth, 32);
         ktpm_zero(g_tpm_kek_root, 32);
@@ -1228,7 +1242,7 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
         *err_reason = "pcr13_measure";
         return AOS_ETPM_FAULT;
     }
-    if (ktpm_is_all_zero(p12_val, 32)) {
+    if (ktpm_is_all_zero(p12_val, 32) || !ktpm_ct_eq(p12_val, p12_exp, 32)) {
         ktpm_zero(g_tpm_cdi_auth, 32);
         ktpm_zero(g_tpm_kek_root, 32);
         ktpm_flush_context(hs.handle);
@@ -1353,9 +1367,13 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         if (ktpm_crb_prepare() != 0) ktpm_test_halt(0, "crb_prep3");
         (void)*(volatile u8 *)(u64)(G_TPM_CRB_MMIO + TPM_LOC_STATE_0);
         if ((ktpm_rd32(TPM_CRB_CTRL_STS_0) & 1u) == 0u) ktpm_test_halt(0, "crb_8bit");
-        /* 5. Misaligned 32-bit control access -> latches tpmSts = 1 */
+        /* 5. Misaligned 32-bit control access -> latches tpmSts = 1 (inline asm avoids C misaligned-ptr UB under UBSan) */
         if (ktpm_crb_prepare() != 0) ktpm_test_halt(0, "crb_prep4");
-        (void)*(volatile u32 *)(u64)(G_TPM_CRB_MMIO + 1u);
+        {
+            u32 tmp_misalign = 0u;
+            __asm__ volatile("movl (%1), %0" : "=r"(tmp_misalign) : "r"((u64)(G_TPM_CRB_MMIO + 1u)) : "memory");
+            (void)tmp_misalign;
+        }
         if ((ktpm_rd32(TPM_CRB_CTRL_STS_0) & 1u) == 0u) ktpm_test_halt(0, "crb_misalign");
         ktpm_test_halt(1, "neg10a_crb");
     } else if (test_mode == 206) { /* neg10a_wire26: exercise all 26 commands live over CRB */
