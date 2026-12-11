@@ -1101,14 +1101,22 @@
                   ((r/Ok se) (r/Ok (make-tsagarchfit
                     (make-tsagarch p o q family (f64-vec-set z 0 omega)) ll se gn)))))))))))))
 
+  ;; Fills unconstrained starting coordinates without allocating a closure per lane (#505 BCE, zero rt_b_f64, in-place).
+  (def- initial-loop! ((out !f64-vec) (i i64) (n i64) (g i64) (end i64) (arch-v f64) (beta-v f64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((v (cond ((fx= i 0) -2.302585092994046)
+                     ((fx>= i end) -4.410776047959866)
+                     ((fx< i g) arch-v)
+                     (t beta-v))))
+        (initial-loop! (f64-vec-set out i v) (fx+ i 1) n g end arch-v beta-v))))
+
   ;; Start from total persistence of 0.90, distributing most of it to beta when beta is present.
   (def- initial ((p i64) (o i64) (q i64) (size i64)) -> f64-vec
-    (let ((end (fx+ (fx+ 1 p) (fx+ o q))) (g (fx+ (fx+ 1 p) o)))
-      (b/tsa-tabulate size (lambda ((i i64)) -> f64
-        (cond ((fx= i 0) -2.302585092994046)
-              ((fx>= i end) -4.410776047959866)
-              ((fx< i g) (c/ctrl-fast-log (f64/ (if (fx= q 0) 9.0 1.0) (f64 (fx+ p o)))))
-              (t (c/ctrl-fast-log (f64/ 8.0 (f64 q)))))))))
+    (let* ((end (fx+ (fx+ 1 p) (fx+ o q))) (g (fx+ (fx+ 1 p) o))
+           (po (fx+ p o))
+           (arch-v (if (fx> po 0) (c/ctrl-fast-log (f64/ (if (fx= q 0) 9.0 1.0) (f64 po))) 0.0))
+           (beta-v (if (fx> q 0) (c/ctrl-fast-log (f64/ 8.0 (f64 q))) 0.0)))
+      (initial-loop! (f64-vec-make size 0.0) 0 size g end arch-v beta-v)))
 
   (type Objective (fn (f64-vec) (r/Result (pair f64 f64-vec) str)))
 
