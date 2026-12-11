@@ -44,7 +44,7 @@
 
 ;; `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 (def xar-t12-sym-cmt (names) -> str
-  (cat " /* " (xar-sanitize-comment (xar-t12-sym-tick-join names nil) t) " */"))
+  (cat " /* " (xar-cpp-sanitize-comment (xar-t12-sym-tick-join names nil) t) " */"))
 
 ;; Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
 ;; TypeScript/JavaScript literal unions both need.
@@ -111,7 +111,7 @@
 
 ;; `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 (def xar-t12-len-cmt-s ((s str)) -> str
-  (cat " /* len=" (xar-sanitize-comment s t) " */"))
+  (cat " /* len=" (xar-cpp-sanitize-comment s t) " */"))
 
 ;; Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 (def xar-t12-len-ident ((s str) kw) -> str
@@ -288,7 +288,7 @@
   (cond
     ((equal lang "py") (cat "Annotated[" base ", " (xar-escape-str note) "]"))
     ((or (equal lang "js") (equal lang "erl")) base)
-    (t (cat base " /* " (xar-sanitize-comment note t) " */"))))
+    (t (cat base " /* " (xar-cpp-sanitize-comment note t) " */"))))
 
 ;;; ============================================================================
 ;;; Wave-T12 shared union rendering and typing-import pre-scan
