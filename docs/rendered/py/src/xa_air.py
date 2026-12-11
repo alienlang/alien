@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 293 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 295 fns, 0 structs | 0 effectful]
 # effects: pmap=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -788,6 +788,10 @@ def xa_tgt_cap_deny_wasm_unknown() -> int:
 def xa_tgt_cap_deny_wasm_wasi() -> int:
     return xa_tgt_cap_deny_wasm_unknown()
 
+# Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
+def xa_tgt_cap_deny_freestanding() -> int:
+    return 1023
+
 # Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 def xa_tgt_lookup(raw_name):
     if (not stringp(raw_name)):
@@ -915,6 +919,35 @@ def xa_tgt_lookup(raw_name):
                 xa_tgt_cap_deny_wasm_wasi(),
                 ["wasm32-wasi", "wasi", "wasm32", "portable"]
             ]
+        elif (al_equal(s, "x86-64-none") or
+            al_equal(s, "x86_64-none") or
+            al_equal(s, "x86_64-unknown-none") or
+            al_equal(s, "x86-64-unknown-none") or
+            al_equal(s, "x86_64-none-elf")):
+            return [
+                "x86-64-none",
+                "x86-64",
+                "none",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_freestanding(),
+                ["x86-64-none", "freestanding", "x86-64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-none") or
+            al_equal(s, "arm64-none") or
+            al_equal(s, "aarch64-unknown-none") or
+            al_equal(s, "aarch64-none-elf")):
+            return [
+                "aarch64-none",
+                "aarch64",
+                "none",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_freestanding(),
+                ["aarch64-none", "freestanding", "aarch64", "portable"]
+            ]
         else:
             return None
 
@@ -1012,6 +1045,10 @@ def xa_tgt_x64_p(td):
 # Return true when target descriptor uses the AArch64 ISA.
 def xa_tgt_a64_p(td):
     return al_equal(nth(1, td), "aarch64")
+
+# Return true when target descriptor represents a freestanding bare-metal target (os = "none").
+def xa_tgt_freestanding_p(td):
+    return al_equal(nth(2, td), "none")
 
 # Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 def xa_air_trap_valid_p(name: str) -> bool:

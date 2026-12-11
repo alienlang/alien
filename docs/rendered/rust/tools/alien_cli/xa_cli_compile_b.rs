@@ -1020,91 +1020,95 @@ fn xac_run_static_warnings(opts: XacOpts, file_p: String, t0: i64) -> XacResult<
 // local
 // !caps: (!io !fs !net !exec !try)
 fn xac_do_compile_st(opts: XacOpts, self_dir: String, t0: i64, cached_file_st: Val) -> i64 {
-    let file_p = opts.get("file");
-    let man_p = opts.get("manifest");
-    let file_st = if file_p.is_none() {
-        None
+    if al_truthy(&(xac_freestanding_target_p(opts))) {
+        xac_dispatch_freestanding(opts, self_dir, t0)
     } else {
-        (if al_truthy(&(cached_file_st)) { cached_file_st } else { xac_try_stat(file_p) })
-    };
-    if (al_truthy(&(opts.get("sandbox"))) || al_truthy(&(opts.get("safe-jit")))) {
-        xac_err_opts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
-    } else if (!xac_debug_info_err(opts).is_none()) {
-        xac_err_opts(opts, "cli", xac_debug_info_err(opts), 1, t0)
-    } else if ((!opts.get("gc-max-heap").is_none()) && al_truthy(&(xac_wasm_target_p(opts)))) {
-        xac_err_opts(
-            opts,
-            "cli",
-            "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
-            1,
-            t0
-        )
-    } else if ((!opts.get("gc-max-heap").is_none()) &&
-        (al_truthy(&(xac_obj_mode_p(opts))) || (!al_truthy(&(xac_elf_exe_target_p(opts)))))) {
-        xac_err_opts(
-            opts,
-            "cli",
-            "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
-            1,
-            t0
-        )
-    } else if (file_p.is_none() && man_p.is_none()) {
-        xac_err_opts(
-            opts,
-            "cli",
-            "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-            1,
-            t0
-        )
-    } else if ((!file_p.is_none()) && (!al_truthy(&(xac_stat_regular_p(file_st))))) {
-        xac_err_opts(opts, "cli", concat("input file not found: ", file_p), 1, t0)
-    } else if ((!man_p.is_none()) && (!al_truthy(&(xac_regular_file_p(man_p))))) {
-        xac_err_opts(opts, "cli", concat("manifest file not found: ", man_p), 1, t0)
-    } else if ((!file_p.is_none()) && al_truthy(&(xac_run_shadowed_p(file_p, opts.get("run"))))) {
-        xac_err_opts(
-            opts,
-            "run",
-            concat("--run ", opts.get("run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", opts.get("run"), ")"),
-            1,
-            t0
-        )
-    } else {
-        let dup_err = if man_p.is_none() {
+        let file_p = opts.get("file");
+        let man_p = opts.get("manifest");
+        let file_st = if file_p.is_none() {
             None
         } else {
-            xac_manifest_dup_err(man_p, opts.get("xao-cache").is_none())
+            (if al_truthy(&(cached_file_st)) { cached_file_st } else { xac_try_stat(file_p) })
         };
-        if stringp(dup_err) {
-            xac_err_opts(opts, "compile", dup_err, 1, t0)
+        if (al_truthy(&(opts.get("sandbox"))) || al_truthy(&(opts.get("safe-jit")))) {
+            xac_err_opts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
+        } else if (!xac_debug_info_err(opts).is_none()) {
+            xac_err_opts(opts, "cli", xac_debug_info_err(opts), 1, t0)
+        } else if ((!opts.get("gc-max-heap").is_none()) && al_truthy(&(xac_wasm_target_p(opts)))) {
+            xac_err_opts(
+                opts,
+                "cli",
+                "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+                1,
+                t0
+            )
+        } else if ((!opts.get("gc-max-heap").is_none()) &&
+            (al_truthy(&(xac_obj_mode_p(opts))) || (!al_truthy(&(xac_elf_exe_target_p(opts)))))) {
+            xac_err_opts(
+                opts,
+                "cli",
+                "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+                1,
+                t0
+            )
+        } else if (file_p.is_none() && man_p.is_none()) {
+            xac_err_opts(
+                opts,
+                "cli",
+                "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+                1,
+                t0
+            )
+        } else if ((!file_p.is_none()) && (!al_truthy(&(xac_stat_regular_p(file_st))))) {
+            xac_err_opts(opts, "cli", concat("input file not found: ", file_p), 1, t0)
+        } else if ((!man_p.is_none()) && (!al_truthy(&(xac_regular_file_p(man_p))))) {
+            xac_err_opts(opts, "cli", concat("manifest file not found: ", man_p), 1, t0)
+        } else if ((!file_p.is_none()) && al_truthy(&(xac_run_shadowed_p(file_p, opts.get("run"))))) {
+            xac_err_opts(
+                opts,
+                "run",
+                concat("--run ", opts.get("run"), " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv", " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call ", opts.get("run"), ")"),
+                1,
+                t0
+            )
         } else {
-            let lib_err = xac_validate_lib_dir(opts);
-            if (!lib_err.is_none()) {
-                xac_err_opts(opts, "cli", lib_err, 1, t0)
+            let dup_err = if man_p.is_none() {
+                None
             } else {
-                xac_let_ok_with(
-                    e(xac_err_opts(opts, "compile", e, 1, t0)),
-                    (comp_pair(xac_resolve_compiler_st(opts, self_dir)))(),
-                    {
-                        let compiler = head(comp_pair);
-                        let comp_st = tail(comp_pair);
-                        let binary = opts.get("bin");
-                        let obj_err = xac_validate_obj_outputs(opts, head(comp_pair));
-                        if (!obj_err.is_none()) {
-                            xac_err_opts(opts, "compile", obj_err, 1, t0)
-                        } else if al_truthy(&(xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st))) {
-                            xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0)
-                        } else if al_truthy(&(file_p)) {
-                            let wr = xac_run_static_warnings(opts, file_p, t0);
-                            if al_truthy(&(head(wr))) {
-                                xac_do_compile_file_ex(tail(wr), file_p, compiler, self_dir, t0, true)
+                xac_manifest_dup_err(man_p, opts.get("xao-cache").is_none())
+            };
+            if stringp(dup_err) {
+                xac_err_opts(opts, "compile", dup_err, 1, t0)
+            } else {
+                let lib_err = xac_validate_lib_dir(opts);
+                if (!lib_err.is_none()) {
+                    xac_err_opts(opts, "cli", lib_err, 1, t0)
+                } else {
+                    xac_let_ok_with(
+                        e(xac_err_opts(opts, "compile", e, 1, t0)),
+                        (comp_pair(xac_resolve_compiler_st(opts, self_dir)))(),
+                        {
+                            let compiler = head(comp_pair);
+                            let comp_st = tail(comp_pair);
+                            let binary = opts.get("bin");
+                            let obj_err = xac_validate_obj_outputs(opts, head(comp_pair));
+                            if (!obj_err.is_none()) {
+                                xac_err_opts(opts, "compile", obj_err, 1, t0)
+                            } else if al_truthy(&(xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st))) {
+                                xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0)
+                            } else if al_truthy(&(file_p)) {
+                                let wr = xac_run_static_warnings(opts, file_p, t0);
+                                if al_truthy(&(head(wr))) {
+                                    xac_do_compile_file_ex(tail(wr), file_p, compiler, self_dir, t0, true)
+                                } else {
+                                    tail(wr)
+                                }
                             } else {
-                                tail(wr)
+                                xac_do_compile_with(opts, compiler, self_dir, t0)
                             }
-                        } else {
-                            xac_do_compile_with(opts, compiler, self_dir, t0)
                         }
-                    }
-                )
+                    )
+                }
             }
         }
     }

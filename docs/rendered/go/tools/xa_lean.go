@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 15 fns, 0 structs | 7 effectful]
-// effects: sys-exec=3
+// [Alien pure view (go) | 27 fns, 0 structs | 13 effectful]
+// effects: sys-exec=5
 package alien
 
 // Alien semantics helpers used below
@@ -251,36 +251,42 @@ func xalStCpus() int64 {
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 	t0 := sysTimeNs()
-	leanBin := xalResolveLean(alMapGetOr(opts, "lean", nil))
-	cpus := func() any { if (leanBin == nil) { return 1 }; return xalStCpus() }()
-	cap_2 := func() any { if (cpus >= 48) { return 16 }; return 8 }()
-	njobs := xalMin2(cpus, xalMin2(cap_2, alMapGetOr(opts, "jobs", 12)))
-	threads := xalMin2(3, alWrap(alDiv(xalMin2(24, cpus), njobs)))
-	preOk := alAnd(
-		xalStPreludeOpaque(),
-		func() any {
-			return alAnd(xalStT18cLeanErasure(), func() any { return xalStMvBoxing() })
-		},
-	)
-	res := func() any { if alTruthy(preOk) { return xalRunSelfTestSuites(leanBin, tmpDir, njobs, threads) }; return alCons(nil, 0) }()
-	allOk := alHead(res)
-	skips := alTail(res)
-	ms := xalFormatMs((sysTimeNs() - t0))
-	print(
-		alCat("SELF-TEST ", func() any {
-			if (!alTruthy(allOk)) {
-				return "FAILED"
-			} else if (skips > 0) {
-				return alCat("PASSED WITH ", alStr(skips), " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)")
-			} else {
-				return "ALL PASSED"
-			}
-		}(), " in ", ms, " ms"),
-	)
-	if alTruthy(allOk) {
-		return 0
+	explicit := alMapGetOr(opts, "lean", nil)
+	leanBin := xalResolveLean(explicit)
+	if ((!(explicit == nil)) && (leanBin == nil)) {
+		return xalErr(alCat("explicit --lean binary not found or not executable: ", alStr(explicit)))
 	} else {
-		return 1
+		cpus := func() any { if (leanBin == nil) { return 1 }; return xalStCpus() }()
+		cap_2 := func() any { if (cpus >= 48) { return 16 }; return 8 }()
+		njobs := xalMin2(cpus, xalMin2(cap_2, alMapGetOr(opts, "jobs", 12)))
+		threads := xalMin2(3, alWrap(alDiv(xalMin2(24, cpus), njobs)))
+		preOk := alAnd(
+			xalStPreludeOpaque(),
+			func() any {
+				return alAnd(xalStT18cLeanErasure(), func() any { return xalStMvBoxing() })
+			},
+		)
+		res := func() any { if alTruthy(preOk) { return xalRunSelfTestSuites(leanBin, tmpDir, njobs, threads) }; return alCons(nil, 0) }()
+		asRes := func() any { if alTruthy(preOk) { return xalStRunAlienS(leanBin, tmpDir) }; return alCons(nil, 0) }()
+		allOk := alAnd(alHead(res), func() any { return alHead(asRes) })
+		skips := alWrap((alTail(res) + alTail(asRes)))
+		ms := xalFormatMs((sysTimeNs() - t0))
+		print(
+			alCat("SELF-TEST ", func() any {
+				if (!alTruthy(allOk)) {
+					return "FAILED"
+				} else if (skips > 0) {
+					return alCat("PASSED WITH ", alStr(skips), " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)")
+				} else {
+					return "ALL PASSED"
+				}
+			}(), " in ", ms, " ms"),
+		)
+		if alTruthy(allOk) {
+			return 0
+		} else {
+			return 1
+		}
 	}
 }
 
@@ -320,20 +326,30 @@ func xalRunSelfTest(opts any) any {
 // Prints the `alien-lean` CLI usage summary and flags to stdout and returns exit code 0.
 // !caps: !io
 func xalPrintHelp() any {
-	print("Alien -> Lean 4 Mechanized Pure AST Extractor")
+	print("Alien -> Lean 4 Mechanized Pure AST & Typed Alien-S Extractor")
 	print("")
 	print("Usage: alien-lean [options]")
-	print("  --file <in.aln>      Input pure Alien source file to translate")
-	print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
-	print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
-	print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
-	print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
-	print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
-	print("  --lean <path>        Explicit lean4 binary path for --self-test")
-	print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
-	print("  --stats              Print LEAN stats line")
-	print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
-	print("  --help, -h           Show this help message")
+	print("  --file <in.aln>                  Input source file to translate")
+	print("  --out <out.lean>                 Output Lean 4 file path (default: stdout)")
+	print("  --module <Name>                  Lean 4 namespace name (default: AlienExtracted / AlienSExtracted)")
+	print("  --roots <a,b,...>                Extract only these definitions and their callees")
+	print("  --emit-prelude                   Emit standalone shared prelude module")
+	print("  --import-prelude                 Import shared prelude instead of inlining it")
+	print("  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
+	print("  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
+	print("  --quoted-def <d1,d2,...>         Repeatable quoted-def list for --alien-s --file")
+	print("  --standalone-leaves              Runtime-leaf mode (no struct-layout/call-leaf, >6 ABI words)")
+	print("  --prelude-module <Mod>           Custom prelude module name (requires --alien-s --import-prelude)")
+	print("  --mmio-model <trace|ram>         MMIO model for --alien-s (default: trace)")
+	print("  --isa-oracle <x86-64|aarch64>    Enable privileged ISA oracle for --alien-s")
+	print("  --model-unchecked-as-checked     Opt-in modeling of at-unchecked as checked Slice.load 1")
+	print("  --check                          Compare generated output byte-for-byte with existing --out")
+	print("  --verify-lean                    Verify emitted Lean 4 with lean -DwarningAsError=true")
+	print("  --lean <path>                    Explicit lean4 binary path for --self-test / --verify-lean")
+	print("  --jobs <N>                       Requested Lean workers for --self-test (1..16)")
+	print("  --stats                          Print stats line")
+	print("  --self-test                      Extract suite & verify live with Lean 4 kernel (0 sorry)")
+	print("  --help, -h                       Show this help message")
 	return 0
 }
 
@@ -348,6 +364,17 @@ func xalTakeStr(flag string, rest XalStrlist, opts map[string]any, key string) X
 		return alCons(nil, alCat("missing value for ", flag))
 	} else {
 		return xalParseArgsLoop(alTail(rest), alPut(opts, key, alHead(rest)))
+	}
+}
+
+// Consumes a repeatable string argument and appends it to list `key` in `opts`.
+// local
+func xalTakeList(flag string, rest XalStrlist, opts map[string]any, key string) XalRespair {
+	if (rest == nil) {
+		return alCons(nil, alCat("missing value for ", flag))
+	} else {
+		cur := alMapGetOr(opts, key, nil)
+		return xalParseArgsLoop(alTail(rest), alPut(opts, key, xalAppendFast(cur, []any{alHead(rest)})))
 	}
 }
 
@@ -394,13 +421,37 @@ func xalParseArgsLoop(args XalStrlist, opts map[string]any) XalRespair {
 		} else if alEqual(a, "--out") {
 			return xalTakeStr(a, rest, opts, "out")
 		} else if alEqual(a, "--module") {
-			return xalTakeStr(a, rest, opts, "module")
+			if (rest == nil) {
+				return alCons(nil, "missing value for --module")
+			} else {
+				return xalParseArgsLoop(alTail(rest), alPut(alPut(opts, "module", alHead(rest)), "module-set", true))
+			}
 		} else if alEqual(a, "--roots") {
 			return xalTakeStr(a, rest, opts, "roots")
 		} else if alEqual(a, "--emit-prelude") {
 			return xalParseArgsLoop(rest, alPut(opts, "emit-prelude", true))
 		} else if alEqual(a, "--import-prelude") {
 			return xalParseArgsLoop(rest, alPut(opts, "import-prelude", true))
+		} else if alEqual(a, "--alien-s") {
+			return xalParseArgsLoop(rest, alPut(opts, "alien-s", true))
+		} else if alEqual(a, "--source") {
+			return xalTakeList(a, rest, opts, "sources")
+		} else if alEqual(a, "--quoted-def") {
+			return xalTakeList(a, rest, opts, "quoted-defs")
+		} else if alEqual(a, "--standalone-leaves") {
+			return xalParseArgsLoop(rest, alPut(opts, "standalone-leaves", true))
+		} else if alEqual(a, "--prelude-module") {
+			return xalTakeStr(a, rest, opts, "prelude-module")
+		} else if alEqual(a, "--mmio-model") {
+			return xalTakeStr(a, rest, opts, "mmio-model")
+		} else if alEqual(a, "--isa-oracle") {
+			return xalTakeStr(a, rest, opts, "isa-oracle")
+		} else if alEqual(a, "--model-unchecked-as-checked") {
+			return xalParseArgsLoop(rest, alPut(opts, "model-unchecked", true))
+		} else if alEqual(a, "--check") {
+			return xalParseArgsLoop(rest, alPut(opts, "check", true))
+		} else if alEqual(a, "--verify-lean") {
+			return xalParseArgsLoop(rest, alPut(opts, "verify-lean", true))
 		} else if alEqual(a, "--lean") {
 			return xalTakeStr(a, rest, opts, "lean")
 		} else if alEqual(a, "--jobs") {
@@ -422,7 +473,7 @@ func xalFormatStats(dcnt any, pureOk any, lcnt any, ms any) any {
 	return alCat("LEAN defuns=", alStr(dcnt), " pure_ok=", func() any { if alTruthy(pureOk) { return "t" }; return "nil" }(), " lean_lines=", alStr(lcnt), " ms=", alStr(ms))
 }
 
-// Splits a `--roots` value at commas, dropping empty segments.
+// Splits a comma-separated CLI value into non-empty tokens.
 // local
 func xalSplitCommas(s string, i int64, start int64, acc []string) []string {
 	if (i == alLen(s)) {
@@ -439,6 +490,323 @@ func xalSplitCommas(s string, i int64, start int64, acc []string) []string {
 	}
 }
 
+// Flattens repeatable `--quoted-def <d1,d2,...>` entries into an ordered list of names, failing on empty entries.
+// local
+func xalAsFlattenQdefs(raws []string, acc []string) XalRespair {
+	if (raws == nil) {
+		return alCons(true, acc)
+	} else {
+		parts := xalSplitCommas(alHead(raws), 0, 0, nil)
+		if (parts == nil) {
+			return alCons(nil, "--quoted-def requires at least one definition name")
+		} else {
+			return xalAsFlattenQdefs(alTail(raws), xalAppendFast(acc, parts))
+		}
+	}
+}
+
+// Finds the last occurrence of byte `b` in string `s`, or `-1` if absent.
+// local
+func xalAsRfindByte(s string, i int64, b int64) int64 {
+	if (i < 0) {
+		return -1
+	} else if (alAt(s, i) == b) {
+		return i
+	} else {
+		return xalAsRfindByte(s, alWrap((i - 1)), b)
+	}
+}
+
+// Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+// local
+func xalAsParseSourceSpec(spec string) XalRespair {
+	col := xalAsRfindByte(spec, alWrap((alLen(spec) - 1)), 58)
+	if (col < 0) {
+		if (alLen(spec) == 0) {
+			return alCons(nil, "empty --source path")
+		} else {
+			return alCons(true, alCons(spec, nil))
+		}
+	} else {
+		p := alSub(spec, 0, col)
+		ds := xalSplitCommas(alSub(spec, alWrap((col + 1)), alLen(spec)), 0, 0, nil)
+		if (alLen(p) == 0) {
+			return alCons(nil, alCat("empty path in --source ", spec))
+		} else if (ds == nil) {
+			return alCons(nil, alCat("empty quoted-def list in --source ", spec))
+		} else {
+			return alCons(true, alCons(p, ds))
+		}
+	}
+}
+
+// Returns directory prefix of `path` (`"."` when `path` has no `/`).
+// local
+func xalAsDirname(path string) string {
+	sl := xalAsRfindByte(path, alWrap((alLen(path) - 1)), 47)
+	if (sl < 0) {
+		return "."
+	} else if (sl == 0) {
+		return "/"
+	} else {
+		return alSub(path, 0, sl)
+	}
+}
+
+// Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
+// local
+// !caps: !fs-ro
+func xalAsLoadOneSource(path string, qdefs []string, standaloneP bool) XalRespair {
+	if (!alTruthy(xalRegularFileP(path))) {
+		return alCons(nil, alCat("input file not found: ", path))
+	} else {
+		pr := tryParseLisp(readFile(path))
+		if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+			return alCons(nil, alCat("parse error in ", path, ": ", alStr(alAt(pr, 1))))
+		} else if (qdefs == nil) {
+			return alCons(true, alAt(pr, 1))
+		} else {
+			return xalAsExtractQuotedDefs(alAt(pr, 1), qdefs, standaloneP)
+		}
+	}
+}
+
+// Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+// local
+// !caps: !fs-ro
+func xalAsLoadSources(specs []string, standaloneP bool, acc []any) XalRespair {
+	if (specs == nil) {
+		return alCons(true, acc)
+	} else {
+		return xalLetOk(
+			sp(xalAsParseSourceSpec(alHead(specs)))(fs(xalAsLoadOneSource(alHead(sp), alTail(sp), standaloneP))),
+			xalAsLoadSources(alTail(specs), standaloneP, xalAppendFast(acc, fs)),
+		)
+	}
+}
+
+// Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
+// local
+// !caps: (!fs !exec)
+func xalAsVerifyInTmp(leanBin string, tmpDir string, modName string, src string, importPre bool, preMod string, outPath *string) XalRespair {
+	preOk := func() any {
+		if (!alTruthy(importPre)) {
+			return alCons(true, true)
+		} else {
+			preLean := alCat(tmpDir, "/", preMod, ".lean")
+			preOlean := alCat(tmpDir, "/", preMod, ".olean")
+			preSrc := func() any {
+				if alEqual(preMod, "AlienSModel") {
+					return alCons(true, xalAsEmitPreludeStandalone("AlienSModel"))
+				} else {
+					dir := func() any { if (outPath == nil) { return "." }; return xalAsDirname(outPath) }()
+					cand := alCat(dir, "/", preMod, ".lean")
+					if alTruthy(xalRegularFileP(cand)) {
+						return alCons(true, readFile(cand))
+					} else {
+						return alCons(nil, alCat("--verify-lean: custom prelude not found at ", cand))
+					}
+				}
+			}()
+			if (alHead(preSrc) == nil) {
+				return preSrc
+			} else {
+				_w := writeFile(preLean, alTail(preSrc))
+				ex := xalAsRunLeanStrict(leanBin, tmpDir, preLean, nil, preOlean)
+				if ((nth(0, ex) == 0) && alTruthy(xalRegularFileP(preOlean))) {
+					return alCons(true, true)
+				} else {
+					return alCons(nil, alCat("prelude verification failed (rc=", alStr(nth(0, ex)), "): ", nth(1, ex), nth(2, ex)))
+				}
+			}
+		}
+	}()
+	if (alHead(preOk) == nil) {
+		return preOk
+	} else {
+		target := alCat(tmpDir, "/", modName, ".lean")
+		_wt := writeFile(target, src)
+		ex := xalAsRunLeanStrict(leanBin, tmpDir, target, importPre, nil)
+		rc := nth(0, ex)
+		out := nth(1, ex)
+		err := nth(2, ex)
+		if (!(rc == 0)) {
+			return alCons(nil, alCat("Lean verification failed (rc=", alStr(rc), "):\n", out, err))
+		} else if (!(alTruthy(xalStNoSorryAxP(out, err)))) {
+			return alCons(nil, "Lean verification failed: sorryAx detected")
+		} else {
+			return alCons(true, true)
+		}
+	}
+}
+
+// Allocates a private `0700` temp directory, runs strict Lean 4 verification, and removes the temp directory unconditionally.
+// !caps: (!fs !exec !try)
+func xalAsVerifyLean(opts map[string]any, modName string, src string, importPre bool, preMod string) XalRespair {
+	explicit := alMapGetOr(opts, "lean", nil)
+	leanBin := xalResolveLean(explicit)
+	if (leanBin == nil) {
+		if (!(explicit == nil)) {
+			return alCons(nil, alCat("explicit --lean binary not found or not executable: ", alStr(explicit)))
+		} else {
+			return alCons(nil, "--verify-lean requires a lean binary (pass --lean <path> or install ~/.local/bin/lean)")
+		}
+	} else {
+		ex := sysExec(
+			[]any{
+				"/bin/sh",
+				"-c",
+				"umask 077 && exec /usr/bin/mktemp -d \"$1\"",
+				"_",
+				"/tmp/alien-s-verify.XXXXXXXX",
+			},
+			"",
+		)
+		tmpDir := xalTrimRight(nth(1, ex))
+		if ((!(alHead(ex) == 0)) || (alLen(tmpDir) == 0)) {
+			return alCons(nil, "could not create private --verify-lean temp directory")
+		} else {
+			res := xaTry(
+				func() any {
+					return xalAsVerifyInTmp(leanBin, tmpDir, modName, src, importPre, preMod, alMapGetOr(opts, "out", nil))
+				},
+			)
+			clean := sysExec([]any{"/usr/bin/rm", "-rf", "--", tmpDir}, "")
+			if (!(alHead(clean) == 0)) {
+				return alCons(nil, "could not remove private --verify-lean temp directory")
+			} else if alEq(alAt(res, 0), alSym("ok")) {
+				return alAt(res, 1)
+			} else {
+				return alCons(nil, alCat("--verify-lean failed: ", formatSexp(alAt(res, 1))))
+			}
+		}
+	}
+}
+
+// Finalizes `--alien-s` output: runs `--verify-lean` and `--check` or writes `--out`/stdout and optional `--stats`.
+// local
+// !caps: (!io !fs !exec !try)
+func xalAsFinishOutput(opts map[string]any, modName string, res string, importPre bool, preMod string, stats *[]any, t0 int64) int64 {
+	outPath := alMapGetOr(opts, "out", nil)
+	checkP := alMapGetOr(opts, "check", nil)
+	verifyP := alMapGetOr(opts, "verify-lean", nil)
+	wantStats := alMapGetOr(opts, "stats", nil)
+	vres := func() any { if alTruthy(verifyP) { return xalAsVerifyLean(opts, modName, res, importPre, preMod) }; return alCons(true, true) }()
+	if (alHead(vres) == nil) {
+		return xalErr(alTail(vres))
+	} else if alTruthy(checkP) {
+		if (outPath == nil) {
+			return xalErr("--check requires --out <existing.lean>")
+		} else if (!alTruthy(xalRegularFileP(outPath))) {
+			return xalErr(alCat("--check target not found: ", outPath))
+		} else if (!(alEqual(readFile(outPath), res))) {
+			return xalErr(alCat("--check drift detected: ", outPath, " differs from freshly extracted Lean 4"))
+		} else {
+			return 0
+		}
+	} else {
+		stLine := func() any { if (stats == nil) { return alCat("ALIEN-S prelude=1 lines=", alStr(xalCountLines(res)), " ms=", alStr(xalMsSince(t0))) }; return alCat("ALIEN-S structs=", alStr(alAt(stats, 0)), " leaves=", alStr(alAt(stats, 1)), " isr_leaves=", alStr(alAt(stats, 2)), " priv_leaves=", alStr(alAt(stats, 3)), " lines=", alStr(alAt(stats, 4)), " ms=", alStr(xalMsSince(t0))) }()
+		if (!(outPath == nil)) {
+			writeFile(outPath, res)
+			if alTruthy(wantStats) {
+				print(stLine)
+			}
+			return 0
+		} else {
+			xalWriteStdout(res)
+			if alTruthy(wantStats) {
+				xalWriteStderr(alCat(stLine, "\n"))
+			}
+			return 0
+		}
+	}
+}
+
+// Validates `--alien-s` CLI options and dispatches prelude emission or Typed Alien-S module extraction.
+// local
+// !caps: (!io !fs !exec !try)
+func xalRunAlienS(opts map[string]any) int64 {
+	t0 := sysTimeNs()
+	emitPre := alMapGetOr(opts, "emit-prelude", nil)
+	importPre := alMapGetOr(opts, "import-prelude", nil)
+	preModRaw := alMapGetOr(opts, "prelude-module", nil)
+	preMod := func() any { if (preModRaw == nil) { return "AlienSModel" }; return preModRaw }()
+	modName := func() any {
+		if alTruthy(alMapGetOr(opts, "module-set", nil)) {
+			return alMapGetOr(opts, "module", "AlienSExtracted")
+		} else if alTruthy(emitPre) {
+			return "AlienSModel"
+		} else {
+			return "AlienSExtracted"
+		}
+	}()
+	mmioModel := alMapGetOr(opts, "mmio-model", "trace")
+	isaOracle := alMapGetOr(opts, "isa-oracle", nil)
+	inFile := alMapGetOr(opts, "file", nil)
+	sources := alMapGetOr(opts, "sources", nil)
+	qdefsRaw := alMapGetOr(opts, "quoted-defs", nil)
+	standaloneP := alMapGetOr(opts, "standalone-leaves", nil)
+	explicitLean := alMapGetOr(opts, "lean", nil)
+	if ((!(explicitLean == nil)) && (xalResolveLean(explicitLean) == nil)) {
+		return xalErr(alCat("explicit --lean binary not found or not executable: ", alStr(explicitLean)))
+	} else if (!alTruthy(xalAsValidLeanModP(modName))) {
+		return xalErr(alCat("invalid Lean --module name: ", modName))
+	} else if ((!(preModRaw == nil)) && (!alTruthy(importPre))) {
+		return xalErr("--prelude-module requires --import-prelude")
+	} else if (!alTruthy(xalAsValidLeanSegP(preMod))) {
+		return xalErr(alCat("invalid --prelude-module name (single non-keyword identifier required): ", preMod))
+	} else if (!(alEqual(mmioModel, "trace") || alEqual(mmioModel, "ram"))) {
+		return xalErr(alCat("invalid --mmio-model (expected trace or ram): ", mmioModel))
+	} else if ((!(isaOracle == nil)) && (!(alEqual(isaOracle, "x86-64") || alEqual(isaOracle, "aarch64")))) {
+		return xalErr(alCat("invalid --isa-oracle (expected x86-64 or aarch64): ", isaOracle))
+	} else if alTruthy(emitPre) {
+		if ((!(inFile == nil)) || (!(sources == nil)) || alTruthy(importPre)) {
+			return xalErr("--emit-prelude cannot be combined with --file, --source, or --import-prelude")
+		} else {
+			return xalAsFinishOutput(opts, modName, xalAsEmitPreludeStandalone(modName), nil, preMod, nil, t0)
+		}
+	} else if ((!(inFile == nil)) && (!(sources == nil))) {
+		return xalErr("--file and --source are mutually exclusive")
+	} else if ((!(sources == nil)) && (!(qdefsRaw == nil))) {
+		return xalErr("--quoted-def cannot be combined with --source (use --source <path>:<d1,d2>)")
+	} else if ((inFile == nil) && (sources == nil)) {
+		return xalErr("--alien-s requires --file <in.aln>, --source <path[:defs]>, or --emit-prelude")
+	} else {
+		rootsS := alMapGetOr(opts, "roots", nil)
+		roots := func() any { if (rootsS == nil) { return nil }; return xalSplitCommas(rootsS, 0, 0, nil) }()
+		if ((!(rootsS == nil)) && (roots == nil)) {
+			return xalErr("--roots needs at least one name")
+		} else {
+			formsRes := func() any {
+				if (!(sources == nil)) {
+					return xalAsLoadSources(sources, standaloneP, nil)
+				} else if (qdefsRaw == nil) {
+					return xalAsLoadOneSource(inFile, nil, standaloneP)
+				} else {
+					qf := xalAsFlattenQdefs(qdefsRaw, nil)
+					if (alHead(qf) == nil) {
+						return qf
+					} else {
+						return xalAsLoadOneSource(inFile, alTail(qf), standaloneP)
+					}
+				}
+			}()
+			if (alHead(formsRes) == nil) {
+				return xalErr(alTail(formsRes))
+			} else {
+				cfg := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(map[any]any{}, "module", modName), "import-prelude", importPre), "prelude-module", preMod), "mmio-model", mmioModel), "isa-oracle", isaOracle), "standalone-leaves", standaloneP), "model-unchecked", alMapGetOr(opts, "model-unchecked", nil)), "roots", roots)
+				ares := xalAsAnalyzeModule(alTail(formsRes), cfg)
+				if (alHead(ares) == nil) {
+					return xalErr(alTail(ares))
+				} else {
+					em := xalAsEmitModule(alTail(ares), cfg)
+					return xalAsFinishOutput(opts, modName, alAt(em, 0), importPre, preMod, alAt(em, 1), t0)
+				}
+			}
+		}
+	}
+}
+
 // Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
 // local
 func xalParseLispForRoots(src string) XalRespair {
@@ -449,6 +817,32 @@ func xalParseLispForRoots(src string) XalRespair {
 		return alCons(nil, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)")
 	} else {
 		return alCons(true, alAt(r, 1))
+	}
+}
+
+// Returns an error message if any `--alien-s`-only option was passed without `--alien-s`.
+// local
+func xalCheckNoAlienSFlags(opts map[string]any) *string {
+	if (!(alMapGetOr(opts, "sources", nil) == nil)) {
+		return "--source requires --alien-s"
+	} else if (!(alMapGetOr(opts, "quoted-defs", nil) == nil)) {
+		return "--quoted-def requires --alien-s"
+	} else if alTruthy(alMapGetOr(opts, "standalone-leaves", nil)) {
+		return "--standalone-leaves requires --alien-s"
+	} else if (!(alMapGetOr(opts, "prelude-module", nil) == nil)) {
+		return "--prelude-module requires --alien-s"
+	} else if (!(alMapGetOr(opts, "mmio-model", nil) == nil)) {
+		return "--mmio-model requires --alien-s"
+	} else if (!(alMapGetOr(opts, "isa-oracle", nil) == nil)) {
+		return "--isa-oracle requires --alien-s"
+	} else if alTruthy(alMapGetOr(opts, "model-unchecked", nil)) {
+		return "--model-unchecked-as-checked requires --alien-s"
+	} else if alTruthy(alMapGetOr(opts, "check", nil)) {
+		return "--check requires --alien-s"
+	} else if alTruthy(alMapGetOr(opts, "verify-lean", nil)) {
+		return "--verify-lean requires --alien-s"
+	} else {
+		return nil
 	}
 }
 
@@ -522,7 +916,7 @@ func xalRunEmitPrelude(opts map[string]any) int64 {
 	return 0
 }
 
-// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
+// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
 	argv := sysArgv()
@@ -543,10 +937,17 @@ func xaCliMain() any {
 				return xalPrintHelp()
 			} else if alTruthy(alGet(opts, "self-test")) {
 				return xalRunSelfTest(opts)
-			} else if alTruthy(alGet(opts, "emit-prelude")) {
-				return xalRunEmitPrelude(opts)
+			} else if alTruthy(alGet(opts, "alien-s")) {
+				return xalRunAlienS(opts)
 			} else {
-				return xalRunExtractFile(opts)
+				bad := xalCheckNoAlienSFlags(opts)
+				if (!(bad == nil)) {
+					return xalErr(bad)
+				} else if alTruthy(alGet(opts, "emit-prelude")) {
+					return xalRunEmitPrelude(opts)
+				} else {
+					return xalRunExtractFile(opts)
+				}
 			}
 		}
 	}

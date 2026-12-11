@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1485,8 +1485,9 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 // Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
 // the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
 // caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
+// Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
 // local
-func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, acc any) any {
+func xaBeX64CompileModLoopFactsEx(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, keepCallTrapP any, acc any) any {
 	if (funcs == nil) {
 		return xaAirOk([]any{reverse(acc), cmod})
 	} else {
@@ -1507,13 +1508,23 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 			return res
 		} else {
 			payload := alTail(res)
-			fnIr := nth(0, payload)
+			fnIr := xaBeX64PeepKeepCallTrap(nth(0, payload), keepCallTrapP)
 			cmod1 := nth(1, payload)
-			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), xaPeepholeForMod(fnIr, cmod1), nth(2, payload)) }; return nil }()
+			e := func() any {
+				if alTruthy(checkP) {
+					return xaBeX64FinalIrErr(
+						xaAirFnName(alHead(funcs)),
+						xaBeX64PeepKeepCallTrap(xaPeepholeForMod(fnIr, cmod1), keepCallTrapP),
+						nth(2, payload),
+					)
+				} else {
+					return nil
+				}
+			}()
 			if alTruthy(e) {
 				return xaAirErr(e)
 			} else {
-				return xaBeX64CompileModLoopFacts(
+				return xaBeX64CompileModLoopFactsEx(
 					alTail(funcs),
 					fnLblMap,
 					dataMap,
@@ -1525,11 +1536,32 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 					nogcFns,
 					nhrCtx,
 					xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
+					keepCallTrapP,
 					alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
 				)
 			}
 		}
 	}
+}
+
+// Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates.
+// local
+func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, acc any) any {
+	return xaBeX64CompileModLoopFactsEx(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		nogcFns,
+		nhrCtx,
+		ipra,
+		nil,
+		acc,
+	)
 }
 
 // Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
@@ -1586,15 +1618,38 @@ func xaBeX64CompileModLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastR
 	return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, true, acc)
 }
 
-// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
-func xaBeX64CompileModFullOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any, verifyP any, checkP any) any {
+// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
+func xaBeX64CompileModFullOptsEx(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any, verifyP any, checkP any, keepCallTrapP any) any {
 	vres := func() any { if alTruthy(verifyP) { return xaAirVerifyModOpts(airLMod, allowPrivP) }; return []any{true, nil} }()
 	if (nth(0, vres) == nil) {
 		return xaAirErr(alCat("AIR module verification failed: ", xaBeX64JoinErrs(nth(1, vres))))
 	} else {
 		dm := xaBeX64BuildDataMapLoop(xaAirModData(airLMod), map[any]any{})
-		return xaBeX64CompileModLoopOpts(xaAirModFuncs(airLMod), fnLblMap, dm, cmod, fastRaP, checkP, nil)
+		funcs := xaAirModFuncs(airLMod)
+		target := xaAirRaTargetX64()
+		svM := xaBeX64ComputeSvLbls(funcs, fnLblMap)
+		nhrCtx := xaBeX64MkNhrCtx(funcs, target)
+		return xaBeX64CompileModLoopFactsEx(
+			funcs,
+			xaBeX64FpxLabelMap(fnLblMap),
+			dm,
+			cmod,
+			fastRaP,
+			checkP,
+			target,
+			svM,
+			xaBeX64ComputeNogcFns(funcs),
+			nhrCtx,
+			func() any { if alTruthy(fastRaP) { return nil }; return xaBeX64IpraInit(funcs, nhrCtx) }(),
+			keepCallTrapP,
+			nil,
+		)
 	}
+}
+
+// Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
+func xaBeX64CompileModFullOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any, verifyP any, checkP any) any {
+	return xaBeX64CompileModFullOptsEx(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, verifyP, checkP, nil)
 }
 
 // Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.

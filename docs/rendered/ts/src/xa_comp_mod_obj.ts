@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 206 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 207 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3357,10 +3357,24 @@ export function xaObjMainNurseryBytesTd(raw: unknown, td: unknown): unknown {
   }
 }
 
-/** 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`. */
+/**
+ * 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+ * Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
+ */
 /** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObjCli(): unknown {
   const av = xaObjCliAfterDd(sysArgv());
+  if (al_truthy(xaFsArgvFreestandingP(av))) {
+    return xaFsCompileCli(av);
+  } else {
+    return xaCompileAirObjCliHosted(av);
+  }
+}
+
+/** Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets. */
+// local
+/** @caps (!io !fs !exec !try !jit) */
+function xaCompileAirObjCliHosted(av: unknown): unknown {
   const defaults = mapPut(mapPut(mapPut(mapPut(new Map(), "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
   const opts = xaObjCliParse(av, defaults);
   const outObj = (opts.get("out-obj") ?? null);

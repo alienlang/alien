@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 293 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 295 fns, 0 structs | 0 effectful]
 // effects: pmap=3
 package alien
 
@@ -1082,6 +1082,11 @@ func xaTgtCapDenyWasmWasi() AlInt {
 	return xaTgtCapDenyWasmUnknown()
 }
 
+// Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
+func xaTgtCapDenyFreestanding() AlInt {
+	return 1023
+}
+
 // Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 func xaTgtLookup(rawName any) any {
 	if (!stringp(rawName)) {
@@ -1209,6 +1214,35 @@ func xaTgtLookup(rawName any) any {
 				xaTgtCapDenyWasmWasi(),
 				[]any{"wasm32-wasi", "wasi", "wasm32", "portable"},
 			}
+		} else if (alEqual(s, "x86-64-none") ||
+			alEqual(s, "x86_64-none") ||
+			alEqual(s, "x86_64-unknown-none") ||
+			alEqual(s, "x86-64-unknown-none") ||
+			alEqual(s, "x86_64-none-elf")) {
+			return []any{
+				"x86-64-none",
+				"x86-64",
+				"none",
+				"elf64",
+				"",
+				0,
+				xaTgtCapDenyFreestanding(),
+				[]any{"x86-64-none", "freestanding", "x86-64", "portable"},
+			}
+		} else if (alEqual(s, "aarch64-none") ||
+			alEqual(s, "arm64-none") ||
+			alEqual(s, "aarch64-unknown-none") ||
+			alEqual(s, "aarch64-none-elf")) {
+			return []any{
+				"aarch64-none",
+				"aarch64",
+				"none",
+				"elf64",
+				"",
+				0,
+				xaTgtCapDenyFreestanding(),
+				[]any{"aarch64-none", "freestanding", "aarch64", "portable"},
+			}
 		} else {
 			return nil
 		}
@@ -1333,6 +1367,11 @@ func xaTgtX64P(td any) any {
 // Return true when target descriptor uses the AArch64 ISA.
 func xaTgtA64P(td any) any {
 	return alEqual(nth(1, td), "aarch64")
+}
+
+// Return true when target descriptor represents a freestanding bare-metal target (os = "none").
+func xaTgtFreestandingP(td any) any {
+	return alEqual(nth(2, td), "none")
 }
 
 // Validates that a trap reason name belongs to the fixed set of AIR runtime traps.

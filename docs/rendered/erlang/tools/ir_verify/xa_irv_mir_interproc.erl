@@ -4446,10 +4446,11 @@ xav_a64_names_9_10_p(Xs) ->
         end
     end.
 
-%% True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+%% True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`,
+%% crossing shared epilogue labels `(lbl L)` and bounded local branches `(b L)` to tail-merged epilogues.
 % local
-% -spec xav_a64_x9_epi_tail_p(list(), integer(), integer()) -> boolean().
-xav_a64_x9_epi_tail_p(Imap, I, N) ->
+% -spec xav_a64_x9_epi_tail_p(list(), integer(), integer(), list(), xai_str_int_map(), integer()) -> boolean().
+xav_a64_x9_epi_tail_p(Imap, I, N, Bmap, L2b, Hops) ->
     case (I >= N) of
         true -> nil;
         false ->
@@ -4462,18 +4463,25 @@ xav_a64_x9_epi_tail_p(Imap, I, N) ->
                 (al_at(Imap, al_wrap((I + 1))) =:= ['ldp-post', 29, 30, 31, 2]) andalso
                 (al_at(Imap, al_wrap((I + 2))) =:= [ret])) of
                 true -> true;
-                false -> case (((Op =:= 'ldp-off') orelse
-                        (Op =:= 'ldp-d-off') orelse
-                        (Op =:= 'ldur-x') orelse
-                        (Op =:= 'ldr-x') orelse
-                        (Op =:= 'ldur-d') orelse
-                        (Op =:= 'ldr-d')) andalso
-                    (case ((Op =:= 'ldp-off') orelse (Op =:= 'ldp-d-off')) of
-                        true -> xav_i3(Ins);
-                        false -> xav_i2(Ins)
-                    end =:= 29)) of
-                    true -> xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N);
-                    false -> nil
+                false -> case (Op =:= lbl) of
+                    true -> xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N, Bmap, L2b, Hops);
+                    false -> case ((Op =:= b) andalso (Hops > 0) andalso maps:is_key(xav_lbl_key(xav_i1(Ins)), L2b)) of
+                        true -> Tb = maps:get(xav_lbl_key(xav_i1(Ins)), L2b, nil),
+                        xav_a64_x9_epi_tail_p(Imap, al_car(al_at(Bmap, Tb)), N, Bmap, L2b, al_wrap((Hops - 1)));
+                        false -> case (((Op =:= 'ldp-off') orelse
+                                (Op =:= 'ldp-d-off') orelse
+                                (Op =:= 'ldur-x') orelse
+                                (Op =:= 'ldr-x') orelse
+                                (Op =:= 'ldur-d') orelse
+                                (Op =:= 'ldr-d')) andalso
+                            (case ((Op =:= 'ldp-off') orelse (Op =:= 'ldp-d-off')) of
+                                true -> xav_i3(Ins);
+                                false -> xav_i2(Ins)
+                            end =:= 29)) of
+                            true -> xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N, Bmap, L2b, Hops);
+                            false -> nil
+                        end
+                    end
                 end
             end
     end.
@@ -4514,12 +4522,12 @@ xav_a64_any_mem_base(Ins) ->
 %% `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
 %% Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
 % local
-% -spec xav_a64_x9_slot_ok_p(list(), integer(), integer(), integer(), integer(), boolean(), integer()) -> boolean().
-xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
+% -spec xav_a64_x9_slot_ok_p(list(), integer(), integer(), integer(), integer(), boolean(), integer(), list(), xai_str_int_map()) -> boolean().
+xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b) ->
     case (I >= N) of
         true -> case al_truthy(SeenReload) of true -> (Depth =:= 0); false -> nil end;
         false -> case (I =:= SaveIdx) of
-            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b);
             false -> Ins = al_at(Imap, I),
             Op = al_car(Ins),
             Rng = xav_a64_x29_slot_range(Ins),
@@ -4528,37 +4536,37 @@ xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
                     true ->
                         case al_truthy(xav_a64_x9_slot_reload_p(Ins, Slot)) of
                             true ->
-                                case al_truthy(xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N)) of
+                                case al_truthy(xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N, Bmap, L2b, 4)) of
                                     true ->
-                                        xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, true, Depth);
+                                        xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, true, Depth, Bmap, L2b);
                                     false -> nil
                                 end;
                             false -> nil
                         end;
-                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
+                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b)
                 end;
                 false -> case (Op =:= lbl) of
-                    true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                    true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b);
                     false -> case ((I < SaveIdx) andalso
                         ((Ins =:= ['stp-pre', 29, 30, 31, -2]) orelse
                             (Ins =:= ['mov-rr', 29, 31]) orelse
                             (((Op =:= 'sub-i') orelse (Op =:= 'sub-i12') orelse (Op =:= 'sub-ext')) andalso
                                 (xav_i1(Ins) =:= 31) andalso
                                 (xav_i2(Ins) =:= 31)))) of
-                        true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                        true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b);
                         false -> case ((I > SaveIdx) andalso
                             (Ins =:= ['mov-rr', 31, 29]) andalso
                             (al_wrap((I + 2)) < N) andalso
                             (al_at(Imap, al_wrap((I + 1))) =:= ['ldp-post', 29, 30, 31, 2]) andalso
                             (al_at(Imap, al_wrap((I + 2))) =:= [ret])) of
-                            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b);
                             false -> case ((I > SaveIdx) andalso
                                 (Ins =:= ['ldp-post', 29, 30, 31, 2]) andalso
                                 (I > 0) andalso
                                 (al_at(Imap, al_wrap((I - 1))) =:= ['mov-rr', 31, 29]) andalso
                                 (al_wrap((I + 1)) < N) andalso
                                 (al_at(Imap, al_wrap((I + 1))) =:= [ret])) of
-                                true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                                true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b);
                                 false -> case ((I > SaveIdx) andalso
                                     (Op =:= 'stp-pre') andalso
                                     (xav_i3(Ins) =:= 31) andalso
@@ -4567,7 +4575,17 @@ xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
                                     (not (xav_i2(Ins) =:= 29)) andalso
                                     (not (xav_i1(Ins) =:= 31)) andalso
                                     (not (xav_i2(Ins) =:= 31))) of
-                                    true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, al_wrap((Depth + 1)));
+                                    true -> xav_a64_x9_slot_ok_p(
+                                        Imap,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        SaveIdx,
+                                        Slot,
+                                        SeenReload,
+                                        al_wrap((Depth + 1)),
+                                        Bmap,
+                                        L2b
+                                    );
                                     false -> case ((I > SaveIdx) andalso
                                         (Depth > 0) andalso
                                         (Op =:= 'ldp-post') andalso
@@ -4577,21 +4595,39 @@ xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
                                         (not (xav_i2(Ins) =:= 29)) andalso
                                         (not (xav_i1(Ins) =:= 31)) andalso
                                         (not (xav_i2(Ins) =:= 31))) of
-                                        true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, al_wrap((Depth - 1)));
+                                        true -> xav_a64_x9_slot_ok_p(
+                                            Imap,
+                                            al_wrap((I + 1)),
+                                            N,
+                                            SaveIdx,
+                                            Slot,
+                                            SeenReload,
+                                            al_wrap((Depth - 1)),
+                                            Bmap,
+                                            L2b
+                                        );
                                         false -> case ((Op =:= 'stp-pre') orelse (Op =:= 'ldp-post')) of
                                             true -> nil;
                                             false -> case al_truthy(xav_a64_any_mem_p(Ins)) of
                                                 true -> B = xav_a64_any_mem_base(Ins),
-                                                case ((B =:= 29) orelse (B =:= 31) orelse al_truthy(xav_a64_op_has_reg_p(al_cdr(Ins), 29))) of
-                                                    true -> nil;
-                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
-                                                end;
-                                                false -> case (al_truthy(xav_a64_op_has_reg_p(al_cdr(Ins), 29)) orelse
+                                                Ix = xav_a64_any_mem_idx_reg(Ins),
+                                                case ((B =:= 29) orelse
+                                                    (B =:= 31) orelse
+                                                    (Ix =:= 29) orelse
                                                     (not ((xav_a64_gpr_val_read_mask(Ins) band (xav_bit(29) bor xav_bit(31))) =:= 0)) orelse
-                                                    (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(29)) =:= 0)) orelse
-                                                    ((Op =:= 'mov-rr') andalso (xav_i1(Ins) =:= 31))) of
+                                                    (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(29)) =:= 0))) of
                                                     true -> nil;
-                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
+                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b)
+                                                end;
+                                                false -> case ((not ((xav_a64_gpr_val_read_mask(Ins) band (xav_bit(29) bor xav_bit(31))) =:= 0)) orelse
+                                                    (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(29)) =:= 0)) orelse
+                                                    (al_truthy(case Op of
+                                                            AlCase_1 when AlCase_1 =:= 'mov-rr'; AlCase_1 =:= 'add-i'; AlCase_1 =:= 'add-i12'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'sub-i12'; AlCase_1 =:= 'add-ext'; AlCase_1 =:= 'sub-ext' -> true;
+                                                            _ -> nil
+                                                        end) andalso
+                                                        (xav_i1(Ins) =:= 31))) of
+                                                    true -> nil;
+                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth, Bmap, L2b)
                                                 end
                                             end
                                         end
@@ -4605,16 +4641,13 @@ xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
         end
     end.
 
-%% True when operand list `xs` contains register number `reg`.
+%% Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
 % local
-% -spec xav_a64_op_has_reg_p(any(), integer()) -> boolean().
-xav_a64_op_has_reg_p(Xs, Reg) ->
-    case (not (is_list(Xs) andalso Xs =/= [])) of
-        true -> nil;
-        false -> case (al_car(Xs) =:= Reg) of
-            true -> true;
-            false -> xav_a64_op_has_reg_p(al_cdr(Xs), Reg)
-        end
+% -spec xav_a64_any_mem_idx_reg(list()) -> integer().
+xav_a64_any_mem_idx_reg(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq' -> xav_i3(Ins);
+        _ -> -1
     end.
 
 %% x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
@@ -4622,12 +4655,12 @@ xav_a64_op_has_reg_p(Xs, Reg) ->
 %% 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
 %% prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
 % local
-% -spec xav_a64_x9_blk_eff(list(), integer(), integer(), xai_str_set(), boolean(), boolean()) -> integer().
-xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP) ->
+% -spec xav_a64_x9_blk_eff(list(), integer(), integer(), xai_str_set(), boolean(), boolean(), list(), xai_str_int_map()) -> integer().
+xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP, Bmap, L2b) ->
     case (I >= E) of
         true -> 0;
         false -> case (not al_truthy(xav_a64_x9_cand_p(al_at(Imap, I)))) of
-            true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, EntryP);
+            true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, EntryP, Bmap, L2b);
             false -> Ins = al_at(Imap, I),
             Op = al_car(Ins),
             Wm = xav_a64_gpr_write_mask(Ins),
@@ -4637,12 +4670,12 @@ xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP) ->
                 false -> -1
             end,
             case (Ri >= 0) of
-                true -> xav_a64_x9_blk_eff(Imap, al_wrap((Ri + 1)), E, Env, X10e, EntryP);
+                true -> xav_a64_x9_blk_eff(Imap, al_wrap((Ri + 1)), E, Env, X10e, EntryP, Bmap, L2b);
                 false -> case (al_truthy(EntryP) andalso
                     (Sl >= -4096) andalso
                     (Sl =< -8) andalso
-                    al_truthy(xav_a64_x9_slot_ok_p(Imap, 0, al_len(Imap), I, Sl, nil, 0))) of
-                    true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, nil);
+                    al_truthy(xav_a64_x9_slot_ok_p(Imap, 0, al_len(Imap), I, Sl, nil, 0, Bmap, L2b))) of
+                    true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, nil, Bmap, L2b);
                     false -> case (al_truthy(xav_a64_x9_read_p(Ins, Env)) orelse
                         (al_truthy(X10e) andalso
                             ((Op =:= b) orelse (Op =:= bl)) andalso
@@ -4662,7 +4695,9 @@ xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP) ->
                                         false -> X10e
                                     end
                                 end,
-                                EntryP
+                                EntryP,
+                                Bmap,
+                                L2b
                             )
                         end
                     end
@@ -4766,7 +4801,17 @@ xav_a64_x9_pass(Cfg, B, Env, Live, Changed) ->
             Jt = al_nth(5, Cfg),
             Eff = case maps:is_key(B, Live) of
                 true -> 3;
-                false -> xav_a64_x9_blk_eff(Imap, al_car(al_at(Bmap, B)), al_cdr(al_at(Bmap, B)), Env, nil, (B =:= 0))
+                false ->
+                    xav_a64_x9_blk_eff(
+                        Imap,
+                        al_car(al_at(Bmap, B)),
+                        al_cdr(al_at(Bmap, B)),
+                        Env,
+                        nil,
+                        (B =:= 0),
+                        Bmap,
+                        L2b
+                    )
             end,
             On = case (Eff =:= 1) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

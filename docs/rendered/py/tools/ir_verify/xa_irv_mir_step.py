@@ -1074,7 +1074,17 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
         )
         rm_dst = (xav_i1(ins) if al_truthy(is_rm5) else -1)
         rm_off = (xav_i3(ins) if al_truthy(is_rm5) else 0)
-        soffs1 = (xav_amir_soffs_put(soffs, xav_i3(ins), disp) if al_truthy(is_uncounted_cs_save) else soffs)
+        soffs0 = (xav_amir_soffs_put(soffs, xav_i3(ins), disp) if al_truthy(is_uncounted_cs_save) else soffs)
+        is_rm_rest_3 = (
+            (
+                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs0, 0))
+                if al_num_eq(rm_dst, 3)
+                else None
+            )
+            if al_num_eq(al_at(st, 1), 0)
+            else None
+        )
+        soffs1 = (xav_amir_soffs_del(soffs0, 3) if al_truthy(is_rm_rest_3) else soffs0)
         in_mir_nhr = xav_rt_in_nhr_p(rt_tbls, fn_name)
         fpm_bare = xav_fpm_bare_p(fpm)
         is_cp_push = (
@@ -1090,7 +1100,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
         is_rest_3 = al_or(
             (al_bool(al_num_eq(xav_i1(ins), 3)) if al_truthy(is_cp_pop) else None),
             lambda: (
-                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs1, 0))
+                (lambda o: (al_bool((not al_num_eq(o, 0))) and al_bool(al_num_eq(rm_off, o))))(al_at(soffs0, 0))
                 if al_num_eq(rm_dst, 3)
                 else None
             )
@@ -1161,11 +1171,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
                     else fc0
                 )
         )((xav_flag_clr(f3b, 8192) if (not al_num_eq((wmask & 2048), 0)) else f3b))))
-        f4 = (
-            xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins)))
-            if (al_truthy(is_uncounted_cs_save) and (not al_num_eq(xav_amir_cs_saved_bit(xav_i3(ins)), 0)))
-            else f3c
-        )
+        f4 = (xav_flag_set(f3c, xav_amir_cs_saved_bit(xav_i3(ins))) if (al_truthy(is_uncounted_cs_save) and (not al_num_eq(xav_amir_cs_saved_bit(xav_i3(ins)), 0))) else (xav_flag_clr(f3c, 8) if al_truthy(is_rm_rest_3) else f3c))
         w12 = al_bool((not al_num_eq((wmask & 4096), 0)))
         w13 = al_bool((not al_num_eq((wmask & 8192), 0)))
         nhr_cs0 = (0 if al_truthy(fpm_bare) else al_map_get_or(fpm, 39, 0))
@@ -3347,7 +3353,7 @@ def xav_amir_has_guard_p(insts: list[Any], min_frame) -> bool:
 # Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 # label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 # local
-def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
+def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts):
     flen = (xav_list_len(fent) if pairp(fent) else -1)
     if (not (al_num_eq(flen, 5) or al_num_eq(flen, 6))):
         return "malformed AIR MIR function entry"
@@ -3373,7 +3379,7 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
                 fn_entries,
                 code_lbls,
                 strict_p,
-                allow_fpx
+                bopts
             )
 
 # Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
@@ -3752,7 +3758,7 @@ def xav_verify_air_form_rt(form, rt_tbls: Any):
                 else:
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     strict_p = xav_rt_strict_unpriv_p(rt_tbls)
-                    allow_fpx = xav_rt_image_fpx_p(rt_tbls)
+                    bopts = ((1 if al_truthy(xav_rt_image_fpx_p(rt_tbls)) else 0) | (2 if al_truthy(xav_rt_allow_priv_isa_p(rt_tbls)) else 0))
                     d4a_err = (
                         xav_amir_check_unpriv_d4a_fns(mir_fns)
                         if ((not al_truthy(strict_p)) and ((not (hmod is None)) or (not (lmod is None))))
@@ -3764,7 +3770,7 @@ def xav_verify_air_form_rt(form, rt_tbls: Any):
                         b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext = (
     (None, {}, {}, {}, {}, {}, {})
     if ((mir_fns is None) or (not (dup_err is None)))
-    else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p, allow_fpx])
+    else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p, bopts])
 )
                         fn_mvmin1 = (
                             xav_t2_seed_raw_mv_mvmin(nth(4, form), lmod, fn_mvmin, icache)

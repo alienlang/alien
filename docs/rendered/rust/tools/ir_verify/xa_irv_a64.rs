@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -822,11 +822,11 @@ fn xav_a64_chk_inst_g2(ins: Vec<Val>, fn_name: String, idx: i64, op: Val, n: i64
 }
 
 /// Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
-pub fn xav_a64_check_inst_op(ins: Val, fn_name: String, idx: i64, prev_trap_bl: bool, strict_p: bool) -> String {
+pub fn xav_a64_check_inst_op(ins: Val, fn_name: String, idx: i64, prev_trap_bl: bool, strict_p: bool, allow_priv: bool) -> String {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": non-list AArch64 instruction")
     } else if al_truthy(&(xav_a64_d4a_priv_op_p(head(ins)))) {
-        xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p)
+        xav_a64_chk_d4a_op(ins, fn_name, idx, strict_p, allow_priv)
     } else if al_truthy(&(xav_a64_priv_op_p(head(ins)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction: ", head(ins).to_string())
     } else if (al_eq(head(ins), sym("brk")) && (!al_truthy(&(prev_trap_bl)))) {
@@ -3791,14 +3791,14 @@ fn xav_a64_index_loop(insts: Vec<Val>, idx: i64, cur_s: i64, nb: i64, prev_term:
     }
 }
 
-/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, `--strict-unpriv`).
+/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
 // local
-fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String, strict_p: bool) -> String {
+fn xav_a64_precheck_loop_opts(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String, strict_p: bool, allow_priv: bool) -> String {
     if (i >= n) {
         ""
     } else {
         let ins = al_at(imap, i);
-        let e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p);
+        let e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl, strict_p, allow_priv);
         if (!(e == "")) {
             e
         } else {
@@ -3807,9 +3807,15 @@ fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_
             } else {
                 None
             };
-            xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name, strict_p)
+            xav_a64_precheck_loop_opts(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name, strict_p, allow_priv)
         }
     }
+}
+
+/// Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
+// local
+fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String, strict_p: bool) -> String {
+    xav_a64_precheck_loop_opts(imap, i, n, prev_trap_bl, fn_name, strict_p, None)
 }
 
 /// Clone an AArch64 34-slot abstract state vector for an edge refinement.
@@ -4947,7 +4953,12 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
             if (!(pairp(entry_ins) && al_eq(head(entry_ins), sym("lbl")) && (nth(1, entry_ins) == fn_name))) {
                 (None, concat(fn_name, ": AArch64 function must start with (lbl \"", fn_name, "\")"), 0)
             } else {
-                let pe = (if pairp(cfg) { "" } else { xav_a64_precheck_loop(imap, 0, n, None, fn_name, strict_p) });
+                let allow_priv = ((ctx.len() > 11) && (!(al_at(ctx, 11)).is_none()));
+                let pe = if (pairp(cfg) && (!al_truthy(&(allow_priv)))) {
+                    ""
+                } else {
+                    xav_a64_precheck_loop_opts(imap, 0, n, None, fn_name, strict_p, allow_priv)
+                };
                 if (!(pe == "")) {
                     (None, pe, 0)
                 } else {
@@ -4991,7 +5002,8 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
     mv_en,
     mv_wr,
     al_at(ctx, 9),
-    (al_at(ctx, 10)).contains_key(fn_name)
+    (al_at(ctx, 10)).contains_key(fn_name),
+    allow_priv
 ]);
                     let (ok1, msg1) = (if al_truthy(&(ok)) { xav_a64_csp_check(fent, imap, cfg, lmod) } else { (ok, msg) });
                     (ok1, msg1, n)
@@ -5048,6 +5060,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
         let lmod = nth(3, form);
         let mir_fns = nth(4, form);
         let strict_p = xav_rt_strict_unpriv_p(rt_tbls);
+        let allow_priv = xav_rt_allow_priv_isa_p(rt_tbls);
         let (ok_h, msg_h, nf_h) = if hmod.is_none() {
     (true, "OK", 0)
 } else {
@@ -5079,7 +5092,11 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                 if (!dup.is_none()) {
                     (None, concat("[", mode, " A64-MIR] ", dup), al_wrap((nf_h + nf_l)), 0, 0)
                 } else {
-                    let (cfgs, env1, added) = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, HashMap::new()), strict_p);
+                    let (cfgs, env1, added) = xav_a64_env_cfgs(
+    mir_fns,
+    xav_a64_collect_entries(mir_fns, HashMap::new()),
+    (if al_truthy(&(strict_p)) { (!al_truthy(&(allow_priv))) } else { None })
+);
                     let entries = (if (added.len() == 0) { env1 } else { xav_a64_env_fix_rounds(cfgs, env1, added, 63) });
                     let (roots, am) = xav_a64_alloc_roots_am(
     cfgs,
@@ -5130,7 +5147,8 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                         None,
                         None,
                         sa_info,
-                        xav_t2_raw_mv_set(mir_fns, lmod)
+                        xav_t2_raw_mv_set(mir_fns, lmod),
+                        allow_priv
                     ];
                     let (ok_m, msg_m, mf, mi) = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls));
                     if (!al_truthy(&(ok_m))) {

@@ -4287,9 +4287,12 @@ function xavA64Names910P(xs: unknown): boolean {
   }
 }
 
-/** True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`. */
+/**
+ * True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`,
+ * crossing shared epilogue labels `(lbl L)` and bounded local branches `(b L)` to tail-merged epilogues.
+ */
 // local
-function xavA64X9EpiTailP(imap: readonly unknown[], i: bigint, n: bigint): boolean {
+function xavA64X9EpiTailP(imap: readonly unknown[], i: bigint, n: bigint, bmap: readonly unknown[], l2b: XaiStrIntMap, hops: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else {
@@ -4302,6 +4305,11 @@ function xavA64X9EpiTailP(imap: readonly unknown[], i: bigint, n: bigint): boole
       al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
       al_equal(al_at(imap, al_wrap((i + 2n))), [sym("ret")]))) {
       return true;
+    } else if (al_eq(op, sym("lbl"))) {
+      return xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n, bmap, l2b, hops);
+    } else if ((al_eq(op, sym("b")) && (hops > 0n) && l2b.has(xavLblKey(xavI1(ins))))) {
+      const tb = (l2b.get(xavLblKey(xavI1(ins))) ?? null);
+      return xavA64X9EpiTailP(imap, head(al_at(bmap, tb)), n, bmap, l2b, al_wrap((hops - 1n)));
     } else if (((al_eq(op, sym("ldp-off")) ||
         al_eq(op, sym("ldp-d-off")) ||
         al_eq(op, sym("ldur-x")) ||
@@ -4309,7 +4317,7 @@ function xavA64X9EpiTailP(imap: readonly unknown[], i: bigint, n: bigint): boole
         al_eq(op, sym("ldur-d")) ||
         al_eq(op, sym("ldr-d"))) &&
       al_equal(((al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-d-off"))) ? xavI3(ins) : xavI2(ins)), 29n))) {
-      return xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n);
+      return xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n, bmap, l2b, hops);
     } else {
       return null;
     }
@@ -4454,11 +4462,11 @@ function xavA64AnyMemBase(ins: readonly unknown[]): bigint {
  * Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
  */
 // local
-function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx: bigint, slot: bigint, seenReload: boolean, depth: bigint): boolean {
+function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx: bigint, slot: bigint, seenReload: boolean, depth: bigint, bmap: readonly unknown[], l2b: XaiStrIntMap): boolean {
   if ((i >= n)) {
     return (al_truthy(seenReload) ? al_bool((depth === 0n)) : null);
   } else if ((i === saveIdx)) {
-    return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+    return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
   } else {
     const ins = al_at(imap, i);
     const op = head(ins);
@@ -4468,37 +4476,37 @@ function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx
         return (
           al_truthy(xavA64X9SlotReloadP(ins, slot))
             ? (
-              al_truthy(xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n))
-                ? xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, true, depth)
+              al_truthy(xavA64X9EpiTailP(imap, al_wrap((i + 1n)), n, bmap, l2b, 4n))
+                ? xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, true, depth, bmap, l2b)
                 : null
             )
             : null
         );
       } else {
-        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
       }
     } else if (al_eq(op, sym("lbl"))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
     } else if (((i < saveIdx) &&
       (al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]) ||
         al_equal(ins, [sym("mov-rr"), 29n, 31n]) ||
         ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12")) || al_eq(op, sym("sub-ext"))) &&
           al_equal(xavI1(ins), 31n) &&
           al_equal(xavI2(ins), 31n))))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
     } else if (((i > saveIdx) &&
       al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
       (al_wrap((i + 2n)) < n) &&
       al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
       al_equal(al_at(imap, al_wrap((i + 2n))), [sym("ret")]))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
     } else if (((i > saveIdx) &&
       al_equal(ins, [sym("ldp-post"), 29n, 30n, 31n, 2n]) &&
       (i > 0n) &&
       al_equal(al_at(imap, al_wrap((i - 1n))), [sym("mov-rr"), 31n, 29n]) &&
       (al_wrap((i + 1n)) < n) &&
       al_equal(al_at(imap, al_wrap((i + 1n))), [sym("ret")]))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
     } else if (((i > saveIdx) &&
       al_eq(op, sym("stp-pre")) &&
       al_equal(xavI3(ins), 31n) &&
@@ -4507,7 +4515,7 @@ function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx
       (!(al_equal(xavI2(ins), 29n))) &&
       (!(al_equal(xavI1(ins), 31n))) &&
       (!(al_equal(xavI2(ins), 31n))))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth + 1n)));
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth + 1n)), bmap, l2b);
     } else if (((i > saveIdx) &&
       (depth > 0n) &&
       al_eq(op, sym("ldp-post")) &&
@@ -4517,36 +4525,77 @@ function xavA64X9SlotOkP(imap: readonly unknown[], i: bigint, n: bigint, saveIdx
       (!(al_equal(xavI2(ins), 29n))) &&
       (!(al_equal(xavI1(ins), 31n))) &&
       (!(al_equal(xavI2(ins), 31n))))) {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth - 1n)));
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, al_wrap((depth - 1n)), bmap, l2b);
     } else if ((al_eq(op, sym("stp-pre")) || al_eq(op, sym("ldp-post")))) {
       return null;
     } else if (al_truthy(xavA64AnyMemP(ins))) {
       const b = xavA64AnyMemBase(ins);
-      if (((b === 29n) || (b === 31n) || al_truthy(xavA64OpHasRegP(tail(ins), 29n)))) {
+      const ix = xavA64AnyMemIdxReg(ins);
+      if (((b === 29n) ||
+        (b === 31n) ||
+        (ix === 29n) ||
+        (!((xavA64GprValReadMask(ins) & (xavBit(29n) | xavBit(31n))) === 0n)) ||
+        (!((xavA64GprWriteMask(ins) & xavBit(29n)) === 0n)))) {
         return null;
       } else {
-        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+        return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
       }
-    } else if ((al_truthy(xavA64OpHasRegP(tail(ins), 29n)) ||
-      (!((xavA64GprValReadMask(ins) & (xavBit(29n) | xavBit(31n))) === 0n)) ||
+    } else if (((!((xavA64GprValReadMask(ins) & (xavBit(29n) | xavBit(31n))) === 0n)) ||
       (!((xavA64GprWriteMask(ins) & xavBit(29n)) === 0n)) ||
-      (al_eq(op, sym("mov-rr")) && al_equal(xavI1(ins), 31n)))) {
+      (al_truthy((() => {
+          switch (op) {
+            case sym("mov-rr"):
+            case sym("add-i"):
+            case sym("add-i12"):
+            case sym("sub-i"):
+            case sym("sub-i12"):
+            case sym("add-ext"):
+            case sym("sub-ext"):
+            {
+              return true;
+            }
+            default:
+            {
+              return null;
+            }
+          }
+        })()) &&
+        al_equal(xavI1(ins), 31n)))) {
       return null;
     } else {
-      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth);
+      return xavA64X9SlotOkP(imap, al_wrap((i + 1n)), n, saveIdx, slot, seenReload, depth, bmap, l2b);
     }
   }
 }
 
-/** True when operand list `xs` contains register number `reg`. */
+/** Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions. */
 // local
-function xavA64OpHasRegP(xs: unknown, reg: bigint): boolean {
-  if ((!pairp(xs))) {
-    return null;
-  } else if (al_equal(head(xs), reg)) {
-    return true;
-  } else {
-    return xavA64OpHasRegP(tail(xs), reg);
+function xavA64AnyMemIdxReg(ins: readonly unknown[]): bigint {
+  switch (head(ins)) {
+    case sym("ldr-rx"):
+    case sym("ldr-rw"):
+    case sym("ldrsw-rx"):
+    case sym("ldr-rh"):
+    case sym("ldrsh-rx"):
+    case sym("ldr-rb"):
+    case sym("ldrsb-rx"):
+    case sym("ldr-rd"):
+    case sym("ldr-rs"):
+    case sym("ldr-rq"):
+    case sym("str-rx"):
+    case sym("str-rw"):
+    case sym("str-rh"):
+    case sym("str-rb"):
+    case sym("str-rd"):
+    case sym("str-rs"):
+    case sym("str-rq"):
+    {
+      return xavI3(ins);
+    }
+    default:
+    {
+      return -1n;
+    }
   }
 }
 
@@ -4557,11 +4606,11 @@ function xavA64OpHasRegP(xs: unknown, reg: bigint): boolean {
  * prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
  */
 // local
-function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: XaiStrSet, x10e: boolean, entryP: boolean): bigint {
+function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: XaiStrSet, x10e: boolean, entryP: boolean, bmap: readonly unknown[], l2b: XaiStrIntMap): bigint {
   if ((i >= e)) {
     return 0n;
   } else if ((!(al_truthy(xavA64X9CandP(al_at(imap, i)))))) {
-    return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, entryP);
+    return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, entryP, bmap, l2b);
   } else {
     const ins = al_at(imap, i);
     const op = head(ins);
@@ -4569,12 +4618,12 @@ function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: Xai
     const sl = xavA64X9SpillSlot(ins);
     const ri = ((sl >= -4096n) ? xavA64X9RestoreIdx(imap, al_wrap((i + 1n)), e, sl, env) : -1n);
     if ((ri >= 0n)) {
-      return xavA64X9BlkEff(imap, al_wrap((ri + 1n)), e, env, x10e, entryP);
+      return xavA64X9BlkEff(imap, al_wrap((ri + 1n)), e, env, x10e, entryP, bmap, l2b);
     } else if ((al_truthy(entryP) &&
       (sl >= -4096n) &&
       (sl <= -8n) &&
-      al_truthy(xavA64X9SlotOkP(imap, 0n, al_len(imap), i, sl, null, 0n)))) {
-      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, null);
+      al_truthy(xavA64X9SlotOkP(imap, 0n, al_len(imap), i, sl, null, 0n, bmap, l2b)))) {
+      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, x10e, null, bmap, l2b);
     } else if ((al_truthy(xavA64X9ReadP(ins, env)) ||
       (al_truthy(x10e) &&
         (al_eq(op, sym("b")) || al_eq(op, sym("bl"))) &&
@@ -4583,7 +4632,7 @@ function xavA64X9BlkEff(imap: readonly unknown[], i: bigint, e: bigint, env: Xai
     } else if ((!((wm & 512n) === 0n))) {
       return 2n;
     } else {
-      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, ((al_eq(op, sym("adr-lbl")) && al_equal(xavI1(ins), 10n)) ? xavA64EnvFnP(xavI2(ins), env) : ((!((wm & 1024n) === 0n)) ? null : x10e)), entryP);
+      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, ((al_eq(op, sym("adr-lbl")) && al_equal(xavI1(ins), 10n)) ? xavA64EnvFnP(xavI2(ins), env) : ((!((wm & 1024n) === 0n)) ? null : x10e)), entryP, bmap, l2b);
     }
   }
 }
@@ -4727,7 +4776,7 @@ function xavA64X9Pass(cfg: readonly unknown[], b: bigint, env: XaiStrSet, live: 
     const eff = (
       live.has(b)
         ? 3n
-        : xavA64X9BlkEff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, null, al_bool((b === 0n)))
+        : xavA64X9BlkEff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, null, al_bool((b === 0n)), bmap, l2b)
     );
     const on = (
       (eff === 1n)

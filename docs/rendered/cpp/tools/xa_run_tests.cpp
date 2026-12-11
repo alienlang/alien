@@ -2393,6 +2393,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_comp_mod_m4b.aln",
     "src/xa_comp_mod_m4b_b.aln",
     "src/xa_comp_mod_obj.aln",
+    "src/xa_comp_mod_freestanding.aln",
     "src/xa_comp_modscope.aln",
     "src/xa_comp_word.aln",
     "src/xa_comp_aead_x64.aln",
@@ -3825,6 +3826,22 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "alien-s-freestanding-core",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
+      "alien-s-freestanding-e2e",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
     )
   );
 }
@@ -4054,6 +4071,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env_s,
       wd,
       nullptr
+    ),
+    xrt_cmd_job(
+      "alien-s-lean-extract",
+      "",
+      xrt_aln_script(repo, "tests/run_alien_s_lean_extract_test.aln", nullptr),
+      env_s,
+      wd,
+      int64_t{180}
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
@@ -5575,7 +5600,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
   }
 }
 
-/// Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+/// Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 // effects: (!io !fs !exec !try)
 [[nodiscard]] AlVal xrt_cmd_verify(auto cfg) {
   const auto drc = xrt_ensure_deps(cfg);
@@ -5594,8 +5619,34 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         nullptr,
       }
     );
-    const auto st = xrt_run_serial_step(xrt_new_state(false), job);
-    return al_head(xrt_summary(st));
+    const auto st1 = xrt_run_serial_step(xrt_new_state(false), job);
+    const auto as_job = xrt_mk_job(
+      al_sym("verify-cmd"),
+      "verify-alien-s-extract",
+      "",
+      std::vector<AlVal>{
+        al_get(cfg, "repo"),
+        al_get(cfg, "need-cd"),
+        al_get(cfg, "script-path"),
+        al_list("--alien-s-extract"),
+        nullptr,
+      }
+    );
+    const auto st2 = [&]() -> AlVal {
+      if (al_is_null(sh::find_lean())) {
+        return xrt_record_step(
+          st1,
+          "verify-alien-s-extract",
+          "",
+          int64_t{0},
+          "[SKIP] verify-alien-s-extract: lean not found\n",
+          ""
+        );
+      } else {
+        return xrt_run_serial_step(st1, as_job);
+      }
+    }();
+    return al_head(xrt_summary(st2));
   }
 }
 
@@ -5631,8 +5682,34 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         }
       );
       const auto st3 = xrt_run_serial_step(st2, vjob);
+      const auto as_job = xrt_mk_job(
+        al_sym("verify-cmd"),
+        "verify-alien-s-extract",
+        "",
+        std::vector<AlVal>{
+          al_get(cfg, "repo"),
+          al_get(cfg, "need-cd"),
+          al_get(cfg, "script-path"),
+          al_list("--alien-s-extract"),
+          nullptr,
+        }
+      );
+      const auto st4 = [&]() -> AlVal {
+        if (al_is_null(sh::find_lean())) {
+          return xrt_record_step(
+            st3,
+            "verify-alien-s-extract",
+            "",
+            int64_t{0},
+            "[SKIP] verify-alien-s-extract: lean not found\n",
+            ""
+          );
+        } else {
+          return xrt_run_serial_step(st3, as_job);
+        }
+      }();
       (void)(sh::rm_rf(vdir));
-      return al_head(xrt_summary(st3));
+      return al_head(xrt_summary(st4));
     }
   }
 }

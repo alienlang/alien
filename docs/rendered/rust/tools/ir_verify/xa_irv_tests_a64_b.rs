@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 41 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 53 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
@@ -2968,8 +2969,8 @@ fn xav_a64_w93_pos_cases() -> Vec<Val> {
     ]
 }
 
-/// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
-/// x9 closure-environment read.
+/// Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+/// an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
 // local
 fn xav_a64_isr_x9_pos_cases() -> Vec<Val> {
     vec![
@@ -3019,12 +3020,87 @@ fn xav_a64_isr_x9_pos_cases() -> Vec<Val> {
                     ]
                 ]
             ]
+        ],
+        vec![
+            "a64-pos-isr-x9-multi-exit",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64p2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stp-off"), 9, 10, 29, -2],
+                            vec![sym("cmp-i"), 1, 8],
+                            vec![sym("bcond"), "lt", 29],
+                            vec![sym("movz"), 0, 29, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")],
+                            vec![sym("lbl"), 29],
+                            vec![sym("movn"), 0, 0, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-isr-x9-tail-merged-epi",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64p3",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p3"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stp-off"), 9, 10, 29, -2],
+                            vec![sym("cmp-i"), 1, 8],
+                            vec![sym("bcond"), "ge", ".Lge"],
+                            vec![sym("movn"), 0, 0, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("b"), ".Ltm_0"],
+                            vec![sym("lbl"), ".Lge"],
+                            vec![sym("movz"), 0, 0, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("lbl"), ".Ltm_0"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 }
 
 /// Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
-/// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+/// add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
 // local
 fn xav_a64_isr_x9_neg_cases() -> Vec<Val> {
     vec![
@@ -3257,6 +3333,86 @@ fn xav_a64_isr_x9_neg_cases() -> Vec<Val> {
                             vec![sym("stur-x"), 9, 29, -16],
                             vec![sym("ldp-post"), 0, 1, 31, 2],
                             vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-multi-exit-env-read",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n6",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n6"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stp-off"), 9, 10, 29, -2],
+                            vec![sym("cmp-i"), 1, 8],
+                            vec![sym("bcond"), "ge", ".Lge"],
+                            vec![sym("ldr-x"), 0, 9, 8],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")],
+                            vec![sym("lbl"), ".Lge"],
+                            vec![sym("movz"), 0, 0, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-tail-merge-bad-jump",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n7",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n7"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stp-off"), 9, 10, 29, -2],
+                            vec![sym("cmp-i"), 1, 8],
+                            vec![sym("bcond"), "ge", ".Lge"],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
+                            vec![sym("b"), ".Lbad"],
+                            vec![sym("lbl"), ".Lbad"],
+                            vec![sym("mov-rr"), 0, 9],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")],
+                            vec![sym("lbl"), ".Lge"],
+                            vec![sym("movz"), 0, 0, 0],
+                            vec![sym("ldp-off"), 9, 10, 29, -2],
                             vec![sym("mov-rr"), 31, 29],
                             vec![sym("ldp-post"), 29, 30, 31, 2],
                             vec![sym("ret")]
@@ -5496,6 +5652,895 @@ fn xav_a64_neg_m8_interproc_cases() -> Vec<Val> {
     ]
 }
 
+/// Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`.
+// local
+fn xav_fs_x64_dump(insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-mir-dump"),
+        "fs-x64",
+        None,
+        None,
+        vec![vec!["xfn_fsp", 0, 0, true, cons(vec![0, "xfn_fsp"], insts)]]
+    ]
+}
+
+/// Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`.
+// local
+fn xav_fs_a64_v2_dump(insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-alien-s",
+        None,
+        None,
+        vec![
+            vec![
+                "leaf_fsa",
+                0,
+                32,
+                true,
+                cons(vec![sym("lbl"), "leaf_fsa"], insts),
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap")],
+                        vec![sym("def")],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`.
+// local
+fn xav_fs_run_rows(rows: Vec<Val>, rt_tbls: Vec<Val>, req_arch: Val, fs_p: bool) -> Option<String> {
+    if rows.is_none() {
+        None
+    } else {
+        let r = head(rows);
+        let lbl = nth(0, r);
+        let dump = nth(1, r);
+        let want_ok = nth(2, r);
+        let sub_s = nth(3, r);
+        let (ok, msg, _af, _mf, _mi) = xav_verify_dump_form_bound_rt(dump, rt_tbls, req_arch, fs_p);
+        if (al_truthy(&(want_ok)) && (!al_truthy(&(ok)))) {
+            concat("fs-irv positive failed [", lbl, "]: ", msg)
+        } else if ((!al_truthy(&(want_ok))) && al_truthy(&(ok))) {
+            concat("fs-irv negative unexpectedly passed [", lbl, "]")
+        } else if ((!al_truthy(&(want_ok))) &&
+            stringp(sub_s) &&
+            (!(al_truthy(&(xav_str_contains_p(msg, sub_s)))))) {
+            concat("fs-irv negative wrong msg [", lbl, "]: got '", msg, "' expected '", sub_s, "'")
+        } else {
+            xav_fs_run_rows(tail(rows), rt_tbls, req_arch, fs_p)
+        }
+    }
+}
+
+/// Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`.
+// local
+fn xav_fs_check_x64_ops(ops: Vec<Val>, rt_b: Vec<Val>, rt_bp: Vec<Val>) -> Option<String> {
+    if ops.is_none() {
+        None
+    } else {
+        let op = head(ops);
+        let d = xav_fs_x64_dump(vec![vec![op], vec![4, 0, 7], vec![21]]);
+        let (ok1, _m1, _a1, _f1, _i1) = xav_verify_air_form_rt(d, rt_b);
+        let (ok2, m2, _a2, _f2, _i2) = xav_verify_air_form_rt(d, rt_bp);
+        if al_truthy(&(ok1)) {
+            concat("fs-irv x64 op ", op.to_string(), " unexpectedly passed --strict-unpriv")
+        } else if (!al_truthy(&(ok2))) {
+            concat("fs-irv x64 op ", op.to_string(), " failed --strict-unpriv --allow-priv-isa: ", m2)
+        } else {
+            xav_fs_check_x64_ops(tail(ops), rt_b, rt_bp)
+        }
+    }
+}
+
+/// Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries.
+// local
+fn xav_fs_test_x64_priv_isa(rt_b: Vec<Val>, rt_bp: Vec<Val>) -> Option<String> {
+    let e0 = xav_fs_check_x64_ops(vec![227, 228, 229, 230, 231, 232, 233, 234, 237], rt_b, rt_bp);
+    if (!e0.is_none()) {
+        e0
+    } else {
+        xav_fs_run_rows(vec![
+            vec!["x64-pos-rdtsc", xav_fs_x64_dump(vec![vec![68], vec![4, 0, 7], vec![21]]), true, None],
+            vec![
+                "x64-pos-cpuid",
+                xav_fs_x64_dump(vec![vec![18, 3], vec![4, 0, 0], vec![4, 1, 0], vec![103], vec![19, 3], vec![4, 0, 7], vec![21]]),
+                true,
+                None
+            ],
+            vec![
+                "x64-pos-cpuid-slot-reuse",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 48],
+                    vec![3, 5, -32, 3],
+                    vec![4, 0, 0],
+                    vec![4, 1, 0],
+                    vec![103],
+                    vec![2, 3, 5, -32],
+                    vec![3, 5, -32, 1],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                true,
+                None
+            ],
+            vec![
+                "x64-neg-cpuid-clobber-after-restore",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 48],
+                    vec![3, 5, -32, 3],
+                    vec![4, 0, 0],
+                    vec![4, 1, 0],
+                    vec![103],
+                    vec![2, 3, 5, -32],
+                    vec![4, 3, 1],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                None,
+                "unsaved callee-saved reg rbx"
+            ],
+            vec!["x64-pos-rdrand", xav_fs_x64_dump(vec![vec![235, 0], vec![4, 0, 7], vec![21]]), true, None],
+            vec!["x64-pos-rdseed", xav_fs_x64_dump(vec![vec![236, 0], vec![4, 0, 7], vec![21]]), true, None],
+            vec![
+                "x64-neg-syscall",
+                xav_fs_x64_dump(vec![vec![53], vec![4, 0, 7], vec![21]]),
+                None,
+                "forbidden raw syscall"
+            ],
+            vec![
+                "x64-neg-rdgsbase",
+                xav_fs_x64_dump(vec![vec![177, 0], vec![4, 0, 7], vec![21]]),
+                None,
+                "forbidden rdgsbase"
+            ],
+            vec![
+                "x64-neg-wrgsbase",
+                xav_fs_x64_dump(vec![vec![178, 0], vec![4, 0, 7], vec![21]]),
+                None,
+                "forbidden wrgsbase"
+            ],
+            vec![
+                "x64-neg-ind-call",
+                xav_fs_x64_dump(vec![vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![59, 0], vec![1, 4, 5], vec![19, 5], vec![21]]),
+                None,
+                "call"
+            ],
+            vec!["x64-neg-ind-jmp", xav_fs_x64_dump(vec![vec![60, 0]]), None, "jmp"],
+            vec![
+                "x64-neg-gs-write",
+                xav_fs_x64_dump(vec![vec![71, 0, 0], vec![4, 0, 7], vec![21]]),
+                None,
+                "gs:"
+            ],
+            vec![
+                "x64-neg-rt-ffi",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 8],
+                    vec![9, "rt_b_ffi_call"],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                None,
+                "rt_b_ffi_call"
+            ],
+            vec![
+                "x64-neg-rt-io",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 8],
+                    vec![9, "rt_b_read_file"],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                None,
+                "rt_b_read_file"
+            ],
+            vec![
+                "x64-neg-rt-fd-open",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 8],
+                    vec![9, "rt_b_fd_open"],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                None,
+                "rt_b_fd_open"
+            ],
+            vec![
+                "x64-neg-cross-unit",
+                xav_fs_x64_dump(vec![
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 8],
+                    vec![9, "xfn_ext_other"],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21]
+                ]),
+                None,
+                "cross-unit"
+            ],
+            vec![
+                "x64-neg-cpuid-rbx",
+                xav_fs_x64_dump(vec![vec![4, 0, 0], vec![103], vec![4, 0, 7], vec![21]]),
+                None,
+                "rbx"
+            ]
+        ], rt_bp, "x86-64", true)
+    }
+}
+
+/// Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`.
+// local
+fn xav_fs_check_a64_sysregs(op: Val, encs: Vec<Val>, rt_b: Vec<Val>, rt_bp: Vec<Val>) -> Option<String> {
+    if encs.is_none() {
+        None
+    } else {
+        let enc = head(encs);
+        let d = xav_fs_a64_v2_dump(vec![vec![op, 0, enc], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]);
+        let (ok1, _m1, _a1, _f1, _i1) = xav_a64_verify_form_rt(d, rt_b);
+        let (ok2, m2, _a2, _f2, _i2) = xav_a64_verify_form_rt(d, rt_bp);
+        if al_truthy(&(ok1)) {
+            concat("fs-irv a64 ", op.to_string(), " ", enc.to_string(), " unexpectedly passed --strict-unpriv")
+        } else if (!al_truthy(&(ok2))) {
+            concat("fs-irv a64 ", op.to_string(), " ", enc.to_string(), " failed --strict-unpriv --allow-priv-isa: ", m2)
+        } else {
+            xav_fs_check_a64_sysregs(op, tail(encs), rt_b, rt_bp)
+        }
+    }
+}
+
+/// Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`.
+// local
+fn xav_fs_check_a64_priv_ops(ins_list: Vec<Val>, rt_b: Vec<Val>, rt_bp: Vec<Val>) -> Option<String> {
+    if ins_list.is_none() {
+        None
+    } else {
+        let ins = head(ins_list);
+        let d = xav_fs_a64_v2_dump(vec![ins, vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]);
+        let (ok1, _m1, _a1, _f1, _i1) = xav_a64_verify_form_rt(d, rt_b);
+        let (ok2, m2, _a2, _f2, _i2) = xav_a64_verify_form_rt(d, rt_bp);
+        if al_truthy(&(ok1)) {
+            concat("fs-irv a64 ", head(ins).to_string(), " unexpectedly passed --strict-unpriv")
+        } else if (!al_truthy(&(ok2))) {
+            concat("fs-irv a64 ", head(ins).to_string(), " failed --strict-unpriv --allow-priv-isa: ", m2)
+        } else {
+            xav_fs_check_a64_priv_ops(tail(ins_list), rt_b, rt_bp)
+        }
+    }
+}
+
+/// Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
+// local
+fn xav_fs_test_a64_priv_isa(rt_b: Vec<Val>, rt_bp: Vec<Val>) -> Option<String> {
+    let ro_rw = vec![
+        16389,
+        16432,
+        16944,
+        17984,
+        17986,
+        17987,
+        18011,
+        18016,
+        18018,
+        18019,
+        18020,
+        18021,
+        18022,
+        18023,
+        22816,
+        22817,
+        24320,
+        24322,
+        24344,
+        24345,
+        24346
+    ];
+    let wo_rw = vec![
+        16944,
+        17985,
+        17987,
+        18009,
+        18013,
+        18014,
+        18015,
+        18017,
+        18019,
+        18020,
+        18021,
+        18022,
+        18023,
+        24344,
+        24345,
+        24346
+    ];
+    let e1 = xav_fs_check_a64_sysregs(sym("mrs-sysreg"), ro_rw, rt_b, rt_bp);
+    let e2 = if e1.is_none() {
+        xav_fs_check_a64_sysregs(sym("msr-sysreg"), wo_rw, rt_b, rt_bp)
+    } else {
+        e1
+    };
+    let e3 = if e2.is_none() {
+        xav_fs_check_a64_priv_ops(vec![
+            vec![sym("hvc"), 0],
+            vec![sym("smc"), 0],
+            vec![sym("wfi")],
+            vec![sym("dc-cvac"), 0],
+            vec![sym("dc-civac"), 0],
+            vec![sym("dc-ivac"), 0],
+            vec![sym("ic-ivau"), 0]
+        ], rt_b, rt_bp)
+    } else {
+        e2
+    };
+    if (!e3.is_none()) {
+        e3
+    } else {
+        xav_fs_run_rows(vec![
+            vec![
+                "a64-pos-fences",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("dmb-oshld")],
+                    vec![sym("dmb-osh")],
+                    vec![sym("dsb-sy")],
+                    vec![sym("dsb-ish")],
+                    vec![sym("dsb-ishst")],
+                    vec![sym("isb")],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ]),
+                true,
+                None
+            ],
+            vec![
+                "a64-pos-llsc-stp-pre-x13x14",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("stp-pre"), 13, 14, 31, -2],
+                    vec![sym("movz"), 13, 1, 0],
+                    vec![sym("movz"), 14, 2, 0],
+                    vec![sym("ldp-post"), 13, 14, 31, 2],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                true,
+                None
+            ],
+            vec![
+                "a64-neg-llsc-stp-pre-x13-ret",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 32],
+                    vec![sym("stp-pre"), 13, 14, 31, -2],
+                    vec![sym("movz"), 13, 1, 0],
+                    vec![sym("movz"), 14, 2, 0],
+                    vec![sym("ldp-post"), 13, 14, 31, 2],
+                    vec![sym("mov-rr"), 0, 13],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "call-clobbered dead register"
+            ],
+            vec![
+                "a64-neg-mrs-16640",
+                xav_fs_a64_v2_dump(vec![vec![sym("mrs-sysreg"), 0, 16640], vec![sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 16640"
+            ],
+            vec![
+                "a64-neg-msr-16640",
+                xav_fs_a64_v2_dump(vec![vec![sym("msr-sysreg"), 0, 16640], vec![sym("ret")]]),
+                None,
+                "disallowed msr-sysreg encoding: 16640"
+            ],
+            vec![
+                "a64-neg-mrs-unlisted",
+                xav_fs_a64_v2_dump(vec![vec![sym("mrs-sysreg"), 0, 16512], vec![sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 16512"
+            ],
+            vec![
+                "a64-neg-mrs-wo",
+                xav_fs_a64_v2_dump(vec![vec![sym("mrs-sysreg"), 0, 18013], vec![sym("ret")]]),
+                None,
+                "disallowed mrs-sysreg encoding: 18013"
+            ],
+            vec![
+                "a64-neg-msr-ro",
+                xav_fs_a64_v2_dump(vec![vec![sym("msr-sysreg"), 0, 24322], vec![sym("ret")]]),
+                None,
+                "disallowed msr-sysreg encoding: 24322"
+            ],
+            vec![
+                "a64-neg-msr-x28",
+                xav_fs_a64_v2_dump(vec![vec![sym("msr-sysreg"), 28, 24345], vec![sym("ret")]]),
+                None,
+                "forbidden msr-sysreg from x28"
+            ],
+            vec![
+                "a64-neg-msr-tc-copy",
+                xav_fs_a64_v2_dump(vec![vec![sym("mov-rr"), 0, 28], vec![sym("msr-sysreg"), 0, 24345], vec![sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            vec![
+                "a64-neg-dc-cvac-x28",
+                xav_fs_a64_v2_dump(vec![vec![sym("dc-cvac"), 28], vec![sym("ret")]]),
+                None,
+                "forbidden dc-cvac from x28"
+            ],
+            vec![
+                "a64-neg-dc-civac-x28",
+                xav_fs_a64_v2_dump(vec![vec![sym("dc-civac"), 28], vec![sym("ret")]]),
+                None,
+                "forbidden dc-civac from x28"
+            ],
+            vec![
+                "a64-neg-dc-ivac-x28",
+                xav_fs_a64_v2_dump(vec![vec![sym("dc-ivac"), 28], vec![sym("ret")]]),
+                None,
+                "forbidden dc-ivac from x28"
+            ],
+            vec![
+                "a64-neg-ic-ivau-x28",
+                xav_fs_a64_v2_dump(vec![vec![sym("ic-ivau"), 28], vec![sym("ret")]]),
+                None,
+                "forbidden ic-ivau from x28"
+            ],
+            vec![
+                "a64-neg-dc-cvac-tc",
+                xav_fs_a64_v2_dump(vec![vec![sym("mov-rr"), 0, 28], vec![sym("dc-cvac"), 0], vec![sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            vec![
+                "a64-neg-dc-civac-tc",
+                xav_fs_a64_v2_dump(vec![vec![sym("add-i"), 0, 28, 16], vec![sym("dc-civac"), 0], vec![sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            vec![
+                "a64-pos-dc-cvac-sp-derived",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("add-i"), 0, 31, 0],
+                    vec![sym("dc-cvac"), 0],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("ret")]
+                ]),
+                true,
+                None
+            ],
+            vec![
+                "a64-neg-dc-ivac-x29-frame",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("dc-ivac"), 29],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "frame pointer x29"
+            ],
+            vec![
+                "a64-neg-dc-ivac-sp-derived",
+                xav_fs_a64_v2_dump(vec![vec![sym("add-i"), 0, 31, 0], vec![sym("dc-ivac"), 0], vec![sym("ret")]]),
+                None,
+                "frame/stack/TC/unknown pointer"
+            ],
+            vec![
+                "a64-neg-dc-ivac-unk",
+                xav_fs_a64_v2_dump(vec![vec![sym("add-r"), 0, 28, 1], vec![sym("dc-ivac"), 0], vec![sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            vec![
+                "a64-neg-ic-ivau-unk",
+                xav_fs_a64_v2_dump(vec![vec![sym("add-r"), 0, 28, 1], vec![sym("ic-ivau"), 0], vec![sym("ret")]]),
+                None,
+                "TC/unknown pointer"
+            ],
+            vec![
+                "a64-neg-hvc-1",
+                xav_fs_a64_v2_dump(vec![vec![sym("hvc"), 1], vec![sym("ret")]]),
+                None,
+                "only #0 allowed"
+            ],
+            vec![
+                "a64-neg-smc-1",
+                xav_fs_a64_v2_dump(vec![vec![sym("smc"), 1], vec![sym("ret")]]),
+                None,
+                "only #0 allowed"
+            ],
+            vec![
+                "a64-neg-dead-hvc-1",
+                xav_fs_a64_v2_dump(vec![vec![sym("movz"), 0, 7, 0], vec![sym("ret")], vec![sym("hvc"), 1]]),
+                None,
+                "only #0 allowed"
+            ],
+            vec![
+                "a64-neg-tlbi-asid",
+                xav_fs_a64_v2_dump(vec![vec![sym("tlbi-aside1is"), 0], vec![sym("ret")]]),
+                None,
+                "tlbi-aside1is"
+            ],
+            vec![
+                "a64-neg-tlbi-va",
+                xav_fs_a64_v2_dump(vec![vec![sym("tlbi-vae1is"), 0], vec![sym("ret")]]),
+                None,
+                "tlbi-vae1is"
+            ],
+            vec![
+                "a64-neg-daifset",
+                xav_fs_a64_v2_dump(vec![vec![sym("msr-daifset"), 2], vec![sym("ret")]]),
+                None,
+                "msr-daifset"
+            ],
+            vec![
+                "a64-neg-daifclr",
+                xav_fs_a64_v2_dump(vec![vec![sym("msr-daifclr"), 2], vec![sym("ret")]]),
+                None,
+                "msr-daifclr"
+            ],
+            vec![
+                "a64-neg-dead-tlbi",
+                xav_fs_a64_v2_dump(vec![vec![sym("movz"), 0, 7, 0], vec![sym("ret")], vec![sym("tlbi-aside1is"), 0]]),
+                None,
+                "tlbi-aside1is"
+            ],
+            vec![
+                "a64-neg-svc",
+                xav_fs_a64_v2_dump(vec![vec![sym("svc"), 0], vec![sym("ret")]]),
+                None,
+                "forbidden privileged/system instruction: svc"
+            ],
+            vec![
+                "a64-neg-blr",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("blr"), 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "unvalidated indirect call blr"
+            ],
+            vec![
+                "a64-neg-rt-io",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("bl"), "rt_b_read_file"],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "rt_b_read_file"
+            ],
+            vec![
+                "a64-neg-rt-fd-open",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("bl"), "rt_b_fd_open"],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "rt_b_fd_open"
+            ],
+            vec![
+                "a64-neg-rt-ffi",
+                xav_fs_a64_v2_dump(vec![
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("bl"), "rt_b_ffi_call"],
+                    vec![sym("movz"), 0, 7, 0],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]),
+                None,
+                "rt_b_ffi_call"
+            ]
+        ], rt_bp, "aarch64", true)
+    }
+}
+
+/// Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
+// local
+fn xav_fs_check_target_aliases(cases: Vec<Val>) -> Option<String> {
+    if cases.is_none() {
+        None
+    } else {
+        let c = head(cases);
+        let tr = nth(0, c);
+        let wa = nth(1, c);
+        let wfs = nth(2, c);
+        let argv = if al_truthy(&(wfs)) {
+            vec!["--target", tr, "--strict-unpriv", "--allow-priv-isa"]
+        } else {
+            vec!["--target", tr, "--strict-unpriv"]
+        };
+        let pr = xav_parse_args_loop(argv, xav_default_cfg());
+        if head(pr).is_none() {
+            concat("fs-irv target parse failed for ", tr, ": ", tail(pr).to_string())
+        } else if (!(tail(pr).get("arch") == wa)) {
+            concat("fs-irv wrong arch for ", tr)
+        } else if (!al_truthy(&(tail(pr).get("arch-explicit")))) {
+            concat("fs-irv missing arch-explicit for ", tr)
+        } else if (!(al_eq((!tail(pr).get("fs-target").is_none()), wfs))) {
+            concat("fs-irv wrong fs-target for ", tr)
+        } else if (!al_truthy(&(tail(pr).get("strict-unpriv")))) {
+            concat("fs-irv missing strict-unpriv for ", tr)
+        } else if (!(al_eq((!tail(pr).get("allow-priv-isa").is_none()), wfs))) {
+            concat("fs-irv wrong allow-priv-isa for ", tr)
+        } else {
+            xav_fs_check_target_aliases(tail(cases))
+        }
+    }
+}
+
+/// Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
+// local
+fn xav_fs_test_target_and_root_binding(rt_a: Vec<Val>, rt_b: Vec<Val>) -> Option<String> {
+    let e0 = xav_fs_check_target_aliases(vec![
+        vec!["x86-64-none", "x86-64", true],
+        vec!["x86_64-none", "x86-64", true],
+        vec!["x86_64-unknown-none", "x86-64", true],
+        vec!["x86-64-unknown-none", "x86-64", true],
+        vec!["x86_64-none-elf", "x86-64", true],
+        vec!["aarch64-none", "aarch64", true],
+        vec!["arm64-none", "aarch64", true],
+        vec!["aarch64-unknown-none", "aarch64", true],
+        vec!["aarch64-none-elf", "aarch64", true],
+        vec!["x86_64-linux", "x86-64", None],
+        vec!["x86-64-linux", "x86-64", None],
+        vec!["aarch64-linux", "aarch64", None]
+    ]);
+    let bad_t = xav_parse_args_loop(vec!["--target", "riscv64-none"], xav_default_cfg());
+    let x64_v1 = xav_fs_x64_dump(vec![vec![4, 0, 7], vec![21]]);
+    let x64_v2 = vec![
+        sym("xa-air-mir-dump-v2"),
+        "fs-v2",
+        None,
+        None,
+        vec![
+            vec![
+                "xfn_fsv2",
+                0,
+                0,
+                true,
+                vec![vec![0, "xfn_fsv2"], vec![4, 0, 7], vec![21]],
+                None,
+                vec![sym("ev"), 1, sym("sec")]
+            ]
+        ]
+    ];
+    let a64_v2 = xav_fs_a64_v2_dump(vec![vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]);
+    let a64_v1 = vec![
+        sym("xa-air-a64-mir-dump"),
+        "a64-alien-s",
+        None,
+        None,
+        vec![
+            vec![
+                "leaf_v1",
+                0,
+                32,
+                true,
+                vec![vec![sym("lbl"), "leaf_v1"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+            ]
+        ]
+    ];
+    let air_ok = vec![
+        sym("air-module"),
+        sym("m"),
+        vec![
+            sym("func"),
+            sym("f"),
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("block"), sym("entry"), None, vec![sym("ret"), None]]
+        ]
+    ];
+    let rt_leg = xav_a64_csp_legacy_tbls(rt_b);
+    if (!e0.is_none()) {
+        e0
+    } else if al_truthy(&(head(bad_t))) {
+        "fs-irv invalid --target riscv64-none unexpectedly parsed"
+    } else {
+        al_or(
+            xav_fs_run_rows(vec![
+                vec!["bind-fs-x64-v1", x64_v1, true, None],
+                vec!["bind-fs-x64-v2", x64_v2, true, None],
+                vec!["bind-fs-x64-rej-a64v2", a64_v2, None, "does not match"],
+                vec!["bind-fs-x64-rej-a64v1", a64_v1, None, "does not match"],
+                vec!["bind-fs-x64-rej-air", air_ok, None, "requires a MIR dump"]
+            ], rt_b, "x86-64", true),
+            || al_or(
+                xav_fs_run_rows(vec![
+                    vec!["bind-fs-a64-v2", a64_v2, true, None],
+                    vec!["bind-fs-a64-v1-noleg", a64_v1, None, "requires --legacy-dump"],
+                    vec!["bind-fs-a64-rej-x64v1", x64_v1, None, "does not match"],
+                    vec!["bind-fs-a64-rej-x64v2", x64_v2, None, "does not match"],
+                    vec!["bind-fs-a64-rej-air", air_ok, None, "requires a MIR dump"]
+                ], rt_b, "aarch64", true),
+                || al_or(
+                    xav_fs_run_rows(vec![vec!["bind-fs-a64-v1-leg", a64_v1, true, None]], rt_leg, "aarch64", true),
+                    || al_or(
+                        xav_fs_run_rows(vec![
+                            vec!["bind-hosted-x64-v2", x64_v2, true, None],
+                            vec!["bind-hosted-x64-air", air_ok, true, None],
+                            vec!["bind-hosted-x64-rej-a64", a64_v2, None, "does not match"]
+                        ], rt_a, "x86-64", None),
+                        || al_or(
+                            xav_fs_run_rows(vec![
+                                vec!["bind-hosted-a64-v2", a64_v2, true, None],
+                                vec!["bind-hosted-a64-rej-x64", x64_v2, None, "does not match"]
+                            ], rt_a, "aarch64", None),
+                            || xav_fs_run_rows(vec![
+                                vec!["bind-auto-x64-v1", x64_v1, true, None],
+                                vec!["bind-auto-x64-v2", x64_v2, true, None],
+                                vec!["bind-auto-a64-v2", a64_v2, true, None],
+                                vec!["bind-auto-air", air_ok, true, None]
+                            ], rt_a, None, None)
+                        )
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+/// requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
+// local
+fn xav_fs_test_cli_guards() -> Option<String> {
+    let c1 = xav_parse_args_loop(
+        vec!["--target", "x86-64-none", "--arch", "aarch64", "--strict-unpriv"],
+        xav_default_cfg()
+    );
+    let c2 = xav_parse_args_loop(
+        vec!["--arch", "aarch64", "--target", "x86-64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    );
+    let c3 = xav_parse_args_loop(
+        vec!["--target", "x86-64-none", "--arch", "x86-64", "--strict-unpriv"],
+        xav_default_cfg()
+    );
+    let c4 = xav_parse_args_loop(
+        vec!["--arch", "x86-64", "--target", "x86-64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    );
+    let c5 = xav_parse_args_loop(vec!["--target", "x86_64-linux", "--arch", "aarch64"], xav_default_cfg());
+    let c6 = xav_parse_args_loop(vec!["--target", "x86_64-linux", "--arch", "x86-64"], xav_default_cfg());
+    let c7 = xav_parse_args_loop(vec!["--allow-priv-isa"], xav_default_cfg());
+    let c8 = xav_parse_args_loop(vec!["--target", "aarch64-none", "--allow-priv-isa"], xav_default_cfg());
+    let c9 = xav_parse_args_loop(
+        vec!["--target", "aarch64-none", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    );
+    let c10 = xav_parse_args_loop(vec!["--target", "x86-64-none"], xav_default_cfg());
+    let c11 = xav_parse_args_loop(vec!["--target", "aarch64-none"], xav_default_cfg());
+    let c12 = xav_parse_args_loop(
+        vec!["--target", "x86-64-none", "--target", "aarch64-none", "--strict-unpriv"],
+        xav_default_cfg()
+    );
+    let c13 = xav_parse_args_loop(vec!["--arch", "x86-64", "--arch", "aarch64"], xav_default_cfg());
+    let c14 = xav_parse_args_loop(
+        vec!["--target", "x86-64-linux", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    );
+    let c15 = xav_parse_args_loop(
+        vec!["--target", "aarch64-linux", "--strict-unpriv", "--allow-priv-isa"],
+        xav_default_cfg()
+    );
+    let c16 = xav_parse_args_loop(vec!["--strict-unpriv", "--allow-priv-isa"], xav_default_cfg());
+    if al_truthy(&(head(c1))) {
+        "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
+    } else if al_truthy(&(head(c2))) {
+        "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed"
+    } else if al_truthy(&(head(c3))) {
+        "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed"
+    } else if al_truthy(&(head(c4))) {
+        "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed"
+    } else if al_truthy(&(head(c5))) {
+        "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed"
+    } else if (head(c6).is_none() ||
+        (!(tail(c6).get("arch") == "x86-64")) ||
+        al_truthy(&(tail(c6).get("fs-target")))) {
+        "fs-irv L1 failed: agreeing hosted --target/--arch rejected"
+    } else if al_truthy(&(head(c7))) {
+        "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed"
+    } else if al_truthy(&(head(c8))) {
+        "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed"
+    } else if head(c9).is_none() {
+        "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected"
+    } else if al_truthy(&(head(c10))) {
+        "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed"
+    } else if al_truthy(&(head(c11))) {
+        "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed"
+    } else if al_truthy(&(head(c12))) {
+        "fs-irv L-c failed: duplicate --target unexpectedly parsed"
+    } else if al_truthy(&(head(c13))) {
+        "fs-irv L-c failed: duplicate --arch unexpectedly parsed"
+    } else if al_truthy(&(head(c14))) {
+        "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+    } else if al_truthy(&(head(c15))) {
+        "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
+    } else if al_truthy(&(head(c16))) {
+        "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+    } else {
+        None
+    }
+}
+
+/// Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
+pub fn xav_run_fs_irv_tests(rt_a: Vec<Val>, rt_b: Vec<Val>) -> Option<String> {
+    let rt_bp = xav_rt_with_allow_priv_isa(rt_b);
+    al_or(
+        xav_fs_test_x64_priv_isa(rt_b, rt_bp),
+        || al_or(
+            xav_fs_test_a64_priv_isa(rt_b, rt_bp),
+            || al_or(xav_fs_test_target_and_root_binding(rt_a, rt_b), || xav_fs_test_cli_guards())
+        )
+    )
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -5730,25 +6775,30 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
         if okn.is_none() {
             vec![None, nn, np, None, errn]
         } else {
-            let rc = xav_a64_csp_run_real(comp, td, rt_a);
-            if stringp(rc) {
-                vec![None, nn, np, None, rc]
+            let fse = xav_run_fs_irv_tests(rt_a, rt_b);
+            if (!fse.is_none()) {
+                vec![None, nn, np, None, fse]
             } else {
-                let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
-                if okct.is_none() {
-                    vec![None, nn, np, None, errct]
+                let rc = xav_a64_csp_run_real(comp, td, rt_a);
+                if stringp(rc) {
+                    vec![None, nn, np, None, rc]
                 } else {
-                    let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
-                    if okr.is_none() {
-                        vec![None, nn, np, logs, errr]
+                    let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
+                    if okct.is_none() {
+                        vec![None, nn, np, None, errct]
                     } else {
-                        vec![
-                            true,
-                            al_wrap((al_wrap((nn + nct)) + rc)),
-                            np,
-                            logs,
-                            concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
-                        ]
+                        let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
+                        if okr.is_none() {
+                            vec![None, nn, np, logs, errr]
+                        } else {
+                            vec![
+                                true,
+                                al_wrap((al_wrap((nn + nct)) + rc)),
+                                np,
+                                logs,
+                                concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
+                            ]
+                        }
                     }
                 }
             }

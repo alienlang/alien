@@ -2623,10 +2623,12 @@ private func xacAllocBuildStage(_ opts: XacOpts, _ destination: Any, _ xaoDestin
     }
 }
 
-/// Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+/// Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileWith(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ t0: Int64) -> Int64 {
-    if xacObjModeP(opts) != nil {
+    if xacFreestandingTargetP(opts) != nil {
+        return xacDispatchFreestanding(opts, selfDir, t0)
+    } else if xacObjModeP(opts) != nil {
         return xacDoCompileObj(opts, compiler, t0)
     } else {
         let destination = opts["bin"]
@@ -2810,11 +2812,13 @@ func xacRunLeanOn(_ opts: XacOpts, _ selfDir: String, _ srcPath: String, _ origP
     )
 }
 
-/// Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
+/// Handle --lean mode: bypass hosted bundling under --alien-s, or bundle imports, expand macros, opt, and extract to Lean 4.
 // !caps: (!io !fs !exec !try)
 func xacDoLean(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
     let fileP = opts["file"]
-    if opts["no-typecheck"] != nil {
+    if opts["alien-s"] != nil {
+        return xacDoLeanAlienS(opts, selfDir, t0)
+    } else if opts["no-typecheck"] != nil {
         return xacErrOpts(
             opts,
             "lean",

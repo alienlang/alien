@@ -2151,10 +2151,15 @@ fun xalT9cDesugar(forms: Any?): XalRespair {
 }
 
 // Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
+// Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
 // !caps: (!fs-ro !exec)
 fun xalResolveLean(explicit: Any?): Any? {
-    if (explicit != null && xalExecutableP(explicit) != null) {
-        return explicit
+    if (explicit != null) {
+        if (xalExecutableP(explicit) != null) {
+            return explicit
+        } else {
+            return null
+        }
     } else {
         val shCmd = "chk() { [ -O \"\$1\" ] || return 1; m=\$(ls -ldL -- \"\$1\" 2>/dev/null) || return 1; case \"\$m\" in ????????w*) return 1;; ?????w*) set -- \"\$1\" \$m; g=\$(id -gn 2>/dev/null) || return 1; [ \"\$5\" = \"\$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"\$HOME\" in /*) case \"\$HOME\" in */..|*/../*|*\"\$nl\"*) ;; *) for c in \"\$HOME/.local/lean4/bin/lean\" \"\$HOME/.local/bin/lean\" \"\$HOME/.elan/bin/lean\"; do if [ -f \"\$c\" ] && [ -x \"\$c\" ] && chk \"\${c%/*}\" && chk \"\$c\"; then printf '%s' \"\$c\"; exit 0; fi; done ;; esac ;; esac; p=\$(command -v lean 2>/dev/null || true); case \"\$p\" in /*) if [ -f \"\$p\" ] && [ -x \"\$p\" ]; then printf '%s' \"\$p\"; fi ;; esac"
         val ex = sysExec(listOf("/bin/sh", "-c", shCmd), "")

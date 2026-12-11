@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 126 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1311,9 +1311,10 @@ function xaBeX64DataQuote(kind, lbl, payload, cm) {
  * Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
  * the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
  * caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
+ * Optional `keep-call-trap-p` (default `nil`) enforces direct call-trap preservation for `"rt_prim_oob"`.
  */
 // local
-function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipra, acc) {
+function xaBeX64CompileModLoopFactsEx(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipra, keepCallTrapP, acc) {
   if ((funcs === null)) {
     return xaAirOk([reverse(acc), cmod]);
   } else {
@@ -1322,20 +1323,26 @@ function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, che
       return res;
     } else {
       const payload = tail(res);
-      const fnIr = nth(0n, payload);
+      const fnIr = xaBeX64PeepKeepCallTrap(nth(0n, payload), keepCallTrapP);
       const cmod1 = nth(1n, payload);
       const e = (
         al_truthy(checkP)
-          ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), xaPeepholeForMod(fnIr, cmod1), nth(2n, payload))
+          ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), xaBeX64PeepKeepCallTrap(xaPeepholeForMod(fnIr, cmod1), keepCallTrapP), nth(2n, payload))
           : null
       );
       if (al_truthy(e)) {
         return xaAirErr(e);
       } else {
-        return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, xaBeX64IpraRecord(ipra, head(funcs), fnIr), cons(xaBeX64IpraAlign(ipra, head(funcs), fnIr), acc));
+        return xaBeX64CompileModLoopFactsEx(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, xaBeX64IpraRecord(ipra, head(funcs), fnIr), keepCallTrapP, cons(xaBeX64IpraAlign(ipra, head(funcs), fnIr), acc));
       }
     }
   }
+}
+
+/** Default module-compilation loop with `keep-call-trap-p = nil` for hosted builds and preassembled templates. */
+// local
+function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipra, acc) {
+  return xaBeX64CompileModLoopFactsEx(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, ipra, null, acc);
 }
 
 /**
@@ -1371,15 +1378,24 @@ function xaBeX64CompileModLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, acc) {
   return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, fastRaP, true, acc);
 }
 
-/** Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags. */
-function xaBeX64CompileModFullOpts(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, verifyP, checkP) {
+/** Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags. */
+function xaBeX64CompileModFullOptsEx(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, verifyP, checkP, keepCallTrapP) {
   const vres = (al_truthy(verifyP) ? xaAirVerifyModOpts(airLMod, allowPrivP) : [true, null]);
   if ((nth(0n, vres) === null)) {
     return xaAirErr(("AIR module verification failed: " + xaBeX64JoinErrs(nth(1n, vres))));
   } else {
     const dm = xaBeX64BuildDataMapLoop(xaAirModData(airLMod), new Map());
-    return xaBeX64CompileModLoopOpts(xaAirModFuncs(airLMod), fnLblMap, dm, cmod, fastRaP, checkP, null);
+    const funcs = xaAirModFuncs(airLMod);
+    const target = xaAirRaTargetX64();
+    const svM = xaBeX64ComputeSvLbls(funcs, fnLblMap);
+    const nhrCtx = xaBeX64MkNhrCtx(funcs, target);
+    return xaBeX64CompileModLoopFactsEx(funcs, xaBeX64FpxLabelMap(fnLblMap), dm, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), nhrCtx, (al_truthy(fastRaP) ? null : xaBeX64IpraInit(funcs, nhrCtx)), keepCallTrapP, null);
   }
+}
+
+/** Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags. */
+function xaBeX64CompileModFullOpts(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, verifyP, checkP) {
+  return xaBeX64CompileModFullOptsEx(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, verifyP, checkP, null);
 }
 
 /** Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission. */
