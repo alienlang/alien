@@ -1064,7 +1064,7 @@
            (uses (vec-ref mi 1))
            (dset (xa-air-ra-chk-live-gen defs (map)))
            (special-p (or (not (null clobs)) sp-p call-p csp-p (not (fx= (fxand fl 32) 0))))
-           (coloc-p (or sp-p call-p csp-p (not (fx= (fxand fl 32) 0))))
+           (coloc-p (or sp-p csp-p (not (fx= (fxand fl 32) 0))))
            (errs1a (if (not special-p)
                      errs
                      (xa-air-ra-chk-precise-vids (map-keys live) dset

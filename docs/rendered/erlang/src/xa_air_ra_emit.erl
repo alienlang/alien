@@ -2076,14 +2076,10 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
             ColocP = case SpP of
                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                 _ ->
-                    case CallP of
+                    case CspP of
                         AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                         _ ->
-                            case CspP of
-                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                _ ->
-                                    (not ((Fl band 32) =:= 0))
-                            end
+                            (not ((Fl band 32) =:= 0))
                     end
             end,
             Errs1a = case (not al_truthy(SpecialP)) of

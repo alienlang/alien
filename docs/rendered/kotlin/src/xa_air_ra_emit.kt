@@ -1890,7 +1890,7 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
         val uses = mi[1]
         val dset = xaAirRaChkLiveGen(defs, emptyMap())
         val specialP = (clobs != null || spP != null || callP != null || cspP != null || !((fl and 32L) == 0L))
-        val colocP = (spP != null || callP != null || cspP != null || !((fl and 32L) == 0L))
+        val colocP = (spP != null || cspP != null || !((fl and 32L) == 0L))
         val errs1a = run {
             if (!(specialP != null)) {
                 errs

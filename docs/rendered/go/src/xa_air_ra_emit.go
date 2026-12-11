@@ -2104,12 +2104,7 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 				)
 			},
 		)
-		colocP := alOr(
-			spP,
-			func() any {
-				return alOr(callP, func() any { return alOr(cspP, func() any { return (!((fl & 32) == 0)) }) })
-			},
-		)
+		colocP := alOr(spP, func() any { return alOr(cspP, func() any { return (!((fl & 32) == 0)) }) })
 		errs1a := func() any {
 			if (!alTruthy(specialP)) {
 				return errs

@@ -1208,14 +1208,9 @@ func xaAirRaLxCopyFitsP(occ any, iv any, rs any, s any) any {
 				(alVecRef(iv, 4) == nil),
 				func() any {
 					return alAnd(
-						(alVecRef(iv, 5) == nil),
+						(!(alEq(xaAirRaIvXp(iv), alSym("csp")))),
 						func() any {
-							return alAnd(
-								(!(alEq(xaAirRaIvXp(iv), alSym("csp")))),
-								func() any {
-									return xaAirRaLxFitsClassP(occ, rs, s, r)
-								},
-							)
+							return xaAirRaLxFitsClassP(occ, rs, s, r)
 						},
 					)
 				},
@@ -1346,13 +1341,13 @@ func xaAirRaAllocSlot(actHeap any, freeHeap any, nextIdx any, s any, e any) any 
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 // local
 func xaAirRaSpillCcKey(iv any, allowGcP any) any {
 	rk := xaAirRaRepKind(alVecRef(iv, 1))
 	if (alEq(rk, alSym("simd")) || (alLen(iv) < 6)) {
 		return nil
-	} else if (alTruthy(alVecRef(iv, 4)) || alTruthy(alVecRef(iv, 5)) || alEq(xaAirRaIvXp(iv), alSym("csp"))) {
+	} else if (alTruthy(alVecRef(iv, 4)) || alEq(xaAirRaIvXp(iv), alSym("csp"))) {
 		return nil
 	} else {
 		return alCons(xaAirRaIvClass(iv), func() any { if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) { return alSym("gc") }; return alSym("raw") }())
@@ -2632,7 +2627,10 @@ func xaAirRaLxStepHintsU(iv any, s int64, rs any, cm any, cands any, cmask any, 
 						return alAnd(
 							((cm & alWrap(alShl(1, t2i))) == 0),
 							func() any {
-								return xaAirRaLxFitsP(alVecRef(active, t2i), rs, s)
+								return func() any {
+									t2occ := alVecRef(active, t2i)
+									return alOr(xaAirRaLxFitsP(t2occ, rs, s), func() any { return xaAirRaLxCopyFitsP(t2occ, iv, rs, s) })
+								}()
 							},
 						)
 					},

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2663,7 +2663,7 @@ export function xaAirOptLDpRpo(rpo: unknown, cfg: unknown, inM: unknown, exitM: 
 }
 
 /** AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`). */
-export function xaAirOptLDomPropFn(fn: unknown): unknown {
+export function xaAirOptLDomPropCore(fn: unknown): unknown {
   const attrs = xaAirFnAttrs(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2699,6 +2699,11 @@ export function xaAirOptLDomPropFn(fn: unknown): unknown {
       }
     }
   }
+}
+
+/** (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.) */
+export function xaAirOptLDomPropFn(fn: unknown): unknown {
+  return xaAirOptLNormIdxFn(xaAirOptLDomPropCore(fn));
 }
 
 /**
@@ -4362,7 +4367,7 @@ export function xaAirOptLicmWantP(c: unknown, skipP: unknown, cx: unknown): unkn
                 ? (
                   ((!(al_truthy(al_vec_ref(cx, 5n)))) && (!(al_truthy(al_vec_ref(cx, 10n)))))
                     ? true
-                    : ((!(al_truthy(al_vec_ref(cx, 11n)))) ? xaAirOptLicmLutStrP(c) : null)
+                    : xaAirOptLicmLutStrP(c)
                 )
                 : null
             )
@@ -4378,10 +4383,10 @@ export function xaAirOptLicmSmallHotP(bids: unknown, bm: unknown, blocks: unknow
   return xaAirOptLicmSmallHotLoop(bids, bm, blocks, nb, ni, 0n);
 }
 
-/** Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops). */
+/** Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64). */
 // local
 function xaAirOptLicmSmallHotLoop(bids: unknown, bm: unknown, blocks: unknown, nb: bigint, ni: bigint, tot: bigint): unknown {
-  if (((nb > 32n) || (ni > 200n) || (tot > 100n))) {
+  if (((nb > 64n) || (ni > 700n) || (tot > 220n))) {
     return null;
   } else if ((bids === null)) {
     return true;

@@ -2851,6 +2851,9 @@ func xaAirPtwRoRtP(rtn any) any {
 	return (stringp(rtn) &&
 		(alEqual(rtn, "rt_b_u8_vec_ref") ||
 			alEqual(rtn, "rt_b_i32_vec_ref") ||
+			alEqual(rtn, "rt_b_u8_vec_u16_at") ||
+			alEqual(rtn, "rt_b_u8_vec_u32_at") ||
+			alEqual(rtn, "rt_b_u8_vec_u56_at") ||
 			alEqual(rtn, "rt_b_char_code_at") ||
 			alEqual(rtn, "rt_b_u8_vec_eq_range") ||
 			alEqual(rtn, "rt_b_car") ||
@@ -3191,13 +3194,16 @@ func xaAirPtwAnalyzeFn(fn any, allNames any) any {
 					} else {
 						rr := xaAirOptBlksRpo(blocks, blkidx)
 						p1 := []any{alHead(vps)}
+						p2 := func() any { if pairp(alTail(vps)) { return []any{alHead(alTail(vps))} }; return nil }()
 						plist := func() any {
-							if (pairp(sites) &&
-								pairp(alTail(vps)) &&
-								(!(alTruthy(xaAirPtwLocalSitesOkP(alHead(rr), blocks, preds, deadf, sites, p1, sk))))) {
-								return vps
-							} else {
+							if ((sites == nil) || (p2 == nil)) {
 								return p1
+							} else if alTruthy(xaAirPtwLocalSitesOkP(alHead(rr), blocks, preds, deadf, sites, p1, sk)) {
+								return p1
+							} else if alTruthy(xaAirPtwLocalSitesOkP(alHead(rr), blocks, preds, deadf, sites, p2, sk)) {
+								return p2
+							} else {
+								return vps
 							}
 						}()
 						return []any{fn, plist, vps, sk, sites, alTail(sr), blkidx, rr, preds, deadf}
@@ -3258,8 +3264,8 @@ func xaAirPtwPropKindsStep(ks any, cands any, chg any) any {
 		nk := alHead(pr)
 		nnp := alTail(pr)
 		newK := func() any { if ((k0 == nil) && (!(nk == nil)) && (!(alEq(nk, alSym("mix"))))) { return nk }; return k0 }()
-		newPl := func() any { if ((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp)) { return vps }; return pl0 }()
-		if ((!(alEq(newK, k0))) || (!(xaListLen(newPl) == xaListLen(pl0)))) {
+		newPl := xaAirPtwInferCallerPl(alVecRef(r, 5), cands, vps, pl0, alVecRef(r, 4), nnp)
+		if ((!(alEq(newK, k0))) || (!(alEqual(newPl, pl0)))) {
 			return xaAirPtwPropKindsStep(
 				alTail(ks),
 				alPut(cands, nm, []any{
@@ -5811,7 +5817,7 @@ func xaAirOptBwUleDomP(vr any, k int64, b int64, cx any, n int64) any {
 }
 
 func xaAirOptLFnPostRo(fn any, roFns any) any {
-	return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
+	return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))
 }
 
 func xaAirOptLFnPost(fn any) any {

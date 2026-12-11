@@ -2167,10 +2167,19 @@ def xa_air_ptw_ro_rt_p(rtn):
             (
                 al_equal(rtn, "rt_b_i32_vec_ref") or
                 (
-                    al_equal(rtn, "rt_b_char_code_at") or
+                    al_equal(rtn, "rt_b_u8_vec_u16_at") or
                     (
-                        al_equal(rtn, "rt_b_u8_vec_eq_range") or
-                        (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
+                        al_equal(rtn, "rt_b_u8_vec_u32_at") or
+                        (
+                            al_equal(rtn, "rt_b_u8_vec_u56_at") or
+                            (
+                                al_equal(rtn, "rt_b_char_code_at") or
+                                (
+                                    al_equal(rtn, "rt_b_u8_vec_eq_range") or
+                                    (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -2479,13 +2488,8 @@ def xa_air_ptw_analyze_fn(fn, all_names):
                     else:
                         rr = xa_air_opt_blks_rpo(blocks, blkidx)
                         p1 = [head(vps)]
-                        plist = (
-                            vps
-                            if (pairp(sites) and
-                                pairp(tail(vps)) and
-                                (not al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk))))
-                            else p1
-                        )
+                        p2 = ([head(tail(vps))] if pairp(tail(vps)) else None)
+                        plist = (p1 if ((sites is None) or (p2 is None)) else (p1 if al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk)) else (p2 if al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p2, sk)) else vps)))
                         return [fn, plist, vps, sk, sites, tail(sr), blkidx, rr, preds, deadf]
 
 # local
@@ -2529,8 +2533,8 @@ def xa_air_ptw_prop_kinds_step(ks, cands, chg):
         nk = head(pr)
         nnp = tail(pr)
         new_k = (nk if ((k0 is None) and (not (nk is None)) and (not al_eq(nk, sym("mix")))) else k0)
-        new_pl = (vps if ((nnp > xa_list_len(pl0)) and (xa_list_len(vps) >= nnp)) else pl0)
-        if ((not al_eq(new_k, k0)) or (not al_num_eq(xa_list_len(new_pl), xa_list_len(pl0)))):
+        new_pl = xa_air_ptw_infer_caller_pl(r[5], cands, vps, pl0, r[4], nnp)
+        if ((not al_eq(new_k, k0)) or (not al_equal(new_pl, pl0))):
             return xa_air_ptw_prop_kinds_step(tail(ks), map_put(cands, nm, [r[0], new_pl, vps, new_k, r[4], r[5], r[6], r[7], r[8], r[9]]), True)
         else:
             return xa_air_ptw_prop_kinds_step(tail(ks), cands, chg)
@@ -4322,7 +4326,7 @@ def xa_air_opt_bw_ule_dom_p(vr, k: int, b: int, cx, n: int):
         return xa_air_opt_bw_ule_dom_p(vr, k, p, cx, al_wrap((n - 1)))
 
 def xa_air_opt_l_fn_post_ro(fn, ro_fns):
-    return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))))
+    return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns))))))
 
 def xa_air_opt_l_fn_post(fn):
     return xa_air_opt_l_fn_post_ro(fn, None)

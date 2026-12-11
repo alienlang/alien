@@ -817,12 +817,8 @@ def xa_air_ra_lx_copy_fits_p(occ, iv, rs, s):
     return (
         (
             (
-                (
-                    xa_air_ra_lx_fits_class_p(occ, rs, s, r)
-                    if (not al_eq(xa_air_ra_iv_xp(iv), sym("csp")))
-                    else None
-                )
-                if (iv[5] is None)
+                xa_air_ra_lx_fits_class_p(occ, rs, s, r)
+                if (not al_eq(xa_air_ra_iv_xp(iv), sym("csp")))
                 else None
             )
             if (iv[4] is None)
@@ -935,13 +931,13 @@ def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
         return [next_idx, act2, free1, al_wrap((next_idx + 1))]
 
 # Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-# (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+# (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 # local
 def xa_air_ra_spill_cc_key(iv, allow_gc_p):
     rk = xa_air_ra_rep_kind(iv[1])
     if (al_eq(rk, sym("simd")) or (al_len(iv) < 6)):
         return None
-    elif (al_truthy(iv[4]) or al_truthy(iv[5]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
+    elif (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
         return None
     else:
         return cons(
@@ -1818,7 +1814,10 @@ def xa_air_ra_lx_step_hints_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, lo
         t2_ok = (
             (
                 (
-                    xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s)
+                    (
+                        lambda t2occ:
+                            al_or(xa_air_ra_lx_fits_p(t2occ, rs, s), lambda: xa_air_ra_lx_copy_fits_p(t2occ, iv, rs, s))
+                    )(al_vec_ref(active, t2i))
                     if al_num_eq((cm & al_wrap((1 << (t2i & 63)))), 0)
                     else None
                 )

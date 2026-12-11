@@ -677,7 +677,6 @@
   (let ((r (xa-air-ra-iv-croot iv)))
     (and (not (null r))
          (null (vec-ref iv 4))
-         (null (vec-ref iv 5))
          (not (eq (xa-air-ra-iv-xp iv) 'csp))
          (xa-air-ra-lx-fits-class-p occ rs s r))))
 
@@ -767,12 +766,12 @@
 ;; (Linear-scan state `st` is now unboxed inside `xa-air-ra-ls-loop-u` using in-place `!map`/`!vec`/`!i64-vec`.)
 
 ;; Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-;; (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+;; (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 (def- xa-air-ra-spill-cc-key (iv allow-gc-p)
   (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
     (cond
       ((or (eq rk 'simd) (fx< (vec-len iv) 6)) nil)
-      ((or (vec-ref iv 4) (vec-ref iv 5) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
+      ((or (vec-ref iv 4) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
       (t (cons (xa-air-ra-iv-class iv) (if (and allow-gc-p (eq rk 'val)) 'gc 'raw))))))
 
 ;; Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
@@ -1417,7 +1416,7 @@
              (t2loc (if (null t2) nil (get loc-map t2)))
              (t2i (if (stringp t2loc) (xa-air-ra-lx-cand-idx t2loc idx-m cmask) -1))
              (t2-ok (and (fx>= t2i 0) (not (fx= t2i ti)) (fx= (fxand cm (fxshl 1 t2i)) 0)
-                         (xa-air-ra-lx-fits-p (vec-ref active t2i) rs s))))
+                         (let ((t2occ (vec-ref active t2i))) (or (xa-air-ra-lx-fits-p t2occ rs s) (xa-air-ra-lx-copy-fits-p t2occ iv rs s))))))
         (cond
           ((and ti-ok t2-ok)
            (let* ((has-link (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv)))

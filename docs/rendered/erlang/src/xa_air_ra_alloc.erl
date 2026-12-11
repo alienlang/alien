@@ -999,13 +999,9 @@ xa_air_ra_lx_copy_fits_p(Occ, Iv, Rs, S) ->
         true ->
             case al_null(al_at(Iv, 4)) of
                 true ->
-                    case al_null(al_at(Iv, 5)) of
+                    case (not (xa_air_ra_iv_xp(Iv) =:= csp)) of
                         true ->
-                            case (not (xa_air_ra_iv_xp(Iv) =:= csp)) of
-                                true ->
-                                    xa_air_ra_lx_fits_class_p(Occ, Rs, S, R);
-                                false -> nil
-                            end;
+                            xa_air_ra_lx_fits_class_p(Occ, Rs, S, R);
                         false -> nil
                     end;
                 false -> nil
@@ -1133,13 +1129,13 @@ xa_air_ra_alloc_slot(ActHeap, FreeHeap, NextIdx, S, E) ->
     end.
 
 %% Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-%% (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+%% (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 % local
 xa_air_ra_spill_cc_key(Iv, AllowGcP) ->
     Rk = xa_air_ra_rep_kind(al_at(Iv, 1)),
     case ((Rk =:= simd) orelse (al_len(Iv) < 6)) of
         true -> nil;
-        false -> case (al_truthy(al_at(Iv, 4)) orelse al_truthy(al_at(Iv, 5)) orelse (xa_air_ra_iv_xp(Iv) =:= csp)) of
+        false -> case (al_truthy(al_at(Iv, 4)) orelse (xa_air_ra_iv_xp(Iv) =:= csp)) of
             true -> nil;
             false -> al_cons(xa_air_ra_iv_class(Iv), case (al_truthy(AllowGcP) andalso (Rk =:= val)) of
     true -> gc;
@@ -2508,7 +2504,14 @@ xa_air_ra_lx_step_hints_u(Iv, S, Rs, Cm, Cands, Cmask, RestIvs, Cx, LocMap, Acti
                         true ->
                             case ((Cm band al_wrap((1 bsl (T2i band 63)))) =:= 0) of
                                 true ->
-                                    xa_air_ra_lx_fits_p(al_at(Active, T2i), Rs, S);
+                                    begin
+                                        T2occ = al_at(Active, T2i),
+                                        case xa_air_ra_lx_fits_p(T2occ, Rs, S) of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                xa_air_ra_lx_copy_fits_p(T2occ, Iv, Rs, S)
+                                        end
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
