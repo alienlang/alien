@@ -1,70 +1,97 @@
 // examples/alien_os/desktop/web/desktop_vault_worker.mjs -- Dedicated isolated Web Worker
-// (`worker_kind = "vault_broker"`) executing SHA-256-verified zero-import stateful `vaultd.wasm`.
-// Communicates strictly over a private MessageChannel bound to (boot_id, worker_inc, auth_epoch,
-// lock_epoch, req_id) with fresh host-pushed crypto.getRandomValues entropy per request.
-// Zero network access, zero eval/Function, zeroed linear memory before every free, immediate
-// SecretSlot wipe + reset on WIPE_AND_ACK or trap.
+// (`worker_kind = "vault_broker"`) executing SHA-256-verified zero-import stateful `vaultd.wasm`,
+// plus disposable on-demand `vaultd_v2.wasm` and `vaultd_pq.wasm` lab instances.
+// Hardened against 3-provider red-team (Opus+Neon+Sol):
+//   - Single-init guard on self.onmessage + full required-export check
+//   - Worker-local CSPRNG entropy via crypto.getRandomValues (never relies on main-thread seed)
+//   - Anchored monotonic clock for lease/receipt expiry (immune to wall-clock rollback)
+//   - Non-reexecuting bounded callJsonOut with r <= cap check & input/output byte zeroing
+//   - Worker-controlled reply envelope fields ALWAYS win (...resObj spread FIRST)
+//   - Isolated disposable async-compiled v2 & PQ instances (zero cross-call residue, v2 errors never kill v1!)
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
 const MAX_REQ_STR_BYTES = 1048576;
+const MAX_OUT_CAP = 262144;
 
 let wasmInst = null;
 let e = null;
-let v2Inst = null;
-let e2 = null;
 let dead = false;
 let sessionMeta = { bootId: 0, workerInc: 0, authEpoch: 0, lockEpoch: 0 };
+const baseWallMs = Math.floor(Date.now());
+const basePerfMs = (globalThis.performance && typeof globalThis.performance.now === 'function')
+  ? globalThis.performance.now() : 0;
 let lastWorkerNowMs = 0;
 let port = null;
 
 function workerNowMs() {
-  const n = Math.floor(Date.now());
+  const perfNow = (globalThis.performance && typeof globalThis.performance.now === 'function')
+    ? globalThis.performance.now() : 0;
+  const n = baseWallMs + Math.max(0, Math.floor(perfNow - basePerfMs));
   lastWorkerNowMs = n > lastWorkerNowMs ? n : (lastWorkerNowMs + 1);
   return lastWorkerNowMs;
+}
+
+function workerSeedHex(fallbackHex = '') {
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    const b = new Uint8Array(32);
+    try {
+      globalThis.crypto.getRandomValues(b);
+      return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    } finally {
+      b.fill(0);
+    }
+  }
+  return (typeof fallbackHex === 'string' && fallbackHex.length >= 32) ? fallbackHex : '';
+}
+
+function safeIntArg(v, defv = 0) {
+  if (v === undefined || v === null) return defv;
+  if (!Number.isSafeInteger(v) || v < 0) throw new Error('ERR_ARG: invalid integer argument');
+  return v;
 }
 
 function zeroAndFree(p, len) {
   if (!e || !p || p <= 0) return;
   try {
-    if (len > 0 && e.memory && e.memory.buffer) {
-      new Uint8Array(e.memory.buffer, p, len).fill(0);
-    }
+    if (len > 0 && e.memory && e.memory.buffer) new Uint8Array(e.memory.buffer, p, len).fill(0);
   } catch (_) {}
   try { e.alien_wasm_free(p); } catch (_) {}
 }
 
 function allocStr(str) {
-  const bytes = TE.encode(str);
-  if (bytes.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: request input exceeds 1 MiB cap');
-  const allocLen = bytes.length || 1;
-  const p = Number(e.alien_wasm_alloc(allocLen));
-  if (p <= 0) throw new Error('ERR_NOMEM: vaultd alien_wasm_alloc failed');
-  if (bytes.length > 0) new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
-  return { p, len: bytes.length, allocLen };
+  const s = String(str || '');
+  if (s.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: request input exceeds 1 MiB cap');
+  const bytes = TE.encode(s);
+  try {
+    if (bytes.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: request input exceeds 1 MiB cap');
+    const allocLen = bytes.length || 1;
+    const p = Number(e.alien_wasm_alloc(allocLen));
+    if (p <= 0) throw new Error('ERR_NOMEM: vaultd alien_wasm_alloc failed');
+    if (bytes.length > 0) new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
+    return { p, len: bytes.length, allocLen };
+  } finally {
+    bytes.fill(0);
+  }
 }
 
-function callJsonOut(fn, initCap = 16384) {
-  let cap = initCap;
-  for (let tries = 0; tries < 6; tries++) {
-    const p = Number(e.alien_wasm_alloc(cap));
-    if (p <= 0) throw new Error('ERR_NOMEM: vaultd out alloc failed');
-    let r = -1;
-    let outObj = null;
-    try {
-      r = Number(fn(p, cap));
-      if (r >= 0) {
-        const txt = TD.decode(new Uint8Array(e.memory.buffer, p, r).slice());
-        outObj = JSON.parse(txt);
-      }
-    } finally {
-      zeroAndFree(p, cap);
+// Non-reexecuting bounded output buffer (never runs mutating Wasm exports twice!).
+function callJsonOut(fn, cap = MAX_OUT_CAP) {
+  const c = Math.min(Math.max(cap, 4096), MAX_OUT_CAP);
+  const p = Number(e.alien_wasm_alloc(c));
+  if (p <= 0) throw new Error('ERR_NOMEM: vaultd out alloc failed');
+  let slice = null;
+  try {
+    const r = Number(fn(p, c));
+    if (!Number.isSafeInteger(r) || r < 0 || r > c) {
+      throw new Error(`ERR_STATE: vaultd wasm call failed (${r})`);
     }
-    if (outObj !== null) return outObj;
-    if (r < -1) { cap = -r + 128; continue; }
-    throw new Error(`ERR_STATE: vaultd wasm call failed (${r})`);
+    slice = new Uint8Array(e.memory.buffer, p, r).slice();
+    return JSON.parse(TD.decode(slice));
+  } finally {
+    if (slice) slice.fill(0);
+    zeroAndFree(p, c);
   }
-  throw new Error('ERR_SIZE: vaultd response exceeded buffer');
 }
 
 function withAllocs(strs, fn) {
@@ -83,165 +110,209 @@ function wipeWasmExports(exp) {
   try { if (exp.memory && exp.memory.buffer) new Uint8Array(exp.memory.buffer).fill(0); } catch (_) {}
 }
 
-function handleReq(msg) {
+// Isolated disposable async-compiled v2 / PQ Wasm execution (full linear-memory zeroing after EVERY call;
+// errors/traps in lab execution NEVER destroy the live v1 vaultd instance!).
+async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
+  if (!(wasmBytes instanceof Uint8Array)) {
+    return { ok: false, error: 'ERR_ARG: missing lab wasm bytes' };
+  }
+  const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
+    : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
+      : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
+        : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : '')));
+  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export';
+  if (!fnName && !isCustom) {
+    return { ok: false, error: `ERR_NOSYS: unknown lab op ${String(demoKind)}` };
+  }
+  let ex = null;
+  let op2 = 0;
+  let outSlice = null;
+  const outCap = MAX_OUT_CAP;
+  const hs = [];
+  try {
+    const mod = await WebAssembly.compile(wasmBytes);
+    if (dead) return { ok: false, error: 'ERR_REVOKED: worker locked during compile' };
+    if (WebAssembly.Module.imports(mod).length !== 0) {
+      return { ok: false, error: 'ERR_POLICY: lab wasm must have 0 imports' };
+    }
+    const inst = await WebAssembly.instantiate(mod, {});
+    ex = inst.exports;
+    if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
+    if (typeof ex.alien_wasm_alloc !== 'function' || typeof ex.alien_wasm_free !== 'function' || !ex.memory) {
+      return { ok: false, error: 'ERR_CORRUPT: lab wasm missing allocator/memory exports' };
+    }
+    const alloc2 = (s) => {
+      const str = String(s || '');
+      if (str.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
+      const b = TE.encode(str);
+      if (b.length > MAX_REQ_STR_BYTES) { b.fill(0); throw new Error('ERR_SIZE: input exceeds 1 MiB cap'); }
+      const al = b.length || 1;
+      const p = Number(ex.alien_wasm_alloc(al));
+      if (p <= 0) { b.fill(0); throw new Error('ERR_NOMEM: lab wasm alloc failed'); }
+      if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+      const h = { p, len: b.length, al, b };
+      hs.push(h);
+      return h;
+    };
+    op2 = Number(ex.alien_wasm_alloc(outCap));
+    if (op2 <= 0) return { ok: false, error: 'ERR_NOMEM: lab wasm out alloc failed' };
+    let n2 = -1;
+    if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
+      const af = alloc2(msg.importFormat || 'csv');
+      const at = alloc2(msg.importText || '');
+      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
+    } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
+      if (!msg.backupPass || String(msg.backupPass).length < 1) {
+        return { ok: false, error: 'ERR_ARG: backup passphrase required (no default passphrase)' };
+      }
+      const ap = alloc2(msg.backupPass);
+      const as = alloc2(seedHex);
+      const ac = alloc2(msg.importText || '');
+      n2 = Number(ex.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+    } else if (fnName && typeof ex[fnName] === 'function') {
+      const as = alloc2(seedHex);
+      n2 = Number(ex[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
+    } else {
+      return { ok: false, error: `ERR_CORRUPT: lab wasm missing export ${fnName || demoKind}` };
+    }
+    if (!Number.isSafeInteger(n2) || n2 < 0 || n2 > outCap) {
+      return { ok: false, error: `ERR_STATE: lab wasm rc=${n2}` };
+    }
+    outSlice = new Uint8Array(ex.memory.buffer, op2, n2).slice();
+    return JSON.parse(TD.decode(outSlice));
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  } finally {
+    if (outSlice) outSlice.fill(0);
+    for (const h of hs) {
+      try { h.b.fill(0); } catch (_) {}
+      try { if (ex && ex.memory && h.p > 0) { new Uint8Array(ex.memory.buffer, h.p, h.al).fill(0); ex.alien_wasm_free(h.p); } } catch (_) {}
+    }
+    try { if (ex && ex.memory && op2 > 0) { new Uint8Array(ex.memory.buffer, op2, outCap).fill(0); ex.alien_wasm_free(op2); } } catch (_) {}
+    wipeWasmExports(ex);
+  }
+}
+
+async function handleReq(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { reqId, op, bootId, workerInc, authEpoch, lockEpoch } = msg;
   if (Number(bootId) !== sessionMeta.bootId || Number(workerInc) !== sessionMeta.workerInc) {
-    port.postMessage({ reqId, ok: false, error: 'ERR_STALE: bootId/workerInc mismatch' });
+    port.postMessage({ ok: false, error: 'ERR_STALE: bootId/workerInc mismatch', reqId, op });
     return;
   }
   if (op === 'WIPE_AND_ACK') {
     let acked = 0;
     try { if (e && typeof e.vlt_wasm_wipe_ack === 'function') acked = Number(e.vlt_wasm_wipe_ack()); } catch (_) {}
     wipeWasmExports(e);
-    wipeWasmExports(e2);
-    v2Inst = null; e2 = null;
     dead = true;
     sessionMeta.lockEpoch = Number(lockEpoch || (sessionMeta.lockEpoch + 1));
-    port.postMessage({ reqId, ok: true, op: 'WIPE_AND_ACK', acked: acked === 1, lockEpoch: sessionMeta.lockEpoch });
+    port.postMessage({ ok: true, acked: acked === 1, reqId, op: 'WIPE_AND_ACK', lockEpoch: sessionMeta.lockEpoch });
     return;
   }
   if (!e || dead) {
-    port.postMessage({ reqId, ok: false, error: 'ERR_STATE: vaultd.wasm not initialized or wiped' });
+    port.postMessage({ ok: false, error: 'ERR_STATE: vaultd.wasm not initialized or wiped', reqId, op });
     return;
   }
   if (Number(authEpoch) !== sessionMeta.authEpoch || Number(lockEpoch) !== sessionMeta.lockEpoch) {
-    port.postMessage({ reqId, ok: false, error: 'ERR_STALE: exact authEpoch/lockEpoch mismatch; discarded' });
+    port.postMessage({ ok: false, error: 'ERR_STALE: exact authEpoch/lockEpoch mismatch; discarded', reqId, op });
     return;
   }
   const nowMs = BigInt(workerNowMs());
+  if (op === 'RUN_V2_LAB' || op === 'RUN_PQ_LAB') {
+    const seedHex = workerSeedHex(msg.seedHex);
+    if (!seedHex) {
+      port.postMessage({ ok: false, error: 'ERR_RNG: CSPRNG unavailable', reqId, op, lockEpoch: sessionMeta.lockEpoch });
+      return;
+    }
+    const bytes = op === 'RUN_PQ_LAB' ? msg.pqWasmBytes : msg.v2WasmBytes;
+    const resObj = await runDisposableLab(bytes, msg.demoKind, seedHex, msg);
+    if (dead || Number(lockEpoch) !== sessionMeta.lockEpoch) {
+      port.postMessage({ ok: false, error: 'ERR_REVOKED: locked during lab op', reqId, op, lockEpoch: sessionMeta.lockEpoch });
+      return;
+    }
+    port.postMessage({ ...resObj, reqId, op, lockEpoch: sessionMeta.lockEpoch });
+    return;
+  }
   try {
     let resObj;
     const prod = BigInt(msg.prodKdf ? 1 : 0);
     if (op === 'INIT_DEMO') {
-      const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
-      if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
+      const seedHex = workerSeedHex(msg.seedHex);
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
       resObj = withAllocs([String(msg.pass || ''), seedHex], ([ap, as]) =>
-        callJsonOut((optr, ocap) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap)), 65536));
+        callJsonOut((optr, ocap) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap))));
     } else if (op === 'UNLOCK_LIST') {
-      const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
-      if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
+      const seedHex = workerSeedHex(msg.seedHex);
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
       resObj = withAllocs([String(msg.vaultHex || ''), String(msg.expectedAnchorSha256 || ''), String(msg.pass || ''), seedHex], ([ah, aa, ap, as]) =>
         callJsonOut((optr, ocap) => e.vlt_wasm_unlock_list(
-          ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap)), 32768));
+          ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap))));
     } else if (op === 'ISSUE_REVEAL_RECEIPT') {
-      resObj = callJsonOut((optr, ocap) => e.vlt_wasm_issue_reveal_receipt(BigInt(msg.entryId || 0), nowMs, optr, BigInt(ocap)), 4096);
+      resObj = callJsonOut((optr, ocap) => e.vlt_wasm_issue_reveal_receipt(BigInt(safeIntArg(msg.entryId)), nowMs, optr, BigInt(ocap)), 4096);
     } else if (op === 'REVEAL_OR_TOTP') {
-      // Fail closed: default callerDom to 0 (NEVER default to privileged dom=19!).
-      const callerDom = Number.isInteger(msg.callerDom) ? msg.callerDom : 0;
-      const rcptId = Number.isInteger(msg.receiptId) ? msg.receiptId : 0;
+      const callerDom = safeIntArg(msg.callerDom, 0);
+      const rcptId = safeIntArg(msg.receiptId, 0);
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_reveal_or_totp(
-        BigInt(callerDom), BigInt(msg.entryId || 0), BigInt(rcptId), nowMs, optr, BigInt(ocap)), 16384);
+        BigInt(callerDom), BigInt(safeIntArg(msg.entryId)), BigInt(rcptId), nowMs, optr, BigInt(ocap)), 16384);
     } else if (op === 'MINT_LEASE') {
-      const agentDom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+      const agentDom = safeIntArg(msg.agentDom, 0);
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_mint_lease(
-        BigInt(agentDom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(msg.scopeTier || 1), nowMs, optr, BigInt(ocap)), 4096);
+        BigInt(agentDom), BigInt(safeIntArg(msg.entryId)), BigInt(safeIntArg(msg.authMode)),
+        BigInt(safeIntArg(msg.scopeTier, 1)), nowMs, optr, BigInt(ocap)), 4096);
     } else if (op === 'REVOKE_LEASE') {
-      resObj = callJsonOut((optr, ocap) => e.vlt_wasm_revoke_lease(BigInt(msg.leaseId || 0), optr, BigInt(ocap)), 4096);
+      resObj = callJsonOut((optr, ocap) => e.vlt_wasm_revoke_lease(BigInt(safeIntArg(msg.leaseId)), optr, BigInt(ocap)), 4096);
     } else if (op === 'BLIND_EXEC') {
-      const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
-      if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
-      const agentDom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+      const seedHex = workerSeedHex(msg.seedHex);
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
+      const agentDom = safeIntArg(msg.agentDom, 0);
       const topFrame = msg.topFrame === 1 ? 1 : 0;
       resObj = withAllocs([String(msg.chalHex || ''), seedHex], ([ac, as]) =>
         callJsonOut((optr, ocap) => e.vlt_wasm_blind_exec(
-          BigInt(msg.leaseId || 0), BigInt(agentDom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0),
-          BigInt(topFrame), ac.p, BigInt(ac.len), as.p, BigInt(as.len), nowMs, optr, BigInt(ocap)), 65536));
-    } else if (op === 'RUN_V2_LAB') {
-      const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
-      if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
-      if (seedHex.length > MAX_REQ_STR_BYTES) {
-        port.postMessage({ reqId, ok: false, error: 'ERR_SIZE: seed exceeds 1 MiB cap' }); return;
-      }
-      if (!e2) {
-        if (!(msg.v2WasmBytes instanceof Uint8Array)) {
-          port.postMessage({ reqId, ok: false, error: 'ERR_ARG: missing vaultd_v2.wasm bytes' }); return;
-        }
-        const m2 = new WebAssembly.Module(msg.v2WasmBytes);
-        if (WebAssembly.Module.imports(m2).length !== 0) {
-          port.postMessage({ reqId, ok: false, error: 'ERR_POLICY: vaultd_v2.wasm must have 0 imports' }); return;
-        }
-        v2Inst = new WebAssembly.Instance(m2, {});
-        e2 = v2Inst.exports;
-        if (typeof e2.alien_lib_init === 'function') e2.alien_lib_init();
-      }
-      const fnName = msg.demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
-        : (msg.demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
-          : (msg.demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
-            : (msg.demoKind === 'pq_hybrid' ? 'vlt_v2_wasm_pq_hybrid_demo' : '')));
-      const isCustom = msg.demoKind === 'import_user' || msg.demoKind === 'backup_export';
-      if (!fnName && !isCustom) {
-        resObj = { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(msg.demoKind)}` };
-      } else if (typeof e2.alien_wasm_alloc !== 'function' || typeof e2.alien_wasm_free !== 'function' || !e2.memory) {
-        resObj = { ok: false, error: 'ERR_CORRUPT: vaultd_v2.wasm missing allocator/memory exports' };
-      } else {
-        const outCap = 131072;
-        const op2 = Number(e2.alien_wasm_alloc(outCap));
-        const hs = [];
-        const alloc2 = (s) => {
-          const b = TE.encode(String(s || ''));
-          if (b.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
-          const al = b.length || 1;
-          const p = Number(e2.alien_wasm_alloc(al));
-          if (p <= 0) throw new Error('ERR_NOMEM: vaultd_v2 alloc failed');
-          if (b.length > 0) new Uint8Array(e2.memory.buffer, p, b.length).set(b);
-          const h = { p, len: b.length, al, b };
-          hs.push(h);
-          return h;
-        };
-        try {
-          if (op2 <= 0) {
-            resObj = { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
-          } else {
-            let n2 = -1;
-            if (msg.demoKind === 'import_user' && typeof e2.vlt_v2_wasm_import_user === 'function') {
-              const af = alloc2(msg.importFormat || 'csv');
-              const at = alloc2(msg.importText || '');
-              n2 = Number(e2.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
-            } else if (msg.demoKind === 'backup_export' && typeof e2.vlt_v2_wasm_backup_export_restore === 'function') {
-              const ap = alloc2(msg.backupPass || 'BackupPass#2026');
-              const as = alloc2(seedHex);
-              const ac = alloc2(msg.importText || '');
-              n2 = Number(e2.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
-            } else if (fnName && typeof e2[fnName] === 'function') {
-              const as = alloc2(seedHex);
-              n2 = Number(e2[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
-            } else {
-              resObj = { ok: false, error: `ERR_CORRUPT: vaultd_v2.wasm missing export ${fnName || msg.demoKind}` };
-              n2 = -999999;
-            }
-            if (n2 !== -999999) {
-              resObj = (n2 >= 0 && n2 <= outCap)
-                ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
-                : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
-            }
-          }
-        } finally {
-          for (const h of hs) {
-            try { h.b.fill(0); } catch (_) {}
-            try { if (h.p > 0) { new Uint8Array(e2.memory.buffer, h.p, h.al).fill(0); e2.alien_wasm_free(h.p); } } catch (_) {}
-          }
-          try { if (op2 > 0) { new Uint8Array(e2.memory.buffer, op2, outCap).fill(0); e2.alien_wasm_free(op2); } } catch (_) {}
-        }
-      }
+          BigInt(safeIntArg(msg.leaseId)), BigInt(agentDom), BigInt(safeIntArg(msg.entryId)),
+          BigInt(safeIntArg(msg.authMode)), BigInt(topFrame), ac.p, BigInt(ac.len), as.p, BigInt(as.len), nowMs, optr, BigInt(ocap))));
+    } else if (op === 'ADD_ENTRY') {
+      const seedHex = workerSeedHex(msg.seedHex);
+      resObj = withAllocs([String(msg.label || ''), String(msg.username || ''), String(msg.url || ''), String(msg.secret || ''), seedHex],
+        ([al, au, ar, as0, asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_add_entry(
+          BigInt(safeIntArg(msg.catId, 3)), al.p, BigInt(al.len), au.p, BigInt(au.len),
+          ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
+    } else if (op === 'DELETE_ENTRY') {
+      const seedHex = workerSeedHex(msg.seedHex);
+      resObj = withAllocs([seedHex], ([asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_delete_entry(
+        BigInt(safeIntArg(msg.entryId)), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
+    } else if (op === 'GEN_PASSWORD') {
+      const seedHex = workerSeedHex(msg.seedHex);
+      resObj = withAllocs([seedHex], ([asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_gen_password(
+        BigInt(safeIntArg(msg.length, 24)), asd.p, BigInt(asd.len), optr, BigInt(ocap)), 4096));
+    } else if (op === 'HEALTH_AUDIT') {
+      resObj = callJsonOut((optr, ocap) => e.vlt_wasm_health_audit(optr, BigInt(ocap)), 4096);
+    } else if (op === 'ROTATE_PASS') {
+      const seedHex = workerSeedHex(msg.seedHex);
+      resObj = withAllocs([String(msg.oldPass || ''), String(msg.newPass || ''), seedHex], ([ao, an, asd]) =>
+        callJsonOut((optr, ocap) => e.vlt_wasm_rotate_pass(
+          ao.p, BigInt(ao.len), an.p, BigInt(an.len), asd.p, BigInt(asd.len), prod, optr, BigInt(ocap))));
     } else {
       resObj = { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(op)}` };
     }
-    port.postMessage({ reqId, lockEpoch: sessionMeta.lockEpoch, ...resObj });
+    // Worker-controlled envelope fields spread LAST so Wasm JSON can NEVER spoof reqId/op/lockEpoch!
+    port.postMessage({ ...resObj, reqId, op, lockEpoch: sessionMeta.lockEpoch });
   } catch (err) {
-    // On any Wasm trap/exception, wipe & reset both instances immediately and mark worker dead (RT-12).
+    const em = String(err && err.message ? err.message : err);
+    if (em.startsWith('ERR_ARG:') || em.startsWith('ERR_SIZE:')) {
+      port.postMessage({ ok: false, error: em, reqId, op, lockEpoch: sessionMeta.lockEpoch });
+      return;
+    }
     try { if (e && typeof e.vlt_wasm_wipe_ack === 'function') e.vlt_wasm_wipe_ack(); } catch (_) {}
     wipeWasmExports(e);
-    wipeWasmExports(e2);
-    v2Inst = null; e2 = null;
     dead = true;
-    port.postMessage({ reqId, ok: false, error: `ERR_TRAP: ${String(err && err.message ? err.message : err)}` });
+    port.postMessage({ ok: false, error: `ERR_TRAP: ${em}`, reqId, op, lockEpoch: sessionMeta.lockEpoch });
   }
 }
 
 self.onmessage = async (ev) => {
   const m = ev.data;
-  if (!m || m.type !== 'INIT_VAULT_WORKER') return;
+  if (port || !m || m.type !== 'INIT_VAULT_WORKER' || !(m.port instanceof MessagePort)) return;
+  self.onmessage = null;
   port = m.port;
   sessionMeta = {
     bootId: Number(m.bootId || 1),
@@ -250,7 +321,6 @@ self.onmessage = async (ev) => {
     lockEpoch: Number(m.lockEpoch || 1),
   };
   try {
-    // Compile from transferred/cloned Uint8Array bytes (safe on WebKit/Mobile Safari where structured-cloning WebAssembly.Module fails!).
     const mod = m.wasmBytes instanceof Uint8Array
       ? await WebAssembly.compile(m.wasmBytes)
       : (m.wasmModule instanceof WebAssembly.Module ? m.wasmModule : null);
@@ -266,13 +336,21 @@ self.onmessage = async (ev) => {
     wasmInst = await WebAssembly.instantiate(mod, {});
     e = wasmInst.exports;
     if (typeof e.alien_lib_init === 'function') e.alien_lib_init();
-    if (typeof e.vlt_wasm_init_demo !== 'function' || typeof e.alien_wasm_alloc !== 'function' ||
-        typeof e.vlt_wasm_mint_lease !== 'function' || typeof e.vlt_wasm_issue_reveal_receipt !== 'function') {
-      port.postMessage({ type: 'INIT_ERR', error: 'ERR_CORRUPT: vaultd.wasm missing required exports' });
-      return;
+    const reqExps = [
+      'alien_wasm_alloc', 'alien_wasm_free', 'vlt_wasm_init_demo', 'vlt_wasm_unlock_list',
+      'vlt_wasm_issue_reveal_receipt', 'vlt_wasm_reveal_or_totp', 'vlt_wasm_mint_lease',
+      'vlt_wasm_revoke_lease', 'vlt_wasm_blind_exec', 'vlt_wasm_wipe_ack',
+      'vlt_wasm_add_entry', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
+      'vlt_wasm_health_audit', 'vlt_wasm_rotate_pass',
+    ];
+    for (const nm of reqExps) {
+      if (typeof e[nm] !== 'function') {
+        port.postMessage({ type: 'INIT_ERR', error: `ERR_CORRUPT: vaultd.wasm missing export ${nm}` });
+        return;
+      }
     }
     dead = false;
-    port.onmessage = (pev) => handleReq(pev.data);
+    port.onmessage = (pev) => { handleReq(pev.data); };
     port.postMessage({ type: 'INIT_OK', workerKind: 'vault_broker', imports: 0 });
   } catch (err) {
     port.postMessage({ type: 'INIT_ERR', error: String(err && err.message ? err.message : err) });

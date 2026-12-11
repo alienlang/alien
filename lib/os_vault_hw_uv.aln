@@ -53,10 +53,13 @@
     vlt-hw-revoke-factor
     vlt-hw-begin-unlock
     vlt-hw-complete-unlock
+    vlt-hw-complete-unlock-ed25519
     vlt-hw-begin-rp-uv
     vlt-hw-verify-rp-uv
+    vlt-hw-verify-rp-uv-ed25519
     vlt-hw-consume-rp-uv
-    vlt-hw-passkey-assert-uv1)
+    vlt-hw-passkey-assert-uv1
+    vlt-hw-passkey-assert-uv1-ed25519)
 
   (def HW-ALG-ED25519 () -> i64 -8)
   (def HW-ALG-ES256 () -> i64 -7)
@@ -462,14 +465,21 @@
       ((res/Ok c32) (res/Ok (make-vaulthwunlockchallenge attempt-id c32 boot-id lock-ep disp-ep t)))))
 
   ;; Complete COSE-verified hardware unlock (KDF ceiling checked BEFORE Argon2id, strict JSON clientDataJSON,
-  ;; real attempt/epoch/digest/unused flags, burns challenge, returns updated last_hw_sc! V2C-05/06/08, V2O-04/05).
-  (def vlt-hw-complete-unlock ((f VaultHwFactor) (uuid str) (ch VaultHwUnlockChallenge)
-                               (asrt VaultHwAssertion) (pass str) (allow-test-kdf bool)
-                               (now-ms i64) (backoff-until i64) (fail-streak i64)
-                               (live-attempt-id i64) (attempt-state i64)
-                               (live-boot i64) (live-lock-ep i64) (live-disp-ep i64)
-                               (iev-eq i64) (broker-gen-eq i64) (vault-gen-eq i64) (img-dig-eq i64)
-                               (disp-state i64) (vault-state i64) (quarantined i64) (framed-ro i64))
+  ;; Slim Ed25519-only COSE verifier (avoids pulling 64 KiB P-256 comb table into T3-Wasm vaultd_v2.wasm!).
+  (def- verify-hw-ed25519-sig-p ((alg i64) (pub str) (ad str) (cdj str) (sig str)) -> bool
+    (if (not (fx= alg (HW-ALG-ED25519))) nil
+      (match (cs/ed25519-verify-key pub)
+        ((res/Err _e) nil)
+        ((res/Ok vk) (cs/verify-ed25519 vk (cat ad (cr/sha256 cdj)) sig)))))
+
+  (def- hw-complete-unlock-with ((f VaultHwFactor) (uuid str) (ch VaultHwUnlockChallenge)
+                                  (asrt VaultHwAssertion) (pass str) (allow-test-kdf bool)
+                                  (now-ms i64) (backoff-until i64) (fail-streak i64)
+                                  (live-attempt-id i64) (attempt-state i64)
+                                  (live-boot i64) (live-lock-ep i64) (live-disp-ep i64)
+                                  (iev-eq i64) (broker-gen-eq i64) (vault-gen-eq i64) (img-dig-eq i64)
+                                  (disp-state i64) (vault-state i64) (quarantined i64) (framed-ro i64)
+                                  (vfn (fn (i64 str str str str) bool)))
       -> (res/Result VaultHwUnlockOut str)
     (let* ((ad (vaulthwassertion-auth-data asrt))
            (cdj (vaulthwassertion-client-data-json asrt))
@@ -485,7 +495,7 @@
            (sc-new (if ad-ok (u32-be-at ad 33) 0))
            (exp-orig (cat "https://" (vaulthwfactor-rp-id f)))
            (ch-ok (b2i (verify-cdj-strict-p cdj (vaulthwunlockchallenge-challenge32 ch) exp-orig)))
-           (sig-ok (if (and ad-ok (verify-hw-cose-sig-p (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f) ad cdj sig)) 1 0))
+           (sig-ok (if (and ad-ok (vfn (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f) ad cdj sig)) 1 0))
            (ok (v2a/os-vlt-v2-hw-unlock-ok
                  now-ms backoff-until fail-streak (len pass) kdf-ok
                  (vaulthwunlockchallenge-attempt-id ch) live-attempt-id attempt-state
@@ -527,6 +537,31 @@
                                        (vaulthwunlockchallenge-disp-ep ch) nil)))
                       (res/Ok (make-vaulthwunlockout vslot f1 ch-burned))))))))))))))
 
+  ;; real attempt/epoch/digest/unused flags, burns challenge, returns updated last_hw_sc! V2C-05/06/08, V2O-04/05).
+  (def vlt-hw-complete-unlock ((f VaultHwFactor) (uuid str) (ch VaultHwUnlockChallenge)
+                               (asrt VaultHwAssertion) (pass str) (allow-test-kdf bool)
+                               (now-ms i64) (backoff-until i64) (fail-streak i64)
+                               (live-attempt-id i64) (attempt-state i64)
+                               (live-boot i64) (live-lock-ep i64) (live-disp-ep i64)
+                               (iev-eq i64) (broker-gen-eq i64) (vault-gen-eq i64) (img-dig-eq i64)
+                               (disp-state i64) (vault-state i64) (quarantined i64) (framed-ro i64))
+      -> (res/Result VaultHwUnlockOut str)
+    (hw-complete-unlock-with f uuid ch asrt pass allow-test-kdf now-ms backoff-until fail-streak
+      live-attempt-id attempt-state live-boot live-lock-ep live-disp-ep iev-eq broker-gen-eq
+      vault-gen-eq img-dig-eq disp-state vault-state quarantined framed-ro verify-hw-cose-sig-p))
+
+  (def vlt-hw-complete-unlock-ed25519 ((f VaultHwFactor) (uuid str) (ch VaultHwUnlockChallenge)
+                                       (asrt VaultHwAssertion) (pass str) (allow-test-kdf bool)
+                                       (now-ms i64) (backoff-until i64) (fail-streak i64)
+                                       (live-attempt-id i64) (attempt-state i64)
+                                       (live-boot i64) (live-lock-ep i64) (live-disp-ep i64)
+                                       (iev-eq i64) (broker-gen-eq i64) (vault-gen-eq i64) (img-dig-eq i64)
+                                       (disp-state i64) (vault-state i64) (quarantined i64) (framed-ro i64))
+      -> (res/Result VaultHwUnlockOut str)
+    (hw-complete-unlock-with f uuid ch asrt pass allow-test-kdf now-ms backoff-until fail-streak
+      live-attempt-id attempt-state live-boot live-lock-ep live-disp-ep iev-eq broker-gen-eq
+      vault-gen-eq img-dig-eq disp-state vault-state quarantined framed-ro verify-hw-ed25519-sig-p))
+
   ;; Begin a server-issued single-use per-RP UV ceremony bound to boot/lock/caller/target_rp/expiry (V2O-02).
   (def vlt-hw-begin-rp-uv ((reg VaultUvRegistry) (target-rp-id str)
                            (boot-id i64) (lock-ep i64) (caller-dom i64) (now-mono-ms i64)
@@ -546,12 +581,11 @@
                                              (vaultuvregistry-live-uv reg) (vaultuvregistry-consumed-uv reg))))
             (res/Ok (cons pend reg1))))))))
 
-  ;; Verify hardware UV ceremony for Passkey UV=1: atomically consumes pending challenge, checks strict JSON clientDataJSON,
-  ;; enforces counter_policy & advances last_hw_sc, mints opaque single-use uv-id in registry! (V2C-05/08, V2O-01/02/03).
-  (def vlt-hw-verify-rp-uv ((reg VaultUvRegistry) (f VaultHwFactor) (chal32 str)
-                            (asrt VaultHwAssertion) (live-boot i64) (live-lock-ep i64)
-                            (caller-dom i64) (now-mono-ms i64)
-                            (rng (fn (i64 str) (res/Result str str))))
+  (def- hw-verify-rp-uv-with ((reg VaultUvRegistry) (f VaultHwFactor) (chal32 str)
+                              (asrt VaultHwAssertion) (live-boot i64) (live-lock-ep i64)
+                              (caller-dom i64) (now-mono-ms i64)
+                              (rng (fn (i64 str) (res/Result str str)))
+                              (vfn (fn (i64 str str str str) bool)))
       -> (res/Result VaultUvVerifyOut str)
     (cond
       ((not (vaulthwfactor-active f)) (res/Err "ERR_PERM: hardware factor inactive"))
@@ -582,7 +616,7 @@
                       (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f)))
                       (verify-cdj-strict-p cdj chal32 exp-orig)
                       cnt-ok
-                      (verify-hw-cose-sig-p (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f) ad cdj sig)))
+                      (vfn (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f) ad cdj sig)))
             (res/Err "ERR_AUTH: hardware UV ceremony verification failed"))
            (t
             (match (rng-exact rng 16 "uv-evidence-id")
@@ -596,11 +630,25 @@
                             (vaulthwfactor-kdf-mem f) (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
                             (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
                             (vaulthwfactor-wrap-nonce f) (vaulthwfactor-wrapped-vmk f) t))
-                      ;; Atomically delete pending challenge + register live single-use uv-id!
                       (reg1 (make-vaultuvregistry (del (vaultuvregistry-pending reg) chal32)
                                                   (put (vaultuvregistry-live-uv reg) uv-id t)
                                                   (vaultuvregistry-consumed-uv reg))))
                  (res/Ok (make-vaultuvverifyout ev f1 reg1)))))))))))
+
+  ;; Verify hardware UV ceremony for Passkey UV=1 (Ed25519 + ES256 P-256).
+  (def vlt-hw-verify-rp-uv ((reg VaultUvRegistry) (f VaultHwFactor) (chal32 str)
+                            (asrt VaultHwAssertion) (live-boot i64) (live-lock-ep i64)
+                            (caller-dom i64) (now-mono-ms i64)
+                            (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultUvVerifyOut str)
+    (hw-verify-rp-uv-with reg f chal32 asrt live-boot live-lock-ep caller-dom now-mono-ms rng verify-hw-cose-sig-p))
+
+  (def vlt-hw-verify-rp-uv-ed25519 ((reg VaultUvRegistry) (f VaultHwFactor) (chal32 str)
+                                    (asrt VaultHwAssertion) (live-boot i64) (live-lock-ep i64)
+                                    (caller-dom i64) (now-mono-ms i64)
+                                    (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultUvVerifyOut str)
+    (hw-verify-rp-uv-with reg f chal32 asrt live-boot live-lock-ep caller-dom now-mono-ms rng verify-hw-ed25519-sig-p))
 
   (def- find-summary ((es (list ui/VaultEntrySummary)) (eid i64)) -> (? ui/VaultEntrySummary)
     (cond ((null es) nil)
@@ -734,4 +782,48 @@
                             ((res/Ok sig-uv)
                              (let ((ar-uv (vs/make-vaultwebauthnassertresult eid new-sc ad-uv cdj cdh sig-uv)))
                                (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1))))))))))))))))))
+
+  ;; Slim Ed25519-only split-cut UV=1 (flags=0x05) Passkey assertion (zero P-256 comb table for T3-Wasm!).
+  (def vlt-hw-passkey-assert-uv1-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                          (reg VaultUvRegistry) (eid i64)
+                                          (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                          (rp-id str) (origin str) (challenge32 str) (cred-id str)
+                                          (cdj-chrome bool) (uv VaultUvEvidence) (rcpt VaultActionRcptV2)
+                                          (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                          (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                          (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultUv1AssertOut str)
+    (match (vlt-hw-consume-rp-uv reg caller-dom caller-untrusted is-agent rp-id cdj-chrome uv rcpt
+             live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms)
+      ((res/Err e) (res/Err e))
+      ((res/Ok burned)
+       (let ((uv-burned (car burned)) (reg-burned (cdr burned)))
+         (match (vs/vlt-store-open-entry sess eid)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pair0)
+            (let ((e0 (cdr pair0)))
+              (if (not (and (equal (abi/vaultplainentry-rp-id e0) rp-id)
+                            (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id e0) cred-id)
+                            (fx= (abi/vaultplainentry-passkey-alg e0) (abi/VLT-PK-ED25519))))
+                (res/Err "ERR_PERM: Passkey RP/cred-id/alg mismatch")
+                (match (vs/vlt-passkey-assert-ed25519 be sess eid rp-id origin challenge32 cred-id nil rng)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr)
+                   (let* ((ar0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                          (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
+                          (old-sc (fx- new-sc 1))
+                          (ok-sign (v2a/os-vlt-v2-passkey-uv1-sign-ok
+                                     1 (vaultuvevidence-lock-ep uv) post-live-lock-ep
+                                     (vaultuvevidence-mono-ts uv) post-now-mono-ms 1 1 old-sc new-sc)))
+                     (if (not ok-sign)
+                       (res/Err "ERR_PERM: Root V2-7 post-CAS UV=1 sign cut denied")
+                       (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
+                              (cdh (vs/vaultwebauthnassertresult-client-data-hash ar0))
+                              (ad-uv (cat (cr/sha256 rp-id) (bytes-byte 5) (u32-be new-sc))))
+                         (match (cs/ed25519-sign-key (abi/vaultplainentry-secret e0))
+                           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                           ((res/Ok sk)
+                            (let ((ar-uv (vs/make-vaultwebauthnassertresult eid new-sc ad-uv cdj cdh
+                                           (cs/sign-ed25519 sk (cat ad-uv cdh)))))
+                              (res/Ok (make-vaultuv1assertout ar-uv uv-burned reg-burned be1 s1))))))))))))))))))
 )
