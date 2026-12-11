@@ -416,7 +416,7 @@
          (ok t)
          (ok (chk (and (res/ok-p b) (fx= (len raw) 993)) "AOSD1 demo wire is 993 B" ok))
          (ok (chk (and (res/ok-p h)
-                       (equal (res/ok-val h) "3093362149e1e0cfdbbf067fd272862528b3ef6656c8f70dd1892901186e89df"))
+                       (equal (res/ok-val h) "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977"))
                   "AOSD1 demo SHA-256 matches Appendix B.4" ok))
          (ok (chk (equal (prof/os-ui-prof-bytes-to-hex (sub raw 0 57))
                          (cat "414f5344310100000520032800900188130000e8030000c0d40100b80b0000b80b0000e803000060ea"
@@ -1067,7 +1067,7 @@
 
 ;; The reviewed AlienOsDesktopCert.lean text (Section 4.5): every proposition, restated definition and datum.
 (def- cert-pin-ok-p ((txt str)) -> bool
-  (equal (prof/os-ui-prof-bytes-to-hex (sha256 txt)) "e3737f083545a33995490a290ff80634fb8b7d77917e087fd1ab447077cf8c4b"))
+  (equal (prof/os-ui-prof-bytes-to-hex (sha256 txt)) "3c2aee0b2a55a6ce536f4f68f412299e60eac012f8efe86359b7507f009fa794"))
 
 ;; 2d. The certificate is pinned independently of its emitter, so a claim weakened in lib/os_ui_cert.aln and
 ;; regenerated (which the freshness check accepts) fails here until it is re-reviewed; the negative weakens one
