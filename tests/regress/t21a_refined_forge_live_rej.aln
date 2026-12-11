@@ -1630,7 +1630,8 @@
       (list "r179_vecn_do"
         (cat uo dod "(def- sneak ((u (or (vec i64 2) DO str))) -> i64 (match u ((: s str) 0) ((MkO o) (take-ord o)) (_ 0)))\n"
           "(def- mk ((tag i64)) -> (vec i64 2) (vec tag 42))\n" "(def main () -> i64 (sneak (mk (vec-ref (MkO (make-orderid 1)) 0))))\n")
-        (cat "pattern (mko o) cannot be decided against (or (vec i64 2) struct:do str): (vec i64 2)" rig)))))
+        (cat "pattern (mko o) cannot be decided against (or (vec i64 2) struct:do str): (vec i64 2)"
+          " passes the same runtime test")))))
 
 ;; The R179 monomorphic-nominal cases: the header test checks a variant's tag and length, never a field, so a plain,
 ;; tuple or heterogeneous vector beside a claim-free monomorphic ADT or struct forges it whenever its slots do not fill
@@ -2212,16 +2213,16 @@
       (list "r232_fold_len_typat"
         (cat uo "(def- (forge a) ((x (or (vec OrderId 2) a (vec OrderId 3) str))) -> i64 "
           "(match x ((: s str) 0) ((: v vec) " inner ") (_ 0)))\n" um)
-        (cat tpv " 3)): (vec orderid 2)" pt))
+        (cat tpv " 3)): vec" pt))
       (list "r232_fold_unidx_typat"
         (cat uo "(def- (forge a) ((x (or (vec OrderId 2) a (vec OrderId) str))) -> i64 "
           "(match x ((: s str) 0) ((: v vec) " inner ") (_ 0)))\n" um)
-        (cat tpv ")): (vec orderid 2)" pt))
+        (cat tpv ")): vec" pt))
       (list "r232_fold_rec_typat"
         (cat uo "(def- (forge a) ((x (or (record (:v (vec OrderId 2))) (record (:v a)) (record (:v (vec OrderId 3))) str))) "
           "-> i64 (match x ((: s str) 0) ((record (:v (: v vec))) " inner ") (_ 0)))\n"
           "(def main () -> i64 (forge (map (quote :v) (vec (make-userid 42) (make-userid 43)))))\n")
-        (cat tpv " 3)): (vec orderid 2)" pt)))))
+        (cat tpv " 3)): vec" pt)))))
 
 ;; The R232 cases over a bare `vec` parameter, which `--strict-types` refuses on its own (default mode only): a record
 ;; field binder, a catch-all read with `get`, and a catch-all joining three members.
@@ -2239,7 +2240,7 @@
         (cat uo "(def- forge ((x (or (vec OrderId 2) vec (vec OrderId 3) str))) -> i64 "
           "(match x ((: s str) 0) (v (match v ((: w (vec OrderId)) (orderid-val (vec-ref w 0)))))))\n"
           "(def main () -> i64 (forge (vec (make-userid 42) (make-userid 43))))\n")
-        (cat "type pattern (vec orderid) cannot be decided against (or (vec orderid 2) vec (vec orderid 3)): (vec orderid 2)"
+        (cat "type pattern (vec orderid) cannot be decided against (or (vec orderid 2) vec (vec orderid 3)): vec"
           " passes the same runtime test")))))
 
 ;; The `(tag source printed)` programs the R232 seal keeps accepting: binders joining length-indexed vectors of one

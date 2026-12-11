@@ -1,0 +1,1 @@
+COMPILE-ERROR: Borrow error: borrowed parameter b of steal-bor cannot be passed to non-borrowing parameter 1 of buf-val
