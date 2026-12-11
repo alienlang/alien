@@ -315,6 +315,108 @@
                "clobbered"))))
     (fx+ f0 (check-raw-cases comp irv work cases 0))))
 
+;; Same-block wrong-operand csel (S03b/S06b): the merged value is read inside the csel's own machine block, so only the
+;; check pass's mid-block rename (xav-a64-csp-check-run) can see the clobber.
+(def- check-r4-same-blk-sel-negatives ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((src (join-path work "sel_r4b.aln"))
+         (_w (write-file src
+               (cat "(def f (c a b) (let ((y (if c a b))) (values y y)))\n"
+                    "(def main () !io (print (bind (p q) (f 1 (cons 1 2) (cons 3 4)) (cons p q))) 0)\n(main)\n")))
+         (dp (join-path work "sel_r4b.a64dump"))
+         (r (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" dp) ""))
+         (d (if (fx= (vec-ref r 0) 0) (read-file dp) ""))
+         (ok (irv-file irv comp (join-path work "sel_r4b_ok.dump") d))
+         (f0 (ck (fx= (car ok) 0) "R4 same-block csel baseline dump verifies in default mode" (cdr ok)))
+         (p1 (string-find d "(\"xfn_1\"" 0))
+         (cases
+           (list
+             (list "R4-S03b: wrong-operand csel (c instead of a) read in its own machine block rejected (default mode)"
+               (replace-from d p1 "(csel 0 1 2 \"ne\")" "(csel 0 0 2 \"ne\")") "clobbered")
+             (list "R4-S06b: wrong-operand csel (xzr instead of b) read in its own machine block rejected (default mode)"
+               (replace-from d p1 "(csel 0 1 2 \"ne\")" "(csel 0 1 31 \"ne\")") "clobbered"))))
+    (fx+ f0 (check-raw-cases comp irv work cases 0))))
+
+;; Shift index `x` by +1 when it is at or after `j`.
+(def- sh-idx (x (j i64))
+  (if (and (fixnump x) (fx>= x j)) (fx+ x 1) x))
+
+;; Insert `ins` before index `j` of list `xs`.
+(def- list-ins-at ((xs list) (j i64) ins (acc list)) -> list
+  (cond
+    ((fx<= j 0) (append (reverse acc) (cons ins xs)))
+    ((null xs) (reverse (cons ins acc)))
+    (t (list-ins-at (cdr xs) (fx- j 1) ins (cons (car xs) acc)))))
+
+;; Map `f` over list `xs`, preserving order.
+(def- lmap (f (xs list) (acc list)) -> list
+  (if (null xs) (reverse acc) (lmap f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Shift every machine index in `csp-v1` section `s` for an instruction inserted at `j` (keeping `j` as the start of
+;; AIR block 1's first range so `ins` becomes that mid-block AIR start).
+(def- shift-csp-for-insert ((s list) (j i64)) -> list
+  (let ((im (nth 3 s)))
+    (append
+      (list (nth 0 s) (nth 1 s) (sh-idx (nth 2 s) j)
+            (cons 'imap (cons (nth 1 im)
+                          (lmap (lambda (r)
+                                  (list (nth 0 r) (nth 1 r) (nth 2 r)
+                                    (if (fx> (nth 3 r) j) (fx+ (nth 3 r) 1) (nth 3 r))
+                                    (if (fx> (nth 4 r) j) (fx+ (nth 4 r) 1) (nth 4 r))))
+                            (cdr (cdr im)) nil)))
+            (cons 'def (lmap (lambda (d)
+                               (list (nth 0 d)
+                                 (lmap (lambda (a) (list (nth 0 a) (sh-idx (nth 1 a) j) (nth 2 a))) (nth 1 d) nil)
+                                 (nth 2 d)))
+                         (cdr (nth 4 s)) nil))
+            (nth 5 s)
+            (cons 'calls (lmap (lambda (r) (cons (sh-idx (nth 0 r) j) (cdr r))) (cdr (nth 6 s)) nil)))
+      (lmap (lambda (x) (if (and (pairp x) (eq (car x) 'site)) (list 'site (sh-idx (nth 1 x) j) (nth 2 x)) x))
+        (cdr (cdr (cdr (cdr (cdr (cdr (cdr s))))))) nil))))
+
+;; Return the first `main` start index of AIR block 1 in `csp-v1` `imap` rows `rs`, or -1.
+(def- find-air1-start ((rs list)) -> i64
+  (cond
+    ((null rs) -1)
+    ((and (equal (nth 0 (car rs)) 1) (eq (nth 2 (car rs)) 'main)) (nth 3 (car rs)))
+    (t (find-air1-start (cdr rs)))))
+
+;; Insert `(csneg 16 16 16 "eq")` at AIR block 1's mid-block start in `xfn_2` of parsed dump text `d`, shifting its
+;; `csp-v1` evidence indices consistently.
+(def- inject-csneg-at-air1 ((d str)) -> str
+  (let* ((form (car (parse-lisp d)))
+         (fents (nth 4 form))
+         (fents2
+           (lmap (lambda (fe)
+                   (if (not (equal (nth 0 fe) "xfn_2"))
+                     fe
+                     (let* ((ev (nth 6 fe))
+                            (sec (nth 2 ev))
+                            (j (find-air1-start (cdr (cdr (nth 3 sec))))))
+                       (if (fx< j 0)
+                         fe
+                         (list (nth 0 fe) (nth 1 fe) (nth 2 fe) (nth 3 fe)
+                               (list-ins-at (nth 4 fe) j '(csneg 16 16 16 "eq") nil)
+                               (nth 5 fe)
+                               (cons 'ev (cons (nth 1 ev) (cons (shift-csp-for-insert sec j) (cdr (cdr (cdr ev)))))))))))
+             fents nil)))
+    (format-sexp (list (nth 0 form) (nth 1 form) (nth 2 form) (nth 3 form) fents2))))
+
+;; R566 LOW-2 regression pin (S03c/S06c): wrong-operand csel immediately before a mid-block AIR start whose first
+;; instruction is `csneg` must still clobber in `xav-a64-csp-run-blk` so successor-block reads fail closed.
+(def- check-r4-csneg-sel-negatives ((comp str) (irv str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((dp (join-path work "sel_r4.a64dump"))
+         (d0 (inject-csneg-at-air1 (read-file dp)))
+         (ok (irv-file irv comp (join-path work "sel_r4c_ok.dump") d0))
+         (f0 (ck (fx= (car ok) 0) "R4 csneg-arm mid-block csel baseline dump verifies in default mode" (cdr ok)))
+         (p2 (string-find d0 "(\"xfn_2\"" 0))
+         (cases
+           (list
+             (list "R4-S03c: wrong-operand csel (c instead of a) before csneg mid-block start rejected (default mode)"
+               (replace-from d0 p2 "(csel 1 1 2 \"ne\")" "(csel 1 0 2 \"ne\")") "clobbered")
+             (list "R4-S06c: wrong-operand csel (xzr instead of b) before csneg mid-block start rejected (default mode)"
+               (replace-from d0 p2 "(csel 1 1 2 \"ne\")" "(csel 1 1 31 \"ne\")") "clobbered"))))
+    (fx+ f0 (check-raw-cases comp irv work cases 0))))
+
 ;; Round-5 finding #1 negative tests: tag0-arm untag (T1/T5), non-8B frame load overlap (U2), and FP source propagation (U3).
 (def- check-r5-ptr-negatives ((comp str) (irv str) (work str) (d str)) -> i64 (!io !exec !fs)
   (let* ((p2 (string-find d "(\"xfn_2\"" 0))
@@ -434,7 +536,10 @@
                 (fx+ (check-r5-ptr-negatives comp irv work d)
                      (fx+ (check-r7-negatives comp irv work d)
                           (fx+ (check-mv-negatives comp irv work)
-                               (fx+ (check-r3-sel-negative comp irv work) (check-r4-cold-rejoin-negatives comp irv work))))))))))
+                               (fx+ (check-r3-sel-negative comp irv work)
+                                    (fx+ (check-r4-cold-rejoin-negatives comp irv work)
+                                         (fx+ (check-r4-same-blk-sel-negatives comp irv work)
+                                              (check-r4-csneg-sel-negatives comp irv work))))))))))))
 
 ;; Round-2/Round-3/Round-4 adversarial negative tests in default strict mode (no --strict-binding).
 (def- check-r2-negatives ((comp str) (irv str) (work str) (d str) (site str)) -> i64 (!io !exec !fs)
