@@ -37,6 +37,7 @@
     outbuf-data-limit H2RespHpCache resp-hpack-encode H2WSendInfo srv-send-resp srv-note-open srv-on-rst)
   (import acr_net :as net)
   (import acr_h2_hpack)
+  (import http1_lex :as h1x)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Writer, Reader and Server Coordinator Records & Messages
@@ -281,18 +282,23 @@
       (let ((c (byte s i)))
         (if (or (fx= c 32) (fx= c 9)) nil (no-ws-loop s (fx+ i 1) n)))))
 
-  ;; Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
-  (def- authority-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 64) (fx= c 47) (fx= c 63) (fx= c 35))
-          nil
-          (authority-loop s (fx+ i 1) n)))))
-
-  ;; Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+  ;; Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
   (def- authority-ok ((s str)) -> bool
-    (and (fx> (len s) 0) (authority-loop s 0 (len s))))
+    (and (fx> (len s) 0) (h1x/valid-host-value? s)))
+
+  ;; Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+  (def- has-port-p ((a str)) -> bool
+    (let ((n (len a)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte a 0) 91)
+         (let ((rb (bytes-find-byte a 1 93)))
+           (and (fx> rb 1) (fx< (fx+ rb 2) n) (fx= (byte a (fx+ rb 1)) 58))))
+        (t (fx> (bytes-find-byte a 0 58) 0)))))
+
+  ;; Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
+  (def- forbidden-trailer-p ((k str)) -> bool
+    (or (equal k "content-length") (equal k "host") (equal k "te")))
 
   ;; Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
   (def- ascii-ci-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -417,6 +423,7 @@
                  (ph-fail ph (cat "unknown response pseudo-header " k))))
               (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v) frags))))
            ((conn-specific-hdr-p k) (ph-fail ph (cat "connection-specific header " k)))
+           ((and (fx= mode 2) (forbidden-trailer-p k)) (ph-fail ph (cat "forbidden trailer header " k)))
            ((equal k "te")
             (if (or (not (equal v "trailers")) (has frags "te"))
               (ph-fail ph "TE other than single trailers")
@@ -438,13 +445,18 @@
            (host-v (if (has hdrs "host") (get hdrs "host") "")))
       (cond
         ((fx= mode 1)
-         (if (fx< (h2parsedheaders-status ph) 100) (ph-fail ph "missing or invalid :status") ph))
+         (let ((st (h2parsedheaders-status ph)))
+           (cond
+             ((fx< st 100) (ph-fail ph "missing or invalid :status"))
+             ((and (fx>= (h2parsedheaders-clen ph) 0) (or (fx< st 200) (fx= st 204)))
+              (ph-fail ph "content-length forbidden on 1xx/204 response"))
+             (t ph))))
         ((fx= mode 2) ph)
         ((or (not (has seen ":method")) (fx= (len method) 0)) (ph-fail ph "missing :method"))
         ((and (has seen ":authority") (has hdrs "host") (not (ascii-ci-eq auth host-v)))
          (ph-fail ph "conflicting :authority and host"))
         ((equal method "CONNECT")
-         (if (or (has seen ":scheme") (has seen ":path") (fx= (len auth) 0))
+         (if (or (has seen ":scheme") (has seen ":path") (not (has-port-p auth)))
            (ph-fail ph "malformed CONNECT request")
            ph))
         ((or (not (has seen ":scheme")) (not (has seen ":path"))) (ph-fail ph "missing :scheme or :path"))
