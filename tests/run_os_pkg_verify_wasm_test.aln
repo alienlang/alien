@@ -147,6 +147,45 @@
        (let* ((bad-imp (cat (wasm-nm (cat (b1 255) (b1 254))) (wasm-nm "x") (b1 0) (b1 0)))
               (imps (cat imps-ok bad-imp)))
          (cat hdr sec-type (wasm-sec 2 (cat (b1 5) imps)) sec-fn-ok sec-exp-ok sec-code-ok)))
+      ((equal variant "dup_other_exp")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 4) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4)
+                             (wasm-exp "helper" 0 3) (wasm-exp "helper" 0 4)))
+            sec-code-ok))
+      ((equal variant "exp_func_oob")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "x" 0 9)))
+            sec-code-ok))
+      ((equal variant "exp_global_oob")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "g" 3 0)))
+            sec-code-ok))
+      ((equal variant "exp_bad_utf8")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4)
+                             (wasm-exp (cat (b1 255) (b1 254)) 0 3)))
+            sec-code-ok))
+      ((equal variant "exp_kind4")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "tag" 4 0)))
+            sec-code-ok))
+      ((equal variant "dup_step")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "worker_step" 0 4)))
+            sec-code-ok))
+      ((equal variant "dup_init")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "alien_lib_init" 0 3)))
+            sec-code-ok))
+      ((equal variant "exp_mem_ok")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4) (wasm-exp "memory" 2 0)))
+            sec-code-ok))
+      ((equal variant "bad_exp_kind")
+       (cat hdr sec-type sec-imp-ok sec-fn-ok
+            (wasm-sec 7 (cat (b1 3) (wasm-exp "alien_lib_init" 0 3) (wasm-exp "worker_step" 0 4)
+                             (wasm-exp "bogus" 99 0)))
+            sec-code-ok))
       (t
        (let ((imps-bad (cat imps-ok (wasm-fn-imp "evil_fn" 0))))
          (cat hdr sec-type (wasm-sec 2 (cat (b1 5) imps-bad))
@@ -203,6 +242,12 @@
     (write-file (sh/path-join neg-dir "bad_media.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 nil 1 0 0 0) calc-wb))
     (write-file (sh/path-join neg-dir "bad_sinks6.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 6 nil 0 0 0 0) calc-wb))
     (write-file (sh/path-join neg-dir "bad_fs1.aospkg2") (sign-store-pkg (mk-man calc-wb 32 1 2 fs1 0 0 0 0) calc-wb))
+    (let ((bad-sym-man (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 32 1 (bc/bpk-zero32) 2 2 1 2 0
+                                            (list (bc/make-appentry 4 (bb/bpk-blob-cid calc-wb 65536) (len calc-wb) "evil_entry"))
+                                            nil nil nil nil nil
+                                            (list (bc/make-uirequest 1 3 1 0 0 0 0 2 4096000 "AlienCalc" (bc/bpk-zero32)))
+                                            "AlienCalc")))
+      (write-file (sh/path-join neg-dir "bad_symbol.aospkg2") (sign-store-pkg bad-sym-man calc-wb)))
     (emit-abi-fixture neg-dir "abi_pos_base" "positive_base")
     (emit-abi-fixture neg-dir "abi_missing_step" "missing_step")
     (emit-abi-fixture neg-dir "abi_non_func_step" "non_func_step")
@@ -224,6 +269,15 @@
     (emit-abi-fixture neg-dir "abi_pages_65" "pages_65")
     (emit-abi-fixture neg-dir "abi_leb_overflow" "leb_overflow")
     (emit-abi-fixture neg-dir "abi_non_ascii_imp" "non_ascii_imp")
+    (emit-abi-fixture neg-dir "abi_dup_other_exp" "dup_other_exp")
+    (emit-abi-fixture neg-dir "abi_bad_exp_kind" "bad_exp_kind")
+    (emit-abi-fixture neg-dir "abi_exp_func_oob" "exp_func_oob")
+    (emit-abi-fixture neg-dir "abi_exp_global_oob" "exp_global_oob")
+    (emit-abi-fixture neg-dir "abi_exp_bad_utf8" "exp_bad_utf8")
+    (emit-abi-fixture neg-dir "abi_exp_kind4" "exp_kind4")
+    (emit-abi-fixture neg-dir "abi_dup_step" "dup_step")
+    (emit-abi-fixture neg-dir "abi_dup_init" "dup_init")
+    (emit-abi-fixture neg-dir "abi_exp_mem_ok" "exp_mem_ok")
     (emit-abi-fixture neg-dir "abi_bad_import" "bad_import")
     t))
 
@@ -231,7 +285,7 @@
 (def- node-driver-p1 () -> str
   (cat "import fs from 'node:fs';\n"
        "import assert from 'node:assert/strict';\n"
-       "const { DesktopStoreBridge, copyPrivateBytes, readBoundedStream, sha256Hex, MAX_AOSPKG2_BYTES } = await import("
+       "const { DesktopStoreBridge, copyPrivateBytes, readBoundedStream, sha256Hex, validateVerifierWasmZeroImports, MAX_AOSPKG2_BYTES } = await import("
        "'file://' + process.argv[2] + '/examples/alien_os/desktop/web/desktop_store_bridge.mjs');\n"
        "const pvPath = process.argv[3], storeDir = process.argv[4], negDir = process.argv[5];\n"
        "const pvBytes = new Uint8Array(fs.readFileSync(pvPath));\n"
@@ -391,7 +445,45 @@
        "const pvTamper = pvBytes.slice(); pvTamper[pvTamper.length - 1] ^= 1;\n"
        "const brBad = new DesktopStoreBridge({ expectedWasmSha256: pvSha, loadWasmBytes: async () => pvTamper });\n"
        "await assert.rejects(() => brBad.ensureLoaded(), (e) => e.code === 'ERR_INTEGRITY');\n"
-       "console.log('[PASS] desktop_store_bridge: positive + 21 single-defect Wasm ABI + anchor/stream/alias/fence checks verified');\n"))
+       "// R314 regressions: manifest AppEntry.symbol != worker_step -> ERR_POLICY;\n"
+       "// standalone Wasm verifier rejects duplicate non-entry exports & invalid export kind directly;\n"
+       "// validateVerifierWasmZeroImports rejects memory limits max > 1024 or min > max.\n"
+       "const rBadSym = await br.verifyPackageBytes(new Uint8Array(fs.readFileSync(negDir + '/bad_symbol.aospkg2')), ancOk);\n"
+       "assert.equal(rBadSym.ok, false, 'bad_symbol must fail');\n"
+       "assert.equal(rBadSym.code, 'ERR_POLICY', 'bad_symbol code: ' + JSON.stringify(rBadSym));\n"
+       "const ancRaw = new TextEncoder().encode(JSON.stringify(ancOk));\n"
+       "for (const [nm, sub] of [['abi_dup_other_exp', 'duplicate'], ['abi_bad_exp_kind', 'export kind'],\n"
+       "                         ['abi_exp_func_oob', 'out of range'], ['abi_exp_global_oob', 'out of range'],\n"
+       "                         ['abi_exp_bad_utf8', 'UTF-8'], ['abi_exp_kind4', 'export kind'], ['abi_dup_step', 'duplicate'],\n"
+       "                         ['abi_dup_init', 'duplicate']]) {\n"
+       "  const pB = new Uint8Array(fs.readFileSync(negDir + '/' + nm + '.aospkg2'));\n"
+       "  const bp = Number(inst.exports.pv_buf_ptr());\n"
+       "  const memU8 = new Uint8Array(inst.exports.memory.buffer);\n"
+       "  memU8.set(pB, bp); memU8.set(ancRaw, bp + pB.byteLength);\n"
+       "  const rc = Number(inst.exports.pv_verify_aospkg2(0n, BigInt(pB.byteLength), BigInt(pB.byteLength), BigInt(ancRaw.byteLength)));\n"
+       "  const outU8 = new Uint8Array(inst.exports.memory.buffer, Number(inst.exports.pv_out_ptr()), Number(inst.exports.pv_out_len()));\n"
+       "  const rep = JSON.parse(new TextDecoder().decode(outU8));\n"
+       "  assert.equal(rc, 0, nm + ' standalone wasm verifier must return 0, got ' + rc + ' rep=' + JSON.stringify(rep));\n"
+       "  assert.equal(rep.code, 'ERR_WASM_ABI', nm + ' code: ' + JSON.stringify(rep));\n"
+       "  assert.ok(String(rep.err).includes(sub), nm + ' err=' + rep.err);\n"
+       "}\n"
+       "const mkVerifierWasm = (mFlags, mMin, mMax) => {\n"
+       "  const encLeb = (n) => { const a = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; a.push(b); } while (n); return a; };\n"
+       "  const encNm = (s) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))];\n"
+       "  const sec = (id, body) => [id, ...encLeb(body.length), ...body];\n"
+       "  const mBody = mFlags === 1 ? [1, 1, ...encLeb(mMin), ...encLeb(mMax)] : [1, 0, ...encLeb(mMin)];\n"
+       "  const expNames = ['memory', 'alien_lib_init', 'pv_init', 'pv_buf_ptr', 'pv_buf_cap', 'pv_out_ptr', 'pv_out_len', 'pv_verify_aospkg2'];\n"
+       "  const eBody = [expNames.length, ...expNames.flatMap((nm, i) => [...encNm(nm), i === 0 ? 2 : 0, 0])];\n"
+       "  return new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...sec(5, mBody), ...sec(7, eBody)]);\n"
+       "};\n"
+       "assert.equal(validateVerifierWasmZeroImports(mkVerifierWasm(1, 16, 1025)).ok, false, 'verifier mem max > 1024 must fail');\n"
+       "assert.equal(validateVerifierWasmZeroImports(mkVerifierWasm(1, 32, 16)).ok, false, 'verifier mem min > max must fail');\n"
+       "assert.equal(validateVerifierWasmZeroImports(mkVerifierWasm(0, 1025)).ok, false, 'verifier mem flags=0 min > 1024 must fail');\n"
+       "assert.equal(validateVerifierWasmZeroImports(mkVerifierWasm(0, 1024)).ok, true, 'verifier mem flags=0 min == 1024 must pass');\n"
+       "{ const pM = new Uint8Array(fs.readFileSync(negDir + '/abi_exp_mem_ok.aospkg2'));\n"
+       "  const rM = await br.verifyPackageBytes(pM, ancOk);\n"
+       "  assert.equal(rM.ok, true, 'memory re-export must pass: ' + JSON.stringify(rM)); }\n"
+       "console.log('[PASS] desktop_store_bridge: positive + 24 single-defect Wasm ABI + anchor/stream/alias/fence/R314 checks verified');\n"))
 
 ;; Main test runner: compile pkg_verify_wasm, run build_store_pkg, and run Node v24 E2E assertions.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
