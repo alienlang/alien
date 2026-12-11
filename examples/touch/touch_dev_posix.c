@@ -1409,10 +1409,11 @@ static uint8_t *read_small_file(const char *path, size_t max_bytes, size_t *out_
 
 static void http_send_all(int fd, const char *status, const char *ctype,
                           const uint8_t *body, size_t body_len) {
-    char hdr[384];
+    char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                     "Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                      status, ctype, body_len);
     if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
     size_t off = 0;
@@ -1431,28 +1432,93 @@ static void http_send_all(int fd, const char *status, const char *ctype,
     }
 }
 
+static bool ascii_ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool is_loopback_host_val(const char *s, size_t n) {
+    if (n == 0) return false;
+    size_t host_len = 0;
+    if (n >= 9 && memcmp(s, "127.0.0.1", 9) == 0) host_len = 9;
+    else if (n >= 9 && ascii_ieq_n(s, "localhost", 9)) host_len = 9;
+    else if (n >= 5 && memcmp(s, "[::1]", 5) == 0) host_len = 5;
+    else return false;
+    if (host_len == n) return true;
+    if (s[host_len] != ':' || host_len + 1 >= n || n - (host_len + 1) > 5) return false;
+    for (size_t i = host_len + 1; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+/* Fail-closed Host (anti-DNS-rebinding) + Origin/Sec-Fetch-Site (anti-CSRF) check. */
+static bool validate_devtools_headers(const char *req, size_t hdr_len, bool is_post) {
+    bool saw_host = false;
+    const char *p = strstr(req, "\r\n");
+    if (!p) return false;
+    const char *end = req + hdr_len;
+    p += 2;
+    while (p < end) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol == p || eol > end) break;
+        const char *colon = (const char *)memchr(p, ':', (size_t)(eol - p));
+        if (!colon) return false;
+        size_t klen = (size_t)(colon - p);
+        const char *v = colon + 1;
+        while (v < eol && (*v == ' ' || *v == '\t')) v++;
+        const char *ve = eol;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        size_t vlen = (size_t)(ve - v);
+        if (klen == 4 && ascii_ieq_n(p, "host", 4)) {
+            if (saw_host || !is_loopback_host_val(v, vlen)) return false;
+            saw_host = true;
+        } else if (is_post && klen == 6 && ascii_ieq_n(p, "origin", 6)) {
+            if (vlen <= 7 || !ascii_ieq_n(v, "http://", 7) ||
+                !is_loopback_host_val(v + 7, vlen - 7)) return false;
+        } else if (is_post && klen == 14 && ascii_ieq_n(p, "sec-fetch-site", 14)) {
+            if (!((vlen == 11 && ascii_ieq_n(v, "same-origin", 11)) ||
+                  (vlen == 4 && ascii_ieq_n(v, "none", 4)))) return false;
+        }
+        p = eol + 2;
+    }
+    return saw_host;
+}
+
 static void handle_devtools_client(int cfd, const char *html_path, const char *json_path) {
     struct timeval tv;
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char req[1024];
+    char req[4096];
     size_t got = 0;
-    bool got_line = false;
+    const char *hdr_end = NULL;
     while (got < sizeof(req) - 1U) {
         ssize_t r = recv(cfd, req + got, sizeof(req) - 1U - got, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         got += (size_t)r;
         req[got] = '\0';
-        if (strstr(req, "\r\n") != NULL) {
-            got_line = true;
-            break;
-        }
+        hdr_end = strstr(req, "\r\n\r\n");
+        if (hdr_end != NULL) break;
     }
-    if (!got_line) return;
-    req[got] = '\0';
+    if (!hdr_end) {
+        const char *e = "bad request\n";
+        http_send_all(cfd, "400 Bad Request", "text/plain", (const uint8_t *)e, strlen(e));
+        return;
+    }
+    bool is_post = (strncmp(req, "POST ", 5) == 0);
+    if (!validate_devtools_headers(req, (size_t)(hdr_end - req) + 2U, is_post)) {
+        const char *e = "forbidden\n";
+        http_send_all(cfd, "403 Forbidden", "text/plain", (const uint8_t *)e, strlen(e));
+        return;
+    }
     if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html ", 16) == 0) {
         size_t len = 0;
         uint8_t *b = read_small_file(html_path, 4U * 1024U * 1024U, &len);

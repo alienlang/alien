@@ -4,13 +4,15 @@
 //
 // Zero external dependencies; zero DOM HTML sinks (createElement/textContent only).
 
-import { DesktopStoreBridge, copyPrivateBytes } from './desktop_store_bridge.mjs';
+import { DesktopStoreBridge, copyPrivateBytes, sha256Hex } from './desktop_store_bridge.mjs';
 import { validateWorkerWasmSchema } from './desktop_worker.mjs';
 import {
   MediaSlotController, DesktopAdspObserver,
   SENSOR_CAMERA, SENSOR_MIC, SLOT_IDLE, SLOT_ACTIVE,
 } from './desktop_media_bridge.mjs';
 import { mountAudioMonitorPanel } from './desktop_audio_monitor_ui.mjs';
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
 export const WM_SNAP_NONE = 0;
 export const WM_SNAP_LEFT = 1;
@@ -206,6 +208,7 @@ export class DesktopV2Shell {
     this.storeWorkers = new Map();
     this.storeWasmCache = new Map();
     this._dom = null;
+    this._pendingStoreConfirmResolve = null;
     this._winListeners = null;
     this._termLines = TERM_DEFAULT_LINES.slice();
     this._termRestarts = [];
@@ -629,6 +632,18 @@ export class DesktopV2Shell {
     }
   }
 
+  _isTrustedClick(ev) {
+    if (ev?.isTrusted === true) return true;
+    if (this.shim?.input && typeof this.shim.input.droppedUntrusted === 'number') {
+      this.shim.input.droppedUntrusted++;
+    }
+    return false;
+  }
+
+  _isFenced() {
+    return Boolean(!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo);
+  }
+
   _execCtrl(op, args, extra = {}) {
     if (!this.shim || !this.shim.kernel) return { ok: false, code: 'ERR_STATE', detail: 'no kernel' };
     const r = this.shim._guardKernel(() => this.shim.kernel.execHostCtrl({ op, args, ...extra }));
@@ -789,12 +804,18 @@ export class DesktopV2Shell {
 
   // Full lazy hybrid-verified AlienStore install pipeline (verify -> stage -> explicit consent -> commit -> real worker -> finalize).
   async installPackageBytes(rawPkgBytes, anchorObjOrStr, opts = {}) {
+    let pkgBytes;
+    try {
+      pkgBytes = copyPrivateBytes(rawPkgBytes, MAX_STAGE_BYTES);
+    } catch (e) {
+      return { ok: false, stage: 'wire', code: e?.code || 'ERR_ARG', detail: String(e?.message || e) };
+    }
     const bridge = this.ensureStoreBridge(opts);
-    const report = await bridge.verifyPackageBytes(rawPkgBytes, anchorObjOrStr);
+    const report = await bridge.verifyPackageBytes(pkgBytes, anchorObjOrStr);
     if (!report || !report.ok) {
       return { ok: false, stage: 'verify', code: report?.code || 'ERR_VERIFY', report };
     }
-    const wire = splitAospkg2Wire(rawPkgBytes);
+    const wire = splitAospkg2Wire(pkgBytes);
     if (!wire.ok) return { ok: false, stage: 'wire', code: wire.code, detail: wire.detail };
     const stg = this.stageWireBytes(wire.manifestBytes, wire.wasmBytes, report);
     if (!stg || !stg.ok) return { ok: false, stage: 'stage', code: stg?.code || 'ERR_PERM', res: stg };
@@ -866,11 +887,15 @@ export class DesktopV2Shell {
     return this._execCtrl('ui_store_relaunch', [appId]);
   }
 
-  // Full relaunch flow: mint token -> boot verified TC1 Worker -> finalize full 6-field launch tuple.
+  // Full relaunch flow: mint token -> SHA-256 verify bytes -> boot verified TC1 Worker -> finalize full 6-field launch tuple.
   async relaunchAndBootStoreApp(appId, opts = {}) {
+    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
     const rel = this.relaunchStoreApp(appId);
     if (!rel || !rel.ok || !rel.launch_token) return { ok: false, stage: 'relaunch', code: rel?.code || 'ERR_STATE', res: rel };
     const tok = rel.launch_token;
+    if (typeof tok.wasm_sha256 !== 'string' || !HEX64_RE.test(tok.wasm_sha256)) {
+      return { ok: false, stage: 'verify', code: 'ERR_INTEGRITY', detail: 'invalid token wasm_sha256' };
+    }
     let wasmBytes = this.storeWasmCache.get(appId) || null;
     if (!wasmBytes && typeof opts.loadAppWasmBytes === 'function') wasmBytes = await opts.loadAppWasmBytes(appId);
     if (!wasmBytes && typeof fetch === 'function') {
@@ -878,12 +903,28 @@ export class DesktopV2Shell {
       const resp = await fetch(`./${sd.wasm_file || 'alien_calc.wasm'}`);
       if (resp.ok) wasmBytes = new Uint8Array(await resp.arrayBuffer());
     }
+    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
     if (!wasmBytes) return { ok: false, stage: 'worker', code: 'ERR_STATE', detail: 'app wasm bytes unavailable' };
+    let cleanBytes;
+    try {
+      cleanBytes = copyPrivateBytes(wasmBytes, MAX_STAGE_BYTES);
+    } catch (e) {
+      return { ok: false, stage: 'verify', code: e?.code || 'ERR_ARG', detail: String(e?.message || e) };
+    }
+    const actualSha = await sha256Hex(cleanBytes);
+    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
+    if (actualSha !== tok.wasm_sha256) {
+      return { ok: false, stage: 'verify', code: 'ERR_INTEGRITY', detail: 'relaunched store wasm SHA-256 mismatch' };
+    }
     const launchFn = typeof opts.launchWorker === 'function' ? opts.launchWorker : (wb, t) => this._launchVerifiedStoreWorker(wb, t);
-    const wres = await launchFn(wasmBytes, tok);
+    const wres = await launchFn(cleanBytes, tok);
+    if (this._isFenced()) {
+      if (wres?.worker && typeof wres.worker.terminate === 'function') { try { wres.worker.terminate(); } catch (_) {} }
+      return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
+    }
     if (!wres || !wres.ok) return { ok: false, stage: 'worker', code: wres?.code || 'ERR_WASM_ABI', worker: wres };
     const fin = this._execCtrl('ui_store_relaunch', [
-      'finalize', tok.token_id, tok.wasm_sha256,
+      'finalize', tok.token_id, actualSha,
       tok.boot_id, tok.session_fence_gen, tok.reg_rev, tok.dom, tok.endpoint_gen,
     ]);
     if (!fin || !fin.ok) {
@@ -891,7 +932,7 @@ export class DesktopV2Shell {
       return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
     }
     if (wres.worker) this.storeWorkers.set(appId, wres.worker);
-    this.storeWasmCache.set(appId, copyPrivateBytes(wasmBytes));
+    this.storeWasmCache.set(appId, cleanBytes);
     return { ok: true, relaunch: rel, published: fin, worker: wres };
   }
 
@@ -916,6 +957,11 @@ export class DesktopV2Shell {
       if (w && typeof w.terminate === 'function') { try { w.terminate(); } catch (_) {} }
     }
     this.storeWorkers.clear();
+    if (this._pendingStoreConfirmResolve) {
+      const res = this._pendingStoreConfirmResolve;
+      this._pendingStoreConfirmResolve = null;
+      try { res(false); } catch (_) {}
+    }
     this._lastAdspMeter = null;
     this.adspObserver?.disconnect();
     this._clearTermState();
@@ -936,6 +982,7 @@ export class DesktopV2Shell {
   }
 
   _openPasteModal() {
+    if (this._isFenced()) return { ok: false, code: 'ERR_LOCKED' };
     this.shim?.tickHost?.();
     const pr = this.clipPastePrompt();
     if (!this._dom || !this._dom.drawer) return pr;
@@ -947,13 +994,19 @@ export class DesktopV2Shell {
     const row = el(doc, 'div', null, 'v2-modal-actions');
     const btnOk = el(doc, 'button', 'Confirm Paste', 'v2-btn-confirm');
     const btnNo = el(doc, 'button', 'Cancel', 'v2-btn-cancel');
-    btnOk.addEventListener('click', () => {
+    btnOk.addEventListener('click', (ev) => {
+      if (!this._isTrustedClick(ev) || this._isFenced()) return;
       this.shim?.tickHost?.();
       const mr = this.clipGrantMint(true);
       if (mr && mr.code === 'ERR_TOO_EARLY') return;
       this._dom.drawer.hidden = true;
     });
-    btnNo.addEventListener('click', () => { this.shim?.tickHost?.(); this.clipGrantMint(false); this._dom.drawer.hidden = true; });
+    btnNo.addEventListener('click', (ev) => {
+      if (!this._isTrustedClick(ev)) return;
+      this.shim?.tickHost?.();
+      this.clipGrantMint(false);
+      this._dom.drawer.hidden = true;
+    });
     row.appendChild(btnOk);
     row.appendChild(btnNo);
     this._dom.drawer.appendChild(row);
@@ -962,9 +1015,23 @@ export class DesktopV2Shell {
   }
 
   _promptStoreConfirm(report, stg) {
+    if (this._pendingStoreConfirmResolve) {
+      const prev = this._pendingStoreConfirmResolve;
+      this._pendingStoreConfirmResolve = null;
+      try { prev(false); } catch (_) {}
+    }
     return new Promise((resolve) => {
       const doc = this._dom?.doc;
-      if (!doc || !this._dom?.drawer) { resolve(false); return; }
+      if (!doc || !this._dom?.drawer || this._isFenced()) { resolve(false); return; }
+      let settled = false;
+      const finish = (allow) => {
+        if (settled) return;
+        settled = true;
+        if (this._pendingStoreConfirmResolve === finish) this._pendingStoreConfirmResolve = null;
+        if (this._dom?.drawer) this._dom.drawer.hidden = true;
+        resolve(allow);
+      };
+      this._pendingStoreConfirmResolve = finish;
       this._clearDrawer();
       this._dom.drawer.hidden = false;
       this._dom.drawer.appendChild(el(doc, 'div', `TCB Install Consent: ${report.app_name || report.app_id}`, 'v2-modal-title'));
@@ -974,14 +1041,18 @@ export class DesktopV2Shell {
       const btnNo = el(doc, 'button', 'Deny', 'v2-btn-cancel');
       const pres = this.storePresent();
       const presMs = pres?.presented_ms || 0;
-      btnOk.addEventListener('click', () => {
+      btnOk.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
         this.shim?.tickHost?.();
         const now = this.shim?.kernel?._lastNowMs || 0;
         if (presMs > 0 && now - presMs < 400) return;
-        this._dom.drawer.hidden = true;
-        resolve(true);
+        finish(true);
       });
-      btnNo.addEventListener('click', () => { this.shim?.tickHost?.(); this._dom.drawer.hidden = true; resolve(false); });
+      btnNo.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev)) return;
+        this.shim?.tickHost?.();
+        finish(false);
+      });
       row.appendChild(btnOk);
       row.appendChild(btnNo);
       this._dom.drawer.appendChild(row);
@@ -989,13 +1060,13 @@ export class DesktopV2Shell {
   }
 
   async _installCatalogDemoApp() {
-    if (typeof fetch !== 'function') return { ok: false, code: 'ERR_STATE' };
+    if (typeof fetch !== 'function' || this._isFenced()) return { ok: false, code: 'ERR_STATE' };
     const sd = this.shim?.manifest?.store_demo || {};
     const [pr, ar] = await Promise.all([
       fetch(`./${sd.pkg_file || 'alien_calc.aospkg2'}`),
       fetch(`./${sd.anchor_file || 'store_anchor.json'}`),
     ]);
-    if (!pr.ok || !ar.ok) return { ok: false, code: 'ERR_STATE' };
+    if (!pr.ok || !ar.ok || this._isFenced()) return { ok: false, code: 'ERR_STATE' };
     const pkgBytes = new Uint8Array(await pr.arrayBuffer());
     const ancText = await ar.text();
     const res = await this.installPackageBytes(pkgBytes, ancText, {
@@ -1019,16 +1090,23 @@ export class DesktopV2Shell {
     const actions = el(doc, 'div', null, 'v2-modal-actions');
     if (!installed) {
       const btnInst = el(doc, 'button', 'Install AlienCalc', 'v2-btn-confirm');
-      btnInst.addEventListener('click', () => {
+      btnInst.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
         if (typeof this.opts.onStoreInstallClick === 'function') this.opts.onStoreInstallClick('org.alien.calc');
         else this._installCatalogDemoApp().catch(() => {});
       });
       actions.appendChild(btnInst);
     } else {
       const btnRun = el(doc, 'button', 'Launch', 'v2-btn-confirm');
-      btnRun.addEventListener('click', () => { this.relaunchAndBootStoreApp('org.alien.calc').then(() => this.renderStoreCatalog()).catch(() => {}); });
+      btnRun.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
+        this.relaunchAndBootStoreApp('org.alien.calc').then(() => this.renderStoreCatalog()).catch(() => {});
+      });
       const btnUn = el(doc, 'button', 'Uninstall', 'v2-btn-cancel');
-      btnUn.addEventListener('click', () => { this.uninstallStoreApp('org.alien.calc'); this.renderStoreCatalog(); });
+      btnUn.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
+        this.uninstallStoreApp('org.alien.calc'); this.renderStoreCatalog();
+      });
       actions.appendChild(btnRun);
       actions.appendChild(btnUn);
     }
@@ -1108,10 +1186,14 @@ export class DesktopV2Shell {
       audioPanel.appendChild(ctrlRow);
     }
     if (this._dom.btnPaste) {
-      this._dom.btnPaste.addEventListener('click', () => { this._openPasteModal(); });
+      this._dom.btnPaste.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
+        this._openPasteModal();
+      });
     }
     if (this._dom.btnStore && this._dom.drawer) {
-      this._dom.btnStore.addEventListener('click', () => {
+      this._dom.btnStore.addEventListener('click', (ev) => {
+        if (!this._isTrustedClick(ev) || this._isFenced()) return;
         const show = this._dom.drawer.hidden;
         this._dom.drawer.hidden = !show;
         if (show) this.renderStoreCatalog();

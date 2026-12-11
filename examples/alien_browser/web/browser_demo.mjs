@@ -682,9 +682,13 @@ export class AlienWasm {
   }
 
   lastError() {
-    const p = Number(this.e.alien_last_error ? this.e.alien_last_error() : 0);
-    if (!p) return "";
-    const u = new Uint8Array(this.e.memory.buffer, p, 4096);
+    const raw = Number(this.e.alien_last_error ? this.e.alien_last_error() : 0);
+    if (!Number.isFinite(raw) || raw === 0) return "";
+    const base = raw >>> 0;
+    const buf = this.e.memory.buffer;
+    if (base >= buf.byteLength) return "";
+    const maxLen = Math.min(4096, buf.byteLength - base);
+    const u = new Uint8Array(buf, base, maxLen);
     let n = 0;
     while (n < u.length && u[n]) n++;
     return TD.decode(u.subarray(0, n));
@@ -772,15 +776,21 @@ export class AlienWasm {
         return null;
       }
     }
-    if (n < 0) return null;
-    return new Uint8Array(this.e.memory.buffer, slot.ptr, n).slice();
+    if (n < 0 || n > slot.cap) return null;
+    const base = slot.ptr >>> 0;
+    const buf = this.e.memory.buffer;
+    if (base + n > buf.byteLength) return null;
+    return new Uint8Array(buf, base, n).slice();
   }
 
   callJson(fnName, args, retry = true) {
     const r = this.call(fnName, args, this.json, 256 * 1024, retry);
-    if (r.n < 0) return null;
+    if (r.n < 0 || r.n > this.json.cap) return null;
+    const base = this.json.ptr >>> 0;
+    const buf = this.e.memory.buffer;
+    if (base + r.n > buf.byteLength) return null;
     try {
-      return JSON.parse(TD.decode(new Uint8Array(this.e.memory.buffer, this.json.ptr, r.n)));
+      return JSON.parse(TD.decode(new Uint8Array(buf, base, r.n)));
     } catch {
       return null;
     }
@@ -4854,7 +4864,16 @@ async function boot() {
   // ----- inspector -----
 
   function card(label, value) {
-    return `<div class="dt-card"><b title="${escapeHtml(value)}">${escapeHtml(value)}</b><span>${escapeHtml(label)}</span></div>`;
+    const div = document.createElement("div");
+    div.className = "dt-card";
+    const b = document.createElement("b");
+    const vStr = String(value);
+    b.title = vStr;
+    b.textContent = vStr;
+    const sp = document.createElement("span");
+    sp.textContent = String(label);
+    div.append(b, sp);
+    return div;
   }
 
   function frameStats() {
@@ -4968,14 +4987,14 @@ async function boot() {
       const meta = W.callJson("browser_web_meta_json", []) || {};
       const dt = meta.devtools || {};
       const sec = dt.security || {};
-      $("dt-cards").innerHTML = [
+      $("dt-cards").replaceChildren(
         card("boxes", meta.boxes ?? "-"),
         card("hit targets", dt.hit_targets ?? "-"),
         card("scripts ran / skipped", `${meta.scripts_ran ?? 0} / ${meta.scripts_skipped ?? 0}`),
         card("images / controls", `${meta.imgCount ?? 0} / ${meta.controlCount ?? 0}`),
         card("content height", `${meta.content_h ?? 0}px`),
         card("last frame", `${S.lastFrameMs.toFixed(2)} ms`),
-      ].join("");
+      );
       const logs = meta.console_logs || [];
       $("dt-console").textContent = logs.length ? logs.join("\n") : "(no console output)";
       tierPill.textContent = d.kind === "pdf" ? "Zero-Cap PDF" : `Tier ${sec.tier ?? "-"}`;
@@ -4993,14 +5012,14 @@ async function boot() {
       const TW = W.e.browser_audit_aml_json ? W : mediaWasm;
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
       const rep = (TW && TW.e.browser_audit_aml_json) ? (TW.withStrings([src], (s) => TW.callJson("browser_audit_aml_json", s)) || { ok: false }) : { ok: false, error: "Loading AML Studio..." };
-      $("dt-cards").innerHTML = [
+      $("dt-cards").replaceChildren(
         card("risk tier", rep.risk_tier ?? "-"),
         card("findings", (rep.findings || []).length),
         card("state n", S.stateN),
         card("AML bytes", rep.aml_bytes ?? src.length),
         card("AMLB bytes", rep.amlb_bytes ?? "-"),
         card("last frame", `${S.lastFrameMs.toFixed(2)} ms`),
-      ].join("");
+      );
       $("dt-console").textContent = (rep.findings || []).map((f) => `${f.code}: ${f.detail}`).join("\n") || (rep.error || "(no findings)");
       tierPill.textContent = rep.ok ? `Tier ${rep.risk_tier}` : "Blocked";
       tierPill.className = rep.ok ? "pill ok" : "pill err";

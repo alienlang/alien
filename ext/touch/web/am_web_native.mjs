@@ -1,6 +1,6 @@
 import { isKindId, parseNativePayload, utf8Len } from "./am_web_codec.mjs";
 const STR = String.raw`"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"`;
-const W = "[ \t\n\r]*", PAIR = STR + W + ":" + W + STR, LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const W = "[ \t\n\r]*", PAIR = STR + W + ":" + W + STR, LONE = /\0|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const FLAT = new RegExp(`^${W}\\{${W}(?:${PAIR}(?:${W},${W}${PAIR})*)?${W}\\}${W}$`), TOK = new RegExp(`${W}(${STR})${W}:${W}(${STR})${W}[,}]`, "y");
 export function scanFlatJson(s) {
 if (!FLAT.test(s)) return null;
