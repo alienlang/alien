@@ -213,9 +213,40 @@
          (bad1 (match (sm/sql-exec-snap snap "DROP TABLE users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
          (bad2 (match (sm/sql-exec-snap snap "SELECT x FROM nope" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 2)) (_ nil)))
          (bad3 (match (sm/sql-exec-snap snap "SELECT nope FROM users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 3)) (_ nil)))
-         (bad4 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE tier = 'unterminated" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil))))
+         (bad4 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE tier = 'unterminated" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         ;; 8. Regression checks: mixed SELECT *, col fails closed; injective GROUP BY key; i61 literal & SUM overflow;
+         ;;    invalid WHERE op; trailing tokens after semicolon; non-positive max-rows budget.
+         (star-mix-err
+           (match (sm/sql-exec-snap snap "SELECT *, id FROM users ORDER BY id ASC LIMIT 1" 1000)
+             ((res/Err e) (fx= (sm/sql-err-code e) 5))
+             (_ nil)))
+         (sep (bytes-byte 31))
+         (gb-no-coll
+           (let* ((rc1 (vec (dbt/DbText (cat "x" sep "T:y")) (dbt/DbText "z")))
+                  (rc2 (vec (dbt/DbText "x") (dbt/DbText (cat "y" sep "T:z"))))
+                  (grs (sm/group-rows-multi (list rc1 rc2) (list 0 1) (list (sm/SqlAggCount -1)))))
+             (fx= (len grs) 2)))
+         (sum-ovf-ok
+           (let* ((bigs (list (vec (dbt/DbInt 1000000000000000000)) (vec (dbt/DbInt 1000000000000000000))))
+                  (grs (sm/group-rows-multi bigs nil (list (sm/SqlAggSum 0)))))
+             (match (vec-ref (sm/sqlgrouprow-aggs (car grs)) 0)
+               ((dbt/DbReal f) (f64= f 2.0e18))
+               (_ nil))))
+         (bad-ovf-lit (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id > 9999999999999999999" 1000)
+                        ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (bad-ovf-lim (match (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 99999999999999999999" 1000)
+                        ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (i61-min-ok (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id > -1152921504606846976" 1000)
+                       ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 3)) (_ nil)))
+         (bad-op (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE id == 1" 1000)
+                   ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad-semi (match (sm/sql-exec-snap snap "SELECT id FROM users; DROP TABLE users" 1000)
+                     ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad-budget (match (sm/sql-exec-snap snap "SELECT id FROM users" 0)
+                       ((res/Err e) (fx= (sm/sql-err-code e) 4)) (_ nil))))
     (and j-ok q1-ok q2-ok q3-ok q-rev-ok q-agg-only-ok bad-ungrouped null-eq-0 null-is-1 null-isnot-0
-         bad1 bad2 bad3 bad4)))
+         bad1 bad2 bad3 bad4 star-mix-err gb-no-coll sum-ovf-ok bad-ovf-lit bad-ovf-lim i61-min-ok
+         bad-op bad-semi bad-budget)))
 
 ;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
 (def- g3-sql-hardening () -> bool

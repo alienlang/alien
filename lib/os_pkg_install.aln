@@ -405,7 +405,20 @@
       (if (res/err-p gr) (vec br1 hws agg (res/Err (res/err-err gr)))
         (commit-reg-post-gate br1 b hws agg reg1 persist-reg))))
 
-  ;; Phase 2 of dynamic install: reserve dom_hwm (or gate in-place update), burn P8 consent, check Root 11/12/13, commit.
+  ;; Shared Root 13 predicate: static preflight (ceil-ok=1, before reserve/consent) and final post-consent gate.
+  (def- install-r13-ok-p ((am bc/AppManifest) (row (? PkgRegRow)) (n-store i64) (thr-store i64)
+                          (n-pub i64) (pub-thr i64) (pub-pres i64) (pub-eq i64) (rot-ok i64)
+                          (os-svn i64) (tier-code i64) (arch-bit i64) (ceil-ok i64) (install-classes i64)) -> bool
+    (let ((has-pin (if (and (not (null row)) (fx> (len (pkgregrow-pub-pin row)) 0)
+                            (not (equal (pkgregrow-pub-pin row) (bc/bpk-zero32)))) 1 0)))
+      (ba/os-ba-install-admit-core
+        (bc/appmanifest-sig-policy am) n-store thr-store n-pub (if (fx= pub-pres 1) pub-thr 0)
+        (if (null row) 0 1) (if (null row) 0 (pkgregrow-state row)) (if (null row) 0 (pkgregrow-class row))
+        has-pin pub-pres pub-eq rot-ok (bc/appmanifest-app-svn am) (if (null row) 0 (pkgregrow-app-svn row))
+        4294967295 (bc/appmanifest-min-os-svn am) os-svn tier-code (bc/appmanifest-tier-mask am)
+        arch-bit (entries-mask (bc/appmanifest-entries am) 0) ceil-ok (bc/appmanifest-trust-class am) install-classes)))
+
+  ;; Phase 2 of dynamic install: static Root 13 preflight, then reserve dom_hwm (or gate in-place update), burn P8 consent, check Root 11/12/13, commit.
   (def- install-reserve-and-commit ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
                                     (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord) (reg PkgRegistry)
                                     (am bc/AppManifest) (a-dig str) (pkg AosaInstallPkg) (row (? PkgRegRow))
@@ -415,57 +428,52 @@
                                     (ceils InstallCeilings) (consent InstallConsentPort)
                                     (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
     (let* ((aid (bc/appmanifest-app-id am))
-           (has-row (if (null row) 0 1)) (row-st (if (null row) 0 (pkgregrow-state row)))
-           (row-cls (if (null row) 0 (pkgregrow-class row))) (prev-pin (if (null row) "" (pkgregrow-pub-pin row)))
-           (app-flr (if (null row) 0 (pkgregrow-app-svn row)))
+           (r13-pre (install-r13-ok-p am row n-store thr-store n-pub (aosainstallpkg-pub-thr pkg)
+                                      pub-pres pub-eq rot-ok os-svn tier-code arch-bit 1 install-classes))
            (cand-dom (if (or need-new-dom (null row)) (m5sm/m5-pkg-reserve-next-hwm (pkgregistry-dom-hwm reg) 0) (pkgregrow-dom-id row)))
            (dom-ok (if need-new-dom (and (fx> cand-dom 0) (ba/os-ba-dom-alloc-ok cand-dom (pkgregistry-dom-hwm reg))) t)))
-      (if (not dom-ok)
-        (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "Root 15 dom_hwm exhausted")))
-        (let* ((resv-step
-                 (if need-new-dom
-                   (commit-reg-anchored br adm-cap init-gen b hws agg
-                                        (make-pkgregistry (pkgregistry-store-uuid reg) (fx+ (pkgregistry-gen reg) 1) cand-dom (pkgregistry-rows reg))
-                                        persist-reg)
-                   ;; In-place update: STILL verify KS-OP-ADMIN-PKG BEFORE consuming P8 consent!
-                   (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
-                          (br-g (car g)) (gr (cdr (cdr g))))
-                     (if (res/err-p gr) (vec br-g hws agg (res/Err (res/err-err gr))) (vec br-g hws agg (res/Ok reg))))))
-               (br-r (at resv-step 0)) (hws-r (at resv-step 1)) (agg-r (at resv-step 2)) (rr (at resv-step 3)))
-          (if (res/err-p rr)
-            (vec br-r hws-r agg-r reg (res/Err (res/err-err rr)))
-            (let* ((reg-resv (res/ok-val rr))
-                   (g-dig (c/sha256 (cat "GRANT|" aid "|" (str cand-dom) "|" a-dig "|" (str (bc/appmanifest-trust-class am)) "|"
-                                         (str (installceilings-fs-ops ceils)) "|" (str (installceilings-fs-consent-ops ceils)) "|"
-                                         (str (installceilings-fs-sinks ceils)) "|" (str (installceilings-fs-consent-sinks ceils)) "|"
-                                         (str (installceilings-net-ops ceils)) "|" (installceilings-net-allowed-host ceils) "|"
-                                         (installceilings-net-allowed-path ceils))))
-                   (con-r ((installconsentport-burn-consent consent) op-id cand-dom aid a-dig g-dig (bc/appmanifest-trust-class am))))
-              (if (or (res/err-p con-r) (fx< (vec-len (res/ok-val con-r)) 4))
-                (vec br-r hws-r agg-r reg-resv
-                     (res/Err (if (res/err-p con-r) (res/err-err con-r) (sys/os-err "ERR_ARG" "malformed consent receipt vector"))))
-                (let* ((cv (res/ok-val con-r)) (untr (if (fx= (bc/appmanifest-trust-class am) 8) 1 0))
-                       (fs-ok (check-fs-reqs-p (bc/appmanifest-fs am) ceils (at cv 1) (at cv 2) untr))
-                       (net-ok (check-net-reqs-p (bc/appmanifest-net am) ceils (at cv 3) untr))
-                       (r13 (ba/os-ba-install-admit-core
-                              (bc/appmanifest-sig-policy am) n-store thr-store n-pub (if (fx= pub-pres 1) (aosainstallpkg-pub-thr pkg) 0)
-                              has-row row-st row-cls (if (and (fx> (len prev-pin) 0) (not (equal prev-pin (bc/bpk-zero32)))) 1 0)
-                              pub-pres pub-eq rot-ok (bc/appmanifest-app-svn am) app-flr 4294967295
-                              (bc/appmanifest-min-os-svn am) os-svn tier-code (bc/appmanifest-tier-mask am)
-                              arch-bit (entries-mask (bc/appmanifest-entries am) 0) (if (and fs-ok net-ok) 1 0)
-                              (bc/appmanifest-trust-class am) install-classes)))
-                  (if (not r13)
-                    (vec br-r hws-r agg-r reg-resv (res/Err (sys/os-err "ERR_POLICY" "Root 13 os-ba-install-admit-core denied install")))
-                    (let* ((new-row (make-pkgregrow aid cand-dom (REG-INSTALLED) (bc/appmanifest-trust-class am)
-                                                    (bc/appmanifest-app-svn am) new-pin next-rot a-dig))
-                           (reg1 (make-pkgregistry (pkgregistry-store-uuid reg-resv) (fx+ (pkgregistry-gen reg-resv) 1)
-                                                   (pkgregistry-dom-hwm reg-resv) (put (pkgregistry-rows reg-resv) aid new-row)))
-                           (fin (if need-new-dom
-                                    (commit-reg-anchored br-r adm-cap init-gen b hws-r agg-r reg1 persist-reg)
-                                  (commit-reg-post-gate br-r b hws-r agg-r reg1 persist-reg))))
-                      (if (res/err-p (at fin 3))
-                        (vec (at fin 0) (at fin 1) (at fin 2) reg-resv (res/Err (res/err-err (at fin 3))))
-                        (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok new-row)))))))))))))
+      (cond
+        ((not r13-pre) (vec br hws agg reg (res/Err (sys/os-err "ERR_POLICY" "Root 13 static install preflight denied before reserve/consent"))))
+        ((not dom-ok) (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "Root 15 dom_hwm exhausted"))))
+        (t (let* ((resv-step
+                    (if need-new-dom
+                      (commit-reg-anchored br adm-cap init-gen b hws agg
+                                           (make-pkgregistry (pkgregistry-store-uuid reg) (fx+ (pkgregistry-gen reg) 1) cand-dom (pkgregistry-rows reg))
+                                           persist-reg)
+                      ;; In-place update: STILL verify KS-OP-ADMIN-PKG BEFORE consuming P8 consent!
+                      (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
+                             (br-g (car g)) (gr (cdr (cdr g))))
+                        (if (res/err-p gr) (vec br-g hws agg (res/Err (res/err-err gr))) (vec br-g hws agg (res/Ok reg))))))
+                  (br-r (at resv-step 0)) (hws-r (at resv-step 1)) (agg-r (at resv-step 2)) (rr (at resv-step 3)))
+             (if (res/err-p rr)
+               (vec br-r hws-r agg-r reg (res/Err (res/err-err rr)))
+               (let* ((reg-resv (res/ok-val rr))
+                      (g-dig (c/sha256 (cat "GRANT|" aid "|" (str cand-dom) "|" a-dig "|" (str (bc/appmanifest-trust-class am)) "|"
+                                            (str (installceilings-fs-ops ceils)) "|" (str (installceilings-fs-consent-ops ceils)) "|"
+                                            (str (installceilings-fs-sinks ceils)) "|" (str (installceilings-fs-consent-sinks ceils)) "|"
+                                            (str (installceilings-net-ops ceils)) "|" (installceilings-net-allowed-host ceils) "|"
+                                            (installceilings-net-allowed-path ceils))))
+                      (con-r ((installconsentport-burn-consent consent) op-id cand-dom aid a-dig g-dig (bc/appmanifest-trust-class am))))
+                 (if (or (res/err-p con-r) (fx< (vec-len (res/ok-val con-r)) 4))
+                   (vec br-r hws-r agg-r reg-resv
+                        (res/Err (if (res/err-p con-r) (res/err-err con-r) (sys/os-err "ERR_ARG" "malformed consent receipt vector"))))
+                   (let* ((cv (res/ok-val con-r)) (untr (if (fx= (bc/appmanifest-trust-class am) 8) 1 0))
+                          (fs-ok (check-fs-reqs-p (bc/appmanifest-fs am) ceils (at cv 1) (at cv 2) untr))
+                          (net-ok (check-net-reqs-p (bc/appmanifest-net am) ceils (at cv 3) untr))
+                          (r13 (install-r13-ok-p am row n-store thr-store n-pub (aosainstallpkg-pub-thr pkg)
+                                                 pub-pres pub-eq rot-ok os-svn tier-code arch-bit (if (and fs-ok net-ok) 1 0) install-classes)))
+                     (if (not r13)
+                       (vec br-r hws-r agg-r reg-resv (res/Err (sys/os-err "ERR_POLICY" "Root 13 os-ba-install-admit-core denied install")))
+                       (let* ((new-row (make-pkgregrow aid cand-dom (REG-INSTALLED) (bc/appmanifest-trust-class am)
+                                                       (bc/appmanifest-app-svn am) new-pin next-rot a-dig))
+                              (reg1 (make-pkgregistry (pkgregistry-store-uuid reg-resv) (fx+ (pkgregistry-gen reg-resv) 1)
+                                                      (pkgregistry-dom-hwm reg-resv) (put (pkgregistry-rows reg-resv) aid new-row)))
+                              (fin (if need-new-dom
+                                       (commit-reg-anchored br-r adm-cap init-gen b hws-r agg-r reg1 persist-reg)
+                                     (commit-reg-post-gate br-r b hws-r agg-r reg1 persist-reg))))
+                         (if (res/err-p (at fin 3))
+                           (vec (at fin 0) (at fin 1) (at fin 2) reg-resv (res/Err (res/err-err (at fin 3))))
+                           (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok new-row))))))))))))))
 
   ;; Verify framing, STORE/PUB signatures, BlobRef payloads and optional AOSPR1 rotation, then reserve and commit.
   (def pkg-install-admit-and-commit ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
@@ -532,7 +540,9 @@
                      ((fx= row-st (REG-REMOVING))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "cannot install while app is in REG-REMOVING (4)"))))
                      ((not blobs-ok) (vec br hws agg reg (res/Err (sys/os-err "ERR_DIGEST" "entry or resource BlobRef CID mismatch"))))
-                     ((and has-rot (res/err-p rot-r)) (vec br hws agg reg (res/Err (res/err-err rot-r))))
+                     ((and has-rot (or (fx= pub-pres 0) (res/err-p rot-r)))
+                      (vec br hws agg reg (res/Err (if (res/err-p rot-r) (res/err-err rot-r)
+                                                     (sys/os-err "ERR_POLICY" "AOSPR1 rotation requires sig_policy with PUBLISHER")))))
                      ((or (not (null (bc/appmanifest-ks am))) (not (null (bc/appmanifest-ipc am))) (not (null (bc/appmanifest-ui am))))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_POLICY" "AOSA1 ks/ipc/ui requests exceed install ceilings"))))
                      (t (install-reserve-and-commit

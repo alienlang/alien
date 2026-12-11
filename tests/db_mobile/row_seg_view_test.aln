@@ -520,11 +520,42 @@
              (match (rsv/row-seg-open-adms forged-seg)
                ((res/Err _) nil)
                ((res/Ok prb)
-                (res/err-p
-                  (vv/vblkresult-val
-                    (rsv/row-seg-encode-adms-ckpt-vcache
-                      adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (map) (map) (map))) fp 1 2 2 1 vc0))))))))
-    (and wal-eq base-ok big-ok)))
+                (and
+                  (res/err-p
+                    (vv/vblkresult-val
+                      (rsv/row-seg-encode-adms-ckpt-vcache
+                        adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (map) (map) (map))) fp 1 2 2 1 vc0)))
+                  ;; Merged path with 1 delta row MUST ALSO reject > MAX-ROW-BYTES base row!
+                  (res/err-p
+                    (vv/vblkresult-val
+                      (rsv/row-seg-encode-adms-ckpt-vcache
+                        adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (put (map) 2 r-p2) (map) (map)))
+                        fp 1 2 2 1 vc0))))))))
+         ;; Delta-chunks fast path MUST reject invalid DbVal (NaN) and misaligned slot PK!
+         (nan-f (f64/ 0.0 0.0))
+         (bad-r (mk-row1 1 nan-f nil "x" nil))
+         (bad-cv (vec-set (vec-make 64 nil) 1 bad-r))
+         (bad-chunk-nan
+           (res/err-p
+             (vv/vblkresult-val
+               (rsv/row-seg-encode-adms-ckpt-vcache
+                 adsc (list (rsv/make-ckpttablesrc 1 nil (put (map) 1 bad-r) (put (map) 0 bad-cv) (map)))
+                 fp 1 1 1 2 vc0))))
+         (bad-fp-hdr
+           (and
+             (res/err-p
+               (vv/vblkresult-val
+                 (rsv/row-seg-encode-adms-merged-vcache
+                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) "shortfp" 1 1 1 2 vc0)))
+             (res/err-p
+               (vv/vblkresult-val
+                 (rsv/row-seg-encode-adms-merged-vcache
+                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) fp 1 1 1 99 vc0)))
+             (res/err-p
+               (vv/vblkresult-val
+                 (rsv/row-seg-encode-adms-merged-vcache
+                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) fp 0 1 1 2 vc0))))))
+    (and wal-eq base-ok big-ok bad-chunk-nan bad-fp-hdr)))
 
 ;; Return 0 when all Wave 6 & M5 RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
