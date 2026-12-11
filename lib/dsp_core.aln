@@ -186,9 +186,12 @@
   (def dsp-db-to-amp ((db f64)) -> f64
     (dsp-pow10 (f64/ db 20.0)))
 
-  ;; Level in decibels of a linear amplitude: 20*log10(a), -inf for a <= 0.
+  ;; Level in decibels of a linear amplitude: 20*log10(a), -inf for a <= 0, NaN for NaN.
   (def dsp-amp-to-db ((a f64)) -> f64
-    (if (f64> a 0.0) (f64* 20.0 (dsp-log10 a)) (f64- 0.0 (dsp-inf))))
+    (cond
+      ((not (f64= a a)) a)
+      ((f64> a 0.0) (f64* 20.0 (dsp-log10 a)))
+      (t (f64- 0.0 (dsp-inf)))))
 
   ;; Normalized sinc sin(pi x)/(pi x) with sinc(0) = 1, evaluated like numpy.sinc.
   (def dsp-sinc ((x f64)) -> f64
@@ -236,9 +239,10 @@
         ((f64> ax 714.0) (dsp-inf))
         (t (let ((h (mp/exp (f64* 0.5 ax)))) (f64* h (f64* h (dsp-bessel-i0e ax))))))))
 
-  ;; Kaiser window shape parameter for a stopband attenuation of a dB (scipy.signal.kaiser_beta).
+  ;; Kaiser window shape parameter for a stopband attenuation of a dB (scipy.signal.kaiser_beta; NaN for NaN).
   (def dsp-kaiser-beta ((a f64)) -> f64
     (cond
+      ((not (f64= a a)) a)
       ((f64> a 50.0) (f64* 0.1102 (f64- a 8.7)))
       ((f64> a 21.0)
        (let ((d (f64- a 21.0))) (f64+ (f64* 0.5842 (mp/pow d 0.4)) (f64* 0.07886 d))))
