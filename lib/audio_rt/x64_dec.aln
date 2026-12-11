@@ -268,6 +268,46 @@
       ((fx= opc 34) (list (OP-VSHUF) (if (fx= w 1) 8 4) 1 0 1)) ;; vpinsrd/q
       (t nil)))
 
+  ;; Classify 256-bit (`VEX.L=1`) `map=1 (0F)` opcode (closed packed AVX/AVX2 whitelist; rejects scalar/MXCSR/vzeroupper).
+  (def- vex256-map1-class ((pp i64) (opc i64)) -> (list i64)
+    (cond
+      ((and (fx= opc 16) (fx= pp 0)) (list (OP-VMOV) 32 0 0 1))        ;; vmovups ymm load
+      ((and (fx= opc 17) (fx= pp 0)) (list (OP-VMOV) 32 0 1 0))        ;; vmovups ymm store
+      ((and (fx= opc 40) (or (fx= pp 0) (fx= pp 1))) (list (OP-VMOV) 32 0 0 1)) ;; vmovaps/apd ymm
+      ((and (fx= opc 41) (or (fx= pp 0) (fx= pp 1))) (list (OP-VMOV) 32 0 1 0))
+      ((and (fx= opc 111) (or (fx= pp 1) (fx= pp 2))) (list (OP-VMOV) 32 0 0 1)) ;; vmovdqa/dqu ymm
+      ((and (fx= opc 127) (or (fx= pp 1) (fx= pp 2))) (list (OP-VMOV) 32 0 1 0))
+      ;; Packed 256-bit FP arithmetic (strictly `pp in {0, 1}`; scalar `pp=2,3` rejected fail-closed)
+      ((and (or (fx= pp 0) (fx= pp 1))
+            (or (fx= opc 88) (fx= opc 92) (fx= opc 89) (fx= opc 94) (fx= opc 93) (fx= opc 95)
+                (fx= opc 81) (fx= opc 84) (fx= opc 87)))
+       (list (OP-VFP) 32 0 0 1))
+      ((and (fx= opc 194) (or (fx= pp 0) (fx= pp 1))) (list (OP-VCMP) 32 1 0 1)) ;; vcmpps/pd ymm
+      ;; Packed 256-bit AVX2 integer ALU
+      ((and (fx= pp 1)
+            (or (fx= opc 219) (fx= opc 223) (fx= opc 235) (fx= opc 239)
+                (fx= opc 254) (fx= opc 250) (fx= opc 118) (fx= opc 102)))
+       (list (OP-VINT) 32 0 0 1))
+      (t nil)))
+
+  ;; Classify 256-bit (`VEX.L=1`) `map=2 (0F38)` opcode (packed FMA3 + broadcastss/d only).
+  (def- vex256-map2-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+    (cond
+      ((or (not (fx= pp 1)) (not (fx= w 0))) nil)
+      ((or (fx= opc 152) (fx= opc 168) (fx= opc 184)) (list (OP-VFMA) 32 0 0 1)) ;; vfmadd{132,213,231}ps ymm
+      ((or (fx= opc 24) (fx= opc 88)) (list (OP-VSHUF) 4 0 0 1)) ;; vbroadcastss / vpbroadcastd ymm
+      (t nil)))
+
+  ;; Classify 256-bit (`VEX.L=1`) `map=3 (0F3A)` opcode (packed vblendv/vpermilps/vperm2f128/vpalignr/vblendps/vinsert/vextract).
+  (def- vex256-map3-class ((pp i64) (opc i64) (w i64)) -> (list i64)
+    (cond
+      ((or (not (fx= pp 1)) (not (fx= w 0))) nil)
+      ((or (fx= opc 74) (fx= opc 75)) (list (OP-VBLEND) 32 1 0 1)) ;; vblendvps/pd ymm
+      ((or (fx= opc 4) (fx= opc 6) (fx= opc 12) (fx= opc 15)) (list (OP-VSHUF) 32 1 0 1)) ;; vpermilps/vperm2f128/vblendps/vpalignr
+      ((fx= opc 24) (list (OP-VSHUF) 16 1 0 1)) ;; vinsertf128 ymm, ymm, xmm/m128, imm8
+      ((fx= opc 25) (list (OP-VSHUF) 16 1 1 0)) ;; vextractf128 xmm/m128, ymm, imm8
+      (t nil)))
+
   ;; Decode a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX instruction starting at `off`.
   (def- decode-vex ((bs str) (off i64) (lim i64) (mode i64)) -> (res/Result DecInsn str)
     (if (not (fx= mode (MODE-DIRECT)))
@@ -289,61 +329,71 @@
                   (vl (fxand (fxshr v2 2) 1))
                   (pp (fxand v2 3))
                   (opc-p (if is2 (fx+ off 2) (fx+ off 3)))
-                  (opc (byte bs opc-p)))
-             (if (not (fx= vl 0))
-               (res/Err (cat "x64_dec: 256-bit YMM VEX.L=1 instruction forbidden at " (str off)))
-               (let ((cls (cond
-                            ((fx= mp 1) (vex-map1-class pp opc w))
-                            ((fx= mp 2) (vex-map2-class pp opc w))
-                            ((fx= mp 3) (vex-map3-class pp opc w))
-                            (t nil))))
-                 (cond
-                   ((null cls)
-                    (res/Err (cat "x64_dec: disallowed VEX opcode map=" (str mp) " pp=" (str pp)
-                                  " opc=" (str opc) " at " (str off))))
-                   ((fx= (nth 0 cls) (OP-VZEROUPPER))
+                  (opc (byte bs opc-p))
+                  (cls
                     (cond
-                      ((and is2 (fx= vvvv 0) (fx= rx-r 0))
-                       (res/Ok (mk-insn off 3 (OP-VZEROUPPER) t t -1 -1 -1 0 -1 0 0 -1 opc)))
-                      ((and (not is2) (fx= vvvv 0) (fx= rx-r 0) (fx= rx-x 0) (fx= rx-b 0) (fx= w 0))
-                       (res/Ok (mk-insn off 4 (OP-VZEROUPPER) t t -1 -1 -1 0 -1 0 0 -1 opc)))
-                      (t (res/Err (cat "x64_dec: malformed vzeroupper at " (str off))))))
-                   (t
-                    (match (decode-modrm bs (fx+ opc-p 1) lim rx-r rx-x rx-b)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok m)
-                       (let* ((op0 (nth 0 cls))
-                              (wd0 (nth 1 cls))
-                              (wd (if (and (fx= mp 2) (fx= opc 24) (MemOp-is-mem m)) 4 wd0))
-                              (has-ib (fx= (nth 2 cls) 1))
-                              (st-p (fx= (nth 3 cls) 1))
-                              (p-end (if has-ib (fx+ (MemOp-next m) 1) (MemOp-next m))))
-                         (cond
-                           ((fx> p-end lim) (res/Err "x64_dec: truncated VEX imm8"))
-                           ((and (fx= op0 (OP-VLDMXCSR))
-                                 (or (not (MemOp-is-mem m)) (and (not (fx= (MemOp-reg-field m) 2))
-                                                                 (not (fx= (MemOp-reg-field m) 3)))))
-                            (res/Err (cat "x64_dec: invalid VEX 0F AE subop at " (str off))))
-                           ((and (fx= op0 (OP-VINT)) (fx= opc 114)
-                                 (or (MemOp-is-mem m) (not (fx= (MemOp-reg-field m) 4))))
-                            (res/Err (cat "x64_dec: invalid VEX 0F 72 subop or memory operand at " (str off))))
-                           ((and (fx= op0 (OP-VSHUF)) (fx= opc 197) (MemOp-is-mem m))
-                            (res/Err (cat "x64_dec: vpextrw 0F C5 forbids memory operand at " (str off))))
-                           (t
-                            (let* ((op (if (and (fx= op0 (OP-VLDMXCSR)) (fx= (MemOp-reg-field m) 3))
-                                         (OP-VSTMXCSR) op0))
-                                   (wr (and (MemOp-is-mem m) (or st-p (fx= op (OP-VSTMXCSR)))))
-                                   (ib (if has-ib (byte bs (MemOp-next m)) 0))
-                                   (dst (cond
-                                          ((fx= op (OP-VINT)) (if (fx= opc 114) vvvv (MemOp-reg-field m)))
-                                          ((and (fx= op (OP-VMOV)) st-p (not (MemOp-is-mem m))) (MemOp-rm-reg m))
-                                          ((fx= op (OP-VSHUF))
-                                           (if (fx= opc 22) (MemOp-rm-reg m) (MemOp-reg-field m)))
-                                          (t (MemOp-reg-field m))))
-                                   (s2 (if (MemOp-is-mem m) -1 (MemOp-rm-reg m))))
-                              (check-redzone
-                                (mk-mem-insn off p-end op t t dst vvvv s2 wd pp m wr ib opc)
-                                mode)))))))))))))))))
+                      ((fx= vl 0)
+                       (cond
+                         ((fx= mp 1) (vex-map1-class pp opc w))
+                         ((fx= mp 2) (vex-map2-class pp opc w))
+                         ((fx= mp 3) (vex-map3-class pp opc w))
+                         (t nil)))
+                      ((fx= mp 1) (vex256-map1-class pp opc))
+                      ((fx= mp 2) (vex256-map2-class pp opc w))
+                      ((fx= mp 3) (vex256-map3-class pp opc w))
+                      (t nil))))
+             (cond
+               ((null cls)
+                (res/Err (cat "x64_dec: disallowed VEX opcode map=" (str mp) " L=" (str vl) " pp=" (str pp)
+                              " opc=" (str opc) " at " (str off))))
+               ((fx= (nth 0 cls) (OP-VZEROUPPER))
+                (cond
+                  ((and is2 (fx= vvvv 0) (fx= rx-r 0))
+                   (res/Ok (mk-insn off 3 (OP-VZEROUPPER) t t -1 -1 -1 0 -1 0 0 -1 opc)))
+                  ((and (not is2) (fx= vvvv 0) (fx= rx-r 0) (fx= rx-x 0) (fx= rx-b 0) (fx= w 0))
+                   (res/Ok (mk-insn off 4 (OP-VZEROUPPER) t t -1 -1 -1 0 -1 0 0 -1 opc)))
+                  (t (res/Err (cat "x64_dec: malformed vzeroupper at " (str off))))))
+               ;; `#UD` guards for VEX instructions requiring `vvvv == 0` (`vbroadcastss/d`, `vpermilps`, `vextractf128`)
+               ((and (fx= vl 1) (not (fx= vvvv 0))
+                     (or (and (fx= mp 2) (or (fx= opc 24) (fx= opc 88)))
+                         (and (fx= mp 3) (or (fx= opc 4) (fx= opc 25)))))
+                (res/Err (cat "x64_dec: non-zero vvvv (#UD) on 256-bit VEX op at " (str off))))
+               (t
+                (match (decode-modrm bs (fx+ opc-p 1) lim rx-r rx-x rx-b)
+                  ((res/Err m) (res/Err m))
+                  ((res/Ok m)
+                   (let* ((op0 (nth 0 cls))
+                          (wd0 (nth 1 cls))
+                          (wd (if (and (fx= mp 2) (fx= opc 24) (MemOp-is-mem m)) 4 wd0))
+                          (has-ib (fx= (nth 2 cls) 1))
+                          (st-p (fx= (nth 3 cls) 1))
+                          (p-end (if has-ib (fx+ (MemOp-next m) 1) (MemOp-next m))))
+                     (cond
+                       ((fx> p-end lim) (res/Err "x64_dec: truncated VEX imm8"))
+                       ((and (fx= op0 (OP-VLDMXCSR))
+                             (or (not (MemOp-is-mem m)) (and (not (fx= (MemOp-reg-field m) 2))
+                                                             (not (fx= (MemOp-reg-field m) 3)))))
+                        (res/Err (cat "x64_dec: invalid VEX 0F AE subop at " (str off))))
+                       ((and (fx= op0 (OP-VINT)) (fx= opc 114)
+                             (or (MemOp-is-mem m) (not (fx= (MemOp-reg-field m) 4))))
+                        (res/Err (cat "x64_dec: invalid VEX 0F 72 subop or memory operand at " (str off))))
+                       ((and (fx= op0 (OP-VSHUF)) (fx= opc 197) (MemOp-is-mem m))
+                        (res/Err (cat "x64_dec: vpextrw 0F C5 forbids memory operand at " (str off))))
+                       (t
+                        (let* ((op (if (and (fx= op0 (OP-VLDMXCSR)) (fx= (MemOp-reg-field m) 3))
+                                     (OP-VSTMXCSR) op0))
+                               (wr (and (MemOp-is-mem m) (or st-p (fx= op (OP-VSTMXCSR)))))
+                               (ib (if has-ib (byte bs (MemOp-next m)) 0))
+                               (dst (cond
+                                      ((fx= op (OP-VINT)) (if (fx= opc 114) vvvv (MemOp-reg-field m)))
+                                      ((and (fx= op (OP-VMOV)) st-p (not (MemOp-is-mem m))) (MemOp-rm-reg m))
+                                      ((fx= op (OP-VSHUF))
+                                       (if (or (fx= opc 22) (and (fx= mp 3) (fx= opc 25))) (MemOp-rm-reg m) (MemOp-reg-field m)))
+                                      (t (MemOp-reg-field m))))
+                               (s2 (if (MemOp-is-mem m) -1 (MemOp-rm-reg m))))
+                          (check-redzone
+                            (mk-mem-insn off p-end op t t dst vvvv s2 wd pp m wr ib opc)
+                            mode)))))))))))))))
 
   ;; ---- Legacy / REX GPR & Baseline SSE2 Decoders ----
 

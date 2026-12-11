@@ -35,6 +35,14 @@
     x-vmovddup x-vpbroadcastd x-vpbroadcastq x-vpbroadcastw
     x-vpermilps x-vpermilps-rm x-vshufps x-vshufpd x-vpshufd x-vunpcklpd x-vunpckhpd
     x-vinsertps x-vpextrd x-vpextrq x-vpextrw x-vpinsrd x-vpinsrq x-vpinsrw
+    ;; VEX (AVX/AVX2/FMA3, 256-bit YMM `L=1`) instructions
+    x-vmov256-rr x-vmov256-rm x-vmov256-mr x-vmov256-rsib x-vmov256-sibr x-vmov256-rip
+    x-vfp256-rr x-vfp256-rm x-vfp256-rip x-vfma256-rr x-vfma256-rm x-vfma256-rip
+    x-vcmp256-rr x-vcmp256-rm x-vcmp256-rip
+    x-vblendv256-rr x-vblendv256-rm x-vblendv256-rip
+    x-vint256-rr x-vint256-rm x-vint256-rip
+    x-vbroadcastss256 x-vbroadcastss256-rm x-vbroadcastss256-rip
+    x-vextractf128-rr x-vinsertf128-rr x-vpermilps256 x-vperm2f128 x-vpalignr256 x-vblendps256
     ;; Baseline SSE2-only encoders (for section 2.1 fallback dispatcher/wrapper ONLY)
     x-sse-stmxcsr-m x-sse-ldmxcsr-m x-sse-ldmxcsr-rip
     x-cpuid x-xgetbv x-mov-r32-rip x-mov-rip-r32 x-call-sym x-jmp-sym
@@ -222,18 +230,23 @@
            (doff (X64Buf-off b1a)))
       (cons doff (b32 b1a 0))))
 
-  ;; Emit compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), with `L=0` (128-bit XMM).
+  ;; Emit compact 2-byte VEX (`0xC5`) when eligible, else 3-byte VEX (`0xC4`), with explicit length `vl` (`0=128b, 1=256b`).
   ;; `mp`: `1=0F, 2=0F38, 3=0F3A`; `pp`: `0=none, 1=66, 2=F3, 3=F2`; `w`: `0/1`.
-  (def- emit-vex ((b X64Buf) (mp i64) (w i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64)) -> X64Buf
+  (def- emit-vex-l ((b X64Buf) (mp i64) (w i64) (vl i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64)) -> X64Buf
     (let ((r-bit (if (fx>= reg 8) 0 1))
           (x-bit (if (fx>= idx 8) 0 1))
           (b-bit (if (fx>= rm 8) 0 1))
-          (vn (fxand (fxxor vvvv 15) 15)))
+          (vn (fxand (fxxor vvvv 15) 15))
+          (lb (fxshl (fxand vl 1) 2)))
       (if (and (fx= mp 1) (fx= w 0) (fx= x-bit 1) (fx= b-bit 1))
-        (b1 (b1 b 197) (fxor (fxshl r-bit 7) (fxor (fxshl vn 3) pp)))
+        (b1 (b1 b 197) (fxor (fxshl r-bit 7) (fxor (fxshl vn 3) (fxor lb pp))))
         (let ((v1 (fxor (fxshl r-bit 7) (fxor (fxshl x-bit 6) (fxor (fxshl b-bit 5) mp))))
-              (v2 (fxor (fxshl w 7) (fxor (fxshl vn 3) pp))))
+              (v2 (fxor (fxshl w 7) (fxor (fxshl vn 3) (fxor lb pp)))))
           (b1 (b1 (b1 b 196) v1) v2)))))
+
+  ;; Emit 128-bit (`L=0`) VEX prefix.
+  (def- emit-vex ((b X64Buf) (mp i64) (w i64) (pp i64) (reg i64) (vvvv i64) (idx i64) (rm i64)) -> X64Buf
+    (emit-vex-l b mp w 0 pp reg vvvv idx rm))
 
   ;; ---- GPR Instruction Encoders ----
 
@@ -712,6 +725,142 @@
   (def x-vpinsrw ((b X64Buf) (dst i64) (s1 i64) (gpr i64) (lane i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex b 1 0 1 dst s1 0 gpr) 196) dst gpr) (fxand lane 7)))
 
+  ;; ---- VEX (AVX / AVX2 / FMA3, 256-bit `L=1` YMM) Encoders ----
+
+  ;; Emit 256-bit `vmovaps ymm_dst, ymm_src` (`VEX.256.0F.WIG 28`).
+  (def x-vmov256-rr ((b X64Buf) (dst i64) (src i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 1 0 1 0 dst 0 0 src) 40) dst src))
+
+  ;; Emit 256-bit VEX load `vmov* ymm_dst, [base + disp]` (`kind` in `{16,17,18,19}`).
+  (def x-vmov256-rm ((b X64Buf) (kind i64) (dst i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b 1 0 1 (vmov-pp kind) dst 0 0 base) (vmov-opc kind nil)) dst base disp))
+
+  ;; Emit 256-bit VEX store `vmov* [base + disp], ymm_src` (`kind` in `{16,17,18,19}`).
+  (def x-vmov256-mr ((b X64Buf) (kind i64) (base i64) (disp i64) (src i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b 1 0 1 (vmov-pp kind) src 0 0 base) (vmov-opc kind t)) src base disp))
+
+  ;; Emit 256-bit VEX SIB load `vmov* ymm_dst, [base + idx*sc + disp]`.
+  (def x-vmov256-rsib ((b X64Buf) (kind i64) (dst i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex-l b 1 0 1 (vmov-pp kind) dst 0 idx base) (vmov-opc kind nil)) dst base idx sc disp))
+
+  ;; Emit 256-bit VEX SIB store `vmov* [base + idx*sc + disp], ymm_src`.
+  (def x-vmov256-sibr ((b X64Buf) (kind i64) (base i64) (idx i64) (sc i64) (disp i64) (src i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex-l b 1 0 1 (vmov-pp kind) src 0 idx base) (vmov-opc kind t)) src base idx sc disp))
+
+  ;; Emit 256-bit VEX RIP-relative load `vmov* ymm_dst, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vmov256-rip ((b X64Buf) (kind i64) (dst i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 1 0 1 (vmov-pp kind) dst 0 0 0) (vmov-opc kind nil)) dst))
+           (doff (car pr)) (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit 256-bit VEX packed FP binary op (`pp`: `0=ps, 1=pd`).
+  (def x-vfp256-rr ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 1 0 1 pp dst s1 0 s2) opc) dst s2))
+
+  ;; Emit 256-bit VEX packed FP binary op with `[base + disp]` memory operand.
+  (def x-vfp256-rm ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b 1 0 1 pp dst s1 0 base) opc) dst base disp))
+
+  ;; Emit 256-bit VEX packed FP binary op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vfp256-rip ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 1 0 1 pp dst s1 0 0) opc) dst))
+           (doff (car pr)) (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit 256-bit FMA3 `vfmadd{132,213,231}ps` (`opc`: `0x98/0xA8/0xB8`).
+  (def x-vfma256-rr ((b X64Buf) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 2 0 1 1 dst s1 0 s2) opc) dst s2))
+
+  ;; Emit 256-bit FMA3 `vfmadd{132,213,231}ps ymm_dst, ymm_s1, [base + disp]`.
+  (def x-vfma256-rm ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b 2 0 1 1 dst s1 0 base) opc) dst base disp))
+
+  ;; Emit 256-bit FMA3 `vfmadd{132,213,231}ps ymm_dst, ymm_s1, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vfma256-rip ((b X64Buf) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 2 0 1 1 dst s1 0 0) opc) dst))
+           (doff (car pr)) (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, ymm_s2, pred` (`pp`: `0=ps, 1=pd`).
+  (def x-vcmp256-rr ((b X64Buf) (pp i64) (dst i64) (s1 i64) (s2 i64) (pred i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 1 0 1 pp dst s1 0 s2) 194) dst s2) (fxand pred 31)))
+
+  ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [base + disp], pred`.
+  (def x-vcmp256-rm ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (disp i64) (pred i64)) -> X64Buf
+    (b1 (modrm-disp (b1 (emit-vex-l b 1 0 1 pp dst s1 0 base) 194) dst base disp) (fxand pred 31)))
+
+  ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [rip + sym], pred` (`R_X86_64_PC32`, exact addend `-5`).
+  (def x-vcmp256-rip ((b X64Buf) (pp i64) (dst i64) (s1 i64) (sym str) (pred i64)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 1 0 1 pp dst s1 0 0) 194) dst))
+           (doff (car pr)) (b1a (b1 (cdr pr) (fxand pred 31))))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, ymm_s2, ymm_msk`.
+  (def x-vblendv256-rr ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (s2 i64) (msk i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) (if is-pd 75 74)) dst s2) (fxshl (fxand msk 15) 4)))
+
+  ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, [base + disp], ymm_msk`.
+  (def x-vblendv256-rm ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (disp i64) (msk i64)) -> X64Buf
+    (b1 (modrm-disp (b1 (emit-vex-l b 3 0 1 1 dst s1 0 base) (if is-pd 75 74)) dst base disp) (fxshl (fxand msk 15) 4)))
+
+  ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, [rip + sym], ymm_msk` (`R_X86_64_PC32`, exact addend `-5`).
+  (def x-vblendv256-rip ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (sym str) (msk i64)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 3 0 1 1 dst s1 0 0) (if is-pd 75 74)) dst))
+           (doff (car pr)) (b1a (b1 (cdr pr) (fxshl (fxand msk 15) 4))))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit 256-bit AVX2 packed integer op (`mp`: `1=0F, 2=0F38`; `pp=1`).
+  (def x-vint256-rr ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b mp 0 1 1 dst s1 0 s2) opc) dst s2))
+
+  ;; Emit 256-bit AVX2 packed integer op with `[base + disp]` memory operand.
+  (def x-vint256-rm ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b mp 0 1 1 dst s1 0 base) opc) dst base disp))
+
+  ;; Emit 256-bit AVX2 packed integer op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vint256-rip ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b mp 0 1 1 dst s1 0 0) opc) dst))
+           (doff (car pr)) (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit `vbroadcastss ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 18`).
+  (def x-vbroadcastss256 ((b X64Buf) (dst i64) (src i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 2 0 1 1 dst 0 0 src) 24) dst src))
+
+  ;; Emit `vbroadcastss ymm_dst, dword ptr [base + disp]` (`VEX.256.66.0F38.W0 18`).
+  (def x-vbroadcastss256-rm ((b X64Buf) (dst i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex-l b 2 0 1 1 dst 0 0 base) 24) dst base disp))
+
+  ;; Emit `vbroadcastss ymm_dst, dword ptr [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vbroadcastss256-rip ((b X64Buf) (dst i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex-l b 2 0 1 1 dst 0 0 0) 24) dst))
+           (doff (car pr)) (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
+  ;; Emit `vextractf128 xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 19`; `reg=src, rm=dst`).
+  (def x-vextractf128-rr ((b X64Buf) (dst i64) (src i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 src 0 0 dst) 25) src dst) (fxand imm 1)))
+
+  ;; Emit `vinsertf128 ymm_dst, ymm_s1, xmm_s2, imm8` (`VEX.256.66.0F3A.W0 18`).
+  (def x-vinsertf128-rr ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) 24) dst s2) (fxand imm 1)))
+
+  ;; Emit 256-bit `vpermilps ymm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 04`).
+  (def x-vpermilps256 ((b X64Buf) (dst i64) (src i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst 0 0 src) 4) dst src) (fxand imm 255)))
+
+  ;; Emit `vperm2f128 ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.66.0F3A.W0 06`).
+  (def x-vperm2f128 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) 6) dst s2) (fxand imm 255)))
+
+  ;; Emit 256-bit `vpalignr ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.66.0F3A.WIG 0F`).
+  (def x-vpalignr256 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) 15) dst s2) (fxand imm 255)))
+
+  ;; Emit 256-bit `vblendps ymm_dst, ymm_s1, ymm_s2, imm8` (`VEX.256.66.0F3A.WIG 0C`).
+  (def x-vblendps256 ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex-l b 3 0 1 1 dst s1 0 s2) 12) dst s2) (fxand imm 255)))
+
   ;; ---- Baseline SSE2-only encoders (section 2.1 fallback dispatcher / wrapper ONLY) ----
 
   ;; Emit baseline SSE `stmxcsr [base + disp]` (`0F AE /3`).
@@ -831,6 +980,10 @@
   (def- pack-u32x4 ((w i64)) -> str
     (strbuf-to-str (push-u32! (push-u32! (push-u32! (push-u32! (strbuf-new 16) w) w) w) w)))
 
+  ;; Pack eight identical 32-bit words (32 bytes, usable by both 128-bit XMM and 256-bit YMM RIP loads).
+  (def- pack-u32x8 ((w i64)) -> str
+    (let ((q (pack-u32x4 w))) (cat q q)))
+
   ;; Pack two identical 64-bit `(lo, hi)` pairs (16 bytes).
   (def- pack-u64x2 ((lo i64) (hi i64)) -> str
     (strbuf-to-str (push-u32! (push-u32! (push-u32! (push-u32! (strbuf-new 16) lo) hi) lo) hi)))
@@ -852,16 +1005,17 @@
       (cat "Lx64_c64_" (cat (hex32-lc (cdr pr)) (hex32-lc (car pr))))))
 
   ;; Pack standard certified x86-64 `.rodata` scalar/vector constants used by direct AVX2/FMA codegen & auditor.
+  ;; 32-bit float/int vector constants are 32-byte (8-lane) 32B-aligned for both 128-bit XMM and 256-bit YMM loads.
   (def ro-pack-x64-consts ((rp RoPool)) -> RoPool
     (let* ((r0 (ro-add rp "Lx64_mxcsr_1f80" 16 (strbuf-to-str (push-u32! (strbuf-new 4) 8064))))
-           (r1 (ro-add r0 "Lx64_abs_f32" 16 (pack-u32x4 2147483647)))      ;; 0x7FFFFFFF x4
-           (r2 (ro-add r1 "Lx64_neg_f32" 16 (pack-u32x4 2147483648)))      ;; 0x80000000 x4
-           (r3 (ro-add r2 "Lx64_qnan_f32" 16 (pack-u32x4 2143289344)))     ;; 0x7FC00000 x4
-           (r4 (ro-add r3 "Lx64_sub_bias" 16 (pack-u32x4 2373976064)))     ;; 0x8D800000 x4
-           (r5 (ro-add r4 "Lx64_span_f32" 16 (pack-u32x4 4060086272)))     ;; 0xF2000000 x4
-           (r5b (ro-add r5 "Lx64_span_m1_f32" 16 (pack-u32x4 4060086271))) ;; 0xF1FFFFFF x4
-           (r6 (ro-add r5b "Lx64_flush_f32" 16 (pack-u32x4 226492416)))    ;; 0x0D800000 x4
-           (r7 (ro-add r6 "Lx64_exp_f32" 16 (pack-u32x4 2139095040)))      ;; 0x7F800000 x4
+           (r1 (ro-add r0 "Lx64_abs_f32" 32 (pack-u32x8 2147483647)))      ;; 0x7FFFFFFF x8
+           (r2 (ro-add r1 "Lx64_neg_f32" 32 (pack-u32x8 2147483648)))      ;; 0x80000000 x8
+           (r3 (ro-add r2 "Lx64_qnan_f32" 32 (pack-u32x8 2143289344)))     ;; 0x7FC00000 x8
+           (r4 (ro-add r3 "Lx64_sub_bias" 32 (pack-u32x8 2373976064)))     ;; 0x8D800000 x8
+           (r5 (ro-add r4 "Lx64_span_f32" 32 (pack-u32x8 4060086272)))     ;; 0xF2000000 x8
+           (r5b (ro-add r5 "Lx64_span_m1_f32" 32 (pack-u32x8 4060086271))) ;; 0xF1FFFFFF x8
+           (r6 (ro-add r5b "Lx64_flush_f32" 32 (pack-u32x8 226492416)))    ;; 0x0D800000 x8
+           (r7 (ro-add r6 "Lx64_exp_f32" 32 (pack-u32x8 2139095040)))      ;; 0x7F800000 x8
            (r8 (ro-add r7 "Lx64_abs_f64" 16 (pack-u64x2 4294967295 2147483647))) ;; 0x7FFFFFFFFFFFFFFF x2
            (r9 (ro-add r8 "Lx64_neg_f64" 16 (pack-u64x2 0 2147483648)))    ;; 0x8000000000000000 x2
            (r10 (ro-add r9 "Lx64_qnan_f64" 16 (pack-u64x2 0 2146959360)))  ;; 0x7FF8000000000000 x2
@@ -957,11 +1111,11 @@
       (let ((r1 (collect-lit-stmts (ir/step-body (car sts)) s32 l32 s64 l64)))
         (collect-lit-steps (cdr sts) (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1)))))))
 
-  ;; Pack deduplicated 16-byte splatted `f32` literals into `rp`.
+  ;; Pack deduplicated 32-byte (8-lane, 32B aligned) splatted `f32` literals into `rp`.
   (def- pack-lit-f32s ((us (list i64)) (rp RoPool)) -> RoPool
     (if (null us) rp
       (let ((u (car us)))
-        (pack-lit-f32s (cdr us) (ro-add rp (f32-const-sym u) 16 (pack-u32x4 u))))))
+        (pack-lit-f32s (cdr us) (ro-add rp (f32-const-sym u) 32 (pack-u32x8 u))))))
 
   ;; Pack deduplicated 16-byte splatted `f64` literals into `rp`.
   (def- pack-lit-f64s ((ps (list (pair str (pair i64 i64)))) (rp RoPool)) -> RoPool
