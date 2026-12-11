@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -759,14 +759,172 @@ func xaR4xMaccLoadAvx(acc any) any {
 	return xaAsm(xaR4xVxmmMem(aa, nil, 2, 4, 64), label(18))
 }
 
+// Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+// local
+func xaR4xMaccSt1Lane(acc any, preg any, cymm any) any {
+	a0 := xaAsm(xaR4xVxmmMem(acc, nil, 2, preg, 0), addRi(preg, 16))
+	a1 := xaR4xVex(
+		xaR4xVex(xaR4xVex(a0, 2, 0, 1, 0, 49, 3, 2, -1), 2, 0, 1, 3, 64, 3, cymm, -1),
+		1,
+		0,
+		1,
+		0,
+		254,
+		0,
+		3,
+		-1,
+	)
+	return xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(xaR4xVex(a1, 1, 0, 0, 4, 115, 3, 2, 8), 2, 0, 1, 0, 49, 4, 4, -1),
+			2,
+			0,
+			1,
+			4,
+			64,
+			4,
+			cymm,
+			-1,
+		),
+		1,
+		0,
+		1,
+		1,
+		254,
+		1,
+		4,
+		-1,
+	)
+}
+
+// Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+// Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+// local
+func xaR4xMaccAvxSt1(acc any) any {
+	a0 := xaAsm(
+		acc,
+		movRm(3, 2, 0),
+		cmpRi(3, 2),
+		jcc("b", 34),
+		cmpRi(3, 4),
+		jcc("a", 34),
+		movRm(0, 2, 48),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		movRm(0, 2, 56),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		cmpRi(3, 3),
+		jcc("b", 35),
+		movRm(0, 2, 64),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		cmpRi(3, 4),
+		jcc("b", 35),
+		movRm(0, 2, 72),
+		cmpRi(0, 1),
+		jcc("ne", 34),
+		label(35),
+		movRm(8, 6, 0),
+		movRm(9, 6, 8),
+	)
+	a1 := xaR4xVex(xaR4xVmovqXr(xaAsm(a0, movRm(0, 2, 16)), 11, 0), 2, 0, 1, 0, 88, 11, 11, -1)
+	a2 := xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0, 2, 24)), 12, 0), 2, 0, 1, 0, 88, 12, 12, -1)
+	a3 := xaR4xVex(
+		xaR4xVmovqXr(xaAsm(a2, cmpRi(3, 3), jcc("b", 31), movRm(10, 6, 16), movRm(0, 2, 32)), 13, 0),
+		2,
+		0,
+		1,
+		0,
+		88,
+		13,
+		13,
+		-1,
+	)
+	a4 := xaR4xVex(
+		xaR4xVmovqXr(xaAsm(a3, cmpRi(3, 4), jcc("b", 31), movRm(11, 6, 24), movRm(0, 2, 40)), 14, 0),
+		2,
+		0,
+		1,
+		0,
+		88,
+		14,
+		14,
+		-1,
+	)
+	a5 := xaR4xVex(xaR4xVex(xaAsm(a4, label(31)), 1, 0, 1, 0, 111, 0, 9, -1), 1, 0, 1, 0, 111, 1, 9, -1)
+	a6 := xaR4xMaccSt1Lane(xaR4xMaccSt1Lane(a5, 8, 11), 9, 12)
+	a7 := xaR4xMaccSt1Lane(xaAsm(a6, cmpRi(3, 2), jcc("e", 33)), 10, 13)
+	a8 := xaR4xMaccSt1Lane(xaAsm(a7, cmpRi(3, 3), jcc("e", 33)), 11, 14)
+	a9 := xaR4xVex(
+		xaR4xVex(
+			xaR4xVex(
+				xaR4xVex(
+					xaR4xVex(xaR4xVex(xaAsm(a8, label(33)), 1, 0, 1, 0, 226, 0, 10, -1), 1, 0, 1, 1, 226, 1, 10, -1),
+					1,
+					0,
+					1,
+					0,
+					107,
+					0,
+					1,
+					-1,
+				),
+				3,
+				1,
+				1,
+				0,
+				0,
+				0,
+				0,
+				216,
+			),
+			1,
+			0,
+			1,
+			0,
+			103,
+			0,
+			0,
+			-1,
+		),
+		3,
+		1,
+		1,
+		0,
+		0,
+		0,
+		0,
+		216,
+	)
+	return xaAsm(
+		xaR4xVxmmMem(a9, true, 0, 7, 0),
+		addRi(7, 16),
+		subRi(1, 16),
+		jcc("ne", 31),
+		vzeroupper(),
+		jmp(29),
+		label(34),
+	)
+}
+
 // Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-// AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+// AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
 // SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
 // local
 func xaR4xMaccAvxBody(acc any) any {
+	a3 := xaR4xVmovqXr(
+		xaAsm(
+			xaR4xVex(xaR4xVmovqXr(xaAsm(acc, movRm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
+			movRm(0, 2, 88),
+		),
+		10,
+		0,
+	)
+	as := xaR4xMaccAvxSt1(a3)
 	a0 := xaR4xSt32s(
 		xaR4xSt32s(
-			xaR4xSt32s(acc, 0, 0, []any{100925952, 235670024, -2139062144, -2139062144}),
+			xaR4xSt32s(as, 0, 0, []any{100925952, 235670024, -2139062144, -2139062144}),
 			0,
 			16,
 			[]any{33685504, 101057540, 168429576, 235801612},
@@ -776,19 +934,11 @@ func xaR4xMaccAvxBody(acc any) any {
 		[]any{201851904, -2139062144, -2139062144, -2139062144},
 	)
 	a1 := xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a0, nil, 6, 4, 0), nil, 7, 4, 16), nil, 8, 4, 32)
-	a3 := xaR4xVmovqXr(
-		xaAsm(
-			xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0, 2, 80)), 9, 0), 2, 0, 1, 0, 88, 9, 9, -1),
-			movRm(0, 2, 88),
-		),
-		10,
-		0,
-	)
 	a4 := xaAsm(
 		xaR4xVex(
 			xaR4xVex(
 				xaAsm(
-					a3,
+					a1,
 					movRm(0, 6, 0),
 					movMr(4, 80, 0),
 					movRm(0, 6, 8),

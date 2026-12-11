@@ -4553,10 +4553,25 @@ func xaAirRtW1r5FdctRoutine() any {
 								[]any{[]any{alSym("fl"), alSym("i64"), []any{alSym("call"), "rt_w1f_media_hw_flags"}}},
 								[]any{
 									alSym("if"),
-									[]any{alSym("!="), []any{alSym("and"), alSym("fl"), 12}, 0},
 									[]any{
-										alSym("let"),
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("and"), alSym("fl"), 12}, 0},
+										[]any{alSym(">="), alSym("coff"), 0},
+										[]any{alSym("<"), alSym("coff"), 4294967296},
+									},
+									[]any{
+										alSym("let*"),
 										[]any{
+											[]any{
+												alSym("coff_m"),
+												alSym("i64"),
+												[]any{
+													alSym("if"),
+													[]any{alSym("!="), []any{alSym("and"), alSym("fl"), 8}, 0},
+													[]any{alSym("or"), alSym("coff"), 4294967296},
+													alSym("coff"),
+												},
+											},
 											[]any{
 												alSym("hd"),
 												alSym("i64"),
@@ -4564,7 +4579,7 @@ func xaAirRtW1r5FdctRoutine() any {
 													alSym("call"),
 													"rt_r5_fdct8x8_hw",
 													alSym("wsp"),
-													alSym("coff"),
+													alSym("coff_m"),
 													alSym("sp"),
 													alSym("stride"),
 													alSym("qp"),

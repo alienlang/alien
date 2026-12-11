@@ -910,6 +910,8 @@
          (raw-oob0 (bytes-of (list 0 0 1 2 3 5) (strbuf-new 6)))
          (raw-oob-body (bytes-of (list 0 0 5 2 3 4) (strbuf-new 6)))
          (raw-oob1 (bytes-of (list 0 0 1 2 3 4  2 0 0 0 0 1) (strbuf-new 12)))
+         (raw-oob2 (bytes-of (list 0 5 5 0 0) (strbuf-new 5)))
+         (raw-oob4 (bytes-of (list 0 5 6 255 5) (strbuf-new 5)))
          (p-oob0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
                       (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob0)) (mk-chunk "IEND" "")))
          (p-oob-body (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
@@ -923,6 +925,10 @@
          (p-tall-sub (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 6000 8 3 0)) (mk-chunk "PLTE" plte)
                           (mk-chunk "IDAT" (z/zlib-compress (mk-pal8-rows 6000 1 0 1 1 1 0 (strbuf-new 30000))))
                           (mk-chunk "IEND" "")))
+         (p-oob2 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 1 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob2)) (mk-chunk "IEND" "")))
+         (p-oob4 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 1 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob4)) (mk-chunk "IEND" "")))
          (im-rgb (png/pngdecoded-image (ok-dec (png/png-decode p-rgb) "pal8-rgb")))
          (im-rgba (png/pngdecoded-image (ok-dec (png/png-decode p-rgba) "pal8-rgba")))
          (im-ap (png/pngdecoded-image (ok-dec (png/png-decode p-ap) "pal8-ap")))
@@ -957,7 +963,9 @@
          (fx= (img/image-byte-at im-ts 71999) 120)
          (match (png/png-decode-image p-oob0) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
          (match (png/png-decode-image p-oob-body) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
-         (match (png/png-decode-image p-oob1) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
+         (match (png/png-decode-image p-oob1) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob2) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob4) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
 
 ;; Runs all png pure tests.
 (def main () -> str
