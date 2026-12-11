@@ -543,6 +543,79 @@ Java_dev_alien_media_AlienMedia_nativeExtractMeta(JNIEnv *env, jclass cls, jbyte
 #endif
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(JNIEnv *env, jclass cls, jbyteArray data,
+                                                      jint maxW, jint maxH, jboolean autoOrient,
+                                                      jintArray outMeta6) {
+    (void)cls;
+    if (outMeta6 == NULL) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
+        return NULL;
+    }
+    jsize mlen = (*env)->GetArrayLength(env, outMeta6);
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    if (mlen < 6) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
+        return NULL;
+    }
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)maxW;
+    (void)maxH;
+    (void)autoOrient;
+    AmmImage img;
+    amm_image_init(&img);
+    AmmError rc = amm_decode_thumbnail(NULL, 0u, 0u, 0u, NULL, &img);
+    amm_image_free(&img);
+    amm_jni_throw(env, rc, NULL);
+    return NULL;
+#else
+    if (maxW <= 0 || maxH <= 0 || maxW > 65535 || maxH > 65535) {
+        amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: invalid thumbnail max dimensions");
+        return NULL;
+    }
+    size_t in_len = 0u;
+    AmmError copy_err = AMM_OK;
+    uint8_t *in_buf = amm_jni_copy_in(env, data, &in_len, &copy_err);
+    if (in_buf == NULL) {
+        amm_jni_throw_copy_err(env, copy_err);
+        return NULL;
+    }
+
+    AmmLimits lim = amm_limits_default();
+    lim.auto_orient = (autoOrient != JNI_FALSE) ? 1u : 0u;
+
+    AmmImage img;
+    amm_image_init(&img);
+    AmmError rc = amm_decode_thumbnail(in_buf, in_len, (uint32_t)maxW, (uint32_t)maxH, &lim, &img);
+    free(in_buf);
+    if (rc != AMM_OK) {
+        amm_image_free(&img);
+        amm_jni_throw(env, rc, NULL);
+        return NULL;
+    }
+
+    jint meta[6];
+    meta[0] = (jint)img.width;
+    meta[1] = (jint)img.height;
+    meta[2] = (jint)img.channels;
+    meta[3] = (jint)img.pixel_format;
+    meta[4] = (jint)img.orientation;
+    meta[5] = (jint)img.orientation_applied;
+    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
+    if ((*env)->ExceptionCheck(env)) {
+        amm_image_free(&img);
+        return NULL;
+    }
+
+    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
+    amm_image_free(&img);
+    return out;
+#endif
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_alien_media_AlienMedia_nativeShutdown(JNIEnv *env, jclass cls) {
     (void)env;
