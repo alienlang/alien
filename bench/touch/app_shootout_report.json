@@ -926,5 +926,66 @@
       "lean4_public_theorems_verified": 450,
       "lean4_total_theorems_verified": 473
     }
+  },
+  "wave26_production_maturity_v1_0": {
+    "wave26a_ci_4shard_and_3provider_wasm_desktop_bridge_audit": {
+      "consolidated_run_touch_tests_shards": 4,
+      "consolidated_run_touch_tests_pass_count": 855,
+      "consolidated_run_touch_tests_wall_s": 240,
+      "independent_reviewers": 3,
+      "swiftui_bridge_swift6_4_strict_concurrency_verified": true
+    },
+    "wave26b_ios262_120hz_zero_jank_prefetch_and_font_cache": {
+      "device": "Apple Silicon M4 Pro iOS Simulator (iPhone 17 Pro / iOS 26.2)",
+      "scroll_p50_us": 208.6,
+      "scroll_max_us": 2723.2,
+      "jank_120hz_pct": 0.0,
+      "gesture_p50_us": 24.3,
+      "gesture_max_us": 242.8,
+      "amdp_delta_bytes": 176,
+      "device_apply_ms_sync": 5.5,
+      "edit_to_patch_ms": 5.58,
+      "swiftui_warm_total_ms": 1481.6,
+      "reload_speedup_vs_swiftui": 265.5
+    },
+    "wave26c_turnkey_init_pack_and_caret_diagnostics": {
+      "cli_subcommands_added": [
+        "init",
+        "pack"
+      ],
+      "pack_targets": [
+        "ios-swiftpm",
+        "android-gradle-compose-aar",
+        "web-pwa-sri"
+      ],
+      "fe_format_diag_line_col_caret_hints": true,
+      "packed_web_sri_mobile_safari_verified": true
+    },
+    "wave26d_form_ime_lifecycle_and_symbolication": {
+      "new_ui_v1_props": [
+        "AM_PROP_INPUT_TYPE=30",
+        "AM_PROP_RETURN_KEY=31",
+        "AM_PROP_FOCUSED=32"
+      ],
+      "new_ui_v1_event": "AM_EV_LIFECYCLE=19",
+      "slab_growth_bytes": 0,
+      "wasm_stack_bytes_release": 13536,
+      "core_wasm_gz9_bytes": 30750,
+      "app_wasm_gz9_bytes": 11679,
+      "core_js_gz9_bytes": 17842,
+      "cold_ui_shell_gz9_bytes_clang21": 66090,
+      "lazy_alienpic_db_wasm_gz9_bytes": 74310,
+      "web_7mod_combined_gz9_bytes": 24499,
+      "web_7mod_combined_gz6_bytes": 24510,
+      "web_host_tests_passed": 119,
+      "alienpic_e2e_flows_passed": 28,
+      "live_ios26_mobile_safari_verified": true
+    },
+    "wave26e_lean4_milestone_475_and_quickstart": {
+      "lean4_public_theorems_verified": 475,
+      "lean4_private_theorems_verified": 29,
+      "lean4_total_theorems_verified": 504,
+      "quickstart_doc": "docs/TOUCH-QUICKSTART.md"
+    }
   }
 }
