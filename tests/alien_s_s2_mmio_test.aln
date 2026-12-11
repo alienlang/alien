@@ -143,12 +143,12 @@
     (let ((op (car ins)))
       (cond
         ((or (= op 38) (= op 40)) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 8)))
-        ((= op 143) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 16)))
-        ((or (= op 135) (= op 42)) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 32)))
+        ((or (= op 143) (= op 245) (= op 246)) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 16)))
+        ((or (= op 135) (= op 42) (= op 247)) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 32)))
         ((or (= op 2) (= op 44)) (if (or (= (nth 2 ins) 4) (= (nth 2 ins) 5)) nil '(ld . 64)))
         ((or (= op 39) (= op 41)) (if (or (= (nth 1 ins) 4) (= (nth 1 ins) 5)) nil '(st . 8)))
         ((= op 144) (if (or (= (nth 1 ins) 4) (= (nth 1 ins) 5)) nil '(st . 16)))
-        ((or (= op 136) (= op 43)) (if (or (= (nth 1 ins) 4) (= (nth 1 ins) 5)) nil '(st . 32)))
+        ((or (= op 136) (= op 43) (= op 248)) (if (or (= (nth 1 ins) 4) (= (nth 1 ins) 5)) nil '(st . 32)))
         ((or (= op 3) (= op 45) (= op 142)) (if (or (= (nth 1 ins) 4) (= (nth 1 ins) 5)) nil '(st . 64)))
         (t nil)))))
 
