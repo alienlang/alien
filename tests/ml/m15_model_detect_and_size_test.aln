@@ -1,0 +1,298 @@
+;;; tests/ml/m15_model_detect_and_size_test.aln -- Model auto-detector and alien-ml-rt size ratchet tests
+;;;
+;;; Host-only (no GPU, no real weights): drives lib/ml/model_detect.aln with synthetic config.json texts and
+;;; (name . bytes) file lists for every supported family and format, checks exact shard counts, weight bytes,
+;;; parameter estimates, TP and engine recommendations, every fail-closed res/Err path, and the directory
+;;; entry point on a temp model dir. Then runs tools/scripts/check-ml-rt-size.aln --check on the repo (must
+;;; pass) and on two synthetic roots (an oversized tracked header and a missing one, both must fail).
+;;; Run from the repo root:
+;;;   build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import ml.model_detect :as md)
+(import sjson :as sjson)
+
+;; Prints a PASS or FAIL line for one check and returns its failure count.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label)) (if ok 0 1)))
+
+;; Sums a list of failure counts.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; Info map of an Ok result, or nil.
+(def- ok-info ((r any)) -> any
+  (if (res/ok-p r) (res/ok-val r) nil))
+
+;; True when r is Err and its message contains needle.
+(def- err-has-p ((r any) (needle str)) -> bool
+  (and (res/err-p r) (s/contains (res/err-err r) needle)))
+
+;; True when r is Ok with the given arch, quant, shards, tp and engine.
+(def- info-is-p ((r any) (arch str) (quant str) (shards i64) (tp i64) (engine str)) -> bool
+  (let ((i (ok-info r)))
+    (and (not (null i)) (equal (get i 'arch) arch) (equal (get i 'quant) quant)
+         (fx= (get i 'shards) shards) (fx= (get i 'tp) tp) (equal (get i 'engine) engine))))
+
+;; n equally sized shards named <prefix>-0000k-of-0000n<ext>.
+(def- shards ((prefix str) (n i64) (bytes i64) (ext str)) -> (list (pair str i64))
+  (shards-go prefix 1 n bytes ext nil))
+
+;; Tail helper for shards.
+(def- shards-go ((prefix str) (k i64) (n i64) (bytes i64) (ext str) (acc (list (pair str i64))))
+  -> (list (pair str i64))
+  (if (fx> k n)
+    (reverse acc)
+    (shards-go prefix (fx+ k 1) n bytes ext
+               (cons (cons (cat prefix "-" (s/pad-left (str k) 5 "0") "-of-" (s/pad-left (str n) 5 "0") ext) bytes)
+                     acc))))
+
+;; Llama-3-8B shaped config body (without braces) for exact parameter checks.
+(def- llama8b-fields () -> str
+  (cat "\"hidden_size\":4096,\"num_hidden_layers\":32,\"vocab_size\":128256,\"num_attention_heads\":32,"
+       "\"num_key_value_heads\":8,\"intermediate_size\":14336,\"tie_word_embeddings\":false"))
+
+;; Llama-3-70B shaped config body.
+(def- llama70b-fields () -> str
+  (cat "\"hidden_size\":8192,\"num_hidden_layers\":80,\"vocab_size\":128256,\"num_attention_heads\":64,"
+       "\"num_key_value_heads\":8,\"intermediate_size\":28672"))
+
+;; Architecture-family detection across model_type, architectures and _class_name.
+(def- test-arch () -> i64 !io
+  (let ((f (lambda ((src str)) -> str (md/md-arch-family (cdr (sj-decode src))))))
+    (total (list (check "arch llama via model_type" (equal (funcall f "{\"model_type\":\"llama\"}") "llama"))
+                 (check "arch qwen3" (equal (funcall f "{\"model_type\":\"qwen3\"}") "qwen3"))
+                 (check "arch qwen3_moe via architectures"
+                        (equal (funcall f "{\"architectures\":[\"Qwen3MoeForCausalLM\"]}") "qwen3_moe"))
+                 (check "arch gemma4 text" (equal (funcall f "{\"model_type\":\"gemma4_text\"}") "gemma4"))
+                 (check "arch gpt_oss" (equal (funcall f "{\"architectures\":[\"GptOssForCausalLM\"]}") "gpt_oss"))
+                 (check "arch whisper" (equal (funcall f "{\"model_type\":\"whisper\"}") "whisper"))
+                 (check "arch flux via _class_name"
+                        (equal (funcall f "{\"_class_name\":\"FluxTransformer2DModel\"}") "flux"))
+                 (check "arch unsupported bert" (equal (funcall f "{\"model_type\":\"bert\"}") "")))
+           0)))
+
+;; Decodes JSON through the detector's own parser path (via sjson) for the arch helper.
+(def- sj-decode ((src str)) -> (pair sym any)
+  (sjson/decode src))
+
+;; Format detection and recommendation for every supported family/format pair.
+(def- test-formats () -> i64 !io
+  (let* ((awq (md/md-detect (cat "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4},"
+                                 (llama70b-fields) "}")
+                            (shards "model" 9 4422000000 ".safetensors") 80))
+         (gptq (md/md-detect (cat "{\"architectures\":[\"Qwen3MoeForCausalLM\"],\"num_attention_heads\":64,"
+                                  "\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4}}")
+                             (shards "model" 25 5000000000 ".safetensors") 80))
+         (nv (md/md-detect-hf "{\"model_type\":\"gemma4\",\"num_attention_heads\":32}"
+                              "{\"quantization\":{\"quant_algo\":\"NVFP4\"}}"
+                              (shards "model" 4 4000000000 ".safetensors") 80))
+         (ct (md/md-detect (cat "{\"model_type\":\"gemma4\",\"quantization_config\":{\"quant_method\":"
+                                "\"compressed-tensors\",\"format\":\"nvfp4-pack-quantized\"}}")
+                           (list (cons "model.safetensors" 9000000000)) 80))
+         (mx (md/md-detect (cat "{\"model_type\":\"gpt_oss\",\"num_attention_heads\":64,"
+                                "\"quantization_config\":{\"quant_method\":\"mxfp4\"}}")
+                           (shards "model" 15 4350000000 ".safetensors") 80))
+         (fp8 (md/md-detect (cat "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"fp8\"},"
+                                 (llama70b-fields) "}")
+                            (shards "model" 15 4800000000 ".safetensors") 80))
+         (bf (md/md-detect (cat "{\"model_type\":\"llama\",\"torch_dtype\":\"bfloat16\"," (llama70b-fields) "}")
+                           (shards "model" 30 4700000000 ".safetensors") 80))
+         (gg (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "Llama-3-8B-Q4_0.gguf" 4661000000)) 16))
+         (awq24 (md/md-detect (cat "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4},"
+                                   (llama70b-fields) "}")
+                              (shards "model" 9 4422000000 ".safetensors") 24))
+         (q3 (md/md-detect "{\"model_type\":\"qwen3\",\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4}}"
+                           (list (cons "model.safetensors" 5000000000)) 80))
+         (q3big (md/md-detect "{\"model_type\":\"qwen3\",\"num_attention_heads\":64,\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4}}"
+                              (shards "model" 4 5000000000 ".safetensors") 16))
+         (gq70 (md/md-detect (cat "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4},"
+                                  (llama70b-fields) "}")
+                             (shards "model" 9 4422000000 ".safetensors") 24)))
+    (total (list (check "awq-int4 llama 70B on 80 GiB: mem-tp 1, awq-gptq-serve" (info-is-p awq "llama" "awq-int4" 9 1 "awq-gptq-serve"))
+                 (check "gptq-int4 qwen3_moe: mem-tp 2 runs on tp4-qwen3 (tp 4)" (info-is-p gptq "qwen3_moe" "gptq-int4" 25 4 "tp4-qwen3"))
+                 (check "gptq-int4 qwen3_moe keeps mem-tp 2" (fx= (get (ok-info gptq) 'mem-tp) 2))
+                 (check "nvfp4 gemma4 via hf_quant_config.json" (info-is-p nv "gemma4" "nvfp4" 4 1 "gemma4-nvfp4"))
+                 (check "nvfp4 gemma4 via compressed-tensors" (info-is-p ct "gemma4" "nvfp4" 1 1 "gemma4-nvfp4"))
+                 (check "mxfp4 gpt_oss 120B fits one 80 GiB GPU" (info-is-p mx "gpt_oss" "mxfp4" 15 1 "gpt-oss-mxfp4"))
+                 (check "fp8 fails closed (no FP8 safetensors loader)" (err-has-p fp8 "FP8 safetensors"))
+                 (check "bf16 llama 70B needs tp 2: no single-GPU engine fits" (err-has-p bf "engine runs at tp 2"))
+                 (check "gguf llama: 1 shard, CPU engine tp 1" (info-is-p gg "llama" "gguf" 1 1 "gguf-cpu"))
+                 (check "awq exact weight bytes" (fx= (get (ok-info awq) 'weight-bytes) 39798000000))
+                 (check "awq weight GiB" (let ((g (get (ok-info awq) 'weight-gib))) (and (f64> g 37.0) (f64< g 37.1))))
+                 (check "awq llama 70B on 24 GiB: mem-tp 2 runs on tp4-awq (tp 4)" (info-is-p awq24 "llama" "awq-int4" 9 4 "tp4-awq"))
+                 (check "engine-gpus tp4 = 4, cpu = 0"
+                        (and (fx= (get (ok-info awq24) 'engine-gpus) 4) (fx= (get (ok-info gg) 'engine-gpus) 0)))
+                 (check "qwen3 dense gptq single GPU: awq-gptq-serve" (info-is-p q3 "qwen3" "gptq-int4" 1 1 "awq-gptq-serve"))
+                 (check "qwen3 dense awq at mem-tp 2 has no engine" (err-has-p q3big "engine runs at tp 2"))
+                 (check "gptq llama at mem-tp 2 has no engine (tp4-awq is AWQ only)" (err-has-p gq70 "engine runs at tp 2")))
+           0)))
+
+;; TP degrees, parameter estimates and size estimates without shard sizes.
+(def- test-sizes () -> i64 !io
+  (let* ((cfg8 (cat "{\"model_type\":\"llama\"," (llama8b-fields) "}"))
+         (p8 (md/md-estimate-params (cdr (sj-decode cfg8)) "llama"))
+         (est (md/md-detect cfg8 (list (cons "model.safetensors" 0)) 24))
+         (wh (md/md-detect (cat "{\"model_type\":\"whisper\",\"torch_dtype\":\"float16\",\"d_model\":1280,"
+                                "\"encoder_layers\":32,\"decoder_layers\":32,\"vocab_size\":51866,"
+                                "\"encoder_ffn_dim\":5120}")
+                           (list (cons "model.safetensors" 0)) 24))
+         (fl (md/md-detect "{\"_class_name\":\"FluxTransformer2DModel\"}"
+                           (shards "diffusion_pytorch_model" 3 7900000000 ".safetensors") 80)))
+    (total (list (check "llama-3-8B parameter estimate is exact (8,029,995,008)" (fx= p8 8029995008))
+                 (check "bf16 8B estimate: 16.06 GB, tp 1 on 24 GiB" (info-is-p est "llama" "bf16" 1 1 "llama3-serve"))
+                 (check "bf16 8B estimated bytes = 2 x params" (fx= (get (ok-info est) 'weight-bytes) (fx* 2 p8)))
+                 (check "whisper fp16 estimate, whisper-serve" (info-is-p wh "whisper" "fp16" 1 1 "whisper-serve"))
+                 (check "flux bf16 3 shards, flux-serve" (info-is-p fl "flux" "bf16" 3 1 "flux-serve"))
+                 (check "tp 1/2/4/8 boundaries"
+                        (and (fx= (md/md-recommend-tp 77309411328 80 64) 1)
+                             (fx= (md/md-recommend-tp 77309411329 80 64) 2)
+                             (fx= (md/md-recommend-tp 400000000000 80 64) 8)
+                             (fx= (md/md-recommend-tp 160000000000 80 64) 4)))
+                 (check "tp must divide num_attention_heads"
+                        (and (fx= (md/md-recommend-tp 100000000000 80 12) 2)
+                             (fx= (md/md-recommend-tp 200000000000 80 24) 4)
+                             (fx= (md/md-recommend-tp 200000000000 80 6) 0)))
+                 (check "tp 0 when 8 GPUs are not enough" (fx= (md/md-recommend-tp 1000000000000 80 64) 0)))
+           0)))
+
+;; Shard selection: dedup of plain duplicates, adapter exclusion, GGUF split sets.
+(def- test-select () -> i64 !io
+  (let* ((cfg "{\"model_type\":\"llama\",\"torch_dtype\":\"bfloat16\"}")
+         (dedup (md/md-detect cfg (append (shards "model" 2 3000000000 ".safetensors")
+                                          (list (cons "consolidated.safetensors" 6000000000))) 80))
+         (adapt (md/md-detect cfg (list (cons "model.safetensors" 4000000000) (cons "adapter_model.safetensors" 50000000)) 80))
+         (canon (md/md-detect cfg (list (cons "model.safetensors" 4000000000) (cons "consolidated.safetensors" 4000000000)) 80))
+         (ggs (md/md-detect "{\"model_type\":\"llama\"}" (shards "llama-70b-q4_0" 2 20000000000 ".gguf") 80))
+         (sel (md/md-select-shards (list (cons "README.md" 1) (cons "adapter_model.safetensors" 2)) "bf16")))
+    (total (list (check "indexed set wins, consolidated.safetensors ignored (no double count)"
+                        (and (info-is-p dedup "llama" "bf16" 2 1 "llama3-serve") (fx= (get (ok-info dedup) 'weight-bytes) 6000000000)))
+                 (check "adapter_model.safetensors excluded" (and (info-is-p adapt "llama" "bf16" 1 1 "llama3-serve")
+                                                                  (fx= (get (ok-info adapt) 'weight-bytes) 4000000000)))
+                 (check "model.safetensors preferred over a plain duplicate" (fx= (get (ok-info canon) 'weight-bytes) 4000000000))
+                 (check "complete GGUF split set accepted" (info-is-p ggs "llama" "gguf" 2 1 "gguf-cpu"))
+                 (check "adapter-only dir has zero weight shards" (and (not (car sel)) (s/contains (cdr sel) "zero weight shards"))))
+           0)))
+
+;; Every fail-closed res/Err path.
+(def- test-errors () -> i64 !io
+  (let ((one (list (cons "model.safetensors" 1000))))
+    (total (list (check "malformed JSON" (err-has-p (md/md-detect "{\"model_type\":" one 80) "malformed JSON"))
+                 (check "non-object root" (err-has-p (md/md-detect "[1,2]" one 80) "root must be a JSON object"))
+                 (check "unsupported architecture" (err-has-p (md/md-detect "{\"model_type\":\"bert\"}" one 80) "unsupported architecture"))
+                 (check "zero weight shards" (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "README.md" 10)) 80) "zero weight shards"))
+                 (check "incomplete -of-N shard set"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (cdr (shards "model" 3 100 ".safetensors")) 80) "incomplete"))
+                 (check "awq 8-bit rejected"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":8}}" one 80) "bit width"))
+                 (check "unknown quant_method rejected"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"hqq\"}}" one 80) "unsupported quant_method"))
+                 (check "non-positive VRAM rejected" (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" one 0) "VRAM"))
+                 (check "no engine for gemma4 bf16" (err-has-p (md/md-detect "{\"model_type\":\"gemma4\"}" one 80) "no serving engine"))
+                 (check "unknown size (flux without sizes)"
+                        (err-has-p (md/md-detect "{\"model_type\":\"flux\"}" (list (cons "model.safetensors" 0)) 80) "weight size unknown"))
+                 (check "needs more than 8 GPUs"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"torch_dtype\":\"bfloat16\"}" (shards "model" 64 30000000000 ".safetensors") 80) "exceed 8 x"))
+                 (check "hostile config dimensions never overflow the estimate"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"hidden_size\":1000000000,\"num_attention_heads\":1000000,\"num_hidden_layers\":80,\"vocab_size\":128256}" (list (cons "model.safetensors" 0)) 80) "weight size unknown"))
+                 (check "absurd VRAM rejected" (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" one 2000000) "VRAM"))
+                 (check "over-long -of-N digits fail closed (no BigInt crash)"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "model-00001-of-99999999999999999999999.safetensors" 100)) 80) "malformed"))
+                 (check "2^24 head dims: exact product leaves the fixnum range, size unknown"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\",\"hidden_size\":16777216,\"num_attention_heads\":16777216,\"num_key_value_heads\":16777216,\"head_dim\":16777216,\"num_hidden_layers\":1,\"vocab_size\":1}" (list (cons "model.safetensors" 0)) 80) "weight size unknown"))
+                 (check "mixed shard prefixes a/b rejected"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "a-00001-of-00002.safetensors" 10) (cons "b-00001-of-00002.safetensors" 10)) 80) "inconsistent"))
+                 (check "duplicate shard index rejected"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "model-00001-of-00002.safetensors" 10) (cons "model-00001-of-00002.safetensors" 10)) 80) "incomplete"))
+                 (check "two plain weight files are ambiguous"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "a.safetensors" 10) (cons "b.safetensors" 10)) 80) "ambiguous"))
+                 (check "multi-variant GGUF dir rejected"
+                        (err-has-p (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "m-Q4_K_M.gguf" 4) (cons "m-Q8_0.gguf" 8) (cons "m-f16.gguf" 16)) 80) "ambiguous"))
+                 (check "bad hf_quant_config.json"
+                        (err-has-p (md/md-detect-hf "{\"model_type\":\"llama\"}" "nope" one 80) "hf_quant_config.json")))
+           0)))
+
+;; Directory entry point on a temp model dir, and the missing config.json path.
+(def- test-dir () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((dir (sh/mktemp-dir "m15-md")))
+    (if (null dir)
+      (check "mktemp-dir" nil)
+      (let* ((d (cat "" dir))
+             (r0 (md/md-detect-dir d 80))
+             (_c (sh/write-atomic (sh/path-join d "config.json")
+                                  (cat "{\"model_type\":\"llama\",\"torch_dtype\":\"bfloat16\"," (llama8b-fields) "}") 420))
+             (_a (sh/write-atomic (sh/path-join d "model-00001-of-00002.safetensors") (s/repeat "a" 3000) 420))
+             (_b (sh/write-atomic (sh/path-join d "model-00002-of-00002.safetensors") (s/repeat "b" 1000) 420))
+             (r1 (md/md-detect-dir d 80))
+             (_ch (sh/chmod "000" (sh/path-join d "config.json")))
+             (r2 (md/md-detect-dir d 80))
+             (_ch2 (sh/chmod "644" (sh/path-join d "config.json")))
+             (_rm (sh/rm-rf d)))
+        (total (list (check "dir: missing config.json fails closed" (err-has-p r0 "missing config.json"))
+                     (check "dir: detects llama bf16 with 2 shards" (info-is-p r1 "llama" "bf16" 2 1 "llama3-serve"))
+                     (check "dir: exact on-disk shard bytes" (fx= (get (ok-info r1) 'weight-bytes) 4000))
+                     (check "dir: not a directory" (err-has-p (md/md-detect-dir "/nonexistent-m15-dir" 80) "not a directory"))
+                     (if (res/ok-p r2)
+                       (progn (print "[SKIP] dir: unreadable config.json (running with CAP_DAC_OVERRIDE)") 0)
+                       (check "dir: unreadable config.json is res/Err, not a raise" (err-has-p r2 "cannot read"))))
+               0)))))
+
+;; Runs check-ml-rt-size.aln with args; returns (rc . stdout+stderr).
+(def- run-size ((args (list str))) -> (pair i64 str) (!fs-ro !exec)
+  (let* ((runner (sh/path-join (sh/cwd) "build/alien-run"))
+         (r (sh/exec-cmd (append (list runner "--lib-dir" "lib" "tools/scripts/check-ml-rt-size.aln") args) "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Writes a synthetic root with tiny tracked headers, one of them oversized or missing.
+(def- fake-root! ((d str) (big bool) (drop str)) -> bool (!fs !fs-ro !try)
+  (let* ((ml (sh/path-join d "ext/ml"))
+         (_m (sh/mkdir-p ml))
+         (_mk (sh/write-atomic (sh/path-join d "Makefile") "all:\n" 420))
+         (names (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_attn.h" "rt_cuda_flash_attn.h"
+                      "rt_cuda_jagged_bmm_attn.h" "rt_cuda_conv1d_direct.h" "rt_cuda_nvfp4.h" "rt_cuda_serve_ext.h"
+                      "rt_cuda_flash_fa4_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h")))
+    (write-headers! ml names drop)
+    (sh/write-atomic (sh/path-join ml "rt_cublaslt_fp8.h")
+                     (if big (s/repeat "    \"ld.global.u32 %r1, [%rd1];\\n\"\n" 7000) "/* .version 8.0 */\n") 420)))
+
+;; Writes a one-line header for every name except drop.
+(def- write-headers! ((ml str) (names (list str)) (drop str)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((null names) t)
+    ((equal (car names) drop) (write-headers! ml (cdr names) drop))
+    (t (progn (sh/write-atomic (sh/path-join ml (car names)) "    \".version 8.0\\n\"\n" 420)
+              (write-headers! ml (cdr names) drop)))))
+
+;; Size ratchet: real repo passes, oversized and missing tracked headers fail.
+(def- test-size-script () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (sh/exec-p (sh/path-join (sh/cwd) "build/alien-run")))
+    (progn (print "[SKIP] check-ml-rt-size: build/alien-run not found (run from the repo root after make)") 0)
+    (let* ((real (run-size (list "--check")))
+           (d1 (cat "" (sh/mktemp-dir "m15-size-big")))
+           (_1 (fake-root! d1 t ""))
+           (big (run-size (list "--check" "--root" d1 "--bin" (sh/path-join d1 "none"))))
+           (rep (run-size (list "--root" d1 "--bin" (sh/path-join d1 "none"))))
+           (d2 (cat "" (sh/mktemp-dir "m15-size-miss")))
+           (_2 (fake-root! d2 nil "rt_cuda_mxfp4.h"))
+           (miss (run-size (list "--check" "--root" d2)))
+           (_r1 (sh/rm-rf d1)) (_r2 (sh/rm-rf d2)))
+      (total (list (check "size: repo footprints within budget (--check rc 0)"
+                          (and (fx= (car real) 0) (s/contains (cdr real) "[PASS] check-ml-rt-size")))
+                   (check "size: repo report names the FA4 and cuBLASLt FP8 headers"
+                          (and (s/contains (cdr real) "rt_cuda_flash_fa4_sm100.h") (s/contains (cdr real) "rt_cublaslt_fp8.h")))
+                   (check "size: oversized tracked header fails --check"
+                          (and (fx= (car big) 1) (s/contains (cdr big) "[FAIL] rt_cublaslt_fp8.h")))
+                   (check "size: report mode warns but exits 0" (and (fx= (car rep) 0) (s/contains (cdr rep) "[WARN]")))
+                   (check "size: missing binary is a [SKIP], never a pass" (s/contains (cdr big) "[SKIP] alien-ml-rt binary"))
+                   (check "size: missing tracked header is a stale budget"
+                          (and (fx= (car miss) 1) (s/contains (cdr miss) "rt_cuda_mxfp4.h: tracked header is missing"))))
+             0))))
+
+;; Runs every section; raises on any failure so the process exit status reports it.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (total (list (test-arch) (test-formats) (test-sizes) (test-select) (test-errors) (test-dir) (test-size-script)) 0)))
+    (if (fx= fails 0)
+      (progn (print "M15_MODEL_DETECT_AND_SIZE_PASSED") 0)
+      (error (cat "m15 model detect & size: " (str fails) " check(s) failed")))))
