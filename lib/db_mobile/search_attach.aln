@@ -1728,7 +1728,9 @@
     (if (fx>= f nf) dst (clone-sums-vec src (fx+ f 1) nf (vec-set dst f (vec-ref src f)))))
 
   ;; Inlined str-chunk doc-table scan for nf==1, dcnt==0, stride==32 (0 runtime calls per doc!).
-  ;; Returns >= 0 (accumulated s0) on ok, or -1 on invalid i61 PK / non-monotonic PK / invalid rank flag.
+  ;; Inlined str-chunk doc-table scan for nf==1, dcnt==0, stride==32 (0 runtime calls per doc!).
+  ;; Enforces full verify-doc-table parity: canonical ascending i61 PK, rank flag/value, reserved/pad zeros, & dsum.
+  ;; Returns >= 0 (accumulated s0) on ok, or -1 on any structural violation.
   (def- mseg-stats-1f-str-loop ((s str) (off i64) (end-off i64) (rk-max i64) (prev-pk i64) (s0 i64)) -> i64
     (if (fx>= off end-off)
       s0
@@ -1737,15 +1739,24 @@
              (top4 (fxand hi 4026531840)))
         (if (and (not (fx= top4 0)) (not (fx= top4 4026531840)))
           -1
-          (let ((pk (if (fx= top4 0)
-                      (fxor lo (fxshl hi 32))
-                      (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32)))))
-                (w8 (bytes-u32-at s (fx+ off 8))))
-            (if (or (fx<= pk prev-pk) (fx> w8 rk-max))
+          (let* ((pk (if (fx= top4 0)
+                       (fxor lo (fxshl hi 32))
+                       (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32)))))
+                 (w8 (bytes-u32-at s (fx+ off 8)))
+                 (dsum (bytes-u32-at s (fx+ off 12)))
+                 (rlo (bytes-u32-at s (fx+ off 16)))
+                 (rhi (bytes-u32-at s (fx+ off 20)))
+                 (rtop4 (fxand rhi 4026531840))
+                 (w24 (bytes-u32-at s (fx+ off 24)))
+                 (w28 (bytes-u32-at s (fx+ off 28)))
+                 (nb (fxand w24 255))
+                 (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3)))))))
+            (if (or (fx<= pk prev-pk) (fx> w8 rk-max) (not (fx= dsum d))
+                    (and (not (fx= rtop4 0)) (not (fx= rtop4 4026531840)))
+                    (and (fx= w8 0) (not (fx= (fxor rlo rhi) 0)))
+                    (not (fx= (fxand w24 -256) 0)) (not (fx= w28 0)))
               -1
-              (let* ((nb (at s (fx+ off 24)))
-                     (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3)))))))
-                (mseg-stats-1f-str-loop s (fx+ off 32) end-off rk-max pk (fx+ s0 d)))))))))
+              (mseg-stats-1f-str-loop s (fx+ off 32) end-off rk-max pk (fx+ s0 d))))))))
 
   ;; Chunked 32 KiB (1024 docs) arena-scoped scan for nf==1, dcnt==0, stride==32 (returns s0 >= 0 or -1 on err).
   (def- mseg-stats-1f-chunks ((raw ext-bytes) (off i64) (end-off i64) (rk-max i64) (prev-pk i64) (s0 i64)) -> i64
@@ -1766,22 +1777,38 @@
                             (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
             (mseg-stats-1f-chunks raw (fx+ off clen) end-off rk-max last-pk res-s0))))))
 
-  ;; Zero-alloc single-segment single-field zero-delete doc-table scan verifying strict ascending i61 PKs & sum0.
+  ;; Zero-alloc single-segment single-field zero-delete doc-table scan verifying full doc-table invariants & sum0.
   (def- mseg-stats-1f-nodel ((raw ext-bytes) (base i64) (rk-has bool) (nd i64)) -> (values bool i64)
     (if (fx<= nd 0)
       (values t 0)
       (let ((pk0 (ext-bytes-i64-at raw base)) (rk-max (if rk-has 1 0)))
         (if (not (fixnump pk0))
           (values nil 0)
-          (let ((w8 (ext-bytes-u32-at raw (fx+ base 8))))
-            (if (fx> w8 rk-max)
+          (let* ((w8 (ext-bytes-u32-at raw (fx+ base 8)))
+                 (dsum (ext-bytes-u32-at raw (fx+ base 12)))
+                 (rv0 (ext-bytes-i64-at raw (fx+ base 16)))
+                 (w24 (ext-bytes-u32-at raw (fx+ base 24)))
+                 (w28 (ext-bytes-u32-at raw (fx+ base 28)))
+                 (nb (fxand w24 255))
+                 (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3)))))))
+            (if (or (fx> w8 rk-max) (not (fx= dsum d)) (not (fixnump rv0))
+                    (and (fx= w8 0) (not (fx= (fx+ rv0 0) 0)))
+                    (not (fx= (fxand w24 -256) 0)) (not (fx= w28 0)))
               (values nil 0)
-              (let* ((nb (ext-bytes-u8-at raw (fx+ base 24)))
-                     (d (if (fx<= nb 127) nb (let ((dd (fx- nb 128))) (fxshl (fx+ 8 (fxand dd 7)) (fx+ 4 (fxshr dd 3))))))
-                     (tot (mseg-stats-1f-chunks raw (fx+ base 32) (fx+ base (fx* nd 32)) rk-max (fx+ pk0 0) d)))
+              (let ((tot (mseg-stats-1f-chunks raw (fx+ base 32) (fx+ base (fx* nd 32)) rk-max (fx+ pk0 0) d)))
                 (if (fx< tot 0) (values nil 0) (values t tot)))))))))
 
-  ;; Zero-alloc single-segment multi-field/with-delete doc-table scan verifying strict ascending i61 PKs & sums.
+  ;; Verify reserved bytes, canonical i61 rank value, decoded_sum, and trailing zero-pad for one doc-table row.
+  (def- doc-entry-extra-ok-p ((raw ext-bytes) (off i64) (stride i64) (nf i64) (hr-b i64)) -> bool
+    (let ((dsum (ext-bytes-u32-at raw (fx+ off 12))))
+      (bind (rv rv-ok) (read-i61-ext raw (fx+ off 16))
+        (and rv-ok
+             (all-zero-p raw (fx+ off 9) (fx+ off 12))
+             (or (not (fx= hr-b 0)) (fx= rv 0))
+             (fx= dsum (sum-raw-norms raw (fx+ off 24) 0 nf 0))
+             (all-zero-p raw (fx+ off (fx+ 24 nf)) (fx+ off stride))))))
+
+  ;; Zero-alloc single-segment multi-field/with-delete doc-table scan verifying full doc-table invariants & sums.
   (def- mseg-stats-single-loop ((raw ext-bytes) (dr SearchDelRec) (base i64) (stride i64) (rk-has bool)
                                 (has-del bool) (ord i64) (nd i64) (nf i64) (has-prev bool) (prev-pk i64)
                                 (live-n i64) (sums (!vec i64))) -> (values bool i64 (vec i64))
@@ -1790,14 +1817,17 @@
       (let ((off (fx+ base (fx* ord stride))))
         (bind (pk pk-ok) (read-i61-ext raw off)
           (let ((hr-b (ext-bytes-u8-at raw (fx+ off 8))))
-            (if (or (not pk-ok) (and has-prev (fx<= pk prev-pk))
-                    (and (not (fx= hr-b 0)) (not (fx= hr-b 1)))
-                    (and (fx= hr-b 1) (not rk-has)))
-              (values nil live-n sums)
-              (if (and has-del (search-del-is-deleted-p dr ord))
-                (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk live-n sums)
-                (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk (fx+ live-n 1)
-                                        (add-raw-norms-in-place raw (fx+ off 24) 0 nf sums)))))))))
+            (cond
+              ((or (not pk-ok) (and has-prev (fx<= pk prev-pk))
+                   (and (not (fx= hr-b 0)) (not (fx= hr-b 1)))
+                   (and (fx= hr-b 1) (not rk-has))
+                   (not (doc-entry-extra-ok-p raw off stride nf hr-b)))
+               (values nil live-n sums))
+              ((and has-del (search-del-is-deleted-p dr ord))
+               (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk live-n sums))
+              (t
+               (mseg-stats-single-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk (fx+ live-n 1)
+                                       (add-raw-norms-in-place raw (fx+ off 24) 0 nf sums)))))))))
 
   ;; Zero-alloc single-segment reopen stats: verifies strict ascending PKs (proving uniqueness without any HAMT!)
   ;; and accumulates exact live-n and per-field decoded-length sums directly from ext-bytes.
@@ -1811,7 +1841,7 @@
           (values ok nd (vec-set (vec-make 1 0) 0 s0)))
         (mseg-stats-single-loop raw dr base stride rk-has (fx> dcnt 0) 0 nd nf nil 0 0 (vec-make nf 0)))))
 
-  ;; Multi-segment doc-table scan verifying strict ascending i61 PKs, cross-segment unique live PKs & sums (tail-rec).
+  ;; Multi-segment doc-table scan verifying full doc-table invariants, cross-segment unique live PKs & sums (tail-rec).
   (def- mseg-reopen-stats-loop ((raw ext-bytes) (dr SearchDelRec) (base i64) (stride i64) (rk-has bool)
                                 (has-del bool) (ord i64) (nd i64) (nf i64) (has-prev bool) (prev-pk i64)
                                 (seen-pks (map i64 bool)) (live-n i64) (sums (!vec i64)))
@@ -1824,7 +1854,8 @@
             (cond
               ((or (not pk-ok) (and has-prev (fx<= pk prev-pk))
                    (and (not (fx= hr-b 0)) (not (fx= hr-b 1)))
-                   (and (fx= hr-b 1) (not rk-has)))
+                   (and (fx= hr-b 1) (not rk-has))
+                   (not (doc-entry-extra-ok-p raw off stride nf hr-b)))
                (values nil seen-pks live-n sums))
               ((and has-del (search-del-is-deleted-p dr ord))
                (mseg-reopen-stats-loop raw dr base stride rk-has has-del (fx+ ord 1) nd nf t pk seen-pks live-n sums))

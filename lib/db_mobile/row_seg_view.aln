@@ -1156,7 +1156,12 @@
            (rows-off (if (or (fx< dir-off 0) (fx< dir-bytes 0)) -1 (cd/add-u60 dir-off dir-bytes)))
            (blks-bytes (sum-blks-bytes blks 0))
            (plen (if (or (fx< rows-off 0) (fx< blks-bytes 0)) -1 (cd/add-u60 rows-off blks-bytes))))
-      (if (or (fx< plen 0) (fx> plen (sg/ADMS-MAX-PAYLOAD-BYTES)) (fx> plen (ADRS-U32-MAX)))
+      (if (or (not (or (fx= eff-fmt 1) (fx= eff-fmt 2)))
+              (not (fx= (len fp) 32))
+              (fx< sver 1) (fx> sver (ADRS-U32-MAX))
+              (fx< cut 0) (fx> cut (dbt/DB-U60-MAX))
+              (fx< ckpt-id 1) (fx> ckpt-id (dbt/DB-U60-MAX))
+              (fx< plen 0) (fx> plen (sg/ADMS-MAX-PAYLOAD-BYTES)) (fx> plen (ADRS-U32-MAX)))
         (res/Err (cd/CodecBadArg))
         (let* ((is-v2 (fx= eff-fmt 2))
                (nb (if is-v2 (sg/adms-v2-block-count plen) 0))
@@ -1212,56 +1217,56 @@
   ;; Returns 1 on valid ASCII/scalar row, 0 on definite error, -1 to fall back to full UTF-8 decode on non-ASCII text.
   (def- val-raw-cols-loop ((s str) (pos i64) (end i64) (pk i64) (cols (list dbt/ColDef))
                            (lims (vec val/ColLimit)) (pki i64) (i i64)) -> i64
-    (if (null cols)
-      (if (fx= pos end) 1 0)
-      (if (fx>= pos end)
-        0
-        (let* ((col (car cols)) (is-pk (fx= i pki)) (lim (vec-ref lims i)) (ty (dbt/coldef-type col))
-               (tag (at s pos)) (p (fx+ pos 1)))
-          (cond
-            ((fx= tag 0)
-             (if (or is-pk (not (dbt/coldef-nullable col)) (null (val/col-kind-of ty)))
-               0
-               (val-raw-cols-loop s p end pk (cdr cols) lims pki (fx+ i 1))))
-            ((fx= tag 1)
-             (if (or (fx> (fx+ p 8) end) (not (or (eq ty 'i64) (eq ty 'int))))
-               0
-               (bind (v ok) (cd/read-i61 s p)
-                 (if (or (not ok) (and is-pk (not (fx= v pk)))
-                         (and (val/collimit-has-int-range lim)
-                              (or (fx< v (val/collimit-min-int lim)) (fx> v (val/collimit-max-int lim)))))
-                   0
-                   (val-raw-cols-loop s (fx+ p 8) end pk (cdr cols) lims pki (fx+ i 1))))))
-            ((fx= tag 2)
-             (if (or (fx> (fx+ p 8) end) (not (or (eq ty 'f64) (eq ty 'real))))
-               0
-               (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
-                 (if (or (fx= (fxand hi 2146435072) 2146435072) (and (fx= hi 2147483648) (fx= lo 0)))
-                   0
-                   (val-raw-cols-loop s (fx+ p 8) end pk (cdr cols) lims pki (fx+ i 1))))))
-            ((fx= tag 3)
-             (if (or (fx>= p end) (not (eq ty 'bool)) (fx> (at s p) 1))
-               0
-               (val-raw-cols-loop s (fx+ p 1) end pk (cdr cols) lims pki (fx+ i 1))))
-            ((fx= tag 4)
-             (if (or (fx> (fx+ p 4) end) (not (or (eq ty 'str) (eq ty 'text))))
-               0
-               (let* ((sl (bytes-u32-at s p)) (s0 (fx+ p 4)) (s1 (fx+ s0 sl)))
-                 (cond
-                   ((or (fx> sl (val/MAX-ROW-BYTES)) (fx> sl (fx- end s0))
-                        (and (val/collimit-has-max-bytes lim) (fx> sl (val/collimit-max-bytes lim))))
-                    0)
-                   ((not (raw-ascii-p s s0 s1)) -1)
-                   (t (val-raw-cols-loop s s1 end pk (cdr cols) lims pki (fx+ i 1)))))))
-            ((fx= tag 5)
-             (if (or (fx> (fx+ p 4) end) (not (eq ty 'bytes)))
-               0
-               (let* ((bl (bytes-u32-at s p)) (s0 (fx+ p 4)) (s1 (fx+ s0 bl)))
-                 (if (or (fx> bl (val/MAX-ROW-BYTES)) (fx> bl (fx- end s0))
-                         (and (val/collimit-has-max-bytes lim) (fx> bl (val/collimit-max-bytes lim))))
-                   0
-                   (val-raw-cols-loop s s1 end pk (cdr cols) lims pki (fx+ i 1))))))
-            (t 0))))))
+    (cond
+      ((null cols) (if (fx= pos end) 1 0))
+      ((fx>= pos end) 0)
+      (t
+       (let* ((col (car cols)) (is-pk (fx= i pki)) (lim (vec-ref lims i)) (ty (dbt/coldef-type col))
+              (tag (at s pos)) (p (fx+ pos 1)))
+         (cond
+           ((fx= tag 0)
+            (if (or is-pk (not (dbt/coldef-nullable col)) (null (val/col-kind-of ty)))
+              0
+              (val-raw-cols-loop s p end pk (cdr cols) lims pki (fx+ i 1))))
+           ((fx= tag 1)
+            (if (or (fx> (fx+ p 8) end) (not (or (eq ty 'i64) (eq ty 'int))))
+              0
+              (bind (v ok) (cd/read-i61 s p)
+                (if (or (not ok) (and is-pk (not (fx= v pk)))
+                        (and (val/collimit-has-int-range lim)
+                             (or (fx< v (val/collimit-min-int lim)) (fx> v (val/collimit-max-int lim)))))
+                  0
+                  (val-raw-cols-loop s (fx+ p 8) end pk (cdr cols) lims pki (fx+ i 1))))))
+           ((fx= tag 2)
+            (if (or (fx> (fx+ p 8) end) (not (or (eq ty 'f64) (eq ty 'real))))
+              0
+              (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
+                (if (or (fx= (fxand hi 2146435072) 2146435072) (and (fx= hi 2147483648) (fx= lo 0)))
+                  0
+                  (val-raw-cols-loop s (fx+ p 8) end pk (cdr cols) lims pki (fx+ i 1))))))
+           ((fx= tag 3)
+            (if (or (fx>= p end) (not (eq ty 'bool)) (fx> (at s p) 1))
+              0
+              (val-raw-cols-loop s (fx+ p 1) end pk (cdr cols) lims pki (fx+ i 1))))
+           ((fx= tag 4)
+            (if (or (fx> (fx+ p 4) end) (not (or (eq ty 'str) (eq ty 'text))))
+              0
+              (let* ((sl (bytes-u32-at s p)) (s0 (fx+ p 4)) (s1 (fx+ s0 sl)))
+                (cond
+                  ((or (fx> sl (val/MAX-ROW-BYTES)) (fx> sl (fx- end s0))
+                       (and (val/collimit-has-max-bytes lim) (fx> sl (val/collimit-max-bytes lim))))
+                   0)
+                  ((not (raw-ascii-p s s0 s1)) -1)
+                  (t (val-raw-cols-loop s s1 end pk (cdr cols) lims pki (fx+ i 1)))))))
+           ((fx= tag 5)
+            (if (or (fx> (fx+ p 4) end) (not (eq ty 'bytes)))
+              0
+              (let* ((bl (bytes-u32-at s p)) (s0 (fx+ p 4)) (s1 (fx+ s0 bl)))
+                (if (or (fx> bl (val/MAX-ROW-BYTES)) (fx> bl (fx- end s0))
+                        (and (val/collimit-has-max-bytes lim) (fx> bl (val/collimit-max-bytes lim))))
+                  0
+                  (val-raw-cols-loop s s1 end pk (cdr cols) lims pki (fx+ i 1))))))
+           (t 0))))))
 
   ;; Zero-alloc validate raw ADRS v2 row bytes s[o0..o1) against td's schema (falls back to dec-row-vals on non-ASCII).
   (def- validate-raw-row-in-str ((s str) (o0 i64) (o1 i64) (pk i64) (td RowSegTableDir)
@@ -1397,7 +1402,7 @@
 
   ;; Stream-merge td + sorted dks + tombs into EncTableBlk via VerifiedView using zero-alloc raw validator (tail-rec).
   (def- enc-merged-loop-vc ((vw vv/VerifiedView) (td RowSegTableDir) (cols (list dbt/ColDef)) (ncols i64)
-                            (lims (vec val/ColLimit)) (pki i64) (idx i64) (dks (list i64))
+                            (lims (vec val/ColLimit)) (pki i64) (max-span i64) (idx i64) (dks (list i64))
                             (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)) (has-prev bool) (prev-pk i64)
                             (out-i i64) (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf)
                             (vc vv/VerifiedCache) (dirty bool))
@@ -1411,8 +1416,8 @@
          (let* ((dk (car dks)) (r (get delta dk)) (rel (strbuf-len dat-sb))
                 ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                 ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-           (enc-merged-loop-vc vw td cols ncols lims pki idx (cdr dks) delta tombs has-prev prev-pk (fx+ out-i 1)
-                               pk1 (i32-vec-set offs out-i rel) dat1 vc dirty))))
+           (enc-merged-loop-vc vw td cols ncols lims pki max-span idx (cdr dks) delta tombs has-prev prev-pk
+                               (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel) dat1 vc dirty))))
       (t
        (let* ((rp (read-pk-vc vw td idx vc dirty))
               (vc1 (vv/vblkresult-vcache rp))
@@ -1423,19 +1428,20 @@
             (cond
               ((and has-prev (fx<= spk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
               ((has tombs spk)
-               (enc-merged-loop-vc vw td cols ncols lims pki (fx+ idx 1) dks delta tombs t spk out-i pk-sb offs dat-sb vc1 d1))
+               (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) dks delta tombs t spk out-i
+                                   pk-sb offs dat-sb vc1 d1))
               ((and (not (null dks)) (fx< (car dks) spk))
                (let* ((dk (car dks)) (r (get delta dk)) (rel (strbuf-len dat-sb))
                       ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                       ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-                 (enc-merged-loop-vc vw td cols ncols lims pki idx (cdr dks) delta tombs has-prev prev-pk (fx+ out-i 1)
-                                     pk1 (i32-vec-set offs out-i rel) dat1 vc1 d1)))
+                 (enc-merged-loop-vc vw td cols ncols lims pki max-span idx (cdr dks) delta tombs has-prev prev-pk
+                                     (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel) dat1 vc1 d1)))
               ((and (not (null dks)) (fx= (car dks) spk))
                (let* ((dk (car dks)) (r (get delta dk)) (rel (strbuf-len dat-sb))
                       ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                       ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-                 (enc-merged-loop-vc vw td cols ncols lims pki (fx+ idx 1) (cdr dks) delta tombs t spk (fx+ out-i 1)
-                                     pk1 (i32-vec-set offs out-i rel) dat1 vc1 d1)))
+                 (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) (cdr dks) delta tombs t spk
+                                     (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel) dat1 vc1 d1)))
               (t
                (let* ((rs (read-row-span-vc vw td idx vc1 d1))
                       (vc2 (vv/vblkresult-vcache rs))
@@ -1450,12 +1456,13 @@
                       (match (vv/vblkresult-val rb)
                         ((res/Err e) (vblk-err vc3 d3 (vv/vblkresult-corrupt-id rb) e))
                         ((res/Ok row-raw)
-                         (if (not (validate-raw-row-in-str row-raw 0 sz spk td cols ncols lims pki))
+                         (if (or (fx> sz max-span)
+                                 (not (validate-raw-row-in-str row-raw 0 sz spk td cols ncols lims pki)))
                            (vblk-err vc3 d3 (vv/vv-id vw) (cd/CodecBadPayload))
                            (let* ((rel (strbuf-len dat-sb))
                                   ((pk1 !strbuf) (cd/push-i61! pk-sb spk))
                                   ((dat1 !strbuf) (strbuf-push-str! dat-sb row-raw)))
-                             (enc-merged-loop-vc vw td cols ncols lims pki (fx+ idx 1) dks delta tombs t spk
+                             (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) dks delta tombs t spk
                                                  (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel) dat1 vc3 d3)))))))))))))))))
 
   ;; Single-pass delta-only encoder over sorted i64-vec pks[i..nr): validates & pushes PKs, rel-offs, and rows in 1 pass.
@@ -1467,7 +1474,8 @@
              (r (get delta pk))
              (vs (dbt/dbrow-vals r))
              (nc (vec-len vs)))
-        (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 nc)))
+        (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (dbt/dbrow-pk r) pk))
+                (fx< nc 1) (fx> nc (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 nc)))
           (res/Err (cd/CodecBadArg))
           (let* ((rel (strbuf-len dat-sb))
                  ((pk1 !strbuf) (cd/push-i61! pk-sb pk))
@@ -1520,8 +1528,10 @@
                             (vblk-err vc2 d2 nil (cd/CodecBadArg))
                             (let* ((mt (rowsegtabledir-table td))
                                    (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
-                                   (rm (enc-merged-loop-vc vw td cols (len cols) (val/mobiletable-limits mt)
-                                                           (rowsegtabledir-pk-idx td) 0 dks delta tombs nil 0 0
+                                   (ncols (len cols))
+                                   (max-span (table-max-adrs-row-span mt ncols))
+                                   (rm (enc-merged-loop-vc vw td cols ncols (val/mobiletable-limits mt)
+                                                           (rowsegtabledir-pk-idx td) max-span 0 dks delta tombs nil 0 0
                                                            (strbuf-new (fx* nr 8)) (i32-vec-make (fx+ nr 1) 0)
                                                            (strbuf-new dbytes) vc2 d2)))
                               (match (vv/vblkresult-val rm)
@@ -1604,7 +1614,7 @@
               (vv/make-vblkresult (vv/vblkresult-vcache rb) (vv/vblkresult-dirty rb) nil
                                   (assemble-adms-adrs-v2 adsc-bytes blks fp sver cut ckpt-id eff-fmt)))))))))
 
-  ;; Walk sorted chunk IDs cids[ci..nc) emitting all rows in ascending PK order (0 HAMT row lookups!).
+  ;; Walk sorted chunk IDs cids[ci..nc) emitting all validated rows in ascending PK order (0 HAMT row lookups!).
   (def- enc-delta-chunks-loop ((cids i64-vec) (ci i64) (nc i64) (chunks (map i64 (vec (? dbt/DbRow))))
                                (out-i i64) (nr i64) (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
       -> (? (pair str (pair i32-vec str)))
@@ -1612,26 +1622,34 @@
       (if (fx= out-i nr)
         (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs nr (strbuf-len dat-sb)) (strbuf-to-str dat-sb)))
         nil)
-      (let* ((cv (get chunks (i64-vec-ref cids ci))))
-        (enc-delta-chunks-step cids ci nc chunks cv 0 out-i nr pk-sb offs dat-sb))))
+      (let ((cid (i64-vec-ref cids ci)))
+        (if (or (fx< cid 0) (fx> cid 18014398509481983))
+          nil
+          (let ((cv (get chunks cid)))
+            (if (not (fx= (vec-len cv) 64))
+              nil
+              (enc-delta-chunks-step cids ci nc chunks (fxshl cid 6) cv 0 out-i nr pk-sb offs dat-sb)))))))
 
-  ;; Inner slot loop for enc-delta-chunks-loop (keeps !strbuf/!i32-vec strictly in tail args, zero values-!-type).
+  ;; Inner slot loop for enc-delta-chunks-loop verifying slot PK alignment & canonical DbVal validity (tail-rec).
   (def- enc-delta-chunks-step ((cids i64-vec) (ci i64) (nc i64) (chunks (map i64 (vec (? dbt/DbRow))))
-                               (cv (vec (? dbt/DbRow))) (j i64) (out-i i64) (nr i64)
+                               (base-pk i64) (cv (vec (? dbt/DbRow))) (j i64) (out-i i64) (nr i64)
                                (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
       -> (? (pair str (pair i32-vec str)))
     (if (fx>= j 64)
       (enc-delta-chunks-loop cids (fx+ ci 1) nc chunks out-i nr pk-sb offs dat-sb)
       (let ((r (vec-ref cv j)))
         (if (null r)
-          (enc-delta-chunks-step cids ci nc chunks cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
-          (if (fx>= out-i nr)
-            nil
-            (let* ((rel (strbuf-len dat-sb))
-                   ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
-                   ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-              (enc-delta-chunks-step cids ci nc chunks cv (fx+ j 1) (fx+ out-i 1) nr
-                                     pk1 (i32-vec-set offs out-i rel) dat1)))))))
+          (enc-delta-chunks-step cids ci nc chunks base-pk cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
+          (let* ((vs (dbt/dbrow-vals r))
+                 (vlen (vec-len vs)))
+            (if (or (fx>= out-i nr) (not (fx= (dbt/dbrow-pk r) (fx+ base-pk j)))
+                    (fx< vlen 1) (fx> vlen (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 vlen)))
+              nil
+              (let* ((rel (strbuf-len dat-sb))
+                     ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
+                     ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
+                (enc-delta-chunks-step cids ci nc chunks base-pk cv (fx+ j 1) (fx+ out-i 1) nr
+                                       pk1 (i32-vec-set offs out-i rel) dat1))))))))
 
   ;; Pre-encode one delta-only table using pre-sorted 64-slot delta-chunks when disjoint sparse delta is empty.
   (def- enc-one-src-delta-chunks ((tid i64) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
