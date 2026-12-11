@@ -25,7 +25,7 @@ final class NativeSynthState {
 
   func render(frameCount: Int, sampleRate: Float, abl: UnsafeMutableAudioBufferListPointer) {
     os_unfair_lock_lock(&lock)
-    var f = freq; var e = env; var ph = phase
+    let f = freq; var e = env; var ph = phase
     os_unfair_lock_unlock(&lock)
     if e <= 0.001 {
       for buf in abl {
@@ -60,32 +60,51 @@ final class NativeSynthState {
 struct AgVertex {
   var x: Float
   var y: Float
+  var z: Float
   var r: Float
   var g: Float
   var b: Float
   var a: Float
 }
 
+struct AgLightUniform {
+  var lx: Float
+  var ly: Float
+  var lr: Float
+  var lg: Float
+  var lb: Float
+  var enabled: Float
+}
+
 private let kAgdlMetalSource = """
 #include <metal_stdlib>
 using namespace metal;
-struct VIn {
-  float2 pos [[attribute(0)]];
-  float4 col [[attribute(1)]];
+struct AgLightUniform {
+  float lx; float ly;
+  float lr; float lg; float lb;
+  float enabled;
 };
 struct VOut {
   float4 pos [[position]];
+  float2 ndc;
   float4 col;
 };
 vertex VOut agdl_vs(uint vid [[vertex_id]], const device float *buf [[buffer(0)]]) {
-  uint o = vid * 6;
+  uint o = vid * 7;
   VOut out;
-  out.pos = float4(buf[o], buf[o+1], 0.0, 1.0);
-  out.col = float4(buf[o+2], buf[o+3], buf[o+4], buf[o+5]);
+  out.pos = float4(buf[o], buf[o+1], buf[o+2], 1.0);
+  out.ndc = float2(buf[o], buf[o+1]);
+  out.col = float4(buf[o+3], buf[o+4], buf[o+5], buf[o+6]);
   return out;
 }
-fragment float4 agdl_fs(VOut in [[stage_in]]) {
-  return in.col;
+fragment float4 agdl_fs(VOut in [[stage_in]], constant AgLightUniform &u [[buffer(1)]]) {
+  float3 c = in.col.rgb;
+  if (u.enabled > 0.5) {
+    float2 d = in.ndc - float2(u.lx, u.ly);
+    float att = 1.0 / (1.0 + 3.2 * dot(d, d));
+    c = min(float3(1.0), c + float3(u.lr, u.lg, u.lb) * (0.42 * att));
+  }
+  return float4(c, in.col.a);
 }
 """
 
@@ -93,8 +112,11 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private var mtkView: MTKView!
   private var device: MTLDevice!
   private var queue: MTLCommandQueue!
+  private var depthPipe: MTLRenderPipelineState!
   private var alphaPipe: MTLRenderPipelineState!
   private var addPipe: MTLRenderPipelineState!
+  private var depthStateOn: MTLDepthStencilState!
+  private var depthStateOff: MTLDepthStencilState!
   private var hudLabel: UILabel!
   private var mutBtn: UIButton!
   private var gameSeg: UISegmentedControl!
@@ -106,8 +128,11 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private var dlBuf = [UInt8](repeating: 0, count: 131072)
   private var aginBuf = [UInt8](repeating: 0, count: 64)
   private var agovBuf = [UInt8](repeating: 0, count: 528)
+  private var bgVerts: [AgVertex] = []
+  private var depthVerts: [AgVertex] = []
   private var alphaVerts: [AgVertex] = []
   private var addVerts: [AgVertex] = []
+  private let maxVertsPerPass = 49152
   private var tick: UInt32 = 0
   private var mutGen: UInt32 = 0
   private var ptrX: Float = 195
@@ -129,6 +154,8 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     mtkView = MTKView(frame: view.bounds, device: device)
     mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     mtkView.colorPixelFormat = .bgra8Unorm
+    mtkView.depthStencilPixelFormat = .depth32Float
+    mtkView.clearDepth = 1.0
     mtkView.preferredFramesPerSecond = 60
     mtkView.delegate = self
     view.addSubview(mtkView)
@@ -137,22 +164,36 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     let vs = lib.makeFunction(name: "agdl_vs")!
     let fs = lib.makeFunction(name: "agdl_fs")!
 
-    func buildPipe(additive: Bool) -> MTLRenderPipelineState {
+    func buildPipe(additive: Bool, opaqueDepth: Bool) -> MTLRenderPipelineState {
       let d = MTLRenderPipelineDescriptor()
       d.vertexFunction = vs
       d.fragmentFunction = fs
       d.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
-      d.colorAttachments[0].isBlendingEnabled = true
-      d.colorAttachments[0].rgbBlendOperation = .add
-      d.colorAttachments[0].alphaBlendOperation = .add
-      d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-      d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
-      d.colorAttachments[0].sourceAlphaBlendFactor = .one
-      d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+      d.depthAttachmentPixelFormat = mtkView.depthStencilPixelFormat
+      d.colorAttachments[0].isBlendingEnabled = !opaqueDepth
+      if !opaqueDepth {
+        d.colorAttachments[0].rgbBlendOperation = .add
+        d.colorAttachments[0].alphaBlendOperation = .add
+        d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        d.colorAttachments[0].sourceAlphaBlendFactor = .one
+        d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+      }
       return try! device.makeRenderPipelineState(descriptor: d)
     }
-    alphaPipe = buildPipe(additive: false)
-    addPipe = buildPipe(additive: true)
+    depthPipe = buildPipe(additive: false, opaqueDepth: true)
+    alphaPipe = buildPipe(additive: false, opaqueDepth: false)
+    addPipe = buildPipe(additive: true, opaqueDepth: false)
+
+    let dsOn = MTLDepthStencilDescriptor()
+    dsOn.depthCompareFunction = .lessEqual
+    dsOn.isDepthWriteEnabled = true
+    depthStateOn = device.makeDepthStencilState(descriptor: dsOn)!
+
+    let dsOff = MTLDepthStencilDescriptor()
+    dsOff.depthCompareFunction = .always
+    dsOff.isDepthWriteEnabled = false
+    depthStateOff = device.makeDepthStencilState(descriptor: dsOff)!
 
     hudLabel = UILabel()
     hudLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -334,14 +375,32 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     return ((x / fw) * 2.0 - 1.0, 1.0 - (y / fh) * 2.0)
   }
 
-  private func pushTri(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+  private func pushBgQuad(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ x3: Float, _ y3: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
+    if bgVerts.count + 6 > maxVertsPerPass { return }
+    let p0 = ndc(x0, y0, fw, fh), p1 = ndc(x1, y1, fw, fh), p2 = ndc(x2, y2, fw, fh), p3 = ndc(x3, y3, fw, fh)
+    let v0 = AgVertex(x: p0.0, y: p0.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v1 = AgVertex(x: p1.0, y: p1.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v2 = AgVertex(x: p2.0, y: p2.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v3 = AgVertex(x: p3.0, y: p3.1, z: 0, r: col.0, g: col.1, b: col.2, a: col.3)
+    bgVerts.append(v0); bgVerts.append(v1); bgVerts.append(v2)
+    bgVerts.append(v0); bgVerts.append(v2); bgVerts.append(v3)
+  }
+
+  private func pushTri(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float, _ z16: UInt32 = 0) {
     if col.3 <= 0.004 { return }
     let p0 = ndc(x0, y0, fw, fh), p1 = ndc(x1, y1, fw, fh), p2 = ndc(x2, y2, fw, fh)
-    let v0 = AgVertex(x: p0.0, y: p0.1, r: col.0, g: col.1, b: col.2, a: col.3)
-    let v1 = AgVertex(x: p1.0, y: p1.1, r: col.0, g: col.1, b: col.2, a: col.3)
-    let v2 = AgVertex(x: p2.0, y: p2.1, r: col.0, g: col.1, b: col.2, a: col.3)
-    if additive { addVerts.append(v0); addVerts.append(v1); addVerts.append(v2) }
-    else { alphaVerts.append(v0); alphaVerts.append(v1); alphaVerts.append(v2) }
+    let isDepthOpaque = !additive && z16 > 0 && col.3 >= 0.985
+    let z: Float = isDepthOpaque ? (Float(min(65535, z16)) / 65535.0) * 0.96 + 0.02 : 0.0
+    let v0 = AgVertex(x: p0.0, y: p0.1, z: z, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v1 = AgVertex(x: p1.0, y: p1.1, z: z, r: col.0, g: col.1, b: col.2, a: col.3)
+    let v2 = AgVertex(x: p2.0, y: p2.1, z: z, r: col.0, g: col.1, b: col.2, a: col.3)
+    if additive {
+      if addVerts.count + 3 <= maxVertsPerPass { addVerts.append(v0); addVerts.append(v1); addVerts.append(v2) }
+    } else if isDepthOpaque {
+      if depthVerts.count + 3 <= maxVertsPerPass { depthVerts.append(v0); depthVerts.append(v1); depthVerts.append(v2) }
+    } else {
+      if alphaVerts.count + 3 <= maxVertsPerPass { alphaVerts.append(v0); alphaVerts.append(v1); alphaVerts.append(v2) }
+    }
   }
 
   private func pushQuad(_ additive: Bool, _ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ x3: Float, _ y3: Float, _ col: (Float, Float, Float, Float), _ fw: Float, _ fh: Float) {
@@ -377,6 +436,8 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     let fw = Float(max(1, rdU32(16)))
     let fh = Float(max(1, rdU32(20)))
 
+    bgVerts.removeAll(keepingCapacity: true)
+    depthVerts.removeAll(keepingCapacity: true)
     alphaVerts.removeAll(keepingCapacity: true)
     addVerts.removeAll(keepingCapacity: true)
 
@@ -385,6 +446,8 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     var bgBot: (Float, Float, Float, Float)? = nil
     var off = 40
     var triCount = 0
+    var lightBestR: Float = 0
+    var lightUni = AgLightUniform(lx: 0.0, ly: 0.2, lr: 0.3, lg: 0.9, lb: 1.0, enabled: 0.0)
 
     for _ in 0..<cmdCount {
       if off + 4 > limit { break }
@@ -408,7 +471,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
           for k in 0..<steps {
             let f0 = Float(k) / Float(steps), f1 = Float(k + 1) / Float(steps), fm = (f0 + f1) * 0.5
             let col = (t.0 + (bt.0 - t.0) * fm, t.1 + (bt.1 - t.1) * fm, t.2 + (bt.2 - t.2) * fm, 1.0 as Float)
-            pushQuad(false, 0, f0 * fh, fw, f0 * fh, fw, f1 * fh, 0, f1 * fh, col, fw, fh)
+            pushBgQuad(0, f0 * fh, fw, f0 * fh, fw, f1 * fh, 0, f1 * fh, col, fw, fh)
           }
         }
         off += 8
@@ -437,7 +500,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         off += 28
       } else if op == 5 {
         if off + 32 > limit { break }
-        pushTri(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), rdF32(off + 20), rdF32(off + 24), unpack(rdU32(off + 28)), fw, fh)
+        pushTri(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), rdF32(off + 20), rdF32(off + 24), unpack(rdU32(off + 28)), fw, fh, b)
         triCount += 1
         off += 32
       } else if op == 6 {
@@ -464,13 +527,18 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         if off + 28 > limit { break }
         let cx = rdF32(off + 4), cy = rdF32(off + 8), rOut = max(2.0, rdF32(off + 16))
         let cIn = unpack(rdU32(off + 20))
+        if rOut > lightBestR {
+          let lp = ndc(cx, cy, fw, fh)
+          lightBestR = rOut
+          lightUni = AgLightUniform(lx: lp.0, ly: lp.1, lr: cIn.0, lg: cIn.1, lb: cIn.2, enabled: 1.0)
+        }
         pushDisc(true, cx, cy, rOut, 18, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.28), fw, fh)
         pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
         off += 28
       } else if op == 9 { if off + 36 > limit { break }; off += 36 }
       else if op == 10 {
         if off + 20 > limit { break }
-        let sfxId = (hdr >> 8) & 255
+        let sfxId = min(32, (hdr >> 8) & 255)
         if sfxId > 0 { synthState.trigger(freqHz: 220.0 + Float(sfxId) * 95.0) }
         off += 20
       }
@@ -478,7 +546,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       else { break }
     }
 
-    hudLabel.text = "  ARM64 METAL · \(gameNames[activeGame]) · GEN \(mutGen) · T\(tick) · \(triCount)T  "
+    hudLabel.text = "  METAL Z32 · \(gameNames[activeGame]) · GEN \(mutGen) · T\(tick) · \(triCount)T  "
 
     guard let pass = view.currentRenderPassDescriptor,
           let drawable = view.currentDrawable,
@@ -486,10 +554,40 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     pass.colorAttachments[0].clearColor = clearCol
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].storeAction = .store
+    pass.depthAttachment.clearDepth = 1.0
+    pass.depthAttachment.loadAction = .clear
+    pass.depthAttachment.storeAction = .dontCare
     guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
 
+    var noLight = AgLightUniform(lx: 0, ly: 0, lr: 0, lg: 0, lb: 0, enabled: 0)
+
+    // Pass 0: Backdrop sky gradient (depth off)
+    if !bgVerts.isEmpty {
+      enc.setRenderPipelineState(alphaPipe)
+      enc.setDepthStencilState(depthStateOff)
+      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
+      let len = bgVerts.count * MemoryLayout<AgVertex>.stride
+      if let vb = device.makeBuffer(bytes: bgVerts, length: len, options: .storageModeShared) {
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: bgVerts.count)
+      }
+    }
+    // Pass 1: Opaque 3D triangles with hardware depth32Float Z-buffer + dynamic point light
+    if !depthVerts.isEmpty {
+      enc.setRenderPipelineState(depthPipe)
+      enc.setDepthStencilState(depthStateOn)
+      enc.setFragmentBytes(&lightUni, length: MemoryLayout<AgLightUniform>.stride, index: 1)
+      let len = depthVerts.count * MemoryLayout<AgVertex>.stride
+      if let vb = device.makeBuffer(bytes: depthVerts, length: len, options: .storageModeShared) {
+        enc.setVertexBuffer(vb, offset: 0, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: depthVerts.count)
+      }
+    }
+    // Pass 2: Translucent / legacy 2D & 3D geometry drawn over Z-buffered geometry
     if !alphaVerts.isEmpty {
       enc.setRenderPipelineState(alphaPipe)
+      enc.setDepthStencilState(depthStateOff)
+      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
       let len = alphaVerts.count * MemoryLayout<AgVertex>.stride
       if let vb = device.makeBuffer(bytes: alphaVerts, length: len, options: .storageModeShared) {
         enc.setVertexBuffer(vb, offset: 0, index: 0)
@@ -498,6 +596,8 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     }
     if !addVerts.isEmpty {
       enc.setRenderPipelineState(addPipe)
+      enc.setDepthStencilState(depthStateOff)
+      enc.setFragmentBytes(&noLight, length: MemoryLayout<AgLightUniform>.stride, index: 1)
       let len = addVerts.count * MemoryLayout<AgVertex>.stride
       if let vb = device.makeBuffer(bytes: addVerts, length: len, options: .storageModeShared) {
         enc.setVertexBuffer(vb, offset: 0, index: 0)

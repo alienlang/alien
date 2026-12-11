@@ -268,9 +268,32 @@ export class AlienWebGL2Renderer {
     this.fboReady = false;
     this.ready = false;
     this.contextLost = false;
+    this.reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? !!window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false;
     this._listenersBound = false;
-    this._onLost = (e) => { e.preventDefault?.(); this.contextLost = true; this.ready = false; };
-    this._onRestored = () => { this.contextLost = false; this._init(); };
+    this._onLost = (e) => {
+      e.preventDefault?.();
+      this.contextLost = true;
+      this.ready = false;
+      this.fboReady = false;
+      this.fboW = 0;
+      this.fboH = 0;
+      this.sceneFbo = null;
+      this.sceneTex = null;
+      this.sceneDepthRb = null;
+      this.blurFboA = null;
+      this.blurTexA = null;
+      this.blurFboB = null;
+      this.blurTexB = null;
+    };
+    this._onRestored = () => {
+      this.contextLost = false;
+      this.fboReady = false;
+      this.fboW = 0;
+      this.fboH = 0;
+      this._init();
+    };
     this._init();
   }
 
@@ -789,7 +812,7 @@ export class AlienWebGL2Renderer {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.blurTexB);
       gl.uniform1i(this.uCompBloom, 1);
-      gl.uniform1f(this.uCompStrength, this.bloomStrength);
+      gl.uniform1f(this.uCompStrength, this.reducedMotion ? this.bloomStrength * 0.45 : this.bloomStrength);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 

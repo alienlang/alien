@@ -183,3 +183,37 @@ export function decodeReplayFromLocation(search) {
     return null;
   }
 }
+
+// Standard Gamepad API poller returning canonical AGIN v1 key bitmask (UP=1, DOWN=2, LEFT=4, RIGHT=8, ACTION=16).
+export function pollGamepadMask() {
+  try {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return 0;
+    const pads = navigator.getGamepads();
+    if (!pads) return 0;
+    let mask = 0;
+    for (let i = 0; i < pads.length; i++) {
+      const p = pads[i];
+      if (!p || !p.connected) continue;
+      const ax0 = p.axes && p.axes.length > 0 ? p.axes[0] : 0;
+      const ax1 = p.axes && p.axes.length > 1 ? p.axes[1] : 0;
+      const b = p.buttons || [];
+      if (ax1 < -0.35 || (b[12] && b[12].pressed)) mask |= 1;
+      if (ax1 > 0.35 || (b[13] && b[13].pressed)) mask |= 2;
+      if (ax0 < -0.35 || (b[14] && b[14].pressed)) mask |= 4;
+      if (ax0 > 0.35 || (b[15] && b[15].pressed)) mask |= 8;
+      if ((b[0] && b[0].pressed) || (b[1] && b[1].pressed) || (b[2] && b[2].pressed) || (b[7] && b[7].pressed)) mask |= 16;
+    }
+    return mask;
+  } catch (_) {
+    return 0;
+  }
+}
+
+export function prefersReducedMotion() {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (_) {
+    return false;
+  }
+}
