@@ -2024,6 +2024,7 @@ func xaBeX64Selftest() any {
 	_dssNhrCheck := xaBeX64DssNhrSelftest()
 	_vsibCheck := xaBeX64VsibSelftest()
 	_rawMvPeepCheck := xaBeX64RawMvPeepSelftest()
+	_noopTmpsaveCheck := xaBeX64NoopTmpsaveSelftest()
 	_wordAbiCheck := xaWordAbiSelftest()
 	abiVec := xaBeX64RtAbi("rt_b_vec")
 	abiCons := xaBeX64RtAbi("rt_b_cons")
