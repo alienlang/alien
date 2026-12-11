@@ -269,6 +269,7 @@
     (let ((rlen (len raw)))
       (cond
         ((fx< rlen (TCP-HDR-MIN-LEN)) (res/Err "ERR_NET_PROTO"))
+        ((and (fx= family 4) (fx> rlen 65535)) (res/Err "ERR_NET_PROTO"))
         ((and (fx= family 4) (or (not (fx= (len src-ip) 4)) (not (fx= (len dst-ip) 4))))
          (res/Err "ERR_ARG"))
         ((and (fx= family 6) (or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))))
@@ -287,7 +288,7 @@
            (cond
              ((or (fx< doff 5) (fx> doff 15) (fx> hdr-len rlen)) (res/Err "ERR_NET_PROTO"))
              ((not (fx= resv 0)) (res/Err "ERR_NET_PROTO"))
-             ((and (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0)))
+             ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0)))
               (res/Err "ERR_NET_PROTO"))
              ((not (fx= csum 0)) (res/Err "ERR_NET_PROTO"))
              (t

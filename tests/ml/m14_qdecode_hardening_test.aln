@@ -263,8 +263,24 @@
          (rsp (gg/gguf-load-llama! sess gsp))
          (_sp (check "gguf-load-llama! rejects whitespace/newline in path" (eq (car rsp) 'err))))
     (header-cap! sess dir)
-    (print "[PASS] loader: 1-D token_embd, bad heads, empty dims, bad llama hyperparams, path injection & 64 MiB cap")
+    (file-read-confinement! sess dir)
+    (print "[PASS] loader: 1-D token_embd, bad heads, empty dims, bad llama hyperparams, path confinement & 64 MiB cap")
     t))
+
+;; FILE_READ must enforce rt_path_guard confinement (no /etc, no .., no symlink escape) and never wedge on a FIFO.
+(def- file-read-confinement! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sym (sh/path-join dir "esc.bin"))
+         (fifo (sh/path-join dir "hang.fifo"))
+         (_ln (sh/exec-cmd (list "ln" "-s" "/etc/passwd" sym) ""))
+         (_mk (sh/exec-cmd (list "mkfifo" fifo) ""))
+         (r-etc (rt/rt-rpc sess "FILE_READ /etc/passwd 0 u8 16"))
+         (r-dot (rt/rt-rpc sess "FILE_READ /tmp/../etc/passwd 0 u8 16"))
+         (r-sym (rt/rt-rpc sess (cat "FILE_READ " sym " 0 u8 16")))
+         (r-fifo (rt/rt-rpc sess (cat "FILE_READ " fifo " 0 u8 1"))))
+    (check (cat "FILE_READ rejects /etc/passwd, got " (format-sexp r-etc)) (eq (car r-etc) 'err))
+    (check (cat "FILE_READ rejects .. traversal, got " (format-sexp r-dot)) (eq (car r-dot) 'err))
+    (check (cat "FILE_READ rejects symlink escape, got " (format-sexp r-sym)) (eq (car r-sym) 'err))
+    (check (cat "FILE_READ rejects FIFO without hanging, got " (format-sexp r-fifo)) (eq (car r-fifo) 'err))))
 
 ;; A sparse 100 MiB file whose header declares an 80 MB string: gguf-open-rt stops at its prefix cap.
 (def- header-cap! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
