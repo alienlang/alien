@@ -69,7 +69,9 @@
     ble-v4-vault-lock ble-v4-vault-unlock ble-v4-vault-passphrase-rotate
     ble-v4-vault-enter-terminal ble-v4-vault-cold-boot-recover
     ble-v4-on-pin-key-missing ble-v4-clear-pin-missing-after-nc
-    ble-v4-vault-bond-boot-production)
+    ble-v4-vault-bond-boot-production
+    BLE-V4-POOL-BUF-BYTES ble-v4-pool-buf-new ble-v4-pool-buf-set-gate!
+    ble-v4-pool-buf-open-slot! ble-v4-pool-buf-acl-rx! ble-v4-pool-buf-sdu-len)
 
   (import os_net_wl_abi :as wlabi)
   (import os_net_wl_abi_v4 :as v4abi)
@@ -1410,4 +1412,150 @@
       -> (res/Result bool str)
     (if (and (fx= prereq-ble-bond-ok 1) (fx= aosw3-ok 1))
       (res/Err "ERR_NOSYS: live PREREQ-BLE-BOND / C-WL2 activation gated on Wave awl-v4-4")
-      (res/Err "ERR_NOSYS: PREREQ-BLE-BOND (VLT-KIND-OS-BLE-BOND=12, AOSVP1 v2) and AOSW3 pending"))))
+      (res/Err "ERR_NOSYS: PREREQ-BLE-BOND (VLT-KIND-OS-BLE-BOND=12, AOSVP1 v2) and AOSW3 pending")))
+
+  ;; --- 8. Zero-Alloc Affine Packet-Buffer 4-Slot Concurrent BLE ACL Pool ---
+
+  ;; Byte size of flat 4-slot concurrent BLE ACL pool buffer (4 x 560 B slots [0..2240), flags/status [2240..2264)).
+  (def BLE-V4-POOL-BUF-BYTES () -> i64 2272)
+
+  ;; Allocate an empty 4-slot concurrent BLE ACL pool buffer (all slots FREE, gate open).
+  (def ble-v4-pool-buf-new () -> !u8-vec
+    (u8-vec-make (BLE-V4-POOL-BUF-BYTES) 0))
+
+  ;; Read last completed SDU byte length from pool buffer (0 = pending, 65535 = error/undersized, 1..517 = done).
+  (def ble-v4-pool-buf-sdu-len ((pbuf &u8-vec)) -> i64
+    (if (fx< (u8-vec-len pbuf) (BLE-V4-POOL-BUF-BYTES)) 65535 (u8-vec-u16-at pbuf 2248)))
+
+  ;; Set gate/dead/usb-drain bitmask byte at pbuf[2240] (non-zero closes admission & RX); untouched if undersized.
+  (def ble-v4-pool-buf-set-gate! ((pbuf !u8-vec) (gate-bits i64)) -> !u8-vec
+    (if (fx< (u8-vec-len pbuf) (BLE-V4-POOL-BUF-BYTES))
+      pbuf
+      (u8-vec-set pbuf 2240 (fxand gate-bits 255))))
+
+  ;; True iff any non-free slot (0..3) in pbuf already holds hci-handle.
+  (def- pool-buf-handle-in-use-p ((pbuf &u8-vec) (hh i64)) -> bool
+    (or (and (not (fx= (u8-vec-ref pbuf 530) (BLE-V4-SLOT-FREE))) (fx= (u8-vec-u16-at pbuf 520) hh))
+        (and (not (fx= (u8-vec-ref pbuf 1090) (BLE-V4-SLOT-FREE))) (fx= (u8-vec-u16-at pbuf 1080) hh))
+        (and (not (fx= (u8-vec-ref pbuf 1650) (BLE-V4-SLOT-FREE))) (fx= (u8-vec-u16-at pbuf 1640) hh))
+        (and (not (fx= (u8-vec-ref pbuf 2210) (BLE-V4-SLOT-FREE))) (fx= (u8-vec-u16-at pbuf 2200) hh))))
+
+  ;; Open slot idx (0..3) in pbuf with unique hci-handle and odd u16 handle-epoch (1..65535).
+  ;; Returns pbuf untouched if undersized; writes 65535 at 2248 on duplicate handle, non-odd/OOB epoch, or closed gate.
+  (def ble-v4-pool-buf-open-slot! ((pbuf !u8-vec) (slot-idx i64) (hci-handle i64) (handle-epoch i64)) -> !u8-vec
+    (cond
+      ((fx< (u8-vec-len pbuf) (BLE-V4-POOL-BUF-BYTES)) pbuf)
+      ((or (fx< slot-idx 0) (fx>= slot-idx 4) (fx< hci-handle 0) (fx> hci-handle 3839)
+           (fx< handle-epoch 1) (fx> handle-epoch 65535) (not (fx= (fxand handle-epoch 1) 1))
+           (not (fx= (u8-vec-ref pbuf 2240) 0)) (pool-buf-handle-in-use-p pbuf hci-handle))
+       (u8-vec-set-u16 pbuf 2248 65535))
+      (t
+       (let ((b (fx* slot-idx 560)))
+         (if (not (fx= (u8-vec-ref pbuf (fx+ b 530)) (BLE-V4-SLOT-FREE)))
+           (u8-vec-set-u16 pbuf 2248 65535)
+           (let* (((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 520) hci-handle))
+                  ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 522) handle-epoch))
+                  ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 524) 0))
+                  ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 526) 0))
+                  ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 528) 0))
+                  ((pbuf !u8-vec) (u8-vec-set pbuf (fx+ b 530) (BLE-V4-SLOT-ACTIVE)))
+                  ((pbuf !u8-vec) (u8-vec-set pbuf (fx+ b 531) 0)))
+             (u8-vec-set-u16 pbuf 2248 0)))))))
+
+  ;; Inline small byte copy (1..32 bytes) into pbuf using u32/u16/u8 stores.
+  (def- copy-slot-small ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (rem i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 4)
+       (copy-slot-small (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff))
+                        (fx+ doff 4) src (fx+ soff 4) (fx- rem 4)))
+      ((fx>= rem 2)
+       (copy-slot-small (u8-vec-set-u16 dst doff (u8-vec-u16-at src soff))
+                        (fx+ doff 2) src (fx+ soff 2) (fx- rem 2)))
+      ((fx= rem 1) (u8-vec-set dst doff (u8-vec-ref src soff)))
+      (t dst)))
+
+  ;; Demultiplex one inbound ACL fragment from fsrc[foff..foff+flen) into slot-idx of flat 4-slot pool pbuf.
+  ;; meta packs: bits0..1=slot-idx, bits2..3=pb (1=CONT, 2=FIRST), bits4..15=hci-handle, bits16..31=handle-epoch.
+  ;; Enforces gate/active/handle/epoch, CID/length bounds, truncated-SDU/empty-cont checks, and ATT 0x12 fence.
+  (def ble-v4-pool-buf-acl-rx! ((pbuf !u8-vec) (meta i64) (fsrc &u8-vec) (foff i64) (flen i64)) -> !u8-vec
+    (if (fx< (u8-vec-len pbuf) (BLE-V4-POOL-BUF-BYTES))
+      pbuf
+      (let* ((si (fxand meta 3))
+             (pb (fxand (fxshr meta 2) 3))
+             (hh (fxand (fxshr meta 4) 4095))
+             (ep (fxand (fxshr meta 16) 65535))
+             (b (fx* si 560))
+             (fsrc-len (u8-vec-len fsrc)))
+        (if (or (not (fx= (u8-vec-ref pbuf 2240) 0))
+                (not (fx= (u8-vec-ref pbuf (fx+ b 530)) (BLE-V4-SLOT-ACTIVE)))
+                (not (fx= (u8-vec-u16-at pbuf (fx+ b 520)) hh))
+                (not (fx= (u8-vec-u16-at pbuf (fx+ b 522)) ep))
+                (fx< foff 0) (fx< flen 0) (fx> foff fsrc-len) (fx> flen (fx- fsrc-len foff)))
+          (u8-vec-set-u16 pbuf 2248 65535)
+          (let ((act (u8-vec-ref pbuf (fx+ b 531))))
+            (cond
+              ((fx= pb 2) ;; FIRST
+               (if (or (not (fx= act 0)) (fx< flen 4))
+                 (u8-vec-set-u16 pbuf 2248 65535)
+                 (let* ((elen (u8-vec-u16-at fsrc foff))
+                        (cid (u8-vec-u16-at fsrc (fx+ foff 2)))
+                        (max-sdu (cond ((fx= cid (hci/BLE-CID-ATT)) 517)
+                                       ((fx= cid (hci/BLE-CID-SMP)) 65)
+                                       ((fx= cid (hci/BLE-CID-SIGNALING)) 48)
+                                       (t 0)))
+                        (plen (fx- flen 4)))
+                   (if (or (fx= max-sdu 0) (fx<= elen 0) (fx> elen max-sdu) (fx> plen elen))
+                     (u8-vec-set-u16 pbuf 2248 65535)
+                     (let* (((pbuf !u8-vec) (if (fx= plen 23)
+                                              (let* (((pbuf !u8-vec) (u8-vec-set-u32 pbuf b (u8-vec-u32-at fsrc (fx+ foff 4))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ b 4) (u8-vec-u32-at fsrc (fx+ foff 8))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ b 8) (u8-vec-u32-at fsrc (fx+ foff 12))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ b 12) (u8-vec-u32-at fsrc (fx+ foff 16))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ b 16) (u8-vec-u32-at fsrc (fx+ foff 20))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 20) (u8-vec-u16-at fsrc (fx+ foff 24)))))
+                                                (u8-vec-set pbuf (fx+ b 22) (u8-vec-ref fsrc (fx+ foff 26))))
+                                              (copy-slot-small pbuf b fsrc (fx+ foff 4) plen))))
+                       (if (fx= plen elen)
+                         (let* (((pbuf !u8-vec) (u8-vec-set pbuf (fx+ b 531) 0))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf 2250 si))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf 2252 cid)))
+                           (if (and (fx= cid (hci/BLE-CID-ATT)) (fx= plen 5)
+                                    (fx= (u8-vec-ref pbuf b) 1) (fx= (u8-vec-ref pbuf (fx+ b 4)) 18))
+                             (u8-vec-set-u16 pbuf 2248 65535)
+                             (u8-vec-set-u16 pbuf 2248 plen)))
+                         (let* (((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 524) elen))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 526) plen))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 528) cid))
+                                ((pbuf !u8-vec) (u8-vec-set pbuf (fx+ b 531) 1)))
+                           (u8-vec-set-u16 pbuf 2248 0))))))))
+              ((fx= pb 1) ;; CONT
+               (if (or (fx= act 0) (fx<= flen 0))
+                 (u8-vec-set-u16 pbuf 2248 65535)
+                 (let* ((elen (u8-vec-u16-at pbuf (fx+ b 524)))
+                        (clen (u8-vec-u16-at pbuf (fx+ b 526)))
+                        (nlen (fx+ clen flen)))
+                   (if (fx> nlen elen)
+                     (u8-vec-set-u16 pbuf 2248 65535)
+                     (let* ((doff (fx+ b clen))
+                            ((pbuf !u8-vec) (if (fx= flen 27)
+                                              (let* (((pbuf !u8-vec) (u8-vec-set-u32 pbuf doff (u8-vec-u32-at fsrc foff)))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ doff 4) (u8-vec-u32-at fsrc (fx+ foff 4))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ doff 8) (u8-vec-u32-at fsrc (fx+ foff 8))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ doff 12) (u8-vec-u32-at fsrc (fx+ foff 12))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ doff 16) (u8-vec-u32-at fsrc (fx+ foff 16))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u32 pbuf (fx+ doff 20) (u8-vec-u32-at fsrc (fx+ foff 20))))
+                                                     ((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ doff 24) (u8-vec-u16-at fsrc (fx+ foff 24)))))
+                                                (u8-vec-set pbuf (fx+ doff 26) (u8-vec-ref fsrc (fx+ foff 26))))
+                                              (copy-slot-small pbuf doff fsrc foff flen))))
+                       (if (fx= nlen elen)
+                         (let* ((cid (u8-vec-u16-at pbuf (fx+ b 528)))
+                                ((pbuf !u8-vec) (u8-vec-set pbuf (fx+ b 531) 0))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf 2250 si))
+                                ((pbuf !u8-vec) (u8-vec-set-u16 pbuf 2252 cid)))
+                           (if (and (fx= cid (hci/BLE-CID-ATT)) (fx= nlen 5)
+                                    (fx= (u8-vec-ref pbuf b) 1) (fx= (u8-vec-ref pbuf (fx+ b 4)) 18))
+                             (u8-vec-set-u16 pbuf 2248 65535)
+                             (u8-vec-set-u16 pbuf 2248 nlen)))
+                         (let (((pbuf !u8-vec) (u8-vec-set-u16 pbuf (fx+ b 526) nlen)))
+                           (u8-vec-set-u16 pbuf 2248 0))))))))
+              (t (u8-vec-set-u16 pbuf 2248 65535)))))))))

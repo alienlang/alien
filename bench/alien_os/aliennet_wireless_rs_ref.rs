@@ -236,9 +236,10 @@ struct SixLoTable { slots: [SixLoSlot; 4] }
 
 fn wpan_iphc_decompress_frag1(w: &[u8], dgram_size: u16, out: &mut [u8; 1280]) -> Option<usize> {
     if w.len() < 41 || dgram_size < 48 || dgram_size > 1280 { return None; }
-    if (w[0] & 0xE0) != 0x60 || (w[1] & 0xC4) != 0 || w[34] != 0xF0 { return None; }
+    if w[0] != 0x7E || w[1] != 0x00 || w[34] != 0xF0 { return None; }
     let upay_len = w.len() - 41;
-    if 48 + upay_len > dgram_size as usize { return None; }
+    let plen = 48 + upay_len;
+    if plen > dgram_size as usize || (plen < dgram_size as usize && (plen & 7) != 0) { return None; }
     let ip_plen = dgram_size - 40;
     out[0] = 0x60; out[1] = 0; out[2] = 0; out[3] = 0;
     out[4] = (ip_plen >> 8) as u8; out[5] = (ip_plen & 0xFF) as u8;
@@ -312,11 +313,10 @@ fn wpan_ingest_frag(tbl: &mut SixLoTable, peer_ext: &[u8; 8], peer_ip6: &[u8; 16
 }
 
 #[inline(never)]
-fn wpan_run_12frags(base: &SixLoTable, peer_ext: &[u8; 8], peer_ip6: &[u8; 16], dst_ext: &[u8; 8], frags: &[[u8; 128]; 12], flens: &[usize; 12]) -> i64 {
-    let mut tbl = *base;
+fn wpan_run_12frags(tbl: &mut SixLoTable, peer_ext: &[u8; 8], peer_ip6: &[u8; 16], dst_ext: &[u8; 8], frags: &[[u8; 128]; 12], flens: &[usize; 12]) -> i64 {
     let mut out = [0u8; 1280];
     for i in 0..12 {
-        let r = wpan_ingest_frag(&mut tbl, peer_ext, peer_ip6, dst_ext, &frags[i][..flens[i]], 1000, &mut out);
+        let r = wpan_ingest_frag(tbl, peer_ext, peer_ip6, dst_ext, &frags[i][..flens[i]], 1000, &mut out);
         if r < 0 { return 0; }
         if r > 0 { black_box(&out[..r as usize]); return r; }
     }
@@ -324,7 +324,7 @@ fn wpan_run_12frags(base: &SixLoTable, peer_ext: &[u8; 8], peer_ip6: &[u8; 16], 
 }
 
 #[inline(never)]
-fn wwan_ntb_deframe(ntb: &[u8], is32: bool, session_id: u8) -> i64 {
+fn wwan_ntb_deframe(ntb: &[u8], is32: bool, session_id: u8, dgram_copy: &mut [[u8; 1500]; 4]) -> i64 {
     let rx_len = ntb.len();
     let hdr_len = if is32 { 16 } else { 12 };
     if rx_len < hdr_len || rx_len > 16384 { return 0; }
@@ -339,7 +339,6 @@ fn wwan_ntb_deframe(ntb: &[u8], is32: bool, session_id: u8) -> i64 {
     let mut ndp_cnt = 0usize; let mut dgram_cnt = 0usize;
     let want_ndp = (if is32 { 0x00737069u32 } else { 0x00535049u32 }) | ((session_id as u32) << 24);
     let (min_ndp, ndp_hdr, stride) = if is32 { (32usize, 16usize, 8usize) } else { (16usize, 8usize, 4usize) };
-    let mut dgram_copy = [[0u8; 1500]; 4];
 
     while ndp_idx != 0 {
         if ndp_cnt >= 4 || (ndp_idx & 3) != 0 || ndp_idx < hdr_len || ndp_idx + min_ndp > block_len { return 0; }
@@ -429,8 +428,9 @@ fn main() {
     wfrags[11][3] = 104; wfrags[11][4] = (1224 >> 3) as u8;
     wfrags[11][5..61].fill(87); wflens[11] = 61;
 
-    let tbl1 = SixLoTable { slots: [SixLoSlot::empty(); 4] };
+    let mut tbl1 = SixLoTable { slots: [SixLoSlot::empty(); 4] };
     let mut tbl4 = tbl1;
+    let mut dgram_copy = [[0u8; 1500]; 4];
     let mut dummy = [0u8; 1280];
     for s in 0..3u8 {
         let mut p = [0u8; 101]; p.copy_from_slice(&wfrags[0][..101]); p[3] = 101 + s;
@@ -473,9 +473,9 @@ fn main() {
     println!("  ],\n  \"codecs\": [");
     run_bench("wpa3_eapol_m3_parse_and_classify", 100, || wpa3_parse_and_classify(black_box(&m3)), true);
     run_bench("ble_gatt_256b_fragment_and_reasm", 100, || ble_256b_frag_and_reasm(black_box(&pdu256), 4, 27), true);
-    run_bench("wpan_iphc_1280b_decompress_and_12frag_reasm_1slot", 100, || wpan_run_12frags(black_box(&tbl1), &peer_ext, &src16, &dst_ext, &wfrags, &wflens), true);
-    run_bench("wpan_iphc_1280b_decompress_and_12frag_reasm_4slots", 100, || wpan_run_12frags(black_box(&tbl4), &peer_ext, &src16, &dst_ext, &wfrags, &wflens), true);
-    run_bench("wwan_ntb16_1500b_4dgram_deframe", 100, || wwan_ntb_deframe(black_box(&ntb16), false, 0), true);
-    run_bench("wwan_ntb32_1500b_4dgram_deframe", 100, || wwan_ntb_deframe(black_box(&ntb32), true, 0), false);
+    run_bench("wpan_iphc_1280b_decompress_and_12frag_reasm_1slot", 100, || wpan_run_12frags(&mut tbl1, &peer_ext, &src16, &dst_ext, &wfrags, &wflens), true);
+    run_bench("wpan_iphc_1280b_decompress_and_12frag_reasm_4slots", 100, || wpan_run_12frags(&mut tbl4, &peer_ext, &src16, &dst_ext, &wfrags, &wflens), true);
+    run_bench("wwan_ntb16_1500b_4dgram_deframe", 100, || wwan_ntb_deframe(black_box(&ntb16), false, 0, &mut dgram_copy), true);
+    run_bench("wwan_ntb32_1500b_4dgram_deframe", 100, || wwan_ntb_deframe(black_box(&ntb32), true, 0, &mut dgram_copy), false);
     println!("  ]\n}}");
 }

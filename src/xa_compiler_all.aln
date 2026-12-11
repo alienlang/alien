@@ -114293,7 +114293,8 @@
   '(routine "rt_fbip_u8_vec_set_u56" ((v val) (off val) (x val)) -> (val)
      (attrs noguard) (tailcall "rt_w1f_u8_set_word" v off x 7 1)))
 
-;; Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+;; Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 32` on AVX2 x86-64 hosts.
+;; Eliminates rep-movsb tail stalls by using overlapping 32-byte vector loads/stores for the final 1..31 bytes.
 (def xa-air-rt-w1f-u8-copy-avx-routine ()
   '(routine "rt_w1f_u8_copy_avx" ((d i64) (s i64) (n i64)) -> ()
      (attrs noguard noinline)
@@ -114312,13 +114313,28 @@
              (set! dp (ptr+ dp 128))
              (set! sp (ptr+ sp 128))
              (set! rem (- rem 128)))
-           (vzeroupper)
-           (if (> rem 0) (memcpy dp sp rem))))
+           (if (u>= rem 64)
+             (let ((v0 (vec i32 8) (vload (vec i32 8) sp 0))
+                   (v1 (vec i32 8) (vload (vec i32 8) sp 32)))
+               (vstore (vec i32 8) dp 0 v0)
+               (vstore (vec i32 8) dp 32 v1)
+               (set! dp (ptr+ dp 64))
+               (set! sp (ptr+ sp 64))
+               (set! rem (- rem 64))))
+           (if (u>= rem 32)
+             (let ((v0 (vec i32 8) (vload (vec i32 8) sp 0)))
+               (vstore (vec i32 8) dp 0 v0)
+               (set! rem (- rem 32))))
+           (if (> rem 0)
+             (let* ((tail i64 (- n 32))
+                    (vt (vec i32 8) (vload (vec i32 8) (i64->ptr (+ s tail)) 0)))
+               (vstore (vec i32 8) (i64->ptr (+ d tail)) 0 vt)))
+           (vzeroupper)))
        (portable
          (memcpy (i64->ptr d) (i64->ptr s) n)))))
 
 ;; Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
-;; Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
+;; Empty span or self-identity offset returns dst; affine writable dst updates in place via fast scalar/AVX2 copy.
 (def xa-air-rt-w1f-u8-copy-routine ()
   '(routine "rt_w1f_u8_copy" ((dst val) (doff_v val) (src val) (soff_v val) (cnt_v val) (affine i64)) -> (val)
      (let ((dw i64 (val->i64 dst))
@@ -114339,15 +114355,47 @@
            (tailcall "rt_prim_oob_val"))
          (if (== cnt 0) (ret dst))
          (if (and (== dw sw) (== doff soff)) (ret dst))
-         (if (and (!= affine 0) (!= sb 2) (== (call "rt_w1d_vec_writable" (- (val->i64 dst) 5)) 1))
-           (let ((dp i64 (+ (+ (val->i64 dst) 11) doff))
-                 (sp i64 (+ (+ (val->i64 src) 11) soff)))
-             (if (== (val->i64 dst) (val->i64 src))
-               (call-void "rt_w1d_u8_move" dp sp cnt)
-               (if (and (u>= cnt 128) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-                 (call-void "rt_w1f_u8_copy_avx" dp sp cnt)
-                 (memcpy (i64->ptr dp) (i64->ptr sp) cnt)))
-             (ret dst)))
+         (let* ((obj0 i64 (- dw 5))
+                (ns i64 (tc-load nursery-start))
+                (ab i64 (tc-load arena-base))
+                (lo i64 (if (u< ns ab) ab ns))
+                (in_p i64
+                  (if (or (== affine 0) (== sb 2))
+                    0
+                    (if (and (u>= obj0 lo) (u< obj0 (tc-load nursery-end)))
+                      1
+                      (call "rt_w1d_vec_writable" obj0)))))
+           (if (!= in_p 0)
+             (let ((dp i64 (+ (+ (val->i64 dst) 11) doff))
+                   (sp i64 (+ (+ (val->i64 src) 11) soff)))
+               (if (and (== (val->i64 dst) (val->i64 src))
+                        (if (u< doff soff) (u< (- soff doff) cnt) (u< (- doff soff) cnt)))
+                 (call-void "rt_w1d_u8_move" dp sp cnt)
+                 (if (u< cnt 32)
+                   (let ((dptr ptr (i64->ptr dp)) (sptr ptr (i64->ptr sp)))
+                     (if (u>= cnt 16)
+                       (let ((t1 i64 (- cnt 16)) (t2 i64 (- cnt 8)))
+                         (store i64 dptr 0 (load i64 sptr 0))
+                         (store i64 dptr 8 (load i64 sptr 8))
+                         (store i64 dptr t1 (load i64 sptr t1))
+                         (store i64 dptr t2 (load i64 sptr t2)))
+                       (if (u>= cnt 8)
+                         (let ((t1 i64 (- cnt 8)))
+                           (store i64 dptr 0 (load i64 sptr 0))
+                           (store i64 dptr t1 (load i64 sptr t1)))
+                         (if (u>= cnt 4)
+                           (let ((t1 i64 (- cnt 4)))
+                             (store i32 dptr 0 (load i32 sptr 0))
+                             (store i32 dptr t1 (load i32 sptr t1)))
+                           (if (u>= cnt 2)
+                             (let ((t1 i64 (- cnt 2)))
+                               (store i16 dptr 0 (load i16 sptr 0))
+                               (store i16 dptr t1 (load i16 sptr t1)))
+                             (store i8 dptr 0 (load i8 sptr 0)))))))
+                   (if (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0)
+                     (call-void "rt_w1f_u8_copy_avx" dp sp cnt)
+                     (memcpy (i64->ptr dp) (i64->ptr sp) cnt))))
+               (ret dst))))
          (let ((total i64 (and (+ dlen 23) -8)))
            (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (+ (shr total 6) (shr cnt 6)))))
            (let* ((obj i64 (call "rt_alloc" total))
@@ -132798,8 +132846,8 @@ lJ U2 ^gJ !lJ0 5SAAAAQRxAc6 @gJ
 mJ U2 ^gJ !mJ0 5SAAAAQQ4GAAAAQ6 @gJ
 nJ U2 ^gJ !nJ0 5eAAAAQRxAc6 @gJ
 oJ U2 ^gJ !oJ0 5eAAAAQQ4GAAAAQ6 @gJ
-pJ A13 ^ !pJ0 rHlZu8wHECAAAAAAP8BQAQc4+9mBEHufv5EIEHufvZFQEHufv5FYEHuf/dAxh73fPBCxh73fXBExh73ffBGSBeMgAAAAIFoxACAAAgUgqDIAAAASBqPgAAAAzRbx4fHSFKtfXhUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki7BAAAAlh0xEUC4AAAAAAAAAMM
-qJ U51 ^dJWBiJrJsJpJSJeA !qJ0 #DA @gA #WA INI7ohUi7nUiWjUiQjUjXtv9CfwDFW5AAAASLe1+IFo44DAAAgUg6jPAAAwDFy2AAAASNC1+2L8BPU4SDAAAItIU7jUgijPAAAASBqP+AAAAPU4HDAAAIloyMlgwIlg82L8BPUIaDAAAJl48JF8+DwUidBeSJucSBv/AMlYXY3UiDnUw7PATJ2F0It4VDgUiVhMSLi0Alx0icUCQBAAAMlYXAjUiFBLSLWE4Jl40MlD2ItYRw+whFMAAAw0idhdS5s8DHivAAAATL2F4Mli2MtYXQnUOT/whkLAAAw0idhNTpkNTL2F0JlzyPcI0CAAANV42PQIYCAAAIlzx1FBSLWE4MtYXYzUOY/AhtIAAA0UhJTXHMtYXAn0g7LAdTgUj/tP6 @iJ INI+B8AhDFAAAg0iFhMTNi1FJN444zUidhMTL2FwJN4+CUnGItYRIjUwobASL2E0IFc6GgUj8hQAoD @SJ ItYfIjO @eA M14Q7jUj4hQSNCHCItYVIj0gqjASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaSLiASDG++IlICI1ISQw0idBuSNyTGJ1oTLw0idhtSNSTGItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUjDtASL2H4IFwxJ1oRLg0i1hNSBYMT5M/DEOIAAAATL2F0JF4+ACAAAIHDItYB @sJ IVIw1BGTJqdTFu9DOeGAAAATJmdSDuPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAd+w0D26BRI+BSDacAIN4xBg0gqHQdrv+JIFc6DMPSli0gifAdagUiRPPprPBTJqN6 @pJ rnASLWF0oD @rJ #eC #fC #fC #gC @dJ #gC @dJ #hC @dJ #hC @dJ #hC @WB #hC @WB
+pJ A14 ^ !pJ0 IlI+IlY8JlI0rf0DfQEAAQc4+9WAEHufvlEIEHufvFFQEHufvlFYEHuf/BAxh73fIBCxh73fQBExh73fYBGSFAIAAAASBGMgAAAAJFI6ACAAAkUg4DIAAAwc1m0g4DkciQc4+9WAEHufvlEIEHuf/BAxh73fIBCSDCMQINYwAl0goDUSDiPIy5Axh73bBQc4+9HAJNI6g0UhA7HFINo6ggUAWTc4+9mBIFw1EHuf/dQx4fHuHAAAAUGSHTQJgDAAAAAAAAww
+qJ U78 ^dJWBrJsJpJiJSJeA !qJ0 #DA @gA #WA INI7ohUi7nUiWjUiQjUjXtv9CfwDFmHBAAASLe1+IFo44DAAAgUg6jPAAAwDFCFBAAASNC1+2L8BPU4LEAAAItIU7jUgijPAAAASBqP+AAAAPU4AEAAAIloyMlgwIlg82L8BPUITEAAAJl48JF8+DwUidBeSJucSBv/AMlYXY3UiDnUw7PATJ2F0It4VDgUiVhMSLi0Alx0icUCQBAAAMlYXAjUiFBLSLWE4Jl40MlD2ItYRw+whpPAAAw0idhdS5s8DHy9AAAATL2F4Mli2MtYXQnUOT/whIPAAAw0idhNTpkNTL2F0JlzyPcItDAAANV42PQIRDAAAIlzx1FBSLWE4MtYXYzUOY/AhRMAAAg0gvXQZItIBlABAAAQZItIDlA9/AAAS5gscDgUiB3UhJTnMMtYXAn0g7LAdogUOPLnDlh0iEUCGAAAAIlzxydA6 @iJ rXAuBAAAAgUhA/QhDFAAAg0iFhMTNi1FJN444zUidhMTL2FwJN4+CUnGItYRIjUwobASL2E0IFc6GgUj8hQAoD @SJ ItYfIjO @eA M14Q7jUj4hQSNCHCItYVIj0gqjASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaSLiASDG++IlICI1ISQw0idBuSNyTGJ1oTLw0idhtSNSTGItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDjUjDtASL2H4IFwxJ1oRLg0i1hNSBYMT5M/DECgAAAATL2F0JN4+g8ggHCAAAg0iFA @sJ IVIw15GTJqdTFu9DOeRAAAATJmdSDuPQz5DSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifwDEqOAAAATPYrHEh4HINoxBg0gHHASDqeA1te6QDAAAgUwpPw8IVKSDK+BPQ4vAAAAIlY0zTa61CAAAwUiajO @pJ pjKAAAQSDuPEPMYbAAAAJN4+IMHUJN4+EMnMJN4+CMHDI9gtGAEiHkOgAAAAMlI2INI6Cg0D/6gZJ+ATNyhBJ9wvLwUjccgZBl4CrDGTJiNSDiOBL6QiPA0iMYASjlMQJywBrjETJiNSDiOCItoDIl4DItIDGgUiMcw6xkUjDBfSNuE+ItoFIl4FItoVIgUiXhASLShBIlIFHg0iE4ASJSwDrnASLWF0oD @rJ #eC #fC #fC #gC @dJ #gC @dJ #hC @dJ #hC @dJ #hC @WB #hC @WB IlYXwi0iFBOTL2F2MlD2y9BTpgNTL2F0MlD2PI4E////JN4+g8wgj3///neZ+///MlI2MtYXgzUKYz0idBNT5g9DC2u///fSDuPIPMYv9///p/j///P
 tJ U2 ^qJ !tJ0 FFTypD @qJ
 uJ U2 ^qJ !uJ0 BlbAAAAApD @qJ
 vJ U33 ^dJWBhJiJSJeA !vJ0 #DA @gA VhUilrWATh0gsDDSJuPSNe0+oewDFeiAAAASLe0+IVC+AAAAI1D+AAAAPUIBCAAAIlI8IlA0oewDFqiAAAQSJOfSBv/AMlYXonUiTnUw7PATJ2F4Mt4XDwUidhNSLWE6MlD2Pco8BAAAMlI2MtYXozUKYz0idBeS5M8DHudAAAg9BfwDFWcAAAQTFu9DEmYAAAASBn/AM9gvZzUidBdZMtIHlAUAAAATJ2FyNVIw0lRSDuvA0NBSN+3+oD @iJ INI+B8Ah4CAAAg0iFhNTNi1FJN444zUidhNTL2FyJN4+CUnGItYRYjUwobASL2E4IFc6GgUj8hQAoD @SJ #VB @eA M14Q7jUj4hQSNCHCItYVYj0gqjASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTaSLiASDG++IlICIlYRYvOCI14Q7jUiFhNSDCMEMtYXorUj8gBSLWH0ItYVgjUhS73WINo+IwHLIFo5/DAAAgEuBEQABEQABEASP8qxINo+ANXJIl4BIN4xIg0gqjASDqPC99OSFKNdkAEi3g0gHHASDqeA1N/6VgUiRjUwpPw8ItKSDK+B0VASJG98qi0iFhNSDicBlh0xEUC4AAAAAAAAAg0idBPSJyeXDjUi4XGSHTQJgDAAAAAAAAASL2F8IlI7dNM #cA @dJ #cA @dJ #cA @hJ #cA @WB #cA @WB

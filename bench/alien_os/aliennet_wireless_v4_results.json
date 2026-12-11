@@ -2,20 +2,50 @@
   "arch": "x86-64",
   "benchmarks": {
     "aoswl1_v2_checksum": 1215000,
-    "aoswl1_v2_codec_validate_ns": 2433,
-    "ble_4slot_40frag_ns": 4012,
+    "aoswl1_v2_codec_validate_ns": 279.9,
+    "ble_4slot_40frag_ns": 900.16,
     "ble_checksum": 3100000,
     "wl4_r5_accept_chk": 100000,
-    "wl4_r5_accept_ns": 3,
+    "wl4_r5_accept_ns": 3.6,
     "wl4_r5_reject_chk": 0,
-    "wl4_r5_reject_ns": 2
+    "wl4_r5_reject_ns": 2.72
   },
   "footprint": {
     "t1_stripped_o2_bytes": 4738320,
     "t1_tls_stripped_o2_bytes": 7060928
   },
   "optimization": "-O2",
-  "schema": "aliennet_wireless_v4_bench_v1",
+  "rivals": {
+    "c11_o3": {
+      "benchmarks": {
+        "aoswl1_v2_checksum": 1215000,
+        "aoswl1_v2_codec_validate_ns": 38.2,
+        "ble_4slot_40frag_ns": 296.42,
+        "ble_checksum": 3100000,
+        "wl4_r5_accept_chk": 100000,
+        "wl4_r5_accept_ns": 4.22,
+        "wl4_r5_reject_chk": 0,
+        "wl4_r5_reject_ns": 3.73
+      },
+      "flags": "gcc -O3 -march=native",
+      "source": "bench/alien_os/aliennet_wireless_v4_c_ref.c"
+    },
+    "rust_o3": {
+      "benchmarks": {
+        "aoswl1_v2_checksum": 1215000,
+        "aoswl1_v2_codec_validate_ns": 54.28,
+        "ble_4slot_40frag_ns": 239.21,
+        "ble_checksum": 3100000,
+        "wl4_r5_accept_chk": 100000,
+        "wl4_r5_accept_ns": 2.04,
+        "wl4_r5_reject_chk": 0,
+        "wl4_r5_reject_ns": 1.71
+      },
+      "flags": "rustc -C opt-level=3 -C target-cpu=native",
+      "source": "bench/alien_os/aliennet_wireless_v4_rs_ref.rs"
+    }
+  },
+  "schema": "aliennet_wireless_v4_bench_v2",
   "spec": "docs/ALIEN-OS-WIRELESS-V4-DESIGN.md#7",
   "wired_wireless_closure_modules": 0
 }

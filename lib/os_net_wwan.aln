@@ -44,7 +44,8 @@
     wwan-ntb-frame-batch wwan-ntb-deframe
     wwan-validate-modem-ip wwan-reg-state-ok-p
     wwan-quota-ledger-new wwan-quota-debit wwan-quota-reset-with-consent
-    wwan-session-reuse-allowed-p wwan-pdn-admit-p wwan-route-allowed-p)
+    wwan-session-reuse-allowed-p wwan-pdn-admit-p wwan-route-allowed-p
+    WWAN-NTB-WS-BYTES wwan-ntb-ws-count wwan-ntb-deframe-buf!)
 
   (import os_net_abi :as nabi)
   (import os_net_access :as nacc)
@@ -607,8 +608,8 @@
       -> (res/Result (list str) str)
     (if (fx> (fx+ pos stride) ndp-end)
       (res/Err "ERR_NET_PROTO: NDP missing (0, 0) datagram terminator")
-      (let ((off (if is16 (read-u16-le ntb pos) (read-u32-le ntb pos)))
-            (dlen (if is16 (read-u16-le ntb (fx+ pos 2)) (read-u32-le ntb (fx+ pos 4)))))
+      (let ((off (if is16 (bytes-u16-at ntb pos) (bytes-u32-at ntb pos)))
+            (dlen (if is16 (bytes-u16-at ntb (fx+ pos 2)) (bytes-u32-at ntb (fx+ pos 4)))))
         (cond
           ((and (fx= off 0) (fx= dlen 0))
            (if (fx= next-ndp 0)
@@ -656,12 +657,12 @@
            (res/Err "ERR_NET_PROTO: inbound NDP offset violates ndp-in-align"))
           ((or (fx< ndp-idx hdr-len) (fx> (fx+ ndp-idx min-ndp) block-len))
            (res/Err "ERR_SIZE: inbound NDP header outside declared block-len"))
-          ((not (fx= (read-u32-le ntb ndp-idx) expect-sig))
+          ((not (fx= (bytes-u32-at ntb ndp-idx) expect-sig))
            (res/Err "ERR_NET_PROTO: inbound NDP signature or session-id mismatch"))
           (t
-           (let ((ndp-len (read-u16-le ntb (fx+ ndp-idx 4)))
-                 (next-ndp (if is16 (read-u16-le ntb (fx+ ndp-idx 6))
-                             (read-u32-le ntb (fx+ ndp-idx 8)))))
+           (let ((ndp-len (bytes-u16-at ntb (fx+ ndp-idx 4)))
+                 (next-ndp (if is16 (bytes-u16-at ntb (fx+ ndp-idx 6))
+                             (bytes-u32-at ntb (fx+ ndp-idx 8)))))
              (cond
                ((or (fx< ndp-len min-ndp)
                     (not (fx= (fxand ndp-len entry-mask) 0))
@@ -694,12 +695,12 @@
            (cond
              ((fx< rx-len min-nth)
               (res/Err "ERR_SIZE: inbound NTB shorter than NTH header"))
-             ((not (fx= (read-u32-le ntb 0) (if is16 1213023054 1751999342)))
+             ((not (fx= (bytes-u32-at ntb 0) (if is16 1213023054 1751999342)))
               (res/Err "ERR_NET_PROTO: inbound NTB signature does not match committed ntb-mode"))
              (t
-              (let ((hdr-len (read-u16-le ntb 4))
-                    (block-len (if is16 (read-u16-le ntb 8) (read-u32-le ntb 8)))
-                    (ndp-idx (if is16 (read-u16-le ntb 10) (read-u32-le ntb 12))))
+              (let ((hdr-len (bytes-u16-at ntb 4))
+                    (block-len (if is16 (bytes-u16-at ntb 8) (bytes-u32-at ntb 8)))
+                    (ndp-idx (if is16 (bytes-u16-at ntb 10) (bytes-u32-at ntb 12))))
                 (cond
                   ((not (if is16 (fx= hdr-len 12) (fx= hdr-len 16)))
                    (res/Err "ERR_NET_PROTO: invalid NTH wHeaderLength"))
@@ -873,4 +874,149 @@
 
   ;; Delegate WWAN interface route confinement directly to proven Root 21 (os-wl-route-ifc-ok).
   (def wwan-route-allowed-p ((dir-inbound-new bool) (req-zone i64) (req-tls-mode i64)) -> bool
-    (wla/os-wl-route-ifc-ok 0 1 (if dir-inbound-new 1 0) req-zone req-tls-mode)))
+    (wla/os-wl-route-ifc-ok 0 1 (if dir-inbound-new 1 0) req-zone req-tls-mode))
+
+  ;; --- 9. Zero-Alloc Affine Packet-Buffer NTB16 / NTB32 Deframer ---
+
+  ;; Required byte size of reusable !u8-vec workspace for wwan-ntb-deframe-buf!.
+  ;; Layout: [0..320) 40 x (u32 start, u32 end) region table, [320..6320) up to 4 x 1500 B datagram copies,
+  ;; [6320..6322) u16 datagram count (0 on error), [6324..6332) scratch metadata.
+  (def WWAN-NTB-WS-BYTES () -> i64 6400)
+
+  ;; Read deframed datagram count from workspace ws (0 on validation failure or undersized ws).
+  (def wwan-ntb-ws-count ((ws &u8-vec)) -> i64
+    (if (fx< (u8-vec-len ws) (WWAN-NTB-WS-BYTES)) 0 (u8-vec-u16-at ws 6320)))
+
+  ;; Check whether [s..e) overlaps any recorded region [0..nreg) in ws[0..320).
+  (def- ws-region-ov-p ((s i64) (e i64) (ws &u8-vec) (i i64) (nreg i64)) -> bool
+    (if (fx>= i nreg)
+      nil
+      (let ((base (fxshl i 3)))
+        (if (and (fx< s (u8-vec-u32-at ws (fx+ base 4))) (fx< (u8-vec-u32-at ws base) e))
+          t
+          (ws-region-ov-p s e ws (fx+ i 1) nreg)))))
+
+  ;; Walk datagram entries in one validated NDP16/32 until its (0,0) terminator, writing validated copies into ws.
+  ;; Tracks monotonic prev_max (ws[6324]) so non-overlapping ordered datagrams skip the O(nreg) loop in O(1).
+  (def- ws-deframe-entries ((ntb &u8-vec) (block-len i64) (pos i64) (ndp-end i64)
+                            (meta-bits i64) (ws !u8-vec)) -> !u8-vec
+    ;; meta-bits packs: bit0=is32, bits1..4=allowed-fam, bits8..15=hdr-len, bits16..23=nreg, bits24..31=dcnt
+    (let* ((is32 (not (fx= (fxand meta-bits 1) 0)))
+           (stride (if is32 8 4)))
+      (if (fx> (fx+ pos stride) ndp-end)
+        (u8-vec-set-u16 ws 6320 0)
+        (let ((off (if is32 (u8-vec-u32-at ntb pos) (u8-vec-u16-at ntb pos)))
+              (dlen (if is32 (u8-vec-u32-at ntb (fx+ pos 4)) (u8-vec-u16-at ntb (fx+ pos 2)))))
+          (if (and (fx= off 0) (fx= dlen 0))
+            (let* ((dcnt (fxand (fxshr meta-bits 24) 255))
+                   (nreg (fxand (fxshr meta-bits 16) 255))
+                   ((ws !u8-vec) (u8-vec-set-u16 ws 6322 nreg)))
+              (u8-vec-set-u16 ws 6320 (fx+ dcnt 256)))
+            (let* ((afam (fxand (fxshr meta-bits 1) 15))
+                   (hdr-len (fxand (fxshr meta-bits 8) 255))
+                   (nreg (fxand (fxshr meta-bits 16) 255))
+                   (dcnt (fxand (fxshr meta-bits 24) 255))
+                   (dend (fx+ off dlen))
+                   (div-mask (u8-vec-u16-at ws 6340))
+                   (in-rem (u8-vec-u16-at ws 6342))
+                   (mtu (u8-vec-u16-at ws 6344)))
+              ;; Reject > 4 datagrams so every counted datagram is genuinely copied into ws[320..6320).
+              (if (or (fx= off 0) (fx= dlen 0) (fx>= dcnt 4) (fx>= nreg 40)
+                      (fx> dlen mtu) (fx< off hdr-len) (fx> dend block-len)
+                      (not (fx= (fxand off div-mask) in-rem)))
+                (u8-vec-set-u16 ws 6320 0)
+                (let* ((ipver (fxshr (u8-vec-ref ntb off) 4))
+                       (fam-ok (or (and (fx= ipver 6) (or (fx= afam 6) (fx= afam 10)))
+                                   (and (fx= ipver 4) (or (fx= afam 4) (fx= afam 10)))))
+                       (prev-max (u8-vec-u32-at ws 6324))
+                       (ndp-s (u8-vec-u32-at ws 8))
+                       (ndp-e (u8-vec-u32-at ws 12))
+                       (ov (or (and (fx< off ndp-e) (fx< ndp-s dend))
+                               (and (fx< off prev-max) (ws-region-ov-p off dend ws 0 nreg)))))
+                  (if (or (not fam-ok) ov)
+                    (u8-vec-set-u16 ws 6320 0)
+                    (let* ((base (fxshl nreg 3))
+                           ((ws !u8-vec) (u8-vec-set-u32 ws base off))
+                           ((ws !u8-vec) (u8-vec-set-u32 ws (fx+ base 4) dend))
+                           ((ws !u8-vec) (if (fx> dend prev-max) (u8-vec-set-u32 ws 6324 dend) ws))
+                           ((ws !u8-vec) (u8-vec-copy ws (fx+ 320 (fx* dcnt 1500)) ntb off dlen))
+                           (next-meta (fx+ meta-bits 16842752)))
+                      (ws-deframe-entries ntb block-len (fx+ pos stride) ndp-end next-meta ws)))))))))))
+
+  ;; Walk chained NDPs (max 4) in an inbound NTB16/32 blob without heap allocation.
+  (def- ws-deframe-chain ((ntb &u8-vec) (block-len i64) (ndp-idx i64) (ndp-cnt i64)
+                          (sid-meta i64) (ws !u8-vec)) -> !u8-vec
+    ;; sid-meta packs: bits0..31=meta-bits (with nreg/dcnt), bits32..39=session-id
+    (let* ((is32 (not (fx= (fxand sid-meta 1) 0)))
+           (hdr-len (fxand (fxshr sid-meta 8) 255))
+           (nreg (fxand (fxshr sid-meta 16) 255))
+           (sid (fxand (fxshr sid-meta 32) 255))
+           (align-mask (u8-vec-u16-at ws 6338))
+           (min-ndp (if is32 32 16))
+           (ndp-hdr (if is32 16 8))
+           (entry-mask (if is32 7 3))
+           (want-ndp (fxor (if is32 7565417 5460041) (fxshl sid 24))))
+      (if (or (fx>= ndp-cnt (NTB-MAX-NDPS)) (fx>= nreg 40) (not (fx= (fxand ndp-idx align-mask) 0))
+              (fx< ndp-idx hdr-len) (fx> (fx+ ndp-idx min-ndp) block-len)
+              (not (fx= (u8-vec-u32-at ntb ndp-idx) want-ndp)))
+        (u8-vec-set-u16 ws 6320 0)
+        (let ((ndp-len (u8-vec-u16-at ntb (fx+ ndp-idx 4)))
+              (next-ndp (if is32 (u8-vec-u32-at ntb (fx+ ndp-idx 8))
+                                 (u8-vec-u16-at ntb (fx+ ndp-idx 6)))))
+          (if (or (fx< ndp-len min-ndp) (not (fx= (fxand ndp-len entry-mask) 0))
+                  (fx> (fx+ ndp-idx ndp-len) block-len)
+                  (ws-region-ov-p ndp-idx (fx+ ndp-idx ndp-len) ws 0 nreg))
+            (u8-vec-set-u16 ws 6320 0)
+            (let* ((base (fxshl nreg 3))
+                   ((ws !u8-vec) (u8-vec-set-u32 ws base ndp-idx))
+                   ((ws !u8-vec) (u8-vec-set-u32 ws (fx+ base 4) (fx+ ndp-idx ndp-len)))
+                   (m1 (fx+ (fxand sid-meta 4294967295) 65536)) ;; nreg + 1
+                   ((ws !u8-vec) (ws-deframe-entries ntb block-len (fx+ ndp-idx ndp-hdr)
+                                                     (fx+ ndp-idx ndp-len) m1 ws))
+                   (st (u8-vec-u16-at ws 6320)))
+              (if (fx< st 256)
+                (u8-vec-set-u16 ws 6320 0)
+                (let ((dcnt (fxand st 255))
+                      (nreg2 (u8-vec-u16-at ws 6322)))
+                  (if (fx= next-ndp 0)
+                    (u8-vec-set-u16 ws 6320 dcnt)
+                    (let* ((sm2 (fxor (fxshl sid 32)
+                                      (fxor (fxand sid-meta 65535)
+                                            (fxor (fxshl nreg2 16) (fxshl dcnt 24)))))
+                           ((ws !u8-vec) (u8-vec-set-u32 ws 6324 2147483647)))
+                      (ws-deframe-chain ntb block-len next-ndp (fx+ ndp-cnt 1) sm2 ws)))))))))))
+
+  ;; Deframe an inbound NTB16 or NTB32 blob under committed NtbParams p into reusable !u8-vec ws (zero alloc).
+  ;; Returns ws untouched if len < WWAN-NTB-WS-BYTES. Enforces NtbParams alignment/div/rem/mtu, overlap, IP family,
+  ;; and up to 4 copied datagrams at ws[320..6320); writes validated count (0 on error) at ws[6320..6322).
+  (def wwan-ntb-deframe-buf! ((p NtbParams) (ntb &u8-vec) (rx-len i64) (session-id i64)
+                              (allowed-families i64) (ws !u8-vec)) -> !u8-vec
+    (if (fx< (u8-vec-len ws) (WWAN-NTB-WS-BYTES))
+      ws
+      (let* ((is32 (fx= (ntbparams-ntb-mode p) (NTB-MODE-32)))
+             (hdr-len (if is32 16 12))
+             (want-nth (if is32 1751999342 1213023054)))
+        (if (or (not (ntb-params-valid-p p)) (fx< rx-len hdr-len)
+                (fx> rx-len (u8-vec-len ntb)) (fx> rx-len (ntbparams-max-ntb-in p))
+                (fx> rx-len (NTB-MAX-SIZE)) (fx< session-id 0) (fx> session-id 255)
+                (not (or (fx= allowed-families 4) (fx= allowed-families 6) (fx= allowed-families 10)))
+                (not (fx= (u8-vec-u32-at ntb 0) want-nth))
+                (not (fx= (u8-vec-u16-at ntb 4) hdr-len)))
+          (u8-vec-set-u16 ws 6320 0)
+          (let ((block-len (if is32 (u8-vec-u32-at ntb 8) (u8-vec-u16-at ntb 8)))
+                (ndp-idx (if is32 (u8-vec-u32-at ntb 12) (u8-vec-u16-at ntb 10))))
+            (if (or (fx< block-len hdr-len) (fx> block-len rx-len) (fx= ndp-idx 0))
+              (u8-vec-set-u16 ws 6320 0)
+              (let* (((ws !u8-vec) (u8-vec-set-u32 ws 0 0))
+                     ((ws !u8-vec) (u8-vec-set-u32 ws 4 hdr-len))
+                     ((ws !u8-vec) (u8-vec-set-u32 ws 6324 hdr-len))
+                     ((ws !u8-vec) (u8-vec-set-u16 ws 6338 (fx- (ntbparams-ndp-in-align p) 1)))
+                     ((ws !u8-vec) (u8-vec-set-u16 ws 6340 (fx- (ntbparams-ndp-in-div p) 1)))
+                     ((ws !u8-vec) (u8-vec-set-u16 ws 6342 (ntbparams-ndp-in-rem p)))
+                     ((ws !u8-vec) (u8-vec-set-u16 ws 6344 (ntbparams-mtu p)))
+                     (meta0 (fxor (if is32 1 0)
+                                  (fxor (fxshl allowed-families 1)
+                                        (fxor (fxshl hdr-len 8)
+                                              (fxor (fxshl 1 16) (fxshl session-id 32)))))))
+                (ws-deframe-chain ntb block-len ndp-idx 0 meta0 ws))))))))
+)

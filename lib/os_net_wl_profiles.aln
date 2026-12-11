@@ -213,25 +213,25 @@
   (def- push-u8 ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! sb (fxand v 255)))
 
-  ;; Push an unsigned 16-bit little-endian integer to sb.
+  ;; Push an unsigned 16-bit little-endian integer to sb via inline strbuf-push-u16!.
   (def- push-u16 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+    (strbuf-push-u16! sb v))
 
-  ;; Push an unsigned 32-bit little-endian integer to sb.
+  ;; Push an unsigned 32-bit little-endian integer to sb via inline strbuf-push-u32!.
   (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u16 (push-u16 sb (fxand v 65535)) (fxand (fxshr v 16) 65535)))
+    (strbuf-push-u32! sb v))
 
-  ;; Push a 64-bit little-endian integer (in [0, ACC_MAX_ID]) to sb.
+  ;; Push a 64-bit little-endian integer (in [0, ACC_MAX_ID]) to sb via inline strbuf-push-u64!.
   (def- push-u64 ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u32 (push-u32 sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+    (strbuf-push-u64! sb v))
 
-  ;; Read u16_le at off in s (caller checks bounds).
+  ;; Read u16_le at off in s via inline bytes-u16-at (caller checks bounds).
   (def- get-u16 ((s str) (off i64)) -> i64
-    (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+    (bytes-u16-at s off))
 
-  ;; Read u32_le at off in s (caller checks bounds).
+  ;; Read u32_le at off in s via inline bytes-u32-at (caller checks bounds).
   (def- get-u32 ((s str) (off i64)) -> i64
-    (fx+ (get-u16 s off) (fxshl (get-u16 s (fx+ off 2)) 16)))
+    (bytes-u32-at s off))
 
   ;; Read u64_le at off in s, failing closed if value exceeds ACC_MAX_ID.
   (def- get-u64-safe ((s str) (off i64)) -> (res/Result i64 str)
