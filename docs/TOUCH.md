@@ -989,9 +989,9 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 **Headline live-capture results (60 FPS continuous capture):**
 
 - **iOS 26 (`iPhone 17 Pro` Apple Silicon M4 Pro Simulator, SF Symbols):**
-  - **Touch->frame:** **0.034 ms** (`34.0 us`) p50 (`1.84 ms` max, 194 frames).
-  - **10K scroll:** **0.11 ms** (`108.5 us`) p50 (128 frames).
-  - **1-line live reload:** **8.42 ms** (`0.06 ms` inc compile + `0.03 ms` TCP push of `176 B` `AMDP v1` + `8.33 ms` `hotReloadDeltaAmdp`) vs **2.42 s** (`2,416.5 ms`: `1,364.7 ms` warm `swiftc` + `502.2 ms` install + `549.6 ms` launch, **287x** faster, zero polling), preserving state (`2.4x` pinch zoom + likes).
+  - **Touch->frame:** **0.024 ms** (`24.3 us`) p50 (`0.24 ms` / `242.8 us` max, 194 frames).
+  - **10K scroll:** **0.21 ms** (`208.6 us`) p50 / **2.72 ms** (`2,723.2 us`) max (128 frames, **0.00%** 120 Hz jank).
+  - **1-line live reload:** **5.58 ms** (`0.06 ms` inc compile + `0.02 ms` TCP push of `176 B` `AMDP v1` + `5.50 ms` synchronous `hotReloadDeltaAmdp` including full UIKit theme trait cascade) vs **1.48 s** (`1,481.6 ms`: `765.2 ms` warm `swiftc` + `296.9 ms` install + `419.4 ms` launch, **266x** faster, zero polling), preserving state (`2.4x` pinch zoom + likes).
 - **Android 15 (`SDK 35` Emulator, Material 3):**
   - **Touch->frame:** **0.28 ms** (`277.0 us`) p50.
   - **10K scroll:** **0.45 ms** (`452.5 us`) p50.
@@ -1001,9 +1001,9 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 <summary>Full 60 FPS AlienPic live capture breakdown (iOS 26 & Android 15)</summary>
 
 - **iOS 26 (`iPhone 17 Pro` Apple Silicon M4 Pro Simulator, SF Symbols):**
-  - **Touch->Frame (Pinch/Pan/Heart):** **0.034 ms** (`34.0 us`) p50 (`1.84 ms` max, 194 frames)
-  - **Fast 10K Scroll:** **0.11 ms** (`108.5 us`) p50 (128 frames)
-  - **1-Line Live Reload vs. Native:** **8.42 ms** (`176 B` `AMDP` TCP push) vs. **2.42 s** warm SwiftUI rebuild + install + launch (**287x**)
+  - **Touch->Frame (Pinch/Pan/Heart):** **0.024 ms** (`24.3 us`) p50 (`0.24 ms` max, 194 frames)
+  - **Fast 10K Scroll:** **0.21 ms** (`208.6 us`) p50 / **2.72 ms** max (128 frames, **0.00%** 120 Hz jank)
+  - **1-Line Live Reload vs. Native:** **5.58 ms** (`176 B` `AMDP` TCP push) vs. **1.48 s** warm SwiftUI rebuild + install + launch (**266x**)
   - **State After Edit:** **Preserved** (`2.4x` zoom + likes)
 - **Android 15 (`SDK 35` Emulator, Material 3):**
   - **Touch->Frame (Pinch/Pan/Heart):** **0.28 ms** p50 (171 frames)
