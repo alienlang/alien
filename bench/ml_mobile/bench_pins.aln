@@ -1,0 +1,364 @@
+;;; bench/ml_mobile/bench_pins.aln -- Pure exact K-and-metric-scoped (corpus, models) pin projection
+;;; for BP-36 P_prev matching and BP-43 claim-scoped stale-PASS exclusion.
+;;; Every sub-object is projected strictly at key level to ONLY the exact keys read by Steps 0..2
+;;; and Condition 3 so neither unrelated same-model pins nor inert extra fields can alter the digest.
+;;; Pure library module: zero I/O, zero FFI, --strict-types --caps none.
+
+(module bench_pins
+  (import result :as res)
+  (import bench_jcs :as bj)
+  (import bench_quality :as bq)
+  (export mem-metric? claim-scoped-pins-sha-from)
+
+  ;; Return JObjMap at key k inside obj, or empty map when absent or non-object.
+  (def- obj-or-empty ((m bj/JObjMap) (k str)) -> bj/JObjMap
+    (match (bj/obj-obj m k) ((res/Some sub) sub) ((res/None) (map))))
+
+  ;; Return JStr when key k in m is a string, else JNull.
+  (def- opt-str-jv ((m bj/JObjMap) (k str)) -> bj/JVal
+    (match (bj/obj-str-opt m k) ((res/Some s) (bj/JStr s)) ((res/None) (bj/JNull))))
+
+  ;; Return JF64 when key k in m is a number, else JNull.
+  (def- opt-f64-jv ((m bj/JObjMap) (k str)) -> bj/JVal
+    (match (bj/obj-f64-opt m k) ((res/Some x) (bj/JF64 x)) ((res/None) (bj/JNull))))
+
+  ;; Return JInt when key k in m is an integer, else JNull.
+  (def- opt-int-jv ((m bj/JObjMap) (k str)) -> bj/JVal
+    (match (bj/obj-int-opt m k) ((res/Some x) (bj/JInt x)) ((res/None) (bj/JNull))))
+
+  ;; True iff s appears in string list xs.
+  (def- str-in? ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in? s (cdr xs)))))
+
+  ;; True iff metric is a memory peak metric (runs both decode and prefill gates for LLM, or Whisper/Vision gates).
+  (def mem-metric? ((metric str)) -> bool
+    (or (equal metric "charged_peak") (equal metric "rss_peak")))
+
+  ;; Project exact key list ks from object map m into a new JObjMap (missing keys map to JNull).
+  (def- project-keys-loop ((m bj/JObjMap) (ks (list str)) (acc bj/JObjMap)) -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (project-keys-loop m (cdr ks) (put acc k (bj/obj-get m k))))))
+
+  ;; Project optional object at key k inside parent using exact key list ks (JNull when absent/non-object).
+  (def- project-sub-keys ((parent bj/JObjMap) (k str) (ks (list str))) -> bj/JVal
+    (match (bj/obj-obj parent k)
+      ((res/None) (bj/JNull))
+      ((res/Some sub) (bj/JObj (project-keys-loop sub ks (map))))))
+
+  ;; Project a rational object strictly to exact keys ("num", "den") (scalars kept as-is, inert keys stripped).
+  (def- project-rat ((v bj/JVal)) -> bj/JVal
+    (match v
+      ((bj/JObj rm)
+       (bj/JObj (put (put (map) "num" (opt-int-jv rm "num")) "den" (opt-int-jv rm "den"))))
+      (_ v)))
+
+  ;; Project one LLM decode margin object strictly to the exact 4 keys read by eval-decode-pair.
+  (def- project-decode-margin ((lm-cls bj/JObjMap)) -> bj/JVal
+    (match (bj/obj-obj lm-cls "decode")
+      ((res/None) (bj/JNull))
+      ((res/Some dm)
+       (bj/JObj (put (put (put (put (map)
+         "delta_nll_max_ratio" (opt-f64-jv dm "delta_nll_max_ratio"))
+         "excerpt_max_ratio" (opt-f64-jv dm "excerpt_max_ratio"))
+         "pos_max_nats" (opt-f64-jv dm "pos_max_nats"))
+         "top1_rational" (project-rat (bj/obj-get dm "top1_rational")))))))
+
+  ;; Project one LLM prefill margin object strictly to the exact 3 keys read by eval-prefill-pair.
+  (def- project-prefill-margin ((lm-cls bj/JObjMap)) -> bj/JVal
+    (match (bj/obj-obj lm-cls "prefill")
+      ((res/None) (bj/JNull))
+      ((res/Some pm)
+       (bj/JObj (put (put (put (map)
+         "delta_nll_max_ratio" (opt-f64-jv pm "delta_nll_max_ratio"))
+         "prompt_max_nats" (opt-f64-jv pm "prompt_max_nats"))
+         "top1_rational" (project-rat (bj/obj-get pm "top1_rational")))))))
+
+  ;; Project one fp32_references[ref-sha] object strictly to the exact 4 keys read by Step 1 replay.
+  (def- project-fp32-ref ((refs bj/JObjMap) (ref-sha str)) -> bj/JVal
+    (if (fx= (len ref-sha) 0)
+      (bj/JNull)
+      (match (bj/obj-obj refs ref-sha)
+        ((res/None) (bj/JNull))
+        ((res/Some rm)
+         (bj/JObj (put (put (put (put (map)
+           "reference_sha256" (bj/JStr (bj/obj-str rm "reference_sha256" ref-sha)))
+           "fp32_mean_nll" (opt-f64-jv rm "fp32_mean_nll"))
+           "fp32_argmax" (bj/obj-get rm "fp32_argmax"))
+           "fp32_near_tie_mask" (bj/obj-get rm "fp32_near_tie_mask")))))))
+
+  ;; Project one decode_excerpts / prefill_prompts element (strings kept; objects restricted to 4 canonical keys).
+  (def- project-prompt-elem ((v bj/JVal)) -> bj/JVal
+    (match v
+      ((bj/JObj pm) (bj/JObj (project-keys-loop pm (list "domain" "excerpt_index" "held_out" "text") (map))))
+      (_ v)))
+
+  ;; Project a prompt/excerpt array element-by-element so inert object keys cannot alter the digest.
+  (def- project-prompt-arr-loop ((arr bj/JArrVec) (i i64) (n i64) (acc (!vec bj/JVal))) -> bj/JVal
+    (if (fx>= i n)
+      (bj/JArr (let ((done acc)) done))
+      (project-prompt-arr-loop arr (fx+ i 1) n (put acc i (project-prompt-elem (at arr i))))))
+
+  ;; Project corpus array at key k via project-prompt-elem (JNull when absent/non-array).
+  (def- project-prompt-arr ((bc bj/JObjMap) (k str)) -> bj/JVal
+    (match (bj/obj-arr bc k)
+      ((res/None) (bj/JNull))
+      ((res/Some arr) (project-prompt-arr-loop arr 0 (len arr) (vec-make (len arr) (bj/JNull))))))
+
+  ;; Resolve the effective FP32 reference sha for key k (corpus.fp32_ref_index first, else models.fp32_ref_pins).
+  (def- resolve-ref-sha ((bc bj/JObjMap) (bm bj/JObjMap) (k str)) -> str
+    (let ((s1 (bj/obj-str (obj-or-empty bc "fp32_ref_index") k "")))
+      (if (fx> (len s1) 0) s1 (bj/obj-str (obj-or-empty bm "fp32_ref_pins") k ""))))
+
+  ;; True iff s begins with prefix pfx.
+  (def- starts-with? ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; True iff s ends with suffix sfx.
+  (def- ends-with? ((s str) (sfx str)) -> bool
+    (let ((ls (len s)) (lf (len sfx)))
+      (and (fx>= ls lf) (equal (sub s (fx- ls lf) ls) sfx))))
+
+  ;; Collect all keys of m matching src|<any>|decode or src|<any>|prefill into acc.
+  (def- collect-src-ref-keys ((ks (list str)) (pfx str) (acc (map str bool))) -> (map str bool)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (if (and (starts-with? k pfx) (or (ends-with? k "|decode") (ends-with? k "|prefill")))
+          (collect-src-ref-keys (cdr ks) pfx (put acc k t))
+          (collect-src-ref-keys (cdr ks) pfx acc)))))
+
+  ;; Project every resolved ref entry for keys ks (used for delegate probes whose prompt_length may differ from K).
+  (def- project-ref-map-loop ((bc bj/JObjMap) (bm bj/JObjMap) (refs bj/JObjMap) (ks (list str)) (acc bj/JObjMap))
+    -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (rsha (resolve-ref-sha bc bm k))
+             (entry (put (put (map) "sha" (bj/JStr rsha)) "ref" (project-fp32-ref refs rsha))))
+        (project-ref-map-loop bc bm refs (cdr ks) (put acc k (bj/JObj entry))))))
+
+  ;; Project all src|*|{decode,prefill} resolved refs for a delegate claim (R2-02 probe prompt_length edge case).
+  (def- project-delegate-refs ((bc bj/JObjMap) (bm bj/JObjMap) (src str)) -> bj/JVal
+    (let* ((pfx (cat src "|"))
+           (idx (obj-or-empty bc "fp32_ref_index"))
+           (pins (obj-or-empty bm "fp32_ref_pins"))
+           (kset (collect-src-ref-keys (map-keys pins) pfx (collect-src-ref-keys (map-keys idx) pfx (map))))
+           (refs (obj-or-empty bc "fp32_references")))
+      (bj/JObj (project-ref-map-loop bc bm refs (map-keys kset) (map)))))
+
+  ;; Project comparator_runtime_params[c-arm] for config="best" strictly over keys present in rc.runtime_params.
+  ;; Mirrors check-rp-allowlist: allowlisted keys need no canonical value; other keys bind only canon[k].
+  (def- project-best-crp-loop ((canon bj/JObjMap) (allow (list str)) (ks (list str)) (acc bj/JObjMap)) -> bj/JObjMap
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (v (if (str-in? k allow)
+                  (bj/JObj (put (map) "allow" (bj/JBool t)))
+                  (bj/JObj (put (put (map) "allow" (bj/JBool nil)) "val" (bj/obj-get canon k))))))
+        (project-best-crp-loop canon allow (cdr ks) (put acc k v)))))
+
+  ;; Project comparator_runtime_params[c-arm] according to matched vs best (zero inert canonical/allowlist keys!).
+  (def- project-crp ((bm bj/JObjMap) (rc bj/JObjMap) (c-arm str) (matched-p bool)) -> bj/JVal
+    (let ((apin (obj-or-empty (obj-or-empty bm "comparator_runtime_params") c-arm)))
+      (if matched-p
+        ;; Matched Step 0 checks full JCS equality rc.runtime_params == canon, so inert keys fail Step 0.
+        (bj/obj-get apin "canonical")
+        (match (bj/obj-obj apin "canonical")
+          ((res/None) (bj/JNull))
+          ((res/Some canon)
+           (match (bj/obj-obj rc "runtime_params")
+             ((res/None) (bj/JNull))
+             ((res/Some crp)
+              (let ((allow (match (bj/obj-str-arr apin "best_allowlist") ((res/Ok xs) xs) ((res/Err _) nil))))
+                (bj/JObj (project-best-crp-loop canon allow (map-keys crp) (map)))))))))))
+
+  ;; Project exact 3 freshness_pins[src] fields read by fresh-models-pin-ok?.
+  (def- project-freshness-pin ((bm bj/JObjMap) (src str)) -> bj/JVal
+    (match (bj/obj-obj (obj-or-empty bm "freshness_pins") src)
+      ((res/None) (bj/JNull))
+      ((res/Some fpm)
+       (bj/JObj (put (put (put (map)
+         "comparator_artifact_sha256" (opt-str-jv fpm "comparator_artifact_sha256"))
+         "ampk_artifact_sha256" (opt-str-jv fpm "ampk_artifact_sha256"))
+         "corpus_sha256" (opt-str-jv fpm "corpus_sha256"))))))
+
+  ;; Project exact 12 canonical control_pins fields read by control-row-valid? / whisper-ref-valid?.
+  (def- project-control-pin ((bm bj/JObjMap) (ctrl-key str)) -> bj/JVal
+    (project-sub-keys (obj-or-empty bm "control_pins") ctrl-key (bq/required-control-pin-keys)))
+
+  ;; Project exact 2 xnnpack_control_pins fields read by xnn-row-matches-probe? (mirroring bench_replay bj/obj-obj fallback).
+  (def- project-xnn-ctrl-pin ((bm bj/JObjMap) (src str)) -> bj/JVal
+    (let ((xc (obj-or-empty bm "xnnpack_control_pins")))
+      (match (bj/obj-obj xc src)
+        ((res/Some sub) (bj/JObj (project-keys-loop sub (list "runtime_params_sha256" "threads") (map))))
+        ((res/None) (project-sub-keys xc "default" (list "runtime_params_sha256" "threads"))))))
+
+  ;; Project exact 2 whisper_system_settings[c-arm] fields read by whisper-sys-pin-ok?.
+  (def- project-whisper-sys-pin ((bm bj/JObjMap) (c-arm str)) -> bj/JVal
+    (match (bj/obj-obj (obj-or-empty bm "whisper_system_settings") c-arm)
+      ((res/None) (bj/JNull))
+      ((res/Some ws)
+       (bj/JObj (put (put (map)
+         "decoder_core_settings_id" (opt-str-jv ws "decoder_core_settings_id"))
+         "decoder_settings_id" (opt-str-jv ws "decoder_settings_id"))))))
+
+  ;; Project only the exact models.json pins & keys read by claim (ra, rc, metric) in Steps 0..2 & Cond 3 (BP-36/43).
+  (def- k-scoped-models-slice ((bm bj/JObjMap) (ra bj/JObjMap) (rc bj/JObjMap) (src str) (pt str)
+                               (is-whisp bool) (is-vis bool) (need-llm bool) (need-del bool)) -> bj/JObjMap
+    (let* ((wl-key (cat src "|" pt "|" (bj/obj-str (obj-or-empty ra "workload") "mode" "")))
+           (kv-key (cat src "|" pt))
+           (c-arm (bj/obj-str rc "arm" ""))
+           (matched-p (equal (bj/obj-str rc "config" "") "matched"))
+           (fm-p (equal (bj/obj-str rc "comparison_class" "format-matched") "format-matched"))
+           (a-bk (bj/obj-str ra "backend" ""))
+           (c-wfb (bj/obj-str (obj-or-empty rc "whisper") "fallback" ""))
+           ;; R2-02: Whisper gate validates ref-pin on EVERY Whisper claim (both format-matched and system!).
+           (ctrl-key (cond
+                       ((and need-llm (not fm-p)) (cat "llama.cpp|" src "|" a-bk))
+                       (is-whisp (cat "whisper.cpp|" src "|" a-bk))
+                       (t "")))
+           (m0 (put (put (put (put (map)
+                 "workload_pin" (bj/obj-get (obj-or-empty bm "workload_pins") wl-key))
+                 "kv_capacity_pin" (if is-vis (bj/JNull) (bj/obj-get (obj-or-empty bm "kv_capacity_pins") kv-key)))
+                 "comparator_runtime_params" (project-crp bm rc c-arm matched-p))
+                 "freshness_pin" (project-freshness-pin bm src)))
+           (m1 (if need-llm (put m0 "sanity_nll_cap" (opt-f64-jv (obj-or-empty bm "sanity_nll_caps") src)) m0))
+           (m2 (if (fx> (len ctrl-key) 0) (put m1 "control_pin" (project-control-pin bm ctrl-key)) m1))
+           (m3 (if need-del
+                 (put (put m2 "xnnpack_export_pin" (opt-str-jv (obj-or-empty bm "xnnpack_export_pins") src))
+                      "xnnpack_control_pin" (project-xnn-ctrl-pin bm src))
+                 m2))
+           (m4 (if is-whisp
+                 (let ((w0 (put m3 "whisper_audio_ctx_pin" (opt-int-jv bm "whisper_audio_ctx_pin"))))
+                   (if (equal c-wfb "on")
+                     (put w0 "whisper_system_settings" (project-whisper-sys-pin bm c-arm))
+                     w0))
+                 m3)))
+      (if is-vis
+        (put m4 "exec_artifact_quant_pin"
+             (opt-str-jv (obj-or-empty bm "exec_artifact_quant_pins") (bj/obj-str ra "exec_artifact_sha256" "")))
+        m4)))
+
+  ;; Project corpus.whisper strictly to the exact keys read by Whisper Step 0 & Step 1 (inert keys stripped!).
+  (def- project-corpus-whisper ((bc bj/JObjMap) (fm-p bool)) -> bj/JObjMap
+    (let* ((cwh (obj-or-empty bc "whisper"))
+           (fbo (project-sub-keys cwh "whisper_gate_fallback_off_defaults"
+                                  (list "temperature_inc" "entropy_thold" "logprob_thold")))
+           (w0 (put (put (put (put (put (put (put (put (put (put (map)
+                 "modality" (bj/JStr "whisper"))
+                 "whisper_gate_core_settings_id" (opt-str-jv cwh "whisper_gate_core_settings_id"))
+                 "whisper_gate_fallback_off_defaults" fbo)
+                 "whisper_norm_id" (opt-str-jv cwh "whisper_norm_id"))
+                 "whisper_ref_tokens" (bj/obj-get cwh "whisper_ref_tokens"))
+                 "natural_stop_audio_corpus_sha256" (opt-str-jv cwh "natural_stop_audio_corpus_sha256"))
+                 "natural_stop_transcript_sha256" (opt-str-jv cwh "natural_stop_transcript_sha256"))
+                 "whisper_ref_max_edits" (opt-int-jv cwh "whisper_ref_max_edits"))
+                 "format_matched_wer_rational" (project-rat (bj/obj-get cwh "format_matched_wer_rational")))
+                 "comparator_sanity_wer_rational" (project-rat (bj/obj-get cwh "comparator_sanity_wer_rational")))))
+      (if fm-p w0 (put w0 "system_wer_rational" (project-rat (bj/obj-get cwh "system_wer_rational"))))))
+
+  ;; Project corpus.vision strictly to the exact keys read by Vision Step 1 for pinned quant qnt (inert keys stripped!).
+  (def- project-corpus-vision ((bc bj/JObjMap) (bm bj/JObjMap) (ra bj/JObjMap)) -> bj/JObjMap
+    (let* ((cvi (obj-or-empty bc "vision"))
+           (qnt (bj/obj-str (obj-or-empty bm "exec_artifact_quant_pins") (bj/obj-str ra "exec_artifact_sha256" "") ""))
+           (v0 (put (put (put (put (put (put (put (put (map)
+                 "modality" (bj/JStr "vision"))
+                 "expected_dim" (opt-int-jv cvi "expected_dim"))
+                 "image_count" (opt-int-jv cvi "image_count"))
+                 "fp32_vision_ref_sha256" (opt-str-jv cvi "fp32_vision_ref_sha256"))
+                 "image_corpus_sha256" (opt-str-jv cvi "image_corpus_sha256"))
+                 "preprocessing_id" (opt-str-jv cvi "preprocessing_id"))
+                 "comparator_mean_min" (opt-f64-jv cvi "comparator_mean_min"))
+                 "comparator_min_min" (opt-f64-jv cvi "comparator_min_min"))))
+      (cond
+        ((equal qnt "F16")
+         (put (put v0 "f16_mean_min" (opt-f64-jv cvi "f16_mean_min")) "f16_min_min" (opt-f64-jv cvi "f16_min_min")))
+        ((equal qnt "Q8_0")
+         (put (put v0 "q8_0_mean_min" (opt-f64-jv cvi "q8_0_mean_min")) "q8_0_min_min" (opt-f64-jv cvi "q8_0_min_min")))
+        (t v0))))
+
+  ;; Project corpus.json strictly to the exact LLM keys & resolved FP32 references read by claim (ra, rc, metric).
+  (def- project-corpus-llm ((bc bj/JObjMap) (bm bj/JObjMap) (ra bj/JObjMap) (rc bj/JObjMap)
+                             (src str) (pt str) (need-dec bool) (need-pre bool) (need-del bool)) -> bj/JObjMap
+    (let* ((fm-p (equal (bj/obj-str rc "comparison_class" "format-matched") "format-matched"))
+           (lm (obj-or-empty bc "llm_margins"))
+           (lm-cls (obj-or-empty lm (if fm-p "format_matched" "system")))
+           (lm-fm (obj-or-empty lm "format_matched"))
+           (lm-del (obj-or-empty lm "delegate"))
+           (refs (obj-or-empty bc "fp32_references"))
+           (c0 (put (map) "modality" (bj/JStr "llm")))
+           (c1 (if need-dec
+                 (let ((dsha (resolve-ref-sha bc bm (cat src "|" pt "|decode"))))
+                   (put (put (put (put (put (put (put (put c0
+                     "decode_margin" (project-decode-margin lm-cls))
+                     "fm_decode_margin" (if fm-p (bj/JNull) (project-decode-margin lm-fm)))
+                     "decode_excerpt_count" (opt-int-jv bc "decode_excerpt_count"))
+                     "decode_positions_per_excerpt" (opt-int-jv bc "decode_positions_per_excerpt"))
+                     "decode_scored_positions" (opt-int-jv bc "decode_scored_positions"))
+                     "decode_excerpts" (project-prompt-arr bc "decode_excerpts"))
+                     "dec_ref_sha" (bj/JStr dsha))
+                     "dec_ref" (project-fp32-ref refs dsha)))
+                 c0))
+           (c2 (if need-pre
+                 (let ((psha (resolve-ref-sha bc bm (cat src "|" pt "|prefill"))))
+                   (put (put (put (put (put (put c1
+                     "prefill_margin" (project-prefill-margin lm-cls))
+                     "fm_prefill_margin" (if fm-p (bj/JNull) (project-prefill-margin lm-fm)))
+                     "prefill_prompt_count" (opt-int-jv bc "prefill_prompt_count"))
+                     "prefill_prompts" (project-prompt-arr bc "prefill_prompts"))
+                     "pre_ref_sha" (bj/JStr psha))
+                     "pre_ref" (project-fp32-ref refs psha)))
+                 c1))
+           ;; R2-02: delegate claims also read llm_margins.delegate.{decode,prefill} and delegate probe FP32 refs.
+           (c3 (if need-del
+                 (put (put (put c2
+                   "del_decode_margin" (project-decode-margin lm-del))
+                   "del_prefill_margin" (project-prefill-margin lm-del))
+                   "del_refs" (project-delegate-refs bc bm src))
+                 c2))
+           (a-arm (bj/obj-str ra "arm" ""))
+           (c-arm (bj/obj-str rc "arm" ""))
+           (need-qpar (and need-dec
+                           (or (and (or (equal a-arm "mlx-lm") (equal a-arm "mlx-swift"))
+                                    (equal (bj/obj-str ra "schedule" "") "pipelined"))
+                               (and (or (equal c-arm "mlx-lm") (equal c-arm "mlx-swift"))
+                                    (equal (bj/obj-str rc "schedule" "") "pipelined"))))))
+      (if need-qpar
+        (put (put (put c3
+          "parity_prompt_count" (opt-int-jv bc "parity_prompt_count"))
+          "parity_prompts" (bj/obj-get bc "parity_prompts"))
+          "parity_prompts_sha256" (opt-str-jv bc "parity_prompts_sha256"))
+        c3)))
+
+  ;; Compute exact K-and-metric-scoped (corpus, models) pin SHA-256 directly from (bc, bm).
+  ;; Every sub-object is key-projected to ONLY the fields read by claim (ra, rc, metric) in Steps 0..2 & Cond 3.
+  (def claim-scoped-pins-sha-from ((bc bj/JObjMap) (bm bj/JObjMap)
+                                   (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
+    (let ((src (bj/obj-str (obj-or-empty ra "model") "source_sha256" "")))
+      (if (fx= (len src) 0)
+        ""
+        (let* ((pt (str (bj/obj-int ra "prompt_tokens" 0)))
+               (is-mem (mem-metric? metric))
+               (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
+                             (and is-mem (res/some-p (bj/obj-obj ra "whisper")))))
+               (is-vis (and (not is-whisp)
+                            (or (equal metric "vision_embed")
+                                (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
+               (is-llm (and (not is-whisp) (not is-vis)))
+               (fm-p (equal (bj/obj-str rc "comparison_class" "format-matched") "format-matched"))
+               (c-del (bj/obj-str rc "delegate" ""))
+               (need-del (and (equal (bj/obj-str rc "config" "") "best")
+                              (equal (bj/obj-str rc "arm" "") "executorch")
+                              (fx> (len c-del) 0) (not (equal c-del "xnnpack"))))
+               (need-dec (and is-llm (or (equal metric "decode") is-mem need-del)))
+               (need-pre (and is-llm (or (equal metric "prefill") (equal metric "ttft_warm")
+                                         (equal metric "ttft_open_empty_cache")
+                                         (equal metric "ttft_open_warm_cache") is-mem need-del)))
+               (mslice (k-scoped-models-slice bm ra rc src pt is-whisp is-vis (or need-dec need-pre) need-del))
+               (cslice (cond
+                         (is-whisp (project-corpus-whisper bc fm-p))
+                         (is-vis (project-corpus-vision bc bm ra))
+                         (t (project-corpus-llm bc bm ra rc src pt need-dec need-pre need-del)))))
+          (bj/jcs-sha256-or (bj/JObj (put (put (map) "corpus" (bj/JObj cslice)) "models" (bj/JObj mslice))) ""))))))
