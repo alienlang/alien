@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3044,6 +3044,87 @@ pub fn xa_be_x64_peep_kill_mask(mask: Val, cm: Val, sm: Val) -> Val {
             (if cm.is_none() { None } else { xa_be_x64_peep_cm_mask(mask, cm, None) }),
             (if sm.is_none() { None } else { xa_be_x64_peep_sm_mask(mask, sm, None) })
         )
+    }
+}
+
+/// True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+/// immediately followed by `(75)` (`pause` unreachable trap tail).
+pub fn xa_be_x64_trap_call_only_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 5) || (op == 6)) && (nth(2, ins) == "rt_prim_oob")) {
+            None
+        } else if (((op == 7) || (op == 8)) && (nth(1, ins) == "rt_prim_oob")) {
+            None
+        } else if ((op == 9) && (nth(1, ins) == "rt_prim_oob")) {
+            if (pairp(r1) && (head(r1) == vec![75])) {
+                xa_be_x64_trap_call_only_p(tail(r1))
+            } else {
+                None
+            }
+        } else {
+            xa_be_x64_trap_call_only_p(r1)
+        }
+    }
+}
+
+/// Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`).
+// local
+fn xa_be_x64_trap_scan(xs: Val, mx: Val, framed: Val, prev: Val) -> Val {
+    if xs.is_none() {
+        cons(mx, framed)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let mx1 = (if ((op == 0) && numberp(nth(1, ins)) && (nth(1, ins) > mx)) { nth(1, ins) } else { mx });
+        let fr1 = (if al_truthy(&(framed)) { framed } else { ((ins == vec![1, 5, 4]) && (prev == vec![18, 5])) });
+        xa_be_x64_trap_scan(tail(xs), mx1, fr1, ins)
+    }
+}
+
+/// Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched.
+// local
+fn xa_be_x64_trap_redir(xs: Val, stub_lbl: Val, hit: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(reverse(acc), hit)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 5) || (op == 6)) && (nth(2, ins) == "rt_prim_oob")) {
+            xa_be_x64_trap_redir(tail(xs), stub_lbl, true, cons(vec![op, nth(1, ins), stub_lbl], acc))
+        } else if (((op == 7) || (op == 8)) && (nth(1, ins) == "rt_prim_oob")) {
+            xa_be_x64_trap_redir(tail(xs), stub_lbl, true, cons(vec![op, stub_lbl], acc))
+        } else {
+            xa_be_x64_trap_redir(tail(xs), stub_lbl, hit, cons(ins, acc))
+        }
+    }
+}
+
+/// Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+/// templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+pub fn xa_be_x64_peep_keep_call_trap(ir: Val, keep_call_trap_p: Val) -> Val {
+    if (keep_call_trap_p.is_none() || al_truthy(&(xa_be_x64_trap_call_only_p(ir)))) {
+        ir
+    } else {
+        let sc = xa_be_x64_trap_scan(ir, 10000, None, None);
+        let stub_lbl = al_wrap((head(sc) + 1));
+        let framed = tail(sc);
+        let rd = xa_be_x64_trap_redir(ir, stub_lbl, None, None);
+        let stub = if al_truthy(&(framed)) {
+            vec![vec![0, stub_lbl], vec![9, "rt_prim_oob"], vec![75]]
+        } else {
+            vec![vec![0, stub_lbl], vec![18, 5], vec![1, 5, 4], vec![9, "rt_prim_oob"], vec![75]]
+        };
+        let out = (if al_truthy(&(tail(rd))) { xa_append_fast(head(rd), stub) } else { head(rd) });
+        if al_truthy(&(xa_be_x64_trap_call_only_p(out))) {
+            out
+        } else {
+            panic!("{}", "xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail");
+        }
     }
 }
 

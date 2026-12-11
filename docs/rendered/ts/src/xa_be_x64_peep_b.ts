@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 92 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3227,6 +3227,91 @@ export function xaBeX64PeepKillMask(mask: unknown, cm: unknown, sm: unknown): un
       ((cm === null) ? null : xaBeX64PeepCmMask(mask, cm, null)),
       ((sm === null) ? null : xaBeX64PeepSmMask(mask, sm, null))
     );
+  }
+}
+
+/**
+ * True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+ * immediately followed by `(75)` (`pause` unreachable trap tail).
+ */
+export function xaBeX64TrapCallOnlyP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((((op === 5n) || (op === 6n)) && al_equal(nth(2n, ins), "rt_prim_oob"))) {
+      return null;
+    } else if ((((op === 7n) || (op === 8n)) && al_equal(nth(1n, ins), "rt_prim_oob"))) {
+      return null;
+    } else if (((op === 9n) && al_equal(nth(1n, ins), "rt_prim_oob"))) {
+      if ((pairp(r1) && al_equal(head(r1), [75n]))) {
+        return xaBeX64TrapCallOnlyP(tail(r1));
+      } else {
+        return null;
+      }
+    } else {
+      return xaBeX64TrapCallOnlyP(r1);
+    }
+  }
+}
+
+/** Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`). */
+// local
+function xaBeX64TrapScan(xs: unknown, mx: unknown, framed: unknown, prev: unknown): unknown {
+  if ((xs === null)) {
+    return cons(mx, framed);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const mx1 = (((op === 0n) && numberp(nth(1n, ins)) && (nth(1n, ins) > mx)) ? nth(1n, ins) : mx);
+    const fr1 = (al_truthy(framed) ? framed : (al_equal(ins, [1n, 5n, 4n]) && al_equal(prev, [18n, 5n])));
+    return xaBeX64TrapScan(tail(xs), mx1, fr1, ins);
+  }
+}
+
+/** Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched. */
+// local
+function xaBeX64TrapRedir(xs: unknown, stubLbl: unknown, hit: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(reverse(acc), hit);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 5n) || (op === 6n)) && al_equal(nth(2n, ins), "rt_prim_oob"))) {
+      return xaBeX64TrapRedir(tail(xs), stubLbl, true, cons([op, nth(1n, ins), stubLbl], acc));
+    } else if ((((op === 7n) || (op === 8n)) && al_equal(nth(1n, ins), "rt_prim_oob"))) {
+      return xaBeX64TrapRedir(tail(xs), stubLbl, true, cons([op, stubLbl], acc));
+    } else {
+      return xaBeX64TrapRedir(tail(xs), stubLbl, hit, cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+ * templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+ */
+export function xaBeX64PeepKeepCallTrap(ir: unknown, keepCallTrapP: unknown): unknown {
+  if (((keepCallTrapP === null) || al_truthy(xaBeX64TrapCallOnlyP(ir)))) {
+    return ir;
+  } else {
+    const sc = xaBeX64TrapScan(ir, 10000n, null, null);
+    const stubLbl = al_wrap((head(sc) + 1n));
+    const framed = tail(sc);
+    const rd = xaBeX64TrapRedir(ir, stubLbl, null, null);
+    const stub = (
+      al_truthy(framed)
+        ? [[0n, stubLbl], [9n, "rt_prim_oob"], [75n]]
+        : [[0n, stubLbl], [18n, 5n], [1n, 5n, 4n], [9n, "rt_prim_oob"], [75n]]
+    );
+    const out = (al_truthy(tail(rd)) ? xaAppendFast(head(rd), stub) : head(rd));
+    if (al_truthy(xaBeX64TrapCallOnlyP(out))) {
+      return out;
+    } else {
+      throw new Error("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail");
+    }
   }
 }
 

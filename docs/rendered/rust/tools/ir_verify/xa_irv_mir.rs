@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -910,16 +910,33 @@ pub fn xav_amir_check_unpriv_d4a_fns(mir_fns: Val) -> Option<String> {
     }
 }
 
-/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+/// True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 // local
-fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, op: i64, alen: i64) -> Option<String> {
+fn xav_bopts_fpx_p(bopts: Val) -> bool {
+    if al_eq(bopts, true) {
+        true
+    } else {
+        (if al_truthy(&(fixnump(bopts))) { (!((bopts & 1) == 0)) } else { None })
+    }
+}
+
+/// True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
+// local
+fn xav_bopts_priv_p(bopts: Val) -> bool {
+    (if al_truthy(&(fixnump(bopts))) { (!((bopts & 2) == 0)) } else { None })
+}
+
+/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
+/// unless `--allow-priv-isa` is also active).
+// local
+fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, allow_priv: bool, op: i64, alen: i64) -> Option<String> {
     if ((op == 235) || (op == 236)) {
         if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
             None
         } else {
             concat(fn_name, "@", idx.to_string(), ": invalid rdrand/rdseed operand in op ", op.to_string())
         }
-    } else if al_truthy(&(strict_p)) {
+    } else if (al_truthy(&(strict_p)) && (!al_truthy(&(allow_priv)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op under --strict-unpriv: ", op.to_string())
     } else if (!(alen == 1)) {
         concat(fn_name, "@", idx.to_string(), ": unexpected operands on 0-arg op ", op.to_string())
@@ -933,7 +950,7 @@ fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, o
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 /// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
-pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
+pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts: Val) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
@@ -983,7 +1000,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                 215 | 216 | 225 | 226 => {
                     al_or(
                         xav_check_fpx_inst(ins, fn_name, idx, op, alen),
-                        || if al_truthy(&(allow_fpx)) {
+                        || if al_truthy(&(xav_bopts_fpx_p(bopts))) {
                             None
                         } else {
                             concat(fn_name, "@", idx.to_string(), ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
@@ -1204,7 +1221,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     }
                 }
                 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 235 | 236 | 237 => {
-                    xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen)
+                    xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, xav_bopts_priv_p(bopts), op, alen)
                 }
                 183 => {
                     if ((alen == 3) &&
@@ -1425,15 +1442,15 @@ fn xav_amir_check_inst_labels<V>(ins: Vec<Val>, fn_name: String, idx: i64, local
 }
 
 /// Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
+pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts: Val) -> Val {
     if insts.is_none() {
         None
     } else {
-        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx);
+        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, bopts);
         if (!e.is_none()) {
             e
         } else {
-            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
+            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, bopts)
         }
     }
 }

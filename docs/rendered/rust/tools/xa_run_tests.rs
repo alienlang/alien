@@ -1762,6 +1762,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_mod_m4b.aln",
         "src/xa_comp_mod_m4b_b.aln",
         "src/xa_comp_mod_obj.aln",
+        "src/xa_comp_mod_freestanding.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
@@ -2801,7 +2802,9 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("lib-bss-gc-cap", "", xrt_aln_script(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", None), env, wd, 180),
         xrt_cmd_job("p5-a64-leaf-export", "", xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", None), env, wd, 180),
         xrt_cmd_job("p7-leaf-export-parity", "", xrt_aln_script(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", None), env, wd, 180),
-        xrt_cmd_job("export-c-zerocopy-cstr", "", xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", None), env, wd, 180)
+        xrt_cmd_job("export-c-zerocopy-cstr", "", xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", None), env, wd, 180),
+        xrt_cmd_job("alien-s-freestanding-core", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", None), env, wd, 180),
+        xrt_cmd_job("alien-s-freestanding-e2e", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", None), env, wd, 180)
     ]
 }
 
@@ -2900,6 +2903,7 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
                 env_s
             ]),
             xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", vec!["--use-compiler", "build/alien-compiler"]), env_s, wd, None),
+            xrt_cmd_job("alien-s-lean-extract", "", xrt_aln_script(repo, "tests/run_alien_s_lean_extract_test.aln", None), env_s, wd, 180),
             xrt_mk_job(sym("temp-cmd"), "air-selftest", "", vec![repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]),
             xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", vec![repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]),
             xrt_mk_job(sym("temp-cmd"), "air-m2-selftest", "", vec![repo, need_cd, "air-m2", xrt_aln_script(repo, "tests/run_air_m2_selftest.aln", None), env_s]),
@@ -3721,7 +3725,7 @@ pub fn xrt_cmd_examples(cfg: Val, jobs: Val) -> Val {
     }
 }
 
-/// Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+/// Run the `verify` command: deps preflight, bench/verify/run_verify, verify-alien-s-extract, and summary.
 // !caps: (!io !fs !exec !try)
 pub fn xrt_cmd_verify(cfg: Val) -> Val {
     let drc = xrt_ensure_deps(cfg);
@@ -3729,8 +3733,14 @@ pub fn xrt_cmd_verify(cfg: Val) -> Val {
         drc
     } else {
         let job = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", vec![cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), None, None]);
-        let st = xrt_run_serial_step(xrt_new_state(None), job);
-        head(xrt_summary(st))
+        let st1 = xrt_run_serial_step(xrt_new_state(None), job);
+        let as_job = xrt_mk_job(sym("verify-cmd"), "verify-alien-s-extract", "", vec![cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vec!["--alien-s-extract"], None]);
+        let st2 = if sh::find_lean().is_none() {
+            xrt_record_step(st1, "verify-alien-s-extract", "", 0, "[SKIP] verify-alien-s-extract: lean not found\n", "")
+        } else {
+            xrt_run_serial_step(st1, as_job)
+        };
+        head(xrt_summary(st2))
     }
 }
 
@@ -3769,8 +3779,14 @@ pub fn xrt_cmd_all(cfg: Val, jobs: Val) -> Val {
                 vec![cons("UPDATE_BENCH_DOCS", "0")]
             ]);
             let st3 = xrt_run_serial_step(st2, vjob);
+            let as_job = xrt_mk_job(sym("verify-cmd"), "verify-alien-s-extract", "", vec![cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vec!["--alien-s-extract"], None]);
+            let st4 = if sh::find_lean().is_none() {
+                xrt_record_step(st3, "verify-alien-s-extract", "", 0, "[SKIP] verify-alien-s-extract: lean not found\n", "")
+            } else {
+                xrt_run_serial_step(st3, as_job)
+            };
             sh::rm_rf(vdir);
-            head(xrt_summary(st3))
+            head(xrt_summary(st4))
         }
     }
 }

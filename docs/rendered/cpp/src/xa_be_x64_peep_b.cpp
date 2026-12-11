@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 92 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4690,6 +4690,114 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return al_cons(cm, sm);
   } else {
     return al_cons(al_if(al_is_null(cm), [&]() { return nullptr; }, [&]() { return xa_be_x64_peep_cm_mask(mask, cm, nullptr); }), al_if(al_is_null(sm), [&]() { return nullptr; }, [&]() { return xa_be_x64_peep_sm_mask(mask, sm, nullptr); }));
+  }
+}
+
+/// True when `xs` has zero direct `jcc`/`jmp` edges targeting `"rt_prim_oob"` and every `(9 "rt_prim_oob")` call is
+/// immediately followed by `(75)` (`pause` unreachable trap tail).
+[[nodiscard]] AlVal xa_be_x64_trap_call_only_p(auto xs) {
+  if (al_is_null(xs)) {
+    return true;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    if (((op == int64_t{5}) || (op == int64_t{6})) &&
+      al_equal(al_nth(int64_t{2}, ins), "rt_prim_oob")) {
+      return nullptr;
+    } else if (((op == int64_t{7}) || (op == int64_t{8})) &&
+      al_equal(al_nth(int64_t{1}, ins), "rt_prim_oob")) {
+      return nullptr;
+    } else if ((op == int64_t{9}) && al_equal(al_nth(int64_t{1}, ins), "rt_prim_oob")) {
+      if (al_is_pair(r1) && al_equal(al_head(r1), sexp(int64_t{75}))) {
+        return xa_be_x64_trap_call_only_p(al_tail(r1));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_be_x64_trap_call_only_p(r1);
+    }
+  }
+}
+
+/// Find maximum numeric local label in `xs` and detect whether `xs` establishes an `rbp` frame (`(18 5) (1 5 4)`).
+// local
+[[nodiscard]] AlVal xa_be_x64_trap_scan(auto xs, auto mx, auto framed, auto prev) {
+  if (al_is_null(xs)) {
+    return al_cons(mx, framed);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto mx1 = al_if(((op == int64_t{0}) && al_is_int(al_nth(int64_t{1}, ins)) && (al_nth(int64_t{1}, ins) > mx)), [&]() { return al_nth(int64_t{1}, ins); }, [&]() { return mx; });
+    const auto fr1 = al_or(
+      framed,
+      [&]() -> AlVal {
+        return (al_equal(ins, sexp(int64_t{1}, int64_t{5}, int64_t{4})) &&
+          al_equal(prev, sexp(int64_t{18}, int64_t{5})));
+      }
+    );
+    return xa_be_x64_trap_scan(al_tail(xs), mx1, fr1, ins);
+  }
+}
+
+/// Rewrite any collapsed `jcc`/`jmp "rt_prim_oob"` to target local stub label `stub-lbl`, tracking whether any matched.
+// local
+[[nodiscard]] AlVal xa_be_x64_trap_redir(auto xs, auto stub_lbl, auto hit, auto acc) {
+  if (al_is_null(xs)) {
+    return al_cons(al_reverse(acc), hit);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if (((op == int64_t{5}) || (op == int64_t{6})) &&
+      al_equal(al_nth(int64_t{2}, ins), "rt_prim_oob")) {
+      return xa_be_x64_trap_redir(
+        al_tail(xs),
+        stub_lbl,
+        true,
+        al_cons(al_list(op, al_nth(int64_t{1}, ins), stub_lbl), acc)
+      );
+    } else if (((op == int64_t{7}) || (op == int64_t{8})) &&
+      al_equal(al_nth(int64_t{1}, ins), "rt_prim_oob")) {
+      return xa_be_x64_trap_redir(al_tail(xs), stub_lbl, true, al_cons(al_list(op, stub_lbl), acc));
+    } else {
+      return xa_be_x64_trap_redir(al_tail(xs), stub_lbl, hit, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Opt-in freestanding trap-call preservation (`keep-call-trap-p`, default `nil`): no-op on hosted builds so preassembled
+/// templates stay byte-identical; when true, redirects any collapsed `jcc`/`jmp "rt_prim_oob"` through a local call stub.
+[[nodiscard]] AlVal xa_be_x64_peep_keep_call_trap(auto ir, auto keep_call_trap_p) {
+  if (al_is_null(keep_call_trap_p) || al_truthy(xa_be_x64_trap_call_only_p(ir))) {
+    return ir;
+  } else {
+    const auto sc = xa_be_x64_trap_scan(ir, int64_t{10000}, nullptr, nullptr);
+    const auto stub_lbl = al_fx_add(al_head(sc), int64_t{1});
+    const auto framed = al_tail(sc);
+    const auto rd = xa_be_x64_trap_redir(ir, stub_lbl, nullptr, nullptr);
+    const auto stub = [&]() -> AlVal {
+      if (al_truthy(framed)) {
+        return al_list(
+          al_list(int64_t{0}, stub_lbl),
+          sexp(int64_t{9}, "rt_prim_oob"),
+          sexp(int64_t{75})
+        );
+      } else {
+        return al_list(
+          al_list(int64_t{0}, stub_lbl),
+          sexp(int64_t{18}, int64_t{5}),
+          sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+          sexp(int64_t{9}, "rt_prim_oob"),
+          sexp(int64_t{75})
+        );
+      }
+    }();
+    const auto out = al_if(al_truthy(al_tail(rd)), [&]() { return xa_append_fast(al_head(rd), stub); }, [&]() { return al_head(rd); });
+    if (al_truthy(xa_be_x64_trap_call_only_p(out))) {
+      return out;
+    } else {
+      throw std::runtime_error(al_str("xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail"));
+    }
   }
 }
 

@@ -3965,8 +3965,9 @@ private fun xavA64Names910P(xs: Any?): Boolean {
     }
 }
 
-// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
-private fun xavA64X9EpiTailP(imap: List<Any?>, i: Long, n: Long): Boolean {
+// True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`,
+// crossing shared epilogue labels `(lbl L)` and bounded local branches `(b L)` to tail-merged epilogues.
+private fun xavA64X9EpiTailP(imap: List<Any?>, i: Long, n: Long, bmap: List<Any?>, l2b: XaiStrIntMap, hops: Long): Boolean {
     if (i >= n) {
         return null
     } else {
@@ -3981,6 +3982,13 @@ private fun xavA64X9EpiTailP(imap: List<Any?>, i: Long, n: Long): Boolean {
                 imap[(i + 2L).toInt()] == listOf("ret")) -> {
                 return true
             }
+            op == "lbl" -> {
+                return xavA64X9EpiTailP(imap, i + 1L, n, bmap, l2b, hops)
+            }
+            (op == "b" && hops > 0L && l2b.containsKey(xavLblKey(xavI1(ins)))) -> {
+                val tb = l2b[xavLblKey(xavI1(ins))]
+                return xavA64X9EpiTailP(imap, bmap[tb.toInt()].first, n, bmap, l2b, hops - 1L)
+            }
             ((op == "ldp-off" ||
                     op == "ldp-d-off" ||
                     op == "ldur-x" ||
@@ -3988,7 +3996,7 @@ private fun xavA64X9EpiTailP(imap: List<Any?>, i: Long, n: Long): Boolean {
                     op == "ldur-d" ||
                     op == "ldr-d") &&
                 (if (op == "ldp-off" || op == "ldp-d-off") xavI3(ins) else xavI2(ins)) == 29L) -> {
-                return xavA64X9EpiTailP(imap, i + 1L, n)
+                return xavA64X9EpiTailP(imap, i + 1L, n, bmap, l2b, hops)
             }
             else -> {
                 return null
@@ -4040,13 +4048,13 @@ private fun xavA64AnyMemBase(ins: List<Any?>): Long {
 // via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
 // `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
 // Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
-private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, slot: Long, seenReload: Boolean, depth: Long): Boolean {
+private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, slot: Long, seenReload: Boolean, depth: Long, bmap: List<Any?>, l2b: XaiStrIntMap): Boolean {
     when {
         i >= n -> {
             return (seenReload && depth == 0L)
         }
         i == saveIdx -> {
-            return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+            return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
         }
         else -> {
             val ins = imap[i.toInt()]
@@ -4056,14 +4064,14 @@ private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, s
                 rng != null -> {
                     if (rng.first < (slot + 8L) && rng.second > slot) {
                         return (xavA64X9SlotReloadP(ins, slot) &&
-                            xavA64X9EpiTailP(imap, i + 1L, n) &&
-                            xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, true, depth))
+                            xavA64X9EpiTailP(imap, i + 1L, n, bmap, l2b, 4L) &&
+                            xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, true, depth, bmap, l2b))
                     } else {
-                        return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                        return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                     }
                 }
                 op == "lbl" -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                 }
                 (i < saveIdx &&
                     (ins == listOf("stp-pre", 29L, 30L, 31L, -2L) ||
@@ -4071,14 +4079,14 @@ private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, s
                         ((op == "sub-i" || op == "sub-i12" || op == "sub-ext") &&
                             xavI1(ins) == 31L &&
                             xavI2(ins) == 31L))) -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                 }
                 (i > saveIdx &&
                     ins == listOf("mov-rr", 31L, 29L) &&
                     (i + 2L) < n &&
                     imap[(i + 1L).toInt()] == listOf("ldp-post", 29L, 30L, 31L, 2L) &&
                     imap[(i + 2L).toInt()] == listOf("ret")) -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                 }
                 (i > saveIdx &&
                     ins == listOf("ldp-post", 29L, 30L, 31L, 2L) &&
@@ -4086,7 +4094,7 @@ private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, s
                     imap[(i - 1L).toInt()] == listOf("mov-rr", 31L, 29L) &&
                     (i + 1L) < n &&
                     imap[(i + 1L).toInt()] == listOf("ret")) -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                 }
                 (i > saveIdx &&
                     op == "stp-pre" &&
@@ -4096,7 +4104,7 @@ private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, s
                     !(xavI2(ins) == 29L) &&
                     !(xavI1(ins) == 31L) &&
                     !(xavI2(ins) == 31L)) -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth + 1L)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth + 1L, bmap, l2b)
                 }
                 (i > saveIdx &&
                     depth > 0L &&
@@ -4107,44 +4115,55 @@ private fun xavA64X9SlotOkP(imap: List<Any?>, i: Long, n: Long, saveIdx: Long, s
                     !(xavI2(ins) == 29L) &&
                     !(xavI1(ins) == 31L) &&
                     !(xavI2(ins) == 31L)) -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth - 1L)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth - 1L, bmap, l2b)
                 }
                 (op == "stp-pre" || op == "ldp-post") -> {
                     return null
                 }
                 xavA64AnyMemP(ins) -> {
                     val b = xavA64AnyMemBase(ins)
-                    if (b == 29L || b == 31L || xavA64OpHasRegP(ins.second, 29L)) {
+                    val ix = xavA64AnyMemIdxReg(ins)
+                    if (b == 29L ||
+                        b == 31L ||
+                        ix == 29L ||
+                        !((xavA64GprValReadMask(ins) and (xavBit(29L) or xavBit(31L))) == 0L) ||
+                        !((xavA64GprWriteMask(ins) and xavBit(29L)) == 0L)) {
                         return null
                     } else {
-                        return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                        return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                     }
                 }
-                (xavA64OpHasRegP(ins.second, 29L) ||
-                    !((xavA64GprValReadMask(ins) and (xavBit(29L) or xavBit(31L))) == 0L) ||
+                (!((xavA64GprValReadMask(ins) and (xavBit(29L) or xavBit(31L))) == 0L) ||
                     !((xavA64GprWriteMask(ins) and xavBit(29L)) == 0L) ||
-                    (op == "mov-rr" && xavI1(ins) == 31L)) -> {
+                    (run {
+                            when (op) {
+                                "mov-rr", "add-i", "add-i12", "sub-i", "sub-i12", "add-ext", "sub-ext" -> {
+                                    true
+                                }
+                                else -> {
+                                    null
+                                }
+                            }
+                        } != null &&
+                        xavI1(ins) == 31L)) -> {
                     return null
                 }
                 else -> {
-                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth)
+                    return xavA64X9SlotOkP(imap, i + 1L, n, saveIdx, slot, seenReload, depth, bmap, l2b)
                 }
             }
         }
     }
 }
 
-// True when operand list `xs` contains register number `reg`.
-private fun xavA64OpHasRegP(xs: Any?, reg: Long): Boolean {
-    when {
-        !pairp(xs) -> {
-            return null
-        }
-        xs.first == reg -> {
-            return true
+// Index GPR for register-indexed AArch64 loads/stores (`ldr-r*`/`str-r*`), or -1 for all other instructions.
+private fun xavA64AnyMemIdxReg(ins: List<Any?>): Long {
+    when (ins.first) {
+        "ldr-rx", "ldr-rw", "ldrsw-rx", "ldr-rh", "ldrsh-rx", "ldr-rb", "ldrsb-rx", "ldr-rd", "ldr-rs", "ldr-rq", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq" -> {
+            return xavI3(ins)
         }
         else -> {
-            return xavA64OpHasRegP(xs.second, reg)
+            return -1L
         }
     }
 }
@@ -4153,13 +4172,13 @@ private fun xavA64OpHasRegP(xs: Any?, reg: Long): Boolean {
 // (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
 // 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
 // prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
-private fun xavA64X9BlkEff(imap: List<Any?>, i: Long, e: Long, env: XaiStrSet, x10e: Boolean, entryP: Boolean): Long {
+private fun xavA64X9BlkEff(imap: List<Any?>, i: Long, e: Long, env: XaiStrSet, x10e: Boolean, entryP: Boolean, bmap: List<Any?>, l2b: XaiStrIntMap): Long {
     when {
         i >= e -> {
             return 0L
         }
         !xavA64X9CandP(imap[i.toInt()]) -> {
-            return xavA64X9BlkEff(imap, i + 1L, e, env, x10e, entryP)
+            return xavA64X9BlkEff(imap, i + 1L, e, env, x10e, entryP, bmap, l2b)
         }
         else -> {
             val ins = imap[i.toInt()]
@@ -4169,10 +4188,13 @@ private fun xavA64X9BlkEff(imap: List<Any?>, i: Long, e: Long, env: XaiStrSet, x
             val ri = if (sl >= -4096L) xavA64X9RestoreIdx(imap, i + 1L, e, sl, env) else -1L
             when {
                 ri >= 0L -> {
-                    return xavA64X9BlkEff(imap, ri + 1L, e, env, x10e, entryP)
+                    return xavA64X9BlkEff(imap, ri + 1L, e, env, x10e, entryP, bmap, l2b)
                 }
-                (entryP && sl >= -4096L && sl <= -8L && xavA64X9SlotOkP(imap, 0L, imap.size, i, sl, null, 0L)) -> {
-                    return xavA64X9BlkEff(imap, i + 1L, e, env, x10e, null)
+                (entryP &&
+                    sl >= -4096L &&
+                    sl <= -8L &&
+                    xavA64X9SlotOkP(imap, 0L, imap.size, i, sl, null, 0L, bmap, l2b)) -> {
+                    return xavA64X9BlkEff(imap, i + 1L, e, env, x10e, null, bmap, l2b)
                 }
                 (xavA64X9ReadP(ins, env) ||
                     (x10e && (op == "b" || op == "bl") && xavI1(ins) == "rt_tail_guard")) -> {
@@ -4200,7 +4222,9 @@ private fun xavA64X9BlkEff(imap: List<Any?>, i: Long, e: Long, env: XaiStrSet, x
                                 }
                             }
                         },
-                        entryP
+                        entryP,
+                        bmap,
+                        l2b
                     )
                 }
             }
@@ -4318,7 +4342,22 @@ private fun xavA64X9Pass(cfg: List<Any?>, b: Long, env: XaiStrSet, live: XaiIntS
         val l2b = nth(3L, cfg)
         val addr = nth(4L, cfg)
         val jt = nth(5L, cfg)
-        val eff = if (live.containsKey(b)) 3L else xavA64X9BlkEff(imap, bmap[b.toInt()].first, bmap[b.toInt()].second, env, null, b == 0L)
+        val eff = run {
+            if (live.containsKey(b)) {
+                3L
+            } else {
+                xavA64X9BlkEff(
+                    imap,
+                    bmap[b.toInt()].first,
+                    bmap[b.toInt()].second,
+                    env,
+                    null,
+                    b == 0L,
+                    bmap,
+                    l2b
+                )
+            }
+        }
         val on = (eff == 1L ||
             (eff == 0L &&
                 xavListFold(

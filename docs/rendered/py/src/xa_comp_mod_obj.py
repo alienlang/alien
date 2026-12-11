@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3130,9 +3130,19 @@ def xa_obj_main_nursery_bytes_td(raw, td):
         return nb
 
 # 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
+# Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 # !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_cli():
     av = xa_obj_cli_after_dd(sys_argv())
+    if al_truthy(xa_fs_argv_freestanding_p(av)):
+        return xa_fs_compile_cli(av)
+    else:
+        return xa_compile_air_obj_cli_hosted(av)
+
+# Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
+# local
+# !caps: (!io !fs !exec !try !jit)
+def xa_compile_air_obj_cli_hosted(av):
     defaults = map_put(map_put(map_put(map_put({}, "target", "x86-64-linux"), "caps", "all"), "shake", True), "lib-prefix", "")
     opts = xa_obj_cli_parse(av, defaults)
     out_obj = opts.get("out-obj")

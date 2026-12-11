@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 41 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 53 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,8 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -2934,8 +2936,8 @@ function xavA64W93PosCases() {
 }
 
 /**
- * Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
- * x9 closure-environment read.
+ * Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+ * an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
  */
 // local
 /** @returns {readonly unknown[]} */
@@ -2987,13 +2989,88 @@ function xavA64IsrX9PosCases() {
           ]
         ]
       ]
+    ],
+    [
+      "a64-pos-isr-x9-multi-exit",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64p2",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64p2"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stp-off"), 9n, 10n, 29n, -2n],
+              [sym("cmp-i"), 1n, 8n],
+              [sym("bcond"), "lt", 29n],
+              [sym("movz"), 0n, 29n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")],
+              [sym("lbl"), 29n],
+              [sym("movn"), 0n, 0n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      "a64-pos-isr-x9-tail-merged-epi",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64p3",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64p3"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stp-off"), 9n, 10n, 29n, -2n],
+              [sym("cmp-i"), 1n, 8n],
+              [sym("bcond"), "ge", ".Lge"],
+              [sym("movn"), 0n, 0n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("b"), ".Ltm_0"],
+              [sym("lbl"), ".Lge"],
+              [sym("movz"), 0n, 0n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("lbl"), ".Ltm_0"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
     ]
   ];
 }
 
 /**
  * Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
- * and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+ * add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
  */
 // local
 /** @returns {readonly unknown[]} */
@@ -3228,6 +3305,86 @@ function xavA64IsrX9NegCases() {
               [sym("stur-x"), 9n, 29n, -16n],
               [sym("ldp-post"), 0n, 1n, 31n, 2n],
               [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-multi-exit-env-read",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n6",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n6"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stp-off"), 9n, 10n, 29n, -2n],
+              [sym("cmp-i"), 1n, 8n],
+              [sym("bcond"), "ge", ".Lge"],
+              [sym("ldr-x"), 0n, 9n, 8n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")],
+              [sym("lbl"), ".Lge"],
+              [sym("movz"), 0n, 0n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-isr-x9-tail-merge-bad-jump",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_isr_a64n7",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_isr_a64n7"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 16n],
+              [sym("stp-off"), 9n, 10n, 29n, -2n],
+              [sym("cmp-i"), 1n, 8n],
+              [sym("bcond"), "ge", ".Lge"],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
+              [sym("b"), ".Lbad"],
+              [sym("lbl"), ".Lbad"],
+              [sym("mov-rr"), 0n, 9n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")],
+              [sym("lbl"), ".Lge"],
+              [sym("movz"), 0n, 0n, 0n],
+              [sym("ldp-off"), 9n, 10n, 29n, -2n],
               [sym("mov-rr"), 31n, 29n],
               [sym("ldp-post"), 29n, 30n, 31n, 2n],
               [sym("ret")]
@@ -5350,6 +5507,828 @@ function xavA64NegM8InterprocCases() {
   ];
 }
 
+/** Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`. */
+// local
+/** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
+function xavFsX64Dump(insts) {
+  return [
+    sym("xa-air-mir-dump"),
+    "fs-x64",
+    null,
+    null,
+    [["xfn_fsp", 0n, 0n, true, cons([0n, "xfn_fsp"], insts)]]
+  ];
+}
+
+/** Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`. */
+// local
+/** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
+function xavFsA64V2Dump(insts) {
+  return [
+    sym("xa-air-a64-mir-dump-v2"),
+    "a64-alien-s",
+    null,
+    null,
+    [
+      [
+        "leaf_fsa",
+        0n,
+        32n,
+        true,
+        cons([sym("lbl"), "leaf_fsa"], insts),
+        null,
+        [sym("ev"), 1n, [sym("csp-v1"), 0n, -1n, [sym("imap")], [sym("def")], [sym("use")], [sym("calls")]]]
+      ]
+    ]
+  ];
+}
+
+/** Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`. */
+// local
+/** @param {readonly unknown[]} rows @param {readonly unknown[]} rtTbls @param {boolean} fsP @returns {(string | null)} */
+function xavFsRunRows(rows, rtTbls, reqArch, fsP) {
+  if ((rows === null)) {
+    return null;
+  } else {
+    const r = head(rows);
+    const lbl = nth(0n, r);
+    const dump = nth(1n, r);
+    const wantOk = nth(2n, r);
+    const subS = nth(3n, r);
+    const [ok, msg, _af, _mf, _mi] = xavVerifyDumpFormBoundRt(dump, rtTbls, reqArch, fsP);
+    if ((al_truthy(wantOk) && (!al_truthy(ok)))) {
+      return ("fs-irv positive failed [" + lbl + "]: " + msg);
+    } else if (((!al_truthy(wantOk)) && al_truthy(ok))) {
+      return ("fs-irv negative unexpectedly passed [" + lbl + "]");
+    } else if (((!al_truthy(wantOk)) && stringp(subS) && (!(al_truthy(xavStrContainsP(msg, subS)))))) {
+      return ("fs-irv negative wrong msg [" + lbl + "]: got '" + msg + "' expected '" + subS + "'");
+    } else {
+      return xavFsRunRows(tail(rows), rtTbls, reqArch, fsP);
+    }
+  }
+}
+
+/** Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`. */
+// local
+/** @param {readonly unknown[]} ops @param {readonly unknown[]} rtB @param {readonly unknown[]} rtBp @returns {(string | null)} */
+function xavFsCheckX64Ops(ops, rtB, rtBp) {
+  if ((ops === null)) {
+    return null;
+  } else {
+    const op = head(ops);
+    const d = xavFsX64Dump([[op], [4n, 0n, 7n], [21n]]);
+    const [ok1, _m1, _a1, _f1, _i1] = xavVerifyAirFormRt(d, rtB);
+    const [ok2, m2, _a2, _f2, _i2] = xavVerifyAirFormRt(d, rtBp);
+    if (al_truthy(ok1)) {
+      return ("fs-irv x64 op " + al_str(op) + " unexpectedly passed --strict-unpriv");
+    } else if ((!al_truthy(ok2))) {
+      return ("fs-irv x64 op " + al_str(op) + " failed --strict-unpriv --allow-priv-isa: " + m2);
+    } else {
+      return xavFsCheckX64Ops(tail(ops), rtB, rtBp);
+    }
+  }
+}
+
+/** Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries. */
+// local
+/** @param {readonly unknown[]} rtB @param {readonly unknown[]} rtBp @returns {(string | null)} */
+function xavFsTestX64PrivIsa(rtB, rtBp) {
+  const e0 = xavFsCheckX64Ops([227n, 228n, 229n, 230n, 231n, 232n, 233n, 234n, 237n], rtB, rtBp);
+  if ((!(e0 === null))) {
+    return e0;
+  } else {
+    return xavFsRunRows([
+      ["x64-pos-rdtsc", xavFsX64Dump([[68n], [4n, 0n, 7n], [21n]]), true, null],
+      [
+        "x64-pos-cpuid",
+        xavFsX64Dump([[18n, 3n], [4n, 0n, 0n], [4n, 1n, 0n], [103n], [19n, 3n], [4n, 0n, 7n], [21n]]),
+        true,
+        null
+      ],
+      [
+        "x64-pos-cpuid-slot-reuse",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 48n],
+          [3n, 5n, -32n, 3n],
+          [4n, 0n, 0n],
+          [4n, 1n, 0n],
+          [103n],
+          [2n, 3n, 5n, -32n],
+          [3n, 5n, -32n, 1n],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        true,
+        null
+      ],
+      [
+        "x64-neg-cpuid-clobber-after-restore",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 48n],
+          [3n, 5n, -32n, 3n],
+          [4n, 0n, 0n],
+          [4n, 1n, 0n],
+          [103n],
+          [2n, 3n, 5n, -32n],
+          [4n, 3n, 1n],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        null,
+        "unsaved callee-saved reg rbx"
+      ],
+      ["x64-pos-rdrand", xavFsX64Dump([[235n, 0n], [4n, 0n, 7n], [21n]]), true, null],
+      ["x64-pos-rdseed", xavFsX64Dump([[236n, 0n], [4n, 0n, 7n], [21n]]), true, null],
+      ["x64-neg-syscall", xavFsX64Dump([[53n], [4n, 0n, 7n], [21n]]), null, "forbidden raw syscall"],
+      ["x64-neg-rdgsbase", xavFsX64Dump([[177n, 0n], [4n, 0n, 7n], [21n]]), null, "forbidden rdgsbase"],
+      ["x64-neg-wrgsbase", xavFsX64Dump([[178n, 0n], [4n, 0n, 7n], [21n]]), null, "forbidden wrgsbase"],
+      [
+        "x64-neg-ind-call",
+        xavFsX64Dump([[18n, 5n], [1n, 5n, 4n], [20n, 0n], [59n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]]),
+        null,
+        "call"
+      ],
+      ["x64-neg-ind-jmp", xavFsX64Dump([[60n, 0n]]), null, "jmp"],
+      ["x64-neg-gs-write", xavFsX64Dump([[71n, 0n, 0n], [4n, 0n, 7n], [21n]]), null, "gs:"],
+      [
+        "x64-neg-rt-ffi",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 8n],
+          [9n, "rt_b_ffi_call"],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        null,
+        "rt_b_ffi_call"
+      ],
+      [
+        "x64-neg-rt-io",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 8n],
+          [9n, "rt_b_read_file"],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        null,
+        "rt_b_read_file"
+      ],
+      [
+        "x64-neg-rt-fd-open",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 8n],
+          [9n, "rt_b_fd_open"],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        null,
+        "rt_b_fd_open"
+      ],
+      [
+        "x64-neg-cross-unit",
+        xavFsX64Dump([
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [12n, 4n, 8n],
+          [9n, "xfn_ext_other"],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]),
+        null,
+        "cross-unit"
+      ],
+      ["x64-neg-cpuid-rbx", xavFsX64Dump([[4n, 0n, 0n], [103n], [4n, 0n, 7n], [21n]]), null, "rbx"]
+    ], rtBp, "x86-64", true);
+  }
+}
+
+/** Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`. */
+// local
+/** @param {readonly unknown[]} encs @param {readonly unknown[]} rtB @param {readonly unknown[]} rtBp @returns {(string | null)} */
+function xavFsCheckA64Sysregs(op, encs, rtB, rtBp) {
+  if ((encs === null)) {
+    return null;
+  } else {
+    const enc = head(encs);
+    const d = xavFsA64V2Dump([[op, 0n, enc], [sym("movz"), 0n, 7n, 0n], [sym("ret")]]);
+    const [ok1, _m1, _a1, _f1, _i1] = xavA64VerifyFormRt(d, rtB);
+    const [ok2, m2, _a2, _f2, _i2] = xavA64VerifyFormRt(d, rtBp);
+    if (al_truthy(ok1)) {
+      return ("fs-irv a64 " + al_str(op) + " " + al_str(enc) + " unexpectedly passed --strict-unpriv");
+    } else if ((!al_truthy(ok2))) {
+      return ("fs-irv a64 " + al_str(op) + " " + al_str(enc) + " failed --strict-unpriv --allow-priv-isa: " + m2);
+    } else {
+      return xavFsCheckA64Sysregs(op, tail(encs), rtB, rtBp);
+    }
+  }
+}
+
+/** Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`. */
+// local
+/** @param {readonly unknown[]} insList @param {readonly unknown[]} rtB @param {readonly unknown[]} rtBp @returns {(string | null)} */
+function xavFsCheckA64PrivOps(insList, rtB, rtBp) {
+  if ((insList === null)) {
+    return null;
+  } else {
+    const ins = head(insList);
+    const d = xavFsA64V2Dump([ins, [sym("movz"), 0n, 7n, 0n], [sym("ret")]]);
+    const [ok1, _m1, _a1, _f1, _i1] = xavA64VerifyFormRt(d, rtB);
+    const [ok2, m2, _a2, _f2, _i2] = xavA64VerifyFormRt(d, rtBp);
+    if (al_truthy(ok1)) {
+      return ("fs-irv a64 " + al_str(head(ins)) + " unexpectedly passed --strict-unpriv");
+    } else if ((!al_truthy(ok2))) {
+      return ("fs-irv a64 " + al_str(head(ins)) + " failed --strict-unpriv --allow-priv-isa: " + m2);
+    } else {
+      return xavFsCheckA64PrivOps(tail(insList), rtB, rtBp);
+    }
+  }
+}
+
+/** Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives). */
+// local
+/** @param {readonly unknown[]} rtB @param {readonly unknown[]} rtBp @returns {(string | null)} */
+function xavFsTestA64PrivIsa(rtB, rtBp) {
+  const roRw = [
+    16389n,
+    16432n,
+    16944n,
+    17984n,
+    17986n,
+    17987n,
+    18011n,
+    18016n,
+    18018n,
+    18019n,
+    18020n,
+    18021n,
+    18022n,
+    18023n,
+    22816n,
+    22817n,
+    24320n,
+    24322n,
+    24344n,
+    24345n,
+    24346n
+  ];
+  const woRw = [
+    16944n,
+    17985n,
+    17987n,
+    18009n,
+    18013n,
+    18014n,
+    18015n,
+    18017n,
+    18019n,
+    18020n,
+    18021n,
+    18022n,
+    18023n,
+    24344n,
+    24345n,
+    24346n
+  ];
+  const e1 = xavFsCheckA64Sysregs(sym("mrs-sysreg"), roRw, rtB, rtBp);
+  const e2 = ((e1 === null) ? xavFsCheckA64Sysregs(sym("msr-sysreg"), woRw, rtB, rtBp) : e1);
+  const e3 = (
+    (e2 === null)
+      ? xavFsCheckA64PrivOps([
+        [sym("hvc"), 0n],
+        [sym("smc"), 0n],
+        [sym("wfi")],
+        [sym("dc-cvac"), 0n],
+        [sym("dc-civac"), 0n],
+        [sym("dc-ivac"), 0n],
+        [sym("ic-ivau"), 0n]
+      ], rtB, rtBp)
+      : e2
+  );
+  if ((!(e3 === null))) {
+    return e3;
+  } else {
+    return xavFsRunRows([
+      [
+        "a64-pos-fences",
+        xavFsA64V2Dump([
+          [sym("dmb-oshld")],
+          [sym("dmb-osh")],
+          [sym("dsb-sy")],
+          [sym("dsb-ish")],
+          [sym("dsb-ishst")],
+          [sym("isb")],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("ret")]
+        ]),
+        true,
+        null
+      ],
+      [
+        "a64-pos-llsc-stp-pre-x13x14",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 32n],
+          [sym("stp-pre"), 13n, 14n, 31n, -2n],
+          [sym("movz"), 13n, 1n, 0n],
+          [sym("movz"), 14n, 2n, 0n],
+          [sym("ldp-post"), 13n, 14n, 31n, 2n],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        true,
+        null
+      ],
+      [
+        "a64-neg-llsc-stp-pre-x13-ret",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 32n],
+          [sym("stp-pre"), 13n, 14n, 31n, -2n],
+          [sym("movz"), 13n, 1n, 0n],
+          [sym("movz"), 14n, 2n, 0n],
+          [sym("ldp-post"), 13n, 14n, 31n, 2n],
+          [sym("mov-rr"), 0n, 13n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "call-clobbered dead register"
+      ],
+      [
+        "a64-neg-mrs-16640",
+        xavFsA64V2Dump([[sym("mrs-sysreg"), 0n, 16640n], [sym("ret")]]),
+        null,
+        "disallowed mrs-sysreg encoding: 16640"
+      ],
+      [
+        "a64-neg-msr-16640",
+        xavFsA64V2Dump([[sym("msr-sysreg"), 0n, 16640n], [sym("ret")]]),
+        null,
+        "disallowed msr-sysreg encoding: 16640"
+      ],
+      [
+        "a64-neg-mrs-unlisted",
+        xavFsA64V2Dump([[sym("mrs-sysreg"), 0n, 16512n], [sym("ret")]]),
+        null,
+        "disallowed mrs-sysreg encoding: 16512"
+      ],
+      [
+        "a64-neg-mrs-wo",
+        xavFsA64V2Dump([[sym("mrs-sysreg"), 0n, 18013n], [sym("ret")]]),
+        null,
+        "disallowed mrs-sysreg encoding: 18013"
+      ],
+      [
+        "a64-neg-msr-ro",
+        xavFsA64V2Dump([[sym("msr-sysreg"), 0n, 24322n], [sym("ret")]]),
+        null,
+        "disallowed msr-sysreg encoding: 24322"
+      ],
+      [
+        "a64-neg-msr-x28",
+        xavFsA64V2Dump([[sym("msr-sysreg"), 28n, 24345n], [sym("ret")]]),
+        null,
+        "forbidden msr-sysreg from x28"
+      ],
+      [
+        "a64-neg-msr-tc-copy",
+        xavFsA64V2Dump([[sym("mov-rr"), 0n, 28n], [sym("msr-sysreg"), 0n, 24345n], [sym("ret")]]),
+        null,
+        "TC/unknown pointer"
+      ],
+      [
+        "a64-neg-dc-cvac-x28",
+        xavFsA64V2Dump([[sym("dc-cvac"), 28n], [sym("ret")]]),
+        null,
+        "forbidden dc-cvac from x28"
+      ],
+      [
+        "a64-neg-dc-civac-x28",
+        xavFsA64V2Dump([[sym("dc-civac"), 28n], [sym("ret")]]),
+        null,
+        "forbidden dc-civac from x28"
+      ],
+      [
+        "a64-neg-dc-ivac-x28",
+        xavFsA64V2Dump([[sym("dc-ivac"), 28n], [sym("ret")]]),
+        null,
+        "forbidden dc-ivac from x28"
+      ],
+      [
+        "a64-neg-ic-ivau-x28",
+        xavFsA64V2Dump([[sym("ic-ivau"), 28n], [sym("ret")]]),
+        null,
+        "forbidden ic-ivau from x28"
+      ],
+      [
+        "a64-neg-dc-cvac-tc",
+        xavFsA64V2Dump([[sym("mov-rr"), 0n, 28n], [sym("dc-cvac"), 0n], [sym("ret")]]),
+        null,
+        "TC/unknown pointer"
+      ],
+      [
+        "a64-neg-dc-civac-tc",
+        xavFsA64V2Dump([[sym("add-i"), 0n, 28n, 16n], [sym("dc-civac"), 0n], [sym("ret")]]),
+        null,
+        "TC/unknown pointer"
+      ],
+      [
+        "a64-pos-dc-cvac-sp-derived",
+        xavFsA64V2Dump([[sym("add-i"), 0n, 31n, 0n], [sym("dc-cvac"), 0n], [sym("movz"), 0n, 7n, 0n], [sym("ret")]]),
+        true,
+        null
+      ],
+      [
+        "a64-neg-dc-ivac-x29-frame",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("dc-ivac"), 29n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "frame pointer x29"
+      ],
+      [
+        "a64-neg-dc-ivac-sp-derived",
+        xavFsA64V2Dump([[sym("add-i"), 0n, 31n, 0n], [sym("dc-ivac"), 0n], [sym("ret")]]),
+        null,
+        "frame/stack/TC/unknown pointer"
+      ],
+      [
+        "a64-neg-dc-ivac-unk",
+        xavFsA64V2Dump([[sym("add-r"), 0n, 28n, 1n], [sym("dc-ivac"), 0n], [sym("ret")]]),
+        null,
+        "TC/unknown pointer"
+      ],
+      [
+        "a64-neg-ic-ivau-unk",
+        xavFsA64V2Dump([[sym("add-r"), 0n, 28n, 1n], [sym("ic-ivau"), 0n], [sym("ret")]]),
+        null,
+        "TC/unknown pointer"
+      ],
+      ["a64-neg-hvc-1", xavFsA64V2Dump([[sym("hvc"), 1n], [sym("ret")]]), null, "only #0 allowed"],
+      ["a64-neg-smc-1", xavFsA64V2Dump([[sym("smc"), 1n], [sym("ret")]]), null, "only #0 allowed"],
+      [
+        "a64-neg-dead-hvc-1",
+        xavFsA64V2Dump([[sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("hvc"), 1n]]),
+        null,
+        "only #0 allowed"
+      ],
+      [
+        "a64-neg-tlbi-asid",
+        xavFsA64V2Dump([[sym("tlbi-aside1is"), 0n], [sym("ret")]]),
+        null,
+        "tlbi-aside1is"
+      ],
+      ["a64-neg-tlbi-va", xavFsA64V2Dump([[sym("tlbi-vae1is"), 0n], [sym("ret")]]), null, "tlbi-vae1is"],
+      ["a64-neg-daifset", xavFsA64V2Dump([[sym("msr-daifset"), 2n], [sym("ret")]]), null, "msr-daifset"],
+      ["a64-neg-daifclr", xavFsA64V2Dump([[sym("msr-daifclr"), 2n], [sym("ret")]]), null, "msr-daifclr"],
+      [
+        "a64-neg-dead-tlbi",
+        xavFsA64V2Dump([[sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("tlbi-aside1is"), 0n]]),
+        null,
+        "tlbi-aside1is"
+      ],
+      [
+        "a64-neg-svc",
+        xavFsA64V2Dump([[sym("svc"), 0n], [sym("ret")]]),
+        null,
+        "forbidden privileged/system instruction: svc"
+      ],
+      [
+        "a64-neg-blr",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("blr"), 0n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "unvalidated indirect call blr"
+      ],
+      [
+        "a64-neg-rt-io",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("bl"), "rt_b_read_file"],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "rt_b_read_file"
+      ],
+      [
+        "a64-neg-rt-fd-open",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("bl"), "rt_b_fd_open"],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "rt_b_fd_open"
+      ],
+      [
+        "a64-neg-rt-ffi",
+        xavFsA64V2Dump([
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("bl"), "rt_b_ffi_call"],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ]),
+        null,
+        "rt_b_ffi_call"
+      ]
+    ], rtBp, "aarch64", true);
+  }
+}
+
+/** Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple. */
+// local
+/** @param {readonly unknown[]} cases @returns {(string | null)} */
+function xavFsCheckTargetAliases(cases) {
+  if ((cases === null)) {
+    return null;
+  } else {
+    const c = head(cases);
+    const tr = nth(0n, c);
+    const wa = nth(1n, c);
+    const wfs = nth(2n, c);
+    const argv = (
+      al_truthy(wfs)
+        ? ["--target", tr, "--strict-unpriv", "--allow-priv-isa"]
+        : ["--target", tr, "--strict-unpriv"]
+    );
+    const pr = xavParseArgsLoop(argv, xavDefaultCfg());
+    if ((head(pr) === null)) {
+      return ("fs-irv target parse failed for " + tr + ": " + al_str(tail(pr)));
+    } else if ((!(al_equal((tail(pr).get("arch") ?? null), wa)))) {
+      return ("fs-irv wrong arch for " + tr);
+    } else if ((!(al_truthy((tail(pr).get("arch-explicit") ?? null))))) {
+      return ("fs-irv missing arch-explicit for " + tr);
+    } else if ((!(al_eq(al_bool((!((tail(pr).get("fs-target") ?? null) === null))), wfs)))) {
+      return ("fs-irv wrong fs-target for " + tr);
+    } else if ((!(al_truthy((tail(pr).get("strict-unpriv") ?? null))))) {
+      return ("fs-irv missing strict-unpriv for " + tr);
+    } else if ((!(al_eq(al_bool((!((tail(pr).get("allow-priv-isa") ?? null) === null))), wfs)))) {
+      return ("fs-irv wrong allow-priv-isa for " + tr);
+    } else {
+      return xavFsCheckTargetAliases(tail(cases));
+    }
+  }
+}
+
+/** Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect). */
+// local
+/** @param {readonly unknown[]} rtA @param {readonly unknown[]} rtB @returns {(string | null)} */
+function xavFsTestTargetAndRootBinding(rtA, rtB) {
+  const e0 = xavFsCheckTargetAliases([
+    ["x86-64-none", "x86-64", true],
+    ["x86_64-none", "x86-64", true],
+    ["x86_64-unknown-none", "x86-64", true],
+    ["x86-64-unknown-none", "x86-64", true],
+    ["x86_64-none-elf", "x86-64", true],
+    ["aarch64-none", "aarch64", true],
+    ["arm64-none", "aarch64", true],
+    ["aarch64-unknown-none", "aarch64", true],
+    ["aarch64-none-elf", "aarch64", true],
+    ["x86_64-linux", "x86-64", null],
+    ["x86-64-linux", "x86-64", null],
+    ["aarch64-linux", "aarch64", null]
+  ]);
+  const badT = xavParseArgsLoop(["--target", "riscv64-none"], xavDefaultCfg());
+  const x64V1 = xavFsX64Dump([[4n, 0n, 7n], [21n]]);
+  const x64V2 = [
+    sym("xa-air-mir-dump-v2"),
+    "fs-v2",
+    null,
+    null,
+    [
+      [
+        "xfn_fsv2",
+        0n,
+        0n,
+        true,
+        [[0n, "xfn_fsv2"], [4n, 0n, 7n], [21n]],
+        null,
+        [sym("ev"), 1n, sym("sec")]
+      ]
+    ]
+  ];
+  const a64V2 = xavFsA64V2Dump([[sym("movz"), 0n, 7n, 0n], [sym("ret")]]);
+  const a64V1 = [
+    sym("xa-air-a64-mir-dump"),
+    "a64-alien-s",
+    null,
+    null,
+    [["leaf_v1", 0n, 32n, true, [[sym("lbl"), "leaf_v1"], [sym("movz"), 0n, 7n, 0n], [sym("ret")]]]]
+  ];
+  const airOk = [
+    sym("air-module"),
+    sym("m"),
+    [
+      sym("func"),
+      sym("f"),
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("block"), sym("entry"), null, [sym("ret"), null]]
+    ]
+  ];
+  const rtLeg = xavA64CspLegacyTbls(rtB);
+  if ((!(e0 === null))) {
+    return e0;
+  } else if (al_truthy(head(badT))) {
+    return "fs-irv invalid --target riscv64-none unexpectedly parsed";
+  } else {
+    return al_or(
+      xavFsRunRows([
+        ["bind-fs-x64-v1", x64V1, true, null],
+        ["bind-fs-x64-v2", x64V2, true, null],
+        ["bind-fs-x64-rej-a64v2", a64V2, null, "does not match"],
+        ["bind-fs-x64-rej-a64v1", a64V1, null, "does not match"],
+        ["bind-fs-x64-rej-air", airOk, null, "requires a MIR dump"]
+      ], rtB, "x86-64", true),
+      () => al_or(
+        xavFsRunRows([
+          ["bind-fs-a64-v2", a64V2, true, null],
+          ["bind-fs-a64-v1-noleg", a64V1, null, "requires --legacy-dump"],
+          ["bind-fs-a64-rej-x64v1", x64V1, null, "does not match"],
+          ["bind-fs-a64-rej-x64v2", x64V2, null, "does not match"],
+          ["bind-fs-a64-rej-air", airOk, null, "requires a MIR dump"]
+        ], rtB, "aarch64", true),
+        () => al_or(
+          xavFsRunRows([["bind-fs-a64-v1-leg", a64V1, true, null]], rtLeg, "aarch64", true),
+          () => al_or(
+            xavFsRunRows([
+              ["bind-hosted-x64-v2", x64V2, true, null],
+              ["bind-hosted-x64-air", airOk, true, null],
+              ["bind-hosted-x64-rej-a64", a64V2, null, "does not match"]
+            ], rtA, "x86-64", null),
+            () => al_or(
+              xavFsRunRows([
+                ["bind-hosted-a64-v2", a64V2, true, null],
+                ["bind-hosted-a64-rej-x64", x64V2, null, "does not match"]
+              ], rtA, "aarch64", null),
+              () => xavFsRunRows([
+                ["bind-auto-x64-v1", x64V1, true, null],
+                ["bind-auto-x64-v2", x64V2, true, null],
+                ["bind-auto-a64-v2", a64V2, true, null],
+                ["bind-auto-air", airOk, true, null]
+              ], rtA, null, null)
+            )
+          )
+        )
+      )
+    );
+  }
+}
+
+/**
+ * Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+ * requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
+ */
+// local
+/** @returns {(string | null)} */
+function xavFsTestCliGuards() {
+  const c1 = xavParseArgsLoop(
+    ["--target", "x86-64-none", "--arch", "aarch64", "--strict-unpriv"],
+    xavDefaultCfg()
+  );
+  const c2 = xavParseArgsLoop(
+    ["--arch", "aarch64", "--target", "x86-64-none", "--strict-unpriv"],
+    xavDefaultCfg()
+  );
+  const c3 = xavParseArgsLoop(
+    ["--target", "x86-64-none", "--arch", "x86-64", "--strict-unpriv"],
+    xavDefaultCfg()
+  );
+  const c4 = xavParseArgsLoop(
+    ["--arch", "x86-64", "--target", "x86-64-none", "--strict-unpriv"],
+    xavDefaultCfg()
+  );
+  const c5 = xavParseArgsLoop(["--target", "x86_64-linux", "--arch", "aarch64"], xavDefaultCfg());
+  const c6 = xavParseArgsLoop(["--target", "x86_64-linux", "--arch", "x86-64"], xavDefaultCfg());
+  const c7 = xavParseArgsLoop(["--allow-priv-isa"], xavDefaultCfg());
+  const c8 = xavParseArgsLoop(["--target", "aarch64-none", "--allow-priv-isa"], xavDefaultCfg());
+  const c9 = xavParseArgsLoop(
+    ["--target", "aarch64-none", "--strict-unpriv", "--allow-priv-isa"],
+    xavDefaultCfg()
+  );
+  const c10 = xavParseArgsLoop(["--target", "x86-64-none"], xavDefaultCfg());
+  const c11 = xavParseArgsLoop(["--target", "aarch64-none"], xavDefaultCfg());
+  const c12 = xavParseArgsLoop(
+    ["--target", "x86-64-none", "--target", "aarch64-none", "--strict-unpriv"],
+    xavDefaultCfg()
+  );
+  const c13 = xavParseArgsLoop(["--arch", "x86-64", "--arch", "aarch64"], xavDefaultCfg());
+  const c14 = xavParseArgsLoop(
+    ["--target", "x86-64-linux", "--strict-unpriv", "--allow-priv-isa"],
+    xavDefaultCfg()
+  );
+  const c15 = xavParseArgsLoop(
+    ["--target", "aarch64-linux", "--strict-unpriv", "--allow-priv-isa"],
+    xavDefaultCfg()
+  );
+  const c16 = xavParseArgsLoop(["--strict-unpriv", "--allow-priv-isa"], xavDefaultCfg());
+  if (al_truthy(head(c1))) {
+    return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed";
+  } else if (al_truthy(head(c2))) {
+    return "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed";
+  } else if (al_truthy(head(c3))) {
+    return "fs-irv L1 failed: --target x86-64-none --arch x86-64 unexpectedly parsed";
+  } else if (al_truthy(head(c4))) {
+    return "fs-irv L1 failed: --arch x86-64 --target x86-64-none unexpectedly parsed";
+  } else if (al_truthy(head(c5))) {
+    return "fs-irv L1 failed: --target x86_64-linux --arch aarch64 unexpectedly parsed";
+  } else if (((head(c6) === null) ||
+    (!(al_equal((tail(c6).get("arch") ?? null), "x86-64"))) ||
+    al_truthy((tail(c6).get("fs-target") ?? null)))) {
+    return "fs-irv L1 failed: agreeing hosted --target/--arch rejected";
+  } else if (al_truthy(head(c7))) {
+    return "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(head(c8))) {
+    return "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed";
+  } else if ((head(c9) === null)) {
+    return "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected";
+  } else if (al_truthy(head(c10))) {
+    return "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed";
+  } else if (al_truthy(head(c11))) {
+    return "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed";
+  } else if (al_truthy(head(c12))) {
+    return "fs-irv L-c failed: duplicate --target unexpectedly parsed";
+  } else if (al_truthy(head(c13))) {
+    return "fs-irv L-c failed: duplicate --arch unexpectedly parsed";
+  } else if (al_truthy(head(c14))) {
+    return "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(head(c15))) {
+    return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
+  } else if (al_truthy(head(c16))) {
+    return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed";
+  } else {
+    return null;
+  }
+}
+
+/** Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests. */
+/** @param {readonly unknown[]} rtA @param {readonly unknown[]} rtB @returns {(string | null)} */
+function xavRunFsIrvTests(rtA, rtB) {
+  const rtBp = xavRtWithAllowPrivIsa(rtB);
+  return al_or(
+    xavFsTestX64PrivIsa(rtB, rtBp),
+    () => al_or(
+      xavFsTestA64PrivIsa(rtB, rtBp),
+      () => al_or(xavFsTestTargetAndRootBinding(rtA, rtB), () => xavFsTestCliGuards())
+    )
+  );
+}
+
 /**
  * Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
@@ -5586,25 +6565,30 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
     if ((okn === null)) {
       return [null, nn, np, null, errn];
     } else {
-      const rc = xavA64CspRunReal(comp, td, rtA);
-      if (stringp(rc)) {
-        return [null, nn, np, null, rc];
+      const fse = xavRunFsIrvTests(rtA, rtB);
+      if ((!(fse === null))) {
+        return [null, nn, np, null, fse];
       } else {
-        const [okct, nct, errct] = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0n);
-        if ((okct === null)) {
-          return [null, nn, np, null, errct];
+        const rc = xavA64CspRunReal(comp, td, rtA);
+        if (stringp(rc)) {
+          return [null, nn, np, null, rc];
         } else {
-          const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
-          if ((okr === null)) {
-            return [null, nn, np, logs, errr];
+          const [okct, nct, errct] = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0n);
+          if ((okct === null)) {
+            return [null, nn, np, null, errct];
           } else {
-            return [
-              true,
-              al_wrap((al_wrap((nn + nct)) + rc)),
-              np,
-              logs,
-              ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))
-            ];
+            const [okr, rf, ri, logs, errr] = xavA64RunRealDumps(comp, td, rtA, rtB, verbose);
+            if ((okr === null)) {
+              return [null, nn, np, logs, errr];
+            } else {
+              return [
+                true,
+                al_wrap((al_wrap((nn + nct)) + rc)),
+                np,
+                logs,
+                ("a64_fns=" + al_str(rf) + " a64_insts=" + al_str(ri))
+              ];
+            }
           }
         }
       }

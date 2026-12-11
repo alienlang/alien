@@ -191,6 +191,7 @@ func xacCompilerModules() -> XacStrlist {
         "xa_comp_mod_m4b.aln",
         "xa_comp_mod_m4b_b.aln",
         "xa_comp_mod_obj.aln",
+        "xa_comp_mod_freestanding.aln",
         "xa_comp_modscope.aln",
         "xa_comp_word.aln",
         "xa_comp_aead_x64.aln",
@@ -251,6 +252,10 @@ func xacFlagForKey(_ opts: XacOpts, _ k: String) -> String {
         return "--link-lib"
     } else if k == "link-dirs-rev" {
         return "--link-dir"
+    } else if k == "quoted-defs-rev" {
+        return "--quoted-def"
+    } else if k == "sources-rev" {
+        return "--source"
     } else if k == "a64-lse" {
         if opts["a64-lse"] == "off" {
             return "--no-a64-lse"
@@ -386,6 +391,8 @@ private func xacCheckOnlyConflictErr(_ opts: XacOpts) -> Any {
 private func xacDispatchSt(_ opts: XacOpts, _ selfDir: String, _ t0: Int64, _ fileSt: Any) -> Int64 {
     if opts["help"] != nil {
         return xacPrintHelp()
+    } else if (xacFreestandingTargetP(opts) != nil && !(opts["lean"] != nil)) {
+        return xacDispatchFreestanding(opts, selfDir, t0)
     } else if (opts["native"] != nil && opts["verify"] == nil && opts["verify-native"] == nil) {
         return xacErrOpts(
             opts,
@@ -422,7 +429,9 @@ func xacDispatch(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
 /// Dispatch parsed CLI options with optional cached sys-stat tuple for --file.
 // !caps: (!io !fs !net !exec !try)
 private func xacDispatchBuildSt(_ opts: XacOpts, _ selfDir: String, _ t0: Int64, _ fileSt: Any) -> Int64 {
-    if opts["reader-self-test"] != nil {
+    if (xacFreestandingTargetP(opts) != nil && !(opts["lean"] != nil)) {
+        return xacDispatchFreestanding(opts, selfDir, t0)
+    } else if opts["reader-self-test"] != nil {
         return xacReaderSelfTest()
     } else if (opts["native"] != nil && opts["verify"] == nil && opts["verify-native"] == nil) {
         return xacErrOpts(
@@ -1148,6 +1157,7 @@ private func xacApplyLseEnv(_ opts: XacOpts) -> XacOpts {
         !(opts["check-only"] != nil) &&
         !(opts["assemble"] != nil) &&
         !(opts["help"] != nil) &&
+        !(xacFreestandingTargetP(opts) != nil) &&
         xacAnyA64TargetP(opts) != nil) {
         let lseEnv = xacGetenv("ALIEN_A64_LSE")
         if lseEnv == "1" {
@@ -1189,6 +1199,14 @@ func xaCliMain() -> Int64 {
                 let preErr = ({
                     if opts0["help"] != nil {
                         return nil
+                    } else if (opts0["lean"] != nil && opts0["alien-s"] != nil) {
+                        return xacLeanAlienSPreErr(opts0)
+                    } else if (xacFreestandingTargetP(opts0) != nil && opts0["lean"] != nil) {
+                        return ("lean", "--lean on freestanding target " + opts0["target"] + " requires --alien-s")
+                    } else if xacFreestandingTargetP(opts0) != nil {
+                        return xacFsPreErr(opts0)
+                    } else if xacHostedFsFlagErr(opts0) != nil {
+                        return xacHostedFsFlagErr(opts0)
                     } else if (opts0["strict-types"] != nil && opts0["no-typecheck"] != nil) {
                         return ("cli", "--strict-types cannot be combined with --no-typecheck")
                     } else if sourceOutputErr != nil {
