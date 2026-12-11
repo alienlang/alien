@@ -48,7 +48,8 @@ uint32_t a64_nic_build_udp_frame(uint8_t *out, uint32_t out_cap,
   }
   uint32_t b0 = (dst_ip_be >> 24) & 0xffU;
   uint32_t b1 = (dst_ip_be >> 16) & 0xffU;
-  if (b0 == 0U || b0 == 127U || b0 >= 224U || (b0 == 169U && b1 == 254U)) {
+  uint32_t b3 = dst_ip_be & 0xffU;
+  if (b0 == 0U || b0 == 127U || b0 >= 224U || b3 == 0U || b3 == 255U || (b0 == 169U && b1 == 254U)) {
     return 0U;
   }
   uint32_t total_len = NIC_FRAME_OVERHEAD + payload_len;
@@ -102,7 +103,12 @@ int main(void) {
   /* 2. Authenticated VirtIO-Net MMIO / AOSN1-A64 connected-UDP export IPC loop. */
   for (;;) {
     uint64_t src_word = 0ULL;
-    int64_t raw = u_sys_ipc_wait(&src_word);
+    uint64_t rx_page_va = 0ULL;
+    int64_t raw = u_sys_ipc_wait_ex(&src_word, &rx_page_va);
+    if (rx_page_va != 0ULL) {
+      u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
+      (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
+    }
     if (raw < 0LL) {
       continue;
     }
@@ -138,10 +144,16 @@ int main(void) {
 
     if (op == OP_NET_UDP_DIAL_SEND) {
       static const uint8_t tag[8] = {'A', 'O', 'S', 'N', '1', 'A', '6', '4'};
-      uint32_t plen = (arg > 0U && arg <= 8U) ? arg : 8U;
+      if (arg == 0U || arg > NIC_MAX_UDP_DATA || aux == 0U) {
+        g_nic_refused++;
+        (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_NET_PROTO, A64_OUTCOME_CLEAN_NONE, 0U),
+                                  0ULL, A64_IPC_F_REPLY);
+        continue;
+      }
+      uint32_t plen = (arg <= 8U) ? arg : 8U;
       uint32_t flen = a64_nic_build_udp_frame(g_tx_frame, (uint32_t)sizeof(g_tx_frame),
                                               0x0a00020fU, 0x0a000202U,
-                                              49152U, (aux != 0U) ? aux : 4433U,
+                                              49152U, aux,
                                               tag, plen);
       if (flen == 0U) {
         g_nic_refused++;
