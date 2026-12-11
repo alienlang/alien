@@ -1,0 +1,1145 @@
+;;; lib/x509_crl.aln -- Pure RFC 5280 X.509 v1/v2 Certificate Revocation List (CRL) parser, verifier & builder
+;;;
+;;; Compiles with `--caps none --strict-types` and zero external dependencies.
+;;; Parses canonical DER and RFC 7468 PEM ("X509 CRL") revocation lists with bounded DoS
+;;; limits, enforces RFC 5280 Section 5 structural rules (outer/inner signatureAlgorithm
+;;; equality, absent empty revokedCertificates, v2-only extensions, unknown critical CRL
+;;; and entry extension rejection, delta-CRL and indirect-CRL detection), verifies issuer
+;;; signatures via x509_verify (RSA PKCS#1 v1.5, RSA-PSS, ECDSA P-256/384/521, Ed25519,
+;;; ML-DSA-44/65/87) with cRLSign KeyUsage and [thisUpdate, nextUpdate) freshness checks,
+;;; and performs O(1) serial-number revocation lookup.
+
+(module x509_crl
+  (import result :as r)
+  (import crypto :as crypto)
+  (import datetime :as dt)
+  (import pem :as pem)
+  (import x509_crypto :as xcrypto)
+  (import x509_ext :as xext)
+  (import x509_pqc :as pqc)
+  (import x509_verify :as xverify)
+  (export CrlLimits make-crllimits
+          crllimits-max-der-bytes crllimits-max-pem-bytes crllimits-max-entries
+          crllimits-max-extensions crllimits-max-rdns crllimits-min-rsa-bits
+          x509-crl-default-limits
+          CrlVerifyOpts make-crlverifyopts
+          crlverifyopts-now-unix crlverifyopts-require-next-update crlverifyopts-min-rsa-bits
+          crlverifyopts-allow-sha1 crlverifyopts-allow-delta
+          x509-crl-verify-opts
+          CrlEntry make-crlentry
+          crlentry-serial crlentry-serial-hex crlentry-revocation-unix crlentry-revocation-str
+          crlentry-reason crlentry-invalidity-unix
+          CrlIdp make-crlidp
+          crlidp-present? crlidp-has-dp? crlidp-only-user? crlidp-only-ca? crlidp-has-only-some-reasons?
+          crlidp-indirect? crlidp-only-attr?
+          X509Crl make-x509crl
+          x509crl-version x509crl-sig-alg x509crl-issuer
+          x509crl-this-update-unix x509crl-this-update-str
+          x509crl-has-next-update? x509crl-next-update-unix x509crl-next-update-str
+          x509crl-entries x509crl-entry-map x509crl-crl-number x509crl-has-crl-number?
+          x509crl-aki-key-id x509crl-is-delta? x509crl-delta-base-number x509crl-idp
+          x509crl-tbs-der x509crl-sig-bytes x509crl-raw-der
+          CrlStatus CrlGood CrlRevoked
+          x509-crl-reason-name
+          x509-crl-parse-der x509-crl-parse-der-opts
+          x509-crl-parse-pem x509-crl-parse-pem-opts
+          x509-crl-verify x509-crl-lookup-serial x509-crl-check-cert
+          x509-crl-build-ed25519 x509-crl-to-pem)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Limits, Data Structures & Reason Code Names
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resource bounds enforced before allocating CRL parse trees or entry maps.
+  (struct CrlLimits
+    (max-der-bytes i64)
+    (max-pem-bytes i64)
+    (max-entries i64)
+    (max-extensions i64)
+    (max-rdns i64)
+    (min-rsa-bits i64))
+
+  ;; Return safe default CRL resource bounds (4 MiB DER, 8 MiB PEM, 65,536 entries).
+  (def x509-crl-default-limits () -> CrlLimits
+    (make-crllimits 4194304 8388608 65536 64 64 2048))
+
+  ;; Options controlling CRL signature, freshness, and delta-CRL verification.
+  (struct CrlVerifyOpts
+    (now-unix i64)
+    (require-next-update bool)
+    (min-rsa-bits i64)
+    (allow-sha1 bool)
+    (allow-delta bool))
+
+  ;; Return default verification options at caller-supplied Unix timestamp now-unix.
+  (def x509-crl-verify-opts ((now-unix i64)) -> CrlVerifyOpts
+    (make-crlverifyopts now-unix t 2048 nil nil))
+
+  ;; One revoked certificate entry in a CRL (reason = -1 when cRLReason extension is absent).
+  (struct CrlEntry
+    (serial int)
+    (serial-hex str)
+    (revocation-unix i64)
+    (revocation-str str)
+    (reason i64)
+    (invalidity-unix i64))
+
+  ;; Parsed subset of RFC 5280 Section 5.2.5 IssuingDistributionPoint (2.5.29.28).
+  (struct CrlIdp
+    (present? bool)
+    (has-dp? bool)
+    (only-user? bool)
+    (only-ca? bool)
+    (has-only-some-reasons? bool)
+    (indirect? bool)
+    (only-attr? bool))
+
+  ;; Parsed RFC 5280 Certificate Revocation List with O(1) hex-serial lookup map.
+  (struct X509Crl
+    (version i64)
+    (sig-alg xext/SigAlg)
+    (issuer xext/X509Name)
+    (this-update-unix i64)
+    (this-update-str str)
+    (has-next-update? bool)
+    (next-update-unix i64)
+    (next-update-str str)
+    (entries (list CrlEntry))
+    (entry-map (map str CrlEntry))
+    (has-crl-number? bool)
+    (crl-number int)
+    (aki-key-id (? str))
+    (is-delta? bool)
+    (delta-base-number int)
+    (idp CrlIdp)
+    (tbs-der str)
+    (sig-bytes str)
+    (raw-der str))
+
+  ;; Result of checking one certificate against a verified CRL.
+  (data CrlStatus
+    (CrlGood)
+    (CrlRevoked (entry CrlEntry)))
+
+  ;; Map RFC 5280 Section 5.3.1 CRLReason numeric code (0..10) to its canonical name.
+  (def x509-crl-reason-name ((code i64)) -> str
+    (case code
+      (0 "unspecified") (1 "keyCompromise") (2 "cACompromise")
+      (3 "affiliationChanged") (4 "superseded") (5 "cessationOfOperation")
+      (6 "certificateHold") (8 "removeFromCRL") (9 "privilegeWithdrawn")
+      (10 "aACompromise") (else "unknown")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Strict Canonical DER TLV & Primitive Decoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decoded DER TLV span referencing raw DER bytes.
+  (struct Tlv (class i64) (constructed bool) (tag i64) (tlv-start i64) (val-start i64) (val-end i64) (next i64))
+
+  ;; Read 1..4 big-endian definite length octets.
+  (def- read-len-be ((s str) (p i64) (k i64)) -> i64
+    (case k
+      (1 (byte s p))
+      (2 (bytes-u16be-at s p))
+      (3 (fxor (fxshl (bytes-u16be-at s p) 8) (byte s (fx+ p 2))))
+      (else (bytes-u32be-at s p))))
+
+  ;; Read one canonical DER TLV inside s[pos..end), rejecting indefinite or non-minimal lengths.
+  (def- read-tlv ((s str) (pos i64) (end i64)) -> (r/Result Tlv str)
+    (if (fx> (fx+ pos 2) end)
+      (r/Err "x509_crl: truncated DER TLV header")
+      (let* ((b0 (byte s pos))
+             (cls (fxshr b0 6))
+             (cons? (not (fx= (fxand b0 32) 0)))
+             (low (fxand b0 31)))
+        (if (fx= low 31)
+          (r/Err "x509_crl: unsupported high-tag DER identifier")
+          (let* ((lp (fx+ pos 1)) (lb (byte s lp)))
+            (if (fx< lb 128)
+              (let ((vs (fx+ lp 1)) (ve (fx+ (fx+ lp 1) lb)))
+                (if (fx> ve end)
+                  (r/Err "x509_crl: DER TLV length exceeds parent bounds")
+                  (r/Ok (make-tlv cls cons? low pos vs ve ve))))
+              (let* ((k (fxand lb 127)) (vs (fx+ (fx+ lp 1) k)))
+                (if (or (fx< k 1) (fx> k 4) (fx> vs end) (fx= (byte s (fx+ lp 1)) 0))
+                  (r/Err "x509_crl: indefinite or non-canonical DER length")
+                  (let* ((n (read-len-be s (fx+ lp 1) k)) (ve (fx+ vs n)))
+                    (if (or (fx< n 128) (fx> n (fx- end vs)))
+                      (r/Err "x509_crl: DER length non-minimal or out of bounds")
+                      (r/Ok (make-tlv cls cons? low pos vs ve ve))))))))))))
+
+  ;; Read a complete DER TLV consuming s[pos..end) with zero trailing bytes.
+  (def- read-exact-tlv ((s str) (pos i64) (end i64)) -> (r/Result Tlv str)
+    (match (read-tlv s pos end)
+      ((r/Err e) (r/Err e))
+      ((r/Ok tlv)
+       (if (fx= (tlv-next tlv) end)
+         (r/Ok tlv)
+         (r/Err "x509_crl: trailing bytes after DER structure")))))
+
+  ;; True iff TLV matches class, constructed flag, and tag.
+  (def- tlv-is? ((t0 Tlv) (cls i64) (cons? bool) (tag i64)) -> bool
+    (and (fx= (tlv-class t0) cls) (eq (tlv-constructed t0) cons?) (fx= (tlv-tag t0) tag)))
+
+  ;; Decode a canonical non-negative DER INTEGER into an exact integer.
+  (def- decode-uint ((s str) (vs i64) (ve i64)) -> (r/Result int str)
+    (let ((n (fx- ve vs)))
+      (cond
+        ((fx<= n 0) (r/Err "x509_crl: empty DER INTEGER"))
+        ((fx> n 64) (r/Err "x509_crl: DER INTEGER exceeds 64-byte cap"))
+        ((fx>= (byte s vs) 128) (r/Err "x509_crl: negative DER INTEGER"))
+        ((and (fx> n 1) (fx= (byte s vs) 0) (fx< (byte s (fx+ vs 1)) 128))
+         (r/Err "x509_crl: non-minimal leading zero in DER INTEGER"))
+        (t
+         (let ((start (if (and (fx> n 1) (fx= (byte s vs) 0)) (fx+ vs 1) vs)))
+           (r/Ok (xcrypto/bytes->uint (sub s start ve))))))))
+
+  ;; Encode a non-negative integer as minimal big-endian bytes (0 -> 0x00).
+  (def- uint-min-be ((n int)) -> str
+    (if (= n 0)
+      (bytes-byte 0)
+      (let* ((bits (xcrypto/int-bit-len n))
+             (w (fx/ (fx+ bits 7) 8)))
+        (match (xcrypto/uint->bytes-be n (if (fx< w 1) 1 w))
+          ((r/Ok b) b)
+          ((r/Err _) (bytes-byte 0))))))
+
+  ;; Format a canonical non-negative integer as lowercase hex (matches x509cert-serial-hex).
+  (def- uint->hex-lower ((n int)) -> str
+    (crypto/hex-encode (uint-min-be n)))
+
+  ;; Decode base-128 OID arc loop.
+  (def- decode-oid-arcs ((s str) (i i64) (end i64) (cur int) (started bool) (sb !strbuf)) -> (r/Result str str)
+    (cond
+      ((fx>= i end)
+       (if started (r/Err "x509_crl: truncated OID arc") (r/Ok (strbuf-to-str sb))))
+      (t
+       (let ((b (byte s i)))
+         (if (and (not started) (fx= b 128))
+           (r/Err "x509_crl: non-minimal OID arc")
+           (let ((nxt (+ (* cur 128) (fxand b 127))))
+             (cond
+               ((fx< b 128)
+                (let* (((s1 !strbuf) (strbuf-push-byte! sb 46))
+                       ((s2 !strbuf) (strbuf-push-str! s1 (str nxt))))
+                  (decode-oid-arcs s (fx+ i 1) end 0 nil s2)))
+               ((> nxt 72057594037927936)
+                (r/Err "x509_crl: OID arc overflow"))
+               (t (decode-oid-arcs s (fx+ i 1) end nxt t sb)))))))))
+
+  ;; Decode the first base-128 subidentifier of an OID (supports 2.48+ arcs such as 2.999) returning (val . next-i).
+  (def- decode-oid-first ((s str) (i i64) (end i64) (cur int) (started bool)) -> (r/Result (pair int i64) str)
+    (if (fx>= i end)
+      (r/Err "x509_crl: truncated first OID subidentifier")
+      (let ((b (byte s i)))
+        (if (and (not started) (fx= b 128))
+          (r/Err "x509_crl: non-minimal first OID subidentifier")
+          (let ((nxt (+ (* cur 128) (fxand b 127))))
+            (cond
+              ((fx< b 128) (r/Ok (cons nxt (fx+ i 1))))
+              ((> nxt 72057594037927936)
+               (r/Err "x509_crl: first OID subidentifier overflow"))
+              (t (decode-oid-first s (fx+ i 1) end nxt t))))))))
+
+  ;; Decode a primitive universal OBJECT IDENTIFIER TLV into dotted decimal text.
+  (def- decode-oid-tlv ((s str) (tlv Tlv)) -> (r/Result str str)
+    (if (not (tlv-is? tlv 0 nil 6))
+      (r/Err "x509_crl: expected OBJECT IDENTIFIER")
+      (let* ((vs (tlv-val-start tlv)) (ve (tlv-val-end tlv)) (n (fx- ve vs)))
+        (if (or (fx<= n 0) (fx> n 64))
+          (r/Err "x509_crl: invalid OID length")
+          (match (decode-oid-first s vs ve 0 nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok fp)
+             (let* ((first-sub (car fp))
+                    (nxt (cdr fp))
+                    (a0 (cond ((< first-sub 40) 0) ((< first-sub 80) 1) (t 2)))
+                    (a1 (cond ((< first-sub 40) first-sub) ((< first-sub 80) (- first-sub 40)) (t (- first-sub 80))))
+                    ((sb !strbuf) (strbuf-push-str! (strbuf-new 32) (cat (str a0) "." (str a1)))))
+               (decode-oid-arcs s nxt ve 0 nil sb))))))))
+
+  ;; Decode a primitive DER BIT STRING requiring 0 unused trailing bits.
+  (def- decode-bitstr0 ((s str) (tlv Tlv)) -> (r/Result str str)
+    (if (not (tlv-is? tlv 0 nil 3))
+      (r/Err "x509_crl: expected BIT STRING")
+      (let ((vs (tlv-val-start tlv)) (ve (tlv-val-end tlv)))
+        (cond
+          ((fx<= (fx- ve vs) 0) (r/Err "x509_crl: empty BIT STRING"))
+          ((not (fx= (byte s vs) 0)) (r/Err "x509_crl: non-zero unused bits in BIT STRING"))
+          (t (r/Ok (sub s (fx+ vs 1) ve)))))))
+
+  ;; Parse two ASCII digits at s[i..i+2), or -1 on non-digits.
+  (def- parse-2dig ((s str) (i i64)) -> i64
+    (let ((a (byte s i)) (b (byte s (fx+ i 1))))
+      (if (and (fx>= a 48) (fx<= a 57) (fx>= b 48) (fx<= b 57))
+        (fx+ (fx* (fx- a 48) 10) (fx- b 48))
+        -1)))
+
+  ;; Format a 2-digit non-negative integer with leading zero.
+  (def- fmt-2dig ((n i64)) -> str
+    (cat (bytes-byte (fx+ 48 (fx/ n 10))) (bytes-byte (fx+ 48 (fxmod n 10)))))
+
+  ;; Format a 4-digit year with leading zeros.
+  (def- fmt-4dig ((y i64)) -> str
+    (cat (fmt-2dig (fx/ y 100)) (fmt-2dig (fxmod y 100))))
+
+  ;; Decode RFC 5280 UTCTime (1950..2049) or GeneralizedTime (YYYYMMDDHHMMSSZ, year >= 2050 unless
+  ;; allow-pre2050-gentime? is true for invalidityDate) to (unix . text).
+  (def- parse-time ((s str) (tlv Tlv) (allow-pre2050-gentime? bool)) -> (r/Result (pair i64 str) str)
+    (if (or (not (fx= (tlv-class tlv) 0)) (tlv-constructed tlv))
+      (r/Err "x509_crl: time must be primitive UTCTime or GeneralizedTime")
+      (let* ((tag (tlv-tag tlv))
+             (vs (tlv-val-start tlv)) (ve (tlv-val-end tlv)) (n (fx- ve vs)))
+        (cond
+          ((and (fx= tag 23) (fx= n 13) (fx= (byte s (fx- ve 1)) 90))
+           (let* ((yy (parse-2dig s vs)) (mo (parse-2dig s (fx+ vs 2)))
+                  (dd (parse-2dig s (fx+ vs 4))) (hh (parse-2dig s (fx+ vs 6)))
+                  (mi (parse-2dig s (fx+ vs 8))) (ss (parse-2dig s (fx+ vs 10))))
+             (if (or (fx< yy 0) (fx< mo 1) (fx< dd 1) (fx< hh 0) (fx> hh 23)
+                     (fx< mi 0) (fx> mi 59) (fx< ss 0) (fx> ss 59))
+               (r/Err "x509_crl: invalid UTCTime digits")
+               (let ((yr (if (fx>= yy 50) (fx+ 1900 yy) (fx+ 2000 yy))))
+                 (match (dt/civil-to-days (dt/make-civildate yr mo dd))
+                   ((r/Err _) (r/Err "x509_crl: impossible calendar date in UTCTime"))
+                   ((r/Ok days)
+                    (r/Ok (cons (fx+ (fx* days 86400) (fx+ (fx* hh 3600) (fx+ (fx* mi 60) ss)))
+                                (cat (fmt-4dig yr) (sub s (fx+ vs 2) ve))))))))))
+          ((and (fx= tag 24) (fx= n 15) (fx= (byte s (fx- ve 1)) 90))
+           (let* ((cc (parse-2dig s vs)) (yy (parse-2dig s (fx+ vs 2)))
+                  (mo (parse-2dig s (fx+ vs 4))) (dd (parse-2dig s (fx+ vs 6)))
+                  (hh (parse-2dig s (fx+ vs 8))) (mi (parse-2dig s (fx+ vs 10)))
+                  (ss (parse-2dig s (fx+ vs 12))))
+             (if (or (fx< cc 0) (fx< yy 0) (fx< mo 1) (fx< dd 1) (fx< hh 0) (fx> hh 23)
+                     (fx< mi 0) (fx> mi 59) (fx< ss 0) (fx> ss 59))
+               (r/Err "x509_crl: invalid GeneralizedTime digits")
+               (let ((yr (fx+ (fx* cc 100) yy)))
+                 (if (and (not allow-pre2050-gentime?) (fx< yr 2050))
+                   (r/Err "x509_crl: RFC 5280 requires UTCTime for dates before 2050")
+                   (match (dt/civil-to-days (dt/make-civildate yr mo dd))
+                     ((r/Err _) (r/Err "x509_crl: impossible calendar date in GeneralizedTime"))
+                     ((r/Ok days)
+                      (r/Ok (cons (fx+ (fx* days 86400) (fx+ (fx* hh 3600) (fx+ (fx* mi 60) ss)))
+                                  (sub s vs ve))))))))))
+          (t (r/Err "x509_crl: malformed UTCTime or GeneralizedTime"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AlgorithmIdentifier (RSA, RSA-PSS, ECDSA, Ed25519, ML-DSA) & Issuer Name
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map hash OID to symbol for RSA-PSS parsing.
+  (def- hash-oid->sym ((oid str)) -> sym
+    (cond
+      ((equal oid "1.3.14.3.2.26") 'sha1)
+      ((equal oid "2.16.840.1.101.3.4.2.1") 'sha256)
+      ((equal oid "2.16.840.1.101.3.4.2.2") 'sha384)
+      ((equal oid "2.16.840.1.101.3.4.2.3") 'sha512)
+      (t 'unknown)))
+
+  ;; Parse an inner AlgorithmIdentifier as (oid . optional-param-tlv).
+  (def- parse-inner-alg ((s str) (pos i64) (end i64)) -> (r/Result (pair str (? Tlv)) str)
+    (match (read-exact-tlv s pos end)
+      ((r/Err e) (r/Err e))
+      ((r/Ok seq)
+       (if (not (tlv-is? seq 0 t 16))
+         (r/Err "x509_crl: AlgorithmIdentifier must be SEQUENCE")
+         (match (read-tlv s (tlv-val-start seq) (tlv-val-end seq))
+           ((r/Err e) (r/Err e))
+           ((r/Ok oid-tlv)
+            (match (decode-oid-tlv s oid-tlv)
+              ((r/Err e) (r/Err e))
+              ((r/Ok oid)
+               (if (fx= (tlv-next oid-tlv) (tlv-val-end seq))
+                 (r/Ok (cons oid nil))
+                 (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end seq))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok param) (r/Ok (cons oid param)))))))))))))
+
+  ;; True iff optional AlgorithmIdentifier parameter is absent or DER NULL.
+  (def- param-null-or-absent? ((p (? Tlv))) -> bool
+    (or (null p) (and (tlv-is? p 0 nil 5) (fx= (tlv-val-start p) (tlv-val-end p)))))
+
+  ;; Parse RSASSA-PSS-params fields in strictly ascending tag order (0..3).
+  (def- parse-pss-loop ((s str) (p i64) (end i64) (h sym) (mgf sym) (salt i64) (prev i64)) -> (r/Result xext/PssParams str)
+    (if (fx= p end)
+      (r/Ok (xext/make-pssparams h mgf salt))
+      (match (read-tlv s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fld)
+         (if (or (not (fx= (tlv-class fld) 2)) (not (tlv-constructed fld)) (fx<= (tlv-tag fld) prev))
+           (r/Err "x509_crl: invalid or out-of-order RSASSA-PSS-params field")
+           (let ((tag (tlv-tag fld)) (vs (tlv-val-start fld)) (ve (tlv-val-end fld)) (nxt (tlv-next fld)))
+             (case tag
+               (0 (match (parse-inner-alg s vs ve)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok ap)
+                     (let ((hs (hash-oid->sym (car ap))))
+                       (if (or (eq hs 'unknown) (not (param-null-or-absent? (cdr ap))))
+                         (r/Err "x509_crl: unsupported RSA-PSS hashAlgorithm")
+                         (parse-pss-loop s nxt end hs mgf salt tag))))))
+               (1 (match (parse-inner-alg s vs ve)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok ap)
+                     (let ((mp (cdr ap)))
+                       (if (or (not (equal (car ap) "1.2.840.113549.1.1.8")) (null mp))
+                         (r/Err "x509_crl: unsupported RSA-PSS maskGenAlgorithm")
+                         (match (parse-inner-alg s (tlv-tlv-start mp) (tlv-next mp))
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok hp)
+                            (let ((ms (hash-oid->sym (car hp))))
+                              (if (or (eq ms 'unknown) (not (param-null-or-absent? (cdr hp))))
+                                (r/Err "x509_crl: unsupported RSA-PSS MGF1 hash")
+                                (parse-pss-loop s nxt end h ms salt tag))))))))))
+               (2 (match (read-exact-tlv s vs ve)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok itlv)
+                     (if (not (tlv-is? itlv 0 nil 2))
+                       (r/Err "x509_crl: RSA-PSS saltLength must be INTEGER")
+                       (match (decode-uint s (tlv-val-start itlv) (tlv-val-end itlv))
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok sv)
+                          (if (> sv 1024)
+                            (r/Err "x509_crl: RSA-PSS saltLength out of range")
+                            (parse-pss-loop s nxt end h mgf (f64->int (f64 sv)) tag))))))))
+               (3 (match (read-exact-tlv s vs ve)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok ttlv)
+                     (if (and (tlv-is? ttlv 0 nil 2) (fx= (fx- (tlv-val-end ttlv) (tlv-val-start ttlv)) 1)
+                              (fx= (byte s (tlv-val-start ttlv)) 1))
+                       (parse-pss-loop s nxt end h mgf salt tag)
+                       (r/Err "x509_crl: RSA-PSS trailerField must be 1")))))
+               (else (r/Err "x509_crl: unknown RSASSA-PSS-params tag")))))))))
+
+  ;; Parse a CRL signature AlgorithmIdentifier into xext/SigAlg.
+  (def- parse-sig-alg ((s str) (tlv Tlv)) -> (r/Result xext/SigAlg str)
+    (match (parse-inner-alg s (tlv-tlv-start tlv) (tlv-next tlv))
+      ((r/Err e) (r/Err e))
+      ((r/Ok ap)
+       (let ((oid (car ap)) (param (cdr ap)))
+         (cond
+           ((equal oid "1.3.101.112")
+            (if (null param) (r/Ok (xext/make-sigalg oid 'ed25519 nil))
+              (r/Err "x509_crl: Ed25519 must omit parameters")))
+           ((equal oid "1.2.840.10045.4.3.2")
+            (if (null param) (r/Ok (xext/make-sigalg oid 'ecdsa-sha256 nil))
+              (r/Err "x509_crl: ECDSA-SHA256 must omit parameters")))
+           ((equal oid "1.2.840.10045.4.3.3")
+            (if (null param) (r/Ok (xext/make-sigalg oid 'ecdsa-sha384 nil))
+              (r/Err "x509_crl: ECDSA-SHA384 must omit parameters")))
+           ((equal oid "1.2.840.10045.4.3.4")
+            (if (null param) (r/Ok (xext/make-sigalg oid 'ecdsa-sha512 nil))
+              (r/Err "x509_crl: ECDSA-SHA512 must omit parameters")))
+           ((fx> (pqc/mldsa-oid->level oid) 0)
+            (if (null param) (r/Ok (xext/make-sigalg oid (pqc/mldsa-kind (pqc/mldsa-oid->level oid)) nil))
+              (r/Err "x509_crl: ML-DSA must omit parameters")))
+           ((equal oid "1.2.840.113549.1.1.5")
+            (if (param-null-or-absent? param) (r/Ok (xext/make-sigalg oid 'rsa-sha1 nil))
+              (r/Err "x509_crl: RSA-SHA1 parameters must be NULL or absent")))
+           ((equal oid "1.2.840.113549.1.1.11")
+            (if (param-null-or-absent? param) (r/Ok (xext/make-sigalg oid 'rsa-sha256 nil))
+              (r/Err "x509_crl: RSA-SHA256 parameters must be NULL or absent")))
+           ((equal oid "1.2.840.113549.1.1.12")
+            (if (param-null-or-absent? param) (r/Ok (xext/make-sigalg oid 'rsa-sha384 nil))
+              (r/Err "x509_crl: RSA-SHA384 parameters must be NULL or absent")))
+           ((equal oid "1.2.840.113549.1.1.13")
+            (if (param-null-or-absent? param) (r/Ok (xext/make-sigalg oid 'rsa-sha512 nil))
+              (r/Err "x509_crl: RSA-SHA512 parameters must be NULL or absent")))
+           ((equal oid "1.2.840.113549.1.1.10")
+            (if (or (null param) (not (tlv-is? param 0 t 16)))
+              (r/Err "x509_crl: RSA-PSS requires RSASSA-PSS-params SEQUENCE")
+              (match (parse-pss-loop s (tlv-val-start param) (tlv-val-end param) 'sha1 'sha1 20 -1)
+                ((r/Err e) (r/Err e))
+                ((r/Ok pp) (r/Ok (xext/make-sigalg oid 'rsa-pss pp))))))
+           (t (r/Err (cat "x509_crl: unsupported signature algorithm OID: " oid))))))))
+
+  ;; Map common DN OIDs to RFC 4514 short names.
+  (def- dn-short ((oid str)) -> str
+    (cond
+      ((equal oid "2.5.4.3") "CN") ((equal oid "2.5.4.6") "C")
+      ((equal oid "2.5.4.7") "L") ((equal oid "2.5.4.8") "ST")
+      ((equal oid "2.5.4.10") "O") ((equal oid "2.5.4.11") "OU")
+      (t oid)))
+
+  ;; Parse AttributeTypeAndValue items inside one RDN SET.
+  (def- parse-rdn-atvs ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr)))
+                       -> (r/Result (pair (list xext/RdnAttr) i64) str)
+    (cond
+      ((fx= p end) (r/Ok (cons acc left)))
+      ((fx<= left 0) (r/Err "x509_crl: issuer RDN count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok atv)
+          (if (not (tlv-is? atv 0 t 16))
+            (r/Err "x509_crl: AttributeTypeAndValue must be SEQUENCE")
+            (match (read-tlv s (tlv-val-start atv) (tlv-val-end atv))
+              ((r/Err e) (r/Err e))
+              ((r/Ok oid-tlv)
+               (match (decode-oid-tlv s oid-tlv)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok oid)
+                  (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end atv))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok val-tlv)
+                     (if (or (not (fx= (tlv-class val-tlv) 0)) (tlv-constructed val-tlv))
+                       (r/Err "x509_crl: DN value must be primitive universal string")
+                       (parse-rdn-atvs s (tlv-next atv) end (fx- left 1)
+                         (cons (xext/make-rdnattr oid (dn-short oid)
+                                 (sub s (tlv-val-start val-tlv) (tlv-val-end val-tlv))) acc)))))))))))))))
+
+  ;; Format parsed RdnAttr list as RFC 4514 style string.
+  (def- format-dn ((xs (list xext/RdnAttr)) (first bool) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* ((a (car xs))
+             ((s1 !strbuf) (if first sb (strbuf-push-str! sb ", ")))
+             ((s2 !strbuf) (strbuf-push-str! s1 (cat (xext/rdnattr-short-name a) "=" (xext/rdnattr-value a)))))
+        (format-dn (cdr xs) nil s2))))
+
+  ;; Walk all RDN SETs inside an Issuer Name SEQUENCE.
+  (def- parse-name-rdns ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr))) -> (r/Result (list xext/RdnAttr) str)
+    (cond
+      ((fx= p end) (r/Ok (reverse acc)))
+      ((fx<= left 0) (r/Err "x509_crl: issuer RDN count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok rdn)
+          (if (or (not (tlv-is? rdn 0 t 17)) (fx= (tlv-val-start rdn) (tlv-val-end rdn)))
+            (r/Err "x509_crl: issuer RDN must be non-empty SET")
+            (match (parse-rdn-atvs s (tlv-val-start rdn) (tlv-val-end rdn) left acc)
+              ((r/Err e) (r/Err e))
+              ((r/Ok pr) (parse-name-rdns s (tlv-next rdn) end (cdr pr) (car pr))))))))))
+
+  ;; Parse an Issuer Name SEQUENCE into X509Name with exact raw DER bytes.
+  (def- parse-name ((s str) (tlv Tlv) (max-rdns i64)) -> (r/Result xext/X509Name str)
+    (if (or (not (tlv-is? tlv 0 t 16)) (fx= (tlv-val-start tlv) (tlv-val-end tlv)))
+      (r/Err "x509_crl: issuer Name must be non-empty SEQUENCE")
+      (match (parse-name-rdns s (tlv-val-start tlv) (tlv-val-end tlv) max-rdns nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok attrs)
+         (r/Ok (xext/make-x509name attrs (sub s (tlv-tlv-start tlv) (tlv-next tlv))
+                 (format-dn attrs t (strbuf-new 64))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. CRL Entry & CRL-Level Extension Parsers (RFC 5280 Sections 5.2 & 5.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Internal single decoded Extension record (OID, critical flag, extnValue bytes).
+  (struct OneExt (oid str) (crit bool) (val str))
+
+  ;; Parse one single Extension SEQUENCE into OneExt.
+  (def- parse-one-ext ((s str) (tlv Tlv)) -> (r/Result OneExt str)
+    (if (not (tlv-is? tlv 0 t 16))
+      (r/Err "x509_crl: Extension must be SEQUENCE")
+      (let ((ve (tlv-val-end tlv)))
+        (match (read-tlv s (tlv-val-start tlv) ve)
+          ((r/Err e) (r/Err e))
+          ((r/Ok otlv)
+            (match (decode-oid-tlv s otlv)
+              ((r/Err e) (r/Err e))
+              ((r/Ok oid)
+                (match (read-tlv s (tlv-next otlv) ve)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok t2)
+                    (cond
+                      ((tlv-is? t2 0 nil 1)
+                       (let ((bs (tlv-val-start t2)) (be (tlv-val-end t2)))
+                         (if (or (not (fx= (fx- be bs) 1)) (not (fx= (byte s bs) 255)))
+                           (r/Err "x509_crl: non-canonical BOOLEAN in Extension (critical default FALSE must be omitted)")
+                           (match (read-exact-tlv s (tlv-next t2) ve)
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok vtlv)
+                              (if (not (tlv-is? vtlv 0 nil 4))
+                                (r/Err "x509_crl: Extension extnValue must be OCTET STRING")
+                                (r/Ok (make-oneext oid t (sub s (tlv-val-start vtlv) (tlv-val-end vtlv))))))))))
+                      ((or (not (tlv-is? t2 0 nil 4)) (not (fx= (tlv-next t2) ve)))
+                       (r/Err "x509_crl: Extension extnValue must be OCTET STRING"))
+                      (t
+                       (r/Ok (make-oneext oid nil (sub s (tlv-val-start t2) (tlv-val-end t2)))))))))))))))
+
+  ;; Parse crlEntryExtensions SEQUENCE returning (reason . invalidity-unix), rejecting unknown criticals.
+  (def- parse-entry-exts ((s str) (p i64) (end i64) (left i64) (seen (map str bool))
+                          (reason i64) (inv i64)) -> (r/Result (pair i64 i64) str)
+    (cond
+      ((fx= p end) (r/Ok (cons reason inv)))
+      ((fx<= left 0) (r/Err "x509_crl: entry extension count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok etlv)
+          (match (parse-one-ext s etlv)
+            ((r/Err e) (r/Err e))
+            ((r/Ok ex)
+             (let ((oid (oneext-oid ex)) (crit (oneext-crit ex)) (val (oneext-val ex)))
+               (cond
+                 ((has seen oid) (r/Err (cat "x509_crl: duplicate entry extension OID: " oid)))
+                 ((equal oid "2.5.29.21")
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok rtlv)
+                     (if (or (not (tlv-is? rtlv 0 nil 10)) (not (fx= (fx- (tlv-val-end rtlv) (tlv-val-start rtlv)) 1)))
+                       (r/Err "x509_crl: malformed CRLReason ENUMERATED")
+                       (let ((rc (byte val (tlv-val-start rtlv))))
+                         (if (or (fx> rc 10) (fx= rc 7))
+                           (r/Err "x509_crl: invalid CRLReason code")
+                           (parse-entry-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) rc inv)))))))
+                 ((equal oid "2.5.29.24")
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok itlv)
+                     (if (not (tlv-is? itlv 0 nil 24))
+                       (r/Err "x509_crl: invalidityDate must be GeneralizedTime")
+                       (match (parse-time val itlv t)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok tp)
+                          (parse-entry-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) reason (car tp))))))))
+                 (crit (r/Err (cat "x509_crl: unsupported critical CRL entry extension: " oid)))
+                 (t (parse-entry-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) reason inv)))))))))))
+
+  ;; Parse IssuingDistributionPoint (2.5.29.28) fields in ascending context tag order (0..5),
+  ;; validating tag construction, BIT STRING bounds, and RFC 5280 Section 5.2.5 mutual exclusion.
+  (def- parse-idp-loop ((s str) (p i64) (end i64) (prev i64) (hdp bool) (ou bool) (oc bool)
+                        (hosr bool) (ind bool) (oa bool)) -> (r/Result CrlIdp str)
+    (if (fx= p end)
+      (let ((scope-cnt (fx+ (if ou 1 0) (fx+ (if oc 1 0) (if oa 1 0)))))
+        (if (fx> scope-cnt 1)
+          (r/Err "x509_crl: IDP sets mutually exclusive user/CA/attribute flags")
+          (r/Ok (make-crlidp t hdp ou oc hosr ind oa))))
+      (match (read-tlv s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f)
+         (let ((tag (tlv-tag f)) (vs (tlv-val-start f)) (ve (tlv-val-end f)) (nxt (tlv-next f)))
+           (if (or (not (fx= (tlv-class f) 2)) (fx<= tag prev))
+             (r/Err "x509_crl: malformed or out-of-order IssuingDistributionPoint field")
+             (let ((bval (and (not (tlv-constructed f)) (fx= (fx- ve vs) 1) (fx= (byte s vs) 255))))
+               (case tag
+                 (0 (if (or (not (tlv-constructed f)) (fx= vs ve))
+                      (r/Err "x509_crl: invalid IDP distributionPoint")
+                      (parse-idp-loop s nxt end tag t ou oc hosr ind oa)))
+                 (1 (if (or (tlv-constructed f) (not bval))
+                      (r/Err "x509_crl: invalid IDP onlyContainsUserCerts")
+                      (parse-idp-loop s nxt end tag hdp t oc hosr ind oa)))
+                 (2 (if (or (tlv-constructed f) (not bval))
+                      (r/Err "x509_crl: invalid IDP onlyContainsCACerts")
+                      (parse-idp-loop s nxt end tag hdp ou t hosr ind oa)))
+                 (3 (if (or (tlv-constructed f) (fx< (fx- ve vs) 1) (fx> (fx- ve vs) 3)
+                            (fx> (byte s vs) 7))
+                      (r/Err "x509_crl: invalid IDP onlySomeReasons BIT STRING")
+                      (parse-idp-loop s nxt end tag hdp ou oc t ind oa)))
+                 (4 (if (or (tlv-constructed f) (not bval))
+                      (r/Err "x509_crl: invalid IDP indirectCRL")
+                      (parse-idp-loop s nxt end tag hdp ou oc hosr t oa)))
+                 (5 (if (or (tlv-constructed f) (not bval))
+                      (r/Err "x509_crl: invalid IDP onlyContainsAttributeCerts")
+                      (parse-idp-loop s nxt end tag hdp ou oc hosr ind t)))
+                 (else (r/Err "x509_crl: unknown IssuingDistributionPoint tag"))))))))))
+
+  ;; Walk all TLVs inside AuthorityKeyIdentifier SEQUENCE (tags [0], [1], [2] in strictly ascending order).
+  (def- parse-aki-loop ((val str) (p i64) (end i64) (prev i64) (kid (? str))) -> (r/Result (? str) str)
+    (if (fx= p end)
+      (r/Ok kid)
+      (match (read-tlv val p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f)
+         (let ((tag (tlv-tag f)) (nxt (tlv-next f)))
+           (cond
+             ((or (not (fx= (tlv-class f) 2)) (fx<= tag prev) (fx> tag 2))
+              (r/Err "x509_crl: malformed or out-of-order AuthorityKeyIdentifier field"))
+             ((fx= tag 0)
+              (if (tlv-constructed f)
+                (r/Err "x509_crl: AuthorityKeyIdentifier keyIdentifier must be primitive")
+                (parse-aki-loop val nxt end tag (sub val (tlv-val-start f) (tlv-val-end f)))))
+             ((fx= tag 1)
+              (if (not (tlv-constructed f))
+                (r/Err "x509_crl: AuthorityKeyIdentifier authorityCertIssuer must be constructed")
+                (parse-aki-loop val nxt end tag kid)))
+             (t
+              (if (tlv-constructed f)
+                (r/Err "x509_crl: AuthorityKeyIdentifier authorityCertSerialNumber must be primitive")
+                (parse-aki-loop val nxt end tag kid)))))))))
+
+  ;; Parse AuthorityKeyIdentifier (2.5.29.35) validating all fields and extracting optional [0] keyIdentifier.
+  (def- parse-aki-kid ((val str)) -> (r/Result (? str) str)
+    (match (read-exact-tlv val 0 (len val))
+      ((r/Err e) (r/Err e))
+      ((r/Ok seq)
+       (if (not (tlv-is? seq 0 t 16))
+         (r/Err "x509_crl: AuthorityKeyIdentifier must be SEQUENCE")
+         (parse-aki-loop val (tlv-val-start seq) (tlv-val-end seq) -1 nil)))))
+
+  ;; Internal parsed CRL-level extensions aggregate.
+  (struct CrlExts (has-num? bool) (num int) (aki (? str)) (is-delta? bool) (delta-base int) (idp CrlIdp))
+
+  ;; Parse CRL-level Extensions SEQUENCE rejecting duplicates and unknown critical extensions.
+  (def- parse-crl-exts ((s str) (p i64) (end i64) (left i64) (seen (map str bool)) (acc CrlExts))
+                       -> (r/Result CrlExts str)
+    (cond
+      ((fx= p end) (r/Ok acc))
+      ((fx<= left 0) (r/Err "x509_crl: CRL extension count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok etlv)
+          (match (parse-one-ext s etlv)
+            ((r/Err e) (r/Err e))
+            ((r/Ok ex)
+             (let ((oid (oneext-oid ex)) (crit (oneext-crit ex)) (val (oneext-val ex)))
+               (cond
+                 ((has seen oid) (r/Err (cat "x509_crl: duplicate CRL extension OID: " oid)))
+                 ((equal oid "2.5.29.20")
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok itlv)
+                     (if (not (tlv-is? itlv 0 nil 2))
+                       (r/Err "x509_crl: cRLNumber must be INTEGER")
+                       (match (decode-uint val (tlv-val-start itlv) (tlv-val-end itlv))
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok cn)
+                          (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
+                            (make-crlexts t cn (crlexts-aki acc) (crlexts-is-delta? acc)
+                              (crlexts-delta-base acc) (crlexts-idp acc)))))))))
+                 ((equal oid "2.5.29.35")
+                  (match (parse-aki-kid val)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok kid)
+                     (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
+                       (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) kid
+                         (crlexts-is-delta? acc) (crlexts-delta-base acc) (crlexts-idp acc))))))
+                 ((equal oid "2.5.29.27")
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok itlv)
+                     (if (not (tlv-is? itlv 0 nil 2))
+                       (r/Err "x509_crl: deltaCRLIndicator must be INTEGER")
+                       (match (decode-uint val (tlv-val-start itlv) (tlv-val-end itlv))
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok bn)
+                          (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
+                            (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) (crlexts-aki acc)
+                              t bn (crlexts-idp acc)))))))))
+                 ((equal oid "2.5.29.28")
+                  (match (read-exact-tlv val 0 (len val))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok iseq)
+                     (if (not (tlv-is? iseq 0 t 16))
+                       (r/Err "x509_crl: IssuingDistributionPoint must be SEQUENCE")
+                       (match (parse-idp-loop val (tlv-val-start iseq) (tlv-val-end iseq) -1 nil nil nil nil nil nil)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok idp)
+                          (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t)
+                            (make-crlexts (crlexts-has-num? acc) (crlexts-num acc) (crlexts-aki acc)
+                              (crlexts-is-delta? acc) (crlexts-delta-base acc) idp))))))))
+                 (crit (r/Err (cat "x509_crl: unsupported critical CRL extension: " oid)))
+                 (t (parse-crl-exts s (tlv-next etlv) end (fx- left 1) (put seen oid t) acc)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Revoked Certificates List & Top-Level CertificateList Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse one RevokedCertificate SEQUENCE entry.
+  (def- parse-one-revoked ((s str) (tlv Tlv) (ver i64) (max-ext i64)) -> (r/Result CrlEntry str)
+    (if (not (tlv-is? tlv 0 t 16))
+      (r/Err "x509_crl: revokedCertificate entry must be SEQUENCE")
+      (let ((ve (tlv-val-end tlv)))
+        (match (read-tlv s (tlv-val-start tlv) ve)
+          ((r/Err e) (r/Err e))
+          ((r/Ok stlv)
+            (if (not (tlv-is? stlv 0 nil 2))
+              (r/Err "x509_crl: userCertificate serial must be INTEGER")
+              (match (decode-uint s (tlv-val-start stlv) (tlv-val-end stlv))
+                ((r/Err e) (r/Err e))
+                ((r/Ok ser)
+                  (match (read-tlv s (tlv-next stlv) ve)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok ttlv)
+                      (match (parse-time s ttlv nil)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok tp)
+                          (let ((hex (uint->hex-lower ser)))
+                            (cond
+                              ((fx= (tlv-next ttlv) ve)
+                               (r/Ok (make-crlentry ser hex (car tp) (cdr tp) -1 -1)))
+                              ((fx< ver 2)
+                               (r/Err "x509_crl: v1 CRL forbids crlEntryExtensions"))
+                              (t
+                               (match (read-exact-tlv s (tlv-next ttlv) ve)
+                                 ((r/Err e) (r/Err e))
+                                 ((r/Ok xseq)
+                                  (if (or (not (tlv-is? xseq 0 t 16)) (fx= (tlv-val-start xseq) (tlv-val-end xseq)))
+                                    (r/Err "x509_crl: crlEntryExtensions must be non-empty SEQUENCE")
+                                    (match (parse-entry-exts s (tlv-val-start xseq) (tlv-val-end xseq) max-ext (map) -1 -1)
+                                      ((r/Err e) (r/Err e))
+                                      ((r/Ok ep)
+                                       (r/Ok (make-crlentry ser hex (car tp) (cdr tp) (car ep) (cdr ep)))))))))))))))))))))))
+
+  ;; Walk revokedCertificates SEQUENCE building list + O(1) serial-hex map (rejects duplicates).
+  (def- parse-revoked-loop ((s str) (p i64) (end i64) (ver i64) (left i64) (max-ext i64)
+                            (acc (list CrlEntry)) (em (map str CrlEntry)))
+                           -> (r/Result (pair (list CrlEntry) (map str CrlEntry)) str)
+    (cond
+      ((fx= p end) (r/Ok (cons (reverse acc) em)))
+      ((fx<= left 0) (r/Err "x509_crl: revoked entry count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok rtlv)
+          (match (parse-one-revoked s rtlv ver max-ext)
+            ((r/Err e) (r/Err e))
+            ((r/Ok ent)
+             (let ((hx (crlentry-serial-hex ent)))
+               (if (has em hx)
+                 (r/Err (cat "x509_crl: duplicate revoked certificate serial: " hx))
+                 (parse-revoked-loop s (tlv-next rtlv) end ver (fx- left 1) max-ext
+                   (cons ent acc) (put em hx ent)))))))))))
+
+  ;; Parse optional [0] EXPLICIT crlExtensions at end of TBSCertList.
+  (def- parse-tbs-tail-exts ((s str) (p i64) (end i64) (ver i64) (max-ext i64)) -> (r/Result CrlExts str)
+    (let ((empty (make-crlexts nil 0 nil nil 0 (make-crlidp nil nil nil nil nil nil nil))))
+      (cond
+        ((fx= p end) (r/Ok empty))
+        ((fx< ver 2) (r/Err "x509_crl: v1 CRL forbids crlExtensions"))
+        (t
+         (match (read-exact-tlv s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok c0)
+            (if (not (tlv-is? c0 2 t 0))
+              (r/Err "x509_crl: expected [0] EXPLICIT crlExtensions")
+              (match (read-exact-tlv s (tlv-val-start c0) (tlv-val-end c0))
+                ((r/Err e) (r/Err e))
+                ((r/Ok eseq)
+                 (if (or (not (tlv-is? eseq 0 t 16)) (fx= (tlv-val-start eseq) (tlv-val-end eseq)))
+                   (r/Err "x509_crl: crlExtensions must be non-empty SEQUENCE")
+                   (parse-crl-exts s (tlv-val-start eseq) (tlv-val-end eseq) max-ext (map) empty)))))))))))
+
+  ;; Internal parsed tail of TBSCertList (revoked entries, lookup map, CRL extensions).
+  (struct RevTail (entries (list CrlEntry)) (emap (map str CrlEntry)) (exts CrlExts))
+
+  ;; Internal parsed optional nextUpdate field and following offset.
+  (struct NextUpd (present? bool) (unix i64) (text str) (next-off i64))
+
+  ;; Parse optional revokedCertificates + optional [0] crlExtensions inside TBSCertList.
+  (def- parse-tbs-rev-and-exts ((s str) (p i64) (end i64) (ver i64) (lim CrlLimits))
+                               -> (r/Result RevTail str)
+    (if (fx= p end)
+      (r/Ok (make-revtail nil (map) (make-crlexts nil 0 nil nil 0 (make-crlidp nil nil nil nil nil nil nil))))
+      (match (read-tlv s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok t1)
+         (if (tlv-is? t1 0 t 16)
+           (if (fx= (tlv-val-start t1) (tlv-val-end t1))
+             (r/Err "x509_crl: empty revokedCertificates SEQUENCE forbidden by RFC 5280 Section 5.1.2.6")
+             (match (parse-revoked-loop s (tlv-val-start t1) (tlv-val-end t1) ver
+                      (crllimits-max-entries lim) (crllimits-max-extensions lim) nil (map))
+               ((r/Err e) (r/Err e))
+               ((r/Ok rpr)
+                (match (parse-tbs-tail-exts s (tlv-next t1) end ver (crllimits-max-extensions lim))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok exts) (r/Ok (make-revtail (car rpr) (cdr rpr) exts)))))))
+           (match (parse-tbs-tail-exts s p end ver (crllimits-max-extensions lim))
+             ((r/Err e) (r/Err e))
+             ((r/Ok exts) (r/Ok (make-revtail nil (map) exts)))))))))
+
+  ;; True iff any entry in xs carries cRLReason = 8 (removeFromCRL, forbidden in non-delta CRLs per RFC 5280 §5.3.1).
+  (def- entries-has-remove-from-crl? ((xs (list CrlEntry))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (crlentry-reason (car xs)) 8) t)
+      (t (entries-has-remove-from-crl? (cdr xs)))))
+
+  ;; Parse TBSCertList after optional version + signature AlgorithmIdentifier + issuer + thisUpdate.
+  (def- parse-tbs-after-this ((s str) (p i64) (end i64) (ver i64) (sig-alg xext/SigAlg)
+                              (inner-alg-der str) (issuer xext/X509Name) (tu (pair i64 str))
+                              (tbs-der str) (outer-alg-der str) (sig-bytes str) (raw str)
+                              (lim CrlLimits)) -> (r/Result X509Crl str)
+    (if (not (equal inner-alg-der outer-alg-der))
+      (r/Err "x509_crl: TBSCertList.signature does not match outer signatureAlgorithm")
+      (let* ((nu-res (if (fx< p end)
+                       (match (read-tlv s p end)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok nt)
+                          (if (and (fx= (tlv-class nt) 0) (not (tlv-constructed nt))
+                                   (or (fx= (tlv-tag nt) 23) (fx= (tlv-tag nt) 24)))
+                            (match (parse-time s nt nil)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok np)
+                               (if (fx< (car np) (car tu))
+                                 (r/Err "x509_crl: nextUpdate precedes thisUpdate")
+                                 (r/Ok (make-nextupd t (car np) (cdr np) (tlv-next nt))))))
+                            (r/Ok (make-nextupd nil 0 "" p)))))
+                       (r/Ok (make-nextupd nil 0 "" p)))))
+        (match nu-res
+          ((r/Err e) (r/Err e))
+          ((r/Ok nu)
+           (match (parse-tbs-rev-and-exts s (nextupd-next-off nu) end ver lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
+              (let ((exts (revtail-exts tail)) (ents (revtail-entries tail)))
+                (if (and (not (crlexts-is-delta? exts)) (entries-has-remove-from-crl? ents))
+                  (r/Err "x509_crl: cRLReason removeFromCRL (8) forbidden in non-delta CRL")
+                  (r/Ok (make-x509crl ver sig-alg issuer (car tu) (cdr tu)
+                          (nextupd-present? nu) (nextupd-unix nu) (nextupd-text nu)
+                          ents (revtail-emap tail)
+                          (crlexts-has-num? exts) (crlexts-num exts) (crlexts-aki exts)
+                          (crlexts-is-delta? exts) (crlexts-delta-base exts) (crlexts-idp exts)
+                          tbs-der sig-bytes raw)))))))))))
+
+  ;; Parse TBSCertList SEQUENCE given validated outer AlgorithmIdentifier DER and signature bytes.
+  (def- parse-tbs ((s str) (tbs Tlv) (outer-alg-der str) (sig-bytes str) (lim CrlLimits)) -> (r/Result X509Crl str)
+    (if (not (tlv-is? tbs 0 t 16))
+      (r/Err "x509_crl: TBSCertList must be SEQUENCE")
+      (let ((vs (tlv-val-start tbs)) (ve (tlv-val-end tbs))
+            (tbs-der (sub s (tlv-tlv-start tbs) (tlv-next tbs))))
+        (match (read-tlv s vs ve)
+          ((r/Err e) (r/Err e))
+          ((r/Ok f0)
+           (let ((v-res (if (tlv-is? f0 0 nil 2)
+                          (if (and (fx= (fx- (tlv-val-end f0) (tlv-val-start f0)) 1)
+                                   (fx= (byte s (tlv-val-start f0)) 1))
+                            (match (read-tlv s (tlv-next f0) ve)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok algt) (r/Ok (cons 2 algt))))
+                            (r/Err "x509_crl: invalid CRL version (must be absent for v1 or 1 for v2)"))
+                          (r/Ok (cons 1 f0)))))
+             (match v-res
+               ((r/Err e) (r/Err e))
+               ((r/Ok vp)
+                (let ((ver (car vp)) (algt (cdr vp)))
+                  (match (parse-sig-alg s algt)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok salg)
+                     (match (read-tlv s (tlv-next algt) ve)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok itlv)
+                        (match (parse-name s itlv (crllimits-max-rdns lim))
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok iss)
+                           (match (read-tlv s (tlv-next itlv) ve)
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok tutlv)
+                              (match (parse-time s tutlv nil)
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok tu)
+                                 (parse-tbs-after-this s (tlv-next tutlv) ve ver salg
+                                   (sub s (tlv-tlv-start algt) (tlv-next algt))
+                                   iss tu tbs-der outer-alg-der sig-bytes s lim))))))))))))))))))))
+
+  ;; Parse a DER-encoded RFC 5280 CRL with explicit resource limits.
+  (def x509-crl-parse-der-opts ((der str) (lim CrlLimits)) -> (r/Result X509Crl str)
+    (let ((n (len der)))
+      (cond
+        ((or (fx<= n 0) (fx> n (crllimits-max-der-bytes lim)))
+         (r/Err "x509_crl: DER CRL size out of bounds"))
+        (t
+         (match (read-exact-tlv der 0 n)
+           ((r/Err e) (r/Err e))
+           ((r/Ok top)
+            (if (not (tlv-is? top 0 t 16))
+              (r/Err "x509_crl: CertificateList must be SEQUENCE")
+              (let ((ve (tlv-val-end top)))
+                (match (read-tlv der (tlv-val-start top) ve)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok tbs)
+                   (match (read-tlv der (tlv-next tbs) ve)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok oalg)
+                      (match (parse-sig-alg der oalg)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok _oa)
+                         (match (read-exact-tlv der (tlv-next oalg) ve)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok sigt)
+                            (match (decode-bitstr0 der sigt)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok sigb)
+                               (parse-tbs der tbs (sub der (tlv-tlv-start oalg) (tlv-next oalg))
+                                 sigb lim)))))))))))))))))))
+
+  ;; Parse a DER-encoded RFC 5280 CRL using default resource limits.
+  (def x509-crl-parse-der ((der str)) -> (r/Result X509Crl str)
+    (x509-crl-parse-der-opts der (x509-crl-default-limits)))
+
+  ;; Parse a PEM-encoded ("X509 CRL") RFC 5280 CRL with explicit resource limits.
+  (def x509-crl-parse-pem-opts ((pem-text str) (lim CrlLimits)) -> (r/Result X509Crl str)
+    (if (fx> (len pem-text) (crllimits-max-pem-bytes lim))
+      (r/Err "x509_crl: PEM CRL exceeds max-pem-bytes")
+      (match (pem/pem-decode-one pem-text "X509 CRL")
+        ((r/Err e) (r/Err (cat "x509_crl: PEM decode failed: " e)))
+        ((r/Ok blk) (x509-crl-parse-der-opts (pem/pemblock-bytes blk) lim)))))
+
+  ;; Parse a PEM-encoded ("X509 CRL") RFC 5280 CRL using default resource limits.
+  (def x509-crl-parse-pem ((pem-text str)) -> (r/Result X509Crl str)
+    (x509-crl-parse-pem-opts pem-text (x509-crl-default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Cryptographic & Policy CRL Verification & Serial Revocation Check
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify CRL issuer binding, CA/cRLSign authority, scope (no delta/indirect/partitioned IDP unless allowed),
+  ;; freshness, AKI/SKI binding, and cryptographic signature.
+  (def x509-crl-verify ((crl X509Crl) (issuer xext/X509Cert) (opts CrlVerifyOpts)) -> (r/Result bool str)
+    (let* ((iss-exts (xext/x509cert-extensions issuer))
+           (bc (xext/x509extensions-basic-constraints iss-exts))
+           (has-ku (xext/x509extensions-has-key-usage? iss-exts))
+           (has-crlsign (and has-ku (xext/x509-has-key-usage? issuer (xext/ku-crl-sign))))
+           (is-ca (and (xext/basicconstraints-present? bc) (xext/basicconstraints-ca? bc)))
+           (idp (x509crl-idp crl))
+           (now (crlverifyopts-now-unix opts)))
+      (cond
+        ((not (equal (xext/x509name-raw-der (x509crl-issuer crl))
+                     (xext/x509name-raw-der (xext/x509cert-subject issuer))))
+         (r/Err "x509_crl: CRL issuer DN does not match issuer certificate subject"))
+        ((and (xext/basicconstraints-present? bc) (not (xext/basicconstraints-ca? bc)))
+         (r/Err "x509_crl: issuer certificate BasicConstraints cA is FALSE"))
+        ((and has-ku (not has-crlsign))
+         (r/Err "x509_crl: issuer certificate KeyUsage lacks cRLSign"))
+        ((and (fx>= (xext/x509cert-version issuer) 3) (not is-ca) (not has-crlsign))
+         (r/Err "x509_crl: v3 issuer certificate lacks CA BasicConstraints and cRLSign KeyUsage"))
+        ((and (x509crl-is-delta? crl) (not (crlverifyopts-allow-delta opts)))
+         (r/Err "x509_crl: delta CRL rejected where full CRL is required"))
+        ((and (crlidp-present? idp)
+              (or (crlidp-indirect? idp) (crlidp-only-attr? idp)
+                  (crlidp-has-dp? idp) (crlidp-has-only-some-reasons? idp)))
+         (r/Err "x509_crl: partitioned, partial-reason, indirect, or attribute-only IDP CRL rejected"))
+        ((fx< now (x509crl-this-update-unix crl))
+         (r/Err "x509_crl: CRL is not yet valid (now < thisUpdate)"))
+        ((and (not (x509crl-has-next-update? crl)) (crlverifyopts-require-next-update opts))
+         (r/Err "x509_crl: CRL omits required nextUpdate"))
+        ((and (x509crl-has-next-update? crl) (fx>= now (x509crl-next-update-unix crl)))
+         (r/Err "x509_crl: CRL has expired (now >= nextUpdate)"))
+        (t
+         (let ((ski (xext/x509extensions-ski iss-exts))
+               (aki (x509crl-aki-key-id crl)))
+           (if (and (not (null ski)) (not (null aki)) (not (equal ski aki)))
+             (r/Err "x509_crl: CRL AuthorityKeyIdentifier does not match issuer SubjectKeyIdentifier")
+             (match (xverify/x509-verify-signature (x509crl-tbs-der crl) (x509crl-sig-alg crl)
+                      (x509crl-sig-bytes crl) (xext/x509cert-spki issuer)
+                      (crlverifyopts-min-rsa-bits opts) (crlverifyopts-allow-sha1 opts))
+               ((r/Err e) (r/Err e))
+               ((r/Ok ok) (if ok (r/Ok t) (r/Err "x509_crl: issuer signature verification failed"))))))))))
+
+  ;; O(1) lookup of an exact certificate serial number in crl, returning CrlEntry or nil.
+  (def x509-crl-lookup-serial ((crl X509Crl) (serial int)) -> (? CrlEntry)
+    (if (< serial 0)
+      nil
+      (get-or (x509crl-entry-map crl) (uint->hex-lower serial) nil)))
+
+  ;; Verify full (non-delta) crl under issuer at opts and check whether cert is revoked (enforcing IDP user/CA scope).
+  (def x509-crl-check-cert ((crl X509Crl) (cert xext/X509Cert) (issuer xext/X509Cert)
+                            (opts CrlVerifyOpts)) -> (r/Result CrlStatus str)
+    (if (x509crl-is-delta? crl)
+      (r/Err "x509_crl: cannot check single certificate directly against an unmerged delta CRL")
+      (match (x509-crl-verify crl issuer opts)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _)
+       (let* ((idp (x509crl-idp crl))
+              (cbc (xext/x509extensions-basic-constraints (xext/x509cert-extensions cert)))
+              (is-ca (and (xext/basicconstraints-present? cbc) (xext/basicconstraints-ca? cbc))))
+         (cond
+           ((not (equal (xext/x509name-raw-der (xext/x509cert-issuer cert))
+                        (xext/x509name-raw-der (x509crl-issuer crl))))
+            (r/Err "x509_crl: certificate issuer DN does not match CRL issuer"))
+           ((and (crlidp-present? idp) (crlidp-only-user? idp) is-ca)
+            (r/Err "x509_crl: CRL IDP onlyContainsUserCerts cannot check a CA certificate"))
+           ((and (crlidp-present? idp) (crlidp-only-ca? idp) (not is-ca))
+            (r/Err "x509_crl: CRL IDP onlyContainsCACerts cannot check an end-entity certificate"))
+           (t
+            (let ((hit (x509-crl-lookup-serial crl (xext/x509cert-serial cert))))
+              (if (null hit) (r/Ok (CrlGood)) (r/Ok (CrlRevoked hit)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Canonical DER v2 CRL Builder (Ed25519) & PEM Encoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode canonical DER length octets for n.
+  (def- der-len ((n i64)) -> str
+    (cond
+      ((fx< n 128) (bytes-byte n))
+      ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+      ((fx< n 65536) (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))
+      (t (cat (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255))
+              (bytes-byte (fxand n 255))))))
+
+  ;; Wrap body with DER tag byte and canonical length.
+  (def- der-wrap ((tag i64) (body str)) -> str (cat (bytes-byte tag) (der-len (len body)) body))
+
+  ;; Decode a known-valid constant hex literal into bytes.
+  (def- hx ((s str)) -> str
+    (match (crypto/hex-decode s)
+      ((r/Ok b) b)
+      ((r/Err _) "")))
+
+  ;; Encode a non-negative integer as canonical DER INTEGER.
+  (def- der-uint ((n int)) -> str
+    (if (= n 0) (der-wrap 2 (bytes-byte 0))
+      (let ((raw (uint-min-be n)))
+        (der-wrap 2 (if (fx>= (byte raw 0) 128) (cat (bytes-byte 0) raw) raw)))))
+
+  ;; Format Unix timestamp to RFC 5280 Time: UTCTime (1950..2049) or GeneralizedTime (2050+).
+  (def- der-time ((unix i64)) -> str
+    (let* ((days (fx/ unix 86400))
+           (rem (fxmod unix 86400))
+           (d (match (dt/days-to-civil days)
+                ((r/Ok cd) cd)
+                ((r/Err _) (dt/make-civildate 1970 1 1))))
+           (yr (dt/civildate-year d))
+           (tail (cat (fmt-2dig (dt/civildate-month d)) (fmt-2dig (dt/civildate-day d))
+                      (fmt-2dig (fx/ rem 3600)) (fmt-2dig (fx/ (fxmod rem 3600) 60))
+                      (fmt-2dig (fxmod rem 60)) "Z")))
+      (if (and (fx>= yr 1950) (fx<= yr 2049))
+        (der-wrap 23 (cat (fmt-2dig (fxmod yr 100)) tail))
+        (der-wrap 24 (cat (fmt-4dig yr) tail)))))
+
+  ;; Encode one revoked entry (serial . (rev-unix . reason)) as DER SEQUENCE.
+  (def- enc-rev-entries ((xs (list (pair int (pair i64 i64)))) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* ((it (car xs))
+             (ser (car it))
+             (ru (car (cdr it)))
+             (rc (cdr (cdr it)))
+             (rext (if (fx>= rc 0)
+                     (der-wrap 48 (der-wrap 48 (cat (der-wrap 6 (hx "551d15"))
+                                                    (der-wrap 4 (der-wrap 10 (bytes-byte rc))))))
+                     ""))
+             (ent (der-wrap 48 (cat (der-uint ser) (der-time ru) rext))))
+        (enc-rev-entries (cdr xs) (strbuf-push-str! sb ent)))))
+
+  ;; True iff every revoked entry tuple has non-negative serial, non-negative timestamp, and valid reason.
+  (def- revoked-entries-valid? ((xs (list (pair int (pair i64 i64))))) -> bool
+    (cond
+      ((null xs) t)
+      (t
+       (let ((it (car xs)))
+         (and (>= (car it) 0) (fx>= (car (cdr it)) 0)
+              (fx>= (cdr (cdr it)) -1) (fx<= (cdr (cdr it)) 10)
+              (not (fx= (cdr (cdr it)) 7)) (not (fx= (cdr (cdr it)) 8))
+              (revoked-entries-valid? (cdr xs)))))))
+
+  ;; Build a signed RFC 5280 v2 CRL using issuer's subject DN and 32-byte Ed25519 private seed.
+  (def x509-crl-build-ed25519 ((issuer xext/X509Cert) (ed-seed str) (crl-num int)
+                               (this-upd i64) (next-upd i64)
+                               (revoked (list (pair int (pair i64 i64))))) -> (r/Result str str)
+    (cond
+      ((not (fx= (len ed-seed) 32)) (r/Err "x509_crl: Ed25519 seed must be 32 bytes"))
+      ((or (fx< this-upd 0) (fx< next-upd 0)) (r/Err "x509_crl: negative CRL timestamp"))
+      ((fx< next-upd this-upd) (r/Err "x509_crl: nextUpdate precedes thisUpdate"))
+      ((< crl-num 0) (r/Err "x509_crl: negative cRLNumber"))
+      ((not (revoked-entries-valid? revoked)) (r/Err "x509_crl: invalid revoked entry serial/timestamp/reason"))
+      (t
+       (let* ((alg (der-wrap 48 (der-wrap 6 (hx "2b6570"))))
+              (iss-der (xext/x509name-raw-der (xext/x509cert-subject issuer)))
+              (rev-der (if (null revoked) "" (der-wrap 48 (enc-rev-entries revoked (strbuf-new 64)))))
+              (cn-ext (der-wrap 48 (cat (der-wrap 6 (hx "551d14")) (der-wrap 4 (der-uint crl-num)))))
+              (ski (xext/x509extensions-ski (xext/x509cert-extensions issuer)))
+              (aki-ext (if (null ski) ""
+                         (der-wrap 48 (cat (der-wrap 6 (hx "551d23"))
+                                           (der-wrap 4 (der-wrap 48 (der-wrap 128 ski)))))))
+              (exts-der (der-wrap 160 (der-wrap 48 (cat cn-ext aki-ext))))
+              (tbs (der-wrap 48 (cat (der-uint 1) alg iss-der (der-time this-upd) (der-time next-upd)
+                                     rev-der exts-der))))
+         (match (crypto/ed25519-sign ed-seed tbs)
+           ((r/Err e) (r/Err e))
+           ((r/Ok sig)
+            (r/Ok (der-wrap 48 (cat tbs alg (der-wrap 3 (cat (bytes-byte 0) sig)))))))))))
+
+  ;; Encode a DER CRL into RFC 7468 PEM ("X509 CRL").
+  (def x509-crl-to-pem ((der str)) -> (r/Result str str)
+    (pem/pem-encode "X509 CRL" der)))
