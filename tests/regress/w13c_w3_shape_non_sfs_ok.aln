@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W13-C W3 shape propagation to a non-struct-loading loop kernel `h`: `g` forwards `(shape __struct_pt)` to `h`,
+;; and a separate base caller `f` passing `(make-Pt ...)` must retarget to `__air_u_h` with a `w12` witness (never `w3`).
+(struct Pt (x i64) (s str))
+
+;; Loop kernel without any `__struct_pt` reference whose repeated `(vecp p)` checks fold under a W3 shape fact.
+(def h (p (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((a1 (if (vecp p) 1 0))
+           (a2 (if (vecp p) (fx+ a1 2) a1))
+           (a3 (if (vecp p) (fx+ a2 3) a2))
+           (a4 (if (vecp p) (fx+ a3 4) a3))
+           (a5 (if (vecp p) (fx+ a4 5) a4))
+           (a6 (if (vecp p) (fx+ a5 6) a5))
+           (a7 (if (vecp p) (fx+ a6 7) a6))
+           (a8 (if (vecp p) (fx+ a7 8) a7))
+           (a9 (if (vecp p) (fx+ a8 9) a8))
+           (a10 (if (vecp p) (fx+ a9 10) a9))
+           (a11 (if (vecp p) (fx+ a10 11) a10))
+           (a12 (if (vecp p) (fx+ a11 12) a11))
+           (a13 (if (vecp p) (fx+ a12 13) a12))
+           (a14 (if (vecp p) (fx+ a13 14) a13))
+           (a15 (if (vecp p) (fx+ a14 15) a14)))
+      (h p (fx- n 1) (fx+ acc a15)))))
+
+;; Struct-loading wrapper forwarding its W1-certified `Pt` shape fact to `h` via W3.
+(def g ((p Pt) (n i64)) -> i64
+  (fx+ (Pt-x p) (h p n 0)))
+
+;; Base caller constructing a fresh `Pt` and passing it directly to non-`sfs-m` callee `h`.
+(def f ((n i64)) -> i64
+  (h (make-Pt 2 "b") n 0))
+
+;; Untyped identity to keep direct entries exported and test non-vector runtime arguments on `h`.
+(def anyv (x) x)
+
+(def main () -> list
+  (let ((_eg (anyv g))
+        (_eh (anyv h))
+        (_ef (anyv f)))
+    (list (g (make-Pt 1 "a") 5)
+          (f 5)
+          (h (anyv 42) 3 0))))
