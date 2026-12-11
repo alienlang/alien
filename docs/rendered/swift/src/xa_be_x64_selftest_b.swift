@@ -2463,15 +2463,48 @@ private func xaBeX64StDssNhrKept(_ hdr: Any?) -> Any? {
 
 /// Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 /// makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-/// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+/// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+/// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 func xaBeX64DssNhrSelftest() -> Any? {
+    let emgIr = [
+        [0, "f_emg"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 2],
+        [12, 4, 48],
+        [3, 5, -48, 1],
+        [1, 1, 7],
+        [3, 5, -40, 1],
+        [2, 1, 5, -48],
+        [3, 5, -48, 1],
+        [1, 1, 6],
+        [3, 5, -32, 1],
+        [2, 1, 5, -48],
+        [14, 6, 5, -24],
+        [4, 7, 1],
+        [9, "rt_b_string_append"],
+        [0, 9],
+        [96, 5, -48, 0],
+        [95, 0, 5, -48],
+        [2, 0, 5, -40],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ]
+    let emgOut = xaBeX64LivenessOptR3(emgIr, nil, nil, nil, -1000000000, nil)
+    let dssGcLea = xaBeX64DssScanEx([[14, 6, 5, -24], [3, 5, -48, 1], [21]], -24, -1000000000, [:])
+    let dssRawLea = xaBeX64DssScanEx([[14, 6, 5, -48], [3, 5, -48, 1], [21]], -24, -1000000000, [:])
     if (xaBeX64StDssNhrKept(1515870806) == [true, true, nil] &&
         xaBeX64StDssNhrKept(1515870800) == [true, nil, nil] &&
         xaBeX64StDssNhrKept(1515870726) == [nil, true, nil] &&
-        xaBeX64StDssNhrKept(0) == [nil, nil, nil]) {
+        xaBeX64StDssNhrKept(0) == [nil, nil, nil] &&
+        !(xaBeX64IrHasExactOpP(emgOut, [3, 5, -48, 1]) != nil) &&
+        !(xaBeX64IrHasExactOpP(emgOut, [2, 1, 5, -48]) != nil) &&
+        !(dssGcLea == "bail") &&
+        dssRawLea == "bail") {
         return true
     } else {
-        fatalError("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+        fatalError("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
     }
 }
 

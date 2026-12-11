@@ -3410,15 +3410,79 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 /// makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-/// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+/// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+/// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 [[nodiscard]] AlVal xa_be_x64_dss_nhr_selftest() {
+  const auto emg_ir = al_list(
+    al_list(int64_t{0}, "f_emg"),
+    al_list(int64_t{18}, int64_t{5}),
+    al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+    al_list(int64_t{20}, int64_t{2}),
+    al_list(int64_t{12}, int64_t{4}, int64_t{48}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{1}),
+    al_list(int64_t{1}, int64_t{1}, int64_t{7}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{1}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-48}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{1}),
+    al_list(int64_t{1}, int64_t{1}, int64_t{6}),
+    al_list(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{1}),
+    al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-48}),
+    al_list(int64_t{14}, int64_t{6}, int64_t{5}, int64_t{-24}),
+    al_list(int64_t{4}, int64_t{7}, int64_t{1}),
+    al_list(int64_t{9}, "rt_b_string_append"),
+    al_list(int64_t{0}, int64_t{9}),
+    al_list(int64_t{96}, int64_t{5}, int64_t{-48}, int64_t{0}),
+    al_list(int64_t{95}, int64_t{0}, int64_t{5}, int64_t{-48}),
+    al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-40}),
+    al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+    al_list(int64_t{19}, int64_t{5}),
+    al_list(int64_t{21})
+  );
+  const auto emg_out = xa_be_x64_liveness_opt_r3(
+    emg_ir,
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  const auto dss_gc_lea = xa_be_x64_dss_scan_ex(
+    al_list(
+      al_list(int64_t{14}, int64_t{6}, int64_t{5}, int64_t{-24}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{1}),
+      al_list(int64_t{21})
+    ),
+    int64_t{-24},
+    int64_t{-1000000000},
+    AlMap{}
+  );
+  const auto dss_raw_lea = xa_be_x64_dss_scan_ex(
+    al_list(
+      al_list(int64_t{14}, int64_t{6}, int64_t{5}, int64_t{-48}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{1}),
+      al_list(int64_t{21})
+    ),
+    int64_t{-24},
+    int64_t{-1000000000},
+    AlMap{}
+  );
   if (al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870806}), al_list(true, true, nullptr)) &&
     al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870800}), al_list(true, nullptr, nullptr)) &&
     al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{1515870726}), al_list(nullptr, true, nullptr)) &&
-    al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{0}), al_list(nullptr, nullptr, nullptr))) {
+    al_equal(xa_be_x64_st_dss_nhr_kept(int64_t{0}), al_list(nullptr, nullptr, nullptr)) &&
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+      emg_out,
+      al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{1})
+    )))) &&
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(
+      emg_out,
+      al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-48})
+    )))) &&
+    (!(al_eq(dss_gc_lea, al_sym("bail")))) &&
+    al_eq(dss_raw_lea, al_sym("bail"))) {
     return true;
   } else {
-    throw std::runtime_error(al_str("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination"));
+    throw std::runtime_error(al_str("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed"));
   }
 }
 

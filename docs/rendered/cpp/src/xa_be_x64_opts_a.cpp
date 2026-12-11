@@ -3987,6 +3987,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }();
     const auto op = al_head(ins);
     if (al_truthy(xa_be_x64_lv_dead_def_p(ins, live)) ||
+      ((op == int64_t{3}) &&
+        (!al_is_null(local_slot_m)) &&
+        (al_nth(int64_t{1}, ins) == int64_t{5}) &&
+        al_has(local_slot_m, al_nth(int64_t{2}, ins)) &&
+        al_truthy(xa_be_x64_lv_local_slot_dead_p(out, al_nth(int64_t{2}, ins)))) ||
       ((op == int64_t{145}) &&
         (al_nth(int64_t{2}, ins) == al_nth(int64_t{3}, ins)) &&
         al_truthy([&]() -> AlVal {

@@ -2212,6 +2212,11 @@ fun xaBeX64LvRewriteBlk(revInsts: Any?, live: Any?, out: Any?, outLives: Any?, l
         val op = ins.first
         when {
             (xaBeX64LvDeadDefP(ins, live) != null ||
+                (op == 3L &&
+                    localSlotM != null &&
+                    nth(1L, ins) == 5L &&
+                    localSlotM.containsKey(nth(2L, ins)) &&
+                    xaBeX64LvLocalSlotDeadP(out, nth(2L, ins)) != null) ||
                 (op == 145L &&
                     nth(2L, ins) == nth(3L, ins) &&
                     run {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -659,9 +659,10 @@ function xaBeX64DssNhrMark(h: unknown, usedM: unknown): unknown {
 
 /**
  * Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
- * xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
+ * xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+ * `[safe-slot-min, gc-floor)` escapes.
  */
-export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
+export function xaBeX64DssScanEx(xs: unknown, gcFloor: unknown, safeSlotMin: unknown, usedM: unknown): unknown {
   if ((xs === null)) {
     return usedM;
   } else {
@@ -670,7 +671,7 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
     switch (op) {
       case 20n:
       {
-        return xaBeX64DssScan(tail(xs), xaBeX64DssNhrMark(nth(1n, ins), usedM));
+        return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, xaBeX64DssNhrMark(nth(1n, ins), usedM));
       }
       case 2n:
       case 38n:
@@ -684,13 +685,13 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
             if ((!((off & 7n) === 0n))) {
               return sym("bail");
             } else {
-              return xaBeX64DssScan(tail(xs), (usedM.has(off) ? usedM : mapPut(usedM, off, true)));
+              return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, (usedM.has(off) ? usedM : mapPut(usedM, off, true)));
             }
           } else {
-            return xaBeX64DssScan(tail(xs), usedM);
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 95n:
@@ -700,10 +701,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(3n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), mapPut(usedM, nth(3n, ins), true));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, mapPut(usedM, nth(3n, ins), true));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 81n:
@@ -717,10 +718,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(3n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), xaBeX64DssMarkSpan(nth(3n, ins), 16n, usedM));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(3n, ins), 16n, usedM));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 106n:
@@ -731,10 +732,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(3n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), xaBeX64DssMarkSpan(nth(3n, ins), 32n, usedM));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(3n, ins), 32n, usedM));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 98n:
@@ -744,10 +745,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(2n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), xaBeX64DssMarkSpan(nth(2n, ins), 16n, usedM));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(2n, ins), 16n, usedM));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 107n:
@@ -758,10 +759,10 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(2n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), xaBeX64DssMarkSpan(nth(2n, ins), 32n, usedM));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, xaBeX64DssMarkSpan(nth(2n, ins), 32n, usedM));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 39n:
@@ -774,19 +775,26 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           if ((!((nth(2n, ins) & 7n) === 0n))) {
             return sym("bail");
           } else {
-            return xaBeX64DssScan(tail(xs), mapPut(usedM, nth(2n, ins), true));
+            return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, mapPut(usedM, nth(2n, ins), true));
           }
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 14n:
-      case 148n:
       {
-        if (((nth(2n, ins) === 5n) && (((op === 14n) ? nth(3n, ins) : nth(5n, ins)) < 0n))) {
+        if (((nth(2n, ins) === 5n) && (nth(3n, ins) < gcFloor) && (nth(3n, ins) >= safeSlotMin))) {
           return sym("bail");
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
+        }
+      }
+      case 148n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
+          return sym("bail");
+        } else {
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 40n:
@@ -802,7 +810,7 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
         if ((nth(2n, ins) === 5n)) {
           return sym("bail");
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 41n:
@@ -818,7 +826,7 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
         if ((nth(1n, ins) === 5n)) {
           return sym("bail");
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 210n:
@@ -826,7 +834,7 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
         if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
           return sym("bail");
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       case 211n:
@@ -834,15 +842,20 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
         if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
           return sym("bail");
         } else {
-          return xaBeX64DssScan(tail(xs), usedM);
+          return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
         }
       }
       default:
       {
-        return xaBeX64DssScan(tail(xs), usedM);
+        return xaBeX64DssScanEx(tail(xs), gcFloor, safeSlotMin, usedM);
       }
     }
   }
+}
+
+/** Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`). */
+export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
+  return xaBeX64DssScanEx(xs, 0n, -1000000000n, usedM);
 }
 
 /** Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read. */
@@ -874,7 +887,7 @@ export function xaBeX64DeadSlotStores(ir: unknown, fr: unknown, safeSlotMin: unk
     (al_wrap((0n - xaBeX64FrTotBytes(fr))) >= gcFloor))) {
     return ir;
   } else {
-    const usedM = xaBeX64DssScan(ir, new Map());
+    const usedM = xaBeX64DssScanEx(ir, gcFloor, safeSlotMin, new Map());
     if ((al_eq(usedM, sym("bail")) ||
       (!(al_truthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM)))))) {
       return ir;
@@ -4222,7 +4235,9 @@ function xaBeX64LvMarkBadLoop(cur: unknown, hi: unknown, badM: unknown): unknown
 
 /**
  * Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
- * Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+ * Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+ * unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+ * without poisoning GPR emergency-scratch elimination on that slot.
  */
 // local
 function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: unknown, readM: unknown, badM: unknown): unknown {
@@ -4247,19 +4262,49 @@ function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: un
       if (((off <= -1n) && (off >= -15n))) {
         return null;
       } else if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && (!badM.has(off)))) {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, true), readM, badM);
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, sym("gpr")), readM, badM);
       } else {
         return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
       }
     } else if (((op === 2n) && (nth(2n, ins) === 5n))) {
       const off = nth(3n, ins);
-      if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && defdM.has(off) && (!badM.has(off)))) {
+      if (((off < gcLo) &&
+        (off >= safeMin) &&
+        ((off & 7n) === 0n) &&
+        al_eq((defdM.get(off) ?? null), sym("gpr")) &&
+        (!badM.has(off)))) {
         return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), mapPut(readM, off, true), badM);
       } else {
         return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
       }
-    } else if ((((op === 14n) && (nth(2n, ins) === 5n)) ||
-      ((op === 148n) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))))) {
+    } else if (((op === 96n) && (nth(1n, ins) === 5n))) {
+      const off = nth(2n, ins);
+      if (((off <= -1n) && (off >= -15n))) {
+        return null;
+      } else if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && (!badM.has(off)))) {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, sym("xmm")), readM, badM);
+      } else {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+      }
+    } else if (((op === 95n) && (nth(2n, ins) === 5n))) {
+      const off = nth(3n, ins);
+      if (((off < gcLo) &&
+        (off >= safeMin) &&
+        ((off & 7n) === 0n) &&
+        al_eq((defdM.get(off) ?? null), sym("xmm")) &&
+        (!badM.has(off)))) {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, badM);
+      } else {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+      }
+    } else if (((op === 14n) && (nth(2n, ins) === 5n))) {
+      const off = nth(3n, ins);
+      if (((off >= gcLo) || (off < safeMin))) {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+      } else {
+        return null;
+      }
+    } else if (((op === 148n) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))) {
       return null;
     } else if ((al_equal(ins, [18n, 5n]) ||
       al_equal(ins, [19n, 5n]) ||
@@ -4276,7 +4321,6 @@ function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: un
         return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
       }
     } else if ((((op === 81n) ||
-        (op === 95n) ||
         (op === 97n) ||
         (op === 106n) ||
         (op === 111n) ||
@@ -4288,8 +4332,7 @@ function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: un
         (op === 171n)) &&
       (nth(2n, ins) === 5n))) {
       return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3n, ins), 32n, badM));
-    } else if ((((op === 96n) ||
-        (op === 98n) ||
+    } else if ((((op === 98n) ||
         (op === 107n) ||
         (op === 115n) ||
         (op === 122n) ||
@@ -4328,6 +4371,33 @@ function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: un
       return null;
     } else {
       return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+    }
+  }
+}
+
+/** True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end. */
+export function xaBeX64LvLocalSlotDeadP(xs: unknown, off: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const x = head(xs);
+    const op = head(x);
+    if ((((op === 2n) || (op === 95n)) && (nth(2n, x) === 5n) && (nth(3n, x) === off))) {
+      return null;
+    } else if ((((op === 3n) || (op === 96n)) && (nth(1n, x) === 5n) && (nth(2n, x) === off))) {
+      return true;
+    } else if (((op === 0n) ||
+      (op === 5n) ||
+      (op === 6n) ||
+      (op === 7n) ||
+      (op === 8n) ||
+      (op === 9n) ||
+      (op === 21n) ||
+      (op === 59n) ||
+      (op === 60n))) {
+      return true;
+    } else {
+      return xaBeX64LvLocalSlotDeadP(tail(xs), off);
     }
   }
 }

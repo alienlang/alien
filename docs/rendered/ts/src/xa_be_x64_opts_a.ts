@@ -2996,6 +2996,11 @@ export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unkno
       })())) ? [148n, nth(1n, ins0), nth(2n, ins0), nth(2n, ins0), xaBeX64MulLeaSc(nth(3n, ins0)), 0n] : ins0))));
     const op = head(ins);
     if ((al_truthy(xaBeX64LvDeadDefP(ins, live)) ||
+      ((op === 3n) &&
+        (!(localSlotM === null)) &&
+        (nth(1n, ins) === 5n) &&
+        localSlotM.has(nth(2n, ins)) &&
+        al_truthy(xaBeX64LvLocalSlotDeadP(out, nth(2n, ins)))) ||
       ((op === 145n) &&
         (nth(2n, ins) === nth(3n, ins)) &&
         al_truthy((() => {

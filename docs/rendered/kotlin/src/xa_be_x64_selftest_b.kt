@@ -2615,15 +2615,58 @@ private fun xaBeX64StDssNhrKept(hdr: Any?): Any? {
 
 // Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 // makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 fun xaBeX64DssNhrSelftest(): Any? {
+    val emgIr = listOf(
+        listOf(0L, "f_emg"),
+        listOf(18L, 5L),
+        listOf(1L, 5L, 4L),
+        listOf(20L, 2L),
+        listOf(12L, 4L, 48L),
+        listOf(3L, 5L, -48L, 1L),
+        listOf(1L, 1L, 7L),
+        listOf(3L, 5L, -40L, 1L),
+        listOf(2L, 1L, 5L, -48L),
+        listOf(3L, 5L, -48L, 1L),
+        listOf(1L, 1L, 6L),
+        listOf(3L, 5L, -32L, 1L),
+        listOf(2L, 1L, 5L, -48L),
+        listOf(14L, 6L, 5L, -24L),
+        listOf(4L, 7L, 1L),
+        listOf(9L, "rt_b_string_append"),
+        listOf(0L, 9L),
+        listOf(96L, 5L, -48L, 0L),
+        listOf(95L, 0L, 5L, -48L),
+        listOf(2L, 0L, 5L, -40L),
+        listOf(1L, 4L, 5L),
+        listOf(19L, 5L),
+        listOf(21L)
+    )
+    val emgOut = xaBeX64LivenessOptR3(emgIr, null, null, null, -1000000000L, null)
+    val dssGcLea = xaBeX64DssScanEx(
+        listOf(listOf(14L, 6L, 5L, -24L), listOf(3L, 5L, -48L, 1L), listOf(21L)),
+        -24L,
+        -1000000000L,
+        emptyMap()
+    )
+    val dssRawLea = xaBeX64DssScanEx(
+        listOf(listOf(14L, 6L, 5L, -48L), listOf(3L, 5L, -48L, 1L), listOf(21L)),
+        -24L,
+        -1000000000L,
+        emptyMap()
+    )
     if (xaBeX64StDssNhrKept(1515870806L) == listOf(true, true, null) &&
         xaBeX64StDssNhrKept(1515870800L) == listOf(true, null, null) &&
         xaBeX64StDssNhrKept(1515870726L) == listOf(null, true, null) &&
-        xaBeX64StDssNhrKept(0L) == listOf(null, null, null)) {
+        xaBeX64StDssNhrKept(0L) == listOf(null, null, null) &&
+        !(xaBeX64IrHasExactOpP(emgOut, listOf(3L, 5L, -48L, 1L)) != null) &&
+        !(xaBeX64IrHasExactOpP(emgOut, listOf(2L, 1L, 5L, -48L)) != null) &&
+        !(dssGcLea == "bail") &&
+        dssRawLea == "bail") {
         return true
     } else {
-        error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+        error("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
     }
 }
 
