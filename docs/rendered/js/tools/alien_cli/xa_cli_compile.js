@@ -885,7 +885,12 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                 const workersS = (opts.get("workers") ?? null);
                 const r0 = reverse([linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir]);
                 const r1 = (al_truthy(xacPosUintStr(workersS)) ? xacPushOptKv(r0, "--workers", workersS) : r0);
-                const r2 = (al_truthy(xacA64TargetP(opts)) ? xacPushOptKv(r1, "--target", "aarch64-linux") : r1);
+                const xtgt = xacXaoLinkTarget(opts);
+                const r2 = (
+                  (stringp(xtgt) && (!(al_equal(xtgt, "x86_64-linux"))))
+                    ? xacPushOptKv(r1, "--target", xtgt)
+                    : r1
+                );
                 const r3 = xacPushOptFlag(r2, "--verify-ir", (opts.get("verify-ir") ?? null));
                 const r4 = xacPushOptFlag(r3, "--strict-types", (opts.get("strict-types") ?? null));
                 const r5 = xacPushOptFlag(r4, "--no-typecheck", (opts.get("no-typecheck") ?? null));
@@ -932,7 +937,11 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                   }
                 } else {
                   const gcszS = (opts.get("gc-size") ?? null);
-                  const pr = (al_truthy(xacPosUintStr(gcszS)) ? xacPatchElfGcSize(binPath, gcszS) : cons(true, ""));
+                  const pr = (
+                    (al_truthy(xacElfExeTargetP(opts)) && al_truthy(xacPosUintStr(gcszS)))
+                      ? xacPatchElfGcSize(binPath, gcszS)
+                      : cons(true, "")
+                  );
                   if ((head(pr) === null)) {
                     return xacErrOpts(opts, "compile", tail(pr), 1n, t0);
                   } else {
@@ -1070,9 +1079,8 @@ function xacDebugInfoErr(opts) {
       (!((opts.get("link-shared") ?? null) === null))))) {
     return ("-g is not supported with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
   } else if (((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null))) &&
-    al_truthy(xacNonX64TargetP(opts)) &&
-    (!al_truthy(xacA64TargetP(opts))))) {
-    return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
+    (!al_truthy(xacXaoTargetP(opts))))) {
+    return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets";
   } else {
     return null;
   }

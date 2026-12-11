@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 252 fns, 0 structs | 32 effectful]
+// [Alien pure view (js) | 254 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4424,9 +4424,39 @@ function xaXifAbiGuardsP(xs) {
   }
 }
 
+/** True when rep list `rs` contains at least one `f64` representation. */
+function xaXifAbiHasF64P(rs) {
+  if ((rs === null)) {
+    return null;
+  } else if (al_equal(al_str(head(rs)), "f64")) {
+    return true;
+  } else {
+    return xaXifAbiHasF64P(tail(rs));
+  }
+}
+
+/** True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param). */
+function xaXifAbiWorkerKindOkP(k, ps, rs) {
+  const nrs = xaListLen(rs);
+  const nps = xaListLen(ps);
+  if ((al_equal(k, "raw-f64") || al_equal(k, "raw-f64+unchecked"))) {
+    return ((nrs === 1n) ? al_or(xaXifAbiHasF64P(ps), () => xaXifAbiHasF64P(rs)) : null);
+  } else if (al_equal(k, "unchecked")) {
+    return al_bool((nrs === 1n));
+  } else if ((al_equal(k, "raw-f64-v2") || al_equal(k, "raw-f64-v2+unchecked"))) {
+    return ((nrs === 1n) ? ((nps <= 32n) ? xaXifAbiHasF64P(ps) : null) : null);
+  } else if ((al_equal(k, "raw-mv") || al_equal(k, "raw-mv+unchecked"))) {
+    return (al_bool((nrs >= 2n)) && al_bool((nrs <= 8n)));
+  } else if ((al_equal(k, "raw-f64-v2+raw-mv") || al_equal(k, "raw-f64-v2+raw-mv+unchecked"))) {
+    return ((nrs >= 2n) ? ((nrs <= 8n) ? ((nps <= 32n) ? xaXifAbiHasF64P(ps) : null) : null) : null);
+  } else {
+    return null;
+  }
+}
+
 /**
  * True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
- * `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+ * `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
  */
 function xaXifAbiEntryValidP(m) {
   const ab = xaXifAbiField(m, "abi");
@@ -4471,23 +4501,24 @@ function xaXifAbiEntryValidP(m) {
                                                               ? (
                                                                 (al_len(nth(1n, ob)) === 64n)
                                                                   ? (
-                                                                    pairp(wk)
+                                                                    pairp(ps)
                                                                       ? (
-                                                                        al_truthy((() => {
-                                                                          const k = al_str(nth(1n, wk));
-                                                                          return (al_equal(k, "raw-f64") || (al_equal(k, "unchecked") || al_equal(k, "raw-f64+unchecked")));
-                                                                        })())
+                                                                        al_truthy(xaXifAbiRepsP(tail(ps)))
                                                                           ? (
-                                                                            pairp(ps)
+                                                                            pairp(rs)
                                                                               ? (
-                                                                                al_truthy(xaXifAbiRepsP(tail(ps)))
+                                                                                al_truthy(xaXifAbiRepsP(tail(rs)))
                                                                                   ? (
-                                                                                    pairp(rs)
+                                                                                    pairp(dg)
                                                                                       ? (
-                                                                                        al_truthy(xaXifAbiRepsP(tail(rs)))
+                                                                                        al_truthy(xaXifAbiGuardsP(tail(dg)))
                                                                                           ? (
-                                                                                            pairp(dg)
-                                                                                              ? (al_truthy(xaXifAbiGuardsP(tail(dg))) ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m)) : null)
+                                                                                            pairp(wk)
+                                                                                              ? (
+                                                                                                al_truthy(xaXifAbiWorkerKindOkP(al_str(nth(1n, wk)), tail(ps), tail(rs)))
+                                                                                                  ? al_equal(nth(2n, m), xaXifAbiEntryWsym(m))
+                                                                                                  : null
+                                                                                              )
                                                                                               : null
                                                                                           )
                                                                                           : null

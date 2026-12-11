@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 260 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -164,9 +164,12 @@ func xaBeWasmShadowLo() any {
 	return 135168
 }
 
-// One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+// One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
 func xaBeWasmShadowHi(mc any) any {
-	if alTruthy(xaBeWasmO(mc, "compact")) {
+	sk := xaBeWasmO(mc, "stack-kib")
+	if numberp(sk) {
+		return alWrap((xaBeWasmShadowLo() + alWrap((sk * 1024))))
+	} else if alTruthy(xaBeWasmO(mc, "compact")) {
 		return 331776
 	} else {
 		return 1183744
@@ -1960,24 +1963,13 @@ func xaBeWasmSlotResMap(slots any, across any, uses any, blks any) any {
 	}
 }
 
-// Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 func xaBeWasmAssignSlots(keys any, across any, m any, k any) any {
 	if (keys == nil) {
 		return alCons(m, k)
 	} else {
-		r := xaBeWasmAssignNames(alGet(across, alHead(keys)), m, k)
-		return xaBeWasmAssignSlots(alTail(keys), across, alHead(r), alTail(r))
-	}
-}
-
-// Assign slots to fresh names.
-func xaBeWasmAssignNames(names any, m any, k any) any {
-	if (names == nil) {
-		return alCons(m, k)
-	} else if (!(alGet(m, alHead(names)) == nil)) {
-		return xaBeWasmAssignNames(alTail(names), m, k)
-	} else {
-		return xaBeWasmAssignNames(alTail(names), alPut(m, alHead(names), k), alWrap((k + 1)))
+		adj := xaBeWasmBuildAdj(keys, across, map[any]any{})
+		return xaBeWasmColorLoop(mapKeys(adj), adj, m, k, k)
 	}
 }
 
@@ -2150,19 +2142,20 @@ func xaBeWasmAllocImmP(opN any) any {
 		(xaAirVOpArg1(opN) <= 536870912))
 }
 
-// Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-// alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-// instruction's destinations are redefined.
-func xaBeWasmSsyncStep(ins any, k any, s any, across any) any {
+// Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+// with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+// and kills redefined destinations.
+func xaBeWasmSsyncStep(ins any, k any, s any, across any, slots any) any {
 	op := alStr(xaAirInstOp(ins))
 	xs := alGet(across, k)
+	s0 := func() any { if ((xs == nil) || (slots == nil) || (alLen(s) == 0)) { return s }; return xaBeWasmSsyncKillClob(mapKeys(s), s, slots, xaBeWasmSsyncOwners(xs, slots, map[any]any{})) }()
 	s1 := func() any {
 		if alEqual(op, "h.arena.exit") {
 			return xaBeWasmSetAddList(xs, map[any]any{})
 		} else if (alEqual(op, "l.alloc") && alTruthy(xaBeWasmAllocImmP(alHead(xaAirInstArgs(ins))))) {
-			return s
+			return s0
 		} else {
-			return xaBeWasmSetAddList(xs, s)
+			return xaBeWasmSetAddList(xs, s0)
 		}
 	}()
 	return xaBeWasmSetDelList(xaBeWasmDstNames(xaAirInstDsts(ins), nil), s1)
@@ -2170,7 +2163,7 @@ func xaBeWasmSsyncStep(ins any, k any, s any, across any) any {
 
 // Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 // each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, skip any) any {
+func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, slots any, skip any) any {
 	if (i >= n) {
 		return alCons(s, skip)
 	} else {
@@ -2182,8 +2175,9 @@ func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, skip
 			alWrap((i + 1)),
 			n,
 			bi,
-			xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across),
+			xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across, slots),
 			across,
+			slots,
 			skip1,
 		)
 	}
@@ -2250,16 +2244,16 @@ func xaBeWasmSsyncPreds(infos any, i any, n any, m any) any {
 
 // One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 // Sets only shrink once known, so an unchanged size means an unchanged set.
-func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across any, outs any, changed any) any {
+func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, changed any) any {
 	if (i >= n) {
 		return alCons(changed, outs)
 	} else {
 		s := xaBeWasmSsyncIn(i, preds, outs, bparams)
 		if (s == nil) {
-			return xaBeWasmSsyncSweep(blks, alWrap((i + 1)), n, preds, bparams, across, outs, changed)
+			return xaBeWasmSsyncSweep(blks, alWrap((i + 1)), n, preds, bparams, across, slots, outs, changed)
 		} else {
 			insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
-			out := alHead(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, nil))
+			out := alHead(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, nil))
 			old := alGet(outs, i)
 			same := ((!(old == nil)) && (alLen(alHead(old)) == alLen(out)))
 			return xaBeWasmSsyncSweep(
@@ -2269,6 +2263,7 @@ func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across a
 				preds,
 				bparams,
 				across,
+				slots,
 				func() any { if alTruthy(same) { return outs }; return alPut(outs, i, []any{out}) }(),
 				alOr(changed, func() any { return (!alTruthy(same)) }),
 			)
@@ -2277,17 +2272,17 @@ func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across a
 }
 
 // Iterate sweeps to the greatest fixed point.
-func xaBeWasmSsyncFix(blks any, n any, preds any, bparams any, across any, outs any) any {
-	r := xaBeWasmSsyncSweep(blks, 0, n, preds, bparams, across, outs, nil)
+func xaBeWasmSsyncFix(blks any, n any, preds any, bparams any, across any, slots any, outs any) any {
+	r := xaBeWasmSsyncSweep(blks, 0, n, preds, bparams, across, slots, outs, nil)
 	if alTruthy(alHead(r)) {
-		return xaBeWasmSsyncFix(blks, n, preds, bparams, across, alTail(r))
+		return xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, alTail(r))
 	} else {
 		return alTail(r)
 	}
 }
 
 // Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across any, outs any, skip any) any {
+func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, skip any) any {
 	if (i >= n) {
 		return skip
 	} else {
@@ -2299,13 +2294,14 @@ func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across 
 			preds,
 			bparams,
 			across,
+			slots,
 			outs,
 			func() any {
 				if (s == nil) {
 					return skip
 				} else {
 					insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
-					return alTail(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, skip))
+					return alTail(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, skip))
 				}
 			}(),
 		)
@@ -2313,13 +2309,13 @@ func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across 
 }
 
 // Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any) any {
+func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any, slots any) any {
 	if (alLen(across) == 0) {
 		return map[any]any{}
 	} else {
 		preds := xaBeWasmSsyncPreds(infos, 0, n, map[any]any{})
-		outs := xaBeWasmSsyncFix(blks, n, preds, bparams, across, map[any]any{})
-		return xaBeWasmSsyncRecord(blks, 0, n, preds, bparams, across, outs, map[any]any{})
+		outs := xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, map[any]any{})
+		return xaBeWasmSsyncRecord(blks, 0, n, preds, bparams, across, slots, outs, map[any]any{})
 	}
 }
 

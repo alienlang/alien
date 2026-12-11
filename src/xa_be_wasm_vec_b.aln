@@ -1918,3 +1918,121 @@
                                             'lt (xa-be-wasm-verify-bin bad-ltype) 'pr (car pr-sh)
                                             'rej sh-rej 'ok sh-ok 'irv irv-bad))))
              1))))
+
+;; Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+(def xa-be-wasm-adj-peers (u xs s)
+  (cond
+    ((null xs) s)
+    ((equal (car xs) u) (xa-be-wasm-adj-peers u (cdr xs) s))
+    (t (xa-be-wasm-adj-peers u (cdr xs) (put s (car xs) t)))))
+
+;; Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+(def xa-be-wasm-adj-set (rem xs adj)
+  (if (null rem)
+    adj
+    (let* ((u (car rem))
+           (cur (let ((v (get adj u))) (if (null v) (map) v))))
+      (xa-be-wasm-adj-set (cdr rem) xs (put adj u (xa-be-wasm-adj-peers u xs cur))))))
+
+;; Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+(def xa-be-wasm-build-adj (keys across adj)
+  (if (null keys)
+    adj
+    (let ((xs (get across (car keys))))
+      (xa-be-wasm-build-adj (cdr keys) across (xa-be-wasm-adj-set xs xs adj)))))
+
+;; Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+(def xa-be-wasm-used-colors (nbrs m used)
+  (if (null nbrs)
+    used
+    (let ((c (get m (car nbrs))))
+      (xa-be-wasm-used-colors (cdr nbrs) m (if (null c) used (put used c t))))))
+
+;; Find the smallest non-negative shadow slot index absent from `used`.
+(def xa-be-wasm-first-free-color (c used)
+  (if (null (get used c)) c (xa-be-wasm-first-free-color (fx+ c 1) used)))
+
+;; Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+(def xa-be-wasm-color-loop (names adj m base k)
+  (cond
+    ((null names) (cons m k))
+    ((not (null (get m (car names)))) (xa-be-wasm-color-loop (cdr names) adj m base k))
+    (t
+     (let* ((u (car names))
+            (nbrs (let ((v (get adj u))) (if (null v) nil (map-keys v))))
+            (used (xa-be-wasm-used-colors nbrs m (map)))
+            (c (xa-be-wasm-first-free-color base used))
+            (k1 (if (fx>= c k) (fx+ c 1) k)))
+       (xa-be-wasm-color-loop (cdr names) adj (put m u c) base k1)))))
+
+;; Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+(def xa-be-wasm-ssync-owners (xs slots m)
+  (if (null xs)
+    m
+    (let ((sl (get slots (car xs))))
+      (xa-be-wasm-ssync-owners (cdr xs) slots (if (null sl) m (put m sl (car xs)))))))
+
+;; Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+(def xa-be-wasm-ssync-kill-clob (ks s slots owners)
+  (if (null ks)
+    s
+    (let* ((u (car ks))
+           (sl (get slots u))
+           (ow (if (null sl) nil (get owners sl))))
+      (xa-be-wasm-ssync-kill-clob (cdr ks)
+        (if (and (not (null ow)) (not (equal ow u))) (del s u) s)
+        slots owners))))
+
+;; CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+;; same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+(def xa-be-wasm-slot-compact-selftest-cli () !io
+  (let* ((seq-ac (->> (map)
+                   (xa-be-wasm-mput 1 (list "v0")) (xa-be-wasm-mput 2 (list "v1"))
+                   (xa-be-wasm-mput 3 (list "v2")) (xa-be-wasm-mput 4 (list "v3"))
+                   (xa-be-wasm-mput 5 (list "v4")) (xa-be-wasm-mput 6 (list "v5"))
+                   (xa-be-wasm-mput 7 (list "v6")) (xa-be-wasm-mput 8 (list "v7"))
+                   (xa-be-wasm-mput 9 (list "v8")) (xa-be-wasm-mput 10 (list "v9"))))
+         (r-seq (xa-be-wasm-assign-slots (map-keys seq-ac) seq-ac (map) 0))
+         (sim-ac (put (put (map) 1 (list "a" "b" "c" "d")) 2 (list "b" "e")))
+         (r-sim (xa-be-wasm-assign-slots (map-keys sim-ac) sim-ac (map) 0))
+         (sl-sim (car r-sim))
+         ;; Same-slot ssync kill check: v0 and v1 share slot 0, spilling v1 must kill v0 from sync set
+         (sl-sh (put (put (put (map) "v0" 0) "v1" 0) "v2" 1))
+         (s-init (put (put (map) "v0" t) "v2" t))
+         (ac-sp (put (map) 5 (list "v1")))
+         (fake-call (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_cons")) nil nil nil))
+         (fake-alloc (xa-air-mk-inst nil "l.alloc" (list (list 'imm-i 16)) nil nil nil))
+         (s-after-call (xa-be-wasm-ssync-step fake-call 5 s-init ac-sp sl-sh))
+         (s-after-alloc (xa-be-wasm-ssync-step fake-alloc 5 s-init ac-sp sl-sh))
+         ;; Stack size override check
+         (hi-512 (xa-be-wasm-shadow-hi (put (map) "wo" (put (map) "stack-kib" 512))))
+         (hi-2048 (xa-be-wasm-shadow-hi (put (map) "wo" (put (map) "stack-kib" 2048))))
+         ;; XIF1 raw-f64-v2 & raw-mv abi-entry check
+         (obj "0000000000000000000000000000000000000000000000000000000000000000")
+         (e-v2 (xa-xif-abi-entry-mk "k10" "m1" "raw-f64-v2"
+                 (list 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64 'f64) (list 'f64) nil "x86_64-linux" "o2" obj))
+         (e-mv (xa-xif-abi-entry-mk "pair2" "m1" "raw-mv"
+                 (list 'i64 'i64) (list 'i64 'i64) nil "aarch64-linux" "o2" obj))
+         (e-bad (xa-xif-abi-entry-mk "badk" "m1" "bogus-abi" (list 'val) (list 'val) nil "x86_64-linux" "o2" obj))
+         (e-bad-mv (xa-xif-abi-entry-mk "badmv" "m1" "raw-mv" (list 'i64) (list 'i64) nil "aarch64-linux" "o2" obj))
+         (e-bad-v2 (xa-xif-abi-entry-mk "badv2" "m1" "raw-f64-v2" (list 'val 'val) (list 'val) nil "x86_64-linux" "o2" obj))
+         (ok (and (fx= (cdr r-seq) 1)
+                  (fx= (cdr r-sim) 4)
+                  (not (fx= (get sl-sim "a") (get sl-sim "b")))
+                  (not (fx= (get sl-sim "b") (get sl-sim "e")))
+                  (null (get s-after-call "v0"))
+                  (not (null (get s-after-call "v1")))
+                  (not (null (get s-after-call "v2")))
+                  (null (get s-after-alloc "v0"))
+                  (null (get s-after-alloc "v1"))
+                  (not (null (get s-after-alloc "v2")))
+                  (fx= hi-512 (fx+ (xa-be-wasm-shadow-lo) (fx* 512 1024)))
+                  (fx= hi-2048 (fx+ (xa-be-wasm-shadow-lo) (fx* 2048 1024)))
+                  (xa-xif-abi-entry-valid-p e-v2)
+                  (xa-xif-abi-entry-valid-p e-mv)
+                  (not (xa-xif-abi-entry-valid-p e-bad))
+                  (not (xa-xif-abi-entry-valid-p e-bad-mv))
+                  (not (xa-xif-abi-entry-valid-p e-bad-v2)))))
+    (if ok
+      (progn (print "[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv") 0)
+      (progn (print "[FAIL] xa-be-wasm-slot-compact-selftest-cli failed") 1))))

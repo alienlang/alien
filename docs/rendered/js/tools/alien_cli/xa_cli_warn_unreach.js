@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 43 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -47,6 +47,10 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -1126,6 +1130,414 @@ function xacWarnAnalyzeUnreachable(src) {
     } else {
       const info = xacWuCollectTopInfo(stops, new Map(), null, new Map());
       return xacWuWalk(xacWuPushNodes(verified, new Map(), 0n, null), src, info, null);
+    }
+  }
+}
+
+/**
+ * Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+ * skipping `:keyword` option pairs (e.g. `:derive (...)`).
+ */
+// local
+/** @param {readonly (readonly unknown[])[]} vs @param {readonly string[]} acc @returns {readonly string[]} */
+function xacWneDataCtors(vs, acc) {
+  if ((vs === null)) {
+    return reverse(acc);
+  } else {
+    const v = head(vs);
+    const k = al_at(v, 0n);
+    if ((al_eq(k, sym("sym")) && (al_len(al_at(v, 1n)) > 0n) && (al_at(al_at(v, 1n), 0n) === 58n))) {
+      return xacWneDataCtors((pairp(tail(vs)) ? tail(tail(vs)) : null), acc);
+    } else if ((al_eq(k, sym("list")) &&
+      pairp(al_at(v, 1n)) &&
+      al_eq(al_at(head(al_at(v, 1n)), 0n), sym("sym")) &&
+      (al_len(al_at(head(al_at(v, 1n)), 1n)) > 0n) &&
+      (al_at(al_at(head(al_at(v, 1n)), 1n), 0n) === 58n))) {
+      return xacWneDataCtors(tail(vs), acc);
+    } else {
+      const cn = (al_eq(k, sym("sym")) ? al_at(v, 1n) : ((al_eq(k, sym("list")) &&
+        pairp(al_at(v, 1n)) &&
+        al_eq(al_at(head(al_at(v, 1n)), 0n), sym("sym"))) ? al_at(head(al_at(v, 1n)), 1n) : ""));
+      return xacWneDataCtors(tail(vs), ((al_len(cn) > 0n) ? cons(cn, acc) : acc));
+    }
+  }
+}
+
+/** Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`). */
+// local
+/** @param {readonly string[]} ctors @param {string} tname @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
+function xacWneRegCtors(ctors, tname, m) {
+  if ((ctors === null)) {
+    return m;
+  } else {
+    const c = head(ctors);
+    const prev = (m.get(c) ?? null);
+    const val = ((prev === null) ? tname : (al_equal(prev, tname) ? tname : ""));
+    return xacWneRegCtors(tail(ctors), tname, mapPut(m, c, val));
+  }
+}
+
+/**
+ * Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+ * duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+ */
+// local
+/** @param {readonly (readonly unknown[])[]} forms @param {ReadonlyMap<unknown, unknown>} adtM @param {ReadonlyMap<unknown, unknown>} c2a @returns {[ReadonlyMap<unknown, unknown>, ReadonlyMap<unknown, unknown>]} */
+function xacWneCollectAdts(forms, adtM, c2a) {
+  if ((forms === null)) {
+    return cons(adtM, c2a);
+  } else {
+    const nd = head(forms);
+    const h = xacWuHead(nd);
+    if ((al_equal(h, "module") && al_eq(al_at(nd, 0n), sym("list")) && pairp(tail(al_at(nd, 1n))))) {
+      const sub = xacWneCollectAdts(tail(tail(al_at(nd, 1n))), adtM, c2a);
+      return xacWneCollectAdts(tail(forms), head(sub), tail(sub));
+    } else if ((al_equal(h, "data") &&
+      al_eq(al_at(nd, 0n), sym("list")) &&
+      pairp(tail(al_at(nd, 1n))) &&
+      pairp(tail(tail(al_at(nd, 1n)))))) {
+      const tnNd = nth(1n, al_at(nd, 1n));
+      const tname = (al_eq(al_at(tnNd, 0n), sym("sym")) ? al_at(tnNd, 1n) : ((al_eq(al_at(tnNd, 0n), sym("list")) &&
+        pairp(al_at(tnNd, 1n)) &&
+        al_eq(al_at(head(al_at(tnNd, 1n)), 0n), sym("sym"))) ? al_at(head(al_at(tnNd, 1n)), 1n) : ""));
+      const ctors = xacWneDataCtors(tail(tail(al_at(nd, 1n))), null);
+      if (((al_len(tname) > 0n) && pairp(ctors))) {
+        const dup = al_bool(adtM.has(tname));
+        return xacWneCollectAdts(tail(forms), mapPut(adtM, tname, (al_truthy(dup) ? null : ctors)), xacWneRegCtors(ctors, (al_truthy(dup) ? "" : tname), c2a));
+      } else {
+        return xacWneCollectAdts(tail(forms), adtM, c2a);
+      }
+    } else {
+      return xacWneCollectAdts(tail(forms), adtM, c2a);
+    }
+  }
+}
+
+/** True when match arm `elems` carries a `:when` guard keyword at position 1. */
+// local
+/** @param {readonly (readonly unknown[])[]} elems @returns {boolean} */
+function xacWneGuardedP(elems) {
+  return (
+    pairp(tail(elems)) &&
+    (al_eq(al_at(nth(1n, elems), 0n), sym("sym")) && al_equal(al_at(nth(1n, elems), 1n), ":when"))
+  );
+}
+
+/** Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`. */
+// local
+/** @param {readonly (readonly unknown[])[]} pats @param {ReadonlyMap<unknown, unknown>} c2a @param {boolean} wild @param {ReadonlyMap<unknown, unknown>} seen @returns {[boolean, ReadonlyMap<unknown, unknown>]} */
+function xacWneScanPats(pats, c2a, wild, seen) {
+  if (((pats === null) || al_truthy(wild))) {
+    return cons(wild, seen);
+  } else {
+    const pat = head(pats);
+    const pk = al_at(pat, 0n);
+    if (al_eq(pk, sym("sym"))) {
+      const nm = al_at(pat, 1n);
+      if ((al_equal(nm, "_") || al_equal(nm, "else") || al_equal(nm, "otherwise"))) {
+        return xacWneScanPats(tail(pats), c2a, true, seen);
+      } else if ((!((c2a.get(nm) ?? null) === null))) {
+        return xacWneScanPats(tail(pats), c2a, wild, mapPut(seen, nm, true));
+      } else if ((al_equal(nm, "nil") ||
+        al_equal(nm, "t") ||
+        al_equal(nm, "true") ||
+        al_equal(nm, "false") ||
+        ((al_len(nm) > 0n) && (al_at(nm, 0n) === 58n)))) {
+        return xacWneScanPats(tail(pats), c2a, wild, seen);
+      } else {
+        return xacWneScanPats(tail(pats), c2a, true, seen);
+      }
+    } else if ((al_eq(pk, sym("list")) &&
+      pairp(al_at(pat, 1n)) &&
+      al_eq(al_at(head(al_at(pat, 1n)), 0n), sym("sym")))) {
+      const cn = al_at(head(al_at(pat, 1n)), 1n);
+      if (al_equal(cn, "or")) {
+        return xacWneScanPats(append(tail(al_at(pat, 1n)), tail(pats)), c2a, wild, seen);
+      } else {
+        return xacWneScanPats(tail(pats), c2a, wild, ((!((c2a.get(cn) ?? null) === null)) ? mapPut(seen, cn, true) : seen));
+      }
+    } else {
+      return xacWneScanPats(tail(pats), c2a, wild, seen);
+    }
+  }
+}
+
+/** Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`. */
+// local
+/** @param {readonly (readonly unknown[])[]} arms @param {ReadonlyMap<unknown, unknown>} c2a @param {boolean} wild @param {ReadonlyMap<unknown, unknown>} seen @returns {[boolean, ReadonlyMap<unknown, unknown>]} */
+function xacWneScanArms(arms, c2a, wild, seen) {
+  if (((arms === null) || al_truthy(wild))) {
+    return cons(wild, seen);
+  } else {
+    const arm = head(arms);
+    if (((!(al_eq(al_at(arm, 0n), sym("list")))) || (al_at(arm, 1n) === null))) {
+      return xacWneScanArms(tail(arms), c2a, wild, seen);
+    } else {
+      const elems = al_at(arm, 1n);
+      const pat = head(elems);
+      if (al_truthy(xacWneGuardedP(elems))) {
+        return xacWneScanArms(tail(arms), c2a, wild, seen);
+      } else {
+        const pr = xacWneScanPats([pat], c2a, wild, seen);
+        return xacWneScanArms(tail(arms), c2a, head(pr), tail(pr));
+      }
+    }
+  }
+}
+
+/** Resolve matched constructor keys to a single unambiguous ADT type name, or "". */
+// local
+/** @param {readonly string[]} ks @param {ReadonlyMap<unknown, unknown>} c2a @param {string} cur @returns {string} */
+function xacWneMatchAdt(ks, c2a, cur) {
+  if ((ks === null)) {
+    return cur;
+  } else {
+    const tn = al_map_get_or(c2a, head(ks), "");
+    if (al_equal(tn, "")) {
+      return "";
+    } else if (al_equal(cur, "")) {
+      return xacWneMatchAdt(tail(ks), c2a, tn);
+    } else if (al_equal(cur, tn)) {
+      return xacWneMatchAdt(tail(ks), c2a, cur);
+    } else {
+      return "";
+    }
+  }
+}
+
+/** Filter `ctors` keeping those absent from `seen`. */
+// local
+/** @param {readonly string[]} ctors @param {ReadonlyMap<unknown, unknown>} seen @param {readonly string[]} acc @returns {readonly string[]} */
+function xacWneMissing(ctors, seen, acc) {
+  if ((ctors === null)) {
+    return reverse(acc);
+  } else {
+    return xacWneMissing(tail(ctors), seen, (((seen.get(head(ctors)) ?? null) === null) ? cons(head(ctors), acc) : acc));
+  }
+}
+
+/** Walk spanned AST stack checking `(match ...)` forms for non-exhaustive ADT coverage (skipping quoted/macro bodies). */
+// local
+/** @param {readonly (readonly unknown[])[]} stk @param {ReadonlyMap<unknown, unknown>} adtM @param {ReadonlyMap<unknown, unknown>} c2a @param {readonly (readonly unknown[])[]} ws @returns {readonly (readonly unknown[])[]} */
+function xacWneWalk(stk, adtM, c2a, ws) {
+  if ((stk === null)) {
+    return reverse(ws);
+  } else {
+    const nd = head(stk);
+    const rest = tail(stk);
+    const k = al_at(nd, 0n);
+    if ((!(al_eq(k, sym("list"))))) {
+      return xacWneWalk(rest, adtM, c2a, ws);
+    } else {
+      const elems = al_at(nd, 1n);
+      const h = xacWuHead(nd);
+      if ((al_equal(h, "quote") || al_equal(h, "quasiquote") || al_equal(h, "defmacro"))) {
+        return xacWneWalk(rest, adtM, c2a, ws);
+      } else {
+        const ws1 = (
+          (al_equal(h, "match") && pairp(tail(elems)) && pairp(tail(tail(elems))))
+            ? (() => {
+              const sr = xacWneScanArms(tail(tail(elems)), c2a, null, new Map());
+              const tname = (al_truthy(head(sr)) ? "" : xacWneMatchAdt(mapKeys(tail(sr)), c2a, ""));
+              const ctors = (al_equal(tname, "") ? null : al_map_get_or(adtM, tname, null));
+              const miss = ((ctors === null) ? null : xacWneMissing(ctors, tail(sr), null));
+              if (pairp(miss)) {
+                return cons(
+                  [
+                    "non-exhaustive",
+                    tname,
+                    ("non-exhaustive match on " + tname + ": missing " + stringJoin(miss, ", ")),
+                    al_at(nd, 2n),
+                    al_at(nd, 3n)
+                  ],
+                  ws
+                );
+              } else {
+                return ws;
+              }
+            })()
+            : ws
+        );
+        return xacWneWalk(append(elems, rest), adtM, c2a, ws1);
+      }
+    }
+  }
+}
+
+/** Run `--warn=non-exhaustive` static ADT match exhaustiveness check on user source `src`. */
+/** @param {string} src @caps !try @returns {readonly (readonly unknown[])[]} */
+function xacWarnAnalyzeNonExhaustive(src) {
+  const pr = xaTry(
+    (() => {
+      return xaStdParseLisp(src);
+    })
+  );
+  if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const rtops = al_at(pr, 1n);
+    const stops = xacWuParseLoop(src, 0n, al_len(src), 1n, 0n, null, null);
+    const verified = (
+      ((stops === null) || (!(al_len(stops) === al_len(rtops))))
+        ? null
+        : xacWuFilterParity(stops, rtops, null)
+    );
+    if ((verified === null)) {
+      return null;
+    } else {
+      const adts = xacWneCollectAdts(verified, new Map(), new Map());
+      if ((al_len(head(adts)) === 0n)) {
+        return null;
+      } else {
+        return xacWneWalk(verified, head(adts), tail(adts), null);
+      }
+    }
+  }
+}
+
+/** Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters. */
+// local
+/** @param {readonly (readonly unknown[])[]} ps @param {string} fname @param {readonly (readonly unknown[])[]} ws @returns {readonly (readonly unknown[])[]} */
+function xacWiaParams(ps, fname, ws) {
+  if ((ps === null)) {
+    return ws;
+  } else {
+    const p = head(ps);
+    const pk = al_at(p, 0n);
+    if (al_eq(pk, sym("sym"))) {
+      const nm = al_at(p, 1n);
+      if ((al_equal(nm, "&rest") ||
+        al_equal(nm, "&optional") ||
+        al_equal(nm, "&key") ||
+        al_equal(nm, "&body") ||
+        ((al_len(nm) > 0n) && (al_at(nm, 0n) === 95n)))) {
+        return xacWiaParams(tail(ps), fname, ws);
+      } else {
+        return xacWiaParams(tail(ps), fname, cons(
+          [
+            "implicit-any",
+            nm,
+            ("parameter '" + nm + "' in '" + fname + "' has implicit any type"),
+            al_at(p, 2n),
+            al_at(p, 3n)
+          ],
+          ws
+        ));
+      }
+    } else if ((al_eq(pk, sym("list")) &&
+      pairp(al_at(p, 1n)) &&
+      pairp(tail(al_at(p, 1n))) &&
+      al_eq(al_at(head(al_at(p, 1n)), 0n), sym("sym")))) {
+      const nm = al_at(head(al_at(p, 1n)), 1n);
+      const ty = nth(1n, al_at(p, 1n));
+      const isAny = (al_eq(al_at(ty, 0n), sym("sym")) && al_equal(al_at(ty, 1n), "any"));
+      return xacWiaParams(tail(ps), fname, (
+        al_truthy(isAny)
+          ? cons(
+            [
+              "implicit-any",
+              nm,
+              ("parameter '" + nm + "' in '" + fname + "' has explicit any type"),
+              al_at(ty, 2n),
+              al_at(ty, 3n)
+            ],
+            ws
+          )
+          : ws
+      ));
+    } else {
+      return xacWiaParams(tail(ps), fname, ws);
+    }
+  }
+}
+
+/** Check top-level `def`/`def-` forms (descending into `(module ...)` bodies) for implicit/explicit `any` signatures. */
+// local
+/** @param {readonly (readonly unknown[])[]} forms @param {readonly (readonly unknown[])[]} ws @returns {readonly (readonly unknown[])[]} */
+function xacWiaWalk(forms, ws) {
+  if ((forms === null)) {
+    return reverse(ws);
+  } else {
+    const nd = head(forms);
+    const h = xacWuHead(nd);
+    if ((al_equal(h, "module") && al_eq(al_at(nd, 0n), sym("list")) && pairp(tail(al_at(nd, 1n))))) {
+      return xacWiaWalk(append(tail(tail(al_at(nd, 1n))), tail(forms)), ws);
+    } else if (((al_equal(h, "def") || al_equal(h, "def-")) &&
+      al_eq(al_at(nd, 0n), sym("list")) &&
+      pairp(tail(al_at(nd, 1n))) &&
+      pairp(tail(tail(al_at(nd, 1n)))))) {
+      const elems = al_at(nd, 1n);
+      const nmNd = nth(1n, elems);
+      const fname = (al_eq(al_at(nmNd, 0n), sym("sym")) ? al_at(nmNd, 1n) : ((al_eq(al_at(nmNd, 0n), sym("list")) &&
+        pairp(al_at(nmNd, 1n)) &&
+        al_eq(al_at(head(al_at(nmNd, 1n)), 0n), sym("sym"))) ? al_at(head(al_at(nmNd, 1n)), 1n) : ""));
+      const pNd = nth(2n, elems);
+      const after = tail(tail(tail(elems)));
+      if ((al_equal(fname, "") || (al_at(fname, 0n) === 95n) || (!(al_eq(al_at(pNd, 0n), sym("list")))))) {
+        return xacWiaWalk(tail(forms), ws);
+      } else {
+        const ws1 = xacWiaParams(al_at(pNd, 1n), fname, ws);
+        const hasArrow = (
+          pairp(after) &&
+          (
+            pairp(tail(after)) &&
+            (al_eq(al_at(head(after), 0n), sym("sym")) && al_equal(al_at(head(after), 1n), "->"))
+          )
+        );
+        const retAny = (
+          al_truthy(hasArrow)
+            ? (al_eq(al_at(nth(1n, after), 0n), sym("sym")) && al_equal(al_at(nth(1n, after), 1n), "any"))
+            : null
+        );
+        const ws2 = ((!al_truthy(hasArrow)) ? cons(
+          [
+            "implicit-any",
+            fname,
+            ("function '" + fname + "' omits return type annotation (implicit any)"),
+            al_at(nd, 2n),
+            al_at(nd, 3n)
+          ],
+          ws1
+        ) : (al_truthy(retAny) ? cons(
+          [
+            "implicit-any",
+            fname,
+            ("function '" + fname + "' returns explicit any"),
+            al_at(nth(1n, after), 2n),
+            al_at(nth(1n, after), 3n)
+          ],
+          ws1
+        ) : ws1));
+        return xacWiaWalk(tail(forms), ws2);
+      }
+    } else {
+      return xacWiaWalk(tail(forms), ws);
+    }
+  }
+}
+
+/** Run `--warn=implicit-any` static check on user source `src` with fail-closed `xa-std-parse-lisp` parity checking. */
+/** @param {string} src @caps !try @returns {readonly (readonly unknown[])[]} */
+function xacWarnAnalyzeImplicitAny(src) {
+  const pr = xaTry(
+    (() => {
+      return xaStdParseLisp(src);
+    })
+  );
+  if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const rtops = al_at(pr, 1n);
+    const stops = xacWuParseLoop(src, 0n, al_len(src), 1n, 0n, null, null);
+    const verified = (
+      ((stops === null) || (!(al_len(stops) === al_len(rtops))))
+        ? null
+        : xacWuFilterParity(stops, rtops, null)
+    );
+    if ((verified === null)) {
+      return null;
+    } else {
+      return xacWiaWalk(verified, null);
     }
   }
 }

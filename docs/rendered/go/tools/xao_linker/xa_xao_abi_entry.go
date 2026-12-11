@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 53 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1071,9 +1071,41 @@ func xaXaoAeAlias(f any) string {
 	return alCat("__air_w_", alCat(xaXaoAeHex(d, 0, 8, nil), alCat("_", nth(1, f))))
 }
 
+// True when rep list `rs` contains at least one `f64` representation.
+// local
+func xaXaoAeHasF64P(rs any) bool {
+	if (rs == nil) {
+		return nil
+	} else if alEqual(alStr(alHead(rs)), "f64") {
+		return true
+	} else {
+		return xaXaoAeHasF64P(alTail(rs))
+	}
+}
+
+// True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+// local
+func xaXaoAeWorkerKindOkP(k string, ps any, rs any) bool {
+	nrs := alLen(rs)
+	nps := alLen(ps)
+	if (alEqual(k, "raw-f64") || alEqual(k, "raw-f64+unchecked")) {
+		return ((nrs == 1) && (alTruthy(xaXaoAeHasF64P(ps)) || alTruthy(xaXaoAeHasF64P(rs))))
+	} else if alEqual(k, "unchecked") {
+		return (nrs == 1)
+	} else if (alEqual(k, "raw-f64-v2") || alEqual(k, "raw-f64-v2+unchecked")) {
+		return ((nrs == 1) && (nps <= 32) && alTruthy(xaXaoAeHasF64P(ps)))
+	} else if (alEqual(k, "raw-mv") || alEqual(k, "raw-mv+unchecked")) {
+		return ((nrs >= 2) && (nrs <= 8))
+	} else if (alEqual(k, "raw-f64-v2+raw-mv") || alEqual(k, "raw-f64-v2+raw-mv+unchecked")) {
+		return ((nrs >= 2) && (nrs <= 8) && (nps <= 32) && alTruthy(xaXaoAeHasF64P(ps)))
+	} else {
+		return nil
+	}
+}
+
 // True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
-// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
-// dropped guards) and a worker symbol equal to the recomputed alias.
+// nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+// its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 func xaXaoAbiEntryFormOkP(f any) bool {
 	return (pairp(f) &&
 		alTruthy(xalXifProperListP(f)) &&
@@ -1087,6 +1119,8 @@ func xaXaoAbiEntryFormOkP(f any) bool {
 			ab := xaXaoAeField(fs, "abi")
 			ob := xaXaoAeField(fs, "obj")
 			wk := xaXaoAeField(fs, "worker-kind")
+			ps := alTail(xaXaoAeField(fs, "params"))
+			rs := alTail(xaXaoAeField(fs, "rets"))
 			k := func() any { if (pairp(wk) && pairp(alTail(wk)) && symbolp(nth(1, wk))) { return alStr(nth(1, wk)) }; return "" }()
 			return alAnd(
 				xaXaoAeFieldsOkP(fs, map[any]any{}),
@@ -1119,16 +1153,16 @@ func xaXaoAbiEntryFormOkP(f any) bool {
 																						xaXaoAeHex64P(nth(1, ob)),
 																						func() any {
 																							return alAnd(
-																								(alTail(alTail(wk)) == nil),
+																								xaXaoAeRepsP(ps),
 																								func() any {
 																									return alAnd(
-																										(alEqual(k, "raw-f64") || alEqual(k, "unchecked") || alEqual(k, "raw-f64+unchecked")),
+																										xaXaoAeRepsP(rs),
 																										func() any {
 																											return alAnd(
-																												xaXaoAeRepsP(alTail(xaXaoAeField(fs, "params"))),
+																												(alTail(alTail(wk)) == nil),
 																												func() any {
 																													return alAnd(
-																														xaXaoAeRepsP(alTail(xaXaoAeField(fs, "rets"))),
+																														xaXaoAeWorkerKindOkP(k, ps, rs),
 																														func() any {
 																															return alAnd(
 																																xaXaoAeGuardsP(alTail(xaXaoAeField(fs, "dropped-guards"))),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 43 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 56 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,6 +187,7 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -405,6 +406,31 @@ template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, c
     return D(c.begin() + lo, c.begin() + hi);
   } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -427,10 +453,25 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; bool first = true;
+    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }
+    return out;
+  } else { (void)xs; (void)sep; return {}; }
 }
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
@@ -1813,6 +1854,447 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     } else {
       const auto info = xac_wu_collect_top_info(stops, AlMap{}, false, AlMap{});
       return xac_wu_walk(xac_wu_push_nodes(verified, AlMap{}, int64_t{0}, {}), src, info, {});
+    }
+  }
+}
+
+/// Extract constructor names from the variant clauses of a `(data TypeName (Ctor ...) ...)` spanned node,
+/// skipping `:keyword` option pairs (e.g. `:derive (...)`).
+// local
+[[nodiscard]] std::vector<std::string> xac_wne_data_ctors(std::vector<std::vector<AlVal>> vs, std::vector<std::string> acc) {
+  if (al_list_empty(vs)) {
+    return al_reverse(acc);
+  } else {
+    const auto v = al_head(vs);
+    const auto k = al_at_c<0>(v);
+    if (al_eq(k, al_sym("sym")) &&
+      (al_len(al_at_c<1>(v)) > int64_t{0}) &&
+      (al_at_c<0>(al_at_c<1>(v)) == int64_t{58})) {
+      return xac_wne_data_ctors(
+        al_if(al_is_pair(al_tail(vs)), [&]() { return al_tail(al_tail(vs)); }, [&]() { return nullptr; }),
+        acc
+      );
+    } else if (al_eq(k, al_sym("list")) &&
+      al_is_pair(al_at_c<1>(v)) &&
+      al_eq(al_at_c<0>(al_head(al_at_c<1>(v))), al_sym("sym")) &&
+      (al_len(al_at_c<1>(al_head(al_at_c<1>(v)))) > int64_t{0}) &&
+      (al_at_c<0>(al_at_c<1>(al_head(al_at_c<1>(v)))) == int64_t{58})) {
+      return xac_wne_data_ctors(al_tail(vs), acc);
+    } else {
+      const auto cn = [&]() -> AlVal {
+        if (al_eq(k, al_sym("sym"))) {
+          return al_at_c<1>(v);
+        } else if (al_eq(k, al_sym("list")) &&
+          al_is_pair(al_at_c<1>(v)) &&
+          al_eq(al_at_c<0>(al_head(al_at_c<1>(v))), al_sym("sym"))) {
+          return al_at_c<1>(al_head(al_at_c<1>(v)));
+        } else {
+          return "";
+        }
+      }();
+      return xac_wne_data_ctors(
+        al_tail(vs),
+        al_if((al_len(cn) > int64_t{0}), [&]() { return al_cons(cn, acc); }, [&]() { return acc; })
+      );
+    }
+  }
+}
+
+/// Register constructors `ctors` for `tname` into `ctor-adt` (marking collisions across ADTs as `""`).
+// local
+[[nodiscard]] AlMap xac_wne_reg_ctors(std::vector<std::string> ctors, std::string tname, AlMap m) {
+  if (al_list_empty(ctors)) {
+    return m;
+  } else {
+    const auto c = al_head(ctors);
+    const auto prev = al_get(m, c);
+    const auto val = [&]() -> AlVal {
+      if (al_is_null(prev)) {
+        return tname;
+      } else if (al_equal(prev, tname)) {
+        return tname;
+      } else {
+        return "";
+      }
+    }();
+    return xac_wne_reg_ctors(al_tail(ctors), tname, al_put(m, c, val));
+  }
+}
+
+/// Collect `(cons adt-ctors ctor-adt)` from top-level `(data ...)` forms (descending into `(module ...)` bodies);
+/// duplicate ADT type names across modules are marked ambiguous (`nil`) to prevent cross-module false positives.
+// local
+[[nodiscard]] std::pair<AlMap, AlMap> xac_wne_collect_adts(std::vector<std::vector<AlVal>> forms, AlMap adt_m, AlMap c2a) {
+  if (al_list_empty(forms)) {
+    return std::pair<AlMap, AlMap>{adt_m, c2a};
+  } else {
+    const auto nd = al_head(forms);
+    const auto h = xac_wu_head(nd);
+    if (al_equal(h, "module") &&
+      al_eq(al_at_c<0>(nd), al_sym("list")) &&
+      al_is_pair(al_tail(al_at_c<1>(nd)))) {
+      const auto sub = xac_wne_collect_adts(al_tail(al_tail(al_at_c<1>(nd))), adt_m, c2a);
+      return xac_wne_collect_adts(al_tail(forms), al_head(sub), al_tail(sub));
+    } else if (al_equal(h, "data") &&
+      al_eq(al_at_c<0>(nd), al_sym("list")) &&
+      al_is_pair(al_tail(al_at_c<1>(nd))) &&
+      al_is_pair(al_tail(al_tail(al_at_c<1>(nd))))) {
+      const auto tn_nd = al_nth(int64_t{1}, al_at_c<1>(nd));
+      const auto tname = [&]() -> AlVal {
+        if (al_eq(al_at_c<0>(tn_nd), al_sym("sym"))) {
+          return al_at_c<1>(tn_nd);
+        } else if (al_eq(al_at_c<0>(tn_nd), al_sym("list")) &&
+          al_is_pair(al_at_c<1>(tn_nd)) &&
+          al_eq(al_at_c<0>(al_head(al_at_c<1>(tn_nd))), al_sym("sym"))) {
+          return al_at_c<1>(al_head(al_at_c<1>(tn_nd)));
+        } else {
+          return "";
+        }
+      }();
+      const auto ctors = xac_wne_data_ctors(al_tail(al_tail(al_at_c<1>(nd))), {});
+      if ((al_len(tname) > int64_t{0}) && al_is_pair(ctors)) {
+        const auto dup = al_has(adt_m, tname);
+        return xac_wne_collect_adts(
+          al_tail(forms),
+          al_put(adt_m, tname, al_if(al_truthy(dup), [&]() { return nullptr; }, [&]() { return ctors; })),
+          xac_wne_reg_ctors(ctors, (al_truthy(dup) ? al_str("") : al_str(tname)), c2a)
+        );
+      } else {
+        return xac_wne_collect_adts(al_tail(forms), adt_m, c2a);
+      }
+    } else {
+      return xac_wne_collect_adts(al_tail(forms), adt_m, c2a);
+    }
+  }
+}
+
+/// True when match arm `elems` carries a `:when` guard keyword at position 1.
+// local
+[[nodiscard]] bool xac_wne_guarded_p(std::vector<std::vector<AlVal>> elems) {
+  return (al_is_pair(al_tail(elems)) &&
+    al_eq(al_at_c<0>(al_nth(int64_t{1}, elems)), al_sym("sym")) &&
+    al_equal(al_at_c<1>(al_nth(int64_t{1}, elems)), ":when"));
+}
+
+/// Fold one unguarded pattern worklist `pats` (expanding `(or p1 p2 ...)` subpatterns) into `(cons wild seen)`.
+// local
+[[nodiscard]] std::pair<bool, AlMap> xac_wne_scan_pats(std::vector<std::vector<AlVal>> pats, AlMap c2a, bool wild, AlMap seen) {
+  if (al_list_empty(pats) || wild) {
+    return std::pair<bool, AlMap>{wild, seen};
+  } else {
+    const auto pat = al_head(pats);
+    const auto pk = al_at_c<0>(pat);
+    if (al_eq(pk, al_sym("sym"))) {
+      const auto nm = al_at_c<1>(pat);
+      if (al_equal(nm, "_") || al_equal(nm, "else") || al_equal(nm, "otherwise")) {
+        return xac_wne_scan_pats(al_tail(pats), c2a, true, seen);
+      } else if (!(al_is_null(al_get(c2a, nm)))) {
+        return xac_wne_scan_pats(al_tail(pats), c2a, wild, al_put(seen, nm, true));
+      } else if (al_equal(nm, "nil") ||
+        al_equal(nm, "t") ||
+        al_equal(nm, "true") ||
+        al_equal(nm, "false") ||
+        ((al_len(nm) > int64_t{0}) && (al_at_c<0>(nm) == int64_t{58}))) {
+        return xac_wne_scan_pats(al_tail(pats), c2a, wild, seen);
+      } else {
+        return xac_wne_scan_pats(al_tail(pats), c2a, true, seen);
+      }
+    } else if (al_eq(pk, al_sym("list")) &&
+      al_is_pair(al_at_c<1>(pat)) &&
+      al_eq(al_at_c<0>(al_head(al_at_c<1>(pat))), al_sym("sym"))) {
+      const auto cn = al_at_c<1>(al_head(al_at_c<1>(pat)));
+      if (al_equal(cn, "or")) {
+        return xac_wne_scan_pats(al_append(al_tail(al_at_c<1>(pat)), al_tail(pats)), c2a, wild, seen);
+      } else {
+        return xac_wne_scan_pats(
+          al_tail(pats),
+          c2a,
+          wild,
+          al_if((!(al_is_null(al_get(c2a, cn)))), [&]() { return al_put(seen, cn, true); }, [&]() { return seen; })
+        );
+      }
+    } else {
+      return xac_wne_scan_pats(al_tail(pats), c2a, wild, seen);
+    }
+  }
+}
+
+/// Scan match arms `(pat body...)` returning `(cons has-catchall matched-ctor-set)`.
+// local
+[[nodiscard]] std::pair<bool, AlMap> xac_wne_scan_arms(std::vector<std::vector<AlVal>> arms, AlMap c2a, bool wild, AlMap seen) {
+  if (al_list_empty(arms) || wild) {
+    return std::pair<bool, AlMap>{wild, seen};
+  } else {
+    const auto arm = al_head(arms);
+    if ((!(al_eq(al_at_c<0>(arm), al_sym("list")))) || al_is_null(al_at_c<1>(arm))) {
+      return xac_wne_scan_arms(al_tail(arms), c2a, wild, seen);
+    } else {
+      const auto elems = al_at_c<1>(arm);
+      const auto pat = al_head(elems);
+      if (xac_wne_guarded_p(elems)) {
+        return xac_wne_scan_arms(al_tail(arms), c2a, wild, seen);
+      } else {
+        const auto pr = xac_wne_scan_pats(std::vector<std::vector<AlVal>>{pat}, c2a, wild, seen);
+        return xac_wne_scan_arms(al_tail(arms), c2a, al_truthy(al_head(pr)), al_tail(pr));
+      }
+    }
+  }
+}
+
+/// Resolve matched constructor keys to a single unambiguous ADT type name, or "".
+// local
+[[nodiscard]] std::string xac_wne_match_adt(std::vector<std::string> ks, AlMap c2a, std::string cur) {
+  if (al_list_empty(ks)) {
+    return cur;
+  } else {
+    const auto tn = al_map_get_or(c2a, al_head(ks), "");
+    if (al_equal(tn, "")) {
+      return "";
+    } else if (al_equal(cur, "")) {
+      return xac_wne_match_adt(al_tail(ks), c2a, tn);
+    } else if (al_equal(cur, tn)) {
+      return xac_wne_match_adt(al_tail(ks), c2a, cur);
+    } else {
+      return "";
+    }
+  }
+}
+
+/// Filter `ctors` keeping those absent from `seen`.
+// local
+[[nodiscard]] std::vector<std::string> xac_wne_missing(std::vector<std::string> ctors, AlMap seen, std::vector<std::string> acc) {
+  if (al_list_empty(ctors)) {
+    return al_reverse(acc);
+  } else {
+    return xac_wne_missing(
+      al_tail(ctors),
+      seen,
+      al_if(al_is_null(al_get(seen, al_head(ctors))), [&]() { return al_cons(al_head(ctors), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Walk spanned AST stack checking `(match ...)` forms for non-exhaustive ADT coverage (skipping quoted/macro bodies).
+// local
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_wne_walk(std::vector<std::vector<AlVal>> stk, AlMap adt_m, AlMap c2a, std::vector<std::vector<AlVal>> ws) {
+  if (al_list_empty(stk)) {
+    return al_reverse(ws);
+  } else {
+    const auto nd = al_head(stk);
+    const auto rest = al_tail(stk);
+    const auto k = al_at_c<0>(nd);
+    if (!(al_eq(k, al_sym("list")))) {
+      return xac_wne_walk(rest, adt_m, c2a, ws);
+    } else {
+      const auto elems = al_at_c<1>(nd);
+      const auto h = xac_wu_head(nd);
+      if (al_equal(h, "quote") || al_equal(h, "quasiquote") || al_equal(h, "defmacro")) {
+        return xac_wne_walk(rest, adt_m, c2a, ws);
+      } else {
+        const auto ws1 = [&]() -> AlVal {
+          if (al_equal(h, "match") && al_is_pair(al_tail(elems)) && al_is_pair(al_tail(al_tail(elems)))) {
+            const auto sr = xac_wne_scan_arms(al_tail(al_tail(elems)), c2a, false, {});
+            const auto tname = al_if(al_truthy(al_head(sr)), [&]() { return ""; }, [&]() { return xac_wne_match_adt(al_map_keys(al_tail(sr)), c2a, ""); });
+            const auto ctors = al_if(al_equal(tname, ""), [&]() { return nullptr; }, [&]() { return al_map_get_or(adt_m, tname, nullptr); });
+            const auto miss = al_if(al_is_null(ctors), [&]() { return nullptr; }, [&]() { return xac_wne_missing(ctors, al_tail(sr), {}); });
+            if (al_is_pair(miss)) {
+              return al_cons(std::vector<AlVal>{
+                "non-exhaustive",
+                tname,
+                al_cat("non-exhaustive match on ", tname, ": missing ", al_string_join(miss, ", ")),
+                al_at_c<2>(nd),
+                al_at_c<3>(nd),
+              }, ws);
+            } else {
+              return ws;
+            }
+          } else {
+            return ws;
+          }
+        }();
+        return xac_wne_walk(al_append(elems, rest), adt_m, c2a, ws1);
+      }
+    }
+  }
+}
+
+/// Run `--warn=non-exhaustive` static ADT match exhaustiveness check on user source `src`.
+// effects: !try
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_analyze_non_exhaustive(std::string src) {
+  const auto pr = al_try([=]() -> AlVal {
+    return xa_std_parse_lisp(src);
+  });
+  if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
+    return {};
+  } else {
+    const auto rtops = al_at_c<1>(pr);
+    const auto stops = xac_wu_parse_loop(src, int64_t{0}, al_len(src), int64_t{1}, int64_t{0}, {}, {});
+    const auto verified = al_if((al_list_empty(stops) || (!(al_len(stops) == al_len(rtops)))), [&]() { return nullptr; }, [&]() { return xac_wu_filter_parity(stops, rtops, {}); });
+    if (al_list_empty(verified)) {
+      return {};
+    } else {
+      const auto adts = xac_wne_collect_adts(verified, {}, {});
+      if (al_len(al_head(adts)) == int64_t{0}) {
+        return {};
+      } else {
+        return xac_wne_walk(verified, al_head(adts), al_tail(adts), {});
+      }
+    }
+  }
+}
+
+/// Check parameter list `ps` of function `fname` for untyped or explicit `any` parameters.
+// local
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_wia_params(std::vector<std::vector<AlVal>> ps, std::string fname, std::vector<std::vector<AlVal>> ws) {
+  if (al_list_empty(ps)) {
+    return ws;
+  } else {
+    const auto p = al_head(ps);
+    const auto pk = al_at_c<0>(p);
+    if (al_eq(pk, al_sym("sym"))) {
+      const auto nm = al_at_c<1>(p);
+      if (al_equal(nm, "&rest") ||
+        al_equal(nm, "&optional") ||
+        al_equal(nm, "&key") ||
+        al_equal(nm, "&body") ||
+        ((al_len(nm) > int64_t{0}) && (al_at_c<0>(nm) == int64_t{95}))) {
+        return xac_wia_params(al_tail(ps), fname, ws);
+      } else {
+        return xac_wia_params(
+          al_tail(ps),
+          fname,
+          al_cons(std::vector<AlVal>{
+            "implicit-any",
+            nm,
+            al_cat("parameter '", nm, "' in '", fname, "' has implicit any type"),
+            al_at_c<2>(p),
+            al_at_c<3>(p),
+          }, ws)
+        );
+      }
+    } else if (al_eq(pk, al_sym("list")) &&
+      al_is_pair(al_at_c<1>(p)) &&
+      al_is_pair(al_tail(al_at_c<1>(p))) &&
+      al_eq(al_at_c<0>(al_head(al_at_c<1>(p))), al_sym("sym"))) {
+      const auto nm = al_at_c<1>(al_head(al_at_c<1>(p)));
+      const auto ty = al_nth(int64_t{1}, al_at_c<1>(p));
+      const auto is_any = (al_eq(al_at_c<0>(ty), al_sym("sym")) && al_equal(al_at_c<1>(ty), "any"));
+      return xac_wia_params(
+        al_tail(ps),
+        fname,
+        [&]() -> AlVal {
+          if (al_truthy(is_any)) {
+            return al_cons(std::vector<AlVal>{
+              "implicit-any",
+              nm,
+              al_cat("parameter '", nm, "' in '", fname, "' has explicit any type"),
+              al_at_c<2>(ty),
+              al_at_c<3>(ty),
+            }, ws);
+          } else {
+            return ws;
+          }
+        }()
+      );
+    } else {
+      return xac_wia_params(al_tail(ps), fname, ws);
+    }
+  }
+}
+
+/// Check top-level `def`/`def-` forms (descending into `(module ...)` bodies) for implicit/explicit `any` signatures.
+// local
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_wia_walk(std::vector<std::vector<AlVal>> forms, std::vector<std::vector<AlVal>> ws) {
+  if (al_list_empty(forms)) {
+    return al_reverse(ws);
+  } else {
+    const auto nd = al_head(forms);
+    const auto h = xac_wu_head(nd);
+    if (al_equal(h, "module") &&
+      al_eq(al_at_c<0>(nd), al_sym("list")) &&
+      al_is_pair(al_tail(al_at_c<1>(nd)))) {
+      return xac_wia_walk(al_append(al_tail(al_tail(al_at_c<1>(nd))), al_tail(forms)), ws);
+    } else if ((al_equal(h, "def") || al_equal(h, "def-")) &&
+      al_eq(al_at_c<0>(nd), al_sym("list")) &&
+      al_is_pair(al_tail(al_at_c<1>(nd))) &&
+      al_is_pair(al_tail(al_tail(al_at_c<1>(nd))))) {
+      const auto elems = al_at_c<1>(nd);
+      const auto nm_nd = al_nth(int64_t{1}, elems);
+      const auto fname = [&]() -> AlVal {
+        if (al_eq(al_at_c<0>(nm_nd), al_sym("sym"))) {
+          return al_at_c<1>(nm_nd);
+        } else if (al_eq(al_at_c<0>(nm_nd), al_sym("list")) &&
+          al_is_pair(al_at_c<1>(nm_nd)) &&
+          al_eq(al_at_c<0>(al_head(al_at_c<1>(nm_nd))), al_sym("sym"))) {
+          return al_at_c<1>(al_head(al_at_c<1>(nm_nd)));
+        } else {
+          return "";
+        }
+      }();
+      const auto p_nd = al_nth(int64_t{2}, elems);
+      const auto after = al_tail(al_tail(al_tail(elems)));
+      if (al_equal(fname, "") ||
+        (al_at_c<0>(fname) == int64_t{95}) ||
+        (!(al_eq(al_at_c<0>(p_nd), al_sym("list"))))) {
+        return xac_wia_walk(al_tail(forms), ws);
+      } else {
+        const auto ws1 = xac_wia_params(al_at_c<1>(p_nd), fname, ws);
+        const auto has_arrow = (al_is_pair(after) &&
+          al_is_pair(al_tail(after)) &&
+          al_eq(al_at_c<0>(al_head(after)), al_sym("sym")) &&
+          al_equal(al_at_c<1>(al_head(after)), "->"));
+        const auto ret_any = al_and(
+          has_arrow,
+          [&]() -> AlVal {
+            return (al_eq(al_at_c<0>(al_nth(int64_t{1}, after)), al_sym("sym")) &&
+              al_equal(al_at_c<1>(al_nth(int64_t{1}, after)), "any"));
+          }
+        );
+        const auto ws2 = [&]() -> AlVal {
+          if (!al_truthy(has_arrow)) {
+            return al_cons(std::vector<AlVal>{
+              "implicit-any",
+              fname,
+              al_cat("function '", fname, "' omits return type annotation (implicit any)"),
+              al_at_c<2>(nd),
+              al_at_c<3>(nd),
+            }, ws1);
+          } else if (al_truthy(ret_any)) {
+            return al_cons(std::vector<AlVal>{
+              "implicit-any",
+              fname,
+              al_cat("function '", fname, "' returns explicit any"),
+              al_at_c<2>(al_nth(int64_t{1}, after)),
+              al_at_c<3>(al_nth(int64_t{1}, after)),
+            }, ws1);
+          } else {
+            return ws1;
+          }
+        }();
+        return xac_wia_walk(al_tail(forms), ws2);
+      }
+    } else {
+      return xac_wia_walk(al_tail(forms), ws);
+    }
+  }
+}
+
+/// Run `--warn=implicit-any` static check on user source `src` with fail-closed `xa-std-parse-lisp` parity checking.
+// effects: !try
+[[nodiscard]] std::vector<std::vector<AlVal>> xac_warn_analyze_implicit_any(std::string src) {
+  const auto pr = al_try([=]() -> AlVal {
+    return xa_std_parse_lisp(src);
+  });
+  if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
+    return {};
+  } else {
+    const auto rtops = al_at_c<1>(pr);
+    const auto stops = xac_wu_parse_loop(src, int64_t{0}, al_len(src), int64_t{1}, int64_t{0}, {}, {});
+    const auto verified = al_if((al_list_empty(stops) || (!(al_len(stops) == al_len(rtops)))), [&]() { return nullptr; }, [&]() { return xac_wu_filter_parity(stops, rtops, {}); });
+    if (al_list_empty(verified)) {
+      return {};
+    } else {
+      return xac_wia_walk(verified, {});
     }
   }
 }
