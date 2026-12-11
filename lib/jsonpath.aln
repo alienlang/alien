@@ -922,30 +922,41 @@
 
   ;; ---- RFC 7396 JSON Merge Patch ----
 
+  ;; Continuation frame for iterative RFC 7396 merge patch (O(1) stack on Wasm32 up to 1024 levels).
+  (struct MpFrame (tm (map str JVal)) (pm (map str JVal)) (keys (list str)) (key str) (depth i64))
+
   ;; Applies an RFC 7396 merge patch; Err past 1024 nested objects.
-  (def jmerge-patch ((target JVal) (patch JVal)) -> (res/Result JVal str) (merge-at target patch 0))
+  (def jmerge-patch ((target JVal) (patch JVal)) -> (res/Result JVal str)
+    (merge-loop 0 target patch 0 (JNull) (map) (map) nil nil))
 
-  ;; Merges patch into target at object nesting depth depth.
-  (def- merge-at ((target JVal) (patch JVal) (depth i64)) -> (res/Result JVal str)
-    (match patch
-      ((JObj pm)
-       (if (fx>= depth 1024) (res/Err "jsonpath: merge patch nesting exceeds 1024 levels")
-         (merge-members (match target ((JObj tm) tm) (_ (map))) pm (map-keys pm) depth)))
-      (_ (res/Ok patch))))
-
-  ;; Merges the patch members named by keys into tm.
-  (def- merge-members ((tm (map str JVal)) (pm (map str JVal)) (keys (list str)) (depth i64)) -> (res/Result JVal str)
-    (if (null keys)
-      (res/Ok (JObj tm))
-      (let* ((k (car keys))
-             (pv (get pm k)))
-        (match pv
-          ((JNull) (merge-members (del tm k) pm (cdr keys) depth))
-          (_
-           (let (((tv (? JVal)) (get tm k)))
-             (match (merge-at (if (null tv) (JNull) tv) pv (fx+ depth 1))
-               ((res/Err e) (res/Err e))
-               ((res/Ok nv) (merge-members (put tm k nv) pm (cdr keys) depth)))))))))
+  ;; Single self-tail-recursive merge-patch engine (phase 0 enter, 1 scan keys, 2 return value to parent).
+  (def- merge-loop ((phase i64) (target JVal) (patch JVal) (depth i64) (val JVal)
+                    (tm (map str JVal)) (pm (map str JVal)) (keys (list str))
+                    (stk (list MpFrame))) -> (res/Result JVal str)
+    (cond
+      ((fx= phase 0)
+       (match patch
+         ((JObj pm1)
+          (if (fx>= depth 1024)
+            (res/Err "jsonpath: merge patch nesting exceeds 1024 levels")
+            (merge-loop 1 target patch depth val (match target ((JObj tm1) tm1) (_ (map))) pm1 (map-keys pm1) stk)))
+         (_ (merge-loop 2 target patch depth patch tm pm keys stk))))
+      ((fx= phase 1)
+       (if (null keys)
+         (merge-loop 2 target patch depth (JObj tm) tm pm nil stk)
+         (let* ((k (car keys)) (pv (get pm k)))
+           (match pv
+             ((JNull) (merge-loop 1 target patch depth val (del tm k) pm (cdr keys) stk))
+             (_
+              (let (((tv (? JVal)) (get tm k)))
+                (merge-loop 0 (if (null tv) (JNull) tv) pv (fx+ depth 1) val tm pm nil
+                            (cons (make-mpframe tm pm (cdr keys) k depth) stk))))))))
+      (t
+       (if (null stk)
+         (res/Ok val)
+         (let ((f (car stk)))
+           (merge-loop 1 target patch (mpframe-depth f) val (put (mpframe-tm f) (mpframe-key f) val)
+                       (mpframe-pm f) (mpframe-keys f) (cdr stk)))))))
 
   ;; ---- Structural diff producing RFC 6902 patches ----
 

@@ -68,11 +68,15 @@
   (def- sqrt-nearest ((n int) (a int) (b int)) -> int
     (if (= a b) a (sqrt-nearest n (/ (- a (/ (- 0 n) a)) 2) a)))
 
-  ;; The bit length of n >= 0 (O(1) hardware CLZ for fixnums).
+  ;; The bit length of n >= 0 (tail-recursive, O(1) stack on Wasm32 and native).
   (def- nbits ((n int)) -> i64
-    (cond ((and (fixnump n) (fx= n 0)) 0)
-          ((fixnump n) (fx- 64 (i64-clz n)))
-          (t (fx+ 60 (nbits (/ n 1152921504606846976))))))
+    (nbits-loop n 0))
+
+  ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head in O(1) via i64-clz.
+  (def- nbits-loop ((n int) (acc i64)) -> i64
+    (if (fixnump n)
+      (if (fx= n 0) acc (fx+ acc (fx- 64 (i64-clz n))))
+      (nbits-loop (/ n 1152921504606846976) (fx+ acc 60))))
 
   ;; len(str(n)) in Python: the digit count plus one for a minus sign.
   (def- len-str ((n int)) -> i64 (if (< n 0) (fx+ 1 (c/ndigits (- 0 n))) (c/ndigits n)))
