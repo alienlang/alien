@@ -1964,19 +1964,33 @@ fn xaf_st_splice_literals() -> Val {
     )
 }
 
-/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+/// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 // local
 // !caps: (!io !fs-ro !try)
 fn xaf_st_io_errors() -> Val {
     let (ok_dir, msg_dir) = xaf_read_source_safe("/tmp");
     let (ok_miss, msg_miss) = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
-    let ok = (
-        ok_dir.is_none() &&
-        (
-            (string_find(msg_dir, "directory", 0) >= 0) &&
-            (ok_miss.is_none() && (string_find(msg_miss, "not found", 0) >= 0))
-        )
-    );
+    let sp120k = xaf_st_repeat(12000, "          ", None);
+    let src_sp = concat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n");
+    let (ok_f, _chg, fmt_sp) = xaf_format_source(src_sp, vec![true, true, true, true, None, None]);
+    let ok = if ok_dir.is_none() {
+        if (string_find(msg_dir, "directory", 0) >= 0) {
+            if ok_miss.is_none() {
+                if (string_find(msg_miss, "not found", 0) >= 0) {
+                    (if al_truthy(&(ok_f)) { (string_find(fmt_sp, "(let* ((a 1)", 0) >= 0) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     print(concat((if al_truthy(&(ok)) { "  [PASS] " } else { "[FAIL] " }), "io-errors-clean-no-backtrace"));
     ok
 }
