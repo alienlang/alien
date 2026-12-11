@@ -248,7 +248,7 @@ def aosd1Wire : List Nat :=
   45, 195, 31, 13, 92, 82, 188, 35, 66, 231, 184, 72, 157, 34, 158, 1, 154, 222, 40, 40, 53, 155, 145, 149,
   199, 94, 134, 32, 215, 251, 24, 208, 15, 143, 211, 180, 94, 152, 6, 0, 0, 0, 0, 0, 0, 0, 9, 0,
   97, 108, 105, 101, 110, 45, 112, 105, 99, 8, 0, 65, 108, 105, 101, 110, 80, 105, 99, 3, 0, 1, 0, 7,
-  0, 7, 3, 3, 8, 0, 0, 128, 62, 0, 0, 52, 180, 188, 53, 233, 66, 159, 254, 234, 195, 6, 17, 210,
+  0, 7, 27, 3, 8, 0, 0, 128, 62, 0, 0, 52, 180, 188, 53, 233, 66, 159, 254, 234, 195, 6, 17, 210,
   199, 40, 20, 235, 224, 27, 216, 49, 124, 248, 242, 237, 105, 132, 224, 23, 48, 120, 105, 183, 116, 167, 35, 69,
   142, 216, 57, 129, 171, 217, 233, 206, 28, 183, 140, 17, 150, 37, 104, 177, 167, 72, 122, 174, 33, 118, 109, 59,
   152, 55, 131, 11, 0, 0, 0, 0, 0, 0, 0, 13, 0, 115, 101, 99, 45, 105, 110, 115, 112, 101, 99, 116,
@@ -274,7 +274,7 @@ def aosd1Wire : List Nat :=
   0, 0, 0, 2, 0, 0, 128, 62, 0]
 
 def aosd1_demo_sha256 : String :=
-  "3093362149e1e0cfdbbf067fd272862528b3ef6656c8f70dd1892901186e89df"
+  "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977"
 
 def demoParams : ParamsRec :=
   { screen_w := 1280, screen_h := 800, strip_h := 40, enable_delay_ms := 400,
@@ -309,7 +309,7 @@ def demoRows : List DomRowRec := [
   24, 208, 15, 143, 211, 180, 94, 152] },
   { dom_id := 6, app_id := "alien-pic", display_name := "AlienPic",
     holder := 3, untrusted := 0, launchable := 1, sys_mask := 0, consent_mask := 7, owner_mask := 0, media_mask := 7,
-    cam_sinks := 3, mic_sinks := 3, max_surfaces := 8, max_frame_bytes := 4096000, sub_mode := 0,
+    cam_sinks := 27, mic_sinks := 3, max_surfaces := 8, max_frame_bytes := 4096000, sub_mode := 0,
     icon_cid := [52, 180, 188, 53, 233, 66, 159, 254, 234, 195, 6, 17, 210, 199, 40, 20, 235, 224, 27, 216, 49, 124, 248, 242,
   237, 105, 132, 224, 23, 48, 120, 105],
     module_cid := [183, 116, 167, 35, 69, 142, 216, 57, 129, 171, 217, 233, 206, 28, 183, 140, 17, 150, 37, 104, 177, 167, 72, 122,
@@ -366,7 +366,7 @@ def aosp1Spaces : List SpaceRec := [
 set_option maxRecDepth 100000 in
 theorem manifest_aosd1_digest_pinned :
     encProfile demoParams demoRows demoCeils = aosd1Wire /\ aosd1Wire.length = 993 /\
-    aosd1_demo_sha256 = "3093362149e1e0cfdbbf067fd272862528b3ef6656c8f70dd1892901186e89df" := by decide
+    aosd1_demo_sha256 = "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977" := by decide
 
 theorem manifest_display_media_unique :
     (demoRows.filter (fun r => r.holder == 0)).length = 1 /\ (demoRows.filter (fun r => r.holder == 2)).length = 1 /\

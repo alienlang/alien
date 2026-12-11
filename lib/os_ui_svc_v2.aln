@@ -5,7 +5,8 @@
 
 (module os_ui_svc_v2
   (export
-    os-ui-v2-op-p os-ui-v2-clip-wipe os-ui-v2-on-dom-exit os-ui-v2-dispatch os-ui-v2-host-ctrl)
+    os-ui-v2-op-p os-ui-v2-clip-wipe os-ui-v2-on-dom-exit os-ui-v2-dispatch os-ui-v2-host-ctrl
+    os-ui-v2-mint-sensor-permit os-ui-v2-media-permit-snapshot os-ui-v2-media-slot-report)
 
   (import result :as res)
   (import os_ui_json_lite :as json)
@@ -21,6 +22,7 @@
   (import os_display :as disp)
   (import os_display_scene :as ds)
   (import os_input :as inp)
+  (import os_media :as med)
 
   ;; Pinned deterministic demo Store hybrid anchor key ID (matches build_store_pkg.aln).
   (def- PINNED-STORE-ANCHOR-ID () -> str
@@ -741,18 +743,23 @@
                     (ss1 (put (put (put ss "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "toks" (put toks (str tid) tok))))
                (s/ok-out (put-fs st "v2_store" ss1) (map "relaunch" t "dom" (ri r "dom") "launch_token" tok))))))
         (t (s/comm-err st "ERR_PERM")))))
-  ;; Scan caller's own handle map into a bitmask of active cap kinds (zero foreign/slot-order leakage).
-  (def- own-cap-mask ((sl (map i64 caps/UiCapRecord)) (hm (map i64 i64)) (hs (list i64)) (did i64) (gen i64) (acc i64)) -> i64
+  ;; Scan caller's own handle map into a bitmask of live active cap kinds (zero foreign/slot-order leakage;
+  ;; note: fxor is Alien's bitwise OR h.fx.or, so duplicate cap kinds idempotently stay set).
+  (def- own-cap-mask ((sl (map i64 caps/UiCapRecord)) (hm (map i64 i64)) (hs (list i64))
+                      (bid i64) (now-ms i64) (did i64) (gen i64) (acc i64)) -> i64
     (if (null hs) acc
       (let* ((sid (get hm (car hs))) (r (if (has sl sid) (get sl sid) nil))
+             (lexp (if (null r) -1 (caps/uicaprecord-lease-exp r)))
              (bit (if (and (not (null r)) (caps/uicaprecord-active r)
-                           (fx= (caps/uicaprecord-owner-dom r) did) (fx= (caps/uicaprecord-owner-gen r) gen))
+                           (fx= (caps/uicaprecord-boot-id r) bid)
+                           (fx= (caps/uicaprecord-owner-dom r) did) (fx= (caps/uicaprecord-owner-gen r) gen)
+                           (or (fx= lexp 0) (fx<= now-ms lexp)))
                     (let ((ck (caps/uicaprecord-cap-kind r)))
                       (cond ((fx= ck (ui/CAP-DESKTOP-ROOT)) 1) ((fx= ck (ui/CAP-SURFACE)) 2)
                             ((fx= ck (ui/CAP-INPUT)) 4) ((fx= ck (ui/CAP-CAMERA)) 8)
                             ((fx= ck (ui/CAP-MIC)) 16) ((fx= ck (ui/CAP-SPEAKER)) 32) (t 0)))
                     0)))
-        (own-cap-mask sl hm (cdr hs) did gen (fxor acc bit)))))
+        (own-cap-mask sl hm (cdr hs) bid now-ms did gen (fxor acc bit)))))
   ;; Convert canonical active-cap bitmask into deterministic sorted capability names vector.
   (def- cap-mask-names ((m i64) (has-clip bool)) -> (vec str)
     (let* ((v (vec))
@@ -763,28 +770,33 @@
            (v (if (fx= (fxand m 16) 16) (vec-push v "CAP-MIC") v))
            (v (if (fx= (fxand m 32) 32) (vec-push v "CAP-SPEAKER") v)))
       (if has-clip (vec-push v "CLIP-CAP") v)))
-  ;; Locate caller's own live WINDOW surface geometry (strictly (x, y, w, h); zero foreign or ID fields).
-  (def- own-win-geom ((surfs (map i64 disp/Surface)) (ks (list i64)) (did i64)) -> (map str i64)
+  ;; Locate caller's own live WINDOW surface geometry for exact (dom, gen) (strictly (x, y, w, h)).
+  (def- own-win-geom ((surfs (map i64 disp/Surface)) (ks (list i64)) (did i64) (gen i64)) -> (map str i64)
     (if (null ks) (map "x" 0 "y" 0 "w" 0 "h" 0)
       (let ((sf (get surfs (car ks))))
-        (if (and (fx= (disp/surface-owner-dom sf) did) (fx= (disp/surface-kind sf) (ui/KIND-WINDOW)))
+        (if (and (fx= (disp/surface-owner-dom sf) did) (fx= (disp/surface-owner-gen sf) gen)
+                 (fx= (disp/surface-kind sf) (ui/KIND-WINDOW)))
           (map "x" (disp/surface-x sf) "y" (disp/surface-y sf) "w" (disp/surface-w sf) "h" (disp/surface-h sf))
-          (own-win-geom surfs (cdr ks) did)))))
+          (own-win-geom surfs (cdr ks) did gen)))))
   ;; Self-only kernel projection ui_self_info: strictly caller's own label, active caps, and window geometry
   ;; (ZERO boot_id, ZERO global generation counters, ZERO foreign domain state; preserves V1 WO11).
   (def- op-self-info ((st s/UiKernelState) (did i64) (gen i64)) -> (pair s/UiKernelState s/UiOutcome)
-    (if (not (has (s/uikernelstate-rows st) did))
-      (s/comm-err st "ERR_PRINCIPAL: caller has no desktop row")
-      (let* ((row (get (s/uikernelstate-rows st) did))
-             (ct (s/uikernelstate-caps st))
-             (ek (s/ep-key did gen))
-             (hm (if (has (caps/uicaptable-handles ct) ek) (get (caps/uicaptable-handles ct) ek) (map)))
-             (cm (own-cap-mask (caps/uicaptable-slots ct) hm (map-keys hm) did gen 0))
-             (caps-v (cap-mask-names cm (fx= (prof/uidomrow-holder row) 3)))
-             (surfs (disp/uidisplay-surfaces (s/uikernelstate-display st)))
-             (geom (own-win-geom surfs (map-keys surfs) did))
-             (lbl (cat (prof/uidomrow-app-id row) " (dom=" (str did) ")")))
-        (s/ok-out st (map "self_label" lbl "active_caps" caps-v "own_window_geom" geom)))))
+    (cond
+      ((not (has (s/uikernelstate-rows st) did)) (s/comm-err st "ERR_PRINCIPAL: caller has no desktop row"))
+      ((not (has (s/uikernelstate-domains st) did)) (s/comm-err st "ERR_PRINCIPAL: caller domain not live"))
+      ((not (fx= (acc/domainstate-gen (get (s/uikernelstate-domains st) did)) gen))
+       (s/comm-err st "ERR_PRINCIPAL: stale caller generation"))
+      (t (let* ((row (get (s/uikernelstate-rows st) did))
+                (ct (s/uikernelstate-caps st))
+                (ek (s/ep-key did gen))
+                (hm (if (has (caps/uicaptable-handles ct) ek) (get (caps/uicaptable-handles ct) ek) (map)))
+                (cm (own-cap-mask (caps/uicaptable-slots ct) hm (map-keys hm)
+                                  (s/uikernelstate-boot-id st) (s/uikernelstate-now-ms st) did gen 0))
+                (caps-v (cap-mask-names cm (fx= (prof/uidomrow-holder row) 3)))
+                (surfs (disp/uidisplay-surfaces (s/uikernelstate-display st)))
+                (geom (own-win-geom surfs (map-keys surfs) did gen))
+                (lbl (cat (prof/uidomrow-app-id row) " (dom=" (str did) ")")))
+           (s/ok-out st (map "self_label" lbl "active_caps" caps-v "own_window_geom" geom))))))
   ;; Dispatch one V2 WM 2.0, Capability Clipboard, Self-Info, or AlienStore operation.
   (def os-ui-v2-dispatch ((st s/UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (cond
@@ -812,4 +824,165 @@
              (st1 (car pr)) (out (cdr pr)))
         (if (fx= (s/uioutcome-kind out) (s/UI-OUT-OK))
           (cons st1 (put (if (mapp (s/uioutcome-payload out)) (s/uioutcome-payload out) (map "result" (s/uioutcome-payload out))) "ok" t))
-          (cons st1 (map "ok" (json/json-false) "code" (s/uioutcome-code out) "detail" (s/uioutcome-payload out))))))))
+          (cons st1 (map "ok" (json/json-false) "code" (s/uioutcome-code out) "detail" (s/uioutcome-payload out)))))))
+
+  ;; Find active/live MediaSession id for sensor kind (0 if none).
+  (def- find-live-sensor-sess ((ks (list i64)) (sm (map i64 med/MediaSession)) (sensor i64)) -> i64
+    (if (null ks) 0
+      (let ((ms (get sm (car ks))))
+        (if (and (fx= (med/mediasession-kind ms) sensor) (not (fx= (med/mediasession-state ms) (med/MEDIA-CLOSED))))
+          (car ks)
+          (find-live-sensor-sess (cdr ks) sm sensor)))))
+
+  ;; Drop any existing non-closed session for sensor kind so a fresh consent mint can open cleanly.
+  (def- close-sensor-sessions ((mb med/UiMediaBroker) (sensor i64)) -> med/UiMediaBroker
+    (let ((sid (find-live-sensor-sess (map-keys (med/uimediabroker-sessions mb)) (med/uimediabroker-sessions mb) sensor)))
+      (if (fx<= sid 0) mb
+        (let* ((st-step (med/os-media-stop mb sid))
+               (mb1 (med/uimediasessionstep-broker st-step))
+               (sm1 (del (med/uimediabroker-sessions mb1) sid)))
+          (close-sensor-sessions
+            (med/make-uimediabroker (med/uimediabroker-boot-id mb1) (med/uimediabroker-display-epoch mb1)
+                                    (med/uimediabroker-next-sess-id mb1) (med/uimediabroker-next-cmd-id mb1)
+                                    (med/uimediabroker-next-item-id mb1) (med/uimediabroker-next-enable-ep mb1)
+                                    sm1 (med/uimediabroker-sensors mb1) (med/uimediabroker-permits mb1)
+                                    (del (med/uimediabroker-queues mb1) sid) (med/uimediabroker-dma-frozen mb1)
+                                    (med/uimediabroker-speaker mb1))
+            sensor)))))
+
+  ;; Mint real CameraCap/MicCap + open real os_media session + issue real Root-15 CapturePermit on UiKernelState.
+  (def os-ui-v2-mint-sensor-permit ((st s/UiKernelState) (dom i64) (sensor i64))
+      -> (res/Result (pair s/UiKernelState i64) str)
+    (cond
+      ((and (not (fx= sensor (med/SENSOR-CAMERA))) (not (fx= sensor (med/SENSOR-MIC))))
+       (res/Err "ERR_ARG: invalid sensor"))
+      ((or (not (has (s/uikernelstate-rows st) dom)) (not (has (s/uikernelstate-domains st) dom)))
+       (res/Err "ERR_PRINCIPAL: domain not live"))
+      (t
+       (let* ((row (get (s/uikernelstate-rows st) dom))
+              (gen (acc/domainstate-gen (get (s/uikernelstate-domains st) dom)))
+              (bid (s/uikernelstate-boot-id st)) (dep (s/uikernelstate-display-epoch st))
+              (now-ms (let ((t0 (s/uikernelstate-now-ms st))) (if (fx> t0 0) t0 1)))
+              (ck (if (fx= sensor (med/SENSOR-CAMERA)) (ui/CAP-CAMERA) (ui/CAP-MIC)))
+              (sinks (if (fx= sensor (med/SENSOR-CAMERA)) (prof/uidomrow-cam-sinks row) (prof/uidomrow-mic-sinks row)))
+              (lexp (fx+ now-ms 300000))
+              (lv (caps/make-uicaplive bid dep now-ms 0))
+              (mr (caps/os-ui-caps-mint (s/uikernelstate-caps st) row gen lv ck sensor 1 1 sinks lexp)))
+         (if (res/err-p mr)
+           (res/Err (res/err-err mr))
+           (let* ((cm (res/ok-val mr)) (ct1 (caps/uicapminted-table cm))
+                  (rec (caps/uicapminted-record cm)) (slot (caps/uicaprecord-slot-id rec))
+                  (sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st)))
+                  (fgen (let ((fg (con/scanoutauthority-fence-gen sa))) (if (fx> fg 0) fg 1)))
+                  (mb0 (close-sensor-sessions (s/uikernelstate-media st) sensor))
+                  (or1 (med/os-media-session-open mb0 sensor dom gen slot 1 1 1 sinks lexp 300000 1 fgen now-ms)))
+             (if (res/err-p or1)
+               (res/Err (res/err-err or1))
+               (let* ((step (res/ok-val or1)) (mb1 (med/uimediasessionstep-broker step))
+                      (sid (med/uimediasessionstep-sess-id step))
+                      (p0 (get (med/uimediabroker-permits mb1) sensor))
+                      (slot-ep (caps/uicaprecord-slot-epoch rec))
+                      (pf (s/uikernelstate-pres-facts st))
+                      (fseq (let ((fs0 (s/uipresfacts-fseq pf))) (if (fx> fs0 0) (fx+ fs0 1) 1)))
+                      (eo (med/os-media-enable-and-renew
+                            mb1 sid t t gen slot-ep slot-ep fseq now-ms
+                            (med/capturepermit-enable-epoch p0) (med/capturepermit-power-epoch p0)
+                            t t t t (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) nil fgen 1000 now-ms)))
+                 (if (not (med/uimediaopout-ok eo))
+                   (res/Err (med/uimediaopout-detail eo))
+                   (let ((st1 (s/st-upd st (s/uikernelstate-domains st) ct1 (s/uikernelstate-display st)
+                                        (s/uikernelstate-ledger st) (med/uimediaopout-broker eo)
+                                        (s/uikernelstate-focus st) (s/uikernelstate-queues st)
+                                        (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+                     (res/Ok (cons st1 sid))))))))))))
+
+  ;; Fail-closed snapshot map when no live permit or sensor is active.
+  (def- fail-closed-permit-snap ((bid i64) (dep i64) (sensor i64) (now-ms i64)) -> (map str any)
+    (map "ok" t "cap_granted" (json/json-false) "root15_ok" (json/json-false)
+         "permit_seqlock_ok" (json/json-false) "permit_valid" 0
+         "permit_boot" 0 "live_boot" bid "permit_sensor" 0 "live_sensor" sensor
+         "permit_sess" 0 "live_sess" 0 "permit_sess_ep" 0 "live_sess_ep" 0
+         "permit_disp_ep" 0 "live_disp_ep" dep "permit_rev_gen" 0 "live_rev_gen" 0
+         "permit_power_ep" 0 "live_power_ep" 0 "permit_expires_ms" 0 "now_ms" now-ms))
+
+  ;; Read REAL kernel CapturePermit + CapTable + live Root 15 directly from UiKernelState (zero fabrication).
+  (def os-ui-v2-media-permit-snapshot ((st s/UiKernelState) (sensor i64) (framed bool) (view-qual bool)) -> (map str any)
+    (let* ((bid (s/uikernelstate-boot-id st)) (dep (s/uikernelstate-display-epoch st))
+           (now-ms (s/uikernelstate-now-ms st))
+           (mb (s/uikernelstate-media st)) (sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st)))
+           (locked (con/os-consent-locked-p sa)) (quar (con/os-consent-quarantined-p sa)))
+      (if (or (and (not (fx= sensor (med/SENSOR-CAMERA))) (not (fx= sensor (med/SENSOR-MIC))))
+              (not (has (med/uimediabroker-permits mb) sensor))
+              (not (has (med/uimediabroker-sensors mb) sensor)))
+        (fail-closed-permit-snap bid dep sensor now-ms)
+        (let* ((p (get (med/uimediabroker-permits mb) sensor))
+               (hw (get (med/uimediabroker-sensors mb) sensor))
+               (psid (med/capturepermit-sess-id p))
+               (sm (med/uimediabroker-sessions mb))
+               (ms (if (and (fx> psid 0) (has sm psid)) (get sm psid) nil)))
+          (if (null ms)
+            (fail-closed-permit-snap bid dep sensor now-ms)
+            (let* ((ct (s/uikernelstate-caps st)) (cslot (med/mediasession-cap-slot ms))
+                   (crec (if (has (caps/uicaptable-slots ct) cslot) (get (caps/uicaptable-slots ct) cslot) nil))
+                   (dom (med/mediasession-owner-dom ms)) (gen (med/mediasession-owner-gen ms))
+                   (live-gen (if (has (s/uikernelstate-domains st) dom) (acc/domainstate-gen (get (s/uikernelstate-domains st) dom)) 0))
+                   (live-sep (if (has (caps/uicaptable-live-epochs ct) cslot) (get (caps/uicaptable-live-epochs ct) cslot) 0))
+                   (cap-sep (if (null crec) 0 (caps/uicaprecord-slot-epoch crec)))
+                   (lexp (if (null crec) -1 (caps/uicaprecord-lease-exp crec)))
+                   (cap-ok (and (not (null crec)) (caps/uicaprecord-active crec)
+                                (fx= (caps/uicaprecord-boot-id crec) bid) (fx= (caps/uicaprecord-owner-dom crec) dom)
+                                (fx= (caps/uicaprecord-owner-gen crec) live-gen) (fx= cap-sep live-sep)
+                                (or (fx= lexp 0) (fx<= now-ms lexp))))
+                   (p-seq (med/capturepermit-seqlock p))
+                   (seqlock-ok (and (fx> p-seq 0) (fx= (fxand p-seq 1) 0)))
+                   (pf (s/uikernelstate-pres-facts st))
+                   (lr (med/mediasession-last-renewal-fseq ms))
+                   (p-fseq (let ((f0 (s/uipresfacts-fseq pf))) (if (fx>= f0 lr) f0 lr)))
+                   (p-ms (let ((t0 (s/uipresfacts-ms pf))) (if (fx> t0 0) t0 now-ms)))
+                   (ind-seq (let ((i0 (med/mediasession-ind-seq ms))) (if (fx> i0 0) i0 p-fseq)))
+                   (r15-ok (and cap-ok (not locked) (not quar) (not framed) view-qual
+                                (not (med/sensorhwstate-quarantined hw)) (not (med/sensorhwstate-lane-gap hw))
+                                (fx= (med/mediasession-state ms) (med/MEDIA-ACTIVE))
+                                (ui/os-ui-sensor-power-ok-core
+                                  1 0 1 (med/mediasession-owner-boot ms) bid dom dom gen live-gen
+                                  (med/mediasession-sess-epoch ms) (med/mediasession-sess-epoch ms)
+                                  cap-sep live-sep sensor (med/MEDIA-ACTIVE) 1 ind-seq p-fseq
+                                  (med/mediasession-sess-epoch ms) (med/mediasession-sess-epoch ms)
+                                  p-ms now-ms 1000 1 1 1 0 (med/mediasession-lease-exp ms))))
+                   (perm-ok (and r15-ok seqlock-ok (med/capturepermit-renewal-enable p)
+                                 (fx> (med/capturepermit-expires-ms p) now-ms))))
+              (map "ok" t "cap_granted" (if cap-ok t (json/json-false))
+                   "root15_ok" (if r15-ok t (json/json-false))
+                   "permit_seqlock_ok" (if seqlock-ok t (json/json-false))
+                   "permit_valid" (if perm-ok 1 0)
+                   "permit_boot" (med/capturepermit-boot-id p) "live_boot" bid
+                   "permit_sensor" (med/capturepermit-sensor p) "live_sensor" sensor
+                   "permit_sess" psid "live_sess" (med/mediasession-sess-id ms)
+                   "permit_sess_ep" (med/capturepermit-sess-epoch p) "live_sess_ep" (med/mediasession-sess-epoch ms)
+                   "permit_disp_ep" (med/capturepermit-display-epoch p) "live_disp_ep" dep
+                   "permit_rev_gen" (med/capturepermit-revocation-gen p) "live_rev_gen" (med/capturepermit-revocation-gen p)
+                   "permit_power_ep" (med/capturepermit-power-epoch p) "live_power_ep" (med/sensorhwstate-power-epoch hw)
+                   "permit_expires_ms" (med/capturepermit-expires-ms p) "now_ms" now-ms)))))))
+
+  ;; Route host MediaSlotController onAuthOn / onAuthOff / onQuarantine back into the real kernel os_media broker.
+  (def os-ui-v2-media-slot-report ((st s/UiKernelState) (kind str) (sensor i64))
+      -> (pair s/UiKernelState (map str any))
+    (cond
+      ((and (not (fx= sensor (med/SENSOR-CAMERA))) (not (fx= sensor (med/SENSOR-MIC))))
+       (cons st (map "ok" (json/json-false) "code" "ERR_ARG" "detail" "invalid sensor")))
+      ((equal kind "on")
+       (let ((snap (os-ui-v2-media-permit-snapshot st sensor nil t)))
+         (cons st (map "ok" t "kind" "on" "sensor" sensor "permit_valid" (ri snap "permit_valid")))))
+      ((equal kind "off")
+       (let* ((mb1 (close-sensor-sessions (s/uikernelstate-media st) sensor))
+              (st1 (s/st-upd st (s/uikernelstate-domains st) (s/uikernelstate-caps st) (s/uikernelstate-display st)
+                             (s/uikernelstate-ledger st) mb1 (s/uikernelstate-focus st) (s/uikernelstate-queues st)
+                             (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+         (cons st1 (map "ok" t "kind" "off" "sensor" sensor "permit_revoked" t))))
+      ((equal kind "quarantine")
+       (let* ((mb1 (med/os-media-revoke-all-permits (s/uikernelstate-media st)))
+              (st1 (s/st-upd st (s/uikernelstate-domains st) (s/uikernelstate-caps st) (s/uikernelstate-display st)
+                             (s/uikernelstate-ledger st) mb1 (s/uikernelstate-focus st) (s/uikernelstate-queues st)
+                             (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+         (cons st1 (map "ok" t "kind" "quarantine" "sensor" sensor "quarantined" t))))
+      (t (cons st (map "ok" (json/json-false) "code" "ERR_ARG" "detail" "unknown slot report kind"))))))

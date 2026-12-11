@@ -28,11 +28,16 @@ export const WM_EV_CANCEL = 4;
 export const WM_EV_RETIRE = 5;
 
 const DOM_TO_EP = { 3: 'alien-files', 4: 'alien-term', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
+export const WORKLET_SHA256_PIN = '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9';
 const TERM_I64_MAX = 1152921504606846975n; // 2^60 - 1 (exact Alien fixnum range)
 const TERM_I64_MIN = -1152921504606846976n; // -2^60
 const TERM_WATCHDOG_MS = 250;
 const TERM_RESTART_LIMIT = 3;
 const TERM_RESTART_WINDOW_MS = 60000;
+const TERM_DEFAULT_LINES = [
+  'AlienOS Term (dom=4, --caps none, TC1)',
+  "Type 'help' for commands or 'eval (+ 20 22)'.",
+];
 
 function evalTermSexp(src, deadlineMs = Infinity) {
   if (typeof src !== 'string' || src.length > 512) return { ok: false, err: 'ERR_LIMIT: input > 512 B' };
@@ -202,52 +207,126 @@ export class DesktopV2Shell {
     this.storeWasmCache = new Map();
     this._dom = null;
     this._winListeners = null;
-    this._termLines = [
-      'AlienOS Term (dom=4, --caps none, TC1)',
-      "Type 'help' for commands or 'eval (+ 20 22)'.",
-    ];
+    this._termLines = TERM_DEFAULT_LINES.slice();
     this._termRestarts = [];
+    this._termWorker = null;
     this._lastAdspMeter = null;
     this._adspStatus = 'idle';
     this._adspBanner = '';
-    const workletPin = () => (
-      opts.expectedWorkletSha256
-      || this.shim?.manifest?.worklet_sha256
-      || this.shim?.manifest?.assets_sha256?.['desktop_worklet.mjs']
-      || this.shim?.manifest?.web_digests?.['desktop_worklet.mjs']
-      || ''
-    );
+    const workletPin = () => {
+      if (typeof opts.expectedWorkletSha256 === 'string') return opts.expectedWorkletSha256;
+      const mp = this.shim?.manifest?.worklet_sha256
+        || this.shim?.manifest?.assets_sha256?.['desktop_worklet.mjs']
+        || this.shim?.manifest?.web_digests?.['desktop_worklet.mjs']
+        || '';
+      return mp && mp !== WORKLET_SHA256_PIN ? '' : WORKLET_SHA256_PIN;
+    };
     const makePermitProvider = (sensorId) => () => {
       if (typeof opts.getPermitState === 'function') return opts.getPermitState(sensorId);
-      const s = this.shim;
-      const unlocked = s && !s.halted && !s.framedRo && !s.locked ? 1 : 0;
-      const now = s?.kernel?._lastNowMs || s?._lastHostNowMs || Date.now();
-      const viewQual = s?.input?.lastView ? (s.input.lastView.qualified ? 1 : 0) : 1;
-      const boot = s?.lastBoot?.boot_id || 1;
-      return {
-        unlocked, framedRo: s?.framedRo ? 1 : 0, quarantined: s?.halted ? 1 : 0,
-        permitSeqlockOk: unlocked, permitValid: unlocked,
-        permitBoot: boot, liveBoot: boot,
-        permitSensor: sensorId, reqSensor: sensorId,
-        permitSess: 1, liveSess: 1, permitSessEp: 1, liveSessEp: 1,
-        permitDispEp: 1, liveDispEp: 1, permitRevGen: 1, liveRevGen: 1,
-        permitPowerEp: 1, livePowerEp: 1,
-        permitExpiresMs: now + 60000, viewQualified: viewQual,
-      };
+      return this.queryKernelPermitSnapshot(sensorId);
     };
     const commonMediaOpts = (sensorId) => ({
       mode: opts.mediaMode === 'live' ? 'live' : 'fixture',
+      capGranted: false,
       expectedWorkletSha256: workletPin(),
       fetchFn: opts.fetchImpl || undefined,
       nowMs: opts.nowMs || (() => this.shim?.kernel?._lastNowMs || Date.now()),
-      getRoot15Ok: () => Boolean(this.shim && !this.shim.halted && !this.shim.framedRo && !this.shim.locked),
+      getRoot15Ok: () => (
+        typeof opts.getRoot15Ok === 'function'
+          ? Boolean(opts.getRoot15Ok(sensorId))
+          : Boolean(this.queryKernelPermitSnapshot(sensorId).root15Ok)
+      ),
       getPermitState: makePermitProvider(sensorId),
-      onAuthOn: () => { this._syncAudioMonitorUi(); },
-      onAuthOff: () => { this._lastAdspMeter = null; this._syncAudioMonitorUi(); },
-      onQuarantine: () => { this._lastAdspMeter = null; this._syncAudioMonitorUi(); },
+      onAuthOn: () => {
+        this._execCtrl('host_media_slot_report', [], { kind: 'on', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
+      onAuthOff: () => {
+        this._lastAdspMeter = null;
+        this._execCtrl('host_media_slot_report', [], { kind: 'off', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
+      onQuarantine: () => {
+        this._lastAdspMeter = null;
+        this._execCtrl('host_media_slot_report', [], { kind: 'quarantine', sensor: sensorId });
+        this._syncAudioMonitorUi();
+      },
     });
     this.cameraSlot = new MediaSlotController(SENSOR_CAMERA, commonMediaOpts(SENSOR_CAMERA));
     this.micSlot = new MediaSlotController(SENSOR_MIC, commonMediaOpts(SENSOR_MIC));
+  }
+
+  _measureViewQualified() {
+    const s = this.shim;
+    if (!s) return false;
+    if (typeof s.measureViewFn === 'function') {
+      try { return s.measureViewFn()?.qualified === true; } catch (_) { return false; }
+    }
+    return s.input?.lastView?.qualified === true;
+  }
+
+  // Query REAL kernel CapturePermit + CapTable + Root 15 directly from UiKernelState (zero fabrication).
+  queryKernelPermitSnapshot(sensorId) {
+    const s = this.shim;
+    const viewQual = this._measureViewQualified() ? 1 : 0;
+    const unlocked = s && !s.halted && !s.framedRo && !s.locked ? 1 : 0;
+    const snap = this._execCtrl('host_media_permit_snapshot', [], {
+      sensor: sensorId,
+      view_qualified: viewQual === 1,
+    });
+    if (!snap || !snap.ok) {
+      return {
+        unlocked: 0, framedRo: s?.framedRo ? 1 : 0, quarantined: 1,
+        capGranted: false, root15Ok: false,
+        permitSeqlockOk: 0, permitValid: 0,
+        permitBoot: 0, liveBoot: 0, permitSensor: 0, reqSensor: sensorId,
+        permitSess: 0, liveSess: 0, permitSessEp: 0, liveSessEp: 0,
+        permitDispEp: 0, liveDispEp: 0, permitRevGen: 0, liveRevGen: 0,
+        permitPowerEp: 0, livePowerEp: 0, permitExpiresMs: 0, viewQualified: 0,
+      };
+    }
+    const capGranted = snap.cap_granted === true;
+    const root15Ok = snap.root15_ok === true && unlocked === 1 && viewQual === 1;
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    if (slot && !capGranted) slot.capGranted = false;
+    return {
+      unlocked, framedRo: s?.framedRo ? 1 : 0, quarantined: s?.halted ? 1 : 0,
+      capGranted, root15Ok,
+      permitSeqlockOk: snap.permit_seqlock_ok === true ? 1 : 0,
+      permitValid: snap.permit_valid === 1 ? 1 : 0,
+      permitBoot: snap.permit_boot || 0, liveBoot: snap.live_boot || 0,
+      permitSensor: snap.permit_sensor || 0, reqSensor: sensorId,
+      permitSess: snap.permit_sess || 0, liveSess: snap.live_sess || 0,
+      permitSessEp: snap.permit_sess_ep || 0, liveSessEp: snap.live_sess_ep || 0,
+      permitDispEp: snap.permit_disp_ep || 0, liveDispEp: snap.live_disp_ep || 0,
+      permitRevGen: snap.permit_rev_gen || 0, liveRevGen: snap.live_rev_gen || 0,
+      permitPowerEp: snap.permit_power_ep || 0, livePowerEp: snap.live_power_ep || 0,
+      permitExpiresMs: snap.permit_expires_ms || 0, viewQualified: viewQual,
+    };
+  }
+
+  // Real production sensor slot start: verify kernel permit & Root 15, start slot, and auto-attach lazy ADSP for mic.
+  async startSensorSlot(sensorId, opts = {}) {
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    const snap = this.queryKernelPermitSnapshot(sensorId);
+    if (!snap.capGranted) return { ok: false, code: 'ERR_CAP_REVOKED', slotState: slot.slotState };
+    if (!snap.root15Ok || snap.permitValid !== 1) return { ok: false, code: 'ERR_PERMIT', slotState: slot.slotState };
+    slot.grantCap();
+    const res = await slot.start(opts);
+    let adsp = null;
+    if (sensorId === SENSOR_MIC && res && res.ok && slot.slotState === SLOT_ACTIVE && opts.autoAttachAdsp !== false) {
+      adsp = await this.attachLazyAdsp(opts.adspOpts || {});
+    }
+    this._syncAudioMonitorUi();
+    return { ...res, adsp };
+  }
+
+  // Real production sensor slot stop routed cleanly through handleDisposition -> kernel host_media_slot_report.
+  async stopSensorSlot(sensorId, cause = 'user_stop') {
+    const slot = sensorId === SENSOR_CAMERA ? this.cameraSlot : this.micSlot;
+    const res = await slot.handleDisposition(cause);
+    this._syncAudioMonitorUi();
+    return res;
   }
 
   // Self-only kernel metadata projection ui_self_info (ZERO boot_id/global counters/foreign state).
@@ -329,8 +408,66 @@ export class DesktopV2Shell {
     }
   }
 
-  // AlienTerm (dom=4) interactive command runner with ui_self_info, 250 ms watchdog, and 3/60s restart budget.
+  _clearTermState() {
+    if (this._termWorker) { try { this._termWorker.terminate(); } catch (_) {} this._termWorker = null; }
+    this._termLines = [];
+    if (this._dom?.termInput) this._dom.termInput.value = '';
+    this._renderTermPanel();
+  }
+
+  onTermWindowClosed() {
+    this._clearTermState();
+    if (this._dom?.termPanel) this._dom.termPanel.hidden = true;
+  }
+
+  // Isolated 64-page Worker evaluator with hard 250 ms watchdog in browser environments (step-bounded fallback in Node).
+  async evalTermIsolatedAsync(expr, opts = {}) {
+    const now = opts.nowMs ?? Date.now();
+    this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
+    if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
+      return { ok: false, code: 'ERR_BUDGET', out: 'ERR_BUDGET: 3 restarts in 60s exceeded' };
+    }
+    const WorkerCtor = opts.WorkerCtor ?? (typeof Worker === 'function' ? Worker : null);
+    if (WorkerCtor && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !opts.forceSync) {
+      const code = `const F = ${evalTermSexp.toString()}; self.onmessage = (e) => { const r = F(e.data.expr, Date.now() + ${TERM_WATCHDOG_MS}); self.postMessage(r); };`;
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      const w = new WorkerCtor(url);
+      this._termWorker = w;
+      return await new Promise((resolve) => {
+        let done = false;
+        const finish = (res) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try { w.terminate(); } catch (_) {}
+          try { URL.revokeObjectURL(url); } catch (_) {}
+          if (this._termWorker === w) this._termWorker = null;
+          resolve(res);
+        };
+        const timer = setTimeout(() => {
+          this._termRestarts.push(now);
+          finish({ ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms' });
+        }, opts.watchdogMs ?? TERM_WATCHDOG_MS);
+        w.onmessage = (ev) => {
+          const r = ev.data || { ok: false, err: 'ERR_EVAL' };
+          if (!r.ok && String(r.err || '').startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+          finish(r.ok ? { ok: true, out: r.val } : { ok: false, code: String(r.err || '').split(':')[0], out: r.err });
+        };
+        w.onerror = () => { this._termRestarts.push(now); finish({ ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated' }); };
+        w.postMessage({ expr });
+      });
+    }
+    const ev = opts.simulateTimeout ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' } : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
+    if (!ev.ok && ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+    return ev.ok ? { ok: true, out: ev.val } : { ok: false, code: ev.err.split(':')[0], out: ev.err };
+  }
+
+  // AlienTerm (dom=4) interactive command runner with ui_self_info, 250 ms watchdog, and enforced 3/60s restart budget.
   runTermCommand(rawCmd, opts = {}) {
+    if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
+      const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
+      return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
+    }
     const now = opts.nowMs ?? Date.now();
     this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
     const cmd = String(rawCmd || '').trim();
@@ -364,21 +501,22 @@ export class DesktopV2Shell {
     } else if (cmd === 'lock') {
       out = ['Hint: Press Ctrl+Alt+L or click Lock / SAK (dom=4 cannot trigger SAK directly).'];
     } else if (cmd.startsWith('eval ')) {
+      if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
+        const msg = 'ERR_BUDGET: 3 restarts in 60s exceeded';
+        this._termLines.push(`> ${cmd.slice(0, 64)}`, msg);
+        if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
+        this._renderTermPanel();
+        return { ok: false, code: 'ERR_BUDGET', out: msg, output: [msg], restartsInWindow: this._termRestarts.length };
+      }
       const expr = cmd.slice(5).trim();
-      const ev = evalTermSexp(expr, Date.now() + TERM_WATCHDOG_MS);
+      const ev = opts.simulateTimeout
+        ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' }
+        : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
       if (ev.ok) {
         out = [ev.val];
       } else {
-        if (ev.err.startsWith('ERR_TIMEOUT')) {
-          this._termRestarts.push(now);
-          if (this._termRestarts.length > TERM_RESTART_LIMIT) {
-            out = ['ERR_BUDGET: restart limit (3/60s) exceeded'];
-          } else {
-            out = [ev.err];
-          }
-        } else {
-          out = [ev.err];
-        }
+        if (ev.err.startsWith('ERR_TIMEOUT')) this._termRestarts.push(now);
+        out = [ev.err];
       }
     } else {
       out = [`ERR_CMD: unknown command '${cmd.slice(0, 32)}'`];
@@ -687,6 +825,7 @@ export class DesktopV2Shell {
     this.storeWorkers.clear();
     this._lastAdspMeter = null;
     this.adspObserver?.disconnect();
+    this._clearTermState();
     void this.cameraSlot.handleDisposition('lock_fence');
     void this.micSlot.handleDisposition('lock_fence');
     this._syncAudioMonitorUi();
@@ -811,6 +950,7 @@ export class DesktopV2Shell {
     const btnTerm = doc.getElementById('btn-launch-term');
     const btnAudio = doc.getElementById('btn-audio-monitor');
     let termOut = null;
+    let termInput = null;
     if (termPanel && !termPanel.firstChild) {
       termPanel.appendChild(el(doc, 'div', 'AlienTerm (dom=4, --caps none)', 'v2-modal-title'));
       termOut = el(doc, 'div', null, 'v2-term-out');
@@ -820,6 +960,7 @@ export class DesktopV2Shell {
       inp.className = 'v2-term-input';
       inp.setAttribute('aria-label', 'AlienTerm command');
       inp.placeholder = 'help | whoami | eval (+ 20 22)';
+      termInput = inp;
       const runBtn = el(doc, 'button', 'Run', 'v2-btn-confirm');
       const execInput = () => {
         const v = inp.value;
@@ -844,6 +985,7 @@ export class DesktopV2Shell {
       audioPanel,
       termPanel,
       termOut,
+      termInput,
     };
     if (audioPanel && !this.audioMonitorUi) {
       this.audioMonitorUi = mountAudioMonitorPanel(audioPanel, {
@@ -854,6 +996,23 @@ export class DesktopV2Shell {
           this._syncAudioMonitorUi();
         },
       });
+      const ctrlRow = el(doc, 'div', null, 'v2-modal-actions');
+      const btnMicStart = el(doc, 'button', 'Start Mic', 'v2-btn-confirm');
+      const btnMicStop = el(doc, 'button', 'Stop Mic', 'v2-btn-cancel');
+      btnMicStart.addEventListener('click', () => {
+        if (this.shim?.locked || this.shim?.halted || this.shim?.framedRo) return;
+        const snap = this.queryKernelPermitSnapshot(SENSOR_MIC);
+        if (snap.capGranted && snap.root15Ok && snap.permitValid === 1) {
+          void this.startSensorSlot(SENSOR_MIC);
+        } else {
+          if (!this.shim.appWindows.has('alien-pic')) this.shim.launchApp('alien-pic');
+          this.shim.openOverlay('consent_mic', 0);
+        }
+      });
+      btnMicStop.addEventListener('click', () => { void this.stopSensorSlot(SENSOR_MIC, 'user_stop'); });
+      ctrlRow.appendChild(btnMicStart);
+      ctrlRow.appendChild(btnMicStop);
+      audioPanel.appendChild(ctrlRow);
     }
     if (this._dom.btnPaste) {
       this._dom.btnPaste.addEventListener('click', () => { this._openPasteModal(); });

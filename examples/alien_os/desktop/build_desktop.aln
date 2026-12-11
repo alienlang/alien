@@ -105,11 +105,15 @@
           "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
           "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
           "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
-          "  (let* ((a (app/term-app-new w h))\n"
-          "         (r1 (port-exec 4 (fx+ (app/termapp-w a) (app/termapp-h a))))\n"
+          "  (let* ((a0 (app/term-app-new w h))\n"
+          "         (a1 (app/term-app-exec a0 \"eval (+ 20 22)\"))\n"
+          "         (r1 (port-exec 4 (fx+ (app/termapp-w a1) (len (app/termapp-status a1)))))\n"
           "         (r2 (port-read r1)))\n"
           "    (port-wait r2)))\n"
-          "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"))
+          "(def worker-eval-check ((x i64) (y i64)) -> i64\n"
+          "  (len (app/term-eval-sexp (cat \"(+ \" (str x) \" \" (str y) \")\"))))\n"
+          "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+          "(export-c \"worker_eval_check\" worker-eval-check ((x i64) (y i64)) -> i64)\n"))
     (t
      (cat "(import " app-mod " :as app)\n"
           "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
