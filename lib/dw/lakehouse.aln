@@ -59,6 +59,30 @@
       ((and (fx< (fx+ i 1) n) (fx= (byte k i) 47) (fx= (byte k (fx+ i 1)) 47)) nil)
       (t (s3-key-scan k (fx+ i 1) n))))
 
+  ;; True iff byte b is a safe visible host byte for HTTP Host header (ASCII 33..126, no '/', '?', '#', '@', '\').
+  (def- s3-host-byte-p ((b i64)) -> bool
+    (and (fx>= b 33) (fx<= b 126) (not (fx= b 47)) (not (fx= b 63)) (not (fx= b 35)) (not (fx= b 64)) (not (fx= b 92))))
+
+  ;; Check s[i..n) satisfies s3-host-byte-p.
+  (def- s3-host-scan ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (s3-host-byte-p (byte s i)) (s3-host-scan s (fx+ i 1) n))))
+
+  ;; True iff s is a safe non-empty S3 host string (prevents CRLF / HTTP header injection in Host header).
+  (def- s3-host-valid-p ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 255) (s3-host-scan s 0 n))))
+
+  ;; True iff byte b is safe in SigV4 region or access-key header tokens (ASCII 33..126, no '/', ',', '\').
+  (def- s3-tok-byte-p ((b i64)) -> bool
+    (and (fx>= b 33) (fx<= b 126) (not (fx= b 44)) (not (fx= b 47)) (not (fx= b 92))))
+
+  ;; Check s[i..n) satisfies s3-tok-byte-p.
+  (def- s3-tok-scan ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (s3-tok-byte-p (byte s i)) (s3-tok-scan s (fx+ i 1) n))))
+
+  ;; True iff s is a safe non-empty SigV4 credential/region token (prevents CRLF / Authorization header injection).
+  (def- s3-tok-valid-p ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 128) (s3-tok-scan s 0 n))))
+
   ;; Fail-closed S3 bucket/key validator (rejects empty, leading '/', '..', '//', > 512 B, or control chars!).
   (def dw-s3-valid-key-p ((k str)) -> bool
     (let ((n (len k)))
@@ -174,7 +198,7 @@
     (let ((elapsed-ns (fx- (sys-time-ns) (dws3config-mono-base-ns cfg))))
       (fx+ (dws3config-epoch-base-s cfg) (if (fx> elapsed-ns 0) (fx/ elapsed-ns 1000000000) 0))))
 
-  ;; Convert valid ISO-8601 `YYYYMMDDTHHMMSSZ` back to Unix UTC epoch seconds (returns -1 if malformed!).
+  ;; Convert valid ISO-8601 `YYYYMMDDTHHMMSSZ` back to Unix UTC epoch seconds (returns -1 if malformed or invalid calendar date).
   (def- amz-date->epoch-s ((d str)) -> i64
     (if (or (not (fx= (len d) 16)) (not (fx= (byte d 8) 84)) (not (fx= (byte d 15) 90)))
       -1
@@ -192,8 +216,9 @@
                  (m-adj (if (fx> mo 2) (fx- mo 3) (fx+ mo 9)))
                  (doy (fx+ (fx/ (fx+ (fx* 153 m-adj) 2) 5) (fx- dd 1)))
                  (doe (fx+ (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100)) doy))
-                 (days (fx- (fx+ (fx* era 146097) doe) 719468)))
-            (fx+ (fx* days 86400) (fx+ (fx* hh 3600) (fx+ (fx* mm 60) ss))))))))
+                 (days (fx- (fx+ (fx* era 146097) doe) 719468))
+                 (ep (fx+ (fx* days 86400) (fx+ (fx* hh 3600) (fx+ (fx* mm 60) ss)))))
+            (if (equal (dw-s3-epoch-to-amz-date ep) d) ep -1))))))
 
   ;; Validate ISO-8601 basic x-amz-date format (`YYYYMMDDTHHMMSSZ` with strict range checks on every field!).
   (def dw-s3-valid-amz-date-p ((d str)) -> bool
@@ -416,6 +441,11 @@
     (cond
       ((or (not (dw-s3-valid-key-p (dws3config-bucket cfg))) (not (dw-s3-valid-key-p key)))
        (res/Err (s/DwErrInvalidArg "invalid S3 bucket or object key")))
+      ((or (not (s3-host-valid-p (dws3config-host cfg)))
+           (fx< (dws3config-port cfg) 1) (fx> (dws3config-port cfg) 65535)
+           (not (s3-tok-valid-p (dws3config-region cfg)))
+           (not (s3-tok-valid-p (dws3config-access-key cfg))))
+       (res/Err (s/DwErrInvalidArg "invalid S3 host, port, region, or access-key")))
       ((fx< (len (dws3config-secret-key cfg)) 16)
        (res/Err (s/DwErrInvalidArg "S3 secret-key must be >= 16 bytes")))
       (t
@@ -461,9 +491,9 @@
          (t (res/Err (s/DwErrIo (cat "S3 GET failed with HTTP " (str (car pr))))))))))
 
   ;; GET inclusive byte range [lo..hi] from S3-compatible store (`Range: bytes=lo-hi`).
-  ;; Verifies exact returned length on 206 Partial Content, and slices safely if server returns full 200 OK!
+  ;; Rejects ranges exceeding the 64 MiB response cap or 61-bit slice bounds before arithmetic.
   (def dw-s3-get-range ((cfg DwS3Config) (key str) (lo i64) (hi i64)) -> (res/Result str s/DwErr) !io
-    (if (or (fx< lo 0) (fx< hi lo))
+    (if (or (fx< lo 0) (fx< hi lo) (fx>= hi 1152921504606846975) (fx> (fx- hi lo) 67108863))
       (res/Err (s/DwErrInvalidArg "invalid S3 byte range"))
       (let ((want (fx+ (fx- hi lo) 1)))
         (match (s3-exec-req cfg "GET" key (cat "\r\nRange: bytes=" (str lo) "-" (str hi)) "" lo hi)
@@ -539,8 +569,10 @@
                 (sp1 (bytes-find-byte rline 0 32))
                 (sp2 (if (fx> sp1 0) (bytes-find-byte rline (fx+ sp1 1) 32) -1))
                 (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
-           (if (or (fx<= sp1 0) (fx<= sp2 sp1))
-             (let* ((rb (s3-resp 400 "Bad Request" "bad line"))
+           (if (or (fx<= sp1 0) (fx<= sp2 sp1) (not (fields-ok-p buf hstart hend))
+                   (fx> (hdr-count buf hstart hend "content-length" 0) 1)
+                   (fx> (hdr-count buf hstart hend "transfer-encoding" 0) 0))
+             (let* ((rb (s3-resp 400 "Bad Request" "bad request framing"))
                     (_w (tcp-write-all cfd rb 0 (len rb) dl)))
                store)
              (let* ((meth (sub rline 0 sp1))

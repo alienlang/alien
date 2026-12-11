@@ -705,19 +705,24 @@
               ((s1 !f64-vec) (coarse-run s ix q lut kk bo pb ei eu)))
          (emit-ids-next ix qs k kk bo pb i 0 s1 ei eu out)))))
 
+  ;; Overflow-safe lane count for an nq x k batch result (clamps above 33,554,432 to 33,554,433 so allocation fails cleanly).
+  (def- compact-batch-lanes ((nq i64) (k i64)) -> i64
+    (if (and (fx> nq 0) (fx> k (fx/ 33554432 nq))) 33554433 (fx* nq k)))
+
   ;; Pure batch quantized search (--caps none): nq*k external ids, row-major and -1 padded.
   (def compact-search-batch ((ix CompactVecIndex) (qs (vec f32-vec)) (k i64)) -> i64-vec
     (let* ((kk0 (imax 0 k))
            (nq (len qs))
+           (lanes (compact-batch-lanes nq kk0))
            (live-n (compact-count ix)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= live-n 0)) (i64-vec-make (fx* nq kk0) -1)
+      (if (or (fx= kk0 0) (fx= nq 0) (fx= live-n 0)) (i64-vec-make lanes -1)
         (let* ((kk (imin kk0 live-n))
                (nl (compactvecindex-nlist ix))
                (np (compactvecindex-nprobe ix))
                (bo (beam-off-for nl)))
           (batch-search-loop ix qs kk0 kk bo (probe-off-for nl kk) 0
             (compact-f64-zeros (scratch-len-for nl kk np))
-            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make lanes -1))))))
 
   ;; Emit top-r candidate positions from sorted coarse beam at bo into out[i*r..], then continue coarse batch loop.
   (def- emit-pos-next ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64) (rr i64) (bo i64) (pb i64) (i i64) (j i64)
@@ -745,15 +750,16 @@
   (def compact-coarse-batch ((ix CompactVecIndex) (qs (vec f32-vec)) (r i64)) -> i32-vec
     (let* ((r0 (imax 0 r))
            (nq (len qs))
+           (lanes (compact-batch-lanes nq r0))
            (live-n (compact-count ix)))
-      (if (or (fx= r0 0) (fx= nq 0) (fx= live-n 0)) (i32-vec-make (fx* nq r0) -1)
+      (if (or (fx= r0 0) (fx= nq 0) (fx= live-n 0)) (i32-vec-make lanes -1)
         (let* ((rr (imin r0 live-n))
                (nl (compactvecindex-nlist ix))
                (np (compactvecindex-nprobe ix))
                (bo (beam-off-for nl)))
           (coarse-batch-loop ix qs r0 rr bo (probe-off-for nl rr) 0
             (compact-f64-zeros (scratch-len-for nl rr np))
-            (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (fx* nq r0) -1))))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make lanes -1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Binary serialization (AV1M v1 + CRC32C, fail-closed)
@@ -838,16 +844,24 @@
         (res/Err (corrupt "bad header"))
         (decode-body b mc mode-c dim n nl np rr nd))))
 
+  ;; True when every lane of v[i..n) is finite and >= 0.0 (valid SQ step scale).
+  (def- nonneg-finite-f32-p ((v f32-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((x (f32-vec-ref v i)))
+        (and (f64= (f64- x x) 0.0) (or (f64> x 0.0) (f64= x 0.0)) (nonneg-finite-f32-p v (fx+ i 1) n)))))
+
   ;; Decode and validate AV1M v1 payload sections after header checks.
   (def- decode-body ((b str) (mc i64) (mode-c i64) (dim i64) (n i64) (nl i64) (np i64) (rr i64) (nd i64))
       -> (res/Result CompactVecIndex dbt/DbErr)
     (let* ((cb (compact-code-bytes mode-c dim))
            (rw (compact-row-width dim))
+           (cent-lanes (fx* nl rw))
            (sq-lo-n (if (fx> mode-c 0) dim 0))
            (sq-st-n (if (fx> mode-c 0) dim 0))
            (del-n (if (fx> nd 0) n 0))
            (o1 76)
-           (o2 (fx+ o1 (fx* 4 (fx* nl rw))))
+           (o2 (fx+ o1 (fx* 4 cent-lanes)))
            (o3 (fx+ o2 (fx* 8 (fx+ nl 1))))
            (o4 (fx+ o3 (fx* 8 n)))
            (o5 (fx+ o4 (fx* 4 n)))
@@ -855,16 +869,22 @@
            (o7 (fx+ o6 (fx* 4 sq-lo-n)))
            (o8 (fx+ o7 (fx* 4 sq-st-n)))
            (o9 (fx+ o8 del-n)))
-      (if (not (fx= o9 (len b))) (res/Err (corrupt "bad length"))
-        (let* ((offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
+      (if (or (fx> cent-lanes 33554432) (not (fx= o9 (len b))))
+        (res/Err (corrupt "bad length"))
+        (let* ((cents (bytes-to-f32-vec b o1 cent-lanes))
+               (offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
                (ids (bytes-to-i64-vec b o3 n))
                (drows (bytes-to-i32-vec b o4 n))
+               (sq-lo (bytes-to-f32-vec b o6 sq-lo-n))
+               (sq-st (bytes-to-f32-vec b o7 sq-st-n))
                (del (u8-slice b o8 o9)))
           (cond
+            ((not (finite-vec-p cents)) (res/Err (corrupt "non-finite centroid lane")))
+            ((and (fx> sq-lo-n 0) (not (finite-vec-p sq-lo))) (res/Err (corrupt "non-finite sq-lo lane")))
+            ((and (fx> sq-st-n 0) (not (nonneg-finite-f32-p sq-st 0 sq-st-n))) (res/Err (corrupt "invalid sq-step lane")))
             ((not (and (fix-lanes-p offs 0) (offs-ok offs 0 nl n))) (res/Err (corrupt "bad list offsets")))
             ((not (fix-lanes-p ids 0)) (res/Err (corrupt "external id outside 61-bit range")))
             ((not (rows-ok drows 0 n)) (res/Err (corrupt "disk row out of range")))
             ((and (fx> nd 0) (not (fx= (del-count-ok del 0 n 0) nd))) (res/Err (corrupt "bad tombstone count")))
             (t (res/Ok (make-compactvecindex (metric-of mc) mc (mode-of mode-c) mode-c dim cb n nl np rr rw
-                         (bytes-to-f32-vec b o1 (fx* nl rw)) offs ids drows (u8-slice b o5 o6)
-                         (bytes-to-f32-vec b o6 sq-lo-n) (bytes-to-f32-vec b o7 sq-st-n) nd del)))))))))
+                         cents offs ids drows (u8-slice b o5 o6) sq-lo sq-st nd del)))))))))

@@ -147,8 +147,17 @@
   ;; Encode signed i64 as 8B LE string.
   (def- i64->le8 ((v i64)) -> str (bytes-from-tvec (i64-vec-make 1 v) 0 1))
 
-  ;; Decode signed i64 from 8B LE slice at offset `off`.
-  (def- le8->i64 ((bs str) (off i64)) -> i64 (i64-vec-ref (bytes-to-i64-vec bs off 1) 0))
+  ;; Decode signed i64 from 8B LE slice at offset `off`, returning nil if outside 61-bit signed fixnum range.
+  (def- le8->i64-opt ((bs str) (off i64)) -> (? i64)
+    (let ((v (i64-vec-ref (bytes-to-i64-vec bs off 1) 0)))
+      (if (fixnump v) v nil)))
+
+  ;; Checked 61-bit signed fixnum addition returning nil on overflow.
+  (def- safe-i61-add ((a i64) (b i64)) -> (? i64)
+    (cond
+      ((and (fx> b 0) (fx> a (fx- (s/DW-I61-MAX) b))) nil)
+      ((and (fx< b 0) (fx< a (fx- (s/DW-I61-MIN) b))) nil)
+      (t (fx+ a b))))
 
   ;; Encode f64 as 8B IEEE-754 LE string.
   (def- f64->le8 ((v f64)) -> str (bytes-from-tvec (s/dw-make-f64-vec-mut 1 v) 0 1))
@@ -178,16 +187,19 @@
       ((fx= op (ALNX-OP-STOP))
        (let ((_w (alnx-send-frame cfd 0 "OK" dl))) (cons t t)))
       ((and (fx= op (ALNX-OP-Q1)) (fx= (len pay) 32))
-       (let* ((tlo (le8->i64 pay 0))
-              (thi (le8->i64 pay 8))
-              (req (le8->i64 pay 16))
-              (mina (le8->f64 pay 24))
-              (r (dex/dw-dist-q1-one-shard sh tlo thi req mina))
-              (resp (bytes-concat (list (i64->le8 (dex/dwdistq1res-cnt r))
-                                        (f64->le8 (dex/dwdistq1res-sum-amt r))
-                                        (i64->le8 (dex/dwdistq1res-sum-qty r)))))
-              (_w (alnx-send-frame cfd 0 resp dl)))
-         (cons nil t)))
+       (let ((tlo (le8->i64-opt pay 0))
+             (thi (le8->i64-opt pay 8))
+             (req (le8->i64-opt pay 16))
+             (mina (le8->f64 pay 24)))
+         (if (or (null tlo) (null thi) (null req))
+           (let ((_w (alnx-send-frame cfd 255 "Q1 integer argument outside 61-bit fixnum range" dl)))
+             (cons nil nil))
+           (let* ((r (dex/dw-dist-q1-one-shard sh tlo thi req mina))
+                  (resp (bytes-concat (list (i64->le8 (dex/dwdistq1res-cnt r))
+                                            (f64->le8 (dex/dwdistq1res-sum-amt r))
+                                            (i64->le8 (dex/dwdistq1res-sum-qty r)))))
+                  (_w (alnx-send-frame cfd 0 resp dl)))
+             (cons nil t)))))
       ((fx= op (ALNX-OP-FLIGHT-GET))
        (let ((_w (alnx-send-frame cfd 0 flight-ipc dl))) (cons nil t)))
       (t (let ((_w (alnx-send-frame cfd 255 "unknown ALNX1 opcode" dl))) (cons nil nil)))))
@@ -355,8 +367,12 @@
         ((res/Ok fr)
          (if (or (not (fx= (car fr) 0)) (not (fx= (len (cdr fr)) 24)))
            (res/Err (s/DwErrIo (cat "ALNX1 Q1 RPC error: " (clip-err (cdr fr)))))
-           (let ((p (cdr fr)))
-             (res/Ok (dex/make-dwdistq1res (le8->i64 p 0) (le8->f64 p 8) (le8->i64 p 16) 1 0))))))))
+           (let* ((p (cdr fr))
+                  (rcnt (le8->i64-opt p 0))
+                  (rsq (le8->i64-opt p 16)))
+             (if (or (null rcnt) (null rsq) (fx< rcnt 0))
+               (res/Err (s/DwErrCorrupt "ALNX1 Q1 reply contains invalid or non-fixnum integer"))
+               (res/Ok (dex/make-dwdistq1res rcnt (le8->f64 p 8) rsq 1 0)))))))))
 
   ;; Fetch a real Apache Arrow IPC stream over kernel TCP from a worker endpoint and decode to DwTable.
   (def dw-net-rpc-flight-get ((wh DwNetWorkerHandle) (tname str)) -> (res/Result c/DwTable s/DwErr) !io
@@ -398,10 +414,15 @@
                     ((res/Err e)
                      (net-q1-drain (fx- rem 1) req-tag dl-ns cnt sa sq ns (if (null first-err) e first-err)))
                     ((res/Ok r)
-                     (net-q1-drain (fx- rem 1) req-tag dl-ns (fx+ cnt (dex/dwdistq1res-cnt r))
-                                   (f64+ sa (dex/dwdistq1res-sum-amt r))
-                                   (fx+ sq (dex/dwdistq1res-sum-qty r))
-                                   (fx+ ns (dex/dwdistq1res-nodes-scanned r)) first-err)))))))))))
+                     (let ((ncnt (safe-i61-add cnt (dex/dwdistq1res-cnt r)))
+                           (nsq (safe-i61-add sq (dex/dwdistq1res-sum-qty r))))
+                       (if (or (null ncnt) (null nsq))
+                         (net-q1-drain (fx- rem 1) req-tag dl-ns cnt sa sq ns
+                                       (if (null first-err) (s/DwErrOverflow "dw-net-cluster-q1: 61-bit integer overflow") first-err))
+                         (net-q1-drain (fx- rem 1) req-tag dl-ns ncnt
+                                       (f64+ sa (dex/dwdistq1res-sum-amt r))
+                                       nsq
+                                       (fx+ ns (dex/dwdistq1res-nodes-scanned r)) first-err)))))))))))))
 
   ;; Execute distributed Q1 across P independent TCP worker endpoints in parallel with tagged deadline drain.
   (def dw-net-cluster-q1 ((ws (pvec DwNetWorkerHandle)) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64))
@@ -419,20 +440,29 @@
   ;; 2. Apache Iceberg v2 On-Disk Table Interop (Atomic Writes + Multi-File Merge)
   ;; ---------------------------------------------------------------------------
 
-  ;; Safely create directory if absent, mapping errors to DwErrIo via res/from-try + xa-try.
+  ;; Safely create directory if absent, checking both exception and boolean return status.
   (def- safe-mkdir ((p str)) -> (res/Result bool s/DwErr) (!fs !try)
     (if (not (null (sys-stat p)))
       (res/Ok t)
       (match (res/from-try (xa-try (lambda () -> bool (sys-mkdir p))))
-        ((res/Ok _) (res/Ok t))
+        ((res/Ok ok)
+         (if (or ok (not (null (sys-stat p))))
+           (res/Ok t)
+           (res/Err (s/DwErrIo (cat "mkdir failed on " p)))))
         ((res/Err msg) (res/Err (s/DwErrIo (cat "mkdir failed on " p ": " msg)))))))
 
-  ;; Atomically write bytes to `path` via unique temp file + `sys-rename`, catching I/O errors cleanly.
+  ;; Atomically write bytes to `path` via unique temp file + `sys-rename`, checking return status and cleaning up on failure.
   (def- safe-write-atomic ((path str) (data str)) -> (res/Result bool s/DwErr) (!io !fs !try)
     (let ((tmp (cat path "." (str (sys-time-ns)) ".tmp")))
       (match (res/from-try (xa-try (lambda () -> bool (let ((_w (write-file tmp data))) (sys-rename tmp path)))))
-        ((res/Ok _) (res/Ok t))
-        ((res/Err msg) (res/Err (s/DwErrIo (cat "atomic write failed on " path ": " msg)))))))
+        ((res/Ok ok)
+         (if ok
+           (res/Ok t)
+           (let ((_u (xa-try (lambda () (sys-unlink tmp)))))
+             (res/Err (s/DwErrIo (cat "atomic rename failed on " path))))))
+        ((res/Err msg)
+         (let ((_u (xa-try (lambda () (sys-unlink tmp)))))
+           (res/Err (s/DwErrIo (cat "atomic write failed on " path ": " msg))))))))
 
   ;; Return lstat st_mode (>= 0), -1 if absent, or DwErrIo on error.
   (def- lstat-mode ((p str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
