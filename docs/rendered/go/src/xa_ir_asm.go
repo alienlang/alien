@@ -1308,21 +1308,18 @@ func xaRtActShaKList() any {
 }
 
 // Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
-// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+// Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
+// xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
+// Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
 func xaRtActEmitShaniGroupOnto(g any, acc any) any {
 	m0 := (3 + (g & 3))
 	m1 := (3 + ((g + 1) & 3))
 	m3 := (3 + ((g + 3) & 3))
 	koff := (g * 16)
-	a1 := func() any { if (g < 4) { return xaAsm(acc, movdquXm(m0, 6, koff), pshufbXx(m0, 8)) }; return acc }()
-	a2 := xaAsm(a1, movdquXm(0, 8, koff), padddXx(0, m0), sha256rnds2Xx(2, 1))
+	a2 := func() any { if (g < 4) { return xaAsm(acc, movdqaXx(0, (11 + g)), padddXx(0, m0), sha256rnds2Xx(2, 1), pshufdXxi(0, 0, 14)) }; return xaAsm(acc, movdquXm(0, 8, koff), padddXx(0, m0), sha256rnds2Xx(2, 1), pshufdXxi(0, 0, 14)) }()
 	a3 := func() any { if ((g >= 3) && (g <= 14)) { return xaAsm(a2, movdqaXx(7, m0), palignrXxi(7, m3, 4), padddXx(m1, 7), sha256msg2Xx(m1, m0)) }; return a2 }()
-	a4 := xaAsm(a3, pshufdXxi(0, 0, 14), sha256rnds2Xx(1, 2))
-	if ((g >= 1) && (g <= 12)) {
-		return xaAsm(a4, sha256msg1Xx(m3, m0))
-	} else {
-		return a4
-	}
+	a4 := func() any { if ((g >= 1) && (g <= 12)) { return xaAsm(a3, sha256msg1Xx(m3, m0)) }; return a3 }()
+	return xaAsm(a4, sha256rnds2Xx(1, 2))
 }
 
 // Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
@@ -1334,10 +1331,23 @@ func xaRtActEmitShaniGroupsLoop(g any, acc any) any {
 	}
 }
 
-// Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
-// Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+// Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
+// saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
+// and accumulates back into xmm1/xmm2. Preserves GPRs, xmm8, and xmm11..xmm14; clobbers xmm0, xmm3..7, xmm9..10.
 func xaRtActEmitShani64roundsOnto(acc any) any {
-	__th_1 := xaAsm(acc, movdqaXx(9, 1), movdqaXx(10, 2))
+	__th_1 := xaAsm(
+		acc,
+		movdquXm(3, 6, 0),
+		movdquXm(4, 6, 16),
+		movdquXm(5, 6, 32),
+		movdquXm(6, 6, 48),
+		pshufbXx(3, 8),
+		pshufbXx(4, 8),
+		pshufbXx(5, 8),
+		pshufbXx(6, 8),
+		movdqaXx(9, 1),
+		movdqaXx(10, 2),
+	)
 	__th_2 := xaRtActEmitShaniGroupsLoop(0, __th_1)
 	__th_3 := xaOp2("paddd-xx", 1, 9, __th_2)
 	return xaOp2("paddd-xx", 2, 10, __th_3)
@@ -1454,8 +1464,8 @@ func xaRtCrc32cDetectOnto(acc any) any {
 		cmpRi(10, 402653184),
 		jcc("ne", ".Lrt_sse42_store"),
 		movRrip(8, "rt_has_sse42"),
-		cmpRi(8, 4),
-		jcc("e", ".Lrt_sse42_store"),
+		testRi(8, 8),
+		jcc("ne", ".Lrt_sse42_cap3_sticky"),
 		movRrip(8, "rt_cli_envp"),
 		cmpRi(8, 0),
 		jcc("e", ".Lrt_sse42_vpchk"),
@@ -1512,6 +1522,9 @@ func xaRtCrc32cDetectOnto(acc any) any {
 		label(".Lrt_sse42_novp"),
 		pop(3),
 		movRi(0, 3),
+		jmp(".Lrt_sse42_store"),
+		label(".Lrt_sse42_cap3_sticky"),
+		movRi(0, 11),
 		label(".Lrt_sse42_store"),
 		movRipr("rt_has_sse42", 0),
 		ret(),

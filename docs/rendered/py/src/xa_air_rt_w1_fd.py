@@ -1086,7 +1086,7 @@ def xa_air_rt_w1f_crc32c_raw_routine():
             ],
             [
                 sym("if"),
-                [sym("or"), [sym("=="), sym("f"), 0], [sym("=="), sym("f"), 4]],
+                [sym("=="), [sym("and"), sym("f"), 3], 0],
                 [sym("set!"), sym("f"), [sym("call"), "rt_crc32c_hw", 0, 0, -1]]
             ],
             [

@@ -1083,7 +1083,7 @@ fun xaAirRtW1fCrc32cRawRoutine(): Any? {
             ),
             listOf(
                 "if",
-                listOf("or", listOf("==", "f", 0L), listOf("==", "f", 4L)),
+                listOf("==", listOf("and", "f", 3L), 0L),
                 listOf("set!", "f", listOf("call", "rt_crc32c_hw", 0L, 0L, -1L))
             ),
             listOf(
