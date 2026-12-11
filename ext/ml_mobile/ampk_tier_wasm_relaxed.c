@@ -18,6 +18,7 @@ const ampk_tier ampk_tier_wasm_relaxed = {
     ampk_dot_q8_0_l1_a8_32_wasm,
     ampk_dot_q8_0_l1_mt_a8_32_wasm,
     ampk_dot_q4_0_l1_a8_32_wasm_relaxed,
+    ampk_dot_q4_0_l1_mt_a8_32_wasm_relaxed,
     ampk_dot_q8_0_l2_a8_32_wasm,
     ampk_dot_q4_0_l2_a8_32_wasm_relaxed,
     ampk_dot_q4_k_a8_256_wasm_relaxed,

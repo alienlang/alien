@@ -252,11 +252,40 @@
         (progn (print (cat "[INFO] component wasm32 " (cat (car c) (cat ": " (cat (str sz) " bytes (stripped .wasm)")))))
                (report-wasm-comps cl wld (cdr cs) dir (fx+ idx 20)))))))
 
-;; Link one wasm32 module with explicit exports; returns stripped byte size or -1.
-(def- link-wasm-mod ((wld str) (objs (list str)) (exps (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+;; Read unsigned LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).
+(def- wasm-uleb ((bs str) (pos i64) (lim i64) (acc i64) (sh i64)) -> (pair i64 i64)
+  (if (or (fx>= pos lim) (fx> sh 28))
+    (cons -1 pos)
+    (let* ((b (byte bs pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0) (cons v (fx+ pos 1)) (wasm-uleb bs (fx+ pos 1) lim v (fx+ sh 7))))))
+
+;; Count declared imports in a Wasm v1 binary (0 when Import section 2 is absent, -1 on malformed).
+(def- wasm-import-count ((bs str)) -> i64
+  (let ((n (len bs)))
+    (if (or (fx< n 8) (not (fx= (byte bs 0) 0)) (not (fx= (byte bs 1) 97))
+            (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109)))
+      -1
+      (wasm-imp-walk bs 8 n))))
+
+;; Walk top-level Wasm sections looking for Import section (id == 2).
+(def- wasm-imp-walk ((bs str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    0
+    (let* ((id (byte bs pos)) (szr (wasm-uleb bs (fx+ pos 1) n 0 0)) (sz (car szr)) (p1 (cdr szr)))
+      (cond
+        ((or (fx< sz 0) (fx> (fx+ p1 sz) n)) -1)
+        ((fx= id 2) (car (wasm-uleb bs p1 (fx+ p1 sz) 0 0)))
+        (t (wasm-imp-walk bs (fx+ p1 sz) n))))))
+
+;; Link one wasm32 module with explicit exports and verify exact import count; returns stripped byte size or -1.
+(def- link-wasm-mod ((wld str) (objs (list str)) (exps (list str)) (out str) (want-imps i64)) -> i64 (!io !fs-ro !exec)
   (let ((l (sh/exec-cmd (cons wld (append (list "--no-entry" "--strip-all") (append exps (append (list "-o" out) objs)))) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out))
-      (len (read-file out))
+      (let* ((bs (read-file out)) (ic (wasm-import-count bs)))
+        (if (fx= ic want-imps)
+          (len bs)
+          (progn (print-err (cat "[FAIL] size_report wasm32 import audit "
+                                 (cat out (cat ": got " (cat (str ic) (cat " imports, want " (str want-imps))))))) -1)))
       (progn (print-err (cat "[FAIL] size_report wasm32 link " (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Section 7.11 real WebAssembly browser (SIMD128 & Relaxed-SIMD + loader) and WASI footprint gates across text
@@ -325,12 +354,13 @@
 ;; One wasm32 profile module: its units, whether it is the relaxed-SIMD build, exports, name and object index.
 (struct WSpec (us (list (pair str str))) (rel bool) (exps (list str)) (name str) (idx i64))
 
-;; Compile and link each wasm profile spec; sizes in order (-1 on failure).
+;; Compile and link each wasm profile spec (browser=0 imports, wasi=2 imports); sizes in order (-1 on failure).
 (def- wasm-profile-sizes ((cl str) (wld str) (dir str) (specs (list WSpec)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec)
   (if (null specs)
     (reverse acc)
     (let* ((sp (car specs)) (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) dir (wspec-idx sp) nil))
-           (sz (if (null objs) -1 (link-wasm-mod wld objs (wspec-exps sp) (cat dir (cat "/ampk_" (cat (wspec-name sp) ".wasm")))))))
+           (wimp (if (s/starts-with (wspec-name sp) "wasi_") 2 0))
+           (sz (if (null objs) -1 (link-wasm-mod wld objs (wspec-exps sp) (cat dir (cat "/ampk_" (cat (wspec-name sp) ".wasm"))) wimp))))
       (wasm-profile-sizes cl wld dir (cdr specs) (cons sz acc)))))
 
 ;; Element i of a fixnum list.

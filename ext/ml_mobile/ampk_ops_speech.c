@@ -15,9 +15,24 @@
 #define AMPK_SP_COLD
 #endif
 
-/* Shared noinline math wrappers so sigmoid/tanh emit once instead of duplicating across ops. */
-AMPK_SP_COLD static float sp_sigmoid(float x) { return ampk_sigmoid_f32(x); }
-AMPK_SP_COLD static float sp_tanh(float x) { return ampk_tanh_f32(x); }
+/* Shared noinline math wrappers so exp/sigmoid/tanh emit once instead of duplicating across ops. */
+AMPK_SP_COLD static float sp_exp(float x) { return ampk_exp_f32(x); }
+AMPK_SP_COLD static float sp_sigmoid(float x) {
+    uint32_t ux = ampk_f32_bits(x);
+    if ((ux & 0x7FFFFFFFu) > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
+    float e = sp_exp(ampk_bits_f32(ux | 0x80000000u));
+    return (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+}
+AMPK_SP_COLD static float sp_tanh(float x) {
+    uint32_t ux = ampk_f32_bits(x);
+    if ((ux & 0x7FFFFFFFu) > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
+    float ax = ampk_bits_f32(ux & 0x7FFFFFFFu);
+    if (ax >= 9.0109138f) return (ux & 0x80000000u) ? -1.0f : 1.0f;
+    if (ax == 0.0f) return x;
+    float e2 = sp_exp(-2.0f * ax);
+    float r = (1.0f - e2) / (1.0f + e2);
+    return (ux & 0x80000000u) ? -r : r;
+}
 AMPK_SP_COLD static float sp_sqrt(float x) { return ampk_sqrt_f32(x); }
 AMPK_SP_COLD static float sp_log10(float x) { return ampk_log10_f32(x); }
 
