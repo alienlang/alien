@@ -191,36 +191,45 @@
     (if (or (fx>= i n) (esc-byte? (byte v i) attr?)) i (esc-end v (fx+ i 1) n attr?)))
 
   ;; Appends v[i..n) escaped for a double-quoted attribute value (& " < >) or text (& < >), plus U+00A0 as &nbsp;,
-  ;; copying unescaped runs as slices and stopping past the 64 MiB output ceiling.
-  (def- push-esc ((sb !strbuf) (v str) (i i64) (n i64) (attr? bool)) -> !strbuf
-    (if (or (fx>= i n) (fx> (strbuf-len sb) 67108864)) sb
+  ;; copying unescaped runs as slices and stopping immediately once output exceeds cap bytes.
+  (def- push-esc ((sb !strbuf) (v str) (i i64) (n i64) (attr? bool) (cap i64)) -> !strbuf
+    (if (or (fx>= i n) (fx> (strbuf-len sb) cap)) sb
       (let* ((j (esc-end v i n attr?))
-             ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb v i j) sb)))
-        (if (fx>= j n) sb1
-          (let* ((b (byte v j)) (e (esc-of b attr?)))
-            (cond
-              ((fx> (len e) 0) (push-esc (strbuf-push-str! sb1 e) v (fx+ j 1) n attr?))
-              ((and (fx< (fx+ j 1) n) (fx= (byte v (fx+ j 1)) 160)) (push-esc (strbuf-push-str! sb1 "&nbsp;") v (fx+ j 2) n attr?))
-              (t (push-esc (strbuf-push-byte! sb1 b) v (fx+ j 1) n attr?))))))))
+             (room (fx- cap (strbuf-len sb)))
+             (run (fx- j i)))
+        (if (fx> run room)
+          (strbuf-push-slice! sb v i (fx+ i (fx+ room 1)))
+          (let (((sb1 !strbuf) (if (fx> run 0) (strbuf-push-slice! sb v i j) sb)))
+            (if (fx>= j n) sb1
+              (let* ((b (byte v j)) (e (esc-of b attr?)))
+                (cond
+                  ((fx> (len e) 0) (push-esc (strbuf-push-str! sb1 e) v (fx+ j 1) n attr? cap))
+                  ((and (fx< (fx+ j 1) n) (fx= (byte v (fx+ j 1)) 160)) (push-esc (strbuf-push-str! sb1 "&nbsp;") v (fx+ j 2) n attr? cap))
+                  (t (push-esc (strbuf-push-byte! sb1 b) v (fx+ j 1) n attr? cap))))))))))
 
   ;; Appends the surviving attributes of the c records at r: not on*, allowlisted, and URL values with a safe scheme.
-  (def- push-attrs ((sb !strbuf) (z San) (r i64) (c i64)) -> !strbuf
-    (if (fx<= c 0) sb
+  (def- push-attrs ((sb !strbuf) (z San) (r i64) (c i64) (cap i64)) -> !strbuf
+    (if (or (fx<= c 0) (fx> (strbuf-len sb) cap)) sb
       (let* ((m (san-m z)) (nx (src-of z (i64-vec-ref m r))) (na (i64-vec-ref m (fx+ r 1))) (nb (i64-vec-ref m (fx+ r 2)))
              (vx (src-of z (i64-vec-ref m (fx+ r 3)))) (va (i64-vec-ref m (fx+ r 4))) (vb (i64-vec-ref m (fx+ r 5)))
              (keep (and (not (and (fx>= (fx- nb na) 2) (fx= (fxor (byte nx na) 32) 111) (fx= (fxor (byte nx (fx+ na 1)) 32) 110)))
                         (url-name-in? nx na nb (san-attrs z))
                         (attr-url-ok? z nx na nb vx va vb))))
-        (if (not keep) (push-attrs sb z (fx+ r 6) (fx- c 1))
-          (let (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na nb) "=\"")))
-            (push-attrs (strbuf-push-byte! (push-esc sb1 vx va vb t) 34) z (fx+ r 6) (fx- c 1)))))))
+        (if (not keep) (push-attrs sb z (fx+ r 6) (fx- c 1) cap)
+          (let* ((room (fx- cap (strbuf-len sb)))
+                 (nlen (fx- nb na)))
+            (if (fx> (fx+ nlen 4) room)
+              (let ((take (cond ((fx<= room 0) 0) ((fx< room nlen) room) (t nlen))))
+                (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na (fx+ na take)) "=\"\""))
+              (let (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na nb) "=\"")))
+                (push-attrs (strbuf-push-byte! (push-esc sb1 vx va vb t cap) 34) z (fx+ r 6) (fx- c 1) cap))))))))
 
-  ;; Appends text pieces from p escaped for text.
-  (def- push-pieces ((sb !strbuf) (z San) (p i64)) -> !strbuf
-    (if (fx< p 0) sb
+  ;; Appends text pieces from p escaped for text, stopping once output exceeds cap bytes.
+  (def- push-pieces ((sb !strbuf) (z San) (p i64) (cap i64)) -> !strbuf
+    (if (or (fx< p 0) (fx> (strbuf-len sb) cap)) sb
       (let ((m (san-m z)))
-        (push-pieces (push-esc sb (src-of z (i64-vec-ref m p)) (i64-vec-ref m (fx+ p 1)) (i64-vec-ref m (fx+ p 2)) nil)
-                     z (i64-vec-ref m (fx+ p 3))))))
+        (push-pieces (push-esc sb (src-of z (i64-vec-ref m p)) (i64-vec-ref m (fx+ p 1)) (i64-vec-ref m (fx+ p 2)) nil cap)
+                     z (i64-vec-ref m (fx+ p 3)) cap))))
 
   ;; True when kept element n is a pre or listing whose first emitted content (looking through dropped nodes and
   ;; into unwrapped elements) is text starting with LF: the parser drops one leading LF after those start tags, so
@@ -261,20 +270,28 @@
               (t 2)))))
 
   ;; Appends the opening output of node n: a kept start tag with its surviving attributes, escaped text, or a safe
-  ;; comment (when comments are kept).
-  (def- open-node ((sb !strbuf) (z San) (n i64) (cls i64)) -> !strbuf
+  ;; comment (when comments are kept), stopping once output exceeds cap bytes.
+  (def- open-node ((sb !strbuf) (z San) (n i64) (cls i64) (cap i64)) -> !strbuf
     (let* ((m (san-m z)) (k (d/nd-kind m n)))
       (cond
         ((fx= k 1)
          (if (fx= cls 1)
            (let (((sb1 !strbuf) (strbuf-push-byte! (push-attrs (strbuf-push-str! (strbuf-push-byte! sb 60) (tag-name z (d/nd-tag m n))) z
-                                                    (d/nd-get m n y) (d/nd-get m n x)) 62)))
+                                                    (d/nd-get m n y) (d/nd-get m n x) cap) 62)))
              (if (lead-lf? z n) (strbuf-push-byte! sb1 10) sb1))
            sb))
-        ((fx= k 2) (push-pieces sb z (d/nd-get m n x)))
+        ((fx= k 2) (push-pieces sb z (d/nd-get m n x) cap))
         ((and (fx= k 3) (sanitizeopts-comments (san-o z)))
          (let ((v (d/ref-str (san-s z) (san-strs z) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z))))
-           (if (comment-safe? v) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<!--") v) "-->") sb)))
+           (if (not (comment-safe? v)) sb
+             (let ((room (fx- cap (strbuf-len sb))))
+               (if (fx> (fx+ (len v) 7) room)
+                 (let ((need (fx- room 3)))
+                   (strbuf-push-str!
+                     (strbuf-push-slice! (strbuf-push-str! sb "<!--") v 0
+                       (cond ((fx<= need 0) 0) ((fx<= need (len v)) need) (t (len v))))
+                     "-->"))
+                 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<!--") v) "-->"))))))
         (t sb))))
 
   ;; True when element e is an HTML void element.
@@ -290,21 +307,26 @@
 
   ;; Walks the subtree below stop from cur, skipping dropped subtrees, until the output passes cap bytes.
   (def- walk ((sb !strbuf) (z San) (stop i64) (cur i64) (cap i64)) -> !strbuf
-    (if (or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb
-      (let* ((m (san-m z)) (k (d/nd-kind m cur))
+    (if (or (fx< cur 0) (fx> (strbuf-len sb) cap))
+      sb
+      (let* ((m (san-m z))
+             (k (d/nd-kind m cur))
              (cls (if (fx= k 1) (classify z cur) 1))
-             ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls)))
+             ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls cap)))
              (f (d/nd-get m cur first)))
-        (if (and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
-          (walk sb1 z stop f cap)
-          (up (if (fx= cls 0) sb1 (close-node sb1 z cur)) z stop cur cap)))))
+        (cond
+          ((fx> (strbuf-len sb1) cap) sb1)
+          ((and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
+           (walk sb1 z stop f cap))
+          (t (up (if (fx= cls 0) sb1 (close-node sb1 z cur)) z stop cur cap))))))
 
   ;; Closes finished elements upward until a following sibling exists.
   (def- up ((sb !strbuf) (z San) (stop i64) (node i64) (cap i64)) -> !strbuf
-    (let* ((m (san-m z)) (nx (d/nd-get m node next)))
-      (if (fx>= nx 0) (walk sb z stop nx cap)
-        (let ((p (d/nd-get m node parent)))
-          (if (or (fx< p 0) (fx= p stop)) sb (up (close-node sb z p) z stop p cap))))))
+    (if (fx> (strbuf-len sb) cap) sb
+      (let* ((m (san-m z)) (nx (d/nd-get m node next)))
+        (if (fx>= nx 0) (walk sb z stop nx cap)
+          (let ((p (d/nd-get m node parent)))
+            (if (or (fx< p 0) (fx= p stop)) sb (up (close-node sb z p) z stop p cap)))))))
 
   ;; Sanitizes the children of a parsed document or fragment into markup, iterating to a fixpoint when the options
   ;; ask for verification (see html-sanitize-opts).
@@ -317,9 +339,12 @@
   (def- sanitize-doc-once ((doc h/HtmlDoc) (o SanitizeOpts)) -> (res/Result str str)
     (let* ((m (h/html-doc-mem doc)) (root (h/html-document doc))
            (cap (h/htmllimits-output (sanitizeopts-limits o)))
+           (est (fx+ (len (h/html-doc-src doc)) 1024))
+           (cap-hi (if (fx< cap 67108848) (fx+ cap 16) 67108864))
+           (init-cap (if (fx< est cap-hi) est cap-hi))
            (z (make-san m (h/html-doc-src doc) (h/html-doc-strs doc) o (map-keys (sanitizeopts-attrs o))
                         (fill-cls o 0 (tg/tag-count) (i64-vec-make (tg/tag-count) 2))))
-           ((sb !strbuf) (walk (strbuf-new (fx+ (len (h/html-doc-src doc)) 1024)) z root (d/nd-get m root first) cap)))
+           ((sb !strbuf) (walk (strbuf-new init-cap) z root (d/nd-get m root first) cap)))
       (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
         (res/Ok (strbuf-to-str sb)))))
 
