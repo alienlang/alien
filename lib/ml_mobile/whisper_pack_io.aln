@@ -3,256 +3,103 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 9.2).
 ;;;
 ;;; Standalone opt-in module (zero dependency on GGUF/vision packers). Streams both > 64 MiB Whisper
-;;; checkpoints and > 64 MiB individual tensors (such as Whisper small/medium 76-101 MiB F16 or F32
-;;; `decoder.token_embedding.weight`, up to AMPK v1's CONV1D 1024-channel cap) in bounded <= 8 MiB
-;;; chunks/tiles so Alien's 64 MiB string cap is never approached and peak RSS stays bounded.
+;;; checkpoints and > 64 MiB individual tensors (such as Whisper small/medium/large-v3-turbo 76-127 MiB
+;;; F16 or F32 `decoder.token_embedding.weight`, up to AMPK v1's CONV1D 2048-channel cap) in bounded
+;;; <= 8 MiB chunks/tiles so Alien's 64 MiB string cap is never approached and peak RSS stays bounded.
 ;;; Compiles with `--lib-dir lib --strict-types --caps fs,fs-ro`.
 
 (module ml_mobile.whisper_pack_io
-  (import ml.num :as num)
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ggml_stream :as gm)
   (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.pack_io_common :as io)
   (import ml_mobile.packer_speech :as ps)
   (import ml_mobile.ref_layout :as rl)
   (export pack-ggml-whisper-file)
-
-  ;; 64-bit unsigned integer as (lo32 . hi32) pair matching ml.num.
-  (type U64 (pair i64 i64))
-
-  ;; Streaming XXH64 state (seed 0): 4 stripe accumulators, total byte count, and <32-byte tail buffer.
-  (struct XxhState (v1 U64) (v2 U64) (v3 U64) (v4 U64) (total i64) (tail str))
-
-  ;; XXH64 primes as (lo32 . hi32) pairs.
-  (def- p1 () -> U64 (num/u64-make 2246822535 2654435761))
-  (def- p2 () -> U64 (num/u64-make 668265295 3266489917))
-  (def- p3 () -> U64 (num/u64-make 2654435833 374761393))
-  (def- p4 () -> U64 (num/u64-make 3266489955 2246822519))
-  (def- p5 () -> U64 (num/u64-make 374761413 668265263))
-
-  ;; Left-rotate U64 by `k` bits (1 <= k <= 63).
-  (def- u64-rotl ((x U64) (k i64)) -> U64 (num/u64-or (num/u64-shl x k) (num/u64-shr x (fx- 64 k))))
-
-  ;; Read little-endian U64 from string `s` at byte `off`.
-  (def- read-u64-le ((s str) (off i64)) -> U64 (num/u64-make (ad/u32 s off) (ad/u32 s (fx+ off 4))))
-
-  ;; XXH64 round: `rotl(acc + input * P2, 31) * P1`.
-  (def- xxh-round ((acc U64) (inp U64)) -> U64
-    (num/u64-mul (u64-rotl (num/u64-add acc (num/u64-mul inp (p2))) 31) (p1)))
-
-  ;; XXH64 merge-round: `(acc ^ xxh_round(0, val)) * P1 + P4`.
-  (def- xxh-merge ((acc U64) (val U64)) -> U64
-    (num/u64-add (num/u64-mul (num/u64-xor acc (xxh-round (num/u64-make 0 0) val)) (p1)) (p4)))
-
-  ;; Initialize seed-0 streaming XXH64 state.
-  (def- xxh-init () -> XxhState
-    (make-xxhstate (num/u64-add (p1) (p2)) (p2) (num/u64-make 0 0) (num/u64-neg (p1)) 0 ""))
-
-  ;; Process whole 32-byte stripes from `s` starting at `off`.
-  (def- xxh-stripes ((s str) (off i64) (lim i64) (v1 U64) (v2 U64) (v3 U64) (v4 U64) (tot i64)) -> XxhState
-    (if (fx> (fx+ off 32) lim)
-      (make-xxhstate v1 v2 v3 v4 tot (sub s off lim))
-      (xxh-stripes s (fx+ off 32) lim
-                   (xxh-round v1 (read-u64-le s off))
-                   (xxh-round v2 (read-u64-le s (fx+ off 8)))
-                   (xxh-round v3 (read-u64-le s (fx+ off 16)))
-                   (xxh-round v4 (read-u64-le s (fx+ off 24)))
-                   tot)))
-
-  ;; Feed byte chunk `chunk` into streaming XXH64 state.
-  (def- xxh-update ((st XxhState) (chunk str)) -> XxhState
-    (let ((cl (len chunk)))
-      (if (fx= cl 0)
-        st
-        (let* ((ntot (fx+ (xxhstate-total st) cl))
-               (tl (len (xxhstate-tail st)))
-               (buf (if (fx= tl 0) chunk (cat (xxhstate-tail st) chunk)))
-               (bl (len buf)))
-          (if (fx< bl 32)
-            (make-xxhstate (xxhstate-v1 st) (xxhstate-v2 st) (xxhstate-v3 st) (xxhstate-v4 st) ntot buf)
-            (xxh-stripes buf 0 bl (xxhstate-v1 st) (xxhstate-v2 st) (xxhstate-v3 st) (xxhstate-v4 st) ntot))))))
-
-  ;; Consume remaining 8-byte, 4-byte, and 1-byte tail pieces.
-  (def- xxh-tail-u64 ((s str) (i i64) (n i64) (h U64)) -> U64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let* ((k1 (xxh-round (num/u64-make 0 0) (read-u64-le s i)))
-              (h2 (num/u64-add (num/u64-mul (u64-rotl (num/u64-xor h k1) 27) (p1)) (p4))))
-         (xxh-tail-u64 s (fx+ i 8) n h2)))
-      ((fx<= (fx+ i 4) n)
-       (let* ((k1 (num/u64-mul (num/u64-make (ad/u32 s i) 0) (p1)))
-              (h2 (num/u64-add (num/u64-mul (u64-rotl (num/u64-xor h k1) 23) (p2)) (p3))))
-         (xxh-tail-u64 s (fx+ i 4) n h2)))
-      ((fx< i n)
-       (let* ((k1 (num/u64-mul (num/u64-make (byte s i) 0) (p5)))
-              (h2 (num/u64-mul (u64-rotl (num/u64-xor h k1) 11) (p1))))
-         (xxh-tail-u64 s (fx+ i 1) n h2)))
-      (t h)))
-
-  ;; Finalize streaming XXH64 state and return the 8-byte little-endian digest string.
-  (def- xxh-final ((st XxhState)) -> str
-    (let* ((tot (xxhstate-total st))
-           (h0 (if (fx>= tot 32)
-                 (let* ((v1 (xxhstate-v1 st)) (v2 (xxhstate-v2 st))
-                        (v3 (xxhstate-v3 st)) (v4 (xxhstate-v4 st))
-                        (ha (num/u64-add (num/u64-add (u64-rotl v1 1) (u64-rotl v2 7))
-                                         (num/u64-add (u64-rotl v3 12) (u64-rotl v4 18)))))
-                   (xxh-merge (xxh-merge (xxh-merge (xxh-merge ha v1) v2) v3) v4))
-                 (p5)))
-           (h1 (num/u64-add h0 (num/u64-from-fixnum tot)))
-           (h2 (xxh-tail-u64 (xxhstate-tail st) 0 (len (xxhstate-tail st)) h1))
-           (h3 (num/u64-mul (num/u64-xor h2 (num/u64-shr h2 33)) (p2)))
-           (h4 (num/u64-mul (num/u64-xor h3 (num/u64-shr h3 29)) (p3)))
-           (hf (num/u64-xor h4 (num/u64-shr h4 32))))
-      (cat (ad/le32 (num/u64-lo hf)) (ad/le32 (num/u64-hi hf)))))
-
-  ;; ---- Chunked positional file I/O helpers (strictly bounded <= 8 MiB per string) ----
-
-  ;; Read exactly `need` bytes (<= 16 MiB) at `off` from `fd`, looping across short preads.
-  (def- pread-exact-loop ((fd i64) (off i64) (rem i64) (acc (list str))) -> (pair bool str) !fs-ro
-    (if (fx<= rem 0)
-      (cons t (bytes-concat (reverse acc)))
-      (let* ((ask (if (fx> rem 4194304) 4194304 rem))
-             (ch (fd-pread fd ask off))
-             (n (len ch)))
-        (if (fx<= n 0)
-          (cons nil "unexpected EOF or fd-pread failure on input Whisper ggml")
-          (pread-exact-loop fd (fx+ off n) (fx- rem n) (cons ch acc))))))
-
-  ;; Read exact byte range `[off, off + need)` from `fd` (capped at 16 MiB per call).
-  (def- pread-exact ((fd i64) (off i64) (need i64)) -> (pair bool str) !fs-ro
-    (cond
-      ((fx= need 0) (cons t ""))
-      ((or (fx< off 0) (fx< need 0) (fx> need 16777216))
-       (cons nil "internal Whisper pread request out of bounded chunk range"))
-      (t (pread-exact-loop fd off need nil))))
-
-  ;; Bounded positional reader callback for `gm/ggml-stream-whisper` header/vocab/directory parsing.
-  (def- fd-range-read ((fd i64) (fsize i64) (off i64) (cnt i64)) -> str !fs-ro
-    (if (or (fx< off 0) (fx<= cnt 0) (fx>= off fsize))
-      ""
-      (let* ((avail (fx- fsize off))
-             (want (if (fx< cnt avail) cnt avail))
-             (r (pread-exact fd off want)))
-        (if (car r) (cdr r) ""))))
-
-  ;; Write all bytes of `s` to `fd` starting at `off`, looping across short pwrites. Returns 0 on success.
-  (def- pwrite-exact ((fd i64) (off i64) (s str)) -> i64 !fs
-    (pwrite-loop fd off s 0 (len s)))
-
-  ;; Inner loop for pwrite-exact.
-  (def- pwrite-loop ((fd i64) (off i64) (s str) (pos i64) (n i64)) -> i64 !fs
-    (if (fx>= pos n)
-      0
-      (let* ((sub-s (if (fx= pos 0) s (sub s pos n)))
-             (w (fd-pwrite fd sub-s (fx+ off pos))))
-        (if (fx<= w 0) -1 (pwrite-loop fd off s (fx+ pos w) n)))))
-
-  ;; Write `n` zero bytes starting at `off` in <= 64 KiB chunks while advancing XXH64 state.
-  (def- pwrite-zeros-xxh ((fd i64) (off i64) (n i64) (st XxhState)) -> (pair bool XxhState) !fs
-    (cond
-      ((fx< n 0) (cons nil st))
-      ((fx= n 0) (cons t st))
-      (t (let* ((ch (if (fx> n 65536) 65536 n)) (zs (ad/zeros ch)))
-           (if (not (fx= (pwrite-exact fd off zs) 0))
-             (cons nil st)
-             (pwrite-zeros-xxh fd (fx+ off ch) (fx- n ch) (xxh-update st zs)))))))
-
-  ;; Close and unlink temporary output file, returning `(nil . msg)`.
-  (def- abort-tmp ((fd i64) (tmp str) (msg str)) -> (pair bool str) !fs
-    (progn (fd-close fd) (sys-unlink tmp) (cons nil msg)))
-
-  ;; Create an exclusive sibling temp file `<out-path>.ampk.tmp.<k>` (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW`).
-  (def- open-sibling-tmp ((out-path str) (k i64)) -> (pair i64 str) !fs
-    (if (fx>= k 64)
-      (cons -1 "")
-      (let* ((cand (cat out-path (cat ".ampk.tmp." (str k))))
-             (fd (fd-open cand 77 420)))
-        (if (fx>= fd 0) (cons fd cand) (open-sibling-tmp out-path (fx+ k 1))))))
 
   ;; ---- Bounded-memory streaming task executors ----
 
   ;; Stream raw passthrough bytes (`kind = 1`) in <= 4 MiB chunks from `in-fd` to `out-fd` + XXH64.
   (def- stream-raw-copy ((in-fd i64) (out-fd i64) (src-off i64) (rem i64) (dst-off i64)
-                         (written i64) (st XxhState)) -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+                         (written i64) (st io/XxhState)) -> (pair bool (pair str (pair i64 io/XxhState))) (!fs !fs-ro)
     (if (fx<= rem 0)
       (cons t (cons "" (cons written st)))
       (let* ((ch (if (fx> rem 4194304) 4194304 rem))
-             (rd (pread-exact in-fd src-off ch)))
+             (rd (io/pread-exact in-fd src-off ch)))
         (if (not (car rd))
           (cons nil (cons (cdr rd) (cons written st)))
           (let ((raw (cdr rd)))
-            (if (not (fx= (pwrite-exact out-fd dst-off raw) 0))
+            (if (not (fx= (io/pwrite-exact out-fd dst-off raw) 0))
               (cons nil (cons "fd-pwrite failed streaming raw Whisper tensor" (cons written st)))
               (stream-raw-copy in-fd out-fd (fx+ src-off ch) (fx- rem ch) (fx+ dst-off ch)
-                               (fx+ written ch) (xxh-update st raw))))))))
+                               (fx+ written ch) (io/xxh-update st raw))))))))
 
   ;; Stream F16 -> F32 widened bytes (`kind = 2`) in <= 2 MiB F16 (4 MiB F32) chunks.
   (def- stream-f16-to-f32 ((in-fd i64) (out-fd i64) (src-off i64) (rem i64) (dst-off i64)
-                           (written i64) (st XxhState)) -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+                           (written i64) (st io/XxhState)) -> (pair bool (pair str (pair i64 io/XxhState))) (!fs !fs-ro)
     (if (fx<= rem 0)
       (cons t (cons "" (cons written st)))
       (let* ((ch (if (fx> rem 2097152) 2097152 rem))
-             (rd (pread-exact in-fd src-off ch)))
+             (rd (io/pread-exact in-fd src-off ch)))
         (if (not (car rd))
           (cons nil (cons (cdr rd) (cons written st)))
           (let ((w (gs/f16-to-f32-bytes (cdr rd))))
             (if (not (car w))
               (cons nil (cons (cdr w) (cons written st)))
               (let ((f32 (cdr w)))
-                (if (not (fx= (pwrite-exact out-fd dst-off f32) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off f32) 0))
                   (cons nil (cons "fd-pwrite failed streaming F16->F32 Whisper tensor" (cons written st)))
                   (stream-f16-to-f32 in-fd out-fd (fx+ src-off ch) (fx- rem ch) (fx+ dst-off (len f32))
-                                     (fx+ written (len f32)) (xxh-update st f32))))))))))
+                                     (fx+ written (len f32)) (io/xxh-update st f32))))))))))
 
   ;; Stream one pass (quant bytes when want-scale=nil, scale bytes when want-scale=t) of Q8_0 Layout-1 R=4
   ;; in <= 8 MiB row-group tiles.
   (def- stream-q8-l1-pass ((in-fd i64) (out-fd i64) (src-base i64) (r i64) (rows i64) (tile-rows i64)
-                           (nb i64) (row-bytes i64) (dst-off i64) (want-scale bool) (written i64) (st XxhState))
-    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+                           (nb i64) (row-bytes i64) (dst-off i64) (want-scale bool) (written i64) (st io/XxhState))
+    -> (pair bool (pair str (pair i64 io/XxhState))) (!fs !fs-ro)
     (if (fx>= r rows)
       (cons t (cons "" (cons written st)))
       (let* ((rc0 (fx- rows r))
              (rc (if (fx> rc0 tile-rows) tile-rows rc0))
-             (rd (pread-exact in-fd (fx+ src-base (fx* r row-bytes)) (fx* rc row-bytes))))
+             (rd (io/pread-exact in-fd (fx+ src-base (fx* r row-bytes)) (fx* rc row-bytes))))
         (if (not (car rd))
           (cons nil (cons (cdr rd) (cons written st)))
           (let* ((pk (rl/pack-layout1-q8-0 (cdr rd) rc nb))
                  (piece (if want-scale (cdr pk) (car pk))))
-            (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
+            (if (not (fx= (io/pwrite-exact out-fd dst-off piece) 0))
               (cons nil (cons "fd-pwrite failed streaming Q8_0 Layout-1 Whisper tile" (cons written st)))
               (stream-q8-l1-pass in-fd out-fd src-base (fx+ r rc) rows tile-rows nb row-bytes
                                  (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
-                                 (xxh-update st piece))))))))
+                                 (io/xxh-update st piece))))))))
 
   ;; Stream Conv1d 3-tap transpose `[3, c_in, c_out] -> [3 * c_in, c_out]` F32 (`kind = 4`) in output-channel tiles.
   (def- stream-conv3-tiles ((in-fd i64) (out-fd i64) (src-base i64) (sdt i64) (c-in i64) (o i64)
-                            (c-out i64) (tile-o i64) (dst-off i64) (written i64) (st XxhState))
-    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+                            (c-out i64) (tile-o i64) (dst-off i64) (written i64) (st io/XxhState))
+    -> (pair bool (pair str (pair i64 io/XxhState))) (!fs !fs-ro)
     (if (fx>= o c-out)
       (cons t (cons "" (cons written st)))
       (let* ((oc0 (fx- c-out o))
              (oc (if (fx> oc0 tile-o) tile-o oc0))
              (esz (if (fx= sdt 1) 2 4))
              (chan-in-b (fx* (fx* 3 c-in) esz))
-             (rd (pread-exact in-fd (fx+ src-base (fx* o chan-in-b)) (fx* oc chan-in-b))))
+             (rd (io/pread-exact in-fd (fx+ src-base (fx* o chan-in-b)) (fx* oc chan-in-b))))
         (if (not (car rd))
           (cons nil (cons (cdr rd) (cons written st)))
           (let ((wf (if (fx= sdt 1) (gs/f16-to-f32-bytes (cdr rd)) (cons t (cdr rd)))))
             (if (not (car wf))
               (cons nil (cons (cdr wf) (cons written st)))
               (let ((tr (ps/transpose-conv1d-slice (cdr wf) c-in oc 3 0 3)))
-                (if (not (fx= (pwrite-exact out-fd dst-off tr) 0))
+                (if (not (fx= (io/pwrite-exact out-fd dst-off tr) 0))
                   (cons nil (cons "fd-pwrite failed streaming Whisper Conv1d tile" (cons written st)))
                   (stream-conv3-tiles in-fd out-fd src-base sdt c-in (fx+ o oc) c-out tile-o
-                                      (fx+ dst-off (len tr)) (fx+ written (len tr)) (xxh-update st tr))))))))))
+                                      (fx+ dst-off (len tr)) (fx+ written (len tr)) (io/xxh-update st tr))))))))))
 
   ;; Execute one Whisper streaming task (`kind` 0..4) at its exact aligned WEIGHTS offset(s).
-  (def- stream-one-wh-task ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (t0 ps/WhTask) (st XxhState))
-    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+  (def- stream-one-wh-task ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (t0 ps/WhTask) (st io/XxhState))
+    -> (pair bool (pair str (pair i64 io/XxhState))) (!fs !fs-ro)
     (let* ((k (ps/whtask-kind t0)) (qo (ps/whtask-qoff t0)) (ql (ps/whtask-qlen t0))
            (so (ps/whtask-soff t0)) (sl (ps/whtask-slen t0))
-           (z1 (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
+           (z1 (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
       (if (not (car z1))
         (cons nil (cons "Whisper tensor pad write failed or negative gap" (cons cur st)))
         (let ((st0 (cdr z1)))
@@ -262,9 +109,9 @@
                (cond
                  ((or (not (fx= (len raw) ql)) (not (fx= sl 0)))
                   (cons nil (cons (cat "inline Whisper tensor length mismatch: " (ps/whtask-name t0)) (cons cur st0))))
-                 ((not (fx= (pwrite-exact out-fd (fx+ woff qo) raw) 0))
+                 ((not (fx= (io/pwrite-exact out-fd (fx+ woff qo) raw) 0))
                   (cons nil (cons "fd-pwrite failed on inline Whisper tensor" (cons cur st0))))
-                 (t (cons t (cons "" (cons (fx+ qo ql) (xxh-update st0 raw))))))))
+                 (t (cons t (cons "" (cons (fx+ qo ql) (io/xxh-update st0 raw))))))))
             ((fx= k 1)
              (let ((r (stream-raw-copy in-fd out-fd (ps/whtask-src-off t0) (ps/whtask-src-nbytes t0)
                                        (fx+ woff qo) 0 st0)))
@@ -297,7 +144,7 @@
                   (cons nil (cons (cat "Whisper Q8_0 L1 quant byte count mismatch: " (ps/whtask-name t0))
                                   (cons cur (cdr (cdr (cdr qp)))))))
                  (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
-                           (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                           (z2 (io/pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
                       (if (not (car z2))
                         (cons nil (cons "Whisper Q8_0 L1 scale pad write failed" (cons c1 st1)))
                         (let ((sp (stream-q8-l1-pass in-fd out-fd (ps/whtask-src-off t0) 0 rows tile-rows nb row-b
@@ -325,11 +172,11 @@
 
   ;; Stream all Whisper tasks sequentially into WEIGHTS with trailing zero pad and streaming XXH64.
   (def- stream-wh-weights-loop ((in-fd i64) (out-fd i64) (sl ps/WhStreamLayout) (cur i64)
-                               (ts (list ps/WhTask)) (st XxhState))
-    -> (pair bool (pair str XxhState)) (!fs !fs-ro)
+                               (ts (list ps/WhTask)) (st io/XxhState))
+    -> (pair bool (pair str io/XxhState)) (!fs !fs-ro)
     (if (null ts)
       (let* ((woff (ps/whstreamlayout-weights-off sl)) (wsize (ps/whstreamlayout-weights-size sl))
-             (zr (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
+             (zr (io/pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
         (if (car zr) (cons t (cons "" (cdr zr))) (cons nil (cons "fd-pwrite failed on Whisper trailing pad" st))))
       (let ((r (stream-one-wh-task in-fd out-fd (ps/whstreamlayout-weights-off sl) cur (car ts) st)))
         (if (not (car r))
@@ -339,67 +186,29 @@
   ;; Publish validated Whisper streaming layout to an exclusive sibling temp file, patch XXH64 at offset 56,
   ;; verify exact file size, close, and atomically rename to `out-path`.
   (def- write-stream-whisper-ampk ((in-fd i64) (out-path str) (sl ps/WhStreamLayout)) -> (pair bool str) (!fs !fs-ro)
-    (let* ((op (open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
+    (let* ((op (io/open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
       (if (fx< out-fd 0)
         (cons nil (cat "failed to create sibling temp file for: " out-path))
         (let* ((pref (ps/whstreamlayout-prefix sl))
-               (w0 (pwrite-exact out-fd 0 pref)))
+               (w0 (io/pwrite-exact out-fd 0 pref)))
           (if (not (fx= w0 0))
-            (abort-tmp out-fd tmp "fd-pwrite failed on Whisper AMPK prefix")
-            (let* ((st0 (xxh-update (xxh-init) pref))
+            (io/abort-tmp out-fd tmp "fd-pwrite failed on Whisper AMPK prefix")
+            (let* ((st0 (io/xxh-update (io/xxh-init) pref))
                    (wr (stream-wh-weights-loop in-fd out-fd sl 0 (ps/whstreamlayout-tasks sl) st0)))
               (if (not (car wr))
-                (abort-tmp out-fd tmp (car (cdr wr)))
-                (let* ((dig (xxh-final (cdr (cdr wr))))
-                       (wp (pwrite-exact out-fd 56 dig))
+                (io/abort-tmp out-fd tmp (car (cdr wr)))
+                (let* ((dig (io/xxh-final (cdr (cdr wr))))
+                       (wp (io/pwrite-exact out-fd 56 dig))
                        (fsz (fd-size out-fd)))
                   (cond
-                    ((not (fx= wp 0)) (abort-tmp out-fd tmp "fd-pwrite failed patching Whisper XXH64"))
+                    ((not (fx= wp 0)) (io/abort-tmp out-fd tmp "fd-pwrite failed patching Whisper XXH64"))
                     ((not (fx= fsz (ps/whstreamlayout-file-size sl)))
-                     (abort-tmp out-fd tmp "output Whisper AMPK file size mismatch before publish"))
+                     (io/abort-tmp out-fd tmp "output Whisper AMPK file size mismatch before publish"))
                     ((not (fx= (fd-close out-fd) 0))
                      (progn (sys-unlink tmp) (cons nil "fd-close failed on output Whisper AMPK")))
                     ((not (sys-rename tmp out-path))
                      (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing Whisper AMPK")))
                     (t (cons t "")))))))))))
-
-  ;; True when `sys-stat`/`sys-lstat` tuple represents a regular file (S_IFREG).
-  (def- regular-stat-p ((st (? (list i64)))) -> bool
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
-
-  ;; True when `sys-stat`/`sys-lstat` tuple represents a directory (S_IFDIR).
-  (def- dir-stat-p ((st (? (list i64)))) -> bool
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
-
-  ;; Collapse `.`, `..`, and repeated `/` segments of absolute path `p` starting at index `i`.
-  (def- norm-path-loop ((p str) (i i64) (n i64) (stk (list str))) -> (list str)
-    (cond
-      ((fx>= i n) (reverse stk))
-      ((fx= (byte p i) 47) (norm-path-loop p (fx+ i 1) n stk))
-      (t
-       (let* ((j0 (bytes-find-byte p i 47))
-              (j (if (fx< j0 0) n j0))
-              (seg (sub p i j))
-              (stk1 (cond
-                      ((equal seg ".") stk)
-                      ((equal seg "..") (if (null stk) nil (cdr stk)))
-                      (t (cons seg stk)))))
-         (norm-path-loop p j n stk1)))))
-
-  ;; Join normalized path segments with leading `/`.
-  (def- join-abs-segs ((xs (list str)) (acc (list str))) -> str
-    (if (null xs)
-      (if (null acc) "/" (bytes-concat (reverse acc)))
-      (join-abs-segs (cdr xs) (cons (car xs) (cons "/" acc)))))
-
-  ;; Lexically canonical absolute path for `p` relative to current working directory.
-  (def- norm-abs-path ((p str)) -> str !fs-ro
-    (let ((ab (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (cat (sys-getcwd) (cat "/" p)))))
-      (join-abs-segs (norm-path-loop ab 0 (len ab) nil) nil)))
-
-  ;; True when `a` and `b` resolve to the same lexical path.
-  (def- same-canon-path-p ((a str) (b str)) -> bool !fs-ro
-    (or (equal a b) (equal (norm-abs-path a) (norm-abs-path b))))
 
   ;; Inner streaming Whisper driver with open `in-fd`.
   (def- pack-whisper-from-fd ((in-fd i64) (out-path str) (wmode i64) (kv-fmt i64)
@@ -407,7 +216,7 @@
     (let ((fsize (fd-size in-fd)))
       (if (fx< fsize 0)
         (cons nil "failed to stat input Whisper ggml")
-        (let* ((pr (gm/ggml-stream-whisper (lambda ((off i64) (cnt i64)) -> str (fd-range-read in-fd fsize off cnt)) fsize))
+        (let* ((pr (gm/ggml-stream-whisper (lambda ((off i64) (cnt i64)) -> str (io/fd-range-read in-fd fsize off cnt)) fsize))
                (wm (cdr (cdr pr))))
           (if (or (not (car pr)) (null wm))
             (cons nil (car (cdr pr)))
@@ -418,21 +227,21 @@
                 (write-stream-whisper-ampk in-fd out-path sl))))))))
 
   ;; Stream-pack an on-disk Whisper ggml checkpoint (F32, F16, or Q8_0; English-only or multilingual; tiny through
-  ;; medium with emb <= 1024, including > 64 MiB individual tensors and multi-span > 1 GiB models) directly to
-  ;; `out-path` via bounded <= 8 MiB chunk/tile `fd-pread`/`fd-pwrite`, streaming XXH64, and atomic sibling `sys-rename`.
+  ;; large-v3-turbo with emb <= 2048, including > 64 MiB individual tensors and multi-span > 1 GiB models) directly
+  ;; to `out-path` via bounded <= 8 MiB chunk/tile `fd-pread`/`fd-pwrite`, streaming XXH64, and atomic `sys-rename`.
   (def pack-ggml-whisper-file ((in-path str) (out-path str) (wmode i64) (kv-fmt i64)
                                (p-cap i64) (max-threads i64) (audio-window i64)) -> (pair bool str) (!fs !fs-ro)
     (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
       (cond
         ((equal out-path "")
          (cons nil "output AMPK path is empty"))
-        ((not (regular-stat-p in-lst))
+        ((not (io/regular-stat-p in-lst))
          (cons nil (cat "input Whisper ggml is not a regular file: " in-path)))
-        ((dir-stat-p out-lst)
+        ((io/dir-stat-p out-lst)
          (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
+        ((and (not (null out-lst)) (not (io/regular-stat-p out-lst)))
          (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
-        ((same-canon-path-p in-path out-path)
+        ((io/same-canon-path-p in-path out-path)
          (cons nil "input and output paths refer to the same file"))
         (t (let ((in-fd (fd-open in-path 64 0)))
              (if (fx< in-fd 0)
