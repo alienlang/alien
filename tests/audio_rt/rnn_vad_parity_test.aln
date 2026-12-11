@@ -664,10 +664,16 @@
            (_ (emit-c (nth 0 sp) cp (nth 2 sp) (nth 3 sp))))
       (emit-spec-loop tdir (cdr specs) (cons cp srcs) (cons op objs)))))
 
+;; Resolve repository root via `ALIEN_AUDIO_RT_ROOT` (set by `run_audio_rt_tests.aln`), falling back to CWD.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
 ;; Verify upstream `wsrc` closure via `bench/audio_rt/fetch_webrtc.aln --verify-only` and check `wbld` ownership (H1).
 (def- verify-webrtc-provenance ((wsrc str) (wbld str)) -> bool (!io !fs-ro !exec)
-  (let* ((vr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
-                                "bench/audio_rt/fetch_webrtc.aln" "--verify-only" wsrc) ""))
+  (let* ((root (repo-root))
+         (vr (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "bench/audio_rt/fetch_webrtc.aln") "--verify-only" wsrc) ""))
          (ru (sh/exec-cmd (list "id" "-u") ""))
          (st (sh/exec-cmd (list "stat" "-c" "%u %a" wbld) ""))
          (ws (s/split-ws (s/trim (at st 1))))
@@ -788,7 +794,7 @@
   (let ((lean-bin (sh/find-lean)))
     (if (null lean-bin)
       (progn (print "[SKIP] rnn_vad_parity_test (lean profile certs): lean not found") 0)
-      (let* ((model (read-file "bench/verify/audio_rt/AdspModel.lean.in"))
+      (let* ((model (read-file (sh/path-join (repo-root) "bench/verify/audio_rt/AdspModel.lean.in")))
              (s1 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program t))))
              (s2 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program nil))))
              (lf (sh/path-join tdir "RnnVadCerts.lean"))

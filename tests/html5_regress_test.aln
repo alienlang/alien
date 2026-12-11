@@ -185,7 +185,13 @@
       (probe "M3 hex escape consumes full CRLF in ident"
         (lambda () -> bool
           (let ((d2 (doc-of (h/html-parse "<p class=ab>ok</p><div class=a><b>no</b></div>"))))
-            (equal (map-tags d2 (ids (css/css-query-all d2 (cat ".\\61" cr lf "b"))) nil) (list "p"))))))))
+            (equal (map-tags d2 (ids (css/css-query-all d2 (cat ".\\61" cr lf "b"))) nil) (list "p")))))
+      (probe "M3 hex escape then a lone CR or CR at the end"
+        (lambda () -> bool
+          (let ((d3 (doc-of (h/html-parse "<p class=ab>ok</p><div class=a><b>no</b></div>"))))
+            (and (equal (map-tags d3 (ids (css/css-query-all d3 (cat ".\\61" cr "b"))) nil) (list "p"))
+                 (equal (map-tags d3 (ids (css/css-query-all d3 (cat ".\\61" cr))) nil) (list "div"))
+                 (fx= (length (ids (css/css-query-all doc (cat "[title=\"\\61" cr "b\"]")))) 1))))))))
 
 ;; M4: a query whose only candidate (the last element) exhausts the work budget reports Err instead of a silent
 ;; empty Ok; nested :nth-child(n of ...) costs about n^4 matching steps there.

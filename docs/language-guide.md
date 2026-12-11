@@ -8,9 +8,9 @@
 
 # Alien Language Guide
 
-[Docs Index](README.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
+[Docs Index](README.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md).
+This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md). For a comprehensive survey of the compiler, runtime, full-stack, and engineering methodologies behind Alien's performance, see [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md).
 
 ## Table of Contents
 

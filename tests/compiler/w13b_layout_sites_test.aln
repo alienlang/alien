@@ -257,8 +257,81 @@
                 (mk-a64-neg-dump2 air-dup-a64
                   (cat (a64-mir-entry "xfn_a" 16 "") " " ev-dup-a)
                   (cat (a64-mir-entry "xfn_b" 16 "") " " ev-dup-a))
-                "disagrees with positional AIR-L binding")))
-    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 f10)))))))))))
+                "disagrees with positional AIR-L binding"))
+         ;; Stray mov qword [rsp+0], imm32 (op 142) overwriting outgoing Tier-2 stack slot before call
+         (f11 (check-neg-dump irv comp work "x64_stray_out_op142"
+                (mk-x64-neg-dump2 air-t2-pair mir-t2-cal
+                  (cat (x64-mir-entry "xfn_call" 16 "(95 14 5 16) (96 4 0 14) (142 4 0 0) (9 \"xfn_t2\")") " "
+                       "(ev 1 (tier2-v1 (sig (params " r16 ") (rets val) (raw-f64-v2)) " x-lay-16 " 1 16 (entry-copy 5 6 (0 \"p15\" 5 14)) (calls (8 \"xfn_t2\" 1 (0 \"p15\" 6)))))"))
+                "stray store into Tier-2 outgoing stack area"))
+         ;; push imm32 (op 20) sp-change barrier between Tier-2 store and call
+         (f12 (check-neg-dump irv comp work "x64_bar_push_imm"
+                (mk-x64-neg-dump2 air-t2-pair mir-t2-cal
+                  (cat (x64-mir-entry "xfn_call" 16 "(95 14 5 16) (96 4 0 14) (20 0) (9 \"xfn_t2\") (11 4 8)") " "
+                       "(ev 1 (tier2-v1 (sig (params " r16 ") (rets val) (raw-f64-v2)) " x-lay-16 " 1 16 (entry-copy 5 6 (0 \"p15\" 5 14)) (calls (8 \"xfn_t2\" 1 (0 \"p15\" 6)))))"))
+                "sp change or control transfer"))
+         ;; Stray mov-rm32 (op 38) incoming Tier-2 slot read outside entry-copy window
+         (f13 (check-neg-dump irv comp work "x64_stray_in_op38"
+                (mk-x64-neg-dump2 air-t2-pair mir-t2-cal
+                  (cat (x64-mir-entry "xfn_call" 16 "(95 14 5 16) (96 4 0 14) (9 \"xfn_t2\") (38 0 5 16)") " "
+                       "(ev 1 (tier2-v1 (sig (params " r16 ") (rets val) (raw-f64-v2)) " x-lay-16 " 1 16 (entry-copy 5 6 (0 \"p15\" 5 14)) (calls (7 \"xfn_t2\" 1 (0 \"p15\" 6)))))"))
+                "Tier-2 incoming slot read outside entry-copy window"))
+         ;; AArch64 raw-mv function writing TC mv-count [x28+216] via stur-x
+         (f14 (check-neg-dump irv comp work "a64_raw_mv_stur_tc216"
+                (mk-a64-neg-dump callee-rmv (a64-mir-entry "xfn_rmv" 16 "(stur-x 31 28 216)") ev-rmv)
+                "raw-mv function must not write TC mv-count/mv-marker/mv-roots")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 f14)))))))))))))))
+
+;; Negative verifier corpus part C: AArch64 Tier-2 stray in-loads, pair base, sp/branch barriers, and copied TC writes.
+(def- check-neg-part-c ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((p17 (f64-params 0 17 ""))
+         (a17 (f64-args 0 17 ""))
+         (r17 (rep-sp 17 "f64" ""))
+         (p18 (f64-params 0 18 ""))
+         (r18 (rep-sp 18 "f64" ""))
+         (a-lay-17 "(layout (0 f64 fp d0) (1 f64 fp d1) (2 f64 fp d2) (3 f64 fp d3) (4 f64 fp d4) (5 f64 fp d5) (6 f64 fp d6) (7 f64 fp d7) (8 f64 fp d16) (9 f64 fp d17) (10 f64 fp d18) (11 f64 fp d19) (12 f64 fp d20) (13 f64 fp d21) (14 f64 fp d22) (15 f64 fp d23) (16 f64 tier2 0))")
+         (a-lay-18 "(layout (0 f64 fp d0) (1 f64 fp d1) (2 f64 fp d2) (3 f64 fp d3) (4 f64 fp d4) (5 f64 fp d5) (6 f64 fp d6) (7 f64 fp d7) (8 f64 fp d16) (9 f64 fp d17) (10 f64 fp d18) (11 f64 fp d19) (12 f64 fp d20) (13 f64 fp d21) (14 f64 fp d22) (15 f64 fp d23) (16 f64 tier2 0) (17 f64 tier2 1))")
+         (a-air-17-live (cat "    (func xfn_t2 (" p17 ") -> (f64) (attrs noguard raw-f64-v2) (block b0 (" p17 ") (ret p16)))"))
+         (a-air-18-live (cat "    (func xfn_t2 (" p18 ") -> (f64) (attrs noguard raw-f64-v2) (block b0 (" p18 ") (ret p16)))"))
+         (callee-17 (cat "    (func xfn_t2 (" p17 ") -> (val) (attrs noguard raw-f64-v2) (block b0 (" p17 ") (= (x val) (h.const nil)) (ret x)))"))
+         (caller-17 (cat "    (func xfn_call (" p17 ") -> (val) (attrs noguard raw-f64-v2) (block b0 (" p17 ") (= (r val) (call.u (sym xfn_t2) " a17 ") (attr abi ((raw-f64-v2) (params " r17 ") (rets val)))) (ret r)))"))
+         (air-a64-pair (cat callee-17 "\n" caller-17))
+         (ev-a64-cal (cat "(ev 1 (tier2-v1 (sig (params " r17 ") (rets val) (raw-f64-v2)) " a-lay-17 " 1 0 (entry-copy 0 0) (calls)))"))
+         (mir-a64-cal (cat (a64-mir-entry "xfn_t2" 16 "") " " ev-a64-cal))
+         (x-air-rmv "    (func xfn_mv ((a val)) -> (val val) (attrs noguard closed-world raw-mv) (block b0 ((a val)) (ret a a)))")
+         (callee-rmv "    (func xfn_rmv ((a val)) -> (i64 f64) (attrs noguard closed-world raw-mv) (block b0 ((a val)) (= (k i64) (l.val.bits a)) (= (x f64) (l.bitcast (type f64) k)) (ret k x)))")
+         (ev-rmv "(ev 1 (tier2-v1 (sig (params val) (rets i64 f64) (raw-mv)) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))")
+         ;; S01: AArch64 stray in-load starting before [x29+16] that overlaps incoming slot [16,24)
+         (f1 (check-neg-dump irv comp work "a64_stray_in_overlap_ldur"
+               (mk-a64-neg-dump a-air-17-live (a64-mir-entry "xfn_t2" 16 "(ldr-d 0 29 16) (ldur-x 1 29 12)")
+                 (cat "(ev 1 (tier2-v1 (sig (params " r17 ") (rets f64) (raw-f64-v2)) " a-lay-17 " 1 0 (entry-copy 4 5 (0 \"p16\" 4 0)) (calls)))"))
+               "Tier-2 incoming slot read outside entry-copy window"))
+         ;; S02: AArch64 pair stray in-load reading base from xav-i3 (`ldp-d-off 2 3 29 2`)
+         (f2 (check-neg-dump irv comp work "a64_stray_in_pair_ldp"
+               (mk-a64-neg-dump a-air-18-live (a64-mir-entry "xfn_t2" 16 "(ldr-d 0 29 16) (ldr-d 1 29 24) (ldp-d-off 2 3 29 2)")
+                 (cat "(ev 1 (tier2-v1 (sig (params " r18 ") (rets f64) (raw-f64-v2)) " a-lay-18 " 2 0 (entry-copy 4 6 (0 \"p16\" 4 0) (1 \"p17\" 5 1)) (calls)))"))
+               "Tier-2 incoming slot read outside entry-copy window"))
+         ;; S08: AArch64 `stp-pre` sp-change barrier between Tier-2 store and call
+         (f3 (check-neg-dump irv comp work "a64_bar_stp_pre"
+               (mk-a64-neg-dump2 air-a64-pair mir-a64-cal
+                 (cat (a64-mir-entry "xfn_call" 16 "(ldr-d 24 29 16) (str-d 24 31 0) (stp-pre 0 1 31 -2) (bl \"xfn_t2\") (ldp-post 0 1 31 2)") " "
+                      "(ev 1 (tier2-v1 (sig (params " r17 ") (rets val) (raw-f64-v2)) " a-lay-17 " 1 16 (entry-copy 4 5 (0 \"p16\" 4 24)) (calls (7 \"xfn_t2\" 1 (0 \"p16\" 5)))))"))
+               "sp change or control transfer"))
+         ;; S09: AArch64 `tbz` branch barrier between Tier-2 store and call
+         (f4 (check-neg-dump irv comp work "a64_bar_tbz"
+               (mk-a64-neg-dump2 air-a64-pair mir-a64-cal
+                 (cat (a64-mir-entry "xfn_call" 16 "(ldr-d 24 29 16) (str-d 24 31 0) (tbz 0 0 \".L0\") (bl \"xfn_t2\") (lbl \".L0\")") " "
+                      "(ev 1 (tier2-v1 (sig (params " r17 ") (rets val) (raw-f64-v2)) " a-lay-17 " 1 16 (entry-copy 4 5 (0 \"p16\" 4 24)) (calls (7 \"xfn_t2\" 1 (0 \"p16\" 5)))))"))
+               "sp change or control transfer"))
+         ;; LOW-2: x86-64 and AArch64 raw-mv TC writes through copied thread-context pointer
+         (f5 (check-neg-dump irv comp work "x64_raw_mv_tc_240_copy"
+               (mk-x64-neg-dump x-air-rmv (x64-mir-entry "xfn_mv" 16 "(70 1 0) (3 1 240 0)")
+                 "(ev 1 (tier2-v1 (sig (params val) (rets val val) (raw-mv)) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))")
+               "raw-mv function must not write TC"))
+         (f6 (check-neg-dump irv comp work "a64_raw_mv_tc_232_copy"
+               (mk-a64-neg-dump callee-rmv (a64-mir-entry "xfn_rmv" 16 "(add-i 5 28 232) (stur-x 31 5 0)") ev-rmv)
+               "raw-mv function must not write TC")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
 
 ;; Negative standalone AIR checks (M1-Opus): `alien-ir-verify --air-file` on pure `(air-module ...)` rejects
 ;; missing `(abi ...)`, CONVS mismatch, and stale `(abi ...)` after twin redirection, and `xa-air-verify-str` rejects
@@ -301,7 +374,8 @@
                "compiler xa-air-w13b-selftest" (cat (vec-ref st 1) (vec-ref st 2))))
          (f3 (check-neg-part-a irv comp work))
          (f4 (check-neg-part-b irv comp work))
+         (f4c (check-neg-part-c irv comp work))
          (f5 (check-neg-air-standalone irv comp work))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f4c f5)))))))
     (print (if (fx= fails 0) "w13b_layout_sites_test: PASS" (cat "w13b_layout_sites_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))

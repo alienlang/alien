@@ -121,7 +121,8 @@ AmmLimits amm_limits_default(void);
 /* Decodes PNG, WebP, JPEG, GIF, or BMP into caller-owned out->data (free via amm_image_free). */
 AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, AmmImage *out);
 
-/* Strictly parses EXIF orientation (1..8) from encoded image bytes; sets *out_orientation = 1 on failure. */
+/* Strictly parses EXIF orientation (1..8) from encoded image bytes; sets *out_orientation = 1 on failure,
+ * except AMM_ERR_INVALID_ARG for an out_orientation inside in[0..in_len), which writes nothing. */
 AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation);
 
 /* Encodes packed 8-bit pixels to PNG, WebP-LL, WebP-VP8, or JPEG (AMM_PROFILE=1; free via amm_buffer_free).

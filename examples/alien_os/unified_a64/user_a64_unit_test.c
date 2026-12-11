@@ -1,13 +1,26 @@
 /* examples/alien_os/unified_a64/user_a64_unit_test.c -- Live EM_AARCH64 qemu-aarch64 unit harness
- * exercising the pure policy, admission, path, and AOSN1-A64 UDP framing logic of all 4 EL0 services
- * (user_a64_init.c, user_a64_blk.c, user_a64_files.c, user_a64_nic.c), linked by a64_elf_linker.aln. */
+ * exercising:
+ *   1. Pure policy, admission, path, and AOSN1-A64 UDP framing of all 4 EL0 services
+ *   2. Section 2.2 IFC admission + AOSKBLK1 encrypted sector header framing (incl. flags, block_gen,
+ *      and R9-01(b) fresh-pointer vs retained-block semantics) in user_a64_files.c
+ *   3. Direct live a64_files_handle_req dispatch (Files-owned object metadata, per-domain sink
+ *      ceilings, per-domain (dom_id, dom_gen) HWM + respawn reset, store-fence & mount-seal control
+ *      ops, and live AOSKBLK1 read validation)
+ *   4. Real AArch64 C-PQ1 FIPS 204 ML-DSA-65 verification (cap_mldsa65_verify linked from
+ *      crypto-owner's mldsa65-leaf.a64.S) + NEG-13 negatives via shared capstone_a64_sigblk.h
+ *      against a real packed CAPSTONE-A64-V1 disk image (AOSU1_wire + SigBlock). */
 #define A64_USER_UNIT_TEST 1
 #include "user_a64_rt.h"
+#include "capstone_a64_sigblk.h"
+#include "cap_mldsa65_verify.h"
+#include "pq_a64_fixture.h"
 
-/* Satisfy A64_USER_UNIT_TEST syscall hook (unused by pure helper tests). */
+/* Syscall hook for live a64_files_handle_req execution under qemu-aarch64 unit tests. */
+static uint32_t g_unit_svc_calls = 0U;
 int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                           uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
   (void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  g_unit_svc_calls++;
   if (out_x1 != NULL) {
     *out_x1 = 0ULL;
   }
@@ -20,6 +33,24 @@ extern int      a64_files_path_valid(const uint8_t *path, uint32_t len);
 extern uint32_t a64_files_space_op_admit(uint32_t src_dom, uint32_t space_id, uint16_t op);
 extern uint32_t a64_files_udp_export_admit(uint32_t src_dom, uint32_t dst_ipv4_be,
                                            uint16_t dst_port, uint32_t payload_len);
+extern uint32_t a64_files_ifc_admit(uint16_t op, uint32_t conf_cls, uint32_t dom_hwm,
+                                    uint32_t dom_sinks_ceil, uint32_t req_sinks,
+                                    uint32_t store_fenced, uint32_t bitmap_ready,
+                                    uint32_t *out_hwm, uint32_t *out_sinks);
+extern uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
+                                         uint64_t active_fresh_gen,
+                                         uint32_t require_exact_fresh,
+                                         uint32_t *out_plen, uint64_t *out_fgen,
+                                         uint64_t *out_bgen,
+                                         uint32_t *out_bseq, uint32_t *out_wctr);
+extern void     a64_files_state_init(void);
+extern uint32_t a64_files_get_dom_hwm(uint32_t dom_id);
+extern uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id);
+extern uint32_t a64_files_get_store_fenced(void);
+extern uint32_t a64_files_get_mounted(void);
+extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
+                                     const uint8_t *sec_opt, uint32_t sec_len,
+                                     uint64_t *out_rep, uint32_t *out_sinks);
 extern uint32_t a64_nic_admit_ipc(uint32_t src_dom, uint16_t op);
 extern uint16_t a64_nic_ipv4_checksum(const uint8_t *hdr, uint32_t len);
 extern uint32_t a64_nic_build_udp_frame(uint8_t *out, uint32_t out_cap,
@@ -44,11 +75,390 @@ static void linux_exit(uint64_t code) {
 
 static uint32_t g_checks = 0U;
 static uint8_t  g_frame[256];
+static uint8_t  g_aosk_sec[A64_AOSKBLK1_SECTOR_BYTES];
+static uint8_t  g_pq_scratch[CAP_MLDSA65_SCRATCH_MAX_ZERO] __attribute__((aligned(4096)));
+static uint8_t  g_pq_msg_sig[A64_SIGBLK_PQ_INPUT_BYTES];
+static uint8_t  g_multi_sigblk[1U + 3U * 3405U];
 
 #define CHK(cond, code) do { \
   g_checks++; \
   if (!(cond)) { linux_exit((uint64_t)(code)); } \
 } while (0)
+
+static int buf_all_byte(const uint8_t *p, uint32_t n, uint8_t want) {
+  for (uint32_t i = 0U; i < n; i++) {
+    if (p[i] != want) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Uses shared capstone_a64_sigblk.h helpers to mirror kernel_a64.c a64_stage1_verify_hybrid_pq
+ * return semantics (-14 framing, -15 order/dup, -122 PQ sig, -17 missed threshold, 0 ok). */
+static int64_t sigblock_verify_pq_aligned(const uint8_t *sigblk, uint64_t sigblk_len,
+                                          const uint8_t aosu1_hash[32],
+                                          uint8_t *scratch, uint64_t scratch_len,
+                                          uint64_t *out_n_valid) {
+  if (out_n_valid != NULL) {
+    *out_n_valid = 0ULL;
+  }
+  if (aosu1_hash == NULL) {
+    return A64_SIGBLK_ERR_FRAME;
+  }
+  int64_t f_rc = a64_sigblk_check_framing_and_order(sigblk, sigblk_len);
+  if (f_rc != A64_SIGBLK_OK) {
+    return f_rc;
+  }
+  uint8_t sig_cnt = sigblk[0];
+  uint8_t stmt[A64_SIGBLK_STMT_BYTES];
+  a64_sigblk_build_stmt(aosu1_hash, stmt);
+
+  uint64_t prev_ord = 0ULL;
+  uint64_t n_valid = 0ULL;
+  int saw_pq_fail = 0;
+  int order_ok = 1;
+  for (uint32_t i = 0U; i < (uint32_t)sig_cnt; i++) {
+    const uint8_t *ent = sigblk + 1U + (uint64_t)i * A64_SIGBLK_ENTRY_BYTES;
+    uint64_t ord_id = a64_sigblk_next_ordinal(sigblk, i, prev_ord);
+    if (ord_id <= prev_ord) {
+      order_ok = 0;
+    }
+    prev_ord = ord_id;
+
+    uint64_t is_known = 0ULL;
+    uint64_t is_rel = 0ULL;
+    a64_sigblk_classify_key(ent, PQ_FIX_KEY_ID, CAP_A64_AOST1_PLAT_KEY_ID,
+                            &is_known, &is_rel);
+    if (is_known == 1ULL && is_rel == 1ULL) {
+      a64_sigblk_build_pq_input(stmt, ent + 96U, g_pq_msg_sig);
+      int64_t rc = cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                                      g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                                      scratch, scratch_len);
+      if (rc == 0LL) {
+        n_valid++;
+      } else {
+        saw_pq_fail = 1;
+      }
+    }
+  }
+  int64_t admit = (order_ok && !saw_pq_fail && n_valid >= 1ULL) ? 1LL : 0LL;
+  int64_t rc = a64_sigblk_finalize_rc(admit, saw_pq_fail, 0);
+  if (rc == A64_SIGBLK_OK && out_n_valid != NULL) {
+    *out_n_valid = n_valid;
+  }
+  return rc;
+}
+
+static void init_valid_aosk_sector(uint8_t sec[A64_AOSKBLK1_SECTOR_BYTES],
+                                   uint16_t flags, uint32_t plen, uint64_t fgen,
+                                   uint64_t bgen, uint32_t bseq, uint32_t wctr) {
+  u_memset(sec, 0, A64_AOSKBLK1_SECTOR_BYTES);
+  sec[0] = 'A'; sec[1] = 'O'; sec[2] = 'S'; sec[3] = 'K';
+  sec[4] = 'B'; sec[5] = 'L'; sec[6] = 'K'; sec[7] = '1';
+  u_wr16_le(sec, 0x08U, A64_AOSKBLK1_VERSION);
+  u_wr16_le(sec, 0x0aU, flags);
+  u_wr32_le(sec, 0x0cU, plen);
+  u_wr64_le(sec, 0x10U, fgen);
+  u_wr64_le(sec, 0x18U, bgen);
+  u_wr32_le(sec, 0x20U, bseq);
+  u_wr32_le(sec, 0x24U, wctr);
+  sec[0x28] = 'A'; sec[0x29] = 'A'; sec[0x2a] = 'D'; sec[0x2b] = '1';
+  u_wr32_le(sec, 0x2cU, 0U);
+}
+
+static void run_ifc_and_aoskblk1_checks(void) {
+  /* 5. Section 2.2 IFC admission checks (user_a64_files.c) */
+  uint32_t out_hwm = 99U;
+  uint32_t out_sinks = 99U;
+  CHK(a64_files_ifc_admit(OP_FS_READ, 2U, 0U, 0x1fU, 0x05U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_OK, 90);
+  CHK(out_hwm == 2U && out_sinks == 0x05U, 91);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 0U, 2U, 0x1fU, 0x01U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_OK, 92);
+  CHK(out_hwm == 2U && out_sinks == 0x01U, 93);
+  CHK(a64_files_ifc_admit(OP_FS_WRITE, 2U, 2U, 0x07U, 0x05U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_OK, 94);
+  CHK(out_hwm == 2U && out_sinks == 0x05U, 95);
+  CHK(a64_files_ifc_admit(OP_FS_CREATE, 3U, 2U, 0x07U, 0x07U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_OK, 96);
+  CHK(a64_files_ifc_admit(OP_FS_WRITE, 1U, 2U, 0x3fU, 0x01U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_PERM, 97);
+  CHK(a64_files_ifc_admit(OP_FS_CREATE, 0U, 1U, 0x3fU, 0x01U, 0U, 1U, &out_hwm, &out_sinks) == CAP_ERR_PERM, 98);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 1U, 0U, 0x05U, 0x07U, 0U, 1U, NULL, NULL) == CAP_ERR_RIGHTS, 99);
+  CHK(a64_files_ifc_admit(OP_FS_WRITE, 2U, 1U, 0x04U, 0x01U, 0U, 1U, NULL, NULL) == CAP_ERR_RIGHTS, 100);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 0U, 0U, 0x3fU, 0x01U, 1U, 1U, NULL, NULL) == CAP_ERR_STATE, 101);
+  CHK(a64_files_ifc_admit(OP_FS_WRITE, 1U, 0U, 0x3fU, 0x01U, 1U, 1U, NULL, NULL) == CAP_ERR_STATE, 102);
+  CHK(a64_files_ifc_admit(OP_FS_STAT, 0U, 0U, 0x3fU, 0x00U, 0U, 0U, NULL, NULL) == CAP_ERR_STATE, 103);
+  CHK(a64_files_ifc_admit(OP_FS_LIST, 0U, 0U, 0x3fU, 0x00U, 0U, 0U, NULL, NULL) == CAP_ERR_STATE, 104);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 4U, 0U, 0x3fU, 0x01U, 0U, 1U, NULL, NULL) == CAP_ERR_ARG, 105);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 0U, 4U, 0x3fU, 0x01U, 0U, 1U, NULL, NULL) == CAP_ERR_ARG, 106);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 0U, 0U, 64U, 0x01U, 0U, 1U, NULL, NULL) == CAP_ERR_ARG, 107);
+  CHK(a64_files_ifc_admit(OP_FS_READ, 0U, 0U, 0x3fU, 64U, 0U, 1U, NULL, NULL) == CAP_ERR_ARG, 108);
+  CHK(a64_files_ifc_admit(0x9999U, 0U, 0U, 0x3fU, 0x01U, 0U, 1U, NULL, NULL) == CAP_ERR_NOSYS, 109);
+
+  /* 6. AOSKBLK1 encrypted sector header framing checks (L2: flags, block_gen, R9-01(b) retained vs fresh) */
+  uint32_t out_plen = 0U, out_bseq = 0U, out_wctr = 0U;
+  uint64_t out_fgen = 0ULL, out_bgen = 0ULL;
+  uint64_t active_fgen = 42ULL;
+  init_valid_aosk_sector(g_aosk_sec, A64_AOSKBLK1_FLAG_SUPERBLOCK, 4032U,
+                         active_fgen, 42ULL, (1U << 24) - 1U, (1U << 24) - 1U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U,
+                               &out_plen, &out_fgen, &out_bgen, &out_bseq, &out_wctr) == CAP_ERR_OK, 110);
+  CHK(out_plen == 4032U && out_fgen == active_fgen && out_bgen == 42ULL &&
+      out_bseq == ((1U << 24) - 1U) && out_wctr == ((1U << 24) - 1U), 111);
+  /* Retained immutable block (require_exact_fresh == 0): fgen < active_fgen && bgen <= fgen admitted! */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 512U, 10ULL, 7ULL, 3U, 9U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               &out_plen, &out_fgen, &out_bgen, &out_bseq, &out_wctr) == CAP_ERR_OK, 112);
+  CHK(out_plen == 512U && out_fgen == 10ULL && out_bgen == 7ULL && out_bseq == 3U && out_wctr == 9U, 113);
+  /* Same retained block rejected when require_exact_fresh == 1 -> CAP_ERR_AOSK_STALE */
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_AOSK_STALE, 114);
+  /* Negative: reserved flags bits non-zero -> CAP_ERR_CORRUPT */
+  u_wr16_le(g_aosk_sec, 0x0aU, 0x0002U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 115);
+  u_wr16_le(g_aosk_sec, 0x0aU, 0x8001U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 116);
+  u_wr16_le(g_aosk_sec, 0x0aU, 0U);
+  /* Negative: block_gen >= 2^48 -> CAP_ERR_LIMIT; block_gen > fgen or > active_fgen -> CAP_ERR_AOSK_STALE */
+  u_wr64_le(g_aosk_sec, 0x18U, (1ULL << 48));
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_LIMIT, 117);
+  u_wr64_le(g_aosk_sec, 0x18U, 11ULL); /* bgen(11) > fgen(10) */
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_AOSK_STALE, 118);
+  u_wr64_le(g_aosk_sec, 0x10U, active_fgen + 1ULL); /* fgen > active_fgen */
+  u_wr64_le(g_aosk_sec, 0x18U, active_fgen);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 0U,
+                               NULL, NULL, NULL, NULL, NULL) == CAP_ERR_AOSK_STALE, 119);
+  /* Restore fresh sector & check NULL / invalid args / bad magic / version / AAD / limits */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 4032U, active_fgen, active_fgen, 1U, 1U);
+  CHK(a64_files_aoskblk1_check(NULL, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_ARG, 120);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, (1ULL << 48), 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_ARG, 121);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 2U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_ARG, 122);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 512U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_SIZE, 123);
+  g_aosk_sec[7] = '2';
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 124);
+  g_aosk_sec[7] = '1';
+  u_wr16_le(g_aosk_sec, 0x08U, 2U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 125);
+  u_wr16_le(g_aosk_sec, 0x08U, A64_AOSKBLK1_VERSION);
+  g_aosk_sec[0x2b] = '2';
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 126);
+  g_aosk_sec[0x2b] = '1';
+  u_wr32_le(g_aosk_sec, 0x2cU, 1U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_CORRUPT, 127);
+  u_wr32_le(g_aosk_sec, 0x2cU, 0U);
+  u_wr32_le(g_aosk_sec, 0x0cU, 4033U);
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_SIZE, 128);
+  u_wr32_le(g_aosk_sec, 0x0cU, 4032U);
+  u_wr64_le(g_aosk_sec, 0x10U, (1ULL << 48));
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_LIMIT, 129);
+  u_wr64_le(g_aosk_sec, 0x10U, active_fgen);
+  u_wr32_le(g_aosk_sec, 0x20U, (1U << 24));
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_LIMIT, 130);
+  u_wr32_le(g_aosk_sec, 0x20U, 0U);
+  u_wr32_le(g_aosk_sec, 0x24U, (1U << 24));
+  CHK(a64_files_aoskblk1_check(g_aosk_sec, 4096U, active_fgen, 1U, NULL, NULL, NULL, NULL, NULL) == CAP_ERR_LIMIT, 131);
+  u_wr32_le(g_aosk_sec, 0x24U, 0U);
+}
+
+static void run_live_files_dispatch_checks(void) {
+  /* 7. Live a64_files_handle_req dispatch checks (H1, M1, M2, L2) */
+  uint64_t rep = 0ULL;
+  uint32_t out_sinks = 0U;
+  a64_files_state_init();
+  CHK(a64_files_get_mounted() == 0U && a64_files_get_store_fenced() == 1U, 132);
+
+  /* Unmounted & fenced: client reads/writes rejected with CAP_ERR_STATE */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 42ULL, 42ULL, 1U, 1U);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_STATE, 133);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_STATE, 134);
+
+  /* Non-KERNEL callers cannot invoke control ops (mount-seal, fence, policy, obj-meta) */
+  init_valid_aosk_sector(g_aosk_sec, A64_AOSKBLK1_FLAG_SUPERBLOCK, 256U, 42ULL, 42ULL, 0U, 1U);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_CTL_MOUNT_SEAL, 0U, 42U),
+                           g_aosk_sec, 4096U, &rep, NULL) == CAP_ERR_PERM, 135);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_CTL_STORE_FENCE, 0U, 0U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_PERM, 136);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_CTL_SET_DOM_POLICY, A64_DOM_INIT, 63U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_PERM, 137);
+  CHK(a64_files_handle_req(A64_DOM_BLK, 1ULL, a64_ipc_pack_req(OP_FS_CTL_SET_OBJ_META, (3U << 8) | 2U, 0U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_PERM, 138);
+
+  /* OP_FS_CTL_MOUNT_SEAL rejects non-superblock / stale sectors before admitting valid superblock */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 42ULL, 42ULL, 0U, 1U);
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_MOUNT_SEAL, 0U, 42U),
+                           g_aosk_sec, 4096U, &rep, NULL) == CAP_ERR_CORRUPT, 139);
+  init_valid_aosk_sector(g_aosk_sec, A64_AOSKBLK1_FLAG_SUPERBLOCK, 256U, 41ULL, 41ULL, 0U, 1U);
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_MOUNT_SEAL, 0U, 42U),
+                           g_aosk_sec, 4096U, &rep, NULL) == CAP_ERR_AOSK_STALE, 140);
+  CHK(a64_files_get_mounted() == 0U && a64_files_get_store_fenced() == 1U, 141);
+  init_valid_aosk_sector(g_aosk_sec, A64_AOSKBLK1_FLAG_SUPERBLOCK, 256U, 42ULL, 42ULL, 0U, 1U);
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_MOUNT_SEAL, 0U, 42U),
+                           g_aosk_sec, 4096U, &rep, NULL) == CAP_ERR_OK, 142);
+  CHK(a64_files_get_mounted() == 1U && a64_files_get_store_fenced() == 0U, 143);
+
+  /* Store fence latch denies live writes/reads; un-fence restores access */
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_STORE_FENCE, 0U, 1U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_OK && a64_files_get_store_fenced() == 1U, 144);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_STATE, 145);
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_STORE_FENCE, 0U, 0U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_OK && a64_files_get_store_fenced() == 0U, 146);
+
+  /* H1: Client-supplied IFC bits in arg30 are IGNORED; Files resolves obj 3 (cls=2, sinks=0x01, retained) */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 10ULL, 5ULL, 2U, 3U); /* R9-01(b) retained block */
+  uint32_t spoof_read_arg = 3U | (0U << 28) | (0U << 22); /* client claims cls=0, sinks=0 */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, spoof_read_arg),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_OK, 147);
+  CHK(out_sinks == 0x01U && a64_files_get_dom_last_sinks(A64_DOM_INIT) == 0x01U &&
+      (a64_ipc_rep_val24(rep) >> 16) == 0x01U && a64_files_get_dom_hwm(A64_DOM_INIT) == 2U, 148);
+  /* Client tries write-down to obj 2 (cls=0) while spoofing cls=3 in arg30 -> DENIED CAP_ERR_PERM! */
+  uint32_t spoof_write_arg = 2U | (3U << 28) | (0U << 22);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, spoof_write_arg),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_PERM, 149);
+  /* H1: Sink-subset confinement from Files-owned dom_sinks_ceil[INIT]=0x01 rejects obj 4 (sinks=0x05) */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 42ULL, 42ULL, 4U, 5U);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 4U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_RIGHTS, 150);
+  /* KERNEL raises INIT sink ceiling to 0x05 -> obj 4 read succeeds with resolved out_sinks == 0x05, hwm -> 3 */
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_SET_DOM_POLICY, A64_DOM_INIT, 0x05U),
+                           NULL, 0U, &rep, NULL) == CAP_ERR_OK, 151);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 4U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_OK, 152);
+  CHK(out_sinks == 0x05U && a64_files_get_dom_hwm(A64_DOM_INIT) == 3U, 153);
+
+  /* M1: Per-domain HWM isolation (FILES gen 1 unaffected by INIT hwm=3) + respawn gen reset + stale gen reject */
+  CHK(a64_files_get_dom_hwm(A64_DOM_FILES) == 0U, 154);
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK, 155);
+  /* INIT respawns with gen=2 -> HWM resets to 0 -> write to cls=0 obj 2 now succeeds */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
+      a64_files_get_dom_hwm(A64_DOM_INIT) == 0U, 156);
+  /* Stale INIT gen=1 < 2 rejected with CAP_ERR_STALE */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_STALE, 157);
+
+  /* M2: Live AOSKBLK1 rejection on READ (stale fresh-ptr, tampered magic, bad retained bgen, NULL sec) */
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 41ULL, 41ULL, 1U, 1U); /* stale for fresh-ptr obj 2 */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_AOSK_STALE, 158);
+  g_aosk_sec[0] = 'X';
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_CORRUPT, 159);
+  init_valid_aosk_sector(g_aosk_sec, 0U, 256U, 10ULL, 43ULL, 1U, 1U); /* bgen > active_fgen */
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 3U),
+                           g_aosk_sec, 4096U, &rep, &out_sinks) == CAP_ERR_AOSK_STALE &&
+      a64_files_get_dom_hwm(A64_DOM_INIT) == 0U, 160);
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_ARG, 161);
+}
+
+static void run_live_a64_mldsa65_pq_checks(void) {
+  /* 8. LIVE AArch64 C-PQ1 ML-DSA-65 verification & NEG-13 against real packed CAPSTONE-A64-V1 disk */
+  CHK(PQ_FIX_SIGBLOCK_LEN == 1U + 3405U && PQ_FIX_SIGBLOCK[0] == 1U, 170);
+  CHK(u_memeq(PQ_FIX_SIGBLOCK + 1U, PQ_FIX_KEY_ID, 32U) == 1, 171);
+  CHK(PQ_FIX_AOSU1_LEN >= 389U && PQ_FIX_AOSU1_WIRE[0] == 'A' && PQ_FIX_AOSU1_WIRE[4] == '1', 172);
+
+  /* Build Section 2.5 msg_and_sig = u32_le(40) || "AOSTS1\0" || u8(2) || sha256(AOSU1_wire) || sig[3309] */
+  uint8_t stmt[A64_SIGBLK_STMT_BYTES];
+  a64_sigblk_build_stmt(PQ_FIX_AOSU1_HASH, stmt);
+  a64_sigblk_build_pq_input(stmt, PQ_FIX_SIGBLOCK + 1U + 96U, g_pq_msg_sig);
+
+  /* Positive: valid hybrid AOSU1 + SigBlock -> cap_mldsa65_verify == 0 AND full 64 KiB scratch zeroized */
+  u_memset(g_pq_scratch, 0xa5, sizeof(g_pq_scratch));
+  CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                         g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 0LL, 173);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 174);
+
+  /* Positive via shared kernel-aligned SigBlock validation path */
+  uint64_t nv = 0ULL;
+  u_memset(g_pq_scratch, 0x55, sizeof(g_pq_scratch));
+  CHK(sigblock_verify_pq_aligned(PQ_FIX_SIGBLOCK, PQ_FIX_SIGBLOCK_LEN,
+                                 PQ_FIX_AOSU1_HASH, g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_OK &&
+      nv == 1ULL, 175);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 176);
+
+  /* NEG-13a: 1-bit flip inside 3,309-byte ML-DSA-65 signature (first, middle, last byte) -> 1 + 64 KiB zeroized */
+  static const uint32_t flip_offs[3] = { 0U, 1500U, 3308U };
+  for (uint32_t fi = 0U; fi < 3U; fi++) {
+    uint32_t pos = 44U + flip_offs[fi];
+    g_pq_msg_sig[pos] ^= 0x01U;
+    u_memset(g_pq_scratch, 0x5a, sizeof(g_pq_scratch));
+    CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                           g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                           g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 177U + fi * 2U);
+    CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 178U + fi * 2U);
+    g_pq_msg_sig[pos] ^= 0x01U;
+  }
+
+  /* NEG-13b: Wrong FIPS 204 context ("AOSTS2" valid signature over identical 40-byte stmt) -> 1 + 64 KiB zeroized */
+  u_memcpy(g_pq_msg_sig + 44U, PQ_FIX_SIG_WRONG_CTX, CAP_MLDSA65_SIG_BYTES);
+  u_memset(g_pq_scratch, 0x3c, sizeof(g_pq_scratch));
+  CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                         g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 183);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 184);
+  u_memcpy(g_pq_msg_sig + 44U, PQ_FIX_SIGBLOCK + 1U + 96U, CAP_MLDSA65_SIG_BYTES);
+
+  /* NEG-13c: Insufficient scratch (16383 B) -> 2 AND full 64 KiB scratch completely untouched */
+  u_memset(g_pq_scratch, 0xc3, sizeof(g_pq_scratch));
+  CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                         g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                         g_pq_scratch, 16383ULL) == 2LL, 185);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0xc3U) == 1, 186);
+
+  /* L1: Kernel-aligned framing (-14), duplicate/unsorted (-15), unknown/wrong-role skip, and threshold (-17) */
+  uint8_t bad_cnt0[1] = { 0U };
+  CHK(sigblock_verify_pq_aligned(bad_cnt0, 1ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 187);
+  CHK(sigblock_verify_pq_aligned(PQ_FIX_SIGBLOCK, PQ_FIX_SIGBLOCK_LEN - 1ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_FRAME, 188);
+  g_multi_sigblk[0] = 2U;
+  u_memcpy(g_multi_sigblk + 1U, PQ_FIX_SIGBLOCK + 1U, 3405U);
+  u_memcpy(g_multi_sigblk + 1U + 3405U, PQ_FIX_SIGBLOCK + 1U, 3405U);
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 189);
+  g_multi_sigblk[1U + 3405U + 96U] ^= 0x01U;
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 190);
+  g_multi_sigblk[1U] = 0xffU;
+  g_multi_sigblk[1U + 3405U] = 0x00U;
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 2ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_ORDER, 191);
+  /* Unknown-only & wrong-role-only -> A64_SIGBLK_ERR_THR (-17, NOT PQ_SIG!) */
+  g_multi_sigblk[0] = 1U;
+  u_memset(g_multi_sigblk + 1U, 0x11, 3405U);
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 192);
+  u_memcpy(g_multi_sigblk + 1U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_ERR_THR, 193);
+  /* Mixed sorted [unknown(0x11..), valid release(0xe7..), wrong-role platform(0xf2..)] -> OK (nv=1) */
+  g_multi_sigblk[0] = 3U;
+  u_memset(g_multi_sigblk + 1U, 0x11, 3405U);
+  u_memcpy(g_multi_sigblk + 1U + 3405U, PQ_FIX_SIGBLOCK + 1U, 3405U);
+  u_memset(g_multi_sigblk + 1U + 2U * 3405U, 0x22, 3405U);
+  u_memcpy(g_multi_sigblk + 1U + 2U * 3405U, CAP_A64_AOST1_PLAT_KEY_ID, 32U);
+  CHK(sigblock_verify_pq_aligned(g_multi_sigblk, 1ULL + 3ULL * 3405ULL, PQ_FIX_AOSU1_HASH,
+                                 g_pq_scratch, sizeof(g_pq_scratch), &nv) == A64_SIGBLK_OK &&
+      nv == 1ULL, 194);
+
+  /* Malformed pk_len / total_len -> 1 + scratch zeroized */
+  u_memset(g_pq_scratch, 0x7e, sizeof(g_pq_scratch));
+  CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES - 1ULL,
+                         g_pq_msg_sig, sizeof(g_pq_msg_sig),
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 195);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 196);
+  u_memset(g_pq_scratch, 0x7e, sizeof(g_pq_scratch));
+  CHK(cap_mldsa65_verify(PQ_FIX_ML_PK, CAP_MLDSA65_PK_BYTES,
+                         g_pq_msg_sig, sizeof(g_pq_msg_sig) - 1ULL,
+                         g_pq_scratch, sizeof(g_pq_scratch)) == 1LL, 197);
+  CHK(buf_all_byte(g_pq_scratch, (uint32_t)sizeof(g_pq_scratch), 0x00U) == 1, 198);
+}
 
 int run_all_user_unit_checks(void) {
   /* 1. user_a64_init: fault supervision policy */
@@ -121,23 +531,26 @@ int run_all_user_unit_checks(void) {
   CHK(flen == 54U, 80);
   CHK(g_frame[12] == 0x08U && g_frame[13] == 0x00U, 81);
   CHK(g_frame[14] == 0x45U && g_frame[23] == 17U, 82);
-  /* RFC 791 checksum verification over the 20-byte IPv4 header including checksum field must yield 0. */
   CHK(a64_nic_ipv4_checksum(g_frame + 14U, 20U) == 0U, 83);
   CHK(u_memeq(g_frame + 42U, payload, 12U) == 1, 84);
-  /* Negative framing rejections */
   CHK(a64_nic_build_udp_frame(g_frame, 32U, 0x0a00020fU, 0x0a000202U, 49152U, 4433U, payload, 12U) == 0U, 85);
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x7f000001U, 49152U, 4433U, payload, 12U) == 0U, 86);
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a000202U, 49152U, 0U, payload, 12U) == 0U, 87);
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a000202U, 49152U, 4433U, payload, 1401U) == 0U, 88);
 
-  return (g_checks == 56U) ? 0 : 99;
+  run_ifc_and_aoskblk1_checks();
+  run_live_files_dispatch_checks();
+  run_live_a64_mldsa65_pq_checks();
+
+  return (g_checks == 157U) ? 0 : 199;
 }
 
 __attribute__((section(".text.start")))
 void _start(void) {
   int rc = run_all_user_unit_checks();
   if (rc == 0) {
-    static const char ok_msg[] = "PASS qemu-aarch64 EL0 services unit checks (56/56 checks: init+blk+files+nic)\n";
+    static const char ok_msg[] =
+      "PASS qemu-aarch64 EL0 + C-PQ1 ML-DSA-65 unit suite (157/157 checks: init+blk+files+nic+IFC+AOSKBLK1+live-dispatch+ML-DSA-65+NEG-13)\n";
     linux_write(ok_msg, sizeof(ok_msg) - 1U);
   }
   linux_exit((uint64_t)rc);

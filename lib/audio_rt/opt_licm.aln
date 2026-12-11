@@ -17,7 +17,11 @@
     excl-kstate-rns
     step-promote-kstate
     SForInterPlan sfi-vn sfi-n sfi-accs sfi-vg-hoist sfi-fr-body sfi-vg-flush sfi-tail-outs
-    step-match-sfor-interchange)
+    step-match-sfor-interchange
+    CascadeChan cc-in-port cc-out-port cc-x-var cc-vn cc-n cc-inv-hoist cc-state-pre cc-st-hoist cc-fr-body cc-st-flush
+    CascadePlan cas-hoist cas-chans
+    step-match-cascade-interchange cas-widen-f32x4 cas-lockstep-p
+    expr-nonnan-f32-p step-out-nonnan-p)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.eval :as ev)
@@ -873,4 +877,558 @@
                             (vpost (cdr (cdr vp)))
                             (sp (split-vg-body k vn pmap accs hnms nil lbody nil nil)))
                        (make-SForInterPlan vn n accs (append (car sp) vpre) (cdr sp) vpost touts))))))))
-          (_ nil))))))
+          (_ nil)))))
+
+  ;; ---- Static Non-NaN Scalar `TF32` Analysis (0-ULP redundant output canonicalization elision) ----
+
+  ;; True when scalar `TF32` expression `e` is statically guaranteed never to evaluate to NaN given `nn` non-NaN vars.
+  (def expr-nonnan-f32-p ((nn (list str)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (fx<= (fxand bits 2147483647) 2139095040))
+      ((ir/XVar nm) (not (null (member nm nn))))
+      ((ir/XGuard ty _ r) (and (equal ty (ir/TF32)) (expr-nonnan-f32-p nn r)))
+      ((ir/XFUn op ty a)
+       (and (equal ty (ir/TF32))
+            (or (equal op (ir/FFlush)) (equal op (ir/FNeg)) (equal op (ir/FAbs)))
+            (expr-nonnan-f32-p nn a)))
+      ((ir/XFBin op ty a b)
+       (and (equal ty (ir/TF32))
+            (or (equal op (ir/FPmin)) (equal op (ir/FPmax)))
+            (expr-nonnan-f32-p nn a)
+            (expr-nonnan-f32-p nn b)))
+      ((ir/XSelect ty m a b)
+       (and (equal ty (ir/TF32))
+            (or (and (expr-nonnan-f32-p nn a) (expr-nonnan-f32-p nn b))
+                (and (expr-nonnan-f32-p nn b)
+                     (match m
+                       ((ir/XFCmp op cty ca cb)
+                        (and (equal op (ir/FEq)) (equal cty (ir/TF32)) (equal ca cb) (equal ca a)))
+                       (_ nil))))))
+      ((ir/XCvt op _ to _)
+       (and (equal to (ir/TF32)) (or (equal op (ir/CvtS)) (equal op (ir/CvtU)))))
+      (_ nil)))
+
+  ;; Walk `ss` verifying every `(SOut pt e)` satisfies `expr-nonnan-f32-p`; returns `(pair saw-out all-ok)`.
+  (def- stmts-out-nonnan-p ((ss (list ir/Stmt)) (pt i64) (mut (list str)) (nn (list str)) (saw bool))
+      -> (pair bool bool)
+    (if (null ss) (cons saw t)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (let ((nn1 (if (and (equal ty (ir/TF32)) (null (member nm mut)) (expr-nonnan-f32-p nn e))
+                      (cons nm nn)
+                      (remove-str nn nm nil))))
+           (stmts-out-nonnan-p (cdr ss) pt mut nn1 saw)))
+        ((ir/SOut p e)
+         (if (fx= p pt)
+           (if (expr-nonnan-f32-p nn e)
+             (stmts-out-nonnan-p (cdr ss) pt mut nn t)
+             (cons t nil))
+           (stmts-out-nonnan-p (cdr ss) pt mut nn saw)))
+        ((ir/SIf _ th el)
+         (let ((rt (stmts-out-nonnan-p th pt mut nn nil))
+               (re (stmts-out-nonnan-p el pt mut nn nil)))
+           (if (and (cdr rt) (cdr re))
+             (stmts-out-nonnan-p (cdr ss) pt mut nn (or saw (or (car rt) (car re))))
+             (cons t nil))))
+        ((ir/SFor vn _ body)
+         (let ((rb (stmts-out-nonnan-p body pt mut (remove-str nn vn nil) nil)))
+           (if (cdr rb)
+             (stmts-out-nonnan-p (cdr ss) pt mut nn (or saw (car rb)))
+             (cons t nil))))
+        ((ir/SLoopExit vn _ _ body)
+         (let ((rb (stmts-out-nonnan-p body pt mut (remove-str nn vn nil) nil)))
+           (if (cdr rb)
+             (stmts-out-nonnan-p (cdr ss) pt mut nn (or saw (car rb)))
+             (cons t nil))))
+        (_ (stmts-out-nonnan-p (cdr ss) pt mut nn saw)))))
+
+  ;; True when every `(SOut pt e)` in step `st` is statically guaranteed non-NaN (and at least one exists).
+  (def step-out-nonnan-p ((st ir/Step) (pt i64)) -> bool
+    (let* ((body (ir/step-body st))
+           (mut (mutated-vars body nil))
+           (r (stmts-out-nonnan-p body pt mut nil nil)))
+      (and (car r) (cdr r))))
+
+  ;; ---- General 0-ULP Cascade-Stage Interchange (e.g., W1 `biquad8` stereo 8-section cascade) ----
+
+  ;; One independent per-channel cascade pipeline `(SLet x (XIn c)) -> (SFor vn n body) -> (SOut out-port x)`.
+  (struct CascadeChan
+    (in-port i64)
+    (out-port i64)
+    (x-var str)
+    (vn str)
+    (n i64)
+    (inv-hoist (list ir/Stmt))
+    (state-pre (list ir/Stmt))
+    (fr-body (list ir/Stmt))
+    (st-flush (list ir/Stmt)))
+
+  ;; Certified multi-channel cascade-stage interchange plan for a single-step frame kernel.
+  (struct CascadePlan
+    (hoist (list ir/Stmt))
+    (chans (list CascadeChan)))
+
+  ;; Accessors for `CascadeChan` and `CascadePlan`.
+  (def cc-in-port ((c CascadeChan)) -> i64 (CascadeChan-in-port c))
+  (def cc-out-port ((c CascadeChan)) -> i64 (CascadeChan-out-port c))
+  (def cc-x-var ((c CascadeChan)) -> str (CascadeChan-x-var c))
+  (def cc-vn ((c CascadeChan)) -> str (CascadeChan-vn c))
+  (def cc-n ((c CascadeChan)) -> i64 (CascadeChan-n c))
+  (def cc-inv-hoist ((c CascadeChan)) -> (list ir/Stmt) (CascadeChan-inv-hoist c))
+  (def cc-state-pre ((c CascadeChan)) -> (list ir/Stmt) (CascadeChan-state-pre c))
+  (def cc-st-hoist ((c CascadeChan)) -> (list ir/Stmt)
+    (append (CascadeChan-inv-hoist c) (CascadeChan-state-pre c)))
+  (def cc-fr-body ((c CascadeChan)) -> (list ir/Stmt) (CascadeChan-fr-body c))
+  (def cc-st-flush ((c CascadeChan)) -> (list ir/Stmt) (CascadeChan-st-flush c))
+  (def cas-hoist ((p CascadePlan)) -> (list ir/Stmt) (CascadePlan-hoist p))
+  (def cas-chans ((p CascadePlan)) -> (list CascadeChan) (CascadePlan-chans p))
+
+  ;; True when two affine `KState` ranges `s1*i+o1+[0..l1)` (`0<=i<n1`) and `s2*j+o2+[0..l2)` (`0<=j<n2`)
+  ;; are strictly disjoint across all `(i, j)` (either non-overlapping bounding intervals or disjoint mod-stride).
+  (def- cas-pair-disjoint-p ((s1 i64) (o1 i64) (l1 i64) (n1 i64) (s2 i64) (o2 i64) (l2 i64) (n2 i64)) -> bool
+    (or (fx<= (fx+ o1 (fx+ (fx* (fx- n1 1) s1) l1)) o2)
+        (fx<= (fx+ o2 (fx+ (fx* (fx- n2 1) s2) l2)) o1)
+        (and (fx= s1 s2)
+             (let ((r1 (fxmod o1 s1)) (r2 (fxmod o2 s1)))
+               (and (fx<= (fx+ r1 l1) s1)
+                    (fx<= (fx+ r2 l2) s1)
+                    (or (fx<= (fx+ r1 l1) r2) (fx<= (fx+ r2 l2) r1)))))))
+
+  ;; Check slot `(rn, s, o, ty)` against same-channel slots (same slot allowed if identical type) and
+  ;; prior-channel slots (strictly disjoint required for zero cross-channel `KState` dependency).
+  (def- cas-slot-same-ok-p ((rn str) (s i64) (o i64) (ty ir/Ty) (n i64) (slots (list VgSlot))) -> bool
+    (if (null slots) t
+      (let* ((it (car slots))
+             (ok (if (not (equal (VgSlot-rn it) rn)) t
+                   (let ((s2 (VgSlot-stride it)) (o2 (VgSlot-off it)) (ty2 (VgSlot-ty it)))
+                     (if (and (fx= s s2) (fx= o o2))
+                       (equal ty ty2)
+                       (cas-pair-disjoint-p s o (ty-lanes ty) n s2 o2 (ty-lanes ty2) n))))))
+        (and ok (cas-slot-same-ok-p rn s o ty n (cdr slots))))))
+
+  ;; Check slot `(rn, s, o, ty)` is strictly disjoint from all `prev-slots` `(pair n-prev VgSlot)` of earlier channels.
+  (def- cas-slot-prev-ok-p ((rn str) (s i64) (o i64) (ty ir/Ty) (n i64) (prev (list (pair i64 VgSlot)))) -> bool
+    (if (null prev) t
+      (let* ((n2 (car (car prev))) (it (cdr (car prev)))
+             (ok (if (not (equal (VgSlot-rn it) rn)) t
+                   (cas-pair-disjoint-p s o (ty-lanes ty) n (VgSlot-stride it) (VgSlot-off it)
+                                        (ty-lanes (VgSlot-ty it)) n2))))
+        (and ok (cas-slot-prev-ok-p rn s o ty n (cdr prev))))))
+
+  ;; True when every `IVar` in `ix` is present in `allowed`.
+  (def- ix-vars-allowed-p ((allowed (list str)) (ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IVar nm) (not (null (member nm allowed))))
+      ((ir/IAdd a b) (and (ix-vars-allowed-p allowed a) (ix-vars-allowed-p allowed b)))
+      ((ir/IMulc _ a) (ix-vars-allowed-p allowed a))
+      ((ir/IMask _ a) (ix-vars-allowed-p allowed a))
+      ((ir/IClamp _ _ a) (ix-vars-allowed-p allowed a))
+      (_ t)))
+
+  ;; Scan expression `e` inside a cascade channel's `SFor vn n` enforcing strict lexical isolation (`allowed`),
+  ;; zero I/O/delay ops, and disjoint affine `KState[vn]` slots. Returns `(ok . slots)`.
+  (def- scan-cas-expr ((k ir/Kernel) (vn str) (n i64) (allowed (list str)) (prev (list (pair i64 VgSlot)))
+                       (e ir/Expr) (slots (list VgSlot))) -> (pair bool (list VgSlot))
+    (match e
+      ((ir/XIn _) (cons nil slots))
+      ((ir/XBlockIn _ _) (cons nil slots))
+      ((ir/XDelayRead _ _) (cons nil slots))
+      ((ir/XVar nm) (cons (not (null (member nm allowed))) slots))
+      ((ir/XIdx idx) (cons (ix-vars-allowed-p allowed idx) slots))
+      ((ir/XLoad ty rn idx)
+       (if-some (r (ir/kernel-find-region k rn))
+         (cond
+           ((inv-region-p k rn) (cons (ix-only-vn-p vn idx) slots))
+           ((and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
+            (if-some (lin (match-lin-ix vn idx))
+              (let* ((s (car lin)) (o (cdr lin)) (lns (ty-lanes ty)))
+                (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
+                         (cas-slot-same-ok-p rn s o ty n slots)
+                         (cas-slot-prev-ok-p rn s o ty n prev))
+                  (cons t (add-vg-slot slots rn s o ty nil nil))
+                  (cons nil slots)))
+              (cons nil slots)))
+           (t (cons nil slots)))
+         (cons nil slots)))
+      ((ir/XFBin _ _ a b)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev b (cdr ra)) ra)))
+      ((ir/XFUn _ _ a) (scan-cas-expr k vn n allowed prev a slots))
+      ((ir/XFma _ a b c)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (not (car ra)) ra
+           (let ((rb (scan-cas-expr k vn n allowed prev b (cdr ra))))
+             (if (car rb) (scan-cas-expr k vn n allowed prev c (cdr rb)) rb)))))
+      ((ir/XFCmp _ _ a b)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev b (cdr ra)) ra)))
+      ((ir/XIBin _ _ a b)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev b (cdr ra)) ra)))
+      ((ir/XIUn _ _ a) (scan-cas-expr k vn n allowed prev a slots))
+      ((ir/XICmp _ _ a b)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev b (cdr ra)) ra)))
+      ((ir/XSelect _ m a b)
+       (let ((rm (scan-cas-expr k vn n allowed prev m slots)))
+         (if (not (car rm)) rm
+           (let ((ra (scan-cas-expr k vn n allowed prev a (cdr rm))))
+             (if (car ra) (scan-cas-expr k vn n allowed prev b (cdr ra)) ra)))))
+      ((ir/XGuard _ a r)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev r (cdr ra)) ra)))
+      ((ir/XCvt _ _ _ a) (scan-cas-expr k vn n allowed prev a slots))
+      ((ir/XSplat _ a) (scan-cas-expr k vn n allowed prev a slots))
+      ((ir/XExtract _ _ a) (scan-cas-expr k vn n allowed prev a slots))
+      ((ir/XInsert _ _ a v)
+       (let ((ra (scan-cas-expr k vn n allowed prev a slots)))
+         (if (car ra) (scan-cas-expr k vn n allowed prev v (cdr ra)) ra)))
+      ((ir/XHadd _ a) (scan-cas-expr k vn n allowed prev a slots))
+      (_ (cons t slots))))
+
+  ;; Scan flat statements inside a cascade channel's `SFor vn n`: only `x-var` may be `SSet`, only affine
+  ;; disjoint `KState[vn]` may be read/written, and zero cross-channel/delay/control hazards.
+  (def- scan-cas-stmts ((k ir/Kernel) (x-var str) (vn str) (n i64) (hnms (list str)) (allowed (list str))
+                        (prev (list (pair i64 VgSlot))) (ss (list ir/Stmt)) (slots (list VgSlot)))
+      -> (pair bool (list VgSlot))
+    (if (null ss)
+      (cons t slots)
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (if (or (equal nm x-var) (equal nm vn) (not (null (member nm hnms))))
+           (cons nil slots)
+           (let ((re (scan-cas-expr k vn n allowed prev e slots)))
+             (if (car re)
+               (scan-cas-stmts k x-var vn n hnms (cons nm allowed) prev (cdr ss) (cdr re))
+               (cons nil slots)))))
+        ((ir/SSet nm e)
+         (if (not (equal nm x-var))
+           (cons nil slots)
+           (let ((re (scan-cas-expr k vn n allowed prev e slots)))
+             (if (car re)
+               (scan-cas-stmts k x-var vn n hnms allowed prev (cdr ss) (cdr re))
+               (cons nil slots)))))
+        ((ir/SStore ty rn idx v)
+         (let ((rv (scan-cas-expr k vn n allowed prev v slots)))
+           (if (not (car rv)) (cons nil slots)
+             (if-some (r (ir/kernel-find-region k rn))
+               (if (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
+                 (if-some (lin (match-lin-ix vn idx))
+                   (let* ((s (car lin)) (o (cdr lin)) (lns (ty-lanes ty)))
+                     (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
+                              (cas-slot-same-ok-p rn s o ty n (cdr rv))
+                              (cas-slot-prev-ok-p rn s o ty n prev))
+                       (scan-cas-stmts k x-var vn n hnms allowed prev (cdr ss) (add-vg-slot (cdr rv) rn s o ty t nil))
+                       (cons nil slots)))
+                   (cons nil slots))
+                 (cons nil slots))
+               (cons nil slots)))))
+        (_ (cons nil slots)))))
+
+  ;; Partition cascade channel loop body `ss` into `(st-hoist . fr-body)`, rewriting promoted `KState[vn]`
+  ;; accesses to `XVar`/`SSet` while leaving `x-var` updates and dependent computations in `fr-body`.
+  (def- split-cas-body ((k ir/Kernel) (vn str) (pmap (map str str)) (inv-vars (list str)) (seen (list str))
+                        (ss (list ir/Stmt)) (sth (list ir/Stmt)) (frb (list ir/Stmt)))
+      -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (null ss)
+      (cons (reverse sth) (reverse frb))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (and (null (member nm seen)) (expr-vg-inv-p k vn inv-vars e))
+           (split-cas-body k vn pmap (cons nm inv-vars) (cons nm seen) (cdr ss) (cons (car ss) sth) frb)
+           (split-cas-body k vn pmap (remove-str inv-vars nm nil) (cons nm seen) (cdr ss) sth
+                           (cons (ir/SLet nm ty (rw-vg-expr vn pmap e)) frb))))
+        ((ir/SStore ty rn idx v)
+         (let ((v1 (rw-vg-expr vn pmap v)))
+           (if-some (lin (match-lin-ix vn idx))
+             (if-some (nm (map-get pmap (vg-slot-key rn (car lin) (cdr lin))))
+               (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SSet nm v1) frb))
+               (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SStore ty rn idx v1) frb)))
+             (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SStore ty rn idx v1) frb)))))
+        ((ir/SSet nm e)
+         (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SSet nm (rw-vg-expr vn pmap e)) frb)))
+        (other (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons other frb))))))
+
+  ;; Tag every `VgSlot` in `slots` with trip count `n` and prepend to `acc`.
+  (def- tag-prev-slots ((n i64) (slots (list VgSlot)) (acc (list (pair i64 VgSlot)))) -> (list (pair i64 VgSlot))
+    (if (null slots) acc (tag-prev-slots n (cdr slots) (cons (cons n (car slots)) acc))))
+
+  ;; Peel leading immutable segment-invariant `SLet`s from `ss` (never mutated in `mut`), returning `(hoist . rest)`.
+  (def- peel-leading-hoist ((k ir/Kernel) (ss (list ir/Stmt)) (mut (list str)) (inv (list str)) (acc (list ir/Stmt)))
+      -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (null ss) (cons (reverse acc) nil)
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (if (and (null (member nm mut)) (null (member nm inv)) (expr-inv-p k inv e))
+           (peel-leading-hoist k (cdr ss) mut (cons nm inv) (cons (car ss) acc))
+           (cons (reverse acc) ss)))
+        (_ (cons (reverse acc) ss)))))
+
+  ;; Substitute `(XVar old) -> (XVar new)` across expression `e`.
+  (def- subst-var-expr ((old str) (nw str) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XVar nm) (if (equal nm old) (ir/XVar nw) e))
+      ((ir/XFBin op ty a b) (ir/XFBin op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (subst-var-expr old nw a)))
+      ((ir/XFma ty a b c) (ir/XFma ty (subst-var-expr old nw a) (subst-var-expr old nw b) (subst-var-expr old nw c)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
+      ((ir/XIBin op ty a b) (ir/XIBin op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
+      ((ir/XIUn op ty a) (ir/XIUn op ty (subst-var-expr old nw a)))
+      ((ir/XICmp op ty a b) (ir/XICmp op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (subst-var-expr old nw m) (subst-var-expr old nw a) (subst-var-expr old nw b)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (subst-var-expr old nw a) (subst-var-expr old nw r)))
+      ((ir/XCvt op fr to a) (ir/XCvt op fr to (subst-var-expr old nw a)))
+      ((ir/XSplat ty a) (ir/XSplat ty (subst-var-expr old nw a)))
+      ((ir/XExtract ty l a) (ir/XExtract ty l (subst-var-expr old nw a)))
+      ((ir/XInsert ty l a v) (ir/XInsert ty l (subst-var-expr old nw a) (subst-var-expr old nw v)))
+      ((ir/XHadd ty a) (ir/XHadd ty (subst-var-expr old nw a)))
+      (_ e)))
+
+  ;; True when flat statement list `ss` reads `nm` in any expression (stopping if shadowed by `SLet nm`).
+  (def- stmts-reads-var-p ((nm str) (ss (list ir/Stmt))) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SLet b _ e) (or (expr-uses-any-p (list nm) e) (if (equal b nm) nil (stmts-reads-var-p nm (cdr ss)))))
+        ((ir/SSet _ e) (or (expr-uses-any-p (list nm) e) (stmts-reads-var-p nm (cdr ss))))
+        ((ir/SStore _ _ _ v) (or (expr-uses-any-p (list nm) v) (stmts-reads-var-p nm (cdr ss))))
+        (_ (stmts-reads-var-p nm (cdr ss))))))
+
+  ;; True when flat `ss` never mutates/shadows `src` before the last read of `old` (and never mutates `old`).
+  (def- copy-prop-safe-p ((old str) (src str) (ss (list ir/Stmt)) (src-dirty bool)) -> bool
+    (if (null ss)
+      t
+      (match (car ss)
+        ((ir/SLet b _ e)
+          (cond
+            ((and src-dirty (expr-uses-any-p (list old) e)) nil)
+            ((equal b old) t)
+            (t
+             (copy-prop-safe-p old src (cdr ss) (or src-dirty (equal b src))))))
+        ((ir/SSet b e)
+         (cond
+           ((equal b old) nil)
+           ((and src-dirty (expr-uses-any-p (list old) e)) nil)
+           (t (copy-prop-safe-p old src (cdr ss) (or src-dirty (equal b src))))))
+        ((ir/SStore _ _ _ v)
+         (if (and src-dirty (expr-uses-any-p (list old) v)) nil
+           (copy-prop-safe-p old src (cdr ss) src-dirty)))
+        (_ nil))))
+
+  ;; Substitute `old -> src` across flat `ss` until `old` is shadowed.
+  (def- subst-var-stmts ((old str) (src str) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet b ty e)
+         (let ((s1 (ir/SLet b ty (subst-var-expr old src e))))
+           (if (equal b old) (append (reverse (cons s1 acc)) (cdr ss))
+             (subst-var-stmts old src (cdr ss) (cons s1 acc)))))
+        ((ir/SSet b e)
+         (subst-var-stmts old src (cdr ss) (cons (ir/SSet b (subst-var-expr old src e)) acc)))
+        ((ir/SStore ty rn ix v)
+         (subst-var-stmts old src (cdr ss) (cons (ir/SStore ty rn ix (subst-var-expr old src v)) acc)))
+        (other (subst-var-stmts old src (cdr ss) (cons other acc))))))
+
+  ;; Try fusing `(SLet tmp ty e)` into a later `(SSet tgt (XVar tmp))` if `tmp` is unused elsewhere and `tgt`
+  ;; is untouched in between; returns updated tail or `nil`.
+  (def- try-fuse-slet-sset ((tmp str) (e ir/Expr) (ss (list ir/Stmt)) (mid (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss)
+      nil
+      (match (car ss)
+        ((ir/SSet tgt (ir/XVar u))
+          (cond
+            ((and (equal u tmp) (not (stmts-reads-var-p tmp (cdr ss)))
+                  (not (stmts-reads-var-p tgt (reverse mid)))
+                  (null (member tgt (mutated-vars (reverse mid) nil))))
+             (append (cons (ir/SSet tgt e) (reverse mid)) (cdr ss)))
+            ((or (equal tgt tmp) (expr-uses-any-p (list tmp) (ir/XVar u)))
+             nil)
+            (t (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid)))))
+        ((ir/SLet b _ se)
+         (if (or (equal b tmp) (expr-uses-any-p (list tmp) se)) nil
+           (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid))))
+        ((ir/SSet b se)
+         (if (or (equal b tmp) (expr-uses-any-p (list tmp) se)) nil
+           (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid))))
+        (_ nil))))
+
+  ;; Clean copy-propagation & dead-temp `SLet -> SSet` fusion on flat cascade inner body `ss`.
+  (def- simplify-cas-body ((ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm _ (ir/XVar src))
+         (if (and (not (equal nm src)) (copy-prop-safe-p nm src (cdr ss) nil))
+           (simplify-cas-body (subst-var-stmts nm src (cdr ss) nil) acc)
+           (simplify-cas-body (cdr ss) (cons (car ss) acc))))
+        ((ir/SLet nm _ e)
+         (if-some (fused (try-fuse-slet-sset nm e (cdr ss) nil))
+           (simplify-cas-body fused acc)
+           (simplify-cas-body (cdr ss) (cons (car ss) acc))))
+        (other (simplify-cas-body (cdr ss) (cons other acc))))))
+
+  ;; Parse consecutive 3-statement channel pipelines `(SLet x TF32 (XIn in-p)) (SFor vn n body) (SOut out-p (XVar x))`.
+  (def- parse-cas-chans ((k ir/Kernel) (ci i64) (co i64) (hnms (list str)) (pfx-base str) (cid i64)
+                         (ss (list ir/Stmt)) (seen-outs (list i64)) (prev (list (pair i64 VgSlot)))
+                         (acc (list CascadeChan))) -> (? (list CascadeChan))
+    (cond
+      ((null ss) (if (fx= (len seen-outs) co) (reverse acc) nil))
+      ((or (null (cdr ss)) (null (cdr (cdr ss)))) nil)
+      (t
+       (let ((s0 (car ss)) (s1 (car (cdr ss))) (s2 (car (cdr (cdr ss)))) (rest (cdr (cdr (cdr ss)))))
+         (match s0
+           ((ir/SLet x-var (ir/TF32) (ir/XIn in-p))
+            (match s1
+              ((ir/SFor vn n lbody)
+               (match s2
+                 ((ir/SOut out-p (ir/XVar x2))
+                  (if (or (not (equal x-var x2)) (equal x-var vn)
+                          (fx< in-p 0) (fx>= in-p ci) (fx< out-p 0) (fx>= out-p co)
+                          (fx< n 2) (not (null (member out-p seen-outs)))
+                          (not (null (member x-var hnms))) (not (null (member vn hnms))))
+                    nil
+                    (let* ((allowed (cons x-var (cons vn hnms)))
+                           (sr (scan-cas-stmts k x-var vn n hnms allowed prev lbody nil)))
+                      (if (not (car sr)) nil
+                        (let* ((slots (cdr sr))
+                               (vp (build-vg-promos vn slots (cat pfx-base (str cid) "_") 0 (map) nil nil))
+                               (pmap (car vp)) (vpre (car (cdr vp))) (vpost (cdr (cdr vp)))
+                               (sp (split-cas-body k vn pmap hnms nil lbody nil nil))
+                               (invh (car sp))
+                               (frb (simplify-cas-body (cdr sp) nil)))
+                          (if (and (null invh) (null slots)) nil
+                            (parse-cas-chans k ci co hnms pfx-base (fx+ cid 1) rest
+                                             (cons out-p seen-outs) (tag-prev-slots n slots prev)
+                                             (cons (make-CascadeChan in-p out-p x-var vn n invh vpre frb vpost) acc))))))))
+                 (_ nil)))
+              (_ nil)))
+           (_ nil))))))
+
+  ;; Closed structural matcher for exact 0-ULP multi-channel cascade-stage interchange (e.g., W1 `biquad8`).
+  ;; Matches RAW (un-unrolled) step body `raw-body`; returns `CascadePlan` when all legality preconditions hold.
+  (def step-match-cascade-interchange ((k ir/Kernel) (ci i64) (co i64) (raw-body (list ir/Stmt)))
+      -> (? CascadePlan)
+    (if (or (fx<= ci 0) (fx<= co 0) (null raw-body))
+      nil
+      (let* ((mut (mutated-vars raw-body nil))
+             (ph (peel-leading-hoist k raw-body mut nil nil))
+             (hoist (car ph))
+             (rest (cdr ph))
+             (hnms (slet-names hoist nil))
+             (pfx (fresh-prefix raw-body "%cs_"))
+             (chans (parse-cas-chans k ci co hnms pfx 0 rest nil nil nil)))
+        (if (null chans) nil (make-CascadePlan hoist chans)))))
+
+  ;; True when every `SLet` in `ss` has scalar type `TF32`.
+  (def- all-slets-f32-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SLet _ (ir/TF32) _) (all-slets-f32-p (cdr ss)))
+        (_ nil))))
+
+  ;; Widen a pure scalar `TF32`/`TMask` expression to its exact 0-ULP lanewise `TF32x4`/`TMask4` equivalent.
+  (def- widen-expr-f32x4 ((hnms (list str)) (e ir/Expr)) -> (? ir/Expr)
+    (match e
+      ((ir/XF32 bits) (ir/XSplat (ir/TF32x4) (ir/XF32 bits)))
+      ((ir/XVar nm) (if (null (member nm hnms)) (ir/XVar nm) (ir/XSplat (ir/TF32x4) (ir/XVar nm))))
+      ((ir/XFBin op (ir/TF32) a b)
+        (if-some (wa (widen-expr-f32x4 hnms a))
+          (if-some (wb (widen-expr-f32x4 hnms b))
+            (ir/XFBin op (ir/TF32x4) wa wb)
+            nil)
+          nil))
+      ((ir/XFUn op (ir/TF32) a)
+       (if-some (wa (widen-expr-f32x4 hnms a)) (ir/XFUn op (ir/TF32x4) wa) nil))
+      ((ir/XFma (ir/TF32) a b c)
+        (if-some (wa (widen-expr-f32x4 hnms a))
+          (if-some (wb (widen-expr-f32x4 hnms b))
+            (if-some (wc (widen-expr-f32x4 hnms c))
+              (ir/XFma (ir/TF32x4) wa wb wc)
+              nil)
+            nil)
+          nil))
+      ((ir/XFCmp op (ir/TF32) a b)
+        (if-some (wa (widen-expr-f32x4 hnms a))
+          (if-some (wb (widen-expr-f32x4 hnms b))
+            (ir/XFCmp op (ir/TF32x4) wa wb)
+            nil)
+          nil))
+      ((ir/XSelect (ir/TF32) m a b)
+        (if-some (wm (widen-expr-f32x4 hnms m))
+          (if-some (wa (widen-expr-f32x4 hnms a))
+            (if-some (wb (widen-expr-f32x4 hnms b))
+              (ir/XSelect (ir/TF32x4) wm wa wb)
+              nil)
+            nil)
+          nil))
+      ((ir/XGuard (ir/TF32) a r)
+        (if-some (wa (widen-expr-f32x4 hnms a))
+          (if-some (wr (widen-expr-f32x4 hnms r))
+            (ir/XGuard (ir/TF32x4) wa wr)
+            nil)
+          nil))
+      (_ nil)))
+
+  ;; Widen flat `fr-body` statements to `TF32x4`/`TMask4` for 4-stage diagonal wavefront SIMD.
+  (def- widen-stmts-f32x4 ((hnms (list str)) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (let ((wty (match ty ((ir/TF32) (ir/TF32x4)) ((ir/TMask) (ir/TMask4)) (_ (ir/TI64)))))
+           (if (equal wty (ir/TI64)) nil
+             (if-some (we (widen-expr-f32x4 hnms e))
+               (widen-stmts-f32x4 hnms (cdr ss) (cons (ir/SLet nm wty we) acc))
+               nil))))
+        ((ir/SSet nm e)
+         (if-some (we (widen-expr-f32x4 hnms e))
+           (widen-stmts-f32x4 hnms (cdr ss) (cons (ir/SSet nm we) acc))
+           nil))
+        (_ nil))))
+
+  ;; Return widened `TF32x4` inner body for 4-stage diagonal wavefront SIMD when `ch` is eligible, else `nil`.
+  (def cas-widen-f32x4 ((hoist (list ir/Stmt)) (ch CascadeChan)) -> (? (list ir/Stmt))
+    (if (and (fx>= (cc-n ch) 4)
+             (all-slets-f32-p hoist)
+             (all-slets-f32-p (cc-inv-hoist ch))
+             (all-slets-f32-p (cc-state-pre ch)))
+      (widen-stmts-f32x4 (slet-names hoist nil) (cc-fr-body ch) nil)
+      nil))
+
+  ;; Normalize stage counter `vn -> "%v"` inside `IExpr` for comparing two channels' `inv-hoist`.
+  (def- norm-vn-ix ((vn str) (ix ir/IExpr)) -> ir/IExpr
+    (match ix
+      ((ir/IVar nm) (if (equal nm vn) (ir/IVar "%v") ix))
+      ((ir/IAdd a b) (ir/IAdd (norm-vn-ix vn a) (norm-vn-ix vn b)))
+      ((ir/IMulc c a) (ir/IMulc c (norm-vn-ix vn a)))
+      ((ir/IMask m a) (ir/IMask m (norm-vn-ix vn a)))
+      ((ir/IClamp lo hi a) (ir/IClamp lo hi (norm-vn-ix vn a)))
+      (_ ix)))
+
+  ;; Normalize stage counter `vn -> "%v"` inside `Expr`.
+  (def- norm-vn-expr ((vn str) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XVar nm) (if (equal nm vn) (ir/XVar "%v") e))
+      ((ir/XLoad ty rn idx) (ir/XLoad ty rn (norm-vn-ix vn idx)))
+      ((ir/XIdx idx) (ir/XIdx (norm-vn-ix vn idx)))
+      ((ir/XFBin op ty a b) (ir/XFBin op ty (norm-vn-expr vn a) (norm-vn-expr vn b)))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (norm-vn-expr vn a)))
+      ((ir/XFma ty a b c) (ir/XFma ty (norm-vn-expr vn a) (norm-vn-expr vn b) (norm-vn-expr vn c)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (norm-vn-expr vn a) (norm-vn-expr vn b)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (norm-vn-expr vn m) (norm-vn-expr vn a) (norm-vn-expr vn b)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (norm-vn-expr vn a) (norm-vn-expr vn r)))
+      (_ e)))
+
+  ;; Normalize `vn -> "%v"` across `inv-hoist` statements.
+  (def- norm-vn-stmts ((vn str) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty e) (norm-vn-stmts vn (cdr ss) (cons (ir/SLet nm ty (norm-vn-expr vn e)) acc)))
+        (other (norm-vn-stmts vn (cdr ss) (cons other acc))))))
+
+  ;; True when two cascade channels can run in 2-channel lockstep 4-stage wavefront (sharing `inv-hoist` coeffs).
+  (def cas-lockstep-p ((hoist (list ir/Stmt)) (c0 CascadeChan) (c1 CascadeChan)) -> bool
+    (and (fx= (cc-n c0) (cc-n c1))
+         (fx>= (cc-n c0) 4)
+         (not (equal (cc-x-var c0) (cc-x-var c1)))
+         (not (null (cas-widen-f32x4 hoist c0)))
+         (not (null (cas-widen-f32x4 hoist c1)))
+         (equal (norm-vn-stmts (cc-vn c0) (cc-inv-hoist c0) nil)
+                (norm-vn-stmts (cc-vn c1) (cc-inv-hoist c1) nil)))))

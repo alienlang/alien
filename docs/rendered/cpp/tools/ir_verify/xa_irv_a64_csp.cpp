@@ -4770,7 +4770,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+/// `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_run_blk(std::vector<AlVal> v, int64_t j, int64_t e, std::vector<AlVal> st, std::vector<AlVal> cx, std::vector<AlVal> ax, AlMap bstart, int64_t s) {
   if (j >= e) {
@@ -4780,17 +4781,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto ins = al_at(v, j);
     if ((bid >= int64_t{0}) && al_eq(al_head(ins), al_sym("csneg"))) {
       const auto st1 = xav_a64_csp_step(st, ins, j, cx);
-      const auto st2 = xav_a64_csp_rename_chain(
-        st1,
-        xav_a64_csp_edge_ren(
-          ax,
-          al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
-          bid,
-          al_at(al_at_c<2>(ax), j)
-        ),
-        al_at_c<8>(ax)
+      const auto ch = xav_a64_csp_edge_ren(
+        ax,
+        al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
+        bid,
+        al_at(al_at_c<2>(ax), j)
       );
-      return xav_a64_csp_run_blk(v, al_fx_add(j, int64_t{1}), e, st2, cx, ax, bstart, s);
+      const auto st2 = xav_a64_csp_rename_chain(st1, ch, al_at_c<8>(ax));
+      const auto st3 = [&]() -> AlVal {
+        if (al_is_pair(ch)) {
+          return xav_a64_csp_bad_sel_clob_ins(
+            st1,
+            st2,
+            al_at(v, al_fx_sub(j, int64_t{1})),
+            ch,
+            al_at_c<8>(ax)
+          );
+        } else {
+          return st2;
+        }
+      }();
+      return xav_a64_csp_run_blk(v, al_fx_add(j, int64_t{1}), e, st3, cx, ax, bstart, s);
     } else {
       const auto st1 = al_if((bid >= int64_t{0}), [&]() { return xav_a64_csp_mid_ren(st, v, j, bid, ax); }, [&]() { return st; });
       return xav_a64_csp_run_blk(

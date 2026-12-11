@@ -645,6 +645,25 @@
         (fx/fcw (custom-plan b 5376 b5 (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
                 "CANONICAL" 5 "oversized static region"))))
 
+  ;; VAD plan whose VAD_STAGE coverage needs both pieces of one stride-wrapping write (rows 0..18 [32, 64) and rows
+  ;; 1..19 [0, 8)) plus interior writes: row 0 [0, 32), rows 1..18 [xoff - 64, xoff - 64 + xrb) and row 19 [8, 64).
+  (def- wrap-pieces-plan ((v str) (xoff i64) (xrb i64)) -> fx/Fixture
+    (custom-plan v 5952
+                 (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                       (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                       (af/make-ampkbuffer nil 4672 1280 6))
+                 (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                 (list (af/make-ampkprogram 3 0 6))
+                 (list (af/make-ampkview 0 0 0 64 32 20) (af/make-ampkview 0 0 32 64 32 20) (af/make-ampkview 4 0 0 64 64 20)
+                       (af/make-ampkview 4 0 0 64 40 19) (af/make-ampkview 3 0 32 64 40 19)
+                       (af/make-ampkview 4 0 0 64 32 1) (af/make-ampkview 3 0 0 64 32 1)
+                       (af/make-ampkview 4 0 0 64 xrb 18) (af/make-ampkview 3 0 xoff 64 xrb 18)
+                       (af/make-ampkview 4 0 0 64 56 1) (af/make-ampkview 3 0 1224 64 56 1)
+                       (af/make-ampkview 4 0 0 64 4 1) (af/make-ampkview 1 0 0 4 4 1))
+                 (list (af/make-ampkop 15 0 (list 0 1 2) (list 32 32) 0 0) (af/make-ampkop 14 0 (list 3 4) (list 40) 0 0)
+                       (af/make-ampkop 14 0 (list 5 6) (list 32) 0 0) (af/make-ampkop 14 0 (list 7 8) (list xrb) 0 0)
+                       (af/make-ampkop 14 0 (list 9 10) (list 56) 0 0) (af/make-ampkop 14 0 (list 11 12) (list 4) 0 0))))
+
   ;; Regressions for 32-bit stride-grid wraparound (OP_ALIAS) and >nsp stride-wrapping views (OK).
   (def- stride-grid-regressions ((v str)) -> (list fx/Case)
     (let* ((wrap-copy (custom-plan v 4294967296
@@ -676,7 +695,10 @@
                              (af/make-ampkop 14 0 (list 10 14) (list 64) 0 0)
                              (af/make-ampkop 14 0 (list 12 13) (list 4) 0 0)))))
       (list (fx/fcw wrap-copy "OP_ALIAS" 0 "4 GiB stride-grid c0+rb == 2^32 alias check must not wrap in u32")
-            (fx/fc cover-ok "OK" "stride-wrapping VAD_STAGE views (>nsp active rects) plus full cover"))))
+            (fx/fc cover-ok "OK" "stride-wrapping VAD_STAGE views (>nsp active rects) plus full cover")
+            (fx/fc (wrap-pieces-plan v 72 24) "OK" "VAD_STAGE covered only with both pieces of a stride-wrapping view")
+            (fx/fcw (wrap-pieces-plan v 76 20) "OP_ROLE" 10 "hole [8, 12) right after a stride-wrapping prefix piece")
+            (fx/fcw (wrap-pieces-plan v 72 20) "OP_ROLE" 10 "hole [28, 32) right before a stride-wrapping suffix piece"))))
 
   ;; All Track 3b op/predicate negative cases.
   (def op-negative-cases ((b str) (w str) (w16 str) (v str) (i str)) -> (list fx/Case) !io

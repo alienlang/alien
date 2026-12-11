@@ -900,7 +900,7 @@ func xavA64CdStpPreP(_ ins: [Any]) -> Bool {
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 /// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-func xavA64CheckStore(_ ins: [Any], _ st: [Any], _ strictP: Bool, _ fnName: String, _ idx: Int64, _ inPat: Bool) -> String {
+func xavA64CheckStore(_ ins: [Any], _ st: [Any], _ strictP: Bool, _ fnName: String, _ idx: Int64, _ inPat: Bool, _ rawMvP: Bool) -> String {
     let op = ins.0
     switch op {
     case "movz", "mov-rr", "add-i", "sub-i", "cmp-i", "cmp-r", "ldur-x", "ldr-x", "ldp-off", "lbl", "bl", "blr", "tst-bm", "and-bm", "cset", "movk", "ubfm", "sbfm":
@@ -974,6 +974,8 @@ func xavA64CheckStore(_ ins: [Any], _ st: [Any], _ strictP: Bool, _ fnName: Stri
                     let ehi = boff + hi
                     if (!(base == 28) && elo < 232 && ehi > 216) {
                         return fnName + "@" + String(idx) + ": forbidden MV count/marker store through non-x28 TC copy [x28 + " + String(elo) + "]"
+                    } else if (rawMvP && !(base == 28) && elo < 264 && ehi > 216) {
+                        return fnName + "@" + String(idx) + ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " + String(elo) + "]"
                     } else if (elo < 232 && ehi > 216 && !(op == "str-x" || op == "stur-x")) {
                         return fnName + "@" + String(idx) + ": forbidden non-qword-GPR store to MV count/marker [x28 + " + String(elo) + "]"
                     } else if !(xavA64TcStoreSpanOkP(elo, ehi, strictP) != nil) {
