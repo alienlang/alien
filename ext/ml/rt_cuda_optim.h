@@ -300,7 +300,7 @@ enum { RT_OPTIM_KIND_G = 1, RT_OPTIM_KIND_ADAM = 2, RT_OPTIM_KIND_AMP = 3, RT_OP
     "  setp.ne.u32 %p1, %r10, 0; selp.f32 %f11, 0f3F800000, 0f00000000, %p1; st.global.f32 [%rd3+20], %f11;\n" \
     "  ld.param.f32 %f12, [p_max_norm]; mov.f32 %f13, 0f3F800000;\n" \
     "  setp.gt.f32 %p2, %f12, 0f00000000; @!%p2 bra L_STC;\n" \
-    "  add.rn.f32 %f14, %f9, 0f358637BD; rcp.rn.f32 %f15, %f14; mul.rn.f32 %f15, %f15, %f12; min.f32 %f13, %f15, 0f3F800000;\n" \
+    "  add.rn.f32 %f14, %f9, 0f358637BD; rcp.rn.f32 %f15, %f14; mul.rn.f32 %f15, %f15, %f12; min.NaN.f32 %f13, %f15, 0f3F800000;\n" \
     "L_STC:\n" \
     "  st.global.f32 [%rd3+24], %f13;\n" \
     "L_END:\n" \
