@@ -1,0 +1,38 @@
+;;; lib/media_meta_geom.aln -- Pure scalar wrap-free metadata admission predicates (Lean P18).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero heap allocations.
+
+(module media_meta_geom
+  (export meta-icc-seq-ok?
+          meta-icc-total-ok?
+          meta-chunk-len-ok?
+          meta-jpeg-seg-len-ok?)
+
+  ;; True iff JPEG APP2 ICC_PROFILE sequence number and total count satisfy 1 <= seq <= cnt <= 255.
+  (def meta-icc-seq-ok? ((seq i64) (cnt i64)) -> bool
+    (and (fx>= cnt 1)
+         (fx<= cnt 255)
+         (fx>= seq 1)
+         (fx<= seq cnt)))
+
+  ;; True iff accumulated ICC bytes plus seg-len stay within [0, max-icc] <= 16 MiB without 61-bit wrap.
+  (def meta-icc-total-ok? ((total i64) (seg-len i64) (max-icc i64)) -> bool
+    (and (fx>= max-icc 0)
+         (fx<= max-icc 16777216)
+         (fx>= total 0)
+         (fx<= total max-icc)
+         (fx>= seg-len 0)
+         (fx<= seg-len (fx- max-icc total))))
+
+  ;; True iff metadata chunk payload length plen fits within [0, max-bytes] <= 16 MiB.
+  (def meta-chunk-len-ok? ((plen i64) (max-bytes i64)) -> bool
+    (and (fx>= max-bytes 0)
+         (fx<= max-bytes 16777216)
+         (fx>= plen 0)
+         (fx<= plen max-bytes)))
+
+  ;; True iff JPEG APPn segment payload plen plus header hlen (<= 256) fits in the 16-bit length field (<= 65533).
+  (def meta-jpeg-seg-len-ok? ((plen i64) (hlen i64)) -> bool
+    (and (fx>= hlen 0)
+         (fx<= hlen 256)
+         (fx>= plen 0)
+         (fx<= plen (fx- 65533 hlen)))))
