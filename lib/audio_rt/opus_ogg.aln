@@ -1,0 +1,495 @@
+;;; audio_rt.opus_ogg -- RFC 7845 single-stream family-0 Ogg Opus streaming demuxer and muxer
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3.1, 7 Theorem 10, and 8). Pure (`--caps none --strict-types`).
+;;; Enforces unreflected MSB-first Ogg CRC-32 (`0x04C11DB7`), single-page ceiling `<= 65307 B`,
+;;; `OpusHead` `19..128 B` major v0 + mapping family 0 only, `OpusTags <= 262144 B`, audio continuation
+;;; `pending + seg_len <= 61440 B` checked pre-append, `granule == 0` on header pages, `granule == -1`
+;;; strictly on pages where no packet completes, fail-closed chained-stream rejection, checked `pre_skip`
+;;; subtraction, EOS end-trimming, and `AUDIO-RT-MAX-FRAMES = 3,840,000`.
+(module audio_rt.opus_ogg
+  (export
+    OGG-MAX-PAGE-BYTES OGG-MAX-HEAD-BYTES OGG-MAX-TAGS-BYTES OGG-MAX-AUDIO-PACKET-BYTES AUDIO-RT-MAX-FRAMES
+    ogg-crc32-table ogg-crc32 ogg-crc32-page
+    OpusHead make-opushead opushead-version opushead-channels opushead-pre-skip opushead-input-rate
+    opushead-output-gain opushead-mapping-family
+    OpusTags make-opustags opustags-vendor opustags-comments
+    OggAudioPage make-oggaudiopage oggaudiopage-granule oggaudiopage-eos oggaudiopage-packets
+    OggOpusStream make-oggopusstream oggopusstream-serial oggopusstream-head oggopusstream-tags
+    oggopusstream-pages oggopusstream-eos-granule oggopusstream-total-packets
+    ogg-parse-opus-head ogg-parse-opus-tags ogg-demux-opus
+    ogg-trim-bounds ogg-build-opus-head ogg-build-opus-tags ogg-build-page ogg-mux-opus)
+
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+
+  ;; Maximum bytes in a single RFC 3533 Ogg page (`27 + 255 + 255 * 255 = 65307`).
+  (def OGG-MAX-PAGE-BYTES () -> i64 65307)
+
+  ;; Maximum accepted byte length of an RFC 7845 `OpusHead` packet (ignoring minor-version extensions).
+  (def OGG-MAX-HEAD-BYTES () -> i64 128)
+
+  ;; Bounded metadata ceiling for `OpusTags` packets (`262144 B`).
+  (def OGG-MAX-TAGS-BYTES () -> i64 262144)
+
+  ;; Maximum reassembled Opus audio packet length (`61440 B`).
+  (def OGG-MAX-AUDIO-PACKET-BYTES () -> i64 61440)
+
+  ;; Cumulative decoded 48 kHz frame ceiling (`3,840,000` frames = 80 s @ 48 kHz).
+  (def AUDIO-RT-MAX-FRAMES () -> i64 3840000)
+
+  ;; 32-bit unsigned mask.
+  (def- U32-MASK () -> i64 4294967295)
+
+  ;; Unreflected MSB-first Ogg CRC-32 polynomial `0x04C11DB7`.
+  (def- OGG-CRC-POLY () -> i64 79764919)
+
+  ;; ===========================================================================
+  ;; Exact Unreflected MSB-First Ogg CRC-32 (`poly = 0x04C11DB7`, init 0, xorout 0)
+  ;; ===========================================================================
+
+  ;; Shift one byte through 8 bits of MSB-first CRC-32 polynomial `0x04C11DB7`.
+  (def- crc32-bits ((c i64) (k i64)) -> i64
+    (if (fx<= k 0)
+      (fxand c (U32-MASK))
+      (let ((hi (not (fx= (fxand c 2147483648) 0)))
+            (sh (fxand (fxshl c 1) (U32-MASK))))
+        (crc32-bits (if hi (fxxor sh (OGG-CRC-POLY)) sh) (fx- k 1)))))
+
+  ;; Fill the 256-entry Ogg CRC-32 lookup table.
+  (def- crc32-fill ((tb !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 256)
+      tb
+      (crc32-fill (i64-vec-set tb i (crc32-bits (fxshl i 24) 8)) (fx+ i 1))))
+
+  ;; Build the 256-entry unreflected MSB-first Ogg CRC-32 table.
+  (def ogg-crc32-table () -> i64-vec
+    (crc32-fill (i64-vec-make 256 0) 0))
+
+  ;; Update Ogg CRC-32 over `s[i .. n)`.
+  (def- crc32-loop ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n)
+      c
+      (let* ((idx (fxand (fxxor (fxshr c 24) (byte s i)) 255))
+             (nc (fxand (fxxor (fxshl c 8) (i64-vec-ref tb idx)) (U32-MASK))))
+        (crc32-loop tb s (fx+ i 1) n nc))))
+
+  ;; Compute Ogg CRC-32 over slice `[from, to)` of `s`.
+  (def ogg-crc32 ((tb i64-vec) (s str) (from i64) (to i64)) -> i64
+    (crc32-loop tb s from to 0))
+
+  ;; Compute Ogg page CRC-32 over `s[base .. base + page-len)`, treating checksum bytes `[base+22 .. base+26)` as 0.
+  (def ogg-crc32-page ((tb i64-vec) (s str) (base i64) (page-len i64)) -> i64
+    (let* ((c1 (crc32-loop tb s base (fx+ base 22) 0))
+           (c2 (crc32-loop tb "\x00\x00\x00\x00" 0 4 c1)))
+      (crc32-loop tb s (fx+ base 26) (fx+ base page-len) c2)))
+
+  ;; ===========================================================================
+  ;; RFC 7845 Data Structures & Header Parsers
+  ;; ===========================================================================
+
+  ;; Parsed RFC 7845 section 5.1 `OpusHead` header (mapping family 0).
+  (struct OpusHead
+    (version i64)
+    (channels i64)
+    (pre-skip i64)
+    (input-rate i64)
+    (output-gain i64)
+    (mapping-family i64))
+
+  ;; Parsed RFC 7845 section 5.2 `OpusTags` metadata header.
+  (struct OpusTags
+    (vendor str)
+    (comments (list str)))
+
+  ;; One decoded Ogg page of completed Opus audio packets and its page granule position.
+  (struct OggAudioPage
+    (granule i64)
+    (eos bool)
+    (packets (list str)))
+
+  ;; Fully demuxed single-stream family-0 Ogg Opus stream.
+  (struct OggOpusStream
+    (serial i64)
+    (head OpusHead)
+    (tags OpusTags)
+    (pages (list OggAudioPage))
+    (eos-granule i64)
+    (total-packets i64))
+
+  ;; Convert unsigned 16-bit integer `u` to signed `i64` in `[-32768, 32767]`.
+  (def- s16-of ((u i64)) -> i64 (if (fx>= u 32768) (fx- u 65536) u))
+
+  ;; Parse and validate an RFC 7845 `OpusHead` packet (`19 <= len <= 128 B`, major version 0, family 0).
+  (def ogg-parse-opus-head ((pkt str)) -> (res/Result OpusHead str)
+    (let ((n (len pkt)))
+      (cond
+        ((fx< n 19) (res/Err "opus_ogg: OpusHead shorter than 19 bytes"))
+        ((fx> n (OGG-MAX-HEAD-BYTES)) (res/Err "opus_ogg: OpusHead exceeds 128 bytes"))
+        ((not (equal (sub pkt 0 8) "OpusHead")) (res/Err "opus_ogg: bad OpusHead magic"))
+        (t
+         (let* ((ver (byte pkt 8))
+                (ch (byte pkt 9))
+                (pre-skip (bytes-u16-at pkt 10))
+                (in-rate (bytes-u32-at pkt 12))
+                (gain (s16-of (bytes-u16-at pkt 16)))
+                (fam (byte pkt 18)))
+           (cond
+             ((not (fx= (fxand ver 240) 0)) (res/Err "opus_ogg: unsupported OpusHead major version"))
+             ((not (fx= fam 0)) (res/Err "opus_ogg: unsupported channel mapping family (only 0 supported)"))
+             ((or (fx< ch 1) (fx> ch 2)) (res/Err "opus_ogg: family-0 channel count must be 1 or 2"))
+             (t (res/Ok (make-opushead ver ch pre-skip in-rate gain fam)))))))))
+
+  ;; Parse `rem` length-prefixed UTF-8 user comment strings starting at `pos` inside `OpusTags`.
+  (def- parse-tag-comments ((pkt str) (pos i64) (n i64) (rem i64) (acc (list str))) -> (res/Result (list str) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (reverse acc)))
+      ((fx> (fx+ pos 4) n)
+       (res/Err "opus_ogg: truncated OpusTags comment length"))
+      (t
+       (let ((clen (bytes-u32-at pkt pos)))
+         (if (or (fx< clen 0) (fx> clen (fx- n (fx+ pos 4))))
+           (res/Err "opus_ogg: OpusTags comment exceeds packet length")
+           (parse-tag-comments pkt (fx+ (fx+ pos 4) clen) n (fx- rem 1)
+                               (cons (sub pkt (fx+ pos 4) (fx+ (fx+ pos 4) clen)) acc)))))))
+
+  ;; Parse and validate an RFC 7845 `OpusTags` packet under the `<= 262144 B` ceiling.
+  (def ogg-parse-opus-tags ((pkt str)) -> (res/Result OpusTags str)
+    (let ((n (len pkt)))
+      (cond
+        ((fx< n 16) (res/Err "opus_ogg: OpusTags shorter than 16 bytes"))
+        ((fx> n (OGG-MAX-TAGS-BYTES)) (res/Err "opus_ogg: OpusTags exceeds 262144 bytes"))
+        ((not (equal (sub pkt 0 8) "OpusTags")) (res/Err "opus_ogg: bad OpusTags magic"))
+        (t
+         (let ((vlen (bytes-u32-at pkt 8)))
+           (if (or (fx< vlen 0) (fx> vlen (fx- n 16)))
+             (res/Err "opus_ogg: OpusTags vendor length out of bounds")
+             (let* ((vendor (sub pkt 12 (fx+ 12 vlen)))
+                    (cpos (fx+ 12 vlen))
+                    (ncmt (bytes-u32-at pkt cpos)))
+               (if (or (fx< ncmt 0) (fx> ncmt 65536))
+                 (res/Err "opus_ogg: OpusTags comment count out of bounds")
+                 (match (parse-tag-comments pkt (fx+ cpos 4) n ncmt nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok cmts) (res/Ok (make-opustags vendor cmts))))))))))))
+
+  ;; ===========================================================================
+  ;; Bounded Streaming Demuxer State Machine
+  ;; ===========================================================================
+
+  ;; Demuxer stage: `0` = expecting OpusHead BOS, `1` = expecting OpusTags, `2` = audio pages, `3` = saw EOS.
+  (struct DemuxSt
+    (stage i64)
+    (serial i64)
+    (expected-seq i64)
+    (last-granule i64)
+    (pending-chunks (list str))
+    (pending-bytes i64)
+    (head (? OpusHead))
+    (tags (? OpusTags))
+    (pages-rev (list OggAudioPage))
+    (total-packets i64))
+
+  ;; Sum `n-segs` lacing values starting at `off`, returning total body bytes.
+  (def- sum-laces ((raw str) (off i64) (i i64) (n-segs i64) (acc i64)) -> i64
+    (if (fx>= i n-segs)
+      acc
+      (sum-laces raw off (fx+ i 1) n-segs (fx+ acc (byte raw (fx+ off i))))))
+
+  ;; Join reversed pending packet chunks into a single contiguous string.
+  (def- join-chunks-loop ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (join-chunks-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Materialize a packet from reversed chunks and total byte count.
+  (def- materialize-chunks ((chunks-rev (list str)) (tot i64)) -> str
+    (if (and (not (null chunks-rev)) (null (cdr chunks-rev)))
+      (car chunks-rev)
+      (strbuf-to-str (join-chunks-loop (reverse chunks-rev) (strbuf-new tot)))))
+
+  ;; Maximum packet byte cap for the current demuxer stage (`0`: 128, `1`: 262144, `2`: 61440).
+  (def- stage-packet-cap ((stage i64)) -> i64
+    (cond ((fx= stage 0) (OGG-MAX-HEAD-BYTES))
+          ((fx= stage 1) (OGG-MAX-TAGS-BYTES))
+          (t (OGG-MAX-AUDIO-PACKET-BYTES))))
+
+  ;; Reassemble segments on one page enforcing pre-append packet ceilings; returns
+  ;; `(res/Ok (cons completed-pkts (cons new-pending-chunks new-pending-bytes)))`.
+  (def- walk-page-segs ((raw str) (seg-off i64) (n-segs i64) (idx i64) (body-pos i64) (cap i64)
+                        (pend (list str)) (pbytes i64) (done-rev (list str)))
+    -> (res/Result (pair (list str) (pair (list str) i64)) str)
+    (if (fx>= idx n-segs)
+      (res/Ok (cons (reverse done-rev) (cons pend pbytes)))
+      (let* ((seg-len (byte raw (fx+ seg-off idx)))
+             (new-bytes (fx+ pbytes seg-len)))
+        (if (fx> new-bytes cap)
+          (res/Err "opus_ogg: packet exceeds stage byte ceiling before append")
+          (let* ((chunk (if (fx> seg-len 0) (sub raw body-pos (fx+ body-pos seg-len)) ""))
+                 (new-pend (if (fx> seg-len 0) (cons chunk pend) pend))
+                 (npos (fx+ body-pos seg-len)))
+            (if (fx< seg-len 255)
+              (let ((pkt (materialize-chunks new-pend new-bytes)))
+                (walk-page-segs raw seg-off n-segs (fx+ idx 1) npos cap nil 0 (cons pkt done-rev)))
+              (walk-page-segs raw seg-off n-segs (fx+ idx 1) npos cap new-pend new-bytes done-rev)))))))
+
+  ;; Decode 64-bit signed little-endian granule position at `off`, returning `(res/Ok g)` (`-1` or `>= 0`).
+  (def- read-granule ((raw str) (off i64)) -> (res/Result i64 str)
+    (let ((lo (bytes-u32-at raw off))
+          (hi (bytes-u32-at raw (fx+ off 4))))
+      (cond
+        ((and (fx= lo (U32-MASK)) (fx= hi (U32-MASK))) (res/Ok -1))
+        ((fx>= hi 134217728) (res/Err "opus_ogg: granule position out of 60-bit non-negative range"))
+        (t (res/Ok (fxor lo (fxshl hi 32)))))))
+
+  ;; Validate and apply one parsed Ogg page to `DemuxSt`.
+  (def- apply-page ((st DemuxSt) (flags i64) (granule i64) (serial i64) (seq i64)
+                    (raw str) (seg-off i64) (n-segs i64) (body-off i64)) -> (res/Result DemuxSt str)
+    (let* ((stage (demuxst-stage st))
+           (cont-f (not (fx= (fxand flags 1) 0)))
+           (bos-f (not (fx= (fxand flags 2) 0)))
+           (eos-f (not (fx= (fxand flags 4) 0)))
+           (has-pend (fx> (demuxst-pending-bytes st) 0)))
+      (cond
+        ((not (fx= (fxand flags 248) 0)) (res/Err "opus_ogg: reserved header flags non-zero"))
+        ((fx= stage 3) (res/Err "opus_ogg: chained logical stream after EOS rejected"))
+        ((and (fx= stage 0) (not bos-f)) (res/Err "opus_ogg: first page missing BOS flag"))
+        ((and (fx= stage 0) (or cont-f eos-f)) (res/Err "opus_ogg: invalid flags on BOS page"))
+        ((and (fx> stage 0) bos-f) (res/Err "opus_ogg: chained logical stream (second BOS) rejected"))
+        ((and (fx> stage 0) (not (fx= serial (demuxst-serial st))))
+         (res/Err "opus_ogg: mismatched stream serial number (chained/muxed stream rejected)"))
+        ((and (fx> stage 0) (not (fx= seq (demuxst-expected-seq st))))
+         (res/Err "opus_ogg: non-monotonic page sequence number"))
+        ((and has-pend (not cont-f)) (res/Err "opus_ogg: missing continuation flag for pending packet"))
+        ((and (not has-pend) cont-f) (res/Err "opus_ogg: unexpected continuation flag with no pending packet"))
+        (t
+         (match (walk-page-segs raw seg-off n-segs 0 body-off (stage-packet-cap stage)
+                                (demuxst-pending-chunks st) (demuxst-pending-bytes st) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok wr)
+            (let* ((pkts (car wr))
+                   (npend (car (cdr wr)))
+                   (npbytes (cdr (cdr wr)))
+                   (ncomp (len pkts))
+                   (next-seq (fxand (fx+ seq 1) (U32-MASK))))
+              (cond
+                ((fx= stage 0)
+                 (cond
+                   ((not (fx= granule 0)) (res/Err "opus_ogg: OpusHead page granule must be 0"))
+                   ((or (not (fx= ncomp 1)) (fx> npbytes 0))
+                    (res/Err "opus_ogg: OpusHead must be a single complete packet on page 0"))
+                   (t (match (ogg-parse-opus-head (car pkts))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok hd)
+                         (res/Ok (make-demuxst 1 serial next-seq 0 nil 0 hd nil nil 0)))))))
+                ((fx= stage 1)
+                 (cond
+                   (eos-f (res/Err "opus_ogg: unexpected EOS on OpusTags header page"))
+                   ((fx= ncomp 0)
+                    (if (or (fx= granule 0) (fx= granule -1))
+                      (res/Ok (make-demuxst 1 serial next-seq 0 npend npbytes (demuxst-head st) nil nil 0))
+                      (res/Err "opus_ogg: invalid granule on continued OpusTags page")))
+                   ((or (not (fx= ncomp 1)) (fx> npbytes 0))
+                    (res/Err "opus_ogg: OpusTags must complete alone on its header page"))
+                   ((not (fx= granule 0)) (res/Err "opus_ogg: OpusTags page granule must be 0"))
+                   (t (match (ogg-parse-opus-tags (car pkts))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tg)
+                         (res/Ok (make-demuxst 2 serial next-seq 0 nil 0 (demuxst-head st) tg nil 0)))))))
+                (t
+                 (cond
+                   ((and (fx= granule -1) (fx> ncomp 0))
+                    (res/Err "opus_ogg: granule -1 forbidden on page completing an audio packet"))
+                   ((and (fx>= granule 0) (fx< granule (demuxst-last-granule st)))
+                    (res/Err "opus_ogg: audio page granule decreased"))
+                   ((and eos-f (fx> npbytes 0))
+                    (res/Err "opus_ogg: unterminated packet on EOS page"))
+                   (t
+                    (let* ((new-last (if (fx>= granule 0) granule (demuxst-last-granule st)))
+                           (new-stage (if eos-f 3 2))
+                           (new-pages (if (or (fx> ncomp 0) eos-f)
+                                        (cons (make-oggaudiopage granule eos-f pkts) (demuxst-pages-rev st))
+                                        (demuxst-pages-rev st))))
+                      (res/Ok (make-demuxst new-stage serial next-seq new-last npend npbytes
+                                            (demuxst-head st) (demuxst-tags st) new-pages
+                                            (fx+ (demuxst-total-packets st) ncomp)))))))))))))))
+
+  ;; Stream through all Ogg pages in `raw` starting at `pos`.
+  (def- demux-loop ((tb i64-vec) (raw str) (pos i64) (n i64) (st DemuxSt)) -> (res/Result DemuxSt str)
+    (cond
+      ((fx>= pos n) (res/Ok st))
+      ((fx> (fx+ pos 27) n) (res/Err "opus_ogg: truncated Ogg page header"))
+      ((not (equal (sub raw pos (fx+ pos 4)) "OggS"))
+       (res/Err "opus_ogg: missing OggS page capture pattern"))
+      ((not (fx= (byte raw (fx+ pos 4)) 0))
+       (res/Err "opus_ogg: unsupported Ogg stream structure version"))
+      (t
+       (let* ((flags (byte raw (fx+ pos 5)))
+              (serial (bytes-u32-at raw (fx+ pos 14)))
+              (seq (bytes-u32-at raw (fx+ pos 18)))
+              (want-crc (bytes-u32-at raw (fx+ pos 22)))
+              (n-segs (byte raw (fx+ pos 26)))
+              (seg-off (fx+ pos 27))
+              (body-off (fx+ seg-off n-segs)))
+         (if (fx> body-off n)
+           (res/Err "opus_ogg: truncated Ogg segment table")
+           (let* ((body-len (sum-laces raw seg-off 0 n-segs 0))
+                  (page-len (fx+ (fx+ 27 n-segs) body-len)))
+             (cond
+               ((fx> page-len (OGG-MAX-PAGE-BYTES)) (res/Err "opus_ogg: page exceeds 65307 bytes"))
+               ((fx> (fx+ pos page-len) n) (res/Err "opus_ogg: truncated Ogg page body"))
+               ((not (fx= (ogg-crc32-page tb raw pos page-len) want-crc))
+                (res/Err "opus_ogg: Ogg page CRC-32 mismatch"))
+               (t
+                (match (read-granule raw (fx+ pos 6))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok gran)
+                   (match (apply-page st flags gran serial seq raw seg-off n-segs body-off)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok st1) (demux-loop tb raw (fx+ pos page-len) n st1)))))))))))))
+
+  ;; Demux a single-logical-stream family-0 Ogg Opus byte stream (`res/Err` on any malformed or chained input).
+  (def ogg-demux-opus ((raw str)) -> (res/Result OggOpusStream str)
+    (let* ((tb (ogg-crc32-table))
+           (st0 (make-demuxst 0 0 0 0 nil 0 nil nil nil 0)))
+      (match (demux-loop tb raw 0 (len raw) st0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok st)
+         (cond
+           ((fx< (demuxst-stage st) 2) (res/Err "opus_ogg: stream missing OpusHead or OpusTags"))
+           ((fx> (demuxst-pending-bytes st) 0) (res/Err "opus_ogg: truncated packet at end of stream"))
+           ((null (demuxst-head st)) (res/Err "opus_ogg: internal missing OpusHead"))
+           ((null (demuxst-tags st)) (res/Err "opus_ogg: internal missing OpusTags"))
+           (t (let ((hd (demuxst-head st))
+                    (tg (demuxst-tags st)))
+                (if (or (null hd) (null tg))
+                  (res/Err "opus_ogg: missing headers")
+                  (res/Ok (make-oggopusstream (demuxst-serial st) hd tg
+                                              (reverse (demuxst-pages-rev st))
+                                              (demuxst-last-granule st)
+                                              (demuxst-total-packets st)))))))))))
+
+  ;; Compute checked `[start-frame, end-frame)` trim bounds for decoded 48 kHz frames given `pre-skip`
+  ;; and `eos-granule` (`-1` if no EOS trimming), enforcing `AUDIO-RT-MAX-FRAMES`.
+  (def ogg-trim-bounds ((total-decoded i64) (pre-skip i64) (eos-granule i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((or (fx< total-decoded 0) (fx> total-decoded (AUDIO-RT-MAX-FRAMES)))
+       (res/Err "opus_ogg: decoded frame count exceeds AUDIO-RT-MAX-FRAMES"))
+      ((fx< pre-skip 0) (res/Err "opus_ogg: negative pre_skip"))
+      (t
+       (let* ((end0 (if (and (fx>= eos-granule 0) (fx< eos-granule total-decoded)) eos-granule total-decoded))
+              (start (if (fx> pre-skip end0) end0 pre-skip)))
+         (res/Ok (cons start end0))))))
+
+  ;; ===========================================================================
+  ;; RFC 7845 Ogg Opus Muxer
+  ;; ===========================================================================
+
+  ;; Build a canonical 19-byte RFC 7845 `OpusHead` packet (version 1, family 0).
+  (def ogg-build-opus-head ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)) -> (res/Result str str)
+    (if (or (fx< channels 1) (fx> channels 2))
+      (res/Err "opus_ogg: family-0 channels must be 1 or 2")
+      (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 19) "OpusHead"))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 1) channels))
+             ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! s1 (fxand pre-skip 65535)) input-rate))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-u16! s2 (fxand output-gain 65535)) 0)))
+        (res/Ok (strbuf-to-str s3)))))
+
+  ;; Push length-prefixed comment strings onto `sb`.
+  (def- push-tag-comments ((sb !strbuf) (cmts (list str))) -> !strbuf
+    (if (null cmts)
+      sb
+      (let ((c (car cmts)))
+        (push-tag-comments (strbuf-push-str! (strbuf-push-u32! sb (len c)) c) (cdr cmts)))))
+
+  ;; Build a canonical RFC 7845 `OpusTags` packet.
+  (def ogg-build-opus-tags ((vendor str) (comments (list str))) -> str
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 24 (len vendor))) "OpusTags"))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! s0 (len vendor)) vendor))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (len comments))))
+      (strbuf-to-str (push-tag-comments s2 comments))))
+
+  ;; Push lacing bytes for one packet of length `rem` onto `sb`.
+  (def- push-pkt-laces ((sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx>= rem 255)
+      (push-pkt-laces (strbuf-push-byte! sb 255) (fx- rem 255))
+      (strbuf-push-byte! sb rem)))
+
+  ;; Count lacing segments needed for one packet of length `sz`.
+  (def- pkt-lace-count ((sz i64)) -> i64 (fx+ (fx/ sz 255) 1))
+
+  ;; Push lacing bytes for all packets in `pkts`.
+  (def- push-all-laces ((sb !strbuf) (pkts (list str))) -> !strbuf
+    (if (null pkts) sb (push-all-laces (push-pkt-laces sb (len (car pkts))) (cdr pkts))))
+
+  ;; Push packet payload strings for all packets in `pkts`.
+  (def- push-all-bodies ((sb !strbuf) (pkts (list str))) -> !strbuf
+    (if (null pkts) sb (push-all-bodies (strbuf-push-str! sb (car pkts)) (cdr pkts))))
+
+  ;; Count total lacing segments across `pkts`.
+  (def- total-laces ((pkts (list str)) (acc i64)) -> i64
+    (if (null pkts) acc (total-laces (cdr pkts) (fx+ acc (pkt-lace-count (len (car pkts)))))))
+
+  ;; Sum payload lengths across `pkts`.
+  (def- total-body ((pkts (list str)) (acc i64)) -> i64
+    (if (null pkts) acc (total-body (cdr pkts) (fx+ acc (len (car pkts))))))
+
+  ;; Build one complete Ogg page with exact CRC-32 for `pkts` fitting in `<= 255` segments.
+  (def ogg-build-page ((tb i64-vec) (flags i64) (granule i64) (serial i64) (seq i64) (pkts (list str)))
+    -> (res/Result str str)
+    (let* ((nsegs (total-laces pkts 0))
+           (blen (total-body pkts 0))
+           (plen (fx+ (fx+ 27 nsegs) blen)))
+      (cond
+        ((fx> nsegs 255) (res/Err "opus_ogg: page exceeds 255 segments"))
+        ((fx> plen (OGG-MAX-PAGE-BYTES)) (res/Err "opus_ogg: page exceeds 65307 bytes"))
+        (t
+         (let* ((glo (if (fx< granule 0) (U32-MASK) (fxand granule (U32-MASK))))
+                (ghi (if (fx< granule 0) (U32-MASK) (fxand (fxshr granule 32) (U32-MASK))))
+                ((s0 !strbuf) (strbuf-push-str! (strbuf-new plen) "OggS"))
+                ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 0) flags))
+                ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 glo) ghi))
+                ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 (fxand serial (U32-MASK)))
+                                                (fxand seq (U32-MASK))))
+                ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-u32! s3 0) nsegs))
+                ((s5 !strbuf) (push-all-bodies (push-all-laces s4 pkts) pkts))
+                (raw0 (strbuf-to-str s5))
+                (crc (ogg-crc32-page tb raw0 0 plen)))
+           (res/Ok (bytes-patch-u32 raw0 22 crc)))))))
+
+  ;; Append audio pages (one packet per page for clean granule alignment) onto `sb`.
+  (def- mux-audio-pages ((tb i64-vec) (serial i64) (seq i64) (gran i64) (end-gran i64)
+                         (pkts (list str)) (sb !strbuf)) -> (res/Result str str)
+    (if (null pkts)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((pkt (car pkts))
+             (is-last (null (cdr pkts))))
+        (match (toc/opus-packet-parse pkt)
+          ((res/Err e) (res/Err e))
+          ((res/Ok parsed)
+           (let* ((next-g (fx+ gran (toc/opuspacket-total-samples-48k parsed)))
+                  (pg-g (if (and is-last (fx>= end-gran 0) (fx< end-gran next-g)) end-gran next-g))
+                  (flags (if is-last 4 0)))
+             (match (ogg-build-page tb flags pg-g serial seq (list pkt))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pg)
+                (mux-audio-pages tb serial (fx+ seq 1) pg-g end-gran (cdr pkts)
+                                 (strbuf-push-str! sb pg))))))))))
+
+  ;; Mux Opus audio packets into a canonical RFC 7845 single-stream family-0 Ogg Opus byte stream.
+  ;; `total-pcm-frames` (`< 0` to disable EOS end-trimming) sets the exact final EOS granule `pre-skip + total-pcm-frames`.
+  (def ogg-mux-opus ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)
+                     (serial i64) (vendor str) (packets (list str)) (total-pcm-frames i64))
+    -> (res/Result str str)
+    (if (null packets)
+      (res/Err "opus_ogg: cannot mux empty packet list")
+      (match (ogg-build-opus-head channels pre-skip input-rate output-gain)
+        ((res/Err e) (res/Err e))
+        ((res/Ok head-pkt)
+         (let* ((tb (ogg-crc32-table))
+                (tags-pkt (ogg-build-opus-tags vendor nil))
+                (end-gran (if (fx>= total-pcm-frames 0) (fx+ pre-skip total-pcm-frames) -1)))
+           (match (ogg-build-page tb 2 0 serial 0 (list head-pkt))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p0)
+              (match (ogg-build-page tb 0 0 serial 1 (list tags-pkt))
+                ((res/Err e) (res/Err e))
+                ((res/Ok p1)
+                 (let (((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 256) p0) p1)))
+                   (mux-audio-pages tb serial 2 0 end-gran packets sb))))))))))))

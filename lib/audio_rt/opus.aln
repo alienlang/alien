@@ -1,0 +1,452 @@
+;;; audio_rt.opus -- Public pure-Alien RFC 6716 Opus Codec & RFC 7845 Ogg Opus facade
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3.1 and 8). Pure (`--caps none --strict-types`).
+;;; Exports pure `OpusDecoder`, `OpusEncoder`, `opus-decode-packet`, `opus-encode-packet`,
+;;; `opus-decode-ogg`, and `opus-encode-ogg` covering SILK (8/12/16 kHz, 10/20/40/60 ms),
+;;; CELT (48 kHz, 2.5/5/10/20 ms), Hybrid (16 kHz SILK + 48 kHz CELT band 17..19/21), mono & stereo,
+;;; multi-frame packets (codes 0/1/2/3), PLC, and single-stream family-0 Ogg Opus containers.
+(module audio_rt.opus
+  (export
+    OpusDecoder opusdecoder-channels opusdecoder-sample-rate opusdecoder-last-mode
+    opus-decoder-new opus-decoder-reset
+    OpusEncoder opusencoder-channels opusencoder-mode opusencoder-bw opusencoder-bitrate
+    opus-encoder-new opus-encoder-reset
+    OpusDecodedPacket make-opusdecodedpacket opusdecodedpacket-samples opusdecodedpacket-frames
+    opusdecodedpacket-channels opusdecodedpacket-decoder
+    OpusEncodedPacket make-opusencodedpacket opusencodedpacket-bytes opusencodedpacket-encoder
+    OpusOggAudio make-opusoggaudio opusoggaudio-samples opusoggaudio-frames opusoggaudio-channels
+    opusoggaudio-sample-rate opusoggaudio-head opusoggaudio-tags
+    opus-decode-packet opus-decode-plc opus-encode-packet opus-decode-ogg opus-encode-ogg)
+
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_rc :as rc)
+  (import audio_rt.opus_celt_tables :as ct)
+  (import audio_rt.opus_celt_dec :as cdec)
+  (import audio_rt.opus_celt_enc :as cenc)
+  (import audio_rt.opus_silk_dec :as sdec)
+  (import audio_rt.opus_silk_enc :as senc)
+  (import audio_rt.opus_ogg :as ogg)
+
+  ;; Pure RFC 6716 Opus 48 kHz decoder state (combines SILK + CELT + mode/redundancy transition tracking).
+  (struct OpusDecoder
+    (channels i64)
+    (sample-rate i64)
+    (silk sdec/SilkDecState)
+    (celt cdec/CeltDecState)
+    (last-mode i64)
+    (last-frame-samples i64)
+    (prev-redundancy bool))
+
+  ;; Pure RFC 6716 Opus 48 kHz encoder state.
+  (struct OpusEncoder
+    (channels i64)
+    (mode toc/OpusMode)
+    (bw toc/OpusBw)
+    (bitrate i64)
+    (silk senc/SilkEncState)
+    (celt cenc/CeltEncState)
+    (delay-buf f64-vec))
+
+  ;; Decoded packet output + updated pure `OpusDecoder`.
+  (struct OpusDecodedPacket
+    (samples f64-vec)
+    (frames i64)
+    (channels i64)
+    (decoder OpusDecoder))
+
+  ;; Encoded packet bytes + updated pure `OpusEncoder`.
+  (struct OpusEncodedPacket
+    (bytes str)
+    (encoder OpusEncoder))
+
+  ;; Decoded Ogg Opus PCM output + RFC 7845 headers.
+  (struct OpusOggAudio
+    (samples f64-vec)
+    (frames i64)
+    (channels i64)
+    (sample-rate i64)
+    (head ogg/OpusHead)
+    (tags ogg/OpusTags))
+
+  ;; Construct a fresh 48 kHz `OpusDecoder` for `channels` (`1` or `2`).
+  (def opus-decoder-new ((channels i64)) -> (res/Result OpusDecoder str)
+    (if (or (fx< channels 1) (fx> channels 2))
+      (res/Err "opus: decoder channels must be 1 or 2")
+      (res/Ok (make-opusdecoder channels 48000 (sdec/silk-dec-new channels) (cdec/celt-dec-new channels) 0 960 nil))))
+
+  ;; Reset an `OpusDecoder` preserving output channel count.
+  (def opus-decoder-reset ((dec OpusDecoder)) -> OpusDecoder
+    (let ((ch (opusdecoder-channels dec)))
+      (make-opusdecoder ch 48000 (sdec/silk-dec-new ch) (cdec/celt-dec-new ch) 0 960 nil)))
+
+  ;; Construct a fresh 48 kHz `OpusEncoder` (`bitrate` in bps, e.g. `16000..128000`).
+  (def opus-encoder-new ((channels i64) (mode toc/OpusMode) (bw toc/OpusBw) (bitrate i64))
+    -> (res/Result OpusEncoder str)
+    (cond
+      ((or (fx< channels 1) (fx> channels 2)) (res/Err "opus: encoder channels must be 1 or 2"))
+      ((or (fx< bitrate 6000) (fx> bitrate 510000)) (res/Err "opus: bitrate out of 6000..510000 bps"))
+      (t
+       (let ((fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16))))
+         (res/Ok (make-opusencoder channels mode bw bitrate (senc/silk-enc-new channels fs-khz)
+                                   (cenc/celt-enc-new channels) (f64-vec-make (fx* 192 channels) 0.0)))))))
+
+  ;; Reset an `OpusEncoder` preserving configuration.
+  (def opus-encoder-reset ((enc OpusEncoder)) -> OpusEncoder
+    (let* ((ch (opusencoder-channels enc))
+           (bw (opusencoder-bw enc))
+           (fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16))))
+      (make-opusencoder ch (opusencoder-mode enc) bw (opusencoder-bitrate enc)
+                        (senc/silk-enc-new ch fs-khz) (cenc/celt-enc-new ch)
+                        (f64-vec-make (fx* 192 ch) 0.0))))
+
+  ;; ===========================================================================
+  ;; Frame & Packet Decoding (SILK, CELT, Hybrid, Multi-Frame & PLC)
+  ;; ===========================================================================
+
+  ;; Convert TOC `dur-half-ms in {5, 10, 20, 40}` to CELT `LM in {0, 1, 2, 3}`.
+  (def- dur-to-lm ((dur i64)) -> i64
+    (case dur (5 0) (10 1) (20 2) (else 3)))
+
+  ;; Sum two equal-length float vectors into a new vector (Hybrid SILK + CELT stitching).
+  (def- sum-f64-vecs ((a f64-vec) (b f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (sum-f64-vecs a b (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; Copy `src[0..n)` into `dst[d-off..d-off+n)`.
+  (def- copy-f64-into ((dst !f64-vec) (d-off i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-into (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src i)) d-off src (fx+ i 1) n)))
+
+  ;; Copy slice `src[s-off..s-off+n)` into `dst[d-off..d-off+n)`.
+  (def- copy-f64-slice ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-slice (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
+                                       d-off src s-off (fx+ i 1) n)))
+
+  ;; Smooth 2.5 ms (`120`-frame) squared-sine crossfade `(1 - w^2)*a + w^2*b` into `dst[d-off..]`.
+  (def- smooth-fade-loop ((a f64-vec) (a-off i64) (b f64-vec) (b-off i64) (dst !f64-vec) (d-off i64)
+                          (win f64-vec) (i i64) (cc i64)) -> !f64-vec
+    (if (fx>= i 120)
+      dst
+      (let* ((w0 (f64-vec-ref win i))
+             (w (f64* w0 w0))
+             (mw (f64- 1.0 w))
+             (p0 (fx* i cc))
+             (v0 (f64+ (f64* mw (f64-vec-ref a (fx+ a-off p0))) (f64* w (f64-vec-ref b (fx+ b-off p0)))))
+             ((d1 !f64-vec) (f64-vec-set dst (fx+ d-off p0) v0)))
+        (if (fx= cc 2)
+          (let ((v1 (f64+ (f64* mw (f64-vec-ref a (fx+ (fx+ a-off p0) 1)))
+                          (f64* w (f64-vec-ref b (fx+ (fx+ b-off p0) 1))))))
+            (smooth-fade-loop a a-off b b-off (f64-vec-set d1 (fx+ (fx+ d-off p0) 1) v1) d-off win (fx+ i 1) cc))
+          (smooth-fade-loop a a-off b b-off d1 d-off win (fx+ i 1) cc)))))
+
+  ;; Add `src[0..n)` into `dst[0..n)`.
+  (def- add-prefix-into ((dst !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let ((cur (f64-vec-ref dst i)))
+        (add-prefix-into (f64-vec-set dst i (f64+ cur (f64-vec-ref src i))) src (fx+ i 1) n))))
+
+  ;; Apply optional 5 ms CELT redundancy crossfade (`celt_to_silk = t` or `silk_to_celt = nil`) to `pcm`.
+  (def- apply-redundancy ((pcm f64-vec) (celt0 cdec/CeltDecState) (pkt str) (red-off i64) (red-bytes i64)
+                          (c2s bool) (last-m i64) (prev-red bool) (nsam i64) (cc i64) (sch i64) (end-b i64))
+    -> (values f64-vec cdec/CeltDecState bool)
+    (let* ((win (ct/celt-window120))
+           (tot (fx* nsam cc))
+           (celt-in (if c2s celt0 (cdec/celt-dec-reset celt0)))
+           (rdec (rc/ec-dec-init-slice pkt red-off red-bytes)))
+      (bind (rpcm celt1 _rd) (cdec/celt-decode-frame celt-in rdec red-bytes 1 0 end-b sch nil)
+        (if c2s
+          (if (or (not (fx= last-m 1)) prev-red)
+            (let* (((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
+                   ((p1 !f64-vec) (copy-f64-into p0 0 rpcm 0 (fx* 120 cc))))
+              (values (smooth-fade-loop rpcm (fx* 120 cc) pcm (fx* 120 cc) p1 (fx* 120 cc) win 0 cc) celt1 nil))
+            (values pcm celt1 nil))
+          (let* (((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
+                 (tail-off (fx* (fx- nsam 120) cc)))
+            (values (smooth-fade-loop pcm tail-off rpcm (fx* 120 cc) p0 tail-off win 0 cc) celt1 t))))))
+
+  ;; Decode one Opus frame slice (`pkt[off..off+flen)`) according to `tc`.
+  (def- decode-one-frame ((st OpusDecoder) (pkt str) (off i64) (flen i64) (tc toc/OpusToc)) -> (values f64-vec OpusDecoder)
+    (let* ((cc (opusdecoder-channels st))
+           (sch (if (toc/opustoc-stereo tc) 2 1))
+           (dur (toc/opustoc-dur-half-ms tc))
+           (nsam (toc/opustoc-frame-samples-48k tc))
+           (celt0 (opusdecoder-celt st))
+           (silk0 (opusdecoder-silk st))
+           (last-m (opusdecoder-last-mode st))
+           (prev-red (opusdecoder-prev-redundancy st))
+           (bw-end (match (toc/opustoc-bw tc) ((toc/BwNb) 13) ((toc/BwMb) 17) ((toc/BwWb) 17) ((toc/BwSwb) 19) (_ 21))))
+      (match (toc/opustoc-mode tc)
+        ((toc/ModeCelt)
+         (let* ((lm (dur-to-lm dur))
+                (end-b (toc/opustoc-celt-end-band tc))
+                (celt-in (if (and (not (fx= last-m 3)) (not (fx= last-m 0)) (not prev-red))
+                           (cdec/celt-dec-reset celt0) celt0))
+                (dec0 (rc/ec-dec-init-slice pkt off flen)))
+           (bind (pcm celt1 _d1) (cdec/celt-decode-frame celt-in dec0 flen lm 0 end-b sch nil)
+             (values pcm (make-opusdecoder cc 48000 silk0 celt1 3 nsam nil)))))
+        ((toc/ModeSilk)
+          (let* ((fs-khz (fx/ (toc/opustoc-silk-rate tc) 1000))
+                 (silk-in (if (and (not (fx= last-m 1)) (not (fx= last-m 2)) (not (fx= last-m 0)))
+                            (sdec/silk-dec-reset silk0) silk0))
+                 (dec0 (rc/ec-dec-init-slice pkt off flen)))
+            (bind (pcm0 silk1 d1)
+              (sdec/silk-decode-packet-frame silk-in dec0 fs-khz dur sch nil)
+              (let ((has-red (fx<= (fx+ (rc/ec-dec-tell d1) 17) (fxshl flen 3))))
+                (cond
+                  (has-red
+                   (bind (c2s-b d2) (rc/ec-dec-bit-logp d1 1)
+                     (let* ((red-bytes (fx- flen (fxshr (fx+ (rc/ec-dec-tell d2) 7) 3)))
+                            (c2s (not (fx= c2s-b 0))))
+                       (if (fx>= red-bytes 2)
+                         (bind (pcm1 celt1 new-pr)
+                           (apply-redundancy pcm0 celt0 pkt (fx+ off (fx- flen red-bytes)) red-bytes
+                                             c2s last-m prev-red nsam cc sch bw-end)
+                           (values pcm1 (make-opusdecoder cc 48000 silk1 celt1 1 nsam new-pr)))
+                         (values pcm0 (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil))))))
+                  ((fx= last-m 2)
+                   (bind (fade-pcm celt1 _df) (cdec/celt-decode-frame celt0 (rc/ec-dec-init "\xFF\xFF") 2 0 0 bw-end sch nil)
+                     (let* ((tot (fx* nsam cc))
+                            ((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm0 0 tot)))
+                       (values (add-prefix-into p0 fade-pcm 0 (fx* 120 cc))
+                               (make-opusdecoder cc 48000 silk1 celt1 1 nsam nil)))))
+                  (t
+                   (values pcm0 (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil))))))))
+        ((toc/ModeHybrid)
+          (let* ((lm (dur-to-lm dur))
+                 (end-b (toc/opustoc-celt-end-band tc))
+                 (silk-in (if (and (not (fx= last-m 1)) (not (fx= last-m 2)) (not (fx= last-m 0)))
+                            (sdec/silk-dec-reset silk0) silk0))
+                 (celt-in (if (and (not (fx= last-m 2)) (not (fx= last-m 0)) (not prev-red))
+                            (cdec/celt-dec-reset celt0) celt0))
+                 (dec0 (rc/ec-dec-init-slice pkt off flen)))
+            (bind (pcm-s silk1 d1)
+              (sdec/silk-decode-packet-frame silk-in dec0 16 dur sch nil)
+              (let ((tot-bits (fxshl flen 3)))
+                (bind (red c2s red-bytes d2)
+                  (if (fx<= (fx+ (rc/ec-dec-tell d1) 37) tot-bits)
+                    (bind (rb da) (rc/ec-dec-bit-logp d1 12)
+                      (if (fx= rb 0)
+                        (values nil nil 0 da)
+                        (bind (c2s-b db) (rc/ec-dec-bit-logp da 1)
+                          (bind (rlen dc) (rc/ec-dec-uint db 256)
+                            (values t (not (fx= c2s-b 0)) (fx+ rlen 2) dc)))))
+                    (values nil nil 0 d1))
+                  (let* ((celt-len
+                           (cond
+                             ((and red (fx<= (fx* (fx- flen red-bytes) 8) (rc/ec-dec-tell d2)))
+                              0)
+                             (red (fx- flen red-bytes))
+                             (t flen)))
+                         (d-use (if red (rc/ec-dec-shrink d2 celt-len) d2)))
+                    (bind (pcm-c celt1 _d3)
+                      (if (fx> celt-len 1)
+                        (cdec/celt-decode-frame celt-in d-use celt-len lm 17 end-b sch nil)
+                        (values (f64-vec-make (fx* nsam cc) 0.0) celt-in d-use))
+                      (let ((pcm (sum-f64-vecs pcm-s pcm-c (f64-vec-make (fx* nsam cc) 0.0) 0 (fx* nsam cc))))
+                        (if (and red (fx>= red-bytes 2))
+                          (bind (pcm1 celt2 new-pr)
+                            (apply-redundancy pcm celt1 pkt (fx+ off celt-len) red-bytes
+                                              c2s last-m prev-red nsam cc sch end-b)
+                            (values pcm1 (make-opusdecoder cc 48000 silk1 celt2 2 nsam new-pr)))
+                          (values pcm (make-opusdecoder cc 48000 silk1 celt1 2 nsam nil))))))))))))))
+
+  ;; Decode all frames of a parsed Opus packet into `out-buf`.
+  (def- decode-frames-loop ((st OpusDecoder) (pkt str) (tc toc/OpusToc) (frames (list toc/OpusFrameSlice))
+                            (out !f64-vec) (pos i64) (cc i64)) -> (values f64-vec OpusDecoder)
+    (if (null frames)
+      (values out st)
+      (let* ((sl (car frames))
+             (ns (fx* (toc/opustoc-frame-samples-48k tc) cc)))
+        (bind (fpcm st1) (decode-one-frame st pkt (toc/opusframeslice-offset sl) (toc/opusframeslice-length sl) tc)
+          (decode-frames-loop st1 pkt tc (cdr frames) (copy-f64-into out pos fpcm 0 ns) (fx+ pos ns) cc)))))
+
+  ;; Decode one complete RFC 6716 Opus packet into 48 kHz interleaved float PCM (`res/Err` on malformed packet).
+  (def opus-decode-packet ((st OpusDecoder) (pkt str)) -> (res/Result OpusDecodedPacket str)
+    (match (toc/opus-packet-parse pkt)
+      ((res/Err e) (res/Err e))
+      ((res/Ok parsed)
+       (let* ((tc (toc/opuspacket-toc parsed))
+              (cc (opusdecoder-channels st))
+              (tot-fr (toc/opuspacket-total-samples-48k parsed))
+              (tot-sam (fx* tot-fr cc)))
+         (bind (pcm st1)
+           (decode-frames-loop st pkt tc (toc/opuspacket-frames parsed) (f64-vec-make tot-sam 0.0) 0 cc)
+           (res/Ok (make-opusdecodedpacket pcm tot-fr cc st1)))))))
+
+  ;; Conceal a lost packet (`PLC`) of `frame-samples` (`120, 240, 480, 960` @ 48 kHz).
+  (def opus-decode-plc ((st OpusDecoder) (frame-samples i64)) -> (res/Result OpusDecodedPacket str)
+    (let ((lm (case frame-samples (120 0) (240 1) (480 2) (960 3) (else -1))))
+      (if (fx< lm 0)
+        (res/Err "opus: PLC frame size must be 120, 240, 480, or 960")
+        (let ((cc (opusdecoder-channels st))
+              (dec0 (rc/ec-dec-init "")))
+          (bind (pcm celt1 _d1) (cdec/celt-decode-frame (opusdecoder-celt st) dec0 0 lm 0 21 cc t)
+            (res/Ok (make-opusdecodedpacket pcm frame-samples cc
+                                            (make-opusdecoder cc 48000 (opusdecoder-silk st) celt1
+                                                              (opusdecoder-last-mode st) frame-samples nil))))))))
+
+  ;; ===========================================================================
+  ;; Frame & Packet Encoding (CELT, SILK, Hybrid)
+  ;; ===========================================================================
+
+  ;; Map 48 kHz frame sample count (`120, 240, 480, 960`) to half-ms duration (`5, 10, 20, 40`).
+  (def- samples-to-half-ms ((nsam i64)) -> i64
+    (case nsam (120 5) (240 10) (480 20) (960 40) (else -1)))
+
+  ;; Encode one 48 kHz interleaved float PCM frame (`120/240/480/960` samples) into an RFC 6716 Opus packet.
+  (def opus-encode-packet ((enc OpusEncoder) (pcm f64-vec) (frame-samples i64)) -> (res/Result OpusEncodedPacket str)
+    (let* ((cc (opusencoder-channels enc))
+           (dur (samples-to-half-ms frame-samples))
+           (mode (opusencoder-mode enc))
+           (bw (opusencoder-bw enc))
+           (br (opusencoder-bitrate enc)))
+      (cond
+        ((fx< dur 0) (res/Err "opus: encoder frame size must be 120, 240, 480, or 960"))
+        ((fx< (f64-vec-len pcm) (fx* frame-samples cc)) (res/Err "opus: input PCM shorter than frame_samples * channels"))
+        (t
+         (match (toc/opus-config-for mode bw dur)
+           ((res/Err e) (res/Err e))
+           ((res/Ok cfg)
+             (let* ((raw-bytes (fx/ (fx* br frame-samples) 384000))
+                    (nb-bytes
+                      (cond
+                        ((fx< raw-bytes 8) 8)
+                        ((fx> raw-bytes 1275) 1275)
+                        (t raw-bytes)))
+                    (end-b (match bw ((toc/BwNb) 13) ((toc/BwMb) 17) ((toc/BwWb) 17) ((toc/BwSwb) 19) ((toc/BwFb) 21))))
+               (match mode
+                 ((toc/ModeCelt)
+                  (bind (frame celt1) (cenc/celt-encode-frame (opusencoder-celt enc) pcm (dur-to-lm dur) nb-bytes end-b)
+                    (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pkt)
+                       (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br (opusencoder-silk enc)
+                                                                             celt1 (opusencoder-delay-buf enc))))))))
+                 ((toc/ModeSilk)
+                  (bind (frame silk1) (senc/silk-encode-frame (opusencoder-silk enc) pcm dur nb-bytes)
+                    (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pkt)
+                       (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1
+                                                                             (opusencoder-celt enc)
+                                                                             (opusencoder-delay-buf enc))))))))
+                 ((toc/ModeHybrid)
+                  (let* ((ec0 (rc/ec-enc-init nb-bytes))
+                         (silk-bits (fx/ (fx* (fxshl nb-bytes 3) 55) 100)))
+                    (bind (silk1 ec1) (senc/silk-encode-with-ec (opusencoder-silk enc) pcm dur silk-bits ec0)
+                      (let ((ec2 (if (fx<= (fx+ (rc/ec-enc-tell ec1) 37) (fxshl nb-bytes 3))
+                                   (rc/ec-enc-bit-logp ec1 0 12) ec1)))
+                        (bind (celt1 ec3) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
+                                                                    nb-bytes 17 end-b ec2)
+                          (bind (frame _ef) (rc/ec-enc-done ec3)
+                            (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok pkt)
+                               (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1
+                                                                                     (opusencoder-delay-buf enc))))))))))))))))))))
+
+  ;; ===========================================================================
+  ;; RFC 7845 Ogg Opus End-to-End Decode & Encode
+  ;; ===========================================================================
+
+  ;; Pre-count total 48 kHz frames across all packets in all audio pages (fail-closed if > `AUDIO-RT-MAX-FRAMES`).
+  (def- count-page-pkts ((pkts (list str)) (acc i64)) -> (res/Result i64 str)
+    (if (null pkts)
+      (res/Ok acc)
+      (match (toc/opus-packet-parse (car pkts))
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let ((na (fx+ acc (toc/opuspacket-total-samples-48k p))))
+           (if (fx> na (ogg/AUDIO-RT-MAX-FRAMES))
+             (res/Err "opus: Ogg Opus stream exceeds AUDIO-RT-MAX-FRAMES (3840000)")
+             (count-page-pkts (cdr pkts) na)))))))
+
+  ;; Pre-count total frames across all `OggAudioPage`s.
+  (def- count-stream-frames ((pages (list ogg/OggAudioPage)) (acc i64)) -> (res/Result i64 str)
+    (if (null pages)
+      (res/Ok acc)
+      (match (count-page-pkts (ogg/oggaudiopage-packets (car pages)) acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok na) (count-stream-frames (cdr pages) na)))))
+
+  ;; Decode all packets on one page into `out` starting at `pos`.
+  (def- decode-ogg-pkts ((st OpusDecoder) (pkts (list str)) (out !f64-vec) (pos i64) (cc i64))
+    -> (res/Result (pair OpusDecoder (pair f64-vec i64)) str)
+    (if (null pkts)
+      (res/Ok (cons st (cons out pos)))
+      (match (opus-decode-packet st (car pkts))
+        ((res/Err e) (res/Err e))
+        ((res/Ok dp)
+         (let* ((s (opusdecodedpacket-samples dp))
+                (ns (fx* (opusdecodedpacket-frames dp) cc)))
+           (decode-ogg-pkts (opusdecodedpacket-decoder dp) (cdr pkts) (copy-f64-into out pos s 0 ns)
+                            (fx+ pos ns) cc))))))
+
+  ;; Decode all pages in `pages` sequentially into `out`.
+  (def- decode-ogg-pages ((st OpusDecoder) (pages (list ogg/OggAudioPage)) (out f64-vec) (pos i64) (cc i64))
+    -> (res/Result f64-vec str)
+    (if (null pages)
+      (res/Ok out)
+      (let* ((n (f64-vec-len out))
+             ((o1 !f64-vec) (copy-f64-into (f64-vec-make n 0.0) 0 out 0 n)))
+        (match (decode-ogg-pkts st (ogg/oggaudiopage-packets (car pages)) o1 pos cc)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr) (decode-ogg-pages (car pr) (cdr pages) (car (cdr pr)) (cdr (cdr pr)) cc))))))
+
+  ;; Decode a single-stream family-0 RFC 7845 Ogg Opus byte stream with pre-skip & EOS end-trimming.
+  (def opus-decode-ogg ((raw str)) -> (res/Result OpusOggAudio str)
+    (match (ogg/ogg-demux-opus raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok strm)
+       (let* ((hd (ogg/oggopusstream-head strm))
+              (tg (ogg/oggopusstream-tags strm))
+              (ch (ogg/opushead-channels hd))
+              (pages (ogg/oggopusstream-pages strm)))
+         (match (count-stream-frames pages 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tot-fr)
+            (match (ogg/ogg-trim-bounds tot-fr (ogg/opushead-pre-skip hd) (ogg/oggopusstream-eos-granule strm))
+              ((res/Err e) (res/Err e))
+              ((res/Ok bnd)
+               (match (opus-decoder-new ch)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok dec0)
+                  (match (decode-ogg-pages dec0 pages (f64-vec-make (fx* tot-fr ch) 0.0) 0 ch)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok raw-pcm)
+                     (let* ((s0 (car bnd))
+                            (e0 (cdr bnd))
+                            (kept (fx- e0 s0))
+                            (trimmed (copy-f64-slice (f64-vec-make (fx* kept ch) 0.0) 0 raw-pcm (fx* s0 ch) 0 (fx* kept ch))))
+                       (res/Ok (make-opusoggaudio trimmed kept ch 48000 hd tg)))))))))))))))
+
+  ;; Slice 20 ms (`960`-frame) chunks from `pcm` (zero-padding trailing partial frame) and encode packets.
+  (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (tot-fr i64) (cc i64) (acc (list str)))
+    -> (res/Result (list str) str)
+    (if (fx>= pos tot-fr)
+      (res/Ok (reverse acc))
+      (let* ((rem (fx- tot-fr pos))
+             (take (if (fx< rem 960) rem 960))
+             (blk (copy-f64-slice (f64-vec-make (fx* 960 cc) 0.0) 0 pcm (fx* pos cc) 0 (fx* take cc))))
+        (match (opus-encode-packet enc blk 960)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ep)
+           (enc-ogg-loop (opusencodedpacket-encoder ep) pcm (fx+ pos 960) tot-fr cc
+                         (cons (opusencodedpacket-bytes ep) acc)))))))
+
+  ;; Encode 48 kHz interleaved float PCM (`tot-fr <= AUDIO-RT-MAX-FRAMES`) into an RFC 7845 Ogg Opus stream.
+  (def opus-encode-ogg ((enc OpusEncoder) (pcm f64-vec) (tot-fr i64) (serial i64) (vendor str))
+    -> (res/Result str str)
+    (let ((cc (opusencoder-channels enc)))
+      (cond
+        ((or (fx<= tot-fr 0) (fx> tot-fr (ogg/AUDIO-RT-MAX-FRAMES)))
+         (res/Err "opus: Ogg encode frame count out of 1..AUDIO-RT-MAX-FRAMES"))
+        ((fx< (f64-vec-len pcm) (fx* tot-fr cc))
+         (res/Err "opus: PCM buffer shorter than tot_fr * channels"))
+        (t
+         (let ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) (_ 312))))
+           (match (enc-ogg-loop enc pcm 0 tot-fr cc nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pkts)
+              (ogg/ogg-mux-opus cc pre-skip 48000 0 serial vendor pkts tot-fr)))))))))
