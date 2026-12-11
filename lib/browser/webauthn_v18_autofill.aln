@@ -1,0 +1,37 @@
+;;; lib/browser/webauthn_v18_autofill.aln -- AlienBrowser V18 Blind Autofill Adapter over `os_vault_browser_v17`
+;;; 100% pure (--caps none), zero !dyn, 0 B cold delta (strictly off `Browser-Cold`).
+;;; Composes read-only with `lib/os_vault_browser_v17.aln` so password form inputs populate from vault
+;;; without ever exposing plaintext secrets to untrusted page JS.
+
+(module browser.webauthn_v18_autofill
+  (export v18-blind-autofill
+          v18-autofill-store-empty
+          v18-autofill-wipe-on-nav
+          v18-autofill-copy-allowed?)
+
+  (import result :as res)
+  (import os_vault_abi :as abi)
+  (import os_vault_broker :as vb)
+  (import os_vault_browser :as vbr)
+  (import os_vault_browser_v17 :as bv17)
+
+  (def v18-autofill-store-empty ((parse-gen i64)) -> bv17/VaultV17PwdStore
+    (bv17/vlt-v17-store-empty parse-gen))
+
+  (def v18-autofill-wipe-on-nav ((st bv17/VaultV17PwdStore)) -> bv17/VaultV17PwdStore
+    (bv17/vlt-v17-store-wipe-on-nav st))
+
+  (def v18-autofill-copy-allowed? ((val str) (is-pwd bool)) -> bool
+    (bv17/vlt-v17-store-copy-allowed-p val is-pwd))
+
+  (def v18-blind-autofill ((b vb/VaultBroker) (pwd-st bv17/VaultV17PwdStore)
+                           (lease-id i64) (caller-dom i64)
+                           (bctx vbr/VaultBrowserCtx) (live-bctx vbr/VaultBrowserCtx)
+                           (req bv17/VaultV17AutofillReq) (live-req bv17/VaultV17AutofillReq)
+                           (t-lo-ms i64) (t-hi-ms i64) (now-ms i64)
+                           (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
+                           (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair vb/VaultBroker bv17/VaultV17PwdStore) vbr/VaultBrowserBlindOut)
+                     (pair vb/VaultBroker abi/VaultCommittedErr))
+    (bv17/vlt-v17-blind-form-autofill b pwd-st lease-id caller-dom bctx live-bctx req live-req
+      t-lo-ms t-hi-ms now-ms mid-b-fn rng)))

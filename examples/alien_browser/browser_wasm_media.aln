@@ -210,6 +210,21 @@
          ((res/Err _) -1)
          ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
 
+;; Extract inline `data:image/*` and serialized `<svg>` items from raw HTML (shared with 64 MiB imgdec sandbox).
+(def browser-media-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
+                                      (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< html-len 0) (fx> html-len 2097152) (fx< out-cap 0)
+         (and (fx> html-len 0) (ffi-ptr-null? html-ptr))) -1)
+    ((fx= html-len 0) (write-out "[]" out-ptr out-cap))
+    (t
+     (with-arena
+       (let ((cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
+         (write-out (wmc/web-h5-inline-media-json (ffi-read-str html-ptr html-len) cap) out-ptr out-cap))))))
+
+(export-c "browser_media_inline_media_json" browser-media-inline-media-json
+  ((html-ptr c-ptr) (html-len i64) (max-items i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
 ;; Boot the live 20-domain / 60-object ANET-v2 AlienOS browser manifest in lazy Wasm, perform a DRAIN_SLOT recycle, and report JSON metrics.
 (def browser-os-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
