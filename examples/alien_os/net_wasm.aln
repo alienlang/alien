@@ -613,16 +613,19 @@
       (reverse (cons (sub s i n) acc))
       (split-lf-loop s (fx+ nl 1) n (cons (sub s i nl) acc)))))
 
-;; Parse optional LF-separated "Name: Value" request header lines into (list (pair str str)).
-(def- parse-hdr-lines ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+;; Parse optional LF-separated "Name: Value" request header lines into (Result (list (pair str str)) str).
+;; Rejects malformed non-empty header lines lacking ':' or with an empty header name fail-closed ERR_ARG.
+(def- parse-hdr-lines ((lines (list str)) (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
   (if (null lines)
-    (reverse acc)
-    (let* ((ln (car lines))
-           (col (bytes-find-byte ln 0 58)))
-      (if (fx<= col 0)
+    (res/Ok (reverse acc))
+    (let ((ln (car lines)))
+      (if (fx= (len ln) 0)
         (parse-hdr-lines (cdr lines) acc)
-        (parse-hdr-lines (cdr lines)
-          (cons (cons (sub ln 0 col) (sub ln (fx+ col 1) (len ln))) acc))))))
+        (let ((col (bytes-find-byte ln 0 58)))
+          (if (fx<= col 0)
+            (res/Err "ERR_ARG")
+            (parse-hdr-lines (cdr lines)
+              (cons (cons (sub ln 0 col) (sub ln (fx+ col 1) (len ln))) acc))))))))
 
 ;; Register a host-authenticated tab binding (auth_slot, auth_gen, tab_slot, tab_gen, tab_origin, nav_token)
 ;; so subsequent net_wasm_v2_admit calls cannot spoof tab_origin, generations, or nav_token.
@@ -672,25 +675,27 @@
                          (dids (car fs2)) (fs3 (cdr fs2))
                          (navs (car fs3)) (fs4 (cdr fs3))
                          (torig (car fs4)) (fs5 (cdr fs4))
-                         (meth (car fs5))
-                         (hdrs (parse-hdr-lines (cdr fs5) nil)))
-                    (match (nw/os-net-wasm-v2-admit
-                             v2 as auth-gen ts tab-gen dids navs torig raw-url meth hdrs)
+                         (meth (car fs5)))
+                    (match (parse-hdr-lines (cdr fs5) nil)
                       ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
-                      ((res/Ok pr)
-                       (let* ((v2n (car pr))
-                              (tkt (cdr pr))
-                              (rk (v2-rcpt-key as auth-gen ts tab-gen (nw/wasmv2ticket-dispatch-id tkt))))
-                         (if (null svc)
-                           (commit-v2-and-write v2n (fmt-v2-ticket-json tkt) out-ptr out-cap)
-                           (let* ((reg (bsvc/net-svc-wasm-register-ticket
-                                         svc ts tab-gen navs (nw/wasmv2ticket-tab-origin tkt)
-                                         (nw/wasmv2ticket-dispatch-id tkt)
-                                         (nw/wasmv2ticket-target-url tkt) meth))
-                                  (svc1 (car reg))
-                                  (tid (cdr reg)))
-                             (commit-v2-full-and-write
-                               v2n svc1 (put tids rk tid) (fmt-v2-ticket-json tkt) out-ptr out-cap))))))))))))))))
+                      ((res/Ok hdrs)
+                       (match (nw/os-net-wasm-v2-admit
+                                v2 as auth-gen ts tab-gen dids navs torig raw-url meth hdrs)
+                         ((res/Err e) (write-out (fmt-v2-err-json e) out-ptr out-cap))
+                         ((res/Ok pr)
+                          (let* ((v2n (car pr))
+                                 (tkt (cdr pr))
+                                 (rk (v2-rcpt-key as auth-gen ts tab-gen (nw/wasmv2ticket-dispatch-id tkt))))
+                            (if (null svc)
+                              (commit-v2-and-write v2n (fmt-v2-ticket-json tkt) out-ptr out-cap)
+                              (let* ((reg (bsvc/net-svc-wasm-register-ticket
+                                            svc ts tab-gen navs (nw/wasmv2ticket-tab-origin tkt)
+                                            (nw/wasmv2ticket-dispatch-id tkt)
+                                            (nw/wasmv2ticket-target-url tkt) meth))
+                                     (svc1 (car reg))
+                                     (tid (cdr reg)))
+                                (commit-v2-full-and-write
+                                  v2n svc1 (put tids rk tid) (fmt-v2-ticket-json tkt) out-ptr out-cap))))))))))))))))))
 
 ;; Transition a V2 ticket through Exit 3/4 (timed-out=1 -> non-consuming TIMED-OUT; 0 -> RETIRED).
 (def net-wasm-v2-close-retire ((as-ptr any) (as-len i64) (auth-gen i64)
@@ -741,15 +746,28 @@
             ((res/Ok v2n)
              (commit-v2-and-write v2n "{\"ok\":true,\"code\":\"consumed\"}" out-ptr out-cap))))))))
 
-;; Reclaim all V2 tickets & receipts for (tab_slot, tab_gen) on navigation teardown.
+;; Reclaim all V2 tickets, receipts, and BrowserNetSvc mappings for (tab_slot, tab_gen) on navigation teardown.
 (def net-wasm-v2-teardown-gen ((ts-ptr any) (ts-len i64) (tab-gen i64)) -> i64 !ffi
-  (let ((v2 (get-v2-state)))
-    (if (null v2)
+  (let ((gs (get-guest-state)))
+    (if (null gs)
       -5
-      (let ((ts (read-in ts-ptr ts-len 128)))
-        (if (null ts)
-          -1
-          (set-v2-state (nw/os-net-wasm-v2-teardown-gen v2 ts tab-gen)))))))
+      (let ((v2 (netwasmgueststate-v2 gs)))
+        (if (null v2)
+          -5
+          (let ((ts (read-in ts-ptr ts-len 128)))
+            (if (null ts)
+              -1
+              (let* ((v2n (nw/os-net-wasm-v2-teardown-gen v2 ts tab-gen))
+                     (svc0 (netwasmgueststate-svc gs))
+                     (svc1 (if (null svc0) nil (bsvc/net-svc-receipt-teardown-gen svc0 ts tab-gen)))
+                     (tids0 (netwasmgueststate-v2-tids gs))
+                     (tm1 (nw/wasmv2table-tickets v2n))
+                     (tids1 (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
+                                        (if (has tm1 k) (put acc k v) acc))
+                                      (map) tids0)))
+                (progn
+                  (ffi-state-set (make-netwasmgueststate (netwasmgueststate-live gs) v2n svc1 tids1))
+                  0)))))))))
 
 ;; Guest-exported JS -> Wasm single-commit-owner delivery callback:
 ;; invokes REAL bsvc/net-svc-wasm-deliver-gen-prov with the response body and atomically moves
