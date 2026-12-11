@@ -548,10 +548,23 @@
       ((ir/IMask _ a) (ix-only-vn-p vn a))
       ((ir/IClamp _ _ a) (ix-only-vn-p vn a))))
 
-  ;; True when expression `e` references any variable name in `nms`.
+  ;; True when index expression `ix` references any variable name in `nms`.
+  (def- ix-uses-any-p ((nms (list str)) (ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IVar nm) (not (null (member nm nms))))
+      ((ir/IAdd a b) (or (ix-uses-any-p nms a) (ix-uses-any-p nms b)))
+      ((ir/IMulc _ a) (ix-uses-any-p nms a))
+      ((ir/IMask _ a) (ix-uses-any-p nms a))
+      ((ir/IClamp _ _ a) (ix-uses-any-p nms a))
+      (_ nil)))
+
+  ;; True when expression `e` references any variable name in `nms` (including `IExpr` index vars).
   (def- expr-uses-any-p ((nms (list str)) (e ir/Expr)) -> bool
     (match e
       ((ir/XVar nm) (not (null (member nm nms))))
+      ((ir/XIdx ix) (ix-uses-any-p nms ix))
+      ((ir/XLoad _ _ ix) (ix-uses-any-p nms ix))
+      ((ir/XBlockIn _ ix) (ix-uses-any-p nms ix))
       ((ir/XFBin _ _ a b) (or (expr-uses-any-p nms a) (expr-uses-any-p nms b)))
       ((ir/XFUn _ _ a) (expr-uses-any-p nms a))
       ((ir/XFma _ a b c) (or (expr-uses-any-p nms a) (expr-uses-any-p nms b) (expr-uses-any-p nms c)))
@@ -1164,10 +1177,24 @@
            (cons (reverse acc) ss)))
         (_ (cons (reverse acc) ss)))))
 
-  ;; Substitute `(XVar old) -> (XVar new)` across expression `e`.
+  ;; Substitute `(IVar old) -> (IVar nw)` across index expression `ix`.
+  (def- subst-var-ix ((old str) (nw str) (ix ir/IExpr)) -> ir/IExpr
+    (match ix
+      ((ir/IVar nm) (if (equal nm old) (ir/IVar nw) ix))
+      ((ir/IAdd a b) (ir/IAdd (subst-var-ix old nw a) (subst-var-ix old nw b)))
+      ((ir/IMulc c a) (ir/IMulc c (subst-var-ix old nw a)))
+      ((ir/IMask m a) (ir/IMask m (subst-var-ix old nw a)))
+      ((ir/IClamp lo hi a) (ir/IClamp lo hi (subst-var-ix old nw a)))
+      (_ ix)))
+
+  ;; Substitute `(XVar old) -> (XVar new)` and `(IVar old) -> (IVar new)` across expression `e`.
   (def- subst-var-expr ((old str) (nw str) (e ir/Expr)) -> ir/Expr
     (match e
       ((ir/XVar nm) (if (equal nm old) (ir/XVar nw) e))
+      ((ir/XIdx ix) (ir/XIdx (subst-var-ix old nw ix)))
+      ((ir/XLoad ty rn ix) (ir/XLoad ty rn (subst-var-ix old nw ix)))
+      ((ir/XBlockIn pt ix) (ir/XBlockIn pt (subst-var-ix old nw ix)))
+      ((ir/XDelayRead ln d) (ir/XDelayRead ln (subst-var-expr old nw d)))
       ((ir/XFBin op ty a b) (ir/XFBin op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
       ((ir/XFUn op ty a) (ir/XFUn op ty (subst-var-expr old nw a)))
       ((ir/XFma ty a b c) (ir/XFma ty (subst-var-expr old nw a) (subst-var-expr old nw b) (subst-var-expr old nw c)))
@@ -1184,13 +1211,13 @@
       ((ir/XHadd ty a) (ir/XHadd ty (subst-var-expr old nw a)))
       (_ e)))
 
-  ;; True when flat statement list `ss` reads `nm` in any expression (stopping if shadowed by `SLet nm`).
+  ;; True when flat statement list `ss` reads `nm` in any expression or index (stopping if shadowed by `SLet nm`).
   (def- stmts-reads-var-p ((nm str) (ss (list ir/Stmt))) -> bool
     (if (null ss) nil
       (match (car ss)
         ((ir/SLet b _ e) (or (expr-uses-any-p (list nm) e) (if (equal b nm) nil (stmts-reads-var-p nm (cdr ss)))))
         ((ir/SSet _ e) (or (expr-uses-any-p (list nm) e) (stmts-reads-var-p nm (cdr ss))))
-        ((ir/SStore _ _ _ v) (or (expr-uses-any-p (list nm) v) (stmts-reads-var-p nm (cdr ss))))
+        ((ir/SStore _ _ ix v) (or (ix-uses-any-p (list nm) ix) (expr-uses-any-p (list nm) v) (stmts-reads-var-p nm (cdr ss))))
         (_ (stmts-reads-var-p nm (cdr ss))))))
 
   ;; True when flat `ss` never mutates/shadows `src` before the last read of `old` (and never mutates `old`).
@@ -1209,12 +1236,12 @@
            ((equal b old) nil)
            ((and src-dirty (expr-uses-any-p (list old) e)) nil)
            (t (copy-prop-safe-p old src (cdr ss) (or src-dirty (equal b src))))))
-        ((ir/SStore _ _ _ v)
-         (if (and src-dirty (expr-uses-any-p (list old) v)) nil
+        ((ir/SStore _ _ ix v)
+         (if (and src-dirty (or (ix-uses-any-p (list old) ix) (expr-uses-any-p (list old) v))) nil
            (copy-prop-safe-p old src (cdr ss) src-dirty)))
         (_ nil))))
 
-  ;; Substitute `old -> src` across flat `ss` until `old` is shadowed.
+  ;; Substitute `old -> src` across flat `ss` (including `SStore` indices) until `old` is shadowed.
   (def- subst-var-stmts ((old str) (src str) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null ss) (reverse acc)
       (match (car ss)
@@ -1225,11 +1252,12 @@
         ((ir/SSet b e)
          (subst-var-stmts old src (cdr ss) (cons (ir/SSet b (subst-var-expr old src e)) acc)))
         ((ir/SStore ty rn ix v)
-         (subst-var-stmts old src (cdr ss) (cons (ir/SStore ty rn ix (subst-var-expr old src v)) acc)))
+         (subst-var-stmts old src (cdr ss)
+                          (cons (ir/SStore ty rn (subst-var-ix old src ix) (subst-var-expr old src v)) acc)))
         (other (subst-var-stmts old src (cdr ss) (cons other acc))))))
 
   ;; Try fusing `(SLet tmp ty e)` into a later `(SSet tgt (XVar tmp))` if `tmp` is unused elsewhere and `tgt`
-  ;; is untouched in between; returns updated tail or `nil`.
+  ;; is untouched and unshadowed in between; returns updated tail or `nil`.
   (def- try-fuse-slet-sset ((tmp str) (e ir/Expr) (ss (list ir/Stmt)) (mid (list ir/Stmt))) -> (? (list ir/Stmt))
     (if (null ss)
       nil
@@ -1237,8 +1265,10 @@
         ((ir/SSet tgt (ir/XVar u))
           (cond
             ((and (equal u tmp) (not (stmts-reads-var-p tmp (cdr ss)))
-                  (not (stmts-reads-var-p tgt (reverse mid)))
-                  (null (member tgt (mutated-vars (reverse mid) nil))))
+                  (let ((rmid (reverse mid)))
+                    (and (not (stmts-reads-var-p tgt rmid))
+                         (null (member tgt (mutated-vars rmid nil)))
+                         (null (member tgt (slet-names rmid nil))))))
              (append (cons (ir/SSet tgt e) (reverse mid)) (cdr ss)))
             ((or (equal tgt tmp) (expr-uses-any-p (list tmp) (ir/XVar u)))
              nil)
