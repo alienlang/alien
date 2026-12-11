@@ -472,6 +472,29 @@
   (def- push-chunks! ((xs (list str)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (push-chunks! (cdr xs) (strbuf-push-str! sb (car xs)))))
 
+  ;; Return a copy of r2 with updated chunk-loading fields (name, parts, bytes).
+  (def- r2-with-chunk ((r2 ss/R2ExtState) (cname str) (parts (list str)) (cbytes i64)) -> ss/R2ExtState
+    (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) cname parts cbytes
+                        (ss/r2extstate-open-search-defs r2) (ss/r2extstate-ckpt-active r2)
+                        (ss/r2extstate-ckpt-out-segs r2) (ss/r2extstate-ckpt-attached-ext r2)
+                        (ss/r2extstate-ckpt-attached-mapped r2) (ss/r2extstate-ckpt-rebased-snap r2)))
+
+  ;; Return CoreState in PHASE-OPEN-LOADING with updated loaded segs, logs, byte counter, and R2 state.
+  (def- (state-with-loaded r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (smap (map str ext-bytes))
+                                 (lmap (map str str)) (nb i64) (r2b ss/R2ExtState)) -> (ss/CoreState r m)
+    (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
+                       (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
+                       (ss/corestate-live st) (ss/corestate-sync-rep st)
+                       (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st) 0 0
+                       (ss/corestate-sel-slot st) m0 (ss/corestate-require-writable st)
+                       (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
+                       (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
+                       (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
+                       (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
+                       nil smap lmap nb nil (map) 0
+                       (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
+                       (map) (map) (ss/corestate-decode-budget st) 0 nil nil r2b))
+
   ;; Pure --caps none attachment of one ext-bytes segment (host-mapped via adm_load_ext_r1 or heap-backed fallback).
   (def (step-load-ext r m) ((st (ss/CoreState r m)) (nm str) (eb ext-bytes) (host-mapped bool))
       -> (ss/StepOut (ss/CoreState r m))
@@ -503,19 +526,8 @@
                                               (ss/r2extstate-ckpt-attached-ext r2)
                                               (ss/r2extstate-ckpt-attached-mapped r2)
                                               (ss/r2extstate-ckpt-rebased-snap r2)))
-                     (smap (put (ss/corestate-loaded-segs st) nm eb))
-                     (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                             (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
-                                             (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                             (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st) 0 0
-                                             (ss/corestate-sel-slot st) m0 (ss/corestate-require-writable st)
-                                             (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
-                                             (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                                             (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
-                                             (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
-                                             nil smap (ss/corestate-loaded-logs st) nb nil (map) 0
-                                             (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st) nil
-                                             (map) (map) (ss/corestate-decode-budget st) 0 nil nil r2b)))
+                     (st1 (state-with-loaded st m0 (put (ss/corestate-loaded-segs st) nm eb)
+                                             (ss/corestate-loaded-logs st) nb r2b)))
                 (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (ext-bytes-len eb)) (pr/MvBool host-mapped))))))))))))
 
   ;; OP-LOAD-CHUNK body: [name, off, total-len, chunk-bytes, is-sealed-bool].
@@ -559,14 +571,7 @@
                        (if (fx= nbytes tot)
                          (let* ((buf1 (push-chunks! (reverse parts1) (strbuf-new tot)))
                                 (eb (ext-bytes-from-str buf1))
-                                (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0
-                                                         (ss/r2extstate-open-search-defs r2)
-                                                         (ss/r2extstate-ckpt-active r2)
-                                                         (ss/r2extstate-ckpt-out-segs r2)
-                                                         (ss/r2extstate-ckpt-attached-ext r2)
-                                                         (ss/r2extstate-ckpt-attached-mapped r2)
-                                                         (ss/r2extstate-ckpt-rebased-snap r2)))
-                                (st0 (ss/core-state-with-r2 st r2b)))
+                                (st0 (ss/core-state-with-r2 st (r2-with-chunk r2 "" nil 0))))
                            (if (fx= sealed 1)
                              (match (rc/verify-sealed-outer-ext eb (sg/segentry-length se) (sg/segentry-crc32c se))
                                ((res/Err _)
@@ -574,14 +579,7 @@
                                                   "adms: sealed segment outer CRC/length mismatch"))
                                ((res/Ok _) (step-load-ext st0 nm eb nil)))
                              (step-load-ext st0 nm eb nil)))
-                         (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) nm parts1 nbytes
-                                                         (ss/r2extstate-open-search-defs r2)
-                                                         (ss/r2extstate-ckpt-active r2)
-                                                         (ss/r2extstate-ckpt-out-segs r2)
-                                                         (ss/r2extstate-ckpt-attached-ext r2)
-                                                         (ss/r2extstate-ckpt-attached-mapped r2)
-                                                         (ss/r2extstate-ckpt-rebased-snap r2)))
-                                (st1 (ss/core-state-with-r2 st r2b)))
+                         (let ((st1 (ss/core-state-with-r2 st (r2-with-chunk r2 nm parts1 nbytes))))
                            (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt nbytes) (pr/MvBool nil)))))))))))))))))
 
   ;; OP-OPEN-DEFS body: [search-def-mv-list] delivered between OP-OPEN-BEGIN and OP-OPEN-END before replay.
@@ -652,26 +650,8 @@
                                      (ss/corestate-loaded-logs st))))
                         (if (fx= fin 1)
                           (finalize-load st m0 smap lmap nb)
-                          (let ((st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                        (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
-                                                        (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                                        (ss/corestate-staged-sync-rep st)
-                                                        (ss/corestate-sync-mgr st) 0 0
-                                                        (ss/corestate-sel-slot st) m0
-                                                        (ss/corestate-require-writable st)
-                                                        (ss/corestate-read-only-req st)
-                                                        (ss/corestate-dur-degraded st)
-                                                        (ss/corestate-open-free-bytes st)
-                                                        (ss/corestate-gc-headroom st)
-                                                        (ss/corestate-max-seen-log-seq st)
-                                                        (ss/corestate-max-seen-ckpt-id st)
-                                                        (ss/corestate-has-more-obsolete st)
-                                                        (ss/corestate-obsolete-files st) nil smap lmap nb nil (map) 0
-                                                        (ss/corestate-active-structs st)
-                                                        (ss/corestate-active-reg-seg st) nil (map) (map)
-                                                        (ss/corestate-decode-budget st) 0 nil nil
-                                                        (ss/corestate-r2 st))))
-                            (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil))))))))))))))))))
+                          (ss/core-ok-out (state-with-loaded st m0 smap lmap nb (ss/corestate-r2 st))
+                                          (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)))))))))))))))))
 
   ;; Build read-only finished CoreState + non-mutating ADMR response (zero writes; seeds from pre-replay cut-tbls!).
   (def- (finish-ro-open r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (eng en/Engine) (rep rc/ReplayResult)
