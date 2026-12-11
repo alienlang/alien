@@ -1907,6 +1907,39 @@ static void ckpt_tamper_hook(AdmDbHandle *h, const char *seg_name, void *vctx) {
                 }
             }
             free(buf);
+        } else if (ctx->mode == 7) {
+            /* CRC-consistent ADRS v2 payload with end_off < pay_len (trailing unindexed byte) & matching offs[nrows]. */
+            uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+            if (buf != NULL && pread(fd, buf, (size_t)st.st_size, 0) == st.st_size) {
+                uint32_t ver = adm_get_le32(buf + 4u);
+                uint64_t pay_len = adm_get_le64(buf + 64u);
+                if (ver == 2u && pay_len >= 48u && memcmp(buf + 80u, "ADRS", 4u) == 0) {
+                    uint32_t dir_off = adm_get_le32(buf + 80u + 12u);
+                    uint32_t nrows = adm_get_le32(buf + 80u + dir_off + 8u);
+                    uint32_t offs_off = adm_get_le32(buf + 80u + dir_off + 16u);
+                    uint32_t end_off = adm_get_le32(buf + 80u + dir_off + 20u);
+                    uint32_t last_off_pos = offs_off + nrows * 4u;
+                    if (nrows > 0u && end_off == (uint32_t)pay_len && last_off_pos + 4u <= pay_len) {
+                        uint32_t prev_off = adm_get_le32(buf + 80u + offs_off + (nrows - 1u) * 4u);
+                        if (end_off > prev_off + 2u) {
+                            adm_put_le32(buf + 80u + dir_off + 20u, end_off - 1u);
+                            adm_put_le32(buf + 80u + last_off_pos, end_off - 1u);
+                            uint32_t nb = (uint32_t)((pay_len + 65535u) >> 16);
+                            size_t ft_off = (size_t)(80u + pay_len);
+                            size_t ft_len = 20u + (size_t)nb * 4u;
+                            for (uint32_t b = 0u; b < nb; b++) {
+                                uint64_t boff = (uint64_t)b << 16;
+                                size_t blen = (size_t)((pay_len - boff > 65536u) ? 65536u : (pay_len - boff));
+                                adm_put_le32(buf + ft_off + 16u + (size_t)b * 4u, adm_crc32c(buf + 80u + boff, blen));
+                            }
+                            uint32_t mcrc = adm_crc32c_update(adm_crc32c(buf, 80u), buf + ft_off, ft_len - 4u);
+                            adm_put_le32(buf + ft_off + ft_len - 4u, mcrc);
+                            (void)pwrite(fd, buf, (size_t)st.st_size, 0);
+                        }
+                    }
+                }
+            }
+            free(buf);
         }
         (void)fsync(fd);
     }
@@ -3510,8 +3543,8 @@ static void run_r2_p2_adms_v2_tests(AdmShell *sh) {
     uint64_t gen_before = 0u, gen_after = 0u;
     CHECK(adm_db_manifest_generation(db_nm, &gen_before) == ADM_OK, "P2: read manifest_gen before tamper");
 
-    const int tamper_modes[4] = { 1, 2, 3, 5 };
-    for (int mi = 0; mi < 4; mi++) {
+    const int tamper_modes[5] = { 1, 2, 3, 5, 7 };
+    for (int mi = 0; mi < 5; mi++) {
         CkptTamperCtx tctx;
         memset(&tctx, 0, sizeof(tctx));
         tctx.mode = tamper_modes[mi];
