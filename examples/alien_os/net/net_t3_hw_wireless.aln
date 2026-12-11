@@ -1,0 +1,132 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t3_hw_wireless.aln -- Combined T3-HW wireless link-closure root.
+;;;
+;;; Verifies compile-time and link-closure compatibility across all three T3-HW wireless families
+;;; (Wi-Fi + BLE + WWAN) in a single root while confirming runtime policies still enforce <= 1
+;;; native IP interface per boot (+ optional BLE), fail-closed ERR_NOSYS production gates, and
+;;; RX-only TX rejection across wlan_drv, ble_drv, and wwan_drv.
+
+(import result :as res)
+(import os_net_abi :as nabi)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wl_profiles :as wlp)
+(import os_net_wl_crypto_port :as wlc)
+(import os_net_hal_link :as hlink)
+(import os_net_wpa3 :as wpa3)
+(import os_net_wland :as wland)
+(import os_net_wlan_drv :as wdrv)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_lesc :as lesc)
+(import os_net_ble_gatt :as gatt)
+(import os_net_ble_drv :as bdrv)
+(import os_net_bled :as bled)
+(import os_net_wwan :as wwan)
+(import os_net_wwan_drv :as wwdrv)
+(import os_net_wwand :as wwand)
+
+;; Verify all 3 wireless brokers fail closed with ERR_NOSYS on production boot.
+(def- verify-production-gates () -> bool (!io !ffi !fs-ro)
+  (let* ((w-br (wland/wland-broker-new 1 8))
+         (b-br (bled/bled-broker-new 1 8))
+         (c-br (wwand/wwand-broker-new 1))
+         (w-ok (match (wland/wland-boot-production w-br (wlp/os-wl-demo-policy-t3-wlan))
+                 ((res/Err code) (equal code "ERR_NOSYS"))
+                 ((res/Ok _) nil)))
+         (b-ok (match (bled/bled-boot-production b-br (wlp/os-wl-demo-policy-t3-ble))
+                 ((res/Err code) (equal code "ERR_NOSYS"))
+                 ((res/Ok _) nil)))
+         (c-ok (match (wwand/wwand-boot-production c-br (wlp/os-wl-demo-policy-t3-wwan))
+                 ((res/Err code) (equal code "ERR_NOSYS"))
+                 ((res/Ok _) nil))))
+    (and w-ok b-ok c-ok
+         (fx= (wlc/wl-crypto-slot-count (wland/wlandbroker-crypto-port w-br)) 0)
+         (fx= (wlc/wl-crypto-slot-count (bled/bledbroker-crypto-port b-br)) 0))))
+
+;; Verify all 3 untrusted RX-only adapters unconditionally reject TX attempts.
+(def- verify-rx-only-drivers () -> bool
+  (let* ((wd (res/ok-val (wdrv/wlan-drv-new 1 1 1 (wdrv/WLAN-BUS-PCI) (wdrv/wlan-link-qual-default))))
+         (bd (res/ok-val (bdrv/ble-drv-new 1 2 1)))
+         (cd (res/ok-val (wwdrv/wwan-drv-new 1 4 1)))
+         (w-deny (res/err-p (wdrv/wlan-drv-handle-frame-cmd
+                              (wdrv/wlan-drv-grant-rx-slice wd 1)
+                              (nabi/FramePostTx 1 0 1 "FRAME"))))
+         (b-deny (res/err-p (bdrv/ble-drv-reject-tx bd (hci/HCI-OP-RESET) "")))
+         (c-deny (res/err-p (wwdrv/wwan-drv-reject-tx cd "NTB"))))
+    (and w-deny b-deny c-deny)))
+
+;; Verify individual T3-HW policies validate and simultaneous dual-IP (WLAN + WWAN) policy is rejected.
+(def- verify-policy-single-ip-enforced () -> bool
+  (let* ((w-ok (match (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wlan))
+                 ((res/Err _) nil)
+                 ((res/Ok w) (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                                         w (wlp/os-wl-demo-net-t3-wlan)
+                                         (wlp/os-wl-demo-aosh1-t3-wlan)
+                                         (wlp/WL-PROF-T3-HW) t)))))
+         (b-ok (match (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-ble))
+                 ((res/Err _) nil)
+                 ((res/Ok w) (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                                         w (wlp/os-wl-demo-net-empty)
+                                         (wlp/os-wl-demo-aosh1-t3-ble)
+                                         (wlp/WL-PROF-T3-HW-BLE) t)))))
+         (c-ok (match (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wwan))
+                 ((res/Err _) nil)
+                 ((res/Ok w) (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                                         w (wlp/os-wl-demo-net-t3-wwan)
+                                         (wlp/os-wl-demo-aosh1-t3-wwan)
+                                         (wlp/WL-PROF-T3-HW-WWAN) t)))))
+         (dual-pol (wlp/make-wlpolicy (fxor (wlp/WL-FLAG-WLAN) (wlp/WL-FLAG-WWAN)) 0
+                     (append (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t3-wlan))
+                             (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t3-wwan)))
+                     (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                     (wlp/wlpolicy-wlans (wlp/os-wl-demo-policy-t3-wlan))
+                     nil nil
+                     (wlp/wlpolicy-wwans (wlp/os-wl-demo-policy-t3-wwan))))
+         (dual-net (wlp/make-wlnetsummary t 0
+                     (append (wlp/wlnetsummary-ifcs (wlp/os-wl-demo-net-t3-wlan))
+                             (list (wlp/make-wlnetifcsummary 2 2 t nil nil t nil 1420)))))
+         (dual-aosh (wlp/make-aosh1summary
+                      (append (wlp/aosh1summary-devs (wlp/os-wl-demo-aosh1-t3-wlan))
+                              (wlp/aosh1summary-devs (wlp/os-wl-demo-aosh1-t3-wwan)))
+                      (append (wlp/aosh1summary-gpios (wlp/os-wl-demo-aosh1-t3-wlan))
+                              (wlp/aosh1summary-gpios (wlp/os-wl-demo-aosh1-t3-wwan)))
+                      nil (list 42 47) t))
+         (dual-rejected (match (wlp/os-wl-policy-encode dual-pol)
+                          ((res/Err _) t)
+                          ((res/Ok w) (res/err-p (wlp/os-wl-policy-decode-and-validate
+                                                   w dual-net dual-aosh (wlp/WL-PROF-T3-HW) t))))))
+    (and w-ok b-ok c-ok dual-rejected)))
+
+;; Verify disjoint domain IDs, suite/protocol link-closure symbols, and HAL qualification checks.
+(def- verify-closure-invariants () -> bool
+  (let* ((doms-ok (and (fx= (wlabi/DOM-WLAND) 43) (fx= (wlabi/DOM-WLAN-DRV) 42)
+                       (fx= (wlabi/DOM-BLED) 45) (fx= (wlabi/DOM-BLE-DRV) 44)
+                       (fx= (wlabi/DOM-WWAND) 39) (fx= (wlabi/DOM-WWAN-DRV) 47)))
+         (sae-ok (res/ok-p (wpa3/wpa3-validate-bss-suite
+                             (wpa3/make-wpa3bsssuite (wpa3/AKM-SAE) (wpa3/CIPHER-CCMP-128)
+                               (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-BIP-CMAC-128) 1 1 1 0 1) 1 1)))
+         (ble-ok (and (fx= (lesc/BLE-LESC-PHASE-INIT) 0)
+                      (fx= (gatt/GATT-MTU-MAX) 517)))
+         (wwan-ok (and (wwan/wwan-reg-state-ok-p (wwan/WWAN-REG-HOME) nil nil nil)
+                       (hlink/hal-ip-link-qual-ok-p (hlink/make-iplinkqual 4096 t 5000))))
+         (mat-ok (and (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW) (wlp/WL-FLAG-WLAN))
+                      (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW-BLE) (wlp/WL-FLAG-BLE))
+                      (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW-WWAN) (wlp/WL-FLAG-WWAN))
+                      (not (wla/os-wl-profile-matrix-ok 1 (wlp/WL-FLAG-WWAN))))))
+    (and doms-ok sae-ok ble-ok wwan-ok mat-ok)))
+
+;; Run the combined T3-HW wireless link-closure verification root.
+(def- run-t3-hw-wireless-demo () -> bool (!io !ffi !fs-ro)
+  (let ((gates-ok (verify-production-gates))
+        (drvs-ok (verify-rx-only-drivers))
+        (pol-ok (verify-policy-single-ip-enforced))
+        (clos-ok (verify-closure-invariants)))
+    (if (and gates-ok drvs-ok pol-ok clos-ok)
+      (progn (print "[PASS] net_t3_hw_wireless: T3-HW Wi-Fi + BLE + WWAN link-closure OK") t)
+      (progn (print-err (cat "[FAIL] net_t3_hw_wireless: gates=" (str gates-ok)
+                             " drvs=" (str drvs-ok) " pol=" (str pol-ok)
+                             " clos=" (str clos-ok))) nil))))
+
+;; CLI entry point for the combined T3-HW wireless link-closure root.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (if (run-t3-hw-wireless-demo) 0 1))
