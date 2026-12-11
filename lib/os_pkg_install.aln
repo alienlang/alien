@@ -361,6 +361,19 @@
                                        str-ok exact-host (installceilings-net-consent-needed cl) consented untr)
                 (check-net-reqs-p (cdr reqs) cl consented untr))))))
 
+  ;; Preflight HwLockState & AOSHF-AGG1 readiness and commit headroom before burning caps, dom_hwm, consent, or Spaces.
+  (def- agg-ready-p ((hws ks/HwLockState) (agg ku/AggFreshCoord) (commits i64)) -> bool
+    (and (not (ks/hwlockstate-frozen hws))
+         (ku/aggfreshcoord-reconciled agg)
+         (fx= (ku/aggfreshcoord-pending-owner agg) (ku/AGG-OWN-NONE))
+         (equal (ku/aggfreshcoord-store-uuid agg) (ks/hwlockstate-store-uuid hws))
+         (fx<= commits (fx- (ba/BA-MAX-ID) (ku/aggfreshcoord-agg-gen agg)))))
+
+  (def- agg-ready-err ((hws ks/HwLockState) (agg ku/AggFreshCoord)) -> str
+    (if (agg-ready-p hws agg 0)
+        (sys/os-err "ERR_LIMIT" "AOSHF-AGG1 insufficient commit headroom for install")
+      (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for install")))
+
   ;; Commit successor registry AFTER KS-OP-ADMIN-PKG gate already succeeded, honoring 3-way persist outcome!
   (def- commit-reg-post-gate ((br ks/KsBroker) (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord)
                               (reg1 PkgRegistry) (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
@@ -452,7 +465,7 @@
                                                             (aosainstallpkg-pub-keys pkg) (aosainstallpkg-pub-thr pkg)
                                                             (aosainstallpkg-rot-wire pkg) (aosainstallpkg-rot-old-sig pkg)
                                                             (aosainstallpkg-rot-new-sig pkg) (aosainstallpkg-rot-store-sig pkg))
-                                 (res/Err "no-rot")))
+                                 (res/Err (sys/os-err "ERR_POLICY" "AOSPR1 rotation requires an existing pinned registry row"))))
                         (rot-ok (if (res/ok-p rot-r) 1 0))
                         (next-rot (if (res/ok-p rot-r) (fx+ prev-rot 1) prev-rot))
                         (blobs-ok (and (verify-entries-p (bc/appmanifest-entries am) (aosainstallpkg-entry-payloads pkg) csz)
@@ -461,12 +474,16 @@
                    (cond
                      ((and (fx= has-row 0) (fx>= (length (map-keys (pkgregistry-rows reg))) 1024))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "PkgRegistry reached 1024-row capacity bound"))))
+                     ((not (agg-ready-p hws agg (if need-new-dom 2 1)))
+                      (vec br hws agg reg (res/Err (agg-ready-err hws agg))))
                      ((and need-new-dom (not (fx= (fxand (ks/keystorecaprecord-flags adm-cap) (ks/KS-CAP-FLAG-ONESHOT)) 0)))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_RIGHTS" "fresh install T-RESERVE+commit requires non-ONESHOT admin cap"))))
                      ((or (res/err-p pks-r) (res/err-p pin-r) (res/err-p pv))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "publisher key preparation or signature failed"))))
                      ((and (fx= pub-pres 1) (not (equal (bc/appmanifest-publisher-key-id am) new-pin)))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "signed AOSA1 publisher_key_id mismatches verified pub key set"))))
+                     ((and (fx= pub-pres 0) (not (bc/bpk-zero32-p (bc/appmanifest-publisher-key-id am))))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "STORE-only AOSA1 must carry zero publisher_key_id"))))
                      ((fx= row-st (REG-REMOVING))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "cannot install while app is in REG-REMOVING (4)"))))
                      ((not blobs-ok)
@@ -509,8 +526,9 @@
                                                            (installceilings-net-allowed-host ceils) "|"
                                                            (installceilings-net-allowed-path ceils))))
                                      (con-r ((installconsentport-burn-consent consent) op-id cand-dom aid a-dig g-dig (bc/appmanifest-trust-class am))))
-                                (if (res/err-p con-r)
-                                  (vec br-r hws-r agg-r reg-resv (res/Err (res/err-err con-r)))
+                                (if (or (res/err-p con-r) (fx< (vec-len (res/ok-val con-r)) 4))
+                                  (vec br-r hws-r agg-r reg-resv
+                                       (res/Err (if (res/err-p con-r) (res/err-err con-r) (sys/os-err "ERR_ARG" "malformed consent receipt vector"))))
                                   (let* ((cv (res/ok-val con-r))
                                          (g-fs-ops (at cv 1)) (g-fs-sinks (at cv 2)) (g-net-ok (at cv 3))
                                          (untr (if (fx= (bc/appmanifest-trust-class am) 8) 1 0))
@@ -547,6 +565,8 @@
          (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "predecessor PkgRegistry does not match anchored AOSHF-AGG1 c_pkg"))))
         ((null row)
          (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "uninstall requires REG-INSTALLED (2) row"))))
+        ((not (agg-ready-p hws agg 1))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for uninstall phase 1"))))
         (t (let* ((has-c (if (ks/ks-dom-has-live-cap-p br (pkgregrow-dom-id row)) 1 0))
                   (nx-st (m5sm/m5-pkg-uninstall-next (pkgregrow-state row) 1 has-c 0)))
              (if (fx< nx-st 0)
@@ -577,6 +597,8 @@
          (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "predecessor PkgRegistry does not match anchored AOSHF-AGG1 c_pkg"))))
         ((or (null row) (not (fx= (pkgregrow-state row) (REG-REMOVING))))
          (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "finish uninstall requires REG-REMOVING (4) row"))))
+        ((not (agg-ready-p hws agg 1))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for uninstall phase 2"))))
         (t (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
                   (br1 (car g)) (gr (cdr (cdr g)))
                   (live-c (if (ks/ks-dom-has-live-cap-p br1 (pkgregrow-dom-id row)) 1 0))
