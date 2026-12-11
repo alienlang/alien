@@ -1274,6 +1274,8 @@ pub fn xa_be_wasm_media_leaf_rec(nm: Val, ns: Val) -> Val {
             None,
             xa_obj_wasm_i64_const((if al_truthy(&(ns)) { 0 } else { 1 }), None)
         ]
+    } else if (nm == "rt_w1x_fill64") {
+        xa_be_wasm_fill64_rec(ns)
     } else if (stringp(nm) &&
         (nm.len() >= 6) &&
         (al_truthy(&(string_eq_at(nm, 0, "rt_r4_"))) || al_truthy(&(string_eq_at(nm, 0, "rt_r5_")))) &&
@@ -5850,16 +5852,15 @@ fn xa_be_wasm_edge_seq(eargs: Val, params: Val, fx: Val, mc: Val, acc: Val) -> V
     }
 }
 
-/// Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+/// Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 pub fn xa_be_wasm_edge_copy_opt(eargs: Val, params: Val, fx: Val, mc: Val, acc: Val) -> Val {
     if (params.is_none() && eargs.is_none()) {
         cons(acc, mc)
-    } else if ((xa_list_len(eargs) == xa_list_len(params)) &&
-        (!(al_truthy(&(xa_be_wasm_edge_uses_any_p(eargs, xa_be_wasm_edge_pset(params, HashMap::new()), fx)))))) {
-        xa_be_wasm_edge_seq(eargs, params, fx, mc, acc)
-    } else {
+    } else if (!(xa_list_len(eargs) == xa_list_len(params))) {
         let r = xa_be_wasm_edge_push(eargs, params, fx, mc, acc);
         cons(xa_be_wasm_edge_pop(reverse(params), fx, head(r)), tail(r))
+    } else {
+        xa_be_wasm_edge_copy_topo(eargs, params, fx, mc, acc)
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -433,6 +433,10 @@ pub fn xa_be_wasm_diet_stub_specs() -> Val {
     vec![
         vec!["__wasm_pro_nat", vec!["i32"], None, vec![127], None],
         vec!["__wasm_pro_nat_ng", vec!["i32"], None, vec![127], None],
+        vec!["__wasm_epi_ssp", vec!["i32"], None, vec![127], None],
+        vec!["__wasm_pro_ssp384", None, None, None, None],
+        vec!["__wasm_pro_ssp384_ng", None, None, None, None],
+        vec!["__wasm_epi_ssp384", None, None, None, None],
         vec!["__wasm_ld32", vec!["i64"], vec!["i64"], vec![126], vec![126]],
         vec!["__wasm_ld32_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
         vec!["__wasm_st32", vec!["i64", "i64"], None, vec![126, 126], None],
@@ -510,7 +514,7 @@ pub fn xa_be_wasm_slot_fidx_map(pfx: Val, k: Val, lim: Val, mc: Val, m: Val) -> 
     }
 }
 
-/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
+/// Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 // local
 fn xa_be_wasm_pro_nat_body(ng: Val, mc: Val) -> Val {
     let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
@@ -520,7 +524,7 @@ fn xa_be_wasm_pro_nat_body(ng: Val, mc: Val) -> Val {
         "rt_sb_stack_err"
     };
     vec![
-        vec![126, 127],
+        vec![126],
         xa_be_wasm_asm(
             None,
             gget(xa_be_wasm_g_ssp()),
@@ -531,22 +535,33 @@ fn xa_be_wasm_pro_nat_body(ng: Val, mc: Val) -> Val {
             i64(lim),
             op(83),
             trap_if(err, mc),
-            gget(xa_be_wasm_g_ssp()),
-            op(167),
-            i32(16),
-            op(107),
-            ltee(2),
-            gget(xa_be_wasm_g_fp()),
-            mem(55, 3, 8),
-            lget(2),
-            i64(0),
-            mem(55, 3, 0),
-            lget(2),
-            i32(8),
-            op(106),
-            op(173),
-            gset(xa_be_wasm_g_fp()),
             lget(1),
+            gset(xa_be_wasm_g_ssp())
+        )
+    ]
+}
+
+/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+// local
+fn xa_be_wasm_pro_ssp384_body(ng: Val, mc: Val) -> Val {
+    let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
+    let err = if (al_truthy(&(ng)) || (xa_be_wasm_fn_info("rt_sb_stack_err", mc)).is_none()) {
+        "rt_wasm_stack_trap"
+    } else {
+        "rt_sb_stack_err"
+    };
+    vec![
+        vec![126],
+        xa_be_wasm_asm(
+            None,
+            gget(xa_be_wasm_g_ssp()),
+            i64(384),
+            op(125),
+            ltee(0),
+            i64(lim),
+            op(83),
+            trap_if(err, mc),
+            lget(0),
             gset(xa_be_wasm_g_ssp())
         )
     ]
@@ -587,6 +602,20 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         "__wasm_w11"(xa_be_wasm_wslot_body(11)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
+        "__wasm_epi_ssp"(
+            vec![
+                None,
+                xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(124), gset(xa_be_wasm_g_ssp()))
+            ]
+        ),
+        "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(None, mc)),
+        "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(true, mc)),
+        "__wasm_epi_ssp384"(
+            vec![
+                None,
+                xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))
+            ]
+        ),
         "__wasm_ld32"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
         "__wasm_ld32_o"(
             vec![

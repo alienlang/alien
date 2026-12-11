@@ -2467,6 +2467,7 @@ def xrt_mt_ml_jobs(cfg):
         xrt_cmd_job("p6-wasm-exact-liveness-size", "", xrt_aln_script(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", None), env, wd, 120),
         xrt_cmd_job("p7-wasm-loadx-memlim", "", xrt_aln_script(repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", None), env, wd, 120),
         xrt_cmd_job("wasm32-rt-diet", "", xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", None), env, wd, 180),
+        xrt_cmd_job("wasm32-codegen-opt", "", xrt_aln_script(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-simd-2x128", "", xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", None), env, wd, 300),
         xrt_cmd_job("native-elf-diet", "", xrt_aln_script(repo, "tests/multi_target/native_elf_diet_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180),

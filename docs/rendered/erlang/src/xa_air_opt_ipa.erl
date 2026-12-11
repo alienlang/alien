@@ -4392,13 +4392,15 @@ xa_air_opt_dp_track_i64(D0, Op, Args, Valtbl, PtrM, Srng) ->
         (xa_air_v_op_tag(al_car(al_cdr(Args))) =:= var) andalso
         (xa_air_v_op_tag(al_nth(2, Args)) =:= 'imm-i')) of
         true -> V = xa_air_v_op_arg1(al_car(al_cdr(Args))),
+        Rv = xa_air_opt_dp_ref_get(V, PtrM),
         Off = xa_air_v_op_arg1(al_nth(2, Args)),
         case (not al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(V, Valtbl), "val"))) of
             true -> nil;
             false -> case (Off =:= -5) of
-                true -> al_cons(al_put(PtrM, ("hdr:" ++ D0), V), Srng);
+                true -> al_cons(al_put(PtrM, ("hdr:" ++ D0), Rv), Srng);
                 false -> case ((Off =:= 3) andalso
-                    (((al_len(PtrM) > 0) andalso maps:is_key(("s104:" ++ V), PtrM)) orelse
+                    (((al_len(PtrM) > 0) andalso
+                            (maps:is_key(("s104:" ++ V), PtrM) orelse maps:is_key(("s104:" ++ Rv), PtrM))) orelse
                         al_truthy(xa_air_opt_l_sr_len_load_fit61_p(Args, Valtbl)))) of
                     true -> al_cons(PtrM, al_put(Srng, D0, al_cons(0, 1152921504606846975)));
                     false -> case ((Off =:= 6) andalso al_truthy(xa_air_opt_l_sr_len_load_fit61_p(Args, Valtbl))) of
@@ -4444,7 +4446,7 @@ xa_air_opt_dp_track_i64(D0, Op, Args, Valtbl, PtrM, Srng) ->
         end
     end.
 
-%% Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+%% Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 xa_air_opt_dp_sub104_edge(Cinfo, PtrM) ->
     case ((al_len(PtrM) =:= 0) orelse (not (is_list(Cinfo) andalso Cinfo =/= []))) of
         true -> PtrM;
@@ -4453,9 +4455,13 @@ xa_air_opt_dp_sub104_edge(Cinfo, PtrM) ->
             B = al_nth(2, Cinfo),
             Ta = xa_air_v_op_tag(A),
             Tb = xa_air_v_op_tag(B),
-            Sn = case ((Ta =:= var) andalso (Tb =:= 'imm-i') andalso (xa_air_v_op_arg1(B) =:= 104)) of
+            Sn = case ((Ta =:= var) andalso
+                (Tb =:= 'imm-i') andalso
+                al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(B)))) of
                 true -> xa_air_v_op_arg1(A);
-                false -> case ((Tb =:= var) andalso (Ta =:= 'imm-i') andalso (xa_air_v_op_arg1(A) =:= 104)) of
+                false -> case ((Tb =:= var) andalso
+                    (Ta =:= 'imm-i') andalso
+                    al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(A)))) of
                     true -> xa_air_v_op_arg1(B);
                     false -> nil
                 end

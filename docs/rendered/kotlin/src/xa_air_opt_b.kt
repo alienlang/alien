@@ -1552,20 +1552,21 @@ fun xaAirOptLDpEqPair(a: Any?, b: Any?, valtbl: Any?, rpoPos: Any?): Any? {
 
 // True when instruction `(op attrs)` is an AIR-L/SIMD non-call op that cannot trigger GC (plain ALU, load, store, etc.).
 fun xaAirOptLDpNoncallNogcP(op: Any?, attrs: Any?): Any? {
-    return (!(xaAirOptGvnSpecialAttrsP(attrs) != null) &&
-        op.size >= 3L &&
-        (charCodeAt(op, 0L) == 108L || charCodeAt(op, 0L) == 118L) &&
-        charCodeAt(op, 1L) == 46L &&
-        run {
-            val info = xaAirOpInfo(op)
-            (info != null &&
-                nth(0L, info) == "l" &&
-                (nth(4L, info) and 156L) == 0L &&
-                (nth(5L, info) and 193L) == 0L &&
-                !(op == "l.gc.check") &&
-                !(op == "l.store.wb") &&
-                !(op == "l.sys"))
-        })
+    return (op == "h.refine" ||
+        (!(xaAirOptGvnSpecialAttrsP(attrs) != null) &&
+            op.size >= 3L &&
+            (charCodeAt(op, 0L) == 108L || charCodeAt(op, 0L) == 118L) &&
+            charCodeAt(op, 1L) == 46L &&
+            run {
+                val info = xaAirOpInfo(op)
+                (info != null &&
+                    nth(0L, info) == "l" &&
+                    (nth(4L, info) and 156L) == 0L &&
+                    (nth(5L, info) and 193L) == 0L &&
+                    !(op == "l.gc.check") &&
+                    !(op == "l.store.wb") &&
+                    !(op == "l.sys"))
+            }))
 }
 
 // True when `call.rt` has explicit `("nogc" t)`, zero GC/alloc/io effects, and no safepoint attribute.
@@ -1760,18 +1761,14 @@ private fun xaAirOptLDpFnNogcP(blocks: List<Any?>, b: Long, nb: Long): Any? {
     }
 }
 
-// Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops only in GC-free `no-tc` functions.
+// Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
+// and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
 private fun xaAirOptLDpPureSt(st: Any?, nogcNotcP: Any?): Any? {
-    return listOf(
-        st[0],
-        st[1],
-        st[2],
-        st[3],
-        if (nogcNotcP != null) st[4] else emptyMap(),
-        if (nogcNotcP != null) st[5] else emptyMap(),
-        st[6],
-        st[7]
-    )
+    val pm = st[4]
+    val am = st[5]
+    val pm1 = if (nogcNotcP != null) pm else if (pm.size == 0L) pm else xaAirOptDpKeepPtrInv(mapKeys(pm), pm, emptyMap())
+    val am1 = if (nogcNotcP != null) am else if (am.size == 0L) am else xaAirOptDpKeepVl(mapKeys(am), am, emptyMap())
+    return listOf(st[0], st[1], st[2], st[3], pm1, am1, st[6], st[7])
 }
 
 // True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
@@ -2444,13 +2441,32 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
         val hasAdd = addM.size > 0L
         val keepPtr = if (hasPtr != null || hasAdd != null) xaAirOptLDpNoncallNogcP(op, attrs) else true
         val keepAdd = (keepPtr != null || (noTcP != null && xaAirOptLDpNogcCallP(op, attrs) != null))
-        val ptrM0 = if (!(hasPtr != null) || keepPtr != null) ptrM else emptyMap()
-        val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else emptyMap()
+        val ptrM0a = if (!(hasPtr != null) || keepPtr != null) ptrM else xaAirOptDpKeepPtrInv(mapKeys(ptrM), ptrM, emptyMap())
+        val refSrc = run {
+            when {
+                (one != null && op == "h.refine" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
+                    xaAirVOpArg1(args.first)
+                }
+                (one != null &&
+                    dty == "val" &&
+                    op == "call.rt" &&
+                    pairp(args.second) &&
+                    xaAirVOpTag(nth(1L, args)) == "var" &&
+                    xaAirOptDpLenPresRtP(xaAirVCalleeName(args)) != null) -> {
+                    xaAirVOpArg1(nth(1L, args))
+                }
+                else -> {
+                    null
+                }
+            }
+        }
+        val ptrM0 = if (refSrc == null) ptrM0a else (ptrM0a + ("ref:" + d0 to xaAirOptDpRefGet(refSrc, ptrM0a)))
+        val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else xaAirOptDpKeepVl(mapKeys(addM), addM, emptyMap())
         val srng1 = if (one != null && dty == "i64") xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) else srng
         val dpEx = if (one != null && dty == "i64") xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) else null
         val ptrM1 = if (dpEx == null) ptrM0 else dpEx.first
         val srng2 = if (dpEx == null) srng1 else dpEx.second
-        val fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, addM0)
+        val fsub = xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, ptrM1, addM0)
         val keepAcc = run {
             when {
                 chg != null -> {
@@ -2831,7 +2847,15 @@ fun xaAirOptLDpPushEdge(fromB: Any?, bref: Any?, cfg: Any?, st: Any?, inM: Any?)
         (pc != null && pc == 1L) -> {
             val ps = xaAirBlkParams(blocks[tid.toInt()])
             val ea = xaAirVOpArg2(bref)
-            val st1 = if (pairp(ps) && pairp(ea)) vecSet(st, 7L, xaAirOptLDpBindParams(ps, ea, st[7], st[7])) else st
+            val st1 = run {
+                if (pairp(ps) && pairp(ea)) {
+                    val pm1 = xaAirOptDpBindParamRefs(ps, ea, st[4])
+                    val sr1 = xaAirOptLDpBindParams(ps, ea, st[7], st[7])
+                    vecSet(if (pm1 == st[4]) st else vecSet(st, 4L, pm1), 7L, sr1)
+                } else {
+                    st
+                }
+            }
             return (inM + (tid to st1))
         }
         (!(hasHnd != null) &&
@@ -2897,8 +2921,8 @@ fun xaAirOptLDpTerm(fromB: Any?, term0: Any?, st: Any?, gsubst: Any?, cfg: Any?,
                     (pairp(cinfo) && (cinfo.first == "l.eq" || cinfo.first == "l.ne")) -> {
                         val eqOnTrue = cinfo.first == "l.eq"
                         val ep = xaAirOptLDpEqPair(nth(1L, cinfo), nth(2L, cinfo), valtbl, rpoPos)
-                        val srT = xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
-                        val srF = xaAirOptLDpSrngEdge(cinfo, null, valtbl, srng)
+                        val srT = xaAirOptLDpSrngEdgeShl(cinfo, true, valtbl, st[4], srng)
+                        val srF = xaAirOptLDpSrngEdgeShl(cinfo, null, valtbl, st[4], srng)
                         val pm104 = xaAirOptDpSub104Edge(cinfo, st[4])
                         val cmT = (st[6] + (cn to Pair("const", true)))
                         val cmF = (st[6] + (cn to Pair("const", null)))
@@ -2928,8 +2952,8 @@ fun xaAirOptLDpTerm(fromB: Any?, term0: Any?, st: Any?, gsubst: Any?, cfg: Any?,
                         return listOf(nt, in2, (tchg0 != null || !(nt == term)))
                     }
                     pairp(cinfo) -> {
-                        val srT = xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
-                        val srF = xaAirOptLDpSrngEdge(cinfo, null, valtbl, srng)
+                        val srT = xaAirOptLDpSrngEdgeShl(cinfo, true, valtbl, st[4], srng)
+                        val srF = xaAirOptLDpSrngEdgeShl(cinfo, null, valtbl, st[4], srng)
                         val ubT = run {
                             if ((cinfo.first == "l.ult" || cinfo.first == "l.ule") &&
                                 xaAirVOpTag(nth(1L, cinfo)) == "var" &&
@@ -3004,7 +3028,16 @@ fun xaAirOptLDpRpo(rpo: Any?, cfg: Any?, inM: Any?, exitM: Any?, gsubst: Any?, e
                     if (pst == null) {
                         xaAirOptLDpEmptySt()
                     } else {
-                        xaAirOptLDpPureSt(pst, cfg[9])
+                        val stP = xaAirOptLDpPureSt(pst, cfg[9])
+                        val bps = xaAirBlkParams(blk)
+                        val ps = if (bps == null) null else cfg[3][b]
+                        val pc = if (ps == null) null else cfg[2][b]
+                        val pm1 = if (pairp(bps) && pairp(ps) && pc != null && pc == xaListLen(ps)) xaAirOptDpJoinRefs(bps, 0L, ps, xaAirBlkName(blk), blocks, exitM, stP[4], stP[5]) else stP[4]
+                        if (pm1 == stP[4]) {
+                            stP
+                        } else {
+                            vecSet(stP, 4L, pm1)
+                        }
                     }
                 }
                 else -> {
