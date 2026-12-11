@@ -247,6 +247,96 @@
         ((fx> (fx+ (fx+ (strbuf-len out) (fx- j copied)) size) (u/max-bytes)) (res/Err (u/limit-error)))
         (t (scan s n 1 k k k nil 0 (nfd-bytes (strbuf-push-slice! out s copied j) cp v) buf)))))
 
+  ;; True when byte k is at end-of-string or begins an NFC boundary (ccc = 0 and NFC_QC = Yes).
+  (def- nfc-boundary? ((s str) (n i64) (k i64)) -> bool
+    (or (fx>= k n)
+        (fx< (byte s k) 128)
+        (and (fx<= (fx+ k 4) n)
+             (let ((w (bytes-u32-at s k)))
+               (or (and (u/w2? w) (nd/nfc-clean-w2 w)) (and (u/w3? w) (nd/nfc-clean-w3 w)))))))
+
+  ;; Writes s[copied..p0) and scalar comp (sizing out on first write), then resumes NFC scan at k.
+  (def- nfc-put ((s str) (n i64) (p0 i64) (k i64) (comp i64) (copied i64) (out !strbuf) (buf !i64-vec))
+                 -> (res/Result str str)
+    (let ((size (u/cp-len comp)))
+      (cond
+        ((fx= copied 0)
+         (if (fx> (fx+ p0 size) (u/max-bytes))
+           (res/Err (u/limit-error))
+           (scan s n 0 k k k nil 0 (u/push-cp (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 4))) s 0 p0) comp) buf)))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- p0 copied)) size) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (scan s n 0 k k k nil 0 (u/push-cp (strbuf-push-slice! out s copied p0) comp) buf)))))
+
+  ;; Fast Hangul L+V[+T] NFC composition when skip-nfc advanced to V right after L (p0 = j - 3 >= i).
+  ;; Returns end offset > 0 if composed directly, else -1 to fall through to general NFC handling.
+  (def- hangul-compose-try ((s str) (n i64) (j i64) (i0 i64)) -> (values i64 i64)
+    (if (and (fx>= (fx- j 3) i0) (fx<= (fx+ j 3) n)
+             (fx= (byte s (fx- j 3)) 225) (fx= (byte s (fx- j 2)) 132)
+             (fx= (byte s j) 225) (fx= (byte s (fx+ j 1)) 133))
+      (let ((lb (byte s (fx- j 1))) (vb (byte s (fx+ j 2))))
+        (if (and (fx>= lb 128) (fx<= lb 146) (fx>= vb 161) (fx<= vb 181))
+          (let* ((tt (if (and (fx<= (fx+ j 6) n) (fx= (byte s (fx+ j 3)) 225))
+                       (let ((b1 (byte s (fx+ j 4))) (b2 (byte s (fx+ j 5))))
+                         (cond ((and (fx= b1 134) (fx>= b2 168) (fx<= b2 191)) (fx- b2 167))
+                               ((and (fx= b1 135) (fx>= b2 128) (fx<= b2 130)) (fx- b2 103))
+                               (t 0)))
+                       0))
+                 (end (if (fx> tt 0) (fx+ j 6) (fx+ j 3))))
+            (if (nfc-boundary? s n end)
+              (values end (fx+ 44032 (fx+ (fx* (fx+ (fx* (fx- lb 128) 21) (fx- vb 161)) 28) tt)))
+              (values -1 0)))
+          (values -1 0)))
+      (values -1 0)))
+
+  ;; Fast NFC path when skip-nfc advanced (j > i0): handles Hangul L+V[+T] and non-decomposing starter + 1 or 2
+  ;; ordered combining marks directly without buf/decomp/order/compose, falling back cleanly on complex segments.
+  (def- nfc-try ((s str) (n i64) (i0 i64) (j i64) (copied i64) (out !strbuf) (buf !i64-vec)) -> (res/Result str str)
+    (bind ((hend i64) (hcp i64)) (hangul-compose-try s n j i0)
+      (if (fx> hend 0)
+        (nfc-put s n (fx- j 3) hend hcp copied out buf)
+        (let ((d (word-dec s n j)))
+          (if (fx< d 0)
+            (bad j)
+            (let* ((cp2 (fxshr d 3)) (k (fx+ j (fxand d 7)))
+                   (k2 (if (fx< cp2 192) 0 (nd/norm-class cp2)))
+                   (info2 (if (fx= k2 0) 0 (nd/norm-info 1 k2)))
+                   (nfd-yes2 (fx= (fxand info2 3) 0))
+                   (p0 (u/prev-start s j)))
+              (if (and nfd-yes2 (fx>= p0 i0))
+                (let* ((cp1 (if (fx= (fx- j p0) 1) (byte s p0) (fxshr (word-dec s n p0) 3)))
+                       (starter-nfd1 (or (fx< cp1 192)
+                                         (let ((k1 (nd/norm-class cp1))) (or (fx= k1 0) (fx= (nd/norm-info 1 k1) 0))))))
+                  (cond
+                    ((not starter-nfd1)
+                     (scan-cp s n 0 j cp2 k (seg-before s j) copied nil (ccc-at s p0) out buf))
+                    ((nfc-boundary? s n k)
+                     (let ((comp (compose-pair cp1 cp2)))
+                       (if (fx>= comp 0)
+                         (nfc-put s n p0 k comp copied out buf)
+                         (scan s n 0 k k copied nil 0 out buf))))
+                    (t (nfc-try2 s n p0 j cp1 cp2 k (fxshr info2 2) copied out buf))))
+                (scan-cp s n 0 j cp2 k (seg-before s j) copied nil (ccc-at s p0) out buf))))))))
+
+  ;; Handles 2-mark ordered composition (e.g., Vietnamese a + 0302 + 0301 -> ấ) directly when cp1+cp2 composes.
+  (def- nfc-try2 ((s str) (n i64) (p0 i64) (j i64) (cp1 i64) (cp2 i64) (k i64) (c2 i64)
+                  (copied i64) (out !strbuf) (buf !i64-vec)) -> (res/Result str str)
+    (let ((d3 (word-dec s n k)))
+      (if (fx< d3 0)
+        (bad k)
+        (let* ((cp3 (fxshr d3 3)) (k3 (fx+ k (fxand d3 7)))
+               (kn3 (if (fx< cp3 192) 0 (nd/norm-class cp3)))
+               (info3 (if (fx= kn3 0) 0 (nd/norm-info 1 kn3)))
+               (c3 (fxshr info3 2)))
+          (if (and (fx= (fxand info3 3) 0) (fx> c3 0) (fx>= c3 c2) (nfc-boundary? s n k3))
+            (let ((comp (compose-pair cp1 cp2)))
+              (if (fx>= comp 0)
+                (let ((comp2 (compose-pair comp cp3)))
+                  (if (fx>= comp2 0)
+                    (nfc-put s n p0 k3 comp2 copied out buf)
+                    (scan-cp s n 0 j cp2 k p0 copied nil 0 out buf)))
+                (scan-cp s n 0 j cp2 k p0 copied nil 0 out buf)))
+            (scan-cp s n 0 j cp2 k p0 copied nil 0 out buf))))))
+
   ;; Scans s from byte i under form f. seg is the start of the current segment, copied the end of the input already
   ;; represented in out, dirty whether the segment must be normalized and last the class of the previous code point.
   ;; Outside a dirty segment, runs of boundaries are skipped by skip-clean; inside one, the first boundary ends it.
@@ -260,6 +350,7 @@
            ((fx= j i) (if (fx= f 1) (nfd-try s n i seg copied last out buf) (scan-at s n f i seg copied nil last out buf)))
            ((fx>= j n) (finish s n f (u/prev-start s n) copied nil out buf))
            ((fx= f 1) (nfd-try s n j -1 copied -1 out buf))
+           ((fx= f 0) (nfc-try s n i j copied out buf))
            (t (scan-at s n f j (seg-before s j) copied nil (ccc-at s (u/prev-start s j)) out buf)))))
       ((fx> (clean-len s n f (clean-below f) (fxshl 1 f) i) 0) (flush s n f i seg copied out buf))
       (t (scan-at s n f i seg copied dirty last out buf))))
@@ -511,13 +602,22 @@
   ;; Entry points
   ;; ---------------------------------------------------------------------------
 
-  ;; s under form f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD): s itself when already normalized, Err for ill-formed UTF-8 or a
-  ;; result over 64 MiB.
+  ;; s under form f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD): s itself with zero allocation when already normalized,
+  ;; Err for ill-formed UTF-8 or a result over 64 MiB.
   (def normalize ((s str) (f i64)) -> (res/Result str str)
     (let ((n (len s)))
       (if (fx>= (bytes-find-non-ascii s 0) n)
         (res/Ok s)
-        (scan s n f 0 0 0 nil 0 (strbuf-new 0) (i64-vec-make 32 0)))))
+        (let ((j (skip s n f 0 0)))
+          (cond
+            ((fx>= j n) (res/Ok s))
+            ((fx= j 0)
+             (if (fx= f 1)
+               (nfd-try s n 0 0 0 0 (strbuf-new 0) (i64-vec-make 32 0))
+               (scan-at s n f 0 0 0 nil 0 (strbuf-new 0) (i64-vec-make 32 0))))
+            ((fx= f 1) (nfd-try s n j -1 0 -1 (strbuf-new 0) (i64-vec-make 32 0)))
+            ((fx= f 0) (nfc-try s n 0 j 0 (strbuf-new 0) (i64-vec-make 32 0)))
+            (t (scan-at s n f j (seg-before s j) 0 nil (ccc-at s (u/prev-start s j)) (strbuf-new 0) (i64-vec-make 32 0))))))))
 
   ;; UAX #15 quick check from byte i: 0 Yes, 1 Maybe, 2 No, 3 ill-formed UTF-8 (last is the class of the code
   ;; point before i).
