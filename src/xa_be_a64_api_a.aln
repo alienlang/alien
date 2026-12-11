@@ -777,8 +777,10 @@
         v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-sdot-s4
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        nil)
-      ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)
+      ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
        (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29)))
+      ((add-ext sub-ext)
+       (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29) (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
       ((cmp-sp stp-pre ldp-post) t)
       ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b
@@ -1012,7 +1014,8 @@
                 (d (fxshr ud 29)))
            (if (fx= d 0)
              (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot reg-m slot-m)
-             (let ((rm1 (if (and (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 30) (fx= d (fxshl 1 (nth 1 ins))))
+             (let ((rm1 (if (and (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 30)
+                                 (fx= d (fxshl 1 (nth 1 ins))))
                           (del reg-m (nth 1 ins)) (map))))
                (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot rm1 slot-m)))))))))
 
