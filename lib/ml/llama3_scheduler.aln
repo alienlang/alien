@@ -185,13 +185,16 @@
   (def sv-config-get ((c any) (k sym)) -> any
     (get c k))
 
-  ;; Raw JSON scalar following "key": in txt ("" when absent).
+  ;; Raw JSON scalar following "key": in txt ("" when absent or missing ':').
   (def- json-raw ((txt str) (key str)) -> str
     (let ((i (string-find txt (cat "\"" key "\"") 0)))
       (if (fx< i 0)
         ""
-        (let* ((c (string-find txt ":" i)) (b (skip-ws txt (fx+ c 1))) (e (scan-tok txt b)))
-          (sub txt b e)))))
+        (let ((c (string-find txt ":" (fx+ i (fx+ (len key) 2)))))
+          (if (fx< c 0)
+            ""
+            (let* ((b (skip-ws txt (fx+ c 1))) (e (scan-tok txt b)))
+              (sub txt b e)))))))
   ;; Index of the first non-blank byte at or after i.
   (def- skip-ws ((txt str) (i i64)) -> i64
     (if (and (fx< i (len txt)) (let ((ch (byte txt i))) (or (fx= ch 32) (fx= ch 10) (fx= ch 13) (fx= ch 9))))
@@ -204,20 +207,39 @@
   ;; JSON number field as f64 (fallback when absent).
   (def- json-f64 ((txt str) (key str) (fb f64)) -> f64
     (let ((r (json-raw txt key))) (if (fx= (len r) 0) fb (f64 r))))
-  ;; JSON integer field (fallback when absent).
+  ;; JSON integer field (strict integer parse; fallback when absent or malformed).
   (def- json-int ((txt str) (key str) (fb i64)) -> i64
-    (let ((r (json-raw txt key))) (if (fx= (len r) 0) fb (parse-i r))))
+    (let ((r (json-raw txt key)))
+      (if (fx= (len r) 0)
+        fb
+        (let ((v (s/parse-int-strict r)))
+          (if (null v) fb v)))))
+
+  ;; True when x is finite and strictly positive.
+  (def- pos-finite-p ((x f64)) -> bool
+    (and (f64> x 0.0) (f64= (f64- x x) 0.0)))
 
   ;; Reads a HuggingFace LlamaForCausalLM config.json (rope_scaling llama3 and tie_word_embeddings included).
   (def sv-config-hf ((path str)) -> any !fs-ro
     (let* ((txt (read-file path))
+           (nl (json-int txt "num_hidden_layers" 32))
            (dim (json-int txt "hidden_size" 4096))
            (nh (json-int txt "num_attention_heads" 32))
+           (nkv (json-int txt "num_key_value_heads" nh))
+           (_g0 (if (or (fx< nl 1) (fx< dim 1) (fx< nh 1) (fx< nkv 1))
+                  (error "llama3_scheduler: sv-config-hf requires positive layers, hidden_size, and head counts")
+                  nil))
            (hd (json-int txt "head_dim" (fx/ dim nh)))
+           (ffn (json-int txt "intermediate_size" 14336))
+           (vocab (json-int txt "vocab_size" 128256))
+           (theta (json-f64 txt "rope_theta" 10000.0))
+           (eps (json-f64 txt "rms_norm_eps" 0.00001))
+           (_g1 (if (or (fx< hd 2) (not (fx= (fxand hd 1) 0)) (fx< ffn 1) (fx< vocab 1)
+                        (not (pos-finite-p theta)) (not (pos-finite-p eps)))
+                  (error "llama3_scheduler: sv-config-hf invalid head_dim, ffn, vocab, rope_theta, or rms_norm_eps")
+                  nil))
            (scaled (s/contains txt "\"llama3\""))
-           (c (sv-config (json-int txt "num_hidden_layers" 32) dim nh (json-int txt "num_key_value_heads" nh) hd
-                         (json-int txt "intermediate_size" 14336) (json-int txt "vocab_size" 128256)
-                         (json-f64 txt "rope_theta" 10000.0) (json-f64 txt "rms_norm_eps" 0.00001)
+           (c (sv-config nl dim nh nkv hd ffn vocab theta eps
                          (if scaled (json-f64 txt "factor" 1.0) 1.0)
                          (equal (json-raw txt "tie_word_embeddings") "true"))))
       (put (put (put c 'rope-low (json-f64 txt "low_freq_factor" 1.0)) 'rope-high (json-f64 txt "high_freq_factor" 4.0))
@@ -982,14 +1004,18 @@
   ;; Queues a request (it becomes schedulable at its arrival step).
   (def sched-submit ((s any) (rq (list any))) -> any
     (let* ((id (nth 0 rq)) (prompt (nth 1 rq))
-           (sq (map 'id id 'toks (pv-of prompt) 'len (length prompt) 'plen (length prompt) 'gen 0 'out nil
+           (plen (length prompt))
+           (pmax (map-get-or (get s 'e) 'max-ctx 0))
+           (sq (map 'id id 'toks (pv-of prompt) 'len plen 'plen plen 'gen 0 'out nil
                     'max-new (nth 2 rq) 'arrival (nth 3 rq) 'temp (nth 4 rq) 'topp (nth 5 rq) 'seed (nth 6 rq) 'row -1
                     'blocks (pvec-empty) 'nb 0 'nodes nil 'ncomp 0 'state 'arriving 'hit 0 't-arrive 0 't-first 0
                     't-done 0 'adapter (if (fx> (length rq) 7) (nth 7 rq) -1)
                     'constrained (if (fx> (length rq) 8) (nth 8 rq) nil)
                     'gstate (if (fx> (length rq) 9) (nth 9 rq) -1)
                     'ignore-eos (if (fx> (length rq) 10) (nth 10 rq) nil))))
-      (if (or (fx< (length prompt) 1) (fx< (nth 2 rq) 1)) (error "llama3_scheduler: request needs a prompt and max-new >= 1") nil)
+      (if (has (get s 'seqs) id) (error (cat "llama3_scheduler: duplicate request id " (str id))) nil)
+      (if (or (fx< plen 1) (fx< (nth 2 rq) 1)) (error "llama3_scheduler: request needs a prompt and max-new >= 1") nil)
+      (if (and (fx> pmax 0) (fx> plen pmax)) (error "llama3_scheduler: prompt exceeds engine max-ctx") nil)
       (lr/lr-check-adapter (get s 'e) (get sq 'adapter))
       (put (seq-put s sq) 'arrivals (append (get s 'arrivals) (list id)))))
 
@@ -1112,21 +1138,24 @@
             (t s))))
 
   ;; Ensures sequence id has a block for position pos, preempting the newest other running sequence on OOM (never one
-  ;; of the plan's sequences): ('ok s) or ('preempted s) when id itself had to yield.
+  ;; of the plan's sequences): ('ok s) or ('preempted s) when id itself had to yield (or reached max-ctx).
   (def- ensure-block! ((sess rt/RtSession) (s any) (id any) (pos i64) (plan (list any))) -> (list any) (!io !net !try)
-    (let ((sq (seq s id)))
-      (if (fx< pos (fx* 16 (get sq 'nb)))
-        (list 'ok s)
-        (let ((al (rx-alloc (get s 'cache) 1)))
-          (if (eq (nth 0 al) 'ok)
-            (let* ((blocks (pvec-push (get sq 'blocks) (car (nth 1 al))))
-                   (sq2 (put (put sq 'blocks blocks) 'nb (fx+ (get sq 'nb) 1))))
-              (sv-set-row! sess (get s 'e) (get sq 'row) (pv-slice blocks 0 (get sq2 'nb)))
-              (list 'ok (put (seq-put s sq2) 'cache (nth 2 al))))
-            (let ((victim (pick-victim (reverse (get s 'running)) id (plan-ids plan nil))))
-              (if (null victim)
-                (list 'preempted (retire (put s 'cache (nth 2 al)) id 'preempt 0))
-                (ensure-block! sess (retire (put s 'cache (nth 2 al)) victim 'preempt 0) id pos plan))))))))
+    (let ((sq (seq s id))
+          (pmax (get (get s 'e) 'max-ctx)))
+      (cond
+        ((fx>= pos pmax) (list 'preempted (retire s id 'finish 0)))
+        ((fx< pos (fx* 16 (get sq 'nb))) (list 'ok s))
+        (t
+         (let ((al (rx-alloc (get s 'cache) 1)))
+           (if (eq (nth 0 al) 'ok)
+             (let* ((blocks (pvec-push (get sq 'blocks) (car (nth 1 al))))
+                    (sq2 (put (put sq 'blocks blocks) 'nb (fx+ (get sq 'nb) 1))))
+               (sv-set-row! sess (get s 'e) (get sq 'row) (pv-slice blocks 0 (get sq2 'nb)))
+               (list 'ok (put (seq-put s sq2) 'cache (nth 2 al))))
+             (let ((victim (pick-victim (reverse (get s 'running)) id (plan-ids plan nil))))
+               (if (null victim)
+                 (list 'preempted (retire (put s 'cache (nth 2 al)) id 'preempt 0))
+                 (ensure-block! sess (retire (put s 'cache (nth 2 al)) victim 'preempt 0) id pos plan)))))))))
   ;; Newest running sequence that is neither id nor already planned this step.
   (def- pick-victim ((rs (list any)) (id any) (planned (list any))) -> any
     (cond ((null rs) nil)
