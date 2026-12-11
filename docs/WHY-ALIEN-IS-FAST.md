@@ -348,9 +348,9 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
 - **AlienGames (4/4 = 100% #1):**
   - Two-pass branch-free + Wasm32 SIMD128 `f64x2` early-exit distance pre-loop over `!f64-vec` SoA simulation, 2-param PTW + read-only PWF zero-alloc frameless twins, and polymorphic `lpres`/return-range/Cousot-threshold IPA.
-  - `G1` (6,512 entities x 300 ticks): **8.27 ms** on Node V8 (**1.36x** JS, **1.65x** Go) and **9.30 ms** on Bun JSC (**1.20x** JS, **1.46x** Go).
-  - `G2A` (200 circles): **9.85 ms** on Bun JSC (**1.09x** JS, **1.78x** Go) and **10.17 ms** on Node V8 (**1.37x** JS, **1.72x** Go).
-  - Footprint & live coding: **21.9 KiB** gz9 kernel (**26.59x** smaller than Go), 9 live 2D/3D games in **35.5-43.6 KiB** gz9, **30.0 KiB** gz9 in-browser `livec` Wasm compiler (**1.76 ms** p50 / `6.08 ms` max E2E mid-frame hot reload), and **140 public / 148 total** Lean 4 proofs.
+  - `G1` (6,512 entities x 300 ticks): **8.07 ms** on Node V8 (**1.38x** JS, **1.68x** Go) and **8.69 ms** on Bun JSC (**1.29x** JS, **1.56x** Go).
+  - `G2A` (200 circles): **10.16 ms** on Node V8 (**1.35x** JS, **1.73x** Go) and **10.22 ms** on Bun JSC (**1.06x** JS, **1.72x** Go).
+  - Footprint & live coding: **21.7 KiB** gz9 kernel (**26.86x** smaller than Go), 9 live 2D/3D games in **36.3-44.6 KiB** gz9, **33.0 KiB** gz9 in-browser `livec` Wasm compiler (**1.72 ms** p50 / `3.07 ms` max E2E mid-frame hot reload), and **140 public / 148 total** Lean 4 proofs.
 
 ### AlienAudio (`audio_rt`) and Mobile Media ([`AUDIO-DSP.md`](AUDIO-DSP.md), [`MEDIA-GUIDE.md`](MEDIA-GUIDE.md))
 
