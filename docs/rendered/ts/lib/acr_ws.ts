@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 99 fns, 23 structs | 75 effectful]
+// [Alien pure view (ts) | 100 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -916,12 +916,27 @@ export namespace acr_ws {
   }
 
   /**
-   * Validate the Upgrade request in order: request line, version, then headers.
+   * True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+   * (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+   */
+  // local
+  function wsReqBodyFramingP(hdrs: ReadonlyMap<string, string>): boolean {
+    return (
+      al_bool(hdrs.has("transfer-encoding")) ||
+      (
+        al_bool(hdrs.has("content-length")) &&
+        al_bool((!(al_equal((hdrs.get("content-length") ?? null), "0"))))
+      )
+    );
+  }
+
+  /**
+   * Validate the Upgrade request in order: request line, body framing, version, then headers.
    * Run the matching rejection and return nil, or run the success form.
    */
   // macro
   export function wsUpgradeDispatch(path: unknown, hdrs: unknown, badReq: unknown, badVer: unknown, badHdrs: unknown, ok: unknown): unknown {
-    return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs]], badReq, null], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], badVer, null], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("wire/ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], badHdrs, null], [true, ok]];
+    return [sym("cond"), [[sym("or"), [sym("null"), path], [sym("null"), hdrs], [sym("ws-req-body-framing-p"), hdrs]], badReq, null], [[sym("not"), [sym("equal"), [sym("get-or"), hdrs, "sec-websocket-version", ""], "13"]], badVer, null], [[sym("not"), [sym("and"), [sym("ws-valid-host-p"), [sym("get-or"), hdrs, "host", ""]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("wire/ws-valid-client-key-p"), [sym("get-or"), hdrs, "sec-websocket-key", ""]]]], badHdrs, null], [true, ok]];
   }
 
   /** The 101 Switching Protocols response wire text carrying the computed accept value. */
@@ -937,12 +952,13 @@ export namespace acr_ws {
   }
 
   /**
-   * t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-   * an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+   * t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+   * (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+   * (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
    */
   // macro
   export function wsClientRespOkP(hdrs: unknown, expectedAccept: unknown): unknown {
-    return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("wire/bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expectedAccept]];
+    return [sym("and"), [sym("not"), [sym("null"), hdrs]], [sym("not"), [sym("has"), hdrs, "transfer-encoding"]], [sym("not"), [sym("has"), hdrs, "content-length"]], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "upgrade", ""], "websocket"], [sym("wire/header-has-token-ci"), [sym("get-or"), hdrs, "connection", ""], "upgrade"], [sym("not"), [sym("has"), hdrs, "sec-websocket-protocol"]], [sym("not"), [sym("has"), hdrs, "sec-websocket-extensions"]], [sym("wire/bytes-ct-eq"), [sym("get-or"), hdrs, "sec-websocket-accept", ""], expectedAccept]];
   }
 
   /** Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner. */

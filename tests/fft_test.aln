@@ -383,7 +383,16 @@
                       (f64= (f64-vec-ref wk-huge 2) 1.0)
                       (f64= (f64-vec-ref wk-huge 3) 0.0)
                       (f64= (f64-vec-ref wk-huge 4) 0.0))
-      "kaiser 3e307 exact")))
+      "kaiser 3e307 exact")
+    ;; Negative-zero sign parity on four-step FFT (N = 4096 & 65536): row 0 and col 0 copy verbatim without 1+0i multiply.
+    (let* ((nz4k (f64-vec-make 4096 (f64* -1.0 0.0)))
+           (fnz (ok-cv (fft/fft (ok-cv (fft/complex-vec-new nz4k nz4k) "cvec nz4k")) "neg-zero 4096"))
+           (dc (f64-vec-ref (fft/complexvec-re fnz) 0))
+           (nz64k (f64-vec-make 65536 (f64* -1.0 0.0)))
+           (fnz64 (ok-cv (fft/fft (ok-cv (fft/complex-vec-new nz64k nz64k) "cvec nz64k")) "neg-zero 65536"))
+           (dc64 (f64-vec-ref (fft/complexvec-re fnz64) 0)))
+      (assert-true (and (f64= dc 0.0) (f64< (f64/ 1.0 dc) 0.0)) "fourstep 4096 keeps -0.0 in re[0]")
+      (assert-true (and (f64= dc64 0.0) (f64< (f64/ 1.0 dc64) 0.0)) "fourstep 65536 keeps -0.0 in re[0]"))))
 
 ;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str

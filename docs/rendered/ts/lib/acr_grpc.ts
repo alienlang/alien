@@ -648,6 +648,7 @@ export namespace acr_grpc {
     readonly bufBytes: bigint;
     readonly watchers: ReadonlyMap<Pid<GsWatchMsg>, bigint>;
     readonly idle: readonly Pid<GsWatchMsg>[];
+    readonly flood: gc.Gsflood;
   }
 
   /** Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code. */
@@ -2182,7 +2183,7 @@ export namespace acr_grpc {
       } else if ((sid <= gsconnLastSid(st1))) {
         return gsPush(st1, h2.acrH2FrameRstStream(sid, 5n));
       } else {
-        const st2 = gsconnWithLastSid(st1, sid);
+        const st2 = gsconnWithFlood(gsconnWithLastSid(st1, sid), gc.gsFloodOpen(gsconnFlood(st1)));
         if (al_truthy(gsconnGoawayIn(st2))) {
           return gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
         } else if (((al_len(gsconnStreams(st2)) >= grpcserveroptsMaxStreams(gsconnOpts(st2))) ||
@@ -2536,26 +2537,44 @@ export namespace acr_grpc {
       if (((!gsconnStreams(st).has(sid)) && al_truthy(gsIdleSidP(st, sid)))) {
         return gsFatal(st, 1n, "RST_STREAM on idle stream");
       } else {
-        return gsDrop(st, sid);
+        const fl = gc.gsFloodReset(gsconnFlood(st));
+        if ((fl === null)) {
+          return gsFatal(st, 11n, "rapid reset flood");
+        } else {
+          return gsDrop(gsconnWithFlood(st, fl), sid);
+        }
       }
     } else if ((ftype === 4n)) {
       if ((!((flags & 1n) === 0n))) {
         return st;
       } else {
-        const r = gsSettingsLoop((al_truthy(gsconnGotSettings(st)) ? st : gsBump(gsconnWithGotSettings(st, true))), payload, 0n);
-        if ((gssetErr(r) === 0n)) {
-          return gsDrain(gsPush(gssetSt(r), h2.acrH2FrameSettingsAck()));
+        const fl = gc.gsFloodCtl(gsconnFlood(st));
+        if ((fl === null)) {
+          return gsFatal(st, 11n, "control frame flood");
         } else {
-          return gsFatal(st, gssetErr(r), "invalid SETTINGS");
+          const r = gsSettingsLoop(gsconnWithFlood(
+            (al_truthy(gsconnGotSettings(st)) ? st : gsBump(gsconnWithGotSettings(st, true))),
+            fl
+          ), payload, 0n);
+          if ((gssetErr(r) === 0n)) {
+            return gsDrain(gsPush(gssetSt(r), h2.acrH2FrameSettingsAck()));
+          } else {
+            return gsFatal(st, gssetErr(r), "invalid SETTINGS");
+          }
         }
       }
     } else if ((ftype === 5n)) {
       return gsFatal(st, 1n, "PUSH_PROMISE from client");
     } else if ((ftype === 6n)) {
-      if (((flags & 1n) === 0n)) {
-        return gsPush(st, h2.acrH2FramePing(payload, true));
-      } else {
+      if ((!((flags & 1n) === 0n))) {
         return st;
+      } else {
+        const fl = gc.gsFloodCtl(gsconnFlood(st));
+        if ((fl === null)) {
+          return gsFatal(st, 11n, "control frame flood");
+        } else {
+          return gsPush(gsconnWithFlood(st, fl), h2.acrH2FramePing(payload, true));
+        }
       }
     } else if ((ftype === 7n)) {
       return gsconnWithGoawayIn(st, true);
@@ -2969,7 +2988,8 @@ export namespace acr_grpc {
       0n,
       0n,
       new Map(),
-      null
+      null,
+      gc.gsFloodNew()
     );
     monitor(reader);
     return gsLoop(st, reader, 0n, 0n);
