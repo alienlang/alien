@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -566,8 +566,8 @@ def xa_air_opt_kb_ext(zext_p, args, valtbl):
         return xa_air_opt_kb_mk(None, 0, -1, (0 - xa_air_opt_kb_pow2(al_wrap((w - 1)))), (xa_air_opt_kb_pow2(al_wrap((w - 1))) - 1))
 
 # `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
-# length slen-m records.
-def xa_air_opt_kb_load(args, slen_m):
+# length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
+def xa_air_opt_kb_load(args, slen_m, valtbl):
     ty = head(args)
     base = nth(1, args)
     off = nth(2, args)
@@ -580,6 +580,12 @@ def xa_air_opt_kb_load(args, slen_m):
             return None
         else:
             return xa_air_opt_kb_k(n)
+    elif (al_eq(xa_air_v_op_tag(ty), sym("imm-type")) and
+        al_equal(str(xa_air_v_op_arg1(ty)), "i64") and
+        al_eq(xa_air_v_op_tag(base), sym("var")) and
+        al_equal(off, [sym("imm-i"), 3]) and
+        al_truthy(xa_air_opt_licm_pvec_kind_p(xa_air_v_val_facts(xa_air_v_op_arg1(base), valtbl)))):
+        return xa_air_opt_kb_mk(None, 0, 2251799813685247, 0, 1125899906842624)
     else:
         return None
 
@@ -618,7 +624,7 @@ def xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl):
     elif al_equal(opstr, "l.sext"):
         return xa_air_opt_kb_ext(None, args, valtbl)
     elif al_equal(opstr, "l.load"):
-        return xa_air_opt_kb_load(args, slen_m)
+        return xa_air_opt_kb_load(args, slen_m, valtbl)
     elif (al_equal(opstr, "call.rt") and pairp(args)):
         rtn = xa_air_v_callee_name(args)
         if al_equal(rtn, "rt_b_i32_vec_ref"):
@@ -931,7 +937,7 @@ def xa_air_opt_kb_insts(insts: list[Any], i: int, n: int, blkidx, valtbl, av_m, 
         op = xa_air_inst_op(ins)
         opstr = (op if stringp(op) else str(op))
         c0 = (al_at(opstr, 0) if (al_len(opstr) >= 4) else 0)
-        r = (xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) if al_num_eq(c0, 108) else (xa_air_opt_kb_step_h(ins, opstr, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand) if al_num_eq(c0, 104) else None))
+        r = (xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) if al_num_eq(c0, 108) else (xa_air_opt_kb_step_h(ins, opstr, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand) if al_num_eq(c0, 104) else (xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand) if (al_num_eq(c0, 99) and al_equal(opstr, "call.rt")) else None)))
         if (r is None):
             return xa_air_opt_kb_insts(insts, al_wrap((i + 1)), n, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand)
         else:
@@ -1021,16 +1027,45 @@ def xa_air_opt_kb_tails(edges, acc):
     else:
         return xa_air_opt_kb_tails(tail(edges), cons(tail(head(edges)), acc))
 
+# Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil.
+def xa_air_opt_kb_param_rng(fs):
+    if (fs is None):
+        return None
+    elif (pairp(head(fs)) and
+        al_equal(str(head(head(fs))), "range") and
+        pairp(tail(head(fs))) and
+        pairp(tail(tail(head(fs)))) and
+        numberp(nth(1, head(fs))) and
+        (not f64p(nth(1, head(fs)))) and
+        numberp(nth(2, head(fs))) and
+        (not f64p(nth(2, head(fs)))) and
+        (nth(1, head(fs)) <= nth(2, head(fs)))):
+        return cons(nth(1, head(fs)), nth(2, head(fs)))
+    else:
+        return xa_air_opt_kb_param_rng(tail(fs))
+
 # Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
-# unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+# unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
 def xa_air_opt_kb_params(params, edges, av_m):
     if (params is None):
         return av_m
     else:
         p = head(params)
         j = (None if (edges is None) else xa_air_opt_kb_join_heads(tail(edges), head(head(edges))))
-        av = (j if (not (j is None)) else ([None, 0, -8, None, None] if (al_equal(str(xa_air_v_param_type(p)), "val") and
-            al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"))) else None))
+        fs = xa_air_v_param_facts(p)
+        av = (j if (not (j is None)) else ((
+            lambda rg:
+                (
+                    (
+                        lambda lo8, hi8:
+                            xa_air_opt_kb_mk(None, 0, (9223372036854775800 if (lo8 >= 0) else -8), lo8, hi8)
+                    )((head(rg) * 8), (tail(rg) * 8))
+                    if ((not (rg is None)) and
+                        ((head(rg) * 8) >= -9223372036854775808) and
+                        ((tail(rg) * 8) <= 9223372036854775807))
+                    else [None, 0, -8, None, None]
+                )
+        )(xa_air_opt_kb_param_rng(fs)) if (al_equal(str(xa_air_v_param_type(p)), "val") and al_truthy(xa_air_v_has_fact_p(fs, "fix"))) else None))
         return xa_air_opt_kb_params(tail(params), (None if (edges is None) else xa_air_opt_kb_tails(edges, None)), (av_m if (av is None) else map_put(av_m, xa_air_v_param_name(p), av)))
 
 # Marks every target of a terminator operand (`blk-ref` or `sw-arm`) at or before RPO rank r as a back-edge
@@ -1538,6 +1573,8 @@ def xa_air_opt_kb_near_av(insts: list[Any], i: int, v, valtbl, depth: int):
     op = (op0 if stringp(op0) else str(op0))
     if (not al_eq(xa_air_v_op_tag(v), sym("var"))):
         return xa_air_opt_kb_opnd(v, {})
+    elif al_equal(op, "call.rt"):
+        return xa_air_opt_kb_xfer(op, xa_air_inst_args(d), {}, {}, {}, valtbl)
     elif ((d is None) or
         (not (al_truthy(xa_air_opt_kb_range_op_p(op)) or
             al_equal(op, "l.fix.word") or
@@ -1593,7 +1630,8 @@ def xa_air_opt_kb_def_av(v, valtbl, blocks):
             al_equal(op, "l.shr") or
             al_equal(op, "l.sar") or
             al_equal(op, "l.zext") or
-            al_equal(op, "l.sext")):
+            al_equal(op, "l.sext") or
+            al_equal(op, "call.rt")):
             return xa_air_opt_kb_xfer(op, args, {}, {}, {}, valtbl)
         else:
             return None
