@@ -1906,10 +1906,8 @@
 
 ;; Fail closed at build time if any reachable stub in `live-seen` is missing a required runtime dependency.
 (def xa-be-wasm-verify-live-stubs (specs live-seen mc)
-  (if (null specs)
-    t
-    (let* ((nm (nth 0 (car specs)))
-           (idx (xa-be-wasm-fidx nm mc))
+  (if (null specs) t
+    (let* ((nm (nth 0 (car specs))) (idx (xa-be-wasm-fidx nm mc))
            (dep (if (null (get live-seen idx)) nil (xa-be-wasm-stub-missing-dep nm mc))))
       (if (not (null dep))
         (error (cat "xa-be-wasm: reachable stub " nm " missing required runtime helper " dep))
@@ -1924,35 +1922,28 @@
   (xa-be-wasm-str-case nm
     (("rt_b_str" "rt_str_append2" "rt_b_string_append" "rt_b_string_join" "rt_b_substring" "rt_b_string_downcase"
       "rt_b_symbol_to_string" "rt_b_number_to_string" "rt_b_format_sexp" "rt_b_f64_to_str" "rt_b_slice_to_string"
-      "rt_b_strbuf_to_str" "rt_b_bytes_concat" "rt_b_read_file" "rt_b_mmap_file" "rt_wasm_print_str_fd")
-     t)
+      "rt_b_strbuf_to_str" "rt_b_bytes_concat" "rt_b_read_file" "rt_b_mmap_file" "rt_wasm_print_str_fd") t)
     (else nil)))
 
 ;; True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, `rt_b_str`, or single-arg `trap user`.
 (def- xa-be-wasm-fn-has-ps-p (blks bi nb)
-  (if (fx>= bi nb)
-    nil
-    (let* ((b (xa-air-v-blk-at blks bi))
-           (tm (xa-air-blk-term b))
-           (top (if (null tm) "" (str (xa-air-term-op tm))))
-           (targs (if (null tm) nil (xa-air-term-args tm)))
+  (if (fx>= bi nb) nil
+    (let* ((b (xa-air-v-blk-at blks bi)) (tm (xa-air-blk-term b))
+           (top (if (null tm) "" (str (xa-air-term-op tm)))) (targs (if (null tm) nil (xa-air-term-args tm)))
            (tn (if (equal top "tailcall.rt") (xa-air-v-callee-name targs) nil))
            (is-uerr (and (equal top "trap") (fx= (xa-list-len targs) 2)
                          (equal (str (xa-air-v-op-arg1 (car targs))) "user"))))
       (if (or (equal tn "rt_b_print") (equal tn "rt_b_print_err") (equal tn "rt_b_str") is-uerr
               (xa-be-wasm-insts-has-ps-p (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b))))
-        t
-        (xa-be-wasm-fn-has-ps-p blks (fx+ bi 1) nb)))))
+        t (xa-be-wasm-fn-has-ps-p blks (fx+ bi 1) nb)))))
 
 ;; Helper for `xa-be-wasm-fn-has-ps-p` over block instructions `i..n-1`.
 (def- xa-be-wasm-insts-has-ps-p (insts i n)
-  (if (fx>= i n)
-    nil
+  (if (fx>= i n) nil
     (let* ((ins (xa-air-v-inst-at insts i))
            (cn (if (equal (str (xa-air-inst-op ins)) "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
       (if (or (equal cn "rt_b_print") (equal cn "rt_b_print_err") (equal cn "rt_b_str"))
-        t
-        (xa-be-wasm-insts-has-ps-p insts (fx+ i 1) n)))))
+        t (xa-be-wasm-insts-has-ps-p insts (fx+ i 1) n)))))
 
 ;; Collect direct string-typed and fixnum-typed SSA defs across instructions `i..n-1` into `(cons sm fm)`.
 (def- xa-be-wasm-sf-insts (insts i n dm sm fm)
