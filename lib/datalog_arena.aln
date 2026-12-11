@@ -1,6 +1,7 @@
 ;;; lib/datalog_arena.aln -- Flat affine `!i32-vec` relational arena with power-of-2
-;;; free-list recycling, inline cache-line [a+1, b] binary open-addressing hash sets,
-;;; direct in-place delta slices, and incrementally maintained linked-bucket join indexes.
+;;; free-list recycling, adaptive dense-domain 32-bit bitset/bitmatrix indexing, inline
+;;; cache-line [a+1, b] open-addressing hash sets, direct in-place delta slices, and
+;;; incrementally maintained linked-bucket join indexes.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
@@ -13,11 +14,16 @@
           err-ok err-max-tuples err-max-steps err-arena-cap err-max-iters
           err-max-atoms err-sum-type err-sum-ovf
           rdesc idesc
-          hash-1 hash-2 hash-buf!
+          hash-1 hash-2 hash-buf hash-buf!
           ceil-order arena-alloc arena-free blit-within
           arena-new arena-init-atoms arena-intern-int! arena-get-int arena-flush-interner
           arena-err-msg arena-extract-rels
+          ht-slot-1 ht-slot-2
+          rel-contains-1? rel-contains-2? rel-contains-buf? rel-contains-buf-upto? rel-contains-srcs?
           rel-contains-1! rel-contains-2! rel-contains-buf! rel-contains-buf-upto!
+          ensure-tups-slab ensure-ht-slab bm-demote-to-ht bm-clear-rows-2
+          bm-or-mask-emit! bm-or-full-emit! bm-rowor-step!
+          bm-build-stats bm-row-ins-slow!
           rel-insert-full-buf rel-insert-full-2
           idx-sync-one idx-sync-pred sync-all-preds commit-stratum-deltas
           copy-slice-i32 fill-i32)
@@ -52,7 +58,7 @@
   (defmacro h-key () 13)
   ;; Fixed base offset of aux scratch (64 words).
   (defmacro h-aux () 14)
-  ;; Scratch return slot for allocator/probe/hash helpers.
+  ;; Scratch return slot for allocator/insert helpers.
   (defmacro h-ret () 15)
   ;; Total semi-naive iterations executed so far.
   (defmacro h-iters () 16)
@@ -74,6 +80,8 @@
   (defmacro h-ni-mask () 24)
   ;; Slab order of h-ni-ht.
   (defmacro h-ni-hord () 25)
+  ;; Tertiary return slot (allocated power-of-2 slab order from arena-alloc-words).
+  (defmacro h-ret3 () 57)
 
   ;; Error code constants.
   (defmacro err-ok () 0)
@@ -93,22 +101,38 @@
   (defmacro err-sum-ovf () 7)
 
   ;; Offset of relation descriptor p (16 words per predicate).
+  ;; Layout: 0:ar 1:cnt 2:tups-ord 3:tups-off 4:ht-off 5:ht-mask 6:ht-ord 7:dstart 8:dend
+  ;;         9:bm-off 10:bm-ord 11:bm-dom 12:bm-stride 13:rsv 14:first-ix 15:cnt-ix
   (defmacro rdesc (m p) `(fx+ (i32-vec-ref ,m 7) (fxshl ,p 4)))
 
   ;; Offset of index descriptor ix (10 words per index).
   (defmacro idesc (m ix) `(fx+ (i32-vec-ref ,m 8) (fx* ,ix 10)))
+
+  ;; Tests bit (b & 31) of signed 32-bit word w (valid for all bits 0..31 including sign bit 31).
+  (defmacro bm-has? (w b)
+    `(not (fx= (fxand (fxshr ,w (fxand ,b 31)) 1) 0)))
+
+  ;; Sets bit (b & 31) of signed 32-bit word w, keeping result in [-2147483648, 2147483647].
+  (defmacro bm-set (w b)
+    `(let ((bms--k (fxand ,b 31)))
+       (fxor ,w (if (fx= bms--k 31) -2147483648 (fxshl 1 bms--k)))))
+
+  ;; Clears bit (b & 31) of signed 32-bit word w, keeping result in [-2147483648, 2147483647].
+  (defmacro bm-clr (w b)
+    `(let ((bmc--k (fxand ,b 31)))
+       (fxand ,w (fxxor (if (fx= bmc--k 31) -2147483648 (fxshl 1 bmc--k)) -1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Low-level slice copy, fill, and hashing
   ;; ---------------------------------------------------------------------------
 
   ;; Single-latch counting-up slice copy over [0, n) enabling #505 BCE + writable versioning + SSE2 vectorization.
-  (def- copy-slice-i32-loop ((src i32-vec) (si i64) (dst !i32-vec) (di i64) (i i64) (n i64)) -> !i32-vec
+  (def- copy-slice-i32-loop ((src &i32-vec) (si i64) (dst !i32-vec) (di i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst
       (copy-slice-i32-loop src si (i32-vec-set dst (fx+ di i) (i32-vec-ref src (fx+ si i))) di (fx+ i 1) n)))
 
-  ;; Copies n words from shared src[si..] to unique dst[di..].
-  (def copy-slice-i32 ((src i32-vec) (si i64) (dst !i32-vec) (di i64) (n i64)) -> !i32-vec
+  ;; Copies n words from borrowed src[si..] to unique dst[di..].
+  (def copy-slice-i32 ((src &i32-vec) (si i64) (dst !i32-vec) (di i64) (n i64)) -> !i32-vec
     (copy-slice-i32-loop src si dst di 0 n))
 
   ;; Single-latch counting-up intra-arena copy over [0, n) enabling #505 BCE + writable versioning.
@@ -121,11 +145,11 @@
   (def blit-within ((m !i32-vec) (si i64) (di i64) (n i64)) -> !i32-vec
     (blit-within-loop m si di 0 n))
 
-  ;; Single-latch counting-up zero fill over [0, n) (literal 0 avoids i32 range guard -> full writable versioning + SSE2!).
+  ;; Single-latch counting-up zero fill over [0, n) (literal 0 avoids i32 range guard -> full writable versioning + SSE2).
   (def- fill-i32-zero ((m !i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) m (fill-i32-zero (i32-vec-set m (fx+ off i) 0) off (fx+ i 1) n)))
 
-  ;; Single-latch counting-up -1 fill over [0, n) (literal -1 avoids i32 range guard -> full writable versioning + SSE2!).
+  ;; Single-latch counting-up -1 fill over [0, n) (literal -1 avoids i32 range guard -> full writable versioning + SSE2).
   (def- fill-i32-neg1 ((m !i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) m (fill-i32-neg1 (i32-vec-set m (fx+ off i) -1) off (fx+ i 1) n)))
 
@@ -152,25 +176,26 @@
            (h (fxxor h0 (fxxor h1 (fxshr h0 15)))))
       (fxand (fxxor h (fxshr h 16)) 1073741823)))
 
-  ;; General k-column tuple hash loop over unique arena m[off..off+k), writing result to m[h-ret].
-  (def- hash-buf-loop! ((m !i32-vec) (off i64) (i i64) (k i64) (acc i64)) -> !i32-vec
+  ;; Read-only k-column tuple hash loop over borrowed arena m[off..off+k).
+  (def- hash-buf-loop ((m &i32-vec) (off i64) (i i64) (k i64) (acc i64)) -> i64
     (if (fx>= i k)
-      (i32-vec-set m (h-ret) (fxand (fxxor acc (fxshr acc 16)) 1073741823))
+      (fxand (fxxor acc (fxshr acc 16)) 1073741823)
       (let* ((v (i32-vec-ref m (fx+ off i)))
              (next (fxxor (fx* (fx+ acc 2654435761) 16777619) (fx* (fx+ v 1) 2246822519))))
-        (hash-buf-loop! m off (fx+ i 1) k (fxand next 1073741823)))))
+        (hash-buf-loop m off (fx+ i 1) k (fxand next 1073741823)))))
 
-  ;; Computes non-negative mixed hash for k words starting at m[off], storing it in m[h-ret].
-  (def hash-buf! ((m !i32-vec) (off i64) (k i64)) -> !i32-vec
+  ;; Read-only non-negative mixed hash for k words starting at m[off], returning i64 directly.
+  (def hash-buf ((m &i32-vec) (off i64) (k i64)) -> i64
     (cond
-      ((fx= k 2)
-       (let ((a (i32-vec-ref m off)) (b (i32-vec-ref m (fx+ off 1))))
-         (i32-vec-set m (h-ret) (hash-2 a b))))
-      ((fx= k 1)
-       (let ((a (i32-vec-ref m off)))
-         (i32-vec-set m (h-ret) (hash-1 a))))
-      ((fx= k 0) (i32-vec-set m (h-ret) 0))
-      (t (hash-buf-loop! m off 0 k 2166136261))))
+      ((fx= k 2) (hash-2 (i32-vec-ref m off) (i32-vec-ref m (fx+ off 1))))
+      ((fx= k 1) (hash-1 (i32-vec-ref m off)))
+      ((fx= k 0) 0)
+      (t (hash-buf-loop m off 0 k 2166136261))))
+
+  ;; Compatibility wrapper storing hash-buf result into m[h-ret].
+  (def hash-buf! ((m !i32-vec) (off i64) (k i64)) -> !i32-vec
+    (let ((h (hash-buf m off k)))
+      (i32-vec-set m (h-ret) h)))
 
   ;; Smallest power-of-2 order k in [4..24] such that (1 << k) >= n, or -1 if n > 16,777,216.
   (def ceil-order ((n i64) (k i64)) -> i64
@@ -198,18 +223,21 @@
                 ((m2 !i32-vec) (copy-slice-i32 m 0 (i32-vec-make nc 0) 0 top)))
            (i32-vec-set m2 (h-cap) nc))))))
 
-  ;; Allocates a 2^ord-word slab (popping free list or bumping top), returning offset in m[h-ret] and dirty flag in m[h-ret2].
-  (def arena-alloc ((m !i32-vec) (ord i64)) -> !i32-vec
+  ;; Allocates smallest 2^ord-word slab >= need-words (starting at ord >= 4); self-recursive so never inlined.
+  ;; Writes offset to m[h-ret], dirty flag (0/1) to m[h-ret2], and chosen ord to m[h-ret3].
+  (def- arena-alloc-words ((m !i32-vec) (need-words i64) (ord i64)) -> !i32-vec
     (cond
       ((not (fx= (i32-vec-ref m (h-err)) 0)) (i32-vec-set m (h-ret) -1))
       ((or (fx< ord 4) (fx> ord 24))
        (i32-vec-set (i32-vec-set m (h-err) (err-arena-cap)) (h-ret) -1))
+      ((fx< (fxshl 1 ord) need-words)
+       (arena-alloc-words m need-words (fx+ ord 1)))
       (t
        (let ((fhead (i32-vec-ref m (fx+ 32 ord))))
          (if (fx>= fhead 0)
            (let* ((nx (i32-vec-ref m fhead))
                   ((m1 !i32-vec) (i32-vec-set m (fx+ 32 ord) nx))
-                  ((m2 !i32-vec) (i32-vec-set m1 (h-ret2) 1)))
+                  ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 (h-ret2) 1) (h-ret3) ord)))
              (i32-vec-set m2 (h-ret) fhead))
            (let* ((sz (fxshl 1 ord))
                   (top (i32-vec-ref m (h-top)))
@@ -219,7 +247,14 @@
                (let* (((m1 !i32-vec) (arena-ensure m ntop)))
                  (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
                    (i32-vec-set m1 (h-ret) -1)
-                   (i32-vec-set (i32-vec-set (i32-vec-set m1 (h-top) ntop) (h-ret2) 0) (h-ret) top))))))))))
+                   (let (((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 (h-top) ntop) (h-ret2) 0)))
+                     (i32-vec-set (i32-vec-set m2 (h-ret3) ord) (h-ret) top)))))))))))
+
+  ;; Allocates a 2^ord-word slab (popping free list or bumping top), returning offset in m[h-ret] and dirty flag in m[h-ret2].
+  (def arena-alloc ((m !i32-vec) (ord i64)) -> !i32-vec
+    (if (or (fx< ord 4) (fx> ord 24))
+      (i32-vec-set (i32-vec-set m (h-err) (err-arena-cap)) (h-ret) -1)
+      (arena-alloc-words m (fxshl 1 ord) ord)))
 
   ;; Returns a 2^ord-word slab at off to the free list for reuse.
   (def arena-free ((m !i32-vec) (off i64) (ord i64)) -> !i32-vec
@@ -255,8 +290,9 @@
              ((m1 !i32-vec) (i32-vec-set m d ar))
              ((m2 !i32-vec) (i32-vec-set m1 (fx+ d 3) -1))
              ((m3 !i32-vec) (i32-vec-set m2 (fx+ d 4) -1))
-             ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 14) -1)))
-        (init-rel-descs m4 preds (fx+ p 1) np))))
+             ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 9) -1))
+             ((m5 !i32-vec) (i32-vec-set m4 (fx+ d 14) -1)))
+        (init-rel-descs m5 preds (fx+ p 1) np))))
 
   ;; Initializes index descriptors and copies their key-column vectors into static arena storage.
   (def- init-idx-descs ((m !i32-vec) (specs (vec (pair i64 i32-vec))) (ix i64) (ni i64)) -> !i32-vec
@@ -325,20 +361,20 @@
     (fx+ (fxshl hi 30) lo))
 
   ;; Reads a dynamically interned 61-bit signed integer atom (id >= h-nbase) from the arena.
-  (def arena-get-int ((m i32-vec) (id i64)) -> i64
+  (def arena-get-int ((m &i32-vec) (id i64)) -> i64
     (let* ((idx (fx- id (i32-vec-ref m (h-nbase))))
            (off (fx+ (i32-vec-ref m (h-ni-off)) (fxshl idx 1))))
       (unpack-i64 (i32-vec-ref m off) (i32-vec-ref m (fx+ off 1)))))
 
-  ;; Probes dynamic-int open-addressing table for (lo, hi): writes -(idx+1) if found else empty slot >= 0 to m[h-ret].
-  (def- ni-ht-probe! ((m !i32-vec) (doff i64) (hoff i64) (mask i64) (slot i64) (lo i64) (hi i64)) -> !i32-vec
+  ;; Read-only probe of dynamic-int table for (lo, hi): returns -(idx+1) if found else empty slot >= 0.
+  (def- ni-ht-probe ((m &i32-vec) (doff i64) (hoff i64) (mask i64) (slot i64) (lo i64) (hi i64)) -> i64
     (let ((ent (i32-vec-ref m (fx+ hoff slot))))
       (if (fx= ent 0)
-        (i32-vec-set m (h-ret) slot)
+        slot
         (let ((p (fx+ doff (fxshl (fx- ent 1) 1))))
           (if (and (fx= (i32-vec-ref m p) lo) (fx= (i32-vec-ref m (fx+ p 1)) hi))
-            (i32-vec-set m (h-ret) (fx- 0 ent))
-            (ni-ht-probe! m doff hoff mask (fxand (fx+ slot 1) mask) lo hi))))))
+            (fx- 0 ent)
+            (ni-ht-probe m doff hoff mask (fxand (fx+ slot 1) mask) lo hi))))))
 
   ;; Places entry ent into freshly zeroed dynamic-int hash table.
   (def- ni-ht-put-empty ((m !i32-vec) (hoff i64) (mask i64) (slot i64) (ent i64)) -> !i32-vec
@@ -413,18 +449,17 @@
               (dcnt (fx- nat nbase))
               (doff (i32-vec-ref m (h-ni-off)))
               (hoff (i32-vec-ref m (h-ni-ht)))
-              ((m0 !i32-vec)
-               (if (fx>= hoff 0)
-                 (let ((mask (i32-vec-ref m (h-ni-mask))))
-                   (ni-ht-probe! m doff hoff mask (fxand (hash-2 lo hi) mask) lo hi))
-                 (i32-vec-set m (h-ret) 0)))
-              (res (i32-vec-ref m0 (h-ret))))
+              (res
+                (if (fx>= hoff 0)
+                  (let ((mask (i32-vec-ref m (h-ni-mask))))
+                    (ni-ht-probe m doff hoff mask (fxand (hash-2 lo hi) mask) lo hi))
+                  0)))
          (cond
-           ((fx< res 0) (i32-vec-set m0 (h-ret) (fx+ nbase (fx- (fx- 0 res) 1))))
-           ((fx>= nat (i32-vec-ref m0 (h-matoms)))
-            (i32-vec-set (i32-vec-set m0 (h-err) (err-max-atoms)) (h-ret) -1))
+           ((fx< res 0) (i32-vec-set m (h-ret) (fx+ nbase (fx- (fx- 0 res) 1))))
+           ((fx>= nat (i32-vec-ref m (h-matoms)))
+            (i32-vec-set (i32-vec-set m (h-err) (err-max-atoms)) (h-ret) -1))
            (t
-            (let* (((m1 !i32-vec) (ensure-ni-data m0 dcnt (fx+ dcnt 1))))
+            (let* (((m1 !i32-vec) (ensure-ni-data m dcnt (fx+ dcnt 1))))
               (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
                 (i32-vec-set m1 (h-ret) -1)
                 (let* ((p (fx+ (i32-vec-ref m1 (h-ni-off)) (fxshl dcnt 1)))
@@ -438,7 +473,7 @@
                   (i32-vec-set m4 (h-ret) nat))))))))))
 
   ;; Appends dynamically interned arena integers [i..cnt) into DlInterner tab in exact ID order.
-  (def- flush-interner-loop ((m i32-vec) (doff i64) (i i64) (cnt i64) (nbase i64)
+  (def- flush-interner-loop ((m &i32-vec) (doff i64) (i i64) (cnt i64) (nbase i64)
                              (im (map i64 i64)) (vals (pvec ast/DlVal)) (tab ast/DlInterner)) -> ast/DlInterner
     (if (fx>= i cnt)
       (ast/make-dlinterner (ast/dlinterner-sym-ids tab) (ast/dlinterner-str-ids tab) im vals (fx+ nbase cnt))
@@ -448,7 +483,7 @@
         (flush-interner-loop m doff (fx+ i 1) cnt nbase (put im v id) (pvec-push vals (ast/DlInt v)) tab))))
 
   ;; Flushes all dynamically interned count/sum integers from arena m into DlInterner tab once at end of eval.
-  (def arena-flush-interner ((m i32-vec) (tab ast/DlInterner)) -> ast/DlInterner
+  (def arena-flush-interner ((m &i32-vec) (tab ast/DlInterner)) -> ast/DlInterner
     (let* ((nbase (i32-vec-ref m (h-nbase)))
            (nat (i32-vec-ref m (h-natoms)))
            (dcnt (fx- nat nbase)))
@@ -458,139 +493,215 @@
           (ast/dlinterner-int-ids tab) (ast/dlinterner-vals tab) tab))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Inline [a+1, b] cache-line binary hash sets + general arity-k hash sets
+  ;; Read-only `&i32-vec` hash probes & bitset/bitmatrix membership queries
   ;; ---------------------------------------------------------------------------
 
-  ;; Compares m[off1..off1+ar) with m[off2..off2+ar) without consuming m; writes 1/0 to m[h-ret].
-  (def- tups-eq! ((m !i32-vec) (off1 i64) (off2 i64) (i i64) (ar i64)) -> !i32-vec
+  ;; Compares m[off1..off1+ar) with m[off2..off2+ar) purely read-only.
+  (def- tups-eq? ((m &i32-vec) (off1 i64) (off2 i64) (i i64) (ar i64)) -> bool
     (cond
-      ((fx>= i ar) (i32-vec-set m (h-ret) 1))
-      ((not (fx= (i32-vec-ref m (fx+ off1 i)) (i32-vec-ref m (fx+ off2 i))))
-       (i32-vec-set m (h-ret) 0))
-      (t (tups-eq! m off1 off2 (fx+ i 1) ar))))
+      ((fx>= i ar) t)
+      ((not (fx= (i32-vec-ref m (fx+ off1 i)) (i32-vec-ref m (fx+ off2 i)))) nil)
+      (t (tups-eq? m off1 off2 (fx+ i 1) ar))))
 
-  ;; Probes inline [a+1, b] binary hash table (ZERO tups indirection!): writes -1 if found, else empty slot >= 0.
-  (def- ht-slot-2! ((m !i32-vec) (ht-off i64) (mask i64) (slot i64) (a1 i64) (b i64)) -> !i32-vec
+  ;; Probes inline [a+1, b] binary hash table read-only: returns -1 if found, else empty slot >= 0.
+  (def ht-slot-2 ((m &i32-vec) (ht-off i64) (mask i64) (slot i64) (a1 i64) (b i64)) -> i64
     (let* ((p (fx+ ht-off (fxshl slot 1)))
            (ka (i32-vec-ref m p)))
       (cond
-        ((fx= ka 0) (i32-vec-set m (h-ret) slot))
-        ((and (fx= ka a1) (fx= (i32-vec-ref m (fx+ p 1)) b)) (i32-vec-set m (h-ret) -1))
-        (t (ht-slot-2! m ht-off mask (fxand (fx+ slot 1) mask) a1 b)))))
+        ((fx= ka 0) slot)
+        ((and (fx= ka a1) (fx= (i32-vec-ref m (fx+ p 1)) b)) -1)
+        (t (ht-slot-2 m ht-off mask (fxand (fx+ slot 1) mask) a1 b)))))
 
-  ;; Probes inline [a+1] unary hash table (ZERO tups indirection!): writes -1 if found, else empty slot >= 0.
-  (def- ht-slot-1! ((m !i32-vec) (ht-off i64) (mask i64) (slot i64) (a1 i64)) -> !i32-vec
+  ;; Probes inline [a+1] unary hash table read-only: returns -1 if found, else empty slot >= 0.
+  (def ht-slot-1 ((m &i32-vec) (ht-off i64) (mask i64) (slot i64) (a1 i64)) -> i64
     (let ((ka (i32-vec-ref m (fx+ ht-off slot))))
       (cond
-        ((fx= ka 0) (i32-vec-set m (h-ret) slot))
-        ((fx= ka a1) (i32-vec-set m (h-ret) -1))
-        (t (ht-slot-1! m ht-off mask (fxand (fx+ slot 1) mask) a1)))))
+        ((fx= ka 0) slot)
+        ((fx= ka a1) -1)
+        (t (ht-slot-1 m ht-off mask (fxand (fx+ slot 1) mask) a1)))))
 
-  ;; Probes general arity-ar hash table: writes -1 to m[h-ret] if found, else empty slot index >= 0.
-  (def- ht-slot-buf! ((m !i32-vec) (tups-off i64) (ht-off i64) (mask i64) (slot i64)
-                      (cand-off i64) (ar i64)) -> !i32-vec
+  ;; Probes general arity-ar hash table read-only: returns -1 if found, else empty slot >= 0.
+  (def- ht-slot-buf ((m &i32-vec) (tups-off i64) (ht-off i64) (mask i64) (slot i64)
+                     (cand-off i64) (ar i64)) -> i64
     (let ((ent (i32-vec-ref m (fx+ ht-off slot))))
       (if (fx= ent 0)
-        (i32-vec-set m (h-ret) slot)
-        (let* ((base (fx+ tups-off (fx* (fx- ent 1) ar)))
-               ((m1 !i32-vec) (tups-eq! m base cand-off 0 ar)))
-          (if (fx= (i32-vec-ref m1 (h-ret)) 1)
-            (i32-vec-set m1 (h-ret) -1)
-            (ht-slot-buf! m1 tups-off ht-off mask (fxand (fx+ slot 1) mask) cand-off ar))))))
+        slot
+        (let ((base (fx+ tups-off (fx* (fx- ent 1) ar))))
+          (if (tups-eq? m base cand-off 0 ar)
+            -1
+            (ht-slot-buf m tups-off ht-off mask (fxand (fx+ slot 1) mask) cand-off ar))))))
 
-  ;; Probes general arity-ar hash table for a matching row strictly below max-row; writes 1/0 to m[h-ret].
-  (def- ht-probe-upto! ((m !i32-vec) (tups-off i64) (ht-off i64) (mask i64) (slot i64)
-                        (cand-off i64) (ar i64) (max-row i64)) -> !i32-vec
+  ;; Probes general arity-ar hash table read-only for a matching row strictly below max-row.
+  (def- ht-probe-upto? ((m &i32-vec) (tups-off i64) (ht-off i64) (mask i64) (slot i64)
+                        (cand-off i64) (ar i64) (max-row i64)) -> bool
     (let ((ent (i32-vec-ref m (fx+ ht-off slot))))
       (if (fx= ent 0)
-        (i32-vec-set m (h-ret) 0)
+        nil
         (let* ((row (fx- ent 1))
-               (base (fx+ tups-off (fx* row ar)))
-               ((m1 !i32-vec) (tups-eq! m base cand-off 0 ar)))
-          (if (fx= (i32-vec-ref m1 (h-ret)) 1)
-            (i32-vec-set m1 (h-ret) (if (fx< row max-row) 1 0))
-            (ht-probe-upto! m1 tups-off ht-off mask (fxand (fx+ slot 1) mask) cand-off ar max-row))))))
+               (base (fx+ tups-off (fx* row ar))))
+          (if (tups-eq? m base cand-off 0 ar)
+            (fx< row max-row)
+            (ht-probe-upto? m tups-off ht-off mask (fxand (fx+ slot 1) mask) cand-off ar max-row))))))
 
-  ;; O(1) membership test in Full[pred] for unary tuple (a) with probe-0 fast path; writes 1/0 to m[h-ret].
+  ;; Hashes arity-k tuple resolved directly from srcs against var-env m[64..], matching hash-buf.
+  (def- hash-srcs-loop ((m &i32-vec) (srcs i32-vec) (i i64) (ar i64) (acc i64)) -> i64
+    (if (fx>= i ar)
+      (fxand (fxxor acc (fxshr acc 16)) 1073741823)
+      (let* ((s (i32-vec-ref srcs i))
+             (v (if (fx>= s 0) (i32-vec-ref m (fx+ 64 s)) (fx- -1 s)))
+             (next (fxxor (fx* (fx+ acc 2654435761) 16777619) (fx* (fx+ v 1) 2246822519))))
+        (hash-srcs-loop m srcs (fx+ i 1) ar (fxand next 1073741823)))))
+
+  ;; Compares tuple at m[base..base+ar) directly against srcs resolved in var-env m[64..].
+  (def- tups-eq-srcs? ((m &i32-vec) (base i64) (srcs i32-vec) (i i64) (ar i64)) -> bool
+    (if (fx>= i ar)
+      t
+      (let* ((s (i32-vec-ref srcs i))
+             (v (if (fx>= s 0) (i32-vec-ref m (fx+ 64 s)) (fx- -1 s))))
+        (if (fx= (i32-vec-ref m (fx+ base i)) v)
+          (tups-eq-srcs? m base srcs (fx+ i 1) ar)
+          nil))))
+
+  ;; Probes general arity-ar hash table read-only against srcs resolved in var-env m[64..].
+  (def- ht-has-srcs? ((m &i32-vec) (tups-off i64) (ht-off i64) (mask i64) (slot i64)
+                      (srcs i32-vec) (ar i64)) -> bool
+    (let ((ent (i32-vec-ref m (fx+ ht-off slot))))
+      (if (fx= ent 0)
+        nil
+        (let ((base (fx+ tups-off (fx* (fx- ent 1) ar))))
+          (if (tups-eq-srcs? m base srcs 0 ar)
+            t
+            (ht-has-srcs? m tups-off ht-off mask (fxand (fx+ slot 1) mask) srcs ar))))))
+
+  ;; Read-only O(1) membership test in Full[pred] for unary tuple (a) (bitset or inline hash set).
+  (def rel-contains-1? ((m &i32-vec) (pred i64) (a i64)) -> bool
+    (let* ((d (rdesc m pred))
+           (cnt (i32-vec-ref m (fx+ d 1))))
+      (if (fx<= cnt 0)
+        nil
+        (let ((bm-off (i32-vec-ref m (fx+ d 9))))
+          (if (fx>= bm-off 0)
+            (let ((dom (i32-vec-ref m (fx+ d 11))))
+              (if (or (fx< a 0) (fx>= a dom))
+                nil
+                (bm-has? (i32-vec-ref m (fx+ bm-off (fxshr a 5))) a)))
+            (let* ((ht-off (i32-vec-ref m (fx+ d 4)))
+                   (mask (i32-vec-ref m (fx+ d 5)))
+                   (slot (fxand (hash-1 a) mask))
+                   (ka (i32-vec-ref m (fx+ ht-off slot)))
+                   (a1 (fx+ a 1)))
+              (cond
+                ((fx= ka 0) nil)
+                ((fx= ka a1) t)
+                (t (fx< (ht-slot-1 m ht-off mask (fxand (fx+ slot 1) mask) a1) 0)))))))))
+
+  ;; Read-only O(1) membership test in Full[pred] for binary tuple (a, b) (bitmatrix or inline hash set).
+  (def rel-contains-2? ((m &i32-vec) (pred i64) (a i64) (b i64)) -> bool
+    (let* ((d (rdesc m pred))
+           (cnt (i32-vec-ref m (fx+ d 1))))
+      (if (fx<= cnt 0)
+        nil
+        (let ((bm-off (i32-vec-ref m (fx+ d 9))))
+          (if (fx>= bm-off 0)
+            (let ((dom (i32-vec-ref m (fx+ d 11))))
+              (if (or (fx< a 0) (fx>= a dom) (fx< b 0) (fx>= b dom))
+                nil
+                (let ((stride (i32-vec-ref m (fx+ d 12))))
+                  (bm-has? (i32-vec-ref m (fx+ bm-off (fx+ (fx* a stride) (fxshr b 5)))) b))))
+            (let* ((ht-off (i32-vec-ref m (fx+ d 4)))
+                   (mask (i32-vec-ref m (fx+ d 5)))
+                   (slot (fxand (hash-2 a b) mask))
+                   (p (fx+ ht-off (fxshl slot 1)))
+                   (ka (i32-vec-ref m p))
+                   (a1 (fx+ a 1)))
+              (cond
+                ((fx= ka 0) nil)
+                ((and (fx= ka a1) (fx= (i32-vec-ref m (fx+ p 1)) b)) t)
+                (t (fx< (ht-slot-2 m ht-off mask (fxand (fx+ slot 1) mask) a1 b) 0)))))))))
+
+  ;; Read-only O(1) membership test in Full[pred] for tuple at m[cand-off..cand-off+ar).
+  (def rel-contains-buf? ((m &i32-vec) (pred i64) (cand-off i64)) -> bool
+    (let* ((d (rdesc m pred))
+           (ar (i32-vec-ref m d))
+           (cnt (i32-vec-ref m (fx+ d 1))))
+      (cond
+        ((fx<= cnt 0) nil)
+        ((fx= ar 0) t)
+        ((fx= ar 1) (rel-contains-1? m pred (i32-vec-ref m cand-off)))
+        ((fx= ar 2) (rel-contains-2? m pred (i32-vec-ref m cand-off) (i32-vec-ref m (fx+ cand-off 1))))
+        (t
+         (let* ((h (hash-buf m cand-off ar))
+                (tups-off (i32-vec-ref m (fx+ d 3)))
+                (ht-off (i32-vec-ref m (fx+ d 4)))
+                (mask (i32-vec-ref m (fx+ d 5))))
+           (fx< (ht-slot-buf m tups-off ht-off mask (fxand h mask) cand-off ar) 0))))))
+
+  ;; Read-only O(1) membership test in Full[pred] restricted to committed rows < max-row.
+  (def rel-contains-buf-upto? ((m &i32-vec) (pred i64) (cand-off i64) (max-row i64)) -> bool
+    (let* ((d (rdesc m pred))
+           (ar (i32-vec-ref m d))
+           (cnt (i32-vec-ref m (fx+ d 1))))
+      (cond
+        ((or (fx<= cnt 0) (fx<= max-row 0)) nil)
+        ((fx= ar 0) t)
+        ((fx= ar 1) (rel-contains-1? m pred (i32-vec-ref m cand-off)))
+        ((fx= ar 2) (rel-contains-2? m pred (i32-vec-ref m cand-off) (i32-vec-ref m (fx+ cand-off 1))))
+        (t
+         (let* ((h (hash-buf m cand-off ar))
+                (tups-off (i32-vec-ref m (fx+ d 3)))
+                (ht-off (i32-vec-ref m (fx+ d 4)))
+                (mask (i32-vec-ref m (fx+ d 5))))
+           (ht-probe-upto? m tups-off ht-off mask (fxand h mask) cand-off ar max-row))))))
+
+  ;; Read-only O(1) membership test in Full[pred] directly from var-env term sources srcs (zero scratch writes).
+  (def rel-contains-srcs? ((m &i32-vec) (pred i64) (srcs i32-vec)) -> bool
+    (let* ((d (rdesc m pred))
+           (cnt (i32-vec-ref m (fx+ d 1))))
+      (if (fx<= cnt 0)
+        nil
+        (let ((ar (i32-vec-len srcs)))
+          (cond
+            ((fx= ar 0) t)
+            ((fx= ar 1)
+             (let* ((s0 (i32-vec-ref srcs 0))
+                    (v0 (if (fx>= s0 0) (i32-vec-ref m (fx+ 64 s0)) (fx- -1 s0))))
+               (rel-contains-1? m pred v0)))
+            ((fx= ar 2)
+             (let* ((s0 (i32-vec-ref srcs 0))
+                    (s1 (i32-vec-ref srcs 1))
+                    (v0 (if (fx>= s0 0) (i32-vec-ref m (fx+ 64 s0)) (fx- -1 s0)))
+                    (v1 (if (fx>= s1 0) (i32-vec-ref m (fx+ 64 s1)) (fx- -1 s1))))
+               (rel-contains-2? m pred v0 v1)))
+            (t
+             (let* ((h (hash-srcs-loop m srcs 0 ar 2166136261))
+                    (tups-off (i32-vec-ref m (fx+ d 3)))
+                    (ht-off (i32-vec-ref m (fx+ d 4)))
+                    (mask (i32-vec-ref m (fx+ d 5))))
+               (ht-has-srcs? m tups-off ht-off mask (fxand h mask) srcs ar))))))))
+
+  ;; Compatibility wrapper writing rel-contains-1? result (1/0) to m[h-ret].
   (def rel-contains-1! ((m !i32-vec) (pred i64) (a i64)) -> !i32-vec
-    (let* ((d (rdesc m pred))
-           (cnt (i32-vec-ref m (fx+ d 1))))
-      (if (fx<= cnt 0)
-        (i32-vec-set m (h-ret) 0)
-        (let* ((ht-off (i32-vec-ref m (fx+ d 4)))
-               (mask (i32-vec-ref m (fx+ d 5)))
-               (slot (fxand (hash-1 a) mask))
-               (ka (i32-vec-ref m (fx+ ht-off slot)))
-               (a1 (fx+ a 1)))
-          (cond
-            ((fx= ka 0) (i32-vec-set m (h-ret) 0))
-            ((fx= ka a1) (i32-vec-set m (h-ret) 1))
-            (t
-             (let* (((m1 !i32-vec) (ht-slot-1! m ht-off mask (fxand (fx+ slot 1) mask) a1))
-                    (found (if (fx< (i32-vec-ref m1 (h-ret)) 0) 1 0)))
-               (i32-vec-set m1 (h-ret) found))))))))
+    (let ((v (if (rel-contains-1? m pred a) 1 0)))
+      (i32-vec-set m (h-ret) v)))
 
-  ;; O(1) membership test in Full[pred] for binary tuple (a, b) with probe-0 fast path; writes 1/0 to m[h-ret].
+  ;; Compatibility wrapper writing rel-contains-2? result (1/0) to m[h-ret].
   (def rel-contains-2! ((m !i32-vec) (pred i64) (a i64) (b i64)) -> !i32-vec
-    (let* ((d (rdesc m pred))
-           (cnt (i32-vec-ref m (fx+ d 1))))
-      (if (fx<= cnt 0)
-        (i32-vec-set m (h-ret) 0)
-        (let* ((ht-off (i32-vec-ref m (fx+ d 4)))
-               (mask (i32-vec-ref m (fx+ d 5)))
-               (slot (fxand (hash-2 a b) mask))
-               (p (fx+ ht-off (fxshl slot 1)))
-               (ka (i32-vec-ref m p))
-               (a1 (fx+ a 1)))
-          (cond
-            ((fx= ka 0) (i32-vec-set m (h-ret) 0))
-            ((and (fx= ka a1) (fx= (i32-vec-ref m (fx+ p 1)) b)) (i32-vec-set m (h-ret) 1))
-            (t
-             (let* (((m1 !i32-vec) (ht-slot-2! m ht-off mask (fxand (fx+ slot 1) mask) a1 b))
-                    (found (if (fx< (i32-vec-ref m1 (h-ret)) 0) 1 0)))
-               (i32-vec-set m1 (h-ret) found))))))))
+    (let ((v (if (rel-contains-2? m pred a b) 1 0)))
+      (i32-vec-set m (h-ret) v)))
 
-  ;; O(1) membership test in Full[pred] for tuple at m[cand-off..cand-off+ar); writes 1/0 to m[h-ret].
+  ;; Compatibility wrapper writing rel-contains-buf? result (1/0) to m[h-ret].
   (def rel-contains-buf! ((m !i32-vec) (pred i64) (cand-off i64)) -> !i32-vec
-    (let* ((d (rdesc m pred))
-           (ar (i32-vec-ref m d))
-           (cnt (i32-vec-ref m (fx+ d 1))))
-      (cond
-        ((fx<= cnt 0) (i32-vec-set m (h-ret) 0))
-        ((fx= ar 0) (i32-vec-set m (h-ret) 1))
-        ((fx= ar 1) (let ((v0 (i32-vec-ref m cand-off))) (rel-contains-1! m pred v0)))
-        ((fx= ar 2)
-         (let ((a (i32-vec-ref m cand-off)) (b (i32-vec-ref m (fx+ cand-off 1))))
-           (rel-contains-2! m pred a b)))
-        (t
-         (let* (((m1 !i32-vec) (hash-buf! m cand-off ar))
-                (h (i32-vec-ref m1 (h-ret)))
-                (tups-off (i32-vec-ref m1 (fx+ d 3)))
-                (ht-off (i32-vec-ref m1 (fx+ d 4)))
-                (mask (i32-vec-ref m1 (fx+ d 5)))
-                ((m2 !i32-vec) (ht-slot-buf! m1 tups-off ht-off mask (fxand h mask) cand-off ar))
-                (found (if (fx< (i32-vec-ref m2 (h-ret)) 0) 1 0)))
-           (i32-vec-set m2 (h-ret) found))))))
+    (let ((v (if (rel-contains-buf? m pred cand-off) 1 0)))
+      (i32-vec-set m (h-ret) v)))
 
-  ;; O(1) membership test in Full[pred] restricted to committed rows < max-row; writes 1/0 to m[h-ret].
+  ;; Compatibility wrapper writing rel-contains-buf-upto? result (1/0) to m[h-ret].
   (def rel-contains-buf-upto! ((m !i32-vec) (pred i64) (cand-off i64) (max-row i64)) -> !i32-vec
-    (let* ((d (rdesc m pred))
-           (ar (i32-vec-ref m d))
-           (cnt (i32-vec-ref m (fx+ d 1))))
-      (cond
-        ((or (fx<= cnt 0) (fx<= max-row 0)) (i32-vec-set m (h-ret) 0))
-        ((fx= ar 0) (i32-vec-set m (h-ret) 1))
-        ((fx= ar 1) (let ((v0 (i32-vec-ref m cand-off))) (rel-contains-1! m pred v0)))
-        ((fx= ar 2)
-         (let ((a (i32-vec-ref m cand-off)) (b (i32-vec-ref m (fx+ cand-off 1))))
-           (rel-contains-2! m pred a b)))
-        (t
-         (let* (((m1 !i32-vec) (hash-buf! m cand-off ar))
-                (h (i32-vec-ref m1 (h-ret)))
-                (tups-off (i32-vec-ref m1 (fx+ d 3)))
-                (ht-off (i32-vec-ref m1 (fx+ d 4)))
-                (mask (i32-vec-ref m1 (fx+ d 5))))
-           (ht-probe-upto! m1 tups-off ht-off mask (fxand h mask) cand-off ar max-row))))))
+    (let ((v (if (rel-contains-buf-upto? m pred cand-off max-row) 1 0)))
+      (i32-vec-set m (h-ret) v)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hash-table rehashing, adaptive bitset/bitmatrix promotion & demotion
+  ;; ---------------------------------------------------------------------------
 
   ;; Places row index (row + 1) into the first empty slot starting at slot in general ht-off/mask.
   (def- ht-put-empty ((m !i32-vec) (ht-off i64) (mask i64) (slot i64) (ent i64)) -> !i32-vec
@@ -605,7 +716,7 @@
         (i32-vec-set (i32-vec-set m p a1) (fx+ p 1) b)
         (ht-put-empty-2 m ht-off mask (fxand (fx+ slot 1) mask) a1 b))))
 
-  ;; Rehashes rows 0..cnt-1 of binary tups-off into freshly zeroed inline [a+1, b] hash table (probe-0 inline!).
+  ;; Rehashes rows 0..cnt-1 of binary tups-off into freshly zeroed inline [a+1, b] hash table.
   (def- ht-rehash-2 ((m !i32-vec) (tups-off i64) (ht-off i64) (mask i64) (row i64) (cnt i64)) -> !i32-vec
     (if (fx>= row cnt)
       m
@@ -635,107 +746,448 @@
     (if (fx>= row cnt)
       m
       (let* ((off (fx+ tups-off (fx* row ar)))
-             ((m1 !i32-vec) (hash-buf! m off ar))
-             (slot (fxand (i32-vec-ref m1 (h-ret)) mask)))
-        (ht-rehash-loop (ht-put-empty m1 ht-off mask slot (fx+ row 1))
+             (slot (fxand (hash-buf m off ar) mask)))
+        (ht-rehash-loop (ht-put-empty m ht-off mask slot (fx+ row 1))
           tups-off ar ht-off mask (fx+ row 1) cnt))))
 
+  ;; Populates unary bitset at bm-off from rows [row..cnt) of tups-off.
+  (def- bm-fill-1 ((m !i32-vec) (tups-off i64) (bm-off i64) (row i64) (cnt i64)) -> !i32-vec
+    (if (fx>= row cnt)
+      m
+      (let* ((a (i32-vec-ref m (fx+ tups-off row)))
+             (wp (fx+ bm-off (fxshr a 5)))
+             (w (i32-vec-ref m wp)))
+        (bm-fill-1 (i32-vec-set m wp (bm-set w a)) tups-off bm-off (fx+ row 1) cnt))))
+
+  ;; Populates binary bitmatrix at bm-off (row stride words) from rows [row..cnt) of tups-off.
+  (def- bm-fill-2 ((m !i32-vec) (tups-off i64) (bm-off i64) (stride i64) (row i64) (cnt i64)) -> !i32-vec
+    (if (fx>= row cnt)
+      m
+      (let* ((off (fx+ tups-off (fxshl row 1)))
+             (a (i32-vec-ref m off))
+             (b (i32-vec-ref m (fx+ off 1)))
+             (wp (fx+ bm-off (fx+ (fx* a stride) (fxshr b 5))))
+             (w (i32-vec-ref m wp)))
+        (bm-fill-2 (i32-vec-set m wp (bm-set w b)) tups-off bm-off stride (fx+ row 1) cnt))))
+
+  ;; Clears bits for binary rows [row..cnt) of tups-off from snapshot bitmatrix bm-off.
+  (def bm-clear-rows-2 ((m !i32-vec) (tups-off i64) (bm-off i64) (stride i64) (row i64) (cnt i64)) -> !i32-vec
+    (if (fx>= row cnt)
+      m
+      (let* ((off (fx+ tups-off (fxshl row 1)))
+             (a (i32-vec-ref m off))
+             (b (i32-vec-ref m (fx+ off 1)))
+             (wp (fx+ bm-off (fx+ (fx* a stride) (fxshr b 5))))
+             (w (i32-vec-ref m wp)))
+        (bm-clear-rows-2 (i32-vec-set m wp (bm-clr w b)) tups-off bm-off stride (fx+ row 1) cnt))))
+
+  ;; Appends binary tuples (a, base-b + bit) for every set bit in unsigned 32-bit mask u into m[dst..].
+  (def- bm-emit-bits ((m !i32-vec) (dst i64) (a i64) (base-b i64) (u i64)) -> !i32-vec
+    (if (fx= u 0)
+      m
+      (let* ((bit (i64-ctz u))
+             ((m1 !i32-vec) (i32-vec-set m dst a))
+             ((m2 !i32-vec) (i32-vec-set m1 (fx+ dst 1) (fx+ base-b bit))))
+        (bm-emit-bits m2 (fx+ dst 2) a base-b (fxand u (fx- u 1))))))
+
+  ;; Emits new bits at word offset pos from srow into drow/tups for head key a (checks max-tuples before growing).
+  (def- bm-emit-word! ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (pos i64)) -> !i32-vec
+    (let* ((s (i32-vec-ref m (fx+ srow pos)))
+           (d (i32-vec-ref m (fx+ drow pos)))
+           (u (fxand (fxand s (fxxor d -1)) 4294967295))
+           (nb (i64-popcnt u))
+           (tot (i32-vec-ref m (h-tot)))
+           (mtup (i32-vec-ref m (h-mtup))))
+      (if (fx> (fx+ tot nb) mtup)
+        (i32-vec-set m (h-err) (err-max-tuples))
+        (let* ((cnt (i32-vec-ref m (fx+ hd 1)))
+               (ncnt (fx+ cnt nb))
+               (ord (i32-vec-ref m (fx+ hd 2)))
+               (need-w (fxshl ncnt 1))
+               ((m1 !i32-vec)
+                (if (fx<= need-w (fxshl 1 ord))
+                  m
+                  (ensure-tups-slab m hd (fxshl cnt 1) need-w))))
+          (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+            m1
+            (let* ((tups-off (i32-vec-ref m1 (fx+ hd 3)))
+                   (dst (fx+ tups-off (fxshl cnt 1)))
+                   ((m2 !i32-vec) (i32-vec-set m1 (fx+ drow pos) (fxor d s)))
+                   ((m3 !i32-vec) (bm-emit-bits m2 dst a (fxshl pos 5) u)))
+              (i32-vec-set (i32-vec-set m3 (fx+ hd 1) ncnt) (h-tot) (fx+ tot nb))))))))
+
+  ;; Emits newly discovered words from srow into drow for every active bit in 30-bit mask ru.
+  (def- bm-or-mask-emit-core ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (ru i64)) -> !i32-vec
+    (if (fx= ru 0)
+      m
+      (let* ((w (i64-ctz ru))
+             (s (i32-vec-ref m (fx+ srow w)))
+             (d (i32-vec-ref m (fx+ drow w)))
+             ((m1 !i32-vec) (if (fx= (fxand s (fxxor d -1)) 0) m (bm-emit-word! m hd srow drow a w))))
+        (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+          m1
+          (bm-or-mask-emit-core m1 hd srow drow a (fxand ru (fx- ru 1)))))))
+
+  ;; Out-of-line entry emitting newly discovered words starting at non-zero mask ru.
+  (def bm-or-mask-emit! ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (ru i64)) -> !i32-vec
+    (bm-or-mask-emit-core m hd srow drow a ru))
+
+  ;; Emits newly discovered words from srow[pos..stride) into drow for head key a.
+  (def- bm-or-full-emit-core ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (pos i64) (stride i64)) -> !i32-vec
+    (if (fx>= pos stride)
+      m
+      (let* ((s (i32-vec-ref m (fx+ srow pos)))
+             (d (i32-vec-ref m (fx+ drow pos)))
+             ((m1 !i32-vec) (if (fx= (fxand s (fxxor d -1)) 0) m (bm-emit-word! m hd srow drow a pos))))
+        (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+          m1
+          (bm-or-full-emit-core m1 hd srow drow a (fx+ pos 1) stride)))))
+
+  ;; Out-of-line entry emitting newly discovered words starting at word index pos < stride.
+  (def bm-or-full-emit! ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (pos i64) (stride i64)) -> !i32-vec
+    (bm-or-full-emit-core m hd srow drow a pos stride))
+
+  ;; Single-pass scan computing both row popcount kc and first word index where srow has bits absent in drow.
+  (def- bm-rowor-scan ((m &i32-vec) (srow i64) (drow i64) (w i64) (stride i64) (pc i64) (fp i64)) -> (values i64 i64)
+    (if (fx>= w stride)
+      (values pc fp)
+      (let ((s (i32-vec-ref m (fx+ srow w))))
+        (if (fx= s 0)
+          (bm-rowor-scan m srow drow (fx+ w 1) stride pc fp)
+          (let* ((npc (fx+ pc (i64-popcnt (fxand s 4294967295))))
+                 (nfp (if (and (fx>= fp stride) (not (fx= (fxand s (fxxor (i32-vec-ref m (fx+ drow w)) -1)) 0))) w fp)))
+            (bm-rowor-scan m srow drow (fx+ w 1) stride npc nfp))))))
+
+  ;; Word-parallel Row-OR of source bitmatrix row srow into head row drow with exact max-join-steps accounting.
+  (def bm-rowor-step! ((m !i32-vec) (hd i64) (srow i64) (drow i64) (a i64) (stride i64) (rem i64)) -> !i32-vec
+    (bind ((kc i64) (fp i64)) (bm-rowor-scan m srow drow 0 stride 0 stride)
+      (cond
+        ((fx= kc 0) (i32-vec-set m (h-steps) rem))
+        ((fx< (fx- rem kc) 0) (i32-vec-set (i32-vec-set m (h-steps) 0) (h-err) (err-max-steps)))
+        (t
+         (let (((m1 !i32-vec) (if (fx>= fp stride) m (bm-or-full-emit-core m hd srow drow a fp stride))))
+           (i32-vec-set m1 (h-steps) (fx- rem kc)))))))
+
+  ;; Computes exact row popcount and 30-bit non-zero word mask for srow[0..stride).
+  (def- bm-row-stats-loop ((m &i32-vec) (srow i64) (w i64) (stride i64) (pc i64) (wm i64)) -> (values i64 i64)
+    (if (fx>= w stride)
+      (values pc wm)
+      (let ((s (i32-vec-ref m (fx+ srow w))))
+        (if (fx= s 0)
+          (bm-row-stats-loop m srow (fx+ w 1) stride pc wm)
+          (bm-row-stats-loop m srow (fx+ w 1) stride
+            (fx+ pc (i64-popcnt (fxand s 4294967295)))
+            (if (fx< w 30) (fxor wm (fxshl 1 w)) wm))))))
+
+  ;; Precomputes per-row popcounts aux[0..dom) and non-zero word masks aux[dom..2*dom) for snap-bm.
+  (def bm-build-stats ((m !i32-vec) (snap-bm i64) (aux i64) (k i64) (dom i64) (stride i64)) -> !i32-vec
+    (if (fx>= k dom)
+      m
+      (bind ((pc i64) (wm i64)) (bm-row-stats-loop m (fx+ snap-bm (fx* k stride)) 0 stride 0 0)
+        (let (((m1 !i32-vec) (i32-vec-set (i32-vec-set m (fx+ aux k) pc) (fx+ aux (fx+ dom k)) wm)))
+          (bm-build-stats m1 snap-bm aux (fx+ k 1) dom stride)))))
+
+  ;; Fallback word insert via rel-insert-full-2-core (used only if dynamic agg atom >= h-dom).
+  (def- bm-word-ins-slow! ((m !i32-vec) (hpred i64) (a i64) (base-b i64) (u i64)) -> !i32-vec
+    (if (or (fx= u 0) (not (fx= (i32-vec-ref m (h-err)) 0)))
+      m
+      (let* ((bit (i64-ctz u))
+             ((m1 !i32-vec) (rel-insert-full-2-core m hpred a (fx+ base-b bit))))
+        (bm-word-ins-slow! m1 hpred a base-b (fxand u (fx- u 1))))))
+
+  ;; Fallback full-row insert from bitset row srow[0..stride) when hpred was demoted or a >= h-dom.
+  (def bm-row-ins-slow! ((m !i32-vec) (hpred i64) (a i64) (srow i64) (w i64) (stride i64)) -> !i32-vec
+    (if (or (fx>= w stride) (not (fx= (i32-vec-ref m (h-err)) 0)))
+      m
+      (let ((s (i32-vec-ref m (fx+ srow w))))
+        (if (fx= s 0)
+          (bm-row-ins-slow! m hpred a srow (fx+ w 1) stride)
+          (let* ((u (fxand s 4294967295))
+                 (pc (i64-popcnt u))
+                 (rem (i32-vec-ref m (h-steps))))
+            (if (fx< (fx- rem pc) 0)
+              (i32-vec-set (i32-vec-set m (h-steps) 0) (h-err) (err-max-steps))
+              (let* (((m1 !i32-vec) (i32-vec-set m (h-steps) (fx- rem pc)))
+                     ((m2 !i32-vec) (bm-word-ins-slow! m1 hpred a (fxshl w 5) u)))
+                (bm-row-ins-slow! m2 hpred a srow (fx+ w 1) stride))))))))
+
+  ;; Ensures slab holding tuple array at descriptor d fits at least need-words (out-of-line growth loop).
+  (def- ensure-tups-grow ((m !i32-vec) (d i64) (used-words i64) (need-words i64) (ord i64)) -> !i32-vec
+    (cond
+      ((fx> ord 24) (i32-vec-set m (h-err) (err-arena-cap)))
+      ((fx< (fxshl 1 ord) need-words) (ensure-tups-grow m d used-words need-words (fx+ ord 1)))
+      (t
+       (let* ((old-ord (i32-vec-ref m (fx+ d 2)))
+              (old-off (i32-vec-ref m (fx+ d 3)))
+              ((m1 !i32-vec) (arena-alloc-words m (fxshl 1 ord) ord))
+              (new-off (i32-vec-ref m1 (h-ret))))
+         (if (fx< new-off 0)
+           m1
+           (let* (((m2 !i32-vec) (if (and (fx>= old-off 0) (fx> used-words 0))
+                                   (blit-within m1 old-off new-off used-words)
+                                   m1))
+                  ((m3 !i32-vec) (if (fx>= old-off 0) (arena-free m2 old-off old-ord) m2))
+                  ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 2) ord)))
+             (i32-vec-set m4 (fx+ d 3) new-off)))))))
+
   ;; Ensures slab holding tuple array at descriptor d fits at least need-words.
-  (def- ensure-tups-slab ((m !i32-vec) (d i64) (used-words i64) (need-words i64)) -> !i32-vec
+  (def ensure-tups-slab ((m !i32-vec) (d i64) (used-words i64) (need-words i64)) -> !i32-vec
     (let ((old-ord (i32-vec-ref m (fx+ d 2)))
           (old-off (i32-vec-ref m (fx+ d 3))))
       (if (and (fx>= old-off 0) (fx>= (fxshl 1 old-ord) need-words))
         m
-        (let ((new-ord (ceil-order (if (fx< need-words 256) 256 need-words) 4)))
-          (if (fx< new-ord 0)
-            (i32-vec-set m (h-err) (err-arena-cap))
-            (let* (((m1 !i32-vec) (arena-alloc m new-ord))
-                   (new-off (i32-vec-ref m1 (h-ret))))
-              (if (fx< new-off 0)
-                m1
-                (let* (((m2 !i32-vec) (if (and (fx>= old-off 0) (fx> used-words 0))
-                                        (blit-within m1 old-off new-off used-words)
-                                        m1))
-                       ((m3 !i32-vec) (if (fx>= old-off 0) (arena-free m2 old-off old-ord) m2))
-                       ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 2) new-ord)))
-                  (i32-vec-set m4 (fx+ d 3) new-off)))))))))
+        (ensure-tups-grow m d used-words (if (fx< need-words 256) 256 need-words) 8))))
 
-  ;; Ensures open-addressing hash table at descriptor d has <= 50% load factor for cnt tuples.
-  ;; For ar == 2, each slot is 2 words [a+1, b], so slab words = 2 * slots and mask = (words >> 1) - 1.
-  (def- ensure-ht-slab ((m !i32-vec) (d i64) (ar i64) (cnt i64) (tups-off i64)) -> !i32-vec
-    (let ((old-off (i32-vec-ref m (fx+ d 4)))
-          (old-mask (i32-vec-ref m (fx+ d 5)))
-          (old-ord (i32-vec-ref m (fx+ d 6))))
-      (if (and (fx>= old-off 0) (fx< (fxshl cnt 1) (fx+ old-mask 1)))
-        m
-        (let* ((want-slots (let ((w (fx+ (fxshl cnt 1) 1))) (if (fx< w 256) 256 w)))
-               (want-words (if (fx= ar 2) (fxshl want-slots 1) want-slots))
-               (new-ord (ceil-order want-words 4)))
-          (if (fx< new-ord 0)
-            (i32-vec-set m (h-err) (err-arena-cap))
-            (let* (((m1 !i32-vec) (arena-alloc m new-ord))
-                   (new-off (i32-vec-ref m1 (h-ret))))
-              (if (fx< new-off 0)
-                m1
-                (let* ((sz (fxshl 1 new-ord))
-                       (nslots (if (fx= ar 2) (fxshr sz 1) sz))
-                       (nmask (fx- nslots 1))
-                       (dirty (i32-vec-ref m1 (h-ret2)))
-                       ((m2 !i32-vec) (if (fx= dirty 0) m1 (fill-i32 m1 new-off sz 0)))
-                       ((m3 !i32-vec) (if (fx> cnt 0)
-                                        (cond
-                                          ((fx= ar 2) (ht-rehash-2 m2 tups-off new-off nmask 0 cnt))
-                                          ((fx= ar 1) (ht-rehash-1 m2 tups-off new-off nmask 0 cnt))
-                                          (t (ht-rehash-loop m2 tups-off ar new-off nmask 0 cnt)))
-                                        m2))
-                       ((m4 !i32-vec) (if (fx>= old-off 0) (arena-free m3 old-off old-ord) m3))
-                       ((m5 !i32-vec) (i32-vec-set m4 (fx+ d 4) new-off))
-                       ((m6 !i32-vec) (i32-vec-set m5 (fx+ d 5) nmask)))
-                  (i32-vec-set m6 (fx+ d 6) new-ord)))))))))
+  ;; Promotes unary or binary relation at descriptor d to dense bitset/bitmatrix mode, freeing old HT slab.
+  (def- promote-to-bm ((m !i32-vec) (d i64) (ar i64) (cnt i64) (tups-off i64)
+                       (dom i64) (stride i64) (words i64) (old-ht i64) (old-hord i64)) -> !i32-vec
+    (let* (((m1 !i32-vec) (arena-alloc-words m words 4))
+           (bm-off (i32-vec-ref m1 (h-ret)))
+           (dirty (i32-vec-ref m1 (h-ret2)))
+           (bm-ord (i32-vec-ref m1 (h-ret3))))
+      (if (fx< bm-off 0)
+        m1
+        (let* ((sz (fxshl 1 bm-ord))
+               ((m2 !i32-vec) (if (fx= dirty 0) m1 (fill-i32 m1 bm-off sz 0)))
+               ((m3 !i32-vec) (if (fx> cnt 0)
+                                (if (fx= ar 1)
+                                  (bm-fill-1 m2 tups-off bm-off 0 cnt)
+                                  (bm-fill-2 m2 tups-off bm-off stride 0 cnt))
+                                m2))
+               ((m4 !i32-vec) (if (fx>= old-ht 0) (arena-free m3 old-ht old-hord) m3))
+               ((m5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m4 (fx+ d 4) -1) (fx+ d 5) 0) (fx+ d 6) 0))
+               ((m6 !i32-vec) (i32-vec-set (i32-vec-set m5 (fx+ d 9) bm-off) (fx+ d 10) bm-ord)))
+          (i32-vec-set (i32-vec-set m6 (fx+ d 11) dom) (fx+ d 12) stride)))))
 
-  ;; Single-probe insert of binary tuple (a, b) into Full[pred] (inline [a+1, b] ht + probe-0 fast path); m[h-ret]=1 if new.
-  (def rel-insert-full-2 ((m !i32-vec) (pred i64) (a i64) (b i64)) -> !i32-vec
+  ;; Out-of-line HT growth / bitset promotion implementation (self-recursive order search prevents inlining).
+  (def- ensure-ht-grow ((m !i32-vec) (d i64) (ar i64) (cnt i64) (tups-off i64)
+                        (allow-bm bool) (want-words i64) (ord i64)) -> !i32-vec
+    (cond
+      ((fx> ord 24) (i32-vec-set m (h-err) (err-arena-cap)))
+      ((and (fx= ord 4) allow-bm (fx= ar 1) (fx>= cnt 16)
+            (let ((dom (i32-vec-ref m (h-natoms))))
+              (and (fx> dom 0) (fx<= dom 65536) (fx>= (fxshl cnt 3) (fxshr (fx+ dom 31) 5)))))
+       (let* ((dom (i32-vec-ref m (h-natoms)))
+              (w (fxshr (fx+ dom 31) 5))
+              (oht (i32-vec-ref m (fx+ d 4)))
+              (ohord (i32-vec-ref m (fx+ d 6))))
+         (promote-to-bm m d 1 cnt tups-off dom 0 w oht ohord)))
+      ((and (fx= ord 4) allow-bm (fx= ar 2) (fx>= cnt 16)
+            (let* ((dom (i32-vec-ref m (h-natoms)))
+                   (st (fxshr (fx+ dom 31) 5))
+                   (bw (fx* dom st)))
+              (and (fx> dom 0) (fx<= dom 2048) (fx<= bw 65536) (fx>= (fxshl cnt 4) bw))))
+       (let* ((dom (i32-vec-ref m (h-natoms)))
+              (st (fxshr (fx+ dom 31) 5))
+              (bw (fx* dom st))
+              (oht (i32-vec-ref m (fx+ d 4)))
+              (ohord (i32-vec-ref m (fx+ d 6))))
+         (promote-to-bm m d 2 cnt tups-off dom st bw oht ohord)))
+      ((fx< (fxshl 1 ord) want-words)
+       (ensure-ht-grow m d ar cnt tups-off nil want-words (fx+ ord 1)))
+      (t
+       (let* ((old-off (i32-vec-ref m (fx+ d 4)))
+              (old-ord (i32-vec-ref m (fx+ d 6)))
+              ((m1 !i32-vec) (arena-alloc-words m (fxshl 1 ord) ord))
+              (new-off (i32-vec-ref m1 (h-ret))))
+         (if (fx< new-off 0)
+           m1
+           (let* ((sz (fxshl 1 ord))
+                  (nslots (if (fx= ar 2) (fxshr sz 1) sz))
+                  (nmask (fx- nslots 1))
+                  (dirty (i32-vec-ref m1 (h-ret2)))
+                  ((m2 !i32-vec) (if (fx= dirty 0) m1 (fill-i32 m1 new-off sz 0)))
+                  ((m3 !i32-vec) (if (fx> cnt 0)
+                                   (cond
+                                     ((fx= ar 2) (ht-rehash-2 m2 tups-off new-off nmask 0 cnt))
+                                     ((fx= ar 1) (ht-rehash-1 m2 tups-off new-off nmask 0 cnt))
+                                     (t (ht-rehash-loop m2 tups-off ar new-off nmask 0 cnt)))
+                                   m2))
+                  ((m4 !i32-vec) (if (fx>= old-off 0) (arena-free m3 old-off old-ord) m3))
+                  ((m5 !i32-vec) (i32-vec-set m4 (fx+ d 4) new-off))
+                  ((m6 !i32-vec) (i32-vec-set m5 (fx+ d 5) nmask)))
+             (i32-vec-set m6 (fx+ d 6) ord)))))))
+
+  ;; Ensures dedup structure at descriptor d handles cnt tuples: promotes dense unary/binary relations
+  ;; to compact bitset/bitmatrix slabs when allow-bm is true, otherwise maintains <= 50% load HT.
+  (def ensure-ht-slab ((m !i32-vec) (d i64) (ar i64) (cnt i64) (tups-off i64) (allow-bm bool)) -> !i32-vec
+    (let ((old-bm (i32-vec-ref m (fx+ d 9)))
+          (old-off (i32-vec-ref m (fx+ d 4)))
+          (old-mask (i32-vec-ref m (fx+ d 5))))
+      (cond
+        ((fx>= old-bm 0) m)
+        ((and (fx>= old-off 0) (fx< (fxshl cnt 1) (fx+ old-mask 1))) m)
+        (t
+         (let* ((want-slots (let ((w (fx+ (fxshl cnt 1) 1))) (if (fx< w 256) 256 w)))
+                (want-words (if (fx= ar 2) (fxshl want-slots 1) want-slots)))
+           (ensure-ht-grow m d ar cnt tups-off allow-bm want-words 4))))))
+
+  ;; Demotes a bitset/bitmatrix relation back to hash-table mode when a dynamic atom ID >= bm-dom arrives.
+  (def bm-demote-to-ht ((m !i32-vec) (d i64) (ar i64)) -> !i32-vec
+    (let* ((bm-off (i32-vec-ref m (fx+ d 9)))
+           (bm-ord (i32-vec-ref m (fx+ d 10)))
+           (cnt (i32-vec-ref m (fx+ d 1)))
+           (tups-off (i32-vec-ref m (fx+ d 3)))
+           ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set m (fx+ d 9) -1) (fx+ d 10) 0)
+                            (fx+ d 11) 0) (fx+ d 12) 0))
+           ((m2 !i32-vec) (if (fx>= bm-off 0) (arena-free m1 bm-off bm-ord) m1)))
+      (ensure-ht-slab m2 d ar cnt tups-off nil)))
+
+  ;; Internal single-copy binary insert kernel (self-recursive on demotion -> never inlined, zero wrapper duplication).
+  (def- rel-insert-full-2-core ((m !i32-vec) (pred i64) (a i64) (b i64)) -> !i32-vec
     (if (not (fx= (i32-vec-ref m (h-err)) 0))
       (i32-vec-set m (h-ret) 0)
       (let* ((d (rdesc m pred))
-             (cnt (i32-vec-ref m (fx+ d 1)))
-             (ht-off (i32-vec-ref m (fx+ d 4)))
-             (a1 (fx+ a 1))
-             ((m0 !i32-vec)
-              (if (fx>= ht-off 0)
-                (let* ((mask (i32-vec-ref m (fx+ d 5)))
-                       (s0 (fxand (hash-2 a b) mask))
-                       (p0 (fx+ ht-off (fxshl s0 1)))
-                       (k0 (i32-vec-ref m p0)))
-                  (cond
-                    ((fx= k0 0) (i32-vec-set m (h-ret) s0))
-                    ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b)) (i32-vec-set m (h-ret) -1))
-                    (t (ht-slot-2! m ht-off mask (fxand (fx+ s0 1) mask) a1 b))))
-                (i32-vec-set m (h-ret) 0)))
-             (slot (i32-vec-ref m0 (h-ret))))
-        (cond
-          ((fx< slot 0) (i32-vec-set m0 (h-ret) 0))
-          ((fx>= (i32-vec-ref m0 (h-tot)) (i32-vec-ref m0 (h-mtup)))
-           (i32-vec-set (i32-vec-set m0 (h-err) (err-max-tuples)) (h-ret) 0))
-          (t
-           (let* ((ncnt (fx+ cnt 1))
-                  ((m1 !i32-vec) (ensure-tups-slab m0 d (fxshl cnt 1) (fxshl ncnt 1))))
-             (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
-               (i32-vec-set m1 (h-ret) 0)
-               (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
-                      (dst (fx+ tups-off (fxshl cnt 1)))
-                      (tot (i32-vec-ref m1 (h-tot)))
-                      ((m2 !i32-vec) (i32-vec-set m1 dst a))
-                      ((m3 !i32-vec) (i32-vec-set m2 (fx+ dst 1) b))
-                      ((m4 !i32-vec) (i32-vec-set m3 (fx+ d 1) ncnt))
-                      ((m5 !i32-vec) (i32-vec-set m4 (h-tot) (fx+ tot 1)))
-                      (mask (i32-vec-ref m5 (fx+ d 5)))
-                      ((m6 !i32-vec)
-                       (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
-                         (ensure-ht-slab m5 d 2 ncnt tups-off)
-                         (let ((p (fx+ ht-off (fxshl slot 1))))
-                           (i32-vec-set (i32-vec-set m5 p a1) (fx+ p 1) b)))))
-                 (i32-vec-set m6 (h-ret) 1)))))))))
+             (bm-off (i32-vec-ref m (fx+ d 9))))
+        (if (fx>= bm-off 0)
+          (let ((dom (i32-vec-ref m (fx+ d 11))))
+            (if (or (fx< a 0) (fx>= a dom) (fx< b 0) (fx>= b dom))
+              (rel-insert-full-2-core (bm-demote-to-ht m d 2) pred a b)
+              (let* ((stride (i32-vec-ref m (fx+ d 12)))
+                     (wp (fx+ bm-off (fx+ (fx* a stride) (fxshr b 5))))
+                     (w (i32-vec-ref m wp)))
+                (cond
+                  ((bm-has? w b) (i32-vec-set m (h-ret) 0))
+                  ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
+                   (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
+                  (t
+                   (let* ((cnt (i32-vec-ref m (fx+ d 1)))
+                          (ncnt (fx+ cnt 1))
+                          ((m1 !i32-vec) (ensure-tups-slab m d (fxshl cnt 1) (fxshl ncnt 1))))
+                     (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+                       (i32-vec-set m1 (h-ret) 0)
+                       (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
+                              (dst (fx+ tups-off (fxshl cnt 1)))
+                              (tot (i32-vec-ref m1 (h-tot)))
+                              ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 dst a) (fx+ dst 1) b))
+                              ((m3 !i32-vec) (i32-vec-set m2 wp (bm-set w b)))
+                              ((m4 !i32-vec) (i32-vec-set (i32-vec-set m3 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1))))
+                         (i32-vec-set m4 (h-ret) 1)))))))))
+          (let* ((cnt (i32-vec-ref m (fx+ d 1)))
+                 (ht-off (i32-vec-ref m (fx+ d 4)))
+                 (a1 (fx+ a 1))
+                 (slot
+                   (if (fx>= ht-off 0)
+                     (let* ((mask (i32-vec-ref m (fx+ d 5)))
+                            (s0 (fxand (hash-2 a b) mask))
+                            (p0 (fx+ ht-off (fxshl s0 1)))
+                            (k0 (i32-vec-ref m p0)))
+                       (cond
+                         ((fx= k0 0) s0)
+                         ((and (fx= k0 a1) (fx= (i32-vec-ref m (fx+ p0 1)) b)) -1)
+                         (t (ht-slot-2 m ht-off mask (fxand (fx+ s0 1) mask) a1 b))))
+                     0)))
+            (cond
+              ((fx< slot 0) (i32-vec-set m (h-ret) 0))
+              ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
+               (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
+              (t
+               (let* ((ncnt (fx+ cnt 1))
+                      ((m1 !i32-vec) (ensure-tups-slab m d (fxshl cnt 1) (fxshl ncnt 1))))
+                 (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+                   (i32-vec-set m1 (h-ret) 0)
+                   (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
+                          (dst (fx+ tups-off (fxshl cnt 1)))
+                          (tot (i32-vec-ref m1 (h-tot)))
+                          ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 dst a) (fx+ dst 1) b))
+                          ((m3 !i32-vec) (i32-vec-set (i32-vec-set m2 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1)))
+                          (mask (i32-vec-ref m3 (fx+ d 5)))
+                          ((m4 !i32-vec)
+                           (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
+                             (ensure-ht-slab m3 d 2 ncnt tups-off t)
+                             (let ((p (fx+ ht-off (fxshl slot 1))))
+                               (i32-vec-set (i32-vec-set m3 p a1) (fx+ p 1) b)))))
+                     (i32-vec-set m4 (h-ret) 1)))))))))))
+
+  ;; Single-probe insert of binary tuple (a, b) into Full[pred] (bitmatrix or inline HT); m[h-ret]=1 if new.
+  (def rel-insert-full-2 ((m !i32-vec) (pred i64) (a i64) (b i64)) -> !i32-vec
+    (rel-insert-full-2-core m pred a b))
+
+  ;; Single-probe insert of unary tuple (a) into Full[pred] (bitset or inline HT); m[h-ret]=1 if new.
+  (def- rel-insert-full-1 ((m !i32-vec) (d i64) (a i64)) -> !i32-vec
+    (let ((bm-off (i32-vec-ref m (fx+ d 9))))
+      (if (fx>= bm-off 0)
+        (let ((dom (i32-vec-ref m (fx+ d 11))))
+          (if (or (fx< a 0) (fx>= a dom))
+            (rel-insert-full-1 (bm-demote-to-ht m d 1) d a)
+            (let* ((wp (fx+ bm-off (fxshr a 5)))
+                   (w (i32-vec-ref m wp)))
+              (cond
+                ((bm-has? w a) (i32-vec-set m (h-ret) 0))
+                ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
+                 (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
+                (t
+                 (let* ((cnt (i32-vec-ref m (fx+ d 1)))
+                        (ncnt (fx+ cnt 1))
+                        ((m1 !i32-vec) (ensure-tups-slab m d cnt ncnt)))
+                   (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+                     (i32-vec-set m1 (h-ret) 0)
+                     (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
+                            (tot (i32-vec-ref m1 (h-tot)))
+                            ((m2 !i32-vec) (i32-vec-set m1 (fx+ tups-off cnt) a))
+                            ((m3 !i32-vec) (i32-vec-set m2 wp (bm-set w a)))
+                            ((m4 !i32-vec) (i32-vec-set (i32-vec-set m3 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1))))
+                       (i32-vec-set m4 (h-ret) 1)))))))))
+        (let* ((a1 (fx+ a 1))
+               (cnt (i32-vec-ref m (fx+ d 1)))
+               (ht-off (i32-vec-ref m (fx+ d 4)))
+               (slot
+                 (if (fx>= ht-off 0)
+                   (let ((mask (i32-vec-ref m (fx+ d 5))))
+                     (ht-slot-1 m ht-off mask (fxand (hash-1 a) mask) a1))
+                   0)))
+          (cond
+            ((fx< slot 0) (i32-vec-set m (h-ret) 0))
+            ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
+             (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
+            (t
+             (let* ((ncnt (fx+ cnt 1))
+                    ((m1 !i32-vec) (ensure-tups-slab m d cnt ncnt)))
+               (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+                 (i32-vec-set m1 (h-ret) 0)
+                 (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
+                        (tot (i32-vec-ref m1 (h-tot)))
+                        ((m2 !i32-vec) (i32-vec-set m1 (fx+ tups-off cnt) a))
+                        ((m3 !i32-vec) (i32-vec-set (i32-vec-set m2 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1)))
+                        (mask (i32-vec-ref m3 (fx+ d 5)))
+                        ((m4 !i32-vec)
+                         (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
+                           (ensure-ht-slab m3 d 1 ncnt tups-off t)
+                           (i32-vec-set m3 (fx+ ht-off slot) a1))))
+                   (i32-vec-set m4 (h-ret) 1))))))))))
+
+  ;; Out-of-line general arity>=3 insert helper (prevents inlining into rel-insert-full-buf callers).
+  (def- rel-insert-full-k ((m !i32-vec) (d i64) (ar i64) (cand-off i64)) -> !i32-vec
+    (let* ((cnt (i32-vec-ref m (fx+ d 1)))
+           (ht-off (i32-vec-ref m (fx+ d 4)))
+           (slot
+             (if (fx>= ht-off 0)
+               (let ((h (hash-buf m cand-off ar))
+                     (tups-off (i32-vec-ref m (fx+ d 3)))
+                     (mask (i32-vec-ref m (fx+ d 5))))
+                 (ht-slot-buf m tups-off ht-off mask (fxand h mask) cand-off ar))
+               0)))
+      (cond
+        ((fx< slot 0) (i32-vec-set m (h-ret) 0))
+        ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
+         (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
+        (t
+         (let* ((ncnt (fx+ cnt 1))
+                (used (fx* cnt ar))
+                ((m1 !i32-vec) (ensure-tups-slab m d used (fx+ used ar))))
+           (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
+             (i32-vec-set m1 (h-ret) 0)
+             (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
+                    (dst (fx+ tups-off used))
+                    (tot (i32-vec-ref m1 (h-tot)))
+                    ((m2 !i32-vec) (blit-within m1 cand-off dst ar))
+                    ((m3 !i32-vec) (i32-vec-set (i32-vec-set m2 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1)))
+                    (mask (i32-vec-ref m3 (fx+ d 5)))
+                    ((m4 !i32-vec)
+                     (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
+                       (ensure-ht-slab m3 d ar ncnt tups-off nil)
+                       (i32-vec-set m3 (fx+ ht-off slot) ncnt))))
+               (i32-vec-set m4 (h-ret) 1))))))))
 
   ;; Single-probe insert of arity-ar tuple at m[cand-off..cand-off+ar) into Full[pred]; m[h-ret]=1 if new.
   (def rel-insert-full-buf ((m !i32-vec) (pred i64) (cand-off i64)) -> !i32-vec
@@ -744,39 +1196,12 @@
       (cond
         ((not (fx= (i32-vec-ref m (h-err)) 0)) (i32-vec-set m (h-ret) 0))
         ((fx= ar 1)
-         (let* ((a (i32-vec-ref m cand-off))
-                (a1 (fx+ a 1))
-                (cnt (i32-vec-ref m (fx+ d 1)))
-                (ht-off (i32-vec-ref m (fx+ d 4)))
-                ((m0 !i32-vec)
-                 (if (fx>= ht-off 0)
-                   (let ((mask (i32-vec-ref m (fx+ d 5))))
-                     (ht-slot-1! m ht-off mask (fxand (hash-1 a) mask) a1))
-                   (i32-vec-set m (h-ret) 0)))
-                (slot (i32-vec-ref m0 (h-ret))))
-           (cond
-             ((fx< slot 0) (i32-vec-set m0 (h-ret) 0))
-             ((fx>= (i32-vec-ref m0 (h-tot)) (i32-vec-ref m0 (h-mtup)))
-              (i32-vec-set (i32-vec-set m0 (h-err) (err-max-tuples)) (h-ret) 0))
-             (t
-              (let* ((ncnt (fx+ cnt 1))
-                     ((m1 !i32-vec) (ensure-tups-slab m0 d cnt ncnt)))
-                (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
-                  (i32-vec-set m1 (h-ret) 0)
-                  (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
-                         (tot (i32-vec-ref m1 (h-tot)))
-                         ((m2 !i32-vec) (i32-vec-set m1 (fx+ tups-off cnt) a))
-                         ((m3 !i32-vec) (i32-vec-set m2 (fx+ d 1) ncnt))
-                         ((m4 !i32-vec) (i32-vec-set m3 (h-tot) (fx+ tot 1)))
-                         (mask (i32-vec-ref m4 (fx+ d 5)))
-                         ((m5 !i32-vec)
-                          (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
-                            (ensure-ht-slab m4 d 1 ncnt tups-off)
-                            (i32-vec-set m4 (fx+ ht-off slot) a1))))
-                    (i32-vec-set m5 (h-ret) 1))))))))
+         (let ((a (i32-vec-ref m cand-off)))
+           (rel-insert-full-1 m d a)))
         ((fx= ar 2)
-         (let ((a (i32-vec-ref m cand-off)) (b (i32-vec-ref m (fx+ cand-off 1))))
-           (rel-insert-full-2 m pred a b)))
+         (let ((a (i32-vec-ref m cand-off))
+               (b (i32-vec-ref m (fx+ cand-off 1))))
+           (rel-insert-full-2-core m pred a b)))
         ((fx= ar 0)
          (if (fx> (i32-vec-ref m (fx+ d 1)) 0)
            (i32-vec-set m (h-ret) 0)
@@ -784,91 +1209,65 @@
              (if (fx>= tot (i32-vec-ref m (h-mtup)))
                (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0)
                (i32-vec-set (i32-vec-set (i32-vec-set m (fx+ d 1) 1) (h-tot) (fx+ tot 1)) (h-ret) 1)))))
-        (t
-         (let* ((cnt (i32-vec-ref m (fx+ d 1)))
-                (ht-off (i32-vec-ref m (fx+ d 4)))
-                ((m0 !i32-vec)
-                 (if (fx>= ht-off 0)
-                   (let* (((mh !i32-vec) (hash-buf! m cand-off ar))
-                          (h (i32-vec-ref mh (h-ret)))
-                          (tups-off (i32-vec-ref mh (fx+ d 3)))
-                          (mask (i32-vec-ref mh (fx+ d 5))))
-                     (ht-slot-buf! mh tups-off ht-off mask (fxand h mask) cand-off ar))
-                   (i32-vec-set m (h-ret) 0)))
-                (slot (i32-vec-ref m0 (h-ret))))
-           (cond
-             ((fx< slot 0) (i32-vec-set m0 (h-ret) 0))
-             ((fx>= (i32-vec-ref m0 (h-tot)) (i32-vec-ref m0 (h-mtup)))
-              (i32-vec-set (i32-vec-set m0 (h-err) (err-max-tuples)) (h-ret) 0))
-             (t
-              (let* ((ncnt (fx+ cnt 1))
-                     (used (fx* cnt ar))
-                     ((m1 !i32-vec) (ensure-tups-slab m0 d used (fx+ used ar))))
-                (if (not (fx= (i32-vec-ref m1 (h-err)) 0))
-                  (i32-vec-set m1 (h-ret) 0)
-                  (let* ((tups-off (i32-vec-ref m1 (fx+ d 3)))
-                         (dst (fx+ tups-off used))
-                         (tot (i32-vec-ref m1 (h-tot)))
-                         ((m2 !i32-vec) (blit-within m1 cand-off dst ar))
-                         ((m3 !i32-vec) (i32-vec-set m2 (fx+ d 1) ncnt))
-                         ((m4 !i32-vec) (i32-vec-set m3 (h-tot) (fx+ tot 1)))
-                         (mask (i32-vec-ref m4 (fx+ d 5)))
-                         ((m5 !i32-vec)
-                          (if (or (fx< ht-off 0) (fx>= (fxshl ncnt 1) (fx+ mask 1)))
-                            (ensure-ht-slab m4 d ar ncnt tups-off)
-                            (i32-vec-set m4 (fx+ ht-off slot) ncnt))))
-                    (i32-vec-set m5 (h-ret) 1)))))))))))
+        (t (rel-insert-full-k m d ar cand-off)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Incrementally maintained linked-bucket multi-column join indexes
   ;; ---------------------------------------------------------------------------
 
-  ;; Hashes key columns of row at row-base according to key-off[0..klen); stores hash in m[h-ret].
-  (def- hash-row-key! ((m !i32-vec) (row-base i64) (koff i64) (i i64) (klen i64) (acc i64)) -> !i32-vec
+  ;; Read-only key-column hash of row at row-base according to key-off[0..klen).
+  (def- hash-row-key ((m &i32-vec) (row-base i64) (koff i64) (i i64) (klen i64) (acc i64)) -> i64
     (if (fx>= i klen)
-      (i32-vec-set m (h-ret) (fxand (fxxor acc (fxshr acc 16)) 1073741823))
+      (fxand (fxxor acc (fxshr acc 16)) 1073741823)
       (let* ((col (i32-vec-ref m (fx+ koff i)))
              (v (i32-vec-ref m (fx+ row-base col)))
              (nx (fxxor (fx* (fx+ acc 2654435761) 16777619) (fx* (fx+ v 1) 2246822519))))
-        (hash-row-key! m row-base koff (fx+ i 1) klen (fxand nx 1073741823)))))
+        (hash-row-key m row-base koff (fx+ i 1) klen (fxand nx 1073741823)))))
 
-  ;; Inserts rows [row..end) into linked-bucket index (single-column fast path).
+  ;; Inserts rows [row..end) of a binary relation into linked-bucket index (shift instead of multiply).
+  (def- idx-insert-rows-bin ((m !i32-vec) (base-col i64) (heads-off i64) (mask i64)
+                             (next-off i64) (row i64) (end i64)) -> !i32-vec
+    (if (fx>= row end)
+      m
+      (let* ((kv (i32-vec-ref m (fx+ base-col (fxshl row 1))))
+             (hslot (fx+ heads-off (fxand (hash-1 kv) mask)))
+             (old-head (i32-vec-ref m hslot))
+             ((m1 !i32-vec) (i32-vec-set m (fx+ next-off row) old-head)))
+        (idx-insert-rows-bin (i32-vec-set m1 hslot row) base-col heads-off mask next-off (fx+ row 1) end))))
+
+  ;; Inserts rows [row..end) into linked-bucket index (general single-column fast path).
   (def- idx-insert-rows-1 ((m !i32-vec) (tups-off i64) (ar i64) (scol i64)
                            (heads-off i64) (mask i64) (next-off i64) (row i64) (end i64)) -> !i32-vec
     (if (fx>= row end)
       m
       (let* ((kv (i32-vec-ref m (fx+ (fx+ tups-off (fx* row ar)) scol)))
-             (b (fxand (hash-1 kv) mask))
-             (hslot (fx+ heads-off b))
+             (hslot (fx+ heads-off (fxand (hash-1 kv) mask)))
              (old-head (i32-vec-ref m hslot))
-             ((m1 !i32-vec) (i32-vec-set m (fx+ next-off row) old-head))
-             ((m2 !i32-vec) (i32-vec-set m1 hslot row)))
-        (idx-insert-rows-1 m2 tups-off ar scol heads-off mask next-off (fx+ row 1) end))))
+             ((m1 !i32-vec) (i32-vec-set m (fx+ next-off row) old-head)))
+        (idx-insert-rows-1 (i32-vec-set m1 hslot row) tups-off ar scol heads-off mask next-off (fx+ row 1) end))))
 
-  ;; Inserts rows [row..end) into linked-bucket index (general multi-column key, matching hash-buf!).
+  ;; Inserts rows [row..end) into linked-bucket index (general multi-column key, matching hash-buf).
   (def- idx-insert-rows-k ((m !i32-vec) (tups-off i64) (ar i64) (koff i64) (klen i64)
                            (heads-off i64) (mask i64) (next-off i64) (row i64) (end i64)) -> !i32-vec
     (if (fx>= row end)
       m
       (let* ((rbase (fx+ tups-off (fx* row ar)))
-             ((mh !i32-vec)
-              (if (fx= klen 2)
-                (let* ((c0 (i32-vec-ref m koff))
-                       (c1 (i32-vec-ref m (fx+ koff 1)))
-                       (v0 (i32-vec-ref m (fx+ rbase c0)))
-                       (v1 (i32-vec-ref m (fx+ rbase c1))))
-                  (i32-vec-set m (h-ret) (hash-2 v0 v1)))
-                (hash-row-key! m rbase koff 0 klen 2166136261)))
-             (b (fxand (i32-vec-ref mh (h-ret)) mask))
-             (hslot (fx+ heads-off b))
-             (old-head (i32-vec-ref mh hslot))
-             ((m1 !i32-vec) (i32-vec-set mh (fx+ next-off row) old-head))
-             ((m2 !i32-vec) (i32-vec-set m1 hslot row)))
-        (idx-insert-rows-k m2 tups-off ar koff klen heads-off mask next-off (fx+ row 1) end))))
+             (h
+               (if (fx= klen 2)
+                 (let* ((c0 (i32-vec-ref m koff))
+                        (c1 (i32-vec-ref m (fx+ koff 1)))
+                        (v0 (i32-vec-ref m (fx+ rbase c0)))
+                        (v1 (i32-vec-ref m (fx+ rbase c1))))
+                   (hash-2 v0 v1))
+                 (hash-row-key m rbase koff 0 klen 2166136261)))
+             (hslot (fx+ heads-off (fxand h mask)))
+             (old-head (i32-vec-ref m hslot))
+             ((m1 !i32-vec) (i32-vec-set m (fx+ next-off row) old-head)))
+        (idx-insert-rows-k (i32-vec-set m1 hslot row) tups-off ar koff klen heads-off mask next-off (fx+ row 1) end))))
 
-  ;; Synchronizes index ix so that all rows [0..delta-end) are indexed incrementally.
-  (def idx-sync-one ((m !i32-vec) (ix i64)) -> !i32-vec
-    (if (not (fx= (i32-vec-ref m (h-err)) 0))
+  ;; Synchronizes all registered indexes in [ix..end) incrementally (single implementation shared by idx-sync-one).
+  (def- idx-sync-range ((m !i32-vec) (ix i64) (end i64)) -> !i32-vec
+    (if (or (fx>= ix end) (not (fx= (i32-vec-ref m (h-err)) 0)))
       m
       (let* ((id (idesc m ix))
              (pid (i32-vec-ref m id))
@@ -877,7 +1276,7 @@
              (cnt (i32-vec-ref m (fx+ rd 8)))
              (icnt (i32-vec-ref m (fx+ id 6))))
         (if (or (fx<= cnt 0) (fx>= icnt cnt))
-          m
+          (idx-sync-range m (fx+ ix 1) end)
           (let* ((old-hoff (i32-vec-ref m (fx+ id 1)))
                  (old-hmask (i32-vec-ref m (fx+ id 2)))
                  (old-hord (i32-vec-ref m (fx+ id 3)))
@@ -887,36 +1286,32 @@
                  (need-next (or (fx< old-noff 0) (fx> cnt (fxshl 1 old-nord))))
                  ((m1 !i32-vec)
                   (if need-next
-                    (let ((nord (ceil-order (if (fx< cnt 64) 64 cnt) 4)))
-                      (if (fx< nord 0)
-                        (i32-vec-set m (h-err) (err-arena-cap))
-                        (let* (((ma !i32-vec) (arena-alloc m nord))
-                               (noff (i32-vec-ref ma (h-ret))))
-                          (if (fx< noff 0)
-                            ma
-                            (let* (((mb !i32-vec) (if (and (not need-rehash) (fx>= old-noff 0) (fx> icnt 0))
-                                                    (blit-within ma old-noff noff icnt)
-                                                    ma))
-                                   ((mc !i32-vec) (if (fx>= old-noff 0) (arena-free mb old-noff old-nord) mb)))
-                              (i32-vec-set (i32-vec-set mc (fx+ id 4) noff) (fx+ id 5) nord))))))
+                    (let* (((ma !i32-vec) (arena-alloc-words m (if (fx< cnt 64) 64 cnt) 4))
+                           (noff (i32-vec-ref ma (h-ret)))
+                           (nord (i32-vec-ref ma (h-ret3))))
+                      (if (fx< noff 0)
+                        ma
+                        (let* (((mb !i32-vec) (if (and (not need-rehash) (fx>= old-noff 0) (fx> icnt 0))
+                                                (blit-within ma old-noff noff icnt)
+                                                ma))
+                               ((mc !i32-vec) (if (fx>= old-noff 0) (arena-free mb old-noff old-nord) mb)))
+                          (i32-vec-set (i32-vec-set mc (fx+ id 4) noff) (fx+ id 5) nord))))
                     m))
                  ((m2 !i32-vec)
                   (if (and need-rehash (fx= (i32-vec-ref m1 (h-err)) 0))
-                    (let ((hord (ceil-order (let ((w (fxshl cnt 1))) (if (fx< w 64) 64 w)) 4)))
-                      (if (fx< hord 0)
-                        (i32-vec-set m1 (h-err) (err-arena-cap))
-                        (let* (((ma !i32-vec) (arena-alloc m1 hord))
-                               (hoff (i32-vec-ref ma (h-ret))))
-                          (if (fx< hoff 0)
-                            ma
-                            (let* ((hsz (fxshl 1 hord))
-                                   ((mb !i32-vec) (fill-i32 ma hoff hsz -1))
-                                   ((mc !i32-vec) (if (fx>= old-hoff 0) (arena-free mb old-hoff old-hord) mb)))
-                              (i32-vec-set
-                                (i32-vec-set
-                                  (i32-vec-set mc (fx+ id 1) hoff)
-                                  (fx+ id 2) (fx- hsz 1))
-                                (fx+ id 3) hord))))))
+                    (let* (((ma !i32-vec) (arena-alloc-words m1 (if (fx< cnt 64) 64 cnt) 4))
+                           (hoff (i32-vec-ref ma (h-ret)))
+                           (hord (i32-vec-ref ma (h-ret3))))
+                      (if (fx< hoff 0)
+                        ma
+                        (let* ((hsz (fxshl 1 hord))
+                               ((mb !i32-vec) (fill-i32 ma hoff hsz -1))
+                               ((mc !i32-vec) (if (fx>= old-hoff 0) (arena-free mb old-hoff old-hord) mb)))
+                          (i32-vec-set
+                            (i32-vec-set
+                              (i32-vec-set mc (fx+ id 1) hoff)
+                              (fx+ id 2) (fx- hsz 1))
+                            (fx+ id 3) hord))))
                     m1)))
             (if (not (fx= (i32-vec-ref m2 (h-err)) 0))
               m2
@@ -928,16 +1323,18 @@
                      (scol (i32-vec-ref m2 (fx+ id 9)))
                      (koff (i32-vec-ref m2 (fx+ id 7)))
                      (klen (i32-vec-ref m2 (fx+ id 8)))
-                     ((m3 !i32-vec) (if (fx>= scol 0)
-                                      (idx-insert-rows-1 m2 tups-off ar scol hoff hmask noff start-row cnt)
-                                      (idx-insert-rows-k m2 tups-off ar koff klen hoff hmask noff start-row cnt))))
-                (i32-vec-set m3 (fx+ id 6) cnt))))))))
+                     ((m3 !i32-vec)
+                      (cond
+                        ((and (fx>= scol 0) (fx= ar 2))
+                         (idx-insert-rows-bin m2 (fx+ tups-off scol) hoff hmask noff start-row cnt))
+                        ((fx>= scol 0)
+                         (idx-insert-rows-1 m2 tups-off ar scol hoff hmask noff start-row cnt))
+                        (t (idx-insert-rows-k m2 tups-off ar koff klen hoff hmask noff start-row cnt)))))
+                (idx-sync-range (i32-vec-set m3 (fx+ id 6) cnt) (fx+ ix 1) end))))))))
 
-  ;; Synchronizes all registered indexes in [ix..end).
-  (def- idx-sync-range ((m !i32-vec) (ix i64) (end i64)) -> !i32-vec
-    (if (or (fx>= ix end) (not (fx= (i32-vec-ref m (h-err)) 0)))
-      m
-      (idx-sync-range (idx-sync-one m ix) (fx+ ix 1) end)))
+  ;; Synchronizes index ix so that all rows [0..delta-end) are indexed incrementally.
+  (def idx-sync-one ((m !i32-vec) (ix i64)) -> !i32-vec
+    (idx-sync-range m ix (fx+ ix 1)))
 
   ;; Synchronizes every registered index on predicate pred with its committed delta-end count.
   (def idx-sync-pred ((m !i32-vec) (pred i64)) -> !i32-vec
@@ -987,7 +1384,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Copies all evaluated relations 0..np-1 out of arena m into immutable DlRel structs.
-  (def- extract-rels-loop ((m i32-vec) (preds (vec ast/DlPredMeta)) (p i64) (np i64)
+  (def- extract-rels-loop ((m &i32-vec) (preds (vec ast/DlPredMeta)) (p i64) (np i64)
                            (dst (!vec ast/DlRel))) -> (vec ast/DlRel)
     (if (fx>= p np)
       dst
@@ -1003,7 +1400,7 @@
           (vec-set dst p (ast/make-dlrel (ast/dlpredmeta-name pm) ar cnt tups))))))
 
   ;; Materializes immutable DlRel results for every predicate in preds.
-  (def arena-extract-rels ((m i32-vec) (preds (vec ast/DlPredMeta))) -> (vec ast/DlRel)
+  (def arena-extract-rels ((m &i32-vec) (preds (vec ast/DlPredMeta))) -> (vec ast/DlRel)
     (let* ((np (vec-len preds))
            ((dst (!vec ast/DlRel)) (vec-make np (ast/make-dlrel "" 0 0 (i32-vec-make 0 0)))))
       (extract-rels-loop m preds 0 np dst))))

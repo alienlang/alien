@@ -9,7 +9,7 @@
   (import datalog_parse :as par)
   (import datalog_arena :as ar)
   (export ValTable make-valtable valtable-kinds valtable-ivals valtable-svals valtable-count
-          build-val-table cmp-ids-m! eval-cmp-m! cmp-op-code
+          build-val-table cmp-ids eval-cmp cmp-ids-m! eval-cmp-m! cmp-op-code
           CCond make-ccond ccond-op ccond-lhs ccond-rhs
           CNeg make-cneg cneg-pred-id cneg-srcs
           VarMap make-varmap varmap-vmap varmap-count
@@ -86,38 +86,49 @@
                 (ri--off (fx+ (i32-vec-ref ,m 21) (fxshl ri--idx 1))))
            (fx+ (fxshl (i32-vec-ref ,m (fx+ ri--off 1)) 30) (i32-vec-ref ,m ri--off))))))
 
-  ;; Compares two interned atom IDs (including dynamic arena count/sum ints); writes -1/0/1 to m[h-ret].
-  (def cmp-ids-m! ((m !i32-vec) (vt ValTable) (a i64) (b i64)) -> !i32-vec
+  ;; Read-only comparison of two interned atom IDs (including dynamic arena count/sum ints), returning -1/0/1.
+  (def cmp-ids ((m &i32-vec) (vt ValTable) (a i64) (b i64)) -> i64
     (if (fx= a b)
-      (i32-vec-set m (ar/h-ret) 0)
+      0
       (let ((ka (atom-kind vt a))
             (kb (atom-kind vt b)))
         (cond
-          ((fx< ka kb) (i32-vec-set m (ar/h-ret) -1))
-          ((fx> ka kb) (i32-vec-set m (ar/h-ret) 1))
+          ((fx< ka kb) -1)
+          ((fx> ka kb) 1)
           ((fx= ka 0)
            (let ((va (read-ival m vt a))
                  (vb (read-ival m vt b)))
-             (i32-vec-set m (ar/h-ret) (if (fx< va vb) -1 (if (fx> va vb) 1 0)))))
+             (cond
+               ((fx< va vb) -1)
+               ((fx> va vb) 1)
+               (t 0))))
           (t
            (let ((sa (vec-ref (valtable-svals vt) a))
                  (sb (vec-ref (valtable-svals vt) b)))
-             (i32-vec-set m (ar/h-ret) (str-cmp sa sb 0 (len sa) (len sb)))))))))
+             (str-cmp sa sb 0 (len sa) (len sb))))))))
 
-  ;; Evaluates comparison opcode (0:=, 1:!=, 2:<, 3:<=, 4:>, 5:>=) on atom IDs; writes 1/0 to m[h-ret].
-  (def eval-cmp-m! ((m !i32-vec) (op i64) (vt ValTable) (a i64) (b i64)) -> !i32-vec
+  ;; Read-only comparison opcode evaluator (0:=, 1:!=, 2:<, 3:<=, 4:>, 5:>=) on atom IDs.
+  (def eval-cmp ((m &i32-vec) (op i64) (vt ValTable) (a i64) (b i64)) -> bool
     (cond
-      ((fx= op 0) (i32-vec-set m (ar/h-ret) (if (fx= a b) 1 0)))
-      ((fx= op 1) (i32-vec-set m (ar/h-ret) (if (not (fx= a b)) 1 0)))
+      ((fx= op 0) (fx= a b))
+      ((fx= op 1) (not (fx= a b)))
       (t
-       (let* (((m1 !i32-vec) (cmp-ids-m! m vt a b))
-              (c (i32-vec-ref m1 (ar/h-ret)))
-              (ok (cond
-                    ((fx= op 2) (fx< c 0))
-                    ((fx= op 3) (fx<= c 0))
-                    ((fx= op 4) (fx> c 0))
-                    (t (fx>= c 0)))))
-         (i32-vec-set m1 (ar/h-ret) (if ok 1 0))))))
+       (let ((c (cmp-ids m vt a b)))
+         (cond
+           ((fx= op 2) (fx< c 0))
+           ((fx= op 3) (fx<= c 0))
+           ((fx= op 4) (fx> c 0))
+           (t (fx>= c 0)))))))
+
+  ;; Compatibility wrapper writing cmp-ids result (-1/0/1) to m[h-ret].
+  (def cmp-ids-m! ((m !i32-vec) (vt ValTable) (a i64) (b i64)) -> !i32-vec
+    (let ((c (cmp-ids m vt a b)))
+      (i32-vec-set m (ar/h-ret) c)))
+
+  ;; Compatibility wrapper writing eval-cmp result (1/0) to m[h-ret].
+  (def eval-cmp-m! ((m !i32-vec) (op i64) (vt ValTable) (a i64) (b i64)) -> !i32-vec
+    (let ((v (if (eval-cmp m op vt a b) 1 0)))
+      (i32-vec-set m (ar/h-ret) v)))
 
   ;; Converts DlCmpOp ADT to integer code 0..5.
   (def cmp-op-code ((op ast/DlCmpOp)) -> i64
@@ -240,16 +251,24 @@
           (split-body body (fx+ i 1) n pos (cons lt negs))
           (split-body body (fx+ i 1) n (cons lt pos) negs)))))
 
-  ;; Loads pre-interned EDB facts into arena m.
-  (def load-facts ((m !i32-vec) (facts (vec ast/DlFactRow)) (i i64) (n i64)) -> !i32-vec
+  ;; Internal loop loading pre-interned EDB facts into arena m (avoids exported-recursive code duplication).
+  (def- load-facts-loop ((m !i32-vec) (facts (vec ast/DlFactRow)) (i i64) (n i64)) -> !i32-vec
     (if (or (fx>= i n) (not (fx= (i32-vec-ref m (ar/h-err)) 0)))
       m
       (let* ((fr (vec-ref facts i))
+             (pid (ast/dlfactrow-pred-id fr))
              (vals (ast/dlfactrow-vals fr))
              (ar (i32-vec-len vals))
-             ((m1 !i32-vec) (ar/copy-slice-i32 vals 0 m 320 ar))
-             ((m2 !i32-vec) (ar/rel-insert-full-buf m1 (ast/dlfactrow-pred-id fr) 320)))
-        (load-facts m2 facts (fx+ i 1) n))))
+             ((m2 !i32-vec)
+              (if (fx= ar 2)
+                (ar/rel-insert-full-2 m pid (i32-vec-ref vals 0) (i32-vec-ref vals 1))
+                (let (((m1 !i32-vec) (ar/copy-slice-i32 vals 0 m 320 ar)))
+                  (ar/rel-insert-full-buf m1 pid 320)))))
+        (load-facts-loop m2 facts (fx+ i 1) n))))
+
+  ;; Loads pre-interned EDB facts into arena m (direct fast path for binary facts).
+  (def load-facts ((m !i32-vec) (facts (vec ast/DlFactRow)) (i i64) (n i64)) -> !i32-vec
+    (load-facts-loop m facts i n))
 
   ;; ---------------------------------------------------------------------------
   ;; In-place arena environment & literal matching helpers (ZERO arena copies!)
@@ -267,30 +286,25 @@
       (let ((v (env-src m (i32-vec-ref srcs i))))
         (write-env-srcs! (i32-vec-set m (fx+ dst-off i) v) srcs (fx+ i 1) ar dst-off))))
 
-  ;; Evaluates CCond vector against m[64..319] without consuming m; writes 1/0 to m[h-ret].
-  (def- agg-conds-ok! ((m !i32-vec) (cs (vec CCond)) (i i64) (n i64) (vt ValTable)) -> !i32-vec
+  ;; Read-only evaluation of CCond vector against m[64..319].
+  (def- agg-conds-ok? ((m &i32-vec) (cs (vec CCond)) (i i64) (n i64) (vt ValTable)) -> bool
     (if (fx>= i n)
-      (i32-vec-set m (ar/h-ret) 1)
+      t
       (let* ((c (vec-ref cs i))
              (a (env-src m (ccond-lhs c)))
-             (b (env-src m (ccond-rhs c)))
-             ((m1 !i32-vec) (eval-cmp-m! m (ccond-op c) vt a b)))
-        (if (fx= (i32-vec-ref m1 (ar/h-ret)) 1)
-          (agg-conds-ok! m1 cs (fx+ i 1) n vt)
-          m1))))
+             (b (env-src m (ccond-rhs c))))
+        (if (eval-cmp m (ccond-op c) vt a b)
+          (agg-conds-ok? m cs (fx+ i 1) n vt)
+          nil))))
 
-  ;; Evaluates CNeg vector against Full relations in m; writes 1 (all absent) or 0 to m[h-ret].
-  (def- agg-negs-ok! ((m !i32-vec) (ns (vec CNeg)) (i i64) (n i64)) -> !i32-vec
+  ;; Read-only evaluation of CNeg vector against Full relations in m (zero scratch writes).
+  (def- agg-negs-ok? ((m &i32-vec) (ns (vec CNeg)) (i i64) (n i64)) -> bool
     (if (fx>= i n)
-      (i32-vec-set m (ar/h-ret) 1)
-      (let* ((ng (vec-ref ns i))
-             (srcs (cneg-srcs ng))
-             (ar (i32-vec-len srcs))
-             ((m1 !i32-vec) (write-env-srcs! m srcs 0 ar 448))
-             ((m2 !i32-vec) (ar/rel-contains-buf! m1 (cneg-pred-id ng) 448)))
-        (if (fx= (i32-vec-ref m2 (ar/h-ret)) 1)
-          (i32-vec-set m2 (ar/h-ret) 0)
-          (agg-negs-ok! m2 ns (fx+ i 1) n)))))
+      t
+      (let ((ng (vec-ref ns i)))
+        (if (ar/rel-contains-srcs? m (cneg-pred-id ng) (cneg-srcs ng))
+          nil
+          (agg-negs-ok? m ns (fx+ i 1) n)))))
 
   ;; Compiled positive literal for in-place scanning: splits columns into pre-bound checks vs newly bound vars.
   (struct ScanLit
@@ -343,15 +357,15 @@
             (slot (i32-vec-ref bvars i)))
         (bind-scan-vars! (i32-vec-set m (fx+ 64 slot) v) rbase bcols bvars (fx+ i 1) n))))
 
-  ;; Checks constrained columns of a ScanLit row against m[64..319]; writes 1/0 to m[h-ret].
-  (def- check-scan-cols! ((m !i32-vec) (rbase i64) (ccols i32-vec) (csrcs i32-vec) (i i64) (n i64)) -> !i32-vec
+  ;; Checks constrained columns of a ScanLit row read-only against m[64..319].
+  (def- check-scan-cols? ((m &i32-vec) (rbase i64) (ccols i32-vec) (csrcs i32-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n)
-      (i32-vec-set m (ar/h-ret) 1)
+      t
       (let ((rv (i32-vec-ref m (fx+ rbase (i32-vec-ref ccols i))))
             (ev (env-src m (i32-vec-ref csrcs i))))
         (if (fx= rv ev)
-          (check-scan-cols! m rbase ccols csrcs (fx+ i 1) n)
-          (i32-vec-set m (ar/h-ret) 0)))))
+          (check-scan-cols? m rbase ccols csrcs (fx+ i 1) n)
+          nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-copy in-arena stratified grouping aggregations (count, sum, min, max)
@@ -388,24 +402,22 @@
                (s (get-or vmap vn 0)))
            (compile-agg-plan hpred hargs (fx+ i 1) n vmap tab (cons k ks) (cons s ss) gks (cons k aks) (cons s ass)))))))
 
-  ;; Compares ngk words at m[off1..] and m[off2..]; writes 1/0 to m[h-ret].
-  (def- gkeys-eq! ((m !i32-vec) (off1 i64) (off2 i64) (i i64) (ngk i64)) -> !i32-vec
+  ;; Read-only comparison of ngk words at m[off1..] and m[off2..].
+  (def- gkeys-eq? ((m &i32-vec) (off1 i64) (off2 i64) (i i64) (ngk i64)) -> bool
     (cond
-      ((fx>= i ngk) (i32-vec-set m (ar/h-ret) 1))
-      ((not (fx= (i32-vec-ref m (fx+ off1 i)) (i32-vec-ref m (fx+ off2 i))))
-       (i32-vec-set m (ar/h-ret) 0))
-      (t (gkeys-eq! m off1 off2 (fx+ i 1) ngk))))
+      ((fx>= i ngk) t)
+      ((not (fx= (i32-vec-ref m (fx+ off1 i)) (i32-vec-ref m (fx+ off2 i)))) nil)
+      (t (gkeys-eq? m off1 off2 (fx+ i 1) ngk))))
 
-  ;; Probes in-arena group hash table for key at m[384..384+ngk): writes -(gidx+1) if found else slot >= 0.
-  (def- ght-probe! ((m !i32-vec) (gdata i64) (stride i64) (ngk i64) (ght i64) (mask i64) (slot i64)) -> !i32-vec
+  ;; Read-only probe of in-arena group hash table for key at m[384..384+ngk): returns -(gidx+1) if found else slot >= 0.
+  (def- ght-probe ((m &i32-vec) (gdata i64) (stride i64) (ngk i64) (ght i64) (mask i64) (slot i64)) -> i64
     (let ((ent (i32-vec-ref m (fx+ ght slot))))
       (if (fx= ent 0)
-        (i32-vec-set m (ar/h-ret) slot)
-        (let* ((base (fx+ gdata (fx* (fx- ent 1) stride)))
-               ((m1 !i32-vec) (gkeys-eq! m base 384 0 ngk)))
-          (if (fx= (i32-vec-ref m1 (ar/h-ret)) 1)
-            (i32-vec-set m1 (ar/h-ret) (fx- 0 ent))
-            (ght-probe! m1 gdata stride ngk ght mask (fxand (fx+ slot 1) mask)))))))
+        slot
+        (let ((base (fx+ gdata (fx* (fx- ent 1) stride))))
+          (if (gkeys-eq? m base 384 0 ngk)
+            (fx- 0 ent)
+            (ght-probe m gdata stride ngk ght mask (fxand (fx+ slot 1) mask)))))))
 
   ;; Places entry ent into freshly zeroed group hash table.
   (def- ght-put-empty ((m !i32-vec) (ght i64) (mask i64) (slot i64) (ent i64)) -> !i32-vec
@@ -419,9 +431,8 @@
     (if (fx>= g gcnt)
       m
       (let* ((base (fx+ gdata (fx* g stride)))
-             ((m1 !i32-vec) (ar/hash-buf! m base ngk))
-             (slot (fxand (i32-vec-ref m1 (ar/h-ret)) mask)))
-        (ght-rehash (ght-put-empty m1 ght mask slot (fx+ g 1)) gdata stride ngk ght mask (fx+ g 1) gcnt))))
+             (slot (fxand (ar/hash-buf m base ngk) mask)))
+        (ght-rehash (ght-put-empty m ght mask slot (fx+ g 1)) gdata stride ngk ght mask (fx+ g 1) gcnt))))
 
   ;; Ensures group data slab holds at least need-g groups of width stride.
   (def- ensure-gdata ((m !i32-vec) (old-g i64) (need-g i64) (stride i64)) -> !i32-vec
@@ -519,15 +530,13 @@
           ((fx= k 3)
            (let* ((id (env-src m (i32-vec-ref asrcs ai)))
                   (cur (i32-vec-ref m p))
-                  ((m1 !i32-vec) (cmp-ids-m! m vt id cur))
-                  (nv (if (fx< (i32-vec-ref m1 (ar/h-ret)) 0) id cur)))
-             (update-group-aggs! (i32-vec-set m1 p nv) base (fx+ ai 1) nagg akinds asrcs vt)))
+                  (nv (if (fx< (cmp-ids m vt id cur) 0) id cur)))
+             (update-group-aggs! (i32-vec-set m p nv) base (fx+ ai 1) nagg akinds asrcs vt)))
           (t
            (let* ((id (env-src m (i32-vec-ref asrcs ai)))
                   (cur (i32-vec-ref m p))
-                  ((m1 !i32-vec) (cmp-ids-m! m vt id cur))
-                  (nv (if (fx> (i32-vec-ref m1 (ar/h-ret)) 0) id cur)))
-             (update-group-aggs! (i32-vec-set m1 p nv) base (fx+ ai 1) nagg akinds asrcs vt)))))))
+                  (nv (if (fx> (cmp-ids m vt id cur) 0) id cur)))
+             (update-group-aggs! (i32-vec-set m p nv) base (fx+ ai 1) nagg akinds asrcs vt)))))))
 
   ;; Records one matched body witness into the in-arena group hash table (O(1) lookup, ZERO arena copy!).
   (def- agg-record-in-arena! ((m !i32-vec) (ap AggPlan) (vt ValTable)) -> !i32-vec
@@ -539,28 +548,25 @@
              (gcnt (i32-vec-ref m (h-gcnt)))
              ((m0 !i32-vec) (write-env-srcs! m (aggplan-key-srcs ap) 0 ngk 384))
              (ght (i32-vec-ref m0 (h-ght)))
-             ((m1 !i32-vec)
+             (res
                (cond
-                 ((fx= ngk 0)
-                  (i32-vec-set m0 (ar/h-ret) (if (fx> gcnt 0) -1 0)))
+                 ((fx= ngk 0) (if (fx> gcnt 0) -1 0))
                  ((fx>= ght 0)
-                  (let* (((mh !i32-vec) (ar/hash-buf! m0 384 ngk))
-                         (h (i32-vec-ref mh (ar/h-ret)))
-                         (mask (i32-vec-ref mh (h-gmask)))
-                         (gdata (i32-vec-ref mh (h-gdata))))
-                    (ght-probe! mh gdata stride ngk ght mask (fxand h mask))))
-                 (t (i32-vec-set m0 (ar/h-ret) 0))))
-             (res (i32-vec-ref m1 (ar/h-ret))))
+                  (let ((h (ar/hash-buf m0 384 ngk))
+                        (mask (i32-vec-ref m0 (h-gmask)))
+                        (gdata (i32-vec-ref m0 (h-gdata))))
+                    (ght-probe m0 gdata stride ngk ght mask (fxand h mask))))
+                 (t 0))))
         (cond
           ((fx< res 0)
            (let* ((gidx (fx- (fx- 0 res) 1))
-                  (abase (fx+ (i32-vec-ref m1 (h-gdata)) (fx+ (fx* gidx stride) ngk))))
-             (update-group-aggs! m1 abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt)))
-          ((fx>= gcnt (i32-vec-ref m1 (ar/h-mtup)))
-           (i32-vec-set m1 (ar/h-err) (ar/err-max-tuples)))
+                  (abase (fx+ (i32-vec-ref m0 (h-gdata)) (fx+ (fx* gidx stride) ngk))))
+             (update-group-aggs! m0 abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt)))
+          ((fx>= gcnt (i32-vec-ref m0 (ar/h-mtup)))
+           (i32-vec-set m0 (ar/h-err) (ar/err-max-tuples)))
           (t
            (let* ((ncnt (fx+ gcnt 1))
-                  ((m2 !i32-vec) (ensure-gdata m1 gcnt ncnt stride)))
+                  ((m2 !i32-vec) (ensure-gdata m0 gcnt ncnt stride)))
              (if (not (fx= (i32-vec-ref m2 (ar/h-err)) 0))
                m2
                (let* ((gbase (fx+ (i32-vec-ref m2 (h-gdata)) (fx* gcnt stride)))
@@ -594,12 +600,11 @@
                   (bcols (scanlit-bind-cols sl))
                   ((m1 !i32-vec) (bind-scan-vars! m0 rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
                   (ccols (scanlit-chk-cols sl))
-                  (ncc (i32-vec-len ccols))
-                  ((m2 !i32-vec) (if (fx= ncc 0) m1 (check-scan-cols! m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc))))
-             (if (and (fx> ncc 0) (fx= (i32-vec-ref m2 (ar/h-ret)) 0))
-               (agg-scan-row! m2 (fx+ row 1) cnt d ar sl slits li nli conds negs ap vt)
-               (let (((m3 !i32-vec) (agg-scan-lits! m2 slits (fx+ li 1) nli conds negs ap vt)))
-                 (agg-scan-row! m3 (fx+ row 1) cnt d ar sl slits li nli conds negs ap vt)))))))))
+                  (ncc (i32-vec-len ccols)))
+             (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc)))
+               (agg-scan-row! m1 (fx+ row 1) cnt d ar sl slits li nli conds negs ap vt)
+               (let (((m2 !i32-vec) (agg-scan-lits! m1 slits (fx+ li 1) nli conds negs ap vt)))
+                 (agg-scan-row! m2 (fx+ row 1) cnt d ar sl slits li nli conds negs ap vt)))))))))
 
   ;; Dispatches ScanLit li in place on m !i32-vec, or checks filters/negs and updates group table.
   (def- agg-scan-lits! ((m !i32-vec) (slits (vec ScanLit)) (li i64) (nli i64)
@@ -607,13 +612,10 @@
     (cond
       ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
       ((fx>= li nli)
-       (let* (((m1 !i32-vec) (agg-conds-ok! m conds 0 (vec-len conds) vt)))
-         (if (fx= (i32-vec-ref m1 (ar/h-ret)) 0)
-           m1
-           (let* (((m2 !i32-vec) (agg-negs-ok! m1 negs 0 (vec-len negs))))
-             (if (fx= (i32-vec-ref m2 (ar/h-ret)) 0)
-               m2
-               (agg-record-in-arena! m2 ap vt))))))
+       (if (and (agg-conds-ok? m conds 0 (vec-len conds) vt)
+                (agg-negs-ok? m negs 0 (vec-len negs)))
+         (agg-record-in-arena! m ap vt)
+         m))
       (t
        (let* ((sl (vec-ref slits li))
               (d (ar/rdesc m (scanlit-pred-id sl)))
@@ -736,12 +738,11 @@
                   (bcols (scanlit-bind-cols sl))
                   ((m1 !i32-vec) (bind-scan-vars! m0 rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
                   (ccols (scanlit-chk-cols sl))
-                  (ncc (i32-vec-len ccols))
-                  ((m2 !i32-vec) (if (fx= ncc 0) m1 (check-scan-cols! m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc))))
-             (if (and (fx> ncc 0) (fx= (i32-vec-ref m2 (ar/h-ret)) 0))
-               (naive-scan-row! m2 (fx+ row 1) cnt d ar sl slits li nli conds negs hsrcs vt)
-               (let (((m3 !i32-vec) (naive-scan-lits! m2 slits (fx+ li 1) nli conds negs hsrcs vt)))
-                 (naive-scan-row! m3 (fx+ row 1) cnt d ar sl slits li nli conds negs hsrcs vt)))))))))
+                  (ncc (i32-vec-len ccols)))
+             (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc)))
+               (naive-scan-row! m1 (fx+ row 1) cnt d ar sl slits li nli conds negs hsrcs vt)
+               (let (((m2 !i32-vec) (naive-scan-lits! m1 slits (fx+ li 1) nli conds negs hsrcs vt)))
+                 (naive-scan-row! m2 (fx+ row 1) cnt d ar sl slits li nli conds negs hsrcs vt)))))))))
 
   ;; Dispatches naive literal li, or pushes projected head tuple into the temp slab.
   (def- naive-scan-lits! ((m !i32-vec) (slits (vec ScanLit)) (li i64) (nli i64)
@@ -749,15 +750,12 @@
     (cond
       ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
       ((fx>= li nli)
-       (let* (((m1 !i32-vec) (agg-conds-ok! m conds 0 (vec-len conds) vt)))
-         (if (fx= (i32-vec-ref m1 (ar/h-ret)) 0)
-           m1
-           (let* (((m2 !i32-vec) (agg-negs-ok! m1 negs 0 (vec-len negs))))
-             (if (fx= (i32-vec-ref m2 (ar/h-ret)) 0)
-               m2
-               (let* ((har (i32-vec-len hsrcs))
-                      ((m3 !i32-vec) (write-env-srcs! m2 hsrcs 0 har 320)))
-                 (naive-buf-push! m3 har)))))))
+       (if (and (agg-conds-ok? m conds 0 (vec-len conds) vt)
+                (agg-negs-ok? m negs 0 (vec-len negs)))
+         (let* ((har (i32-vec-len hsrcs))
+                ((m1 !i32-vec) (write-env-srcs! m hsrcs 0 har 320)))
+           (naive-buf-push! m1 har))
+         m))
       (t
        (let* ((sl (vec-ref slits li))
               (d (ar/rdesc m (scanlit-pred-id sl)))

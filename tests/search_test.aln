@@ -590,10 +590,83 @@
 (def- rep-f32v-list ((v f32-vec) (n i64) (acc (list f32-vec))) -> (list f32-vec)
   (if (fx<= n 0) acc (rep-f32v-list v (fx- n 1) (cons v acc))))
 
-;; Verifies M5 lane caps, M6 hybrid-query k=1100 on 5k docs, L1 k1<=1e6, L3 max-d<0, and L4 negative HNSW seed.
+;; Builds a synthetic space-separated string of n distinct tokens with prefix pfx starting at i.
+(def- gen-tok-line ((pfx str) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (gen-tok-line pfx (fx+ i 1) end (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb pfx) (str i)) " "))))
+
+;; Builds n mixed ASCII + Unicode docs exercising 1..3 B, 4..8 B, >8 B tokens, rehash > 60% load, and >256-tok docs.
+(def- gen-fastpath-docs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((d (cond
+               ((fx= i 0)
+                (cat "A x1 abcd term0123 superlongtokenalpha café " (gen-tok-line "bigw" 0 310 (strbuf-new 2400)) "bigw10 bigw11 bigw10"))
+               ((fx= i 1)
+                (cat "a X1 ABCD TERM0123 SUPERLONGTOKENALPHA " (gen-tok-line "rehashk" 0 700 (strbuf-new 7000))))
+               ((fx= (fxand i 3) 0)
+                (cat "A abcd term0123 term0123 superlongtokenalpha w" (str (fxmod i 17))))
+               ((fx= (fxand i 3) 1)
+                (cat "x1 term0123 café w" (str (fxmod i 17)) " w" (str (fxmod (fx+ i 3) 17))))
+               (t
+                (cat "abcd w" (str (fxmod i 17)) " rarehit" (str (fxmod i 11)))))))
+      (gen-fastpath-docs (fx+ i 1) n (cons d acc)))))
+
+;; Filters Bm25Hit list to even doc-ids and takes at most n hits.
+(def- filter-even-hits ((xs (list bm25/Bm25Hit)) (n i64) (acc (list bm25/Bm25Hit))) -> (list bm25/Bm25Hit)
+  (cond
+    ((or (null xs) (fx<= n 0)) (reverse acc))
+    ((fx= (fxand (bm25/bm25hit-id (car xs)) 1) 0)
+     (filter-even-hits (cdr xs) (fx- n 1) (cons (car xs) acc)))
+    (t (filter-even-hits (cdr xs) n acc))))
+
+;; Verifies 2-term BMW == Exhaustive across unfiltered (k=1, k=5) and filtered (even doc-id, k=10) queries.
+(def- check-bmw2-parity? ((idx bm25/Bm25Index) (qs (list str))) -> bool
+  (if (null qs)
+    t
+    (let* ((q (car qs))
+           (ev (lambda ((d i64)) -> bool (fx= (fxand d 1) 0)))
+           (ok1 (match (bm25/bm25-search-bmw idx q 1)
+                  ((res/Ok b) (match (bm25/bm25-search-exhaustive idx q 1) ((res/Ok e) (bm25-hits-eq? b e)) (_ nil)))
+                  (_ nil)))
+           (ok5 (match (bm25/bm25-search-bmw idx q 5)
+                  ((res/Ok b) (match (bm25/bm25-search-exhaustive idx q 5) ((res/Ok e) (bm25-hits-eq? b e)) (_ nil)))
+                  (_ nil)))
+           (okf (match (bm25/bm25-search-filter idx q 10 ev)
+                  ((res/Ok b)
+                   (match (bm25/bm25-search-exhaustive idx q 180)
+                     ((res/Ok e) (bm25-hits-eq? b (filter-even-hits e 10 nil)))
+                     (_ nil)))
+                  (_ nil))))
+      (and ok1 ok5 okf (check-bmw2-parity? idx (cdr qs))))))
+
+;; Regression test for SWAR hash-short, rehash across ASCII/Unicode, >256-tok work buffer, high-tf positions, and BMW2.
+(def- test-bm25-fastpath-regressions? () -> bool
+  (let ((docs (apply vec (gen-fastpath-docs 0 180 nil))))
+    (match (bm25/bm25-build docs)
+      ((res/Err _e) nil)
+      ((res/Ok idx)
+       (let* ((tid-a (bm25/bm25-lookup-term idx "a"))
+              (tid-x1 (bm25/bm25-lookup-term idx "x1"))
+              (tid-long (bm25/bm25-lookup-term idx "superlongtokenalpha"))
+              (tid-uni (bm25/bm25-lookup-term idx "café"))
+              (tid-rehash (bm25/bm25-lookup-term idx "rehashk699"))
+              (vocab-ok (and (fx>= tid-a 0) (fx>= tid-x1 0) (fx>= tid-long 0) (fx>= tid-uni 0) (fx>= tid-rehash 0)
+                             (fx= (bm25/bm25-term-df idx tid-rehash) 1)
+                             (fx> (bm25/bm25index-num-terms idx) 1000)))
+              (phr-ok (match (bm25/bm25-search-phrase idx "bigw10 bigw11 bigw10" 5)
+                        ((res/Ok hs) (and (fx= (len hs) 1) (fx= (bm25/bm25hit-id (car hs)) 0)))
+                        (_ nil)))
+              (qs (list "a abcd" "term0123 superlongtokenalpha" "rehashk699 term0123"
+                        "term0123 term0123 x1" "w0 w3" "rarehit2 abcd" "café a")))
+         (and vocab-ok phr-ok (check-bmw2-parity? idx qs)))))))
+
+;; Verifies M5 lane caps, M6 hybrid-query k=1100 on 5k docs, L1 k1<=1e6, L3 max-d<0, L4 seed, and BM25 fastpaths.
 (def- test-review-regressions? () -> bool
   (let* (;; C1
          (c1-ok (test-c1-bmw-past-2m-blocks?))
+         (fp-ok (test-bm25-fastpath-regressions?))
          ;; M5: sanitize-limits caps max-postings so 3*max-postings <= i32-vec-limit, grow-cap-clamped stays in bounds
          (lim-hi (lim/sanitize-limits
                    (lim/make-searchlimits 67108864 16777216 16777216 134217720 134217720 65536 256 4096 128 32 4096)))
@@ -634,7 +707,49 @@
                       (match (hnsw/hnsw-decode w)
                         ((res/Ok hd) (fx= (hnsw/hnswconfig-seed (hnsw/hnswindex-cfg hd)) -7))
                         (_ nil))))))))
-    (and c1-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
+    (and c1-ok fp-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
+
+;; Builds a space-separated query string containing n distinct tokens "q0 q1 ... q{n-1}".
+(def- build-qterms ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (build-qterms (fx+ i 1) n (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 32) sb) (cat "q" (str i))))))
+
+;; Verifies 256-term BMW parity, exact blk-max-score for tf>=2, and multi-doc >256-token lwork reuse + growth.
+(def- test-bm25-audit-regressions? () -> bool
+  (let* ((q256 (build-qterms 0 256 (strbuf-new 2048)))
+         (q256-ok (match (bm25/bm25-build (vec q256 (cat q256 " extra") "q0 q255"))
+                    ((res/Err _) nil)
+                    ((res/Ok idx)
+                     (match (bm25/bm25-search-bmw idx q256 3)
+                       ((res/Ok hb)
+                        (match (bm25/bm25-search-exhaustive idx q256 3)
+                          ((res/Ok he) (and (fx= (len hb) 3) (bm25-hits-eq? hb he)))
+                          (_ nil)))
+                       (_ nil)))))
+         (bmax-ok (match (bm25/bm25-build (vec "x x x x x x x y y" "y y y" "z"))
+                    ((res/Err _) nil)
+                    ((res/Ok idx)
+                     (let* ((tid (bm25/bm25-lookup-term idx "x"))
+                            (bo (bcore/bm25index-term-blk-off idx))
+                            (bms (bcore/bm25index-blk-max-score idx))
+                            (b0 (i32-vec-ref bo tid))
+                            (ub (f64-vec-ref bms b0)))
+                       (match (bm25/bm25-score-doc idx "x" 0)
+                         ((res/Ok sc) (or (f64> ub sc) (f64= ub sc)))
+                         (_ nil))))))
+         (d300 (build-qterms 0 300 (strbuf-new 2400)))
+         (d600 (build-qterms 0 600 (strbuf-new 4800)))
+         (lwork-ok (match (bm25/bm25-build (vec d300 "q0 q1" (cat d300 " q0") d600 (cat d600 " q0 q599")))
+                     ((res/Err _) nil)
+                     ((res/Ok idx)
+                      (match (bm25/bm25-search-phrase idx "q0 q1" 5)
+                        ((res/Ok ph)
+                         (and (fx= (bcore/bm25index-num-docs idx) 5)
+                              (fx= (bcore/bm25index-num-terms idx) 600)
+                              (fx= (len ph) 5)))
+                        (_ nil))))))
+    (and q256-ok bmax-ok lwork-ok)))
 
 ;; ---------------------------------------------------------------------------
 ;; Full 10,000 x 128d HNSW Recall@10 >= 0.97 Gate (Cosine, IP, L2) + Bit-Exact Digest
@@ -668,6 +783,7 @@
     ((not (test-bm25-features?)) "FAIL: bm25 features")
     ((not (test-hybrid-search?)) "FAIL: hybrid search")
     ((not (test-review-regressions?)) "FAIL: adversarial review regressions (C1/M5/M6/L1/L3/L4)")
+    ((not (test-bm25-audit-regressions?)) "FAIL: bm25 256-term and exact blk-max-score regressions")
     (t
      (match (test-hnsw-core?)
        ((res/Err e) (cat "FAIL: hnsw core: " e))
