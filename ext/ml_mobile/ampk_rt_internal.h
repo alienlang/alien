@@ -253,7 +253,9 @@ static inline uint8_t *ampk_view_buf_row(const ampk_model *m, uint32_t vid, uint
 
 /* Text STEP executor & shared op helpers (ampk_ops_text.c). */
 void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out);
+void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);
 void ampk_dot_f16_f32_mt(const uint8_t *w_f16, const float *const *x_ptrs, size_t m, size_t n, float *out);
+void ampk_dot_f16_f32_4x3(const uint8_t *w_base, size_t w_stride, const float *const x_ptrs[3], size_t n, float out[12]);
 void ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, size_t m, size_t n, float *out);
 int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
