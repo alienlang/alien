@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -471,6 +471,14 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -1686,6 +1694,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+// local
+[[nodiscard]] AlVal xa_be_x64_nhr_union_nogc(auto ks, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_be_x64_nhr_union_nogc(al_tail(ks), al_put(acc, al_head(ks), true));
+  }
+}
+
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 [[nodiscard]] AlVal xa_be_x64_compile_fn_legalized(auto air_l_fn0, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target0, auto sv_m, auto td, auto nogc_fns, auto nhr_ctx, auto ipra_m) {
   if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf")) &&
@@ -1756,7 +1774,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (!al_truthy(is_nhr)) {
         return nogc_fns;
       } else if (al_is_null(nogc_fns)) {
-        return al_put(AlMap{}, fn0_name, true);
+        if (al_truthy(xa_cmod_map_p(nhr_tag))) {
+          return nhr_tag;
+        } else {
+          return al_put(AlMap{}, fn0_name, true);
+        }
+      } else if (al_truthy(xa_cmod_map_p(nhr_tag))) {
+        return xa_be_x64_nhr_union_nogc(al_map_keys(nhr_tag), nogc_fns);
       } else if (al_has(nogc_fns, fn0_name)) {
         return nogc_fns;
       } else {

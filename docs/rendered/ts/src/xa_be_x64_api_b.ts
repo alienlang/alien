@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1075,6 +1075,16 @@ export function xaBeX64CompileFnRaSvTdIpra(airLFn0: unknown, fnLblMap: unknown, 
   return xaBeX64CompileFnLegalized(xaBeX64LegalizeFpx(airLFn0, p, al_bool((!(rt === null)))), fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx, ipraM);
 }
 
+/** Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`. */
+// local
+function xaBeX64NhrUnionNogc(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaBeX64NhrUnionNogc(tail(ks), mapPut(acc, head(ks), true));
+  }
+}
+
 /** Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first. */
 export function xaBeX64CompileFnLegalized(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target0: unknown, svM: unknown, td: unknown, nogcFns: unknown, nhrCtx: unknown, ipraM: unknown): unknown {
   if ((al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf")) &&
@@ -1110,7 +1120,7 @@ export function xaBeX64CompileFnLegalized(airLFn0: unknown, fnLblMap: unknown, d
         : null
     );
     const target = (al_truthy(isNhr) ? ((nhrTgt === null) ? xaAirRaTargetX64ForNhr(target0) : nhrTgt) : target0);
-    const effNogc = ((!al_truthy(isNhr)) ? nogcFns : ((nogcFns === null) ? mapPut(new Map(), fn0Name, true) : (nogcFns.has(fn0Name) ? nogcFns : mapPut(nogcFns, fn0Name, true))));
+    const effNogc = ((!al_truthy(isNhr)) ? nogcFns : ((nogcFns === null) ? (al_truthy(xaCmodMapP(nhrTag)) ? nhrTag : mapPut(new Map(), fn0Name, true)) : (al_truthy(xaCmodMapP(nhrTag)) ? xaBeX64NhrUnionNogc(mapKeys(nhrTag), nogcFns) : (nogcFns.has(fn0Name) ? nogcFns : mapPut(nogcFns, fn0Name, true)))));
     const rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM);
     const airLFn = nth(0n, rm);
     const mirRes = nth(1n, rm);

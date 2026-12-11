@@ -585,6 +585,10 @@
     (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
       fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)))
 
+;; Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+(def- xa-be-x64-nhr-union-nogc (ks acc)
+  (if (null ks) acc (xa-be-x64-nhr-union-nogc (cdr ks) (put acc (car ks) t))))
+
 ;; Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 (def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
   (cond
@@ -605,7 +609,8 @@
                    target0))
          (eff-nogc (cond
                      ((not is-nhr) nogc-fns)
-                     ((null nogc-fns) (put (map) fn0-name t))
+                     ((null nogc-fns) (if (xa-cmod-map-p nhr-tag) nhr-tag (put (map) fn0-name t)))
+                     ((xa-cmod-map-p nhr-tag) (xa-be-x64-nhr-union-nogc (map-keys nhr-tag) nogc-fns))
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
          (rm (xa-be-x64-ra-remat-ipra air-l-fn0 fast-ra-p check-p target eff-nogc ipra-m))
