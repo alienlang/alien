@@ -50,6 +50,10 @@ extern int64_t     amm_native_decode_region(const void *in_ptr, int64_t in_len,
 extern int64_t     amm_native_extract_meta(const void *in_ptr, int64_t in_len,
                                            void *meta_alloc_ctx, void *lens_ptr,
                                            void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_decode_thumbnail(const void *in_ptr, int64_t in_len,
+                                               int64_t max_w, int64_t max_h,
+                                               const void *limits_ptr, void *alloc_ctx,
+                                               void *meta_ptr, void *err_ptr, int64_t err_cap);
 #endif
 
 #define AMM_MAX_SPAN_BYTES  UINT64_C(268435456) /* 256 MiB */
@@ -73,7 +77,8 @@ typedef enum AmmCmdKind {
     AMM_CMD_STOP = 5,
     AMM_CMD_PROBE = 6,
     AMM_CMD_DECODE_REGION = 7,
-    AMM_CMD_EXTRACT_META = 8
+    AMM_CMD_EXTRACT_META = 8,
+    AMM_CMD_DECODE_THUMBNAIL = 9
 } AmmCmdKind;
 
 typedef struct AmmAllocCtx {
@@ -478,6 +483,16 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
         }
         if (raw_rc == 1) {
             raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
+        }
+        break;
+    case AMM_CMD_DECODE_THUMBNAIL:
+        raw_rc = amm_native_decode_thumbnail(req->in_ptr, (int64_t)req->in_len,
+                                             (int64_t)req->w, (int64_t)req->h,
+                                             req->limits_wire, &req->alloc_ctx, req->meta_wire,
+                                             req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
         }
         break;
 #endif
@@ -1221,6 +1236,101 @@ AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_
     out->pixel_format = pfmt;
     out->orientation = 1u;
     out->orientation_applied = 0u;
+    return AMM_OK;
+#endif
+}
+
+AmmError amm_decode_thumbnail(const uint8_t *data, size_t len, uint32_t max_w, uint32_t max_h,
+                              const AmmLimits *limits, AmmImage *out) {
+    /* Step 1: validate out without mutating out. */
+    if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmImage) || out->data != NULL) {
+        amm_set_tls_err("amm: out must be non-NULL, initialized, with out->data == NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)len;
+    (void)max_w;
+    (void)max_h;
+    (void)limits;
+    amm_set_tls_err("amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    /* Step 3: validate max_w/max_h and non-overlapping spans without mutating out. */
+    if (max_w == 0u || max_h == 0u || max_w > 65535u || max_h > 65535u) {
+        amm_set_tls_err("amm: invalid decode_thumbnail max dimensions");
+        return AMM_ERR_INVALID_ARG;
+    }
+    size_t lim_span = 0u;
+    if (limits != NULL) {
+        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
+                       ? sizeof(AmmLimits)
+                       : sizeof(uint32_t);
+    }
+    if ((data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) ||
+        (limits != NULL && amm_spans_overlap(limits, lim_span, out, sizeof(*out)))) {
+        amm_set_tls_err("amm: overlapping decode_thumbnail arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 4: validate limits without mutating out. */
+    AmmLimits eff;
+    uint8_t lwire[56];
+    if (!amm_load_and_pack_limits(limits, &eff, lwire)) {
+        amm_set_tls_err("amm: invalid AmmLimits");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 5: validate raw input span (<= 256 MiB) and effective input cap (<= 64 MiB) without mutating out. */
+    if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: invalid decode_thumbnail input span");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t eff_max_input = ((uint64_t)eff.max_input_bytes < AMM_W12_INPUT_CAP)
+                                 ? (uint64_t)eff.max_input_bytes
+                                 : AMM_W12_INPUT_CAP;
+    if ((uint64_t)len > eff_max_input) {
+        amm_set_tls_err("amm: input exceeds effective max_input_bytes");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    /* Step 6: submit to worker thread. */
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_DECODE_THUMBNAIL;
+    req.in_ptr = data;
+    req.in_len = len;
+    req.w = max_w;
+    req.h = max_h;
+    memcpy(req.limits_wire, lwire, sizeof(lwire));
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        /* Step 7: reset out to initialized-empty preserving struct_size. */
+        amm_image_init(out);
+        return rc;
+    }
+
+    uint32_t w = amm_load_u32_le(req.meta_wire + 0);
+    uint32_t h = amm_load_u32_le(req.meta_wire + 4);
+    uint32_t ch = amm_load_u32_le(req.meta_wire + 8);
+    uint32_t pfmt = amm_load_u32_le(req.meta_wire + 12);
+    uint32_t ori_word = amm_load_u32_le(req.meta_wire + 16);
+    uint32_t olen = amm_load_u32_le(req.meta_wire + 20);
+    if (req.alloc_ctx.buf == NULL || (size_t)olen != req.alloc_ctx.len) {
+        free(req.alloc_ctx.buf);
+        amm_image_init(out);
+        amm_latch_trapped();
+        amm_set_tls_err("amm: internal decode_thumbnail output length mismatch");
+        return AMM_ERR_TRAPPED;
+    }
+
+    out->data = req.alloc_ctx.buf;
+    out->len = (size_t)olen;
+    out->width = w;
+    out->height = h;
+    out->channels = (uint8_t)ch;
+    out->pixel_format = pfmt;
+    out->orientation = (uint8_t)(ori_word & 0xFFu);
+    out->orientation_applied = (uint8_t)((ori_word >> 8) & 0xFFu);
     return AMM_OK;
 #endif
 }

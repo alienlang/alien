@@ -2,7 +2,7 @@
  * Alien Mobile Media Web / Wasm32 SDK (Wave 12).
  *
  * - Zero host imports verified on WebAssembly.Module.imports(mod).
- * - Exact 20-export (decode-only) or 25-export (full) allowlist verified.
+ * - Exact 20-export (decode-only), legacy 25-export (W12 full), or 26-export (W13 full) allowlist verified.
  * - Calls alien_lib_init() once at startup.
  * - Pre-allocates fixed 16 MiB input + 16 MiB output + metadata exchange buffers once via alien_wasm_alloc.
  * - Normalizes all i32 pointers with >>> 0 and reacquires views over exports.memory.buffer after every Wasm call.
@@ -98,13 +98,18 @@ export const DECODE_EXPORTS = Object.freeze([
   'amm_wasm_last_error_copy',
 ]);
 
-export const FULL_EXPORTS = Object.freeze([
+export const FULL_W12_EXPORTS = Object.freeze([
   ...DECODE_EXPORTS,
   'amm_wasm_encode',
   'amm_wasm_camera_grade',
   'amm_wasm_probe',
   'amm_wasm_decode_region',
   'amm_wasm_extract_meta',
+]);
+
+export const FULL_EXPORTS = Object.freeze([
+  ...FULL_W12_EXPORTS,
+  'amm_wasm_decode_thumbnail',
 ]);
 
 export class AlienMediaError extends Error {
@@ -168,6 +173,7 @@ export function encodeWireLimits(limits = {}) {
 function verifyExactExports(mod, expectedProfile) {
   const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
   const decodeSet = [...DECODE_EXPORTS].sort();
+  const fullW12Set = [...FULL_W12_EXPORTS].sort();
   const fullSet = [...FULL_EXPORTS].sort();
   const matches = (target) =>
     actual.length === target.length && actual.every((name, idx) => name === target[idx]);
@@ -182,19 +188,19 @@ function verifyExactExports(mod, expectedProfile) {
     return 0;
   }
   if (expectedProfile === 1) {
-    if (!matches(fullSet)) {
+    if (!matches(fullSet) && !matches(fullW12Set)) {
       throw new AlienMediaError(
         AMM_ERR_INVALID_ARG,
-        `full wasm export allowlist mismatch (got ${actual.length}, expected ${fullSet.length})`,
+        `full wasm export allowlist mismatch (got ${actual.length}, expected 25 or 26)`,
       );
     }
     return 1;
   }
   if (matches(decodeSet)) return 0;
-  if (matches(fullSet)) return 1;
+  if (matches(fullSet) || matches(fullW12Set)) return 1;
   throw new AlienMediaError(
     AMM_ERR_INVALID_ARG,
-    `wasm export allowlist mismatch (got ${actual.length} exports; expected 20 decode or 25 full)`,
+    `wasm export allowlist mismatch (got ${actual.length} exports; expected 20 decode, 25 W12 full, or 26 W13 full)`,
   );
 }
 
@@ -274,6 +280,7 @@ export class AlienMediaWasm {
     this._instance = inst;
     this._exports = e;
     this._profileLevel = profileLevel;
+    this._hasThumbnail = typeof e.amm_wasm_decode_thumbnail === 'function';
     this._inPtr = inPtr;
     this._inCap = inCap;
     this._outPtr = outPtr;
@@ -754,6 +761,115 @@ export class AlienMediaWasm {
         this._poison(`amm: decodeRegion output length ${outLen} exceeds cap ${useCap}`);
       }
       this._checkSpan(usePtr, outLen, 'decodeRegion output');
+      const pixels = new Uint8Array(this._exports.memory.buffer, usePtr, outLen).slice();
+      return {
+        pixels,
+        width,
+        height,
+        channels,
+        pixelFormat,
+        orientation,
+        orientationApplied,
+      };
+    } finally {
+      if (tmpPtr && this._exports && !this._trapped) {
+        this._exports.alien_wasm_free(tmpPtr, tmpCap);
+      }
+    }
+  }
+
+  /**
+   * Decodes an aspect-preserving, no-upscale thumbnail fitting within (maxW, maxH) (W13 full profile).
+   * Automatically retries once with an exact-sized temporary buffer on size-discovery -AMM_ERR_LIMIT_EXCEEDED.
+   * @param {Uint8Array} data
+   * @param {number} maxW
+   * @param {number} maxH
+   * @param {{ autoOrient?: boolean }} [options]
+   */
+  decodeThumbnail(data, maxW, maxH, options = {}) {
+    this._ensureAlive();
+    if (this._profileLevel < 1 || !this._hasThumbnail) {
+      throw new AlienMediaError(AMM_ERR_PROFILE_DISABLED, 'amm: decodeThumbnail requires W13 full profile');
+    }
+    if (!(data instanceof Uint8Array) || data.byteLength === 0) {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: data must be non-empty Uint8Array');
+    }
+    if (data.byteLength > this._inCap) {
+      throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
+    }
+    const mw = validateU32(maxW, 1, 65535, 'maxW');
+    const mh = validateU32(maxH, 1, 65535, 'maxH');
+    const autoOrient = options && options.autoOrient !== undefined ? Boolean(options.autoOrient) : true;
+    const flagsBig = autoOrient ? 1n : 0n;
+    const inLenBig = BigInt(data.byteLength);
+    const mwBig = BigInt(mw);
+    const mhBig = BigInt(mh);
+    new Uint8Array(this._exports.memory.buffer, this._inPtr, data.byteLength).set(data);
+
+    let usePtr = this._outPtr;
+    let useCap = this._outCap;
+    let tmpPtr = 0;
+    let tmpCap = 0;
+    try {
+      let rc = Number(
+        this._callGuarded((e) =>
+          e.amm_wasm_decode_thumbnail(
+            this._inPtr,
+            inLenBig,
+            mwBig,
+            mhBig,
+            flagsBig,
+            usePtr,
+            BigInt(useCap),
+            this._metaPtr,
+          ),
+        ),
+      );
+      if (rc === -AMM_ERR_LIMIT_EXCEEDED) {
+        this._checkSpan(this._metaPtr, 32, 'decodeThumbnail size-discovery');
+        const dvNeed = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
+        const needBytes = dvNeed.getUint32(24, true);
+        if (needBytes > useCap && needBytes <= WASM_EXCHANGE_MAX_BYTES) {
+          tmpPtr = this._allocGuarded(needBytes);
+          if (!tmpPtr) {
+            throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate decodeThumbnail buffer');
+          }
+          tmpCap = needBytes;
+          usePtr = tmpPtr;
+          useCap = needBytes;
+          rc = Number(
+            this._callGuarded((e) =>
+              e.amm_wasm_decode_thumbnail(
+                this._inPtr,
+                inLenBig,
+                mwBig,
+                mhBig,
+                flagsBig,
+                usePtr,
+                BigInt(useCap),
+                this._metaPtr,
+              ),
+            ),
+          );
+        }
+      }
+      this._checkErrCode(rc, 'decodeThumbnail');
+      if (rc !== 1) {
+        this._poison(`amm: decodeThumbnail returned unexpected status ${rc}`);
+      }
+      this._checkSpan(this._metaPtr, 32, 'decodeThumbnail metadata');
+      const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
+      const width = dv.getUint32(0, true);
+      const height = dv.getUint32(4, true);
+      const channels = dv.getUint32(8, true);
+      const pixelFormat = dv.getUint32(12, true);
+      const orientation = dv.getUint32(16, true);
+      const orientationApplied = dv.getUint32(20, true) !== 0;
+      const outLen = dv.getUint32(24, true);
+      if (outLen > useCap) {
+        this._poison(`amm: decodeThumbnail output length ${outLen} exceeds cap ${useCap}`);
+      }
+      this._checkSpan(usePtr, outLen, 'decodeThumbnail output');
       const pixels = new Uint8Array(this._exports.memory.buffer, usePtr, outLen).slice();
       return {
         pixels,

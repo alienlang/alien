@@ -2,7 +2,7 @@
 
 (module webp_pixels
   (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
-          decode-pixels-owned-budget
+          decode-pixels-owned-budget decode-pixels-owned-budget-capped
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
@@ -1166,16 +1166,18 @@
            ((v3 !i32-vec) (i32-vec-set v2 3 (fxand rw 2147483647))))
       (i32-vec-set v3 4 (fxshr rw 31))))
 
-  ;; Phase 1 validation & group parsing under dual (rem-lut, rem-work) budgets (Stage 1 + Stage 2).
+  ;; Phase 1 validation & group parsing under dual (rem-lut, rem-work) budgets and explicit max-groups cap (<= 4096).
   ;; Trailer layout: [status, next-bit, rem-lut, rw-lo, rw-hi] in the final 5 slots.
   (def- with-meta-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (shift i64) (meta i32-vec)
-                                (count i64) (cache i64) (limit i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+                                (count i64) (cache i64) (limit i64) (max-groups i64)
+                                (rem-lut i64) (rem-work i64)) -> !i32-vec
     (let* ((cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
            (atot (fx+ 1088 cache-size))
            (group-build (fx+ (fx* 40 atot) 4096))
-           (stage1 (fx* count group-build)))
+           (stage1 (fx* count group-build))
+           (gcap (if (fx< max-groups 4096) max-groups 4096)))
       (cond
-        ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in p)))
+        ((or (fx< gcap 1) (fx> count limit) (fx> count gcap) (fx> (fx* count 20) (h/span-bits in p)))
          (err-trailer-budget -5 rem-lut rem-work))
         ((fx> stage1 rem-work)
          (err-trailer-budget -22 rem-lut 0))
@@ -1195,20 +1197,21 @@
                      ((o1 !i32-vec) (i32-vec-set o0 (fx+ tbase 3) (fxand rw2 2147483647))))
                 (i32-vec-set o1 (fx+ tbase 4) (fxshr rw2 31))))))))))
 
-  ;; Decodes optional entropy sub-image threading both rem-lut and rem-work before reading groups.
+  ;; Decodes optional entropy sub-image threading rem-lut, rem-work, and max-groups cap before reading groups.
   (def- decode-model-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (cache i64)
-                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+                                   (limit i64) (max-groups i64) (max-pixels i64) (rem-lut i64)
+                                   (rem-work i64)) -> !i32-vec
     (let* ((flag (if main (h/read-bits in p 1) 0)) (q (if main (fx+ p 1) p)))
       (cond
         ((fx< flag 0) (err-trailer-budget -3 rem-lut rem-work))
-        ((fx= flag 0) (with-meta-owned-budget in q w height 0 (i32-vec-make 0 0) 1 cache limit rem-lut rem-work))
+        ((fx= flag 0) (with-meta-owned-budget in q w height 0 (i32-vec-make 0 0) 1 cache limit max-groups rem-lut rem-work))
         (t (let ((shift (h/read-bits in q 3)))
              (if (fx< shift 0)
                (err-trailer-budget -4 rem-lut rem-work)
                (let* ((bits (fx+ shift 2))
                       (ew (ceil-shift w bits))
                       (eh (ceil-shift height bits))
-                      (epix (decode-pixels-owned-budget in (fx+ q 3) ew eh nil limit max-pixels rem-lut rem-work))
+                      (epix (decode-pixels-owned-budget-capped in (fx+ q 3) ew eh nil limit max-groups max-pixels rem-lut rem-work))
                       (elen (i32-vec-len epix))
                       (est (i32-vec-ref epix (fx- elen 5)))
                       (enext (i32-vec-ref epix (fx- elen 4)))
@@ -1217,12 +1220,13 @@
                  (if (fx< est 0)
                    (err-trailer-budget est erem erw)
                    (let ((count (fx+ 1 (max-id epix 0 (fx* ew eh) 0))))
-                     (with-meta-owned-budget in enext w height bits epix count cache limit erem erw))))))))))
+                     (with-meta-owned-budget in enext w height bits epix count cache limit max-groups erem erw))))))))))
 
-  ;; Dual-budget pixel decoder threading Wave 7's rem-lut (<= 8,388,608) and animation rem-work (<= 1<<36).
+  ;; Dual-budget pixel decoder with explicit max-groups cap (clamped <= 4096) for bounded-RAM region decode.
   ;; Final 5 slots hold [status, next-bit, rem-lut, rem-work-lo31, rem-work-hi].
-  (def decode-pixels-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
-                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+  (def decode-pixels-owned-budget-capped ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                                          (limit i64) (max-groups i64) (max-pixels i64)
+                                          (rem-lut i64) (rem-work i64)) -> !i32-vec
     (let ((end (h/bitinput-end in)))
       (cond
         ((fx< rem-lut 0) (err-trailer-budget -6 0 rem-work))
@@ -1234,11 +1238,17 @@
         (t (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
              (cond
                ((fx< flag 0) (err-trailer-budget -1 rem-lut rem-work))
-               ((fx= flag 0) (decode-model-owned-budget in q w height main 0 limit max-pixels rem-lut rem-work))
+               ((fx= flag 0) (decode-model-owned-budget in q w height main 0 limit max-groups max-pixels rem-lut rem-work))
                (t (let ((cache (h/read-bits in q 4)))
                     (if (or (fx< cache 1) (fx> cache 11))
                       (err-trailer-budget -2 rem-lut rem-work)
-                      (decode-model-owned-budget in (fx+ q 4) w height main cache limit max-pixels rem-lut rem-work))))))))))
+                      (decode-model-owned-budget in (fx+ q 4) w height main cache limit max-groups max-pixels rem-lut rem-work))))))))))
+
+  ;; Dual-budget pixel decoder threading Wave 7's rem-lut (<= 8,388,608) and animation rem-work (<= 1<<36),
+  ;; defaulting max-groups to 4096.
+  (def decode-pixels-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (decode-pixels-owned-budget-capped in p w height main limit 4096 max-pixels rem-lut rem-work))
 
   ;; Reads an image without transforms under legacy 8,388,608-pixel default limit.
   (def decode-pixels ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64)) -> (res/Result Pixels str)
