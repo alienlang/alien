@@ -9,7 +9,7 @@
     md-to-wire md-decode pairs-to-map grpc-content-type-p
     GsReqHdrs make-gsreqhdrs gsreqhdrs-err gsreqhdrs-pseudo gsreqhdrs-headers
     GsFlood gs-flood-new gs-flood-ctl gs-flood-open gs-flood-reset
-    gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len
+    gs-parse-hdrs gs-req-hdrs gs-hdr-clen gs-hpack-decode strip-headers strip-data chunks-len
     header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok)
   (import acr_h2 :as h2)
   (import http1_lex :as h1x)
@@ -433,6 +433,10 @@
   ;; Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
   (def- gs-parse-clen ((v str)) -> i64
     (if (fx= (len v) 0) -1 (parse-digits v 0 (len v) 0)))
+
+  ;; Declared request content-length from validated headers, or -1 when absent.
+  (def gs-hdr-clen ((hs (map str str))) -> i64
+    (if (has hs "content-length") (gs-parse-clen (get hs "content-length")) -1))
 
   ;; True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
   (def- pseudo-path-ok ((method str) (scheme str) (path str)) -> bool
