@@ -301,20 +301,31 @@
              ((s4 !strbuf) (strbuf-push-str! s3 "\r\n")))
         (push-req-hdrs! s4 (cdr hs)))))
 
+  ;; True iff every byte in s[i..n) is printable RFC 9110 VCHAR (0x21..0x7E, no SP/CTL/CRLF).
+  (def- vchar-only-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (and (fx>= b 33) (fx<= b 126) (vchar-only-loop s (fx+ i 1) n)))))
+
   ;; Serialize already-validated HTTP/1.1 request into one pre-sized buffer, enforcing head/body caps.
   (def- build-request-capped-checked ((method str) (pu url/ParsedUrl)
                                       (caller-headers (list (pair str str))) (body str)
                                       (max-req-bytes i64) (max-head-bytes i64)
                                       (max-body-cap i64)) -> (res/Result Http1CodecRequest str)
-    (let ((blen (len body)))
+    (let* ((blen (len body))
+           (host-hdr (os-net-http1-codec-format-host pu))
+           (target (url/parsedurl-target pu))
+           (tlen (len target)))
       (cond
+        ((or (fx= tlen 0) (not (vchar-only-loop target 0 tlen))
+             (fx= (len host-hdr) 0) (not (url/os-net-http-field-value-p host-hdr)))
+         (res/Err "ERR_ARG"))
         ((fx> blen max-body-cap) (res/Err "ERR_SIZE"))
         ((fx< max-req-bytes 0) (res/Err "ERR_QUOTA"))
         ((fx> blen max-req-bytes) (res/Err "ERR_QUOTA"))
         (t
-         (let* ((host-hdr (os-net-http1-codec-format-host pu))
-                (target (url/parsedurl-target pu))
-                (needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
+         (let* ((needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
                 ((sb !strbuf) (strbuf-new (fx+ 512 blen)))
                 ((s1 !strbuf) (strbuf-push-str! sb method))
                 ((s2 !strbuf) (strbuf-push-byte! s1 32))

@@ -268,10 +268,13 @@
          ;; Per-source cap <= 4: 5 SYNs from same IP admit 4, reject 5th; different IP still admitted!
          (b-same (send-syn-burst tbl1 1 live t 0 5 0))
          (r-other (srv/os-net-tcp-srv-on-syn (car b-same) 1 live "10.0.0.99" 41000 777 888 1460 2 1 1000))
-         ;; Separate 64/s SYN rate bucket: fresh listener admits exactly 64 of 70 SYNs in 1 second
+         ;; Separate 64/s SYN rate bucket: fresh listener admits exactly 64 of 70 SYNs in 1 second,
+         ;; rejects 65th at t=1000 with ERR_QUOTA, and re-admits after 1,000 ms sliding window expires!
          (tbl2 (res/ok-val (srv/os-net-tcp-srv-listen-open tbl0 la 2 1 700 1 11 4 "10.0.0.1" 8080 1 1 1500 nil nil 32 16 8 1000)))
          (b-64 (send-syn-burst tbl2 2 live nil 0 70 0))
          (lsn2 (get (srv/tcpsrvtable-listeners (car b-64)) 2))
+         (r-65 (srv/os-net-tcp-srv-on-syn (car b-64) 2 live "10.0.1.99" 42000 777 888 1460 2 1 1000))
+         (r-after-win (srv/os-net-tcp-srv-on-syn (car b-64) 2 live "10.0.1.99" 42001 778 889 1460 2 1 2001))
          ;; Backlog stayed capped at <= 32 even after 64 SYNs (fair eviction)
          (bl-len (length (srv/tcplistener-syn-backlog lsn2)))
          ;; Listen close removes row from map so listen-id can be reused (L4)
@@ -288,8 +291,10 @@
       (ck "S2: per-source cap <= 4 blocks 5th SYN from same IP while admitting distinct IP"
           (and (fx= (cdr b-same) 4)
                (equal (srv/tcpsrvstepout-err-code r-other) "")))
-      (ck "S2: separate 64/s SYN bucket admits exactly 64/70 and caps stateful backlog <= 32"
-          (and (fx= (cdr b-64) 64) (fx<= bl-len 32))))))
+      (ck "S2: separate 64/s SYN bucket admits 64/70, caps backlog <= 32 & resets after 1,000 ms window"
+          (and (fx= (cdr b-64) 64) (fx<= bl-len 32)
+               (equal (srv/tcpsrvstepout-err-code r-65) "ERR_QUOTA")
+               (equal (srv/tcpsrvstepout-err-code r-after-win) ""))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Section 3: Stateless SYN-Cookie, One-Use Ledger & Fence Rotation
