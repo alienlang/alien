@@ -1764,7 +1764,7 @@ fun xaUqEvalFnArgs(args: Any?, idx: Any?, pu: Any?, fname: Any?, env: Any?, dead
     } else {
         val pt = if (pu == null) null else pu.first
         val rpu = if (pu == null) null else pu.second
-        val a0 = if (xaBorSlotP(pt) != null) (xaNtUnprojArgs(listOf(args.first), xaNthSafe(4L, state), null)).first else args.first
+        val a0 = if (xaBorSlotP(pt) != null) (xaNtUnprojArgs(listOf(args.first), xaNthSafe(4L, state), xaUqEnvVars(env), null)).first else args.first
         return xaUqEval(
             a0,
             (xaBorSlotP(pt) != null && symbolp(a0)),
@@ -1823,7 +1823,7 @@ fun xaUqEvalRoArgsLoop(args: Any?, env: Any?, dead: Any?, uid: Any?, kstk: Any?,
 
 // Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 fun xaUqEvalRoArgs(args0: Any?, env: Any?, dead: Any?, uid: Any?, kstk: Any?, state: Any?): Any? {
-    val args = xaNtUnprojArgs(args0, xaNthSafe(4L, state), null)
+    val args = xaNtUnprojArgs(args0, xaNthSafe(4L, state), xaUqEnvVars(env), null)
     val bs = xaUqCollectRoBorrows(args, env, null)
     return xaUqEvalRoArgsLoop(
         args,
@@ -1839,7 +1839,7 @@ fun xaUqEvalRoArgs(args0: Any?, env: Any?, dead: Any?, uid: Any?, kstk: Any?, st
 // borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 // `!T` owners), guards `v` against sibling consumption, and returns fresh.
 fun xaUqEvalVecPush(bhn: Any?, args: Any?, env: Any?, dead: Any?, uid: Any?, kstk: Any?, state: Any?): Any? {
-    val roArg = xaNtUnprojArgs(listOf(nth(0L, args)), xaNthSafe(4L, state), null)
+    val roArg = xaNtUnprojArgs(listOf(nth(0L, args)), xaNthSafe(4L, state), xaUqEnvVars(env), null)
     val bs = xaUqCollectRoBorrows(roArg, env, null)
     val rbase = xaUqVecxResBase(args, env)
     val k1 = Pair(listOf("ret-fresh", rbase), kstk)
@@ -1900,7 +1900,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                 if ((bhn == "map-get-or" || bhn == "get-or" || bhn == "vec-get-or") &&
                     xaListLen(args) == 3L &&
                     (isBi != null || stypes == null || (xaSbGetVal(" ?user_std:" + bhn, stypes)) == null)) {
-                    val roPair = Pair((xaNtUnprojArgs(listOf(nth(0L, args)), stypes, null)).first, listOf(nth(1L, args)))
+                    val roPair = Pair((xaNtUnprojArgs(listOf(nth(0L, args)), stypes, vars, null)).first, listOf(nth(1L, args)))
                     val bs = xaUqCollectRoBorrows(roPair, env, null)
                     val k1 = Pair(listOf("ret-shared"), kstk)
                     val k2 = if (bs == null) k1 else Pair(listOf("chk-borrows", bs), k1)
@@ -1930,7 +1930,7 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                         val uhit = xaUqUtblGet(hn, utbl)
                         val pu = if (uhit == null || uhit.second == null) null else uhit.second.first
                         val ru = if (uhit == null || uhit.second == null) null else uhit.second.second
-                        val bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4L, state), null), pu, env, null)
+                        val bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4L, state), vars, null), pu, env, null)
                         val k1 = Pair(listOf("ret-fn", ru), kstk)
                         return xaUqEvalFnArgs(
                             args,

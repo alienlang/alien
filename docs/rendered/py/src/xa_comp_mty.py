@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,12 +26,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -306,6 +306,11 @@ def xa_mty_classes(m, st0):
             return ["VEC"]
         else:
             return ["NIL", "PAIR"]
+    elif (pairp(m) and al_equal(head(m), "vn")):
+        if al_equal(nth(1, m), "vec"):
+            return ["VEC"]
+        else:
+            return [("K:" + nth(1, m))]
     elif (pairp(m) and al_equal(head(m), "fn")):
         return ["K:fn"]
     else:
@@ -478,6 +483,8 @@ def xa_mty_vec_sym_p(m, hk, cx):
         pairp(nth(2, m)) and
         (xa_mty_nt_member_p(m, nth(1, cx)) is None)):
         return xa_mty_hdr_mems_p(xa_mty_members(head(nth(2, m)), nth(0, cx)), hk, nth(1, cx))
+    elif (pairp(m) and al_equal(head(m), "vn") and al_equal(nth(1, m), "vec")):
+        return xa_mty_hdr_mems_p(xa_mty_members(nth(2, m), nth(0, cx)), hk, nth(1, cx))
     else:
         return True
 
@@ -636,6 +643,11 @@ def xa_mty_tm_may_p(tm, m, cls, cx):
             return xa_mty_nt_may_p(nm, m, cls, cx)
         else:
             return xa_mty_nom_may_p(nm, m, cls, cx)
+    elif (pairp(tm) and al_equal(head(tm), "vn")):
+        if al_equal(nth(1, tm), "vec"):
+            return xa_mty_vecp_cls_p(cls)
+        else:
+            return al_equal(cls, ("K:" + nth(1, tm)))
     elif (pairp(tm) and al_equal(head(tm), "fn")):
         return al_equal(cls, "K:fn")
     else:
@@ -1301,7 +1313,7 @@ def xa_mty_raw_struct_p(nm, cx):
 # arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 # classes of their own (`xa-mty-classes`).
 def xa_mty_rigid_p(m):
-    return (pairp(m) and al_bool((not al_truthy(xa_str_in(head(m), "uv", "g", "m", "h", "fn")))))
+    return (pairp(m) and al_bool((not al_truthy(xa_str_in(head(m), "uv", "g", "m", "h", "fn", "vn")))))
 
 # True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
 # every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
@@ -1360,6 +1372,12 @@ def xa_mty_vec_slots(m, n, cx):
             return tail(nth(2, m))
         else:
             return sym("none")
+    elif (pairp(m) and al_equal(head(m), "vn") and al_equal(nth(1, m), "vec")):
+        ln = xa_vlu_deref_len(nth(3, m), nth(0, cx))
+        if (numberp(ln) and (not al_equal(ln, (n + 1)))):
+            return sym("none")
+        else:
+            return xa_mty_rep_n(nth(2, m), n, None)
     elif (pairp(m) and al_equal(head(m), "h")):
         return xa_mty_het_slots((nth(2, m) if pairp(tail(tail(m))) else None), 1, n, None)
     else:

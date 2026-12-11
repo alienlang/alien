@@ -2276,7 +2276,28 @@ pub fn xae_t12_ctr_ref_elems(u: Val, smap: Val) -> Val {
 /// True for the length index of a length-indexed `(vec E N)`: an integer literal or a symbol (a header length
 /// variable), as the compiler's `xa-ref-len-idx-p` reads it.
 pub fn xae_t12_len_idx_p(x: Val) -> bool {
-    al_or(integerp(x), || (symbolp(x) && (!x.is_none())))
+    al_or(
+        integerp(x),
+        || if (symbolp(x) && (!x.is_none())) {
+            true
+        } else {
+            if pairp(x) {
+                if al_truthy(&(xae_proper_list_p(x))) {
+                    (
+                        symbolp(head(x)) &&
+                        (
+                            (!head(x).is_none()) &&
+                            ((head(x).to_string() == "+") || ((head(x).to_string() == "-") || (head(x).to_string() == "*")))
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    )
 }
 
 /// `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.

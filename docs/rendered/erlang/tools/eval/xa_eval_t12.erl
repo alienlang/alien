@@ -2318,7 +2318,23 @@ xae_t12_len_idx_p(X) ->
     case integerp(X) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (is_atom(X) andalso (not (X =:= nil orelse X =:= [])))
+            case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (is_list(X) andalso X =/= []) of
+                        true ->
+                            case al_truthy(xae_proper_list_p(X)) of
+                                true ->
+                                    (is_atom(al_car(X)) andalso
+                                        (not al_null(al_car(X))) andalso
+                                        ((al_str(al_car(X)) =:= "+") orelse
+                                            (al_str(al_car(X)) =:= "-") orelse
+                                            (al_str(al_car(X)) =:= "*")));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
     end.
 
 %% `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.

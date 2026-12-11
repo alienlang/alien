@@ -1468,7 +1468,7 @@ pub fn xa_uq_eval_fn_args(args: Val, idx: Val, pu: Val, fname: Val, env: Val, de
         let pt = (if pu.is_none() { None } else { head(pu) });
         let rpu = (if pu.is_none() { None } else { tail(pu) });
         let a0 = if al_truthy(&(xa_bor_slot_p(pt))) {
-            head(xa_nt_unproj_args(vec![head(args)], xa_nth_safe(4, state), None))
+            head(xa_nt_unproj_args(vec![head(args)], xa_nth_safe(4, state), xa_uq_env_vars(env), None))
         } else {
             head(args)
         };
@@ -1522,7 +1522,7 @@ pub fn xa_uq_eval_ro_args_loop(args: Val, env: Val, dead: Val, uid: Val, kstk: V
 
 /// Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 pub fn xa_uq_eval_ro_args(args0: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
-    let args = xa_nt_unproj_args(args0, xa_nth_safe(4, state), None);
+    let args = xa_nt_unproj_args(args0, xa_nth_safe(4, state), xa_uq_env_vars(env), None);
     let bs = xa_uq_collect_ro_borrows(args, env, None);
     xa_uq_eval_ro_args_loop(args, env, dead, uid, (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) }), state)
 }
@@ -1531,7 +1531,7 @@ pub fn xa_uq_eval_ro_args(args0: Val, env: Val, dead: Val, uid: Val, kstk: Val, 
 /// borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 /// `!T` owners), guards `v` against sibling consumption, and returns fresh.
 pub fn xa_uq_eval_vec_push(bhn: Val, args: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
-    let ro_arg = xa_nt_unproj_args(vec![nth(0, args)], xa_nth_safe(4, state), None);
+    let ro_arg = xa_nt_unproj_args(vec![nth(0, args)], xa_nth_safe(4, state), xa_uq_env_vars(env), None);
     let bs = xa_uq_collect_ro_borrows(ro_arg, env, None);
     let rbase = xa_uq_vecx_res_base(args, env);
     let k1 = cons(vec![sym("ret-fresh"), rbase], kstk);
@@ -1571,7 +1571,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                 (al_truthy(&(is_bi)) ||
                     stypes.is_none() ||
                     (xa_sb_get_val(concat(" ?user_std:", bhn), stypes)).is_none())) {
-                let ro_pair = cons(head(xa_nt_unproj_args(vec![nth(0, args)], stypes, None)), vec![nth(1, args)]);
+                let ro_pair = cons(head(xa_nt_unproj_args(vec![nth(0, args)], stypes, vars, None)), vec![nth(1, args)]);
                 let bs = xa_uq_collect_ro_borrows(ro_pair, env, None);
                 let k1 = cons(vec![sym("ret-shared")], kstk);
                 let k2 = (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) });
@@ -1594,7 +1594,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     let uhit = xa_uq_utbl_get(hn, utbl);
                     let pu = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { head(tail(uhit)) });
                     let ru = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { tail(tail(uhit)) });
-                    let bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None);
+                    let bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), vars, None), pu, env, None);
                     let k1 = cons(vec![sym("ret-fn"), ru], kstk);
                     xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) }), state)
                 } else {

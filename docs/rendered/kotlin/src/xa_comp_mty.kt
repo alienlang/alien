@@ -353,6 +353,13 @@ fun xaMtyClasses(m: Any?, st0: Any?): Any? {
                 return listOf("NIL", "PAIR")
             }
         }
+        (pairp(m) && m.first == "vn") -> {
+            if (nth(1L, m) == "vec") {
+                return listOf("VEC")
+            } else {
+                return listOf("K:" + nth(1L, m))
+            }
+        }
         (pairp(m) && m.first == "fn") -> {
             return listOf("K:fn")
         }
@@ -571,10 +578,16 @@ fun xaMtyVecpClsP(cls: Any?): Any? {
 // as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
 // arguments, not slots, so it may hold one.
 fun xaMtyVecSymP(m: Any?, hk: Any?, cx: Any?): Any? {
-    if (pairp(m) && m.first == "g" && pairp(nth(2L, m)) && (xaMtyNtMemberP(m, nth(1L, cx))) == null) {
-        return xaMtyHdrMemsP(xaMtyMembers((nth(2L, m)).first, nth(0L, cx)), hk, nth(1L, cx))
-    } else {
-        return true
+    when {
+        (pairp(m) && m.first == "g" && pairp(nth(2L, m)) && (xaMtyNtMemberP(m, nth(1L, cx))) == null) -> {
+            return xaMtyHdrMemsP(xaMtyMembers((nth(2L, m)).first, nth(0L, cx)), hk, nth(1L, cx))
+        }
+        (pairp(m) && m.first == "vn" && nth(1L, m) == "vec") -> {
+            return xaMtyHdrMemsP(xaMtyMembers(nth(2L, m), nth(0L, cx)), hk, nth(1L, cx))
+        }
+        else -> {
+            return true
+        }
     }
 }
 
@@ -782,6 +795,13 @@ fun xaMtyTmMayP(tm: Any?, m: Any?, cls: Any?, cx: Any?): Any? {
                 else -> {
                     return xaMtyNomMayP(nm, m, cls, cx)
                 }
+            }
+        }
+        (pairp(tm) && tm.first == "vn") -> {
+            if (nth(1L, tm) == "vec") {
+                return xaMtyVecpClsP(cls)
+            } else {
+                return cls == "K:" + nth(1L, tm)
             }
         }
         (pairp(tm) && tm.first == "fn") -> {
@@ -1652,7 +1672,7 @@ fun xaMtyRawStructP(nm: Any?, cx: Any?): Any? {
 // arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 // classes of their own (`xa-mty-classes`).
 fun xaMtyRigidP(m: Any?): Any? {
-    return (pairp(m) && !(xaStrIn(m.first, "uv", "g", "m", "h", "fn") != null))
+    return (pairp(m) && !(xaStrIn(m.first, "uv", "g", "m", "h", "fn", "vn") != null))
 }
 
 // True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1728,6 +1748,14 @@ fun xaMtyVecSlots(m: Any?, n: Any?, cx: Any?): Any? {
                 return (nth(2L, m)).second
             } else {
                 return "none"
+            }
+        }
+        (pairp(m) && m.first == "vn" && nth(1L, m) == "vec") -> {
+            val ln = xaVluDerefLen(nth(3L, m), nth(0L, cx))
+            if (numberp(ln) && !(ln == (n + 1L))) {
+                return "none"
+            } else {
+                return xaMtyRepN(nth(2L, m), n, null)
             }
         }
         (pairp(m) && m.first == "h") -> {
