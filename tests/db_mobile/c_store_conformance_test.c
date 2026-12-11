@@ -1298,6 +1298,89 @@ static void test_oversized_manifest_and_dir_binding(const char *base_dir) {
     free(resp_big);
 }
 
+static void test_stable_evidence_and_unreadable_adme_log(const char *tmpdir) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s/stable_ev_r466", tmpdir);
+    mkdir(root, 0700);
+    AdmStore st;
+    CHECK(adm_store_init(&st, root, root) == ADM_OK, "stable_ev: init store");
+
+    uint8_t slot0[ADM_ADMN_SLOT_BYTES];
+    memset(slot0, 0, sizeof(slot0));
+    memcpy(slot0, "ADMN", 4u);
+    slot0[4] = 1u;
+    slot0[8] = 1u;
+    slot0[16] = ADM_DUR_MODE_NONE;
+    slot0[17] = ADM_DUR_CLASS_NONE;
+    slot0[21] = 0x10u; /* heap_budget = 4096 */
+    uint32_t crc = adm_crc32c(slot0, ADM_ADMN_SLOT_BYTES - 4u);
+    memcpy(slot0 + ADM_ADMN_SLOT_BYTES - 4u, &crc, 4u);
+    uint8_t loghdr[ADM_ADML_HEADER_BYTES];
+    memset(loghdr, 0, sizeof(loghdr));
+    memcpy(loghdr, "ADML", 4u);
+    uint8_t gen[16] = {0};
+
+    AdmCreateFiles cf;
+    memset(&cf, 0, sizeof(cf));
+    cf.genesis = gen;
+    cf.genesis_len = sizeof(gen);
+    cf.log1_hdr = loghdr;
+    cf.log1_hdr_len = sizeof(loghdr);
+    cf.manifest0 = slot0;
+    cf.manifest0_len = sizeof(slot0);
+    char ed_id[64] = {0};
+    CHECK(adm_store_create_edition(&st, "evdb", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4096u,
+                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
+          "stable_ev: create stable edition");
+
+    char enc_name[256], ed_dir[80], name_path[1024];
+    adm_encode_name("evdb", enc_name, sizeof(enc_name));
+    snprintf(ed_dir, sizeof(ed_dir), "ed-%s", ed_id);
+    snprintf(name_path, sizeof(name_path), "%s/%s", root, enc_name);
+    int name_fd = open(name_path, O_RDONLY | O_DIRECTORY);
+    int ed_fd = openat(name_fd, ed_dir, O_RDONLY | O_DIRECTORY);
+    CHECK(name_fd >= 0 && ed_fd >= 0, "stable_ev: open dirs");
+
+    /* Append 64 B to log-1.adml (> 36 B) on a gen-1 stable edition: public classify MUST report evidence_of_use. */
+    uint8_t extra[64];
+    memset(extra, 0x55, sizeof(extra));
+    int wfd = openat(ed_fd, "log-1.adml", O_WRONLY | O_APPEND);
+    CHECK(wfd >= 0 && write(wfd, extra, sizeof(extra)) == (ssize_t)sizeof(extra), "stable_ev: append log-1.adml");
+    close(wfd);
+
+    AdmEdClass cls;
+    memset(&cls, 0, sizeof(cls));
+    CHECK(adm_store_classify_edition(&st, name_fd, enc_name, ed_dir, &cls) == ADM_OK, "stable_ev: classify 100B log");
+    CHECK(cls.state == ADM_ED_STABLE, "stable_ev: 100B log edition is STABLE");
+    CHECK(cls.evidence_of_use, "stable_ev: public classify sets evidence_of_use=true for >36B log-1.adml");
+
+    /* Replace log-1.adml with an unreadable ADM_ADME_LOG_HEADER_BYTES-byte file: MUST classify UNREADABLE_META
+     * for both direct classify and open_edition (unless running as root, where chmod 0000 remains readable). */
+    unlinkat(ed_fd, "log-1.adml", 0);
+    int ufd = openat(ed_fd, "log-1.adml", O_CREAT | O_WRONLY, 0600);
+    uint8_t adme_sz[ADM_ADME_LOG_HEADER_BYTES];
+    memset(adme_sz, 0xAA, sizeof(adme_sz));
+    CHECK(ufd >= 0 && write(ufd, adme_sz, sizeof(adme_sz)) == (ssize_t)sizeof(adme_sz), "stable_ev: write 100B log-1.adml");
+    close(ufd);
+    if (geteuid() != 0) {
+        CHECK(fchmodat(ed_fd, "log-1.adml", 0000, 0) == 0, "stable_ev: chmod 0000 log-1.adml");
+        memset(&cls, 0, sizeof(cls));
+        CHECK(adm_store_classify_edition(&st, name_fd, enc_name, ed_dir, &cls) == ADM_OK,
+              "stable_ev: classify unreadable 100B log");
+        CHECK(cls.state == ADM_ED_UNREADABLE_META,
+              "stable_ev: unreadable 100B log-1.adml preserves ADM_ED_UNREADABLE_META");
+        AdmStoreOpenOpts oo;
+        memset(&oo, 0, sizeof(oo));
+        AdmStoreHandle oh;
+        CHECK(adm_store_open_edition(&st, "evdb", &oo, &oh) == ADM_ERR_PERSIST_FAILED,
+              "stable_ev: open_edition refuses unreadable 100B log-1.adml");
+        CHECK(fchmodat(ed_fd, "log-1.adml", 0600, 0) == 0, "stable_ev: restore chmod 0600");
+    }
+    close(ed_fd);
+    close(name_fd);
+    adm_store_destroy(&st);
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -1310,6 +1393,7 @@ int main(void) {
     test_lifecycle_and_quarantines(tmpdir);
     test_none_symlinks_overflow(tmpdir);
     test_oversized_manifest_and_dir_binding(tmpdir);
+    test_stable_evidence_and_unreadable_adme_log(tmpdir);
     test_448_segments_lru(tmpdir);
     test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);
