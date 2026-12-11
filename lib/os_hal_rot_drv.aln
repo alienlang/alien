@@ -246,7 +246,7 @@
   ;; CRB extents, separating read-only registers (DID_VID, LOC_STATE, LOC_STS, CTRL_STS, CMD/RSP_*).
   (def- mmio-op-ok-p ((sess TpmSession) (op TpmOp) (is-wr bool) (w i64) (off i64) (width i64)) -> bool
     (let ((ml (tpmsession-map-len sess)) (k (tpmsession-if-kind sess)))
-      (and (fx= w (tpmsession-win sess)) (fx>= off 0) (fx>= width 1) (fx<= width 8) (fx<= (fx+ off width) ml)
+      (and (fx= w (tpmsession-win sess)) (fx>= off 0) (fx>= width 1) (fx<= width 8) (fx>= ml width) (fx<= off (fx- ml width))
            (cond
              ((fx= k (tpm/TPM-IF-TIS))
               (or (and (fx= off (tpm/TIS-ACCESS-0)) (fx= width 1))
@@ -266,8 +266,8 @@
                                (fx= off (tpm/CRB-CTRL-CMD-SIZE)) (fx= off (tpm/CRB-CTRL-CMD-LADDR))
                                (fx= off (tpm/CRB-CTRL-CMD-HADDR)) (fx= off (tpm/CRB-CTRL-RSP-SIZE)))))
                     (and (not is-wr) (fx= width 8) (fx= off (tpm/CRB-CTRL-RSP-ADDR)))
-                    (and (fx>= off coff) (fx<= (fx+ off width) (fx+ coff csz)))
-                    (and (fx>= off roff) (fx<= (fx+ off width) (fx+ roff rsz))))))
+                    (and (fx>= off coff) (fx<= width csz) (fx<= off (fx- (fx+ coff csz) width)))
+                    (and (fx>= off roff) (fx<= width rsz) (fx<= off (fx- (fx+ roff rsz) width))))))
              (t nil)))))
 
   ;; True iff every emitted BusOp in ops is authorized by sess and op (strictly MMIO/Fence/Delay/Wait).

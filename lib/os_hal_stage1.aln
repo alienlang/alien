@@ -165,8 +165,8 @@
                (let ((fwo (tpmretirecfg-crb-fw-off cfg)) (fws (tpmretirecfg-crb-fw-size cfg))
                      (wl (tpm/crbboardbounds-win-len b)))
                  (if (or (not (tpm/tpm-crb-extents-match-bounds-p ex b (tpm/crbboardbounds-win-base b) wl))
-                         (fx< fws 0) (fx> fws (tpm/TPM-MAX-BUF-BYTES))
-                         (and (fx> fws 0) (or (fx< fwo (tpm/CRB-HDR-END)) (fx> (fx+ fwo fws) wl))))
+                         (fx< fws 0) (fx> fws (tpm/TPM-MAX-BUF-BYTES)) (fx> fws wl)
+                         (and (fx> fws 0) (or (fx< fwo (tpm/CRB-HDR-END)) (fx> fwo (fx- wl fws)))))
                    (bad-retire-op k w -1)
                    (make-tpmretireop k w sig
                      (ht/make-drvstate 10
