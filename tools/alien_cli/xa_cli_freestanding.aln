@@ -168,6 +168,8 @@
       ((and (not (null (get opts "phys-addr"))) (null (get opts "bin"))) "--phys-addr requires --out-elf")
       ((and (not (null (get opts "entry"))) (null (get opts "bin"))) "--entry requires --out-elf")
       ((and (not (null (get opts "section"))) (null (get opts "out-obj"))) "--section requires --out-obj")
+      ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
+       "--ir-verify-bin requires --verify-ir")
       ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
       ((not (null (xac-fs-trap-mode-err opts))) (xac-fs-trap-mode-err opts))
       ((not (null serr)) serr)
@@ -538,6 +540,8 @@
       ((and (not (get opts "emit-prelude")) (null file-p) (null srcs))
        (cons "lean" "--lean --alien-s requires --file <path>, --source <spec>, or --emit-prelude"))
       ((and (get opts "check") (null out-p)) (cons "lean" "--check requires --out <path>"))
+      ((and (not (null (get opts "lean-out-flag"))) (not (equal (get opts "lean-out-flag") "--out")))
+       (cons "lean" (cat "--lean --alien-s accepts only --out (got " (get opts "lean-out-flag") ")")))
       ((and (not (null out-p)) (or (fx= (len out-p) 0) (xac-has-bad-path-ctrl-p out-p)))
        (cons "lean" (cat "invalid --out path: " out-p)))
       ((and (not (null file-p)) (not (null out-p)) (xac-fs-paths-alias-p file-p out-p))
@@ -546,16 +550,22 @@
        (cons "lean" (xac-lean-sources-alias-err srcs out-p)))
       (t nil))))
 
-;; Build direct alien-lean argv for --lean --alien-s (mapping --lean-exe to alien-lean --lean).
+;; Build direct alien-lean argv for --lean --alien-s (mapping --lean-exe to alien-lean --lean and forwarding --target as --isa-oracle).
 (def- xac-lean-alien-s-argv ((opts xac-Opts) (lean-bin str)) -> xac-StrList
   (let* ((r0 (reverse (list lean-bin "--alien-s")))
          (r1 (xac-push-opt-kv r0 "--file" (get opts "file")))
-         (r2 (xac-fs-push-rep r1 "--source" (reverse (map-get-or opts "sources-rev" nil)))))
+         (r2 (xac-fs-push-rep r1 "--source" (reverse (map-get-or opts "sources-rev" nil))))
+         (tgt (get opts "target"))
+         (oracle (or (get opts "isa-oracle")
+                     (cond ((equal tgt "x86-64-none") "x86-64")
+                           ((equal tgt "aarch64-none") "aarch64")
+                           (t nil))))
+         (opts2 (if (null oracle) opts (put opts "isa-oracle" oracle))))
     (->> nil
       (map-get-or opts "quoted-defs-rev")
       reverse
       (xac-fs-push-rep r2 "--quoted-def")
-      (xac-fs-push-kvs opts
+      (xac-fs-push-kvs opts2
         (list (cons "roots" "--roots") (cons "lean-out" "--out")
               (cons "lean-module" "--module") (cons "prelude-module" "--prelude-module")
               (cons "mmio-model" "--mmio-model") (cons "isa-oracle" "--isa-oracle")

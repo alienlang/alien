@@ -236,8 +236,12 @@
          (wfi
           (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on wfi")))
          ((dc-cvac dc-civac dc-ivac ic-ivau)
-          (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
-            "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
+          (cond
+            ((not (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins))))
+             (cat fn-name "@" (str idx) ": invalid " (str op) " register operand"))
+            ((fx= (xav-i1 ins) 28)
+             (cat fn-name "@" (str idx) ": forbidden " (str op) " from x28"))
+            (t "")))
          ((tlbi-aside1is tlbi-vae1is)
           (cond
             ((not (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins))))
@@ -652,13 +656,13 @@
             "")
            (t (cat fn-name "@" (str idx) ": forbidden store escaping TC/frame/stack pointer to memory"))))))))
 
-;; True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+;; True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+;; save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
 (def xav-a64-cd-stp-pre-p ((ins list)) -> bool
   (and (eq (car ins) 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
-       (or (and (equal (xav-i1 ins) 0) (equal (xav-i2 ins) 1))
-           (and (equal (xav-i1 ins) 2) (equal (xav-i2 ins) 3))
-           (and (equal (xav-i1 ins) 4) (equal (xav-i2 ins) 5))
-           (and (equal (xav-i1 ins) 6) (equal (xav-i2 ins) 7)))))
+       (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+       (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 16)
+       (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 16)))
 
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
@@ -912,7 +916,8 @@
          (cond
            ((and strict-p (or (not allow-priv) (not (xav-a64-fs-priv-op-p op))))
             (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op)))
-           ((and (or (eq op 'msr-sysreg) (eq op 'tlbi-aside1is) (eq op 'tlbi-vae1is))
+           ((and (or (eq op 'msr-sysreg) (eq op 'tlbi-aside1is) (eq op 'tlbi-vae1is)
+                     (eq op 'dc-cvac) (eq op 'dc-civac) (eq op 'dc-ivac) (eq op 'ic-ivau))
                  (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
             (cat fn-name "@" (str idx) ": forbidden " (str op) " from TC/unknown pointer x" (str (xav-i1 ins))))
            (t ""))))
