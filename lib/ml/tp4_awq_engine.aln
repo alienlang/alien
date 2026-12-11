@@ -20,7 +20,8 @@
           tp4-load-bf16-all! tp4-load-lm-head-tp4! tp4-alloc-kv-pools! tp4-alloc-meta-half!
           tp4-alloc-ov4! tp4-free-ov4! tp4-emit-ov-ar! tp4-emit-wait0! tp4-emit-sv-prep!
           tp4-emit-head-half! tp4-init-bt-rows! tp4-alloc-dec-bufs! tp4-warm-paged-decode!
-          tp4-prep-lm-lt! tp4-free-graphs4! tp4-read-toks0! tp4-read-toks0-pair! tp4-pure-decode-p tp4-segs-ntoks
+          tp4-prep-lm-lt! tp4-free-graphs4! tp4-read-toks0! tp4-read-toks0-pair! tp4-read-toks0-pair-fd!
+          tp4-pure-decode-p tp4-segs-ntoks
           tp4-dec-q-for
           tp4-batch-empty tp4-batch-add4 tp4-batch-compile tp4-batch-run! tp4-batch-dma-ar-add
           tp4-sv-prep-cmd tp4-head-batch-add tp4-head-rr-list tp4-run-head-map!
@@ -1364,6 +1365,29 @@
              (_w (write-sock0! fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n"))))
         (recv-toks0! fd0 rid nl))))
 
+  ;; Pipelined dual-half token read over raw socket fd0 (drains both reply lines before parsing so fd0 never desyncs).
+  (def tp4-read-toks0-pair-fd! ((fd0 i64) (tok0 i64) (nl0 i64) (tok1 i64) (nl1 i64))
+    -> (list i64) (!io !net !try)
+    (cond
+      ((and (fx<= nl0 0) (fx<= nl1 0)) nil)
+      ((fx<= nl0 0)
+       (let* ((rid (next-rid))
+              (_w (write-sock0! fd0 (cat "V1 " rid " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))))
+         (recv-toks0! fd0 rid nl1)))
+      ((fx<= nl1 0)
+       (let* ((rid (next-rid))
+              (_w (write-sock0! fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl0) "\n"))))
+         (recv-toks0! fd0 rid nl0)))
+      (t
+       (let* ((r0 (next-rid))
+              (r1 (cat r0 "1"))
+              (wire (cat "V1 " r0 " SV_GET_I32 " (str tok0) " " (str nl0) "\n"
+                         "V1 " r1 " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))
+              (_w (write-sock0! fd0 wire))
+              (l0 (recv-line0! fd0))
+              (l1 (if (eq (car l0) 'ok) (recv-line0! fd0) l0)))
+         (append (parse-toks-line l0 r0 nl0) (parse-toks-line l1 r1 nl1))))))
+
   ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits); both reply lines are
   ;; always read before either is parsed, so an error reply on the first never desyncs rank 0's socket.
   (def tp4-read-toks0-pair! ((ss (list rt/RtSession)) (tok0 i64) (nl0 i64) (tok1 i64) (nl1 i64))
@@ -1371,16 +1395,7 @@
     (cond
       ((fx<= nl0 0) (read-toks0! ss tok1 nl1))
       ((fx<= nl1 0) (read-toks0! ss tok0 nl0))
-      (t
-       (let* ((r0 (next-rid))
-              (r1 (cat r0 "1"))
-              (fd0 (rt/rtsession-sock (nth 0 ss)))
-              (wire (cat "V1 " r0 " SV_GET_I32 " (str tok0) " " (str nl0) "\n"
-                         "V1 " r1 " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))
-              (_w (write-sock0! fd0 wire))
-              (l0 (recv-line0! fd0))
-              (l1 (if (eq (car l0) 'ok) (recv-line0! fd0) l0)))
-         (append (parse-toks-line l0 r0 nl0) (parse-toks-line l1 r1 nl1))))))
+      (t (tp4-read-toks0-pair-fd! (rt/rtsession-sock (nth 0 ss)) tok0 nl0 tok1 nl1))))
 
   ;; True iff segs is a pure-decode batch (all segments have 1 token and count <= 32).
   (def- pure-decode-p ((segs (list any)) (cnt i64)) -> bool

@@ -5072,6 +5072,83 @@ static void st_dma_ar_and_cp_hardening(void) {
     st_check(rc4 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
              "SHM_DMA_SYNC rejects foreign session channel");
 
+    /* Foreign-owner rt_dma_ensure_chan rejection (blocks SHM_DMA_{AR,RS,AG}_ASYNC & SHM_CP_PREPARE bypass). */
+    RtDmaChan *ch_out = (RtDmaChan *)(uintptr_t)0x1;
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    bool ok_ens = rt_dma_ensure_chan(st, &g_dist_groups[0], &ch_out, code, err, sizeof(err));
+    st_check(!ok_ens && strcmp(code, "ERR_INVALID_ARG") == 0 && strstr(err, "another session") != NULL,
+             "rt_dma_ensure_chan rejects foreign session channel");
+
+    /* SHM_CP_PREPARE & SHM_DMA_AR_ASYNC hit rt_dma_ensure_chan and reject foreign g_dma[0].st = other. */
+    bool saved_nccl_loaded = g_nccl.loaded;
+    g_nccl.loaded = true;
+    g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+    char *t_prep[] = {"V1", "6", "SHM_CP_PREPARE", "0", "4096", "4096"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc5 = rt_dma_try_dispatch(st, "SHM_CP_PREPARE", t_prep, 6, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc5 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && strstr(err, "another session") != NULL,
+             "SHM_CP_PREPARE rejects foreign session channel via rt_dma_ensure_chan");
+
+    /* Foreign-owner pg->owner rejection across SHM_DMA_{AR,RS,AG}_ASYNC, SHM_CP_PREPARE & SHM_DMA_SYNC. */
+    g_dma[0].st = st;
+    g_dist_groups[0].owner = other;
+    char *t_ar[] = {"V1", "3", "SHM_DMA_AR_ASYNC", "0", "1", "1", "sum", "0", "0", "0", "16"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc6 = rt_dma_try_dispatch(st, "SHM_DMA_AR_ASYNC", t_ar, 11, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc6 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_DMA_AR_ASYNC rejects foreign pg->owner");
+    char *t_rs[] = {"V1", "4", "SHM_DMA_RS_ASYNC", "0", "1", "2", "0", "0"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc7 = rt_dma_try_dispatch(st, "SHM_DMA_RS_ASYNC", t_rs, 8, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc7 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_DMA_RS_ASYNC rejects foreign pg->owner");
+    char *t_ag[] = {"V1", "5", "SHM_DMA_AG_ASYNC", "0", "1", "2", "0", "0"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc8 = rt_dma_try_dispatch(st, "SHM_DMA_AG_ASYNC", t_ag, 8, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc8 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_DMA_AG_ASYNC rejects foreign pg->owner");
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc9 = rt_dma_try_dispatch(st, "SHM_CP_PREPARE", t_prep, 6, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc9 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_CP_PREPARE rejects foreign pg->owner");
+    g_dma[0].st = NULL;
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc10 = rt_dma_try_dispatch(st, "SHM_DMA_SYNC", t_sync, 4, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc10 == -1 && strcmp(code, "ERR_INVALID_ARG") == 0,
+             "SHM_DMA_SYNC rejects foreign pg->owner even when g_dma.st is NULL");
+    g_nccl.loaded = saved_nccl_loaded;
+    free(st->streams_state);
+    st->streams_state = NULL;
+
+    /* SHM name validation, size/mode/UID verification, and symlink rejection. */
+    st_check(rt_dma_shm_name_ok("/alien-dma-1-0-1-1", "/alien-dma-"), "valid dma shm name");
+    st_check(rt_dma_shm_name_ok("/alien-cp-1-0-1-1", "/alien-cp-"), "valid cp shm name");
+    st_check(!rt_dma_shm_name_ok("/alien-cp-1-0-1-1", "/alien-dma-"), "reject wrong shm prefix");
+    st_check(!rt_dma_shm_name_ok("/alien-dma-..", "/alien-dma-"), "reject dot-dot in shm name");
+    st_check(!rt_dma_shm_name_ok("/alien-dma-1/sub", "/alien-dma-"), "reject slash in shm name");
+    st_check(!rt_dma_shm_name_ok("/other", "/alien-dma-"), "reject foreign shm prefix");
+    st_check(!rt_dma_shm_name_ok("alien-dma-1", "/alien-dma-"), "reject missing leading slash");
+    char shm_ok[64], shm_sym[64], dev_sym[128], dev_tgt[128];
+    snprintf(shm_ok, sizeof(shm_ok), "/alien-dma-st-%d-1", (int)getpid());
+    snprintf(shm_sym, sizeof(shm_sym), "/alien-dma-st-%d-sym", (int)getpid());
+    snprintf(dev_tgt, sizeof(dev_tgt), "/dev/shm%s", shm_ok);
+    snprintf(dev_sym, sizeof(dev_sym), "/dev/shm%s", shm_sym);
+    bool linked = false;
+    st_check(rt_dma_shm_create_sized(shm_ok, 4096u, 4096u, &linked) && linked, "create verified shm");
+    int vfd = rt_dma_shm_open_verified(shm_ok, "/alien-dma-", 4096u);
+    st_check(vfd >= 0, "open verified shm accepts exact size/mode/uid");
+    if (vfd >= 0) close(vfd);
+    st_check(rt_dma_shm_open_verified(shm_ok, "/alien-dma-", 8192u) < 0, "open verified shm rejects wrong size");
+    st_check(rt_dma_shm_open_verified(shm_ok, "/alien-cp-", 4096u) < 0, "open verified shm rejects wrong prefix");
+    if (symlink(dev_tgt, dev_sym) == 0) {
+        st_check(rt_dma_shm_open_verified(shm_sym, "/alien-dma-", 4096u) < 0, "open verified shm rejects symlink");
+        unlink(dev_sym);
+    }
+    if (chmod(dev_tgt, 0644) == 0) {
+        st_check(rt_dma_shm_open_verified(shm_ok, "/alien-dma-", 4096u) < 0, "open verified shm rejects mode 0644");
+    }
+    shm_unlink(shm_ok);
+
     g_dma[0] = saved_c;
     g_dist_groups[0] = saved_pg;
     g_rt_reg_owner = prev_owner;

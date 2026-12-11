@@ -552,6 +552,66 @@
           0)))
     (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)))
 
+;; Node.js verification script for the pure-Alien Wasm32 Opus live audition module (`opus_audition_wasm.aln`).
+(def- opus-audition-node-src ((wasm-path str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import assert from 'node:assert/strict';\n"
+    "const bytes = fs.readFileSync(\"" (mf/json-escape wasm-path) "\");\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "assert.equal(WebAssembly.Module.imports(mod).length, 0, 'opus_audition.wasm must have 0 imports');\n"
+    "const inst = new WebAssembly.Instance(mod, {});\n"
+    "const ex = inst.exports;\n"
+    "const pIn = ex.alien_wasm_alloc(3840);\n"
+    "const pOut = ex.alien_wasm_alloc(3840);\n"
+    "assert(pIn > 0 && pOut > 0, 'wasm scratch alloc');\n"
+    "assert.equal(ex.opus_audition_frame(pIn, pOut, 960n), -1n, 'pre-init frame rejected');\n"
+    "assert.equal(ex.opus_audition_init(0n, 64000n), -1n, 'ch=0 rejected');\n"
+    "assert.equal(ex.opus_audition_init(3n, 64000n), -1n, 'ch=3 rejected');\n"
+    "assert.equal(ex.opus_audition_init(2n, 5999n), -1n, 'br=5999 rejected');\n"
+    "assert.equal(ex.opus_audition_init(2n, 510001n), -1n, 'br=510001 rejected');\n"
+    "assert.equal(ex.opus_audition_init(2n, 64000n), 0n, 'init 2ch 64kbps');\n"
+    "assert.equal(ex.opus_audition_frame(0, pOut, 960n), -1n, 'null in rejected');\n"
+    "assert.equal(ex.opus_audition_frame(pIn, 0, 960n), -1n, 'null out rejected');\n"
+    "assert.equal(ex.opus_audition_frame(pIn, pOut, 481n), -2n, 'invalid frame_samples rejected');\n"
+    "assert.equal(ex.opus_audition_frame(pIn, pOut, -960n), -2n, 'negative frame_samples rejected');\n"
+    "const dv = new Int16Array(ex.memory.buffer, pIn, 1920);\n"
+    "for (let i = 0; i < 960; i++) { const v = Math.round(20000 * Math.sin(2 * Math.PI * 440 * i / 48000)); dv[i*2] = v; dv[i*2+1] = -v; }\n"
+    "for (const [ch, br, fsam] of [[1n, 16000n, 120n], [2n, 32000n, 240n], [2n, 64000n, 480n], [2n, 128000n, 960n]]) {\n"
+    "  assert.equal(ex.opus_audition_init(ch, br), 0n, `init ${ch}/${br}`);\n"
+    "  const nb = ex.opus_audition_frame(pIn, pOut, fsam);\n"
+    "  assert(nb > 0n, `encode/decode ${ch}/${br}/${fsam} => ${nb}`);\n"
+    "}\n"
+    "const mem0 = ex.memory.buffer.byteLength;\n"
+    "assert.equal(ex.opus_audition_init(2n, 64000n), 0n);\n"
+    "for (let f = 0; f < 50; f++) { assert(ex.opus_audition_frame(pIn, pOut, 960n) > 0n); }\n"
+    "assert.equal(ex.memory.buffer.byteLength, mem0, 'steady-state Wasm32 heap (no OOM growth)');\n"
+    "assert(ex.opus_audition_frame(pIn, pIn, 960n) > 0n, 'in-place overlap safe');\n"
+    "console.log('[OK] opus_audition_wasm: 0-import Wasm32 live audition verified across 16-128 kbps & 50 steady frames');\n"))
+
+;; Compile and verify `examples/audio_rt/studio/opus_audition_wasm.aln` (0-import pure-Alien Wasm32).
+(def- test-opus-audition-wasm ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (src-path (sh/path-join root "examples/audio_rt/studio/opus_audition_wasm.aln"))
+         (wasm-out (sh/path-join tdir "opus_audition.wasm"))
+         (rc (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip"
+                                "--wasm-no-eh" "--lib-dir" (sh/path-join root "lib")
+                                "--file" src-path "--out-obj" wasm-out) "")))
+    (assert-true (fx= (at rc 0) 0) (cat "opus_audition_wasm compile failed:\n" (at rc 1) "\n" (at rc 2)))
+    (if-some (node-bin (sh/which "node"))
+      (if (equal node-bin "")
+        (progn (print "[SKIP] studio_test: node not found for opus_audition_wasm") 0)
+        (let* ((hp (sh/path-join tdir "opus_audition_verify.mjs"))
+               (_w (write-file hp (opus-audition-node-src wasm-out)))
+               (r1 (sh/exec-cmd (list node-bin hp) ""))
+               (o1 (s/trim (at r1 1)))
+               (e1 (s/trim (at r1 2))))
+          (if (not (equal o1 "")) (print o1) nil)
+          (assert-true (fx= (at r1 0) 0) (cat "opus_audition_verify failed:\n" o1 "\n" e1))
+          (assert-true (s/contains o1 "0-import Wasm32 live audition verified") "missing opus_audition pass marker")
+          0))
+      (progn (print "[SKIP] studio_test: node not found for opus_audition_wasm") 0))))
+
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sdir (sh/path-join tdir "studio_pages")))
@@ -559,8 +619,9 @@
     (test-studio-adversarial-controls root tdir sdir)
     (test-studio-node-and-browser root tdir sdir)
     (test-audio-export-wasm root tdir)
+    (test-opus-audition-wasm root tdir)
     (test-emit-kernel root tdir)
-    (print "[PASS] studio_test: ALL Studio build/publish/Wasm12/CSP/CLI/x64 gates PASSED")
+    (print "[PASS] studio_test: ALL Studio build/publish/Wasm19/ExportWasm/OpusWasm/CSP/CLI/x64 gates PASSED")
     0))
 
 ;; Suite entry point (for `alien --run main`).
