@@ -605,6 +605,7 @@
                (equal nm "rt_b_bytes_ascii_upcase") (equal nm "rt_b_bytes_ascii_downcase")
                (equal nm "rt_b_bytes_keccak_f1600") (equal nm "rt_b_bytes_sha512") (equal nm "rt_b_bytes_sha384")
                (equal nm "rt_b_bytes_sha1") (equal nm "rt_b_bytes_hmac_sha256_init")
+               (equal nm "rt_b_bytes_sha256_midstate")
                (equal nm "rt_b_bytes_keccak_f1600_4x")) 1)
           ((or (equal nm "rt_b_bytes_u32_at") (equal nm "rt_b_bytes_u64_at") (equal nm "rt_b_bytes_i64_at")
                (equal nm "rt_b_bytes_u16_at") (equal nm "rt_b_bytes_u56_at") (equal nm "rt_b_bytes_u16be_at")
@@ -630,7 +631,7 @@
                (equal nm "rt_b_bytes_chacha20_poly1305_open") (equal nm "rt_b_bytes_aes256_gcm_siv_seal")
                (equal nm "rt_b_bytes_aes256_gcm_siv_open") (equal nm "rt_b_bytes_keccak_sponge")
                (equal nm "rt_b_bytes_keccak_xof4x")) 4)
-          ((equal nm "rt_b_bytes_blake2b_param") 5)
+          ((or (equal nm "rt_b_bytes_blake2b_param") (equal nm "rt_b_bytes_sha256_from_midstate")) 5)
           (t -1)))
     (99 (cond
           ((equal nm "rt_b_cons") 2)
