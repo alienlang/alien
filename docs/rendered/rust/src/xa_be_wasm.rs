@@ -4281,7 +4281,7 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     let dbg = xa_be_wasm_o(mc6, "dbg");
     let shk_roots = xa_append_fast(tslots, root_fidxs);
     let all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin));
-    let shk = (if (!dbg.is_none()) { xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots) } else { (if al_truthy(&(xa_be_wasm_o(mc6, "compact"))) { xa_be_wasm_shake_compact(nth(0, fin), nimp, shk_roots, all_nms) } else { xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots) }) });
+    let shk = (if ((!dbg.is_none()) && al_truthy(&(xa_be_wasm_o(mc6, "compact")))) { xa_be_wasm_shake_compact_dbg(nth(0, fin), nimp, shk_roots, all_nms) } else { (if (!dbg.is_none()) { xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots) } else { (if al_truthy(&(xa_be_wasm_o(mc6, "compact"))) { xa_be_wasm_shake_compact(nth(0, fin), nimp, shk_roots, all_nms) } else { xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots) }) }) });
     let shk_fns = head(shk);
     let remap = (if dbg.is_none() { tail(shk) } else { nth(1, shk) });
     let dbg_rows = (if dbg.is_none() { None } else { nth(2, shk) });

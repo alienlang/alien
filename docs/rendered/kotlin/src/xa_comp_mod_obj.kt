@@ -1883,7 +1883,9 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
     val hasFfi = (exps != null || exts != null || cbs != null)
     val usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
     val coffP = (tgtDesc != null && xaTgtCoffP(tgtDesc) != null)
-    val shakeP = (!(usesJitP != null) &&
+    val shakeP = (libP != null &&
+        (pairp(exps) || pairp(cbs)) &&
+        !(usesJitP != null) &&
         !(coffP != null) &&
         !(xaCmodSandboxP(cmod0) != null) &&
         xaCmodXcmprof(cmod0) == null)
@@ -2303,7 +2305,11 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
     val cbs = xaFfiCollectCallbacks(cmod0)
     val hasFfi = (exps != null || exts != null || cbs != null)
     val usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
-    val shakeP = (!(usesJitP != null) && !(xaCmodSandboxP(cmod0) != null) && xaCmodXcmprof(cmod0) == null)
+    val shakeP = (libP != null &&
+        (pairp(exps) || pairp(cbs)) &&
+        !(usesJitP != null) &&
+        !(xaCmodSandboxP(cmod0) != null) &&
+        xaCmodXcmprof(cmod0) == null)
     val shkPr = if (shakeP != null) xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) else listOf(lmod, null, null)
     val lmod1 = nth(0L, shkPr)
     val keptFns = nth(1L, shkPr)

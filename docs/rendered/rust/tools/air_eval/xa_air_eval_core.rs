@@ -2660,6 +2660,8 @@ pub fn xaire_kind_info(name: String) -> XaaeIntList {
         vec![48, 6]
     } else if (name == "f64-vec") {
         vec![56, 5]
+    } else if (name == "ext-bytes") {
+        vec![64, 5]
     } else if (name == "pid") {
         vec![72, 5]
     } else if (name == "f32-vec") {
@@ -2939,7 +2941,11 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
             (nth(1, dv) == "hnode")
         } else {
             None
-        } } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
+        } } else { (if (kname == "ext-bytes") { if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
+            (nth(1, dv) == "ext-bytes")
+        } else {
+            None
+        } } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
     }
 }
 
@@ -3118,6 +3124,21 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSe
                     ])
                 }
             }
+        } else if (hd == "len-is") {
+            let k = nth(1, fact);
+            let (ok, l) = xaire_val_len(v, dead_gens, mem);
+            if ok.is_none() {
+                (None, l)
+            } else if (numberp(l) && (l == k)) {
+                (true, None)
+            } else {
+                (None, vec![
+                    sym("fact-fail"),
+                    concat(ctx, ": expected (len-is ", concat(k.to_string(), concat("), got ", l.to_string())))
+                ])
+            }
+        } else if (hd == "len-class") {
+            (true, None)
         } else if (hd == "len-lin") {
             xaire_check_len_lin(v, fact, env, dead_gens, mem, ctx)
         } else if (hd == "shape") {

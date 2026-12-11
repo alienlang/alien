@@ -1919,13 +1919,20 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
     let coff_p = (if (!tgt_desc.is_none()) { xa_tgt_coff_p(tgt_desc) } else { None });
-    let shake_p = (
-        (!al_truthy(&(uses_jit_p))) &&
+    let shake_p = if al_truthy(&(lib_p)) {
         (
-            (!al_truthy(&(coff_p))) &&
-            ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
+            (pairp(exps) || pairp(cbs)) &&
+            (
+                (!al_truthy(&(uses_jit_p))) &&
+                (
+                    (!al_truthy(&(coff_p))) &&
+                    ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
+                )
+            )
         )
-    );
+    } else {
+        None
+    };
     let shk_pr = if al_truthy(&(shake_p)) {
         xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)
     } else {
@@ -2364,10 +2371,17 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
-    let shake_p = (
-        (!al_truthy(&(uses_jit_p))) &&
-        ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
-    );
+    let shake_p = if al_truthy(&(lib_p)) {
+        (
+            (pairp(exps) || pairp(cbs)) &&
+            (
+                (!al_truthy(&(uses_jit_p))) &&
+                ((!al_truthy(&(xa_cmod_sandbox_p(cmod0)))) && xa_cmod_xcmprof(cmod0).is_none())
+            )
+        )
+    } else {
+        None
+    };
     let shk_pr = if al_truthy(&(shake_p)) {
         xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs)
     } else {

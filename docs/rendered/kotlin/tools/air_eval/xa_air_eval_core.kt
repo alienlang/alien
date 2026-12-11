@@ -3178,6 +3178,9 @@ fun xaireKindInfo(name: String): XaaeIntList {
         name == "f64-vec" -> {
             return listOf(56L, 5L)
         }
+        name == "ext-bytes" -> {
+            return listOf(64L, 5L)
+        }
         name == "pid" -> {
             return listOf(72L, 5L)
         }
@@ -3644,6 +3647,9 @@ fun xaireValIsKindP(v: Any?, kname: String, deadGens: XaaeGenSet, mem: XaaeMemMa
                     kname == "hnode" -> {
                         (xaireTagHeadP(dv, "xaire-struct") && nth(1L, dv) == "hnode")
                     }
+                    kname == "ext-bytes" -> {
+                        (xaireTagHeadP(dv, "xaire-struct") && nth(1L, dv) == "ext-bytes")
+                    }
                     else -> {
                         null
                     }
@@ -3871,6 +3877,24 @@ fun xaireCheckFact(v: Any?, fact: Any?, env: XaaeEnvMap, deadGens: XaaeGenSet, m
                             }
                         }
                     }
+                }
+                hd == "len-is" -> {
+                    val k = nth(1L, fact)
+                    val (ok, l) = xaireValLen(v, deadGens, mem)
+                    when {
+                        ok == null -> {
+                            return Pair(null, l)
+                        }
+                        (numberp(l) && l == k) -> {
+                            return Pair(true, null)
+                        }
+                        else -> {
+                            return Pair(null, listOf("fact-fail", ctx + ": expected (len-is " + k.toString() + "), got " + l.toString()))
+                        }
+                    }
+                }
+                hd == "len-class" -> {
+                    return Pair(true, null)
                 }
                 hd == "len-lin" -> {
                     return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx)
