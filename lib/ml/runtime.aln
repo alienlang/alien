@@ -33,7 +33,7 @@
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
           rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
-          rt-plan-create rt-plan-run rt-plan-free rt-plan-info
+          rt-plan-create rt-plan-run rt-plan-run-async rt-plan-free rt-plan-info
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
           rt-reduce-axis rt-gather rt-scatter-add
@@ -1579,6 +1579,19 @@
            (ins (format-prefixed-ints-loop in-hs 0 nil))
            (ds (format-prefixed-ints-loop donate-hs 0 nil))
            (tail (cons (str (car ds)) (cdr ds)))
+           (tokens (cons "V1" (cons id-str (cons "PLAN_RUN"
+                     (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) tail))))))))
+      (parse-batch-handles (rt-rpc-framed sess id-str (string-join tokens " ")))))
+
+  ;; Queues a precompiled daemon plan asynchronously without joining the GPU stream.
+  (def rt-plan-run-async ((sess RtSession)
+                          (plan-id i64)
+                          (in-hs (list i64))
+                          (donate-hs (list i64))) -> (pair sym any) (!io !net !try)
+    (let* ((id-str (str (next-req-id)))
+           (ins (format-prefixed-ints-loop in-hs 0 nil))
+           (ds (format-prefixed-ints-loop donate-hs 0 nil))
+           (tail (append (cons (str (car ds)) (cdr ds)) (list "ASYNC")))
            (tokens (cons "V1" (cons id-str (cons "PLAN_RUN"
                      (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) tail))))))))
       (parse-batch-handles (rt-rpc-framed sess id-str (string-join tokens " ")))))

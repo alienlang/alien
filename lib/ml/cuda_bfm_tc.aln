@@ -8,8 +8,8 @@
 ;;;   dV = X^T @ (dY * XV)  - V * ((X^2)^T @ dY)                [D, R]
 ;;;
 ;;; Key fusions eliminating X^2, V^2, dxv, ds2, xa, xb, va, vb HBM traffic:
-;;;   * bfm-tc-fwd-ptx(-for):     Single-kernel dual-accumulator forward (BM=64, BN=64, BK=64,
-;;;     128 threads = 2x2 warps, 2-stage cp.async.cg.L2::256B, 32 KiB XOR-swizzled SMEM).
+;;;   * bfm-tc-fwd-ptx(-for):     Single-kernel dual-accumulator forward (BM=32, BN=64, BK=64,
+;;;     64 threads = 1x2 warps, 2-stage cp.async.cg.L2::256B, 24 KiB XOR-swizzled SMEM).
 ;;;     Squares A/B fragments in registers; optional train mode also emits XV = X @ V.
 ;;;   * bfm-tc-bwd-dx-ptx(-for):  Single-kernel fused bwd_prep + dual GEMM + bwd_merge for dX
 ;;;     (16 KiB static SMEM, reads X once in epilogue, zero intermediate HBM buffers).
@@ -83,9 +83,9 @@
     (if (and (bfm-tc-arch-ok-p arch) (bfm-tc-dt-ok-p dt)) t
       (error (cat who ": unsupported arch/dt " arch "/" (str dt)))))
 
-  ;; Grid (gx gy gz) for bfm-tc-fwd: (ceil(R/64), ceil(B/64), 1).
+  ;; Grid (gx gy gz) for bfm-tc-fwd: (ceil(R/64), ceil(B/32), 1).
   (def bfm-tc-fwd-grid ((b i64) (r i64)) -> (list i64)
-    (list (ceil-shr r 6) (ceil-shr b 6) 1))
+    (list (ceil-shr r 6) (ceil-shr b 5) 1))
 
   ;; Grid (gx gy gz) for bfm-tc-bwd-dx: (ceil(D/64), ceil(B/32), 1).
   (def bfm-tc-bwd-dx-grid ((b i64) (d i64)) -> (list i64)
@@ -350,6 +350,43 @@
           (cat "  setp.lt.u32 %p3, %r48, 8; @%p3 bra " lbl-l ";")
           (cat lbl-e ":"))))))
 
+  ;; Stage a 32x64 (stride128, 4 passes of 8 rows for 64 threads) tile into SMEM.
+  (def- stage-tile-128b-64t ((tag str) (sm-reg str) (gptr str)
+                              (row0 str) (col0 str) (rows-tot str) (cols-tot str)) -> (list str)
+    (lfor 0 4 (lambda ((ip i64))
+      (let ((lbl-s (cat tag "_sc_" (str ip)))
+            (lbl-e (cat tag "_dn_" (str ip)))
+            (lbl-l (cat tag "_lp_" (str ip))))
+        (list
+          (cat "  shr.u32 %r40, %r0, 3; add.u32 %r40, %r40, " (str (fx* ip 8)) ";")
+          "  and.b32 %r41, %r0, 7;"
+          "  and.b32 %r42, %r40, 7; xor.b32 %r42, %r41, %r42;"
+          "  shl.b32 %r43, %r40, 7; shl.b32 %r42, %r42, 4; add.u32 %r43, %r43, %r42;"
+          (cat "  add.u32 %r43, " sm-reg ", %r43;")
+          (cat "  add.u32 %r44, " row0 ", %r40;")
+          (cat "  shl.b32 %r45, %r41, 3; add.u32 %r45, " col0 ", %r45;")
+          (cat "  setp.lt.u32 %p2, %r44, " rows-tot ";")
+          (cat "  setp.lt.u32 %p3, %r45, " cols-tot ";")
+          "  and.pred %p2, %p2, %p3;"
+          "  selp.u32 %r46, %r44, 0, %p2;"
+          "  selp.u32 %r47, %r45, 0, %p2;"
+          (cat "  mul.wide.u32 %rd38, %r46, " cols-tot ";")
+          "  cvt.u64.u32 %rd39, %r47; add.u64 %rd38, %rd38, %rd39; shl.b64 %rd38, %rd38, 1;"
+          (cat "  add.u64 %rd38, " gptr ", %rd38;")
+          (cat "  @!%p20 bra " lbl-s ";")
+          "  selp.u32 %r48, 16, 0, %p2;"
+          "  cp.async.cg.shared.global.L2::256B [%r43], [%rd38], 16, %r48;"
+          (cat "  bra " lbl-e ";")
+          (cat lbl-s ":")
+          "  mov.u32 %r48, 0;"
+          (cat lbl-l ":")
+          "  mov.b16 %h2, 0;"
+          "  @%p2 ld.global.nc.b16 %h2, [%rd38];"
+          "  st.shared.b16 [%r43], %h2;"
+          "  add.u64 %rd38, %rd38, 2; add.u32 %r43, %r43, 2; add.u32 %r48, %r48, 1;"
+          (cat "  setp.lt.u32 %p3, %r48, 8; @%p3 bra " lbl-l ";")
+          (cat lbl-e ":"))))))
+
   ;; Emit 1 mma.sync.aligned.m16n8k16 into 4 f32 accumulator regs starting at acc-base.
   (def- emit-mma ((dt sym) (acc-base i64) (a0 str) (a1 str) (a2 str) (a3 str)
                   (b0 str) (b1 str)) -> (list str)
@@ -361,16 +398,14 @@
                  "{" c0 "," c1 "," c2 "," c3 "}, {" a0 "," a1 "," a2 "," a3 "}, "
                  "{" b0 "," b1 "}, {" c0 "," c1 "," c2 "," c3 "};"))))
 
-  ;; Hoisted fast K-step for BM=64, BN=64, BK=64 bfm_tc_fwd (64 accs: %f0..%f31 acc1, %f32..%f63 acc2).
-  ;; Each warp (2x2 grid) computes 32x32 (2 M-tiles x 4 N-tiles): 16 sq-half2 for 16 HMMA (1.0 ratio).
-  ;; Overlaps ldmatrix of kh+1 (B0 into %m8..%m11, A0 into %m0..%m3) with the last 4 HMMAs of kh!
+  ;; Hoisted fast K-step for BM=32, BN=64, BK=64 bfm_tc_fwd (64 threads = 1x2 warps, 32x32/warp).
+  ;; 64 accs (%f0..%f31 acc1, %f32..%f63 acc2): 16 sq-half2 for 16 HMMA (1.00 ratio) + 256 CTAs!
   (def- fwd-k-step ((arch str) (dt sym) (kh i64)) -> (list str)
     (let* ((ax (fx* kh 32))
            (bo (if (fx= kh 0) "" (cat "+" (str (fx* kh 2048)))))
            (nx-ax (fx* (fx+ kh 1) 32))
            (nx-bo (cat "+" (str (fx* (fx+ kh 1) 2048)))))
       (append
-        ;; Load fragments for kh (for kh>0, B0 and A0 were already prefetched at end of kh-1!)
         (if (fx= kh 0)
           (list
             "  add.u32 %r40, %r15, %r24;"
@@ -384,7 +419,6 @@
             "  add.u32 %r43, %r16, %r27;"
             "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%m4,%m5,%m6,%m7}, [%r40+2048];"
             (cat "  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%m12,%m13,%m14,%m15}, [%r43" bo "];")))
-        ;; Pass 1 (X@V): A0*B0, A1*B0 -> square B0 during A0*B1, A1*B1
         (emit-mma dt 0  "%m0" "%m1" "%m2" "%m3" "%m8"  "%m9")
         (emit-mma dt 4  "%m0" "%m1" "%m2" "%m3" "%m10" "%m11")
         (emit-mma dt 16 "%m4" "%m5" "%m6" "%m7" "%m8"  "%m9")
@@ -401,7 +435,6 @@
         (emit-mma dt 28 "%m4" "%m5" "%m6" "%m7" "%m14" "%m15")
         (sq-half2-s arch dt "%m2"  "%m2"  "%r50" "%r51" "%f64" "%f65")
         (sq-half2-s arch dt "%m3"  "%m3"  "%r52" "%r53" "%f66" "%f67")
-        ;; Pass 2 (X^2@V^2): A0^2 and B0^2 ready; square A1/B1 interleaved
         (emit-mma dt 32 "%m0" "%m1" "%m2" "%m3" "%m8"  "%m9")
         (sq-half2-s arch dt "%m4"  "%m4"  "%r50" "%r51" "%f64" "%f65")
         (emit-mma dt 36 "%m0" "%m1" "%m2" "%m3" "%m10" "%m11")
@@ -411,7 +444,6 @@
         (emit-mma dt 48 "%m4" "%m5" "%m6" "%m7" "%m8"  "%m9")
         (sq-half2-s arch dt "%m12" "%m12" "%r50" "%r51" "%f64" "%f65")
         (emit-mma dt 52 "%m4" "%m5" "%m6" "%m7" "%m10" "%m11")
-        ;; B0^2 (%m8..%m11) is now dead -> prefetch B0(kh+1) into %m8..%m11!
         (if (fx< kh 3)
           (list "  add.u32 %r42, %r16, %r26;"
                 (cat "  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%m8,%m9,%m10,%m11}, [%r42" nx-bo "];"))
@@ -421,7 +453,6 @@
         (sq-half2-s arch dt "%m15" "%m15" "%r52" "%r53" "%f66" "%f67")
         (emit-mma dt 40 "%m0" "%m1" "%m2" "%m3" "%m12" "%m13")
         (emit-mma dt 44 "%m0" "%m1" "%m2" "%m3" "%m14" "%m15")
-        ;; A0^2 (%m0..%m3) is now dead -> prefetch A0(kh+1) into %m0..%m3!
         (if (fx< kh 3)
           (list (cat "  xor.b32 %r41, %r24, " (str nx-ax) "; add.u32 %r40, %r15, %r41;")
                 "  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%m0,%m1,%m2,%m3}, [%r40];")
@@ -429,11 +460,11 @@
         (emit-mma dt 56 "%m4" "%m5" "%m6" "%m7" "%m12" "%m13")
         (emit-mma dt 60 "%m4" "%m5" "%m6" "%m7" "%m14" "%m15"))))
 
-  ;; Precompute hoisted ldmatrix SMEM offsets for BM=64, BN=64, BK=64 (128B rows for both X and V).
+  ;; Precompute hoisted ldmatrix SMEM offsets for BM=32, BN=64, BK=64 (64 threads, 1x2 warps, 128B rows).
   (def- fwd-precompute-ldm () -> (list str)
     (append
       (list
-        "  shl.b32 %r40, %r2, 5; and.b32 %r41, %r1, 15; add.u32 %r40, %r40, %r41;"
+        "  and.b32 %r40, %r1, 15;"
         "  shr.u32 %r41, %r1, 4;"
         "  and.b32 %r42, %r40, 7; xor.b32 %r42, %r41, %r42;"
         "  shl.b32 %r43, %r40, 7; shl.b32 %r42, %r42, 4; add.u32 %r24, %r43, %r42;")
@@ -446,63 +477,67 @@
             "  and.b32 %r42, %r40, 7; xor.b32 %r42, %r41, %r42;"
             (cat "  shl.b32 %r43, %r40, 7; shl.b32 %r42, %r42, 4; add.u32 " r-kh0 ", %r43, %r42;")))))))
 
-  ;; Hoisted fast-path cp.async.cg staging for BM=64, BN=64, BK=64 (unconditional 3-op fast path when interior).
+  ;; Hoisted fast-path cp.async.cg staging for BM=32, BN=64, BK=64 (64 threads: 4 X + 8 V async loads).
   (def- fwd-stage-fast ((tag str) (k-reg str) (smx-reg str) (smv-reg str)) -> (list str)
     (let ((lb-t (cat "L_FST_T_" tag)) (lb-d (cat "L_FST_D_" tag)))
-      (list
-        (cat "  add.u32 %r40, " k-reg ", 64; setp.le.u32 %p2, %r40, %r7; and.pred %p2, %p2, %p21; @!%p2 bra " lb-t ";")
-        ;; Interior full 64x64x64 tile: unconditional 3-operand cp.async.cg (zero selp, zero dynamic src_size)
-        (cat "  add.u32 %r42, " smx-reg ", %r32;")
-        "  cp.async.cg.shared.global.L2::256B [%r42], [%rd20], 16;"
-        "  add.u64 %rd39, %rd20, %rd21;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd39], 16;"
-        "  add.u64 %rd39, %rd39, %rd21;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+4096], [%rd39], 16;"
-        "  add.u64 %rd39, %rd39, %rd21;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+6144], [%rd39], 16;"
-        "  add.u64 %rd20, %rd20, 128;"
-        (cat "  add.u32 %r42, " smv-reg ", %r34;")
-        "  cp.async.cg.shared.global.L2::256B [%r42], [%rd22], 16;"
-        "  add.u64 %rd39, %rd22, %rd25;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd39], 16;"
-        "  add.u64 %rd39, %rd39, %rd25;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+4096], [%rd39], 16;"
-        "  add.u64 %rd39, %rd39, %rd25;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+6144], [%rd39], 16;"
-        "  add.u64 %rd22, %rd22, %rd24;"
-        (cat "  bra " lb-d ";")
-        (cat lb-t ":")
-        ;; Tail K tile (D % 64 != 0): exact per-chunk K bounds + pointer clamp
-        (cat "  add.u32 %r40, " k-reg ", %r36; setp.lt.u32 %p2, %r40, %r7;")
-        (cat "  add.u32 %r42, " smx-reg ", %r32;")
-        "  and.pred %p3, %p14, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd20, %rd0, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd20, %rd21;"
-        "  and.pred %p3, %p15, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd39, %rd21;"
-        "  and.pred %p3, %p17, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+4096], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd39, %rd21;"
-        "  and.pred %p3, %p18, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+6144], [%rd38], 16, %r41;"
-        "  add.u64 %rd20, %rd20, 128;"
-        (cat "  add.u32 %r40, " k-reg ", %r37; setp.lt.u32 %p2, %r40, %r7;")
-        (cat "  add.u32 %r42, " smv-reg ", %r34;")
-        "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd22, %rd1, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd22, %rd25; add.u32 %r40, %r40, 16; setp.lt.u32 %p2, %r40, %r7;"
-        "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd1, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd39, %rd25; add.u32 %r40, %r40, 16; setp.lt.u32 %p2, %r40, %r7;"
-        "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd1, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+4096], [%rd38], 16, %r41;"
-        "  add.u64 %rd39, %rd39, %rd25; add.u32 %r40, %r40, 16; setp.lt.u32 %p2, %r40, %r7;"
-        "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd1, %p3;"
-        "  cp.async.cg.shared.global.L2::256B [%r42+6144], [%rd38], 16, %r41;"
-        "  add.u64 %rd22, %rd22, %rd24;"
-        (cat lb-d ":")
-        "  cp.async.commit_group;")))
+      (append
+        (list
+          (cat "  add.u32 %r40, " k-reg ", 64; setp.le.u32 %p2, %r40, %r7; and.pred %p2, %p2, %p21; @!%p2 bra " lb-t ";")
+          (cat "  add.u32 %r42, " smx-reg ", %r32;")
+          "  cp.async.cg.shared.global.L2::256B [%r42], [%rd20], 16;"
+          "  add.u64 %rd39, %rd20, %rd21;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+1024], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd21;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd21;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+3072], [%rd39], 16;"
+          "  add.u64 %rd20, %rd20, 128;"
+          (cat "  add.u32 %r42, " smv-reg ", %r34;")
+          "  cp.async.cg.shared.global.L2::256B [%r42], [%rd22], 16;"
+          "  add.u64 %rd39, %rd22, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+1024], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+3072], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+4096], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+5120], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+6144], [%rd39], 16;"
+          "  add.u64 %rd39, %rd39, %rd25;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+7168], [%rd39], 16;"
+          "  add.u64 %rd22, %rd22, %rd24;"
+          (cat "  bra " lb-d ";")
+          (cat lb-t ":")
+          (cat "  add.u32 %r40, " k-reg ", %r36; setp.lt.u32 %p2, %r40, %r7;")
+          (cat "  add.u32 %r42, " smx-reg ", %r32;")
+          "  and.pred %p3, %p14, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd20, %rd0, %p3;"
+          "  cp.async.cg.shared.global.L2::256B [%r42], [%rd38], 16, %r41;"
+          "  add.u64 %rd39, %rd20, %rd21;"
+          "  and.pred %p3, %p15, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+1024], [%rd38], 16, %r41;"
+          "  add.u64 %rd39, %rd39, %rd21;"
+          "  and.pred %p3, %p17, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+2048], [%rd38], 16, %r41;"
+          "  add.u64 %rd39, %rd39, %rd21;"
+          "  and.pred %p3, %p18, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd0, %p3;"
+          "  cp.async.cg.shared.global.L2::256B [%r42+3072], [%rd38], 16, %r41;"
+          "  add.u64 %rd20, %rd20, 128;"
+          (cat "  add.u32 %r40, " k-reg ", %r37; setp.lt.u32 %p2, %r40, %r7;")
+          (cat "  add.u32 %r42, " smv-reg ", %r34;")
+          "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd22, %rd1, %p3;"
+          "  cp.async.cg.shared.global.L2::256B [%r42], [%rd38], 16, %r41;"
+          "  mov.u64 %rd39, %rd22;")
+        (lfor 1 8 (lambda ((ip i64))
+          (list
+            "  add.u64 %rd39, %rd39, %rd25; add.u32 %r40, %r40, 8; setp.lt.u32 %p2, %r40, %r7;"
+            "  and.pred %p3, %p16, %p2; selp.u32 %r41, 16, 0, %p3; selp.u64 %rd38, %rd39, %rd1, %p3;"
+            (cat "  cp.async.cg.shared.global.L2::256B [%r42+" (str (fx* ip 1024)) "], [%rd38], 16, %r41;"))))
+        (list "  add.u64 %rd22, %rd22, %rd24;"
+              (cat lb-d ":")
+              "  cp.async.commit_group;"))))
 
   ;; Store packed b32 half2 pair at [%rd35]/[%rd36] with 2B scalar fallback when %p22 is false.
   (def- store-half2-pair ((tag str) (m0 str) (m1 str)) -> (list str)
@@ -518,7 +553,7 @@
             "  @%p8 st.global.b16 [%rd36], %h0; @%p8 st.global.b16 [%rd36+2], %h1;"
             (cat lb-d ":"))))
 
-  ;; Epilogue for 64x64 bfm_tc_fwd: 2 M-tiles x 4 N-tiles per warp (2x2 warps) -> out = 0.5*(s1^2 - s2).
+  ;; Epilogue for 32x64 bfm_tc_fwd (64 threads = 1x2 warps): 2 M-tiles x 4 N-tiles per warp -> out = 0.5*(s1^2 - s2).
   (def- fwd-epilogue ((dt sym) (train-p bool)) -> (list str)
     (append
       (list "  shl.b32 %r42, %r3, 5; add.u32 %r42, %r10, %r42;"
@@ -528,7 +563,7 @@
       (lfor 0 2 (lambda ((mt i64))
         (append
           (list
-            (cat "  shl.b32 %r40, %r2, 5; add.u32 %r40, %r9, %r40; add.u32 %r40, %r40, %r4;"
+            (cat "  add.u32 %r40, %r9, %r4;"
                  (if (fx= mt 0) "" " add.u32 %r40, %r40, 16;"))
             "  add.u32 %r41, %r40, 8;"
             "  setp.lt.u32 %p4, %r40, %r6; setp.lt.u32 %p5, %r41, %r6;"
@@ -572,7 +607,7 @@
         (ptr-params pnames)
         (u32-params (list "B" "D" "R"))
         (list ")" "{"
-              "  .shared .align 16 .b8 sm_x[16384];"
+              "  .shared .align 16 .b8 sm_x[8192];"
               "  .shared .align 16 .b8 sm_v[16384];"
               "  .reg .pred %p<24>;"
               "  .reg .b16 %h<4>;"
@@ -584,13 +619,13 @@
         (list "  ld.param.u32 %r6, [p_B];"
               "  ld.param.u32 %r7, [p_D];"
               "  ld.param.u32 %r8, [p_R];")
-        ;; Fail-closed prologue guards (128 threads = 2x2 warps, BM=64, BN=64, BK=64, 2-stage 32 KiB SMEM)
-        (chk-block 128)
+        ;; Fail-closed prologue guards (64 threads = 1x2 warps, BM=32, BN=64, BK=64, 2-stage 24 KiB SMEM)
+        (chk-block 64)
         (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;")
         (chk-dim16 "%r7")
         (chk-dim16 "%r8")
         (chk-grid-ceil "x" "%r8" 64)
-        (chk-grid-ceil "y" "%r6" 64)
+        (chk-grid-ceil "y" "%r6" 32)
         (chk-grid-ceil "z" "1" 1)
         (chk-prod-u32 "%r6" "%r7") (chk-len "%rd10" "%rd36")
         (chk-prod-u32 "%r7" "%r8") (chk-len "%rd11" "%rd36")
@@ -599,47 +634,47 @@
         (lfor 0 (len pregs) (lambda ((i i64)) (chk-align (at pregs i) 1)))
         (list "  @%p0 trap;")
         (chk-nonnull pregs)
-        ;; Coordinates: 2x2 warps (wm=tid>>6, wn=(tid>>5)&1), m0=ctaid.y*64, n0=ctaid.x*64
+        ;; Coordinates: 1x2 warps (wn=tid>>5), m0=ctaid.y*32, n0=ctaid.x*64
         (chk-all-16b (list "%rd0" "%rd1"))
         (list "  mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31;"
-              "  shr.u32 %r2, %r0, 6; shr.u32 %r3, %r0, 5; and.b32 %r3, %r3, 1;"
+              "  mov.u32 %r2, 0; shr.u32 %r3, %r0, 5;"
               "  shr.u32 %r4, %r1, 2; and.b32 %r5, %r1, 3;"
-              "  mov.u32 %r9, %ctaid.y; shl.b32 %r9, %r9, 6;"
+              "  mov.u32 %r9, %ctaid.y; shl.b32 %r9, %r9, 5;"
               "  mov.u32 %r10, %ctaid.x; shl.b32 %r10, %r10, 6;"
               "  mov.u32 %r11, sm_x; mov.u32 %r12, sm_v;"
               "  mov.u32 %r13, 0; mov.u32 %r14, 0;")
         (lfor 0 64 (lambda ((fi i64)) (list (cat "  mov.f32 %f" (str fi) ", 0f00000000;"))))
         (fwd-precompute-ldm)
         (list "  @!%p20 bra L_FWD_SLOW;"
-              ;; Precompute sX/sV (64x64, 128B row) SMEM offset (%r32/%r34), single X/V base ptrs (%rd20/%rd22) + 16-row strides (%rd21/%rd25)
+              ;; Precompute sX(32x64)/sV(64x64) 128B-row SMEM offset (%r32/%r34), X/V base ptrs + 8-row strides
               "  shr.u32 %r40, %r0, 3; and.b32 %r41, %r0, 7; shl.b32 %r36, %r41, 3;"
               "  and.b32 %r42, %r40, 7; xor.b32 %r42, %r41, %r42;"
               "  shl.b32 %r43, %r40, 7; shl.b32 %r42, %r42, 4; add.u32 %r32, %r43, %r42;"
               "  cvt.u64.u32 %rd39, %r36;"
               "  add.u32 %r44, %r9, %r40; setp.lt.u32 %p14, %r44, %r6;"
               "  mul.wide.u32 %rd20, %r44, %r7; add.u64 %rd20, %rd20, %rd39; shl.b64 %rd20, %rd20, 1; add.u64 %rd20, %rd0, %rd20;"
-              "  cvt.u64.u32 %rd21, %r7; shl.b64 %rd21, %rd21, 5;"
-              "  add.u32 %r44, %r44, 16; setp.lt.u32 %p15, %r44, %r6;"
-              "  add.u32 %r44, %r44, 16; setp.lt.u32 %p17, %r44, %r6;"
-              "  add.u32 %r44, %r44, 16; setp.lt.u32 %p18, %r44, %r6;"
+              "  cvt.u64.u32 %rd21, %r7; shl.b64 %rd21, %rd21, 4;"
+              "  add.u32 %r44, %r44, 8; setp.lt.u32 %p15, %r44, %r6;"
+              "  add.u32 %r44, %r44, 8; setp.lt.u32 %p17, %r44, %r6;"
+              "  add.u32 %r44, %r44, 8; setp.lt.u32 %p18, %r44, %r6;"
               "  mov.u32 %r37, %r40; mov.u32 %r34, %r32;"
               "  shl.b32 %r45, %r41, 3; add.u32 %r45, %r10, %r45; setp.lt.u32 %p16, %r45, %r8;"
               "  selp.u32 %r47, %r45, 0, %p16; cvt.u64.u32 %rd39, %r47;"
               "  mul.wide.u32 %rd22, %r37, %r8; add.u64 %rd22, %rd22, %rd39; shl.b64 %rd22, %rd22, 1; add.u64 %rd22, %rd1, %rd22;"
-              "  cvt.u64.u32 %rd25, %r8; shl.b64 %rd25, %rd25, 5; shl.b64 %rd24, %rd25, 2;"
-              "  add.u32 %r44, %r9, 64; setp.le.u32 %p21, %r44, %r6;"
+              "  cvt.u64.u32 %rd25, %r8; shl.b64 %rd25, %rd25, 4; shl.b64 %rd24, %rd25, 3;"
+              "  add.u32 %r44, %r9, 32; setp.le.u32 %p21, %r44, %r6;"
               "  add.u32 %r45, %r10, 64; setp.le.u32 %p2, %r45, %r8; and.pred %p21, %p21, %p2;")
         ;; 2-stage Fast Prologue: stage K=0 into stage 0, wait, bar.sync 0
         (fwd-stage-fast "p0" "%r13" "%r11" "%r12")
         (list "  cp.async.wait_group 0;"
               "  bar.sync 0;"
               "L_FWD_K:"
-              "  shl.b32 %r15, %r14, 13; add.u32 %r15, %r11, %r15;"
+              "  shl.b32 %r15, %r14, 12; add.u32 %r15, %r11, %r15;"
               "  shl.b32 %r16, %r14, 13; add.u32 %r16, %r12, %r16;"
               "  add.u32 %r22, %r13, 64; setp.lt.u32 %p10, %r22, %r7;"
               "  @!%p10 bra L_FWD_NO_PF;"
               "  xor.b32 %r21, %r14, 1;"
-              "  shl.b32 %r19, %r21, 13; add.u32 %r19, %r11, %r19;"
+              "  shl.b32 %r19, %r21, 12; add.u32 %r19, %r11, %r19;"
               "  shl.b32 %r20, %r21, 13; add.u32 %r20, %r12, %r20;")
         (fwd-stage-fast "lp" "%r22" "%r19" "%r20")
         (list "L_FWD_NO_PF:")
@@ -657,12 +692,10 @@
               "L_FWD_SLOW:"
               "  mov.u32 %r15, %r11; mov.u32 %r16, %r12;"
               "L_FWD_SK:")
-        (stage-tile-128b "fxs0" "%r11" "%rd0" "%r9" "%r13" "%r6" "%r7")
-        (list "  add.u32 %r22, %r9, 32; add.u32 %r20, %r11, 4096;")
-        (stage-tile-128b "fxs1" "%r20" "%rd0" "%r22" "%r13" "%r6" "%r7")
-        (stage-tile-128b "fvs0" "%r12" "%rd1" "%r13" "%r10" "%r7" "%r8")
+        (stage-tile-128b-64t "fxs0" "%r11" "%rd0" "%r9" "%r13" "%r6" "%r7")
+        (stage-tile-128b-64t "fvs0" "%r12" "%rd1" "%r13" "%r10" "%r7" "%r8")
         (list "  add.u32 %r22, %r13, 32; add.u32 %r20, %r12, 4096;")
-        (stage-tile-128b "fvs1" "%r20" "%rd1" "%r22" "%r10" "%r7" "%r8")
+        (stage-tile-128b-64t "fvs1" "%r20" "%rd1" "%r22" "%r10" "%r7" "%r8")
         (list "  bar.sync 0;")
         (fwd-k-step arch dt 0)
         (fwd-k-step arch dt 1)
@@ -1159,8 +1192,8 @@
 
   (def- dt-kernels ((arch str) (dt sym)) -> (list (list any))
     (list
-      (list (bfm-tc-fwd-name dt nil) (bfm-tc-fwd-ptx-for arch dt nil) 128)
-      (list (bfm-tc-fwd-name dt t)   (bfm-tc-fwd-ptx-for arch dt t)   128)
+      (list (bfm-tc-fwd-name dt nil) (bfm-tc-fwd-ptx-for arch dt nil) 64)
+      (list (bfm-tc-fwd-name dt t)   (bfm-tc-fwd-ptx-for arch dt t)   64)
       (list (bfm-tc-bwd-dx-name dt)  (bfm-tc-bwd-dx-ptx-for arch dt)  128)
       (list (bfm-tc-bwd-dv-s1-name dt) (bfm-tc-bwd-dv-s1-ptx-for arch dt) 128)
       (list (bfm-tc-bwd-dv-s2-name dt) (bfm-tc-bwd-dv-s2-ptx-for arch dt) 256)))
