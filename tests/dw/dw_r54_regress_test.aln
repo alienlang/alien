@@ -159,8 +159,29 @@
          (miss-rej
            (match (ice/dw-iceberg-decode-metadata mj-miss "ice_miss")
              ((res/Err (s/DwErrCorrupt _)) t)
-             (_ (error "iceberg missing current-schema-id must return DwErrCorrupt")))))
-    (and ok-match miss-rej)))
+             (_ (error "iceberg missing current-schema-id must return DwErrCorrupt"))))
+         ;; Duplicate-key parser-differential smuggling, mismatched delimiters, trailing garbage, negative fields, and GC protection.
+         (mf-dup "{\"files\":[{\"path\":\"data/ok.parquet\",\"rows\":1,\"bytes\":10,\"format\":\"PARQUET\",\"path\":\"../../etc/passwd\"}]}")
+         (mf-delim "{\"files\":[}]}")
+         (mf-trail "{\"files\":[]} GARBAGE")
+         (mj-dup "{\"format-version\":2,\"table-uuid\":\"u1\",\"location\":\"/safe\",\"location\":\"/../../etc\",\"last-sequence-number\":1,\"last-updated-ms\":1,\"current-snapshot-id\":-1,\"current-schema-id\":0,\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"a\",\"required\":true,\"type\":\"long\"}]}],\"snapshots\":[]}")
+         (mj-neg "{\"format-version\":2,\"table-uuid\":\"u1\",\"location\":\"/safe\",\"last-sequence-number\":-1,\"last-updated-ms\":1,\"current-snapshot-id\":-1,\"current-schema-id\":0,\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"a\",\"required\":true,\"type\":\"long\"}]}],\"snapshots\":[]}")
+         (mj-csid "{\"format-version\":2,\"table-uuid\":\"u1\",\"location\":\"/safe\",\"last-sequence-number\":1,\"last-updated-ms\":1,\"current-snapshot-id\":-2,\"current-schema-id\":0,\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"a\",\"required\":true,\"type\":\"long\"}]}],\"snapshots\":[]}")
+         (sec-rej
+           (and (res/err-p (ice/dw-iceberg-decode-manifest-json mf-dup))
+                (res/err-p (ice/dw-iceberg-decode-manifest-json mf-delim))
+                (res/err-p (ice/dw-iceberg-decode-manifest-json mf-trail))
+                (res/err-p (ice/dw-iceberg-decode-metadata mj-dup "ice_dup"))
+                (res/err-p (ice/dw-iceberg-decode-metadata mj-neg "ice_neg"))
+                (res/err-p (ice/dw-iceberg-decode-metadata mj-csid "ice_csid"))))
+         (gc-ok
+           (let ((all-k (s/dw-pvec-from-list (list "snapshots/v0.alndwc" "snapshots/v1.alndwc" "data/live.parquet")))
+                 (live-k (s/dw-pvec-from-list (list "data/live.parquet"))))
+             (and (match (ice/dw-lakehouse-plan-gc all-k live-k "snapshots/")
+                    ((res/Ok dead) (fx= (pvec-len dead) 0))
+                    ((res/Err _) nil))
+                  (res/err-p (ice/dw-lakehouse-plan-gc all-k live-k "../evil/"))))))
+    (and ok-match miss-rej sec-rej gc-ok)))
 
 ;; Build a string of `n` ASCII '0' characters.
 (def- mk-zeros ((n i64) (acc str)) -> str
@@ -176,6 +197,8 @@
          (sc-i64 (mk-sc "x" (s/DwI64)))
          (sc-i32 (mk-sc "i" (s/DwI32)))
          (sc-dt (mk-sc "d" (s/DwDate32)))
+         (sc-dec (mk-sc "m" (s/DwDec64 2)))
+         (sc-f32 (mk-sc "r" (s/DwF32)))
          (bad-f1 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.-5\n" nil 44) ((res/Err _) t) (_ (error "1.-5 must fail"))))
          (bad-f2 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.+5\n" nil 44) ((res/Err _) t) (_ (error "1.+5 must fail"))))
          (bad-f3 (match (csv/dw-csv-parse-table sbbf sc-f64 ".\n" nil 44) ((res/Err _) t) (_ (error "bare . must fail"))))
@@ -184,6 +207,10 @@
                     ((res/Err (s/DwErrOverflow _)) t) (_ (error "i64 overflow must return DwErrOverflow"))))
          (ok-i61-min (match (csv/dw-csv-parse-table sbbf sc-i64 "-1152921504606846976\n" nil 44)
                        ((res/Ok _) t) ((res/Err e) (error (cat "DW-I61-MIN failed: " (s/dw-err-msg e))))))
+         (bad-dec-min (match (csv/dw-csv-parse-table sbbf sc-dec "-1152921504606846976\n" nil 44)
+                        ((res/Err (s/DwErrOverflow _)) t) (_ (error "DwDec64 DW-I61-MIN must return DwErrOverflow"))))
+         (bad-f32-hi (match (csv/dw-csv-parse-table sbbf sc-f32 "1e100\n" nil 44)
+                       ((res/Err (s/DwErrOverflow _)) t) (_ (error "DwF32 overflow must return DwErrOverflow"))))
          (bad-i32-hi (match (csv/dw-csv-parse-table sbbf sc-i32 "2147483648\n" nil 44)
                        ((res/Err (s/DwErrOverflow _)) t) (_ (error "i32 > max must return DwErrOverflow"))))
          (bad-i32-lo (match (csv/dw-csv-parse-table sbbf sc-i32 "-2147483649\n" nil 44)
@@ -210,7 +237,7 @@
                      (and (f64> v 0.0) (f64= v 1.0e-301))))
                   (_ nil))))
              ((res/Err e) (error (cat "1e-301 frac failed: " (s/dw-err-msg e)))))))
-    (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
+    (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-dec-min bad-f32-hi bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
 
 (def main () -> str
   (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards))

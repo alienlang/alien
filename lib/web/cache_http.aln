@@ -106,14 +106,14 @@
            (cat "response-cache: head-equivalent-to-get conflicts with explicit HEAD route under " p))
           (t (validate-routes (cdr rs) inv (put seen p t)))))))
 
-  ;; Normalize and validate configured vary-headers, rejecting credentials in shared scope and duplicates.
+  ;; Normalize and validate configured vary-headers, rejecting invalid header names, credentials in shared scope, and duplicates.
   (def- validate-vary ((hs (list str)) (shared bool) (seen (map str bool)) (acc (list str)))
       -> (res/Result (list str) str)
     (if (null hs)
       (res/Ok (reverse acc))
       (let ((k (wt/ascii-lower (wt/trim-ows (car hs)))))
         (cond
-          ((or (equal k "") (equal k "*") (equal k "accept-encoding"))
+          ((or (equal k "") (equal k "*") (equal k "accept-encoding") (not (wt/valid-header-name-p k)))
            (res/Err (cat "response-cache: disallowed vary header: " k)))
           ((has seen k) (res/Err (cat "response-cache: duplicate vary header: " k)))
           ((and shared (or (equal k "cookie") (equal k "authorization") (equal k "proxy-authorization")))
@@ -341,14 +341,15 @@
              ((sb2 !strbuf) (strbuf-push-str! (push-u16-be! sb1 (len v)) v)))
         (push-env-hdrs! sb2 (cdr hs)))))
 
-  ;; Encode a single-part RespBytes or RespHtml response into AWC1 binary envelope bytes, or nil if over header caps.
+  ;; Encode a single-part RespBytes or RespHtml response into AWC1 binary envelope bytes, or nil if invalid or over caps.
   (def resp-envelope-encode ((resp wt/WebResp)) -> (? str)
-    (let* ((b (wt/webresp-body resp))
+    (let* ((status (wt/webresp-status resp))
+           (b (wt/webresp-body resp))
            (pair-bf (match b
                       ((wt/RespBytes s) (cons s (wt/webresp-raw-html-unsafe resp)))
                       ((wt/RespHtml d) (if (fx= (html/safehtml-part-count d) 1) (cons (html/safehtml-bytes d) t) nil))
                       (_ nil))))
-      (if (null pair-bf)
+      (if (or (not (wt/resp-status-final-p status)) (null pair-bf) (res/err-p (wt/validate-resp-headers resp)))
         nil
         (let ((hdrs (collect-env-hdrs (wt/webresp-headers resp) 0 0 nil)))
           (if (null hdrs)
@@ -356,7 +357,7 @@
             (let* ((body (car pair-bf))
                    (flags (if (cdr pair-bf) 1 0))
                    ((sb0 !strbuf) (strbuf-new (fx+ 128 (len body))))
-                   ((sb1 !strbuf) (strbuf-push-byte! (push-u16-be! (strbuf-push-str! sb0 "AWC1") (wt/webresp-status resp)) flags))
+                   ((sb1 !strbuf) (strbuf-push-byte! (push-u16-be! (strbuf-push-str! sb0 "AWC1") status) flags))
                    ((sb2 !strbuf) (push-env-hdrs! (push-u16-be! sb1 (len hdrs)) hdrs))
                    ((sb3 !strbuf) (strbuf-push-str! (push-u32-be! sb2 (len body)) body)))
               (strbuf-to-str sb3)))))))
@@ -385,7 +386,7 @@
                    nil
                    (decode-env-hdrs s p4 n (fx- rem 1) nnb (cons (cons k v) acc)))))))))))
 
-  ;; Decode an AWC1 binary envelope back into a WebResp (preserving SafeHtml provenance via raw-html-unsafe), or nil.
+  ;; Decode an AWC1 binary envelope back into a validated final WebResp (preserving SafeHtml provenance via raw-html-unsafe), or nil.
   (def resp-envelope-decode ((raw str)) -> (? wt/WebResp)
     (let ((n (len raw)))
       (if (or (fx< n 13) (not (string-eq-at raw 0 "AWC1")))
@@ -393,7 +394,7 @@
         (let* ((status (read-u16-be raw 4))
                (flags (byte raw 6))
                (hcnt (read-u16-be raw 7)))
-          (if (or (fx< status 100) (fx> status 599) (fx> hcnt 64) (not (fx= (fxand flags 254) 0)))
+          (if (or (not (wt/resp-status-final-p status)) (fx> hcnt 64) (not (fx= (fxand flags 254) 0)))
             nil
             (let ((hres (decode-env-hdrs raw 9 n hcnt 0 nil)))
               (if (null hres)
@@ -406,8 +407,9 @@
                            (bstart (fx+ p 4)))
                       (if (not (fx= (fx+ bstart blen) n))
                         nil
-                        (wt/make-webresp status hdrs nil (wt/RespBytes (sub raw bstart n))
-                          (not (fx= (fxand flags 1) 0))))))))))))))
+                        (let ((resp (wt/make-webresp status hdrs nil (wt/RespBytes (sub raw bstart n))
+                                      (not (fx= (fxand flags 1) 0)))))
+                          (if (res/ok-p (wt/validate-resp-headers resp)) resp nil)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Conservative Response Admission & TTL Calculation
@@ -480,7 +482,10 @@
         ((not (equal (wt/webreq-method req) "GET")) nil)
         ((req-has-body-p req) nil)
         ((not (fx= (wt/webresp-status resp) 200)) nil)
-        ((or (not (null (hc/header-values hdrs "set-cookie"))) (not (null (hc/header-values trl "set-cookie")))) nil)
+        ((or (not (null (hc/header-values hdrs "set-cookie")))
+             (not (null (hc/header-values trl "set-cookie")))
+             (not (null (hc/header-values hdrs "set-cookie2")))
+             (not (null (hc/header-values trl "set-cookie2")))) nil)
         ((or (not (null (hc/header-values hdrs "content-encoding"))) (not (null (hc/header-values trl "content-encoding")))) nil)
         ((cmpc/compress-secret-signal-p resp) nil)
         ((or (csp-nonce-hdr-p csp-lines) (body-nonce-p (wt/webresp-body resp))) nil)
