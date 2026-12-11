@@ -508,6 +508,10 @@
 (def- mk-dlx-rows ((rows (list (list i64)))) -> (vec i64-vec)
   (dlx-rows rows (vec-make (length rows) (i64-vec-make 0 0)) 0))
 
+;; Builds n singleton rows ((0) (1) ... (n-1)) to stress DLX recursion depth without native stack growth.
+(def- mk-dlx-unit-rows ((i i64) (n i64) (out (!vec i64-vec))) -> (vec i64-vec)
+  (if (fx= i n) out (mk-dlx-unit-rows (fx+ i 1) n (put out i (i64-vec-make 1 i)))))
+
 ;; HIGH-2, MEDIUM-1, MEDIUM-2, LOW-2, LOW-3.
 (def- review-tests () -> (list str)
   (let* ((php4 (flat 20 (pigeon 4))) (run (sat/sat-solve-flat php4 (sat/sat-budget-default)))
@@ -548,7 +552,13 @@
                 "dlx: high secondary column c=2049 p=2")
           (test (equal (dlx/sat-dlx-count 7 2049 (mk-dlx-rows '((3 1 5) (0) (0) (2047 2 6 4))) (cdcl/sat-default-limits))
                        (r/Ok 2))
-                "dlx: high secondary column c=2049 p=7"))))
+                "dlx: high secondary column c=2049 p=7")
+          (test (equal (dlx/sat-dlx-count 324 324 (mk-dlx-unit-rows 0 324 (vec-make 324 (i64-vec-make 0 0))) (cdcl/sat-default-limits))
+                       (r/Ok 1))
+                "dlx: iterative packed torus depth 324")
+          (test (equal (dlx/sat-dlx-count 2045 2045 (mk-dlx-unit-rows 0 2045 (vec-make 2045 (i64-vec-make 0 0))) (cdcl/sat-default-limits))
+                       (r/Ok 1))
+                "dlx: iterative packed torus max packed depth 2045"))))
 
 ;; Repeats s n times in O(log n) concatenations for regression inputs.
 (def- str-repeat ((s str) (n i64)) -> str
