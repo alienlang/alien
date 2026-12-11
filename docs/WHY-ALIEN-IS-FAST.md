@@ -360,7 +360,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
   - Exploratory encode suite vs C libraries: **1.15x-1.99x** faster PNG encode vs `libpng 1.6.59` across all 4 rows (`37.44` vs `42.93 ms` on `ui_840x630` up to `163.7` vs `326.0 ms` on `gray_1920x1080`) and **1.09x-1.58x** faster `VP8L` preset-6 encode vs `libwebp 1.6.0` across all 3 rows (`60.15` vs `65.83 ms` up to `502.6` vs `795.3 ms`).
-  - Zero-import decode-only Wasm32 SDK: **486.0 KiB** gz9 (`1.25 MiB` raw), backed by **73 public / 152 total** Lean 4 proofs.
+  - Zero-import decode-only Wasm32 SDK: **486.0 KiB** gz9 (`1.25 MiB` raw), backed by **82 public / 169 total** Lean 4 proofs.
 
 ---
 
