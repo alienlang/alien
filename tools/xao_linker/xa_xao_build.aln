@@ -2702,7 +2702,7 @@
              (acc2 (if (fx> eqp 0) (cons (cons (sub raw 0 eqp) (sub raw (fx+ eqp 1) (len raw))) acc) acc)))
         (xal-dbg-extract-maps tc-mode he acc2)))))
 
-;; Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+;; Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls.
 (def- xal-dbg-lisp-str-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
   (if (fx>= i n)
     (cat "\"" (bytes-concat (reverse acc)) "\"")
@@ -2712,6 +2712,9 @@
           ((fx= c 92) (cons "\\\\" acc))
           ((fx= c 34) (cons "\\\"" acc))
           ((fx= c 10) (cons "\\n" acc))
+          ((fx= c 13) (cons "\\r" acc))
+          ((fx= c 9) (cons "\\t" acc))
+          ((or (fx< c 32) (fx= c 127)) acc)
           (t (cons (bytes-byte c) acc)))))))
 
 ;; Format a list of strings as an Alien string list literal `("a" "b" ...)`.
@@ -2759,12 +2762,14 @@
   (and (stringp bs) (fx>= (len bs) 64)
        (fx= (at bs 0) 127) (fx= (at bs 1) 69) (fx= (at bs 2) 76) (fx= (at bs 3) 70)))
 
-;; Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+;; Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
 (def- xal-dbg-compile-argv ((comp-bin str) (target str) (tc-mode str) (man-path str) (out-elf str) (dbg-spec str)) -> xal-StrList
   (let* ((is-a64 (equal target "aarch64-linux"))
          (o2 (xal-o2-mode-p tc-mode))
          (acr (xal-acr-mode-of tc-mode))
          (vir (xal-verify-ir-mode-p tc-mode))
+         (plus (string-find tc-mode "+" 0))
+         (tcm (if (fx< plus 0) tc-mode (sub tc-mode 0 plus)))
          (entry (cond
                   ((not (equal acr "")) (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
                   (vir "xa-compile-air-elf-verified")
@@ -2774,17 +2779,30 @@
                    ((not (equal acr ""))
                     (cat "(" (if o2 "t " "nil ") (if (equal acr "acr-coop") "nil " "t ") "nil \"all\" nil " dbg-spec ")"))
                    (vir
-                    (cat "(\"all\" t nil nil " (if o2 "t " "nil ") "nil nil " (if is-a64 "t " "nil ") dbg-spec ")"))
+                    (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " (if is-a64 "t " "nil ") dbg-spec ")"))
                    (t
-                    (cat "(\"all\" t nil nil " (if o2 "t " "nil ") "nil nil " dbg-spec ")"))))
+                    (cat "(\"all\" t nil t " (if o2 "t " "nil ") "nil nil " dbg-spec ")"))))
          (b0 (list comp-bin "--call" entry "--aln-manifest" man-path "--args" args-s "--out-elf" out-elf))
          (b1 (cond
-               ((fx>= (string-find tc-mode "strict" 0) 0) (append b0 (list "--strict-types")))
-               ((fx>= (string-find tc-mode "notc" 0) 0) (append b0 (list "--no-typecheck")))
+               ((equal tcm "strict") (append b0 (list "--strict-types")))
+               ((equal tcm "notc") (append b0 (list "--no-typecheck")))
                (t b0)))
-         (b2 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b1 (list "--fp-contract=fast")) b1))
-         (lse (if is-a64 (xal-a64-lse-dd-flag tc-mode) nil)))
-    (if lse (append b2 (list lse)) b2)))
+         (lse (if is-a64 (xal-a64-lse-dd-flag tc-mode) nil))
+         (dp (if is-a64 (xal-a64-dp-dd-flag tc-mode) nil))
+         (fpc (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0))
+         (extra (append (if vir (list "--verify-ir") nil)
+                        (append (if fpc (list "--fp-contract=fast") nil)
+                                (append (if lse (list lse) nil)
+                                        (if dp (list dp) nil))))))
+    (if extra (append b1 (cons "--" extra)) b1)))
+
+;; Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.
+(def- xal-dbg-hashes-match-p ((ps xal-StrList) (hs xal-StrList)) -> bool (!fs-ro !try)
+  (cond
+    ((null ps) (null hs))
+    ((null hs) nil)
+    ((null (xal-read-matching-source (car ps) (car hs))) nil)
+    (t (xal-dbg-hashes-match-p (cdr ps) (cdr hs)))))
 
 ;; Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
 (def- xal-dbg-rd-u64-le ((bs str) (off i64)) -> i64
@@ -2855,36 +2873,46 @@
                  (dspec (cat "(" (xal-dbg-lisp-str-loop cwd 0 (len cwd) nil) " "
                              (xal-dbg-lisp-slist (reverse abs-paths) nil) " () "
                              (xal-dbg-lisp-plist pmaps nil) " nil)"))
-                 (_wm (bytes-write-file (bytes-concat (xal-macho-man-lines abs-paths nil)) tmp-man 384))
-                 (ex (sys-exec (xal-dbg-compile-argv comp-bin target tc-mode tmp-man tmp-elf dspec) "")))
-            (xa-try (lambda () (sys-unlink tmp-man)))
-            (if (not (fx= (car ex) 0))
+                 (wm-ok (bytes-write-file (bytes-concat (xal-macho-man-lines abs-paths nil)) tmp-man 384)))
+            (if (not wm-ok)
               (progn
-                (xa-try (lambda () (sys-unlink tmp-elf)))
-                (values nil nil (cat "-g ELF64 compile failed: " (nth 2 ex) (cadr ex))))
-              (let ((bs0 (xal-read-input tmp-elf)))
-                (if (not (xal-dbg-elf-valid-p bs0))
-                  (progn
-                    (xa-try (lambda () (sys-unlink tmp-elf)))
-                    (values nil nil "Invalid ELF64 binary emitted for -g build"))
-                  (let ((bs (xal-dbg-patch-bss-size bs0 bss-size)))
-                    (if (null bs)
-                      (progn
-                        (xa-try (lambda () (sys-unlink tmp-elf)))
-                        (values nil nil "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"))
-                      (let* ((wrote-p (or (fx= bss-size 180224) (bytes-write-file bs tmp-elf 384)))
-                             (dig (xal-sha256-hex (cat "ELF-DBG-V1\n" dkey "\n" bs)))
-                             (ch-ok (and wrote-p (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-elf) "")) 0)))
-                             (pub-ok (and ch-ok
-                                          (bytes-write-file dig tmp-sha 384)
-                                          (sys-rename tmp-elf elf-path)
-                                          (sys-rename tmp-sha sha-path))))
-                        (if pub-ok
-                          (values bs nil nil)
-                          (progn
-                            (xa-try (lambda () (sys-unlink tmp-elf)))
-                            (xa-try (lambda () (sys-unlink tmp-sha)))
-                            (values nil nil (cat "Cannot publish cached -g ELF64 binary: " elf-path))))))))))))))))
+                (xa-try (lambda () (sys-unlink tmp-man)))
+                (values nil nil "Cannot write temporary manifest for -g ELF64 build"))
+              (let ((ex (sys-exec (xal-dbg-compile-argv comp-bin target tc-mode tmp-man tmp-elf dspec) "")))
+                (xa-try (lambda () (sys-unlink tmp-man)))
+                (cond
+                  ((not (fx= (car ex) 0))
+                   (progn
+                     (xa-try (lambda () (sys-unlink tmp-elf)))
+                     (values nil nil (cat "-g ELF64 compile failed: " (nth 2 ex) (cadr ex)))))
+                  ((not (xal-dbg-hashes-match-p abs-paths ord-hashes))
+                   (progn
+                     (xa-try (lambda () (sys-unlink tmp-elf)))
+                     (values nil nil "Source changed during -g ELF64 build")))
+                  (t
+                   (let ((bs0 (xal-read-input tmp-elf)))
+                     (if (not (xal-dbg-elf-valid-p bs0))
+                       (progn
+                         (xa-try (lambda () (sys-unlink tmp-elf)))
+                         (values nil nil "Invalid ELF64 binary emitted for -g build"))
+                       (let ((bs (xal-dbg-patch-bss-size bs0 bss-size)))
+                         (if (null bs)
+                           (progn
+                             (xa-try (lambda () (sys-unlink tmp-elf)))
+                             (values nil nil "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"))
+                           (let* ((wrote-p (or (fx= bss-size 180224) (bytes-write-file bs tmp-elf 384)))
+                                  (dig (xal-sha256-hex (cat "ELF-DBG-V1\n" dkey "\n" bs)))
+                                  (ch-ok (and wrote-p (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-elf) "")) 0)))
+                                  (pub-ok (and ch-ok
+                                               (bytes-write-file dig tmp-sha 384)
+                                               (sys-rename tmp-elf elf-path)
+                                               (sys-rename tmp-sha sha-path))))
+                             (if pub-ok
+                               (values bs nil nil)
+                               (progn
+                                 (xa-try (lambda () (sys-unlink tmp-elf)))
+                                 (xa-try (lambda () (sys-unlink tmp-sha)))
+                                 (values nil nil (cat "Cannot publish cached -g ELF64 binary: " elf-path)))))))))))))))))))
 
 ;; Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
 (def xal-build-linux-dbg-manifest ((target str) (manifest-path str) (out-elf str) (compiler vec) (cache-dir str)
