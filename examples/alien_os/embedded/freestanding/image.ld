@@ -22,5 +22,5 @@ SECTIONS
     stack_top = .;
   } :stack
   ASSERT(stack_top + 4096 <= image_base + 0x02000000, "image exceeds load window")
-  /DISCARD/ : { *(.note.GNU-stack) *(.comment) }
+  /DISCARD/ : { *(.note.GNU-stack) *(.note.gnu.property) *(.comment) }
 }

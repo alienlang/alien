@@ -143,6 +143,22 @@
          (print (cat "[SKIP] " target " exact-ELF execution: " (get (get m "execution") "reason")))
          t)))))
 
+;; Validate one Layer-1 T0 4-root leaf ELF audit record, printing an explicit [SKIP] when the target cross-linker is absent.
+(def- check-t0-target ((m (map str any)) (target str)) -> bool !io
+  (let ((status (get m "status")))
+    (cond
+      ((equal status "skipped")
+       (require (fp/target-valid-p m target) "bad T0 tool skip record")
+       (print (cat "[SKIP] layer1_t0_audit " target ": " (get m "reason")))
+       nil)
+      (t
+       (require (and (equal status "layer1_t0_audited") (fx= (get m "leaf_count") 4)
+                     (fx> (get m "text_bytes") 0) (fx= (get m "rodata_bytes") 0) (fx= (get m "bss_bytes") 0))
+                (cat "Layer-1 T0 4-root leaf ELF audit failed on " target))
+       (print (cat "[PASS] layer1_t0_audit: " target " (text=" (str (get m "text_bytes"))
+                   "B leaves=" (str (get m "leaf_bin_bytes")) "B no-libc OK)"))
+       t))))
+
 ;; Audit both architectures without modifying the benchmark snapshot, including the Layer-1 T0 4-root leaf inventory.
 (def- test-fixtures ((tmp str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((dir (sh/path-join tmp "evidence"))
@@ -151,14 +167,9 @@
          (x (test-images (get report "x86_64_none") "x86_64-none" "aarch64-none" dir))
          (a (test-images (get report "aarch64_none") "aarch64-none" "x86_64-none" dir))
          (t0rep (json-result (footprint (list "--audit-t0" t0dir))))
-         (tx (get t0rep "x86_64_none")) (ta (get t0rep "aarch64_none")))
-    (require (and (equal (get tx "status") "layer1_t0_audited") (fx= (get tx "leaf_count") 4)
-                  (fx> (get tx "text_bytes") 0) (fx= (get tx "rodata_bytes") 0) (fx= (get tx "bss_bytes") 0)
-                  (equal (get ta "status") "layer1_t0_audited") (fx= (get ta "leaf_count") 4)
-                  (fx> (get ta "text_bytes") 0) (fx= (get ta "rodata_bytes") 0) (fx= (get ta "bss_bytes") 0))
-             "Layer-1 T0 4-root leaf ELF audit failed on x86_64-none or aarch64-none")
-    (print (cat "[PASS] layer1_t0_audit: x86_64-none (text=" (str (get tx "text_bytes")) "B leaves=" (str (get tx "leaf_bin_bytes"))
-                "B no-libc OK) & aarch64-none (text=" (str (get ta "text_bytes")) "B leaves=" (str (get ta "leaf_bin_bytes")) "B no-libc OK)"))
+         (tx-ok (check-t0-target (get t0rep "x86_64_none") "x86_64-none"))
+         (ta-ok (check-t0-target (get t0rep "aarch64_none") "aarch64-none")))
+    (require (or tx-ok ta-ok) "Layer-1 T0 4-root leaf ELF audit skipped on both targets")
     (if (or x a)
       (rejected (list "--json") "refusing to publish fixture sizes")
       t)
