@@ -511,25 +511,29 @@ static int ui_reset(void *c) {
   return AM_OK;
 }
 static void resetPooledView(UIView *v) {
-  for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
-    [v removeGestureRecognizer:g];
+  if (v.gestureRecognizers.count > 0) {
+    for (UIGestureRecognizer *g in [v.gestureRecognizers copy]) {
+      [v removeGestureRecognizer:g];
+    }
   }
-  v.transform = CGAffineTransformIdentity;
-  v.alpha = 1.0;
-  v.hidden = NO;
-  v.userInteractionEnabled = YES;
+  if ([v isKindOfClass:UIImageView.class]) ((UIImageView *)v).image = nil;
+  if (!CGAffineTransformIsIdentity(v.transform)) v.transform = CGAffineTransformIdentity;
+  if (v.alpha != 1.0) v.alpha = 1.0;
+  if (v.hidden) v.hidden = NO;
+  if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
   v.backgroundColor = UIColor.clearColor;
-  v.opaque = NO;
-  v.clipsToBounds = NO;
-  v.layer.backgroundColor = NULL;
-  v.layer.contents = nil;
-  v.layer.cornerRadius = 0.0;
-  v.layer.borderWidth = 0.0;
-  v.layer.borderColor = NULL;
-  v.layer.shadowOpacity = 0.0;
-  v.layer.shadowRadius = 0.0;
-  v.layer.shadowOffset = CGSizeZero;
-  v.layer.zPosition = 0.0;
+  if (v.opaque) v.opaque = NO;
+  if (v.clipsToBounds) v.clipsToBounds = NO;
+  CALayer *ly = v.layer;
+  BOOL clearedContents = (ly.contents != nil);
+  if (clearedContents) ly.contents = nil;
+  if (ly.cornerRadius != 0.0) ly.cornerRadius = 0.0;
+  if (ly.borderWidth != 0.0) ly.borderWidth = 0.0;
+  if (ly.borderColor != NULL) ly.borderColor = NULL;
+  if (ly.shadowOpacity != 0.0f) ly.shadowOpacity = 0.0f;
+  if (ly.shadowRadius != 0.0) ly.shadowRadius = 0.0;
+  if (!CGSizeEqualToSize(ly.shadowOffset, CGSizeZero)) ly.shadowOffset = CGSizeZero;
+  if (ly.zPosition != 0.0) ly.zPosition = 0.0;
   v.isAccessibilityElement = NO;
   v.accessibilityElementsHidden = NO;
   v.accessibilityLabel = nil;
@@ -537,8 +541,10 @@ static void resetPooledView(UIView *v) {
   v.accessibilityValue = nil;
   v.accessibilityIdentifier = nil;
   v.accessibilityTraits = UIAccessibilityTraitNone;
-  v.frame = CGRectZero;
-  [v setNeedsDisplay];
+  if (!CGRectEqualToRect(v.frame, CGRectZero)) v.frame = CGRectZero;
+  if (clearedContents && ![v isKindOfClass:UIImageView.class] && ![v isKindOfClass:UILabel.class]) {
+    [v setNeedsDisplay];
+  }
 }
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitViewController *vc = VC(c);
@@ -1063,11 +1069,12 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       iv.tintColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
     } else {
       n.isIcon = NO;
-      iv.contentMode = !n.hasImageFit     ? UIViewContentModeScaleAspectFill
-                       : (n.imageFit == 1) ? UIViewContentModeScaleAspectFill
-                       : (n.imageFit == 2) ? UIViewContentModeScaleToFill
-                                           : UIViewContentModeScaleAspectFit;
-      iv.clipsToBounds = YES;
+      UIViewContentMode cm = !n.hasImageFit     ? UIViewContentModeScaleAspectFill
+                           : (n.imageFit == 1) ? UIViewContentModeScaleAspectFill
+                           : (n.imageFit == 2) ? UIViewContentModeScaleToFill
+                                               : UIViewContentModeScaleAspectFit;
+      if (iv.contentMode != cm) iv.contentMode = cm;
+      if (!iv.clipsToBounds) iv.clipsToBounds = YES;
       iv.tintColor = nil;
       UIImage *im = [photoAssetCache() objectForKey:x];
       if (!im) {
@@ -1079,7 +1086,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
         }
         if (im) [photoAssetCache() setObject:im forKey:x];
       }
-      iv.image = im;
+      if (iv.image != im || (im != nil && iv.layer.contents == nil)) iv.image = im;
     }
   } else if (p == AM_PROP_IMAGE_PLACEHOLDER && n.kind == AM_VIEW_IMAGE) {
     n.imagePlaceholder = x;
