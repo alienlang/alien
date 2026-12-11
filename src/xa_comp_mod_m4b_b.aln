@@ -562,14 +562,16 @@
          (hoist-bclo (if (pairp wt2) (car wt2) nil))
          (hoist-tgt (if (and (pairp wt2) (pairp (cdr wt2))) (car (cdr wt2)) nil))
          (kd-ctx (if (and (pairp wt2) (pairp (cdr wt2)) (pairp (cddr wt2))) (car (cddr wt2)) nil))
+         (wt5 (if (and (pairp wt2) (pairp (cdr wt2)) (pairp (cddr wt2))) (cdr (cddr wt2)) nil))
+         (ptw-facts (if (pairp wt5) (car wt5) nil))
          (m0 (xa-cmod-upd cmodw :code nil :cold nil :id base-id :lams nil
                :symord nil :strord nil :bigord nil :quos nil :data nil
                :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodw) base-id)))
          (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
          (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
          (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
-         (res (xa-air-m4b-par-fused-chunk-loop chunk-hfuncs data-kinds fn-lbl-map data-map bclo-tbl
-                m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx kd-ctx))
+         (res (xa-air-m4b-par-fused-chunk-loop-ex chunk-hfuncs data-kinds fn-lbl-map data-map bclo-tbl
+                m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx kd-ctx ptw-facts))
          (mf (nth 0 res))
          (csst (nth 1 res))
          (sdefs (nth 2 res))
@@ -853,7 +855,10 @@
          (u-chunks (xa-air-lpt-partition u-weighted nchunks))
          (k-user (xa-list-len u-chunks))
          (target (xa-air-ra-target-x64))
-         (wopts (list pre-jit-p prof bclo-tbl target kd-ctx)))
+         (ptw-facts (if (null (car l-sp))
+                      nil
+                      (cons (xa-be-x64-compute-nogc-fns (car l-sp)) (xa-be-x64-compute-nhr-fns (car l-sp)))))
+         (wopts (list pre-jit-p prof bclo-tbl target kd-ctx ptw-facts)))
     (if pre-jit-p
       (let* ((u-tasks (xa-air-m4b-mk-hfn-tasks u-chunks 0 id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts 'hfn nil))
              (top-task (if (null top-hfns)

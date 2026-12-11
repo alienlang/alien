@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1328,13 +1328,42 @@ def xa_gtrec_narrow_has_env(vnm, k, env, dyn):
         else:
             return xa_gtyp_env_put(vnm, nt, env)
 
+# True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+# local
+def xa_air_ptw_param_facts_ok_p(fs):
+    if (fs is None):
+        return True
+    else:
+        f = head(fs)
+        if (al_equal(str(f), "fix") or al_equal(str(f), "non-ptr")):
+            return None
+        elif (pairp(f) and
+            al_equal(str(head(f)), "tag") and
+            pairp(tail(f)) and
+            (not al_num_eq(nth(1, f), 5))):
+            return None
+        elif (pairp(f) and al_equal(str(head(f)), "kind") and pairp(tail(f))):
+            k = str(nth(1, f))
+            if (al_equal(k, "f64-vec") or
+                al_equal(k, "f32-vec") or
+                al_equal(k, "i64-vec") or
+                al_equal(k, "i32-vec") or
+                al_equal(k, "u8-vec") or
+                al_equal(k, "strbuf")):
+                return xa_air_ptw_param_facts_ok_p(tail(fs))
+            else:
+                return None
+        else:
+            return xa_air_ptw_param_facts_ok_p(tail(fs))
+
 # Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 def xa_air_ptw_pick_params(params, idx, limit, acc):
     if ((params is None) or (limit <= 0)):
         return reverse(acc)
     else:
         p = head(params)
-        if al_equal(str(xa_air_v_param_type(p)), "val"):
+        if (al_equal(str(xa_air_v_param_type(p)), "val") and
+            al_truthy(xa_air_ptw_param_facts_ok_p(xa_air_v_param_facts(p)))):
             return xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), al_wrap((limit - 1)), cons(cons(idx, xa_air_v_param_name(p)), acc))
         else:
             return xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), limit, acc)
@@ -1491,4 +1520,45 @@ def xa_air_ptw_wrap_checks(plist, k, bid, wvs, sub, fbref, acc):
             None
         )
         return xa_air_ptw_wrap_checks(tail(plist), al_wrap((k + 1)), al_wrap((bid + 3)), wvs, sub, fbref, cons(b_ow, cons(b_hd, cons(b_tg, acc))))
+
+# True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+# local
+def xa_air_ptw_has_ext_tc_p(cs, cands, ro_fns, ext_tc):
+    if (cs is None):
+        return None
+    else:
+        c = head(cs)
+        tag = head(c)
+        cn = head(tail(c))
+        if ((cn in ext_tc) or (al_eq(tag, sym("tc")) and (not (cn in cands)) and (not (cn in ro_fns)))):
+            return True
+        else:
+            return xa_air_ptw_has_ext_tc_p(tail(cs), cands, ro_fns, ext_tc)
+
+# One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+# local
+def xa_air_ptw_ext_tc_step(ks, cands, ro_fns, ext_tc, chg):
+    if (ks is None):
+        return cons(ext_tc, chg)
+    else:
+        nm = head(ks)
+        if (nm in ext_tc):
+            return xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, ext_tc, chg)
+        else:
+            r = cands.get(nm)
+            if al_truthy(xa_air_ptw_has_ext_tc_p(r[5], cands, ro_fns, ext_tc)):
+                return xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, map_put(ext_tc, nm, True), True)
+            else:
+                return xa_air_ptw_ext_tc_step(tail(ks), cands, ro_fns, ext_tc, chg)
+
+# Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+def xa_air_ptw_ext_tc_set(cands, ro_fns, ext_tc, rounds):
+    if (rounds <= 0):
+        return cands
+    else:
+        pr = xa_air_ptw_ext_tc_step(map_keys(cands), cands, ro_fns, ext_tc, None)
+        if al_truthy(tail(pr)):
+            return xa_air_ptw_ext_tc_set(cands, ro_fns, head(pr), al_wrap((rounds - 1)))
+        else:
+            return head(pr)
 

@@ -1733,6 +1733,7 @@
         (cond
           ((and one-use-p (fx>= n 10)
                 (or (and (fx= c 118) (or (equal op "l.val.bits") (equal op "l.val.from.i64")))
+                    (and (fx= c 102) (equal op "l.fix.word.t0"))
                     (and (fx= c 105) (equal op "l.i64.to.ptr"))
                     (and (fx= c 112) (equal op "l.ptr.to.i64"))))
            4)
@@ -1750,7 +1751,8 @@
 (def xa-air-ra-copy-op-p (op)
   (and (fx>= (len op) 10)
        (fx= (char-code-at op 0) 108)
-       (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits") (equal op "l.val.from.i64"))))
+       (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits")
+           (equal op "l.val.from.i64") (equal op "l.fix.word.t0"))))
 
 ;; Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
 ;; register, which linear scan can reuse when the source's interval ends at this instruction (no move). Prepends a

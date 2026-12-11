@@ -2682,6 +2682,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             180
         ),
         xrtCmdJob(
+            "wasm32-codegen-opt",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
             "wasm32-simd-2x128",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),
@@ -2829,6 +2837,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             "alien-s-freestanding-e2e",
             "",
             xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nil),
+            env,
+            wd,
+            180
+        ),
+        xrtCmdJob(
+            "lib-cold-attach-syscall",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nil),
             env,
             wd,
             180

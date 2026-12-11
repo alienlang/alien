@@ -922,6 +922,12 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
     } else {
         None
     };
+    let wt5 = if (pairp(wt2) && pairp(tail(wt2)) && pairp(tail(tail(wt2)))) {
+        tail(tail(tail(wt2)))
+    } else {
+        None
+    };
+    let ptw_facts = (if pairp(wt5) { head(wt5) } else { None });
     let m0 = xa_cmod_upd(
         cmodw,
         _code,
@@ -948,7 +954,7 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
     let bclo_tbl = (if al_truthy(&(init_jit_p)) { HashMap::new() } else { (if (!hoist_bclo.is_none()) { hoist_bclo } else { xa_air_rt_bclo_table() }) });
     let target = (if hoist_tgt.is_none() { xa_air_ra_target_x64() } else { hoist_tgt });
     let pctx = (if prof.is_none() { None } else { cons(xa_cmod_xcmfuns(m0), top_fn) });
-    let res = xa_air_m4b_par_fused_chunk_loop(
+    let res = xa_air_m4b_par_fused_chunk_loop_ex(
         chunk_hfuncs,
         data_kinds,
         fn_lbl_map,
@@ -964,7 +970,8 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
         HashMap::new(),
         None,
         pctx,
-        kd_ctx
+        kd_ctx,
+        ptw_facts
     );
     let mf = nth(0, res);
     let csst = nth(1, res);
@@ -1460,7 +1467,12 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
     let k_user = xa_list_len(u_chunks);
     let target = xa_air_ra_target_x64();
-    let wopts = vec![pre_jit_p, prof, bclo_tbl, target, kd_ctx];
+    let ptw_facts = if head(l_sp).is_none() {
+        None
+    } else {
+        cons(xa_be_x64_compute_nogc_fns(head(l_sp)), xa_be_x64_compute_nhr_fns(head(l_sp)))
+    };
+    let wopts = vec![pre_jit_p, prof, bclo_tbl, target, kd_ctx, ptw_facts];
     if al_truthy(&(pre_jit_p)) {
         let u_tasks = xa_air_m4b_mk_hfn_tasks(u_chunks, 0, id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, sym("hfn"), None);
         let top_task = if top_hfns.is_none() {

@@ -3996,7 +3996,8 @@ private func xaBeX64MirBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: 
         let insts = xaAirBlkInsts(blk)
         let ni = xaAirVNinsts(insts)
         let coldSeed = cspOff | ({
-            if (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != nil) {
+            if (pairp(battrs) &&
+                (xaAirVHasAttrP(battrs, "cold") != nil || xaAirVHasAttrP(battrs, "pwf-cold") != nil)) {
                 return 1024
             } else if i == 0 {
                 return 2048

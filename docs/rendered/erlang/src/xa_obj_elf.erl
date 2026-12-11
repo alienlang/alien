@@ -1987,7 +1987,7 @@ xa_ffi_cstr_defs_reg_p(Ins, R) ->
                     (not (R =:= 9)));
             false -> nil
         end;
-        false -> case (Op =:= 15) of
+        false -> case ((Op =:= 15) orelse (Op =:= 70)) of
             true -> (al_nth(1, Ins) =:= R);
             false -> case ((Op =:= 2) orelse (Op =:= 38)) of
                 true -> ((al_nth(1, Ins) =:= R) andalso (not (al_nth(2, Ins) =:= R)));
@@ -2001,7 +2001,7 @@ xa_ffi_cstr_defs_reg_p(Ins, R) ->
         end
     end.
 
-%% Worklist check proving GPR `r` is dead on every path in `wl`.
+%% Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream).
 % local
 xa_ffi_cstr_reg_dead_wl(Wl, R, Tails, Seen) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -2009,10 +2009,11 @@ xa_ffi_cstr_reg_dead_wl(Wl, R, Tails, Seen) ->
         false ->
             Xs = al_car(Wl),
             Rest = al_cdr(Wl),
-            case (Xs =:= nil orelse Xs =:= []) of
-                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
-                false -> case (not al_pairp(al_car(Xs))) of
-                    true -> nil;
+            case ((Xs =:= nil orelse Xs =:= []) orelse (not al_pairp(al_car(Xs)))) of
+                true -> nil;
+                false -> case (((R =:= 0) orelse (R =:= 10) orelse (R =:= 11)) andalso
+                    al_truthy(xa_ffi_cstr_mir_bail_blk_p(Xs))) of
+                    true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
                     false -> case (al_car(al_car(Xs)) =:= 21) of
                         true -> case (R =:= 0) of
                             true -> nil;
@@ -2506,9 +2507,9 @@ xa_ffi_cstr_emit_byte_ld(Dst, Base, Idx, Disp, OnlyBor, Hreg, Pfx, Cnt, Rest, Ta
     end.
 
 %% Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
-%% `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+%% `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
 % local
-xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
+xa_ffi_cstr_emit_insts(Xs, Fall, Cfg, Cnt, Ub, Dead, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [Acc, Cnt, Ub];
         false ->
@@ -2531,6 +2532,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
             case al_truthy(Dead) of
                 true -> xa_ffi_cstr_emit_insts(
                     Rest,
+                    Fall,
                     Cfg,
                     Cnt,
                     Ub,
@@ -2553,7 +2555,16 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                         true -> Mp = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
                         case (Mp =:= nil orelse Mp =:= []) of
                             true -> fail;
-                            false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(al_cdr(Rest))), Cfg, Cnt, Ub, true, al_cons([7, Mp], Acc))
+                            false ->
+                                xa_ffi_cstr_emit_insts(
+                                    al_cdr(al_cdr(al_cdr(Rest))),
+                                    Fall,
+                                    Cfg,
+                                    Cnt,
+                                    Ub,
+                                    true,
+                                    al_cons([7, Mp], Acc)
+                                )
                         end;
                         false -> case (al_truthy(FramedP) andalso
                             (Ins =:= [1, 4, 5]) andalso
@@ -2570,25 +2581,26 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                 false -> [[19, 5] | al_cons([1, 4, 5], Acc)]
                             end,
                             case (Eop =:= 21) of
-                                true -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons(Ex, Acc1));
+                                true -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Fall, Cfg, Cnt, Ub, true, al_cons(Ex, Acc1));
                                 false -> case (Eop =:= 7) of
                                     true -> Mp_1 = xa_ffi_cstr_map_callee(al_nth(1, Ex), ClMap),
                                     case (Mp_1 =:= nil orelse Mp_1 =:= []) of
                                         true -> fail;
-                                        false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons([7, Mp_1], Acc1))
+                                        false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Fall, Cfg, Cnt, Ub, true, al_cons([7, Mp_1], Acc1))
                                     end;
                                     false -> fail
                                 end
                             end;
                             false -> case ((not al_truthy(FramedP)) andalso (Op =:= 21)) of
-                                true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons(Ins, Acc));
+                                true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, true, al_cons(Ins, Acc));
                                 false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                                     true -> Tg = al_nth(1, Ins),
                                     case maps:is_key(Tg, Lm) of
-                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons([7, maps:get(Tg, Lm, nil)], Acc));
+                                        true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, true, al_cons([7, maps:get(Tg, Lm, nil)], Acc));
                                         false -> case ((not al_truthy(FramedP)) andalso (not al_null(xa_ffi_cstr_map_callee(Tg, ClMap)))) of
                                             true -> xa_ffi_cstr_emit_insts(
                                                 Rest,
+                                                Fall,
                                                 Cfg,
                                                 Cnt,
                                                 Ub,
@@ -2603,6 +2615,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                             true ->
                                                 xa_ffi_cstr_emit_insts(
                                                     Rest,
+                                                    Fall,
                                                     Cfg,
                                                     Cnt,
                                                     Ub,
@@ -2611,13 +2624,14 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                 );
                                             false -> fail
                                         end;
-                                        false -> case (Op =:= 9) of
+                                        false -> case (al_truthy(FramedP) andalso (not al_truthy(DropFr)) andalso (Op =:= 9)) of
                                             true -> Mp_2 = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
                                             case (Mp_2 =:= nil orelse Mp_2 =:= []) of
                                                 true -> fail;
                                                 false ->
                                                     xa_ffi_cstr_emit_insts(
                                                         Rest,
+                                                        Fall,
                                                         Cfg,
                                                         Cnt,
                                                         true,
@@ -2634,7 +2648,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                     ((al_truthy(FramedP) andalso (not al_truthy(DropFr)) andalso (B =:= 5) andalso (Disp < 0)) orelse
                                                         (al_truthy(xa_ffi_cstr_reg_ok_p(B, Allowed)) andalso
                                                             ((Disp =:= 6) orelse ((D =:= B) andalso (B =:= Hreg) andalso (Disp =:= 14)))))) of
-                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                    true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                     false -> fail
                                                 end;
                                                 false -> case (Op =:= 3) of
@@ -2644,7 +2658,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                         is_number(al_nth(2, Ins)) andalso
                                                         (al_nth(2, Ins) < 0) andalso
                                                         al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed))) of
-                                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                        true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                         false -> fail
                                                     end;
                                                     false -> case (Op =:= 142) of
@@ -2654,7 +2668,7 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                             is_number(al_nth(2, Ins)) andalso
                                                             (al_nth(2, Ins) < 0) andalso
                                                             is_number(al_nth(3, Ins))) of
-                                                            true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                            true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                             false -> fail
                                                         end;
                                                         false -> case (Op =:= 38) of
@@ -2667,10 +2681,22 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                                 is_number(Disp_1) andalso
                                                                 (Disp_1 >= 14)) of
                                                                 true ->
-                                                                    Br = xa_ffi_cstr_emit_byte_ld(D_1, B_1, nil, Disp_1, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                    Br = xa_ffi_cstr_emit_byte_ld(
+                                                                        D_1,
+                                                                        B_1,
+                                                                        nil,
+                                                                        Disp_1,
+                                                                        OnlyBor,
+                                                                        Hreg,
+                                                                        Pfx,
+                                                                        Cnt,
+                                                                        xa_append_fast(Rest, Fall),
+                                                                        Tails,
+                                                                        Acc
+                                                                    ),
                                                                     case (Br =:= fail) of
                                                                         true -> fail;
-                                                                        false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br), Ub, nil, al_cdr(Br))
+                                                                        false -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, al_car(Br), Ub, nil, al_cdr(Br))
                                                                     end;
                                                                 false -> fail
                                                             end;
@@ -2690,15 +2716,27 @@ xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
                                                                     is_number(Disp_2) andalso
                                                                     (Disp_2 >= 14)) of
                                                                     true ->
-                                                                        Br_1 = xa_ffi_cstr_emit_byte_ld(D_2, B_2, Ix, Disp_2, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                        Br_1 = xa_ffi_cstr_emit_byte_ld(
+                                                                            D_2,
+                                                                            B_2,
+                                                                            Ix,
+                                                                            Disp_2,
+                                                                            OnlyBor,
+                                                                            Hreg,
+                                                                            Pfx,
+                                                                            Cnt,
+                                                                            xa_append_fast(Rest, Fall),
+                                                                            Tails,
+                                                                            Acc
+                                                                        ),
                                                                         case (Br_1 =:= fail) of
                                                                             true -> fail;
-                                                                            false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br_1), Ub, nil, al_cdr(Br_1))
+                                                                            false -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, al_car(Br_1), Ub, nil, al_cdr(Br_1))
                                                                         end;
                                                                     false -> fail
                                                                 end;
                                                                 false -> case al_truthy(xa_ffi_cstr_alu_ok_p(Ins, Allowed)) of
-                                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                                    true -> xa_ffi_cstr_emit_insts(Rest, Fall, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
                                                                     false -> fail
                                                                 end
                                                             end
@@ -2727,6 +2765,12 @@ xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc) ->
             Lbl = al_car(B),
             Lm = al_nth(0, Cfg),
             LBail = al_nth(7, Cfg),
+            Tails = al_nth(9, Cfg),
+            Nxt = al_nth(10, Cfg),
+            Fall = case maps:is_key(Lbl, Nxt) of
+                true -> al_cons([0, maps:get(Lbl, Nxt, nil)], maps:get(maps:get(Lbl, Nxt, nil), Tails, nil));
+                false -> nil
+            end,
             Acc0 = al_cons([0, maps:get(Lbl, Lm, nil)], Acc),
             Acc1 = case (Lbl =:= Entry) of
                 true -> xa_rev_prepend(ProIr, Acc0);
@@ -2746,7 +2790,7 @@ xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc) ->
                         al_cons([7, LBail], Acc1)
                     );
                 false ->
-                    R = xa_ffi_cstr_emit_insts(al_cdr(B), Cfg, Cnt, Ub, nil, Acc1),
+                    R = xa_ffi_cstr_emit_insts(al_cdr(B), Fall, Cfg, Cnt, Ub, nil, Acc1),
                     case (R =:= fail) of
                         true -> fail;
                         false ->
@@ -2865,7 +2909,7 @@ xa_ffi_cstr_clone_one(Hlbl, UIr, ClMap, OnlyBor, Cregs, LCl, Pfx) ->
             end,
             LBail = (Pfx ++ "bail"),
             Tails = xa_be_x64_leaf_label_tails(Rest, #{}),
-            Cfg = [al_put(Lm, Hlbl, LCl), ClMap, Allowed, FramedP, DropFr, OnlyBor, Hreg, LBail, Pfx, Tails],
+            Cfg = [al_put(Lm, Hlbl, LCl), ClMap, Allowed, FramedP, DropFr, OnlyBor, Hreg, LBail, Pfx, Tails, Nxt0],
             Er = case (Seen =:= fail) of
                 true -> fail;
                 false -> xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Hlbl, 0, nil, nil)

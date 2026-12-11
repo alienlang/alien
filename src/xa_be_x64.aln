@@ -2448,7 +2448,8 @@
            (ni (xa-air-v-ninsts insts))
            (cold-seed (fxor csp-off
                         (cond
-                          ((and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")) 1024)
+                          ((and (pairp battrs) (or (xa-air-v-has-attr-p battrs "cold")
+                                                  (xa-air-v-has-attr-p battrs "pwf-cold"))) 1024)
                           ((fx= i 0) 2048)
                           (t 0))))
            (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))

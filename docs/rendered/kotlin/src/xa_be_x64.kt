@@ -4594,7 +4594,8 @@ private fun xaBeX64MirBlocksLoop(blocks: Any?, i: Any?, n: Any?, bmap: Any?, bpv
         val ni = xaAirVNinsts(insts)
         val coldSeed = cspOff or run {
             when {
-                (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != null) -> {
+                (pairp(battrs) &&
+                    (xaAirVHasAttrP(battrs, "cold") != null || xaAirVHasAttrP(battrs, "pwf-cold") != null)) -> {
                     1024L
                 }
                 i == 0L -> {

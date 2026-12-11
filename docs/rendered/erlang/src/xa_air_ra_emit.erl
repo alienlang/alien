@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -1001,9 +1001,8 @@ xa_air_ra_chk_ivs_loop(Ivs, LocMap, Target, CountedP, KRoots, NGcSlots, SavedRoo
     end.
 
 %% Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-%% slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-%% `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
+%% slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Ccm, Errs) ->
     case (SortedIvs =:= nil orelse SortedIvs =:= []) of
         true -> Errs;
         false ->
@@ -1011,7 +1010,9 @@ xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
             case ((not (PrevIv =:= nil orelse PrevIv =:= [])) andalso
                 (al_at(Cur, 2) =< al_at(PrevIv, 3)) andalso
                 (not ((al_at(Cur, 2) =:= al_at(PrevIv, 3)) andalso
-                    maps:is_key(al_cons(al_at(Cur, 0), al_at(PrevIv, 0)), AdjM)))) of
+                    maps:is_key(al_cons(al_at(Cur, 0), al_at(PrevIv, 0)), AdjM))) andalso
+                (not ((not (Ccm =:= nil orelse Ccm =:= [])) andalso
+                    (xa_air_ra_chk_cls(al_at(Cur, 0), Ccm) =:= xa_air_ra_chk_cls(al_at(PrevIv, 0), Ccm))))) of
                 true ->
                     xa_air_ra_chk_bucket_sorted(
                         al_cdr(SortedIvs),
@@ -1021,6 +1022,7 @@ xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
                         end,
                         Loc,
                         AdjM,
+                        Ccm,
                         al_cons(("overlap at loc " ++ (format_sexp(Loc) ++ (" between vregs " ++ (al_str(al_at(PrevIv, 0)) ++ (" and " ++ al_str(al_at(Cur, 0))))))), Errs)
                     );
                 false ->
@@ -1032,6 +1034,7 @@ xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Errs) ->
                         end,
                         Loc,
                         AdjM,
+                        Ccm,
                         Errs
                     )
             end
@@ -1071,15 +1074,15 @@ xa_air_ra_chk_adj_ecs(Ecs, M) ->
     end.
 
 %% Runs non-overlap verification across every physical register and stack slot bucket.
-xa_air_ra_chk_all_buckets(Keys, Buckets, AdjM, Errs) ->
+xa_air_ra_chk_all_buckets(Keys, Buckets, AdjM, Ccm, Errs) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Errs;
         false ->
             Loc = al_car(Keys),
             Ivs = maps:get(Loc, Buckets, nil),
             Sorted = xa_air_ra_sort(Ivs, 'iv-start'),
-            Errs1 = xa_air_ra_chk_bucket_sorted(Sorted, nil, Loc, AdjM, Errs),
-            xa_air_ra_chk_all_buckets(al_cdr(Keys), Buckets, AdjM, Errs1)
+            Errs1 = xa_air_ra_chk_bucket_sorted(Sorted, nil, Loc, AdjM, Ccm, Errs),
+            xa_air_ra_chk_all_buckets(al_cdr(Keys), Buckets, AdjM, Ccm, Errs1)
     end.
 
 %% Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
@@ -2070,11 +2073,23 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
                             end
                     end
             end,
-            Errs1 = case (not al_truthy(SpecialP)) of
+            ColocP = case SpP of
+                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                _ ->
+                    case CallP of
+                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                        _ ->
+                            case CspP of
+                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                _ ->
+                                    (not ((Fl band 32) =:= 0))
+                            end
+                    end
+            end,
+            Errs1a = case (not al_truthy(SpecialP)) of
                 true -> Errs;
                 false ->
-                    _Th1 = Errs,
-                    _Th2 = xa_air_ra_chk_precise_vids(
+                    xa_air_ra_chk_precise_vids(
                         maps:keys(Live),
                         Dset,
                         SpP,
@@ -2090,14 +2105,17 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
                         Target,
                         CountedP,
                         Ipos,
-                        _Th1
-                    ),
-                    xa_air_ra_chk_coloc(maps:keys(Live), xa_air_ra_chk_live_kill(Defs, Live), Occ, LocMap, Ipos, _Th2)
+                        Errs
+                    )
+            end,
+            Errs1 = case (not al_truthy(ColocP)) of
+                true -> Errs1a;
+                false -> xa_air_ra_chk_coloc(maps:keys(Live), xa_air_ra_chk_live_kill(Defs, Live), Occ, LocMap, Ipos, Errs1a)
             end,
             Errs2 = begin
-                _Th1_1 = Errs1,
-                _Th2_1 = xa_air_ra_chk_def_interf(Defs, Dset, Live, Occ, LocMap, Ccm, #{}, Ipos, _Th1_1),
-                xa_air_ra_chk_early_interf(Defs, Uses, LocMap, Ipos, _Th2_1)
+                _Th1 = Errs1,
+                _Th2 = xa_air_ra_chk_def_interf(Defs, Dset, Live, Occ, LocMap, Ccm, #{}, Ipos, _Th1),
+                xa_air_ra_chk_early_interf(Defs, Uses, LocMap, Ipos, _Th2)
             end,
             Errs3 = case al_truthy(CspP) of
                 true -> xa_air_ra_chk_plan_ents(maps:get(Ipos, PlanM, nil), Dset, Live, Occ, VrepM, #{}, Ipos, Errs2);
@@ -2556,6 +2574,7 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
         maps:keys(Buckets),
         Buckets,
         xa_air_ra_chk_adj_blks(al_at(Mfn, 3), 0, al_len(al_at(Mfn, 3)), #{}),
+        xa_air_ra_chk_cc_roots(Mfn, Order),
         Errs10
     ),
     Errs12 = xa_air_ra_chk_moves_flags(xa_air_ra_res_moves(Res), xa_air_ra_ivinfo_flag_ranges(Ivinfo), Errs11),

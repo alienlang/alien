@@ -5114,7 +5114,7 @@ func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
         dr.1 != nil ||
         nth(2, pc) != nil) {
         let nfn = xaAirOptRebuildFnBi(fn, cr.0, nth(1, pc))
-        if (o2P != nil && (nth(2, gv) != nil || nth(2, pc) != nil)) {
+        if (o2P != nil && (srChg != nil || nth(2, gv) != nil || nth(2, pc) != nil)) {
             let dfn = xaAirOptLDomPropFn(nfn)
             if dfn == nfn {
                 return nfn

@@ -5623,7 +5623,10 @@ xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, B
         OwnBase,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP)
+            xa_append_fast(
+                xa_be_wasm_bulk_rt_overrides(),
+                xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP)
+            )
         )
     ),
     StPre = xa_be_wasm_overlay_forms(Ovrs0, St0, true),

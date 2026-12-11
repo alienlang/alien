@@ -2098,6 +2098,72 @@ private fun xavA64NegGcR14Cases(): List<Any?> {
 private fun xavA64NegGcR14CasesB(): List<Any?> {
     return listOf(
         listOf(
+            "a64-r14-neg-r1-copied-fp-alias-kill",
+            null,
+            xavA64CspTDump(
+                "xfn_r14n5b",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r14n5b"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("stur-x", 0L, 29L, -24L),
+                    listOf("ldur-x", 10L, 29L, -24L),
+                    listOf("mov-rr", 11L, 29L),
+                    listOf("movz", 12L, 7L, 0L),
+                    listOf("stur-x", 12L, 11L, -24L),
+                    listOf("tst-bm", 10L, 0L, 2L),
+                    listOf("bcond", "ne", 1L),
+                    listOf("ldur-x", 13L, 29L, -24L),
+                    listOf("ubfm", 13L, 13L, 63L, 62L),
+                    listOf("stur-x", 13L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", 1L),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
+            "a64-r14-neg-r1-cmprlsl-clobbers-tst",
+            null,
+            xavA64CspTDump(
+                "xfn_r14n5c",
+                2L,
+                listOf(
+                    listOf("lbl", "xfn_r14n5c"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("sub-i", 31L, 31L, 32L),
+                    listOf("movz", 16L, 2L, 0L),
+                    listOf("stp-off", 19L, 16L, 29L, -2L),
+                    listOf("movz", 16L, 7L, 0L),
+                    listOf("stur-x", 16L, 29L, -24L),
+                    listOf("ldur-x", 10L, 29L, -24L),
+                    listOf("tst-bm", 10L, 0L, 2L),
+                    listOf("movz", 11L, 0L, 0L),
+                    listOf("cmp-r-lsl", 11L, 11L, 1L),
+                    listOf("bcond", "ne", 1L),
+                    listOf("ldur-x", 13L, 29L, -24L),
+                    listOf("ubfm", 13L, 13L, 63L, 62L),
+                    listOf("stur-x", 13L, 29L, -24L),
+                    listOf("bl", "rt_b_cons"),
+                    listOf("lbl", 1L),
+                    listOf("ldur-x", 19L, 29L, -16L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        listOf(
             "a64-r14-neg-r1-ubfm-lsl1-raw",
             null,
             xavA64R14V1(

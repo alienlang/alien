@@ -882,21 +882,22 @@ func xaAirRaChkIvsLoop(_ ivs: Any?, _ locMap: Any?, _ target: Any?, _ countedP: 
 }
 
 /// Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-/// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-/// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-func xaAirRaChkBucketSorted(_ sortedIvs: Any?, _ prevIv: Any?, _ loc: Any?, _ adjM: Any?, _ errs: Any?) -> Any? {
+/// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+func xaAirRaChkBucketSorted(_ sortedIvs: Any?, _ prevIv: Any?, _ loc: Any?, _ adjM: Any?, _ ccm: Any?, _ errs: Any?) -> Any? {
     if sortedIvs == nil {
         return errs
     } else {
         let cur = sortedIvs.0
         if (prevIv != nil &&
             cur[2] <= prevIv[3] &&
-            !(cur[2] == prevIv[3] && (adjM.index(forKey: (cur[0], prevIv[0])) != nil))) {
+            !(cur[2] == prevIv[3] && (adjM.index(forKey: (cur[0], prevIv[0])) != nil)) &&
+            !(ccm != nil && xaAirRaChkCls(cur[0], ccm) == xaAirRaChkCls(prevIv[0], ccm))) {
             return xaAirRaChkBucketSorted(
                 sortedIvs.1,
                 (cur[3] >= prevIv[3] ? cur : prevIv),
                 loc,
                 adjM,
+                ccm,
                 ("overlap at loc " + formatSexp(loc) + " between vregs " + String(prevIv[0]) + " and " + String(cur[0]), errs)
             )
         } else {
@@ -905,6 +906,7 @@ func xaAirRaChkBucketSorted(_ sortedIvs: Any?, _ prevIv: Any?, _ loc: Any?, _ ad
                 ((prevIv == nil || cur[3] >= prevIv[3]) ? cur : prevIv),
                 loc,
                 adjM,
+                ccm,
                 errs
             )
         }
@@ -941,15 +943,15 @@ func xaAirRaChkAdjEcs(_ ecs: Any?, _ m: Any?) -> Any? {
 }
 
 /// Runs non-overlap verification across every physical register and stack slot bucket.
-func xaAirRaChkAllBuckets(_ keys: Any?, _ buckets: Any?, _ adjM: Any?, _ errs: Any?) -> Any? {
+func xaAirRaChkAllBuckets(_ keys: Any?, _ buckets: Any?, _ adjM: Any?, _ ccm: Any?, _ errs: Any?) -> Any? {
     if keys == nil {
         return errs
     } else {
         let loc = keys.0
         let ivs = buckets[loc]
         let sorted = xaAirRaSort(ivs, "iv-start")
-        let errs1 = xaAirRaChkBucketSorted(sorted, nil, loc, adjM, errs)
-        return xaAirRaChkAllBuckets(keys.1, buckets, adjM, errs1)
+        let errs1 = xaAirRaChkBucketSorted(sorted, nil, loc, adjM, ccm, errs)
+        return xaAirRaChkAllBuckets(keys.1, buckets, adjM, ccm, errs1)
     }
 }
 
@@ -1843,12 +1845,12 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
         let uses = mi[1]
         let dset = xaAirRaChkLiveGen(defs, [:])
         let specialP = (clobs != nil || spP != nil || callP != nil || cspP != nil || !((fl & 32) == 0))
-        let errs1 = ({
+        let colocP = (spP != nil || callP != nil || cspP != nil || !((fl & 32) == 0))
+        let errs1a = ({
             if !(specialP != nil) {
                 return errs
             } else {
-                let __th_1 = errs
-                let __th_2 = xaAirRaChkPreciseVids(
+                return xaAirRaChkPreciseVids(
                     mapKeys(live),
                     dset,
                     spP,
@@ -1861,11 +1863,11 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
                     target,
                     countedP,
                     ipos,
-                    __th_1
+                    errs
                 )
-                return xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, __th_2)
             }
         }())
+        let errs1 = (!(colocP != nil) ? errs1a : xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a))
         let errs2 = ({
             let __th_1 = errs1
             let __th_2 = xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, [:], ipos, __th_1)
@@ -2270,6 +2272,7 @@ func xaAirRaCheckResultCore(_ mfn: Any?, _ target: Any?, _ res: Any?, _ pr: Any?
         mapKeys(buckets),
         buckets,
         xaAirRaChkAdjBlks(mfn[3], 0, Int64(mfn[3].count), [:]),
+        xaAirRaChkCcRoots(mfn, order),
         errs10
     )
     let errs12 = xaAirRaChkMovesFlags(xaAirRaResMoves(res), xaAirRaIvinfoFlagRanges(ivinfo), errs11)

@@ -2325,13 +2325,14 @@
     ((and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
           (eq (xa-air-v-op-tag (car args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (car args))) "i64")
           (eq (xa-air-v-op-tag (cadr args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
-     (let ((v (xa-air-v-op-arg1 (cadr args)))
-           (off (xa-air-v-op-arg1 (nth 2 args))))
+     (let* ((v (xa-air-v-op-arg1 (cadr args)))
+            (rv (xa-air-opt-dp-ref-get v ptr-m))
+            (off (xa-air-v-op-arg1 (nth 2 args))))
        (cond
          ((not (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")) nil)
-         ((equal off -5) (cons (put ptr-m (cat "hdr:" d0) v) srng))
+         ((equal off -5) (cons (put ptr-m (cat "hdr:" d0) rv) srng))
          ((and (equal off 3)
-               (or (and (fx> (map-len ptr-m) 0) (has ptr-m (cat "s104:" v)))
+               (or (and (fx> (map-len ptr-m) 0) (or (has ptr-m (cat "s104:" v)) (has ptr-m (cat "s104:" rv))))
                    (xa-air-opt-l-sr-len-load-fit61-p args valtbl)))
           (cons ptr-m (put srng d0 (cons 0 1152921504606846975))))
          ((and (equal off 6) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
@@ -2353,15 +2354,15 @@
      (cons (put ptr-m (cat "shl3:" d0) (xa-air-v-op-arg1 (car args))) srng))
     (t nil)))
 
-;; Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+;; Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
 (def xa-air-opt-dp-sub104-edge (cinfo ptr-m)
   (if (or (fx= (map-len ptr-m) 0) (not (pairp cinfo)))
     ptr-m
     (let* ((a (nth 1 cinfo)) (b (nth 2 cinfo))
            (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
            (sn (cond
-                 ((and (eq ta 'var) (eq tb 'imm-i) (equal (xa-air-v-op-arg1 b) 104)) (xa-air-v-op-arg1 a))
-                 ((and (eq tb 'var) (eq ta 'imm-i) (equal (xa-air-v-op-arg1 a) 104)) (xa-air-v-op-arg1 b))
+                 ((and (eq ta 'var) (eq tb 'imm-i) (xa-air-opt-dp-vec-subtag-p (xa-air-v-op-arg1 b))) (xa-air-v-op-arg1 a))
+                 ((and (eq tb 'var) (eq ta 'imm-i) (xa-air-opt-dp-vec-subtag-p (xa-air-v-op-arg1 a))) (xa-air-v-op-arg1 b))
                  (t nil)))
            (v (if (null sn) nil (get ptr-m (cat "sub:" sn)))))
       (if (null v) ptr-m (put ptr-m (cat "s104:" v) t)))))

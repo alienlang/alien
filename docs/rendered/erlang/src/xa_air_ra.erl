@@ -2095,7 +2095,15 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
         false -> nil
     end,
     Defs = xa_air_ra_bridge_build_defs(DefVids, 0, VrepM, Opstr, Target, CallP, nil, Tied0Ok, X64P, 0, 0, nil),
-    xa_air_ra_mk_minst(Opstr, Uses, Defs, Clobbers, Flags).
+    Mop = case ((Opstr =:= "l.fix.word") andalso
+        al_truthy(begin
+            Ta = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"),
+            ((not (Ta =:= nil orelse Ta =:= [])) andalso (not al_null(al_cdr(Ta))))
+        end)) of
+        true -> "l.fix.word.t0";
+        false -> Opstr
+    end,
+    xa_air_ra_mk_minst(Mop, Uses, Defs, Clobbers, Flags).
 
 %% Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
 xa_air_ra_bridge_insts_loop(Insts, I, N, Vmap, VrepM, Target, Acc) ->
@@ -2404,7 +2412,11 @@ xa_air_ra_bridge_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM,
             Blk = xa_air_v_blk_at(Blocks, I),
             Bname = xa_air_blk_name(Blk),
             Battrs = xa_air_blk_attrs(Blk),
-            ColdP = xa_air_v_has_attr_p(Battrs, "cold"),
+            ColdP = case xa_air_v_has_attr_p(Battrs, "cold") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_v_has_attr_p(Battrs, "pwf-cold")
+            end,
             HandlerP = xa_air_v_has_attr_p(Battrs, "handler"),
             Params = al_at(Bpvids, I),
             Insts = xa_air_blk_insts(Blk),
@@ -2428,7 +2440,7 @@ xa_air_ra_bridge_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM,
                 VrepM,
                 TmOp,
                 Target,
-                case RetP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> TcallP end,
+                case RetP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> TcallP end,
                 CloTcallP,
                 X64P,
                 0,
@@ -2459,20 +2471,20 @@ end),
                 false -> nil
             end,
             BlkCatch = case HandlerP of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                 _ ->
                     case HasCe of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                         _ ->
                             case xa_air_ra_bridge_any_flag_p(Minsts, 128) of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                 _ ->
                                     CretP
                             end
                     end
             end,
             BlkSp = case BlkCatch of
-                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                 _ ->
                     xa_air_ra_bridge_any_flag_p(Minsts, 1)
             end,
@@ -2491,8 +2503,8 @@ end),
                 AbnEdgesM,
                 Target,
                 al_cons(Mblk, BlkAcc),
-                case SpP of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> BlkSp end,
-                case CatchP of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> BlkCatch end
+                case SpP of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> BlkSp end,
+                case CatchP of AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8; _ -> BlkCatch end
             )
     end.
 

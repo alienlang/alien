@@ -897,6 +897,12 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
         if (pairp(wt2) and pairp(tail(wt2)) and pairp(tail(tail(wt2))))
         else None
     )
+    wt5 = (
+        tail(tail(tail(wt2)))
+        if (pairp(wt2) and pairp(tail(wt2)) and pairp(tail(tail(wt2))))
+        else None
+    )
+    ptw_facts = (head(wt5) if pairp(wt5) else None)
     m0 = xa_cmod_upd(
         cmodw,
         _code,
@@ -923,7 +929,7 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
     bclo_tbl = ({} if al_truthy(init_jit_p) else (hoist_bclo if (not (hoist_bclo is None)) else xa_air_rt_bclo_table()))
     target = (xa_air_ra_target_x64() if (hoist_tgt is None) else hoist_tgt)
     pctx = (None if (prof is None) else cons(xa_cmod_xcmfuns(m0), top_fn))
-    res = xa_air_m4b_par_fused_chunk_loop(
+    res = xa_air_m4b_par_fused_chunk_loop_ex(
         chunk_hfuncs,
         data_kinds,
         fn_lbl_map,
@@ -939,7 +945,8 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
         {},
         None,
         pctx,
-        kd_ctx
+        kd_ctx,
+        ptw_facts
     )
     mf = nth(0, res)
     csst = nth(1, res)
@@ -1396,7 +1403,12 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     u_chunks = xa_air_lpt_partition(u_weighted, nchunks)
     k_user = xa_list_len(u_chunks)
     target = xa_air_ra_target_x64()
-    wopts = [pre_jit_p, prof, bclo_tbl, target, kd_ctx]
+    ptw_facts = (
+        None
+        if (head(l_sp) is None)
+        else cons(xa_be_x64_compute_nogc_fns(head(l_sp)), xa_be_x64_compute_nhr_fns(head(l_sp)))
+    )
+    wopts = [pre_jit_p, prof, bclo_tbl, target, kd_ctx, ptw_facts]
     if al_truthy(pre_jit_p):
         u_tasks = xa_air_m4b_mk_hfn_tasks(u_chunks, 0, id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, sym("hfn"), None)
         top_task = (

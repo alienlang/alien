@@ -599,7 +599,7 @@ def xa_be_wasm_scfg_emit_mid_term(tm, mid, join, fx, mc, acc):
     else:
         return xa_be_wasm_lower_term(tm, mid, fx, mc, acc)
 
-# Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
+# Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
 def xa_be_wasm_scfg_emit_inlif(blks, bi, il, fx, mc, acc):
     mid = nth(0, il)
     join = nth(1, il)
@@ -608,22 +608,26 @@ def xa_be_wasm_scfg_emit_inlif(blks, bi, il, fx, mc, acc):
     b0 = xa_air_v_blk_at(blks, bi)
     i0 = xa_air_blk_insts(b0)
     r0 = xa_be_wasm_emit_insts(i0, 0, xa_air_v_ninsts(i0), bi, fx, mc, acc)
-    r1 = xa_be_wasm_edge_copy(ej, join, fx, tail(r0), head(r0))
-    c0 = nth(0, xa_air_term_args(xa_air_blk_term(b0)))
-    r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r1), head(r1))
     bm = xa_air_v_blk_at(blks, mid)
-    im = xa_air_blk_insts(bm)
-    r3 = xa_be_wasm_emit_insts(
-        im,
-        0,
-        xa_air_v_ninsts(im),
-        mid,
-        map_put(fx, "cur-bi", mid),
-        tail(r2),
-        xa_obj_wasm_if(64, head(r2))
-    )
-    r4 = xa_be_wasm_scfg_emit_mid_term(xa_air_blk_term(bm), mid, join, map_put(fx, "cur-bi", mid), tail(r3), head(r3))
-    return cons(xa_obj_wasm_end(head(r4)), tail(r4))
+    c0 = nth(0, xa_air_term_args(xa_air_blk_term(b0)))
+    sel = xa_be_wasm_scfg_try_select(bm, join, ej, c0, inv_p, fx, tail(r0), head(r0))
+    if (not (sel is None)):
+        return sel
+    else:
+        r1 = xa_be_wasm_edge_copy(ej, join, fx, tail(r0), head(r0))
+        r2 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r1), head(r1))
+        im = xa_air_blk_insts(bm)
+        r3 = xa_be_wasm_emit_insts(
+            im,
+            0,
+            xa_air_v_ninsts(im),
+            mid,
+            map_put(fx, "cur-bi", mid),
+            tail(r2),
+            xa_obj_wasm_if(64, head(r2))
+        )
+        r4 = xa_be_wasm_scfg_emit_mid_term(xa_air_blk_term(bm), mid, join, map_put(fx, "cur-bi", mid), tail(r3), head(r3))
+        return cons(xa_obj_wasm_end(head(r4)), tail(r4))
 
 # Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
 # local
@@ -1404,7 +1408,7 @@ def xa_be_wasm_mchk_insts(insts, ii, n, bi, cur, skip, spans, ng, valtbl, aff):
     else:
         ins = xa_air_v_inst_at(insts, ii)
         if al_truthy(xa_be_wasm_safepoint_p(ins, ng)):
-            return xa_be_wasm_mchk_insts(insts, al_wrap((ii + 1)), n, bi, {}, skip, spans, ng, valtbl, aff)
+            return xa_be_wasm_mchk_insts(insts, al_wrap((ii + 1)), n, bi, xa_be_wasm_mchk_alloc_seed(ins), skip, spans, ng, valtbl, aff)
         else:
             acc = xa_be_wasm_mchk_access(ins, valtbl, aff)
             if (acc is None):
@@ -2617,7 +2621,12 @@ def xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc):
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
     skip = fx.get("mchk-skip")
-    if ((not (skip is None)) and (not (skip.get(key) is None))):
+    if ((not (skip is None)) and
+        (not (skip.get(key) is None)) and
+        (not (al_truthy(xa_be_wasm_o(mc, "compact")) and
+            al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
+            al_num_eq(xa_be_wasm_mem_width(mty), 8) and
+            (not (xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off)) is None))))):
         k = xa_air_v_op_arg1(off)
         r0 = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, acc)
         r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
@@ -4216,20 +4225,26 @@ def xa_be_wasm_peep_bytes(xs, prev_op, cstk, acc):
             pairp(rest) and
             (not pairp(head(rest))) and
             ((al_num_eq(head(rest), 1) and al_truthy(xa_be_wasm_peep_bool_p(prev_op))) or
-                al_num_eq(head(rest), 127))) else (xa_be_wasm_peep_i64z(tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else (xa_be_wasm_peep_and_id(131, None, tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 127)) else ((
+                al_num_eq(head(rest), 127))) else ((
             lambda m0:
-                (None if (m0 is None) else [head(m0), None, tail(m0)])
+                (m0 if (not (m0 is None)) else xa_be_wasm_peep_i64_const(rest, acc))
+        )(xa_be_wasm_peep_i64z(tail(rest), acc)) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else ((
+            lambda m0:
+                (m0 if (not (m0 is None)) else xa_be_wasm_peep_i64_const(rest, acc))
+        )(xa_be_wasm_peep_and_id(131, None, tail(rest), acc)) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 127)) else ((
+            lambda m0:
+                ([head(m0), None, tail(m0)] if (not (m0 is None)) else xa_be_wasm_peep_i64_const(rest, acc))
         )(xa_be_wasm_peep_i64and_ne0(rest, acc)) if al_num_eq(op, 66) else ((
             lambda m0:
                 (
                     [head(m0), head(tail(m0)), tail(tail(m0))]
                     if (not (m0 is None))
-                    else xa_be_wasm_peep_narrow_unscale(rest, cons(op, acc))
+                    else (
+                        lambda m1:
+                            (m1 if (not (m1 is None)) else xa_be_wasm_peep_narrow_unscale(rest, cons(op, acc)))
+                    )(xa_be_wasm_peep_ext_dup(op, rest, acc))
                 )
-        )(xa_be_wasm_peep_ext_z(rest, acc)) if (al_num_eq(op, 172) or al_num_eq(op, 173)) else ((
-            lambda cp:
-                xa_be_wasm_peep_narrow_unscale(head(cp), tail(cp))
-        )(xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc))) if ((op >= 48) and (op <= 53)) else ((
+        )(xa_be_wasm_peep_ext_z(rest, acc)) if (al_num_eq(op, 172) or al_num_eq(op, 173)) else (xa_be_wasm_peep_narrow_load(op, rest, acc) if ((op >= 48) and (op <= 53)) else (xa_be_wasm_peep_ext_dup(op, rest, acc) if ((op >= 194) and (op <= 196)) else (xa_be_wasm_peep_feq_eqz(op, rest, acc) if (al_num_eq(op, 91) or al_num_eq(op, 92) or al_num_eq(op, 97) or al_num_eq(op, 98)) else ((
             lambda m0:
                 (None if (m0 is None) else [head(m0), None, tail(m0)])
         )(xa_be_wasm_peep_if_br(rest, acc)) if al_num_eq(op, 4) else ((
@@ -4245,7 +4260,7 @@ def xa_be_wasm_peep_bytes(xs, prev_op, cstk, acc):
                             (m1 if (not (m1 is None)) else xa_be_wasm_peep_eqz_if(rest, acc))
                     )(xa_be_wasm_peep_eqz2(rest, acc))
                 )
-        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(xa_be_wasm_peep_bool_p(prev_op)) else None)) if al_num_eq(op, 69) else None))))))))))
+        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(xa_be_wasm_peep_bool_p(prev_op)) else None)) if al_num_eq(op, 69) else None))))))))))))
         if (not (m is None)):
             return xa_be_wasm_peep_bytes(nth(0, m), nth(1, m), cstk, nth(2, m))
         elif al_truthy(xa_be_wasm_peep_pure_push_p(op)):
@@ -4526,20 +4541,31 @@ def xa_be_wasm_clr_rewrite(rev, np, cmap, acc):
         else:
             return xa_be_wasm_clr_rewrite(tail(rev), np, cmap, cons(x, acc))
 
-# Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+# Color non-interfering same-type Wasm locals with copy-affinity coalescing and dead-param reuse: `(crev . cmap)`.
 # local
-def xa_be_wasm_color_locals_map(body_rev, np, locals):
-    if ((locals is None) or (tail(locals) is None)):
+def xa_be_wasm_color_locals_map(body_rev, np, pvts, locals):
+    if ((locals is None) or ((tail(locals) is None) and (pvts is None))):
         return cons(body_rev, None)
     else:
         lvt = xa_be_wasm_clr_lvt_map(locals, np, {})
         sc = xa_be_wasm_clr_scan(reverse(body_rev), np, 0, [[0, -1, {}, None, sym("top"), sym("top"), None]], {}, None, None, {})
         linfo = tail(sc)
-        if (al_len(linfo) <= 1):
+        if (al_num_eq(al_len(linfo), 0) or ((al_len(linfo) <= 1) and (pvts is None))):
             return cons(body_rev, None)
         else:
+            pa = xa_be_wasm_clr_scan_aff(reverse(body_rev), np, 0, -1, {}, {})
             by_vt = xa_be_wasm_clr_group_ivs(map_keys(linfo), linfo, head(sc), lvt, {})
-            asgn = xa_be_wasm_clr_assign_all([127, 126, 125, 124, 123], by_vt, {}, None)
+            asgn = xa_be_wasm_clr_assign_aff(
+                [127, 126, 125, 124, 123],
+                by_vt,
+                pvts,
+                head(pa),
+                tail(pa),
+                head(sc),
+                np,
+                {},
+                None
+            )
             if (not al_truthy(tail(asgn))):
                 return cons(body_rev, None)
             else:
@@ -4547,18 +4573,18 @@ def xa_be_wasm_color_locals_map(body_rev, np, locals):
 
 # Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
 def xa_be_wasm_color_locals(body_rev, np, locals):
-    return head(xa_be_wasm_color_locals_map(body_rev, np, locals))
+    return head(xa_be_wasm_color_locals_map(body_rev, np, None, locals))
 
 # Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
 # local
-def xa_be_wasm_clr_compose_lmap(ks, cmap, lmap):
+def xa_be_wasm_clr_compose_lmap(ks, cmap, lmap, np):
     if (ks is None):
         return lmap
     else:
         k = head(ks)
         c = cmap.get(k)
-        f = (None if (c is None) else lmap.get(c))
-        return xa_be_wasm_clr_compose_lmap(tail(ks), cmap, (lmap if (f is None) else map_put(lmap, k, f)))
+        f = (None if (c is None) else (c if (c < np) else lmap.get(c)))
+        return xa_be_wasm_clr_compose_lmap(tail(ks), cmap, (lmap if (f is None) else map_put(lmap, k, f)), np)
 
 # Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
 # local
@@ -4567,12 +4593,14 @@ def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn):
     res0 = xa_be_wasm_resolve_body(nth(4, r), amap, thunks, None)
     res1 = xa_be_wasm_peep_opt(res0, np)
     rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn)
-    cp = xa_be_wasm_color_locals_map(head(rw), np, nth(3, r))
+    cp = xa_be_wasm_color_locals_map(head(rw), np, nth(1, r), nth(3, r))
     crev = xa_be_wasm_post_color_peep(head(cp))
     cmap = tail(cp)
     lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r))
-    lmap = (xa_be_wasm_clr_compose_lmap(map_keys(cmap), cmap, tail(lr)) if mapp(cmap) else tail(lr))
-    return [tidx, head(lr), crev, tail(rw), lmap]
+    nspec = (nth(5, r) if pairp(tail(tail(tail(tail(tail(r)))))) else None)
+    crev2 = (crev if (nspec is None) else xa_be_wasm_patch_nat(crev, np, xa_obj_wasm_len(head(lr)), nspec))
+    lmap = (xa_be_wasm_clr_compose_lmap(map_keys(cmap), cmap, tail(lr), np) if mapp(cmap) else tail(lr))
+    return [tidx, head(lr), crev2, tail(rw), lmap]
 
 # Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
 # local

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3538,27 +3538,94 @@ template <typename A>
   }
 }
 
-/// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
-[[nodiscard]] AlVal xae_defstruct_raw_fields(auto r2, auto tpset, auto smap) {
-  if (al_is_null(r2)) {
-    return nullptr;
-  } else if (al_truthy(xae_t21a_carrier_r2_p(r2))) {
-    return xae_t21a_unwrap_carrier_r2(r2);
-  } else if (al_is_null(al_tail(r2)) && (al_is_null(al_head(r2)) || al_is_pair(al_head(r2)))) {
-    const auto f0 = al_head(r2);
-    if (al_is_null(f0)) {
-      return nullptr;
-    } else if (al_is_sym(al_head(f0)) &&
-      al_is_pair(al_tail(f0)) &&
-      al_is_null(al_tail(al_tail(f0))) &&
-      al_truthy(xae_field_texpr_p(al_head(al_tail(f0)), tpset, smap))) {
-      return al_list(f0);
-    } else {
-      return f0;
-    }
+/// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+/// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+[[nodiscard]] bool xae_promotable_builtin_p(auto sp) {
+  return (al_truthy(xae_atomic_type_sym_p(sp)) &&
+    al_truthy([&]() -> AlVal {
+      const auto s = al_string_downcase(al_str(sp));
+      return ((!(al_equal(s, "t"))) && (!(al_equal(s, "nil"))) && (!(al_equal(s, "_"))));
+    }()));
+}
+
+/// Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
+/// type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
+/// preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
+[[nodiscard]] AlVal xae_rewrite_fields_type_promote(auto fields, auto smap, auto tpset, auto acc) {
+  if (al_is_null(fields)) {
+    return al_reverse(acc);
+  } else if (!al_is_pair(fields)) {
+    return xae_rev_onto(acc, fields);
   } else {
-    return r2;
+    const auto sp = al_head(fields);
+    const auto bare = (al_is_sym(sp) && (!al_is_null(sp)) && (!(al_eq(sp, true))));
+    if (al_is_null(bare)) {
+      return xae_rewrite_fields_type_promote(al_tail(fields), smap, tpset, al_cons(sp, acc));
+    } else {
+      const auto fnm = al_string_downcase(al_str(sp));
+      const auto ar = xae_lookup_tdecl_arity(fnm, al_narrow<XaeSymMap>(smap));
+      const auto prom = [&]() -> AlVal {
+        if (!al_is_null(ar)) {
+          return (ar == int64_t{0});
+        } else if (al_has(tpset, fnm) && (al_len(fnm) > int64_t{0}) && (!(al_at_c<0>(fnm) == int64_t{33}))) {
+          return true;
+        } else {
+          return xae_promotable_builtin_p(sp);
+        }
+      }();
+      return xae_rewrite_fields_type_promote(
+        al_tail(fields),
+        smap,
+        tpset,
+        al_cons(al_if(al_truthy(prom), [&]() { return al_list(al_sym(fnm), sp); }, [&]() { return sp; }), acc)
+      );
+    }
   }
+}
+
+/// Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
+[[nodiscard]] AlVal xae_promote_data_variants(auto vs, auto smap, auto tpset, auto acc) {
+  if (al_is_null(vs)) {
+    return al_reverse(acc);
+  } else if (!al_is_pair(vs)) {
+    return xae_rev_onto(acc, vs);
+  } else if (al_is_pair(al_head(vs))) {
+    return xae_promote_data_variants(
+      al_tail(vs),
+      smap,
+      tpset,
+      al_cons(al_cons(al_head(al_head(vs)), xae_rewrite_fields_type_promote(al_tail(al_head(vs)), smap, tpset, nullptr)), acc)
+    );
+  } else {
+    return xae_promote_data_variants(al_tail(vs), smap, tpset, al_cons(al_head(vs), acc));
+  }
+}
+
+/// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
+/// auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+[[nodiscard]] AlVal xae_defstruct_raw_fields(auto r2, auto tpset, auto smap) {
+  const auto raw = [&]() -> AlVal {
+    if (al_is_null(r2)) {
+      return nullptr;
+    } else if (al_truthy(xae_t21a_carrier_r2_p(r2))) {
+      return xae_t21a_unwrap_carrier_r2(r2);
+    } else if (al_is_null(al_tail(r2)) && (al_is_null(al_head(r2)) || al_is_pair(al_head(r2)))) {
+      const auto f0 = al_head(r2);
+      if (al_is_null(f0)) {
+        return nullptr;
+      } else if (al_is_sym(al_head(f0)) &&
+        al_is_pair(al_tail(f0)) &&
+        al_is_null(al_tail(al_tail(f0))) &&
+        al_truthy(xae_field_texpr_p(al_head(al_tail(f0)), tpset, smap))) {
+        return al_list(f0);
+      } else {
+        return f0;
+      }
+    } else {
+      return r2;
+    }
+  }();
+  return xae_rewrite_fields_type_promote(raw, smap, tpset, nullptr);
 }
 
 /// Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
@@ -4354,16 +4421,10 @@ template <typename K>
         al_put(al_put(smap, al_sym(al_cat("__typ_decl:", tlow)), ntparams), al_sym(al_cat("__typ_params:", tlow)), al_at_c<2>(hinfo)),
         al_at_c<2>(hinfo)
       );
+      const auto tpset = xae_tparam_set(al_at_c<2>(hinfo), AlMap{});
       [[maybe_unused]] const auto _vchk = xae_data_precheck_loop(tlow, al_tail(args), int64_t{0});
-      const auto vspecs = xae_data_validate_loop(
-        tlow,
-        al_tail(args),
-        int64_t{0},
-        smap0,
-        AlMap{},
-        nullptr,
-        xae_tparam_set(al_at_c<2>(hinfo), AlMap{})
-      );
+      const auto pvars = xae_promote_data_variants(al_tail(args), smap0, tpset, nullptr);
+      const auto vspecs = xae_data_validate_loop(tlow, pvars, int64_t{0}, smap0, AlMap{}, nullptr, tpset);
       const auto smapd = al_put(al_put(smap0, bkey, tlow), al_sym(al_cat("__dtype:", tlow)), al_cons(base_tag, xae_proper_list_len_loop(vspecs, int64_t{0})));
       const auto g1 = xae_genv_with_structs(
         genv,
@@ -4374,11 +4435,11 @@ template <typename K>
             return xae_evar_register(
               al_put(smapd, al_sym(al_cat("__gslots:", tlow)), std::vector<AlVal>{
                 al_sym("data"),
-                xae_gslot_variants(al_tail(args), al_at_c<2>(hinfo), nullptr),
+                xae_gslot_variants(pvars, al_at_c<2>(hinfo), nullptr),
               }),
               tlow,
               al_at_c<2>(hinfo),
-              xae_variant_field_types(al_tail(args), nullptr)
+              xae_variant_field_types(pvars, nullptr)
             );
           }
         }()
@@ -4739,7 +4800,16 @@ template <typename K>
         return smap;
       } else {
         const auto vn = al_string_downcase(al_str(vsym));
-        const auto ftys = al_if(al_is_pair(v), [&]() { return xae_t15_data_vftys(al_tail(v), nullptr); }, [&]() { return nullptr; });
+        const auto ftys = [&]() -> AlVal {
+          if (al_is_pair(v)) {
+            return xae_t15_data_vftys(
+              xae_rewrite_fields_type_promote(al_tail(v), smap, xae_tparam_set(tps, AlMap{}), nullptr),
+              nullptr
+            );
+          } else {
+            return nullptr;
+          }
+        }();
         if (al_is_null(tps)) {
           return al_put(al_put(smap, al_sym(al_cat("__t15_ctor:", vn)), al_sym(dn)), al_sym(al_cat("__t15_vftys:", vn)), ftys);
         } else {

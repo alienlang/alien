@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 xa_qs_min_cells() ->
@@ -1392,10 +1392,46 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
             end
     end.
 
-%% Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-%% 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
-    case (xa_list_len(Hfuncs) > 32) of
+%% Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+% local
+xa_air_m4b_union_sets(A, B) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> B;
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> A;
+            false -> xa_air_m4b_union_keys(maps:keys(B), A)
+        end
+    end.
+
+% local
+xa_air_m4b_union_keys(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_air_m4b_union_keys(al_cdr(Ks), al_put(Acc, al_car(Ks), true))
+    end.
+
+%% Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+% local
+xa_air_m4b_merge_nhr_ctx(NhrCtx, PtwNhr, Target) ->
+    case (PtwNhr =:= nil orelse PtwNhr =:= []) of
+        true -> NhrCtx;
+        false -> case ((is_list(NhrCtx) andalso NhrCtx =/= []) andalso al_truthy(xa_cmod_map_p(al_car(NhrCtx)))) of
+            true -> al_cons(xa_air_m4b_union_sets(al_car(NhrCtx), PtwNhr), al_cdr(NhrCtx));
+            false -> al_cons(PtwNhr, xa_air_ra_target_x64_for_nhr(Target))
+        end
+    end.
+
+%% Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, PtwFacts) ->
+    PtwNogc = case (is_list(PtwFacts) andalso PtwFacts =/= []) of
+        true -> al_car(PtwFacts);
+        false -> nil
+    end,
+    PtwNhr = case (is_list(PtwFacts) andalso PtwFacts =/= []) of
+        true -> al_cdr(PtwFacts);
+        false -> nil
+    end,
+    case (xa_list_len(Hfuncs) > 128) of
         true ->
             xa_air_m4b_par_fused_stream_loop(
                 Hfuncs,
@@ -1407,7 +1443,10 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
                 Sst,
                 Sdefs,
                 Target,
-                al_cons(local, xa_air_ra_target_x64_for_nhr(Target)),
+                case (PtwNhr =:= nil orelse PtwNhr =:= []) of
+                    true -> al_cons(local, xa_air_ra_target_x64_for_nhr(Target));
+                    false -> al_cons(PtwNhr, xa_air_ra_target_x64_for_nhr(Target))
+                end,
                 JitP,
                 BcloSeen,
                 BcloAcc,
@@ -1431,8 +1470,8 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
                 nil
             ),
             Lfuncs = al_nth(0, Lr),
-            NogcFns = xa_be_x64_compute_nogc_fns(Lfuncs),
-            NhrCtx = xa_be_x64_mk_nhr_ctx(Lfuncs, Target),
+            NogcFns = xa_air_m4b_union_sets(xa_be_x64_compute_nogc_fns(Lfuncs), PtwNogc),
+            NhrCtx = xa_air_m4b_merge_nhr_ctx(xa_be_x64_mk_nhr_ctx(Lfuncs, Target), PtwNhr, Target),
             Br = xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target, NogcFns, NhrCtx),
             [
                 al_nth(0, Br),
@@ -1444,6 +1483,28 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
                 al_nth(4, Lr)
             ]
     end.
+
+%% Fused M4b worker inner loop (wrapper without precomputed PTW facts).
+xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
+    xa_air_m4b_par_fused_chunk_loop_ex(
+        Hfuncs,
+        DataKinds,
+        FnLblMap,
+        DataMap,
+        BcloTbl,
+        Mod,
+        Sst,
+        Sdefs,
+        Target,
+        JitP,
+        BcloSeen,
+        BcloAcc,
+        RtSeen,
+        RtAcc,
+        Pctx,
+        KdCtx,
+        nil
+    ).
 
 %% Whether source-level instrumentation requires preserving M4b calls as written.
 xa_air_m4b_no_inline_p(Cmod, Prof) ->

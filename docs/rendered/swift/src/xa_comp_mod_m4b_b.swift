@@ -860,6 +860,8 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
     let hoistBclo = (pairp(wt2) ? wt2.0 : nil)
     let hoistTgt = ((pairp(wt2) && pairp(wt2.1)) ? wt2.1.0 : nil)
     let kdCtx = ((pairp(wt2) && pairp(wt2.1) && pairp(cddr(wt2))) ? cddr(wt2).0 : nil)
+    let wt5 = ((pairp(wt2) && pairp(wt2.1) && pairp(cddr(wt2))) ? cddr(wt2).1 : nil)
+    let ptwFacts = (pairp(wt5) ? wt5.0 : nil)
     let m0 = xaCmodUpd(
         cmodw,
         _code,
@@ -894,7 +896,7 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
     }())
     let target = (hoistTgt == nil ? xaAirRaTargetX64() : hoistTgt)
     let pctx = (prof == nil ? nil : (xaCmodXcmfuns(m0), topFn))
-    let res = xaAirM4bParFusedChunkLoop(
+    let res = xaAirM4bParFusedChunkLoopEx(
         chunkHfuncs,
         dataKinds,
         fnLblMap,
@@ -910,7 +912,8 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
         [:],
         nil,
         pctx,
-        kdCtx
+        kdCtx,
+        ptwFacts
     )
     let mf = nth(0, res)
     let csst = nth(1, res)
@@ -1344,7 +1347,8 @@ func xaAirM4bFinishHmodPar(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _ hfuncs:
     let uChunks = xaAirLptPartition(uWeighted, nchunks)
     let kUser = xaListLen(uChunks)
     let target = xaAirRaTargetX64()
-    let wopts = [preJitP, prof, bcloTbl, target, kdCtx]
+    let ptwFacts = (lSp.0 == nil ? nil : (xaBeX64ComputeNogcFns(lSp.0), xaBeX64ComputeNhrFns(lSp.0)))
+    let wopts = [preJitP, prof, bcloTbl, target, kdCtx, ptwFacts]
     if preJitP != nil {
         let uTasks = xaAirM4bMkHfnTasks(
             uChunks,

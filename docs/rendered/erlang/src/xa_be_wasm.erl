@@ -825,7 +825,8 @@ xa_be_wasm_val_p(Name, Valtbl) ->
 xa_be_wasm_rt_nogc_p(Nm) ->
     case ((al_len(Nm) >= 8) andalso
         (al_sub(Nm, 0, 8) =:= "rt_wasm_") andalso
-        (not (Nm =:= "rt_wasm_retguard"))) of
+        (not (Nm =:= "rt_wasm_retguard")) andalso
+        (not (Nm =:= "rt_wasm_f64_from_num"))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case (Nm =:= "rt_rem_slot") of
@@ -2175,10 +2176,10 @@ xa_be_wasm_pro_body(Ng, Mc) ->
         false -> "rt_sb_stack_err"
     end,
     [
-        [126, 127, 127],
+        [126, 127, 127, 127],
         xa_be_wasm_asm(
             nil,
-            [gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(125), ltee(3), i64(Lim), op(83), trap_if(Err, Mc), lget(3), op(167), lget(1), op(106), ltee(4), lget(2), i32(3), op(116), ltee(5), op(106), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(4), lget(5), op(106), lget(2), op(173), mem(55, 3, 0), lget(2), nil, lget(4), i32(0), lget(5), mfill(), end_(), lget(4), lget(5), op(106), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(3), gset(xa_be_wasm_g_ssp()), lget(4), gset(xa_be_wasm_g_tsb()), lget(4)]
+            [gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(125), ltee(3), i64(Lim), op(83), trap_if(Err, Mc), lget(3), op(167), lget(1), op(106), ltee(4), lget(2), i32(3), op(116), ltee(5), op(106), ltee(6), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(6), lget(2), op(173), mem(55, 3, 0), xa_be_wasm_pro_zero_slots(4, 2, 5), lget(6), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(3), gset(xa_be_wasm_g_ssp()), xa_be_wasm_set_tsb_opt(4, Mc), lget(4)]
         )
     ].
 
@@ -2226,13 +2227,13 @@ xa_be_wasm_compact_stub_body(Nm, Mc) ->
             [126, 127],
             xa_be_wasm_asm(
                 nil,
-                [gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()), xa_be_wasm_sync_tsb_from_fp(1)]
+                [gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()), xa_be_wasm_sync_tsb_opt(1, Mc)]
             )
         ]), ("__wasm_epi1")([
             [126, 127],
             xa_be_wasm_asm(
                 nil,
-                [i32(1), gset(xa_be_wasm_g_mvn()), gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()), xa_be_wasm_sync_tsb_from_fp(1)]
+                [i32(1), gset(xa_be_wasm_g_mvn()), gget(xa_be_wasm_g_fp()), ltee(0), op(167), mem(41, 3, 0), gset(xa_be_wasm_g_fp()), lget(0), i64(8), op(124), gset(xa_be_wasm_g_ssp()), xa_be_wasm_sync_tsb_opt(1, Mc)]
             )
         ]), ("__wasm_try_alloc")([
             [126],
@@ -3929,9 +3930,9 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
 ));
         false -> Mc0
     end,
-    AllFns = xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns)),
-    Nogc0 = xa_be_wasm_nogc_set(AllFns),
-    Mc0c = al_put(al_put(al_put(Mc0b, "nogc", Nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(AllFns, Nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(AllFns, Nogc0, xa_be_wasm_o(Mc0b, "no-tail-call"))),
+    AllAirFns = xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns)),
+    Nogc0 = xa_be_wasm_nogc_set(AllAirFns),
+    Mc0c = al_put(al_put(al_put(al_put(Mc0b, "nogc", Nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(AllAirFns, Nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(AllAirFns, Nogc0, xa_be_wasm_o(Mc0b, "no-tail-call"))), "mvn-obs", xa_be_wasm_mvn_obs_set(AllAirFns, BcloFlbls, Cmod1, FnLblMap, RtLblMap)),
     StubSpecs = xa_be_wasm_stub_specs(),
     R0 = xa_be_wasm_reg_named(StubSpecs, Nimp, Mc0c),
     R1 = xa_be_wasm_reg_air(Ufns, al_cdr(R0), al_car(R0), true),

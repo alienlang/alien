@@ -525,22 +525,23 @@ def xa_air_ra_chk_ivs_loop(ivs, loc_map, target, counted_p, k_roots, n_gc_slots,
             return xa_air_ra_chk_ivs_loop(tail(ivs), loc_map, target, counted_p, k_roots, n_gc_slots, saved_root_m, saved_raw_m, saved_fp_m, clob_map, buckets1, raw_sizes1, errs6)
 
 # Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-# slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-# `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-def xa_air_ra_chk_bucket_sorted(sorted_ivs, prev_iv, loc, adj_m, errs):
+# slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+def xa_air_ra_chk_bucket_sorted(sorted_ivs, prev_iv, loc, adj_m, ccm, errs):
     if (sorted_ivs is None):
         return errs
     else:
         cur = head(sorted_ivs)
         if ((not (prev_iv is None)) and
             (cur[2] <= prev_iv[3]) and
-            (not (al_num_eq(cur[2], prev_iv[3]) and (cons(cur[0], prev_iv[0]) in adj_m)))):
-            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (cur if (cur[3] >= prev_iv[3]) else prev_iv), loc, adj_m, cons(
+            (not (al_num_eq(cur[2], prev_iv[3]) and (cons(cur[0], prev_iv[0]) in adj_m))) and
+            (not ((not (ccm is None)) and
+                al_num_eq(xa_air_ra_chk_cls(cur[0], ccm), xa_air_ra_chk_cls(prev_iv[0], ccm))))):
+            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (cur if (cur[3] >= prev_iv[3]) else prev_iv), loc, adj_m, ccm, cons(
                 ("overlap at loc " + (format_sexp(loc) + (" between vregs " + (str(prev_iv[0]) + (" and " + str(cur[0])))))),
                 errs
             ))
         else:
-            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (cur if ((prev_iv is None) or (cur[3] >= prev_iv[3])) else prev_iv), loc, adj_m, errs)
+            return xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (cur if ((prev_iv is None) or (cur[3] >= prev_iv[3])) else prev_iv), loc, adj_m, ccm, errs)
 
 # Collects `(param . source)` pairs of every block's edge copies (self-copies skipped).
 def xa_air_ra_chk_adj_pairs(pairs, m):
@@ -566,15 +567,15 @@ def xa_air_ra_chk_adj_ecs(ecs, m):
         return xa_air_ra_chk_adj_ecs(tail(ecs), xa_air_ra_chk_adj_pairs(nth(1, head(ecs)), m))
 
 # Runs non-overlap verification across every physical register and stack slot bucket.
-def xa_air_ra_chk_all_buckets(keys, buckets, adj_m, errs):
+def xa_air_ra_chk_all_buckets(keys, buckets, adj_m, ccm, errs):
     if (keys is None):
         return errs
     else:
         loc = head(keys)
         ivs = buckets.get(loc)
         sorted = xa_air_ra_sort(ivs, sym("iv-start"))
-        errs1 = xa_air_ra_chk_bucket_sorted(sorted, None, loc, adj_m, errs)
-        return xa_air_ra_chk_all_buckets(tail(keys), buckets, adj_m, errs1)
+        errs1 = xa_air_ra_chk_bucket_sorted(sorted, None, loc, adj_m, ccm, errs)
+        return xa_air_ra_chk_all_buckets(tail(keys), buckets, adj_m, ccm, errs1)
 
 # Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
 def xa_air_ra_chk_saved_root_slots_order(saved_roots, idx, errs):
@@ -1235,16 +1236,24 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
                 )
             )
         )
-        errs1 = (
+        coloc_p = (
+            sp_p
+            if al_truthy(sp_p)
+            else (
+                call_p
+                if al_truthy(call_p)
+                else (csp_p if al_truthy(csp_p) else al_bool((not al_num_eq((fl & 32), 0))))
+            )
+        )
+        errs1a = (
             errs
             if (not al_truthy(special_p))
-            else (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, __th_2)
-                    )(xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (plan_m.get(ipos) if al_truthy(csp_p) else None), loc_map, vrep_m, target, counted_p, ipos, __th_1))
-            )(errs)
+            else xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (plan_m.get(ipos) if al_truthy(csp_p) else None), loc_map, vrep_m, target, counted_p, ipos, errs)
+        )
+        errs1 = (
+            errs1a
+            if (not al_truthy(coloc_p))
+            else xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, errs1a)
         )
         errs2 = (
             lambda __th_1:
@@ -1524,7 +1533,7 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
         if (al_num_eq(align, 16) and al_truthy(counted_p) and (not al_num_eq((hdr_gc_bytes % 16), 0)))
         else errs9
     )
-    errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(mfn[3], 0, al_len(mfn[3]), {}), errs10)
+    errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(mfn[3], 0, al_len(mfn[3]), {}), xa_air_ra_chk_cc_roots(mfn, order), errs10)
     errs12 = xa_air_ra_chk_moves_flags(xa_air_ra_res_moves(res), xa_air_ra_ivinfo_flag_ranges(ivinfo), errs11)
     errs13 = xa_air_ra_chk_flag_clobs(xa_air_ra_ivinfo_flag_clobs(ivinfo), errs12)
     mv_map = xa_air_ra_chk_index_moves(xa_air_ra_res_moves(res), {})

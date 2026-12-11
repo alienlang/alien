@@ -3809,7 +3809,8 @@ fun xaInferTypesModChkSubset(mod: Any?, chkNames: Any?): Any? {
                     (strictP != null ||
                         xaSbHasP(" ?has_gen", st0) != null ||
                         xaSbHasP(" ?has_ho", st0) != null ||
-                        xaSbHasP(" ?has_ho_strong", st0) != null) &&
+                        xaSbHasP(" ?has_ho_strong", st0) != null ||
+                        (xaNteNeededP(st0) != null && (xaSbHasP(" ?nt_erased", st0)) == null)) &&
                     (st0 == null || (xaSbHasP(" ?o2_transformed", st0)) == null))))
         val ut0 = xaCmodUtbl(mod)
         val msets = run {

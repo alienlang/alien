@@ -3937,9 +3937,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
+/// Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
 // local
-[[nodiscard]] AlVal xa_air_ptw_callees_in_p(auto cs, auto cands, auto ro_fns) {
+[[nodiscard]] AlVal xa_air_ptw_callees_in_p(auto cs, auto cands, auto ro_fns, auto ext_tc) {
   if (al_is_null(cs)) {
     return true;
   } else {
@@ -3947,9 +3947,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto tag = al_head(c);
     const auto cn = al_head(al_tail(c));
     if (al_eq(tag, al_sym("tc"))) {
-      return xa_air_ptw_callees_in_p(al_tail(cs), cands, ro_fns);
-    } else if (al_has(cands, cn) || al_has(ro_fns, cn)) {
-      return xa_air_ptw_callees_in_p(al_tail(cs), cands, ro_fns);
+      return xa_air_ptw_callees_in_p(al_tail(cs), cands, ro_fns, ext_tc);
+    } else if ((al_has(cands, cn) && (!(al_has(ext_tc, cn)))) || al_has(ro_fns, cn)) {
+      return xa_air_ptw_callees_in_p(al_tail(cs), cands, ro_fns, ext_tc);
     } else {
       return nullptr;
     }
@@ -3957,17 +3957,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 // local
-[[nodiscard]] AlVal xa_air_ptw_prune_callees(auto ks, auto cands, auto ro_fns, auto chg) {
+[[nodiscard]] AlVal xa_air_ptw_prune_callees(auto ks, auto cands, auto ro_fns, auto ext_tc, auto chg) {
   if (al_is_null(ks)) {
     return al_cons(cands, chg);
   } else {
     const auto nm = al_head(ks);
     const auto r = al_get(cands, nm);
     if ((!al_is_null(al_at_c<3>(r))) &&
-      al_truthy(xa_air_ptw_callees_in_p(al_at_c<5>(r), cands, ro_fns))) {
-      return xa_air_ptw_prune_callees(al_tail(ks), cands, ro_fns, chg);
+      al_truthy(xa_air_ptw_callees_in_p(al_at_c<5>(r), cands, ro_fns, ext_tc))) {
+      return xa_air_ptw_prune_callees(al_tail(ks), cands, ro_fns, ext_tc, chg);
     } else {
-      return xa_air_ptw_prune_callees(al_tail(ks), al_del(cands, nm), ro_fns, true);
+      return xa_air_ptw_prune_callees(al_tail(ks), al_del(cands, nm), ro_fns, ext_tc, true);
     }
   }
 }
@@ -4468,7 +4468,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (rounds <= int64_t{0}) {
     return al_cons(AlMap{}, AlMap{});
   } else {
-    const auto p0 = xa_air_ptw_prune_callees(al_map_keys(cands), cands, ro_fns, nullptr);
+    const auto ext_tc = xa_air_ptw_ext_tc_set(cands, ro_fns, AlMap{}, int64_t{16});
+    const auto p0 = xa_air_ptw_prune_callees(al_map_keys(cands), cands, ro_fns, ext_tc, nullptr);
     const auto c1 = al_head(p0);
     const auto st = xa_air_ptw_gfp_step(al_map_keys(c1), c1, ro_fns, retp, c1, retp, al_tail(p0));
     if (al_truthy(al_nth(int64_t{2}, st))) {

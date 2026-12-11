@@ -170,6 +170,8 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate"]
     elif al_equal(name, "bytes-sha256-from-midstate"):
         return [5, "rt_b_bytes_sha256_from_midstate", "rt_clo_bytes_sha256_from_midstate"]
+    elif al_equal(name, "bytes-sha256-slice"):
+        return [4, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice"]
     elif al_equal(name, "bytes-blake2b"):
         return [3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     elif al_equal(name, "bytes-blake2b-param"):
@@ -353,8 +355,8 @@ def xa_word_sha1_p(hn, argc):
     else:
         return None
 
-# The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-# `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+# The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+# `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
 def xa_word_hmac_keyed_p(hn, argc):
     if al_equal(hn, "bytes-hmac-sha256-init"):
         return al_equal(argc, 1)
@@ -364,6 +366,8 @@ def xa_word_hmac_keyed_p(hn, argc):
         return al_equal(argc, 1)
     elif al_equal(hn, "bytes-sha256-from-midstate"):
         return al_equal(argc, 5)
+    elif al_equal(hn, "bytes-sha256-slice"):
+        return al_equal(argc, 4)
     else:
         return None
 
@@ -608,7 +612,8 @@ def xa_word_arg_type(hn, argc, idx):
     elif al_truthy(xa_word_sha1_p(hn, argc)):
         return "str"
     elif al_truthy(xa_word_hmac_keyed_p(hn, argc)):
-        if (al_equal(hn, "bytes-sha256-from-midstate") and (idx >= 3)):
+        if ((al_equal(hn, "bytes-sha256-from-midstate") and (idx >= 3)) or
+            (al_equal(hn, "bytes-sha256-slice") and (idx >= 2))):
             return 1
         else:
             return "str"
@@ -740,6 +745,7 @@ def xa_word_rt_kind(rtn):
         "rt_b_bytes_hmac_sha256_mac",
         "rt_b_bytes_sha256_midstate",
         "rt_b_bytes_sha256_from_midstate",
+        "rt_b_bytes_sha256_slice",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
         "rt_b_bytes_modexp_ct",
@@ -1174,6 +1180,7 @@ def xa_word_rt_arity4_p(rtn):
         "rt_argon2_fill_block_avx512",
         "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
+        "rt_b_bytes_sha256_slice",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",
         "rt_fbip_i64_vec_pqmul",
@@ -1220,6 +1227,7 @@ def xa_word_abi_selftest():
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", 2)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_midstate", 1)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_from_midstate", 5)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_slice", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", 3)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", 4)) and

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 278 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 279 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -663,15 +663,61 @@ def xa_aead_enc4_loop(acc, rk_off, last):
 def xa_aead_enc4(acc, nr):
     return xa_aead_enc4_loop(xa_asm(acc, movdqu_xm(15, 4, 0), pxor_xx(0, 15), pxor_xx(1, 15), pxor_xx(2, 15), pxor_xx(3, 15)), 16, (nr * 16))
 
-# Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}.
+# Encrypt 1 block in `xmm_blk` with AES-128 round keys at `[base + off..last]` (clobbers xmm15).
+# local
+def xa_aead_enc1_base_loop(acc, base, blk, off, last):
+    a0 = xa_asm(acc, movdqu_xm(15, base, off))
+    a1 = (xa_aead_aesenclast(a0, blk, 15) if al_num_eq(off, last) else xa_aead_aesenc(a0, blk, 15))
+    if al_num_eq(off, last):
+        return a1
+    else:
+        return xa_aead_enc1_base_loop(a1, base, blk, (off + 16), last)
+
+# Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+# On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
 # local
 def xa_rt_aead_ecb_onto(acc):
-    a0 = xa_asm(acc, label("rt_aead_aes128_ecb_hw"), sub_ri(4, 184), mov_rr(8, 7), mov_rm(7, 8, 0))
-    a1 = xa_aead_aes128_expand_onto(a0)
-    a2 = xa_asm(a1, mov_rm(6, 8, 8), movdqu_xm(3, 6, 0))
-    a3 = xa_aead_enc1(a2, 3, 10)
+    a0 = xa_asm(
+        acc,
+        label("rt_aead_aes128_ecb_hw"),
+        mov_rr(8, 7),
+        mov_rm(0, 8, 32),
+        cmp_ri(0, 2),
+        jcc("ne", ".Lecb_slow"),
+        mov_rm(10, 8, 24),
+        mov_rm(6, 8, 8),
+        mov_rm(2, 8, 16),
+        movdqu_xm(3, 6, 0),
+        movdqu_xm(15, 10, 64),
+        pxor_xx(3, 15)
+    )
+    a1 = xa_asm(
+        xa_aead_enc1_base_loop(a0, 10, 3, 80, 224),
+        movdqu_mx(2, 0, 3),
+        pxor_xx(3, 3),
+        pxor_xx(15, 15),
+        xor_rr(0, 0),
+        ret(),
+        label(".Lecb_slow"),
+        sub_ri(4, 184),
+        mov_rm(7, 8, 0)
+    )
+    a2 = xa_asm(
+        xa_aead_aes128_expand_onto(a1),
+        mov_rm(0, 8, 32),
+        cmp_ri(0, 1),
+        jcc("ne", ".Lecb_enc"),
+        mov_rm(10, 8, 24)
+    )
+    a3 = xa_asm(
+        xa_aead_gcm_copy16(a2, 10, 64, 4, 0, 11),
+        label(".Lecb_enc"),
+        mov_rm(6, 8, 8),
+        movdqu_xm(3, 6, 0)
+    )
+    a4 = xa_aead_enc1(a3, 3, 10)
     return xa_asm(
-        xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(a3, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), pxor_xx(1, 1)), 0, 11), 0),
+        xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(a4, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), pxor_xx(1, 1)), 0, 11), 0),
         add_ri(4, 184),
         xor_rr(0, 0),
         ret()
@@ -1114,9 +1160,9 @@ def xa_aead_zexit(acc):
     return xa_aead_zwipe_regs(xa_aead_zxor(a1, 16, 16, 16), 17)
 
 # Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
-# fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
-# blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
-# after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
+# fewer than 64 bytes (draining 64..255 B remainders via `xa-aead-gcm-ztail`). Seal hashes each iteration's ciphertext
+# (zmm4..zmm7) during the next one: the first 16 blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with
+# the reduction; a pending group half is flushed after the loop. Open hashes 32 blocks per two iterations, last 16 by Q0..Q3.
 # local
 def xa_aead_zaes_ctr(acc, nr, p):
     a0 = xa_asm(
@@ -1147,10 +1193,16 @@ def xa_aead_zaes_ctr(acc, nr, p):
     a4 = xa_asm(
         xa_aead_zghash_part(a3, nr, 960, 448, True, True, True),
         jmp((p + "_zx")),
-        label((p + "_zf2"))
+        label((p + "_zf2")),
+        cmp_ri(1, 176),
+        jcc("b", (p + "_zf2p"))
+    )
+    a4b = xa_asm(
+        xa_aead_gcm_ztail11_stitched(a4, nr, p, xa_aead_zghash_part(None, nr, 960, 448, None, None, True)),
+        label((p + "_zf2p"))
     )
     a5 = xa_asm(
-        xa_aead_zghash_part(a4, nr, 960, 448, None, None, True),
+        xa_aead_zghash_part(a4b, nr, 960, 448, None, None, True),
         jmp((p + "_zx")),
         label((p + "_zo")),
         cmp_ri(1, 512),
@@ -1165,7 +1217,10 @@ def xa_aead_zaes_ctr(acc, nr, p):
         jcc("b", (p + "_zx"))
     )
     a8 = xa_aead_zstep(xa_aead_zld4(a7), nr, xa_aead_zghash_part(None, nr, 960, 448, True, True, True), [0, 1, 2, 3])
-    return xa_asm(xa_aead_zexit(xa_asm(a8, label((p + "_zx")))), label((p + "_z_skip")))
+    return xa_asm(
+        xa_aead_zexit(xa_aead_gcm_ztail(xa_asm(a8, label((p + "_zx"))), nr, p)),
+        label((p + "_z_skip"))
+    )
 
 # Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
 # On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
@@ -1413,16 +1468,29 @@ def xa_aead_gcm_key_setup(acc, nr, p):
         mov_rm(10, 8, 88)
     )
     a10 = xa_asm(
-        xa_aead_gcm_copy16(xa_aead_gcm_copy16(a9, 4, 0, 10, 64, (nr + 1)), 4, 320, 10, 320, 8),
+        xa_aead_gcm_copy16(a9, 4, 0, 10, 64, (nr + 1)),
         movdqu_xm(8, 10, 320),
         movdqu_xm(9, 10, 384),
+        mov_rm(0, 8, 72),
+        test_ri(0, 64),
+        jcc("e", (p + "_ch4")),
+        mov_rm(0, 8, 40),
+        cmp_ri(0, 256),
+        jcc("b", (p + "_ch4")),
+        movdqu_mx(4, 320, 8),
+        movdqu_mx(4, 384, 9),
+        jmp((p + "_sj0")),
+        label((p + "_ch4"))
+    )
+    a11 = xa_asm(
+        xa_aead_gcm_copy16(a10, 4, 320, 10, 320, 8),
         mov_rm(0, 8, 72),
         and_ri(0, 72),
         cmp_ri(0, 8),
         jcc("ne", (p + "_sj0"))
     )
     return xa_asm(
-        xa_aead_vaes_frame_tail(xa_aead_gcm_copy16(a10, 4, 928, 10, 1472, 8), nr),
+        xa_aead_vaes_frame_tail(xa_aead_gcm_copy16(a11, 4, 928, 10, 1472, 8), nr),
         label((p + "_sj0"))
     )
 

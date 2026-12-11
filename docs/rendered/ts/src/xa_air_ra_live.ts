@@ -2579,6 +2579,7 @@ export function xaAirRaOpHintKind(op: unknown, x64P: unknown, oneUseP: unknown):
     if ((al_truthy(oneUseP) &&
       (n >= 10n) &&
       (((c === 118n) && (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64"))) ||
+        ((c === 102n) && al_equal(op, "l.fix.word.t0")) ||
         ((c === 105n) && al_equal(op, "l.i64.to.ptr")) ||
         ((c === 112n) && al_equal(op, "l.ptr.to.i64"))))) {
       return 4n;
@@ -2636,7 +2637,13 @@ export function xaAirRaCopyOpP(op: unknown): unknown {
       al_bool((al_at(op, 0n) === 108n)) &&
       (
         al_equal(op, "l.i64.to.ptr") ||
-        (al_equal(op, "l.ptr.to.i64") || (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64")))
+        (
+          al_equal(op, "l.ptr.to.i64") ||
+          (
+            al_equal(op, "l.val.bits") ||
+            (al_equal(op, "l.val.from.i64") || al_equal(op, "l.fix.word.t0"))
+          )
+        )
       )
     )
   );

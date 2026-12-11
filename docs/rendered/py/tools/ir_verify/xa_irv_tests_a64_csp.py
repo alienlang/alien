@@ -1665,6 +1665,64 @@ def xav_a64_neg_gc_r14_cases() -> list[Any]:
 def xav_a64_neg_gc_r14_cases_b() -> list[Any]:
     return [
         [
+            "a64-r14-neg-r1-copied-fp-alias-kill",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n5b", 2, [
+                [sym("lbl"), "xfn_r14n5b"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("stur-x"), 0, 29, -24],
+                [sym("ldur-x"), 10, 29, -24],
+                [sym("mov-rr"), 11, 29],
+                [sym("movz"), 12, 7, 0],
+                [sym("stur-x"), 12, 11, -24],
+                [sym("tst-bm"), 10, 0, 2],
+                [sym("bcond"), "ne", 1],
+                [sym("ldur-x"), 13, 29, -24],
+                [sym("ubfm"), 13, 13, 63, 62],
+                [sym("stur-x"), 13, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), 1],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-cmprlsl-clobbers-tst",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n5c", 2, [
+                [sym("lbl"), "xfn_r14n5c"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("ldur-x"), 10, 29, -24],
+                [sym("tst-bm"), 10, 0, 2],
+                [sym("movz"), 11, 0, 0],
+                [sym("cmp-r-lsl"), 11, 11, 1],
+                [sym("bcond"), "ne", 1],
+                [sym("ldur-x"), 13, 29, -24],
+                [sym("ubfm"), 13, 13, 63, 62],
+                [sym("stur-x"), 13, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), 1],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
             "a64-r14-neg-r1-ubfm-lsl1-raw",
             None,
             xav_a64_r14_v1("xfn_r14n17", 2, [

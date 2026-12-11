@@ -710,7 +710,7 @@ function xaBeWasmScfgEmitMidTerm(tm: unknown, mid: unknown, join: unknown, fx_2:
   }
 }
 
-/** Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`. */
+/** Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`). */
 export function xaBeWasmScfgEmitInlif(blks: unknown, bi: unknown, il: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   const mid = nth(0n, il);
   const join = nth(1n, il);
@@ -719,22 +719,27 @@ export function xaBeWasmScfgEmitInlif(blks: unknown, bi: unknown, il: unknown, f
   const b0 = xaAirVBlkAt(blks, bi);
   const i0 = xaAirBlkInsts(b0);
   const r0 = xaBeWasmEmitInsts(i0, 0n, xaAirVNinsts(i0), bi, fx_2, mc, acc);
-  const r1 = xaBeWasmEdgeCopy(ej, join, fx_2, tail(r0), head(r0));
-  const c0 = nth(0n, xaAirTermArgs(xaAirBlkTerm(b0)));
-  const r2 = xaBeWasmPushBrCond(c0, invP, fx_2, tail(r1), head(r1));
   const bm = xaAirVBlkAt(blks, mid);
-  const im = xaAirBlkInsts(bm);
-  const r3 = xaBeWasmEmitInsts(
-    im,
-    0n,
-    xaAirVNinsts(im),
-    mid,
-    mapPut(fx_2, "cur-bi", mid),
-    tail(r2),
-    xaObjWasmIf(64n, head(r2))
-  );
-  const r4 = xaBeWasmScfgEmitMidTerm(xaAirBlkTerm(bm), mid, join, mapPut(fx_2, "cur-bi", mid), tail(r3), head(r3));
-  return cons(xaObjWasmEnd(head(r4)), tail(r4));
+  const c0 = nth(0n, xaAirTermArgs(xaAirBlkTerm(b0)));
+  const sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, tail(r0), head(r0));
+  if ((!(sel === null))) {
+    return sel;
+  } else {
+    const r1 = xaBeWasmEdgeCopy(ej, join, fx_2, tail(r0), head(r0));
+    const r2 = xaBeWasmPushBrCond(c0, invP, fx_2, tail(r1), head(r1));
+    const im = xaAirBlkInsts(bm);
+    const r3 = xaBeWasmEmitInsts(
+      im,
+      0n,
+      xaAirVNinsts(im),
+      mid,
+      mapPut(fx_2, "cur-bi", mid),
+      tail(r2),
+      xaObjWasmIf(64n, head(r2))
+    );
+    const r4 = xaBeWasmScfgEmitMidTerm(xaAirBlkTerm(bm), mid, join, mapPut(fx_2, "cur-bi", mid), tail(r3), head(r3));
+    return cons(xaObjWasmEnd(head(r4)), tail(r4));
+  }
 }
 
 /** Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope. */
@@ -1609,7 +1614,7 @@ function xaBeWasmMchkInsts(insts: unknown, ii: unknown, n: unknown, bi: unknown,
   } else {
     const ins = xaAirVInstAt(insts, ii);
     if (al_truthy(xaBeWasmSafepointP(ins, ng))) {
-      return xaBeWasmMchkInsts(insts, al_wrap((ii + 1n)), n, bi, new Map(), skip, spans, ng, valtbl, aff);
+      return xaBeWasmMchkInsts(insts, al_wrap((ii + 1n)), n, bi, xaBeWasmMchkAllocSeed(ins), skip, spans, ng, valtbl, aff);
     } else {
       const acc = xaBeWasmMchkAccess(ins, valtbl, aff);
       if ((acc === null)) {
@@ -2852,7 +2857,12 @@ export function xaBeWasmEmitStoreOpt(ins: unknown, bi: unknown, ii: unknown, fx_
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx_2) : ty);
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
-  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+  if (((!(skip === null)) &&
+    (!((skip.get(key) ?? null) === null)) &&
+    (!(al_truthy(xaBeWasmO(mc, "compact")) &&
+      (xaBeWasmMemVt(mty) === 126n) &&
+      (xaBeWasmMemWidth(mty) === 8n) &&
+      (!(xaBeWasmSt64OffStub(xaAirVOpArg1(off)) === null)))))) {
     const k = xaAirVOpArg1(off);
     const r0 = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
@@ -4520,24 +4530,40 @@ function xaBeWasmPeepBytes(xs: unknown, prevOp: unknown, cstk: unknown, acc: unk
     const m = (((op === 65n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI32z(tail(rest), acc) : (((op === 65n) &&
       pairp(rest) &&
       (!pairp(head(rest))) &&
-      (((head(rest) === 1n) && al_truthy(xaBeWasmPeepBoolP(prevOp))) || (head(rest) === 127n))) ? xaBeWasmPeepAndId(113n, ((head(rest) === 1n) ? prevOp : null), tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI64z(tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 127n)) ? xaBeWasmPeepAndId(131n, null, tail(rest), acc) : ((op === 66n) ? (() => {
-      const m0 = xaBeWasmPeepI64andNe0(rest, acc);
-      if ((m0 === null)) {
-        return null;
+      (((head(rest) === 1n) && al_truthy(xaBeWasmPeepBoolP(prevOp))) || (head(rest) === 127n))) ? xaBeWasmPeepAndId(113n, ((head(rest) === 1n) ? prevOp : null), tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? (() => {
+      const m0 = xaBeWasmPeepI64z(tail(rest), acc);
+      if ((!(m0 === null))) {
+        return m0;
       } else {
+        return xaBeWasmPeepI64Const(rest, acc);
+      }
+    })() : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 127n)) ? (() => {
+      const m0 = xaBeWasmPeepAndId(131n, null, tail(rest), acc);
+      if ((!(m0 === null))) {
+        return m0;
+      } else {
+        return xaBeWasmPeepI64Const(rest, acc);
+      }
+    })() : ((op === 66n) ? (() => {
+      const m0 = xaBeWasmPeepI64andNe0(rest, acc);
+      if ((!(m0 === null))) {
         return [head(m0), null, tail(m0)];
+      } else {
+        return xaBeWasmPeepI64Const(rest, acc);
       }
     })() : (((op === 172n) || (op === 173n)) ? (() => {
       const m0 = xaBeWasmPeepExtZ(rest, acc);
       if ((!(m0 === null))) {
         return [head(m0), head(tail(m0)), tail(tail(m0))];
       } else {
-        return xaBeWasmPeepNarrowUnscale(rest, cons(op, acc));
+        const m1 = xaBeWasmPeepExtDup(op, rest, acc);
+        if ((!(m1 === null))) {
+          return m1;
+        } else {
+          return xaBeWasmPeepNarrowUnscale(rest, cons(op, acc));
+        }
       }
-    })() : (((op >= 48n) && (op <= 53n)) ? (() => {
-      const cp = xaObjWasmPpCopyImm(op, rest, cons(op, acc));
-      return xaBeWasmPeepNarrowUnscale(head(cp), tail(cp));
-    })() : ((op === 4n) ? (() => {
+    })() : (((op >= 48n) && (op <= 53n)) ? xaBeWasmPeepNarrowLoad(op, rest, acc) : (((op >= 194n) && (op <= 196n)) ? xaBeWasmPeepExtDup(op, rest, acc) : (((op === 91n) || (op === 92n) || (op === 97n) || (op === 98n)) ? xaBeWasmPeepFeqEqz(op, rest, acc) : ((op === 4n) ? (() => {
       const m0 = xaBeWasmPeepIfBr(rest, acc);
       if ((m0 === null)) {
         return null;
@@ -4563,7 +4589,7 @@ function xaBeWasmPeepBytes(xs: unknown, prevOp: unknown, cstk: unknown, acc: unk
           return xaBeWasmPeepEqzIf(rest, acc);
         }
       }
-    })() : null))))))))));
+    })() : null))))))))))));
     if ((!(m === null))) {
       return xaBeWasmPeepBytes(nth(0n, m), nth(1n, m), cstk, nth(2n, m));
     } else if (al_truthy(xaBeWasmPeepPurePushP(op))) {
@@ -4890,20 +4916,31 @@ function xaBeWasmClrRewrite(rev: unknown, np: unknown, cmap: unknown, acc: unkno
   }
 }
 
-/** Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`. */
+/** Color non-interfering same-type Wasm locals with copy-affinity coalescing and dead-param reuse: `(crev . cmap)`. */
 // local
-function xaBeWasmColorLocalsMap(bodyRev: unknown, np: unknown, locals: unknown): unknown {
-  if (((locals === null) || (tail(locals) === null))) {
+function xaBeWasmColorLocalsMap(bodyRev: unknown, np: unknown, pvts: unknown, locals: unknown): unknown {
+  if (((locals === null) || ((tail(locals) === null) && (pvts === null)))) {
     return cons(bodyRev, null);
   } else {
     const lvt = xaBeWasmClrLvtMap(locals, np, new Map());
     const sc = xaBeWasmClrScan(reverse(bodyRev), np, 0n, [[0n, -1n, new Map(), null, sym("top"), sym("top"), null]], new Map(), null, null, new Map());
     const linfo = tail(sc);
-    if ((al_len(linfo) <= 1n)) {
+    if (((al_len(linfo) === 0n) || ((al_len(linfo) <= 1n) && (pvts === null)))) {
       return cons(bodyRev, null);
     } else {
+      const pa = xaBeWasmClrScanAff(reverse(bodyRev), np, 0n, -1n, new Map(), new Map());
       const byVt = xaBeWasmClrGroupIvs(mapKeys(linfo), linfo, head(sc), lvt, new Map());
-      const asgn = xaBeWasmClrAssignAll([127n, 126n, 125n, 124n, 123n], byVt, new Map(), null);
+      const asgn = xaBeWasmClrAssignAff(
+        [127n, 126n, 125n, 124n, 123n],
+        byVt,
+        pvts,
+        head(pa),
+        tail(pa),
+        head(sc),
+        np,
+        new Map(),
+        null
+      );
       if ((!al_truthy(tail(asgn)))) {
         return cons(bodyRev, null);
       } else {
@@ -4915,19 +4952,19 @@ function xaBeWasmColorLocalsMap(bodyRev: unknown, np: unknown, locals: unknown):
 
 /** Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`. */
 export function xaBeWasmColorLocals(bodyRev: unknown, np: unknown, locals: unknown): unknown {
-  return head(xaBeWasmColorLocalsMap(bodyRev, np, locals));
+  return head(xaBeWasmColorLocalsMap(bodyRev, np, null, locals));
 }
 
 /** Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup. */
 // local
-function xaBeWasmClrComposeLmap(ks: unknown, cmap: unknown, lmap: unknown): unknown {
+function xaBeWasmClrComposeLmap(ks: unknown, cmap: unknown, lmap: unknown, np: unknown): unknown {
   if ((ks === null)) {
     return lmap;
   } else {
     const k = head(ks);
     const c = (cmap.get(k) ?? null);
-    const f = ((c === null) ? null : (lmap.get(c) ?? null));
-    return xaBeWasmClrComposeLmap(tail(ks), cmap, ((f === null) ? lmap : mapPut(lmap, k, f)));
+    const f = ((c === null) ? null : ((c < np) ? c : (lmap.get(c) ?? null)));
+    return xaBeWasmClrComposeLmap(tail(ks), cmap, ((f === null) ? lmap : mapPut(lmap, k, f)), np);
   }
 }
 
@@ -4938,12 +4975,14 @@ function xaBeWasmFinishOne(r: unknown, tidx: unknown, amap: unknown, thunks: unk
   const res0 = xaBeWasmResolveBody(nth(4n, r), amap, thunks, null);
   const res1 = xaBeWasmPeepOpt(res0, np);
   const rw = xaObjWasmPpBodyRw(res1, np, nth(3n, r), nth(2n, r), trapFn);
-  const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(3n, r));
+  const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(1n, r), nth(3n, r));
   const crev = xaBeWasmPostColorPeep(head(cp));
   const cmap = tail(cp);
   const lr = xaObjWasmPpRelocal(crev, np, nth(3n, r));
-  const lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, tail(lr)) : tail(lr));
-  return [tidx, head(lr), crev, tail(rw), lmap];
+  const nspec = (pairp(tail(tail(tail(tail(tail(r)))))) ? nth(5n, r) : null);
+  const crev2 = ((nspec === null) ? crev : xaBeWasmPatchNat(crev, np, xaObjWasmLen(head(lr)), nspec));
+  const lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, tail(lr), np) : tail(lr));
+  return [tidx, head(lr), crev2, tail(rw), lmap];
 }
 
 /** Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing. */

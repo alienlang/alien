@@ -1713,7 +1713,8 @@
 (def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap ffi-fix-p)
   (let* ((ovrs0 (xa-append-fast own-base
                   (xa-append-fast (xa-be-wasm-rt-override-routines)
-                    (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p ffi-fix-p))))
+                    (xa-append-fast (xa-be-wasm-bulk-rt-overrides)
+                      (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p ffi-fix-p)))))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
          (zb (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre))
          (st (if (null zb) st-pre (xa-be-wasm-overlay-forms zb st-pre t)))

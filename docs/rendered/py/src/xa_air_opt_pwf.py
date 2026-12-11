@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 268 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -926,7 +926,7 @@ def xa_air_pwf_ro_fns(fns, acc):
         blks = xa_air_fn_blocks(fn)
         nb = (al_len(blks) if vecp(blks) else 0)
         return xa_air_pwf_ro_fns(tail(fns), (
-            map_put(acc, xa_air_fn_name(fn), True)
+            map_put(acc, str(xa_air_fn_name(fn)), True)
             if ((nb > 0) and al_truthy(xa_air_pwf_ro_blks_p(blks, 0, nb)))
             else acc
         ))
@@ -1564,10 +1564,35 @@ def xa_air_pwf_sb_tail(insts, c, uses):
     else:
         return 1
 
+# Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+# AIR-L `"cold"` queries in `loop_slp` untouched).
+def xa_air_pwf_mark_cold(blk):
+    at = xa_air_blk_attrs(blk)
+    if al_truthy(xa_air_v_has_attr_p(at, "pwf-cold")):
+        return blk
+    else:
+        return xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_blk_insts(blk),
+            xa_air_blk_term(blk),
+            cons("pwf-cold", at)
+        )
+
+# Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+def xa_air_pwf_cold_ids(bs, bv, hmap):
+    if (bs is None):
+        return hmap
+    else:
+        id = head(bs)
+        cur = hmap.get(id)
+        return xa_air_pwf_cold_ids(tail(bs), bv, map_put(hmap, id, xa_air_pwf_mark_cold((al_vec_ref(bv, id) if (cur is None) else cur))))
+
 # Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 # `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-# index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-# `(fl new-h h2-or-nil)`.
+# index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+# check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 def xa_air_pwf_rw_site(dec, bv, uses, fl, nid):
     s = head(dec)
     h = nth(0, s)
@@ -1622,18 +1647,22 @@ def xa_air_pwf_rw_site(dec, bv, uses, fl, nid):
                 None,
                 xa_air_pwf_take(insts, al_wrap((n - k)), n, None, None),
                 term,
-                None
+                ["pwf-cold"]
             )
         ]
 
-# Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-# the new H2 blocks (reverse order, indices from `nid`).
+# Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+# probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 def xa_air_pwf_rw_sites(decs, bv, uses, fl, hmap, extra, nid):
     if (decs is None):
         return [fl, hmap, extra]
     else:
-        r = xa_air_pwf_rw_site(head(decs), bv, uses, fl, nid)
-        return xa_air_pwf_rw_sites(tail(decs), bv, uses, nth(0, r), map_put(hmap, nth(0, head(head(decs))), nth(1, r)), (extra if (nth(2, r) is None) else cons(nth(2, r), extra)), (nid if (nth(2, r) is None) else al_wrap((nid + 1))))
+        dec = head(decs)
+        s = head(dec)
+        r = xa_air_pwf_rw_site(dec, bv, uses, fl, nid)
+        hm1 = map_put(hmap, nth(0, s), nth(1, r))
+        hm2 = (hm1 if (nth(2, r) is None) else xa_air_pwf_cold_ids(cons(nth(1, s), nth(6, s)), bv, hm1))
+        return xa_air_pwf_rw_sites(tail(decs), bv, uses, nth(0, r), hm2, (extra if (nth(2, r) is None) else cons(nth(2, r), extra)), (nid if (nth(2, r) is None) else al_wrap((nid + 1))))
 
 # Final block list: each block of `bv` (or its rewritten check block from `hmap`) followed by the new H2 blocks.
 def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
@@ -1686,32 +1715,51 @@ def xa_air_pwf_sanitize_args(args, names, acc):
             acc
         ))
 
-# Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-# the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+# Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+# run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 def xa_air_pwf_run(fn, blocks, nb, ro_fns):
-    blkidx = xa_air_fn_blkidx(fn)
-    cfg = xa_air_pwf_cfg(blocks, 0, nb, blkidx, {}, {})
+    blkidx0 = xa_air_fn_blkidx(fn)
+    cfg0 = xa_air_pwf_cfg(blocks, 0, nb, blkidx0, {}, {})
+    preds0 = head(cfg0)
+    defs0 = xa_air_pwf_defs(blocks, 0, nb, None, 0, {})
+    uses0 = xa_air_pwf_uses(blocks, 0, nb, {})
+    sites0 = xa_air_pwf_sites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, None)
+    fn_c = (
+        xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, uses0, sites0)
+        if (xa_list_len(sites0) >= 3)
+        else fn
+    )
+    fused = al_bool((not al_eq(fn_c, fn)))
+    fn_2 = fn_c
+    blocks_2 = (xa_air_fn_blocks(fn_2) if al_truthy(fused) else blocks)
+    nb_2 = (al_len(blocks_2) if al_truthy(fused) else nb)
+    blkidx = (xa_air_fn_blkidx(fn_2) if al_truthy(fused) else blkidx0)
+    cfg = (xa_air_pwf_cfg(blocks_2, 0, nb_2, blkidx, {}, {}) if al_truthy(fused) else cfg0)
     preds = head(cfg)
-    defs = xa_air_pwf_defs(blocks, 0, nb, None, 0, {})
-    uses = xa_air_pwf_uses(blocks, 0, nb, {})
-    sites = xa_air_pwf_sites(blocks, 0, nb, preds, defs, uses, blkidx, None)
-    rr = (None if (sites is None) else xa_air_opt_blks_rpo(blocks, blkidx))
+    defs = (xa_air_pwf_defs(blocks_2, 0, nb_2, None, 0, {}) if al_truthy(fused) else defs0)
+    uses = (xa_air_pwf_uses(blocks_2, 0, nb_2, {}) if al_truthy(fused) else uses0)
+    sites = (
+        xa_air_pwf_sites(blocks_2, 0, nb_2, preds, defs, uses, blkidx, None)
+        if al_truthy(fused)
+        else sites0
+    )
+    rr = (None if (sites is None) else xa_air_opt_blks_rpo(blocks_2, blkidx))
     wr = (
         None
         if (sites is None)
-        else xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn), blkidx, {}], sites, ro_fns)
+        else xa_air_pwf_walks(rr, blocks_2, preds, tail(cfg), xa_air_pwf_wsite(sites, {}), [0, None, xa_air_fn_valtbl(fn_2), blkidx, {}], sites, ro_fns)
     )
     decs = (None if (wr is None) else xa_air_pwf_decide(sites, nth(0, wr), None))
     if (decs is None):
-        return fn
+        return fn_2
     else:
         fl = nth(1, wr)
         fm = xa_air_pwf_flag_map(nth(1, fl), {})
         recs = xa_air_pwf_sanitize(nth(1, fl), fm, None)
         need = xa_air_pwf_need(xa_air_pwf_dec_flags(decs, None), xa_air_pwf_flag_map(recs, {}), {})
-        bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(blocks, 0, nb, blkidx, xa_air_pwf_bflags(recs, need, {}), nth(2, wr), None))
-        sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, {}, None, nb)
-        fn1 = xa_air_opt_rebuild_fn(fn, xa_air_pwf_assemble(bv, 0, nb, nth(1, sr), nth(2, sr), None))
+        bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(blocks_2, 0, nb_2, blkidx, xa_air_pwf_bflags(recs, need, {}), nth(2, wr), None))
+        sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, {}, None, nb_2)
+        fn1 = xa_air_opt_rebuild_fn(fn_2, xa_air_pwf_assemble(bv, 0, nb_2, nth(1, sr), nth(2, sr), None))
         if al_truthy(xa_air_pwf_any_elim_p(decs)):
             return xa_air_opt_l_cfg_dce(fn1)
         else:

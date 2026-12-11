@@ -1177,13 +1177,13 @@
     ((xa-fev-ty-compat-p (car atys) (car ptys)) (xa-fev-tchk-uargs-p (cdr atys) (cdr ptys)))
     (t nil)))
 
-;; Join two branch static types conservatively.
+;; Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
 (def- xa-fev-ty-join (t1 t2)
   (cond
     ((equal t1 "bot") t2)
     ((equal t2 "bot") t1)
     ((equal t1 t2) t1)
-    ((or (equal t1 "unk") (equal t2 "unk")) "unk")
+    ((or (equal t1 "unk") (equal t2 "unk") (equal t1 "lam-p") (equal t2 "lam-p")) "unk")
     ((and (or (equal t1 "pair") (equal t1 "list") (and (pairp t1) (eq (car t1) 'list-of)))
           (or (equal t2 "pair") (equal t2 "list") (and (pairp t2) (eq (car t2) 'list-of))))
      "list")
@@ -1207,6 +1207,28 @@
 (def- xa-fev-tchk-all-p (atys exp)
   (cond ((null atys) t) ((xa-fev-ty-compat-p (car atys) exp) (xa-fev-tchk-all-p (cdr atys) exp)) (t nil)))
 
+;; Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
+;; and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
+(def- xa-fev-bi-list-acc (hn ty)
+  (cond
+    ((equal ty "lam-p") "unk")
+    ((equal ty "unk") "unk")
+    ((and (pairp ty) (eq (car ty) 'list-of))
+     (let ((el (cdr ty)))
+       (cond
+         ((or (equal hn "car") (equal hn "cadr")) el)
+         ((or (equal hn "cdr") (equal hn "cddr")) ty)
+         ((equal hn "caar")
+          (cond ((and (pairp el) (eq (car el) 'list-of)) (cdr el))
+                ((or (equal el "any") (equal el "list") (equal el "pair") (equal el "bot")) "any")
+                (t nil)))
+         (t
+          (cond ((and (pairp el) (eq (car el) 'list-of)) el)
+                ((or (equal el "any") (equal el "list") (equal el "pair") (equal el "bot")) "any")
+                (t nil))))))
+    ((or (equal ty "any") (equal ty "list") (equal ty "pair") (equal ty "nil") (equal ty "bot")) "any")
+    (t nil)))
+
 ;; Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
 (def- xa-fev-bi-tchk (hn atys)
   (cond
@@ -1220,7 +1242,11 @@
     ((xa-str-in hn "len" "length") (if (xa-fev-fn-ty-p (car atys)) nil "i64"))
     ((equal hn "at")
      (if (and (not (xa-fev-fn-ty-p (car atys))) (xa-fev-ty-compat-p (nth 1 atys) "i64"))
-       (cond ((equal (car atys) "str") "i64") ((equal (car atys) "unk") "unk") (t "any"))
+       (let ((a0 (car atys)))
+         (cond ((equal a0 "str") "i64")
+               ((and (pairp a0) (eq (car a0) 'list-of)) (cdr a0))
+               ((or (equal a0 "unk") (equal a0 "lam-p")) "unk")
+               (t "any")))
        nil))
     ((xa-str-in hn "str" "format-sexp") "str")
     ((equal hn "symbol-to-string") (if (xa-fev-tchk-args-p atys (list "sym")) "str" nil))
@@ -1231,11 +1257,19 @@
     ((or (equal hn "+") (equal hn "*")) (if (xa-fev-tchk-all-p atys "i64") "i64" nil))
     ((xa-str-in hn "fx=" "fx<" "fx>" "fx<=" "fx>=" "=" "<" ">" "<=" ">=") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "bool" nil))
     ((xa-str-in hn "null" "not" "pairp" "symbolp" "stringp" "numberp" "f64p" "vecp" "eq" "equal" "xa-std-proper-list-p") "bool")
-    ((equal hn "nth") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
+    ((equal hn "nth")
+     (if (xa-fev-ty-compat-p (car atys) "i64")
+       (let ((a1 (nth 1 atys)))
+         (cond ((and (pairp a1) (eq (car a1) 'list-of)) (cdr a1))
+               ((or (equal a1 "unk") (equal a1 "lam-p")) "unk")
+               (t "any")))
+       nil))
+    ((xa-str-in hn "car" "cdr" "caar" "cadr" "cdar" "cddr") (xa-fev-bi-list-acc hn (car atys)))
     ((equal hn "__xam_mg") (if (xa-fev-tchk-args-p atys (list "i64" "str")) "sym" nil))
     ((equal hn "__xam_len") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") "i64" nil))
     ((equal hn "__xam_drop") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
-    ((xa-str-in hn "list" "reverse") "list")
+    ((equal hn "reverse") (let ((a0 (car atys))) (if (and (pairp a0) (eq (car a0) 'list-of)) a0 "list")))
+    ((equal hn "list") "list")
     ((equal hn "cons") "pair")
     (t "any")))
 
@@ -1291,7 +1325,8 @@
                  (xa-fev-tchk-co "any" fn-map req kstk)
                  (xa-fev-tchk-list args tenv fn-map (cons (list 13 "any" req) kstk))))
               ((and (pairp tv) (eq (car tv) 'fn) (fx= (car (cdr tv)) (xa-fev-plen args 0)))
-               (let ((rt (cdr (cdr tv))))
+               (let* ((rt0 (cdr (cdr tv)))
+                      (rt (if (equal rt0 "lam-p") "unk" rt0)))
                  (if (null args)
                    (xa-fev-tchk-co rt fn-map req kstk)
                    (xa-fev-tchk-list args tenv fn-map (cons (list 13 rt req) kstk)))))

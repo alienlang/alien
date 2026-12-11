@@ -674,6 +674,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_bytes_sha256_from_midstate",
       "rt_clo_bytes_sha256_from_midstate"
     );
+  } else if (al_equal(name, "bytes-sha256-slice")) {
+    return al_list(int64_t{4}, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice");
   } else if (al_equal(name, "bytes-blake2b")) {
     return al_list(int64_t{3}, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b");
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -879,8 +881,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-/// `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+/// The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+/// `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
 [[nodiscard]] AlVal xa_word_hmac_keyed_p(auto hn, auto argc) {
   if (al_equal(hn, "bytes-hmac-sha256-init")) {
     return al_equal(argc, int64_t{1});
@@ -890,6 +892,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_equal(argc, int64_t{1});
   } else if (al_equal(hn, "bytes-sha256-from-midstate")) {
     return al_equal(argc, int64_t{5});
+  } else if (al_equal(hn, "bytes-sha256-slice")) {
+    return al_equal(argc, int64_t{4});
   } else {
     return nullptr;
   }
@@ -1165,7 +1169,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_truthy(xa_word_sha1_p(hn, argc))) {
     return "str";
   } else if (al_truthy(xa_word_hmac_keyed_p(hn, argc))) {
-    if (al_equal(hn, "bytes-sha256-from-midstate") && (idx >= int64_t{3})) {
+    if ((al_equal(hn, "bytes-sha256-from-midstate") && (idx >= int64_t{3})) ||
+      (al_equal(hn, "bytes-sha256-slice") && (idx >= int64_t{2}))) {
       return int64_t{1};
     } else {
       return "str";
@@ -1312,6 +1317,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_bytes_hmac_sha256_mac",
     "rt_b_bytes_sha256_midstate",
     "rt_b_bytes_sha256_from_midstate",
+    "rt_b_bytes_sha256_slice",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_modexp_ct",
@@ -1799,6 +1805,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_argon2_fill_block_avx512",
     "rt_argon2_fill_block_avx2",
     "rt_b_bytes_keccak_xof4x",
+    "rt_b_bytes_sha256_slice",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",
     "rt_fbip_i64_vec_pqmul",
@@ -1844,6 +1851,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha256_mac", int64_t{2})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_midstate", int64_t{1})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_from_midstate", int64_t{5})) &&
+    al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_sha256_slice", int64_t{4})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_modexp_ct", int64_t{3})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_str", int64_t{4})) &&
     al_truthy(xa_word_abi_arity_ok_p("rt_b_crc32_ieee_u8_vec", int64_t{4})) &&

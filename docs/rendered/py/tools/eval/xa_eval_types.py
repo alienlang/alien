@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2446,25 +2446,62 @@ def xae_field_texpr_p(texpr, tpset, smap):
     else:
         return None
 
-# Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
-def xae_defstruct_raw_fields(r2, tpset, smap):
-    if (r2 is None):
-        return None
-    elif al_truthy(xae_t21a_carrier_r2_p(r2)):
-        return xae_t21a_unwrap_carrier_r2(r2)
-    elif ((tail(r2) is None) and ((head(r2) is None) or pairp(head(r2)))):
-        f0 = head(r2)
-        if (f0 is None):
-            return None
-        elif (symbolp(head(f0)) and
-            pairp(tail(f0)) and
-            (tail(tail(f0)) is None) and
-            al_truthy(xae_field_texpr_p(head(tail(f0)), tpset, smap))):
-            return [f0]
-        else:
-            return f0
+# Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+# excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+def xae_promotable_builtin_p(sp) -> bool:
+    return (
+        (
+            lambda s:
+                (
+                    al_bool((not al_equal(s, "t"))) and
+                    (al_bool((not al_equal(s, "nil"))) and al_bool((not al_equal(s, "_"))))
+                )
+        )(string_downcase(str(sp)))
+        if al_truthy(xae_atomic_type_sym_p(sp))
+        else None
+    )
+
+# Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
+# type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
+# preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
+def xae_rewrite_fields_type_promote(fields, smap, tpset, acc):
+    if (fields is None):
+        return reverse(acc)
+    elif (not pairp(fields)):
+        return xae_rev_onto(acc, fields)
     else:
-        return r2
+        sp = head(fields)
+        bare = (symbolp(sp) and (al_bool((not (sp is None))) and al_bool((not al_eq(sp, True)))))
+        if (bare is None):
+            return xae_rewrite_fields_type_promote(tail(fields), smap, tpset, cons(sp, acc))
+        else:
+            fnm = string_downcase(str(sp))
+            ar = xae_lookup_tdecl_arity(fnm, smap)
+            prom = (al_bool(al_num_eq(ar, 0)) if (not (ar is None)) else (True if ((fnm in tpset) and (al_len(fnm) > 0) and (not al_num_eq(al_at(fnm, 0), 33))) else xae_promotable_builtin_p(sp)))
+            return xae_rewrite_fields_type_promote(tail(fields), smap, tpset, cons(([string_to_symbol(fnm), sp] if al_truthy(prom) else sp), acc))
+
+# Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
+def xae_promote_data_variants(vs, smap, tpset, acc):
+    if (vs is None):
+        return reverse(acc)
+    elif (not pairp(vs)):
+        return xae_rev_onto(acc, vs)
+    elif pairp(head(vs)):
+        return xae_promote_data_variants(tail(vs), smap, tpset, cons(cons(head(head(vs)), xae_rewrite_fields_type_promote(tail(head(vs)), smap, tpset, None)), acc))
+    else:
+        return xae_promote_data_variants(tail(vs), smap, tpset, cons(head(vs), acc))
+
+# Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
+# auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+def xae_defstruct_raw_fields(r2, tpset, smap):
+    raw = (None if (r2 is None) else (xae_t21a_unwrap_carrier_r2(r2) if al_truthy(xae_t21a_carrier_r2_p(r2)) else ((
+        lambda f0:
+            (None if (f0 is None) else ([f0] if (symbolp(head(f0)) and
+                pairp(tail(f0)) and
+                (tail(tail(f0)) is None) and
+                al_truthy(xae_field_texpr_p(head(tail(f0)), tpset, smap))) else f0))
+    )(head(r2)) if ((tail(r2) is None) and ((head(r2) is None) or pairp(head(r2)))) else r2)))
+    return xae_rewrite_fields_type_promote(raw, smap, tpset, None)
 
 # Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
 def xae_field_pts(raw_fields, tpset, smap):
@@ -3032,8 +3069,10 @@ def xae_eval_data(args, genv):
             tpredsym = string_to_symbol((tlow + "-p"))
             _rtp = xae_chk_reserved_name(tpredsym)
             smap0 = xae_smap_add_all_tparams(map_put(map_put(smap, string_to_symbol(("__typ_decl:" + tlow)), ntparams), string_to_symbol(("__typ_params:" + tlow)), al_at(hinfo, 2)), al_at(hinfo, 2))
+            tpset = xae_tparam_set(al_at(hinfo, 2), {})
             _vchk = xae_data_precheck_loop(tlow, tail(args), 0)
-            vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, {}, None, xae_tparam_set(al_at(hinfo, 2), {}))
+            pvars = xae_promote_data_variants(tail(args), smap0, tpset, None)
+            vspecs = xae_data_validate_loop(tlow, pvars, 0, smap0, {}, None, tpset)
             smapd = map_put(map_put(smap0, bkey, tlow), string_to_symbol(("__dtype:" + tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0)))
             g1 = xae_genv_with_structs(
                 genv,
@@ -3041,10 +3080,10 @@ def xae_eval_data(args, genv):
                     smapd
                     if al_num_eq(ntparams, 0)
                     else xae_evar_register(
-                        map_put(smapd, string_to_symbol(("__gslots:" + tlow)), [sym("data"), xae_gslot_variants(tail(args), al_at(hinfo, 2), None)]),
+                        map_put(smapd, string_to_symbol(("__gslots:" + tlow)), [sym("data"), xae_gslot_variants(pvars, al_at(hinfo, 2), None)]),
                         tlow,
                         al_at(hinfo, 2),
-                        xae_variant_field_types(tail(args), None)
+                        xae_variant_field_types(pvars, None)
                     )
                 )
             )
@@ -3306,7 +3345,11 @@ def xae_t15_reg_data_vs(vs, dn: str, tps, smap):
                                 if (tps is None)
                                 else map_put(smap, string_to_symbol(("__t15_gvftys:" + vn)), [dn, tps, ftys])
                             )
-                    )((xae_t15_data_vftys(tail(v), None) if pairp(v) else None))
+                    )((
+                            xae_t15_data_vftys(xae_rewrite_fields_type_promote(tail(v), smap, xae_tparam_set(tps, {}), None), None)
+                            if pairp(v)
+                            else None
+                        ))
             )(string_downcase(str(vsym)))
         )
         return xae_t15_reg_data_vs(tail(vs), dn, tps, sm2)

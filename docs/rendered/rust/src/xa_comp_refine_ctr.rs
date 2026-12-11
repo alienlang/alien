@@ -1283,7 +1283,7 @@ pub fn xa_ref_foreign_tnames(ifm: Val, acc: Val) -> Val {
         } else {
             ""
         };
-        let ar = (if (hd == "__xa_type_meta") { xa_nth_safe(2, m) } else { (if al_truthy(&(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) { (if numberp(xa_nth_safe(4, m)) { nth(4, m) } else { 0 }) } else { None }) });
+        let ar = (if al_truthy(&(xa_str_in(hd, "__xa_type_meta", "__xa_newtype_meta"))) { xa_nth_safe(2, m) } else { (if al_truthy(&(xa_str_in(hd, "__xa_struct_meta", "__xa_data_meta"))) { (if numberp(xa_nth_safe(4, m)) { nth(4, m) } else { 0 }) } else { None }) });
         xa_ref_foreign_tnames(tail(ifm), (if numberp(ar) { xa_avl_put(string_downcase(nth(1, m)), ar, acc) } else { acc }))
     }
 }

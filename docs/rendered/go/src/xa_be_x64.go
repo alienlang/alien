@@ -4421,7 +4421,8 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		insts := xaAirBlkInsts(blk)
 		ni := xaAirVNinsts(insts)
 		coldSeed := (cspOff | func() any {
-			if (pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "cold"))) {
+			if (pairp(battrs) &&
+				(alTruthy(xaAirVHasAttrP(battrs, "cold")) || alTruthy(xaAirVHasAttrP(battrs, "pwf-cold")))) {
 				return 1024
 			} else if (i == 0) {
 				return 2048

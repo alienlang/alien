@@ -1996,7 +1996,10 @@ export function xaAirOptHCfoldInsts(insts: unknown, i: unknown, n: unknown, cval
       return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, ((cv === null) ? cvalM : mapPut(cvalM, d0, cv)), cb1M, cons(ins, acc), chg);
     } else if ((al_equal(opstr, "h.refine") && stringp(d0) && pairp(args))) {
       const cv = xaAirOptHResolveCval(head(args), cvalM);
-      if ((pairp(cv) && al_eq(head(cv), sym("fix")) && (attrs === null))) {
+      if ((pairp(cv) &&
+        al_eq(head(cv), sym("fix")) &&
+        (attrs === null) &&
+        al_truthy(xaAirOptHRefinePrefixOkP(insts, al_wrap((i + 1n)), n, mapPut(cvalM, d0, cv))))) {
         return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, mapPut(cvalM, d0, cv), cb1M, cons(xaAirMkInst(dsts, "h.const", [[sym("imm-i"), tail(cv)]], ["fix"], src, null), acc), true);
       } else {
         return xaAirOptHCfoldInsts(insts, al_wrap((i + 1n)), n, ((!(cv === null)) ? mapPut(cvalM, d0, cv) : cvalM), cb1M, cons(ins, acc), chg);
@@ -2831,15 +2834,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     } else if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
       (nb >= 2n) &&
       (nrets <= 4n) &&
-      al_truthy((
-        al_truthy(compactP)
-          ? al_bool((nb <= 3n))
-          : (
-            al_truthy(pureP)
-              ? al_bool((nb <= ((nrets > 1n) ? 12n : 360n)))
-              : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
-          )
-      )))) {
+      al_truthy((al_truthy(compactP) ? al_bool((nb <= 3n)) : (al_truthy(pureP) ? al_bool((nb <= ((nrets > 1n) ? 12n : 360n))) : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))))))) {
       const blk0 = al_vec_ref(blocks, 0n);
       const blkidx = xaAirFnBlkidx(fn);
       return (

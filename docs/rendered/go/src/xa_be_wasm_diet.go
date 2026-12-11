@@ -10425,7 +10425,10 @@ func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownB
 		ownBase,
 		xaAppendFast(
 			xaBeWasmRtOverrideRoutines(),
-			xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP),
+			xaAppendFast(
+				xaBeWasmBulkRtOverrides(),
+				xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP),
+			),
 		),
 	)
 	stPre := xaBeWasmOverlayForms(ovrs0, st0, true)

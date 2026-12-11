@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1273,19 +1273,62 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
     }
 }
 
-/// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-/// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
-    if (xa_list_len(hfuncs) > 32) {
-        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
+/// Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+// local
+fn xa_air_m4b_union_sets(a: Val, b: Val) -> Val {
+    if a.is_none() {
+        b
+    } else if b.is_none() {
+        a
+    } else {
+        xa_air_m4b_union_keys(map_keys(b), a)
+    }
+}
+
+// local
+fn xa_air_m4b_union_keys(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_air_m4b_union_keys(tail(ks), map_put(acc, head(ks), true))
+    }
+}
+
+/// Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+// local
+fn xa_air_m4b_merge_nhr_ctx(nhr_ctx: Val, ptw_nhr: Val, target: Val) -> Val {
+    if ptw_nhr.is_none() {
+        nhr_ctx
+    } else if (pairp(nhr_ctx) && al_truthy(&(xa_cmod_map_p(head(nhr_ctx))))) {
+        cons(xa_air_m4b_union_sets(head(nhr_ctx), ptw_nhr), tail(nhr_ctx))
+    } else {
+        cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
+    }
+}
+
+/// Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+pub fn xa_air_m4b_par_fused_chunk_loop_ex(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val, ptw_facts: Val) -> Val {
+    let ptw_nogc = (if pairp(ptw_facts) { head(ptw_facts) } else { None });
+    let ptw_nhr = (if pairp(ptw_facts) { tail(ptw_facts) } else { None });
+    if (xa_list_len(hfuncs) > 128) {
+        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, if ptw_nhr.is_none() {
+            cons(sym("local"), xa_air_ra_target_x64_for_nhr(target))
+        } else {
+            cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))
+        }, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
     } else {
         let lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None);
         let lfuncs = nth(0, lr);
-        let nogc_fns = xa_be_x64_compute_nogc_fns(lfuncs);
-        let nhr_ctx = xa_be_x64_mk_nhr_ctx(lfuncs, target);
+        let nogc_fns = xa_air_m4b_union_sets(xa_be_x64_compute_nogc_fns(lfuncs), ptw_nogc);
+        let nhr_ctx = xa_air_m4b_merge_nhr_ctx(xa_be_x64_mk_nhr_ctx(lfuncs, target), ptw_nhr, target);
         let br = xa_air_m4b_par_fused_be_loop(lfuncs, fn_lbl_map, data_map, mod_, sst, sdefs, target, nogc_fns, nhr_ctx);
         vec![nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)]
     }
+}
+
+/// Fused M4b worker inner loop (wrapper without precomputed PTW facts).
+pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
+    xa_air_m4b_par_fused_chunk_loop_ex(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None)
 }
 
 /// Whether source-level instrumentation requires preserving M4b calls as written.

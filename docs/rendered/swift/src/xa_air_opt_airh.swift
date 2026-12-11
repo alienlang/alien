@@ -2059,7 +2059,10 @@ func xaAirOptHCfoldInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cvalM: Any?, _ c
             )
         } else if (opstr == "h.refine" && stringp(d0) && pairp(args)) {
             let cv = xaAirOptHResolveCval(args.0, cvalM)
-            if (pairp(cv) && cv.0 == "fix" && attrs == nil) {
+            if (pairp(cv) &&
+                cv.0 == "fix" &&
+                attrs == nil &&
+                xaAirOptHRefinePrefixOkP(insts, i + 1, n, cvalM.merging([d0: cv]) { _, new in new }) != nil) {
                 return xaAirOptHCfoldInsts(
                     insts,
                     i + 1,
@@ -2767,7 +2770,15 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
         } else if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != nil) &&
             nb >= 2 &&
             nrets <= 4 &&
-            (compactP != nil ? nb <= 3 : (pureP != nil ? nb <= ((nrets > 1 ? 12 : 360)) : nb <= ((nrets > 1 ? 28 : 36))))) {
+            ({
+                if compactP != nil {
+                    return nb <= 3
+                } else if pureP != nil {
+                    return nb <= ((nrets > 1 ? 12 : 360))
+                } else {
+                    return nb <= ((nrets > 1 ? 28 : 36))
+                }
+            }()) != nil) {
             let blk0 = blocks[0]
             let blkidx = xaAirFnBlkidx(fn)
             return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
