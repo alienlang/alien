@@ -199,8 +199,12 @@
        "--gc-size must be a positive integer byte count (<= 15 digits)")
       ((and (not (null gr)) (not (path-safe-p gr)))
        "--emit-gradle must be a safe path without '..' traversal")
+      ((and (not (null gr)) (sh/symlink-p gr))
+       "--emit-gradle must not be a symlink")
       ((and (not (null src)) (not (path-safe-p src)))
        "--emit-sources must be a safe path without '..' traversal")
+      ((and (not (null src)) (sh/symlink-p src))
+       "--emit-sources must not be a symlink")
       ((and (not (null (get opts "lib-dir"))) (not (path-safe-p (get opts "lib-dir"))))
        "--lib-dir must be a safe path without '..' traversal")
       ((and (not (null (get opts "ndk"))) (not (path-safe-p (get opts "ndk"))))
@@ -1183,48 +1187,55 @@
          ((sys-rename tmp-aar out-aar) nil)
          (t (progn (sh/rm-rf tmp-aar) (cat "failed to atomically move packaged archive into: " out-aar))))))))
 
-;; Copy generated .h, JNI .c, .java, and .kt files into --emit-sources <dir>.
-(def- emit-sources-dir ((dir str) (lower str) (cls str) (hdr str) (jnic str) (jtxt str) (ktxt str)) -> bool (!io !fs)
-  (if (not (sh/mkdir-p dir))
-    nil
-    (progn
-      (write-file (sh/path-join dir (cat lower ".h")) hdr)
-      (write-file (sh/path-join dir (cat lower "_jni.c")) jnic)
-      (write-file (sh/path-join dir (cat cls ".java")) jtxt)
-      (write-file (sh/path-join dir (cat cls ".kt")) ktxt)
-      (print (cat "[OK] sources emitted to " dir))
-      t)))
+;; Atomically write content to dst after refusing symlinks at dst.
+(def- write-out-safe ((dst str) (content str)) -> bool (!fs !fs-ro !try)
+  (and (not (sh/symlink-p dst)) (sh/write-atomic dst content 420)))
 
-;; Copy built .so files for each ABI into the Gradle module's src/main/jniLibs/<abi>/.
-(def- copy-gradle-libs ((abis (list str)) (lower str) (aar-stage str) (gdir str)) -> bool (!fs !exec)
+;; Copy generated .h, JNI .c, .java, and .kt files atomically into --emit-sources <dir>, refusing symlinks.
+(def- emit-sources-dir ((dir str) (lower str) (cls str) (hdr str) (jnic str) (jtxt str) (ktxt str)) -> bool (!io !fs !fs-ro !try)
+  (cond
+    ((or (sh/symlink-p dir) (not (sh/mkdir-p dir)) (sh/symlink-p dir)) nil)
+    ((and (write-out-safe (sh/path-join dir (cat lower ".h")) hdr)
+          (write-out-safe (sh/path-join dir (cat lower "_jni.c")) jnic)
+          (write-out-safe (sh/path-join dir (cat cls ".java")) jtxt)
+          (write-out-safe (sh/path-join dir (cat cls ".kt")) ktxt))
+     (progn (print (cat "[OK] sources emitted to " dir)) t))
+    (t nil)))
+
+;; Copy built .so files for each ABI into the Gradle module's src/main/jniLibs/<abi>/ atomically, refusing symlinks.
+(def- copy-gradle-libs ((abis (list str)) (lower str) (aar-stage str) (gdir str)) -> bool (!fs !fs-ro !exec !try)
   (if (null abis)
     t
     (let* ((abi (car abis))
            (src (sh/path-join aar-stage (cat "jni/" abi "/lib" lower ".so")))
            (dst-dir (sh/path-join gdir (cat "src/main/jniLibs/" abi)))
-           (_mk (sh/mkdir-p dst-dir)))
-      (if (and (sh/file-p src) (sh/cp-file src (sh/path-join dst-dir (cat "lib" lower ".so"))))
+           (dst (sh/path-join dst-dir (cat "lib" lower ".so"))))
+      (if (and (not (sh/symlink-p dst-dir)) (sh/mkdir-p dst-dir) (not (sh/symlink-p dst-dir))
+               (sh/file-p src) (not (sh/symlink-p dst))
+               (let ((raw (sh/read-file-or src nil)))
+                 (and (stringp raw) (sh/write-atomic dst raw 493))))
         (copy-gradle-libs (cdr abis) lower aar-stage gdir)
         nil))))
 
-;; Emit a self-contained AGP 8.x Gradle Android library module into --emit-gradle <dir>.
+;; Emit a self-contained AGP 8.x Gradle Android library module into --emit-gradle <dir>, refusing symlinks.
 (def- emit-gradle-dir ((gdir str) (pkg str) (cls str) (lower str) (abis (list str)) (api i64)
-                       (ktxt str) (aar-stage (? str))) -> bool (!io !fs !exec)
+                       (ktxt str) (aar-stage (? str))) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((pkg-path (s/replace-all pkg "." "/"))
          (kt-dir (sh/path-join gdir (cat "src/main/kotlin/" pkg-path)))
          (main-dir (sh/path-join gdir "src/main")))
-    (if (not (and (sh/mkdir-p kt-dir) (sh/mkdir-p main-dir)))
-      nil
-      (progn
-        (write-file (sh/path-join gdir "settings.gradle.kts") (gen-settings-gradle-kts lower))
-        (write-file (sh/path-join gdir "build.gradle.kts") (gen-gradle-kts pkg api))
-        (write-file (sh/path-join gdir "consumer-rules.pro") (gen-proguard pkg cls))
-        (write-file (sh/path-join main-dir "AndroidManifest.xml") (gen-gradle-manifest))
-        (write-file (sh/path-join kt-dir (cat cls ".kt")) ktxt)
-        (write-file (sh/path-join gdir "README.md") (gen-gradle-readme pkg cls lower abis api))
-        (let ((ok (if (null aar-stage) t (copy-gradle-libs abis lower aar-stage gdir))))
-          (if ok (print (cat "[OK] Gradle module emitted to " gdir)) nil)
-          ok)))))
+    (cond
+      ((or (sh/symlink-p gdir) (not (and (sh/mkdir-p kt-dir) (sh/mkdir-p main-dir)))
+           (sh/symlink-p gdir) (sh/symlink-p main-dir) (sh/symlink-p kt-dir))
+       nil)
+      ((and (write-out-safe (sh/path-join gdir "settings.gradle.kts") (gen-settings-gradle-kts lower))
+            (write-out-safe (sh/path-join gdir "build.gradle.kts") (gen-gradle-kts pkg api))
+            (write-out-safe (sh/path-join gdir "consumer-rules.pro") (gen-proguard pkg cls))
+            (write-out-safe (sh/path-join main-dir "AndroidManifest.xml") (gen-gradle-manifest))
+            (write-out-safe (sh/path-join kt-dir (cat cls ".kt")) ktxt)
+            (write-out-safe (sh/path-join gdir "README.md") (gen-gradle-readme pkg cls lower abis api))
+            (if (null aar-stage) t (copy-gradle-libs abis lower aar-stage gdir)))
+       (progn (print (cat "[OK] Gradle module emitted to " gdir)) t))
+      (t nil))))
 
 ;; Resolve --out to the final .aar file path (exact if ending in .aar, else <out>/<LibName>.aar).
 (def- resolve-out-aar ((out str) (cls str)) -> str
@@ -1255,7 +1266,7 @@
 
 ;; Execute the post-header-parse build steps (emit sources, NDK link, classes.jar, .aar, Gradle).
 (def- finish-build ((alien str) (opts (map str any)) (abis (list str)) (api i64) (pkg str) (cls str)
-                    (lower str) (pfx str) (work str) (arm64-obj str) (hdr-text str) (bs (list any))) -> i64 (!io !fs !exec)
+                    (lower str) (pfx str) (work str) (arm64-obj str) (hdr-text str) (bs (list any))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((jnic (gen-jni-c pkg cls lower pfx bs))
          (jtxt (gen-java pkg cls lower bs))
          (ktxt (gen-kotlin pkg cls lower bs))
@@ -1305,7 +1316,7 @@
                              0)))))))))))))))
 
 ;; Compile stock header probe, parse C99 exports, and delegate to finish-build with temp-dir cleanup.
-(def- run-build ((opts (map str any))) -> i64 (!io !fs !exec)
+(def- run-build ((opts (map str any))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (find-alien opts))
          (cls (get opts "name"))
          (lower (string-downcase cls))
@@ -1338,7 +1349,7 @@
             exit-code))))))
 
 ;; CLI entry point: parse and validate arguments before running the Android AAR packager.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((opts (parse-args (cdr (sys-argv)) (map))))
     (cond
       ((and (pairp opts) (eq (car opts) 'err)) (progn (print-err (cat "error: " (cdr opts))) (usage)))

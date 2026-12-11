@@ -2657,6 +2657,91 @@ theorem t2 : True := trivial
                (cat (nth 1 r-zero) (nth 2 r-zero)))))
     t))
 
+;; Verify CLI script hardening: PTX filename traversal, symlink loop DoS, symlink/traversal refusals, and split-file self-test.
+(def- test-cli-scripts-security-hardening ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (base (cat work "/r366_cli"))
+         (_d0 (sys-mkdir base))
+         (target (cat base "/victim.txt"))
+         (_wt (write-file target "KEEP"))
+         (target-dir (cat base "/victim_dir"))
+         (_td (sys-mkdir target-dir))
+         (sym-f (cat base "/sym_file"))
+         (sym-d (cat base "/sym_dir"))
+         (_l1 (r13-exec (list "ln" "-s" target sym-f)))
+         (_l2 (r13-exec (list "ln" "-s" target-dir sym-d)))
+         ;; 1. verify-ptx-repro: reject ../../escape.cu and -flag.cu via mock NVCC (never writes outside temp dir).
+         (ptx-repo (cat base "/ptx_repo"))
+         (_pd0 (sys-mkdir ptx-repo))
+         (_pd1 (sys-mkdir (cat ptx-repo "/ext")))
+         (_pd2 (sys-mkdir (cat ptx-repo "/ext/ml")))
+         (mock-nvcc (cat base "/mock_nvcc"))
+         (_wn (write-file mock-nvcc "#!/bin/sh\necho MOCK_NVCC_CALLED >&2\nexit 99\n"))
+         (_cn (r13-exec (list "chmod" "755" mock-nvcc)))
+         (_wh1 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h")
+                 "#if 0\n---- ../../escape.cu (CUDA C reference source of RT_ANN_PTX) ----\nint x;\n#endif\n"))
+         (r-ptx1 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_ann"
+                   (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
+         (_c1 (r13-assert (and (not (fx= (nth 0 r-ptx1) 0))
+                               (r13-contains (cat (nth 1 r-ptx1) (nth 2 r-ptx1)) "Unsafe CUDA C reference filename")
+                               (not (r13-contains (nth 2 r-ptx1) "MOCK_NVCC_CALLED")))
+                "verify-ptx-repro rejects ../../escape.cu before invoking nvcc"
+                (cat (nth 1 r-ptx1) (nth 2 r-ptx1))))
+         (_wh2 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h")
+                 "#if 0\n---- -Xcompiler=bad.cu (CUDA C reference source of RT_ANN_PTX) ----\nint x;\n#endif\n"))
+         (r-ptx2 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_ann"
+                   (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
+         (_c2 (r13-assert (and (not (fx= (nth 0 r-ptx2) 0))
+                               (r13-contains (cat (nth 1 r-ptx2) (nth 2 r-ptx2)) "Unsafe CUDA C reference filename"))
+                "verify-ptx-repro rejects option-like -Xcompiler=bad.cu"
+                (cat (nth 1 r-ptx2) (nth 2 r-ptx2))))
+         ;; 2. audit-all-ptx-sass: symlink directory cycle under ext/ml must not recurse infinitely.
+         (_l3 (r13-exec (list "ln" "-s" ".." (cat ptx-repo "/ext/ml/loop"))))
+         (_wh3 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h") "static const char RT_DEMO_PTX[] = \".version 7.0\\n.entry k() { ret; }\\n\";\n"))
+         (r-aud (r13-exec (list runner (cat root "/tools/scripts/audit-all-ptx-sass.aln") "--repo" ptx-repo "--discover-only")))
+         (_c3 (r13-assert (fx= (nth 0 r-aud) 0)
+                "audit-all-ptx-sass skips symlink loop under ext/ml"
+                (cat (nth 1 r-aud) (nth 2 r-aud))))
+         ;; 3. build-games-site: reject traversal and symlink --out.
+         (r-gs1 (r13-exec (list runner (cat root "/tools/scripts/build-games-site.aln") "--out" "../r366_escape")))
+         (r-gs2 (r13-exec (list runner (cat root "/tools/scripts/build-games-site.aln") "--out" sym-d)))
+         (_c4 (r13-assert (and (not (fx= (nth 0 r-gs1) 0)) (not (fx= (nth 0 r-gs2) 0)))
+                "build-games-site rejects .. traversal and symlink --out"
+                (cat (nth 2 r-gs1) (nth 2 r-gs2))))
+         ;; 4. build-xcframework & build-android-aar: reject traversal and symlink output/emit dirs.
+         (demo-aln (cat base "/demo.aln"))
+         (_wd (write-file demo-aln "(def main () -> i64 0)\n"))
+         (r-xc1 (r13-exec (list runner (cat root "/tools/scripts/build-xcframework.aln") "--plan-only" "--file" demo-aln "--name" "Demo" "--out" "../esc")))
+         (r-xc2 (r13-exec (list runner (cat root "/tools/scripts/build-xcframework.aln") "--plan-only" "--file" demo-aln "--name" "Demo" "--out" sym-d)))
+         (r-xc3 (r13-exec (list runner (cat root "/tools/scripts/build-xcframework.aln") "--plan-only" "--file" demo-aln "--name" "Demo" "--out" (cat base "/xc_ok") "--emit-swift-package" sym-d)))
+         (_c5 (r13-assert (and (fx= (nth 0 r-xc1) 2) (fx= (nth 0 r-xc2) 2) (fx= (nth 0 r-xc3) 2))
+                "build-xcframework rejects traversal and symlink --out/--emit-swift-package"
+                (cat (nth 2 r-xc1) (nth 2 r-xc2) (nth 2 r-xc3))))
+         (r-aar1 (r13-exec (list runner (cat root "/tools/scripts/build-android-aar.aln") "--plan-only" "--file" demo-aln "--name" "Demo" "--package" "com.example.demo" "--out" (cat base "/d.aar") "--emit-sources" sym-d)))
+         (r-aar2 (r13-exec (list runner (cat root "/tools/scripts/build-android-aar.aln") "--plan-only" "--file" demo-aln "--name" "Demo" "--package" "com.example.demo" "--out" (cat base "/d.aar") "--emit-gradle" sym-d)))
+         (_c6 (r13-assert (and (fx= (nth 0 r-aar1) 2) (fx= (nth 0 r-aar2) 2))
+                "build-android-aar rejects symlink --emit-sources/--emit-gradle"
+                (cat (nth 2 r-aar1) (nth 2 r-aar2))))
+         ;; 5. emit-game-sfx: refuse symlink target without modifying victim.
+         (r-sfx (r13-exec (list runner (cat root "/tools/scripts/emit-game-sfx.aln") sym-f)))
+         (_c7 (r13-assert (and (not (fx= (nth 0 r-sfx) 0)) (equal (read-file target) "KEEP"))
+                "emit-game-sfx refuses symlink output without clobbering target"
+                (cat (nth 1 r-sfx) (nth 2 r-sfx))))
+         ;; 6. gen-brotli-dict: refuse symlinked output file in --check.
+         (br-dir (cat base "/brotli_dir"))
+         (_bd (sys-mkdir br-dir))
+         (_bl (r13-exec (list "ln" "-s" target (cat br-dir "/brotli_dict.aln"))))
+         (r-br (r13-exec (list runner (cat root "/tools/scripts/gen-brotli-dict.aln") "--check" "--out-dir" br-dir)))
+         (_c8 (r13-assert (not (fx= (nth 0 r-br) 0))
+                "gen-brotli-dict fails closed on symlinked output"
+                (cat (nth 1 r-br) (nth 2 r-br))))
+         ;; 7. split-file --self-test passes (incl. flag-like --source-rev refusal).
+         (r-sf (r13-exec (list runner (cat root "/tools/scripts/split-file.aln") "--self-test")))
+         (_c9 (r13-assert (fx= (nth 0 r-sf) 0)
+                "split-file --self-test passes"
+                (cat (nth 1 r-sf) (nth 2 r-sf)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -2697,6 +2782,7 @@ theorem t2 : True := trivial
                  (test-update-bench-docs root work)
                  (test-render-src root work)
                  (test-render-src-default-langs root work)
+                 (test-cli-scripts-security-hardening root work)
                  (test-ml-runner root)
                  "NEON_R13_SCRIPTS_OK")))
          (_rm (r13-exec (list "rm" "-rf" "--" work))))

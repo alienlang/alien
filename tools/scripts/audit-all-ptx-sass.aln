@@ -211,6 +211,25 @@
       "}")
     "\n"))
 
+;; Returns t iff every byte in s[i..n) is in [A-Za-z0-9_.-].
+(def- safe-variant-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (word-p b) (fx= b 46) (fx= b 45))
+        (safe-variant-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Returns t iff kname is a safe single basename (no '/', '\\', '..', NUL, or leading '.'/'-').
+(def- safe-variant-name-p ((kname str)) -> bool
+  (let ((n (len kname)))
+    (and (fx> n 0)
+         (fx<= n 128)
+         (not (fx= (byte kname 0) 46))
+         (not (fx= (byte kname 0) 45))
+         (not (s/contains kname ".."))
+         (safe-variant-chars-p kname 0 n))))
+
 ;; Reads each emitted `<header> <kname>` PTX file from td into a module tuple #(id header ptx).
 (def- read-emitted-variants ((lines (list str)) (td str) (acc (list (tuple str str str))))
     -> (list (tuple str str str)) !fs-ro
@@ -220,9 +239,14 @@
       (if (fx< (length parts) 2)
         (read-emitted-variants (cdr lines) td acc)
         (let* ((hdr (car parts))
-               (kname (cadr parts))
-               (ptx (read-file (sh/path-join td (cat kname ".ptx")))))
-          (read-emitted-variants (cdr lines) td (cons (vec (cat hdr "::" kname) hdr ptx) acc)))))))
+               (kname (cadr parts)))
+          (if (not (safe-variant-name-p kname))
+            (error (cat "Unsafe emitted variant kernel name: " kname))
+            (let ((ptx-path (sh/path-join td (cat kname ".ptx"))))
+              (if (sh/symlink-p ptx-path)
+                (error (cat "Refusing symlinked emitted variant PTX: " ptx-path))
+                (let ((ptx (read-file ptx-path)))
+                  (read-emitted-variants (cdr lines) td (cons (vec (cat hdr "::" kname) hdr ptx) acc)))))))))))
 
 ;; Compiles and runs the C11 decode variant generator in a temp dir to emit paged-attention / KV-quant PTX modules.
 (def- extract-decode-variants ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
@@ -251,14 +275,14 @@
 (def- c-source-path-p ((p str)) -> bool
   (or (s/ends-with p ".h") (s/ends-with p ".c") (s/ends-with p ".inc")))
 
-;; Recursively collects all .h/.c/.inc file paths under dir.
+;; Recursively collects all non-symlink .h/.c/.inc file paths under dir without following symlinks.
 (def- walk-c-files-entries ((dir str) (ents (list str)) (acc (list str))) -> (list str) !fs-ro
   (if (null ents)
     acc
     (let* ((name (car ents))
            (full (sh/path-join dir name)))
       (cond
-        ((or (equal name ".") (equal name ".."))
+        ((or (equal name ".") (equal name "..") (sh/symlink-p full))
          (walk-c-files-entries dir (cdr ents) acc))
         ((sh/dir-p full)
          (let ((sub-ents (sys-readdir full)))
@@ -1137,48 +1161,59 @@
                       fl " |")))
       (format-md-rows (cdr rows) (cons line acc)))))
 
-;; Writes optional JSON and Markdown audit reports when --json-out or --md-out is set.
+;; Atomically writes a report file, refusing symlinks or NUL-containing paths and returning t on success.
+(def- write-report-safe ((out-path str) (content str)) -> bool (!io !fs-ro !fs !try)
+  (cond
+    ((or (fx= (len out-path) 0) (fx>= (bytes-find-byte out-path 0 0) 0))
+     (progn (print-err (cat "ERROR: unsafe report output path: " out-path)) nil))
+    ((sh/symlink-p out-path)
+     (progn (print-err (cat "ERROR: refusing to overwrite symlinked report path: " out-path)) nil))
+    ((not (sh/write-atomic out-path content 420))
+     (progn (print-err (cat "ERROR: failed to write report file: " out-path)) nil))
+    (t t)))
+
+;; Writes optional JSON and Markdown audit reports atomically when --json-out or --md-out is set; returns 0 on success.
 (def- write-reports ((json-out str) (md-out str) (ptxas-bin str) (ver str)
                      (rows (list (map str any))) (errs (list (tuple str str str)))
-                     (buckets (map str (list (map str any))))) -> i64 !fs
-  (let ((total (length rows))
-        (n-err (length errs))
-        (n-s80 (length (get buckets "spills_80")))
-        (n-s90 (length (get buckets "spills_90")))
-        (n-stk (length (get buckets "stack_any")))
-        (n-hr (length (get buckets "high_reg_80")))
-        (n-u32 (length (get buckets "u32_risk")))
-        (n-sc (length (get buckets "scalar_only"))))
-    (if (fx> (len json-out) 0)
-      (let ((doc (map "ptxas" ptxas-bin
-                      "ptxas_version" ver
-                      "compile_errors" (errs-to-json-vec errs nil)
-                      "summary" (map "total_kernels" total
-                                     "spills_sm80" n-s80
-                                     "spills_sm90" n-s90
-                                     "stack_gt_0" n-stk
-                                     "high_regs_sm80" n-hr
-                                     "u32_addr_hazard" n-u32
-                                     "scalar_only_ld" n-sc)
-                      "kernels" (rows-to-json-vec rows nil))))
-        (write-file json-out (j/encode-pretty doc)))
-      0)
-    (if (fx> (len md-out) 0)
-      (let* ((hdr-lines (list
-                          (cat "# Full PTX/SASS Audit Matrix (" (str total) " Kernels)\n")
-                          (cat "- **Assembler**: `" ptxas-bin "` (`" ver "`)")
-                          (cat "- **Total Kernels**: " (str total) " | **Compile Errors**: " (str n-err))
-                          (cat "- **Spills (sm_80 / sm_90)**: " (str n-s80) " / " (str n-s90)
-                               " | **Stack > 0**: " (str n-stk)
-                               " | **Regs > 64 (sm_80)**: " (str n-hr)
-                               " | **32-bit Addr Candidates**: " (str n-u32)
-                               " | **Scalar-only ld >= 4**: " (str n-sc) "\n")
-                          "| Header | Kernel | sm_80 Regs | sm_90 Regs | Smem (B) | Cmem (B) | Stack (80/90) | Spill St/Ld (80) | Spill St/Ld (90) | A100 Occ % (Reg Ceil %) | Flags |"
-                          "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"))
-             (body-lines (format-md-rows rows nil)))
-        (write-file md-out (cat (string-join (append hdr-lines body-lines) "\n") "\n")))
-      0)
-    0))
+                     (buckets (map str (list (map str any))))) -> i64 (!io !fs-ro !fs !try)
+  (let* ((total (length rows))
+         (n-err (length errs))
+         (n-s80 (length (get buckets "spills_80")))
+         (n-s90 (length (get buckets "spills_90")))
+         (n-stk (length (get buckets "stack_any")))
+         (n-hr (length (get buckets "high_reg_80")))
+         (n-u32 (length (get buckets "u32_risk")))
+         (n-sc (length (get buckets "scalar_only")))
+         (ok-j (if (fx> (len json-out) 0)
+                 (let ((doc (map "ptxas" ptxas-bin
+                                 "ptxas_version" ver
+                                 "compile_errors" (errs-to-json-vec errs nil)
+                                 "summary" (map "total_kernels" total
+                                                "spills_sm80" n-s80
+                                                "spills_sm90" n-s90
+                                                "stack_gt_0" n-stk
+                                                "high_regs_sm80" n-hr
+                                                "u32_addr_hazard" n-u32
+                                                "scalar_only_ld" n-sc)
+                                 "kernels" (rows-to-json-vec rows nil))))
+                   (write-report-safe json-out (j/encode-pretty doc)))
+                 t))
+         (ok-m (if (fx> (len md-out) 0)
+                 (let* ((hdr-lines (list
+                                     (cat "# Full PTX/SASS Audit Matrix (" (str total) " Kernels)\n")
+                                     (cat "- **Assembler**: `" ptxas-bin "` (`" ver "`)")
+                                     (cat "- **Total Kernels**: " (str total) " | **Compile Errors**: " (str n-err))
+                                     (cat "- **Spills (sm_80 / sm_90)**: " (str n-s80) " / " (str n-s90)
+                                          " | **Stack > 0**: " (str n-stk)
+                                          " | **Regs > 64 (sm_80)**: " (str n-hr)
+                                          " | **32-bit Addr Candidates**: " (str n-u32)
+                                          " | **Scalar-only ld >= 4**: " (str n-sc) "\n")
+                                     "| Header | Kernel | sm_80 Regs | sm_90 Regs | Smem (B) | Cmem (B) | Stack (80/90) | Spill St/Ld (80) | Spill St/Ld (90) | A100 Occ % (Reg Ceil %) | Flags |"
+                                     "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"))
+                        (body-lines (format-md-rows rows nil)))
+                   (write-report-safe md-out (cat (string-join (append hdr-lines body-lines) "\n") "\n")))
+                 t)))
+    (if (and ok-j ok-m) 0 1)))
 
 ;; ===========================================================================
 ;; Discover-Only Mode & CLI Entrypoint
@@ -1269,10 +1304,11 @@
                       (errs (cdr audited))
                       (buckets (summarize-rows-loop all-rows nil nil nil nil nil nil))
                       (_ps (print-summary all-rows errs buckets))
-                      (_wr (write-reports (get opts "json-out") (get opts "md-out")
-                                          ptxas-bin ver all-rows errs buckets))
+                      (wr-rc (write-reports (get opts "json-out") (get opts "md-out")
+                                            ptxas-bin ver all-rows errs buckets))
                       (fail-spill (not (null (get opts "fail-on-spill")))))
                  (cond
+                   ((not (fx= wr-rc 0)) wr-rc)
                    ((pairp errs) 2)
                    ((and fail-spill
                          (or (pairp (get buckets "spills_80"))
