@@ -913,6 +913,8 @@ assert.equal(plusCfg.ok, true);
 const badRow = [1e39, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 0, 0];
 assert.equal(mlCall("ml_eval_split", TE2.encode(JSON.stringify({ pack_b64: recB64, rows: [badRow, mlSplit.val[0]] }))).ok, false, "Non-finite eval row must fail closed");
 assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: recB64, batch: [badRow], lr: 0.035, optimizer: "adamw" }))).ok, false, "Non-finite train row must fail closed");
+assert.equal(mlCall("ml_score_online", TE2.encode(JSON.stringify({ pack_b64: recB64, mode: "engagement", posts: [123] }))).ok, false, "Non-map online post [123] must fail closed");
+assert.equal(mlCall("ml_score_online", TE2.encode(JSON.stringify({ pack_b64: recB64, mode: "engagement", posts: [null] }))).ok, false, "Null online post [null] must fail closed");
 // Zero-mean Box-Muller sanity on ml_init_pack: odd-indexed weights (z1 = r*sin(u2)) must include negative values and balanced mean!
 const initBox = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
   model_src: '(ml-model (:arch "mlp") (:hidden-dims (32 32)))', seed: 99,
