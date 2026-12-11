@@ -459,7 +459,7 @@
   (def json-integral? ((v jp/JVal)) -> bool
     (match v
       ((jp/JInt _) t)
-      ((jp/JBig _) t)
+      ((jp/JBig d) (big-ok? d))
       ((jp/JFloat x) (and (f64-finite? x) (f64-integral? x)))
       (_ nil)))
 
@@ -664,9 +664,11 @@
            ((jp/JInt n) (ck-run (cons (CkLit (str n)) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
            ((jp/JBig d) (ck-run (cons (CkLit d) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
            ((jp/JFloat x)
-            (if (and (f64-finite? x) (f64-integral? x))
-              (ck-run (cons (CkLit (str (f64-floor-int x))) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap)
-              (ck-run (cons (CkLit (str x)) rest) (strbuf-push-byte! out 100) (fx+ used 1) cap)))
+            (cond
+              ((not (f64= x x)) nil)
+              ((and (f64-finite? x) (f64-integral? x))
+               (ck-run (cons (CkLit (str (f64-floor-int x))) rest) (strbuf-push-byte! out 105) (fx+ used 1) cap))
+              (t (ck-run (cons (CkLit (str x)) rest) (strbuf-push-byte! out 100) (fx+ used 1) cap))))
            ((jp/JArr xs) (ck-run (cons (CkArr xs 0) rest) (strbuf-push-byte! out 91) (fx+ used 1) cap))
            ((jp/JObj m) (ck-run (cons (CkObj m (map-keys m) t) rest) (strbuf-push-byte! out 123) (fx+ used 1) cap))
            (_ nil))))))
