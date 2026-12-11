@@ -92,8 +92,17 @@
          (finite-vec? (c/ranking-scores rank) 0) (finite-vec? (c/hits-hubs hits) 0) (finite-vec? (c/hits-authorities hits) 0)
          (finite-vec? bt 0) (finite-vec? (c/closeness-classic cl) 0) (finite-vec? (c/closeness-harmonic cl) 0))))
 
+;; High-iteration PPR must run in O(1) stack on Wasm32 --wasm-no-tail-call and return Err cleanly on non-convergence.
+(def- ppr-deep-iter-ok ((p g/GraphAnalyticsLimits)) -> bool
+  (let* ((cyc (ok (g/graph-build 2 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(1 0)) (f64-vec-make 0 0.0) nil p)))
+         (pref (f64-vec-from-list '(1.0 0.0)))
+         (wcyc (ok (g/graph-build 2 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(1 0)) (f64-vec-from-list '(2.0 1.0)) nil p)))
+         (wr (ok (c/graph-pagerank wcyc 0.85 1e-10 500))))
+    (and (reject (c/graph-ppr cyc pref 0.9999 1e-12 5000) -2)
+         (finite-vec? (c/ranking-scores wr) 0))))
+
 ;; Cases execute under caps none; an allocator or runtime guard raising is a failing test.
 (def main () -> str
   (let* ((p (g/graph-default-limits)) (a (i32-vec-make 1 0)) (b (i32-vec-make 1 1)) (w (f64-vec-make 0 0.0))
          (x (ok (g/graph-build 2 a b w t p))) (y (ok (g/graph-build 2 a b w nil p))))
-    (if (and (valid-edges p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))
+    (if (and (valid-edges p) (ppr-deep-iter-ok p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))

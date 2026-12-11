@@ -143,20 +143,20 @@
           (rank-unit-range (rank-unit-row out (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi)
             alpha off adj cur (fx+ u 1) end)))))
 
-  ;; Fused weighted push scatter preserving exact CSR addition order.
-  (def- rank-w-all ((scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (u i64) (n i64)
-                    (p i64) (end i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (out !f64-vec))
-    -> (r/Result Ranking str)
+  ;; Fused weighted push scatter preserving exact CSR addition order (self-tail-recursive, O(1) stack on Wasm32).
+  (def- rank-w-scatter ((out !f64-vec) (scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec)
+                        (cur &f64-vec) (u i64) (n i64) (p i64) (end i64)) -> !f64-vec
     (cond
       ((fx< p end)
        (let ((v (i32-vec-ref adj p)))
-         (rank-w-all scale alpha off adj w d u n (fx+ p 1) end ctx iter cur
-           (f64-vec-set out v (f64+ (f64-vec-ref out v) (f64* scale (f64-vec-ref w p)))))))
-      ((fx>= u n) (rank-mass n ctx iter cur out))
+         (rank-w-scatter (f64-vec-set out v (f64+ (f64-vec-ref out v) (f64* scale (f64-vec-ref w p))))
+           scale alpha off adj w d cur u n (fx+ p 1) end)))
+      ((fx>= u n) out)
       (t (let ((hi (i32-vec-ref off (fx+ u 1))))
-           (if (fx= end hi) (rank-w-all scale alpha off adj w d (fx+ u 1) n end hi ctx iter cur out)
-             (rank-w-all (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u))
-               alpha off adj w d (fx+ u 1) n end hi ctx iter cur out))))))
+           (if (fx= end hi)
+             (rank-w-scatter out scale alpha off adj w d cur (fx+ u 1) n end hi)
+             (rank-w-scatter out (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u))
+               alpha off adj w d cur (fx+ u 1) n end hi))))))
 
   ;; Fused 4x-unrolled bit-exact Kahan mass(nxt) and L1(cur, nxt) in one cache sweep.
   (def- rank-mass-l1-4x ((ms f64) (mc f64) (ls f64) (lc f64) (cur &f64-vec) (nxt &f64-vec)
@@ -186,44 +186,27 @@
              (ly (f64- (fabsv (f64- (f64-vec-ref cur i) x)) lc)) (ls1 (f64+ ls ly)) (lc1 (f64- (f64- ls1 ls) ly)))
         (rank-mass-l1-tail ms1 mc1 ls1 lc1 cur nxt (fx+ i 1) n))))
 
-  ;; Computes exact Kahan mass and L1 in one fused pass; falls back to divide+L1 only when tot != 1.0.
-  (def- rank-mass ((n i64) (ctx RankCtx) (iter i64)
-                   (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (let ((n4 (fxand n -4)))
-      (bind ((ms f64) (mc f64) (ls f64) (lc f64)) (rank-mass-l1-4x 0.0 0.0 0.0 0.0 cur nxt 0 n4)
-        (bind ((tot f64) (diff f64)) (rank-mass-l1-tail ms mc ls lc cur nxt n4 n)
-          (if (or (f64= tot 1.0) (not (f64< 0.0 tot)))
-            (rank-after-step diff ctx n iter cur nxt)
-            (rank-div-l1 tot 0.0 0.0 0 n4 n ctx iter cur nxt))))))
+  ;; 2x-unrolled exact Kahan L1 over borrowed vectors cur and nxt (used after rare normalization fallback).
+  (def- l1-b-2x ((s f64) (err f64) (a &f64-vec) (b &f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
+    (if (fx>= i n2) (values s err)
+      (let* ((i1 (fx+ i 1))
+             (y0 (f64- (fabsv (f64- (f64-vec-ref a i) (f64-vec-ref b i))) err))
+             (s0 (f64+ s y0)) (e0 (f64- (f64- s0 s) y0))
+             (y1 (f64- (fabsv (f64- (f64-vec-ref a i1) (f64-vec-ref b i1))) e0))
+             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1)))
+        (l1-b-2x s1 e1 a b (fx+ i 2) n2))))
 
-  ;; Scalar tail for fused in-place division + bit-exact Kahan L1 over remaining 0..3 elements.
-  (def- rank-div-l1-tail ((c f64) (sum f64) (err f64) (i i64) (n i64) (ctx RankCtx) (iter i64)
-                          (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (if (fx>= i n) (rank-after-step sum ctx n iter cur nxt)
-      (let* ((v0 (f64/ (f64-vec-ref nxt i) c))
-             (y0 (f64- (fabsv (f64- (f64-vec-ref cur i) v0)) err))
-             (s0 (f64+ sum y0)) (e0 (f64- (f64- s0 sum) y0)))
-        (rank-div-l1-tail c s0 e0 (fx+ i 1) n ctx iter cur (f64-vec-set nxt i v0)))))
+  ;; Exact Kahan L1 over borrowed vectors a[0..n) and b[0..n).
+  (def- l1-b ((a &f64-vec) (b &f64-vec) (n i64)) -> f64
+    (let ((n2 (fxand n -2)))
+      (bind ((sum f64) (e f64)) (l1-b-2x 0.0 0.0 a b 0 n2)
+        (if (fx< n2 n) (f64+ sum (f64- (fabsv (f64- (f64-vec-ref a n2) (f64-vec-ref b n2))) e)) sum))))
 
-  ;; Single-latch 4x-unrolled fused in-place division + bit-exact Kahan L1 overlapping 4 divides per iter.
-  (def- rank-div-l1 ((c f64) (sum f64) (err f64) (i i64) (n4 i64) (n i64) (ctx RankCtx) (iter i64)
-                     (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (if (fx>= i n4)
-      (rank-div-l1-tail c sum err n4 n ctx iter cur nxt)
-      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-             (v0 (f64/ (f64-vec-ref nxt i) c)) (v1 (f64/ (f64-vec-ref nxt i1) c))
-             (v2 (f64/ (f64-vec-ref nxt i2) c)) (v3 (f64/ (f64-vec-ref nxt i3) c))
-             (y0 (f64- (fabsv (f64- (f64-vec-ref cur i) v0)) err))
-             (s0 (f64+ sum y0)) (e0 (f64- (f64- s0 sum) y0))
-             (y1 (f64- (fabsv (f64- (f64-vec-ref cur i1) v1)) e0))
-             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1))
-             (y2 (f64- (fabsv (f64- (f64-vec-ref cur i2) v2)) e1))
-             (s2 (f64+ s1 y2)) (e2 (f64- (f64- s2 s1) y2))
-             (y3 (f64- (fabsv (f64- (f64-vec-ref cur i3) v3)) e2))
-             (s3 (f64+ s2 y3)) (e3 (f64- (f64- s3 s2) y3))
-             ((n1 !f64-vec) (f64-vec-set (f64-vec-set nxt i v0) i1 v1))
-             ((n2 !f64-vec) (f64-vec-set (f64-vec-set n1 i2 v2) i3 v3)))
-        (rank-div-l1 c s3 e3 (fx+ i 4) n4 n ctx iter cur n2))))
+  ;; Sums dangling mass from a borrowed vector in exact Kahan order (self-tail-recursive).
+  (def- dangling-b ((sum f64) (err f64) (ids i32-vec) (a &f64-vec) (i i64) (m i64)) -> f64
+    (if (fx>= i m) sum
+      (let* ((y (f64- (f64-vec-ref a (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
+        (dangling-b next (f64- (f64- next sum) y) ids a (fx+ i 1) m))))
 
   ;; Sums dangling mass from a read-only candidate vector during convergence certification.
   (def- dangling-ro ((sum f64) (err f64) (ids i32-vec) (a f64-vec) (i i64) (m i64)) -> f64
@@ -269,41 +252,43 @@
         (rank-unit-ro 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-d ctx) a 0 n 0 0 seed)
         (rank-w-ro 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) a 0 n 0 0 seed))))
 
-  ;; Certifies convergence on the rare stopping step, or swaps cur and nxt for the next iteration.
-  (def- rank-after-step ((diff f64) (ctx RankCtx) (n i64) (iter i64)
-                         (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (let ((tol (rankctx-tol ctx))
-          (steps (rankctx-steps ctx)))
-      (cond
-        ((f64< diff tol)
-         (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
-                (ms (mass 0.0 0.0 a 0 n)))
-           (cond ((and (f64< res tol) (f64< 0.9999999999999 ms) (f64< ms 1.0000000000001))
-                  (r/Ok (make-ranking a res iter)))
-                 ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-                 (t (rank-dangling 0.0 0.0 (rankctx-dang ctx) 0 (len (rankctx-dang ctx)) n ctx (fx+ iter 1)
-                      nxt (f64-vec-make n 0.0))))))
-        ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-        (t
-         (rank-dangling 0.0 0.0 (rankctx-dang ctx) 0 (len (rankctx-dang ctx)) n ctx (fx+ iter 1) nxt cur)))))
+  ;; Executes one full PageRank push step from borrowed cur into affine nxt (O(1) stack on Wasm32).
+  (def- rank-step-scatter ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec)) -> !f64-vec
+    (let* ((dang (rankctx-dang ctx))
+           (dm (dangling-b 0.0 0.0 dang cur 0 (len dang)))
+           (alpha (rankctx-alpha ctx))
+           (base (f64+ (f64- 1.0 alpha) (f64* alpha dm)))
+           ((seed !f64-vec) (if (rankctx-uniform ctx) (fill-const nxt (f64* base (rankctx-inv-n ctx)) 0 n)
+                              (scaled nxt base (rankctx-pref ctx) 0 n))))
+      (if (rankctx-unit ctx)
+        (let* ((off (rankctx-off ctx)) (adj (rankctx-adj ctx))
+               (dlo (rankctx-deg8-lo ctx)) (dhi (rankctx-deg8-hi ctx))
+               ((o1 !f64-vec) (if (fx> dlo 0) (rank-unit-range seed alpha off adj cur 0 dlo) seed))
+               ((o2 !f64-vec) (if (fx< dlo dhi) (rank-deg8-fast o1 (f64* alpha 0.125) adj cur dlo dhi (rankctx-deg8-delta ctx)) o1)))
+          (if (fx< dhi n) (rank-unit-range o2 alpha off adj cur dhi n) o2))
+        (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
 
-  ;; Sums compact dangling mass in CPS, then fills nxt and launches the zero-spill push scatter.
-  (def- rank-dangling ((sum f64) (err f64) (ids i32-vec) (i i64) (m i64) (n i64) (ctx RankCtx) (iter i64)
-                       (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (if (fx>= i m)
-      (let* ((alpha (rankctx-alpha ctx)) (base (f64+ (f64- 1.0 alpha) (f64* alpha sum)))
-             ((seed !f64-vec) (if (rankctx-uniform ctx) (fill-const nxt (f64* base (rankctx-inv-n ctx)) 0 n)
-                                (scaled nxt base (rankctx-pref ctx) 0 n))))
-        (if (rankctx-unit ctx)
-          (let* ((off (rankctx-off ctx)) (adj (rankctx-adj ctx))
-                 (dlo (rankctx-deg8-lo ctx)) (dhi (rankctx-deg8-hi ctx))
-                 ((o1 !f64-vec) (if (fx> dlo 0) (rank-unit-range seed alpha off adj cur 0 dlo) seed))
-                 ((o2 !f64-vec) (if (fx< dlo dhi) (rank-deg8-fast o1 (f64* alpha 0.125) adj cur dlo dhi (rankctx-deg8-delta ctx)) o1))
-                 ((o3 !f64-vec) (if (fx< dhi n) (rank-unit-range o2 alpha off adj cur dhi n) o2)))
-            (rank-mass n ctx iter cur o3))
-          (rank-w-all 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) 0 n 0 0 ctx iter cur seed)))
-      (let* ((y (f64- (f64-vec-ref cur (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
-        (rank-dangling next (f64- (f64- next sum) y) ids (fx+ i 1) m n ctx iter cur nxt))))
+  ;; Self-tail-recursive PageRank power iteration loop (zero mutual recursion, O(1) stack on Wasm32).
+  (def- rank-iter ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
+    (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt))
+           (n4 (fxand n -4)))
+      (bind ((ms f64) (mc f64) (ls f64) (lc f64)) (rank-mass-l1-4x 0.0 0.0 0.0 0.0 cur o1 0 n4)
+        (bind ((tot f64) (diff0 f64)) (rank-mass-l1-tail ms mc ls lc cur o1 n4 n)
+          (let* ((need-div (and (not (f64= tot 1.0)) (f64< 0.0 tot)))
+                 ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
+                 (diff (if need-div (l1-b cur o2 n) diff0))
+                 (tol (rankctx-tol ctx))
+                 (steps (rankctx-steps ctx)))
+            (cond
+              ((f64< diff tol)
+               (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
+                      (msv (mass 0.0 0.0 a 0 n)))
+                 (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
+                        (r/Ok (make-ranking a res iter)))
+                       ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+                       (t (rank-iter n ctx (fx+ iter 1) o2 (f64-vec-make n 0.0))))))
+              ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+              (t (rank-iter n ctx (fx+ iter 1) o2 cur))))))))
 
   ;; Personalized PageRank uses the normalized preference for teleportation and dangling mass.
   (def (graph-ppr a) ((raw a) (preferences f64-vec) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
@@ -333,7 +318,7 @@
                               (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
                               (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit dlo dhi ddelta)))
-                         (rank-dangling 0.0 0.0 dang 0 nd n ctx 1 cur (f64-vec-make n 0.0)))))
+                         (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))
                    (r/Err "graph: preferences have zero mass")))))))
 
   ;; Standard PageRank supplies uniform teleportation weights.

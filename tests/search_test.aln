@@ -816,6 +816,29 @@
                     " l2=" (f64->str (car rl))
                     " digest=" (str dig)))))))))))
 
+;; Builds n synthetic Bm25Hits for large-list fusion regression testing.
+(def- mk-synth-lex ((i i64) (n i64) (acc (list bm25/Bm25Hit))) -> (list bm25/Bm25Hit)
+  (if (fx>= i n) (reverse acc)
+    (mk-synth-lex (fx+ i 1) n (cons (bm25/make-bm25hit i (f64/ 1.0 (f64 (fx+ i 1)))) acc))))
+
+;; Builds n synthetic HnswHits for large-list fusion regression testing.
+(def- mk-synth-vec ((i i64) (n i64) (acc (list hnsw/HnswHit))) -> (list hnsw/HnswHit)
+  (if (fx>= i n) (reverse acc)
+    (mk-synth-vec (fx+ i 1) n (cons (hnsw/make-hnswhit (fx+ n i) 0.1 (f64/ 1.0 (f64 (fx+ i 1)))) acc))))
+
+;; Verifies z-score variance underflow fallback on tiny distinct scores (< 1e-154) and large O(1)-stack RRF fusion.
+(def- test-search-zscore-and-stack? () -> bool
+  (let* ((tiny (list (bm25/make-bm25hit 1 1e-200) (bm25/make-bm25hit 2 2e-200)))
+         (zh (srch/zscore-fuse tiny nil 1.0 0.0 2))
+         (z-ok (and (fx= (len zh) 2)
+                    (fx= (srch/hybridhit-id (car zh)) 2)
+                    (f64> (srch/hybridhit-score (car zh)) 0.99)
+                    (fx= (srch/hybridhit-id (cadr zh)) 1)
+                    (f64< (srch/hybridhit-score (cadr zh)) -0.99)))
+         (rh (srch/rrf-fuse (mk-synth-lex 0 2500 nil) (mk-synth-vec 0 2500 nil) 60 100))
+         (r-ok (and (fx= (len rh) 100) (fx= (srch/hybridhit-id (car rh)) 0))))
+    (and z-ok r-ok)))
+
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
   (cond
@@ -823,6 +846,7 @@
     ((not (test-bmw-equivalence?)) "FAIL: block-max wand 220-query equivalence")
     ((not (test-bm25-features?)) "FAIL: bm25 features")
     ((not (test-hybrid-search?)) "FAIL: hybrid search")
+    ((not (test-search-zscore-and-stack?)) "FAIL: zscore underflow / large rrf stack regression")
     ((not (test-review-regressions?)) "FAIL: adversarial review regressions (C1/M5/M6/L1/L3/L4)")
     ((not (test-bm25-audit-regressions?)) "FAIL: bm25 256-term and exact blk-max-score regressions")
     (t

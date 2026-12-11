@@ -813,6 +813,22 @@
        (check "r72-jsonb-set-replace-ok"
               (r72-set-reloads? (jb/jsonb-set (must-jsonb "{\"a\":{\"b\":1}}") (list "a" "b") (must-jsonb "[2]")))))))
 
+;; Builds n synthetic documents to exercise O(1)-stack fts-build + rehash paths.
+(def- mk-many-docs ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (mk-many-docs (fx+ i 1) n (cons (cat "alpha beta Gamma delta doc" (str i)) acc))))
+
+;; Regression test: 2500-document fts-build runs in O(1) stack (Wasm32 --wasm-no-tail-call safe) with exact lookup.
+(def- test-fts-large-build () -> i64 !io
+  (let* ((docs (mk-many-docs 0 2500 nil))
+         (idx (fts/fts-build (fts/fts-config-default) docs))
+         (hits (fts/fts-search-bm25 idx "doc2499" 5))
+         (eng (fts/fts-build (fts/fts-config-english) (vec "the running runners" "a quick jump"))))
+    (+ (check "fts-large-doc-count" (fx= (fts/fts-doc-count idx) 2500))
+       (check "fts-large-term-lookup" (equal (res-ids hits nil) (list 2499)))
+       (check "fts-large-casefold" (fx= (len (fts/fts-search-bm25 idx "gamma" 10)) 10))
+       (check "fts-english-nonfast-build" (equal (res-ids (fts/fts-search-bm25 eng "runner" 5) nil) (list 0))))))
+
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -825,7 +841,8 @@
          (f8 (test-r70-jsonb-regressions))
          (f9 (test-r70-fts-regressions))
          (f10 (test-r72-codec-regressions))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ f9 f10))))))
+         (f11 (test-fts-large-build))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) f11))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")
