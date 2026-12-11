@@ -167,69 +167,92 @@
       tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr) t)
     (else nil)))
 
-;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
-(def- xav-a64-sysreg-readable-p ((enc i64)) -> bool
+;; Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF).
+(def xav-a64-fs-priv-op-p (op) -> bool
+  (case op
+    ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau) t)
+    (else nil)))
+
+;; True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
+(def- xav-a64-fs-sysreg-readable-p ((enc i64)) -> bool
   (case enc
-    ((16389 16432 16640 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
+    ((16389 16432 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
       22816 22817 24320 24322 24344 24345 24346) t)
     (else nil)))
 
-;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
-(def- xav-a64-sysreg-writable-p ((enc i64)) -> bool
+;; True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
+(def- xav-a64-fs-sysreg-writable-p ((enc i64)) -> bool
   (case enc
-    ((16640 16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
+    ((16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
       24344 24345 24346) t)
     (else nil)))
 
+;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access.
+(def- xav-a64-sysreg-readable-p ((enc i64)) -> bool
+  (or (fx= enc 16640) (xav-a64-fs-sysreg-readable-p enc)))
+
+;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access.
+(def- xav-a64-sysreg-writable-p ((enc i64)) -> bool
+  (or (fx= enc 16640) (xav-a64-fs-sysreg-writable-p enc)))
+
 ;; Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
-;; reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
-(def xav-a64-chk-d4a-op ((ins list) (fn-name str) (idx i64) (strict-p bool)) -> str
-  (if strict-p
-    (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins)))
-    (let ((op (car ins))
-          (n (xav-list-len ins)))
-      (case op
-        (mrs-sysreg
-         (cond
-           ((not (and (fx= n 3) (xav-a64-gpr30-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
-                      (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
-            (cat fn-name "@" (str idx) ": invalid mrs-sysreg operands"))
-           ((not (xav-a64-sysreg-readable-p (xav-i2 ins)))
-            (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins))))
-           (t "")))
-        (msr-sysreg
-         (cond
-           ((not (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
-                      (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
-            (cat fn-name "@" (str idx) ": invalid msr-sysreg operands"))
-           ((fx= (xav-i1 ins) 28)
-            (cat fn-name "@" (str idx) ": forbidden msr-sysreg from x28"))
-           ((not (xav-a64-sysreg-writable-p (xav-i2 ins)))
-            (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins))))
-           (t "")))
-        ((hvc smc)
-         (if (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 65535))
-           "" (cat fn-name "@" (str idx) ": invalid " (str op) " immediate")))
-        (wfi
-         (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on wfi")))
-        ((dc-cvac dc-civac dc-ivac ic-ivau)
-         (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
-           "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
-        ((tlbi-aside1is tlbi-vae1is)
-         (cond
-           ((not (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins))))
-            (cat fn-name "@" (str idx) ": invalid " (str op) " register operand"))
-           ((fx= (xav-i1 ins) 28)
-            (cat fn-name "@" (str idx) ": forbidden " (str op) " from x28"))
-           (t "")))
-        ((msr-daifset msr-daifclr)
-         (cond
-           ((not (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 15)))
-            (cat fn-name "@" (str idx) ": invalid " (str op) " immediate"))
-           ((not (fx= (xav-i1 ins) 2))
-            (cat fn-name "@" (str idx) ": disallowed " (str op) " immediate (only #2 IRQ mask allowed): " (str (xav-i1 ins))))
-           (t "")))
-        (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op)))))))
+;; reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
+(def xav-a64-chk-d4a-op ((ins list) (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)) -> str
+  (cond
+    ((and strict-p (not allow-priv))
+     (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins))))
+    ((and strict-p allow-priv (not (xav-a64-fs-priv-op-p (car ins))))
+     (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: " (str (car ins))))
+    (t
+     (let ((op (car ins))
+           (n (xav-list-len ins))
+           (fs-p (and strict-p allow-priv)))
+       (case op
+         (mrs-sysreg
+          (cond
+            ((not (and (fx= n 3) (xav-a64-gpr30-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
+                       (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
+             (cat fn-name "@" (str idx) ": invalid mrs-sysreg operands"))
+            ((not (if fs-p (xav-a64-fs-sysreg-readable-p (xav-i2 ins)) (xav-a64-sysreg-readable-p (xav-i2 ins))))
+             (cat fn-name "@" (str idx) ": disallowed mrs-sysreg encoding: " (str (xav-i2 ins))))
+            (t "")))
+         (msr-sysreg
+          (cond
+            ((not (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (xav-a64-fx-p (xav-i2 ins))
+                       (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 65535)))
+             (cat fn-name "@" (str idx) ": invalid msr-sysreg operands"))
+            ((fx= (xav-i1 ins) 28)
+             (cat fn-name "@" (str idx) ": forbidden msr-sysreg from x28"))
+            ((not (if fs-p (xav-a64-fs-sysreg-writable-p (xav-i2 ins)) (xav-a64-sysreg-writable-p (xav-i2 ins))))
+             (cat fn-name "@" (str idx) ": disallowed msr-sysreg encoding: " (str (xav-i2 ins))))
+            (t "")))
+         ((hvc smc)
+          (cond
+            ((not (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 65535)))
+             (cat fn-name "@" (str idx) ": invalid " (str op) " immediate"))
+            ((and fs-p (not (fx= (xav-i1 ins) 0)))
+             (cat fn-name "@" (str idx) ": disallowed " (str op) " immediate under --allow-priv-isa (only #0 allowed): " (str (xav-i1 ins))))
+            (t "")))
+         (wfi
+          (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on wfi")))
+         ((dc-cvac dc-civac dc-ivac ic-ivau)
+          (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
+            "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
+         ((tlbi-aside1is tlbi-vae1is)
+          (cond
+            ((not (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins))))
+             (cat fn-name "@" (str idx) ": invalid " (str op) " register operand"))
+            ((fx= (xav-i1 ins) 28)
+             (cat fn-name "@" (str idx) ": forbidden " (str op) " from x28"))
+            (t "")))
+         ((msr-daifset msr-daifclr)
+          (cond
+            ((not (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 15)))
+             (cat fn-name "@" (str idx) ": invalid " (str op) " immediate"))
+            ((not (fx= (xav-i1 ins) 2))
+             (cat fn-name "@" (str idx) ": disallowed " (str op) " immediate (only #2 IRQ mask allowed): " (str (xav-i1 ins))))
+            (t "")))
+         (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op))))))))
 
 ;; Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
 (def- xav-a64-unpriv-d4a-insts (insts (fn-name str) (idx i64)) -> (? str)
@@ -885,12 +908,14 @@
            (t ""))))
       ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau
         tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr)
-       (cond
-         (strict-p (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op)))
-         ((and (or (eq op 'msr-sysreg) (eq op 'tlbi-aside1is) (eq op 'tlbi-vae1is))
-               (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
-          (cat fn-name "@" (str idx) ": forbidden " (str op) " from TC/unknown pointer x" (str (xav-i1 ins))))
-         (t "")))
+       (let ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11))))))
+         (cond
+           ((and strict-p (or (not allow-priv) (not (xav-a64-fs-priv-op-p op))))
+            (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str op)))
+           ((and (or (eq op 'msr-sysreg) (eq op 'tlbi-aside1is) (eq op 'tlbi-vae1is))
+                 (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
+            (cat fn-name "@" (str idx) ": forbidden " (str op) " from TC/unknown pointer x" (str (xav-i1 ins))))
+           (t ""))))
       (else ""))))
 
 ;; Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
