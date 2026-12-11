@@ -52,6 +52,7 @@ struct adsp_aa_duplex_account {
   uint64_t far_end_underflows;
   uint64_t send_drops;
   int32_t  xrun_probe_result;      /* Logged result of get_xrun_count() at open. */
+  uint64_t capture_read_errors;    /* Negative errors returned by read_nonblocking(). */
 };
 
 struct adsp_aa_duplex_ctx;
@@ -122,9 +123,11 @@ struct adsp_aa_duplex_pair_ops {
 struct adsp_aa_duplex_manager {
   struct adsp_aa_duplex_pair_ops ops;
   struct adsp_aa_input_ops in_ops;
+  struct adsp_producer_gate prod_gate;
   struct adsp_shim_stats stats;
   struct adsp_aa_duplex_account acct;
   struct adsp_aa_duplex_ctx *active_ctx;
+  int active_ctx_owned; /* Non-zero only when active_ctx was heap-allocated by manager. */
   void *active_in_stream;
   void *active_out_stream;
   void *slab;

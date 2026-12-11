@@ -7,7 +7,7 @@
   (export
     HrirDir make-hrirdir hrirdir-az-deg hrirdir-el-deg hrirdir-dist-m
     PreparedHrir make-preparedhrir preparedhrir-left preparedhrir-right preparedhrir-truncated-p
-    HRTF-MAX-TAP HRTF-MAX-L1 hrtf-dir-floats
+    HRTF-MAX-TAP HRTF-MAX-L1 hrtf-dir-floats atan2-f64
     synth-hrir validate-prepare-hrir
     pack-hrtf-atlas-pairs pack-hrtf-atlas-dirs
     default-hrtf-dirs-24 default-hrtf-dirs-48 build-default-hrtf-atlas)
@@ -64,7 +64,7 @@
       (f64* u p)))
 
   ;; Pure f64 atan2(y, x) in [-pi, +pi] (< 1e-11 rad).
-  (def- atan2-f64 ((y f64) (x f64)) -> f64
+  (def atan2-f64 ((y f64) (x f64)) -> f64
     (let* ((ax (fabs x))
            (ay (fabs y))
            (m (if (f64> ax ay) ax ay)))
@@ -226,29 +226,31 @@
           (let ((ax (fabs x)))
             (scan-taps v (fx+ i 1) n (if (f64> ax max-a) ax max-a) (f64+ l1 ax)))))))
 
-  ;; Inner windowed-sinc accumulation for one resampled output sample at source position `src-pos`.
-  (def- resamp-dot ((src f64-vec) (n-src i64) (k i64) (k-end i64) (src-pos f64) (cutoff f64) (acc f64)) -> f64
+  ;; Inner windowed-sinc accumulation for one impulse-response output sample at `src-pos`.
+  ;; `gain` is `ratio * cutoff = min(1.0, src_sr / dst_sr)` so unit impulses preserve unity DC gain (`sum(h) == 1`).
+  (def- resamp-dot ((src f64-vec) (n-src i64) (k i64) (k-end i64) (src-pos f64)
+                    (cutoff f64) (gain f64) (acc f64)) -> f64
     (if (fx> k k-end)
       acc
       (let* ((d (f64- (f64 k) src-pos))
              (w (blackman-at d 16.0))
              (s (if (and (fx>= k 0) (fx< k n-src)) (f64-vec-ref src k) 0.0))
-             (h (f64* cutoff (f64* (sinc (f64* cutoff d)) w))))
-        (resamp-dot src n-src (fx+ k 1) k-end src-pos cutoff (f64+ acc (f64* s h))))))
+             (h (f64* gain (f64* (sinc (f64* cutoff d)) w))))
+        (resamp-dot src n-src (fx+ k 1) k-end src-pos cutoff gain (f64+ acc (f64* s h))))))
 
-  ;; Resample `src` from `src-sr` to `dst-sr` using Blackman-windowed sinc interpolation.
+  ;; Resample impulse response `src` from `src-sr` to `dst-sr` using Blackman-windowed sinc interpolation.
   (def- resample-loop ((src f64-vec) (dst !f64-vec) (i i64) (n-dst i64) (n-src i64)
-                       (ratio f64) (cutoff f64)) -> f64-vec
+                       (ratio f64) (cutoff f64) (gain f64)) -> f64-vec
     (if (fx>= i n-dst)
       dst
       (let* ((pos (f64* (f64 i) ratio))
              (ic (f64->int pos))
              (k0 (fx- ic 16))
              (k1 (fx+ ic 16))
-             (y (resamp-dot src n-src k0 k1 pos cutoff 0.0)))
-        (resample-loop src (f64-vec-set dst i y) (fx+ i 1) n-dst n-src ratio cutoff))))
+             (y (resamp-dot src n-src k0 k1 pos cutoff gain 0.0)))
+        (resample-loop src (f64-vec-set dst i y) (fx+ i 1) n-dst n-src ratio cutoff gain))))
 
-  ;; Resample `src` from `src-sr` to `dst-sr` (exact copy when rates match).
+  ;; Resample impulse response `src` from `src-sr` to `dst-sr` preserving unity DC gain (exact copy when rates match).
   (def- resample-hrir ((src f64-vec) (src-sr i64) (dst-sr i64)) -> f64-vec
     (let ((n-src (f64-vec-len src)))
       (if (fx= src-sr dst-sr)
@@ -260,8 +262,9 @@
                    ((fx> n-dst 8192) 8192)
                    (t n-dst)))
                (ratio (f64/ (f64 src-sr) (f64 dst-sr)))
-               (cutoff (if (fx< dst-sr src-sr) (f64/ (f64 dst-sr) (f64 src-sr)) 1.0)))
-          (resample-loop src (f64-vec-make n-cl 0.0) 0 n-cl n-src ratio cutoff)))))
+               (cutoff (if (fx< dst-sr src-sr) (f64/ (f64 dst-sr) (f64 src-sr)) 1.0))
+               (gain (f64* ratio cutoff)))
+          (resample-loop src (f64-vec-make n-cl 0.0) 0 n-cl n-src ratio cutoff gain)))))
 
   ;; Copy `src` truncated or zero-padded to exact length `target-len`.
   (def- fit-len-loop ((src f64-vec) (dst !f64-vec) (i i64) (n-src i64) (target-len i64)) -> f64-vec

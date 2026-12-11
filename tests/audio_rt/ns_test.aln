@@ -104,10 +104,28 @@
          (f64= (f64- e3 e3) 0.0) (not (f64< e3 0.0))
          (not (null wf)) (wfilt-bounded-p wf 0 0.25))))
 
+;; True when every float in region vector `v` equals `0.0`.
+(def- all-zero-vf-p ((v (vec ev/Val)) (i i64)) -> bool
+  (if (fx>= i (len v))
+    t
+    (let ((x (match (at v i) ((ev/VF f) f) (_ 1.0))))
+      (and (f64= x 0.0) (all-zero-vf-p v (fx+ i 1))))))
+
+;; 4. Leading digital silence (`nfr == -1`) never pollutes `ns_winit` or pushes `ns_wfilt` outside `[min_g, 1.0]`.
+(def- t-ns-leading-silence () -> bool
+  (let* ((p (nns/w8-ns-program 16000 2 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (st1 (run-const-blks p st0 5 (const-blk 160 0.0 nil)))
+         (sl (sc/schedstate-slab st1))
+         (wf (ev/slab-get sl "ns_wfilt"))
+         (wi (ev/slab-get sl "ns_winit")))
+    (and (not (null wf)) (wfilt-bounded-p wf 0 0.089)
+         (not (null wi)) (all-zero-vf-p wi 0))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)) 1))
+  (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite) (t-ns-leading-silence)) 1))

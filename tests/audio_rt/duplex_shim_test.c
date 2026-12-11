@@ -430,6 +430,7 @@ static void test_aaudio_duplex_accounting_and_recovery(void) {
   mgr.ops.user = &close_cnt;
   mgr.ops.stop_and_close_stream = mock_pair_close;
   mgr.active_ctx = ctx;
+  mgr.active_ctx_owned = 1;
   mgr.active_in_stream = (void *)0x1111;
   mgr.active_out_stream = (void *)0x2222;
   assert(adsp_aa_duplex_manager_stop_pair(&mgr, 100000000ULL) == 0);
@@ -653,12 +654,105 @@ static void test_duplex_guard_pins(void) {
   printf("[PASS] test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12-counter TSan accounting)\n");
 }
 
+/* H3, M2, M5 regressions:
+ *  - H3: positive capture clock drift (+32 frames/callback from empty FIFO) triggers fifo_high_water drop!
+ *  - M2: non-disconnect negative read_nonblocking error (ADSP_AA_ERR_INVALID_STATE) triggers teardown_req + telemetry!
+ *  - M5: frames_rendered / min_callback_frames / max_callback_frames updated on both AA & CA duplex;
+ *        stack-owned adsp_aa_duplex_ctx (active_ctx_owned == 0) is NOT freed by stop_pair; prod_gate paused! */
+static void test_duplex_h3_m2_m5_regressions(void) {
+  struct adsp_kernel_vtable vt = make_spy_vt();
+  int ml = 0;
+  struct spy_slab *slab = (struct spy_slab *)adsp_slab_alloc(vt.slab_bytes(), vt.slab_align(), &ml);
+  assert(slab != NULL && vt.init(slab, 16000u) == 0);
+
+  float cb[1024], fb[1024], sb[1024];
+  struct adsp_spsc_fifo cf, ff, sf;
+  assert(adsp_fifo_init(&cf, cb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&ff, fb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&sf, sb, 1024u, 1u) == 0);
+
+  struct mock_aa_in mi;
+  memset(&mi, 0, sizeof(mi));
+  for (uint32_t i = 0u; i < 4096u; i++) mi.src[i] = 0.1f;
+
+  struct adsp_aa_input_ops iops = { &mi, mock_aa_read, mock_aa_xrun, mock_aa_frames_read };
+  struct adsp_shim_stats stats;
+  adsp_shim_stats_init(&stats);
+  struct adsp_aa_duplex_account acct;
+  memset(&acct, 0, sizeof(acct));
+
+  /* Stack-allocated ctx (caller-owned -> active_ctx_owned == 0!). */
+  struct adsp_aa_duplex_ctx stack_ctx;
+  assert(adsp_aa_duplex_ctx_init(&stack_ctx, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u,
+                                 (void *)0x3333, &iops, 256u, 32u, 180u,
+                                 &cf, &ff, &sf, &stats, &acct) == 0);
+  adsp_gate_open(&stack_ctx.gate);
+
+  float spk[256];
+  /* H3: Start from EMPTY cap_fifo; feed 160 capture frames per 128-frame output callback (+32 frames/cb drift). */
+  for (int k = 0; k < 10; k++) {
+    mi.avail += 160u;
+    assert(adsp_aa_duplex_data_callback(&stack_ctx, spk, (k == 0) ? 64 : 128) == ADSP_AA_CONTINUE);
+  }
+  assert(acct.dropped_frames > 0u);
+  /* M5 stats range check on AAudio duplex. */
+  assert(stats.frames_rendered == 64u + 9u * 128u);
+  assert(stats.min_callback_frames == 64u);
+  assert(stats.max_callback_frames == 128u);
+
+  /* M2: Non-disconnect negative error (ADSP_AA_ERR_INVALID_STATE) must set teardown_req, gap, capture_read_errors! */
+  struct overread_hal err_hal = { ADSP_AA_ERR_INVALID_STATE, 0, 0u };
+  stack_ctx.in_ops.user = &err_hal;
+  stack_ctx.in_ops.read_nonblocking = overread_fn;
+  assert(adsp_aa_duplex_data_callback(&stack_ctx, spk, 128) == ADSP_AA_STOP);
+  assert(__atomic_load_n(&stack_ctx.teardown_req, __ATOMIC_ACQUIRE) == 1u);
+  assert(acct.capture_read_errors == 1u);
+
+  /* M5: stop_pair pauses prod_gate and does NOT free stack-owned active_ctx when active_ctx_owned == 0! */
+  int close_cnt = 0;
+  struct adsp_aa_duplex_manager mgr;
+  memset(&mgr, 0, sizeof(mgr));
+  mgr.ops.user = &close_cnt;
+  mgr.ops.stop_and_close_stream = mock_pair_close;
+  mgr.active_ctx = &stack_ctx;
+  mgr.active_ctx_owned = 0;
+  mgr.active_in_stream = (void *)0x3333;
+  mgr.active_out_stream = (void *)0x4444;
+  assert(adsp_aa_duplex_manager_stop_pair(&mgr, 100000000ULL) == 0);
+  assert(close_cnt == 2 && mgr.active_ctx == NULL);
+  assert(adsp_producer_try_enter(&mgr.prod_gate) == 0);
+
+  /* M5: CoreAudio duplex updates frames_rendered, min_callback_frames, and max_callback_frames. */
+  adsp_shim_stats_init(&stats);
+  struct adsp_ca_duplex_stats dstats;
+  memset(&dstats, 0, sizeof(dstats));
+  struct mock_ca_cap cap = { 0, 0u };
+  struct adsp_ca_duplex_ctx ca_ctx;
+  adsp_fifo_reset(&ff); adsp_fifo_reset(&sf);
+  assert(adsp_ca_duplex_ctx_init(&ca_ctx, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u,
+                                 mock_ca_pull, &cap, &ff, &sf, &stats, &dstats) == 0);
+  adsp_gate_open(&ca_ctx.gate);
+  struct adsp_ca_buffer b0 = { 1u, 256u * 4u, spk };
+  struct adsp_ca_buffer_list list = { 1u, &b0 };
+  struct adsp_ca_timestamp ts = { 0.0, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  uint32_t flags = 0u;
+  assert(adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts, 64u, &list) == ADSP_CA_OK);
+  ts.sample_time = 64.0;
+  assert(adsp_ca_duplex_render_callback(&ca_ctx, &flags, &ts, 192u, &list) == ADSP_CA_OK);
+  assert(stats.frames_rendered == 256u && stats.min_callback_frames == 64u && stats.max_callback_frames == 192u);
+  adsp_ca_duplex_ctx_destroy(&ca_ctx);
+
+  adsp_slab_free(slab, vt.slab_bytes(), ml);
+  printf("[PASS] test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)\n");
+}
+
 int main(void) {
   test_spsc_fifo_stress();
   test_coreaudio_duplex();
   test_aaudio_duplex_accounting_and_recovery();
   test_aaudio_duplex_hardening();
   test_duplex_guard_pins();
+  test_duplex_h3_m2_m5_regressions();
   printf("ALL DUPLEX SHIM TESTS PASSED!\n");
   return 0;
 }

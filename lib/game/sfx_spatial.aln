@@ -31,71 +31,84 @@
   ;; Pi in f64.
   (def- pi64 () -> f64 3.1415926535897932384626433832795)
 
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def- finite64-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
   ;; Absolute value in f64.
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-  ;; Clamp f64 x to [lo, hi].
+  ;; Maximum of two finite f64 values.
+  (def- fmax64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Clamp f64 x to [lo, hi], failing closed to `lo` on NaN.
   (def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
     (cond
+      ((not (f64= x x)) lo)
       ((f64< x lo) lo)
       ((f64> x hi) hi)
       (t x)))
 
-  ;; Pure f64 atan(u) on [-tan(pi/8), +tan(pi/8)].
-  (def- atan-small ((u f64)) -> f64
-    (let* ((u2 (f64* u u))
-           (p (f64+ -0.07692307692307693 (f64* u2 0.06666666666666667)))
-           (p (f64+ 0.09090909090909091 (f64* u2 p)))
-           (p (f64+ -0.1111111111111111 (f64* u2 p)))
-           (p (f64+ 0.14285714285714285 (f64* u2 p)))
-           (p (f64+ -0.2 (f64* u2 p)))
-           (p (f64+ 0.3333333333333333 (f64* u2 p)))
-           (p (f64- 1.0 (f64* u2 p))))
-      (f64* u p)))
+  ;; Find largest `360.0 * 2^k <= a` without overflowing `step * 2.0`.
+  (def- fmod360-scale ((a f64) (step f64)) -> f64
+    (if (f64> step (f64* a 0.5)) step (fmod360-scale a (f64* step 2.0))))
 
-  ;; Pure f64 atan2(y, x) in [-pi, +pi].
-  (def- atan2-f64 ((y f64) (x f64)) -> f64
-    (let* ((ax (fabs x)) (ay (fabs y)) (m (if (f64> ax ay) ax ay)))
-      (if (f64= m 0.0)
-        0.0
-        (let* ((mn (if (f64< ax ay) ax ay))
-               (t0 (f64/ mn m))
-               (hi (f64> t0 0.41421356237309503))
-               (u (if hi (f64/ (f64- t0 1.0) (f64+ t0 1.0)) t0))
-               (r0 (f64+ (if hi (f64* 0.25 (pi64)) 0.0) (atan-small u)))
-               (r1 (if (f64> ay ax) (f64- (f64* 0.5 (pi64)) r0) r0))
-               (r2 (if (f64< x 0.0) (f64- (pi64) r1) r1)))
-          (if (f64< y 0.0) (f64- 0.0 r2) r2)))))
+  ;; Binary long-division remainder of `r >= 0` modulo `360.0` down from `step = 360.0 * 2^k`.
+  (def- fmod360-reduce ((r f64) (step f64)) -> f64
+    (if (f64< step 360.0)
+      r
+      (let ((r1 (if (not (f64< r step)) (f64- r step) r)))
+        (fmod360-reduce r1 (f64* step 0.5)))))
+
+  ;; Wrap any finite angle in degrees into `[0.0, 360.0)` with zero `i64` overflow.
+  (def- wrap-az-360 ((az-deg f64)) -> f64
+    (let* ((a (fabs az-deg))
+           (r (if (f64< a 360.0) a (fmod360-reduce a (fmod360-scale a 360.0))))
+           (w (if (and (f64< az-deg 0.0) (f64> r 0.0)) (f64- 360.0 r) r)))
+      (if (or (f64< w 0.0) (not (f64< w 360.0))) 0.0 w)))
 
   ;; Convert world-space source `(sx, sy, sz)` relative to listener `(lx, ly, lz)` with listener yaw `yaw-rad`
-  ;; (right-handed: +x front, +y left, +z up) into a validated `HrirDir`.
+  ;; (right-handed: +x front, +y left, +z up) into a validated finite `HrirDir`.
   (def world-to-hrtf-dir ((sx f64) (sy f64) (sz f64) (lx f64) (ly f64) (lz f64) (yaw-rad f64)) -> hs/HrirDir
-    (let* ((dx (f64- sx lx))
-           (dy (f64- sy ly))
-           (dz (f64- sz lz))
-           (cy (mp/cos yaw-rad))
-           (sy0 (mp/sin yaw-rad))
-           ;; Rotate world delta into listener local frame (front = +rx, left = +ry, up = +dz).
-           (rx (f64+ (f64* dx cy) (f64* dy sy0)))
-           (ry (f64- (f64* dy cy) (f64* dx sy0)))
-           (horiz (f64sqrt (f64+ (f64* rx rx) (f64* ry ry))))
-           (dist-raw (f64sqrt (f64+ (f64* horiz horiz) (f64* dz dz))))
-           (dist (if (f64< dist-raw 0.25) 0.25 dist-raw))
-           (rad2deg (f64/ 180.0 (pi64)))
-           (az-deg (f64* (atan2-f64 ry rx) rad2deg))
-           (el-deg (clamp64 (f64* (atan2-f64 dz horiz) rad2deg) -45.0 90.0)))
-      (hs/make-HrirDir az-deg el-deg dist)))
-
-  ;; True when x is finite (neither NaN nor +/-Inf).
-  (def- finite64-p ((x f64)) -> bool
-    (and (f64= x x) (f64< (if (f64< x 0.0) (f64- 0.0 x) x) 1.0e300)))
+    (if (not (and (finite64-p sx) (finite64-p sy) (finite64-p sz)
+                  (finite64-p lx) (finite64-p ly) (finite64-p lz)
+                  (finite64-p yaw-rad)))
+      (hs/make-HrirDir 0.0 0.0 1.0)
+      (let* ((dx0 (f64- sx lx))
+             (dy0 (f64- sy ly))
+             (dz0 (f64- sz lz))
+             (ov (not (and (finite64-p dx0) (finite64-p dy0) (finite64-p dz0))))
+             (dx (if ov (f64- (f64* sx 0.25) (f64* lx 0.25)) dx0))
+             (dy (if ov (f64- (f64* sy 0.25) (f64* ly 0.25)) dy0))
+             (dz (if ov (f64- (f64* sz 0.25) (f64* lz 0.25)) dz0))
+             (s0 (fmax64 (fabs dx) (fmax64 (fabs dy) (fabs dz)))))
+        (if (or (not (finite64-p s0)) (f64= s0 0.0))
+          (hs/make-HrirDir 0.0 0.0 0.25)
+          (let* ((ux (f64/ dx s0))
+                 (uy (f64/ dy s0))
+                 (uz (f64/ dz s0))
+                 (cy0 (mp/cos yaw-rad))
+                 (sy0 (mp/sin yaw-rad))
+                 (rot-ok (and (finite64-p cy0) (finite64-p sy0)))
+                 (cy (if rot-ok cy0 1.0))
+                 (sy1 (if rot-ok sy0 0.0))
+                 ;; Rotate normalized delta into listener local frame (front = +rx, left = +ry, up = +uz).
+                 (rx (f64+ (f64* ux cy) (f64* uy sy1)))
+                 (ry (f64- (f64* uy cy) (f64* ux sy1)))
+                 (horiz (f64sqrt (f64+ (f64* rx rx) (f64* ry ry))))
+                 (norm (f64sqrt (f64+ (f64* horiz horiz) (f64* uz uz))))
+                 (dist-raw (f64* (if ov (f64* s0 4.0) s0) norm))
+                 (dist-fin (if (finite64-p dist-raw) dist-raw 1.0e308))
+                 (dist (if (f64< dist-fin 0.25) 0.25 dist-fin))
+                 (rad2deg (f64/ 180.0 (pi64)))
+                 (az-deg (f64* (hs/atan2-f64 ry rx) rad2deg))
+                 (el-deg (clamp64 (f64* (hs/atan2-f64 uz horiz) rad2deg) -45.0 90.0)))
+            (hs/make-HrirDir az-deg el-deg dist))))))
 
   ;; Quantize azimuth in degrees (`+90 = left`, `-90 = right`) to nearest discrete horizontal ring index `0 .. n-dirs - 1`.
   (def az-deg-to-ring-idx ((az-deg f64) (n-dirs i64)) -> i64
     (if (or (fx<= n-dirs 1) (not (finite64-p az-deg)))
       0
-      (let* ((wrapped (let ((w0 (f64- az-deg (f64* 360.0 (f64 (f64->int (f64/ az-deg 360.0)))))))
-                        (if (f64< w0 0.0) (f64+ w0 360.0) w0)))
+      (let* ((wrapped (wrap-az-360 az-deg))
              (step (f64/ 360.0 (f64 n-dirs)))
              (raw (f64->int (f64+ (f64/ wrapped step) 0.5)))
              (idx (mod raw n-dirs)))
