@@ -1075,7 +1075,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl, 
                                 ((Op =:= "l.store") orelse (Op =:= "l.storex"))) of
                                 true -> xa_air_opt_gvn_filter_store(Av, Op, xa_air_inst_args(Ins), Valtbl);
                                 false -> case al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs)) of
-                                    true -> xa_air_opt_gvn_filter_pure(Av);
+                                    true -> xa_air_opt_gvn_on_barrier(Op, Attrs, Av, Vctx1, Valtbl);
                                     false -> Av
                                 end
                             end
@@ -5865,7 +5865,7 @@ xa_air_opt_l_fn_pre(Fn0) ->
         true -> xa_air_opt_l_fn_core(F1);
         false -> F1
     end,
-    xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(F2))))).
+    xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2))))))).
 
 xa_air_opt_l_fn(Fn0) ->
     xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(Fn0)).

@@ -1148,7 +1148,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 				} else if ((!alTruthy(hi)) && (attrs == nil) && (alEqual(op, "l.store") || alEqual(op, "l.storex"))) {
 					return xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
 				} else if alTruthy(xaAirOptGvnBarrierP(op, attrs)) {
-					return xaAirOptGvnFilterPure(av)
+					return xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
 				} else {
 					return av
 				}
@@ -5599,7 +5599,7 @@ func xaAirOptLFnPre(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))
+	return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 func xaAirOptLFn(fn0 any) any {
