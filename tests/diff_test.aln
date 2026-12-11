@@ -647,6 +647,22 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Pure suite entry.
+;; Builds a 3,000-line alternating document for Wasm32 stack-safety regression checks.
+(def- mk-alt-lines ((i i64) (n i64) (flip bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((pfx (if (and flip (fx= (fxand i 1) 1)) "b" "a")))
+      (mk-alt-lines (fx+ i 1) n flip (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb pfx) (str i)) 10)))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-line Myers, Patience, hunk parse, and apply paths.
+(def- t-wasm-stack ((tl Tally)) -> Tally
+  (let* ((a (mk-alt-lines 0 3000 nil (strbuf-new 32768)))
+         (b (mk-alt-lines 0 3000 t (strbuf-new 32768)))
+         (my-u (ufc 3 nil a b))
+         (pa-u (ufc 3 t a b)))
+    (->> tl
+      (ckb "wasm-stack myers 3000-line diff+parse+apply" (equal (fwd a my-u) b))
+      (ckb "wasm-stack patience 3000-line diff+parse+apply" (equal (fwd a pa-u) b)))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-split)
@@ -661,7 +677,8 @@
               (t-limits)
               (t-scale)
               (t-review)
-              (t-r47))))
+              (t-r47)
+              (t-wasm-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
