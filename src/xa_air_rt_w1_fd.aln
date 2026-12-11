@@ -380,9 +380,9 @@
   '(routine "rt_crc32c_raw" ((seed i64) (base i64) (len i64)) -> (i64)
      (attrs noguard)
      (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
-       (if (== f 0)
+       (if (or (== f 0) (== f 4))
          (set! f (call "rt_crc32c_hw" 0 0 -1)))
-       (if (== f 1)
+       (if (!= (and f 1) 0)
          (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
        (tailcall "rt_crc32c_sw" seed base len))))
 

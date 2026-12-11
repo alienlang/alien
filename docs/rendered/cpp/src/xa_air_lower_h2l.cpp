@@ -2765,6 +2765,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return "vec";
     } else if (al_equal(rtn, "rt_b_f64_vec_ref") ||
       al_equal(rtn, "rt_b_f32_vec_ref") ||
+      al_equal(rtn, "rt_ext_bytes_f32_dot_at") ||
+      al_equal(rtn, "rt_ext_bytes_f32_l2_at") ||
       al_equal(rtn, "rt_ffi_read_f64") ||
       al_equal(rtn, "rt_ffi_read_f32") ||
       al_equal(rtn, "rt_ffi_f64_dot_ptr") ||

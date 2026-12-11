@@ -1775,6 +1775,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_uq_ro_upd_idx(auto hn, auto argc) {
   if (al_equal(argc, int64_t{8}) && al_equal(hn, "f32-vec-dot-batch")) {
     return int64_t{7};
+  } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "ext-bytes-f32-dot-batch")) {
+    return int64_t{8};
   } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "u8-vec-png-unfilter-row")) {
     return int64_t{2};
   } else if ((al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) ||
@@ -2908,7 +2910,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             (al_equal(argc, int64_t{3}) &&
               al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
             (al_equal(argc, int64_t{4}) &&
-              al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
+              al_truthy(xa_str_in(
+                bhn,
+                "crc32c-u8-vec",
+                "crc32-ieee-u8-vec",
+                "adler32-update",
+                "ext-bytes-f32-dot-at",
+                "ext-bytes-f32-l2-at"
+              ))) ||
             (al_equal(argc, int64_t{5}) &&
               al_truthy(xa_str_in(
                 bhn,

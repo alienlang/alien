@@ -2031,6 +2031,8 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			return "vec"
 		} else if (alEqual(rtn, "rt_b_f64_vec_ref") ||
 			alEqual(rtn, "rt_b_f32_vec_ref") ||
+			alEqual(rtn, "rt_ext_bytes_f32_dot_at") ||
+			alEqual(rtn, "rt_ext_bytes_f32_l2_at") ||
 			alEqual(rtn, "rt_ffi_read_f64") ||
 			alEqual(rtn, "rt_ffi_read_f32") ||
 			alEqual(rtn, "rt_ffi_f64_dot_ptr") ||

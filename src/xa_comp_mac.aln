@@ -652,6 +652,9 @@
     ((equal name "ext-bytes-eq") (list 2 "rt_ext_bytes_eq" "rt_clo_ext_bytes_eq"))
     ((equal name "ext-bytes-eq-str-at") (list 3 "rt_ext_bytes_eq_str_at" "rt_clo_ext_bytes_eq_str_at"))
     ((equal name "ext-bytes-cmp-str-range") (list 4 "rt_ext_bytes_cmp_str_range" "rt_clo_ext_bytes_cmp_str_range"))
+    ((equal name "ext-bytes-f32-dot-at") (list 4 "rt_ext_bytes_f32_dot_at" "rt_clo_ext_bytes_f32_dot_at"))
+    ((equal name "ext-bytes-f32-l2-at") (list 4 "rt_ext_bytes_f32_l2_at" "rt_clo_ext_bytes_f32_l2_at"))
+    ((equal name "ext-bytes-f32-dot-batch") (list 9 "rt_b_ext_bytes_f32_dot_batch" "rt_clo_ext_bytes_f32_dot_batch"))
     (t nil)))
 
 ;; Builtin table partition (`fx*`): tagged fixnum arithmetic, comparisons, and bitwise ops.
@@ -2574,7 +2577,7 @@
                         (xa-str-in hname "f64+" "f64-" "f64*" "f64/"
                           "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64" "ffi-read-f32"))
                    (and (equal argc 3) (xa-str-in hname "ffi-f64-dot-ptr" "f64-vec-dot-sel"))
-                   (and (equal argc 4) (equal hname "f64-vec-mask-dot"))
+                   (and (equal argc 4) (xa-str-in hname "f64-vec-mask-dot" "ext-bytes-f32-dot-at" "ext-bytes-f32-l2-at"))
                    (and (equal argc 5) (equal hname "f32-vec-dot-at")))
                "f64")
               ((or (and (equal argc 1) (equal hname "f64-vec-from-list"))
@@ -2583,6 +2586,7 @@
                    (and (equal argc 3) (xa-str-in hname "f64-vec-axpy" "f64-vec-set" "f64-vec-mul-add1" "ffi-read-f64-vec-into!" "fd-mmap-read-f64-vec" "bytes-to-f64-vec"))
                    (and (equal argc 5) (equal hname "f64-vec-scatter-add"))
                    (and (equal argc 8) (equal hname "f32-vec-dot-batch"))
+                   (and (equal argc 9) (equal hname "ext-bytes-f32-dot-batch"))
                    (and (equal argc 7) (xa-str-in hname "f32-vec-dot-rows" "f64-beam-merge"))
                    (and (equal argc 10) (xa-str-in hname "f32-beam-step" "f32-beam-search"))
                    (and (equal argc 6) (xa-str-in hname "u8-vec-hamming-rows" "u8-vec-adc-rows"))

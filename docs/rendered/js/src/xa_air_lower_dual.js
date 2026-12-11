@@ -1067,14 +1067,20 @@ function xaAirLDualFreshOpP(bn) {
                           (
                             al_equal(bn, "f32-vec-sum") ||
                             (
-                              al_equal(bn, "__xa_raw_f64_ref") ||
+                              al_equal(bn, "ext-bytes-f32-dot-at") ||
                               (
-                                al_equal(bn, "bits->f64") ||
+                                al_equal(bn, "ext-bytes-f32-l2-at") ||
                                 (
-                                  al_equal(bn, "bytes-f64-at") ||
+                                  al_equal(bn, "__xa_raw_f64_ref") ||
                                   (
-                                    al_equal(bn, "ffi-read-f64") ||
-                                    (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                    al_equal(bn, "bits->f64") ||
+                                    (
+                                      al_equal(bn, "bytes-f64-at") ||
+                                      (
+                                        al_equal(bn, "ffi-read-f64") ||
+                                        (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                      )
+                                    )
                                   )
                                 )
                               )

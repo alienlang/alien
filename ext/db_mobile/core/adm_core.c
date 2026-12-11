@@ -3280,22 +3280,47 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     size_t rlen = 0u;
     AdmMvCur cur;
 
-    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] */
+    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] (reusing already-read manifest slots from open classification). */
     uint64_t seal_cut_lsn = 0u;
     uint64_t seal_durable_frontier = 0u;
     uint16_t slot0_r1 = 0u, slot1_r1 = 0u;
     {
-        uint8_t *s0 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
-        uint8_t *s1 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
-        if (s0 == NULL || s1 == NULL) {
+        uint8_t *s0 = h->cached_m0;
+        size_t n0 = h->cached_m0_len;
+        h->cached_m0 = NULL;
+        h->cached_m0_len = 0u;
+        if (s0 != NULL && n0 > ADM_ADMN_SLOT_BYTES) {
             free(s0);
-            free(s1);
-            st = ADM_ERR_CAPACITY_EXCEEDED;
-            goto fail_open;
+            s0 = NULL;
+            n0 = 0u;
         }
-        size_t n0 = 0u, n1 = 0u;
-        (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0, ADM_ADMN_SLOT_BYTES, &n0);
-        (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1, ADM_ADMN_SLOT_BYTES, &n1);
+        uint8_t *s1 = h->cached_m1;
+        size_t n1 = h->cached_m1_len;
+        h->cached_m1 = NULL;
+        h->cached_m1_len = 0u;
+        if (s1 != NULL && n1 > ADM_ADMN_SLOT_BYTES) {
+            free(s1);
+            s1 = NULL;
+            n1 = 0u;
+        }
+        if (s0 == NULL) {
+            s0 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
+            if (s0 == NULL) {
+                free(s1);
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+                goto fail_open;
+            }
+            (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0, ADM_ADMN_SLOT_BYTES, &n0);
+        }
+        if (s1 == NULL) {
+            s1 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
+            if (s1 == NULL) {
+                free(s0);
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+                goto fail_open;
+            }
+            (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1, ADM_ADMN_SLOT_BYTES, &n1);
+        }
         bool any_sealed = seal_slot_is_sealed(s0, n0) || seal_slot_is_sealed(s1, n1);
         if (seal_cfg == NULL) {
             if (any_sealed) {
@@ -3379,6 +3404,9 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         }
     }
     st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+    /* Release the 140 KiB manifest-select request buffer immediately to trim open peak RSS. */
+    abuf_free(&body);
+    abuf_init(&body, 4096u);
     if (st != ADM_OK) {
         goto fail_open;
     }

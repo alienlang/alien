@@ -1127,40 +1127,43 @@ xa_uq_fresh_ro_p(Hn, Argc) ->
 xa_uq_ro_upd_idx(Hn, Argc) ->
     case ((Argc =:= 8) andalso (Hn =:= "f32-vec-dot-batch")) of
         true -> 7;
-        false -> case ((Argc =:= 9) andalso (Hn =:= "u8-vec-png-unfilter-row")) of
-            true -> 2;
-            false -> case (((Argc =:= 8) andalso (Hn =:= "u8-vec-byte-op")) orelse
-                ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) of
-                true -> 1;
-                false -> case (((Argc =:= 8) andalso
-                        al_truthy(xa_str_in(Hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) orelse
-                    ((Argc =:= 7) andalso
-                        al_truthy(xa_str_in(
-                            Hn,
-                            "u8-vec-deinterleave",
-                            "u8-vec-interleave",
-                            "secret-slot-aead-seal-into",
-                            "secret-slot-aead-open-into",
-                            "i32-vec-argon2-fill-block",
-                            "i64-vec-jpeg-fdct8x8"
-                        ))) orelse
-                    ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
-                    ((Argc =:= 5) andalso al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) of
-                    true -> 0;
-                    false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
-                        true -> 6;
-                        false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
-                            true -> 5;
-                            false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
-                                ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
-                                ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
-                                ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
-                                ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
-                                ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
-                                true -> 0;
-                                false -> -1
+        false -> case ((Argc =:= 9) andalso (Hn =:= "ext-bytes-f32-dot-batch")) of
+            true -> 8;
+            false -> case ((Argc =:= 9) andalso (Hn =:= "u8-vec-png-unfilter-row")) of
+                true -> 2;
+                false -> case (((Argc =:= 8) andalso (Hn =:= "u8-vec-byte-op")) orelse
+                    ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) of
+                    true -> 1;
+                    false -> case (((Argc =:= 8) andalso
+                            al_truthy(xa_str_in(Hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) orelse
+                        ((Argc =:= 7) andalso
+                            al_truthy(xa_str_in(
+                                Hn,
+                                "u8-vec-deinterleave",
+                                "u8-vec-interleave",
+                                "secret-slot-aead-seal-into",
+                                "secret-slot-aead-open-into",
+                                "i32-vec-argon2-fill-block",
+                                "i64-vec-jpeg-fdct8x8"
+                            ))) orelse
+                        ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
+                        ((Argc =:= 5) andalso al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) of
+                        true -> 0;
+                        false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
+                            true -> 6;
+                            false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
+                                true -> 5;
+                                false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
+                                    ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
+                                    ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
+                                    ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
+                                    ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
+                                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
+                                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
+                                    ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
+                                    true -> 0;
+                                    false -> -1
+                                end
                             end
                         end
                     end
@@ -2042,7 +2045,14 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                     ((Argc =:= 3) andalso
                                                                         al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
                                                                     ((Argc =:= 4) andalso
-                                                                        al_truthy(xa_str_in(Bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) orelse
+                                                                        al_truthy(xa_str_in(
+                                                                            Bhn,
+                                                                            "crc32c-u8-vec",
+                                                                            "crc32-ieee-u8-vec",
+                                                                            "adler32-update",
+                                                                            "ext-bytes-f32-dot-at",
+                                                                            "ext-bytes-f32-l2-at"
+                                                                        ))) orelse
                                                                     ((Argc =:= 5) andalso
                                                                         al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) of
                                                                     true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);

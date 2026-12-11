@@ -1479,9 +1479,23 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				return m3
 			}
 		}()
-		m5 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "f32_vec")) { return alPut(m4, "has-f32v", true) }; return m4 }()
-		m6 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "f64_vec")) { return alPut(m5, "has-f64v", true) }; return m5 }()
-		m7 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "i32_vec")) { return alPut(m6, "has-i32v", true) }; return m6 }()
+		m5 := func() any { if (alTruthy(xaBeWasmStrHasP(nm, "f32_vec")) || alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32"))) { return alPut(m4, "has-f32v", true) }; return m4 }()
+		m6 := func() any {
+			if (alTruthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch"))) {
+				return alPut(m5, "has-f64v", true)
+			} else {
+				return m5
+			}
+		}()
+		m7 := func() any {
+			if (alTruthy(xaBeWasmStrHasP(nm, "i32_vec")) ||
+				alTruthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch"))) {
+				return alPut(m6, "has-i32v", true)
+			} else {
+				return m6
+			}
+		}()
 		m8 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "i64_vec")) { return alPut(m7, "has-i64v", true) }; return m7 }()
 		m9 := func() any { if (alTruthy(xaBeWasmStrHasP(nm, "u8_vec")) || alEqual(nm, "rt_b_bytes_from_tvec")) { return alPut(m8, "has-u8v", true) }; return m8 }()
 		m10 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "slice")) { return alPut(m9, "has-slice", true) }; return m9 }()

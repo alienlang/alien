@@ -789,6 +789,10 @@ function xaBeX64RtNogcP(rtName) {
       {
         return (al_equal(rtName, "rt_val_to_i64") || al_equal(rtName, "rt_val_to_raw_i64"));
       }
+      case 120n:
+      {
+        return al_equal(rtName, "rt_x64_detect_avx2_fma");
+      }
       default:
       {
         return null;
@@ -1416,6 +1420,14 @@ function xaBeX64RtFixedArity2(rtName) {
         return 1n;
       } else if ((al_equal(rtName, "rt_vref_f64s") || al_equal(rtName, "rt_vref_i64s"))) {
         return 2n;
+      } else {
+        return -1n;
+      }
+    }
+    case 120n:
+    {
+      if (al_equal(rtName, "rt_x64_detect_avx2_fma")) {
+        return 0n;
       } else {
         return -1n;
       }

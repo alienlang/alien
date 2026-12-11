@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 45 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3084,6 +3084,334 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     pxor_xx(int64_t{3}, int64_t{1}),
     pxor_xx(int64_t{3}, int64_t{7}),
     jmp(int64_t{4})
+  );
+}
+
+/// Emit 256-bit AVX2+VPCLMULQDQ (`len >= 128`, gated on bit 2 of `rt_has_sse42`) and 128-bit SSE4.2+PCLMULQDQ
+/// (`len >= 64`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
+/// Expects `rax` = zero-extended `~seed`, `rsi` = ptr, `rdx` = len, `r10` = `rt_has_sse42`; folds into `xmm3` and
+/// reduces those 16 bytes via two `crc32q` instructions before falling into `.Lrt_crc32c_hw_1w`.
+[[nodiscard]] AlVal xa_rt_crc32c_fast_onto(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    cmp_ri(int64_t{2}, int64_t{64}),
+    jcc("b", ".Lrt_crc32c_hw_1w"),
+    mov_rrip(int64_t{10}, "rt_has_sse42"),
+    cmp_ri(int64_t{2}, int64_t{128}),
+    jcc("b", ".Lrt_crc32c_hw_chk_sse"),
+    test_ri(int64_t{10}, int64_t{4}),
+    jcc("e", ".Lrt_crc32c_hw_chk_sse"),
+    vmovdqu_ym(int64_t{0}, int64_t{6}, int64_t{0}),
+    vmovdqu_ym(int64_t{1}, int64_t{6}, int64_t{32}),
+    vmovdqu_ym(int64_t{2}, int64_t{6}, int64_t{64}),
+    vmovdqu_ym(int64_t{3}, int64_t{6}, int64_t{96})
+  );
+  const auto a1 = xa_asm(
+    xa_r4x_vmovq_xr(a0, int64_t{4}, int64_t{0}),
+    vpxor_yyy(int64_t{0}, int64_t{0}, int64_t{4}),
+    add_ri(int64_t{6}, int64_t{128}),
+    sub_ri(int64_t{2}, int64_t{128}),
+    cmp_ri(int64_t{2}, int64_t{128}),
+    jcc("b", ".Lrt_crc32c_vp_f64")
+  );
+  const auto a2 = xa_asm(
+    xa_crcx_load_ymm_bcast(
+      a1,
+      int64_t{5},
+      int64_t{6},
+      int64_t{1771228834},
+      int64_t{221995154}
+    ),
+    label(".Lrt_crc32c_vp_lp")
+  );
+  const auto a3 = xa_asm(
+    xa_crcx_vfold2_mem(
+      xa_crcx_vfold2_mem(a2, int64_t{0}, int64_t{1}, int64_t{0}, int64_t{32}),
+      int64_t{2},
+      int64_t{3},
+      int64_t{64},
+      int64_t{96}
+    ),
+    add_ri(int64_t{6}, int64_t{128}),
+    sub_ri(int64_t{2}, int64_t{128}),
+    cmp_ri(int64_t{2}, int64_t{128}),
+    jcc("ae", ".Lrt_crc32c_vp_lp"),
+    label(".Lrt_crc32c_vp_f64")
+  );
+  const auto a4 = xa_crcx_load_ymm_bcast(
+    a3,
+    int64_t{5},
+    int64_t{6},
+    int64_t{1947135746},
+    int64_t{2655706616LL}
+  );
+  const auto a5 = xa_crcx_vpclmul(
+    xa_crcx_vpclmul(
+      xa_crcx_vpclmul(
+        xa_crcx_vpclmul(a4, int64_t{1}, int64_t{4}, int64_t{0}, int64_t{5}, int64_t{0}),
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{5},
+        int64_t{17}
+      ),
+      int64_t{1},
+      int64_t{6},
+      int64_t{1},
+      int64_t{5},
+      int64_t{0}
+    ),
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{5},
+    int64_t{17}
+  );
+  const auto a6 = xa_asm(
+    a5,
+    vpxor_yyy(int64_t{2}, int64_t{2}, int64_t{4}),
+    vpxor_yyy(int64_t{2}, int64_t{2}, int64_t{0}),
+    vpxor_yyy(int64_t{3}, int64_t{3}, int64_t{6}),
+    vpxor_yyy(int64_t{3}, int64_t{3}, int64_t{1})
+  );
+  const auto a7 = xa_crcx_load_ymm_bcast(
+    a6,
+    int64_t{5},
+    int64_t{6},
+    int64_t{5239383610LL},
+    int64_t{3125789326LL}
+  );
+  const auto a8 = xa_asm(
+    xa_crcx_vpclmul(
+      xa_crcx_vpclmul(a7, int64_t{1}, int64_t{4}, int64_t{2}, int64_t{5}, int64_t{0}),
+      int64_t{1},
+      int64_t{2},
+      int64_t{2},
+      int64_t{5},
+      int64_t{17}
+    ),
+    vpxor_yyy(int64_t{3}, int64_t{3}, int64_t{4}),
+    vpxor_yyy(int64_t{3}, int64_t{3}, int64_t{2}),
+    label(".Lrt_crc32c_vp_32"),
+    cmp_ri(int64_t{2}, int64_t{32}),
+    jcc("b", ".Lrt_crc32c_vp_16")
+  );
+  const auto a9 = xa_asm(
+    xa_crcx_vpxor_ym(
+      xa_asm(
+        xa_crcx_vpclmul(
+          xa_crcx_vpclmul(a8, int64_t{1}, int64_t{4}, int64_t{3}, int64_t{5}, int64_t{0}),
+          int64_t{1},
+          int64_t{3},
+          int64_t{3},
+          int64_t{5},
+          int64_t{17}
+        ),
+        vpxor_yyy(int64_t{3}, int64_t{3}, int64_t{4})
+      ),
+      int64_t{3},
+      int64_t{3},
+      int64_t{6},
+      int64_t{0}
+    ),
+    add_ri(int64_t{6}, int64_t{32}),
+    sub_ri(int64_t{2}, int64_t{32}),
+    jmp(".Lrt_crc32c_vp_32"),
+    label(".Lrt_crc32c_vp_16")
+  );
+  const auto a10 = xa_r4x_vex(
+    a9,
+    int64_t{3},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{57},
+    int64_t{3},
+    int64_t{0},
+    int64_t{1}
+  );
+  const auto a11 = xa_r4x_vex(
+    xa_r4x_vmovq_xr(
+      xa_asm(
+        xa_r4x_vmovq_xr(
+          xa_asm(a10, mov_ri(int64_t{9}, int64_t{4060876286LL})),
+          int64_t{6},
+          int64_t{9}
+        ),
+        mov_ri(int64_t{9}, int64_t{5583670230LL})
+      ),
+      int64_t{7},
+      int64_t{9}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{6},
+    int64_t{108},
+    int64_t{6},
+    int64_t{7},
+    int64_t{-1}
+  );
+  const auto a12 = xa_crcx_vpclmul(
+    xa_crcx_vpclmul(a11, int64_t{0}, int64_t{4}, int64_t{3}, int64_t{6}, int64_t{0}),
+    int64_t{0},
+    int64_t{3},
+    int64_t{3},
+    int64_t{6},
+    int64_t{17}
+  );
+  const auto a13 = xa_asm(
+    xa_r4x_vex(
+      xa_r4x_vex(
+        a12,
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{3},
+        int64_t{239},
+        int64_t{3},
+        int64_t{4},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{0},
+      int64_t{3},
+      int64_t{239},
+      int64_t{3},
+      int64_t{0},
+      int64_t{-1}
+    ),
+    vzeroupper(),
+    jmp(".Lrt_crc32c_hw_fin16"),
+    label(".Lrt_crc32c_hw_chk_sse"),
+    test_ri(int64_t{10}, int64_t{2}),
+    jcc("e", ".Lrt_crc32c_hw_1w"),
+    movdqu_xm(int64_t{0}, int64_t{6}, int64_t{0}),
+    movdqu_xm(int64_t{1}, int64_t{6}, int64_t{16}),
+    movdqu_xm(int64_t{2}, int64_t{6}, int64_t{32}),
+    movdqu_xm(int64_t{3}, int64_t{6}, int64_t{48}),
+    movq_xr(int64_t{4}, int64_t{0}),
+    pxor_xx(int64_t{0}, int64_t{4}),
+    add_ri(int64_t{6}, int64_t{64}),
+    sub_ri(int64_t{2}, int64_t{64}),
+    cmp_ri(int64_t{2}, int64_t{64}),
+    jcc("b", ".Lrt_crc32c_sse_f32")
+  );
+  const auto a14 = xa_asm(
+    xa_crcx_load_xmm_q(
+      a13,
+      int64_t{5},
+      int64_t{6},
+      int64_t{1947135746},
+      int64_t{2655706616LL}
+    ),
+    label(".Lrt_crc32c_sse_lp")
+  );
+  const auto a15 = xa_crcx_sse_fold_mem(
+    xa_crcx_sse_fold_mem(
+      xa_crcx_sse_fold_mem(
+        xa_crcx_sse_fold_mem(a14, int64_t{0}, int64_t{5}, int64_t{0}),
+        int64_t{1},
+        int64_t{5},
+        int64_t{16}
+      ),
+      int64_t{2},
+      int64_t{5},
+      int64_t{32}
+    ),
+    int64_t{3},
+    int64_t{5},
+    int64_t{48}
+  );
+  const auto a16 = xa_crcx_load_xmm_q(
+    xa_asm(
+      a15,
+      add_ri(int64_t{6}, int64_t{64}),
+      sub_ri(int64_t{2}, int64_t{64}),
+      cmp_ri(int64_t{2}, int64_t{64}),
+      jcc("ae", ".Lrt_crc32c_sse_lp"),
+      label(".Lrt_crc32c_sse_f32")
+    ),
+    int64_t{5},
+    int64_t{7},
+    int64_t{5239383610LL},
+    int64_t{3125789326LL}
+  );
+  const auto a17 = xa_crcx_pclmul(
+    xa_crcx_pclmul(
+      xa_asm(a16, movdqa_xx(int64_t{4}, int64_t{0})),
+      int64_t{0},
+      int64_t{5},
+      int64_t{0}
+    ),
+    int64_t{4},
+    int64_t{5},
+    int64_t{17}
+  );
+  const auto a18 = xa_crcx_pclmul(
+    xa_crcx_pclmul(
+      xa_asm(a17, movdqa_xx(int64_t{7}, int64_t{1})),
+      int64_t{1},
+      int64_t{5},
+      int64_t{0}
+    ),
+    int64_t{7},
+    int64_t{5},
+    int64_t{17}
+  );
+  const auto a19 = xa_crcx_load_xmm_q(
+    xa_asm(
+      a18,
+      pxor_xx(int64_t{2}, int64_t{0}),
+      pxor_xx(int64_t{2}, int64_t{4}),
+      pxor_xx(int64_t{3}, int64_t{1}),
+      pxor_xx(int64_t{3}, int64_t{7})
+    ),
+    int64_t{6},
+    int64_t{7},
+    int64_t{4060876286LL},
+    int64_t{5583670230LL}
+  );
+  const auto a20 = xa_crcx_pclmul(
+    xa_crcx_pclmul(
+      xa_asm(a19, movdqa_xx(int64_t{4}, int64_t{2})),
+      int64_t{2},
+      int64_t{6},
+      int64_t{0}
+    ),
+    int64_t{4},
+    int64_t{6},
+    int64_t{17}
+  );
+  const auto a21 = xa_asm(
+    a20,
+    pxor_xx(int64_t{3}, int64_t{2}),
+    pxor_xx(int64_t{3}, int64_t{4}),
+    label(".Lrt_crc32c_hw_fin16"),
+    movq_rx(int64_t{10}, int64_t{3})
+  );
+  const auto a22 = xa_asm(
+    xa_r4x_sse_imm(a21, int64_t{115}, int64_t{3}, int64_t{3}, int64_t{8}),
+    movq_rx(int64_t{11}, int64_t{3}),
+    xor_rr(int64_t{0}, int64_t{0})
+  );
+  return xa_r4x_raw(
+    a22,
+    al_list(
+      int64_t{242},
+      int64_t{73},
+      int64_t{15},
+      int64_t{56},
+      int64_t{241},
+      int64_t{194},
+      int64_t{242},
+      int64_t{73},
+      int64_t{15},
+      int64_t{56},
+      int64_t{241},
+      int64_t{195}
+    )
   );
 }
 
