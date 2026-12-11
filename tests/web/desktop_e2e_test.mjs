@@ -4058,9 +4058,70 @@ async function testWaveV21BShellWmClipStore() {
   // M3: Failed uninstall (unknown app) must NOT terminate existing worker; valid uninstall terminates AFTER kernel ok!
   const badUn = shim2.v2Shell.uninstallStoreApp('org.alien.nonexistent');
   assert.equal(badUn.ok, false); assert.equal(terminated, false, 'failed uninstall must not terminate workers');
+
+  // Lock-fence via triggerSak must fence fsSync & v2Shell (terminating live store worker) and allow verified relaunch after unlock!
+  const fsEpochBeforeSak = shim2.fsSync.authEpoch;
+  shim2.triggerSak(1);
+  assert.ok(shim2.fsSync.authEpoch > fsEpochBeforeSak, 'triggerSak must advance fsSync.authEpoch via onLockFence');
+  assert.equal(terminated, true, 'triggerSak must call v2Shell.onLockFence() and terminate live Store Worker');
+  assert.equal(shim2.v2Shell.storeWorkers.size, 0);
+
+  // Unlock and verify relaunchAndBootStoreApp checks SHA-256 BEFORE launching worker and passes computed digest to finalize!
+  const tUnlock2 = Math.max(2500, (k2._lastNowMs || 2500) + 100);
+  assert.equal(shim2.unlockWithFixture('alien-demo-unlock', tUnlock2).lock_state, 1);
+  const calcWasmBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_calc.wasm'));
+  const expectedSha = instRes.report.wasm_sha256;
+  const mockTok = { token_id: 99, wasm_sha256: expectedSha, boot_id: 1, session_fence_gen: 2, reg_rev: 2, dom: 65, endpoint_gen: 2 };
+  const origRelaunch = shim2.v2Shell.relaunchStoreApp.bind(shim2.v2Shell);
+  const origExecCtrl = shim2.v2Shell._execCtrl.bind(shim2.v2Shell);
+  shim2.v2Shell.relaunchStoreApp = () => ({ ok: true, launch_token: mockTok });
+  let finalizedArgs = null;
+  shim2.v2Shell._execCtrl = (op, args, extra) => {
+    if (op === 'ui_store_relaunch' && args[0] === 'finalize') { finalizedArgs = args; return { ok: true, published: true }; }
+    return origExecCtrl(op, args, extra);
+  };
+  shim2.v2Shell.storeWasmCache.clear();
+  let badLaunchRan = false;
+  const tamperedWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const badRel = await shim2.v2Shell.relaunchAndBootStoreApp('org.alien.calc', {
+    loadAppWasmBytes: async () => tamperedWasm,
+    launchWorker: async () => { badLaunchRan = true; return { ok: true, worker: { terminate: () => {} } }; },
+  });
+  assert.equal(badRel.ok, false);
+  assert.equal(badRel.code, 'ERR_INTEGRITY', 'tampered relaunch wasm must fail closed with ERR_INTEGRITY');
+  assert.equal(badLaunchRan, false, 'launchWorker must NEVER execute on SHA-256 mismatch');
+
+  let terminated2 = false;
+  const goodRel = await shim2.v2Shell.relaunchAndBootStoreApp('org.alien.calc', {
+    loadAppWasmBytes: async () => calcWasmBytes,
+    launchWorker: async (_wb, tok) => ({ ok: true, token_id: tok.token_id, worker: { terminate: () => { terminated2 = true; } } }),
+  });
+  assert.equal(goodRel.ok, true, `valid relaunch must succeed: ${JSON.stringify(goodRel)}`);
+  assert.equal(finalizedArgs?.[2], expectedSha, 'finalize must receive measured SHA-256 of verified bytes');
+  shim2.v2Shell.relaunchStoreApp = origRelaunch;
+  shim2.v2Shell._execCtrl = origExecCtrl;
+
+  // Pending TCB consent modal must reject untrusted synthetic clicks and resolve(false) cleanly on onLockFence!
+  const fakeListeners = [];
+  const mkFakeEl = () => ({
+    hidden: true, className: '', textContent: '', firstChild: null, children: [],
+    appendChild(c) { this.children.push(c); if (!this.firstChild) this.firstChild = c; return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); this.firstChild = this.children[0] || null; },
+    addEventListener(ev, fn) { fakeListeners.push({ ev, fn, el: this }); },
+  });
+  const fakeDrawer = mkFakeEl();
+  const fakeDoc = { getElementById: (id) => (id === 'v2-shell-drawer' ? fakeDrawer : null), createElement: () => mkFakeEl() };
+  shim2.v2Shell.bindDom(fakeDoc);
+  const droppedBefore = shim2.input.droppedUntrusted;
+  const pendingP = shim2.v2Shell._promptStoreConfirm({ app_id: 'org.alien.calc', app_svn: 1 }, { reserved_dom: 66 });
+  for (const l of fakeListeners) l.fn({ isTrusted: false });
+  assert.ok(shim2.input.droppedUntrusted > droppedBefore, 'untrusted synthetic clicks on TCB consent buttons must be dropped');
+  shim2.v2Shell.onLockFence();
+  assert.equal(await pendingP, false, 'onLockFence must settle pending _promptStoreConfirm Promise to false');
+  assert.equal(terminated2, true, 'onLockFence must terminate relaunched Store Worker');
+
   const unRes = shim2.v2Shell.uninstallStoreApp('org.alien.calc');
   assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 65);
-  assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker after kernel ok');
 
   // R332: installPackageBytes with BOTH _dom bound AND explicit confirmFn must still call storePresent()!
   shim2.v2Shell._dom = { doc: {}, drawer: { hidden: true } };

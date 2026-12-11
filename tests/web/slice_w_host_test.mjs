@@ -1127,6 +1127,9 @@ test("native: schema lookups reject inherited Object.prototype keys", async () =
   const body = '{"constructor":"evil","text":"ok"}';
   eq((await N.dispatchNative(reg, `native.share\n${body}`, new G.ActivationPermit(), { userActivation: { isActive: true } })).status, -26);
   eq(shared, 0, "no OS side effect");
+  eq(N.scanFlatJson('{"text":"a\\u0000b"}'), null, "scanFlatJson rejects escaped NUL value");
+  eq(N.scanFlatJson('{"a\\u0000b":"ok"}'), null, "scanFlatJson rejects escaped NUL key");
+  eq(N.validateServiceBody("native.clipboard", '{"text":"hello\\u0000world"}'), null, "clipboard rejects escaped NUL");
 });
 
 test("measure: whitespace wrap, grapheme split of overlong tokens, ZWJ kept whole, no-wrap bounds, maxLines", () => {

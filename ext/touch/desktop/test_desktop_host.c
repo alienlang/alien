@@ -389,10 +389,15 @@ int main(int argc, char **argv) {
     need(am_desktop_host_init(h, AM_CAP_TIMER | AM_CAP_LOG | AM_CAP_HAPTIC | AM_CAP_NATIVE,
                               slab, slab_sz, &AM_SLAB_COMPACT, &cb, &tc) == AM_OK, "host init");
     need(am_desktop_host_load_bytecode(h, bc, bc_len) == AM_OK, "load bytecode");
+    need(am_desktop_host_send_viewport(h, 0, 200 * 16, 16U) == AM_ERR_INVALID, "zero-width viewport rejected");
+    need(am_desktop_host_send_viewport(h, -16, 200 * 16, 16U) == AM_ERR_INVALID, "negative viewport rejected");
     need(am_desktop_host_send_viewport(h, 320 * 16, 200 * 16, 16U) == AM_OK, "viewport");
     need(tc.measure_calls > 0U && tc.max_seen_font_size_q4 >= 16U && tc.max_seen_w_q4 > 4096,
          "AMMQ round decoded real font_size_q4 and max_w_q4");
     need(h->committed.has_tree && h->committed.root_id != 0U, "committed tree");
+    const AmDesktopNode *root_nd = am_desktop_find_node(&h->committed, h->committed.root_id);
+    need(root_nd != NULL && root_nd->w_q4 == 320 * 16 && root_nd->h_q4 == 200 * 16,
+         "viewport encoded non-zero w_q4 and h_q4 on wire");
     need(!h->input_quarantined && h->health == AM_DESKTOP_OK, "post-viewport healthy");
 
     uint32_t tap_h = 0U;
@@ -410,8 +415,10 @@ int main(int argc, char **argv) {
     tc.tap_node_id = tap_id;
     tc.tap_handler = tap_h;
     tc.tap_epoch = h->committed.view_epoch;
+    uint32_t seq_before_tap = h->committed.frame_seq;
     need(am_desktop_host_send_tap(h, tap_id, tap_h, h->committed.view_epoch, 10U) == AM_OK, "tap 1");
     need(tc.reentrant_rc == AM_ERR_BUSY, "reentrant input blocked with AM_ERR_BUSY");
+    need(h->committed.frame_seq > seq_before_tap, "tap encoded live view_epoch in arg3 and advanced frame_seq");
 
     need(am_desktop_render_rgba(&h->committed, 320U, 200U, 0x0F1117FFU, rgba1, 320U * 200U * 4U) == AM_OK,
          "render rgba1");
