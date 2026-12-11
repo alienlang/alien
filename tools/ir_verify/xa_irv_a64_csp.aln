@@ -521,6 +521,8 @@
         "rt_b_recv_stash_take" "rt_b_shm_ring_attach" "rt_sha256_blocks_shani" "rt_arena_unwind_to_depth" "rt_b_bytes_find_non_ascii"
         "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz" "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at"
         "rt_b_bytes_u32be_at" "rt_b_fxmulhi" "rt_b_i64_bit_raw" "rt_w1d_strbuf_writable" "rt_aead_hw_probe"
+        "rt_w1d_val_to_low_u64" "rt_b_u64_add_carry" "rt_b_u64_sub_borrow"
+        "rt_b_u64_eq" "rt_b_u64_lt" "rt_b_u64_le" "rt_b_u64_gt" "rt_b_u64_ge"
         "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
         "rt_ffi_find_json_special" "rt_ffi_skip_json_ws" "rt_ffi_span_eq" "rt_ffi_memeq" "rt_ffi_copy_at"
         "rt_ffi_memcpy" "rt_ffi_memset" "rt_ffi_read_u8" "rt_ffi_write_u8" "rt_ffi_read_i64_fx" "rt_ffi_read_i32"

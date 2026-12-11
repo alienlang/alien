@@ -433,7 +433,7 @@
         ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1) ("i64_popcnt" 1) ("i64_ctz" 1) ("i64_clz" 1)
         ("f64_fma" 3) ("f32_fma" 3) ("f16_bits_to_f32" 1) ("f32_to_f16_bits" 1)
         ("vecx_append" 2) ("vecx_push" 2) ("vecx_sub" 3)
-        ("vecx_take" 2) ("vecx_drop" 2) ("vecx_tail" 1)))))
+        ("vecx_take" 2) ("vecx_drop" 2) ("vecx_tail" 1))) (xa-air-rt-bclo-add-specs (xa-word-u64-bclo-specs))))
 
 ;; Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
 (def xa-air-rt-bclo-table ()
