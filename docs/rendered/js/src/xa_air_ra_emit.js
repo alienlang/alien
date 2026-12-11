@@ -578,10 +578,9 @@ function xaAirRaChkIvsLoop(ivs, locMap, target, countedP, kRoots, nGcSlots, save
 
 /**
  * Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
- * slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
- * `(param . source)` pairs), which shares the register by making that edge copy a self-move.
+ * slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
  */
-function xaAirRaChkBucketSorted(sortedIvs, prevIv, loc, adjM, errs) {
+function xaAirRaChkBucketSorted(sortedIvs, prevIv, loc, adjM, ccm, errs) {
   if ((sortedIvs === null)) {
     return errs;
   } else {
@@ -589,13 +588,15 @@ function xaAirRaChkBucketSorted(sortedIvs, prevIv, loc, adjM, errs) {
     if (((!(prevIv === null)) &&
       (al_vec_ref(cur, 2n) <= al_vec_ref(prevIv, 3n)) &&
       (!((al_vec_ref(cur, 2n) === al_vec_ref(prevIv, 3n)) &&
-        adjM.has(cons(al_vec_ref(cur, 0n), al_vec_ref(prevIv, 0n))))))) {
-      return xaAirRaChkBucketSorted(tail(sortedIvs), ((al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n)) ? cur : prevIv), loc, adjM, cons(
+        adjM.has(cons(al_vec_ref(cur, 0n), al_vec_ref(prevIv, 0n))))) &&
+      (!((!(ccm === null)) &&
+        (xaAirRaChkCls(al_vec_ref(cur, 0n), ccm) === xaAirRaChkCls(al_vec_ref(prevIv, 0n), ccm)))))) {
+      return xaAirRaChkBucketSorted(tail(sortedIvs), ((al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n)) ? cur : prevIv), loc, adjM, ccm, cons(
         ("overlap at loc " + (formatSexp(loc) + (" between vregs " + (al_str(al_vec_ref(prevIv, 0n)) + (" and " + al_str(al_vec_ref(cur, 0n))))))),
         errs
       ));
     } else {
-      return xaAirRaChkBucketSorted(tail(sortedIvs), (((prevIv === null) || (al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n))) ? cur : prevIv), loc, adjM, errs);
+      return xaAirRaChkBucketSorted(tail(sortedIvs), (((prevIv === null) || (al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n))) ? cur : prevIv), loc, adjM, ccm, errs);
     }
   }
 }
@@ -630,15 +631,15 @@ function xaAirRaChkAdjEcs(ecs, m) {
 }
 
 /** Runs non-overlap verification across every physical register and stack slot bucket. */
-function xaAirRaChkAllBuckets(keys, buckets, adjM, errs) {
+function xaAirRaChkAllBuckets(keys, buckets, adjM, ccm, errs) {
   if ((keys === null)) {
     return errs;
   } else {
     const loc = head(keys);
     const ivs = (buckets.get(loc) ?? null);
     const sorted = xaAirRaSort(ivs, sym("iv-start"));
-    const errs1 = xaAirRaChkBucketSorted(sorted, null, loc, adjM, errs);
-    return xaAirRaChkAllBuckets(tail(keys), buckets, adjM, errs1);
+    const errs1 = xaAirRaChkBucketSorted(sorted, null, loc, adjM, ccm, errs);
+    return xaAirRaChkAllBuckets(tail(keys), buckets, adjM, ccm, errs1);
   }
 }
 
@@ -1442,14 +1443,20 @@ function xaAirRaChkPreciseInsts(minsts, i, blkStart, live, occ, locMap, vrepM, t
             : (al_truthy(callP) ? callP : (al_truthy(cspP) ? cspP : al_bool((!((fl & 32n) === 0n)))))
         )
     );
-    const errs1 = (
+    const colocP = (
+      al_truthy(spP)
+        ? spP
+        : (al_truthy(callP) ? callP : (al_truthy(cspP) ? cspP : al_bool((!((fl & 32n) === 0n)))))
+    );
+    const errs1a = (
       (!al_truthy(specialP))
         ? errs
-        : (() => {
-          const __th_1 = errs;
-          const __th_2 = xaAirRaChkPreciseVids(mapKeys(live), dset, spP, callP, cspP, clobs, (al_truthy(cspP) ? (planM.get(ipos) ?? null) : null), locMap, vrepM, target, countedP, ipos, __th_1);
-          return xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, __th_2);
-        })()
+        : xaAirRaChkPreciseVids(mapKeys(live), dset, spP, callP, cspP, clobs, (al_truthy(cspP) ? (planM.get(ipos) ?? null) : null), locMap, vrepM, target, countedP, ipos, errs)
+    );
+    const errs1 = (
+      (!al_truthy(colocP))
+        ? errs1a
+        : xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a)
     );
     const errs2 = (() => {
       const __th_1 = errs1;
@@ -1758,7 +1765,7 @@ function xaAirRaCheckResultCore(mfn, target, res, pr) {
       ? cons("A64 counted GC area not 16-byte aligned", errs9)
       : errs9
   );
-  const errs11 = xaAirRaChkAllBuckets(mapKeys(buckets), buckets, xaAirRaChkAdjBlks(al_vec_ref(mfn, 3n), 0n, al_len(al_vec_ref(mfn, 3n)), new Map()), errs10);
+  const errs11 = xaAirRaChkAllBuckets(mapKeys(buckets), buckets, xaAirRaChkAdjBlks(al_vec_ref(mfn, 3n), 0n, al_len(al_vec_ref(mfn, 3n)), new Map()), xaAirRaChkCcRoots(mfn, order), errs10);
   const errs12 = xaAirRaChkMovesFlags(xaAirRaResMoves(res), xaAirRaIvinfoFlagRanges(ivinfo), errs11);
   const errs13 = xaAirRaChkFlagClobs(xaAirRaIvinfoFlagClobs(ivinfo), errs12);
   const mvMap = xaAirRaChkIndexMoves(xaAirRaResMoves(res), new Map());

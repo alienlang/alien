@@ -1012,6 +1012,16 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         true -> al_car(al_cdr(al_cdr(Wt2)));
         false -> nil
     end,
+    Wt5 = case ((is_list(Wt2) andalso Wt2 =/= []) andalso
+        al_pairp(al_cdr(Wt2)) andalso
+        al_pairp(al_cdr(al_cdr(Wt2)))) of
+        true -> al_cdr(al_cdr(al_cdr(Wt2)));
+        false -> nil
+    end,
+    PtwFacts = case (is_list(Wt5) andalso Wt5 =/= []) of
+        true -> al_car(Wt5);
+        false -> nil
+    end,
     M0 = xa_cmod_upd(
         Cmodw,
         ':code',
@@ -1050,7 +1060,7 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         true -> nil;
         false -> al_cons(xa_cmod_xcmfuns(M0), TopFn)
     end,
-    Res = xa_air_m4b_par_fused_chunk_loop(
+    Res = xa_air_m4b_par_fused_chunk_loop_ex(
         ChunkHfuncs,
         DataKinds,
         FnLblMap,
@@ -1066,7 +1076,8 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         #{},
         nil,
         Pctx,
-        KdCtx
+        KdCtx,
+        PtwFacts
     ),
     Mf = al_nth(0, Res),
     Csst = al_nth(1, Res),
@@ -1609,7 +1620,11 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     UChunks = xa_air_lpt_partition(UWeighted, Nchunks),
     KUser = xa_list_len(UChunks),
     Target = xa_air_ra_target_x64(),
-    Wopts = [PreJitP, Prof, BcloTbl, Target, KdCtx],
+    PtwFacts = case al_null(al_car(LSp)) of
+        true -> nil;
+        false -> al_cons(xa_be_x64_compute_nogc_fns(al_car(LSp)), xa_be_x64_compute_nhr_fns(al_car(LSp)))
+    end,
+    Wopts = [PreJitP, Prof, BcloTbl, Target, KdCtx, PtwFacts],
     case al_truthy(PreJitP) of
         true ->
             UTasks = xa_air_m4b_mk_hfn_tasks(

@@ -4369,6 +4369,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (al_truthy(one_use_p) &&
       (n >= int64_t{10}) &&
       (((c == int64_t{118}) && (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64"))) ||
+        ((c == int64_t{102}) && al_equal(op, "l.fix.word.t0")) ||
         ((c == int64_t{105}) && al_equal(op, "l.i64.to.ptr")) ||
         ((c == int64_t{112}) && al_equal(op, "l.ptr.to.i64")))) {
       return int64_t{4};
@@ -4425,7 +4426,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (al_equal(op, "l.i64.to.ptr") ||
       al_equal(op, "l.ptr.to.i64") ||
       al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.val.from.i64")));
+      al_equal(op, "l.val.from.i64") ||
+      al_equal(op, "l.fix.word.t0")));
 }
 
 /// Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
