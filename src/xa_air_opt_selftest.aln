@@ -1927,7 +1927,8 @@
         (xa-air-opt-st-check (xa-air-opt-st-w10b-join-loop-p) "w10b-join-loop-fix")
         (xa-air-opt-st-check (xa-air-opt-st-w10b-bad-backedge-p) "w10b-bad-backedge-kept")
         (xa-air-opt-st-check (xa-air-opt-st-w10b-swap-params-p) "w10b-swap-params-kept")
-        (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")))
+        (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")
+        (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()
