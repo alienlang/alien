@@ -3445,9 +3445,12 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
 pub fn xa_air_l_def_fn_attrs(def_item: Val, retcnt: Val) -> Val {
     let tag = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
     let fast = (pairp(tag) && al_eq(head(tag), sym("fp-contract-fast")));
-    let lo = (if al_truthy(&(fast)) { tail(tag) } else { tag });
+    let lo1 = (if al_truthy(&(fast)) { tail(tag) } else { tag });
+    let sz = (pairp(lo1) && al_eq(head(lo1), sym("size")));
+    let lo = (if al_truthy(&(sz)) { tail(lo1) } else { lo1 });
     let a0 = (if al_eq(lo, sym("no-vec")) { vec!["loop-opt", "no-loop-vec"] } else { (if al_eq(lo, sym("acr-preempt")) { vec!["loop-opt", "acr-preempt"] } else { (if (!lo.is_none()) { vec!["loop-opt"] } else { None }) }) });
-    let a = (if al_truthy(&(fast)) { cons("fp-contract-fast", a0) } else { a0 });
+    let a1 = (if al_truthy(&(sz)) { cons("opt-size", a0) } else { a0 });
+    let a = (if al_truthy(&(fast)) { cons("fp-contract-fast", a1) } else { a1 });
     if (retcnt < 0) {
         cons("var-results", a)
     } else {

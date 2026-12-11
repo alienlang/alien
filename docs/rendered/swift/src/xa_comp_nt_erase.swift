@@ -736,7 +736,8 @@ func xaNteStage(_ mod1c: Any?, _ mres0: Any?, _ o2: Any?, _ preDone: Any?, _ def
     let st = (tt == nil ? nil : tt.1.0)
     if xaNteNeededP(st) == nil {
         let mod1pre = (o2 != nil ? xaO2PrecheckModWith(mod1c, mres0) : mod1c)
-        let mod1t = (o2 != nil ? nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre)
+        let mod1t0 = (o2 != nil ? nth(0, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre)
+        let mod1t = (o2 == "size" ? xaCmodSetO2(mod1t0, ("size", xaCmodXcmo2(mod1t0).1)) : mod1t0)
         return xaInferTypesModCore(mod1t, !(preDone != nil), true, deferGtyp)
     } else {
         let notc = (xaNthSafe(6, xaCmodCflags(mod1c))) != nil
@@ -744,7 +745,8 @@ func xaNteStage(_ mod1c: Any?, _ mres0: Any?, _ o2: Any?, _ preDone: Any?, _ def
         let _d = xaNteAssertDone(mode)
         let mres1 = (o2 != nil ? xaO2MresBuild(xaCmodXcmfunord(mode), xaCmodXcmfuns(mode), nil) : nil)
         let mod1pre = (o2 != nil ? xaO2PrecheckModWith(mode, mres1) : mode)
-        let mod1t = (o2 != nil ? nth(0, xaO2TransformModMresOpts(mod1pre, mres1, true)) : mod1pre)
+        let mod1t0 = (o2 != nil ? nth(0, xaO2TransformModMresOpts(mod1pre, mres1, true)) : mod1pre)
+        let mod1t = (o2 == "size" ? xaCmodSetO2(mod1t0, ("size", xaCmodXcmo2(mod1t0).1)) : mod1t0)
         let tr = xaInferTypesModCore(mod1t, nil, true, nil)
         return (xaNteAssertDone(tr.0), tr.1)
     }

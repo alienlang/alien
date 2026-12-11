@@ -269,6 +269,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
     if (not (xa_air_rt_simd_fact(rtn) is None)):
         return xa_air_rt_simd_fact(rtn)
     elif (al_equal(rtn, "rt_b_f64") or
+        al_equal(rtn, "rt_b_f64_i64") or
         al_equal(rtn, "rt_b_f64_add") or
         al_equal(rtn, "rt_b_f64_sub") or
         al_equal(rtn, "rt_b_f64_mul") or
@@ -911,7 +912,7 @@ def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
                         else a1
                     )
                     return cons(a2, None)
-                elif (al_equal(rtn, "rt_b_f64") or al_equal(rtn, "rt_b_f64_to_str")):
+                elif (al_equal(rtn, "rt_b_f64") or al_equal(rtn, "rt_b_f64_i64") or al_equal(rtn, "rt_b_f64_to_str")):
                     if al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "fix")):
                         return cons(xa_air_opt_attrs_set(attrs, "k1", "fix"), None)
                     else:
@@ -2574,7 +2575,8 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
         compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")
-        max_insts = (10 if al_truthy(compact_p) else ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180)))
+        size_p = (compact_p if al_truthy(compact_p) else xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))
+        max_insts = (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2595,13 +2597,14 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                         if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, None, xa_air_fn_name(fn)))
                         else None
                     )
-                    if (al_len(insts) <= (10 if al_truthy(compact_p) else (20 if al_truthy(pure_p) else 40)))
+                    if (al_len(insts) <= (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else (120 if al_truthy(pure_p) else 40))))
                     else None
                 )
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
                 else None
             )
-        elif ((nb >= 2) and
+        elif ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))) and
+            (nb >= 2) and
             (nrets <= 4) and
             al_truthy((
                 al_bool((nb <= 3))
@@ -3979,7 +3982,7 @@ def xa_air_opt_h_inline_mod(hmod):
                     xa_air_w13b_promote_mod(
                         xa_air_ipa_ret_sroa(
                             xa_air_opt_h_inline_leaf_loops_fns(
-                                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                                xa_air_ipa_spec_fixnum(xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds)),
                                 data_kinds
                             ),
                             data_kinds

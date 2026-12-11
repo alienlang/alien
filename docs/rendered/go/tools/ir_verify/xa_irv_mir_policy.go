@@ -660,6 +660,7 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 				alEqual(lbl, "rt_f64_box_slow") ||
 				alEqual(lbl, "rt_f64_to_str_raw") ||
 				alEqual(lbl, "rt_f64_unbox") ||
+				alEqual(lbl, "rt_f64_from_i64_u") ||
 				alEqual(lbl, "rt_fma_soft_f64") ||
 				alEqual(lbl, "rt_fma_soft_f32") ||
 				alEqual(lbl, "rt_fmsub_soft_f64") ||
@@ -1362,6 +1363,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_f64_vecp") ||
 			alEqual(nm, "rt_b_f32_vecp") ||
 			alEqual(nm, "rt_b_f64") ||
+			alEqual(nm, "rt_b_f64_i64") ||
 			alEqual(nm, "rt_b_f64_to_int") ||
 			alEqual(nm, "rt_b_f64_to_str") ||
 			alEqual(nm, "rt_b_f64_sqrt") ||
@@ -2172,6 +2174,7 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_w1d_i64_to_val") ||
 		alEqual(tgt, "rt_w1d_val_to_low_u64") ||
 		alEqual(tgt, "rt_f64_unbox") ||
+		alEqual(tgt, "rt_f64_from_i64_u") ||
 		alEqual(tgt, "rt_i64_to_val") ||
 		alEqual(tgt, "rt_u64_to_val") ||
 		alEqual(tgt, "rt_val_to_i64") ||
@@ -2378,6 +2381,7 @@ func xavAmirRtValArgN(tgt string) int64 {
 		alEqual(tgt, "rt_w1d_val_to_low_u64") ||
 		alEqual(tgt, "rt_neg") ||
 		alEqual(tgt, "rt_f64_unbox") ||
+		alEqual(tgt, "rt_f64_from_i64_u") ||
 		alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_fbip_reverse")) {

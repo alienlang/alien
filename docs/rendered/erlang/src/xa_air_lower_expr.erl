@@ -3918,9 +3918,14 @@ xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
         false -> nil
     end,
     Fast = ((is_list(Tag) andalso Tag =/= []) andalso (al_car(Tag) =:= 'fp-contract-fast')),
-    Lo = case al_truthy(Fast) of
+    Lo1 = case al_truthy(Fast) of
         true -> al_cdr(Tag);
         false -> Tag
+    end,
+    Sz = ((is_list(Lo1) andalso Lo1 =/= []) andalso (al_car(Lo1) =:= size)),
+    Lo = case al_truthy(Sz) of
+        true -> al_cdr(Lo1);
+        false -> Lo1
     end,
     A0 = case (Lo =:= 'no-vec') of
         true -> ["loop-opt", "no-loop-vec"];
@@ -3932,9 +3937,13 @@ xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
             end
         end
     end,
-    A = case al_truthy(Fast) of
-        true -> al_cons("fp-contract-fast", A0);
+    A1 = case al_truthy(Sz) of
+        true -> al_cons("opt-size", A0);
         false -> A0
+    end,
+    A = case al_truthy(Fast) of
+        true -> al_cons("fp-contract-fast", A1);
+        false -> A1
     end,
     case (Retcnt < 0) of
         true -> al_cons("var-results", A);

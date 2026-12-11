@@ -368,6 +368,60 @@ func xaAirRtPalFfiStringsAndCleanup() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_ffi_cbytes_to_val",
+			[]any{[]any{alSym("p"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("or"), []any{alSym("<"), alSym("n"), 0}, []any{alSym(">"), alSym("n"), 1073741824}},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("n"), 0},
+				[]any{alSym("tailcall"), "rt_str_alloc", 0},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("p"), 0},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_str_alloc", alSym("n")}},
+					[]any{
+						alSym("dst"),
+						alSym("i64"),
+						[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}, 16},
+					},
+				},
+				[]any{
+					alSym("memcpy"),
+					[]any{alSym("i64->ptr"), alSym("dst")},
+					[]any{alSym("i64->ptr"), alSym("p")},
+					alSym("n"),
+				},
+				[]any{alSym("ret"), alSym("s")},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_ffi_val_to_cstr_buf",
 			[]any{[]any{alSym("v"), alSym("val")}},
 			alSym("->"),

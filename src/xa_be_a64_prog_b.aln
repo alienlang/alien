@@ -1635,6 +1635,10 @@
       (xa-be-a64-tramp-init-gc-slots (fx+ i 1) m
         (xa-be-a64-emit-store-off-onto 'x 16 29 off 17 acc)))))
 
+;; Compute stack-relative source offset for one AArch64 classified sub-slot `(cls . slot)`.
+(def- xa-be-a64-tramp-sub-src-off (pair base frame-sz)
+  (if (equal (car pair) "gpr") (fx+ base (fx+ 160 (fx* (cdr pair) 8))) (fx+ frame-sz (cdr pair))))
+
 ;; Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
 (def xa-be-a64-tramp-marshal-args-cls (params cls-list base frame-sz acc)
   (if (or (null params) (null cls-list))
@@ -1647,6 +1651,7 @@
            (slot (nth 2 e))
            (slot-off (fx- -16 (fx* idx 8)))
            (src-off (cond
+                      ((equal cls "cbytes") 0)
                       ((equal cls "gpr") (fx+ base (fx+ 160 (fx* slot 8))))
                       ((equal cls "fpr") (fx+ base (fx+ 224 (fx* slot 8))))
                       (t (fx+ frame-sz slot)))))
@@ -1728,6 +1733,18 @@
              (cdr cls-list)
              base
              frame-sz)))
+        ((equal fty "c-bytes")
+         (let ((p-off (xa-be-a64-tramp-sub-src-off (nth 2 e) base frame-sz))
+               (l-off (xa-be-a64-tramp-sub-src-off (nth 3 e) base frame-sz)))
+           (->> acc
+             (xa-be-a64-emit-load-off-onto 'x 0 31 p-off 17)
+             (xa-be-a64-emit-load-off-onto 'x 1 31 l-off 17)
+             (cons (list 'bl "rt_ffi_cbytes_to_val"))
+             (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+             (xa-be-a64-tramp-marshal-args-cls (cdr params)
+               (cdr cls-list)
+               base
+               frame-sz))))
         (t (error (cat "xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " (str fty))))))))
 
 ;; Reload marshaled Alien `val`s from counted GC slots into `x0..x7` (and `[x28 + 512..]` if >8 args).
@@ -1831,8 +1848,8 @@
           (cons (list 'lbl done)))))))
 
 ;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-;; with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
-(def xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)
+;; with explicit `lse-p`, `:on-error` sentinel `on-err`, and optional outlined TC helpers (`out-p`).
+(def xa-be-a64-emit-c-tramp-core-lse-err-opt (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err out-p)
   (let* ((m (xa-list-len params))
          (cls-list (xa-be-a64-classify-args params tgt-desc 0))
          (gc-bytes (xa-be-a64-align-up (fx* (fx+ m 3) 8) 16))
@@ -1870,7 +1887,7 @@
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)))
          ;; 3. Save reentrant TC state, clear ffi-last-err (keeping rt_lib_err_active balanced), increment ffi-depth
          (a7 (->> a6
-               (xa-be-a64-tramp-save-tc-loop tc-specs base)
+               (xa-be-a64-tramp-save-tc-opt tc-specs base out-p)
                (xa-be-a64-tramp-clear-err-onto lib-p lse-p (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
                (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                (cons (list 'add-i 16 16 1))
@@ -1933,7 +1950,7 @@
          (a11 (->> a10
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))
-                (xa-be-a64-tramp-restore-tc-loop tc-specs base)
+                (xa-be-a64-tramp-rest-tc-opt tc-specs base out-p)
                 (xa-be-a64-tramp-clear-err-onto lib-p lse-p (cat ".Ltramp_clrx_" c-sym) (cat ".Ltramp_retrx_" c-sym))
                 (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
                 (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
@@ -1962,7 +1979,7 @@
                 (cons (list 'bl "rt_arena_unwind_to_depth"))
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))
-                (xa-be-a64-tramp-restore-tc-loop tc-specs base)
+                (xa-be-a64-tramp-rest-tc-opt tc-specs base out-p)
                 (cons (list 'movz 16 1 0))
                 (xa-be-a64-emit-store-off-onto 'x 16 28 70048 17)
                 (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
@@ -1982,6 +1999,10 @@
                 (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                 (cons (list 'ret)))))
     (reverse a15)))
+
+;; Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
+(def xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)
+  (xa-be-a64-emit-c-tramp-core-lse-err-opt c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err nil))
 
 ;; Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
 (def xa-be-a64-emit-c-tramp-core-lse (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p)
@@ -2513,14 +2534,18 @@
   (let ((lse-p (and (not (null tgt-desc)) (or (equal (xa-tgt-os tgt-desc) "darwin") (equal (xa-tgt-os tgt-desc) "ios-sim")))))
     (xa-be-a64-emit-c-tramp-core-lse c-sym alien-fn params ret-ty lib-p tgt-desc lse-p)))
 
-;; Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
-(def xa-be-a64-emit-export-c-tramp-lbl-opts-lse (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p lse-p)
+;; Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+(def xa-be-a64-emit-export-c-tramp-lbl-opts-lse-out (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p lse-p out-p)
   (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
          (alien-fn (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl))))
          (params (xa-ffi-exp-params export-decl))
          (ret-ty (xa-ffi-exp-ret export-decl))
          (on-err (xa-ffi-exp-on-error export-decl)))
-    (xa-be-a64-emit-c-tramp-core-lse-err c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)))
+    (xa-be-a64-emit-c-tramp-core-lse-err-opt c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err out-p)))
+
+;; Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+(def xa-be-a64-emit-export-c-tramp-lbl-opts-lse (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p lse-p)
+  (xa-be-a64-emit-export-c-tramp-lbl-opts-lse-out export-decl lib-pfx tgt-desc alien-fn-lbl lib-p lse-p nil))
 
 ;; Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 (def xa-be-a64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p)
@@ -2559,8 +2584,8 @@
 (def xa-be-a64-emit-export-c-tramp (export-decl lib-pfx tgt-desc)
   (xa-be-a64-emit-export-c-tramp-lbl export-decl lib-pfx tgt-desc (str (xa-ffi-exp-alien-fn export-decl))))
 
-;; Emit the 5 C-ABI library lifecycle wrapper symbols plus rt_lib_run_init_on_tc (x18 preserved, zero svc).
-(def xa-be-a64-emit-lib-lifecycle-wrappers (lib-pfx)
+;; Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+(def xa-be-a64-emit-lib-lifecycle-wrappers-opt (lib-pfx eb-p)
   (let* ((pfx (if (stringp lib-pfx) lib-pfx ""))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
                        (xa-be-a64-tramp-reg-pairs 19 28 48 nil)))
@@ -2622,21 +2647,29 @@
         (list 'lbl (cat pfx "alien_lib_shutdown"))
         (list 'b "rt_lib_shutdown")
         (list 'lbl (cat pfx "alien_last_error"))
-        (list 'b "rt_lib_last_error")
-        (list 'lbl (cat pfx "alien_ext_bytes_registry_init"))       (list 'b "rt_lib_ext_bytes_registry_init")
-        (list 'lbl (cat pfx "alien_ext_bytes_bind_registry"))       (list 'b "rt_lib_ext_bytes_bind_registry")
-        (list 'lbl (cat pfx "alien_ext_bytes_disable_host_reg"))    (list 'b "rt_lib_ext_bytes_disable_host_reg")
-        (list 'lbl (cat pfx "alien_ext_bytes_set_va_cap"))          (list 'b "rt_lib_ext_bytes_set_va_cap")
-        (list 'lbl (cat pfx "alien_ext_bytes_va_reserve"))          (list 'b "rt_lib_ext_bytes_va_reserve")
-        (list 'lbl (cat pfx "alien_ext_bytes_va_release"))          (list 'b "rt_lib_ext_bytes_va_release")
-        (list 'lbl (cat pfx "alien_ext_bytes_va_quarantine_raw"))   (list 'b "rt_lib_ext_bytes_va_quarantine_raw")
-        (list 'lbl (cat pfx "alien_ext_bytes_register"))            (list 'b "rt_lib_ext_bytes_register")
-        (list 'lbl (cat pfx "alien_ext_bytes_pin"))                 (list 'b "rt_lib_ext_bytes_pin")
-        (list 'lbl (cat pfx "alien_ext_bytes_unpin"))               (list 'b "rt_lib_ext_bytes_unpin")
-        (list 'lbl (cat pfx "alien_ext_bytes_revoke"))              (list 'b "rt_lib_ext_bytes_revoke")
-        (list 'lbl (cat pfx "alien_ext_bytes_force_revoke_tag"))    (list 'b "rt_lib_ext_bytes_force_revoke_tag")
-        (list 'lbl (cat pfx "alien_ext_bytes_force_revoke_thread")) (list 'b "rt_lib_ext_bytes_force_revoke_thread"))
-      (reverse a1))))
+        (list 'b "rt_lib_last_error"))
+      (xa-append-fast
+        (if eb-p
+          (list
+            (list 'lbl (cat pfx "alien_ext_bytes_registry_init"))       (list 'b "rt_lib_ext_bytes_registry_init")
+            (list 'lbl (cat pfx "alien_ext_bytes_bind_registry"))       (list 'b "rt_lib_ext_bytes_bind_registry")
+            (list 'lbl (cat pfx "alien_ext_bytes_disable_host_reg"))    (list 'b "rt_lib_ext_bytes_disable_host_reg")
+            (list 'lbl (cat pfx "alien_ext_bytes_set_va_cap"))          (list 'b "rt_lib_ext_bytes_set_va_cap")
+            (list 'lbl (cat pfx "alien_ext_bytes_va_reserve"))          (list 'b "rt_lib_ext_bytes_va_reserve")
+            (list 'lbl (cat pfx "alien_ext_bytes_va_release"))          (list 'b "rt_lib_ext_bytes_va_release")
+            (list 'lbl (cat pfx "alien_ext_bytes_va_quarantine_raw"))   (list 'b "rt_lib_ext_bytes_va_quarantine_raw")
+            (list 'lbl (cat pfx "alien_ext_bytes_register"))            (list 'b "rt_lib_ext_bytes_register")
+            (list 'lbl (cat pfx "alien_ext_bytes_pin"))                 (list 'b "rt_lib_ext_bytes_pin")
+            (list 'lbl (cat pfx "alien_ext_bytes_unpin"))               (list 'b "rt_lib_ext_bytes_unpin")
+            (list 'lbl (cat pfx "alien_ext_bytes_revoke"))              (list 'b "rt_lib_ext_bytes_revoke")
+            (list 'lbl (cat pfx "alien_ext_bytes_force_revoke_tag"))    (list 'b "rt_lib_ext_bytes_force_revoke_tag")
+            (list 'lbl (cat pfx "alien_ext_bytes_force_revoke_thread")) (list 'b "rt_lib_ext_bytes_force_revoke_thread"))
+          nil)
+        (reverse a1)))))
+
+;; Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+(def xa-be-a64-emit-lib-lifecycle-wrappers (lib-pfx)
+  (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx t))
 
 ;; Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
 ;; pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs

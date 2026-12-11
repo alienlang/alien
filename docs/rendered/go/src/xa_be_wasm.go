@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4638,21 +4638,6 @@ func xaBeWasmFfiZero(ty any, acc any) any {
 	return xaBeWasmFfiErrVal(ty, 0, acc)
 }
 
-// Convert each export parameter into a val stored in frame slot i.
-func xaBeWasmExpParams(ps any, i any, fx_2 any, mc any, acc any) any {
-	if (ps == nil) {
-		return acc
-	} else {
-		return xaBeWasmExpParams(
-			alTail(ps),
-			alWrap((i + 1)),
-			fx_2,
-			mc,
-			xaBeWasmSlotPut(i, xaBeWasmFfiIn(alTail(alHead(ps)), mc, xaObjWasmLocalGet(i, nil)), fx_2, acc),
-		)
-	}
-}
-
 // Push frame slots 0..n-1.
 func xaBeWasmPushSlots(i any, n any, fx_2 any, acc any) any {
 	if (i >= n) {
@@ -4672,11 +4657,12 @@ func xaBeWasmGenExport(d any, mc any) any {
 	ret := xaFfiExpRet(d)
 	np := xaListLen(ps)
 	pvts := xaBeWasmFfiPvts(ps, nil)
+	nwp := xaListLen(pvts)
 	rvt := func() any { if alEqual(alStr(ret), "void") { return nil }; return xaBeWasmFfiVt(ret) }()
 	info := xaBeWasmFnInfo(afn, mc)
 	_ = func() any { if (info == nil) { return func() any { panic(alCat("xa-be-wasm: export-c target not found: ", alStr(afn))) }() }; return true }()
-	fx_2 := alPut(xaBeWasmGenFx(np, func() any { if (np > 0) { return np }; return 1 }()), "has-hnd", true)
-	sv := alWrap((np + 13))
+	fx_2 := alPut(xaBeWasmGenFx(nwp, func() any { if (np > 0) { return np }; return 1 }()), "has-hnd", true)
+	sv := alWrap((nwp + 13))
 	bt := func() any { if (rvt == nil) { return 64 }; return rvt }()
 	call := func() any {
 		a := xaObjWasmCall(nth(0, info), xaBeWasmPushSlots(0, np, fx_2, nil))
@@ -4707,15 +4693,6 @@ func xaBeWasmGenExport(d any, mc any) any {
 		func() any { if (rvt == nil) { return nil }; return []any{rvt} }(),
 		xaAppendFast(xaBeWasmGenLocals(), xaBeWasmStateLocals()),
 		a0,
-	}
-}
-
-// Wasm valtypes of FFI parameters.
-func xaBeWasmFfiPvts(ps any, acc any) any {
-	if (ps == nil) {
-		return reverse(acc)
-	} else {
-		return xaBeWasmFfiPvts(alTail(ps), alCons(xaBeWasmFfiVt(alTail(alHead(ps))), acc))
 	}
 }
 
@@ -5543,7 +5520,8 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	lmod2 := xaBeWasmSpecF64Mod(lmod2a, cmod, td)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod2, cmod)
-	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
+	bcloFlbls0 := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
+	bcloFlbls := func() any { if alTruthy(xaBeWasmExpsHasTyP(exps, "c-bytes")) { return alCons("rt_ffi_cbytes_to_val", bcloFlbls0) }; return bcloFlbls0 }()
 	caps0 := xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls)
 	rtBuilt := xaBeWasmBuildRt(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0)
 	rfns := nth(0, rtBuilt)
@@ -5609,12 +5587,9 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 			return mc0
 		}
 	}()
-	nogc0 := xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))
-	mc0c := alPut(alPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
-		xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
-		nogc0,
-		xaBeWasmO(mc0b, "no-tail-call"),
-	))
+	allFns := xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
+	nogc0 := xaBeWasmNogcSet(allFns)
+	mc0c := alPut(alPut(alPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")))
 	stubSpecs := xaBeWasmStubSpecs()
 	r0 := xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
 	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0), true)

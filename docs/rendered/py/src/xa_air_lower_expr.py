@@ -3111,9 +3111,12 @@ def xa_air_l_lower_def(def_item, st):
 def xa_air_l_def_fn_attrs(def_item, retcnt):
     tag = (nth(14, def_item) if (xa_list_len(def_item) > 14) else None)
     fast = (pairp(tag) and al_eq(head(tag), sym("fp-contract-fast")))
-    lo = (tail(tag) if al_truthy(fast) else tag)
+    lo1 = (tail(tag) if al_truthy(fast) else tag)
+    sz = (pairp(lo1) and al_eq(head(lo1), sym("size")))
+    lo = (tail(lo1) if al_truthy(sz) else lo1)
     a0 = (["loop-opt", "no-loop-vec"] if al_eq(lo, sym("no-vec")) else (["loop-opt", "acr-preempt"] if al_eq(lo, sym("acr-preempt")) else (["loop-opt"] if (not (lo is None)) else None)))
-    a = (cons("fp-contract-fast", a0) if al_truthy(fast) else a0)
+    a1 = (cons("opt-size", a0) if al_truthy(sz) else a0)
+    a = (cons("fp-contract-fast", a1) if al_truthy(fast) else a1)
     if (retcnt < 0):
         return cons("var-results", a)
     else:

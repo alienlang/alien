@@ -6001,6 +6001,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         al_equal(rt_name, "rt_i64_to_val") ||
                         al_equal(rt_name, "rt_b_vec_ref") ||
                         al_equal(rt_name, "rt_b_f64") ||
+                        al_equal(rt_name, "rt_b_f64_i64") ||
+                        al_equal(rt_name, "rt_f64_from_i64_u") ||
                         al_equal(rt_name, "rt_b_f64_add") ||
                         al_equal(rt_name, "rt_b_f64_sub") ||
                         al_equal(rt_name, "rt_b_f64_mul") ||

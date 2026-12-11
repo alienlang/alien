@@ -123,7 +123,7 @@
                              "rt_ffi_val_to_i32" "rt_ffi_val_to_u32"
                              "rt_ffi_box_f64" "rt_ffi_val_to_f64" "rt_ffi_val_to_f32"
                              "rt_ffi_val_to_bool" "rt_ffi_bool_to_val"
-                             "rt_ffi_cstr_to_val" "rt_ffi_val_to_cstr_buf"
+                             "rt_ffi_cstr_to_val" "rt_ffi_cbytes_to_val" "rt_ffi_val_to_cstr_buf"
                              "rt_ffi_cleanup_unwind" "rt_ffi_cleanup_pop_one"
                              "rt_ffi_set_last_err" "rt_ffi_clear_last_err" "rt_ffi_set_last_err_val"))
                       (has-ffi-p (list "rt_ffi_cleanup_unwind"))
@@ -438,15 +438,20 @@
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
           (xa-obj-a64-compile-fns-nhr (cdr funcs) fn-lbl-map data-map ncmod ra-tgt nhr check-p (cons ir acc)))))))
 
-;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
-(def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
+;; Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
+(def xa-obj-a64-emit-tramps-indexed-loop (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p acc)
   (if (null exps)
-    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
+      (if out-p (xa-append-fast base (xa-be-a64-tramp-shared-helpers)) base))
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
-           (tir (xa-be-a64-emit-export-c-tramp-lbl-opts-lse d lib-pfx tgt-desc flbl lib-p lse-p)))
-      (xa-obj-a64-emit-tramps-indexed (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p
+           (tir (xa-be-a64-emit-export-c-tramp-lbl-opts-lse-out d lib-pfx tgt-desc flbl lib-p lse-p out-p)))
+      (xa-obj-a64-emit-tramps-indexed-loop (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p
         (cons (xa-be-a64-leaf-tramp d flbl idx tir) acc)))))
+
+;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+(def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
+  (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p (pairp exps) acc))
 
 ;; Preserve the general entry at call sites without matched AIR and MIR bodies.
 (def xa-obj-a64-emit-tramps-opts (exps lib-pfx tgt-desc fn-lbl-map lib-p acc)
@@ -1007,12 +1012,28 @@
          (t2 (xa-air-m4b-tramp-par-sb-ir-shaken t1 tc-r15-p android-p clone-p sblj-p uses-jit-p))
          (t2b (if (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" ref-m)) (xa-rt-crc32c-hw-onto t2) t2))
          (t2c (if (or uses-jit-p (xa-sb-has-p "rt_x64_detect_avx2_fma" ref-m)) (xa-rt-x64-detect-avx2-onto t2b) t2b))
-         (t3 (if (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" ref-m))
+         (t3 (if (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" ref-m) (xa-sb-has-p "rt_sha1_blocks_shani" ref-m))
                (xa-air-m4b-tramp-shani-only-ir t2c) t2c))
-         (tb0 (xa-append-fast (reverse t3) pswap-ir)))
+         (tb0 (xa-append-fast (reverse t3) pswap-ir))
+         (aead-p (and (not win64-p)
+                      (or uses-jit-p
+                          (xa-sb-has-p "rt_aead_hw_probe" ref-m)
+                          (xa-sb-has-p "rt_sha512_hw_probe" ref-m)
+                          (xa-sb-has-p "rt_pqc_hw_probe" ref-m)
+                          (xa-sb-has-p "rt_aead_aes128_ecb_hw" ref-m)
+                          (xa-sb-has-p "rt_aead_aes128_gcm_hw" ref-m)
+                          (xa-sb-has-p "rt_aead_aes256_gcm_hw" ref-m)
+                          (xa-sb-has-p "rt_aead_chacha20_avx2" ref-m)
+                          (xa-sb-has-p "rt_aead_aes256_gcm_siv_hw" ref-m)
+                          (xa-sb-has-p "rt_argon2_fill_block_avx2" ref-m))))
+         (tb1 (if aead-p (xa-append-fast tb0 (xa-rt-aead-x64-ir)) tb0))
+         (tb2 (if (and (not win64-p) (or uses-jit-p (xa-sb-has-p "rt_ecc_hw_probe" ref-m)))
+                (xa-append-fast tb1 (xa-rt-ecc-x64-ir)) tb1))
+         (tb3 (if (and (not win64-p) (or uses-jit-p (xa-sb-has-p "rt_modexp_hw_probe" ref-m)))
+                (xa-append-fast tb2 (xa-rt-modexp-x64-ir)) tb2)))
     (if (and (not win64-p) bmi2-p)
-      (xa-append-fast tb0 (xa-rt-ffi-bmi2-x64-ir))
-      tb0)))
+      (xa-append-fast tb3 (xa-rt-ffi-bmi2-x64-ir))
+      tb3)))
 
 ;; Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
 ;; inlined subroutines) when `td` carries a `-g` source description in slot 8.
@@ -1026,9 +1047,29 @@
              (extra (vec (cdr sp) (xa-cmod-xcmdbg cmod) (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil))))
         (xa-dwarf-obj-add-ext obj dbg extra)))))
 
+;; True when any runtime symbol name in `refs` belongs to the `ext-bytes` subsystem.
+(def- xa-obj-refs-use-eb-p (refs)
+  (if (null refs)
+    nil
+    (let ((s (car refs)))
+      (if (and (stringp s)
+               (or (and (fx>= (len s) 13) (equal (sub s 0 13) "rt_ext_bytes_"))
+                   (and (fx>= (len s) 17) (equal (sub s 0 17) "rt_ffi_ext_bytes_"))))
+        t
+        (xa-obj-refs-use-eb-p (cdr refs))))))
+
+;; True when `lmod` was compiled with `-Os` (`"opt-size"` stamped on its functions).
+(def- xa-obj-lmod-opt-size-p (lmod)
+  (let ((fns (xa-air-mod-funcs lmod)))
+    (and (pairp fns) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "opt-size"))))
+
+;; Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
+(def- xa-obj-life-names-opt (lib-pfx eb-p)
+  (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
+
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls) (!fs-ro !try)
+                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p) (!fs-ro !try)
   (let* ((_chk-chain (if (equal (xa-air-rt-target-chain "x86-64") (cons "static" (xa-air-rt-target-chain "x86-64-linux"))) nil (error "xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")))
          (hyb (xa-obj-x64-compile-rt-hybrid tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt))
          (cmod3 (nth 0 hyb))
@@ -1073,7 +1114,7 @@
          (rt-split (xa-rt-bss-split (xa-append-fast rt-base rt-pal) 0 49))
          (rt-bss-labels (cddr rt-split))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
-         (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) (list "main"))
+         (watch (xa-obj-str-set-loop (if lib-p (xa-obj-life-names-opt lib-pfx eb-p) (list "main"))
                   (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
          (_dup (xa-obj-x64-sdefs-check-dup rt-sdefs watch
                  (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map)))))
@@ -1088,7 +1129,7 @@
                                                (xa-obj-str-set-loop ext-syms0 (map)) nil)))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (if lib-p (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
          (bopts (list (cons 'lib-p lib-p)
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
@@ -1123,17 +1164,19 @@
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
          (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
+         (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil)))
+         (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
+                    (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
          (entry-ir (cond
-                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc))
+                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p))
                      (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
                      (t main-ir0)))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil
                     (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
          (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
          (extra-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2 lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls)))
-         (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil)))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
          (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts))))
@@ -1141,7 +1184,7 @@
              (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux"))
              (xa-air-m4b-tmpl-have-p))
       (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls)
+        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p)
       (let* ((rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode tgt-desc lmod1 extra-roots nil link-mode))
              (rt-mod (car rt-pr))
              (rt-lbl-map (cdr rt-pr))
@@ -1209,7 +1252,7 @@
              (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49))
              (rt-bss-labels (cddr rt-split))
              (ndata (xa-norm-insts (car rt-split)))
-             (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) (list "main"))
+             (watch (xa-obj-str-set-loop (if lib-p (xa-obj-life-names-opt lib-pfx eb-p) (list "main"))
                       (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
              (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
              (def-m (->> (put (map) "xa_bss_base" t)
@@ -1221,7 +1264,7 @@
              (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
              (exp-csyms (xa-obj-export-c-syms exps nil))
              (gdefs (if lib-p
-                      (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms)
+                      (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms)
                       (cons "main" exp-csyms)))
              (bopts (list (cons 'lib-p lib-p)
                           (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -1387,18 +1430,20 @@
                      (lib-p nil)
                      (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
+         (u-refs0 (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil))
+         (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
+                    (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
          (entry-ir (cond
-                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))
                      (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                      (t main-ir0)))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
-         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
          (extra-roots (xa-append-fast eb-roots
                         (xa-obj-a64-jit-roots uses-jit-p
                           (xa-obj-a64-darwin-main-roots apple-p lib-p
                             (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p nil ir-refs bclo-flbls)))))
-         (u-refs0 (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
          (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts)))
@@ -1465,7 +1510,7 @@
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
-                  (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms)
+                  (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms)
                   (cons "main" exp-csyms)))
          (watch (xa-obj-str-set-loop gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
@@ -1695,7 +1740,8 @@
          (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
-         (hmod (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
+         (hmod2 (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
+         (hmod (if (eq o2 'size) (xa-obj-add-fn-attr-mod hmod2 "opt-size") hmod2))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod nil hmod))
@@ -1941,6 +1987,7 @@
           ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
           ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
           ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
+          ((equal a "-Os") (xa-obj-cli-parse rest (put opts "o2" 'size)))
           ((equal a "--caps") (xa-obj-cli-parse (cdr rest) (put opts "caps" (car rest))))
           ((equal a "--no-typecheck") (xa-obj-cli-parse rest (put opts "tc" t)))
           ((equal a "--strict-types") (xa-obj-cli-parse rest (put opts "tc" 'strict)))
@@ -2078,7 +2125,7 @@
          (sdk (get opts "sdk-version"))
          (caps (get opts "caps"))
          (shk (not (null (get opts "shake"))))
-         (o2 (not (null (get opts "o2"))))
+         (o2 (get opts "o2"))
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
          ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.

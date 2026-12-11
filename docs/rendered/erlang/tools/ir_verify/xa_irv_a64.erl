@@ -5292,7 +5292,12 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                         {values, OkT2, MsgT2} = xav_a64_tier2_verify_mod(MirFns, Lmod, V2P),
                                                         case (not al_truthy(OkT2)) of
                                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR-T2] " ++ MsgT2), al_wrap((NfH + NfL)), Mf, Mi};
-                                                            false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
+                                                            false ->
+                                                                {values, OkGc, MsgGc} = xav_a64_gc_r14_verify_mod(MirFns, Lmod, Cfgm, xav_rt_strict_noalloc_set()),
+                                                                case (not al_truthy(OkGc)) of
+                                                                    true -> {values, nil, ("[" ++ Mode ++ " A64-MIR-GC] " ++ MsgGc), al_wrap((NfH + NfL)), Mf, Mi};
+                                                                    false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
+                                                                end
                                                         end
                                                 end
                                         end

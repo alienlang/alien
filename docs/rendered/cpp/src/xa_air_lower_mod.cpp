@@ -6250,12 +6250,13 @@ inline std::string al_string_downcase(std::string s) {
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 [[nodiscard]] AlVal xa_air_l_loop_opt_apply(auto sd, auto cmod) {
-  const auto lo = al_and(
+  const auto lo0 = al_and(
     xa_cmod_o2_p(cmod),
     [&]() -> AlVal {
       return al_if(al_truthy(xa_cmod_acr_preempt_p(cmod)), [&]() { return al_sym("acr-preempt"); }, [&]() { return true; });
     }
   );
+  const auto lo = al_if((al_truthy(lo0) && al_truthy(xa_cmod_opt_size_p(cmod))), [&]() { return al_cons(al_sym("size"), lo0); }, [&]() { return lo0; });
   const auto fast = al_equal(xa_cmod_fp_contract_key(cmod), "fp-contract=fast");
   if (al_truthy(lo) || al_truthy(fast)) {
     return al_cons(al_nth(int64_t{0}, sd), al_cons(xa_air_l_loop_opt_defs(

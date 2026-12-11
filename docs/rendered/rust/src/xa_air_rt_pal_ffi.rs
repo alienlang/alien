@@ -327,6 +327,47 @@ fn xa_air_rt_pal_ffi_strings_and_cleanup() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_ffi_cbytes_to_val",
+            vec![vec![sym("p"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("or"), vec![sym("<"), sym("n"), 0], vec![sym(">"), sym("n"), 1073741824]],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![sym("if"), vec![sym("=="), sym("n"), 0], vec![sym("tailcall"), "rt_str_alloc", 0]],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("p"), 0],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_null_ptr"]],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("s"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("n")]],
+                    vec![sym("dst"), sym("i64"), vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2], 16]]
+                ],
+                vec![sym("memcpy"), vec![sym("i64->ptr"), sym("dst")], vec![sym("i64->ptr"), sym("p")], sym("n")],
+                vec![sym("ret"), sym("s")]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_ffi_val_to_cstr_buf",
             vec![vec![sym("v"), sym("val")]],
             sym("->"),

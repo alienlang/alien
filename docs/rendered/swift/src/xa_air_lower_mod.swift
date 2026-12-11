@@ -4530,7 +4530,8 @@ func xaAirLScanCmod(_ cmod0: Any?, _ topFn: Any?, _ extSigs: Any?) -> Any? {
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 func xaAirLLoopOptApply(_ sd: Any?, _ cmod: Any?) -> Any? {
-    let lo = (xaCmodO2P(cmod) != nil && (xaCmodAcrPreemptP(cmod) != nil ? "acr-preempt" : true) != nil)
+    let lo0 = (xaCmodO2P(cmod) != nil && (xaCmodAcrPreemptP(cmod) != nil ? "acr-preempt" : true) != nil)
+    let lo = ((lo0 != nil && xaCmodOptSizeP(cmod) != nil) ? ("size", lo0) : lo0)
     let fast = xaCmodFpContractKey(cmod) == "fp-contract=fast"
     if (lo != nil || fast != nil) {
         return (nth(0, sd), (xaAirLLoopOptDefs(nth(1, sd), (fast != nil ? ("fp-contract-fast", lo) : lo), nil), sd.1.1))

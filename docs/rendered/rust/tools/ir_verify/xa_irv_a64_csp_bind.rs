@@ -1359,6 +1359,7 @@ fn xav_a64_csp_rt_val_ret_p(sym_2: Val) -> bool {
                 "rt_b_f32_vec_sum",
                 "rt_b_f32_vecp",
                 "rt_b_f64",
+                "rt_b_f64_i64",
                 "rt_b_f64_add",
                 "rt_b_f64_beam_merge",
                 "rt_b_f64_beam_pop",

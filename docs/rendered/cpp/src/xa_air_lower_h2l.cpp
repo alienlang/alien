@@ -2741,7 +2741,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(rtn, "rt_b_f64_fma") ||
       al_equal(rtn, "rt_b_f32_fma") ||
       al_equal(rtn, "rt_b_f64_sqrt") ||
-      al_equal(rtn, "rt_b_f64")) {
+      al_equal(rtn, "rt_b_f64") ||
+      al_equal(rtn, "rt_b_f64_i64")) {
       return "f64";
     } else if (al_equal(rtn, "rt_b_make_map") ||
       al_equal(rtn, "rt_b_map_put") ||

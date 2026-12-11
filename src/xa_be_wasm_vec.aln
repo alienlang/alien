@@ -1499,3 +1499,33 @@
       (t
        (let ((r (xa-be-wasm-op2 args 126 fx mc acc)))
          (list (xa-be-wasm-wrap dt (cons op64 (car r))) (cdr r) 126))))))
+
+;; Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+;; instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+(def xa-be-wasm-lh-match-v128 (ins ii bi is-body iv-nm defs hpm inv-map valtbl aff sar3 cands)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins))
+         (v128-ok (if (equal op "v.load")
+                    (and (pairp (xa-air-inst-dsts ins))
+                         (xa-be-wasm-v128-ty-p (xa-air-v-dst-type (car (xa-air-inst-dsts ins)))))
+                    (and (fx>= (xa-list-len args) 4) (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 args) valtbl))))))
+    (if (or (not v128-ok) (fx< (xa-list-len args) 3))
+      nil
+      (let ((bop (nth 1 args)) (oop (nth 2 args)))
+        (if (not (and (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag oop) 'var)))
+          nil
+          (let* ((bsym (xa-air-v-op-arg1 bop)) (bnm (str bsym))
+                 (onm (str (xa-air-v-op-arg1 oop)))
+                 (m0 (xa-be-wasm-lh-match-idx onm 1 0 iv-nm aff sar3)))
+            (if (and (not (null m0)) (xa-be-wasm-lh-inv-p bnm defs hpm inv-map))
+              (let* ((sh (car m0)) (k (cdr m0)) (e (+ k 16))
+                     (key (fx+ (fx* bi 4294967296) ii))
+                     (ck (cat bnm (cat (bytes-byte 0) (cat "1:" (str sh)))))
+                     (prev (get cands ck))
+                     (ent (if (null prev)
+                            (list bsym 1 sh k e (list key) is-body nil)
+                            (list bsym 1 sh (if (< k (nth 3 prev)) k (nth 3 prev))
+                                  (if (> e (nth 4 prev)) e (nth 4 prev))
+                                  (cons key (nth 5 prev)) (or (nth 6 prev) is-body) (nth 7 prev)))))
+                (put cands ck ent))
+              nil)))))))

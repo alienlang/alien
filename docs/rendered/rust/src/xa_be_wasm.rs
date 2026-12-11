@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 259 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3390,15 +3390,6 @@ pub fn xa_be_wasm_ffi_zero(ty: Val, acc: Val) -> Val {
     xa_be_wasm_ffi_err_val(ty, 0, acc)
 }
 
-/// Convert each export parameter into a val stored in frame slot i.
-pub fn xa_be_wasm_exp_params(ps: Val, i: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    if ps.is_none() {
-        acc
-    } else {
-        xa_be_wasm_exp_params(tail(ps), al_wrap((i + 1)), fx, mc, xa_be_wasm_slot_put(i, xa_be_wasm_ffi_in(tail(head(ps)), mc, xa_obj_wasm_local_get(i, None)), fx, acc))
-    }
-}
-
 /// Push frame slots 0..n-1.
 pub fn xa_be_wasm_push_slots(i: Val, n: Val, fx: Val, acc: Val) -> Val {
     if (i >= n) {
@@ -3418,6 +3409,7 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
     let ret = xa_ffi_exp_ret(d);
     let np = xa_list_len(ps);
     let pvts = xa_be_wasm_ffi_pvts(ps, None);
+    let nwp = xa_list_len(pvts);
     let rvt = (if (ret.to_string() == "void") { None } else { xa_be_wasm_ffi_vt(ret) });
     let info = xa_be_wasm_fn_info(afn, mc);
     let _ = if info.is_none() {
@@ -3425,8 +3417,8 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
     } else {
         true
     };
-    let fx = map_put(xa_be_wasm_gen_fx(np, (if (np > 0) { np } else { 1 })), "has-hnd", true);
-    let sv = al_wrap((np + 13));
+    let fx = map_put(xa_be_wasm_gen_fx(nwp, (if (np > 0) { np } else { 1 })), "has-hnd", true);
+    let sv = al_wrap((nwp + 13));
     let bt = (if rvt.is_none() { 64 } else { rvt });
     let call = {
         let a = xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None));
@@ -3445,15 +3437,6 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
         xa_append_fast(xa_be_wasm_gen_locals(), xa_be_wasm_state_locals()),
         a0
     ]
-}
-
-/// Wasm valtypes of FFI parameters.
-pub fn xa_be_wasm_ffi_pvts(ps: Val, acc: Val) -> Val {
-    if ps.is_none() {
-        reverse(acc)
-    } else {
-        xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(tail(head(ps))), acc))
-    }
 }
 
 /// Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
@@ -4147,7 +4130,12 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     let lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td);
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
-    let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
+    let bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
+    let bclo_flbls = if al_truthy(&(xa_be_wasm_exps_has_ty_p(exps, "c-bytes"))) {
+        cons("rt_ffi_cbytes_to_val", bclo_flbls0)
+    } else {
+        bclo_flbls0
+    };
     let caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls);
     let rt_built = xa_be_wasm_build_rt(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs0, exps, exts, caps0);
     let rfns = nth(0, rt_built);
@@ -4195,12 +4183,9 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     } else {
         mc0
     };
-    let nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)));
-    let mc0c = map_put(map_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
-        xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
-        nogc0,
-        xa_be_wasm_o(mc0b, "no-tail-call")
-    ));
+    let all_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
+    let nogc0 = xa_be_wasm_nogc_set(all_fns);
+    let mc0c = map_put(map_put(map_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call")));
     let stub_specs = xa_be_wasm_stub_specs();
     let r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
     let r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), true);

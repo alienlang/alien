@@ -4341,7 +4341,11 @@ pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
     } else {
         f1
     };
-    xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "opt-size"))) {
+        xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(f2))))
+    } else {
+        xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(f2)))))))
+    }
 }
 
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
@@ -4495,14 +4499,26 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
         sc_blkidx,
         (if (al_truthy(&(tail(tr1))) || al_truthy(&(tail(fd)))) { None } else { nth(3, gv) })
     );
-    let dr = xa_air_opt_dce_after_prune(pr, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }));
+    let dr0 = xa_air_opt_dce_after_prune(pr, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }));
+    let tr2 = if (al_truthy(&(tail(dr0))) &&
+            (al_truthy(&(tail(tr))) || al_truthy(&(tail(tr0))) || al_truthy(&(tail(tr1))))) {
+        xa_air_opt_l_jump_thread_core_opt(head(dr0), has_hcase)
+    } else {
+        cons(head(dr0), None)
+    };
+    let pr2 = if al_truthy(&(tail(tr2))) {
+        xa_air_opt_prune_unreachable_with_rpo(head(tr2), nth(1, pr), None)
+    } else {
+        vec![head(dr0), nth(1, pr), None]
+    };
+    let dr = cons(nth(0, pr2), al_or(tail(dr0), || al_or(tail(tr2), || nth(2, pr2))));
     let pc = if (al_truthy(&(o2_p)) &&
             al_truthy(&(nth(2, gv))) &&
             al_truthy(&(tail(dr))) &&
             al_truthy(&(xa_air_opt_l_can_cascade_p(head(dr), 1, head(dr).len())))) {
-        xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr), None, has_hnd, has_hcase, 2)
+        xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr2), None, has_hnd, has_hcase, 2)
     } else {
-        vec![head(dr), nth(1, pr), None]
+        vec![head(dr), nth(1, pr2), None]
     };
     let cr = xa_air_opt_l_coalesce_blks(nth(0, pc), 0, (nth(0, pc)).len(), None, None);
     if (al_truthy(&(sr_chg)) ||

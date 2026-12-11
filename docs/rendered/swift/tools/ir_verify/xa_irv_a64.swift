@@ -4433,7 +4433,12 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
                         if !(okT2 != nil) {
                             return (nil, "[" + mode + " A64-MIR-T2] " + msgT2, nfH + nfL, mf, mi)
                         } else {
-                            return (true, "OK", nfH + nfL, mf, mi)
+                            let (okGc, msgGc) = xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet())
+                            if !(okGc != nil) {
+                                return (nil, "[" + mode + " A64-MIR-GC] " + msgGc, nfH + nfL, mf, mi)
+                            } else {
+                                return (true, "OK", nfH + nfL, mf, mi)
+                            }
                         }
                     }
                 }

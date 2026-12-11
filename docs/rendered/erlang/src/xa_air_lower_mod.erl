@@ -5551,13 +5551,17 @@ xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
 %% Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 %% else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 xa_air_l_loop_opt_apply(Sd, Cmod) ->
-    Lo = case al_truthy(xa_cmod_o2_p(Cmod)) of
+    Lo0 = case al_truthy(xa_cmod_o2_p(Cmod)) of
         true ->
             case al_truthy(xa_cmod_acr_preempt_p(Cmod)) of
                 true -> 'acr-preempt';
                 false -> true
             end;
         false -> nil
+    end,
+    Lo = case (al_truthy(Lo0) andalso al_truthy(xa_cmod_opt_size_p(Cmod))) of
+        true -> al_cons(size, Lo0);
+        false -> Lo0
     end,
     Fast = (xa_cmod_fp_contract_key(Cmod) =:= "fp-contract=fast"),
     case (al_truthy(Lo) orelse al_truthy(Fast)) of

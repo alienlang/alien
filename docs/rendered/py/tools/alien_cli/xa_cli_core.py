@@ -2313,8 +2313,6 @@ def xac_bool_flag_key(a: str) -> Any:
         return "no-and"
     elif al_equal(a, "--stats"):
         return "stats"
-    elif (al_equal(a, "-O2") or al_equal(a, "--O2")):
-        return "o2"
     elif al_equal(a, "--profile"):
         return "profile"
     elif (al_equal(a, "-g") or al_equal(a, "--debug-info")):
@@ -2577,7 +2575,11 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
         elif al_equal(a, "--no-shake"):
             return xac_parse_args_loop(rest, map_put(map_put(opts, "shake", None), "no-shake", True))
         elif (al_equal(a, "-O1") or al_equal(a, "--O1")):
-            return xac_parse_args_loop(rest, map_put(map_put(opts, "o2", None), "o1-set", True))
+            return xac_parse_args_loop(rest, map_put(map_put(map_put(opts, "o2", None), "opt-size", None), "o1-set", True))
+        elif (al_equal(a, "-O2") or al_equal(a, "--O2")):
+            return xac_parse_args_loop(rest, map_put(map_put(opts, "o2", True), "opt-size", None))
+        elif (al_equal(a, "-Os") or al_equal(a, "--Os")):
+            return xac_parse_args_loop(rest, map_put(map_put(opts, "o2", True), "opt-size", True))
         elif al_equal(a, "--profile-json"):
             return xac_parse_args_loop(rest, map_put(map_put(opts, "profile", True), "profile-json", True))
         elif al_equal(a, "--"):

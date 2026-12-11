@@ -2905,8 +2905,9 @@
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 ;; else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 (def xa-air-l-loop-opt-apply (sd cmod)
-  (let ((lo (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
-        (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
+  (let* ((lo0 (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
+         (lo (if (and lo0 (xa-cmod-opt-size-p cmod)) (cons 'size lo0) lo0))
+         (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
     (if (or lo fast)
       (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) (if fast (cons 'fp-contract-fast lo) lo) nil) (cdr (cdr sd))))
       sd)))

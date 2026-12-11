@@ -3933,7 +3933,9 @@ func xaAirLLowerDef(defItem any, st any) any {
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
 	tag := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
 	fast := (pairp(tag) && alEq(alHead(tag), alSym("fp-contract-fast")))
-	lo := func() any { if alTruthy(fast) { return alTail(tag) }; return tag }()
+	lo1 := func() any { if alTruthy(fast) { return alTail(tag) }; return tag }()
+	sz := (pairp(lo1) && alEq(alHead(lo1), alSym("size")))
+	lo := func() any { if alTruthy(sz) { return alTail(lo1) }; return lo1 }()
 	a0 := func() any {
 		if alEq(lo, alSym("no-vec")) {
 			return []any{"loop-opt", "no-loop-vec"}
@@ -3945,7 +3947,8 @@ func xaAirLDefFnAttrs(defItem any, retcnt any) any {
 			return nil
 		}
 	}()
-	a := func() any { if alTruthy(fast) { return alCons("fp-contract-fast", a0) }; return a0 }()
+	a1 := func() any { if alTruthy(sz) { return alCons("opt-size", a0) }; return a0 }()
+	a := func() any { if alTruthy(fast) { return alCons("fp-contract-fast", a1) }; return a1 }()
 	if (retcnt < 0) {
 		return alCons("var-results", a)
 	} else {

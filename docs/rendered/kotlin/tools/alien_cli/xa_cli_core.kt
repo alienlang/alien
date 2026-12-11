@@ -2728,9 +2728,6 @@ private fun xacBoolFlagKey(a: String): Any? {
         a == "--stats" -> {
             return "stats"
         }
-        (a == "-O2" || a == "--O2") -> {
-            return "o2"
-        }
         a == "--profile" -> {
             return "profile"
         }
@@ -3097,7 +3094,13 @@ fun xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<Any?> {
                 return xacParseArgsLoop(rest, ((opts + ("shake" to null)) + ("no-shake" to true)))
             }
             (a == "-O1" || a == "--O1") -> {
-                return xacParseArgsLoop(rest, ((opts + ("o2" to null)) + ("o1-set" to true)))
+                return xacParseArgsLoop(rest, (((opts + ("o2" to null)) + ("opt-size" to null)) + ("o1-set" to true)))
+            }
+            (a == "-O2" || a == "--O2") -> {
+                return xacParseArgsLoop(rest, ((opts + ("o2" to true)) + ("opt-size" to null)))
+            }
+            (a == "-Os" || a == "--Os") -> {
+                return xacParseArgsLoop(rest, ((opts + ("o2" to true)) + ("opt-size" to true)))
             }
             a == "--profile-json" -> {
                 return xacParseArgsLoop(rest, ((opts + ("profile" to true)) + ("profile-json" to true)))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 117 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 118 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -190,6 +190,7 @@ template <typename T> inline bool al_is_null(const T& x) {
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -3634,6 +3635,71 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else {
     const auto r = xa_be_wasm_op2(args, int64_t{126}, fx, mc, acc);
     return al_list(xa_be_wasm_wrap(dt, al_cons(op64, al_head(r))), al_tail(r), int64_t{126});
+  }
+}
+
+/// Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+/// instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+[[nodiscard]] AlVal xa_be_wasm_lh_match_v128(auto ins, auto ii, auto bi, auto is_body, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto cands) {
+  const auto op = al_str(xa_air_inst_op(ins));
+  const auto args = xa_air_inst_args(ins);
+  const auto v128_ok = [&]() -> AlVal {
+    if (al_equal(op, "v.load")) {
+      return al_and(
+        al_is_pair(xa_air_inst_dsts(ins)),
+        [&]() -> AlVal {
+          return xa_be_wasm_v128_ty_p(xa_air_v_dst_type(al_head(xa_air_inst_dsts(ins))));
+        }
+      );
+    } else {
+      return al_and(
+        (xa_list_len(args) >= int64_t{4}),
+        [&]() -> AlVal {
+          return xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(int64_t{3}, args), valtbl));
+        }
+      );
+    }
+  }();
+  if ((!al_truthy(v128_ok)) || (xa_list_len(args) < int64_t{3})) {
+    return nullptr;
+  } else {
+    const auto bop = al_nth(int64_t{1}, args);
+    const auto oop = al_nth(int64_t{2}, args);
+    if (!(al_eq(xa_air_v_op_tag(bop), al_sym("var")) && al_eq(xa_air_v_op_tag(oop), al_sym("var")))) {
+      return nullptr;
+    } else {
+      const auto bsym = xa_air_v_op_arg1(bop);
+      const auto bnm = al_str(bsym);
+      const auto onm = al_str(xa_air_v_op_arg1(oop));
+      const auto m0 = xa_be_wasm_lh_match_idx(onm, int64_t{1}, int64_t{0}, iv_nm, aff, sar3);
+      if ((!al_is_null(m0)) && al_truthy(xa_be_wasm_lh_inv_p(bnm, defs, hpm, inv_map))) {
+        const auto sh = al_head(m0);
+        const auto k = al_tail(m0);
+        const auto e = (k + int64_t{16});
+        const auto key = al_fx_add(al_fx_mul(bi, int64_t{4294967296LL}), ii);
+        const auto ck = al_cat(bnm, al_cat(al_bytes_byte(int64_t{0}), al_cat("1:", al_str(sh))));
+        const auto prev = al_get(cands, ck);
+        const auto ent = [&]() -> AlVal {
+          if (al_is_null(prev)) {
+            return al_list(bsym, int64_t{1}, sh, k, e, al_list(key), is_body, nullptr);
+          } else {
+            return al_list(
+              bsym,
+              int64_t{1},
+              sh,
+              al_if((k < al_nth(int64_t{3}, prev)), [&]() { return k; }, [&]() { return al_nth(int64_t{3}, prev); }),
+              al_if((e > al_nth(int64_t{4}, prev)), [&]() { return e; }, [&]() { return al_nth(int64_t{4}, prev); }),
+              al_cons(key, al_nth(int64_t{5}, prev)),
+              al_or(al_nth(int64_t{6}, prev), [&]() -> AlVal { return is_body; }),
+              al_nth(int64_t{7}, prev)
+            );
+          }
+        }();
+        return al_put(cands, ck, ent);
+      } else {
+        return nullptr;
+      }
+    }
   }
 }
 

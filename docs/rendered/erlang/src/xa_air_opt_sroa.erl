@@ -4751,6 +4751,8 @@ xa_air_opt_sroa_inl_rt_p(RtName, DataKinds) ->
                                                 (RtName =:= "rt_i64_to_val") orelse
                                                 (RtName =:= "rt_b_vec_ref") orelse
                                                 (RtName =:= "rt_b_f64") orelse
+                                                (RtName =:= "rt_b_f64_i64") orelse
+                                                (RtName =:= "rt_f64_from_i64_u") orelse
                                                 (RtName =:= "rt_b_f64_add") orelse
                                                 (RtName =:= "rt_b_f64_sub") orelse
                                                 (RtName =:= "rt_b_f64_mul") orelse

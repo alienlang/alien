@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 117 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 118 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2614,6 +2614,59 @@ function xaBeWasmPushAlu(ins, op64, op32, fx, mc, acc) {
   } else {
     const r = xaBeWasmOp2(args, 126n, fx, mc, acc);
     return [xaBeWasmWrap(dt, cons(op64, head(r))), tail(r), 126n];
+  }
+}
+
+/**
+ * Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+ * instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+ */
+function xaBeWasmLhMatchV128(ins, ii, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands) {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const v128Ok = (
+    al_equal(op, "v.load")
+      ? (pairp(xaAirInstDsts(ins)) ? xaBeWasmV128TyP(xaAirVDstType(head(xaAirInstDsts(ins)))) : null)
+      : ((xaListLen(args) >= 4n) ? xaBeWasmV128TyP(xaAirVOpType(nth(3n, args), valtbl)) : null)
+  );
+  if (((!al_truthy(v128Ok)) || (xaListLen(args) < 3n))) {
+    return null;
+  } else {
+    const bop = nth(1n, args);
+    const oop = nth(2n, args);
+    if ((!(al_eq(xaAirVOpTag(bop), sym("var")) && al_eq(xaAirVOpTag(oop), sym("var"))))) {
+      return null;
+    } else {
+      const bsym = xaAirVOpArg1(bop);
+      const bnm = al_str(bsym);
+      const onm = al_str(xaAirVOpArg1(oop));
+      const m0 = xaBeWasmLhMatchIdx(onm, 1n, 0n, ivNm, aff, sar3);
+      if (((!(m0 === null)) && al_truthy(xaBeWasmLhInvP(bnm, defs, hpm, invMap)))) {
+        const sh = head(m0);
+        const k = tail(m0);
+        const e = (k + 16n);
+        const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
+        const ck = (bnm + (bytesByte(0n) + ("1:" + al_str(sh))));
+        const prev = (cands.get(ck) ?? null);
+        const ent = (
+          (prev === null)
+            ? [bsym, 1n, sh, k, e, [key], isBody, null]
+            : [
+              bsym,
+              1n,
+              sh,
+              ((k < nth(3n, prev)) ? k : nth(3n, prev)),
+              ((e > nth(4n, prev)) ? e : nth(4n, prev)),
+              cons(key, nth(5n, prev)),
+              al_or(nth(6n, prev), () => isBody),
+              nth(7n, prev)
+            ]
+        );
+        return mapPut(cands, ck, ent);
+      } else {
+        return null;
+      }
+    }
   }
 }
 

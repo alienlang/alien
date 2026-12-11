@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/12, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get_fix/4, xa_air_h2l_emit_map_get_str/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_contract_mul/3, xa_air_h2l_contract_inst/3, xa_air_h2l_contract_insts/6, xa_air_h2l_contract_blks/6, xa_air_h2l_contract_fn/1, xa_air_h2l_fma_inline_p/4, xa_air_h2l_fma_known_p/3, xa_air_h2l_mark_fma_args/7, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_num/5, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_f64v_sc_site/4, xa_air_h2l_all_val_ops_p/2, xa_air_h2l_f64v_sc_idx/1, xa_air_h2l_f64v_sc_rest/2, xa_air_h2l_emit_f64v_sc/10, xa_air_h2l_inst_slow/11, xa_air_h2l_maybe_fxuse_inst/7]).
+-export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/12, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get_fix/4, xa_air_h2l_emit_map_get_str/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_contract_mul/3, xa_air_h2l_contract_inst/3, xa_air_h2l_contract_insts/6, xa_air_h2l_contract_blks/6, xa_air_h2l_contract_fn/1, xa_air_h2l_fma_inline_p/4, xa_air_h2l_fma_known_p/3, xa_air_h2l_mark_fma_args/7, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_num/5, xa_air_h2l_emit_f64_dyn_unboxed_ex/4, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_f64v_sc_site/4, xa_air_h2l_all_val_ops_p/2, xa_air_h2l_f64v_sc_idx/1, xa_air_h2l_f64v_sc_rest/2, xa_air_h2l_emit_f64v_sc/10, xa_air_h2l_inst_slow/11, xa_air_h2l_maybe_fxuse_inst/7]).
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 xa_air_h2l_resolve_var(Vn, Subst, Steps) ->
@@ -2933,8 +2933,8 @@ xa_air_h2l_emit_f64_num(NumOp, Dst, Facts, Attrs, St) ->
     end.
 
 %% Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
-%% fixnum convert or cold `rt_b_f64` + unbox).
-xa_air_h2l_emit_f64_dyn_unboxed(NumOp, Dst, St) ->
+%% fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
+xa_air_h2l_emit_f64_dyn_unboxed_ex(NumOp, Dst, NumOnlyP, St) ->
     Src = xa_air_h2l_st_src(St),
     Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [NumOp], St),
     W = al_car(Wr),
@@ -2954,16 +2954,401 @@ xa_air_h2l_emit_f64_dyn_unboxed(NumOp, Dst, St) ->
     Cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[var, al_car(Sr)]], al_cdr(Sr)),
     St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Cvr)], Src), al_cdr(Cvr)),
     St4 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St3),
-    Bvr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_f64"], NumOp], St4),
-    Uvr = xa_air_h2l_emit_fresh(
-        "f64",
-        "call.rt",
-        [['imm-sym', "rt_f64_unbox"], [var, al_car(Bvr)]],
-        al_cdr(Bvr)
-    ),
+    Uvr = case al_truthy(NumOnlyP) of
+        true -> xa_air_h2l_emit_fresh("f64", "call.rt", [['imm-sym', "rt_f64_from_i64_u"], NumOp], St4);
+        false ->
+            Bvr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_f64"], NumOp], St4),
+            xa_air_h2l_emit_fresh(
+                "f64",
+                "call.rt",
+                [['imm-sym', "rt_f64_unbox"], [var, al_car(Bvr)]],
+                al_cdr(Bvr)
+            )
+    end,
     St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Uvr)], Src), al_cdr(Uvr)),
     St6 = xa_air_h2l_open_blk(Jblk, [[FRes, "f64", nil]], nil, St5),
     xa_air_h2l_st_set_f64map(St6, xa_sb_put(Dst, FRes, xa_air_h2l_st_f64map(St6))).
+
+%% Legacy wrapper for `xa-air-h2l-emit-f64-dyn-unboxed-ex` using general `rt_b_f64`.
+xa_air_h2l_emit_f64_dyn_unboxed(NumOp, Dst, St) ->
+    xa_air_h2l_emit_f64_dyn_unboxed_ex(NumOp, Dst, nil, St).
+
+%% True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
+%% `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
+% local
+xa_air_h2l_rt_num_ret_p(Rtn) ->
+    case (Rtn =:= "rt_add2") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Rtn =:= "rt_sub2") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Rtn =:= "rt_mul2") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Rtn =:= "rt_div2") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Rtn =:= "rt_mod2") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Rtn =:= "rt_neg") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Rtn =:= "rt_i64_to_val") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (Rtn =:= "rt_u64_to_val") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (Rtn =:= "rt_w1d_i64_to_val") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (Rtn =:= "rt_w1d_u64_to_val") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (Rtn =:= "rt_b_i64_vec_ref") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (Rtn =:= "rt_b_i32_vec_ref") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (Rtn =:= "rt_b_u8_vec_ref") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (Rtn =:= "rt_b_f64_vec_ref") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (Rtn =:= "rt_b_f32_vec_ref") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (Rtn =:= "rt_b_int") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (Rtn =:= "rt_b_f64_to_int") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (Rtn =:= "rt_b_f64") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (Rtn =:= "rt_b_f64_i64") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (Rtn =:= "rt_b_f64_add") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (Rtn =:= "rt_b_f64_sub") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (Rtn =:= "rt_b_f64_mul") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (Rtn =:= "rt_b_f64_div") of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (Rtn =:= "rt_b_f64_sqrt") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    case (Rtn =:= "rt_b_f64_vec_sum") of
+                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                            case (Rtn =:= "rt_b_f64_vec_dot") of
+                                                                                                                                                                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                    case (Rtn =:= "rt_b_i64_vec_sum") of
+                                                                                                                                                                                                                        AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                            case (Rtn =:= "rt_b_i32_vec_sum") of
+                                                                                                                                                                                                                                AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_u8_vec_sum") of
+                                                                                                                                                                                                                                        AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_bytes_byte") of
+                                                                                                                                                                                                                                                AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_bytes_u16_at") of
+                                                                                                                                                                                                                                                        AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
+                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_bytes_u32_at") of
+                                                                                                                                                                                                                                                                AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
+                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_bytes_u56_at") of
+                                                                                                                                                                                                                                                                        AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
+                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_bytes_u64_at") of
+                                                                                                                                                                                                                                                                                AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
+                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_bytes_i64_at") of
+                                                                                                                                                                                                                                                                                        AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
+                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_length") of
+                                                                                                                                                                                                                                                                                                AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
+                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_len") of
+                                                                                                                                                                                                                                                                                                        AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
+                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_string_length") of
+                                                                                                                                                                                                                                                                                                                AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
+                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_vec_len") of
+                                                                                                                                                                                                                                                                                                                        AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
+                                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_map_len") of
+                                                                                                                                                                                                                                                                                                                                AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
+                                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_slice_len") of
+                                                                                                                                                                                                                                                                                                                                        AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
+                                                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_char_code") of
+                                                                                                                                                                                                                                                                                                                                                AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
+                                                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_char_code_at") of
+                                                                                                                                                                                                                                                                                                                                                        AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
+                                                                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_i64_popcnt") of
+                                                                                                                                                                                                                                                                                                                                                                AlOr_44 when AlOr_44 =/= nil, AlOr_44 =/= false -> AlOr_44;
+                                                                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                                                                    case (Rtn =:= "rt_b_i64_ctz") of
+                                                                                                                                                                                                                                                                                                                                                                        AlOr_45 when AlOr_45 =/= nil, AlOr_45 =/= false -> AlOr_45;
+                                                                                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                                                                                            case (Rtn =:= "rt_b_i64_clz") of
+                                                                                                                                                                                                                                                                                                                                                                                AlOr_46 when AlOr_46 =/= nil, AlOr_46 =/= false -> AlOr_46;
+                                                                                                                                                                                                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                                                                                                                                                                                                    case string_eq_at(Rtn, 0, "rt_b_fx") of
+                                                                                                                                                                                                                                                                                                                                                                                        AlOr_47 when AlOr_47 =/= nil, AlOr_47 =/= false -> AlOr_47;
+                                                                                                                                                                                                                                                                                                                                                                                        _ ->
+                                                                                                                                                                                                                                                                                                                                                                                            string_eq_at(Rtn, 0, "rt_b_u64")
+                                                                                                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                    end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
+% local
+xa_air_h2l_phi_edges_num_p(Ops, Bname, Pos, Valtbl, Blocks, Kmap, Fuel, SeenAny) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> SeenAny;
+        false -> case ((xa_air_v_op_tag(al_car(Ops)) =:= 'blk-ref') andalso (xa_air_v_op_arg1(al_car(Ops)) =:= Bname)) of
+            true -> Ea = xa_air_v_op_arg2(al_car(Ops)),
+            case ((Pos < xa_list_len(Ea)) andalso
+                al_truthy(xa_air_h2l_op_is_num_p(al_nth(Pos, Ea), Valtbl, Blocks, Kmap, Fuel))) of
+                true -> xa_air_h2l_phi_edges_num_p(al_cdr(Ops), Bname, Pos, Valtbl, Blocks, Kmap, Fuel, true);
+                false -> fail
+            end;
+            false -> case (xa_air_v_op_tag(al_car(Ops)) =:= 'sw-arm') of
+                true -> xa_air_h2l_phi_edges_num_p(
+                    al_cons(al_nth(2, al_car(Ops)), al_cdr(Ops)),
+                    Bname,
+                    Pos,
+                    Valtbl,
+                    Blocks,
+                    Kmap,
+                    Fuel,
+                    SeenAny
+                );
+                false -> xa_air_h2l_phi_edges_num_p(al_cdr(Ops), Bname, Pos, Valtbl, Blocks, Kmap, Fuel, SeenAny)
+            end
+        end
+    end.
+
+%% Scan blocks `b..nb-1` checking that every incoming edge to block `bname` passes a numeric arg at `pos`.
+% local
+xa_air_h2l_phi_blks_num_p(Blocks, B, Nb, Bname, Pos, Valtbl, Kmap, Fuel, SeenAny) ->
+    case (B >= Nb) of
+        true -> SeenAny;
+        false ->
+            Tm = xa_air_blk_term(al_at(Blocks, B)),
+            R = case (Tm =:= nil orelse Tm =:= []) of
+                true -> SeenAny;
+                false -> xa_air_h2l_phi_edges_num_p(xa_air_term_args(Tm), Bname, Pos, Valtbl, Blocks, Kmap, Fuel, SeenAny)
+            end,
+            case (R =:= fail) of
+                true -> nil;
+                false -> xa_air_h2l_phi_blks_num_p(Blocks, al_wrap((B + 1)), Nb, Bname, Pos, Valtbl, Kmap, Fuel, R)
+            end
+    end.
+
+%% Return 0-based index of parameter `vn` in `bparams`, or -1 if absent.
+% local
+xa_air_h2l_bparam_pos(Bparams, Vn, I) ->
+    case (Bparams =:= nil orelse Bparams =:= []) of
+        true -> -1;
+        false -> case (xa_air_v_param_name(al_car(Bparams)) =:= Vn) of
+            true -> I;
+            false -> xa_air_h2l_bparam_pos(al_cdr(Bparams), Vn, al_wrap((I + 1)))
+        end
+    end.
+
+%% True when AIR-H operand `opnd` is statically guaranteed to be an integer or f64 (never a string).
+% local
+xa_air_h2l_op_is_num_p(Opnd, Valtbl, Blocks, Kmap, Fuel) ->
+    Tg = xa_air_v_op_tag(Opnd),
+    case ((Tg =:= 'imm-i') orelse (Tg =:= 'imm-f')) of
+        true -> true;
+        false -> case (not (Tg =:= var)) of
+            true -> nil;
+            false -> Vn = xa_air_v_op_arg1(Opnd),
+            Km = case (Kmap =:= nil orelse Kmap =:= []) of
+                true -> nil;
+                false -> maps:get(Vn, Kmap, nil)
+            end,
+            Ve = xa_air_v_val_entry(Vn, Valtbl),
+            case ((Km =:= "fix") orelse (Km =:= "f64") orelse (Km =:= "bigint")) of
+                true -> true;
+                false -> case (Ve =:= nil orelse Ve =:= []) of
+                    true -> nil;
+                    false -> case al_truthy(begin
+                        Kk = xa_air_h2l_op_known_kind(Opnd, Kmap, Valtbl, Blocks),
+                        case (Kk =:= "fix") of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (Kk =:= "f64") of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case (Kk =:= "bigint") of
+                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                            _ ->
+                                                xa_air_v_has_fact_p(al_nth(2, Ve), "fix")
+                                        end
+                                end
+                        end
+                    end) of
+                        true -> true;
+                        false -> case (is_number(al_nth(3, Ve)) andalso
+                            (al_nth(3, Ve) >= 0) andalso
+                            is_number(al_nth(4, Ve)) andalso
+                            (al_nth(4, Ve) >= 0) andalso
+                            (not (Blocks =:= nil orelse Blocks =:= [])) andalso
+                            (al_nth(3, Ve) < al_len(Blocks))) of
+                            true -> Ins = al_at(xa_air_blk_insts(al_at(Blocks, al_nth(3, Ve))), al_nth(4, Ve)),
+                            Op = al_str(xa_air_inst_op(Ins)),
+                            Ias = xa_air_inst_args(Ins),
+                            case ((Op =:= "h.add") orelse
+                                (Op =:= "h.sub") orelse
+                                (Op =:= "h.mul") orelse
+                                (Op =:= "h.div") orelse
+                                (Op =:= "h.mod") orelse
+                                (Op =:= "h.f64.box") orelse
+                                (Op =:= "l.fix.word") orelse
+                                al_truthy(string_eq_at(Op, 0, "h.fx."))) of
+                                true -> true;
+                                false -> case ((Op =:= "h.const") andalso
+                                    (is_list(Ias) andalso Ias =/= []) andalso
+                                    ((xa_air_v_op_tag(al_car(Ias)) =:= 'imm-i') orelse (xa_air_v_op_tag(al_car(Ias)) =:= 'imm-f'))) of
+                                    true -> true;
+                                    false -> case ((Op =:= "call.rt") andalso
+                                        (is_list(Ias) andalso Ias =/= []) andalso
+                                        (xa_air_v_op_tag(al_car(Ias)) =:= 'imm-sym')) of
+                                        true -> xa_air_h2l_rt_num_ret_p(al_str(xa_air_v_op_arg1(al_car(Ias))));
+                                        false -> case ((Op =:= "l.select") andalso (Fuel > 0) andalso (xa_list_len(Ias) =:= 3)) of
+                                            true -> xa_air_h2l_select_num_p(al_nth(1, Ias), al_nth(2, Ias), Valtbl, Blocks, Kmap, al_wrap((Fuel - 1)));
+                                            false -> case (((Op =:= "h.refine") orelse (Op =:= "h.check")) andalso
+                                                (Fuel > 0) andalso
+                                                (is_list(Ias) andalso Ias =/= [])) of
+                                                true -> xa_air_h2l_op_is_num_p(
+                                                    case (Op =:= "h.check") of
+                                                        true -> al_nth(1, Ias);
+                                                        false -> al_nth(0, Ias)
+                                                    end,
+                                                    Valtbl,
+                                                    Blocks,
+                                                    Kmap,
+                                                    al_wrap((Fuel - 1))
+                                                );
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end;
+                            false -> case ((Fuel > 0) andalso
+                                is_number(al_nth(3, Ve)) andalso
+                                (al_nth(3, Ve) > 0) andalso
+                                (al_nth(4, Ve) < 0) andalso
+                                (not (Blocks =:= nil orelse Blocks =:= [])) andalso
+                                (al_nth(3, Ve) < al_len(Blocks))) of
+                                true -> Blk = al_at(Blocks, al_nth(3, Ve)),
+                                Pos = xa_air_h2l_bparam_pos(xa_air_blk_params(Blk), Vn, 0),
+                                case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) of
+                                    true ->
+                                        case (Pos >= 0) of
+                                            true ->
+                                                xa_air_h2l_phi_blks_num_p(
+                                                    Blocks,
+                                                    0,
+                                                    al_len(Blocks),
+                                                    xa_air_blk_name(Blk),
+                                                    Pos,
+                                                    Valtbl,
+                                                    Kmap,
+                                                    al_wrap((Fuel - 1)),
+                                                    nil
+                                                );
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Non-self-recursive helper checking both arms of `l.select` are numeric (keeps `xa-air-h2l-op-is-num-p` Stage-0 tail-only).
+% local
+xa_air_h2l_select_num_p(A, B, Valtbl, Blocks, Kmap, Fuel) ->
+    case al_truthy(xa_air_h2l_op_is_num_p(A, Valtbl, Blocks, Kmap, Fuel)) of
+        true ->
+            xa_air_h2l_op_is_num_p(B, Valtbl, Blocks, Kmap, Fuel);
+        false -> nil
+    end.
 
 %% Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
 %% guards/boxing when proven safe), with cold runtime fallback.
@@ -4335,7 +4720,7 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                         Dst,
                         St0
                     );
-                    false -> case ((Cname =:= "rt_b_f64") andalso
+                    false -> case (((Cname =:= "rt_b_f64") orelse (Cname =:= "rt_b_f64_i64")) andalso
                         (xa_list_len(Args) =:= 2) andalso
                         (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
                         true -> BConst = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
@@ -4344,16 +4729,39 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                             _ ->
                                 xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
                         end,
+                        Uvf = xa_air_h2l_lookup_unboxed_f64(al_nth(1, Args), St0),
+                        Kf64 = case (not (Uvf =:= nil orelse Uvf =:= [])) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64")
+                        end,
                         NonStr = ((not al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, OrigArgs), Kmap, Valtbl, Blocks, "string"))) orelse
                             (not al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "string")))),
+                        NumP = case (Cname =:= "rt_b_f64_i64") of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                case NonStr of
+                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    _ ->
+                                        case xa_air_h2l_op_is_num_p(al_nth(1, OrigArgs), Valtbl, Blocks, Kmap, 3) of
+                                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                            _ ->
+                                                xa_air_h2l_op_is_num_p(al_nth(1, Args), Valtbl, Blocks, Kmap, 3)
+                                        end
+                                end
+                        end,
                         case al_truthy(Kfix1) of
                             true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
-                            false -> case al_truthy(NonStr) of
-                                true -> xa_air_h2l_emit_f64_num(al_nth(1, Args), Dst, Facts, Attrs, St0);
+                            false -> case al_truthy(Kf64) of
+                                true -> Fr = xa_air_h2l_unbox_f64_chk(al_nth(1, Args), true, nil, Src, St0),
+                                al_cdr(xa_air_h2l_box_f64_to(al_car(Fr), Dst, Facts, Attrs, al_cdr(Fr)));
                                 false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
                                     al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
-                                    true -> xa_air_h2l_emit_f64_dyn_unboxed(al_nth(1, Args), Dst, St0);
-                                    false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                    true -> xa_air_h2l_emit_f64_dyn_unboxed_ex(al_nth(1, Args), Dst, NumP, St0);
+                                    false -> case al_truthy(NumP) of
+                                        true -> xa_air_h2l_emit_f64_num(al_nth(1, Args), Dst, Facts, Attrs, St0);
+                                        false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                    end
                                 end
                             end
                         end;
@@ -4362,7 +4770,7 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                             (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
                             true -> BConst_1 = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
                             Kfix1_1 = case (not (BConst_1 =:= nil orelse BConst_1 =:= [])) of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                 _ ->
                                     xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
                             end,
@@ -4386,12 +4794,12 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                 al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
                                 al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
                                 true -> Ka = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                    AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                     _ ->
                                         xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
                                 end,
                                 Kb = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                     _ ->
                                         xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
                                 end,
@@ -4412,7 +4820,7 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                     (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
                                     al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64"))) of
                                     true -> Ka_1 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                         _ ->
                                             xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
                                     end,
@@ -4424,12 +4832,12 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                         al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
                                         al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
                                         true -> Ka_2 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                            AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                             _ ->
                                                 xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
                                         end,
                                         Kb_1 = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                            AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                             _ ->
                                                 xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
                                         end,

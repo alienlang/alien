@@ -20,7 +20,7 @@
            (xa-be-x64-peep-rt-sv-p tgt)
            (case tgt
              (("rt_cmp_i" "rt_alloc" "rt_alloc_clo" "rt_f64_box" "rt_f64_box_slow"
-               "rt_f64_unbox" "rt_i64_to_val" "rt_u64_to_val" "rt_val_to_i64" "rt_rem_slot"
+               "rt_f64_unbox" "rt_f64_from_i64_u" "rt_i64_to_val" "rt_u64_to_val" "rt_val_to_i64" "rt_rem_slot"
                "rt_b_map_has" "rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq"
                "rt_b_add" "rt_b_sub" "rt_b_mul" "rt_b_vec_set" "rt_b_vec_len"
                "rt_b_append" "rt_b_assoc" "rt_b_member") t)
@@ -2614,7 +2614,10 @@
          (fname (xa-air-fn-name air-fn))
          (is-rt-fn (and (stringp fname) (fx>= (len fname) 3) (string-eq-at fname 0 "rt_")))
          (single-ret-p (and noguard-p (xa-be-x64-single-ret-fn-p air-fn)))
-         (ir1 (if single-ret-p (xa-be-x64-post-peep-raw-opts ir0 (and no-tc-p (not is-rt-fn)) t) ir0))
+         (ir1 (if single-ret-p
+                (xa-be-x64-post-peep-raw-opts ir0
+                  (and no-tc-p (not is-rt-fn) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))) t)
+                ir0))
          (res
            (if (or (null ir1) has-fp-get-p (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0) (xa-be-x64-tier2-in-p air-fn)
                    (xa-be-x64-fr-counted-p fr) (xa-be-x64-fr-frameless-p fr) (and is-rt-fn (not raw-ok)))

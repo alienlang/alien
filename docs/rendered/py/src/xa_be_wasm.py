@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 261 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2973,13 +2973,6 @@ def xa_be_wasm_ffi_err_val(ty, on_err, acc):
 def xa_be_wasm_ffi_zero(ty, acc):
     return xa_be_wasm_ffi_err_val(ty, 0, acc)
 
-# Convert each export parameter into a val stored in frame slot i.
-def xa_be_wasm_exp_params(ps, i, fx, mc, acc):
-    if (ps is None):
-        return acc
-    else:
-        return xa_be_wasm_exp_params(tail(ps), al_wrap((i + 1)), fx, mc, xa_be_wasm_slot_put(i, xa_be_wasm_ffi_in(tail(head(ps)), mc, xa_obj_wasm_local_get(i, None)), fx, acc))
-
 # Push frame slots 0..n-1.
 def xa_be_wasm_push_slots(i, n, fx, acc):
     if (i >= n):
@@ -2997,11 +2990,12 @@ def xa_be_wasm_gen_export(d, mc):
     ret = xa_ffi_exp_ret(d)
     np = xa_list_len(ps)
     pvts = xa_be_wasm_ffi_pvts(ps, None)
+    nwp = xa_list_len(pvts)
     rvt = (None if al_equal(str(ret), "void") else xa_be_wasm_ffi_vt(ret))
     info = xa_be_wasm_fn_info(afn, mc)
     _ = (raise_err(("xa-be-wasm: export-c target not found: " + str(afn))) if (info is None) else True)
-    fx = map_put(xa_be_wasm_gen_fx(np, (np if (np > 0) else 1)), "has-hnd", True)
-    sv = al_wrap((np + 13))
+    fx = map_put(xa_be_wasm_gen_fx(nwp, (np if (np > 0) else 1)), "has-hnd", True)
+    sv = al_wrap((nwp + 13))
     bt = (64 if (rvt is None) else rvt)
     call = (
         lambda a:
@@ -3020,13 +3014,6 @@ def xa_be_wasm_gen_export(d, mc):
         xa_append_fast(xa_be_wasm_gen_locals(), xa_be_wasm_state_locals()),
         a0
     ]
-
-# Wasm valtypes of FFI parameters.
-def xa_be_wasm_ffi_pvts(ps, acc):
-    if (ps is None):
-        return reverse(acc)
-    else:
-        return xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(tail(head(ps))), acc))
 
 # Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
 # ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
@@ -3625,7 +3612,12 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod)
-    bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
+    bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
+    bclo_flbls = (
+        cons("rt_ffi_cbytes_to_val", bclo_flbls0)
+        if al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes"))
+        else bclo_flbls0
+    )
     caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls)
     rt_built = xa_be_wasm_build_rt(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs0, exps, exts, caps0)
     rfns = nth(0, rt_built)
@@ -3707,12 +3699,9 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
         if al_truthy(wasi)
         else mc0
     )
-    nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)))
-    mc0c = map_put(map_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
-        xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
-        nogc0,
-        xa_be_wasm_o(mc0b, "no-tail-call")
-    ))
+    all_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns))
+    nogc0 = xa_be_wasm_nogc_set(all_fns)
+    mc0c = map_put(map_put(map_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call")))
     stub_specs = xa_be_wasm_stub_specs()
     r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c)
     r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), True)

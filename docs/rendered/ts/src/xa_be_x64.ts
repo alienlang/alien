@@ -753,9 +753,13 @@ export function xaBeX64RtNogcP(rtName: string): boolean {
           al_equal(rtName, "rt_f64_unbox")
             ? true
             : (
-              al_equal(rtName, "rt_f64_both")
+              al_equal(rtName, "rt_f64_from_i64_u")
                 ? true
-                : (al_equal(rtName, "rt_fatal_str") ? true : xaBeX64FfiNogcP(rtName))
+                : (
+                  al_equal(rtName, "rt_f64_both")
+                    ? true
+                    : (al_equal(rtName, "rt_fatal_str") ? true : xaBeX64FfiNogcP(rtName))
+                )
             )
         );
       }
@@ -899,6 +903,7 @@ export function xaBeX64RtFixedArityBLo(rtName: unknown, c5: unknown): unknown {
         al_equal(rtName, "rt_b_f64_vecp") ||
         al_equal(rtName, "rt_b_f32_vecp") ||
         al_equal(rtName, "rt_b_f64") ||
+        al_equal(rtName, "rt_b_f64_i64") ||
         al_equal(rtName, "rt_b_f64_to_int") ||
         al_equal(rtName, "rt_b_f64_to_str") ||
         al_equal(rtName, "rt_b_f64_sqrt") ||
@@ -1295,6 +1300,7 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
       if (al_equal(rtName, "rt_ffi_state_get")) {
         return 0n;
       } else if ((al_equal(rtName, "rt_f64_unbox") ||
+        al_equal(rtName, "rt_f64_from_i64_u") ||
         al_equal(rtName, "rt_f64_box") ||
         al_equal(rtName, "rt_f64_box_slow") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
@@ -1312,6 +1318,7 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
         return 1n;
       } else if ((al_equal(rtName, "rt_ffi_free_buf") ||
         al_equal(rtName, "rt_ffi_zeroize") ||
+        al_equal(rtName, "rt_ffi_cbytes_to_val") ||
         al_equal(rtName, "rt_ffi_handle_set") ||
         al_equal(rtName, "rt_ffi_handle_put"))) {
         return 2n;

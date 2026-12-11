@@ -5477,7 +5477,19 @@ function xaBeWasmScfgEmitGuardedLoop(blks, bi, le, lend, nlbl, stgts, inlif, isk
   );
   const fxFast0 = mapPut(mapPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast);
   const fxFast = ((!(bm1 === null)) ? mapPut(fxFast0, "b32-map", bm1) : fxFast0);
-  const rf = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, nth(2n, hb), nth(1n, hb), ivSym);
+  const simdM = (
+    (al_truthy(canB32) &&
+      (!(al_truthy(xaBeWasmO(mc, "no-simd")))) &&
+      (!(al_truthy(xaBeWasmO(mc, "compact")))))
+      ? xaBeWasmF64x2MatchDist(blks, bi, le, ivSym, bm1, fxFast)
+      : null
+  );
+  const preR = (
+    (simdM === null)
+      ? cons(nth(1n, hb), nth(2n, hb))
+      : xaBeWasmEmitF64x2DistPreloop(simdM, fxFast, nth(2n, hb), nth(1n, hb))
+  );
+  const rf = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, tail(preR), head(preR), ivSym);
   const rs = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fx_2, tail(rf), xaObjWasmElse(head(rf)), null);
   const aEnd = xaObjWasmEnd(head(rs));
   const cl = xaBeWasmScfgCloseLoops(le, lend, ls1, aEnd);
@@ -6886,9 +6898,41 @@ function xaBeWasmVlhGuardSpecs(specs, ivOp, fx_2, mc, acc) {
   }
 }
 
-/** Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`. */
+/**
+ * Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+ * Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+ * `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
+ */
 function xaBeWasmVmemAddrUnck(base, off, maxMo, fx_2, mc, acc) {
-  if (al_eq(xaAirVOpTag(off), sym("imm-i"))) {
+  const bm = (fx_2.get("b32-map") ?? null);
+  const bl = (
+    ((!(bm === null)) && al_eq(xaAirVOpTag(base), sym("var")))
+      ? (bm.get(al_str(xaAirVOpArg1(base))) ?? null)
+      : null
+  );
+  const sp = (fx_2.get("mchk-span") ?? null);
+  const aff = ((sp === null) ? null : (sp.get("aff") ?? null));
+  const ap = (
+    ((!(aff === null)) && al_eq(xaAirVOpTag(off), sym("var")))
+      ? (aff.get(al_str(xaAirVOpArg1(off))) ?? null)
+      : null
+  );
+  const il = (
+    ((!(bm === null)) && (!(ap === null)) && (tail(ap) >= 0n) && (tail(ap) <= maxMo))
+      ? (bm.get(head(ap)) ?? null)
+      : null
+  );
+  if ((!(il === null))) {
+    const r0 = (
+      (!(bl === null))
+        ? cons(xaObjWasmLocalGet(bl, acc), mc)
+        : (() => {
+          const rb = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
+          return cons(xaObjWasmOp(167n, head(rb)), tail(rb));
+        })()
+    );
+    return [xaObjWasmOp(106n, xaObjWasmLocalGet(il, head(r0))), tail(r0), tail(ap)];
+  } else if (al_eq(xaAirVOpTag(off), sym("imm-i"))) {
     const k = xaAirVOpArg1(off);
     const r0 = xaBeWasmOp(base, 126n, null, fx_2, mc, acc);
     if (((k >= 0n) && (k <= maxMo))) {
@@ -6922,11 +6966,10 @@ function xaBeWasmEmitVmem(ins, bi, ii, storeP, fx_2, mc, acc) {
     al_bool((!(skip === null))) &&
     al_bool((!((skip.get(al_wrap((al_wrap((bi * 4294967296n)) + ii))) ?? null) === null)))
   );
-  const r0 = (
-    al_truthy(unck)
-      ? xaBeWasmVmemAddrUnck(nth(1n, args), nth(2n, args), 4096n, fx_2, mc, acc)
-      : xaBeWasmVmemAddr(nth(1n, args), nth(2n, args), fx_2, mc, acc)
-  );
+  const r0 = (al_truthy(unck) ? xaBeWasmVmemAddrUnck(nth(1n, args), nth(2n, args), 4096n, fx_2, mc, acc) : (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc)) ? (() => {
+    const ri = xaBeWasmAddrInline(nth(1n, args), nth(2n, args), 16n, fx_2, mc, acc);
+    return [head(ri), tail(ri), xaBeWasmMoff(nth(2n, args))];
+  })() : xaBeWasmVmemAddr(nth(1n, args), nth(2n, args), fx_2, mc, acc)));
   if (al_truthy(storeP)) {
     const r1 = xaBeWasmOp(nth(3n, args), 123n, null, fx_2, nth(1n, r0), head(r0));
     return cons(xaBeWasmStoreTyO("vec", nth(2n, r0), head(r1)), tail(r1));

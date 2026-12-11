@@ -508,7 +508,7 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
                     xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "f64"),
                     lambda: xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")
                 )
-            elif (al_equal(cname, "rt_b_f64") and
+            elif ((al_equal(cname, "rt_b_f64") or al_equal(cname, "rt_b_f64_i64")) and
                 al_num_eq(xa_list_len(args), 2) and
                 al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
                 return True

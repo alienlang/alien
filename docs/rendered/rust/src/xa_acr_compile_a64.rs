@@ -1595,7 +1595,7 @@ pub fn xa_acr_compile_a64_obj_cli() -> Val {
     let file_path = opts.get("file");
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
-    let o2 = (!opts.get("o2").is_none());
+    let o2 = opts.get("o2");
     let _chk1 = if (stringp(out_obj) && (out_obj.len() > 0)) {
         true
     } else {

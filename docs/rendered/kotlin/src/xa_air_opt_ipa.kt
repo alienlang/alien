@@ -1423,7 +1423,10 @@ fun xaAirIpaSpecHofLoop(fs: Any?, orig: Any?, st: Any?, acc: Any?, chg: Any?): A
 
 // Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 fun xaAirIpaSpecHof(funcs: Any?, dataKinds: Any?): Any? {
-    if (!(xaAirOptParAnyLoopOptP(funcs) != null)) {
+    if (!(xaAirOptParAnyLoopOptP(funcs) != null) ||
+        (pairp(funcs) &&
+            (xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "opt-size") != null ||
+                xaAirVHasAttrP(xaAirFnAttrs(funcs.first), "wasm-compact") != null))) {
         return funcs
     } else {
         val fm = xaAirSroaFnMap(funcs, emptyMap())
@@ -5183,7 +5186,9 @@ private fun xaAirIpaFixCands(funcs: Any?, acc: Any?): Any? {
         val nb = blks.size
         val blkidx = xaAirFnBlkidx(fn)
         val nacc = run {
-            if (xaAirFnCaps(fn) == 0L &&
+            if (xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != null &&
+                !(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != null) &&
+                !(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact") != null) &&
                 xaListLen(xaAirFnRets(fn)) == 1L &&
                 nb >= 1L &&
                 blkidx != null &&
@@ -5192,9 +5197,10 @@ private fun xaAirIpaFixCands(funcs: Any?, acc: Any?): Any? {
                 !(xaAirOptHInlineEntryHasPredP(blks, 0L, nb, blkidx) != null)) {
                 val blk0 = blks[0]
                 val pidxM = xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0L, emptyMap())
+                val minFix = if (pidxM.size > 6L) 1L else 2L
                 val insts = xaAirBlkInsts(blk0)
-                val fm = if (pidxM.size < 2L) emptyMap() else xaAirIpaFixScanEntry(insts, 0L, insts.size, pidxM, emptyMap())
-                if (fm.size >= 2L) {
+                val fm = if (pidxM.size < minFix) emptyMap() else xaAirIpaFixScanEntry(insts, 0L, insts.size, pidxM, emptyMap())
+                if (fm.size >= minFix) {
                     (acc + (xaAirFnName(fn) to Pair(fn, fm)))
                 } else {
                     acc
@@ -5289,7 +5295,7 @@ private fun xaAirIpaFixOpP(opnd: Any?, blks: Any?, vt: Any?, incM: Any?, fuel: L
 }
 
 // True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-private fun xaAirIpaFixArgsOkP(cargs: Any?, idx: Long, fixIdxM: Any?, blks: Any?, vt: Any?, incM: Any?): Any? {
+fun xaAirIpaFixArgsOkP(cargs: Any?, idx: Long, fixIdxM: Any?, blks: Any?, vt: Any?, incM: Any?): Any? {
     when {
         cargs == null -> {
             return true
@@ -5318,7 +5324,7 @@ private fun xaAirIpaFixAddPfacts(params: Any?, idx: Long, fixIdxM: Any?, acc: An
 }
 
 // Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-private fun xaAirIpaFixFreshName(base: Any?, id: Long, fm: Any?): Any? {
+fun xaAirIpaFixFreshName(base: Any?, id: Long, fm: Any?): Any? {
     val cand = if (id == 0L) base + "__fx" else base + "__fx_" + id.toString()
     if (fm.containsKey(cand)) {
         return xaAirIpaFixFreshName(base, id + 1L, fm)
@@ -5328,7 +5334,7 @@ private fun xaAirIpaFixFreshName(base: Any?, id: Long, fm: Any?): Any? {
 }
 
 // Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-private fun xaAirIpaFixMakeClone(fn: Any?, fixIdxM: Any?, newName: Any?): Any? {
+fun xaAirIpaFixMakeClone(fn: Any?, fixIdxM: Any?, newName: Any?): Any? {
     val blks = xaAirFnBlocks(fn)
     val nb = blks.size
     val blk0 = blks[0]
@@ -5373,8 +5379,6 @@ private fun xaAirIpaFixRwInsts(insts: Any?, i: Long, n: Long, callerNm: Any?, bl
                 xaAirVOpTag(args.first) == "imm-sym" &&
                 !(xaAirVHasAttrP(attrs, "noinline") != null) &&
                 !(xaAirVHasAttrP(attrs, "ret-guard") != null) &&
-                !(xaAirVHasAttrP(attrs, "cap") != null) &&
-                !(xaAirVHasAttrP(attrs, "caps") != null) &&
                 !(xaAirVHasAttrP(attrs, "unique") != null)) {
                 xaAirVOpArg1(args.first).toString()
             } else {
@@ -5446,14 +5450,16 @@ private fun xaAirIpaFixRwBlks(blks: Any?, b: Long, nb: Long, callerNm: Any?, vt:
         val blk = blks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
         val r = xaAirIpaFixRwInsts(insts, 0L, insts.size, callerNm, blks, vt, incM, cands, st, null, null)
+        val rt = xaAirIpaFixRwTerm(xaAirBlkTerm(blk), callerNm, blks, vt, incM, cands, nth(1L, r))
+        val bchg = (nth(2L, r) != null || nth(2L, rt) != null)
         val nblk = run {
-            if (nth(2L, r) != null) {
+            if (bchg != null) {
                 xaAirMkBlk(
                     b,
                     xaAirBlkName(blk),
                     xaAirBlkParams(blk),
                     nth(0L, r),
-                    xaAirBlkTerm(blk),
+                    nth(0L, rt),
                     xaAirBlkAttrs(blk)
                 )
             } else {
@@ -5468,26 +5474,27 @@ private fun xaAirIpaFixRwBlks(blks: Any?, b: Long, nb: Long, callerNm: Any?, vt:
             vt,
             incM,
             cands,
-            nth(1L, r),
+            nth(1L, rt),
             Pair(nblk, acc),
-            (chg != null || nth(2L, r) != null)
+            (chg != null || bchg != null)
         )
     }
 }
 
-// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+// True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 private fun xaAirIpaFixHasSiteP(blks: Any?, b: Long, nb: Long, callerNm: Any?, cands: Any?): Any? {
     when {
         b >= nb -> {
             return null
         }
-        xaAirOptHInlineInstsSiteP(
-            xaAirBlkInsts(blks[b.toInt()]),
-            0L,
-            xaAirBlkInsts(blks[b.toInt()]).size,
-            cands,
-            callerNm
-        ) != null -> {
+        (xaAirOptHInlineInstsSiteP(
+                xaAirBlkInsts(blks[b.toInt()]),
+                0L,
+                xaAirBlkInsts(blks[b.toInt()]).size,
+                cands,
+                callerNm
+            ) != null ||
+            xaAirIpaFixTermSiteP(xaAirBlkTerm(blks[b.toInt()]), cands, callerNm) != null) -> {
             return true
         }
         else -> {

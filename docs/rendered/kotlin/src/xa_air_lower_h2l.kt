@@ -1856,7 +1856,8 @@ fun xaAirH2lInstKind(op: Any?, args: Any?, facts: Any?, kindMap: Any?, dataMap: 
                     rtn == "rt_b_f64_fma" ||
                     rtn == "rt_b_f32_fma" ||
                     rtn == "rt_b_f64_sqrt" ||
-                    rtn == "rt_b_f64") -> {
+                    rtn == "rt_b_f64" ||
+                    rtn == "rt_b_f64_i64") -> {
                     return "f64"
                 }
                 (rtn == "rt_b_make_map" ||

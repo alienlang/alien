@@ -1767,7 +1767,7 @@
 ;;; overhead, and exposes constant `t`/`nil`/fixnum returns to AIR-H jump threading.
 
 ;; True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact.
-(def- xa-air-opt-ll-params-ok-p (ps)
+(def xa-air-opt-ll-params-ok-p (ps)
   (if (null ps)
     t
     (let ((fs (xa-air-v-param-facts (car ps))))
@@ -1777,30 +1777,53 @@
         nil
         (xa-air-opt-ll-params-ok-p (cdr ps))))))
 
-;; True when instruction `ins` is pure read-only leaf AIR-H (no calls, allocs, stores, or region/special ops).
-(def- xa-air-opt-ll-inst-ok-p (ins valtbl data-kinds cname)
+;; True when runtime helper `rtn` is a pure read-only scalar/typed-vector op lowered unboxed in H2L (safe to inline
+;; inside a single-caller pure leaf loop without introducing stores, escapes, or non-leaf calls).
+(def- xa-air-opt-ll-pure-rt-p (rtn)
+  (or (equal rtn "rt_b_f64_vec_ref") (equal rtn "rt_b_f32_vec_ref") (equal rtn "rt_b_i64_vec_ref")
+      (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_u8_vec_ref")
+      (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len") (equal rtn "rt_b_i64_vec_len")
+      (equal rtn "rt_b_i32_vec_len") (equal rtn "rt_b_u8_vec_len")
+      (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
+      (equal rtn "rt_b_f64_neg") (equal rtn "rt_b_f64_abs") (equal rtn "rt_b_f64_sqrt")
+      (equal rtn "rt_b_f64_min") (equal rtn "rt_b_f64_max")
+      (equal rtn "rt_b_f64_lt") (equal rtn "rt_b_f64_le") (equal rtn "rt_b_f64_gt")
+      (equal rtn "rt_b_f64_ge") (equal rtn "rt_b_f64_eq")))
+
+;; True when instruction `ins` is pure read-only leaf AIR-H (single-caller leaf loops also admit unboxed f64/typed-vec ops).
+(def- xa-air-opt-ll-inst-ok-p (ins valtbl data-kinds cname single-p)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-         (info (xa-air-op-info op)))
+         (info (xa-air-op-info op))
+         (as (xa-air-inst-args ins))
+         (s-f64-ok (and single-p
+                        (or (equal op "h.f64.box") (equal op "h.f64.unbox")
+                            (and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                                 (xa-air-opt-ll-pure-rt-p (str (xa-air-v-op-arg1 (car as)))))))))
     (and (not (null info))
-         (not (xa-air-v-any-call-op-p op))
-         (not (equal op "h.cons")) (not (equal op "h.vec.new")) (not (equal op "h.f64.box"))
-         (not (equal op "h.clo.new")) (not (equal op "h.vec.make")) (not (equal op "h.pvec.new"))
-         (not (equal op "l.alloc")) (not (equal op "l.store")) (not (equal op "l.storex"))
-         (not (equal op "l.store.wb")) (not (equal op "l.tc.store")) (not (equal op "l.alloca"))
-         ;; Reject alloc/write/move/hp/sync effects (flags/eff bits 2|4|8|16|128 = 158; safepoint/arena/catch = 193).
-         (fx= (fxand (nth 4 info) 158) 0)
-         (fx= (fxand (nth 5 info) 193) 0)
-         (xa-air-opt-h-inline-inst-ok-p ins valtbl data-kinds t cname))))
+         (if s-f64-ok
+           (and (not (xa-air-v-is-consuming-p ins))
+                (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
+                (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl))
+                (xa-air-opt-h-inline-data-ok-p as data-kinds))
+           (and (not (xa-air-v-any-call-op-p op))
+                (not (equal op "h.cons")) (not (equal op "h.vec.new")) (not (equal op "h.f64.box"))
+                (not (equal op "h.clo.new")) (not (equal op "h.vec.make")) (not (equal op "h.pvec.new"))
+                (not (equal op "l.alloc")) (not (equal op "l.store")) (not (equal op "l.storex"))
+                (not (equal op "l.store.wb")) (not (equal op "l.tc.store")) (not (equal op "l.alloca"))
+                ;; Reject alloc/write/move/hp/sync effects (flags/eff bits 2|4|8|16|128 = 158; safepoint/arena/catch = 193).
+                (fx= (fxand (nth 4 info) 158) 0)
+                (fx= (fxand (nth 5 info) 193) 0)
+                (xa-air-opt-h-inline-inst-ok-p ins valtbl data-kinds t cname))))))
 
 ;; Validates every instruction in `insts[i..n)` as pure read-only leaf AIR-H.
-(def- xa-air-opt-ll-insts-ok-p ((insts vec) (i i64) (n i64) valtbl data-kinds cname)
+(def xa-air-opt-ll-insts-ok-p ((insts vec) (i i64) (n i64) valtbl data-kinds cname single-p)
   (cond
     ((fx>= i n) t)
-    ((not (xa-air-opt-ll-inst-ok-p (vec-ref insts i) valtbl data-kinds cname)) nil)
-    (t (xa-air-opt-ll-insts-ok-p insts (fx+ i 1) n valtbl data-kinds cname))))
+    ((not (xa-air-opt-ll-inst-ok-p (vec-ref insts i) valtbl data-kinds cname single-p)) nil)
+    (t (xa-air-opt-ll-insts-ok-p insts (fx+ i 1) n valtbl data-kinds cname single-p))))
 
 ;; Validates every block `b..nb-1` of a candidate leaf-loop callee; returns total instruction count or -1 on reject.
-(def- xa-air-opt-ll-blks-ok ((blocks vec) (b i64) (nb i64) valtbl blkidx data-kinds cname (ni i64) (nret i64) (max-i i64))
+(def- xa-air-opt-ll-blks-ok ((blocks vec) (b i64) (nb i64) valtbl blkidx data-kinds cname single-p (ni i64) (nret i64) (max-i i64))
   (if (fx>= b nb)
     (if (fx>= nret 1) ni -1)
     (let* ((blk (vec-ref blocks b))
@@ -1820,8 +1843,8 @@
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
                (xa-air-opt-ll-params-ok-p (xa-air-blk-params blk))
-               (xa-air-opt-ll-insts-ok-p insts 0 k valtbl data-kinds cname))
-        (xa-air-opt-ll-blks-ok blocks (fx+ b 1) nb valtbl blkidx data-kinds cname ni1
+               (xa-air-opt-ll-insts-ok-p insts 0 k valtbl data-kinds cname single-p))
+        (xa-air-opt-ll-blks-ok blocks (fx+ b 1) nb valtbl blkidx data-kinds cname single-p ni1
           (if (equal top "ret") (fx+ nret 1) nret) max-i)
         -1))))
 
@@ -1855,7 +1878,7 @@
       (xa-air-opt-ll-cnt-blks blocks (fx+ b 1) nb a2))))
 
 ;; Counts direct calls across all functions in `fns`.
-(def- xa-air-opt-ll-cnt-fns (fns acc)
+(def xa-air-opt-ll-cnt-fns (fns acc)
   (if (null fns)
     acc
     (let ((blks (xa-air-fn-blocks (car fns))))
@@ -1872,17 +1895,20 @@
            (blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
            (sites (let ((c (get cnts nm))) (if (null c) 0 c)))
+           (size-p (or (xa-air-v-has-attr-p attrs "opt-size") (xa-air-v-has-attr-p attrs "wasm-compact")))
            (ok0 (and (xa-air-opt-licm-tag-p attrs "loop-opt")
                      (not (xa-air-v-has-attr-p attrs "wproof-body"))
                      (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
                      (equal (xa-air-fn-caps fn) 0)
                      (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
-                     (fx>= nb 2) (fx<= nb 8) (fx>= sites 1)
+                     (fx>= nb 2) (fx<= nb 8) (if size-p (fx= sites 1) (fx>= sites 1))
                      (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))
                      (not (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))))
+           (single-p (and (fx= sites 1) (not (xa-air-v-has-attr-p attrs "entry"))
+                          (not (xa-air-v-has-attr-p attrs "ffi-export"))))
            (ni (if ok0
                  (xa-air-opt-ll-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn)
-                   (put data-kinds 'trap-ok t) nm 0 0 16)
+                   (put data-kinds 'trap-ok t) nm nil 0 0 (if single-p 24 16))
                  -1)))
       (xa-air-opt-ll-build-cands (cdr fns) data-kinds cnts
         (if (fx>= ni 0) (put acc nm (cons fn ni)) acc)))))
@@ -1904,18 +1930,25 @@
                   (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
                   (as (xa-air-inst-args ins))
                   (pf (cond
-                        ((and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-                              (let ((rn (str (xa-air-v-op-arg1 (car as)))))
-                                (or (equal rn "rt_b_bytes_find_byte") (equal rn "rt_b_bytes_skip_ws")
-                                    (equal rn "rt_b_bytes_scan_atom") (equal rn "rt_b_bytes_find_json_special"))))
-                         "fix")
+                        ((and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
+                         (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                           (cond
+                             ((or (equal rn "rt_b_bytes_find_byte") (equal rn "rt_b_bytes_skip_ws")
+                                  (equal rn "rt_b_bytes_scan_atom") (equal rn "rt_b_bytes_find_json_special"))
+                              "fix")
+                             ((or (equal rn "rt_fbip_f64_vec_set") (equal rn "rt_b_f64_vec_set")) (list "kind" "f64-vec"))
+                             ((or (equal rn "rt_fbip_f32_vec_set") (equal rn "rt_b_f32_vec_set")) (list "kind" "f32-vec"))
+                             ((or (equal rn "rt_fbip_i64_vec_set") (equal rn "rt_b_i64_vec_set")) (list "kind" "i64-vec"))
+                             ((or (equal rn "rt_fbip_i32_vec_set") (equal rn "rt_b_i32_vec_set")) (list "kind" "i32-vec"))
+                             ((or (equal rn "rt_fbip_u8_vec_set") (equal rn "rt_b_u8_vec_set")) (list "kind" "u8-vec"))
+                             (t (xa-air-opt-h-def-proven-fact op as)))))
                         (t (xa-air-opt-h-def-proven-fact op as)))))
              (if (null pf) fs (xa-air-opt-facts-add fs pf)))
            fs)))
       (t nil))))
 
 ;; Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
-(def- xa-air-opt-ll-args-ok-p (cargs cparams valtbl blocks)
+(def xa-air-opt-ll-args-ok-p (cargs cparams valtbl blocks)
   (cond
     ((and (null cargs) (null cparams)) t)
     ((or (null cargs) (null cparams)) nil)
@@ -1943,14 +1976,14 @@
          (xa-air-opt-ll-rets-cover-p cblocks (fx+ b 1) nb cvaltbl need-facts))))))
 
 ;; Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`.
-(def- xa-air-opt-ll-pick-pfx ((k i64) blkidx valtbl)
+(def xa-air-opt-ll-pick-pfx ((k i64) blkidx valtbl)
   (let ((pfx (cat "ll" (str k) "#")))
     (if (and (xa-air-opt-bw-pfx-free-p (map-keys blkidx) pfx) (xa-air-opt-bw-pfx-free-p (map-keys valtbl) pfx))
       pfx
       (xa-air-opt-ll-pick-pfx (fx+ k 1) blkidx valtbl))))
 
 ;; Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`.
-(def- xa-air-opt-ll-ren-maps ((cblocks vec) (b i64) (nb i64) pfx vren bren)
+(def xa-air-opt-ll-ren-maps ((cblocks vec) (b i64) (nb i64) pfx vren bren)
   (if (fx>= b nb)
     (cons vren bren)
     (let* ((blk (vec-ref cblocks b))
@@ -1971,7 +2004,7 @@
     (xa-air-opt-ll-ren-is insts (fx+ i 1) n pfx (xa-air-opt-ll-ren-ps (xa-air-inst-dsts (vec-ref insts i)) pfx vren))))
 
 ;; Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`.
-(def- xa-air-opt-ll-prep-args (cargs cparams pfx (j i64) src ops-acc ins-acc)
+(def xa-air-opt-ll-prep-args (cargs cparams pfx (j i64) src ops-acc ins-acc)
   (if (null cargs)
     (cons (reverse ops-acc) (reverse ins-acc))
     (let* ((a (car cargs)) (pty (str (xa-air-v-param-type (car cparams)))))
@@ -2005,7 +2038,7 @@
     (xa-air-opt-ll-vec-slice insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
 ;; Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`).
-(def- xa-air-opt-ll-merge-eff (fn cfn)
+(def xa-air-opt-ll-merge-eff (fn cfn)
   (let* ((fe (let ((e (xa-air-fn-effects fn))) (if (numberp e) e 0)))
          (ce (let ((e (xa-air-fn-effects cfn))) (if (numberp e) e 0)))
          (dv (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "total") 0 64))
@@ -2074,7 +2107,7 @@
       (if (not (null hit)) hit (xa-air-opt-ll-find-site (fx+ b 1) nb caller-nm caller-rets blocks valtbl cands budget)))))
 
 ;; Inserts `extra` blocks right after block `b` (replacing `blocks[b]` with `new-b`), preserving hot block layout.
-(def- xa-air-opt-ll-splice-blks ((blocks vec) (i i64) (nb i64) (b i64) new-b extra acc)
+(def xa-air-opt-ll-splice-blks ((blocks vec) (i i64) (nb i64) (b i64) new-b extra acc)
   (cond
     ((fx>= i nb) (xa-air-list-to-vec (reverse acc)))
     ((fx= i b)
@@ -2131,7 +2164,7 @@
           (xa-air-opt-ll-fn-loop (xa-air-opt-ll-apply fn hit) cands (fx- rem 1) (fx- budget (nth 4 hit))))))))
 
 ;; Applies leaf-loop inlining across all `-O2` (`loop-opt`) functions in `fns`.
-(def- xa-air-opt-ll-map-fns (fns cands acc)
+(def xa-air-opt-ll-map-fns (fns cands acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
@@ -2152,10 +2185,11 @@
       fns
       (xa-air-opt-ll-map-fns fns cands nil))))
 
-;; Public `-O2` pure leaf-loop inlining pass (2 rounds so 1-block wrappers like `list-len -> list-len-loop` also inline).
+;; Public `-O2` pure leaf-loop inlining + mutual-tailcall trampoline fusion pass.
 (def xa-air-opt-h-inline-leaf-loops-fns (fns data-kinds)
-  (let ((f1 (xa-air-opt-ll-round fns data-kinds)))
-    (if (eq f1 fns) fns (xa-air-opt-ll-round f1 data-kinds))))
+  (let* ((f1 (xa-air-opt-ll-round fns data-kinds))
+         (f2 (if (eq f1 fns) fns (xa-air-opt-ll-round f1 data-kinds))))
+    (xa-air-opt-h-fuse-mutual-tc-fns f2 data-kinds)))
 
 ;;; ============================================================================
 ;;; Pass D: Generalized Pair-First List-Loop Flip (xa-air-opt-l-pair-first)

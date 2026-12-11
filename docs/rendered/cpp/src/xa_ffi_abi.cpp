@@ -700,7 +700,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(ty, "f32") ||
       al_equal(ty, "bool") ||
       al_equal(ty, "c-ptr") ||
-      al_equal(ty, "c-str")));
+      al_equal(ty, "c-str") ||
+      al_equal(ty, "c-bytes")));
 }
 
 /// Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
@@ -756,7 +757,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "f64";
   } else if (al_equal(ty, "bool")) {
     return "bool";
-  } else if (al_equal(ty, "c-str")) {
+  } else if (al_equal(ty, "c-str") || al_equal(ty, "c-bytes")) {
     return "str";
   } else {
     return int64_t{0};
@@ -803,7 +804,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_equal(norm_ty, "f64");
   } else if (al_equal(ffi_ty, "bool")) {
     return al_equal(norm_ty, "bool");
-  } else if (al_equal(ffi_ty, "c-str")) {
+  } else if (al_equal(ffi_ty, "c-str") || al_equal(ffi_ty, "c-bytes")) {
     return al_equal(norm_ty, "str");
   } else {
     return nullptr;
@@ -836,8 +837,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         true
       );
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str")) {
-        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": c-str is param-only and disallowed as c-fn return type"))));
+      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes")) {
+        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as c-fn return type"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid c-fn return type ", al_str(raw_ret))))));
       } else {
@@ -882,6 +883,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         const auto ty = xa_ffi_type_tok(raw_ty);
         if (al_equal(ty, "void")) {
           throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": void is only allowed as a return type"))));
+        } else if (al_equal(ty, "c-bytes") && (al_truthy(allow_cfn) || al_truthy(in_cfn))) {
+          throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": c-bytes is only supported in export-c parameters in v1"))));
         } else if (al_is_null(xa_ffi_atomic_param_type_valid_p(ty))) {
           throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI parameter type ", al_str(raw_ty))))));
         } else {
@@ -993,8 +996,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("extern-c ", al_str(aname_sym));
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, true, nullptr);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str")) {
-        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": c-str is param-only and disallowed as return type in v1"))));
+      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes")) {
+        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
       } else {
@@ -1074,8 +1077,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("export-c ", c_sym);
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, nullptr, nullptr);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str")) {
-        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": c-str is param-only and disallowed as return type in v1"))));
+      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes")) {
+        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
       } else {
@@ -1113,8 +1116,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("ffi-callback ", al_str(afn_sym));
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, nullptr, true);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str")) {
-        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": c-str is param-only and disallowed as return type in v1"))));
+      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes")) {
+        throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
       } else {
@@ -2787,6 +2790,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "void *";
   } else if (al_equal(ty, "c-str")) {
     return "const char *";
+  } else if (al_equal(ty, "c-bytes")) {
+    return "const uint8_t *";
   } else if (al_equal(ty, "void")) {
     return "void";
   } else {
@@ -3050,9 +3055,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto p = al_head(ps);
     const auto pnm0 = xa_ffi_c_param_name(al_head(p), idx);
     const auto pnm = xa_ffi_c99_dedup_param(pnm0, idx, seen);
-    const auto nseen = al_put(seen, pnm, true);
+    const auto nseen0 = al_put(seen, pnm, true);
+    const auto is_cb = al_equal(al_tail(p), "c-bytes");
+    const auto lnm = al_if(al_truthy(is_cb), [&]() { return xa_ffi_c99_dedup_param(al_cat(pnm, "_len"), idx, nseen0); }, [&]() { return ""; });
+    const auto nseen = al_if(al_truthy(is_cb), [&]() { return al_put(nseen0, lnm, true); }, [&]() { return nseen0; });
     const auto cty = xa_ffi_type_to_c99_with_cb(al_tail(p), cb_map);
-    const auto decl = xa_ffi_c99_decl(cty, pnm);
+    const auto decl = al_if(al_truthy(is_cb), [&]() { return al_cat(xa_ffi_c99_decl("const uint8_t *", pnm), al_cat(", ", xa_ffi_c99_decl("size_t", lnm))); }, [&]() { return xa_ffi_c99_decl(cty, pnm); });
     const auto nacc = al_if((idx == int64_t{0}), [&]() { return decl; }, [&]() { return al_cat(acc, al_cat(", ", decl)); });
     return xa_ffi_c99_params_loop_cb(al_tail(ps), al_fx_add(idx, int64_t{1}), nseen, cb_map, nacc);
   }
@@ -3489,7 +3497,25 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto ty = xa_ffi_param_ty_of(al_head(ps));
     const auto sz = xa_ffi_type_size(ty);
     const auto is_fpr = xa_ffi_type_is_fpr_p(ty);
-    if (al_truthy(is_fpr) && (fpr < int64_t{8})) {
+    if (al_equal(ty, "c-bytes")) {
+      const auto p_cls = ((gpr < max_gpr) ? "gpr" : "stack");
+      const auto p_slot = al_if((gpr < max_gpr), [&]() { return gpr; }, [&]() { return stk_off; });
+      const auto g1 = al_if((gpr < max_gpr), [&]() { return al_fx_add(gpr, int64_t{1}); }, [&]() { return gpr; });
+      const auto s1 = al_if((gpr < max_gpr), [&]() { return stk_off; }, [&]() { return al_fx_add(stk_off, int64_t{8}); });
+      const auto l_cls = ((g1 < max_gpr) ? "gpr" : "stack");
+      const auto l_slot = al_if((g1 < max_gpr), [&]() { return g1; }, [&]() { return s1; });
+      const auto g2 = al_if((g1 < max_gpr), [&]() { return al_fx_add(g1, int64_t{1}); }, [&]() { return g1; });
+      const auto s2 = al_if((g1 < max_gpr), [&]() { return s1; }, [&]() { return al_fx_add(s1, int64_t{8}); });
+      return xa_ffi_classify_indep8_loop(
+        al_tail(ps),
+        al_fx_add(idx, int64_t{1}),
+        g2,
+        fpr,
+        s2,
+        max_gpr,
+        al_cons(al_list(idx, "cbytes", al_cons(p_cls, p_slot), al_cons(l_cls, l_slot)), acc)
+      );
+    } else if (al_truthy(is_fpr) && (fpr < int64_t{8})) {
       return xa_ffi_classify_indep8_loop(
         al_tail(ps),
         al_fx_add(idx, int64_t{1}),
@@ -3532,7 +3558,25 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sz = xa_ffi_type_size(ty);
     const auto is_fpr = xa_ffi_type_is_fpr_p(ty);
     const auto is_var = ((nfixed > int64_t{0}) && (idx >= nfixed));
-    if (al_truthy(is_var)) {
+    if (al_equal(ty, "c-bytes")) {
+      const auto p_cls = ((gpr < int64_t{8}) ? "gpr" : "stack");
+      const auto p_off = al_if((gpr < int64_t{8}), [&]() { return gpr; }, [&]() { return xa_ffi_align_up(stk_off, int64_t{8}); });
+      const auto g1 = al_if((gpr < int64_t{8}), [&]() { return al_fx_add(gpr, int64_t{1}); }, [&]() { return gpr; });
+      const auto s1 = al_if((gpr < int64_t{8}), [&]() { return stk_off; }, [&]() { return al_fx_add(p_off, int64_t{8}); });
+      const auto l_cls = ((g1 < int64_t{8}) ? "gpr" : "stack");
+      const auto l_off = al_if((g1 < int64_t{8}), [&]() { return g1; }, [&]() { return xa_ffi_align_up(s1, int64_t{8}); });
+      const auto g2 = al_if((g1 < int64_t{8}), [&]() { return al_fx_add(g1, int64_t{1}); }, [&]() { return g1; });
+      const auto s2 = al_if((g1 < int64_t{8}), [&]() { return s1; }, [&]() { return al_fx_add(l_off, int64_t{8}); });
+      return xa_ffi_classify_apple_a64_loop(
+        al_tail(ps),
+        al_fx_add(idx, int64_t{1}),
+        g2,
+        fpr,
+        s2,
+        nfixed,
+        al_cons(al_list(idx, "cbytes", al_cons(p_cls, p_off), al_cons(l_cls, l_off)), acc)
+      );
+    } else if (al_truthy(is_var)) {
       const auto off = xa_ffi_align_up(stk_off, int64_t{8});
       return xa_ffi_classify_apple_a64_loop(
         al_tail(ps),

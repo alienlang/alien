@@ -383,7 +383,8 @@ func xaFfiAtomicParamTypeValidP(ty any) any {
 			alEqual(ty, "f32") ||
 			alEqual(ty, "bool") ||
 			alEqual(ty, "c-ptr") ||
-			alEqual(ty, "c-str")))
+			alEqual(ty, "c-str") ||
+			alEqual(ty, "c-bytes")))
 }
 
 // Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
@@ -437,7 +438,7 @@ func xaFfiTypeToAlienNorm(ty any) any {
 		return "f64"
 	} else if alEqual(ty, "bool") {
 		return "bool"
-	} else if alEqual(ty, "c-str") {
+	} else if (alEqual(ty, "c-str") || alEqual(ty, "c-bytes")) {
 		return "str"
 	} else {
 		return 0
@@ -478,7 +479,7 @@ func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 		return alEqual(normTy, "f64")
 	} else if alEqual(ffiTy, "bool") {
 		return alEqual(normTy, "bool")
-	} else if alEqual(ffiTy, "c-str") {
+	} else if (alEqual(ffiTy, "c-str") || alEqual(ffiTy, "c-bytes")) {
 		return alEqual(normTy, "str")
 	} else {
 		return nil
@@ -504,8 +505,8 @@ func xaFfiParseCFnType(raw any, ctx any) any {
 		} else {
 			ps := xaFfiParseParamsLoopOpts(rawPs, nil, nil, alCat(ctx, " c-fn"), nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as c-fn return type")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as c-fn return type")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid c-fn return type ", alStr(rawRet)))))
 			} else {
@@ -548,6 +549,8 @@ func xaFfiParseParamsLoopOpts(ps any, seen any, acc any, ctx any, allowCfn any, 
 				ty := xaFfiTypeTok(rawTy)
 				if alEqual(ty, "void") {
 					panic(alCat("FFI error in ", alCat(ctx, ": void is only allowed as a return type")))
+				} else if (alEqual(ty, "c-bytes") && (alTruthy(allowCfn) || alTruthy(inCfn))) {
+					panic(alCat("FFI error in ", alCat(ctx, ": c-bytes is only supported in export-c parameters in v1")))
 				} else if (xaFfiAtomicParamTypeValidP(ty) == nil) {
 					panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI parameter type ", alStr(rawTy)))))
 				} else {
@@ -659,8 +662,8 @@ func xaFfiParseExtern(form any) any {
 			ctx := alCat("extern-c ", alStr(anameSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, true, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -740,8 +743,8 @@ func xaFfiParseExport(form any) any {
 			ctx := alCat("export-c ", cSym)
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, nil)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -779,8 +782,8 @@ func xaFfiParseCallback(form any) any {
 			ctx := alCat("ffi-callback ", alStr(afnSym))
 			params := xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, true)
 			rty := xaFfiTypeTok(rawRet)
-			if alEqual(rty, "c-str") {
-				panic(alCat("FFI error in ", alCat(ctx, ": c-str is param-only and disallowed as return type in v1")))
+			if (alEqual(rty, "c-str") || alEqual(rty, "c-bytes")) {
+				panic(alCat("FFI error in ", alCat(ctx, alCat(": ", alCat(rty, " is param-only and disallowed as return type in v1")))))
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
@@ -2275,6 +2278,8 @@ func xaFfiTypeToC99(ty any) any {
 		return "void *"
 	} else if alEqual(ty, "c-str") {
 		return "const char *"
+	} else if alEqual(ty, "c-bytes") {
+		return "const uint8_t *"
 	} else if alEqual(ty, "void") {
 		return "void"
 	} else {
@@ -2538,9 +2543,12 @@ func xaFfiC99ParamsLoopCb(ps any, idx any, seen any, cbMap any, acc any) any {
 		p := alHead(ps)
 		pnm0 := xaFfiCParamName(alHead(p), idx)
 		pnm := xaFfiC99DedupParam(pnm0, idx, seen)
-		nseen := alPut(seen, pnm, true)
+		nseen0 := alPut(seen, pnm, true)
+		isCb := alEqual(alTail(p), "c-bytes")
+		lnm := func() any { if alTruthy(isCb) { return xaFfiC99DedupParam(alCat(pnm, "_len"), idx, nseen0) }; return "" }()
+		nseen := func() any { if alTruthy(isCb) { return alPut(nseen0, lnm, true) }; return nseen0 }()
 		cty := xaFfiTypeToC99WithCb(alTail(p), cbMap)
-		decl := xaFfiC99Decl(cty, pnm)
+		decl := func() any { if alTruthy(isCb) { return alCat(xaFfiC99Decl("const uint8_t *", pnm), alCat(", ", xaFfiC99Decl("size_t", lnm))) }; return xaFfiC99Decl(cty, pnm) }()
 		nacc := func() any { if (idx == 0) { return decl }; return alCat(acc, alCat(", ", decl)) }()
 		return xaFfiC99ParamsLoopCb(alTail(ps), alWrap((idx + 1)), nseen, cbMap, nacc)
 	}
@@ -2935,7 +2943,25 @@ func xaFfiClassifyIndep8Loop(ps any, idx any, gpr any, fpr any, stkOff any, maxG
 		ty := xaFfiParamTyOf(alHead(ps))
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
-		if (alTruthy(isFpr) && (fpr < 8)) {
+		if alEqual(ty, "c-bytes") {
+			pCls := func() any { if (gpr < maxGpr) { return "gpr" }; return "stack" }()
+			pSlot := func() any { if (gpr < maxGpr) { return gpr }; return stkOff }()
+			g1 := func() any { if (gpr < maxGpr) { return alWrap((gpr + 1)) }; return gpr }()
+			s1 := func() any { if (gpr < maxGpr) { return stkOff }; return alWrap((stkOff + 8)) }()
+			lCls := func() any { if (g1 < maxGpr) { return "gpr" }; return "stack" }()
+			lSlot := func() any { if (g1 < maxGpr) { return g1 }; return s1 }()
+			g2 := func() any { if (g1 < maxGpr) { return alWrap((g1 + 1)) }; return g1 }()
+			s2 := func() any { if (g1 < maxGpr) { return s1 }; return alWrap((s1 + 8)) }()
+			return xaFfiClassifyIndep8Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				g2,
+				fpr,
+				s2,
+				maxGpr,
+				alCons([]any{idx, "cbytes", alCons(pCls, pSlot), alCons(lCls, lSlot)}, acc),
+			)
+		} else if (alTruthy(isFpr) && (fpr < 8)) {
 			return xaFfiClassifyIndep8Loop(
 				alTail(ps),
 				alWrap((idx + 1)),
@@ -2978,7 +3004,25 @@ func xaFfiClassifyAppleA64Loop(ps any, idx any, gpr any, fpr any, stkOff any, nf
 		sz := xaFfiTypeSize(ty)
 		isFpr := xaFfiTypeIsFprP(ty)
 		isVar := ((nfixed > 0) && (idx >= nfixed))
-		if alTruthy(isVar) {
+		if alEqual(ty, "c-bytes") {
+			pCls := func() any { if (gpr < 8) { return "gpr" }; return "stack" }()
+			pOff := func() any { if (gpr < 8) { return gpr }; return xaFfiAlignUp(stkOff, 8) }()
+			g1 := func() any { if (gpr < 8) { return alWrap((gpr + 1)) }; return gpr }()
+			s1 := func() any { if (gpr < 8) { return stkOff }; return alWrap((pOff + 8)) }()
+			lCls := func() any { if (g1 < 8) { return "gpr" }; return "stack" }()
+			lOff := func() any { if (g1 < 8) { return g1 }; return xaFfiAlignUp(s1, 8) }()
+			g2 := func() any { if (g1 < 8) { return alWrap((g1 + 1)) }; return g1 }()
+			s2 := func() any { if (g1 < 8) { return s1 }; return alWrap((lOff + 8)) }()
+			return xaFfiClassifyAppleA64Loop(
+				alTail(ps),
+				alWrap((idx + 1)),
+				g2,
+				fpr,
+				s2,
+				nfixed,
+				alCons([]any{idx, "cbytes", alCons(pCls, pOff), alCons(lCls, lOff)}, acc),
+			)
+		} else if alTruthy(isVar) {
 			off := xaFfiAlignUp(stkOff, 8)
 			return xaFfiClassifyAppleA64Loop(
 				alTail(ps),

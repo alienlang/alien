@@ -288,6 +288,7 @@ func xaAirOptHRtProvenFact(_ rtn: Any?) -> Any? {
     if xaAirRtSimdFact(rtn) != nil {
         return xaAirRtSimdFact(rtn)
     } else if (rtn == "rt_b_f64" ||
+        rtn == "rt_b_f64_i64" ||
         rtn == "rt_b_f64_add" ||
         rtn == "rt_b_f64_sub" ||
         rtn == "rt_b_f64_mul" ||
@@ -1037,7 +1038,7 @@ func xaAirOptHEnrichConsumer(_ opstr: Any?, _ args: Any?, _ attrs: Any?, _ fm: A
                         }
                     }())
                     return (a2, nil)
-                } else if (rtn == "rt_b_f64" || rtn == "rt_b_f64_to_str") {
+                } else if (rtn == "rt_b_f64" || rtn == "rt_b_f64_i64" || rtn == "rt_b_f64_to_str") {
                     if xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "fix") != nil {
                         return (xaAirOptAttrsSet(attrs, "k1", "fix"), nil)
                     } else {
@@ -2712,9 +2713,12 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
         let nrets = xaListLen(xaAirFnRets(fn))
         let pureP = xaAirFnCaps(fn) == 0
         let compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
+        let sizeP = (compactP != nil || xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != nil)
         let maxInsts = ({
             if compactP != nil {
                 return 10
+            } else if sizeP != nil {
+                return 12
             } else if pureP != nil {
                 if nrets > 1 {
                     return 64
@@ -2733,12 +2737,23 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
             let term = xaAirBlkTerm(blk0)
             let dk1 = xaAirOptSroaInlKinds(fn, dataKinds)
             return (!(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler") != nil) &&
-                Int64(insts.count) <= ((compactP != nil ? 10 : (pureP != nil ? 20 : 40))) &&
+                Int64(insts.count) <= ({
+                    if compactP != nil {
+                        return 10
+                    } else if sizeP != nil {
+                        return 12
+                    } else if pureP != nil {
+                        return 120
+                    } else {
+                        return 40
+                    }
+                }()) &&
                 xaAirOptHInlineTermOkP(term, nrets, dk1, nil, xaAirFnName(fn)) != nil &&
                 xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
                 xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl) != nil &&
                 xaAirOptHInlineInstsOkP(insts, 0, Int64(insts.count), valtbl, dk1, nil, xaAirFnName(fn)) != nil)
-        } else if (nb >= 2 &&
+        } else if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") != nil) &&
+            nb >= 2 &&
             nrets <= 4 &&
             (compactP != nil ? nb <= 3 : (pureP != nil ? nb <= ((nrets > 1 ? 12 : 360)) : nb <= ((nrets > 1 ? 28 : 36))))) {
             let blk0 = blocks[0]
@@ -4597,9 +4612,11 @@ func xaAirOptHInlineMod(_ hmod: Any?) -> Any? {
                         xaAirW13bPromoteMod(
                             xaAirIpaRetSroa(
                                 xaAirOptHInlineLeafLoopsFns(
-                                    xaAirOptHInlineLocalFns(
-                                        xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
-                                        dataKinds
+                                    xaAirIpaSpecFixnum(
+                                        xaAirOptHInlineLocalFns(
+                                            xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+                                            dataKinds
+                                        )
                                     ),
                                     dataKinds
                                 ),

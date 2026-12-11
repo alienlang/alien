@@ -2989,11 +2989,91 @@ def xa_air_rt_w1n_flt_part_2():
                     [sym("=="), sym("tg"), 6],
                     [
                         sym("let"),
-                        [[sym("f"), sym("f64"), [sym("call"), "rt_f64_unbox", sym("x")]]],
+                        [[sym("f"), sym("f64"), [sym("call"), "rt_w1d_big_to_f64", sym("x")]]],
                         [sym("tailcall"), "rt_f64_box", sym("f")]
                     ]
                 ],
                 [sym("if"), [sym("=="), sym("tg"), 2], [sym("tailcall"), "rt_f64_parse_str", sym("x")]],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), [None]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_f64_from_i64_u",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("f64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]
+                ],
+                [sym("if"), [sym("=="), sym("tg"), 0], [sym("ret"), [sym("i64->f64"), [sym("sar"), sym("w"), 3]]]],
+                [sym("if"), [sym("=="), sym("tg"), 6], [sym("tailcall"), "rt_w1d_big_to_f64", sym("x")]],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 5],
+                    [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
+                            216
+                        ],
+                        [sym("ret"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]]
+                    ]
+                ],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), [sym("bits->f64"), 0]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_f64_i64",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 0],
+                    [sym("tailcall"), "rt_f64_box", [sym("i64->f64"), [sym("sar"), sym("w"), 3]]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 6],
+                    [
+                        sym("let"),
+                        [[sym("f"), sym("f64"), [sym("call"), "rt_w1d_big_to_f64", sym("x")]]],
+                        [sym("tailcall"), "rt_f64_box", sym("f")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 5],
+                    [
+                        sym("progn"),
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
+                                216
+                            ],
+                            [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                        ],
+                        [sym("ret"), sym("x")]
+                    ]
+                ],
                 [sym("call-void"), "rt_err_not_num"],
                 [sym("ret"), [None]]
             ]
