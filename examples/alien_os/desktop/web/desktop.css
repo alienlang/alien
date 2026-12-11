@@ -478,3 +478,37 @@ input, textarea, select {
 .ak-consent-hdr { background: #3b1f6e; color: #f5f3ff; font-weight: 700; font-size: 12px; padding: 8px 10px; border-radius: 6px; }
 .ak-consent-row { font-size: 12px; color: #e8faf6; word-break: break-all; }
 .ak-consent-arm { font-size: 12px; font-weight: 700; background: #0b2e2e; border: 1px solid #2dd4bf; color: #5eead4; padding: 8px 10px; border-radius: 6px; }
+
+/* AlienFS Lab Drawer (CoW Snapshots, Live Revocation & 2-Node AOSYNC1 Merkle Sync) */
+.fs-lab-panel { background: #0d1117; border-left: 1px solid #30363d; color: #e6edf3; padding: 10px; padding-bottom: max(16px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+.fs-lab-panel[hidden] { display: none; }
+.fslab-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #21262d; }
+.fslab-title { font-size: 14px; color: #58a6ff; }
+.fslab-tabs, .fslab-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.fslab-tab, .fslab-pill, .fslab-btn, .fslab-btn-sm { min-height: 44px; touch-action: manipulation; }
+.fslab-tab { flex: 1 1 auto; }
+.fslab-body { display: flex; flex-direction: column; gap: 8px; }
+.fslab-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.fslab-subcard { background: #0d1117; border: 1px solid #21262d; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.fslab-card-title { font-weight: 700; font-size: 12px; color: #79c0ff; }
+.fslab-form { display: flex; flex-direction: column; gap: 6px; }
+.fslab-input { min-height: 44px; font-size: 16px; padding: 8px 10px; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #f0f6fc; width: 100%; box-sizing: border-box; }
+.fslab-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; border-bottom: 1px solid #21262d; flex-wrap: wrap; }
+.fslab-item-txt { font-family: monospace; font-size: 11px; color: #e6edf3; word-break: break-word; flex: 1 1 160px; }
+.fslab-subcard .fslab-item-txt { flex: 0 0 auto; }
+.fslab-secret-txt { color: #ffa657; }
+.fslab-meta, .fslab-hint { font-family: monospace; font-size: 11px; color: #8b949e; }
+.fslab-hex { font-family: monospace; font-size: 10px; color: #a5d6ff; background: #0d1117; padding: 4px 6px; border-radius: 4px; }
+.fslab-break { word-break: break-all; }
+.fslab-banner { font-size: 12px; padding: 8px 10px; border-radius: 6px; background: #161b22; border: 1px solid #388bfd; color: #c9d1d9; word-break: break-word; }
+.fslab-ok { border-color: #2ea043; background: #13261d; color: #7ee787; }
+.fslab-warn { border-color: #d29922; background: #261f0d; color: #e3b341; }
+.fslab-err { border-color: #f85149; background: #2d1215; color: #ff7b72; }
+.fslab-probe-out { font-family: monospace; font-size: 11px; padding: 6px 8px; border-radius: 4px; background: #0d1117; border: 1px solid #30363d; word-break: break-word; }
+.fslab-ok-txt { color: #7ee787; border-color: #2ea043; }
+.fslab-err-txt { color: #ff7b72; border-color: #f85149; }
+.fslab-confirm-bar { background: #2d1215; border: 2px solid #f85149; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.fslab-confirm-warn { font-size: 12px; color: #ffdcd7; line-height: 1.4; }
+@media (max-width: 899px) {
+  .fs-lab-panel { flex: 0 0 58dvh; height: 58dvh; max-height: 62dvh; width: 100%; max-width: 100%; border-left: none; border-top: 1px solid #30363d; }
+}
