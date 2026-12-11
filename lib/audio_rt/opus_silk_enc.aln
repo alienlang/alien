@@ -67,9 +67,14 @@
           (lo (fx- 0 (fxshr 2147483648 sh))))
       (cond ((fx> a lim) 2147483647) ((fx< a lo) -2147483648) (t (fxshl a sh)))))
 
-  ;; Round `f64` to nearest integer.
+  ;; Round `f64` to nearest integer (saturating safely on NaN, Inf, or out-of-range values).
   (def- round-i64 ((x f64)) -> i64
-    (if (f64< x 0.0) (fx- 0 (f64->int (f64+ 0.5 (f64- 0.0 x)))) (f64->int (f64+ 0.5 x))))
+    (cond
+      ((not (f64= x x)) 0)
+      ((f64> x 1e15) 1000000000000000)
+      ((f64< x -1e15) -1000000000000000)
+      ((f64< x 0.0) (fx- 0 (f64->int (f64+ 0.5 (f64- 0.0 x)))))
+      (t (f64->int (f64+ 0.5 x)))))
 
   ;; Copy `src[s-off..s-off+n)` into `dst[d-off..d-off+n)`.
   (def- copy-i64-slice ((dst !i64-vec) (d-off i64) (src i64-vec) (s-off i64) (i i64) (n i64)) -> !i64-vec

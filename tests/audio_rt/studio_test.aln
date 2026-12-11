@@ -431,6 +431,21 @@
     "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
     "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
     "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
+    "// Verify studio_worker.mjs input validation and serialized message handling\n"
+    "const workerReplies = [];\n"
+    "globalThis.self = { postMessage(m) { workerReplies.push(m); }, onmessage: null };\n"
+    "await import(pathToFileURL(path.join(sdir, 'studio_worker.mjs')).href);\n"
+    "assert(typeof globalThis.self.onmessage === 'function', 'studio_worker registers onmessage');\n"
+    "const sendBad = (msg) => { globalThis.self.onmessage({ data: msg }); };\n"
+    "sendBad({ id: 1, cmd: 'unknown_cmd' });\n"
+    "sendBad({ id: 2, cmd: 'opus_audition', channels: 9, bitrate: 64000, pcmBuffer: new ArrayBuffer(16) });\n"
+    "sendBad({ id: 3, cmd: 'opus_audition', channels: 2, bitrate: 9999999, pcmBuffer: new ArrayBuffer(16) });\n"
+    "sendBad({ id: 4, cmd: 'opus_audition', channels: 2, bitrate: 64000, pcmBuffer: null });\n"
+    "sendBad({ id: 5, cmd: 'export_audio', format: 'wav', channels: 2, sampleRate: 48000, pcmBuffer: new ArrayBuffer(3) });\n"
+    "sendBad({ id: 6, cmd: 'export_audio', format: 'flac', channels: 2, sampleRate: 100, pcmBuffer: new ArrayBuffer(16) });\n"
+    "await new Promise((r) => setTimeout(r, 40));\n"
+    "assert(workerReplies.length === 6 && workerReplies.every((m, idx) => m.id === idx + 1 && m.ok === false),\n"
+    "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
     "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
 ;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
