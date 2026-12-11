@@ -836,6 +836,7 @@
                    " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspWave345.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspPhase2.lean; \\"
+                   " \ttest -f bench/verify/audio_rt/AdspPhase3.lean; \\"
                    " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
     (cond
       ((mk-has-recipeprefix-p lines)
