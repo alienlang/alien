@@ -167,7 +167,7 @@ build_slice() {
             --strict-c-abi \
             -O2 \
             --lib \
-            --c-prefix adm_seal_ \
+            --lib-prefix adm_seal_ \
             --lib-dir "$REPO_ROOT/lib" \
             --file "$SEAL_ALN" \
             --out-obj "$SLICE_DIR/adm_seal.o"
