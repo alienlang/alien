@@ -1,0 +1,844 @@
+;;; audio_rt.emit_x64_vec -- 256-bit AVX2/FMA (`VEX.L=1`) vector widening (`SForInterPlan` & `SKFrame`)
+;;; and 8-stage/4-stage lockstep diagonal wavefront cascade emitter for `audio_rt.emit_x64`
+;;; (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md section 2.2). Pure (--caps none --strict-types).
+;;; Preserves exact 0-ULP IEEE-754 bit-exactness across all workloads:
+;;; - Even-trip `TF32x4` `SFor` loops with contiguous `4 * vn + c` memory accesses widen to 8-wide YMM,
+;;;   preserving exact `lo128` then `hi128` floating-point reduction order on every output/accumulator.
+;;; - Multi-channel biquad/IIR cascades (`opt_licm.step-match-cascade-interchange`) run 8-stage 2-channel
+;;;   lockstep diagonal wavefront in YMM (`n >= 8`, single pass over the segment, zero stack spills) with
+;;;   4-stage XMM (`4 <= n < 8` / `n % 8 >= 4`) and scalar (`n % 4` / short segment) exact fallbacks.
+(module audio_rt.emit_x64_vec
+  (export
+    YmmSfi ysfi-n ysfi-vg-hoist ysfi-fr-body ysfi-vg-flush
+    sfi-widen-ymm
+    step-try-widen-vec8
+    x64-try-cascade
+    emit-x64-cas-seg)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_regalloc :as ra)
+  (import audio_rt.emit_x64_expr :as ex)
+  (import audio_rt.emit_x64_rt :as rt)
+
+  ;; Resolve slab offset of region `rn`.
+  (def- slab-off ((p sc/Program) (rn str)) -> i64
+    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
+      (lay/placed-offset pl)
+      (error (cat "emit_x64_vec: missing slab region " rn))))
+
+  ;; ---- Contiguous `4 * vn + c` -> `8 * vn + c` YMM Widening Analysis ----
+
+  ;; True when `ix` does not mention `vn`.
+  (def- ix-free-of-p ((ix ir/IExpr) (vn str)) -> bool
+    (match ix
+      ((ir/IConst _) t)
+      ((ir/IVar nm) (not (equal nm vn)))
+      ((ir/IAdd a b) (and (ix-free-of-p a vn) (ix-free-of-p b vn)))
+      ((ir/IMulc _ a) (ix-free-of-p a vn))
+      ((ir/IMask _ a) (ix-free-of-p a vn))
+      ((ir/IClamp _ _ a) (ix-free-of-p a vn))))
+
+  ;; Rewrite contiguous `4 * vn + c` (or `c + 4 * vn` or `4 * vn`) into `8 * vn + c`, or return `nil` if non-contiguous.
+  (def- rewrite-vec8-ix ((ix ir/IExpr) (vn str)) -> (? ir/IExpr)
+    (cond
+      ((ix-free-of-p ix vn) ix)
+      (t (match ix
+           ((ir/IMulc 4 (ir/IVar nm))
+            (if (equal nm vn) (ir/IMulc 8 (ir/IVar vn)) nil))
+           ((ir/IAdd (ir/IMulc 4 (ir/IVar nm)) (ir/IConst c))
+            (if (and (equal nm vn) (fx>= c 0)) (ir/IAdd (ir/IMulc 8 (ir/IVar vn)) (ir/IConst c)) nil))
+           ((ir/IAdd (ir/IConst c) (ir/IMulc 4 (ir/IVar nm)))
+            (if (and (equal nm vn) (fx>= c 0)) (ir/IAdd (ir/IConst c) (ir/IMulc 8 (ir/IVar vn))) nil))
+           (_ nil)))))
+
+  ;; True when `ty` is a widenable 32-bit lane type (`TF32x4` or `TMask4`) or scalar float/mask invariant.
+  (def- v8-ok-ty-p ((ty ir/Ty)) -> bool
+    (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TF32))))
+
+  ;; Rewrite expression `e` inside a widened `vn` loop (`4 * vn` -> `8 * vn`), rejecting unsupported ops/uses of `vn`.
+  (def- rewrite-vec8-expr ((e ir/Expr) (vn str) (forbid (map str bool))) -> (? ir/Expr)
+    (match e
+      ((ir/XF32 _) e)
+      ((ir/XVar nm)
+        (if (or (equal nm vn) (map-get forbid nm) nil)
+          nil
+          e))
+      ((ir/XIn _) e)
+      ((ir/XLoad ty rn ix)
+       (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))
+                    (and (equal ty (ir/TF32)) (ix-free-of-p ix vn))))
+         nil
+         (if-some (ix1 (rewrite-vec8-ix ix vn)) (ir/XLoad ty rn ix1) nil)))
+      ((ir/XFBin op ty a b)
+        (if (not (v8-ok-ty-p ty))
+          nil
+          (if-some (a1 (rewrite-vec8-expr a vn forbid))
+            (if-some (b1 (rewrite-vec8-expr b vn forbid))
+              (ir/XFBin op ty a1 b1)
+              nil)
+            nil)))
+      ((ir/XFUn op ty a)
+       (if (not (v8-ok-ty-p ty)) nil
+         (if-some (a1 (rewrite-vec8-expr a vn forbid)) (ir/XFUn op ty a1) nil)))
+      ((ir/XFma ty a b c)
+        (if (not (v8-ok-ty-p ty))
+          nil
+          (if-some (a1 (rewrite-vec8-expr a vn forbid))
+            (if-some (b1 (rewrite-vec8-expr b vn forbid))
+              (if-some (c1 (rewrite-vec8-expr c vn forbid))
+                (ir/XFma ty a1 b1 c1)
+                nil)
+              nil)
+            nil)))
+      ((ir/XFCmp op ty a b)
+        (if (not (v8-ok-ty-p ty))
+          nil
+          (if-some (a1 (rewrite-vec8-expr a vn forbid))
+            (if-some (b1 (rewrite-vec8-expr b vn forbid))
+              (ir/XFCmp op ty a1 b1)
+              nil)
+            nil)))
+      ((ir/XSelect ty m a b)
+        (if (not (v8-ok-ty-p ty))
+          nil
+          (if-some (m1 (rewrite-vec8-expr m vn forbid))
+            (if-some (a1 (rewrite-vec8-expr a vn forbid))
+              (if-some (b1 (rewrite-vec8-expr b vn forbid))
+                (ir/XSelect ty m1 a1 b1)
+                nil)
+              nil)
+            nil)))
+      ((ir/XGuard ty a r)
+        (if (not (v8-ok-ty-p ty))
+          nil
+          (if-some (a1 (rewrite-vec8-expr a vn forbid))
+            (if-some (r1 (rewrite-vec8-expr r vn forbid))
+              (ir/XGuard ty a1 r1)
+              nil)
+            nil)))
+      ((ir/XSplat ty a)
+       (if (not (equal ty (ir/TF32x4))) nil
+         (if-some (a1 (rewrite-vec8-expr a vn forbid)) (ir/XSplat ty a1) nil)))
+      (_ nil)))
+
+  ;; True when `e` is a supported exact `lo128`-then-`hi128` `SOut` reduction expression for YMM SFI.
+  (def- sfi-ymm-out-ok-p ((e ir/Expr) (vn str)) -> bool
+    (match e
+      ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XExtract (ir/TF32x4) _ (ir/XVar v0))
+                                     (ir/XExtract (ir/TF32x4) _ (ir/XVar v1)))
+       (and (equal v0 v1) (not (equal v0 vn))))
+      ((ir/XHadd (ir/TF32x4) (ir/XVar v0)) (not (equal v0 vn)))
+      (_ nil)))
+
+  ;; Rewrite statement list `ss` for YMM SFI (`allow-out=t` permits supported `SOut` reductions).
+  (def- rewrite-sfi-stmts ((ss (list ir/Stmt)) (vn str) (allow-out bool) (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (or (equal nm vn) (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))) nil
+           (if-some (e1 (rewrite-vec8-expr e vn (map)))
+             (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SLet nm ty e1) acc)) nil)))
+        ((ir/SSet nm e)
+         (if (equal nm vn) nil
+           (if-some (e1 (rewrite-vec8-expr e vn (map)))
+             (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SSet nm e1) acc)) nil)))
+        ((ir/SStore ty rn ix v)
+         (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
+           (if-some (ix1 (rewrite-vec8-ix ix vn))
+             (if-some (v1 (rewrite-vec8-expr v vn (map)))
+               (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SStore ty rn ix1 v1) acc)) nil) nil)))
+        ((ir/SOut pt e)
+         (if (and allow-out (sfi-ymm-out-ok-p e vn))
+           (rewrite-sfi-stmts (cdr ss) vn allow-out (cons (ir/SOut pt e) acc))
+           nil))
+        (_ nil))))
+
+  ;; Check that every `SLet` in `hoist` has widenable float/vector type (no `TI32x4`/`TF64x2`/`TI16x8` conflicts).
+  (def- hoist-v8-ok-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SLet _ ty _)
+         (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TI32)))
+              (hoist-v8-ok-p (cdr ss))))
+        (_ nil))))
+
+  ;; Widened 256-bit YMM loop body overrides for an `opt/SForInterPlan`.
+  (struct YmmSfi
+    (n i64)
+    (vg-hoist (list ir/Stmt))
+    (fr-body (list ir/Stmt))
+    (vg-flush (list ir/Stmt)))
+
+  ;; Accessors for `YmmSfi`.
+  (def ysfi-n ((y YmmSfi)) -> i64 (YmmSfi-n y))
+  (def ysfi-vg-hoist ((y YmmSfi)) -> (list ir/Stmt) (YmmSfi-vg-hoist y))
+  (def ysfi-fr-body ((y YmmSfi)) -> (list ir/Stmt) (YmmSfi-fr-body y))
+  (def ysfi-vg-flush ((y YmmSfi)) -> (list ir/Stmt) (YmmSfi-vg-flush y))
+
+  ;; Try widening an even-trip `SForInterPlan` (e.g. W3 `synth64`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
+  (def sfi-widen-ymm ((hoist (list ir/Stmt)) (plan opt/SForInterPlan)) -> (? YmmSfi)
+    (let ((n (opt/sfi-n plan)) (vn (opt/sfi-vn plan)))
+      (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (hoist-v8-ok-p hoist))) nil
+        (if-some (vgh1 (rewrite-sfi-stmts (opt/sfi-vg-hoist plan) vn nil nil))
+          (if-some (frb1 (rewrite-sfi-stmts (opt/sfi-fr-body plan) vn t nil))
+            (if-some (vgf1 (rewrite-sfi-stmts (opt/sfi-vg-flush plan) vn nil nil))
+              (make-YmmSfi (fxshr n 1) vgh1 frb1 vgf1)
+              nil)
+            nil)
+          nil))))
+
+  ;; ---- General Even-Trip `SKFrame` `SFor` Widening (e.g. W2 `svf16`) ----
+
+  ;; Collect outer `TF32x4` `SLet` variable names defined before the `SFor` loop.
+  (def- collect-outer-v4s ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null ss) acc
+      (match (car ss)
+        ((ir/SLet nm (ir/TF32x4) _) (collect-outer-v4s (cdr ss) (map-put acc nm t)))
+        (_ (collect-outer-v4s (cdr ss) acc)))))
+
+  ;; Collect `SSet acc (FAdd TF32x4 (XVar acc) term)` outer accumulators inside `lbody`.
+  (def- scan-loop-accums ((ss (list ir/Stmt)) (outer (map str bool)) (acc (map str bool))) -> (? (map str bool))
+    (if (null ss) acc
+      (match (car ss)
+        ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar nm2) _))
+         (if (and (equal nm nm2) (or (map-get outer nm) nil))
+           (scan-loop-accums (cdr ss) outer (map-put acc nm t))
+           nil))
+        ((ir/SSet _ _) nil)
+        (_ (scan-loop-accums (cdr ss) outer acc)))))
+
+  ;; Rewrite statements inside an even-trip `SKFrame` `SFor` body (`accums` allowed only as `SSet acc (acc + term)`).
+  (def- rewrite-frame-loop ((ss (list ir/Stmt)) (vn str) (accums (map str bool)) (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (or (equal nm vn) (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))) nil
+           (if-some (e1 (rewrite-vec8-expr e vn accums))
+             (rewrite-frame-loop (cdr ss) vn accums (cons (ir/SLet nm ty e1) acc)) nil)))
+        ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar nm2) term))
+         (if (not (and (equal nm nm2) (or (map-get accums nm) nil))) nil
+           (if-some (t1 (rewrite-vec8-expr term vn accums))
+             (rewrite-frame-loop (cdr ss) vn accums
+                                 (cons (ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar nm) t1)) acc)) nil)))
+        ((ir/SStore ty rn ix v)
+         (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
+           (if-some (ix1 (rewrite-vec8-ix ix vn))
+             (if-some (v1 (rewrite-vec8-expr v vn accums))
+               (rewrite-frame-loop (cdr ss) vn accums (cons (ir/SStore ty rn ix1 v1) acc)) nil) nil)))
+        (_ nil))))
+
+  ;; Check tail statements after the widened `SFor`: only `SOut pt (XHadd TF32x4 (XVar acc))` or scalar ops on `accums`.
+  (def- tail-v8-ok-p ((ss (list ir/Stmt)) (accums (map str bool))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SOut _ (ir/XHadd (ir/TF32x4) (ir/XVar nm)))
+         (and (or (map-get accums nm) nil) (tail-v8-ok-p (cdr ss) accums)))
+        (_ nil))))
+
+  ;; Check pre-loop statements are simple scalar/splat `SLet`s (no `SFor`/`SIf`/`SStore`/`XLoad` of non-param).
+  (def- pre-v8-ok-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SLet _ ty e)
+         (and (v8-ok-ty-p ty) (not (null (rewrite-vec8-expr e "" (map)))) (pre-v8-ok-p (cdr ss))))
+        (_ nil))))
+
+  ;; Split `ss` at its single top-level `SFor` into `(pre . (sfor . post))`, or `nil`.
+  (def- split-single-sfor ((ss (list ir/Stmt)) (pre (list ir/Stmt))) -> (? (pair (list ir/Stmt) (pair ir/Stmt (list ir/Stmt))))
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SFor _ _ _) (cons (reverse pre) (cons (car ss) (cdr ss))))
+        (_ (split-single-sfor (cdr ss) (cons (car ss) pre))))))
+
+  ;; Try widening a single-`SFor` `SKFrame` step (e.g. W2 `svf16`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
+  ;; Returns `(widened-step . accum-v4s-map)` or `nil`.
+  (def step-try-widen-vec8 ((st ir/Step)) -> (? (pair ir/Step (map str bool)))
+    (if (not (equal (ir/step-kind st) (ir/SKFrame))) nil
+      (if-some (sp (split-single-sfor (ir/step-body st) nil))
+        (let ((pre (car sp)) (sf (car (cdr sp))) (post (cdr (cdr sp))))
+          (match sf
+            ((ir/SFor vn n lbody)
+             (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (pre-v8-ok-p pre))) nil
+               (let ((outer (collect-outer-v4s pre (map))))
+                 (if-some (accums (scan-loop-accums lbody outer (map)))
+                   (if (not (tail-v8-ok-p post accums)) nil
+                     (if-some (lb1 (rewrite-frame-loop lbody vn accums nil))
+                       (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
+                              (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
+                                                 (ir/step-ins st) (ir/step-outs st) body1)))
+                         (cons st1 accums))
+                       nil))
+                   nil))))
+            (_ nil)))
+        nil)))
+
+  ;; ---- Multi-Channel Cascade Interchange Matcher & 8-Stage YMM / 4-Stage XMM Wavefront Emitter ----
+
+  ;; True when every bank in `bs` other than `xf-id` has `fade-len == 0`.
+  (def- other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
+    (cond
+      ((null bs) t)
+      ((fx= (sc/bankspec-id (car bs)) xf-id) (other-banks-noxf-p (cdr bs) xf-id))
+      ((fx> (sc/bankspec-fade-len (car bs)) 0) nil)
+      (t (other-banks-noxf-p (cdr bs) xf-id))))
+
+  ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
+  (def- direct-ins-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
+    (cond
+      ((null ws) (fx= ch ci))
+      (t (match (car ws)
+           ((sc/WireIn p) (and (fx= p ch) (direct-ins-p (cdr ws) (fx+ ch 1) ci)))
+           (_ nil)))))
+
+  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
+  (def- direct-outs-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
+    (cond
+      ((null ows) (fx= ch co))
+      (t (match (car ows)
+           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (direct-outs-p (cdr ows) (fx+ ch 1) co)))
+           (_ nil)))))
+
+  ;; Try matching single-step multi-channel cascade-stage interchange for `p` (e.g. W1 `biquad8`).
+  (def x64-try-cascade ((p sc/Program)) -> (? opt/CascadePlan)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k))
+           (xb (sc/step-xf-bank p 0))
+           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
+      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+               (null (sc/program-delays p))
+               (other-banks-noxf-p (sc/program-banks p) xf-id)
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (direct-ins-p (car (sc/program-step-wires p)) 0 ci)
+               (direct-outs-p (sc/program-out-wires p) 0 co))
+        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
+        nil)))
+
+  ;; Copy `io_in[ip][seg_start..seg_end) -> io_out[op][seg_start..seg_end)` using 8-wide YMM (`maxf >= 8`) + scalar tail.
+  (def- emit-cas-seed-chans ((b enc/X64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (tmp-off i64)) -> enc/X64Buf
+    (if (null cs) b
+      (let* ((ch (car cs))
+             (maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-in (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* (opt/cc-in-port ch) maxf) 4)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+             (b0 (enc/x-mov-rm b 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+             (b1 (enc/x-mov-rm b0 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 52)))
+             (b2 (if (fx< maxf 8) b1
+                   (let* ((lv-p (enc/buf-new-lbl b1)) (l-v (car lv-p)) (ba (cdr lv-p))
+                          (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                          (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) 8))
+                          (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/RCX)) (enc/CC-A) l-s))
+                          (be (enc/x-vmov256-sibr (enc/x-vmov256-rsib bd 16 0 (enc/RBX) (enc/R15) 4 io-in)
+                                                  16 (enc/RBX) (enc/R15) 4 io-out 0)))
+                     (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri be 0 0 (enc/R15) 8) l-v) l-s))))
+             (lt-p (enc/buf-new-lbl b2)) (l-t (car lt-p)) (b3 (cdr lt-p))
+             (ld-p (enc/buf-new-lbl b3)) (l-d (car ld-p)) (b4 (cdr ld-p))
+             (b5 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b4 l-t) 7 0 (enc/R15) (enc/RCX)) (enc/CC-AE) l-d))
+             (b6 (enc/x-vmov-sibr (enc/x-vmov-rsib b5 4 0 (enc/RBX) (enc/R15) 4 io-in) 4 (enc/RBX) (enc/R15) 4 io-out 0))
+             (b7 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b6 0 0 (enc/R15) 1) l-t) l-d)))
+        (emit-cas-seed-chans b7 p (cdr cs) tmp-off))))
+
+  ;; Record `io_in[c][r15] -> hist[c][rcx]` for `c = 0..ci-1` inside the history loop (`rcx` masked in `[0, hw-1]`).
+  (def- emit-cas-hist-chans ((b enc/X64Buf) (p sc/Program) (hoff i64) (hw i64) (c i64) (ci i64)) -> enc/X64Buf
+    (if (fx>= c ci) b
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-in (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* c maxf) 4)))
+             (ho (fx+ hoff (fx* (fx* c hw) 4)))
+             (b1 (enc/x-vmov-rsib b 4 0 (enc/RBX) (enc/R15) 4 io-in))
+             (b2 (enc/x-vmov-sibr b1 4 (enc/RBX) (enc/RCX) 4 ho 0)))
+        (emit-cas-hist-chans b2 p hoff hw (fx+ c 1) ci))))
+
+  ;; Canonicalize `io_out[op][seg_start..seg_end)` in place using 8-wide YMM (`maxf >= 8`) + scalar tail.
+  (def- emit-cas-canon-chans ((b enc/X64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (tmp-off i64)) -> enc/X64Buf
+    (if (null cs) b
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port (car cs)) maxf) 4)))
+             (b0 (enc/x-mov-rm b 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+             (b1 (enc/x-mov-rm b0 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 52)))
+             (b2 (if (fx< maxf 8) b1
+                   (let* ((lv-p (enc/buf-new-lbl b1)) (l-v (car lv-p)) (ba (cdr lv-p))
+                          (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                          (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) 8))
+                          (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/RCX)) (enc/CC-A) l-s))
+                          (be (enc/x-vmov256-rsib bd 16 0 (enc/RBX) (enc/R15) 4 io-out))
+                          (bf (enc/x-vcmp256-rr be 0 2 0 0 (enc/CMP-EQ-OQ)))
+                          (bg (enc/x-vmov256-rip bf 17 3 "Lx64_qnan_f32"))
+                          (bh (enc/x-vblendv256-rr bg nil 0 3 0 2))
+                          (bi (enc/x-vmov256-sibr bh 16 (enc/RBX) (enc/R15) 4 io-out 0)))
+                     (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri bi 0 0 (enc/R15) 8) l-v) l-s))))
+             (lt-p (enc/buf-new-lbl b2)) (l-t (car lt-p)) (b3 (cdr lt-p))
+             (ld-p (enc/buf-new-lbl b3)) (l-d (car ld-p)) (b4 (cdr ld-p))
+             (b5 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b4 l-t) 7 0 (enc/R15) (enc/RCX)) (enc/CC-AE) l-d))
+             (b6 (enc/x-vmov-rsib b5 4 0 (enc/RBX) (enc/R15) 4 io-out))
+             (b7 (enc/x-vcmp-rr b6 2 2 0 0 (enc/CMP-EQ-OQ)))
+             (b8 (enc/x-vmov-rip b7 17 3 "Lx64_qnan_f32"))
+             (b9 (enc/x-vblendv-rr b8 nil 0 3 0 2))
+             (b10 (enc/x-vmov-sibr b9 4 (enc/RBX) (enc/R15) 4 io-out 0))
+             (b11 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b10 0 0 (enc/R15) 1) l-t) l-d)))
+        (emit-cas-canon-chans b11 p (cdr cs) tmp-off))))
+
+  ;; Emit scalar cascade-stage loop for one channel starting at stage index in `sl-s0` (or `0` when `null`).
+  (def- emit-cas-one-scalar ((b enc/X64Buf) (p sc/Program) (ch opt/CascadeChan) (ctx0 ex/StepCtx)
+                             (henv (map str ex/LocSlot)) (sl-s0 (? ex/LocSlot)) (tmp-off i64) (lp ex/LocPool))
+      -> (pair enc/X64Buf ex/LocPool)
+    (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+           (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+           (vcap (ex/stepctx-vcap ctx0))
+           (ap-vn (ra/lp-alloc-cap lp (ir/TI32) vcap)) (sl-vn (car ap-vn)) (lp1 (cdr ap-vn))
+           (ap-x (ra/lp-alloc-cap lp1 (ir/TF32) vcap)) (sl-x (car ap-x)) (lp2 (cdr ap-x))
+           (b0 (if-some (s0 sl-s0)
+                 (ex/emit-store-slot (ex/emit-load-slot b ctx0 s0 (enc/RAX)) ctx0 sl-vn (enc/RAX))
+                 (if (ra/locslot-is-reg sl-vn)
+                   (enc/x-alu-rr b 6 0 (ra/locslot-idx sl-vn) (ra/locslot-idx sl-vn))
+                   (ex/emit-store-slot (enc/x-alu-rr b 6 0 (enc/RAX) (enc/RAX)) ctx0 sl-vn (enc/RAX)))))
+           (ls-p (enc/buf-new-lbl b0)) (l-s (car ls-p)) (b1 (cdr ls-p))
+           (lsd-p (enc/buf-new-lbl b1)) (l-sd (car lsd-p)) (b2 (cdr lsd-p))
+           (b3 (ex/emit-loop-cmp (enc/buf-def-lbl b2 l-s) ctx0 sl-vn (opt/cc-n ch) l-sd))
+           (senv0 (map-put henv (opt/cc-vn ch) sl-vn))
+           (rpre (ex/emit-stmts b3 ctx0 lp2 senv0 (append (opt/cc-inv-hoist ch) (opt/cc-state-pre ch))))
+           (b4 (car rpre)) (lp3 (car (cdr rpre))) (senv (map-put (cdr (cdr rpre)) (opt/cc-x-var ch) sl-x))
+           (b5 (enc/x-mov-rm b4 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+           (lf-p (enc/buf-new-lbl b5)) (l-f (car lf-p)) (b6 (cdr lf-p))
+           (lfd-p (enc/buf-new-lbl b6)) (l-fd (car lfd-p)) (b7 (cdr lfd-p))
+           (b8 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b7 l-f) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
+                                        7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-fd))
+           (b9 (if (ra/locslot-is-reg sl-x)
+                 (enc/x-vmov-rsib b8 4 (ra/locslot-idx sl-x) (enc/RBX) (enc/R15) 4 io-out)
+                 (ex/emit-store-slot (enc/x-vmov-rsib b8 4 0 (enc/RBX) (enc/R15) 4 io-out) ctx0 sl-x 0)))
+           (rf (ex/emit-step-body b9 ctx0 lp3 senv (opt/cc-fr-body ch)))
+           (b10 (if (ra/locslot-is-reg sl-x)
+                  (enc/x-vmov-sibr (car rf) 4 (enc/RBX) (enc/R15) 4 io-out (ra/locslot-idx sl-x))
+                  (enc/x-vmov-sibr (ex/emit-load-slot (car rf) ctx0 sl-x 0) 4 (enc/RBX) (enc/R15) 4 io-out 0)))
+           (b11 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b10 0 0 (enc/R15) 1) l-f) l-fd))
+           (rfl (ex/emit-step-body b11 ctx0 (ex/lp-reset-to lp3 (cdr rf)) senv (opt/cc-st-flush ch)))
+           (b12 (enc/buf-def-lbl (enc/x-jmp (ex/emit-loop-inc (car rfl) ctx0 sl-vn) l-s) l-sd)))
+      (cons b12 (ex/lp-reset-to lp (cdr rfl)))))
+
+  ;; Run scalar tail loop for all channels in `cs` starting at `sl-s0`.
+  (def- emit-cas-tail-list ((b enc/X64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (ctx0 ex/StepCtx)
+                            (henv (map str ex/LocSlot)) (sl-s0 ex/LocSlot) (tmp-off i64) (lp ex/LocPool))
+      -> (pair enc/X64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let ((r (emit-cas-one-scalar b p (car cs) ctx0 henv sl-s0 tmp-off lp)))
+        (emit-cas-tail-list (car r) p (cdr cs) ctx0 henv sl-s0 tmp-off (cdr r)))))
+
+  ;; ---- Diagonal Wavefront Helpers (Supports Both `W=8` YMM and `W=4` XMM!) ----
+
+  ;; Allocate one `TF32x4` slot per `SLet` in `ss` (respecting `vcap`) and bind into `env`.
+  (def- wf-alloc-slets ((ss (list ir/Stmt)) (vcap i64) (lp ex/LocPool) (env (map str ex/LocSlot)))
+      -> (pair ex/LocPool (map str ex/LocSlot))
+    (if (null ss) (cons lp env)
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let ((ap (ra/lp-alloc-cap lp (ir/TF32x4) vcap)))
+           (wf-alloc-slets (cdr ss) vcap (cdr ap) (map-put env nm (car ap)))))
+        (_ (wf-alloc-slets (cdr ss) vcap lp env)))))
+
+  ;; Allocate `TF32x4` slots for `state-pre` and `x-var` across 1 or 2 lockstep channels, zeroing `x-var`.
+  (def- wf-alloc-chans ((b enc/X64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan)) (ymm-p bool) (vcap i64)
+                        (lp ex/LocPool) (env (map str ex/LocSlot)))
+      -> (pair enc/X64Buf (pair ex/LocPool (map str ex/LocSlot)))
+    (if (null cs) (cons b (cons lp env))
+      (let* ((ch (car cs))
+             (pr (wf-alloc-slets (opt/cc-state-pre ch) vcap lp env))
+             (apx (ra/lp-alloc-cap (car pr) (ir/TF32x4) vcap)) (xsl (car apx)) (lp1 (cdr apx))
+             (b1 (if (ra/locslot-is-reg xsl)
+                   (if ymm-p
+                     (enc/x-vfp256-rr b 0 87 (ra/locslot-idx xsl) (ra/locslot-idx xsl) (ra/locslot-idx xsl))
+                     (enc/x-vfp-rr b 0 87 (ra/locslot-idx xsl) (ra/locslot-idx xsl) (ra/locslot-idx xsl)))
+                   (ex/emit-store-slot
+                     (if ymm-p (enc/x-vfp256-rr b 0 87 0 0 0) (enc/x-vfp-rr b 0 87 0 0 0))
+                     ctx xsl 0))))
+        (wf-alloc-chans b1 ctx (cdr cs) ymm-p vcap lp1 (map-put (cdr pr) (opt/cc-x-var ch) xsl)))))
+
+  ;; Allocate one 32-byte staging stack slot per `SLet` in `ss` (used to pack/unpack scalar lanes into YMM/XMM).
+  (def- wf-alloc-stage-map ((ss (list ir/Stmt)) (lp ex/LocPool) (acc (map str ex/LocSlot)))
+      -> (pair ex/LocPool (map str ex/LocSlot))
+    (if (null ss) (cons lp acc)
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let ((ap (ra/lp-alloc-cap lp (ir/TF32x4) 0))) ;; force stack spill slot!
+           (wf-alloc-stage-map (cdr ss) (cdr ap) (map-put acc nm (car ap)))))
+        (_ (wf-alloc-stage-map (cdr ss) lp acc)))))
+
+  ;; Allocate staging stack slots for `inv-hoist` (shared) and all `state-pre` vars across `cs`.
+  (def- wf-alloc-all-stages ((cs (list opt/CascadeChan)) (lp ex/LocPool) (acc (map str ex/LocSlot)))
+      -> (pair ex/LocPool (map str ex/LocSlot))
+    (if (null cs) (cons lp acc)
+      (let ((r (wf-alloc-stage-map (opt/cc-state-pre (car cs)) lp acc)))
+        (wf-alloc-all-stages (cdr cs) (car r) (cdr r)))))
+
+  ;; Evaluate scalar `SLet`s in `ss` for `lane` and write each scalar float to `[rsp + stage_off + lane*4]`.
+  (def- wf-pack-slets-lane ((b enc/X64Buf) (ctx-s ex/StepCtx) (ss (list ir/Stmt)) (senv (map str ex/LocSlot))
+                            (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (lane i64) (lp ex/LocPool))
+      -> (pair enc/X64Buf ex/LocPool)
+    (if (null ss) (cons b lp)
+      (let* ((rs (ex/emit-stmts b ctx-s lp senv ss))
+             (b1 (car rs)) (lp1 (car (cdr rs))) (e1 (cdr (cdr rs)))
+             (b2 (wf-store-lanes b1 ctx-s ss e1 stgs loc-base stride lane)))
+        (cons b2 (ex/lp-reset-to lp lp1)))))
+
+  ;; Store each `SLet` scalar value in `ss` into `[rsp + loc-base + stg_idx*stride + lane*4]`.
+  (def- wf-store-lanes ((b enc/X64Buf) (ctx-s ex/StepCtx) (ss (list ir/Stmt)) (senv (map str ex/LocSlot))
+                        (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (lane i64)) -> enc/X64Buf
+    (if (null ss) b
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((ssl (or (map-get senv nm) (error (cat "emit_x64_vec wf pack: missing " nm))))
+                (tsl (or (map-get stgs nm) (error (cat "emit_x64_vec wf stg: missing " nm))))
+                (off (fx+ (fx+ loc-base (fx* (ra/locslot-idx tsl) stride)) (fx* lane 4)))
+                (sr (if (ra/locslot-is-reg ssl) (ra/locslot-idx ssl) 0))
+                (b1 (if (ra/locslot-is-reg ssl) b (ex/emit-load-slot b ctx-s ssl 0)))
+                (b2 (enc/x-vmov-mr b1 4 (enc/RSP) off sr)))
+           (wf-store-lanes b2 ctx-s (cdr ss) senv stgs loc-base stride lane)))
+        (_ (wf-store-lanes b ctx-s (cdr ss) senv stgs loc-base stride lane)))))
+
+  ;; Pack `state-pre` for all channels in `cs` at `lane`.
+  (def- wf-pack-chans-lane ((b enc/X64Buf) (ctx-s ex/StepCtx) (cs (list opt/CascadeChan)) (sl-vn ex/LocSlot)
+                            (henv (map str ex/LocSlot)) (stgs (map str ex/LocSlot))
+                            (loc-base i64) (stride i64) (lane i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs))
+             (r (wf-pack-slets-lane b ctx-s (opt/cc-state-pre ch) (map-put henv (opt/cc-vn ch) sl-vn)
+                                    stgs loc-base stride lane lp)))
+        (wf-pack-chans-lane (car r) ctx-s (cdr cs) sl-vn henv stgs loc-base stride lane (cdr r)))))
+
+  ;; Pack `W` lanes (`0 .. W-1`) of `inv-hoist` (shared) and `state-pre` into staging stack slots.
+  (def- wf-pack-wlanes ((b enc/X64Buf) (ctx-s ex/StepCtx) (cs (list opt/CascadeChan)) (sl-g ex/LocSlot)
+                        (sl-vn ex/LocSlot) (henv (map str ex/LocSlot)) (stgs (map str ex/LocSlot))
+                        (loc-base i64) (stride i64) (lane i64) (w i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (fx>= lane w) (cons b lp)
+      (let* ((c0 (car cs))
+             (sh (if (fx= w 8) 3 2))
+             (gr (if (ra/locslot-is-reg sl-g) (ra/locslot-idx sl-g) (enc/RAX)))
+             (b0 (if (ra/locslot-is-reg sl-g) b (ex/emit-load-slot b ctx-s sl-g (enc/RAX))))
+             (vr (if (ra/locslot-is-reg sl-vn) (ra/locslot-idx sl-vn) (enc/RAX)))
+             (b1 (enc/x-shift-ri (if (fx= vr gr) b0 (enc/x-mov-rr b0 0 vr gr)) 4 0 vr sh))
+             (b2 (if (fx= lane 0) b1 (enc/x-alu-ri b1 0 0 vr lane)))
+             (b3 (if (ra/locslot-is-reg sl-vn) b2 (ex/emit-store-slot b2 ctx-s sl-vn vr)))
+             (ri (wf-pack-slets-lane b3 ctx-s (opt/cc-inv-hoist c0) (map-put henv (opt/cc-vn c0) sl-vn)
+                                     stgs loc-base stride lane lp))
+             (rc (wf-pack-chans-lane (car ri) ctx-s cs sl-vn henv stgs loc-base stride lane (cdr ri))))
+        (wf-pack-wlanes (car rc) ctx-s cs sl-g sl-vn henv stgs loc-base stride (fx+ lane 1) w (cdr rc)))))
+
+  ;; Load each packed vector from its staging stack slot into its allocated `venv` slot (YMM or XMM).
+  (def- wf-load-packed-slets ((b enc/X64Buf) (ctx-v ex/StepCtx) (ss (list ir/Stmt)) (venv (map str ex/LocSlot))
+                              (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (ymm-p bool)) -> enc/X64Buf
+    (if (null ss) b
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((vsl (or (map-get venv nm) (error (cat "emit_x64_vec wf load: missing " nm))))
+                (tsl (or (map-get stgs nm) (error (cat "emit_x64_vec wf stg: missing " nm))))
+                (off (fx+ loc-base (fx* (ra/locslot-idx tsl) stride)))
+                (b1 (if (ra/locslot-is-reg vsl)
+                      (if ymm-p (enc/x-vmov256-rm b 16 (ra/locslot-idx vsl) (enc/RSP) off)
+                        (enc/x-vmov-rm b 16 (ra/locslot-idx vsl) (enc/RSP) off))
+                      (let ((ba (if ymm-p (enc/x-vmov256-rm b 16 0 (enc/RSP) off)
+                                  (enc/x-vmov-rm b 16 0 (enc/RSP) off))))
+                        (ex/emit-store-slot ba ctx-v vsl 0)))))
+           (wf-load-packed-slets b1 ctx-v (cdr ss) venv stgs loc-base stride ymm-p)))
+        (_ (wf-load-packed-slets b ctx-v (cdr ss) venv stgs loc-base stride ymm-p)))))
+
+  ;; Load packed `state-pre` vectors for all channels in `cs`.
+  (def- wf-load-packed-chans ((b enc/X64Buf) (ctx-v ex/StepCtx) (cs (list opt/CascadeChan)) (venv (map str ex/LocSlot))
+                              (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (ymm-p bool)) -> enc/X64Buf
+    (if (null cs) b
+      (let ((b1 (wf-load-packed-slets b ctx-v (opt/cc-state-pre (car cs)) venv stgs loc-base stride ymm-p)))
+        (wf-load-packed-chans b1 ctx-v (cdr cs) venv stgs loc-base stride ymm-p))))
+
+  ;; Store each `state-pre` vector in `ss` into its staging stack slot for lane-by-lane flushing.
+  (def- wf-dump-state-slets ((b enc/X64Buf) (ctx-v ex/StepCtx) (ss (list ir/Stmt)) (venv (map str ex/LocSlot))
+                             (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (ymm-p bool)) -> enc/X64Buf
+    (if (null ss) b
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((vsl (or (map-get venv nm) (error (cat "emit_x64_vec wf dump: missing " nm))))
+                (tsl (or (map-get stgs nm) (error (cat "emit_x64_vec wf stg: missing " nm))))
+                (off (fx+ loc-base (fx* (ra/locslot-idx tsl) stride)))
+                (vr (if (ra/locslot-is-reg vsl) (ra/locslot-idx vsl) 0))
+                (b1 (if (ra/locslot-is-reg vsl) b (ex/emit-load-slot b ctx-v vsl 0)))
+                (b2 (if ymm-p (enc/x-vmov256-mr b1 16 (enc/RSP) off vr) (enc/x-vmov-mr b1 16 (enc/RSP) off vr))))
+           (wf-dump-state-slets b2 ctx-v (cdr ss) venv stgs loc-base stride ymm-p)))
+        (_ (wf-dump-state-slets b ctx-v (cdr ss) venv stgs loc-base stride ymm-p)))))
+
+  ;; Dump all channels' `state-pre` vectors to staging stack slots.
+  (def- wf-dump-state-chans ((b enc/X64Buf) (ctx-v ex/StepCtx) (cs (list opt/CascadeChan)) (venv (map str ex/LocSlot))
+                             (stgs (map str ex/LocSlot)) (loc-base i64) (stride i64) (ymm-p bool)) -> enc/X64Buf
+    (if (null cs) b
+      (let ((b1 (wf-dump-state-slets b ctx-v (opt/cc-state-pre (car cs)) venv stgs loc-base stride ymm-p)))
+        (wf-dump-state-chans b1 ctx-v (cdr cs) venv stgs loc-base stride ymm-p))))
+
+  ;; Bind scalar `state-pre` vars from staging slot `[rsp + stg_off + lane*4]` and run `st-flush`.
+  (def- wf-bind-flush-lane ((b enc/X64Buf) (ctx-s ex/StepCtx) (ss (list ir/Stmt)) (stgs (map str ex/LocSlot))
+                            (loc-base i64) (stride i64) (lane i64) (lp ex/LocPool) (env (map str ex/LocSlot)))
+      -> (pair enc/X64Buf (pair ex/LocPool (map str ex/LocSlot)))
+    (if (null ss) (cons b (cons lp env))
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((tsl (or (map-get stgs nm) (error (cat "emit_x64_vec wf fl-stg: missing " nm))))
+                (off (fx+ (fx+ loc-base (fx* (ra/locslot-idx tsl) stride)) (fx* lane 4)))
+                (ap (ra/lp-alloc-cap lp (ir/TF32) (ex/stepctx-vcap ctx-s))) (sl (car ap)) (lp1 (cdr ap))
+                (b1 (if (ra/locslot-is-reg sl)
+                      (enc/x-vmov-rm b 4 (ra/locslot-idx sl) (enc/RSP) off)
+                      (ex/emit-store-slot (enc/x-vmov-rm b 4 0 (enc/RSP) off) ctx-s sl 0))))
+           (wf-bind-flush-lane b1 ctx-s (cdr ss) stgs loc-base stride lane lp1 (map-put env nm sl))))
+        (_ (wf-bind-flush-lane b ctx-s (cdr ss) stgs loc-base stride lane lp env)))))
+
+  ;; Flush one lane `lane` across all channels in `cs`.
+  (def- wf-flush-chans-lane ((b enc/X64Buf) (ctx-s ex/StepCtx) (cs (list opt/CascadeChan)) (sl-vn ex/LocSlot)
+                             (henv (map str ex/LocSlot)) (stgs (map str ex/LocSlot))
+                             (loc-base i64) (stride i64) (lane i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs))
+             (pr (wf-bind-flush-lane b ctx-s (opt/cc-state-pre ch) stgs loc-base stride lane lp
+                                     (map-put henv (opt/cc-vn ch) sl-vn)))
+             (rf (ex/emit-step-body (car pr) ctx-s (car (cdr pr)) (cdr (cdr pr)) (opt/cc-st-flush ch))))
+        (wf-flush-chans-lane (car rf) ctx-s (cdr cs) sl-vn henv stgs loc-base stride lane
+                             (ex/lp-reset-to lp (cdr rf))))))
+
+  ;; Flush `W` lanes (`0 .. W-1`) of `state-pre` back to `KState`.
+  (def- wf-flush-wlanes ((b enc/X64Buf) (ctx-s ex/StepCtx) (cs (list opt/CascadeChan)) (sl-g ex/LocSlot)
+                         (sl-vn ex/LocSlot) (henv (map str ex/LocSlot)) (stgs (map str ex/LocSlot))
+                         (loc-base i64) (stride i64) (lane i64) (w i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (fx>= lane w) (cons b lp)
+      (let* ((sh (if (fx= w 8) 3 2))
+             (gr (if (ra/locslot-is-reg sl-g) (ra/locslot-idx sl-g) (enc/RAX)))
+             (b0 (if (ra/locslot-is-reg sl-g) b (ex/emit-load-slot b ctx-s sl-g (enc/RAX))))
+             (vr (if (ra/locslot-is-reg sl-vn) (ra/locslot-idx sl-vn) (enc/RAX)))
+             (b1 (enc/x-shift-ri (if (fx= vr gr) b0 (enc/x-mov-rr b0 0 vr gr)) 4 0 vr sh))
+             (b2 (if (fx= lane 0) b1 (enc/x-alu-ri b1 0 0 vr lane)))
+             (b3 (if (ra/locslot-is-reg sl-vn) b2 (ex/emit-store-slot b2 ctx-s sl-vn vr)))
+             (rc (wf-flush-chans-lane b3 ctx-s cs sl-vn henv stgs loc-base stride lane lp)))
+        (wf-flush-wlanes (car rc) ctx-s cs sl-g sl-vn henv stgs loc-base stride (fx+ lane 1) w (cdr rc)))))
+
+  ;; Save each `state-pre` vector slot in `ss` into a stack temp slot for masked prologue/epilogue restore.
+  (def- wf-save-state-vecs ((b enc/X64Buf) (ctx-v ex/StepCtx) (ss (list ir/Stmt)) (venv (map str ex/LocSlot))
+                            (lp ex/LocPool) (acc (list (pair ex/LocSlot ex/LocSlot))))
+      -> (pair enc/X64Buf (pair ex/LocPool (list (pair ex/LocSlot ex/LocSlot))))
+    (if (null ss) (cons b (cons lp (reverse acc)))
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((zsl (or (map-get venv nm) (error (cat "emit_x64_vec wf save: missing " nm))))
+                (ap (ra/lp-alloc-cap lp (ir/TF32x4) 0)) (sv (car ap)) (lp1 (cdr ap))
+                (zr (if (ra/locslot-is-reg zsl) (ra/locslot-idx zsl) 0))
+                (b1 (if (ra/locslot-is-reg zsl) b (ex/emit-load-slot b ctx-v zsl 0)))
+                (b2 (ex/emit-store-slot b1 ctx-v sv zr)))
+           (wf-save-state-vecs b2 ctx-v (cdr ss) venv lp1 (cons (cons zsl sv) acc))))
+        (_ (wf-save-state-vecs b ctx-v (cdr ss) venv lp acc)))))
+
+  ;; Restore inactive lanes via 1-instruction `vblendps` (`mbits` bit `k=1` keeps `z_new`, `0` restores `z_old`).
+  (def- wf-apply-mask ((b enc/X64Buf) (ctx-v ex/StepCtx) (pairs (list (pair ex/LocSlot ex/LocSlot)))
+                       (mbits i64) (ymm-p bool)) -> enc/X64Buf
+    (if (null pairs) b
+      (let* ((zsl (car (car pairs))) (sv (cdr (car pairs)))
+             (zr (if (ra/locslot-is-reg zsl) (ra/locslot-idx zsl) 0))
+             (b1 (if (ra/locslot-is-reg zsl) b (ex/emit-load-slot b ctx-v zsl 0)))
+             (b2 (ex/emit-load-slot b1 ctx-v sv 1))
+             (b3 (if ymm-p
+                   (enc/x-vblendps256 b2 zr 1 zr mbits)
+                   ;; 4-wide XMM: build 4-bit mask in `xmm2` via `vblendps` (`imm8 = mbits & 15`) -> use `vblendps256` on low 128?
+                   ;; Wait: `vblendps256` zeroes upper 128 if unused, OR `vblendps` on `xmm`! Use `vblendps256` with `mbits & 15`
+                   ;; since low 128 bits are exact `z_old[k]` vs `z_new[k]`!
+                   (enc/x-vblendps256 b2 zr 1 zr (fxand mbits 15))))
+             (b4 (if (ra/locslot-is-reg zsl) b3 (ex/emit-store-slot b3 ctx-v zsl zr))))
+        (wf-apply-mask b4 ctx-v (cdr pairs) mbits ymm-p))))
+
+  ;; Shift `x` slot right by 1 lane: `[x0, x1, ..., x_{W-1}] -> [0, x0, ..., x_{W-2}]`.
+  (def- wf-shift-x ((b enc/X64Buf) (ctx-v ex/StepCtx) (xsl ex/LocSlot) (ymm-p bool)) -> enc/X64Buf
+    (let* ((xr (if (ra/locslot-is-reg xsl) (ra/locslot-idx xsl) 1))
+           (b0 (if (ra/locslot-is-reg xsl) b (ex/emit-load-slot b ctx-v xsl 1)))
+           (b1 (if ymm-p
+                 ;; 2-insn 8-lane shift: `vperm2f128 ymm0, xr, xr, 0x08` (`[0,0,0,0 | x0..x3]`) + `vpalignr xr, xr, ymm0, 12`!
+                 (enc/x-vpalignr256 (enc/x-vperm2f128 b0 0 xr xr 8) xr xr 0 12)
+                 ;; 1-insn 4-lane shift: `vpermilps xr, xr, 0x90` (`[x0, x0, x1, x2]`; lane 0 overwritten by next `vmovss`)!
+                 (enc/x-vpermilps b0 xr xr 144))))
+      (if (ra/locslot-is-reg xsl) b1 (ex/emit-store-slot b1 ctx-v xsl 1))))
+
+  ;; Emit one wavefront tick across 1 or 2 lockstep channels (`W = 8` YMM or `W = 4` XMM).
+  (def- wf-emit-tick ((b enc/X64Buf) (p sc/Program) (ctx-v ex/StepCtx) (cs (list opt/CascadeChan))
+                      (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot))
+                      (do-in bool) (do-out bool) (sl-wr ex/LocSlot) (mbits i64) (do-shift bool)
+                      (ymm-p bool) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs)) (maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+             (xsl (or (map-get venv (opt/cc-x-var ch)) (error "emit_x64_vec wf: missing x slot")))
+             ;; Optional read `io_out[op][r15]` -> lane 0 of `xsl`
+             (b1 (if (not do-in) b
+                   (let ((ba (enc/x-vmov-rsib b 4 0 (enc/RBX) (enc/R15) 4 io-out)))
+                     (if (ra/locslot-is-reg xsl)
+                       (if ymm-p (enc/x-vblendps256 ba (ra/locslot-idx xsl) (ra/locslot-idx xsl) 0 1)
+                         (enc/x-vmovss-rr ba (ra/locslot-idx xsl) (ra/locslot-idx xsl) 0))
+                       (let* ((bb (ex/emit-load-slot ba ctx-v xsl 1))
+                              (bc (if ymm-p (enc/x-vblendps256 bb 1 1 0 1) (enc/x-vmovss-rr bb 1 1 0))))
+                         (ex/emit-store-slot bc ctx-v xsl 1))))))
+             ;; Optional save state vectors before body when masked
+             (sv-r (if (fx< mbits 0)
+                     (cons b1 (cons lp nil))
+                     (wf-save-state-vecs b1 ctx-v (opt/cc-state-pre ch) venv lp nil)))
+             (rb (ex/emit-step-body (car sv-r) ctx-v (car (cdr sv-r)) venv (car v4s)))
+             ;; Optional extract lane `W - 1` of `xsl` -> `io_out[op][sl-wr]`
+             (b2 (if (not do-out) (car rb)
+                   (let* ((xr (if (ra/locslot-is-reg xsl) (ra/locslot-idx xsl) 1))
+                          (ba (if (ra/locslot-is-reg xsl) (car rb) (ex/emit-load-slot (car rb) ctx-v xsl 1)))
+                          (bb (if ymm-p
+                                (enc/x-vpermilps (enc/x-vextractf128-rr ba 0 xr 1) 0 0 255)
+                                (enc/x-vpermilps ba 0 xr 255)))
+                          (wreg (if (ra/locslot-is-reg sl-wr) (ra/locslot-idx sl-wr) (enc/RAX)))
+                          (bc (if (ra/locslot-is-reg sl-wr) bb (ex/emit-load-slot bb ctx-v sl-wr (enc/RAX)))))
+                     (enc/x-vmov-sibr bc 4 (enc/RBX) wreg 4 io-out 0))))
+             ;; Optional masked state restore (`vblendps`!)
+             (b3 (if (fx< mbits 0) b2 (wf-apply-mask b2 ctx-v (cdr (cdr sv-r)) mbits ymm-p)))
+             (b4 (if do-shift (wf-shift-x b3 ctx-v xsl ymm-p) b3))
+             (lp1 (ex/lp-reset-to lp (cdr rb))))
+        (wf-emit-tick b4 p ctx-v (cdr cs) (cdr v4s) venv do-in do-out sl-wr mbits do-shift ymm-p lp1))))
+
+  ;; Emit prologue ticks `k = 0 .. W - 2` (`mbits = (1 << (k+1)) - 1`), advancing `r15 += 1`.
+  (def- wf-emit-prologue ((b enc/X64Buf) (p sc/Program) (ctx-v ex/StepCtx) (cs (list opt/CascadeChan))
+                          (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot)) (sl-wr ex/LocSlot)
+                          (k i64) (w i64) (ymm-p bool) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (fx>= k (fx- w 1)) (cons b lp)
+      (let* ((mbits (fx- (fxshl 1 (fx+ k 1)) 1))
+             (rt (wf-emit-tick b p ctx-v cs v4s venv t nil sl-wr mbits t ymm-p lp)))
+        (wf-emit-prologue (enc/x-alu-ri (car rt) 0 0 (enc/R15) 1) p ctx-v cs v4s venv sl-wr
+                          (fx+ k 1) w ymm-p (cdr rt)))))
+
+  ;; Emit epilogue ticks `k = 0 .. W - 2` (`mbits = ((1 << W) - 1) ^ ((1 << (k+1)) - 1)`), advancing `sl-wr += 1`.
+  (def- wf-emit-epilogue ((b enc/X64Buf) (p sc/Program) (ctx-v ex/StepCtx) (cs (list opt/CascadeChan))
+                          (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot)) (sl-wr ex/LocSlot)
+                          (k i64) (w i64) (ymm-p bool) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (if (fx>= k (fx- w 1)) (cons b lp)
+      (let* ((full (fx- (fxshl 1 w) 1))
+             (mbits (fxxor full (fx- (fxshl 1 (fx+ k 1)) 1)))
+             (do-sh (fx< k (fx- w 2)))
+             (rt (wf-emit-tick b p ctx-v cs v4s venv nil t sl-wr mbits do-sh ymm-p lp)))
+        (wf-emit-epilogue (ex/emit-loop-inc (car rt) ctx-v sl-wr) p ctx-v cs v4s venv sl-wr
+                          (fx+ k 1) w ymm-p (cdr rt)))))
+
+  ;; Emit `W`-stage (`W=8` YMM or `W=4` XMM) diagonal wavefront for 1 or 2 lockstep channels + fallback/tail!
+  (def- emit-wf-group ((b enc/X64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (v4s (list (list ir/Stmt)))
+                       (ctx-s ex/StepCtx) (henv (map str ex/LocSlot)) (loc-base i64) (stride i64)
+                       (tmp-off i64) (w i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (let* ((c0 (car cs)) (n (opt/cc-n c0)) (g-cnt (fx/ n w)) (g-lim (fx* g-cnt w))
+           (ymm-p (fx= w 8))
+           (ctx-v (ex/stepctx-with-ymm ctx-s ymm-p))
+           (vcap (ex/stepctx-vcap ctx-v))
+           (ap-s0 (ra/lp-alloc-cap lp (ir/TI32) vcap)) (sl-s0 (car ap-s0)) (lp1 (cdr ap-s0))
+           (b0 (ex/emit-store-slot (enc/x-alu-rr b 6 0 (enc/RAX) (enc/RAX)) ctx-s sl-s0 (enc/RAX)))
+           (lt-p (enc/buf-new-lbl b0)) (l-tail (car lt-p)) (b1 (cdr lt-p))
+           ;; Guard: if `seg_len < W`, jump straight to fallback/tail with `s0 = 0`!
+           (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 48)) 7 0 (enc/RAX) w)
+                          (enc/CC-B) l-tail))
+           ;; Outer group loop `g = 0 .. g_cnt - 1`
+           (ap-g (ra/lp-alloc-cap lp1 (ir/TI32) vcap)) (sl-g (car ap-g)) (lp2 (cdr ap-g))
+           (b3 (ex/emit-store-slot (enc/x-alu-rr b2 6 0 (enc/RAX) (enc/RAX)) ctx-s sl-g (enc/RAX)))
+           (lg-p (enc/buf-new-lbl b3)) (l-g (car lg-p)) (b4 (cdr lg-p))
+           (lgd-p (enc/buf-new-lbl b4)) (l-gd (car lgd-p)) (b5 (cdr lgd-p))
+           (b6 (ex/emit-loop-cmp (enc/buf-def-lbl b5 l-g) ctx-s sl-g g-cnt l-gd))
+           ;; Allocate vector slots for shared `inv-hoist`, per-channel `state-pre`, and `x-var`
+           (ir-p (wf-alloc-slets (opt/cc-inv-hoist c0) vcap lp2 henv))
+           (ar (wf-alloc-chans b6 ctx-v cs ymm-p vcap (car ir-p) (cdr ir-p)))
+           (b7 (car ar)) (lp3 (car (cdr ar))) (venv (cdr (cdr ar)))
+           ;; Allocate 32B staging slots and pack `W` scalar lanes of `inv-hoist` + `state-pre`
+           (si-p (wf-alloc-stage-map (opt/cc-inv-hoist c0) lp3 (map)))
+           (sc-p (wf-alloc-all-stages cs (car si-p) (cdr si-p)))
+           (lp-st (car sc-p)) (stgs (cdr sc-p))
+           (ap-vn (ra/lp-alloc-cap lp-st (ir/TI32) vcap)) (sl-vn (car ap-vn)) (lp-pk (cdr ap-vn))
+           (rpk (wf-pack-wlanes b7 ctx-s cs sl-g sl-vn henv stgs loc-base stride 0 w lp-pk))
+           (b8 (wf-load-packed-slets (car rpk) ctx-v (opt/cc-inv-hoist c0) venv stgs loc-base stride ymm-p))
+           (b9 (wf-load-packed-chans b8 ctx-v cs venv stgs loc-base stride ymm-p))
+           ;; Free staging slots & `sl-vn` before wavefront loop (reuse `lp3`)!
+           (lp-wf (ex/lp-reset-to lp3 (cdr rpk)))
+           (ap-wr (ra/lp-alloc-cap lp-wf (ir/TI32) vcap)) (sl-wr (car ap-wr)) (lp-wf2 (cdr ap-wr))
+           (b10 (enc/x-mov-rm b9 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+           (b11 (ex/emit-store-slot b10 ctx-s sl-wr (enc/R15)))
+           ;; 1. Unrolled prologue (`W - 1` ticks; `seg_len >= W` already proven!)
+           (rpr (wf-emit-prologue b11 p ctx-v cs v4s venv sl-wr 0 w ymm-p lp-wf2))
+           ;; 2. Steady-state loop (`r15 < seg_end`, ZERO masks!)
+           (lss-p (enc/buf-new-lbl (car rpr))) (l-ss (car lss-p)) (b12 (cdr lss-p))
+           (lssd-p (enc/buf-new-lbl b12)) (l-ssd (car lssd-p)) (b13 (cdr lssd-p))
+           (b14 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b13 l-ss) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
+                                         7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-ssd))
+           (rss (wf-emit-tick b14 p ctx-v cs v4s venv t t sl-wr -1 t ymm-p (cdr rpr)))
+           (b15 (ex/emit-loop-inc (enc/x-alu-ri (car rss) 0 0 (enc/R15) 1) ctx-s sl-wr))
+           (b16 (enc/buf-def-lbl (enc/x-jmp b15 l-ss) l-ssd))
+           ;; 3. Unrolled epilogue (`W - 1` ticks)
+           (rep (wf-emit-epilogue b16 p ctx-v cs v4s venv sl-wr 0 w ymm-p (ex/lp-reset-to lp-wf2 (cdr rss))))
+           ;; 4. Flush `W` lanes of `state-pre` back to `KState` via staging slots
+           (lp-fl0 (ex/lp-reset-to lp3 (cdr rep)))
+           (fsc-p (wf-alloc-all-stages cs lp-fl0 (map)))
+           (lp-fl1 (car fsc-p)) (fstgs (cdr fsc-p))
+           (b17 (wf-dump-state-chans (car rep) ctx-v cs venv fstgs loc-base stride ymm-p))
+           (ap-vn2 (ra/lp-alloc-cap lp-fl1 (ir/TI32) vcap)) (sl-vn2 (car ap-vn2)) (lp-fl2 (cdr ap-vn2))
+           (rfl (wf-flush-wlanes b17 ctx-s cs sl-g sl-vn2 henv fstgs loc-base stride 0 w lp-fl2))
+           (b18 (enc/buf-def-lbl (enc/x-jmp (ex/emit-loop-inc (car rfl) ctx-s sl-g) l-g) l-gd))
+           (b19 (enc/buf-def-lbl (ex/emit-store-slot (enc/x-mov-ri32 b18 0 (enc/RAX) g-lim) ctx-s sl-s0 (enc/RAX)) l-tail))
+           (rtail (emit-cas-tail-list b19 p cs ctx-s henv sl-s0 tmp-off (ex/lp-reset-to lp1 (cdr rfl)))))
+      (cons (car rtail) (ex/lp-reset-to lp (cdr rtail)))))
+
+  ;; Emit all cascade channels in `cs` (lockstep 8-stage YMM, 4-stage XMM, or scalar cascade).
+  (def- emit-cas-chans ((b enc/X64Buf) (p sc/Program) (hoist (list ir/Stmt)) (cs (list opt/CascadeChan))
+                        (ctx-s ex/StepCtx) (henv (map str ex/LocSlot)) (loc-base i64) (stride i64)
+                        (tmp-off i64) (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+    (cond
+      ((null cs) (cons b lp))
+      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
+       (let* ((c0 (car cs)) (c1 (car (cdr cs)))
+              (w0 (or (opt/cas-widen-f32x4 hoist c0) nil))
+              (w1 (or (opt/cas-widen-f32x4 hoist c1) nil))
+              (w (if (and (fx>= (opt/cc-n c0) 8) (fx>= (ir/kernel-max-frames (sc/program-kernel p)) 8)) 8 4))
+              (r (emit-wf-group b p (list c0 c1) (list w0 w1) ctx-s henv loc-base stride tmp-off w lp)))
+         (emit-cas-chans (car r) p hoist (cdr (cdr cs)) ctx-s henv loc-base stride tmp-off (cdr r))))
+      (t
+       (let* ((ch (car cs))
+              (r (if-some (w0 (opt/cas-widen-f32x4 hoist ch))
+                   (let ((w (if (and (fx>= (opt/cc-n ch) 8) (fx>= (ir/kernel-max-frames (sc/program-kernel p)) 8)) 8 4)))
+                     (emit-wf-group b p (list ch) (list w0) ctx-s henv loc-base stride tmp-off w lp))
+                   (emit-cas-one-scalar b p ch ctx-s henv nil tmp-off lp))))
+         (emit-cas-chans (car r) p hoist (cdr cs) ctx-s henv loc-base stride tmp-off (cdr r))))))
+
+  ;; Emit complete x86-64 AVX2/FMA 0-ULP cascade-stage interchanged segment (steady state + optional hist capture).
+  (def emit-x64-cas-seg ((b enc/X64Buf) (p sc/Program) (plan opt/CascadePlan)
+                         (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
+                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool)
+                         (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
+    (let* ((ci (ir/kernel-chans-in (sc/program-kernel p)))
+           (chans (opt/cas-chans plan))
+           (ctx-s (ex/stepctx-with-stride
+                    (ex/stepctx-with-pin
+                      (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 0 (map) out-map nil dmap) pin-p)
+                    stride))
+           (hr (ex/emit-stmts b ctx-s lp (map) (opt/cas-hoist plan)))
+           (b1 (car hr)) (lp1 (car (cdr hr))) (henv (cdr (cdr hr)))
+           ;; 1. Optional crossfade input-history ring capture
+           (hinfo (if-some (xb (sc/step-xf-bank p 0))
+                    (let ((hw (sc/bankspec-warm-hist xb)))
+                      (if (fx<= hw 0) (cons 0 (cons 0 0))
+                        (cons hw (cons (fx+ (slab-off p (sc/program-sched p))
+                                            (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4))
+                                       (slab-off p (sc/bank-xf-hist-region xb))))))
+                    (cons 0 (cons 0 0))))
+           (hw (car hinfo)) (boff (car (cdr hinfo))) (hoff (cdr (cdr hinfo)))
+           (b2 (if (fx<= hw 0) b1
+                 (let* ((ba (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RCX) (enc/RBX) boff) 4 0 (enc/RCX) (fx- hw 1)))
+                        (bb (enc/x-mov-rm ba 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+                        (bc (enc/x-mov-rm bb 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 52)))
+                        (lh-p (enc/buf-new-lbl bc)) (l-h (car lh-p)) (bd (cdr lh-p))
+                        (lhd-p (enc/buf-new-lbl bd)) (l-hd (car lhd-p)) (be (cdr lhd-p))
+                        (bf (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl be l-h) 7 0 (enc/R15) (enc/RDX)) (enc/CC-AE) l-hd))
+                        (bg (emit-cas-hist-chans bf p hoff hw 0 ci))
+                        (bh (enc/x-alu-ri (enc/x-alu-ri bg 0 0 (enc/RCX) 1) 4 0 (enc/RCX) (fx- hw 1)))
+                        (bi (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri bh 0 0 (enc/R15) 1) l-h) l-hd)))
+                   (enc/x-mov-mr bi 0 (enc/RBX) boff (enc/RCX)))))
+           ;; 2. Fast 8-wide seed `io_in -> io_out`
+           (b3 (emit-cas-seed-chans b2 p chans tmp-off))
+           ;; 3. Cascade 8-stage YMM / 4-stage XMM / scalar loops
+           (rc (emit-cas-chans b3 p (opt/cas-hoist plan) chans ctx-s henv loc-base stride tmp-off lp1))
+           ;; 4. Fast 8-wide NaN canonicalize `io_out`
+           (b4 (emit-cas-canon-chans (car rc) p chans tmp-off)))
+      (cons b4 (ex/lp-reset-to lp (cdr rc))))))
