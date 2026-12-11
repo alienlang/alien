@@ -1493,16 +1493,25 @@
                (a-memo (cdr names) last (put memo nm (make-gqlanalysis sd sf sa (s+ dl sdir) sc))))))
           (_ (a-memo (cdr names) last memo))))))
 
+  ;; Counts directives attached to operation variable definitions.
+  (def- var-dirs-count ((vs (list ast/GVarDef)) (acc i64)) -> i64
+    (if (null vs)
+      acc
+      (let ((ds (ast/gvardef-dirs (car vs))))
+        (var-dirs-count (cdr vs) (if (null ds) acc (s+ acc (len ds)))))))
+
   ;; Maximum metrics over operations using unboxed accumulators (allocates only one GqlAnalysis at the end).
   (def- a-ops-u ((ds (list ast/GDef)) (memo (&map str GqlAnalysis))
                  (md i64) (mf i64) (ma i64) (mdir i64) (mc i64)) -> GqlAnalysis
     (if (null ds)
       (make-gqlanalysis md mf ma mdir mc)
       (match (car ds)
-        ((ast/DOp _ _ _ dirs sel)
+        ((ast/DOp _ _ vars dirs sel)
          (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sel memo 0 0 0 0 0)
-           (let ((dl (if (null dirs) 0 (len dirs))))
-             (a-ops-u (cdr ds) memo (imax md sd) (imax mf sf) (imax ma sa) (imax mdir (s+ dl sdir)) (imax mc sc)))))
+           (let* ((dl (if (null dirs) 0 (len dirs)))
+                  (vl (if (null vars) 0 (var-dirs-count vars 0)))
+                  (tot-dir (s+ (s+ dl vl) sdir)))
+             (a-ops-u (cdr ds) memo (imax md sd) (imax mf sf) (imax ma sa) (imax mdir tot-dir) (imax mc sc)))))
         (_ (a-ops-u (cdr ds) memo md mf ma mdir mc)))))
 
   ;; Expanded per-operation metrics (maximum over operations) with fragments followed through a memoized DAG
@@ -1521,10 +1530,15 @@
     (match (gql-analyze doc)
       ((res/Err _) nil)
       ((res/Ok a)
-       (let* ((e4 (if (fx> (gqlanalysis-complexity a) (gqlopts-cap-cost o))
+       (let* ((e5 (if (fx> (gqlanalysis-complexity a) (gqlopts-cap-cost o))
                     (list (verr "MaxComplexity" (cat "Query complexity " (str (gqlanalysis-complexity a)) " exceeds max-complexity "
                                                   (str (gqlopts-cap-cost o)) ".")))
                     nil))
+              (e4 (if (fx> (gqlanalysis-directives a) (gqlopts-cap-nodes o))
+                    (cons (verr "MaxDirectives" (cat "Query has " (str (gqlanalysis-directives a)) " expanded directives, more than max-nodes "
+                                                  (str (gqlopts-cap-nodes o)) "."))
+                      e5)
+                    e5))
               (e3 (if (fx> (gqlanalysis-aliases a) (gqlopts-cap-aliases o))
                     (cons (verr "MaxAliases" (cat "Query has " (str (gqlanalysis-aliases a)) " expanded aliases, more than max-aliases "
                                                (str (gqlopts-cap-aliases o)) "."))
@@ -1544,6 +1558,6 @@
   (def- budget-of ((o GqlOpts)) -> i64 (fx+ 1000 (fx* 10 (gqlopts-cap-nodes o))))
 
   ;; Validates doc with the spec rules (work budget from max-nodes) plus the security limits of o: expanded depth,
-  ;; fields (max-nodes), aliases and complexity.
+  ;; fields (max-nodes), aliases, directives (max-nodes) and complexity.
   (def gql-validate-opts ((doc GqlDoc) (o GqlOpts)) -> (list str)
     (append (validate-core (gqldoc-defs doc) (budget-of o)) (limit-errs doc o))))

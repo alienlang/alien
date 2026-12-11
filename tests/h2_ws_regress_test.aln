@@ -597,6 +597,53 @@
           (res/ok-p (ws/ws-handshake-request "good.example" "/" k (list (cons "Origin" "https://good.example")
                                                                        (cons "Sec-WebSocket-Protocol" "chat"))))))))
 
+;; True when h2-validate-response accepts the header list ps.
+(def- resp-ok ((ps (list (pair str str)))) -> bool
+  (bind ((err str) (_st i64) (_cl i64)) (fv/h2-validate-response (hp/hpack-pairs-to-fields ps)) (equal err "")))
+
+;; Regressions for HTTP/2 :authority/Host/CONNECT smuggling, forbidden trailer fields, and 1xx/204 Content-Length.
+(def- t-h2-smuggling-hardening ((tl Tally)) -> Tally
+  (->> tl
+    (ck "repro: :authority with path rejected" (not (req-ok (req3 "https" "/" "example.com/evil") nil)))
+    (ck "repro: :authority with query rejected" (not (req-ok (req3 "https" "/" "example.com?x=1") nil)))
+    (ck "repro: :authority with fragment rejected" (not (req-ok (req3 "https" "/" "example.com#frag") nil)))
+    (ck "repro: :authority with backslash rejected" (not (req-ok (req3 "https" "/" "example.com\\evil") nil)))
+    (ck "repro: :authority with out-of-range port rejected" (not (req-ok (req3 "https" "/" "example.com:99999") nil)))
+    (ck "repro: :authority with empty host rejected" (not (req-ok (req3 "https" "/" ":443") nil)))
+    (ck "repro: :authority with empty port rejected" (not (req-ok (req3 "https" "/" "example.com:") nil)))
+    (ck "control: :authority with valid IPv6 and port accepted" (req-ok (req3 "https" "/" "[::1]:8443") nil))
+    (ck "repro: Host header with path rejected"
+        (not (req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")
+                           (cons "host" "evil.com/admin")) nil)))
+    (ck "repro: Host header with out-of-range port rejected"
+        (not (req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")
+                           (cons "host" "evil.com:70000")) nil)))
+    (ck "repro: CONNECT with userinfo in :authority rejected"
+        (not (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "user@evil.com:443")) nil)))
+    (ck "repro: CONNECT with path in :authority rejected"
+        (not (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "evil.com/path")) nil)))
+    (ck "repro: CONNECT without port in :authority rejected"
+        (not (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "evil.com")) nil)))
+    (ck "control: CONNECT with bracketed IPv6 host:port accepted"
+        (req-ok (list (cons ":method" "CONNECT") (cons ":authority" "[2001:db8::1]:443")) nil))
+    (ck "repro: extended CONNECT with path in :authority rejected"
+        (not (req-ok (list (cons ":method" "CONNECT") (cons ":protocol" "websocket") (cons ":scheme" "https")
+                           (cons ":path" "/chat") (cons ":authority" "evil.com/p")) t)))
+    (ck "repro: trailers forbid content-length"
+        (not (equal (fv/h2-validate-trailers (hp/hpack-pairs-to-fields (list (cons "content-length" "5")))) "")))
+    (ck "repro: trailers forbid host"
+        (not (equal (fv/h2-validate-trailers (hp/hpack-pairs-to-fields (list (cons "host" "evil.com")))) "")))
+    (ck "repro: trailers forbid te"
+        (not (equal (fv/h2-validate-trailers (hp/hpack-pairs-to-fields (list (cons "te" "trailers")))) "")))
+    (ck "control: h2-validate-fields still allows host and content-length"
+        (equal (fv/h2-validate-fields (hp/hpack-pairs-to-fields (list (cons "host" "example.com")
+                                                                      (cons "content-length" "5")))) ""))
+    (ck "repro: 204 response with content-length rejected"
+        (not (resp-ok (list (cons ":status" "204") (cons "content-length" "5")))))
+    (ck "repro: 100 response with content-length rejected"
+        (not (resp-ok (list (cons ":status" "100") (cons "content-length" "0")))))
+    (ck "control: 204 response without content-length accepted" (resp-ok (list (cons ":status" "204"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -624,7 +671,8 @@
               (t-lows)
               (t-hardening)
               (t-stream-err-and-ws-smuggle)
-              (t-stream-err-and-ws-pins))))
+              (t-stream-err-and-ws-pins)
+              (t-h2-smuggling-hardening))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
