@@ -169,7 +169,7 @@
          (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
     (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
 
-;; Compile the opt-in lazy-loaded AlienKey v2 Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 256 KiB gz9).
+;; Compile the opt-in lazy-loaded AlienKey v2+v2.1 PQ Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 384 KiB gz9).
 (def- build-vaultd-v2 ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
   (let* ((out (sh/path-join out-dir "vaultd_v2.wasm"))
          (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
@@ -184,7 +184,7 @@
          (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
          (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd_v2.wasm"))
          (gzb (int (s/trim (at gz 1))))
-         (_gcap (need (fx<= gzb 262144) (cat "vaultd_v2.wasm gz9 exceeds 256 KiB budget: " (str gzb)))))
+         (_gcap (need (fx<= gzb 393216) (cat "vaultd_v2.wasm gz9 exceeds 384 KiB budget: " (str gzb)))))
     (map "file" "vaultd_v2.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 512 "lazy" t)))
 
 ;; True iff string want appears in exps[i..n).
@@ -286,8 +286,8 @@
          (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
          (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
          (kgz (int (s/trim (at kgzr 1))))
-         ;; Approved v15.1 cold kernel gzip ratchet (483,880 B baseline + 6 KiB V2 cap = 490,024 B; measured ~468 KiB gz).
-         (_k3 (need (fx<= kgz 490024) (cat "kernel gzip bytes exceed V2 cap 490024: " (str kgz))))
+         ;; Cold kernel gzip ratchet (restored to b2b8b646e 521,420 B cap after 4ff5111f5 u64 Wasm32 growth; measured ~508.7 KiB gz).
+         (_k3 (need (fx<= kgz 521420) (cat "kernel gzip bytes exceed V2 cap 521420: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
          (k-peak (measure-peak k-out))

@@ -35,7 +35,9 @@ export class AlienVaultBridge {
     this.v2VerifiedCid = '';
     this.v2FetchCount = 0;
     this._v2LoadingPromise = null;
-    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null };
+    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null, pq_hybrid: null, import_user: null, backup_export: null };
+    this.storageBackend = 'memory';
+    this.webAuthnStatus = 'unprobed';
     this.worker = null;
     this.port = null;
     this.inProc = null;
@@ -101,15 +103,42 @@ export class AlienVaultBridge {
     if (this.revealedMap.size > 0) { this.revealedMap.clear(); this._emitChange(); }
   }
 
+  async _getOpfsRoot() {
+    try {
+      if (typeof window !== 'undefined' && window.top !== window.self) return null;
+      if (globalThis.navigator?.storage && typeof globalThis.navigator.storage.getDirectory === 'function') {
+        return await globalThis.navigator.storage.getDirectory();
+      }
+    } catch (_) {}
+    return null;
+  }
+
   async _loadVerifiedAB() {
     try {
-      const rawAnc = globalThis.localStorage?.getItem(STORAGE_KEY_ANCHOR);
+      let rawAnc = '';
+      let getSlot = async (s) => globalThis.localStorage?.getItem(s === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1) || '';
+      const opfs = await this._getOpfsRoot();
+      if (opfs) {
+        try {
+          const ah = await opfs.getFileHandle('alienkey_anchor_v2.json');
+          rawAnc = await (await ah.getFile()).text();
+          this.storageBackend = 'OPFS';
+          getSlot = async (s) => {
+            const sh = await opfs.getFileHandle(s === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex');
+            return await (await sh.getFile()).text();
+          };
+        } catch (_) { rawAnc = ''; }
+      }
+      if (!rawAnc) {
+        rawAnc = globalThis.localStorage?.getItem(STORAGE_KEY_ANCHOR) || '';
+        if (rawAnc) this.storageBackend = 'localStorage';
+      }
       if (!rawAnc) return { ok: true, empty: true };
       const anc = JSON.parse(rawAnc);
       if (!anc || !HEX64_RE.test(anc.anchorSha256 || '') || !(anc.slot === 0 || anc.slot === 1)) {
         return { ok: false, error: 'ERR_CORRUPT: malformed persisted A/B anchor' };
       }
-      const hex = globalThis.localStorage?.getItem(anc.slot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1) || '';
+      const hex = await getSlot(anc.slot);
       const bytes = hexToBytes(hex);
       if (!bytes) return { ok: false, error: 'ERR_CORRUPT: missing active A/B slot bytes' };
       if ((await sha256HexBrowser(bytes)) !== anc.anchorSha256) {
@@ -130,13 +159,23 @@ export class AlienVaultBridge {
   _persistAB(newHex, newAnchorSha, newGen) {
     const nextSlot = 1 - (this.activeSlot & 1);
     const slotKey = nextSlot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
+    const ancJson = JSON.stringify({ slot: nextSlot, vaultGen: newGen, anchorSha256: newAnchorSha, prodKdf: this.prodKdf });
     try {
       if (globalThis.localStorage) {
         globalThis.localStorage.setItem(slotKey, newHex);
-        globalThis.localStorage.setItem(STORAGE_KEY_ANCHOR, JSON.stringify({
-          slot: nextSlot, vaultGen: newGen, anchorSha256: newAnchorSha, prodKdf: this.prodKdf,
-        }));
+        globalThis.localStorage.setItem(STORAGE_KEY_ANCHOR, ancJson);
+        if (this.storageBackend === 'memory') this.storageBackend = 'localStorage';
       }
+      this._getOpfsRoot().then(async (opfs) => {
+        if (!opfs) return;
+        try {
+          const sf = await opfs.getFileHandle(nextSlot === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex', { create: true });
+          const sw = await sf.createWritable(); await sw.write(newHex); await sw.close();
+          const af = await opfs.getFileHandle('alienkey_anchor_v2.json', { create: true });
+          const aw = await af.createWritable(); await aw.write(ancJson); await aw.close();
+          this.storageBackend = 'OPFS';
+        } catch (_) {}
+      }).catch(() => {});
       this.activeSlot = nextSlot; this.vaultHex = newHex; this.anchorSha256 = newAnchorSha; this.vaultGen = newGen;
       return { ok: true };
     } catch (err) {
@@ -483,10 +522,11 @@ export class AlienVaultBridge {
     }
   }
 
-  async runV2Lab(demoKind) {
+  async runV2Lab(demoKind, extra = {}) {
     return this._enqueue(async () => {
       if (this.locked) return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
-      if (demoKind !== 'rk1' && demoKind !== 'hw_uv1' && demoKind !== 'sync_relay') {
+      const validKinds = ['rk1', 'hw_uv1', 'sync_relay', 'pq_hybrid', 'import_user', 'backup_export'];
+      if (!validKinds.includes(demoKind)) {
         const errMsg = `ERR_NOSYS: unknown v2 demo ${String(demoKind)}`;
         this.lastStatus = errMsg;
         this._emitChange();
@@ -513,12 +553,13 @@ export class AlienVaultBridge {
         const copyV2 = this.v2WasmBytes.slice();
         const reqId = this.reqSeq++;
         r = await new Promise((resolve) => {
-          const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: v2 lab timed out' }); }, 15000);
+          const timer = setTimeout(() => { this.pending.delete(reqId); resolve({ ok: false, error: 'ERR_TIMEOUT: v2 lab timed out' }); }, 20000);
           this.pending.set(reqId, { resolve: (d) => { clearTimeout(timer); resolve(d); } });
           try {
             this.port.postMessage({
               reqId, op: 'RUN_V2_LAB', bootId: this.bootId, workerInc: this.workerInc,
               authEpoch: aep, lockEpoch: ep, demoKind, seedHex, v2WasmBytes: copyV2,
+              importFormat: extra.importFormat || '', importText: extra.importText || '', backupPass: extra.backupPass || '',
             }, [copyV2.buffer]);
           } catch (err) {
             clearTimeout(timer);
@@ -527,7 +568,7 @@ export class AlienVaultBridge {
           }
         });
       } else if (this.inProc) {
-        r = runInProcV2Lab(this.v2WasmModule, demoKind, seedHex);
+        r = runInProcV2Lab(this.v2WasmModule, demoKind, seedHex, extra);
       } else {
         return { ok: false, error: 'ERR_REVOKED: vault_broker worker unavailable' };
       }
@@ -544,6 +585,23 @@ export class AlienVaultBridge {
       this._emitChange();
       return r;
     });
+  }
+
+  async probeBrowserWebAuthn() {
+    try {
+      const pkc = globalThis.PublicKeyCredential;
+      if (!pkc) { this.webAuthnStatus = 'PublicKeyCredential unavailable (COSE UV=1 active)'; }
+      else if (typeof pkc.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+        const avail = await pkc.isUserVerifyingPlatformAuthenticatorAvailable();
+        this.webAuthnStatus = avail ? 'Platform UV READY (Touch ID / Face ID)' : 'WebAuthn API present (COSE UV=1 active)';
+      } else {
+        this.webAuthnStatus = 'WebAuthn API present';
+      }
+    } catch (_) {
+      this.webAuthnStatus = 'WebAuthn restricted (COSE UV=1 active)';
+    }
+    this._emitChange();
+    return this.webAuthnStatus;
   }
 
   async runVaultProbe(probeId) {
@@ -566,7 +624,7 @@ export class AlienVaultBridge {
   async onLockFence() {
     this.lockEpoch++; this.unlockAttemptGen++; this.locked = true; this.entries = [];
     this._clearRevealTimers(); this.revealedMap.clear(); this.consentModal = null;
-    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null };
+    this.v2Results = { rk1: null, hw_uv1: null, sync_relay: null, pq_hybrid: null, import_user: null, backup_export: null };
     for (const l of this.leases) l.active = false;
     for (const [, p] of this.pending) p.resolve({ ok: false, error: 'ERR_REVOKED: lock fence' });
     this.pending.clear();
