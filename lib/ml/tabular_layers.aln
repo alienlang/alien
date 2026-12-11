@@ -12,6 +12,7 @@
   (import ml.philox :as ph)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
+  (import ml.ple_cpu :as pcpu)
   (import ml.cuda_ple :as cple)
   (import ml.cuda_node_tree :as cnode)
   (export PleSpec make-plespec plespec-p
@@ -79,63 +80,6 @@
            (xs (scale-list-loop (f32-vec->list-loop fv (fx- n 1) nil) std nil)))
       (ten/tensor-from-f32-list shape xs)))
 
-  (def- merge-run ((src f64-vec) (dst !f64-vec) (l i64) (m i64) (r i64)
-                   (i i64) (j i64) (k i64)) -> !f64-vec
-    (cond
-      ((fx>= k r) dst)
-      ((fx>= i m)
-       (merge-run src (f64-vec-set dst k (f64-vec-ref src j)) l m r i (fx+ j 1) (fx+ k 1)))
-      ((fx>= j r)
-       (merge-run src (f64-vec-set dst k (f64-vec-ref src i)) l m r (fx+ i 1) j (fx+ k 1)))
-      (t
-       (let ((vi (f64-vec-ref src i))
-             (vj (f64-vec-ref src j)))
-         (if (not (f64> vi vj))
-           (merge-run src (f64-vec-set dst k vi) l m r (fx+ i 1) j (fx+ k 1))
-           (merge-run src (f64-vec-set dst k vj) l m r i (fx+ j 1) (fx+ k 1)))))))
-
-  (def- merge-pass ((src f64-vec) (dst !f64-vec) (n i64) (width i64) (l i64)) -> !f64-vec
-    (if (fx>= l n)
-      dst
-      (let* ((m0 (fx+ l width))
-             (m (if (fx< m0 n) m0 n))
-             (r0 (fx+ m0 width))
-             (r (if (fx< r0 n) r0 n))
-             ((d1 !f64-vec) (merge-run src dst l m r l m l)))
-        (merge-pass src d1 n width r))))
-
-  (def- sort-f64-loop ((a f64-vec) (n i64) (width i64)) -> f64-vec
-    (if (fx>= width n)
-      a
-      (let* (((b0 !f64-vec) (f64-vec-make n 0.0))
-             (b1 (merge-pass a b0 n width 0)))
-        (sort-f64-loop b1 n (fx+ width width)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Piecewise-Linear Quantile Embeddings (PLE, Gorishniy et al. NeurIPS 2022)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Extracts column col into out while validating every entry is finite and within f32-safe range.
-  (def- extract-col-loop ((x f64-vec) (out !f64-vec) (idx i64) (d-in i64)
-                          (row i64) (n-rows i64)) -> f64-vec
-    (if (fx>= row n-rows)
-      out
-      (let ((v (f64-vec-ref x idx)))
-        (if (or (not (f64= (f64- v v) 0.0)) (f64> v 1.0e37) (f64< v -1.0e37))
-          (error "ple-fit-quantiles: values must be finite and within f32 safe range")
-          (extract-col-loop x (f64-vec-set out row v) (fx+ idx d-in) d-in (fx+ row 1) n-rows)))))
-
-  (def- collect-quantiles ((sv f64-vec) (n i64) (k i64) (n-bins i64)
-                           (prev f64) (has-prev bool) (eps f64)
-                           (acc (list f64))) -> (list f64)
-    (if (fx> k n-bins)
-      (reverse acc)
-      (let* ((idx (fx/ (fx* k (fx- n 1)) n-bins))
-             (val (f64-vec-ref sv idx)))
-        (if (and has-prev (not (f64> (f64- val prev) eps)))
-          (collect-quantiles sv n (fx+ k 1) n-bins prev has-prev eps acc)
-          (collect-quantiles sv n (fx+ k 1) n-bins val t eps (cons val acc))))))
-
   ;; True when a >= 0, b >= 0, and a * b fits in signed 61-bit i64 fixnum without wraparound.
   (def- mul-ok-i64 ((a i64) (b i64)) -> bool
     (and (fx>= a 0) (fx>= b 0)
@@ -149,61 +93,17 @@
       (get params key)
       (error (cat ctx ": missing parameter '" key "'"))))
 
-  (def- append-bins-loop ((col i64) (es (list f64))
-                          (cols (list i64)) (los (list f64)) (iws (list f64))) -> vec
-    (if (or (null es) (null (cdr es)))
-      (vec cols los iws)
-      (let* ((lo (car es))
-             (hi (car (cdr es)))
-             (w (f64- hi lo))
-             (iw (if (and (f64= (f64- w w) 0.0) (f64> w 1e-12)) (f64/ 1.0 w) 0.0)))
-        (append-bins-loop col (cdr es)
-          (cons col cols) (cons lo los) (cons iw iws)))))
-
-  (def- fit-ple-cols-loop ((x f64-vec) (n-rows i64) (d-in i64) (n-bins i64)
-                           (eps f64) (col i64)
-                           (cols (list i64)) (los (list f64)) (iws (list f64))) -> vec
-    (if (fx>= col d-in)
-      (vec (reverse cols) (reverse los) (reverse iws))
-      (let* (((c0 !f64-vec) (f64-vec-make n-rows 0.0))
-             (cv (extract-col-loop x c0 col d-in 0 n-rows))
-             (sv (sort-f64-loop cv n-rows 1))
-             (edges (collect-quantiles sv n-rows 0 n-bins 0.0 nil eps nil)))
-        ;; Skip constant or binary columns (< 3 distinct quantile edges).
-        (if (fx< (length edges) 3)
-          (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols los iws)
-          (let ((st (append-bins-loop col edges cols los iws)))
-            (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1)
-              (at st 0) (at st 1) (at st 2)))))))
-
   ;; Fits deduplicated empirical quantile bins from a row-major [n-rows, d-in]
   ;; training matrix x (f64-vec). Constant and binary columns (< 3 unique edges)
   ;; are automatically skipped.
   (def ple-fit-quantiles ((x f64-vec) (n-rows i64) (d-in i64)
                           (n-bins i64) (eps f64)) -> PleSpec
-    (let ((xlen (f64-vec-len x)))
-      (cond
-        ((or (fx<= n-rows 1) (fx<= d-in 0))
-         (error "ple-fit-quantiles: n-rows must be >= 2 and d-in >= 1"))
-        ((or (fx< n-bins 2) (not (mul-ok-i64 n-bins (fx- n-rows 1))))
-         (error "ple-fit-quantiles: n-bins must be >= 2 without index overflow"))
-        ((or (not (f64= (f64- eps eps) 0.0)) (f64< eps 0.0))
-         (error "ple-fit-quantiles: eps must be finite and non-negative"))
-        ((or (not (fx= (fxmod xlen d-in) 0)) (not (fx= (fx/ xlen d-in) n-rows)))
-         (error "ple-fit-quantiles: x length must equal n-rows * d-in"))
-        (t
-         (let* ((eps-use (if (f64> eps 0.0) eps 1e-6))
-                (st (fit-ple-cols-loop x n-rows d-in n-bins eps-use 0 nil nil nil))
-                (cols (at st 0))
-                (los (at st 1))
-                (iws (at st 2))
-                (m (length cols)))
-           (if (fx<= m 0)
-             (error "ple-fit-quantiles: no non-binary continuous columns found")
-             (make-plespec d-in m
-               (ten/tensor-from-i64-list (list m) cols)
-               (ten/tensor-from-f32-list (list 1 m) los)
-               (ten/tensor-from-f32-list (list 1 m) iws))))))))
+    (let* ((cpu-spec (pcpu/ple-fit-quantiles-cpu x n-rows d-in n-bins eps))
+           (m (pcpu/plecpuspec-out-dim cpu-spec)))
+      (make-plespec d-in m
+        (ten/tensor-from-i64-list (list m) (pcpu/plecpuspec-col-idx cpu-spec))
+        (ten/tensor-from-f32-list (list 1 m) (pcpu/plecpuspec-bin-lo cpu-spec))
+        (ten/tensor-from-f32-list (list 1 m) (pcpu/plecpuspec-bin-inv-w cpu-spec)))))
 
   ;; Computes centered Piecewise-Linear Quantile Embeddings in [-0.5, 0.5] for
   ;; dense input x [B, d-in], returning [B, d-ple]. Fully differentiable & GPU-safe.

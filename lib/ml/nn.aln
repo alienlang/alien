@@ -9,6 +9,7 @@
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
+  (import ml.init :as minit)
   (export MiniGptCfg make-minigptcfg minigptcfg-p
           minigptcfg-vocab-size minigptcfg-d-model minigptcfg-n-heads
           minigptcfg-n-layers minigptcfg-d-ff minigptcfg-max-seq
@@ -40,12 +41,6 @@
       (car xs)
       (nth-i64 (cdr xs) (fx- idx 1))))
 
-  ;; Converts an f32-vec to a list of f64 values scaled by std in reverse accumulation.
-  (def- scale-f32-vec-loop ((v f32-vec) (i i64) (std f64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (scale-f32-vec-loop v (fx- i 1) std (cons (f64* (f32-vec-ref v i) std) acc))))
-
   ;; Looks up a required Tensor parameter by canonical string key or raises an error.
   (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
     (let ((v (map-get-or params k nil)))
@@ -55,9 +50,7 @@
 
   ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
   (def- fan-in-std ((in-dim i64)) -> f64
-    (if (fx<= in-dim 0)
-      (error "nn: fan-in-std requires positive in-dim")
-      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+    (minit/fan-in-std in-dim))
 
   ;; Validates all MiniGptCfg hyperparameters including even head_dim for NeoX RoPE.
   (def- validate-minigpt-cfg ((cfg MiniGptCfg)) -> bool
@@ -90,24 +83,11 @@
 
   ;; Initializes an f32 Tensor of the given shape with Philox normal variates scaled by std.
   (def init-normal-tensor ((key (pair i64 i64)) (shape (list i64)) (std f64)) -> ten/Tensor
-    (if (not (sh/shape-valid-p shape))
-      (error "init-normal-tensor: invalid shape")
-      (let* ((n (sh/shape-numel shape))
-             (v (ph/rng-normal-f32-vec key n))
-             (vals (scale-f32-vec-loop v (fx- n 1) std '())))
-        (ten/tensor-from-f32-list shape vals))))
+    (minit/init-normal-tensor key shape std))
 
   ;; Initializes a linear layer parameter map with "w" (out-dim, in-dim) and optional "b".
   (def init-linear ((key (pair i64 i64)) (in-dim i64) (out-dim i64) (bias-p bool)) -> (map str ten/Tensor)
-    (cond
-      ((fx<= in-dim 0) (error "init-linear: in-dim must be positive"))
-      ((fx<= out-dim 0) (error "init-linear: out-dim must be positive"))
-      (t
-       (let* ((w (init-normal-tensor key (list out-dim in-dim) (fan-in-std in-dim)))
-              (m (put (map) "w" w)))
-         (if bias-p
-           (put m "b" (ten/tensor-zeros (list out-dim) 'f32))
-           m)))))
+    (minit/init-linear key in-dim out-dim bias-p))
 
   ;; Initializes a token embedding table of shape (vocab-size, d-model).
   (def init-embedding ((key (pair i64 i64)) (vocab-size i64) (d-model i64)) -> ten/Tensor

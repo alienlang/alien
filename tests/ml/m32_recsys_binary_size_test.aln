@@ -1,0 +1,228 @@
+;;; tests/ml/m32_recsys_binary_size_test.aln -- Permanent binary-size, banned-symbol, and
+;;; loopback HTTP/1.1 client ratchet for lean RecSys entrypoints
+;;; (train_dlrm, recsys_multitask_pipeline, loadgen_recsys).
+;;;
+;;; Run:
+;;;   ./build/alien --lib-dir lib --run main --file tests/ml/m32_recsys_binary_size_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sjson)
+
+;; Fails with a contextual error if cond-p is false.
+(def- assert-true ((msg str) (cond-p bool)) -> bool
+  (if cond-p t (error (cat "ASSERTION FAILED: " msg))))
+
+;; Runs cmd with args, asserting exit code 0 and returning stdout.
+(def- run-ok! ((label str) (cmd str) (args (list str))) -> str (!io !exec !fs-ro)
+  (let* ((res (sh/exec-cmd (cons cmd args) ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (assert-true (cat label " exited " (str rc) ": " err) (fx= rc 0))
+    out))
+
+;; Runs cmd with args, asserting a non-zero exit code.
+(def- run-fail! ((label str) (cmd str) (args (list str))) -> bool (!io !exec !fs-ro)
+  (let* ((res (sh/exec-cmd (cons cmd args) ""))
+         (rc (at res 0)))
+    (assert-true (cat label " unexpectedly exited 0") (not (fx= rc 0)))))
+
+;; Returns file byte size via read-file (works with zero external stat dependency).
+(def- file-size-bytes! ((path str)) -> i64 (!fs-ro)
+  (len (read-file path)))
+
+;; Checks whether any banned substring appears in text, returning the first hit or nil.
+(def- find-banned-sub ((text str) (banned (list str))) -> (? str)
+  (cond
+    ((null banned) nil)
+    ((fx>= (s/index-of text (car banned)) 0) (car banned))
+    (t (find-banned-sub text (cdr banned)))))
+
+;; Banned heavyweight module prefixes that must never leak into lean CPU RecSys binaries.
+(def- banned-symbol-prefixes () -> (list str)
+  (list "ml.ptx_emit/" "ml.cuda_" "ml.gpu_fe/" "ml.gpu_verify/"
+        "ml.exec_rt/" "ml.exec_rt_cuda/" "ml.runtime/" "ml.nn/"
+        "ml.whisper" "ml.llm" "ml.recsys_serve/" "ml.tabular_layers/"
+        "crypto_mlkem" "crypto_mldsa" "x509/" "acr_tls/" "acr_http/"))
+
+;; Verifies stripped raw size, gzip -9 size (when gzip exists), and zero banned symbols (when nm exists).
+(def- audit-binary! ((tmpdir str) (name str) (src str) (use-acr bool)
+                     (max-raw i64) (max-gz i64)
+                     (has-gzip bool) (has-nm bool)) -> str (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join tmpdir name))
+         (dbg (sh/path-join tmpdir (cat name ".dbg")))
+         (base-flags (if use-acr (list "--acr" "-O2") (list "-O2")))
+         (c1-args (append base-flags (list "--lib-dir" "lib" "--file" src "--out-elf" bin)))
+         (c2-args (append base-flags (list "-g" "--lib-dir" "lib" "--file" src "--out-elf" dbg)))
+         (_c1 (run-ok! (cat "compile " name) "./build/alien" c1-args))
+         (raw-sz (file-size-bytes! bin)))
+    (assert-true (cat name " stripped raw " (str raw-sz) " B exceeds ratchet " (str max-raw) " B")
+                 (fx<= raw-sz max-raw))
+    (let ((gz-msg
+            (if has-gzip
+              (let* ((_g (run-ok! (cat "gzip " name) "gzip" (list "-9" "-k" "-f" bin)))
+                     (gz-sz (file-size-bytes! (cat bin ".gz"))))
+                (assert-true (cat name " gzip " (str gz-sz) " B exceeds ratchet " (str max-gz) " B")
+                             (fx<= gz-sz max-gz))
+                (cat " gz=" (str gz-sz) "B (<=" (str max-gz) "B)"))
+              (progn
+                (print (cat "[SKIP] " name " gzip ratchet: gzip not found"))
+                " gz=SKIP"))))
+      (if has-nm
+        (let* ((_c2 (run-ok! (cat "compile -g " name) "./build/alien" c2-args))
+               (syms (run-ok! (cat "nm " name) "nm" (list dbg)))
+               (hit (find-banned-sub syms (banned-symbol-prefixes))))
+          (assert-true (cat name " leaked banned symbol prefix: " (if (null hit) "" hit))
+                       (null hit)))
+        (print (cat "[SKIP] " name " banned-symbol audit: nm not found")))
+      (print (cat "  [OK] " name ": raw=" (str raw-sz) "B (<=" (str max-raw) "B)" gz-msg " banned=0"))
+      bin)))
+
+;; Returns the pure-Alien ACR mock HTTP/1.1 server source supporting ok/chunked/eof/stale/garbage/mixed modes.
+(def- mock-http-server-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_net :as net)\n"
+      "(import str :as strx)\n"
+      "(def- write-str! ((fd i64) (s str)) -> bool !io\n"
+      "  (let ((w (net/acr-tcp-write-opt fd s 5000))) (and (not (null w)) (fx> w 0))))\n"
+      "(def- drain-req! ((fd i64)) -> bool !io\n"
+      "  (let ((c (net/acr-tcp-read-opt fd 16384 5000)))\n"
+      "    (and (not (null c)) (fx> (len c) 0))))\n"
+      "(def- resp-for ((mode str)) -> str\n"
+      "  (cond\n"
+      "    ((equal mode \"ok\")\n"
+      "     \"HTTP/1.1 200 OK\\r\\nContent-Length: 16\\r\\nConnection: keep-alive\\r\\n\\r\\n{\\\"scores\\\":[0.5]}\")\n"
+      "    ((equal mode \"chunked\")\n"
+      "     \"HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\nConnection: keep-alive\\r\\n\\r\\n7;ext=1\\r\\n{\\\"score\\r\\n9\\r\\ns\\\":[0.5]}\\r\\n0\\r\\nX-Tr: 1\\r\\n\\r\\n\")\n"
+      "    ((equal mode \"eof\")\n"
+      "     \"HTTP/1.1 200 OK\\r\\n\\r\\n{\\\"scores\\\":[0.5]}\")\n"
+      "    ((equal mode \"stale\")\n"
+      "     \"HTTP/1.1 200 OK\\r\\nContent-Length: 16\\r\\nConnection: keep-alive\\r\\n\\r\\n{\\\"scores\\\":[0.5]}\")\n"
+      "    (t \"NOT-HTTP-GARBAGE\\r\\n\\r\\n\")))\n"
+      "(def- serve-conn! ((fd i64) (mode str) (n i64)) -> bool !io\n"
+      "  (if (not (drain-req! fd))\n"
+      "    (progn (net/acr-tcp-close fd) t)\n"
+      "    (let ((_w (write-str! fd (resp-for mode))))\n"
+      "      (cond\n"
+      "        ((or (equal mode \"eof\") (equal mode \"garbage\") (equal mode \"stale\"))\n"
+      "         (net/acr-tcp-close fd) t)\n"
+      "        ((fx>= n 20) (net/acr-tcp-close fd) t)\n"
+      "        (t (serve-conn! fd mode (fx+ n 1)))))))\n"
+      "(def- accept-loop! ((lfd i64) (mode str) (idx i64) (rem i64)) -> i64 (!io !actors)\n"
+      "  (if (fx<= rem 0)\n"
+      "    0\n"
+      "    (let ((cfd (net/acr-tcp-accept-opt lfd 8000)))\n"
+      "      (if (null cfd)\n"
+      "        0\n"
+      "        (let ((eff (if (equal mode \"mixed\")\n"
+      "                     (if (fx= (fxmod idx 2) 0) \"garbage\" \"eof\")\n"
+      "                     mode)))\n"
+      "          (spawn (lambda () (serve-conn! cfd eff 0) 'done) nil)\n"
+      "          (accept-loop! lfd mode (fx+ idx 1) (fx- rem 1)))))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs !actors)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (mode (nth 0 args))\n"
+      "         (port-file (nth 1 args))\n"
+      "         (max-conns (strx/parse-int-strict (nth 2 args)))\n"
+      "         (lp (net/acr-tcp-listen-opt 0)))\n"
+      "    (if (null lp)\n"
+      "      1\n"
+      "      (let ((lfd (car lp)) (port (cdr lp)))\n"
+      "        (write-file port-file (str port))\n"
+      "        (accept-loop! lfd mode 0 (if (null max-conns) 32 max-conns))\n"
+      "        (net/acr-tcp-close lfd)\n"
+      "        0))))\n")))
+
+;; Single-quotes a shell argument safely for POSIX sh -c.
+(def- sh-quote ((arg str)) -> str
+  (cat "'" (s/replace-all arg "'" "'\"'\"'") "'"))
+
+;; Runs one loopback HTTP/1.1 scenario against mock-bin and parses loadgen JSON output.
+(def- run-loopback-case! ((tmpdir str) (mock-bin str) (lg-bin str) (mode str)
+                          (reqs i64) (conc i64) (max-conns i64)
+                          (fd-limit i64)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((pfile (sh/path-join tmpdir (cat "port-" mode ".txt")))
+         (ulim-pfx (if (fx> fd-limit 0) (cat "ulimit -n " (str fd-limit) " && ") ""))
+         (cmd (cat "rm -f " (sh-quote pfile) "; "
+                   (sh-quote mock-bin) " " (sh-quote mode) " "
+                   (sh-quote pfile) " " (str max-conns) " >/dev/null 2>&1 & "
+                   "SPID=$!; "
+                   "i=0; while [ ! -s " (sh-quote pfile) " ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                   "PORT=$(cat " (sh-quote pfile) "); "
+                   ulim-pfx (sh-quote lg-bin)
+                   " --host 127.0.0.1 --port \"$PORT\" --mode closed --format json"
+                   " --concurrency " (str conc) " --requests " (str reqs)
+                   " --warmup-ms 0 --timeout-ms 3000; "
+                   "RC=$?; kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true; exit $RC"))
+         (out (run-ok! (cat "loopback " mode) "sh" (list "-c" cmd)))
+         (parsed (sjson/decode (s/trim out))))
+    (assert-true (cat "loopback " mode " emitted valid JSON: " out)
+                 (and (pairp parsed) (eq (car parsed) 'ok)))
+    (cdr parsed)))
+
+;; Runs all loopback HTTP/1.1 client tests (200 OK, chunked, EOF, stale retry, garbage, and mixed FD-leak check).
+(def- verify-loadgen-http! ((tmpdir str) (lg-bin str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((mock-src (sh/path-join tmpdir "mock_http.aln"))
+         (mock-bin (sh/path-join tmpdir "mock_http"))
+         (_w (write-file mock-src (mock-http-server-source)))
+         (_c (run-ok! "compile mock_http" "./build/alien"
+                      (list "--acr" "-O1" "--lib-dir" "lib" "--file" mock-src "--out-elf" mock-bin)))
+         ;; Header-injection CLI validation guards
+         (_h1 (run-fail! "reject CR/LF in --host" lg-bin (list "--host" "127.0.0.1\r\nEvil: 1" "--port" "8080")))
+         (_h2 (run-fail! "reject space in --path" lg-bin (list "--path" "/v1/predict HTTP/1.1" "--port" "8080")))
+         ;; 1. Standard keep-alive Content-Length 200 OK
+         (m-ok (run-loopback-case! tmpdir mock-bin lg-bin "ok" 10 2 16 0))
+         ;; 2. Transfer-Encoding: chunked with chunk extension + trailers
+         (m-ch (run-loopback-case! tmpdir mock-bin lg-bin "chunked" 10 2 16 0))
+         ;; 3. Close-delimited read-to-EOF response (no Content-Length, no Transfer-Encoding)
+         (m-ef (run-loopback-case! tmpdir mock-bin lg-bin "eof" 6 1 16 0))
+         ;; 4. Stale keep-alive retry (server closes after 1st response; client retries on immediate EOF)
+         (m-st (run-loopback-case! tmpdir mock-bin lg-bin "stale" 6 1 32 0))
+         ;; 5. Garbage non-HTTP reply under tight FD limit (ulimit -n 96, 100 reqs -> zero FD leak)
+         (m-gb (run-loopback-case! tmpdir mock-bin lg-bin "garbage" 100 2 120 96))
+         ;; 6. Alternating garbage and read-to-EOF under ulimit -n 64 (300 reqs -> 150 ok, 150 err, zero FD leak)
+         (m-mx (run-loopback-case! tmpdir mock-bin lg-bin "mixed" 300 1 320 64)))
+    (assert-true "loopback ok: ok_requests == 10" (fx= (get m-ok "ok_requests") 10))
+    (assert-true "loopback ok: errors_total == 0" (fx= (get m-ok "errors_total") 0))
+    (assert-true "loopback chunked: ok_requests == 10" (fx= (get m-ch "ok_requests") 10))
+    (assert-true "loopback chunked: errors_total == 0" (fx= (get m-ch "errors_total") 0))
+    (assert-true "loopback eof: ok_requests == 6" (fx= (get m-ef "ok_requests") 6))
+    (assert-true "loopback eof: errors_total == 0" (fx= (get m-ef "errors_total") 0))
+    (assert-true "loopback stale: ok_requests == 6" (fx= (get m-st "ok_requests") 6))
+    (assert-true "loopback stale: errors_total == 0" (fx= (get m-st "errors_total") 0))
+    (assert-true "loopback garbage: ok_requests == 0" (fx= (get m-gb "ok_requests") 0))
+    (assert-true "loopback garbage: err_net == 100" (fx= (get m-gb "err_net") 100))
+    (assert-true "loopback mixed: ok_requests == 150" (fx= (get m-mx "ok_requests") 150))
+    (assert-true "loopback mixed: errors_total == 150" (fx= (get m-mx "errors_total") 150))
+    (print "  [OK] loadgen_recsys loopback HTTP/1.1: ok, chunked, eof, stale-retry, garbage, mixed+ulimit64(150/150)")
+    t))
+
+;; Compiles, runs, and audits stripped/gzip sizes, symbol tables, and loopback HTTP/1.1 behavior.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "m32-recsys-size"
+    (lambda (tmpdir)
+      (let* ((has-gzip (not (null (sh/which "gzip"))))
+             (has-nm (not (null (sh/which "nm"))))
+             (dlrm-bin (audit-binary! tmpdir "train_dlrm" "examples/ml/train_dlrm.aln" nil
+                                      2187000 724000 has-gzip has-nm))
+             (pipe-bin (audit-binary! tmpdir "recsys_multitask_pipeline"
+                                      "examples/ml/recsys_multitask_pipeline.aln" nil
+                                      1013000 346000 has-gzip has-nm))
+             (lg-bin (audit-binary! tmpdir "loadgen_recsys" "examples/ml/loadgen_recsys.aln" t
+                                    1239000 439000 has-gzip has-nm))
+             (out-dlrm (run-ok! "run train_dlrm" dlrm-bin (list "--call" "main")))
+             (out-pipe (run-ok! "run recsys_multitask_pipeline" pipe-bin (list "--call" "main")))
+             (out-lg (run-ok! "run loadgen_recsys --help" lg-bin (list "--help")))
+             (_http (verify-loadgen-http! tmpdir lg-bin)))
+        (assert-true "train_dlrm emitted TRAIN_DLRM_OK"
+                     (fx>= (s/index-of out-dlrm "TRAIN_DLRM_OK") 0))
+        (assert-true "recsys_multitask_pipeline emitted PLE CPU quantile spec"
+                     (fx>= (s/index-of out-pipe "PLE CPU quantile spec:") 0))
+        (assert-true "recsys_multitask_pipeline emitted RECSYS_MULTITASK_PIPELINE_OK"
+                     (fx>= (s/index-of out-pipe "RECSYS_MULTITASK_PIPELINE_OK") 0))
+        (assert-true "loadgen_recsys --help emitted Usage"
+                     (fx>= (s/index-of out-lg "Usage: loadgen_recsys") 0))
+        (print "M32_RECSYS_BINARY_SIZE_TEST_OK")
+        0))))
