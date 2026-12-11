@@ -96,6 +96,7 @@ const flags = r.u16(), codeEpoch = r.u32(), n = r.u32(), effects = [];
 if (flags || n > 256) fail("fl");
 for (let i = 0; i < n; i++) {
 const id = r.u32(), kind = r.u8();
+if (!id) fail("id");
 if (r.u8()) fail("pad");
 effects.push({ id, kind, payload: r.bytes(r.u16()).slice() });
 }

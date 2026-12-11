@@ -536,7 +536,7 @@ static bool write_receipts(JNIEnv *env, jintArray out_receipts, const AmPatchEnv
     if (total_words == 0ULL || out_receipts == NULL) {
         return true;
     }
-    if (total_words > (uint64_t)INT32_MAX) {
+    if (total_words > (uint64_t)INT32_MAX || total_words > (uint64_t)(SIZE_MAX / sizeof(jint))) {
         return false;
     }
     jsize cap = (*env)->GetArrayLength(env, out_receipts);
@@ -1106,7 +1106,9 @@ Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(JNIEnv *env, jclass cls
     (void)cls;
     if (baseAmbc == NULL || amdp == NULL) return NULL;
     jsize blen = (*env)->GetArrayLength(env, baseAmbc);
+    if ((*env)->ExceptionCheck(env)) return NULL;
     jsize dlen = (*env)->GetArrayLength(env, amdp);
+    if ((*env)->ExceptionCheck(env)) return NULL;
     if (blen <= 0 || dlen <= 0 || (uint64_t)blen > AM_BC_MAX_BYTES ||
         (uint64_t)dlen > AM_BC_MAX_BYTES) return NULL;
     size_t cap = (size_t)blen + (size_t)dlen * 2U + 4096U;
@@ -1132,10 +1134,17 @@ Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(JNIEnv *env, jclass cls
     int rc = am_bc_apply_delta(b, (size_t)blen, d, (size_t)dlen, out, cap, &out_len);
     free(b); free(d);
     jbyteArray ret = NULL;
-    if (rc == AM_OK && out_len <= cap && out_len <= (size_t)AM_BC_MAX_BYTES) {
+    if (rc == AM_OK && out_len <= cap && out_len <= (size_t)AM_BC_MAX_BYTES && out_len <= (size_t)INT32_MAX) {
         ret = (*env)->NewByteArray(env, (jsize)out_len);
-        if (ret != NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            if (ret != NULL) (*env)->DeleteLocalRef(env, ret);
+            ret = NULL;
+        } else if (ret != NULL) {
             (*env)->SetByteArrayRegion(env, ret, 0, (jsize)out_len, (const jbyte *)out);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->DeleteLocalRef(env, ret);
+                ret = NULL;
+            }
         }
     }
     free(out);
