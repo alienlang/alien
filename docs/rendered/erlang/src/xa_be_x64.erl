@@ -719,7 +719,6 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
         end;
         114 -> case ((RtName =:= "rt_b_reverse") orelse
             (RtName =:= "rt_b_read_file") orelse
-            (RtName =:= "rt_b_sys_random_bytes") orelse
             (RtName =:= "rt_b_recv_timeout") orelse
             (RtName =:= "rt_b_recv_deadline") orelse
             (RtName =:= "rt_b_recv_mbox_raw") orelse
@@ -750,6 +749,7 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
             (RtName =:= "rt_b_sys_mkdir") orelse
             (RtName =:= "rt_b_sys_unlink") orelse
             (RtName =:= "rt_b_sys_readdir") orelse
+            (RtName =:= "rt_b_sys_random_bytes") orelse
             (RtName =:= "rt_b_slice_to_string") orelse
             (RtName =:= "rt_b_slice_to_symbol") orelse
             (RtName =:= "rt_b_shm_ring_attach") orelse
