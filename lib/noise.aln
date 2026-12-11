@@ -1,13 +1,13 @@
 ;;; lib/noise.aln -- Pure Sans-IO Noise Protocol Framework (rev 34)
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
-;;; Implements Noise_XX_25519_ChaChaPoly_{SHA256,BLAKE2b},
-;;; Noise_IK_25519_ChaChaPoly_{SHA256,BLAKE2b}, and
-;;; Noise_NK_25519_ChaChaPoly_{SHA256,BLAKE2b} with full CipherState (64-bit nonce
-;;; and 2^64-1 exhaustion rejection, Rekey), SymmetricState (MixKey, MixHash,
-;;; EncryptAndHash, DecryptAndHash, Split), HandshakeState (deterministic ephemeral
-;;; injection, all-zero X25519 DH rejection, strict 65,535-byte message cap), and
-;;; bidirectional TransportState encryption/decryption.
+;;; Implements Noise_{XX,IK,NK}_25519_{ChaChaPoly,AESGCM}_{SHA256,BLAKE2b} (all 12
+;;; standard X25519 suites) with full CipherState (64-bit nonce with LE ChaChaPoly
+;;; and BE AESGCM encodings, 2^64-1 exhaustion rejection, Rekey), SymmetricState
+;;; (MixKey, MixHash, EncryptAndHash, DecryptAndHash, Split), HandshakeState
+;;; (deterministic ephemeral injection, all-zero X25519 DH rejection, strict
+;;; 65,535-byte message cap), and bidirectional TransportState / SecretSlot
+;;; zero-GC-residue transport (with HW VAES/AES-NI fast path for AESGCM).
 ;;; State snapshots are immutable, not single-use handles. Keep only the latest
 ;;; state per direction and use fresh ephemeral private keys for each handshake.
 
@@ -20,11 +20,13 @@
           NoiseKeypair make-noisekeypair noisekeypair-priv noisekeypair-pub
           noise-keypair-from-priv
           CipherState make-cipherstate cipherstate-key cipherstate-n-hi cipherstate-n-lo
-          cipher-init cipher-has-key? cipher-set-nonce
+          cipherstate-cipher-alg
+          cipher-init cipher-init-with cipher-has-key? cipher-set-nonce
           cipher-encrypt-with-ad cipher-decrypt-with-ad cipher-rekey
           SymmetricState make-symmetricstate symmetricstate-cs symmetricstate-ck
-          symmetricstate-h symmetricstate-hash-alg
-          sym-init sym-mix-key sym-mix-hash sym-encrypt-and-hash sym-decrypt-and-hash sym-split
+          symmetricstate-h symmetricstate-hash-alg symmetricstate-cipher-alg
+          sym-init sym-init-with sym-mix-key sym-mix-hash sym-encrypt-and-hash
+          sym-decrypt-and-hash sym-split
           TransportState make-transportstate transportstate-send-cs transportstate-recv-cs
           transportstate-handshake-hash transportstate-remote-static transportstate-initiator
           HandshakeState make-handshakestate handshakestate-ss handshakestate-pattern
@@ -39,9 +41,10 @@
           noise-encrypt-transport noise-decrypt-transport noise-rekey-send noise-rekey-recv
           NoiseSlotTransport
           noiseslottransport-handshake-hash noiseslottransport-remote-static
-          noiseslottransport-initiator noiseslottransport-closed
+          noiseslottransport-initiator noiseslottransport-closed noiseslottransport-cipher-alg
           NoiseSlotStepResult make-noiseslotstepresult noiseslotstepresult-state noiseslotstepresult-data
           noise-transport-into-slots noise-slot-live? noise-slot-encrypt noise-slot-decrypt
+          noise-slot-encrypt-into noise-slot-decrypt-into! noise-slot-next-send noise-slot-next-recv
           noise-slot-rekey-send! noise-slot-rekey-recv! noise-slot-close!)
 
   ;; Noise Protocol rev 34 Section 3 maximum message length (65,535 bytes).
@@ -94,32 +97,45 @@
   (def- noise-hmac ((alg sym) (key str) (data str)) -> str
     (if (eq alg 'blake2b) (a2/blake2b-hmac key data) (c/hmac-sha256 key data)))
 
+  ;; Build a single-byte string without rt_b_bytes_byte interning (CT-verified on x86-64 and AArch64).
+  (def- byte1 ((b i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
   ;; Compute Noise rev 34 Section 4.3 HKDF(chaining_key, input_key_material, 2) -> (output1 . output2).
   (def- noise-hkdf2 ((alg sym) (ck str) (ikm str)) -> (pair str str)
     (if (eq alg 'blake2b)
       (let* ((temp-key (a2/blake2b-hmac ck ikm))
-             (out1 (a2/blake2b-hmac temp-key "\x01"))
-             (out2 (a2/blake2b-hmac temp-key (cat out1 "\x02"))))
+             (out1 (a2/blake2b-hmac temp-key (byte1 1)))
+             (out2 (a2/blake2b-hmac temp-key (cat out1 (byte1 2)))))
         (cons out1 out2))
       (let* ((temp-key (bytes-hmac-sha256-mac (bytes-hmac-sha256-init ck) ikm))
              (st (bytes-hmac-sha256-init temp-key))
-             (out1 (bytes-hmac-sha256-mac st "\x01"))
-             (out2 (bytes-hmac-sha256-mac st (cat out1 "\x02"))))
+             (out1 (bytes-hmac-sha256-mac st (byte1 1)))
+             (out2 (bytes-hmac-sha256-mac st (cat out1 (byte1 2)))))
         (cons out1 out2))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. CipherState (Noise rev 34 Section 5.1)
+  ;; 2. CipherState (Noise rev 34 Section 5.1: ChaChaPoly and AESGCM)
   ;; ---------------------------------------------------------------------------
 
-  ;; CipherState holding optional 32-byte AEAD key and exact unsigned 64-bit nonce (n-hi, n-lo).
-  (struct CipherState (key (? str)) (n-hi i64) (n-lo i64))
+  ;; True iff alg is a supported Noise rev 34 cipher suite ('chachapoly or 'aesgcm).
+  (def- cipher-alg-valid? ((alg sym)) -> bool
+    (or (eq alg 'chachapoly) (eq alg 'aesgcm)))
 
-  ;; Initialize a CipherState with nil (empty key) or a 32-byte key and nonce 0.
-  (def cipher-init ((key (? str))) -> (res/Result CipherState str)
+  ;; CipherState holding optional 32-byte AEAD key, exact unsigned 64-bit nonce (n-hi, n-lo), and cipher alg.
+  (struct CipherState (key (? str)) (n-hi i64) (n-lo i64) (cipher-alg sym))
+
+  ;; Initialize a CipherState for an explicit cipher algorithm ('chachapoly or 'aesgcm) and optional 32-byte key.
+  (def cipher-init-with ((key (? str)) (cipher-alg sym)) -> (res/Result CipherState str)
     (cond
-      ((null key) (res/Ok (make-cipherstate nil 0 0)))
+      ((not (cipher-alg-valid? cipher-alg)) (res/Err "noise: unsupported cipher algorithm"))
+      ((null key) (res/Ok (make-cipherstate nil 0 0 cipher-alg)))
       ((not (fx= (len key) 32)) (res/Err "noise: cipher key must be 32 bytes"))
-      (t (res/Ok (make-cipherstate key 0 0)))))
+      (t (res/Ok (make-cipherstate key 0 0 cipher-alg)))))
+
+  ;; Initialize a ChaChaPoly CipherState with nil (empty key) or a 32-byte key and nonce 0.
+  (def cipher-init ((key (? str))) -> (res/Result CipherState str)
+    (cipher-init-with key 'chachapoly))
 
   ;; Return t iff the CipherState has a 32-byte key installed.
   (def cipher-has-key? ((cs CipherState)) -> bool
@@ -133,65 +149,106 @@
   (def cipher-set-nonce ((cs CipherState) (n-hi i64) (n-lo i64)) -> (res/Result CipherState str)
     (if (not (nonce-halves-valid? n-hi n-lo))
       (res/Err "noise: nonce half out of u32 range")
-      (res/Ok (make-cipherstate (cipherstate-key cs) n-hi n-lo))))
+      (res/Ok (make-cipherstate (cipherstate-key cs) n-hi n-lo (cipherstate-cipher-alg cs)))))
 
   ;; True iff the 64-bit nonce has reached the forbidden sentinel 2^64 - 1.
   (def- nonce-exhausted? ((n-hi i64) (n-lo i64)) -> bool
     (and (fx= n-hi (u32-max)) (fx= n-lo (u32-max))))
 
-  ;; Encode Noise ChaChaPoly 12-byte nonce: 4 zero bytes followed by 64-bit little-endian counter.
+  ;; Encode Noise ChaChaPoly 12-byte nonce (rev 34 Section 4.1): 4 zero bytes + 64-bit little-endian counter.
   (def- make-aead-nonce ((n-hi i64) (n-lo i64)) -> str
     (let* (((sb !strbuf) (strbuf-new 12))
            ((sb !strbuf) (strbuf-push-u32! sb 0))
            ((sb !strbuf) (strbuf-push-u32! sb n-lo)))
       (strbuf-to-str (strbuf-push-u32! sb n-hi))))
 
+  ;; Byte-swap an unsigned 32-bit integer (little-endian <-> big-endian) without branching.
+  (def- bswap32 ((x i64)) -> i64
+    (fxor (fxshl (fxand x 255) 24)
+          (fxor (fxshl (fxand (fxshr x 8) 255) 16)
+                (fxor (fxshl (fxand (fxshr x 16) 255) 8)
+                      (fxand (fxshr x 24) 255)))))
+
+  ;; Encode Noise AESGCM 12-byte nonce (rev 34 Section 4.1): 4 zero bytes + 64-bit big-endian counter.
+  (def- make-aesgcm-nonce ((n-hi i64) (n-lo i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 12))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb (if (fx= n-hi 0) 0 (bswap32 n-hi)))))
+      (strbuf-to-str (strbuf-push-u32! sb (bswap32 n-lo)))))
+
+  ;; Encode the 12-byte nonce matching cipher algorithm alg (BE for 'aesgcm, LE for 'chachapoly).
+  (def- make-cipher-nonce ((alg sym) (n-hi i64) (n-lo i64)) -> str
+    (if (eq alg 'aesgcm) (make-aesgcm-nonce n-hi n-lo) (make-aead-nonce n-hi n-lo)))
+
   ;; Increment an unexhausted 64-bit nonce (n-hi, n-lo) by 1.
   (def- advance-nonce ((cs CipherState)) -> CipherState
     (let ((hi (cipherstate-n-hi cs))
-          (lo (cipherstate-n-lo cs)))
+          (lo (cipherstate-n-lo cs))
+          (alg (cipherstate-cipher-alg cs)))
       (if (fx= lo (u32-max))
-        (make-cipherstate (cipherstate-key cs) (fx+ hi 1) 0)
-        (make-cipherstate (cipherstate-key cs) hi (fx+ lo 1)))))
+        (make-cipherstate (cipherstate-key cs) (fx+ hi 1) 0 alg)
+        (make-cipherstate (cipherstate-key cs) hi (fx+ lo 1) alg))))
 
   ;; Encrypt plaintext with AD under CipherState, rejecting nonce exhaustion at 2^64 - 1.
   (def cipher-encrypt-with-ad ((cs CipherState) (ad str) (plaintext str)) -> (res/Result (pair CipherState str) str)
-    (let ((k (cipherstate-key cs)))
-      (if (null k)
-        (res/Ok (cons cs plaintext))
-        (let ((hi (cipherstate-n-hi cs))
-              (lo (cipherstate-n-lo cs)))
-          (cond
-            ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
-            ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
-            (t
-             (match (c/chacha20-poly1305-seal k (make-aead-nonce hi lo) ad plaintext)
-               ((res/Err e) (res/Err (cat "noise: " e)))
-               ((res/Ok ct) (res/Ok (cons (advance-nonce cs) ct))))))))))
+    (let ((k (cipherstate-key cs))
+          (alg (cipherstate-cipher-alg cs)))
+      (cond
+        ((not (cipher-alg-valid? alg)) (res/Err "noise: unsupported cipher algorithm"))
+        ((null k) (res/Ok (cons cs plaintext)))
+        (t
+         (let ((hi (cipherstate-n-hi cs))
+               (lo (cipherstate-n-lo cs)))
+           (cond
+             ((not (fx= (len k) 32)) (res/Err "noise: cipher key must be 32 bytes"))
+             ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+             ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+             ((eq alg 'aesgcm)
+              (res/Ok (cons (advance-nonce cs) (bytes-aes256-gcm-seal k (make-aesgcm-nonce hi lo) ad plaintext))))
+             (t
+              (match (c/chacha20-poly1305-seal k (make-aead-nonce hi lo) ad plaintext)
+                ((res/Err e) (res/Err (cat "noise: " e)))
+                ((res/Ok ct) (res/Ok (cons (advance-nonce cs) ct)))))))))))
 
   ;; Decrypt ciphertext with AD under CipherState, rejecting nonce exhaustion and authentication failure.
   (def cipher-decrypt-with-ad ((cs CipherState) (ad str) (ciphertext str)) -> (res/Result (pair CipherState str) str)
-    (let ((k (cipherstate-key cs)))
-      (if (null k)
-        (res/Ok (cons cs ciphertext))
-        (let ((hi (cipherstate-n-hi cs))
-              (lo (cipherstate-n-lo cs)))
-          (cond
-            ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
-            ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
-            (t
-             (match (c/chacha20-poly1305-open k (make-aead-nonce hi lo) ad ciphertext)
-               ((res/Err e) (res/Err (cat "noise: " e)))
-               ((res/Ok pt) (res/Ok (cons (advance-nonce cs) pt))))))))))
+    (let ((k (cipherstate-key cs))
+          (alg (cipherstate-cipher-alg cs)))
+      (cond
+        ((not (cipher-alg-valid? alg)) (res/Err "noise: unsupported cipher algorithm"))
+        ((null k) (res/Ok (cons cs ciphertext)))
+        (t
+         (let ((hi (cipherstate-n-hi cs))
+               (lo (cipherstate-n-lo cs)))
+           (cond
+             ((not (fx= (len k) 32)) (res/Err "noise: cipher key must be 32 bytes"))
+             ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+             ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+             ((eq alg 'aesgcm)
+              (let ((pt (bytes-aes256-gcm-open k (make-aesgcm-nonce hi lo) ad ciphertext)))
+                (if (null pt)
+                  (res/Err "noise: authentication failed")
+                  (res/Ok (cons (advance-nonce cs) pt)))))
+             (t
+              (match (c/chacha20-poly1305-open k (make-aead-nonce hi lo) ad ciphertext)
+                ((res/Err e) (res/Err (cat "noise: " e)))
+                ((res/Ok pt) (res/Ok (cons (advance-nonce cs) pt)))))))))))
 
   ;; Noise rev 34 Section 4.2 REKEY(k): ENCRYPT(k, 2^64-1, "", zeros(32))[0..32), preserving nonce n.
   (def cipher-rekey ((cs CipherState)) -> (res/Result CipherState str)
-    (let ((k (cipherstate-key cs)))
-      (if (null k)
-        (res/Err "noise: cannot rekey empty cipher state")
-        (match (c/chacha20-poly1305-seal k (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32))
-          ((res/Err e) (res/Err (cat "noise: " e)))
-          ((res/Ok ct) (res/Ok (make-cipherstate (sub ct 0 32) (cipherstate-n-hi cs) (cipherstate-n-lo cs))))))))
+    (let ((k (cipherstate-key cs))
+          (alg (cipherstate-cipher-alg cs)))
+      (cond
+        ((not (cipher-alg-valid? alg)) (res/Err "noise: unsupported cipher algorithm"))
+        ((null k) (res/Err "noise: cannot rekey empty cipher state"))
+        ((not (fx= (len k) 32)) (res/Err "noise: cipher key must be 32 bytes"))
+        ((eq alg 'aesgcm)
+         (let ((ct (bytes-aes256-gcm-seal k (make-aesgcm-nonce (u32-max) (u32-max)) "" (zeros 32))))
+           (res/Ok (make-cipherstate (sub ct 0 32) (cipherstate-n-hi cs) (cipherstate-n-lo cs) alg))))
+        (t
+         (match (c/chacha20-poly1305-seal k (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32))
+           ((res/Err e) (res/Err (cat "noise: " e)))
+           ((res/Ok ct) (res/Ok (make-cipherstate (sub ct 0 32) (cipherstate-n-hi cs) (cipherstate-n-lo cs) alg))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. SymmetricState (Noise rev 34 Section 5.2)
@@ -200,23 +257,32 @@
   ;; SymmetricState holding active CipherState, chaining key ck, handshake hash h, and hash algorithm.
   (struct SymmetricState (cs CipherState) (ck str) (h str) (hash-alg sym))
 
-  ;; InitializeSymmetric(protocol_name) per Noise rev 34 Section 5.2.
-  (def sym-init ((protocol-name str) (hash-alg sym)) -> SymmetricState
+  ;; Return the cipher algorithm ('chachapoly or 'aesgcm) configured on SymmetricState ss.
+  (def symmetricstate-cipher-alg ((ss SymmetricState)) -> sym
+    (cipherstate-cipher-alg (symmetricstate-cs ss)))
+
+  ;; InitializeSymmetric(protocol_name) for an explicit cipher and hash algorithm per Noise rev 34 Section 5.2.
+  (def sym-init-with ((protocol-name str) (cipher-alg sym) (hash-alg sym)) -> SymmetricState
     (let* ((hl (hash-len hash-alg))
            (pn-len (len protocol-name))
            (h (if (fx<= pn-len hl)
                 (cat protocol-name (zeros (fx- hl pn-len)))
                 (noise-hash hash-alg protocol-name))))
-      (make-symmetricstate (make-cipherstate nil 0 0) h h hash-alg)))
+      (make-symmetricstate (make-cipherstate nil 0 0 cipher-alg) h h hash-alg)))
+
+  ;; InitializeSymmetric(protocol_name) for ChaChaPoly per Noise rev 34 Section 5.2.
+  (def sym-init ((protocol-name str) (hash-alg sym)) -> SymmetricState
+    (sym-init-with protocol-name 'chachapoly hash-alg))
 
   ;; MixKey(input_key_material): derive new chaining key and 32-byte CipherState key via HKDF.
   (def sym-mix-key ((ss SymmetricState) (ikm str)) -> SymmetricState
     (let* ((alg (symmetricstate-hash-alg ss))
+           (calg (symmetricstate-cipher-alg ss))
            (pr (noise-hkdf2 alg (symmetricstate-ck ss) ikm))
            (ck (car pr))
            (tk (cdr pr))
            (k32 (if (fx= (len tk) 32) tk (sub tk 0 32))))
-      (make-symmetricstate (make-cipherstate k32 0 0) ck (symmetricstate-h ss) alg)))
+      (make-symmetricstate (make-cipherstate k32 0 0 calg) ck (symmetricstate-h ss) alg)))
 
   ;; MixHash(data): set h = HASH(h || data).
   (def sym-mix-hash ((ss SymmetricState) (data str)) -> SymmetricState
@@ -240,15 +306,16 @@
        (let ((ss1 (make-symmetricstate (car pr) (symmetricstate-ck ss) (symmetricstate-h ss) (symmetricstate-hash-alg ss))))
          (res/Ok (cons (sym-mix-hash ss1 ciphertext) (cdr pr)))))))
 
-  ;; Split(): derive transport CipherState pair (c1 . c2) from chaining key ck.
+  ;; Split(): derive transport CipherState pair (c1 . c2) from chaining key ck preserving cipher-alg.
   (def sym-split ((ss SymmetricState)) -> (pair CipherState CipherState)
     (let* ((alg (symmetricstate-hash-alg ss))
+           (calg (symmetricstate-cipher-alg ss))
            (pr (noise-hkdf2 alg (symmetricstate-ck ss) ""))
            (k1 (car pr))
            (k2 (cdr pr))
            (k1-32 (if (fx= (len k1) 32) k1 (sub k1 0 32)))
            (k2-32 (if (fx= (len k2) 32) k2 (sub k2 0 32))))
-      (cons (make-cipherstate k1-32 0 0) (make-cipherstate k2-32 0 0))))
+      (cons (make-cipherstate k1-32 0 0 calg) (make-cipherstate k2-32 0 0 calg))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HandshakeState & TransportState (XX, IK, NK)
@@ -283,18 +350,24 @@
   ;; Result of transport encrypt/decrypt: updated TransportState and output bytes.
   (struct TransportStepResult (state TransportState) (data str))
 
-  ;; Parse a supported Noise protocol name into (pattern . hash-alg), or Err if unsupported.
-  (def- parse-protocol ((name str)) -> (res/Result (pair sym sym) str)
+  ;; Parse a supported Noise protocol name into (pattern . (cipher-alg . hash-alg)), or Err if unsupported.
+  (def- parse-protocol ((name str)) -> (res/Result (pair sym (pair sym sym)) str)
     (cond
-      ((equal name "Noise_XX_25519_ChaChaPoly_SHA256") (res/Ok (cons 'xx 'sha256)))
-      ((equal name "Noise_IK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'ik 'sha256)))
-      ((equal name "Noise_NK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'nk 'sha256)))
-      ((equal name "Noise_XX_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'xx 'blake2b)))
-      ((equal name "Noise_IK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'ik 'blake2b)))
-      ((equal name "Noise_NK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'nk 'blake2b)))
+      ((equal name "Noise_XX_25519_ChaChaPoly_SHA256") (res/Ok (cons 'xx (cons 'chachapoly 'sha256))))
+      ((equal name "Noise_IK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'ik (cons 'chachapoly 'sha256))))
+      ((equal name "Noise_NK_25519_ChaChaPoly_SHA256") (res/Ok (cons 'nk (cons 'chachapoly 'sha256))))
+      ((equal name "Noise_XX_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'xx (cons 'chachapoly 'blake2b))))
+      ((equal name "Noise_IK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'ik (cons 'chachapoly 'blake2b))))
+      ((equal name "Noise_NK_25519_ChaChaPoly_BLAKE2b") (res/Ok (cons 'nk (cons 'chachapoly 'blake2b))))
+      ((equal name "Noise_XX_25519_AESGCM_SHA256") (res/Ok (cons 'xx (cons 'aesgcm 'sha256))))
+      ((equal name "Noise_IK_25519_AESGCM_SHA256") (res/Ok (cons 'ik (cons 'aesgcm 'sha256))))
+      ((equal name "Noise_NK_25519_AESGCM_SHA256") (res/Ok (cons 'nk (cons 'aesgcm 'sha256))))
+      ((equal name "Noise_XX_25519_AESGCM_BLAKE2b") (res/Ok (cons 'xx (cons 'aesgcm 'blake2b))))
+      ((equal name "Noise_IK_25519_AESGCM_BLAKE2b") (res/Ok (cons 'ik (cons 'aesgcm 'blake2b))))
+      ((equal name "Noise_NK_25519_AESGCM_BLAKE2b") (res/Ok (cons 'nk (cons 'aesgcm 'blake2b))))
       (t (res/Err "noise: unsupported protocol name"))))
 
-  ;; Return t iff protocol-name is one of the 6 supported Noise XX/IK/NK 25519 ChaChaPoly suites.
+  ;; Return t iff protocol-name is one of the 12 supported Noise XX/IK/NK 25519 ChaChaPoly/AESGCM suites.
   (def noise-protocol-supported? ((protocol-name str)) -> bool
     (res/ok-p (parse-protocol protocol-name)))
 
@@ -362,8 +435,9 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
          (let* ((pat (car pr))
-                (alg (cdr pr))
-                (ss0 (sym-mix-hash (sym-init protocol-name alg) prologue)))
+                (calg (car (cdr pr)))
+                (alg (cdr (cdr pr)))
+                (ss0 (sym-mix-hash (sym-init-with protocol-name calg alg) prologue)))
            (init-pattern-state ss0 pat initiator local-static remote-static))))))
 
   ;; Perform one X25519 DH operation, rejecting missing keys or all-zero low-order shared secrets.
@@ -583,14 +657,18 @@
   ;; 6. SecretSlot-Backed Zero-GC-Residue TransportState
   ;; ---------------------------------------------------------------------------
 
-  ;; Non-moving wipeable SecretSlot-backed Noise transport state (zero GC-heap traffic keys).
+  ;; Non-moving wipeable SecretSlot-backed Noise transport state (zero GC-heap traffic keys; ChaChaPoly or AESGCM).
   (struct NoiseSlotTransport
     (send-slot i64) (send-hi i64) (send-lo i64)
     (recv-slot i64) (recv-hi i64) (recv-lo i64)
-    (handshake-hash str) (remote-static (? str)) (initiator bool) (closed bool))
+    (handshake-hash str) (remote-static (? str)) (initiator bool) (closed bool) (cipher-alg sym))
 
   ;; Result of one SecretSlot transport encrypt or decrypt step.
   (struct NoiseSlotStepResult (state NoiseSlotTransport) (data str))
+
+  ;; Map Noise cipher algorithm to SecretSlot AEAD algorithm ID (2=AES-256-GCM, 3=ChaCha20-Poly1305).
+  (def- slot-aead-alg ((alg sym)) -> i64
+    (if (eq alg 'aesgcm) 2 3))
 
   ;; Advance a (hi . lo) 64-bit nonce pair by 1.
   (def- inc-nonce-pair ((hi i64) (lo i64)) -> (pair i64 i64)
@@ -599,8 +677,11 @@
   ;; Move a completed TransportState's send and recv keys into non-moving wipeable SecretSlots.
   (def noise-transport-into-slots ((ts TransportState)) -> (res/Result NoiseSlotTransport str)
     (let* ((scs (transportstate-send-cs ts)) (rcs (transportstate-recv-cs ts))
-           (sk (cipherstate-key scs)) (rk (cipherstate-key rcs)))
+           (sk (cipherstate-key scs)) (rk (cipherstate-key rcs))
+           (salg (cipherstate-cipher-alg scs)) (ralg (cipherstate-cipher-alg rcs)))
       (cond
+        ((or (not (cipher-alg-valid? salg)) (not (eq salg ralg)))
+         (res/Err "noise: mismatched or unsupported transport cipher algorithm"))
         ((or (null sk) (null rk) (not (fx= (len sk) 32)) (not (fx= (len rk) 32)))
          (res/Err "noise: transport requires 32-byte send and recv keys"))
         ((or (not (nonce-halves-valid? (cipherstate-n-hi scs) (cipherstate-n-lo scs)))
@@ -611,7 +692,7 @@
                    (secret-slot-from-bytes sk) (cipherstate-n-hi scs) (cipherstate-n-lo scs)
                    (secret-slot-from-bytes rk) (cipherstate-n-hi rcs) (cipherstate-n-lo rcs)
                    (transportstate-handshake-hash ts) (transportstate-remote-static ts)
-                   (transportstate-initiator ts) nil))))))
+                   (transportstate-initiator ts) nil salg))))))
 
   ;; True iff both SecretSlot traffic keys remain live (not wiped/closed).
   (def noise-slot-live? ((ts NoiseSlotTransport)) -> bool
@@ -619,42 +700,46 @@
          (fx> (noiseslottransport-send-slot ts) 0) (secret-slot-live-p (noiseslottransport-send-slot ts))
          (fx> (noiseslottransport-recv-slot ts) 0) (secret-slot-live-p (noiseslottransport-recv-slot ts))))
 
-  ;; Encrypt one transport message directly from send-slot (zero GC-heap key copy).
+  ;; Encrypt one transport message directly from send-slot (zero GC-heap key copy; HW VAES cache for AESGCM).
   (def noise-slot-encrypt ((ts NoiseSlotTransport) (plaintext str)) -> (res/Result NoiseSlotStepResult str)
     (let ((sl (noiseslottransport-send-slot ts))
           (hi (noiseslottransport-send-hi ts))
-          (lo (noiseslottransport-send-lo ts)))
+          (lo (noiseslottransport-send-lo ts))
+          (alg (noiseslottransport-cipher-alg ts)))
       (cond
         ((noiseslottransport-closed ts) (res/Err "noise: slot transport is closed"))
+        ((not (cipher-alg-valid? alg)) (res/Err "noise: unsupported cipher algorithm"))
         ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "noise: send SecretSlot wiped"))
         ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
         ((fx> (len plaintext) (noise-max-transport-plaintext)) (res/Err "noise: transport plaintext exceeds 65519 bytes"))
         ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
         (t
-         (let ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce hi lo) "" plaintext))
+         (let ((ct (secret-slot-aead-seal (slot-aead-alg alg) sl (make-cipher-nonce alg hi lo) "" plaintext))
                (np (inc-nonce-pair hi lo)))
            (res/Ok (make-noiseslotstepresult
                      (make-noiseslottransport sl (car np) (cdr np)
                        (noiseslottransport-recv-slot ts) (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
                        (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
-                       (noiseslottransport-initiator ts) nil)
+                       (noiseslottransport-initiator ts) nil alg)
                      ct)))))))
 
-  ;; Decrypt and authenticate one transport message directly from recv-slot (zero GC-heap key copy).
+  ;; Decrypt and authenticate one transport message directly from recv-slot (zero GC-heap key copy; HW VAES cache for AESGCM).
   (def noise-slot-decrypt ((ts NoiseSlotTransport) (ciphertext str)) -> (res/Result NoiseSlotStepResult str)
     (let ((sl (noiseslottransport-recv-slot ts))
           (hi (noiseslottransport-recv-hi ts))
           (lo (noiseslottransport-recv-lo ts))
+          (alg (noiseslottransport-cipher-alg ts))
           (n (len ciphertext)))
       (cond
         ((noiseslottransport-closed ts) (res/Err "noise: slot transport is closed"))
+        ((not (cipher-alg-valid? alg)) (res/Err "noise: unsupported cipher algorithm"))
         ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "noise: recv SecretSlot wiped"))
         ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
         ((fx< n 16) (res/Err "noise: transport ciphertext shorter than 16-byte tag"))
         ((fx> n (noise-max-message-len)) (res/Err "noise: transport ciphertext exceeds 65535 bytes"))
         ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
         (t
-         (let ((pt (secret-slot-aead-open 3 sl (make-aead-nonce hi lo) "" ciphertext)))
+         (let ((pt (secret-slot-aead-open (slot-aead-alg alg) sl (make-cipher-nonce alg hi lo) "" ciphertext)))
            (if (null pt)
              (res/Err "noise: authentication failed")
              (let ((np (inc-nonce-pair hi lo)))
@@ -663,37 +748,90 @@
                            (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
                            sl (car np) (cdr np)
                            (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
-                           (noiseslottransport-initiator ts) nil)
+                           (noiseslottransport-initiator ts) nil alg)
                          pt)))))))))
+
+  ;; Advance send nonce by 1 on a live NoiseSlotTransport (paired with noise-slot-encrypt-into).
+  (def noise-slot-next-send ((ts NoiseSlotTransport)) -> NoiseSlotTransport
+    (let ((np (inc-nonce-pair (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts))))
+      (make-noiseslottransport (noiseslottransport-send-slot ts) (car np) (cdr np)
+        (noiseslottransport-recv-slot ts) (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
+        (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+        (noiseslottransport-initiator ts) (noiseslottransport-closed ts) (noiseslottransport-cipher-alg ts))))
+
+  ;; Advance recv nonce by 1 on a live NoiseSlotTransport (paired with noise-slot-decrypt-into!).
+  (def noise-slot-next-recv ((ts NoiseSlotTransport)) -> NoiseSlotTransport
+    (let ((np (inc-nonce-pair (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts))))
+      (make-noiseslottransport (noiseslottransport-send-slot ts)
+        (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
+        (noiseslottransport-recv-slot ts) (car np) (cdr np)
+        (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+        (noiseslottransport-initiator ts) (noiseslottransport-closed ts) (noiseslottransport-cipher-alg ts))))
+
+  ;; Zero-allocation FBIP encrypt from &u8-vec pt[0..plen) directly into !u8-vec dst; caller advances send nonce.
+  (def noise-slot-encrypt-into ((dst !u8-vec) (ts NoiseSlotTransport) (pt &u8-vec) (plen i64)) -> !u8-vec
+    (let ((sl (noiseslottransport-send-slot ts))
+          (hi (noiseslottransport-send-hi ts))
+          (lo (noiseslottransport-send-lo ts))
+          (alg (noiseslottransport-cipher-alg ts)))
+      (cond
+        ((or (noiseslottransport-closed ts) (fx<= sl 0) (not (cipher-alg-valid? alg)))
+         (error "noise: closed or invalid slot transport"))
+        ((or (fx< plen 0) (fx> plen (noise-max-transport-plaintext)))
+         (error "noise: transport plaintext exceeds 65519 bytes"))
+        ((or (not (nonce-halves-valid? hi lo)) (nonce-exhausted? hi lo))
+         (error "noise: cipher nonce invalid or exhausted"))
+        (t
+         (secret-slot-aead-seal-into dst (slot-aead-alg alg) sl (make-cipher-nonce alg hi lo) "" pt plen)))))
+
+  ;; Zero-allocation FBIP decrypt from &u8-vec ct[0..clen) directly into !u8-vec dst; fails closed on auth failure.
+  (def noise-slot-decrypt-into! ((dst !u8-vec) (ts NoiseSlotTransport) (ct &u8-vec) (clen i64)) -> !u8-vec
+    (let ((sl (noiseslottransport-recv-slot ts))
+          (hi (noiseslottransport-recv-hi ts))
+          (lo (noiseslottransport-recv-lo ts))
+          (alg (noiseslottransport-cipher-alg ts)))
+      (cond
+        ((or (noiseslottransport-closed ts) (fx<= sl 0) (not (cipher-alg-valid? alg)))
+         (error "noise: closed or invalid slot transport"))
+        ((or (fx< clen 16) (fx> clen (noise-max-message-len)))
+         (error "noise: invalid transport ciphertext length"))
+        ((or (not (nonce-halves-valid? hi lo)) (nonce-exhausted? hi lo))
+         (error "noise: cipher nonce invalid or exhausted"))
+        (t
+         (let (((res (? !u8-vec))
+                (secret-slot-aead-open-into dst (slot-aead-alg alg) sl (make-cipher-nonce alg hi lo) "" ct clen)))
+           (if (u8-vecp res) res (error "noise: authentication failed")))))))
 
   ;; Rekey send-slot per Noise rev 34 Section 4.2 (derives ENCRYPT(k, 2^64-1, "", 0^32)[0..32) into a fresh
   ;; SecretSlot and wipes the superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
   (def noise-slot-rekey-send! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
-    (let ((sl (noiseslottransport-send-slot ts)))
-      (if (or (noiseslottransport-closed ts) (fx<= sl 0) (not (secret-slot-live-p sl)))
+    (let ((sl (noiseslottransport-send-slot ts))
+          (alg (noiseslottransport-cipher-alg ts)))
+      (if (or (noiseslottransport-closed ts) (not (cipher-alg-valid? alg)) (fx<= sl 0) (not (secret-slot-live-p sl)))
         (res/Err "noise: cannot rekey closed or wiped send slot")
-        (let* ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32)))
+        (let* ((ct (secret-slot-aead-seal (slot-aead-alg alg) sl (make-cipher-nonce alg (u32-max) (u32-max)) "" (zeros 32)))
                (nsl (secret-slot-from-bytes (sub ct 0 32)))
                (_w (secret-slot-wipe! sl)))
           (res/Ok (make-noiseslottransport nsl (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
                     (noiseslottransport-recv-slot ts) (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
                     (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
-                    (noiseslottransport-initiator ts) nil))))))
+                    (noiseslottransport-initiator ts) nil alg))))))
 
   ;; Rekey recv-slot per Noise rev 34 Section 4.2 (loads successor key into a fresh SecretSlot and wipes the
   ;; superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
   (def noise-slot-rekey-recv! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
-    (let ((sl (noiseslottransport-recv-slot ts)))
-      (if (or (noiseslottransport-closed ts) (fx<= sl 0) (not (secret-slot-live-p sl)))
+    (let ((sl (noiseslottransport-recv-slot ts))
+          (alg (noiseslottransport-cipher-alg ts)))
+      (if (or (noiseslottransport-closed ts) (not (cipher-alg-valid? alg)) (fx<= sl 0) (not (secret-slot-live-p sl)))
         (res/Err "noise: cannot rekey closed or wiped recv slot")
-        (let* ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32)))
+        (let* ((ct (secret-slot-aead-seal (slot-aead-alg alg) sl (make-cipher-nonce alg (u32-max) (u32-max)) "" (zeros 32)))
                (nsl (secret-slot-from-bytes (sub ct 0 32)))
                (_w (secret-slot-wipe! sl)))
           (res/Ok (make-noiseslottransport (noiseslottransport-send-slot ts)
                     (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
                     nsl (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
                     (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
-                    (noiseslottransport-initiator ts) nil))))))
+                    (noiseslottransport-initiator ts) nil alg))))))
 
   ;; Deterministically wipe both SecretSlots (store-rel + fence) and mark the transport closed.
   (def noise-slot-close! ((ts NoiseSlotTransport)) -> NoiseSlotTransport
@@ -704,4 +842,4 @@
       (make-noiseslottransport 0 (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
         0 (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
         (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
-        (noiseslottransport-initiator ts) t))))
+        (noiseslottransport-initiator ts) t (noiseslottransport-cipher-alg ts)))))
