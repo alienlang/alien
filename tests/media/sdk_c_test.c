@@ -282,6 +282,19 @@ static void test_profile_decode_only(void) {
     CHECK(reg.data == &dummy_byte);
     reg.data = NULL;
 
+    /* Wave 13: amm_decode_thumbnail disabled stub in AMM_PROFILE=0 leaves valid out untouched! */
+    AmmImage th;
+    amm_image_init(&th);
+    th.width = 444u;
+    CHECK(amm_decode_thumbnail(k_tiny_png, sizeof(k_tiny_png), 8u, 8u, NULL, &th) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(th.width == 444u);
+    CHECK(amm_decode_thumbnail((const uint8_t *)&th, sizeof(th), 8u, 8u, NULL, &th) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(th.width == 444u);
+    th.data = &dummy_byte;
+    CHECK(amm_decode_thumbnail(k_tiny_png, sizeof(k_tiny_png), 8u, 8u, NULL, &th) == AMM_ERR_INVALID_ARG);
+    CHECK(th.data == &dummy_byte);
+    th.data = NULL;
+
     AmmMeta mt;
     amm_meta_init(&mt);
     mt.icc_len = 333u;
@@ -586,6 +599,50 @@ static void test_profile_full(void) {
         lasym.max_height = 4u;
         CHECK(amm_decode_region(png_buf, png_len, 0u, 0u, 2u, 2u, &lasym, &reg) == AMM_OK);
         amm_image_free(&reg);
+
+        /* Wave 13: amm_decode_thumbnail contract tests (pre-submit out preservation, overlap, 256/64 MiB, auto_orient) */
+        {
+            AmmImage th;
+            amm_image_init(&th);
+            th.width = 987u;
+            /* Pre-submit invalid max_w/max_h preserves out untouched */
+            CHECK(amm_decode_thumbnail(png_buf, png_len, 0u, 8u, NULL, &th) == AMM_ERR_INVALID_ARG);
+            CHECK(th.width == 987u);
+            CHECK(amm_decode_thumbnail(png_buf, png_len, 8u, 65536u, NULL, &th) == AMM_ERR_INVALID_ARG);
+            CHECK(th.width == 987u);
+            /* Pre-submit overlap preserves out untouched */
+            CHECK(amm_decode_thumbnail((const uint8_t *)&th, sizeof(th), 8u, 8u, NULL, &th) == AMM_ERR_INVALID_ARG);
+            CHECK(th.width == 987u);
+            /* Pre-submit >256 MiB -> INVALID_ARG; >64 MiB -> LIMIT_EXCEEDED, both preserve out untouched */
+            CHECK(amm_decode_thumbnail(png_buf, (size_t)268435457u, 8u, 8u, NULL, &th) == AMM_ERR_INVALID_ARG);
+            CHECK(th.width == 987u);
+            CHECK(amm_decode_thumbnail(png_buf, (size_t)67108865u, 8u, 8u, NULL, &th) == AMM_ERR_LIMIT_EXCEEDED);
+            CHECK(th.width == 987u);
+            /* Post-submit error resets out via amm_image_init */
+            const uint8_t bad_bytes[4] = {1, 2, 3, 4};
+            CHECK(amm_decode_thumbnail(bad_bytes, sizeof(bad_bytes), 8u, 8u, NULL, &th) == AMM_ERR_UNSUPPORTED_FORMAT);
+            CHECK(th.width == 0u && th.data == NULL && th.struct_size == (uint32_t)sizeof(AmmImage));
+            /* Real JPEG EXIF orient=6 thumbnail with auto_orient=1 vs auto_orient=0 */
+            uint8_t *jb16 = NULL;
+            size_t jl16 = 0u;
+            uint8_t rgb16[16 * 12 * 3];
+            for (size_t i = 0; i < sizeof(rgb16); ++i) rgb16[i] = (uint8_t)((i * 7u) & 0xffu);
+            CHECK(amm_encode(rgb16, sizeof(rgb16), 16u, 12u, AMM_PIX_RGB8, AMM_FMT_JPEG, 90u, NULL, &jb16, &jl16) == AMM_OK);
+            size_t o6len = 0u;
+            uint8_t *jo6 = inject_jpeg_exif_ori(jb16, jl16, 6u, &o6len);
+            amm_buffer_free(jb16);
+            AmmLimits l_auto = amm_limits_default();
+            l_auto.auto_orient = 1u;
+            CHECK(amm_decode_thumbnail(jo6, o6len, 8u, 8u, &l_auto, &th) == AMM_OK);
+            CHECK(th.width == 6u && th.height == 8u && th.channels == 3u && th.orientation == 6u && th.orientation_applied == 1u);
+            amm_image_free(&th);
+            AmmLimits l_raw = amm_limits_default();
+            l_raw.auto_orient = 0u;
+            CHECK(amm_decode_thumbnail(jo6, o6len, 8u, 8u, &l_raw, &th) == AMM_OK);
+            CHECK(th.width == 8u && th.height == 6u && th.channels == 3u && th.orientation == 6u && th.orientation_applied == 0u);
+            amm_image_free(&th);
+            free(jo6);
+        }
 
         /* max_output_bytes cap: 59 rejects 60-byte ROI, 60 accepts */
         AmmLimits lmob = amm_limits_default();

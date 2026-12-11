@@ -29,11 +29,22 @@
           jpegheader-qts jpegheader-dc-tabs jpegheader-ac-tabs
           jpegheader-ns jpegheader-sc-idx jpegheader-sc-td jpegheader-sc-ta jpegheader-sos-pos
           jpeg-parse-header resolve-colorspace classify-subsampling
+          JpegProgParsed jpegprogparsed-p
+          jpegprogparsed-w jpegprogparsed-h jpegprogparsed-ncomp jpegprogparsed-cs
+          jpegprogparsed-coefs jpegprogparsed-qts jpegprogparsed-comp-bw jpegprogparsed-comp-bh
+          jpegprogparsed-comp-h jpegprogparsed-comp-v jpegprogparsed-max-h jpegprogparsed-max-v
+          jpegprogparsed-geom jpegprogparsed-rem-work
+          JpegSofLayout jpegsoflayout-p
+          jpegsoflayout-prog jpegsoflayout-w jpegsoflayout-h jpegsoflayout-ncomp
+          jpegsoflayout-max-v jpegsoflayout-total-blocks jpegsoflayout-fast-layout jpegsoflayout-orientation
+          jpeg-parse-prog-for-region jpeg-probe-sof-layout jpeg-decode-scaled
           jpeg-decode jpeg-decode-opts jpeg-decode-image jpeg-decode-image-opts)
 
   (import result :as res)
   (import image :as img)
   (import media_geom :as mg)
+  (import jpeg_thumb_geom :as jtg)
+  (import jpeg_thumb :as jth)
   (import jpeg_huff :as jh)
   (import jpeg_scan :as jscan)
   (import jpeg_color :as jcol)
@@ -84,6 +95,40 @@
     (sc-td i64-vec)
     (sc-ta i64-vec)
     (sos-pos i64))
+
+  ;; Parsed progressive SOF2 coefficient planes and resolved DQTs for bounded-RAM region rendering.
+  (struct JpegProgParsed
+    (w i64)
+    (h i64)
+    (ncomp i64)
+    (cs sym)
+    (coefs (vec i32-vec))
+    (qts (vec i64-vec))
+    (comp-bw i64-vec)
+    (comp-bh i64-vec)
+    (comp-h i64-vec)
+    (comp-v i64-vec)
+    (max-h i64)
+    (max-v i64)
+    (geom i64-vec)
+    (rem-work i64))
+
+  ;; Header-only SOF layout descriptor for thumbnail route admission (zero plane allocation).
+  (struct JpegSofLayout
+    (prog bool)
+    (w i64)
+    (h i64)
+    (ncomp i64)
+    (max-v i64)
+    (total-blocks i64)
+    (fast-layout bool)
+    (orientation i64))
+
+  ;; Internal output of marker-loop-scaled.
+  (struct ScaledLoopOut
+    (st JpegSt)
+    (eff-scale i64)
+    (rem-work i64))
 
   ;; Default JPEG options: default ImageLimits (16384x16384, 256 MP, 1 GiB) and orientation reporting without rotation.
   (def jpeg-default-opts () -> JpegOpts
@@ -1099,4 +1144,468 @@
 
   ;; Decodes JPEG bytes under default options and returns the Image directly.
   (def jpeg-decode-image ((data str)) -> (res/Result img/Image str)
-    (jpeg-decode-image-opts data (jpeg-default-opts))))
+    (jpeg-decode-image-opts data (jpeg-default-opts)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Region/scaled SOF admission, progressive region parse, and scaled thumbnail decode
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums total padded blocks across components 0..nf-1 while verifying per-component i32-vec word caps (<= 134,217,724).
+  (def- check-comp-words-sum ((i i64) (nf i64) (prog bool) (hs i64-vec) (vs i64-vec)
+                              (mcols i64) (mrows i64) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i nf)
+      (res/Ok acc)
+      (let* ((hi (i64-vec-ref hs i))
+             (vi (i64-vec-ref vs i))
+             (nblks (fx* (fx* mcols hi) (fx* mrows vi)))
+             (words (fx+ (fxshl nblks (if prog 5 4)) 4)))
+        (if (fx> words 134217724)
+          (res/Err (if prog
+                     "jpeg: progressive component exceeds 4194303-block i32-vec limit"
+                     "jpeg: baseline component exceeds i32-vec plane limit"))
+          (check-comp-words-sum (fx+ i 1) nf prog hs vs mcols mrows (fx+ acc nblks))))))
+
+  ;; Dedicated region/scaled SOF admission helper: preserves per-component jpeg-comp-words caps and enforces
+  ;; tile-prog-work-ok? for SOF2 WITHOUT charging full-resolution output bytes.
+  (def- parse-sof-region-scaled ((data str) (off i64) (end i64) (prog bool) (st JpegSt)
+                                 (max-w i64) (max-h i64) (mwb i64) (req-scale i64)
+                                 (check-out-lim bool) (lim img/ImageLimits)) -> (res/Result (pair JpegSt i64) str)
+    (cond
+      ((jpegst-has-sof st) (res/Err "jpeg: duplicate SOF frame header"))
+      ((fx< (fx- end off) 6) (res/Err "jpeg: truncated SOF header"))
+      (t (let ((prec (byte data off))
+               (h (be16 data (fx+ off 1)))
+               (w (be16 data (fx+ off 3)))
+               (nf (byte data (fx+ off 5))))
+           (cond
+             ((not (fx= prec 8)) (res/Err "jpeg: unsupported sample precision (only 8-bit supported)"))
+             ((or (fx= w 0) (fx= h 0)) (res/Err "jpeg: zero dimension or DNL height unsupported"))
+             ((or (fx> w max-w) (fx> h max-h)) (res/Err "jpeg: image dimensions exceed limit"))
+             ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (res/Err "jpeg: unsupported component count"))
+             ((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err "jpeg: invalid SOF segment length"))
+             (t (match (parse-sof-comps data (fx+ off 6) 0 nf (i64-vec-make 4 0) (i64-vec-make 4 0)
+                                        (i64-vec-make 4 0) (i64-vec-make 4 0) 1 1)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok c6)
+                   (let* ((ids (sofcomps-ids c6)) (hs (sofcomps-hs c6)) (vs (sofcomps-vs c6))
+                          (qts (sofcomps-qts c6)) (mh (sofcomps-mh c6)) (mv (sofcomps-mv c6))
+                          (mcols (ceil-div w (fxshl mh 3))) (mrows (ceil-div h (fxshl mv 3)))
+                          (eff-s (if (and (fx> req-scale 1) (jth/fast-scaled-layout? nf hs vs)) req-scale 1))
+                          (ew (jtg/jpeg-scaled-dim w eff-s))
+                          (eh (jtg/jpeg-scaled-dim h eff-s)))
+                     (match (if check-out-lim (img/image-check-dims ew eh nf 8 lim) (res/Ok 0))
+                       ((res/Err e) (res/Err (jpeg-err e)))
+                       ((res/Ok _)
+                        (match (check-comp-words-sum 0 nf prog hs vs mcols mrows 0)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tot-blks)
+                           (if (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
+                             (res/Err "jpeg: progressive working memory budget exceeded")
+                             (let ((g6 (fill-frame-geom 0 nf w h hs vs mh mv mcols mrows
+                                                        (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)
+                                                        (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0))))
+                               (res/Ok (cons (make-jpegst t prog w h nf ids hs vs qts
+                                                          (framegeom-bw g6) (framegeom-bh g6) (framegeom-cw g6)
+                                                          (framegeom-ch g6) (framegeom-cbw g6) (framegeom-cbh g6)
+                                                          mh mv mcols mrows (jpegst-dri st)
+                                                          (jpegst-saw-jfif st) (jpegst-saw-adobe st)
+                                                          (jpegst-adobe-transform st) (jpegst-orientation st)
+                                                          (jpegst-seen-exif-app1 st) (jpegst-pre-sos-segs st)
+                                                          (jpegst-qts st) (jpegst-qt-def st)
+                                                          (jpegst-dc-tabs st) (jpegst-dc-def st)
+                                                          (jpegst-ac-tabs st) (jpegst-ac-def st)
+                                                          0 (jpegst-planes st) (jpegst-coefs st)
+                                                          (jpegst-coef-bits st) (jpegst-latched-qts st)
+                                                          (jpegst-qt-latched st))
+                                             eff-s)))))))))))))))))
+
+  ;; Allocates a scaled 4-px-per-i32 baseline plane for component ci at scale in {2, 4, 8}.
+  (def- alloc-scaled-base-buf ((st JpegSt) (ci i64) (scale i64)) -> !i32-vec
+    (if (fx>= ci (jpegst-ncomp st))
+      (i32-vec-make 0 0)
+      (let* ((bs (fx/ 8 scale))
+             (s4 (jth/scaled-stride4 (i64-vec-ref (jpegst-comp-bw st) ci) scale))
+             (bh (i64-vec-ref (jpegst-comp-bh st) ci)))
+        (i32-vec-make (fx+ (fx* s4 (fx* bh bs)) 4) 0))))
+
+  ;; Returns affine scaled baseline buffer for ci (reusing existing frozen plane or allocating fresh).
+  (def- take-scaled-base-buf ((st JpegSt) (ci i64) (scale i64)) -> !i32-vec
+    (let ((frozen (vec-ref (jpegst-planes st) ci)))
+      (if (fx> (i32-vec-len frozen) 0) (clone-i32 frozen) (alloc-scaled-base-buf st ci scale))))
+
+  ;; Finalizes scaled baseline planes at EOI, filling unvisited components with neutral 128 bytes.
+  (def- finalize-scaled-base-plane ((st JpegSt) (ci i64) (scale i64)) -> i32-vec
+    (let ((frozen (vec-ref (jpegst-planes st) ci)))
+      (cond
+        ((fx> (i32-vec-len frozen) 0) frozen)
+        ((fx>= ci (jpegst-ncomp st)) (i32-vec-make 0 0))
+        (t (let* ((bs (fx/ 8 scale))
+                  (s4 (jth/scaled-stride4 (i64-vec-ref (jpegst-comp-bw st) ci) scale))
+                  (bh (i64-vec-ref (jpegst-comp-bh st) ci)))
+             (freeze-i32 (i32-vec-make (fx+ (fx* s4 (fx* bh bs)) 4) -2139062144)))))))
+
+  ;; Handles one SOS segment in scaled/progressive-region mode, charging scan work against rem-work.
+  (def- handle-sos-scaled ((data str) (n i64) (off i64) (end i64) (st JpegSt)
+                           (max-w i64) (max-h i64) (mwb i64) (req-scale i64) (eff-s i64)
+                           (prog-only bool) (check-out-lim bool) (lim img/ImageLimits) (rem-work i64)
+                           (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec))
+    -> (res/Result ScaledLoopOut str)
+    (cond
+      ((not (jpegst-has-sof st)) (res/Err "jpeg: SOS before SOF frame header"))
+      ((fx< (fx- end off) 6) (res/Err "jpeg: truncated SOS header"))
+      ((fx>= (jpegst-scan-count st) 256) (res/Err "jpeg: too many SOS scans"))
+      (t (let ((ns (byte data off)))
+           (cond
+             ((or (fx< ns 1) (fx> ns (jpegst-ncomp st)) (fx> ns 4)) (res/Err "jpeg: invalid SOS component count"))
+             ((not (fx= (fx- end off) (fx+ 4 (fx* 2 ns)))) (res/Err "jpeg: invalid SOS segment length"))
+             (t (let* ((sp (fx+ (fx+ off 1) (fx* 2 ns)))
+                       (ss (byte data sp)) (se (byte data (fx+ sp 1))) (ahal (byte data (fx+ sp 2)))
+                       (ah (fxshr ahal 4)) (al (fxand ahal 15))
+                       (prog (jpegst-progressive st)))
+                  (if (not (mg/jpeg-scan-spec-ok prog ns ss se ah al 1))
+                    (res/Err (sos-spec-err prog ns ss se ah al))
+                    (let ((need-dc (or (not prog) (and (fx= ss 0) (fx= ah 0))))
+                          (need-ac (or (not prog) (fx> ss 0))))
+                      (match (parse-sos-comps data (fx+ off 1) 0 ns st need-dc need-ac prog ss se ah al
+                                              (i64-vec-make ns 0) (i64-vec-make ns 0) (i64-vec-make ns 0) 0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok sc3)
+                         (let* ((sc-idx (soscomps-idx sc3))
+                                (mblks (fx* (jpegst-mcu-cols st) (jpegst-mcu-rows st)))
+                                (scan-cost (fx* (if (fx> mblks 0) mblks 1) (fx* ns 64))))
+                           (if (fx< rem-work scan-cost)
+                             (res/Err "jpeg: work budget exceeded")
+                             (let ((rw1 (fx- rem-work scan-cost))
+                                   (bits-res (if prog
+                                               (advance-prog-bits sc-idx 0 ns ss se ah al (jpegst-coef-bits st))
+                                               (res/Ok (jpegst-coef-bits st)))))
+                               (match bits-res
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok nb)
+                                  (let* ((st-p (if prog
+                                                 (latch-scan-qts (jpegst-with-coef-bits st nb) sc-idx 0 ns)
+                                                 st))
+                                         (first (fx= (jpegst-scan-count st-p) 0))
+                                         (st1 (jpegst-with-scan-count st-p (fx+ (jpegst-scan-count st-p) 1))))
+                                    (if (and (not prog) (fx> eff-s 1))
+                                      (let* ((ord-ok (or (fx= ns 1)
+                                                         (and (fx= ns 3)
+                                                              (fx= (i64-vec-ref sc-idx 0) 0)
+                                                              (fx= (i64-vec-ref sc-idx 1) 1)
+                                                              (fx= (i64-vec-ref sc-idx 2) 2)))))
+                                        (if (not ord-ok)
+                                          (res/Err "jpeg: unsupported scan order for scaled decode")
+                                          (let* (((b0 !i32-vec) (take-scaled-base-buf st1 0 eff-s))
+                                                 ((b1 !i32-vec) (take-scaled-base-buf st1 1 eff-s))
+                                                 ((b2 !i32-vec) (take-scaled-base-buf st1 2 eff-s)))
+                                            (match (jth/decode-baseline-scaled-scan
+                                                     data n end ns sc-idx (soscomps-td sc3) (soscomps-ta sc3)
+                                                     (jpegst-comp-h st1) (jpegst-comp-qt st1) (jpegst-comp-bw st1)
+                                                     (jpegst-comp-cbw st1) (jpegst-comp-cbh st1)
+                                                     (jpegst-mcu-cols st1) (jpegst-mcu-rows st1) (jpegst-dri st1) eff-s
+                                                     (jpegst-qts st1) (jpegst-dc-tabs st1) (jpegst-ac-tabs st1)
+                                                     b0 b1 b2)
+                                              ((res/Err e) (res/Err e))
+                                              ((res/Ok r)
+                                               (let ((st2 (jpegst-with-planes st1 (jth/scaledscanout-planes r))))
+                                                 (marker-loop-scaled data n (jth/scaledscanout-pos r) (jth/scaledscanout-mk r) st2
+                                                                     max-w max-h mwb req-scale eff-s prog-only
+                                                                     check-out-lim lim rw1
+                                                                     (i32-vec-make 0 0) (i32-vec-make 0 0)
+                                                                     (i32-vec-make 0 0) (i32-vec-make 0 0))))))))
+                                      (let* ((ctx (jscan/make-scanctx
+                                                    data n (jpegst-ncomp st-p) ns
+                                                    sc-idx (soscomps-td sc3) (soscomps-ta sc3)
+                                                    (jpegst-comp-h st-p) (jpegst-comp-v st-p) (jpegst-comp-qt st-p)
+                                                    (jpegst-comp-bw st-p) (jpegst-comp-cbw st-p) (jpegst-comp-cbh st-p)
+                                                    (jpegst-mcu-cols st-p) (jpegst-mcu-rows st-p) (jpegst-dri st-p)
+                                                    ss se ah al (jpegst-qts st-p) (jpegst-dc-tabs st-p) (jpegst-ac-tabs st-p))))
+                                        (dispatch-sos-scaled data n end st1 max-w max-h mwb req-scale eff-s
+                                                             prog-only check-out-lim lim rw1 first ctx ss ah
+                                                             (i64-vec-ref sc-idx 0) c0 c1 c2 c3))))))))))))))))))))
+
+  ;; Dispatches progressive or scale-1 baseline SOS scan inside marker-loop-scaled.
+  (def- dispatch-sos-scaled ((data str) (n i64) (end i64) (st1 JpegSt)
+                             (max-w i64) (max-h i64) (mwb i64) (req-scale i64) (eff-s i64)
+                             (prog-only bool) (check-out-lim bool) (lim img/ImageLimits) (rw1 i64)
+                             (first bool) (ctx jscan/ScanCtx) (ss i64) (ah i64) (ci0 i64)
+                             (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec))
+    -> (res/Result ScaledLoopOut str)
+    (cond
+      ((not (jpegst-progressive st1))
+       (let* ((sc-idx (jscan/scanctx-sc-idx ctx)) (ns (jscan/scanctx-ns ctx))
+              (t0 (comp-in-scan? sc-idx ns 0 0)) (t1 (comp-in-scan? sc-idx ns 1 0))
+              (t2 (comp-in-scan? sc-idx ns 2 0)) (t3 (comp-in-scan? sc-idx ns 3 0))
+              (old-p (jpegst-planes st1))
+              ((b0 !i32-vec) (prep-multi-buf st1 0 t0 c0)) ((b1 !i32-vec) (prep-multi-buf st1 1 t1 c1))
+              ((b2 !i32-vec) (prep-multi-buf st1 2 t2 c2)) ((b3 !i32-vec) (prep-multi-buf st1 3 t3 c3)))
+         (match (jscan/decode-baseline-scan ctx end b0 b1 b2 b3)
+           ((res/Err e) (res/Err e))
+           ((res/Ok r)
+            (let* ((np (jscan/basescanout-planes r))
+                   (st2 (jpegst-with-planes st1 (vec (merge-multi-plane np old-p 0 t0)
+                                                     (merge-multi-plane np old-p 1 t1)
+                                                     (merge-multi-plane np old-p 2 t2)
+                                                     (merge-multi-plane np old-p 3 t3)))))
+              (marker-loop-scaled data n (jscan/basescanout-pos r) (jscan/basescanout-marker r) st2
+                                  max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1
+                                  (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))))))
+      ((fx= ss 0)
+       (let* (((p0 !i32-vec) (if first (alloc-comp-buf st1 0) c0))
+              ((p1 !i32-vec) (if first (alloc-comp-buf st1 1) c1))
+              ((p2 !i32-vec) (if first (alloc-comp-buf st1 2) c2))
+              ((p3 !i32-vec) (if first (alloc-comp-buf st1 3) c3))
+              (nf (jpegst-ncomp st1)) (bw (jpegst-comp-bw st1)) (bh (jpegst-comp-bh st1))
+              (n0 (if (fx> nf 0) (fx* (i64-vec-ref bw 0) (i64-vec-ref bh 0)) 0))
+              (n1 (if (fx> nf 1) (fx* (i64-vec-ref bw 1) (i64-vec-ref bh 1)) 0))
+              (n2 (if (fx> nf 2) (fx* (i64-vec-ref bw 2) (i64-vec-ref bh 2)) 0))
+              (n3 (if (fx> nf 3) (fx* (i64-vec-ref bw 3) (i64-vec-ref bh 3)) 0)))
+         (match (jscan/decode-prog-dc-flat ctx end
+                  (i32-vec-make n0 0) (i32-vec-make n1 0) (i32-vec-make n2 0) (i32-vec-make n3 0))
+           ((res/Err e) (res/Err e))
+           ((res/Ok r)
+            (let* ((dcs (jscan/progdcout-coefs r))
+                   (sc-idx (jscan/scanctx-sc-idx ctx)) (ns (jscan/scanctx-ns ctx)) (ref (fx> ah 0))
+                   ((q0 !i32-vec) (if (and (fx> n0 0) (comp-in-scan? sc-idx ns 0 0)) (scatter-dc16-loop (vec-ref dcs 0) p0 0 n0 ref) p0))
+                   ((q1 !i32-vec) (if (and (fx> n1 0) (comp-in-scan? sc-idx ns 1 0)) (scatter-dc16-loop (vec-ref dcs 1) p1 0 n1 ref) p1))
+                   ((q2 !i32-vec) (if (and (fx> n2 0) (comp-in-scan? sc-idx ns 2 0)) (scatter-dc16-loop (vec-ref dcs 2) p2 0 n2 ref) p2))
+                   ((q3 !i32-vec) (if (and (fx> n3 0) (comp-in-scan? sc-idx ns 3 0)) (scatter-dc16-loop (vec-ref dcs 3) p3 0 n3 ref) p3)))
+              (marker-loop-scaled data n (jscan/progdcout-pos r) (jscan/progdcout-marker r) st1
+                                  max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1
+                                  q0 q1 q2 q3))))))
+      (t (let* (((p0 !i32-vec) (if first (alloc-comp-buf st1 0) c0))
+                ((p1 !i32-vec) (if first (alloc-comp-buf st1 1) c1))
+                ((p2 !i32-vec) (if first (alloc-comp-buf st1 2) c2))
+                ((p3 !i32-vec) (if first (alloc-comp-buf st1 3) c3)))
+           (cond
+             ((fx= ci0 0)
+              (let* (((q0 !i32-vec) (jscan/decode-prog-ac-inplace ctx end p0))
+                     (tl (fx- (i32-vec-len q0) 4)) (err (i32-vec-ref q0 (fx+ tl 2))))
+                (if (not (fx= err 0)) (res/Err (jscan/scan-err-msg err))
+                  (marker-loop-scaled data n (i32-vec-ref q0 tl) (i32-vec-ref q0 (fx+ tl 1)) st1
+                                      max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1 q0 p1 p2 p3))))
+             ((fx= ci0 1)
+              (let* (((q1 !i32-vec) (jscan/decode-prog-ac-inplace ctx end p1))
+                     (tl (fx- (i32-vec-len q1) 4)) (err (i32-vec-ref q1 (fx+ tl 2))))
+                (if (not (fx= err 0)) (res/Err (jscan/scan-err-msg err))
+                  (marker-loop-scaled data n (i32-vec-ref q1 tl) (i32-vec-ref q1 (fx+ tl 1)) st1
+                                      max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1 p0 q1 p2 p3))))
+             ((fx= ci0 2)
+              (let* (((q2 !i32-vec) (jscan/decode-prog-ac-inplace ctx end p2))
+                     (tl (fx- (i32-vec-len q2) 4)) (err (i32-vec-ref q2 (fx+ tl 2))))
+                (if (not (fx= err 0)) (res/Err (jscan/scan-err-msg err))
+                  (marker-loop-scaled data n (i32-vec-ref q2 tl) (i32-vec-ref q2 (fx+ tl 1)) st1
+                                      max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1 p0 p1 q2 p3))))
+             (t (let* (((q3 !i32-vec) (jscan/decode-prog-ac-inplace ctx end p3))
+                       (tl (fx- (i32-vec-len q3) 4)) (err (i32-vec-ref q3 (fx+ tl 2))))
+                  (if (not (fx= err 0)) (res/Err (jscan/scan-err-msg err))
+                    (marker-loop-scaled data n (i32-vec-ref q3 tl) (i32-vec-ref q3 (fx+ tl 1)) st1
+                                        max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1 p0 p1 p2 q3)))))))))
+
+  ;; Marker loop for scaled thumbnail decode and SOF2 progressive region decode through EOI.
+  (def- marker-loop-scaled ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt)
+                            (max-w i64) (max-h i64) (mwb i64) (req-scale i64) (eff-s i64)
+                            (prog-only bool) (check-out-lim bool) (lim img/ImageLimits) (rem-work i64)
+                            (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec))
+    -> (res/Result ScaledLoopOut str)
+    (let* ((mp (if (fx> pending-mk 0)
+                 (cons pending-mk pos)
+                 (next-marker data n pos (fx> (jpegst-scan-count st) 0))))
+           (mk (car mp))
+           (p1 (cdr mp)))
+      (cond
+        ((fx= mk -1)
+         (if (and (jpegst-has-sof st) (fx> (jpegst-scan-count st) 0))
+           (res/Err "jpeg: truncated stream (missing EOI marker)")
+           (res/Err "jpeg: unexpected end of stream")))
+        ((fx= mk -2) (res/Err "jpeg: expected marker prefix 0xFF"))
+        ((fx= mk 217)
+         (if (and (jpegst-has-sof st) (fx> (jpegst-scan-count st) 0))
+           (res/Ok (make-scaledloopout
+                     (if (jpegst-progressive st)
+                       (jpegst-with-coefs st (vec (freeze-i32 c0) (freeze-i32 c1) (freeze-i32 c2) (freeze-i32 c3)))
+                       (if (fx> eff-s 1)
+                         (jpegst-with-planes st (vec (finalize-scaled-base-plane st 0 eff-s)
+                                                     (finalize-scaled-base-plane st 1 eff-s)
+                                                     (finalize-scaled-base-plane st 2 eff-s)
+                                                     (i32-vec-make 0 0)))
+                         (jpegst-with-planes st (vec (finalize-base-plane st 0 c0) (finalize-base-plane st 1 c1)
+                                                     (finalize-base-plane st 2 c2) (finalize-base-plane st 3 c3)))))
+                     eff-s rem-work))
+           (res/Err "jpeg: EOI before any image scan")))
+        ((fx= mk 216) (res/Err "jpeg: unexpected duplicate SOI marker"))
+        ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+         (marker-loop-scaled data n p1 0 st max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rem-work c0 c1 c2 c3))
+        ((or (fx= mk 195) (fx= mk 199) (fx= mk 203) (fx= mk 207)) (res/Err "jpeg: lossless JPEG is not supported"))
+        ((or (fx= mk 201) (fx= mk 202) (fx= mk 204)) (res/Err "jpeg: arithmetic-coded JPEG is not supported"))
+        ((or (fx= mk 197) (fx= mk 198) (fx= mk 205) (fx= mk 206) (fx= mk 222))
+         (res/Err "jpeg: differential/hierarchical JPEG is not supported"))
+        ((fx> (fx+ p1 2) n) (res/Err "jpeg: truncated marker segment length"))
+        (t (let ((seg-len (be16 data p1)))
+             (cond
+               ((or (fx< seg-len 2) (fx> (fx+ p1 seg-len) n)) (res/Err "jpeg: invalid or truncated marker segment"))
+               ((fx< rem-work seg-len) (res/Err "jpeg: work budget exceeded"))
+               (t (let ((off (fx+ p1 2)) (end (fx+ p1 seg-len)) (rw1 (fx- rem-work seg-len))
+                        (st0 (if (and (fx= (jpegst-scan-count st) 0) (not (fx= mk 218)))
+                               (jpegst-with-pre-sos-segs st (fx+ (jpegst-pre-sos-segs st) 1))
+                               st)))
+                    (cond
+                      ((or (fx= mk 192) (fx= mk 193))
+                       (if prog-only
+                         (res/Err "jpeg: expected progressive SOF2 marker")
+                         (match (parse-sof-region-scaled data off end nil st0 max-w max-h mwb req-scale check-out-lim lim)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok pr) (marker-loop-scaled data n end 0 (car pr) max-w max-h mwb req-scale (cdr pr)
+                                                            prog-only check-out-lim lim rw1 c0 c1 c2 c3)))))
+                      ((fx= mk 194)
+                       (match (parse-sof-region-scaled data off end t st0 max-w max-h mwb req-scale check-out-lim lim)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok pr) (marker-loop-scaled data n end 0 (car pr) max-w max-h mwb req-scale (cdr pr)
+                                                          prog-only check-out-lim lim rw1 c0 c1 c2 c3))))
+                      ((fx= mk 219)
+                       (match (parse-dqt data off end st0)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok st1) (marker-loop-scaled data n end 0 st1 max-w max-h mwb req-scale eff-s
+                                                           prog-only check-out-lim lim rw1 c0 c1 c2 c3))))
+                      ((fx= mk 196)
+                       (match (parse-dht data off end st0)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok st1) (marker-loop-scaled data n end 0 st1 max-w max-h mwb req-scale eff-s
+                                                           prog-only check-out-lim lim rw1 c0 c1 c2 c3))))
+                      ((fx= mk 221)
+                       (if (not (fx= seg-len 4))
+                         (res/Err "jpeg: invalid DRI segment length")
+                         (marker-loop-scaled data n end 0 (jpegst-with-dri st0 (be16 data off))
+                                             max-w max-h mwb req-scale eff-s prog-only check-out-lim lim rw1 c0 c1 c2 c3)))
+                      ((fx= mk 218)
+                       (handle-sos-scaled data n off end st0 max-w max-h mwb req-scale eff-s
+                                          prog-only check-out-lim lim rw1 c0 c1 c2 c3))
+                      ((and (fx>= mk 224) (fx<= mk 239))
+                       (let ((st1 (if (fx= (jpegst-scan-count st0) 0) (parse-app mk data off end st0) st0)))
+                         (marker-loop-scaled data n end 0 st1 max-w max-h mwb req-scale eff-s
+                                             prog-only check-out-lim lim rw1 c0 c1 c2 c3)))
+                      (t (marker-loop-scaled data n end 0 st0 max-w max-h mwb req-scale eff-s
+                                             prog-only check-out-lim lim rw1 c0 c1 c2 c3)))))))))))
+
+  ;; Probes JPEG SOF header without allocating planes, returning JpegSofLayout.
+  (def jpeg-probe-sof-layout ((data str) (max-w i64) (max-h i64)) -> (res/Result JpegSofLayout str)
+    (let ((n (len data)))
+      (if (or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+        (res/Err "jpeg: missing SOI signature")
+        (probe-sof-layout-loop data n 2 (init-st) max-w max-h))))
+
+  ;; Walks pre-SOS JPEG markers to extract SOF geometry, allowlist eligibility, and EXIF orientation.
+  (def- probe-sof-layout-loop ((data str) (n i64) (pos i64) (st JpegSt) (max-w i64) (max-h i64))
+    -> (res/Result JpegSofLayout str)
+    (let* ((mp (next-marker data n pos nil)) (mk (car mp)) (p1 (cdr mp)))
+      (cond
+        ((fx= mk -1) (res/Err "jpeg: unexpected end of stream"))
+        ((fx= mk -2) (res/Err "jpeg: expected marker prefix 0xFF"))
+        ((or (fx= mk 217) (fx= mk 218))
+         (if (not (jpegst-has-sof st))
+           (res/Err "jpeg: missing SOF header")
+           (let* ((nf (jpegst-ncomp st))
+                  (hs (jpegst-comp-h st)) (vs (jpegst-comp-v st))
+                  (mcols (jpegst-mcu-cols st)) (mrows (jpegst-mcu-rows st)))
+             (match (check-comp-words-sum 0 nf (jpegst-progressive st) hs vs mcols mrows 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tot)
+                (res/Ok (make-jpegsoflayout (jpegst-progressive st) (jpegst-w st) (jpegst-h st) nf
+                                            (jpegst-max-v st) tot (jth/fast-scaled-layout? nf hs vs)
+                                            (if (fx> (jpegst-orientation st) 0) (jpegst-orientation st) 1))))))))
+        ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+         (probe-sof-layout-loop data n p1 st max-w max-h))
+        ((fx> (fx+ p1 2) n) (res/Err "jpeg: truncated marker segment length"))
+        (t (let ((seg-len (be16 data p1)))
+             (if (or (fx< seg-len 2) (fx> (fx+ p1 seg-len) n))
+               (res/Err "jpeg: invalid or truncated marker segment")
+               (let ((off (fx+ p1 2)) (end (fx+ p1 seg-len)))
+                 (cond
+                   ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
+                    (match (parse-sof-region-scaled data off end (fx= mk 194) st max-w max-h 1073741824 1 nil (img/image-default-limits))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr) (probe-sof-layout-loop data n end (car pr) max-w max-h))))
+                   ((and (fx>= mk 224) (fx<= mk 239))
+                    (probe-sof-layout-loop data n end (parse-app mk data off end st) max-w max-h))
+                   (t (probe-sof-layout-loop data n end st max-w max-h))))))))))
+
+  ;; Parses a progressive SOF2 JPEG through EOI under (max-w, max-h, mwb, max-work) for bounded-RAM region rendering.
+  (def jpeg-parse-prog-for-region ((data str) (max-w i64) (max-h i64) (mwb i64)
+                                   (max-work i64)) -> (res/Result JpegProgParsed str)
+    (let ((n (len data)))
+      (cond
+        ((fx< mwb 393216) (res/Err "jpeg: progressive working memory budget exceeded"))
+        ((or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+         (res/Err "jpeg: missing SOI signature"))
+        (t (match (marker-loop-scaled data n 2 0 (init-st) max-w max-h mwb 1 1 t nil
+                                      (img/image-default-limits) max-work
+                                      (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tup)
+              (let* ((st (scaledloopout-st tup)) (rw (scaledloopout-rem-work tup))
+                     (nf (jpegst-ncomp st)) (eq (i64-vec-make 0 0)))
+                (if (not (or (fx= nf 1) (fx= nf 3)))
+                  (res/Err "jpeg: 4-component progressive JPEG unsupported in region mode")
+                  (match (resolve-prog-qts st 0 (vec eq eq eq eq))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok qts)
+                     (let ((cs (resolve-colorspace-fields nf (jpegst-comp-id st) (jpegst-saw-jfif st)
+                                                          (jpegst-saw-adobe st) (jpegst-adobe-transform st)))
+                           (geom (build-geom st 0 (i64-vec-make 20 1))))
+                       (res/Ok (make-jpegprogparsed (jpegst-w st) (jpegst-h st) nf cs
+                                                    (jpegst-coefs st) qts (jpegst-comp-bw st) (jpegst-comp-bh st)
+                                                    (jpegst-comp-h st) (jpegst-comp-v st)
+                                                    (jpegst-max-h st) (jpegst-max-v st) geom rw)))))))))))))
+
+  ;; Assembles scaled Image from decoded baseline scaled planes or progressive coefs at eff-s in {2, 4, 8}.
+  (def- build-scaled-image ((st JpegSt) (eff-s i64) (lim img/ImageLimits)) -> (res/Result img/Image str)
+    (let* ((w (jpegst-w st)) (h (jpegst-h st)) (nf (jpegst-ncomp st))
+           (sw (jtg/jpeg-scaled-dim w eff-s)) (sh (jtg/jpeg-scaled-dim h eff-s))
+           (cs (resolve-colorspace-fields nf (jpegst-comp-id st) (jpegst-saw-jfif st)
+                                          (jpegst-saw-adobe st) (jpegst-adobe-transform st)))
+           (img-cs (if (fx= nf 1) 'gray 'rgb))
+           (geom (jth/build-scaled-geom w h nf (jpegst-comp-h st) (jpegst-comp-v st)
+                                        (jpegst-comp-bw st) (jpegst-max-h st) (jpegst-max-v st) eff-s))
+           (planes-res
+             (if (jpegst-progressive st)
+               (let ((eq (i64-vec-make 0 0)))
+                 (match (resolve-prog-qts st 0 (vec eq eq eq eq))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok qts)
+                    (let* ((bw (jpegst-comp-bw st)) (bh (jpegst-comp-bh st))
+                           (coefs (jpegst-coefs st))
+                           (p0 (jth/idct-scaled-prog-plane (vec-ref coefs 0) (vec-ref qts 0) (i64-vec-ref bw 0) (i64-vec-ref bh 0) eff-s))
+                           (p1 (if (fx> nf 1) (jth/idct-scaled-prog-plane (vec-ref coefs 1) (vec-ref qts 1) (i64-vec-ref bw 1) (i64-vec-ref bh 1) eff-s) (i32-vec-make 0 0)))
+                           (p2 (if (fx> nf 2) (jth/idct-scaled-prog-plane (vec-ref coefs 2) (vec-ref qts 2) (i64-vec-ref bw 2) (i64-vec-ref bh 2) eff-s) (i32-vec-make 0 0))))
+                      (res/Ok (vec p0 p1 p2 (i32-vec-make 0 0)))))))
+               (res/Ok (jpegst-planes st)))))
+      (match planes-res
+        ((res/Err e) (res/Err e))
+        ((res/Ok pls)
+         (let* ((sto (jcol/assemble-jpeg-image sw sh nf cs pls geom))
+                (im-res (if (fx= (vec-ref sto 2) 0)
+                          (img/image-make-cs sw sh nf 8 img-cs (vec-ref sto 0))
+                          (img/image-make-chunked sw sh nf 8 img-cs (vec-ref sto 1) (vec-ref sto 2)))))
+           (match im-res
+             ((res/Err e) (res/Err (jpeg-err e)))
+             ((res/Ok im) (res/Ok im))))))))
+
+  ;; Decodes JPEG at IJG reduced IDCT scale in {1, 2, 4, 8} for allowlisted gray/4:4:4/4:2:0 layouts;
+  ;; every other layout decodes at effective_scale = 1 (zero media_resize import).
+  (def jpeg-decode-scaled ((data str) (scale i64) (lim img/ImageLimits)) -> (res/Result img/Image str)
+    (let ((n (len data)))
+      (cond
+        ((not (jtg/jpeg-scale-ok? scale)) (res/Err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
+        ((or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
+         (res/Err "jpeg: missing SOI signature"))
+        (t (match (marker-loop-scaled data n 2 0 (init-st) 65535 65535 (img/imagelimits-max-bytes lim)
+                                      scale 1 nil t lim 536870912
+                                      (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tup)
+              (let ((st (scaledloopout-st tup)) (eff-s (scaledloopout-eff-scale tup)))
+                (if (fx= eff-s 1)
+                  (match (build-image-from-st st (jpeg-opts lim nil))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok dec) (res/Ok (jpegdecoded-image dec))))
+                  (build-scaled-image st eff-s lim))))))))))
