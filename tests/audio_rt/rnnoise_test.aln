@@ -269,6 +269,7 @@
     "static int run_all(void){\n"
     "  if(adsp_w8b_neural_ns_slab_bytes() > sizeof(slab8)) return 2;\n"
     "  if(adsp_w10c_neural_voice_slab_bytes() > sizeof(slab10)) return 3;\n"
+    "  for(uint32_t p=0; p<sizeof(slab8); p++){ slab8[p]=0xFFu; slab10[p]=0xFFu; }\n"
     "  if(adsp_w8b_neural_ns_init(slab8, 48000u) != 0) return 4;\n"
     "  if(adsp_w10c_neural_voice_init(slab10, 48000u) != 0) return 5;\n"
     "  const float *ins[1] = { ibuf }; float *o1[1] = { ob0 }; float *o2[2] = { ob0, ob1 };\n"
