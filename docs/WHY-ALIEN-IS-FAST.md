@@ -287,7 +287,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Warm KVM dirty-page reset: **8.98 us**; 1,000-domain KVM boot: **23.7 ms** (**6.18x** Linux).
 - **Zero-syscall decision kernels & Typed Alien-S subsystem leaves:**
   - HW-HAL leaves: beat C11 `-O3` on NVMe 4K QD1 (**38.2 ns**, **1.15x**) and ACPI walk (**0.26 us**, **1.19x**).
-  - AlienFS: O(1) CoW snapshots (**3.52 us**) and hot 4 KiB reads (**151.0 ns**, **3.94x** SQLite3 `:memory:`).
+  - AlienFS: hot 4 KiB reads (**80.6 ns**, **7.78x** SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**147.7 ns**, **7.56x** SQLite3 WAL), authorized tag queries (**1.74 us**, **1.06x** SQLite3), and durable O(1) CoW snapshots (**3.87 us**, **12.12x** SQLite3 100-row copy).
   - AlienKey: **3.18x** faster Argon2id and **2.12x** faster GCM-SIV than OpenSSL 3.5.9; **134.7 KiB** gz9 zero-import `vaultd.wasm`.
   - Desktop: 10% damage blit **14.0 us** native p50 / **14.5 us** Wasm32 p50 (**14.75 us** Wasm32 p99 = **8.66x** tighter than V8 JS).
   - Desktop commit & decode: bitwise-fold `Root6` **23 ns** native / **19.9 ns** Wasm32; zero-alloc `Compact48` **11.6 us**.
