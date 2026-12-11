@@ -1608,27 +1608,32 @@
          ((fx< n# (DX-CHUNK-BYTES)) (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot sb# st1))
          (t (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#) (strbuf-new 4096) st1)))))
 
-  ;; Append an embedded document's bytes: a small one is copied into the buffer, a large one becomes its own chunk
-  ;; (after the flushed buffer) with no copy.
-  (def- dx-push-doc ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
-                     (cs (list str)) (tot i64) (raw str) (sb !strbuf) (steps i64)) -> SafeHtml
-    (if (fx< (len raw) 1024) (dx-exec plan i fr ctl maxd flags ids cs tot (strbuf-push-str! sb raw) steps)
-      (let ((n (strbuf-len sb)))
-        (dx-exec plan i fr ctl maxd flags ids (cons raw (cons (strbuf-to-str sb) cs)) (fx+ tot (fx+ n (len raw)))
-          (strbuf-new 4096) steps))))
-
-  ;; Embed kid doc with html-sb-embed's exact refusal and merge rules at the segment's post-seal static state; only an
-  ;; accepted embed seals a start tag still pending at run time (its ">" moving from the reservation into the output).
-  (def- dx-embed ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
-                  (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (sb !strbuf) (steps i64)) -> SafeHtml
+  ;; Validate and merge metadata for an embedded document in dx-exec / dx-exec-flat.
+  ;; Returns (values tag maxd flags ids pr): tag 0=refused (skip), 1=accepted, -1=byte-cap overflow.
+  (def- dx-embed-check ((doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (cur-bytes i64)
+                        (maxd i64) (flags i64) (ids (list str))) -> (values i64 i64 i64 (list str) bool)
     (let* ((pr (and pend (fx= (fxand flags 16) 0)))
-           (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
+           (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ cur-bytes (if pr 1 0)) res (dx-meta st maxd flags ids))))
       (cond
-        ((not (equal (embed-refusal b doc) "")) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb steps))
-        ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
+        ((not (equal (embed-refusal b doc) "")) (values 0 maxd flags ids nil))
+        ((not (shb-fits-p b (safehtml-nbytes doc))) (values -1 maxd flags ids nil))
         (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
-             (dx-push-doc plan (fx+ i 1) fr ctl (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs
-               tot (doc-raw-str doc) (if pr (strbuf-push-byte! sb 62) sb) steps))))))
+             (values 1 (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) pr))))))
+
+  ;; Embed kid doc inline inside dx-exec so dx-exec stays strictly self-tail-recursive (O(1) Wasm32 stack).
+  (defmacro dx-embed-step (doc pend st d res)
+    `(bind ((et# i64) (md# i64) (fl# i64) (id# (list str)) (pr# bool))
+           (dx-embed-check ,doc ,pend ,st ,d ,res (fx+ tot (strbuf-len sb)) maxd flags ids)
+       (cond
+         ((fx< et# 0) (dx-empty))
+         ((fx= et# 0) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1))
+         (t (let* ((raw# (doc-raw-str ,doc))
+                   ((sb1# !strbuf) (if pr# (strbuf-push-byte! sb 62) sb)))
+              (if (fx< (len raw#) 1024)
+                (dx-exec plan (fx+ i 1) fr ctl md# fl# id# cs tot (strbuf-push-str! sb1# raw#) st1)
+                (let ((n# (strbuf-len sb1#)))
+                  (dx-exec plan (fx+ i 1) fr ctl md# fl# id# (cons raw# (cons (strbuf-to-str sb1#) cs))
+                    (fx+ tot (fx+ n# (len raw#))) (strbuf-new 4096) st1))))))))
 
   ;; Enter a repeat at i: merge its block metadata and run its body once per frame (skipping it without frames).
   (defmacro dx-repeat-step (k skip bmaxd bflags)
@@ -1702,7 +1707,7 @@
            ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb st1))
            ((DxEmbed k pend st d res)
             (match (dx-kid fr k)
-              ((DxDoc doc) (dx-embed plan i fr ctl maxd flags ids cs tot doc pend st d res sb st1))
+              ((DxDoc doc) (dx-embed-step doc pend st d res))
               (_ (dx-empty))))
            ((DxDoctype res)
             (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1)
@@ -1748,38 +1753,29 @@
           (dx-exec-flat plan (fx+ i 1) ss is ,sbx (dxflatctl-body c#) (dxflatctl-rem c#) ds (cdr ctl) maxd flags ids ,csx ,totx st1)))
        (t (dx-exec-flat plan (fx+ i 1) ss is ,sbx -1 0 ds nil maxd flags ids ,csx ,totx st1))))
 
-  ;; Append an embedded document in flat execution: small single-string docs copy into sb; large or chunked docs
-  ;; splice their existing chunks onto cs with zero bytes copied.
-  (def- dx-flat-push-doc ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
-                          (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
-                          (cs (list str)) (tot i64) (steps i64) (doc SafeHtml)) -> SafeHtml
-    (let ((dchunks (safehtml-chunks doc)) (dlen (safehtml-nbytes doc)))
-      (cond
-        ((not (null dchunks))
-         (let* ((n (strbuf-len sb))
-                (cs1 (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
-                (cs2 (prepend-chunks-rev dchunks cs1)))
-           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids cs2 (fx+ tot (fx+ n dlen)) steps)))
-        ((fx< dlen 1024)
-         (dx-exec-flat plan i ss is (strbuf-push-str! sb (safehtml-raw doc)) lbody lrem ds ctl maxd flags ids cs tot steps))
-        (t
-         (let ((n (strbuf-len sb)))
-           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids
-             (cons (safehtml-raw doc) (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
-             (fx+ tot (fx+ n dlen)) steps))))))
-
-  ;; Embed a pre-sealed SafeHtml in flat execution with exact html-sb-embed refusal and metadata merge rules.
-  (def- dx-flat-embed ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
-                       (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
-                       (cs (list str)) (tot i64) (steps i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64)) -> SafeHtml
-    (let* ((pr (and pend (fx= (fxand flags 16) 0)))
-           (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
-      (cond
-        ((not (equal (embed-refusal b doc) "")) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot steps))
-        ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
-        (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
-             (dx-flat-push-doc plan (fx+ i 1) ss is (if pr (strbuf-push-byte! sb 62) sb) lbody lrem ds ctl
-               (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs tot steps doc))))))
+  ;; Embed a pre-sealed SafeHtml inline inside dx-exec-flat so dx-exec-flat stays strictly self-tail-recursive.
+  (defmacro dx-flat-embed-step (doc pend st d res)
+    `(bind ((et# i64) (md# i64) (fl# i64) (id# (list str)) (pr# bool))
+           (dx-embed-check ,doc ,pend ,st ,d ,res (fx+ tot (strbuf-len sb)) maxd flags ids)
+       (cond
+         ((fx< et# 0) (dx-empty))
+         ((fx= et# 0) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot st1))
+         (t (let* (((sb1# !strbuf) (if pr# (strbuf-push-byte! sb 62) sb))
+                   (dc# (safehtml-chunks ,doc)) (dl# (safehtml-nbytes ,doc)))
+              (cond
+                ((not (null dc#))
+                 (let* ((n# (strbuf-len sb1#))
+                        (cs1# (if (fx> n# 0) (cons (strbuf-to-str sb1#) cs) cs))
+                        (cs2# (prepend-chunks-rev dc# cs1#)))
+                   (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md# fl# id#
+                     cs2# (fx+ tot (fx+ n# dl#)) st1)))
+                ((fx< dl# 1024)
+                 (dx-exec-flat plan (fx+ i 1) ss is (strbuf-push-str! sb1# (safehtml-raw ,doc)) lbody lrem (cdr ds) ctl
+                   md# fl# id# cs tot st1))
+                (t (let ((n# (strbuf-len sb1#)))
+                     (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md# fl# id#
+                       (cons (safehtml-raw ,doc) (if (fx> n# 0) (cons (strbuf-to-str sb1#) cs) cs))
+                       (fx+ tot (fx+ n# dl#)) st1)))))))))
 
   ;; Stream a validated direct plan over flat sequential operand lists; places the 6 hottest arguments
   ;; (plan, i, ss, is, sb, lbody) in x86-64 register slots and defers multi-chunk concatenation until serialization.
@@ -1886,7 +1882,7 @@
            ((DxFlag f) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (fxor flags f) ids cs tot st1))
            ((DxEmbed _k pend st d res)
             (if (null ds) (dx-empty)
-              (dx-flat-embed plan i ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot st1 (car ds) pend st d res)))
+              (dx-flat-embed-step (car ds) pend st d res)))
            ((DxDoctype res)
             (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0)))
               (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot st1)
