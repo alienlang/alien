@@ -110,6 +110,10 @@
     ((res/Ok x) x)
     ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
 
+;; Wraps predicate p in k nested PredNot nodes for depth-cap testing.
+(def- nest-pred-not ((k i64) (p sr/PredExpr)) -> sr/PredExpr
+  (if (fx<= k 0) p (nest-pred-not (fx- k 1) (sr/PredNot p))))
+
 ;; Section 9: a bare CHECK atom (a bool column, t, nil) renders parenthesized and compound CHECKs keep one pair.
 (def- test-check-atoms () -> bool !io
   (all-ok
@@ -119,7 +123,22 @@
           (chk "nil rendered as CHECK (FALSE)" (has-sub (bc-ddl (sr/DialectSqlite) "nil" "") "NOT NULL CHECK (FALSE)"))
           (chk "a compound CHECK keeps a single pair of parentheses"
                (let ((d (bc-ddl (sr/DialectPostgres) "" "(>= n 0)")))
-                 (and (has-sub d "CHECK (n >= 0)") (not (has-sub d "CHECK (("))))))))
+                 (and (has-sub d "CHECK (n >= 0)") (not (has-sub d "CHECK ((")))))
+          (chk "deep CHECK expression (> 64 nesting) fails closed"
+               (let* ((open (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new 1024) "(not ") 5 995)))
+                      (close (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 256) 41) 1 199)))
+                      (d (bc-ddl (sr/DialectPostgres) (cat open "active" close) "")))
+                 (has-sub d "max depth")))
+          (chk "deep WHERE predicate (> 64 nesting) fails closed"
+               (let ((q (sr/make-queryast "q" "bc" nil (nest-pred-not 200 (sr/PredEq "active" (dbt/DbBool t))) nil -1 (sr/AggNone) "")))
+                 (match (sr/db-render-query (sr/DialectPostgres) q)
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "max depth"))
+                   (_ nil))))
+          (chk "invalid UTF-8 provenance comment fails closed"
+               (let ((q (sr/make-queryast (cat "q" (bytes-byte 255)) "bc" nil (sr/PredTrue) nil -1 (sr/AggNone) "")))
+                 (match (sr/db-render-query (sr/DialectPostgres) q)
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "UTF-8"))
+                   (_ nil)))))))
 
 ;; Runs every section and returns 0 only when all pass; any failure exits nonzero via tk/finish!.
 (def main () -> i64 !io
