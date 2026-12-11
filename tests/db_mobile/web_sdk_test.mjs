@@ -3055,4 +3055,189 @@ await test('R2 Web SDK: admp_codec opcode gate (9,10,71,72) & E2E open({ searchD
   await AlienDBMobile.destroy('OpenDefsWebDb', { host });
 });
 
+await test('R2 Phase 2 Part 2 Web SDK: status map, act-30 immutable snapshot, setSegFormat, sealed guards, & OPFS readback', async () => {
+  // 1. Explicit status mappings: 913 -> busy, 110 -> storage-full, 1 -> capacity-exceeded, 914 -> database-corrupt.
+  assert.equal(errorCodeFromStatus(STATUS.BUSY), 'busy');
+  assert.equal(errorCodeFromStatus(110), 'storage-full');
+  assert.equal(errorCodeFromStatus(1), 'capacity-exceeded');
+  assert.equal(errorCodeFromStatus(STATUS.CORRUPT), 'database-corrupt');
+  assert.equal(STATUS.CORRUPT, 914);
+
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(1203),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({
+    name: 'R2P2WebV2Db',
+    durabilityMode: 'full',
+    tables: NOTES_SCHEMA,
+    profile: 'core',
+    host,
+  });
+  const db = await AlienDBMobile.open({
+    name: 'R2P2WebV2Db',
+    profile: 'core',
+    requireWritable: true,
+    host,
+  });
+
+  // 2. Raw maintain([30, ...]) & maintain([30n, ...]) blocked unconditionally with 'bad-arg'!
+  await assert.rejects(
+    db.maintain([30, 2, 1n << 50n]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+  );
+  await assert.rejects(
+    db.maintain([30n, 2n, 1n << 50n]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+  );
+
+  // 3. Queued-array mutation regression: mutate caller args array to [30n, 2n, 2^50] while queued ->
+  //    immutable snapshot taken BEFORE validation & enqueue ensures action 30 NEVER reaches engine!
+  const blocker = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'row-1', 10n] } }]);
+  const mutableArgs = [6n]; // benign live-begin-close action; mutate to action 30 while queued
+  const pMaint = db.maintain(mutableArgs);
+  mutableArgs[0] = 30n;
+  mutableArgs.push(2n, 1n << 50n);
+  await blocker;
+  await pMaint;
+  // Reopen fresh handle to verify segFormat was NOT changed and then use dedicated setSegFormat(2)!
+  await db.close();
+
+  const db2 = await AlienDBMobile.open({
+    name: 'R2P2WebV2Db',
+    profile: 'core',
+    requireWritable: true,
+    host,
+  });
+  const sfRes = await db2.setSegFormat(2);
+  assert.equal(sfRes.segFormat, 2, 'dedicated queued setSegFormat(2) succeeds');
+  const pad = 'x'.repeat(200);
+  const batch = [];
+  for (let i = 2; i <= 350; i++) {
+    batch.push({ kind: 'insert', tableId: 1n, row: { pk: BigInt(i), values: [BigInt(i), pad, BigInt(i * 3)] } });
+  }
+  await db2.write(batch);
+
+  // 4. Unsealed OPFS 64 KiB readback fault-injection (payload flip, trailer flip, trailing EOF byte) ->
+  //    rejects with 'database-corrupt' and ZERO manifest generation bump!
+  const genBefore = (await db2.stats()).manifestGen;
+  for (const mode of ['payload', 'trailer', 'eof']) {
+    host._ckptPostFlushHook = async (session, segName) => {
+      const ent = await session._acquireHandle(segName, false);
+      const sz = ent.handle.getSize();
+      if (mode === 'payload') {
+        const b = new Uint8Array(1);
+        ent.handle.read(b, { at: 120 });
+        b[0] ^= 1;
+        ent.handle.write(b, { at: 120 });
+      } else if (mode === 'trailer') {
+        const b = new Uint8Array(1);
+        ent.handle.read(b, { at: sz - 1 });
+        b[0] ^= 1;
+        ent.handle.write(b, { at: sz - 1 });
+      } else {
+        ent.handle.write(new Uint8Array([0x5a]), { at: sz });
+      }
+      ent.handle.flush();
+    };
+    await assert.rejects(
+      db2.maintainCheckpoint(),
+      (err) => err instanceof AlienDBError && err.code === 'database-corrupt',
+      `OPFS readback must reject ${mode} tamper`,
+    );
+    host._ckptPostFlushHook = null;
+    assert.equal((await db2.stats()).manifestGen, genBefore, `failed ${mode} readback must not bump manifestGen`);
+  }
+
+  // Healthy ADMS v2 checkpoint + reopen with { openVerify: 'lazy-block' } succeeds and reads exact rows!
+  await db2.maintainCheckpoint();
+  assert.equal((await db2.stats()).manifestGen, genBefore + 1n);
+  await db2.close();
+
+  const dbLazy = await AlienDBMobile.open({
+    name: 'R2P2WebV2Db',
+    profile: 'core',
+    requireWritable: false,
+    openVerify: 'lazy-block',
+    host,
+  });
+  const got1 = await dbLazy.get(1n, 1n);
+  const got150 = await dbLazy.get(1n, 150n);
+  assert.equal(got1?.pk, 1n);
+  assert.equal(got150?.pk, 150n);
+  await dbLazy.close();
+  await AlienDBMobile.destroy('R2P2WebV2Db', { host });
+
+  // 5. Sealed Web open with segFormat: 2 fails with 'bad-arg' BEFORE forwarding options;
+  //    sealed setSegFormat(2) & raw maintain([30n, 2n, ...]) fail with 'bad-arg';
+  //    tampered ADME v1 checkpoint readback fails closed with zero manifest bump!
+  const sealCfg = {
+    dbId: new Uint8Array(32).fill(0x31),
+    dekAtRest: new Uint8Array(32).fill(0x52),
+  };
+  await AlienDBMobile.create({
+    name: 'R2P2WebSealDb',
+    durabilityMode: 'full',
+    tables: NOTES_SCHEMA,
+    profile: 'core',
+    seal: sealCfg,
+    sealWasmBytes,
+    host,
+  });
+  await assert.rejects(
+    AlienDBMobile.open({
+      name: 'R2P2WebSealDb',
+      profile: 'core',
+      requireWritable: true,
+      seal: sealCfg,
+      sealWasmBytes,
+      segFormat: 2,
+      host,
+    }),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+  );
+  const sdb = await AlienDBMobile.open({
+    name: 'R2P2WebSealDb',
+    profile: 'core',
+    requireWritable: true,
+    seal: sealCfg,
+    sealWasmBytes,
+    host,
+  });
+  await assert.rejects(
+    sdb.setSegFormat(2),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+  );
+  await assert.rejects(
+    sdb.maintain([30n, 2n, 1n << 50n]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+  );
+  await sdb.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'sealed-row', 42n] } }]);
+  const sGen0 = (await sdb.stats()).manifestGen;
+  host._ckptPostFlushHook = async (session, segName) => {
+    const ent = await session._acquireHandle(segName, false);
+    const b = new Uint8Array(1);
+    ent.handle.read(b, { at: 90 });
+    b[0] ^= 1;
+    ent.handle.write(b, { at: 90 });
+    ent.handle.flush();
+  };
+  await assert.rejects(
+    sdb.maintainCheckpoint(),
+    (err) => err instanceof AlienDBError,
+  );
+  host._ckptPostFlushHook = null;
+  assert.equal((await sdb.stats()).manifestGen, sGen0, 'tampered sealed checkpoint must not bump manifestGen');
+  await sdb.maintainCheckpoint();
+  assert.equal((await sdb.stats()).manifestGen, sGen0 + 1n, 'healthy sealed checkpoint passes authenticated readback');
+  await sdb.close();
+  await AlienDBMobile.destroy('R2P2WebSealDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

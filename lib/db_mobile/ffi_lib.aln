@@ -4,7 +4,8 @@
 (module db_mobile.ffi_lib
   (export
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
-    r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-get-pk r1-adm-range-pk r1-adm-close)
+    r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-get-pk r1-adm-range-pk
+    r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-close)
 
   (import result :as res)
   (import db_mobile.proto :as pr)
@@ -264,6 +265,91 @@
                           ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
                           ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
                           (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))
+
+  ;; Commit optional updated payload new-p onto an Idle R1 handle h before returning a direct read result.
+  ;; Warm hits pass new-p = nil (zero handle-slot swap); cold misses / corruption latches commit via take->put.
+  (def- (r1-commit-direct-state s) ((h i64) (new-p (? s))) -> i64 !ffi
+    (if (null new-p)
+      0
+      (let ((sl1 (ffi-handle-take h)))
+        (if (null sl1)
+          (sl/ADM-ABI-ERR-BUSY)
+          (let ((st1 (sl/ffislot-state sl1)))
+            (cond
+              ((not (fx= st1 (sl/ADM-SLOT-IDLE)))
+               (progn (ffi-handle-put h sl1)
+                      (if (fx= st1 (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING) (sl/ADM-ABI-ERR-POISONED))))
+              ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) 0)
+              (t (sl/ADM-ABI-ERR-POISONED))))))))
+
+  ;; Direct R1 point PK lookup with stateful VerifiedCache / quarantine commit on cold miss or corruption latch.
+  ;; Commits new-s BEFORE returning short-buffer -(rlen + 64) and BEFORE returning ADM-ABI-ERR-CORRUPT (-14).
+  (def (r1-adm-get-pk-v2 s) ((h int) (tid int) (pk int) (dst int) (cap int)
+                             (get-fn (fn (s i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump pk)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((cap-rc (sl/ffi-check-read-cap cap)))
+        (if (fx< cap-rc 0)
+          cap-rc
+          (let ((slot (ffi-handle-get h)))
+            (if (null slot)
+              (let ((vp (ffi-handle-valid-p h)))
+                (cond
+                  ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+                  ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+                  (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
+              (let ((st (sl/ffislot-state slot)))
+                (cond
+                  ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+                  ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+                  (t
+                   (let* ((pr0 (funcall get-fn (sl/ffislot-payload slot) tid pk))
+                          (crc (r1-commit-direct-state h (car pr0))))
+                     (if (not (fx= crc 0))
+                       crc
+                       (match (cdr pr0)
+                         ((res/Err ecode) ecode)
+                         ((res/Ok body)
+                          (let ((rlen (len body)))
+                            (cond
+                              ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                              ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                              ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                              (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))
+
+  ;; Direct R1 PK range scan with stateful VerifiedCache / quarantine commit on cold miss or corruption latch.
+  (def (r1-adm-range-pk-v2 s) ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)
+                               (range-fn (fn (s i64 i64 i64 i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump tid)) (not (fixnump lo)) (not (fixnump hi)) (not (fixnump lim)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((cap-rc (sl/ffi-check-read-cap cap)))
+        (if (fx< cap-rc 0)
+          cap-rc
+          (let ((slot (ffi-handle-get h)))
+            (if (null slot)
+              (let ((vp (ffi-handle-valid-p h)))
+                (cond
+                  ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+                  ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+                  (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
+              (let ((st (sl/ffislot-state slot)))
+                (cond
+                  ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+                  ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+                  (t
+                   (let* ((pr0 (funcall range-fn (sl/ffislot-payload slot) tid lo hi lim))
+                          (crc (r1-commit-direct-state h (car pr0))))
+                     (if (not (fx= crc 0))
+                       crc
+                       (match (cdr pr0)
+                         ((res/Err ecode) ecode)
+                         ((res/Ok body)
+                          (let ((rlen (len body)))
+                            (cond
+                              ((fx> rlen (pr/ADMR-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                              ((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                              ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                              (t (progn (ffi-write-bytes dst rlen body) rlen)))))))))))))))))
 
   ;; Close and free per-thread R1 handle h (live-idle or poisoned); returns 0 on success or ABI error -1/-4/-8.
   (def (r1-adm-close s) ((h int)) -> i64 !ffi
