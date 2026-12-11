@@ -19,6 +19,7 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
 
     private GLSurfaceView glView;
     private final Object audioLock = new Object();
+    private final Object glLock = new Object();
     private AudioTrack audioTrack;
     private long glHandle = 0;
     private final byte[] agin = new byte[64];
@@ -44,18 +45,28 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     private void initAudio() {
         int sr = 44100;
         int minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufBytes = Math.max(minBuf > 0 ? minBuf : 0, sfxPcm.length * 2);
         synchronized (audioLock) {
-            audioTrack = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-                .setAudioFormat(new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sr)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(Math.max(minBuf, sfxPcm.length * 2))
-                .setTransferMode(AudioTrack.MODE_STREAM).build();
-            audioTrack.play();
+            try {
+                AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM).build();
+                if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                    track.play();
+                    audioTrack = track;
+                } else {
+                    track.release();
+                }
+            } catch (RuntimeException ignored) {
+                audioTrack = null;
+            }
         }
     }
 
@@ -75,9 +86,14 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         int[] seeds = { 20263002, 20268001, 20269001 };
-        AlienGameBridge.nativeBoot(seeds[activeGame % 3], 390, 844);
-        if (glHandle != 0) AlienGameBridge.nativeGlDestroy(glHandle);
-        glHandle = AlienGameBridge.nativeGlInit();
+        AlienGameBridge.nativeBoot(seeds[Math.floorMod(activeGame, 3)], 390, 844);
+        synchronized (glLock) {
+            if (glHandle != 0) {
+                AlienGameBridge.nativeGlDestroy(glHandle);
+                glHandle = 0;
+            }
+            glHandle = AlienGameBridge.nativeGlInit();
+        }
     }
 
     @Override
@@ -103,7 +119,9 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
         bb.putInt(36, 65536);
         byte[] agdl = AlienGameBridge.nativeStepAndRender(agin, 16667);
         if (agdl != null && agdl.length >= 40) {
-            if (glHandle != 0) AlienGameBridge.nativeGlDrawAgdl(glHandle, agdl, viewW, viewH);
+            synchronized (glLock) {
+                if (glHandle != 0) AlienGameBridge.nativeGlDrawAgdl(glHandle, agdl, viewW, viewH);
+            }
             int sfx = scanFirstSfx(agdl);
             if (sfx > 0) {
                 AlienGameBridge.nativeSynthSfxPcm(Math.min(32, sfx), 44100, sfxPcm);
@@ -117,12 +135,18 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     }
 
     private static int scanFirstSfx(byte[] dl) {
+        if (dl == null || dl.length < 40) return 0;
         ByteBuffer bb = ByteBuffer.wrap(dl).order(ByteOrder.LITTLE_ENDIAN);
-        int cmds = Math.min(bb.getInt(8), 4096);
+        if (bb.getInt(0) != 0x4C444741) return 0; // "AGDL"
+        int total = bb.getInt(12);
+        if (total < 40 || total > dl.length) return 0;
+        int cmds = bb.getInt(8);
+        if (cmds <= 0) return 0;
+        if (cmds > 4096) cmds = 4096;
         int off = 40;
-        for (int i = 0; i < cmds && off + 4 <= dl.length; i++) {
+        for (int i = 0; i < cmds && off + 4 <= total; i++) {
             int hdr = bb.getInt(off), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
-            if (op == 10 && off + 20 <= dl.length && a > 0) return a;
+            if (op == 10 && off + 20 <= total && a > 0) return a;
             if (op == 1) off += 8; else if (op == 2 || op == 4 || op == 8) off += 28;
             else if (op == 3) off += 24; else if (op == 5) off += 32;
             else if (op == 6) { if (b > 128) break; off += 24 + ((b + 3) & ~3); }
@@ -136,9 +160,20 @@ public final class AlienGamesActivity extends Activity implements GLSurfaceView.
     protected void onPause() {
         super.onPause();
         if (glView != null) {
-            final long h = glHandle;
-            glHandle = 0;
-            if (h != 0) glView.queueEvent(() -> AlienGameBridge.nativeGlDestroy(h));
+            final long expected;
+            synchronized (glLock) {
+                expected = glHandle;
+            }
+            if (expected != 0) {
+                glView.queueEvent(() -> {
+                    synchronized (glLock) {
+                        if (glHandle == expected && glHandle != 0) {
+                            AlienGameBridge.nativeGlDestroy(glHandle);
+                            glHandle = 0;
+                        }
+                    }
+                });
+            }
             glView.onPause();
         }
         synchronized (audioLock) { if (audioTrack != null) audioTrack.pause(); }
