@@ -75,6 +75,9 @@ typedef struct {
     const char *model_path;
     const char *mode;
     const char *weights_str;
+    const char *backend_str;
+    const char *metal_policy_str;
+    const char *force_tier;
     int adapter_only;
     int disable_pinning;
     uint32_t threads;
@@ -294,6 +297,9 @@ static int parse_args(int argc, char **argv, bench_cfg *c) {
     memset(c, 0, sizeof(*c));
     c->mode = "warm";
     c->weights_str = "copy";
+    c->backend_str = "auto";
+    c->metal_policy_str = "any";
+    c->force_tier = NULL;
     c->threads = 2u;
     c->ceiling = 512ull * 1024ull * 1024ull;
     c->gen_tokens = 8;
@@ -309,6 +315,19 @@ static int parse_args(int argc, char **argv, bench_cfg *c) {
         } else if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
             c->weights_str = argv[++i];
             if (strcmp(c->weights_str, "copy") != 0 && strcmp(c->weights_str, "map") != 0) return -1;
+        } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            c->backend_str = argv[++i];
+            if (strcmp(c->backend_str, "auto") != 0 && strcmp(c->backend_str, "cpu") != 0 &&
+                strcmp(c->backend_str, "metal") != 0 && strcmp(c->backend_str, "metal-required") != 0) return -1;
+        } else if (strcmp(argv[i], "--metal-policy") == 0 && i + 1 < argc) {
+            c->metal_policy_str = argv[++i];
+            if (strcmp(c->metal_policy_str, "any") != 0 && strcmp(c->metal_policy_str, "strict") != 0) return -1;
+        } else if (strcmp(argv[i], "--force-tier") == 0 && i + 1 < argc) {
+            c->force_tier = argv[++i];
+            if (strcmp(c->force_tier, "scalar") != 0 && strcmp(c->force_tier, "neon") != 0 &&
+                strcmp(c->force_tier, "dotprod") != 0 && strcmp(c->force_tier, "i8mm") != 0 &&
+                strcmp(c->force_tier, "wasm_simd128") != 0 && strcmp(c->force_tier, "wasm_relaxed") != 0)
+                return -1;
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], 1u, 64u, &uv)) return -1;
             c->threads = (uint32_t)uv;
@@ -412,12 +431,15 @@ static void emit_measured_json(const bench_cfg *c, const bench_out *o) {
     double dec_tps = (o->decode_ns > 0u) ? ((double)o->dec_passes * 1e9 / (double)o->decode_ns) : 0.0;
     double pre_tps = (o->prefill_ns > 0u) ? ((double)c->n_prompt * 1e9 / (double)o->prefill_ns) : 0.0;
     printf("{\"adapter\":\"ampk\",\"mode\":\"%s\",\"schedule\":\"%s\",\"weights\":\"%s\","
+           "\"req_backend\":\"%s\",\"req_metal_policy\":\"%s\",\"req_force_tier\":%s%s%s,"
            "\"metal_profile\":%s,\"requested_threads\":%u,\"disable_pinning\":%d,\"reset_verified\":%d,"
            "\"prompt_tokens\":%d,\"logical_prefill_calls\":1,\"prefill_chunks\":%d,"
            "\"logits_projected\":%d,\"logits_consumed\":%d,"
            "\"gen_tokens\":%d,\"consumed_decode_passes\":%d,\"displaced_work_ns\":0,\"uncertainty\":0.0,"
            "\"open_ns\":%llu,\"prefill_ns\":%llu,\"ttft_ns\":%llu,\"bridge_ns\":%llu,\"decode_ns\":%llu,",
            c->mode, (c->n_fixed > 0) ? "fixed" : "free", c->weights_str,
+           c->backend_str, c->metal_policy_str,
+           c->force_tier ? "\"" : "", c->force_tier ? c->force_tier : "null", c->force_tier ? "\"" : "",
            metal_profile_json(o->metal_profile), c->threads, c->disable_pinning, o->reset_verified,
            (int)c->n_prompt, (int)o->prefill_chunks, (int)c->gen_tokens, (int)c->gen_tokens,
            (int)c->gen_tokens, (int)o->dec_passes,
@@ -476,6 +498,13 @@ static int run_measured(const bench_cfg *c) {
     memset(&opts, 0, sizeof(opts));
     opts.threads = c->threads;
     opts.weights = (strcmp(c->weights_str, "map") == 0) ? AMPK_WEIGHTS_MAP : AMPK_WEIGHTS_COPY;
+    if (strcmp(c->backend_str, "cpu") == 0) opts.backend = AMPK_BACKEND_CPU;
+    else if (strcmp(c->backend_str, "metal") == 0) opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    else if (strcmp(c->backend_str, "metal-required") == 0) opts.backend = AMPK_BACKEND_METAL_REQUIRED;
+    else opts.backend = AMPK_BACKEND_AUTO;
+    opts.metal_profile_policy = (strcmp(c->metal_policy_str, "strict") == 0)
+        ? AMPK_METAL_POLICY_STRICT_ONLY : AMPK_METAL_POLICY_ANY;
+    opts.force_tier = c->force_tier;
     opts.memory_ceiling = c->ceiling;
     opts.disable_thread_pinning = c->disable_pinning ? 1u : 0u;
     opts.disable_avail_check = is_physical_ios() ? 0u : 1u;
@@ -612,7 +641,9 @@ int main(int argc, char **argv) {
     bench_cfg cfg;
     if (parse_args(argc, argv, &cfg) != 0) {
         fprintf(stderr, "usage: ampk_bench_driver [--adapter-only] --model <path> [--mode cold|warm] "
-                        "[--weights copy|map] [--threads N] [--prompt csv] [--gen N] [--fixed csv] "
+                        "[--weights copy|map] [--backend auto|cpu|metal|metal-required] "
+                        "[--metal-policy any|strict] [--force-tier scalar|neon|dotprod|i8mm|wasm_simd128|wasm_relaxed] "
+                        "[--threads N] [--ceiling bytes] [--prompt csv] [--gen N] [--fixed csv] "
                         "[--eos id] [--disable-pinning]\n");
         return 2;
     }
