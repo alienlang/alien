@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 4 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -850,6 +850,14 @@ def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
     )
     return xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, al_bool((not (rt is None)))), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
 
+# Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+# local
+def xa_be_x64_nhr_union_nogc(ks, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_be_x64_nhr_union_nogc(tail(ks), map_put(acc, head(ks), True))
+
 # Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
     if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf")) and
@@ -893,7 +901,7 @@ def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_r
             if al_truthy(is_nhr)
             else target0
         )
-        eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else (map_put({}, fn0_name, True) if (nogc_fns is None) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True))))
+        eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else ((nhr_tag if al_truthy(xa_cmod_map_p(nhr_tag)) else map_put({}, fn0_name, True)) if (nogc_fns is None) else (xa_be_x64_nhr_union_nogc(map_keys(nhr_tag), nogc_fns) if al_truthy(xa_cmod_map_p(nhr_tag)) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True)))))
         rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m)
         air_l_fn = nth(0, rm)
         mir_res = nth(1, rm)
