@@ -197,6 +197,13 @@ void *adm_host_cmd_ptr(void *vctx);
 void *adm_host_cmd_scratch(void *vctx);
 int32_t adm_host_post_reply(void *vctx, int64_t rc);
 
+#ifdef ADM_ENABLE_TEST_HOOKS
+typedef void (*AdmCkptTestHookFn)(AdmDbHandle *h, const char *seg_name, void *ctx);
+void adm_test_set_ckpt_post_flush_hook(AdmCkptTestHookFn fn, void *ctx);
+void adm_test_reset_madv_counts(void);
+void adm_test_get_madv_counts(uint64_t *normal_out, uint64_t *random_out, uint64_t *willneed_out);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

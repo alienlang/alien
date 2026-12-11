@@ -341,19 +341,21 @@
       ((fx= (sg/logentry-seq (car logs)) aseq) (sg/logentry-salt (car logs)))
       (t (find-active-salt (cdr logs) aseq))))
 
-  ;; Apply all row segments listed in manifest to an open-phase engine (preserving host-mapped flag & open-verify).
+  ;; Apply all row segments listed in manifest to an open-phase engine (reusing pre-verified eager views = 1x CRC!).
   (def- load-row-segs-loop ((eng en/Engine) (segs (list sg/SegEntry)) (smap (map str ext-bytes))
-                            (mapped (map str bool)) (open-verify i64)) -> (res/Result en/Engine en/EngErr)
+                            (mapped (map str bool)) (open-verify i64)
+                            (pre-views (map str (pair sg/SegHeader vv/VerifiedView)))) -> (res/Result en/Engine en/EngErr)
     (if (null segs)
       (res/Ok eng)
       (let ((se (car segs)))
         (if (not (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS)))
-          (load-row-segs-loop eng (cdr segs) smap mapped open-verify)
+          (load-row-segs-loop eng (cdr segs) smap mapped open-verify pre-views)
           (let* ((nm (sg/segentry-name se))
-                 (hm (map-get-or mapped nm nil)))
-            (match (en/eng-load-row-segment-ext-v2 eng nm (get smap nm) (sg/segentry-crc32c se) hm open-verify)
+                 (hm (map-get-or mapped nm nil))
+                 (pvv (get-or pre-views nm nil)))
+            (match (en/eng-load-row-segment-ext-v2-pre eng nm (get smap nm) (sg/segentry-crc32c se) hm open-verify pvv)
               ((res/Err e) (res/Err e))
-              ((res/Ok eng1) (load-row-segs-loop eng1 (cdr segs) smap mapped open-verify))))))))
+              ((res/Ok eng1) (load-row-segs-loop eng1 (cdr segs) smap mapped open-verify pre-views))))))))
 
   ;; True iff a replayed ADML-OP-MIGRATE frame's schema is supported by profile (section 15.2).
   (def- migrate-frame-supported-p ((profile i64) (rf rc/ReplayedFrame) (lmap (map str str))) -> bool
@@ -400,9 +402,10 @@
                              (lmap (map str str)) (lbytes i64)) -> (ss/StepOut (ss/CoreState r m))
     (let* ((r2 (ss/corestate-r2 st))
            (ov (ss/r2extstate-open-verify r2)))
-      (match (rc/verify-segments-ext-v2 m0 smap ov)
+      (match (rc/verify-segments-ext-v2-views m0 smap ov)
         ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
-        ((res/Ok svers)
+        ((res/Ok vpr)
+         (let ((svers (car vpr)) (pre-views (cdr vpr)))
          (match (rc/replay-log-chain m0 lmap 1048576)
            ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
            ((res/Ok rep)
@@ -430,7 +433,7 @@
                                                                        (en/dbsnap-schema-bytes (en/engine-pub-snap eng0))))
                           (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE)
                                             "adms: stored schema requires core or higher profile")
-                          (match (load-row-segs-loop eng0 (sg/manifest-segs m0) smap mapped ov)
+                          (match (load-row-segs-loop eng0 (sg/manifest-segs m0) smap mapped ov pre-views)
                             ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                             ((res/Ok eng1)
                              (let ((cut-tbls (en/dbsnap-tables (en/engine-pub-snap eng1))))
@@ -465,7 +468,7 @@
                                            (resp (pr/MvList (vec (pr/MvInt (rc/replayresult-final-lsn rep))
                                                                (pr/MvInt (len (rc/replayresult-frames rep)))
                                                                (pr/MvBool t)))))
-                                      (ss/core-ok-out st1 resp))))))))))))))))))))))
+                                      (ss/core-ok-out st1 resp)))))))))))))))))))))))
 
   ;; Check incoming segment header kind against profile before accepting into load map (ext-bytes version).
   (def- check-load-seg-profile-ext ((profile i64) (eb ext-bytes)) -> i64
@@ -485,6 +488,16 @@
   (def- push-chunks! ((xs (list str)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (push-chunks! (cdr xs) (strbuf-push-str! sb (car xs)))))
 
+  ;; Retained heap overhead of lazy v2 CRC table + verified-block bitmap + cache entry for a loaded row segment.
+  (def- lazy-v2-meta-charge ((se (? sg/SegEntry)) (m0 sg/Manifest) (ov i64) (sz i64)) -> i64
+    (if (and (fx= ov 2) (not (null se)) (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))
+             (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0)))
+      (let* ((nb (sg/adms-v2-block-count (if (fx> sz 80) (fx- sz 80) 0)))
+             (bm0 (fxshr (fx+ nb 7) 3))
+             (bm (if (fx< bm0 1) 1 bm0)))
+        (fx+ 128 (fx+ (fx* nb 4) bm)))
+      0))
+
   ;; Pure --caps none attachment of one ext-bytes segment (host-mapped via adm_load_ext_r1 or heap-backed fallback).
   (def (step-load-ext r m) ((st (ss/CoreState r m)) (nm str) (eb ext-bytes) (host-mapped bool))
       -> (ss/StepOut (ss/CoreState r m))
@@ -495,9 +508,12 @@
         ((or (equal nm "") (not (seg-listed-p (sg/manifest-segs m0) nm)) (has (ss/corestate-loaded-segs st) nm))
          (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unlisted or duplicate segment in load-ext"))
         (t
-         (let* ((pchk (check-load-seg-profile-ext (ss/corestate-profile st) eb))
-                (charge (if host-mapped 64 (ext-bytes-len eb)))
-                (nb (cd/add-u60 (ss/corestate-loaded-bytes st) charge)))
+         (let* ((se (find-listed-seg (sg/manifest-segs m0) nm))
+                (pchk (check-load-seg-profile-ext (ss/corestate-profile st) eb))
+                (r2 (ss/corestate-r2 st))
+                (v2-ov (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify r2) (ext-bytes-len eb)))
+                (charge (cd/add-u60 (if host-mapped 64 (ext-bytes-len eb)) v2-ov))
+                (nb (if (fx< charge 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) charge))))
            (cond
              ((not (fx= pchk 0))
               (ss/core-fail-out st pchk "adms: segment kind unsupported by profile"))
@@ -555,7 +571,9 @@
                        (cbytes (if (equal cname nm) (ss/r2extstate-chunk-bytes r2) 0))
                        (clen (len ch))
                        (mult (if (fx= sealed 1) 3 2))
-                       (peak (cd/add-u60 (ss/corestate-loaded-bytes st) (cd/add-u60 (cd/mul-u60 mult tot) clen))))
+                       (v2-ov (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify r2) tot))
+                       (peak0 (cd/add-u60 (ss/corestate-loaded-bytes st) (cd/add-u60 (cd/mul-u60 mult tot) clen)))
+                       (peak (if (fx< peak0 0) -1 (cd/add-u60 peak0 v2-ov))))
                   (cond
                     ((or (null se) (has (ss/corestate-loaded-segs st) nm))
                      (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unlisted or duplicate segment in load-chunk"))
@@ -626,7 +644,10 @@
                  (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unlisted or duplicate log in load"))
                 (t
                  (let* ((eb (if (and (fx= fk 0) (not (equal nm ""))) (ext-bytes-from-str bs) (ext-bytes-from-str "")))
-                        (nb (cd/add-u60 (ss/corestate-loaded-bytes st) (len bs)))
+                        (se0 (if (and (fx= fk 0) (not (equal nm ""))) (find-listed-seg (sg/manifest-segs m0) nm) nil))
+                        (v2-ov (lazy-v2-meta-charge se0 m0 (ss/r2extstate-open-verify (ss/corestate-r2 st)) (len bs)))
+                        (ch0 (cd/add-u60 (len bs) v2-ov))
+                        (nb (if (fx< ch0 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) ch0)))
                         (pchk (if (and (fx= fk 0) (not (equal nm "")))
                                 (check-load-seg-profile-ext (ss/corestate-profile st) eb)
                                 0)))
@@ -693,43 +714,29 @@
                                      (pr/MvStr "") (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil)))))
             (ss/core-ok-out st1 resp)))))))
 
-  ;; Construct live writable Engine on fresh open-end log, reusing verified-blocks & seg-vers from finalize-load.
-  (def- (build-writable-open-engine r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (rep rc/ReplayResult)
-                                          (plan rc/OpenEndPlan) (nseq i64) (nsalt str))
-      -> (res/Result (pair en/Engine en/DbSnap) i64)
+  ;; Promote already-opened Engine from finalize-load directly to writable open-end Engine (ZERO vv-open-lazy
+  ;; reminting, ZERO duplicate gen-tags, preserving all verified-blocks bits and RowSegViews across OPEN-END).
+  (def- (build-writable-open-engine r m) ((st (ss/CoreState r m)) (eng en/Engine) (plan rc/OpenEndPlan)
+                                          (nseq i64) (nsalt str)) -> (res/Result en/Engine i64)
     (let* ((nm-m (rc/openendplan-manifest plan))
-           (smap (ss/corestate-loaded-segs st))
-           (r2 (ss/corestate-r2 st))
-           (mapped (ss/r2extstate-loaded-mapped r2))
-           (ov (ss/r2extstate-open-verify r2))
-           (v2m (vv/eng-v2-make (sg/manifest-feat-flags nm-m) (ss/r2extstate-loaded-seg-vers r2)
-                                (ss/r2extstate-seg-format r2) (ss/r2extstate-verified-blocks r2)))
            (lmap1 (put (ss/corestate-loaded-logs st) (rc/openendplan-new-log-name plan)
-                       (rc/openendplan-new-log-header plan)))
-           (gen-eb (get smap "genesis.adms"))
-           (gen-b (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb))))
+                       (rc/openendplan-new-log-header plan))))
       (match (build-log-sizes (sg/manifest-logs nm-m) lmap1 (map))
         ((res/Err re) (res/Err (sc/status-from-rec re)))
         ((res/Ok lsz)
-         (match (en/eng-open-for-recovery-v2 gen-b (ss/corestate-gc-headroom st) nseq nsalt (sg/manifest-logs nm-m)
-                                             (sg/manifest-segs nm-m) lsz (sg/manifest-generation nm-m)
-                                             (rc/openendplan-target-slot plan) (ss/corestate-max-seen-ckpt-id st)
-                                             nseq nil v2m)
+         (match (en/eng-promote-writable-open eng nseq nsalt (sg/manifest-logs nm-m) (sg/manifest-segs nm-m) lsz
+                                              (sg/manifest-generation nm-m) (rc/openendplan-target-slot plan)
+                                              (ss/corestate-max-seen-ckpt-id st) (sg/manifest-feat-flags nm-m)
+                                              (rc/openendplan-fence-required plan))
            ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-           ((res/Ok e0)
-            (match (load-row-segs-loop e0 (sg/manifest-segs nm-m) smap mapped ov)
-              ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-              ((res/Ok e1)
-               (let ((cut-snap (en/engine-pub-snap e1)))
-                 (match (apply-replay-loop e1 (rc/replayresult-frames rep) (ss/corestate-loaded-logs st)
-                                           (sg/manifest-durable-frontier m0) t)
-                   ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                   ((res/Ok e2)
-                    (match (en/eng-finish-open-phase e2)
-                      ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                      ((res/Ok e3)
-                       (let ((e4 (if (rc/openendplan-fence-required plan) (en/eng-set-rebuild-fence e3) e3)))
-                         (res/Ok (cons e4 cut-snap))))))))))))))))
+           ((res/Ok e1) (res/Ok e1)))))))
+
+  ;; True iff status code is an explicit capacity/storage/durability admission refusal eligible for RO fallback.
+  (def- open-ro-fallback-allowed-p ((code i64)) -> bool
+    (or (fx= code (sc/status-from-eng (en/EngAdmitStorageFull)))
+        (fx= code (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
+        (fx= code (sc/status-from-eng (en/EngAdmitMaintenanceRequired)))
+        (fx= code (sc/STATUS-DURABILITY-UNAVAILABLE))))
 
   ;; Verify section 6.8/6.11 open mandatory storage reserve & fence checkpoint heap peak BEFORE emitting files.
   (def- (check-open-reserve r m) ((st (ss/CoreState r m)) (eng-w en/Engine) (need-fence bool)) -> i64
@@ -775,16 +782,14 @@
                                                         (ss/corestate-max-seen-log-seq st) nseq nsalt)
                        ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
                        ((res/Ok plan)
-                        (match (build-writable-open-engine st m0 rep-res plan nseq nsalt)
+                        (match (build-writable-open-engine st eng plan nseq nsalt)
                           ((res/Err code) (ss/core-fail-out st code "adms: open-end engine build failed"))
-                          ((res/Ok epr)
-                           (let* ((eng-w (car epr))
-                                  (cut-snap (cdr epr))
-                                  (need-fence (or (rc/openendplan-fence-required plan)
+                          ((res/Ok eng-w)
+                           (let* ((need-fence (or (rc/openendplan-fence-required plan)
                                                   (en/engine-rebuild-fence-pending eng-w)))
                                   (rsv-code (check-open-reserve st eng-w need-fence)))
                              (if (not (fx= rsv-code 0))
-                               (if (ss/corestate-require-writable st)
+                               (if (or (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
                                  (ss/core-fail-out st rsv-code "adms: open reserve check failed")
                                  (finish-ro-open st m0 eng rep-res t on-rec))
                                (match (ss/patch-manifest-ckpt (rc/openendplan-manifest-bytes plan)
@@ -793,7 +798,7 @@
                                  ((res/Err e) (ss/core-fail-out st e "adms: open-end manifest patch failed"))
                                  ((res/Ok mb)
                                   (match (on-rec eng-w m0 (ss/corestate-loaded-segs st)
-                                                 (en/dbsnap-tables cut-snap)
+                                                 (ss/corestate-cut-tbls st)
                                                  (rc/replayresult-frames rep-res)
                                                  (ss/corestate-loaded-logs st)
                                                  (sg/manifest-durable-frontier m0) nil t)
