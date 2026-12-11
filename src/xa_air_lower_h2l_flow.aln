@@ -338,7 +338,7 @@
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
               (or (xa-air-h2l-op-is-kind-p (nth 1 orig-args) kmap "f64")
                   (xa-air-h2l-op-is-kind-p (nth 1 args) kmap "f64")))
-             ((and (equal cname "rt_b_f64") (fx= (xa-list-len args) 2)
+             ((and (or (equal cname "rt_b_f64") (equal cname "rt_b_f64_i64")) (fx= (xa-list-len args) 2)
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
               t)
              ((xa-air-h2l-tvec-float-p (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl)) t)

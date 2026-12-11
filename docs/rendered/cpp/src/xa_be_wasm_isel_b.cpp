@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 155 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1164,8 +1164,22 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_head(r0)
   );
   const auto cnt = al_if(al_is_null(vals), [&]() { return int64_t{1}; }, [&]() { return xa_list_len(vals); });
-  const auto skip_mvn = ((cnt == int64_t{1}) &&
-    (al_is_null(res) || (al_head(res) == int64_t{124}) || (al_head(res) == int64_t{125})));
+  const auto skip_mvn = al_and(
+    (cnt == int64_t{1}),
+    [&]() -> AlVal {
+      return al_or(
+        al_is_null(res),
+        [&]() -> AlVal {
+          return al_or(
+            (al_head(res) == int64_t{124}),
+            [&]() -> AlVal {
+              return al_or((al_head(res) == int64_t{125}), [&]() -> AlVal { return al_get(fx, "sv-nomv"); });
+            }
+          );
+        }
+      );
+    }
+  );
   const auto e1 = [&]() -> AlVal {
     if (al_truthy(al_get(fx, "framed")) &&
       (cnt == int64_t{1}) &&
@@ -1953,6 +1967,155 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return xa_be_wasm_align(al_fx_add(al_fx_mul(int64_t{10}, nvars), int64_t{128}), int64_t{16});
 }
 
+/// True when instruction `ins` is a non-tail call that can grow the Wasm engine call stack (excludes bounded-depth
+/// `nat-leaf` targets and noreturn runtime traps).
+// local
+[[nodiscard]] AlVal xa_be_wasm_call_needs_nat_p(auto ins, auto mc) {
+  const auto op = al_str(xa_air_inst_op(ins));
+  if (!al_truthy(xa_be_wasm_call_op_p(op))) {
+    return nullptr;
+  } else {
+    const auto args = xa_air_inst_args(ins);
+    const auto nm = al_if((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")), [&]() { return xa_air_v_callee_name(args); }, [&]() { return nullptr; });
+    const auto nl = al_get(mc, "nat-leaf");
+    return (!(al_is_str(nm) &&
+      (((!al_is_null(nl)) && (!(al_is_null(al_get(nl, nm))))) ||
+        (al_equal(op, "call.rt") &&
+          (al_truthy(xa_be_a64_csp_ev_noreturn_p(nm)) ||
+            ((al_len(nm) >= int64_t{8}) &&
+              al_equal(al_sub(nm, int64_t{0}, int64_t{8}), "rt_wasm_") &&
+              (!(al_equal(nm, "rt_wasm_retguard")))))))));
+  }
+}
+
+/// Scan blocks `i..n-1` of a `nogc` function for bounded-depth `nat-leaf` eligibility given already-proven `ok-callees`:
+/// returns `(ok-p . tail-callees)`. Every non-tail call must target a noreturn trap, `rt_wasm_*`, or `ok-callees`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nl_blk_calls_ok_p(auto insts, auto i, auto n, auto ok_callees) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    if (!al_truthy(xa_be_wasm_call_op_p(op))) {
+      return xa_be_wasm_nl_blk_calls_ok_p(insts, al_fx_add(i, int64_t{1}), n, ok_callees);
+    } else {
+      const auto nm = al_if((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")), [&]() { return xa_air_v_callee_name(xa_air_inst_args(ins)); }, [&]() { return nullptr; });
+      if (al_is_str(nm) &&
+        (((!al_is_null(ok_callees)) && (!(al_is_null(al_get(ok_callees, nm))))) ||
+          (al_equal(op, "call.rt") &&
+            (al_truthy(xa_be_a64_csp_ev_noreturn_p(nm)) ||
+              ((al_len(nm) >= int64_t{8}) &&
+                al_equal(al_sub(nm, int64_t{0}, int64_t{8}), "rt_wasm_") &&
+                (!(al_equal(nm, "rt_wasm_retguard")))))))) {
+        return xa_be_wasm_nl_blk_calls_ok_p(insts, al_fx_add(i, int64_t{1}), n, ok_callees);
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// Scan blocks `i..n-1` of a `nogc` function for `nat-leaf` eligibility: returns `(ok-p . tail-callees)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nl_scan_blks(auto blks, auto i, auto n, auto known, auto ok_callees, auto ok, auto tc) {
+  if ((!al_truthy(ok)) || (i >= n)) {
+    return al_cons(ok, tc);
+  } else {
+    const auto b = xa_air_v_blk_at(blks, i);
+    const auto insts = xa_air_blk_insts(b);
+    if (!(al_truthy(xa_be_wasm_nl_blk_calls_ok_p(insts, int64_t{0}, xa_air_v_ninsts(insts), ok_callees)))) {
+      return al_cons(nullptr, nullptr);
+    } else {
+      const auto tm = xa_air_blk_term(b);
+      const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
+      if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt")) {
+        const auto nm = xa_air_v_callee_name(xa_air_term_args(tm));
+        if (!al_is_str(nm)) {
+          return al_cons(nullptr, nullptr);
+        } else if (al_equal(top, "tailcall.rt") && al_truthy(xa_be_a64_csp_ev_noreturn_p(nm))) {
+          return xa_be_wasm_nl_scan_blks(blks, al_fx_add(i, int64_t{1}), n, known, ok_callees, ok, tc);
+        } else if (!(al_is_null(al_get(known, nm)))) {
+          return xa_be_wasm_nl_scan_blks(
+            blks,
+            al_fx_add(i, int64_t{1}),
+            n,
+            known,
+            ok_callees,
+            ok,
+            al_cons(nm, tc)
+          );
+        } else {
+          return al_cons(nullptr, nullptr);
+        }
+      } else if (al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "br.cond") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "ret.u")) {
+        return xa_be_wasm_nl_scan_blks(blks, al_fx_add(i, int64_t{1}), n, known, ok_callees, ok, tc);
+      } else {
+        return al_cons(nullptr, nullptr);
+      }
+    }
+  }
+}
+
+/// Seed `nat-leaf` candidate map and reverse tail-call edges over all functions `fns` for one bounded-depth layer.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nl_seed(auto fns, auto nogc, auto ok_callees, auto bad, auto rev) {
+  if (al_is_null(fns)) {
+    return al_cons(bad, rev);
+  } else {
+    const auto f = al_head(fns);
+    const auto nm = xa_air_fn_name(f);
+    if (al_is_null(al_get(nogc, nm))) {
+      return xa_be_wasm_nl_seed(al_tail(fns), nogc, ok_callees, al_cons(nm, bad), rev);
+    } else {
+      const auto blks = xa_air_fn_blocks(f);
+      const auto r = xa_be_wasm_nl_scan_blks(
+        blks,
+        int64_t{0},
+        xa_air_v_nblks(blks),
+        nogc,
+        ok_callees,
+        true,
+        nullptr
+      );
+      if (al_truthy(al_head(r))) {
+        return xa_be_wasm_nl_seed(
+          al_tail(fns),
+          nogc,
+          ok_callees,
+          bad,
+          xa_be_wasm_gc_add_callers(al_tail(r), nm, rev)
+        );
+      } else {
+        return xa_be_wasm_nl_seed(al_tail(fns), nogc, ok_callees, al_cons(nm, bad), rev);
+      }
+    }
+  }
+}
+
+/// Compute one bounded-depth `nat-leaf` layer from already-proven lower-layer set `ok-callees`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nl_layer(auto fns, auto nogc, auto ok_callees) {
+  const auto sd = xa_be_wasm_nl_seed(fns, nogc, ok_callees, nullptr, AlMap{});
+  const auto bad_m = xa_be_wasm_gc_close(al_head(sd), al_tail(sd), AlMap{});
+  return xa_be_wasm_gc_complement(fns, bad_m, AlMap{});
+}
+
+/// Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
+/// (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
+[[nodiscard]] AlVal xa_be_wasm_nat_leaf_set(auto fns, auto nogc) {
+  const auto l0 = xa_be_wasm_nl_layer(fns, nogc, AlMap{});
+  const auto l1 = xa_be_wasm_nl_layer(fns, nogc, l0);
+  return xa_be_wasm_nl_layer(fns, nogc, l1);
+}
+
 /// Scan instructions of one block (see xa-be-wasm-scan-fn).
 [[nodiscard]] AlVal xa_be_wasm_scan_insts(auto insts, auto i, auto n, auto mc, auto s, auto r, auto am, auto fpp, auto cp) {
   if (i >= n) {
@@ -2199,7 +2362,27 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto has_v128 = al_or(
     xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al)),
     [&]() -> AlVal {
-      return xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb);
+      return al_or(
+        xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_truthy(xa_be_wasm_o(mc, "no-simd")))),
+            [&]() -> AlVal {
+              return al_and(
+                (!(al_truthy(xa_be_wasm_o(mc, "compact")))),
+                [&]() -> AlVal {
+                  return al_and(
+                    (!al_truthy(rt_p)),
+                    [&]() -> AlVal {
+                      return xa_be_wasm_fn_has_f64_loadx_p(blks, int64_t{0}, nb);
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
     }
   );
   const auto temps = [&]() -> AlVal {
@@ -2222,6 +2405,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         int64_t{127},
         int64_t{127},
         int64_t{127},
+        int64_t{123},
+        int64_t{123},
         int64_t{123},
         int64_t{123}
       );
@@ -2369,36 +2554,51 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_if(al_truthy(has_v128), [&]() { return al_fx_add(next, int64_t{18}); }, [&]() { return nullptr; }),
     _x_th_36
   );
-  [[maybe_unused]] const auto _x_th_38 = xa_be_wasm_mput("slots", al_head(sl), _x_th_37);
-  [[maybe_unused]] const auto _x_th_39 = xa_be_wasm_mput("slot-res", srm1, _x_th_38);
-  [[maybe_unused]] const auto _x_th_40 = xa_be_wasm_mput("K", k, _x_th_39);
-  [[maybe_unused]] const auto _x_th_41 = xa_be_wasm_mput("S", s, _x_th_40);
-  [[maybe_unused]] const auto _x_th_42 = xa_be_wasm_mput("N", al_fx_add(k, s), _x_th_41);
-  [[maybe_unused]] const auto _x_th_43 = xa_be_wasm_mput("R", al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat), _x_th_42);
-  [[maybe_unused]] const auto _x_th_44 = xa_be_wasm_mput("alloca", al_nth(int64_t{2}, scan), _x_th_43);
-  [[maybe_unused]] const auto _x_th_45 = xa_be_wasm_mput("framed", framed, _x_th_44);
-  [[maybe_unused]] const auto _x_th_46 = xa_be_wasm_mput("cold-wrap", cold_wrap, _x_th_45);
-  [[maybe_unused]] const auto _x_th_47 = xa_be_wasm_mput("has-hnd", has_hnd, _x_th_46);
-  [[maybe_unused]] const auto _x_th_48 = xa_be_wasm_mput(
+  [[maybe_unused]] const auto _x_th_38 = xa_be_wasm_mput(
+    "tv2",
+    al_if(al_truthy(has_v128), [&]() { return al_fx_add(next, int64_t{19}); }, [&]() { return nullptr; }),
+    _x_th_37
+  );
+  [[maybe_unused]] const auto _x_th_39 = xa_be_wasm_mput(
+    "tv3",
+    al_if(al_truthy(has_v128), [&]() { return al_fx_add(next, int64_t{20}); }, [&]() { return nullptr; }),
+    _x_th_38
+  );
+  [[maybe_unused]] const auto _x_th_40 = xa_be_wasm_mput("slots", al_head(sl), _x_th_39);
+  [[maybe_unused]] const auto _x_th_41 = xa_be_wasm_mput("slot-res", srm1, _x_th_40);
+  [[maybe_unused]] const auto _x_th_42 = xa_be_wasm_mput("K", k, _x_th_41);
+  [[maybe_unused]] const auto _x_th_43 = xa_be_wasm_mput("S", s, _x_th_42);
+  [[maybe_unused]] const auto _x_th_44 = xa_be_wasm_mput("N", al_fx_add(k, s), _x_th_43);
+  [[maybe_unused]] const auto _x_th_45 = xa_be_wasm_mput("R", al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat), _x_th_44);
+  [[maybe_unused]] const auto _x_th_46 = xa_be_wasm_mput("alloca", al_nth(int64_t{2}, scan), _x_th_45);
+  [[maybe_unused]] const auto _x_th_47 = xa_be_wasm_mput("framed", framed, _x_th_46);
+  [[maybe_unused]] const auto _x_th_48 = xa_be_wasm_mput("cold-wrap", cold_wrap, _x_th_47);
+  [[maybe_unused]] const auto _x_th_49 = xa_be_wasm_mput("has-hnd", has_hnd, _x_th_48);
+  [[maybe_unused]] const auto _x_th_50 = xa_be_wasm_mput(
     "noguard",
     xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"),
-    _x_th_47
-  );
-  [[maybe_unused]] const auto _x_th_49 = xa_be_wasm_mput("across", across, _x_th_48);
-  [[maybe_unused]] const auto _x_th_50 = xa_be_wasm_mput(
-    "ssync",
-    al_if(al_truthy(cold_wrap), [&]() { return AlMap{}; }, [&]() { return xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, al_head(sl)); }),
     _x_th_49
   );
-  [[maybe_unused]] const auto _x_th_51 = xa_be_wasm_mput("bidx", al_nth(int64_t{1}, cfg), _x_th_50);
-  [[maybe_unused]] const auto _x_th_52 = xa_be_wasm_mput("bparams", bparams, _x_th_51);
-  [[maybe_unused]] const auto _x_th_53 = xa_be_wasm_mput("nb", nb, _x_th_52);
-  [[maybe_unused]] const auto _x_th_54 = xa_be_wasm_mput("back", (al_len(back) > int64_t{0}), _x_th_53);
-  [[maybe_unused]] const auto _x_th_55 = xa_be_wasm_mput("dispatch", al_head(dispatch), _x_th_54);
-  [[maybe_unused]] const auto _x_th_56 = xa_be_wasm_mput("dispatch-depths", al_tail(dispatch), _x_th_55);
-  [[maybe_unused]] const auto _x_th_57 = xa_be_wasm_mput("label-levels", levels, _x_th_56);
-  [[maybe_unused]] const auto _x_th_58 = xa_be_wasm_mput("nlabels", al_len(al_head(layout)), _x_th_57);
-  [[maybe_unused]] const auto _x_th_59 = xa_be_wasm_mput(
+  [[maybe_unused]] const auto _x_th_51 = xa_be_wasm_mput(
+    "sv-nomv",
+    xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "sv-nomv"),
+    _x_th_50
+  );
+  [[maybe_unused]] const auto _x_th_52 = xa_be_wasm_mput("across", across, _x_th_51);
+  [[maybe_unused]] const auto _x_th_53 = xa_be_wasm_mput(
+    "ssync",
+    al_if(al_truthy(cold_wrap), [&]() { return AlMap{}; }, [&]() { return xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams, al_head(sl)); }),
+    _x_th_52
+  );
+  [[maybe_unused]] const auto _x_th_54 = xa_be_wasm_mput("bidx", al_nth(int64_t{1}, cfg), _x_th_53);
+  [[maybe_unused]] const auto _x_th_55 = xa_be_wasm_mput("bparams", bparams, _x_th_54);
+  [[maybe_unused]] const auto _x_th_56 = xa_be_wasm_mput("nb", nb, _x_th_55);
+  [[maybe_unused]] const auto _x_th_57 = xa_be_wasm_mput("back", (al_len(back) > int64_t{0}), _x_th_56);
+  [[maybe_unused]] const auto _x_th_58 = xa_be_wasm_mput("dispatch", al_head(dispatch), _x_th_57);
+  [[maybe_unused]] const auto _x_th_59 = xa_be_wasm_mput("dispatch-depths", al_tail(dispatch), _x_th_58);
+  [[maybe_unused]] const auto _x_th_60 = xa_be_wasm_mput("label-levels", levels, _x_th_59);
+  [[maybe_unused]] const auto _x_th_61 = xa_be_wasm_mput("nlabels", al_len(al_head(layout)), _x_th_60);
+  [[maybe_unused]] const auto _x_th_62 = xa_be_wasm_mput(
     "res",
     [&]() -> AlVal {
       const auto info = al_if(al_is_null(al_get(mc, "fns")), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(fn), mc); });
@@ -2408,13 +2608,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return xa_be_wasm_info_rvts(info);
       }
     }(),
-    _x_th_58
+    _x_th_61
   );
-  [[maybe_unused]] const auto _x_th_60 = xa_be_wasm_mput("rets", rets, _x_th_59);
-  [[maybe_unused]] const auto _x_th_61 = xa_be_wasm_mput("dm", dm, _x_th_60);
-  [[maybe_unused]] const auto _x_th_62 = xa_be_wasm_mput("flm", flm, _x_th_61);
-  [[maybe_unused]] const auto _x_th_63 = xa_be_wasm_mput("rt-p", rt_p, _x_th_62);
-  [[maybe_unused]] const auto _x_th_64 = xa_be_wasm_mput(
+  [[maybe_unused]] const auto _x_th_63 = xa_be_wasm_mput("rets", rets, _x_th_62);
+  [[maybe_unused]] const auto _x_th_64 = xa_be_wasm_mput("dm", dm, _x_th_63);
+  [[maybe_unused]] const auto _x_th_65 = xa_be_wasm_mput("flm", flm, _x_th_64);
+  [[maybe_unused]] const auto _x_th_66 = xa_be_wasm_mput("rt-p", rt_p, _x_th_65);
+  [[maybe_unused]] const auto _x_th_67 = xa_be_wasm_mput(
     "rslot-m",
     [&]() -> AlVal {
       const auto ng = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard");
@@ -2430,7 +2630,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return nullptr;
       }
     }(),
-    _x_th_63
+    _x_th_66
   );
   return xa_be_wasm_mput(
     "wslot-m",
@@ -2448,7 +2648,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         return nullptr;
       }
     }(),
-    _x_th_64
+    _x_th_67
   );
 }
 
@@ -4548,5 +4748,92 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       )
     )
   );
+}
+
+/// True when any parameter `(name . ty)` in `params` has FFI type string `want`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_params_has_ty_p(auto params, auto want) {
+  if (al_is_null(params)) {
+    return nullptr;
+  } else {
+    const auto p = al_head(params);
+    const auto ty = al_if(al_is_pair(p), [&]() { return al_str(al_tail(p)); }, [&]() { return al_str(p); });
+    if (al_equal(ty, want)) {
+      return true;
+    } else {
+      return xa_be_wasm_params_has_ty_p(al_tail(params), want);
+    }
+  }
+}
+
+/// True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`).
+[[nodiscard]] AlVal xa_be_wasm_exps_has_ty_p(auto exps, auto want) {
+  if (al_is_null(exps)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_wasm_params_has_ty_p(xa_ffi_exp_params(al_head(exps)), want))) {
+    return true;
+  } else {
+    return xa_be_wasm_exps_has_ty_p(al_tail(exps), want);
+  }
+}
+
+/// Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
+[[nodiscard]] AlVal xa_be_wasm_exp_params_at(auto ps, auto si, auto li, auto fx, auto mc, auto acc) {
+  if (al_is_null(ps)) {
+    return acc;
+  } else {
+    const auto ty = al_str(al_tail(al_head(ps)));
+    if (al_equal(ty, "c-bytes")) {
+      const auto push = xa_be_wasm_asm(
+        nullptr,
+        lget(li),
+        op(int64_t{173}),
+        lget(al_fx_add(li, int64_t{1})),
+        op(int64_t{173}),
+        call_fn("rt_ffi_cbytes_to_val", mc)
+      );
+      return xa_be_wasm_exp_params_at(
+        al_tail(ps),
+        al_fx_add(si, int64_t{1}),
+        al_fx_add(li, int64_t{2}),
+        fx,
+        mc,
+        xa_be_wasm_slot_put(si, push, fx, acc)
+      );
+    } else {
+      return xa_be_wasm_exp_params_at(
+        al_tail(ps),
+        al_fx_add(si, int64_t{1}),
+        al_fx_add(li, int64_t{1}),
+        fx,
+        mc,
+        xa_be_wasm_slot_put(
+          si,
+          xa_be_wasm_ffi_in(ty, mc, xa_obj_wasm_local_get(li, nullptr)),
+          fx,
+          acc
+        )
+      );
+    }
+  }
+}
+
+/// Convert each export parameter into a val stored in frame slot i.
+[[nodiscard]] AlVal xa_be_wasm_exp_params(auto ps, auto i, auto fx, auto mc, auto acc) {
+  return xa_be_wasm_exp_params_at(ps, i, i, fx, mc, acc);
+}
+
+/// Wasm valtypes of FFI parameters (`c-bytes` expands to two `i32` params: ptr, len).
+[[nodiscard]] AlVal xa_be_wasm_ffi_pvts(auto ps, auto acc) {
+  if (al_is_null(ps)) {
+    return al_reverse(acc);
+  } else {
+    const auto ty = al_str(al_tail(al_head(ps)));
+    if (al_equal(ty, "c-bytes")) {
+      return xa_be_wasm_ffi_pvts(al_tail(ps), al_cons(int64_t{127}, al_cons(int64_t{127}, acc)));
+    } else {
+      return xa_be_wasm_ffi_pvts(al_tail(ps), al_cons(xa_be_wasm_ffi_vt(ty), acc));
+    }
+  }
 }
 

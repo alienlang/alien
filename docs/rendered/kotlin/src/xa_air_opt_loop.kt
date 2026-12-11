@@ -4574,8 +4574,9 @@ fun xaAirOptLoopPhases(fn: Any?): Any? {
     val f1a = if (nth(2L, p1) > 0L) xaAirOptLFnCore(nth(0L, p1)) else nth(0L, p1)
     val f1b = if (nth(2L, p1) > 0L) xaWordLBceSarFn(f1a) else f1a
     val f1 = if (f1b == f1a) f1a else xaAirOptLFnCore(f1b)
-    val noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
-    val pv = if (noVec != null) listOf(f1, nth(1L, p1), nth(2L, p1)) else xaAirOptLoopVecPhase(f1, nth(1L, p1), nth(2L, p1), 4L)
+    val noVec = (xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec") != null ||
+        xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size") != null)
+    val pv = if (noVec != null) listOf(f1, nth(1L, p1), nth(2L, p1)) else xaAirOptLoopVecPhaseAll(f1, nth(1L, p1), nth(2L, p1), 4L)
     val vd = nth(2L, pv) > nth(2L, p1)
     val f2 = if (vd != null) xaAirOptLFnCore(nth(0L, pv)) else nth(0L, pv)
     val pm = if (vd != null) listOf(f2, nth(1L, pv), nth(2L, pv), null) else xaAirOptLoopPhaseC("mbce", f2, nth(1L, pv), nth(2L, pv), 6L, nth(3L, p1))

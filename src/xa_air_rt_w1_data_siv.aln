@@ -12,8 +12,9 @@
 ;; Static data for AES-256-GCM-SIV and the lazily mapped non-moving SecretSlot table.
 (def xa-air-rt-w1d-siv-data ()
   '(
-    ;; [0]=spinlock, [8]=SecretSlot table (512 KiB), [16]=next gen, [24]=alloc cursor, [32]=GCM cache (64 KiB).
-    (data "rt_d_sslot_hdr" "raw" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    ;; [0]=alloc spinlock, [8]=SecretSlot table (512 KiB), [16]=next gen, [24]=alloc cursor,
+    ;; [32]=sharded GCM/TLS1.3 cache (512 KiB = 16 shards x 16 entries x 2048 B), [40]=active shard bitmask.
+    (data "rt_d_sslot_hdr" "raw" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
     (data "rt_d_sslot_bad" "string" "secret-slot: invalid handle, length, algorithm, or table full\n")
     (data "rt_d_eb_wrong_thr" "string" "ext-bytes: wrong-thread\n")
     (data "rt_d_eb_revoked" "string" "ext-bytes: revoked\n")
@@ -235,9 +236,11 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 4096 slots x 128 B = 524,288 B mapped once lazily via `rt_pal_mmap_anon` (demand-paged,
 ;;; 0 B physical RSS until touched) with best-effort MADV_DONTDUMP (16) and MADV_WIPEONFORK (18).
-;;; Each slot holds: [0] gen (i64, 0=free, >=1=live), [8] len (1..96), [16..111] raw secret bytes.
+;;; Each slot holds: [0] gen (i64, 0=free, >=1=live), [8] len (1..96), [16..111] raw secret bytes,
+;;; [112] per-slot seqlock (even=quiescent, odd=writer active). Readers are 100% lock-free.
 ;;; Handle = (gen << 12) | idx (positive fixnum, 0 <= idx < 4096).
 
+;; Core SecretSlot header, allocator spinlock, per-slot seqlock write helpers, and lazy table allocator.
 (def- xa-air-rt-w1d-sslot-core ()
   '(
     ;; Single owner of `rt_d_sslot_hdr` (AIR data labels are per-routine, so every SecretSlot routine shares this address).
@@ -245,7 +248,7 @@
       (attrs noguard noinline)
       (ret (val->i64 (data "rt_d_sslot_hdr"))))
 
-    ;; Acquire SecretSlot table spinlock (no-op on single-threaded wasm32).
+    ;; Acquire SecretSlot allocator/mmap spinlock (only for slot allocation and lazy table mmap; never on reads/AEAD).
     (routine "rt_w1d_sslot_lock" () -> ()
       (attrs noguard)
       (impl
@@ -257,7 +260,7 @@
                 (if ok (break)))
               (spin-hint))))))
 
-    ;; Release SecretSlot table spinlock.
+    ;; Release SecretSlot allocator/mmap spinlock.
     (routine "rt_w1d_sslot_unlock" () -> ()
       (attrs noguard)
       (impl
@@ -265,7 +268,29 @@
         (portable
           (store-rel i64 (i64->ptr (call "rt_w1d_sslot_hdr")) 0 0))))
 
-    ;; Return the 512 KiB SecretSlot table base pointer (caller holds lock); lazily maps it on first use.
+    ;; Acquire per-slot seqlock writer bit at `sp[112]` (transitions even `s -> s+1`); returns old even `s`.
+    (routine "rt_w1d_sslot_slot_wlock" ((sp ptr)) -> (i64)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret 0))
+        (portable
+          (while (== 1 1)
+            (let ((s i64 (load-acq i64 sp 112)))
+              (if (== (and s 1) 0)
+                (let-mv ((old i64) (ok b1)) (cas i64 sp 112 s (+ s 1))
+                  (if ok (ret s)))))
+            (spin-hint))
+          (ret 0))))
+
+    ;; Release per-slot seqlock writer bit at `sp[112]` (`s -> s+2`, even).
+    (routine "rt_w1d_sslot_slot_wunlock" ((sp ptr) (s i64)) -> ()
+      (attrs noguard)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (store-rel i64 sp 112 (+ s 2)))))
+
+    ;; Return the 512 KiB SecretSlot table base pointer (caller holds allocator lock); lazily maps it on first use.
     (routine "rt_w1d_sslot_table" () -> (i64)
       (attrs noguard)
       (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
@@ -275,9 +300,9 @@
           (if (or (<= m 0) (u> m -4096)) (ret 0))
           (call "rt_pal_madvise" m 524288 16)
           (call "rt_pal_madvise" m 524288 18)
-          (store i64 hdr 8 m)
           (store i64 hdr 16 1)
           (store i64 hdr 24 0)
+          (store-rel i64 hdr 8 m)
           (ret m))))
 
     ;; Allocate a free slot (O(1) amortized via cursor) and copy `n` bytes (`1..96`) from `src`; returns handle or 0.
@@ -292,36 +317,90 @@
           (while (< k 4096)
             (let* ((idx i64 (and (+ cur k) 4095))
                    (sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-              (if (== (load i64 sp 0) 0)
-                (let ((g i64 (load i64 hdr 16)))
-                  (store i64 hdr 16 (+ g 1))
-                  (store i64 hdr 24 (and (+ idx 1) 4095))
-                  (store i64 sp 0 g)
-                  (store i64 sp 8 n)
-                  (memcpy (ptr+ sp 16) (i64->ptr src) n)
-                  (set! h (or (shl g 12) idx))
-                  (set! k 4096))
+              (if (== (load-acq i64 sp 0) 0)
+                (let ((seq i64 (call "rt_w1d_sslot_slot_wlock" sp)))
+                  (if (== (load i64 sp 0) 0)
+                    (let ((g i64 (load i64 hdr 16)))
+                      (store i64 hdr 16 (+ g 1))
+                      (store i64 hdr 24 (and (+ idx 1) 4095))
+                      (store i64 sp 8 n)
+                      (memcpy (ptr+ sp 16) (i64->ptr src) n)
+                      (store-rel i64 sp 0 g)
+                      (call-void "rt_w1d_sslot_slot_wunlock" sp seq)
+                      (set! h (or (shl g 12) idx))
+                      (set! k 4096))
+                    (progn
+                      (call-void "rt_w1d_sslot_slot_wunlock" sp seq)
+                      (set! k (+ k 1)))))
                 (set! k (+ k 1))))))
         (call-void "rt_w1d_sslot_unlock")
         (ret h)))
+  ))
 
-    ;; Copy a live slot's bytes into caller's 96-byte stack buffer `dst` under lock; returns length (1..96) or -1.
+;; Lock-free seqlock SecretSlot readers (`rt_w1d_sslot_meta_len`, `rt_w1d_sslot_read`) with zero atomic writes.
+(def- xa-air-rt-w1d-sslot-read ()
+  '(
+    ;; Lock-free seqlock metadata read of live slot length (`1..96`) or `-1` if invalid/wiped (zero atomic writes).
+    (routine "rt_w1d_sslot_meta_len" ((h i64)) -> (i64)
+      (attrs noguard)
+      (if (<= h 0) (ret -1))
+      (let ((idx i64 (and h 4095)) (gen i64 (shr h 12)))
+        (if (or (>= idx 4096) (<= gen 0)) (ret -1))
+        (let ((tbl i64 (load-acq i64 (i64->ptr (call "rt_w1d_sslot_hdr")) 8)))
+          (if (== tbl 0) (ret -1))
+          (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
+            (impl
+              (wasm32
+                (if (== (load i64 sp 0) gen)
+                  (let ((n i64 (load i64 sp 8)))
+                    (if (and (>= n 1) (<= n 96)) (ret n))))
+                (ret -1))
+              (portable
+                (while (== 1 1)
+                  (let ((s1 i64 (load-acq i64 sp 112)))
+                    (if (!= (and s1 1) 0) (progn (spin-hint) (continue)))
+                    (let ((n i64 -1))
+                      (if (== (load i64 sp 0) gen)
+                        (let ((ln i64 (load i64 sp 8)))
+                          (if (and (>= ln 1) (<= ln 96)) (set! n ln))))
+                      (fence)
+                      (if (== (load-acq i64 sp 112) s1) (ret n)))))
+                (ret -1)))))))
+
+    ;; Lock-free seqlock copy of a live slot's bytes into caller's 96-byte stack buffer `dst`; returns `1..96` or `-1`.
     (routine "rt_w1d_sslot_read" ((h i64) (dst ptr)) -> (i64)
       (attrs noguard)
       (if (<= h 0) (ret -1))
-      (let ((idx i64 (and h 4095)) (gen i64 (shr h 12)) (n i64 -1))
+      (let ((idx i64 (and h 4095)) (gen i64 (shr h 12)))
         (if (or (>= idx 4096) (<= gen 0)) (ret -1))
-        (call-void "rt_w1d_sslot_lock")
-        (let ((tbl i64 (load i64 (i64->ptr (call "rt_w1d_sslot_hdr")) 8)))
-          (if (!= tbl 0)
-            (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-              (if (== (load i64 sp 0) gen)
-                (progn
-                  (set! n (load i64 sp 8))
-                  (if (and (>= n 1) (<= n 96)) (memcpy dst (ptr+ sp 16) n) (set! n -1)))))))
-        (call-void "rt_w1d_sslot_unlock")
-        (ret n)))
+        (let ((tbl i64 (load-acq i64 (i64->ptr (call "rt_w1d_sslot_hdr")) 8)))
+          (if (== tbl 0) (ret -1))
+          (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
+            (impl
+              (wasm32
+                (if (== (load i64 sp 0) gen)
+                  (let ((n i64 (load i64 sp 8)))
+                    (if (and (>= n 1) (<= n 96))
+                      (progn (memcpy dst (ptr+ sp 16) n) (ret n)))))
+                (ret -1))
+              (portable
+                (while (== 1 1)
+                  (let ((s1 i64 (load-acq i64 sp 112)))
+                    (if (!= (and s1 1) 0) (progn (spin-hint) (continue)))
+                    (let ((n i64 -1))
+                      (if (== (load i64 sp 0) gen)
+                        (let ((ln i64 (load i64 sp 8)))
+                          (if (and (>= ln 1) (<= ln 96))
+                            (progn (memcpy dst (ptr+ sp 16) ln) (set! n ln)))))
+                      (fence)
+                      (if (== (load-acq i64 sp 112) s1) (ret n))
+                      (call-void "rt_w1d_aead_zero_buf" dst 96))))
+                (ret -1)))))))
+  ))
 
+;; Raw-pointer HMAC helper for SecretSlot SHA-256/384/512 (isolated shard for Phase 0 function caps).
+(def- xa-air-rt-w1d-sslot-hmac-core ()
+  '(
     ;; Raw-pointer HMAC for alg 1 (SHA-256 -> 32 B), 2 (SHA-384 -> 48 B), 3 (SHA-512 -> 64 B); wipes all stack pads.
     (routine "rt_w1d_sslot_hmac_raw" ((alg i64) (kp i64) (klen i64) (mp i64) (mlen i64) (op i64)) -> (i64)
       (attrs noguard)
@@ -392,38 +471,19 @@
               (if (== h 0) (progn (call-void "rt_fatal_str" (data "rt_d_sslot_bad")) (ret (nil))))
               (ret (fix-word (shl h 3))))))))
 
-    ;; `(secret-slot-len h)` -> fixnum byte length (traps if wiped/invalid; reads metadata only, zero secret copy).
+    ;; `(secret-slot-len h)` -> fixnum byte length (traps if wiped/invalid; lock-free metadata read, zero secret copy).
     (routine "rt_b_secret_slot_len" ((hv val)) -> (val)
       (let ((wh i64 (val->i64 hv)))
         (if (!= (and wh 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
-        (let* ((h i64 (sar wh 3)) (idx i64 (and h 4095)) (gen i64 (shr h 12)) (n i64 -1))
-          (if (and (> h 0) (< idx 4096) (> gen 0))
-            (progn
-              (call-void "rt_w1d_sslot_lock")
-              (let ((tbl i64 (load i64 (i64->ptr (call "rt_w1d_sslot_hdr")) 8)))
-                (if (!= tbl 0)
-                  (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-                    (if (== (load i64 sp 0) gen) (set! n (load i64 sp 8))))))
-              (call-void "rt_w1d_sslot_unlock")))
+        (let ((n i64 (call "rt_w1d_sslot_meta_len" (sar wh 3))))
           (if (or (< n 1) (> n 96)) (progn (call-void "rt_fatal_str" (data "rt_d_sslot_bad")) (ret (nil))))
           (ret (fix-word (shl n 3))))))
 
-    ;; `(secret-slot-live-p h)` -> bool (`t` if h is a currently live non-wiped SecretSlot, `nil` otherwise; never traps on wiped/invalid handles).
+    ;; `(secret-slot-live-p h)` -> bool (`t` if h is a currently live non-wiped SecretSlot, `nil` otherwise; lock-free).
     (routine "rt_b_secret_slot_live_p" ((hv val)) -> (val)
       (let ((wh i64 (val->i64 hv)))
         (if (!= (and wh 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
-        (let* ((h i64 (sar wh 3)) (idx i64 (and h 4095)) (gen i64 (shr h 12)) (live i64 0))
-          (if (and (> h 0) (< idx 4096) (> gen 0))
-            (progn
-              (call-void "rt_w1d_sslot_lock")
-              (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
-                     (tbl i64 (load i64 hdr 8)))
-                (if (!= tbl 0)
-                  (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-                    (if (and (== (load i64 sp 0) gen) (> (load i64 sp 8) 0))
-                      (set! live 1)))))
-              (call-void "rt_w1d_sslot_unlock")))
-          (if (== live 1) (ret (true)) (ret (nil))))))
+        (if (> (call "rt_w1d_sslot_meta_len" (sar wh 3)) 0) (ret (true)) (ret (nil)))))
 
     ;; `(secret-slot-slice h off n)` -> new SecretSlot holding locked bytes `slot[h][off .. off+n)` (`1 <= n <= 96`, zero GC copy).
     (routine "rt_b_secret_slot_slice" ((hv val) (offv val) (nv val)) -> (val)
@@ -461,42 +521,103 @@
             (ret (fix-word (shl nh 3)))))))
 
     ;; `(secret-slot-wipe! h)` -> bool (`t` if wiped, `nil` if already wiped/invalid; DSE-immune store-rel+fence wipe).
-    ;; Also invalidates and wipes any matching pre-expanded AES-GCM cache entry under the same spinlock.
+    ;; Uses per-slot seqlock + per-entry cache locks across active shards (zero global spinlock).
     (routine "rt_b_secret_slot_wipe" ((hv val)) -> (val)
       (let ((wh i64 (val->i64 hv)))
         (if (!= (and wh 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
         (let* ((h i64 (sar wh 3)) (idx i64 (and h 4095)) (gen i64 (shr h 12)) (wiped i64 0))
           (if (and (> h 0) (< idx 4096) (> gen 0))
-            (progn
-              (call-void "rt_w1d_sslot_lock")
-              (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
-                     (tbl i64 (load i64 hdr 8)))
-                (if (!= tbl 0)
-                  (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-                    (if (== (load i64 sp 0) gen)
-                      (progn
-                        (call-void "rt_w1d_aead_zero_buf" (ptr+ sp 16) 96)
-                        (store-rel i64 sp 8 0)
-                        (store-rel i64 sp 0 0)
-                        (fence)
-                        (set! wiped 1)))))
-                (let ((ctbl i64 (load i64 hdr 32)))
-                  (if (!= ctbl 0)
-                    (let ((k i64 0))
-                      (while (< k 4)
-                        (let ((ep ptr (i64->ptr (+ ctbl (shl (and (+ h k) 31) 11)))))
-                          (if (== (load i64 ep 0) h)
-                            (progn
-                              (store-rel i64 ep 0 0)
-                              (store-rel i64 ep 16 0)
-                              (if (== (load i64 ep 32) 0)
-                                (progn (call-void "rt_w1d_aead_zero_buf" ep 2048) (fence))))))
-                        (set! k (+ k 1)))))))
-              (call-void "rt_w1d_sslot_unlock")))
+            (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
+                   (tbl i64 (load-acq i64 hdr 8)))
+              (if (!= tbl 0)
+                (let* ((sp ptr (i64->ptr (+ tbl (shl idx 7))))
+                       (seq i64 (call "rt_w1d_sslot_slot_wlock" sp)))
+                  (if (== (load i64 sp 0) gen)
+                    (progn
+                      (call-void "rt_w1d_aead_zero_buf" (ptr+ sp 16) 96)
+                      (store-rel i64 sp 8 0)
+                      (store-rel i64 sp 0 0)
+                      (fence)
+                      (set! wiped 1)))
+                  (call-void "rt_w1d_sslot_slot_wunlock" sp seq)))
+              (let ((ctbl i64 (load-acq i64 hdr 32))
+                    (smask i64 (load-acq i64 hdr 40)))
+                (if (and (!= ctbl 0) (!= smask 0))
+                  (let ((sh i64 0))
+                    (while (< sh 16)
+                      (if (!= (and smask (shl 1 sh)) 0)
+                        (let ((sbase i64 (+ ctbl (shl sh 15))) (k i64 0))
+                          (while (< k 4)
+                            (let ((ep ptr (i64->ptr (+ sbase (shl (and (+ h k) 15) 11)))))
+                              (call-void "rt_w1d_sslot_ent_lock" ep)
+                              (if (== (load i64 ep 0) h)
+                                (progn
+                                  (store-rel i64 ep 0 0)
+                                  (store-rel i64 ep 16 0)
+                                  (if (== (load i64 ep 32) 0)
+                                    (call-void "rt_w1d_sslot_ent_zero" ep))))
+                              (call-void "rt_w1d_sslot_ent_unlock" ep))
+                            (set! k (+ k 1)))))
+                      (set! sh (+ sh 1))))))))
           (if (== wiped 1) (ret (true)) (ret (nil))))))
   ))
 
-;; Pre-expanded MADV_DONTDUMP | MADV_WIPEONFORK AES-GCM cache (32 x 2048 B = 64 KiB) + exact byte-length DSE-immune wipe.
+;; Per-entry lock/zero/shard helpers for the 16-shard MADV_DONTDUMP | MADV_WIPEONFORK AES-GCM/TLS1.3 cache.
+(def- xa-air-rt-w1d-sslot-gcm-sync ()
+  '(
+    ;; Thread-local shard index `0..15` derived from TC base address (0 on single-threaded wasm32).
+    (routine "rt_w1d_sslot_shard" () -> (i64)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret 0))
+        (portable
+          (let ((b i64 (tc-load base)))
+            (ret (and (+ (shr b 14) (shr b 18)) 15))))))
+
+    ;; Publish shard bit `sh` (`0..15`) into `hdr[40]` once per thread lifetime so `wipe!` scans only touched shards.
+    (routine "rt_w1d_sslot_mark_shard" ((sh i64)) -> ()
+      (attrs noguard)
+      (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
+             (bit i64 (shl 1 sh)))
+        (if (!= (and (load-acq i64 hdr 40) bit) 0) (ret))
+        (impl
+          (wasm32 (store i64 hdr 40 (or (load i64 hdr 40) bit)))
+          (portable
+            (while (== 1 1)
+              (let ((cur i64 (load-acq i64 hdr 40)))
+                (if (!= (and cur bit) 0) (break))
+                (let-mv ((old i64) (ok b1)) (cas i64 hdr 40 cur (or cur bit))
+                  (if ok (progn (fence) (break)))))
+              (spin-hint))))))
+
+    ;; Acquire per-cache-entry spinlock at `e[56]` (unused by x64/AArch64 HW AES-GCM schedules, which start at `e[64]`).
+    (routine "rt_w1d_sslot_ent_lock" ((e ptr)) -> ()
+      (attrs noguard)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (while (== 1 1)
+            (let-mv ((old i64) (ok b1)) (cas i64 e 56 0 1)
+              (if ok (break)))
+            (spin-hint)))))
+
+    ;; Release per-cache-entry spinlock at `e[56]`.
+    (routine "rt_w1d_sslot_ent_unlock" ((e ptr)) -> ()
+      (attrs noguard)
+      (impl
+        (wasm32 (ret))
+        (portable
+          (store-rel i64 e 56 0))))
+
+    ;; DSE-immune zero wipe of a locked cache entry `e[0..55]` and `e[64..2047]` without clobbering lock word `e[56]`.
+    (routine "rt_w1d_sslot_ent_zero" ((e ptr)) -> ()
+      (attrs noguard)
+      (call-void "rt_w1d_aead_zero_buf" e 56)
+      (call-void "rt_w1d_aead_zero_buf" (ptr+ e 64) 1984)
+      (fence))
+  ))
+
+;; Pre-expanded 16-shard MADV_DONTDUMP | MADV_WIPEONFORK AES-GCM cache table + release + exact byte-length wipe.
 (def- xa-air-rt-w1d-sslot-gcm-cache ()
   '(
     ;; 1 on x86-64-linux where rt_aead_aes{128,256}_gcm_hw supports ctx[88]/ctx[96] cache entries, else 0.
@@ -516,82 +637,104 @@
             (set! i (+ i 1))))
         (fence)))
 
-    ;; Lazily map the 64 KiB (32 x 2048 B) MADV_DONTDUMP | MADV_WIPEONFORK AES-GCM cache table (caller holds lock).
+    ;; Lazily map the 512 KiB (16 shards x 16 x 2048 B, demand-paged) AES-GCM/TLS1.3 cache table; lock-free fast path.
     (routine "rt_w1d_sslot_gcm_table" () -> (i64)
       (attrs noguard)
       (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
-             (ctbl i64 (load i64 hdr 32)))
+             (ctbl i64 (load-acq i64 hdr 32)))
         (if (!= ctbl 0) (ret ctbl))
-        (let ((m i64 (call "rt_pal_mmap_anon" 65536)))
-          (if (or (<= m 0) (u> m -4096)) (ret 0))
-          (call "rt_pal_madvise" m 65536 16)
-          (call "rt_pal_madvise" m 65536 18)
-          (store i64 hdr 32 m)
-          (ret m))))
-
-    ;; Validate live SecretSlot `h` for AES-GCM `alg` (1 or 2) and acquire a cache entry (HIT=2, MISS=1, uncached=0)
-    ;; in one spinlock acquisition. Writes `(entry_ptr, mode)` into `info[0..15]`; copies raw key to `kbuf` unless HIT.
-    (routine "rt_w1d_sslot_gcm_acquire" ((h i64) (alg i64) (fl i64) (kbuf ptr) (info ptr)) -> (i64)
-      (attrs noguard)
-      (store i64 info 0 0) (store i64 info 8 0)
-      (if (<= h 0) (ret -1))
-      (let ((idx i64 (and h 4095)) (gen i64 (shr h 12)) (wantk i64 (if (== alg 1) 16 32)) (ok i64 -1))
-        (if (or (>= idx 4096) (<= gen 0)) (ret -1))
         (call-void "rt_w1d_sslot_lock")
-        (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
-               (tbl i64 (load i64 hdr 8)))
-          (if (!= tbl 0)
-            (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-              (if (and (== (load i64 sp 0) gen) (== (load i64 sp 8) wantk))
-                (progn
-                  (set! ok wantk)
-                  (let ((handled i64 0))
-                    (if (and (!= (call "rt_w1d_sslot_gcm_has_cache") 0) (!= (and fl 2) 0))
-                      (let ((ctbl i64 (call "rt_w1d_sslot_gcm_table")))
-                        (if (!= ctbl 0)
-                          (let ((k i64 0) (free_ep i64 0) (evict_ep i64 0))
-                            (while (< k 4)
-                              (let* ((ep i64 (+ ctbl (shl (and (+ h k) 31) 11)))
-                                     (e ptr (i64->ptr ep))
-                                     (eh i64 (load i64 e 0)))
-                                (if (and (== eh h) (== (load i64 e 8) alg) (== (load i64 e 24) fl))
-                                  (let ((st i64 (load i64 e 16)))
-                                    (if (== st 2)
-                                      (progn
-                                        (store i64 e 32 (+ (load i64 e 32) 1))
-                                        (store i64 info 0 ep) (store i64 info 8 2)
-                                        (set! handled 1) (set! k 4))
-                                      (if (== st 1) (progn (set! handled 2) (set! k 4)))))
-                                  (if (== (load i64 e 32) 0)
-                                    (if (and (== eh 0) (== free_ep 0)) (set! free_ep ep)
-                                      (if (== evict_ep 0) (set! evict_ep ep))))))
-                              (set! k (+ k 1)))
-                            (if (== handled 0)
-                              (let ((tgt i64 (if (!= free_ep 0) free_ep evict_ep)))
-                                (if (!= tgt 0)
-                                  (let ((te ptr (i64->ptr tgt)))
-                                    (if (!= (load i64 te 16) 0) (call-void "rt_w1d_aead_zero_buf" (ptr+ te 40) 2008))
-                                    (store i64 te 0 h) (store i64 te 8 alg) (store i64 te 16 1)
-                                    (store i64 te 24 fl) (store i64 te 32 1)
-                                    (memcpy kbuf (ptr+ sp 16) wantk)
-                                    (store i64 info 0 tgt) (store i64 info 8 1)
-                                    (set! handled 1)))))))))
-                    (if (!= handled 1) (memcpy kbuf (ptr+ sp 16) wantk))))))))
-        (call-void "rt_w1d_sslot_unlock")
-        (ret ok)))
+        (let ((c2 i64 (load i64 hdr 32)))
+          (if (!= c2 0) (progn (call-void "rt_w1d_sslot_unlock") (ret c2)))
+          (let ((m i64 (call "rt_pal_mmap_anon" 524288)))
+            (if (or (<= m 0) (u> m -4096)) (progn (call-void "rt_w1d_sslot_unlock") (ret 0)))
+            (call "rt_pal_madvise" m 524288 16)
+            (call "rt_pal_madvise" m 524288 18)
+            (store-rel i64 hdr 32 m)
+            (call-void "rt_w1d_sslot_unlock")
+            (ret m)))))
 
-    ;; Release an acquired AES-GCM cache entry; publishes state=2 on MISS, or wipes all 2048 B if wiped while in-flight.
+    ;; Release an acquired AES-GCM/TLS1.3 cache entry under its per-entry lock; wipes all secret bytes if wiped while live.
     (routine "rt_w1d_sslot_gcm_release" ((ep i64) (mode i64)) -> ()
       (attrs noguard)
       (if (== ep 0) (ret))
-      (call-void "rt_w1d_sslot_lock")
-      (let* ((e ptr (i64->ptr ep))
-             (u i64 (- (load i64 e 32) 1)))
-        (store i64 e 32 u)
-        (if (== (load i64 e 0) 0)
-          (if (== u 0) (progn (call-void "rt_w1d_aead_zero_buf" e 2048) (fence)))
-          (if (== mode 1) (store-rel i64 e 16 2))))
-      (call-void "rt_w1d_sslot_unlock"))
+      (let ((e ptr (i64->ptr ep)))
+        (call-void "rt_w1d_sslot_ent_lock" e)
+        (let ((u i64 (- (load i64 e 32) 1)))
+          (store i64 e 32 u)
+          (if (== (load i64 e 0) 0)
+            (if (== u 0) (call-void "rt_w1d_sslot_ent_zero" e))
+            (if (== mode 1) (store-rel i64 e 16 2))))
+        (call-void "rt_w1d_sslot_ent_unlock" e)))
+  ))
+
+;; Sharded zero-global-lock AES-GCM cache acquisition (`rt_w1d_sslot_gcm_acquire`).
+(def- xa-air-rt-w1d-sslot-gcm-acq ()
+  '(
+    ;; Validate live SecretSlot `h` for AES-GCM `alg` (1 or 2) and acquire a thread-sharded cache entry (HIT=2, MISS=1,
+    ;; uncached=0) with zero global spinlock. Writes `(entry_ptr, mode)` into `info[0..15]`; copies raw key unless HIT.
+    (routine "rt_w1d_sslot_gcm_acquire" ((h i64) (alg i64) (fl i64) (kbuf ptr) (info ptr)) -> (i64)
+      (attrs noguard)
+      (store i64 info 0 0) (store i64 info 8 0)
+      (let ((wantk i64 (if (== alg 1) 16 32)))
+        (if (!= (call "rt_w1d_sslot_meta_len" h) wantk) (ret -1))
+        (let* ((idx i64 (and h 4095)) (gen i64 (shr h 12))
+               (hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
+               (tbl i64 (load-acq i64 hdr 8)))
+          (if (== tbl 0) (ret -1))
+          (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
+            (if (and (!= (call "rt_w1d_sslot_gcm_has_cache") 0) (!= (and fl 2) 0))
+              (let ((ctbl i64 (call "rt_w1d_sslot_gcm_table")))
+                (if (!= ctbl 0)
+                  (let* ((sh i64 (call "rt_w1d_sslot_shard"))
+                         (sbase i64 (+ ctbl (shl sh 15)))
+                         (k i64 0))
+                    (while (< k 4)
+                      (let* ((ep i64 (+ sbase (shl (and (+ h k) 15) 11)))
+                             (e ptr (i64->ptr ep)))
+                        (if (and (== (load-acq i64 e 0) h)
+                                 (and (== (load i64 e 8) alg)
+                                      (and (== (load i64 e 24) fl) (== (load-acq i64 e 16) 2))))
+                          (progn
+                            (call-void "rt_w1d_sslot_ent_lock" e)
+                            (if (and (== (load i64 e 0) h)
+                                     (and (== (load i64 e 8) alg)
+                                          (and (== (load i64 e 24) fl) (== (load i64 e 16) 2))))
+                              (if (== (load-acq i64 sp 0) gen)
+                                (progn
+                                  (store i64 e 32 (+ (load i64 e 32) 1))
+                                  (call-void "rt_w1d_sslot_ent_unlock" e)
+                                  (store i64 info 0 ep) (store i64 info 8 2)
+                                  (ret wantk))
+                                (progn (call-void "rt_w1d_sslot_ent_unlock" e) (ret -1))))
+                            (call-void "rt_w1d_sslot_ent_unlock" e))))
+                      (set! k (+ k 1)))
+                    (call-void "rt_w1d_sslot_mark_shard" sh)
+                    (set! k 0)
+                    (while (< k 4)
+                      (let* ((ep i64 (+ sbase (shl (and (+ h k) 15) 11)))
+                             (e ptr (i64->ptr ep)))
+                        (if (== (load-acq i64 e 32) 0)
+                          (progn
+                            (call-void "rt_w1d_sslot_ent_lock" e)
+                            (if (== (load i64 e 32) 0)
+                              (let ((got i64 (call "rt_w1d_sslot_read" h kbuf)))
+                                (if (and (== got wantk) (== (load-acq i64 sp 0) gen))
+                                  (progn
+                                    (if (!= (load i64 e 16) 0) (call-void "rt_w1d_sslot_ent_zero" e))
+                                    (store i64 e 8 alg) (store i64 e 24 fl) (store i64 e 32 1)
+                                    (store-rel i64 e 16 1) (store-rel i64 e 0 h)
+                                    (call-void "rt_w1d_sslot_ent_unlock" e)
+                                    (store i64 info 0 ep) (store i64 info 8 1)
+                                    (ret wantk))
+                                  (progn
+                                    (call-void "rt_w1d_aead_zero_buf" kbuf 32)
+                                    (call-void "rt_w1d_sslot_ent_unlock" e)
+                                    (ret -1)))))
+                            (call-void "rt_w1d_sslot_ent_unlock" e))))
+                      (set! k (+ k 1)))))))
+            (let ((got i64 (call "rt_w1d_sslot_read" h kbuf)))
+              (if (== got wantk) (ret wantk) (progn (call-void "rt_w1d_aead_zero_buf" kbuf 32) (ret -1))))))))
   ))
 
 ;; Shared zero-GC AEAD executor for SecretSlot (algs 1..4) and both str-returning and FBIP u8-vec-into entrypoints.
@@ -795,64 +938,85 @@
         (call-void "rt_w1d_aead_zero_buf" obuf 64)))
 
     ;; Validate live paired traffic-secret SecretSlot `h` for TLS 1.3 `suite` (1..3) and `dir` (0=TX, 1=RX), and acquire
-    ;; a 2048 B MADV_DONTDUMP cache entry (HIT=2: loads cached iv12 + raw key when gcm_hw==0; MISS=1 / uncached=0: copies
-    ;; traffic secret into `sbuf`). Atomically invalidated and zeroed by `secret-slot-wipe! h`.
+    ;; a thread-sharded 2048 B cache entry (HIT=2, MISS=1, uncached=0) with zero global spinlock.
     (routine "rt_w1d_sslot_tls13_acquire" ((h i64) (suite i64) (dir i64) (fl i64)
                                            (sbuf ptr) (ivout ptr) (kbuf ptr) (info ptr)) -> (i64)
       (attrs noguard)
       (store i64 info 0 0) (store i64 info 8 0)
-      (if (<= h 0) (ret -1))
-      (let* ((idx i64 (and h 4095)) (gen i64 (shr h 12))
-             (hl i64 (if (== suite 2) 48 32)) (wantp i64 (shl hl 1)) (kl i64 (if (== suite 1) 16 32))
+      (let* ((hl i64 (if (== suite 2) 48 32)) (wantp i64 (shl hl 1)) (kl i64 (if (== suite 1) 16 32))
              (calg i64 (+ (if (== dir 0) 10 20) suite))
-             (soff i64 (+ 16 (if (== dir 0) 0 hl)))
+             (soff i64 (if (== dir 0) 0 hl))
              (gcm_hw i64 (if (and (or (== suite 1) (== suite 2))
-                                  (and (!= (call "rt_w1d_sslot_gcm_has_cache") 0) (!= (and fl 2) 0))) 1 0))
-             (ok i64 -1))
-        (if (or (>= idx 4096) (<= gen 0)) (ret -1))
-        (call-void "rt_w1d_sslot_lock")
-        (let* ((hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
-               (tbl i64 (load i64 hdr 8)))
-          (if (!= tbl 0)
-            (let ((sp ptr (i64->ptr (+ tbl (shl idx 7)))))
-              (if (and (== (load i64 sp 0) gen) (== (load i64 sp 8) wantp))
-                (progn
-                  (set! ok hl)
-                  (let ((handled i64 0) (ctbl i64 (call "rt_w1d_sslot_gcm_table")))
-                    (if (!= ctbl 0)
-                      (let ((k i64 0) (free_ep i64 0) (evict_oth i64 0) (evict_same i64 0))
-                        (while (< k 4)
-                          (let* ((ep i64 (+ ctbl (shl (and (+ h k) 31) 11)))
-                                 (e ptr (i64->ptr ep))
-                                 (eh i64 (load i64 e 0)))
-                            (if (and (== eh h) (== (load i64 e 8) calg) (== (load i64 e 24) fl))
-                              (let ((st i64 (load i64 e 16)))
-                                (if (== st 2)
+                                  (and (!= (call "rt_w1d_sslot_gcm_has_cache") 0) (!= (and fl 2) 0))) 1 0)))
+        (if (!= (call "rt_w1d_sslot_meta_len" h) wantp) (ret -1))
+        (let* ((idx i64 (and h 4095)) (gen i64 (shr h 12))
+               (hdr ptr (i64->ptr (call "rt_w1d_sslot_hdr")))
+               (tbl i64 (load-acq i64 hdr 8)))
+          (if (== tbl 0) (ret -1))
+          (let ((sp ptr (i64->ptr (+ tbl (shl idx 7))))
+                (ctbl i64 (call "rt_w1d_sslot_gcm_table")))
+            (if (!= ctbl 0)
+              (let* ((sh i64 (call "rt_w1d_sslot_shard"))
+                     (sbase i64 (+ ctbl (shl sh 15)))
+                     (k i64 0))
+                (while (< k 4)
+                  (let* ((ep i64 (+ sbase (shl (and (+ h k) 15) 11)))
+                         (e ptr (i64->ptr ep)))
+                    (if (and (== (load-acq i64 e 0) h)
+                             (and (== (load i64 e 8) calg)
+                                  (and (== (load i64 e 24) fl) (== (load-acq i64 e 16) 2))))
+                      (progn
+                        (call-void "rt_w1d_sslot_ent_lock" e)
+                        (if (and (== (load i64 e 0) h)
+                                 (and (== (load i64 e 8) calg)
+                                      (and (== (load i64 e 24) fl) (== (load i64 e 16) 2))))
+                          (if (== (load-acq i64 sp 0) gen)
+                            (progn
+                              (store i64 e 32 (+ (load i64 e 32) 1))
+                              (memcpy ivout (ptr+ e 40) 12)
+                              (if (== gcm_hw 0) (memcpy kbuf (ptr+ e 64) kl))
+                              (call-void "rt_w1d_sslot_ent_unlock" e)
+                              (store i64 info 0 ep) (store i64 info 8 2)
+                              (ret hl))
+                            (progn (call-void "rt_w1d_sslot_ent_unlock" e) (ret -1))))
+                        (call-void "rt_w1d_sslot_ent_unlock" e))))
+                  (set! k (+ k 1)))
+                (call-void "rt_w1d_sslot_mark_shard" sh)
+                (let ((pass i64 0) (full ptr (alloca 96)))
+                  (while (< pass 2)
+                    (set! k 0)
+                    (while (< k 4)
+                      (let* ((ep i64 (+ sbase (shl (and (+ h k) 15) 11)))
+                             (e ptr (i64->ptr ep))
+                             (eh0 i64 (load-acq i64 e 0)))
+                        (if (and (== (load-acq i64 e 32) 0)
+                                 (or (!= pass 0) (or (== eh0 0) (!= eh0 h))))
+                          (progn
+                            (call-void "rt_w1d_sslot_ent_lock" e)
+                            (if (== (load i64 e 32) 0)
+                              (let ((got i64 (call "rt_w1d_sslot_read" h full)))
+                                (if (and (== got wantp) (== (load-acq i64 sp 0) gen))
                                   (progn
-                                    (store i64 e 32 (+ (load i64 e 32) 1))
-                                    (memcpy ivout (ptr+ e 40) 12)
-                                    (if (== gcm_hw 0) (memcpy kbuf (ptr+ e 64) kl))
-                                    (store i64 info 0 ep) (store i64 info 8 2)
-                                    (set! handled 1) (set! k 4))
-                                  (if (== st 1) (progn (set! handled 2) (set! k 4)))))
-                              (if (== (load i64 e 32) 0)
-                                (if (and (== eh 0) (== free_ep 0)) (set! free_ep ep)
-                                  (if (and (!= eh h) (== evict_oth 0)) (set! evict_oth ep)
-                                    (if (== evict_same 0) (set! evict_same ep)))))))
-                          (set! k (+ k 1)))
-                        (if (== handled 0)
-                          (let ((tgt i64 (if (!= free_ep 0) free_ep (if (!= evict_oth 0) evict_oth evict_same))))
-                            (if (!= tgt 0)
-                              (let ((te ptr (i64->ptr tgt)))
-                                (if (!= (load i64 te 16) 0) (call-void "rt_w1d_aead_zero_buf" (ptr+ te 40) 2008))
-                                (store i64 te 0 h) (store i64 te 8 calg) (store i64 te 16 1)
-                                (store i64 te 24 fl) (store i64 te 32 1)
-                                (memcpy sbuf (ptr+ sp soff) hl)
-                                (store i64 info 0 tgt) (store i64 info 8 1)
-                                (set! handled 1)))))))
-                    (if (!= handled 1) (memcpy sbuf (ptr+ sp soff) hl))))))))
-        (call-void "rt_w1d_sslot_unlock")
-        (ret ok)))
+                                    (if (!= (load i64 e 16) 0) (call-void "rt_w1d_sslot_ent_zero" e))
+                                    (store i64 e 8 calg) (store i64 e 24 fl) (store i64 e 32 1)
+                                    (store-rel i64 e 16 1) (store-rel i64 e 0 h)
+                                    (memcpy sbuf (ptr+ full soff) hl)
+                                    (call-void "rt_w1d_aead_zero_buf" full 96)
+                                    (call-void "rt_w1d_sslot_ent_unlock" e)
+                                    (store i64 info 0 ep) (store i64 info 8 1)
+                                    (ret hl))
+                                  (progn
+                                    (call-void "rt_w1d_aead_zero_buf" full 96)
+                                    (call-void "rt_w1d_sslot_ent_unlock" e)
+                                    (ret -1)))))
+                            (call-void "rt_w1d_sslot_ent_unlock" e))))
+                      (set! k (+ k 1)))
+                    (set! pass (+ pass 1))))))
+            (let* ((full ptr (alloca 96))
+                   (got i64 (call "rt_w1d_sslot_read" h full)))
+              (if (== got wantp)
+                (progn (memcpy sbuf (ptr+ full soff) hl) (call-void "rt_w1d_aead_zero_buf" full 96) (ret hl))
+                (progn (call-void "rt_w1d_aead_zero_buf" full 96) (ret -1))))))))
   ))
 
 ;; Cached RFC 8446 TLS 1.3 record AEAD executor and `secret-slot-tls13-{seal,open}` builtin entrypoints.
@@ -883,8 +1047,8 @@
                   (if (== gcm_hw 0) (memcpy (ptr+ ce 64) kbuf kl))))))
           ;; Build 12-byte RFC 8446 §5.3 nonce = iv XOR (0^4 || u64_be(seq)) with 4-byte aligned accesses.
           (store i32 nonce 0 (load i32 ivbuf 0))
-          (store i32 nonce 4 (xor (load i32 ivbuf 4) (bswap32 (trunc i32 (shr seq 32)))))
-          (store i32 nonce 8 (xor (load i32 ivbuf 8) (bswap32 (trunc i32 seq))))
+          (store i32 nonce 4 (trunc i32 (xor (load i32 ivbuf 4) (bswap32 (trunc i32 (shr seq 32))))))
+          (store i32 nonce 8 (trunc i32 (xor (load i32 ivbuf 8) (bswap32 (trunc i32 seq)))))
           (let ((e_ip i64 ip) (e_plen i64 plen) (e_tail i64 0))
             (if (!= tail_ict 0)
               (if (== gcm_hw 1)
@@ -1106,7 +1270,7 @@
           (if (!= (and (call "rt_w1d_aead_hw_flags") 2) 0)
             (let ((ctx ptr (alloca 24)))
               (store i64 ctx 0 (ptr->i64 kbuf)) (store i64 ctx 8 bp) (store i64 ctx 16 op)
-              (if (== (call "rt_aead_aes128_ecb_hw" (ptr->i64 ctx)) 1) (set! done 1))))
+              (if (== (call "rt_aead_aes128_ecb_hw" (ptr->i64 ctx)) 0) (set! done 1))))
           (if (== done 0)
             (let ((rk ptr (alloca 176)))
               (call-void "rt_w1d_aes128_expand_sw" (ptr->i64 kbuf) rk)
@@ -2336,8 +2500,8 @@
               (set! k (+ k 1)))
             (if (!= chk_cos 0)
               (if (== dim 1)
-                (if (!= n2 (f 1.0)) (ret 0))
-                (if (or (!= n2 n2) (< n2 (f 0.999999)) (> n2 (f 1.000001))) (ret 0)))))
+                (if (f!= n2 (f 1.0)) (ret 0))
+                (if (or (f!= n2 n2) (f< n2 (f 0.999999)) (f> n2 (f 1.000001))) (ret 0)))))
           (set! u (+ u 1)))
         (ret 1)))
   ))
@@ -2400,10 +2564,10 @@
                     (set! k (+ k 1)))
                   (if (!= chk_cos 0)
                     (let ((eps f64 (fadd (f 1.0e-9) (fmul (i64->f64 dim) (f 1.0e-13)))))
-                      (if (or (!= n2 n2) (< n2 (fsub (f 0.999999) eps)) (> n2 (fadd (f 1.000001) eps))) (ret 0))
-                      (if (or (< n2 (fadd (f 0.999999) eps)) (> n2 (fsub (f 1.000001) eps)))
+                      (if (or (f!= n2 n2) (f< n2 (fsub (f 0.999999) eps)) (f> n2 (fadd (f 1.000001) eps))) (ret 0))
+                      (if (or (f< n2 (fadd (f 0.999999) eps)) (f> n2 (fsub (f 1.000001) eps)))
                         (let ((en2 f64 (call "rt_w1d_f32_row_norm2_exact" row_addr dim)))
-                          (if (or (!= en2 en2) (< en2 (f 0.999999)) (> en2 (f 1.000001))) (ret 0)))))))
+                          (if (or (f!= en2 en2) (f< en2 (f 0.999999)) (f> en2 (f 1.000001))) (ret 0)))))))
                 (set! u (+ u 1)))
               (ret 1))))
         (aarch64
@@ -2448,10 +2612,10 @@
                   (set! k (+ k 1)))
                 (if (!= chk_cos 0)
                   (let ((eps f64 (fadd (f 1.0e-9) (fmul (i64->f64 dim) (f 1.0e-13)))))
-                    (if (or (!= n2 n2) (< n2 (fsub (f 0.999999) eps)) (> n2 (fadd (f 1.000001) eps))) (ret 0))
-                    (if (or (< n2 (fadd (f 0.999999) eps)) (> n2 (fsub (f 1.000001) eps)))
+                    (if (or (f!= n2 n2) (f< n2 (fsub (f 0.999999) eps)) (f> n2 (fadd (f 1.000001) eps))) (ret 0))
+                    (if (or (f< n2 (fadd (f 0.999999) eps)) (f> n2 (fsub (f 1.000001) eps)))
                       (let ((en2 f64 (call "rt_w1d_f32_row_norm2_exact" row_addr dim)))
-                        (if (or (!= en2 en2) (< en2 (f 0.999999)) (> en2 (f 1.000001))) (ret 0)))))))
+                        (if (or (f!= en2 en2) (f< en2 (f 0.999999)) (f> en2 (f 1.000001))) (ret 0)))))))
               (set! u (+ u 1)))
             (ret 1)))
         (portable
@@ -2813,29 +2977,16 @@
 
 ;; Complete routine list merged into `xa-air-rt-w1d-routines`.
 (def xa-air-rt-w1d-siv-routines ()
-  (xa-append-fast (xa-air-rt-w1d-siv-core)
-    (xa-append-fast (xa-air-rt-w1d-siv-drivers)
-      (xa-append-fast (xa-air-rt-w1d-sslot-core)
-        (xa-append-fast (xa-air-rt-w1d-sslot-builtins)
-          (xa-append-fast (xa-air-rt-w1d-sslot-gcm-cache)
-            (xa-append-fast (xa-air-rt-w1d-sslot-aead)
-              (xa-append-fast (xa-air-rt-w1d-sslot-aead-into)
-                (xa-append-fast (xa-air-rt-w1d-sslot-tls13-core)
-                  (xa-append-fast (xa-air-rt-w1d-sslot-tls13-ops)
-                    (xa-append-fast (xa-air-rt-w1d-sslot-kdf)
-                      (xa-append-fast (xa-air-rt-w1d-keccak-avx512)
-                        (xa-append-fast (xa-air-rt-w1d-ext-bytes-core)
-                          (xa-append-fast (xa-air-rt-w1d-ext-bytes-ops)
-                            (xa-append-fast (xa-air-rt-w1d-ext-bytes-ops-b)
-                              (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-dot-simd)
-                                (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-l2-simd)
-                                  (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-api)
-                                    (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-batch-api)
-                                      (xa-append-fast (xa-air-rt-w1d-f32-dots-seq-x64)
-                                        (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-certify-sc)
-                                          (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-certify-simd)
-                                            (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-certify-api)
-                                              (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-beam-heaps)
-                                                (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-beam-run)
-                                                  (xa-append-fast (xa-air-rt-w1d-ext-bytes-f32-beam-api)
-                                                    (xa-air-rt-w1d-ext-bytes-prescan)))))))))))))))))))))))))))
+  (xa-air-rt-flatten-data
+    (list (xa-air-rt-w1d-siv-core) (xa-air-rt-w1d-siv-drivers) (xa-air-rt-w1d-sslot-core)
+          (xa-air-rt-w1d-sslot-read) (xa-air-rt-w1d-sslot-hmac-core) (xa-air-rt-w1d-sslot-builtins)
+          (xa-air-rt-w1d-sslot-gcm-sync) (xa-air-rt-w1d-sslot-gcm-cache) (xa-air-rt-w1d-sslot-gcm-acq)
+          (xa-air-rt-w1d-sslot-aead) (xa-air-rt-w1d-sslot-aead-into) (xa-air-rt-w1d-sslot-tls13-core)
+          (xa-air-rt-w1d-sslot-tls13-ops) (xa-air-rt-w1d-sslot-kdf) (xa-air-rt-w1d-keccak-avx512)
+          (xa-air-rt-w1d-ext-bytes-core) (xa-air-rt-w1d-ext-bytes-ops) (xa-air-rt-w1d-ext-bytes-ops-b)
+          (xa-air-rt-w1d-ext-bytes-f32-dot-simd) (xa-air-rt-w1d-ext-bytes-f32-l2-simd) (xa-air-rt-w1d-ext-bytes-f32-api)
+          (xa-air-rt-w1d-ext-bytes-f32-batch-api) (xa-air-rt-w1d-f32-dots-seq-x64) (xa-air-rt-w1d-ext-bytes-f32-certify-sc)
+          (xa-air-rt-w1d-ext-bytes-f32-certify-simd) (xa-air-rt-w1d-ext-bytes-f32-certify-api)
+          (xa-air-rt-w1d-ext-bytes-f32-beam-heaps) (xa-air-rt-w1d-ext-bytes-f32-beam-run)
+          (xa-air-rt-w1d-ext-bytes-f32-beam-api) (xa-air-rt-w1d-ext-bytes-prescan))
+    nil))

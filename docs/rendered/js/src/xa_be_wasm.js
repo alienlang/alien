@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 259 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3354,15 +3354,6 @@ function xaBeWasmFfiZero(ty, acc) {
   return xaBeWasmFfiErrVal(ty, 0n, acc);
 }
 
-/** Convert each export parameter into a val stored in frame slot i. */
-function xaBeWasmExpParams(ps, i, fx_2, mc, acc) {
-  if ((ps === null)) {
-    return acc;
-  } else {
-    return xaBeWasmExpParams(tail(ps), al_wrap((i + 1n)), fx_2, mc, xaBeWasmSlotPut(i, xaBeWasmFfiIn(tail(head(ps)), mc, xaObjWasmLocalGet(i, null)), fx_2, acc));
-  }
-}
-
 /** Push frame slots 0..n-1. */
 function xaBeWasmPushSlots(i, n, fx_2, acc) {
   if ((i >= n)) {
@@ -3384,6 +3375,7 @@ function xaBeWasmGenExport(d, mc) {
   const ret = xaFfiExpRet(d);
   const np = xaListLen(ps);
   const pvts = xaBeWasmFfiPvts(ps, null);
+  const nwp = xaListLen(pvts);
   const rvt = (al_equal(al_str(ret), "void") ? null : xaBeWasmFfiVt(ret));
   const info = xaBeWasmFnInfo(afn, mc);
   const _ = (
@@ -3391,8 +3383,8 @@ function xaBeWasmGenExport(d, mc) {
       ? (() => { throw new Error(("xa-be-wasm: export-c target not found: " + al_str(afn))); })()
       : true
   );
-  const fx_2 = mapPut(xaBeWasmGenFx(np, ((np > 0n) ? np : 1n)), "has-hnd", true);
-  const sv = al_wrap((np + 13n));
+  const fx_2 = mapPut(xaBeWasmGenFx(nwp, ((np > 0n) ? np : 1n)), "has-hnd", true);
+  const sv = al_wrap((nwp + 13n));
   const bt = ((rvt === null) ? 64n : rvt);
   const call = (() => {
     const a = xaObjWasmCall(nth(0n, info), xaBeWasmPushSlots(0n, np, fx_2, null));
@@ -3411,15 +3403,6 @@ function xaBeWasmGenExport(d, mc) {
     xaAppendFast(xaBeWasmGenLocals(), xaBeWasmStateLocals()),
     a0
   ];
-}
-
-/** Wasm valtypes of FFI parameters. */
-function xaBeWasmFfiPvts(ps, acc) {
-  if ((ps === null)) {
-    return reverse(acc);
-  } else {
-    return xaBeWasmFfiPvts(tail(ps), cons(xaBeWasmFfiVt(tail(head(ps))), acc));
-  }
 }
 
 /**
@@ -4099,7 +4082,12 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
   const lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod, td);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod);
-  const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
+  const bcloFlbls0 = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
+  const bcloFlbls = (
+    al_truthy(xaBeWasmExpsHasTyP(exps, "c-bytes"))
+      ? cons("rt_ffi_cbytes_to_val", bcloFlbls0)
+      : bcloFlbls0
+  );
   const caps0 = xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls);
   const rtBuilt = xaBeWasmBuildRt(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0);
   const rfns = nth(0n, rtBuilt);
@@ -4147,12 +4135,9 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
       ], 0n, mc0))
       : mc0
   );
-  const nogc0 = xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)));
-  const mc0c = mapPut(mapPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
-    xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
-    nogc0,
-    xaBeWasmO(mc0b, "no-tail-call")
-  ));
+  const allFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns));
+  const nogc0 = xaBeWasmNogcSet(allFns);
+  const mc0c = mapPut(mapPut(mapPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")));
   const stubSpecs = xaBeWasmStubSpecs();
   const r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c);
   const r1 = xaBeWasmRegAir(ufns, tail(r0), head(r0), true);

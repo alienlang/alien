@@ -2673,8 +2673,6 @@ fn xac_bool_flag_key(a: String) -> Val {
         "no-and"
     } else if (a == "--stats") {
         "stats"
-    } else if ((a == "-O2") || (a == "--O2")) {
-        "o2"
     } else if (a == "--profile") {
         "profile"
     } else if ((a == "-g") || (a == "--debug-info")) {
@@ -2957,7 +2955,11 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
         } else if (a == "--no-shake") {
             xac_parse_args_loop(rest, map_put(map_put(opts, "shake", None), "no-shake", true))
         } else if ((a == "-O1") || (a == "--O1")) {
-            xac_parse_args_loop(rest, map_put(map_put(opts, "o2", None), "o1-set", true))
+            xac_parse_args_loop(rest, map_put(map_put(map_put(opts, "o2", None), "opt-size", None), "o1-set", true))
+        } else if ((a == "-O2") || (a == "--O2")) {
+            xac_parse_args_loop(rest, map_put(map_put(opts, "o2", true), "opt-size", None))
+        } else if ((a == "-Os") || (a == "--Os")) {
+            xac_parse_args_loop(rest, map_put(map_put(opts, "o2", true), "opt-size", true))
         } else if (a == "--profile-json") {
             xac_parse_args_loop(rest, map_put(map_put(opts, "profile", true), "profile-json", true))
         } else if (a == "--") {

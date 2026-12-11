@@ -1065,6 +1065,8 @@ pub fn xac_daemon_dropped_flag(opts: XacOpts, mode: String) -> Val {
         } else {
             "--profile"
         }
+    } else if al_truthy(&(opts.get("opt-size"))) {
+        "-Os"
     } else if al_truthy(&(opts.get("o2"))) {
         "-O2"
     } else if al_truthy(&(xac_non_x64_target_p(opts))) {

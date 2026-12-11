@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 60 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 package alien
 
@@ -1098,12 +1098,36 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 	}
 }
 
+// Return the effective optimization flag (`-O1`, `-O2`, or `-Os`) from CLI options `opts`.
+// local
+func xacOptFlag(opts XacOpts) string {
+	if alTruthy(alGet(opts, "opt-size")) {
+		return "-Os"
+	} else if alTruthy(alGet(opts, "o2")) {
+		return "-O2"
+	} else {
+		return "-O1"
+	}
+}
+
+// Return the S-expression encoding of the optimization level (`size`, `t`, or `nil`) for compiler `--args`.
+// local
+func xacO2Sexp(opts XacOpts) string {
+	if alTruthy(alGet(opts, "opt-size")) {
+		return "size"
+	} else if alTruthy(alGet(opts, "o2")) {
+		return "t"
+	} else {
+		return "nil"
+	}
+}
+
 // Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 // `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 func xacAirFullProfArgs(opts XacOpts) string {
 	traceRaw := alGet(opts, "trace")
 	traceEnc := func() any { if (traceRaw == nil) { return "nil" }; return xacLispStr(traceRaw) }()
-	return alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "no-shake")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "profile")) { return "t " }; return "nil " }(), "t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), traceEnc, ")")
+	return alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "no-shake")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "profile")) { return "t " }; return "nil " }(), "t ", xacO2Sexp(opts), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), traceEnc, ")")
 }
 
 // Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
@@ -1448,14 +1472,15 @@ func xacAcrOptsEntryP(opts XacOpts) bool {
 	caps := alGet(opts, "caps")
 	return (((!(caps == nil)) && (!(alEqual(caps, "all")))) ||
 		(!(alGet(opts, "check-contracts") == nil)) ||
-		(!(alGet(opts, "debug-spec") == nil)))
+		(!(alGet(opts, "debug-spec") == nil)) ||
+		(!(alGet(opts, "opt-size") == nil)))
 }
 
 // Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
 // `xac-debug-spec` source description or nil.
 func xacAcrOptsArgs(opts XacOpts) string {
 	spec := alGet(opts, "debug-spec")
-	return alCat("(", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "acr-coop")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return "t " }; return "nil " }(), xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), func() any { if (spec == nil) { return "nil" }; return spec }(), ")")
+	return alCat("(", xacO2Sexp(opts), " ", func() any { if alTruthy(alGet(opts, "acr-coop")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return "t " }; return "nil " }(), xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), func() any { if (spec == nil) { return "nil" }; return spec }(), ")")
 }
 
 // Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
@@ -1482,7 +1507,12 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 						return alOr(
 							(!(alGet(opts, "check-contracts") == nil)),
 							func() any {
-								return alOr((!(alGet(opts, "trace") == nil)), func() any { return alGet(opts, "no-shake") })
+								return alOr(
+									(!(alGet(opts, "trace") == nil)),
+									func() any {
+										return alOr((!(alGet(opts, "opt-size") == nil)), func() any { return alGet(opts, "no-shake") })
+									},
+								)
 							},
 						)
 					},
@@ -2274,7 +2304,7 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2d := func() any { if (!(dpF == nil)) { return alCons(dpF, r2d0) }; return r2d0 }()
 	fpc := alGet(opts, "fp-contract")
 	r2e := func() any { if (fpc == nil) { return r2d }; return alCons(alCat("--fp-contract=", fpc), r2d) }()
-	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2e)
+	r3 := alCons(xacOptFlag(opts), r2e)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
 }
@@ -2309,7 +2339,7 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	r4 := xacPushOptKv(r3, "--minos", alGet(opts, "minos"))
 	r5 := xacPushOptKv(r4, "--sdk-version", alGet(opts, "sdk-version"))
 	r5a := xacPushOptKv(r5, "--gc-size", alGet(opts, "gc-size"))
-	r6 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r5a)
+	r6 := alCons(xacOptFlag(opts), r5a)
 	r7 := xacPushOptKv(r6, "--caps", alGet(opts, "caps"))
 	r8 := func() any {
 		if alTruthy(alGet(opts, "no-typecheck")) {

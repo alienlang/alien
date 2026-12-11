@@ -61,7 +61,7 @@ def xa_be_x64_mv_user_call_p(tgt):
             string_eq_at(tgt, 0, "xfn_"),
             lambda: al_or(
                 xa_be_x64_peep_rt_sv_p(tgt),
-                lambda: (lambda __xar_k: (True if al_equal(__xar_k, "rt_cmp_i") or al_equal(__xar_k, "rt_alloc") or al_equal(__xar_k, "rt_alloc_clo") or al_equal(__xar_k, "rt_f64_box") or al_equal(__xar_k, "rt_f64_box_slow") or al_equal(__xar_k, "rt_f64_unbox") or al_equal(__xar_k, "rt_i64_to_val") or al_equal(__xar_k, "rt_u64_to_val") or al_equal(__xar_k, "rt_val_to_i64") or al_equal(__xar_k, "rt_rem_slot") or al_equal(__xar_k, "rt_b_map_has") or al_equal(__xar_k, "rt_b_lt") or al_equal(__xar_k, "rt_b_gt") or al_equal(__xar_k, "rt_b_le") or al_equal(__xar_k, "rt_b_ge") or al_equal(__xar_k, "rt_b_num_eq") or al_equal(__xar_k, "rt_b_add") or al_equal(__xar_k, "rt_b_sub") or al_equal(__xar_k, "rt_b_mul") or al_equal(__xar_k, "rt_b_vec_set") or al_equal(__xar_k, "rt_b_vec_len") or al_equal(__xar_k, "rt_b_append") or al_equal(__xar_k, "rt_b_assoc") or al_equal(__xar_k, "rt_b_member") else None))(tgt)
+                lambda: (lambda __xar_k: (True if al_equal(__xar_k, "rt_cmp_i") or al_equal(__xar_k, "rt_alloc") or al_equal(__xar_k, "rt_alloc_clo") or al_equal(__xar_k, "rt_f64_box") or al_equal(__xar_k, "rt_f64_box_slow") or al_equal(__xar_k, "rt_f64_unbox") or al_equal(__xar_k, "rt_f64_from_i64_u") or al_equal(__xar_k, "rt_i64_to_val") or al_equal(__xar_k, "rt_u64_to_val") or al_equal(__xar_k, "rt_val_to_i64") or al_equal(__xar_k, "rt_rem_slot") or al_equal(__xar_k, "rt_b_map_has") or al_equal(__xar_k, "rt_b_lt") or al_equal(__xar_k, "rt_b_gt") or al_equal(__xar_k, "rt_b_le") or al_equal(__xar_k, "rt_b_ge") or al_equal(__xar_k, "rt_b_num_eq") or al_equal(__xar_k, "rt_b_add") or al_equal(__xar_k, "rt_b_sub") or al_equal(__xar_k, "rt_b_mul") or al_equal(__xar_k, "rt_b_vec_set") or al_equal(__xar_k, "rt_b_vec_len") or al_equal(__xar_k, "rt_b_append") or al_equal(__xar_k, "rt_b_assoc") or al_equal(__xar_k, "rt_b_member") else None))(tgt)
             )
         )
         if stringp(tgt)
@@ -4127,7 +4127,14 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
     is_rt_fn = ((string_eq_at(fname, 0, "rt_") if (al_len(fname) >= 3) else None) if stringp(fname) else None)
     single_ret_p = (xa_be_x64_single_ret_fn_p(air_fn) if al_truthy(noguard_p) else None)
     ir1 = (
-        xa_be_x64_post_peep_raw_opts(ir0, (al_bool((not al_truthy(is_rt_fn))) if al_truthy(no_tc_p) else None), True)
+        xa_be_x64_post_peep_raw_opts(ir0, (
+            (
+                al_bool((not al_truthy(is_rt_fn))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "opt-size"))))
+            )
+            if al_truthy(no_tc_p)
+            else None
+        ), True)
         if al_truthy(single_ret_p)
         else ir0
     )

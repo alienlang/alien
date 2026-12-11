@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -317,11 +317,11 @@ def xa_be_x64_emit_eb_lifecycle_wrappers(pfx):
         [7, "rt_lib_ext_bytes_force_revoke_thread"]
     ]
 
-# Emit the 5 C-ABI library lifecycle wrappers plus R2 ext-bytes wrappers, rt_lib_enter, and rt_lib_run_init_on_tc.
-def xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx):
+# Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
+def xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p):
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     return xa_append_fast(
-        xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+        (xa_be_x64_emit_eb_lifecycle_wrappers(pfx) if al_truthy(eb_p) else None),
         [
             [0, (pfx + "alien_abi_version")],
             [4, 0, 1],
@@ -467,6 +467,10 @@ def xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx):
             [21]
         ]
     )
+
+# Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+def xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx):
+    return xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, True)
 
 # Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
 # local
@@ -949,6 +953,17 @@ def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, c_sym,
             __th_3 = cons([9, "rt_ffi_cstr_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
             return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, __th_4)
+        elif al_equal(fty, "c-bytes"):
+            len_in_stk = al_bool((ngi >= 6))
+            len_off = (al_wrap((208 + nso)) if al_truthy(len_in_stk) else al_wrap((ngi * 8)))
+            ngi2 = (ngi if al_truthy(len_in_stk) else al_wrap((ngi + 1)))
+            nso2 = (al_wrap((nso + 8)) if al_truthy(len_in_stk) else nso)
+            __th_1 = a0
+            __th_2 = cons([2, 7, 10, src_off], __th_1)
+            __th_3 = cons([2, 6, 10, len_off], __th_2)
+            __th_4 = cons([9, "rt_ffi_cbytes_to_val"], __th_3)
+            __th_5 = cons([3, 5, gc_off, 0], __th_4)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi2, nfi, nso2, outer_off, c_sym, __th_5)
         else:
             raise RuntimeError(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty))
 
@@ -1455,9 +1470,61 @@ def xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, on_
 def xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty):
     return xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, 0)
 
-# Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
-# else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
-def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
+# Save 15 TC offsets into `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_save` helper.
+# local
+def xa_be_x64_tramp_save_tc_ptr(offs, idx, acc):
+    if (offs is None):
+        return cons([21], acc)
+    else:
+        __th_1 = acc
+        __th_2 = cons([70, 11, head(offs)], __th_1)
+        __th_3 = cons([3, 7, al_wrap((0 - al_wrap((idx * 8)))), 11], __th_2)
+        return xa_be_x64_tramp_save_tc_ptr(tail(offs), al_wrap((idx + 1)), __th_3)
+
+# Restore 15 TC offsets from `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_rest` helper.
+# local
+def xa_be_x64_tramp_rest_tc_ptr(offs, idx, acc):
+    if (offs is None):
+        return cons([21], acc)
+    else:
+        __th_1 = acc
+        __th_2 = cons([2, 11, 7, al_wrap((0 - al_wrap((idx * 8))))], __th_1)
+        __th_3 = cons([71, head(offs), 11], __th_2)
+        return xa_be_x64_tramp_rest_tc_ptr(tail(offs), al_wrap((idx + 1)), __th_3)
+
+# Emit once-per-object shared SysV export-c TC save/restore (and `gs:` restore) leaf helpers.
+def xa_be_x64_tramp_shared_helpers(tc_r15_p):
+    tc_offs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064]
+    a1 = xa_be_x64_tramp_save_tc_ptr(tc_offs, 0, [[0, "__xa_x64_tramp_tc_save"]])
+    a2 = xa_be_x64_tramp_rest_tc_ptr(tc_offs, 0, cons([0, "__xa_x64_tramp_tc_rest"], a1))
+    a3 = (
+        a2
+        if al_truthy(tc_r15_p)
+        else cons(
+            [21],
+            xa_be_x64_tramp_emit_gs_restore(".Ltramp_sh_gsp", ".Ltramp_sh_gsd", cons([0, "__xa_x64_tramp_gs_rest"], a2))
+        )
+    )
+    return reverse(a3)
+
+# Emit inline or outlined 15-slot TC save onto reversed IR accumulator `acc`.
+# local
+def xa_be_x64_tramp_save_tc_opt(tc_offs, base_off, out_p, acc):
+    if al_truthy(out_p):
+        return cons([9, "__xa_x64_tramp_tc_save"], cons([14, 7, 5, base_off], acc))
+    else:
+        return xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, acc)
+
+# Emit inline or outlined 15-slot TC restore onto reversed IR accumulator `acc`.
+# local
+def xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, acc):
+    if al_truthy(out_p):
+        return cons([9, "__xa_x64_tramp_tc_rest"], cons([14, 7, 5, base_off], acc))
+    else:
+        return xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, acc)
+
+# Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+def xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_p, acc):
     l_catch_r = (".Ltramp_catr_" + c_sym)
     if al_truthy(tc_r15_p):
         __th_1 = (
@@ -1467,7 +1534,7 @@ def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
                         (lambda __th_3: cons([71, 70040, 11], __th_3))(cons([11, 11, 1], __th_2))
                 )(cons([70, 11, 70040], __th_1))
         )(acc)
-        __th_2 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, __th_1)
+        __th_2 = xa_be_x64_tramp_save_tc_opt(tc_offs, base_off, out_p, __th_1)
         __th_3 = cons([150, 63392, 0], __th_2)
         __th_4 = cons([150, 320, 3], __th_3)
         __th_5 = cons([150, 200, 0], __th_4)
@@ -1578,7 +1645,7 @@ def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
                         )(cons([3, 5, al_wrap((base_off - 16)), 11], __th_2))
                 )(cons([70, 11, 320], __th_1))
         )(a_f1)
-        a_r1 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a_r0)
+        a_r1 = xa_be_x64_tramp_save_tc_opt(tc_offs, base_off, out_p, a_r0)
         a_r2 = (
             lambda __th_1:
                 (
@@ -1603,9 +1670,12 @@ def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
         __th_6 = xa_be_x64_tramp_catch_barrier_onto(c_sym, __th_5)
         return cons([0, l_body], __th_6)
 
-# Emit SysV FFI v2 normal-return TC restoration with inline TC[70064] cleanup-unwind guards and
-# rt_lib_err_active accounting, leaving outer_c_rsp loaded in r10.
-def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, acc):
+# Self-contained wrapper for `xa-be-x64-tramp-sysv-entry-onto-opt`.
+def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
+    return xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, None, acc)
+
+# Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+def xa_be_x64_tramp_sysv_exit_onto_opt(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, out_p, acc):
     l_cln_r = (".Ltramp_clnr_" + c_sym)
     if al_truthy(tc_r15_p):
         __th_1 = (
@@ -1624,7 +1694,7 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
                         )(cons([70, 11, 70064], __th_2))
                 )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_1))
         )(acc)
-        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, __th_1)
         __th_3 = cons([150, 70048, 0], __th_2)
         __th_4 = cons([71, 70016, 12], __th_3)
         __th_5 = cons([71, 70024, 13], __th_4)
@@ -1732,7 +1802,7 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
                         )(cons([71, 320, 11], __th_2))
                 )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_1))
         )(af1)
-        __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+        __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, __th_1)
         __th_3 = xa_be_x64_tramp_clear_err_onto((".Ltramp_cexr_" + c_sym), __th_2)
         __th_4 = cons([71, 70016, 12], __th_3)
         __th_5 = cons([71, 70024, 13], __th_4)
@@ -1742,9 +1812,12 @@ def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams,
         __th_9 = cons([2, 10, 5, outer_off], __th_8)
         return cons([0, l_epi_ok], __th_9)
 
-# Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
-# leaving outer_c_rsp loaded in r10 at l-epi-er.
-def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_p, acc):
+# Self-contained wrapper for `xa-be-x64-tramp-sysv-exit-onto-opt`.
+def xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, acc):
+    return xa_be_x64_tramp_sysv_exit_onto_opt(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, None, acc)
+
+# Emit SysV FFI v2 nogc catch handler(s) with optional outlined TC-restore helper (`out-p`).
+def xa_be_x64_tramp_sysv_catch_onto_opt(c_sym, tc_offs, base_off, outer_off, tc_r15_p, out_p, acc):
     l_catch_f = (".Ltramp_catf_" + c_sym)
     l_catch_r = (".Ltramp_catr_" + c_sym)
     l_epi_er = (".Ltramp_eper_" + c_sym)
@@ -1864,7 +1937,7 @@ def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_
                     )(cons([9, "rt_ffi_set_last_err_val"], __th_2))
             )(cons([1, 7, 0], __th_1))
     )(ar1)
-    __th_2 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, __th_1)
+    __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, __th_1)
     __th_3 = cons([150, 70048, 1], __th_2)
     __th_4 = cons([71, 70016, 12], __th_3)
     __th_5 = cons([71, 70024, 13], __th_4)
@@ -1874,10 +1947,12 @@ def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_
     __th_9 = cons([2, 10, 5, outer_off], __th_8)
     return cons([0, l_epi_er], __th_9)
 
-# Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
-# and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
-# non-reentrant fast path on gs:.
-def xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, tc_r15_p, on_err):
+# Self-contained wrapper for `xa-be-x64-tramp-sysv-catch-onto-opt`.
+def xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_p, acc):
+    return xa_be_x64_tramp_sysv_catch_onto_opt(c_sym, tc_offs, base_off, outer_off, tc_r15_p, None, acc)
+
+# Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
+def xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, alien_fn, params, ret_ty, tc_r15_p, on_err, out_p):
     nparams = xa_list_len(params)
     arg_cnts = xa_be_x64_count_param_tys(params, 0, 0)
     ngpr = head(arg_cnts)
@@ -1987,13 +2062,13 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, t
             )(cons([1, 10, 4], __th_1))
     )(a1b)
     a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1)
-    a4 = xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, a2)
+    a4 = xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_p, a2)
     a5 = xa_be_x64_tramp_marshal_args_sysv(params, 0, 0, 0, 0, outer_off, c_sym, a4)
     a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5)
     a7 = (lambda __th_1: (lambda __th_2: cons([3, 5, -16, 0], __th_2))(cons([9, alien_fn], __th_1)))(a6)
     a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, a7)
-    a11 = xa_be_x64_tramp_sysv_exit_onto(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, a8)
-    a12 = (a11 if al_truthy(tc_r15_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11))
+    a11 = xa_be_x64_tramp_sysv_exit_onto_opt(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, out_p, a8)
+    a12 = (a11 if al_truthy(tc_r15_p) else (cons([9, "__xa_x64_tramp_gs_rest"], a11) if al_truthy(out_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11)))
     a13 = (a12 if al_equal(ret_ty, "void") else (cons([95, 0, 10, 0], a12) if al_equal(ret_ty, "f64") else (cons([114, 0, 10, 0], a12) if al_equal(ret_ty, "f32") else cons([2, 0, 10, 0], a12))))
     a14 = (
         lambda __th_1:
@@ -2020,8 +2095,8 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, t
                     )(cons([11, 4, 152], __th_2))
             )(cons([1, 4, 10], __th_1))
     )(a13)
-    a17 = xa_be_x64_tramp_sysv_catch_onto(c_sym, tc_offs, base_off, outer_off, tc_r15_p, a14)
-    a18 = (a17 if al_truthy(tc_r15_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17))
+    a17 = xa_be_x64_tramp_sysv_catch_onto_opt(c_sym, tc_offs, base_off, outer_off, tc_r15_p, out_p, a14)
+    a18 = (a17 if al_truthy(tc_r15_p) else (cons([9, "__xa_x64_tramp_gs_rest"], a17) if al_truthy(out_p) else xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17)))
     a19 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a18)
     a20 = (
         lambda __th_1:
@@ -2073,11 +2148,15 @@ def xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, t
     )(a22)
     return reverse(a23)
 
+# Emit self-contained SysV x86-64 FFI v2 export-c / callback trampoline with explicit `:on-error` sentinel.
+def xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, tc_r15_p, on_err):
+    return xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, alien_fn, params, ret_ty, tc_r15_p, on_err, None)
+
 # Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
 def xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, tc_r15_p):
     return xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, tc_r15_p, 0)
 
-# Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
+# Count GPR and FP parameters in an export-c parameter list (`c-bytes` consumes 2 GPR slots), returning (cons ng nf).
 def xa_be_x64_count_param_tys(params, ng, nf):
     if (params is None):
         return cons(ng, nf)
@@ -2085,11 +2164,13 @@ def xa_be_x64_count_param_tys(params, ng, nf):
         fty = xa_be_x64_param_fty(head(params))
         if (al_equal(fty, "f64") or al_equal(fty, "f32")):
             return xa_be_x64_count_param_tys(tail(params), ng, al_wrap((nf + 1)))
+        elif al_equal(fty, "c-bytes"):
+            return xa_be_x64_count_param_tys(tail(params), al_wrap((ng + 2)), nf)
         else:
             return xa_be_x64_count_param_tys(tail(params), al_wrap((ng + 1)), nf)
 
-# Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64).
-def xa_be_x64_emit_export_c_tramp_lbl_td(export_decl, lib_pfx, flbl, td):
+# Emit x86-64 export-c trampoline IR with optional shared-helper outlining (`out-p`).
+def xa_be_x64_emit_export_c_tramp_lbl_td_opt(export_decl, lib_pfx, flbl, td, out_p):
     c_sym = xa_ffi_exp_c_sym(export_decl)
     alien_fn = (flbl if stringp(flbl) else str(xa_ffi_exp_alien_fn(export_decl)))
     params = xa_ffi_exp_params(export_decl)
@@ -2100,9 +2181,13 @@ def xa_be_x64_emit_export_c_tramp_lbl_td(export_decl, lib_pfx, flbl, td):
     if al_truthy(win64_p):
         return xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, on_err)
     elif al_truthy(tc_r15_p):
-        return xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, True, on_err)
+        return xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, alien_fn, params, ret_ty, True, on_err, out_p)
     else:
-        return xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, None, on_err)
+        return xa_be_x64_emit_export_c_tramp_sysv_v2_opt(c_sym, alien_fn, params, ret_ty, None, on_err, out_p)
+
+# Emit x86-64 export-c trampoline IR for target descriptor td (SysV 0..16, Android-x64 tc-r15, Win64).
+def xa_be_x64_emit_export_c_tramp_lbl_td(export_decl, lib_pfx, flbl, td):
+    return xa_be_x64_emit_export_c_tramp_lbl_td_opt(export_decl, lib_pfx, flbl, td, None)
 
 # Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
 # trampoline IR (gs:[208] is saved and restored by the caller on both exits), matching the SysV v1 export-c trampoline:

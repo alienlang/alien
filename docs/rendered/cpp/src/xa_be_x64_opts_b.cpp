@@ -505,7 +505,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             [&]() -> AlVal {
               return [&]() -> AlVal {
                 const auto xar_case_k = tgt;
-                if (al_equal(xar_case_k, "rt_cmp_i") || al_equal(xar_case_k, "rt_alloc") || al_equal(xar_case_k, "rt_alloc_clo") || al_equal(xar_case_k, "rt_f64_box") || al_equal(xar_case_k, "rt_f64_box_slow") || al_equal(xar_case_k, "rt_f64_unbox") || al_equal(xar_case_k, "rt_i64_to_val") || al_equal(xar_case_k, "rt_u64_to_val") || al_equal(xar_case_k, "rt_val_to_i64") || al_equal(xar_case_k, "rt_rem_slot") || al_equal(xar_case_k, "rt_b_map_has") || al_equal(xar_case_k, "rt_b_lt") || al_equal(xar_case_k, "rt_b_gt") || al_equal(xar_case_k, "rt_b_le") || al_equal(xar_case_k, "rt_b_ge") || al_equal(xar_case_k, "rt_b_num_eq") || al_equal(xar_case_k, "rt_b_add") || al_equal(xar_case_k, "rt_b_sub") || al_equal(xar_case_k, "rt_b_mul") || al_equal(xar_case_k, "rt_b_vec_set") || al_equal(xar_case_k, "rt_b_vec_len") || al_equal(xar_case_k, "rt_b_append") || al_equal(xar_case_k, "rt_b_assoc") || al_equal(xar_case_k, "rt_b_member")) {
+                if (al_equal(xar_case_k, "rt_cmp_i") || al_equal(xar_case_k, "rt_alloc") || al_equal(xar_case_k, "rt_alloc_clo") || al_equal(xar_case_k, "rt_f64_box") || al_equal(xar_case_k, "rt_f64_box_slow") || al_equal(xar_case_k, "rt_f64_unbox") || al_equal(xar_case_k, "rt_f64_from_i64_u") || al_equal(xar_case_k, "rt_i64_to_val") || al_equal(xar_case_k, "rt_u64_to_val") || al_equal(xar_case_k, "rt_val_to_i64") || al_equal(xar_case_k, "rt_rem_slot") || al_equal(xar_case_k, "rt_b_map_has") || al_equal(xar_case_k, "rt_b_lt") || al_equal(xar_case_k, "rt_b_gt") || al_equal(xar_case_k, "rt_b_le") || al_equal(xar_case_k, "rt_b_ge") || al_equal(xar_case_k, "rt_b_num_eq") || al_equal(xar_case_k, "rt_b_add") || al_equal(xar_case_k, "rt_b_sub") || al_equal(xar_case_k, "rt_b_mul") || al_equal(xar_case_k, "rt_b_vec_set") || al_equal(xar_case_k, "rt_b_vec_len") || al_equal(xar_case_k, "rt_b_append") || al_equal(xar_case_k, "rt_b_assoc") || al_equal(xar_case_k, "rt_b_member")) {
                   return true;
                 } else {
                   return nullptr;
@@ -8132,7 +8132,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(single_ret_p)) {
       return xa_be_x64_post_peep_raw_opts(
         ir0,
-        al_and(no_tc_p, [&]() -> AlVal { return (!al_truthy(is_rt_fn)); }),
+        al_and(
+          no_tc_p,
+          [&]() -> AlVal {
+            return ((!al_truthy(is_rt_fn)) &&
+              (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "opt-size")))));
+          }
+        ),
         true
       );
     } else {

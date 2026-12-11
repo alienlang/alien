@@ -3457,11 +3457,14 @@ def xa_air_opt_loop_phases(fn):
     f1a = (xa_air_opt_l_fn_core(nth(0, p1)) if (nth(2, p1) > 0) else nth(0, p1))
     f1b = (xa_word_l_bce_sar_fn(f1a) if (nth(2, p1) > 0) else f1a)
     f1 = (f1a if al_eq(f1b, f1a) else xa_air_opt_l_fn_core(f1b))
-    no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec")
+    no_vec = al_or(
+        xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec"),
+        lambda: xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "opt-size")
+    )
     pv = (
         [f1, nth(1, p1), nth(2, p1)]
         if al_truthy(no_vec)
-        else xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4)
+        else xa_air_opt_loop_vec_phase_all(f1, nth(1, p1), nth(2, p1), 4)
     )
     vd = al_bool((nth(2, pv) > nth(2, p1)))
     f2 = (xa_air_opt_l_fn_core(nth(0, pv)) if al_truthy(vd) else nth(0, pv))

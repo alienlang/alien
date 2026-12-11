@@ -5265,7 +5265,12 @@ fun xavA64VerifyFormRt(form: Any?, rtTbls: List<Any?>): List<Any?> /* (Boolean, 
                                 if (!(okT2 != null)) {
                                     return listOf(null, "[" + mode + " A64-MIR-T2] " + msgT2, nfH + nfL, mf, mi)
                                 } else {
-                                    return listOf(true, "OK", nfH + nfL, mf, mi)
+                                    val (okGc, msgGc) = xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet())
+                                    if (!(okGc != null)) {
+                                        return listOf(null, "[" + mode + " A64-MIR-GC] " + msgGc, nfH + nfL, mf, mi)
+                                    } else {
+                                        return listOf(true, "OK", nfH + nfL, mf, mi)
+                                    }
                                 }
                             }
                         }

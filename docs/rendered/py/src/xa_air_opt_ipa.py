@@ -1103,7 +1103,10 @@ def xa_air_ipa_spec_hof_loop(fs, orig, st, acc, chg):
 
 # Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 def xa_air_ipa_spec_hof(funcs, data_kinds):
-    if (not al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))):
+    if ((not al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) or
+        (pairp(funcs) and
+            (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size")) or
+                al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact"))))):
         return funcs
     else:
         fm = xa_air_sroa_fn_map(funcs, {})
@@ -4174,15 +4177,24 @@ def xa_air_ipa_fix_cands(funcs, acc):
                     (
                         lambda pidx_m:
                             (
-                                lambda insts:
+                                lambda min_fix:
                                     (
-                                        lambda fm:
-                                            (map_put(acc, xa_air_fn_name(fn), cons(fn, fm)) if (al_len(fm) >= 2) else acc)
-                                    )(({} if (al_len(pidx_m) < 2) else xa_air_ipa_fix_scan_entry(insts, 0, al_len(insts), pidx_m, {})))
-                            )(xa_air_blk_insts(blk0))
+                                        lambda insts:
+                                            (
+                                                lambda fm:
+                                                    (map_put(acc, xa_air_fn_name(fn), cons(fn, fm)) if (al_len(fm) >= min_fix) else acc)
+                                            )((
+                                                    {}
+                                                    if (al_len(pidx_m) < min_fix)
+                                                    else xa_air_ipa_fix_scan_entry(insts, 0, al_len(insts), pidx_m, {})
+                                                ))
+                                    )(xa_air_blk_insts(blk0))
+                            )((1 if (al_len(pidx_m) > 6) else 2))
                     )(xa_air_ipa_fix_pidx_map(xa_air_blk_params(blk0), 0, {}))
             )(blks[0])
-            if (al_equal(xa_air_fn_caps(fn), 0) and
+            if (al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt")) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))) and
                 al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1) and
                 (nb >= 1) and
                 (not (blkidx is None)) and
@@ -4274,7 +4286,6 @@ def xa_air_ipa_fix_op_p(opnd, blks, vt, inc_m, fuel: int):
         return None
 
 # True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-# local
 def xa_air_ipa_fix_args_ok_p(cargs, idx: int, fix_idx_m, blks, vt, inc_m):
     if (cargs is None):
         return True
@@ -4301,7 +4312,6 @@ def xa_air_ipa_fix_add_pfacts(params, idx: int, fix_idx_m, acc):
         return xa_air_ipa_fix_add_pfacts(tail(params), al_wrap((idx + 1)), fix_idx_m, cons(np, acc))
 
 # Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-# local
 def xa_air_ipa_fix_fresh_name(base, id: int, fm):
     cand = ((base + "__fx") if al_num_eq(id, 0) else (base + ("__fx_" + str(id))))
     if (cand in fm):
@@ -4310,7 +4320,6 @@ def xa_air_ipa_fix_fresh_name(base, id: int, fm):
         return cand
 
 # Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-# local
 def xa_air_ipa_fix_make_clone(fn, fix_idx_m, new_name):
     blks = xa_air_fn_blocks(fn)
     nb = al_len(blks)
@@ -4360,8 +4369,6 @@ def xa_air_ipa_fix_rw_insts(insts, i: int, n: int, caller_nm, blks, vt, inc_m, c
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline"))) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard"))) and
-                (not al_truthy(xa_air_v_has_attr_p(attrs, "cap"))) and
-                (not al_truthy(xa_air_v_has_attr_p(attrs, "caps"))) and
                 (not al_truthy(xa_air_v_has_attr_p(attrs, "unique"))))
             else None
         )
@@ -4411,26 +4418,29 @@ def xa_air_ipa_fix_rw_blks(blks, b: int, nb: int, caller_nm, vt, inc_m, cands, s
         blk = al_vec_ref(blks, b)
         insts = xa_air_blk_insts(blk)
         r = xa_air_ipa_fix_rw_insts(insts, 0, al_len(insts), caller_nm, blks, vt, inc_m, cands, st, None, None)
+        rt = xa_air_ipa_fix_rw_term(xa_air_blk_term(blk), caller_nm, blks, vt, inc_m, cands, nth(1, r))
+        bchg = al_or(nth(2, r), lambda: nth(2, rt))
         nblk = (
             xa_air_mk_blk(
                 b,
                 xa_air_blk_name(blk),
                 xa_air_blk_params(blk),
                 nth(0, r),
-                xa_air_blk_term(blk),
+                nth(0, rt),
                 xa_air_blk_attrs(blk)
             )
-            if al_truthy(nth(2, r))
+            if al_truthy(bchg)
             else blk
         )
-        return xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, r), cons(nblk, acc), (chg if al_truthy(chg) else nth(2, r)))
+        return xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, rt), cons(nblk, acc), (chg if al_truthy(chg) else bchg))
 
-# True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+# True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 # local
 def xa_air_ipa_fix_has_site_p(blks, b: int, nb: int, caller_nm, cands):
     if (b >= nb):
         return None
-    elif al_truthy(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, al_len(xa_air_blk_insts(al_vec_ref(blks, b))), cands, caller_nm)):
+    elif (al_truthy(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, al_len(xa_air_blk_insts(al_vec_ref(blks, b))), cands, caller_nm)) or
+        al_truthy(xa_air_ipa_fix_term_site_p(xa_air_blk_term(al_vec_ref(blks, b)), cands, caller_nm))):
         return True
     else:
         return xa_air_ipa_fix_has_site_p(blks, al_wrap((b + 1)), nb, caller_nm, cands)

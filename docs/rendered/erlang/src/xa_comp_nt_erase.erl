@@ -824,9 +824,13 @@ xa_nte_stage(Mod1c, Mres0, O2, PreDone, DeferGtyp) ->
                 true -> xa_o2_precheck_mod_with(Mod1c, Mres0);
                 false -> Mod1c
             end,
-            Mod1t = case al_truthy(O2) of
+            Mod1t0 = case al_truthy(O2) of
                 true -> al_nth(0, xa_o2_transform_mod_mres_opts(Mod1pre, Mres0, PreDone));
                 false -> Mod1pre
+            end,
+            Mod1t = case (O2 =:= size) of
+                true -> xa_cmod_set_o2(Mod1t0, al_cons(size, al_cdr(xa_cmod_xcmo2(Mod1t0))));
+                false -> Mod1t0
             end,
             xa_infer_types_mod_core(Mod1t, (not al_truthy(PreDone)), true, DeferGtyp);
         false ->
@@ -844,9 +848,13 @@ xa_nte_stage(Mod1c, Mres0, O2, PreDone, DeferGtyp) ->
                 true -> xa_o2_precheck_mod_with(Mode, Mres1);
                 false -> Mode
             end,
-            Mod1t_1 = case al_truthy(O2) of
+            Mod1t0_1 = case al_truthy(O2) of
                 true -> al_nth(0, xa_o2_transform_mod_mres_opts(Mod1pre_1, Mres1, true));
                 false -> Mod1pre_1
+            end,
+            Mod1t_1 = case (O2 =:= size) of
+                true -> xa_cmod_set_o2(Mod1t0_1, al_cons(size, al_cdr(xa_cmod_xcmo2(Mod1t0_1))));
+                false -> Mod1t0_1
             end,
             Tr = xa_infer_types_mod_core(Mod1t_1, nil, true, nil),
             al_cons(xa_nte_assert_done(al_car(Tr)), al_cdr(Tr))

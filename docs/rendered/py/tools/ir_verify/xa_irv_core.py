@@ -1257,67 +1257,71 @@ def xav_rt_i64_unbox_p(tgt):
                                                         if al_equal(tgt, "rt_f64_unbox")
                                                         else (
                                                             True
-                                                            if al_equal(tgt, "rt_f64_both")
+                                                            if al_equal(tgt, "rt_f64_from_i64_u")
                                                             else (
                                                                 True
-                                                                if al_equal(tgt, "rt_f16_to_f32")
+                                                                if al_equal(tgt, "rt_f64_both")
                                                                 else (
                                                                     True
-                                                                    if al_equal(tgt, "rt_b_f64_vec_sum_u")
+                                                                    if al_equal(tgt, "rt_f16_to_f32")
                                                                     else (
                                                                         True
-                                                                        if al_equal(tgt, "rt_b_f64_vec_dot_u")
+                                                                        if al_equal(tgt, "rt_b_f64_vec_sum_u")
                                                                         else (
                                                                             True
-                                                                            if al_equal(tgt, "rt_fma_soft_f64")
+                                                                            if al_equal(tgt, "rt_b_f64_vec_dot_u")
                                                                             else (
                                                                                 True
-                                                                                if al_equal(tgt, "rt_fma_soft_f32")
+                                                                                if al_equal(tgt, "rt_fma_soft_f64")
                                                                                 else (
                                                                                     True
-                                                                                    if al_equal(tgt, "rt_fmsub_soft_f64")
+                                                                                    if al_equal(tgt, "rt_fma_soft_f32")
                                                                                     else (
                                                                                         True
-                                                                                        if al_equal(tgt, "rt_fmsub_soft_f32")
+                                                                                        if al_equal(tgt, "rt_fmsub_soft_f64")
                                                                                         else (
                                                                                             True
-                                                                                            if al_equal(tgt, "rt_rem_slot")
+                                                                                            if al_equal(tgt, "rt_fmsub_soft_f32")
                                                                                             else (
                                                                                                 True
-                                                                                                if al_equal(tgt, "rt_arena_enter")
+                                                                                                if al_equal(tgt, "rt_rem_slot")
                                                                                                 else (
                                                                                                     True
-                                                                                                    if al_equal(tgt, "rt_arena_unwind_to")
+                                                                                                    if al_equal(tgt, "rt_arena_enter")
                                                                                                     else (
                                                                                                         True
-                                                                                                        if al_equal(tgt, "rt_arena_unwind_to_depth")
+                                                                                                        if al_equal(tgt, "rt_arena_unwind_to")
                                                                                                         else (
                                                                                                             True
-                                                                                                            if al_equal(tgt, "rt_arena_exit_mv")
+                                                                                                            if al_equal(tgt, "rt_arena_unwind_to_depth")
                                                                                                             else (
                                                                                                                 True
-                                                                                                                if al_equal(tgt, "rt_sandbox_tick")
+                                                                                                                if al_equal(tgt, "rt_arena_exit_mv")
                                                                                                                 else (
                                                                                                                     True
-                                                                                                                    if al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
+                                                                                                                    if al_equal(tgt, "rt_sandbox_tick")
                                                                                                                     else (
                                                                                                                         True
-                                                                                                                        if al_equal(tgt, "rt_ffi_cleanup_pop_one")
+                                                                                                                        if al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
                                                                                                                         else (
                                                                                                                             True
-                                                                                                                            if al_equal(tgt, "rt_ffi_cleanup_unwind")
+                                                                                                                            if al_equal(tgt, "rt_ffi_cleanup_pop_one")
                                                                                                                             else (
                                                                                                                                 True
-                                                                                                                                if al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                                if al_equal(tgt, "rt_ffi_cleanup_unwind")
                                                                                                                                 else (
                                                                                                                                     True
-                                                                                                                                    if al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                    if al_equal(tgt, "rt_ffi_set_last_err")
                                                                                                                                     else (
                                                                                                                                         True
-                                                                                                                                        if al_equal(tgt, "rt_ffi_set_last_err_val")
-                                                                                                                                        else al_or(
-                                                                                                                                            (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
-                                                                                                                                            lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                        if al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                        else (
+                                                                                                                                            True
+                                                                                                                                            if al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                            else al_or(
+                                                                                                                                                (string_eq_at(tgt, 0, "rt_ffi_val_to_") if stringp(tgt) else None),
+                                                                                                                                                lambda: al_bool((xav_amir_vec_scratch_size(tgt) > 0))
+                                                                                                                                            )
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -1489,6 +1493,7 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_f64_lt",
         "rt_b_f64_gt",
         "rt_f64_unbox",
+        "rt_f64_from_i64_u",
         "rt_f64_both",
         "rt_big_cmp_abs",
         "rt_crc32c_hw",
@@ -1854,6 +1859,7 @@ def xav_rt_xmm_partial_map() -> XaiStrIntMap:
     ], 3, m0)
     m2 = xav_build_mask_map_loop([
         "rt_b_f64",
+        "rt_b_f64_i64",
         "rt_b_f64_add",
         "rt_b_f64_sub",
         "rt_b_f64_mul",

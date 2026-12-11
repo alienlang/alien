@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 114 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -6629,6 +6630,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(lbl, "rt_w1d_vec_writable") ||
     al_equal(lbl, "rt_w1d_in_nursery") ||
     al_equal(lbl, "rt_f64_unbox") ||
+    al_equal(lbl, "rt_f64_from_i64_u") ||
     al_equal(lbl, "rt_b_string_length") ||
     al_equal(lbl, "rt_b_vec_len") ||
     al_equal(lbl, "rt_b_i64_vec_len") ||
@@ -8522,5 +8524,120 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Backward-compatible wrapper around `xa-be-a64-peep-post-live-ex` with empty `flag-m`.
 [[nodiscard]] AlVal xa_be_a64_peep_post_live(auto ir, auto ref_m) {
   return xa_be_a64_peep_post_live_ex(ir, ref_m, nullptr);
+}
+
+/// Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_save` helper.
+// local
+[[nodiscard]] AlVal xa_be_a64_tramp_save_tc_x9(auto specs, auto acc) {
+  if (al_is_null(specs)) {
+    return al_cons(sexp(al_sym("ret")), acc);
+  } else {
+    const auto sp = al_head(specs);
+    const auto tc_off = al_nth(int64_t{0}, sp);
+    const auto rel = al_fx_sub(al_nth(int64_t{1}, sp), int64_t{288});
+    const auto reset_val = al_nth(int64_t{2}, sp);
+    const auto a1 = xa_be_a64_emit_load_off_onto(
+      al_sym("x"),
+      int64_t{16},
+      int64_t{28},
+      tc_off,
+      int64_t{17},
+      acc
+    );
+    const auto a2 = xa_be_a64_emit_store_off_onto(
+      al_sym("x"),
+      int64_t{16},
+      int64_t{9},
+      rel,
+      int64_t{17},
+      a1
+    );
+    const auto a3 = [&]() -> AlVal {
+      if (al_is_null(reset_val)) {
+        return a2;
+      } else {
+        return xa_be_a64_emit_store_off_onto(
+          al_sym("x"),
+          int64_t{16},
+          int64_t{28},
+          tc_off,
+          int64_t{17},
+          xa_be_a64_emit_imm64_onto(int64_t{16}, reset_val, a2)
+        );
+      }
+    }();
+    return xa_be_a64_tramp_save_tc_x9(al_tail(specs), a3);
+  }
+}
+
+/// Restore the 15 reentrant TC slots from `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_rest` helper.
+// local
+[[nodiscard]] AlVal xa_be_a64_tramp_rest_tc_x9(auto specs, auto acc) {
+  if (al_is_null(specs)) {
+    return al_cons(sexp(al_sym("ret")), acc);
+  } else {
+    const auto sp = al_head(specs);
+    const auto tc_off = al_nth(int64_t{0}, sp);
+    const auto rel = al_fx_sub(al_nth(int64_t{1}, sp), int64_t{288});
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off_onto(
+      al_sym("x"),
+      int64_t{16},
+      int64_t{9},
+      rel,
+      int64_t{17},
+      _x_th_1
+    );
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_store_off_onto(
+      al_sym("x"),
+      int64_t{16},
+      int64_t{28},
+      tc_off,
+      int64_t{17},
+      _x_th_2
+    );
+    return xa_be_a64_tramp_rest_tc_x9(al_tail(specs), _x_th_3);
+  }
+}
+
+/// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
+[[nodiscard]] AlVal xa_be_a64_tramp_shared_helpers() {
+  const auto specs = xa_be_a64_tramp_tc_specs();
+  const auto a1 = xa_be_a64_tramp_save_tc_x9(specs, sexp(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_save")));
+  const auto a2 = xa_be_a64_tramp_rest_tc_x9(
+    specs,
+    al_cons(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_rest"), a1)
+  );
+  return al_reverse(a2);
+}
+
+/// Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+[[nodiscard]] AlVal xa_be_a64_tramp_save_tc_opt(auto tc_specs, auto base, auto out_p, auto acc) {
+  if (al_truthy(out_p)) {
+    return al_cons(sexp(al_sym("bl"), "__xa_a64_tramp_tc_save"), xa_be_a64_emit_add_off_onto(
+      int64_t{9},
+      int64_t{31},
+      al_fx_add(base, int64_t{288}),
+      int64_t{17},
+      acc
+    ));
+  } else {
+    return xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc);
+  }
+}
+
+/// Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
+[[nodiscard]] AlVal xa_be_a64_tramp_rest_tc_opt(auto tc_specs, auto base, auto out_p, auto acc) {
+  if (al_truthy(out_p)) {
+    return al_cons(sexp(al_sym("bl"), "__xa_a64_tramp_tc_rest"), xa_be_a64_emit_add_off_onto(
+      int64_t{9},
+      int64_t{31},
+      al_fx_add(base, int64_t{288}),
+      int64_t{17},
+      acc
+    ));
+  } else {
+    return xa_be_a64_tramp_restore_tc_loop(tc_specs, base, acc);
+  }
 }
 

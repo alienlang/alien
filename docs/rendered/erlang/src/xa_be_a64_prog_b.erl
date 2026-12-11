@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 9 effectful]
+% [Alien pure view (erlang) | 170 fns, 0 structs | 9 effectful]
 -module(alien_mod).
--export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
+-export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out/7, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers_opt/2, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
 %% Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 xa_be_a64_trampoline_ir() ->
@@ -2754,6 +2754,14 @@ xa_be_a64_tramp_init_gc_slots(I, M, Acc) ->
             )
     end.
 
+%% Compute stack-relative source offset for one AArch64 classified sub-slot `(cls . slot)`.
+% local
+xa_be_a64_tramp_sub_src_off(Pair, Base, FrameSz) ->
+    case (al_car(Pair) =:= "gpr") of
+        true -> al_wrap((Base + al_wrap((160 + al_wrap((al_cdr(Pair) * 8))))));
+        false -> al_wrap((FrameSz + al_cdr(Pair)))
+    end.
+
 %% Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
 xa_be_a64_tramp_marshal_args_cls(Params, ClsList, Base, FrameSz, Acc) ->
     case ((Params =:= nil orelse Params =:= []) orelse (ClsList =:= nil orelse ClsList =:= [])) of
@@ -2766,11 +2774,14 @@ xa_be_a64_tramp_marshal_args_cls(Params, ClsList, Base, FrameSz, Acc) ->
             Cls = al_nth(1, E),
             Slot = al_nth(2, E),
             SlotOff = al_wrap((-16 - al_wrap((Idx * 8)))),
-            SrcOff = case (Cls =:= "gpr") of
-                true -> al_wrap((Base + al_wrap((160 + al_wrap((Slot * 8))))));
-                false -> case (Cls =:= "fpr") of
-                    true -> al_wrap((Base + al_wrap((224 + al_wrap((Slot * 8))))));
-                    false -> al_wrap((FrameSz + Slot))
+            SrcOff = case (Cls =:= "cbytes") of
+                true -> 0;
+                false -> case (Cls =:= "gpr") of
+                    true -> al_wrap((Base + al_wrap((160 + al_wrap((Slot * 8))))));
+                    false -> case (Cls =:= "fpr") of
+                        true -> al_wrap((Base + al_wrap((224 + al_wrap((Slot * 8))))));
+                        false -> al_wrap((FrameSz + Slot))
+                    end
                 end
             end,
             case (Fty =:= "i64") of
@@ -2825,7 +2836,17 @@ xa_be_a64_tramp_marshal_args_cls(Params, ClsList, Base, FrameSz, Acc) ->
                                             _Th3_7 = al_cons([bl, "rt_ffi_cstr_to_val"], _Th2_7),
                                             _Th4_7 = xa_be_a64_emit_store_off_onto(x, 0, 29, SlotOff, 17, _Th3_7),
                                             xa_be_a64_tramp_marshal_args_cls(al_cdr(Params), al_cdr(ClsList), Base, FrameSz, _Th4_7);
-                                            false -> error(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " ++ al_str(Fty)))
+                                            false -> case (Fty =:= "c-bytes") of
+                                                true -> POff = xa_be_a64_tramp_sub_src_off(al_nth(2, E), Base, FrameSz),
+                                                LOff = xa_be_a64_tramp_sub_src_off(al_nth(3, E), Base, FrameSz),
+                                                _Th1_8 = Acc,
+                                                _Th2_8 = xa_be_a64_emit_load_off_onto(x, 0, 31, POff, 17, _Th1_8),
+                                                _Th3_8 = xa_be_a64_emit_load_off_onto(x, 1, 31, LOff, 17, _Th2_8),
+                                                _Th4_8 = al_cons([bl, "rt_ffi_cbytes_to_val"], _Th3_8),
+                                                _Th5_2 = xa_be_a64_emit_store_off_onto(x, 0, 29, SlotOff, 17, _Th4_8),
+                                                xa_be_a64_tramp_marshal_args_cls(al_cdr(Params), al_cdr(ClsList), Base, FrameSz, _Th5_2);
+                                                false -> error(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " ++ al_str(Fty)))
+                                            end
                                         end
                                     end
                                 end
@@ -2966,8 +2987,8 @@ xa_be_a64_tramp_clear_err_onto(LibP, LseP, Done, Retry, Acc) ->
     end.
 
 %% Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-%% with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
-xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP, OnErr) ->
+%% with explicit `lse-p`, `:on-error` sentinel `on-err`, and optional outlined TC helpers (`out-p`).
+xa_be_a64_emit_c_tramp_core_lse_err_opt(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP, OnErr, OutP) ->
     M = xa_list_len(Params),
     ClsList = xa_be_a64_classify_args(Params, TgtDesc, 0),
     GcBytes = xa_be_a64_align_up(al_wrap((al_wrap((M + 3)) * 8)), 16),
@@ -3008,7 +3029,7 @@ xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc,
     end,
     A7 = begin
         _Th1_1 = A6,
-        _Th2_1 = xa_be_a64_tramp_save_tc_loop(TcSpecs, Base, _Th1_1),
+        _Th2_1 = xa_be_a64_tramp_save_tc_opt(TcSpecs, Base, OutP, _Th1_1),
         _Th3_1 = xa_be_a64_tramp_clear_err_onto(
             LibP,
             LseP,
@@ -3079,7 +3100,7 @@ xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc,
         _Th1_5 = A10,
         _Th2_5 = xa_be_a64_emit_load_off_onto(x, 0, 31, al_wrap((Base + 400)), 17, _Th1_5),
         _Th3_5 = al_cons([bl, "rt_ffi_cleanup_unwind"], _Th2_5),
-        _Th4_5 = xa_be_a64_tramp_restore_tc_loop(TcSpecs, Base, _Th3_5),
+        _Th4_5 = xa_be_a64_tramp_rest_tc_opt(TcSpecs, Base, OutP, _Th3_5),
         _Th5_3 = xa_be_a64_tramp_clear_err_onto(
             LibP,
             LseP,
@@ -3120,7 +3141,7 @@ xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc,
         _Th13_1 = al_cons([bl, "rt_arena_unwind_to_depth"], _Th12_1),
         _Th14_1 = xa_be_a64_emit_load_off_onto(x, 0, 31, al_wrap((Base + 400)), 17, _Th13_1),
         _Th15_1 = al_cons([bl, "rt_ffi_cleanup_unwind"], _Th14_1),
-        _Th16_1 = xa_be_a64_tramp_restore_tc_loop(TcSpecs, Base, _Th15_1),
+        _Th16_1 = xa_be_a64_tramp_rest_tc_opt(TcSpecs, Base, OutP, _Th15_1),
         _Th17_1 = al_cons([movz, 16, 1, 0], _Th16_1),
         _Th18_1 = xa_be_a64_emit_store_off_onto(x, 16, 28, 70048, 17, _Th17_1),
         _Th19_1 = xa_be_a64_emit_store_off_onto(x, 27, 28, 70016, 17, _Th18_1),
@@ -3142,6 +3163,20 @@ xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc,
         al_cons([ret], _Th7_4)
     end,
     lists:reverse(A15).
+
+%% Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
+xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP, OnErr) ->
+    xa_be_a64_emit_c_tramp_core_lse_err_opt(
+        CSym,
+        AlienFn,
+        Params,
+        RetTy,
+        LibP,
+        TgtDesc,
+        LseP,
+        OnErr,
+        nil
+    ).
 
 %% Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
 xa_be_a64_emit_c_tramp_core_lse(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP) ->
@@ -4007,8 +4042,8 @@ xa_be_a64_emit_c_tramp_core(CSym, AlienFn, Params, RetTy, LibP, TgtDesc) ->
         ((xa_tgt_os(TgtDesc) =:= "darwin") orelse (xa_tgt_os(TgtDesc) =:= "ios-sim"))),
     xa_be_a64_emit_c_tramp_core_lse(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP).
 
-%% Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
-xa_be_a64_emit_export_c_tramp_lbl_opts_lse(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP) ->
+%% Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP, OutP) ->
     CSym = xa_ffi_exp_c_sym(ExportDecl),
     AlienFn = case is_list(AlienFnLbl) of
         true -> AlienFnLbl;
@@ -4017,7 +4052,29 @@ xa_be_a64_emit_export_c_tramp_lbl_opts_lse(ExportDecl, LibPfx, TgtDesc, AlienFnL
     Params = xa_ffi_exp_params(ExportDecl),
     RetTy = xa_ffi_exp_ret(ExportDecl),
     OnErr = xa_ffi_exp_on_error(ExportDecl),
-    xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP, OnErr).
+    xa_be_a64_emit_c_tramp_core_lse_err_opt(
+        CSym,
+        AlienFn,
+        Params,
+        RetTy,
+        LibP,
+        TgtDesc,
+        LseP,
+        OnErr,
+        OutP
+    ).
+
+%% Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+xa_be_a64_emit_export_c_tramp_lbl_opts_lse(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP, LseP) ->
+    xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(
+        ExportDecl,
+        LibPfx,
+        TgtDesc,
+        AlienFnLbl,
+        LibP,
+        LseP,
+        nil
+    ).
 
 %% Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 xa_be_a64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, TgtDesc, AlienFnLbl, LibP) ->
@@ -4078,8 +4135,8 @@ xa_be_a64_emit_export_c_tramp(ExportDecl, LibPfx, TgtDesc) ->
         al_str(xa_ffi_exp_alien_fn(ExportDecl))
     ).
 
-%% Emit the 5 C-ABI library lifecycle wrapper symbols plus rt_lib_run_init_on_tc (x18 preserved, zero svc).
-xa_be_a64_emit_lib_lifecycle_wrappers(LibPfx) ->
+%% Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, EbP) ->
     Pfx = case is_list(LibPfx) of
         true -> LibPfx;
         false -> ""
@@ -4144,36 +4201,48 @@ xa_be_a64_emit_lib_lifecycle_wrappers(LibPfx) ->
             [lbl, (Pfx ++ "alien_lib_shutdown")],
             [b, "rt_lib_shutdown"],
             [lbl, (Pfx ++ "alien_last_error")],
-            [b, "rt_lib_last_error"],
-            [lbl, (Pfx ++ "alien_ext_bytes_registry_init")],
-            [b, "rt_lib_ext_bytes_registry_init"],
-            [lbl, (Pfx ++ "alien_ext_bytes_bind_registry")],
-            [b, "rt_lib_ext_bytes_bind_registry"],
-            [lbl, (Pfx ++ "alien_ext_bytes_disable_host_reg")],
-            [b, "rt_lib_ext_bytes_disable_host_reg"],
-            [lbl, (Pfx ++ "alien_ext_bytes_set_va_cap")],
-            [b, "rt_lib_ext_bytes_set_va_cap"],
-            [lbl, (Pfx ++ "alien_ext_bytes_va_reserve")],
-            [b, "rt_lib_ext_bytes_va_reserve"],
-            [lbl, (Pfx ++ "alien_ext_bytes_va_release")],
-            [b, "rt_lib_ext_bytes_va_release"],
-            [lbl, (Pfx ++ "alien_ext_bytes_va_quarantine_raw")],
-            [b, "rt_lib_ext_bytes_va_quarantine_raw"],
-            [lbl, (Pfx ++ "alien_ext_bytes_register")],
-            [b, "rt_lib_ext_bytes_register"],
-            [lbl, (Pfx ++ "alien_ext_bytes_pin")],
-            [b, "rt_lib_ext_bytes_pin"],
-            [lbl, (Pfx ++ "alien_ext_bytes_unpin")],
-            [b, "rt_lib_ext_bytes_unpin"],
-            [lbl, (Pfx ++ "alien_ext_bytes_revoke")],
-            [b, "rt_lib_ext_bytes_revoke"],
-            [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_tag")],
-            [b, "rt_lib_ext_bytes_force_revoke_tag"],
-            [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_thread")],
-            [b, "rt_lib_ext_bytes_force_revoke_thread"]
+            [b, "rt_lib_last_error"]
         ],
-        lists:reverse(A1)
+        xa_append_fast(
+            case al_truthy(EbP) of
+                true ->
+                    [
+                        [lbl, (Pfx ++ "alien_ext_bytes_registry_init")],
+                        [b, "rt_lib_ext_bytes_registry_init"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_bind_registry")],
+                        [b, "rt_lib_ext_bytes_bind_registry"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_disable_host_reg")],
+                        [b, "rt_lib_ext_bytes_disable_host_reg"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_set_va_cap")],
+                        [b, "rt_lib_ext_bytes_set_va_cap"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_reserve")],
+                        [b, "rt_lib_ext_bytes_va_reserve"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_release")],
+                        [b, "rt_lib_ext_bytes_va_release"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_va_quarantine_raw")],
+                        [b, "rt_lib_ext_bytes_va_quarantine_raw"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_register")],
+                        [b, "rt_lib_ext_bytes_register"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_pin")],
+                        [b, "rt_lib_ext_bytes_pin"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_unpin")],
+                        [b, "rt_lib_ext_bytes_unpin"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_revoke")],
+                        [b, "rt_lib_ext_bytes_revoke"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_tag")],
+                        [b, "rt_lib_ext_bytes_force_revoke_tag"],
+                        [lbl, (Pfx ++ "alien_ext_bytes_force_revoke_thread")],
+                        [b, "rt_lib_ext_bytes_force_revoke_thread"]
+                    ];
+                false -> nil
+            end,
+            lists:reverse(A1)
+        )
     ).
+
+%% Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+xa_be_a64_emit_lib_lifecycle_wrappers(LibPfx) ->
+    xa_be_a64_emit_lib_lifecycle_wrappers_opt(LibPfx, true).
 
 %% Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
 %% pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs

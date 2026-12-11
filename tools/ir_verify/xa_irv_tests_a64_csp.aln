@@ -89,7 +89,25 @@
       (xav-a64-csp-t-dump "xfn_csp7" 5 (xav-a64-csp-f-body "xfn_csp7" '((movz 16 9 0) (lbl 98) (mov-rr 3 16)))))
     (list "a64-csp-pos-frame-store" nil (xav-a64-csp-t-dump "xfn_csp6" 5 (xav-a64-csp-f-body "xfn_csp6" '((sub-i 8 29 24) (stur-x 0 8 0)))))
     ;; an explicit call of rt_b_error that keeps running (no forwarding epilogue) is an ordinary call record
-    (list "a64-csp-pos-air-rt-b-error" nil (xav-a64-csp-t-dump "xfn_csp5" 5 (xav-a64-csp-f-call "xfn_csp5" nil)))))
+    (list "a64-csp-pos-air-rt-b-error" nil (xav-a64-csp-t-dump "xfn_csp5" 5 (xav-a64-csp-f-call "xfn_csp5" nil)))
+    ;; P9-2 R1-R4 positive: counted frame with nil-filled GC slots, x19 saved in GC slot, fixnum arithmetic + NEON nil-fill
+    (list "a64-r14-pos-counted-nil-root" nil
+      (xav-a64-csp-t-dump "xfn_r14p1" 3
+        '((lbl "xfn_r14p1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 3 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stp-off 16 16 29 -4)
+          (tst-bm 0 0 2) (bcond "ne" ".Lskip") (add-i 19 0 8) (stur-x 19 29 -24) (bl "rt_b_cons")
+          (lbl ".Lskip") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-r14-pos-fixnum-guard-mul" nil
+      (xav-a64-csp-t-dump "xfn_r14p2" 2
+        '((lbl "xfn_r14p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (tst-bm 0 0 2) (bcond "ne" ".Lskip") (movz 11 3 0) (mul 19 0 11) (stur-x 19 29 -24) (bl "rt_b_cons")
+          (lbl ".Lskip") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-r14-pos-neon-nil-fill" nil
+      (xav-a64-csp-t-dump "xfn_r14p3" 5
+        '((lbl "xfn_r14p3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+          (movz 16 5 0) (stp-off 19 16 29 -2) (movz 16 7 0) (v-dup-gpr d2 31 16)
+          (stp-q-off 31 31 29 -3) (bl "rt_b_cons") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
 ;; Machine-fault negative with re-derived evidence (`want` the rejecting rule's message).
 (def- xav-a64-csp-mfault ((nm str) (ngc i64) (insts list) (want str)) -> list
@@ -402,11 +420,145 @@
                      (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))
       "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]")))
 
-;; All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
+;; Helper building a `-v1` AArch64 MIR dump with explicit `ngc` so `xav-a64-gc-r14-verify-mod` is exercised directly.
+(def- xav-a64-r14-v1 ((fname str) (ngc i64) (insts list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fname ngc 64 t insts))))
+
+;; P9-2 AArch64 GC-root value-kind R1-R4 negative fault-injection fixtures (13 cases covering R1, R2, R3, R4).
+(def- xav-a64-neg-gc-r14-cases () -> list
+  (list
+    ;; R1: uninitialized counted GC slot [x29-24] at GC call
+    (list "a64-r14-neg-r1-uninit-slot" nil
+      (xav-a64-csp-t-dump "xfn_r14n1" 2
+        '((lbl "xfn_r14n1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R1: raw untagged arithmetic (add-i +1) stored into GC slot [x29-24] before GC call
+    (list "a64-r14-neg-r1-raw-alu-slot" nil
+      (xav-a64-csp-t-dump "xfn_r14n2" 2
+        '((lbl "xfn_r14n2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (add-i 1 0 1) (stur-x 1 29 -24) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R1: raw right-shifted integer (sbfm) live in callee-saved GC root reg x19 at GC call
+    (list "a64-r14-neg-r1-raw-x19" nil
+      (xav-a64-csp-t-dump "xfn_r14n3" 2
+        '((lbl "xfn_r14n3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (sbfm 19 0 3 63) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19")
+    ;; R1: raw float bits (fmov-xd) live in callee-saved GC root reg x20 at GC call
+    (list "a64-r14-neg-r1-fmov-x20" nil
+      (xav-a64-csp-t-dump "xfn_r14n4" 2
+        '((lbl "xfn_r14n4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 20 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (fmov-xd 20 0) (bl "rt_b_cons")
+          (ldur-x 20 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw unboxed value in callee-saved GC root reg x20")
+    ;; R1: raw value smuggled through raw stack slot [x29-32] and reloaded into GC slot [x29-24]
+    (list "a64-r14-neg-r1-raw-stack-smuggle" nil
+      (xav-a64-csp-t-dump "xfn_r14n5" 2
+        '((lbl "xfn_r14n5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (add-i 1 0 1) (stur-x 1 29 -32) (ldur-x 2 29 -32) (stur-x 2 29 -24) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R3+R1: post-call clobbered scratch reg x1 (after rt_b_cons) stored into GC slot before second GC call
+    (list "a64-r14-neg-r3-post-call-scratch" nil
+      (xav-a64-csp-t-dump "xfn_r14n6" 2
+        '((lbl "xfn_r14n6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (bl "rt_b_cons") (stur-x 1 29 -24) (movz 1 7 0) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R2: unboxed float store `str-d` via sp (`[sp+8] == [x29-24]`) overlapping GC root slot
+    (list "a64-r14-neg-r2-fp-in-gc-slot" nil
+      (xav-a64-r14-v1 "xfn_r14n7" 2
+        '((lbl "xfn_r14n7") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (str-d 0 31 8)
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R2 violation: unboxed float/narrow write")
+    ;; R2: unboxed non-nil SIMD store `str-q` via sp (`[sp+16] == [x29-32]`) overlapping GC root slots
+    (list "a64-r14-neg-r2-simd-in-gc-slot" nil
+      (xav-a64-r14-v1 "xfn_r14n8" 3
+        '((lbl "xfn_r14n8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 3 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stp-off 16 16 29 -4)
+          (str-q 0 31 16)
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R2 violation: unboxed SIMD write")
+    ;; R2: narrow 32-bit store `str-w` via sp (`[sp+8] == [x29-24]`) overlapping GC root slot
+    (list "a64-r14-neg-r2-narrow-in-gc-slot" nil
+      (xav-a64-r14-v1 "xfn_r14n9" 2
+        '((lbl "xfn_r14n9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (str-w 0 31 8)
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R2 violation: unboxed float/narrow write")
+    ;; R3/R4: non-constant overwrite of counted GC header `[sp+24] == [x29-8]`
+    (list "a64-r14-neg-r3-corrupt-hdr" nil
+      (xav-a64-r14-v1 "xfn_r14n10" 2
+        '((lbl "xfn_r14n10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (str-x 0 31 24)
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R3/R4 violation: non-constant or invalid GC frame header")
+    ;; R4: missing counted frame header [x29-8] when meta-ngc > 0 at GC call
+    (list "a64-r14-neg-r4-missing-hdr" nil
+      (xav-a64-r14-v1 "xfn_r14n11" 2
+        '((lbl "xfn_r14n11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (bl "rt_b_cons") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R4 violation: GC-capable call rt_b_cons without counted frame header")
+    ;; R4: counted header N=1 smaller than required meta-ngc=3 at GC call
+    (list "a64-r14-neg-r4-hdr-too-small" nil
+      (xav-a64-r14-v1 "xfn_r14n12" 3
+        '((lbl "xfn_r14n12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 1 0) (stp-off 19 16 29 -2) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R4 violation: GC frame header count N=1 < required 3")
+    ;; R4: modified callee-saved GC root reg x19 saved ONLY in raw area [x29-32] below GC slots [x29-24..-16]
+    (list "a64-r14-neg-r4-csroot-in-raw" nil
+      (xav-a64-r14-v1 "xfn_r14n13" 2
+        '((lbl "xfn_r14n13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 2 0) (stur-x 16 29 -8) (movz 16 7 0) (stp-off 16 16 29 -3)
+          (stur-x 19 29 -32) (mov-rr 19 0) (bl "rt_b_cons")
+          (ldur-x 19 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot")
+    ;; R1: arithmetic on unguarded entry param x0 (may be heap pointer) must NOT be treated as fixnum
+    (list "a64-r14-neg-r1-unguarded-param-add" nil
+      (xav-a64-r14-v1 "xfn_r14n14" 2
+        '((lbl "xfn_r14n14") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (add-r 1 0 0) (stur-x 1 29 -24) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R1: unrelated cbz on x1 must NOT consume a preceding tst-bm flag proof for x8
+    (list "a64-r14-neg-r1-unrelated-cbz-tst" nil
+      (xav-a64-r14-v1 "xfn_r14n15" 2
+        '((lbl "xfn_r14n15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (movz 8 1 0) (movz 1 0 0) (tst-bm 8 0 2) (cbz 1 ".Ltaken")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+          (lbl ".Ltaken") (stur-x 8 29 -24) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/uninit value live in GC-root slot")
+    ;; R2: unaligned 64-bit stur-x at [x29-31] overlapping counted GC slots [-32,-24] must be rejected
+    (list "a64-r14-neg-r2-unaligned-stur-gc" nil
+      (xav-a64-r14-v1 "xfn_r14n16" 3
+        '((lbl "xfn_r14n16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+          (movz 16 3 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stp-off 16 16 29 -4)
+          (movz 8 1 0) (stur-x 8 29 -31) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots")))
+
+;; All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 (def- xav-a64-neg-csp-cases () -> list
   (append (xav-a64-neg-csp-cases-a)
     (append (xav-a64-neg-csp-cases-b)
-      (append (xav-a64-neg-csp-cases-c) (append (xav-a64-neg-l2-cases) (xav-a64-neg-x27-pin-cases))))))
+      (append (xav-a64-neg-csp-cases-c)
+        (append (xav-a64-neg-gc-r14-cases) (append (xav-a64-neg-l2-cases) (xav-a64-neg-x27-pin-cases)))))))
 
 ;; `xs` without its first `k` elements.
 (def- xav-a64-csp-drop-n ((xs list) (k i64)) -> list
