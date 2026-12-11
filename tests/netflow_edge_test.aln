@@ -220,6 +220,25 @@
       (if ok (fuzz-loop (fx+ i 1) (rng s) fx)
         (cat "FAIL trial=" (str i) " cat=" (str k) " seed=" (str s))))))
 
+;; Fills a dense n-vertex undirected graph for Stoer-Wagner stack-safety testing.
+(def- fill-sw-dense ((n i64) (i i64) (j i64) (k i64) (u !i32-vec) (v !i32-vec) (w !i64-vec))
+    -> (values i32-vec i32-vec i64-vec)
+  (cond
+    ((fx>= i n) (values u v w))
+    ((fx>= j n) (fill-sw-dense n (fx+ i 1) (fx+ i 2) k u v w))
+    (t (fill-sw-dense n i (fx+ j 1) (fx+ k 1)
+         (i32-vec-set u k i) (i32-vec-set v k j) (i64-vec-set w k (fx+ 1 (fxmod (fx+ i j) 5)))))))
+
+;; Verifies Stoer-Wagner on an 80-vertex complete graph completes cleanly in O(1) stack.
+(def- test-sw-dense () -> bool
+  (let ((n 80) (m (fx/ (fx* 80 79) 2)))
+    (bind (u v w) (fill-sw-dense n 0 1 0 (i32-vec-make m 0) (i32-vec-make m 0) (i64-vec-make m 0))
+      (match (nf/netflow-global-mincut n u v w (nf/netflow-default-limits))
+        ((r/Ok res) (> (nf/globalmincutresult-cut-weight res) 0))
+        ((r/Err _) nil)))))
+
 ;; Pure entry point: any raise or failed category aborts with diagnostic.
 (def main () -> str
-  (fuzz-loop 0 2463534242 (build-fix)))
+  (if (not (test-sw-dense))
+    "FAIL test-sw-dense"
+    (fuzz-loop 0 2463534242 (build-fix))))
