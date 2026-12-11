@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -48,18 +49,31 @@ int main(int argc, char **argv) {
         _exit(127);
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return 2;
-    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXIT);
-    ptrace(PTRACE_CONT, pid, 0, 0);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 2;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXIT) != 0 ||
+        ptrace(PTRACE_CONT, pid, 0, 0) != 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        return 2;
+    }
 
     long rss_kb = 0, pss_kb = 0, anon_rw_kb = 0;
     int exit_code = 0;
-    while (waitpid(pid, &status, 0) > 0) {
+    int smaps_read = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         if ((status >> 8) == (SIGTRAP | (PTRACE_EVENT_EXIT << 8))) {
             char path[64];
             snprintf(path, sizeof(path), "/proc/%d/smaps", pid);
             FILE *f = fopen(path, "r");
             if (f) {
+                smaps_read = 1;
                 char line[512];
                 int in_anon_rw = 0;
                 while (fgets(line, sizeof(line), f)) {
@@ -88,6 +102,7 @@ int main(int argc, char **argv) {
             break;
         }
     }
+    if (!smaps_read) return 1;
     printf("{\"exit_code\":%d,\"rss_kb\":%ld,\"pss_kb\":%ld,\"anon_rw_kb\":%ld}\n",
            exit_code, rss_kb, pss_kb, anon_rw_kb);
     return 0;

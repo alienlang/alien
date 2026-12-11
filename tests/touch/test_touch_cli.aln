@@ -712,6 +712,77 @@
                       (not (= (at r-rp7 0) 0)))))
     (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (replay-edge-checks cli app out))))
 
+;; Check that every 2-byte UTF-8 sequence starting with 0xC3 in s is followed by a valid continuation byte.
+(def- valid-utf8-c3-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((= (at s i) 195)
+     (and (< (+ i 1) n)
+          (= (fxand (at s (+ i 1)) 192) 128)
+          (valid-utf8-c3-p s (+ i 2) n)))
+    (t (valid-utf8-c3-p s (+ i 1) n))))
+
+;; Repeat a string k times for constructing long UTF-8 diagnostic regression lines.
+(def- rep-str ((s str) (k i64) (acc (list str))) -> str
+  (if (<= k 0) (bytes-concat acc) (rep-str s (- k 1) (cons s acc))))
+
+;; Wave 26C security & UTF-8 diagnostic regressions: symlink escape refusal, flag-path guard, UTF-8 codepoint columns & windowing.
+(def- init-pack-sec-utf8-check ((cli str) (app-path str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d-sym (cat out "/w26c_init_sym"))
+         (victim (cat out "/w26c_victim_outside"))
+         (_ (sh/mkdir-p d-sym))
+         (_ (sh/exec-cmd (list "ln" "-s" "--" victim (cat d-sym "/app.aln")) ""))
+         (r-isym (sh/exec-cmd (list cli "init" d-sym "--name" "SymInit") ""))
+         (f1 (result "CLI init refuses dangling symlink starter file without creating victim" r-isym
+                     (and (not (= (at r-isym 0) 0)) (not (sh/exists-p victim)))))
+         (p-sym (cat out "/w26c_pack_sym"))
+         (p-vic (cat out "/w26c_pack_vic_dir"))
+         (_ (sh/mkdir-p p-sym))
+         (_ (sh/mkdir-p p-vic))
+         (_ (sh/exec-cmd (list "ln" "-s" "--" p-vic (cat p-sym "/web")) ""))
+         (r-psym (sh/exec-cmd (list cli "pack" app-path "--target" "web" "--out" p-sym "--name" "SymPack") ""))
+         (f2 (result "CLI pack refuses symlinked web/ target directory without writing through" r-psym
+                     (and (not (= (at r-psym 0) 0)) (not (sh/exists-p (cat p-vic "/index.html"))))))
+         (p-fsym (cat out "/w26c_pack_fsym"))
+         (sec-f (cat out "/w26c_secret.txt"))
+         (_ (write-file sec-f "KEEP_SECRET"))
+         (_ (sh/mkdir-p (cat p-fsym "/web")))
+         (_ (sh/exec-cmd (list "ln" "-s" "--" sec-f (cat p-fsym "/web/index.html")) ""))
+         (r-fsym (sh/exec-cmd (list cli "pack" app-path "--target" "web" "--out" p-fsym "--name" "SymFile") ""))
+         (f3 (result "CLI pack refuses file symlink destination without overwriting target" r-fsym
+                     (and (not (= (at r-fsym 0) 0)) (equal (read-file sec-f) "KEEP_SECRET"))))
+         (r-dash (sh/exec-cmd (list cli "pack" app-path "--target" "ios" "--out" "-z" "--name" "DashOut") ""))
+         (f4 (result "CLI pack rejects leading-dash --out without creating ./-z" r-dash
+                     (and (not (= (at r-dash 0) 0)) (not (sh/exists-p "-z")))))
+         (u8-src (cat out "/w26c_utf8_err.aln"))
+         (_ (write-file u8-src
+              (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) (cons (make-State 0) nil))\n"
+                   "(def view ((s State)) (v-text 1 (default-style) \"日本語テスト\" bad_tok))\n")))
+         (r-u8 (sh/exec-cmd (list cli "a11y-lint" u8-src) ""))
+         (u8-err (at r-u8 2))
+         (f5 (result "CLI UTF-8 diagnostic reports exact codepoint column (4:58, not byte 4:70)" r-u8
+                     (and (not (= (at r-u8 0) 0))
+                          (s/contains u8-err (cat " --> " u8-src ":4:58"))
+                          (s/contains u8-err "^~~~~~~"))))
+         (long-src (cat out "/w26c_long_utf8.aln"))
+         (e-rep (rep-str "é" 70 nil))
+         (_ (write-file long-src
+              (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) (cons (make-State 0) nil))\n"
+                   "(def view ((s State)) (v-text 1 (default-style) \"" e-rep "\" bad_tok))\n")))
+         (r-long (sh/exec-cmd (list cli "a11y-lint" long-src) ""))
+         (lerr (at r-long 2))
+         (f6 (result "CLI long UTF-8 line diagnostic windows cleanly with valid UTF-8 and caret" r-long
+                     (and (not (= (at r-long 0) 0))
+                          (valid-utf8-c3-p lerr 0 (len lerr))
+                          (s/contains lerr "...")
+                          (s/contains lerr "bad_tok")
+                          (s/contains lerr "^~~~~~~")))))
+    (+ f1 f2 f3 f4 f5 f6)))
+
 ;; Wave 26C: Verify `init`, `pack --target all` (SwiftPM/AAR/Web SRI), repo overlap guard, and file:line:col caret diagnostics.
 (def- init-pack-diag-check ((cli str) (out str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((app-dir (cat out "/w26c_init_app"))
@@ -792,7 +863,7 @@
          (f10 (result "CLI build --target wasm + symbolicate resolves fn_id=1 to exact helper-div line 3" r-sym
                       (and (= (at r-sb 0) 0) (= (at r-sym 0) 0)
                            (s/contains (at r-sym 1) (cat sym-src ":3"))))))
-    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (init-pack-sec-utf8-check cli (cat app-dir "/app.aln") out))))
 
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
