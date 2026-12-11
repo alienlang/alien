@@ -5215,11 +5215,18 @@
     ((not (s/contains code (car reqs))) (car reqs))
     (t (rv-first-missing-substr code (cdr reqs)))))
 
-;; Ordered shards of the compiler module driver (src/xa_comp_mod.aln split in Wave R4a) read as one source text.
+;; Ordered shards of the compiler module driver (src/xa_comp_mod.aln and its shards) read as one source text.
 (def rv-comp-mod-shards ()
-  (list "src/xa_comp_mod.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln"
-        "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln"
+  (list "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln"
+        "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln"
+        "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln"
         "src/xa_comp_mod_obj.aln"))
+
+;; Ordered XAO linker shards checked by the static macro and cache parity gate.
+(def rv-xao-linker-shards ()
+  (list "tools/xao_linker/xa_xao_objects.aln" "tools/xao_linker/xa_xao_interfaces.aln"
+        "tools/xao_linker/xa_xao_interfaces_b.aln" "tools/xao_linker/xa_xao_build.aln"
+        "tools/xao_linker/xa_xao_build_b.aln"))
 
 ;; Read and join the files rels under root, returning (t . text) or (nil . err) naming the first unreadable file.
 (def rv-try-read-files (root rels acc) (!fs-ro !try)
@@ -5233,21 +5240,15 @@
 ;; Verify the static macro and XAO cache parity invariants in the compiler, linker shards and Lean model.
 (def rv-check-macro-static-parity (root macro-proofs-stripped) (!fs-ro !try)
   (let* ((cm-rd (rv-try-read-files root (rv-comp-mod-shards) nil))
-         (obj-path "tools/xao_linker/xa_xao_objects.aln")
-         (build-path "tools/xao_linker/xa_xao_build.aln")
-         (obj-rd (rv-try-read-file (sh/path-join root obj-path)))
-         (build-rd (rv-try-read-file (sh/path-join root build-path))))
+         (lk-rd (rv-try-read-files root (rv-xao-linker-shards) nil)))
     (cond
       ((not (car cm-rd))
        (cons 'err (cat "Live macro parity gate: cannot read " (cdr cm-rd))))
-      ((not (car obj-rd))
-       (cons 'err (cat "Live macro parity gate: cannot read " obj-path ": " (cdr obj-rd))))
-      ((not (car build-rd))
-       (cons 'err (cat "Live macro parity gate: cannot read " build-path ": " (cdr build-rd))))
+      ((not (car lk-rd))
+       (cons 'err (cat "Live macro parity gate: cannot read " (cdr lk-rd))))
       (t
        (let* ((comp-mod-code (rv-strip-lisp-line-comments (cdr cm-rd)))
-              (linker-code (cat (rv-strip-lisp-line-comments (cdr obj-rd)) "\n"
-                                (rv-strip-lisp-line-comments (cdr build-rd))))
+              (linker-code (rv-strip-lisp-line-comments (cdr lk-rd)))
               (cmap (rv-extract-lean-nat-consts (s/split-lines macro-proofs-stripped) (map)))
               (parse-mg (rv-extract-def-block comp-mod-code "xa-umac-parse-mg-id-loop"))
               (max-mg (rv-extract-def-block comp-mod-code "xa-umac-max-mg-loop"))
