@@ -3,9 +3,7 @@ import { TextMeasurer, watchMeasureEnv } from "./am_web_measure.mjs";
 import { AlienWebNativeRegistry, dispatchNative, installStandardServices } from "./am_web_native.mjs";
 import { AbortBreaker, ModalHistory, Reconciler, prepare } from "./am_web_reconciler.mjs";
 import { Coalescer, EMPTY_LEDGER, GestureController, buildCancelBatch, issuePermit, ledgerAdd, ledgerRemove } from "./am_web_gestures.mjs";
-export const WASM_EXPORTS = Object.freeze(("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step "
-+ "provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch "
-+ "committed_frame_seq").split(" ").map((n) => "am_wasm_" + n));
+export const WASM_EXPORTS = Object.freeze("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch committed_frame_seq".split(" ").map((n) => "am_wasm_" + n));
 const HALT = Symbol("halt"), OA = Object.assign;
 export class AlienWebHost {
 constructor(o) {
@@ -76,8 +74,8 @@ return trsInvert(n.f[2] / 16, n.f[3] / 16, ...T, cx - pr.left - n.f[0] / 16, cy 
 parentInv(id) {
 let a = 0, s = 1;
 for (let n = this.node(this.node(id)?.parent); n; n = this.node(n.parent)) { a += (n.p[26] | 0) * Math.PI / 2880; s *= (n.p[23] ?? 256) / 256; }
-const c = Math.cos(a) / s, sn = Math.sin(a) / s;
-return (dx, dy) => [Math.round(dx * c + dy * sn), Math.round(dy * c - dx * sn)];
+const c = s ? Math.cos(a) / s : 0, sn = s ? Math.sin(a) / s : 0;
+return (dx, dy) => [dx * c + dy * sn, dy * c - dx * sn].map((v) => cl(Math.round(v) || 0, AM.AM_Q4_COORD_MIN, AM.AM_Q4_COORD_MAX));
 }
 ready() { return this.state === "READY"; }
 emitContinuous(r) { if (this.ready()) this.coal.push(r); }

@@ -1759,10 +1759,10 @@
         (cons seen acc)
         (collect-skips-lines (s/split-lines txt) seen acc)))))
 
-;; Spawn one shard redirecting output to log-path under a 360s timeout guard (zero pipe blocking).
+;; Spawn one shard redirecting output to log-path under a 360s timeout guard with 10s SIGKILL escalation (zero pipe blocking).
 (def- spawn-shard ((bin str) (k str) (root str) (log-path str)) -> i64 (!io !exec)
   (proc-spawn (list "/bin/sh" "-c"
-                    "if command -v timeout >/dev/null 2>&1; then exec timeout 360 \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; else exec \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; fi"
+                    "if command -v timeout >/dev/null 2>&1; then exec timeout -k 10 360 \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; else exec \"$1\" --shard \"$2\" \"$3\" > \"$4\" 2>&1; fi"
                     "_" bin k root log-path)))
 
 ;; Parse bounded job count 1..4 from --jobs N or ALIEN_TOUCH_TEST_JOBS (default 4).
@@ -1839,9 +1839,7 @@
 
 ;; Dispatch --shard k, --inner (sequential), or default run-counted (with optional --jobs 1..4).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
-         (env-j (sys-getenv "ALIEN_TOUCH_TEST_JOBS"))
-         (def-jobs (if (null env-j) 4 (parse-jobs env-j))))
+  (let ((args (cdr (sys-argv))))
     (cond
       ((and (= (len args) 3) (equal (car args) "--shard"))
        (let* ((k (car (cdr args)))
@@ -1865,7 +1863,10 @@
        (run-counted (car (cdr (cdr args))) (parse-jobs (car (cdr args)))))
       ((and (= (len args) 3) (equal (car (cdr args)) "--jobs"))
        (run-counted (car args) (parse-jobs (car (cdr (cdr args))))))
-      ((= (len args) 1) (run-counted (car args) def-jobs))
+      ((= (len args) 1)
+       (let* ((env-j (sh/getenv "ALIEN_TOUCH_TEST_JOBS"))
+              (def-jobs (if (null env-j) 4 (parse-jobs env-j))))
+         (run-counted (car args) def-jobs)))
       (t
        (print-err "usage: run_touch_tests.aln [--jobs 1..4] SCRATCH_DIR (from repository root)")
        2))))
