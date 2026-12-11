@@ -16,6 +16,10 @@ import {
   ADMP_WASM_TOTAL_CAP,
   ADMQ_MAX_BYTES,
   ADMR_MAX_BYTES,
+  ADMS_MAX_FILE_BYTES,
+  ADMS_MIN_BYTES,
+  ADMS_V2_MAX_FILE_BYTES,
+  ADMS_V2_MIN_BYTES,
   AlienDBError,
   DUR_CLASS_NONE,
   DUR_CLASS_TERM,
@@ -29,6 +33,8 @@ import {
   PROFILE_SEARCH,
   assertI61,
   assertU60,
+  crc32c,
+  crc32cUpdate,
   durModeFromName,
   errorCodeFromStatus,
 } from './admp_codec.mjs';
@@ -41,7 +47,246 @@ function isSealedManifestSlotBytes(bytes) {
   const ver = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
   if (ver !== 1) return false;
   const flags = bytes[18] | (bytes[19] << 8);
-  return (flags & 1) !== 0;
+  // Sealed ADME v1 manifests set bit 0 AND non-zero suite bits 1..3 (0x0003); unsealed ADMS v2 uses 0x0001.
+  return (flags & 1) !== 0 && (flags & 0x000e) !== 0;
+}
+
+function u16LELocal(b, off) {
+  return (b[off] | (b[off + 1] << 8)) >>> 0;
+}
+
+function u32LELocal(b, off) {
+  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+}
+
+function u64LELocal(b, off) {
+  return BigInt(u32LELocal(b, off)) | (BigInt(u32LELocal(b, off + 4)) << 32n);
+}
+
+/** Deep-clone an Mv argument tree synchronously so caller mutations while queued can never smuggle blocked ops. */
+function cloneMvSnapshot(v, depth = 0) {
+  if (depth > 16) {
+    throw new AlienDBError('bad-arg', 'maintain arguments exceed maximum nesting depth');
+  }
+  if (v === null || v === undefined || typeof v === 'boolean' || typeof v === 'bigint' ||
+      typeof v === 'number' || typeof v === 'string') {
+    return v;
+  }
+  if (v instanceof Uint8Array) {
+    return new Uint8Array(v);
+  }
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) {
+      out[i] = cloneMvSnapshot(v[i], depth + 1);
+    }
+    return Object.freeze(out);
+  }
+  throw new AlienDBError('bad-arg', 'unsupported value type in maintain arguments');
+}
+
+/** Parse expected SegEntry length & CRC32C for segName from a 64 KiB ADMN manifest slot. */
+function findManifestSegMeta(slot, segName) {
+  if (!(slot instanceof Uint8Array) || slot.byteLength !== 65536) return null;
+  if (slot[0] !== 0x41 || slot[1] !== 0x44 || slot[2] !== 0x4d || slot[3] !== 0x4e) return null;
+  const ns = u16LELocal(slot, 88);
+  const ng = u16LELocal(slot, 90);
+  const enc = new TextEncoder().encode(segName);
+  let off = 96 + ns * 12;
+  for (let i = 0; i < ng; i++) {
+    if (off + 72 > 65532) return null;
+    const nlen = u16LELocal(slot, off + 4);
+    if (nlen === enc.length && nlen <= 32) {
+      let eq = true;
+      for (let j = 0; j < nlen; j++) {
+        if (slot[off + 6 + j] !== enc[j]) { eq = false; break; }
+      }
+      if (eq) {
+        return {
+          length: Number(u64LELocal(slot, off + 40)),
+          crc32c: u32LELocal(slot, off + 48),
+        };
+      }
+    }
+    off += 72;
+  }
+  return null;
+}
+
+const I61_MIN_BIG = -(1n << 60n);
+
+/** Decode canonical signed 61-bit LE integer from 8 bytes; returns null on non-canonical top 4 bits. */
+function decodeCanonicalI61LE(buf, off) {
+  const lo = u32LELocal(buf, off);
+  const hi = u32LELocal(buf, off + 4);
+  const top4 = (hi & 0xf0000000) >>> 0;
+  if (top4 === 0) return (BigInt(hi) << 32n) | BigInt(lo);
+  if (top4 === 0xf0000000) {
+    const low60 = (BigInt(hi & 0x0fffffff) << 32n) | BigInt(lo);
+    return I61_MIN_BIG + low60;
+  }
+  return null;
+}
+
+/** Full ADRS v2 structural validator over an in-memory payload Uint8Array (header, ADSC, directory, PKs, offsets). */
+function verifyAdrsFullStructMem(pay, payLen) {
+  if (!(pay instanceof Uint8Array) || payLen < 24 || pay.byteLength < payLen) return false;
+  if (pay[0] !== 0x41 || pay[1] !== 0x44 || pay[2] !== 0x52 || pay[3] !== 0x53) return false;
+  if (u32LELocal(pay, 4) !== 2) return false;
+  const nt = u32LELocal(pay, 8);
+  const dirOff = u32LELocal(pay, 12);
+  const rowsOff = u32LELocal(pay, 16);
+  const slen = u32LELocal(pay, 20);
+  if (nt > 256 || slen < 14) return false;
+  const expDir = 24 + slen;
+  const expRows = expDir + nt * 24;
+  if (dirOff !== expDir || rowsOff !== expRows || expRows > payLen) return false;
+  if (pay[24] !== 0x41 || pay[25] !== 0x44 || pay[26] !== 0x53 || pay[27] !== 0x43 ||
+      u32LELocal(pay, 28) !== 1) {
+    return false;
+  }
+  let prevEnd = expRows;
+  for (let i = 0; i < nt; i++) {
+    const deOff = dirOff + i * 24;
+    const tid = decodeCanonicalI61LE(pay, deOff);
+    if (tid === null || tid < 1n) return false;
+    const nrows = u32LELocal(pay, deOff + 8);
+    const pkOff = u32LELocal(pay, deOff + 12);
+    const offsOff = u32LELocal(pay, deOff + 16);
+    const endOff = u32LELocal(pay, deOff + 20);
+    if (nrows > 1000000 || pkOff < prevEnd) return false;
+    const expOffs = pkOff + nrows * 8;
+    const dataStart = expOffs + (nrows + 1) * 4;
+    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen) return false;
+    let prevPk = null;
+    for (let j = 0; j < nrows; j++) {
+      const pk = decodeCanonicalI61LE(pay, pkOff + j * 8);
+      if (pk === null || (prevPk !== null && pk <= prevPk)) return false;
+      prevPk = pk;
+    }
+    let prevO = u32LELocal(pay, offsOff);
+    if (prevO !== dataStart) return false;
+    for (let j = 1; j <= nrows; j++) {
+      const oi = u32LELocal(pay, offsOff + j * 4);
+      if (oi < prevO || oi > endOff) return false;
+      prevO = oi;
+    }
+    if (prevO !== endOff) return false;
+    prevEnd = endOff;
+  }
+  return true;
+}
+
+/** Bounded full ADRS v2 structural validator over a SyncAccessHandle (payload starts at file offset 80). */
+function verifyAdrsFullStructSh(sh, payLen, chunkBuf) {
+  if (payLen < 24) return false;
+  const readExact = (off, len) => {
+    const b = new Uint8Array(len);
+    return sh.read(b, { at: off }) === len ? b : null;
+  };
+  const hdr = readExact(80, 24);
+  if (!hdr || hdr[0] !== 0x41 || hdr[1] !== 0x44 || hdr[2] !== 0x52 || hdr[3] !== 0x53) return false;
+  if (u32LELocal(hdr, 4) !== 2) return false;
+  const nt = u32LELocal(hdr, 8);
+  const dirOff = u32LELocal(hdr, 12);
+  const rowsOff = u32LELocal(hdr, 16);
+  const slen = u32LELocal(hdr, 20);
+  if (nt > 256 || slen < 14) return false;
+  const expDir = 24 + slen;
+  const expRows = expDir + nt * 24;
+  if (dirOff !== expDir || rowsOff !== expRows || expRows > payLen) return false;
+  const scHdr = readExact(80 + 24, 8);
+  if (!scHdr || scHdr[0] !== 0x41 || scHdr[1] !== 0x44 || scHdr[2] !== 0x53 || scHdr[3] !== 0x43 ||
+      u32LELocal(scHdr, 4) !== 1) {
+    return false;
+  }
+  let prevEnd = expRows;
+  for (let i = 0; i < nt; i++) {
+    const de = readExact(80 + dirOff + i * 24, 24);
+    if (!de) return false;
+    const tid = decodeCanonicalI61LE(de, 0);
+    if (tid === null || tid < 1n) return false;
+    const nrows = u32LELocal(de, 8);
+    const pkOff = u32LELocal(de, 12);
+    const offsOff = u32LELocal(de, 16);
+    const endOff = u32LELocal(de, 20);
+    if (nrows > 1000000 || pkOff < prevEnd) return false;
+    const expOffs = pkOff + nrows * 8;
+    const dataStart = expOffs + (nrows + 1) * 4;
+    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen) return false;
+    let prevPk = null;
+    let remPks = nrows;
+    let curPkOff = 80 + pkOff;
+    while (remPks > 0) {
+      const batch = Math.min(8192, remPks);
+      const view = chunkBuf.subarray(0, batch * 8);
+      if (sh.read(view, { at: curPkOff }) !== batch * 8) return false;
+      for (let j = 0; j < batch; j++) {
+        const pk = decodeCanonicalI61LE(view, j * 8);
+        if (pk === null || (prevPk !== null && pk <= prevPk)) return false;
+        prevPk = pk;
+      }
+      curPkOff += batch * 8;
+      remPks -= batch;
+    }
+    let prevO = dataStart;
+    let remOffs = nrows + 1;
+    let curOOff = 80 + offsOff;
+    let firstO = true;
+    while (remOffs > 0) {
+      const batch = Math.min(16384, remOffs);
+      const view = chunkBuf.subarray(0, batch * 4);
+      if (sh.read(view, { at: curOOff }) !== batch * 4) return false;
+      for (let j = 0; j < batch; j++) {
+        const oi = u32LELocal(view, j * 4);
+        if (firstO) {
+          if (oi !== dataStart) return false;
+          firstO = false;
+        } else if (oi < prevO || oi > endOff) {
+          return false;
+        }
+        prevO = oi;
+      }
+      curOOff += batch * 4;
+      remOffs -= batch;
+    }
+    if (prevO !== endOff) return false;
+    prevEnd = endOff;
+  }
+  return true;
+}
+
+/** Verify inner ADMS v1 plaintext (exact length, kind, version=1, 3-way trailer, full ADRS structure for ROWS). */
+function verifySealedInnerV1(pt, expLen, expCrc, expKind = 2) {
+  if (!(pt instanceof Uint8Array) || pt.byteLength < ADMS_MIN_BYTES ||
+      pt.byteLength > ADMS_MAX_FILE_BYTES || pt.byteLength !== expLen) {
+    return false;
+  }
+  if (pt[0] !== 0x41 || pt[1] !== 0x44 || pt[2] !== 0x4d || pt[3] !== 0x53) return false;
+  if (u32LELocal(pt, 4) !== 1 || pt[8] !== expKind || pt[9] !== 0 || pt[10] !== 0 || pt[11] !== 0) return false;
+  const payLen = Number(u64LELocal(pt, 64));
+  if (84 + payLen !== expLen) return false;
+  const computed = crc32c(pt, 0, pt.byteLength - 4);
+  const stored = u32LELocal(pt, pt.byteLength - 4);
+  if (computed !== stored || computed !== (expCrc >>> 0)) return false;
+  if (expKind === 2 && !verifyAdrsFullStructMem(pt.subarray(80, 80 + payLen), payLen)) return false;
+  return true;
+}
+
+/** Parse and validate openVerify option ('full' | 'lazy-block' | 0 | 1 | 2) -> integer code (0, 1, 2). */
+function parseOpenVerifyOpt(v) {
+  if (v === undefined || v === null || v === 0) return 0;
+  if (v === 'full' || v === 1) return 1;
+  if (v === 'lazy-block' || v === 2) return 2;
+  throw new AlienDBError('bad-arg', `invalid openVerify option: ${String(v)}`);
+}
+
+/** Parse and validate segFormat option (1 | 2 | 0 | undefined) -> integer code (0, 1, 2). */
+function parseSegFormatOpt(v) {
+  if (v === undefined || v === null || v === 0) return 0;
+  if (v === 1 || v === 1n) return 1;
+  if (v === 2 || v === 2n) return 2;
+  throw new AlienDBError('bad-arg', `invalid segFormat option: ${String(v)}`);
 }
 
 function sealSegKindFromName(fname) {
@@ -778,10 +1023,18 @@ export class AlienDBWorkerHost {
       profile = 'core',
       wasmBytes = undefined,
       wasmUrl = undefined,
+      openVerify = undefined,
+      segFormat = undefined,
     } = options;
 
     assertI61(expectedSchemaVersion, 'expectedSchemaVersion');
     assertU60(gcHeadroom, 'gcHeadroom');
+    const openVerifyCode = parseOpenVerifyOpt(openVerify);
+    const segFormatCode = parseSegFormatOpt(segFormat);
+    // Reject segFormat: 2 or lazy-block on sealed open STRICTLY BEFORE forwarding options to OP-OPEN-BEGIN (spec §3.3).
+    if (options.seal && (segFormatCode === 2 || openVerifyCode === 2)) {
+      throw new AlienDBError('bad-arg', 'ADMS v2 / lazy-block open is disallowed on sealed databases');
+    }
     const expectedProfileLevel = profileLevelFromName(profile);
 
     // Stage 1 reservation BEFORE first async step (Storage Design §8).
@@ -877,6 +1130,8 @@ export class AlienDBWorkerHost {
         incarnation,
         sealState,
         searchDefs: options?.searchDefs ?? null,
+        openVerifyCode,
+        segFormatCode,
       });
 
       let [
@@ -887,6 +1142,7 @@ export class AlienDBWorkerHost {
         newLogName,
         newLogHeader,
         newlyObsolete,
+        needFence,
       ] = openOut.endBody;
 
       let finalReadOnly = !writable;
@@ -931,6 +1187,8 @@ export class AlienDBWorkerHost {
             selSlot1,
             sealState,
             searchDefs: options?.searchDefs ?? null,
+            openVerifyCode,
+            segFormatCode,
           });
           incarnation = roIncarnation;
           finalReadOnly = true;
@@ -1011,6 +1269,9 @@ export class AlienDBWorkerHost {
               selSlot0,
               selSlot1,
               sealState,
+              searchDefs: options?.searchDefs ?? null,
+              openVerifyCode,
+              segFormatCode,
             });
             incarnation = roIncarnation;
             finalReadOnly = true;
@@ -1082,6 +1343,15 @@ export class AlienDBWorkerHost {
       };
 
       this._openDbs.set(dbId, dbRec);
+      if (!finalReadOnly && Boolean(needFence)) {
+        try {
+          await this.checkpoint(dbId);
+          finalManifestGen = dbRec.manifestGeneration;
+        } catch (fenceErr) {
+          this._openDbs.delete(dbId);
+          throw fenceErr;
+        }
+      }
       committed = true;
 
       return {
@@ -1125,24 +1395,27 @@ export class AlienDBWorkerHost {
       incarnation,
       sealState = null,
       searchDefs = null,
+      openVerifyCode = 0,
+      segFormatCode = 0,
     },
   ) {
     const [hdr, _schemaFp, activeLogSeq, _structs, segs, logs] = selBody;
     const [, selGen, durModeBg, durClassBg, heapBudget] = hdr;
 
-    const begRes = bridge.exec(
-      OP.OPEN_BEGIN,
-      [
-        expectedSchemaVersion,
-        Boolean(requireWritable),
-        Boolean(adapterWritable),
-        BigInt(adapterClass),
-        freeBytes,
-        gcHeadroom,
-        incarnation,
-      ],
-      { throwOnError: true },
-    );
+    const sendV2Opts = openVerifyCode !== 0 || segFormatCode !== 0;
+    const openBeginArgs = [
+      expectedSchemaVersion,
+      Boolean(requireWritable),
+      Boolean(adapterWritable),
+      BigInt(adapterClass),
+      freeBytes,
+      gcHeadroom,
+      incarnation,
+    ];
+    if (sendV2Opts) {
+      openBeginArgs.push(BigInt(openVerifyCode), BigInt(segFormatCode));
+    }
+    const begRes = bridge.exec(OP.OPEN_BEGIN, openBeginArgs, { throwOnError: true });
 
     const allEntries = [];
     for await (const [fname] of openCtx.ed.edDir.entries()) {
@@ -1275,6 +1548,12 @@ export class AlienDBWorkerHost {
           segName,
           segBytes,
         );
+        // Sealed ingress guard (spec §3.6): reject authenticated-but-unsupported inner ADMS v2 fail-closed.
+        if (segBytes.byteLength < ADMS_MIN_BYTES || segBytes.byteLength > ADMS_MAX_FILE_BYTES ||
+            segBytes[0] !== 0x41 || segBytes[1] !== 0x44 || segBytes[2] !== 0x4d || segBytes[3] !== 0x53 ||
+            u32LELocal(segBytes, 4) !== 1) {
+          throw new AlienDBError('database-corrupt', `sealed segment ${segName} carries unsupported inner ADMS version`);
+        }
         if (segBytes.length > WEB_CHUNK_BYTES) {
           let off = 0;
           const tot = segBytes.length;
@@ -1795,12 +2074,132 @@ export class AlienDBWorkerHost {
   }
 
   async maintain(dbId, args) {
-    if (Array.isArray(args) && args.length > 0 && (args[0] === 1n || args[0] === 2n || args[0] === 1 || args[0] === 2)) {
-      throw new AlienDBError('bad-arg', 'raw checkpoint/rotate maintain actions are disallowed; use maintainCheckpoint()');
+    // Synchronously snapshot & freeze args BEFORE checking blocked actions {1, 2, 30} and BEFORE enqueueing,
+    // so mutating the caller's array while queued can never smuggle action 1, 2, or 30 past the guard (spec §3.3).
+    const snapshot = cloneMvSnapshot(args);
+    if (Array.isArray(snapshot) && snapshot.length > 0) {
+      const act = snapshot[0];
+      if (act === 1n || act === 2n || act === 30n || act === 1 || act === 2 || act === 30) {
+        throw new AlienDBError(
+          'bad-arg',
+          'raw checkpoint/rotate/set-seg-format maintain actions are disallowed; use dedicated SDK methods',
+        );
+      }
     }
     return await this._enqueue(dbId, async (db) => {
-      return this._execEngine(db, OP.MAINTAIN, args);
+      return this._execEngine(db, OP.MAINTAIN, snapshot);
     });
+  }
+
+  /** Dedicated queued runtime seg-format policy setter (OP-MAINTAIN action 30 [30, fmt, free_bytes]). */
+  async setSegFormat(dbId, fmt) {
+    const numFmt = fmt === 1 || fmt === 1n ? 1 : (fmt === 2 || fmt === 2n ? 2 : 0);
+    if (numFmt !== 1 && numFmt !== 2) {
+      throw new AlienDBError('bad-arg', `invalid segFormat: ${String(fmt)}`);
+    }
+    return await this._enqueue(dbId, async (db) => {
+      if (db.sealed && numFmt === 2) {
+        throw new AlienDBError('bad-arg', 'ADMS v2 is disallowed on sealed databases');
+      }
+      const freeBytes = await this.adapter.sampleFreeSpace(true);
+      this._execEngine(db, OP.MAINTAIN, [30n, BigInt(numFmt), freeBytes]);
+      return { segFormat: numFmt };
+    });
+  }
+
+  /** Bounded 64 KiB chunked OPFS readback validator for unsealed ADMS v1/v2 ROWS and v1 REGISTERS (spec §3.2). */
+  async _verifyUnsealedCkptReadback(session, segName, expLen, expCrc, expKind = 2, expFmt = 1) {
+    const ent = await session._acquireHandle(segName, false);
+    const sh = ent.handle;
+    const totalSize = sh.getSize();
+    if (totalSize !== expLen || expLen < ADMS_MIN_BYTES || expLen > ADMS_V2_MAX_FILE_BYTES) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback size mismatch for ${segName}`);
+    }
+    const readExact = (off, len) => {
+      const buf = new Uint8Array(len);
+      const n = sh.read(buf, { at: off });
+      if (n !== len) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback short read at ${off} for ${segName}`);
+      }
+      return buf;
+    };
+    const hdr = readExact(0, 80);
+    if (hdr[0] !== 0x41 || hdr[1] !== 0x44 || hdr[2] !== 0x4d || hdr[3] !== 0x53 ||
+        hdr[8] !== expKind || hdr[9] !== 0 || hdr[10] !== 0 || hdr[11] !== 0) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMS header for ${segName}`);
+    }
+    const ver = u32LELocal(hdr, 4);
+    const payLen = Number(u64LELocal(hdr, 64));
+    if (ver !== expFmt || !Number.isSafeInteger(payLen) || payLen < 0 || payLen > 67108864) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad version/payload length for ${segName}`);
+    }
+    if (expKind === 2 && payLen < 24) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback empty/truncated ADRS payload for ${segName}`);
+    }
+    const chunkBuf = new Uint8Array(65536);
+    if (ver === 1) {
+      if (expLen !== 84 + payLen || expLen > ADMS_MAX_FILE_BYTES) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v1 length mismatch for ${segName}`);
+      }
+      let running = crc32cUpdate(0, hdr, 0, 80);
+      let off = 0;
+      while (off < payLen) {
+        const want = Math.min(65536, payLen - off);
+        const view = chunkBuf.subarray(0, want);
+        const got = sh.read(view, { at: 80 + off });
+        if (got !== want) {
+          throw new AlienDBError('database-corrupt', `checkpoint readback short chunk for ${segName}`);
+        }
+        running = crc32cUpdate(running, view, 0, want);
+        off += want;
+      }
+      const tr = readExact(80 + payLen, 4);
+      const stored = u32LELocal(tr, 0);
+      if (running !== stored || running !== (expCrc >>> 0)) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v1 3-way CRC mismatch for ${segName}`);
+      }
+    } else if (ver === 2 && expKind === 2) {
+      const nb = payLen === 0 ? 0 : ((payLen + 65535) >>> 16);
+      const wantLen = ADMS_V2_MIN_BYTES + payLen + 4 * nb;
+      const ftLen = 20 + 4 * nb;
+      if (expLen !== wantLen || expLen > ADMS_V2_MAX_FILE_BYTES) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v2 length mismatch for ${segName}`);
+      }
+      const footer = readExact(80 + payLen, ftLen);
+      if (footer[0] !== 0x41 || footer[1] !== 0x44 || footer[2] !== 0x4d || footer[3] !== 0x42 ||
+          u32LELocal(footer, 4) !== 65536 || u32LELocal(footer, 8) !== nb || u32LELocal(footer, 12) !== 0) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMB footer for ${segName}`);
+      }
+      const metaCrc = crc32cUpdate(crc32cUpdate(0, hdr, 0, 80), footer, 0, ftLen - 4);
+      const stored = u32LELocal(footer, ftLen - 4);
+      if (metaCrc !== stored || metaCrc !== (expCrc >>> 0)) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v2 3-way meta CRC mismatch for ${segName}`);
+      }
+      for (let b = 0; b < nb; b++) {
+        const boff = b * 65536;
+        const blen = Math.min(65536, payLen - boff);
+        const view = chunkBuf.subarray(0, blen);
+        const got = sh.read(view, { at: 80 + boff });
+        if (got !== blen) {
+          throw new AlienDBError('database-corrupt', `checkpoint readback short block ${b} for ${segName}`);
+        }
+        const gotB = crc32c(view, 0, blen);
+        const wantB = u32LELocal(footer, 16 + b * 4);
+        if (gotB !== wantB) {
+          throw new AlienDBError('database-corrupt', `checkpoint readback block ${b} CRC mismatch for ${segName}`);
+        }
+      }
+    } else {
+      throw new AlienDBError('database-corrupt', `checkpoint readback unknown ADMS version ${ver}`);
+    }
+    if (expKind === 2 && !verifyAdrsFullStructSh(sh, payLen, chunkBuf)) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADRS directory/PK/offset structure for ${segName}`);
+    }
+    // Strict EOF check (0 trailing bytes past expLen).
+    const tailProbe = new Uint8Array(1);
+    if (sh.read(tailProbe, { at: expLen }) !== 0) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback trailing bytes past EOF for ${segName}`);
+    }
   }
 
   async _pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish, explicitFlush = false) {
@@ -1920,6 +2319,14 @@ export class AlienDBWorkerHost {
       db.nextCkptId = ckptId + 1n;
 
       const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
+      const expSegMeta = findManifestSegMeta(manifestBytes, segName);
+      const expRegMeta = hasRegSeg ? findManifestSegMeta(manifestBytes, regSegName) : null;
+      const pendingFeatFlags = (manifestBytes[18] | (manifestBytes[19] << 8));
+      const pendingRowFmt = (pendingFeatFlags & 1) !== 0 ? 2 : 1;
+      if (!expSegMeta || (hasRegSeg && !expRegMeta)) {
+        await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
+        throw new AlienDBError('protocol-error', `manifest missing SegEntry metadata for ${segName}`);
+      }
       let segToWrite = segBytes;
       let regToWrite = regSegBytes;
       let manToWrite = manifestBytes;
@@ -1940,7 +2347,7 @@ export class AlienDBWorkerHost {
               [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
             );
             const totLen = Number(totLenBg);
-            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > 67108948) {
+            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > ADMS_MAX_FILE_BYTES) {
               throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
             }
             if (expTot < 0) {
@@ -1982,7 +2389,7 @@ export class AlienDBWorkerHost {
               [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
             );
             const totLen = Number(totLenBg);
-            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > 67108948) {
+            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > ADMS_V2_MAX_FILE_BYTES) {
               throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
             }
             if (expTot < 0) expTot = totLen;
@@ -2009,17 +2416,25 @@ export class AlienDBWorkerHost {
         if (db.sealed) {
           // Stream plaintext > 3 MiB before sealing (Opus C2; Sol #10).
           const plainSeg = segBytes.length > 0 ? segBytes : await readStreamedToBuf(segName, 'segment');
+          if (!verifySealedInnerV1(plainSeg, expSegMeta.length, expSegMeta.crc32c, 2)) {
+            throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADMS v1 mismatch for ${segName}`);
+          }
           const plainReg = hasRegSeg
             ? (regSegBytes.length > 0 ? regSegBytes : await readStreamedToBuf(regSegName, 'register'))
             : null;
+          if (hasRegSeg && !verifySealedInnerV1(plainReg, expRegMeta.length, expRegMeta.crc32c, 3)) {
+            throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADRG v1 mismatch for ${regSegName}`);
+          }
           let sSalt = null;
           let rSalt = null;
           let mSalt = null;
+          const sealedKind = sealSegKindFromAdms(plainSeg, sealSegKindFromName(segName));
+          const sealedRegKind = hasRegSeg ? sealSegKindFromAdms(plainReg, sealSegKindFromName(regSegName)) : 3;
           try {
             sSalt = this._randomNonZeroSalt24();
             segToWrite = db.sealBridge.sealSegment(
               db.sealKr,
-              sealSegKindFromAdms(plainSeg, sealSegKindFromName(segName)),
+              sealedKind,
               segName,
               sSalt,
               plainSeg,
@@ -2029,7 +2444,7 @@ export class AlienDBWorkerHost {
               rSalt = this._randomNonZeroSalt24();
               regToWrite = db.sealBridge.sealSegment(
                 db.sealKr,
-                sealSegKindFromAdms(plainReg, sealSegKindFromName(regSegName)),
+                sealedRegKind,
                 regSegName,
                 rSalt,
                 plainReg,
@@ -2044,22 +2459,71 @@ export class AlienDBWorkerHost {
             if (mSalt) mSalt.fill(0);
           }
           await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
-        } else if (segBytes.length > 0) {
-          await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
-        } else {
-          await streamToFile(segName, 'segment');
-        }
-        if (doFlush) {
-          await this.trackStorageOp(dbId, db.session.flushFile(segName));
-        }
-        if (hasRegSeg) {
-          if (db.sealed || regSegBytes.length > 0) {
+          if (doFlush) {
+            await this.trackStorageOp(dbId, db.session.flushFile(segName));
+          }
+          if (typeof this._ckptPostFlushHook === 'function') {
+            await this._ckptPostFlushHook(db.session, segName, true);
+          }
+          // Mandatory pre-publication authenticated ADME v1 readback (spec §3.2/§3.6).
+          const ctBack = await db.session.readFile(segName);
+          if (ctBack.byteLength !== segToWrite.byteLength) {
+            throw new AlienDBError('database-corrupt', `sealed checkpoint readback size mismatch for ${segName}`);
+          }
+          const ptBack = db.sealBridge.openSegment(db.sealKr, sealedKind, segName, ctBack);
+          if (!verifySealedInnerV1(ptBack, expSegMeta.length, expSegMeta.crc32c, 2)) {
+            throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADMS v1 readback mismatch for ${segName}`);
+          }
+          if (hasRegSeg) {
             await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
+            if (doFlush) {
+              await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
+            }
+            if (typeof this._ckptPostFlushHook === 'function') {
+              await this._ckptPostFlushHook(db.session, regSegName, true);
+            }
+            // Mandatory pre-publication authenticated ADME v1 readback for ADRG register segment (Sol #5).
+            const regCtBack = await db.session.readFile(regSegName);
+            if (regCtBack.byteLength !== regToWrite.byteLength) {
+              throw new AlienDBError('database-corrupt', `sealed ADRG readback size mismatch for ${regSegName}`);
+            }
+            const regPtBack = db.sealBridge.openSegment(db.sealKr, sealedRegKind, regSegName, regCtBack);
+            if (!verifySealedInnerV1(regPtBack, expRegMeta.length, expRegMeta.crc32c, 3)) {
+              throw new AlienDBError('database-corrupt', `sealed ADRG inner v1 readback mismatch for ${regSegName}`);
+            }
+          }
+        } else {
+          if (segBytes.length > 0) {
+            await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
           } else {
-            await streamToFile(regSegName, 'register');
+            await streamToFile(segName, 'segment');
           }
           if (doFlush) {
-            await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
+            await this.trackStorageOp(dbId, db.session.flushFile(segName));
+          }
+          if (typeof this._ckptPostFlushHook === 'function') {
+            await this._ckptPostFlushHook(db.session, segName, false);
+          }
+          // Mandatory bounded 64 KiB chunked OPFS readback verification strictly BEFORE OP-WRITTEN & manifest write!
+          await this._verifyUnsealedCkptReadback(
+            db.session, segName, expSegMeta.length, expSegMeta.crc32c, 2, pendingRowFmt,
+          );
+          if (hasRegSeg) {
+            if (regSegBytes.length > 0) {
+              await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
+            } else {
+              await streamToFile(regSegName, 'register');
+            }
+            if (doFlush) {
+              await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
+            }
+            if (typeof this._ckptPostFlushHook === 'function') {
+              await this._ckptPostFlushHook(db.session, regSegName, false);
+            }
+            // Mandatory unsealed ADRG pre-publication readback (3-way CRC + strict EOF; Sol #5).
+            await this._verifyUnsealedCkptReadback(
+              db.session, regSegName, expRegMeta.length, expRegMeta.crc32c, 3, 1,
+            );
           }
         }
         // Final best-effort cancellation check strictly BEFORE the first manifest slot write starts!
@@ -2542,6 +3006,8 @@ export class AlienDBWorkerHost {
           result = await this.vectorSearch(args.dbId, args.req);
         } else if (cmd === 'maintain') {
           result = await this.maintain(args.dbId, args.args);
+        } else if (cmd === 'setSegFormat') {
+          result = await this.setSegFormat(args.dbId, args.segFormat);
         } else if (cmd === 'maintainCheckpoint') {
           result = await this.maintainCheckpoint(args.dbId, { cancelToken: scopeTok(args.cancelToken) });
         } else if (cmd === 'syncCreateGroup') {
