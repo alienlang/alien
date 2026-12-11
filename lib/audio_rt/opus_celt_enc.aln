@@ -28,9 +28,11 @@
       (make-celtencstate cc (f64-vec-make 2 0.0) (f64-vec-make (fx* cc 120) 0.0)
                          (f64-vec-make 42 0.0) 0 (ct/celt-tables-new))))
 
-  ;; Reset CELT encoder state while preserving channel count.
+  ;; Reset CELT encoder state while preserving channel count and cached tables.
   (def celt-enc-reset ((st CeltEncState)) -> CeltEncState
-    (celt-enc-new (celtencstate-channels st)))
+    (let ((cc (celtencstate-channels st)))
+      (make-celtencstate cc (f64-vec-make 2 0.0) (f64-vec-make (fx* cc 120) 0.0)
+                         (f64-vec-make 42 0.0) 0 (celtencstate-tbl st))))
 
   ;; Small integer/float utility helpers.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -555,28 +557,33 @@
   ;; PVQ Search, Algebraic Encoding, Theta Split & Stereo Encoding
   ;; ===========================================================================
 
-  ;; Find single best index `j in 0..n-1` maximizing `(xy + |x[j]|)^2 / (yy + 2*iy[j] + 1)`.
-  (def- pvq-find-best ((ax f64-vec) (iy i64-vec) (j i64) (n i64) (xy f64) (yy f64)
-                       (best-j i64) (best-num f64) (best-den f64)) -> i64
+  ;; Fused zero-clone greedy PVQ search on unique `!i64-vec` `iy`: scans `j = 0..n-1` for max
+  ;; `(xy + |x[j]|)^2 / (yy + 2*iy[j] + 1)`, updates `iy[best-j]` in-place, and repeats `rem` times.
+  (def- pvq-greedy-step ((ax f64-vec) (iy !i64-vec) (n i64) (rem i64) (j i64) (xy f64) (yy f64)
+                         (best-j i64) (best-num f64) (best-den f64)) -> !i64-vec
+    (cond
+      ((fx<= rem 0) iy)
+      ((fx>= j n)
+       (let* ((cur (i64-vec-ref iy best-j))
+              (nxy (f64+ xy (f64-vec-ref ax best-j)))
+              (nyy (f64+ yy (f64 (fx+ (fxshl cur 1) 1)))))
+         (pvq-greedy-step ax (i64-vec-set iy best-j (fx+ cur 1)) n (fx- rem 1) 0 nxy nyy 0 -1.0 1.0)))
+      (t
+       (let* ((rxy (f64+ xy (f64-vec-ref ax j)))
+              (num (f64* rxy rxy))
+              (den (f64+ yy (f64 (fx+ (fxshl (i64-vec-ref iy j) 1) 1)))))
+         (if (f64> (f64* num best-den) (f64* best-num den))
+           (pvq-greedy-step ax iy n rem (fx+ j 1) xy yy j num den)
+           (pvq-greedy-step ax iy n rem (fx+ j 1) xy yy best-j best-num best-den))))))
+
+  ;; Find index of maximum `|xr[j]|` for O(N) `k = 1` fast PVQ search.
+  (def- pvq-argmax ((xr f64-vec) (j i64) (n i64) (best-j i64) (best-a f64)) -> i64
     (if (fx>= j n)
       best-j
-      (let* ((rxy (f64+ xy (f64-vec-ref ax j)))
-             (num (f64* rxy rxy))
-             (den (f64+ yy (f64 (fx+ (fxshl (i64-vec-ref iy j) 1) 1)))))
-        (if (f64> (f64* num best-den) (f64* best-num den))
-          (pvq-find-best ax iy (fx+ j 1) n xy yy j num den)
-          (pvq-find-best ax iy (fx+ j 1) n xy yy best-j best-num best-den)))))
-
-  ;; Iteratively place `rem` pulses greedily into `iy`.
-  (def- pvq-greedy-loop ((ax f64-vec) (iy i64-vec) (n i64) (rem i64) (xy f64) (yy f64)) -> i64-vec
-    (if (fx<= rem 0)
-      iy
-      (let* ((bj (pvq-find-best ax iy 0 n xy yy 0 -1.0 1.0))
-             (cur (i64-vec-ref iy bj))
-             (nxy (f64+ xy (f64-vec-ref ax bj)))
-             (nyy (f64+ yy (f64 (fx+ (fxshl cur 1) 1))))
-             ((iy1 !i64-vec) (i64-vec-set (clone-i64 iy (i64-vec-make n 0) 0 n) bj (fx+ cur 1))))
-        (pvq-greedy-loop ax iy1 n (fx- rem 1) nxy nyy))))
+      (let ((a (fabs (f64-vec-ref xr j))))
+        (if (f64> a best-a)
+          (pvq-argmax xr (fx+ j 1) n j a)
+          (pvq-argmax xr (fx+ j 1) n best-j best-a)))))
 
   ;; Build absolute-value vector `ax[0..n)` and compute its L1 sum.
   (def- build-abs-sum ((x f64-vec) (ax !f64-vec) (i i64) (n i64) (acc f64)) -> (values f64-vec f64)
@@ -595,26 +602,30 @@
         (pvq-init-proj ax (i64-vec-set iy i p) (fx+ i 1) n rcp (fx- pl p)
                        (f64+ xy (f64* a (f64 p))) (f64+ yy (f64 (fx* p p)))))))
 
-  ;; Restore signs of `x[0..n)` onto non-negative pulse magnitudes `iy[0..n)`.
-  (def- restore-signs ((x f64-vec) (iy i64-vec) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+  ;; Restore signs of `x[0..n)` in-place onto non-negative pulse magnitudes `iy[0..n)`.
+  (def- restore-signs-in-place ((x f64-vec) (iy !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
-      dst
+      iy
       (let* ((m (i64-vec-ref iy i))
              (v (if (f64< (f64-vec-ref x i) 0.0) (fx- 0 m) m)))
-        (restore-signs x iy (i64-vec-set dst i v) (fx+ i 1) n))))
+        (restore-signs-in-place x (if (fx= v m) iy (i64-vec-set iy i v)) (fx+ i 1) n))))
 
-  ;; Algebraic PVQ quantization (`alg_quant`): forward spreading rotation, greedy PVQ search, CWRS encode.
+  ;; Algebraic PVQ quantization (`alg_quant`): forward spreading rotation, zero-clone greedy PVQ search, CWRS encode.
   (def- alg-quant ((x f64-vec) (n i64) (k i64) (spread i64) (nb i64) (enc rc/EcEnc)) -> rc/EcEnc
     (let ((xr (ct/celt-exp-rotation (clone-f64 x (f64-vec-make n 0.0) 0 n) 0 n 1 nb k spread)))
-      (bind (ax l1) (build-abs-sum xr (f64-vec-make n 0.0) 0 n 0.0)
-        (let* ((iy-mag
-                 (if (and (fx> (fxshl k 1) n) (f64> l1 1e-12))
-                   (let ((rcp (f64/ (f64- (f64 k) 1.5) l1)))
-                     (bind (iy0 pl0 xy0 yy0) (pvq-init-proj ax (i64-vec-make n 0) 0 n rcp k 0.0 0.0)
-                       (pvq-greedy-loop ax iy0 n pl0 xy0 yy0)))
-                   (pvq-greedy-loop ax (i64-vec-make n 0) n k 0.0 0.0)))
-               (iy (restore-signs xr iy-mag (i64-vec-make n 0) 0 n)))
-          (ct/celt-encode-pulses iy n k enc)))))
+      (if (fx= k 1)
+        (let* ((bj (pvq-argmax xr 0 n 0 -1.0))
+               (idx (if (f64< (f64-vec-ref xr bj) 0.0) (fx- (fx- (fxshl n 1) 1) bj) bj)))
+          (rc/ec-enc-uint enc idx (fxshl n 1)))
+        (bind (ax l1) (build-abs-sum xr (f64-vec-make n 0.0) 0 n 0.0)
+          (let* (((iy-mag !i64-vec)
+                  (if (and (fx> (fxshl k 1) n) (f64> l1 1e-12))
+                    (let ((rcp (f64/ (f64- (f64 k) 1.5) l1)))
+                      (bind (iy0 pl0 xy0 yy0) (pvq-init-proj ax (i64-vec-make n 0) 0 n rcp k 0.0 0.0)
+                        (pvq-greedy-step ax (clone-i64 iy0 (i64-vec-make n 0) 0 n) n pl0 0 xy0 yy0 0 -1.0 1.0)))
+                    (pvq-greedy-step ax (i64-vec-make n 0) n k 0 0.0 0.0 0 -1.0 1.0)))
+                 (iy (restore-signs-in-place xr iy-mag 0 n)))
+            (ct/celt-encode-pulses iy n k enc))))))
 
   ;; Compute `stereo_itheta(X, Y, stereo, N)` in `[0, 16384]`.
   (def- stereo-itheta-loop ((x f64-vec) (y f64-vec) (i i64) (n i64) (stereo bool) (em f64) (es f64))

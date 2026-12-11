@@ -52,9 +52,18 @@
                          0 0 0.0 0.0 0 0 0 0
                          (ct/celt-tables-new))))
 
-  ;; Reset CELT decoder state while preserving output channel count.
+  ;; Reset CELT decoder state while preserving output channel count and cached tables.
   (def celt-dec-reset ((st CeltDecState)) -> CeltDecState
-    (celt-dec-new (celtdecstate-channels st)))
+    (let ((cc (celtdecstate-channels st)))
+      (make-celtdecstate cc
+                         (f64-vec-make (fx* cc (DEC-STRIDE)) 0.0)
+                         (f64-vec-make 42 0.0)
+                         (f64-vec-make 42 -28.0)
+                         (f64-vec-make 42 -28.0)
+                         (f64-vec-make 42 -28.0)
+                         (f64-vec-make 2 0.0)
+                         0 0 0.0 0.0 0 0 0 0
+                         (celtdecstate-tbl st))))
 
   ;; Small integer/float utility helpers.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -1088,7 +1097,7 @@
       (values pcm mem)
       (let* ((tmp (f64+ (f64-vec-ref dmem (fx+ src-off i)) mem))
              (nm (f64* (ct/CELT-PREEMPH) tmp))
-             (out (f64/ tmp (ct/CELT-SIG-SCALE))))
+             (out (f64* tmp 0.000030517578125)))
         (deemph-ch dmem src-off (f64-vec-set pcm (fx+ (fx* i cc) c) out) (fx+ i 1) n cc c nm))))
 
   ;; Update `old-log-e`, `old-log-e2`, and `bg-log-e` after a decoded frame.
@@ -1155,8 +1164,8 @@
              (nm0 (f64* (ct/CELT-PREEMPH) t0))
              (nm1 (f64* (ct/CELT-PREEMPH) t1))
              (p (fxshl i 1))
-             ((p1 !f64-vec) (f64-vec-set pcm p (f64/ t0 (ct/CELT-SIG-SCALE)))))
-        (deemph-stereo dmem off0 off1 (f64-vec-set p1 (fx+ p 1) (f64/ t1 (ct/CELT-SIG-SCALE)))
+             ((p1 !f64-vec) (f64-vec-set pcm p (f64* t0 0.000030517578125))))
+        (deemph-stereo dmem off0 off1 (f64-vec-set p1 (fx+ p 1) (f64* t1 0.000030517578125))
                        (fx+ i 1) n nm0 nm1))))
 
   ;; Perform synthesis IMDCT + optional comb postfilter + de-emphasis for all output channels.
