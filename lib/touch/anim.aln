@@ -164,12 +164,13 @@
       (make-springstate (springstate-pos st) (springstate-vel st) new-target nil)
       st))
 
-  ;; Pack spring step output and apply rest-threshold snapping.
+  ;; Pack spring step output and apply rest-threshold snapping (rejecting non-finite target + x-new).
   (def- finish-spring ((x-new f64) (v-new f64) (target f64) (pos-eps f64) (vel-eps f64)) -> SpringState
-    (if (or (not (f-finite? x-new)) (not (f-finite? v-new))
-            (and (f<= (f-abs x-new) pos-eps) (f<= (f-abs v-new) vel-eps)))
-      (make-springstate target 0.0 target t)
-      (make-springstate (f64+ target x-new) v-new target nil)))
+    (let ((pos-new (f64+ target x-new)))
+      (if (or (not (f-finite? x-new)) (not (f-finite? v-new)) (not (f-finite? pos-new))
+              (and (f<= (f-abs x-new) pos-eps) (f<= (f-abs v-new) vel-eps)))
+        (make-springstate target 0.0 target t)
+        (make-springstate pos-new v-new target nil))))
 
   ;; Analytical under-damped branch (zeta < 1) for m*x'' + c*x' + k*x = 0.
   (def- step-underdamped ((x0 f64) (v0 f64) (target f64) (w0 f64) (gamma f64) (zeta f64)
@@ -245,8 +246,14 @@
                 (pe (springconfig-pos-eps cfg))
                 (ve (springconfig-vel-eps cfg)))
            (cond
-             ((or (not (f-finite? w0)) (f<= w0 0.0) (not (f-finite? gamma)) (not (f-finite? zeta)))
+             ((or (not (f-finite? w0)) (f<= w0 0.0))
               (make-springstate target 0.0 target t))
+             ((or (not (f-finite? gamma)) (not (f-finite? zeta)))
+              (let* ((r1 (if (f64> c 0.0) (f64/ (f64- 0.0 k) c) 0.0))
+                     (e1 (m/exp (f64* r1 dt-s)))
+                     (x-new (f64* x0 e1))
+                     (v-new (f64* (f64* x0 r1) e1)))
+                (finish-spring x-new v-new target pe ve)))
              ((f64< zeta 0.999999) (step-underdamped x0 vel target w0 gamma zeta pe ve dt-s))
              ((f<= zeta 1.000001) (step-critical x0 vel target w0 pe ve dt-s))
              (t (step-overdamped x0 vel target w0 zeta k c pe ve dt-s))))))))
