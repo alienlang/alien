@@ -3501,6 +3501,44 @@
                                   (spacestate-labels sp-ac) (spacestate-snapshots sp-ac) (spacestate-fences sp-ac) (spacestate-sync-peers sp-ac)))
          (ctr-ovf-ok (not (os-fs-pub-counters-ok-p-fast (superblock-sb-seq sb-ac) (fsstore-next-seq st-ac2) 1 2
                                                         (put (fsstore-spaces st-ac2) 1 sp-ovf) (fsstore-spaces st-ac2))))
+         ;; Track A/D KATs & regressions:
+         ;; (M4) os-fs-leaf-cid "" == sha256("AOSB1\x00" || u64_le(0)), 1-entry entries-root == obj-meta-hash, empty fences-root == empty-trie-cid.
+         (kat-empty-cid (equal (os-fs-leaf-cid "")
+                               (sha256 (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 14) "AOSB1") 0) 0)))))
+         (om1 (make-objectmeta 1 (os-fs-leaf-cid "kat") 2 0 0 1 0 1 1 3 100 100 1 "k" (list "t") (map)))
+         (kat-1ent-root (and (equal (os-fs-entries-root (put (map) 1 om1)) (os-fs-obj-meta-hash om1))
+                             (equal (os-fs-fences-root (map)) (os-fs-empty-trie-cid))))
+         ;; (M1) CommitPayload wire offset 98..101 op_count + os-fs-sim-walk-commit-inlines exact count & CID key parity.
+         (cp-kat (make-commitpayload 1 (os-fs-zero-cid) (os-fs-zero-cid) 2 1 0 0 0
+                   (list (make-commitop 1 om1 1 "kat" 0) (make-commitop 2 nil 0 "" 99)) nil nil))
+         (pl-kat (os-fs-encode-commit-payload cp-kat))
+         (kat-ocnt (fx= (fxor (fxor (at pl-kat 98) (fxshl (at pl-kat 99) 8))
+                              (fxor (fxshl (at pl-kat 100) 16) (fxshl (at pl-kat 101) 24))) 2))
+         (r-cids (os-fs-count-added-cids nil (list (make-logrecord 2 0 0 1 pl-kat)) (map)))
+         (kat-cids (and (fx= (car r-cids) 1) (has (cdr r-cids) (objectmeta-cid om1))))
+         ;; (H2) Blob-only publish (tgt-sid=0, meta-recs=nil) MUST fail ERR_STATE when any Space (e.g. 5) is held!
+         (st-held5 (res/ok-val (os-fs-enter-space-barrier-id st-ac2 5)))
+         (o-h2-busy (os-fs-publish-atomic st-held5 (list (make-logrecord 1 0 0 1 (os-fs-encode-blob-payload (os-fs-leaf-cid "x") 0 "x")))
+                                          nil (fsstore-spaces st-held5) (fsstore-blobs st-held5)
+                                          (fsstore-next-space-id st-held5) (fsstore-next-snap-id st-held5) 0 nil nil))
+         (h2-ok (and (not (os-fs-outcome-ok-p o-h2-busy)) (s/starts-with (fsoutcome-err o-h2-busy) "ERR_STATE")))
+         ;; (M3) Fast-path publish GuardState acq/rel parity (+1/+1) and (M7) log-append boundary denials.
+         (cap-ac (acc/caprecord-slot-id (cdr rmac)))
+         (g-pre (fsstore-guards st-ac2))
+         (o-log-c (os-fs-create st-ac2 cap-ac 3 200 1 (acc/TYPE-TEXT) 0 1 0 "m7.log" nil (put (map) "alienfs.kind" "log") ""))
+         (st-lg (fsoutcome-store o-log-c)) (lg-oid (fsoutcome-val o-log-c))
+         (g-post (fsstore-guards st-lg))
+         (m3-ok (and (fx= (guardstate-acq-count g-post) (fx+ (guardstate-acq-count g-pre) 1))
+                     (fx= (guardstate-rel-count g-post) (fx+ (guardstate-rel-count g-pre) 1))
+                     (fx= (guardstate-space-barrier g-post) (guardstate-space-barrier g-pre))
+                     (fx= (len (fsstore-held-spaces st-lg)) 0)))
+         ;; M7 differential log-append checks: valid append ok, revoked Space denied, erased log denied.
+         (o-la-ok (os-fs-log-append st-lg cap-ac 3 201 1 lg-oid "hi"))
+         (st-lg-er (fsoutcome-store (os-fs-erase st-lg cap-ac 3 202 1 lg-oid)))
+         (o-la-er (os-fs-log-append st-lg-er cap-ac 3 203 1 lg-oid "nope"))
+         (st-lg-rv (fsoutcome-store (os-fs-revoke-space st-lg cap-ac 3 204 1)))
+         (o-la-rv (os-fs-log-append st-lg-rv cap-ac 3 205 1 lg-oid "nope"))
+         (m7-ok (and (os-fs-outcome-ok-p o-la-ok) (not (os-fs-outcome-ok-p o-la-er)) (not (os-fs-outcome-ok-p o-la-rv))))
          (ok (chk (and (res/ok-p r-h1-ok)
                        (res/err-p r-h1-reg) (s/contains (res/err-err r-h1-reg) "regressed")
                        (res/err-p r-h1-oob) (s/contains (res/err-err r-h1-oob) "does not exceed allocated object IDs")
@@ -3511,8 +3549,8 @@
                        (not (os-fs-outcome-ok-p o-max52)) (s/starts-with (fsoutcome-err o-max52) "ERR_LIMIT")
                        (s/contains (fsoutcome-err o-max52) "52-bit")
                        (fx= (simmedia-op-count (fsstore-media (fsoutcome-store o-max52))) ops-m52-pre)
-                       ctr-ovf-ok)
-                  "R2-G: H1 positive control + distinct next_obj_id rejects + M-R4-2 2^52-2->2^52-1->ERR_LIMIT (0 writes) + counter gate" ok)))
+                       ctr-ovf-ok kat-empty-cid kat-1ent-root kat-ocnt kat-cids h2-ok m3-ok m7-ok)
+                  "R2-G: H1 positive control + M-R4-2 52-bit gate + perf/diet KATs (empty-CID, 1-entry/fences root, wire-scan, barrier, log-append)" ok)))
     ok))
 
 (def xa-cli-main () -> i64 (!io !actors !try)
