@@ -201,12 +201,23 @@
                 (if (fx< close-i 0) "" (sub tag-raw (fx+ val-start 1) close-i)))
               "")))))))
 
+;; Find closing '>' of an HTML tag starting at pos, ignoring '>' inside single- or double-quoted attributes.
+(def- find-tag-end ((s str) (i i64) (n i64) (quote i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        ((fx> quote 0) (find-tag-end s (fx+ i 1) n (if (fx= c quote) 0 quote)))
+        ((fx= c 62) i)
+        ((or (fx= c 34) (fx= c 39)) (find-tag-end s (fx+ i 1) n c))
+        (t (find-tag-end s (fx+ i 1) n 0))))))
+
 ;; Collect all <meta ...> CSP content values from html into acc.
 (def- find-csp-metas-loop ((html str) (lo str) (pos i64) (acc (list str))) -> (list str)
   (let ((m (string-find lo "<meta" pos)))
     (if (fx< m 0)
       acc
-      (let ((gt (bytes-find-byte lo m 62)))
+      (let ((gt (find-tag-end lo (fx+ m 5) (len lo) 0)))
         (if (fx< gt 0)
           (error "db_mobile publish_pages: unclosed <meta> tag in index.html")
           (let* ((tag-raw (sub html m (fx+ gt 1)))
@@ -234,28 +245,52 @@
           (need (not (has acc dname)) (cat "duplicate CSP directive: " dname))
           (parse-csp-directives (cdr parts) (put acc dname dval)))))))
 
-;; Scan tag-lo[i..n) for forbidden inline event handlers (on[a-z]+=) or style= attributes.
+;; Check whether byte c separates HTML5 tag/attribute tokens (ASCII whitespace or '/').
+(def- attr-sep-p ((c i64)) -> bool
+  (or (ws-byte-p c) (fx= c 47)))
+
+;; Advance index past HTML5 attribute separators (ASCII whitespace and '/').
+(def- skip-attr-seps ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (attr-sep-p (byte s i))) (skip-attr-seps s (fx+ i 1) n) i))
+
+;; Advance index past an HTML5 attribute name (stops at separator, '=', '"', or '\'').
+(def- skip-attr-name ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((c (byte s i)))
+             (and (not (attr-sep-p c)) (not (fx= c 61)) (not (fx= c 34)) (not (fx= c 39)))))
+    (skip-attr-name s (fx+ i 1) n)
+    i))
+
+;; Advance index past an HTML5 attribute value (quoted or unquoted), returning the next attribute boundary.
+(def- skip-attr-val ((s str) (i i64) (n i64)) -> i64
+  (let ((j (skip-ws s i n)))
+    (if (fx>= j n)
+      n
+      (let ((q (byte s j)))
+        (if (or (fx= q 34) (fx= q 39))
+          (let ((cl (bytes-find-byte s (fx+ j 1) q)))
+            (if (fx< cl 0) n (fx+ cl 1)))
+          (skip-attr-name s j n))))))
+
+;; Scan attributes in tag-lo[i..n) for forbidden inline event handlers (on[a-z]+=) or style= attributes,
+;; honoring HTML5 quote-adjacent and slash-separated attribute boundaries.
 (def- check-tag-attrs-loop ((tag-lo str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (ws-byte-p (byte tag-lo i)))
-     (check-tag-attrs-loop tag-lo (fx+ i 1) n))
-    (t
-     (let ((j (skip-ws tag-lo (fx+ i 1) n)))
-       (cond
-         ((fx>= j n) t)
-         ((and (fx<= (fx+ j 6) n) (string-eq-at tag-lo j "style"))
-          (let ((k (skip-ws tag-lo (fx+ j 5) n)))
-            (need (not (and (fx< k n) (fx= (byte tag-lo k) 61)))
-                  "inline style= attribute forbidden under strict CSP")
-            (check-tag-attrs-loop tag-lo j n)))
-         ((and (fx<= (fx+ j 4) n) (string-eq-at tag-lo j "on") (lower-alpha-p (byte tag-lo (fx+ j 2))))
-          (let* ((k1 (skip-alpha tag-lo (fx+ j 2) n))
-                 (k2 (skip-ws tag-lo k1 n)))
-            (need (not (and (fx< k2 n) (fx= (byte tag-lo k2) 61)))
-                  (cat "inline event handler attribute forbidden under strict CSP: " (sub tag-lo j k1)))
-            (check-tag-attrs-loop tag-lo k1 n)))
-         (t (check-tag-attrs-loop tag-lo j n)))))))
+  (let ((j (skip-attr-seps tag-lo i n)))
+    (if (fx>= j n)
+      t
+      (let* ((ne (skip-attr-name tag-lo j n))
+             (name (sub tag-lo j ne))
+             (k (skip-ws tag-lo ne n))
+             (has-eq (and (fx< k n) (fx= (byte tag-lo k) 61))))
+        (if has-eq
+          (progn
+            (need (not (equal name "style")) "inline style= attribute forbidden under strict CSP")
+            (need (not (and (fx>= (len name) 3)
+                            (string-eq-at name 0 "on")
+                            (fx= (skip-alpha name 2 (len name)) (len name))))
+                  (cat "inline event handler attribute forbidden under strict CSP: " name))
+            (check-tag-attrs-loop tag-lo (skip-attr-val tag-lo (fx+ k 1) n) n))
+          (check-tag-attrs-loop tag-lo (if (fx> ne j) ne (fx+ j 1)) n))))))
 
 ;; Advance index past ASCII whitespace bytes.
 (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -265,24 +300,32 @@
 (def- skip-alpha ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (lower-alpha-p (byte s i))) (skip-alpha s (fx+ i 1) n) i))
 
-;; Scan all HTML tags in lo for style= and on*= attributes.
+;; Scan all HTML tags in lo for style= and on*= attributes, skipping comments and respecting quoted '>'.
 (def- verify-html-tags-loop ((lo str) (pos i64)) -> bool
   (let ((lt (bytes-find-byte lo pos 60)))
-    (if (fx< lt 0)
-      t
-      (let ((gt (bytes-find-byte lo lt 62)))
-        (if (fx< gt 0)
-          (error "db_mobile publish_pages: unclosed HTML tag in index.html")
-          (progn
-            (check-tag-attrs-loop (sub lo lt gt) 0 (fx- gt lt))
-            (verify-html-tags-loop lo (fx+ gt 1))))))))
+    (cond
+      ((fx< lt 0) t)
+      ((and (fx<= (fx+ lt 4) (len lo)) (string-eq-at lo lt "<!--"))
+       (let ((ce (string-find lo "-->" (fx+ lt 4))))
+         (if (fx< ce 0)
+           (error "db_mobile publish_pages: unclosed HTML comment in index.html")
+           (verify-html-tags-loop lo (fx+ ce 3)))))
+      (t
+       (let ((gt (find-tag-end lo (fx+ lt 1) (len lo) 0)))
+         (if (fx< gt 0)
+           (error "db_mobile publish_pages: unclosed HTML tag in index.html")
+           (let* ((tag (sub lo lt gt))
+                  (tn (len tag))
+                  (after-name (skip-attr-name tag 1 tn)))
+             (check-tag-attrs-loop tag after-name tn)
+             (verify-html-tags-loop lo (fx+ gt 1)))))))))
 
 ;; Verify every <script ...>...</script> in html uses a local ./ src and has an empty body.
 (def- verify-scripts-loop ((html str) (lo str) (pos i64)) -> bool
   (let ((sc (string-find lo "<script" pos)))
     (if (fx< sc 0)
       t
-      (let* ((gt (bytes-find-byte lo sc 62))
+      (let* ((gt (find-tag-end lo (fx+ sc 7) (len lo) 0))
              (_ok1 (need (fx> gt sc) "unclosed <script> opening tag"))
              (tag-raw (sub html sc (fx+ gt 1)))
              (tag-lo (sub lo sc (fx+ gt 1)))

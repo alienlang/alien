@@ -635,6 +635,9 @@ export class PlaygroundController {
 
     this.docCount = 0;
     this.vecCount = 0;
+    this._catalogGen = 0;
+    this._scalePromise = null;
+    this._scaleTarget = 0;
     // Disjoint parity lanes: Replica A uses even PKs (100, 102, ...), Replica B uses odd PKs (101, 103, ...).
     this.nextNotePkA = 100n;
     this.nextNotePkB = 101n;
@@ -709,17 +712,19 @@ export class PlaygroundController {
   }
 
   async _ensureFullWasmBytes() {
-    if (!this._fullWasmBytes) {
+    let bytes = this._fullWasmBytes;
+    if (!bytes) {
       if (!this._fullWasmUrl) {
         throw new AlienDBError('bad-argument', 'profile_full.wasm bytes or URL not provided');
       }
       const resp = await fetch(this._fullWasmUrl);
       if (!resp.ok) throw new Error(`Failed to fetch profile_full.wasm (${resp.status})`);
-      this._fullWasmBytes = new Uint8Array(await resp.arrayBuffer());
+      bytes = new Uint8Array(await resp.arrayBuffer());
     }
     if (this._verifyIntegrity && this.manifest?.modules?.profile_full) {
-      await verifyWasmIntegrity(this._fullWasmBytes, this.manifest.modules.profile_full, 'profile_full.wasm');
+      await verifyWasmIntegrity(bytes, this.manifest.modules.profile_full, 'profile_full.wasm');
     }
+    this._fullWasmBytes = bytes;
     return this._fullWasmBytes;
   }
 
@@ -1021,6 +1026,14 @@ export class PlaygroundController {
   /** User-triggered reset: destroy playground DBs and cleanly re-seed fresh catalog & replicas. */
   async resetPlayground({ initialDocs = 1000, initialVecDocs = 256 } = {}) {
     return await this._enqueueP3(async () => {
+      this._catalogGen++;
+      if (this._scalePromise) {
+        try {
+          await this._scalePromise;
+        } catch {
+          // Ignore cancelled/failed in-flight scaling before teardown.
+        }
+      }
       await this.toggleSeal(false);
       await this._closeMainHandles();
       this._pausedPassId = null;
@@ -1049,41 +1062,68 @@ export class PlaygroundController {
     });
   }
 
-  /** Scale the live catalog corpus up to `targetCount` (e.g. 10,000 docs) in chunks. */
+  /** Scale the live catalog corpus up to `targetCount` (e.g. 10,000 docs) in chunks (single-flight & reset-safe). */
   async scaleCorpusTo(targetCount = 10000, onProgress = null) {
+    if (this._scalePromise) {
+      if (this._scaleTarget >= targetCount) {
+        return await this._scalePromise;
+      }
+      await this._scalePromise;
+    }
     if (this.docCount >= targetCount) {
-      return { docCount: this.docCount, elapsedMs: 0 };
+      return { docCount: this.docCount, elapsedMs: 0, cancelled: false };
     }
+    const myGen = this._catalogGen;
+    const db = this.catalogDb;
     const t0 = nowMs();
-    const allDocs = generateCatalogDocs(targetCount);
-    const batchSize = 250;
-    let sinceFlush = 0;
-    for (let i = this.docCount; i < targetCount; i += batchSize) {
-      const end = Math.min(i + batchSize, targetCount);
-      const ops = [];
-      for (let j = i; j < end; j++) {
-        const d = allDocs[j];
-        ops.push({
-          kind: 'insert',
-          tableId: 1n,
-          row: { pk: d.pk, values: [d.pk, d.title, d.category, d.summary, d.popularity] },
-        });
+    const run = (async () => {
+      const allDocs = generateCatalogDocs(targetCount);
+      const batchSize = 250;
+      let sinceFlush = 0;
+      for (let i = this.docCount; i < targetCount; i += batchSize) {
+        if (this._catalogGen !== myGen || !db || db.closed) {
+          return { docCount: this.docCount, elapsedMs: nowMs() - t0, cancelled: true };
+        }
+        const end = Math.min(i + batchSize, targetCount);
+        const ops = [];
+        for (let j = i; j < end; j++) {
+          const d = allDocs[j];
+          ops.push({
+            kind: 'insert',
+            tableId: 1n,
+            row: { pk: d.pk, values: [d.pk, d.title, d.category, d.summary, d.popularity] },
+          });
+        }
+        await db.write(ops);
+        if (this._catalogGen !== myGen || db.closed) {
+          return { docCount: this.docCount, elapsedMs: nowMs() - t0, cancelled: true };
+        }
+        this.docCount = end;
+        sinceFlush += ops.length;
+        if (sinceFlush >= 1000) {
+          await db.maintain([11n, 1n]);
+          sinceFlush = 0;
+        }
+        if (typeof onProgress === 'function' && this._catalogGen === myGen) {
+          onProgress(end, targetCount);
+        }
       }
-      await this.catalogDb.write(ops);
-      this.docCount = end;
-      sinceFlush += ops.length;
-      if (sinceFlush >= 1000) {
-        await this.catalogDb.maintain([11n, 1n]);
-        sinceFlush = 0;
+      if (sinceFlush > 0 && this._catalogGen === myGen && db && !db.closed) {
+        await db.maintain([11n, 1n]);
       }
-      if (typeof onProgress === 'function') {
-        onProgress(end, targetCount);
+      return { docCount: this.docCount, elapsedMs: nowMs() - t0, cancelled: this._catalogGen !== myGen };
+    })();
+
+    this._scalePromise = run;
+    this._scaleTarget = targetCount;
+    try {
+      return await run;
+    } finally {
+      if (this._scalePromise === run) {
+        this._scalePromise = null;
+        this._scaleTarget = 0;
       }
     }
-    if (sinceFlush > 0) {
-      await this.catalogDb.maintain([11n, 1n]);
-    }
-    return { docCount: this.docCount, elapsedMs: nowMs() - t0 };
   }
 
   /** Run live BM25 + pref12 prefix search and hydrate top hits, bailing early if isStale() turns true. */
@@ -2035,13 +2075,15 @@ export async function initBrowserPlayground() {
         const res = await ctrl.scaleCorpusTo(10000, (done, total) => {
           tDocCount.textContent = `${done.toLocaleString()} / ${total.toLocaleString()}`;
         });
-        tDocCount.textContent = res.docCount.toLocaleString();
-        btn.textContent = `10,000 Docs Ready (${formatLatency(res.elapsedMs)})`;
-        done10k = true;
-        await runPanel1Search(searchInput.value);
+        if (!res.cancelled) {
+          tDocCount.textContent = res.docCount.toLocaleString();
+          btn.textContent = `10,000 Docs Ready (${formatLatency(res.elapsedMs)})`;
+          done10k = true;
+          await runPanel1Search(searchInput.value);
+        }
       } finally {
         if (!done10k) {
-          btn.disabled = false;
+          btn.disabled = ctrl.docCount >= 10000;
           btn.textContent = 'Seed 10,000 Docs';
         }
       }
@@ -2124,14 +2166,19 @@ export async function initBrowserPlayground() {
     'click',
     guard(async () => {
       const btn = $('btn-reset-playground');
+      const scaleBtn = $('btn-scale-10k');
+      const benchBtn = $('btn-run-bench');
       btn.disabled = true;
+      scaleBtn.disabled = true;
+      benchBtn.disabled = true;
       btn.textContent = 'Resetting...';
+      searchCoord.invalidatePanel1();
+      searchCoord.invalidatePanel2();
       try {
         const res = await ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 });
         tDocCount.textContent = res.docCount.toLocaleString();
         $('p2-vec-count').textContent = `${res.vecCount} x 32-dim HNSW`;
-        $('btn-scale-10k').disabled = false;
-        $('btn-scale-10k').textContent = 'Seed 10,000 Docs';
+        scaleBtn.textContent = 'Seed 10,000 Docs';
         $('btn-sync-replicas').textContent = 'Sync Replicas (ADMC v1)';
         syncSealUiFromCommittedState();
         await runPanel1Search(searchInput.value);
@@ -2139,6 +2186,8 @@ export async function initBrowserPlayground() {
         await refreshReplicas('Diverged (Reset)');
       } finally {
         btn.disabled = false;
+        scaleBtn.disabled = ctrl.docCount >= 10000;
+        benchBtn.disabled = false;
         btn.textContent = 'Reset Data';
       }
     }),
