@@ -822,30 +822,57 @@
          (k (ir/make-kernel "adsp_mono_g" 128 1 1 (list 48000) 6 16 8 nil 16384 regs (list st0))))
     (sc/program-build k 0 ps nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
 
-;; Emit one audited WasmBundle to `tdir` under key `key`.
+;; Build a 2->2 stereo independent-gain Program with configurable param ID order (`swap-ids`) for
+;; shared-mode dual-slot event-mirroring & `_paramMapAtoB` permutation tests.
+(def- dual-gain-program ((kname str) (swap-ids bool) (def-l f64) (def-r f64)) -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (id-l (if swap-ids 1 0))
+         (id-r (if swap-ids 0 1))
+         (ps (if swap-ids
+               (list (sc/make-paramspec 0 "gain_r" "g_params" 0 0.0 2.0 def-r t 0.0)
+                     (sc/make-paramspec 1 "gain_l" "g_params" 1 0.0 2.0 def-l t 0.0))
+               (list (sc/make-paramspec 0 "gain_l" "g_params" 0 0.0 2.0 def-l t 0.0)
+                     (sc/make-paramspec 1 "gain_r" "g_params" 1 0.0 2.0 def-r t 0.0))))
+         (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+         (body (list (ir/SLet "gl" f32 (ir/XLoad f32 "g_params" (ir/IConst id-l)))
+                     (ir/SLet "gr" f32 (ir/XLoad f32 "g_params" (ir/IConst id-r)))
+                     (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "gl")))
+                     (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XIn 1) (ir/XVar "gr")))))
+         (st0 (ir/make-step "dg" (ir/SKFrame) 2 2 body))
+         (k (ir/make-kernel kname 128 2 2 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+    (sc/program-build k 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                      (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+;; Emit one audited WasmBundle (unshared + shared + manifest) to `tdir` under key `key`.
 (def- write-swap-bundle ((tdir str) (model str) (key str) (p sc/Program)) -> i64 (!fs)
   (match (mf/build-wasm-bundle p model)
     ((res/Err m) (error (cat "build-wasm-bundle(" key "): " m)))
     ((res/Ok b)
      (let* ((_v (need (mf/verify-wasm-bundle b) (cat "verify-wasm-bundle failed: " key)))
             (_1 (write-file (sh/path-join tdir (cat key ".wasm")) (mf/wbundle-unshared b)))
-            (_2 (write-file (sh/path-join tdir (cat key ".json")) (mf/wbundle-manifest b))))
+            (_2 (write-file (sh/path-join tdir (cat key "_shared.wasm")) (mf/wbundle-shared b)))
+            (_3 (write-file (sh/path-join tdir (cat key ".json")) (mf/wbundle-manifest b))))
        0))))
 
 ;; Node test script verifying `adsp_processor.mjs` dual-slot hot-swap across both signs of `A.latency - B.latency`,
-;; admission rejection (`latency > 512`, channel mismatch), exact 64-frame raised-cosine blend, and retirement.
-(def- hotswap-mjs-src ((proc-path str)) -> str
+;; admission rejection (`latency > 512`, channel mismatch), exact 64-frame raised-cosine blend, retirement,
+;; AND shared-mode (`SharedArrayBuffer`) live `EV_PARAM` + `EV_PARAM_GROUP` mirroring with permuted param IDs.
+(def- hotswap-mjs-src ((proc-path str) (ring-path str)) -> str
   (cat
     "import fs from 'node:fs';\nimport path from 'node:path';\nimport { pathToFileURL } from 'node:url';\n"
     "const mod = await import(pathToFileURL(\"" (mf/json-escape proc-path) "\").href);\n"
+    "const rmod = await import(pathToFileURL(\"" (mf/json-escape ring-path) "\").href);\n"
     "const { createAdspProcessorClass, ADSP_RACK_LATENCY, ADSP_SWAP_FADE_FRAMES, buildSwapFadeTable } = mod;\n"
+    "const { SharedRingProducer, ADSP_OK, EV_PARAM, EV_PARAM_GROUP, EV_FLAG_SINGLE, EV_FLAG_HEAD, EV_FLAG_MEMBER } = rmod;\n"
     "const dir = process.argv[2];\n"
     "const assert = (c, m) => { if (!c) { console.error('FAIL: ' + m); process.exit(1); } };\n"
     "const loadB = (k) => ({\n"
     "  manifest: JSON.parse(fs.readFileSync(path.join(dir, k + '.json'), 'utf8')),\n"
     "  wasmBytes: new Uint8Array(fs.readFileSync(path.join(dir, k + '.wasm'))),\n"
+    "  sharedBytes: new Uint8Array(fs.readFileSync(path.join(dir, k + '_shared.wasm'))),\n"
     "});\n"
     "const g0 = loadB('gain_0'), g1 = loadB('gain_zero'), t15 = loadB('tape_15'), b513 = loadB('bad_513'), bm = loadB('bad_mono');\n"
+    "const dA = loadB('dual_a'), dB = loadB('dual_b');\n"
     "let curFrame = 0;\n"
     "class FakeBase { constructor() { this.msgs = []; this.port = { onmessage: null, postMessage: (m) => this.msgs.push(m) }; } }\n"
     "const Proc = createAdspProcessorClass(FakeBase, () => 48000, () => curFrame);\n"
@@ -926,6 +953,35 @@
     "assert(pLead._lead === 72, `expected single decrement lead=72, got ${pLead._lead}`);\n"
     "const grantsAfter = pLead.msgs.filter((m) => m.type === 'grant').length;\n"
     "assert(grantsAfter === grantsBefore, `duplicate grant emitted during swap_complete (${grantsBefore} -> ${grantsAfter})`);\n"
+    "// 7. Shared-mode (SharedArrayBuffer) dual-slot hot-swap with live EV_PARAM & EV_PARAM_GROUP mirroring + permuted param IDs!\n"
+    "const mDA = { ...dA.manifest, params: [{ id: 0, name: 'gain_l' }, { id: 1, name: 'gain_r' }] };\n"
+    "const mDB = { ...dB.manifest, params: [{ id: 0, name: 'gain_r' }, { id: 1, name: 'gain_l' }] };\n"
+    "const pSh = new Proc({ processorOptions: { rackMode: true, variant: 'shared', manifest: mDA, wasmBytes: dA.sharedBytes } });\n"
+    "const readySh = pSh.msgs.find((m) => m.type === 'ready');\n"
+    "assert(readySh && readySh.variant === 'shared' && readySh.memoryBuffer instanceof SharedArrayBuffer, 'shared ready with SAB');\n"
+    "const prodA = new SharedRingProducer(readySh.memoryBuffer, mDA);\n"
+    "for (let q = 0; q < 4; q++) pSh.process([[in1, in1]], [[oL, oR]], {});\n"
+    "// Swap A (id0=gain_l, id1=gain_r) -> B (id0=gain_r, id1=gain_l, defaults 0.0/0.0, replicateParams:false)\n"
+    "pSh.port.onmessage({ data: { type: 'swap', swapId: 42, variant: 'shared', manifest: mDB, wasmModule: new WebAssembly.Module(dB.sharedBytes), replicateParams: false } });\n"
+    "assert(pSh.msgs.some((m) => m.type === 'swap_accepted' && m.swapId === 42), 'shared swap_accepted');\n"
+    "// Quantum 0 of pre-roll: push single EV_PARAM on A (id 0 gain_l = 0.5)\n"
+    "assert(prodA.pushBatch([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, when: prodA.position(), group: 0, value: 0.5 }]) === ADSP_OK, 'shared push EV_PARAM');\n"
+    "pSh.process([[in1, in1]], [[oL, oR]], {});\n"
+    "// Quantum 1 of pre-roll: push EV_PARAM_GROUP on A (id 0 gain_l = 0.25, id 1 gain_r = 0.75)\n"
+    "const whG = prodA.position();\n"
+    "assert(prodA.pushBatch([\n"
+    "  { kind: EV_PARAM_GROUP, flags: EV_FLAG_HEAD, target: 0, when: whG, group: 3, value: 0.0 },\n"
+    "  { kind: EV_PARAM, flags: EV_FLAG_MEMBER, target: 0, when: whG, group: 0, value: 0.25 },\n"
+    "  { kind: EV_PARAM, flags: EV_FLAG_MEMBER, target: 1, when: whG, group: 0, value: 0.75 },\n"
+    "]) === ADSP_OK, 'shared push EV_PARAM_GROUP');\n"
+    "// Complete remaining pre-roll (3 quanta) + fade quantum (1) + 4 flush quanta so mirrored values exit B's 512-frame delay line!\n"
+    "for (let q = 0; q < 8; q++) pSh.process([[in1, in1]], [[oL, oR]], {});\n"
+    "const doneSh = pSh.msgs.find((m) => m.type === 'swap_complete' && m.swapId === 42);\n"
+    "assert(doneSh && doneSh.memoryBuffer instanceof SharedArrayBuffer && pSh.swapCount === 1 && pSh._slotB === null, 'shared swap_complete');\n"
+    "for (let i = 0; i < 128; i++) {\n"
+    "  assert(Math.abs(oL[i] - 0.25) < 1e-6, `shared mirrored L[${i}] got ${oL[i]} want 0.25`);\n"
+    "  assert(Math.abs(oR[i] - 0.75) < 1e-6, `shared mirrored R[${i}] got ${oR[i]} want 0.75`);\n"
+    "}\n"
     "console.log('HOTSWAP_OK');\n"))
 
 ;; Run Node dual-slot modular hot-swap verification on `ext/audio_rt/web/adsp_processor.mjs`.
@@ -942,9 +998,12 @@
              (_b3 (write-swap-bundle hdir model "tape_15" utp))
              (_b4 (write-swap-bundle hdir model "bad_513" (stereo-gain-program "adsp_rack_b513" 513 1.0)))
              (_b5 (write-swap-bundle hdir model "bad_mono" (mono-gain-program)))
+             (_b6 (write-swap-bundle hdir model "dual_a" (dual-gain-program "adsp_rack_da" nil 1.0 1.0)))
+             (_b7 (write-swap-bundle hdir model "dual_b" (dual-gain-program "adsp_rack_db" t 0.0 0.0)))
              (proc-p (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs"))
+             (ring-p (sh/path-join root "ext/audio_rt/web/adsp_ring.mjs"))
              (mjs (sh/path-join hdir "test_hotswap.mjs"))
-             (_wm (write-file mjs (hotswap-mjs-src proc-p)))
+             (_wm (write-file mjs (hotswap-mjs-src proc-p ring-p)))
              (r (sh/exec-cmd (list node mjs hdir) ""))
              (_ok (need (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "HOTSWAP_OK"))
                         (cat "worklet hotswap failed:\n" (at r 1) "\n" (at r 2)))))
