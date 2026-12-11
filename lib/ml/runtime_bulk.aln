@@ -8,6 +8,7 @@
 
 (module ml.runtime_bulk
   (import ml.runtime :as rt)
+  (import ml.recsys_serve_fs :as rfs)
   (import str :as s)
   (import result :as r)
   (export BulkTensor make-bulktensor bulktensor-dtype bulktensor-numel bulktensor-bytes
@@ -387,10 +388,11 @@
             ((r/Err e) (r/Err e))
             ((r/Ok xs) (if (same-handles? xs hs) (r/Ok xs) (r/Err "bulk download handle mismatch"))))))))
 
-  ;; Consume the legacy one-shot blob, even if the read fails.
+  ;; Consume the legacy one-shot blob via ACR-safe bounded regular-file read, unlinking even on failure.
   (def- read-blob ((sess rt/RtSession) (size i64) (hs (list i64))) -> (r/Result (list BulkView) str) (!fs !fs-ro !try)
     (let* ((path (cat (rt/rtsession-dir sess) "/bulk-out.bin"))
-           (rd (xa-try (lambda () (mmap-file path))))
+           (rr (rfs/read-regular-file! path 536870888))
+           (rd (if (eq (car rr) 'ok) (vec 'ok (cdr rr)) (vec 'err (cdr rr))))
            (_rm (xa-try (lambda () (sys-unlink path)))))
       (check-download rd size hs)))
 
