@@ -87,7 +87,7 @@
 ;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available.
 (def- run-valgrind ((bin str)) -> i64 (!io !exec)
   (if-some (vg (find-tool "valgrind"))
-    (let ((r (sh/exec-cmd (list vg "--error-exitcode=42" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin) "")))
+    (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin) "")))
       (if (fx= (at r 0) 0)
         (progn (print "[OK] native_shim_test (valgrind memcheck + leak-free)") 0)
         (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))

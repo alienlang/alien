@@ -269,7 +269,3 @@
     (sh/with-temp-dir "audio_rt_web"
       (lambda ((tdir str)) -> i64
         (run-in-tmp root tdir)))))
-
-;; CLI entry point (for `alien-run`).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (main))
