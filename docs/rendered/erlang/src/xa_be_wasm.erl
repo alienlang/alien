@@ -825,7 +825,8 @@ xa_be_wasm_val_p(Name, Valtbl) ->
 xa_be_wasm_rt_nogc_p(Nm) ->
     case ((al_len(Nm) >= 8) andalso
         (al_sub(Nm, 0, 8) =:= "rt_wasm_") andalso
-        (not (Nm =:= "rt_wasm_retguard"))) of
+        (not (Nm =:= "rt_wasm_retguard")) andalso
+        (not (Nm =:= "rt_wasm_f64_from_num"))) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case (Nm =:= "rt_rem_slot") of

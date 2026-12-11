@@ -1446,7 +1446,8 @@ func xaBeWasmRtNogcP(nm any) any {
 	return alOr(
 		((alLen(nm) >= 8) &&
 			alEqual(alSub(nm, 0, 8), "rt_wasm_") &&
-			(!(alEqual(nm, "rt_wasm_retguard")))),
+			(!(alEqual(nm, "rt_wasm_retguard"))) &&
+			(!(alEqual(nm, "rt_wasm_f64_from_num")))),
 		func() any {
 			return alOr(alEqual(nm, "rt_rem_slot"), func() any { return xaBeA64RtNogcP(nm) })
 		},

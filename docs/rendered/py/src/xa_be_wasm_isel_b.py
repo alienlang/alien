@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2652,8 +2652,35 @@ def xa_be_wasm_rekey_nm(es, nm_m, acc):
         k = (xa_be_wasm_kind_pfx(nm, xa_list_len(rev_body)) + nm)
         return xa_be_wasm_rekey_nm(tail(es), nm_m, cons(cons(k, tail(e)), acc))
 
-# Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
-# then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+# Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail.
+# local
+def xa_be_wasm_split_named(es, nm_m, named, unnamed):
+    if (es is None):
+        return cons(reverse(named), reverse(unnamed))
+    else:
+        e = head(es)
+        idx = head(tail(e))
+        if (xa_be_wasm_debug_name(nm_m.get(idx)) is None):
+            return xa_be_wasm_split_named(tail(es), nm_m, named, cons(cons("", tail(e)), unnamed))
+        else:
+            return xa_be_wasm_split_named(tail(es), nm_m, cons(e, named), unnamed)
+
+# Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+# remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+# local
+def xa_be_wasm_compact_order(fs, nimp, seen, all_nms):
+    cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
+    sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
+    nm_m = xa_be_wasm_nm_map(all_nms, 0, {})
+    part = xa_be_wasm_split_named(sorted, nm_m, None, None)
+    sp = xa_be_wasm_split_at(head(part), al_wrap((128 - nimp)), None)
+    hot = head(sp)
+    cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None))
+    thunks = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(tail(part), None))
+    return xa_append_fast(hot, xa_append_fast(cold, thunks))
+
+# Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+# clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
 def xa_be_wasm_shake_compact(fs, nimp, roots, all_nms):
     seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
     imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
@@ -2661,13 +2688,7 @@ def xa_be_wasm_shake_compact(fs, nimp, roots, all_nms):
         remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
         return cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
     else:
-        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
-        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
-        sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None)
-        hot = head(sp)
-        nm_m = xa_be_wasm_nm_map(all_nms, 0, {})
-        cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None))
-        ordered = xa_append_fast(hot, cold)
+        ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms)
         remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
 
@@ -2680,13 +2701,7 @@ def xa_be_wasm_shake_compact_dbg(fs, nimp, roots, all_nms):
         kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None)
         return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
     else:
-        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
-        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
-        sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None)
-        hot = head(sp)
-        nm_m = xa_be_wasm_nm_map(all_nms, 0, {})
-        cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None))
-        ordered = xa_append_fast(hot, cold)
+        ordered = xa_be_wasm_compact_order(fs, nimp, seen, all_nms)
         remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
         kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, None, None, None)
         return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
