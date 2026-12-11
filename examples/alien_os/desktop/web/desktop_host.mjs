@@ -28,6 +28,7 @@ import {
 } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
+import { createV2Shell } from './desktop_v2_shell.mjs';
 
 export {
   isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
@@ -87,6 +88,7 @@ export class DesktopHostShim {
     this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
     this.alienVault = new AlienVaultBridge({ manifest: this.manifest });
     this.fsSync = new AlienFsSyncBridge({ manifest: this.manifest });
+    this.v2Shell = createV2Shell(this, opts);
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -977,6 +979,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }));
       bindTrusted('btn-fs-lab', () => toggleDrawer(fsLabPanel, 'btn-fs-lab', 'alien-files', () => {
         if (!fsLabMounted) { fsLabCtrl = mountFsLabPanel(fsLabPanel, shim, shim.fsSync, { onClose: () => { syncPanelBtn('btn-fs-lab', false); syncDockedLayout(true); } }); fsLabMounted = true; }
+      shim.v2Shell?.bindDom(document);
       }));
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
