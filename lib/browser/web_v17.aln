@@ -54,20 +54,24 @@
   ;; Accumulate integer digits up to 10^9 while recording explicit int_overflow flag when raw integer > 10^9.
   ;; Compact numeric literal parser (zero heap vector allocation; exact overflow detection).
   (def- scan-int-go ((s str) (i i64) (n i64) (iv i64) (ovf bool) (cnt i64) (neg bool)) -> ParseNum
-    (if (and (fx< i n) (digit? (byte s i)))
-      (let* ((d (fx- (byte s i) 48))
-             (novf (or ovf (fx> iv 100000000) (and (fx= iv 100000000) (fx> d 0))))
-             (niv (if novf 1000000000 (fx+ (fx* iv 10) d))))
-        (scan-int-go s (fx+ i 1) n niv novf (fx+ cnt 1) neg))
-      (if (and (fx< i n) (fx= (byte s i) 46))
-        (scan-frac-go s (fx+ i 1) n iv 0 1000 ovf cnt 0 neg)
-        (if (fx= cnt 0) (make-parsenum nil 0 0 nil nil i) (make-parsenum t iv 0 neg ovf i)))))
+    (cond
+      ((and (fx< i n) (digit? (byte s i)))
+       (let* ((d (fx- (byte s i) 48))
+              (novf (or ovf (fx> iv 100000000) (and (fx= iv 100000000) (fx> d 0))))
+              (niv (if novf 1000000000 (fx+ (fx* iv 10) d))))
+         (scan-int-go s (fx+ i 1) n niv novf (fx+ cnt 1) neg)))
+      ((and (fx< i n) (fx= (byte s i) 46))
+       (scan-frac-go s (fx+ i 1) n iv 0 1000 ovf cnt 0 neg))
+      ((fx= cnt 0) (make-parsenum nil 0 0 nil nil i))
+      (t (make-parsenum t iv 0 neg ovf i))))
 
   (def- scan-frac-go ((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (ic i64) (fc i64) (neg bool)) -> ParseNum
-    (if (and (fx< i n) (digit? (byte s i)))
-      (let* ((d (fx- (byte s i) 48)) (nfv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv)))
-        (scan-frac-go s (fx+ i 1) n iv nfv (if (fx> sc 0) (fx/ sc 10) 0) ovf ic (fx+ fc 1) neg))
-      (if (and (fx= ic 0) (fx= fc 0)) (make-parsenum nil 0 0 nil nil i) (make-parsenum t iv fv neg ovf i))))
+    (cond
+      ((and (fx< i n) (digit? (byte s i)))
+       (let* ((d (fx- (byte s i) 48)) (nfv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv)))
+         (scan-frac-go s (fx+ i 1) n iv nfv (if (fx> sc 0) (fx/ sc 10) 0) ovf ic (fx+ fc 1) neg)))
+      ((and (fx= ic 0) (fx= fc 0)) (make-parsenum nil 0 0 nil nil i))
+      (t (make-parsenum t iv fv neg ovf i))))
 
   (def- parse-css-num ((s str) (i0 i64) (n i64)) -> ParseNum
     (let* ((i (skip-ws s i0 n)) (b (if (fx< i n) (byte s i) 0))
@@ -82,33 +86,34 @@
   ;; Scale a parsed decimal by rational factor (num / den) into signed Q16, respecting the 3-branch basis rule.
   ;; Combines integer and 4-decimal fractional parts before ONE checked division (zero double-rounding & zero 63-bit wrap).
   (def- scale-num-expr ((pn ParseNum) (num i64) (den i64) (dim i64) (plain? bool) (min-px i64) (max-px i64) (u1 i64) (i0 i64)) -> ParseExpr
-    (cond
-      ((fx< num 0) (mfail i0))
-      ((fx= num 0) (make-parseexpr t 0 dim 0 u1))
-      ((parsenum-ovf pn)
-       (if plain? (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0)))
-      (t
-       (let* ((iv (parsenum-int-v pn))
-              (fv (parsenum-frac4 pn))
-              (bound (dim-bound dim))
-              ;; Safe pre-check: iv * num * 65536 / den <= bound ==> iv * num <= (bound * den) / 65536.
-              ;; Also keep scaled10k * num * 65536 safely below 2^62 - 1 (~4.6e18): split q = iv / den, r = iv % den.
-              (lim-iv-num (fx+ (fx* (fx/ bound 65536) den) den))
-              (ovf-iv (and (fx> iv 0) (fx> num (fx/ lim-iv-num iv)))))
-         (if ovf-iv
-           (if plain? (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0))
-           (let* ((prod-i (fx* iv num))
-                  (qi (fx/ prod-i den))
-                  (ri (fxmod prod-i den))
-                  ;; Exact numerator for remainder + fractional part over (den * 10000):
-                  ;; rem10k = ri * 10000 + fv * num (max <= 100*10000 + 9999*65536 <= 6.56e8; * 65536 <= 4.3e13 << 2^62).
-                  (rem10k (fx+ (fx* ri 10000) (fx* fv num)))
-                  (rem-q16 (fx/ (fx* rem10k 65536) (fx* den 10000)))
-                  (mag (fx+ (fx* qi 65536) rem-q16))
-                  (signed (if (parsenum-neg pn) (fx- 0 mag) mag)))
-             (if (or (fx< mag 0) (fx> mag bound))
-               (if plain? (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0))
-               (make-parseexpr t signed dim 0 u1))))))))
+    (let ((sat-ok (and plain? (fx>= min-px -65536) (fx<= max-px 65536) (fx<= min-px max-px))))
+      (cond
+        ((fx< num 0) (mfail i0))
+        ((fx= num 0) (make-parseexpr t 0 dim 0 u1))
+        ((parsenum-ovf pn)
+         (if sat-ok (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0)))
+        (t
+         (let* ((iv (parsenum-int-v pn))
+                (fv (parsenum-frac4 pn))
+                (bound (dim-bound dim))
+                ;; Safe pre-check: iv * num * 65536 / den <= bound ==> iv * num <= (bound * den) / 65536.
+                ;; Also keep scaled10k * num * 65536 safely below 2^62 - 1 (~4.6e18): split q = iv / den, r = iv % den.
+                (lim-iv-num (fx+ (fx* (fx/ bound 65536) den) den))
+                (ovf-iv (and (fx> iv 0) (fx> num (fx/ lim-iv-num iv)))))
+           (if ovf-iv
+             (if sat-ok (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0))
+             (let* ((prod-i (fx* iv num))
+                    (qi (fx/ prod-i den))
+                    (ri (fxmod prod-i den))
+                    ;; Exact numerator for remainder + fractional part over (den * 10000):
+                    ;; rem10k = ri * 10000 + fv * num (max <= 100*10000 + 9999*65536 <= 6.56e8; * 65536 <= 4.3e13 << 2^62).
+                    (rem10k (fx+ (fx* ri 10000) (fx* fv num)))
+                    (rem-q16 (fx/ (fx* rem10k 65536) (fx* den 10000)))
+                    (mag (fx+ (fx* qi 65536) rem-q16))
+                    (signed (if (parsenum-neg pn) (fx- 0 mag) mag)))
+               (if (or (fx< mag 0) (fx> mag bound))
+                 (if sat-ok (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0))
+                 (make-parseexpr t signed dim 0 u1)))))))))
 
   ;; Convert a numeric literal + optional CSS unit to (ParseExpr) using explicit (vw, vh, ref-px, em-px, rem-px).
   (def- eval-atom-num ((s str) (i0 i64) (n i64) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
@@ -147,8 +152,10 @@
   ;; Checked Q16 binary op executing Contract #74 (is-root = 0) at every reduction step with exact Int.tdiv semantics.
   (def- checked-math-op ((in-b i64) (depth i64) (ops i64) (opk i64)
                          (a ParseExpr) (b ParseExpr) (pos i64)) -> ParseExpr
-    (let* ((ldim (parseexpr-dim a)) (rdim (parseexpr-dim b))
-           (lhs (parseexpr-q16 a)) (rhs (parseexpr-q16 b))
+    (let* ((ldim (parseexpr-dim a))
+           (rdim (parseexpr-dim b))
+           (lhs (parseexpr-q16 a))
+           (rhs (parseexpr-q16 b))
            (nops (fx+ ops 1)))
       (cond
         ((or (fx> nops 32) (fx> depth 8)) (mfail pos))
@@ -167,11 +174,11 @@
                 (ob (dim-bound odim))
                 (raw-px (tdiv-pos res 65536))
                 (cl-px (iclamp raw-px -65536 65536)))
-           (if (or (fx< res (fx- 0 ob)) (fx> res ob))
-             (mfail pos)
-             (if (fx= (vs/sec-css-calc-v17-ok in-b depth nops 0 opk ldim rdim lhs rhs res odim 0 -65536 65536 cl-px) 1)
-               (make-parseexpr t res odim nops pos)
-               (mfail pos))))))))
+           (cond
+             ((or (fx< res (fx- 0 ob)) (fx> res ob)) (mfail pos))
+             ((fx= (vs/sec-css-calc-v17-ok in-b depth nops 0 opk ldim rdim lhs rhs res odim 0 -65536 65536 cl-px) 1)
+              (make-parseexpr t res odim nops pos))
+             (t (mfail pos))))))))
 
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (or (alpha? (byte s i)) (digit? (byte s i)) (fx= (byte s i) 45)))
@@ -228,23 +235,22 @@
         ((alpha? (byte s i))
          (let* ((e (ident-end s i n))
                 (fnm (bytes-ascii-downcase (sub s i e))))
-           (if (not (and (fx< e n) (fx= (byte s e) 40)))
-             (mfail i)
-             (cond
-               ((equal fnm "calc")
-                (let ((r (eval-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
-                  (if (not (parseexpr-ok r)) r
-                    (let ((j (skip-ws s (parseexpr-pos r) n)))
-                      (if (and (fx< j n) (fx= (byte s j) 41))
-                        (make-parseexpr t (parseexpr-q16 r) (parseexpr-dim r) (parseexpr-ops r) (fx+ j 1))
-                        (mfail j))))))
-               ((or (equal fnm "min") (equal fnm "max"))
-                (let* ((opk (if (equal fnm "min") 4 5))
-                       (a0 (eval-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
-                  (if (not (parseexpr-ok a0)) a0
-                    (eval-minmax-args s (parseexpr-pos a0) n opk a0 depth vw vh ref-px em-px rem-px))))
-               ((equal fnm "clamp") (eval-clamp-fn s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px))
-               (t (mfail i))))))
+           (cond
+             ((not (and (fx< e n) (fx= (byte s e) 40))) (mfail i))
+             ((equal fnm "calc")
+              (let ((r (eval-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
+                (if (not (parseexpr-ok r)) r
+                  (let ((j (skip-ws s (parseexpr-pos r) n)))
+                    (if (and (fx< j n) (fx= (byte s j) 41))
+                      (make-parseexpr t (parseexpr-q16 r) (parseexpr-dim r) (parseexpr-ops r) (fx+ j 1))
+                      (mfail j))))))
+             ((or (equal fnm "min") (equal fnm "max"))
+              (let* ((opk (if (equal fnm "min") 4 5))
+                     (a0 (eval-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
+                (if (not (parseexpr-ok a0)) a0
+                  (eval-minmax-args s (parseexpr-pos a0) n opk a0 depth vw vh ref-px em-px rem-px))))
+             ((equal fnm "clamp") (eval-clamp-fn s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px))
+             (t (mfail i)))))
         (t
          (let ((a (eval-atom-num s i n vw vh ref-px em-px rem-px nil -65536 65536)))
            (if (parseexpr-ok a)
@@ -290,9 +296,13 @@
       (if (not (parseexpr-ok a)) a (eval-add-tail s n depth a vw vh ref-px em-px rem-px))))
 
   (def- v17-finish-root-px ((n i64) (q i64) (is-fs bool) (min-px i64) (max-px i64)) -> i64
-    (let ((cl (iclamp (tdiv-pos q 65536) min-px max-px)))
-      (if (fx= (vs/sec-css-calc-v17-ok n 0 0 1 0 1 1 q q q 1 (if is-fs 1 0) min-px max-px cl) 1)
-        cl (CSS-MATH-NONE))))
+    (if (or (fx< n 1) (fx> n 512) (fx< min-px -65536) (fx> max-px 65536) (fx> min-px max-px)
+            (and is-fs (or (not (fx= min-px 6)) (not (fx= max-px 96))))
+            (fx< q -34359738368) (fx> q 34359738368))
+      (CSS-MATH-NONE)
+      (let ((cl (iclamp (tdiv-pos q 65536) min-px max-px)))
+        (if (fx= (vs/sec-css-calc-v17-ok n 0 0 1 0 1 1 q q q 1 (if is-fs 1 0) min-px max-px cl) 1)
+          cl (CSS-MATH-NONE)))))
 
   ;; Parse a plain (non-math-function) CSS length with overflow-safe saturation to [min-px, max-px].
   (def v17-parse-plain-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
@@ -300,7 +310,7 @@
     (let* ((tr (trim raw)) (n (len tr)))
       (cond
         ((or (fx= n 0) (fx> n 512)) (CSS-MATH-NONE))
-        ((equal tr "0") (iclamp 0 min-px max-px))
+        ((equal tr "0") (v17-finish-root-px 1 0 is-fs min-px max-px))
         (t
          (let ((a (eval-atom-num tr 0 n vw vh ref-px em-px rem-px t min-px max-px)))
            (if (and (parseexpr-ok a) (fx= (skip-ws tr (parseexpr-pos a) n) n)

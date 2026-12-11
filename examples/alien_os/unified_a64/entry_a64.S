@@ -567,6 +567,23 @@ a64_enter_el0:
   mov   x30, xzr
   eret
 
+#ifndef A64_NO_WEAK_CAP_FALLBACK
+/* Fail-closed weak defaults for HAL-only stub links (run_os_hal_capstone_a64_test.aln).
+ * Overridden by strong STB_GLOBAL symbols in mldsa65-leaf.a64.o & a64_tier2_leaves.o
+ * and completely omitted from unified_a64_full.elf (-DA64_NO_WEAK_CAP_FALLBACK). */
+.weak cap_mldsa65_verify
+.type cap_mldsa65_verify, %function
+cap_mldsa65_verify:
+  mov   x0, #1
+  ret
+
+.weak cap_hybrid_sig_count
+.type cap_hybrid_sig_count, %function
+cap_hybrid_sig_count:
+  mov   x0, #0
+  ret
+#endif
+
 /* Static 4 KiB-aligned early EL1 TTBR1_EL1 and temporary identity TTBR0_EL1 page tables */
 .section .bss.boot_pt, "aw", @nobits
 .balign 4096

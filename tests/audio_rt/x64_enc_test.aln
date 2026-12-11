@@ -171,9 +171,42 @@
     (check-reject (list 15 162) (dec/MODE-SSE2))                     ;; cpuid
     (check-reject (list 15 162) (dec/MODE-WRAP))                     ;; cpuid in always-fallback wrapper
     (check-reject (list 15 174 240) (dec/MODE-SSE2))                 ;; mfence
-    (check-reject (list 240 1 7) (dec/MODE-SSE2))))                  ;; lock
+    (check-reject (list 240 1 7) (dec/MODE-SSE2))                    ;; lock
+    ;; `REX.B + 0x90` is `xchg r8, rax` (NOT `nop`!) -- rejected in both direct & SSE2 modes!
+    (check-reject (list 65 144) (dec/MODE-DIRECT))                   ;; 41 90 = xchg r8d, eax
+    (check-reject (list 73 144) (dec/MODE-DIRECT))                   ;; 49 90 = xchg r8, rax
+    (check-reject (list 73 144) (dec/MODE-SSE2))                     ;; 49 90 in SSE2 mode
+    ;; VEX subop / memory `#UD` validation (`vpsrad` only `/4` reg-reg, `vpextrw` reg-reg, 3B VEX `vzeroupper`)
+    (check-reject (list 197 217 114 213 31) (dec/MODE-DIRECT))       ;; vpsrld (/2)
+    (check-reject (list 197 217 114 245 31) (dec/MODE-DIRECT))       ;; vpslld (/6)
+    (check-reject (list 197 217 114 32 31) (dec/MODE-DIRECT))        ;; vpsrad [rax], 31 (#UD)
+    (check-reject (list 197 249 197 0 0) (dec/MODE-DIRECT))          ;; vpextrw eax, [rax], 0 (#UD)
+    (check-reject (list 196 193 120 119) (dec/MODE-DIRECT))          ;; malformed 3B VEX vzeroupper (rx-b=1)
+    ;; 4-byte 3-byte-VEX `vzeroupper` (`C4 E1 78 77`) decodes with exact length 4!
+    (match (dec/decode-one (mk-bytes (list 196 225 120 119) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
+      ((res/Ok ins) (and (fx= (dec/decinsn-op ins) (dec/OP-VZEROUPPER)) (fx= (dec/decinsn-len ins) 4)))
+      (_ nil))
+    ;; `vpextrd [rsp+40], xmm0, 0` MUST decode as a memory WRITE (`has-mem=t, mem-write=t`)!
+    (match (dec/decode-one (mk-bytes (list 196 227 121 22 68 36 40 0) (strbuf-new 8)) 0 8 (dec/MODE-DIRECT))
+      ((res/Ok ins) (and (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+                         (fx= (dec/decinsn-mem-base ins) 4) (fx= (dec/decinsn-mem-disp ins) 40)))
+      (_ nil))
+    ;; `vmovd eax, xmm0` (`mod=3`) MUST have `has-mem=nil, mem-write=nil, dst=0`!
+    (match (dec/decode-one (mk-bytes (list 197 249 126 192) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
+      ((res/Ok ins) (and (not (dec/decinsn-has-mem ins)) (not (dec/decinsn-mem-write ins))
+                         (fx= (dec/decinsn-dst ins) 0)))
+      (_ nil))
+    ;; SSE2 GCC alignment NOP: valid 10-byte accepted, 16-byte (`> 15B` x86-64 limit) rejected!
+    (match (dec/decode-one (mk-bytes (list 102 46 15 31 132 0 0 0 0 0) (strbuf-new 10)) 0 10 (dec/MODE-SSE2))
+      ((res/Ok ins) (and (fx= (dec/decinsn-op ins) (dec/OP-NOP)) (fx= (dec/decinsn-len ins) 10)))
+      (_ nil))
+    (check-reject (list 102 102 102 102 102 102 102 46 15 31 132 0 0 0 0 0) (dec/MODE-SSE2))))
 
-;; 5. ELF64 `x64_obj_elf` -> `x64_obj_dec` round-trip and validation checks.
+;; Replace byte range `[off, off + len(patch))` in `bs` with `patch`.
+(def- patch-bs ((bs str) (off i64) (patch str)) -> str
+  (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
+
+;; 5. ELF64 `x64_obj_elf` -> `x64_obj_dec` round-trip, addend-overflow rejection, and `SHT_NOBITS` guard.
 (def- t-elf-roundtrip () -> bool
   (let* ((b0 (enc/x-ret (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")))
          (fin (enc/buf-finish b0 0))
@@ -188,14 +221,29 @@
        (match (od/decode-x64-elf64 bs)
          ((res/Err _) nil)
          ((res/Ok obj)
-          (and (equal (od/decobj-text obj) text)
-               (equal (od/decobj-rodata obj) ro)
-               (fx= (od/decobj-rodata-align obj) 16)
-               (fx= (len (od/decobj-relocs obj)) 1)
-               (fx= (od/decreloc-addend (car (od/decobj-relocs obj))) -4)
-               ;; Negative: bad rodata align (<16) and duplicate reloc rejected
-               (match (oe/emit-x64-elf64-reloc text ro 8 syms rels) ((res/Err _) t) (_ nil))
-               (match (oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels)) ((res/Err _) t) (_ nil)))))))))
+          (let* ((shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
+                                                 (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
+                 ;; Patch `.rela.text` addend from `-4` to `0x7FFFFFFF_FFFFFFFC` (61-bit fixnum truncation trap!)
+                 (s-rel (nth (fx- (len (od/decobj-secs obj)) 1) (od/decobj-secs obj)))
+                 (bad-add (patch-bs bs (fx+ (od/decsec-off s-rel) 20) (mk-bytes (list 255 255 255 127) (strbuf-new 4))))
+                 ;; Patch `.text` (sec 1) `sh_type` to `SHT_NOBITS` (8) + huge `sh_size` (must return Err, never crash!)
+                 (bad-nb0 (patch-bs bs (fx+ shoff 68) (mk-bytes (list 8 0 0 0) (strbuf-new 4))))
+                 (bad-nb (patch-bs bad-nb0 (fx+ shoff 96) (mk-bytes (list 0 0 0 16 0 0 0 0) (strbuf-new 8))))
+                 ;; Patch `.rodata` (sec 2) and `.shstrtab` (sec 6) `sh_type` to `SHT_NOBITS` (8) (must return Err!)
+                 (bad-ro (patch-bs bs (fx+ shoff (fx+ (fx* 2 64) 4)) (mk-bytes (list 8 0 0 0) (strbuf-new 4))))
+                 (bad-shs (patch-bs bs (fx+ shoff (fx+ (fx* 6 64) 4)) (mk-bytes (list 8 0 0 0) (strbuf-new 4)))))
+            (and (equal (od/decobj-text obj) text)
+                 (equal (od/decobj-rodata obj) ro)
+                 (fx= (od/decobj-rodata-align obj) 16)
+                 (fx= (len (od/decobj-relocs obj)) 1)
+                 (fx= (od/decreloc-addend (car (od/decobj-relocs obj))) -4)
+                 (match (od/decode-x64-elf64 bad-add) ((res/Err _) t) (_ nil))
+                 (match (od/decode-x64-elf64 bad-nb) ((res/Err _) t) (_ nil))
+                 (match (od/decode-x64-elf64 bad-ro) ((res/Err _) t) (_ nil))
+                 (match (od/decode-x64-elf64 bad-shs) ((res/Err _) t) (_ nil))
+                 ;; Negative: bad rodata align (<16) and duplicate reloc rejected
+                 (match (oe/emit-x64-elf64-reloc text ro 8 syms rels) ((res/Err _) t) (_ nil))
+                 (match (oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels)) ((res/Err _) t) (_ nil))))))))))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64

@@ -1,20 +1,26 @@
 #!/usr/bin/env alien-run
 ;;; examples/audio_rt/emit_kernel.aln -- CLI driver that validates a real-time audio DSP kernel in memory
-;;; and atomically emits its C11 translation unit, header, standalone verifiable Lean 4 certificate, and
-;;; SHA-256 manifest into a trusted output directory (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1 and 6.4).
+;;; and atomically emits its C11, wasm32, AArch64 NEON, or x86-64 AVX2/FMA bundle, standalone verifiable
+;;; Lean 4 certificate, and SHA-256 manifest into a trusted output directory
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1 and 6.4).
 ;;;
 ;;; Effects are strictly `(!io !fs !fs-ro !try)` (zero subprocess execution). Validation completes before any
-;;; file is touched; artifacts are written through sibling temp files and atomic renames, with the manifest
-;;; written last so the directory is consistent only when every artifact's SHA-256 matches its manifest entry.
+;;; file is touched; all artifacts are staged to private sibling files inside `out-dir`, read back and digest-
+;;; verified, then atomically renamed into place with the manifest renamed last so partial failures never
+;;; corrupt an existing bundle.
 ;;;
 ;;; Usage:
 ;;;   emit_kernel.aln --list
-;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64]
+;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64|x64]
+;;;   emit_kernel.aln --kernel <k> --out <dir> [--target c11|wasm|a64|x64]
 
 (import result :as res)
 (import sh :as sh)
 (import audio_rt.cert :as cert)
 (import audio_rt.manifest :as man)
+
+;; Parsed CLI request: kernel name, output directory, target, and whether named flags were used.
+(struct CliReq (kernel str) (out-dir str) (target str) (named-p bool))
 
 ;; Locate the Alien checkout root (holding bench/verify/audio_rt/AdspModel.lean.in) from dir.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -24,7 +30,7 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Print the list of supported built-in Wave 1 kernels.
+;; Print the list of supported built-in kernels.
 (def- print-kernels ((ks (list str))) -> i64 !io
   (if (null ks)
     0
@@ -36,6 +42,15 @@
     (if (and (fx> n 1) (fx= (byte path (fx- n 1)) 47))
       (strip-trailing-slashes (sub path 0 (fx- n 1)))
       path)))
+
+;; True when `s` starts with `pfx`.
+(def- starts-with-p ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+;; True when `s` ends with `sfx`.
+(def- ends-with-p ((s str) (sfx str)) -> bool
+  (let ((ns (len s)) (nf (len sfx)))
+    (and (fx>= ns nf) (equal (sub s (fx- ns nf) ns) sfx))))
 
 ;; True when `path` and every existing ancestor component of `path` is not a symlink (catching I/O errors).
 (def- path-no-symlinks ((path str)) -> bool (!fs-ro !try)
@@ -56,111 +71,266 @@
       (let ((mk-r (xa-try (lambda () -> bool (sh/mkdir-p clean)))))
         (and (eq (at mk-r 0) 'ok) (if (at mk-r 1) t nil))))))
 
+;; Convert a raw byte string to lowercase hex.
+(def- bytes-hex-loop ((b str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((v (byte b i))
+           (hx "0123456789abcdef")
+           (hi (fxshr v 4))
+           (lo (fxand v 15)))
+      (bytes-hex-loop b (fx+ i 1) n (cat acc (sub hx hi (fx+ hi 1)) (sub hx lo (fx+ lo 1)))))))
+
+;; Generate a 16-char CSPRNG hex nonce for private staging filenames (zero subprocess forks).
+(def- stage-nonce () -> str !fs-ro
+  (let ((rb (sys-random-bytes 8)))
+    (bytes-hex-loop rb 0 (len rb) "")))
+
+;; Best-effort unlink of all staged temporary file paths.
+(def- cleanup-staged ((paths (list str))) -> i64 (!fs !try)
+  (if (null paths)
+    0
+    (progn
+      (xa-try (lambda () -> bool (if (sys-unlink (car paths)) t nil)))
+      (cleanup-staged (cdr paths)))))
+
+;; Write each `(final-name . bytes)` pair into its private staged path inside `dir`, verifying read-back SHA-256.
+(def- stage-files ((dir str) (nonce str) (items (list (pair str str)))
+                   (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str) (!fs !fs-ro !try)
+  (if (null items)
+    (res/Ok (reverse acc))
+    (let* ((it (car items))
+           (fname (car it))
+           (data (cdr it))
+           (sp (sh/path-join dir (cat ".adsp-stage." nonce "." fname)))
+           (dp (sh/path-join dir fname))
+           (wr (xa-try (lambda () -> bool (progn (write-file sp data) t)))))
+      (if (not (eq (at wr 0) 'ok))
+        (progn
+          (cleanup-staged (cons sp (map-car acc nil)))
+          (res/Err (cat "staging write failed: " sp)))
+        (let ((rr (xa-try (lambda () -> str (read-file sp)))))
+          (if (or (not (eq (at rr 0) 'ok))
+                  (not (fx= (len (at rr 1)) (len data)))
+                  (not (equal (man/sha256-hex (at rr 1)) (man/sha256-hex data))))
+            (progn
+              (cleanup-staged (cons sp (map-car acc nil)))
+              (res/Err (cat "staging read-back verification failed: " sp)))
+            (stage-files dir nonce (cdr items) (cons (cons sp dp) acc))))))))
+
+;; Extract car elements from a list of string pairs.
+(def- map-car ((xs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-car (cdr xs) (cons (car (car xs)) acc))))
+
+;; Verify no destination path in `pairs` is a symlink before committing renames.
+(def- check-dests-safe ((pairs (list (pair str str)))) -> bool (!fs-ro !try)
+  (if (null pairs)
+    t
+    (let* ((dp (cdr (car pairs)))
+           (sr (xa-try (lambda () -> bool (sh/symlink-p dp)))))
+      (if (or (not (eq (at sr 0) 'ok)) (at sr 1))
+        nil
+        (check-dests-safe (cdr pairs))))))
+
+;; Atomically rename each `(staged-path . dest-path)` pair into place in order (manifest last).
+(def- commit-staged ((pairs (list (pair str str)))) -> (res/Result i64 str) (!fs !try)
+  (if (null pairs)
+    (res/Ok 0)
+    (let* ((pr (car pairs))
+           (sp (car pr))
+           (dp (cdr pr))
+           (rr (xa-try (lambda () -> bool (if (sys-rename sp dp) t nil)))))
+      (if (and (eq (at rr 0) 'ok) (at rr 1))
+        (commit-staged (cdr pairs))
+        (progn
+          (cleanup-staged (map-car pairs nil))
+          (res/Err (cat "atomic rename failed: " dp)))))))
+
+;; Stage, verify, and atomically publish all `(filename . bytes)` artifacts into `out-dir` (manifest last).
+(def- publish-staged ((out-dir str) (items (list (pair str str)))) -> i64 (!io !fs !fs-ro !try)
+  (let ((dir (strip-trailing-slashes out-dir)))
+    (if (not (ensure-out-dir dir))
+      (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1)
+      (let ((nonce (stage-nonce)))
+        (match (stage-files dir nonce items nil)
+          ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 1))
+          ((res/Ok pairs)
+           (if (or (not (path-no-symlinks dir)) (not (check-dests-safe pairs)))
+             (progn
+               (cleanup-staged (map-car pairs nil))
+               (print-err (cat "emit_kernel: refused symlink target in output directory: " out-dir))
+               1)
+             (match (commit-staged pairs)
+               ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 1))
+               ((res/Ok _) 0)))))))))
+
 ;; Write source, header, standalone certificate, and finally manifest atomically into `out-dir`.
 (def- write-bundle ((out-dir str) (b man/ArtBundle)) -> i64 (!io !fs !fs-ro !try)
   (let* ((dir (strip-trailing-slashes out-dir))
          (stem (man/bundle-stem b))
-         (src-path (sh/path-join dir (cat stem ".c")))
-         (hdr-path (sh/path-join dir (cat stem ".h")))
-         (cert-path (sh/path-join dir (cat stem ".cert.lean")))
-         (man-path (sh/path-join dir (cat stem ".manifest.json"))))
-    (cond
-      ((not (ensure-out-dir dir))
-       (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
-      ((not (sh/write-atomic src-path (man/bundle-source b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " src-path)) 1))
-      ((not (sh/write-atomic hdr-path (man/bundle-header b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " hdr-path)) 1))
-      ((not (sh/write-atomic cert-path (man/bundle-cert b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " cert-path)) 1))
-      ((not (sh/write-atomic man-path (man/bundle-manifest b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " man-path)) 1))
-      (t
-       (progn
-         (print (cat "[OK] emitted " stem " (" (man/bundle-profile b) ", c11) into " out-dir))
-         (print (cat "  source:      " src-path " (sha256=" (man/bundle-source-sha b) ")"))
-         (print (cat "  header:      " hdr-path " (sha256=" (man/bundle-header-sha b) ")"))
-         (print (cat "  certificate: " cert-path " (sha256=" (man/bundle-cert-sha b) ")"))
-         (print (cat "  manifest:    " man-path))
-         0)))))
+         (items (list (cons (cat stem ".c") (man/bundle-source b))
+                      (cons (cat stem ".h") (man/bundle-header b))
+                      (cons (cat stem ".cert.lean") (man/bundle-cert b))
+                      (cons (cat stem ".manifest.json") (man/bundle-manifest b))))
+         (rc (publish-staged dir items)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (print (cat "[OK] emitted " stem " (" (man/bundle-profile b) ", c11) into " out-dir))
+        (print (cat "  source:      " (sh/path-join dir (cat stem ".c")) " (sha256=" (man/bundle-source-sha b) ")"))
+        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/bundle-header-sha b) ")"))
+        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/bundle-cert-sha b) ")"))
+        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".manifest.json"))))
+        0))))
 
 ;; Write audited unshared/shared wasm32 binaries, standalone certificate, and finally manifest atomically.
 (def- write-wasm-bundle ((out-dir str) (b man/WasmBundle)) -> i64 (!io !fs !fs-ro !try)
   (let* ((dir (strip-trailing-slashes out-dir))
          (stem (man/wbundle-stem b))
-         (u-path (sh/path-join dir (cat stem ".unshared.wasm")))
-         (s-path (sh/path-join dir (cat stem ".shared.wasm")))
-         (c-path (sh/path-join dir (cat stem ".cert.lean")))
-         (m-path (sh/path-join dir (cat stem ".wasm.manifest.json"))))
-    (cond
-      ((not (ensure-out-dir dir))
-       (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
-      ((not (sh/write-atomic u-path (man/wbundle-unshared b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " u-path)) 1))
-      ((not (sh/write-atomic s-path (man/wbundle-shared b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " s-path)) 1))
-      ((not (sh/write-atomic c-path (man/wbundle-cert b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " c-path)) 1))
-      ((not (sh/write-atomic m-path (man/wbundle-manifest b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " m-path)) 1))
-      (t
-       (progn
-         (print (cat "[OK] emitted " stem " (unfused, wasm32) into " out-dir))
-         (print (cat "  unshared:    " u-path " (sha256=" (man/wbundle-unshared-sha b) ")"))
-         (print (cat "  shared:      " s-path " (sha256=" (man/wbundle-shared-sha b) ")"))
-         (print (cat "  certificate: " c-path " (sha256=" (man/wbundle-cert-sha b) ")"))
-         (print (cat "  manifest:    " m-path))
-         0)))))
+         (items (list (cons (cat stem ".unshared.wasm") (man/wbundle-unshared b))
+                      (cons (cat stem ".shared.wasm") (man/wbundle-shared b))
+                      (cons (cat stem ".cert.lean") (man/wbundle-cert b))
+                      (cons (cat stem ".wasm.manifest.json") (man/wbundle-manifest b))))
+         (rc (publish-staged dir items)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (print (cat "[OK] emitted " stem " (unfused, wasm32) into " out-dir))
+        (print (cat "  unshared:    " (sh/path-join dir (cat stem ".unshared.wasm")) " (sha256=" (man/wbundle-unshared-sha b) ")"))
+        (print (cat "  shared:      " (sh/path-join dir (cat stem ".shared.wasm")) " (sha256=" (man/wbundle-shared-sha b) ")"))
+        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/wbundle-cert-sha b) ")"))
+        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".wasm.manifest.json"))))
+        0))))
 
 ;; Write audited direct AArch64 NEON ELF64/Mach-O objects, C header, cert, and finally manifest atomically.
 (def- write-a64-bundle ((out-dir str) (b man/A64Bundle)) -> i64 (!io !fs !fs-ro !try)
   (let* ((dir (strip-trailing-slashes out-dir))
          (stem (man/abundle-stem b))
-         (e-path (sh/path-join dir (cat stem ".android.arm64.o")))
-         (m-path (sh/path-join dir (cat stem ".macos.arm64.o")))
-         (i-path (sh/path-join dir (cat stem ".ios.arm64.o")))
-         (s-path (sh/path-join dir (cat stem ".iossim.arm64.o")))
-         (h-path (sh/path-join dir (cat stem ".h")))
-         (c-path (sh/path-join dir (cat stem ".cert.lean")))
-         (j-path (sh/path-join dir (cat stem ".a64.manifest.json"))))
-    (cond
-      ((not (ensure-out-dir dir))
-       (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
-      ((not (sh/write-atomic e-path (man/abundle-elf b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " e-path)) 1))
-      ((not (sh/write-atomic m-path (man/abundle-macos b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " m-path)) 1))
-      ((not (sh/write-atomic i-path (man/abundle-ios b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " i-path)) 1))
-      ((not (sh/write-atomic s-path (man/abundle-iossim b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " s-path)) 1))
-      ((not (sh/write-atomic h-path (man/abundle-header b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " h-path)) 1))
-      ((not (sh/write-atomic c-path (man/abundle-cert b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " c-path)) 1))
-      ((not (sh/write-atomic j-path (man/abundle-manifest b) 420))
-       (progn (print-err (cat "emit_kernel: atomic write failed: " j-path)) 1))
-      (t
-       (progn
-         (print (cat "[OK] emitted " stem " (fused, aarch64) into " out-dir))
-         (print (cat "  elf_android: " e-path " (sha256=" (man/abundle-elf-sha b) ")"))
-         (print (cat "  macho_macos: " m-path " (sha256=" (man/abundle-macos-sha b) ")"))
-         (print (cat "  macho_ios:   " i-path " (sha256=" (man/abundle-ios-sha b) ")"))
-         (print (cat "  macho_sim:   " s-path " (sha256=" (man/abundle-iossim-sha b) ")"))
-         (print (cat "  header:      " h-path " (sha256=" (man/abundle-header-sha b) ")"))
-         (print (cat "  certificate: " c-path " (sha256=" (man/abundle-cert-sha b) ")"))
-         (print (cat "  manifest:    " j-path))
-         0)))))
+         (items (list (cons (cat stem ".android.arm64.o") (man/abundle-elf b))
+                      (cons (cat stem ".macos.arm64.o") (man/abundle-macos b))
+                      (cons (cat stem ".ios.arm64.o") (man/abundle-ios b))
+                      (cons (cat stem ".iossim.arm64.o") (man/abundle-iossim b))
+                      (cons (cat stem ".h") (man/abundle-header b))
+                      (cons (cat stem ".cert.lean") (man/abundle-cert b))
+                      (cons (cat stem ".a64.manifest.json") (man/abundle-manifest b))))
+         (rc (publish-staged dir items)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (print (cat "[OK] emitted " stem " (fused, aarch64) into " out-dir))
+        (print (cat "  elf_android: " (sh/path-join dir (cat stem ".android.arm64.o")) " (sha256=" (man/abundle-elf-sha b) ")"))
+        (print (cat "  macho_macos: " (sh/path-join dir (cat stem ".macos.arm64.o")) " (sha256=" (man/abundle-macos-sha b) ")"))
+        (print (cat "  macho_ios:   " (sh/path-join dir (cat stem ".ios.arm64.o")) " (sha256=" (man/abundle-ios-sha b) ")"))
+        (print (cat "  macho_sim:   " (sh/path-join dir (cat stem ".iossim.arm64.o")) " (sha256=" (man/abundle-iossim-sha b) ")"))
+        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/abundle-header-sha b) ")"))
+        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/abundle-cert-sha b) ")"))
+        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".a64.manifest.json"))))
+        0))))
 
-;; Validate arguments and shared Lean model, build the validated bundle in memory, and atomically write files.
-(def- emit-main ((args (list str))) -> i64 (!io !fs !fs-ro !try)
-  (let* ((kname (car args))
-         (out-dir (nth 1 args))
-         (tgt (if (fx= (len args) 3) (nth 2 args) "c11"))
+;; Write audited direct x86-64 AVX2/FMA ELF64 object, C header, cert, and finally manifest atomically.
+(def- write-x64-bundle ((out-dir str) (b man/X64Bundle)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((dir (strip-trailing-slashes out-dir))
+         (stem (man/xbundle-stem b))
+         (items (list (cons (cat stem ".x86_64.o") (man/xbundle-elf b))
+                      (cons (cat stem ".h") (man/xbundle-header b))
+                      (cons (cat stem ".cert.lean") (man/xbundle-cert b))
+                      (cons (cat stem ".x64.manifest.json") (man/xbundle-manifest b))))
+         (rc (publish-staged dir items)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (print (cat "[OK] emitted " stem " (fused, x86_64) into " out-dir))
+        (print (cat "  elf_x64:     " (sh/path-join dir (cat stem ".x86_64.o")) " (sha256=" (man/xbundle-elf-sha b) ")"))
+        (print (cat "  header:      " (sh/path-join dir (cat stem ".h")) " (sha256=" (man/xbundle-header-sha b) ")"))
+        (print (cat "  certificate: " (sh/path-join dir (cat stem ".cert.lean")) " (sha256=" (man/xbundle-cert-sha b) ")"))
+        (print (cat "  manifest:    " (sh/path-join dir (cat stem ".x64.manifest.json"))))
+        0))))
+
+;; Parse named flags (`--kernel`, `--target`, `--out` / `--out-dir`), rejecting unknown/duplicate/dangling flags.
+(def- parse-named ((args (list str)) (kn str) (od str) (tg str)) -> (res/Result CliReq str)
+  (if (null args)
+    (cond
+      ((equal kn "") (res/Err "missing required --kernel <name>"))
+      ((equal od "") (res/Err "missing required --out <dir>"))
+      (t (res/Ok (make-CliReq kn od (if (equal tg "") "c11" tg) t))))
+    (let ((fl (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal fl "--kernel")
+         (cond
+           ((null rest) (res/Err "dangling --kernel flag"))
+           ((not (equal kn "")) (res/Err "duplicate --kernel flag"))
+           (t (parse-named (cdr rest) (car rest) od tg))))
+        ((or (equal fl "--out") (equal fl "--out-dir"))
+         (cond
+           ((null rest) (res/Err (cat "dangling " fl " flag")))
+           ((not (equal od "")) (res/Err "duplicate --out/--out-dir flag"))
+           (t (parse-named (cdr rest) kn (car rest) tg))))
+        ((equal fl "--target")
+         (cond
+           ((null rest) (res/Err "dangling --target flag"))
+           ((not (equal tg "")) (res/Err "duplicate --target flag"))
+           (t (parse-named (cdr rest) kn od (car rest)))))
+        (t (res/Err (cat "unknown or unexpected argument: " fl)))))))
+
+;; Parse either positional `<kernel> <out-dir> [target]` or named flags `--kernel <k> --out <dir> [--target <t>]`.
+(def- parse-cli ((args (list str))) -> (res/Result CliReq str)
+  (cond
+    ((null args) (res/Err "missing arguments"))
+    ((starts-with-p (car args) "-") (parse-named args "" "" ""))
+    ((or (fx< (len args) 2) (fx> (len args) 3))
+     (res/Err "expected <kernel> <out-dir> [c11|wasm|a64|x64]"))
+    ((or (starts-with-p (nth 1 args) "-")
+         (and (fx= (len args) 3) (starts-with-p (nth 2 args) "-")))
+     (res/Err "cannot mix positional arguments with named flags"))
+    (t (res/Ok (make-CliReq (car args) (nth 1 args) (if (fx= (len args) 3) (nth 2 args) "c11") nil)))))
+
+;; Emit the validated target bundle for `prog` into `out-dir`.
+(def- emit-for-target ((tgt str) (out-dir str) (prog any) (model-text str)) -> i64 (!io !fs !fs-ro !try)
+  (cond
+    ((equal tgt "wasm")
+     (match (man/build-wasm-bundle prog model-text)
+       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+       ((res/Ok b)
+        (if (not (man/verify-wasm-bundle b))
+          (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
+          (write-wasm-bundle out-dir b)))))
+    ((equal tgt "a64")
+     (match (man/build-a64-bundle prog model-text)
+       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+       ((res/Ok b)
+        (if (not (man/verify-a64-bundle b))
+          (progn (print-err "emit_kernel: internal a64 bundle digest check failed") 1)
+          (write-a64-bundle out-dir b)))))
+    ((equal tgt "x64")
+     (match (man/build-x64-bundle prog model-text)
+       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+       ((res/Ok b)
+        (if (not (man/verify-x64-bundle b))
+          (progn (print-err "emit_kernel: internal x64 bundle digest check failed") 1)
+          (write-x64-bundle out-dir b)))))
+    (t
+     (match (man/build-c11-bundle prog model-text)
+       ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+       ((res/Ok b)
+        (if (not (man/verify-bundle b))
+          (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
+          (write-bundle out-dir b)))))))
+
+;; Validate request and shared Lean model, build the validated bundle in memory, and atomically publish files.
+(def- emit-main ((req CliReq)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw-kname (CliReq-kernel req))
+         (out-dir (CliReq-out-dir req))
+         (tgt (CliReq-target req))
+         ;; Named-flag `--target wasm` selects the matching unfused profile automatically so documented
+         ;; `--kernel w3_synth64 --target wasm` commands work cleanly, while positional mode stays strict.
+         (kname (if (and (CliReq-named-p req) (equal tgt "wasm") (not (ends-with-p raw-kname "_unfused")))
+                  (cat raw-kname "_unfused")
+                  raw-kname))
          (root (find-root (sh/cwd))))
     (cond
-      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64")))
-       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64): " tgt)) 2))
+      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64")) (not (equal tgt "x64")))
+       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64, x64): " tgt)) 2))
       ((null root)
        (progn (print-err "emit_kernel: run from inside the Alien checkout so AdspModel.lean.in can be read") 1))
       (t
@@ -183,38 +353,17 @@
                 (t
                  (match (man/kernel-program kname)
                    ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
-                   ((res/Ok prog)
-                    (cond
-                      ((equal tgt "wasm")
-                       (match (man/build-wasm-bundle prog model-text)
-                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                         ((res/Ok b)
-                          (if (not (man/verify-wasm-bundle b))
-                            (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
-                            (write-wasm-bundle out-dir b)))))
-                      ((equal tgt "a64")
-                       (match (man/build-a64-bundle prog model-text)
-                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                         ((res/Ok b)
-                          (if (not (man/verify-a64-bundle b))
-                            (progn (print-err "emit_kernel: internal a64 bundle digest check failed") 1)
-                            (write-a64-bundle out-dir b)))))
-                      (t
-                       (match (man/build-c11-bundle prog model-text)
-                         ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                         ((res/Ok b)
-                          (if (not (man/verify-bundle b))
-                            (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
-                            (write-bundle out-dir b))))))))))))))))))
+                   ((res/Ok prog) (emit-for-target tgt out-dir prog model-text)))))))))))))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))))
-    (cond
-      ((and (fx= (len args) 1) (equal (car args) "--list"))
-       (print-kernels (man/kernel-names)))
-      ((or (fx< (len args) 2) (fx> (len args) 3))
-       (progn
-         (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64])")
-         2))
-      (t (emit-main args)))))
+    (if (and (fx= (len args) 1) (equal (car args) "--list"))
+      (print-kernels (man/kernel-names))
+      (match (parse-cli args)
+        ((res/Err m)
+         (progn
+           (print-err (cat "emit_kernel: " m))
+           (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64|x64] | --kernel <k> --out <dir> [--target c11|wasm|a64|x64])")
+           2))
+        ((res/Ok req) (emit-main req))))))

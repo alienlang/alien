@@ -380,7 +380,7 @@
     "  assert.strictEqual(st.capstone.dom_hwm, 2, 'pre-burn merge must raise dom_hwm=2');\n"
     "  assert.strictEqual(st.capstone.handles.h2.state, 'live', 'h2 must stay unburned on ERR_PROVENANCE');\n"
     "  const cs = step('cap status').out;\n"
-    "  assert(cs.includes('dom_hwm=2') && cs.includes('cow_count=1') && cs.includes('AOSRCPT1'), cs);\n"
+    "  assert(cs.includes('dom_hwm=2') && cs.includes('cow_count=1') && cs.includes('ks_cap=(none)') && cs.includes('AOSRCPT1'), cs);\n"
     "  // Overlong and unsafe caller/handle/IP arguments must deny cleanly without bricking the session.\n"
     "  const longCaller = 'A'.repeat(300);\n"
     "  assert(step('cap export h1 10.42.0.1 ' + longCaller).out.includes('ERR_ZONE'), '300-char caller must deny cleanly');\n"
@@ -479,8 +479,12 @@
     "  assert(nr.includes('AOS_EAOSK_STALE') && nr.includes('NEG-11') && nr.includes('rollback to gen=2 <'), nr);\n"
     "  assert(step('cap neg-rollback 3').out.includes('single-block replay at gen=3 =='), 'equal gen must hit replay branch');\n"
     "  assert(step('cap neg-rollback 99').out.includes('unanchored future gen=99 >'), 'future gen must hit unanchored branch');\n"
-    "  assert(step('cap neg-rollback nope').out.includes('ERR_ARG:'), 'non-numeric gen must return ERR_ARG');\n"
+    "  const nrBad = step('cap neg-rollback nope').out;\n"
+    "  assert(nrBad.includes('ERR_ARG:') && nrBad.includes('invalid integer') && !nrBad.includes('out of range'), nrBad);\n"
     "  assert(step('cap neg-rollback 1000001').out.includes('out of range (0..1000000)'), 'out-of-range gen must report 0..1000000');\n"
+    "  const cBad = step('cap consent sunset nope').out;\n"
+    "  assert(cBad.includes('ERR_ARG:') && cBad.includes('invalid integer') && !cBad.includes('out of range'), cBad);\n"
+    "  assert(step('cap consent sunset 1000001').out.includes('out of range (0..1000000)'), 'out-of-range ms must report 0..1000000');\n"
     "  const nu = step('cap neg-unseal').out;\n"
     "  assert(nu.includes('AOS_EKEY_SEALED') && nu.includes('AOS_EPERM') && nu.includes('NEG-12'), nu);\n"
     "  const nuInit = step('cap neg-unseal init').out;\n"
@@ -535,6 +539,64 @@
     "    v.sealed_blocks[0] = v.sealed_blocks[0].replace('(export.log)', '(export\\u001blog)');\n"
     "  });\n"))
 
+;; C-PQ1 Hybrid Post-Quantum NEG-13 Attack Lab live Wasm + DOM + reset + hostile-mutation E2E checks.
+(def- node-pq-lab-cases () -> str
+  (cat
+    "  // 10b. C-PQ1 Hybrid NEG-13 Attack Lab (all 7 live cases, structured pq_lab JSON, svn invariance, reset & DOM)\n"
+    "  const pqPre = step('cap pq-status').out;\n"
+    "  assert(pqPre.includes('0/6 attacks blocked') && pqPre.includes('pcr13_pq=0') && pqPre.includes('svn=0'), pqPre);\n"
+    "  const edPre = step('cap pq-attack neg13-ed-flip').out;\n"
+    "  assert(edPre.includes('BLOCKED') && edPre.includes('ERR_SIG') && edPre.includes('attempt: init not spawned') && edPre.includes('svn_unchanged=0'), edPre);\n"
+    "  assert.strictEqual(st.capstone.pq_lab.svn, 0, 'rejected boot before valid-hybrid must keep svn=0');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.pcr13_pq, 0, 'rejected boot must keep pcr13_pq=0');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.init_spawned, 0, 'rejected boot must keep init_spawned=0');\n"
+    "  const pqOut = step('cap pq-lab').out;\n"
+    "  assert(pqOut.includes('6/6 attacks blocked') && pqOut.includes('pcr13_pq=1') && pqOut.includes('svn=1'), pqOut);\n"
+    "  for (const tok of ['valid-hybrid: ADMIT', 'neg13-ed-flip', 'ERR_SIG', 'neg13-pq-flip', 'ERR_PQ_SIG', 'neg13-bad-ctx', 'neg13-wrong-role', 'neg13-dup-vv', 'neg13-dup-vi', 'ERR_CORRUPT', 'attempt: init not spawned', 'svn_unchanged=1']) {\n"
+    "    assert(pqOut.includes(tok), 'pq-lab missing ' + tok + ': ' + pqOut);\n"
+    "  }\n"
+    "  assert.strictEqual(st.capstone.pq_lab.pcr13_pq, 1, 'valid-hybrid must record pcr13_pq=1');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.svn, 1, 'valid-hybrid must record svn=1');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.init_spawned, 1, 'valid-hybrid must record init_spawned=1');\n"
+    "  assert.deepStrictEqual(st.capstone.pq_lab.cases, {\n"
+    "    'valid-hybrid': 'admit', 'neg13-ed-flip': 'ERR_SIG', 'neg13-pq-flip': 'ERR_PQ_SIG',\n"
+    "    'neg13-bad-ctx': 'ERR_PQ_SIG', 'neg13-wrong-role': 'ERR_SIG',\n"
+    "    'neg13-dup-vv': 'ERR_CORRUPT', 'neg13-dup-vi': 'ERR_CORRUPT'\n"
+    "  });\n"
+    "  for (const atk of ['neg13-ed-flip', 'neg13-pq-flip', 'neg13-bad-ctx', 'neg13-wrong-role', 'neg13-dup-vv', 'neg13-dup-vi']) {\n"
+    "    const prevSvn = st.capstone.pq_lab.svn;\n"
+    "    const ao = step('cap pq-attack ' + atk).out;\n"
+    "    assert(ao.includes('BLOCKED') && ao.includes('attempt: init not spawned') && ao.includes('svn_unchanged=' + prevSvn), ao);\n"
+    "    assert.strictEqual(st.capstone.pq_lab.svn, prevSvn, 'svn must stay unchanged on ' + atk);\n"
+    "  }\n"
+    "  assert(step('cap pq-attack bogus').out.includes('ERR_ARG:'), 'unknown pq-attack case must return ERR_ARG');\n"
+    "  const pqStat = step('cap pq-status').out;\n"
+    "  assert(pqStat.includes('6/6 attacks blocked') && pqStat.includes('pcr13_pq=1') && pqStat.includes('valid-hybrid=admit'), pqStat);\n"
+    "  const pqPreset = demo.resolveDemoPreset('?demo=pq-lab');\n"
+    "  assert(pqPreset && pqPreset.tab === 'capstone' && pqPreset.cmds.includes('cap pq-lab'), '?demo=pq-lab preset registered');\n"
+    "  const collectTxt = (ns) => { const a = []; const w = (x) => { if (typeof x?.text === 'string') a.push(x.text); else if (Array.isArray(x?.kids)) x.kids.forEach(w); }; ns.forEach(w); return a; };\n"
+    "  const pqDomTexts = collectTxt(demo.inspectorNodes(fakeDoc, st, 'capstone'));\n"
+    "  assert(pqDomTexts.includes('6/6 attacks blocked · PCR13 pq=1'), 'PQ Lab live badge must render from pq_lab JSON');\n"
+    "  assert(pqDomTexts.includes('vTPM Lab') && pqDomTexts.includes('PQ Lab') && pqDomTexts.includes('AOSW1'), 'quick action pills present');\n"
+    "  const pqBadBase = JSON.parse(JSON.stringify(st));\n"
+    "  const pqBad = (lbl, fn) => { const h = JSON.parse(JSON.stringify(pqBadBase)); fn(h.capstone.pq_lab); rejectState(request(h, 'cap pq-status'), 'hostile pq_lab: ' + lbl); };\n"
+    "  pqBad('forged pcr13 without valid-hybrid', (p) => { p.cases['valid-hybrid'] = ''; });\n"
+    "  pqBad('forged svn=2', (p) => { p.svn = 2; });\n"
+    "  pqBad('forged case verdict', (p) => { p.cases['neg13-ed-flip'] = 'forged'; });\n"
+    "  pqBad('extra pq_lab key', (p) => { p.extra = 1; });\n"
+    "  // M1 regression: cap vtpm-boot -> reset -> cap pq-lab / cap pq-attack / cap vtpm-lab must all fail closed (no silent auto-boot).\n"
+    "  step('reset');\n"
+    "  assert.strictEqual(st.capstone.booted, null, 'reset leaves Capstone pre-boot');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.pcr13_pq, 0, 'reset must clear pcr13_pq');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.svn, 0, 'reset must clear pq_lab svn');\n"
+    "  assert.strictEqual(st.capstone.pq_lab.init_spawned, 0, 'reset must clear pq_lab init_spawned');\n"
+    "  assert(Object.values(st.capstone.pq_lab.cases).every((v) => v === ''), 'reset must clear all 7 pq_lab cases');\n"
+    "  assert(step('cap pq-lab').out.includes('ERR_STATE: Capstone not booted') && st.capstone.booted === null && st.capstone.pq_lab.pcr13_pq === 0, 'M1: cap pq-lab after reset must return ERR_STATE and leave pre-boot');\n"
+    "  assert(step('cap pq-attack valid-hybrid').out.includes('ERR_STATE: Capstone not booted') && st.capstone.booted === null && st.capstone.pq_lab.pcr13_pq === 0, 'M1: cap pq-attack valid-hybrid after reset must return ERR_STATE and leave pre-boot');\n"
+    "  assert(step('cap vtpm-lab').out.includes('ERR_STATE: Capstone not booted') && st.capstone.booted === null, 'M1: subsequent cap vtpm-lab after reset must still return ERR_STATE');\n"
+    "  const pqClearedTexts = collectTxt(demo.inspectorNodes(fakeDoc, st, 'capstone'));\n"
+    "  assert(pqClearedTexts.includes('0/6 attacks blocked · PCR13 pq=0'), 'cleared pq_lab must render 0/6 badge, never hardcoded');\n"))
+
 ;; Verify `--wasm-compact` stays linear-time and bounded-memory on a large valid 1,500-frame snapshot (no 64 KiB cliff).
 (def- node-compact-scale-cases () -> str
   (cat
@@ -560,7 +622,7 @@
 ;; Inline Node.js E2E verification script exercising the live compiled `alien_os.wasm` binary.
 (def- node-e2e-script () -> str
   (cat
-    "const fs = require('fs'), assert = require('assert'), {pathToFileURL} = require('node:url');\n"
+    "const fs = require('fs'), assert = require('assert'), zlib = require('zlib'), {pathToFileURL} = require('node:url');\n"
     "const wasmPath = process.argv[2];\n"
     "const htmlPath = process.argv[3];\n"
     "const TE = new TextEncoder(), TD = new TextDecoder('utf-8', {fatal: true});\n"
@@ -593,7 +655,9 @@
     "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
     "  const instance = await WebAssembly.instantiate(mod);\n"
     "  const exp = instance.exports;\n"
-    "  assert.ok(raw.length <= 327680, 'alien_os.wasm raw size must stay <= 320 KiB, got ' + raw.length);\n"
+    "  const gz9 = zlib.gzipSync(raw, {level: 9});\n"
+    "  assert.ok(raw.length <= 256000, 'alien_os.wasm raw size must stay <= 256000 B ratchet, got ' + raw.length);\n"
+    "  assert.ok(gz9.length <= 109000, 'alien_os.wasm gz9 size must stay <= 109000 B ratchet, got ' + gz9.length);\n"
     "  assert.ok(exp.memory.buffer.byteLength <= 16 * 65536, 'initial linear memory must stay <= 16 pages (1 MiB)');\n"
     "  assert.strictEqual(exp.alien_lib_init(), 0);\n"
     "  // 1. Force resize retry on os_boot_json (initCap=32) to prove idempotent resize protocol\n"
@@ -662,8 +726,9 @@
     (node-session-cases)
     (node-dom-cases)
     (node-capstone-cases)
+    (node-pq-lab-cases)
     (node-compact-scale-cases)
-    "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B, no imports, resize-idempotent, SDK apps, '\n"
+    "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B raw / ' + gz9.length + ' B gz9, 0 imports, resize-idempotent, SDK apps, '\n"
     "    + 'standalone HTML, CSP hash pins, ' + hostile.length + ' hostile snapshots rolled back, trap/reset recovery, '\n"
     "    + 'pointer bounds, text-only DOM verified)');\n"
     "})().catch(e => { console.error(e); process.exit(1); });\n"))
@@ -829,7 +894,8 @@
                 "cap ks-commit wrong.log" "cap ks-commit export.log" "cap ks-commit export.log"
                 "cap vtpm-boot" "cap boot" "cap neg-rollback 1" "cap neg-rollback 3"
                 "cap neg-rollback 99" "cap neg-rollback 1000001" "cap neg-unseal init"
-                "cap neg-unseal sandbox" "cap vtpm-lab" "cap status" "reset" "cap status" "cap vtpm-boot"
+                "cap neg-unseal sandbox" "cap vtpm-lab" "cap pq-lab" "cap pq-status" "cap status"
+                "reset" "cap pq-status" "cap status" "cap vtpm-boot"
                 "cap consent sunset 450" "cap boot" "cap status")))
     (check-parse-parity cases)
     (check-esc-bytes 0)
@@ -901,8 +967,16 @@
                   "L2: reset clears session-local lab_results"))
          (r-mint-rst (shell/os-exec-cmd s2 "cap ks-mint"))
          (r-lab-rst (shell/os-exec-cmd s2 "cap vtpm-lab"))
+         (r-pq-rst (shell/os-exec-cmd s2 "cap pq-lab"))
+         (r-pqa-rst (shell/os-exec-cmd (at r-pq-rst 0) "cap pq-attack valid-hybrid"))
+         (r-lab-after (shell/os-exec-cmd (at r-pqa-rst 0) "cap vtpm-lab"))
          (_ (need (has-sub-p (at r-mint-rst 1) "ERR_STATE: Capstone not booted") "M4: ks-mint denied after reset"))
          (_ (need (has-sub-p (at r-lab-rst 1) "ERR_STATE: Capstone not booted") "M4: vtpm-lab denied after reset"))
+         (_ (need (and (has-sub-p (at r-pq-rst 1) "ERR_STATE: Capstone not booted")
+                       (json/json-null-p (get (get (at r-pq-rst 0) "capstone") "booted"))) "M1: pq-lab denied after reset"))
+         (_ (need (and (has-sub-p (at r-pqa-rst 1) "ERR_STATE: Capstone not booted")
+                       (json/json-null-p (get (get (at r-pqa-rst 0) "capstone") "booted"))) "M1: pq-attack denied after reset"))
+         (_ (need (has-sub-p (at r-lab-after 1) "ERR_STATE: Capstone not booted") "M1: vtpm-lab still denied after pq attempts"))
          (r-res (shell/os-exec-cmd s2 "cap vtpm-boot"))
          (_ (need (and (has-sub-p (at r-res 1) "vTPM REBOOT OK")
                        (fx= (get (get (at r-res 0) "capstone") "booted") 1)) "M4: vtpm-boot resumes booted=1"))
@@ -942,12 +1016,56 @@
     (need (and (has-sub-p (at r-pipe 1) "[exit 0]") (has-sub-p (at r-pipe 1) "worker[worker] received f8@1: live-ipc-payload-99")
                (has-sub-p (at r-pipe 1) "ERR_MOVED")) "M3: app-pipe real IPC receive")))
 
+;; Unit-test ALL positive and negative §2.5 C-PQ1 framing and hybrid conjunction paths directly on `pq-frame-check` & `pq-hybrid-admit`.
+(def- check-pq-state-machine () -> bool
+  (let* ((hdr (cat "AOSTS1" (bytes-byte 0) (bytes-byte 2)))
+         (ok-e (vec (vec 101 "release" 1 1)))
+         ;; Framing rejections BEFORE crypto -> ERR_CORRUPT
+         (f-pk (cap/pq-frame-check 1951 40 3353 65536 hdr ok-e))
+         (f-ml (cap/pq-frame-check 1952 39 3353 65536 hdr ok-e))
+         (f-tl (cap/pq-frame-check 1952 40 3352 65536 hdr ok-e))
+         (f-sc (cap/pq-frame-check 1952 40 3353 65535 hdr ok-e))
+         (f-hd (cap/pq-frame-check 1952 40 3353 65536 (cat "AOSTS1" (bytes-byte 0) (bytes-byte 1)) ok-e))
+         (f-0 (cap/pq-frame-check 1952 40 3353 65536 hdr (vec)))
+         (f-uns (cap/pq-frame-check 1952 40 3353 65536 hdr (vec (vec 200 "release" 1 1) (vec 100 "release" 1 1))))
+         (f-dvv (cap/pq-frame-check 1952 40 3353 65536 hdr (vec (vec 101 "release" 1 1) (vec 101 "release" 1 1))))
+         (f-dvi (cap/pq-frame-check 1952 40 3353 65536 hdr (vec (vec 101 "release" 1 1) (vec 101 "release" 0 0))))
+         (_ (need (and (not (at f-pk 0)) (equal (at f-pk 1) "ERR_CORRUPT")
+                       (not (at f-ml 0)) (equal (at f-ml 1) "ERR_CORRUPT")
+                       (not (at f-tl 0)) (equal (at f-tl 1) "ERR_CORRUPT")
+                       (not (at f-sc 0)) (equal (at f-sc 1) "ERR_CORRUPT")
+                       (not (at f-hd 0)) (equal (at f-hd 1) "ERR_CORRUPT")
+                       (not (at f-0 0)) (equal (at f-0 1) "ERR_CORRUPT")
+                       (not (at f-uns 0)) (equal (at f-uns 1) "ERR_CORRUPT")
+                       (not (at f-dvv 0)) (equal (at f-dvv 1) "ERR_CORRUPT")
+                       (not (at f-dvi 0)) (equal (at f-dvi 1) "ERR_CORRUPT"))
+                  "pq-frame-check rejects all malformed/unsorted/dup frames before crypto"))
+         ;; Hybrid admission positive + negative cases
+         (a-ok (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 50 "unknown" 0 0) (vec 101 "release" 1 1))))
+         (a-ed (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 101 "release" 0 1))))
+         (a-pq (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 101 "release" 1 0))))
+         (a-ctx (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS2" 1 ok-e))
+         (a-rol (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 102 "platform" 1 1))))
+         (a-fc (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 101 "release" 1 1) (vec 102 "release" 1 0))))
+         (a-dvv (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 101 "release" 1 1) (vec 101 "release" 1 1))))
+         (a-dvi (cap/pq-hybrid-admit 1952 40 3353 65536 hdr "AOSTS1" 1 (vec (vec 101 "release" 1 1) (vec 101 "release" 0 0)))))
+    (need (and (at a-ok 0) (equal (at a-ok 1) "ADMIT") (fx= (at a-ok 2) 1) (fx= (at a-ok 3) 1)
+               (not (at a-ed 0)) (equal (at a-ed 1) "ERR_SIG") (fx= (at a-ed 3) 0)
+               (not (at a-pq 0)) (equal (at a-pq 1) "ERR_PQ_SIG") (fx= (at a-pq 3) 0)
+               (not (at a-ctx 0)) (equal (at a-ctx 1) "ERR_PQ_SIG") (fx= (at a-ctx 3) 0)
+               (not (at a-rol 0)) (equal (at a-rol 1) "ERR_SIG") (fx= (at a-rol 3) 0)
+               (not (at a-fc 0)) (equal (at a-fc 1) "ERR_PQ_SIG") (fx= (at a-fc 3) 0)
+               (not (at a-dvv 0)) (equal (at a-dvv 1) "ERR_CORRUPT") (fx= (at a-dvv 3) 0)
+               (not (at a-dvi 0)) (equal (at a-dvi 1) "ERR_CORRUPT") (fx= (at a-dvi 3) 0))
+          "pq-hybrid-admit enforces §2.5 C-PQ1 conjunction, fail-closed 2nd key, and duplicate rejection")))
+
 ;; Build the Wasm bundle into a temp scratch dir and run the Node.js E2E test against the live `.wasm`.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (run-json-lite-diff-suite)
   (check-vtpm-state-machine)
+  (check-pq-state-machine)
   (check-shell-and-m4-contracts)
-  (print "[PASS] os_json_lite diff + V2.1 vTPM state-machine (pos/neg) + Neon M4 + shell capability/timer/rollback contracts")
+  (print "[PASS] os_json_lite diff + V2.1 vTPM + C-PQ1 NEG-13 state-machines (pos/neg) + Neon M4 + shell contracts")
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
          (work (sh/mktemp-dir "alien-os-wasm-test"))

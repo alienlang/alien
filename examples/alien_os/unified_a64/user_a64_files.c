@@ -1,6 +1,8 @@
 /* examples/alien_os/unified_a64/user_a64_files.c -- Freestanding EM_AARCH64 EL0 files service (DOM_FILES=3).
  * Enforces fail-closed AlienFS space/path/caller policy (AOSP1) over blk_drv IPC + SYS_CAP32_OP SpaceEpoch
- * guards, plus direct connected-UDP export admission (AOSN1-A64) routed to nic_drv (46). */
+ * guards, Files-owned per-object IFC metadata & per-domain (dom_id, dom_gen) HWM/sink policy,
+ * privileged store-fence & mount-seal control ops, AOSKBLK1 encrypted sector framing (with R9-01(b)
+ * fresh-pointer vs retained-block semantics), and AOSN1-A64 connected-UDP export admission to nic_drv (46). */
 #include "user_a64_rt.h"
 
 #define FILES_SPACE_SYSTEM   1U
@@ -10,6 +12,16 @@
 #define FILES_MAX_UDP_LEN    1400U
 #define FILES_EXPORT_PORT_A  4433U
 #define FILES_EXPORT_PORT_B  5514U
+#define FILES_SINK_NET_EXP   0x02U
+
+typedef struct {
+  uint32_t valid;
+  uint32_t space_id;
+  uint32_t conf_cls;
+  uint32_t sinks_mask;
+  uint32_t lba;
+  uint32_t is_fresh_ptr;
+} a64_files_obj_meta_t;
 
 /* Pure AlienFS path validator: rejects empty, > 128 B, leading/trailing '/', "//",
  * '.' or '..' components, and non-printable/control ASCII bytes. */
@@ -96,10 +108,188 @@ uint32_t a64_files_udp_export_admit(uint32_t src_dom, uint32_t dst_ipv4_be,
   return CAP_ERR_OK;
 }
 
-#ifndef A64_USER_UNIT_TEST
+/* Pure Section 2.2 IFC admission check for files(3) client operations:
+ * enforces confidentiality class bounds (0..3), sink mask bounds (0..63), store-fence & bitmap
+ * readiness gating (-> CAP_ERR_STATE), sink-subset confinement (req_sinks <= dom_sinks_ceil ->
+ * CAP_ERR_RIGHTS), write-down prohibition on CREATE/WRITE (conf_cls < dom_hwm -> CAP_ERR_PERM),
+ * and monotone HWM taint folding on READ (out_hwm = max(dom_hwm, conf_cls)). */
+uint32_t a64_files_ifc_admit(uint16_t op, uint32_t conf_cls, uint32_t dom_hwm,
+                             uint32_t dom_sinks_ceil, uint32_t req_sinks,
+                             uint32_t store_fenced, uint32_t bitmap_ready,
+                             uint32_t *out_hwm, uint32_t *out_sinks) {
+  int is_mut = (op == OP_FS_CREATE || op == OP_FS_WRITE) ? 1 : 0;
+  int is_ro = (op == OP_FS_STAT || op == OP_FS_READ || op == OP_FS_LIST) ? 1 : 0;
+  if (!is_mut && !is_ro) {
+    return CAP_ERR_NOSYS;
+  }
+  if (conf_cls > A64_IFC_MAX_CLS || dom_hwm > A64_IFC_MAX_CLS ||
+      dom_sinks_ceil > A64_IFC_MAX_SINKS || req_sinks > A64_IFC_MAX_SINKS) {
+    return CAP_ERR_ARG;
+  }
+  if (store_fenced != 0U || bitmap_ready == 0U) {
+    return CAP_ERR_STATE;
+  }
+  if ((req_sinks & ~dom_sinks_ceil) != 0U) {
+    return CAP_ERR_RIGHTS;
+  }
+  if (is_mut && conf_cls < dom_hwm) {
+    return CAP_ERR_PERM;
+  }
+  uint32_t next_hwm = dom_hwm;
+  if (op == OP_FS_READ && conf_cls > next_hwm) {
+    next_hwm = conf_cls;
+  }
+  if (out_hwm != NULL) {
+    *out_hwm = next_hwm;
+  }
+  if (out_sinks != NULL) {
+    *out_sinks = req_sinks & dom_sinks_ceil;
+  }
+  return CAP_ERR_OK;
+}
+
+/* Pure AOSKBLK1 encrypted 4 KiB sector header framing validator (Section 2.2 / V2.1 / R9-01(b)):
+ * enforces magic == "AOSKBLK1", version == 0x0001, flags reserved bits == 0, AAD tag == "AAD1",
+ * reserved == 0, plen <= 4032, fgen < 2^48, bgen < 2^48, bseq < 2^24, wctr < 2^24,
+ * and distinguishes current fresh-pointer sector (require_exact_fresh == 1 -> fgen == active_fresh_gen
+ * && bgen <= active_fresh_gen) from retained immutable block (require_exact_fresh == 0 ->
+ * fgen <= active_fresh_gen && bgen <= active_fresh_gen && bgen <= fgen). */
+uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
+                                  uint64_t active_fresh_gen,
+                                  uint32_t require_exact_fresh,
+                                  uint32_t *out_plen, uint64_t *out_fgen,
+                                  uint64_t *out_bgen,
+                                  uint32_t *out_bseq, uint32_t *out_wctr) {
+  static const uint8_t want_magic[8] = {'A', 'O', 'S', 'K', 'B', 'L', 'K', '1'};
+  static const uint8_t want_aad[4] = {'A', 'A', 'D', '1'};
+  if (sec == NULL || active_fresh_gen >= A64_AOSKBLK1_MAX_FGEN || require_exact_fresh > 1U) {
+    return CAP_ERR_ARG;
+  }
+  if (sec_len != A64_AOSKBLK1_SECTOR_BYTES) {
+    return CAP_ERR_SIZE;
+  }
+  if (!u_memeq(sec, want_magic, 8U)) {
+    return CAP_ERR_CORRUPT;
+  }
+  if (u_rd16_le(sec, 0x08U) != A64_AOSKBLK1_VERSION) {
+    return CAP_ERR_CORRUPT;
+  }
+  uint16_t flags = u_rd16_le(sec, 0x0aU);
+  if ((flags & ~A64_AOSKBLK1_FLAGS_MASK) != 0U) {
+    return CAP_ERR_CORRUPT;
+  }
+  if (!u_memeq(sec + 0x28U, want_aad, 4U) || u_rd32_le(sec, 0x2cU) != 0U) {
+    return CAP_ERR_CORRUPT;
+  }
+  uint32_t plen = u_rd32_le(sec, 0x0cU);
+  uint64_t fgen = u_rd64_le(sec, 0x10U);
+  uint64_t bgen = u_rd64_le(sec, 0x18U);
+  uint32_t bseq = u_rd32_le(sec, 0x20U);
+  uint32_t wctr = u_rd32_le(sec, 0x24U);
+  if (plen > A64_AOSKBLK1_MAX_PLEN) {
+    return CAP_ERR_SIZE;
+  }
+  if (fgen >= A64_AOSKBLK1_MAX_FGEN || bgen >= A64_AOSKBLK1_MAX_FGEN ||
+      bseq >= A64_AOSKBLK1_MAX_BSEQ || wctr >= A64_AOSKBLK1_MAX_WCTR) {
+    return CAP_ERR_LIMIT;
+  }
+  if (require_exact_fresh != 0U) {
+    if (fgen != active_fresh_gen || bgen > active_fresh_gen) {
+      return CAP_ERR_AOSK_STALE;
+    }
+  } else {
+    if (fgen > active_fresh_gen || bgen > active_fresh_gen || bgen > fgen) {
+      return CAP_ERR_AOSK_STALE;
+    }
+  }
+  if (out_plen != NULL) {
+    *out_plen = plen;
+  }
+  if (out_fgen != NULL) {
+    *out_fgen = fgen;
+  }
+  if (out_bgen != NULL) {
+    *out_bgen = bgen;
+  }
+  if (out_bseq != NULL) {
+    *out_bseq = bseq;
+  }
+  if (out_wctr != NULL) {
+    *out_wctr = wctr;
+  }
+  return CAP_ERR_OK;
+}
+
+/* ---- Files-owned live metadata, per-domain (dom_id, dom_gen) IFC policy & store-fence state ---- */
 static uint64_t g_fs_req_ok = 0ULL;
 static uint64_t g_fs_req_deny = 0ULL;
 static uint32_t g_fs_mounted = 0U;
+static uint32_t g_fs_store_fenced = 1U;
+static uint64_t g_fs_active_fresh_gen = 0ULL;
+static a64_files_obj_meta_t g_fs_objs[A64_FILES_MAX_OBJS];
+static uint32_t g_fs_dom_hwm[A64_FILES_MAX_DOMS];
+static uint64_t g_fs_dom_gen[A64_FILES_MAX_DOMS];
+static uint32_t g_fs_dom_sinks_ceil[A64_FILES_MAX_DOMS];
+static uint32_t g_fs_dom_last_sinks[A64_FILES_MAX_DOMS];
+#ifndef A64_USER_UNIT_TEST
+static uint8_t  g_fs_io_sec[A64_AOSKBLK1_SECTOR_BYTES];
+#endif
+
+static void files_seed_obj(uint32_t obj_id, uint32_t space_id, uint32_t conf_cls,
+                           uint32_t sinks_mask, uint32_t lba, uint32_t is_fresh_ptr) {
+  if (obj_id >= A64_FILES_MAX_OBJS) {
+    return;
+  }
+  g_fs_objs[obj_id].valid = 1U;
+  g_fs_objs[obj_id].space_id = space_id;
+  g_fs_objs[obj_id].conf_cls = conf_cls;
+  g_fs_objs[obj_id].sinks_mask = sinks_mask;
+  g_fs_objs[obj_id].lba = lba;
+  g_fs_objs[obj_id].is_fresh_ptr = is_fresh_ptr;
+}
+
+/* Initializes Files-owned boot object descriptors, per-domain sink ceilings, and fail-closed
+ * initial fenced/unmounted state. */
+void a64_files_state_init(void) {
+  g_fs_req_ok = 0ULL;
+  g_fs_req_deny = 0ULL;
+  g_fs_mounted = 0U;
+  g_fs_store_fenced = 1U;
+  g_fs_active_fresh_gen = 0ULL;
+  u_memset(g_fs_objs, 0, sizeof(g_fs_objs));
+  u_memset(g_fs_dom_hwm, 0, sizeof(g_fs_dom_hwm));
+  u_memset(g_fs_dom_gen, 0, sizeof(g_fs_dom_gen));
+  u_memset(g_fs_dom_sinks_ceil, 0, sizeof(g_fs_dom_sinks_ceil));
+  u_memset(g_fs_dom_last_sinks, 0, sizeof(g_fs_dom_last_sinks));
+
+  /* Fixed boot object descriptors (strictly Files-owned; never supplied by client requests). */
+  files_seed_obj(0U, FILES_SPACE_SYSTEM, 0U, 0x01U, A64_REGION3_MIN_LBA + 2U, 1U);
+  files_seed_obj(1U, FILES_SPACE_PHOTOS, 2U, 0x03U, A64_REGION3_MIN_LBA + 3U, 0U);
+  files_seed_obj(2U, FILES_SPACE_LOGS,   0U, 0x01U, A64_REGION3_MIN_LBA + 4U, 1U);
+  files_seed_obj(3U, FILES_SPACE_LOGS,   2U, 0x01U, A64_REGION3_MIN_LBA + 5U, 0U);
+  files_seed_obj(4U, FILES_SPACE_LOGS,   3U, 0x05U, A64_REGION3_MIN_LBA + 6U, 1U);
+  files_seed_obj(5U, FILES_SPACE_PHOTOS, 3U, 0x07U, A64_REGION3_MIN_LBA + 7U, 1U);
+
+  /* Per-domain sink ceilings (fail-closed 0 for all other domains; never hardcoded 63). */
+  g_fs_dom_sinks_ceil[A64_DOM_INIT]  = 0x01U;
+  g_fs_dom_sinks_ceil[A64_DOM_FILES] = 0x03U;
+}
+
+uint32_t a64_files_get_dom_hwm(uint32_t dom_id) {
+  return (dom_id < A64_FILES_MAX_DOMS) ? g_fs_dom_hwm[dom_id] : 0U;
+}
+
+uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id) {
+  return (dom_id < A64_FILES_MAX_DOMS) ? g_fs_dom_last_sinks[dom_id] : 0U;
+}
+
+uint32_t a64_files_get_store_fenced(void) {
+  return g_fs_store_fenced;
+}
+
+uint32_t a64_files_get_mounted(void) {
+  return g_fs_mounted;
+}
 
 static int files_blk_roundtrip(uint16_t blk_op, uint32_t lba) {
   uint64_t req = a64_ipc_pack_req(blk_op, 0U, lba);
@@ -113,10 +303,204 @@ static int files_blk_roundtrip(uint16_t blk_op, uint32_t lba) {
   return 0;
 }
 
+static uint32_t files_finish_reply(uint16_t op, uint32_t err, uint32_t outcome,
+                                   uint32_t val24, uint64_t *out_rep) {
+  if (err == CAP_ERR_OK) {
+    g_fs_req_ok++;
+  } else {
+    g_fs_req_deny++;
+  }
+  if (out_rep != NULL) {
+    *out_rep = a64_ipc_pack_rep(op, (uint16_t)err, outcome, val24);
+  }
+  return err;
+}
+
+/* Handles privileged KERNEL control operations (object metadata, domain sink policy,
+ * mount-seal AOSKBLK1 superblock validation, and store-fence latch/clear). */
+static uint32_t files_handle_ctl(uint32_t src_dom, uint16_t op, uint16_t aux, uint32_t arg,
+                                 const uint8_t *sec_opt, uint32_t sec_len, uint64_t *out_rep) {
+  if (src_dom != A64_DOM_KERNEL) {
+    return files_finish_reply(op, CAP_ERR_PERM, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+  if (op == OP_FS_CTL_SET_OBJ_META) {
+    uint32_t obj_id = (uint32_t)(aux & 0xffU);
+    uint32_t space_id = (uint32_t)((aux >> 8) & 0xffU);
+    uint32_t conf_cls = arg & 0x3U;
+    uint32_t sinks_mask = (arg >> 2) & A64_IFC_MAX_SINKS;
+    uint32_t is_fresh = (arg >> 8) & 1U;
+    uint32_t lba_off = (arg >> 12) & 0x3ffU;
+    uint32_t target_lba = A64_REGION3_MIN_LBA + 2U + lba_off;
+    if (obj_id >= A64_FILES_MAX_OBJS || space_id < FILES_SPACE_SYSTEM ||
+        space_id > FILES_SPACE_LOGS || target_lba >= A64_REGION3_MAX_LBA) {
+      return files_finish_reply(op, CAP_ERR_ARG, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    files_seed_obj(obj_id, space_id, conf_cls, sinks_mask, target_lba, is_fresh);
+    return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, obj_id, out_rep);
+  }
+  if (op == OP_FS_CTL_SET_DOM_POLICY) {
+    uint32_t target_dom = (uint32_t)aux;
+    if (target_dom >= A64_FILES_MAX_DOMS || arg > A64_IFC_MAX_SINKS) {
+      return files_finish_reply(op, CAP_ERR_ARG, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    g_fs_dom_sinks_ceil[target_dom] = arg;
+    return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, arg, out_rep);
+  }
+  if (op == OP_FS_CTL_MOUNT_SEAL) {
+    uint64_t expected_fgen = (uint64_t)arg;
+    uint64_t fgen = 0ULL;
+    uint32_t err = a64_files_aoskblk1_check(sec_opt, sec_len, expected_fgen, 1U,
+                                            NULL, &fgen, NULL, NULL, NULL);
+    if (err != CAP_ERR_OK) {
+      return files_finish_reply(op, err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    if ((u_rd16_le(sec_opt, 0x0aU) & A64_AOSKBLK1_FLAG_SUPERBLOCK) == 0U) {
+      return files_finish_reply(op, CAP_ERR_CORRUPT, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    g_fs_active_fresh_gen = fgen;
+    g_fs_mounted = 1U;
+    g_fs_store_fenced = 0U;
+    return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, (uint32_t)(fgen & 0xffffffULL), out_rep);
+  }
+  if (op == OP_FS_CTL_STORE_FENCE) {
+    if (arg == 1U) {
+      g_fs_store_fenced = 1U;
+      return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 1U, out_rep);
+    }
+    if (arg == 0U) {
+      if (g_fs_mounted == 0U) {
+        return files_finish_reply(op, CAP_ERR_STATE, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+      }
+      g_fs_store_fenced = 0U;
+      return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, 0U, out_rep);
+    }
+    return files_finish_reply(op, CAP_ERR_ARG, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+  return files_finish_reply(op, CAP_ERR_NOSYS, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+}
+
+/* Live Files IPC request dispatcher called directly by main() and unit/host harnesses.
+ * Resolves IFC labels strictly from Files-owned object metadata and per-domain policy tables,
+ * tracks per-domain HWM by kernel-authenticated (src_dom, src_gen) with automatic respawn reset,
+ * enforces store-fence & mount-seal gating, and validates AOSKBLK1 encrypted sectors on READ. */
+uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
+                              const uint8_t *sec_opt, uint32_t sec_len,
+                              uint64_t *out_rep, uint32_t *out_sinks) {
+  uint16_t op = a64_ipc_msg_op(msg);
+  uint16_t aux = a64_ipc_msg_aux16(msg);
+  uint32_t arg = a64_ipc_msg_arg30(msg);
+  if (out_sinks != NULL) {
+    *out_sinks = 0U;
+  }
+  if (src_dom >= A64_FILES_MAX_DOMS || src_gen == 0ULL) {
+    return files_finish_reply(op, CAP_ERR_PERM, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  /* 1. Privileged KERNEL control operations. */
+  if (op == OP_FS_CTL_SET_OBJ_META || op == OP_FS_CTL_SET_DOM_POLICY ||
+      op == OP_FS_CTL_STORE_FENCE  || op == OP_FS_CTL_MOUNT_SEAL) {
+    return files_handle_ctl(src_dom, op, aux, arg, sec_opt, sec_len, out_rep);
+  }
+
+  /* 2. Per-domain (dom_id, dom_gen) HWM sync: reject stale gen, reset HWM on respawn. */
+  if (g_fs_dom_gen[src_dom] == 0ULL || src_gen > g_fs_dom_gen[src_dom]) {
+    g_fs_dom_gen[src_dom] = src_gen;
+    g_fs_dom_hwm[src_dom] = 0U;
+    g_fs_dom_last_sinks[src_dom] = 0U;
+  } else if (src_gen < g_fs_dom_gen[src_dom]) {
+    return files_finish_reply(op, CAP_ERR_STALE, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  /* 3. Connected-UDP export path (AOSN1-A64). */
+  if (op == OP_NET_UDP_DIAL_SEND) {
+    uint32_t err = a64_files_udp_export_admit(src_dom, 0x0a000202U, aux, arg);
+    if (err == CAP_ERR_OK && (g_fs_mounted == 0U || g_fs_store_fenced != 0U)) {
+      err = CAP_ERR_STATE;
+    }
+    if (err == CAP_ERR_OK && (g_fs_dom_sinks_ceil[src_dom] & FILES_SINK_NET_EXP) == 0U) {
+      err = CAP_ERR_RIGHTS;
+    }
+    if (err != CAP_ERR_OK) {
+      return files_finish_reply(op, err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    int64_t fw = u_sys_ipc_send_move(A64_DOM_NIC, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, aux, arg), 0ULL, 0ULL);
+    if (fw != A64_OK) {
+      return files_finish_reply(op, CAP_ERR_DEV_FAULT, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+    }
+    g_fs_dom_last_sinks[src_dom] = FILES_SINK_NET_EXP;
+    if (out_sinks != NULL) {
+      *out_sinks = FILES_SINK_NET_EXP;
+    }
+    return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, FILES_SINK_NET_EXP, out_rep);
+  }
+
+  /* 4. Filesystem client operations: strictly Files-owned object metadata (never client IFC bits). */
+  uint32_t err = a64_files_space_op_admit(src_dom, (uint32_t)aux, op);
+  if (err != CAP_ERR_OK) {
+    return files_finish_reply(op, err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  uint32_t obj_id = arg & 0x3ffU;
+  if (obj_id >= A64_FILES_MAX_OBJS || g_fs_objs[obj_id].valid == 0U) {
+    return files_finish_reply(op, CAP_ERR_ENOENT, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+  const a64_files_obj_meta_t *obj = &g_fs_objs[obj_id];
+  if (obj->space_id != (uint32_t)aux) {
+    return files_finish_reply(op, CAP_ERR_PERM, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  uint32_t next_hwm = g_fs_dom_hwm[src_dom];
+  uint32_t resolved_sinks = 0U;
+  err = a64_files_ifc_admit(op, obj->conf_cls, g_fs_dom_hwm[src_dom],
+                            g_fs_dom_sinks_ceil[src_dom], obj->sinks_mask,
+                            g_fs_store_fenced, g_fs_mounted,
+                            &next_hwm, &resolved_sinks);
+  if (err != CAP_ERR_OK) {
+    return files_finish_reply(op, err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  uint32_t target_lba = obj->lba;
+  int is_mut = (op == OP_FS_CREATE || op == OP_FS_WRITE) ? 1 : 0;
+  int io_ok = 0;
+  if (is_mut) {
+    if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_BEGIN, (uint64_t)aux, 0ULL) == A64_OK &&
+        files_blk_roundtrip(OP_BLK_WRITE_4K, target_lba) == 0 &&
+        files_blk_roundtrip(OP_BLK_FLUSH, 0U) == 0 &&
+        u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_END, (uint64_t)aux, 0ULL) == A64_OK) {
+      io_ok = 1;
+    }
+  } else {
+    io_ok = (files_blk_roundtrip(OP_BLK_READ_4K, target_lba) == 0) ? 1 : 0;
+    if (io_ok && op == OP_FS_READ) {
+      uint32_t sec_err = a64_files_aoskblk1_check(sec_opt, sec_len, g_fs_active_fresh_gen,
+                                                  obj->is_fresh_ptr,
+                                                  NULL, NULL, NULL, NULL, NULL);
+      if (sec_err != CAP_ERR_OK) {
+        return files_finish_reply(op, sec_err, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+      }
+    }
+  }
+
+  if (!io_ok) {
+    return files_finish_reply(op, CAP_ERR_DEV_FAULT, A64_OUTCOME_CLEAN_NONE, 0U, out_rep);
+  }
+
+  g_fs_dom_hwm[src_dom] = next_hwm;
+  g_fs_dom_last_sinks[src_dom] = resolved_sinks;
+  if (out_sinks != NULL) {
+    *out_sinks = resolved_sinks;
+  }
+  uint32_t val24 = (target_lba & 0xffffU) | ((resolved_sinks & A64_IFC_MAX_SINKS) << 16);
+  return files_finish_reply(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, val24, out_rep);
+}
+
+#ifndef A64_USER_UNIT_TEST
 int main(void) {
   if (u_sys_dom_ident() != (int64_t)A64_DOM_FILES) {
     return 10;
   }
+  a64_files_state_init();
+  u_memset(g_fs_io_sec, 0, sizeof(g_fs_io_sec));
 
   /* 1. Ping blk_drv & read Region-3 superblock mirrors (LBA 1026/1027) + read SpaceEpoch. */
   if (files_blk_roundtrip(OP_BLK_PING, 1U) != 0 ||
@@ -127,85 +511,31 @@ int main(void) {
   if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_READ, 0ULL, 0ULL) != A64_OK) {
     return 12;
   }
-  g_fs_mounted = 1U;
 
-  /* 2. Publish readiness once Region-3 mount & SpaceEpoch check succeed. */
+  /* 2. Publish readiness once Region-3 probes & SpaceEpoch check succeed.
+   * Store remains fenced/unmounted until privileged KERNEL OP_FS_CTL_MOUNT_SEAL succeeds. */
   if (u_sys_svc_ready() <= 0LL) {
     return 13;
   }
 
-  /* 3. Fail-closed AlienFS & AOSN1-A64 connected-UDP export IPC dispatch loop. */
+  /* 3. Fail-closed AlienFS & AOSN1-A64 IPC dispatch loop routed strictly through a64_files_handle_req. */
   for (;;) {
-    uint64_t src_dom = 0ULL;
-    int64_t raw = u_sys_ipc_wait(&src_dom);
+    uint64_t src_word = 0ULL;
+    int64_t raw = u_sys_ipc_wait(&src_word);
     if (raw < 0LL) {
       continue;
     }
-    uint64_t msg = (uint64_t)raw;
-    uint16_t op = a64_ipc_msg_op(msg);
-    uint16_t aux = a64_ipc_msg_aux16(msg);
-    uint32_t arg = a64_ipc_msg_arg30(msg);
-
-    if (op == OP_NET_UDP_DIAL_SEND) {
-      /* Connected-UDP export: aux carries dst_port, arg carries bounded payload length;
-       * pinned private export gateway 10.0.2.2 (0x0a000202). */
-      uint32_t err = a64_files_udp_export_admit((uint32_t)src_dom, 0x0a000202U, aux, arg);
-      if (err != CAP_ERR_OK) {
-        g_fs_req_deny++;
-        (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
-                                  0ULL, A64_IPC_F_REPLY);
-        continue;
-      }
-      int64_t fw = u_sys_ipc_send_move(A64_DOM_NIC, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, aux, arg), 0ULL, 0ULL);
-      uint16_t rep_err = (fw == A64_OK) ? CAP_ERR_OK : CAP_ERR_DEV_FAULT;
-      if (rep_err == CAP_ERR_OK) {
-        g_fs_req_ok++;
-      } else {
-        g_fs_req_deny++;
-      }
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, rep_err,
-                                                          (rep_err == CAP_ERR_OK) ? A64_OUTCOME_COMMITTED : A64_OUTCOME_CLEAN_NONE,
-                                                          0U),
-                                0ULL, A64_IPC_F_REPLY);
-      continue;
+    uint32_t src_dom = (uint32_t)(src_word & 0xfffULL);
+    uint64_t src_gen = (src_word >> 12);
+    if (src_gen == 0ULL) {
+      src_gen = 1ULL;
     }
-
-    /* Filesystem opcodes: aux carries space_id, arg carries target Region-3 block offset. */
-    uint32_t err = a64_files_space_op_admit((uint32_t)src_dom, (uint32_t)aux, op);
-    if (!g_fs_mounted || err != CAP_ERR_OK) {
-      g_fs_req_deny++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, (uint16_t)(err ? err : CAP_ERR_CORRUPT),
-                                                          A64_OUTCOME_CLEAN_NONE, 0U),
-                                0ULL, A64_IPC_F_REPLY);
-      continue;
-    }
-
-    uint32_t target_lba = A64_REGION3_MIN_LBA + 2U + (arg & 0x3ffU);
-    if (target_lba >= A64_REGION3_MAX_LBA) {
-      target_lba = A64_REGION3_MIN_LBA + 2U;
-    }
-    int is_mut = (op == OP_FS_CREATE || op == OP_FS_WRITE) ? 1 : 0;
-    int io_ok = 0;
-    if (is_mut) {
-      if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_BEGIN, (uint64_t)aux, 0ULL) == A64_OK &&
-          files_blk_roundtrip(OP_BLK_WRITE_4K, target_lba) == 0 &&
-          files_blk_roundtrip(OP_BLK_FLUSH, 0U) == 0 &&
-          u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_END, (uint64_t)aux, 0ULL) == A64_OK) {
-        io_ok = 1;
-      }
-    } else {
-      io_ok = (files_blk_roundtrip(OP_BLK_READ_4K, target_lba) == 0) ? 1 : 0;
-    }
-
-    if (io_ok) {
-      g_fs_req_ok++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_OK, A64_OUTCOME_COMMITTED, target_lba),
-                                0ULL, A64_IPC_F_REPLY);
-    } else {
-      g_fs_req_deny++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, A64_OUTCOME_CLEAN_NONE, 0U),
-                                0ULL, A64_IPC_F_REPLY);
-    }
+    uint64_t rep_msg = 0ULL;
+    uint32_t resolved_sinks = 0U;
+    (void)a64_files_handle_req(src_dom, src_gen, (uint64_t)raw,
+                               g_fs_io_sec, (uint32_t)sizeof(g_fs_io_sec),
+                               &rep_msg, &resolved_sinks);
+    (void)u_sys_ipc_send_move((uint64_t)src_dom, rep_msg, 0ULL, A64_IPC_F_REPLY);
   }
 }
 #endif

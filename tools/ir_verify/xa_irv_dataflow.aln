@@ -2108,6 +2108,7 @@
            ((and (fx= immr 0) (fx>= imms 0) (fx<= imms 30)) (fxshl 1 (fx+ imms 1)))
            ((and (fx> immr 0) (fx< immr 64) (fx>= imms 0) (fx< imms immr) (fx<= (fx+ (fx- 64 immr) (fx+ imms 1)) 31))
             (fx+ (fxshl (fx- (fxshl 1 (fx+ imms 1)) 1) (fx- 64 immr)) 1))
+           ((fx> sub 0) sub0)
            (t 0))))
       (ubfm
        (let ((immr (xav-i3 ins)) (imms (xav-i4 ins)))
@@ -2126,6 +2127,77 @@
        (let ((k (xav-i3 ins)))
          (if (and (fx> sub 0) (fixnump k) (fx>= k 0) (fx<= k (fx- 2147483647 sub))) (fxor 2147483648 (fx+ sub k)) 0)))
       (else 0))))
+
+;; Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+;; alignment bitmask stored under key `100` via bitwise `and`.
+(def xav-a64-hp-pre-merge ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond
+    ((eq a b) a)
+    ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+    (t
+     (let* ((a8 (fxand (get-or a 100 0) (get-or b 100 0)))
+            (m0 (map-fold (lambda ((acc xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                            (if (and (fx< k 31) (has b k) (fx= v (get b k))) (put acc k v) acc))
+                  (map) a)))
+       (if (fx= a8 0) m0 (put m0 100 a8))))))
+
+;; Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+;; non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+(def xav-a64-hp-pre-step ((ins list) (hp-pre xai-int-int-map) (consts xai-int-int-map) (ubnds xai-int-int-map)
+                          (um i64) (wmask i64)) -> xai-int-int-map
+  (if (not (fx= (fxand wmask (fxor (xav-bit 27) (xav-bit 26))) 0))
+    (map)
+    (let* ((op (car ins))
+           (hp0 (if (fx= (map-len hp-pre) 0) hp-pre
+                  (map-fold (lambda ((acc xai-int-int-map) (k i64) _v) -> xai-int-int-map
+                              (if (and (fx< k 31) (not (fx= (fxand wmask (xav-bit k)) 0))) (del acc k) acc))
+                    hp-pre hp-pre)))
+           (a8-in (get-or hp-pre 100 0))
+           (a8-0 (fxand a8-in (fxxor wmask 2147483647)))
+           (rd (if (and (pairp (cdr ins)) (fixnump (xav-i1 ins))) (xav-i1 ins) -1))
+           (a8-gen
+             (cond
+               ((or (fx< rd 0) (fx>= rd 31)) 0)
+               ((and (eq op 'and-bm) (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60)) (xav-bit rd))
+               ((and (eq op 'ubfm) (fixnump (xav-i3 ins)) (fixnump (xav-i4 ins))
+                     (fx>= (xav-i3 ins) 33) (fx<= (xav-i3 ins) 61) (fx= (xav-i3 ins) (fx+ (xav-i4 ins) 1)))
+                (xav-bit rd))
+               ((and (eq op 'mov-rr) (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 31)
+                     (not (fx= (fxand a8-in (xav-bit (xav-i2 ins))) 0)))
+                (xav-bit rd))
+               ((and (or (eq op 'add-i) (eq op 'sub-i)) (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 31)
+                     (not (fx= (fxand a8-in (xav-bit (xav-i2 ins))) 0)) (fx= (fxand (xav-i3 ins) 7) 0))
+                (xav-bit rd))
+               ((and (or (eq op 'add-i12) (eq op 'sub-i12)) (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 31)
+                     (not (fx= (fxand a8-in (xav-bit (xav-i2 ins))) 0)))
+                (xav-bit rd))
+               (t 0)))
+           (a8-1 (fxor a8-0 a8-gen))
+           (hp1 (cond
+                  ((not (fx= a8-1 0)) (put hp0 100 a8-1))
+                  ((has hp0 100) (del hp0 100))
+                  (t hp0))))
+      (cond
+        ((or (fx< rd 0) (fx>= rd 31)) hp1)
+        ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx= (xav-i2 ins) 27))
+         (let ((d (if (eq op 'add-i12) (fx* (xav-i3 ins) 4096) (xav-i3 ins))))
+           (if (and (fx> d 0) (fx= (fxand d 7) 0) (fx<= d 1073741824)) (put hp1 rd d) hp1)))
+        ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx< (xav-i2 ins) 31) (has hp-pre (xav-i2 ins)))
+         (let ((b (get hp-pre (xav-i2 ins)))
+               (d (if (eq op 'add-i12) (fx* (xav-i3 ins) 4096) (xav-i3 ins))))
+           (if (and (fx> b 0) (fx= (fxand b 7) 0) (fx> d 0) (fx= (fxand d 7) 0) (fx<= (fx+ b d) 1073741824))
+             (put hp1 rd (fx+ b d)) hp1)))
+        ((and (or (eq op 'add-r) (eq op 'add-ext)) (fx= (xav-i2 ins) 27))
+         (let ((rm (xav-i3 ins)))
+           (cond
+             ((has consts rm)
+              (let ((c (get consts rm)))
+                (if (and (fx> c 0) (fx<= c 1073741824) (fx= (fxand c 7) 0)) (put hp1 rd c) hp1)))
+             ((and (fx< rm 31) (not (fx= (fxand um (xav-bit rm)) 0)) (not (fx= (fxand a8-in (xav-bit rm)) 0))
+                   (let ((u (fxand (get ubnds rm) 2147483647))) (and (fx> u 0) (fx<= u 1073741824))))
+              (put hp1 rd -1))
+             (t hp1))))
+        (t hp1)))))
 
 ;; Drop tracked `cset` unsigned-bound keys `5000+d` from `consts` when `wmask` writes `d` or source `r` (O(1) skip via `5030`).
 (def xav-a64-consts-inval-cset ((consts xai-int-int-map) (wmask i64)) -> xai-int-int-map

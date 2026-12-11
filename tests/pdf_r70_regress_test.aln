@@ -419,7 +419,19 @@
                                                ((r/Ok _) "OK") ((r/Err e) e))) b)
                     (check "R306 ASCIIHex stops at max-out before scanning tail" "pdf: decoded stream exceeds limit"
                            (lambda () -> str (match (pf/asciihex-decode "4142434445464748ZZ" 2)
-                                               ((r/Ok _) "OK") ((r/Err e) e))) b)))
+                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                    (check "R576 LZW accepts EarlyChange 0" "-----A---B"
+                           (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 128) (bytes-byte 11) (bytes-byte 96) (bytes-byte 80) (bytes-byte 34)
+                                                                         (bytes-byte 12) (bytes-byte 12) (bytes-byte 133) (bytes-byte 1)) 0 100)
+                                               ((r/Ok s) s) ((r/Err e) e))) b)
+                    (check "R576 ASCIIHex output of exactly max-out bytes" "AB"
+                           (lambda () -> str (match (pf/asciihex-decode "4142" 2) ((r/Ok s) s) ((r/Err e) e))) b)
+                    (check "R576 ASCIIHex one byte over max-out" "pdf: decoded stream exceeds limit"
+                           (lambda () -> str (match (pf/asciihex-decode "414243" 2) ((r/Ok s) s) ((r/Err e) e))) b)
+                    (check "R576 ASCIIHex odd final digit over max-out" "pdf: decoded stream exceeds limit"
+                           (lambda () -> str (match (pf/asciihex-decode "414" 1) ((r/Ok s) s) ((r/Err e) e))) b)
+                    (check "R576 ASCIIHex negative max-out" "pdf: decoded stream exceeds limit"
+                           (lambda () -> str (match (pf/asciihex-decode "" -1) ((r/Ok s) s) ((r/Err e) e))) b)))
          (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 

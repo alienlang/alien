@@ -49,8 +49,9 @@
         "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
         "k_knetbroker.o" "k_knetbroker_test.o" "k_ktpm.o" "k_ktpm_test.o"
         "k_kkeystore.o" "k_kkeystore_test.o"
-        "k_knetbroker.o" "k_knetbroker_test.o"
-        "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
+        "mldsa65-leaf.x64.o" "k_kcapstone_pq.o" "k_kcapstone_pq_test.o" "k_ktpm_pq.o" "k_ktpm_pq_test.o"
+        "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "unified_pq.elf" "unified_pq_test.elf"
+        "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
 ;; every entry even if one fails.
@@ -708,6 +709,399 @@
                                (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")))
                  120))))
 
+;; Exact 20 ML-DSA-65 leaf exports emitted by tools/crypto/emit_mldsa65_leaf.aln.
+(def- expected-mldsa65-exports () -> (list str)
+  (list "mldsa65_zero_scratch" "mldsa65_init_tables" "mldsa65_keccak_f1600" "mldsa65_shake_init"
+        "mldsa65_shake_absorb_byte" "mldsa65_shake_absorb_slice" "mldsa65_shake_absorb_scratch"
+        "mldsa65_shake_finalize" "mldsa65_ntt" "mldsa65_invntt" "mldsa65_poly_mac"
+        "mldsa65_rej_ntt_poly" "mldsa65_sample_in_ball" "mldsa65_unpack_z_check"
+        "mldsa65_unpack_hints" "mldsa65_unpack_t1_row" "mldsa65_row_use_hint"
+        "mldsa65_compute_mu" "mldsa65_verify_inner" "cap_mldsa65_verify"))
+
+;; Generated files stored inside <work>/pq_leaf/ whose SHA-256 sidecars are enforced before reuse.
+(def- pq-leaf-artifacts () -> (list str)
+  (list "mldsa65-leaf.x64.S" "mldsa65-leaf.x64.elf" "mldsa65-leaf.x64.elf.map"
+        "mldsa65-leaf.x64.airdump" "cap_mldsa65_verify.h"))
+
+;; Lowercase 64-hex SHA-256 of a regular non-symlink file, or "" when missing.
+(def- pq-file-sha256 ((p str)) -> str !fs-ro
+  (if (or (sh/symlink-p p) (not (sh/file-p p)))
+    ""
+    (s/bytes-to-hex (sha256 (read-file p)))))
+
+;; Content hash over all inputs that determine the emitted ML-DSA-65 x86-64 leaf artifacts, or "" if any is missing.
+(def- pq-inputs-hash () -> str !fs-ro
+  (let* ((h1 (pq-file-sha256 "tools/crypto/mldsa65_leaf.aln"))
+         (h2 (pq-file-sha256 "tools/crypto/emit_mldsa65_leaf.aln"))
+         (h3 (pq-file-sha256 "src/xa_compiler_all.aln"))
+         (h4 (pq-file-sha256 "build/alien-compiler"))
+         (h5 (pq-file-sha256 "build/alien-ir-verify")))
+    (if (or (fx= (len h1) 0) (fx= (len h2) 0) (fx= (len h3) 0) (fx= (len h4) 0) (fx= (len h5) 0))
+      ""
+      (s/bytes-to-hex
+        (sha256 (cat "mldsa65_leaf:" h1 "\nemit:" h2 "\ncompiler_src:" h3
+                     "\ncompiler:" h4 "\nverifier:" h5 "\n"))))))
+
+;; Write SHA-256 sidecars for every ML-DSA-65 leaf artifact plus inputs.sha256.
+(def- pq-write-sidecars-loop ((pdir str) (files (list str))) -> bool (!fs-ro !fs)
+  (if (null files) t
+    (let* ((fp (cat pdir "/" (car files)))
+           (h (pq-file-sha256 fp)))
+      (if (not (fx= (len h) 64)) nil
+        (progn
+          (write-file (cat fp ".sha256") (cat h "\n"))
+          (pq-write-sidecars-loop pdir (cdr files)))))))
+
+;; Record content-addressed input digest and per-artifact SHA-256 sidecars in <work>/pq_leaf/.
+(def- pq-write-sidecars ((pdir str) (in-hash str)) -> bool (!fs-ro !fs)
+  (if (not (fx= (len in-hash) 64)) nil
+    (progn
+      (write-file (cat pdir "/inputs.sha256") (cat in-hash "\n"))
+      (pq-write-sidecars-loop pdir (pq-leaf-artifacts)))))
+
+;; Verify every ML-DSA-65 artifact exists (non-symlink) and matches its stored SHA-256 sidecar byte-for-byte.
+(def- pq-verify-sidecars ((pdir str) (files (list str))) -> bool !fs-ro
+  (if (null files) t
+    (let* ((fp (cat pdir "/" (car files)))
+           (sp (cat fp ".sha256"))
+           (got (pq-file-sha256 fp))
+           (want (if (and (not (sh/symlink-p sp)) (sh/file-p sp)) (s/trim (read-file sp)) "")))
+      (if (and (fx= (len got) 64) (equal got want))
+        (pq-verify-sidecars pdir (cdr files))
+        nil))))
+
+;; Format `.globl`/`.type`/`.set`/`.size` stanzas matching tools/crypto/mldsa65_leaf.aln x86-64 wrapper output.
+(def- pq-stanzas ((ents (list (list any))) (acc str)) -> str
+  (if (null ents) acc
+    (let ((e (car ents)))
+      (pq-stanzas (cdr ents)
+        (cat acc ".globl " (nth 0 e) "\n.type " (nth 0 e) ", @function\n.set " (nth 0 e)
+             ", alien_mldsa65_leaves+" (str (nth 1 e)) "\n.size " (nth 0 e) ", " (str (nth 2 e)) "\n")))))
+
+;; Canonical x86-64 assembly wrapper text for mldsa65-leaf.x64.elf and its verified 20-leaf map.
+(def- canonical-pq-wrapper ((off i64) (size i64) (ents (list (list any)))) -> str
+  (cat ".section .text.alien_mldsa65,\"ax\",@progbits\n.balign 32\nalien_mldsa65_leaves:\n"
+       ".incbin \"mldsa65-leaf.x64.elf\"," (str off) "," (str size) "\n"
+       ".section .note.GNU-stack,\"\",@progbits\n" (pq-stanzas ents "")))
+
+;; Verify mldsa65-leaf.x64.S, mldsa65-leaf.x64.elf, and mldsa65-leaf.x64.elf.map parity; "" on pass.
+(def- pq-wrapper-parity ((pdir str)) -> str !fs-ro
+  (let* ((w-path (cat pdir "/mldsa65-leaf.x64.S"))
+         (e-path (cat pdir "/mldsa65-leaf.x64.elf"))
+         (m-path (cat pdir "/mldsa65-leaf.x64.elf.map"))
+         (wrapper (if (sh/file-p w-path) (read-file w-path) ""))
+         (fields (wrapper-fields (s/split-lines wrapper) ".incbin " nil))
+         (parts (if (fx= (length fields) 1) (s/split-char (car fields) ",") nil))
+         (off (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (size (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
+         (fsz (if (sh/file-p e-path) (sh/file-size e-path) 0))
+         (ents (if (and off size (sh/file-p m-path))
+                 (parse-fs-map (s/split-lines (read-file m-path)) (expected-mldsa65-exports) size 0 nil)
+                 nil)))
+    (cond
+      ((or (null off) (null size) (not (equal (car parts) "\"mldsa65-leaf.x64.elf\""))
+           (not (or (fx= off 176) (fx= off 192))) (fx<= size 0) (fx> (fx+ off size) fsz))
+       (cat "pq wrapper: bad .incbin span in " w-path))
+      ((null ents) (cat "pq leaf map: " m-path " is missing, malformed or not the 20 exports"))
+      ((not (equal wrapper (canonical-pq-wrapper off size ents)))
+       (cat "pq wrapper: " w-path " is not canonical for its leaf map"))
+      (t ""))))
+
+;; Remove <work>/pq_leaf cleanly (unlinking if symlink, or removing directory tree).
+(def- rm-pq-leaf ((work str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((pdir (cat work "/pq_leaf")))
+    (cond
+      ((null (sys-lstat pdir)) t)
+      ((sh/symlink-p pdir) (eq (sys-unlink pdir) t))
+      (t
+       (let ((r (sh/exec-timeout 30 nil (list "rm" "-rf" pdir) "")))
+         (if (fx= (at r 0) 0) t
+           (progn (print-err (cat "FAIL: cannot remove stale " pdir ": " (at r 2))) nil)))))))
+
+;; True when <work>/pq_leaf has valid input hash, intact per-artifact SHA-256 sidecars, and canonical wrapper parity.
+(def- pq-leaf-cache-valid-p ((work str)) -> bool !fs-ro
+  (let* ((pdir (cat work "/pq_leaf"))
+         (ip (cat pdir "/inputs.sha256"))
+         (want-in (pq-inputs-hash))
+         (got-in (if (and (not (sh/symlink-p ip)) (sh/file-p ip)) (s/trim (read-file ip)) "")))
+    (and (not (sh/symlink-p pdir))
+         (sh/dir-p pdir)
+         (fx= (len want-in) 64)
+         (equal got-in want-in)
+         (pq-verify-sidecars pdir (pq-leaf-artifacts))
+         (fx= (len (pq-wrapper-parity pdir)) 0))))
+
+;; True when <work>/pq_leaf passes content-hash sidecar checks, wrapper parity, and --strict-unpriv (20/20 leaves).
+(def- pq-leaf-ready-p ((work str) (verifier str)) -> bool (!fs-ro !exec)
+  (let* ((pdir (cat work "/pq_leaf"))
+         (dump (cat pdir "/mldsa65-leaf.x64.airdump")))
+    (if (not (pq-leaf-cache-valid-p work))
+      nil
+      (let ((names (dump-names dump t))
+            (want (s/sort-strings (expected-mldsa65-exports))))
+        (and (equal names want)
+             (fx= (len (verify-dump verifier dump t 20 "ML-DSA-65 x86-64")) 0))))))
+
+;; Ensure <work>/pq_leaf matches current input hashes + SHA-256 sidecars and passes --strict-unpriv, re-emitting on mismatch.
+(def- ensure-pq-leaf ((work str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
+  (if (pq-leaf-ready-p work verifier)
+    (progn (print "PQ-LEAF-GATE PASS mldsa65=20/20 strict-unpriv cached=1") t)
+    (let ((pdir (cat work "/pq_leaf"))
+          (in-hash (pq-inputs-hash)))
+      (and (rm-pq-leaf work)
+           (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/crypto/emit_mldsa65_leaf.aln"
+                         "--out-dir" pdir "--arch" "x64")
+                   600)
+           (pq-write-sidecars pdir in-hash)
+           (if (pq-leaf-ready-p work verifier)
+             (progn (print "PQ-LEAF-GATE PASS mldsa65=20/20 strict-unpriv cached=0") t)
+             (progn
+               (rm-pq-leaf work)
+               (print-err "FAIL: ML-DSA-65 leaf artifact failed content-hash/wrapper/--strict-unpriv verification")
+               nil))))))
+
+;; Extract the bytes of a named ELF64 section from `raw`, or "" when missing or out of bounds.
+(def- elf-section-bytes ((raw str) (sec-name str)) -> str
+  (if (fx< (len raw) 64) ""
+    (let* ((shoff (rd-le raw 40 8))
+           (shnum (rd-le raw 60 2))
+           (shstrndx (rd-le raw 62 2))
+           (shs (elf-shdrs raw shoff shnum nil)))
+      (if (or (fx>= shstrndx (length shs)) (fx< shstrndx 0)) ""
+        (let* ((strh (nth shstrndx shs))
+               (stro (at strh 1))
+               (strend (fx+ stro (at strh 2))))
+          (elf-find-sec-bytes raw shoff shnum stro strend sec-name 0))))))
+
+;; Loop over raw ELF64 section headers to return bytes of the section matching `sec-name`.
+(def- elf-find-sec-bytes ((raw str) (shoff i64) (shnum i64) (stro i64) (strend i64) (want str) (i i64)) -> str
+  (if (fx>= i shnum) ""
+    (let* ((o (fx+ shoff (fx* i 64)))
+           (nm (if (fx<= (fx+ o 64) (len raw)) (elf-cstr raw (fx+ stro (rd-le raw o 4)) strend) "")))
+      (if (equal nm want)
+        (let ((fo (rd-le raw (fx+ o 24) 8))
+              (sz (rd-le raw (fx+ o 32) 8)))
+          (if (and (fx>= fo 0) (fx<= (fx+ fo sz) (len raw))) (sub raw fo (fx+ fo sz)) ""))
+        (elf-find-sec-bytes raw shoff shnum stro strend want (fx+ i 1))))))
+
+;; Verify every ML-DSA-65 leaf symbol in `elf-name` is a sized STT_FUNC at its map offset with exact RX bytes.
+(def- pq-elf-leaf-syms ((elf-name str) (raw str) (ph (list (vec i64))) (st (vec i64)) (strh (vec i64)) (base i64)
+                        (blob str) (boff i64) (ents (list (list any)))) -> str
+  (if (null ents) ""
+    (let* ((e (car ents))
+           (sym (elf-sym raw st strh 1 (nth 0 e)))
+           (fo (if (fx< (at sym 0) 0) -1 (elf-rx-off ph (at sym 0) (nth 2 e)))))
+      (cond
+        ((fx< (at sym 0) 0) (cat elf-name " lacks ML-DSA-65 leaf symbol " (nth 0 e)))
+        ((or (not (fx= (at sym 0) (fx+ base (nth 1 e)))) (not (fx= (at sym 1) (nth 2 e)))
+             (not (fx= (fxand (at sym 2) 15) 2)))
+         (cat elf-name " symbol " (nth 0 e) " is not the sized STT_FUNC of mldsa65-leaf.x64.elf.map"))
+        ((or (fx< fo 0) (not (equal (sub raw fo (fx+ fo (nth 2 e)))
+                                    (sub blob (fx+ boff (nth 1 e)) (fx+ boff (fx+ (nth 1 e) (nth 2 e)))))))
+         (cat elf-name " RX bytes of " (nth 0 e) " differ from verified mldsa65-leaf.x64.elf"))
+        (t (pq-elf-leaf-syms elf-name raw ph st strh base blob boff (cdr ents)))))))
+
+;; Build-time linked-byte provenance audit verifying mldsa65-leaf.x64.o and linked RX bytes in `elf-name` match
+;; the verified mldsa65-leaf.x64.elf byte-for-byte across all 20 sized leaf symbols (including cap_mldsa65_verify).
+(def- pq-linked-audit ((work str) (elf-name str)) -> str !fs-ro
+  (let* ((pdir (cat work "/pq_leaf"))
+         (e-path (cat work "/" elf-name))
+         (o-path (cat work "/mldsa65-leaf.x64.o"))
+         (raw (if (sh/file-p e-path) (read-file e-path) ""))
+         (obj (if (sh/file-p o-path) (read-file o-path) ""))
+         (w (if (sh/file-p (cat pdir "/mldsa65-leaf.x64.S")) (read-file (cat pdir "/mldsa65-leaf.x64.S")) ""))
+         (parts (let ((f (wrapper-fields (s/split-lines w) ".incbin " nil)))
+                  (if (fx= (length f) 1) (s/split-char (car f) ",") nil)))
+         (boff (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (bsz (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
+         (blob (if (sh/file-p (cat pdir "/mldsa65-leaf.x64.elf")) (read-file (cat pdir "/mldsa65-leaf.x64.elf")) ""))
+         (m-path (cat pdir "/mldsa65-leaf.x64.elf.map"))
+         (ents (if (and bsz (sh/file-p m-path))
+                 (parse-fs-map (s/split-lines (read-file m-path)) (expected-mldsa65-exports) bsz 0 nil)
+                 nil)))
+    (cond
+      ((or (fx< (len raw) 64) (not (equal (sub raw 0 4) (cat (bytes-byte 127) "ELF")))
+           (not (fx= (byte raw 4) 2)) (not (fx= (rd-le raw 16 2) 2)) (not (fx= (rd-le raw 18 2) 62)))
+       (cat elf-name " is missing or not a static x86-64 ELF64 executable"))
+      ((or (null ents) (null boff) (null bsz) (fx> (fx+ boff bsz) (len blob)))
+       "ML-DSA-65 leaf map, wrapper or verified blob unavailable")
+      ((not (equal (elf-section-bytes obj ".text.alien_mldsa65") (sub blob boff (fx+ boff bsz))))
+       "mldsa65-leaf.x64.o .text.alien_mldsa65 bytes differ from verified mldsa65-leaf.x64.elf")
+      (t
+       (let* ((ph (elf-phdrs raw (rd-le raw 32 8) (rd-le raw 56 2) nil))
+              (sh (elf-shdrs raw (rd-le raw 40 8) (rd-le raw 60 2) nil))
+              (st (elf-symtab sh))
+              (strh (if (and (fx= (at st 0) 2) (fx< (at st 3) (length sh))) (nth (at st 3) sh) (vec 0 0 0 0 0)))
+              (grp (elf-sym raw st strh 1 "alien_mldsa65_leaves"))
+              (fo (if (fx< (at grp 0) 0) -1 (elf-rx-off ph (at grp 0) bsz))))
+         (cond
+           ((fx< (at grp 0) 0) (cat elf-name " lacks alien_mldsa65_leaves group symbol"))
+           ((or (fx< fo 0) (not (equal (sub raw fo (fx+ fo bsz)) (sub blob boff (fx+ boff bsz)))))
+            (cat elf-name " .alien.leaves ML-DSA-65 bytes differ from verified mldsa65-leaf.x64.elf or are not RX"))
+           (t (pq-elf-leaf-syms elf-name raw ph st strh (at grp 0) blob boff ents))))))))
+
+;; Run pq-linked-audit on `elf-name` and print the explicit PQ-LEAF-LINK PASS provenance marker.
+(def- check-pq-linked-provenance ((work str) (elf-name str)) -> bool (!fs-ro !io)
+  (let ((why (pq-linked-audit work elf-name)))
+    (if (fx= (len why) 0)
+      (progn (print (cat "PQ-LEAF-LINK PASS elf=" elf-name " rx-bytes=20/20 sized=20/20 provenance=exact")) t)
+      (progn (print-err (cat "FAIL: PQ linked-byte provenance audit (" elf-name "): " why)) nil))))
+
+;; Strip trailing objdump `# ...` comments and `<...>` symbol annotations from disassembled instruction text.
+(def- strip-insn-tail ((insn str)) -> str
+  (let* ((h (string-find insn "#" 0))
+         (s1 (if (fx>= h 0) (sub insn 0 h) insn))
+         (a (string-find s1 "<" 0)))
+    (s/trim (if (fx>= a 0) (sub s1 0 a) s1))))
+
+;; True when any forbidden SIMD/MMX/x87/AVX-512 opmask register appears in disassembled operands.
+(def- has-simd-reg-p ((ops str) (regs (list str))) -> bool
+  (cond
+    ((null regs) nil)
+    ((s/contains ops (car regs)) t)
+    (t (has-simd-reg-p ops (cdr regs)))))
+
+;; Forbidden vector, MMX, x87 stack, and AVX-512 mask register prefixes.
+(def- simd-ban-regs () -> (list str)
+  (list "%xmm" "%ymm" "%zmm" "%mm0" "%mm1" "%mm2" "%mm3" "%mm4" "%mm5" "%mm6" "%mm7" "%st"
+        "%k0" "%k1" "%k2" "%k3" "%k4" "%k5" "%k6" "%k7"))
+
+;; Exact kernel FPU context-save/restore helper mnemonics permitted ONLY in outer kernel .text (never in leaves).
+(def- kernel-fpu-save-mnem-p ((mn str)) -> bool
+  (not (null (member mn (list "fxsave64" "fxrstor64" "xsave64" "xrstor64" "xsetbv" "xgetbv" "fwait")))))
+
+;; True when `mn` starts with any prefix in `pfxs`.
+(def- has-any-prefix-p ((mn str) (pfxs (list str))) -> bool
+  (cond
+    ((null pfxs) nil)
+    ((s/starts-with mn (car pfxs)) t)
+    (t (has-any-prefix-p mn (cdr pfxs)))))
+
+;; Mnemonic prefixes banned across all SIMD/x87/mask/FPU-state operations.
+(def- simd-ban-mnem-prefixes () -> (list str)
+  (list "fild" "fist" "fxch" "fchs" "fabs" "fcom" "fucom" "fnst" "fst" "fld" "fadd" "fmul" "fsub" "fdiv"
+        "fsqrt" "fsin" "fcos" "fptan" "fpatan" "fprem" "fscale" "frndint" "fyl2x" "f2xm1" "fcmov"
+        "ftst" "fxam" "finit" "fninit" "fclex" "fnclex" "fwait" "fsave" "fnsave" "frstor" "ffree"
+        "fdecstp" "fincstp" "fnop" "fiadd" "fisub" "fimul" "fidiv" "ficom" "femms" "fxsave" "fxrstor"
+        "emms" "wait" "xsave" "xrstor" "xsetbv" "xgetbv" "ldmxcsr" "stmxcsr" "vldmxcsr" "vstmxcsr"
+        "movaps" "movups" "movdqa" "movdqu" "pxor" "vmov" "vpxor" "vzeroupper" "vzeroall"
+        "kmov" "kand" "kor" "kxor" "knot" "kadd" "kshift" "ktest" "kortest"))
+
+;; True when disassembled instruction `insn` violates the zero-SIMD/x87 policy (`strict-leaf` bans FPU save/restore too).
+(def- forbidden-simd-insn-p ((insn str) (strict-leaf bool)) -> bool
+  (let* ((clean (strip-insn-tail insn))
+         (parts (s/split-ws clean))
+         (mn (if (pairp parts) (car parts) ""))
+         (ops (if (pairp parts) (string-join (cdr parts) " ") "")))
+    (cond
+      ((fx= (len mn) 0) nil)
+      ((and (not strict-leaf) (kernel-fpu-save-mnem-p mn)) nil)
+      ((has-simd-reg-p ops (simd-ban-regs)) t)
+      ((has-any-prefix-p mn (simd-ban-mnem-prefixes)) t)
+      (t nil))))
+
+;; Scan objdump -d lines and return the first line carrying a forbidden SIMD/x87/mask instruction, or "".
+(def- find-simd-line ((lines (list str)) (strict-leaf bool)) -> str
+  (if (null lines) ""
+    (let* ((ln (car lines))
+           (t1 (string-find ln "\t" 0))
+           (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1))
+           (insn (if (fx>= t2 0) (sub ln (fx+ t2 1) (len ln)) "")))
+      (if (and (fx> (len insn) 0) (forbidden-simd-insn-p insn strict-leaf))
+        ln
+        (find-simd-line (cdr lines) strict-leaf)))))
+
+;; Run one objdump -d audit on `target` (optional `-j section`), emitting PQ-ZERO-SIMD PASS or honest [SKIP]/FAIL.
+(def- check-zero-simd-target ((target str) (section str) (scope str) (strict-leaf bool) (req-simd bool))
+  -> bool (!fs-ro !io !exec)
+  (let ((od (sh/which "objdump")))
+    (if (not od)
+      (if req-simd
+        (progn (print-err (cat "FAIL: PQ-ZERO-SIMD (" scope "): objdump not found (--require-zero-simd)")) nil)
+        (progn (print (cat "[SKIP] PQ-ZERO-SIMD target=" target " scope=" scope ": objdump not found")) t))
+      (let* ((argv (if (fx> (len section) 0) (list od "-d" "-j" section target) (list od "-d" target)))
+             (r (sh/exec-timeout 60 nil argv "")))
+        (if (not (fx= (at r 0) 0))
+          (progn (print-err (cat "FAIL: objdump -d failed on " target " (" scope "): " (at r 2))) nil)
+          (let ((bad (find-simd-line (s/split-lines (at r 1)) strict-leaf)))
+            (if (fx= (len bad) 0)
+              (progn (print (cat "PQ-ZERO-SIMD PASS target=" target " scope=" scope " simd_fp_insns=0")) t)
+              (progn (print-err (cat "FAIL: forbidden SIMD/FP/x87 instruction in " target " (" scope "): " bad))
+                     nil))))))))
+
+;; Verify Section 2.5 link-time fail-closed gate: CAPSTONE_PQ_STAGE1=1 without mldsa65-leaf.x64.o must fail to link.
+(def- check-pq-link-fail-closed ((work str) (ld str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((probe (cat work "/.pq_nolink_probe.elf"))
+         (r (sh/exec-timeout 60 nil
+              (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
+                    (src "kernel.ld") "-o" probe (cat work "/entry.o")
+                    (cat work "/k_kernel.o") (cat work "/k_kdomain.o") (cat work "/k_kdev.o")
+                    (cat work "/k_kshell.o") (cat work "/k_kcapstone_pq.o")
+                    (cat work "/k_knetbroker.o") (cat work "/k_ktpm_pq.o") (cat work "/k_kkeystore.o")
+                    (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                    (cat work "/unified-isa.o") (cat work "/capstone-leaves.o"))
+              ""))
+         (_ (if (not (null (sys-lstat probe))) (sys-unlink probe)))
+         (both (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (s/contains both "cap_mldsa65_verify"))))
+    (if ok
+      (progn (print "PQ-LINK-FAIL-CLOSED PASS unresolved=cap_mldsa65_verify") t)
+      (progn (print-err (cat "FAIL: link without mldsa65-leaf.x64.o did not fail on cap_mldsa65_verify: rc="
+                             (str (at r 0)) " " both))
+             nil))))
+
+;; Emit/verify ML-DSA-65 leaf, build CAPSTONE_PQ_STAGE1=1 release & test kernels, and verify linked bytes + 0 SIMD/x87.
+(def- build-pq-kernel ((work str) (cc str) (as str) (ld str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (let ((pdir (cat work "/pq_leaf"))
+        (base-units (list "kernel" "kdomain" "kshell")))
+    (and (ensure-pq-leaf work "build/alien-ir-verify")
+         (run-ok (list as "--64" "-I" pdir "-o" (cat work "/mldsa65-leaf.x64.o")
+                       (cat pdir "/mldsa65-leaf.x64.S"))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir "-c" (src "kcapstone.c")
+                               "-o" (cat work "/k_kcapstone_pq.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir "-c" (src "ktpm.c")
+                               "-o" (cat work "/k_ktpm_pq.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir
+                               "-c" (src "kcapstone.c") "-o" (cat work "/k_kcapstone_pq_test.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir
+                               "-c" (src "ktpm.c") "-o" (cat work "/k_ktpm_pq_test.o")))
+                 120)
+         (check-pq-link-fail-closed work ld)
+         (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
+                               (src "kernel.ld") "-o" (cat work "/unified_pq.elf") (cat work "/entry.o"))
+                         (unit-objs work base-units)
+                         (list (cat work "/k_kdev.o") (cat work "/k_kcapstone_pq.o")
+                               (cat work "/k_knetbroker.o") (cat work "/k_ktpm_pq.o") (cat work "/k_kkeystore.o")
+                               (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                               (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")
+                               (cat work "/mldsa65-leaf.x64.o")))
+                 120)
+         (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
+                               (src "kernel.ld") "-o" (cat work "/unified_pq_test.elf") (cat work "/entry.o"))
+                         (unit-objs work base-units)
+                         (list (cat work "/k_kdev_test.o") (cat work "/k_kcapstone_pq_test.o")
+                               (cat work "/k_knetbroker_test.o") (cat work "/k_ktpm_pq_test.o")
+                               (cat work "/k_kkeystore_test.o")
+                               (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                               (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")
+                               (cat work "/mldsa65-leaf.x64.o")))
+                 120)
+         (check-pq-linked-provenance work "unified_pq.elf")
+         (check-pq-linked-provenance work "unified_pq_test.elf")
+         (check-zero-simd-target (cat work "/mldsa65-leaf.x64.o") "" "leaf" t req-simd)
+         (check-zero-simd-target (cat work "/unified_pq.elf") ".alien.leaves" "alien.leaves" t req-simd)
+         (check-zero-simd-target (cat work "/unified_pq.elf") "" "kernel" nil req-simd)
+         (check-zero-simd-target (cat work "/unified_pq_test.elf") ".alien.leaves" "alien.leaves" t req-simd)
+         (check-zero-simd-target (cat work "/unified_pq_test.elf") "" "kernel" nil req-simd))))
+
 ;; Little-endian u64 bytes of a non-negative integer below 2^62.
 (def- le64 ((v i64)) -> str
   (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxshr v 32))))
@@ -823,12 +1217,13 @@
       ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
       (t 1))))
 
-;; Clears every stale output first, skips (exit 77) only on a missing prerequisite, and cleans partial outputs
-;; again when any build, emission or MIR-gate step fails.
-(def- build-clean ((work str)) -> i64 (!fs-ro !fs !io !exec)
+;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
+;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
+(def- build-clean ((work str) (pq-stage1 bool) (req-simd bool)) -> i64 (!fs-ro !fs !io !exec)
   (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
     (cond
       ((not (rm-stale work (outputs) t)) 1)
+      ((and (or (not pq-stage1) (not (pq-leaf-cache-valid-p work))) (not (rm-pq-leaf work))) 1)
       ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] unified build: build/alien-compiler not found") 77)
       ((not (sh/exec-p "build/alien-ir-verify"))
        (print-err "FAIL: MIR gate: build/alien-ir-verify not found (build it with make): the MIR gate fails closed") 1)
@@ -852,26 +1247,40 @@
                 (progn (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB") t)
                 (progn (print-err (cat "FAIL: linked storage leaf audit: " why)) nil)))
             (build-kernel work cc as ld)
+            (if pq-stage1 (build-pq-kernel work cc as ld req-simd) t)
             (build-host work cc)
             (build-disk work))
        0)
-      (t (rm-stale work (outputs) t) 1))))
+      (t (rm-stale work (outputs) t) (rm-pq-leaf work) 1))))
 
-;; Dispatches gate-only `--check-mir` or a full clean, MIR-gated build into WORKDIR.
+;; Parse build arguments into `(pq-stage1 req-simd work-arg)` or `nil` on invalid usage.
+(def- parse-build-args ((args (list str)) (pq bool) (req-simd bool) (work str)) -> (? (list any))
+  (cond
+    ((null args) (if (fx> (len work) 0) (list pq req-simd work) nil))
+    ((equal (car args) "--pq-stage1") (parse-build-args (cdr args) t req-simd work))
+    ((equal (car args) "--require-zero-simd") (parse-build-args (cdr args) pq t work))
+    ((or (s/starts-with (car args) "-") (equal (car args) "") (fx> (len work) 0)) nil)
+    (t (parse-build-args (cdr args) pq req-simd (car args)))))
+
+;; Dispatches gate-only `--check-mir` or a full clean, MIR-gated build into WORKDIR (with optional --pq-stage1).
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
-  (let ((args (cdr (sys-argv))))
+  (let* ((args (cdr (sys-argv)))
+         (env-pq (equal (sh/getenv "CAPSTONE_PQ_STAGE1") "1"))
+         (usage-msg "usage: build_unified.aln [--pq-stage1] [--require-zero-simd] WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]"))
     (cond
       ((and (pairp args) (equal (car args) "--check-mir")) (check-mir-main (cdr args)))
-      ((or (null args) (not (null (cdr args))) (s/starts-with (car args) "-") (equal (car args) ""))
-       (print-err "usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]") 2)
       (t
-       (let ((work (canon-workdir (car args))))
-         (cond
-           ((null work)
-            (print-err "usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]") 2)
-           ((not (sh/mkdir-p work)) (print-err "FAIL: cannot create work directory") 1)
-           (t
-            (let ((real (or (sh/realpath-existing work) work)))
-              (if (equal real "/")
-                (progn (print-err "FAIL: work directory resolves to /") 2)
-                (build-clean real))))))))))
+       (let ((parsed (parse-build-args args env-pq nil "")))
+         (if (null parsed)
+           (progn (print-err usage-msg) 2)
+           (let ((pq (nth 0 parsed))
+                 (req-simd (nth 1 parsed))
+                 (work (canon-workdir (nth 2 parsed))))
+             (cond
+               ((null work) (progn (print-err usage-msg) 2))
+               ((not (sh/mkdir-p work)) (print-err "FAIL: cannot create work directory") 1)
+               (t
+                (let ((real (or (sh/realpath-existing work) work)))
+                  (if (equal real "/")
+                    (progn (print-err "FAIL: work directory resolves to /") 2)
+                    (build-clean real pq req-simd))))))))))))

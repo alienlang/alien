@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/4, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/6, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5, xav_a64_step_post/4, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/5, xav_a64_sa_ind_store_err/6, xav_a64_sa_find_movz/4, xav_a64_sa_bl_wr_reg/4, xav_a64_build_sa_ret/6, xav_a64_call_sa_pack/3]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/4, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/7, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5, xav_a64_step_post/4, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/5, xav_a64_sa_ind_store_err/6, xav_a64_sa_find_movz/4, xav_a64_sa_bl_wr_reg/4, xav_a64_build_sa_ret/6, xav_a64_call_sa_pack/3]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -1088,8 +1088,8 @@ xav_a64_cd_stp_pre_p(Ins) ->
 
 %% Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 %% for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-% -spec xav_a64_check_store(list(), list(), boolean(), string(), integer(), boolean()) -> string().
-xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat) ->
+% -spec xav_a64_check_store(list(), list(), boolean(), string(), integer(), boolean(), boolean()) -> string().
+xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat, RawMvP) ->
     Op = al_car(Ins),
     case Op of
         AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= 'mov-rr'; AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= lbl; AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= 'tst-bm'; AlCase_1 =:= 'and-bm'; AlCase_1 =:= cset; AlCase_1 =:= movk; AlCase_1 =:= ubfm; AlCase_1 =:= sbfm -> "";
@@ -1175,31 +1175,34 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat) ->
                                                     Ehi_1 = al_wrap((Boff_1 + Hi)),
                                                     case ((not (Base =:= 28)) andalso (Elo_1 < 232) andalso (Ehi_1 > 216)) of
                                                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden MV count/marker store through non-x28 TC copy [x28 + " ++ al_str(Elo_1) ++ "]");
-                                                        false -> case ((Elo_1 < 232) andalso (Ehi_1 > 216) andalso (not ((Op =:= 'str-x') orelse (Op =:= 'stur-x')))) of
-                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden non-qword-GPR store to MV count/marker [x28 + " ++ al_str(Elo_1) ++ "]");
-                                                            false -> case (not al_truthy(xav_a64_tc_store_span_ok_p(Elo_1, Ehi_1, StrictP))) of
-                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to private TC slot [x28 + " ++ al_str(Elo_1) ++ "]");
-                                                                false -> case ((Elo_1 < 336) andalso
-                                                                    (Ehi_1 > 328) andalso
-                                                                    (not al_truthy(xav_a64_fuel_store_ok_p(Ins, St, Elo_1)))) of
-                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": sandbox fuel [x28 + 328] written with a value that is not the current" ++ " fuel minus a positive immediate");
-                                                                    false -> case ((Elo_1 < 8736) andalso
-                                                                        (Ehi_1 > 8704) andalso
-                                                                        (not al_truthy(xav_a64_crec_store_ok_p(Ins, al_wrap((Elo_1 - 8704)), St)))) of
-                                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at [x28 + " ++ al_str(Elo_1) ++ "]");
-                                                                        false -> case ((Elo_1 < 8736) andalso (Ehi_1 > 8704) andalso (not al_truthy(InPat))) of
-                                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record field store outside the verified catch-enter sequence");
-                                                                            false -> case ((Elo_1 < 216) andalso
-                                                                                (Ehi_1 > 208) andalso
-                                                                                ((not (Elo_1 =:= 208)) orelse
-                                                                                    (not (Ehi_1 =:= 216)) orelse
-                                                                                    (not al_truthy(xav_a64_catch_top_src_ok_p(Ins, St))))) of
-                                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
-                                                                                false -> case ((Elo_1 =:= 208) andalso
-                                                                                    (not al_truthy(InPat)) andalso
-                                                                                    al_truthy(xav_a64_crec_install_src_p(xav_i1(Ins), St))) of
-                                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record installed outside the verified catch-enter sequence");
-                                                                                    false -> ""
+                                                        false -> case (al_truthy(RawMvP) andalso (not (Base =:= 28)) andalso (Elo_1 < 264) andalso (Ehi_1 > 216)) of
+                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + " ++ al_str(Elo_1) ++ "]");
+                                                            false -> case ((Elo_1 < 232) andalso (Ehi_1 > 216) andalso (not ((Op =:= 'str-x') orelse (Op =:= 'stur-x')))) of
+                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden non-qword-GPR store to MV count/marker [x28 + " ++ al_str(Elo_1) ++ "]");
+                                                                false -> case (not al_truthy(xav_a64_tc_store_span_ok_p(Elo_1, Ehi_1, StrictP))) of
+                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to private TC slot [x28 + " ++ al_str(Elo_1) ++ "]");
+                                                                    false -> case ((Elo_1 < 336) andalso
+                                                                        (Ehi_1 > 328) andalso
+                                                                        (not al_truthy(xav_a64_fuel_store_ok_p(Ins, St, Elo_1)))) of
+                                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": sandbox fuel [x28 + 328] written with a value that is not the current" ++ " fuel minus a positive immediate");
+                                                                        false -> case ((Elo_1 < 8736) andalso
+                                                                            (Ehi_1 > 8704) andalso
+                                                                            (not al_truthy(xav_a64_crec_store_ok_p(Ins, al_wrap((Elo_1 - 8704)), St)))) of
+                                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at [x28 + " ++ al_str(Elo_1) ++ "]");
+                                                                            false -> case ((Elo_1 < 8736) andalso (Ehi_1 > 8704) andalso (not al_truthy(InPat))) of
+                                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record field store outside the verified catch-enter sequence");
+                                                                                false -> case ((Elo_1 < 216) andalso
+                                                                                    (Ehi_1 > 208) andalso
+                                                                                    ((not (Elo_1 =:= 208)) orelse
+                                                                                        (not (Ehi_1 =:= 216)) orelse
+                                                                                        (not al_truthy(xav_a64_catch_top_src_ok_p(Ins, St))))) of
+                                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
+                                                                                    false -> case ((Elo_1 =:= 208) andalso
+                                                                                        (not al_truthy(InPat)) andalso
+                                                                                        al_truthy(xav_a64_crec_install_src_p(xav_i1(Ins), St))) of
+                                                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record installed outside the verified catch-enter sequence");
+                                                                                        false -> ""
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end

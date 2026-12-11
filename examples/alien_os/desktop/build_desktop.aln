@@ -169,6 +169,24 @@
          (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
     (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
 
+;; Compile the opt-in lazy-loaded AlienKey v2 Lab engine (vaultd_v2.wasm: 0 imports, 1 memory, max 512 pages, <= 256 KiB gz9).
+(def- build-vaultd-v2 ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "vaultd_v2.wasm"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "512" "--lib-dir" "lib"
+                               "--file" "examples/alien_os/desktop/vaultd_v2_wasm.aln" "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for vaultd_v2.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "vaultd_v2.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd_v2.wasm"))
+         (gzb (int (s/trim (at gz 1))))
+         (_gcap (need (fx<= gzb 262144) (cat "vaultd_v2.wasm gz9 exceeds 256 KiB budget: " (str gzb)))))
+    (map "file" "vaultd_v2.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 512 "lazy" t)))
+
 ;; True iff string want appears in exps[i..n).
 (def- vec-has-str-p ((want str) (exps (vec str)) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) nil) ((equal (at exps i) want) t) (t (vec-has-str-p want exps (fx+ i 1) n))))
@@ -247,6 +265,7 @@
                  "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
          (v16-map (build-browser-v16 out-dir))
          (vlt-map (build-vaultd out-dir))
+         (vlt2-map (build-vaultd-v2 out-dir))
          (fsync-map (build-fs-sync out-dir))
          (ak-map (sh/with-temp-dir "osh5_ak_" (lambda ((td str)) -> (map str any)
                    (build-worker td out-dir "alien_key" "examples/alien_os/desktop/apps" "app_ui" 19 512))))
@@ -291,6 +310,7 @@
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
                    "browser_v16" v16-map
                    "vaultd" vlt-map
+                   "vaultd_v2" vlt2-map
                    "fs_sync" fsync-map
                    "alien_key_worker" ak-map
                    "workers" w-map
@@ -304,6 +324,7 @@
     (print (cat "  kernel exports: " (str (vec-len k-exports)) ", peak linear memory: " (if (fx< k-peak 0) "[SKIP] node not found" (cat (str k-peak) " B"))))
     (print (cat "  lazy alien_browser_v16.wasm:  " (str (get v16-map "bytes")) " B raw / " (str (get v16-map "gzip_bytes")) " B gzip (0 imports)"))
     (print (cat "  lazy alien_fs_sync.wasm:      " (str (get fsync-map "bytes")) " B raw / " (str (get fsync-map "gzip_bytes")) " B gz9 (0 imports)"))
+    (print (cat "  lazy vaultd_v2.wasm:          " (str (get vlt2-map "bytes")) " B raw / " (str (get vlt2-map "gzip_bytes")) " B gz9 (0 imports)"))
     (print (cat "  desktop_host.mjs sha256:      " h-host))
     (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
     (print (cat "  desktop_media_bridge sha256:  " h-med))

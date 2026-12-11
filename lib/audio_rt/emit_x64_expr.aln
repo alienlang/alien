@@ -561,7 +561,9 @@
           (t1 (tmp1-of ty-b)))
       (cond
         ((and (fx>= ra0 0) (fx>= rb0 0)) (cons b (cons ra0 rb0)))
-        ((fx>= ra0 0) (cons (eval-expr-to b ctx env wrote rhs t1 depth) (cons ra0 t1)))
+        ((fx>= ra0 0)
+         (let ((tb (if (and (fx= dst t0) (simple-leaf-p env rhs)) t0 t1)))
+           (cons (eval-expr-to b ctx env wrote rhs tb depth) (cons ra0 tb))))
         ((fx>= rb0 0)
          (let ((ta (if (and (fx= dst t1) (simple-leaf-p env a)) t1 t0)))
            (cons (eval-expr-to b ctx env wrote a ta depth) (cons ta rb0))))

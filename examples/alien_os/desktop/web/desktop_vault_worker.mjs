@@ -11,6 +11,8 @@ const MAX_REQ_STR_BYTES = 1048576;
 
 let wasmInst = null;
 let e = null;
+let v2Inst = null;
+let e2 = null;
 let dead = false;
 let sessionMeta = { bootId: 0, workerInc: 0, authEpoch: 0, lockEpoch: 0 };
 let lastWorkerNowMs = 0;
@@ -86,6 +88,8 @@ function handleReq(msg) {
     let acked = 0;
     try { if (e && typeof e.vlt_wasm_wipe_ack === 'function') acked = Number(e.vlt_wasm_wipe_ack()); } catch (_) {}
     try { if (e && typeof e.alien_wasm_reset === 'function') e.alien_wasm_reset(); } catch (_) {}
+    try { if (e2 && typeof e2.alien_wasm_reset === 'function') e2.alien_wasm_reset(); } catch (_) {}
+    v2Inst = null; e2 = null;
     dead = true;
     sessionMeta.lockEpoch = Number(lockEpoch || (sessionMeta.lockEpoch + 1));
     port.postMessage({ reqId, ok: true, op: 'WIPE_AND_ACK', acked: acked === 1, lockEpoch: sessionMeta.lockEpoch });
@@ -137,6 +141,40 @@ function handleReq(msg) {
         callJsonOut((optr, ocap) => e.vlt_wasm_blind_exec(
           BigInt(msg.leaseId || 0), BigInt(agentDom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0),
           BigInt(topFrame), ac.p, BigInt(ac.len), as.p, BigInt(as.len), nowMs, optr, BigInt(ocap)), 65536));
+    } else if (op === 'RUN_V2_LAB') {
+      const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
+      if (!seedHex) { port.postMessage({ reqId, ok: false, error: 'ERR_RNG: missing CSPRNG seed' }); return; }
+      if (!e2) {
+        if (!(msg.v2WasmBytes instanceof Uint8Array)) {
+          port.postMessage({ reqId, ok: false, error: 'ERR_ARG: missing vaultd_v2.wasm bytes' }); return;
+        }
+        const m2 = new WebAssembly.Module(msg.v2WasmBytes);
+        if (WebAssembly.Module.imports(m2).length !== 0) {
+          port.postMessage({ reqId, ok: false, error: 'ERR_POLICY: vaultd_v2.wasm must have 0 imports' }); return;
+        }
+        v2Inst = new WebAssembly.Instance(m2, {});
+        e2 = v2Inst.exports;
+        if (typeof e2.alien_lib_init === 'function') e2.alien_lib_init();
+      }
+      const fnName = msg.demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
+        : (msg.demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
+          : (msg.demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
+      if (!fnName || typeof e2[fnName] !== 'function') {
+        resObj = { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(msg.demoKind)}` };
+      } else {
+        const sb = TE.encode(seedHex);
+        const sp = Number(e2.alien_wasm_alloc(sb.length || 1));
+        const op2 = Number(e2.alien_wasm_alloc(32768));
+        try {
+          new Uint8Array(e2.memory.buffer, sp, sb.length).set(sb);
+          const n2 = Number(e2[fnName](sp, BigInt(sb.length), op2, 32768n));
+          resObj = n2 >= 0 ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
+            : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+        } finally {
+          try { new Uint8Array(e2.memory.buffer, sp, sb.length).fill(0); e2.alien_wasm_free(sp); } catch (_) {}
+          try { new Uint8Array(e2.memory.buffer, op2, 32768).fill(0); e2.alien_wasm_free(op2); } catch (_) {}
+        }
+      }
     } else {
       resObj = { ok: false, error: `ERR_NOSYS: unknown vaultd op ${String(op)}` };
     }

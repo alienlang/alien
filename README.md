@@ -29,7 +29,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#1-language"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-logo.svg"><img src="docs/assets/alien-logo.svg" alt="1. Language" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
       • <strong>9.2x-58.1x</strong> faster compiles (~40 ms), <strong>1.3x-5.6x</strong> faster than C/Rust, <strong>679.6k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
     </td>
@@ -254,7 +254,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 }
 ```
 
-**Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [10 Targets & FFI](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
+**Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md) · [10 Targets & FFI](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
 [Cryptography & Benchmarks](docs/CRYPTOGRAPHY.md) · [Why Verification & Caught Bugs](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) · [All Benchmarks](docs/benchmarks.md) · [Compiler Internals](docs/internals.md)
 
 ---
@@ -954,7 +954,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 239 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 241 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -966,7 +966,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **259.6 KiB** (**109.6 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **244.7 KiB** (**96.2 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB` and lazy V16 HTML5 engine, `Inspector` with live Attack Lab), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target running freestanding compiled Alien Ring-0 decision kernels with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
   - **AlienKey Credential Vault & Blind Agent Auth ([v1 Design](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2 Design](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):** stateful `vaultd` (`134.7 KiB` gz9 zero-import Wasm32, `13.2 KiB` `alien_key.wasm`, iOS 26.0 Safari verified) with TCB-consented blind auth, `UV=1` (`flags=0x05`) Passkeys, and `AOSVLTSYNC1` E2E sync (**3.18x** faster 19 MiB `Argon2id` at `23.06 ms` / `119.55 ms` Wasm32 and **2.12x** faster RFC 8452 `AES-256-GCM-SIV` than OpenSSL `3.5.9`, `10.32 ns/root` across 18 roots; **147** public / **181** total Lean 4.36.0 proofs across 11 files incl. `OsVaultStateSafety` & `OsVaultV2StateSafety`, `0` secret bytes exposed to agents)
   - **AlienOS Wireless Networking ([Wireless Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [results](bench/alien_os/aliennet_wireless_results.json)):** modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, IPv6 OWE, PMF), BLE 5.x (LESC Numeric Comparison, GATT Robust Caching), IEEE 802.15.4 + 6LoWPAN (CCM*, RFC 6282), and LTE/5G WWAN (USB MBIM NTB16/32) with `0 B` wired/Wasm closure, `CRYPTO_HITS = 0`, **59.2 KiB** gz9 zero-import Wasm32 lab, one-way terminal RFKILL, and **102** public (**139** total) Lean 4.36.0 proofs (`65.4 ns` EAPOL-M3, `441.6 ns` 4x1500 B NTB32, `466.7 ns` BLE 10-frag, `1.56 us` 6LoWPAN 12-frag)
@@ -1139,6 +1139,7 @@ make check        # Full gate: test + examples + formal proof verification
 **Core Language**
 - **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, and full Quickstart.
 - **[Language Guide](docs/language-guide.md):** Syntax, static typing, ADTs, traits, records, affine `!T`, arenas, macros, and best practices.
+- **[Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md):** End-to-end survey of Alien's speed across language philosophies, the zero-dependency AIR/MIR compiler & direct backends, ACR concurrency, zero-GC stdlib, all 9 vertical pillars, and AI-driven performance-engineering methodologies.
 - **[API & Builtins Reference](docs/api-reference.md):** Canonical builtins, stdlib helpers, collections, SIMD vectors, actors, and `lib/`.
 - **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, flamegraph, and property tester.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), OS-thread actors, and `--acr` green actors ([ACR Reference](docs/ACR.md)).

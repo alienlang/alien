@@ -8,6 +8,8 @@
  *     rejection (-EEXIST), and real Cut-2 slot reclamation (a64_domain_reap_cut2)
  *   - Syscall 0..26 dispatch (9/18/21/22 disabled), Cut-1/Cut-2 quiescence, and zero FP/SIMD EL1. */
 #include "unified_a64.h"
+#include "capstone_a64_mlpk.h"
+#include "capstone_a64_sigblk.h"
 
 #ifdef A64_HOST_TEST
 #include <string.h>
@@ -107,9 +109,16 @@ static a64_snapshot_t g_snaps[A64_MAX_SNAPS];
 static uint8_t g_stage1_verify_buf[A64_MAX_ELF_BYTES + 4100U];
 static uint8_t g_stage1_aosu1_buf[65540U];
 static uint8_t g_stage1_sig_buf[55296U];
+static uint8_t g_stage1_pq_msg_sig[4U + 40U + A64_MLDSA65_SIG_BYTES];
+uint8_t a64_pq_scratch[A64_MLDSA65_SCRATCH_BYTES] __attribute__((aligned(4096)));
 static uint8_t g_stage1_scratch[8192U];
 static uint8_t g_stage1_aosc_buf[8192U];
 static uint8_t g_stage1_cids[64][32];
+
+_Static_assert(sizeof(a64_pq_scratch) == A64_MLDSA65_SCRATCH_BYTES,
+               "a64_pq_scratch must be exactly 64 KiB");
+_Static_assert(A64_MLDSA65_SCRATCH_BYTES >= A64_MLDSA65_SCRATCH_MIN,
+               "a64_pq_scratch must satisfy CAP_MLDSA65_SCRATCH_MIN");
 
 /* Dedicated per-domain EL0 backing memory pool (non-DMA, 4 KiB aligned: 64 ELF + 2 heap + 1 stack). */
 #define A64_DOM_ELF_MAX_PAGES 64U
@@ -139,6 +148,7 @@ void a64_host_reset_kernel_state(void) {
   }
   memset(g_snaps, 0, sizeof(g_snaps));
   memset(g_dom_ram_pool, 0, sizeof(g_dom_ram_pool));
+  memset(a64_pq_scratch, 0, sizeof(a64_pq_scratch));
   memset(g_host_tlbi_asid_cnt, 0, sizeof(g_host_tlbi_asid_cnt));
   memset(&g_el1_fatal_fault, 0, sizeof(g_el1_fatal_fault));
   g_health_state = HEALTH_LIVE;
@@ -215,23 +225,7 @@ static const a64_boot_info_t *a64_get_boot_info(void) {
 #endif
 
 static int a64_mem_eq(const uint8_t *a, const uint8_t *b, uint64_t n) {
-  uint8_t diff = 0U;
-  for (uint64_t i = 0ULL; i < n; i++) {
-    diff |= (uint8_t)(a[i] ^ b[i]);
-  }
-  return diff == 0U;
-}
-
-static int a64_mem_lt(const uint8_t *a, const uint8_t *b, uint64_t n) {
-  for (uint64_t i = 0ULL; i < n; i++) {
-    if (a[i] < b[i]) {
-      return 1;
-    }
-    if (a[i] > b[i]) {
-      return 0;
-    }
-  }
-  return 0;
+  return a64_sigblk_mem_eq(a, b, n);
 }
 
 static int a64_str_eq_len(const char *s, const uint8_t *b, uint64_t n) {
@@ -928,6 +922,97 @@ static void a64_reap_all_dying_slots(void) {
   }
 }
 
+/* ---- Stage-1 C-PQ1 Hybrid Post-Quantum Verification (Ed25519 + FIPS 204 ML-DSA-65 + cap_hybrid_sig_count) ---- */
+int64_t a64_stage1_verify_hybrid_pq(const uint8_t aosu1_hash[32],
+                                    const uint8_t *sig_buf, uint64_t sig_buf_len,
+                                    uint64_t *out_n_valid) {
+  if (out_n_valid != NULL) {
+    *out_n_valid = 0ULL;
+  }
+  if (aosu1_hash == NULL) {
+    return A64_SIGBLK_ERR_FRAME;
+  }
+  /* Pre-crypto strict framing & ascending unique 32-byte key_id validation (-14 / -15). */
+  int64_t f_rc = a64_sigblk_check_framing_and_order(sig_buf, sig_buf_len);
+  if (f_rc != A64_SIGBLK_OK) {
+    return f_rc;
+  }
+  uint8_t sig_cnt = sig_buf[0];
+
+  /* Exact Section 2.5 statement: "AOSTS1\0" || u8(2 = BPK_KIND_RELEASE) || sha256(AOSU1_wire). */
+  uint8_t stmt[A64_SIGBLK_STMT_BYTES];
+  a64_sigblk_build_stmt(aosu1_hash, stmt);
+
+  /* Pack MIR-verified cap_hybrid_sig_count(args, len) input: 24 B header + sig_cnt * 40 B rows. */
+  uint8_t h_args[24U + A64_SIGBLK_MAX_ENTRIES * 40U];
+  memset(h_args, 0, sizeof(h_args));
+  wr_u64_le(h_args, 0ULL, 1ULL);
+  wr_u64_le(h_args, 8ULL, (uint64_t)sig_cnt);
+  wr_u64_le(h_args, 16ULL, (uint64_t)A64_THR_RELEASE);
+
+  uint64_t n_valid = 0ULL;
+  uint64_t prev_ord = 0ULL;
+  int saw_ed_fail = 0;
+  int saw_pq_fail = 0;
+  for (uint32_t i = 0U; i < (uint32_t)sig_cnt; i++) {
+    const uint8_t *ent = sig_buf + 1U + (uint64_t)i * A64_SIGBLK_ENTRY_BYTES;
+    uint64_t off = 24ULL + (uint64_t)i * 40ULL;
+    uint64_t ord_id = a64_sigblk_next_ordinal(sig_buf, i, prev_ord);
+    prev_ord = ord_id;
+
+    uint64_t is_known = 0ULL;
+    uint64_t is_rel = 0ULL;
+    uint64_t ed_ok = 0ULL;
+    uint64_t pq_ok = 0ULL;
+    a64_sigblk_classify_key(ent, CAP_A64_AOST1_KEY_ID, CAP_A64_AOST1_PLAT_KEY_ID,
+                            &is_known, &is_rel);
+
+    if (is_known == 1ULL && is_rel == 1ULL) {
+      uint8_t pksig[96];
+      memcpy(pksig, CAP_A64_AOST1_ED_PK, 32U);
+      memcpy(pksig + 32U, ent + 32U, 64U);
+      if (cap_ed25519_verify(pksig, 96ULL, stmt, A64_SIGBLK_STMT_BYTES,
+                             g_stage1_scratch, sizeof(g_stage1_scratch)) == 1LL) {
+        ed_ok = 1ULL;
+      } else {
+        saw_ed_fail = 1;
+      }
+
+      /* Section 2.5 ML-DSA-65 input: u32_le(40) || stmt[40] || mldsa65_sig[3309] (3,353 B). */
+      a64_sigblk_build_pq_input(stmt, ent + 96U, g_stage1_pq_msg_sig);
+      int64_t pq_rc = cap_mldsa65_verify(CAP_A64_AOST1_ML_PK, A64_MLDSA65_PK_BYTES,
+                                         g_stage1_pq_msg_sig, sizeof(g_stage1_pq_msg_sig),
+                                         a64_pq_scratch, sizeof(a64_pq_scratch));
+      if (pq_rc == 0LL) {
+        pq_ok = 1ULL;
+      } else {
+        saw_pq_fail = 1;
+      }
+
+      if (ed_ok == 1ULL && pq_ok == 1ULL) {
+        n_valid++;
+      }
+    }
+
+    wr_u64_le(h_args, off + 0ULL, ord_id);
+    wr_u64_le(h_args, off + 8ULL, is_known);
+    wr_u64_le(h_args, off + 16ULL, is_rel);
+    wr_u64_le(h_args, off + 24ULL, ed_ok);
+    wr_u64_le(h_args, off + 32ULL, pq_ok);
+  }
+
+  uint64_t h_len = 24ULL + (uint64_t)sig_cnt * 40ULL;
+  int64_t admit = cap_hybrid_sig_count(h_args, h_len);
+  int64_t rc = a64_sigblk_finalize_rc(admit, saw_pq_fail, saw_ed_fail);
+  if (rc != A64_SIGBLK_OK) {
+    return rc;
+  }
+  if (out_n_valid != NULL) {
+    *out_n_valid = n_valid;
+  }
+  return A64_SIGBLK_OK;
+}
+
 /* ---- Full CAPSTONE-A64-V1 Stage-1 Boot Verification (zero duplicate crypto/parser/MMIO in C) ---- */
 int a64_capstone_stage1_verify(void) {
   static const uint8_t bi_magic[8] = {'A', 'O', 'S', 'B', 'I', '1', 0, 0};
@@ -1018,43 +1103,17 @@ int a64_capstone_stage1_verify(void) {
     return -12;
   }
 
-  /* 4. Verify sha256(AOSU1_wire) == AOSC.release_{a|b} and SIG-HYBRID-1 Ed25519 via cap_sha256 / cap_ed25519_verify. */
+  /* 4. Verify sha256(AOSU1_wire) == AOSC.release_{a|b} and SIG-HYBRID-1 (Ed25519 + ML-DSA-65 +
+   *    cap_hybrid_sig_count) via a64_stage1_verify_hybrid_pq. */
   uint8_t aosu1_hash[32];
   if (cap_sha256(g_stage1_aosu1_buf, (uint64_t)n1, aosu1_hash, 32ULL, g_stage1_scratch, 512ULL) != 0LL ||
       !a64_mem_eq(aosu1_hash, aosc_release_digest, 32ULL)) {
     return -13;
   }
-  uint8_t sig_cnt = g_stage1_sig_buf[0];
-  if (sig_cnt < 1U || sig_cnt > 16U || (uint64_t)n2 != 1ULL + 3405ULL * (uint64_t)sig_cnt) {
-    return -14;
-  }
-  for (uint32_t i = 1U; i < (uint32_t)sig_cnt; i++) {
-    const uint8_t *prev = g_stage1_sig_buf + 1U + (uint64_t)(i - 1U) * 3405ULL;
-    const uint8_t *cur = g_stage1_sig_buf + 1U + (uint64_t)i * 3405ULL;
-    if (!a64_mem_lt(prev, cur, 32ULL)) {
-      return -15;
-    }
-  }
-  uint8_t stmt[40];
-  stmt[0] = 'A'; stmt[1] = 'O'; stmt[2] = 'S'; stmt[3] = 'T';
-  stmt[4] = 'S'; stmt[5] = '1'; stmt[6] = 0U; stmt[7] = 2U; /* BPK_KIND_RELEASE */
-  memcpy(stmt + 8U, aosu1_hash, 32U);
   uint64_t n_valid = 0ULL;
-  for (uint32_t i = 0U; i < (uint32_t)sig_cnt; i++) {
-    const uint8_t *ent = g_stage1_sig_buf + 1U + (uint64_t)i * 3405ULL;
-    if (!a64_mem_eq(ent, CAP_A64_AOST1_KEY_ID, 32ULL)) {
-      continue;
-    }
-    uint8_t pksig[96];
-    memcpy(pksig, CAP_A64_AOST1_ED_PK, 32U);
-    memcpy(pksig + 32U, ent + 32U, 64U);
-    if (cap_ed25519_verify(pksig, 96ULL, stmt, 40ULL, g_stage1_scratch, sizeof(g_stage1_scratch)) != 1LL) {
-      return -16;
-    }
-    n_valid++;
-  }
-  if (n_valid < A64_THR_RELEASE) {
-    return -17;
+  int64_t sig_rc = a64_stage1_verify_hybrid_pq(aosu1_hash, g_stage1_sig_buf, (uint64_t)n2, &n_valid);
+  if (sig_rc != 0LL) {
+    return (int)sig_rc;
   }
 
   /* 5. Parse AOSU1 manifest with alignment-safe byte readers, verify Root-3 cap_ba_release_admit,

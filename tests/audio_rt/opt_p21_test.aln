@@ -5,9 +5,13 @@
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
 (import audio_rt.opt_licm :as opt)
+(import audio_rt.emit_c11 :as ec)
 (import audio_rt.emit_a64 :as ea)
+(import audio_rt.emit_wasm :as ew)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.nodes_reverb :as nrev)
+(import audio_rt.nodes_studio :as nst)
 
 (def- need ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "opt_p21_test FAIL: " msg))))
@@ -180,6 +184,149 @@
                                            ((res/Err m) (error (cat "M1 n=4200 emit_a64 failed: " m))))))
     0))
 
+;; Build a `ci`-in / `co`-out 1-step kernel with `KState` `st` (64 f32) and `KParam` `p` (32 f32) for cascade tests.
+(def- mk-cas-kern ((nm str) (ci i64) (co i64) (fused bool) (ss (list ir/Stmt))) -> ir/Kernel
+  (let* ((regs (list (ir/make-region "p" (ir/EF32) 32 16 (ir/KParam) "")
+                     (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t")))
+         (step (ir/make-step "t" (ir/SKFrame) ci co ss)))
+    (ir/make-kernel nm 128 ci co (list 48000) 6 8 4 fused 262144 regs (list step))))
+
+;; Positive Cascade-Stage Interchange & Wavefront tests: W1_biquad8 (lockstep 2-ch) + mono n=5 (wf + tail) + n=3 (scalar).
+(def- test-cascade-positives () -> i64
+  (let* ((f32 (ir/TF32))
+         (p1f (kw1/w1-biquad8 t)) (k1f (sc/program-kernel p1f))
+         (cas1 (opt/step-match-cascade-interchange k1f 2 2 (ir/step-body (car (ir/kernel-steps k1f)))))
+         (_1 (need (not (null cas1)) "W1 biquad8 MUST match step-match-cascade-interchange"))
+         (cs1 (if-some (pl cas1) (opt/cas-chans pl) nil))
+         (hs1 (if-some (pl cas1) (opt/cas-hoist pl) nil))
+         (_2 (need (fx= (len cs1) 2) "W1 biquad8 cascade plan must have 2 channels"))
+         (_3 (need (opt/cas-lockstep-p hs1 (car cs1) (car (cdr cs1))) "W1 biquad8 channels must match 2-ch lockstep wavefront"))
+         ;; Verify W1 compiles & audits cleanly on all 3 backends (C11, AArch64 ELF, Wasm32 unshared + shared)
+         (_4 (match (ec/emit-c11 p1f) ((res/Ok s) (need (fx> (len s) 100) "W1 c11")) ((res/Err m) (error m))))
+         (_5 (match (ea/emit-a64-elf p1f) ((res/Ok bs) (need (fx> (len bs) 100) "W1 a64")) ((res/Err m) (error m))))
+         (p1u (kw1/w1-biquad8 nil))
+         (_6 (match (ew/emit-wasm p1u nil) ((res/Ok bs) (need (fx> (len bs) 100) "W1 wasm u")) ((res/Err m) (error m))))
+         (_7 (match (ew/emit-wasm p1u t) ((res/Ok bs) (need (fx> (len bs) 100) "W1 wasm s")) ((res/Err m) (error m))))
+         ;; Mono n=5 (1 wavefront group + 1 scalar tail stage) and n=3 (pure scalar cascade)
+         (mk-body
+           (lambda ((n i64)) -> (list ir/Stmt)
+             (list (ir/SLet "x" f32 (ir/XIn 0))
+                   (ir/SFor "s" n
+                     (list (ir/SLet "g" f32 (ir/XLoad f32 "p" (ir/IVar "s")))
+                           (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IVar "s")))
+                           (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "g") (ir/XVar "x")) (ir/XVar "z")))
+                           (ir/SStore f32 "st" (ir/IVar "s") (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
+                           (ir/SSet "x" (ir/XVar "y"))))
+                   (ir/SOut 0 (ir/XVar "x")))))
+         (k5f (mk-cas-kern "adsp_cas5" 1 1 t (funcall mk-body 5)))
+         (k5u (mk-cas-kern "adsp_cas5" 1 1 nil (funcall mk-body 5)))
+         (k3f (mk-cas-kern "adsp_cas3" 1 1 t (funcall mk-body 3)))
+         (k3u (mk-cas-kern "adsp_cas3" 1 1 nil (funcall mk-body 3)))
+         (_8 (need (not (null (opt/step-match-cascade-interchange k5f 1 1 (ir/step-body (car (ir/kernel-steps k5f)))))) "n=5 cascade matches"))
+         (_9 (need (not (null (opt/step-match-cascade-interchange k3f 1 1 (ir/step-body (car (ir/kernel-steps k3f)))))) "n=3 cascade matches"))
+         (p5f (sc/program-build k5f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (p5u (sc/program-build k5u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (p3f (sc/program-build k3f 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (p3u (sc/program-build k3u 128 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (_10 (match (ea/emit-a64-elf p5f) ((res/Ok bs) (need (fx> (len bs) 100) "n=5 a64")) ((res/Err m) (error m))))
+         (_11 (match (ew/emit-wasm p5u nil) ((res/Ok bs) (need (fx> (len bs) 100) "n=5 wasm")) ((res/Err m) (error m))))
+         (_12 (match (ea/emit-a64-elf p3f) ((res/Ok bs) (need (fx> (len bs) 100) "n=3 a64")) ((res/Err m) (error m))))
+         (_13 (match (ew/emit-wasm p3u nil) ((res/Ok bs) (need (fx> (len bs) 100) "n=3 wasm")) ((res/Err m) (error m)))))
+    0))
+
+;; Adversarial Negative Cascade-Stage Interchange tests: shared KState, overlapping affine slots, cross-channel deps, extra SSet.
+(def- test-cascade-negatives () -> i64
+  (let* ((f32 (ir/TF32))
+         ;; Neg 1: Stage writes shared non-`s`-indexed KState slot `st[0]` -> MUST REJECT!
+         (b-shared-ks (list (ir/SLet "x" f32 (ir/XIn 0))
+                            (ir/SFor "s" 4
+                              (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                                    (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "x"))
+                                    (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "z")))))
+                            (ir/SOut 0 (ir/XVar "x"))))
+         (_1 (need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n1" 1 1 t b-shared-ks) 1 1 b-shared-ks))
+                   "shared constant-index KState write MUST be rejected"))
+         ;; Neg 2: Same-channel overlapping affine KState (`2*s + 0` and `2*s + 2` collide at s=1 vs s=0) -> MUST REJECT!
+         (b-ovl-same (list (ir/SLet "x" f32 (ir/XIn 0))
+                           (ir/SFor "s" 4
+                             (list (ir/SLet "a" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s"))))
+                                   (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s")) (ir/IConst 2)) (ir/XVar "x"))
+                                   (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "a")))))
+                           (ir/SOut 0 (ir/XVar "x"))))
+         (_2 (need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n2" 1 1 t b-ovl-same) 1 1 b-ovl-same))
+                   "same-channel aliasing 2*s+0 / 2*s+2 MUST be rejected"))
+         ;; Neg 3: Cross-channel KState overlap (ch0 uses 2*s+0..15, ch1 uses 2*s+14..29) -> MUST REJECT!
+         (b-ovl-xch (list (ir/SLet "x0" f32 (ir/XIn 0))
+                          (ir/SFor "s0" 8
+                            (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s0"))))
+                                  (ir/SStore f32 "st" (ir/IMulc 2 (ir/IVar "s0")) (ir/XVar "x0"))
+                                  (ir/SSet "x0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XVar "z")))))
+                          (ir/SOut 0 (ir/XVar "x0"))
+                          (ir/SLet "x1" f32 (ir/XIn 1))
+                          (ir/SFor "s1" 8
+                            (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14))))
+                                  (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14)) (ir/XVar "x1"))
+                                  (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "z")))))
+                          (ir/SOut 1 (ir/XVar "x1"))))
+         (_3 (need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n3" 2 2 t b-ovl-xch) 2 2 b-ovl-xch))
+                   "cross-channel KState overlap MUST be rejected"))
+         ;; Neg 4: Cross-channel lexical dependency (ch1 reads `x0` from ch0!) -> MUST REJECT!
+         (b-dep-xch (list (ir/SLet "x0" f32 (ir/XIn 0))
+                          (ir/SFor "s0" 4
+                            (list (ir/SStore f32 "st" (ir/IVar "s0") (ir/XVar "x0"))
+                                  (ir/SSet "x0" (ir/XLoad f32 "st" (ir/IVar "s0")))))
+                          (ir/SOut 0 (ir/XVar "x0"))
+                          (ir/SLet "x1" f32 (ir/XIn 1))
+                          (ir/SFor "s1" 4
+                            (list (ir/SStore f32 "st" (ir/IAdd (ir/IVar "s1") (ir/IConst 16)) (ir/XVar "x0"))
+                                  (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "x0")))))
+                          (ir/SOut 1 (ir/XVar "x1"))))
+         (_4 (need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n4" 2 2 t b-dep-xch) 2 2 b-dep-xch))
+                   "cross-channel lexical dependency on x0 MUST be rejected"))
+         ;; Neg 5: Extra `SSet` to variable other than `x` -> MUST REJECT!
+         (b-extra-set (list (ir/SLet "c" f32 (ir/XF32 0))
+                            (ir/SLet "x" f32 (ir/XIn 0))
+                            (ir/SFor "s" 4
+                              (list (ir/SSet "c" (ir/XFBin (ir/FAdd) f32 (ir/XVar "c") (ir/XVar "x")))
+                                    (ir/SSet "x" (ir/XVar "c"))))
+                            (ir/SOut 0 (ir/XVar "x"))))
+         (_5 (need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n5" 1 1 t b-extra-set) 1 1 b-extra-set))
+                   "extra SSet outside x-var MUST be rejected")))
+    0))
+
+;; Static non-NaN output check + delay-cursor promotion audit coverage across W6, W1_delay, W5_freeverb, chorus, flanger, multiband_comp3.
+(def- test-nonnan-and-delay-promo () -> i64
+  (let* ((p6f (kw2/w6-comp-lim t)) (p6u (kw2/w6-comp-lim nil))
+         (st6-lim (nth 1 (ir/kernel-steps (sc/program-kernel p6f))))
+         (_1 (need (and (opt/step-out-nonnan-p st6-lim 0) (opt/step-out-nonnan-p st6-lim 1))
+                   "W6 limiter outputs must be statically non-NaN"))
+         (p5f (nrev/w5-freeverb-program t)) (p5u (nrev/w5-freeverb-program nil))
+         (st5 (car (ir/kernel-steps (sc/program-kernel p5f))))
+         (_2 (need (and (opt/step-out-nonnan-p st5 0) (opt/step-out-nonnan-p st5 1))
+                   "W5 freeverb outputs must be statically non-NaN"))
+         (st1 (car (ir/kernel-steps (sc/program-kernel (kw1/w1-biquad8 t)))))
+         (_3 (need (and (not (opt/step-out-nonnan-p st1 0)) (not (opt/step-out-nonnan-p st1 1)))
+                   "W1 biquad8 outputs must NOT be marked statically non-NaN"))
+         ;; Verify all delay-line + dynamics + studio kernels pass fail-closed AArch64 + Wasm32 (unshared+shared) + C11!
+         (check-pair
+           (lambda ((nm str) (pf sc/Program) (pu sc/Program)) -> i64
+             (let* ((_a (match (ea/emit-a64-elf pf) ((res/Ok bs) (need (fx> (len bs) 100) (cat nm " a64")))
+                                                    ((res/Err m) (error (cat nm " a64: " m)))))
+                    (_b (match (ew/emit-wasm pu nil) ((res/Ok bs) (need (fx> (len bs) 100) (cat nm " wasm-u")))
+                                                     ((res/Err m) (error (cat nm " wasm-u: " m)))))
+                    (_c (match (ew/emit-wasm pu t) ((res/Ok bs) (need (fx> (len bs) 100) (cat nm " wasm-s")))
+                                                   ((res/Err m) (error (cat nm " wasm-s: " m)))))
+                    (_d (match (ec/emit-c11 pf) ((res/Ok s) (need (fx> (len s) 100) (cat nm " c11")))
+                                                ((res/Err m) (error (cat nm " c11: " m))))))
+               0)))
+         (_4 (funcall check-pair "W6_comp_lim" p6f p6u))
+         (_5 (funcall check-pair "W1_delay" (kw1/w1-delay t) (kw1/w1-delay nil)))
+         (_6 (funcall check-pair "W5_freeverb" p5f p5u))
+         (_7 (funcall check-pair "chorus" (nst/chorus-program 48000 t) (nst/chorus-program 48000 nil)))
+         (_8 (funcall check-pair "flanger" (nst/flanger-program 48000 t) (nst/flanger-program 48000 nil)))
+         (_9 (funcall check-pair "multiband_comp3" (nst/multiband-comp3-program 48000 t) (nst/multiband-comp3-program 48000 nil))))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -189,5 +336,8 @@
          (_6 (test-neg-overlap))
          (_7 (test-neg-kstate-promo))
          (_8 (test-neg-shadowing))
-         (_9 (test-a64-sfi-spill-and-large-n)))
+         (_9 (test-a64-sfi-spill-and-large-n))
+         (_10 (test-cascade-positives))
+         (_11 (test-cascade-negatives))
+         (_12 (test-nonnan-and-delay-promo)))
     0))

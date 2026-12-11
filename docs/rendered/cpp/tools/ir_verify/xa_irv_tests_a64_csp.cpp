@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 45 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 46 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -612,6 +612,35 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
             sexp(al_sym("sub-i"), int64_t{17}, int64_t{29}, int64_t{40}),
             sexp(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0})
           )
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-x27-dyn-bounded-aligned",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_dyn_ok",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_dyn_ok"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{8192}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+          sexp(al_sym("bcond"), "gt", ".Lnz"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{8}, int64_t{0}),
+          sexp(al_sym("lbl"), ".Lnz"),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{7}),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
         )
       )
     ),
@@ -1236,13 +1265,884 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       ),
       "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
     ),
+    al_list(
+      "a64-neg-x27-unbounded-add-r",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n1",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n1"),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n1@4: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-neg-const-add-r",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n2",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n2"),
+          sexp(al_sym("movn"), int64_t{1}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n2@5: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-unaligned-add-i",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n3",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n3"),
+          sexp(al_sym("add-i"), int64_t{16}, int64_t{27}, int64_t{3}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n3@4: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-bounded-unaligned-add-r",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n4",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n4"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{8192}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n4@7: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-stale-hp-pre-across-call",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n6",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n6"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("add-i"), int64_t{19}, int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{16}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_alloc"),
+          sexp(al_sym("cmp-r"), int64_t{19}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{19}),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n6@10: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-stale-dyn-hp-pre-across-call",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n7",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n7"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{19}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{16}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_alloc"),
+          sexp(al_sym("cmp-r"), int64_t{19}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{19}),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n7@14: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-stale-hp-cand-across-call",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n8",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n8"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+          sexp(al_sym("stp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("add-i"), int64_t{19}, int64_t{27}, int64_t{16}),
+          sexp(al_sym("cmp-r"), int64_t{19}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{16}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_alloc"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{19}),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("ldp-off"), int64_t{19}, int64_t{20}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n8@10: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-aligned-unbounded-add-r",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_n5",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_n5"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Lslow"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Lslow"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_n5@5: corrupted heap pointer x27"
+    ),
+    al_list(
+      "t2-neg-a64-raw-mv-stur-tc216",
+      nullptr,
+      al_list(
+        al_sym("xa-air-a64-mir-dump-v2"),
+        "a64-t2",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_rmv",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          )
+        ),
+        al_list(
+          al_list(
+            "xfn_f_rmv",
+            int64_t{0},
+            int64_t{16},
+            nullptr,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_f_rmv"),
+              sexp(al_sym("stur-x"), int64_t{31}, int64_t{28}, int64_t{216}),
+              sexp(al_sym("ret"))
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("csp-v1"),
+                int64_t{0},
+                int64_t{-1},
+                sexp(
+                  al_sym("imap"),
+                  sexp(al_sym("fn"), "f_rmv"),
+                  sexp(int64_t{0}, int64_t{0}, al_sym("main"), int64_t{1}, int64_t{3})
+                ),
+                sexp(
+                  al_sym("def"),
+                  sexp("x", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x0"),
+                  sexp("y", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x1")
+                ),
+                sexp(al_sym("use")),
+                sexp(al_sym("calls"))
+              ),
+              sexp(al_sym("air-fn"), "f_rmv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_f_rmv@1: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+    ),
+  };
+}
+
+/// Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_neg_x27_pin_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-neg-x27-cmp-r-signed-gt",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_c04",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_c04"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "gt", ".Ls"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_c04@8: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-cmp-r-1g-hi",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h02",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h02"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{16384}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h02@8: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-cmp-r-flag-collision",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_c02",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_c02"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{4}, int64_t{0}),
+          sexp(al_sym("movk"), int64_t{16}, int64_t{32768}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_c02@9: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-const-unaligned-add-r",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h04",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h04"),
+          sexp(al_sym("movz"), int64_t{1}, int64_t{12}, int64_t{0}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h04@5: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-chain-unaligned-step",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h10",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h10"),
+          sexp(al_sym("add-i"), int64_t{16}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{16}, int64_t{7}),
+          sexp(al_sym("cmp-r"), int64_t{17}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{17}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h10@5: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-aligned-plus-add-i4",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h12",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h12"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{4}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h12@9: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-ubfm-lsl2",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h14",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h14"),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{62}, int64_t{61}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h14@8: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-movrr-unaligned",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h15",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h15"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("mov-rr"), int64_t{1}, int64_t{0}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{1}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{1}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h15@9: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-andbm-lowmask",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h16",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h16"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{0}, int64_t{5}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h16@6: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-aligned-then-ldrb",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h17",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h17"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("ldr-b"), int64_t{0}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h17@7: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-merge-nonempty-align",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h18",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h18"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("and-bm"), int64_t{1}, int64_t{1}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("movz"), int64_t{16}, int64_t{64}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("cbz"), int64_t{2}, ".Lj"),
+          sexp(al_sym("and-bm"), int64_t{0}, int64_t{0}, int64_t{61}, int64_t{60}),
+          sexp(al_sym("lbl"), ".Lj"),
+          sexp(al_sym("add-r"), int64_t{16}, int64_t{27}, int64_t{0}),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h18@12: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-merge-left-delta",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h19",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h19"),
+          sexp(al_sym("cbz"), int64_t{2}, ".La"),
+          sexp(al_sym("add-i"), int64_t{16}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("b"), ".Lj"),
+          sexp(al_sym("lbl"), ".La"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("sub-i"), int64_t{16}, int64_t{27}, int64_t{64}),
+          sexp(al_sym("lbl"), ".Lj"),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h19@10: corrupted heap pointer x27"
+    ),
+    al_list(
+      "a64-neg-x27-merge-right-delta",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_x27_h19b",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_x27_h19b"),
+          sexp(al_sym("cbz"), int64_t{2}, ".La"),
+          sexp(al_sym("add-i"), int64_t{17}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("sub-i"), int64_t{16}, int64_t{27}, int64_t{64}),
+          sexp(al_sym("b"), ".Lj"),
+          sexp(al_sym("lbl"), ".La"),
+          sexp(al_sym("add-i"), int64_t{16}, int64_t{27}, int64_t{8}),
+          sexp(al_sym("lbl"), ".Lj"),
+          sexp(al_sym("cmp-r"), int64_t{16}, int64_t{26}),
+          sexp(al_sym("bcond"), "hi", ".Ls"),
+          sexp(al_sym("mov-rr"), int64_t{27}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), ".Ls"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_x27_h19b@10: corrupted heap pointer x27"
+    ),
+    al_list(
+      "t2-neg-a64-raw-mv-xzr216-with-call",
+      nullptr,
+      al_list(
+        al_sym("xa-air-a64-mir-dump-v2"),
+        "a64-t2",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_rmv2",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          )
+        ),
+        al_list(
+          al_list(
+            "xfn_f_rmv2",
+            int64_t{0},
+            int64_t{16},
+            nullptr,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_f_rmv2"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("stur-x"), int64_t{31}, int64_t{28}, int64_t{216}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{16}, int64_t{0}),
+              sexp(al_sym("bl"), "rt_alloc"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("movz"), int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("csp-v1"),
+                int64_t{0},
+                int64_t{-1},
+                sexp(
+                  al_sym("imap"),
+                  sexp(al_sym("fn"), "f_rmv2"),
+                  sexp(int64_t{0}, int64_t{0}, al_sym("main"), int64_t{1}, int64_t{12})
+                ),
+                sexp(
+                  al_sym("def"),
+                  sexp("x", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x0"),
+                  sexp("y", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x1")
+                ),
+                sexp(al_sym("use")),
+                sexp(al_sym("calls"), sexp(int64_t{6}, sexp(al_sym("rt"), al_sym("alloc")), int64_t{1}))
+              ),
+              sexp(al_sym("air-fn"), "f_rmv2"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_f_rmv2@4: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+    ),
+    al_list(
+      "t2-neg-a64-raw-mv-tc232-copy",
+      nullptr,
+      al_list(
+        al_sym("xa-air-a64-mir-dump-v2"),
+        "a64-t2",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_rmv3",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          )
+        ),
+        al_list(
+          al_list(
+            "xfn_f_rmv3",
+            int64_t{0},
+            int64_t{16},
+            nullptr,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_f_rmv3"),
+              sexp(al_sym("add-i"), int64_t{5}, int64_t{28}, int64_t{232}),
+              sexp(al_sym("stur-x"), int64_t{31}, int64_t{5}, int64_t{0}),
+              sexp(al_sym("ret"))
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("csp-v1"),
+                int64_t{0},
+                int64_t{-1},
+                sexp(
+                  al_sym("imap"),
+                  sexp(al_sym("fn"), "f_rmv3"),
+                  sexp(int64_t{0}, int64_t{0}, al_sym("main"), int64_t{1}, int64_t{4})
+                ),
+                sexp(
+                  al_sym("def"),
+                  sexp("x", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x0"),
+                  sexp("y", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x1")
+                ),
+                sexp(al_sym("use")),
+                sexp(al_sym("calls"))
+              ),
+              sexp(al_sym("air-fn"), "f_rmv3"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_f_rmv3@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 232]"
+    ),
+    al_list(
+      "t2-neg-a64-raw-mv-tc240-strx-copy",
+      nullptr,
+      al_list(
+        al_sym("xa-air-a64-mir-dump-v2"),
+        "a64-t2",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_rmv4",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          )
+        ),
+        al_list(
+          al_list(
+            "xfn_f_rmv4",
+            int64_t{0},
+            int64_t{16},
+            nullptr,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_f_rmv4"),
+              sexp(al_sym("add-i"), int64_t{5}, int64_t{28}, int64_t{8}),
+              sexp(al_sym("str-x"), int64_t{0}, int64_t{5}, int64_t{240}),
+              sexp(al_sym("ret"))
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("csp-v1"),
+                int64_t{0},
+                int64_t{-1},
+                sexp(
+                  al_sym("imap"),
+                  sexp(al_sym("fn"), "f_rmv4"),
+                  sexp(int64_t{0}, int64_t{0}, al_sym("main"), int64_t{1}, int64_t{4})
+                ),
+                sexp(
+                  al_sym("def"),
+                  sexp("x", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x0"),
+                  sexp("y", sexp(sexp(al_sym("main"), int64_t{-2}, int64_t{0})), "x1")
+                ),
+                sexp(al_sym("use")),
+                sexp(al_sym("calls"))
+              ),
+              sexp(al_sym("air-fn"), "f_rmv4"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
+    ),
   };
 }
 
 /// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases())));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), al_append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))));
 }
 
 /// `xs` without its first `k` elements.

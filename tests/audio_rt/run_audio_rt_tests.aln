@@ -41,7 +41,13 @@
         "bench_parity_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
         "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
         "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"
-        "spatial_studio_test.aln" "x64_oracle_test.aln" "rnn_vad_parity_test.aln"))
+        "spatial_studio_test.aln" "x64_oracle_test.aln" "rnn_vad_parity_test.aln" "studio_test.aln"))
+
+;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
+(def- heavy-suites () -> (list str)
+  (list "web_worklet_test.aln" "bench_parity_test.aln" "a64_oracle_test.aln" "x64_oracle_test.aln"
+        "vad_parity_test.aln" "ns_parity_test.aln" "voice2_parity_test.aln" "rnn_vad_parity_test.aln"
+        "fuzz_ir_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
@@ -50,8 +56,8 @@
 (def- art-options ()
   (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16, the sh/run-parallel pool limit)")
         (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
-        (list "fast" 'flag nil nil "Fast tier (default; every current suite is fast)")
-        (list "full" 'flag nil nil "Full tier (adds long-running suites as they land)")
+        (list "fast" 'flag nil nil "Fast tier (skips million-quantum, fuzz, and external-comparator parity suites)")
+        (list "full" 'flag nil nil "Full tier (default; runs all suites and Lean gate)")
         (list "lean-only" 'flag nil nil "Run only the Lean gate")
         (list "require-lean" 'flag nil nil "Fail when lean is missing instead of skipping the Lean proofs")
         (list "help" 'flag "-h" nil "Show usage")))
@@ -138,20 +144,23 @@
           (print (s/rstrip-nl text))
           (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
 
-;; Keep the manifest entries whose name contains filt.
-(def- select ((names (list str)) (filt str) (acc (list str))) -> (list str)
+;; Keep the manifest entries whose name contains filt, excluding heavy suites when `fast-only` is true.
+(def- select ((names (list str)) (filt str) (fast-only bool) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
-        ((or (equal filt "") (s/contains (car names) filt)) (select (cdr names) filt (cons (car names) acc)))
-        (t (select (cdr names) filt acc))))
+        ((and fast-only (not (null (member (car names) (heavy-suites)))))
+         (select (cdr names) filt fast-only acc))
+        ((or (equal filt "") (s/contains (car names) filt))
+         (select (cdr names) filt fast-only (cons (car names) acc)))
+        (t (select (cdr names) filt fast-only acc))))
 
 ;; Run the selected suites in parallel; returns #(passed failed skipped-checks).
-(def- run-suites ((root str) (jobs i64) (filt str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
+(def- run-suites ((root str) (jobs i64) (filt str) (fast-only bool)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alien-audio-rt"
     (lambda ((tmp-dir str)) -> (vec i64)
       (let* ((tmp (if (s/starts-with tmp-dir "/") tmp-dir (sh/path-join (sh/cwd) tmp-dir)))
              (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
              (home (or (sh/getenv "HOME") ""))
-             (names (select (suites) filt nil))
+             (names (select (suites) filt fast-only nil))
              (job-list (if (null names) nil (build-jobs root tmp path-env home 0 names nil))))
         (cond
           ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
@@ -709,7 +718,7 @@
                      t))))))))
 
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
-(def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-gate ((root str) (require-lean bool) (fast-only bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((model (read-opt root (cert/cert-model-path)))
         (committed (read-opt root (cert/cert-file-path)))
         (contract (read-opt root (cert/cert-contract-path)))
@@ -720,29 +729,33 @@
         (p2 (read-opt root "bench/verify/audio_rt/AdspPhase2.lean"))
         (pcontract (read-opt root "bench/verify/audio_rt/AdspPhase2Contract.txt"))
         (extracted (extract-voice-alloc root)))
-    (if (not (and (gate-fresh model committed contract)
-                  (gate-helpers-fresh helpers hcontract extracted)
-                  (gate-wave345-fresh w345 wcontract)
-                  (gate-phase2-fresh p2 pcontract)
-                  (gen-check-ok root)))
-      -1
-      (let ((lean-bin (sh/find-lean)))
-        (cond
-          ((null lean-bin)
-           (if require-lean
-             (progn (print-err "[FAIL] verify-audio-rt: lean not found (--require-lean)") -1)
-             (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
-          ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
-           (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
-          ((and (gate-lean root lean-bin committed)
-                (gate-helpers-lean root lean-bin helpers)
-                (gate-wave345-lean root lean-bin w345)
-                (gate-phase2-lean root lean-bin p2)
-                (gate-emit-lean root lean-bin model)) 1)
-          (t -1))))))
+    (cond
+      ((not (and (gate-fresh model committed contract)
+                 (gate-helpers-fresh helpers hcontract extracted)
+                 (gate-wave345-fresh w345 wcontract)
+                 (gate-phase2-fresh p2 pcontract)
+                 (gen-check-ok root)))
+       -1)
+      ((and fast-only (not require-lean))
+       (progn (print "[SKIP] verify-audio-rt: --fast skipped Lean subprocesses (static freshness & contract gates passed; use --full or --require-lean)") 0))
+      (t
+       (let ((lean-bin (sh/find-lean)))
+         (cond
+           ((null lean-bin)
+            (if require-lean
+              (progn (print-err "[FAIL] verify-audio-rt: lean not found (--require-lean)") -1)
+              (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
+           ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
+            (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
+           ((and (gate-lean root lean-bin committed)
+                 (gate-helpers-lean root lean-bin helpers)
+                 (gate-wave345-lean root lean-bin w345)
+                 (gate-phase2-lean root lean-bin p2)
+                 (gate-emit-lean root lean-bin model)) 1)
+           (t -1)))))))
 
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
-(def- run-all ((root str) (jobs i64) (filt str) (lean-only bool) (require-lean bool)) -> i64
+(def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((orphans (unlisted (sys-readdir (sh/path-join root "tests/audio_rt")) nil))
          (gone (missing root (suites) nil)))
@@ -751,8 +764,8 @@
       ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest suite is missing: " (car gone))) 1))
       (t
        (let* ((start (sys-time-ns))
-              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt)))
-              (lg (run-gate root require-lean))
+              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt fast-only)))
+              (lg (run-gate root require-lean (and fast-only (not lean-only))))
               (skips (fx+ (at tally 2) (if (fx= lg 0) 1 0)))
               (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0))))
          (print (cat "audio_rt summary: " (str (at tally 0)) " suites passed, " (str (at tally 1)) " failed, Lean gate "
@@ -769,10 +782,11 @@
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
              (jobs (get opts "jobs"))
+             (fast-only (and (get opts "fast") (not (get opts "full"))))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
              (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
         (cond
           ((get opts "help") (print (cli/format-usage "run_audio_rt_tests.aln" "audio_rt suites and Lean gate" specs)) 0)
           ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err "[FAIL] --jobs must be 1..16") 2))
           ((null root) (progn (print-err "[FAIL] audio_rt: run from the Alien checkout") 1))
-          (t (run-all root jobs (get opts "filter") (get opts "lean-only") (get opts "require-lean"))))))))
+          (t (run-all root jobs (get opts "filter") fast-only (get opts "lean-only") (get opts "require-lean"))))))))

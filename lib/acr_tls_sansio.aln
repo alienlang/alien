@@ -1,0 +1,209 @@
+;;; lib/acr_tls_sansio.aln -- Crypto-owned live affine TlsSansIoPortV2 provider for AlienOS Native TLS 1.3.
+;;;
+;;; Pure (--caps none --strict-types), ZERO acr_net, ZERO os_sys, ZERO os_net_tls_host imports.
+;;; Bridges lib/acr_tls_sansio_core.aln (RFC 8446 + X25519MLKEM768 + SecretSlot + whole-interval X.509)
+;;; directly to lib/os_net_tls_native.aln's affine 3-outcome TlsSansIoPortV2 contract.
+;;; All post-Ready secret material lives exclusively inside a single locked MADV_DONTDUMP SecretSlot
+;;; referenced by TlsCryptoCtx.slot-handle (with TlsCryptoCtx.hs-state == "" in READY, TlsFatal, and scrub).
+
+(module acr_tls_sansio
+  (export
+    acr-tls-sansio-port-v2
+    acr-tls-sansio-port-v2-with-fixture
+    acr-tls-sansio-self-test-p
+    acr-tls-sansio-pubkey-pin
+    acr-tls-sansio-build-server-flight)
+
+  (import result :as res)
+  (import os_net_abi :as abi)
+  (import os_net_tls_native :as tls)
+  (import acr_tls_sansio_core :as core)
+  (import x509_ext :as xext)
+
+  ;; Minimum of two fixnums.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Project TlsSansIoConfig into core SansIoCfg.
+  (def- to-core-cfg ((cfg tls/TlsSansIoConfig)) -> core/SansIoCfg
+    (core/make-sansiocfg
+      (tls/tlssansioconfig-tls-mode cfg)
+      (tls/tlssansioconfig-kex-policy cfg)
+      (tls/tlssansioconfig-sni cfg)
+      (tls/tlssansioconfig-alpn cfg)
+      (tls/tlssansioconfig-ca-ders cfg)
+      (tls/tlssansioconfig-pins cfg)
+      (tls/tlssansioconfig-tx-record-limit cfg)))
+
+  ;; Project TlsCryptoCtx into core SansIoCoreCtx.
+  (def- to-core-ctx ((ctx tls/TlsCryptoCtx)) -> core/SansIoCoreCtx
+    (core/make-sansiocorectx
+      (tls/tlscryptoctx-ctx-id ctx)
+      (tls/tlscryptoctx-epoch ctx)
+      (tls/tlscryptoctx-tx-seq ctx)
+      (tls/tlscryptoctx-rx-seq ctx)
+      (tls/tlscryptoctx-aead-limit ctx)
+      (tls/tlscryptoctx-cipher-suite-id ctx)
+      (tls/tlscryptoctx-wiped ctx)
+      (tls/tlscryptoctx-slot-handle ctx)
+      (tls/tlscryptoctx-hs-state ctx)))
+
+  ;; Project core SansIoCoreCtx back into TlsCryptoCtx.
+  (def- from-core-ctx ((c core/SansIoCoreCtx)) -> tls/TlsCryptoCtx
+    (tls/make-tlscryptoctx
+      (core/sansiocorectx-ctx-id c)
+      (core/sansiocorectx-epoch c)
+      (core/sansiocorectx-tx-seq c)
+      (core/sansiocorectx-rx-seq c)
+      (core/sansiocorectx-aead-limit c)
+      (core/sansiocorectx-suite-id c)
+      (core/sansiocorectx-wiped c)
+      (core/sansiocorectx-slot-handle c)
+      (core/sansiocorectx-hs-state c)))
+
+  ;; Project core SansIoPeerInfo into os_net_tls_native TlsPeerFacts.
+  (def- from-core-peer ((p core/SansIoPeerInfo)) -> tls/TlsPeerFacts
+    (tls/make-tlspeerfacts
+      13
+      (core/sansiopeerinfo-leaf-pubkey p)
+      (core/sansiopeerinfo-cert-verify-pubkey p)
+      (core/sansiopeerinfo-san-dns p)
+      (core/sansiopeerinfo-san-ip p)
+      (core/sansiopeerinfo-san-ok p)
+      (core/sansiopeerinfo-chain-ok p)
+      (core/sansiopeerinfo-pin-ok p)
+      (core/sansiopeerinfo-kex-hybrid p)
+      (core/sansiopeerinfo-alpn p)
+      nil
+      (core/sansiopeerinfo-not-before-ms p)
+      (core/sansiopeerinfo-not-after-ms p)
+      (core/sansiopeerinfo-cert-count p)
+      (core/sansiopeerinfo-cert-chain-bytes p)
+      nil
+      0
+      (core/sansiopeerinfo-aead-limit p)
+      (core/sansiopeerinfo-cert-bounds p)))
+
+  ;; Map core SansIoAppEv into os_net_tls_native TlsAppEvent.
+  (def- from-core-ev ((ev core/SansIoAppEv)) -> tls/TlsAppEvent
+    (match ev
+      ((core/SansEvNone) (tls/TlsAppNone))
+      ((core/SansEvPlaintext d) (tls/TlsAppPlaintext (len d)))
+      ((core/SansEvCloseNotify) (tls/TlsAppAuthCloseNotify))
+      ((core/SansEvKeyUpdate req) (tls/TlsAppPeerKeyUpdate req))
+      ((core/SansEvFatalAlert desc) (tls/TlsAppFatalAlert desc))))
+
+  ;; Effective non-negative output capacity bounded by both out-cap and out-span.cap.
+  (def- eff-out-cap ((out-sp tls/TlsByteSpan) (out-cap i64)) -> i64
+    (let ((c (min2 out-cap (tls/tlsbytespan-cap out-sp))))
+      (if (fx> c 0) c 0)))
+
+  ;; Translate a core SansIoStep into os_net_tls_native's 3-outcome affine TlsPortOutcome.
+  (def- map-step-outcome ((step core/SansIoStep) (orig-ctx tls/TlsCryptoCtx)
+                          (consumed i64) (ok-status i64) (out-sp tls/TlsByteSpan)) -> tls/TlsPortOutcome
+    (match step
+      ((core/SansStepRetry _ code)
+       (tls/TlsRetryable orig-ctx code))
+      ((core/SansStepFatal cid code)
+       (let* ((_w (core/sansio-wipe-ctx-slots! (to-core-ctx orig-ctx)))
+              (sh (tls/tlscryptoctx-slot-handle orig-ctx))
+              (confirmed (or (fx<= sh 0) (not (secret-slot-live-p sh)))))
+         (tls/TlsFatal (tls/make-tlswipedproof cid confirmed) (tls/tls-span-scrub out-sp) code)))
+      ((core/SansStepDone ctx-rdy cfin peer)
+       (let* ((w (len cfin))
+              (sp1 (if (fx> w 0) (tls/tls-span-write out-sp cfin w) (tls/tls-span-scrub out-sp))))
+         (tls/TlsProgress
+           (tls/make-tlsprogressres
+             (from-core-ctx ctx-rdy) (tls/TLS-FEED-HANDSHAKE-DONE) consumed w sp1
+             (res/Some (from-core-peer peer)) (tls/TlsAppNone)))))
+      ((core/SansStepOk ctx1 out-bytes ev)
+       (let* ((w (len out-bytes))
+              (sp1 (if (fx> w 0) (tls/tls-span-write out-sp out-bytes w) (tls/tls-span-scrub out-sp)))
+              (st1 (match ev
+                     ((core/SansEvCloseNotify) (tls/TLS-FEED-AUTH-EOF))
+                     (_ ok-status))))
+         (tls/TlsProgress
+           (tls/make-tlsprogressres
+             (from-core-ctx ctx1) st1 consumed w sp1 (res/None) (from-core-ev ev)))))))
+
+  ;; Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures.
+  (def acr-tls-sansio-port-v2-with-fixture ((hs-rec str) (pin str)) -> tls/TlsSansIoPortV2
+    (let* ((init-fn
+            (lambda ((cfg tls/TlsSansIoConfig) (seed32 str)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> (res/Result tls/TlsInitRes str)
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (match (core/sansio-init-ch (to-core-cfg cfg) seed32 cap)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr)
+                   (let* ((c0 (car pr))
+                          (ch-rec (cdr pr))
+                          (w (len ch-rec)))
+                     (res/Ok (tls/make-tlsinitres
+                               (from-core-ctx c0)
+                               (tls/tls-span-write out-sp ch-rec w) w))))))))
+           (hs-fn
+            (lambda ((ctx tls/TlsCryptoCtx) (cfg tls/TlsSansIoConfig) (rec str)
+                     (iv abi/NetTimeInterval) (out-sp tls/TlsByteSpan) (out-cap i64))
+              -> tls/TlsPortOutcome
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (map-step-outcome
+                  (core/sansio-on-hs-record
+                    (to-core-ctx ctx) (to-core-cfg cfg) rec
+                    (abi/nettimeinterval-quality iv)
+                    (abi/nettimeinterval-lo-ms iv)
+                    (abi/nettimeinterval-hi-ms iv) cap)
+                  ctx (len rec) (tls/TLS-FEED-OK) out-sp))))
+           (open-fn
+            (lambda ((ctx tls/TlsCryptoCtx) (rec str)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (map-step-outcome
+                  (core/sansio-open-app (to-core-ctx ctx) rec cap)
+                  ctx (len rec) (tls/TLS-FEED-OK) out-sp))))
+           (seal-app-fn
+            (lambda ((ctx tls/TlsCryptoCtx) (pt str)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (map-step-outcome
+                  (core/sansio-seal-app (to-core-ctx ctx) pt cap)
+                  ctx (len pt) (tls/TLS-WRITE-OK) out-sp))))
+           (seal-ku-fn
+            (lambda ((ctx tls/TlsCryptoCtx) (req bool)
+                     (out-sp tls/TlsByteSpan) (out-cap i64)) -> tls/TlsPortOutcome
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (map-step-outcome
+                  (core/sansio-seal-key-update (to-core-ctx ctx) req cap)
+                  ctx 0 (tls/TLS-WRITE-OK) out-sp))))
+           (seal-cn-fn
+            (lambda ((ctx tls/TlsCryptoCtx) (out-sp tls/TlsByteSpan) (out-cap i64))
+              -> tls/TlsPortOutcome
+              (let ((cap (eff-out-cap out-sp out-cap)))
+                (map-step-outcome
+                  (core/sansio-seal-close-notify (to-core-ctx ctx) cap)
+                  ctx 0 (tls/TLS-WRITE-OK) out-sp))))
+           (scrub-fn
+            (lambda ((ctx tls/TlsCryptoCtx)) -> (pair tls/TlsCryptoCtx tls/TlsWipedProof)
+              (let ((cw (from-core-ctx (core/sansio-scrub-ctx! (to-core-ctx ctx)))))
+                (cons cw (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) t))))))
+      (tls/make-tlssansioportv2
+        init-fn hs-fn open-fn seal-app-fn seal-ku-fn seal-cn-fn scrub-fn
+        "acr_tls_sansio_v1" hs-rec pin)))
+
+  ;; Construct the production crypto-owned live affine TlsSansIoPortV2 provider with its
+  ;; deterministic RFC 8446 + X25519MLKEM768 boot self-test transcript and AOSN1-PK-V1 pin.
+  (def acr-tls-sansio-port-v2 () -> tls/TlsSansIoPortV2
+    (let ((fx (core/sansio-self-test-fixture)))
+      (acr-tls-sansio-port-v2-with-fixture (cdr fx) (car fx))))
+
+  ;; Run os_net_tls_native's mandatory boot-time qualification gate against acr-tls-sansio-port-v2.
+  (def acr-tls-sansio-self-test-p () -> bool
+    (tls/tls-sans-io-port-self-test-p (acr-tls-sansio-port-v2)))
+
+  ;; Compute exact AOSN1-PK-V1 32-byte key pin for an X509PublicKey.
+  (def acr-tls-sansio-pubkey-pin ((pub xext/X509PublicKey)) -> (res/Result str str)
+    (core/sansio-x509-pubkey-pin pub))
+
+  ;; Build a deterministic RFC 8446 + X25519MLKEM768 server flight answering ClientHello ch-rec.
+  (def acr-tls-sansio-build-server-flight ((ch-rec str) (cipher i64) (alpn str)
+                                           (cert-ders (list str)) (ed25519-seed32 str)
+                                           (srv-seed32 str)) -> (res/Result (pair str (pair str str)) str)
+    (core/sansio-build-server-flight ch-rec cipher alpn cert-ders ed25519-seed32 srv-seed32)))

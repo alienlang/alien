@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1526,15 +1526,7 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 				return xavA64MapEqInterLoop(mapKeys(alAt(a, 5)), alAt(a, 5), alAt(b, 5), map[any]any{})
 			}
 		}()
-		hpPre := func() any {
-			if alEq(alAt(a, 8), alAt(b, 8)) {
-				return alAt(a, 8)
-			} else if ((alLen(alAt(a, 8)) == 0) || (alLen(alAt(b, 8)) == 0)) {
-				return map[any]any{}
-			} else {
-				return xavA64MapEqInterLoop(mapKeys(alAt(a, 8)), alAt(a, 8), alAt(b, 8), map[any]any{})
-			}
-		}()
+		hpPre := xavA64HpPreMerge(alAt(a, 8), alAt(b, 8))
 		consts0 := func() any {
 			if alEq(alAt(a, 13), alAt(b, 13)) {
 				return alAt(a, 13)
@@ -2662,43 +2654,31 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 	}
 }
 
-// Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
-// whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
+// Write mask of `ins` for facts anchored on the current `x27` (`hp-pre`, `hp-cand`): a call may allocate or collect,
+// moving `x27` and `x26`, so `bl`/`blr` count as writing both.
 // local
-func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, wmask int64) XaiIntIntMap {
-	if (!((wmask & (xavBit(27) | xavBit(26))) == 0)) {
-		return map[any]any{}
+func xavA64HpWmask(ins []any, wmask int64) int64 {
+	if (alEq(alHead(ins), alSym("bl")) || alEq(alHead(ins), alSym("blr"))) {
+		return (wmask | (xavBit(27) | xavBit(26)))
 	} else {
-		op := alHead(ins)
-		hp0 := xavA64DelMaskLoop(hpPre, wmask, 0)
-		rd := func() any { if (pairp(alTail(ins)) && alTruthy(fixnump(xavI1(ins)))) { return xavI1(ins) }; return -1 }()
-		if ((rd < 0) || (rd >= 31)) {
-			return hp0
-		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) && (xavI2(ins) == 27)) {
-			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
-			if (d > 0) {
-				return alNarrow[XaiIntIntMap](alPut(hp0, rd, d))
-			} else {
-				return hp0
-			}
-		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) && alHas(hpPre, xavI2(ins))) {
-			b := alGet(hpPre, xavI2(ins))
-			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
-			if ((b > 0) && (d > 0)) {
-				return alNarrow[XaiIntIntMap](alPut(hp0, rd, alWrap((b + d))))
-			} else {
-				return alNarrow[XaiIntIntMap](alPut(hp0, rd, -1))
-			}
-		} else if ((alEq(op, alSym("add-r")) || alEq(op, alSym("add-ext"))) && (xavI2(ins) == 27)) {
-			rm := xavI3(ins)
-			if (alHas(consts, rm) && (alGet(consts, rm) > 0)) {
-				return alNarrow[XaiIntIntMap](alPut(hp0, rd, alGet(consts, rm)))
-			} else {
-				return alNarrow[XaiIntIntMap](alPut(hp0, rd, -1))
-			}
-		} else {
-			return hp0
-		}
+		return wmask
+	}
+}
+
+// Advance `hp-pre` (positive 8-byte-aligned deltas above `x27` and dynamic alignment mask `100`, xav-a64-hp-pre-step).
+// local
+func xavA64StepHpPre(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, ubnds XaiIntIntMap, um int64, wmask int64) XaiIntIntMap {
+	op := alHead(ins)
+	if ((alLen(hpPre) == 0) &&
+		(!(alEq(op, alSym("add-i")) ||
+			alEq(op, alSym("add-i12")) ||
+			alEq(op, alSym("add-r")) ||
+			alEq(op, alSym("add-ext")) ||
+			alEq(op, alSym("ubfm")) ||
+			(alEq(op, alSym("and-bm")) && alEqual(xavI3(ins), 61) && alEqual(xavI4(ins), 60))))) {
+		return hpPre
+	} else {
+		return xavA64HpPreStep(ins, hpPre, consts, ubnds, um, wmask)
 	}
 }
 
@@ -3432,7 +3412,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 			}()
 		},
 	)
-	eSt := func() any { if alTruthy(nonstGpr) { return "" }; return xavA64CheckStore(ins, st, strictP, fnName, idx, inPat) }()
+	eSt := func() any { if alTruthy(nonstGpr) { return "" }; return xavA64CheckStore(ins, st, strictP, fnName, idx, inPat, alAt(ctx, 10)) }()
 	if (!(alEqual(eSt, ""))) {
 		return nil, st, eSt
 	} else {
@@ -3528,19 +3508,10 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 					}
 				}()
 				nconsts1 := func() any { if (!(alHas(nconsts0, 101))) { return nconsts0 }; return xavA64InvalDiscConsts(nconsts0, ins, st, wmask, nsp) }()
-				nhpPre := func() any {
-					if ((alLen(alAt(st, 8)) == 0) &&
-						(!(alEq(op, alSym("add-i")) ||
-							alEq(op, alSym("add-i12")) ||
-							alEq(op, alSym("add-r")) ||
-							alEq(op, alSym("add-ext"))))) {
-						return alAt(st, 8)
-					} else {
-						return xavA64StepHpPre(ins, alAt(st, 8), alAt(st, 13), wmask)
-					}
-				}()
+				hwm := xavA64HpWmask(ins, wmask)
+				nhpPre := xavA64StepHpPre(ins, alAt(st, 8), alAt(st, 13), alAt(st, 6), alAt(st, 7), hwm)
 				keep := (wmask ^ 2147483647)
-				hpCand := func() any { if (!((wmask & (xavBit(27) | xavBit(26))) == 0)) { return 0 }; return (alAt(st, 9) & keep) }()
+				hpCand := func() any { if (!((hwm & (xavBit(27) | xavBit(26))) == 0)) { return 0 }; return (alAt(st, 9) & keep) }()
 				f0 := (alAt(st, 20) & func() any {
 					if (alTruthy(isCall) ||
 						((alEq(op, alSym("str-x")) ||
@@ -3957,6 +3928,25 @@ func xavA64RefineBranch(imap []any, s int64, e int64, st []any) ([]any, []any) {
 					return st, xavA64StPromoteCrec(st, r)
 				} else if (alEqual(cc, "cc") || alEqual(cc, "lo") || alEqual(cc, "b")) {
 					return xavA64StPromoteCrec(st, r), st
+				} else {
+					return st, st
+				}
+			} else if (alEq(op1, alSym("cmp-r")) &&
+				(xavI1(ins1) < 31) &&
+				(xavI2(ins1) < 31) &&
+				alHas(alAt(st, 13), xavI2(ins1))) {
+				r := xavI1(ins1)
+				k := alGet(alAt(st, 13), xavI2(ins1))
+				if ((k <= 0) || (k > 1073741824)) {
+					return st, st
+				} else if (alEqual(cc, "hi") || alEqual(cc, "a")) {
+					return st, xavA64StWithUbnd(st, r, alWrap((k + 1)))
+				} else if (alEqual(cc, "ls") || alEqual(cc, "be")) {
+					return xavA64StWithUbnd(st, r, alWrap((k + 1))), st
+				} else if (alEqual(cc, "cs") || alEqual(cc, "hs") || alEqual(cc, "ae")) {
+					return st, xavA64StWithUbnd(st, r, k)
+				} else if (alEqual(cc, "cc") || alEqual(cc, "lo") || alEqual(cc, "b")) {
+					return xavA64StWithUbnd(st, r, k), st
 				} else {
 					return st, st
 				}
@@ -4927,6 +4917,7 @@ func xavA64VerifyFn(fent []any, fnEntries XaiStrSet, strictP bool) (bool, string
 				map[any]any{},
 				nil,
 			},
+			map[any]any{},
 		},
 	)
 }
@@ -5000,6 +4991,7 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any, l
 		mvEn,
 		mvWr,
 		alAt(ctx, 9),
+		alHas(alAt(ctx, 10), fnName),
 	},
 )
 					ok1, msg1 := func() any { if alTruthy(ok) { return xavA64CspCheck(fent, imap, cfg, lmod) }; return alValues(ok, msg) }()
@@ -5136,7 +5128,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 					v2P := alEqual(nth(1, xavMirDumpRootOf(form, "a64")), 2)
 					rmvM, t2Pm := xavT2A64AirMaps(mirFns, lmod)
 					saInfo := xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod)
-					ctx := []any{am1, rmvM, cfgm, nil, mvSets, t2Pm, 1, nil, nil, saInfo}
+					ctx := []any{am1, rmvM, cfgm, nil, mvSets, t2Pm, 1, nil, nil, saInfo, xavT2RawMvSet(mirFns, lmod)}
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(
 	mirFns,
 	entries,

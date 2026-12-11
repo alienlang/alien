@@ -594,6 +594,51 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(!execRes.pending_fetches.some((u) => u.includes("evil.example")),
     `CSP 'self' must block cross-origin fetch, got: ${JSON.stringify(execRes.pending_fetches)}`);
 
+  // Regression: inline <script> past the 2,047-element DOM cap must still execute,
+  // while external/non-JS/skipped-subtree scripts past the cap stay ignored.
+  const lateHtml = `<!doctype html><html><body>` + `<p>x</p>`.repeat(2048) +
+    `<script>console.log("late-after-cap");</script>` +
+    `<script src="https://app.example/ext.js">console.log("bad-src");</script>` +
+    `<script type="application/json">console.log("bad-type");</script>` +
+    `<svg><script>console.log("bad-svg");</script></svg></body></html>`;
+  const lateRes = J.withStrings(
+    [lateHtml, "https://app.example/", "", "", "", "", "'self'"],
+    (h, u, st, ck, ev, fc, cs) => J.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]),
+  );
+  assert.ok(lateRes && lateRes.ok === true, "late-script page exec must succeed");
+  assert.equal(lateRes.scripts_ran, 1, `expected exactly 1 inline script past 2047-element cap, got: ${lateRes.scripts_ran}`);
+  assert.ok(Array.isArray(lateRes.logs) && lateRes.logs.includes("late-after-cap"),
+    `expected late inline script log, got: ${JSON.stringify(lateRes.logs)}`);
+  assert.ok(!lateRes.logs.includes("bad-src") && !lateRes.logs.includes("bad-type") && !lateRes.logs.includes("bad-svg"),
+    `non-executable scripts past cap must not run, got: ${JSON.stringify(lateRes.logs)}`);
+
+  // Pins for h5-scripts-go's legacy max_depth / max_nodes rules past the cap (boundaries == the legacy walk):
+  // depth 64 runs and 65 is skipped, the 50,000th counted node runs and the 50,001st is skipped, meta refresh is not
+  // counted, and other metas, scripts, style and title count once without descending.
+  const capDoc = (b) => `<!doctype html><html><body>${b}</body></html>`, capP = (n) => `<p>x</p>`.repeat(n);
+  const capS = (t) => `<script>console.log("${t}");</script>`, capM = (a) => `<meta ${a}>`.repeat(3);
+  for (const [want, capHtml] of [
+    [["pre61"], capDoc("<div>".repeat(61) + capS("pre61") + "</div>".repeat(61))],
+    [[], capDoc("<div>".repeat(62) + capS("pre62") + "</div>".repeat(62))],
+    [["d61"], capDoc(capP(2048) + "<div>".repeat(61) + capS("d61") + "</div>".repeat(61))],
+    [[], capDoc(capP(2048) + "<div>".repeat(62) + capS("d62") + "</div>".repeat(62))],
+    [["n24998"], capDoc(capP(24998) + capS("n24998"))],
+    [[], capDoc(capP(24999) + capS("n24999"))],
+    [["r24998"], capDoc(capP(24998) + capM(`http-equiv="refresh" content="0"`) + capS("r24998"))],
+    [["m24997"], capDoc(capP(24997) + capM(`name="x" content="y"`) + capS("m24997"))],
+    [[], capDoc(capP(24998) + capM(`name="x" content="y"`) + capS("m24998"))],
+    [["e1", "e2"], capDoc(capS("e1") + capS("e2") + capP(24998) + capS("x"))],
+    [["st"], capDoc("<style>a{}</style><style>b{}</style>" + capP(24997) + capS("st"))],
+    [["ti"], capDoc("<title>t</title><title>u</title>" + capP(24997) + capS("ti"))],
+  ]) {
+    const capRes = J.withStrings(
+      [capHtml, "https://app.example/", "", "", "", "", "'self'"],
+      (h, u, st, ck, ev, fc, cs) => J.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]),
+    );
+    assert.ok(capRes && capRes.ok === true, "past-cap boundary page exec must succeed");
+    assert.deepEqual(capRes.logs, want, `past-cap depth/max_nodes boundary: want ${JSON.stringify(want)}, got ${JSON.stringify(capRes.logs)}`);
+  }
+
   // DevTools REPL evaluation against saved state
   const stateJson = JSON.stringify(execRes.state || {});
   const replRes = J.withStrings(
@@ -663,6 +708,19 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(v15In && v15In.ok === true, "v15 input event must succeed");
   const v15R2 = J.withStrings(["last"], (s) => callV15(J.e.browser_js_realm_exec_v15, [...s]));
   assert.equal(v15R2.value, "i=|v=typed", `v15 realm_event must preserve input e.target.value, got ${v15R2.value}`);
+  // V17 canvas draw must respect tab-fuel fatigue latch (never execute after ERR_LIMIT_TAB_FUEL).
+  if (J.e.browser_js_canvas_draw_v17_json) {
+    let fatigued = false;
+    for (let i = 0; i < 64 && !fatigued; i++) {
+      const fr = J.withStrings(["while(1){}"], (s) => callV15(J.e.browser_js_realm_exec_v15, [...s]));
+      if (fr && fr.error && String(fr.error).includes("ERR_LIMIT_TAB_FUEL")) fatigued = true;
+    }
+    assert.ok(fatigued, "expected repeated infinite loops to latch ERR_LIMIT_TAB_FUEL");
+    const cFat = J.withStrings(["F 16 185 129 255; R 0 0 8 8"], (cmd) =>
+      callV15(J.e.browser_js_canvas_draw_v17_json, [1n, 1n, 8n, 8n, ...cmd]));
+    assert.equal(cFat.ok, false, "fatigued realm must reject browser_js_canvas_draw_v17_json");
+    assert.equal(cFat.error, "ERR_LIMIT_TAB_FUEL");
+  }
   J.e.browser_js_realm_reset_v15();
 }
 
@@ -798,11 +856,14 @@ async function v17ShellGuards() {
   const pOut = mod.localDevPointFromRect(600, 300, { left: 100, top: 20, width: 400, height: 200 }, 800, 400, 1);
   assert.equal(pOut.inside, false, "out-of-rect pointer must report inside=false");
   assert.equal(pOut.ix, 799); assert.equal(pOut.iy, 399);
+  assert.equal(mod.localDevPointFromRect(10, 10, { left: 10, top: 10, width: 0, height: 0 }, 100, 100).inside, false, "collapsed 0x0 rect must report inside=false");
   assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "/submit", true), true, "same-origin HTTPS relative submit allowed");
   assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "https://evil.example/steal", true), false, "cross-origin HTTPS submit blocked");
   assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "http://app.example/submit", true), false, "HTTP downgrade blocked");
   assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "/submit", false), false, "stale tuple mismatch blocked");
   const tok = { deadlineMs: 1000, navSeq: 3, inc: 2, consumed: false };
+  assert.equal(mod.v17CheckClickToken(tok, NaN, 3, 2), false, "NaN nowMs must fail closed without consuming token");
+  assert.equal(mod.v17CheckClickToken({ deadlineMs: NaN, navSeq: 3, inc: 2, consumed: false }, 900, 3, 2), false, "NaN deadlineMs must fail closed");
   assert.equal(mod.v17CheckClickToken(tok, 1001, 3, 2), false, "expired click token must fail");
   assert.equal(mod.v17CheckClickToken(tok, 900, 4, 2), false, "nav-mismatched click token must fail");
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), true, "fresh matching click token succeeds once");
@@ -854,6 +915,45 @@ async function v17ShellGuards() {
     assert.equal(Number(we.browser_web_scroll_rgba(0n, 320n, 180n, 16n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
     const m3 = meta();
     assert.ok(m3.content_rev > f0.content_rev, "form edit + repaint must advance content_rev so stale Find highlights hide");
+    // 3) V17-BUG-1: multi-char keyboard edits on password input maintain exact masked star count & redact plaintext
+    const pwHtml = alloc("<!doctype html><html><body><form action=\"https://v17.example/login\"><input id=\"pw\" type=\"password\" name=\"pw\"></form></body></html>");
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...pwHtml, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const keyCall = (k) => { const ka = alloc(k); const n = Number(we.browser_web_key_json(...ka, 0n, jp, 8192n)); return JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, n))); };
+    assert.equal(keyCall("Tab").ok, true);
+    const kp1 = keyCall("a"); assert.equal(kp1.ok, true); assert.equal(kp1.changed, true); assert.equal(kp1.value, "");
+    const kp2 = keyCall("b"); assert.equal(kp2.ok, true); assert.equal(kp2.changed, true); assert.equal(kp2.value, "");
+    const findStr = (q) => { const qa = alloc(q); const n = Number(we.browser_web_find_v12_json(...qa, jp, 8192n)); return JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, n))); };
+    assert.equal(findStr("**").count, 1, "two typed password chars must render two masked stars");
+    assert.equal(findStr("a").count, 0, "plaintext password char must never leak into rendered page");
+    const kp3 = keyCall("Backspace"); assert.equal(kp3.ok, true); assert.equal(kp3.changed, true); assert.equal(kp3.value, "");
+    assert.equal(findStr("**").count, 0, "backspace must reduce password mask from 2 stars to 1");
+    assert.equal(findStr("*").count, 1, "one masked star must remain after backspace");
+    // 4) V17-BUG-2: same-document V16/V17 apply_js_state_json must preserve root scroll offset across fence watermark update
+    const tallHtml = alloc("<!doctype html><html><body>" + "<p>line</p>".repeat(80) + "</body></html>");
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...tallHtml, 320n, 180n, 16n, 180n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const jsState = alloc(JSON.stringify({ state: {}, logs: [], click_keys: [], scripts_ran: 1, nav_seq: 1, realm_incarnation: 1, state_turn_id: 1 }));
+    const ajsN = Number(we.browser_web_apply_js_state_json(...jsState, jp, 8192n));
+    assert.equal(JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, ajsN))).ok, true);
+    assert.equal(Number(we.browser_web_scroll_root_rgba(999n, 0n, 320n, 180n, 16n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const fbAfterJs = new Uint8Array(320 * 180 * 4);
+    fbAfterJs.set(new Uint8Array(we.memory.buffer, fb, 320 * 180 * 4));
+    assert.equal(Number(we.browser_web_scroll_rgba(0n, 320n, 180n, 16n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const fbAtZero = new Uint8Array(we.memory.buffer, fb, 320 * 180 * 4);
+    let diffZero = false;
+    for (let i = 0; i < fbAfterJs.length; i++) { if (fbAfterJs[i] !== fbAtZero[i]) { diffZero = true; break; } }
+    assert.equal(diffZero, true, "same-document V16/V17 apply_js_state_json must not reset root scroll to 0");
+    // 5) Typed password state survives a same-document V16 JS state turn: masked stars stay and pwd-ephem still edits.
+    const pw2 = alloc("<!doctype html><html><body><form action=\"https://v17.example/login\"><input id=\"pw2\" type=\"password\" name=\"pw2\"></form></body></html>");
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...pw2, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    assert.equal(keyCall("Tab").ok, true); assert.equal(keyCall("x").changed, true); assert.equal(keyCall("y").changed, true);
+    assert.equal(findStr("**").count, 1, "two typed password chars render two masked stars before the JS turn");
+    const pwJs = alloc(JSON.stringify({ state: {}, logs: [], click_keys: [], scripts_ran: 1, nav_seq: 1, realm_incarnation: 1, state_turn_id: 2 }));
+    const pwAj = Number(we.browser_web_apply_js_state_json(...pwJs, jp, 8192n));
+    assert.equal(JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, pwAj))).ok, true);
+    assert.equal(findStr("**").count, 1, "same-document JS state turn must keep the masked stars");
+    const pwBs = keyCall("Backspace");
+    assert.equal(pwBs.changed, true, "same-document JS state turn must keep tuple-bound pwd-ephem editable");
+    assert.equal(findStr("**").count, 0); assert.equal(findStr("*").count, 1);
   } else {
     console.log("[SKIP] browser_demo proxy race: v17ShellGuards live Wasm scroll->tap/find checks (ALIEN_WEB_WASM not set)");
   }

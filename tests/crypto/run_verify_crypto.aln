@@ -333,6 +333,12 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((equal name "mldsa65_leaf_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
+      ((equal name "acr_tls_sansio_test.aln")
+       (let ((base (list "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ACR_TLS_SANSIO_TESTS_PASSED")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ACR_TLS_SANSIO_TESTS_PASSED")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ACR_TLS_SANSIO_TESTS_PASSED"))))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
