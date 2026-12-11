@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2408,64 +2408,137 @@ function xaBeA64R5LocalPeepSelftest() {
   const wide = reverse(nth(0n, xaBeA64InitNilSlots(0n, 10n, [null, null, null])));
   const wideEdge = reverse(nth(0n, xaBeA64InitNilSlots(119n, 127n, [null, null, null])));
   return (
-    al_equal(xaBeA64PeepRotateLoops(loopIr, null), loopOut) &&
-    (
-      al_equal(xaBeA64PeepRotateLoops(noRotate, null), noRotate) &&
-      (
-        al_equal(xaBeA64PeepBranchSelect(
-          [sym("bcond"), "eq", 12n],
-          [[sym("add-i"), 0n, 1n, 1n], [sym("lbl"), 12n]],
-          12n
-        ), [sym("csinc"), 0n, 0n, 1n, "eq"]) &&
-        (
-          al_equal(xaBeA64PeepBranchSelect(
-            [sym("bcond"), "ne", 12n],
-            [[sym("movn"), 2n, 0n, 0n], [sym("lbl"), 12n]],
-            12n
-          ), [sym("csinv"), 2n, 2n, 31n, "ne"]) &&
-          (
-            al_bool((xaBeA64PeepBranchSelect(
+    al_equal(xaBeA64PeepRotateLoops(loopIr, null), loopOut)
+      ? (
+        al_equal(xaBeA64PeepRotateLoops(noRotate, null), noRotate)
+          ? (
+            al_equal(xaBeA64PeepBranchSelect(
               [sym("bcond"), "eq", 12n],
-              [[sym("mov-rr"), 0n, 31n], [sym("lbl"), 12n]],
+              [[sym("add-i"), 0n, 1n, 1n], [sym("lbl"), 12n]],
               12n
-            ) === null)) &&
-            (
-              al_bool((xaBeA64PeepBranchSelect(
-                [sym("bcond"), "eq", 12n],
-                [[sym("lbl"), 11n], [sym("mov-rr"), 0n, 1n], [sym("lbl"), 12n]],
-                12n
-              ) === null)) &&
-              (
-                al_equal(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, 0n), [sym("str-rx"), 14n, 8n, 12n, 1n]) &&
-                (
-                  al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldr-rx"), 8n, 9n, 12n, 0n], mem, 0n) === null)) &&
-                  (
-                    al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldr-rx"), 14n, 9n, 13n, 0n], mem, 0n) === null)) &&
-                    (
-                      al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, xaBeA64PeepGbit(13n)) === null)) &&
-                      (
-                        al_equal(xaBeA64PeepFinalReloads(storeIr, -64n, null), storeOut) &&
-                        (
-                          al_equal(xaBeA64PeepFinalReloads(storeIr, -8n, null), storeIr) &&
-                          (
-                            al_equal(wide, [
-                              [sym("stur-x"), 16n, 29n, -16n],
-                              [sym("v-dup-gpr"), sym("d2"), 31n, 16n],
-                              [sym("stp-q-off"), 31n, 31n, 29n, -3n],
-                              [sym("stp-q-off"), 31n, 31n, 29n, -5n],
-                              [sym("stur-x"), 16n, 29n, -88n]
-                            ]) &&
-                            al_equal(wideEdge, [
-                              [sym("v-dup-gpr"), sym("d2"), 31n, 16n],
-                              [sym("stp-q-off"), 31n, 31n, 29n, -62n],
-                              [sym("stp-q-off"), 31n, 31n, 29n, -64n]
-                            ])
+            ), [sym("csinc"), 0n, 0n, 1n, "eq"])
+              ? (
+                al_equal(xaBeA64PeepBranchSelect(
+                  [sym("bcond"), "ne", 12n],
+                  [[sym("movn"), 2n, 0n, 0n], [sym("lbl"), 12n]],
+                  12n
+                ), [sym("csinv"), 2n, 2n, 31n, "ne"])
+                  ? (
+                    (xaBeA64PeepBranchSelect(
+                      [sym("bcond"), "eq", 12n],
+                      [[sym("mov-rr"), 0n, 31n], [sym("lbl"), 12n]],
+                      12n
+                    ) === null)
+                      ? (
+                        (xaBeA64PeepBranchSelect(
+                          [sym("bcond"), "eq", 12n],
+                          [[sym("lbl"), 11n], [sym("mov-rr"), 0n, 1n], [sym("lbl"), 12n]],
+                          12n
+                        ) === null)
+                          ? (
+                            al_equal(xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, 0n), [sym("str-rx"), 14n, 8n, 12n, 1n])
+                              ? (
+                                (xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldr-rx"), 8n, 9n, 12n, 0n], mem, 0n) === null)
+                                  ? (
+                                    (xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldr-rx"), 14n, 9n, 13n, 0n], mem, 0n) === null)
+                                      ? (
+                                        (xaBeA64PeepBwdFoldAddrMiddle(adr, mid, mem, xaBeA64PeepGbit(13n)) === null)
+                                          ? (
+                                            al_equal(xaBeA64PeepFinalReloads(storeIr, -64n, null), storeOut)
+                                              ? (
+                                                al_equal(xaBeA64PeepFinalReloads(storeIr, -8n, null), storeIr)
+                                                  ? (
+                                                    al_equal(wide, [
+                                                      [sym("stur-x"), 16n, 29n, -16n],
+                                                      [sym("v-dup-gpr"), sym("d2"), 31n, 16n],
+                                                      [sym("stp-q-off"), 31n, 31n, 29n, -3n],
+                                                      [sym("stp-q-off"), 31n, 31n, 29n, -5n],
+                                                      [sym("stur-x"), 16n, 29n, -88n]
+                                                    ])
+                                                      ? (
+                                                        al_equal(wideEdge, [
+                                                          [sym("v-dup-gpr"), sym("d2"), 31n, 16n],
+                                                          [sym("stp-q-off"), 31n, 31n, 29n, -62n],
+                                                          [sym("stp-q-off"), 31n, 31n, 29n, -64n]
+                                                        ])
+                                                          ? xaBeA64CspOwnPeepSelftest()
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
                           )
-                        )
+                          : null
                       )
-                    )
+                      : null
                   )
-                )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Verify csp-v1 owner tracking across diamond csel/csneg and fused tbnz, plus fpd/x17 cold-safepoint save preservation. */
+function xaBeA64CspOwnPeepSelftest() {
+  const o7 = [7n, 1n, null];
+  const o8 = [8n, 0n, null];
+  const o9 = [9n, 0n, null];
+  const o12a = [12n, 0n, null];
+  const o12b = [12n, 3n, null];
+  const o12c = [12n, 4n, null];
+  const o16 = [16n, 0n, null];
+  const iMovz = [sym("movz"), 21n, 8192n, 1n];
+  const iLdur = [sym("ldur-x"), 0n, 19n, 6n];
+  const cselIn = [
+    [sym("bcond"), "gt", 10n],
+    [sym("mov-rr"), 21n, 1n],
+    [sym("b"), 11n],
+    [sym("lbl"), 10n],
+    iMovz,
+    [sym("lbl"), 11n],
+    iLdur
+  ];
+  const cselOin = [o7, o7, o7, o8, o8, o9, o9];
+  const cselOut = [iMovz, [sym("csel"), 21n, 21n, 1n, "gt"], iLdur];
+  const cselOout = xaBeA64OwnStep(cselIn, cselOin, cselOut);
+  const csnegOout = xaBeA64OwnStep(cselIn, cselOin, [iMovz, [sym("csneg"), 21n, 21n, 21n, "le"], iLdur]);
+  const iBl = [sym("bl"), "xfn_1"];
+  const iLbl16 = [sym("lbl"), 20n];
+  const brIn = [iBl, [sym("tst-bm"), 0n, 54n, 0n], [sym("bcond"), "ne", 21n], iLbl16];
+  const brOin = [o12a, o12b, o12c, o16];
+  const brOout = xaBeA64OwnStep(brIn, brOin, [iBl, [sym("tbnz"), 0n, 10n, 21n], iLbl16]);
+  const swOout = xaBeA64OwnStep(brIn, brOin, [iBl, [sym("cmp-i"), 0n, 7n], [sym("cbnz"), 0n, 21n], iLbl16]);
+  const cm = [cons(10n, 3n), cons(12n, 3n)];
+  const fpd8 = xaBeA64PeepGbit(8n);
+  return (
+    al_equal(nth(1n, cselOout), o8) &&
+    (
+      al_equal(nth(1n, csnegOout), o8) &&
+      (
+        al_equal(nth(1n, brOout), o12c) &&
+        (
+          al_bool((nth(2n, swOout) === null)) &&
+          (
+            al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 17n, 0n], cm, 0n), [sym("str-x"), 10n, 17n, 0n]) &&
+            (
+              al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 8n, 0n], cm, fpd8), [sym("str-x"), 10n, 8n, 0n]) &&
+              (
+                al_equal(xaBeA64PeepCopyPropFpd([sym("stp-off"), 10n, 12n, 8n, -2n], cm, fpd8), [sym("stp-off"), 10n, 12n, 8n, -2n]) &&
+                al_equal(xaBeA64PeepCopyPropFpd([sym("str-x"), 10n, 5n, 0n], cm, fpd8), [sym("str-x"), 3n, 5n, 0n])
               )
             )
           )

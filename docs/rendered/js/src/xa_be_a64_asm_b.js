@@ -1968,7 +1968,7 @@ function xaBeA64PeepRunR6(xs, cfg, safeSlotMin, fpdEnv, fpd, copyM, andM, slotM0
     return xaBeA64PeepRunR6(xs, xaBeA64PeepCfgUpgrade(xs, cfg), safeSlotMin, fpdEnv, fpd, copyM, andM, slotM0, qslotM0, extM, kt, cmpSig, mvclrP, edgeM, acc);
   } else {
     const ins0 = head(xs);
-    const ins = ((copyM === null) ? ins0 : xaBeA64PeepCopyProp(ins0, copyM));
+    const ins = ((copyM === null) ? ins0 : xaBeA64PeepCopyPropFpd(ins0, copyM, fpd));
     const r1 = tail(xs);
     const op = head(ins);
     const fpdHit = ((!(fpd === 0n)) ? xaBeA64PeepFpdStoreHitP(ins, fpd) : null);
