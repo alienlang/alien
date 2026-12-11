@@ -840,6 +840,33 @@
          (match oob ((res/Err m) (equal m "png: invalid destination scanline span")) ((res/Ok _) nil))
          (match bad-ft ((res/Err m) (equal m "png: invalid scanline filter type")) ((res/Ok _) nil)))))
 
+;; Fills 100,000-byte wide row with a non-trivial gradient for >64 KiB tiled/scalar adaptive PNG encode test.
+(def- fill-wide-row! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (fill-wide-row! (fx+ i 1) n (u8-vec-set buf i (fxand (fx+ (fx* i 7) (fxshr i 5)) 255)))))
+
+;; Verifies wide single-row PNG (> 64 KiB row) exercises bounded <= 64 KiB zero/cost scratch for adaptive and avg modes.
+(def- test-wide-row-64k () -> bool
+  (let* ((w 100000)
+         ((px !u8-vec) (fill-wide-row! 0 w (u8-vec-make w 0)))
+         (lim (img/image-limits w 1 w (fx* w 4))))
+    (match (img/image-make w 1 1 8 px)
+      ((res/Err _) nil)
+      ((res/Ok im)
+       (and (match (png/png-encode-opts im 1 'adaptive)
+              ((res/Err _) nil)
+              ((res/Ok s)
+               (match (png/png-decode-image-opts s lim)
+                 ((res/Ok d) (img/image-equal? im d))
+                 ((res/Err _) nil))))
+            (match (png/png-encode-opts im 1 'avg)
+              ((res/Err _) nil)
+              ((res/Ok s)
+               (match (png/png-decode-image-opts s lim)
+                 ((res/Ok d) (img/image-equal? im d))
+                 ((res/Err _) nil)))))))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -853,4 +880,5 @@
     ((not (test-enc-filter-oracle)) "FAIL: test-enc-filter-oracle")
     ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")
     ((not (test-w4b-unfilter-u8)) "FAIL: test-w4b-unfilter-u8")
+    ((not (test-wide-row-64k)) "FAIL: test-wide-row-64k")
     (t "ALL_TESTS_PASSED")))
