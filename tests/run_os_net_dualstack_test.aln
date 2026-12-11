@@ -443,13 +443,101 @@
       (ck "D5: upper-domain bounds (65535/65536, 256/32) & V6_5/V6_6 argument-substitute mutant-kills"
           (and ub-ok mut-ok)))))
 
-;; CLI entrypoint: run all 5 dual-stack sections and exit 0 iff every check passes.
+;; Verify R314 security regressions: fence updates v6-facts (blocks NDP TX), gateway IP spoof drops
+;; on IPv4 (unresolved ARP) & IPv6 (non-gw MAC), zero-v6-ifc PUBLIC deny, p2p WWAN row & martian gw6.
+(def- test-d6-adversarial-regressions () -> (list (pair str bool))
+  (let* ((fx (mk-dualstack-fixture))
+         (d0 (at fx 0))
+         (own4 (at fx 3)) (gw4 (at fx 4))
+         (own-hw (at fx 5)) (v6f (at fx 6))
+         (own6 (ip6/linkfactsv6-ipv6 v6f))
+         (lan-mac (l2/l2l3-mac-bytes 82 84 0 0 0 50))
+         (gw-mac (l2/l2l3-mac-bytes 82 84 0 0 0 1))
+         ;; 1. Interface fence MUST update v6-facts (link-up=nil, new epoch) so NDP TX is refused!
+         (d-fenced (ds/os-net-ds-on-ifc-fence d0 1010))
+         (v6f-fenced (ds/dualstackstate-v6-facts d-fenced))
+         (peer6 (mk-v6 64768 1 0 0 0 0 0 77))
+         (sol-after-fence (if (null v6f-fenced)
+                            (cons nil (ds/dualstackstate-ndp d-fenced))
+                            (ip6/os-net-ndp-try-solicit v6f-fenced (ds/dualstackstate-ndp d-fenced) peer6 1011)))
+         (fence-v6-ok (and (not (null v6f-fenced))
+                           (not (ip6/linkfactsv6-link-up v6f-fenced))
+                           (fx= (ip6/linkfactsv6-ifc-epoch v6f-fenced) 2)
+                           (null (car sol-after-fence))
+                           (fx= (ip6/ndpcache-ifc-epoch (cdr sol-after-fence)) 2)))
+         ;; 2. IPv4 gateway IP spoof while gateway ARP MAC is unresolved (gw-mac == "") MUST drop (0)!
+         (z-v4-gw-unres (rt/os-net-v4-ingress-zone gw4 lan-mac own4 24 gw4 ""))
+         ;; 3. IPv6 on-link gateway IP spoof from non-gateway MAC (and unresolved NDP) MUST drop (0)!
+         (gw6-ula (mk-v6 64768 1 0 0 0 0 0 1))
+         (v6f-ula-gw (ip6/make-linkfactsv6 1 1 t nil own-hw own6 64 gw6-ula
+                                           (ip6/linkfactsv6-link-local-ipv6 v6f) 1500))
+         (d-ula-unres (ds/os-net-ds-with-v6-facts d0 v6f-ula-gw))
+         (l3-gw-sp (res/ok-val (ip6/os-net-ipv6-build gw6-ula own6 6 64 "01234567890123456789")))
+         (fr-gw-sp (res/ok-val (l2/l2l3-eth-build-padded own-hw lan-mac (l2/ETH-TYPE-IPV6) l3-gw-sp)))
+         (rx-v6-gw-unres (ds/os-net-ds-on-rx-frame d-ula-unres (abi/FrameRxDone 1 1 1 fr-gw-sp) 1020))
+         (ndp-p (cdr (ip6/os-net-ndp-cache-note-pending (ds/dualstackstate-ndp d-ula-unres) gw6-ula 1021)))
+         (na-gw (mk-na-l3 gw6-ula own6 255 (ip6/NDP-FLAG-SOLICITED) gw6-ula gw-mac))
+         (ndp-gw (match (ip6/os-net-ipv6-handle-eth-frame v6f-ula-gw ndp-p gw-mac na-gw 1022)
+                   ((ip6/Ipv6RxNdpNaResolved _ _ n2) n2) (_ ndp-p)))
+         (d-ula-res (ds/make-dualstackstate
+                      (ds/dualstackstate-broker d-ula-unres) (ds/dualstackstate-link d-ula-unres)
+                      (ds/dualstackstate-arp d-ula-unres) (ds/dualstackstate-icmp-rate d-ula-unres)
+                      (ds/dualstackstate-gw-v4 d-ula-unres) v6f-ula-gw ndp-gw
+                      (ds/dualstackstate-tcp-clients d-ula-unres) (ds/dualstackstate-tcp-srv d-ula-unres)
+                      (ds/dualstackstate-loopback d-ula-unres) (ds/dualstackstate-next-ip-id d-ula-unres)
+                      (ds/dualstackstate-ifc-fsm d-ula-unres) (ds/dualstackstate-tuple-tbl d-ula-unres)))
+         (rx-v6-gw-badmac (ds/os-net-ds-on-rx-frame d-ula-res (abi/FrameRxDone 1 2 1 fr-gw-sp) 1023))
+         (fr-gw-ok (res/ok-val (l2/l2l3-eth-build-padded own-hw gw-mac (l2/ETH-TYPE-IPV6) l3-gw-sp)))
+         (rx-v6-gw-ok (ds/os-net-ds-on-rx-frame d-ula-res (abi/FrameRxDone 1 3 1 fr-gw-ok) 1024))
+         ;; 4. Zero has_v6=1 interfaces must NOT classify PUBLIC IPv6 as ZONE-PUBLIC (3)!
+         (pub6 (mk-v6 9734 18176 0 0 0 0 0 1))
+         (row-v4only (v6rt/make-v6ifcrow 1 t nil "" "" 0 ""))
+         (z-no-v6 (v6rt/v6-route-scan-ifcs pub6 3 (list row-v4only)))
+         (z-empty (v6rt/v6-route-scan-ifcs pub6 3 nil))
+         ;; 5. Unassigned p2p WWAN row must NOT deny sibling wired IPv6 interface; assigned WWAN routes PUBLIC!
+         (row-wwan-unassigned (v6rt/make-v6ifcrow 2 t t "" "" 0 ""))
+         (row-wired (v6rt/make-v6ifcrow 1 t t own6 (ip6/linkfactsv6-link-local-ipv6 v6f) 64
+                                        (ip6/linkfactsv6-gateway-ipv6 v6f)))
+         (z-sibling-ok (v6rt/v6-route-scan-ifcs peer6 2 (list row-wwan-unassigned row-wired)))
+         (wwan-own6 (mk-v6 8193 3513 0 0 0 0 0 5))
+         (row-wwan-up (v6rt/make-v6ifcrow 2 t t wwan-own6 "" 0 ""))
+         (z-wwan-pub (v6rt/v6-route-scan-ifcs pub6 3 (list row-wwan-up)))
+         (z-wwan-own (v6rt/v6-route-scan-ifcs wwan-own6 3 (list row-wwan-up)))
+         ;; R593: an assigned p2p WWAN row whose interface is DOWN must not route PUBLIC.
+         (z-wwan-down (v6rt/v6-route-scan-ifcs pub6 3 (list (v6rt/make-v6ifcrow 2 nil t wwan-own6 "" 0 ""))))
+         ;; 6. select-native-route-v6 MUST reject martian IPv6 gateways (::1, ::ffff:0:0/96, 64:ff9b::/96)!
+         (gw-lo6 (mk-v6 0 0 0 0 0 0 0 1))
+         (gw-map6 (mk-v6 0 0 0 0 0 65535 49320 257))
+         (gw-nat64 (mk-v6 100 65435 0 0 0 0 23992 55330))
+         (ifc-lo-gw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t own4 24 1500 t own6 64 (ip6/linkfactsv6-link-local-ipv6 v6f) gw-lo6)))
+         (ifc-map-gw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t own4 24 1500 t own6 64 (ip6/linkfactsv6-link-local-ipv6 v6f) gw-map6)))
+         (ifc-n64-gw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t own4 24 1500 t own6 64 (ip6/linkfactsv6-link-local-ipv6 v6f) gw-nat64)))
+         (rt-lo-gw (rt/os-net-select-native-route-v6 (list 1) ifc-lo-gw pub6))
+         (rt-map-gw (rt/os-net-select-native-route-v6 (list 1) ifc-map-gw pub6))
+         (rt-n64-gw (rt/os-net-select-native-route-v6 (list 1) ifc-n64-gw pub6)))
+    (list
+      (ck "D6: interface fence updates v6-facts (link-up=nil, epoch+1) & blocks post-fence NDP TX" fence-v6-ok)
+      (ck "D6: IPv4 gateway IP spoof dropped when gateway ARP MAC is unresolved" (fx= z-v4-gw-unres 0))
+      (ck "D6: IPv6 on-link gateway IP spoof dropped from non-gw MAC & unresolved NDP, accepted from gw MAC"
+          (and (equal (ds/dsrxout-kind rx-v6-gw-unres) "drop")
+               (equal (ds/dsrxout-kind rx-v6-gw-badmac) "drop")
+               (equal (ds/dsrxout-kind rx-v6-gw-ok) "tcp6")
+               (fx= (ds/dsrxout-ingress-zone rx-v6-gw-ok) 2)))
+      (ck "D6: zero has_v6=1 interfaces fail closed DENY (0) on PUBLIC IPv6"
+          (and (fx= z-no-v6 0) (fx= z-empty 0)))
+      (ck "D6: p2p WWAN row isolates unassigned sibling, routes PUBLIC (3) & denies own /128 (0)"
+          (and (fx= z-sibling-ok 2) (fx= z-wwan-pub 3) (fx= z-wwan-own 0) (fx= z-wwan-down 0)))
+      (ck "D6: native IPv6 route selection rejects ::1, ::ffff:0:0/96 & 64:ff9b::/96 gateways"
+          (and (null rt-lo-gw) (null rt-map-gw) (null rt-n64-gw))))))
+
+;; CLI entrypoint: run all 6 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io
   (let* ((rs (list (section "D1: dual-stack orchestrator & live TCP loopback E2E" (test-d1-dualstack-e2e))
                    (section "D2: exact per-case single-point normalization observations" (test-d2-single-point-normalization))
                    (section "D3: certified off-link IPv4 gateway & 3-case ingress rule" (test-d3-v4-gateway-and-ingress))
                    (section "D4: pending-only NA, PTB/RA/Redirect refusal & 1,280 B PMTU floor" (test-d4-ndp-ptb-and-pmtu))
-                   (section "D5: V6_1..V6_6 wrapper-to-root refinement & mutant-kills" (test-d5-v6-refinement-and-mutants))))
+                   (section "D5: V6_1..V6_6 wrapper-to-root refinement & mutant-kills" (test-d5-v6-refinement-and-mutants))
+                   (section "D6: R314 adversarial dual-stack & IPv6 route regressions" (test-d6-adversarial-regressions))))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== os_net_dualstack test: " (str tot) " checks, " (str fails) " failed ==="))

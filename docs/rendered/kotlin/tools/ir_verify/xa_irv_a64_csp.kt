@@ -3935,7 +3935,8 @@ private fun xavA64CspMidRen(st: List<Any?>, v: List<Any?>, j: Long, bid: Long, a
     }
 }
 
-// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+// `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 private fun xavA64CspRunBlk(v: List<Any?>, j: Long, e: Long, st: List<Any?>, cx: List<Any?>, ax: List<Any?>, bstart: Map<Any?, Any?>, s: Long): List<Any?> {
     if (j >= e) {
         return st
@@ -3944,12 +3945,10 @@ private fun xavA64CspRunBlk(v: List<Any?>, j: Long, e: Long, st: List<Any?>, cx:
         val ins = v[j.toInt()]
         if (bid >= 0L && ins.first == "csneg") {
             val st1 = xavA64CspStep(st, ins, j, cx)
-            val st2 = xavA64CspRenameChain(
-                st1,
-                xavA64CspEdgeRen(ax, ax[2][(j - 1L).toInt()], bid, ax[2][j.toInt()]),
-                ax[8]
-            )
-            return xavA64CspRunBlk(v, j + 1L, e, st2, cx, ax, bstart, s)
+            val ch = xavA64CspEdgeRen(ax, ax[2][(j - 1L).toInt()], bid, ax[2][j.toInt()])
+            val st2 = xavA64CspRenameChain(st1, ch, ax[8])
+            val st3 = if (pairp(ch)) xavA64CspBadSelClobIns(st1, st2, v[(j - 1L).toInt()], ch, ax[8]) else st2
+            return xavA64CspRunBlk(v, j + 1L, e, st3, cx, ax, bstart, s)
         } else {
             val st1 = if (bid >= 0L) xavA64CspMidRen(st, v, j, bid, ax) else st
             return xavA64CspRunBlk(v, j + 1L, e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)

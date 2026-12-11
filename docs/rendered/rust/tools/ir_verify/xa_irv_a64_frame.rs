@@ -1059,7 +1059,7 @@ pub fn xav_a64_cd_stp_pre_p(ins: Vec<Val>) -> bool {
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 /// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-pub fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: String, idx: i64, in_pat: bool) -> String {
+pub fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: String, idx: i64, in_pat: bool, raw_mv_p: bool) -> String {
     let op = head(ins);
     let __xar_case_k = op;
     if __xar_case_k == sym("movz") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("lbl") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("cset") || __xar_case_k == sym("movk") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") {
@@ -1133,6 +1133,8 @@ pub fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name:
                     let ehi = al_wrap((boff + hi));
                     if ((!(base == 28)) && (elo < 232) && (ehi > 216)) {
                         concat(fn_name, "@", idx.to_string(), ": forbidden MV count/marker store through non-x28 TC copy [x28 + ", elo.to_string(), "]")
+                    } else if (al_truthy(&(raw_mv_p)) && (!(base == 28)) && (elo < 264) && (ehi > 216)) {
+                        concat(fn_name, "@", idx.to_string(), ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + ", elo.to_string(), "]")
                     } else if ((elo < 232) && (ehi > 216) && (!(al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))))) {
                         concat(fn_name, "@", idx.to_string(), ": forbidden non-qword-GPR store to MV count/marker [x28 + ", elo.to_string(), "]")
                     } else if (!(al_truthy(&(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))))) {

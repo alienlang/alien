@@ -124,7 +124,29 @@
     (let* ((x (at v i)) (ang (f64* w (i2f i))))
       (dft-mag2-loop v (fx+ i 1) n w (f64+ re (f64* x (mp/cos ang))) (f64- im (f64* x (mp/sin ang)))))))
 
-;; Test procedural HRIR ITD/ILD, custom loader bounds rejection, and game spatial cue mapping.
+;; Sum all samples of `v` for DC-gain verification.
+(def- sum-f64-vec ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f64-vec v (fx+ i 1) n (f64+ acc (at v i)))))
+
+;; Absolute value in f64.
+(def- fabs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when `x` is finite.
+(def- fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; Verify unit impulse at tap 32 preserves unity DC gain (`|sum(h) - 1.0| < 1e-3`) under resampling `src-sr -> dst-sr`.
+(def- check-hrir-resamp-dc ((src-sr i64) (dst-sr i64)) -> bool
+  (let* ((imp (f64-vec-set (f64-vec-make 128 0.0) 32 1.0))
+         (prep (hs/validate-prepare-hrir imp imp src-sr dst-sr 2)))
+    (match prep
+      ((res/Err _) nil)
+      ((res/Ok ph)
+       (let ((dc-l (sum-f64-vec (hs/preparedhrir-left ph) 0 256 0.0))
+             (dc-r (sum-f64-vec (hs/preparedhrir-right ph) 0 256 0.0)))
+         (and (f64< (fabs64 (f64- dc-l 1.0)) 1.0e-3)
+              (f64< (fabs64 (f64- dc-r 1.0)) 1.0e-3)))))))
+
+;; Test procedural HRIR ITD/ILD, custom loader bounds rejection, DC-gain resampling, and game spatial cue mapping.
 (def- test-hrir-and-game-bridge () -> i64 !io
   (let* ((p-left (res/ok-val (hs/synth-hrir 90.0 0.0 1.5 48000 128)))
          (p-right (res/ok-val (hs/synth-hrir -90.0 0.0 1.5 48000 128)))
@@ -149,16 +171,39 @@
          (bad-l1 (f64-vec-make 128 1.0))
          (r-l1 (hs/validate-prepare-hrir bad-l1 good-z 48000 48000 1))
          (_5 (need (not (res/ok-p r-l1)) "HRIR L1 > 64.0 must be rejected"))
+         ;; H2: Impulse-response resampling preserves unity DC gain (< 1e-3) across all 4 rate pairs
+         (_5a (need (check-hrir-resamp-dc 44100 48000) "HRIR resample 44100->48000 DC gain mismatch"))
+         (_5b (need (check-hrir-resamp-dc 48000 44100) "HRIR resample 48000->44100 DC gain mismatch"))
+         (_5c (need (check-hrir-resamp-dc 96000 48000) "HRIR resample 96000->48000 DC gain mismatch"))
+         (_5d (need (check-hrir-resamp-dc 24000 48000) "HRIR resample 24000->48000 DC gain mismatch"))
          ;; Default 24-dir atlas builds cleanly with exact 24 * 1 * 528 floats
          (at24 (hs/build-default-hrtf-atlas 48000 1))
          (_6 (need (res/ok-p at24) "default 24-dir atlas build failed"))
          (_7 (need (fx= (len (res/ok-val at24)) (fx* 24 528)) "default 24-dir atlas length mismatch"))
-         ;; Opt-in game spatial cue bridge check
+         ;; Opt-in game spatial cue bridge check + H6 NaN/Inf/1e200/1e25 hardening
          (cue (gsp/make-spatial-cue 1 -3.0 0.0 0.0 0.0 0.0 0.0 0.0 24))
          (ev (gsp/spatial-cue-dir-event cue 64))
-         (_8 (need (fx= (sc/event-kind ev) (sc/EV-PARAM)) "spatial-cue-dir-event must emit EV_PARAM")))
+         (_8 (need (fx= (sc/event-kind ev) (sc/EV-PARAM)) "spatial-cue-dir-event must emit EV_PARAM"))
+         (nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (c-nan (gsp/make-spatial-cue 1 nan 1.0 0.0 0.0 0.0 0.0 0.0 24))
+         (c-inf (gsp/make-spatial-cue 1 pinf ninf 0.0 0.0 0.0 0.0 pinf 24))
+         (c-big (gsp/make-spatial-cue 1 1.0e200 1.0e200 0.0 0.0 0.0 0.0 0.0 24))
+         (i-huge (gsp/az-deg-to-ring-idx 1.0e25 24))
+         (i-nhuge (gsp/az-deg-to-ring-idx -1.0e25 24))
+         (_9 (need (and (fin64? (gsp/spatialcue-az-deg c-nan)) (fin64? (gsp/spatialcue-el-deg c-nan))
+                        (fin64? (gsp/spatialcue-dist-m c-nan)) (fin64? (gsp/spatialcue-gain c-nan))
+                        (fin64? (gsp/spatialcue-az-deg c-inf)) (fin64? (gsp/spatialcue-el-deg c-inf))
+                        (fin64? (gsp/spatialcue-dist-m c-inf)) (fin64? (gsp/spatialcue-gain c-inf))
+                        (fin64? (gsp/spatialcue-az-deg c-big)) (fin64? (gsp/spatialcue-el-deg c-big))
+                        (fin64? (gsp/spatialcue-dist-m c-big)) (fin64? (gsp/spatialcue-gain c-big))
+                        (f64< (fabs64 (f64- (gsp/spatialcue-az-deg c-big) 45.0)) 1.0e-6)
+                        (fx>= i-huge 0) (fx< i-huge 24)
+                        (fx>= i-nhuge 0) (fx< i-nhuge 24))
+                   "game.sfx_spatial NaN/Inf/1e200/1e25 coordinate & angle wrap hardening failed")))
     (print (cat "  [OK] hrtf_synth + game.sfx_spatial: ITD(+90=" (str pl-l) "<" (str pl-r)
-                ", -90=" (str pr-r) "<" (str pr-l) "), ILD>6dB, peak/L1 fail-closed rejected"))
+                ", -90=" (str pr-r) "<" (str pr-l) "), ILD>6dB, 4x DC-gain resamp, NaN/Inf/1e200/1e25 OK"))
     0))
 
 ;; Write a list of f64 values as a C float array literal file `path` with name `arr-name`.

@@ -3485,7 +3485,8 @@ private func xavA64CspMidRen(_ st: [Any], _ v: [Any], _ j: Int64, _ bid: Int64, 
     }
 }
 
-/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+/// `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 private func xavA64CspRunBlk(_ v: [Any], _ j: Int64, _ e: Int64, _ st: [Any], _ cx: [Any], _ ax: [Any], _ bstart: [AnyHashable: Any], _ s: Int64) -> [Any] {
     if j >= e {
         return st
@@ -3494,8 +3495,10 @@ private func xavA64CspRunBlk(_ v: [Any], _ j: Int64, _ e: Int64, _ st: [Any], _ 
         let ins = v[j]
         if (bid >= 0 && ins.0 == "csneg") {
             let st1 = xavA64CspStep(st, ins, j, cx)
-            let st2 = xavA64CspRenameChain(st1, xavA64CspEdgeRen(ax, ax[2][j - 1], bid, ax[2][j]), ax[8])
-            return xavA64CspRunBlk(v, j + 1, e, st2, cx, ax, bstart, s)
+            let ch = xavA64CspEdgeRen(ax, ax[2][j - 1], bid, ax[2][j])
+            let st2 = xavA64CspRenameChain(st1, ch, ax[8])
+            let st3 = (pairp(ch) ? xavA64CspBadSelClobIns(st1, st2, v[j - 1], ch, ax[8]) : st2)
+            return xavA64CspRunBlk(v, j + 1, e, st3, cx, ax, bstart, s)
         } else {
             let st1 = (bid >= 0 ? xavA64CspMidRen(st, v, j, bid, ax) : st)
             return xavA64CspRunBlk(v, j + 1, e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)

@@ -1633,6 +1633,155 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     // Idle power_lost_4 without a cycle tuple must classify as TERMINAL (Opus merge LOW-2)
     assert.equal(classifySessionDisposition("power_lost_4", { correlatedExpiryRailOff: true }), MEDIA_DISPOSITION.TERMINAL);
   }
+
+  // 13l. R319 audit regressions: quarantined slot never resurrects pausedResumable, retired idle slot
+  // ignores stale _lastCycleTuple on power_lost_4, ADSP dsp_ready re-checks isMeterAllowed & ignores
+  // duplicates, worklet port.onmessage detaches on retire, and concurrent chime calls close redundant AudioContext.
+  {
+    const clock = new FakeClock(20000);
+    // 13l-1: SLOT_PERMANENTLY_HELD must NOT resurrect pausedResumable on a subsequent PAUSE cause.
+    const closeNever = defer();
+    const micHeld = new MediaSlotController(SENSOR_MIC, {
+      ...pinnedWorkletOpts(),
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC, { permitExpiresMs: 40000 }),
+      getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+      createAudioContext: () => makeMockAudioContext({ closeFn: () => closeNever.promise }),
+      createWorkletNode: (_c, _n, o) => makeMockWorkletNode(o.processorOptions.epoch),
+    });
+    assert.equal((await micHeld.start()).ok, true);
+    const heldP = micHeld.handleDisposition('visibilitychange_hidden');
+    await clock.advance(505);
+    await heldP;
+    assert.equal(micHeld.slotState, SLOT_PERMANENTLY_HELD);
+    assert.equal(micHeld.pausedResumable, false);
+    await micHeld.handleDisposition('hide');
+    assert.equal(micHeld.pausedResumable, false, 'quarantined slot must not resurrect pausedResumable');
+
+    // 13l-2: Retired IDLE slot must NOT reuse a prior cycle tuple for power_lost_4!
+    let capRevokedIdle = 0;
+    const camIdle = new MediaSlotController(SENSOR_CAMERA, {
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_CAMERA, { livePowerEp: 7, permitPowerEp: 7, liveSessEp: 3, permitSessEp: 3, permitExpiresMs: 40000 }),
+      getUserMedia: async () => makeMockStream([makeMockTrack('video')]),
+      onCapRevoked: () => { capRevokedIdle++; },
+    });
+    assert.equal((await camIdle.start()).ok, true);
+    await camIdle.handleDisposition('user_stop');
+    assert.equal(camIdle.slotState, SLOT_IDLE);
+    camIdle.grantCap();
+    await camIdle.handleDisposition('power_lost_4', { expiryRailOff: true, powerEp: 7, sessEp: 3 });
+    assert.equal(camIdle.capRevoked, true, 'idle power_lost_4 must not match retired cycle tuple');
+    assert.equal(camIdle.pausedResumable, false);
+    assert.equal(capRevokedIdle, 2);
+
+    // 13l-3: ADSP dsp_ready while isMeterAllowed() is false fails isolated to unavailable; duplicate dsp_ready ignored.
+    const procBytes = new Uint8Array(fs.readFileSync(path.join(WEB_DIR, 'desktop_adsp_processor.mjs')));
+    const wasmBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const procSha = sha256Hex(procBytes);
+    const wasmSha = sha256Hex(wasmBytes);
+    const fetchPair = async (u) => ({ ok: true, arrayBuffer: async () => (u.includes('wasm') ? wasmBytes : procBytes).slice().buffer });
+    const ctxStub = { audioWorklet: { addModule: async () => {} } };
+    class StubNode { constructor() { this.port = { onmessage: null, postMessage() {} }; } disconnect() {} }
+    let allowed = true;
+    const statusLog = [];
+    const obsRev = new DesktopAdspObserver({
+      fetchFn: fetchPair, expectedProcessorSha256: procSha, expectedWasmSha256: wasmSha,
+      AudioWorkletNodeCtor: StubNode, createBlobUrl: () => ({ url: 'blob:r319', revoke: false }),
+      scheduleTimer: clock.scheduleTimer, clearTimer: clock.clearTimer,
+      isMeterAllowed: () => allowed,
+      onStatusChange: (s) => statusLog.push(s),
+    });
+    const aRev = await obsRev.attachAfterActive({ audioCtx: ctxStub, epoch: 1 });
+    assert.equal(aRev.ok, true);
+    allowed = false;
+    aRev.node.port.onmessage({ data: { type: 'dsp_ready', epoch: 1 } });
+    assert.equal(obsRev.status, 'unavailable', 'dsp_ready after meter disallow must fail isolated');
+    allowed = true;
+    statusLog.length = 0;
+    const aDup = await obsRev.attachAfterActive({ audioCtx: ctxStub, epoch: 2 });
+    aDup.node.port.onmessage({ data: { type: 'dsp_ready', epoch: 2 } });
+    aDup.node.port.onmessage({ data: { type: 'dsp_ready', epoch: 2 } });
+    assert.equal(statusLog.filter((s) => s === 'active').length, 1, 'duplicate dsp_ready must not re-fire active');
+
+    // 13l-4: Synchronous readiness timeout returns ok: false (never ok: true with status:'unavailable') + workletNode.disconnect() called on retire.
+    const obsSyncTo = new DesktopAdspObserver({
+      fetchFn: fetchPair, expectedProcessorSha256: procSha, expectedWasmSha256: wasmSha,
+      AudioWorkletNodeCtor: StubNode, createBlobUrl: () => ({ url: 'blob:r319-to', revoke: false }),
+      scheduleTimer: (fn) => { fn(); return 1; }, clearTimer: () => {},
+      isMeterAllowed: () => true,
+    });
+    const aSyncTo = await obsSyncTo.attachAfterActive({ audioCtx: ctxStub, epoch: 3 });
+    assert.equal(aSyncTo.ok, false, 'synchronous readiness timeout must return ok: false');
+    assert.equal(aSyncTo.status, 'unavailable');
+    let disconnectedCount = 0;
+    const micDisconn = new MediaSlotController(SENSOR_MIC, {
+      ...pinnedWorkletOpts(),
+      mode: 'live',
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC, { permitExpiresMs: 40000 }),
+      getUserMedia: async () => makeMockStream([makeMockTrack('audio')]),
+      createAudioContext: () => makeMockAudioContext(),
+      createWorkletNode: (_c, _n, o) => { const n = makeMockWorkletNode(o.processorOptions.epoch); n.disconnect = () => { disconnectedCount++; }; return n; },
+    });
+    assert.equal((await micDisconn.start()).ok, true);
+    await micDisconn.handleDisposition('user_stop');
+    assert.equal(disconnectedCount, 1, 'retired workletNode must be disconnected');
+
+    // 13l-5: Concurrent playSpeakerChimeViaBridge calls close redundant AudioContext instead of leaking.
+    const { playSpeakerChimeViaBridge } = await import(path.join(WEB_DIR, 'desktop_media_bridge.mjs'));
+    const origCtx = globalThis.AudioContext, origNode = globalThis.AudioWorkletNode, origFetch = globalThis.fetch;
+    const addModGate1 = defer(), addModGate2 = defer();
+    let createdCtxs = [];
+    let addIdx = 0;
+    globalThis.AudioContext = class MockChimeCtx {
+      constructor() {
+        this.state = 'running'; this.closed = false; this.destination = {};
+        const idx = addIdx++;
+        this.audioWorklet = { addModule: () => (idx === 0 ? addModGate1.promise : addModGate2.promise) };
+        createdCtxs.push(this);
+      }
+      close() { this.closed = true; return Promise.resolve(); }
+    };
+    globalThis.AudioWorkletNode = class MockChimeNode {
+      constructor() { this.port = { postMessage() {} }; }
+      connect() {}
+    };
+    const wBytes = new Uint8Array(fs.readFileSync(path.join(WEB_DIR, 'desktop_worklet.mjs')));
+    globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => wBytes.slice().buffer });
+    try {
+      const shim = {
+        halted: false, framedRo: false, locked: false, chimeCount: 0,
+        audioWorkletVerified: true, _workletScriptBytes: wBytes, _workletScriptSha256: WORKLET_SHA256_PIN,
+        manifest: { worklet_sha256: WORKLET_SHA256_PIN },
+        _guardKernel: (fn) => fn(),
+        kernel: { execHostCtrl: () => ({ ok: true, chimes: 1 }) },
+        _notifyStatus() {},
+      };
+      const p1 = playSpeakerChimeViaBridge(shim, 660, 140, () => 1);
+      const p2 = playSpeakerChimeViaBridge(shim, 880, 140, () => 1);
+      await flushMicrotasks();
+      assert.equal(createdCtxs.length, 2);
+      addModGate1.resolve();
+      await flushMicrotasks(); await flushMicrotasks();
+      addModGate2.resolve();
+      await Promise.all([p1, p2]);
+      assert.equal(createdCtxs.filter((c) => !c.closed).length, 1, 'concurrent chime must close redundant AudioContext');
+      assert.equal(shim.audioCtx, createdCtxs[0], 'winning AudioContext must remain active');
+    } finally {
+      globalThis.AudioContext = origCtx;
+      globalThis.AudioWorkletNode = origNode;
+      globalThis.fetch = origFetch;
+    }
+  }
   console.log('[PASS] Group 13: ALL adversarial security & concurrency regressions (Sol #2-#9 + Opus M3/L1-L5)');
 }
 

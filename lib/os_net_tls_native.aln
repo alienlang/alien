@@ -559,7 +559,8 @@
            (k15-ok (and (fx> (len (tlspeerfacts-leaf-pubkey facts)) 0)
                         (equal (tlspeerfacts-leaf-pubkey facts)
                                (tlspeerfacts-cert-verify-pubkey facts))))
-           (chain-sz-ok (and (fx<= (tlspeerfacts-cert-chain-bytes facts) (TLS-MAX-CERT-CHAIN-BYTES))
+           (chain-sz-ok (and (fx> (tlspeerfacts-cert-chain-bytes facts) 0)
+                             (fx<= (tlspeerfacts-cert-chain-bytes facts) (TLS-MAX-CERT-CHAIN-BYTES))
                              (fx>= (tlspeerfacts-cert-count facts) 1)
                              (fx<= (tlspeerfacts-cert-count facts) (TLS-MAX-CLASSICAL-CERTS))))
            (k10-ok (and mode-ok
@@ -816,7 +817,8 @@
                      ((res/Ok _)
                       (let* ((rid (tlssansiostate-next-record-id st))
                              (sp-out (tlsprogressres-out-span pr))
-                             (wlen (min2 (tlsprogressres-written pr) (len (tlsbytespan-data sp-out))))
+                             (wraw (tlsprogressres-written pr))
+                             (wlen (if (fx> wraw 0) (min2 wraw (len (tlsbytespan-data sp-out))) 0))
                              (fin-rec (sub (tlsbytespan-data sp-out) 0 wlen))
                              (q1 (if (fx> wlen 0)
                                    (append (tlssansiostate-tx-queue st)
@@ -843,7 +845,8 @@
                (t
                 (let* ((rid (tlssansiostate-next-record-id st))
                        (sp-out (tlsprogressres-out-span pr))
-                       (wlen (min2 (tlsprogressres-written pr) (len (tlsbytespan-data sp-out))))
+                       (wraw (tlsprogressres-written pr))
+                       (wlen (if (fx> wraw 0) (min2 wraw (len (tlsbytespan-data sp-out))) 0))
                        (q1 (if (fx> wlen 0)
                              (append (tlssansiostate-tx-queue st)
                                      (list (make-tlstxchunk (TLS-CLS-HS) rid
@@ -1061,8 +1064,10 @@
          (t (res/Err "ERR_NET_PROTO"))))))
 
   ;; Drain all complete 5-byte-framed TLS records currently buffered in rx-pending-ct.
+  ;; On error, returns (Err (latest-state . err-code)) so feed-abort scrubs the newest affine ctx.
   (def- drain-rx-records ((st TlsSansIoState) (buf str) (fresh-time abi/NetTimeInterval)
-                          (acc-status i64)) -> (res/Result (pair TlsSansIoState i64) str)
+                          (acc-status i64))
+    -> (res/Result (pair TlsSansIoState i64) (pair TlsSansIoState str))
     (let ((blen (len buf)))
       (if (fx< blen (TLS-RECORD-HDR-BYTES))
         (let* ((bufs (tlssansiostate-bufs st))
@@ -1087,7 +1092,7 @@
                (plen (fxor (fxshl (byte buf 3) 8) (byte buf 4)))
                (need (fx+ (TLS-RECORD-HDR-BYTES) plen)))
           (cond
-            ((fx> plen (TLS-MAX-CIPHERTEXT-PAYLOAD)) (res/Err "ERR_NET_PROTO"))
+            ((fx> plen (TLS-MAX-CIPHERTEXT-PAYLOAD)) (res/Err (cons st "ERR_NET_PROTO")))
             ((fx< blen need)
              (let* ((bufs (tlssansiostate-bufs st))
                     (rx-sp (tls-span-write (tlsbackingbufs-rx-record bufs) buf blen))
@@ -1129,7 +1134,7 @@
                            nil nil (tlssansiostate-hs-bytes-claimed st)
                            (tlssansiostate-app-bytes-written st) "")))
                (match (process-record st0 rtype rec-bytes payload fresh-time)
-                 ((res/Err e) (res/Err e))
+                 ((res/Err e) (res/Err (cons st0 e)))
                  ((res/Ok pr)
                   (drain-rx-records (car pr) rest fresh-time
                                     (merge-feed-status acc-status (cdr pr))))))))))))
@@ -1153,7 +1158,7 @@
               (take (min2 in-len (if (fx> room 0) room 0)))
               (joined (cat pend (sub in-bytes 0 take))))
          (match (drain-rx-records st joined fresh-time (TLS-FEED-OK))
-           ((res/Err e) (feed-abort st take e))
+           ((res/Err ep) (feed-abort (car ep) take (cdr ep)))
            ((res/Ok pr)
             (let* ((st1 (car pr))
                    (status1 (cdr pr))
@@ -1271,10 +1276,12 @@
                              (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e)))
                             ((TlsProgress ku-pr)
                              (let* ((sp-ku (tlsprogressres-out-span ku-pr))
-                                    (w-ku (min2 (tlsprogressres-written ku-pr)
-                                                (len (tlsbytespan-data sp-ku)))))
-                               (res/Ok (cons (tlsprogressres-ctx ku-pr)
-                                             (sub (tlsbytespan-data sp-ku) 0 w-ku))))))
+                                    (wraw (tlsprogressres-written ku-pr))
+                                    (w-ku (if (fx> wraw 0) (min2 wraw (len (tlsbytespan-data sp-ku))) 0)))
+                               (if (fx<= w-ku 0)
+                                 (progn (tls-v2-scrub-ctx! pv2 (tlsprogressres-ctx ku-pr)) (res/Err "ERR_STATE"))
+                                 (res/Ok (cons (tlsprogressres-ctx ku-pr)
+                                               (sub (tlsbytespan-data sp-ku) 0 w-ku)))))))
                           (res/Ok (cons ctx "")))))
              (match ku-r
                ((res/Err e) (res/Err e))
@@ -1292,31 +1299,33 @@
                     ((TlsProgress app-pr)
                      (let* ((ctx2 (tlsprogressres-ctx app-pr))
                             (sp-app (tlsprogressres-out-span app-pr))
-                            (w-app (min2 (tlsprogressres-written app-pr)
-                                         (len (tlsbytespan-data sp-app))))
-                            (app-rec (sub (tlsbytespan-data sp-app) 0 w-app))
-                            (app-chunk (make-tlstxchunk (TLS-CLS-APP) rid1 app-rec 0))
-                            (q1 (if need-ku
-                                  (list (make-tlstxchunk (TLS-CLS-SESSION-CTL) rid0 ku-rec 0)
-                                        app-chunk)
-                                  (list app-chunk)))
-                            (ku-cnt1 (if need-ku (fx+ (tlssansiostate-key-updates-sent st) 1)
-                                                 (tlssansiostate-key-updates-sent st)))
-                            (st1 (state-update
-                                   st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                                   (tlssansiostate-phase st) t
-                                   (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                                   (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                                   (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                                   (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                                   q1 (fx+ rid1 1) (tlscryptoctx-tx-seq ctx2) nil ku-cnt1
-                                   (tlssansiostate-close-notify-sent st) nil nil
-                                   (tlssansiostate-hs-bytes-claimed st)
-                                   (fx+ (tlssansiostate-app-bytes-written st) take) ""))
-                            (st2 (state-with-v2 st1 (res/Some ctx2)
-                                                (tlssansiostate-tx-record-limit st1)
-                                                (tlscryptoctx-rx-seq ctx2))))
-                       (res/Ok (make-tlswriteoutcome st2 take (TLS-WRITE-OK)))))))))))))))
+                            (wraw (tlsprogressres-written app-pr))
+                            (w-app (if (fx> wraw 0) (min2 wraw (len (tlsbytespan-data sp-app))) 0)))
+                       (if (fx<= w-app 0)
+                         (progn (tls-v2-scrub-ctx! pv2 ctx2) (res/Err "ERR_STATE"))
+                         (let* ((app-rec (sub (tlsbytespan-data sp-app) 0 w-app))
+                                (app-chunk (make-tlstxchunk (TLS-CLS-APP) rid1 app-rec 0))
+                                (q1 (if need-ku
+                                      (list (make-tlstxchunk (TLS-CLS-SESSION-CTL) rid0 ku-rec 0)
+                                            app-chunk)
+                                      (list app-chunk)))
+                                (ku-cnt1 (if need-ku (fx+ (tlssansiostate-key-updates-sent st) 1)
+                                                     (tlssansiostate-key-updates-sent st)))
+                                (st1 (state-update
+                                       st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                                       (tlssansiostate-phase st) t
+                                       (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                                       (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                                       (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                       (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                                       q1 (fx+ rid1 1) (tlscryptoctx-tx-seq ctx2) nil ku-cnt1
+                                       (tlssansiostate-close-notify-sent st) nil nil
+                                       (tlssansiostate-hs-bytes-claimed st)
+                                       (fx+ (tlssansiostate-app-bytes-written st) take) ""))
+                                (st2 (state-with-v2 st1 (res/Some ctx2)
+                                                    (tlssansiostate-tx-record-limit st1)
+                                                    (tlscryptoctx-rx-seq ctx2))))
+                           (res/Ok (make-tlswriteoutcome st2 take (TLS-WRITE-OK)))))))))))))))))
 
   ;; Seal application plaintext (capped at RFC 8446 2^14 = 16,384 B) into a CLS-APP record;
   ;; proactively emits a separate CLS-SESSION-CTL KeyUpdate record when update_owed or
@@ -1431,8 +1440,10 @@
             ((res/Some ctx)
              (let ((cap (min2 out-cap (tlsbytespan-cap out-span))))
                (match ((tlssansioportv2-seal-close-notify pv2) ctx out-span cap)
-                 ((TlsFatal _ sp-f e)
-                  (make-tlsclosenotifyoutcome (tls-sans-io-scrub st) sp-f 0 e))
+                 ((TlsFatal wp sp-f e)
+                  (if (tls-v2-fatal-valid-p wp sp-f (tlscryptoctx-ctx-id ctx))
+                    (make-tlsclosenotifyoutcome (tls-sans-io-scrub st) sp-f 0 e)
+                    (make-tlsclosenotifyoutcome (tls-sans-io-scrub st) (tls-span-scrub out-span) 0 "ERR_STATE")))
                  ((TlsRetryable ctx-r e)
                   (make-tlsclosenotifyoutcome
                     (state-with-v2 st (res/Some ctx-r) (tlssansiostate-tx-record-limit st)
@@ -1610,9 +1621,15 @@
       (t
        (let* ((sp (tls-span-new 98 (TLS-SESSION-CTL-MAX-BYTES)))
               (cn (tls-sans-io-close-notify st sp (TLS-SESSION-CTL-MAX-BYTES)))
-              (cn-err (tlsclosenotifyoutcome-err-code cn)))
+              (cn-err (tlsclosenotifyoutcome-err-code cn))
+              (cn-st (tlsclosenotifyoutcome-state cn)))
          (if (not (equal cn-err ""))
-           (make-tlstcpstepoutcome st c tbl nil cn-err)
+           (if (tlssansiostate-scrubbed cn-st)
+             (let ((fb (tcp/os-net-tcp-local-close c tbl now-ms)))
+               (make-tlstcpstepoutcome
+                 cn-st (tcp/tcpstepout-conn fb) (tcp/tcpstepout-tw-table fb)
+                 (tcp/tcpstepout-cmds fb) cn-err))
+             (make-tlstcpstepoutcome cn-st c tbl nil cn-err))
            (let* ((cn-bytes (tlsbytespan-data (tlsclosenotifyoutcome-span cn)))
                   (rid (tlssansiostate-next-record-id st))
                   (step (tcp/os-net-tcp-local-close-with-ctl c tbl cn-bytes rid now-ms)))
@@ -1863,7 +1880,7 @@
                   (eff0 (tls-v2-effective-limit ctx0)))
              (if (or (tlscryptoctx-wiped ctx0) (fx<= (tlsinitres-written ir) 0)
                      (fx<= eff0 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx0) eff0)))
-               nil
+               (progn (tls-v2-scrub-ctx! port ctx0) nil)
                ;; Drive on-hs-record with caller/provider-supplied transcript to HANDSHAKE_DONE
                (match ((tlssansioportv2-on-hs-record port)
                        ctx0 cfg hs-rec iv (tls-span-new 90 2048) 2048)
@@ -1907,10 +1924,15 @@
                                               (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr3)) nil)
                                               (self-test-fatal-and-scrub-p
                                                 port (tlsprogressres-ctx pr3) cfg seed32 hs-rec iv)))
+                                           ((TlsRetryable ctx-r3 _) (progn (tls-v2-scrub-ctx! port ctx-r3) nil))
                                            (_ nil)))))
+                                    ((TlsRetryable ctx-r2 _) (progn (tls-v2-scrub-ctx! port ctx-r2) nil))
                                     (_ nil)))))
+                             ((TlsRetryable ctx-r1 _) (progn (tls-v2-scrub-ctx! port ctx-r1) nil))
                              (_ nil))))
+                        ((TlsProgress pr0) (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr0)) nil))
                         (_ nil)))))
+                 ((TlsRetryable ctx-rh _) (progn (tls-v2-scrub-ctx! port ctx-rh) nil))
                  (_ nil)))))))))
 
   ;; Run the mandatory boot-time qualification gate using the provider's own self-test transcript.

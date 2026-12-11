@@ -286,8 +286,23 @@ static int aa_stop_wait_close_stream(struct adsp_aa_manager *mgr, void *stream) 
         need_wait = 1;
       } else {
         int32_t sr = mgr->ops.request_stop(mgr->ops.user, stream);
-        if (sr != ADSP_AA_OK && sr != ADSP_AA_ERR_DISCONNECTED) return -11;
-        need_wait = (sr == ADSP_AA_OK);
+        if (sr == ADSP_AA_OK) {
+          need_wait = 1;
+        } else if (sr == ADSP_AA_ERR_DISCONNECTED) {
+          need_wait = 0;
+        } else if (sr == ADSP_AA_ERR_INVALID_STATE) {
+          /* Callback returning STOP can race request_stop() into STOPPING/STOPPED/DISCONNECTED/CLOSED. */
+          cur = mgr->ops.get_state(mgr->ops.user, stream);
+          if (aa_state_skip_stop(cur)) {
+            need_wait = 0;
+          } else if (cur == ADSP_AA_STATE_STOPPING) {
+            need_wait = 1;
+          } else {
+            return -11;
+          }
+        } else {
+          return -11;
+        }
       }
       if (need_wait) {
         uint64_t t0 = adsp_monotonic_ns();
