@@ -183,22 +183,24 @@
               (match (sg/admn-decode unsealed)
                 ((res/Err _) (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) "")))
                 ((res/Ok m)
-                 (let ((slogs (upgrade-log-entries (sg/manifest-logs m) smap nil)))
-                   (if (null slogs)
-                     (cons kr (cons -4 ""))
-                     (let ((sm (sl/make-sealedmanifest
-                                 (sg/manifest-generation m) (sg/manifest-dur-mode m)
-                                 (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
-                                 (sl/sealkeyring-db-id kr) msalt
-                                 (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
-                                 (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
-                                 (sg/manifest-active-log-seq m)
-                                 (sg/manifest-structs m) (sg/manifest-segs m) slogs)))
-                       (match (sl/seal-manifest kr sm)
-                         ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
-                         ((res/Ok out)
-                          (cons (sl/sealout-ring out)
-                                (cons (len (sl/sealout-bytes out)) (sl/sealout-bytes out))))))))))))))))
+                 (if (not (fx= (sg/manifest-feat-flags m) 0))
+                   (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) ""))
+                   (let ((slogs (upgrade-log-entries (sg/manifest-logs m) smap nil)))
+                     (if (null slogs)
+                       (cons kr (cons -4 ""))
+                       (let ((sm (sl/make-sealedmanifest
+                                   (sg/manifest-generation m) (sg/manifest-dur-mode m)
+                                   (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+                                   (sl/sealkeyring-db-id kr) msalt
+                                   (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
+                                   (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+                                   (sg/manifest-active-log-seq m)
+                                   (sg/manifest-structs m) (sg/manifest-segs m) slogs)))
+                         (match (sl/seal-manifest kr sm)
+                           ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
+                           ((res/Ok out)
+                            (cons (sl/sealout-ring out)
+                                  (cons (len (sl/sealout-bytes out)) (sl/sealout-bytes out)))))))))))))))))
 
   ;; Core dual-slot manifest select and open; returns meta header + reconstructed unsealed 64 KiB ADMN.
   (def- do-manifest-select-open ((kr sl/SealKeyRing) (min-gen i64) (req str)) -> (pair sl/SealKeyRing (pair i64 str))
@@ -254,12 +256,18 @@
           (cons kr (cons (SEAL-FFI-ERR-SPAN) ""))
           (let ((fname (sub req 32 fend))
                 (raw (sub req fend (len req))))
-            (match (sl/seal-adms-segment kr seg-kind fname salt csz raw)
-              ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
-              ((res/Ok out)
-               (cons (sl/sealout-ring out) (cons (len (sl/sealout-bytes out)) (sl/sealout-bytes out))))))))))
+            ;; Sealed ADME v1 wraps inner ADMS v1 ONLY (reject inner ADMS v2 fail-closed!).
+            (if (or (fx< (len raw) (sg/ADMS-MIN-BYTES))
+                    (not (string-eq-at raw 0 "ADMS"))
+                    (not (fx= (bytes-u32-at raw 4) (sg/ADMS-VERSION))))
+              (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) ""))
+              (match (sl/seal-adms-segment kr seg-kind fname salt csz raw)
+                ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
+                ((res/Ok out)
+                 (cons (sl/sealout-ring out) (cons (len (sl/sealout-bytes out)) (sl/sealout-bytes out)))))))))))
 
   ;; Core ADMS segment open: req = LE32(fname_len) || fname || sealed_bytes.
+  ;; Rejects any authenticated-but-unsupported inner ADMS v2 fail-closed at sealed ingress!
   (def- do-segment-open ((kr sl/SealKeyRing) (expected-kind i64) (req str)) -> (pair sl/SealKeyRing (pair i64 str))
     (if (fx< (len req) 4)
       (cons kr (cons (SEAL-FFI-ERR-SPAN) ""))
@@ -271,7 +279,12 @@
                 (raw (sub req fend (len req))))
             (match (sl/open-adms-segment kr expected-kind fname raw)
               ((res/Err e) (cons kr (cons (neg-seal-err e) "")))
-              ((res/Ok pt) (cons kr (cons (len pt) pt)))))))))
+              ((res/Ok pt)
+               (if (or (fx< (len pt) (sg/ADMS-MIN-BYTES))
+                       (not (string-eq-at pt 0 "ADMS"))
+                       (not (fx= (bytes-u32-at pt 4) (sg/ADMS-VERSION))))
+                 (cons kr (cons (SEAL-FFI-ERR-BAD-INNER) ""))
+                 (cons kr (cons (len pt) pt))))))))))
 
   ;; Core sealed log header seal: returns 100-byte sealed ADML header.
   (def- do-log-header-seal ((kr sl/SealKeyRing) (log-seq i64) (first-lsn i64)
