@@ -7784,7 +7784,7 @@ func xaBeWasmEmitSlotOp(ins any, op any, d0 any, fx_2 any, mc any, acc any) any 
 		),
 		"l.fix.word"(
 			func() any {
-				if (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) {
+				if alTruthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) {
 					return xaBeWasmMove(ins, fx_2, mc, acc)
 				} else {
 					r := xaBeWasmOp(alHead(args), 126, nil, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc))

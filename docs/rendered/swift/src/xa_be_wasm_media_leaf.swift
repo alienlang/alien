@@ -5998,7 +5998,7 @@ func xaBeWasmEmitSlotOp(_ ins: Any?, _ op: Any?, _ d0: Any?, _ fx_2: Any?, _ mc:
         ),
         "l.fix.word"(
             ({
-                if (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != nil {
+                if xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil {
                     return xaBeWasmMove(ins, fx_2, mc, acc)
                 } else {
                     let r = xaBeWasmOp(args.0, 126, nil, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc))

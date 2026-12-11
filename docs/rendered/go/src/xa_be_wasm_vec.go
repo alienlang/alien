@@ -2763,7 +2763,10 @@ func xaBeWasmTreeScanInsts(insts any, i any, n any, bi any, ep any, ust any, dst
 		dst1 := func() any {
 			if (pairp(ds) &&
 				(alTail(ds) == nil) &&
-				alTruthy(xaBeWasmTreeableInstP(op, xaAirVDstType(alHead(ds))))) {
+				alTruthy(xaBeWasmTreeableInstP(op, xaAirVDstType(alHead(ds)))) &&
+				(!(alEqual(op, "l.fix.word") &&
+					(!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)) &&
+					(!(alTruthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0"))))))) {
 				nm := xaAirVDstName(alHead(ds))
 				return []any{alPut(nth(0, dst), nm, bi), alPut(nth(1, dst), nm, ep1), alPut(nth(2, dst), nm, ins)}
 			} else {
