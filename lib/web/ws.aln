@@ -117,6 +117,16 @@
   (def- header-repeated-p ((req wt/WebReq) (key str)) -> bool
     (fx> (len (wt/req-headers-all req key)) 1))
 
+  ;; True when an Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+  ;; (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+  (def- ws-has-body-framing-p ((req wt/WebReq)) -> bool
+    (let ((tes (wt/req-headers-all req "transfer-encoding"))
+          (cls (wt/req-headers-all req "content-length")))
+      (or (not (null tes))
+          (and (not (null cls))
+               (or (not (null (cdr cls)))
+                   (not (equal (wt/trim-ows (car cls)) "0")))))))
+
   ;; Validate an HTTP/1.1 WebSocket upgrade request with a mandatory fail-closed Origin allowlist.
   (def ws-upgrade-validate ((req wt/WebReq) (allowed-origins (list str))) -> (res/Result str wt/WebErr)
     (let* ((upgs (wt/req-headers-all req "upgrade"))
@@ -129,6 +139,8 @@
       (cond
         ((not (equal (wt/webreq-method req) "GET"))
          (res/Err (wt/WebErrMethodNotAllowed "GET")))
+        ((ws-has-body-framing-p req)
+         (res/Err (wt/WebErrBadRequest "WebSocket upgrade request must not carry body framing headers")))
         ((not (headers-have-token-p upgs "websocket"))
          (res/Err (wt/WebErrBadRequest "missing Upgrade: websocket header")))
         ((not (headers-have-token-p conns "upgrade"))
@@ -358,8 +370,11 @@
   (def ws-decode-server-frame ((buf str) (max-frame i64)) -> WsDecodeResult
     (ws-decode-frame-core buf -1 max-frame -1))
 
-  ;; Track the current message and retain only bounded, nonempty text fragments.
-  (struct WsFragment (opcode i64) (size i64) (text (list str)))
+  ;; Maximum fragments (including zero-byte continuations) allowed in one WebSocket message.
+  (def- WS-MAX-FRAGMENTS () -> i64 4096)
+
+  ;; Track the current message, fragment count, and bounded nonempty text fragments.
+  (struct WsFragment (opcode i64) (size i64) (count i64) (text (list str)))
 
   ;; Reject sequencing errors at the header, before checking a new frame's payload semantics.
   (def ws-decode-message-frame ((buf str) (require-mask bool) (max-frame i64) (state WsFragment)) -> WsDecodeResult
@@ -367,22 +382,24 @@
 
   ;; Start a connection with no fragmented message in progress.
   (def ws-fragment-new () -> WsFragment
-    (make-wsfragment 0 0 nil))
+    (make-wsfragment 0 0 0 nil))
 
-  ;; Check a continuation against the message bound and validate text after the final fragment.
+  ;; Check a continuation against byte and fragment-count bounds and validate text after the final fragment.
   (def- ws-fragment-continue ((state WsFragment) (f WsFrameData) (max-message i64)) -> (res/Result WsFragment i64)
     (let* ((op (wsfragment-opcode state))
            (size (wsfragment-size state))
+           (cnt (wsfragment-count state))
            (pl (wsframedata-payload f)))
       (cond
         ((fx= op 0) (res/Err 1002))
-        ((or (fx> size max-message) (fx> (len pl) (fx- max-message size))) (res/Err 1009))
+        ((or (fx> size max-message) (fx> (len pl) (fx- max-message size)) (fx>= cnt (WS-MAX-FRAGMENTS)))
+         (res/Err 1009))
         (t
          (let ((parts (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0))
                         (cons pl (wsfragment-text state))
                         (wsfragment-text state))))
            (cond
-             ((not (wsframedata-fin f)) (res/Ok (make-wsfragment op (fx+ size (len pl)) parts)))
+             ((not (wsframedata-fin f)) (res/Ok (make-wsfragment op (fx+ size (len pl)) (fx+ cnt 1) parts)))
              ((and (fx= op (WS-OP-TEXT)) (not (scan/valid-utf8-p (bytes-concat (reverse parts)))))
               (res/Err 1007))
              (t (res/Ok (ws-fragment-new)))))))))
@@ -397,5 +414,5 @@
         ((not (fx= (wsfragment-opcode state) 0)) (res/Err 1002))
         ((fx> (len pl) max-message) (res/Err 1009))
         ((wsframedata-fin f) (res/Ok state))
-        (t (res/Ok (make-wsfragment op (len pl)
+        (t (res/Ok (make-wsfragment op (len pl) 1
                      (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0)) (list pl) nil))))))))
