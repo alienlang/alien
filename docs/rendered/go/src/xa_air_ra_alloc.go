@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2739,11 +2753,12 @@ func xaAirRaLsLoopU(sortedIvs any, cx any, locMap any, active any, spills any, w
 	}
 }
 
-// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+// earlier-spilled intervals whose blocking occupant was later evicted.
 // local
 func xaAirRaLsRun(sortedIvs any, cx any, target any, wst any) any {
 	n := alLen(xaAirRaTgtRegNames(target))
-	return xaAirRaLsLoopU(
+	st := xaAirRaLsLoopU(
 		sortedIvs,
 		cx,
 		map[any]any{},
@@ -2753,6 +2768,7 @@ func xaAirRaLsRun(sortedIvs any, cx any, target any, wst any) any {
 		0,
 		i64VecMake(n, -1),
 	)
+	return xaAirRaLxRefillSpills(sortedIvs, cx, st)
 }
 
 // Drives the linear-scan allocator across all intervals sorted by start position.
@@ -4609,12 +4625,20 @@ func xaAirRaAllocate(mfn any, target any) any {
 	return xaAirRaAllocateOpts(mfn, target, true)
 }
 
-// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+// True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+// fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 func xaAirRaRematImmP(a any, tname any) any {
 	if (!pairp(a)) {
 		return nil
 	} else if alEq(alHead(a), alSym("imm-nil")) {
+		return true
+	} else if (alEqual(tname, "x86-64") &&
+		(alEq(alHead(a), alSym("imm-t")) ||
+			alEq(alHead(a), alSym("imm-sym")) ||
+			(alEq(alHead(a), alSym("imm-str")) &&
+				pairp(alTail(a)) &&
+				stringp(nth(1, a)) &&
+				(alLen(nth(1, a)) == 0)))) {
 		return true
 	} else if (alEq(alHead(a), alSym("imm-i")) && pairp(alTail(a)) && numberp(nth(1, a))) {
 		n := nth(1, a)
@@ -5327,7 +5351,7 @@ func xaAirRaRematPresplit(airFn0 any, target any) any {
 	if ((sc == nil) || (!(alTruthy(nth(4, sc)))) || (alLen(nth(0, sc)) == 0)) {
 		return airFn
 	} else {
-		split := xaAirRaRematPresplitKeep(
+		split := xaAirRaRematPresplitKeepBlks(
 			xaAirRaRematSpSplitU(
 				blocks,
 				0,
@@ -5344,6 +5368,7 @@ func xaAirRaRematPresplit(airFn0 any, target any) any {
 			),
 			nth(0, sc),
 			target,
+			airFn,
 		)
 		if (alLen(split) == 0) {
 			return airFn

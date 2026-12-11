@@ -175,7 +175,9 @@
   ;; Decodes an Int type table.
   (def- int-type ((t0 fb/Table)) -> (r/Result DType str)
     (ok-let ((bits (fb/get-i32 t0 0 0)) (signed (fb/get-bool t0 1 nil)))
-      (if (member bits (list 8 16 32 64)) (r/Ok (TInt bits signed)) (r/Err "arrow: invalid Int bit width"))))
+      (if (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64))
+        (r/Ok (TInt bits signed))
+        (r/Err "arrow: invalid Int bit width"))))
 
   ;; Decodes temporal type tables (Date 8, Time 9, Timestamp 10, Duration 18); a timezone has at most cap bytes.
   (def- temporal-type ((k i64) (t0 fb/Table) (cap i64)) -> (r/Result DType str)
@@ -196,7 +198,7 @@
   ;; fixed sizes. Builders check this before packing values.
   (def type-ok? ((ty DType)) -> bool
     (match ty
-      ((TInt bits _s) (member bits (list 8 16 32 64)))
+      ((TInt bits _s) (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
       ((TDate u) (or (fx= u 0) (fx= u 1)))
       ((TTime u bits) (or (and (fx= bits 32) (fx>= u 0) (fx<= u 1)) (and (fx= bits 64) (fx>= u 2) (fx<= u 3))))
       ((TTimestamp u _z) (unit-ok? u))
@@ -459,30 +461,34 @@
     (fb/table-obj (append (cons (fb/i16-slot 0 4) (fb/union-slots 1 kind header))
                           (cons (fb/i64-slot 3 body) (meta-slots 4 meta)))))
 
-  ;; Raw 16-byte structs of (a . b) pairs.
-  (def- pairs-raw ((xs (list (pair i64 i64))) (acc (list str))) -> str
-    (if (null xs) (bytes-concat (reverse acc)) (pairs-raw (cdr xs) (cons (cat (bytes-u64 (car (car xs))) (bytes-u64 (cdr (car xs)))) acc))))
+  ;; Appends raw 16-byte structs of (a . b) pairs directly into sb.
+  (def- pairs-raw! ((xs (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let ((p (car xs)))
+        (pairs-raw! (cdr xs) (strbuf-push-u64! (strbuf-push-u64! sb (car p)) (cdr p))))))
 
   ;; A RecordBatch table from (length . nulls) nodes, (offset . length) buffers and a codec (-1 for none).
   (def record-batch-fb ((rows i64) (nodes (list (pair i64 i64))) (bufs (list (pair i64 i64))) (codec i64)) -> fb/Fb
-    (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 (len nodes) (pairs-raw nodes nil)))
-                                (fb/ref-slot 2 (fb/vec-raw 16 8 (len bufs) (pairs-raw bufs nil))))
-                          (if (fx< codec 0) nil
-                            (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec) (fb/u8-slot 1 0)))))))))
+    (let ((nn (len nodes)) (nb (len bufs)))
+      (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 nn (pairs-raw! nodes (strbuf-new (fxshl nn 4)))))
+                                  (fb/ref-slot 2 (fb/vec-raw 16 8 nb (pairs-raw! bufs (strbuf-new (fxshl nb 4))))))
+                            (if (fx< codec 0) nil
+                              (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec) (fb/u8-slot 1 0))))))))))
 
   ;; A DictionaryBatch table.
   (def dictionary-batch-fb ((id int) (rb fb/Fb) (delta bool)) -> fb/Fb
     (fb/table-obj (list (fb/i64-slot 0 id) (fb/ref-slot 1 rb) (fb/bool-slot 2 delta))))
 
-  ;; Raw 24-byte Block structs.
-  (def- blocks-raw ((bs (list Block)) (acc (list str))) -> str
-    (if (null bs) (bytes-concat (reverse acc))
+  ;; Appends raw 24-byte Block structs directly into sb.
+  (def- blocks-raw! ((bs (list Block)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb)
       (let ((b (car bs)))
-        (blocks-raw (cdr bs) (cons (cat (bytes-u64 (block-offset b)) (bytes-u32 (block-meta b)) (bytes-u32 0) (bytes-u64 (block-body b))) acc)))))
+        (blocks-raw! (cdr bs) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb (block-offset b)) (block-meta b)) 0) (block-body b))))))
 
   ;; A Footer table (V5).
   (def footer-fb ((sc Schema) (dicts (list Block)) (batches (list Block)) (meta (list (pair str str)))) -> fb/Fb
-    (fb/table-obj (append (list (fb/i16-slot 0 4) (fb/ref-slot 1 (schema-fb sc))
-                                (fb/ref-slot 2 (fb/vec-raw 24 8 (len dicts) (blocks-raw dicts nil)))
-                                (fb/ref-slot 3 (fb/vec-raw 24 8 (len batches) (blocks-raw batches nil))))
-                          (meta-slots 4 meta)))))
+    (let ((nd (len dicts)) (nb (len batches)))
+      (fb/table-obj (append (list (fb/i16-slot 0 4) (fb/ref-slot 1 (schema-fb sc))
+                                  (fb/ref-slot 2 (fb/vec-raw 24 8 nd (blocks-raw! dicts (strbuf-new (fx* nd 24)))))
+                                  (fb/ref-slot 3 (fb/vec-raw 24 8 nb (blocks-raw! batches (strbuf-new (fx* nb 24))))))
+                            (meta-slots 4 meta))))))

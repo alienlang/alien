@@ -6428,6 +6428,93 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       sexp(al_sym("ret"))
     )
   );
+  const auto x30_sink_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f17"),
+      sexp(al_sym("and-bm"), int64_t{9}, int64_t{30}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{30}, int64_t{0}),
+      sexp(al_sym("cbnz"), int64_t{9}, int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto x29_sink_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f18"),
+      sexp(al_sym("and-bm"), int64_t{9}, int64_t{29}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+      sexp(al_sym("cbnz"), int64_t{9}, int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto stppre_b1_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f19"),
+      sexp(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("stp-pre"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{-16}),
+      sexp(al_sym("cmp-i"), int64_t{2}, int64_t{3}),
+      sexp(al_sym("cset"), int64_t{9}, "eq"),
+      sexp(al_sym("orr-r"), int64_t{0}, int64_t{1}, int64_t{9}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto stppre_and_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f20"),
+      sexp(al_sym("and-bm"), int64_t{9}, int64_t{1}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("stp-pre"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{-16}),
+      sexp(al_sym("cbnz"), int64_t{9}, int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("ret")),
+      sexp(al_sym("lbl"), int64_t{10}),
+      sexp(al_sym("movz"), int64_t{0}, int64_t{2}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto stppre_idx_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f21"),
+      sexp(al_sym("add-i"), int64_t{16}, int64_t{20}, int64_t{11}),
+      sexp(al_sym("ldr-rd"), int64_t{0}, int64_t{16}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("stp-pre"), int64_t{5}, int64_t{6}, int64_t{1}, int64_t{-16}),
+      sexp(al_sym("add-i"), int64_t{16}, int64_t{21}, int64_t{11}),
+      sexp(al_sym("ldr-rd"), int64_t{1}, int64_t{16}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("fadd-d"), int64_t{0}, int64_t{0}, int64_t{1}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    )
+  );
+  const auto c16_hdr_neg = xa_be_a64_peep_pair_ldst(
+    sexp(
+      sexp(al_sym("lbl"), "f22"),
+      sexp(al_sym("ldur-x"), int64_t{16}, int64_t{29}, int64_t{-40}),
+      sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-16}),
+      sexp(al_sym("ldur-x"), int64_t{16}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-8}),
+      sexp(al_sym("movz"), int64_t{16}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("movz"), int64_t{17}, int64_t{0}, int64_t{0}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr
+  );
+  const auto x18_bl_neg = xa_be_a64_peep_post(
+    sexp(
+      sexp(al_sym("lbl"), "f23"),
+      sexp(al_sym("movz"), int64_t{18}, int64_t{1}, int64_t{0}),
+      sexp(al_sym("bl"), "foo"),
+      sexp(al_sym("cmp-i"), int64_t{2}, int64_t{3}),
+      sexp(al_sym("cset"), int64_t{9}, "eq"),
+      sexp(al_sym("orr-r"), int64_t{0}, int64_t{18}, int64_t{9}),
+      sexp(al_sym("ret"))
+    )
+  );
   const auto ok = al_and(
     xa_be_a64_ir_has_exact_op_p(
       cset_orr,
@@ -6537,7 +6624,21 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
                                                                                                   return al_and(
                                                                                                     (!(al_truthy(xa_be_a64_ir_has_op_p(unk_neg, al_sym("csel"))))),
                                                                                                     [&]() -> AlVal {
-                                                                                                      return xa_be_a64_ir_has_op_p(msr_neg, al_sym("cset"));
+                                                                                                      return al_and(
+                                                                                                        xa_be_a64_ir_has_op_p(msr_neg, al_sym("cset")),
+                                                                                                        [&]() -> AlVal {
+                                                                                                          return ((!(al_truthy(xa_be_a64_ir_has_op_p(x30_sink_neg, al_sym("tbnz"))))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(x29_sink_neg, al_sym("tbnz"))))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(stppre_b1_neg, al_sym("csinc"))))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(stppre_and_neg, al_sym("tbnz"))))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_exact_op_p(
+                                                                                                              stppre_idx_neg,
+                                                                                                              sexp(al_sym("add-i"), int64_t{16}, int64_t{1}, int64_t{11})
+                                                                                                            )))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(c16_hdr_neg, al_sym("stp-off"))))) &&
+                                                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(x18_bl_neg, al_sym("csinc"))))));
+                                                                                                        }
+                                                                                                      );
                                                                                                     }
                                                                                                   );
                                                                                                 }

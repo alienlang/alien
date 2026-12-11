@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 290 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1711,20 +1711,26 @@ pub fn xa_air_ra_bridge_is_x64_2addr_p(opstr: Val) -> Val {
                                         (
                                             (opstr == "l.sub.ovf") ||
                                             (
-                                                (opstr == "h.fx.add") ||
+                                                (opstr == "l.add.c") ||
                                                 (
-                                                    (opstr == "h.fx.sub") ||
+                                                    (opstr == "l.sub.c") ||
                                                     (
-                                                        (opstr == "h.fx.and") ||
+                                                        (opstr == "h.fx.add") ||
                                                         (
-                                                            (opstr == "h.fx.or") ||
+                                                            (opstr == "h.fx.sub") ||
                                                             (
-                                                                (opstr == "h.fx.xor") ||
+                                                                (opstr == "h.fx.and") ||
                                                                 (
-                                                                    (opstr == "l.fadd") ||
+                                                                    (opstr == "h.fx.or") ||
                                                                     (
-                                                                        (opstr == "l.fsub") ||
-                                                                        ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                        (opstr == "h.fx.xor") ||
+                                                                        (
+                                                                            (opstr == "l.fadd") ||
+                                                                            (
+                                                                                (opstr == "l.fsub") ||
+                                                                                ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -3050,7 +3056,7 @@ pub fn xa_air_ra_tgt_cold_calls_p(target: Val) -> Val {
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 /// handler, catch or arena region.
 pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
@@ -4091,6 +4097,251 @@ fn xa_air_ra_rpo_sort_hot(ss: Val, al: Val, acc: Val) -> Val {
     } else {
         let s = head(ss);
         xa_air_ra_rpo_sort_hot(tail(ss), al, xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, None))
+    }
+}
+
+/// Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+// local
+fn xa_air_ra_lx_refill_occ(ivs: Val, loc_map: Val, idx_m: Val, occ: Val) -> Val {
+    if ivs.is_none() {
+        occ
+    } else {
+        let iv = head(ivs);
+        let s = iv[2];
+        let loc = (if (s < 0) { None } else { loc_map.get(iv[0]) });
+        let i = (if stringp(loc) { idx_m.get(loc) } else { None });
+        xa_air_ra_lx_refill_occ(tail(ivs), loc_map, idx_m, if i.is_none() {
+            occ
+        } else {
+            vec_set(occ, i, cons(cons(iv[3], cons(xa_air_ra_iv_ranges(iv), iv)), al_vec_ref(occ, i)))
+        })
+    }
+}
+
+/// Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+// local
+fn xa_air_ra_lx_refill_tag(spills: Val, wm: Val, acc: Val) -> Val {
+    if spills.is_none() {
+        xa_air_ra_sort_car(acc)
+    } else {
+        let iv = head(spills);
+        xa_air_ra_lx_refill_tag(tail(spills), wm, cons(cons(al_wrap((0 - xa_air_ra_iv_weight(iv[0], wm))), iv), acc))
+    }
+}
+
+/// Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+// local
+fn xa_air_ra_lx_refill_pick(cands: Val, elig: i64, occ: Val, rs: Val) -> i64 {
+    if cands.is_none() {
+        -1
+    } else {
+        let r = head(cands);
+        if ((!((elig & al_wrap((1 << (r & 63)))) == 0)) &&
+            al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs)))) {
+            r
+        } else {
+            xa_air_ra_lx_refill_pick(tail(cands), elig, occ, rs)
+        }
+    }
+}
+
+/// Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+// local
+fn xa_air_ra_lx_refill_loop(pairs: Val, cx: Val, loc_map: Val, occ: Val, used: i64, rem: Val) -> Val {
+    if pairs.is_none() {
+        vec![loc_map, rem, used]
+    } else {
+        let p = head(pairs);
+        let w = al_wrap((0 - head(p)));
+        let iv = tail(p);
+        let s = iv[2];
+        let code0 = (if (s < 0) { None } else { xa_air_ra_lx_cand_code(iv, cx[3]) });
+        if code0.is_none() {
+            xa_air_ra_lx_refill_loop(tail(pairs), cx, loc_map, occ, used, cons(iv, rem))
+        } else {
+            let rs = xa_air_ra_iv_ranges(iv);
+            let rp = cx[12];
+            let val_p = (code0 == 1);
+            let hot = if al_truthy(&(val_p)) {
+                (if (!rp.is_none()) { xa_air_ra_raw_hot_p(rp, rs) } else { None })
+            } else {
+                None
+            };
+            let code = (if al_truthy(&(hot)) { 9 } else { code0 });
+            let cands = al_vec_ref(cx[6], code);
+            let pmask = cx[7];
+            let cmask = (if al_truthy(&(hot)) { pmask[0] } else { (if (al_truthy(&(val_p)) && cx[13].contains_key(xa_air_ra_iv_class(iv))) { xa_air_ra_bm_andnot(pmask[1], pmask[0]) } else { al_vec_ref(pmask, code) }) });
+            let elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx));
+            let elig1 = (elig & (cx[10] | used));
+            let fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1);
+            let r0 = (if ((fi >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs)))) { fi } else { (if (!(elig1 == 0)) { xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) } else { -1 }) });
+            let r = if ((r0 < 0) && (w >= 40) && (!(elig == elig1))) {
+                xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
+            } else {
+                r0
+            };
+            if (r < 0) {
+                xa_air_ra_lx_refill_loop(tail(pairs), cx, loc_map, occ, used, cons(iv, rem))
+            } else {
+                xa_air_ra_lx_refill_loop(tail(pairs), cx, map_put(loc_map, iv[0], al_vec_ref(cx[4], r)), vec_set(occ, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ, r))), (used | al_wrap((1 << (r & 63)))), rem)
+            }
+        }
+    }
+}
+
+/// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+/// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+pub fn xa_air_ra_lx_refill_spills(sorted_ivs: Val, cx: Val, st: Val) -> Val {
+    let spills = st[2];
+    let wm = st[3];
+    if (spills.is_none() || vecp(wm)) {
+        st
+    } else {
+        let n = cx[4].len();
+        let occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)));
+        let res = xa_air_ra_lx_refill_loop(xa_air_ra_lx_refill_tag(spills, wm, None), cx, st[0], occ, st[4], None);
+        vec![nth(0, res), st[1], nth(1, res), wm, nth(2, res), st[5]]
+    }
+}
+
+/// True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+// local
+fn xa_air_ra_remat_rip_p(ins: Val) -> Val {
+    if (!ins.is_none()) {
+        if (xa_air_inst_op(ins).to_string() == "h.const") {
+            {
+                let args = xa_air_inst_args(ins);
+                if pairp(args) {
+                    if pairp(head(args)) {
+                        {
+                            let tag = head(head(args));
+                            (al_eq(tag, sym("imm-t")) || (al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-str"))))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+// local
+fn xa_air_ra_remat_any_rip_p(ks: Val, defs: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xa_air_ra_remat_rip_p(defs.get(head(ks))))) {
+        true
+    } else {
+        xa_air_ra_remat_any_rip_p(tail(ks), defs)
+    }
+}
+
+/// Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+// local
+fn xa_air_ra_remat_drop_rips(ks: Val, defs: Val, split: Val) -> Val {
+    if ks.is_none() {
+        split
+    } else if al_truthy(&(xa_air_ra_remat_rip_p(defs.get(head(ks))))) {
+        xa_air_ra_remat_drop_rips(tail(ks), defs, map_del(split, head(ks)))
+    } else {
+        xa_air_ra_remat_drop_rips(tail(ks), defs, split)
+    }
+}
+
+/// Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+// local
+fn xa_air_ra_remat_bump_uses(vns: Val, rips: Val, cnts: Val) -> Val {
+    if vns.is_none() {
+        cnts
+    } else {
+        let vn = head(vns);
+        xa_air_ra_remat_bump_uses(tail(vns), rips, if rips.contains_key(vn) {
+            {
+                let c = cnts.get(vn);
+                map_put(cnts, vn, (if c.is_none() { 1 } else { al_wrap((c + 1)) }))
+            }
+        } else {
+            cnts
+        })
+    }
+}
+
+/// Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+// local
+fn xa_air_ra_remat_cnt_insts(insts: Val, i: i64, n: i64, rips: Val, cnts: Val) -> Val {
+    if (i >= n) {
+        cnts
+    } else {
+        xa_air_ra_remat_cnt_insts(insts, al_wrap((i + 1)), n, rips, xa_air_ra_remat_bump_uses(xa_air_ra_remat_all_vars(xa_air_inst_args(al_vec_ref(insts, i)), None), rips, cnts))
+    }
+}
+
+/// Counts uses of RIP-relative candidates across blocks `b..nb`.
+// local
+fn xa_air_ra_remat_cnt_blks(blocks: Val, b: i64, nb: i64, rips: Val, cnts: Val) -> Val {
+    if (b >= nb) {
+        cnts
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let is = xa_air_blk_insts(blk);
+        let c1 = xa_air_ra_remat_cnt_insts(is, 0, is.len(), rips, cnts);
+        let tm = xa_air_blk_term(blk);
+        xa_air_ra_remat_cnt_blks(blocks, al_wrap((b + 1)), nb, rips, if tm.is_none() {
+            c1
+        } else {
+            xa_air_ra_remat_bump_uses(xa_air_ra_remat_all_vars(xa_air_term_args(tm), None), rips, c1)
+        })
+    }
+}
+
+/// Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+// local
+fn xa_air_ra_remat_prune_rip_uses(ks: Val, defs: Val, cnts: Val, max_uses: i64, split: Val) -> Val {
+    if ks.is_none() {
+        split
+    } else if (al_truthy(&(xa_air_ra_remat_rip_p(defs.get(head(ks))))) &&
+        al_truthy(&({
+            let c = cnts.get(head(ks));
+            ((!c.is_none()) && (c > max_uses))
+        }))) {
+        xa_air_ra_remat_prune_rip_uses(tail(ks), defs, cnts, max_uses, map_del(split, head(ks)))
+    } else {
+        xa_air_ra_remat_prune_rip_uses(tail(ks), defs, cnts, max_uses, split)
+    }
+}
+
+/// Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+/// functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+pub fn xa_air_ra_remat_presplit_keep_blks(split: Val, defs: Val, target: Val, air_fn: Val) -> Val {
+    if (!(xa_air_ra_tgt_name(target) == "x86-64")) {
+        xa_air_ra_remat_keep_val(map_keys(split), defs, split)
+    } else {
+        let ks = map_keys(split);
+        if (!(al_truthy(&(xa_air_ra_remat_any_rip_p(ks, defs))))) {
+            split
+        } else {
+            let blocks = xa_air_fn_blocks(air_fn);
+            let nb = blocks.len();
+            let bi0 = xa_air_fn_blkidx(air_fn);
+            let bmap = if (mapp(bi0) && (bi0.len() == nb)) {
+                bi0
+            } else {
+                xa_air_ra_bridge_blk_map_loop(blocks, 0, nb, HashMap::new())
+            };
+            if al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, bmap))) {
+                xa_air_ra_remat_drop_rips(ks, defs, split)
+            } else {
+                xa_air_ra_remat_prune_rip_uses(ks, defs, xa_air_ra_remat_cnt_blks(blocks, 0, nb, split, HashMap::new()), 3, split)
+            }
+        }
     }
 }
 

@@ -1131,6 +1131,61 @@
          (check "zfilt-zrun-e259" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level e259 6)) e259))
          (check "zfilt-zrun-eeof" (ok-is (z/zlib-decompress (z/zlib-compress-filtered-level eeof 6)) eeof)))))
 
+;; Build a sparse binary buffer >= 40 KiB (low 5-byte repeat rate) to exercise enc-2way-sparse and 32K block flushes.
+(def- sparse-binary-fixture ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 2654435761) 1013904223) 4294967295))
+           ((sb !strbuf) (strbuf-push-u32! sb nx)))
+      (sparse-binary-fixture n (fx+ i 4) nx sb))))
+
+;; Build a big-endian 64-bit golden-ratio counter fixture (64 KiB) to verify lazy-on-hit ratio vs level 1.
+(def- be-counter-fixture ((n i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= (fxshl k 3) n) (strbuf-to-str sb)
+    (let* ((v (fx* (fx+ k 1) 2654435761))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb
+                           (fxand (fxshr v 56) 255)) (fxand (fxshr v 48) 255))
+                           (fxand (fxshr v 40) 255)) (fxand (fxshr v 32) 255)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb
+                           (fxand (fxshr v 24) 255)) (fxand (fxshr v 16) 255))
+                           (fxand (fxshr v 8) 255)) (fxand v 255))))
+      (be-counter-fixture n (fx+ k 1) sb))))
+
+;; Exercise the sparse-binary fast path across multi-block flushes, >= 11B match extensions, BE counters,
+;; mixed random+text (ensuring level 6 stays <= level 1), and levels 4/6/7.
+(def- t-sparse-fast ((tl Tally)) -> Tally
+  (let* ((head (sparse-binary-fixture 36000 0 1337 (strbuf-new 36008)))
+         (long-match "0123456789ABCDEF0123456789ABCDEF")
+         (tail (sparse-binary-fixture 4096 0 9999 (strbuf-new 4104)))
+         (data (cat head long-match "XYZ" long-match tail "tail11"))
+         (c6 (z/deflate-compress data))
+         (c6b (z/deflate-compress data))
+         (c4 (z/deflate-compress-level data 4))
+         (c7 (z/deflate-compress-level data 7))
+         (be64 (be-counter-fixture 65536 0 (strbuf-new 65536)))
+         (be1 (z/deflate-compress-level be64 1))
+         (be6 (z/deflate-compress-level be64 6))
+         (rnd-blk (sparse-binary-fixture 4096 0 4242 (strbuf-new 4104)))
+         (txt-blk (json-doc 60))
+         (mixed (cat rnd-blk txt-blk txt-blk rnd-blk txt-blk txt-blk))
+         (m1 (z/deflate-compress-level mixed 1))
+         (m6 (z/deflate-compress-level mixed 6))
+         (esc (cat (sparse-binary-fixture 36000 0 7777 (strbuf-new 36008)) (json-doc 120)))
+         (esc6 (z/deflate-compress-level esc 6))
+         (ch1 (z/deflate-compress-chunk head 6 nil 0 0))
+         (ch2 (z/deflate-compress-chunk long-match 6 t (z/deflatechunk-pending-bits ch1) (z/deflatechunk-pending-cnt ch1))))
+    (->> tl
+      (check "sparse fast path level 6 round trip" (ok-is (z/deflate-decompress c6) data))
+      (check "sparse fast path level 6 deterministic" (equal c6 c6b))
+      (check "sparse fast path level 4 round trip" (ok-is (z/deflate-decompress c4) data))
+      (check "sparse fast path level 7 multi-head round trip" (ok-is (z/deflate-decompress c7) data))
+      (check "BE counter binary level 6 round trip" (ok-is (z/deflate-decompress be6) be64))
+      (check "BE counter binary level 6 < level 1 size" (fx< (len be6) (len be1)))
+      (check "mixed random+text level 6 round trip" (ok-is (z/deflate-decompress m6) mixed))
+      (check "mixed random+text level 6 <= level 1 size" (fx<= (len m6) (len m1)))
+      (check "sparse-to-multi escalation level 6 round trip" (ok-is (z/deflate-decompress esc6) esc))
+      (check "sparse streaming chunk round trip"
+        (ok-is (z/deflate-decompress (cat (z/deflatechunk-bytes ch1) (z/deflatechunk-bytes ch2))) (cat head long-match))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1148,7 +1203,8 @@
               (t-w4a)
               (t-w9b)
               (t-w4b-a)
-              (t-zfilt-zrun))))
+              (t-zfilt-zrun)
+              (t-sparse-fast))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

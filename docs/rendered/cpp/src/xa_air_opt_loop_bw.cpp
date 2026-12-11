@@ -303,8 +303,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -424,7 +423,12 @@ template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -833,7 +837,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               "rt_fbip_i64_vec_set",
               "rt_fbip_i32_vec_set",
               "rt_fbip_f32_vec_set",
-              "rt_fbip_u8_vec_set"
+              "rt_fbip_u8_vec_set",
+              "rt_fbip_u8_vec_set_u16",
+              "rt_fbip_u8_vec_set_u32",
+              "rt_fbip_u8_vec_set_u56"
             )
           );
         }
@@ -6300,6 +6307,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_len(back_m) == int64_t{0}) {
     return wr;
   } else {
+    const auto init_m = al_if(al_is_null(entry_seed), [&]() { return AlMap{}; }, [&]() { return al_put(AlMap{}, int64_t{0}, entry_seed); });
     const auto cr = xa_air_opt_kd_check_hdrs(
       al_map_keys(back_m),
       blocks,
@@ -6308,7 +6316,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{6}, wr),
       entry_seed,
       step,
-      AlMap{},
+      init_m,
       true
     );
     if (al_truthy(al_head(cr))) {
@@ -6394,7 +6402,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_pair(rv) &&
         (al_head(rv) == al_tail(rv)) &&
         al_truthy(xa_air_l_fixnum_fits(al_head(rv))) &&
-        al_truthy(xa_air_opt_kb_int_op_p(opstr)) &&
+        (al_truthy(xa_air_opt_kb_int_op_p(opstr)) || al_equal(opstr, "l.val.bits")) &&
         (!(al_truthy(xa_air_opt_kb_const_form_p(ins, al_head(rv)))))) {
         return xa_air_mk_inst(
           dsts,
@@ -6486,7 +6494,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_kd_fn_seeded(auto fn, auto entry_seed) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
-  if ((nb == int64_t{0}) || (!(al_truthy(xa_air_opt_kd_has_div_blks(blocks, int64_t{0}, nb))))) {
+  if ((nb == int64_t{0}) ||
+    ((!(al_truthy(xa_air_opt_kd_has_div_blks(blocks, int64_t{0}, nb)))) &&
+      (al_is_null(entry_seed) ||
+        (!al_truthy(xa_air_opt_loop_enabled_p(fn))) ||
+        (nb > int64_t{128})))) {
     return fn;
   } else {
     const auto valtbl = xa_air_fn_valtbl(fn);
@@ -6513,7 +6525,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       int64_t{1}
     );
     if (al_is_null(wr) ||
-      ((al_len(al_nth(int64_t{1}, wr)) == int64_t{0}) &&
+      (al_is_null(entry_seed) &&
+        (al_len(al_nth(int64_t{1}, wr)) == int64_t{0}) &&
         (al_len(al_nth(int64_t{2}, wr)) == int64_t{0}))) {
       return fn;
     } else {
@@ -6752,11 +6765,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-/// on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+/// Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+/// 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 // local
 [[nodiscard]] AlVal xa_air_opt_lh_op_ok_p(auto op) {
-  return (al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul"));
+  return (al_equal(op, "l.umulh") ||
+    al_equal(op, "l.mulh") ||
+    al_equal(op, "l.mul") ||
+    al_equal(op, "l.add") ||
+    al_equal(op, "l.sub") ||
+    al_equal(op, "l.xor"));
 }
 
 // local
@@ -6778,7 +6796,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
       const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
       if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
-        const auto w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? int64_t{6} : int64_t{1});
+        const auto w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? int64_t{6} : int64_t{2});
         const auto prev = al_if(al_has(cnt_m, c), [&]() { return al_get(cnt_m, c); }, [&]() { return int64_t{0}; });
         const auto nks = al_if((prev == int64_t{0}), [&]() { return al_cons(c, ks); }, [&]() { return ks; });
         return xa_air_opt_lh_count_insts(
@@ -7028,7 +7046,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl);
     const auto bids = al_nth(int64_t{1}, li);
     const auto pre = al_nth(int64_t{2}, li);
-    if (al_is_null(pre) || (!(al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm))))) {
+    if (al_is_null(pre) ||
+      (al_is_int(pre) && al_has(hm, pre)) ||
+      (!(al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm))))) {
       return xa_air_opt_lh_loops(
         al_tail(hdrs),
         hm,
@@ -7045,7 +7065,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     } else {
       const auto cr = xa_air_opt_lh_count_blks(bids, bm, AlMap{}, nullptr);
-      const auto pr = xa_air_opt_lh_pick_n(al_tail(cr), al_head(cr), valtbl, int64_t{2}, id, AlMap{}, nullptr);
+      const auto pr = xa_air_opt_lh_pick_n(al_tail(cr), al_head(cr), valtbl, int64_t{4}, id, AlMap{}, nullptr);
       const auto km = al_nth(int64_t{0}, pr);
       const auto pins = al_nth(int64_t{1}, pr);
       if (al_is_null(pins)) {

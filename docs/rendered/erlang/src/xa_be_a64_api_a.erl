@@ -2035,12 +2035,17 @@ xa_be_a64_sv_nomv_safe_p(Xs) ->
                 (al_nth(2, Ins) =:= 28) andalso
                 (al_nth(3, Ins) =:= 224)) of
                 true -> nil;
-                false -> case (((Op =:= 'str-x') orelse (Op =:= 'stur-x')) andalso
-                    (al_nth(2, Ins) =:= 28) andalso
-                    (al_nth(3, Ins) =:= 224) andalso
-                    (not (al_nth(1, Ins) =:= 31))) of
+                false -> case (((Op =:= 'ldp-off') orelse (Op =:= 'stp-off')) andalso
+                    (al_nth(3, Ins) =:= 28) andalso
+                    ((al_nth(4, Ins) =:= 27) orelse (al_nth(4, Ins) =:= 28))) of
                     true -> nil;
-                    false -> xa_be_a64_sv_nomv_safe_p(al_cdr(Xs))
+                    false -> case (((Op =:= 'str-x') orelse (Op =:= 'stur-x')) andalso
+                        (al_nth(2, Ins) =:= 28) andalso
+                        (al_nth(3, Ins) =:= 224) andalso
+                        (not (al_nth(1, Ins) =:= 31))) of
+                        true -> nil;
+                        false -> xa_be_a64_sv_nomv_safe_p(al_cdr(Xs))
+                    end
                 end
             end
     end.

@@ -2141,7 +2141,10 @@ xa_be_a64_peep_pair_copy16(Xs, X16Ok, X17Ok) ->
                                 true -> al_div(Dlo, 8);
                                 false -> 999
                             end,
-                            DqOk = ((Dq >= -64) andalso (Dq =< 63) andalso ((not (al_nth(3, M1) =:= 28)) orelse (Dlo >= 232))),
+                            DqOk = ((Dq >= -64) andalso
+                                (Dq =< 63) andalso
+                                ((not (al_nth(3, M1) =:= 28)) orelse (Dlo >= 232)) andalso
+                                (not ((al_nth(3, M1) =:= 29) andalso (Dlo >= -16) andalso (Dlo =< 8)))),
                             case (not al_truthy(DqOk)) of
                                 true -> nil;
                                 false -> case (al_truthy(Sfwd) orelse al_truthy(Srev)) of
@@ -3925,7 +3928,10 @@ xa_be_a64_post_find_cset_def(RevTail, Bop, R, Rbit, Tgt, Fuel, MidsFwd) ->
                     (al_nth(1, Ins) =:= R) andalso
                     (al_nth(4, Ins) =:= 0) andalso
                     (al_nth(2, Ins) < 31) andalso
-                    al_truthy(xa_be_a64_post_mids_no_write_p(MidsFwd, xa_be_a64_peep_gbit(al_nth(2, Ins))))) of
+                    ((MidsFwd =:= nil orelse MidsFwd =:= []) orelse
+                        ((al_nth(2, Ins) >= 0) andalso
+                            (al_nth(2, Ins) =< 28) andalso
+                            al_truthy(xa_be_a64_post_mids_no_write_p(MidsFwd, xa_be_a64_peep_gbit(al_nth(2, Ins))))))) of
                     true -> Bit = (al_wrap((64 - al_nth(3, Ins))) band 63),
                     al_cons([
     case (Bop =:= cbz) of
@@ -3997,9 +4003,12 @@ xa_be_a64_post_b1_step(Ins, B1m) ->
     Ud = xa_be_a64_peep_live_ud(Ins, 477630463, 477626369, nil),
     D = case (Op =:= movk) of
         true -> xa_be_a64_peep_gbit(al_nth(1, Ins));
-        false -> case (Ud =:= 536870911) of
-            true -> 536870911;
-            false -> (Ud bsr 29)
+        false -> case ((Op =:= bl) orelse (Op =:= blr)) of
+            true -> ((Ud bsr 29) bor 262144);
+            false -> case (Ud =:= 536870911) of
+                true -> 536870911;
+                false -> (Ud bsr 29)
+            end
         end
     end,
     B1a = (B1m band (536870911 bxor D)),
@@ -4008,6 +4017,7 @@ xa_be_a64_post_b1_step(Ins, B1m) ->
         false -> case ((Op =:= movz) andalso
             (al_nth(1, Ins) < 29) andalso
             (al_nth(3, Ins) =:= 0) andalso
+            (al_nth(2, Ins) >= 0) andalso
             (al_nth(2, Ins) =< 1)) of
             true -> (B1a bor xa_be_a64_peep_gbit(al_nth(1, Ins)));
             false -> case ((Op =:= 'and-bm') andalso

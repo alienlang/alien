@@ -1163,11 +1163,12 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
         al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, [mapPut(fit61M, d0, true), allocM, fstore1], tmpId, accKeep, nchgKeep);
       } else if (((c2 === 108n) && al_equal(opstr, "l.loadx") && pairp(args))) {
-        const lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M);
+        const lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M);
+        const lxf = ((lxf0 === null) ? xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) : lxf0);
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, ((lxf === null) ? accKeep : xaAirOptLSrAcc(insts, i, lxf, acc, chg, true)), (al_truthy(nchgKeep) ? nchgKeep : al_bool((!(lxf === null)))));
       } else if (((c2 === 117n) &&
         al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
-        (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem")) &&
+        (al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem") || al_equal(opstr, "l.umulh")) &&
         pairp(args) &&
         pairp(tail(args)) &&
         al_equal(al_str(xaAirVOpType(nth(0n, args), valtbl)), "i64"))) {
@@ -1343,7 +1344,39 @@ function xaAirOptLSrUnsignedDivrem(insts: readonly unknown[], i: bigint, n: bigi
     )
   );
   const isRem = al_equal(opstr, "l.urem");
-  if ((!al_truthy(dOk))) {
+  if (al_equal(opstr, "l.umulh")) {
+    return xaWordLSrUmulhStep(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0M,
+      ci64M,
+      cb1M,
+      notB1M,
+      defM,
+      subst,
+      ext1,
+      tmpId,
+      acc,
+      chg,
+      accKeep,
+      nchgKeep,
+      d0,
+      dsts,
+      a0,
+      a1,
+      ca,
+      cb,
+      facts,
+      isrc,
+      attrs,
+      fit61M,
+      allocM,
+      fstore1
+    );
+  } else if ((!al_truthy(dOk))) {
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep);
   } else if (((!(ca === null)) &&
     numberp(tail(ca)) &&

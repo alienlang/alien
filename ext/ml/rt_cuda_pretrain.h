@@ -966,20 +966,19 @@ alien_pt_xent_smem(const void *logits, const void *__restrict__ tgt, void *dlogi
     __syncthreads();
 
     const float l2e = 1.4426950408889634f;
-    const float Ml2 = M * l2e;
     float s = 0.0f;
     const bool valid_row = !anynan && M != PT_NEG_INF;
     if (valid_row) {
         for (int i = threadIdx.x; i < V8; i += 512) {
             uint4 u = s_xrow[i];
-            float e0 = pt_ex2_fast(__uint_as_float(u.x << 16) * l2e - Ml2);
-            float e1 = pt_ex2_fast(__uint_as_float(u.x & 0xFFFF0000u) * l2e - Ml2);
-            float e2 = pt_ex2_fast(__uint_as_float(u.y << 16) * l2e - Ml2);
-            float e3 = pt_ex2_fast(__uint_as_float(u.y & 0xFFFF0000u) * l2e - Ml2);
-            float e4 = pt_ex2_fast(__uint_as_float(u.z << 16) * l2e - Ml2);
-            float e5 = pt_ex2_fast(__uint_as_float(u.z & 0xFFFF0000u) * l2e - Ml2);
-            float e6 = pt_ex2_fast(__uint_as_float(u.w << 16) * l2e - Ml2);
-            float e7 = pt_ex2_fast(__uint_as_float(u.w & 0xFFFF0000u) * l2e - Ml2);
+            float e0 = pt_ex2_fast((__uint_as_float(u.x << 16) - M) * l2e);
+            float e1 = pt_ex2_fast((__uint_as_float(u.x & 0xFFFF0000u) - M) * l2e);
+            float e2 = pt_ex2_fast((__uint_as_float(u.y << 16) - M) * l2e);
+            float e3 = pt_ex2_fast((__uint_as_float(u.y & 0xFFFF0000u) - M) * l2e);
+            float e4 = pt_ex2_fast((__uint_as_float(u.z << 16) - M) * l2e);
+            float e5 = pt_ex2_fast((__uint_as_float(u.z & 0xFFFF0000u) - M) * l2e);
+            float e6 = pt_ex2_fast((__uint_as_float(u.w << 16) - M) * l2e);
+            float e7 = pt_ex2_fast((__uint_as_float(u.w & 0xFFFF0000u) - M) * l2e);
             s += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
         }
     }
@@ -999,14 +998,14 @@ alien_pt_xent_smem(const void *logits, const void *__restrict__ tgt, void *dlogi
     const int trem = (t >= 0 && t < V) ? ((int)t & 7) : -1;
     for (int i = threadIdx.x; i < V8; i += 512) {
         uint4 u = s_xrow[i];
-        float a0 = pt_ex2_fast(__uint_as_float(u.x << 16) * l2e - Ml2) * invS_rs;
-        float a1 = pt_ex2_fast(__uint_as_float(u.x & 0xFFFF0000u) * l2e - Ml2) * invS_rs;
-        float a2 = pt_ex2_fast(__uint_as_float(u.y << 16) * l2e - Ml2) * invS_rs;
-        float a3 = pt_ex2_fast(__uint_as_float(u.y & 0xFFFF0000u) * l2e - Ml2) * invS_rs;
-        float a4 = pt_ex2_fast(__uint_as_float(u.z << 16) * l2e - Ml2) * invS_rs;
-        float a5 = pt_ex2_fast(__uint_as_float(u.z & 0xFFFF0000u) * l2e - Ml2) * invS_rs;
-        float a6 = pt_ex2_fast(__uint_as_float(u.w << 16) * l2e - Ml2) * invS_rs;
-        float a7 = pt_ex2_fast(__uint_as_float(u.w & 0xFFFF0000u) * l2e - Ml2) * invS_rs;
+        float a0 = pt_ex2_fast((__uint_as_float(u.x << 16) - M) * l2e) * invS_rs;
+        float a1 = pt_ex2_fast((__uint_as_float(u.x & 0xFFFF0000u) - M) * l2e) * invS_rs;
+        float a2 = pt_ex2_fast((__uint_as_float(u.y << 16) - M) * l2e) * invS_rs;
+        float a3 = pt_ex2_fast((__uint_as_float(u.y & 0xFFFF0000u) - M) * l2e) * invS_rs;
+        float a4 = pt_ex2_fast((__uint_as_float(u.z << 16) - M) * l2e) * invS_rs;
+        float a5 = pt_ex2_fast((__uint_as_float(u.z & 0xFFFF0000u) - M) * l2e) * invS_rs;
+        float a6 = pt_ex2_fast((__uint_as_float(u.w << 16) - M) * l2e) * invS_rs;
+        float a7 = pt_ex2_fast((__uint_as_float(u.w & 0xFFFF0000u) - M) * l2e) * invS_rs;
         if (i == t8) {
             if (trem == 0) a0 -= rs; else if (trem == 1) a1 -= rs;
             else if (trem == 2) a2 -= rs; else if (trem == 3) a3 -= rs;
@@ -1262,7 +1261,7 @@ alien_pt_emb_lazy_step(float *__restrict__ p, const float *__restrict__ g, float
     float clip = 1.f;
     if (max_norm > 0.f) {
         float c = max_norm / (sqrtf(state[1]) + 1e-6f);
-        clip = c < 1.f ? c : 1.f;
+        asm("min.NaN.f32 %0, %1, 0f3F800000;" : "=f"(clip) : "f"(c));
     }
     const int cur = (int)state[0];
     const float step_size = state[2], bc2s = state[3];
@@ -25872,7 +25871,6 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\n"
     "$L__BB18_21:\n"
     "\tbar.sync \t0;\n"
-    "\tmul.f32 \t%f15, %f12, 0f3FB8AA3B;\n"
     "\tsetp.eq.f32 \t%p27, %f12, 0fFF800000;\n"
     "\tsetp.nan.f32 \t%p28, %f12, %f12;\n"
     "\tor.pred  \t%p29, %p27, %p28;\n"
@@ -25894,57 +25892,57 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r166, %r167, %r168, %r169}, [%r20];\n"
     "\tshl.b32 \t%r174, %r166, 16;\n"
     "\tmov.b32 \t%f276, %r174;\n"
-    "\tmul.f32 \t%f277, %f276, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f261, %f277, %f15;\n"
+    "\tsub.f32 \t%f277, %f276, %f12;\n"
+    "\tmul.f32 \t%f261, %f277, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f260, %f261;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r175, %r166, -65536;\n"
     "\tmov.b32 \t%f278, %r175;\n"
-    "\tmul.f32 \t%f279, %f278, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f263, %f279, %f15;\n"
+    "\tsub.f32 \t%f279, %f278, %f12;\n"
+    "\tmul.f32 \t%f263, %f279, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f262, %f263;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r176, %r167, 16;\n"
     "\tmov.b32 \t%f280, %r176;\n"
-    "\tmul.f32 \t%f281, %f280, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f265, %f281, %f15;\n"
+    "\tsub.f32 \t%f281, %f280, %f12;\n"
+    "\tmul.f32 \t%f265, %f281, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f264, %f265;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r177, %r167, -65536;\n"
     "\tmov.b32 \t%f282, %r177;\n"
-    "\tmul.f32 \t%f283, %f282, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f267, %f283, %f15;\n"
+    "\tsub.f32 \t%f283, %f282, %f12;\n"
+    "\tmul.f32 \t%f267, %f283, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f266, %f267;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r178, %r168, 16;\n"
     "\tmov.b32 \t%f284, %r178;\n"
-    "\tmul.f32 \t%f285, %f284, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f269, %f285, %f15;\n"
+    "\tsub.f32 \t%f285, %f284, %f12;\n"
+    "\tmul.f32 \t%f269, %f285, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f268, %f269;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r179, %r168, -65536;\n"
     "\tmov.b32 \t%f286, %r179;\n"
-    "\tmul.f32 \t%f287, %f286, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f271, %f287, %f15;\n"
+    "\tsub.f32 \t%f287, %f286, %f12;\n"
+    "\tmul.f32 \t%f271, %f287, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f270, %f271;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r180, %r169, 16;\n"
     "\tmov.b32 \t%f288, %r180;\n"
-    "\tmul.f32 \t%f289, %f288, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f273, %f289, %f15;\n"
+    "\tsub.f32 \t%f289, %f288, %f12;\n"
+    "\tmul.f32 \t%f273, %f289, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f272, %f273;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r181, %r169, -65536;\n"
     "\tmov.b32 \t%f290, %r181;\n"
-    "\tmul.f32 \t%f291, %f290, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f275, %f291, %f15;\n"
+    "\tsub.f32 \t%f291, %f290, %f12;\n"
+    "\tmul.f32 \t%f275, %f291, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f274, %f275;\n"
     "\t// end inline asm\n"
@@ -25972,57 +25970,57 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r186, %r187, %r188, %r189}, [%r331+-8192];\n"
     "\tshl.b32 \t%r194, %r186, 16;\n"
     "\tmov.b32 \t%f331, %r194;\n"
-    "\tmul.f32 \t%f332, %f331, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f300, %f332, %f15;\n"
+    "\tsub.f32 \t%f332, %f331, %f12;\n"
+    "\tmul.f32 \t%f300, %f332, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f299, %f300;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r195, %r186, -65536;\n"
     "\tmov.b32 \t%f333, %r195;\n"
-    "\tmul.f32 \t%f334, %f333, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f302, %f334, %f15;\n"
+    "\tsub.f32 \t%f334, %f333, %f12;\n"
+    "\tmul.f32 \t%f302, %f334, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f301, %f302;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r196, %r187, 16;\n"
     "\tmov.b32 \t%f335, %r196;\n"
-    "\tmul.f32 \t%f336, %f335, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f304, %f336, %f15;\n"
+    "\tsub.f32 \t%f336, %f335, %f12;\n"
+    "\tmul.f32 \t%f304, %f336, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f303, %f304;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r197, %r187, -65536;\n"
     "\tmov.b32 \t%f337, %r197;\n"
-    "\tmul.f32 \t%f338, %f337, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f306, %f338, %f15;\n"
+    "\tsub.f32 \t%f338, %f337, %f12;\n"
+    "\tmul.f32 \t%f306, %f338, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f305, %f306;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r198, %r188, 16;\n"
     "\tmov.b32 \t%f339, %r198;\n"
-    "\tmul.f32 \t%f340, %f339, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f308, %f340, %f15;\n"
+    "\tsub.f32 \t%f340, %f339, %f12;\n"
+    "\tmul.f32 \t%f308, %f340, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f307, %f308;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r199, %r188, -65536;\n"
     "\tmov.b32 \t%f341, %r199;\n"
-    "\tmul.f32 \t%f342, %f341, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f310, %f342, %f15;\n"
+    "\tsub.f32 \t%f342, %f341, %f12;\n"
+    "\tmul.f32 \t%f310, %f342, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f309, %f310;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r200, %r189, 16;\n"
     "\tmov.b32 \t%f343, %r200;\n"
-    "\tmul.f32 \t%f344, %f343, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f312, %f344, %f15;\n"
+    "\tsub.f32 \t%f344, %f343, %f12;\n"
+    "\tmul.f32 \t%f312, %f344, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f311, %f312;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r201, %r189, -65536;\n"
     "\tmov.b32 \t%f345, %r201;\n"
-    "\tmul.f32 \t%f346, %f345, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f314, %f346, %f15;\n"
+    "\tsub.f32 \t%f346, %f345, %f12;\n"
+    "\tmul.f32 \t%f314, %f346, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f313, %f314;\n"
     "\t// end inline asm\n"
@@ -26037,57 +26035,57 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r202, %r203, %r204, %r205}, [%r331];\n"
     "\tshl.b32 \t%r210, %r202, 16;\n"
     "\tmov.b32 \t%f355, %r210;\n"
-    "\tmul.f32 \t%f356, %f355, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f316, %f356, %f15;\n"
+    "\tsub.f32 \t%f356, %f355, %f12;\n"
+    "\tmul.f32 \t%f316, %f356, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f315, %f316;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r211, %r202, -65536;\n"
     "\tmov.b32 \t%f357, %r211;\n"
-    "\tmul.f32 \t%f358, %f357, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f318, %f358, %f15;\n"
+    "\tsub.f32 \t%f358, %f357, %f12;\n"
+    "\tmul.f32 \t%f318, %f358, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f317, %f318;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r212, %r203, 16;\n"
     "\tmov.b32 \t%f359, %r212;\n"
-    "\tmul.f32 \t%f360, %f359, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f320, %f360, %f15;\n"
+    "\tsub.f32 \t%f360, %f359, %f12;\n"
+    "\tmul.f32 \t%f320, %f360, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f319, %f320;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r213, %r203, -65536;\n"
     "\tmov.b32 \t%f361, %r213;\n"
-    "\tmul.f32 \t%f362, %f361, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f322, %f362, %f15;\n"
+    "\tsub.f32 \t%f362, %f361, %f12;\n"
+    "\tmul.f32 \t%f322, %f362, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f321, %f322;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r214, %r204, 16;\n"
     "\tmov.b32 \t%f363, %r214;\n"
-    "\tmul.f32 \t%f364, %f363, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f324, %f364, %f15;\n"
+    "\tsub.f32 \t%f364, %f363, %f12;\n"
+    "\tmul.f32 \t%f324, %f364, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f323, %f324;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r215, %r204, -65536;\n"
     "\tmov.b32 \t%f365, %r215;\n"
-    "\tmul.f32 \t%f366, %f365, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f326, %f366, %f15;\n"
+    "\tsub.f32 \t%f366, %f365, %f12;\n"
+    "\tmul.f32 \t%f326, %f366, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f325, %f326;\n"
     "\t// end inline asm\n"
     "\tshl.b32 \t%r216, %r205, 16;\n"
     "\tmov.b32 \t%f367, %r216;\n"
-    "\tmul.f32 \t%f368, %f367, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f328, %f368, %f15;\n"
+    "\tsub.f32 \t%f368, %f367, %f12;\n"
+    "\tmul.f32 \t%f328, %f368, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f327, %f328;\n"
     "\t// end inline asm\n"
     "\tand.b32  \t%r217, %r205, -65536;\n"
     "\tmov.b32 \t%f369, %r217;\n"
-    "\tmul.f32 \t%f370, %f369, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f330, %f370, %f15;\n"
+    "\tsub.f32 \t%f370, %f369, %f12;\n"
+    "\tmul.f32 \t%f330, %f370, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f329, %f330;\n"
     "\t// end inline asm\n"
@@ -26227,64 +26225,64 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r245, %r246, %r247, %r248}, [%r20];\n"
     "\tshl.b32 \t%r253, %r245, 16;\n"
     "\tmov.b32 \t%f440, %r253;\n"
-    "\tmul.f32 \t%f441, %f440, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f425, %f441, %f15;\n"
+    "\tsub.f32 \t%f441, %f440, %f12;\n"
+    "\tmul.f32 \t%f425, %f441, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f424, %f425;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f564, %f563, %f424;\n"
     "\tand.b32  \t%r254, %r245, -65536;\n"
     "\tmov.b32 \t%f442, %r254;\n"
-    "\tmul.f32 \t%f443, %f442, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f427, %f443, %f15;\n"
+    "\tsub.f32 \t%f443, %f442, %f12;\n"
+    "\tmul.f32 \t%f427, %f443, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f426, %f427;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f565, %f563, %f426;\n"
     "\tshl.b32 \t%r255, %r246, 16;\n"
     "\tmov.b32 \t%f444, %r255;\n"
-    "\tmul.f32 \t%f445, %f444, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f429, %f445, %f15;\n"
+    "\tsub.f32 \t%f445, %f444, %f12;\n"
+    "\tmul.f32 \t%f429, %f445, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f428, %f429;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f566, %f563, %f428;\n"
     "\tand.b32  \t%r256, %r246, -65536;\n"
     "\tmov.b32 \t%f446, %r256;\n"
-    "\tmul.f32 \t%f447, %f446, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f431, %f447, %f15;\n"
+    "\tsub.f32 \t%f447, %f446, %f12;\n"
+    "\tmul.f32 \t%f431, %f447, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f430, %f431;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f567, %f563, %f430;\n"
     "\tshl.b32 \t%r257, %r247, 16;\n"
     "\tmov.b32 \t%f448, %r257;\n"
-    "\tmul.f32 \t%f449, %f448, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f433, %f449, %f15;\n"
+    "\tsub.f32 \t%f449, %f448, %f12;\n"
+    "\tmul.f32 \t%f433, %f449, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f432, %f433;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f568, %f563, %f432;\n"
     "\tand.b32  \t%r258, %r247, -65536;\n"
     "\tmov.b32 \t%f450, %r258;\n"
-    "\tmul.f32 \t%f451, %f450, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f435, %f451, %f15;\n"
+    "\tsub.f32 \t%f451, %f450, %f12;\n"
+    "\tmul.f32 \t%f435, %f451, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f434, %f435;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f569, %f563, %f434;\n"
     "\tshl.b32 \t%r259, %r248, 16;\n"
     "\tmov.b32 \t%f452, %r259;\n"
-    "\tmul.f32 \t%f453, %f452, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f437, %f453, %f15;\n"
+    "\tsub.f32 \t%f453, %f452, %f12;\n"
+    "\tmul.f32 \t%f437, %f453, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f436, %f437;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f570, %f563, %f436;\n"
     "\tand.b32  \t%r260, %r248, -65536;\n"
     "\tmov.b32 \t%f454, %r260;\n"
-    "\tmul.f32 \t%f455, %f454, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f439, %f455, %f15;\n"
+    "\tsub.f32 \t%f455, %f454, %f12;\n"
+    "\tmul.f32 \t%f439, %f455, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f438, %f439;\n"
     "\t// end inline asm\n"
@@ -26410,64 +26408,64 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r273, %r274, %r275, %r276}, [%r335+-8192];\n"
     "\tshl.b32 \t%r281, %r273, 16;\n"
     "\tmov.b32 \t%f482, %r281;\n"
-    "\tmul.f32 \t%f483, %f482, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f467, %f483, %f15;\n"
+    "\tsub.f32 \t%f483, %f482, %f12;\n"
+    "\tmul.f32 \t%f467, %f483, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f466, %f467;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f572, %f563, %f466;\n"
     "\tand.b32  \t%r282, %r273, -65536;\n"
     "\tmov.b32 \t%f484, %r282;\n"
-    "\tmul.f32 \t%f485, %f484, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f469, %f485, %f15;\n"
+    "\tsub.f32 \t%f485, %f484, %f12;\n"
+    "\tmul.f32 \t%f469, %f485, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f468, %f469;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f573, %f563, %f468;\n"
     "\tshl.b32 \t%r283, %r274, 16;\n"
     "\tmov.b32 \t%f486, %r283;\n"
-    "\tmul.f32 \t%f487, %f486, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f471, %f487, %f15;\n"
+    "\tsub.f32 \t%f487, %f486, %f12;\n"
+    "\tmul.f32 \t%f471, %f487, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f470, %f471;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f574, %f563, %f470;\n"
     "\tand.b32  \t%r284, %r274, -65536;\n"
     "\tmov.b32 \t%f488, %r284;\n"
-    "\tmul.f32 \t%f489, %f488, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f473, %f489, %f15;\n"
+    "\tsub.f32 \t%f489, %f488, %f12;\n"
+    "\tmul.f32 \t%f473, %f489, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f472, %f473;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f575, %f563, %f472;\n"
     "\tshl.b32 \t%r285, %r275, 16;\n"
     "\tmov.b32 \t%f490, %r285;\n"
-    "\tmul.f32 \t%f491, %f490, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f475, %f491, %f15;\n"
+    "\tsub.f32 \t%f491, %f490, %f12;\n"
+    "\tmul.f32 \t%f475, %f491, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f474, %f475;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f576, %f563, %f474;\n"
     "\tand.b32  \t%r286, %r275, -65536;\n"
     "\tmov.b32 \t%f492, %r286;\n"
-    "\tmul.f32 \t%f493, %f492, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f477, %f493, %f15;\n"
+    "\tsub.f32 \t%f493, %f492, %f12;\n"
+    "\tmul.f32 \t%f477, %f493, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f476, %f477;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f577, %f563, %f476;\n"
     "\tshl.b32 \t%r287, %r276, 16;\n"
     "\tmov.b32 \t%f494, %r287;\n"
-    "\tmul.f32 \t%f495, %f494, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f479, %f495, %f15;\n"
+    "\tsub.f32 \t%f495, %f494, %f12;\n"
+    "\tmul.f32 \t%f479, %f495, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f478, %f479;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f578, %f563, %f478;\n"
     "\tand.b32  \t%r288, %r276, -65536;\n"
     "\tmov.b32 \t%f496, %r288;\n"
-    "\tmul.f32 \t%f497, %f496, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f481, %f497, %f15;\n"
+    "\tsub.f32 \t%f497, %f496, %f12;\n"
+    "\tmul.f32 \t%f481, %f497, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f480, %f481;\n"
     "\t// end inline asm\n"
@@ -26496,64 +26494,64 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tld.shared.v4.u32 \t{%r297, %r298, %r299, %r300}, [%r323+8192];\n"
     "\tshl.b32 \t%r305, %r297, 16;\n"
     "\tmov.b32 \t%f524, %r305;\n"
-    "\tmul.f32 \t%f525, %f524, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f509, %f525, %f15;\n"
+    "\tsub.f32 \t%f525, %f524, %f12;\n"
+    "\tmul.f32 \t%f509, %f525, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f508, %f509;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f580, %f563, %f508;\n"
     "\tand.b32  \t%r306, %r297, -65536;\n"
     "\tmov.b32 \t%f526, %r306;\n"
-    "\tmul.f32 \t%f527, %f526, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f511, %f527, %f15;\n"
+    "\tsub.f32 \t%f527, %f526, %f12;\n"
+    "\tmul.f32 \t%f511, %f527, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f510, %f511;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f581, %f563, %f510;\n"
     "\tshl.b32 \t%r307, %r298, 16;\n"
     "\tmov.b32 \t%f528, %r307;\n"
-    "\tmul.f32 \t%f529, %f528, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f513, %f529, %f15;\n"
+    "\tsub.f32 \t%f529, %f528, %f12;\n"
+    "\tmul.f32 \t%f513, %f529, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f512, %f513;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f582, %f563, %f512;\n"
     "\tand.b32  \t%r308, %r298, -65536;\n"
     "\tmov.b32 \t%f530, %r308;\n"
-    "\tmul.f32 \t%f531, %f530, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f515, %f531, %f15;\n"
+    "\tsub.f32 \t%f531, %f530, %f12;\n"
+    "\tmul.f32 \t%f515, %f531, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f514, %f515;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f583, %f563, %f514;\n"
     "\tshl.b32 \t%r309, %r299, 16;\n"
     "\tmov.b32 \t%f532, %r309;\n"
-    "\tmul.f32 \t%f533, %f532, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f517, %f533, %f15;\n"
+    "\tsub.f32 \t%f533, %f532, %f12;\n"
+    "\tmul.f32 \t%f517, %f533, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f516, %f517;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f584, %f563, %f516;\n"
     "\tand.b32  \t%r310, %r299, -65536;\n"
     "\tmov.b32 \t%f534, %r310;\n"
-    "\tmul.f32 \t%f535, %f534, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f519, %f535, %f15;\n"
+    "\tsub.f32 \t%f535, %f534, %f12;\n"
+    "\tmul.f32 \t%f519, %f535, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f518, %f519;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f585, %f563, %f518;\n"
     "\tshl.b32 \t%r311, %r300, 16;\n"
     "\tmov.b32 \t%f536, %r311;\n"
-    "\tmul.f32 \t%f537, %f536, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f521, %f537, %f15;\n"
+    "\tsub.f32 \t%f537, %f536, %f12;\n"
+    "\tmul.f32 \t%f521, %f537, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f520, %f521;\n"
     "\t// end inline asm\n"
     "\tmul.f32 \t%f586, %f563, %f520;\n"
     "\tand.b32  \t%r312, %r300, -65536;\n"
     "\tmov.b32 \t%f538, %r312;\n"
-    "\tmul.f32 \t%f539, %f538, 0f3FB8AA3B;\n"
-    "\tsub.f32 \t%f523, %f539, %f15;\n"
+    "\tsub.f32 \t%f539, %f538, %f12;\n"
+    "\tmul.f32 \t%f523, %f539, 0f3FB8AA3B;\n"
     "\t// begin inline asm\n"
     "\tex2.approx.ftz.f32 %f522, %f523;\n"
     "\t// end inline asm\n"
@@ -27832,7 +27830,7 @@ static const char RT_CUDA_PRETRAIN_PTX[] =
     "\tsqrt.rn.f32 \t%f13, %f12;\n"
     "\tadd.f32 \t%f14, %f13, 0f358637BD;\n"
     "\tdiv.rn.f32 \t%f15, %f10, %f14;\n"
-    "\tmin.f32 \t%f51, %f15, 0f3F800000;\n"
+    "\tmin.NaN.f32 \t%f51, %f15, 0f3F800000;\n"
     "\n"
     "$L__BB26_2:\n"
     "\tld.global.nc.f32 \t%f3, [%rd3+8];\n"
@@ -28690,10 +28688,18 @@ static RtPretrainCtx *rt_pt_ctx(RtState *st, char *errcode, char *errbuf, size_t
     return cx;
 }
 
+/* True iff two device byte ranges [a0, a0 + ab) and [b0, b0 + bb) overlap. */
+static bool rt_pt_bytes_overlap(CUdeviceptr a0, uint64_t ab, CUdeviceptr b0, uint64_t bb) {
+    if (!a0 || !b0 || ab == 0 || bb == 0) return false;
+    uint64_t ua = (uint64_t)a0, ub = (uint64_t)b0;
+    return (ua <= ub) ? ((ub - ua) < ab) : ((ua - ub) < bb);
+}
+
 static bool rt_pt_launch(RtState *st, CUfunction fn, unsigned gx, unsigned bx, unsigned smem, void **params,
                          const char *what, char *errcode, char *errbuf, size_t errsz) {
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         PT_ERR("ERR_CUDA", "%s launch failed: %d", what, (int)r);
         return false;
     }
@@ -29026,7 +29032,11 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, int ntoks, char *er
         RtSlot *state = rt_pt_slot(st, toks[3], DT_F32, 64, "state", errcode, errbuf, errsz);
         RtSlot *out = state ? rt_pt_slot(st, toks[4], DT_F64, 2, "out", errcode, errbuf, errsz) : NULL;
         if (!out) return false;
-        if (state == out) {
+        if ((state->dev_ptr & 7u) != 0) {
+            PT_ERR("ERR_INVALID_ARG", "PT_NORM_EXPORT: state must be 8-byte aligned");
+            return false;
+        }
+        if (state == out || rt_pt_bytes_overlap(state->dev_ptr, 16u, out->dev_ptr, 16u)) {
             PT_ERR("ERR_INVALID_ARG", "PT_NORM_EXPORT: state and out alias");
             return false;
         }
@@ -29057,6 +29067,11 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, int ntoks, char *er
         return false;
     RtSlot *z = rt_pt_slot(st, toks[5], DT_F32, 1, "z", errcode, errbuf, errsz);
     if (!z) return false;
+    if (z == in || (sub && z == sub) || rt_pt_bytes_overlap(z->dev_ptr, 4u, in->dev_ptr, 16u) ||
+        (sub && rt_pt_bytes_overlap(z->dev_ptr, 4u, sub->dev_ptr, 16u))) {
+        PT_ERR("ERR_INVALID_ARG", "PT_NORM_DUMMY: z overlaps input");
+        return false;
+    }
     CUdeviceptr pi = in->dev_ptr, psub = sub ? sub->dev_ptr : (CUdeviceptr)0, pz = z->dev_ptr;
     void *params[3] = {&pi, &psub, &pz};
     return rt_pt_launch(st, cx->fn_norm_dummy, 1u, 32u, 0u, params, "PT_NORM_DUMMY", errcode, errbuf, errsz);
@@ -29078,6 +29093,10 @@ static bool rt_pt_sumsq(RtState *st, char **toks, int ntoks, char *errcode, char
     if (!rt_xf_need(&x, true, XF_FLOAT, n, "x", errcode, errbuf, errsz)) return false;
     RtSlot *buf = rt_pt_slot(st, toks[5], DT_F64, 2, "buf", errcode, errbuf, errsz);
     if (!buf) return false;
+    if (rt_pt_bytes_overlap(x.ptr, (uint64_t)n * (uint64_t)rt_dtype_size(x.dt), buf->dev_ptr, 16u)) {
+        PT_ERR("ERR_INVALID_ARG", "PT_SUMSQ: x overlaps buf");
+        return false;
+    }
     RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
     if (!cx) return false;
     if (n == 0) return true;
@@ -29163,7 +29182,7 @@ static bool rt_pt_rope_table(RtState *st, char **toks, int ntoks, char *errcode,
     RtSlot *c = rt_pt_slot(st, toks[3], DT_F32, n, "cos", errcode, errbuf, errsz);
     RtSlot *sn = c ? rt_pt_slot(st, toks[4], DT_F32, n, "sin", errcode, errbuf, errsz) : NULL;
     if (!sn) return false;
-    if (c == sn) {
+    if (c == sn || rt_pt_bytes_overlap(c->dev_ptr, (uint64_t)n * 4u, sn->dev_ptr, (uint64_t)n * 4u)) {
         PT_ERR("ERR_INVALID_ARG", "PT_ROPE_TABLE: cos and sin alias");
         return false;
     }
@@ -29529,13 +29548,18 @@ static bool rt_pt_emb_hist_push(RtState *st, char **toks, int ntoks, char *errco
         return false;
     double lr = 0.0, wd = 0.0;
     int max_hist = 0;
-    if (!rt_xf_f64(toks[5], &lr) || !rt_xf_f64(toks[6], &wd) || !rt_xf_int(toks[7], 2, 1 << 20, &max_hist)) {
+    if (!rt_xf_f64(toks[5], &lr) || !rt_xf_f64(toks[6], &wd) || !rt_xf_int(toks[7], 2, 1 << 20, &max_hist) ||
+        !(lr >= 0.0) || !(wd >= 0.0) || !isfinite(lr) || !isfinite(wd) || !RT_PT_F32_OK(1.0 - lr * wd)) {
         PT_ERR("ERR_PARSE", "PT_EMB_HIST_PUSH: bad lr/wd/max_hist");
         return false;
     }
     if (!rt_xf_need(&a_st, true, XF_F32, 4, "state", errcode, errbuf, errsz) ||
         !rt_xf_need(&a_hist, true, XF_F32, (int64_t)max_hist * 4, "hist", errcode, errbuf, errsz))
         return false;
+    if ((a_hist.ptr & 15u) != 0) {
+        PT_ERR("ERR_INVALID_ARG", "PT_EMB_HIST_PUSH: hist must be 16-byte aligned");
+        return false;
+    }
     if (rt_xf_overlaps(&a_st, 4, &a_hist, (int64_t)max_hist * 4)) {
         PT_ERR("ERR_INVALID_ARG", "PT_EMB_HIST_PUSH: state overlaps hist");
         return false;
@@ -29606,11 +29630,12 @@ static bool rt_pt_emb_lazy_catchup(RtState *st, char **toks, int ntoks, char *er
     double b1 = 0.0, b2 = 0.0, eps = 0.0;
     if (!rt_xf_int(toks[13], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[14], 1, XF_MAX_DIM, &D) ||
         !rt_xf_int(toks[15], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[16], &b1) || !rt_xf_f64(toks[17], &b2) ||
-        !rt_xf_f64(toks[18], &eps) || !rt_xf_int(toks[19], 2, 1 << 20, &max_hist)) {
+        !rt_xf_f64(toks[18], &eps) || !rt_xf_int(toks[19], 2, 1 << 20, &max_hist) ||
+        !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) || !(eps >= 0.0) || !RT_PT_F32_OK(eps)) {
         PT_ERR("ERR_PARSE", "PT_EMB_LAZY_CATCHUP: bad M/D/V/b1/b2/eps/max_hist");
         return false;
     }
-    int64_t VD = (int64_t)V * D, nw = ((int64_t)V + 31) / 32;
+    int64_t VD = (int64_t)V * D, nw = ((int64_t)V + 31) / 32, mh4 = (int64_t)max_hist * 4;
     if (!rt_xf_need(&A[0], true, XF_F32, VD, "p", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[1], true, XF_F32, VD, "m", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[2], true, XF_F32, VD, "v", errcode, errbuf, errsz) ||
@@ -29620,8 +29645,26 @@ static bool rt_pt_emb_lazy_catchup(RtState *st, char **toks, int ntoks, char *er
         !rt_xf_need(&A[6], true, XF_I32, (int64_t)M + 1, "uniq", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[7], true, XF_I32, V, "last_step", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[8], true, XF_F32, 4, "state", errcode, errbuf, errsz) ||
-        !rt_xf_need(&A[9], true, XF_F32, (int64_t)max_hist * 4, "hist", errcode, errbuf, errsz))
+        !rt_xf_need(&A[9], true, XF_F32, mh4, "hist", errcode, errbuf, errsz))
         return false;
+    if ((A[9].ptr & 15u) != 0) {
+        PT_ERR("ERR_INVALID_ARG", "PT_EMB_LAZY_CATCHUP: hist must be 16-byte aligned");
+        return false;
+    }
+    {
+        const int64_t ext[10] = {VD, VD, VD, VD, M, nw, (int64_t)M + 1, V, 4, mh4};
+        const int outs[7] = {0, 1, 2, 3, 5, 6, 7};
+        for (int oi = 0; oi < 7; ++oi) {
+            int i = outs[oi];
+            if (!A[i].present) continue;
+            for (int j = 0; j < 10; ++j) {
+                if (i != j && A[j].present && rt_xf_overlaps(&A[i], ext[i], &A[j], ext[j])) {
+                    PT_ERR("ERR_INVALID_ARG", "PT_EMB_LAZY_CATCHUP: output %d overlaps operand %d", i, j);
+                    return false;
+                }
+            }
+        }
+    }
     RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
     if (!cx) return false;
     CUdeviceptr p[10];
@@ -29664,7 +29707,9 @@ static bool rt_pt_emb_lazy_step(RtState *st, char **toks, int ntoks, char *errco
     if (!rt_xf_int(toks[11], 1, XF_MAX_DIM, &M) || !rt_xf_int(toks[12], 1, XF_MAX_DIM, &D) ||
         !rt_xf_int(toks[13], 1, XF_MAX_DIM, &V) || !rt_xf_f64(toks[14], &lr) || !rt_xf_f64(toks[15], &wd) ||
         !rt_xf_f64(toks[16], &b1) || !rt_xf_f64(toks[17], &b2) || !rt_xf_f64(toks[18], &eps) ||
-        !rt_xf_f64(toks[19], &max_norm)) {
+        !rt_xf_f64(toks[19], &max_norm) || !(lr >= 0.0) || !(wd >= 0.0) || !isfinite(lr) || !isfinite(wd) ||
+        !RT_PT_F32_OK(1.0 - lr * wd) || !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) ||
+        !(eps >= 0.0) || !RT_PT_F32_OK(eps) || !(max_norm >= 0.0) || !RT_PT_F32_OK(max_norm)) {
         PT_ERR("ERR_PARSE", "PT_EMB_LAZY_STEP: bad hyperparams");
         return false;
     }
@@ -29678,6 +29723,20 @@ static bool rt_pt_emb_lazy_step(RtState *st, char **toks, int ntoks, char *errco
         !rt_xf_need(&A[6], true, XF_I32, V, "last_step", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[7], true, XF_F32, 4, "state", errcode, errbuf, errsz))
         return false;
+    {
+        const int64_t ext[8] = {VD, VD, VD, VD, VD, (int64_t)M + 1, V, 4};
+        const int outs[5] = {0, 2, 3, 4, 6};
+        for (int oi = 0; oi < 5; ++oi) {
+            int i = outs[oi];
+            if (!A[i].present) continue;
+            for (int j = 0; j < 8; ++j) {
+                if (i != j && A[j].present && rt_xf_overlaps(&A[i], ext[i], &A[j], ext[j])) {
+                    PT_ERR("ERR_INVALID_ARG", "PT_EMB_LAZY_STEP: output %d overlaps operand %d", i, j);
+                    return false;
+                }
+            }
+        }
+    }
     RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
     if (!cx) return false;
     CUdeviceptr p[8];
@@ -29705,19 +29764,38 @@ static bool rt_pt_emb_lazy_flush(RtState *st, char **toks, int ntoks, char *errc
     double b1 = 0.0, b2 = 0.0, eps = 0.0;
     if (!rt_xf_int(toks[10], 1, XF_MAX_DIM, &D) || !rt_xf_int(toks[11], 1, XF_MAX_DIM, &V) ||
         !rt_xf_f64(toks[12], &b1) || !rt_xf_f64(toks[13], &b2) || !rt_xf_f64(toks[14], &eps) ||
-        !rt_xf_int(toks[15], 2, 1 << 20, &max_hist)) {
+        !rt_xf_int(toks[15], 2, 1 << 20, &max_hist) ||
+        !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) || !(eps >= 0.0) || !RT_PT_F32_OK(eps)) {
         PT_ERR("ERR_PARSE", "PT_EMB_LAZY_FLUSH: bad D/V/b1/b2/eps/max_hist");
         return false;
     }
-    int64_t VD = (int64_t)V * D;
+    int64_t VD = (int64_t)V * D, mh4 = (int64_t)max_hist * 4;
     if (!rt_xf_need(&A[0], true, XF_F32, VD, "p", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[1], true, XF_F32, VD, "m", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[2], true, XF_F32, VD, "v", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[3], false, XF_BF16, VD, "sh", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[4], true, XF_I32, V, "last_step", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[5], true, XF_F32, 4, "state", errcode, errbuf, errsz) ||
-        !rt_xf_need(&A[6], true, XF_F32, (int64_t)max_hist * 4, "hist", errcode, errbuf, errsz))
+        !rt_xf_need(&A[6], true, XF_F32, mh4, "hist", errcode, errbuf, errsz))
         return false;
+    if ((A[6].ptr & 15u) != 0) {
+        PT_ERR("ERR_INVALID_ARG", "PT_EMB_LAZY_FLUSH: hist must be 16-byte aligned");
+        return false;
+    }
+    {
+        const int64_t ext[7] = {VD, VD, VD, VD, V, 4, mh4};
+        const int outs[6] = {0, 1, 2, 3, 4, 6}; /* hist is mutated by fn_emb_hist_rebase */
+        for (int oi = 0; oi < 6; ++oi) {
+            int i = outs[oi];
+            if (!A[i].present) continue;
+            for (int j = 0; j < 7; ++j) {
+                if (i != j && A[j].present && rt_xf_overlaps(&A[i], ext[i], &A[j], ext[j])) {
+                    PT_ERR("ERR_INVALID_ARG", "PT_EMB_LAZY_FLUSH: output %d overlaps operand %d", i, j);
+                    return false;
+                }
+            }
+        }
+    }
     RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
     if (!cx) return false;
     CUdeviceptr p[7];

@@ -627,21 +627,39 @@
         ((= (byte s0 0) 45) (and (> n 1) (int-lit-loop s0 1)))
         (t (int-lit-loop s0 0)))))
 
-  ;; Parse single-declarator integer constant "export const NAME = INT;" -> (cons NAME INT) or (cons "" "").
-  (def- parse-int-const-line ((ln str)) -> (pair str str)
-    (if (not (and (str-starts-with ln "export const ") (str-ends-with ln ";")))
-      (cons "" "")
-      (let* ((body (str-trim (sub ln 13 (- (len ln) 1))))
-             (eq (str-index-of body "=")))
-        (if (< eq 1)
-          (cons "" "")
-          (let* ((lhs (str-trim (sub body 0 eq)))
-                 (rhs (str-trim (sub body (+ eq 1) (len body)))))
-            (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs) (int-lit? rhs))
-              (cons lhs rhs)
-              (cons "" "")))))))
+  ;; Parse one "NAME = INT" declarator -> (cons NAME INT) or (cons "" "").
+  (def- parse-one-int-decl ((decl str)) -> (pair str str)
+    (let* ((body (str-trim decl))
+           (eq (str-index-of body "=")))
+      (if (< eq 1)
+        (cons "" "")
+        (let* ((lhs (str-trim (sub body 0 eq)))
+               (rhs (str-trim (sub body (+ eq 1) (len body)))))
+          (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs) (int-lit? rhs))
+            (cons lhs rhs)
+            (cons "" ""))))))
 
-  ;; Collect all single-declarator integer constants from proto lines outside template literals.
+  ;; Parse all comma-separated integer declarators in "export const A=1,B=2,...;"; returns nil if any part is non-int.
+  (def- parse-int-decls-loop ((parts (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null parts)
+      (reverse acc)
+      (let ((kv (parse-one-int-decl (car parts))))
+        (if (= (len (car kv)) 0)
+          nil
+          (parse-int-decls-loop (cdr parts) (cons kv acc))))))
+
+  ;; Parse single- or multi-declarator integer constant "export const A=1[,B=2...];".
+  (def- parse-int-consts-line ((ln str)) -> (list (pair str str))
+    (if (not (and (str-starts-with ln "export const ") (str-ends-with ln ";")))
+      nil
+      (let ((body (str-trim (sub ln 13 (- (len ln) 1)))))
+        (if (= (len body) 0) nil (parse-int-decls-loop (str-split-comma body) nil)))))
+
+  ;; Insert a list of (name . int-str) bindings into map acc.
+  (def- put-consts-loop ((kvs (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null kvs) acc (put-consts-loop (cdr kvs) (put acc (car (car kvs)) (cdr (car kvs))))))
+
+  ;; Collect all integer constants from proto lines outside template literals.
   (def- collect-proto-consts ((lines (list str)) (in-tmpl bool) (acc (map str str))) -> (map str str)
     (if (null lines) acc
       (let ((raw (car lines)))
@@ -651,9 +669,8 @@
             (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-proto-consts (cdr lines) nil acc)
               (let* ((nxt (scan-backticks raw 0 nil 0))
-                     (kv (parse-int-const-line ln)))
-                (collect-proto-consts (cdr lines) nxt
-                  (if (> (len (car kv)) 0) (put acc (car kv) (cdr kv)) acc)))))))))
+                     (kvs (parse-int-consts-line ln)))
+                (collect-proto-consts (cdr lines) nxt (put-consts-loop kvs acc)))))))))
 
   ;; True when a bare negative literal after prev-c cannot merge with a unary/binary operator.
   (def- neg-unwrapped-ok? ((prev-c i64)) -> bool
@@ -903,6 +920,18 @@
           t
           (any-fn-shadows-const? (cdr names) fns consts)))))
 
+  ;; Retain any individual constant (nm . val) whose identifier still survives in folded proto or consumers.
+  (def- retain-surviving-kvs ((kvs (list (pair str str))) (proto-folded str)
+                              (consumers (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null kvs) acc
+      (let* ((kv (car kvs))
+             (nm (car kv)))
+        (if (or (contains-word? proto-folded nm 0)
+                (any-mod-contains-word? consumers nm))
+          (retain-surviving-kvs (cdr kvs) proto-folded consumers
+                                (cons (cat "export const " nm " = " (cdr kv) ";") acc))
+          (retain-surviving-kvs (cdr kvs) proto-folded consumers acc)))))
+
   ;; Retain any protocol constant declaration whose identifier still survives in folded proto or consumers.
   (def- retain-surviving-consts ((lines (list str)) (proto-folded str) (consumers (list (pair str str)))
                                  (acc (list str))) -> (list str)
@@ -910,13 +939,9 @@
       (reverse acc)
       (let* ((raw (car lines))
              (ln (str-trim raw))
-             (kv (parse-int-const-line ln))
-             (nm (car kv)))
-        (if (and (> (len nm) 0)
-                 (or (contains-word? proto-folded nm 0)
-                     (any-mod-contains-word? consumers nm)))
-          (retain-surviving-consts (cdr lines) proto-folded consumers (cons raw acc))
-          (retain-surviving-consts (cdr lines) proto-folded consumers acc)))))
+             (kvs (parse-int-consts-line ln)))
+        (retain-surviving-consts (cdr lines) proto-folded consumers
+                                 (retain-surviving-kvs kvs proto-folded consumers acc)))))
 
   (def- any-mod-contains-word? ((mods (list (pair str str))) (nm str)) -> bool
     (cond
@@ -970,7 +995,7 @@
         (cond
           ((or (equal ln "") (str-starts-with ln "//"))
            (split-proto-items (cdr lines) fns names other))
-          ((> (len (car (parse-int-const-line ln))) 0)
+          ((not (null (parse-int-consts-line ln)))
            (split-proto-items (cdr lines) fns names other))
           ((str-starts-with ln "export function ")
            (let* ((fn-nm (wlex/first-ident (sub ln 16 (len ln)) 0))

@@ -56,9 +56,19 @@ int adsp_wasapi_init(struct adsp_wasapi_shim *sh,
                      uint32_t has_validity_ch,
                      uint64_t quiesce_timeout_ns) {
   if (!sh || !vt || !render_ctl || !render_ctl->lpVtbl || !render_cli || !render_cli->lpVtbl) return 0;
+  if (!render_ctl->lpVtbl->get_buffer_size || !render_cli->lpVtbl->get_buffer || !render_cli->lpVtbl->release_buffer) {
+    return 0;
+  }
   if (!adsp_validate_kernel_vtable(vt, ADSP_DEFAULT_H_MAX)) return 0;
   if (share_mode != ADSP_WASAPI_SHARE_SHARED && share_mode != ADSP_WASAPI_SHARE_EXCLUSIVE) return 0;
-  if (capture_cli && (!capture_cli->lpVtbl || !capture_ctl || !capture_ctl->lpVtbl)) return 0;
+  if (share_mode == ADSP_WASAPI_SHARE_SHARED && !render_ctl->lpVtbl->get_current_padding) return 0;
+  if (capture_ctl && !capture_ctl->lpVtbl) return 0;
+  if (capture_cli && (!capture_cli->lpVtbl || !capture_ctl || !capture_ctl->lpVtbl ||
+                      !capture_cli->lpVtbl->get_next_packet_size ||
+                      !capture_cli->lpVtbl->get_buffer ||
+                      !capture_cli->lpVtbl->release_buffer)) {
+    return 0;
+  }
 
   uint32_t ci = vt->channels_in();
   uint32_t co = vt->channels_out();
@@ -181,10 +191,16 @@ int adsp_wasapi_start(struct adsp_wasapi_shim *sh, uint32_t sample_rate) {
   __atomic_store_n(&sh->active_ctx, ctx, __ATOMIC_RELEASE);
 
   if (sh->capture_client_ctl && sh->capture_client_ctl->lpVtbl->start) {
-    (void)sh->capture_client_ctl->lpVtbl->start(sh->capture_client_ctl);
+    if (sh->capture_client_ctl->lpVtbl->start(sh->capture_client_ctl) != ADSP_WASAPI_S_OK) {
+      (void)adsp_wasapi_stop(sh);
+      return 0;
+    }
   }
   if (sh->render_client_ctl->lpVtbl->start) {
-    (void)sh->render_client_ctl->lpVtbl->start(sh->render_client_ctl);
+    if (sh->render_client_ctl->lpVtbl->start(sh->render_client_ctl) != ADSP_WASAPI_S_OK) {
+      (void)adsp_wasapi_stop(sh);
+      return 0;
+    }
   }
   return 1;
 }
@@ -224,9 +240,8 @@ static void wasapi_drain_capture(struct adsp_wasapi_shim *sh, struct adsp_wasapi
     }
 
     int is_silent = ((flags & ADSP_WASAPI_FLAG_SILENT) != 0u) || (raw == NULL);
-    int is_discont = ((flags & (ADSP_WASAPI_FLAG_DATA_DISCONTINUITY |
-                                ADSP_WASAPI_FLAG_SILENT |
-                                ADSP_WASAPI_FLAG_TIMESTAMP_ERROR)) != 0u);
+    int is_discont = is_silent || ((flags & (ADSP_WASAPI_FLAG_DATA_DISCONTINUITY |
+                                             ADSP_WASAPI_FLAG_TIMESTAMP_ERROR)) != 0u);
     float valid_mark = is_discont ? 0.0f : 1.0f;
     if (is_discont) {
       adsp_stat_inc(&sh->stats.ts_discontinuities);
@@ -236,7 +251,6 @@ static void wasapi_drain_capture(struct adsp_wasapi_shim *sh, struct adsp_wasapi
       ctx->last_clean_frames += got_frames;
     }
 
-    const float *src_f = (const float *)raw;
     uint32_t off = 0u;
     while (off < got_frames) {
       uint32_t chunk = got_frames - off;
@@ -244,13 +258,25 @@ static void wasapi_drain_capture(struct adsp_wasapi_shim *sh, struct adsp_wasapi
       for (uint32_t f = 0u; f < chunk; ++f) {
         float *dst = ctx->cap_pack_buf + (size_t)f * (size_t)ci;
         for (uint32_t c = 0u; c < audio_ci; ++c) {
-          dst[c] = is_silent ? 0.0f : src_f[(size_t)(off + f) * (size_t)audio_ci + c];
+          float sample = 0.0f;
+          if (!is_silent) {
+            size_t byte_off = ((size_t)(off + f) * (size_t)audio_ci + (size_t)c) * sizeof(float);
+            memcpy(&sample, raw + byte_off, sizeof(float));
+          }
+          dst[c] = sample;
         }
         if (ctx->has_validity_ch) {
           dst[ci - 1u] = valid_mark;
         }
       }
-      (void)adsp_fifo_push(&ctx->cap_fifo, ctx->cap_pack_buf, chunk);
+      uint32_t pushed = adsp_fifo_push(&ctx->cap_fifo, ctx->cap_pack_buf, chunk);
+      if (pushed < chunk) {
+        uint32_t lost = chunk - pushed;
+        adsp_stat_inc(&sh->stats.ts_discontinuities);
+        adsp_stat_add(&sh->stats.gap_frames_marked, lost);
+        ctx->last_discontinuity_frames += lost;
+        adsp_gate_mark_gap(&ctx->gate);
+      }
       off += chunk;
     }
     (void)sh->capture_client->lpVtbl->release_buffer(sh->capture_client, got_frames);
@@ -317,7 +343,6 @@ int32_t adsp_wasapi_pump_once(struct adsp_wasapi_shim *sh) {
   }
 
   adsp_shim_stats_record_frames(&sh->stats, avail);
-  float *render_f = (float *)render_raw;
   uint32_t ci = ctx->channels_in;
   uint32_t co = ctx->channels_out;
   uint32_t off = 0u;
@@ -343,15 +368,21 @@ int32_t adsp_wasapi_pump_once(struct adsp_wasapi_shim *sh) {
     if (sh->vt.process_interleaved(ctx->slab, in_arg, ctx->out_chunk_buf, chunk) != ADSP_OK) {
       adsp_stat_inc(&sh->stats.chunk_errors);
       adsp_gate_mark_gap(&ctx->gate);
-      memset(render_f + (size_t)off * (size_t)co, 0, (size_t)(avail - off) * (size_t)co * sizeof(float));
+      memset(render_raw + (size_t)off * (size_t)co * sizeof(float), 0,
+             (size_t)(avail - off) * (size_t)co * sizeof(float));
       status = ADSP_WASAPI_E_FAIL;
       break;
     }
-    memcpy(render_f + (size_t)off * (size_t)co, ctx->out_chunk_buf, (size_t)chunk * (size_t)co * sizeof(float));
+    memcpy(render_raw + (size_t)off * (size_t)co * sizeof(float), ctx->out_chunk_buf,
+           (size_t)chunk * (size_t)co * sizeof(float));
     off += chunk;
   }
 
-  (void)sh->render_client->lpVtbl->release_buffer(sh->render_client, avail, 0u);
+  int32_t rel_rc = sh->render_client->lpVtbl->release_buffer(sh->render_client, avail, 0u);
+  if (rel_rc != ADSP_WASAPI_S_OK) {
+    adsp_gate_mark_gap(&ctx->gate);
+    status = ADSP_WASAPI_E_FAIL;
+  }
   if (status == ADSP_WASAPI_S_OK) {
     adsp_stat_add(&sh->stats.frames_rendered, avail);
   }

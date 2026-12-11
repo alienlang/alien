@@ -4375,6 +4375,93 @@ xa_be_a64_scalar_dens_selftest() ->
             [ret]
         ]
     ),
+    X30SinkNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f17"],
+            ['and-bm', 9, 30, 0, 0],
+            ['mov-rr', 30, 0],
+            [cbnz, 9, 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    X29SinkNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f18"],
+            ['and-bm', 9, 29, 0, 0],
+            ['ldp-post', 29, 30, 31, 2],
+            [cbnz, 9, 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    StppreB1Neg = xa_be_a64_peep_post(
+        [
+            [lbl, "f19"],
+            [movz, 1, 1, 0],
+            ['stp-pre', 5, 6, 1, -16],
+            ['cmp-i', 2, 3],
+            [cset, 9, "eq"],
+            ['orr-r', 0, 1, 9],
+            [ret]
+        ]
+    ),
+    StppreAndNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f20"],
+            ['and-bm', 9, 1, 0, 0],
+            ['stp-pre', 5, 6, 1, -16],
+            [cbnz, 9, 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    StppreIdxNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f21"],
+            ['add-i', 16, 20, 11],
+            ['ldr-rd', 0, 16, 1, 0],
+            ['stp-pre', 5, 6, 1, -16],
+            ['add-i', 16, 21, 11],
+            ['ldr-rd', 1, 16, 1, 0],
+            ['fadd-d', 0, 0, 1],
+            [movz, 16, 0, 0],
+            [ret]
+        ]
+    ),
+    C16HdrNeg = xa_be_a64_peep_pair_ldst(
+        [
+            [lbl, "f22"],
+            ['ldur-x', 16, 29, -40],
+            ['stur-x', 16, 29, -16],
+            ['ldur-x', 16, 29, -32],
+            ['stur-x', 16, 29, -8],
+            [movz, 16, 0, 0],
+            [movz, 17, 0, 0],
+            [ret]
+        ],
+        nil
+    ),
+    X18BlNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f23"],
+            [movz, 18, 1, 0],
+            [bl, "foo"],
+            ['cmp-i', 2, 3],
+            [cset, 9, "eq"],
+            ['orr-r', 0, 18, 9],
+            [ret]
+        ]
+    ),
     Ok = case al_truthy(xa_be_a64_ir_has_exact_op_p(CsetOrr, [csinc, 23, 23, 31, "vc"])) of
         true ->
             case (not al_truthy(xa_be_a64_ir_has_op_p(CsetAndNeg, csel))) of
@@ -4425,7 +4512,17 @@ xa_be_a64_scalar_dens_selftest() ->
                                                                                                                                                                                                 true ->
                                                                                                                                                                                                     case (not al_truthy(xa_be_a64_ir_has_op_p(UnkNeg, csel))) of
                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                            xa_be_a64_ir_has_op_p(MsrNeg, cset);
+                                                                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(MsrNeg, cset)) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    ((not al_truthy(xa_be_a64_ir_has_op_p(X30SinkNeg, tbnz))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_op_p(X29SinkNeg, tbnz))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_op_p(StppreB1Neg, csinc))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_op_p(StppreAndNeg, tbnz))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_exact_op_p(StppreIdxNeg, ['add-i', 16, 1, 11]))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_op_p(C16HdrNeg, 'stp-off'))) andalso
+                                                                                                                                                                                                                        (not al_truthy(xa_be_a64_ir_has_op_p(X18BlNeg, csinc))));
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                     end;
                                                                                                                                                                                                 false -> nil

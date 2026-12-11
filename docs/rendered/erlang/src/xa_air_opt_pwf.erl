@@ -5285,7 +5285,10 @@ xa_air_opt_kd_caller_consts(Insts, I, N, Cm) ->
                                     (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
                                     maps:is_key(xa_air_v_op_arg1(al_car(Args)), Cm)) of
                                     true -> al_put(Cm, Dn, maps:get(xa_air_v_op_arg1(al_car(Args)), Cm, nil));
-                                    false -> Cm
+                                    false -> case (Op =:= "call.rt") of
+                                        true -> xa_word_kd_caller_u64_const(Dn, Args, Cm);
+                                        false -> Cm
+                                    end
                                 end
                             end
                         end

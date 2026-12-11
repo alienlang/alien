@@ -5001,9 +5001,10 @@ def xa_be_wasm_lh_innermost_p(hs, lh, le):
     else:
         return xa_be_wasm_lh_innermost_p(tail(hs), lh, le)
 
-# Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
-def xa_be_wasm_lh_match_vpair(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands):
-    if (al_wrap((ii + 1)) >= n):
+# Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`.
+def xa_be_wasm_lh_match_vpair(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands):
+    key = al_wrap((al_wrap((bi * 4294967296)) + ii))
+    if ((al_wrap((ii + 1)) >= n) or (vp_pos is None) or (vp_pos.get(key) is None)):
         return None
     else:
         ins0 = xa_air_v_inst_at(insts, ii)
@@ -5055,9 +5056,8 @@ def xa_be_wasm_lh_match_vpair(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_m
                     e = (k + 32)
                     ck = (bnm + (bytes_byte(0) + ("1:" + str(sh))))
                     prev = cands.get(ck)
-                    vk = (str(bi) + (":" + (bnm + (":" + onm0))))
                     ent = (
-                        [bsym, 1, sh, k, e, None, is_body, [vk]]
+                        [bsym, 1, sh, k, e, None, is_body, [key]]
                         if (prev is None)
                         else [
                             bsym,
@@ -5067,7 +5067,7 @@ def xa_be_wasm_lh_match_vpair(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_m
                             (e if (e > nth(4, prev)) else nth(4, prev)),
                             nth(5, prev),
                             al_or(nth(6, prev), lambda: is_body),
-                            cons(vk, nth(7, prev))
+                            cons(key, nth(7, prev))
                         ]
                     )
                     return map_put(cands, ck, ent)
@@ -5075,7 +5075,7 @@ def xa_be_wasm_lh_match_vpair(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_m
                     return None
 
 # Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-def xa_be_wasm_lh_collect_all_blks(blks, bi, le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands):
+def xa_be_wasm_lh_collect_all_blks(blks, bi, le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands):
     if (bi > le):
         return cands
     else:
@@ -5093,9 +5093,10 @@ def xa_be_wasm_lh_collect_all_blks(blks, bi, le, iv_nm, defs, hpm, inv_map, valt
             valtbl,
             aff,
             sar3,
+            vp_pos,
             cands
         )
-        return xa_be_wasm_lh_collect_all_blks(blks, al_wrap((bi + 1)), le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, c2)
+        return xa_be_wasm_lh_collect_all_blks(blks, al_wrap((bi + 1)), le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, c2)
 
 # Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
 def xa_be_wasm_lh_commit_v(cks, cands, iv_sym, lim_op, step, le_p, skip, vp_skip, hacc):
@@ -5115,7 +5116,7 @@ def xa_be_wasm_lh_commit_v(cks, cands, iv_sym, lim_op, step, le_p, skip, vp_skip
             return xa_be_wasm_lh_commit_v(tail(cks), cands, iv_sym, lim_op, step, le_p, skip, vp_skip, hacc)
 
 # Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
-def xa_be_wasm_lh_plan_loop(blks, lh, le, body_bi, bidx, all_hs, iv_sym, iv_nm, lim_norm, step, le_p, trap_ok, ninsts, defs, hpm, inv_map, valtbl, aff, sar3, skip, vp_skip, lhoist, ghoist):
+def xa_be_wasm_lh_plan_loop(blks, lh, le, body_bi, bidx, all_hs, iv_sym, iv_nm, lim_norm, step, le_p, trap_ok, ninsts, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, skip, vp_skip, lhoist, ghoist):
     cm1 = (
         (
             lambda c1:
@@ -5133,6 +5134,7 @@ def xa_be_wasm_lh_plan_loop(blks, lh, le, body_bi, bidx, all_hs, iv_sym, iv_nm, 
                 valtbl,
                 aff,
                 sar3,
+                vp_pos,
                 {}
             ))
         if al_truthy(trap_ok)
@@ -5141,7 +5143,7 @@ def xa_be_wasm_lh_plan_loop(blks, lh, le, body_bi, bidx, all_hs, iv_sym, iv_nm, 
     if ((not (cm1 is None)) and (not (nth(2, cm1) is None))):
         return [nth(0, cm1), nth(1, cm1), map_put(lhoist, lh, nth(2, cm1)), ghoist]
     elif (al_truthy(xa_be_wasm_lh_innermost_p(all_hs, lh, le)) and (ninsts <= 80)):
-        c2 = xa_be_wasm_lh_collect_all_blks(blks, al_wrap((lh + 1)), le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, {})
+        c2 = xa_be_wasm_lh_collect_all_blks(blks, al_wrap((lh + 1)), le, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, {})
         cm2 = xa_be_wasm_lh_commit_v(map_keys(c2), c2, iv_sym, lim_norm, step, le_p, {}, {}, None)
         if (nth(2, cm2) is None):
             return [skip, vp_skip, lhoist, ghoist]
@@ -6100,7 +6102,6 @@ def xa_be_wasm_vlh_step_p(st):
     )
 
 # True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`).
-# local
 def xa_be_wasm_vlh_i64_ty_p(ty):
     s = xa_be_wasm_tyname(ty)
     return (al_equal(s, "i64") or (al_equal(s, "val") or al_equal(s, "ptr")))
@@ -6239,7 +6240,7 @@ def xa_be_wasm_vlh_collect(insts, ii, n, bi, iv_nm, defs, hpm, inv_map, aff, sar
                     )
                     return xa_be_wasm_vlh_collect(insts, al_wrap((ii + 1)), n, bi, iv_nm, defs, hpm, inv_map, aff, sarm, map_put(cands, ck, ent))
 
-# Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`.
+# Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`.
 # local
 def xa_be_wasm_vlh_scan_pure(insts, ii, n, ng, defs):
     if (ii >= n):
@@ -6249,8 +6250,7 @@ def xa_be_wasm_vlh_scan_pure(insts, ii, n, ng, defs):
         if (al_truthy(xa_be_wasm_safepoint_p(ins, ng)) or al_truthy(xa_be_wasm_may_grow_p(ins, ng))):
             return cons(None, defs)
         else:
-            ds = xa_air_inst_dsts(ins)
-            return xa_be_wasm_vlh_scan_pure(insts, al_wrap((ii + 1)), n, ng, (map_put(defs, str(xa_air_v_dst_name(head(ds))), True) if pairp(ds) else defs))
+            return xa_be_wasm_vlh_scan_pure(insts, al_wrap((ii + 1)), n, ng, xa_be_wasm_lh_add_params(xa_air_inst_dsts(ins), defs))
 
 # Validate single back-edge from `body` to `lh`, returning `(cons step inv-map)` or nil.
 # local

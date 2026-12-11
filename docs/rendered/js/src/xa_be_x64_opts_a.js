@@ -210,6 +210,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -319,6 +320,8 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 187n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
@@ -327,6 +330,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
     }
@@ -680,6 +684,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 135n:
       case 139n:
       case 143n:
+      case 245n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM);
@@ -812,6 +817,8 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 187n:
       case 120n:
       case 148n:
+      case 246n:
+      case 247n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), (k | db), callArityM);
@@ -821,6 +828,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 45n:
       case 188n:
       case 190n:
+      case 248n:
       {
         return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))))), k, callArityM);
       }
@@ -1219,6 +1227,7 @@ function xaBeX64LvDeadDefP(ins, live) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       const d = nth(1n, ins);
       return (
@@ -1309,6 +1318,7 @@ function xaBeX64LvRetargetProd(ins, r, dst, flagFreeOnlyP) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       if ((nth(1n, ins) === r)) {
         return [op, dst, nth(2n, ins), nth(3n, ins)];
@@ -1337,6 +1347,8 @@ function xaBeX64LvRetargetProd(ins, r, dst, flagFreeOnlyP) {
     case 44n:
     case 187n:
     case 120n:
+    case 246n:
+    case 247n:
     {
       if ((nth(1n, ins) === r)) {
         const t4 = tail(tail(tail(tail(ins))));
@@ -1441,6 +1453,7 @@ function xaBeX64LvProdUseMask(ins) {
     case 56n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return al_wrap((1n << (nth(2n, ins) & 63n)));
     }
@@ -1454,6 +1467,8 @@ function xaBeX64LvProdUseMask(ins) {
     case 187n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
     }
@@ -1470,7 +1485,8 @@ function xaBeX64LvProdUseMask(ins) {
  */
 function xaBeX64LvFoldLeaMem(r, base, disp, ins1) {
   const op1 = head(ins1);
-  if ((((op1 === 2n) || (op1 === 38n) || (op1 === 135n) || (op1 === 143n)) && (nth(2n, ins1) === r))) {
+  if ((((op1 === 2n) || (op1 === 38n) || (op1 === 135n) || (op1 === 143n) || (op1 === 245n)) &&
+    (nth(2n, ins1) === r))) {
     const sum_2 = (disp + nth(3n, ins1));
     if ((al_truthy(xaBeX64I32Fits(sum_2)) && (!((base === 5n) && (sum_2 < 0n))))) {
       return [op1, nth(1n, ins1), base, sum_2];
@@ -1486,7 +1502,13 @@ function xaBeX64LvFoldLeaMem(r, base, disp, ins1) {
     } else {
       return null;
     }
-  } else if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 187n) || (op1 === 120n)) &&
+  } else if ((((op1 === 40n) ||
+      (op1 === 42n) ||
+      (op1 === 44n) ||
+      (op1 === 187n) ||
+      (op1 === 120n) ||
+      (op1 === 246n) ||
+      (op1 === 247n)) &&
     (nth(2n, ins1) === r) &&
     (!(nth(3n, ins1) === r)) &&
     al_truthy(xaBeX64SibRegsOkP(base, nth(3n, ins1))))) {
@@ -1502,7 +1524,7 @@ function xaBeX64LvFoldLeaMem(r, base, disp, ins1) {
     } else {
       return null;
     }
-  } else if ((((op1 === 41n) || (op1 === 43n) || (op1 === 45n) || (op1 === 188n)) &&
+  } else if ((((op1 === 41n) || (op1 === 43n) || (op1 === 45n) || (op1 === 188n) || (op1 === 248n)) &&
     (nth(1n, ins1) === r) &&
     (!(nth(2n, ins1) === r)) &&
     (!(nth(3n, ins1) === r)) &&
@@ -1550,12 +1572,15 @@ function xaBeX64LvLeaDiesP(r, o0, l0) {
               case 38n:
               case 135n:
               case 143n:
+              case 245n:
               case 40n:
               case 42n:
               case 44n:
               case 187n:
               case 120n:
               case 148n:
+              case 246n:
+              case 247n:
               {
                 return al_bool((nth(1n, o0) === r));
               }
@@ -1578,6 +1603,9 @@ function xaBeX64LvIdxScale(op) {
     case 41n:
     case 187n:
     case 188n:
+    case 246n:
+    case 247n:
+    case 248n:
     {
       return 1n;
     }
@@ -1611,7 +1639,13 @@ function xaBeX64LvFoldLeaIdx(r, base, disp, ins1) {
   const sc = ((op1 === 148n) ? al_wrap((1n << (nth(4n, ins1) & 63n))) : xaBeX64LvIdxScale(op1));
   if (((sc === 0n) || (base === 4n) || (base === 5n) || (base === 11n) || (!numberp(disp)))) {
     return null;
-  } else if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 187n) || (op1 === 120n)) &&
+  } else if ((((op1 === 40n) ||
+      (op1 === 42n) ||
+      (op1 === 44n) ||
+      (op1 === 187n) ||
+      (op1 === 120n) ||
+      (op1 === 246n) ||
+      (op1 === 247n)) &&
     (nth(3n, ins1) === r) &&
     (!(nth(2n, ins1) === r)) &&
     (!(nth(2n, ins1) === 5n)) &&
@@ -1624,7 +1658,7 @@ function xaBeX64LvFoldLeaIdx(r, base, disp, ins1) {
     } else {
       return [op1, nth(1n, ins1), nth(2n, ins1), base, sum_2];
     }
-  } else if ((((op1 === 41n) || (op1 === 43n) || (op1 === 45n) || (op1 === 188n)) &&
+  } else if ((((op1 === 41n) || (op1 === 43n) || (op1 === 45n) || (op1 === 188n) || (op1 === 248n)) &&
     (nth(2n, ins1) === r) &&
     (!(nth(1n, ins1) === r)) &&
     (!(nth(3n, ins1) === r)) &&
@@ -1670,6 +1704,7 @@ function xaBeX64LvTranspTouchesP(ins, r) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return (al_bool((nth(1n, ins) === r)) || al_bool((nth(2n, ins) === r)));
     }
@@ -1699,6 +1734,7 @@ function xaBeX64LvCmovTranspP(ins) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     case 148n:
     {
       return true;
@@ -1820,6 +1856,7 @@ function xaBeX64LvScRwMask(ins, off) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -1859,6 +1896,8 @@ function xaBeX64LvScRwMask(ins, off) {
     case 44n:
     case 187n:
     case 120n:
+    case 246n:
+    case 247n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
@@ -1889,6 +1928,7 @@ function xaBeX64LvScRwMask(ins, off) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       if ((nth(1n, ins) === 5n)) {
         return -1n;
@@ -2026,6 +2066,8 @@ function xaBeX64LvTryMovNext(ins, op, rem, o0, l0, out, outLives, lblToBid, live
       const nins = [148n, dst, (al_truthy(swp) ? s : r), (al_truthy(swp) ? r : s), 0n, 0n];
       const nlive = xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask);
       return [rem, nlive, cons(nins, tail(out)), cons(l0, tail(outLives))];
+    } else if (((op === 4n) || (op === 15n) || (op === 16n))) {
+      return xaBeX64LvFoldConstSwap(ins, op, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
     } else if (pairp(rem)) {
       const aluRw = xaBeX64LvRetargetRmw(ins, r, dst);
       if ((aluRw === null)) {
@@ -2081,6 +2123,9 @@ function xaBeX64LvProdDst(ins) {
     case 148n:
     case 187n:
     case 189n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       return nth(1n, ins);
     }
@@ -2215,6 +2260,7 @@ function xaBeX64LvStraightRwMask(ins) {
     case 135n:
     case 139n:
     case 143n:
+    case 245n:
     case 163n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
@@ -2291,6 +2337,9 @@ function xaBeX64LvStraightRwMask(ins) {
     case 190n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
+    case 248n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
@@ -3096,12 +3145,15 @@ function xaBeX64LvMovOvwP(o0, o0Op, r) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     case 40n:
     case 42n:
     case 44n:
     case 120n:
     case 148n:
     case 187n:
+    case 246n:
+    case 247n:
     case 56n:
     case 69n:
     case 77n:
@@ -3251,6 +3303,7 @@ function xaBeX64LvRwMovSubst(o0, o0Op, r, s, rDeadP) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       if (((nth(2n, o0) === r) && (al_truthy(rDeadP) || (nth(1n, o0) === r)))) {
         return [o0Op, nth(1n, o0), s, nth(3n, o0)];
@@ -3263,6 +3316,8 @@ function xaBeX64LvRwMovSubst(o0, o0Op, r, s, rDeadP) {
     case 44n:
     case 120n:
     case 187n:
+    case 246n:
+    case 247n:
     {
       const b = nth(2n, o0);
       const ix = nth(3n, o0);
@@ -3293,6 +3348,7 @@ function xaBeX64LvRwMovSubst(o0, o0Op, r, s, rDeadP) {
     case 43n:
     case 45n:
     case 188n:
+    case 248n:
     {
       const b = nth(1n, o0);
       const ix = nth(2n, o0);
@@ -4298,6 +4354,7 @@ function xaBeX64DssScan(xs, usedM) {
       case 38n:
       case 135n:
       case 143n:
+      case 245n:
       {
         if ((nth(2n, ins) === 5n)) {
           const off = nth(3n, ins);
@@ -4417,6 +4474,8 @@ function xaBeX64DssScan(xs, usedM) {
       case 196n:
       case 197n:
       case 120n:
+      case 246n:
+      case 247n:
       {
         if ((nth(2n, ins) === 5n)) {
           return sym("bail");
@@ -4429,6 +4488,7 @@ function xaBeX64DssScan(xs, usedM) {
       case 45n:
       case 188n:
       case 190n:
+      case 248n:
       case 72n:
       case 73n:
       case 74n:
@@ -4630,6 +4690,7 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 45n:
         case 188n:
         case 190n:
+        case 248n:
         case 71n:
         case 96n:
         case 98n:
@@ -5361,6 +5422,7 @@ function xaBeX64FcsWriteCsMask(ins) {
     case 190n:
     case 191n:
     case 192n:
+    case 248n:
     case 193n:
     case 194n:
     case 195n:
@@ -5452,6 +5514,9 @@ function xaBeX64FcsWriteCsMask(ins) {
     case 183n:
     case 187n:
     case 189n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       const r = nth(1n, ins);
       if (((r === 3n) || (r === 12n) || (r === 13n) || (r === 14n) || (r === 15n))) {
@@ -5677,7 +5742,8 @@ function xaBeX64FcsValidate(xs, cands, saveM) {
         (op === 45n) ||
         (op === 188n) ||
         (op === 190n) ||
-        (op === 211n)) &&
+        (op === 211n) ||
+        (op === 248n)) &&
       ((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n)))) {
       return new Map();
     } else {
@@ -5828,6 +5894,7 @@ function xaBeX64FcsSubstIns(ins, dupM) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return cons(
         true,
@@ -5903,6 +5970,9 @@ function xaBeX64FcsSubstIns(ins, dupM) {
     case 43n:
     case 45n:
     case 188n:
+    case 246n:
+    case 247n:
+    case 248n:
     {
       const a1 = xaBeX64FcsSubstReg(nth(1n, ins), dupM);
       const a2 = xaBeX64FcsSubstReg(nth(2n, ins), dupM);
@@ -6194,6 +6264,7 @@ function xaBeX64CrfRw11(ins, cs, saveOff) {
       case 77n:
       case 135n:
       case 143n:
+      case 245n:
       case 189n:
       {
         return (xaBeX64CrfWk(nth(1n, ins), cs) | xaBeX64CrfRd(nth(2n, ins), cs));
@@ -6209,6 +6280,8 @@ function xaBeX64CrfRw11(ins, cs, saveOff) {
       case 120n:
       case 148n:
       case 187n:
+      case 246n:
+      case 247n:
       {
         return (xaBeX64CrfWk(nth(1n, ins), cs) | (xaBeX64CrfRd(nth(2n, ins), cs) | xaBeX64CrfRd(nth(3n, ins), cs)));
       }
@@ -6272,6 +6345,7 @@ function xaBeX64CrfRw11(ins, cs, saveOff) {
       case 45n:
       case 188n:
       case 190n:
+      case 248n:
       {
         return (xaBeX64CrfRd(nth(1n, ins), cs) | (xaBeX64CrfRd(nth(2n, ins), cs) | xaBeX64CrfRd(nth(3n, ins), cs)));
       }
@@ -6539,7 +6613,11 @@ function xaBeX64PpFlagsDeadP(xs, fuel) {
       (op === 144n) ||
       (op === 148n) ||
       (op === 187n) ||
-      (op === 188n))) {
+      (op === 188n) ||
+      (op === 245n) ||
+      (op === 246n) ||
+      (op === 247n) ||
+      (op === 248n))) {
       return xaBeX64PpFlagsDeadP(tail(xs), al_wrap((fuel - 1n)));
     } else {
       return null;
@@ -6767,7 +6845,13 @@ function xaBeX64PpFirstOwP(a, xs, fuel) {
       return true;
     } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === a) && (nth(2n, ins) === a))) {
       return true;
-    } else if ((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+    } else if ((((op === 1n) ||
+        (op === 2n) ||
+        (op === 14n) ||
+        (op === 38n) ||
+        (op === 135n) ||
+        (op === 143n) ||
+        (op === 245n)) &&
       (head(tail(ins)) === a) &&
       (!(nth(2n, ins) === a)))) {
       return true;
@@ -6776,7 +6860,9 @@ function xaBeX64PpFirstOwP(a, xs, fuel) {
         (op === 44n) ||
         (op === 120n) ||
         (op === 148n) ||
-        (op === 187n)) &&
+        (op === 187n) ||
+        (op === 246n) ||
+        (op === 247n)) &&
       (head(tail(ins)) === a) &&
       (!(nth(2n, ins) === a)) &&
       (!(nth(3n, ins) === a)))) {
@@ -6823,7 +6909,13 @@ function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
         }
       } else if ((((op === 7n) || (op === 8n)) && ltM.has(nth(1n, ins)))) {
         return xaBeX64PpOwWork(a, cons(cons((ltM.get(nth(1n, ins)) ?? null), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
-      } else if (((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+      } else if (((((op === 1n) ||
+            (op === 2n) ||
+            (op === 14n) ||
+            (op === 38n) ||
+            (op === 135n) ||
+            (op === 143n) ||
+            (op === 245n)) &&
           (head(tail(ins)) === a) &&
           (!(nth(2n, ins) === a))) ||
         (((op === 40n) ||
@@ -6831,14 +6923,22 @@ function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
             (op === 44n) ||
             (op === 120n) ||
             (op === 148n) ||
-            (op === 187n)) &&
+            (op === 187n) ||
+            (op === 246n) ||
+            (op === 247n)) &&
           (head(tail(ins)) === a) &&
           (!(nth(2n, ins) === a)) &&
           (!(nth(3n, ins) === a))) ||
         ((op === 4n) && (head(tail(ins)) === a)) ||
         (((op === 27n) || (op === 163n)) && (head(tail(ins)) === a) && (nth(2n, ins) === a)))) {
         return xaBeX64PpOwWork(a, restW, ltM, singleRetP);
-      } else if (((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+      } else if (((((op === 1n) ||
+            (op === 2n) ||
+            (op === 14n) ||
+            (op === 38n) ||
+            (op === 135n) ||
+            (op === 143n) ||
+            (op === 245n)) &&
           (!(head(tail(ins)) === a)) &&
           (!(nth(2n, ins) === a))) ||
         (((op === 40n) ||
@@ -6846,7 +6946,9 @@ function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
             (op === 44n) ||
             (op === 120n) ||
             (op === 148n) ||
-            (op === 187n)) &&
+            (op === 187n) ||
+            (op === 246n) ||
+            (op === 247n)) &&
           (!(head(tail(ins)) === a)) &&
           (!(nth(2n, ins) === a)) &&
           (!(nth(3n, ins) === a))) ||
@@ -6884,7 +6986,7 @@ function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
         (((op === 3n) || (op === 39n) || (op === 136n) || (op === 144n)) &&
           (!(head(tail(ins)) === a)) &&
           (!(nth(3n, ins) === a))) ||
-        (((op === 188n) || (op === 190n)) &&
+        (((op === 188n) || (op === 190n) || (op === 248n)) &&
           (!(nth(1n, ins) === a)) &&
           (!(nth(2n, ins) === a)) &&
           (!(nth(3n, ins) === a))) ||

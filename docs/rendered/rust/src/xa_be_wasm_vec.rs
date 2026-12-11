@@ -3845,24 +3845,16 @@ fn xa_be_wasm_vmem_addr32(base: Val, off: Val, fx: Val, mc: Val, acc: Val) -> Va
     }
 }
 
-/// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+/// True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
 // local
-fn xa_be_wasm_vpair_skip_p(bop: Val, oop: Val, fx: Val) -> Val {
-    let bi = fx.get("cur-bi");
-    if ((!bi.is_none()) &&
-        al_eq(xa_air_v_op_tag(bop), sym("var")) &&
-        al_eq(xa_air_v_op_tag(oop), sym("var"))) {
-        let vk = concat(bi.to_string(), ":", xa_air_v_op_arg1(bop).to_string(), ":", xa_air_v_op_arg1(oop).to_string());
-        let vp1 = fx.get("vp-skip");
-        let sp = fx.get("mchk-span");
-        let vp2 = (if sp.is_none() { None } else { sp.get("vp-skip") });
-        (
-            ((!vp1.is_none()) && (!vp1.get(vk).is_none())) ||
-            ((!vp2.is_none()) && (!vp2.get(vk).is_none()))
-        )
-    } else {
-        None
-    }
+fn xa_be_wasm_vpair_skip_p(k0: Val, fx: Val) -> Val {
+    let vp1 = fx.get("vp-skip");
+    let sp = fx.get("mchk-span");
+    let vp2 = (if sp.is_none() { None } else { sp.get("vp-skip") });
+    (
+        ((!vp1.is_none()) && (!vp1.get(k0).is_none())) ||
+        ((!vp2.is_none()) && (!vp2.get(k0).is_none()))
+    )
 }
 
 /// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
@@ -3876,7 +3868,7 @@ pub fn xa_be_wasm_emit_vpair(ins0: Val, ins1: Val, bi: Val, ii: Val, fx: Val, mc
     let skip = fx.get("mchk-skip");
     let k0 = al_wrap((al_wrap((bi * 4294967296)) + ii));
     let unck = ((!skip.is_none()) && ((!skip.get(k0).is_none()) && (!(skip.get(al_wrap((k0 + 1)))).is_none())));
-    let r0 = (if al_truthy(&(xa_be_wasm_vpair_skip_p(bop, oop, fx))) { {
+    let r0 = (if al_truthy(&(xa_be_wasm_vpair_skip_p(k0, fx))) { {
         let rb = xa_be_wasm_op(bop, 126, None, fx, mc, acc);
         let ro = xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb)));
         vec![xa_obj_wasm_op(106, xa_obj_wasm_op(167, head(ro))), tail(ro), 0]

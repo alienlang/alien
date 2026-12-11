@@ -2262,7 +2262,16 @@ fn xa_be_a64_peep_pair_copy16(xs: Val, x16_ok: Val, x17_ok: Val) -> Val {
                 al_truthy(&(xa_be_a64_peep_gpr_dead_in_p(tail_2, 17, 8)))) {
                 let dlo = (if al_truthy(&(dfwd)) { d0 } else { d1 });
                 let dq = (if (al_mod(dlo, 8) == 0) { al_div(dlo, 8) } else { 999 });
-                let dq_ok = ((dq >= -64) && ((dq <= 63) && ((!(nth(3, m1) == 28)) || (dlo >= 232))));
+                let dq_ok = (
+                    (dq >= -64) &&
+                    (
+                        (dq <= 63) &&
+                        (
+                            ((!(nth(3, m1) == 28)) || (dlo >= 232)) &&
+                            (!((nth(3, m1) == 29) && (dlo >= -16) && (dlo <= 8)))
+                        )
+                    )
+                );
                 if (!al_truthy(&(dq_ok))) {
                     None
                 } else if (al_truthy(&(sfwd)) || al_truthy(&(srev))) {
@@ -4144,7 +4153,10 @@ fn xa_be_a64_post_find_cset_def(rev_tail: Val, bop: Val, r: Val, rbit: Val, tgt:
             (nth(1, ins) == r) &&
             (nth(4, ins) == 0) &&
             (nth(2, ins) < 31) &&
-            al_truthy(&(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(nth(2, ins)))))) {
+            (mids_fwd.is_none() ||
+                ((nth(2, ins) >= 0) &&
+                    (nth(2, ins) <= 28) &&
+                    al_truthy(&(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(nth(2, ins)))))))) {
             let bit = (al_wrap((64 - nth(3, ins))) & 63);
             cons(
                 vec![(if al_eq(bop, sym("cbz")) { sym("tbz") } else { sym("tbnz") }), nth(2, ins), bit, tgt],
@@ -4197,11 +4209,15 @@ fn xa_be_a64_post_flags_dead_ft_p(next_fwd: Val, flag_m: Val) -> Val {
 fn xa_be_a64_post_b1_step(ins: Val, b1m: Val) -> Val {
     let op = head(ins);
     let ud = xa_be_a64_peep_live_ud(ins, 477630463, 477626369, None);
-    let d = (if al_eq(op, sym("movk")) { xa_be_a64_peep_gbit(nth(1, ins)) } else { (if (ud == 536870911) { 536870911 } else { (ud >> 29) }) });
+    let d = (if al_eq(op, sym("movk")) { xa_be_a64_peep_gbit(nth(1, ins)) } else { (if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) { ((ud >> 29) | 262144) } else { (if (ud == 536870911) { 536870911 } else { (ud >> 29) }) }) });
     let b1a = (b1m & (536870911 ^ d));
     if (al_eq(op, sym("cset")) && (nth(1, ins) < 29)) {
         (b1a | xa_be_a64_peep_gbit(nth(1, ins)))
-    } else if (al_eq(op, sym("movz")) && (nth(1, ins) < 29) && (nth(3, ins) == 0) && (nth(2, ins) <= 1)) {
+    } else if (al_eq(op, sym("movz")) &&
+        (nth(1, ins) < 29) &&
+        (nth(3, ins) == 0) &&
+        (nth(2, ins) >= 0) &&
+        (nth(2, ins) <= 1)) {
         (b1a | xa_be_a64_peep_gbit(nth(1, ins)))
     } else if (al_eq(op, sym("and-bm")) && (nth(1, ins) < 29) && (nth(3, ins) == 0) && (nth(4, ins) == 0)) {
         (b1a | xa_be_a64_peep_gbit(nth(1, ins)))

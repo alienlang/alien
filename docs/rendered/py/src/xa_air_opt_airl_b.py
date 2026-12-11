@@ -2712,52 +2712,21 @@ def xa_air_opt_l_sc_params_loop(bparams, j, edges, bp_set, b_rpo, rpo_num, valtb
         pty = xa_air_v_param_type(p)
         pfacts = xa_air_v_param_facts(p)
         vfacts = xa_air_v_val_facts(pname, valtbl)
-        rep = (
-            None
-            if (al_truthy(xa_air_opt_l_sc_protected_fact_p(pfacts)) or
-                al_truthy(xa_air_opt_l_sc_protected_fact_p(vfacts)))
-            else xa_air_opt_l_sc_check_param(edges, j, pname, None)
+        root_op = xa_word_l_sc_resolve_param(
+            pname,
+            pty,
+            pfacts,
+            vfacts,
+            edges,
+            j,
+            bp_set,
+            b_rpo,
+            rpo_num,
+            valtbl,
+            orig_blocks,
+            subst
         )
-        root_op = (
-            xa_air_opt_subst_resolve([sym("var"), rep], subst, 0)
-            if ((not (rep is None)) and (not (rep in bp_set)))
-            else None
-        )
-        root_nm = (head(tail(root_op)) if (pairp(root_op) and al_eq(head(root_op), sym("var"))) else None)
-        ve = (valtbl.get(root_nm) if ((not (root_nm is None)) and (not (root_nm in bp_set))) else None)
-        def_rpo = (None if (ve is None) else xa_air_opt_rn_get(rpo_num, nth(3, ve)))
-        ok = (
-            (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    al_bool((not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "unique")))) and
-                                    (
-                                        al_bool((not al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "young")))) and
-                                        al_bool((not al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks))))
-                                    )
-                                )
-                                if al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve)))
-                                else None
-                            )
-                            if al_truthy(xa_air_opt_l_sc_facts_compat_p(pfacts, nth(2, ve)))
-                            else None
-                        )
-                        if al_truthy(xa_air_type_eq_p(pty, nth(1, ve)))
-                        else None
-                    )
-                    if (def_rpo < b_rpo)
-                    else None
-                )
-                if (not (def_rpo is None))
-                else None
-            )
-            if (not (ve is None))
-            else None
-        )
-        if al_truthy(ok):
+        if (not (root_op is None)):
             return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), True)
         else:
             return xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, cons(p, kept_acc), cons(True, mask_acc), subst, any_drop)
@@ -3863,7 +3832,7 @@ def xa_air_opt_l_fn(fn0):
 # strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 # reduction folds the branches they decide.
 def xa_air_opt_l_fn_core(fn0):
-    fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))))
+    fn = xa_word_l_cse_addc_fn(xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))))))
     blocks0 = xa_air_fn_blocks(fn)
     valtbl0 = xa_air_fn_valtbl(fn)
     blkidx0 = xa_air_fn_blkidx(fn)

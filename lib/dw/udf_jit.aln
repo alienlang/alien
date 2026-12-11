@@ -32,19 +32,35 @@
              (valid-udf-ident-lp st (fx+ i 1) n)
              nil)))))
 
+  ;; True iff byte b is an ASCII letter [A-Za-z] or underscore '_'.
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+  ;; Validate UDF/parameter identifier: non-empty, <=64 chars, starts with [A-Za-z_], not a reserved name.
   (def- valid-udf-ident-p ((st str)) -> bool
-    (let ((n (len st))) (and (fx> n 0) (fx<= n 64) (valid-udf-ident-lp st 0 n))))
+    (let ((n (len st)) (lo (string-downcase st)))
+      (and (fx> n 0) (fx<= n 64)
+           (ident-start-p (byte st 0))
+           (valid-udf-ident-lp st 1 n)
+           (not (equal lo "t")) (not (equal lo "nil"))
+           (not (equal lo "udf-scalar")) (not (equal lo "udf-lp")) (not (equal lo "udf-batch")))))
 
+  ;; Case-insensitive static safety filter rejecting privileged/FFI/JIT/try prefixes in UDF body.
   (def- udf-body-safe-p ((src str)) -> bool
-    (and (fx> (len src) 0) (fx<= (len src) (UDF-MAX-SRC))
-         (fx< (string-find src "xa-jit" 0) 0)
-         (fx< (string-find src "xa-try" 0) 0)
-         (fx< (string-find src "sys-" 0) 0)
-         (fx< (string-find src "fd-" 0) 0)
-         (fx< (string-find src "ffi-" 0) 0)))
+    (let ((lo (string-downcase src)))
+      (and (fx> (len src) 0) (fx<= (len src) (UDF-MAX-SRC))
+           (fx< (string-find lo "xa-jit" 0) 0)
+           (fx< (string-find lo "xa-try" 0) 0)
+           (fx< (string-find lo "sys-" 0) 0)
+           (fx< (string-find lo "fd-" 0) 0)
+           (fx< (string-find lo "ffi-" 0) 0))))
 
+  ;; Check all parameter identifiers are valid and pairwise distinct (case-insensitively).
   (def- check-params-lp ((ps (pvec str)) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((not (valid-udf-ident-p (pvec-ref ps i))) nil) (t (check-params-lp ps (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) (or (fx< n 2) (not (equal (string-downcase (pvec-ref ps 0)) (string-downcase (pvec-ref ps 1))))))
+      ((not (valid-udf-ident-p (pvec-ref ps i))) nil)
+      (t (check-params-lp ps (fx+ i 1) n))))
 
   ;; Return true iff rt is an accepted f64 return type name.
   (def- ret-type-f64-p ((rt str)) -> bool

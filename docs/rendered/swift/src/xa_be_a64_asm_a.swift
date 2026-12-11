@@ -2164,7 +2164,10 @@ private func xaBeA64PeepPairCopy16(_ xs: Any?, _ x16Ok: Any?, _ x17Ok: Any?) -> 
                 xaBeA64PeepGprDeadInP(tail, 17, 8) != nil) {
                 let dlo = (dfwd != nil ? d0 : d1)
                 let dq = ((dlo % 8) == 0 ? dlo / 8 : 999)
-                let dqOk = (dq >= -64 && dq <= 63 && (!(nth(3, m1) == 28) || dlo >= 232))
+                let dqOk = (dq >= -64 &&
+                    dq <= 63 &&
+                    (!(nth(3, m1) == 28) || dlo >= 232) &&
+                    !(nth(3, m1) == 29 && dlo >= -16 && dlo <= 8))
                 if !(dqOk != nil) {
                     return nil
                 } else if (sfwd != nil || srev != nil) {
@@ -3760,7 +3763,10 @@ private func xaBeA64PostFindCsetDef(_ revTail: Any?, _ bop: Any?, _ r: Any?, _ r
             nth(1, ins) == r &&
             nth(4, ins) == 0 &&
             nth(2, ins) < 31 &&
-            xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2, ins))) != nil) {
+            (midsFwd == nil ||
+                (nth(2, ins) >= 0 &&
+                    nth(2, ins) <= 28 &&
+                    xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2, ins))) != nil))) {
             let bit = (64 - nth(3, ins)) & 63
             return ([(bop == "cbz" ? "tbz" : "tbnz"), nth(2, ins), bit, tgt], xaRevPrepend(midsFwd, revTail.1))
         } else if (fuel > 0 && xaBeA64PostCsetMidOkP(ins, rbit, 0) != nil) {
@@ -3815,6 +3821,8 @@ private func xaBeA64PostB1Step(_ ins: Any?, _ b1m: Any?) -> Any? {
     let d = ({
         if op == "movk" {
             return xaBeA64PeepGbit(nth(1, ins))
+        } else if (op == "bl" || op == "blr") {
+            return (ud >> 29) | 262144
         } else if ud == 536870911 {
             return 536870911
         } else {
@@ -3824,7 +3832,7 @@ private func xaBeA64PostB1Step(_ ins: Any?, _ b1m: Any?) -> Any? {
     let b1a = b1m & (536870911 ^ d)
     if (op == "cset" && nth(1, ins) < 29) {
         return b1a | xaBeA64PeepGbit(nth(1, ins))
-    } else if (op == "movz" && nth(1, ins) < 29 && nth(3, ins) == 0 && nth(2, ins) <= 1) {
+    } else if (op == "movz" && nth(1, ins) < 29 && nth(3, ins) == 0 && nth(2, ins) >= 0 && nth(2, ins) <= 1) {
         return b1a | xaBeA64PeepGbit(nth(1, ins))
     } else if (op == "and-bm" && nth(1, ins) < 29 && nth(3, ins) == 0 && nth(4, ins) == 0) {
         return b1a | xaBeA64PeepGbit(nth(1, ins))

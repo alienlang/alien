@@ -12,16 +12,10 @@
   (defmacro hash4-13 (v)
     `(fxand (fxshr (fx* ,v 2654435761) 19) 8191))
 
-  ;; Counts trailing zero bytes (0..6) of a nonzero 56-bit XOR difference (for fast 4..10 byte match lengths).
+  ;; Counts trailing zero bytes (0..6) of a nonzero 56-bit XOR difference via hardware ctz.
   (defmacro ctz-bytes56 (d)
-    `(let ((d# ,d))
-       (cond ((not (fx= (fxand d# 255) 0)) 0)
-             ((not (fx= (fxand d# 65535) 0)) 1)
-             ((not (fx= (fxand d# 16777215) 0)) 2)
-             ((not (fx= (fxand d# 4294967295) 0)) 3)
-             ((not (fx= (fxand (fxshr d# 32) 255) 0)) 4)
-             ((not (fx= (fxand (fxshr d# 32) 65535) 0)) 5)
-             (t 6))))
+    `(let ((c# (i64-ctz ,d)))
+       (if (fixnump c#) (fxshr c# 3) 0)))
 
   ;; Appends a length extension: 255 bytes while at least 255 remains, then the remainder.
   (def- ext! ((out !strbuf) (n i64)) -> !strbuf
@@ -157,7 +151,9 @@
     (let* ((n (len s))
            (cap (block-bound n))
            (init (if (fx> cap 67108864) 67108864 cap)))
-      (strbuf-to-str (scan s n (fx- n 11) 0 0 64 (i32-vec-make 8194 -1) (strbuf-new init)))))
+      (if (fx<= n 11)
+        (strbuf-to-str (finish! s n 0 (strbuf-new init)))
+        (strbuf-to-str (scan s n (fx- n 11) 0 0 64 (i32-vec-make 8194 -1) (strbuf-new init))))))
 
   ;; Largest frame for n input bytes: header, 4 MiB blocks with their size words, end mark.
   (def frame-bound ((n i64)) -> i64 (fx+ (fx+ n 32) (fx* 8 (fx+ 1 (fx/ n 4194304)))))

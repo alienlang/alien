@@ -6263,7 +6263,7 @@ xa_air_rt_w1d_bytes_xxh64() ->
                             [v2, i64, ['+', k, p2]],
                             [v3, i64, k],
                             [v4, i64, ['-', k, p1]],
-                            [c, i64, [shr, n, 5]]
+                            [c, i64, [shr, n, 6]]
                         ],
                         [
                             while,
@@ -6276,8 +6276,32 @@ xa_air_rt_w1d_bytes_xxh64() ->
                             ['let', [[true, i64, [shr, v3, 33]]], ['set!', v3, ['*', ['or', [shl, v3, 31], true], p1]]],
                             ['set!', v4, ['+', v4, ['*', [load, i64, q, 24], p2]]],
                             ['let', [[true, i64, [shr, v4, 33]]], ['set!', v4, ['*', ['or', [shl, v4, 31], true], p1]]],
-                            ['set!', q, ['ptr+', q, 32]],
+                            ['set!', v1, ['+', v1, ['*', [load, i64, q, 32], p2]]],
+                            ['let', [[true, i64, [shr, v1, 33]]], ['set!', v1, ['*', ['or', [shl, v1, 31], true], p1]]],
+                            ['set!', v2, ['+', v2, ['*', [load, i64, q, 40], p2]]],
+                            ['let', [[true, i64, [shr, v2, 33]]], ['set!', v2, ['*', ['or', [shl, v2, 31], true], p1]]],
+                            ['set!', v3, ['+', v3, ['*', [load, i64, q, 48], p2]]],
+                            ['let', [[true, i64, [shr, v3, 33]]], ['set!', v3, ['*', ['or', [shl, v3, 31], true], p1]]],
+                            ['set!', v4, ['+', v4, ['*', [load, i64, q, 56], p2]]],
+                            ['let', [[true, i64, [shr, v4, 33]]], ['set!', v4, ['*', ['or', [shl, v4, 31], true], p1]]],
+                            ['set!', q, ['ptr+', q, 64]],
                             ['set!', c, ['-', c, 1]]
+                        ],
+                        [
+                            'if',
+                            ['!=', ['and', n, 32], 0],
+                            [
+                                progn,
+                                ['set!', v1, ['+', v1, ['*', [load, i64, q, 0], p2]]],
+                                ['let', [[true, i64, [shr, v1, 33]]], ['set!', v1, ['*', ['or', [shl, v1, 31], true], p1]]],
+                                ['set!', v2, ['+', v2, ['*', [load, i64, q, 8], p2]]],
+                                ['let', [[true, i64, [shr, v2, 33]]], ['set!', v2, ['*', ['or', [shl, v2, 31], true], p1]]],
+                                ['set!', v3, ['+', v3, ['*', [load, i64, q, 16], p2]]],
+                                ['let', [[true, i64, [shr, v3, 33]]], ['set!', v3, ['*', ['or', [shl, v3, 31], true], p1]]],
+                                ['set!', v4, ['+', v4, ['*', [load, i64, q, 24], p2]]],
+                                ['let', [[true, i64, [shr, v4, 33]]], ['set!', v4, ['*', ['or', [shl, v4, 31], true], p1]]],
+                                ['set!', q, ['ptr+', q, 32]]
+                            ]
                         ],
                         [
                             'set!',

@@ -5,6 +5,10 @@
 
 (import sh :as sh)
 (import str :as s)
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac :as flac)
 (import audio_rt.manifest :as mf)
 
 ;; Fail loudly when `ok` is false.
@@ -294,7 +298,11 @@
     (check-emit-target root tdir "multiband_comp3" "wasm" t)
     (check-emit-target root tdir "multiband_comp3" "a64" t)
     (check-emit-target root tdir "multiband_comp3" "x64" t)
-    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, 5 Phase 2 kernels x 4 targets)")
+    ;; Phase 3 kernels + Win64 COFF target
+    (check-emit-target root tdir "fm4_synth" "coff" t)
+    (check-emit-target root tdir "tape_sat" "wasm" t)
+    (check-emit-target root tdir "w8b_neural_ns" "wasm" t)
+    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
     0))
 
 ;; Build the Node.js verification script that loads ALL 12 built Studio modules through real adsp_main/adsp_processor/studio_app.
@@ -333,7 +341,7 @@
     "const fakeCtx = { sampleRate: 48000, renderQuantumSize: 128, createGain: () => new FakeGain() };\n"
     "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
     "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
-    "assert(keys.length === 12, 'expected 12 STUDIO_MODULE_KEYS');\n"
+    "assert(keys.length === 19, 'expected 19 STUDIO_MODULE_KEYS');\n"
     "for (const k of keys) {\n"
     "  const ent = sm.modules[k];\n"
     "  assert(ent, 'missing manifest entry ' + k);\n"
@@ -423,7 +431,7 @@
     "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
     "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
     "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
-    "console.log('[OK] studio_node_harness: all 12 built Studio wasm32 modules verified in shared & unshared modes');\n"))
+    "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
 ;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
 (def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -437,7 +445,7 @@
              (e1 (s/trim (at r1 2))))
         (if (not (equal o1 "")) (print o1) nil)
         (assert-true (fx= (at r1 0) 0) (cat "studio_node_harness failed:\n" o1 "\n" e1))
-        (assert-true (s/contains o1 "all 12 built Studio wasm32 modules verified")
+        (assert-true (s/contains o1 "all 19 built Studio wasm32 modules verified")
                      "studio_node_harness missing pass marker")
         (let* ((br (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
                (r2 (sh/exec-cmd (list node-bin br "--studio-dir" sdir "--self-check") ""))
@@ -448,12 +456,94 @@
           0)))
     (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
 
+;; Emit the Node.js verification harness for `examples/audio_rt/studio/audio_export_wasm.aln`.
+(def- audio-export-node-src ((wasm-path str) (wav-out str) (flac-out str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(\"" (mf/json-escape wasm-path) "\"));\n"
+    "assert(WebAssembly.Module.imports(mod).length === 0, 'audio_export.wasm must have 0 imports');\n"
+    "const inst = new WebAssembly.Instance(mod, {});\n"
+    "const ex = inst.exports;\n"
+    "ex.alien_lib_init();\n"
+    "const ext = [-32768, 32767, 0, -1, 1, 16384, -16384, 12345, -12345, 32767, -32768, 0, 100, -100, 200, -200];\n"
+    "const p16 = ex.alien_wasm_alloc(ext.length * 2);\n"
+    "const dv16 = new DataView(ex.memory.buffer);\n"
+    "for (let i = 0; i < ext.length; i++) dv16.setInt16(p16 + i * 2, ext[i], true);\n"
+    "const wlen = ex.audio_export_encode_wav(p16, BigInt(ext.length), 48000n, 2n);\n"
+    "assert(wlen === 76n, 'wav len 76, got ' + wlen);\n"
+    "const out = ex.alien_wasm_alloc(256);\n"
+    "assert(ex.audio_export_copy_out(out, 0n) === 0n, 'copy_out cap=0 -> 0');\n"
+    "assert(ex.audio_export_copy_out(0, 64n) === 0n, 'copy_out null -> 0');\n"
+    "assert(ex.audio_export_copy_out(out, 12n) === 12n, 'copy_out partial 12');\n"
+    "assert(ex.audio_export_copy_out(out, 1n << 40n) === 76n, 'copy_out huge cap bounded to 76');\n"
+    "fs.writeFileSync(\"" (mf/json-escape wav-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, 76)));\n"
+    "// Failed encode MUST clear prior ffi-state so copy_out returns 0 (no stale audio leak).\n"
+    "for (const bad of [[0, 16n, 48000n, 2n], [p16, 0n, 48000n, 2n], [p16, -4n, 48000n, 2n],\n"
+    "                   [p16, 2880001n, 48000n, 1n], [p16, 15n, 48000n, 2n], [p16, 16n, 7999n, 2n],\n"
+    "                   [p16, 16n, 192001n, 2n], [p16, 16n, 48000n, 0n], [p16, 16n, 48000n, 3n]]) {\n"
+    "  assert(ex.audio_export_encode_wav(...bad) === -1n, 'bad wav rejected');\n"
+    "  assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale wav state cleared on err');\n"
+    "}\n"
+    "const flen = ex.audio_export_encode_flac(p16, BigInt(ext.length), 48000n, 2n, 5n);\n"
+    "assert(flen > 42n && flen < 256n, 'flac len valid: ' + flen);\n"
+    "assert(ex.audio_export_copy_out(out, 256n) === flen, 'flac copy_out exact');\n"
+    "fs.writeFileSync(\"" (mf/json-escape flac-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, Number(flen))));\n"
+    "assert(ex.audio_export_encode_flac(p16, -1n, 48000n, 2n, 5n) === -1n, 'bad flac rejected');\n"
+    "assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale flac state cleared on err');\n"
+    "ex.alien_wasm_free(out); ex.alien_wasm_free(p16);\n"
+    "// Full max-export-samples (2,880,000 = 30s stereo @ 48 kHz): O(n) unpack & zero Wasm32 FLAC stack overflow.\n"
+    "const bigN = 2880000;\n"
+    "const pb = ex.alien_wasm_alloc(bigN * 2);\n"
+    "const dvb = new DataView(ex.memory.buffer);\n"
+    "for (let i = 0; i < bigN; i++) dvb.setInt16(pb + i * 2, ((i * 131) & 16383) - 8192, true);\n"
+    "const bw = ex.audio_export_encode_wav(pb, BigInt(bigN), 48000n, 2n);\n"
+    "assert(bw === BigInt(bigN * 2 + 44), '30s stereo wav exact len: ' + bw);\n"
+    "const bf0 = ex.audio_export_encode_flac(pb, BigInt(bigN), 48000n, 2n, 0n);\n"
+    "assert(bf0 > 1000n && bf0 < BigInt(bigN * 2), '30s stereo flac lvl0 ok: ' + bf0);\n"
+    "const bf5 = ex.audio_export_encode_flac(pb, BigInt(bigN), 48000n, 2n, 5n);\n"
+    "assert(bf5 > 1000n && bf5 < BigInt(bigN * 2), '30s stereo flac lvl5 ok: ' + bf5);\n"
+    "ex.alien_wasm_free(pb);\n"
+    "console.log('[OK] audio_export_wasm: 0-import Wasm32 WAV/FLAC + stale-clear + 2.88M-sample O(n) verified');\n"))
+
+;; Compile `examples/audio_rt/studio/audio_export_wasm.aln` to Wasm32 and verify WAV/FLAC round-trip & 30s limits.
+(def- test-audio-export-wasm ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)
+      (let* ((wp (sh/path-join tdir "audio_export.wasm"))
+             (wo (sh/path-join tdir "export_ext.wav"))
+             (fo (sh/path-join tdir "export_ext.flac"))
+             (rc (sh/exec-in-dir root nil
+                   (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O2"
+                         "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" (sh/path-join root "lib")
+                         "--file" (sh/path-join root "examples/audio_rt/studio/audio_export_wasm.aln")
+                         "--out-obj" wp)
+                   ""))
+             (_1 (assert-true (fx= (at rc 0) 0) (cat "audio_export_wasm build failed:\n" (at rc 1) (at rc 2))))
+             (hp (sh/path-join tdir "audio_export_verify.mjs"))
+             (_w (write-file hp (audio-export-node-src wp wo fo)))
+             (rn (sh/exec-cmd (list node-bin hp) ""))
+             (on (s/trim (at rn 1)))
+             (en (s/trim (at rn 2))))
+        (if (not (equal on "")) (print on) nil)
+        (assert-true (fx= (at rn 0) 0) (cat "audio_export_wasm harness failed:\n" on "\n" en))
+        (let* ((exp-s (i64-vec-from-list (list -32768 32767 0 -1 1 16384 -16384 12345 -12345 32767 -32768 0 100 -100 200 -200)))
+               (exp-p (match (pcm/pcm-int 48000 2 16 exp-s) ((res/Ok p) p) ((res/Err e) (error e))))
+               (dec-w (match (wav/wav-decode (read-file wo)) ((res/Ok p) p) ((res/Err e) (error (cat "wav-decode: " e)))))
+               (dec-f (match (flac/flac-decode (read-file fo)) ((res/Ok p) p) ((res/Err e) (error (cat "flac-decode: " e))))))
+          (assert-true (pcm/pcm-equal dec-w exp-p) "Wasm32 exported WAV failed bit-exact pcm-equal round-trip")
+          (assert-true (pcm/pcm-equal dec-f exp-p) "Wasm32 exported FLAC failed bit-exact pcm-equal round-trip")
+          0)))
+    (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)))
+
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sdir (sh/path-join tdir "studio_pages")))
     (test-studio-build-and-publish root tdir sdir)
     (test-studio-adversarial-controls root tdir sdir)
     (test-studio-node-and-browser root tdir sdir)
+    (test-audio-export-wasm root tdir)
     (test-emit-kernel root tdir)
     (print "[PASS] studio_test: ALL Studio build/publish/Wasm12/CSP/CLI/x64 gates PASSED")
     0))

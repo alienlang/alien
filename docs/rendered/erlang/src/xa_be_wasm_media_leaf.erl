@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 147 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/13, xa_be_wasm_lh_collect_all_blks/11, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/23, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/2, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
+-export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/2, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with `(align, offset)` memarg.
 % local
@@ -4413,9 +4413,12 @@ xa_be_wasm_lh_innermost_p(Hs, Lh, Le) ->
         end
     end.
 
-%% Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
-xa_be_wasm_lh_match_vpair(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands) ->
-    case (al_wrap((Ii + 1)) >= N) of
+%% Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`.
+xa_be_wasm_lh_match_vpair(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, VpPos, Cands) ->
+    Key = al_wrap((al_wrap((Bi * 4294967296)) + Ii)),
+    case ((al_wrap((Ii + 1)) >= N) orelse
+        (VpPos =:= nil orelse VpPos =:= []) orelse
+        al_null(maps:get(Key, VpPos, nil))) of
         true -> nil;
         false ->
             Ins0 = xa_air_v_inst_at(Insts, Ii),
@@ -4469,9 +4472,8 @@ xa_be_wasm_lh_match_vpair(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Val
                                     E = (K + 32),
                                     Ck = (Bnm ++ (bytes_byte(0) ++ ("1:" ++ al_str(Sh)))),
                                     Prev = maps:get(Ck, Cands, nil),
-                                    Vk = (al_str(Bi) ++ (":" ++ (Bnm ++ (":" ++ Onm0)))),
                                     Ent = case (Prev =:= nil orelse Prev =:= []) of
-                                        true -> [Bsym, 1, Sh, K, E, nil, IsBody, [Vk]];
+                                        true -> [Bsym, 1, Sh, K, E, nil, IsBody, [Key]];
                                         false ->
                                             [
                                                 Bsym,
@@ -4487,7 +4489,7 @@ xa_be_wasm_lh_match_vpair(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Val
                                                 end,
                                                 al_nth(5, Prev),
                                                 case al_nth(6, Prev) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsBody end,
-                                                al_cons(Vk, al_nth(7, Prev))
+                                                al_cons(Key, al_nth(7, Prev))
                                             ]
                                     end,
                                     al_put(Cands, Ck, Ent);
@@ -4498,7 +4500,7 @@ xa_be_wasm_lh_match_vpair(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Val
     end.
 
 %% Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-xa_be_wasm_lh_collect_all_blks(Blks, Bi, Le, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands) ->
+xa_be_wasm_lh_collect_all_blks(Blks, Bi, Le, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, VpPos, Cands) ->
     case (Bi > Le) of
         true -> Cands;
         false ->
@@ -4516,6 +4518,7 @@ xa_be_wasm_lh_collect_all_blks(Blks, Bi, Le, IvNm, Defs, Hpm, InvMap, Valtbl, Af
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 Cands
             ),
             xa_be_wasm_lh_collect_all_blks(
@@ -4529,6 +4532,7 @@ xa_be_wasm_lh_collect_all_blks(Blks, Bi, Le, IvNm, Defs, Hpm, InvMap, Valtbl, Af
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 C2
             )
     end.
@@ -4563,7 +4567,7 @@ xa_be_wasm_lh_commit_v(Cks, Cands, IvSym, LimOp, Step, LeP, Skip, VpSkip, Hacc) 
     end.
 
 %% Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
-xa_be_wasm_lh_plan_loop(Blks, Lh, Le, BodyBi, Bidx, AllHs, IvSym, IvNm, LimNorm, Step, LeP, TrapOk, Ninsts, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Skip, VpSkip, Lhoist, Ghoist) ->
+xa_be_wasm_lh_plan_loop(Blks, Lh, Le, BodyBi, Bidx, AllHs, IvSym, IvNm, LimNorm, Step, LeP, TrapOk, Ninsts, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, VpPos, Skip, VpSkip, Lhoist, Ghoist) ->
     Cm1 = case al_truthy(TrapOk) of
         true ->
             C1 = xa_be_wasm_lh_collect_chain(
@@ -4579,6 +4583,7 @@ xa_be_wasm_lh_plan_loop(Blks, Lh, Le, BodyBi, Bidx, AllHs, IvSym, IvNm, LimNorm,
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 #{}
             ),
             xa_be_wasm_lh_commit_v(maps:keys(C1), C1, IvSym, LimNorm, Step, LeP, Skip, VpSkip, nil);
@@ -4598,6 +4603,7 @@ xa_be_wasm_lh_plan_loop(Blks, Lh, Le, BodyBi, Bidx, AllHs, IvSym, IvNm, LimNorm,
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 #{}
             ),
             Cm2 = xa_be_wasm_lh_commit_v(maps:keys(C2), C2, IvSym, LimNorm, Step, LeP, #{}, #{}, nil),
@@ -5933,7 +5939,6 @@ xa_be_wasm_vlh_step_p(St) ->
         (St == 256)).
 
 %% True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`).
-% local
 xa_be_wasm_vlh_i64_ty_p(Ty) ->
     S = xa_be_wasm_tyname(Ty),
     ((S =:= "i64") orelse (S =:= "val") orelse (S =:= "ptr")).
@@ -6130,7 +6135,7 @@ xa_be_wasm_vlh_collect(Insts, Ii, N, Bi, IvNm, Defs, Hpm, InvMap, Aff, Sarm, Can
             end
     end.
 
-%% Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`.
+%% Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`.
 % local
 xa_be_wasm_vlh_scan_pure(Insts, Ii, N, Ng, Defs) ->
     case (Ii >= N) of
@@ -6140,16 +6145,12 @@ xa_be_wasm_vlh_scan_pure(Insts, Ii, N, Ng, Defs) ->
             case (al_truthy(xa_be_wasm_safepoint_p(Ins, Ng)) orelse al_truthy(xa_be_wasm_may_grow_p(Ins, Ng))) of
                 true -> al_cons(nil, Defs);
                 false ->
-                    Ds = xa_air_inst_dsts(Ins),
                     xa_be_wasm_vlh_scan_pure(
                         Insts,
                         al_wrap((Ii + 1)),
                         N,
                         Ng,
-                        case (is_list(Ds) andalso Ds =/= []) of
-                            true -> al_put(Defs, al_str(xa_air_v_dst_name(al_car(Ds))), true);
-                            false -> Defs
-                        end
+                        xa_be_wasm_lh_add_params(xa_air_inst_dsts(Ins), Defs)
                     )
             end
     end.

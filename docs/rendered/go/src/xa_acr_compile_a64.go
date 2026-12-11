@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1419,7 +1433,12 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any, capsStr any, con
 		dataNorm0 := nth(5, vv)
 		userLfuncs := xaAirModFuncs(lmod1)
 		uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-		optUserRefs0 := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+		hasStPut := xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0)
+		hasStTake := xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0)
+		optUserRefs0 := xaAcrAddStashOptRefs(
+			uRefs0,
+			func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }(),
+		)
 		optUserRefs1 := alCons("rt_acr_gc_run", optUserRefs0)
 		optUserRefs := func() any { if alTruthy(preemptP) { return alCons("rt_acr_poll_slow", optUserRefs1) }; return optUserRefs1 }()
 		asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
@@ -1462,7 +1481,7 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any, capsStr any, con
 			bcloTbl := xaAirRtBcloTable()
 			bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
 			bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
-			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
+			uRefs1 := xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), nil)
 			asmRefs := xaAcrRtStockAsmRefs()
 			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
 			extraRoots := xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, nil))
@@ -1483,7 +1502,24 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any, capsStr any, con
 			optPl := func() any { if alTruthy(xaAirErrP(optRes)) { return func() any { panic(alTail(optRes)) }() }; return alTail(optRes) }()
 			optChunks := nth(0, optPl)
 			cmod2 := xaBeA64CmodResetCode(nth(1, optPl))
-			asmChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(xaAcrShakeAsm(a64AsmIr, alSym("lbl"), shaken), 0, xaBeA64StreamNew(0, nil)))
+			stA640 := func() any { if alTruthy(hasStPut) { return []any{[]any{alSym("lbl"), "rt_b_recv_stash_put"}, []any{alSym("b"), "rt_acr_recv_stash_put"}} }; return nil }()
+			stA64 := func() any {
+				if alTruthy(hasStTake) {
+					return xaAppendFast(
+						stA640,
+						[]any{[]any{alSym("lbl"), "rt_b_recv_stash_take"}, []any{alSym("b"), "rt_acr_recv_stash_take"}},
+					)
+				} else {
+					return stA640
+				}
+			}()
+			asmChunk := xaBeA64StreamFinishChunk(
+				xaBeA64StreamAddFnIr(
+					xaAppendFast(stA64, xaAcrShakeAsm(a64AsmIr, alSym("lbl"), shaken)),
+					0,
+					xaBeA64StreamNew(0, nil),
+				),
+			)
 			ipr := xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
 			modf := alHead(ipr)
 			initIr := alTail(ipr)

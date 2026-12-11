@@ -1528,7 +1528,8 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					nchgKeep,
 				)
 			} else if ((c2 == 108) && alEqual(opstr, "l.loadx") && pairp(args)) {
-				lxf := xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+				lxf0 := xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+				lxf := func() any { if (lxf0 == nil) { return xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) }; return lxf0 }()
 				return xaAirOptLSrInsts(
 					insts,
 					alWrap((i + 1)),
@@ -1548,7 +1549,7 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 				)
 			} else if ((c2 == 117) &&
 				alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
-				(alEqual(opstr, "l.udiv") || alEqual(opstr, "l.urem")) &&
+				(alEqual(opstr, "l.udiv") || alEqual(opstr, "l.urem") || alEqual(opstr, "l.umulh")) &&
 				pairp(args) &&
 				pairp(alTail(args)) &&
 				alEqual(alStr(xaAirVOpType(nth(0, args), valtbl)), "i64")) {
@@ -2246,7 +2247,39 @@ func xaAirOptLSrUnsignedDivrem(insts []any, i int64, n int64, valtbl any, blocks
 	d := func() any { if (cb == nil) { return nil }; return alTail(cb) }()
 	dOk := ((!(d == nil)) && numberp(d) && (!f64p(d)) && (d > 0) && (d < alBigInt("18446744073709551616")))
 	isRem := alEqual(opstr, "l.urem")
-	if (!alTruthy(dOk)) {
+	if alEqual(opstr, "l.umulh") {
+		return xaWordLSrUmulhStep(
+			insts,
+			i,
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			tmpId,
+			acc,
+			chg,
+			accKeep,
+			nchgKeep,
+			d0,
+			dsts,
+			a0,
+			a1,
+			ca,
+			cb,
+			facts,
+			isrc,
+			attrs,
+			fit61M,
+			allocM,
+			fstore1,
+		)
+	} else if (!alTruthy(dOk)) {
 		return xaAirOptLSrInsts(
 			insts,
 			alWrap((i + 1)),

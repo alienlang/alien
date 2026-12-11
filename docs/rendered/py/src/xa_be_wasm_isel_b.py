@@ -1013,7 +1013,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
     srm = xa_be_wasm_slot_res_map(head(sl), across, uses, blks)
     vpair = xa_be_wasm_vpair_plan(blks, nb, nth(1, al), valtbl, uses, srm, head(sl))
-    mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, mc.get("nogc"), valtbl)
+    mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, mc.get("nogc"), valtbl, head(vpair))
     ilb = (None if (scfg is None) else nth(4, scfg))
     use_tlim8 = (
         al_bool((not al_truthy(xa_be_wasm_o(mc, "compact")))) and

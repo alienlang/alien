@@ -1010,7 +1010,7 @@
   ;; allocation for ordinary-scale lines; exact power-of-two fallback for extreme lines). Returns empty on overflow.
   (def interp-axis-solve! ((ax SplineAxis) (y &f64-vec) (rhs !f64-vec)) -> !f64-vec
     (let* ((xn (splineaxis-x ax)) (dx (splineaxis-dx ax)) (n (f64-vec-len xn)) (k (splineaxis-kind ax))
-           (bad (or (fx< k 0) (not (fx= (f64-vec-len y) n)) (fx< (f64-vec-len rhs) n)))
+           (bad (or (fx< k 0) (not (fx= (f64-vec-len y) n)) (not (fx= (f64-vec-len rhs) n))))
            (ey (if bad 1 (value-frame y))))
       (cond
         ((fx= ey 1) (f64-vec-make 0 0.0))

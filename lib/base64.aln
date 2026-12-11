@@ -1,0 +1,322 @@
+;;; lib/base64.aln -- Pure zero-dependency RFC 4648 Base64 and Base64url codecs
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; Implements strict canonical RFC 4648 Section 4 (standard Base64) and Section 5 (Base64url, padded and unpadded)
+;;; codecs using compile-time constant 12-bit u32 encode LUTs and 4x256 pre-shifted u32 decode LUTs with
+;;; zero-bounds-check constant-string lookups and single-allocation zero-copy `!strbuf` freezing.
+
+(module base64
+  (import result :as res)
+  (export base64-encode base64-decode
+          base64url-encode base64url-decode
+          base64url-nopad-encode base64url-nopad-decode)
+
+  ;; Standard RFC 4648 Section 4 alphabet.
+  (def- std-alpha () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; URL-safe RFC 4648 Section 5 alphabet.
+  (def- url-alpha () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+  ;; Printable 128-byte inverse table for standard Base64: valid sextets store v + 48, invalid store 32.
+  (def- std-dec128 () -> str
+    "                                           n   odefghijklm       0123456789:;<=>?@ABCDEFGHI      JKLMNOPQRSTUVWXYZ[\\]^_`abc     ")
+
+  ;; Printable 128-byte inverse table for Base64url: valid sextets store v + 48, invalid store 32.
+  (def- url-dec128 () -> str
+    "                                             n  defghijklm       0123456789:;<=>?@ABCDEFGHI    o JKLMNOPQRSTUVWXYZ[\\]^_`abc     ")
+
+  ;; Look up one ASCII byte in a 128-byte biased inverse table, returning 0..63 or -16 on invalid bytes.
+  (def- dec128-val ((tbl str) (c i64)) -> i64
+    (if (fx< c 128) (fx- (byte tbl c) 48) -16))
+
+  ;; Build an exact 16384-byte compile-time 12-bit u32 encode LUT (4096 zero-padded 4-byte LE entries).
+  (defmacro make-enc12-u32 (alpha)
+    (let* ((z (bytes-byte 0))
+           (pair (lambda (c a j) (cat c (sub a j (fx+ j 1)) z z)))
+           (row (lambda (self c a j acc)
+                  (if (fx= j 64) (bytes-concat (reverse acc))
+                    (self self c a (fx+ j 1) (cons (pair c a j) acc)))))
+           (rows (lambda (self a i acc)
+                   (if (fx= i 64) (bytes-concat (reverse acc))
+                     (self self a (fx+ i 1) (cons (row row (sub a i (fx+ i 1)) a 0 nil) acc))))))
+      (rows rows alpha 0 nil)))
+
+  ;; Build an exact 1024-byte compile-time single-position u32 decode LUT (bit 31 flags invalid bytes).
+  (defmacro make-dec1-lut (alpha pos)
+    (let* ((find-idx (lambda (self a c j)
+                       (cond ((fx= j 64) -1) ((fx= (byte a j) c) j) (t (self self a c (fx+ j 1))))))
+           (u32 (lambda (v)
+                  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                       (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+           (bad (u32 2147483648))
+           (entry (lambda (v)
+                    (cond ((fx< v 0) bad)
+                          ((fx= pos 0) (u32 (fxshl v 2)))
+                          ((fx= pos 1) (u32 (fxor (fxshr v 4) (fxshl (fxand v 15) 12))))
+                          ((fx= pos 2) (u32 (fxor (fxshl (fxand v 60) 6) (fxshl (fxand v 3) 22))))
+                          (t (u32 (fxshl v 16))))))
+           (go (lambda (self c acc)
+                 (if (fx= c 256) (bytes-concat (reverse acc))
+                   (let ((v (if (and (fx>= c 43) (fx<= c 122)) (find-idx find-idx alpha c 0) -1)))
+                     (self self (fx+ c 1) (cons (entry v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Encode one 24-bit input quantum from big-endian u32 word w into a 32-bit LE Base64 word using 16 KiB u32 LUT.
+  ;; Masked offsets lie in [0, 16380] so constant-string bounds checks fold away at compile time.
+  (defmacro enc-q-be (tbl w)
+    (list 'let (list (list '__bw w))
+      (list 'fxor
+        (list 'bytes-u32-at tbl (list 'fxand (list 'fxshr '__bw 18) 16380))
+        (list 'fxshl (list 'bytes-u32-at tbl (list 'fxand (list 'fxshr '__bw 6) 16380)) 16))))
+
+  ;; Emit one 21->28 byte encoding step via four strbuf-push-u56! appends.
+  (defmacro enc-step21 (s tbl out i)
+    `(let* ((__q0 (enc-q-be ,tbl (bytes-u32be-at ,s ,i)))
+            (__q1 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 3))))
+            ((,out !strbuf) (strbuf-push-u56! ,out (fxor __q0 (fxshl __q1 32))))
+            (__q2 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 6))))
+            (__q3 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 9))))
+            ((,out !strbuf) (strbuf-push-u56! ,out (fxor (fxshr __q1 24) (fxor (fxshl __q2 8) (fxshl __q3 40)))))
+            (__q4 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 12))))
+            (__q5 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 15))))
+            ((,out !strbuf) (strbuf-push-u56! ,out (fxor (fxshr __q3 16) (fxor (fxshl __q4 16) (fxshl __q5 48)))))
+            (__q6 (enc-q-be ,tbl (bytes-u32be-at ,s (fx+ ,i 18)))))
+       (strbuf-push-u56! ,out (fxor (fxshr __q5 8) (fxshl __q6 24)))))
+
+  ;; Decode one 32-bit LE word of four Base64 bytes using four 1024-byte literal tables (zero bounds checks).
+  (defmacro dec-q4-sep (t0 t1 t2 t3 w)
+    (list 'let (list (list '__dw w))
+      (list 'fxor
+        (list 'fxor (list 'bytes-u32-at t0 (list 'fxand (list 'fxshl '__dw 2) 1020))
+                    (list 'bytes-u32-at t1 (list 'fxand (list 'fxshr '__dw 6) 1020)))
+        (list 'fxor (list 'bytes-u32-at t2 (list 'fxand (list 'fxshr '__dw 14) 1020))
+                    (list 'bytes-u32-at t3 (list 'fxand (list 'fxshr '__dw 22) 1020))))))
+
+  ;; Generate a specialized 42->56 byte encoding loop with an inline constant LUT so every LUT bounds check folds.
+  (defmacro def-enc-fill42 (name alpha)
+    `(def- ,name ((s str) (out !strbuf) (i i64) (lim i64)) -> !strbuf
+       (if (fx>= i lim) out
+         (let* ((tbl (make-enc12-u32 ,alpha))
+                ((out !strbuf) (enc-step21 s tbl out i))
+                ((out !strbuf) (enc-step21 s tbl out (fx+ i 21))))
+           (,name s out (fx+ i 42) lim)))))
+
+  ;; Generate a specialized 28->21 byte decoding loop with four 1024-byte literal LUTs (zero LUT bounds checks).
+  ;; Stops immediately without writing the final word on any invalid byte so caller detects failure via strbuf-len.
+  (defmacro def-dec-fill28 (name alpha)
+    `(def- ,name ((s str) (out !strbuf) (i i64) (lim i64)) -> !strbuf
+       (if (fx>= i lim) out
+         (let* ((t0 (make-dec1-lut ,alpha 0))
+                (t1 (make-dec1-lut ,alpha 1))
+                (t2 (make-dec1-lut ,alpha 2))
+                (t3 (make-dec1-lut ,alpha 3))
+                (p0 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s i)))
+                (p1 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 4))))
+                (p2 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 8))))
+                (e0 (fxor p0 (fxor p1 p2)))
+                ((out !strbuf) (strbuf-push-u56! out (fxor p0 (fxor (fxshl p1 24) (fxshl p2 48)))))
+                (p3 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 12))))
+                (p4 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 16))))
+                (e1 (fxor e0 (fxor p3 p4)))
+                ((out !strbuf) (strbuf-push-u56! out (fxor (fxshr p2 8) (fxor (fxshl p3 16) (fxshl p4 40)))))
+                (p5 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 20))))
+                (p6 (dec-q4-sep t0 t1 t2 t3 (bytes-u32-at s (fx+ i 24))))
+                (e2 (fxor e1 (fxor p5 p6))))
+           (if (fx>= e2 2147483648) out
+             (,name s (strbuf-push-u56! out (fxor (fxshr p4 16) (fxor (fxshl p5 8) (fxshl p6 32))))
+                    (fx+ i 28) lim))))))
+
+  ;; Standard Base64 42->56 hot encoder loop.
+  (def-enc-fill42 base64-enc-std-fill42 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; Base64url 42->56 hot encoder loop.
+  (def-enc-fill42 base64-enc-url-fill42 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+  ;; Standard Base64 28->21 hot decoder loop.
+  (def-dec-fill28 base64-dec-std-fill28 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; Base64url 28->21 hot decoder loop.
+  (def-dec-fill28 base64-dec-url-fill28 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+  ;; Match runtime string-limit error payload for callers checking 64 MiB output bounds via xa-try.
+  (defmacro limit-error ()
+    (list 'error "String length limit exceeded (limit 67108864 bytes)\n"))
+
+  ;; Append one 3-byte quantum as 4 Base64 bytes into out.
+  (def- encode-3 ((s str) (alpha str) (i i64) (out !strbuf)) -> !strbuf
+    (let* ((a (byte s i)) (b (byte s (fx+ i 1))) (c (byte s (fx+ i 2)))
+           ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxshr a 2))))
+           ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4)))))
+           ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxor (fxshl (fxand b 15) 2) (fxshr c 6))))))
+      (strbuf-push-byte! out (byte alpha (fxand c 63)))))
+
+  ;; Finish the final 0, 1, or 2 input bytes with optional RFC 4648 '=' padding.
+  (def- encode-tail ((s str) (alpha str) (pad bool) (i i64) (rem i64) (out !strbuf)) -> str
+    (if (fx= rem 0) (strbuf-to-str out)
+      (let* ((a (byte s i)) (b (if (fx= rem 2) (byte s (fx+ i 1)) 0))
+             ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxshr a 2))))
+             ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4)))))
+             ((out !strbuf) (cond ((fx= rem 2) (strbuf-push-byte! out (byte alpha (fxshl (fxand b 15) 2))))
+                                  (pad (strbuf-push-byte! out 61))
+                                  (t out))))
+        (strbuf-to-str (if pad (strbuf-push-byte! out 61) out)))))
+
+  ;; Scalar tail loop encoding remaining full 3-byte triples and final partial quantum.
+  (def- encode-loop ((s str) (alpha str) (pad bool) (i i64) (n i64) (out !strbuf)) -> str
+    (let ((rem (fx- n i)))
+      (if (fx>= rem 3)
+        (encode-loop s alpha pad (fx+ i 3) n (encode-3 s alpha i out))
+        (encode-tail s alpha pad i rem out))))
+
+  ;; Encode raw bytes using the selected dialect (url-p) and padding rule (pad).
+  (def- encode-impl ((s str) (url-p bool) (pad bool)) -> str
+    (let* ((n (len s)) (full (fx/ n 3)) (rem (fx- n (fx* full 3)))
+           (tail (cond ((fx= rem 0) 0) (pad 4) (t (fx+ rem 1))))
+           (size (fx+ (fx* full 4) tail))
+           (alpha (if url-p (url-alpha) (std-alpha))))
+      (cond
+        ((fx> size 67108864) (limit-error))
+        ((fx< n 43) (encode-loop s alpha pad 0 n (strbuf-new size)))
+        (t
+         (let* ((lim (fx* (fx/ (fx- n 1) 42) 42))
+                ((out !strbuf) (strbuf-new (fx+ size 1)))
+                ((out !strbuf) (if url-p (base64-enc-url-fill42 s out 0 lim) (base64-enc-std-fill42 s out 0 lim))))
+           (encode-loop s alpha pad lim n out))))))
+
+  ;; Decode a 2-sextet tail only when all 4 trailing bits are zero.
+  (def- finish-2 ((a i64) (b i64) (out !strbuf) (err str)) -> (res/Result str str)
+    (if (fx= (fxand b 15) 0)
+      (res/Ok (strbuf-to-str (strbuf-push-byte! out (fxor (fxshl a 2) (fxshr b 4)))))
+      (res/Err err)))
+
+  ;; Decode a 3-sextet tail only when both trailing bits are zero.
+  (def- finish-3 ((a i64) (b i64) (c i64) (out !strbuf) (err str)) -> (res/Result str str)
+    (if (fx= (fxand c 3) 0)
+      (res/Ok (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! out (fxor (fxshl a 2) (fxshr b 4)))
+                                                (fxand (fxor (fxshl b 4) (fxshr c 2)) 255))))
+      (res/Err err)))
+
+  ;; Append three decoded bytes from four validated sextets.
+  (def- push-3 ((out !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+    (let* (((out !strbuf) (strbuf-push-byte! out (fxor (fxshl a 2) (fxshr b 4))))
+           ((out !strbuf) (strbuf-push-byte! out (fxand (fxor (fxshl b 4) (fxshr c 2)) 255))))
+      (strbuf-push-byte! out (fxand (fxor (fxshl c 6) d) 255))))
+
+  ;; Validate and decode the final four bytes of a padded Base64/Base64url input.
+  (def- padded-tail ((s str) (tbl str) (i i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((x (byte s (fx+ i 2))) (y (byte s (fx+ i 3)))
+           (a (dec128-val tbl (byte s i))) (b (dec128-val tbl (byte s (fx+ i 1))))
+           (c (dec128-val tbl x)) (d (dec128-val tbl y))
+           (bad "base64: invalid base64 character") (noncanonical "base64: non-canonical base64 padding"))
+      (cond ((fx< (fxor a b) 0) (res/Err bad))
+            ((fx= y 61)
+             (cond ((fx= x 61) (finish-2 a b out noncanonical))
+                   ((fx< c 0) (res/Err bad))
+                   (t (finish-3 a b c out noncanonical))))
+            ((fx= x 61) (res/Err "base64: invalid base64 padding"))
+            ((fx< (fxor c d) 0) (res/Err bad))
+            (t (res/Ok (strbuf-to-str (push-3 out a b c d)))))))
+
+  ;; Validate and decode the final 2 or 3 bytes of an unpadded Base64url input.
+  (def- nopad-tail-nz ((s str) (tbl str) (i i64) (rem i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((a (dec128-val tbl (byte s i))) (b (dec128-val tbl (byte s (fx+ i 1))))
+           (c (if (fx= rem 3) (dec128-val tbl (byte s (fx+ i 2))) 0))
+           (bad "base64: invalid base64url character") (noncanonical "base64: non-canonical base64url padding"))
+      (cond ((fx< (fxor a (fxor b c)) 0) (res/Err bad))
+            ((fx= rem 2) (finish-2 a b out noncanonical))
+            (t (finish-3 a b c out noncanonical)))))
+
+  ;; Decode remaining interior 4-byte quanta and final tail directly into out.
+  (def- decode-loop ((s str) (tbl str) (i i64) (end i64) (pad bool) (out !strbuf)) -> (res/Result str str)
+    (if (fx= i end)
+      (if pad
+        (padded-tail s tbl i out)
+        (let ((rem (fx- (len s) i)))
+          (if (fx= rem 0) (res/Ok (strbuf-to-str out)) (nopad-tail-nz s tbl i rem out))))
+      (let ((w (bytes-u32-at s i)))
+        (if (not (fx= (fxand w 2155905152) 0)) (res/Err "base64: invalid base64 character")
+          (let ((a (fx- (byte tbl (fxand w 255)) 48))
+                (b (fx- (byte tbl (fxand (fxshr w 8) 255)) 48))
+                (c (fx- (byte tbl (fxand (fxshr w 16) 255)) 48))
+                (d (fx- (byte tbl (fxshr w 24)) 48)))
+            (if (fx< (fxor (fxor a b) (fxor c d)) 0) (res/Err "base64: invalid base64 character")
+              (decode-loop s tbl (fx+ i 4) end pad (push-3 out a b c d))))))))
+
+  ;; Validate one interior 4-byte quantum without allocating output.
+  (def- valid-4? ((s str) (tbl str) (i i64)) -> bool
+    (let ((w (bytes-u32-at s i)))
+      (and (fx= (fxand w 2155905152) 0)
+           (let ((a (fx- (byte tbl (fxand w 255)) 48))
+                 (b (fx- (byte tbl (fxand (fxshr w 8) 255)) 48))
+                 (c (fx- (byte tbl (fxand (fxshr w 16) 255)) 48))
+                 (d (fx- (byte tbl (fxshr w 24)) 48)))
+             (fx>= (fxor (fxor a b) (fxor c d)) 0)))))
+
+  ;; Check all interior quanta of an oversized input so syntax errors take precedence over the 64 MiB output cap.
+  (def- valid-body? ((s str) (tbl str) (i i64) (end i64)) -> bool
+    (or (fx= i end)
+        (and (valid-4? s tbl i) (valid-body? s tbl (fx+ i 4) end))))
+
+  ;; Validate an oversized input before reporting the 64 MiB string-length limit.
+  (def- decode-over-limit ((s str) (tbl str) (end i64) (pad bool)) -> (res/Result str str)
+    (if (not (valid-body? s tbl 0 end)) (res/Err "base64: invalid base64 character")
+      (let ((tail (if pad (padded-tail s tbl end (strbuf-new 3))
+                    (let ((rem (fx- (len s) end)))
+                      (if (fx= rem 0) (res/Ok "") (nopad-tail-nz s tbl end rem (strbuf-new 3)))))))
+        (if (res/ok-p tail) (limit-error) tail))))
+
+  ;; Compute exact decoded byte length assuming a valid tail (still validated by caller).
+  (def- decoded-size ((s str) (n i64) (pad bool)) -> i64
+    (let ((size (fx/ (fx* n 3) 4)))
+      (if (and pad (fx= (byte s (fx- n 1)) 61))
+        (fx- size (if (fx= (byte s (fx- n 2)) 61) 2 1))
+        size)))
+
+  ;; Validate length and leading quantum, then decode directly into one exact-sized strbuf frozen in place.
+  (def- decode-impl ((s str) (url-p bool) (pad bool)) -> (res/Result str str)
+    (let* ((n (len s)) (rem (fxand n 3)) (tbl (if url-p (url-dec128) (std-dec128))))
+      (cond
+        ((fx= n 0) (res/Ok ""))
+        ((and pad (not (fx= rem 0))) (res/Err "base64: invalid base64 length"))
+        ((fx= rem 1) (res/Err "base64: invalid base64url length"))
+        (t
+         (let* ((size (decoded-size s n pad))
+                (end (fx- n (if pad 4 rem))))
+           (cond
+             ((fx> size 67108864) (decode-over-limit s tbl end pad))
+             ((fx< end 28) (decode-loop s tbl 0 end pad (strbuf-new size)))
+             ((not (valid-4? s tbl 0)) (res/Err "base64: invalid base64 character"))
+             (t
+              (let* ((lim (fx* (fx/ end 28) 28))
+                     (want (fx/ (fx* lim 3) 4))
+                     ((out !strbuf) (strbuf-new (fx+ size 1)))
+                     ((out !strbuf) (if url-p (base64-dec-url-fill28 s out 0 lim) (base64-dec-std-fill28 s out 0 lim))))
+                (if (fx< (strbuf-len out) want)
+                  (res/Err "base64: invalid base64 character")
+                  (decode-loop s tbl lim end pad out))))))))))
+
+  ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
+  (def base64-encode ((data str)) -> str
+    (encode-impl data nil t))
+
+  ;; Decode strict canonical padded RFC 4648 Section 4 Base64 without accepting whitespace.
+  (def base64-decode ((s str)) -> (res/Result str str)
+    (decode-impl s nil t))
+
+  ;; Encode raw bytes as canonical padded RFC 4648 Section 5 Base64url.
+  (def base64url-encode ((data str)) -> str
+    (encode-impl data t t))
+
+  ;; Decode strict canonical padded RFC 4648 Section 5 Base64url without accepting whitespace.
+  (def base64url-decode ((s str)) -> (res/Result str str)
+    (decode-impl s t t))
+
+  ;; Encode raw bytes as unpadded RFC 4648 Section 5 Base64url.
+  (def base64url-nopad-encode ((data str)) -> str
+    (encode-impl data t nil))
+
+  ;; Decode strict canonical unpadded RFC 4648 Section 5 Base64url without accepting '='.
+  (def base64url-nopad-decode ((s str)) -> (res/Result str str)
+    (decode-impl s t nil)))

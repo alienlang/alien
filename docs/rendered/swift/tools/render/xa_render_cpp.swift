@@ -591,7 +591,7 @@ func xarCppNoDunderLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ acc: Any
             return bytesConcat(reverse(xarCgeFlush(s, seg, i, acc)))
         }
     } else if (s[i] == 95 && (i + 1) < n && s[i + 1] == 95) {
-        return xarCppNoDunderLoop(s, i + 2, n, i + 2, ("_x_", xarCgeFlush(s, seg, i, acc)))
+        return xarCppNoDunderLoop(s, i + 1, n, i + 1, ("_x", xarCgeFlush(s, seg, i, acc)))
     } else {
         return xarCppNoDunderLoop(s, i + 1, n, seg, acc)
     }

@@ -926,6 +926,12 @@
                  (bytes-have-nul? txt))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
+        ((= k (p/AM-EV-LIFECYCLE))
+         (if (or (not (= tid 0)) (not (= hid 0))
+                 (< a0 (p/AM-LIFECYCLE-FOREGROUND)) (> a0 (p/AM-LIFECYCLE-THEME-DARK))
+                 (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)) (not (= ax 0)) (not (= (len txt) 0)))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok 0)))
         ;; Wave 3 LONG_PRESS tightening: force a bound target and zero every
         ;; unused slot (§A.4). Legacy keeps live permissive behavior.
         ((and (= k (p/AM-EV-LONG-PRESS)) (not (= profile (p/AM-PROFILE-LEGACY-V1))))

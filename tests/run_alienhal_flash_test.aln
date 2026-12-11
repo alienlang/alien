@@ -1104,7 +1104,15 @@
          (f-m2-fi (sim/ramfsres-fs (sim/ramfs-flush-issue f-m2-fw)))
          (cmds-after-issue (sim/ramfs-flush-cmds f-m2-fi))
          (f-m2-fc (sim/ramfsres-fs (sim/ramfs-flush-complete f-m2-fi)))
-         (cut-post-flush (sim/ramfs-power-cut f-m2-fc 0)))
+         (cut-post-flush (sim/ramfs-power-cut f-m2-fc 0))
+         ;; 4. Indeterminate-only covered write on volatile-cache MUST NOT be marked cmd-free or return DevOk at flush-issue
+         (f-m3 (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-b 31)) 31 1)))
+         (r-m3-w (sim/ramfs-write f-m3 31 0 (pat-bytes 512 97 "")))
+         (f-m3-ind (sim/ramfs-fail-pending-write (sim/ramfsres-fs r-m3-w) 1 t))
+         (f-m3-fb (sim/ramfsres-fs (sim/ramfs-flush-begin f-m3-ind 31)))
+         (f-m3-fw (sim/ramfsres-fs (sim/ramfs-flush-wait f-m3-fb)))
+         (r-m3-fi (sim/ramfs-flush-issue f-m3-fw))
+         (r-m3-fc (sim/ramfs-flush-complete (sim/ramfsres-fs r-m3-fi))))
     (section "10. incarnation uniqueness, stale-flush preservation & volatile durability"
              (append (check-cross-boot-incarnation g-tp)
                      (list (ck "identical-input ramfs-init on RamFsClock produces distinct incarnations" inc-distinct)
@@ -1126,7 +1134,10 @@
                        (equal (sub (sim/ramfs-durable-block cut-pre-flush 0) 0 512) (rep-byte 255 512)))
                    (ck "flush-issue + flush-complete posts 1 FLUSH cmd and survives zero-mask power cut"
                        (and (fx= cmds-after-issue 1)
-                            (equal (sub (sim/ramfs-durable-block cut-post-flush 0) 0 512) pat-v))))))))
+                            (equal (sub (sim/ramfs-durable-block cut-post-flush 0) 0 512) pat-v)))
+                   (ck "indeterminate-only volatile write is not cmd-free and fails flush-issue + flush-complete with ERR_DEV_FAULT"
+                       (and (err-p (sim/ramfsres-out r-m3-fi) 3 "ERR_DEV_FAULT")
+                            (err-p (sim/ramfsres-out r-m3-fc) 3 "ERR_DEV_FAULT"))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entrypoint

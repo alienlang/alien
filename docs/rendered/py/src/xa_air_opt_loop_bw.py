@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -40,8 +40,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -250,7 +250,10 @@ def xa_air_opt_bw_lset_p(o):
                     "rt_fbip_i64_vec_set",
                     "rt_fbip_i32_vec_set",
                     "rt_fbip_f32_vec_set",
-                    "rt_fbip_u8_vec_set"
+                    "rt_fbip_u8_vec_set",
+                    "rt_fbip_u8_vec_set_u16",
+                    "rt_fbip_u8_vec_set_u32",
+                    "rt_fbip_u8_vec_set_u56"
                 ]
             )
             if al_eq(head(o), sym("imm-sym"))
@@ -3888,7 +3891,8 @@ def xa_air_opt_kd_fp(rpo, blocks, blkidx, rn, valtbl, pred_m, back_m, spec_m, en
     if al_num_eq(al_len(back_m), 0):
         return wr
     else:
-        cr = xa_air_opt_kd_check_hdrs(map_keys(back_m), blocks, nth(4, wr), nth(5, wr), nth(6, wr), entry_seed, step, {}, True)
+        init_m = ({} if (entry_seed is None) else map_put({}, 0, entry_seed))
+        cr = xa_air_opt_kd_check_hdrs(map_keys(back_m), blocks, nth(4, wr), nth(5, wr), nth(6, wr), entry_seed, step, init_m, True)
         if al_truthy(head(cr)):
             return wr
         elif (step >= 9):
@@ -3972,7 +3976,7 @@ def xa_air_opt_kd_rw_insts(insts: list[Any], i: int, n: int, rng_m, fold_m, div_
             pairp(rv) and
             al_num_eq(head(rv), tail(rv)) and
             al_truthy(xa_air_l_fixnum_fits(head(rv))) and
-            al_truthy(xa_air_opt_kb_int_op_p(opstr)) and
+            (al_truthy(xa_air_opt_kb_int_op_p(opstr)) or al_equal(opstr, "l.val.bits")) and
             (not al_truthy(xa_air_opt_kb_const_form_p(ins, head(rv))))) else None))))
         return xa_air_opt_kd_rw_insts(insts, al_wrap((i + 1)), n, rng_m, fold_m, div_rw_m, cons((ins if (nins is None) else nins), acc), (chg if al_truthy(chg) else al_bool((not (nins is None)))))
 
@@ -4009,7 +4013,9 @@ def xa_air_opt_kd_rw_blks(rpo, blocks, live_m, rng_m, fold_m, div_rw_m, blks_m, 
 def xa_air_opt_kd_fn_seeded(fn, entry_seed):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    if (al_num_eq(nb, 0) or (not al_truthy(xa_air_opt_kd_has_div_blks(blocks, 0, nb)))):
+    if (al_num_eq(nb, 0) or
+        ((not al_truthy(xa_air_opt_kd_has_div_blks(blocks, 0, nb))) and
+            ((entry_seed is None) or (not al_truthy(xa_air_opt_loop_enabled_p(fn))) or (nb > 128)))):
         return fn
     else:
         valtbl = xa_air_fn_valtbl(fn)
@@ -4023,7 +4029,8 @@ def xa_air_opt_kd_fn_seeded(fn, entry_seed):
         pred_m = xa_air_opt_kd_preds(rpo, blocks, blkidx, {})
         hdr0 = ({} if (entry_seed is None) else map_put({}, 0, entry_seed))
         wr = xa_air_opt_kd_fp(rpo, blocks, blkidx, rn, valtbl, pred_m, back_m, spec_m, entry_seed, hdr0, 1)
-        if ((wr is None) or (al_num_eq(al_len(nth(1, wr)), 0) and al_num_eq(al_len(nth(2, wr)), 0))):
+        if ((wr is None) or
+            ((entry_seed is None) and al_num_eq(al_len(nth(1, wr)), 0) and al_num_eq(al_len(nth(2, wr)), 0))):
             return fn
         else:
             rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), {}, None)
@@ -4176,11 +4183,20 @@ def xa_air_opt_lh_loop_safe_p(bids, bm):
     else:
         return xa_air_opt_lh_loop_safe_p(tail(bids), bm)
 
-# Only hoist non-imm32 constants from wide/64-bit multiplies (`l.umulh`/`l.mulh`/`l.mul`): avoids burning a register
-# on 1-insn AArch64 bitmask immediates (`and-bm`) or hiding `tag0` bitmask proofs from `l.fix.word`.
+# Hoist non-imm32 constants from 64-bit multiplies and wrapping ALU (`l.add`/`l.sub`/`l.xor`): keeps
+# 1-insn AArch64 bitmask immediates (`and-bm`) and `tag0` bitmask proofs from `l.fix.word` untouched.
 # local
 def xa_air_opt_lh_op_ok_p(op):
-    return (al_equal(op, "l.umulh") or (al_equal(op, "l.mulh") or al_equal(op, "l.mul")))
+    return (
+        al_equal(op, "l.umulh") or
+        (
+            al_equal(op, "l.mulh") or
+            (
+                al_equal(op, "l.mul") or
+                (al_equal(op, "l.add") or (al_equal(op, "l.sub") or al_equal(op, "l.xor")))
+            )
+        )
+    )
 
 # local
 def xa_air_opt_lh_count_insts(insts: list[Any], i: int, n: int, cnt_m, ks):
@@ -4200,7 +4216,7 @@ def xa_air_opt_lh_count_insts(insts: list[Any], i: int, n: int, cnt_m, ks):
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))):
             c = xa_air_v_op_arg1(nth(1, args))
             if (numberp(c) and (not f64p(c)) and (not al_truthy(xa_air_opt_kb_imm32_p(c)))):
-                w = (6 if (al_equal(op, "l.umulh") or al_equal(op, "l.mulh") or al_equal(op, "l.mul")) else 1)
+                w = (6 if (al_equal(op, "l.umulh") or al_equal(op, "l.mulh") or al_equal(op, "l.mul")) else 2)
                 prev = (cnt_m.get(c) if (c in cnt_m) else 0)
                 nks = (cons(c, ks) if al_num_eq(prev, 0) else ks)
                 return xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, map_put(cnt_m, c, al_wrap((prev + w))), nks)
@@ -4396,11 +4412,13 @@ def xa_air_opt_lh_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, 
         li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl)
         bids = nth(1, li)
         pre = nth(2, li)
-        if ((pre is None) or (not al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm)))):
+        if ((pre is None) or
+            (numberp(pre) and (pre in hm)) or
+            (not al_truthy(xa_air_opt_lh_loop_safe_p(bids, bm)))):
             return xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, chg)
         else:
             cr = xa_air_opt_lh_count_blks(bids, bm, {}, None)
-            pr = xa_air_opt_lh_pick_n(tail(cr), head(cr), valtbl, 2, id, {}, None)
+            pr = xa_air_opt_lh_pick_n(tail(cr), head(cr), valtbl, 4, id, {}, None)
             km = nth(0, pr)
             pins = nth(1, pr)
             if (pins is None):

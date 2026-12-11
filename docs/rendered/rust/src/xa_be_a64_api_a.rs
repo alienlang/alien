@@ -1695,6 +1695,10 @@ fn xa_be_a64_sv_nomv_safe_p(xs: Val) -> Val {
             (nth(2, ins) == 28) &&
             (nth(3, ins) == 224)) {
             None
+        } else if ((al_eq(op, sym("ldp-off")) || al_eq(op, sym("stp-off"))) &&
+            (nth(3, ins) == 28) &&
+            ((nth(4, ins) == 27) || (nth(4, ins) == 28))) {
+            None
         } else if ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
             (nth(2, ins) == 28) &&
             (nth(3, ins) == 224) &&

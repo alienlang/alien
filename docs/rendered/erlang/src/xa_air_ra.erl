@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 277 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 290 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_to_vec/1, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_ud_loop/4, xa_air_ra_iset_union_diff/3, xa_air_ra_iset_eq_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list_rev/3, xa_air_ra_bm_to_list/1, xa_air_ra_csort_asc/3, xa_air_ra_csort_desc/3, xa_air_ra_csort_runs/2, xa_air_ra_csort_merge/3, xa_air_ra_csort_pass/2, xa_air_ra_csort_outer/1, xa_air_ra_sort_car/1, xa_air_ra_ev_drop_eq/2, xa_air_ra_ev_first/2, xa_air_ra_ev_tied/3, xa_air_ra_ev_uniq/3, xa_air_ra_ivsort_runs/2, xa_air_ra_msort_pass/2, xa_air_ra_msort_outer/1, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_isort_asc/3, xa_air_ra_isort_desc/3, xa_air_ra_isort_runs/2, xa_air_ra_isort_merge/3, xa_air_ra_isort_pass/2, xa_air_ra_isort_outer/1, xa_air_ra_isort/1, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_vec_first_gt/4, xa_air_ra_vec_has_p/2, xa_air_ra_mk_target/11, xa_air_ra_tgt_idx_pools/3, xa_air_ra_tgt_idx_list/3, xa_air_ra_tgt_idx_mask/3, xa_air_ra_tgt_pool_masks/2, xa_air_ra_idx_list_mask/2, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_reg_names/1, xa_air_ra_tgt_reg_idx_map/1, xa_air_ra_tgt_caller_mask/1, xa_air_ra_tgt_idx_pools_vec/1, xa_air_ra_tgt_pool_mask_vec/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_x64_r15/0, xa_air_ra_target_win64/0, xa_air_ra_target_x64_nhr/0, xa_air_ra_target_x64_r15_nhr/0, xa_air_ra_target_win64_nhr/0, xa_air_ra_target_x64_for_nhr/1, xa_air_ra_target_for_x64_td/1, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_mk_minst/5, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mk_mblk_hc/9, xa_air_ra_mk_mblk_hn/10, xa_air_ra_mk_mblk_hca/10, xa_air_ra_mblk_name/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_catch_enters/1, xa_air_ra_mblk_has_norm_succs_p/1, xa_air_ra_mblk_norm_succs/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_vmap_get/2, xa_air_ra_vrep_get/2, xa_air_ra_bridge_vregs_v/2, xa_air_ra_bridge_vregs_scan/6, xa_air_ra_bridge_vmap_loop/3, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_catch_enters_insts/5, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_all_digits_p/3, xa_air_ra_cold_name_p/1, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_bset_new/1, xa_air_ra_bset_has/2, xa_air_ra_bset_add/2, xa_air_ra_bset_del/2, xa_air_ra_rpo_heads_loop/6, xa_air_ra_rpo_order_succs/5, xa_air_ra_rpo_dfs_loop/7, xa_air_ra_rpo_unreached_loop/7, xa_air_ra_rpo_order/1, xa_air_ra_rpo_order_cv/2, xa_air_ra_ld_edges_succs/6, xa_air_ra_ld_edges/5, xa_air_ra_ld_preds/5, xa_air_ra_ld_latches/3, xa_air_ra_loop_depths/2, xa_air_ra_xc_refs/3, xa_air_ra_xc_call_op_p/1, xa_air_ra_xc_scan/7, xa_air_ra_xc_blocks/7, xa_air_ra_xc_add_preds/3, xa_air_ra_xc_preds/5, xa_air_ra_xc_dec/3, xa_air_ra_xc_peel/4, xa_air_ra_xc_pick/6, xa_air_ra_xc_reach/3, xa_air_ra_xc_indeg/4, xa_air_ra_xc_fpeel/4, xa_air_ra_xc_with_succs/3, xa_air_ra_xc_reach_in/4, xa_air_ra_xc_bypass/4, xa_air_ra_xc_cands/9, xa_air_ra_xc_name_set/2, xa_air_ra_xc_region_defs/5, xa_air_ra_xc_inst_defs/4, xa_air_ra_xc_any_out_p/2, xa_air_ra_xc_after_call/3, xa_air_ra_xc_blk_out_p/3, xa_air_ra_xc_insts_out_p/4, xa_air_ra_xc_reach_out_p/6, xa_air_ra_xc_gainers/8, xa_air_ra_xc_mark/5, xa_air_ra_tgt_cold_calls_p/1, xa_air_ra_xc_mark_exit_calls/2, xa_air_ra_lx_partner/8, xa_air_ra_lx_partner_idxs/4, xa_air_ra_lx_count_eq/3, xa_air_ra_lx_partner_best/8, xa_air_ra_ecw_key/2, xa_air_ra_ecw_pairs/3, xa_air_ra_ecw_ecs/3, xa_air_ra_ecw_blks/4, xa_air_ra_lx_loop_cx/6, xa_air_ra_chain_maps/3, xa_air_ra_lx_chain_partner/9, xa_air_ra_chain_walk/11, xa_air_ra_chain_fit/7, xa_air_ra_lx_partner_first_p/1, xa_air_ra_lx_partner_pre/9, xa_air_ra_pw_bump/4, xa_air_ra_pw_add/8, xa_air_ra_pw_best/6, xa_air_ra_lx_partner_w/9, xa_air_ra_lx_pick_free_cs_u/8, xa_air_ra_lx_pick_free_cs/8, xa_air_ra_remat_f64_p/4, xa_air_ra_remat_presplit_keep/3, xa_air_ra_remat_keep_val/3, xa_air_ra_a64_hint_kind/2, xa_air_ra_bs_remat_f64_src/1, xa_air_ra_bs_rf64_defs/3, xa_air_ra_bs_rf64_bits/1, xa_air_ra_bs_rf64_uses/3, xa_air_ra_bs_rf64_none_left_p/4, xa_air_ra_bs_rf64_ok_p/4, xa_air_ra_bs_remat_f64/2, xa_air_ra_bs_lc_src1/0, xa_air_ra_bs_lc_src2/0, xa_air_ra_bs_lc_same_p/3, xa_air_ra_bs_lc_ok_p/5, xa_air_ra_bs_loop_coalesce/2, xa_air_ra_ls_depth/3, xa_air_ra_ls_edge_movs/5, xa_air_ra_ls_slot_opnds/3, xa_air_ra_ls_con_movs/4, xa_air_ra_ls_copy_mov/2, xa_air_ra_ls_slot_insts/5, xa_air_ra_ls_slot_refs/5, xa_air_ra_ls_wcost/6, xa_air_ra_ls_tag0_insts/5, xa_air_ra_ls_tag0/4, xa_air_ra_ls_n_slots/5, xa_air_ra_loop_stats_res/3, xa_air_ra_loop_stats_fn/3, xa_air_ra_ls_fw/2, xa_air_ra_loop_stats_forms/4, xa_air_ra_loop_stats/1]).
+-export([xa_air_ra_to_vec/1, xa_air_ra_in_list_p/2, xa_air_ra_add_unique/2, xa_air_ra_map_from_list_loop/3, xa_air_ra_map_from_list/1, xa_air_ra_wl_set_loop/2, xa_air_ra_align_up/2, xa_air_ra_max2/2, xa_air_ra_min2/2, xa_air_ra_q_empty_p/1, xa_air_ra_q_push/2, xa_air_ra_q_pop/1, xa_air_ra_iset_union_loop/3, xa_air_ra_iset_union/2, xa_air_ra_iset_diff_loop/3, xa_air_ra_iset_diff/2, xa_air_ra_iset_ud_loop/4, xa_air_ra_iset_union_diff/3, xa_air_ra_iset_eq_p/2, xa_air_ra_bm_andnot/2, xa_air_ra_bm_from_list_loop/2, xa_air_ra_bm_to_list_loop/3, xa_air_ra_bm_to_list_rev/3, xa_air_ra_bm_to_list/1, xa_air_ra_csort_asc/3, xa_air_ra_csort_desc/3, xa_air_ra_csort_runs/2, xa_air_ra_csort_merge/3, xa_air_ra_csort_pass/2, xa_air_ra_csort_outer/1, xa_air_ra_sort_car/1, xa_air_ra_ev_drop_eq/2, xa_air_ra_ev_first/2, xa_air_ra_ev_tied/3, xa_air_ra_ev_uniq/3, xa_air_ra_ivsort_runs/2, xa_air_ra_msort_pass/2, xa_air_ra_msort_outer/1, xa_air_ra_sort/2, xa_air_ra_dedup_sorted_int_loop/4, xa_air_ra_isort_asc/3, xa_air_ra_isort_desc/3, xa_air_ra_isort_runs/2, xa_air_ra_isort_merge/3, xa_air_ra_isort_pass/2, xa_air_ra_isort_outer/1, xa_air_ra_isort/1, xa_air_ra_iset_from_list/1, xa_air_ra_heap_lt/4, xa_air_ra_heap_up/2, xa_air_ra_heap_down/3, xa_air_ra_heap_merge/2, xa_air_ra_heap_push/3, xa_air_ra_heap_min_key/1, xa_air_ra_heap_min_val/1, xa_air_ra_heap_pop/1, xa_air_ra_vec_any_between_loop/5, xa_air_ra_vec_any_between_p/3, xa_air_ra_vec_first_gt/4, xa_air_ra_vec_has_p/2, xa_air_ra_mk_target/11, xa_air_ra_tgt_idx_pools/3, xa_air_ra_tgt_idx_list/3, xa_air_ra_tgt_idx_mask/3, xa_air_ra_tgt_pool_masks/2, xa_air_ra_idx_list_mask/2, xa_air_ra_tgt_name/1, xa_air_ra_tgt_root/1, xa_air_ra_tgt_rawsave/1, xa_air_ra_tgt_scratch/1, xa_air_ra_tgt_fp/1, xa_air_ra_tgt_fpsave/1, xa_air_ra_tgt_reserved/1, xa_air_ra_tgt_stack_align/1, xa_air_ra_tgt_args/1, xa_air_ra_tgt_rets/1, xa_air_ra_tgt_all_caller/1, xa_air_ra_tgt_reg_names/1, xa_air_ra_tgt_reg_idx_map/1, xa_air_ra_tgt_caller_mask/1, xa_air_ra_tgt_idx_pools_vec/1, xa_air_ra_tgt_pool_mask_vec/1, xa_air_ra_tgt_is_root_p/2, xa_air_ra_tgt_is_rawsave_p/2, xa_air_ra_tgt_is_scratch_p/2, xa_air_ra_tgt_is_fp_p/2, xa_air_ra_tgt_is_fpsave_p/2, xa_air_ra_tgt_is_pinned_p/2, xa_air_ra_tgt_is_reserved_p/2, xa_air_ra_tgt_reg_class/2, xa_air_ra_target_x64/0, xa_air_ra_target_x64_r15/0, xa_air_ra_target_win64/0, xa_air_ra_target_x64_nhr/0, xa_air_ra_target_x64_r15_nhr/0, xa_air_ra_target_win64_nhr/0, xa_air_ra_target_x64_for_nhr/1, xa_air_ra_target_for_x64_td/1, xa_air_ra_target_a64/0, xa_air_ra_mk_vreg/3, xa_air_ra_vreg_id/1, xa_air_ra_vreg_name/1, xa_air_ra_vreg_rep/1, xa_air_ra_mk_use/2, xa_air_ra_mk_def/2, xa_air_ra_mk_minst/5, xa_air_ra_minst_clobbers/1, xa_air_ra_minst_flags/1, xa_air_ra_mk_mblk/7, xa_air_ra_mk_mblk_h/8, xa_air_ra_mk_mblk_hc/9, xa_air_ra_mk_mblk_hn/10, xa_air_ra_mk_mblk_hca/10, xa_air_ra_mblk_name/1, xa_air_ra_mblk_params/1, xa_air_ra_mblk_minsts/1, xa_air_ra_mblk_catch_enters/1, xa_air_ra_mblk_has_norm_succs_p/1, xa_air_ra_mblk_norm_succs/1, xa_air_ra_mk_mfn/6, xa_air_ra_mfn_vregs/1, xa_air_ra_mfn_blks/1, xa_air_ra_mfn_has_safepoint/1, xa_air_ra_norm_rep/1, xa_air_ra_norm_rep_slow/1, xa_air_ra_rep_kind/1, xa_air_ra_vmap_get/2, xa_air_ra_vrep_get/2, xa_air_ra_bridge_vregs_v/2, xa_air_ra_bridge_vregs_scan/6, xa_air_ra_bridge_vmap_loop/3, xa_air_ra_bridge_vregs_loop/6, xa_air_ra_bridge_blk_map_loop/4, xa_air_ra_bridge_param_vids/3, xa_air_ra_bridge_blk_param_vids_loop/5, xa_air_ra_bridge_is_h_gc_op_p/1, xa_air_ra_bridge_is_flag_def_op_p/1, xa_air_ra_bridge_is_x64_2addr_p/1, xa_air_ra_bridge_dst_vids/3, xa_air_ra_bridge_build_uses_raw/12, xa_air_ra_bridge_build_defs/12, xa_air_ra_bridge_raw_arg0_var_p/1, xa_air_ra_bridge_inst/4, xa_air_ra_bridge_insts_loop/7, xa_air_ra_bridge_edge_pairs/4, xa_air_ra_bridge_blk_refs_loop/6, xa_air_ra_bridge_hcase_refs_insts/8, xa_air_ra_bridge_catch_step_insts/8, xa_air_ra_bridge_catch_succs/3, xa_air_ra_bridge_catch_wl_push/5, xa_air_ra_bridge_catch_prop_handlers/4, xa_air_ra_bridge_catch_wl/6, xa_air_ra_bridge_catch_enters_insts/5, xa_air_ra_bridge_any_flag_p/2, xa_air_ra_bridge_blocks_loop/12, xa_air_ra_blocks_have_handler_p/3, xa_air_ra_from_air_fn/2, xa_air_ra_str_has_p/2, xa_air_ra_all_digits_p/3, xa_air_ra_cold_name_p/1, xa_air_ra_rpo_cold_blk_p/1, xa_air_ra_rpo_cold_vec_loop/4, xa_air_ra_rpo_split_succs/4, xa_air_ra_bset_new/1, xa_air_ra_bset_has/2, xa_air_ra_bset_add/2, xa_air_ra_bset_del/2, xa_air_ra_rpo_heads_loop/6, xa_air_ra_rpo_order_succs/5, xa_air_ra_rpo_dfs_loop/7, xa_air_ra_rpo_unreached_loop/7, xa_air_ra_rpo_order/1, xa_air_ra_rpo_order_cv/2, xa_air_ra_ld_edges_succs/6, xa_air_ra_ld_edges/5, xa_air_ra_ld_preds/5, xa_air_ra_ld_latches/3, xa_air_ra_loop_depths/2, xa_air_ra_xc_refs/3, xa_air_ra_xc_call_op_p/1, xa_air_ra_xc_scan/7, xa_air_ra_xc_blocks/7, xa_air_ra_xc_add_preds/3, xa_air_ra_xc_preds/5, xa_air_ra_xc_dec/3, xa_air_ra_xc_peel/4, xa_air_ra_xc_pick/6, xa_air_ra_xc_reach/3, xa_air_ra_xc_indeg/4, xa_air_ra_xc_fpeel/4, xa_air_ra_xc_with_succs/3, xa_air_ra_xc_reach_in/4, xa_air_ra_xc_bypass/4, xa_air_ra_xc_cands/9, xa_air_ra_xc_name_set/2, xa_air_ra_xc_region_defs/5, xa_air_ra_xc_inst_defs/4, xa_air_ra_xc_any_out_p/2, xa_air_ra_xc_after_call/3, xa_air_ra_xc_blk_out_p/3, xa_air_ra_xc_insts_out_p/4, xa_air_ra_xc_reach_out_p/6, xa_air_ra_xc_gainers/8, xa_air_ra_xc_mark/5, xa_air_ra_tgt_cold_calls_p/1, xa_air_ra_xc_mark_exit_calls/2, xa_air_ra_lx_partner/8, xa_air_ra_lx_partner_idxs/4, xa_air_ra_lx_count_eq/3, xa_air_ra_lx_partner_best/8, xa_air_ra_ecw_key/2, xa_air_ra_ecw_pairs/3, xa_air_ra_ecw_ecs/3, xa_air_ra_ecw_blks/4, xa_air_ra_lx_loop_cx/6, xa_air_ra_chain_maps/3, xa_air_ra_lx_chain_partner/9, xa_air_ra_chain_walk/11, xa_air_ra_chain_fit/7, xa_air_ra_lx_partner_first_p/1, xa_air_ra_lx_partner_pre/9, xa_air_ra_pw_bump/4, xa_air_ra_pw_add/8, xa_air_ra_pw_best/6, xa_air_ra_lx_partner_w/9, xa_air_ra_lx_pick_free_cs_u/8, xa_air_ra_lx_pick_free_cs/8, xa_air_ra_remat_f64_p/4, xa_air_ra_remat_presplit_keep/3, xa_air_ra_remat_keep_val/3, xa_air_ra_a64_hint_kind/2, xa_air_ra_bs_remat_f64_src/1, xa_air_ra_bs_rf64_defs/3, xa_air_ra_bs_rf64_bits/1, xa_air_ra_bs_rf64_uses/3, xa_air_ra_bs_rf64_none_left_p/4, xa_air_ra_bs_rf64_ok_p/4, xa_air_ra_bs_remat_f64/2, xa_air_ra_bs_lc_src1/0, xa_air_ra_bs_lc_src2/0, xa_air_ra_bs_lc_same_p/3, xa_air_ra_bs_lc_ok_p/5, xa_air_ra_bs_loop_coalesce/2, xa_air_ra_ls_depth/3, xa_air_ra_ls_edge_movs/5, xa_air_ra_ls_slot_opnds/3, xa_air_ra_ls_con_movs/4, xa_air_ra_ls_copy_mov/2, xa_air_ra_ls_slot_insts/5, xa_air_ra_ls_slot_refs/5, xa_air_ra_ls_wcost/6, xa_air_ra_ls_tag0_insts/5, xa_air_ra_ls_tag0/4, xa_air_ra_ls_n_slots/5, xa_air_ra_loop_stats_res/3, xa_air_ra_loop_stats_fn/3, xa_air_ra_ls_fw/2, xa_air_ra_loop_stats_forms/4, xa_air_ra_loop_stats/1, xa_air_ra_lx_refill_spills/3, xa_air_ra_remat_presplit_keep_blks/4]).
 -export_type([xa_air_ra_reg_list/0, xa_air_ra_iset/0, xa_air_ra_int_vec/0, xa_air_ra_reg_idx_map/0, xa_air_ra_int_set/0, xa_air_ra_str_set/0, xa_air_ra_int_map/0, xa_air_ra_int_pair/0, xa_air_ra_span_map/0, xa_air_ra_queue/1, xa_air_ra_cmp/1]).
 
 %% List of physical register names for target register descriptors and ABI pools.
@@ -1694,6 +1694,8 @@ xa_air_ra_bridge_is_x64_2addr_p(Opstr) ->
         (Opstr =:= "l.sar") orelse
         (Opstr =:= "l.add.ovf") orelse
         (Opstr =:= "l.sub.ovf") orelse
+        (Opstr =:= "l.add.c") orelse
+        (Opstr =:= "l.sub.c") orelse
         (Opstr =:= "h.fx.add") orelse
         (Opstr =:= "h.fx.sub") orelse
         (Opstr =:= "h.fx.and") orelse
@@ -3634,7 +3636,7 @@ xa_air_ra_tgt_cold_calls_p(Target) ->
     end.
 
 %% `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-%% (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+%% (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 %% handler, catch or arena region.
 xa_air_ra_xc_mark_exit_calls(AirFn, Target) ->
     Blocks = xa_air_fn_blocks(AirFn),
@@ -4832,6 +4834,321 @@ xa_air_ra_rpo_sort_hot(Ss, Al, Acc) ->
                 Al,
                 xa_air_ra_rpo_ins_depth(S, xa_air_ra_rpo_edge_depth(S, Al), Al, Acc, nil)
             )
+    end.
+
+%% Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+% local
+xa_air_ra_lx_refill_occ(Ivs, LocMap, IdxM, Occ) ->
+    case (Ivs =:= nil orelse Ivs =:= []) of
+        true -> Occ;
+        false ->
+            Iv = al_car(Ivs),
+            S = al_at(Iv, 2),
+            Loc = case (S < 0) of
+                true -> nil;
+                false -> maps:get(al_at(Iv, 0), LocMap, nil)
+            end,
+            I = case is_list(Loc) of
+                true -> maps:get(Loc, IdxM, nil);
+                false -> nil
+            end,
+            xa_air_ra_lx_refill_occ(
+                al_cdr(Ivs),
+                LocMap,
+                IdxM,
+                case (I =:= nil orelse I =:= []) of
+                    true -> Occ;
+                    false -> vec_set(Occ, I, al_cons([al_at(Iv, 3) | al_cons(xa_air_ra_iv_ranges(Iv), Iv)], al_at(Occ, I)))
+                end
+            )
+    end.
+
+%% Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+% local
+xa_air_ra_lx_refill_tag(Spills, Wm, Acc) ->
+    case (Spills =:= nil orelse Spills =:= []) of
+        true -> xa_air_ra_sort_car(Acc);
+        false ->
+            Iv = al_car(Spills),
+            xa_air_ra_lx_refill_tag(
+                al_cdr(Spills),
+                Wm,
+                al_cons(al_cons(al_wrap((0 - xa_air_ra_iv_weight(al_at(Iv, 0), Wm))), Iv), Acc)
+            )
+    end.
+
+%% Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+% local
+% -spec xa_air_ra_lx_refill_pick(any(), integer(), any(), any()) -> integer().
+xa_air_ra_lx_refill_pick(Cands, Elig, Occ, Rs) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> -1;
+        false ->
+            R = al_car(Cands),
+            case ((not ((Elig band al_wrap((1 bsl (R band 63)))) =:= 0)) andalso
+                al_truthy(xa_air_ra_lx_fits_all_p(al_at(Occ, R), Rs))) of
+                true -> R;
+                false -> xa_air_ra_lx_refill_pick(al_cdr(Cands), Elig, Occ, Rs)
+            end
+    end.
+
+%% Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+% local
+% -spec xa_air_ra_lx_refill_loop(any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_ra_lx_refill_loop(Pairs, Cx, LocMap, Occ, Used, Rem) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> [LocMap, Rem, Used];
+        false ->
+            P = al_car(Pairs),
+            W = al_wrap((0 - al_car(P))),
+            Iv = al_cdr(P),
+            S = al_at(Iv, 2),
+            Code0 = case (S < 0) of
+                true -> nil;
+                false -> xa_air_ra_lx_cand_code(Iv, al_at(Cx, 3))
+            end,
+            case (Code0 =:= nil orelse Code0 =:= []) of
+                true -> xa_air_ra_lx_refill_loop(al_cdr(Pairs), Cx, LocMap, Occ, Used, al_cons(Iv, Rem));
+                false ->
+                    Rs = xa_air_ra_iv_ranges(Iv),
+                    Rp = al_at(Cx, 12),
+                    ValP = (Code0 =:= 1),
+                    Hot = case al_truthy(ValP) of
+                        true ->
+                            case (not (Rp =:= nil orelse Rp =:= [])) of
+                                true ->
+                                    xa_air_ra_raw_hot_p(Rp, Rs);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    Code = case al_truthy(Hot) of
+                        true -> 9;
+                        false -> Code0
+                    end,
+                    Cands = al_at(al_at(Cx, 6), Code),
+                    Pmask = al_at(Cx, 7),
+                    Cmask = case al_truthy(Hot) of
+                        true -> al_at(Pmask, 0);
+                        false -> case (al_truthy(ValP) andalso maps:is_key(xa_air_ra_iv_class(Iv), al_at(Cx, 13))) of
+                            true -> xa_air_ra_bm_andnot(al_at(Pmask, 1), al_at(Pmask, 0));
+                            false -> al_at(Pmask, Code)
+                        end
+                    end,
+                    Elig = xa_air_ra_bm_andnot(Cmask, xa_air_ra_lx_clob_mask(Iv, Cx)),
+                    Elig1 = (Elig band (al_at(Cx, 10) bor Used)),
+                    Fi = xa_air_ra_lx_cand_idx(al_at(Iv, 6), al_at(Cx, 5), Elig1),
+                    R0 = case ((Fi >= 0) andalso al_truthy(xa_air_ra_lx_fits_all_p(al_at(Occ, Fi), Rs))) of
+                        true -> Fi;
+                        false -> case (not (Elig1 =:= 0)) of
+                            true -> xa_air_ra_lx_refill_pick(Cands, Elig1, Occ, Rs);
+                            false -> -1
+                        end
+                    end,
+                    R = case ((R0 < 0) andalso (W >= 40) andalso (not (Elig =:= Elig1))) of
+                        true -> xa_air_ra_lx_refill_pick(Cands, Elig, Occ, Rs);
+                        false -> R0
+                    end,
+                    case (R < 0) of
+                        true -> xa_air_ra_lx_refill_loop(al_cdr(Pairs), Cx, LocMap, Occ, Used, al_cons(Iv, Rem));
+                        false ->
+                            xa_air_ra_lx_refill_loop(
+                                al_cdr(Pairs),
+                                Cx,
+                                al_put(LocMap, al_at(Iv, 0), al_at(al_at(Cx, 4), R)),
+                                vec_set(Occ, R, al_cons([al_at(Iv, 3) | al_cons(Rs, Iv)], al_at(Occ, R))),
+                                (Used bor al_wrap((1 bsl (R band 63)))),
+                                Rem
+                            )
+                    end
+            end
+    end.
+
+%% Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+%% fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+xa_air_ra_lx_refill_spills(SortedIvs, Cx, St) ->
+    Spills = al_at(St, 2),
+    Wm = al_at(St, 3),
+    case ((Spills =:= nil orelse Spills =:= []) orelse (is_tuple(Wm) andalso element(1, Wm) =:= al_vec)) of
+        true -> St;
+        false ->
+            N = al_len(al_at(Cx, 4)),
+            Occ = xa_air_ra_lx_refill_occ(
+                SortedIvs,
+                al_at(St, 0),
+                al_at(Cx, 5),
+                xa_air_list_to_vec(xa_air_ra_lx_nils(N, nil))
+            ),
+            Res = xa_air_ra_lx_refill_loop(
+                xa_air_ra_lx_refill_tag(Spills, Wm, nil),
+                Cx,
+                al_at(St, 0),
+                Occ,
+                al_at(St, 4),
+                nil
+            ),
+            al_vec([al_nth(0, Res), al_at(St, 1), al_nth(1, Res), Wm, al_nth(2, Res), al_at(St, 5)])
+    end.
+
+%% True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+% local
+xa_air_ra_remat_rip_p(Ins) ->
+    case (not (Ins =:= nil orelse Ins =:= [])) of
+        true ->
+            case (al_str(xa_air_inst_op(Ins)) =:= "h.const") of
+                true ->
+                    begin
+                        Args = xa_air_inst_args(Ins),
+                        case (is_list(Args) andalso Args =/= []) of
+                            true ->
+                                case al_pairp(al_car(Args)) of
+                                    true ->
+                                        begin
+                                            Tag = al_car(al_car(Args)),
+                                            ((Tag =:= 'imm-t') orelse (Tag =:= 'imm-sym') orelse (Tag =:= 'imm-str'))
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+% local
+xa_air_ra_remat_any_rip_p(Ks, Defs) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_ra_remat_rip_p(maps:get(al_car(Ks), Defs, nil))) of
+            true -> true;
+            false -> xa_air_ra_remat_any_rip_p(al_cdr(Ks), Defs)
+        end
+    end.
+
+%% Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+% local
+xa_air_ra_remat_drop_rips(Ks, Defs, Split) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Split;
+        false -> case al_truthy(xa_air_ra_remat_rip_p(maps:get(al_car(Ks), Defs, nil))) of
+            true -> xa_air_ra_remat_drop_rips(al_cdr(Ks), Defs, maps:remove(al_car(Ks), Split));
+            false -> xa_air_ra_remat_drop_rips(al_cdr(Ks), Defs, Split)
+        end
+    end.
+
+%% Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+% local
+xa_air_ra_remat_bump_uses(Vns, Rips, Cnts) ->
+    case (Vns =:= nil orelse Vns =:= []) of
+        true -> Cnts;
+        false ->
+            Vn = al_car(Vns),
+            xa_air_ra_remat_bump_uses(
+                al_cdr(Vns),
+                Rips,
+                case maps:is_key(Vn, Rips) of
+                    true ->
+                        C = maps:get(Vn, Cnts, nil),
+                        al_put(Cnts, Vn, case (C =:= nil orelse C =:= []) of
+                    true -> 1;
+                    false -> al_wrap((C + 1))
+                end);
+                    false -> Cnts
+                end
+            )
+    end.
+
+%% Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+% local
+% -spec xa_air_ra_remat_cnt_insts(any(), integer(), integer(), any(), any()) -> any().
+xa_air_ra_remat_cnt_insts(Insts, I, N, Rips, Cnts) ->
+    case (I >= N) of
+        true -> Cnts;
+        false ->
+            xa_air_ra_remat_cnt_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Rips,
+                xa_air_ra_remat_bump_uses(
+                    xa_air_ra_remat_all_vars(xa_air_inst_args(al_at(Insts, I)), nil),
+                    Rips,
+                    Cnts
+                )
+            )
+    end.
+
+%% Counts uses of RIP-relative candidates across blocks `b..nb`.
+% local
+% -spec xa_air_ra_remat_cnt_blks(any(), integer(), integer(), any(), any()) -> any().
+xa_air_ra_remat_cnt_blks(Blocks, B, Nb, Rips, Cnts) ->
+    case (B >= Nb) of
+        true -> Cnts;
+        false ->
+            Blk = al_at(Blocks, B),
+            Is = xa_air_blk_insts(Blk),
+            C1 = xa_air_ra_remat_cnt_insts(Is, 0, al_len(Is), Rips, Cnts),
+            Tm = xa_air_blk_term(Blk),
+            xa_air_ra_remat_cnt_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Rips,
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> C1;
+                    false -> xa_air_ra_remat_bump_uses(xa_air_ra_remat_all_vars(xa_air_term_args(Tm), nil), Rips, C1)
+                end
+            )
+    end.
+
+%% Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+% local
+% -spec xa_air_ra_remat_prune_rip_uses(any(), any(), any(), integer(), any()) -> any().
+xa_air_ra_remat_prune_rip_uses(Ks, Defs, Cnts, MaxUses, Split) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Split;
+        false -> case (al_truthy(xa_air_ra_remat_rip_p(maps:get(al_car(Ks), Defs, nil))) andalso
+            al_truthy(begin
+                C = maps:get(al_car(Ks), Cnts, nil),
+                ((not (C =:= nil orelse C =:= [])) andalso (C > MaxUses))
+            end)) of
+            true -> xa_air_ra_remat_prune_rip_uses(al_cdr(Ks), Defs, Cnts, MaxUses, maps:remove(al_car(Ks), Split));
+            false -> xa_air_ra_remat_prune_rip_uses(al_cdr(Ks), Defs, Cnts, MaxUses, Split)
+        end
+    end.
+
+%% Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+%% functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+xa_air_ra_remat_presplit_keep_blks(Split, Defs, Target, AirFn) ->
+    case (not (xa_air_ra_tgt_name(Target) =:= "x86-64")) of
+        true -> xa_air_ra_remat_keep_val(maps:keys(Split), Defs, Split);
+        false ->
+            Ks = maps:keys(Split),
+            case (not al_truthy(xa_air_ra_remat_any_rip_p(Ks, Defs))) of
+                true -> Split;
+                false ->
+                    Blocks = xa_air_fn_blocks(AirFn),
+                    Nb = al_len(Blocks),
+                    Bi0 = xa_air_fn_blkidx(AirFn),
+                    Bmap = case (is_map(Bi0) andalso (al_len(Bi0) =:= Nb)) of
+                        true -> Bi0;
+                        false -> xa_air_ra_bridge_blk_map_loop(Blocks, 0, Nb, #{})
+                    end,
+                    case al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Bmap)) of
+                        true -> xa_air_ra_remat_drop_rips(Ks, Defs, Split);
+                        false ->
+                            xa_air_ra_remat_prune_rip_uses(
+                                Ks,
+                                Defs,
+                                xa_air_ra_remat_cnt_blks(Blocks, 0, Nb, Split, #{}),
+                                3,
+                                Split
+                            )
+                    end
+            end
     end.
 
 %% Alien semantics helpers

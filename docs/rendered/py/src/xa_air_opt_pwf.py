@@ -3904,7 +3904,7 @@ def xa_air_opt_kd_caller_consts(insts: list[Any], i: int, n: int, cm):
             (xa_air_v_op_arg1(head(args)) in cm)) else (map_put(cm, dn, cm.get(xa_air_v_op_arg1(head(args)))) if ((al_equal(op, "l.val.bits") or al_equal(op, "h.refine")) and
             pairp(args) and
             al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-            (xa_air_v_op_arg1(head(args)) in cm)) else cm))))))
+            (xa_air_v_op_arg1(head(args)) in cm)) else (xa_word_kd_caller_u64_const(dn, args, cm) if al_equal(op, "call.rt") else cm)))))))
         return xa_air_opt_kd_caller_consts(insts, al_wrap((i + 1)), n, ncm)
 
 # Resolve call argument operands under `cm` into a list of intervals (nil per unknown slot).

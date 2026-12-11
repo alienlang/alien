@@ -1876,6 +1876,10 @@ private func xaBeA64SvNomvSafeP(_ xs: Any?) -> Any? {
         let op = ins.0
         if ((op == "ldr-x" || op == "ldur-x") && nth(2, ins) == 28 && nth(3, ins) == 224) {
             return nil
+        } else if ((op == "ldp-off" || op == "stp-off") &&
+            nth(3, ins) == 28 &&
+            (nth(4, ins) == 27 || nth(4, ins) == 28)) {
+            return nil
         } else if ((op == "str-x" || op == "stur-x") &&
             nth(2, ins) == 28 &&
             nth(3, ins) == 224 &&

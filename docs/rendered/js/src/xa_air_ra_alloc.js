@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -2264,11 +2263,15 @@ function xaAirRaLsLoopU(sortedIvs, cx, locMap, active, spills, wst, used, pm) {
   }
 }
 
-/** Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`. */
+/**
+ * Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+ * earlier-spilled intervals whose blocking occupant was later evicted.
+ */
 // local
 function xaAirRaLsRun(sortedIvs, cx, target, wst) {
   const n = al_len(xaAirRaTgtRegNames(target));
-  return xaAirRaLsLoopU(sortedIvs, cx, new Map(), xaAirListToVec(xaAirRaLxNils(n, null)), null, wst, 0n, new Array(al_idx(n)).fill(-1n));
+  const st = xaAirRaLsLoopU(sortedIvs, cx, new Map(), xaAirListToVec(xaAirRaLxNils(n, null)), null, wst, 0n, new Array(al_idx(n)).fill(-1n));
+  return xaAirRaLxRefillSpills(sortedIvs, cx, st);
 }
 
 /** Drives the linear-scan allocator across all intervals sorted by start position. */
@@ -3778,13 +3781,21 @@ function xaAirRaAllocate(mfn, target) {
 }
 
 /**
- * True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
- * fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+ * True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+ * fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
  */
 function xaAirRaRematImmP(a, tname) {
   if ((!pairp(a))) {
     return null;
   } else if (al_eq(head(a), sym("imm-nil"))) {
+    return true;
+  } else if ((al_equal(tname, "x86-64") &&
+    (al_eq(head(a), sym("imm-t")) ||
+      al_eq(head(a), sym("imm-sym")) ||
+      (al_eq(head(a), sym("imm-str")) &&
+        pairp(tail(a)) &&
+        stringp(nth(1n, a)) &&
+        (al_len(nth(1n, a)) === 0n))))) {
     return true;
   } else if ((al_eq(head(a), sym("imm-i")) && pairp(tail(a)) && numberp(nth(1n, a)))) {
     const n = nth(1n, a);
@@ -4323,10 +4334,11 @@ function xaAirRaRematPresplit(airFn0, target) {
   if (((sc === null) || (!(al_truthy(nth(4n, sc)))) || (al_len(nth(0n, sc)) === 0n))) {
     return airFn;
   } else {
-    const split = xaAirRaRematPresplitKeep(
+    const split = xaAirRaRematPresplitKeepBlks(
       xaAirRaRematSpSplitU(blocks, 0n, nb, 0n, null, 0n, null, 0n, nth(2n, sc), nth(3n, sc), nth(1n, sc), new Map()),
       nth(0n, sc),
-      target
+      target,
+      airFn
     );
     if ((al_len(split) === 0n)) {
       return airFn;

@@ -3123,7 +3123,15 @@ function xaAcrReactorTcpReadEntryRoutines() {
                         ],
                         [
                           sym("progn"),
-                          [sym("call-void"), "rt_w1s_chk_cap", 8n],
+                          [
+                            sym("if"),
+                            [
+                              sym("and"),
+                              [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                              [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 8n], 0n]
+                            ],
+                            [sym("tailcall"), "rt_w2p_sb_cap_err_val"]
+                          ],
                           [
                             sym("tailcall"),
                             "rt_acr_tcp_read_pinned",
@@ -3281,11 +3289,158 @@ function xaAcrReactorTcpWriteRoutines() {
     ],
     [
       sym("routine"),
+      "rt_acr_tcp_write_pinned",
+      [
+        [sym("th"), sym("i64")],
+        [sym("data_str"), sym("val")],
+        [sym("tmo_ms"), sym("i64")],
+        [sym("pins"), sym("i64")],
+        [sym("cw"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [
+            sym("tbl"),
+            sym("i64"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
+          ]
+        ],
+        [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("ret"), [null]]],
+        [
+          sym("let*"),
+          [
+            [sym("wid"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72n]],
+            [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]]],
+            [sym("ps"), sym("i64"), [sym("+"), sym("pins"), [sym("shl"), sym("wid"), 6n]]]
+          ],
+          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, sym("th")],
+          [
+            sym("let"),
+            [[sym("st"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n]]],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("!="), [sym("and"), sym("st"), 131071n], 0n],
+                [sym("=="), [sym("and"), sym("st"), 393216n], 262144n],
+                [sym("=="), [sym("and"), [sym("shr"), sym("st"), 55n], 127n], [sym("+"), sym("wid"), 1n]],
+                [
+                  sym("=="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0n],
+                  [sym("shr"), sym("th"), 12n]
+                ]
+              ],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("slen"),
+                    sym("i64"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("data_str")], 2n]], 8n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("=="), sym("slen"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n],
+                    [sym("ret"), [sym("fix-word"), 0n]]
+                  ]
+                ],
+                [
+                  sym("let"),
+                  [
+                    [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("st"), 131071n], 1n]],
+                    [sym("rc"), sym("i64"), -4n]
+                  ],
+                  [
+                    sym("while"),
+                    [sym("=="), sym("rc"), -4n],
+                    [
+                      sym("set!"),
+                      sym("rc"),
+                      [
+                        sym("sys"),
+                        sym("sendto"),
+                        sym("fd"),
+                        [sym("+"), [sym("-"), [sym("val->i64"), sym("data_str")], 2n], 16n],
+                        sym("slen"),
+                        16448n,
+                        0n,
+                        0n
+                      ]
+                    ]
+                  ],
+                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("rc"), sym("slen")],
+                    [sym("ret"), [sym("fix-word"), [sym("shl"), sym("rc"), 3n]]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("rc"), -11n],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("tmo_ms"), 0n],
+                      [sym("ret"), [null]],
+                      [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), 0n]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym(">"), sym("rc"), 0n],
+                    [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), sym("rc")]
+                  ],
+                  [sym("ret"), [null]]
+                ]
+              ],
+              [
+                sym("progn"),
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n],
+                [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), 0n]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_tcp_write_err",
+      [[sym("kind"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), sym("kind"), 0n],
+        [sym("call-void"), "rt_err_not_num"],
+        [sym("call-void"), "rt_err_not_str"]
+      ],
+      [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
       "rt_acr_tcp_write",
       [[sym("fd_val"), sym("val")], [sym("data_str"), sym("val")], [sym("timeout_ms_val"), sym("val")]],
       sym("->"),
       [sym("val")],
-      [sym("call-void"), "rt_w1s_chk_cap", 8n],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 8n], 0n]
+        ],
+        [sym("tailcall"), "rt_w2p_sb_cap_err_val"]
+      ],
       [
         sym("let"),
         [
@@ -3300,7 +3455,7 @@ function xaAcrReactorTcpWriteRoutines() {
             [sym("!="), [sym("and"), sym("fw"), 7n], 0n],
             [sym("!="), [sym("and"), sym("tw"), 7n], 0n]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_acr_tcp_write_err", 0n]
         ],
         [
           sym("if"),
@@ -3310,18 +3465,13 @@ function xaAcrReactorTcpWriteRoutines() {
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("dw"), 7n], 2n],
-          [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_acr_tcp_write_err", 1n]
         ],
         [
           sym("let*"),
           [
             [sym("th"), sym("i64"), [sym("sar"), sym("fw"), 3n]],
             [sym("tmo_ms"), sym("i64"), [sym("sar"), sym("tw"), 3n]],
-            [
-              sym("slen"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("dw"), 2n]], 8n]
-            ],
             [
               sym("pins"),
               sym("i64"),
@@ -3352,102 +3502,13 @@ function xaAcrReactorTcpWriteRoutines() {
               [sym("u<"), sym("th"), 1152921504606846976n]
             ],
             [
-              sym("let"),
-              [
-                [
-                  sym("tbl"),
-                  sym("i64"),
-                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
-                ]
-              ],
-              [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("ret"), [null]]],
-              [
-                sym("let*"),
-                [
-                  [sym("wid"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72n]],
-                  [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]]],
-                  [sym("ps"), sym("i64"), [sym("+"), sym("pins"), [sym("shl"), sym("wid"), 6n]]]
-                ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, sym("th")],
-                [
-                  sym("let"),
-                  [[sym("st"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n]]],
-                  [
-                    sym("if"),
-                    [
-                      sym("and"),
-                      [sym("!="), [sym("and"), sym("st"), 131071n], 0n],
-                      [sym("=="), [sym("and"), sym("st"), 393216n], 262144n],
-                      [sym("=="), [sym("and"), [sym("shr"), sym("st"), 55n], 127n], [sym("+"), sym("wid"), 1n]],
-                      [
-                        sym("=="),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0n],
-                        [sym("shr"), sym("th"), 12n]
-                      ]
-                    ],
-                    [
-                      sym("progn"),
-                      [
-                        sym("if"),
-                        [sym("=="), sym("slen"), 0n],
-                        [
-                          sym("progn"),
-                          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n],
-                          [sym("ret"), [sym("fix-word"), 0n]]
-                        ]
-                      ],
-                      [
-                        sym("let"),
-                        [
-                          [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("st"), 131071n], 1n]],
-                          [sym("rc"), sym("i64"), -4n]
-                        ],
-                        [
-                          sym("while"),
-                          [sym("=="), sym("rc"), -4n],
-                          [
-                            sym("set!"),
-                            sym("rc"),
-                            [
-                              sym("sys"),
-                              sym("sendto"),
-                              sym("fd"),
-                              [sym("+"), [sym("-"), [sym("val->i64"), sym("data_str")], 2n], 16n],
-                              sym("slen"),
-                              16448n,
-                              0n,
-                              0n
-                            ]
-                          ]
-                        ],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n],
-                        [
-                          sym("if"),
-                          [sym("=="), sym("rc"), sym("slen")],
-                          [sym("ret"), [sym("fix-word"), [sym("shl"), sym("rc"), 3n]]]
-                        ],
-                        [
-                          sym("if"),
-                          [sym("=="), sym("rc"), -11n],
-                          [
-                            sym("if"),
-                            [sym("=="), sym("tmo_ms"), 0n],
-                            [sym("ret"), [null]],
-                            [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), 0n]
-                          ]
-                        ],
-                        [
-                          sym("if"),
-                          [sym(">"), sym("rc"), 0n],
-                          [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), sym("rc")]
-                        ],
-                        [sym("ret"), [null]]
-                      ]
-                    ],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0n, 0n]
-                  ]
-                ]
-              ]
+              sym("tailcall"),
+              "rt_acr_tcp_write_pinned",
+              sym("th"),
+              sym("data_str"),
+              sym("tmo_ms"),
+              sym("pins"),
+              sym("cw")
             ]
           ],
           [sym("tailcall"), "rt_acr_tcp_write_slow", sym("th"), sym("data_str"), sym("tmo_ms"), 0n]

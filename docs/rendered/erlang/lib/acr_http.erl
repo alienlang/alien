@@ -1911,8 +1911,8 @@ legacy_routes(Routes, Acc) ->
             )
     end.
 
-%% Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-%% pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+%% Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+%% 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
 % local
 % !caps: !dyn
 % -spec legacy_single_exact_router(string(), string(), H) -> fun((httpreq()) -> httphandlerout()).
@@ -1920,58 +1920,69 @@ legacy_single_exact_router(Method0, Path, Handler) ->
     Method = http_intern_method(Method0),
     AnyMethod = (Method =:= "*"),
     Plen = al_len(Path),
-    Short = ((Plen >= 4) andalso (Plen =< 8)),
-    W0 = case al_truthy(Short) of
-        true -> bytes_u32_at(Path, 0);
-        false -> 0
-    end,
-    Off1 = case al_truthy(Short) of
-        true -> al_wrap((Plen - 4));
-        false -> 0
-    end,
-    W1 = case al_truthy(Short) of
-        true -> bytes_u32_at(Path, Off1);
-        false -> 0
-    end,
-    fun(Req) -> case (not is_map(Req)) of
-            true -> acr_http_text(404, "Not Found");
-            false ->
-                M = maps:get(':method', Req, nil),
-                P = maps:get(':path', Req, nil),
-                case ((al_truthy(AnyMethod) orelse (Method =:= M) orelse (Method =:= M)) andalso
-                    al_truthy(case is_list(P) of
-                        true ->
-                            case al_truthy(Short) of
-                                true ->
-                                    ((al_len(P) =:= Plen) andalso
-                                        (bytes_u32_at(P, 0) =:= W0) andalso
-                                        (bytes_u32_at(P, Off1) =:= W1));
-                                false -> ((Path =:= P) orelse (Path =:= P))
-                            end;
-                        false -> nil
-                    end)) of
-                    true ->
-                        Out = invoke_legacy_raw(Handler, Req),
-                        Res = case (0 =:= 1) of
-                            true -> res;
-                            false -> Out
-                        end,
-                        case (not is_map(Res)) of
-                            true -> acr_http_text(500, "Invalid Handler Response");
-                            false -> case ((al_len(Res) =:= 3) andalso
-                                al_truthy(begin
-                                    St = maps:get(':status', Res, nil),
-                                    case al_truthy(fixnump(St)) of true -> ((St >= 100) andalso (St =< 999)); false -> nil end
-                                end) andalso
-                                is_map(maps:get(':headers', Res, nil)) andalso
-                                is_list(maps:get(':body', Res, nil))) of
-                                true -> Out;
-                                false -> normalize_handler_map(Res)
-                            end
-                        end;
-                    false -> acr_http_text(404, "Not Found")
-                end
-        end end.
+    case ((not al_truthy(AnyMethod)) andalso (Plen >= 4) andalso (Plen =< 8)) of
+        true ->
+            W0 = bytes_u32_at(Path, 0),
+            Off1 = al_wrap((Plen - 4)),
+            W1 = bytes_u32_at(Path, al_wrap((Plen - 4))),
+            fun(Req) -> case (not is_map(Req)) of
+                    true -> acr_http_text(404, "Not Found");
+                    false ->
+                        M = maps:get(':method', Req, nil),
+                        P = maps:get(':path', Req, nil),
+                        case (((Method =:= M) orelse (Method =:= M)) andalso
+                            is_list(P) andalso
+                            (al_len(P) =:= Plen) andalso
+                            (bytes_u32_at(P, 0) =:= W0) andalso
+                            (bytes_u32_at(P, Off1) =:= W1)) of
+                            true ->
+                                Out = invoke_legacy_raw(Handler, Req),
+                                Res = case (0 =:= 1) of
+                                    true -> res;
+                                    false -> Out
+                                end,
+                                case (not is_map(Res)) of
+                                    true -> acr_http_text(500, "Invalid Handler Response");
+                                    false -> case ((al_len(Res) =:= 3) andalso
+                                        al_truthy(begin
+                                            St = maps:get(':status', Res, nil),
+                                            case al_truthy(fixnump(St)) of true -> ((St >= 100) andalso (St =< 999)); false -> nil end
+                                        end) andalso
+                                        is_map(maps:get(':headers', Res, nil)) andalso
+                                        is_list(maps:get(':body', Res, nil))) of
+                                        true -> Out;
+                                        false -> normalize_handler_map(Res)
+                                    end
+                                end;
+                            false -> acr_http_text(404, "Not Found")
+                        end
+                end end;
+        false ->
+            fun(Req_1) -> case (not is_map(Req_1)) of
+                    true -> acr_http_text(404, "Not Found");
+                    false ->
+                        M_1 = maps:get(':method', Req_1, nil),
+                        P_1 = maps:get(':path', Req_1, nil),
+                        case ((al_truthy(AnyMethod) orelse (Method =:= M_1) orelse (Method =:= M_1)) andalso
+                            is_list(P_1) andalso
+                            ((Path =:= P_1) orelse (Path =:= P_1))) of
+                            true ->
+                                Out_1 = invoke_legacy_raw(Handler, Req_1),
+                                Res_1 = case (0 =:= 1) of
+                                    true -> res;
+                                    false -> Out_1
+                                end,
+                                case (not is_map(Res_1)) of
+                                    true -> acr_http_text(500, "Invalid Handler Response");
+                                    false -> case al_truthy(normalized_resp_p(Res_1)) of
+                                        true -> Out_1;
+                                        false -> normalize_handler_map(Res_1)
+                                    end
+                                end;
+                            false -> acr_http_text(404, "Not Found")
+                        end
+                end end
+    end.
 
 %% Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
 %% Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed takes static tables.
@@ -2298,8 +2309,13 @@ conn_memo_delta(Chunk, W, Req, Hdrs, Memo) ->
                 end
             end)) of
                 true -> {values, 0, Req, Hdrs, nil};
-                false -> Vlo = case ((Vlo0 < Nel) andalso (al_at(Chunk, Vlo0) =< 32)) of
-                    true -> http_trim_left(Chunk, Vlo0, Nel);
+                false -> V1 = al_wrap((Vlo0 + 1)),
+                Vlo = case ((Vlo0 < Nel) andalso (al_at(Chunk, Vlo0) =< 32)) of
+                    true ->
+                        case ((al_at(Chunk, Vlo0) =:= 32) andalso (V1 < Nel) andalso (al_at(Chunk, V1) > 32)) of
+                            true -> V1;
+                            false -> http_trim_left(Chunk, Vlo0, Nel)
+                        end;
                     false -> Vlo0
                 end,
                 Vhi = case ((Nel > Vlo) andalso (al_at(Chunk, al_wrap((Nel - 1))) =< 32)) of

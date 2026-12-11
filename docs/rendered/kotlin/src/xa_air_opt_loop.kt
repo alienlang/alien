@@ -3963,27 +3963,7 @@ fun xaAirOptLoopFactor(lp: Any?, iv: Any?, fx: Any?): Any? {
         blocks,
         listOf(null, null, null)
     )
-    when {
-        (xaListLen(bids) > 4L ||
-            n > 16L ||
-            nth(0L, sum) != null ||
-            nth(1L, sum) != null ||
-            nth(2L, sum) != null) -> {
-            return 0L
-        }
-        !(xaAirOptLoopNoColdP(bids, blocks) != null) -> {
-            return 0L
-        }
-        !(xaAirOptLoopClosedP(bids, lp[0], lp[1], blocks, fx[1]) != null) -> {
-            return 0L
-        }
-        n <= 10L -> {
-            return 4L
-        }
-        else -> {
-            return 2L
-        }
-    }
+    return xaWordLoopUnrollFactor(bids, blocks, n, sum, lp, fx)
 }
 
 // Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
@@ -4005,7 +3985,20 @@ fun xaAirOptLoopUnrollCopy(cl: Any?, nextHn: Any?, lp: Any?, iv: Any?, fx: Any?,
     val ln = bmap[xaAirBlkName(fx[0][lp[3].toInt()])]
     val hb = xaAirOptLoopFindNamed(cl[0], hn)
     val tref = nth(if (iv[11] != null) 2L else 1L, xaAirTermArgs(xaAirBlkTerm(hb)))
-    val hb2 = if (cu == null) xaAirOptLoopWith(hb, xaAirBlkInsts(hb), xaAirOptLoopJump(tref)) else xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu)
+    val hb2 = run {
+        if (cu == null) {
+            xaAirMkBlk(
+                -1L,
+                xaAirBlkName(hb),
+                xaWordLoopStripRangeParams(xaAirBlkParams(hb), null),
+                xaAirBlkInsts(hb),
+                xaAirOptLoopJump(tref),
+                xaAirBlkAttrs(hb)
+            )
+        } else {
+            xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu)
+        }
+    }
     val b0 = xaAirOptLoopReplaceNamed(cl[0], hn, hb2, null)
     val b1 = if (cu == null) b0 else xaAirOptLoopMoveTick(b0, hn, nth(1L, tref))
     val lb = xaAirOptLoopFindNamed(b1, ln)
@@ -4542,7 +4535,9 @@ fun xaAirOptLoopPhases(fn: Any?): Any? {
     val fx0 = xaAirOptLoopFcx(fn)
     val f0 = if (fx0 == null) fn else xaAirOptLoopPropFactsFx(fn, fx0)
     val p1 = xaAirOptLoopPhaseC("bce", f0, emptyMap(), 0L, 6L, if (f0 == fn) Pair(fn, fx0) else null)
-    val f1 = if (nth(2L, p1) > 0L) xaAirOptLFnCore(nth(0L, p1)) else nth(0L, p1)
+    val f1a = if (nth(2L, p1) > 0L) xaAirOptLFnCore(nth(0L, p1)) else nth(0L, p1)
+    val f1b = if (nth(2L, p1) > 0L) xaWordLBceSarFn(f1a) else f1a
+    val f1 = if (f1b == f1a) f1a else xaAirOptLFnCore(f1b)
     val noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
     val pv = if (noVec != null) listOf(f1, nth(1L, p1), nth(2L, p1)) else xaAirOptLoopVecPhase(f1, nth(1L, p1), nth(2L, p1), 4L)
     val vd = nth(2L, pv) > nth(2L, p1)
@@ -4581,7 +4576,7 @@ fun xaAirOptLoopFn(fn: Any?): Any? {
             if (nth(1L, r) == 0L) {
                 return fn
             } else {
-                return xaAirOptLicmFn(xaAirOptLFnCore(nth(0L, r)))
+                return xaWordLoopPostOpt(nth(0L, r))
             }
         }
     }

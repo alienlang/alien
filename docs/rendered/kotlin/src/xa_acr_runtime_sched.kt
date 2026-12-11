@@ -2920,7 +2920,7 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                 listOf("call-void", "rt_spin_lock", "w"),
                 xaAcrClFlushLoadLockedForm("w", "tc"),
                 listOf(
-                    "let",
+                    "let*",
                     listOf(
                         listOf("local_head", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 8L)),
                         listOf("local_next", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 80L)),
@@ -2937,6 +2937,30 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                 1L,
                                 0L
                             )
+                        ),
+                        listOf("thx", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 24L)),
+                        listOf(
+                            "local_tm",
+                            "i64",
+                            listOf(
+                                "if",
+                                listOf(
+                                    "or",
+                                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 126472L)), 0L), 0L),
+                                    listOf(
+                                        "and",
+                                        listOf("!=", "thx", 0L),
+                                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", "thx"), 0L), 0L),
+                                        listOf(
+                                            "or",
+                                            listOf("==", "min_dl", 0L),
+                                            listOf("<", listOf("load", "i64", listOf("i64->ptr", "thx"), 16L), "min_dl")
+                                        )
+                                    )
+                                ),
+                                1L,
+                                0L
+                            )
                         )
                     ),
                     listOf("call-void", "rt_spin_unlock", "w"),
@@ -2948,7 +2972,8 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                 "or",
                                 listOf("!=", "local_head", 0L),
                                 listOf("!=", "local_next", 0L),
-                                listOf("!=", "local_cl", 0L)
+                                listOf("!=", "local_cl", 0L),
+                                listOf("!=", "local_tm", 0L)
                             ),
                             listOf(
                                 "or",
@@ -8284,114 +8309,71 @@ private fun xaAcrRtSchedDimgRestore(): Any? {
                         "i64",
                         listOf("shr", listOf("+", listOf("+", 110L, listOf("shr", "used", 3L)), 63L), 6L)
                     ),
+                    listOf("ctx", "i64", listOf("ptr->i64", listOf("alloca", 40L)))
+                ),
+                listOf("store", "i64", listOf("i64->ptr", "ctx"), 0L, "bm"),
+                listOf("store", "i64", listOf("i64->ptr", "ctx"), 8L, 0L),
+                listOf("store", "i64", listOf("i64->ptr", "ctx"), 16L, true),
+                listOf("store", "i64", listOf("i64->ptr", "ctx"), 24L, "otop"),
+                listOf("store", "i64", listOf("i64->ptr", "ctx"), 32L, "act"),
+                listOf(
+                    "let*",
                     listOf(
-                        "q0",
-                        "i64",
                         listOf(
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            listOf("+", "tc", 122880L),
-                            14L,
-                            "bm",
-                            0L,
-                            listOf("+", "bm", listOf("shl", "nbw", 3L)),
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        )
-                    ),
-                    listOf(
-                        "q1",
-                        "i64",
-                        listOf(
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            listOf("+", "tc", 8L),
-                            63L,
-                            "bm",
-                            14L,
                             "q0",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        )
-                    ),
-                    listOf(
-                        "q2",
-                        "i64",
+                            "i64",
+                            listOf(
+                                "call",
+                                "rt_acr_dimg_unpack",
+                                listOf("+", "tc", 122880L),
+                                14L,
+                                0L,
+                                listOf("+", "bm", listOf("shl", "nbw", 3L)),
+                                "ctx",
+                                "fresh"
+                            )
+                        ),
                         listOf(
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            listOf("+", "tc", 63392L),
-                            4L,
-                            "bm",
-                            77L,
                             "q1",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        )
-                    ),
-                    listOf(
-                        "q3",
-                        "i64",
+                            "i64",
+                            listOf("call", "rt_acr_dimg_unpack", listOf("+", "tc", 8L), 63L, 14L, "q0", "ctx", "fresh")
+                        ),
                         listOf(
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            listOf("+", "tc", 65472L),
-                            8L,
-                            "bm",
-                            81L,
                             "q2",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        )
-                    ),
-                    listOf(
-                        "q4",
-                        "i64",
+                            "i64",
+                            listOf("call", "rt_acr_dimg_unpack", listOf("+", "tc", 63392L), 4L, 77L, "q1", "ctx", "fresh")
+                        ),
                         listOf(
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            listOf("+", "tc", 69632L),
-                            21L,
-                            "bm",
-                            89L,
                             "q3",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
+                            "i64",
+                            listOf("call", "rt_acr_dimg_unpack", listOf("+", "tc", 65472L), 8L, 81L, "q2", "ctx", "fresh")
+                        ),
+                        listOf(
+                            "q4",
+                            "i64",
+                            listOf("call", "rt_acr_dimg_unpack", listOf("+", "tc", 69632L), 21L, 89L, "q3", "ctx", "fresh")
                         )
-                    )
-                ),
-                listOf(
-                    "call",
-                    "rt_acr_dimg_unpack",
-                    listOf("-", "top", "used"),
-                    listOf("shr", "used", 3L),
-                    "bm",
-                    110L,
-                    "q4",
-                    true,
-                    "otop",
-                    "act",
-                    0L
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "tc"), 0L, "tc"),
-                listOf(
-                    "if",
-                    listOf(
-                        "!=",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_wake_stats")), 0L),
-                        1L
                     ),
-                    listOf("call-void", "rt_acr_wake_stat_k", 5L)
+                    listOf(
+                        "call",
+                        "rt_acr_dimg_unpack",
+                        listOf("-", "top", "used"),
+                        listOf("shr", "used", 3L),
+                        110L,
+                        "q4",
+                        "ctx",
+                        0L
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", "tc"), 0L, "tc"),
+                    listOf(
+                        "if",
+                        listOf(
+                            "!=",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_wake_stats")), 0L),
+                            1L
+                        ),
+                        listOf("call-void", "rt_acr_wake_stat_k", 5L)
+                    )
                 )
             )
         ),

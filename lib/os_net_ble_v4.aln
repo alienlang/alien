@@ -574,6 +574,8 @@
         ((or (blev4pool-gate-closed p) (blev4pool-gate-dead p)
              (blev4pool-reset-submitted p) (blev4pool-reset-acked p))
          (res/Err "ERR_STATE: Path 1 mutually exclusive with active Path 2 reset cut"))
+        ((blev4pool-usb-drain-active p)
+         (res/Err "ERR_STATE: Path 1 blocked while USB drain active"))
         ((or (null sl) (not (fx= (blev4slot-phase sl) (BLE-V4-SLOT-RETIRING))))
          (res/Err "ERR_STATE: slot is not in RETIRING phase"))
         ((not (blev4pool-qual-handle-drain p))
@@ -659,6 +661,8 @@
   ;; Path 2 Step 3: acknowledge HCI_Reset Command Complete(0x00) under WL-QUAL-HCI-RESET-PURGE.
   (def ble-v4-path2-ack-reset ((p BleV4Pool) (status i64)) -> (res/Result BleV4Pool str)
     (cond
+      ((blev4pool-gate-dead p)
+       (res/Err "ERR_STATE: RadioGateWord GATE_DEAD is sticky until reboot"))
       ((not (blev4pool-reset-submitted p))
        (res/Err "ERR_STATE: HCI_Reset not submitted"))
       ((or (not (fx= (blev4pool-active-tx-submits p) 0))
@@ -682,6 +686,8 @@
   (def ble-v4-path2-finish ((p BleV4Pool) (ev-in-drained bool) (bulk-in-drained bool)
                             (staged-drained bool) (requal-ok bool)) -> (res/Result BleV4Pool str)
     (cond
+      ((blev4pool-gate-dead p)
+       (res/Err "ERR_STATE: RadioGateWord GATE_DEAD is sticky until reboot"))
       ((or (not (blev4pool-reset-submitted p)) (not (blev4pool-reset-acked p))
            (not (blev4pool-qual-reset-purge p)))
        (res/Err "ERR_NOSYS: Path 2 finish requires acknowledged qualified HCI_Reset"))
@@ -720,23 +726,29 @@
 
   ;; USB Drain Step (a): increment usb_drain_gen, set usb_drain_active=true, fence & quarantine sibling slots.
   (def ble-v4-usb-drain-begin ((p BleV4Pool) (target-slot-idx i64)) -> (res/Result BleV4Pool str)
-    (cond
-      ((blev4pool-gate-dead p) (res/Err "ERR_STATE: RadioGateWord GATE_DEAD"))
-      ((not (fx= (blev4pool-bus-kind p) (v4abi/WL-V4-BUS-USB-HCI)))
-       (res/Err "ERR_ARG: USB drain applies only to USB HCI"))
-      ((and (fx> (blev4pool-max-conns p) 1) (not (blev4pool-allow-usb-sibling-fence p)))
-       (res/Err "ERR_POLICY: USB multi-BLE sibling fence not enabled"))
-      (t
-       (let ((qh (collect-fenced-handles (blev4pool-slots p) target-slot-idx (blev4pool-quarantined-handles p))))
-         (res/Ok (make-blev4pool
-                   (blev4pool-max-conns p) (blev4pool-bus-kind p) (blev4pool-qual-no-early-realloc p)
-                   (blev4pool-qual-handle-drain p) (blev4pool-qual-reset-purge p)
-                   (blev4pool-allow-usb-sibling-fence p) (blev4pool-gate-closed p) nil
-                   (blev4pool-active-tx-submits p) (blev4pool-active-bulk-out p)
-                   t (fx+ (blev4pool-usb-drain-gen p) 1) (blev4pool-next-conn-gen p)
-                   (blev4pool-in-flight-enc-cmd p) (blev4pool-reset-submitted p) (blev4pool-reset-acked p)
-                   qh (blev4pool-ctrl-disconnected p) (blev4pool-pending-create p) (blev4pool-cmd-queue p)
-                   (fence-siblings (blev4pool-slots p) target-slot-idx nil)))))))
+    (let ((tsl (ble-v4-get-slot p target-slot-idx)))
+      (cond
+        ((or (blev4pool-gate-closed p) (blev4pool-gate-dead p))
+         (res/Err "ERR_STATE: RadioGateWord closed or GATE_DEAD"))
+        ((blev4pool-usb-drain-active p)
+         (res/Err "ERR_BUSY: USB drain already active"))
+        ((not (fx= (blev4pool-bus-kind p) (v4abi/WL-V4-BUS-USB-HCI)))
+         (res/Err "ERR_ARG: USB drain applies only to USB HCI"))
+        ((and (fx> (blev4pool-max-conns p) 1) (not (blev4pool-allow-usb-sibling-fence p)))
+         (res/Err "ERR_POLICY: USB multi-BLE sibling fence not enabled"))
+        ((or (null tsl) (not (fx= (blev4slot-phase tsl) (BLE-V4-SLOT-ACTIVE))))
+         (res/Err "ERR_STATE: USB drain target slot must be ACTIVE"))
+        (t
+         (let ((qh (collect-fenced-handles (blev4pool-slots p) target-slot-idx (blev4pool-quarantined-handles p))))
+           (res/Ok (make-blev4pool
+                     (blev4pool-max-conns p) (blev4pool-bus-kind p) (blev4pool-qual-no-early-realloc p)
+                     (blev4pool-qual-handle-drain p) (blev4pool-qual-reset-purge p)
+                     (blev4pool-allow-usb-sibling-fence p) nil nil
+                     (blev4pool-active-tx-submits p) (blev4pool-active-bulk-out p)
+                     t (fx+ (blev4pool-usb-drain-gen p) 1) (blev4pool-next-conn-gen p)
+                     (blev4pool-in-flight-enc-cmd p) (blev4pool-reset-submitted p) (blev4pool-reset-acked p)
+                     qh (blev4pool-ctrl-disconnected p) (blev4pool-pending-create p) (blev4pool-cmd-queue p)
+                     (fence-siblings (blev4pool-slots p) target-slot-idx nil))))))))
 
   ;; USB Drain Step (d): requires unlinked/joined/purged evidence before clearing drain & minting token.
   (def ble-v4-usb-drain-finish ((p BleV4Pool) (slot-idx i64) (attempt-id i64)
@@ -744,6 +756,8 @@
       -> (res/Result (pair BleV4Pool v4abi/UsbDrainToken) str)
     (let ((sl (ble-v4-get-slot p slot-idx)))
       (cond
+        ((or (blev4pool-gate-closed p) (blev4pool-gate-dead p))
+         (res/Err "ERR_STATE: cannot finish USB drain on closed or dead gate"))
         ((not (blev4pool-usb-drain-active p)) (res/Err "ERR_STATE: usb_drain_active is false"))
         ((or (not unlinked-ok) (not joined-ok) (not purged-ok))
          (res/Err "ERR_BUSY: USB Bulk-IN unlink, callback join, and pre-boundary purge required"))
@@ -832,7 +846,7 @@
                                            (blev4slot-conn-gen sl) (blev4slot-handle-epoch sl)
                                            (blev4slot-cap-held sl) (blev4slot-slot-cap sl)
                                            (blev4slot-credits-used sl) nil (blev4slot-odd-enc-armed-once sl)
-                                           nil (blev4slot-auth-drain-tok sl) (blev4slot-reasm sl))
+                                           nil nil (blev4slot-reasm sl))
                            nil)
                          (blev4pool-slots p))))))
           (make-blev4pool
@@ -859,9 +873,17 @@
     (let ((sl (ble-v4-get-slot p slot-idx)))
       (if (null sl)
         (res/Err "ERR_STATE: invalid BLE slot")
-        (let ((att (blev4slot-pending-attempt sl)))
-          (if (null att)
-            (res/Err "ERR_STATE: no live pending encryption attempt on slot")
+        (let ((att (blev4slot-pending-attempt sl))
+              (ifc (blev4pool-in-flight-enc-cmd p)))
+          (cond
+            ((or (null att) (not (blev4slot-live-enc-pending sl)))
+             (res/Err "ERR_STATE: no live pending encryption attempt on slot"))
+            ((and (not (null ifc)) (fx= (blev4encattempt-slot-idx ifc) slot-idx))
+             (res/Err "ERR_STATE: HCI_LE_Enable_Encryption Command Status still in flight"))
+            ((or (not (fx= (blev4encattempt-hci-handle att) (blev4slot-hci-handle sl)))
+                 (not (fx= (blev4encattempt-conn-gen att) (blev4slot-conn-gen sl))))
+             (res/Err "ERR_STALE: pending encryption attempt incarnation mismatch"))
+            (t
             (let* ((st-tok (blev4slot-auth-drain-tok sl))
                    (bk (blev4pool-bus-kind p))
                    ;; Single-slot USB (max_conns==1) uses v3 single-slot drained barrier when allow_usb_sibling_fence==0.
@@ -898,8 +920,8 @@
                  (let ((ns (make-blev4slot slot-idx (BLE-V4-SLOT-ACTIVE) (blev4slot-hci-handle sl)
                                            (blev4slot-conn-gen sl) (fx+ (blev4slot-handle-epoch sl) 1)
                                            t (blev4slot-slot-cap sl) (blev4slot-credits-used sl)
-                                           nil t nil nil (blev4slot-reasm sl))))
-                   (res/Ok (with-slots p (set-slot-loop (blev4pool-slots p) slot-idx ns nil))))))))))))
+                                           nil t nil nil (mk-empty-reasm))))
+                   (res/Ok (with-slots p (set-slot-loop (blev4pool-slots p) slot-idx ns nil)))))))))))))
 
   ;; --- 5. Strict Priority HCI Command Queue & Timeout Escalation ---
 
@@ -933,10 +955,20 @@
         ((and (fx= op (HCI-OP-LE-CREATE-CONN)) (not (null (blev4pool-quarantined-handles p)))) nil)
         (t t))))
 
+  ;; Scan priority-ordered queue for first admissible command, preserving remaining entries in order.
+  (def- pop-first-admissible ((p BleV4Pool) (q (list BleV4Cmd)) (acc (list BleV4Cmd)))
+      -> (pair (list BleV4Cmd) (? BleV4Cmd))
+    (cond
+      ((null q) (cons (reverse acc) nil))
+      ((cmd-admissible-now-p p (car q)) (cons (append (reverse acc) (cdr q)) (car q)))
+      (t (pop-first-admissible p (cdr q) (cons (car q) acc)))))
+
   ;; Pop highest-priority admissible HCI command (skipping serialized/blocked entries cleanly).
   (def ble-v4-cmd-pop-next ((p BleV4Pool)) -> (pair BleV4Pool (? BleV4Cmd))
-    (let ((q (blev4pool-cmd-queue p)))
-      (if (or (null q) (not (cmd-admissible-now-p p (car q))))
+    (let* ((res-q (pop-first-admissible p (blev4pool-cmd-queue p) nil))
+           (nq (car res-q))
+           (picked (cdr res-q)))
+      (if (null picked)
         (cons p nil)
         (cons (make-blev4pool
                 (blev4pool-max-conns p) (blev4pool-bus-kind p) (blev4pool-qual-no-early-realloc p)
@@ -946,8 +978,8 @@
                 (blev4pool-usb-drain-active p) (blev4pool-usb-drain-gen p) (blev4pool-next-conn-gen p)
                 (blev4pool-in-flight-enc-cmd p) (blev4pool-reset-submitted p) (blev4pool-reset-acked p)
                 (blev4pool-quarantined-handles p) (blev4pool-ctrl-disconnected p)
-                (blev4pool-pending-create p) (cdr q) (blev4pool-slots p))
-              (car q)))))
+                (blev4pool-pending-create p) nq (blev4pool-slots p))
+              picked))))
 
   ;; Escalate HCI command timeout to Path 2 USB reset or terminal GATE_DEAD quarantine.
   (def ble-v4-cmd-timeout-escalate ((p BleV4Pool) (usb-port-reset-ok bool)) -> BleV4Pool
@@ -981,7 +1013,8 @@
         ((not (or (fx= io 1) (fx= io 4)))
          (res/Err "ERR_RIGHTS: BLE LESC NC requires DisplayYesNo or KeyboardDisplay"))
         ((not (fx= oob 0)) (res/Err "ERR_RIGHTS: BLE OOB forbidden"))
-        ((not (fx= (fxand ar 242) 0)) (res/Err "ERR_RIGHTS: SMP AuthReq unsupported bits set"))
+        ((or (fx< ar 0) (fx> ar 255) (not (fx= (fxand ar 242) 0)))
+         (res/Err "ERR_RIGHTS: SMP AuthReq unsupported bits set"))
         ((not (and (fx= id 2) (fx= rd 2)))
          (res/Err "ERR_RIGHTS: bonded LESC requires exact InitKeyDist=0x02 and RespKeyDist=0x02 (IdKey only)"))
         ((not (wla4/os-wl-v4-ble-bond-pair-ok sc mitm bf ks 16 1 1 1 1 1 0 0 entropy-ok allow-bond))
@@ -1033,13 +1066,17 @@
                         (peer-irk-slot i64) (local-irk-slot i64)) -> (res/Result BleV4Smp3State str)
     (let ((sl (ble-v4-get-slot p slot-idx)))
       (cond
+        ((or (blev4pool-gate-closed p) (blev4pool-gate-dead p) (blev4pool-usb-drain-active p))
+         (res/Err "ERR_STATE: Lane B-SMP3 blocked by closed/dead/draining pool"))
         ((or (null sl) (not (fx= (blev4slot-phase sl) (BLE-V4-SLOT-ACTIVE))))
          (res/Err "ERR_STATE: Lane B-SMP3 requires ACTIVE encrypted slot"))
         ((not (fx= (fxand (blev4slot-handle-epoch sl) 1) 0))
          (res/Err "ERR_STATE: Lane B-SMP3 requires even encrypted handle_epoch (post-0x59)"))
-        ((or (fx< bond-slot-id 1) (not (fx= (len peer-id-sha256) 32))
-             (fx< ltk-slot 1) (fx< peer-irk-slot 1) (fx< local-irk-slot 1))
-         (res/Err "ERR_ARG: invalid Lane B-SMP3 bond or locked key slot IDs"))
+        ((or (fx< attempt-id 1) (fx< grant-id 1) (fx< bond-slot-id 1)
+             (not (fx= (len peer-id-sha256) 32)) (all-zero-bytes-p peer-id-sha256 0 32)
+             (fx< ltk-slot 1) (fx< peer-irk-slot 1) (fx< local-irk-slot 1)
+             (fx= ltk-slot peer-irk-slot) (fx= ltk-slot local-irk-slot) (fx= peer-irk-slot local-irk-slot))
+         (res/Err "ERR_ARG: invalid or aliasing Lane B-SMP3 bond or locked key slot IDs"))
         (t
          (res/Ok (make-blev4smp3state 0 nil slot-idx (blev4slot-conn-gen sl) attempt-id
                                       bond-slot-id peer-id-sha256 grant-id ltk-slot
@@ -1080,7 +1117,9 @@
                         (blev4smp3state-peer-irk-slot st) (blev4smp3state-local-irk-slot st) nil)))
              (cons nxt (res/Ok nxt)))))
         ((and (fx= ph 1) (fx= dir 1) (fx= op (SMP-OP-IDENTITY-ADDR)))
-         (if (or (not (fx= (len pdu) 8)) (not peer-addr-matches))
+         (if (or (not (fx= (len pdu) 8)) (not peer-addr-matches)
+                 (and (not (fx= (byte pdu 1) 0)) (not (fx= (byte pdu 1) 1)))
+                 (all-zero-bytes-p pdu 2 8))
            (cons (smp3-fence st) (res/Err "ERR_POLICY: peer Identity Addr (0x09) invalid or mismatch"))
            (let ((nxt (make-blev4smp3state 2 nil slot-idx conn-gen attempt-id
                         (blev4smp3state-bond-slot-id st) (blev4smp3state-peer-id-sha256 st)
@@ -1088,16 +1127,18 @@
                         (blev4smp3state-peer-irk-slot st) (blev4smp3state-local-irk-slot st) nil)))
              (cons nxt (res/Ok nxt)))))
         ((and (fx= ph 2) (fx= dir 2) (fx= op (SMP-OP-IDENTITY-INFO)))
-         (if (or (not (fx= (len pdu) 17)) (not tx-bulk-confirmed))
-           (cons (smp3-fence st) (res/Err "ERR_IO: local Identity Info (0x08) unconfirmed or bad len"))
+         (if (or (not (fx= (len pdu) 17)) (all-zero-bytes-p pdu 1 17) (not tx-bulk-confirmed))
+           (cons (smp3-fence st) (res/Err "ERR_IO: local Identity Info (0x08) unconfirmed, zero, or bad len"))
            (let ((nxt (make-blev4smp3state 3 nil slot-idx conn-gen attempt-id
                         (blev4smp3state-bond-slot-id st) (blev4smp3state-peer-id-sha256 st)
                         (blev4smp3state-grant-id st) (blev4smp3state-ltk-slot st)
                         (blev4smp3state-peer-irk-slot st) (blev4smp3state-local-irk-slot st) nil)))
              (cons nxt (res/Ok nxt)))))
         ((and (fx= ph 3) (fx= dir 2) (fx= op (SMP-OP-IDENTITY-ADDR)))
-         (if (or (not (fx= (len pdu) 8)) (not tx-bulk-confirmed))
-           (cons (smp3-fence st) (res/Err "ERR_IO: local Identity Addr (0x09) unconfirmed or bad len"))
+         (if (or (not (fx= (len pdu) 8)) (not tx-bulk-confirmed)
+                 (and (not (fx= (byte pdu 1) 0)) (not (fx= (byte pdu 1) 1)))
+                 (all-zero-bytes-p pdu 2 8))
+           (cons (smp3-fence st) (res/Err "ERR_IO: local Identity Addr (0x09) unconfirmed or invalid"))
            (let* ((rec (v4abi/make-readybondrecord
                          attempt-id (blev4smp3state-bond-slot-id st)
                          (blev4smp3state-peer-id-sha256 st) (blev4smp3state-grant-id st)
@@ -1119,7 +1160,10 @@
 
   ;; Authoritative WlVaultGateLock + BondAuthLock commit check for load, HCI submit, and 0x59 promotion.
   (def ble-v4-vault-commit-allowed-p ((bv BleV4BondVault) (exp-bond-ep i64) (exp-vault-ep i64)) -> bool
-    (and (fx= (blev4bondvault-vault-lock-state bv) (VLT-LOCK-UNLOCKED))
+    (and (fx>= (blev4bondvault-bond-id bv) 1)
+         (fx>= exp-bond-ep 1)
+         (fx= (blev4bondvault-durable-state bv) (BOND-DUR-ACTIVE))
+         (fx= (blev4bondvault-vault-lock-state bv) (VLT-LOCK-UNLOCKED))
          (fx= (blev4bondvault-vault-lock-ep bv) exp-vault-ep)
          (fx= (blev4bondvault-op-owner bv) (BOND-OWNER-NONE))
          (not (blev4bondvault-revoke-queued bv))
@@ -1169,7 +1213,8 @@
                    (blev4bondvault-bond-id bv) (blev4bondvault-vault-lock-state bv)
                    (blev4bondvault-vault-lock-ep bv) nxt (BOND-OWNER-NONE) 0
                    (blev4bondvault-revoke-queued bv) (blev4bondvault-uncertain-lockout bv)
-                   (blev4bondvault-transition-gen bv) committed-epoch (BOND-DUR-ACTIVE) t nil))))))
+                   (blev4bondvault-transition-gen bv) committed-epoch (BOND-DUR-ACTIVE) t
+                   (blev4bondvault-pin-missing-fenced bv)))))))
 
   ;; Save Step 3 (definite ERR_STALE): zero write, leave epoch unchanged, release op_owner.
   (def ble-v4-vault-save-stale ((bv BleV4BondVault) (gen i64)) -> (res/Result BleV4BondVault str)

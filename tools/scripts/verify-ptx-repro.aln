@@ -268,19 +268,47 @@
        "/usr/local/cuda-12.8/bin/nvcc")
       (t (sh/which "nvcc")))))
 
+;; Returns t iff every byte in s[i..n) is in [A-Za-z0-9_.-].
+(def- safe-cu-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (word-p b) (fx= b 46) (fx= b 45))
+        (safe-cu-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Returns t iff filename is a single safe basename ending in .cu (no '/', '\\', '..', NUL, or leading '-' or '.').
+(def- safe-cu-filename-p ((name str)) -> bool
+  (let ((n (len name)))
+    (and (fx> n 3)
+         (fx<= n 128)
+         (s/ends-with name ".cu")
+         (not (fx= (byte name 0) 45))
+         (not (fx= (byte name 0) 46))
+         (not (s/contains name ".."))
+         (safe-cu-chars-p name 0 n))))
+
 ;; Compiles CUDA C source to sm_80 PTX using nvcc in a scratch directory with optional cuda_runtime.h shim.
 (def- nvcc-compile ((nvcc str) (source str) (filename str) (shim (? str)) (options (list str)))
     -> str (!fs-ro !fs !exec !try)
-  (sh/with-temp-dir "ptx-repro"
-    (lambda (td)
-      (let* ((_w1 (write-file (sh/path-join td filename) source))
-             (_w2 (if (stringp shim) (write-file (sh/path-join td "cuda_runtime.h") shim) 0))
-             (argv (append (list nvcc "-ptx" "-arch=sm_80" "-I.")
-                           (append options (list filename "-o" "out.ptx"))))
-             (ex (sh/exec-in-dir td nil argv "")))
-        (if (not (fx= (at ex 0) 0))
-          (error (cat filename ": " (s/trim (at ex 2))))
-          (read-file (sh/path-join td "out.ptx")))))))
+  (let ((bn (sh/basename filename)))
+    (if (or (not (equal filename bn))
+            (fx= (len bn) 0)
+            (fx= (byte bn 0) 45)
+            (fx= (byte bn 0) 46)
+            (s/contains bn "..")
+            (not (safe-cu-chars-p bn 0 (len bn))))
+      (error (cat "Unsafe nvcc source filename: " filename))
+      (sh/with-temp-dir "ptx-repro"
+        (lambda (td)
+          (let* ((_w1 (write-file (sh/path-join td bn) source))
+                 (_w2 (if (stringp shim) (write-file (sh/path-join td "cuda_runtime.h") shim) 0))
+                 (argv (append (list nvcc "-ptx" "-arch=sm_80" "-I.")
+                               (append options (list bn "-o" "out.ptx"))))
+                 (ex (sh/exec-in-dir td nil argv "")))
+            (if (not (fx= (at ex 0) 0))
+              (error (cat bn ": " (s/trim (at ex 2))))
+              (read-file (sh/path-join td "out.ptx")))))))))
 
 ;; ===========================================================================
 ;; Source Parsing, .version Pinning & Recompilation Recipes
@@ -327,13 +355,17 @@
                  (sym1 (skip-word source sym0 (len source)))
                  (sym-name (sub source sym0 sym1))
                  (hdr-end (string-find source "\n" sym1)))
-            (if (fx< hdr-end 0)
-              (error "Unterminated CUDA C reference header")
-              (let* ((body-start (fx+ hdr-end 1))
-                     (endif-pos (find-line-start-endif source body-start)))
-                (if (fx< endif-pos 0)
-                  (error "Missing #endif for CUDA C reference source block")
-                  (vec filename sym-name (sub source body-start endif-pos)))))))))))
+            (cond
+              ((not (safe-cu-filename-p filename))
+               (error (cat "Unsafe CUDA C reference filename: " filename)))
+              ((fx< hdr-end 0)
+               (error "Unterminated CUDA C reference header"))
+              (t
+               (let* ((body-start (fx+ hdr-end 1))
+                      (endif-pos (find-line-start-endif source body-start)))
+                 (if (fx< endif-pos 0)
+                   (error "Missing #endif for CUDA C reference source block")
+                   (vec filename sym-name (sub source body-start endif-pos))))))))))))
 
 ;; Parses `---- <file>.cu (CUDA C reference source of <SYM>) ----\n...^#endif` from source.
 (def- extract-ref-cu-block ((source str)) -> (tuple str str str)
@@ -400,10 +432,11 @@
            base)))
       ((equal stem "rt_cuda_jagged_attn")
        (let* ((s1 (string-find source "#ifdef RT_CUDA_JAGGED_DEVICE\n" 0))
-              (d0 (fx+ s1 29))
-              (s2 (string-find source "#else /* !RT_CUDA_JAGGED_DEVICE */" d0))
-              (device (sub source d0 s2)))
-         (compile-jagged-groups rexe nlib nvrtc-ver td device nvopts 0 nil)))
+              (d0 (if (fx>= s1 0) (fx+ s1 29) -1))
+              (s2 (if (fx>= d0 0) (string-find source "#else /* !RT_CUDA_JAGGED_DEVICE */" d0) -1)))
+         (if (or (fx< d0 0) (fx< s2 d0))
+           (error "Missing RT_CUDA_JAGGED_DEVICE block in rt_cuda_jagged_attn.h")
+           (compile-jagged-groups rexe nlib nvrtc-ver td (sub source d0 s2) nvopts 0 nil))))
       ((equal stem "rt_cuda_pretrain")
        (let ((opts (list "-arch=compute_80" "-default-device" "-DRT_CUDA_PRETRAIN_DEVICE")))
          (list (cons "RT_CUDA_PRETRAIN_PTX"
@@ -422,12 +455,12 @@
        (if (not (null (lookup-ptx-only "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" (ptx-only-list))))
          (list (cons "RT_CUDA_XFORM_PTX" ""))
          (let* ((b0 (string-find source "// Alien-ML fused Transformer kernel pack (CUDA C reference source" 0))
-                (s0 (string-find source "---- shim cuda_runtime.h ----" b0))
-                (device (sub source b0 s0))
-                (sh0 (fx+ s0 29))
-                (sh1 (string-find source "*/" sh0))
-                (shim (sub source sh0 sh1)))
-           (list (cons "RT_CUDA_XFORM_PTX" (nvcc-compile nbin device "xform_ops.cu" shim (list "-O3")))))))
+                (s0 (if (fx>= b0 0) (string-find source "---- shim cuda_runtime.h ----" b0) -1))
+                (sh0 (if (fx>= s0 0) (fx+ s0 29) -1))
+                (sh1 (if (fx>= sh0 0) (string-find source "*/" sh0) -1)))
+           (if (or (fx< b0 0) (fx< s0 b0) (fx< sh1 sh0))
+             (error "Missing CUDA C reference or shim block in rt_cuda_xform_ops.h")
+             (list (cons "RT_CUDA_XFORM_PTX" (nvcc-compile nbin (sub source b0 s0) "xform_ops.cu" (sub source sh0 sh1) (list "-O3"))))))))
       ((equal stem "rt_cuda_sparse24")
        (list (cons "RT_SP24_PTX"
                    (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-std=c++17" "-DRT_CUDA_SP24_DEVICE")))))
@@ -703,9 +736,12 @@
                                        (emb1 (if do-write
                                                (let ((chg (find-changed-images rem-imgs emb0 nil)))
                                                  (if (pairp chg)
-                                                   (progn
-                                                     (write-file path (rewrite-source-images (read-file path) chg))
-                                                     (alist->map (pc/extract-arrays (pc/preprocess path)) (make-map)))
+                                                   (cond
+                                                     ((sh/symlink-p path)
+                                                      (error (cat "Refusing to overwrite symlinked header: " path)))
+                                                     ((not (sh/write-atomic path (rewrite-source-images (read-file path) chg) nil))
+                                                      (error (cat "Failed to atomically rewrite header: " path)))
+                                                     (t (alist->map (pc/extract-arrays (pc/preprocess path)) (make-map))))
                                                    emb0))
                                                emb0))
                                        (f2 (compare-images-loop fname rem-imgs emb1 f1)))

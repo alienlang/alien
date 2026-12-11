@@ -3489,21 +3489,7 @@ func xaAirOptLoopFactor(_ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
         blocks,
         [nil, nil, nil]
     )
-    if (xaListLen(bids) > 4 ||
-        n > 16 ||
-        nth(0, sum) != nil ||
-        nth(1, sum) != nil ||
-        nth(2, sum) != nil) {
-        return 0
-    } else if !(xaAirOptLoopNoColdP(bids, blocks) != nil) {
-        return 0
-    } else if !(xaAirOptLoopClosedP(bids, lp[0], lp[1], blocks, fx[1]) != nil) {
-        return 0
-    } else if n <= 10 {
-        return 4
-    } else {
-        return 2
-    }
+    return xaWordLoopUnrollFactor(bids, blocks, n, sum, lp, fx)
 }
 
 /// Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
@@ -3525,7 +3511,20 @@ func xaAirOptLoopUnrollCopy(_ cl: Any?, _ nextHn: Any?, _ lp: Any?, _ iv: Any?, 
     let ln = bmap[xaAirBlkName(fx[0][lp[3]])]
     let hb = xaAirOptLoopFindNamed(cl[0], hn)
     let tref = nth((iv[11] != nil ? 2 : 1), xaAirTermArgs(xaAirBlkTerm(hb)))
-    let hb2 = (cu == nil ? xaAirOptLoopWith(hb, xaAirBlkInsts(hb), xaAirOptLoopJump(tref)) : xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu))
+    let hb2 = ({
+        if cu == nil {
+            return xaAirMkBlk(
+                -1,
+                xaAirBlkName(hb),
+                xaWordLoopStripRangeParams(xaAirBlkParams(hb), nil),
+                xaAirBlkInsts(hb),
+                xaAirOptLoopJump(tref),
+                xaAirBlkAttrs(hb)
+            )
+        } else {
+            return xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu)
+        }
+    }())
     let b0 = xaAirOptLoopReplaceNamed(cl[0], hn, hb2, nil)
     let b1 = (cu == nil ? b0 : xaAirOptLoopMoveTick(b0, hn, nth(1, tref)))
     let lb = xaAirOptLoopFindNamed(b1, ln)
@@ -4024,7 +4023,9 @@ func xaAirOptLoopPhases(_ fn: Any?) -> Any? {
     let fx0 = xaAirOptLoopFcx(fn)
     let f0 = (fx0 == nil ? fn : xaAirOptLoopPropFactsFx(fn, fx0))
     let p1 = xaAirOptLoopPhaseC("bce", f0, [:], 0, 6, (f0 == fn ? (fn, fx0) : nil))
-    let f1 = (nth(2, p1) > 0 ? xaAirOptLFnCore(nth(0, p1)) : nth(0, p1))
+    let f1a = (nth(2, p1) > 0 ? xaAirOptLFnCore(nth(0, p1)) : nth(0, p1))
+    let f1b = (nth(2, p1) > 0 ? xaWordLBceSarFn(f1a) : f1a)
+    let f1 = (f1b == f1a ? f1a : xaAirOptLFnCore(f1b))
     let noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec")
     let pv = (noVec != nil ? [f1, nth(1, p1), nth(2, p1)] : xaAirOptLoopVecPhase(f1, nth(1, p1), nth(2, p1), 4))
     let vd = nth(2, pv) > nth(2, p1)
@@ -4057,7 +4058,7 @@ func xaAirOptLoopFn(_ fn: Any?) -> Any? {
         if nth(1, r) == 0 {
             return fn
         } else {
-            return xaAirOptLicmFn(xaAirOptLFnCore(nth(0, r)))
+            return xaWordLoopPostOpt(nth(0, r))
         }
     }
 }

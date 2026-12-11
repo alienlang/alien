@@ -1233,16 +1233,19 @@ private func xaBeWasmMchkXkey(_ bnm: Any?, _ inm: Any?, _ sc: Any?) -> Any? {
     return String(bnm) + bytesByte(0) + String(inm) + bytesByte(0) + String(sc)
 }
 
-/// Record SSA affine index aliases (`l.val.bits`, `l.mov`, `l.add`/`l.sub` with small const) into `aff`.
+/// Record 64-bit SSA affine index aliases (`l.val.bits`, `l.val.from.i64`, `l.mov`, `(tag0)` `l.fix.word`, `l.add`/`l.sub` with small const) into `aff`.
 private func xaBeWasmMchkAffInst(_ ins: Any?, _ aff: Any?) -> Any? {
     let dsts = xaAirInstDsts(ins)
-    if (dsts == nil || pairp(dsts.1)) {
+    if (dsts == nil || pairp(dsts.1) || !(xaBeWasmVlhI64TyP(xaAirVDstType(dsts.0)) != nil)) {
         return aff
     } else {
         let dn = String(xaAirVDstName(dsts.0))
         let op = String(xaAirInstOp(ins))
         let args = xaAirInstArgs(ins)
-        if (op == "l.val.bits" || op == "l.val.from.i64" || op == "l.mov" || op == "l.fix.word") {
+        if (op == "l.val.bits" ||
+            op == "l.val.from.i64" ||
+            op == "l.mov" ||
+            (op == "l.fix.word" && (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != nil)) {
             if (pairp(args) && xaAirVOpTag(args.0) == "var") {
                 let vn = String(xaAirVOpArg1(args.0))
                 let p = aff[vn]
@@ -1746,10 +1749,11 @@ private func xaBeWasmLhScanInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ ng: Any
                 op == "l.memset" ||
                 op == "l.cas" ||
                 op == "l.xchg" ||
-                op == "l.xadd")
+                op == "l.xadd" ||
+                op == "l.hp.set" ||
+                op == "l.hl.set")
             let tr2 = (hasTrap != nil || op == "l.sdiv" || op == "l.srem" || op == "l.udiv" || op == "l.urem")
-            let ds = xaAirInstDsts(ins)
-            let defs2 = (pairp(ds) ? defs.merging([String(xaAirVDstName(ds.0)): true]) { _, new in new } : defs)
+            let defs2 = xaBeWasmLhAddParams(xaAirInstDsts(ins), defs)
             return xaBeWasmLhScanInsts(insts, ii + 1, n, ng, defs2, st2, tr2)
         }
     }
@@ -1807,8 +1811,8 @@ private func xaBeWasmLhScanBlks(_ blks: Any?, _ bi: Any?, _ lh: Any?, _ le: Any?
     }
 }
 
-/// Add block parameter names to defined-in-loop map `defs`.
-private func xaBeWasmLhAddParams(_ ps: Any?, _ defs: Any?) -> Any? {
+/// Add destination/parameter names `ps` to defined-in-loop map `defs`.
+func xaBeWasmLhAddParams(_ ps: Any?, _ defs: Any?) -> Any? {
     if ps == nil {
         return defs
     } else {
@@ -1895,7 +1899,11 @@ private func xaBeWasmLhSar3Inst(_ ins: Any?, _ aff: Any?, _ sar3: Any?) -> Any? 
     } else {
         let ds = xaAirInstDsts(ins)
         let args = xaAirInstArgs(ins)
-        if !(pairp(ds) && pairp(args) && pairp(args.1)) {
+        if !(pairp(ds) &&
+            ds.1 == nil &&
+            xaBeWasmVlhI64TyP(xaAirVDstType(ds.0)) != nil &&
+            pairp(args) &&
+            pairp(args.1)) {
             return sar3
         } else {
             let a0 = nth(0, args)
@@ -2130,7 +2138,7 @@ func xaBeWasmLhMatchIdx(_ inm: Any?, _ sc: Any?, _ offVal: Any?, _ ivNm: Any?, _
 }
 
 /// Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-func xaBeWasmLhCollectChain(_ blks: Any?, _ cur: Any?, _ lh: Any?, _ le: Any?, _ bidx: Any?, _ ivNm: Any?, _ defs: Any?, _ hpm: Any?, _ invMap: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ cands: Any?) -> Any? {
+func xaBeWasmLhCollectChain(_ blks: Any?, _ cur: Any?, _ lh: Any?, _ le: Any?, _ bidx: Any?, _ ivNm: Any?, _ defs: Any?, _ hpm: Any?, _ invMap: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ vpPos: Any?, _ cands: Any?) -> Any? {
     let b = xaAirVBlkAt(blks, cur)
     let insts = xaAirBlkInsts(b)
     let c2 = xaBeWasmLhCollectInsts(
@@ -2146,13 +2154,29 @@ func xaBeWasmLhCollectChain(_ blks: Any?, _ cur: Any?, _ lh: Any?, _ le: Any?, _
         valtbl,
         aff,
         sar3,
+        vpPos,
         cands
     )
     let tm = xaAirBlkTerm(b)
     if (tm != nil && String(xaAirTermOp(tm)) == "jump") {
         let nxt = bidx[String(xaAirVOpArg1(nth(0, xaAirTermArgs(tm))))]
         if (nxt != nil && nxt > cur && nxt <= le) {
-            return xaBeWasmLhCollectChain(blks, nxt, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2)
+            return xaBeWasmLhCollectChain(
+                blks,
+                nxt,
+                lh,
+                le,
+                bidx,
+                ivNm,
+                defs,
+                hpm,
+                invMap,
+                valtbl,
+                aff,
+                sar3,
+                vpPos,
+                c2
+            )
         } else {
             return c2
         }
@@ -2162,7 +2186,7 @@ func xaBeWasmLhCollectChain(_ blks: Any?, _ cur: Any?, _ lh: Any?, _ le: Any?, _
 }
 
 /// Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
-func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ isBody: Any?, _ ivNm: Any?, _ defs: Any?, _ hpm: Any?, _ invMap: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ cands: Any?) -> Any? {
+func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ isBody: Any?, _ ivNm: Any?, _ defs: Any?, _ hpm: Any?, _ invMap: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ vpPos: Any?, _ cands: Any?) -> Any? {
     if ii >= n {
         return cands
     } else {
@@ -2182,6 +2206,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 cands
             )
             if vc != nil {
@@ -2198,6 +2223,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                     valtbl,
                     aff,
                     sar3,
+                    vpPos,
                     vc
                 )
             } else {
@@ -2214,6 +2240,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                     valtbl,
                     aff,
                     sar3,
+                    vpPos,
                     cands
                 )
             }
@@ -2231,6 +2258,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 cands
             )
         } else {
@@ -2268,6 +2296,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                     valtbl,
                     aff,
                     sar3,
+                    vpPos,
                     cands
                 )
             } else {
@@ -2311,6 +2340,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                         valtbl,
                         aff,
                         sar3,
+                        vpPos,
                         cands.merging([ck: ent]) { _, new in new }
                     )
                 } else {
@@ -2327,6 +2357,7 @@ func xaBeWasmLhCollectInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?, _ 
                         valtbl,
                         aff,
                         sar3,
+                        vpPos,
                         cands
                     )
                 }
@@ -2345,7 +2376,7 @@ func xaBeWasmLhMarkSkip(_ ks: Any?, _ skip: Any?) -> Any? {
 }
 
 /// Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
-private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: Any?, _ bidx: Any?, _ ng: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ skip: Any?, _ vpSkip: Any?, _ lhoist: Any?, _ ghoist: Any?) -> Any? {
+private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: Any?, _ bidx: Any?, _ ng: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ vpPos: Any?, _ skip: Any?, _ vpSkip: Any?, _ lhoist: Any?, _ ghoist: Any?) -> Any? {
     let hb = xaAirVBlkAt(blks, lh)
     let tm = xaAirBlkTerm(hb)
     let unch = [skip, vpSkip, lhoist, ghoist]
@@ -2389,7 +2420,7 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                 let hps = xaAirBlkParams(hb)
                 let ivNm = ((ivAp != nil && ivAp.1 == 0) ? ivAp.0 : nil)
                 let ivPi = (ivNm == nil ? -1 : xaBeWasmLhParamIdx(hps, ivNm, 0))
-                if ivPi < 0 {
+                if (ivPi < 0 || !(xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps))) != nil)) {
                     return unch
                 } else {
                     let sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, [:], nil, nil, nil, 0)
@@ -2428,6 +2459,7 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                                     (leP != nil ? xaAirVOpArg1(limNorm) >= -34359738368 : xaAirVOpArg1(limNorm) > -34359738368) &&
                                     xaAirVOpArg1(limNorm) <= 34359738368) ||
                                 (xaAirVOpTag(limNorm) == "var" &&
+                                    xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl)) != nil &&
                                     xaBeWasmLhInvP(String(xaAirVOpArg1(limNorm)), defs, hpm, invMap) != nil)))
                         if !(limOk != nil) {
                             return unch
@@ -2454,6 +2486,7 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
                                 valtbl,
                                 aff,
                                 sar3,
+                                vpPos,
                                 skip,
                                 vpSkip,
                                 lhoist,
@@ -2468,7 +2501,7 @@ private func xaBeWasmLhOneLoop(_ blks: Any?, _ lh: Any?, _ le: Any?, _ allHs: An
 }
 
 /// Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
-private func xaBeWasmLhAllLoops(_ hs: Any?, _ allHs: Any?, _ blks: Any?, _ lend: Any?, _ bidx: Any?, _ ng: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ skip: Any?, _ vpSkip: Any?, _ lhoist: Any?, _ ghoist: Any?) -> Any? {
+private func xaBeWasmLhAllLoops(_ hs: Any?, _ allHs: Any?, _ blks: Any?, _ lend: Any?, _ bidx: Any?, _ ng: Any?, _ valtbl: Any?, _ aff: Any?, _ sar3: Any?, _ vpPos: Any?, _ skip: Any?, _ vpSkip: Any?, _ lhoist: Any?, _ ghoist: Any?) -> Any? {
     if hs == nil {
         return [skip, vpSkip, lhoist, ghoist]
     } else {
@@ -2483,6 +2516,7 @@ private func xaBeWasmLhAllLoops(_ hs: Any?, _ allHs: Any?, _ blks: Any?, _ lend:
             valtbl,
             aff,
             sar3,
+            vpPos,
             skip,
             vpSkip,
             lhoist,
@@ -2498,6 +2532,7 @@ private func xaBeWasmLhAllLoops(_ hs: Any?, _ allHs: Any?, _ blks: Any?, _ lend:
             valtbl,
             aff,
             sar3,
+            vpPos,
             nth(0, r),
             nth(1, r),
             nth(2, r),
@@ -2643,7 +2678,7 @@ private func xaBeWasmLhoistEmitList(_ hlst: Any?, _ fx_2: Any?, _ mc: Any?, _ ac
 }
 
 /// Build `(cons skip-chk span-chk)` bounds-check plan (with affine index coalescing and loop hoisting) for a function.
-func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ ng: Any?, _ valtbl: Any?) -> Any? {
+func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ ng: Any?, _ valtbl: Any?, _ vpPos: Any?) -> Any? {
     let preds = xaBeWasmSsyncPreds(infos, 0, nb, [:])
     let lend = (scfg == nil ? [:] : nth(1, scfg))
     let lhs = ((scfg == nil || Int64(lend.count) == 0) ? nil : mapKeys(lend))
@@ -2663,6 +2698,7 @@ func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ n
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 [:],
                 [:],
                 [:],

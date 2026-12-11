@@ -2,6 +2,7 @@
 (import sjson :as json)
 (import regex :as rx)
 (import crypto :as crypto)
+(import base64 :as b64)
 (import deflate :as zip)
 (import zstd :as zstd)
 (import lz4 :as lz4)
@@ -35,32 +36,35 @@
 
 ;; Check the decoded bytes and return the canonical encoded payload.
 (def- base64-roundtrip ((input str)) -> str
-  (let ((encoded (crypto/base64-encode input)))
-    (if (equal input (require-ok (crypto/base64-decode encoded))) encoded (error "base64 roundtrip mismatch"))))
+  (let ((encoded (b64/base64-encode input)))
+    (if (equal input (require-ok (b64/base64-decode encoded))) encoded (error "base64 roundtrip mismatch"))))
 
-;; Pack a row unambiguously, including fields with commas and newlines.
-(def- csv-cells ((row (vec str)) (j i64) (out !strbuf)) -> !strbuf
-  (if (= j (len row)) (strbuf-push-byte! out 30)
-      (csv-cells row (+ j 1) (strbuf-push-byte! (strbuf-push-str! out (at row j)) 31))))
-
-;; Only sample rows during timing, but retain and fully verify every parsed row in verify mode.
-(def- csv-rows ((rows (vec (vec str))) (i i64) (step i64) (out !strbuf)) -> str
-  (if (>= i (len rows)) (strbuf-to-str out)
-      (csv-rows rows (+ i step) step (csv-cells (at rows i) 0 out))))
+;; Sample rows from a flat materialized CsvFlat table (or retain every materialized row in verify mode).
+(def- csv-flat-rows ((data str) (offs i32-vec) (nrows i64) (i i64) (step i64) (out !strbuf)) -> str
+  (if (>= i nrows) (strbuf-to-str out)
+      (csv-flat-rows data offs nrows (+ i step) step
+        (strbuf-push-slice! out data (i32-vec-ref offs i) (i32-vec-ref offs (+ i 1))))))
 
 ;; Prefix the row count so omission of an unsampled row is visible even during timing.
 (def- csv-parse ((input str) (verify bool)) -> str
-  (let* ((rows (require-ok (csv/csv-parse input)))
-         ((out !strbuf) (strbuf-push-str! (strbuf-new (if verify (len input) 65536)) (cat (str (len rows)) "\n"))))
-    (csv-rows rows 0 (if verify 1 128) out)))
+  (let* ((flat (require-ok (csv/csv-parse-flat input)))
+         (nrows (csv/csvflat-nrows flat))
+         (data (csv/csvflat-data flat))
+         (hdr (cat (str nrows) "\n")))
+    (if verify (cat hdr data)
+        (csv-flat-rows data (csv/csvflat-row-offs flat) nrows 0 128
+          (strbuf-push-str! (strbuf-new 65536) hdr)))))
 
 ;; Consume a single base/reference pair at a time and retain the resolved URLs.
 (def- url-lines ((s str) (i i64) (out !strbuf)) -> str
   (if (= i (len s)) (strbuf-to-str out)
-      (let* ((sep (string-find s "\t" i))
-             (end (string-find s "\n" (+ sep 1)))
-             (url (require-ok (uri/uri-resolve (sub s i sep) (sub s (+ sep 1) end)))))
-        (url-lines s (+ end 1) (strbuf-push-byte! (strbuf-push-str! out url) 10)))))
+      (let* ((sep (bytes-find-byte s i 9))
+             (end (bytes-find-byte s (+ sep 1) 10))
+             (n0 (strbuf-len out))
+             ((out !strbuf) (uri/uri-resolve-span-into! s i sep s (+ sep 1) end out)))
+        (if (> (strbuf-len out) n0)
+          (url-lines s (+ end 1) (strbuf-push-byte! out 10))
+          (error (format-sexp (uri/uri-resolve (sub s i sep) (sub s (+ sep 1) end))))))))
 
 ;; Append one byte per grapheme cluster (its length in bytes; every fixture cluster is shorter than 256 bytes).
 (def- cluster-lengths ((bounds (list i64)) (out !strbuf)) -> str

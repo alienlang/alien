@@ -16,7 +16,7 @@ typedef struct {
     AmViewKind kind;
     uint32_t parent_id, children[AM_MOCK_MAX_CHILDREN], child_count;
     int32_t x_q4,y_q4,w_q4,h_q4;
-    int32_t props[AM_PROP_SHEET_DETENT + 1U];
+    int32_t props[AM_PROP_FOCUSED + 1U];
     /* Legacy counter-smoke aliases retained for source compatibility. */
     int32_t bg_rgba, fg_rgba, font_size_q4, enabled;
     uint8_t text[AM_MOCK_MAX_TEXT], placeholder[AM_MOCK_MAX_TEXT];

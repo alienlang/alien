@@ -2020,6 +2020,50 @@
           (and (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out vr1)) 0)
                (equal (ht/dev-outcome-token (nvme/nvmefsiores-out vr2)) "ERR_STATE"))))))
 
+;; Regression test: retiring a queue clears its active FLUSH and in-flight erase verify-READ so a healthy sibling
+;; queue is never wedged, and extreme 61-bit PRP list IOVAs fail closed without signed fixnum wraparound.
+(def- test-nvme-retire-and-prp-wrap-regressions () -> (list (pair str bool))
+  (let* ((c14 (sim/sim-nvme-ctrl-v14))
+         (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (fs0 (nvme/nvme-fs-init q14 1 10 1001 2002))
+         (fs-rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
+         ((al1 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue (nvme/nvme-q-alloc-init) fs-rw 1 8))
+         (fs1 (nvme/nvme-q-alloc-state al1)) (q1 (nvme/nvme-q-alloc-queue al1))
+         ((al2 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue al1 fs1 2 8))
+         (fs2 (nvme/nvme-q-alloc-state al2)) (q2 (nvme/nvme-q-alloc-queue al2))
+         (pl8 (mk-plan q14 65536 8)) (c-ff (sim/sim-nvme-write-dma c14 65536 (sim/sim-fill-bytes 4096 255)))
+         ;; Erase block 0 to ERASE-PH-FF-DURABLE on q1, then submit verify-READ on q1 and retire q1 before CQE.
+         (bg (nvme/nvme-fs-begin-erase fs2 0)) (et (nvme/nvmefsres-val bg))
+         (sub (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q1 0 et t 0 pl8 t (sim/simnvmectrl-dma-mem c-ff)))
+         (ewid (at (nvme/nvmefsiores-val sub) 0)) (q1a (nvme/nvmefsiores-q sub))
+         (io-w (sim/sim-nvme-submit-sqe c-ff 1 (nvme/nvmequeuestate-sq-tail q1a) 1 (nvme/nvmefsiores-sqe sub) nil))
+         (mr-w (nvme/nvme-q-match-cqe q1a (match (nvme/nvme-decode-cqe (sim/simnvmeiores-cqe io-w))
+                                            ((res/Ok x) x) ((res/Err _) (nvme/make-nvmecqe 0 0 0 0 0 1)))))
+         (cw (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state sub) ewid 10 (nvme/nvmematchres-proof mr-w) nil nil))
+         (vr1 (nvme/nvme-fs-erase-submit-verify-read (nvme/nvmefsres-state cw) (nvme/nvmematchres-q mr-w) 0 pl8))
+         ;; Also submit an active FLUSH on q1 before retiring q1.
+         (fl1 (nvme/nvme-fs-flush-submit (nvme/nvmefsiores-state vr1) (nvme/nvmefsiores-q vr1) ewid))
+         (q1-ret (nvme/nvme-q-mark-iommu-barrier
+                   (nvme/nvme-q-mark-cq-deleted
+                     (nvme/nvme-q-mark-sq-deleted
+                       (nvme/nvme-q-mark-workers-stopped (nvme/nvmefsiores-q fl1))))))
+         (rr (nvme/nvme-fs-retire-queue (nvme/nvmefsiores-state fl1) q1-ret))
+         (fs-after (nvme/nvmefsres-state rr))
+         ;; Sibling q2 can cleanly submit BOTH a new FLUSH and the verify-READ for block 0!
+         (fl2 (nvme/nvme-fs-flush-submit fs-after q2 ewid))
+         (vr2 (nvme/nvme-fs-erase-submit-verify-read (nvme/nvmefsiores-state fl2) (nvme/nvmefsiores-q fl2) 0 pl8))
+         ;; Extreme 61-bit signed fixnum prp-list-iova near 2^60 - 1 MUST fail closed with ERR_ARG (no fx+ wrap).
+         (hi-prp (nvme/nvme-build-prp 65536 16384 65536 4194304 1152921504606842880 65536)))
+    (list
+      (ck "nvme-retire-queue-clears-dead-active-flush-and-verify-read"
+          (and (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out fl1)) 0)
+               (fx= (ht/dev-outcome-tag (nvme/nvmefsres-out rr)) 0)
+               (match (nvme/nvmefsstate-active-flush fs-after) ((res/None) t) (_ nil))
+               (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out fl2)) 0)
+               (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out vr2)) 0)))
+      (ck "nvme-build-prp-high-61bit-prp-list-iova-no-wrap"
+          (match hi-prp ((res/Err e) (equal e "ERR_ARG")) (_ nil))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 10. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -2037,10 +2081,11 @@
                      (ck "affine-nvme-queue-alloc-double-use-statically-rejected"
                          (check-nvme-q-alloc-affine-refused)))))
          (s9 (section "nvme-prp-init-verify-regressions" (test-nvme-prp-init-verify-regressions)))
+         (s10 (section "nvme-retire-and-prp-wrap-regressions" (test-nvme-retire-and-prp-wrap-regressions)))
          (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0)
-                (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (at s9 0))))))))))
+                (fx+ (at s5 0) (fx+ (at s6 0) (fx+ (at s7 0) (fx+ (at s8 0) (fx+ (at s9 0) (at s10 0)))))))))))
          (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1)
-                  (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (at s9 1)))))))))))
+                  (fx+ (at s5 1) (fx+ (at s6 1) (fx+ (at s7 1) (fx+ (at s8 1) (fx+ (at s9 1) (at s10 1))))))))))))
     (vec tot fails)))
 
 ;; ---------------------------------------------------------------------------

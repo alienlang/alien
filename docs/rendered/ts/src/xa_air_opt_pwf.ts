@@ -4563,7 +4563,7 @@ function xaAirOptKdCallerConsts(insts: readonly unknown[], i: bigint, n: bigint,
     })() : (((al_equal(op, "l.val.bits") || al_equal(op, "h.refine")) &&
       pairp(args) &&
       al_eq(xaAirVOpTag(head(args)), sym("var")) &&
-      cm.has(xaAirVOpArg1(head(args)))) ? mapPut(cm, dn, (cm.get(xaAirVOpArg1(head(args))) ?? null)) : cm))))));
+      cm.has(xaAirVOpArg1(head(args)))) ? mapPut(cm, dn, (cm.get(xaAirVOpArg1(head(args))) ?? null)) : (al_equal(op, "call.rt") ? xaWordKdCallerU64Const(dn, args, cm) : cm)))))));
     return xaAirOptKdCallerConsts(insts, al_wrap((i + 1n)), n, ncm);
   }
 }

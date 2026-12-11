@@ -373,8 +373,7 @@
   (def dec-fix ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64)) -> (r/Result Dec str)
     (cond
       ((int-zero-p c) (r/Ok (make-dec sign 0 (zero-exp ctx e) 1)))
-      ((and (fx<= nd (decctx-prec ctx)) (fx<= (decctx-prec ctx) 1073741824) (fx= (decctx-clamp ctx) 0)
-            (exp-fx-p e) (fixnump (decctx-emin ctx)) (fixnump (decctx-emax ctx))
+      ((and (fx<= nd (decctx-prec ctx)) (ctx-fx-p ctx) (fx= (decctx-clamp ctx) 0) (exp-fx-p e)
             (let ((efx (ix e)))
               (and (fx>= efx (etiny-fx ctx)) (fx<= (fx+ efx (fx- nd 1)) (ix (decctx-emax ctx))))))
        (r/Ok (make-dec sign c e nd)))
@@ -790,7 +789,10 @@
            (shift (fx+ (fx- nb na) (fx+ (decctx-prec ctx) 1)))
            (ea (dec-ex a)) (eb (dec-ex b))
            (ideal (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx- (ix ea) (ix eb)) (- ea eb)))
-           (e (if (exp-safe-p ideal) (fx- (ix ideal) shift) (- ideal shift))))
+           (e (if (and (exp-safe-p ideal) (fx<= (decctx-prec ctx) 1073741824)
+                       (fx>= shift -1073741824) (fx<= shift 1073741824))
+                (fx- (ix ideal) shift)
+                (- ideal shift))))
       (if (and (fx>= shift 0) (fixnump ca) (fixnump cb) (fx<= (fx+ na shift) 18))
         (let* ((num (fx* ca (p10fix shift))) (q (fx/ num cb)) (rem (fx- num (fx* q cb))))
           (if (fx= rem 0)
@@ -1025,10 +1027,12 @@
       (let* ((h (pow2 (fxshr k 1))) (sq (* h h)))
         (if (fx= (fxand k 1) 1) (* sq 2) sq))))
 
-  ;; Fixnum 5^k for 0 <= k <= 25 via binary exponentiation.
+  ;; Fixnum 5^k for 0 <= k <= 25 via binary exponentiation (stops at k=1 to avoid squaring 5^16 > 2^60).
   (def- pow5-fix ((k i64) (base i64) (acc i64)) -> i64
-    (if (fx<= k 0) acc
-      (pow5-fix (fxshr k 1) (fx* base base) (if (fx= (fxand k 1) 1) (fx* acc base) acc))))
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= k 1) (fx* acc base))
+      (t (pow5-fix (fxshr k 1) (fx* base base) (if (fx= (fxand k 1) 1) (fx* acc base) acc)))))
 
   ;; 5^k by squaring (fixnum fast path for k <= 25).
   (def- pow5 ((k i64)) -> int

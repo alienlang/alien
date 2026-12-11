@@ -1053,12 +1053,12 @@ private func xaAirM4bAnyFullRtUntilP(_ cur: Any?, _ stop: Any?) -> Any? {
 
 /// Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 /// collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
-private func xaAirM4bParFusedLowerLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ bcloTbl: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ acc: Any?) -> Any? {
+private func xaAirM4bParFusedLowerLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ bcloTbl: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ kdCtx: Any?, _ acc: Any?) -> Any? {
     if hfuncs == nil {
         return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc]
     } else {
         let afn1 = xaAirOptHFnDk(hfuncs.0, dataKinds)
-        let afn2 = xaAirH2lFnWithData(afn1, dataKinds)
+        let afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
         let afn3 = xaAirOptLFn(afn2)
         let afn4 = (pctx == nil ? afn3 : xaAirAttachProfFidOne(afn3, pctx.0, pctx.1))
         let blks = xaAirFnBlocks(afn3)
@@ -1082,6 +1082,7 @@ private func xaAirM4bParFusedLowerLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ bclo
             rr.0,
             rr.1,
             pctx,
+            kdCtx,
             (afn4, acc)
         )
     }
@@ -1133,12 +1134,12 @@ private func xaAirM4bParFusedBeLoop(_ lfuncs: Any?, _ fnLblMap: Any?, _ dataMap:
 
 /// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 /// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
-private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ nhrCtx: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?) -> Any? {
+private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ nhrCtx: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ kdCtx: Any?) -> Any? {
     if hfuncs == nil {
         return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc]
     } else {
         let afn1 = xaAirOptHFnDk(hfuncs.0, dataKinds)
-        let afn2 = xaAirH2lFnWithData(afn1, dataKinds)
+        let afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
         let afn3 = xaAirOptLFn(afn2)
         let afn4 = (pctx == nil ? afn3 : xaAirAttachProfFidOne(afn3, pctx.0, pctx.1))
         let blks = xaAirFnBlocks(afn3)
@@ -1181,7 +1182,8 @@ private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnL
                 nbAcc,
                 rr.0,
                 rr.1,
-                pctx
+                pctx,
+                kdCtx
             )
         }
     }
@@ -1189,7 +1191,7 @@ private func xaAirM4bParFusedStreamLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnL
 
 /// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 /// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-func xaAirM4bParFusedChunkLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?) -> Any? {
+func xaAirM4bParFusedChunkLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ bcloTbl: Any?, _ mod: Any?, _ sst: Any?, _ sdefs: Any?, _ target: Any?, _ jitP: Any?, _ bcloSeen: Any?, _ bcloAcc: Any?, _ rtSeen: Any?, _ rtAcc: Any?, _ pctx: Any?, _ kdCtx: Any?) -> Any? {
     if xaListLen(hfuncs) > 32 {
         return xaAirM4bParFusedStreamLoop(
             hfuncs,
@@ -1207,7 +1209,8 @@ func xaAirM4bParFusedChunkLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: An
             bcloAcc,
             rtSeen,
             rtAcc,
-            pctx
+            pctx,
+            kdCtx
         )
     } else {
         let lr = xaAirM4bParFusedLowerLoop(
@@ -1220,6 +1223,7 @@ func xaAirM4bParFusedChunkLoop(_ hfuncs: Any?, _ dataKinds: Any?, _ fnLblMap: An
             rtSeen,
             rtAcc,
             pctx,
+            kdCtx,
             nil
         )
         let lfuncs = nth(0, lr)
@@ -2614,7 +2618,8 @@ func xaAirM4bParFusedChunk(_ task: Any?) -> Any? {
             nil,
             [:],
             nil,
-            pctx
+            pctx,
+            nil
         )
         let mf = nth(0, res)
         let csst = nth(1, res)
@@ -3497,6 +3502,7 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
     let wt2 = wopts.1.1
     let hoistBclo = (pairp(wt2) ? wt2.0 : nil)
     let hoistTgt = ((pairp(wt2) && pairp(wt2.1)) ? wt2.1.0 : nil)
+    let kdCtx = ((pairp(wt2) && pairp(wt2.1) && pairp(cddr(wt2))) ? cddr(wt2).0 : nil)
     let m0 = xaCmodUpd(
         cmodw,
         _code,
@@ -3546,7 +3552,8 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
         nil,
         [:],
         nil,
-        pctx
+        pctx,
+        kdCtx
     )
     let mf = nth(0, res)
     let csst = nth(1, res)
@@ -3958,6 +3965,7 @@ func xaAirM4bFinishHmodPar(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _ hfuncs:
     let dataMap = xaAirBuildDataMapLoop(modData, [:])
     let wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, [:]))
     let dataKinds = wcr.1
+    let kdCtx = xaAirOptKdCollectSeeds(wcr.0, modData)
     let cmodp = xaAirPreinternDataLoop(modData, cmod0b)
     let fSp = xaAirSplitTopFn(wcr.0, topFn, xaCmodXcmfuns(cmodp), nil, nil)
     let uHfns = fSp.0
@@ -3974,7 +3982,7 @@ func xaAirM4bFinishHmodPar(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _ hfuncs:
     let uChunks = xaAirLptPartition(uWeighted, nchunks)
     let kUser = xaListLen(uChunks)
     let target = xaAirRaTargetX64()
-    let wopts = [preJitP, prof, bcloTbl, target]
+    let wopts = [preJitP, prof, bcloTbl, target, kdCtx]
     if preJitP != nil {
         let uTasks = xaAirM4bMkHfnTasks(
             uChunks,
@@ -4253,7 +4261,7 @@ func xaAirM4bO2InlinePick(_ cmod: Any?, _ plan0: Any?, _ topFn: Any?) -> Any? {
     let defs = nth(1, sr.1)
     let pureClo = xaAirLCmodPureCloP(cmod, true)
     let hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
-    let fns = hd.0
+    let fns = xaAirLTagModLocals(hd.0, cmod, topFn, nil)
     let data = hd.1
     let kinds = xaAirOptHInlineBuildDataKinds(data, [:])
     let ct = xaAirM4bInlineFinalCands(

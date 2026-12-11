@@ -4,8 +4,8 @@
 ;;; via pipelined AF_UNIX writes/reads, with:
 ;;;   * direct GPU-repacked TP4-sliced AutoAWQ checkpoint loading (AWQ_LOAD_SAFETENSORS_AWQ_SLICED)
 ;;;   * unified ragged paged attention (SV_PREP + SV_ROPE_KV + SV_ATTN, cb=64 coarse KV chunks)
-;;;   * bucketed whole-step CUDA Graphs (T = 1..48 mixed + 1..32 pure-decode) & SHM DMA EXT_MULTI (T = 64..2048)
-;;;     with 1 MiB host two-shot / AVX-512 SHM DMA AllReduce, zero-bubble mb=2 overlap, and 2 KiB sharded argmax.
+;;;   * bucketed whole-step CUDA Graphs (T = 1..32 mixed + 1..16 pure-decode) & 1-RPC SHM DMA EXT_MULTI
+;;;     (T = 20..32 pure-decode, T = 48..64 W4 mixed, T = 80..2048 BF16 prefill) with mb=2 overlap & 2 KiB argmax.
 
 (module ml.tp4_awq_engine
   (import str :as s)
@@ -20,10 +20,11 @@
           tp4-load-bf16-all! tp4-load-lm-head-tp4! tp4-alloc-kv-pools! tp4-alloc-meta-half!
           tp4-alloc-ov4! tp4-free-ov4! tp4-emit-ov-ar! tp4-emit-wait0! tp4-emit-sv-prep!
           tp4-emit-head-half! tp4-init-bt-rows! tp4-alloc-dec-bufs! tp4-warm-paged-decode!
-          tp4-prep-lm-lt! tp4-free-graphs4! tp4-read-toks0! tp4-pure-decode-p tp4-segs-ntoks
+          tp4-prep-lm-lt! tp4-free-graphs4! tp4-read-toks0! tp4-read-toks0-pair! tp4-pure-decode-p tp4-segs-ntoks
           tp4-dec-q-for
-          tp4-batch-empty tp4-batch-add4 tp4-batch-compile tp4-batch-run!
-          tp4-sv-prep-cmd tp4-head-batch-add tp4-dma-warmup! tp4-upload-dec-half! tp4-upload-meta-half!)
+          tp4-batch-empty tp4-batch-add4 tp4-batch-compile tp4-batch-run! tp4-batch-dma-ar-add
+          tp4-sv-prep-cmd tp4-head-batch-add tp4-head-rr-list tp4-run-head-map!
+          tp4-dma-warmup! tp4-upload-dec-half! tp4-upload-dec-pair! tp4-upload-meta-half! tp4-upload-meta-pair!)
 
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers & wire formatting
@@ -91,17 +92,24 @@
 
   ;; Canonical supported token buckets up to 2048 (every bucket >= 12 is even for mb=2 half splitting).
   (def- all-buckets () -> (list i64)
-    (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048))
+    (list 1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048))
 
-  ;; Validates engine tmax is within supported bucket range [1, 2048].
+  ;; True iff x is an exact member of integer list xs.
+  (def- in-i64-list-p ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (in-i64-list-p x (cdr xs)))))
+
+  ;; Validates engine tmax is an exact supported token bucket in [1, 2048].
   (def tp4-validate-tmax! ((tmax i64)) -> i64
-    (if (or (fx<= tmax 0) (fx> tmax 2048))
-      (error (cat "tp4_awq_engine: tmax must be in [1, 2048], got " (str tmax)))
-      tmax))
+    (if (in-i64-list-p tmax (all-buckets))
+      tmax
+      (error (cat "tp4_awq_engine: tmax must be a supported bucket ("
+                  (csv (all-buckets)) "), got " (str tmax)))))
 
   ;; Smallest supported canonical bucket >= tmax so any valid tmax in [1, 2048] has full step coverage.
   (def tp4-ceil-bucket ((tmax i64)) -> i64
-    (tp4-bucket-of (all-buckets) (tp4-validate-tmax! tmax)))
+    (if (or (fx<= tmax 0) (fx> tmax 2048))
+      (error (cat "tp4_awq_engine: tmax must be in [1, 2048], got " (str tmax)))
+      (tp4-bucket-of (all-buckets) tmax)))
 
   ;; Padded token buckets captured as CUDA Graphs / pre-compiled EXT_MULTI batches (covering 1..tmax).
   (def tp4-buckets ((tmax i64)) -> (list i64)
@@ -786,7 +794,7 @@
                (ov (get e 'ov))
                (dq0 (if dec-p (dec-q-for e hb 0) nil))
                (dq1 (if dec-p (dec-q-for e hb 1) nil))
-               (use-dense (and (not dec-p) (fx>= tt 64) (not (null (get e 'dense))))))
+               (use-dense (and (not dec-p) (fx>= tt 80) (not (null (get e 'dense))))))
           (emit-sv-prep! ss e (get e 'mh0) hb rr mt)
           (emit-sv-prep! ss e (get e 'mh1) hb rr mt)
           (rpc-each! ss (cmds4 r
@@ -832,16 +840,29 @@
                    (nth r (nth 2 dq)) (nth r (nth 3 dq)) rows hq hkv hd 16 (get e 'mbps) sc))) 60000)
         (warm-paged-decode! ss e (cdr rs)))))
 
-  ;; Prepares cuBLASLt LM head plans for all unique rr sizes before capture.
-  (def- prep-lm-lt! ((ss (list rt/RtSession)) (e any) (bs (list i64))) -> bool (!io !net !try)
-    (if (null bs) t
-      (let* ((tb (car bs))
-             (rr (imin (if (fx< tb 12) tb (fx/ tb 2)) (get e 'rmax)))
+  ;; Prepares cuBLASLt LM head plans for explicit row counts rs before capture/DMA execution.
+  (def- prep-lm-lt-rrs! ((ss (list rt/RtSession)) (e any) (rs (list i64))) -> bool (!io !net !try)
+    (if (null rs) t
+      (let* ((rr (car rs))
              (c (get e 'cfg)) (vl (fx/ (get c 'vocab) 4)) (d (get c 'dim)))
         (rpc-each! ss (cmds4 r
           (j (list "LT_GEMM_PREPARE" "none" (nth r (get e 'xl)) (nth r (get (get e 'model) 'lm))
                    (nth r (get e 'local-logits)) rr vl d 0 1 0 0))) 60000)
-        (prep-lm-lt! ss e (cdr bs)))))
+        (prep-lm-lt-rrs! ss e (cdr rs)))))
+
+  ;; Prepares cuBLASLt LM head plans for all unique rr sizes across buckets bs and bucketed head sizes.
+  (def- prep-lm-lt! ((ss (list rt/RtSession)) (e any) (bs (list i64))) -> bool (!io !net !try)
+    (let* ((rmax (get e 'rmax))
+           (base (filter-le (list 1 2 4 6 8 10 12 14 16 24 32 40 48 56 64) rmax nil))
+           (extra (if (in-i64-list-p rmax base) base (append base (list rmax)))))
+      (prep-lm-lt-rrs! ss e (collect-rrs bs rmax extra))))
+
+  ;; Appends any bucket half-rr not already in acc.
+  (def- collect-rrs ((bs (list i64)) (rmax i64) (acc (list i64))) -> (list i64)
+    (if (null bs) acc
+      (let* ((tb (car bs))
+             (rr (imin (if (fx< tb 12) tb (fx/ tb 2)) rmax)))
+        (collect-rrs (cdr bs) rmax (if (in-i64-list-p rr acc) acc (append acc (list rr)))))))
 
   ;; Captures one whole-step CUDA Graph per bucket in bs into key ('graphs or 'dec-graphs).
   (def- capture-buckets! ((ss (list rt/RtSession)) (e any) (bs (list i64)) (seq i64) (dec-p bool) (gs any))
@@ -951,16 +972,29 @@
         (j (list "AWQ_W4_GEMM" (nth r xh) (nth r pk) (nth r sc) (nth r zr)
                  0 0 (nth r oh) (nth r (get e 'ws)) (nth r (get e 'sem)) (nth r (get e 'xgsum)) m n k 0))))))
 
-  ;; Appends one non-blocking SHM_DMA_AR_ASYNC op onto batch accumulator acc.
-  (def- batch-dma-ar-add ((acc (list (list str))) (h (list i64)) (n i64)
-                         (wev (list i64)) (dev (list i64))) -> (list (list str))
-    (let ((a1 (tp4-batch-add4 acc (cmds4 r (cat "EVENT_RECORD " (str (nth r wev)) " 0")))))
-      (tp4-batch-add4 a1 (cmds4 r
-        (j (list "SHM_DMA_AR_ASYNC" 0 (nth r h) (nth r h) "sum" (nth r wev) (nth r dev) 0 n))))))
+  ;; Returns sorted compact LM-head row buckets up to max-rr so mixed steps skip wasted 64-row GEMMs.
+  (def tp4-head-rr-list ((max-rr i64)) -> (list i64)
+    (let ((base (filter-le (list 1 16 32 64) max-rr nil)))
+      (if (in-i64-list-p max-rr base) base (append base (list max-rr)))))
 
-  ;; Appends one Llama-3 attention half onto batch accumulator acc.
+  ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows.
+  (def tp4-run-head-map! ((ss (list rt/RtSession)) (hmap any) (rrs (list i64)) (nl i64)) -> bool (!io !net !try)
+    (if (fx<= nl 0) t
+      (let ((rb (tp4-bucket-of rrs nl)))
+        (tp4-batch-run! ss (get hmap rb)))))
+
+  ;; Appends one non-blocking SHM_DMA_AR_ASYNC op onto acc, padding < 256 KiB slices up to 256 KiB
+  ;; when proj capacity cap permits so small decode/mixed halves stay on AVX-512 full-duplex DMA.
+  (def tp4-batch-dma-ar-add ((acc (list (list str))) (h (list i64)) (n i64) (cap i64)
+                             (wev (list i64)) (dev (list i64))) -> (list (list str))
+    (let* ((np (if (fx>= cap 131072) (imax n 131072) n))
+           (a1 (tp4-batch-add4 acc (cmds4 r (cat "EVENT_RECORD " (str (nth r wev)) " 0")))))
+      (tp4-batch-add4 a1 (cmds4 r
+        (j (list "SHM_DMA_AR_ASYNC" 0 (nth r h) (nth r h) "sum" (nth r wev) (nth r dev) 0 np))))))
+
+  ;; Appends one Llama-3 attention half (SV_ATTN or PAGED_ATTN_DECODE when dec-q non-nil) onto batch acc.
   (def- batch-attn-add ((acc (list (list str))) (e any) (mh any) (ah any) (ly any) (dw any)
-                        (kc (list i64)) (vc (list i64)) (rows i64) (mt i64) (first-p bool))
+                        (kc (list i64)) (vc (list i64)) (rows i64) (mt i64) (first-p bool) (dec-q any))
     -> (list (list str))
     (let* ((c (get e 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
            (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
@@ -974,20 +1008,31 @@
                    (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah 'proj)) (nth r (get ah 'h)) 0
                             (nth r (get ly 'n1)) (nth r (get ah 'h)) (nth r (get ah 'xn)) 0 rows d (get c 'eps)))))))
            (a2 (batch-proj-add a1 e (get ah 'xn) (if (null dw) nil (get dw 'qkv))
-                               (get ly 'qkv-p) (get ly 'qkv-s) (get ly 'qkv-z) (get ah 'qkv) rows qw d))
-           (a3 (tp4-batch-add4 a2 (cmds4 r
-                 (j (list "SV_ROPE_KV" (nth r (get ah 'qkv)) rows hq hkv hd
-                          (nth r (get mh 'cos-rows)) (nth r (get mh 'sin-rows)) (nth r (get mh 'slots))
-                          (nth r (get ah 'q)) (nth r kc) (nth r vc) 0 0)))))
-           (a4 (tp4-batch-add4 a3 (cmds4 r
-                 (j (list "SV_ATTN" "bf16" (nth r (get ah 'q)) (nth r kc) (nth r vc) 0 0
-                          (nth r (get e 'bt)) (get e 'mbps) (nth r (get mh 'tiles)) (nth r (get mh 'tpos))
-                          hq hkv hd sc (get e 'cb) (get e 'nchunk) mt (nth r (get e 'aws)) (nth r (get e 'asem))
-                          (nth r (get ah 'attn))))))))
-      (batch-proj-add a4 e (get ah 'attn) (if (null dw) nil (get dw 'o))
-                      (get ly 'o-p) (get ly 'o-s) (get ly 'o-z) (get ah 'proj) rows d ql)))
+                               (get ly 'qkv-p) (get ly 'qkv-s) (get ly 'qkv-z) (get ah 'qkv) rows qw d)))
+      (if (not (null dec-q))
+        (let* ((dq (nth 0 dec-q)) (da (nth 1 dec-q)) (dbt (nth 2 dec-q)) (dlen (nth 3 dec-q))
+               (a3 (tp4-batch-add4 a2 (cmds4 r
+                     (j (list "SV_ROPE_KV" (nth r (get ah 'qkv)) rows hq hkv hd
+                              (nth r (get mh 'cos-rows)) (nth r (get mh 'sin-rows)) (nth r (get mh 'slots))
+                              (nth r dq) (nth r kc) (nth r vc) 0 0)))))
+               (a4 (tp4-batch-add4 a3 (cmds4 r
+                     (j (list "PAGED_ATTN_DECODE" (nth r da) (nth r dq) (nth r kc) (nth r vc)
+                              (nth r dbt) (nth r dlen) rows hq hkv hd 16 (get e 'mbps) sc))))))
+          (batch-proj-add a4 e da (if (null dw) nil (get dw 'o))
+                          (get ly 'o-p) (get ly 'o-s) (get ly 'o-z) (get ah 'proj) rows d ql))
+        (let* ((a3 (tp4-batch-add4 a2 (cmds4 r
+                     (j (list "SV_ROPE_KV" (nth r (get ah 'qkv)) rows hq hkv hd
+                              (nth r (get mh 'cos-rows)) (nth r (get mh 'sin-rows)) (nth r (get mh 'slots))
+                              (nth r (get ah 'q)) (nth r kc) (nth r vc) 0 0)))))
+               (a4 (tp4-batch-add4 a3 (cmds4 r
+                     (j (list "SV_ATTN" "bf16" (nth r (get ah 'q)) (nth r kc) (nth r vc) 0 0
+                              (nth r (get e 'bt)) (get e 'mbps) (nth r (get mh 'tiles)) (nth r (get mh 'tpos))
+                              hq hkv hd sc (get e 'cb) (get e 'nchunk) mt (nth r (get e 'aws)) (nth r (get e 'asem))
+                              (nth r (get ah 'attn))))))))
+          (batch-proj-add a4 e (get ah 'attn) (if (null dw) nil (get dw 'o))
+                          (get ly 'o-p) (get ly 'o-s) (get ly 'o-z) (get ah 'proj) rows d ql)))))
 
-  ;; Appends one Llama-3 FFN half onto batch accumulator acc.
+  ;; Appends one Llama-3 FFN half onto batch accumulator acc using XFORM fused norm + SwiGLU.
   (def- batch-ffn-add ((acc (list (list str))) (e any) (ah any) (ly any) (dw any) (rows i64))
     -> (list (list str))
     (let* ((c (get e 'cfg)) (d (get c 'dim)) (fl (fx/ (get c 'ffn) 4))
@@ -1005,36 +1050,45 @@
   ;; Appends all 80 Llama-3 mb=2 layers using non-blocking SHM_DMA_AR_ASYNC onto batch acc.
   (def- batch-layers-mb2 ((acc (list (list str))) (e any) (ls (list any)) (dws (list any))
                           (kcs (list (list i64))) (vcs (list (list i64)))
-                          (hb i64) (mt i64) (first-p bool)) -> (list (list str))
+                          (hb i64) (mt i64) (first-p bool) (dq0 any) (dq1 any)) -> (list (list str))
     (if (null ls) acc
       (let* ((ly (car ls)) (dw (if (null dws) nil (car dws)))
-             (d (get (get e 'cfg) 'dim)) (hd-n (fx* hb d))
+             (d (get (get e 'cfg) 'dim)) (hd-n (fx* hb d)) (cap (get e 'proj-cap))
              (ov (get e 'ov)) (ah0 (get e 'ah0)) (ah1 (get e 'ah1))
              (a0 (if first-p acc (tp4-batch-add4 acc (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb0))))))))
-             (a1 (batch-attn-add a0 e (get e 'mh0) ah0 ly dw (car kcs) (car vcs) hb mt first-p))
-             (a2 (batch-dma-ar-add a1 (get ah0 'proj) hd-n (get ov 'ec0) (get ov 'ea0)))
+             (a1 (batch-attn-add a0 e (get e 'mh0) ah0 ly dw (car kcs) (car vcs) hb mt first-p dq0))
+             (a2 (tp4-batch-dma-ar-add a1 (get ah0 'proj) hd-n cap (get ov 'ec0) (get ov 'ea0)))
              (a3 (if first-p a2 (tp4-batch-add4 a2 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb1))))))))
-             (a4 (batch-attn-add a3 e (get e 'mh1) ah1 ly dw (car kcs) (car vcs) hb mt first-p))
-             (a5 (batch-dma-ar-add a4 (get ah1 'proj) hd-n (get ov 'ec1) (get ov 'ea1)))
+             (a4 (batch-attn-add a3 e (get e 'mh1) ah1 ly dw (car kcs) (car vcs) hb mt first-p dq1))
+             (a5 (tp4-batch-dma-ar-add a4 (get ah1 'proj) hd-n cap (get ov 'ec1) (get ov 'ea1)))
              (a6 (tp4-batch-add4 a5 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'ea0)))))))
              (a7 (batch-ffn-add a6 e ah0 ly dw hb))
-             (a8 (batch-dma-ar-add a7 (get ah0 'proj) hd-n (get ov 'em0) (get ov 'eb0)))
+             (a8 (tp4-batch-dma-ar-add a7 (get ah0 'proj) hd-n cap (get ov 'em0) (get ov 'eb0)))
              (a9 (tp4-batch-add4 a8 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'ea1)))))))
              (a10 (batch-ffn-add a9 e ah1 ly dw hb))
-             (a11 (batch-dma-ar-add a10 (get ah1 'proj) hd-n (get ov 'em1) (get ov 'eb1))))
-        (batch-layers-mb2 a11 e (cdr ls) (if (null dws) nil (cdr dws)) (cdr kcs) (cdr vcs) hb mt nil))))
+             (a11 (tp4-batch-dma-ar-add a10 (get ah1 'proj) hd-n cap (get ov 'em1) (get ov 'eb1))))
+        (batch-layers-mb2 a11 e (cdr ls) (if (null dws) nil (cdr dws)) (cdr kcs) (cdr vcs) hb mt nil dq0 dq1))))
 
-  ;; Pre-compiles one Llama-3 SHM_DMA_AR_ASYNC mixed/prefill bucket tb (>= 64) into (body h0 h1)
-  ;; EXT_MULTI batches so AVX-512 pinned-SHM DMA AllReduce overlaps mb=2 compute and zero-logit
-  ;; prefill chunk steps skip final norm, LM head GEMM, and argmax AllReduce.
+  ;; Builds pre-compiled per-rr head batch map for one half (mh, ah) with final residual add + head.
+  (def- build-l3-head-map ((e any) (mh any) (ah any) (hb i64) (rrs (list i64)) (m any)) -> any
+    (if (null rrs) m
+      (let* ((rr (car rrs)) (md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim))
+             (ha (tp4-batch-add4 (tp4-batch-empty) (cmds4 r
+                   (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah 'proj)) (nth r (get ah 'h)) 0
+                            (nth r (get md 'fnorm)) (nth r (get ah 'h)) (nth r (get ah 'xn)) 0 hb d (get c 'eps))))))
+             (hb-b (tp4-batch-compile (tp4-head-batch-add ha e mh ah rr) 4000)))
+        (build-l3-head-map e mh ah hb (cdr rrs) (put m rr hb-b)))))
+
+  ;; Pre-compiles one Llama-3 SHM_DMA_AR_ASYNC mixed/prefill bucket tb (>= 48) into (body h0-map h1-map rrs).
+  ;; Uses AWQ W4 for T=48,64 (hb<=32 memory-bound sweet spot) and BF16 dense cache for T>=80.
   (def- compile-dma-bucket ((e any) (tb i64)) -> (list any)
     (let* ((md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
            (ns (get e 'max-seqs)) (rmax (get e 'rmax)) (hb (fx/ tb 2)) (rr (imin hb rmax))
            (mt (fx+ (cdiv hb 16) (fx+ (imin hb ns) 1))) (ov (get e 'ov))
            (ah0 (get e 'ah0)) (ah1 (get e 'ah1))
-           (use-dense (not (null (get e 'dense))))
-           (a0 (tp4-batch-empty))
-           (a1 (tp4-batch-add4 a0 (cmds4 r (tp4-sv-prep-cmd e (get e 'mh0) r hb rr mt))))
+           (use-dense (and (fx>= tb 80) (not (null (get e 'dense)))))
+           (rrs (tp4-head-rr-list rr))
+           (a1 (tp4-batch-add4 (tp4-batch-empty) (cmds4 r (tp4-sv-prep-cmd e (get e 'mh0) r hb rr mt))))
            (a2 (tp4-batch-add4 a1 (cmds4 r (tp4-sv-prep-cmd e (get e 'mh1) r hb rr mt))))
            (a3 (tp4-batch-add4 a2 (cmds4 r
                  (j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (hoff (nth r (get (get e 'mh0) 'meta)) 0) 0
@@ -1043,26 +1097,54 @@
                  (j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (hoff (nth r (get (get e 'mh1) 'meta)) 0) 0
                           (nth r (get ah1 'h)) hb d 1 1 0 v 0)))))
            (a5 (batch-layers-mb2 a4 e (get md 'layers) (if use-dense (get e 'dense) nil)
-                                 (get e 'kc) (get e 'vc) hb mt t))
+                                 (get e 'kc) (get e 'vc) hb mt t nil nil))
            (a6 (tp4-batch-add4 a5 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb0)))))))
-           (a7 (tp4-batch-add4 a6 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb1)))))))
-           (h0a (tp4-batch-add4 (tp4-batch-empty) (cmds4 r
-                  (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah0 'proj)) (nth r (get ah0 'h)) 0
-                           (nth r (get md 'fnorm)) (nth r (get ah0 'h)) (nth r (get ah0 'xn)) 0 hb d (get c 'eps))))))
-           (h0b (tp4-head-batch-add h0a e (get e 'mh0) ah0 rr))
-           (h1a (tp4-batch-add4 (tp4-batch-empty) (cmds4 r
-                  (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah1 'proj)) (nth r (get ah1 'h)) 0
-                           (nth r (get md 'fnorm)) (nth r (get ah1 'h)) (nth r (get ah1 'xn)) 0 hb d (get c 'eps))))))
-           (h1b (tp4-head-batch-add h1a e (get e 'mh1) ah1 rr)))
-      (list (tp4-batch-compile a7 2000)
-            (tp4-batch-compile h0b 2000)
-            (tp4-batch-compile h1b 2000))))
+           (a7 (tp4-batch-add4 a6 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb1))))))))
+      (list (tp4-batch-compile a7 4000)
+            (build-l3-head-map e (get e 'mh0) ah0 hb rrs (map))
+            (build-l3-head-map e (get e 'mh1) ah1 hb rrs (map))
+            rrs)))
 
-  ;; Compiles SHM_DMA_AR_ASYNC EXT_MULTI batches for all mixed/prefill buckets >= 64.
+  ;; Pre-compiles one pure-decode SHM_DMA_AR_ASYNC bucket tb (20..32) into a single 1-RPC EXT_MULTI batch
+  ;; (PAGED_ATTN_DECODE + AWQ W4 + padded 256 KiB DMA AR + fused both heads).
+  (def- compile-dma-dec-bucket ((e any) (tb i64)) -> (list (list str))
+    (let* ((md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
+           (ns (get e 'max-seqs)) (rmax (get e 'rmax)) (hb (fx/ tb 2)) (rr (imin hb rmax))
+           (mt (fx+ (cdiv hb 16) (fx+ (imin hb ns) 1))) (ov (get e 'ov))
+           (ah0 (get e 'ah0)) (ah1 (get e 'ah1))
+           (dq0 (dec-q-for e hb 0)) (dq1 (dec-q-for e hb 1))
+           (a1 (tp4-batch-add4 (tp4-batch-empty) (cmds4 r (tp4-sv-prep-cmd e (get e 'mh0) r hb rr mt))))
+           (a2 (tp4-batch-add4 a1 (cmds4 r (tp4-sv-prep-cmd e (get e 'mh1) r hb rr mt))))
+           (a3 (tp4-batch-add4 a2 (cmds4 r
+                 (j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (hoff (nth r (get (get e 'mh0) 'meta)) 0) 0
+                          (nth r (get ah0 'h)) hb d 1 1 0 v 0)))))
+           (a4 (tp4-batch-add4 a3 (cmds4 r
+                 (j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (hoff (nth r (get (get e 'mh1) 'meta)) 0) 0
+                          (nth r (get ah1 'h)) hb d 1 1 0 v 0)))))
+           (a5 (batch-layers-mb2 a4 e (get md 'layers) nil (get e 'kc) (get e 'vc) hb mt t dq0 dq1))
+           (a6 (tp4-batch-add4 a5 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb0)))))))
+           (a7 (tp4-batch-add4 a6 (cmds4 r
+                 (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah0 'proj)) (nth r (get ah0 'h)) 0
+                          (nth r (get md 'fnorm)) (nth r (get ah0 'h)) (nth r (get ah0 'xn)) 0 hb d (get c 'eps))))))
+           (a8 (tp4-batch-add4 a7 (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r (get ov 'eb1)))))))
+           (a9 (tp4-batch-add4 a8 (cmds4 r
+                 (j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get ah1 'proj)) (nth r (get ah1 'h)) 0
+                          (nth r (get md 'fnorm)) (nth r (get ah1 'h)) (nth r (get ah1 'xn)) 0 hb d (get c 'eps))))))
+           (a10 (tp4-head-batch-add a9 e (get e 'mh0) ah0 rr))
+           (a11 (tp4-head-batch-add a10 e (get e 'mh1) ah1 rr)))
+      (tp4-batch-compile a11 4000)))
+
+  ;; Compiles SHM_DMA_AR_ASYNC EXT_MULTI batches for all mixed/prefill buckets >= 48.
   (def- build-dma-buckets ((e any) (bs (list i64)) (m any)) -> any
     (if (null bs) (put e 'dma-batches m)
       (let ((tb (car bs)))
-        (build-dma-buckets e (cdr bs) (if (fx>= tb 64) (put m tb (compile-dma-bucket e tb)) m)))))
+        (build-dma-buckets e (cdr bs) (if (fx>= tb 48) (put m tb (compile-dma-bucket e tb)) m)))))
+
+  ;; Compiles pure-decode SHM_DMA_AR_ASYNC EXT_MULTI batches for decode buckets >= 20 (20..32).
+  (def- build-dma-dec-buckets ((e any) (dbs (list i64)) (m any)) -> any
+    (if (null dbs) (put e 'dec-dma-batches m)
+      (let ((tb (car dbs)))
+        (build-dma-dec-buckets e (cdr dbs) (if (fx>= tb 20) (put m tb (compile-dma-dec-bucket e tb)) m)))))
 
   ;; Keeps only buckets < lim.
   (def- filter-lt ((bs (list i64)) (lim i64) (acc (list i64))) -> (list i64)
@@ -1092,10 +1174,11 @@
              (j (list "SV_ROPE_TABLE" (nth r cos-tab) (nth r sin-tab) pmax half
                       (get c 'theta) (get c 'rope-factor) (get c 'rope-low)
                       (get c 'rope-high) (get c 'rope-orig)))) 60000))
+           (mhalf (imax 64 (fx/ tmax 2)))
            (mh0 (alloc-meta-half! ss tmax rmax ns half maxtiles))
            (mh1 (alloc-meta-half! ss tmax rmax ns half maxtiles))
-           (ah0 (alloc-act-half! ss c (imax 64 (fx/ tmax 2))))
-           (ah1 (alloc-act-half! ss c (imax 64 (fx/ tmax 2))))
+           (ah0 (alloc-act-half! ss c mhalf))
+           (ah1 (alloc-act-half! ss c mhalf))
            (dense (if dense-on (dequant-layers! ss c (get md 'layers) nil) nil))
            (bt (alloc4! ss "i32" (fx* ns mbps)))
            (bt-init (csv (rep -1 mbps)))
@@ -1125,24 +1208,25 @@
                         (list cos-tab sin-tab bt dbt0 dbt1 dlen0 dlen1 err
                               xl llog am-rec ws sem xgsum aws asem))))))))))
            (e0 (map 'model md 'cfg c 'max-seqs ns 'max-ctx pmax 'mbps mbps 'tmax tmax 'rmax rmax
-                    'nblocks nblocks 'cb cb 'nchunk nchunk 'maxtiles maxtiles 'kc kc 'vc vc
-                    'cos-tab cos-tab 'sin-tab sin-tab 'mh0 mh0 'mh1 mh1 'ah0 ah0 'ah1 ah1 'dense dense
+                    'nblocks nblocks 'cb cb 'nchunk nchunk 'maxtiles maxtiles 'proj-cap (fx* mhalf d)
+                    'kc kc 'vc vc 'cos-tab cos-tab 'sin-tab sin-tab 'mh0 mh0 'mh1 mh1 'ah0 ah0 'ah1 ah1 'dense dense
                     'bt bt 'dbt0 dbt0 'dbt1 dbt1 'dlen0 dlen0 'dlen1 dlen1 'dec-bufs (car dbp) 'err err
                     'xl xl 'local-logits llog 'am-rec am-rec 'ws ws 'sem sem 'xgsum xgsum
                     'aws aws 'asem asem 'ov ov 'handles hlist 'buckets bs 'dec-buckets dbs
-                    'graphs (map) 'dec-graphs (map) 'dma-batches (map))))
+                    'graphs (map) 'dec-graphs (map) 'dma-batches (map) 'dec-dma-batches (map))))
       (prep-lm-lt! ss e0 (append bs dbs))
-      (prep-dense-lt! ss e0 (filter-le (list 24 32 48 64 80 96 128 192 256 272 288 320 384 512 768 1024) (imax 32 (fx/ tmax 2)) nil))
+      (prep-dense-lt! ss e0 (filter-le (list 40 48 56 64 80 96 128 192 256 272 288 320 384 512 768 1024) mhalf nil))
       (warm-paged-decode! ss e0 (list 1 2 4 6 8 10 12 14 16))
       (emit-forward! ss e0 1 100 nil t)
       (if (fx>= tmax 16) (emit-forward! ss e0 16 400 nil nil) nil)
-      (if (fx>= tmax 64) (tp4-dma-warmup! ss ov) nil)
+      (if (fx>= tmax 20) (tp4-dma-warmup! ss ov) nil)
       (rpc-all! ss "SYNC" 60000)
-      (let ((e0b (if (fx>= tmax 64) (build-dma-buckets e0 bs (map)) e0)))
+      (let* ((e0b (if (fx>= tmax 48) (build-dma-buckets e0 bs (map)) e0))
+             (e0c (if (fx>= tmax 20) (build-dma-dec-buckets e0b dbs (map)) e0b)))
         (if (map-get-or opts 'graphs t)
-          (let ((e1 (capture-buckets! ss e0b (filter-lt bs 64 nil) 1000 nil (map))))
-            (capture-buckets! ss e1 dbs 5000 t (map)))
-          e0b))))
+          (let ((e1 (capture-buckets! ss e0c (filter-lt bs 48 nil) 1000 nil (map))))
+            (capture-buckets! ss e1 (filter-lt dbs 20 nil) 5000 t (map)))
+          e0c))))
 
   ;; Initializes block-table rows 0..ns-1 to -1 across all 4 ranks.
   (def- init-bt-rows! ((ss (list rt/RtSession)) (bt (list i64)) (r i64) (ns i64) (mbps i64) (row-csv str))
@@ -1183,17 +1267,38 @@
         t
         (error (cat "tp4_awq_engine: SV_PREP fault err=" (str vs))))))
 
+  ;; Reads one SV_GET_I32 reply line from rank 0's socket fd0.
+  (def- recv-toks0! ((fd0 i64) (rid str)) -> (list i64) (!net !try)
+    (let ((ln (s/rstrip-nl (unix-read-line-bounded fd0 65536 30000)))
+          (okp (cat "OK " rid " ")))
+      (if (s/starts-with ln okp)
+        (parse-csv-i (sub ln (len okp) (len ln)))
+        (error (cat "tp4_awq_engine: tok read failed: " ln)))))
+
   ;; Downloads nl winning token IDs from rank 0's tok handle.
   (def- read-toks0! ((ss (list rt/RtSession)) (tok0 i64) (nl i64)) -> (list i64) (!io !net !try)
     (if (fx<= nl 0) nil
       (let* ((rid (next-rid))
              (fd0 (rt/rtsession-sock (nth 0 ss)))
-             (_w (unix-write-bounded fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n") 30000))
-             (ln (s/rstrip-nl (unix-read-line-bounded fd0 65536 30000)))
-             (okp (cat "OK " rid " ")))
-        (if (s/starts-with ln okp)
-          (parse-csv-i (sub ln (len okp) (len ln)))
-          (error (cat "tp4_awq_engine: tok read failed: " ln))))))
+             (_w (unix-write-bounded fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n") 30000)))
+        (recv-toks0! fd0 rid))))
+
+  ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits).
+  (def tp4-read-toks0-pair! ((ss (list rt/RtSession)) (tok0 i64) (nl0 i64) (tok1 i64) (nl1 i64))
+    -> (list i64) (!io !net !try)
+    (cond
+      ((fx<= nl0 0) (read-toks0! ss tok1 nl1))
+      ((fx<= nl1 0) (read-toks0! ss tok0 nl0))
+      (t
+       (let* ((r0 (next-rid))
+              (r1 (cat r0 "1"))
+              (fd0 (rt/rtsession-sock (nth 0 ss)))
+              (wire (cat "V1 " r0 " SV_GET_I32 " (str tok0) " " (str nl0) "\n"
+                         "V1 " r1 " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))
+              (_w (unix-write-bounded fd0 wire 30000))
+              (t0 (recv-toks0! fd0 r0))
+              (t1 (recv-toks0! fd0 r1)))
+         (append t0 t1)))))
 
   ;; True iff segs is a pure-decode batch (all segments have 1 token and count <= 32).
   (def- pure-decode-p ((segs (list any)) (cnt i64)) -> bool
@@ -1246,10 +1351,9 @@
       (copy-bt-cmds bt-h dbt-h mbps (cdr segs) (fx+ i 1)
         (cons (j (list "SV_COPY" (hoff dbt-h (fx* i mbps)) (hoff bt-h (fx* (nth 0 (car segs)) mbps)) mbps)) acc))))
 
-  ;; Uploads pure-decode block table, dlen, and compact active metadata slices in 1 EXT_MULTI RPC.
-  ;; Returns number of logit rows nl for this half.
-  (def tp4-upload-dec-half! ((ss (list rt/RtSession)) (e any) (mh any) (dbt (list i64)) (dlen (list i64))
-                             (segs (list any)) (rows i64)) -> i64 (!io !net !try)
+  ;; Builds per-rank decode upload op list for one half (returns (nl . ops4)).
+  (def- build-dec-half-ops ((e any) (mh any) (dbt (list i64)) (dlen (list i64))
+                            (segs (list any)) (rows i64)) -> (pair i64 (list (list str)))
     (let* ((tmax (get e 'tmax)) (rmax (get e 'rmax)) (ns (get e 'max-seqs)) (mbps (get e 'mbps))
            (sb (fx+ tmax rmax))
            (mg (meta-go segs 0 ns nil nil nil nil nil nil))
@@ -1269,7 +1373,7 @@
            (sn-csv (csv sn))
            (stk-csv (if (null stk) "" (csv stk)))
            (m-hs (get mh 'meta)) (bt (get e 'bt)))
-      (rpc-each! ss (cmds4 r
+      (cons nl (cmds4 r
         (let* ((mh-r (nth r m-hs))
                (bt-ops (cond ((fx= k 0) nil)
                              (contig (list (j (list "SV_COPY" (nth r dbt) (hoff (nth r bt) (fx* r0 mbps)) (fx* k mbps)))))
@@ -1284,13 +1388,25 @@
                                                   (j (list "SV_SET_I32" (hoff mh-r (fx+ sb (fx* 3 ns))) stk-csv)))
                                             nil)
                                           nil))))))
-          (join-ext-multi (append bt-ops m-ops)))) 30000)
-      nl))
+          (append bt-ops m-ops))))))
 
-  ;; Uploads compact active prefill/mixed metadata slices (padded ids/lidx/sn) in 1 EXT_MULTI RPC.
-  ;; Avoids serializing full tmax zero tails on small chunked-prefill mixed steps; returns logit count nl.
-  (def tp4-upload-meta-half! ((ss (list rt/RtSession)) (e any) (mh any) (segs (list any)) (rows i64))
-    -> i64 (!io !net !try)
+  ;; Uploads pure-decode block table, dlen, and compact active metadata slices in 1 EXT_MULTI RPC.
+  (def tp4-upload-dec-half! ((ss (list rt/RtSession)) (e any) (mh any) (dbt (list i64)) (dlen (list i64))
+                             (segs (list any)) (rows i64)) -> i64 (!io !net !try)
+    (let ((p (build-dec-half-ops e mh dbt dlen segs rows)))
+      (rpc-each! ss (cmds4 r (join-ext-multi (nth r (cdr p)))) 30000)
+      (car p)))
+
+  ;; Uploads both mb=2 pure-decode halves in 1 combined EXT_MULTI RPC, returning (nl0 . nl1).
+  (def tp4-upload-dec-pair! ((ss (list rt/RtSession)) (e any) (segs0 (list any)) (segs1 (list any)) (rows i64))
+    -> (pair i64 i64) (!io !net !try)
+    (let ((p0 (build-dec-half-ops e (get e 'mh0) (get e 'dbt0) (get e 'dlen0) segs0 rows))
+          (p1 (build-dec-half-ops e (get e 'mh1) (get e 'dbt1) (get e 'dlen1) segs1 rows)))
+      (rpc-each! ss (cmds4 r (join-ext-multi (append (nth r (cdr p0)) (nth r (cdr p1))))) 30000)
+      (cons (car p0) (car p1))))
+
+  ;; Builds per-rank mixed/prefill upload op list for one half (returns (nl . ops4)).
+  (def- build-meta-half-ops ((e any) (mh any) (segs (list any)) (rows i64)) -> (pair i64 (list (list str)))
     (let* ((tmax (get e 'tmax)) (rmax (get e 'rmax)) (ns (get e 'max-seqs))
            (sb (fx+ tmax rmax))
            (mg (meta-go segs 0 ns nil nil nil nil nil nil))
@@ -1308,7 +1424,7 @@
            (sp0-csv (if (null sp0) "" (csv sp0)))
            (stk-csv (if (null stk) "" (csv stk)))
            (m-hs (get mh 'meta)))
-      (rpc-each! ss (cmds4 r
+      (cons nl (cmds4 r
         (let* ((mh-r (nth r m-hs))
                (base (list (j (list "SV_SET_I32" mh-r ids-csv))
                            (j (list "SV_SET_I32" (hoff mh-r tmax) lidx-csv))
@@ -1318,8 +1434,22 @@
                                 (j (list "SV_SET_I32" (hoff mh-r (fx+ sb ns)) sp0-csv))
                                 (j (list "SV_SET_I32" (hoff mh-r (fx+ sb (fx* 3 ns))) stk-csv)))
                           nil)))
-          (join-ext-multi (append base seg-ops)))) 30000)
-      nl))
+          (append base seg-ops))))))
+
+  ;; Uploads compact active prefill/mixed metadata slices (padded ids/lidx/sn) in 1 EXT_MULTI RPC.
+  (def tp4-upload-meta-half! ((ss (list rt/RtSession)) (e any) (mh any) (segs (list any)) (rows i64))
+    -> i64 (!io !net !try)
+    (let ((p (build-meta-half-ops e mh segs rows)))
+      (rpc-each! ss (cmds4 r (join-ext-multi (nth r (cdr p)))) 30000)
+      (car p)))
+
+  ;; Uploads both mb=2 mixed/prefill halves in 1 combined EXT_MULTI RPC, returning (nl0 . nl1).
+  (def tp4-upload-meta-pair! ((ss (list rt/RtSession)) (e any) (segs0 (list any)) (segs1 (list any)) (rows i64))
+    -> (pair i64 i64) (!io !net !try)
+    (let ((p0 (build-meta-half-ops e (get e 'mh0) segs0 rows))
+          (p1 (build-meta-half-ops e (get e 'mh1) segs1 rows)))
+      (rpc-each! ss (cmds4 r (join-ext-multi (append (nth r (cdr p0)) (nth r (cdr p1))))) 30000)
+      (cons (car p0) (car p1))))
 
   ;; Executes one unified continuous-batching step across all 4 GPUs, returning greedy token ids.
   (def tp4-step! ((ss (list rt/RtSession)) (e any) (segs (list any))) -> (list i64) (!io !net !try)
@@ -1340,23 +1470,25 @@
         (let* ((hb (fx/ tb 2))
                (sp (tp4-split-segs segs hb))
                (nls (if dec-p
-                      (cons (tp4-upload-dec-half! ss e (get e 'mh0) (get e 'dbt0) (get e 'dlen0) (car sp) hb)
-                            (tp4-upload-dec-half! ss e (get e 'mh1) (get e 'dbt1) (get e 'dlen1) (cdr sp) hb))
-                      (cons (tp4-upload-meta-half! ss e (get e 'mh0) (car sp) hb)
-                            (tp4-upload-meta-half! ss e (get e 'mh1) (cdr sp) hb))))
+                      (tp4-upload-dec-pair! ss e (car sp) (cdr sp) hb)
+                      (tp4-upload-meta-pair! ss e (car sp) (cdr sp) hb)))
                (nl0 (car nls)) (nl1 (cdr nls))
+               (dec-dma (if dec-p (map-get-or (get e 'dec-dma-batches) tb nil) nil))
                (dma-b (if dec-p nil (map-get-or (get e 'dma-batches) tb nil))))
           (cond
+            ((not (null dec-dma))
+             (tp4-batch-run! ss dec-dma)
+             (rpc-all! ss "SYNC" 60000))
             ((not (null dma-b))
              (tp4-batch-run! ss (nth 0 dma-b))
-             (if (fx> nl0 0) (tp4-batch-run! ss (nth 1 dma-b)) nil)
-             (if (fx> nl1 0) (tp4-batch-run! ss (nth 2 dma-b)) nil)
+             (tp4-run-head-map! ss (nth 1 dma-b) (nth 3 dma-b) nl0)
+             (tp4-run-head-map! ss (nth 2 dma-b) (nth 3 dma-b) nl1)
              (rpc-all! ss "SYNC" 60000))
             ((not (null gids))
              (rpc-each! ss (cmds4 r (cat "CGRAPH_RUN " (str (nth r gids)) " 1 1")) 60000))
             (t (progn (emit-forward! ss e tb 50000 nil dec-p) (rpc-all! ss "SYNC" 60000))))
-          (append (read-toks0! ss (nth 0 (get (get e 'mh0) 'tok)) nl0)
-                  (read-toks0! ss (nth 0 (get (get e 'mh1) 'tok)) nl1))))))
+          (tp4-read-toks0-pair! ss (nth 0 (get (get e 'mh0) 'tok)) nl0
+                                   (nth 0 (get (get e 'mh1) 'tok)) nl1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared 4-GPU transport & serving infrastructure exports for sibling TP4 engines

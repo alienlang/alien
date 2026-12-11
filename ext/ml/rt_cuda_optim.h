@@ -417,7 +417,7 @@ alien_train_span_adamw(const to_u64 *table, int nspans, const float *state, floa
     float clip = 1.f;
     if (max_norm > 0.f) {
         float c = max_norm / (sqrtf(state[1]) + 1e-6f);
-        clip = c < 1.f ? c : 1.f;
+        asm("min.NaN.f32 %0, %1, 0f3F800000;" : "=f"(clip) : "f"(c));
     }
     const float step_size = state[2], bc2s = state[3];
     const to_i64 tid = (to_i64)blockIdx.x * blockDim.x + threadIdx.x, stride = (to_i64)gridDim.x * blockDim.x;
@@ -596,7 +596,7 @@ alien_train_splitk_reduce(const float *parts, int nsplit, to_i64 n, void *out, i
     " sqrt.rn.f32  %f45, %f44;\n" \
     " add.f32  %f46, %f45, 0f358637BD;\n" \
     " div.rn.f32  %f47, %f42, %f46;\n" \
-    " min.f32  %f132, %f47, 0f3F800000;\n" \
+    " min.NaN.f32  %f132, %f47, 0f3F800000;\n" \
     "$L__BB0_2:\n" \
     " ld.global.f32  %f3, [%rd1+8];\n" \
     " ld.global.f32  %f4, [%rd1+12];\n" \
@@ -2767,9 +2767,10 @@ static int rt_train_span_op(RtState *st, RtOptimCtx *cx, bool adamw, char **toks
         return -1;
     }
     if (adamw && (!isfinite(lr) || lr < 0.0 || !(b1 >= 0.0 && b1 < 1.0) || !(b2 >= 0.0 && b2 < 1.0) ||
-                  !isfinite(eps) || eps < 0.0 || !isfinite(wd) || wd < 0.0 || !isfinite(mn) || mn < 0.0)) {
+                  !isfinite(eps) || eps < 0.0 || !isfinite(wd) || wd < 0.0 || !isfinite(mn) || mn < 0.0 ||
+                  !isfinite((float)(1.0 - lr * wd)) || !isfinite((float)eps) || !isfinite((float)mn))) {
         rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
-                     "OPTIM_TRAIN_SPAN_ADAMW: lr, eps, wd, max_norm must be finite and >= 0 and 0 <= b1, b2 < 1");
+                     "OPTIM_TRAIN_SPAN_ADAMW: lr, eps, wd, max_norm must be finite (f32-safe) and >= 0 and 0 <= b1, b2 < 1");
         return -1;
     }
     if (!state.present || state.dt != DT_F32 || state.avail < 8 || !rt_parse_u64(toks[4], &state_h)) {
@@ -2816,10 +2817,11 @@ static int rt_train_splitk_reduce(RtState *st, RtOptimCtx *cx, char **toks, int 
     if (ns < 1 || ns > 64 || n < 4 || n % 4 != 0 || !parts.present || parts.dt != DT_F32 ||
         parts.avail / ns < n || !rt_train_aligned(&parts, 16u) || !out.present ||
         (out.dt != DT_F32 && out.dt != DT_BF16) || out.avail < n ||
-        !rt_train_aligned(&out, out.dt == DT_F32 ? 16u : 8u) || out.slot == parts.slot) {
+        !rt_train_aligned(&out, out.dt == DT_F32 ? 16u : 8u) ||
+        rt_xf_overlaps(&out, n, &parts, ns * n)) {
         rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                      "OPTIM_TRAIN_SPLITK_REDUCE: f32 parts of nsplit (1..64) * n, f32/bf16 out of n (n % 4 == 0), "
-                     "aligned, distinct slots");
+                     "aligned, disjoint memory");
         return -1;
     }
     if (!rt_train_opt_ensure(st, cx, errcode, errbuf, errsz)) return -1;
@@ -2861,18 +2863,21 @@ static int rt_train_embed(RtState *st, RtOptimCtx *cx, bool bwd, char **toks, in
         if (!rt_xf_arg(st, toks[3 + i], &a[i], errcode, errbuf, errsz)) return -1;
     if (!bwd && !rt_xf_arg(st, toks[8], &a[2], errcode, errbuf, errsz)) return -1;
     const XfArg *grad = bwd ? &a[3] : &a[0], *ids = &a[1];
-    bool ok = grad->present && grad->dt == DT_F32 && grad->avail >= (int64_t)v * d && rt_train_aligned(grad, 16u) &&
-              ids->present && ids->dt == DT_I64 && ids->avail >= m && ids->slot != grad->slot;
+    int64_t vd = (int64_t)v * d, md = (int64_t)m * d, mw = ((int64_t)v + 31) / 32;
+    bool ok = grad->present && grad->dt == DT_F32 && grad->avail >= vd && rt_train_aligned(grad, 16u) &&
+              ids->present && ids->dt == DT_I64 && ids->avail >= m && !rt_xf_overlaps(grad, vd, ids, m);
     if (bwd) {
-        ok = ok && a[0].present && a[0].dt == DT_F32 && a[0].avail >= (int64_t)m * d && a[2].present &&
+        ok = ok && a[0].present && a[0].dt == DT_F32 && a[0].avail >= md && a[2].present &&
              a[2].dt == DT_I64 && a[2].avail >= m && a[4].present && (a[4].dt == DT_I32 || a[4].dt == DT_U32) &&
-             a[4].avail >= ((int64_t)v + 31) / 32;
-        /* Written operands: prev, grad, mask (distinct from each other and from dout / ids). */
+             a[4].avail >= mw;
+        /* Written operands: prev, grad, mask must be byte-range disjoint from each other and from dout / ids. */
+        const int64_t ext[5] = {md, m, m, vd, mw};
         for (int i = 2; ok && i < 5; ++i)
-            for (int j = 0; ok && j < 5; ++j) ok = i == j || a[i].slot != a[j].slot;
+            for (int j = 0; ok && j < 5; ++j)
+                if (i != j && rt_xf_overlaps(&a[i], ext[i], &a[j], ext[j])) ok = false;
     } else {
-        ok = ok && a[2].present && a[2].dt == DT_F32 && a[2].avail >= 8 && a[2].slot != grad->slot &&
-             a[2].slot != ids->slot;
+        ok = ok && a[2].present && a[2].dt == DT_F32 && a[2].avail >= 8 &&
+             !rt_xf_overlaps(&a[2], 8, grad, vd) && !rt_xf_overlaps(&a[2], 8, ids, m);
     }
     if (!ok) {
         rt_optim_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,

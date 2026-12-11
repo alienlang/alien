@@ -3,9 +3,7 @@ import { TextMeasurer, watchMeasureEnv } from "./am_web_measure.mjs";
 import { AlienWebNativeRegistry, dispatchNative, installStandardServices } from "./am_web_native.mjs";
 import { AbortBreaker, ModalHistory, Reconciler, prepare } from "./am_web_reconciler.mjs";
 import { Coalescer, EMPTY_LEDGER, GestureController, buildCancelBatch, issuePermit, ledgerAdd, ledgerRemove } from "./am_web_gestures.mjs";
-export const WASM_EXPORTS = Object.freeze(("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step "
-+ "provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch "
-+ "committed_frame_seq").split(" ").map((n) => "am_wasm_" + n));
+export const WASM_EXPORTS = Object.freeze("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch committed_frame_seq".split(" ").map((n) => "am_wasm_" + n));
 const HALT = Symbol("halt"), OA = Object.assign;
 export class AlienWebHost {
 constructor(o) {
@@ -76,8 +74,8 @@ return trsInvert(n.f[2] / 16, n.f[3] / 16, ...T, cx - pr.left - n.f[0] / 16, cy 
 parentInv(id) {
 let a = 0, s = 1;
 for (let n = this.node(this.node(id)?.parent); n; n = this.node(n.parent)) { a += (n.p[26] | 0) * Math.PI / 2880; s *= (n.p[23] ?? 256) / 256; }
-const c = Math.cos(a) / s, sn = Math.sin(a) / s;
-return (dx, dy) => [Math.round(dx * c + dy * sn), Math.round(dy * c - dx * sn)];
+const c = s ? Math.cos(a) / s : 0, sn = s ? Math.sin(a) / s : 0;
+return (dx, dy) => [dx * c + dy * sn, dy * c - dx * sn].map((v) => cl(Math.round(v) || 0, AM.AM_Q4_COORD_MIN, AM.AM_Q4_COORD_MAX));
 }
 ready() { return this.state === "READY"; }
 emitContinuous(r) { if (this.ready()) this.coal.push(r); }
@@ -91,13 +89,14 @@ this.drain();
 enqueue(r) { this.queue.push(r); if (!this.sched) { this.sched = 1; queueMicrotask(() => { this.sched = 0; this.drain(); }); } }
 drain(c) {
 while (this.ready() && !this.busy && (this.cancelQ.length || (!c && this.queue.length))) {
-const b = this.cancelQ.length ? this.cancelQ.splice(0) : this.queue.splice(0, 64);
+let n = 0; while (n < 64 && n < this.queue.length && this.queue[n].kind !== 19) n++;
+const b = this.cancelQ.length ? this.cancelQ.splice(0) : this.queue.splice(0, n || 1);
 this.guard(() => this.turn(b, null)); for (const r of b) r.done?.();
 }
 }
 live(r) {
 if (r.kind === 1 || r.kind === 7 || r.kind === 8) return true;
-if (r.kind === 9) return r.arg3 === this.call("committed_code_epoch");
+if (r.kind === 9 || r.kind === 19) return r.arg3 === this.call("committed_code_epoch");
 if (r.arg3 !== this.epoch() || !this.node(r.target)) return false;
 const n = r.nat, h = this.bound(r.target, r.kind);
 return n ? n.mount === r.snap[0] && n.bind === r.snap[1] && h && r.handler === h : r.handler === h && (h || r.kind === 6);
@@ -110,6 +109,10 @@ const vp = this.rec.vp = { wQ4: Math.round((m?.clientWidth || v?.width || w.inne
 this.enqueue({ kind: 1, arg0: cl(Math.round((w.devicePixelRatio || 1) * 16), 16, 128), arg1: vp.wQ4, arg2: vp.hQ4, aux: this.envGen });
 }
 navPop(done) { this.enqueue({ kind: 7, arg1: Math.max(0, this.rec.committed.stack.length - 1), arg3: this.epoch(), done }); }
+lifecycle(k) {
+if (!this.ready() || !this.hasTree || (k | 0) !== k || k < 0 || k > 4) return false;
+this.enqueue({ kind: 19, arg0: k, arg3: this.call("committed_code_epoch") }); return true;
+}
 modalChanged(a, b) { this.modal?.changed(a, b); }
 native(id, nat, m, code, a1, a2, s, ev) {
 const str = String(s ?? "");

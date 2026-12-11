@@ -4274,8 +4274,17 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   al_sym("if"),
                   sexp(
                     al_sym("and"),
-                    sexp(al_sym(">="), al_sym("step"), int64_t{32}),
-                    sexp(al_sym(">="), al_sym("span"), int64_t{31})
+                    sexp(al_sym(">="), al_sym("span"), int64_t{31}),
+                    sexp(
+                      al_sym("!="),
+                      sexp(
+                        al_sym("load"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                        int64_t{0}
+                      ),
+                      int64_t{0}
+                    )
                   ),
                   sexp(
                     al_sym("tailcall"),

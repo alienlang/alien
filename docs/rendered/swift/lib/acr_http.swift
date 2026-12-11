@@ -1249,42 +1249,68 @@ enum AcrHttp {
         }
     }
 
-    /// Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-    /// pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+    /// Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+    /// 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
     // !caps: !dyn
     private static func legacySingleExactRouter<H>(_ method0: String, _ path: String, _ handler: H) -> (HttpReq) -> HttpHandlerOut {
         let method = httpInternMethod(method0)
         let anyMethod = method == "*"
         let plen = Int64(path.count)
-        let short = (plen >= 4 && plen <= 8)
-        let w0 = (short != nil ? bytesU32At(path, 0) : 0)
-        let off1 = (short != nil ? plen - 4 : 0)
-        let w1 = (short != nil ? bytesU32At(path, off1) : 0)
-        return { (req) in
-            if !mapp(req) {
-                return acrHttpText(404, "Not Found")
-            } else {
-                let m = req[":method"]
-                let p = req[":path"]
-                if ((anyMethod != nil || method == m || method == m) &&
-                    (stringp(p) ? (short != nil ? (Int64(p.count) == plen && bytesU32At(p, 0) == w0 && bytesU32At(p, off1) == w1) : (path == p || path == p)) : nil) != nil) {
-                    let out = invokeLegacyRaw(handler, req)
-                    let res = (0 == 1 ? "res" : out)
-                    if !mapp(res) {
-                        return acrHttpText(500, "Invalid Handler Response")
-                    } else if (Int64(res.count) == 3 &&
-                        ({
-                            let st = res[":status"]
-                            return (fixnump(st) != nil && st >= 100 && st <= 999)
-                        }()) != nil &&
-                        mapp(res[":headers"]) &&
-                        stringp(res[":body"])) {
-                        return out
-                    } else {
-                        return normalizeHandlerMap(res)
-                    }
-                } else {
+        if (!(anyMethod != nil) && plen >= 4 && plen <= 8) {
+            let w0 = bytesU32At(path, 0)
+            let off1 = plen - 4
+            let w1 = bytesU32At(path, plen - 4)
+            return { (req) in
+                if !mapp(req) {
                     return acrHttpText(404, "Not Found")
+                } else {
+                    let m = req[":method"]
+                    let p = req[":path"]
+                    if ((method == m || method == m) &&
+                        stringp(p) &&
+                        Int64(p.count) == plen &&
+                        bytesU32At(p, 0) == w0 &&
+                        bytesU32At(p, off1) == w1) {
+                        let out = invokeLegacyRaw(handler, req)
+                        let res = (0 == 1 ? "res" : out)
+                        if !mapp(res) {
+                            return acrHttpText(500, "Invalid Handler Response")
+                        } else if (Int64(res.count) == 3 &&
+                            ({
+                                let st = res[":status"]
+                                return (fixnump(st) != nil && st >= 100 && st <= 999)
+                            }()) != nil &&
+                            mapp(res[":headers"]) &&
+                            stringp(res[":body"])) {
+                            return out
+                        } else {
+                            return normalizeHandlerMap(res)
+                        }
+                    } else {
+                        return acrHttpText(404, "Not Found")
+                    }
+                }
+            }
+        } else {
+            return { (req) in
+                if !mapp(req) {
+                    return acrHttpText(404, "Not Found")
+                } else {
+                    let m = req[":method"]
+                    let p = req[":path"]
+                    if ((anyMethod != nil || method == m || method == m) && stringp(p) && (path == p || path == p)) {
+                        let out = invokeLegacyRaw(handler, req)
+                        let res = (0 == 1 ? "res" : out)
+                        if !mapp(res) {
+                            return acrHttpText(500, "Invalid Handler Response")
+                        } else if normalizedRespP(res) {
+                            return out
+                        } else {
+                            return normalizeHandlerMap(res)
+                        }
+                    } else {
+                        return acrHttpText(404, "Not Found")
+                    }
                 }
             }
         }
@@ -1525,7 +1551,8 @@ enum AcrHttp {
         }()) != nil) {
             return (0, req, hdrs, nil)
         } else {
-            let vlo = ((vlo0 < nel && byte(chunk, vlo0) <= 32) ? httpTrimLeft(chunk, vlo0, nel) : vlo0)
+            let v1 = vlo0 + 1
+            let vlo = ((vlo0 < nel && byte(chunk, vlo0) <= 32) ? ((byte(chunk, vlo0) == 32 && v1 < nel && byte(chunk, v1) > 32) ? v1 : httpTrimLeft(chunk, vlo0, nel)) : vlo0)
             let vhi = ((nel > vlo && byte(chunk, nel - 1) <= 32) ? httpTrimRight(chunk, vlo, nel) : nel)
             let nhdrs = hdrs.merging([memo[4]: (vlo < vhi ? sub(chunk, vlo, vhi) : "")]) { _, new in new }
             let nreq = req.merging([":headers": (0 == 1 ? req[":headers"] : nhdrs)]) { _, new in new }

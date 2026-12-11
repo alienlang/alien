@@ -2492,7 +2492,10 @@ func xaBeA64PeepPairCopy16(xs any, x16Ok any, x17Ok any) any {
 				alTruthy(xaBeA64PeepGprDeadInP(tail, 17, 8))) {
 				dlo := func() any { if alTruthy(dfwd) { return d0 }; return d1 }()
 				dq := func() any { if (alMod(dlo, 8) == 0) { return alDiv(dlo, 8) }; return 999 }()
-				dqOk := ((dq >= -64) && (dq <= 63) && ((!(nth(3, m1) == 28)) || (dlo >= 232)))
+				dqOk := ((dq >= -64) &&
+					(dq <= 63) &&
+					((!(nth(3, m1) == 28)) || (dlo >= 232)) &&
+					(!((nth(3, m1) == 29) && (dlo >= -16) && (dlo <= 8))))
 				if (!alTruthy(dqOk)) {
 					return nil
 				} else if (alTruthy(sfwd) || alTruthy(srev)) {
@@ -4377,7 +4380,10 @@ func xaBeA64PostFindCsetDef(revTail any, bop any, r any, rbit any, tgt any, fuel
 			alEqual(nth(1, ins), r) &&
 			alEqual(nth(4, ins), 0) &&
 			(nth(2, ins) < 31) &&
-			alTruthy(xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2, ins))))) {
+			((midsFwd == nil) ||
+				((nth(2, ins) >= 0) &&
+					(nth(2, ins) <= 28) &&
+					alTruthy(xaBeA64PostMidsNoWriteP(midsFwd, xaBeA64PeepGbit(nth(2, ins))))))) {
 			bit := (alWrap((64 - nth(3, ins))) & 63)
 			return alCons([]any{
 				func() any { if alEq(bop, alSym("cbz")) { return alSym("tbz") }; return alSym("tbnz") }(),
@@ -4452,6 +4458,8 @@ func xaBeA64PostB1Step(ins any, b1m any) any {
 	d := func() any {
 		if alEq(op, alSym("movk")) {
 			return xaBeA64PeepGbit(nth(1, ins))
+		} else if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+			return (alShr(ud, 29) | 262144)
 		} else if (ud == 536870911) {
 			return 536870911
 		} else {
@@ -4461,7 +4469,11 @@ func xaBeA64PostB1Step(ins any, b1m any) any {
 	b1a := (b1m & (536870911 ^ d))
 	if (alEq(op, alSym("cset")) && (nth(1, ins) < 29)) {
 		return (b1a | xaBeA64PeepGbit(nth(1, ins)))
-	} else if (alEq(op, alSym("movz")) && (nth(1, ins) < 29) && (nth(3, ins) == 0) && (nth(2, ins) <= 1)) {
+	} else if (alEq(op, alSym("movz")) &&
+		(nth(1, ins) < 29) &&
+		(nth(3, ins) == 0) &&
+		(nth(2, ins) >= 0) &&
+		(nth(2, ins) <= 1)) {
 		return (b1a | xaBeA64PeepGbit(nth(1, ins)))
 	} else if (alEq(op, alSym("and-bm")) && (nth(1, ins) < 29) && (nth(3, ins) == 0) && (nth(4, ins) == 0)) {
 		return (b1a | xaBeA64PeepGbit(nth(1, ins)))

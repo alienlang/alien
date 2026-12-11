@@ -1687,57 +1687,57 @@
     ((and (fx> (car hs) lh) (fx<= (car hs) le)) nil)
     (t (xa-be-wasm-lh-innermost-p (cdr hs) lh le))))
 
-;; Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
-(def xa-be-wasm-lh-match-vpair (insts ii n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 cands)
-  (if (fx>= (fx+ ii 1) n)
-    nil
-    (let* ((ins0 (xa-air-v-inst-at insts ii))
-           (ins1 (xa-air-v-inst-at insts (fx+ ii 1)))
-           (op0 (str (xa-air-inst-op ins0)))
-           (op1 (str (xa-air-inst-op ins1))))
-      (if (not (and (equal op0 op1) (or (equal op0 "v.load") (equal op0 "v.store"))))
-        nil
-        (let* ((a0 (xa-air-inst-args ins0))
-               (a1 (xa-air-inst-args ins1))
-               (bop0 (nth 1 a0)) (oop0 (nth 2 a0))
-               (bop1 (nth 1 a1)) (oop1 (nth 2 a1))
-               (v128-ok (if (equal op0 "v.load")
-                          (and (xa-be-wasm-v128-ty-p (xa-air-v-dst-type (car (xa-air-inst-dsts ins0))))
-                               (xa-be-wasm-v128-ty-p (xa-air-v-dst-type (car (xa-air-inst-dsts ins1)))))
-                          (and (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a0) valtbl))
-                               (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a1) valtbl))))))
-          (if (not (and v128-ok (equal bop0 bop1) (eq (xa-air-v-op-tag bop0) 'var)
-                        (eq (xa-air-v-op-tag oop0) 'var) (eq (xa-air-v-op-tag oop1) 'var)))
-            nil
-            (let* ((bsym (xa-air-v-op-arg1 bop0))
-                   (bnm (str bsym))
-                   (onm0 (str (xa-air-v-op-arg1 oop0)))
-                   (onm1 (str (xa-air-v-op-arg1 oop1)))
-                   (m0 (xa-be-wasm-lh-match-idx onm0 1 0 iv-nm aff sar3))
-                   (m1 (xa-be-wasm-lh-match-idx onm1 1 0 iv-nm aff sar3)))
-              (if (and (not (null m0)) (not (null m1))
-                       (= (car m0) (car m1)) (= (cdr m1) (+ (cdr m0) 16))
-                       (xa-be-wasm-lh-inv-p bnm defs hpm inv-map))
-                (let* ((sh (car m0)) (k (cdr m0)) (e (+ k 32))
-                       (ck (cat bnm (cat (bytes-byte 0) (cat "1:" (str sh)))))
-                       (prev (get cands ck))
-                       (vk (cat (str bi) (cat ":" (cat bnm (cat ":" onm0)))))
-                       (ent (if (null prev)
-                              (list bsym 1 sh k e nil is-body (list vk))
-                              (list bsym 1 sh (if (< k (nth 3 prev)) k (nth 3 prev))
-                                    (if (> e (nth 4 prev)) e (nth 4 prev))
-                                    (nth 5 prev) (or (nth 6 prev) is-body) (cons vk (nth 7 prev))))))
-                  (put cands ck ent))
-                nil))))))))
+;; Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`.
+(def xa-be-wasm-lh-match-vpair (insts ii n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)
+  (let ((key (fx+ (fx* bi 4294967296) ii)))
+    (if (or (fx>= (fx+ ii 1) n) (null vp-pos) (null (get vp-pos key)))
+      nil
+      (let* ((ins0 (xa-air-v-inst-at insts ii))
+             (ins1 (xa-air-v-inst-at insts (fx+ ii 1)))
+             (op0 (str (xa-air-inst-op ins0)))
+             (op1 (str (xa-air-inst-op ins1))))
+        (if (not (and (equal op0 op1) (or (equal op0 "v.load") (equal op0 "v.store"))))
+          nil
+          (let* ((a0 (xa-air-inst-args ins0))
+                 (a1 (xa-air-inst-args ins1))
+                 (bop0 (nth 1 a0)) (oop0 (nth 2 a0))
+                 (bop1 (nth 1 a1)) (oop1 (nth 2 a1))
+                 (v128-ok (if (equal op0 "v.load")
+                            (and (xa-be-wasm-v128-ty-p (xa-air-v-dst-type (car (xa-air-inst-dsts ins0))))
+                                 (xa-be-wasm-v128-ty-p (xa-air-v-dst-type (car (xa-air-inst-dsts ins1)))))
+                            (and (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a0) valtbl))
+                                 (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a1) valtbl))))))
+            (if (not (and v128-ok (equal bop0 bop1) (eq (xa-air-v-op-tag bop0) 'var)
+                          (eq (xa-air-v-op-tag oop0) 'var) (eq (xa-air-v-op-tag oop1) 'var)))
+              nil
+              (let* ((bsym (xa-air-v-op-arg1 bop0))
+                     (bnm (str bsym))
+                     (onm0 (str (xa-air-v-op-arg1 oop0)))
+                     (onm1 (str (xa-air-v-op-arg1 oop1)))
+                     (m0 (xa-be-wasm-lh-match-idx onm0 1 0 iv-nm aff sar3))
+                     (m1 (xa-be-wasm-lh-match-idx onm1 1 0 iv-nm aff sar3)))
+                (if (and (not (null m0)) (not (null m1))
+                         (= (car m0) (car m1)) (= (cdr m1) (+ (cdr m0) 16))
+                         (xa-be-wasm-lh-inv-p bnm defs hpm inv-map))
+                  (let* ((sh (car m0)) (k (cdr m0)) (e (+ k 32))
+                         (ck (cat bnm (cat (bytes-byte 0) (cat "1:" (str sh)))))
+                         (prev (get cands ck))
+                         (ent (if (null prev)
+                                (list bsym 1 sh k e nil is-body (list key))
+                                (list bsym 1 sh (if (< k (nth 3 prev)) k (nth 3 prev))
+                                      (if (> e (nth 4 prev)) e (nth 4 prev))
+                                      (nth 5 prev) (or (nth 6 prev) is-body) (cons key (nth 7 prev))))))
+                    (put cands ck ent))
+                  nil)))))))))
 
 ;; Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-(def xa-be-wasm-lh-collect-all-blks (blks bi le iv-nm defs hpm inv-map valtbl aff sar3 cands)
+(def xa-be-wasm-lh-collect-all-blks (blks bi le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)
   (if (fx> bi le)
     cands
     (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
            (c2 (xa-be-wasm-lh-collect-insts insts 0 (xa-air-v-ninsts insts) bi t
-                 iv-nm defs hpm inv-map valtbl aff sar3 cands)))
-      (xa-be-wasm-lh-collect-all-blks blks (fx+ bi 1) le iv-nm defs hpm inv-map valtbl aff sar3 c2))))
+                 iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)))
+      (xa-be-wasm-lh-collect-all-blks blks (fx+ bi 1) le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos c2))))
 
 ;; Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
 (def xa-be-wasm-lh-commit-v (cks cands iv-sym lim-op step le-p skip vp-skip hacc)
@@ -1754,16 +1754,16 @@
 
 ;; Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
 (def xa-be-wasm-lh-plan-loop (blks lh le body-bi bidx all-hs iv-sym iv-nm lim-norm step le-p
-                              trap-ok ninsts defs hpm inv-map valtbl aff sar3 skip vp-skip lhoist ghoist)
+                              trap-ok ninsts defs hpm inv-map valtbl aff sar3 vp-pos skip vp-skip lhoist ghoist)
   (let ((cm1 (if trap-ok
-               (let ((c1 (xa-be-wasm-lh-collect-chain blks body-bi lh le bidx iv-nm defs hpm inv-map valtbl aff sar3 (map))))
+               (let ((c1 (xa-be-wasm-lh-collect-chain blks body-bi lh le bidx iv-nm defs hpm inv-map valtbl aff sar3 vp-pos (map))))
                  (xa-be-wasm-lh-commit-v (map-keys c1) c1 iv-sym lim-norm step le-p skip vp-skip nil))
                nil)))
     (cond
       ((and (not (null cm1)) (not (null (nth 2 cm1))))
        (list (nth 0 cm1) (nth 1 cm1) (put lhoist lh (nth 2 cm1)) ghoist))
       ((and (xa-be-wasm-lh-innermost-p all-hs lh le) (fx<= ninsts 80))
-       (let* ((c2 (xa-be-wasm-lh-collect-all-blks blks (fx+ lh 1) le iv-nm defs hpm inv-map valtbl aff sar3 (map)))
+       (let* ((c2 (xa-be-wasm-lh-collect-all-blks blks (fx+ lh 1) le iv-nm defs hpm inv-map valtbl aff sar3 vp-pos (map)))
               (cm2 (xa-be-wasm-lh-commit-v (map-keys c2) c2 iv-sym lim-norm step le-p (map) (map) nil)))
          (if (null (nth 2 cm2))
            (list skip vp-skip lhoist ghoist)
@@ -2498,7 +2498,7 @@
   (or (= st 1) (= st 8) (= st 16) (= st 32) (= st 64) (= st 128) (= st 256)))
 
 ;; True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`).
-(def- xa-be-wasm-vlh-i64-ty-p (ty)
+(def xa-be-wasm-vlh-i64-ty-p (ty)
   (let ((s (xa-be-wasm-tyname ty)))
     (or (equal s "i64") (equal s "val") (equal s "ptr"))))
 
@@ -2587,16 +2587,15 @@
                                     (if (> e (nth 4 prev)) e (nth 4 prev)) (cons key (nth 5 prev))))))
                   (xa-be-wasm-vlh-collect insts (fx+ ii 1) n bi iv-nm defs hpm inv-map aff sarm (put cands ck ent)))))))))))
 
-;; Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`.
+;; Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`.
 (def- xa-be-wasm-vlh-scan-pure (insts ii n ng defs)
   (if (fx>= ii n)
     (cons t defs)
     (let ((ins (xa-air-v-inst-at insts ii)))
       (if (or (xa-be-wasm-safepoint-p ins ng) (xa-be-wasm-may-grow-p ins ng))
         (cons nil defs)
-        (let ((ds (xa-air-inst-dsts ins)))
-          (xa-be-wasm-vlh-scan-pure insts (fx+ ii 1) n ng
-            (if (pairp ds) (put defs (str (xa-air-v-dst-name (car ds))) t) defs)))))))
+        (xa-be-wasm-vlh-scan-pure insts (fx+ ii 1) n ng
+          (xa-be-wasm-lh-add-params (xa-air-inst-dsts ins) defs))))))
 
 ;; Validate single back-edge from `body` to `lh`, returning `(cons step inv-map)` or nil.
 (def- xa-be-wasm-vlh-chk-back (args iv-pi iv-nm hps aff hpm)

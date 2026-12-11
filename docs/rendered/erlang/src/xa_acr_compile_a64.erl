@@ -1324,10 +1324,15 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
             DataNorm0 = al_nth(5, Vv),
             UserLfuncs = xa_air_mod_funcs(Lmod1),
             URefs0 = xa_air_rt_shake_scan_mod_fns(UserLfuncs, nil),
-            OptUserRefs0 = case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
-                true -> URefs0;
-                false -> xa_rev_prepend(BcloRefs1, URefs0)
-            end,
+            HasStPut = xa_acr_refs_has_p("rt_b_recv_stash_put", URefs0),
+            HasStTake = xa_acr_refs_has_p("rt_b_recv_stash_take", URefs0),
+            OptUserRefs0 = xa_acr_add_stash_opt_refs(
+                URefs0,
+                case (BcloRefs1 =:= nil orelse BcloRefs1 =:= []) of
+                    true -> URefs0;
+                    false -> xa_rev_prepend(BcloRefs1, URefs0)
+                end
+            ),
             OptUserRefs1 = al_cons("rt_acr_gc_run", OptUserRefs0),
             OptUserRefs = case al_truthy(PreemptP) of
                 true -> al_cons("rt_acr_poll_slow", OptUserRefs1);
@@ -1376,7 +1381,7 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
                     BcloTbl = xa_air_rt_bclo_table(),
                     BcloRefs2 = xa_be_a64_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(OptLmod, Cmod0c)),
                     BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs2, BcloTbl, nil),
-                    URefs1 = xa_air_rt_shake_scan_mod_fns(OptFns, URefs0),
+                    URefs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(OptFns, URefs0), nil),
                     AsmRefs = xa_acr_rt_stock_asm_refs(),
                     URefs = case (AsmRefs =:= nil orelse AsmRefs =:= []) of
                         true -> URefs1;
@@ -1406,7 +1411,21 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
                     end,
                     OptChunks = al_nth(0, OptPl),
                     Cmod2 = xa_be_a64_cmod_reset_code(al_nth(1, OptPl)),
-                    AsmChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(xa_acr_shake_asm(A64AsmIr, lbl, Shaken), 0, xa_be_a64_stream_new(0, nil))),
+                    StA640 = case al_truthy(HasStPut) of
+                        true -> [[lbl, "rt_b_recv_stash_put"], [b, "rt_acr_recv_stash_put"]];
+                        false -> nil
+                    end,
+                    StA64 = case al_truthy(HasStTake) of
+                        true -> xa_append_fast(StA640, [[lbl, "rt_b_recv_stash_take"], [b, "rt_acr_recv_stash_take"]]);
+                        false -> StA640
+                    end,
+                    AsmChunk = xa_be_a64_stream_finish_chunk(
+                        xa_be_a64_stream_add_fn_ir(
+                            xa_append_fast(StA64, xa_acr_shake_asm(A64AsmIr, lbl, Shaken)),
+                            0,
+                            xa_be_a64_stream_new(0, nil)
+                        )
+                    ),
                     Ipr = xa_be_a64_init_program_ir(Cmod2, TopFn, FnLblMap),
                     Modf = al_car(Ipr),
                     InitIr = al_cdr(Ipr),

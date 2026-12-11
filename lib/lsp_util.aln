@@ -11,7 +11,7 @@
           parse-clen charset-ok-p glued-clen find-clen clen-at-p ctype-at-p hskip-clen hskip-line-hcl cr-trim-end
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
-          safe-caps completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
+          safe-caps safe-abs-dir-p splice-bounded completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
           cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p)
 
   ;; True for an ASCII decimal digit byte.
@@ -602,6 +602,28 @@
       ((fx< i 0) -1)
       ((fx= (byte p i) 47) i)
       (t (last-slash p (fx- i 1)))))
+
+  ;; True when p[i..n) contains no "." or ".." path segment between '/' separators.
+  (def- no-dot-segs-loop ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((sl (bytes-find-byte p i 47))
+             (e (if (fx< sl 0) n sl))
+             (seg-len (fx- e i)))
+        (cond
+          ((and (fx= seg-len 1) (fx= (byte p i) 46)) nil)
+          ((and (fx= seg-len 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i 1)) 46)) nil)
+          (t (no-dot-segs-loop p (fx+ e 1) n))))))
+
+  ;; True for an absolute directory path free of control bytes and "." / ".." traversal segments.
+  (def safe-abs-dir-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 0) (fx= (byte p 0) 47) (not (ctl-in-p p 0 n)) (no-dot-segs-loop p 1 n))))
+
+  ;; Splices nt into text[lo..hi) unless the result would exceed body-cap (32 MiB), in which case text stays unchanged.
+  (def splice-bounded ((text str) (lo i64) (hi i64) (nt str)) -> str
+    (let ((new-len (fx+ (fx- (len text) (fx- hi lo)) (len nt))))
+      (if (fx> new-len (body-cap)) text (cat (sub text 0 lo) nt (sub text hi (len text))))))
 
   ;; Capability list option kept only when it is a plain comma list of capability names starting with a letter.
   (def safe-caps ((s str)) -> str

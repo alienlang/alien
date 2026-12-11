@@ -19,40 +19,118 @@
   (def default-automata-limits () -> AutomataLimits
     (make-automatalimits 8388608 16777216 1048576 16777216))
 
-  ;; Extends a known common prefix, comparing arbitrary unsigned bytes.
-  (def common-prefix ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
+  ;; Byte-by-byte tail of common-prefix for the final < 7 bytes (or out-of-bounds parity).
+  (def- cp-byte ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
     (if (and (fx< h n) (fx= (byte a (fx+ ai h)) (byte b (fx+ bi h))))
-      (common-prefix a ai b bi n (fx+ h 1)) h))
+      (cp-byte a ai b bi n (fx+ h 1)) h))
+
+  ;; Compares 7 unsigned bytes per step via bytes-u56-at; returns >= 0 on mismatch or (-1 - h) past wend.
+  (def- cp-word ((a str) (ai i64) (b str) (bi i64) (h i64) (wend i64)) -> i64
+    (if (fx> h wend)
+      (fx- -1 h)
+      (let ((d (fxxor (bytes-u56-at a (fx+ ai h)) (bytes-u56-at b (fx+ bi h)))))
+        (if (fx= d 0)
+          (cp-word a ai b bi (fx+ h 7) wend)
+          (fx+ h (fxshr (i64-ctz d) 3))))))
+
+  ;; Extends a known common prefix, comparing arbitrary unsigned bytes 7 at a time when safe.
+  (def common-prefix ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
+    (if (fx>= h n)
+      h
+      (let ((ha (fx+ ai h)) (hb (fx+ bi h)))
+        (if (or (fx< h 0) (fx< ha 0) (fx< hb 0))
+          (cp-byte a ai b bi n h)
+          (let* ((ra (fx- (len a) ai)) (rb (fx- (len b) bi))
+                 (rmin (if (fx< ra rb) ra rb))
+                 (lim (if (fx< n rmin) n rmin))
+                 (wend (fx- lim 7)))
+            (if (fx> h wend)
+              (cp-byte a ai b bi n h)
+              (let ((d (fxxor (bytes-u56-at a ha) (bytes-u56-at b hb))))
+                (if (not (fx= d 0))
+                  (fx+ h (fxshr (i64-ctz d) 3))
+                  (let ((r (cp-word a ai b bi (fx+ h 7) wend)))
+                    (if (fx>= r 0) r (cp-byte a ai b bi n (fx- -1 r))))))))))))
 
   ;; Orders binary strings without locale, decoding, or substring allocations.
   (def byte-compare ((a str) (b str)) -> i64
     (let* ((n (len a)) (m (len b)) (h (common-prefix a 0 b 0 (if (fx< n m) n m) 0)))
       (if (or (fx= h n) (fx= h m)) (fx- n m) (fx- (byte a h) (byte b h)))))
 
-  ;; Prefix sums initialize the write cursor for each radix bucket.
-  (def- starts ((cnt !i32-vec) (i i64) (total i64)) -> !i32-vec
-    (if (fx= i 256) cnt
+  ;; Clears all 256 radix-bucket counts in place between passes.
+  (def- clear-cnt ((cnt !i32-vec) (i i64)) -> !i32-vec
+    (if (fx= i 256) cnt (clear-cnt (i32-vec-set cnt i 0) (fx+ i 1))))
+
+  ;; Prefix sums initialize the write cursor for each radix bucket and record max bucket size in cnt[256].
+  (def- starts ((cnt !i32-vec) (i i64) (total i64) (mx i64)) -> !i32-vec
+    (if (fx= i 256) (i32-vec-set cnt 256 mx)
       (let ((n (i32-vec-ref cnt i)))
-        (starts (i32-vec-set cnt i total) (fx+ i 1) (fx+ total n)))))
+        (starts (i32-vec-set cnt i total) (fx+ i 1) (fx+ total n) (if (fx> n mx) n mx)))))
 
   ;; Histograms hold at most the already-validated length of the source.
-  (def- histogram ((src i32-vec) (shift i64) (i i64) (cnt !i32-vec)) -> !i32-vec
-    (if (fx= i (len src)) (starts cnt 0 0)
+  (def- histogram ((src &i32-vec) (shift i64) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
+    (if (fx= i n) (starts cnt 0 0 0)
       (let ((b (fxand (fxshr (i32-vec-ref src i) shift) 255)))
-        (histogram src shift (fx+ i 1) (i32-vec-set cnt b (fx+ (i32-vec-ref cnt b) 1))))))
+        (histogram src shift (fx+ i 1) n (i32-vec-set cnt b (fx+ (i32-vec-ref cnt b) 1))))))
 
-  ;; Stable scatter preserves order established by preceding low-digit passes.
-  (def- scatter ((src i32-vec) (shift i64) (i i64) (cnt !i32-vec) (dst !i32-vec)) -> i32-vec
-    (if (fx= i (len src)) dst
+  ;; Stable scatter for ping-pong radix passes, tail-calling radix-pp with swapped buffers.
+  (def- scatter-pp ((src !i32-vec) (dst !i32-vec) (cnt !i32-vec) (shift i64) (i i64) (n i64) (upper i64)) -> i32-vec
+    (if (fx= i n)
+      (radix-pp dst src cnt (fx+ shift 8) upper n)
       (let* ((v (i32-vec-ref src i)) (b (fxand (fxshr v shift) 255)) (p (i32-vec-ref cnt b)))
-        (scatter src shift (fx+ i 1) (i32-vec-set cnt b (fx+ p 1)) (i32-vec-set dst p v)))))
+        (scatter-pp src (i32-vec-set dst p v) (i32-vec-set cnt b (fx+ p 1)) shift (fx+ i 1) n upper))))
 
-  ;; Higher passes can be skipped when the source text fits in fewer radix digits.
-  (def- radix ((v i32-vec) (shift i64) (upper i64)) -> i32-vec
-    (if (or (fx>= shift 32) (fx<= upper 0) (fx= (fxshr upper shift) 0)) v
-      (radix (scatter v shift 0 (histogram v shift 0 (i32-vec-make 256 0)) (i32-vec-make (len v) 0))
-        (fx+ shift 8) upper)))
+  ;; Ping-pong radix passes reusing two affine buffers and one 257-slot histogram with zero per-pass allocations.
+  (def- radix-pp ((src !i32-vec) (dst !i32-vec) (cnt !i32-vec) (shift i64) (upper i64) (n i64)) -> i32-vec
+    (if (or (fx>= shift 32) (fx<= upper 0) (fx= (fxshr upper shift) 0))
+      src
+      (let (((c1 !i32-vec) (histogram src shift 0 n (clear-cnt cnt 0))))
+        (if (fx= (i32-vec-ref c1 256) n)
+          (radix-pp src dst c1 (fx+ shift 8) upper n)
+          (scatter-pp src dst c1 shift 0 n upper)))))
+
+  ;; First scatter reads immutable input v into fresh dst and only allocates a second buffer if another pass runs.
+  (def- scatter-first ((v i32-vec) (dst !i32-vec) (cnt !i32-vec) (shift i64) (i i64) (n i64) (upper i64)) -> i32-vec
+    (if (fx= i n)
+      (let ((next (fx+ shift 8)))
+        (if (or (fx>= next 32) (fx= (fxshr upper next) 0))
+          dst
+          (radix-pp dst (i32-vec-make n 0) cnt next upper n)))
+      (let* ((x (i32-vec-ref v i)) (b (fxand (fxshr x shift) 255)) (p (i32-vec-ref cnt b)))
+        (scatter-first v (i32-vec-set dst p x) (i32-vec-set cnt b (fx+ p 1)) shift (fx+ i 1) n upper))))
+
+  ;; First radix pass reads immutable input v, skipping uniform bytes without allocating a copy.
+  (def- radix-first ((v i32-vec) (cnt !i32-vec) (shift i64) (upper i64) (n i64)) -> i32-vec
+    (if (or (fx>= shift 32) (fx<= upper 0) (fx= (fxshr upper shift) 0))
+      v
+      (let (((c1 !i32-vec) (histogram v shift 0 n (if (fx= shift 0) cnt (clear-cnt cnt 0)))))
+        (if (fx= (i32-vec-ref c1 256) n)
+          (radix-first v c1 (fx+ shift 8) upper n)
+          (scatter-first v (i32-vec-make n 0) c1 shift 0 n upper)))))
+
+  ;; Shifts larger masked keys right in place for stable small-array insertion sort.
+  (def- ins-shift ((a !i32-vec) (j i64) (val i64) (key i64) (mask i64)) -> !i32-vec
+    (if (fx>= j 0)
+      (let ((aj (i32-vec-ref a j)))
+        (if (fx> (fxand aj mask) key)
+          (ins-shift (i32-vec-set a (fx+ j 1) aj) (fx- j 1) val key mask)
+          (i32-vec-set a (fx+ j 1) val)))
+      (i32-vec-set a (fx+ j 1) val)))
+
+  ;; Copies src[i..n) into a fresh affine buffer while maintaining stable masked-key sorted prefix [0..i).
+  (def- ins-sort ((src i32-vec) (dst !i32-vec) (i i64) (n i64) (mask i64)) -> i32-vec
+    (if (fx>= i n)
+      dst
+      (let ((val (i32-vec-ref src i)))
+        (ins-sort src (ins-shift dst (fx- i 1) val (fxand val mask) mask) (fx+ i 1) n mask))))
 
   ;; Sorts already bounded nonnegative offsets in linear time with at most four passes.
   (def sort-offsets ((v i32-vec) (upper i64)) -> i32-vec
-    (if (fx< (len v) 2) v (radix v 0 upper))))
+    (let ((n (len v)))
+      (cond
+        ((or (fx< n 2) (fx<= upper 0)) v)
+        ((fx<= n 32)
+         (let ((mask (cond ((fx>= upper 16777216) 4294967295) ((fx>= upper 65536) 16777215)
+                           ((fx>= upper 256) 65535) (t 255))))
+           (ins-sort v (i32-vec-make n 0) 0 n mask)))
+        (t (radix-first v (i32-vec-make 257 0) 0 upper n))))))

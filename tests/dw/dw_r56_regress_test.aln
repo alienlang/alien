@@ -592,11 +592,37 @@
                       (_ nil))))
     (and col-hi col-neg flt-ovf flt-prec lag-ok un-bad setop-bad lag-bool lag-false)))
 
+;; Builds k nested ExprNeg wrappers around inner.
+(def- nest-neg-expr ((k i64) (inner p/DwExpr)) -> p/DwExpr
+  (if (fx<= k 0) inner (nest-neg-expr (fx- k 1) (p/ExprNeg inner))))
+
+;; Builds k nested PredNot wrappers around inner.
+(def- nest-not-pred ((k i64) (inner p/DwPred)) -> p/DwPred
+  (if (fx<= k 0) inner (nest-not-pred (fx- k 1) (p/PredNot inner))))
+
+;; Adversarial SQL renderer regressions: reject '|' function smuggling, invalid UTF-8 identifiers, and deep ASTs.
+(def sql-render-security-regress () -> bool
+  (let* ((sc (match (s/dw-make-schema "t" (s/dw-pvec-from-list (list (s/make-dwcoldef "x" (s/DwI64) nil))) (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "sc"))))
+         (tbl (c/make-dwtable sc (pvec-empty) 0 nil))
+         (tabs (put (map) "t" tbl))
+         (scan (p/PlanScan "t" (pvec-push (pvec-empty) 0) nil))
+         (pipe-plan (p/PlanFilter scan (p/PredCmp (p/CmpEq)
+                                         (p/ExprFunc "abs|floor" (pvec-push (pvec-empty) (p/ExprCol 0)))
+                                         (p/ExprLit (s/DwValI64 1)))))
+         (deep-expr-plan (p/PlanFilter scan (p/PredCmp (p/CmpEq) (nest-neg-expr 200 (p/ExprCol 0)) (p/ExprLit (s/DwValI64 1)))))
+         (deep-pred-plan (p/PlanFilter scan (nest-not-pred 200 (p/PredTrue)))))
+    (and (res/err-p (sr/sql-quote-ident (cat "a" (bytes-byte 255))))
+         (res/err-p (sr/sql-quote-ident (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 175))))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs pipe-plan))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs deep-expr-plan))
+         (res/err-p (sr/dw-render-query (sr/DialectPostgres) tabs deep-pred-plan)))))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
            (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
-           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress)
+           (sql-render-regress) (sql-render-security-regress) (exec-helper-smoke) (p2-multijoin-regress)
            (aql-wire-regress))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))

@@ -48,6 +48,30 @@
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (if (fx= (cdr p) r) acc (cons p acc))))))
 
+;; Find another live GPR aliased to `r` in copy alist `cm`, or -1.
+(def- xa-be-x64-peep-copy-peer (r cm)
+  (cond
+    ((null cm) -1)
+    ((fx= (car (car cm)) r) (cdr (car cm)))
+    ((fx= (cdr (car cm)) r) (car (car cm)))
+    (t (xa-be-x64-peep-copy-peer r (cdr cm)))))
+
+;; Rewrite stack-slot entries cached in `r` to peer GPR `p`.
+(def- xa-be-x64-peep-al-xfer-slot-loop (r p al acc)
+  (if (null al)
+    acc
+    (let ((e (car al)))
+      (xa-be-x64-peep-al-xfer-slot-loop r p (cdr al)
+        (cons (if (fx= (cdr e) r) (cons (car e) p) e) acc)))))
+
+;; Transfer stack-slot entries cached in `r` to a live copy peer in `cm`, else drop them (zero-alloc when absent).
+(def- xa-be-x64-peep-al-xfer-slot-reg (r cm sm)
+  (if (or (null sm) (not (xa-be-x64-peep-al-has-slot-reg-p r sm))) sm
+    (let ((p (if (null cm) -1 (xa-be-x64-peep-copy-peer r cm))))
+      (if (and (fx>= p 0) (not (fx= p 4)) (not (fx= p 5)))
+        (xa-be-x64-peep-al-xfer-slot-loop r p sm nil)
+        (xa-be-x64-peep-al-del-slot-reg-loop r sm nil)))))
+
 ;; Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-slot-reg (r al acc)
   (if (and (null acc) (not (xa-be-x64-peep-al-has-slot-reg-p r al))) al (xa-be-x64-peep-al-del-slot-reg-loop r al acc)))
@@ -748,7 +772,7 @@
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
          (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
                 (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil)))
+                (sm1 (xa-be-x64-peep-al-xfer-slot-reg r copy-m slot-m))
                 (km0 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
                 (km1 (if (or (fx= r 4) (fx= r 5)) km0 (cons (cons r imm) km0))))
            (if (and (equal imm 0) (xa-be-x64-peep-flags-dead-next-p r1 (cdr ref-m) 8))
@@ -812,43 +836,28 @@
          (t
           (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m (list 'test-rr a b) back-m edge-cm (cons ins acc))))))
     (15
-     (let ((r (cadr ins)) (lbl (nth 2 ins)))
-       (if (and (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) r) (fx= (nth 2 (car r1)) r) (fx= (nth 3 (car r1)) 0))
-         (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-                (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil)))
-                (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
-                (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
-           (xa-be-x64-peep-run-ex (cdr r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons (list 16 r lbl) acc)))
-         (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-                (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil)))
-                (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
-                (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
-           (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))))
+     (let* ((r (cadr ins)) (lbl (nth 2 ins))
+            (fold (and (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) r) (fx= (nth 2 (car r1)) r) (fx= (nth 3 (car r1)) 0)))
+            (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
+            (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg r copy-m slot-m))
+            (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
+            (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
+       (xa-be-x64-peep-run-ex (if fold (cdr r1) r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm
+         (cons (if fold (list 16 r lbl) ins) acc))))
     (14
      (xa-be-x64-peep-arm-14 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-            (148
-     (let ((fls (if (pairp r1) (xa-be-x64-peep-fold-leasib-load ins (car r1)) nil)))
-       (if (not (null fls))
-         (let* ((r (nth 1 fls))
-                (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-                (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil)))
-                (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
-                (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
-           (xa-be-x64-peep-run-ex (cdr r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons fls acc)))
-         (let* ((d (cadr ins))
-                (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
-                (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-                (sm1
-                  (cond
-                    ((or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) nil)
-                    ((null slot-m) nil)
-                    (t (xa-be-x64-peep-al-del-slot-reg d slot-m nil))))
-                (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
-                (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
-           (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))))
+    (148
+     (let* ((fls (if (pairp r1) (xa-be-x64-peep-fold-leasib-load ins (car r1)) nil))
+            (d (if (null fls) (cadr ins) (nth 1 fls)))
+            (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
+            (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
+            (sm1 (if (and (null fls) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5))) nil
+                   (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m)))
+            (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
+            (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
+       (xa-be-x64-peep-run-ex (if (null fls) r1 (cdr r1)) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm
+         (cons (if (null fls) ins fls) acc))))
     (145
      (xa-be-x64-peep-arm-145 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (else (xa-be-x64-peep-run-ex-tail-b ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))))
@@ -971,14 +980,14 @@
            (xa-be-x64-peep-run-ex (cons nst (cdr r1)) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
            (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
                   (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-                  (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+                  (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
                   (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
                   (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
              (xa-be-x64-peep-run-ex (cons nst (cdr r1)) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))))
       (t
        (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
               (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-              (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+              (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
               (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
               (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
@@ -1212,7 +1221,7 @@
          (xa-be-x64-peep-run-ex (cons (list 148 d s s sc 0) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
          (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
                 (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+                (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
                 (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil))))
            (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))))
     (189
@@ -1223,7 +1232,7 @@
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
             (km0 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
             (km1 (if (and (fx= op 163) (fx= d (nth 2 ins)) (not (fx= d 4)) (not (fx= d 5)))
                    (cons (cons d 0) km0)
@@ -1291,14 +1300,15 @@
          (s (nth 2 ins))
          (sc (if (null const-m) nil (xa-be-x64-peep-al-get s const-m)))
          (fcl (if (and (pairp r1) (not (fx= d 4)) (not (fx= d 5)) (not (fx= d s)))
-                (xa-be-x64-peep-fold-lea-load (list 14 d s 0) (car r1))
-                nil)))
+                (xa-be-x64-peep-fold-lea-load (list 14 d s 0) (car r1)) nil))
+         (cs (if (null fcl) (xa-be-x64-peep-try-comm-swap d s r1 ref-m) nil)))
     (cond
       ((fx= d s)
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((not (null fcl))
        (xa-be-x64-peep-run-ex (cons fcl (cdr r1)) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-      ;; Fold `(1 d s) (2 11 5 off) (23/25/26/27/37 d 11)` -> `(2 d 5 off) (op d s)` when `r11` is dead right after.
+      ((not (null cs))
+       (xa-be-x64-peep-run-ex (cons cs (cdr (cdr r1))) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
       ((and (not (fx= d 4)) (not (fx= d 5)) (not (fx= d 11)) (not (fx= s 4)) (not (fx= s 5)) (not (fx= s 11))
             (not (fx= d s)) (pairp r1) (fx= (car (car r1)) 2) (fx= (cadr (car r1)) 11) (fx= (nth 2 (car r1)) 5)
             (pairp (cdr r1))
@@ -1337,7 +1347,7 @@
            (xa-be-x64-peep-run-ex r2 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m nil back-m edge-cm acc)
            (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
                   (am1 (cons (cons d (cons s imm)) (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil))))
-                  (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+                  (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
                   (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil))))
              (xa-be-x64-peep-run-ex r2 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 (cons 'logic d) back-m edge-cm
                (cons ins1 (cons ins acc)))))))
@@ -1356,7 +1366,7 @@
             (or (fx= (car (car r1)) 11) (fx= (car (car r1)) 12))
             (fx= (nth 1 (car r1)) d)
             (let ((disp (if (fx= (car (car r1)) 11) (nth 2 (car r1)) (fx- 0 (nth 2 (car r1))))))
-              (and (xa-be-x64-i32-fits disp) (xa-be-x64-peep-flags-dead-next-p (cdr r1) (cdr ref-m) 8))))
+              (and (xa-be-x64-i32-fits disp) (xa-be-x64-peep-flags-dead-next-p (cdr r1) (cdr ref-m) 16))))
        (let ((disp (if (fx= (car (car r1)) 11) (nth 2 (car r1)) (fx- 0 (nth 2 (car r1))))))
          (if (fx= disp 0)
            (xa-be-x64-peep-run-ex (cons ins (cdr r1)) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
@@ -1385,35 +1395,29 @@
        (let* ((cm0 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
               (cm1 (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5)) cm0 (cons (cons d s) cm0)))
               (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-              (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+              (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
               (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
               (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
 ;; `(2 r base off)` load arm.
 (def xa-be-x64-peep-arm-2 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
-  (let ((r (cadr ins)) (base (nth 2 ins)) (off (nth 3 ins)))
-    (if (and (fx= base 5) (fx< off 0) (fx>= off safe-slot-min))
-      (let ((cached (if (null slot-m) nil (xa-be-x64-peep-al-get off slot-m))))
-        (cond
-          ((and (not (null cached)) (fx= cached r))
-           (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-          ((not (null cached))
-           (xa-be-x64-peep-run-ex (cons (list 1 r cached) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-          (t
-           (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-                  (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                  (sm0 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r (xa-be-x64-peep-al-del-slot-off off slot-m nil) nil)))
-                  (sm1 (if (fx= r 5) sm0 (cons (cons off r) sm0)))
-                  (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
-                  (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
-             (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))))
-      (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-             (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil)))
-             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
-             (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
-        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))))
+  (let* ((r (cadr ins)) (base (nth 2 ins)) (off (nth 3 ins))
+         (sp-p (and (fx= base 5) (fx< off 0) (fx>= off safe-slot-min)))
+         (cached (if (and sp-p (not (null slot-m))) (xa-be-x64-peep-al-get off slot-m) nil)))
+    (cond
+      ((and (not (null cached)) (fx= cached r))
+       (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+      ((not (null cached))
+       (xa-be-x64-peep-run-ex (cons (list 1 r cached) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+      (t
+       (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
+              (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
+              (sm0 (xa-be-x64-peep-al-xfer-slot-reg r copy-m (if (and sp-p (not (null slot-m))) (xa-be-x64-peep-al-del-slot-off off slot-m nil) slot-m)))
+              (sm1 (if (and sp-p (not (fx= r 5))) (cons (cons off r) sm0) sm0))
+              (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
+              (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
+         (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
 ;; `(5 cc tgt)` jcc arm.
 (def xa-be-x64-peep-arm-5 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
@@ -1474,7 +1478,7 @@
               (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
               (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
               (fp-esc (and (fx= (car folded) 148) (or (fx= (nth 2 folded) 5) (fx= (nth 3 folded) 5))))
-              (sm1 (cond (fp-esc nil) ((null slot-m) nil) (t (xa-be-x64-peep-al-del-slot-reg r slot-m nil))))
+              (sm1 (if fp-esc nil (xa-be-x64-peep-al-xfer-slot-reg r copy-m slot-m)))
               (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))
               (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
          (xa-be-x64-peep-run-ex (cdr r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons folded acc))))
@@ -1514,10 +1518,7 @@
        (let* ((d (cadr ins))
               (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
               (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-              (sm1 (cond
-                     ((and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0)) nil)
-                     ((null slot-m) nil)
-                     (t (xa-be-x64-peep-al-del-slot-reg d slot-m nil))))
+              (sm1 (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0)) nil (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m)))
               (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil)))
               (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
@@ -1551,7 +1552,7 @@
       (t
        (let* ((cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
               (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-              (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
+              (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
               (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil))))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc)))))))
 
