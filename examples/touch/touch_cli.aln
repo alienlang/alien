@@ -6,6 +6,8 @@
 (import touch.aot_wasm32 :as wasm32)
 (import touch.ambp_stream :as amb)
 (import touch.dev_server :as ds)
+(import touch.web_bundle :as wb)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 
@@ -28,6 +30,8 @@
 ;; Report malformed invocations without starting compilers or touching the output.
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
+  (print "  touch_cli.aln init DIR [--name AppName]")
+  (print "  touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]")
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
   (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk|wasm|all --out DIR [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
   (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
@@ -186,20 +190,30 @@
        (progn (print path) 0))
       (t (progn (sys-unlink tmp) (fail (cat "cannot publish " path)))))))
 
-;; Compile through the checked frontend and preserve its diagnostic for editor iteration.
-(def- emit-bc ((source str)) -> (? str) !io
+;; Compile through the checked frontend and print rich file:line:col caret diagnostics on error.
+(def- emit-bc-at ((path str) (source str)) -> (? str) !io
   (match (bc/bc-compile-src source)
     ((bc/BcOk data) data)
-    ((bc/BcErr code msg) (progn (fail (cat "AMBC (" (str code) "): " msg)) nil))))
+    ((bc/BcErr code msg)
+     (progn
+       (print-err (fe/fe-format-diag source path code msg))
+       (fail (cat "AMBC (" (str code) "): " msg))
+       nil))))
+
+;; Compile through the checked frontend and preserve its diagnostic for editor iteration.
+(def- emit-bc ((source str)) -> (? str) !io
+  (emit-bc-at "<input>" source))
 
 ;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
-(def- build-direct-arm64 ((src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+(def- build-direct-arm64 ((source-path str) (src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((macho (equal target "ios-arm64"))
          (obj (cat dir "/direct-" target ".o"))
          (tgt (if macho (arm64/TgtIosArm64) (arm64/TgtAndroidArm64)))
          (r (arm64/aot-arm64-compile-src src "am_aot" tgt (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
     (if (arm64/aot-arm64-err? r)
-      (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r)))
+      (progn
+        (print-err (fe/fe-format-diag src source-path (arm64/aot-arm64-err-code r) (arm64/aot-arm64-err-msg r)))
+        (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r))))
       (progn
         (write-file obj (arm64/aot-arm64-ok-bytes r))
         (if (or (not release) (audit obj macho))
@@ -209,7 +223,7 @@
 ;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
 (def- build-aot ((source-path str) (src str) (target str) (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
-    (let ((rc (build-direct-arm64 src target release dir out)))
+    (let ((rc (build-direct-arm64 source-path src target release dir out)))
       (if (= rc 0) (write-linemap source-path src out) rc))
     (let* ((cc (sh/which "clang"))
            (macho (equal target "ios-arm64"))
@@ -360,7 +374,10 @@
 ;; Emit a Direct Wasm32 AOT module (`app.aot.wasm`), verify Wasm v1 magic & zero VM/reload/tape symbols.
 (def- build-wasm ((source-path str) (src str) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (wasm32/aot-wasm32-compile-src src)
-    ((wasm32/WasmAotErr code msg) (fail (cat "Wasm32 AOT (" (str code) "): " msg)))
+    ((wasm32/WasmAotErr code msg)
+     (progn
+       (print-err (fe/fe-format-diag src source-path code msg))
+       (fail (cat "Wasm32 AOT (" (str code) "): " msg))))
     ((wasm32/WasmAotOk bytes)
      (let ((staged (cat dir "/app.aot.wasm")))
        (if (or (< (len bytes) 8)
@@ -851,9 +868,12 @@
           (let ((rd (xa-try (lambda () (read-file path)))))
             (if (not (eq (at rd 0) 'ok))
               (fail (cat "a11y-lint: cannot read file: " path))
-              (let ((r (fe/fe-compile (at rd 1))))
+              (let* ((src-txt (at rd 1))
+                     (r (fe/fe-compile src-txt)))
                 (if (fe/fe-err? r)
-                  (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r)))
+                  (progn
+                    (print-err (fe/fe-format-diag src-txt path (fe/fe-err-code r) (fe/fe-err-msg r)))
+                    (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r))))
                   (let ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r)) nil)))
                     (if (null findings)
                       (progn (print (cat "[PASS] a11y-lint " path ": 0 accessibility issues")) 0)
@@ -1103,6 +1123,485 @@
           (sh/with-temp-dir "touch-replay"
             (lambda ((dir str)) (replay-run app-path tape-path exp dir))))))))
 
+;; ---------------------------------------------------------------------------
+;; Wave 26C: Turnkey Project Scaffolding (`init`) & Drop-In Packaging (`pack`)
+;; ---------------------------------------------------------------------------
+
+;; True iff byte b is ASCII alphanumeric, underscore, or hyphen.
+(def- pack-name-char? ((b i64)) -> bool
+  (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))
+      (and (>= b 48) (<= b 57)) (= b 95) (= b 45)))
+
+;; Validate remaining characters of an app/package identifier.
+(def- pack-name-rest? ((s str) (i i64) (n i64)) -> bool
+  (if (>= i n) t
+    (and (pack-name-char? (at s i)) (pack-name-rest? s (+ i 1) n))))
+
+;; Strictly validate [A-Za-z][A-Za-z0-9_-]{0,47} and reject all Java/JLS reserved keywords & literals.
+(def- valid-pack-name? ((s str)) -> bool
+  (let* ((n (len s))
+         (lo (if (and (>= n 1) (<= n 48)) (lower-ascii-loop s 0 n (strbuf-new 32)) "")))
+    (and (>= n 1) (<= n 48)
+         (let ((c0 (at s 0)))
+           (or (and (>= c0 65) (<= c0 90)) (and (>= c0 97) (<= c0 122))))
+         (pack-name-rest? s 1 n)
+         (not (member lo (list "abstract" "assert" "boolean" "break" "byte" "case" "catch" "char"
+                               "class" "const" "continue" "default" "do" "double" "else" "enum"
+                               "extends" "false" "final" "finally" "float" "for" "goto" "if"
+                               "implements" "import" "instanceof" "int" "interface" "long" "native"
+                               "new" "null" "package" "private" "protected" "public" "return"
+                               "short" "static" "strictfp" "super" "switch" "synchronized" "this"
+                               "throw" "throws" "transient" "true" "try" "void" "volatile" "while"))))))
+
+;; Canonicalize a path via `realpath -m` (or `readlink -f` fallback); empty on failure.
+(def- canon-path ((p str)) -> str !exec
+  (let ((r1 (sh/exec-cmd (list "realpath" "-m" p) "")))
+    (if (= (at r1 0) 0)
+      (s/trim (at r1 1))
+      (let ((r2 (sh/exec-cmd (list "readlink" "-f" p) "")))
+        (if (= (at r2 0) 0) (s/trim (at r2 1)) p)))))
+
+;; True iff canonical path cand equals base or is nested inside base on a path-segment boundary.
+(def- path-under? ((cand str) (base str)) -> bool
+  (or (equal cand base) (s/starts-with cand (cat base "/"))))
+
+;; True iff canonicalized --out overlaps any protected repository source tree (handles absolute paths & symlinks).
+(def- out-overlaps-repo? ((raw-out str)) -> bool !exec
+  (let* ((o (s/trim raw-out))
+         (co (if (equal o "") "" (canon-path o)))
+         (root (canon-path ".")))
+    (if (or (equal co "") (equal root "") (equal co root))
+      t
+      (or (path-under? co (cat root "/ext"))
+          (path-under? co (cat root "/lib"))
+          (path-under? co (cat root "/src"))
+          (path-under? co (cat root "/tests"))
+          (path-under? co (cat root "/docs"))
+          (path-under? co (cat root "/examples"))
+          (path-under? co (cat root "/tools"))
+          (path-under? co (cat root "/bench"))
+          (path-under? co (cat root "/.git"))))))
+
+;; Lowercase ASCII helper for bundle IDs and artifact filenames.
+(def- lower-ascii-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let ((b (at s i)))
+      (lower-ascii-loop s (+ i 1) n
+        (strbuf-push-byte! sb (if (and (>= b 65) (<= b 90)) (+ b 32) (if (= b 45) 95 b)))))))
+
+;; Starter accessible multi-target AlienTouch app generated by `touch_cli.aln init`.
+(def- starter-app-aln ((app-name str)) -> str
+  (cat ";;; " app-name " -- Starter AlienTouch app (passes a11y-lint --strict, iOS/Android/Web ready).\n\n"
+       "(struct State (count i64) (dark i64))\n\n"
+       "(def init () -> State (make-State 0 0))\n\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (let ((hid (ev-handler-id ev)) (n (State-count s)) (dk (State-dark s)))\n"
+       "    (case hid\n"
+       "      (1 (cons (make-State (+ n 1) dk) nil))\n"
+       "      (2 (cons (make-State (if (> n 0) (- n 1) 0) dk) nil))\n"
+       "      (3 (cons (make-State n (if (= dk 1) 0 1)) nil))\n"
+       "      (else (cons s nil)))))\n\n"
+       "(def btn-style () -> Style\n"
+       "  (make-style 1760 768 0 536870911 0 536870911 96 160 96 160 0 0 1 -1 1 2 255 0))\n\n"
+       "(def view ((s State))\n"
+       "  (let* ((dk (State-dark s))\n"
+       "         (bg (if (= dk 1) 185274367 -218959873))\n"
+       "         (fg (if (= dk 1) -1 253176575))\n"
+       "         (card (if (= dk 1) 319951615 -1))\n"
+       "         (sec-bg (if (= dk 1) 640036095 -336860161)))\n"
+       "    (v-node 1 1 (vec (make-prop 1 bg) (make-prop 12 1) (make-prop 104 \"chrome:root\")) nil\n"
+       "      (vec\n"
+       "        (v-node 4 1 (vec (make-prop 2 fg) (make-prop 3 384) (make-prop 4 700)\n"
+       "                         (make-prop 22 1) (make-prop 100 \"" app-name "\")\n"
+       "                         (make-prop 103 \"" app-name " heading\"))\n"
+       "                nil nil (default-style) nil)\n"
+       "        (v-node 4 2 (vec (make-prop 2 fg) (make-prop 3 288)\n"
+       "                         (make-prop 100 (str-cat \"Count: \" (int->str (State-count s))))\n"
+       "                         (make-prop 103 \"Current count\"))\n"
+       "                nil nil (default-style) nil)\n"
+       "        (v-node 2 3 (vec (make-prop 1 card) (make-prop 5 192)) nil\n"
+       "          (vec\n"
+       "            (v-node 5 1 (vec (make-prop 1 8126463) (make-prop 2 -1) (make-prop 5 160)\n"
+       "                             (make-prop 100 \"+1\") (make-prop 103 \"Increment counter\"))\n"
+       "                    (vec (make-bind 2 1)) nil (btn-style) nil)\n"
+       "            (v-node 5 2 (vec (make-prop 1 sec-bg) (make-prop 2 fg) (make-prop 5 160)\n"
+       "                             (make-prop 100 \"-1\") (make-prop 103 \"Decrement counter\"))\n"
+       "                    (vec (make-bind 2 2)) nil (btn-style) nil)\n"
+       "            (v-node 5 3 (vec (make-prop 1 sec-bg) (make-prop 2 fg) (make-prop 5 160)\n"
+       "                             (make-prop 100 (if (= dk 1) \"Light\" \"Dark\"))\n"
+       "                             (make-prop 103 \"Toggle color theme\"))\n"
+       "                    (vec (make-bind 2 3)) nil (btn-style) nil))\n"
+       "          (make-style -1 1024 0 536870911 0 536870911 128 160 128 160 128 0 1 -1 1 2 255 0) nil))\n"
+       "      (make-style -1 -1 0 536870911 0 536870911 256 256 256 256 160 0 1 -1 0 0 255 0) nil)))\n"))
+
+;; Scaffold a ready-to-run AlienTouch project directory without clobbering existing files.
+(def- init-command ((args (list str))) -> i64 (!io !fs !fs-ro !try)
+  (if (null args)
+    (usage 2)
+    (let* ((dir (car args))
+           (opts (options (cdr args) (list "--name") nil (map))))
+      (if (null opts)
+        (usage 2)
+        (let* ((raw-name (get opts "--name"))
+               (app-name (if (null raw-name) "HelloTouch" raw-name))
+               (app-path (cat dir "/app.aln")))
+          (cond
+            ((not (valid-pack-name? app-name))
+             (fail (cat "init: invalid --name (expected [A-Za-z][A-Za-z0-9_-]{0,47}, non-keyword): " app-name)))
+            ((or (sh/file-p app-path) (sh/file-p (cat dir "/smoke.tape"))
+                 (sh/file-p (cat dir "/touch.manifest")) (sh/file-p (cat dir "/README.md")))
+             (fail (cat "init: refusing to overwrite existing starter file(s) in " dir)))
+            ((not (sh/mkdir-p dir))
+             (fail (cat "init: cannot create directory " dir)))
+            (t
+             (let ((tape "TAP 5 1 0 0 0\nTAP 5 1 0 0 0\nTAP 7 3 0 0 0\n")
+                   (mf (cat "name=" app-name "\nentry=app.aln\nprofile=ui_v1\ntargets=ios,android,web\n"))
+                   (rd (cat "# " app-name "\n\nGenerated by `touch_cli.aln init`.\n\n"
+                            "Quick commands (from Alien repo root):\n"
+                            "- Lint accessibility: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict " app-path "`\n"
+                            "- Replay smoke tape: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln replay " app-path " " dir "/smoke.tape`\n"
+                            "- Pack iOS/Android/Web bundles: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln pack " app-path " --target all --out " dir "/dist --name " app-name "`\n")))
+               (write-file app-path (starter-app-aln app-name))
+               (write-file (cat dir "/smoke.tape") tape)
+               (write-file (cat dir "/touch.manifest") mf)
+               (write-file (cat dir "/README.md") rd)
+               (print (cat "[PASS] initialized AlienTouch app '" app-name "' in " dir))
+               0))))))))
+
+;; Encode one 4-bit nibble into lowercase ASCII hex digit.
+(def- hex-digit ((n i64)) -> i64 (if (< n 10) (+ 48 n) (+ 87 n)))
+
+;; Encode raw bytes into lowercase hex string (for deterministic SHA-256 SRI digests).
+(def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let ((b (at s i)))
+      (bytes-to-hex-loop s (+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
+
+;; Map a 6-bit index [0..63] to its RFC 4648 base64 ASCII codepoint.
+(def- b64-char ((idx i64)) -> i64
+  (cond
+    ((< idx 26) (+ 65 idx))
+    ((< idx 52) (+ 97 (- idx 26)))
+    ((< idx 62) (+ 48 (- idx 52)))
+    ((= idx 62) 43)
+    (t 47)))
+
+;; Encode raw bytes into standard RFC 4648 base64 (for HTML Subresource Integrity sha256-... tokens).
+(def- bytes-to-b64-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* ((b0 (at s i))
+           (has1 (< (+ i 1) n))
+           (has2 (< (+ i 2) n))
+           (b1 (if has1 (at s (+ i 1)) 0))
+           (b2 (if has2 (at s (+ i 2)) 0))
+           (c0 (b64-char (fxshr b0 2)))
+           (c1 (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+           (c2 (if has1 (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) 61))
+           (c3 (if has2 (b64-char (fxand b2 63)) 61)))
+      (bytes-to-b64-loop s (+ i 3) n
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb c0) c1) c2) c3)))))
+
+;; Copy a list of repository files into dest-dir preserving basenames; fails closed on first error.
+(def- copy-files-to ((files (list str)) (dest-dir str)) -> bool (!io !fs !fs-ro !exec)
+  (if (null files) t
+    (let* ((src (car files))
+           (parts (s/split-char src 47))
+           (base (car (reverse parts)))
+           (dst (cat dest-dir "/" base)))
+      (if (and (sh/file-p src) (sh/cp-file src dst))
+        (copy-files-to (cdr files) dest-dir)
+        (progn (print-err (cat "pack: failed to copy " src " -> " dst)) nil)))))
+
+;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
+(def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ios-dir (cat out-root "/ios"))
+         (core-dir (cat ios-dir "/Sources/AlienTouchCore/core"))
+         (host-dir (cat ios-dir "/Sources/AlienTouchCore/ios"))
+         (sw-dir (cat ios-dir "/Sources/AlienTouchSwiftUI"))
+         (art-dir (cat ios-dir "/Artifacts"))
+         (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
+         (core-files (append (core)
+                       (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                             "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                             "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
+                             "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
+                             "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
+                             "ext/touch/core/am_mem.h" "ext/touch/core/am_native_service_val.h"
+                             "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
+                             "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
+                             "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h")))
+         (ios-files (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m"
+                          "ext/touch/ios/am_ios_index.h" "ext/touch/ios/am_ios_reconciler.h"
+                          "ext/touch/ios/am_ios_reconciler_events.h" "ext/touch/ios/am_uikit_node_map.h"
+                          "ext/touch/ios/AMUIKitHost.h" "ext/touch/ios/AMUIKitHostAnim.h"
+                          "ext/touch/ios/AMUIKitHostChrome.h" "ext/touch/ios/AMUIKitHostPresent.h")))
+    (if (not (and (sh/mkdir-p core-dir) (sh/mkdir-p host-dir) (sh/mkdir-p sw-dir) (sh/mkdir-p art-dir)))
+      (fail (cat "pack ios: cannot create directories under " ios-dir))
+      (let ((rc-obj (build-direct-arm64 source-path src "ios-arm64" t dir art-dir)))
+        (cond
+          ((not (= rc-obj 0)) rc-obj)
+          ((not (and (copy-files-to core-files core-dir) (copy-files-to ios-files host-dir)
+                     (sh/cp-file "ext/touch/ios/include/module.modulemap" (cat host-dir "/module.modulemap"))
+                     (sh/cp-file "ext/touch/ios/swiftui/AMSwiftUIBridge.swift" (cat sw-dir "/AMSwiftUIBridge.swift"))))
+           (fail "pack ios: failed to stage SwiftPM sources"))
+          (t
+           (let ((pkg (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
+                           "let package = Package(\n"
+                           "    name: \"" app-name "Touch\",\n"
+                           "    platforms: [.iOS(.v15)],\n"
+                           "    products: [\n"
+                           "        .library(name: \"AlienTouchCore\", targets: [\"AlienTouchCore\"]),\n"
+                           "        .library(name: \"AlienTouchSwiftUI\", targets: [\"AlienTouchSwiftUI\"])\n"
+                           "    ],\n"
+                           "    targets: [\n"
+                           "        .target(\n"
+                           "            name: \"AlienTouchCore\",\n"
+                           "            publicHeadersPath: \"ios\",\n"
+                           "            cSettings: [.headerSearchPath(\"core\"), .headerSearchPath(\"ios\"), .define(\"ALIEN_TOUCH_RELEASE\"), .define(\"ALIEN_TOUCH_AOT_ONLY\")],\n"
+                           "            linkerSettings: [.linkedFramework(\"UIKit\"), .linkedFramework(\"QuartzCore\"), .linkedFramework(\"CoreGraphics\")]\n"
+                           "        ),\n"
+                           "        .target(name: \"AlienTouchSwiftUI\", dependencies: [\"AlienTouchCore\"])\n"
+                           "    ]\n)\n"))
+                 (guide (cat "# " app-name " iOS SwiftPM Drop-In Package\n\n"
+                             "1. Add this `ios/` directory as a local Swift Package in Xcode.\n"
+                             "2. Link `Artifacts/" slug "_ios_arm64.o` (zero-VM Direct ARM64 Mach-O) in Other Linker Flags.\n"
+                             "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n")))
+             (if (not (sys-rename (cat art-dir "/ios-arm64.o") (cat art-dir "/" slug "_ios_arm64.o")))
+               (fail "pack ios: failed to rename ios-arm64.o artifact")
+               (progn
+                 (write-file (cat ios-dir "/Package.swift") pkg)
+                 (write-file (cat ios-dir "/INTEGRATION.md") guide)
+                 (let ((lm (write-linemap source-path src art-dir)))
+                   (if (= lm 0) (progn (print (cat "[PASS] pack ios: SwiftPM package written to " ios-dir)) 0) lm)))))))))))
+
+;; Extract space-separated basenames of `.c` files so CMakeLists.txt stays mechanically derived from copied sources.
+(def- cmake-c-basenames ((files (list str)) (acc (list str))) -> str
+  (if (null files)
+    (s/join-nonempty (reverse acc) " ")
+    (let* ((f (car files))
+           (base (car (reverse (s/split-char f 47)))))
+      (if (s/ends-with base ".c")
+        (cmake-c-basenames (cdr files) (cons base acc))
+        (cmake-c-basenames (cdr files) acc)))))
+
+;; Emit a drop-in Android Gradle/AAR module (16 KB page-aligned CMake + Java host + Compose bridge + ARM64 ELF64).
+(def- pack-android ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((and-dir (cat out-root "/android"))
+         (cpp-dir (cat and-dir "/src/main/cpp"))
+         (java-dir (cat and-dir "/src/main/java/com/alien/touch"))
+         (comp-dir (cat java-dir "/compose"))
+         (art-dir (cat and-dir "/Artifacts"))
+         (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
+         (c-files (append (core)
+                    (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                          "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                          "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h")))
+         (h-files (list "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
+                        "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
+                        "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
+                        "ext/touch/core/am_mem.h" "ext/touch/core/am_native_service_val.h"
+                        "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
+                        "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
+                        "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h"))
+         (j-files (list "ext/touch/android/src/main/java/com/alien/touch/AlienAccessibility.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienDeepLinkQueue.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienGestureClassifier.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienImageLruCache.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienImageUriValidator.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienInsetsTracker.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienNativeRegistries.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienReconcilerSupport.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
+                        "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java")))
+    (if (not (and (sh/mkdir-p cpp-dir) (sh/mkdir-p comp-dir) (sh/mkdir-p art-dir)))
+      (fail (cat "pack android: cannot create directories under " and-dir))
+      (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" t dir art-dir)))
+        (cond
+          ((not (= rc-obj 0)) rc-obj)
+          ((not (and (copy-files-to c-files cpp-dir) (copy-files-to h-files cpp-dir)
+                     (copy-files-to j-files java-dir)
+                     (sh/cp-file "ext/touch/android/compose/AlienComposeBridge.kt" (cat comp-dir "/AlienComposeBridge.kt"))))
+           (fail "pack android: failed to stage AAR sources"))
+          (t
+           (let* ((gradle (cat "plugins {\n  id 'com.android.library'\n  id 'org.jetbrains.kotlin.android'\n}\n\nandroid {\n"
+                              "  namespace 'com.alien.touch." slug "'\n"
+                              "  compileSdk 35\n"
+                              "  defaultConfig {\n    minSdk 29\n    ndk { abiFilters 'arm64-v8a' }\n  }\n"
+                              "  buildFeatures { compose true }\n"
+                              "  composeOptions { kotlinCompilerExtensionVersion '1.5.15' }\n"
+                              "  externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt' } }\n}\n\n"
+                              "dependencies {\n"
+                              "  implementation 'androidx.compose.ui:ui:1.7.0'\n"
+                              "  implementation 'androidx.compose.runtime:runtime:1.7.0'\n"
+                              "  implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.4'\n"
+                              "  implementation 'androidx.savedstate:savedstate-ktx:1.2.1'\n}\n"))
+                 (mf "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n")
+                 (c-srcs (cmake-c-basenames c-files nil))
+                 (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
+                          "add_library(alientouch SHARED " c-srcs ")\n"
+                          "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY)\n"
+                          "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections)\n"
+                          "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)\n"
+                          "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o log)\n")))
+             (if (not (sys-rename (cat art-dir "/android-arm64.o") (cat art-dir "/" slug "_android_arm64.o")))
+               (fail "pack android: failed to rename android-arm64.o artifact")
+               (progn
+                 (write-file (cat and-dir "/build.gradle") gradle)
+                 (write-file (cat and-dir "/src/main/AndroidManifest.xml") mf)
+                 (write-file (cat cpp-dir "/CMakeLists.txt") cm)
+                 (let ((lm (write-linemap source-path src art-dir)))
+                   (if (= lm 0) (progn (print (cat "[PASS] pack android: Gradle/AAR module written to " and-dir)) 0) lm)))))))))))
+
+;; Compute the HTML Subresource Integrity token `sha256-<base64>` for raw bytes.
+(def- sri-token ((bytes str)) -> str
+  (let ((dig (sha256 bytes)))
+    (cat "sha256-" (bytes-to-b64-loop dig 0 (len dig) (strbuf-new 48)))))
+
+;; Format one JSON SRI manifest entry for file-name using FIPS 180-4 SHA-256 hex & RFC 4648 base64.
+(def- sri-entry ((web-dir str) (fname str)) -> str !fs-ro
+  (let* ((bytes (read-file (cat web-dir "/" fname)))
+         (dig (sha256 bytes))
+         (hex (bytes-to-hex-loop dig 0 (len dig) (strbuf-new 64)))
+         (b64 (bytes-to-b64-loop dig 0 (len dig) (strbuf-new 48))))
+    (cat "    \"" fname "\": {\"bytes\": " (str (len bytes))
+         ", \"sha256_hex\": \"" hex "\", \"integrity\": \"sha256-" b64 "\"}")))
+
+;; Standalone AOT Wasm32 Web/PWA boot script with SRI-verified Wasm fetches and consolidated alien_touch_web.mjs.
+(def- packed-web-boot-js ((core-sri str) (app-sri str)) -> str
+  (cat "import { AlienWebHost } from \"./alien_touch_web.mjs\";\n"
+       "const fb = async (u, integrity) => new Uint8Array(await (await fetch(u, { integrity })).arrayBuffer());\n"
+       "async function boot() {\n"
+       "  let ae, app = {};\n"
+       "  for (const k of [\"init\", \"update\", \"view\", \"render_row\", \"meta\"]) app[k] = (...a) => ae[k](...a);\n"
+       "  const [cb, ab] = await Promise.all([fb(\"./alien_touch_core.wasm\", \"" core-sri "\"), fb(\"./app.aot.wasm\", \"" app-sri "\")]);\n"
+       "  const { exports: ex } = (await WebAssembly.instantiate(cb, { app })).instance;\n"
+       "  const g = (m, v) => new WebAssembly.Global({ value: \"i32\", mutable: m }, v);\n"
+       "  ae = (await WebAssembly.instantiate(ab, { env: { ...ex, rodata_base: g(0, ex.am_wasm_rodata_base()), aot_sp: g(1, ex.am_wasm_argstack_base()) } })).instance.exports;\n"
+       "  const wasm = { ...ex, am_wasm_buf_cap: (k) => k ? ex.am_wasm_buf_cap(k) : 1, am_wasm_load_bytecode: () => ex.am_wasm_register_aot() };\n"
+       "  const host = new AlienWebHost({ wasm, mount: document.getElementById(\"app\") });\n"
+       "  window.addEventListener(\"resize\", () => host.viewport());\n"
+       "  host.start(new Uint8Array());\n"
+       "  if (navigator.serviceWorker) navigator.serviceWorker.register(\"./sw.js\").catch(() => {});\n"
+       "}\n"
+       "boot().catch(console.error);\n"))
+
+;; Minimal offline-ready service worker precaching the exact files emitted by pack-web.
+(def- packed-web-sw-js ((gen str)) -> str
+  (cat "const CACHE = \"alientouch-" gen "\";\n"
+       "const FILES = [\"./\", \"./index.html\", \"./boot.mjs\", \"./alien_touch_web.mjs\", "
+       "\"./alien_touch_core.wasm\", \"./app.aot.wasm\", \"./manifest.webmanifest\"];\n"
+       "self.addEventListener(\"install\", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES))));\n"
+       "self.addEventListener(\"activate\", (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))));\n"
+       "self.addEventListener(\"fetch\", (e) => e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request))));\n"))
+
+;; Emit a self-contained Web/PWA dist with core Wasm, app AOT Wasm, bundled JS, SRI-pinned HTML, and SRI manifest.
+(def- pack-web ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((web-dir (cat out-root "/web")))
+    (if (not (sh/mkdir-p web-dir))
+      (fail (cat "pack web: cannot create directory " web-dir))
+      (let* ((rc-app (build-wasm source-path src dir web-dir))
+             (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+             (ok-core (if (= rc-app 0)
+                        (run (list alien-run "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
+                                   "--aot-core" "--out-dir" web-dir))
+                        nil)))
+        (cond
+          ((not (= rc-app 0)) rc-app)
+          ((not ok-core) (fail "pack web: alien_touch_core.wasm build failed"))
+          (t
+           (match (wb/bundle-core-js-checked
+                    (read-file "ext/touch/web/am_web_protocol.mjs")
+                    (read-file "ext/touch/web/am_web_codec.mjs")
+                    (read-file "ext/touch/web/am_web_measure.mjs")
+                    (read-file "ext/touch/web/am_web_native.mjs")
+                    (read-file "ext/touch/web/am_web_gestures.mjs")
+                    (read-file "ext/touch/web/am_web_reconciler.mjs")
+                    (read-file "ext/touch/web/am_web_host.mjs"))
+             ((res/Err msg) (fail (cat "pack web: core JS bundle failed: " msg)))
+             ((res/Ok js-bundle)
+              (let* ((core-bytes (read-file (cat web-dir "/alien_touch_core.wasm")))
+                     (app-bytes (read-file (cat web-dir "/app.aot.wasm")))
+                     (core-sri (sri-token core-bytes))
+                     (app-sri (sri-token app-bytes))
+                     (boot-js (packed-web-boot-js core-sri app-sri))
+                     (js-sri (sri-token js-bundle))
+                     (boot-sri (sri-token boot-js))
+                     (gen-hex (bytes-to-hex-loop (sha256 (cat core-sri "|" app-sri "|" js-sri)) 0 6 (strbuf-new 16)))
+                     (sw-js (packed-web-sw-js gen-hex))
+                     (mf (cat "{\"name\":\"" app-name "\",\"short_name\":\"" app-name
+                              "\",\"start_url\":\"./\",\"display\":\"standalone\","
+                              "\"background_color\":\"#0b0d12\",\"theme_color\":\"#0b0d12\"}\n"))
+                     (html (cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+                                "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'\">\n"
+                                "<meta charset=\"utf-8\">\n"
+                                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+                                "<meta name=\"theme-color\" content=\"#0b0d12\">\n"
+                                "<title>" app-name "</title>\n"
+                                "<link rel=\"manifest\" href=\"./manifest.webmanifest\">\n"
+                                "<link rel=\"modulepreload\" href=\"./alien_touch_web.mjs\" integrity=\"" js-sri "\" crossorigin=\"anonymous\">\n"
+                                "<style>html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:-apple-system,system-ui,sans-serif}</style>\n"
+                                "<script type=\"module\" src=\"./boot.mjs\" integrity=\"" boot-sri "\" crossorigin=\"anonymous\"></script>\n"
+                                "</head>\n<body><div id=\"app\"></div><noscript>" app-name " requires JavaScript and WebAssembly.</noscript></body>\n</html>\n")))
+                (write-file (cat web-dir "/alien_touch_web.mjs") js-bundle)
+                (write-file (cat web-dir "/boot.mjs") boot-js)
+                (write-file (cat web-dir "/index.html") html)
+                (write-file (cat web-dir "/sw.js") sw-js)
+                (write-file (cat web-dir "/manifest.webmanifest") mf)
+                (let ((sri (cat "{\n  \"schema\": \"alien.touch.sri.v1\",\n  \"app\": \"" app-name "\",\n  \"files\": {\n"
+                                (sri-entry web-dir "alien_touch_core.wasm") ",\n"
+                                (sri-entry web-dir "app.aot.wasm") ",\n"
+                                (sri-entry web-dir "alien_touch_web.mjs") ",\n"
+                                (sri-entry web-dir "boot.mjs") ",\n"
+                                (sri-entry web-dir "index.html") ",\n"
+                                (sri-entry web-dir "manifest.webmanifest") ",\n"
+                                (sri-entry web-dir "sw.js") "\n  }\n}\n")))
+                  (write-file (cat web-dir "/sri-manifest.json") sri)
+                  (print (cat "[PASS] pack web: deployable PWA + SHA-256 SRI manifest written to " web-dir))
+                  0))))))))))
+
+;; Dispatch `touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]`.
+(def- pack-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--target" "--out" "--name") (list "--allow-a11y-warn") (map))))
+    (if (or (null opts) (not (has opts "--target")) (not (has opts "--out")))
+      (usage 2)
+      (let* ((tgt (get opts "--target"))
+             (out (get opts "--out"))
+             (raw-name (get opts "--name"))
+             (app-name (if (null raw-name) "AlienApp" raw-name))
+             (allow-a11y (has opts "--allow-a11y-warn")))
+        (cond
+          ((not (sh/file-p path)) (fail (cat "pack: app not found: " path)))
+          ((out-overlaps-repo? out)
+           (fail (cat "pack: refusing --out overlapping repository source tree: " out)))
+          ((not (valid-pack-name? app-name))
+           (fail (cat "pack: invalid --name (expected [A-Za-z][A-Za-z0-9_-]{0,47}, non-keyword): " app-name)))
+          ((not (member tgt (list "ios" "android" "web" "all")))
+           (fail (cat "pack: unsupported --target " tgt " (expected ios|android|web|all)")))
+          ((and (not allow-a11y) (not (= (a11y-lint-command (list "--strict" path)) 0))) 1)
+          (t
+           (let ((src (read-file path)))
+             (sh/with-temp-dir "touch-pack"
+               (lambda ((dir str))
+                 (cond
+                   ((equal tgt "ios") (pack-ios path src app-name dir out))
+                   ((equal tgt "android") (pack-android path src app-name dir out))
+                   ((equal tgt "web") (pack-web path src app-name dir out))
+                   (t
+                    (let ((r1 (pack-ios path src app-name dir out)))
+                      (if (not (= r1 0)) r1
+                        (let ((r2 (pack-android path src app-name dir out)))
+                          (if (not (= r2 0)) r2
+                            (pack-web path src app-name dir out))))))))))))))))
+
 ;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
@@ -1111,6 +1610,8 @@
       ((equal (car args) "doctor") (doctor-command))
       ((equal (car args) "test") (test-command (cdr args)))
       ((null (cdr args)) (usage 2))
+      ((equal (car args) "init") (init-command (cdr args)))
+      ((equal (car args) "pack") (pack-command (cadr args) (cddr args)))
       ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
       ((equal (car args) "build") (build-command (cadr args) (cddr args)))
       ((equal (car args) "bench") (bench-command (cdr args)))
