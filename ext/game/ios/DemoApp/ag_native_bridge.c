@@ -24,6 +24,7 @@ typedef struct {
 
 static AgNativeCtx g_ctx;
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_call_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int32_t ag_host_wait_cmd(void *vctx, void *out16) {
   AgNativeCtx *c = (AgNativeCtx *)vctx;
@@ -62,6 +63,8 @@ static int32_t call_ag(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
   int started = g_ctx.started;
   pthread_mutex_unlock(&g_init_mu);
   if (!started) return -3;
+  /* Serialize callers so g_ctx request fields & caller stack buffers cannot be overwritten mid-request. */
+  pthread_mutex_lock(&g_call_mu);
   pthread_mutex_lock(&g_ctx.mu);
   g_ctx.hdr[0] = op; g_ctx.hdr[1] = a0; g_ctx.hdr[2] = a1; g_ctx.hdr[3] = a2;
   g_ctx.in_ptr = in_p; g_ctx.in_len = in_l; g_ctx.out_ptr = out_p; g_ctx.out_cap = out_c;
@@ -70,6 +73,7 @@ static int32_t call_ag(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
   while (!g_ctx.has_rep) pthread_cond_wait(&g_ctx.cv_rep, &g_ctx.mu);
   int32_t rc = g_ctx.rc;
   pthread_mutex_unlock(&g_ctx.mu);
+  pthread_mutex_unlock(&g_call_mu);
   return rc;
 }
 
