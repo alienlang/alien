@@ -42,6 +42,7 @@
   (import acr_supervisor :as sup)
   (import result :as res)
   (import acr_qos_affinity :as qa)
+  (import acr_ref :as ref)
 
   ;; ================================================================
   ;; 0. Opt-in flag, environment knobs & pure parsers
@@ -111,13 +112,15 @@
   (def- qos-tick-past ((t0 i64)) -> bool !io
     (if (fx> (sys-time-ns) t0) t (qos-tick-past t0)))
 
-  ;; Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-  ;; clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-  ;; requester pid, which makes (pid, ref) unique across actors too.
-  (def- qos-fresh-ref () -> i64 !io
-    (let ((t0 (sys-time-ns)))
-      (qos-tick-past t0)
-      t0))
+  ;; Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+  ;; tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
+  (def- qos-fresh-ref () -> i64 (!io !actors)
+    (let ((r (ref/acr-make-ref)))
+      (if (not (null r))
+        r
+        (let ((t0 (sys-time-ns)))
+          (qos-tick-past t0)
+          t0))))
 
   ;; Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
   ;; unlink and report, so the caller's own links, monitors, and trap flag stay untouched.
@@ -771,13 +774,13 @@
     -> sym (!io !actors !try)
     (if (fx= (len (qosst-classes st)) 0)
       (progn (qos-ack-stoppers (qos-stop-drain st stoppers) t) 'stopped)
-      (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+      (let ((left (qos-ms-left deadline)))
         (recv-match
           ((QosResult w id v wait run) (qos-stop-wait (cdr (qos-complete st w id v wait run)) deadline stoppers))
           ((list 'exit dead _) :when (and (pidp dead) (has (qosst-classes st) dead))
            (qos-stop-wait (qos-forget-worker (qos-fail-busy st dead) dead) deadline stoppers))
           ((QosSchedStop ref from) (qos-stop-wait st deadline (cons (cons ref from) stoppers)))
-          ((:after (if (fx< left 0) 0 left))
+          ((:after left)
            (let ((st1 (qos-fail-all-busy st (map-keys (qosst-busy st)))))
              (qos-ack-stoppers (qos-stop-drain st1 stoppers) nil)
              'stopped))))))
@@ -1467,7 +1470,9 @@
          (qos-send from (QosRItem ref (QosRecvDenied)))
          (qos-cs-bump st0 "denied" 1))
         (t
-         (let* ((st (qos-cs-norm (if (and (null c) (not (qoschanst-closed st0))) (qos-cs-bind st0 from) st0)))
+         (let* ((st-n (qos-cs-norm st0))
+                (has-item (not (null (qoschanst-front st-n))))
+                (st (if (and (null c) (or (not (qoschanst-closed st-n)) has-item)) (qos-cs-bind st-n from) st-n))
                 (front (qoschanst-front st)))
            (cond
              ((not (null front))

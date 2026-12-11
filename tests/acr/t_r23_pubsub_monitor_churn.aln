@@ -10,6 +10,7 @@
 ;;;   (b) After 5000 cycles the subscriber still gets events once re-subscribed and is evicted on exit.
 
 (import acr_otp :as otp)
+(import acr_ets :as ets)
 (import acr_supervisor :as sup)
 
 ;; Abort with a focused diagnostic if ok is false.
@@ -61,6 +62,74 @@
     ((ChurnCount n) n)
     ((:after 10000) -1)))
 
+;; Simple echo call handler for gen-server timeout-overflow regression.
+(def- gs-echo-call ((st i64) (req str)) -> (pair i64 str)
+  (cons st req))
+
+;; Simple no-op cast handler for gen-server timeout-overflow regression.
+(def- gs-noop-cast ((st i64) (_msg str)) -> i64 st)
+
+;; Task-pool worker that sleeps 250 ms on inputs >= 1000 and otherwise squares its input.
+(def- tp-reg-work ((x i64)) -> i64 !actors
+  (if (fx>= x 1000) (recv-match ((:after 250) x)) (fx* x x)))
+
+;; OTP & ETS hardening regressions: huge-timeout overflow safety, dead-pool untimed fast-fail,
+;; expired-queue eviction before TpFull, and dead dyn-sup / pub-sub / ETS fast-fail.
+(def- run-otp-ets-regressions ((dead-ps (pid (otp/PubSubCmd str)))) -> bool (!io !actors)
+  (let* ((srv (otp/gen-start 0 gs-echo-call gs-noop-cast))
+         (r-big (otp/gen-call srv "ok" 1152921504606846975)))
+    (assert-ok "gen-call near-fixnum-max timeout does not wrap" (equal r-big "ok"))
+    (assert-ok "gen-stop clean" (otp/gen-stop srv 5000)))
+  (let* ((dsup (otp/dyn-sup-start 5 60 (lambda ((_id sym)) (recv-match ('never t)))))
+         (_st (assert-ok "dyn-sup stop clean" (otp/dyn-sup-stop dsup)))
+         (_wait (recv-match ((:after 100) t)))
+         (t0 (sys-time-ns))
+         (d1 (otp/dyn-sup-start-child dsup 'c1))
+         (d2 (otp/dyn-sup-which-children dsup))
+         (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-ok "dyn-sup dead start-child returns nil" (null d1))
+    (assert-ok "dyn-sup dead which-children returns nil" (null d2))
+    (assert-ok "dyn-sup dead RPCs fast-fail (< 1s)" (fx< el 1000)))
+  (let* ((pool (otp/task-pool-start-opts 1 2 tp-reg-work)))
+    (assert-ok "task-pool huge timeout ok" (equal (otp/task-pool-submit pool 6 1152921504606846975) 36))
+    (spawn (lambda () (otp/task-pool-submit pool 1000 5000)) nil)
+    (recv-match ((:after 40) t))
+    (spawn (lambda () (otp/task-pool-submit pool 1 30)) nil)
+    (spawn (lambda () (otp/task-pool-submit pool 2 30)) nil)
+    (recv-match ((:after 100) t))
+    (assert-ok "task-pool purges expired pending tasks before TpFull" (equal (otp/task-pool-submit pool 8 3000) 64))
+    (otp/task-pool-stop pool)
+    (recv-match ((:after 100) t))
+    (let* ((t0 (sys-time-ns))
+           (dead-res (otp/task-pool-submit pool 9 -1))
+           (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok "task-pool untimed submit on dead pool returns nil" (null dead-res))
+      (assert-ok "task-pool dead untimed submit fast-fails (< 1s)" (fx< el 1000))))
+  (let* ((_wait (recv-match ((:after 100) t)))
+         (t0 (sys-time-ns))
+         (ps-again (otp/pubsub-stop dead-ps))
+         (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-ok "pubsub-stop on dead broker returns nil" (not ps-again))
+    (assert-ok "pubsub-stop on dead broker fast-fails (< 1s)" (fx< el 1000)))
+  (let ((tbl (ets/ets-new 4)))
+    (assert-ok "ets put live" (ets/ets-put tbl "k" "v"))
+    (ets/ets-delete-table tbl)
+    (recv-match ((:after 100) t))
+    (let* ((t0 (sys-time-ns))
+           (g (ets/ets-get tbl "k"))
+           (p (ets/ets-put tbl "k2" "v2"))
+           (gm (ets/ets-get-many tbl (list "k")))
+           (sz (ets/ets-size tbl))
+           (ks (ets/ets-keys tbl))
+           (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok "ets deleted get nil" (null g))
+      (assert-ok "ets deleted put nil" (not p))
+      (assert-ok "ets deleted get-many nil" (null gm))
+      (assert-ok "ets deleted size 0" (fx= sz 0))
+      (assert-ok "ets deleted keys nil" (null ks))
+      (assert-ok "ets deleted table fast-fails (< 1s)" (fx< el 1000))))
+  t)
+
 ;; Run the bookkeeping self-check, then the churn, delivery and eviction checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
   (assert-ok "a local subscriber's monitor entry outlives its last unsubscribe" (otp/acr-otp-self-check))
@@ -84,5 +153,6 @@
     (ps-sync ps)
     (send h (otp/PsCtrl 'stop))
     (assert-ok "pub-sub still answers after evicting the churned subscriber" (otp/pubsub-stop ps))
+    (run-otp-ets-regressions ps)
     (print "PASS t_r23_pubsub_monitor_churn")
     0))
