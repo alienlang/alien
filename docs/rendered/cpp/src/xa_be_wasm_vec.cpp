@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 183 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5156,13 +5156,52 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+/// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_skip_p(auto bop, auto oop, auto fx) {
+  const auto bi = al_get(fx, "cur-bi");
+  if ((!al_is_null(bi)) &&
+    al_eq(xa_air_v_op_tag(bop), al_sym("var")) &&
+    al_eq(xa_air_v_op_tag(oop), al_sym("var"))) {
+    const auto vk = al_cat(al_str(bi), al_cat(":", al_cat(al_str(xa_air_v_op_arg1(bop)), al_cat(":", al_str(xa_air_v_op_arg1(oop))))));
+    const auto vp1 = al_get(fx, "vp-skip");
+    const auto sp = al_get(fx, "mchk-span");
+    const auto vp2 = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "vp-skip"); });
+    return (((!al_is_null(vp1)) && (!(al_is_null(al_get(vp1, vk))))) ||
+      ((!al_is_null(vp2)) && (!(al_is_null(al_get(vp2, vk))))));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 [[nodiscard]] AlVal xa_be_wasm_emit_vpair(auto ins0, auto ins1, auto fx, auto mc, auto acc) {
   const auto op = al_str(xa_air_inst_op(ins0));
   const auto a0 = xa_air_inst_args(ins0);
   const auto a1 = xa_air_inst_args(ins1);
   const auto ti = al_get(fx, "ti");
-  const auto r0 = xa_be_wasm_vmem_addr32(al_nth(int64_t{1}, a0), al_nth(int64_t{2}, a0), fx, mc, acc);
+  const auto bop = al_nth(int64_t{1}, a0);
+  const auto oop = al_nth(int64_t{2}, a0);
+  const auto r0 = [&]() -> AlVal {
+    if (al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx))) {
+      const auto rb = xa_be_wasm_op(bop, int64_t{126}, nullptr, fx, mc, acc);
+      const auto ro = xa_be_wasm_op(
+        oop,
+        int64_t{126},
+        nullptr,
+        fx,
+        al_tail(rb),
+        xa_obj_wasm_op(int64_t{167}, al_head(rb))
+      );
+      return al_list(
+        xa_obj_wasm_op(int64_t{106}, xa_obj_wasm_op(int64_t{167}, al_head(ro))),
+        al_tail(ro),
+        int64_t{0}
+      );
+    } else {
+      return xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc);
+    }
+  }();
   const auto mo = al_nth(int64_t{2}, r0);
   if (al_equal(op, "v.load")) {
     const auto d0 = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins0)));

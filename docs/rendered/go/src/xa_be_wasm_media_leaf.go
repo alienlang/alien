@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5490,5 +5490,510 @@ func xaBeWasmGdPruneMerge(blks any, bi any, nb any, entry any, reach any, bmap a
 			)
 		}
 	}
+}
+
+// True when no other loop header in `hs` lies strictly inside `(lh, le]`.
+func xaBeWasmLhInnermostP(hs any, lh any, le any) any {
+	if (hs == nil) {
+		return true
+	} else if ((alHead(hs) > lh) && (alHead(hs) <= le)) {
+		return nil
+	} else {
+		return xaBeWasmLhInnermostP(alTail(hs), lh, le)
+	}
+}
+
+// Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
+func xaBeWasmLhMatchVpair(insts any, ii any, n any, bi any, isBody any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
+	if (alWrap((ii + 1)) >= n) {
+		return nil
+	} else {
+		ins0 := xaAirVInstAt(insts, ii)
+		ins1 := xaAirVInstAt(insts, alWrap((ii + 1)))
+		op0 := alStr(xaAirInstOp(ins0))
+		op1 := alStr(xaAirInstOp(ins1))
+		if (!(alEqual(op0, op1) && (alEqual(op0, "v.load") || alEqual(op0, "v.store")))) {
+			return nil
+		} else {
+			a0 := xaAirInstArgs(ins0)
+			a1 := xaAirInstArgs(ins1)
+			bop0 := nth(1, a0)
+			oop0 := nth(2, a0)
+			bop1 := nth(1, a1)
+			oop1 := nth(2, a1)
+			v128Ok := func() any {
+				if alEqual(op0, "v.load") {
+					return alAnd(
+						xaBeWasmV128TyP(xaAirVDstType(alHead(xaAirInstDsts(ins0)))),
+						func() any {
+							return xaBeWasmV128TyP(xaAirVDstType(alHead(xaAirInstDsts(ins1))))
+						},
+					)
+				} else {
+					return alAnd(
+						xaBeWasmV128TyP(xaAirVOpType(nth(3, a0), valtbl)),
+						func() any {
+							return xaBeWasmV128TyP(xaAirVOpType(nth(3, a1), valtbl))
+						},
+					)
+				}
+			}()
+			if (!(alTruthy(v128Ok) &&
+				alEqual(bop0, bop1) &&
+				alEq(xaAirVOpTag(bop0), alSym("var")) &&
+				alEq(xaAirVOpTag(oop0), alSym("var")) &&
+				alEq(xaAirVOpTag(oop1), alSym("var")))) {
+				return nil
+			} else {
+				bsym := xaAirVOpArg1(bop0)
+				bnm := alStr(bsym)
+				onm0 := alStr(xaAirVOpArg1(oop0))
+				onm1 := alStr(xaAirVOpArg1(oop1))
+				m0 := xaBeWasmLhMatchIdx(onm0, 1, 0, ivNm, aff, sar3)
+				m1 := xaBeWasmLhMatchIdx(onm1, 1, 0, ivNm, aff, sar3)
+				if ((!(m0 == nil)) &&
+					(!(m1 == nil)) &&
+					(alHead(m0) == alHead(m1)) &&
+					(alTail(m1) == (alTail(m0) + 16)) &&
+					alTruthy(xaBeWasmLhInvP(bnm, defs, hpm, invMap))) {
+					sh := alHead(m0)
+					k := alTail(m0)
+					e := (k + 32)
+					ck := alCat(bnm, alCat(bytesByte(0), alCat("1:", alStr(sh))))
+					prev := alGet(cands, ck)
+					vk := alCat(alStr(bi), alCat(":", alCat(bnm, alCat(":", onm0))))
+					ent := func() any {
+						if (prev == nil) {
+							return []any{bsym, 1, sh, k, e, nil, isBody, []any{vk}}
+						} else {
+							return []any{
+								bsym,
+								1,
+								sh,
+								func() any { if (k < nth(3, prev)) { return k }; return nth(3, prev) }(),
+								func() any { if (e > nth(4, prev)) { return e }; return nth(4, prev) }(),
+								nth(5, prev),
+								alOr(nth(6, prev), func() any { return isBody }),
+								alCons(vk, nth(7, prev)),
+							}
+						}
+					}()
+					return alPut(cands, ck, ent)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
+func xaBeWasmLhCollectAllBlks(blks any, bi any, le any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
+	if (bi > le) {
+		return cands
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		c2 := xaBeWasmLhCollectInsts(
+			insts,
+			0,
+			xaAirVNinsts(insts),
+			bi,
+			true,
+			ivNm,
+			defs,
+			hpm,
+			invMap,
+			valtbl,
+			aff,
+			sar3,
+			cands,
+		)
+		return xaBeWasmLhCollectAllBlks(
+			blks,
+			alWrap((bi + 1)),
+			le,
+			ivNm,
+			defs,
+			hpm,
+			invMap,
+			valtbl,
+			aff,
+			sar3,
+			c2,
+		)
+	}
+}
+
+// Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop.
+func xaBeWasmLhCommitV(cks any, cands any, ivSym any, limOp any, step any, leP any, skip any, vpSkip any, hacc any) any {
+	if (cks == nil) {
+		return []any{skip, vpSkip, hacc}
+	} else {
+		e := alGet(cands, alHead(cks))
+		lo := nth(3, e)
+		hi := nth(4, e)
+		if (alTruthy(nth(6, e)) &&
+			(lo >= -2147483648) &&
+			(hi <= 2147483647) &&
+			((hi - lo) <= 4096) &&
+			(hi > lo)) {
+			return xaBeWasmLhCommitV(
+				alTail(cks),
+				cands,
+				ivSym,
+				limOp,
+				step,
+				leP,
+				xaBeWasmLhMarkSkip(nth(5, e), skip),
+				xaBeWasmLhMarkSkip(nth(7, e), vpSkip),
+				alCons([]any{nth(0, e), ivSym, limOp, nth(1, e), nth(2, e), step, lo, hi, leP}, hacc),
+			)
+		} else {
+			return xaBeWasmLhCommitV(alTail(cks), cands, ivSym, limOp, step, leP, skip, vpSkip, hacc)
+		}
+	}
+}
+
+// Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
+func xaBeWasmLhPlanLoop(blks any, lh any, le any, bodyBi any, bidx any, allHs any, ivSym any, ivNm any, limNorm any, step any, leP any, trapOk any, ninsts any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, skip any, vpSkip any, lhoist any, ghoist any) any {
+	cm1 := func() any {
+		if alTruthy(trapOk) {
+			c1 := xaBeWasmLhCollectChain(
+				blks,
+				bodyBi,
+				lh,
+				le,
+				bidx,
+				ivNm,
+				defs,
+				hpm,
+				invMap,
+				valtbl,
+				aff,
+				sar3,
+				map[any]any{},
+			)
+			return xaBeWasmLhCommitV(mapKeys(c1), c1, ivSym, limNorm, step, leP, skip, vpSkip, nil)
+		} else {
+			return nil
+		}
+	}()
+	if ((!(cm1 == nil)) && (!(nth(2, cm1) == nil))) {
+		return []any{nth(0, cm1), nth(1, cm1), alPut(lhoist, lh, nth(2, cm1)), ghoist}
+	} else if (alTruthy(xaBeWasmLhInnermostP(allHs, lh, le)) && (ninsts <= 80)) {
+		c2 := xaBeWasmLhCollectAllBlks(
+			blks,
+			alWrap((lh + 1)),
+			le,
+			ivNm,
+			defs,
+			hpm,
+			invMap,
+			valtbl,
+			aff,
+			sar3,
+			map[any]any{},
+		)
+		cm2 := xaBeWasmLhCommitV(mapKeys(c2), c2, ivSym, limNorm, step, leP, map[any]any{}, map[any]any{}, nil)
+		if (nth(2, cm2) == nil) {
+			return []any{skip, vpSkip, lhoist, ghoist}
+		} else {
+			return []any{skip, vpSkip, lhoist, alPut(ghoist, lh, []any{nth(2, cm2), nth(0, cm2), nth(1, cm2)})}
+		}
+	} else {
+		return []any{skip, vpSkip, lhoist, ghoist}
+	}
+}
+
+// Merge all keys `ks` from map `src` into map `dst` (with value `t`).
+func xaBeWasmLhMergeMap(ks any, src any, dst any) any {
+	if (ks == nil) {
+		return dst
+	} else {
+		k := alHead(ks)
+		return xaBeWasmLhMergeMap(
+			alTail(ks),
+			src,
+			func() any { if (alGet(src, k) == nil) { return dst }; return alPut(dst, k, true) }(),
+		)
+	}
+}
+
+// Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`).
+// local
+func xaBeWasmGhoistEmitOneChk(ent any, ivOp any, tb any, fx_2 any, mc any, acc any, firstP any) any {
+	baseOp := []any{alSym("var"), nth(0, ent)}
+	sc := nth(3, ent)
+	sh := nth(4, ent)
+	lo := nth(6, ent)
+	span := (nth(7, ent) - lo)
+	r0 := xaBeWasmOp(baseOp, 126, nil, fx_2, mc, acc)
+	r1 := xaBeWasmOp(ivOp, 126, nil, fx_2, alTail(r0), alHead(r0))
+	a1 := func() any {
+		__th_1 := xaBeWasmLhoistScale(sc, sh, alHead(r1))
+		__th_2 := xaObjWasmOp(124, __th_1)
+		__th_3 := xaObjWasmI64Const((lo - 4096), __th_2)
+		__th_4 := xaObjWasmOp(124, __th_3)
+		return xaBeWasmChkLimitFx(span, fx_2, __th_4)
+	}()
+	a1b := func() any { if alTruthy(firstP) { return a1 }; return xaObjWasmOp(114, a1) }()
+	r2 := xaBeWasmOp(baseOp, 126, nil, fx_2, alTail(r1), a1b)
+	a2 := func() any {
+		__th_1 := xaObjWasmLocalGet(tb, alHead(r2))
+		__th_2 := xaBeWasmLhoistScale(sc, sh, __th_1)
+		__th_3 := xaObjWasmOp(124, __th_2)
+		__th_4 := xaObjWasmI64Const((lo - 4096), __th_3)
+		__th_5 := xaObjWasmOp(124, __th_4)
+		__th_6 := xaBeWasmChkLimitFx(span, fx_2, __th_5)
+		return xaObjWasmOp(114, __th_6)
+	}()
+	return alCons(a2, alTail(r2))
+}
+
+// Emit OR-ed OOB checks for every hoisted span in `hlst`, leaving `0` iff all spans are in `[4096, g_memlim)`.
+// local
+func xaBeWasmGhoistEmitChks(hlst any, ivOp any, tb any, fx_2 any, mc any, acc any, firstP any) any {
+	if (hlst == nil) {
+		return alCons(acc, mc)
+	} else {
+		r := xaBeWasmGhoistEmitOneChk(alHead(hlst), ivOp, tb, fx_2, mc, acc, firstP)
+		return xaBeWasmGhoistEmitChks(alTail(hlst), ivOp, tb, fx_2, alTail(r), alHead(r), nil)
+	}
+}
+
+// Emit non-trapping preheader boolean guard (`i32` 1 = all hoisted spans safe for fast loop, 0 = run slow fallback).
+func xaBeWasmGhoistEmitGuard(hlst any, fx_2 any, mc any, acc any) any {
+	e0 := alHead(hlst)
+	ivOp := []any{alSym("var"), nth(1, e0)}
+	limOp := nth(2, e0)
+	step := nth(5, e0)
+	leP := nth(8, e0)
+	isImm := alEq(xaAirVOpTag(limOp), alSym("imm-i"))
+	tb := alGet(fx_2, "tb")
+	r0 := xaBeWasmOp(ivOp, 126, nil, fx_2, mc, acc)
+	r1 := xaBeWasmOp(limOp, 126, nil, fx_2, alTail(r0), alHead(r0))
+	a1 := xaObjWasmOp(func() any { if alTruthy(leP) { return 87 }; return 83 }(), alHead(r1))
+	r2 := xaBeWasmOp(ivOp, 126, nil, fx_2, alTail(r1), a1)
+	a2 := func() any {
+		__th_1 := alHead(r2)
+		__th_2 := xaObjWasmI64Const(-34359738368, __th_1)
+		__th_3 := xaObjWasmOp(89, __th_2)
+		return xaObjWasmOp(113, __th_3)
+	}()
+	r3 := func() any {
+		if alTruthy(isImm) {
+			return alCons(a2, alTail(r2))
+		} else {
+			rl := xaBeWasmOp(limOp, 126, nil, fx_2, alTail(r2), a2)
+			return alCons(func() any {
+				__th_1 := alHead(rl)
+				__th_2 := xaObjWasmI64Const(34359738368, __th_1)
+				__th_3 := xaObjWasmOp(87, __th_2)
+				return xaObjWasmOp(113, __th_3)
+			}(), alTail(rl))
+		}
+	}()
+	aIf := xaObjWasmIf(127, alHead(r3))
+	rmx := xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, alTail(r3), aIf)
+	amx := xaObjWasmLocalSet(tb, alHead(rmx))
+	rc := xaBeWasmGhoistEmitChks(hlst, ivOp, tb, fx_2, alTail(rmx), amx, true)
+	aEnd := func() any {
+		__th_1 := alHead(rc)
+		__th_2 := xaObjWasmOp(69, __th_1)
+		__th_3 := xaObjWasmElse(__th_2)
+		__th_4 := xaObjWasmI32Const(0, __th_3)
+		return xaObjWasmEnd(__th_4)
+	}()
+	return alCons(aEnd, alTail(rc))
+}
+
+// Emit blocks `cur..end-bi` inside an already-opened innermost `(loop 64)`, preserving `lstack` and `inlif`.
+// local
+func xaBeWasmScfgEmitRange(blks any, cur any, hdrBi any, endBi any, nlbl any, inlif any, iskip any, lstack any, fx_2 any, mc any, acc any) any {
+	if (cur > endBi) {
+		return []any{lstack, acc, mc}
+	} else if (!(alGet(iskip, cur) == nil)) {
+		return xaBeWasmScfgEmitRange(
+			blks,
+			alWrap((cur + 1)),
+			hdrBi,
+			endBi,
+			nlbl,
+			inlif,
+			iskip,
+			lstack,
+			fx_2,
+			mc,
+			acc,
+		)
+	} else {
+		closeB := ((cur > hdrBi) &&
+			pairp(lstack) &&
+			alEq(alHead(alHead(lstack)), alSym("blk")) &&
+			(alTail(alHead(lstack)) == cur))
+		_chk := func() any { if ((cur > hdrBi) && (!(alGet(nlbl, cur) == nil)) && (!alTruthy(closeB))) { return func() any { panic("xa-be-wasm: misaligned structured block label in guarded loop") }() }; return true }()
+		ls1 := func() any { if alTruthy(closeB) { return alTail(lstack) }; return lstack }()
+		a1 := func() any { if alTruthy(closeB) { return xaObjWasmEnd(acc) }; return acc }()
+		fx1 := alPut(alPut(fx_2, "lstack", ls1), "cur-bi", cur)
+		il := alGet(inlif, cur)
+		r := func() any { if (il == nil) { return xaBeWasmEmitBlk(xaAirVBlkAt(blks, cur), cur, fx1, mc, a1) }; return xaBeWasmScfgEmitInlif(blks, cur, il, fx1, mc, a1) }()
+		return xaBeWasmScfgEmitRange(
+			blks,
+			alWrap((cur + 1)),
+			hdrBi,
+			endBi,
+			nlbl,
+			inlif,
+			iskip,
+			ls1,
+			fx_2,
+			alTail(r),
+			alHead(r),
+		)
+	}
+}
+
+// Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+// local
+func xaBeWasmScfgEmitInnerLoop(blks any, bi any, le any, nlbl any, stgts any, inlif any, iskip any, lsBase any, fx_2 any, mc any, acc any) any {
+	ls2 := alCons(alCons(alSym("loop"), bi), lsBase)
+	a2 := xaObjWasmLoop(64, acc)
+	opn := xaBeWasmScfgOpenBlks(alGet(stgts, bi), ls2, a2)
+	rr := xaBeWasmScfgEmitRange(blks, bi, bi, le, nlbl, inlif, iskip, alHead(opn), fx_2, mc, alTail(opn))
+	lsEnd := nth(0, rr)
+	if (pairp(lsEnd) && alEq(alHead(alHead(lsEnd)), alSym("loop")) && (alTail(alHead(lsEnd)) == bi)) {
+		return alCons(xaObjWasmEnd(nth(1, rr)), nth(2, rr))
+	} else {
+		panic("xa-be-wasm: misaligned inner loop close in guarded split")
+	}
+}
+
+// Emit a Mode 2 non-trapping guarded fast/slow loop split for innermost loop `bi..le` and close any outer loops at `le`.
+func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, stgts any, inlif any, iskip any, gh any, ls1 any, fx_2 any, mc any, acc any) any {
+	hlst := nth(0, gh)
+	fskip := nth(1, gh)
+	fvp := nth(2, gh)
+	gr := xaBeWasmGhoistEmitGuard(hlst, fx_2, mc, acc)
+	lsIf := alCons(alCons(alSym("guard"), bi), ls1)
+	aIf := xaObjWasmIf(64, alHead(gr))
+	sk0 := func() any {
+		s := alGet(fx_2, "mchk-skip")
+		if (s == nil) {
+			return map[any]any{}
+		} else {
+			return s
+		}
+	}()
+	skFast := xaBeWasmLhMergeMap(mapKeys(fskip), fskip, sk0)
+	vp0 := func() any {
+		sp := alGet(fx_2, "mchk-span")
+		v := func() any { if (sp == nil) { return nil }; return alGet(sp, "vp-skip") }()
+		if (v == nil) {
+			return map[any]any{}
+		} else {
+			return v
+		}
+	}()
+	vpFast := xaBeWasmLhMergeMap(mapKeys(fvp), fvp, vp0)
+	fxFast := alPut(alPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast)
+	rf := xaBeWasmScfgEmitInnerLoop(
+		blks,
+		bi,
+		le,
+		nlbl,
+		stgts,
+		inlif,
+		iskip,
+		lsIf,
+		fxFast,
+		alTail(gr),
+		aIf,
+	)
+	rs := xaBeWasmScfgEmitInnerLoop(
+		blks,
+		bi,
+		le,
+		nlbl,
+		stgts,
+		inlif,
+		iskip,
+		lsIf,
+		fx_2,
+		alTail(rf),
+		xaObjWasmElse(alHead(rf)),
+	)
+	aEnd := xaObjWasmEnd(alHead(rs))
+	cl := xaBeWasmScfgCloseLoops(le, lend, ls1, aEnd)
+	return []any{alHead(cl), alTail(cl), alTail(rs)}
+}
+
+// Compile one AIR-L fixture function with `mc` and type index `ti`, returning `(list ti locals body)`.
+// local
+func xaBeWasmAirlFxFn(fn any, ti any, mc any) any {
+	fx_2 := xaBeWasmMkFx(fn, nil, nil, nil, mc)
+	r := xaBeWasmEmitBody(fn, fx_2, mc)
+	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
+	rv := xaBeWasmResVts(xaAirFnRets(fn))
+	pp := xaObjWasmPpBody(reverse(alHead(r)), xaListLen(pv), reverse(alGet(fx_2, "ltypes")), rv, 0)
+	rm := alPut(alPut(map[any]any{}, 0, 0), 1, 1)
+	return []any{ti, nth(2, pp), xaObjWasmPpFix(nth(0, pp), rm, nth(3, pp), nil)}
+}
+
+// Compile all AIR-L fixture functions `fs` starting at type `ti` / func `fi`, collecting types, bodies, exports, names.
+// local
+func xaBeWasmAirlFxLoop(fs any, ti any, fi any, mc any, tys any, fns any, exps any, nms any) any {
+	if (fs == nil) {
+		return []any{reverse(tys), reverse(fns), reverse(exps), reverse(nms)}
+	} else {
+		fn := alHead(fs)
+		nm := alStr(xaAirFnName(fn))
+		pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
+		rv := xaBeWasmResVts(xaAirFnRets(fn))
+		return xaBeWasmAirlFxLoop(
+			alTail(fs),
+			alWrap((ti + 1)),
+			alWrap((fi + 1)),
+			mc,
+			alCons([]any{pv, rv}, tys),
+			alCons(xaBeWasmAirlFxFn(fn, ti, mc), fns),
+			alCons([]any{nm, 0, fi}, exps),
+			alCons(nm, nms),
+		)
+	}
+}
+
+// CLI entry (`--call xa-be-wasm-airl-fixture-cli -- IN.air OUT.wasm`) lowering an AIR-L module to a runnable `.wasm`.
+// !caps: (!io !fs)
+func xaBeWasmAirlFixtureCli() any {
+	av := xaObjCliAfterDd(sysArgv())
+	pr := xaAirParseStr(readFile(nth(0, av)))
+	m := func() any { if alTruthy(xaAirErrP(pr)) { return func() any { panic(alTail(pr)) }() }; return alTail(pr) }()
+	chk := xaAirVerifyModOpts(m, true)
+	fs := func() any { if alTruthy(alHead(chk)) { return xaAirModFuncs(m) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, chk), "")) }() }()
+	infos := alPut(alPut(map[any]any{}, "rt_wasm_oob_trap", []any{0}), "rt_div_zero", []any{1})
+	mc := alPut(alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", infos), "wo", map[any]any{})
+	r := xaBeWasmAirlFxLoop(
+		fs,
+		1,
+		2,
+		mc,
+		[]any{[]any{nil, nil}},
+		nil,
+		[]any{[]any{"memory", 2, 0}},
+		[]any{"host:div0", "host:trap"},
+	)
+	bytes := xaObjWasmEmit(
+		[]any{
+			alCons(alSym("types"), nth(0, r)),
+			alCons(alSym("imports"), []any{[]any{"host", "trap", 0}, []any{"host", "div0", 0}}),
+			alCons(alSym("funcs"), nth(1, r)),
+			alCons(alSym("memory"), []any{2, 2}),
+			alCons(alSym("globals"), xaBeWasmGlobals(126976, 0, 0, map[any]any{})),
+			alCons(alSym("exports"), nth(2, r)),
+			alCons(alSym("names"), nth(3, r)),
+		},
+	)
+	xaObjWriteFile(nth(1, av), bytes)
+	return 0
 }
 

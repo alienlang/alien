@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3573,13 +3573,43 @@ def xa_be_wasm_vmem_addr32(base, off, fx, mc, acc):
         )
         return [a, tail(r1), 0]
 
-# Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+# True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+# local
+def xa_be_wasm_vpair_skip_p(bop, oop, fx):
+    bi = fx.get("cur-bi")
+    if ((not (bi is None)) and
+        al_eq(xa_air_v_op_tag(bop), sym("var")) and
+        al_eq(xa_air_v_op_tag(oop), sym("var"))):
+        vk = (str(bi) + (":" + (str(xa_air_v_op_arg1(bop)) + (":" + str(xa_air_v_op_arg1(oop))))))
+        vp1 = fx.get("vp-skip")
+        sp = fx.get("mchk-span")
+        vp2 = (None if (sp is None) else sp.get("vp-skip"))
+        return (
+            (al_bool((not (vp1 is None))) and al_bool((not (vp1.get(vk) is None)))) or
+            (al_bool((not (vp2 is None))) and al_bool((not (vp2.get(vk) is None))))
+        )
+    else:
+        return None
+
+# Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 def xa_be_wasm_emit_vpair(ins0, ins1, fx, mc, acc):
     op = str(xa_air_inst_op(ins0))
     a0 = xa_air_inst_args(ins0)
     a1 = xa_air_inst_args(ins1)
     ti = fx.get("ti")
-    r0 = xa_be_wasm_vmem_addr32(nth(1, a0), nth(2, a0), fx, mc, acc)
+    bop = nth(1, a0)
+    oop = nth(2, a0)
+    r0 = (
+        (
+            lambda rb:
+                (
+                    lambda ro:
+                        [xa_obj_wasm_op(106, xa_obj_wasm_op(167, head(ro))), tail(ro), 0]
+                )(xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb))))
+        )(xa_be_wasm_op(bop, 126, None, fx, mc, acc))
+        if al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx))
+        else xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc)
+    )
     mo = nth(2, r0)
     if al_equal(op, "v.load"):
         d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins0)))
