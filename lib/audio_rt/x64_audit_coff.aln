@@ -416,8 +416,11 @@
                (r1 (map-get prmap (fx+ poff 4)))
                (r2 (map-get prmap (fx+ poff 8)))
                (rel-ok (and (not (null r0)) (fx= (cd/coffdecrel-sym-sec r0) 1) (fx= (cd/coffdecrel-rtype r0) 3)
+                            (fx= (cd/coffdecrel-sym-val r0) 0)
                             (not (null r1)) (fx= (cd/coffdecrel-sym-sec r1) 1) (fx= (cd/coffdecrel-rtype r1) 3)
-                            (not (null r2)) (fx= (cd/coffdecrel-sym-sec r2) 4) (fx= (cd/coffdecrel-rtype r2) 3))))
+                            (fx= (cd/coffdecrel-sym-val r1) 0)
+                            (not (null r2)) (fx= (cd/coffdecrel-sym-sec r2) 4) (fx= (cd/coffdecrel-rtype r2) 3)
+                            (fx= (cd/coffdecrel-sym-val r2) 0))))
           (cond
             ((not rel-ok) (list (cat "x64_audit_coff: malformed .pdata ADDR32NB relocs for " nm)))
             ((not (fx= (cd/coffpdatarec-end pr) fn-end))
@@ -758,13 +761,16 @@
                       (fx= (dec/decinsn-dst a2) 0) (fx= (dec/decinsn-src2 a2) 2))))
         (if ok nil (list (cat "x64_audit_coff: Win64 _param_set must read arg2 from xmm2 (not xmm0) in " nm))))))
 
-  ;; Verify Win64 `_position(rcx, rdx)`: ONLY a single 4-byte store to `[rdx + 0]`, zero other non-stack stores.
+  ;; Verify Win64 `_position(rcx, rdx)`: ONLY a single 4-byte store to `[rdx + 0]`, `rdx` never overwritten, zero other non-stack stores.
   (def- audit-win64-position ((insns (list dec/DecInsn)) (n-st i64) (errs (list str))) -> (list str)
     (if (null insns)
       (if (fx= n-st 1) errs (cons "x64_audit_coff: Win64 _position must perform exactly one 4-byte store to [rdx+0]" errs))
       (let* ((i (car insns))
+             (clob-rdx (and (writes-gpr-p i) (fx= (dec/decinsn-dst i) 2)))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i) (not (fx= (dec/decinsn-mem-base i) 4)))))
         (cond
+          (clob-rdx (audit-win64-position (cdr insns) n-st
+                                          (cons "x64_audit_coff: Win64 _position overwrites arg rdx" errs)))
           ((not wr) (audit-win64-position (cdr insns) n-st errs))
           ((and (fx= (dec/decinsn-mem-base i) 2) (fx= (dec/decinsn-mem-idx i) -1)
                 (fx= (dec/decinsn-mem-disp i) 0) (fx= (dec/decinsn-width i) 4))
@@ -847,24 +853,47 @@
                   (cat "x64_audit_coff: mid-body write to ABI base reg " (str dst) " in " nm) "")))
         (check-win64-abi-const nm (cdr insns) (fx+ idx 1) ret-idxs (add-err errs e)))))
 
-  ;; Verify host-buffer validation guards (`frames <= max_frames`, NULL checks on `r12`/`r13`).
+  ;; Find index of first memory access using base register `reg`, or `len` if none.
+  (def- first-base-io-idx ((insns (list dec/DecInsn)) (reg i64) (idx i64)) -> i64
+    (if (null insns) idx
+      (let ((i (car insns)))
+        (if (and (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-base i) reg))
+          idx
+          (first-base-io-idx (cdr insns) reg (fx+ idx 1))))))
+
+  ;; True when an instruction matching `pred` occurs before `lim` and is immediately followed by a forward `OP-JCC`.
+  (def- has-guarded-jcc-before-p ((insns (list dec/DecInsn)) (idx i64) (lim i64) (pred (fn (dec/DecInsn) bool))) -> bool
+    (if (fx>= (fx+ idx 1) lim) nil
+      (let ((a (nth idx insns)) (b (nth (fx+ idx 1) insns)))
+        (if (and (funcall pred a) (fx= (dec/decinsn-op b) (dec/OP-JCC))
+                 (fx> (dec/decinsn-target b) (dec/decinsn-off b)))
+          t
+          (has-guarded-jcc-before-p insns (fx+ idx 1) lim pred)))))
+
+  ;; Verify host-buffer validation guards (`frames <= max_frames`, NULL checks on `r12`/`r13`) with forward `jcc` before respective host I/O.
   (def- audit-proc-guards ((nm str) (p sc/Program) (insns (list dec/DecInsn))) -> (list str)
     (let* ((k (sc/program-kernel p)) (maxf (ir/kernel-max-frames k))
            (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
-           (has-mf (has-insn-p insns (lambda ((i dec/DecInsn)) -> bool
-                                       (and (fx= (dec/decinsn-op i) (dec/OP-CMP))
-                                            (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-imm i) maxf)))))
+           (in-lim (first-base-io-idx insns 12 0))
+           (out-lim (first-base-io-idx insns 13 0))
+           (io-lim (if (fx< in-lim out-lim) in-lim out-lim))
+           (has-mf (has-guarded-jcc-before-p insns 0 io-lim
+                     (lambda ((i dec/DecInsn)) -> bool
+                       (and (fx= (dec/decinsn-op i) (dec/OP-CMP))
+                            (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-imm i) maxf)))))
            (has-in (or (fx<= ci 0)
-                       (has-insn-p insns (lambda ((i dec/DecInsn)) -> bool
-                                           (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
-                                                (fx= (dec/decinsn-dst i) 12) (fx= (dec/decinsn-src1 i) 12))))))
+                       (has-guarded-jcc-before-p insns 0 in-lim
+                         (lambda ((i dec/DecInsn)) -> bool
+                           (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                (fx= (dec/decinsn-dst i) 12) (fx= (dec/decinsn-src1 i) 12))))))
            (has-out (or (fx<= co 0)
-                        (has-insn-p insns (lambda ((i dec/DecInsn)) -> bool
-                                            (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
-                                                 (fx= (dec/decinsn-dst i) 13) (fx= (dec/decinsn-src1 i) 13)))))))
-      (add-err (add-err (add-err nil (if has-mf "" (cat "x64_audit_coff: missing frames <= max_frames check in " nm)))
-                        (if has-in "" (cat "x64_audit_coff: missing host in NULL guard in " nm)))
-               (if has-out "" (cat "x64_audit_coff: missing host out NULL guard in " nm)))))
+                        (has-guarded-jcc-before-p insns 0 out-lim
+                          (lambda ((i dec/DecInsn)) -> bool
+                            (and (fx= (dec/decinsn-op i) (dec/OP-TEST))
+                                 (fx= (dec/decinsn-dst i) 13) (fx= (dec/decinsn-src1 i) 13)))))))
+      (add-err (add-err (add-err nil (if has-mf "" (cat "x64_audit_coff: missing frames <= max_frames guard before I/O in " nm)))
+                        (if has-in "" (cat "x64_audit_coff: missing host in NULL guard before I/O in " nm)))
+               (if has-out "" (cat "x64_audit_coff: missing host out NULL guard before I/O in " nm)))))
 
   ;; True when any instruction in `insns` satisfies `pred`.
   (def- has-insn-p ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> bool
@@ -1071,7 +1100,8 @@
                     (cat "x64_audit_coff: unvalidated SIB slab store [rbx+idx*s+" (str md) "] in " nm " at " (str o))))
                  ((or (fx= br (ROLE-SLAB-WR)) (fx= br (ROLE-SLAB-ES)))
                   (let ((ao (fx+ (or (map-get rm (fx+ mb 64)) 0) md)))
-                    (if (and (fx>= md 0) (fx>= ao 0) (fx<= (fx+ ao mw) slab-sz) (not (hits-ro-span-p ao mw ro-spans))) ""
+                    (if (and (or (fx= mi -1) (fx= md 0)) (fx>= md 0) (fx>= ao 0) (fx<= (fx+ ao mw) slab-sz)
+                             (not (hits-ro-span-p ao mw ro-spans))) ""
                       (cat "x64_audit_coff: slab-pointer store [slab+" (str ao) "] outside writable slab in " nm " at " (str o)))))
                  ((or (fx= br (ROLE-HOST-OUT-CH)) (and interleaved (fx= br (ROLE-HOST-OUT))))
                   "")
@@ -1097,21 +1127,35 @@
                              fc1 nc1 fp1 np1 es1 out1 (add-err (add-err errs e-wr) e-be)
                              tg (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) jt1 hd1 be))))
 
+  ;; Remove register `r` from list `rs`.
+  (def- rm-reg ((rs (list i64)) (r i64)) -> (list i64)
+    (cond
+      ((null rs) nil)
+      ((fx= (car rs) r) (rm-reg (cdr rs) r))
+      (t (cons (car rs) (rm-reg (cdr rs) r)))))
+
   ;; Reject forbidden `[rbx]` stores, unauthorized base-reg stores, and header `lea [rbx]` in non-`_process`/non-`_init` entries.
+  ;; Tracks GPRs proven to hold a valid `lea reg, [rbx + d]` (`264 <= d < slab-sz`) slab pointer.
   (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn))
-                                   (slab-sz i64) (errs (list str))) -> (list str)
+                                   (slab-sz i64) (slab-ptrs (list i64)) (errs (list str))) -> (list str)
     (if (null insns) errs
       (let* ((i (car insns)) (op (dec/decinsn-op i))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
-             (mb (dec/decinsn-mem-base i))
+             (mb (dec/decinsn-mem-base i)) (dst (dec/decinsn-dst i))
              (is-lea-rbx (and (dec/decinsn-has-mem i) (fx= op (dec/OP-LEA)) (fx= mb 3)))
              (is-rbx (and wr (fx= mb 3)))
              (d (dec/decinsn-mem-disp i)) (w (dec/decinsn-width i)) (idx-r (dec/decinsn-mem-idx i))
+             (lea-ok (and is-lea-rbx (fx>= d 264) (fx< d slab-sz)))
+             (add-rbx-ok (and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))
+                              (or (fx= (dec/decinsn-src1 i) 3) (not (null (member dst slab-ptrs))))))
+             (sp1 (cond
+                    ((or lea-ok add-rbx-ok)
+                     (if (null (member dst slab-ptrs)) (cons dst slab-ptrs) slab-ptrs))
+                    ((and (writes-gpr-p i) (not (null (member dst slab-ptrs)))) (rm-reg slab-ptrs dst))
+                    (t slab-ptrs)))
              (is-prod (and (equal sfx "_ring_push_n") (fx= idx-r -1) (fx= d 128) (fx= w 4)))
              (is-pmeta (and (equal sfx "_param_set") (fx= idx-r 0) (fx= d 0)))
-             (bad-base (and wr (not (fx= mb 4)) (not (fx= mb 3))
-                            (or (equal sfx "_param_set")
-                                (and (equal sfx "_ring_push_n") (not (fx= mb 7))))))
+             (bad-base (and wr (not (fx= mb 4)) (not (fx= mb 3)) (null (member mb slab-ptrs))))
              (e
                (cond
                  (is-lea-rbx
@@ -1126,7 +1170,7 @@
                  ((and (fx< d 264) (not is-prod) (not is-pmeta))
                   (cat "x64_audit_coff: forbidden header store in " nm " at " (str (dec/decinsn-off i))))
                  (t ""))))
-        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz (add-err errs e)))))
+        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 (add-err errs e)))))
 
   ;; ---- CFG Back-Edges, IR Loop Cap, EFLAGS Provenance & `#DE` Guard Audits ----
 
@@ -1280,9 +1324,9 @@
                       (fx>= (dec/decinsn-target i-jmin) div-end))))
         (if ok "" (cat "x64_audit_coff: idiv missing dominating forward zero/INT32_MIN guards in " nm)))))
 
-  ;; Audit CFG targets, IR back-edge count bound, EFLAGS provenance on `vucomis*`, and dominating `#DE` guards.
+  ;; Audit CFG targets (forbidding jumps into prologue/MXCSR setup), IR back-edge count bound, EFLAGS provenance on `vucomis*`, and `#DE` guards.
   (def- audit-cfg ((nm str) (insns (list dec/DecInsn)) (off-idx (map i64 i64)) (idx i64) (n i64)
-                   (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
+                   (pro-end i64) (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
     (if (fx>= idx n)
       (if (and (fx>= max-be 0) (fx> be-cnt max-be))
         (cons (cat "x64_audit_coff: back-edge count " (str be-cnt) " exceeds IR loop bound " (str max-be) " in " nm) errs)
@@ -1300,6 +1344,7 @@
                   (is-br
                    (cond
                      ((null tidx) (cat "x64_audit_coff: branch target off-boundary in " nm))
+                     ((fx< tidx pro-end) (cat "x64_audit_coff: branch target enters Win64 prologue/MXCSR setup in " nm))
                      (is-be
                       (if (loop-has-progress-p insns tidx idx nil nil nil (dec/decinsn-off ins)) ""
                         (cat "x64_audit_coff: non-advancing loop back-edge in " nm)))
@@ -1313,7 +1358,7 @@
                   ((fx= op (dec/OP-IDIV)) (audit-idiv-guard nm insns idx (dec/decinsn-src1 ins)))
                   ((fx= op (dec/OP-DIV)) (audit-div-guard nm insns idx (dec/decinsn-src1 ins)))
                   (t ""))))
-        (audit-cfg nm insns off-idx (fx+ idx 1) n max-be (if is-be (fx+ be-cnt 1) be-cnt) (add-err errs e)))))
+        (audit-cfg nm insns off-idx (fx+ idx 1) n pro-end max-be (if is-be (fx+ be-cnt 1) be-cnt) (add-err errs e)))))
 
   ;; Audit all 9 non-getter Win64 functions (prologue, `.pdata`/`.xdata` equivalence, stack, MXCSR/exits, roles, CFG).
   (def- audit-win64-bodies ((p sc/Program) (pfx str) (sfxs (list str)) (smap (map str (pair i64 i64)))
@@ -1343,19 +1388,20 @@
                  (t
                   (audit-win64-nonfp-exits nm insns 0 (len insns) fb ret-idxs nil))))
              (max-be (if is-proc (proc-max-back-edges p (equal sfx "_process_interleaved")) -1))
-             (e-cfg (audit-cfg nm insns (build-off-idx insns 0 (map)) 0 (len insns) max-be 0 nil))
+             (pro-end (if is-fp 25 9))
+             (e-cfg (audit-cfg nm insns (build-off-idx insns 0 (map)) 0 (len insns) pro-end max-be 0 nil))
              (slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
              (e-role (cond
                        ((equal sfx "_param_set")
                         (append (audit-win64-param-set-args nm insns)
-                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil)))
+                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil)))
                        ((or (equal sfx "_table_set") (equal sfx "_bank_set"))
-                        (audit-nonproc-slab-writes nm sfx insns slab-sz nil))
+                        (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil))
                        ((equal sfx "_position") (audit-win64-position insns 0 nil))
                        ((equal sfx "_prefault") (audit-prefault-ro insns))
                        ((equal sfx "_ring_push_n")
                         (append (audit-win64-ring-push insns)
-                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil)))
+                                (audit-nonproc-slab-writes nm sfx insns slab-sz nil nil)))
                        (is-proc
                         (audit-win64-proc nm p insns rel-map ret-idxs (equal sfx "_process_interleaved")))
                        (t nil))))

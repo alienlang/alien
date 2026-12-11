@@ -1848,7 +1848,9 @@
                          (b5 (enc/buf-def-lbl (car re) l-end)))
                     (cons b5 (cons lp-e (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rt))) pf)))))))
                  ((ir/SFor vn n body)
-                  (if-some (bg (if (StepCtxRec-ymm-mode ctx) nil
+                  (if-some (bg (if (or (StepCtxRec-ymm-mode ctx)
+                                       (not (null (map-keys (StepCtxRec-reg-remap ctx)))))
+                                 nil
                                  (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) env vn n body
                                    (lambda ((bx enc/X64Buf) (ix ir/IExpr) (d i64)) -> enc/X64Buf
                                      (eval-iexpr-to bx ctx env ix d 0)))))
