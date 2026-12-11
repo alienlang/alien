@@ -72,6 +72,8 @@
 #define CAP_ERR_ARG                1U
 #define CAP_ERR_PATH               2U
 #define CAP_ERR_RIGHTS             3U
+#define CAP_ERR_STALE              5U
+#define CAP_ERR_STATE              7U
 #define CAP_ERR_PERM               9U
 #define CAP_ERR_ENOENT             10U
 #define CAP_ERR_EXIST              11U
@@ -82,6 +84,24 @@
 #define CAP_ERR_CORRUPT            21U
 #define CAP_ERR_DEV_FAULT          24U
 #define CAP_ERR_NET_PROTO          28U
+#define CAP_ERR_AOSK_STALE         31U
+#define CAP_ERR_PQ_SIG             32U
+#define CAP_ERR_THR                33U
+
+/* ---- Section 2.2 IFC & AOSKBLK1 encrypted sector framing constants ---- */
+#define A64_IFC_MAX_CLS              3U
+#define A64_IFC_MAX_SINKS            63U
+#define A64_FILES_MAX_DOMS           64U
+#define A64_FILES_MAX_OBJS           32U
+#define A64_AOSKBLK1_SECTOR_BYTES    4096U
+#define A64_AOSKBLK1_HDR_BYTES       64U
+#define A64_AOSKBLK1_VERSION         0x0001U
+#define A64_AOSKBLK1_FLAG_SUPERBLOCK 0x0001U
+#define A64_AOSKBLK1_FLAGS_MASK      0x0001U
+#define A64_AOSKBLK1_MAX_PLEN        4032U
+#define A64_AOSKBLK1_MAX_FGEN        (1ULL << 48)
+#define A64_AOSKBLK1_MAX_BSEQ        (1U << 24)
+#define A64_AOSKBLK1_MAX_WCTR        (1U << 24)
 
 /* ---- Closed Capstone IPC opcodes ---- */
 #define OP_BLK_PING                0x00ffU
@@ -90,6 +110,10 @@
 #define OP_FS_CREATE               0x0102U
 #define OP_FS_WRITE                0x0103U
 #define OP_FS_LIST                 0x0104U
+#define OP_FS_CTL_SET_OBJ_META     0x0110U
+#define OP_FS_CTL_SET_DOM_POLICY   0x0111U
+#define OP_FS_CTL_STORE_FENCE      0x0112U
+#define OP_FS_CTL_MOUNT_SEAL       0x0113U
 #define OP_NET_UDP_DIAL_SEND       0x0300U
 #define OP_NET_RECV                0x0302U
 #define OP_BLK_READ_4K             0x0400U
@@ -125,6 +149,18 @@ static inline uint16_t a64_ipc_msg_aux16(uint64_t msg) {
 
 static inline uint32_t a64_ipc_msg_arg30(uint64_t msg) {
   return (uint32_t)((msg >> 32) & 0x3fffffffU);
+}
+
+static inline uint16_t a64_ipc_rep_err(uint64_t rep) {
+  return (uint16_t)((rep >> 16) & 0xffffU);
+}
+
+static inline uint32_t a64_ipc_rep_outcome(uint64_t rep) {
+  return (uint32_t)((rep >> 32) & 0xfU);
+}
+
+static inline uint32_t a64_ipc_rep_val24(uint64_t rep) {
+  return (uint32_t)((rep >> 36) & 0xffffffU);
 }
 
 /* ---- Freestanding zero-FP/zero-libc byte helpers ---- */

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/5, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -1370,13 +1370,7 @@ end),
                         false -> xav_a64_map_eq_inter_loop(maps:keys(al_at(A, 5)), al_at(A, 5), al_at(B, 5), #{})
                     end
                 end,
-                HpPre = case (al_at(A, 8) =:= al_at(B, 8)) of
-                    true -> al_at(A, 8);
-                    false -> case ((al_len(al_at(A, 8)) =:= 0) orelse (al_len(al_at(B, 8)) =:= 0)) of
-                        true -> #{};
-                        false -> xav_a64_map_eq_inter_loop(maps:keys(al_at(A, 8)), al_at(A, 8), al_at(B, 8), #{})
-                    end
-                end,
+                HpPre = xav_a64_hp_pre_merge(al_at(A, 8), al_at(B, 8)),
                 Consts0 = case (al_at(A, 13) =:= al_at(B, 13)) of
                     true -> al_at(A, 13);
                     false -> case ((al_len(al_at(A, 13)) =:= 0) orelse (al_len(al_at(B, 13)) =:= 0)) of
@@ -2604,52 +2598,30 @@ end), Ctop0, Ccand0, Crec0}
             end
     end.
 
-%% Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
-%% whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
+%% Write mask of `ins` for facts anchored on the current `x27` (`hp-pre`, `hp-cand`): a call may allocate or collect,
+%% moving `x27` and `x26`, so `bl`/`blr` count as writing both.
 % local
-% -spec xav_a64_step_hp_pre(list(), xai_int_int_map(), xai_int_int_map(), integer()) -> xai_int_int_map().
-xav_a64_step_hp_pre(Ins, HpPre, Consts, Wmask) ->
-    case (not ((Wmask band (xav_bit(27) bor xav_bit(26))) =:= 0)) of
-        true -> #{};
-        false ->
-            Op = al_car(Ins),
-            Hp0 = xav_a64_del_mask_loop(HpPre, Wmask, 0),
-            Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
-                true -> xav_i1(Ins);
-                false -> -1
-            end,
-            case ((Rd < 0) orelse (Rd >= 31)) of
-                true -> Hp0;
-                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso (xav_i2(Ins) =:= 27)) of
-                    true -> D = case (Op =:= 'add-i12') of
-                        true -> al_wrap((xav_i3(Ins) * 4096));
-                        false -> xav_i3(Ins)
-                    end,
-                    case (D > 0) of
-                        true -> al_put(Hp0, Rd, D);
-                        false -> Hp0
-                    end;
-                    false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso maps:is_key(xav_i2(Ins), HpPre)) of
-                        true -> B = maps:get(xav_i2(Ins), HpPre, nil),
-                        D_1 = case (Op =:= 'add-i12') of
-                            true -> al_wrap((xav_i3(Ins) * 4096));
-                            false -> xav_i3(Ins)
-                        end,
-                        case ((B > 0) andalso (D_1 > 0)) of
-                            true -> al_put(Hp0, Rd, al_wrap((B + D_1)));
-                            false -> al_put(Hp0, Rd, -1)
-                        end;
-                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso (xav_i2(Ins) =:= 27)) of
-                            true -> Rm = xav_i3(Ins),
-                            case (maps:is_key(Rm, Consts) andalso (maps:get(Rm, Consts, nil) > 0)) of
-                                true -> al_put(Hp0, Rd, maps:get(Rm, Consts, nil));
-                                false -> al_put(Hp0, Rd, -1)
-                            end;
-                            false -> Hp0
-                        end
-                    end
-                end
-            end
+% -spec xav_a64_hp_wmask(list(), integer()) -> integer().
+xav_a64_hp_wmask(Ins, Wmask) ->
+    case ((al_car(Ins) =:= bl) orelse (al_car(Ins) =:= blr)) of
+        true -> (Wmask bor (xav_bit(27) bor xav_bit(26)));
+        false -> Wmask
+    end.
+
+%% Advance `hp-pre` (positive 8-byte-aligned deltas above `x27` and dynamic alignment mask `100`, xav-a64-hp-pre-step).
+% local
+% -spec xav_a64_step_hp_pre(list(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer()) -> xai_int_int_map().
+xav_a64_step_hp_pre(Ins, HpPre, Consts, Ubnds, Um, Wmask) ->
+    Op = al_car(Ins),
+    case ((al_len(HpPre) =:= 0) andalso
+        (not ((Op =:= 'add-i') orelse
+            (Op =:= 'add-i12') orelse
+            (Op =:= 'add-r') orelse
+            (Op =:= 'add-ext') orelse
+            (Op =:= ubfm) orelse
+            ((Op =:= 'and-bm') andalso (xav_i3(Ins) =:= 61) andalso (xav_i4(Ins) =:= 60))))) of
+        true -> HpPre;
+        false -> xav_a64_hp_pre_step(Ins, HpPre, Consts, Ubnds, Um, Wmask)
     end.
 
 %% True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
@@ -3428,7 +3400,7 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
     end,
     ESt = case al_truthy(NonstGpr) of
         true -> "";
-        false -> xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat)
+        false -> xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat, al_at(Ctx, 10))
     end,
     case (not (ESt =:= "")) of
         true -> {values, nil, St, ESt};
@@ -3514,13 +3486,10 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
                                 true -> Nconsts0;
                                 false -> xav_a64_inval_disc_consts(Nconsts0, Ins, St, Wmask, Nsp)
                             end,
-                            NhpPre = case ((al_len(al_at(St, 8)) =:= 0) andalso
-                                (not ((Op =:= 'add-i') orelse (Op =:= 'add-i12') orelse (Op =:= 'add-r') orelse (Op =:= 'add-ext')))) of
-                                true -> al_at(St, 8);
-                                false -> xav_a64_step_hp_pre(Ins, al_at(St, 8), al_at(St, 13), Wmask)
-                            end,
+                            Hwm = xav_a64_hp_wmask(Ins, Wmask),
+                            NhpPre = xav_a64_step_hp_pre(Ins, al_at(St, 8), al_at(St, 13), al_at(St, 6), al_at(St, 7), Hwm),
                             Keep = (Wmask bxor 2147483647),
-                            HpCand = case (not ((Wmask band (xav_bit(27) bor xav_bit(26))) =:= 0)) of
+                            HpCand = case (not ((Hwm band (xav_bit(27) bor xav_bit(26))) =:= 0)) of
                                 true -> 0;
                                 false -> (al_at(St, 9) band Keep)
                             end,
@@ -4013,7 +3982,30 @@ end};
                                         false -> {values, St, St}
                                     end
                                 end;
-                                false -> {values, St, St}
+                                false -> case ((Op1 =:= 'cmp-r') andalso
+                                    (xav_i1(Ins1) < 31) andalso
+                                    (xav_i2(Ins1) < 31) andalso
+                                    maps:is_key(xav_i2(Ins1), al_at(St, 13))) of
+                                    true -> R_4 = xav_i1(Ins1),
+                                    K_1 = maps:get(xav_i2(Ins1), al_at(St, 13), nil),
+                                    case ((K_1 =< 0) orelse (K_1 > 1073741824)) of
+                                        true -> {values, St, St};
+                                        false -> case ((Cc =:= "hi") orelse (Cc =:= "a")) of
+                                            true -> {values, St, xav_a64_st_with_ubnd(St, R_4, al_wrap((K_1 + 1)))};
+                                            false -> case ((Cc =:= "ls") orelse (Cc =:= "be")) of
+                                                true -> {values, xav_a64_st_with_ubnd(St, R_4, al_wrap((K_1 + 1))), St};
+                                                false -> case ((Cc =:= "cs") orelse (Cc =:= "hs") orelse (Cc =:= "ae")) of
+                                                    true -> {values, St, xav_a64_st_with_ubnd(St, R_4, K_1)};
+                                                    false -> case ((Cc =:= "cc") orelse (Cc =:= "lo") orelse (Cc =:= "b")) of
+                                                        true -> {values, xav_a64_st_with_ubnd(St, R_4, K_1), St};
+                                                        false -> {values, St, St}
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end;
+                                    false -> {values, St, St}
+                                end
                             end
                         end
                     end
@@ -5011,7 +5003,8 @@ xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
             1,
             nil,
             true,
-            al_vec([#{}, 0, #{}, #{}, 0, #{}, #{}, #{}, nil])
+            al_vec([#{}, 0, #{}, #{}, 0, #{}, #{}, #{}, nil]),
+            #{}
         ])
     ).
 
@@ -5127,7 +5120,8 @@ end),
                                             al_map_get_or(al_at(Ctx, 1), FnName, 1),
                                             MvEn,
                                             MvWr,
-                                            al_at(Ctx, 9)
+                                            al_at(Ctx, 9),
+                                            maps:is_key(FnName, al_at(Ctx, 10))
                                         ])
                                     ),
                                     {values, Ok1, Msg1} = case al_truthy(Ok) of
@@ -5280,7 +5274,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                 V2P = (al_nth(1, xav_mir_dump_root_of(Form, "a64")) =:= 2),
                                                 {values, RmvM, T2Pm} = xav_t2_a64_air_maps(MirFns, Lmod),
                                                 SaInfo = xav_a64_build_sa_ret(Cfgs, Cfgm, MvSets, RmvM, MirFns, Lmod),
-                                                Ctx = al_vec([Am1, RmvM, Cfgm, nil, MvSets, T2Pm, 1, nil, nil, SaInfo]),
+                                                Ctx = al_vec([Am1, RmvM, Cfgm, nil, MvSets, T2Pm, 1, nil, nil, SaInfo, xav_t2_raw_mv_set(MirFns, Lmod)]),
                                                 {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
                                                     MirFns,
                                                     Entries,

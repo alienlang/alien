@@ -1450,7 +1450,11 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         u8 p13_val[32], p12_val[32], p13_in[42], p13_ev[32], p13_cat[64], p13_exp[32];
         ktpm_cpy(p13_in, "AOSV21P13", 8);
         p13_in[8] = 1u;
+#if defined(CAPSTONE_PQ_STAGE1) && (CAPSTONE_PQ_STAGE1 != 0)
+        p13_in[9] = 1u;
+#else
         p13_in[9] = 0u;
+#endif
         ktpm_cpy(p13_in + 10, aosu1_hash, 32);
         ktpm_sha256(p13_in, sizeof p13_in, p13_ev);
         ktpm_zero(p13_cat, 32);

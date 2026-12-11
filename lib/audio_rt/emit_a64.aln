@@ -190,7 +190,8 @@
                           (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (list ir/Stmt))))))
                           (si i64) (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
-                          (lp ex/LocPool) (vconsts (map i64 i64))) -> (pair buf/A64Buf ex/LocPool)
+                          (lp ex/LocPool) (vconsts (map i64 i64)) (dcur-regs (map str i64)))
+      -> (pair buf/A64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let ((st (car sts)) (ws (car sws)))
         (match (ir/step-kind st)
@@ -198,7 +199,7 @@
            (let* ((a-slot (or (map-get out-map si) (error (cat "emit_a64: missing out-slot for step " (str si)))))
                   (pl (find-plan plans si))
                   (ctx0 (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-map nil dmap))
-                  (ctx (ex/stepctx-with-vconsts ctx0 vconsts))
+                  (ctx (ex/stepctx-with-dcurs (ex/stepctx-with-vconsts ctx0 vconsts) dcur-regs))
                   (ra (ex/emit-step-body b ctx lp (car (cdr pl)) (car pl)))
                   (xb (sc/step-xf-bank p si))
                   (rb (if (null xb) ra
@@ -206,35 +207,89 @@
                                                (or (map-get xf-map si) (error (cat "emit_a64: missing xf-slot " (str si))))
                                                eval-base loc-base out-base out-map dmap (cdr ra)))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap (cdr rb) vconsts)))
+                               eval-base loc-base out-base out-map xf-map dmap (cdr rb) vconsts dcur-regs)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap lp vconsts))))))
+                               eval-base loc-base out-base out-map xf-map dmap lp vconsts dcur-regs))))))
+
+  ;; True when output wire `w` is statically guaranteed non-NaN (skip redundant output canonicalization).
+  (def- a64-wire-nonnan-p ((p sc/Program) (w sc/Wire)) -> bool
+    (match w
+      ((sc/WireOut si pt)
+       (and (null (sc/step-xf-bank p si))
+            (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt)))
+      (_ nil)))
 
   ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + w25) * 4`.
   (def- emit-out-writes ((b buf/A64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64)
                          (ctx ex/StepCtx)) -> buf/A64Buf
     (if (null ows) b
-      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+      (let* ((w (car ows))
+             (maxf (ir/kernel-max-frames (sc/program-kernel p)))
              (io-off (slab-off p (sc/program-io-out p)))
-             (b1 (ex/emit-wire-to-s0 b ctx (car ows) 0))
-             ;; Canonicalize NaN -> 0x7FC00000
-             (b2 (buf/b-mov-f32 b1 1 0 2143289344))
-             (b3 (buf/buf-emit (buf/buf-emit b2 (enc/enc-fcmp-s 0 0)) (enc/enc-fcsel-s 0 0 1 (enc/CC-VC))))
+             (b1 (ex/emit-wire-to-s0 b ctx w 0))
+             ;; Canonicalize NaN -> 0x7FC00000 unless statically guaranteed non-NaN
+             (b3 (if (a64-wire-nonnan-p p w) b1
+                   (let ((b2 (buf/b-mov-f32 b1 1 0 2143289344)))
+                     (buf/buf-emit (buf/buf-emit b2 (enc/enc-fcmp-s 0 0)) (enc/enc-fcsel-s 0 0 1 (enc/CC-VC))))))
              (b4 (buf/b-add-off b3 16 19 (fx+ io-off (fx* (fx* c maxf) 4)) 16))
              (b5 (buf/buf-emit b4 (enc/enc-lsl-imm 1 17 25 2)))
              (b6 (buf/buf-emit b5 (enc/enc-str-fp-reg 4 0 16 17))))
         (emit-out-writes b6 p (cdr ows) (fx+ c 1) ctx))))
 
-  ;; Advance every delay cursor `cur = (cur + 1) & (cap - 1)` inside `_adsp_sched`.
-  (def- emit-delay-adv ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64)) -> buf/A64Buf
-    (if (null ds) b
-      (let* ((r (ir/kernel-find-region (sc/program-kernel p) (sc/delayspec-region (car ds))))
+  ;; True when any crossfading step references a delay line (if none do, safe to promote cursors into GPRs).
+  (def- a64-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool
+    (cond
+      ((null (sc/program-delays p)) nil)
+      ((null sts) t)
+      ((not (null (sc/step-xf-bank p si))) nil)
+      (t (a64-promo-delays-p p (cdr sts) (fx+ si 1)))))
+
+  ;; Promote up to `rem` delay cursors into free GPRs (`x9..x14`), pre-masked to `[0, cap - 1]` for `a64_audit_flow`.
+  (def- emit-a64-delay-pre ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64) (rem i64)
+                            (lp ex/LocPool) (dm (map str i64))) -> (pair buf/A64Buf (pair ex/LocPool (map str i64)))
+    (if (or (null ds) (fx<= rem 0))
+      (cons b (cons lp dm))
+      (let* ((rn (sc/delayspec-region (car ds)))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn))
              (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
              (coff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
-             (b1 (buf/b-ldr-mem b 0 0 19 coff 16))
-             (b2 (buf/buf-emit b1 (enc/enc-add-imm 0 0 0 1 0)))
-             (b3 (buf/buf-emit (buf/b-mov-u32 b2 0 1 mask) (enc/enc-and-reg 0 0 0 1))))
-        (emit-delay-adv (buf/b-str-mem b3 0 0 19 coff 16) p (cdr ds) (fx+ di 1)))))
+             (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
+        (if (not (ra/locslot-is-reg sl))
+          (cons b (cons lp dm))
+          (let* ((gr (ra/locslot-idx sl))
+                 (b1 (buf/b-ldr-mem b 0 gr 19 coff 16))
+                 (b2 (buf/buf-emit (buf/b-mov-u32 b1 0 1 mask) (enc/enc-and-reg 0 gr gr 1))))
+            (emit-a64-delay-pre b2 p (cdr ds) (fx+ di 1) (fx- rem 1) lp1 (map-put dm rn gr)))))))
+
+  ;; Flush promoted delay cursors back to `_adsp_sched` ONCE after the inner frame loop.
+  (def- emit-a64-delay-post ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64)
+                             (dm (map str i64))) -> buf/A64Buf
+    (if (null ds)
+      b
+      (let* ((rn (sc/delayspec-region (car ds)))
+             (coff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
+             (b1
+               (if-some (gr (map-get dm rn))
+                 (buf/b-str-mem b 0 gr 19 coff 16)
+                 b)))
+        (emit-a64-delay-post b1 p (cdr ds) (fx+ di 1) dm))))
+
+  ;; Advance every delay cursor `cur = (cur + 1) & (cap - 1)` (register-only when promoted, else slab).
+  (def- emit-delay-adv ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64)
+                        (dm (map str i64))) -> buf/A64Buf
+    (if (null ds) b
+      (let* ((rn (sc/delayspec-region (car ds)))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn))
+             (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
+             (coff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
+             (b3 (if-some (gr (map-get dm rn))
+                   (let* ((b1 (buf/buf-emit b (enc/enc-add-imm 0 gr gr 1 0))))
+                     (buf/buf-emit (buf/b-mov-u32 b1 0 1 mask) (enc/enc-and-reg 0 gr gr 1)))
+                   (let* ((b1 (buf/b-ldr-mem b 0 0 19 coff 16))
+                          (b2 (buf/buf-emit b1 (enc/enc-add-imm 0 0 0 1 0)))
+                          (b2a (buf/buf-emit (buf/b-mov-u32 b2 0 1 mask) (enc/enc-and-reg 0 0 0 1))))
+                     (buf/b-str-mem b2a 0 0 19 coff 16)))))
+        (emit-delay-adv b3 p (cdr ds) (fx+ di 1) dm))))
 
   ;; Clamp `w0` defensively to `[0, per - 1]` (matching `emit_c11.aln` / section 6.2 bounds).
   (def- emit-clamp-ctr ((b buf/A64Buf) (per i64)) -> buf/A64Buf
@@ -692,6 +747,492 @@
            (b26 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b25 (enc/enc-add-imm 0 25 25 1 0)) l-t) l-td)))
       (cons b26 (ex/lp-reset-to lp (cdr rt)))))
 
+  ;; ---- 0-ULP Cascade-Stage Interchange + 4-Stage Diagonal Wavefront NEON Emitter ----
+
+  ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
+  (def- a64-direct-ins-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
+    (cond
+      ((null ws) (fx= ch ci))
+      (t (match (car ws)
+           ((sc/WireIn c) (and (fx= c ch) (a64-direct-ins-p (cdr ws) (fx+ ch 1) ci)))
+           (_ nil)))))
+
+  ;; True when every bank in `bs` other than `xf-id` has `fade_len <= 0`.
+  (def- a64-other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
+    (if (null bs) t
+      (let ((b (car bs)))
+        (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
+             (a64-other-banks-noxf-p (cdr bs) xf-id)))))
+
+  ;; Try matching single-step multi-channel cascade-stage interchange for `p` (e.g., W1 `biquad8`).
+  (def- a64-try-cascade ((p sc/Program)) -> (? opt/CascadePlan)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k))
+           (xb (sc/step-xf-bank p 0))
+           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
+      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+               (null (sc/program-delays p))
+               (a64-other-banks-noxf-p (sc/program-banks p) xf-id)
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (a64-direct-ins-p (car (sc/program-step-wires p)) 0 ci)
+               (a64-direct-outs-p (sc/program-out-wires p) 0 co))
+        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
+        nil)))
+
+  ;; Load `io_in[ip][w25]` -> `io_out[op][w25]` for all channels in `cs`.
+  (def- emit-a64-cas-seed-chans ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan))) -> buf/A64Buf
+    (if (null cs) b
+      (let* ((ch (car cs)) (maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-in (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* (opt/cc-in-port ch) maxf) 4)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+             (b1 (buf/buf-emit (buf/b-add-off b 16 19 io-in 16) (enc/enc-lsl-imm 1 17 25 2)))
+             (b2 (buf/buf-emit b1 (enc/enc-ldr-fp-reg 4 0 16 17)))
+             (b3 (buf/buf-emit (buf/b-add-off b2 16 19 io-out 16) (enc/enc-str-fp-reg 4 0 16 17))))
+        (emit-a64-cas-seed-chans b3 p (cdr cs)))))
+
+  ;; Record `io_in[c][w25]` -> `hist[c][w1]` for `c = 0..ci-1` (`w1` proven in `[0, hw-1]`).
+  (def- emit-a64-cas-hist-chans ((b buf/A64Buf) (p sc/Program) (hoff i64) (hw i64) (c i64) (ci i64)) -> buf/A64Buf
+    (if (fx>= c ci) b
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-in (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* c maxf) 4)))
+             (ho (fx+ hoff (fx* (fx* c hw) 4)))
+             (b1 (buf/buf-emit (buf/b-add-off b 16 19 io-in 16) (enc/enc-lsl-imm 1 17 25 2)))
+             (b2 (buf/buf-emit b1 (enc/enc-ldr-fp-reg 4 0 16 17)))
+             (b3 (buf/buf-emit (buf/b-add-off b2 16 19 ho 16) (enc/enc-lsl-imm 1 17 1 2)))
+             (b4 (buf/buf-emit b3 (enc/enc-str-fp-reg 4 0 16 17))))
+        (emit-a64-cas-hist-chans b4 p hoff hw (fx+ c 1) ci))))
+
+  ;; Canonicalize `io_out[op][w25]` in place using preloaded `s1 = 0x7FC00000`.
+  (def- emit-a64-cas-canon-chans ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan))) -> buf/A64Buf
+    (if (null cs) b
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port (car cs)) maxf) 4)))
+             (b1 (buf/buf-emit (buf/b-add-off b 16 19 io-out 16) (enc/enc-lsl-imm 1 17 25 2)))
+             (b2 (buf/buf-emit b1 (enc/enc-ldr-fp-reg 4 0 16 17)))
+             (b3 (buf/buf-emit (buf/buf-emit b2 (enc/enc-fcmp-s 0 0)) (enc/enc-fcsel-s 0 0 1 (enc/CC-VC))))
+             (b4 (buf/buf-emit b3 (enc/enc-str-fp-reg 4 0 16 17))))
+        (emit-a64-cas-canon-chans b4 p (cdr cs)))))
+
+  ;; Emit scalar cascade-stage loop for one channel starting from stage index in `sl-s0` (or `0` if `null`).
+  (def- emit-a64-cas-one-scalar ((b buf/A64Buf) (p sc/Program) (ch opt/CascadeChan) (ctx0 ex/StepCtx)
+                                 (henv (map str ex/LocSlot)) (sl-s0 (? ex/LocSlot)) (lp ex/LocPool))
+      -> (pair buf/A64Buf ex/LocPool)
+    (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+           (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+           (ap-vn (ra/lp-alloc lp (ir/TI32))) (sl-vn (car ap-vn)) (lp1 (cdr ap-vn))
+           (ap-x (ra/lp-alloc lp1 (ir/TF32))) (sl-x (car ap-x)) (lp2 (cdr ap-x))
+           (b0 (if-some (s0 sl-s0)
+                 (let ((b0a (ex/emit-load-slot b ctx0 s0 8)))
+                   (ex/emit-store-slot b0a ctx0 sl-vn 8))
+                 (if (ra/locslot-is-reg sl-vn)
+                   (buf/b-mov-u32 b 0 (ra/locslot-idx sl-vn) 0)
+                   (ex/emit-store-slot (buf/b-mov-u32 b 0 8 0) ctx0 sl-vn 8))))
+           (ls-p (buf/buf-new-lbl b0)) (l-s (car ls-p)) (b1 (cdr ls-p))
+           (lsd-p (buf/buf-new-lbl b1)) (l-sd (car lsd-p)) (b2 (cdr lsd-p))
+           (b3 (ex/emit-loop-cmp (buf/buf-def-lbl b2 l-s) ctx0 sl-vn (opt/cc-n ch) l-sd))
+           (vh (ex/emit-stmts b3 ctx0 lp2 (map-put henv (opt/cc-vn ch) sl-vn) (opt/cc-st-hoist ch)))
+           (b4 (car vh)) (lp3 (car (cdr vh))) (venv (map-put (cdr (cdr vh)) (opt/cc-x-var ch) sl-x))
+           (b5 (buf/buf-emit b4 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
+           (lf-p (buf/buf-new-lbl b5)) (l-f (car lf-p)) (b6 (cdr lf-p))
+           (lfd-p (buf/buf-new-lbl b6)) (l-fd (car lfd-p)) (b7 (cdr lfd-p))
+           (b8 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b7 l-f) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-fd))
+           (b9 (buf/buf-emit (buf/b-add-off b8 16 19 io-out 16) (enc/enc-lsl-imm 1 17 25 2)))
+           (b10 (if (ra/locslot-is-reg sl-x)
+                  (buf/buf-emit b9 (enc/enc-ldr-fp-reg 4 (ra/locslot-idx sl-x) 16 17))
+                  (ex/emit-store-slot (buf/buf-emit b9 (enc/enc-ldr-fp-reg 4 0 16 17)) ctx0 sl-x 0)))
+           (rf (ex/emit-step-body b10 ctx0 lp3 venv (opt/cc-fr-body ch)))
+           (b11 (buf/buf-emit (buf/b-add-off (car rf) 16 19 io-out 16) (enc/enc-lsl-imm 1 17 25 2)))
+           (b12 (if (ra/locslot-is-reg sl-x)
+                  (buf/buf-emit b11 (enc/enc-str-fp-reg 4 (ra/locslot-idx sl-x) 16 17))
+                  (buf/buf-emit (ex/emit-load-slot b11 ctx0 sl-x 0) (enc/enc-str-fp-reg 4 0 16 17))))
+           (b13 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b12 (enc/enc-add-imm 0 25 25 1 0)) l-f) l-fd))
+           (rfl (ex/emit-step-body b13 ctx0 (ex/lp-reset-to lp3 (cdr rf)) venv (opt/cc-st-flush ch)))
+           (b14 (buf/buf-def-lbl (buf/buf-b (ex/emit-loop-inc (car rfl) ctx0 sl-vn) l-s) l-sd)))
+      (cons b14 (ex/lp-reset-to lp (cdr rfl)))))
+
+  ;; Allocate `TF32x4` vector slots in `lp` for every `SLet` in `ss`, adding `nm -> sl` to `env`.
+  (def- wf-alloc-v4-slets ((ss (list ir/Stmt)) (lp ex/LocPool) (env (map str ex/LocSlot)))
+      -> (pair ex/LocPool (map str ex/LocSlot))
+    (if (null ss) (cons lp env)
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let ((ap (ra/lp-alloc lp (ir/TF32x4))))
+           (wf-alloc-v4-slets (cdr ss) (cdr ap) (map-put env nm (car ap)))))
+        (_ (wf-alloc-v4-slets (cdr ss) lp env)))))
+
+  ;; Insert lane 0 of each scalar slot in `senv` into `lane` of the matching `TF32x4` slot in `venv`.
+  (def- wf-pack-slets ((b buf/A64Buf) (ctx ex/StepCtx) (ss (list ir/Stmt)) (senv (map str ex/LocSlot))
+                       (venv (map str ex/LocSlot)) (lane i64)) -> buf/A64Buf
+    (if (null ss) b
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((sslot (or (map-get senv nm) (error (cat "emit_a64 wf: missing scalar " nm))))
+                (vslot (or (map-get venv nm) (error (cat "emit_a64 wf: missing vec " nm))))
+                (sr (if (ra/locslot-is-reg sslot) (ra/locslot-idx sslot) 0))
+                (b1 (if (ra/locslot-is-reg sslot) b (ex/emit-load-slot b ctx sslot 0)))
+                (b2 (if (ra/locslot-is-reg vslot)
+                      (buf/buf-emit b1 (enc/enc-vins-s-elem (ra/locslot-idx vslot) lane sr 0))
+                      (let* ((ba (ex/emit-load-slot b1 ctx vslot 1))
+                             (bb (buf/buf-emit ba (enc/enc-vins-s-elem 1 lane sr 0))))
+                        (ex/emit-store-slot bb ctx vslot 1)))))
+           (wf-pack-slets b2 ctx (cdr ss) senv venv lane)))
+        (_ (wf-pack-slets b ctx (cdr ss) senv venv lane)))))
+
+  ;; Pack `lane` (`0..3`) of `inv-hoist` (from `c0`) and `state-pre` (for all `cs`) into `venv`.
+  (def- wf-pack-chans-lane ((b buf/A64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan)) (sl-vn ex/LocSlot)
+                            (henv (map str ex/LocSlot)) (venv (map str ex/LocSlot)) (lane i64)
+                            (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs))
+             (stpre (opt/cc-state-pre ch))
+             (rs (ex/emit-stmts b ctx lp (map-put henv (opt/cc-vn ch) sl-vn) stpre))
+             (b1 (wf-pack-slets (car rs) ctx stpre (cdr (cdr rs)) venv lane))
+             (lp1 (ex/lp-reset-to lp (car (cdr rs)))))
+        (wf-pack-chans-lane b1 ctx (cdr cs) sl-vn henv venv lane lp1))))
+
+  ;; Pack all 4 lanes (`lane = 0..3`, unrolled) of `inv-hoist` and `state-pre` using `w_vn = (w_g << 2) + lane`.
+  (def- wf-pack-4lanes ((b buf/A64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan)) (sl-g ex/LocSlot)
+                        (sl-vn ex/LocSlot) (henv (map str ex/LocSlot)) (venv (map str ex/LocSlot))
+                        (lane i64) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (if (fx>= lane 4) (cons b lp)
+      (let* ((c0 (car cs))
+             (invh (opt/cc-inv-hoist c0))
+             (gr (if (ra/locslot-is-reg sl-g) (ra/locslot-idx sl-g) 8))
+             (b0 (if (ra/locslot-is-reg sl-g) b (ex/emit-load-slot b ctx sl-g 8)))
+             (vr (if (ra/locslot-is-reg sl-vn) (ra/locslot-idx sl-vn) 8))
+             (b1 (buf/buf-emit b0 (enc/enc-lsl-imm 0 vr gr 2)))
+             (b2 (if (fx= lane 0) b1 (buf/buf-emit b1 (enc/enc-add-imm 0 vr vr lane 0))))
+             (b3 (if (ra/locslot-is-reg sl-vn) b2 (ex/emit-store-slot b2 ctx sl-vn 8)))
+             (ri (ex/emit-stmts b3 ctx lp (map-put henv (opt/cc-vn c0) sl-vn) invh))
+             (b4 (wf-pack-slets (car ri) ctx invh (cdr (cdr ri)) venv lane))
+             (lp1 (ex/lp-reset-to lp (car (cdr ri))))
+             (rc (wf-pack-chans-lane b4 ctx cs sl-vn henv venv lane lp1)))
+        (wf-pack-4lanes (car rc) ctx cs sl-g sl-vn henv venv (fx+ lane 1) (cdr rc)))))
+
+  ;; Extract `lane` of each `state-pre` vector in `venv` into fresh scalar slots and run `st-flush`.
+  (def- wf-extract-slets ((b buf/A64Buf) (ctx ex/StepCtx) (ss (list ir/Stmt)) (venv (map str ex/LocSlot))
+                          (lane i64) (lp ex/LocPool) (fenv (map str ex/LocSlot)))
+      -> (pair buf/A64Buf (pair ex/LocPool (map str ex/LocSlot)))
+    (if (null ss) (cons b (cons lp fenv))
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((vsl (or (map-get venv nm) (error (cat "emit_a64 wf flush: missing " nm))))
+                (ap (ra/lp-alloc lp (ir/TF32))) (ssl (car ap)) (lp1 (cdr ap))
+                (vr (if (ra/locslot-is-reg vsl) (ra/locslot-idx vsl) 0))
+                (b1 (if (ra/locslot-is-reg vsl) b (ex/emit-load-slot b ctx vsl 0)))
+                (sr (if (ra/locslot-is-reg ssl) (ra/locslot-idx ssl) 1))
+                (b2 (buf/buf-emit b1 (enc/enc-vins-s-elem sr 0 vr lane)))
+                (b3 (if (ra/locslot-is-reg ssl) b2 (ex/emit-store-slot b2 ctx ssl 1))))
+           (wf-extract-slets b3 ctx (cdr ss) venv lane lp1 (map-put fenv nm ssl))))
+        (_ (wf-extract-slets b ctx (cdr ss) venv lane lp fenv)))))
+
+  ;; Flush `lane` (`0..3`) for all channels in `cs`.
+  (def- wf-flush-chans-lane ((b buf/A64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan)) (sl-vn ex/LocSlot)
+                             (henv (map str ex/LocSlot)) (venv (map str ex/LocSlot)) (lane i64)
+                             (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs))
+             (re (wf-extract-slets b ctx (opt/cc-state-pre ch) venv lane lp (map-put henv (opt/cc-vn ch) sl-vn)))
+             (rf (ex/emit-step-body (car re) ctx (car (cdr re)) (cdr (cdr re)) (opt/cc-st-flush ch)))
+             (lp1 (ex/lp-reset-to lp (cdr rf))))
+        (wf-flush-chans-lane (car rf) ctx (cdr cs) sl-vn henv venv lane lp1))))
+
+  ;; Unroll flush of all 4 lanes (`lane = 0..3`) using `w_vn = (w_g << 2) + lane`.
+  (def- wf-flush-4lanes ((b buf/A64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan)) (sl-g ex/LocSlot)
+                         (sl-vn ex/LocSlot) (henv (map str ex/LocSlot)) (venv (map str ex/LocSlot))
+                         (lane i64) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (if (fx>= lane 4) (cons b lp)
+      (let* ((gr (if (ra/locslot-is-reg sl-g) (ra/locslot-idx sl-g) 8))
+             (b0 (if (ra/locslot-is-reg sl-g) b (ex/emit-load-slot b ctx sl-g 8)))
+             (vr (if (ra/locslot-is-reg sl-vn) (ra/locslot-idx sl-vn) 8))
+             (b1 (buf/buf-emit b0 (enc/enc-lsl-imm 0 vr gr 2)))
+             (b2 (if (fx= lane 0) b1 (buf/buf-emit b1 (enc/enc-add-imm 0 vr vr lane 0))))
+             (b3 (if (ra/locslot-is-reg sl-vn) b2 (ex/emit-store-slot b2 ctx sl-vn 8)))
+             (rc (wf-flush-chans-lane b3 ctx cs sl-vn henv venv lane lp)))
+        (wf-flush-4lanes (car rc) ctx cs sl-g sl-vn henv venv (fx+ lane 1) (cdr rc)))))
+
+  ;; Save each `state-pre` vector slot in `ss` into a fresh temp slot, returning `(buf . (lp . (list (pair z-sl sv-sl))))`.
+  (def- wf-save-state-vecs ((b buf/A64Buf) (ctx ex/StepCtx) (ss (list ir/Stmt)) (venv (map str ex/LocSlot))
+                            (lp ex/LocPool) (acc (list (pair ex/LocSlot ex/LocSlot))))
+      -> (pair buf/A64Buf (pair ex/LocPool (list (pair ex/LocSlot ex/LocSlot))))
+    (if (null ss) (cons b (cons lp (reverse acc)))
+      (match (car ss)
+        ((ir/SLet nm _ _)
+         (let* ((zsl (or (map-get venv nm) (error (cat "emit_a64 wf save: missing " nm))))
+                (ap (ra/lp-alloc lp (ir/TF32x4))) (sv (car ap)) (lp1 (cdr ap))
+                (zr (if (ra/locslot-is-reg zsl) (ra/locslot-idx zsl) 0))
+                (b1 (if (ra/locslot-is-reg zsl) b (ex/emit-load-slot b ctx zsl 0)))
+                (b2 (ex/emit-store-slot b1 ctx sv zr)))
+           (wf-save-state-vecs b2 ctx (cdr ss) venv lp1 (cons (cons zsl sv) acc))))
+        (_ (wf-save-state-vecs b ctx (cdr ss) venv lp acc)))))
+
+  ;; Build 4-lane mask `v28` from 4-bit `mbits` (`bit k = 1` -> lane `k` is `-1`, else `0`).
+  (def- wf-build-mask ((b buf/A64Buf) (mbits i64)) -> buf/A64Buf
+    (let* ((b0 (buf/buf-emit (buf/b-mov-u32 b 0 8 -1) (enc/enc-veor-16b 28 28 28)))
+           (b1 (if (fx= (fxand mbits 1) 0) b0 (buf/buf-emit b0 (enc/enc-vins-s-gpr 28 0 8))))
+           (b2 (if (fx= (fxand mbits 2) 0) b1 (buf/buf-emit b1 (enc/enc-vins-s-gpr 28 1 8))))
+           (b3 (if (fx= (fxand mbits 4) 0) b2 (buf/buf-emit b2 (enc/enc-vins-s-gpr 28 2 8)))))
+      (if (fx= (fxand mbits 8) 0) b3 (buf/buf-emit b3 (enc/enc-vins-s-gpr 28 3 8)))))
+
+  ;; Apply `z = bitselect(v28, z_new, z_old)` across saved `(z-sl . sv-sl)` pairs.
+  (def- wf-apply-mask ((b buf/A64Buf) (ctx ex/StepCtx) (pairs (list (pair ex/LocSlot ex/LocSlot)))) -> buf/A64Buf
+    (if (null pairs) b
+      (let* ((zsl (car (car pairs))) (sv (cdr (car pairs)))
+             (zr (if (ra/locslot-is-reg zsl) (ra/locslot-idx zsl) 0))
+             (b1 (if (ra/locslot-is-reg zsl) b (ex/emit-load-slot b ctx zsl 0)))
+             (sr (if (ra/locslot-is-reg sv) (ra/locslot-idx sv) 1))
+             (b2 (if (ra/locslot-is-reg sv) b1 (ex/emit-load-slot b1 ctx sv 1)))
+             (b3 (buf/buf-emit (buf/buf-emit b2 (enc/enc-vorr-16b 29 28 28)) (enc/enc-vbsl-16b 29 zr sr)))
+             (b4 (ex/emit-store-slot b3 ctx zsl 29)))
+        (wf-apply-mask b4 ctx (cdr pairs)))))
+
+  ;; Shift `TF32x4` slot `xsl` right by 1 lane (`x[3]=x[2], x[2]=x[1], x[1]=x[0]`).
+  (def- wf-shift-x ((b buf/A64Buf) (ctx ex/StepCtx) (xsl ex/LocSlot)) -> buf/A64Buf
+    (if (ra/locslot-is-reg xsl)
+      (let ((r (ra/locslot-idx xsl)))
+        (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vins-s-elem r 3 r 2))
+                                    (enc/enc-vins-s-elem r 2 r 1))
+                      (enc/enc-vins-s-elem r 1 r 0)))
+      (let* ((b1 (ex/emit-load-slot b ctx xsl 0))
+             (b2 (buf/buf-emit (buf/buf-emit (buf/buf-emit b1 (enc/enc-vins-s-elem 0 3 0 2))
+                                             (enc/enc-vins-s-elem 0 2 0 1))
+                               (enc/enc-vins-s-elem 0 1 0 0))))
+        (ex/emit-store-slot b2 ctx xsl 0))))
+
+  ;; Emit one wavefront tick across `cs`/`v4s`: optional input read at `w25`, optional masked state update (`mbits >= 0`),
+  ;; optional output write at `sl-wr`, and optional right-shift of `x`.
+  (def- wf-emit-tick ((b buf/A64Buf) (p sc/Program) (ctx ex/StepCtx) (cs (list opt/CascadeChan))
+                      (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot))
+                      (do-in bool) (do-out bool) (sl-wr ex/LocSlot) (mbits i64) (do-shift bool)
+                      (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let* ((ch (car cs)) (maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (io-out (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* (opt/cc-out-port ch) maxf) 4)))
+             (xsl (or (map-get venv (opt/cc-x-var ch)) (error "emit_a64 wf: missing x slot")))
+             ;; Optional read `io_out[op][w25]` -> lane 0 of `xsl`
+             (b1 (if (not do-in) b
+                   (let* ((ba (buf/buf-emit (buf/b-add-off b 16 19 io-out 16) (enc/enc-lsl-imm 1 17 25 2)))
+                          (bb (buf/buf-emit ba (enc/enc-ldr-fp-reg 4 0 16 17))))
+                     (if (ra/locslot-is-reg xsl)
+                       (buf/buf-emit bb (enc/enc-vins-s-elem (ra/locslot-idx xsl) 0 0 0))
+                       (ex/emit-store-slot (buf/buf-emit (ex/emit-load-slot bb ctx xsl 1) (enc/enc-vins-s-elem 1 0 0 0))
+                                           ctx xsl 1)))))
+             ;; Optional save state vectors before body when masked
+             (sv-r (if (fx< mbits 0)
+                     (cons b1 (cons lp nil))
+                     (wf-save-state-vecs b1 ctx (opt/cc-state-pre ch) venv lp nil)))
+             (rb (ex/emit-step-body (car sv-r) ctx (car (cdr sv-r)) venv (car v4s)))
+             ;; Optional extract lane 3 of `xsl` -> `io_out[op][sl-wr]`
+             (b2 (if (not do-out) (car rb)
+                   (let* ((xr (if (ra/locslot-is-reg xsl) (ra/locslot-idx xsl) 1))
+                          (ba (if (ra/locslot-is-reg xsl) (car rb) (ex/emit-load-slot (car rb) ctx xsl 1)))
+                          (bb (buf/buf-emit ba (enc/enc-vins-s-elem 0 0 xr 3)))
+                          (wreg (if (ra/locslot-is-reg sl-wr) (ra/locslot-idx sl-wr) 8))
+                          (bc (if (ra/locslot-is-reg sl-wr) bb (ex/emit-load-slot bb ctx sl-wr 8)))
+                          (bd (buf/buf-emit (buf/b-add-off bc 16 19 io-out 16) (enc/enc-lsl-imm 1 17 wreg 2))))
+                     (buf/buf-emit bd (enc/enc-str-fp-reg 4 0 16 17)))))
+             ;; Optional masked state restore
+             (b3 (if (fx< mbits 0) b2
+                   (wf-apply-mask (wf-build-mask b2 mbits) ctx (cdr (cdr sv-r)))))
+             (b4 (if do-shift (wf-shift-x b3 ctx xsl) b3))
+             (lp1 (ex/lp-reset-to lp (cdr rb))))
+        (wf-emit-tick b4 p ctx (cdr cs) (cdr v4s) venv do-in do-out sl-wr mbits do-shift lp1))))
+
+  ;; Emit prologue tick guarded by `cmp w25, w28; b.cs l-skip`, advancing `w25 += 1`.
+  (def- wf-emit-prol-tick ((b buf/A64Buf) (p sc/Program) (ctx ex/StepCtx) (cs (list opt/CascadeChan))
+                           (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot)) (sl-wr ex/LocSlot)
+                           (mbits i64) (l-skip i64) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (let* ((b1 (buf/buf-bcond (buf/buf-emit b (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-skip))
+           (rt (wf-emit-tick b1 p ctx cs v4s venv t nil sl-wr mbits t lp)))
+      (cons (buf/buf-emit (car rt) (enc/enc-add-imm 0 25 25 1 0)) (cdr rt))))
+
+  ;; Emit epilogue tick guarded by `cmp w_wr, w28; b.cs l-skip`, advancing `sl-wr += 1`.
+  (def- wf-emit-epi-tick ((b buf/A64Buf) (p sc/Program) (ctx ex/StepCtx) (cs (list opt/CascadeChan))
+                          (v4s (list (list ir/Stmt))) (venv (map str ex/LocSlot)) (sl-wr ex/LocSlot)
+                          (mbits i64) (do-shift bool) (l-skip i64) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (let* ((wreg (if (ra/locslot-is-reg sl-wr) (ra/locslot-idx sl-wr) 8))
+           (b0 (if (ra/locslot-is-reg sl-wr) b (ex/emit-load-slot b ctx sl-wr 8)))
+           (b1 (buf/buf-bcond (buf/buf-emit b0 (enc/enc-subs-reg 0 (enc/REG-ZR) wreg 28)) (enc/CC-CS) l-skip))
+           (rt (wf-emit-tick b1 p ctx cs v4s venv nil t sl-wr mbits do-shift lp)))
+      (cons (ex/emit-loop-inc (car rt) ctx sl-wr) (cdr rt))))
+
+  ;; Allocate `TF32x4` slots for `state-pre` and `x-var` across 1 or 2 lockstep channels, zeroing `x-var`.
+  (def- wf-alloc-chans ((b buf/A64Buf) (ctx ex/StepCtx) (cs (list opt/CascadeChan))
+                        (lp ex/LocPool) (env (map str ex/LocSlot)))
+      -> (pair buf/A64Buf (pair ex/LocPool (map str ex/LocSlot)))
+    (if (null cs) (cons b (cons lp env))
+      (let* ((ch (car cs))
+             (pr (wf-alloc-v4-slets (opt/cc-state-pre ch) lp env))
+             (apx (ra/lp-alloc (car pr) (ir/TF32x4))) (xsl (car apx)) (lp1 (cdr apx))
+             (b1 (if (ra/locslot-is-reg xsl)
+                   (buf/buf-emit b (enc/enc-veor-16b (ra/locslot-idx xsl) (ra/locslot-idx xsl) (ra/locslot-idx xsl)))
+                   (ex/emit-store-slot (buf/buf-emit b (enc/enc-veor-16b 0 0 0)) ctx xsl 0))))
+        (wf-alloc-chans b1 ctx (cdr cs) lp1 (map-put (cdr pr) (opt/cc-x-var ch) xsl)))))
+
+  ;; Run scalar tail loop for all channels in `cs` starting at `sl-s0`.
+  (def- emit-a64-cas-tail-list ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (ctx0 ex/StepCtx)
+                                (henv (map str ex/LocSlot)) (sl-s0 ex/LocSlot) (lp ex/LocPool))
+      -> (pair buf/A64Buf ex/LocPool)
+    (if (null cs) (cons b lp)
+      (let ((r (emit-a64-cas-one-scalar b p (car cs) ctx0 henv sl-s0 lp)))
+        (emit-a64-cas-tail-list (car r) p (cdr cs) ctx0 henv sl-s0 (cdr r)))))
+
+  ;; Emit 4-stage diagonal wavefront NEON (`TF32x4`) for 1 or 2 lockstep channels + scalar tail fallback.
+  ;; Emits exact `2 + 2 * len(cs)` natural loops (outer group `g`, steady-state wavefront, + 2 per channel tail).
+  (def- emit-a64-wf-group ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (v4s (list (list ir/Stmt)))
+                           (ctx0 ex/StepCtx) (henv (map str ex/LocSlot)) (lp ex/LocPool))
+      -> (pair buf/A64Buf ex/LocPool)
+    (let* ((c0 (car cs)) (n (opt/cc-n c0)) (g-cnt (fx/ n 4)) (g-lim (fx* g-cnt 4))
+           (ap-s0 (ra/lp-alloc lp (ir/TI32))) (sl-s0 (car ap-s0)) (lp1 (cdr ap-s0))
+           (b0 (ex/emit-store-slot (buf/b-mov-u32 b 0 8 0) ctx0 sl-s0 8))
+           (lt-p (buf/buf-new-lbl b0)) (l-tail (car lt-p)) (b1 (cdr lt-p))
+           ;; If `seg_len < 4` jump straight to scalar fallback with `s0 = 0`!
+           (b2 (buf/buf-bcond (buf/buf-emit b1 (enc/enc-subs-imm 0 (enc/REG-ZR) 24 4 0)) (enc/CC-CC) l-tail))
+           ;; Outer group loop `g = 0 .. g_cnt - 1`
+           (ap-g (ra/lp-alloc lp1 (ir/TI32))) (sl-g (car ap-g)) (lp2 (cdr ap-g))
+           (b3 (ex/emit-store-slot (buf/b-mov-u32 b2 0 8 0) ctx0 sl-g 8))
+           (lg-p (buf/buf-new-lbl b3)) (l-g (car lg-p)) (b4 (cdr lg-p))
+           (lgd-p (buf/buf-new-lbl b4)) (l-gd (car lgd-p)) (b5 (cdr lgd-p))
+           (b6 (ex/emit-loop-cmp (buf/buf-def-lbl b5 l-g) ctx0 sl-g g-cnt l-gd))
+           ;; Allocate `TF32x4` vector locals for `inv-hoist` (shared) + per-channel `state-pre` & `x-var`
+           (ip (wf-alloc-v4-slets (opt/cc-inv-hoist c0) lp2 henv))
+           (cp (wf-alloc-chans b6 ctx0 cs (car ip) (cdr ip)))
+           (b7 (car cp)) (lp3 (car (cdr cp))) (venv (cdr (cdr cp)))
+           ;; Pack 4 lanes (`0..3`) via temp `sl-vn`
+           (ap-vn (ra/lp-alloc lp3 (ir/TI32))) (sl-vn (car ap-vn)) (lp3v (cdr ap-vn))
+           (rp (wf-pack-4lanes b7 ctx0 cs sl-g sl-vn henv venv 0 lp3v))
+           (lp4 (ex/lp-reset-to lp3 (cdr rp)))
+           ;; Init `w25 = w23` (`read`) and `sl-wr = w23` (`write`)
+           (ap-wr (ra/lp-alloc lp4 (ir/TI32))) (sl-wr (car ap-wr)) (lp5 (cdr ap-wr))
+           (b8 (buf/buf-emit (car rp) (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
+           (b9 (ex/emit-store-slot b8 ctx0 sl-wr 23))
+           (lsk-p (buf/buf-new-lbl b9)) (l-skip (car lsk-p)) (b10 (cdr lsk-p))
+           ;; 3-tick prologue (`masks`: 0b0001=1, 0b0011=3, 0b0111=7)
+           (r0 (wf-emit-prol-tick b10 p ctx0 cs v4s venv sl-wr 1 l-skip lp5))
+           (r1 (wf-emit-prol-tick (car r0) p ctx0 cs v4s venv sl-wr 3 l-skip (cdr r0)))
+           (r2 (wf-emit-prol-tick (car r1) p ctx0 cs v4s venv sl-wr 7 l-skip (cdr r1)))
+           ;; Steady-state unmasked wavefront loop (`w25 < w28` AND `sl-wr < w28`)
+           (lst-p (buf/buf-new-lbl (car r2))) (l-st (car lst-p)) (b11 (cdr lst-p))
+           (lstd-p (buf/buf-new-lbl b11)) (l-std (car lstd-p)) (b12 (cdr lstd-p))
+           (b13 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b12 l-st) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-std))
+           (wreg (if (ra/locslot-is-reg sl-wr) (ra/locslot-idx sl-wr) 8))
+           (b14 (if (ra/locslot-is-reg sl-wr) b13 (ex/emit-load-slot b13 ctx0 sl-wr 8)))
+           (b15 (buf/buf-bcond (buf/buf-emit b14 (enc/enc-subs-reg 0 (enc/REG-ZR) wreg 28)) (enc/CC-CS) l-std))
+           (rst (wf-emit-tick b15 p ctx0 cs v4s venv t t sl-wr -1 t (cdr r2)))
+           (b16 (ex/emit-loop-inc (buf/buf-emit (car rst) (enc/enc-add-imm 0 25 25 1 0)) ctx0 sl-wr))
+           (b17 (buf/buf-def-lbl (buf/buf-b b16 l-st) l-std))
+           ;; 3-tick epilogue (`masks`: 0b1110=14, 0b1100=12, 0b1000=8)
+           (e1 (wf-emit-epi-tick b17 p ctx0 cs v4s venv sl-wr 14 t l-skip (cdr rst)))
+           (e2 (wf-emit-epi-tick (car e1) p ctx0 cs v4s venv sl-wr 12 t l-skip (cdr e1)))
+           (e3 (wf-emit-epi-tick (car e2) p ctx0 cs v4s venv sl-wr 8 nil l-skip (cdr e2)))
+           (b18 (buf/buf-def-lbl (car e3) l-skip))
+           ;; Flush 4 lanes (`0..3`) back to `KState` ONCE
+           (lp-fl (ex/lp-reset-to lp3 (cdr e3)))
+           (ap-vn2 (ra/lp-alloc lp-fl (ir/TI32))) (sl-vn2 (car ap-vn2)) (lp-fl2 (cdr ap-vn2))
+           (rfl (wf-flush-4lanes b18 ctx0 cs sl-g sl-vn2 henv venv 0 lp-fl2))
+           (b19 (buf/buf-def-lbl (buf/buf-b (ex/emit-loop-inc (car rfl) ctx0 sl-g) l-g) l-gd))
+           (b20 (buf/buf-def-lbl (ex/emit-store-slot (buf/b-mov-u32 b19 0 8 g-lim) ctx0 sl-s0 8) l-tail))
+           (rtail (emit-a64-cas-tail-list b20 p cs ctx0 henv sl-s0 (ex/lp-reset-to lp1 (cdr rfl)))))
+      (cons (car rtail) (ex/lp-reset-to lp (cdr rtail)))))
+
+  ;; Emit all cascade channels in `cs` (lockstep 2-ch wavefront, 1-ch wavefront, or scalar cascade).
+  (def- emit-a64-cas-chans ((b buf/A64Buf) (p sc/Program) (hoist (list ir/Stmt)) (cs (list opt/CascadeChan))
+                            (ctx0 ex/StepCtx) (henv (map str ex/LocSlot)) (lp ex/LocPool))
+      -> (pair buf/A64Buf ex/LocPool)
+    (cond
+      ((null cs) (cons b lp))
+      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
+       (let* ((c0 (car cs)) (c1 (car (cdr cs)))
+              (w0 (or (opt/cas-widen-f32x4 hoist c0) nil))
+              (w1 (or (opt/cas-widen-f32x4 hoist c1) nil))
+              (r (emit-a64-wf-group b p (list c0 c1) (list w0 w1) ctx0 henv lp)))
+         (emit-a64-cas-chans (car r) p hoist (cdr (cdr cs)) ctx0 henv (cdr r))))
+      (t
+       (let* ((ch (car cs))
+              (r (if-some (w0 (opt/cas-widen-f32x4 hoist ch))
+                   (emit-a64-wf-group b p (list ch) (list w0) ctx0 henv lp)
+                   (emit-a64-cas-one-scalar b p ch ctx0 henv nil lp))))
+         (emit-a64-cas-chans (car r) p hoist (cdr cs) ctx0 henv (cdr r))))))
+
+  ;; Emit complete AArch64 NEON 0-ULP cascade-stage interchanged segment (steady state + optional hist capture).
+  (def- emit-a64-cas-seg ((b buf/A64Buf) (p sc/Program) (plan opt/CascadePlan)
+                          (eval-base i64) (loc-base i64) (out-base i64)
+                          (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool))
+      -> (pair buf/A64Buf ex/LocPool)
+    (let* ((ci (ir/kernel-chans-in (sc/program-kernel p)))
+           (chans (opt/cas-chans plan))
+           (ctx0 (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 0 (map) out-map nil dmap))
+           (hr (ex/emit-stmts b ctx0 lp (map) (opt/cas-hoist plan)))
+           (b1 (car hr)) (lp1 (car (cdr hr))) (henv (cdr (cdr hr)))
+           (b2 (buf/buf-emit b1 (enc/enc-add-reg 0 28 23 24)))
+           ;; Optional crossfade history metadata
+           (hinfo (if-some (xb (sc/step-xf-bank p 0))
+                    (let ((hw (sc/bankspec-warm-hist xb)))
+                      (if (fx<= hw 0) (cons 0 (cons 0 0))
+                        (cons hw (cons (fx+ (slab-off p (sc/program-sched p))
+                                            (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4))
+                                       (slab-off p (sc/bank-xf-hist-region xb))))))
+                    (cons 0 (cons 0 0))))
+           (hw (car hinfo)) (boff (car (cdr hinfo))) (hoff (cdr (cdr hinfo)))
+           ;; 1. Seed (+ optional hist capture) loop
+           (b3 (if (fx<= hw 0) b2
+                 (let* ((ba (buf/b-ldr-mem b2 0 1 19 boff 16))
+                        (bb (buf/b-mov-u32 ba 0 2 (fx- hw 1))))
+                   (buf/buf-emit bb (enc/enc-and-reg 0 1 1 2)))))
+           (b4 (buf/buf-emit b3 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
+           (lsd-p (buf/buf-new-lbl b4)) (l-sd (car lsd-p)) (b5 (cdr lsd-p))
+           (lsdd-p (buf/buf-new-lbl b5)) (l-sdd (car lsdd-p)) (b6 (cdr lsdd-p))
+           (b7 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b6 l-sd) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-sdd))
+           (b8 (emit-a64-cas-seed-chans b7 p chans))
+           (b9 (if (fx<= hw 0) b8
+                 (let* ((ba (buf/buf-emit (buf/b-mov-u32 b8 0 2 (fx- hw 1)) (enc/enc-and-reg 0 1 1 2)))
+                        (bb (emit-a64-cas-hist-chans ba p hoff hw 0 ci)))
+                   (buf/buf-emit (buf/buf-emit bb (enc/enc-add-imm 0 1 1 1 0)) (enc/enc-and-reg 0 1 1 2)))))
+           (b10 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b9 (enc/enc-add-imm 0 25 25 1 0)) l-sd) l-sdd))
+           (b11 (if (fx<= hw 0) b10 (buf/b-str-mem b10 0 1 19 boff 16)))
+           ;; 2. Cascade wavefront / scalar loops
+           (rc (emit-a64-cas-chans b11 p (opt/cas-hoist plan) chans ctx0 henv lp1))
+           ;; 3. Final NaN canonicalize loop (`s1 = 0x7FC00000` hoisted once)
+           (b12 (buf/buf-emit (buf/b-mov-f32 (car rc) 1 0 2143289344) (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
+           (lcn-p (buf/buf-new-lbl b12)) (l-cn (car lcn-p)) (b13 (cdr lcn-p))
+           (lcnd-p (buf/buf-new-lbl b13)) (l-cnd (car lcnd-p)) (b14 (cdr lcnd-p))
+           (b15 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b14 l-cn) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-cnd))
+           (b16 (emit-a64-cas-canon-chans b15 p chans))
+           (b17 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b16 (enc/enc-add-imm 0 25 25 1 0)) l-cn) l-cnd)))
+      (cons b17 (ex/lp-reset-to lp (cdr rc)))))
+
+  ;; Emit general (non-interchanged) segment body with LICM (within `ubudget`), KState promo, vconst pinning, and delay cursor promo.
+  (def- emit-a64-gen-seg ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (nb i64) (ubudget i64)
+                          (eval-base i64) (loc-base i64) (out-base i64)
+                          (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
+                          (ctx-io ex/StepCtx) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+    (let* ((hr (emit-seg-hoist b p sts 0 ubudget eval-base loc-base out-base out-map dmap lp nil))
+           (b28a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
+           (pvc (ex/emit-pin-vconsts-for b28a lp-ha (map) (all-plan-bodies plans nil) 2))
+           (b28b (car pvc)) (lp-hb (car (cdr pvc))) (seg-vc (cdr (cdr pvc)))
+           ;; Promote up to `free_gregs - 2` delay cursors into GPRs (`x9..x14`) across the segment frame loop!
+           (d-cap (if (a64-promo-delays-p p sts 0)
+                    (let ((fg (ra/lp-free-gregs lp-hb))) (if (fx> fg 2) (fx- fg 2) 0))
+                    0))
+           (dp (emit-a64-delay-pre b28b p (sc/program-delays p) 0 d-cap lp-hb (map)))
+           (b28 (car dp)) (lp-h (car (cdr dp))) (dcur-regs (cdr (cdr dp)))
+           (b29 (buf/buf-emit b28 (enc/enc-add-reg 0 28 23 24)))
+           (b30 (buf/buf-emit b29 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
+           (lfr-p (buf/buf-new-lbl b30)) (l-fr (car lfr-p)) (b31 (cdr lfr-p))
+           (lfd-p (buf/buf-new-lbl b31)) (l-fdn (car lfd-p)) (b32 (cdr lfd-p))
+           (b33 (buf/buf-def-lbl b32 l-fr))
+           (b34 (buf/buf-bcond (buf/buf-emit b33 (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-fdn))
+           (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
+                                 eval-base loc-base out-base out-map xf-map dmap lp-h seg-vc dcur-regs))
+           (b35 (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io))
+           (b36 (emit-delay-adv b35 p (sc/program-delays p) 0 dcur-regs))
+           (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))
+           (b38a (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b37 (enc/enc-add-imm 0 25 25 1 0)) l-fr) l-fdn))
+           (b38b (emit-a64-delay-post b38a p (sc/program-delays p) 0 dcur-regs)))
+      (emit-seg-flush b38b p plans eval-base loc-base out-base out-map dmap (cdr rf))))
+
   ;; Emit the body of `process` / `process_interleaved` (validation, I/O copy, drain, segmented LICM loop, Phase 2).
   (def- emit-process-core ((b buf/A64Buf) (p sc/Program) (interleaved bool) (ci i64) (co i64) (maxf i64)
                            (sts (list ir/Step)) (esoff i64) (tmp-off i64) (out-base i64) (eval-base i64)
@@ -746,34 +1287,27 @@
            (nb (count-blocks sts 0))
            (b26 (emit-seg-min-per b25 p sts 0 0 nb))
            (b27 (xf/emit-seg-min-xf b26 p (sc/program-banks p)))
-           ;; 3+4. Either exact 0-ULP interchanged single-step segment OR general hoisted + frame-loop segment
+           ;; 3+4. Either exact 0-ULP interchanged (`sfi` or `cascade`) segment OR general hoisted + frame-loop segment
            (sfi-hit (a64-try-sfi p))
+           (cas-hit (if (null sfi-hit) (a64-try-cascade p) nil))
            (rseg
-             (if (not (null sfi-hit))
-               (emit-a64-sfi-seg b27 p (car sfi-hit) (cdr sfi-hit) eval-base loc-base out-base out-map dmap ctx-io (cdr rev))
-               (let* ((hr (emit-seg-hoist b27 p sts 0 2048 eval-base loc-base out-base out-map dmap (cdr rev) nil))
-                      (b28a (car hr))
-                      (lp-ha (car (cdr hr)))
-                      (plans (cdr (cdr hr)))
-                      (pvc (ex/emit-pin-vconsts-for b28a lp-ha (map) (all-plan-bodies plans nil) 2))
-                      (b28 (car pvc))
-                      (lp-h (car (cdr pvc)))
-                      (seg-vc (cdr (cdr pvc)))
-                      ;; Inner frame loop: `w25 = seg_start .. seg_start + seg_len - 1`, `w28 = seg_end` (zero stack reload!).
-                      (b29 (buf/buf-emit b28 (enc/enc-add-reg 0 28 23 24)))
-                      (b30 (buf/buf-emit b29 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
-                      (lfr-p (buf/buf-new-lbl b30)) (l-fr (car lfr-p)) (b31 (cdr lfr-p))
-                      (lfd-p (buf/buf-new-lbl b31)) (l-fdn (car lfd-p)) (b32 (cdr lfd-p))
-                      (b33 (buf/buf-def-lbl b32 l-fr))
-                      (b34 (buf/buf-bcond (buf/buf-emit b33 (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-fdn))
-                      (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
-                                            eval-base loc-base out-base out-map xf-map dmap lp-h seg-vc))
-                      (b35 (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io))
-                      (b36 (emit-delay-adv b35 p (sc/program-delays p) 0))
-                      (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))
-                      (b38a (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b37 (enc/enc-add-imm 0 25 25 1 0)) l-fr) l-fdn))
-                      (rfl (emit-seg-flush b38a p plans eval-base loc-base out-base out-map dmap (cdr rf))))
-                 rfl)))
+             (cond
+               ((not (null sfi-hit))
+                (emit-a64-sfi-seg b27 p (car sfi-hit) (cdr sfi-hit) eval-base loc-base out-base out-map dmap ctx-io (cdr rev)))
+               ((not (null cas-hit))
+                (if-some (xb (sc/step-xf-bank p 0))
+                  (let* ((boff (fx+ (slab-off p (sc/program-sched p))
+                                    (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4)))
+                         (lsl-p (buf/buf-new-lbl b27)) (l-slow (car lsl-p)) (ba (cdr lsl-p))
+                         (ldn-p (buf/buf-new-lbl ba)) (l-sdone (car ldn-p)) (bb (cdr ldn-p))
+                         (bc (buf/buf-cbnz (buf/b-ldr-mem bb 0 0 19 (fx+ boff 4) 16) 0 0 l-slow))
+                         (rfast (emit-a64-cas-seg bc p cas-hit eval-base loc-base out-base out-map dmap (cdr rev)))
+                         (bd (buf/buf-def-lbl (buf/buf-b (car rfast) l-sdone) l-slow))
+                         (rslow (emit-a64-gen-seg bd p sts nb 0 eval-base loc-base out-base out-map xf-map dmap
+                                                  ctx-io (ex/lp-reset-to (cdr rev) (cdr rfast)))))
+                    (cons (buf/buf-def-lbl (car rslow) l-sdone) (cdr rslow)))
+                  (emit-a64-cas-seg b27 p cas-hit eval-base loc-base out-base out-map dmap (cdr rev))))
+               (t (emit-a64-gen-seg b27 p sts nb 2048 eval-base loc-base out-base out-map xf-map dmap ctx-io (cdr rev)))))
            (b38 (car rseg))
            ;; 5. Phase 2: crossfade retirement FIRST (matching Lean `AdspModel.lean.in`), then periodic steps!
            ;; Reset non-hoisted locals back to `lp` (all hoisted invariants are dead after inner frame loop!).
