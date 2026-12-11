@@ -2043,7 +2043,8 @@
          (lv (if (xa-air-err-p lo) (list nil nil) (xa-air-verify-mod (cdr lo))))
          (lfn (if (xa-air-err-p lo) nil (xa-air-opt-st-find-fn (cdr lo) "f"))))
     (and (not (null (car hv))) (not (null hfn)) (fx= (vec-len (xa-air-fn-blocks hfn)) 3)
-         (not (null (car lv))) (not (null lfn)) (fx= (vec-len (xa-air-fn-blocks lfn)) 3))))
+         (not (null (car lv))) (not (null lfn)) (fx= (vec-len (xa-air-fn-blocks lfn)) 3)
+         (xa-air-ipa2-soundness-st-p))))
 
 ;; Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
 ;; comparisons, and AIR-L consecutive same-condition diamond fusion (all verified by xa-air-verify-mod).
