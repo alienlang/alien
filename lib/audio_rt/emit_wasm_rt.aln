@@ -6,7 +6,7 @@
 (module audio_rt.emit_wasm_rt
   (export
     emit-hdr-ld! emit-hdr-st! emit-check-slab! emit-bump-stat! emit-zero-range!
-    emit-reset-writes! emit-bank-state-resets! emit-apply-param!
+    emit-reset-writes! emit-reset-writes-rle! emit-bank-state-resets! emit-apply-param!
     emit-validate-bank-stage! emit-validate-bank-slab! emit-bank-sched-addr
     emit-classify-unit! emit-drain!
     cnt-step-kind)
@@ -16,17 +16,13 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
+  (import audio_rt.emit_common :as ec)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_layout :as wl)
 
   ;; Count `SKBlock` (`is-blk = t`) or `SKControl` (`is-blk = nil`) steps in `sts`.
   (def cnt-step-kind ((sts (list ir/Step)) (is-blk bool) (acc i64)) -> i64
-    (if (null sts) acc
-      (cnt-step-kind (cdr sts) is-blk
-                     (match (ir/step-kind (car sts))
-                       ((ir/SKBlock _) (if is-blk (fx+ acc 1) acc))
-                       ((ir/SKControl _) (if is-blk acc (fx+ acc 1)))
-                       (_ acc)))))
+    (ec/cnt-step-kind sts is-blk acc))
 
   ;; Byte address inside `_adsp_sched` for bank `bid`'s 4-word metadata `(active, fading, prog, has_pending)`.
   (def emit-bank-sched-addr ((p sc/Program) (wml wl/WasmMemLayout) (bid i64)) -> i64
@@ -98,40 +94,64 @@
     (if (fx<= rem 0) sb
       (emit-zero-tail! (we/sb-i32-st8! (we/sb-i32-c! (we/sb-i32-c! sb 0) 0) 0 addr) (fx+ addr 1) (fx- rem 1))))
 
+  ;; Emit a single store of `v` at dynamic index expression on stack + static `off` for element `el`.
+  (def- emit-reset-st! ((sb !strbuf) (el ir/Elem) (v ev/Val) (off i64)) -> !strbuf
+    (match el
+      ((ir/EF32) (we/sb-f32-st! (we/sb-f32-c! sb (match v ((ev/VF x) (fe/f32-bits x)) (_ 0))) 2 off))
+      ((ir/EF64) (we/sb-f64-st! (we/sb-f64-c! sb (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0))) 3 off))
+      ((ir/EI32) (we/sb-i32-st! (we/sb-i32-c! sb (match v ((ev/VI x) x) (_ 0))) 2 off))
+      ((ir/EI64) (we/sb-i64-st! (we/sb-i64-c! sb (match v ((ev/VI x) x) (_ 0))) 3 off))
+      ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-c! sb (match v ((ev/VI x) x) (_ 0))) 1 off))))
+
+  ;; Emit `n` unrolled stores of `v` starting at `addr` (used for short runs of 1..2 elements).
+  (def- emit-reset-unroll! ((sb !strbuf) (el ir/Elem) (v ev/Val) (addr i64) (eb i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb
+      (emit-reset-unroll! (emit-reset-st! (we/sb-i32-c! sb 0) el v addr) el v (fx+ addr eb) eb (fx- n 1))))
+
+  ;; Emit compact run-length-encoded writes of `vs` into `rn` using loop local `li` (skipping exact-zero runs
+  ;; when `zero-skip` is true, e.g. immediately after full-slab `emit-zero-range!`).
+  (def emit-reset-writes-rle! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rn str) (el ir/Elem)
+                               (vs (list ev/Val)) (i i64) (li i64) (zero-skip bool)) -> !strbuf
+    (if (null vs) sb
+      (let* ((v0 (car vs))
+             (bits (ec/reset-val-bits el v0))
+             (rr (ec/count-reset-run el bits (cdr vs) 1))
+             (cnt (car rr))
+             (rest (cdr rr))
+             (eb (ir/elem-bytes el))
+             (eb-sh (match el ((ir/EI16) 1) ((ir/EF64) 3) ((ir/EI64) 3) (_ 2)))
+             (addr (fx+ (wl/wasm-region-addr p wml rn) (fx* i eb)))
+             ((s1 !strbuf)
+              (cond
+                ((and zero-skip (= bits 0)) sb)
+                ((and (fx>= cnt 3) (fx>= li 0))
+                 (let* (((a !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) li) (we/WT-VOID))
+                                                  (we/WT-VOID)))
+                        ((b !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a li) cnt) (we/OP-I32-GE-U)) 1))
+                        ((c !strbuf) (emit-reset-st!
+                                       (we/sb-op! (we/sb-i32-c! (we/sb-lget! b li) eb-sh) (we/OP-I32-SHL))
+                                       el v0 addr))
+                        ((d !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c li) 1) (we/OP-I32-ADD)) li)))
+                   (we/sb-end! (we/sb-end! (we/sb-br! d 0)))))
+                (t (emit-reset-unroll! sb el v0 addr eb cnt)))))
+        (emit-reset-writes-rle! s1 p wml rn el rest (fx+ i cnt) li zero-skip))))
+
   ;; Emit static writes of one `ResetInit` list into region `rn`.
   (def emit-reset-writes! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rn str) (el ir/Elem)
                            (vs (list ev/Val)) (i i64)) -> !strbuf
-    (if (null vs) sb
-      (let* ((addr (fx+ (wl/wasm-region-addr p wml rn) (fx* i (ir/elem-bytes el))))
-             (v (car vs))
-             ((s1 !strbuf) (match el
-                   ((ir/EF32) (we/sb-f32-st! (we/sb-f32-c! (we/sb-i32-c! sb 0)
-                                                            (match v ((ev/VF x) (fe/f32-bits x)) (_ 0))) 2 addr))
-                   ((ir/EF64) (we/sb-f64-st! (we/sb-f64-c! (we/sb-i32-c! sb 0)
-                                                            (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0))) 3 addr))
-                   ((ir/EI32) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! sb 0)
-                                                            (match v ((ev/VI x) x) (_ 0))) 2 addr))
-                   ((ir/EI64) (we/sb-i64-st! (we/sb-i64-c! (we/sb-i32-c! sb 0)
-                                                            (match v ((ev/VI x) x) (_ 0))) 3 addr))
-                   ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-c! (we/sb-i32-c! sb 0)
-                                                              (match v ((ev/VI x) x) (_ 0))) 1 addr)))))
-        (emit-reset-writes! s1 p wml rn el (cdr vs) (fx+ i 1)))))
-
-  ;; Lookup `ResetInit` for region `rn`, or nil.
-  (def- find-reset-init ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
-    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-reset-init (cdr rs) rn))))
+    (emit-reset-writes-rle! sb p wml rn el vs i -1 nil))
 
   ;; Emit resets for every region in `ns` using loop local `li`.
   (def emit-bank-state-resets! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (ns (list str)) (li i64)) -> !strbuf
     (if (null ns) sb
       (let* ((rn (car ns))
              (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (ri (find-reset-init (sc/program-resets p) rn)))
+             (ri (ec/find-reset-init (sc/program-resets p) rn)))
         (if (null r)
           (emit-bank-state-resets! sb p wml (cdr ns) li)
           (let (((s1 !strbuf) (if (null ri)
                       (emit-zero-range! sb (wl/wasm-region-addr p wml rn) (ir/region-bytes r) li)
-                      (emit-reset-writes! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0))))
+                      (emit-reset-writes-rle! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0 li nil))))
             (emit-bank-state-resets! s1 p wml (cdr ns) li))))))
 
   ;; Inline O(1) table-driven `apply_param(l-id, l-val)`: reads 32-byte metadata from `param_meta[id]`,

@@ -152,23 +152,24 @@
         1.696081161499023438 1.688597679138183594 1.673851132392883301 1.659391283988952637
         1.645209431648254395 1.631297469139099121 1.617647409439086914 1.604251742362976074) nil))
 
-  ;; `KConst` regions for AGC2 (128-pt FFT perm/tw for `SignalClassifier`, 32-pt limiter gain curve).
+  ;; `KConst` regions for AGC2 (compact 128-pt FFT quarter-wave for `SignalClassifier`, 32-pt limiter gain curve).
   (def agc-const-regions () -> (list ir/Region)
-    (append (nfft/fft-const-regions "agc128" 128)
+    (append (nfft/fft-compact-const-regions "agc128" 128)
       (list (ir/make-region "agc_igc_x" (ir/EF32) 32 16 (ir/KConst) "")
             (ir/make-region "agc_igc_m" (ir/EF32) 32 16 (ir/KConst) "")
             (ir/make-region "agc_igc_q" (ir/EF32) 32 16 (ir/KConst) ""))))
 
   ;; `ConstInit` payloads matching `agc-const-regions`.
   (def agc-const-inits () -> (list sc/ConstInit)
-    (append (nfft/fft-const-inits "agc128" 128)
+    (append (nfft/fft-compact-const-inits "agc128" 128)
       (list (sc/make-constinit "agc_igc_x" (igc-x-vals))
             (sc/make-constinit "agc_igc_m" (igc-m-vals))
             (sc/make-constinit "agc_igc_q" (igc-q-vals)))))
 
   ;; `KState` + `KScratch` regions for one AGC2 node owned by `owner`.
   (def agc-state-regions ((owner str)) -> (list ir/Region)
-    (list
+    (append (nfft/fft-compact-state-regions "agc128" 128 owner)
+      (list
       ;; `agc_f`: `[0]=level_dbfs(-8), [1]=num(0), [2]=den(0), [3]=sp_margin(20), [4]=sp_maxp(-90),
       ;;           [5]=last_gain_db(8), [6]=last_gain_lin(DbToRatio(8)), [7]=noise_energy(1),
       ;;           [8]=lim_env(0), [9]=lim_last_sc(1), [10..13]=sp_ring[0..3], [14..17]=bq_state[b0,b1,a0,a1]`
@@ -186,7 +187,7 @@
       (ir/make-region "agc_im" (ir/EF32) 128 16 (ir/KScratch) owner)
       (ir/make-region "agc_pspec" (ir/EF32) 65 16 (ir/KState) owner)
       (ir/make-region "agc_env20" (ir/EF32) 20 16 (ir/KState) owner)
-      (ir/make-region "agc_sf21" (ir/EF32) 21 16 (ir/KState) owner)))
+      (ir/make-region "agc_sf21" (ir/EF32) 21 16 (ir/KState) owner))))
 
   ;; Non-zero initial state images matching WebRTC AGC2 defaults (`DbToRatio(8.0) = 2.51188643150958`).
   (def agc-resets () -> (list sc/ResetInit)
@@ -419,10 +420,14 @@
   ;; Emit complete AGC2 frame processing on FloatS16 `fr-rn[0..blk-1]` given `prob-e` in `[0, 1]`.
   ;; Runs NoiseLevelEstimator -> AdaptiveModeLevelEstimator + SaturationProtector + GainApplier -> Limiter.
   (def emit-agc2-frame ((fused bool) (sr i64) (blk i64) (fr-rn str) (prob-e ir/Expr)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (append
-        ;; Precompute frame energy once so `NoiseLevelEstimator` & `AdaptiveModeLevelEstimator` share exact values.
+        ;; One-time frame-0 unpack of `agc128_{perm,tw}` + precomputed frame energy.
         (list
+          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "agc_i" (ir/IConst 11)) (ki32 0))
+            (append (nfft/emit-unpack-fft-qcos "agc128" 128)
+                    (list (ir/SStore i32 "agc_i" (ir/IConst 11) (ki32 1))))
+            nil)
           (ir/SLet "fr_en" f32 (kf32 0.0))
           (ir/SFor "i" blk
             (list (ir/SLet "x" f32 (ir/XLoad f32 fr-rn (ir/IVar "i")))
@@ -439,12 +444,22 @@
           (ir/SLet "prob" f32 (clamp-f prob-e 0.0 1.0 0.0))
           (ir/SLet "fr_pk" f32 (kf32 0.0))
           (ir/SFor "i" blk
-            (list (ir/SSet "fr_pk" (ir/XFBin (ir/FPmax) f32 (ir/XVar "fr_pk") (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 fr-rn (ir/IVar "i"))))))))
-        (append (emit-s16-to-dbfs fused "rm" (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "fr_en") (kf32 inv-blk))) "rms_dbfs")
-          (append (emit-s16-to-dbfs fused "pk" (ir/XVar "fr_pk") "peak_dbfs")
+            (list (ir/SSet "fr_pk" (ir/XFBin (ir/FPmax) f32 (ir/XVar "fr_pk") (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 fr-rn (ir/IVar "i")))))))
+          (ir/SLet "rms_dbfs" f32 (kf32 0.0)) (ir/SLet "peak_dbfs" f32 (kf32 0.0))
+          (ir/SFor "dbi" 2
             (append
               (list
-                (ir/SIf (ir/XFCmp (ir/FLe) f32 (kf32 0.9) (ir/XVar "prob"))
+                (ir/SLet "dbv" f32
+                         (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "dbi")) (ki32 0))
+                                     (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "fr_en") (kf32 inv-blk)))
+                                     (ir/XVar "fr_pk"))))
+              (append (emit-s16-to-dbfs fused "rp" (ir/XVar "dbv") "db_out")
+                (list (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "dbi")) (ki32 0))
+                        (list (ir/SSet "rms_dbfs" (ir/XVar "db_out")))
+                        (list (ir/SSet "peak_dbfs" (ir/XVar "db_out")))))))))
+        (append
+          (list
+            (ir/SIf (ir/XFCmp (ir/FLe) f32 (kf32 0.9) (ir/XVar "prob"))
                   (list
                     (ir/SLet "ttfb" i32 (ir/XLoad i32 "agc_i" (ir/IConst 0)))
                     (ir/SLet "bfull" (ir/TMask) (ir/XICmp (ir/IEqI) i32 (ir/XVar "ttfb") (ki32 0)))
@@ -540,7 +555,7 @@
                   (ir/SFor "i" blk
                     (list
                       (ir/SStore f32 fr-rn (ir/IVar "i") (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 fr-rn (ir/IVar "i")) (ir/XVar "cg"))))
-                      (ir/SSet "cg" (ir/XFBin (ir/FAdd) f32 (ir/XVar "cg") (ir/XVar "inc")))))))))))))
+                      (ir/SSet "cg" (ir/XFBin (ir/FAdd) f32 (ir/XVar "cg") (ir/XVar "inc")))))))))))
 
   ;; Build certified standalone AGC2 component Program (`sr` in `{16000, 32000, 48000}`, 10 ms `SKBlock`,
   ;; `in 0` = audio, `in 1` = speech probability in `[0, 1]` -> `out 0` = gained & limited audio).
