@@ -282,23 +282,16 @@
              nxt))))
 
   ;; Parse function argument list after '(' until ')', supporting empty arguments like IF(A1,,0).
-  (def- parse-call-args ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64) (acc (list FExpr)))
+  (def- parse-call-args ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64) (first bool) (acc (list FExpr)))
     -> (r/Result (pair (list FExpr) i64) str)
     (match (tok-at toks pos)
-      ((TRParen) (r/Ok (cons (reverse acc) (fx+ pos 1))))
-      (_ (parse-call-arg-item toks pos depth max-d acc))))
-
-  ;; Parse one argument item in a comma-separated function argument list.
-  (def- parse-call-arg-item ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64) (acc (list FExpr)))
-    -> (r/Result (pair (list FExpr) i64) str)
-    (match (tok-at toks pos)
-      ((TComma) (parse-call-arg-item toks (fx+ pos 1) depth max-d (cons (FEmptyArg) acc)))
-      ((TRParen) (r/Ok (cons (reverse (cons (FEmptyArg) acc)) (fx+ pos 1))))
-      (_ (match (parse-cmp toks pos depth max-d)
+      ((TRParen) (r/Ok (cons (reverse (if first acc (cons (FEmptyArg) acc))) (fx+ pos 1))))
+      ((TComma) (parse-call-args toks (fx+ pos 1) depth max-d nil (cons (FEmptyArg) acc)))
+      (_ (match (parse-expr toks pos 1 depth max-d)
            ((PErr e) (r/Err e))
            ((POk arg nxt)
             (match (tok-at toks nxt)
-              ((TComma) (parse-call-arg-item toks (fx+ nxt 1) depth max-d (cons arg acc)))
+              ((TComma) (parse-call-args toks (fx+ nxt 1) depth max-d nil (cons arg acc)))
               ((TRParen) (r/Ok (cons (reverse (cons arg acc)) (fx+ nxt 1))))
               (_ (r/Err "xlsx: expected ',' or ')' in function call"))))))))
 
@@ -312,7 +305,7 @@
         ((TBool b) (POk (FLit (t/XBool b)) (fx+ pos 1)))
         ((TErr ec) (POk (FLit (t/XErr ec)) (fx+ pos 1)))
         ((TLParen)
-         (match (parse-cmp toks (fx+ pos 1) (fx+ depth 1) max-d)
+         (match (parse-expr toks (fx+ pos 1) 1 (fx+ depth 1) max-d)
            ((PErr e) (PErr e))
            ((POk inner nxt)
             (match (tok-at toks nxt)
@@ -328,7 +321,7 @@
         ((TIdent raw)
          (match (tok-at toks (fx+ pos 1))
            ((TLParen)
-            (match (parse-call-args toks (fx+ pos 2) (fx+ depth 1) max-d nil)
+            (match (parse-call-args toks (fx+ pos 2) (fx+ depth 1) max-d t nil)
               ((r/Err e) (PErr e))
               ((r/Ok res) (POk (FCall (normalize-fn-name raw) (car res)) (cdr res)))))
            ((TBang)
@@ -346,13 +339,7 @@
         (parse-pct-tail toks (FPostfixPct lhs) (fx+ pos 1) (fx+ depth 1) max-d))
       (POk lhs pos)))
 
-  ;; Parse postfix percent expression.
-  (def- parse-postfix ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-primary toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk e1 nxt) (parse-pct-tail toks e1 nxt depth max-d))))
-
-  ;; Parse unary prefix '+' and '-' (in Excel unary binds tighter than '^').
+  ;; Parse unary prefix '+' and '-' (in Excel unary binds tighter than '^'), falling through to primary + postfix '%'.
   (def- parse-unary ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
     (if (fx> depth max-d)
       (PErr "xlsx: formula nesting exceeds max-formula-depth")
@@ -361,99 +348,50 @@
           (match (parse-unary toks (fx+ pos 1) (fx+ depth 1) max-d)
             ((PErr e) (PErr e))
             ((POk arg nxt) (POk (FUnary op arg) nxt)))
-          (parse-postfix toks pos depth max-d)))))
-
-  ;; Parse left-associative '^' exponentiation chain, bounding AST depth against max-d.
-  (def- parse-pow-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (if (op-is? (tok-at toks pos) '^)
-      (if (fx>= depth max-d)
-        (PErr "xlsx: formula nesting exceeds max-formula-depth")
-        (match (parse-unary toks (fx+ pos 1) (fx+ depth 1) max-d)
-          ((PErr e) (PErr e))
-          ((POk rhs nxt) (parse-pow-tail toks (FBin '^ lhs rhs) nxt (fx+ depth 1) max-d))))
-      (POk lhs pos)))
-
-  ;; Parse '^' exponentiation expression.
-  (def- parse-pow ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-unary toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk lhs nxt) (parse-pow-tail toks lhs nxt depth max-d))))
-
-  ;; Parse left-associative '*' and '/' chain, bounding AST depth against max-d.
-  (def- parse-mul-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (let ((op (tok-op (tok-at toks pos))))
-      (if (or (eq op '*) (eq op '/))
-        (if (fx>= depth max-d)
-          (PErr "xlsx: formula nesting exceeds max-formula-depth")
-          (match (parse-pow toks (fx+ pos 1) (fx+ depth 1) max-d)
+          (match (parse-primary toks pos depth max-d)
             ((PErr e) (PErr e))
-            ((POk rhs nxt) (parse-mul-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
-        (POk lhs pos))))
+            ((POk e1 nxt) (parse-pct-tail toks e1 nxt depth max-d)))))))
 
-  ;; Parse '*' and '/' multiplicative expression.
-  (def- parse-mul ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-pow toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk lhs nxt) (parse-mul-tail toks lhs nxt depth max-d))))
+  ;; Binary operator precedence (1 = comparisons, 2 = &, 3 = +/-, 4 = *//, 5 = ^, 0 = not a binary operator).
+  (def- bin-prec ((op sym)) -> i64
+    (cond
+      ((or (eq op '=) (eq op '<>) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)) 1)
+      ((eq op '&) 2)
+      ((or (eq op '+) (eq op '-)) 3)
+      ((or (eq op '*) (eq op '/)) 4)
+      ((eq op '^) 5)
+      (t 0)))
 
-  ;; Parse left-associative '+' and '-' chain, bounding AST depth against max-d.
-  (def- parse-add-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (let ((op (tok-op (tok-at toks pos))))
-      (if (or (eq op '+) (eq op '-))
-        (if (fx>= depth max-d)
-          (PErr "xlsx: formula nesting exceeds max-formula-depth")
-          (match (parse-mul toks (fx+ pos 1) (fx+ depth 1) max-d)
-            ((PErr e) (PErr e))
-            ((POk rhs nxt) (parse-add-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
-        (POk lhs pos))))
+  ;; Tail-recursive precedence-climbing loop for left-associative Excel binary operators, keeping Wasm32 stack shallow.
+  (def- parse-prec-loop ((toks (vec FTok)) (lhs FExpr) (pos i64) (min-prec i64) (depth i64) (max-d i64)) -> PRes
+    (let* ((op (tok-op (tok-at toks pos)))
+           (prec (bin-prec op)))
+      (cond
+        ((fx< prec min-prec) (POk lhs pos))
+        ((fx>= depth max-d)
+         (PErr "xlsx: formula nesting exceeds max-formula-depth"))
+        (t
+         (match (parse-expr toks (fx+ pos 1) (fx+ prec 1) (fx+ depth 1) max-d)
+           ((PErr e) (PErr e))
+           ((POk rhs nxt)
+            (parse-prec-loop toks (FBin op lhs rhs) nxt min-prec (fx+ depth 1) max-d)))))))
 
-  ;; Parse '+' and '-' additive expression.
-  (def- parse-add ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-mul toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk lhs nxt) (parse-add-tail toks lhs nxt depth max-d))))
+  ;; Parse an Excel formula expression at precedence >= min-prec using precedence climbing (2-3 frames per nested level).
+  (def- parse-expr ((toks (vec FTok)) (pos i64) (min-prec i64) (depth i64) (max-d i64)) -> PRes
+    (let* ((op (tok-op (tok-at toks pos)))
+           (head (if (or (eq op '+) (eq op '-))
+                   (parse-unary toks pos depth max-d)
+                   (match (parse-primary toks pos depth max-d)
+                     ((PErr e) (PErr e))
+                     ((POk e1 nxt) (if (op-is? (tok-at toks nxt) '%) (parse-pct-tail toks e1 nxt depth max-d) (POk e1 nxt)))))))
+      (match head
+        ((PErr e) (PErr e))
+        ((POk lhs nxt) (parse-prec-loop toks lhs nxt min-prec depth max-d)))))
 
-  ;; Parse left-associative '&' string concatenation chain, bounding AST depth against max-d.
-  (def- parse-cat-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (if (op-is? (tok-at toks pos) '&)
-      (if (fx>= depth max-d)
-        (PErr "xlsx: formula nesting exceeds max-formula-depth")
-        (match (parse-add toks (fx+ pos 1) (fx+ depth 1) max-d)
-          ((PErr e) (PErr e))
-          ((POk rhs nxt) (parse-cat-tail toks (FBin '& lhs rhs) nxt (fx+ depth 1) max-d))))
-      (POk lhs pos)))
-
-  ;; Parse '&' string concatenation expression.
-  (def- parse-cat ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-add toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk lhs nxt) (parse-cat-tail toks lhs nxt depth max-d))))
-
-  ;; True iff symbol op is an Excel comparison operator (=, <>, <, <=, >, >=).
-  (def- cmp-op? ((op sym)) -> bool
-    (or (eq op '=) (eq op '<>) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)))
-
-  ;; Parse left-associative comparison chain, bounding AST depth against max-d.
-  (def- parse-cmp-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (let ((op (tok-op (tok-at toks pos))))
-      (if (cmp-op? op)
-        (if (fx>= depth max-d)
-          (PErr "xlsx: formula nesting exceeds max-formula-depth")
-          (match (parse-cat toks (fx+ pos 1) (fx+ depth 1) max-d)
-            ((PErr e) (PErr e))
-            ((POk rhs nxt) (parse-cmp-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
-        (POk lhs pos))))
-
-  ;; Parse comparison expression (top-level expression entry point).
-  (def- parse-cmp ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
-    (match (parse-cat toks pos depth max-d)
-      ((PErr e) (PErr e))
-      ((POk lhs nxt) (parse-cmp-tail toks lhs nxt depth max-d))))
-
-  ;; Parse an Excel formula string (with or without leading '=') into FExpr under max-depth.
+  ;; Parse an Excel formula string (with or without leading '=') into FExpr under max-depth (capped at 64 for Wasm32).
   (def xlsx-parse-formula-ast ((src str) (max-depth i64)) -> (r/Result FExpr str)
     (let* ((n (len src))
-           (md (cond ((fx< max-depth 1) 1) ((fx> max-depth 512) 512) (t max-depth))))
+           (md (cond ((fx< max-depth 1) 1) ((fx> max-depth 64) 64) (t max-depth))))
       (if (fx> n (max-formula-bytes))
         (r/Err "xlsx: formula exceeds maximum byte length")
         (let* ((start0 (skip-ws src 0 n))
@@ -461,7 +399,7 @@
           (match (tokenize-loop src start n 0 nil)
             ((r/Err e) (r/Err e))
             ((r/Ok toks)
-             (match (parse-cmp toks 0 0 md)
+             (match (parse-expr toks 0 1 0 md)
                ((PErr e) (r/Err e))
                ((POk expr nxt)
                 (match (tok-at toks nxt)
