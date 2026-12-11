@@ -1109,7 +1109,7 @@
                   (list len-fx (xa-air-v-op-arg1 (car (xa-air-inst-args t1))) (nth 1 (nth 1 tta))) nil)) nil)) nil)))))
 
 ;; Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-;; and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+;; and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 (def- xa-be-wasm-gd-match-adt (b_len v err bmap uc)
   (let ((ni (if (or (null b_len) (pairp (xa-air-blk-params b_len))
                     (xa-air-v-has-attr-p (xa-air-blk-attrs b_len) "handler"))
@@ -1126,6 +1126,7 @@
                           (eq (xa-air-v-op-tag (nth 2 a0)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 2 a0)) 3)
                           (fx= (xa-list-len ta) 3) (eq (xa-air-v-op-tag (nth 0 ta)) 'var)
                           (null (nth 2 (nth 1 ta))) (equal (nth 1 (nth 2 ta)) err) (null (nth 2 (nth 2 ta)))))
+             (lv-u (if lv (get uc lv) 0))
              (lfx-res
                (cond
                  ((not len-ok) nil)
@@ -1139,22 +1140,26 @@
                              (eq (xa-air-v-op-tag (nth 1 a1)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 a1)) 3)
                              (equal (str (xa-air-inst-op i2)) "l.ge") (fx= (xa-list-len a2) 2)
                              (eq (xa-air-v-op-tag (nth 0 a2)) 'var) (eq (xa-air-v-op-tag (nth 1 a2)) 'imm-i)
-                             (equal (xa-air-v-op-arg1 (nth 0 ta)) cl)
-                             (or (and (equal (get uc lv) 1) (equal (xa-air-v-op-arg1 (nth 0 a2)) lfx)
-                                      (equal (xa-air-v-op-arg1 (nth 1 a2)) 8))
-                                 (and (equal (get uc lv) 2) (equal (xa-air-v-op-arg1 (nth 0 a2)) lv)
-                                      (equal (xa-air-v-op-arg1 (nth 1 a2)) 1))))
-                      (cons t lfx) nil)))
+                             (equal (xa-air-v-op-arg1 (nth 0 ta)) cl))
+                      (cond
+                        ((and (equal (xa-air-v-op-arg1 (nth 0 a2)) lfx) (equal (xa-air-v-op-arg1 (nth 1 a2)) 8)
+                              (fx>= lv-u 1))
+                         (cons lfx (if (fx> lv-u 1) lv nil)))
+                        ((and (equal (xa-air-v-op-arg1 (nth 0 a2)) lv) (equal (xa-air-v-op-arg1 (nth 1 a2)) 1)
+                              (fx>= lv-u 2))
+                         (cons lfx (if (fx> lv-u 2) lv nil)))
+                        (t nil))
+                      nil)))
                  (t
                   (let* ((i1 (xa-air-v-inst-at is 1)) (cl (xa-be-wasm-gd-dst i1)) (a1 (xa-air-inst-args i1)))
-                    (if (and cl (equal (get uc lv) 1) (equal (get uc cl) 1)
+                    (if (and cl (fx>= lv-u 1) (equal (get uc cl) 1)
                              (equal (str (xa-air-inst-op i1)) "l.ge") (fx= (xa-list-len a1) 2)
                              (eq (xa-air-v-op-tag (nth 0 a1)) 'var) (equal (xa-air-v-op-arg1 (nth 0 a1)) lv)
                              (eq (xa-air-v-op-tag (nth 1 a1)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 a1)) 1)
                              (equal (xa-air-v-op-arg1 (nth 0 ta)) cl))
-                      (cons t nil) nil))))))
+                      (cons nil (if (fx> lv-u 1) lv nil)) nil))))))
         (if (not (null lfx-res))
-          (let* ((lfx (cdr lfx-res)) (bt0 (get bmap (nth 1 (nth 1 ta)))))
+          (let* ((lfx (car lfx-res)) (live-lv (cdr lfx-res)) (bt0 (get bmap (nth 1 (nth 1 ta)))))
             (if (and (not (null bt0)) (null (xa-air-blk-params bt0))
                      (not (xa-air-v-has-attr-p (xa-air-blk-attrs bt0) "handler"))
                      (fx= (xa-air-v-ninsts (xa-air-blk-insts bt0)) 4)
@@ -1230,7 +1235,7 @@
                                    (null hi-fa))
                                  (xa-be-wasm-gd-adt-slow-ok-p (get bmap (nth 1 (nth 2 tta))) (get bmap bj_nm)
                                    bj_nm tv tb ta_v ct0 lo_w hi_w ok err bmap uc))
-                          (list lfx lo_w hi_w ok) nil))
+                          (list lfx lo_w hi_w ok live-lv) nil))
                       nil))
                   nil))
               nil))
@@ -1382,6 +1387,7 @@
                         acc))))
              ((not (null adt-m))
               (let* ((lfx0 (nth 0 adt-m))
+                     (live-lv (nth 4 adt-m))
                      (fr (if (null lfx0) (xa-be-wasm-gd-fresh "__wgd_" vt uc nid) (cons lfx0 nid)))
                      (dvar (car fr))
                      (vt1 (if (null lfx0) (put vt dvar (list dvar "i64" nil)) vt))
@@ -1389,9 +1395,13 @@
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
                      (p1 (cons (xa-air-mk-inst (list (list dvar "i64")) "call.rt"
                                  (list (list 'imm-sym "rt_wasm_chk_adt") (list 'var v) (list 'imm-i (nth 1 adt-m))
-                                       (list 'imm-i (nth 2 adt-m))) nil tsrc nil) p0)))
+                                       (list 'imm-i (nth 2 adt-m))) nil tsrc nil) p0))
+                     (p2 (if (null live-lv)
+                           p1
+                           (cons (xa-air-mk-inst (list (list live-lv "i64")) "l.load"
+                                   (list (list 'imm-type "i64") (list 'var v) (list 'imm-i 3)) nil tsrc nil) p1))))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt1 nid1
-                  (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
+                  (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p2))
                           (xa-air-mk-term "jump" (list (list 'blk-ref (nth 3 adt-m) nil)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              ((or (and (fx= k 2) (equal ekind "type") (fx= (xa-list-len etrap) 1))
