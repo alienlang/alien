@@ -117,8 +117,10 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
                                        const struct adsp_ca_timestamp *ts,
                                        uint32_t num_frames,
                                        struct adsp_ca_buffer_list *io_data) {
+  ADSP_RT_SCOPE_ENTER();
   if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
     if (ctx && ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_unready, 1u);
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_CA_ERR_CANNOT_DO;
   }
   uint32_t h_max = ctx->h_max;
@@ -134,19 +136,25 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
   enum adsp_gate_decision enter = adsp_gate_try_enter(&ctx->gate, &took_gap);
   if (enter == ADSP_GATE_HELD) {
     if (ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_held, 1u);
+    ADSP_RT_SCOPE_LEAVE();
     return (val_err != ADSP_CA_OK) ? val_err : ADSP_CA_ERR_CANNOT_DO;
   }
   if (enter == ADSP_GATE_CLOSED) {
     if (ctx->stats) stat_add64(&ctx->stats->callbacks_rejected_closed, 1u);
-    if (val_err == ADSP_CA_ERR_TOO_MANY_FRAMES) return val_err;
+    if (val_err == ADSP_CA_ERR_TOO_MANY_FRAMES) {
+      ADSP_RT_SCOPE_LEAVE();
+      return val_err;
+    }
     if (val_err != ADSP_CA_OK) {
       zero_valid_ca_bufs(io_data, spk_chans, num_frames);
+      ADSP_RT_SCOPE_LEAVE();
       return val_err;
     }
     if (num_frames > 0u) {
       zero_valid_ca_bufs(io_data, spk_chans, num_frames);
       if (io_action_flags) *io_action_flags |= ADSP_CA_ACTION_OUTPUT_IS_SILENCE;
     }
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_CA_OK;
   }
 
@@ -178,14 +186,18 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
       stat_add64(&ctx->stats->callbacks_oversized, 1u);
     }
     adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
     return val_err;
   }
 
   if (num_frames == 0u) {
     if (took_gap || ts_gap) adsp_gate_mark_gap(&ctx->gate);
     adsp_gate_exit(&ctx->gate);
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_CA_OK;
   }
+
+  if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, num_frames);
 
   /* Pull capture from element 1. */
   float *cap_ptrs[ADSP_CA_MAX_CHANS];
@@ -283,7 +295,11 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx,
       *io_action_flags &= ~ADSP_CA_ACTION_OUTPUT_IS_SILENCE;
     }
   }
-  if (ctx->stats) stat_add64(&ctx->stats->callbacks_admitted, 1u);
+  if (ctx->stats) {
+    stat_add64(&ctx->stats->callbacks_admitted, 1u);
+    if (done > 0u) adsp_stat_add(&ctx->stats->frames_rendered, (uint64_t)done);
+  }
   adsp_gate_exit(&ctx->gate);
+  ADSP_RT_SCOPE_LEAVE();
   return ADSP_CA_OK;
 }

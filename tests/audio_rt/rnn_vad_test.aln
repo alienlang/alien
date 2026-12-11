@@ -255,7 +255,60 @@
          (f64= (f64- pr3 pr3) 0.0) (not (f64< pr3 0.0)) (not (f64> pr3 1.0))
          (f64= y-whole y-split))))
 
+;; Build a 160-sample alternating overdrive block (`+/- amp`).
+(def- overdrive-160 ((amp f64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 160) (reverse acc)
+    (overdrive-160 amp (fx+ i 1) (cons (if (fx= (fxand i 1) 0) amp (f64- 0.0 amp)) acc))))
+
+;; Check that all samples in `xs` are finite.
+(def- all-finite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (f64= (f64- (car xs) (car xs)) 0.0)) nil)
+    (t (all-finite-p (cdr xs)))))
+
+;; 7. Overdrive (`|x| = 10.0`, `1e16`, `1e35`) never overflows pitch search, bypasses silence gate, or poisons HPF.
+(def- t-overdrive () -> bool
+  (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
+         (s7 (cdr (sc/sched-init p7 (sc/sched-empty p7) 16000)))
+         (p10 (nrv/w10b-full-program 16000 t))
+         (s10 (cdr (sc/sched-init p10 (sc/sched-empty p10) 16000)))
+         (ov1 (overdrive-160 10.0 0 nil))
+         (ov2 (overdrive-160 1.0e16 0 nil))
+         (ov3 (overdrive-160 1.0e35 0 nil))
+         (z160 (rep-f 160 0.0 nil))
+         ;; W7_rnn_vad across |x| = 10, 1e16, 1e35 then silence recovery
+         (a0 (sc/sched-process p7 s7 (list ov1) 160))
+         (a1 (sc/sched-process p7 (sc/schedout-state a0) (list ov2) 160))
+         (a2 (sc/sched-process p7 (sc/schedout-state a1) (list ov3) 160))
+         (a3 (sc/sched-process p7 (sc/schedout-state a2) (list z160) 160))
+         (a4 (sc/sched-process p7 (sc/schedout-state a3) (list z160) 160))
+         (a5 (sc/sched-process p7 (sc/schedout-state a4) (list z160) 160))
+         (pa1 (car (car (sc/schedout-outs a1))))
+         (pa2 (car (car (sc/schedout-outs a2))))
+         (pa3 (car (car (sc/schedout-outs a3))))
+         (pa5 (car (car (sc/schedout-outs a5))))
+         ;; W10b_full across |x| = 10, 1e16, 1e35 then silence recovery (HPF + NS + RNN-VAD + AGC2)
+         (b0 (sc/sched-process p10 s10 (list ov1) 160))
+         (b1 (sc/sched-process p10 (sc/schedout-state b0) (list ov2) 160))
+         (b2 (sc/sched-process p10 (sc/schedout-state b1) (list ov3) 160))
+         (b3 (sc/sched-process p10 (sc/schedout-state b2) (list z160) 160))
+         (y1 (car (sc/schedout-outs b1)))
+         (y2 (car (sc/schedout-outs b2)))
+         (y3 (car (sc/schedout-outs b3)))
+         (pb1 (car (car (cdr (sc/schedout-outs b1)))))
+         (pb2 (car (car (cdr (sc/schedout-outs b2)))))
+         (pb3 (car (car (cdr (sc/schedout-outs b3))))))
+    (and (f64= (f64- pa1 pa1) 0.0) (not (f64< pa1 0.0)) (not (f64> pa1 1.0))
+         (f64= (f64- pa2 pa2) 0.0) (not (f64< pa2 0.0)) (not (f64> pa2 1.0))
+         (f64= (f64- pa3 pa3) 0.0) (not (f64< pa3 0.0)) (not (f64> pa3 1.0))
+         (f64= pa5 0.0)
+         (all-finite-p y1) (all-finite-p y2) (all-finite-p y3)
+         (f64= (f64- pb1 pb1) 0.0) (not (f64< pb1 0.0)) (not (f64> pb1 1.0))
+         (f64= (f64- pb2 pb2) 0.0) (not (f64< pb2 0.0)) (not (f64> pb2 1.0))
+         (f64= (f64- pb3 pb3) 0.0) (not (f64< pb3 0.0)) (not (f64> pb3 1.0)))))
+
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-fft480) (t-tansig) (t-w7-backends) (t-w10b-full-backends)
-                    (t-w7-runtime) (t-w10b-runtime)) 1))
+                    (t-w7-runtime) (t-w10b-runtime) (t-overdrive)) 1))
