@@ -896,10 +896,12 @@
                                             (IPV6-TX-HOP-LIMIT) reply)
                     ((res/Err _e) (Ipv6RxDrop "echo_build" (cdr cb)))
                     ((res/Ok ip6-bytes)
-                     (match (l2/l2l3-eth-build-padded eth-src-mac (linkfactsv6-mac lf)
-                                                      (l2/ETH-TYPE-IPV6) ip6-bytes)
-                       ((res/Err _e) (Ipv6RxDrop "echo_eth" (cdr cb)))
-                       ((res/Ok frame) (Ipv6RxEchoReply frame (cdr cb)))))))))))))))
+                     (if (fx> (len ip6-bytes) (linkfactsv6-mtu lf))
+                       (Ipv6RxDrop "echo_mtu" (cdr cb))
+                       (match (l2/l2l3-eth-build-padded eth-src-mac (linkfactsv6-mac lf)
+                                                        (l2/ETH-TYPE-IPV6) ip6-bytes)
+                         ((res/Err _e) (Ipv6RxDrop "echo_eth" (cdr cb)))
+                         ((res/Ok frame) (Ipv6RxEchoReply frame (cdr cb))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Top-Level EtherType 0x86dd RX Dispatcher (Wired to os_net_l2l3 Seam)
@@ -1008,8 +1010,8 @@
          (or (equal dst-ip (linkfactsv6-ipv6 facts))
              (equal dst-ip (linkfactsv6-link-local-ipv6 facts)))))
 
-  ;; Build a rate-limited raw L3 ICMPv6 Echo Reply IPv6 packet (no Ethernet header).
-  (def- handle-l3-icmpv6-echo ((c NdpCache) (pkt Ipv6Packet) (icmp Icmpv6Packet)
+  ;; Build a rate-limited raw L3 ICMPv6 Echo Reply IPv6 packet (no Ethernet header), respecting link MTU.
+  (def- handle-l3-icmpv6-echo ((c NdpCache) (pkt Ipv6Packet) (icmp Icmpv6Packet) (mtu i64)
                                (now-ms i64)) -> (pair NdpCache Ipv6RxOutcome)
     (match (l2/l2l3-rate-window-try (ndpcache-echo-rate c) now-ms)
       ((res/Err _e) (cons c (Ipv6RxDrop "echo_rate" c)))
@@ -1029,7 +1031,10 @@
              (match (os-net-ipv6-build reply-src reply-dst (IPV6-NEXT-ICMPV6)
                                        (IPV6-TX-HOP-LIMIT) reply)
                ((res/Err _e) (cons c2 (Ipv6RxDrop "echo_build" c2)))
-               ((res/Ok ip6-bytes) (cons c2 (Ipv6RxEchoReply ip6-bytes c2))))))))))
+               ((res/Ok ip6-bytes)
+                (if (fx> (len ip6-bytes) mtu)
+                  (cons c2 (Ipv6RxDrop "echo_mtu" c2))
+                  (cons c2 (Ipv6RxEchoReply ip6-bytes c2)))))))))))
 
   ;; Dispatch one raw L3 IPv6 packet (zero NDP) with persistent rate limits, static-peer
   ;; source verification, and DENY-zone source rejection.
@@ -1074,6 +1079,6 @@
                         ((res/Err _e) (cons c (Ipv6RxDrop "icmpv6_bad" c)))
                         ((res/Ok icmp)
                          (if (fx= (icmpv6packet-icmp-type icmp) (ICMPV6-TYPE-ECHO-REQ))
-                           (handle-l3-icmpv6-echo c pkt icmp now-ms)
+                           (handle-l3-icmpv6-echo c pkt icmp (linkfactsv6-mtu facts) now-ms)
                            (cons c (Ipv6RxDrop "icmpv6_drop_type" c))))))
                      (t (cons c (Ipv6RxDrop "ipv6_bad_nh" c)))))))))))))))
