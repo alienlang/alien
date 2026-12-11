@@ -1578,16 +1578,19 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" node tests/web/os_wasm_e2e_test.mjs; else echo "[SKIP] tests/web/os_wasm_e2e_test.mjs: node not found"; fi
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
-# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
+# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/OsNetWlV4CompExtracted.lean,
+# bench/verify/os/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os_net_access.aln and lib/os_whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
-# HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
+# mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
+# DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
@@ -1633,6 +1636,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_e2e_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_parity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \

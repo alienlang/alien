@@ -2,13 +2,13 @@
   "arch": "x86-64",
   "benchmarks": {
     "aoswl1_v2_checksum": 1215000,
-    "aoswl1_v2_codec_validate_ns": 389.35,
-    "ble_4slot_40frag_ns": 896.38,
+    "aoswl1_v2_codec_validate_ns": 257.67,
+    "ble_4slot_40frag_ns": 920.53,
     "ble_checksum": 3100000,
     "wl4_r5_accept_chk": 100000,
-    "wl4_r5_accept_ns": 1.29,
+    "wl4_r5_accept_ns": 1.19,
     "wl4_r5_reject_chk": 0,
-    "wl4_r5_reject_ns": 1.42
+    "wl4_r5_reject_ns": 1.02
   },
   "footprint": {
     "t1_stripped_o2_bytes": 4738320,

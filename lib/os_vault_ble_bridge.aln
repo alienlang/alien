@@ -40,7 +40,7 @@
     vlt-ble-bridge-new vlt-ble-bridge-lock vlt-ble-bridge-unlock
     vlt-ble-bridge-enter-terminal vlt-ble-bridge-latch-uncertain
     vlt-ble-op-policy-check vlt-ble-slot-declared-p
-    vlt-ble-bond-save vlt-ble-bond-load vlt-ble-bond-revoke)
+    vlt-ble-bond-save vlt-ble-bond-load vlt-ble-bond-revoke vlt-ble-bond-revoke-checked)
 
   ;; Maximum AOSVP1 v2 persistent BLE bond slot index (inclusive upper bound for 1..64).
   (def MAX-BLE-BOND-SLOTS () -> i64 64)
@@ -308,10 +308,13 @@
                            exp-bond-epoch exp-vault-epoch
                            "OK: BLE bond loaded (redacted handle, zero raw key bytes)" h))))))))))
 
-  ;; Revoke a persistent BLE bond for DOM-BLED (45), verifying WL4-R7, advancing epoch, and clearing key slots.
-  (def vlt-ble-bond-revoke ((st VaultBleBondBridge) (caller-dom i64) (cred-kind i64)
-                            (bond-slot-id i64) (exp-bond-epoch i64) (exp-vault-epoch i64)
-                            (receipt-ok i64) (durable-committed i64) (crypto-wiped i64))
+  ;; Revoke a persistent BLE bond with explicit caller-attested refence, owner-clear, and queue-clear proof bits (WL4-R7).
+  ;; Enforces ACTIVE bond state (blocking double-revoke), monotonic epoch, and clears all key slot bindings.
+  (def vlt-ble-bond-revoke-checked ((st VaultBleBondBridge) (caller-dom i64) (cred-kind i64)
+                                    (bond-slot-id i64) (exp-bond-epoch i64) (exp-vault-epoch i64)
+                                    (receipt-ok i64) (durable-committed i64) (crypto-wiped i64)
+                                    (slots-refenced i64) (op-owner-clear i64)
+                                    (revoke-queued-clear i64))
       -> (res/Result (pair VaultBleBondBridge VaultBleBondDecision) str)
     (let ((pol (vlt-ble-op-policy-check caller-dom cred-kind (BLE-BOND-OP-REVOKE))))
       (if (res/err-p pol)
@@ -327,14 +330,21 @@
             ((not (has bonds bond-slot-id))
              (res/Err "ERR_ENOENT: BLE bond slot not populated"))
             (t
-             (let* ((h (get bonds bond-slot-id)))
+             (let* ((h (get bonds bond-slot-id))
+                    (had-slots (if (and (fx> (vaultblebondhandle-ltk-slot-id h) 0)
+                                        (fx> (vaultblebondhandle-peer-irk-slot-id h) 0)
+                                        (fx> (vaultblebondhandle-local-irk-slot-id h) 0)) 1 0)))
                (cond
+                 ((not (fx= (vaultblebondhandle-state h) (BLE-BOND-STATE-ACTIVE)))
+                  (res/Err "ERR_STATE: BLE bond slot is not active"))
                  ((not (fx= (vaultblebondhandle-bond-epoch h) exp-bond-epoch))
                   (res/Err "ERR_STALE: revoke bond-epoch mismatch"))
                  ((fx>= exp-bond-epoch (ui/VLT-MAX-ID))
                   (res/Err "ERR_LIMIT: revoke bond-epoch exhausted"))
                  ((not (wla4/os-wl-v4-bond-revoke-ok
-                         bond-slot-id receipt-ok durable-committed 1 crypto-wiped 1 1 1))
+                         bond-slot-id receipt-ok durable-committed
+                         (if (and (fx= slots-refenced 1) (fx= had-slots 1)) 1 0)
+                         crypto-wiped op-owner-clear revoke-queued-clear 1))
                   (res/Err "ERR_POLICY: WL4-R7 rejected BLE bond revocation"))
                  (t
                   (let* ((new-ep (fx+ exp-bond-epoch 1))
@@ -349,4 +359,13 @@
                                 new-ep exp-vault-epoch
                                 "OK: BLE bond revoked and key slot bindings cleared" h-rev)))
                     (res/Ok (cons st1 dec))))))))))))
+
+  ;; Revoke a persistent BLE bond for DOM-BLED (45) via vlt-ble-bond-revoke-checked.
+  (def vlt-ble-bond-revoke ((st VaultBleBondBridge) (caller-dom i64) (cred-kind i64)
+                            (bond-slot-id i64) (exp-bond-epoch i64) (exp-vault-epoch i64)
+                            (receipt-ok i64) (durable-committed i64) (crypto-wiped i64))
+      -> (res/Result (pair VaultBleBondBridge VaultBleBondDecision) str)
+    (vlt-ble-bond-revoke-checked st caller-dom cred-kind bond-slot-id exp-bond-epoch
+                                 exp-vault-epoch receipt-ok durable-committed crypto-wiped
+                                 crypto-wiped durable-committed receipt-ok))
 )
