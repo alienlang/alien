@@ -95,11 +95,12 @@
       (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_bvp_solve/bvpopts)
         (let ((v1 (at x 1)) (v2 (at x 2)) (v3 (at x 3)) (v4 (at x 4)) (v5 (at x 5)))
           (and (f64p v1) (f64p v2) (fixnump v3) (fixnump v4) (fixnump v5)
-            (abd/bvp-finite? (f64 v1)) (f64> (f64 v1) 0.0) (abd/bvp-f64-le? (f64 v1) 1.0)
-            (abd/bvp-finite? (f64 v2)) (f64> (f64 v2) 0.0) (abd/bvp-f64-le? (f64 v2) 1.0)
-            (fx>= v3 2) (fx<= v3 cap)
-            (fx>= v4 1) (fx<= v4 10000)
-            (fx>= v5 1) (fx<= v5 1000))))))
+            (let (((f1 f64) (abd/bvp-narrow v1)) ((f2 f64) (abd/bvp-narrow v2)))
+              (and (abd/bvp-finite? f1) (f64> f1 0.0) (abd/bvp-f64-le? f1 1.0)
+                (abd/bvp-finite? f2) (f64> f2 0.0) (abd/bvp-f64-le? f2 1.0)
+                (fx>= v3 2) (fx<= v3 cap)
+                (fx>= v4 1) (fx<= v4 10000)
+                (fx>= v5 1) (fx<= v5 1000))))))))
 
   ;; Certifies a BvpSolution value against forged parse-lisp vectors and inconsistent fields.
   (def (bvp-solution-valid? a) ((x a)) -> bool
@@ -195,14 +196,17 @@
   ;; Private unboxed <= comparison for hot loops, expanded inline (false if either operand is NaN).
   (defmacro le-f64? (a b) `(let ((bs-l# ,a) (bs-r# ,b)) (or (f64< bs-l# bs-r#) (f64= bs-l# bs-r#))))
 
-  ;; Returns the residual vector from a CollocEval freshly certified by bvp_lobatto.
-  (def- cert-eval-res ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 1)))
+  ;; Returns the residual vector from a CollocEval freshly certified by bvp_lobatto (inline guard avoids rt_tail_guard).
+  (def- cert-eval-res ((ev lob/CollocEval)) -> f64-vec
+    (let ((v (at ev 1))) (if (f64-vecp v) v (f64-vec-make 0 0.0))))
 
   ;; Returns node derivatives from a CollocEval freshly certified by bvp_lobatto.
-  (def- cert-eval-fnodes ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 2)))
+  (def- cert-eval-fnodes ((ev lob/CollocEval)) -> f64-vec
+    (let ((v (at ev 2))) (if (f64-vecp v) v (f64-vec-make 0 0.0))))
 
   ;; Returns midpoint derivatives from a CollocEval freshly certified by bvp_lobatto.
-  (def- cert-eval-fmid ((ev lob/CollocEval)) -> f64-vec (abd/bvp-narrow (at ev 4)))
+  (def- cert-eval-fmid ((ev lob/CollocEval)) -> f64-vec
+    (let ((v (at ev 4))) (if (f64-vecp v) v (f64-vec-make 0 0.0))))
 
   ;; 4x-unrolled #505-BCE scan of v[i..end4) for maximum absolute value.
   (def- vec-max-abs-4 ((v f64-vec) (i i64) (end4 i64) (acc f64)) -> f64
@@ -523,12 +527,15 @@
       -> (r/Result BvpSolution str)
     (solve-core fun bc fjac bjac t x y p opts limits))
 
-  ;; Solves one fixed-lambda BVP step during parameter continuation.
+  ;; Solves one fixed-lambda BVP step during parameter continuation (non-tail callback check avoids rt_tail_guard).
   (def- cont-solve-at ((fun BvpContOdeFn) (bc BvpContBcFn) (lam f64)
                        (x f64-vec) (y f64-vec) (p f64-vec)
                        (opts BvpOpts) (limits abd/BvpLimits)) -> (r/Result BvpSolution str)
-    (bvp-solve (lambda ((xv f64) (yv f64-vec) (pv f64-vec)) -> f64-vec (fun lam xv yv pv))
-      (lambda ((ya f64-vec) (yb f64-vec) (pv f64-vec)) -> f64-vec (bc lam ya yb pv))
+    (bvp-solve
+      (lambda ((xv f64) (yv f64-vec) (pv f64-vec)) -> f64-vec
+        (let ((out (fun lam xv yv pv))) (if (f64-vecp out) out (f64-vec-make 0 0.0))))
+      (lambda ((ya f64-vec) (yb f64-vec) (pv f64-vec)) -> f64-vec
+        (let ((out (bc lam ya yb pv))) (if (f64-vecp out) out (f64-vec-make 0 0.0))))
       x y p opts limits))
 
   ;; Builds relaxed intermediate tolerances so continuation meshes stay compact before the final step.
