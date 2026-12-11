@@ -240,53 +240,58 @@
       ((and (sx-list-p (car cls)) (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
       (t (match-clause-at (cdr cls) off))))
 
-  ;; Pattern binder named name in match pattern pat (scope is the enclosing clause).
-  (def- pat-bind ((pat Sx) (cx (fn (str) bool)) (name str) (scope Sx) (best LB)) -> LB
-    (match pat
-      ((SAtom s e t0)
-       (if (and (equal t0 name) (pat-var-p cx pat))
-         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
-         best))
-      ((SBar s e nm)
-       (if (and (equal nm name) (pat-var-p cx pat))
-         (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
-         best))
-      ((SVec _ _ ks) (pat-bind-list ks cx name scope best))
-      ((SList _ _ ks)
-       (if (null ks)
-         best
-         (let ((hd (sx-sym (car ks))))
-           (cond
-             ((equal hd "quote") best)
-             ((and (equal hd "as") (not (null (cdr ks))))
-              (pat-bind-list (cdr (cdr ks)) cx name scope (pat-bind (car (cdr ks)) cx name scope best)))
-             (t (pat-bind-list (cdr ks) cx name scope best))))))
-      (_ best)))
+  ;; Pattern binder named name in match pattern pat (scope is the enclosing clause; nesting capped at 256).
+  (def- pat-bind ((pat Sx) (cx (fn (str) bool)) (name str) (scope Sx) (depth i64) (best LB)) -> LB
+    (if (fx> depth 256)
+      best
+      (match pat
+        ((SAtom s e t0)
+         (if (and (equal t0 name) (pat-var-p cx pat))
+           (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+           best))
+        ((SBar s e nm)
+         (if (and (equal nm name) (pat-var-p cx pat))
+           (make-lb t s e (sx-start scope) (sx-end scope) "match pattern")
+           best))
+        ((SVec _ _ ks) (pat-bind-list ks cx name scope (fx+ depth 1) best))
+        ((SList _ _ ks)
+         (if (null ks)
+           best
+           (let ((hd (sx-sym (car ks))))
+             (cond
+               ((equal hd "quote") best)
+               ((and (equal hd "as") (not (null (cdr ks))))
+                (pat-bind-list (cdr (cdr ks)) cx name scope (fx+ depth 1)
+                  (pat-bind (car (cdr ks)) cx name scope (fx+ depth 1) best)))
+               (t (pat-bind-list (cdr ks) cx name scope (fx+ depth 1) best))))))
+        (_ best))))
 
   ;; Pattern binder named name across sub-patterns.
-  (def- pat-bind-list ((ps (list Sx)) (cx (fn (str) bool)) (name str) (scope Sx) (best LB)) -> LB
-    (if (null ps) best (pat-bind-list (cdr ps) cx name scope (pat-bind (car ps) cx name scope best))))
+  (def- pat-bind-list ((ps (list Sx)) (cx (fn (str) bool)) (name str) (scope Sx) (depth i64) (best LB)) -> LB
+    (if (null ps) best (pat-bind-list (cdr ps) cx name scope depth (pat-bind (car ps) cx name scope depth best))))
 
-  ;; Names bound by a match pattern.
-  (def- pat-names ((pat Sx) (cx (fn (str) bool)) (acc (list str))) -> (list str)
-    (match pat
-      ((SAtom _ _ t0) (if (pat-var-p cx pat) (cons t0 acc) acc))
-      ((SBar _ _ nm) (if (pat-var-p cx pat) (cons nm acc) acc))
-      ((SVec _ _ ks) (pat-names-list ks cx acc))
-      ((SList _ _ ks)
-       (if (null ks)
-         acc
-         (let ((hd (sx-sym (car ks))))
-           (cond
-             ((equal hd "quote") acc)
-             ((and (equal hd "as") (not (null (cdr ks))))
-              (pat-names-list (cdr (cdr ks)) cx (pat-names (car (cdr ks)) cx acc)))
-             (t (pat-names-list (cdr ks) cx acc))))))
-      (_ acc)))
+  ;; Names bound by a match pattern (nesting capped at 256).
+  (def- pat-names ((pat Sx) (cx (fn (str) bool)) (depth i64) (acc (list str))) -> (list str)
+    (if (fx> depth 256)
+      acc
+      (match pat
+        ((SAtom _ _ t0) (if (pat-var-p cx pat) (cons t0 acc) acc))
+        ((SBar _ _ nm) (if (pat-var-p cx pat) (cons nm acc) acc))
+        ((SVec _ _ ks) (pat-names-list ks cx (fx+ depth 1) acc))
+        ((SList _ _ ks)
+         (if (null ks)
+           acc
+           (let ((hd (sx-sym (car ks))))
+             (cond
+               ((equal hd "quote") acc)
+               ((and (equal hd "as") (not (null (cdr ks))))
+                (pat-names-list (cdr (cdr ks)) cx (fx+ depth 1) (pat-names (car (cdr ks)) cx (fx+ depth 1) acc)))
+               (t (pat-names-list (cdr ks) cx (fx+ depth 1) acc))))))
+        (_ acc))))
 
   ;; Names bound across sub-patterns.
-  (def- pat-names-list ((ps (list Sx)) (cx (fn (str) bool)) (acc (list str))) -> (list str)
-    (if (null ps) acc (pat-names-list (cdr ps) cx (pat-names (car ps) cx acc))))
+  (def- pat-names-list ((ps (list Sx)) (cx (fn (str) bool)) (depth i64) (acc (list str))) -> (list str)
+    (if (null ps) acc (pat-names-list (cdr ps) cx depth (pat-names (car ps) cx depth acc))))
 
   ;; Binder of name introduced by list node x (kids ks, head symbol head, n kids) and visible at off, else best.
   (def- binder-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (off i64) (best LB)) -> LB
@@ -305,7 +310,7 @@
        (params-bind (sx-kids (car (cdr ks))) name x "multiple-value binding" best))
       ((and (fx>= n 3) (equal head "match"))
        (match (match-clause-at (cdr (cdr ks)) off)
-         ((r/Some cl) (pat-bind (car (sx-kids cl)) cx name cl best))
+         ((r/Some cl) (pat-bind (car (sx-kids cl)) cx name cl 0 best))
          (_ best)))
       (t best)))
 
@@ -434,7 +439,7 @@
       ((or (null (sx-kids (car cls))) (fx< (sx-end (car cls)) (car (car ps)))) (fb-match (cdr cls) cx name ps acc))
       ((fx> (sx-start (car cls)) (car (car ps))) (fb-match cls cx name (cdr ps) (cons (car ps) acc)))
       (t (let ((sp (fb-split ps (sx-end (car cls)) nil))
-               (lb (pat-bind (car (sx-kids (car cls))) cx name (car cls) (lb-none))))
+               (lb (pat-bind (car (sx-kids (car cls))) cx name (car cls) 0 (lb-none))))
            (fb-match (cdr cls) cx name (cdr sp) (if (lb-found lb) (fb-put (car sp) lb acc) (rev-onto (car sp) acc)))))))
 
   ;; The pairs with binder lb, consed onto acc in reverse.
@@ -477,7 +482,7 @@
          (binder-names (sx-kids (car (cdr ks))) acc))
         ((and (fx>= n 3) (equal head "match"))
          (match (match-clause-at (cdr (cdr ks)) off)
-           ((r/Some cl) (pat-names (car (sx-kids cl)) cx acc))
+           ((r/Some cl) (pat-names (car (sx-kids cl)) cx 0 acc))
            (_ acc)))
         (t acc))))
 

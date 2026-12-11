@@ -2048,6 +2048,25 @@ test("wave25c: unreachable node, zero-id AMEF, ModalHistory.dispose, GestureCont
   hFake.dispatch(null);
   await Promise.resolve(); await Promise.resolve();
   ok(doneCalls.length === 2 && doneCalls[0][0] === 1 && doneCalls[0][1] === -26 && doneCalls[1][0] === 2 && doneCalls[1][1] === -26, "dispatch must complete throwing & rejecting effects with -26");
+  // 6. R357: trsInvert(sc=0), parentInv scale underflow/clamp, encodeEv(Inf) safety, PAN-only 2nd pointer guard
+  const inv0 = P.trsInvert(100, 80, 0, 0, 0, 0, 10, 20);
+  ok(Number.isFinite(inv0[0]) && Number.isFinite(inv0[1]) && inv0[0] === 50 && inv0[1] === 40, "trsInvert(sc=0) stays finite");
+  eq(P.packVel(Number.NaN, Number.POSITIVE_INFINITY), 0, "packVel guards non-finite velocities");
+  ok(P.encodeEv({ kind: 16, target: 1, handler: 1, arg0: Number.POSITIVE_INFINITY, arg1: 0, arg2: 0 }).length === 44, "encodeEv guards non-finite arg0");
+  const hScale = Object.create(H.AlienWebHost.prototype);
+  const deepNodes = new Map();
+  for (let i = 1; i <= 260; i++) deepNodes.set(i, { id: i, parent: i === 1 ? 0 : i - 1, p: { 23: 16 } });
+  hScale.node = (id) => deepNodes.get(id);
+  const pinvDeep = hScale.parentInv(260)(160, -160);
+  ok(Number.isFinite(pinvDeep[0]) && Number.isFinite(pinvDeep[1]) && Math.abs(pinvDeep[0]) <= P.AM.AM_Q4_COORD_MAX, "parentInv guards deep scale underflow and clamps to Q4 envelope");
+  const panOnlyFired = [];
+  const gcPan = new G.GestureController(
+    { mount: null, bound: (_i, k) => (k === 16 ? 1 : 0), epoch: () => 1, transform: () => [0, 0, 0, 256], parentInv: () => (x, y) => [x, y], local: (_i, x, y) => [x, y], gesture() {}, emitContinuous: (r) => panOnlyFired.push(r), emitDirect() {} },
+    { now: () => 100 });
+  const elPan = { amG: new Map() };
+  gcPan.down({ pointerId: 1, pointerType: "touch", clientX: 10, clientY: 10, target: elPan }, 5, elPan);
+  gcPan.down({ pointerId: 2, pointerType: "touch", clientX: 90, clientY: 90, target: elPan }, 5, elPan);
+  ok(elPan.amG.size === 1 && !elPan.amG.has(2) && gcPan.sess.get(5)?.kind === 16, "PAN-only node rejects 2nd pointer without leaking capture");
 });
 test("wave26d: form input_type/return_key/focused props, IME composition guard, and AM_EV_LIFECYCLE singleton", async () => {
   // 1. Codec & protocol validation for props 30..32 and event 19

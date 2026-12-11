@@ -1,7 +1,7 @@
 import { packVel, capUtf8, cl } from "./am_web_codec.mjs";
 const TAP = 2, LONG = 3, TEXT = 4, TOGGLE = 5, PINCH = 15, PAN = 16, DTAP = 17;
 export const touchActionFor = (pinch, pan) => (pan ? "none" : "pan-y");
-export class ActivationPermit { #l = true; tryConsume() { const o = this.#l; this.#l = false; return o; } revoke() { this.#l = false; } }
+export class ActivationPermit { #l = 1; tryConsume() { return !!(this.#l && !(this.#l = 0)); } revoke() { this.#l = 0; } }
 export const issuePermit = (ev, nav = globalThis.navigator) =>
 (ev?.isTrusted === true && /^(click|pointerup|touchend|keydown)$/.test(ev.type) && ev.eventPhase !== 0 && nav?.userActivation?.isActive !== false ? new ActivationPermit() : null);
 export const EMPTY_LEDGER = Object.freeze([]);
@@ -48,7 +48,7 @@ if (b[PINCH] && !el.amP) { el.amP = 1; on("touchmove", (e) => this.touch(e, id),
 if (el.amG) return;
 el.amG = new Map();
 for (const p of "click,pointerdown:down,pointermove:move,pointerup:up,pointercancel:cancel,lostpointercapture:cancel,touchstart:touch,touchend:touch,touchcancel:touch,change,input".split(",")) { const [t, f = t] = p.split(":"); on(t, (e) => this[f](e, id, el), true); }
-for (const s of ["start", "end"]) on("composition" + s, (e) => { if (!(el.amIme = s === "start" ? 1 : 0)) this.input(e, id, el); }, true);
+for (const s of [0, 1]) on("composition" + (s ? "start" : "end"), (e) => { if (!(el.amIme = s)) this.input(e, id, el); }, true);
 }
 rec(kind, id, a) { return { kind, target: id, handler: this.h.bound(id, kind), arg0: 0, arg1: 0, arg2: 0, arg3: this.h.epoch(), arg4: 0, aux: 0, ...a }; }
 click(e, id) {
@@ -110,7 +110,7 @@ if (this.lpE !== e) { this.clr(this.lp); this.lp = 0; }
 if (h.bound(id, LONG) && !this.lp) { this.lpE = e; this.lp = this.t.setTimeout(() => { this.lp = 0; this.kd(); if (h.epoch() === ep && h.bound(id, LONG)) h.emitDirect(this.rec(LONG, id), null); }, 500); }
 if (!h.bound(id, PAN)) return;
 const g = el.amG, had = g.has(pid);
-if (!had && g.size > 1) return;
+if (!had && g.size > (h.bound(id, PINCH) ? 1 : 0)) return;
 el.setPointerCapture?.(pid); g.set(pid, pt(e)); this.els.add(el);
 if (had) return;
 const pts = [...g.values()];
@@ -147,14 +147,13 @@ s.k = cl(s.k * Math.exp(-e.deltaY / 100), 1 / 16, 16); this.step(id, at(50 * s.k
 this.clr(s.timer); s.timer = this.t.setTimeout(() => { if (this.sess.get(id) === s) this.end(id, 2); }, 150);
 }
 drop(id, el) {
- for (const m of [this.taps, this.sess]) { const x = m.get(id); if (x) { this.clr(x.timer); m.delete(id); if (m === this.sess) this.h.gesture?.(id, x.kind, false); } }
- if (this.tp?.id === id) this.tp = 0; if (el) { el.amG?.clear(); this.els.delete(el); }
+for (const m of [this.taps, this.sess]) { const x = m.get(id); if (x) { this.clr(x.timer); m.delete(id); if (m === this.sess) this.h.gesture?.(id, x.kind, false); } }
+if (this.tp?.id === id) this.tp = 0; if (el) { el.amG?.clear(); this.els.delete(el); }
 }
 reset(d) {
-for (const p of [...this.taps.values(), ...this.sess.values()]) this.clr(p.timer);
+for (const m of [this.taps, this.sess]) { for (const p of m.values()) this.clr(p.timer); m.clear(); }
 for (const el of this.els) el.amG.clear();
-this.clr(this.lp); this.lp = this.lpE = this.tp = 0;
-this.taps.clear(); this.sess.clear(); this.els.clear();
+this.clr(this.lp); this.lp = this.lpE = this.tp = 0; this.els.clear();
 if (d) { this.g = 0; this.h.mount?.removeEventListener?.("click", this.gc, true); this.h.mount?.removeEventListener?.("pointerdown", this.gp, true); }
 }
 }
