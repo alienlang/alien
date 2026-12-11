@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4206,46 +4206,62 @@ function xaAirWproofRoleInsts(insts: unknown, i: bigint, n: bigint, names: unkno
     return mask;
   } else {
     const ins = al_vec_ref(insts, i);
-    const op0 = xaAirInstOp(ins);
+    const isv = vecp(ins);
+    const op0 = (al_truthy(isv) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
     const op = (stringp(op0) ? op0 : al_str(op0));
-    const args = xaAirInstArgs(ins);
-    const isDir = (al_equal(op, "call") || al_equal(op, "call.u"));
-    const cn = (al_truthy(isDir) ? xaAirVCalleeName(args) : null);
-    const isClo = al_equal(op, "call.clo");
-    const m1 = (
-      ((!((mask & 1n) === 0n)) || al_truthy(isClo) || (stringp(cn) && al_truthy(xaSbHasP(cn, names))))
-        ? (mask | 1n)
-        : mask
-    );
-    const m2 = (
-      ((!((m1 & 2n) === 0n)) ||
-        al_equal(op, "h.num.eq") ||
-        al_equal(op, "h.vec.new") ||
-        (al_equal(op, "call.rt") &&
+    const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
+    if ((c0 === 99n)) {
+      const args = (al_truthy(isv) ? al_vec_ref(ins, 3n) : xaAirInstArgs(ins));
+      const isDir = (al_equal(op, "call") || al_equal(op, "call.u"));
+      const isClo = (al_bool((!al_truthy(isDir))) && al_equal(op, "call.clo"));
+      const cn = (al_truthy(isDir) ? xaAirVCalleeName(args) : null);
+      const m1 = (
+        ((!((mask & 1n) === 0n)) || al_truthy(isClo) || (stringp(cn) && al_truthy(xaSbHasP(cn, names))))
+          ? (mask | 1n)
+          : mask
+      );
+      const m2 = (
+        (((m1 & 2n) === 0n) &&
+          (!al_truthy(isDir)) &&
+          (!al_truthy(isClo)) &&
+          al_equal(op, "call.rt") &&
           pairp(args) &&
           al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
-          al_truthy(xaAirWproofMakeRtP(al_str(xaAirVOpArg1(head(args)))))))
-        ? (m1 | 2n)
-        : m1
-    );
-    const m3 = (
-      (al_truthy(hasSt) &&
-        ((m2 & 4n) === 0n) &&
-        (al_equal(op, "l.tag") ||
-          al_equal(op, "h.is") ||
-          al_equal(op, "l.eq") ||
-          al_equal(op, "h.fx.eq") ||
-          al_equal(op, "h.eq") ||
-          al_equal(op, "h.vec.new")))
-        ? (m2 | 4n)
-        : m2
-    );
-    const m4 = (
-      (al_truthy(hasSt) && ((m3 & 8n) === 0n) && (al_truthy(isClo) || (stringp(cn) && sfsM.has(cn))))
-        ? (m3 | 8n)
-        : m3
-    );
-    return xaAirWproofRoleInsts(insts, al_wrap((i + 1n)), n, names, sfsM, hasSt, m4);
+          al_truthy(xaAirWproofMakeRtP(al_str(xaAirVOpArg1(head(args))))))
+          ? (m1 | 2n)
+          : m1
+      );
+      const m4 = (
+        (al_truthy(hasSt) && ((m2 & 8n) === 0n) && (al_truthy(isClo) || (stringp(cn) && sfsM.has(cn))))
+          ? (m2 | 8n)
+          : m2
+      );
+      return xaAirWproofRoleInsts(insts, al_wrap((i + 1n)), n, names, sfsM, hasSt, m4);
+    } else if ((c0 === 104n)) {
+      const m2 = (
+        (((mask & 2n) === 0n) && (al_equal(op, "h.num.eq") || al_equal(op, "h.vec.new")))
+          ? (mask | 2n)
+          : mask
+      );
+      const m3 = (
+        (al_truthy(hasSt) &&
+          ((m2 & 4n) === 0n) &&
+          (al_equal(op, "h.is") ||
+            al_equal(op, "h.fx.eq") ||
+            al_equal(op, "h.eq") ||
+            al_equal(op, "h.vec.new")))
+          ? (m2 | 4n)
+          : m2
+      );
+      return xaAirWproofRoleInsts(insts, al_wrap((i + 1n)), n, names, sfsM, hasSt, m3);
+    } else if ((al_truthy(hasSt) &&
+      (c0 === 108n) &&
+      ((mask & 4n) === 0n) &&
+      (al_equal(op, "l.tag") || al_equal(op, "l.eq")))) {
+      return xaAirWproofRoleInsts(insts, al_wrap((i + 1n)), n, names, sfsM, hasSt, (mask | 4n));
+    } else {
+      return xaAirWproofRoleInsts(insts, al_wrap((i + 1n)), n, names, sfsM, hasSt, mask);
+    }
   }
 }
 
@@ -4432,6 +4448,74 @@ export function xaAirWproofSlKeys(sl: unknown, m: ReadonlyMap<unknown, unknown>)
     return m;
   } else {
     return xaAirWproofSlKeys(tail(sl), mapPut(m, head(head(sl)), true));
+  }
+}
+
+/**
+ * Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+ * `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+ */
+// local
+/** @unique loads: !i64-vec, bkts: !vec */
+function xaAirWproofLptPack(fns: unknown, nw: bigint, i: bigint, bi: bigint, bv: bigint, dk: unknown, loads: bigint[], bkts: readonly unknown[]): unknown {
+  if ((fns === null)) {
+    return xaAirWproofLptWrap(bkts, 0n, nw, dk, null);
+  } else if ((i < nw)) {
+    const v = al_vec_ref(loads, i);
+    if ((v < bv)) {
+      return xaAirWproofLptPack(fns, nw, al_wrap((i + 1n)), i, v, dk, loads, bkts);
+    } else {
+      return xaAirWproofLptPack(fns, nw, al_wrap((i + 1n)), bi, bv, dk, loads, bkts);
+    }
+  } else {
+    const fn = head(fns);
+    const w = al_wrap((al_len(xaAirFnBlocks(fn)) + 1n));
+    const loads1: bigint[] = i64VecSet(loads, bi, al_wrap((al_vec_ref(loads, bi) + w))); // !unique
+    const bkts1: readonly unknown[] = vecSet(bkts, bi, cons(fn, al_vec_ref(bkts, bi))); // !unique
+    const rest = tail(fns);
+    if ((rest === null)) {
+      return xaAirWproofLptWrap(bkts1, 0n, nw, dk, null);
+    } else {
+      return xaAirWproofLptPack(rest, nw, 1n, 0n, al_vec_ref(loads1, 0n), dk, loads1, bkts1);
+    }
+  }
+}
+
+/** Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs. */
+// local
+function xaAirWproofLptWrap(bkts: unknown, i: bigint, nw: bigint, dk: unknown, acc: unknown): unknown {
+  if ((i >= nw)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = al_vec_ref(bkts, i);
+    return xaAirWproofLptWrap(bkts, al_wrap((i + 1n)), nw, dk, ((b === null) ? acc : cons(cons(b, dk), acc)));
+  }
+}
+
+/** Insert finalized function lists from worker result vector `res[i..n)` into map `acc`. */
+// local
+function xaAirWproofMergeMapRes(res: unknown, i: bigint, n: bigint, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirWproofMergeMapRes(res, al_wrap((i + 1n)), n, xaAirWproofFnMapAdd(al_vec_ref(res, i), acc));
+  }
+}
+
+/** Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert). */
+export function xaAirWproofFinalHMap(fns: unknown, dk: unknown, acc: unknown): unknown {
+  const n = xaListLen(fns);
+  if ((n < 24n)) {
+    return xaAirWproofFnMapAdd(xaAirWproofFinalLoop(fns, dk, null), acc);
+  } else {
+    const nw = ((n >= 128n) ? 16n : 8n);
+    const tasks = xaAirWproofLptPack(fns, nw, 1n, 0n, 0n, dk, new Array(al_idx(nw)).fill(0n), (
+      (nw === 16n)
+        ? [null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null]
+        : [null, null, null, null, null, null, null, null]
+    ));
+    const res = pmapVec(xaAirWproofFinalChunk, tasks);
+    return xaAirWproofMergeMapRes(res, 0n, al_len(res), acc);
   }
 }
 

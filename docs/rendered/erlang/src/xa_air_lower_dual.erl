@@ -1,6 +1,547 @@
-% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 232 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_cw_wname/2, xa_air_w13b_cw_workers/7, xa_air_w13b_mark_worker_sig/2, xa_air_w13b_def_attrs/3, xa_air_w13b_cw_sigs/3, xa_air_w13b_n_nils/2, xa_air_w13b_cw_stub/1, xa_air_w13b_cw_rename_defs/3, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs_opts/3, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_l_dual_fp_cap/1, xa_air_l_dual_t1_cap/1, xa_air_l_cw_setq_map/3, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_dual_demote_t2_tails/3, xa_air_l_dual_demote_t2_loop/4, xa_air_l_dual_has_other_key_p/2, xa_air_l_dual_count_f64/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_conv_atom_p/2, xa_air_int_conv_has_p/2, xa_air_int_a64_p/1, xa_air_int_win64_p/1, xa_air_int_has_simd_p/1, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_fp_v2_count/1, xa_air_int_arg_entries/6, xa_air_int_arg_entries_v2/9, xa_air_int_ret_entries_ex/7, xa_air_int_ret_entries/5, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_ret_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_desc_rows/4, xa_air_dual_fnv32/4, xa_air_dual_hex8/3, xa_air_dual_dropped_guards/1, xa_air_dual_attr_wsym/1, xa_air_dual_worker_sym/5, xa_air_dual_abi_desc_records/3, xa_air_dual_abi_desc_extract/2, xa_air_dual_abi_desc/4, xa_air_w13b_mget/2, xa_air_w13b_fn_esc_attr_p/1, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_mod/3, xa_air_w13b_param_only_unbox_p/5, xa_air_w13b_insts_only_unbox_p/5, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ops_has_var_p/2, xa_air_w13b_param_f64_fact_p/1, xa_air_w13b_pick_f64_promos/7, xa_air_w13b_ret_counts/3, xa_air_w13b_ends_with_p/2, xa_air_w13b_worker_kind/1, xa_air_w13b_facts_fix_p/1, xa_air_w13b_i64_op_p/1, xa_air_w13b_proven_i64_set/1, xa_air_w13b_proven_i64_params/2, xa_air_w13b_proven_i64_blks/4, xa_air_w13b_proven_i64_insts/4, xa_air_w13b_ret_lanes_proven_p/2, xa_air_w13b_ret_blks_proven_p/5, xa_air_w13b_ret_ops_proven_p/3, xa_air_w13b_classify_fns/6, xa_air_w13b_rmv_fix/3, xa_air_w13b_rmv_pass/5, xa_air_w13b_rmv_check_edges/4, xa_air_w13b_rewrite_params/4, xa_air_w13b_subst_flat_ops/3, xa_air_w13b_subst_ops/3, xa_air_w13b_promo_name_set/3, xa_air_w13b_collect_unbox_sub/5, xa_air_w13b_collect_unbox_insts/5, xa_air_w13b_put_attr/4, xa_air_w13b_drop_attr/3, xa_air_w13b_drop_flag/3, xa_air_w13b_any_tagged_p/1, xa_air_w13b_add_flag/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_verify_abi_fns/2, xa_air_w13b_verify_abi_blks/4, xa_air_w13b_verify_abi_insts/4, xa_air_w13b_reps_eq_p/2, xa_air_w13b_verify_abi_site/4, xa_air_w13b_fresh_unbox/2, xa_air_w13b_unbox_call_args/8, xa_air_w13b_rw_insts/10, xa_air_w13b_vec_to_list/4, xa_air_w13b_rw_blks/11, xa_air_w13b_build_abi_map/4, xa_air_w13b_rw_fns/5, xa_air_w13b_promote_mod/2, xa_air_w13b_audit_sink_fn/1, xa_air_w13b_param_name_set/2, xa_air_w13b_audit_sink_blks/4, xa_air_w13b_audit_sink_insts/4, xa_air_w13b_audit_sink_list/3, xa_air_opt_licm_facts_at_pre_p/8, xa_air_opt_licm_vsum_fn/1, xa_air_opt_loop_hoisted_len_p/5]).
+-export([xa_air_l_cw_let_split/3, xa_air_l_cw_cond_default_p/3, xa_air_l_cw_fix_loop/6, xa_air_l_cwh_solve_fast/5, xa_air_l_rcc_filter_defs/3, xa_air_l_rcc_attach_direct/4, xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_cw_wname/2, xa_air_w13b_cw_workers/7, xa_air_w13b_mark_worker_sig/2, xa_air_w13b_def_attrs/3, xa_air_w13b_cw_sigs/3, xa_air_w13b_n_nils/2, xa_air_w13b_cw_stub/1, xa_air_w13b_cw_rename_defs/3, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs_opts/3, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_l_dual_fp_cap/1, xa_air_l_dual_t1_cap/1, xa_air_l_cw_setq_map/3, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_dual_demote_t2_tails/3, xa_air_l_dual_demote_t2_loop/4, xa_air_l_dual_has_other_key_p/2, xa_air_l_dual_count_f64/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_conv_atom_p/2, xa_air_int_conv_has_p/2, xa_air_int_a64_p/1, xa_air_int_win64_p/1, xa_air_int_has_simd_p/1, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_fp_v2_count/1, xa_air_int_arg_entries/6, xa_air_int_arg_entries_v2/9, xa_air_int_ret_entries_ex/7, xa_air_int_ret_entries/5, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_ret_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_desc_rows/4, xa_air_dual_fnv32/4, xa_air_dual_hex8/3, xa_air_dual_dropped_guards/1, xa_air_dual_attr_wsym/1, xa_air_dual_worker_sym/5, xa_air_dual_abi_desc_records/3, xa_air_dual_abi_desc_extract/2, xa_air_dual_abi_desc/4, xa_air_w13b_mget/2, xa_air_w13b_fn_esc_attr_p/1, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_mod/3, xa_air_w13b_param_only_unbox_p/5, xa_air_w13b_insts_only_unbox_p/5, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ops_has_var_p/2, xa_air_w13b_param_f64_fact_p/1, xa_air_w13b_pick_f64_promos/7, xa_air_w13b_ret_counts/3, xa_air_w13b_ends_with_p/2, xa_air_w13b_worker_kind/1, xa_air_w13b_facts_fix_p/1, xa_air_w13b_i64_op_p/1, xa_air_w13b_proven_i64_set/1, xa_air_w13b_proven_i64_params/2, xa_air_w13b_proven_i64_blks/4, xa_air_w13b_proven_i64_insts/4, xa_air_w13b_ret_lanes_proven_p/2, xa_air_w13b_ret_blks_proven_p/5, xa_air_w13b_ret_ops_proven_p/3, xa_air_w13b_classify_fns/6, xa_air_w13b_rmv_fix/3, xa_air_w13b_rmv_pass/5, xa_air_w13b_rmv_check_edges/4, xa_air_w13b_rewrite_params/4, xa_air_w13b_subst_flat_ops/3, xa_air_w13b_subst_ops/3, xa_air_w13b_promo_name_set/3, xa_air_w13b_collect_unbox_sub/5, xa_air_w13b_collect_unbox_insts/5, xa_air_w13b_put_attr/4, xa_air_w13b_drop_attr/3, xa_air_w13b_drop_flag/3, xa_air_w13b_any_tagged_p/1, xa_air_w13b_add_flag/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_verify_abi_fns/2, xa_air_w13b_verify_abi_blks/4, xa_air_w13b_verify_abi_insts/4, xa_air_w13b_reps_eq_p/2, xa_air_w13b_verify_abi_site/4, xa_air_w13b_fresh_unbox/2, xa_air_w13b_unbox_call_args/8, xa_air_w13b_rw_insts/10, xa_air_w13b_vec_to_list/4, xa_air_w13b_rw_blks/11, xa_air_w13b_build_abi_map/4, xa_air_w13b_rw_fns/5, xa_air_w13b_promote_mod/2, xa_air_w13b_audit_sink_fn/1, xa_air_w13b_param_name_set/2, xa_air_w13b_audit_sink_blks/4, xa_air_w13b_audit_sink_insts/4, xa_air_w13b_audit_sink_list/3, xa_air_opt_licm_facts_at_pre_p/8, xa_air_opt_licm_vsum_fn/1, xa_air_opt_loop_hoisted_len_p/5]).
+
+%% Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
+xa_air_l_cw_let_split(Bs, Nacc, Racc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> al_cons(lists:reverse(Nacc), lists:reverse(Racc));
+        false -> case (not (is_list(Bs) andalso Bs =/= [])) of
+            true -> bad;
+            false -> P = xa_air_l_let_bind_name(al_car(Bs)),
+            case (P =:= nil orelse P =:= []) of
+                true -> bad;
+                false -> xa_air_l_cw_let_split(al_cdr(Bs), al_cons(al_car(P), Nacc), al_cons(al_nth(1, P), Racc))
+            end
+        end
+    end.
+
+%% Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`) against symbol-keyed local scope `vm`.
+xa_air_l_cw_cond_default_p(Tst, Vm, FnSigs) ->
+    case (Tst =:= true) of
+        true -> ((not maps:is_key(true, Vm)) andalso (not al_truthy(xa_sb_has_p("t", FnSigs))));
+        false -> case (Tst =:= 'else') of
+            true -> ((not maps:is_key('else', Vm)) andalso (not al_truthy(xa_sb_has_p("else", FnSigs))));
+            false -> case (Tst =:= otherwise) of
+                true -> ((not maps:is_key(otherwise, Vm)) andalso (not al_truthy(xa_sb_has_p("otherwise", FnSigs))));
+                false -> nil
+            end
+        end
+    end.
+
+%% Filter caller list `ks` to names present in `dm` so non-`dm` callers recorded by `xa-air-l-cwh-walk-ext` never enter `xa-air-l-cw-fix-loop`.
+% local
+xa_air_l_cwh_only_dm(Ks, Dm, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_l_cwh_only_dm(
+                al_cdr(Ks),
+                Dm,
+                case al_truthy(xa_sb_has_p(al_car(Ks), Dm)) of
+                    true -> al_cons(al_car(Ks), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
+xa_air_l_cw_fix_loop(Q, Qs, Dm, Ctx, Fuel, Logs) ->
+    case (Q =:= nil orelse Q =:= []) of
+        true -> al_cons(Ctx, Logs);
+        false -> case (Fuel =< 0) of
+            true -> [xa_air_l_cw_ctx_set(Ctx, 4, xa_air_l_cw_none_kinds(maps:keys(al_at(Ctx, 4)), al_at(Ctx, 4)))];
+            false -> Nm = al_car(Q),
+            Qs1 = maps:remove(Nm, Qs),
+            De = xa_sb_get_val(Nm, Dm),
+            case (De =:= nil orelse De =:= []) of
+                true -> xa_air_l_cw_fix_loop(al_cdr(Q), Qs1, Dm, Ctx, Fuel, Logs);
+                false ->
+                    R = xa_air_l_cw_walk_def_sq(
+                        al_car(De),
+                        al_cdr(De),
+                        xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(Ctx, 6, Nm), 7, [log])
+                    ),
+                    Ctx1 = xa_air_l_cw_ctx_set(al_cdr(R), 7, nil),
+                    Nlogs = xa_sb_put(Nm, al_cons(al_car(R), lists:reverse(al_cdr(al_at(al_cdr(R), 7)))), Logs),
+                    Old = xa_sb_get_val(Nm, al_at(Ctx1, 4)),
+                    Nk = xa_air_l_cw_join(Old, al_car(R)),
+                    case (Nk =:= Old) of
+                        true -> xa_air_l_cw_fix_loop(al_cdr(Q), Qs1, Dm, Ctx1, al_wrap((Fuel - 1)), Nlogs);
+                        false ->
+                            Ctx2 = xa_air_l_cw_ctx_set(Ctx1, 4, xa_sb_put(Nm, Nk, al_at(Ctx1, 4))),
+                            Cs = xa_sb_get_val(Nm, al_at(Ctx2, 5)),
+                            Ks = case (Cs =:= nil orelse Cs =:= []) of
+                                true -> nil;
+                                false -> xa_air_l_cwh_only_dm(maps:keys(Cs), Dm, nil)
+                            end,
+                            Eq1 = xa_air_l_cw_enqueue(
+                                case (al_truthy(xa_sb_has_p(Nm, Cs)) andalso
+                                    (not al_truthy(xa_air_l_cw_mv_p(Nk))) andalso
+                                    al_truthy(xa_air_l_cw_tail_self_p(Nm, al_nth(4, al_car(De))))) of
+                                    true -> xa_air_l_cw_drop_name(Ks, Nm, nil);
+                                    false -> Ks
+                                end,
+                                al_cdr(Q),
+                                Qs1
+                            ),
+                            xa_air_l_cw_fix_loop(al_car(Eq1), al_cdr(Eq1), Dm, Ctx2, al_wrap((Fuel - 1)), Nlogs)
+                    end
+            end
+        end
+    end.
+
+%% Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
+%% caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
+% local
+% !unique: Em: !map, Dups: !map
+% -spec xa_air_l_cwh_ext_defs(any(), any(), any(), map(), map(), any()) -> any().
+xa_air_l_cwh_ext_defs(Defs, Sqs, Dm, Em, Dups, Ord) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(Em, lists:reverse(Ord));
+        false ->
+            D = al_car(Defs),
+            Sq = al_car(Sqs),
+            Nm = al_nth(0, D),
+            case ((not is_list(Nm)) orelse al_truthy(xa_sb_has_p(Nm, Dm)) orelse maps:is_key(Nm, Dups)) of
+                true -> xa_air_l_cwh_ext_defs(al_cdr(Defs), al_cdr(Sqs), Dm, Em, Dups, Ord);
+                false -> case maps:is_key(Nm, Em) of
+                    true -> xa_air_l_cwh_ext_defs(
+                        al_cdr(Defs),
+                        al_cdr(Sqs),
+                        Dm,
+                        maps:remove(Nm, Em),
+                        al_put(Dups, Nm, true),
+                        Ord
+                    );
+                    false -> xa_air_l_cwh_ext_defs(
+                        al_cdr(Defs),
+                        al_cdr(Sqs),
+                        Dm,
+                        al_put(Em, Nm, al_cons(D, Sq)),
+                        Dups,
+                        al_cons(Nm, Ord)
+                    )
+                end
+            end
+    end.
+
+%% Walk non-`dm` definitions `names` once with logging enabled (`cur-fn` set when `rec-callers` is true so `dm` callees
+%% record their non-`dm` callers), returning `(ctx . ext-logs)`.
+% local
+xa_air_l_cwh_walk_ext(Names, ExtDm, Ctx, ExtLogs, RecCallers) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Ctx, ExtLogs);
+        false ->
+            Nm = al_car(Names),
+            De = xa_sb_get_val(Nm, ExtDm),
+            case (De =:= nil orelse De =:= []) of
+                true -> xa_air_l_cwh_walk_ext(al_cdr(Names), ExtDm, Ctx, ExtLogs, RecCallers);
+                false ->
+                    C0 = xa_air_l_cw_ctx_set(
+                        xa_air_l_cw_ctx_set(
+                            Ctx,
+                            6,
+                            case al_truthy(RecCallers) of
+                                true -> Nm;
+                                false -> nil
+                            end
+                        ),
+                        7,
+                        [log]
+                    ),
+                    R = xa_air_l_cw_walk_def_sq(al_car(De), al_cdr(De), C0),
+                    Ctx1 = xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(al_cdr(R), 7, nil), 6, nil),
+                    Nlogs = xa_sb_put(Nm, al_cons(al_car(R), lists:reverse(al_cdr(al_at(al_cdr(R), 7)))), ExtLogs),
+                    xa_air_l_cwh_walk_ext(al_cdr(Names), ExtDm, Ctx1, Nlogs, RecCallers)
+            end
+    end.
+
+%% Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
+%% `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
+% local
+xa_air_l_cw_scan_logged2(Defs, Sqs, Dm, ExtDm, Logs, ExtLogs, Ctx, Bks) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(Ctx, Bks);
+        false ->
+            D = al_car(Defs),
+            Nm = al_nth(0, D),
+            Lg = case is_list(Nm) of
+                true -> xa_sb_get_val(Nm, Logs);
+                false -> nil
+            end,
+            De = case (Lg =:= nil orelse Lg =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Nm, Dm)
+            end,
+            Elg = case ((is_list(De) andalso De =/= []) andalso (al_car(De) =:= D)) of
+                true -> nil;
+                false -> case is_list(Nm) of
+                    true -> xa_sb_get_val(Nm, ExtLogs);
+                    false -> nil
+                end
+            end,
+            Ede = case (Elg =:= nil orelse Elg =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Nm, ExtDm)
+            end,
+            R = case ((is_list(De) andalso De =/= []) andalso (al_car(De) =:= D)) of
+                true -> al_cons(al_car(Lg), xa_air_l_cw_replay(al_cdr(Lg), Ctx));
+                false -> case ((is_list(Ede) andalso Ede =/= []) andalso (al_car(Ede) =:= D)) of
+                    true -> al_cons(al_car(Elg), xa_air_l_cw_replay(al_cdr(Elg), Ctx));
+                    false -> xa_air_l_cw_walk_def_sq(D, al_car(Sqs), Ctx)
+                end
+            end,
+            xa_air_l_cw_scan_logged2(
+                al_cdr(Defs),
+                al_cdr(Sqs),
+                Dm,
+                ExtDm,
+                Logs,
+                ExtLogs,
+                al_cdr(R),
+                case is_list(Nm) of
+                    true -> xa_sb_put(Nm, al_car(R), Bks);
+                    false -> Bks
+                end
+            )
+    end.
+
+%% Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
+% local
+% !unique: Seen: !map
+% -spec xa_air_l_cwh_aff_bfs(any(), any(), any(), any(), map(), any()) -> any().
+xa_air_l_cwh_aff_bfs(Wl, Q, Callers, Dm, Seen, Acc) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> case (Q =:= nil orelse Q =:= []) of
+            true -> al_cons(Acc, Seen);
+            false -> xa_air_l_cwh_aff_bfs(lists:reverse(Q), nil, Callers, Dm, Seen, Acc)
+        end;
+        false -> Cs = xa_sb_get_val(al_car(Wl), Callers),
+        Ks = case (Cs =:= nil orelse Cs =:= []) of
+            true -> nil;
+            false -> maps:keys(Cs)
+        end,
+        xa_air_l_cwh_aff_bfs_add(Ks, al_cdr(Wl), Q, Callers, Dm, Seen, Acc)
+    end.
+
+%% Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
+% local
+% !unique: Seen: !map
+% -spec xa_air_l_cwh_aff_bfs_add(any(), any(), any(), any(), any(), map(), any()) -> any().
+xa_air_l_cwh_aff_bfs_add(Ks, Wl, Q, Callers, Dm, Seen, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> xa_air_l_cwh_aff_bfs(Wl, Q, Callers, Dm, Seen, Acc);
+        false ->
+            C = al_car(Ks),
+            case (al_truthy(xa_sb_has_p(C, Dm)) andalso (not maps:is_key(C, Seen))) of
+                true ->
+                    xa_air_l_cwh_aff_bfs_add(
+                        al_cdr(Ks),
+                        Wl,
+                        al_cons(C, Q),
+                        Callers,
+                        Dm,
+                        al_put(Seen, C, true),
+                        al_cons(C, Acc)
+                    );
+                false -> xa_air_l_cwh_aff_bfs_add(al_cdr(Ks), Wl, Q, Callers, Dm, Seen, Acc)
+            end
+    end.
+
+%% Seed backward BFS with hypothesis targets in `dm`.
+% local
+% !unique: Seen: !map
+% -spec xa_air_l_cwh_aff_seed(any(), any(), any(), any(), map()) -> any().
+xa_air_l_cwh_aff_seed(Ks, Callers, Dm, Wl, Seen) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> xa_air_l_cwh_aff_bfs(Wl, nil, Callers, Dm, Seen, Wl);
+        false ->
+            Nm = al_car(Ks),
+            case (al_truthy(xa_sb_has_p(Nm, Dm)) andalso (not maps:is_key(Nm, Seen))) of
+                true -> xa_air_l_cwh_aff_seed(al_cdr(Ks), Callers, Dm, al_cons(Nm, Wl), al_put(Seen, Nm, true));
+                false -> xa_air_l_cwh_aff_seed(al_cdr(Ks), Callers, Dm, Wl, Seen)
+            end
+    end.
+
+%% Reset return kinds of affected `dm` names `xs` to `'bot`.
+% local
+xa_air_l_cwh_reset_rk(Xs, Rk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Rk;
+        false -> xa_air_l_cwh_reset_rk(al_cdr(Xs), xa_sb_put(al_car(Xs), bot, Rk))
+    end.
+
+%% Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
+% local
+xa_air_l_cwh_mark_ext(Ks, ExtDm, Dirty, Ord) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Dirty, Ord);
+        false ->
+            Nm = al_car(Ks),
+            case (al_truthy(xa_sb_has_p(Nm, ExtDm)) andalso (not maps:is_key(Nm, Dirty))) of
+                true -> xa_air_l_cwh_mark_ext(al_cdr(Ks), ExtDm, al_put(Dirty, Nm, true), al_cons(Nm, Ord));
+                false -> xa_air_l_cwh_mark_ext(al_cdr(Ks), ExtDm, Dirty, Ord)
+            end
+    end.
+
+%% Mark every `ext-dm` direct caller of an `aff` function whose inferred return kind changed between `rk0` and `rk1`.
+% local
+xa_air_l_cwh_dirty_ext_callers(Aff, Rk0, Rk1, Callers0, ExtDm, Dirty, Ord) ->
+    case (Aff =:= nil orelse Aff =:= []) of
+        true -> Ord;
+        false ->
+            Nm = al_car(Aff),
+            case (xa_sb_get_val(Nm, Rk1) =:= xa_sb_get_val(Nm, Rk0)) of
+                true -> xa_air_l_cwh_dirty_ext_callers(al_cdr(Aff), Rk0, Rk1, Callers0, ExtDm, Dirty, Ord);
+                false ->
+                    Cs = xa_sb_get_val(Nm, Callers0),
+                    R = case (Cs =:= nil orelse Cs =:= []) of
+                        true -> al_cons(Dirty, Ord);
+                        false -> xa_air_l_cwh_mark_ext(maps:keys(Cs), ExtDm, Dirty, Ord)
+                    end,
+                    xa_air_l_cwh_dirty_ext_callers(al_cdr(Aff), Rk0, Rk1, Callers0, ExtDm, al_car(R), al_cdr(R))
+            end
+    end.
+
+%% Base closed-world walk caching both `dm` logs and non-`dm` (`ext-dm`) logs + callers for incremental rounds.
+% local
+xa_air_l_cwh_pass_raw(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig) ->
+    Dm = al_car(Ir),
+    Names = al_cdr(Ir),
+    ExtDm = al_car(Ext),
+    ExtOrd = al_cdr(Ext),
+    Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
+    Eh = al_cons(Elig, #{}),
+    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}, Eh, #{}, #{}]),
+    Fx = xa_air_l_cw_fix(Names, Bottoms, Dm, Ctx0, al_wrap((al_wrap((8 * xa_list_len(Names))) + 64)), #{}),
+    Ctx1 = al_car(Fx),
+    Logs0 = al_cdr(Fx),
+    case (Logs0 =:= nil orelse Logs0 =:= []) of
+        true ->
+            Sctx = al_vec([
+                Cands,
+                FnSigs,
+                xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                #{},
+                al_at(Ctx1, 4),
+                #{},
+                nil,
+                nil,
+                al_at(Ctx1, 8),
+                al_at(Ctx1, 9),
+                Eh,
+                #{},
+                #{}
+            ]),
+            Sr = xa_air_l_cw_scan_defs(Defs, Sqs, Sctx, #{}),
+            [Sr, Ctx1, nil, nil];
+        false ->
+            Er = xa_air_l_cwh_walk_ext(ExtOrd, ExtDm, Ctx1, #{}, true),
+            Ctx2 = al_car(Er),
+            ExtLogs0 = al_cdr(Er),
+            Sctx_1 = al_vec([
+                Cands,
+                FnSigs,
+                xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                #{},
+                al_at(Ctx2, 4),
+                #{},
+                nil,
+                nil,
+                al_at(Ctx2, 8),
+                al_at(Ctx2, 9),
+                Eh,
+                #{},
+                #{}
+            ]),
+            Sr_1 = xa_air_l_cw_scan_logged2(Defs, Sqs, Dm, ExtDm, Logs0, ExtLogs0, Sctx_1, #{}),
+            [Sr_1, Ctx2, Logs0, ExtLogs0]
+    end.
+
+%% Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
+%% or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+% local
+xa_air_l_cwh_pass_inc(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig, Hyps, Base) ->
+    Logs0 = al_nth(2, Base),
+    case (Logs0 =:= nil orelse Logs0 =:= []) of
+        true -> xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps);
+        false ->
+            Dm = al_car(Ir),
+            Names = al_cdr(Ir),
+            ExtDm = al_car(Ext),
+            ExtLogs0 = al_nth(3, Base),
+            CtxB = al_nth(1, Base),
+            Rk0 = al_at(CtxB, 4),
+            Callers0 = al_at(CtxB, 5),
+            Bcache0 = al_at(CtxB, 8),
+            Rcache0 = al_at(CtxB, 9),
+            Aff = xa_air_l_cwh_aff_seed(maps:keys(Hyps), Callers0, Dm, nil, #{}),
+            AffList = al_car(Aff),
+            AffSet = al_cdr(Aff),
+            Eh = al_cons(Elig, Hyps),
+            D0 = xa_air_l_cwh_mark_ext(maps:keys(Hyps), ExtDm, #{}, nil),
+            case (AffList =:= nil orelse AffList =:= []) of
+                true ->
+                    C0 = al_vec([Cands, FnSigs, #{}, #{}, Rk0, #{}, nil, nil, Bcache0, Rcache0, Eh, #{}, #{}]),
+                    Er = case al_null(al_cdr(D0)) of
+                        true -> al_cons(C0, ExtLogs0);
+                        false -> xa_air_l_cwh_walk_ext(al_cdr(D0), ExtDm, C0, ExtLogs0, nil)
+                    end,
+                    C1 = al_car(Er),
+                    Sctx = al_vec([
+                        Cands,
+                        FnSigs,
+                        xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                        #{},
+                        Rk0,
+                        #{},
+                        nil,
+                        nil,
+                        al_at(C1, 8),
+                        al_at(C1, 9),
+                        Eh,
+                        #{},
+                        #{}
+                    ]),
+                    xa_air_l_cw_scan_logged2(Defs, Sqs, Dm, ExtDm, Logs0, al_cdr(Er), Sctx, #{});
+                false ->
+                    RkSeed = xa_air_l_cwh_reset_rk(AffList, Rk0),
+                    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, RkSeed, Callers0, nil, nil, Bcache0, Rcache0, Eh, #{}, #{}]),
+                    Fx = xa_air_l_cw_fix(AffList, AffSet, Dm, Ctx0, al_wrap((al_wrap((8 * xa_list_len(Names))) + 64)), Logs0),
+                    Ctx1 = al_car(Fx),
+                    Logs1 = al_cdr(Fx),
+                    case (Logs1 =:= nil orelse Logs1 =:= []) of
+                        true ->
+                            Sctx_1 = al_vec([
+                                Cands,
+                                FnSigs,
+                                xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                                #{},
+                                al_at(Ctx1, 4),
+                                #{},
+                                nil,
+                                nil,
+                                al_at(Ctx1, 8),
+                                al_at(Ctx1, 9),
+                                Eh,
+                                #{},
+                                #{}
+                            ]),
+                            xa_air_l_cw_scan_defs(Defs, Sqs, Sctx_1, #{});
+                        false ->
+                            Rk1 = al_at(Ctx1, 4),
+                            Dord = xa_air_l_cwh_dirty_ext_callers(AffList, Rk0, Rk1, Callers0, ExtDm, al_car(D0), al_cdr(D0)),
+                            Er_1 = case (Dord =:= nil orelse Dord =:= []) of
+                                true -> al_cons(Ctx1, ExtLogs0);
+                                false -> xa_air_l_cwh_walk_ext(Dord, ExtDm, Ctx1, ExtLogs0, nil)
+                            end,
+                            Ctx2 = al_car(Er_1),
+                            Sctx_2 = al_vec([
+                                Cands,
+                                FnSigs,
+                                xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                                #{},
+                                Rk1,
+                                #{},
+                                nil,
+                                nil,
+                                al_at(Ctx2, 8),
+                                al_at(Ctx2, 9),
+                                Eh,
+                                #{},
+                                #{}
+                            ]),
+                            xa_air_l_cw_scan_logged2(Defs, Sqs, Dm, ExtDm, Logs1, al_cdr(Er_1), Sctx_2, #{})
+                    end
+            end
+    end.
+
+%% Incremental hypothesis solver loop using cached `ext-dm` logs.
+% local
+xa_air_l_cwh_iter_fast(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig, Hyps, Sr0, B0, Round) ->
+    Sr = xa_air_l_cwh_pass_inc(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig, Hyps, B0),
+    Pr = xa_cwh_prune(maps:keys(Hyps), Hyps, al_at(al_car(Sr), 11), al_at(al_car(Sr), 3), nil),
+    case (not al_truthy(al_cdr(Pr))) of
+        true -> Sr;
+        false -> case ((Round >= 4) orelse (al_len(al_car(Pr)) =:= 0)) of
+            true -> Sr0;
+            false -> xa_air_l_cwh_iter_fast(
+                Defs,
+                Sqs,
+                Ir,
+                Ext,
+                Cands,
+                FnSigs,
+                Elig,
+                al_car(Pr),
+                Sr0,
+                B0,
+                al_wrap((Round + 1))
+            )
+        end
+    end.
+
+%% Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+xa_air_l_cwh_solve_fast(Defs, Sqs, Cands, FnSigs, Elig) ->
+    Ir = xa_air_l_cw_infer_defs(Defs, Sqs, #{}, nil),
+    Ext = xa_air_l_cwh_ext_defs(Defs, Sqs, al_car(Ir), #{}, #{}, nil),
+    B0 = xa_air_l_cwh_pass_raw(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig),
+    Sr0 = al_nth(0, B0),
+    Seeds = xa_cwh_seeds(Defs, Sqs, Elig, al_car(Sr0), #{}),
+    case (al_len(Seeds) =:= 0) of
+        true -> Sr0;
+        false -> xa_air_l_cwh_iter_fast(Defs, Sqs, Ir, Ext, Cands, FnSigs, Elig, Seeds, Sr0, B0, 0)
+    end.
+
+%% Filter `defs` to only definitions whose name is present in `pm`.
+xa_air_l_rcc_filter_defs(Defs, Pm, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Defs),
+            Nm = al_nth(0, D),
+            xa_air_l_rcc_filter_defs(
+                al_cdr(Defs),
+                Pm,
+                case (is_list(Nm) andalso al_truthy(xa_sb_has_p(Nm, Pm))) of
+                    true -> al_cons(D, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Attach `(ptys . rty)` to the signature of every function with a raw parameter or return using `fn-sigs` arities directly.
+xa_air_l_rcc_attach_direct(Names, Pm, Rset, FnSigs) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> FnSigs;
+        false ->
+            Nm = al_car(Names),
+            Sig = xa_sb_get_val(Nm, FnSigs),
+            case ((not (is_list(Sig) andalso Sig =/= [])) orelse (xa_list_len(Sig) < 5)) of
+                true -> xa_air_l_rcc_attach_direct(al_cdr(Names), Pm, Rset, FnSigs);
+                false ->
+                    Ptys0 = xa_sb_get_val(Nm, Pm),
+                    Ptys = case (Ptys0 =:= nil orelse Ptys0 =:= []) of
+                        true -> xa_air_l_n_vals(al_nth(0, Sig), nil);
+                        false -> Ptys0
+                    end,
+                    Rty = case al_truthy(xa_sb_has_p(Nm, Rset)) of
+                        true -> "f64";
+                        false -> "val"
+                    end,
+                    xa_air_l_rcc_attach_direct(
+                        al_cdr(Names),
+                        Pm,
+                        Rset,
+                        xa_sb_put(
+                            Nm,
+                            [al_nth(0, Sig), al_nth(1, Sig), al_nth(2, Sig), al_nth(3, Sig), al_nth(4, Sig), al_cons(Ptys, Rty)],
+                            FnSigs
+                        )
+                    )
+            end
+    end.
 
 %% True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
 %% the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.

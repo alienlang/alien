@@ -3621,15 +3621,33 @@ xa_air_h2l_check_known_p(Kind, XOp, Kmap) ->
 
 %% Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
-    Dsts = xa_air_inst_dsts(Ins),
-    Op0 = xa_air_inst_op(Ins),
+    Isv = (is_tuple(Ins) andalso element(1, Ins) =:= al_vec),
+    Dsts = case al_truthy(Isv) of
+        true -> al_at(Ins, 1);
+        false -> xa_air_inst_dsts(Ins)
+    end,
+    Op0 = case al_truthy(Isv) of
+        true -> al_at(Ins, 2);
+        false -> xa_air_inst_op(Ins)
+    end,
     Op = case is_list(Op0) of
         true -> Op0;
         false -> al_str(Op0)
     end,
-    Src = xa_air_inst_src(Ins),
-    St0 = xa_air_h2l_st_set_src(St, Src),
-    Action = xa_air_h2l_vs_action(Dsts, xa_air_h2l_st_vs(St0)),
+    Src = case al_truthy(Isv) of
+        true -> al_at(Ins, 5);
+        false -> xa_air_inst_src(Ins)
+    end,
+    C0st = al_at(St, 5),
+    St0 = case (al_at(C0st, 3) =:= Src) of
+        true -> St;
+        false -> xa_air_h2l_st_set_src(St, Src)
+    end,
+    Vs = xa_air_h2l_st_vs(St0),
+    Action = case (Vs =:= nil orelse Vs =:= []) of
+        true -> nil;
+        false -> xa_air_h2l_vs_action(Dsts, Vs)
+    end,
     case (Action =:= skip) of
         true -> St0;
         false -> case (not (Action =:= nil orelse Action =:= [])) of
@@ -3650,33 +3668,77 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                 nil,
                 St0
             );
-            false -> OrigArgs = xa_air_inst_args(Ins),
-            Subst = xa_air_h2l_st_subst(St0),
+            false -> OrigArgs = case al_truthy(Isv) of
+                true -> al_at(Ins, 3);
+                false -> xa_air_inst_args(Ins)
+            end,
+            Subst = al_at(al_at(St0, 5), 2),
             Args = case ((OrigArgs =:= nil orelse OrigArgs =:= []) orelse (al_len(Subst) =:= 0)) of
                 true -> OrigArgs;
                 false -> xa_air_h2l_subst_scan(OrigArgs, OrigArgs, Subst)
             end,
-            case (Op =:= "h.const") of
-                true -> xa_air_h2l_f64_const_raw(Dsts, Args, xa_air_h2l_emit_inst(Ins, St0));
-                false -> case ((Op =:= "call") andalso
-                    (not al_null(xa_air_h2l_getor_callee(Args, Dsts, xa_air_inst_attrs(Ins), Valtbl, Blocks, St0)))) of
-                    true -> xa_air_h2l_lower_get_or(
-                        xa_air_h2l_getor_callee(Args, Dsts, xa_air_inst_attrs(Ins), Valtbl, Blocks, St0),
-                        Dsts,
-                        Args,
-                        xa_air_inst_attrs(Ins),
-                        St0
-                    );
-                    false -> case (al_truthy(string_eq_at(Op, 0, "l.")) orelse (Op =:= "call") orelse (Op =:= "call.clo")) of
-                        true -> A0 = xa_air_inst_attrs(Ins),
-                        A1 = case ((Op =:= "call") andalso (not al_null(xa_air_v_get_attr(A0, "bmask")))) of
-                            true -> xa_air_h2l_drop_attr(A0, "bmask");
-                            false -> A0
-                        end,
-                        xa_air_h2l_emit_inst(
-                            case ((Args =:= OrigArgs) andalso (A1 =:= A0)) of
+            C0 = case (al_len(Op) > 0) of
+                true -> al_at(Op, 0);
+                false -> 0
+            end,
+            case ((C0 =:= 104) andalso (Op =:= "h.const")) of
+                true -> St1 = xa_air_h2l_emit_inst(Ins, St0),
+                case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data')) of
+                    true -> xa_air_h2l_f64_const_raw(Dsts, Args, St1);
+                    false -> St1
+                end;
+                false -> case ((C0 =:= 99) andalso (Op =:= "call")) of
+                    true -> A0 = case al_truthy(Isv) of
+                        true -> al_at(Ins, 6);
+                        false -> xa_air_inst_attrs(Ins)
+                    end,
+                    Gc = xa_air_h2l_getor_callee(Args, Dsts, A0, Valtbl, Blocks, St0),
+                    case (not (Gc =:= nil orelse Gc =:= [])) of
+                        true -> xa_air_h2l_lower_get_or(Gc, Dsts, Args, A0, St0);
+                        false ->
+                            A1 = case ((not (A0 =:= nil orelse A0 =:= [])) andalso (not al_null(xa_air_v_get_attr(A0, "bmask")))) of
+                                true -> xa_air_h2l_drop_attr(A0, "bmask");
+                                false -> A0
+                            end,
+                            xa_air_h2l_emit_inst(
+                                case ((Args =:= OrigArgs) andalso (A1 =:= A0)) of
+                                    true -> Ins;
+                                    false ->
+                                        xa_air_mk_inst(
+                                            Dsts,
+                                            Op0,
+                                            Args,
+                                            case al_truthy(Isv) of
+                                                true -> al_at(Ins, 4);
+                                                false -> xa_air_inst_facts(Ins)
+                                            end,
+                                            Src,
+                                            A1
+                                        )
+                                end,
+                                St0
+                            )
+                    end;
+                    false -> case (((C0 =:= 108) andalso al_truthy(string_eq_at(Op, 0, "l."))) orelse
+                        ((C0 =:= 99) andalso (Op =:= "call.clo"))) of
+                        true -> xa_air_h2l_emit_inst(
+                            case (Args =:= OrigArgs) of
                                 true -> Ins;
-                                false -> xa_air_mk_inst(Dsts, Op0, Args, xa_air_inst_facts(Ins), Src, A1)
+                                false ->
+                                    xa_air_mk_inst(
+                                        Dsts,
+                                        Op0,
+                                        Args,
+                                        case al_truthy(Isv) of
+                                            true -> al_at(Ins, 4);
+                                            false -> xa_air_inst_facts(Ins)
+                                        end,
+                                        Src,
+                                        case al_truthy(Isv) of
+                                            true -> al_at(Ins, 6);
+                                            false -> xa_air_inst_attrs(Ins)
+                                        end
+                                    )
                             end,
                             St0
                         );
@@ -3687,9 +3749,15 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                             Dsts,
                             OrigArgs,
                             Args,
-                            xa_air_inst_facts(Ins),
+                            case al_truthy(Isv) of
+                                true -> al_at(Ins, 4);
+                                false -> xa_air_inst_facts(Ins)
+                            end,
                             Src,
-                            xa_air_inst_attrs(Ins),
+                            case al_truthy(Isv) of
+                                true -> al_at(Ins, 6);
+                                false -> xa_air_inst_attrs(Ins)
+                            end,
                             Subst,
                             Valtbl,
                             Blocks,

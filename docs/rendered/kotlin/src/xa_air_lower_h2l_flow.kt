@@ -2506,7 +2506,9 @@ fun xaAirH2lInstsLoop(insts: Any?, i: Any?, n: Any?, valtbl: Any?, blocks: Any?,
     if (i >= n) {
         return st
     } else {
-        val ins = xaAirH2lMaybeFxuseInst(insts[i.toInt()], insts, i, n, valtbl, blocks, st)
+        val ins0 = insts[i.toInt()]
+        val op0 = if (vecp(ins0)) ins0[2] else xaAirInstOp(ins0)
+        val ins = if (op0 == "call.rt" || op0 == "call.rt") xaAirH2lMaybeFxuseInst(ins0, insts, i, n, valtbl, blocks, st) else ins0
         return xaAirH2lInstsLoop(insts, i + 1L, n, valtbl, blocks, xaAirH2lInst(ins, valtbl, blocks, st))
     }
 }
@@ -2570,16 +2572,24 @@ fun xaAirH2lFpMatVt(ps: Any?, subst: Any?, valtbl: Any?): Any? {
 // `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
 fun xaAirH2lBlksLoopTerm(blocks: Any?, b: Any?, nb: Any?, valtbl: Any?, bvt: Any?, fp: Any?, up: Any?, seed: Any?, insts: Any?, term: Any?, st1: Any?, st: Any?): Any? {
     val st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0L, insts.size, bvt, blocks, st1))
+    val sub2 = xaAirH2lStSubst(st2)
     val nterm = run {
-        if (term == null) {
-            null
-        } else {
-            xaAirMkTerm(
-                xaAirTermOp(term),
-                xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2)),
-                xaAirTermSrc(term),
-                xaAirTermAttrs(term)
-            )
+        when {
+            term == null -> {
+                null
+            }
+            sub2.size == 0L -> {
+                term
+            }
+            else -> {
+                val targs = xaAirTermArgs(term)
+                val ntargs = xaAirH2lSubstOps(targs, sub2)
+                if (ntargs == targs) {
+                    term
+                } else {
+                    xaAirMkTerm(xaAirTermOp(term), ntargs, xaAirTermSrc(term), xaAirTermAttrs(term))
+                }
+            }
         }
     }
     return xaAirH2lBlksLoop(
@@ -3423,13 +3433,23 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
         return Pair(listOf(avail, ml, plain), acc)
     } else {
         val ins = insts[i.toInt()]
-        val op0 = xaAirInstOp(ins)
+        val isv = vecp(ins)
+        val op0 = if (isv != null) ins[2] else xaAirInstOp(ins)
         val op = if (stringp(op0)) op0 else op0.toString()
-        val d = xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+        val c0 = if (op.size > 0L) charCodeAt(op, 0L) else 0L
+        val d = run {
+            if ((c0 == 99L && op == "call.rt") ||
+                (c0 == 104L && op.size >= 6L && (stringEqAt(op, 0L, "h.vec.") != null || op == "h.str.len"))) {
+                xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+            } else {
+                null
+            }
+        }
         if (d == null) {
             val vl = if (cseOk != null && vne.size > 0L) xaAirH2lVsVloadSlot(ins, subst) else null
             val fwd = if (vl == null) null else xaAirH2lVsVneGet(vl.first, vl.second, vne)
             if (fwd != null) {
+                val dsts = if (isv != null) ins[1] else xaAirInstDsts(ins)
                 return xaAirH2lVsInsts(
                     insts,
                     i + 1L,
@@ -3443,31 +3463,26 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                     ml,
                     plain,
                     vne,
-                    listOf(
-                        xaSbPut(xaAirInstDsts(ins).first.first, fwd, acc[0]),
-                        acc[1],
-                        acc[2],
-                        acc[3],
-                        acc[4],
-                        acc[5],
-                        acc[6]
-                    )
+                    listOf(xaSbPut(dsts.first.first, fwd, acc[0]), acc[1], acc[2], acc[3], acc[4], acc[5], acc[6])
                 )
             } else {
                 val lenof = acc[2]
                 val ct = if (lenof.size == 0L) null else xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml)
-                val dsts = xaAirInstDsts(ins)
-                val args = xaAirInstArgs(ins)
-                val isConstVec = (op == "h.const" &&
-                    pairp(dsts) &&
-                    dsts.second == null &&
-                    pairp(args) &&
-                    xaAirVOpTag(args.first) == "imm-data" &&
-                    xaSbGetVal(xaAirVOpArg1(args.first).toString(), dataMap) == "vec")
-                val nplain = if (isConstVec != null) xaSbPut(dsts.first.first, true, plain) else plain
+                val isHc = (c0 == 104L && op == "h.const")
+                val isConstVec = (isHc != null &&
+                    run {
+                        val dsts = if (isv != null) ins[1] else xaAirInstDsts(ins)
+                        val args = if (isv != null) ins[3] else xaAirInstArgs(ins)
+                        (pairp(dsts) &&
+                            dsts.second == null &&
+                            pairp(args) &&
+                            xaAirVOpTag(args.first) == "imm-data" &&
+                            xaSbGetVal(xaAirVOpArg1(args.first).toString(), dataMap) == "vec")
+                    })
+                val nplain = if (isConstVec != null) xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, plain) else plain
                 val nvne = if (vne.size > 0L && xaAirH2lVsCallClobbersP(ins) != null) emptyMap() else vne
                 val dr = if (nplain.size == 0L) null else xaAirH2lVsDynVecRoot(ins, subst)
-                val pi = if (dr != null && xaSbHasP(dr, nplain) != null) xaSbPut(dsts.first.first, true, acc[4]) else acc[4]
+                val pi = if (dr != null && xaSbHasP(dr, nplain) != null) xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, acc[4]) else acc[4]
                 val nacc = run {
                     if (ct == null && pi == acc[4]) {
                         acc
@@ -3476,29 +3491,86 @@ fun xaAirH2lVsInsts(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any?, bl
                             acc[0],
                             acc[1],
                             acc[2],
-                            if (ct == null) acc[3] else xaSbPut(dsts.first.first, ct, acc[3]),
+                            if (ct == null) acc[3] else xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, ct, acc[3]),
                             pi,
                             acc[5],
                             acc[6]
                         )
                     }
                 }
-                val bi = xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, nacc)
-                return xaAirH2lVsInsts(
-                    insts,
-                    i + 1L,
-                    n,
-                    subst,
-                    valtbl,
-                    blocks,
-                    dataMap,
-                    cseOk,
-                    avail,
-                    bi.first,
-                    nplain,
-                    nvne,
-                    bi.second
-                )
+                when {
+                    (c0 == 104L && (op == "h.fx.add" || op == "h.add")) -> {
+                        val ml1 = xaAirWproofLinAddOff(
+                            op,
+                            ins,
+                            subst,
+                            valtbl,
+                            blocks,
+                            xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+                        )
+                        return xaAirH2lVsInsts(
+                            insts,
+                            i + 1L,
+                            n,
+                            subst,
+                            valtbl,
+                            blocks,
+                            dataMap,
+                            cseOk,
+                            avail,
+                            ml1,
+                            nplain,
+                            nvne,
+                            nacc
+                        )
+                    }
+                    ((c0 == 104L && (op == "h.vec.ref" || op == "h.str.byte")) || (c0 == 99L && op == "call.rt")) -> {
+                        val vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
+                        val nacc2 = run {
+                            if (vr != null && xaAirH2lBceInbP(vr.first, vr.second, ml) != null) {
+                                vecSet(
+                                    nacc,
+                                    1L,
+                                    xaSbPut(((if (isv != null) ins[1] else xaAirInstDsts(ins)).first).first, true, nacc[1])
+                                )
+                            } else {
+                                nacc
+                            }
+                        }
+                        return xaAirH2lVsInsts(
+                            insts,
+                            i + 1L,
+                            n,
+                            subst,
+                            valtbl,
+                            blocks,
+                            dataMap,
+                            cseOk,
+                            avail,
+                            ml,
+                            nplain,
+                            nvne,
+                            nacc2
+                        )
+                    }
+                    else -> {
+                        return xaAirH2lVsInsts(
+                            insts,
+                            i + 1L,
+                            n,
+                            subst,
+                            valtbl,
+                            blocks,
+                            dataMap,
+                            cseOk,
+                            avail,
+                            ml,
+                            nplain,
+                            nvne,
+                            nacc
+                        )
+                    }
+                }
             }
         } else {
             val tag = nth(0L, d)

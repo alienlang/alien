@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 243 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3028,28 +3028,21 @@ function xaAirLApplyRetcntDefs(defs, fnRetMap, exactM, fnSigs, acc) {
   } else {
     const d = head(defs);
     const fname = nth(0n, d);
-    const params = nth(1n, d);
     const rc = xaSbGetVal(fname, fnRetMap);
-    const caps = nth(3n, d);
-    const fbip = ((xaListLen(d) > 10n) ? nth(10n, d) : null);
-    const nd = xaAppendFast(
-      [
-        fname,
-        params,
-        rc,
-        caps,
-        nth(4n, d),
-        nth(5n, d),
-        nth(6n, d),
-        nth(7n, d),
-        nth(8n, d),
-        nth(9n, d),
-        fbip
-      ],
-      xaAirLDefTail(d, 11n)
+    const ex = xaSbGetVal(fname, exactM);
+    const oldSig = xaSbGetVal(fname, fnSigs);
+    const same = (
+      al_bool((rc === nth(2n, d))) &&
+      (
+        al_bool((ex === null)) &&
+        (pairp(oldSig) && (al_bool((xaListLen(oldSig) >= 5n)) && al_bool((nth(4n, oldSig) === null))))
+      )
     );
-    const nsigs = xaSbPut(fname, [xaListLen(params), rc, caps, nth(7n, d), xaSbGetVal(fname, exactM)], fnSigs);
-    return xaAirLApplyRetcntDefs(tail(defs), fnRetMap, exactM, nsigs, cons(nd, acc));
+    if (al_truthy(same)) {
+      return xaAirLApplyRetcntDefs(tail(defs), fnRetMap, exactM, fnSigs, cons(d, acc));
+    } else {
+      return xaAirLApplyRetcntUpd(d, fname, rc, ex, tail(defs), fnRetMap, exactM, fnSigs, acc);
+    }
   }
 }
 
@@ -5259,5 +5252,35 @@ function xaAirLRetGuardsCoveredP(caller, callee) {
   } else {
     return null;
   }
+}
+
+/** Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed. */
+// local
+function xaAirLApplyRetcntUpd(d, fname, rc, ex, rest, fnRetMap, exactM, fnSigs, acc) {
+  const params = nth(1n, d);
+  const caps = nth(3n, d);
+  const fbip = ((xaListLen(d) > 10n) ? nth(10n, d) : null);
+  const nd = (
+    (rc === nth(2n, d))
+      ? d
+      : xaAppendFast(
+        [
+          fname,
+          params,
+          rc,
+          caps,
+          nth(4n, d),
+          nth(5n, d),
+          nth(6n, d),
+          nth(7n, d),
+          nth(8n, d),
+          nth(9n, d),
+          fbip
+        ],
+        xaAirLDefTail(d, 11n)
+      )
+  );
+  const nsigs = xaSbPut(fname, [xaListLen(params), rc, caps, nth(7n, d), ex], fnSigs);
+  return xaAirLApplyRetcntDefs(rest, fnRetMap, exactM, nsigs, cons(nd, acc));
 }
 

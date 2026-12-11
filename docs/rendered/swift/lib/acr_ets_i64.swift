@@ -573,7 +573,9 @@ enum AcrEtsI64 {
             } else {
                 let nms = (nowNs > 0 ? nowMs : sysTimeNs() / 1000000)
                 let w1: [Int64] = Wh.wheelAdvance(w, nms) // !unique
-                return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(nms, ttlMs), from, ref)
+                let wcur = Wh.wheelCur(w1)
+                let effMs = (nms < wcur ? wcur : nms)
+                return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(effMs, ttlMs), from, ref)
             }
         case .etsi64cmdget(let key, let from, let ref, let dl):
             if i64ExpiredWithP(dl, nowNs) {
