@@ -275,25 +275,27 @@ static int frames_in_case(int id) {
 /* per error frame (rejected at am_rt_mk_vnode or lay_fill in C).             */
 /* ------------------------------------------------------------------------- */
 
-enum { UI_ERR_KINDS = 18 };
+enum { UI_ERR_KINDS = 23 };
 static const Text native_kinds[] = {TEXT("map.view"), TEXT("chart.line_v2"), TEXT("video-player")};
 static const Text native_cfgs[] = {TEXT("{\"z\":3}"), TEXT("{\"t\":\"\xc3\xa9\xe6\xb0\xb4\"}"), TEXT("")};
 static const int ui_bad_status[UI_ERR_KINDS] = {
     AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_UTF8,
     AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID,
-    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_OOM, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID};
+    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_OOM, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID,
+    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID};
 
 static uint32_t case_profile(int id) {
     return id >= UI_CASE0 ? AM_PROFILE_UI_V1 : AM_PROFILE_LEGACY_V1;
 }
 
-/* Random compositor/sheet props in ascending ID order, including explicit defaults. */
+/* Random compositor/sheet/IME props in ascending ID order, including explicit defaults. */
 static int ui_scalars(uint64_t *rng, Scalar *out) {
     static const int ids[] = {AM_PROP_SCALE_Q8, AM_PROP_TRANSLATE_X_Q4, AM_PROP_TRANSLATE_Y_Q4,
                               AM_PROP_ROTATE_Q4, AM_PROP_ANIM_DURATION_MS, AM_PROP_ANIM_CURVE,
-                              AM_PROP_SHEET_DETENT};
+                              AM_PROP_SHEET_DETENT, AM_PROP_INPUT_TYPE, AM_PROP_RETURN_KEY,
+                              AM_PROP_FOCUSED};
     int n = 0;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 10; ++i) {
         if (pick(rng, 3) != 0) continue;
         int32_t v;
         switch (ids[i]) {
@@ -306,7 +308,10 @@ static int ui_scalars(uint64_t *rng, Scalar *out) {
             case AM_PROP_ROTATE_Q4: v = (int32_t)pick(rng, 11521) - 5760; break;
             case AM_PROP_ANIM_DURATION_MS: v = (int32_t)pick(rng, 10001); break;
             case AM_PROP_ANIM_CURVE: v = (int32_t)pick(rng, 4); break;
-            default: v = (int32_t)pick(rng, 3); break;
+            case AM_PROP_SHEET_DETENT: v = (int32_t)pick(rng, 3); break;
+            case AM_PROP_INPUT_TYPE:
+            case AM_PROP_RETURN_KEY: v = (int32_t)pick(rng, 5); break;
+            default: v = (int32_t)pick(rng, 2); break;
         }
         out[n].id = ids[i];
         out[n].value = v;
@@ -317,7 +322,7 @@ static int ui_scalars(uint64_t *rng, Scalar *out) {
 
 /* AM_VIEW_NATIVE leaf: odd keys swap NATIVE_KIND every other frame; the binding toggles. */
 static void ui_native(Writer *w, uint64_t *rng, int key, int frame) {
-    Scalar sc[8];
+    Scalar sc[11];
     int ns = ui_scalars(rng, sc);
     int kix = (key + ((key & 1) != 0 ? frame / 2 : 0)) % 3;
     StringProp sp[] = {{AM_PROP_NATIVE_KIND, native_kinds[kix]},
@@ -330,7 +335,7 @@ static void ui_native(Writer *w, uint64_t *rng, int key, int frame) {
 static void ui_box(Writer *w, uint64_t *rng, int key, int frame) {
     static const int evs[] = {AM_EV_PINCH, AM_EV_PAN, AM_EV_DOUBLE_TAP, AM_EV_SWIPE,
                               AM_EV_REFRESH, AM_EV_TAP, AM_EV_LONG_PRESS};
-    Scalar sc[9];
+    Scalar sc[12];
     int ns = 0;
     if (pick(rng, 2) == 0) {
         sc[ns].id = AM_PROP_BG_RGBA;
@@ -343,7 +348,7 @@ static void ui_box(Writer *w, uint64_t *rng, int key, int frame) {
 
 /* Measured text node carrying compositor props. */
 static void ui_text(Writer *w, uint64_t *rng, int key, int frame) {
-    Scalar sc[8];
+    Scalar sc[11];
     int ns = ui_scalars(rng, sc);
     StringProp sp[] = {{AM_PROP_TEXT, labels[(key + frame) % NUM_LABELS]}};
     node(w, AM_VIEW_TEXT, key, random_style(rng), NULL, sc, ns, sp, 1, 0, 0, 0);
@@ -367,9 +372,13 @@ static void ui_bad(Writer *w, int kind) {
         case 7: sp[0] = (StringProp){AM_PROP_NATIVE_CONFIG, TEXT("{}")}; break;
         case 9: sc = (Scalar){AM_PROP_ROTATE_Q4, -5761}; break;
         case 10: sc = (Scalar){AM_PROP_SHEET_DETENT, 3}; break;
-        case 11: sc = (Scalar){30, 1}; break;
+        case 11: sc = (Scalar){AM_PROP_FOCUSED + 1, 1}; break;
         case 16: sp[0].value = (Text){kind65, sizeof(kind65)}; break;
         case 17: sc = (Scalar){AM_PROP_ANIM_CURVE, 4}; break;
+        case 18: sc = (Scalar){AM_PROP_INPUT_TYPE, 5}; break;
+        case 19: sc = (Scalar){AM_PROP_RETURN_KEY, 5}; break;
+        case 20: sc = (Scalar){AM_PROP_FOCUSED, 2}; break;
+        case 21: sc = (Scalar){AM_PROP_INPUT_TYPE, -1}; break;
         default: break;
     }
     switch (kind) {
@@ -395,6 +404,7 @@ static void ui_bad(Writer *w, int kind) {
             node(w, AM_VIEW_NATIVE, 90, s, NULL, NULL, 0, sp, 1, 0, 0, 1);
             simple(w, AM_VIEW_SPACER, 91, s, 0);
             break;
+        case 22: node(w, AM_VIEW_BOX, 90, s, NULL, NULL, 0, NULL, 0, AM_EV_LIFECYCLE, 1, 0); break;
         default: node(w, AM_VIEW_BOX, 90, s, NULL, &sc, 1, NULL, 0, 0, 0, 0); break;
     }
 }
@@ -414,7 +424,7 @@ static void ui_tree(Writer *w, uint64_t seed, int id, int frame, int bad) {
     root.f[GAP] = (int32_t)pick(&seed, 12);
     root.f[ALIGN] = id % 4;
     root.f[JUSTIFY] = id % 6;
-    Scalar rs[8];
+    Scalar rs[11];
     uint64_t rr = seed ^ UINT64_C(0x9e3779b97f4a7c15);
     int nrs = ui_scalars(&rr, rs);
     node(w, roots[id % 4], 0, root, NULL, rs, nrs, NULL, 0, 0, 0, 7 + (bad >= 0 ? 1 : 0));
