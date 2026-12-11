@@ -158,6 +158,27 @@ export function buildBrowserSubFrame(seq, w, h, st = {}) {
 // Pure CompactDisplayFrame builder executed inside isolated app Workers (or Node fallback).
 export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
   const cid = st.cidShort ? `CID:${st.cidShort}` : 'TC1-Wasm';
+  if (ep === 'alien-term') {
+    const lines = Array.isArray(st.lines) && st.lines.length > 0
+      ? st.lines : ['AlienOS Term (dom=4, --caps none, TC1)', "Type 'help' or 'eval (+ 20 22)'."];
+    const cmds = [
+      cfRect(8, 8, w - 16, 28, 0x0f2938ff),
+      cfText(14, 15, 12, 0x5eead4ff, `AlienTerm (dom=4) ${cid}`),
+      cfRect(8, 42, w - 16, Math.max(40, h - 76), 0x060d14ff),
+      cfStroke(8, 42, w - 16, Math.max(40, h - 76), 1, 0x1c3e4dff),
+    ];
+    const maxLines = Math.max(1, Math.min(8, Math.floor((h - 86) / 16)));
+    const tail = lines.slice(-maxLines);
+    for (let i = 0; i < tail.length; i++) {
+      cmds.push(cfText(14, 48 + i * 16, 12, 0xe6edf3ff, String(tail[i]).slice(0, 44)));
+    }
+    cmds.push(
+      cfRect(8, h - 28, w - 26, 20, 0x0d1e27ff),
+      cfText(14, h - 24, 12, 0x3fb950ff, `> ${String(st.inputBuf || '').slice(0, 36)}_`),
+    );
+    cfResizeGrip(cmds, w, h);
+    return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
+  }
   if (ep === 'alien-files') {
     const items = Array.isArray(st.items) ? st.items : [];
     const selIdx = Math.min(Math.max(0, st.selectedFileIdx || 0), Math.max(0, items.length - 1));
