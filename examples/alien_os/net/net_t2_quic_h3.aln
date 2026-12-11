@@ -19,6 +19,8 @@
 (import os_net_h3 :as h3)
 (import os_net_quic_host :as qh)
 (import os_net_host_loop :as hloop)
+(import acr_quic_sansio_core :as qso)
+(import acr_quic_sansio :as aquic)
 
 ;; Assert condition ok; print diagnostic and return nil on failure.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -91,6 +93,74 @@
                   "os-net-quic-host-prereq-err enforces PIN-only tls_mode == 3" ok)))
     ok))
 
+;; Run live RFC 9001 + X25519MLKEM768 QuicCryptoPort (acr_quic_sansio) boot qualification self-test.
+(def- verify-live-acr-quic-port ((ok bool)) -> bool !io
+  (let* ((odcid "ALN3DCID")
+         (cscid "ALN3SCID")
+         (sscid "SRV3SCID")
+         (rtok "0123456789abcdef")
+         (cseed (cat "T2QuicCliSeed012" "3456789abcdef012"))
+         (sseed (cat "T2QuicSrvSeed987" "6543210fedcba987"))
+         (qport (aquic/acr-quic-sansio-port odcid cscid cseed))
+         (cr0-r (aquic/acr-quic-sansio-init-ctx 1 1 odcid cscid cseed))
+         (ok (chk (res/ok-p cr0-r) "live acr-quic-sansio-init-ctx succeeds" ok)))
+    (if (not ok)
+      nil
+      (let* ((cr0 (res/ok-val cr0-r))
+             (pol0 (qv1/make-quictlspolicy "h3.example" nil 1))
+             (st0-r ((qv1/quiccryptoport-tls-step qport) cr0 (qa/QUIC-SPACE-INITIAL) "" pol0))
+             (ok (chk (res/ok-p st0-r) "live QuicCryptoPort emits RFC 9001 ClientHello" ok)))
+        (if (not ok)
+          nil
+          (let* ((cr1 (car (res/ok-val st0-r)))
+                 (ch (qv1/quictlsstep-tx-crypto-init (cdr (res/ok-val st0-r))))
+                 (srv-r (aquic/acr-quic-sansio-build-server-flight
+                          ch "h3.example" odcid sscid "" rtok sseed))
+                 (ok (chk (res/ok-p srv-r) "live RFC 9001 server flight built" ok)))
+            (if (not ok)
+              nil
+              (let* ((srv (res/ok-val srv-r))
+                     (pol (qv1/make-quictlspolicy "h3.example" (list (qso/qsosrvflight-leaf-pin srv)) 1))
+                     (st1-r ((qv1/quiccryptoport-tls-step qport)
+                             cr1 (qa/QUIC-SPACE-INITIAL) (qso/qsosrvflight-sh srv) pol))
+                     (ok (chk (and (res/ok-p st1-r) (qv1/quictlsstep-hs-keys-ready (cdr (res/ok-val st1-r))))
+                              "live QuicCryptoPort processes ServerHello & installs HS keys" ok)))
+                (if (not ok)
+                  nil
+                  (let* ((cr2 (car (res/ok-val st1-r)))
+                         (st2-r ((qv1/quiccryptoport-tls-step qport)
+                                 cr2 (qa/QUIC-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) pol))
+                         (ok (chk (and (res/ok-p st2-r)
+                                       (qv1/quictlsstep-verified-id-fin (cdr (res/ok-val st2-r)))
+                                       (qv1/quictlsstep-app-keys-ready (cdr (res/ok-val st2-r)))
+                                       (equal (qv1/quictlsstep-alpn (cdr (res/ok-val st2-r))) "h3"))
+                                  "live QuicCryptoPort verifies PQ+PIN flight & installs 1-RTT H3 keys" ok)))
+                    (if (not ok)
+                      nil
+                      (let* ((cr3 (aquic/acr-quic-sansio-discard-hs-keys! (car (res/ok-val st2-r))))
+                             (srv-app (qso/qsosrvflight-app-slot srv))
+                             (qp-bytes (res/ok-val (h3/os-net-h3-qpack-encode-static
+                                                     (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                           (cons ":authority" "h3.example") (cons ":path" "/")))))
+                             (h3-req (res/ok-val (h3/os-net-h3-encode-frame (h3/H3-FRAME-HEADERS) qp-bytes)))
+                             (c2s-r ((qv1/quiccryptoport-seal-1rtt qport) cr3 1 "1HDR" h3-req))
+                             (c2s-pt (if (res/ok-p c2s-r)
+                                       (aquic/acr-quic-sansio-srv-open-1rtt srv-app 1 "1HDR" (cdr (res/ok-val c2s-r)))
+                                       nil))
+                             (s2c-ct (aquic/acr-quic-sansio-srv-seal-1rtt srv-app 1 "SHDR" "H3-200-OK"))
+                             (s2c-r (if (null s2c-ct)
+                                      (res/Err "ERR_CRYPTO")
+                                      ((qv1/quiccryptoport-open-1rtt-cur qport) cr3 1 "SHDR" s2c-ct)))
+                             (cr-wiped ((qv1/quiccryptoport-scrub-keys! qport) cr3))
+                             (_w-srv (secret-slot-wipe! srv-app))
+                             (ok (chk (and (not (null c2s-pt)) (equal c2s-pt h3-req)
+                                           (res/ok-p s2c-r) (equal (cdr (res/ok-val s2c-r)) "H3-200-OK"))
+                                      "live 1-RTT SecretSlot AES-128-GCM bidirectional H3 exchange matches" ok))
+                             (ok (chk (and (qv1/quiccryptoctx-scrubbed cr-wiped)
+                                           (not (aquic/acr-quic-sansio-slots-live-p cr-wiped)))
+                                      "live QuicCryptoPort scrub-keys! wipes all SecretSlots" ok)))
+                        ok))))))))))))
+
 ;; T2-quic-h3 self-verification entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -130,7 +200,8 @@
                      (ok (chk (clean-err-p (hloop/hostloopresult-outcome r-h3) "ERR_NOSYS")
                               (cat "HostStepRequestV3(TRANSPORT-H3) fails closed ERR_NOSYS without QuicCryptoPort (got "
                                    (abi/netoutcome-code (hloop/hostloopresult-outcome r-h3)) ")") ok))
-                     (ok (verify-pure-quic-h3-smoke ok)))
+                     (ok (verify-pure-quic-h3-smoke ok))
+                     (ok (verify-live-acr-quic-port ok)))
                 (if ok
-                  (progn (print "[PASS] net_t2_quic_h3: AOSN1 v6 boot, HostStepRequestV3 ERR_NOSYS, pure QUIC/H3 smoke") 0)
+                  (progn (print "[PASS] net_t2_quic_h3: AOSN1 v6 boot, live acr_quic_sansio QuicCryptoPort & pure QUIC/H3 verified") 0)
                   1)))))))))
