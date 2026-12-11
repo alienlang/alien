@@ -1589,7 +1589,7 @@
       (bytes-concat (list ehdr ph-rx ph-rw shstr sh-null sh-str)))))
 
 ;; Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
-(def xal-st-dbg-parity () -> (? str)
+(def xal-st-dbg-parity () -> (? str) !try
   (let* ((ok-mac (xal-err-of (xal-parse-cli '("--target" "aarch64-apple-darwin" "-g" "--debug-prefix-map" "/a=/b" "--debug-prefix-map" "/c=/d") (xal-default-cli-opts))))
          (ok-ios (xal-err-of (xal-parse-cli '("--target" "aarch64-apple-ios" "-g" "--debug-prefix-map" "/a=/b") (xal-default-cli-opts))))
          (ok-sim (xal-err-of (xal-parse-cli '("--target" "aarch64-apple-ios-sim" "-g") (xal-default-cli-opts))))
@@ -1631,4 +1631,22 @@
        "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch")
       ((or (not (null elf-nobss)) (not (null elf-cls32)) (not (null elf-be)) (not (null elf-drift)))
        "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed")
+      ;; Regressions: ELF64 high-word >= 2^60 rejection, EVEX reserved bits, truncated text_defs, dup __air_w_* in one obj.
+      ((not (fx= (xal-elf-u64le (cat (bytes-u32 0) (bytes-u32 268435456)) 0) -1))
+       "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value")
+      ((not (null (xa-xao-ae-evex (xal-bytes-of '(98 13 125 72 111 192)) 0 0 6)))
+       "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits")
+      ((not (null (xa-xao-ae-evex (xal-bytes-of '(98 1 121 72 111 192)) 0 0 6)))
+       "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit")
+      ((at (xa-xao-ae-def-offs (cat (bytes-u32 0) (bytes-u32 99) "abc") 0 nil) 0)
+       "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen")
+      ((let* ((wdef (cat (bytes-u32 0) (bytes-u32 10) "__air_w_f1"))
+              (rdup (xa-xao-abi-entry-owners-bin (cat wdef wdef) 0 (fx* 2 (len wdef)) 0 (map))))
+         (null (at rdup 1)))
+       "dbg-parity self-test: duplicate __air_w_* within one object was not rejected")
+      ((let* ((obj (xal-build-obj "o_trunc_" nil nil (xal-bytes-of '(195)) nil nil "" nil "" nil "" nil nil nil))
+              (bad-obj (put obj 7 (cat (bytes-u32 0) (bytes-u32 99) "ab")))
+              (bad-raw (xal-encode-xao2 bad-obj)))
+         (bind (dec _err) (xal-decode-xao2-safe bad-raw) (not (null dec))))
+       "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode")
       (t nil))))
