@@ -1168,7 +1168,11 @@
          (txt-blk (json-doc 60))
          (mixed (cat rnd-blk txt-blk txt-blk rnd-blk txt-blk txt-blk))
          (m1 (z/deflate-compress-level mixed 1))
-         (m6 (z/deflate-compress-level mixed 6)))
+         (m6 (z/deflate-compress-level mixed 6))
+         (esc (cat (sparse-binary-fixture 36000 0 7777 (strbuf-new 36008)) (json-doc 120)))
+         (esc6 (z/deflate-compress-level esc 6))
+         (ch1 (z/deflate-compress-chunk head 6 nil 0 0))
+         (ch2 (z/deflate-compress-chunk long-match 6 t (z/deflatechunk-pending-bits ch1) (z/deflatechunk-pending-cnt ch1))))
     (->> tl
       (check "sparse fast path level 6 round trip" (ok-is (z/deflate-decompress c6) data))
       (check "sparse fast path level 6 deterministic" (equal c6 c6b))
@@ -1177,7 +1181,10 @@
       (check "BE counter binary level 6 round trip" (ok-is (z/deflate-decompress be6) be64))
       (check "BE counter binary level 6 < level 1 size" (fx< (len be6) (len be1)))
       (check "mixed random+text level 6 round trip" (ok-is (z/deflate-decompress m6) mixed))
-      (check "mixed random+text level 6 <= level 1 size" (fx<= (len m6) (len m1))))))
+      (check "mixed random+text level 6 <= level 1 size" (fx<= (len m6) (len m1)))
+      (check "sparse-to-multi escalation level 6 round trip" (ok-is (z/deflate-decompress esc6) esc))
+      (check "sparse streaming chunk round trip"
+        (ok-is (z/deflate-decompress (cat (z/deflatechunk-bytes ch1) (z/deflatechunk-bytes ch2))) (cat head long-match))))))
 
 ;; Pure suite entry.
 (def main () -> str
