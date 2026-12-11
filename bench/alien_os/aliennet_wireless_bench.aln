@@ -334,25 +334,29 @@
 ;; 3. Pure Sans-I/O Wireless Codecs (10,000 samples, pre-validated)
 ;; ---------------------------------------------------------------------------
 
-;; Run n iterations of wpa3-parse-eapol-key + wpa3-eapol-classify-msg on an M3 frame.
-(def- loop-wpa3-m3 ((i i64) (wire str) (acc i64)) -> i64
-  (if (fx<= i 0)
-    acc
-    (let ((cls (match (wpa3/wpa3-parse-eapol-key wire)
-                 ((res/Ok pdu) (wpa3/wpa3-eapol-classify-msg pdu))
-                 ((res/Err _) 0))))
-      (loop-wpa3-m3 (fx- i 1) wire (fx+ acc cls)))))
+;; Convert a byte string into a freshly allocated u8-vec of equal length.
+(def- str-to-uv ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
 
-;; Collect batch timings for WPA3 EAPOL-Key M3 parse + classify.
-(def- collect-wpa3-m3 ((rem i64) (iters i64) (wire str)
+;; Run n iterations of zero-alloc wpa3-parse-eapol-key-buf! on an M3 frame, writing checksum at out[132].
+(def- loop-wpa3-m3 ((i i64) (wire &u8-vec) (n i64) (out !u8-vec) (acc i64)) -> !u8-vec
+  (if (fx<= i 0)
+    (u8-vec-set-u56 out 132 acc)
+    (let* (((out !u8-vec) (wpa3/wpa3-parse-eapol-key-buf! wire n out))
+           (cls (u8-vec-ref out 120)))
+      (loop-wpa3-m3 (fx- i 1) wire n out (fx+ acc cls)))))
+
+;; Collect batch timings for WPA3 EAPOL-Key M3 parse + classify, reusing out across all batches.
+(def- collect-wpa3-m3 ((rem i64) (iters i64) (wire &u8-vec) (n i64) (out !u8-vec)
                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-wpa3-m3 iters wire 0))
+           ((out !u8-vec) (loop-wpa3-m3 iters wire n out 0))
            (dt (fx- (sys-time-ns) t0))
+           (c (u8-vec-u56-at out 132))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wpa3-m3 (fx- rem 1) iters wire (cons ns-op samples) (fx+ chk c)))))
+      (collect-wpa3-m3 (fx- rem 1) iters wire n out (cons ns-op samples) (fx+ chk c)))))
 
 ;; Pre-validate and benchmark IEEE 802.11-2020 SAE-H2E EAPOL-Key M3 parse and classify.
 (def- bench-wpa3-m3 () -> map !io
@@ -367,14 +371,20 @@
          (parsed (match (wpa3/wpa3-parse-eapol-key wire)
                    ((res/Ok p) p)
                    ((res/Err e) (error (cat "wpa3 m3 pre-validate failed: " e)))))
-         (cls (wpa3/wpa3-eapol-classify-msg parsed)))
+         (cls (wpa3/wpa3-eapol-classify-msg parsed))
+         (wire-uv (str-to-uv wire))
+         (chk-out (wpa3/wpa3-parse-eapol-key-buf! wire-uv (len wire)
+                                                  (u8-vec-make 144 0))))
     (if (not (and (fx= (len wire) 123)
                   (fx= cls (wpa3/EAPOL-MSG-PTK-M3))
+                  (fx= (u8-vec-ref chk-out 120) cls)
+                  (fx= (u8-vec-ref chk-out 121) 24)
                   (wpa3/eapolkeypdu-hdr-len-ok parsed)
                   (wpa3/eapolkeypdu-key-info-extra-zero parsed)))
       (error "wpa3 m3 pre-validation invariant failed"))
-    (let* ((warm (loop-wpa3-m3 1000 wire 0))
-           (res (collect-wpa3-m3 100 100 wire nil 0)))
+    (let* (((wout !u8-vec) (loop-wpa3-m3 1000 wire-uv 123 (u8-vec-make 144 0) 0))
+           (warm (u8-vec-u56-at wout 132))
+           (res (collect-wpa3-m3 100 100 wire-uv 123 wout nil 0)))
       (if (not (fx= warm 2000)) (error "wpa3 m3 warmup checksum mismatch"))
       (make-bench-entry "wpa3_eapol_m3_parse_and_classify"
                         "wpa3-eapol-m3 parse+classify (123 B)"
@@ -414,25 +424,27 @@
            (feed-ble-frags (car pr) (cdr frags))
            (len (hci/blesduout-payload opt-sdu))))))))
 
-;; Run n iterations of 256 B ATT PDU L2CAP fragmentation + arrival-order HCI reassembly.
-(def- loop-ble-gatt ((i i64) (h-armed hci/BleHciState) (pdu256 str) (acc i64)) -> i64
+;; Run n iterations of zero-alloc 256 B ATT PDU L2CAP fragmentation + arrival-order HCI reassembly.
+(def- loop-ble-gatt ((i i64) (pdu256 &u8-vec) (fbuf !u8-vec) (reasm !u8-vec) (acc i64)) -> !u8-vec
   (if (fx<= i 0)
-    acc
-    (let ((n (match (gatt/gatt-fragment-l2cap (gatt/L2CAP-CID-ATT) pdu256 27)
-               ((res/Err _) 0)
-               ((res/Ok frags) (feed-ble-frags h-armed frags)))))
-      (loop-ble-gatt (fx- i 1) h-armed pdu256 (fx+ acc n)))))
+    (u8-vec-set-u56 reasm 528 acc)
+    (let* (((fbuf !u8-vec) (gatt/gatt-fragment-l2cap-buf! (gatt/L2CAP-CID-ATT) pdu256 256 27 fbuf))
+           ((reasm !u8-vec) (hci/ble-hci-reasm-buf! fbuf (hci/ATT-OP-READ-RSP) reasm))
+           (n (u8-vec-u16-at reasm 520)))
+      (loop-ble-gatt (fx- i 1) pdu256 fbuf reasm (fx+ acc n)))))
 
-;; Collect batch timings for BLE GATT 256 B fragment + HCI reassembly.
-(def- collect-ble-gatt ((rem i64) (iters i64) (h-armed hci/BleHciState) (pdu256 str)
+;; Collect batch timings for BLE GATT 256 B fragment + HCI reassembly, reusing reasm across batches.
+(def- collect-ble-gatt ((rem i64) (iters i64) (pdu256 &u8-vec) (reasm !u8-vec)
                         (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-ble-gatt iters h-armed pdu256 0))
+    (let* (((fbuf !u8-vec) (u8-vec-make (gatt/BLE-FRAG-BUF-BYTES) 0))
+           (t0 (sys-time-ns))
+           ((reasm !u8-vec) (loop-ble-gatt iters pdu256 fbuf reasm 0))
            (dt (fx- (sys-time-ns) t0))
+           (c (u8-vec-u56-at reasm 528))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-ble-gatt (fx- rem 1) iters h-armed pdu256 (cons ns-op samples) (fx+ chk c)))))
+      (collect-ble-gatt (fx- rem 1) iters pdu256 reasm (cons ns-op samples) (fx+ chk c)))))
 
 ;; Pre-validate and benchmark 256 B ATT PDU L2CAP fragmentation + arrival-order HCI reassembly.
 (def- bench-ble-gatt () -> map !io
@@ -441,11 +453,19 @@
          (frags (match (gatt/gatt-fragment-l2cap (gatt/L2CAP-CID-ATT) pdu256 27)
                   ((res/Ok fs) fs)
                   ((res/Err e) (error (cat "ble fragment pre-validate failed: " e)))))
-         (got-len (feed-ble-frags h-armed frags)))
-    (if (not (and (fx= (len pdu256) 256) (fx= (length frags) 10) (fx= got-len 256)))
+         (got-len (feed-ble-frags h-armed frags))
+         (pdu-uv (str-to-uv pdu256))
+         (fchk (gatt/gatt-fragment-l2cap-buf! (gatt/L2CAP-CID-ATT) pdu-uv 256 27
+                                              (u8-vec-make (gatt/BLE-FRAG-BUF-BYTES) 0)))
+         (rchk (hci/ble-hci-reasm-buf! fchk (hci/ATT-OP-READ-RSP)
+                                       (u8-vec-make 544 0))))
+    (if (not (and (fx= (len pdu256) 256) (fx= (length frags) 10) (fx= got-len 256)
+                  (fx= (u8-vec-u16-at rchk 520) 256) (u8-vec-eq-range rchk 0 pdu-uv 0 256)))
       (error "ble 256B fragment+reasm pre-validation failed"))
-    (let* ((warm (loop-ble-gatt 1000 h-armed pdu256 0))
-           (res (collect-ble-gatt 100 100 h-armed pdu256 nil 0)))
+    (let* (((wreasm !u8-vec) (loop-ble-gatt 1000 pdu-uv (u8-vec-make (gatt/BLE-FRAG-BUF-BYTES) 0)
+                                            (u8-vec-make 544 0) 0))
+           (warm (u8-vec-u56-at wreasm 528))
+           (res (collect-ble-gatt 100 100 pdu-uv wreasm nil 0)))
       (if (not (fx= warm 256000)) (error "ble gatt warmup checksum mismatch"))
       (make-bench-entry "ble_gatt_256b_fragment_and_reasm"
                         "ble-gatt 256B frag+reasm (10 frags)"
@@ -497,27 +517,33 @@
          (feed-wpan-frags (car pr) peer dst-ext (cdr frags))
          (len (cdr pr)))))))
 
-;; Run n iterations of 1,280 B WPAN IPHC decompress + 12-fragment reassembly.
-(def- loop-wpan-12frag ((i i64) (tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig)
-                        (dst-ext str) (frags (list str)) (acc i64)) -> i64
+;; Pack a list of 12 WPAN fragments into flat fpack (stride 128 B) and flens (u16[12]).
+(def- pack-wpan-frags-loop ((fs (list str)) (k i64) (fpack !u8-vec) (flens !u8-vec)) -> (pair u8-vec u8-vec)
+  (if (null fs)
+    (cons fpack flens)
+    (let* ((s (car fs))
+           ((fpack !u8-vec) (u8-vec-copy-str fpack (fxshl k 7) s))
+           ((flens !u8-vec) (u8-vec-set-u16 flens (fxshl k 1) (len s))))
+      (pack-wpan-frags-loop (cdr fs) (fx+ k 1) fpack flens))))
+
+;; Feed all 12 packed fragments into zero-alloc wpan-6lo-ingest-frag-buf!.
+(def- feed-wpan-buf-loop ((k i64) (tbl !u8-vec) (meta &u8-vec) (fpack &u8-vec) (flens &u8-vec)) -> !u8-vec
+  (if (fx>= k 12)
+    tbl
+    (let* ((fl (u8-vec-u16-at flens (fxshl k 1)))
+           ((tbl !u8-vec) (wpan/wpan-6lo-ingest-frag-buf! tbl meta fpack (fxshl k 7) fl 1000))
+           (st (wpan/wpan-6lo-tbl-buf-status tbl)))
+      (if (fx= st 0) (feed-wpan-buf-loop (fx+ k 1) tbl meta fpack flens) tbl))))
+
+;; Run n iterations of zero-alloc 1,280 B WPAN IPHC decompress + 12-fragment reassembly, writing chk at tbl[6920].
+(def- loop-wpan-12frag ((i i64) (tbl !u8-vec) (meta &u8-vec) (fpack &u8-vec) (flens &u8-vec) (acc i64)) -> !u8-vec
   (if (fx<= i 0)
-    acc
-    (let ((n (feed-wpan-frags tbl peer dst-ext frags)))
-      (loop-wpan-12frag (fx- i 1) tbl peer dst-ext frags (fx+ acc n)))))
+    (u8-vec-set-u56 tbl 6920 acc)
+    (let* (((tbl !u8-vec) (feed-wpan-buf-loop 0 tbl meta fpack flens))
+           (st (wpan/wpan-6lo-tbl-buf-status tbl)))
+      (loop-wpan-12frag (fx- i 1) tbl meta fpack flens (fx+ acc (if (fx= st 65535) 0 st))))))
 
-;; Collect batch timings for 1,280 B WPAN IPHC + 12-fragment reassembly.
-(def- collect-wpan-12frag ((rem i64) (iters i64) (tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig)
-                           (dst-ext str) (frags (list str)) (samples (list f64)) (chk i64))
-    -> (pair (list f64) i64) !io
-  (if (fx<= rem 0)
-    (cons samples chk)
-    (let* ((t0 (sys-time-ns))
-           (c (loop-wpan-12frag iters tbl peer dst-ext frags 0))
-           (dt (fx- (sys-time-ns) t0))
-           (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wpan-12frag (fx- rem 1) iters tbl peer dst-ext frags (cons ns-op samples) (fx+ chk c)))))
-
-;; Pre-populate 3 live partial reassembly slots (tags 101..103) for the 4-slot benchmark.
+;; Pre-populate 3 live partial reassembly slots (tags 101..103) in immutable table for pre-validation.
 (def- mk-wpan-3slot-table ((peer wpan/WpanPeerConfig) (src16 str) (dst16 str)
                            (dst-ext str)) -> wpan/SixLoReasmTable
   (let* ((t0 (wpan/wpan-6lo-reasm-new 1 1))
@@ -525,9 +551,32 @@
          (p2 (mk-frag1 1280 102 (mk-iphc-udp src16 dst16 5683 5683 4660 (mk-bytes 56 66))))
          (p3 (mk-frag1 1280 103 (mk-iphc-udp src16 dst16 5683 5683 4660 (mk-bytes 56 67))))
          (t1 (car (res/ok-val (wpan/wpan-6lo-ingest-frag t0 peer 1 1 1 dst-ext p1 1000 0 0))))
-         (t2 (car (res/ok-val (wpan/wpan-6lo-ingest-frag t1 peer 1 1 1 dst-ext p2 1000 0 0))))
-         (t3 (car (res/ok-val (wpan/wpan-6lo-ingest-frag t2 peer 1 1 1 dst-ext p3 1000 0 0)))))
-    t3))
+         (t2 (car (res/ok-val (wpan/wpan-6lo-ingest-frag t1 peer 1 1 1 dst-ext p2 1000 0 0)))))
+    (car (res/ok-val (wpan/wpan-6lo-ingest-frag t2 peer 1 1 1 dst-ext p3 1000 0 0)))))
+
+;; Pre-populate 3 live partial slots (tags 101..103) in flat !u8-vec table for the 4-slot benchmark.
+(def- mk-wpan-3slot-buf ((meta &u8-vec) (src16 str) (dst16 str)) -> !u8-vec
+  (let* ((p1 (str-to-uv (mk-frag1 1280 101 (mk-iphc-udp src16 dst16 5683 5683 4660 (mk-bytes 56 65)))))
+         (p2 (str-to-uv (mk-frag1 1280 102 (mk-iphc-udp src16 dst16 5683 5683 4660 (mk-bytes 56 66)))))
+         (p3 (str-to-uv (mk-frag1 1280 103 (mk-iphc-udp src16 dst16 5683 5683 4660 (mk-bytes 56 67)))))
+         ((t0 !u8-vec) (wpan/wpan-6lo-tbl-buf-new))
+         ((t1 !u8-vec) (wpan/wpan-6lo-ingest-frag-buf! t0 meta p1 0 (u8-vec-len p1) 1000))
+         ((t2 !u8-vec) (wpan/wpan-6lo-ingest-frag-buf! t1 meta p2 0 (u8-vec-len p2) 1000)))
+    (wpan/wpan-6lo-ingest-frag-buf! t2 meta p3 0 (u8-vec-len p3) 1000)))
+
+;; Collect batch timings for 1,280 B WPAN IPHC + 12-fragment reassembly, reusing tbl across batches.
+(def- collect-wpan-12frag ((rem i64) (iters i64) (tbl !u8-vec)
+                           (meta &u8-vec) (fpack &u8-vec) (flens &u8-vec)
+                           (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+  (if (fx<= rem 0)
+    (cons samples chk)
+    (let* ((t0 (sys-time-ns))
+           ((tbl !u8-vec) (loop-wpan-12frag iters tbl meta fpack flens 0))
+           (dt (fx- (sys-time-ns) t0))
+           (c (u8-vec-u56-at tbl 6920))
+           (ns-op (f64/ (f64 dt) (f64 iters))))
+      (collect-wpan-12frag (fx- rem 1) iters tbl meta fpack flens
+                           (cons ns-op samples) (fx+ chk c)))))
 
 ;; Pre-validate and benchmark 1,280 B WPAN IPHC + 12-frag reassembly (1 slot or 4 slots).
 (def- bench-wpan-12frag ((four-slots bool)) -> map !io
@@ -539,6 +588,10 @@
          (frags (mk-wpan-12frags src16 dst16 104))
          (tbl (if four-slots (mk-wpan-3slot-table peer src16 dst16 dst-ext) (wpan/wpan-6lo-reasm-new 1 1)))
          (pre-len (feed-wpan-frags tbl peer dst-ext frags))
+         (meta (str-to-uv (cat src-ext dst-ext src16)))
+         (fp (pack-wpan-frags-loop frags 0 (u8-vec-make 1536 0) (u8-vec-make 24 0)))
+         (fpack (car fp))
+         (flens (cdr fp))
          (id (if four-slots
                "wpan_iphc_1280b_decompress_and_12frag_reasm_4slots"
                "wpan_iphc_1280b_decompress_and_12frag_reasm_1slot"))
@@ -547,30 +600,33 @@
                 "wpan-iphc 1280B + 12-frag reasm (1 slot)")))
     (if (not (and (fx= (length frags) 12) (fx= pre-len 1280)))
       (error (cat "wpan 12-frag pre-validation failed: " id)))
-    (let* ((warm (loop-wpan-12frag 1000 tbl peer dst-ext frags 0))
-           (res (collect-wpan-12frag 100 100 tbl peer dst-ext frags nil 0)))
+    (let* (((wtbl0 !u8-vec) (if four-slots (mk-wpan-3slot-buf meta src16 dst16) (wpan/wpan-6lo-tbl-buf-new)))
+           ((wtbl1 !u8-vec) (loop-wpan-12frag 1000 wtbl0 meta fpack flens 0))
+           (warm (u8-vec-u56-at wtbl1 6920))
+           (res (collect-wpan-12frag 100 100 wtbl1 meta fpack flens nil 0)))
       (if (not (fx= warm 1280000)) (error (cat "wpan 12-frag warmup mismatch: " id)))
       (make-bench-entry id lbl "codec" "pure_codec" 1000 100 100 (car res) (cdr res)))))
 
-;; Run n iterations of wwan-ntb-deframe on a 4-datagram 1,500 B NTB blob.
-(def- loop-wwan-ntb ((i i64) (params wwan/NtbParams) (ntb str) (acc i64)) -> i64
+;; Run n iterations of zero-alloc wwan-ntb-deframe-buf!, writing checksum at ws[6328].
+(def- loop-wwan-ntb ((i i64) (params wwan/NtbParams) (ntb &u8-vec) (rx-len i64)
+                     (ws !u8-vec) (acc i64)) -> !u8-vec
   (if (fx<= i 0)
-    acc
-    (let ((cnt (match (wwan/wwan-ntb-deframe params 0 ntb 6)
-                 ((res/Ok ds) (length ds))
-                 ((res/Err _) 0))))
-      (loop-wwan-ntb (fx- i 1) params ntb (fx+ acc cnt)))))
+    (u8-vec-set-u56 ws 6328 acc)
+    (let* (((ws !u8-vec) (wwan/wwan-ntb-deframe-buf! params ntb rx-len 0 6 ws))
+           (cnt (wwan/wwan-ntb-ws-count ws)))
+      (loop-wwan-ntb (fx- i 1) params ntb rx-len ws (fx+ acc cnt)))))
 
-;; Collect batch timings for WWAN NTB16/NTB32 4-datagram deframing.
-(def- collect-wwan-ntb ((rem i64) (iters i64) (params wwan/NtbParams) (ntb str)
-                        (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+;; Collect batch timings for WWAN NTB16/NTB32 4-datagram deframing, reusing ws across batches.
+(def- collect-wwan-ntb ((rem i64) (iters i64) (params wwan/NtbParams) (ntb &u8-vec) (rx-len i64)
+                        (ws !u8-vec) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-wwan-ntb iters params ntb 0))
+           ((ws !u8-vec) (loop-wwan-ntb iters params ntb rx-len ws 0))
            (dt (fx- (sys-time-ns) t0))
+           (c (u8-vec-u56-at ws 6328))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-wwan-ntb (fx- rem 1) iters params ntb (cons ns-op samples) (fx+ chk c)))))
+      (collect-wwan-ntb (fx- rem 1) iters params ntb rx-len ws (cons ns-op samples) (fx+ chk c)))))
 
 ;; Pre-validate and benchmark MBIM NTB16 or NTB32 4 x 1,500 B datagram deframing.
 (def- bench-wwan-ntb ((is32 bool)) -> map !io
@@ -585,12 +641,17 @@
          (dec (match (wwan/wwan-ntb-deframe params 0 ntb 6)
                 ((res/Ok ds) ds)
                 ((res/Err e) (error (cat "wwan ntb pre-validate failed: " e)))))
+         (ntb-uv (str-to-uv ntb))
+         (wschk (wwan/wwan-ntb-deframe-buf! params ntb-uv (len ntb) 0 6
+                                            (u8-vec-make (wwan/WWAN-NTB-WS-BYTES) 0)))
          (id (if is32 "wwan_ntb32_1500b_4dgram_deframe" "wwan_ntb16_1500b_4dgram_deframe"))
          (lbl (if is32 "wwan-ntb32 4x1500B deframe" "wwan-ntb16 4x1500B deframe")))
-    (if (not (and (fx= (length blobs) 1) (fx= (length dec) 4) (fx= (len (car dec)) 1500)))
+    (if (not (and (fx= (length blobs) 1) (fx= (length dec) 4) (fx= (len (car dec)) 1500)
+                  (fx= (wwan/wwan-ntb-ws-count wschk) 4)))
       (error (cat "wwan ntb pre-validation invariant failed: " id)))
-    (let* ((warm (loop-wwan-ntb 1000 params ntb 0))
-           (res (collect-wwan-ntb 100 100 params ntb nil 0)))
+    (let* (((wws !u8-vec) (loop-wwan-ntb 1000 params ntb-uv (len ntb) (u8-vec-make (wwan/WWAN-NTB-WS-BYTES) 0) 0))
+           (warm (u8-vec-u56-at wws 6328))
+           (res (collect-wwan-ntb 100 100 params ntb-uv (len ntb) wws nil 0)))
       (if (not (fx= warm 4000)) (error (cat "wwan ntb warmup mismatch: " id)))
       (make-bench-entry id lbl "codec" "pure_codec" 1000 100 100 (car res) (cdr res)))))
 
