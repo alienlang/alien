@@ -256,7 +256,7 @@
           (t (cons t t)))))))
 
 ;; Allocates a private `0700` temp directory, runs strict Lean 4 verification, and removes the temp directory unconditionally.
-(def- xal-as-verify-lean ((opts (map str any)) (mod-name str) (src str) (import-pre bool) (pre-mod str)) -> xal-ResPair (!fs !exec !try)
+(def xal-as-verify-lean ((opts (map str any)) (mod-name str) (src str) (import-pre bool) (pre-mod str)) -> xal-ResPair (!fs !exec !try)
   (let ((lean-bin (xal-resolve-lean (get-or opts "lean" nil))))
     (if (null lean-bin)
       (cons nil "--verify-lean requires a lean binary (pass --lean <path> or install ~/.local/bin/lean)")
@@ -322,7 +322,7 @@
     (cond
       ((not (xal-as-valid-lean-mod-p mod-name)) (xal-err (cat "invalid Lean --module name: " mod-name)))
       ((and (not (null pre-mod-raw)) (not import-pre)) (xal-err "--prelude-module requires --import-prelude"))
-      ((not (xal-as-valid-lean-mod-p pre-mod)) (xal-err (cat "invalid --prelude-module name: " pre-mod)))
+      ((not (xal-as-valid-lean-seg-p pre-mod)) (xal-err (cat "invalid --prelude-module name (single non-keyword identifier required): " pre-mod)))
       ((not (or (equal mmio-model "trace") (equal mmio-model "ram")))
        (xal-err (cat "invalid --mmio-model (expected trace or ram): " mmio-model)))
       ((and (not (null isa-oracle)) (not (or (equal isa-oracle "x86-64") (equal isa-oracle "aarch64"))))
