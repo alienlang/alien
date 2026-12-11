@@ -73,9 +73,10 @@
          (k-fit (ir/make-kernel "adsp_fitstk" 16 1 1 (list 48000) 4 8 4 t 16384 nil
                   (list (ir/make-step "n0" (ir/SKFrame) 1 1 (list (ir/SOut 0 (deep-add 240 fused-leaf)))))))
          (p-fit (sc/program-build k-fit 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         ;; 241 right-nested FAdd -> 4112B > 4096B (must reject!).
+         ;; 266 live `SLet` locals -> >= 241 stack spill slots -> >4096B frame (must reject fail-closed!).
          (k-big (ir/make-kernel "adsp_bigstk" 16 1 1 (list 48000) 4 8 4 t 16384 nil
-                  (list (ir/make-step "n0" (ir/SKFrame) 1 1 (list (ir/SOut 0 (deep-add 241 fused-leaf)))))))
+                  (list (ir/make-step "n0" (ir/SKFrame) 1 1
+                          (append (mk-live-lets 266 nil) (list (ir/SOut 0 (sum-live-lets 266 fused-leaf))))))))
          (p-big (sc/program-build k-big 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
     (and (match (ea/emit-a64-elf pu) ((res/Err _) t) (_ nil))
          (match (ea/emit-a64-macho pu (om/PLAT-MACOS)) ((res/Err _) t) (_ nil))
