@@ -10,8 +10,9 @@
 ;;;   * dcn-tc-wide-bwd-dw-red4-ptx(-for): batched 4-layer deterministic Split-K reduction (grid.y = 4)
 ;;; Launch safety: traps fail-closed (CUDA 719) before any global access or barrier on bad %ntid,
 ;;; bad %nctaid, insufficient dynamic SMEM, dimensions outside [1, 2^30-1], undersized p_*_len
-;;; buffers (exact 64-bit mul.wide.u32), sub-element misalignment, or intra-layer and cross-layer
-;;; output/workspace/input aliasing (all c_i/c_j, ws_i/ws_j, c_j/ws_i, c_j/a_i, c_j/b_i, ws_j/a_i, ws_j/b_i pairs).
+;;; buffers (exact 64-bit mul.wide.u32), NULL pointers (0x0), sub-element misalignment, or intra-layer
+;;; and cross-layer output/workspace/input aliasing (all c_i/c_j, ws_i/ws_j, c_j/ws_i, c_j/a_i, c_j/b_i,
+;;; ws_j/a_i, ws_j/b_i pairs).
 
 (module ml.cuda_dcn_tc_dw
   (export dcn-tc-wide-bwd-dw-eligible-p dcn-tc-wide-bwd-dw-splits
@@ -132,10 +133,11 @@
                (ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))))
        (or-ptrs (cdr pnames) acc-rd tmp-rd nil))))
 
-  ;; Traps if byte intervals [p1, p1 + len1) and [p2, p2 + len2) overlap or wrap 64-bit address space.
+  ;; Traps if p1 or p2 is NULL, or byte intervals [p1, p1 + len1) and [p2, p2 + len2) overlap or wrap 64-bit address space.
   (def- dw-guard-disjoint ((p1 str) (n1 str) (p2 str) (n2 str)) -> (list str)
     (list (ins (cat "ld.param.u64 %rd20, [" p1 "]")) (ins (cat "ld.param.u64 %rd22, [" p2 "]"))
-          (ins (cat "add.u64 %rd24, %rd20, " n1)) (ins "setp.lt.u64 %p0, %rd24, %rd20")
+          (ins "setp.eq.u64 %p0, %rd20, 0") (ins "setp.eq.u64 %p1, %rd22, 0") (ins "or.pred %p0, %p0, %p1")
+          (ins (cat "add.u64 %rd24, %rd20, " n1)) (ins "setp.lt.u64 %p1, %rd24, %rd20") (ins "or.pred %p0, %p0, %p1")
           (ins (cat "add.u64 %rd25, %rd22, " n2)) (ins "setp.lt.u64 %p1, %rd25, %rd22")
           (ins "or.pred %p0, %p0, %p1") (ins "setp.lt.u64 %p1, %rd20, %rd25")
           (ins "setp.lt.u64 %p2, %rd22, %rd24") (ins "and.pred %p1, %p1, %p2")
@@ -253,13 +255,16 @@
       (dw-guard-disjoint "p_ws" "%rd26" "p_a" "%rd17") (dw-guard-disjoint "p_ws" "%rd26" "p_b" "%rd18")
       (dw-guard-disjoint "p_ws" "%rd26" "p_c" "%rd19") (list "L_dw_gdone:"))))
 
-  ;; Accumulates overlap/wrap of [r1, r1 + n1) against all 4 params into pacc (skipping self-reg == j when non-empty).
+  ;; Accumulates NULL-ptr, wrap, or overlap of [r1, r1 + n1) against all 4 params into pacc (skipping overlap when self-reg == j).
   (def- dw-disjoint-vs4-or ((r1 str) (n1 str) (ps (list str)) (n2 str) (pacc str) (self-reg str)) -> (list str)
     (for-range 0 4
       (lambda ((j i64))
         (append
          (list (ins (cat "ld.param.u64 %rd22, [" (at ps j) "]"))
-               (ins (cat "add.u64 %rd24, " r1 ", " n1)) (ins (cat "setp.lt.u64 %p0, %rd24, " r1))
+               (ins (cat "setp.eq.u64 %p0, " r1 ", 0")) (ins "setp.eq.u64 %p1, %rd22, 0")
+               (ins "or.pred %p0, %p0, %p1")
+               (ins (cat "add.u64 %rd24, " r1 ", " n1)) (ins (cat "setp.lt.u64 %p1, %rd24, " r1))
+               (ins "or.pred %p0, %p0, %p1")
                (ins (cat "add.u64 %rd25, %rd22, " n2)) (ins "setp.lt.u64 %p1, %rd25, %rd22")
                (ins "or.pred %p0, %p0, %p1") (ins (cat "setp.lt.u64 %p1, " r1 ", %rd25"))
                (ins "setp.lt.u64 %p2, %rd22, %rd24") (ins "and.pred %p1, %p1, %p2"))

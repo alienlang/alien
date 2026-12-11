@@ -1030,8 +1030,7 @@
 
 ;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
 (def- showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
-  (let* ((arun (if (sh/file-exists? "build/alien-run") "build/alien-run" "alien-run"))
-         (r (sh/exec-cmd (list (timeout-path) "120" arun "--lib-dir" "lib"
+  (let* ((r (sh/exec-cmd (list (timeout-path) "120" (alien-run) "--lib-dir" "lib"
                                "examples/media/render_showcase_gif.aln" "--check") "")))
     (if (= (at r 0) 0)
       (progn (print "[PASS] examples/media/render_showcase_gif.aln --check") (list 0 0))
