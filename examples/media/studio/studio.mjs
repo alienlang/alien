@@ -41,11 +41,30 @@ export const FORMAT_META = Object.freeze({
 });
 
 /**
+ * Validates positive integer image dimensions and RGBA/RGB/GRAY buffer byte length.
+ */
+function assertDimsAndBuf(buf, w, h, bpp, fnName) {
+  if (!(buf instanceof Uint8Array)) {
+    throw new TypeError(`${fnName}: pixel buffer must be a Uint8Array`);
+  }
+  if (!Number.isSafeInteger(w) || w <= 0 || !Number.isSafeInteger(h) || h <= 0) {
+    throw new RangeError(`${fnName}: invalid dimensions ${w}x${h}`);
+  }
+  const need = w * h * bpp;
+  if (buf.byteLength < need) {
+    throw new RangeError(`${fnName}: buffer too small (${buf.byteLength} < ${need})`);
+  }
+}
+
+/**
  * Builds a minimal valid little-endian TIFF IFD0 orientation payload.
  * @param {number} ori Orientation 1..8
  * @returns {Uint8Array}
  */
 export function makeExifTiff(ori) {
+  if (!Number.isInteger(ori) || ori < 1 || ori > 8) {
+    throw new RangeError(`makeExifTiff: orientation must be an integer in 1..8 (got ${ori})`);
+  }
   const b = new Uint8Array(26);
   const dv = new DataView(b.buffer);
   b[0] = 0x49;
@@ -68,6 +87,10 @@ export function makeExifTiff(ori) {
  * @returns {Uint8Array}
  */
 export function injectJpegExif(jpegBytes, ori) {
+  if (!(jpegBytes instanceof Uint8Array) || jpegBytes.byteLength < 2 ||
+      jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
+    throw new RangeError('injectJpegExif: input must be a JPEG starting with SOI (FF D8)');
+  }
   const tiff = makeExifTiff(ori);
   const segLen = 2 + 6 + tiff.length;
   const out = new Uint8Array(2 + 2 + segLen + (jpegBytes.length - 2));
@@ -89,11 +112,18 @@ export function injectJpegExif(jpegBytes, ori) {
  * @returns {Uint8Array}
  */
 export function toRgba8(decoded) {
+  if (!decoded || typeof decoded !== 'object') {
+    throw new TypeError('toRgba8: decoded frame object is required');
+  }
   const { pixels, width, height, pixelFormat } = decoded;
   const count = width * height;
-  if (pixelFormat === AMM_PIX_RGBA8) return pixels;
-  const out = new Uint8Array(count * 4);
+  if (pixelFormat === AMM_PIX_RGBA8) {
+    assertDimsAndBuf(pixels, width, height, 4, 'toRgba8');
+    return pixels;
+  }
   if (pixelFormat === AMM_PIX_RGB8) {
+    assertDimsAndBuf(pixels, width, height, 3, 'toRgba8');
+    const out = new Uint8Array(count * 4);
     for (let i = 0, j = 0; i < count; i++, j += 4) {
       const k = i * 3;
       out[j] = pixels[k];
@@ -104,6 +134,8 @@ export function toRgba8(decoded) {
     return out;
   }
   if (pixelFormat === AMM_PIX_GRAY8) {
+    assertDimsAndBuf(pixels, width, height, 1, 'toRgba8');
+    const out = new Uint8Array(count * 4);
     for (let i = 0, j = 0; i < count; i++, j += 4) {
       const g = pixels[i];
       out[j] = g;
@@ -113,7 +145,7 @@ export function toRgba8(decoded) {
     }
     return out;
   }
-  return pixels;
+  throw new RangeError(`toRgba8: unsupported pixelFormat ${pixelFormat}`);
 }
 
 /**
@@ -125,6 +157,7 @@ export function toRgba8(decoded) {
  * @returns {{ nv21: Uint8Array, yStride: number, uvStride: number }}
  */
 export function rgbaToNv21(rgba, w, h) {
+  assertDimsAndBuf(rgba, w, h, 4, 'rgbaToNv21');
   const uvW = (w + 1) >> 1;
   const uvH = (h + 1) >> 1;
   const yStride = w;
@@ -310,6 +343,7 @@ function makeGradientPhotoRgba() {
  * @returns {Uint8Array}
  */
 export function rgbaToRgb8(rgba, w, h) {
+  assertDimsAndBuf(rgba, w, h, 4, 'rgbaToRgb8');
   const count = w * h;
   const out = new Uint8Array(count * 3);
   for (let i = 0, j = 0; i < count; i++, j += 4) {
@@ -372,6 +406,10 @@ export function generateBuiltinSamples(media) {
  * @returns {Uint8Array}
  */
 export function applyCameraPreset(media, rgba, width, height, presetId) {
+  assertDimsAndBuf(rgba, width, height, 4, 'applyCameraPreset');
+  if (!Number.isInteger(presetId) || presetId < 0 || presetId > 5) {
+    throw new RangeError(`applyCameraPreset: presetId must be an integer in 0..5 (got ${presetId})`);
+  }
   if (presetId === 0) return rgba;
   const { nv21, yStride, uvStride } = rgbaToNv21(rgba, width, height);
   const graded = media.cameraGrade(nv21, width, height, yStride, uvStride, width, height, presetId, 42);
@@ -388,9 +426,11 @@ function fmtBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+export const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+
 export const STUDIO_WASM_OPTS = {
   expectedProfile: 1,
-  inCap: 16 * 1024 * 1024,
+  inCap: 32 * 1024 * 1024,
   outCap: 64 * 1024 * 1024,
 };
 
@@ -452,6 +492,7 @@ function initStudioDom() {
   let currentPreset = 0;
   let lastEncoded = null;
   let lastDownloadUrl = null;
+  let loadSeq = 0;
 
   function ensureMedia() {
     if (media && !media.disposed && !media.trapped) return media;
@@ -465,6 +506,12 @@ function initStudioDom() {
     return media;
   }
 
+  function clearEncodeStats() {
+    encBytesEl.textContent = '--';
+    encRatioEl.textContent = '--';
+    encTimeEl.textContent = '--';
+  }
+
   function resetPreviewState() {
     currentDecoded = null;
     currentGradedRgba = null;
@@ -474,9 +521,13 @@ function initStudioDom() {
     canvas.width = 1;
     canvas.height = 1;
     ctx.clearRect(0, 0, 1, 1);
-    encBytesEl.textContent = '--';
-    encRatioEl.textContent = '--';
-    encTimeEl.textContent = '--';
+    metaSourceEl.textContent = '--';
+    metaDimsEl.textContent = '--';
+    metaExifEl.textContent = '--';
+    metaGradeEl.textContent = '--';
+    exifDetailEl.textContent = 'Detected orientation: --';
+    latencyEl.textContent = 'Decode: -- ms';
+    clearEncodeStats();
   }
 
   function showError(msg) {
@@ -496,12 +547,23 @@ function initStudioDom() {
     }
   }
 
+  function recoverIfTrapped() {
+    if (media && (media.trapped || media.disposed)) {
+      try {
+        ensureMedia();
+      } catch (_) {
+        statusEl.textContent = 'Wasm32 Trapped';
+        statusEl.className = 'pill pill-error';
+      }
+    }
+  }
+
   function renderActiveFrame() {
     if (!currentSource) return;
-    const m = ensureMedia();
-    if (!m) return;
     clearError();
     try {
+      const m = ensureMedia();
+      if (!m) return;
       const autoOrient = Boolean(autoOrientEl.checked);
       const t0 = performance.now();
       const decoded = m.decode(currentSource.bytes, studioDecodeLimits(autoOrient));
@@ -532,26 +594,20 @@ function initStudioDom() {
       runEncode();
     } catch (err) {
       resetPreviewState();
-      if (media && (media.trapped || media.disposed)) {
-        try {
-          ensureMedia();
-        } catch (_) {
-          statusEl.textContent = 'Wasm32 Trapped';
-          statusEl.className = 'pill pill-error';
-        }
-      }
+      recoverIfTrapped();
       showError(fmtErr(err));
     }
   }
 
   function runEncode() {
     if (!currentDecoded || !currentGradedRgba) return;
-    const m = ensureMedia();
-    if (!m) return;
     clearError();
     try {
+      const m = ensureMedia();
+      if (!m) return;
       const dstFmt = Number(formatEl.value);
       const meta = FORMAT_META[dstFmt];
+      if (!meta) throw new Error(`Unsupported output format: ${formatEl.value}`);
       const quality = Number(qualitySliderEl.value);
       qualityRowEl.style.opacity = meta.lossy ? '1' : '0.5';
       qualitySliderEl.disabled = !meta.lossy;
@@ -577,20 +633,15 @@ function initStudioDom() {
     } catch (err) {
       lastEncoded = null;
       downloadBtn.disabled = true;
-      if (media && (media.trapped || media.disposed)) {
-        try {
-          ensureMedia();
-        } catch (_) {
-          statusEl.textContent = 'Wasm32 Trapped';
-          statusEl.className = 'pill pill-error';
-        }
-      }
+      clearEncodeStats();
+      recoverIfTrapped();
       showError(fmtErr(err));
     }
   }
 
   function selectSample(key) {
     if (!samples || !samples[key]) return;
+    loadSeq += 1;
     sampleBtns.forEach((b) => b.classList.toggle('active', b.dataset.sample === key));
     currentSource = samples[key];
     renderActiveFrame();
@@ -598,15 +649,33 @@ function initStudioDom() {
 
   function loadUserFile(file) {
     if (!file) return;
+    const seq = ++loadSeq;
     sampleBtns.forEach((b) => b.classList.remove('active'));
+    if (file.size === 0) {
+      currentSource = null;
+      resetPreviewState();
+      showError('Selected file is empty (0 B).');
+      return;
+    }
+    if (file.size > STUDIO_MAX_UPLOAD_BYTES) {
+      currentSource = null;
+      resetPreviewState();
+      showError(`Selected file (${fmtBytes(file.size)}) exceeds the ${fmtBytes(STUDIO_MAX_UPLOAD_BYTES)} Studio input limit.`);
+      return;
+    }
     file.arrayBuffer().then((buf) => {
+      if (seq !== loadSeq) return;
       currentSource = {
         name: file.name || 'uploaded-image',
         format: file.type || 'Custom',
         bytes: new Uint8Array(buf),
       };
       renderActiveFrame();
-    }).catch((err) => showError(`Failed to read file: ${err?.message ?? String(err)}`));
+    }).catch((err) => {
+      if (seq !== loadSeq) return;
+      resetPreviewState();
+      showError(`Failed to read file: ${err?.message ?? String(err)}`);
+    });
   }
 
   sampleBtns.forEach((btn) => {
@@ -669,7 +738,21 @@ function initStudioDom() {
 
   window.addEventListener('pageshow', (ev) => {
     if (ev.persisted && wasmModule) {
-      ensureMedia();
+      try {
+        ensureMedia();
+      } catch (err) {
+        statusEl.textContent = 'Wasm32 Trapped';
+        statusEl.className = 'pill pill-error';
+        showError(fmtErr(err));
+      }
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    revokeDownloadUrl();
+    if (media) {
+      try { media.dispose(); } catch (_) { /* ignore */ }
+      media = null;
     }
   });
 
