@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -468,12 +469,15 @@ static int run_alien_arm_v2(const char *dir, int64_t nrows, const char *db_name,
 
     AdmDbHandle *db = NULL;
     int32_t w = 0, d = 0;
+    struct rusage ru0, ru_open, ru_q1, ru_q100;
+    (void)getrusage(RUSAGE_SELF, &ru0);
     double t0 = now_ms();
     if (adm_db_open_with_opts2(sh, db_name, &opts, &db, &w, &d) != ADM_OK) {
         fprintf(stderr, "run_alien_arm_v2(%s): open failed\n", arm_name);
         return 1;
     }
     double open_ms = now_ms() - t0;
+    (void)getrusage(RUSAGE_SELF, &ru_open);
     MemSnap m_open = sample_proc_status();
     uint32_t mapped_cnt = adm_db_mapped_segment_count(db);
 
@@ -489,6 +493,7 @@ static int run_alien_arm_v2(const char *dir, int64_t nrows, const char *db_name,
         return 1;
     }
     double q1_ms = now_ms() - tq1;
+    (void)getrusage(RUSAGE_SELF, &ru_q1);
     uint64_t q1_h = UINT64_C(14695981039346656037);
     q1_h = fnv1a_u64(q1_h, (uint64_t)rpk);
     q1_h = fnv1a_u64(q1_h, (uint64_t)rsc);
@@ -511,18 +516,43 @@ static int run_alien_arm_v2(const char *dir, int64_t nrows, const char *db_name,
         h = fnv1a_bytes(h, rbody, rblen);
     }
     double q100_ms = now_ms() - tq100;
+    (void)getrusage(RUSAGE_SELF, &ru_q100);
     MemSnap m_q100 = sample_proc_status();
+
+    /* Warm 2nd 100-query pass (all touched blocks now verified in VerifiedCache). */
+    double tq100w = now_ms();
+    uint64_t hw = UINT64_C(14695981039346656037);
+    for (int i = 0; i < 100; i++) {
+        int64_t qpk = 1 + ((int64_t)i * (nrows / 100)) % nrows;
+        if (adm_db_get_pk(db, 1, qpk, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
+            !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
+            fprintf(stderr, "run_alien_arm_v2(%s): warm query %d failed\n", arm_name, i);
+            return 1;
+        }
+        hw = fnv1a_u64(hw, (uint64_t)rpk);
+        hw = fnv1a_u64(hw, (uint64_t)rsc);
+        hw = fnv1a_u64(hw, (uint64_t)rblen);
+        hw = fnv1a_bytes(hw, rbody, rblen);
+    }
+    double q100_warm_ms = now_ms() - tq100w;
+    if (hw != h) {
+        fprintf(stderr, "run_alien_arm_v2(%s): warm hash mismatch\n", arm_name);
+        return 1;
+    }
 
     (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
 
     printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,"
-           "\"q100_ms\":%.3f,\"open_plus_q1_plus_q100_ms\":%.3f,"
+           "\"q100_ms\":%.3f,\"q100_warm_ms\":%.3f,\"open_plus_q1_plus_q100_ms\":%.3f,"
+           "\"open_minflt\":%ld,\"open_majflt\":%ld,\"q1_minflt\":%ld,\"q100_minflt\":%ld,"
            "\"mapped_segs\":%u,\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           arm_name, nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms, open_ms + q1_ms + q100_ms,
+           arm_name, nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms, q100_warm_ms, open_ms + q1_ms + q100_ms,
+           (long)(ru_open.ru_minflt - ru0.ru_minflt), (long)(ru_open.ru_majflt - ru0.ru_majflt),
+           (long)(ru_q1.ru_minflt - ru_open.ru_minflt), (long)(ru_q100.ru_minflt - ru_q1.ru_minflt),
            mapped_cnt, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
@@ -541,18 +571,23 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
 
     sqlite3 *sdb = NULL;
     int64_t eff_mmap = -1;
+    struct rusage ru0, ru_open, ru_q1, ru_q100;
+    (void)getrusage(RUSAGE_SELF, &ru0);
     double t0 = now_ms();
     if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) return 1;
     if (!sq_set_and_verify_mmap(sdb, mmap_512m ? INT64_C(536870912) : INT64_C(0), &eff_mmap)) {
         sqlite3_close(sdb);
         return 1;
     }
+    double t_prep0 = now_ms();
     sqlite3_stmt *sel = NULL;
     if (sqlite3_prepare_v2(sdb, "SELECT id, body, score FROM bench WHERE id=?", -1, &sel, NULL) != SQLITE_OK) {
         sqlite3_close(sdb);
         return 1;
     }
+    double prepare_ms = now_ms() - t_prep0;
     double open_ms = now_ms() - t0;
+    (void)getrusage(RUSAGE_SELF, &ru_open);
     MemSnap m_open = sample_proc_status();
 
     double tq1 = now_ms();
@@ -564,6 +599,7 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     size_t q1_blen = (size_t)sqlite3_column_bytes(sel, 1);
     int64_t q1_sc = sqlite3_column_int64(sel, 2);
     double q1_ms = now_ms() - tq1;
+    (void)getrusage(RUSAGE_SELF, &ru_q1);
     uint64_t q1_h = UINT64_C(14695981039346656037);
     q1_h = fnv1a_u64(q1_h, (uint64_t)q1_pk);
     q1_h = fnv1a_u64(q1_h, (uint64_t)q1_sc);
@@ -592,19 +628,24 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
         }
     }
     double q100_ms = now_ms() - tq100;
+    (void)getrusage(RUSAGE_SELF, &ru_q100);
     MemSnap m_q100 = sample_proc_status();
 
     sqlite3_finalize(sel);
     sqlite3_close(sdb);
 
-    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,"
+    printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"prepare_ms\":%.3f,\"q1_ms\":%.3f,\"open_plus_q1_ms\":%.3f,"
            "\"q100_ms\":%.3f,\"open_plus_q1_plus_q100_ms\":%.3f,"
+           "\"open_minflt\":%ld,\"open_majflt\":%ld,\"q1_minflt\":%ld,\"q100_minflt\":%ld,"
            "\"mapped_segs\":0,\"sqlite_mmap_bytes\":%" PRId64 ",\"q1_parity_hash\":\"%016" PRIx64 "\",\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
-           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, q1_ms, open_ms + q1_ms, q100_ms,
-           open_ms + q1_ms + q100_ms, eff_mmap, q1_h, h,
+           mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, prepare_ms, q1_ms, open_ms + q1_ms, q100_ms,
+           open_ms + q1_ms + q100_ms,
+           (long)(ru_open.ru_minflt - ru0.ru_minflt), (long)(ru_open.ru_majflt - ru0.ru_majflt),
+           (long)(ru_q1.ru_minflt - ru_open.ru_minflt), (long)(ru_q100.ru_minflt - ru_q1.ru_minflt),
+           eff_mmap, q1_h, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
