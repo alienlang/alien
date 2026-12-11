@@ -556,14 +556,17 @@
       (strbuf-to-str sb)))
 
   ;; Build RFC 8446 ClientHello (CH1 when sel-grp == 0; HRR CH2 with sel-grp key share & optional cookie).
+  ;; kex-policy: 0 = hybrid-preferred (X25519MLKEM768 + X25519), 1 = hybrid-only, 2 = classic X25519-only.
   (def- build-client-hello-opts ((ch-rand str) (hyb-share str) (x-share str) (kex-policy i64)
                                  (sni str) (alpn str) (sel-grp i64) (cookie str)) -> str
-    (let* ((groups-body (if (fx= kex-policy 1)
-                          (cat (tc/bytes-u16-be 2) (tc/bytes-u16-be (GRP-X25519-MLKEM768)))
-                          (cat (tc/bytes-u16-be 4)
-                               (cat (tc/bytes-u16-be (GRP-X25519-MLKEM768)) (tc/bytes-u16-be (GRP-X25519))))))
+    (let* ((groups-body (cond
+                          ((fx= kex-policy 1) (cat (tc/bytes-u16-be 2) (tc/bytes-u16-be (GRP-X25519-MLKEM768))))
+                          ((fx= kex-policy 2) (cat (tc/bytes-u16-be 2) (tc/bytes-u16-be (GRP-X25519))))
+                          (t (cat (tc/bytes-u16-be 4)
+                                  (cat (tc/bytes-u16-be (GRP-X25519-MLKEM768)) (tc/bytes-u16-be (GRP-X25519)))))))
            (ks-entries (cond
-                         ((fx= sel-grp (GRP-X25519)) (encode-key-share-entry (GRP-X25519) x-share))
+                         ((or (fx= sel-grp (GRP-X25519)) (fx= kex-policy 2))
+                          (encode-key-share-entry (GRP-X25519) x-share))
                          ((or (fx= sel-grp (GRP-X25519-MLKEM768)) (fx= kex-policy 1))
                           (encode-key-share-entry (GRP-X25519-MLKEM768) hyb-share))
                          (t (cat (encode-key-share-entry (GRP-X25519-MLKEM768) hyb-share)
@@ -657,8 +660,9 @@
                        (grp (if has-ks
                               (let ((ks (get exts 51))) (if (fx= (len ks) 2) (tc/u16-be-at ks 0) -1))
                               0))
-                       (grp-ok (or (fx= grp 0) (fx= grp (GRP-X25519-MLKEM768))
-                                   (and (fx= kex-policy 0) (fx= grp (GRP-X25519)))))
+                       (grp-ok (or (fx= grp 0)
+                                   (and (not (fx= kex-policy 2)) (fx= grp (GRP-X25519-MLKEM768)))
+                                   (and (not (fx= kex-policy 1)) (fx= grp (GRP-X25519)))))
                        (ck (if has-ck
                              (let ((cb (get exts 44)))
                                (if (and (fx>= (len cb) 3) (fx= (fx+ 2 (tc/u16-be-at cb 0)) (len cb)))
@@ -723,9 +727,10 @@
                            (klen (tc/u16-be-at ks 2))
                            (share (if (fx= (fx+ 4 klen) (len ks)) (sub ks 4 (len ks)) "")))
                       (cond
-                        ((and (fx= grp (GRP-X25519-MLKEM768)) (fx= klen 1120) (fx= (len share) 1120))
+                        ((and (not (fx= kex-policy 2)) (fx= grp (GRP-X25519-MLKEM768))
+                              (fx= klen 1120) (fx= (len share) 1120))
                          (make-parsedsh cipher grp share))
-                        ((and (fx= kex-policy 0) (fx= grp (GRP-X25519))
+                        ((and (not (fx= kex-policy 1)) (fx= grp (GRP-X25519))
                               (fx= klen 32) (fx= (len share) 32))
                          (make-parsedsh cipher grp share))
                         (t nil))))))))))))
@@ -1010,7 +1015,6 @@
                  (if (null roots)
                    (r/Err "ERR_ARG")
                    (let* ((lo-s (fx/ lo-ms 1000))
-                          (hi-s (fx/ (fx+ hi-ms 999) 1000))
                           (h-opt (if (fx> (len sni) 0) sni nil))
                           (opts-lo (xver/verifyopts-with-min-rsa-bits
                                      (xver/verifyopts-with-strict-san
@@ -1019,39 +1023,28 @@
                                          (xext/oid-eku-server-auth))
                                        t)
                                      2048))
-                          (opts-hi (xver/verifyopts-with-min-rsa-bits
-                                     (xver/verifyopts-with-strict-san
-                                       (xver/verifyopts-with-eku
-                                         (xver/verifyopts-with-hostname (xver/x509-verify-opts hi-s) h-opt)
-                                         (xext/oid-eku-server-auth))
-                                       t)
-                                     2048))
-                          (r-lo (xver/x509-verify-chain leaf inters roots opts-lo))
-                          (r-hi (xver/x509-verify-chain leaf inters roots opts-hi)))
+                          (r-lo (xver/x509-verify-chain leaf inters roots opts-lo)))
                      (match r-lo
                        ((r/Err _) (r/Err "ERR_NET_PROTO"))
                        ((r/Ok vr-lo)
-                        (match r-hi
-                          ((r/Err _) (r/Err "ERR_NET_PROTO"))
-                          ((r/Ok _)
-                           (let* ((vchain (xver/verifyresult-chain vr-lo))
-                                  (vbounds (certs->bounds-ms vchain nil)))
-                             (cond
-                               ((not (bounds-cover-interval-p vbounds lo-ms hi-ms))
-                                (r/Err "ERR_STATE"))
-                               ((and (fx= mode 2) (not pin-ok))
-                                (r/Err "ERR_NET_PROTO"))
-                               ((not san-ok)
-                                (r/Err "ERR_NET_PROTO"))
-                               (t
-                                (r/Ok (make-sansiopeerinfo
-                                        leaf-pk cv-pk
-                                        (xext/subjectaltname-dns-names san)
-                                        (xext/subjectaltname-ip-strings san)
-                                        t t pin-ok (hsstate-kex-hybrid hs) (hsstate-alpn hs)
-                                        (fx* (xext/x509cert-not-before-unix leaf) 1000)
-                                        (fx* (xext/x509cert-not-after-unix leaf) 1000)
-                                        (len vchain) tot-bytes vbounds aead-lim))))))))))))))
+                        (let* ((vchain (xver/verifyresult-chain vr-lo))
+                               (vbounds (certs->bounds-ms vchain nil)))
+                          (cond
+                            ((not (bounds-cover-interval-p vbounds lo-ms hi-ms))
+                             (r/Err "ERR_STATE"))
+                            ((and (fx= mode 2) (not pin-ok))
+                             (r/Err "ERR_NET_PROTO"))
+                            ((not san-ok)
+                             (r/Err "ERR_NET_PROTO"))
+                            (t
+                             (r/Ok (make-sansiopeerinfo
+                                     leaf-pk cv-pk
+                                     (xext/subjectaltname-dns-names san)
+                                     (xext/subjectaltname-ip-strings san)
+                                     t t pin-ok (hsstate-kex-hybrid hs) (hsstate-alpn hs)
+                                     (fx* (xext/x509cert-not-before-unix leaf) 1000)
+                                     (fx* (xext/x509cert-not-after-unix leaf) 1000)
+                                     (len vchain) tot-bytes vbounds aead-lim))))))))))))
             (t (r/Err "ERR_ARG")))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1083,34 +1076,37 @@
              (ml-seed (at mats 1))
              (ch-rand (at mats 2))
              (kex-pol (sansiocfg-kex-policy cfg))
-             (hyb-r (with-arena (kem/x25519-mlkem768-client-share ml-seed x-sk)))
-             (x-r (with-arena (c/x25519-base x-sk))))
-        (match hyb-r
+             (shares-r
+               (if (fx= kex-pol 2)
+                 (match (with-arena (c/x25519-base x-sk))
+                   ((r/Err _) (r/Err "ERR_STATE"))
+                   ((r/Ok xp) (r/Ok (cons "" xp))))
+                 (match (with-arena (kem/x25519-mlkem768-client-share ml-seed x-sk))
+                   ((r/Err _) (r/Err "ERR_STATE"))
+                   ((r/Ok hs) (r/Ok (cons hs (sub hs 1184 1216))))))))
+        (match shares-r
           ((r/Err _) (r/Err "ERR_STATE"))
-          ((r/Ok hyb-share)
-           (match x-r
-             ((r/Err _) (r/Err "ERR_STATE"))
-             ((r/Ok x-pub)
-              (let* ((ch-msg (build-client-hello ch-rand hyb-share x-pub kex-pol
-                                                 (sansiocfg-sni cfg) (sansiocfg-alpn cfg)))
-                     (ch-rec (sansio-build-record 22 1 ch-msg)))
-                (if (fx< out-cap (len ch-rec))
-                  (r/Err "ERR_SIZE")
-                  (let* ((wrap-key (sha256 (cat "AOS-TLS13-SANSIO-EPH-WRAP-V1" seed32)))
-                         (eph-slot (secret-slot-from-bytes wrap-key))
-                         (wrapped (if (fx> eph-slot 0)
-                                    (secret-slot-aead-seal 3 eph-slot (eph-wrap-nonce) (eph-wrap-aad) seed32)
-                                    "")))
-                    (if (or (fx<= eph-slot 0) (not (fx= (len wrapped) 48)))
-                      (progn (if (fx> eph-slot 0) (secret-slot-wipe! eph-slot) nil)
-                             (r/Err "ERR_STATE"))
-                      (let* ((cid (seed->ctx-id seed32))
-                             (bag0 (make-slotbag 0 eph-slot 0 0 0))
-                             (hs0 (make-hsstate (SANSIO-STAGE-CH-SENT) nil 0 wrapped ch-msg "" "" nil "" ""))
-                             (ctx0 (make-sansiocorectx
-                                     cid 0 0 0 (SANSIO-LIMIT-GCM) (SANSIO-SUITE-GCM) nil
-                                     eph-slot (encode-hs-blob bag0 hs0))))
-                        (r/Ok (cons ctx0 ch-rec))))))))))))))
+          ((r/Ok sp)
+           (let* ((ch-msg (build-client-hello ch-rand (car sp) (cdr sp) kex-pol
+                                               (sansiocfg-sni cfg) (sansiocfg-alpn cfg)))
+                  (ch-rec (sansio-build-record 22 1 ch-msg)))
+             (if (fx< out-cap (len ch-rec))
+               (r/Err "ERR_SIZE")
+               (let* ((wrap-key (sha256 (cat "AOS-TLS13-SANSIO-EPH-WRAP-V1" seed32)))
+                      (eph-slot (secret-slot-from-bytes wrap-key))
+                      (wrapped (if (fx> eph-slot 0)
+                                 (secret-slot-aead-seal 3 eph-slot (eph-wrap-nonce) (eph-wrap-aad) seed32)
+                                 "")))
+                 (if (or (fx<= eph-slot 0) (not (fx= (len wrapped) 48)))
+                   (progn (if (fx> eph-slot 0) (secret-slot-wipe! eph-slot) nil)
+                          (r/Err "ERR_STATE"))
+                   (let* ((cid (seed->ctx-id seed32))
+                          (bag0 (make-slotbag 0 eph-slot 0 0 0))
+                          (hs0 (make-hsstate (SANSIO-STAGE-CH-SENT) nil 0 wrapped ch-msg "" "" nil "" ""))
+                          (ctx0 (make-sansiocorectx
+                                  cid 0 0 0 (SANSIO-LIMIT-GCM) (SANSIO-SUITE-GCM) nil
+                                  eph-slot (encode-hs-blob bag0 hs0))))
+                     (r/Ok (cons ctx0 ch-rec))))))))))))
 
   ;; Compute KEX shared secret (X25519MLKEM768 or X25519) from unwrapped seed32 and ServerHello share.
   (def- compute-kex-shared ((seed32 str) (grp i64) (peer-share str)) -> (r/Result str str)
@@ -1139,32 +1135,35 @@
             (progn (wipe-slot-bag! bag0) (SansStepFatal cid "ERR_STATE"))
             (let* ((mats (with-arena (derive-eph-materials seed-opt)))
                    (x-sk (at mats 0)) (ml-seed (at mats 1)) (ch-rand (at mats 2))
-                   (hyb-r (with-arena (kem/x25519-mlkem768-client-share ml-seed x-sk)))
-                   (x-r (with-arena (c/x25519-base x-sk))))
-              (match hyb-r
+                   (cipher (parsedhrr-cipher ph))
+                   (grp (parsedhrr-group ph))
+                   (shares-r
+                     (if (or (fx= grp (GRP-X25519)) (fx= (sansiocfg-kex-policy cfg) 2))
+                       (match (with-arena (c/x25519-base x-sk))
+                         ((r/Err _) (r/Err "ERR_STATE"))
+                         ((r/Ok xp) (r/Ok (cons "" xp))))
+                       (match (with-arena (kem/x25519-mlkem768-client-share ml-seed x-sk))
+                         ((r/Err _) (r/Err "ERR_STATE"))
+                         ((r/Ok hs) (r/Ok (cons hs (sub hs 1184 1216))))))))
+              (match shares-r
                 ((r/Err _) (progn (wipe-slot-bag! bag0) (SansStepFatal cid "ERR_STATE")))
-                ((r/Ok hyb-share)
-                 (match x-r
-                   ((r/Err _) (progn (wipe-slot-bag! bag0) (SansStepFatal cid "ERR_STATE")))
-                   ((r/Ok x-pub)
-                    (let* ((cipher (parsedhrr-cipher ph))
-                           (grp (parsedhrr-group ph))
-                           (hl (tc/tls-cipher-hash-len cipher))
-                           (ch2-msg (build-client-hello-opts ch-rand hyb-share x-pub (sansiocfg-kex-policy cfg)
-                                                             (sansiocfg-sni cfg) (sansiocfg-alpn cfg)
-                                                             grp (parsedhrr-cookie ph)))
-                           (ch2-rec (sansio-build-record 22 3 ch2-msg)))
-                      (if (fx< out-cap (len ch2-rec))
-                        (SansStepRetry ctx "ERR_SIZE")
-                        (let* ((mh-msg (hs-msg 254 (tc/tls-hash hl (hsstate-transcript hs))))
-                               (tr-hrr (cat mh-msg (cat sh-msg ch2-msg)))
-                               (hrr-pin (fxor (fxshl cipher 16) grp))
-                               (hs1 (make-hsstate (SANSIO-STAGE-HRR-SENT) nil hrr-pin
-                                                  (hsstate-wrapped-sec hs) tr-hrr "" "" nil "" ""))
-                               (ctx1 (make-sansiocorectx
-                                       cid 0 0 0 (cipher->aead-limit cipher)
-                                       (cipher->suite-id cipher) nil eph-slot (encode-hs-blob bag0 hs1))))
-                          (SansStepOk ctx1 ch2-rec (SansEvNone)))))))))))))))
+                ((r/Ok sp)
+                 (let* ((hl (tc/tls-cipher-hash-len cipher))
+                        (ch2-msg (build-client-hello-opts ch-rand (car sp) (cdr sp) (sansiocfg-kex-policy cfg)
+                                                          (sansiocfg-sni cfg) (sansiocfg-alpn cfg)
+                                                          grp (parsedhrr-cookie ph)))
+                        (ch2-rec (sansio-build-record 22 3 ch2-msg)))
+                   (if (fx< out-cap (len ch2-rec))
+                     (SansStepRetry ctx "ERR_SIZE")
+                     (let* ((mh-msg (hs-msg 254 (tc/tls-hash hl (hsstate-transcript hs))))
+                            (tr-hrr (cat mh-msg (cat sh-msg ch2-msg)))
+                            (hrr-pin (fxor (fxshl cipher 16) grp))
+                            (hs1 (make-hsstate (SANSIO-STAGE-HRR-SENT) nil hrr-pin
+                                               (hsstate-wrapped-sec hs) tr-hrr "" "" nil "" ""))
+                            (ctx1 (make-sansiocorectx
+                                    cid 0 0 0 (cipher->aead-limit cipher)
+                                    (cipher->suite-id cipher) nil eph-slot (encode-hs-blob bag0 hs1))))
+                       (SansStepOk ctx1 ch2-rec (SansEvNone)))))))))))))
 
   ;; Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
   (def- step-server-hello ((ctx SansIoCoreCtx) (cfg SansIoCfg) (bag0 SlotBag) (hs HsState)

@@ -450,7 +450,7 @@
 (def- t-noise-audit ((tl Tally)) -> Tally
   (let* ((key (rep-byte 7 32))
          (keyed (unwrap-ok (ns/cipher-init key)))
-         (invalid (ns/make-cipherstate key 0 4294967296))
+         (invalid (ns/make-cipherstate key 0 4294967296 'chachapoly))
          (unkeyed (unwrap-ok (ns/cipher-init nil)))
          (carry (unwrap-ok (ns/cipher-set-nonce keyed 1 4294967295)))
          (sent (unwrap-ok (ns/cipher-encrypt-with-ad carry "ad" "message")))
@@ -469,6 +469,56 @@
         (c/hex-encode (cdr sent)))
       (ckerr "noise failed authentication releases no plaintext" "authentication failed" (ns/cipher-decrypt-with-ad carry "ad" bad-tag))
       (ck "noise ciphertext opens at the original nonce" "message" (cdr (unwrap-ok (ns/cipher-decrypt-with-ad carry "ad" (cdr sent))))))))
+
+;; Verify Noise rev 34 AESGCM cipher suite: 64-bit big-endian nonce, carry, exhaustion, rekey, SecretSlot & hostile guards.
+(def- t-noise-aesgcm-audit ((tl Tally)) -> Tally
+  (let* ((key (rep-byte 7 32))
+         (cs0 (unwrap-ok (ns/cipher-init-with key 'aesgcm)))
+         (carry (unwrap-ok (ns/cipher-set-nonce cs0 1 4294967295)))
+         (sent (unwrap-ok (ns/cipher-encrypt-with-ad carry "ad" "message")))
+         (next (car sent))
+         (bad-tag (flip-byte (cdr sent) 22 1))
+         (near (unwrap-ok (ns/cipher-set-nonce cs0 4294967295 4294967294)))
+         (last-enc (unwrap-ok (ns/cipher-encrypt-with-ad near "" "last-aes")))
+         (at-max (car last-enc))
+         (rk-cs (unwrap-ok (ns/cipher-rekey cs0)))
+         (ts-aes (ns/make-transportstate cs0 cs0 (rep-byte 0 32) nil t))
+         (ts-mix (ns/make-transportstate cs0 (unwrap-ok (ns/cipher-init key)) (rep-byte 0 32) nil t))
+         (st0 (unwrap-ok (ns/noise-transport-into-slots ts-aes)))
+         (senc (unwrap-ok (ns/noise-slot-encrypt st0 "slot-aesgcm")))
+         (sdec (unwrap-ok (ns/noise-slot-decrypt (ns/noiseslotstepresult-state senc) (ns/noiseslotstepresult-data senc))))
+         (srk-s (unwrap-ok (ns/noise-slot-rekey-send! (ns/noiseslotstepresult-state sdec))))
+         (srk-r (unwrap-ok (ns/noise-slot-rekey-recv! srk-s)))
+         (senc2 (unwrap-ok (ns/noise-slot-encrypt srk-r "post-rekey-aes")))
+         (sdec2 (unwrap-ok (ns/noise-slot-decrypt (ns/noiseslotstepresult-state senc2) (ns/noiseslotstepresult-data senc2))))
+         (closed (ns/noise-slot-close! (ns/noiseslotstepresult-state sdec2))))
+    (->> tl
+      (ckb "noise aesgcm protocol supported" (ns/noise-protocol-supported? "Noise_XX_25519_AESGCM_SHA256"))
+      (ckb "noise aesgcm blake2b supported" (ns/noise-protocol-supported? "Noise_NK_25519_AESGCM_BLAKE2b"))
+      (ckb "noise aesgcm nonce carry" (and (fx= (ns/cipherstate-n-hi next) 2) (fx= (ns/cipherstate-n-lo next) 0)
+                                           (eq (ns/cipherstate-cipher-alg next) 'aesgcm)))
+      (ck "noise aesgcm nonce is 64-bit big-endian after four zero bytes"
+        (c/hex-encode (bytes-aes256-gcm-seal key (hx "0000000000000001ffffffff") "ad" "message"))
+        (c/hex-encode (cdr sent)))
+      (ck "noise aesgcm ciphertext opens at original nonce" "message"
+        (cdr (unwrap-ok (ns/cipher-decrypt-with-ad carry "ad" (cdr sent)))))
+      (ckerr "noise aesgcm tampered tag fails closed" "authentication failed"
+        (ns/cipher-decrypt-with-ad carry "ad" bad-tag))
+      (ck "noise aesgcm nonce 2^64-2 ok" "last-aes"
+        (cdr (unwrap-ok (ns/cipher-decrypt-with-ad near "" (cdr last-enc)))))
+      (ckerr "noise aesgcm nonce 2^64-1 encrypt rejected" "exhausted"
+        (ns/cipher-encrypt-with-ad at-max "" "x"))
+      (ckerr "noise aesgcm nonce 2^64-1 decrypt rejected" "exhausted"
+        (ns/cipher-decrypt-with-ad at-max "" (cdr last-enc)))
+      (ck "noise aesgcm rekey matches rev 34 section 4.2"
+        (c/hex-encode (sub (bytes-aes256-gcm-seal key (hx "00000000ffffffffffffffff") "" (rep-byte 0 32)) 0 32))
+        (c/hex-encode (or (ns/cipherstate-key rk-cs) "")))
+      (ckerr "noise unknown cipher alg rejected" "unsupported cipher" (ns/cipher-init-with key 'rc4))
+      (ckerr "noise slot mismatched cipher algs rejected" "mismatched" (ns/noise-transport-into-slots ts-mix))
+      (ckb "noise slot aesgcm cipher-alg preserved" (eq (ns/noiseslottransport-cipher-alg st0) 'aesgcm))
+      (ck "noise slot aesgcm round-trip" "slot-aesgcm" (ns/noiseslotstepresult-data sdec))
+      (ck "noise slot aesgcm rekey round-trip" "post-rekey-aes" (ns/noiseslotstepresult-data sdec2))
+      (ckb "noise slot aesgcm close wipes slots" (and (ns/noiseslottransport-closed closed) (not (ns/noise-slot-live? closed)))))))
 
 ;; Check low-order peer keys at ee, se, and ss; t-noise-edges separately covers es.
 (def- t-noise-dh-audit ((tl Tally)) -> Tally
@@ -540,6 +590,53 @@
       "8b23b34ff3169de06a39551e969ca7876cc5122a4acff74bf2ec29"
       "5c104779b6f36e59fca73ed94b0ae092eae1d76dd109caf5060aaaedba385d7076")
     (t-noise-edges)))
+
+;; Verify all 6 Noise rev 34 AESGCM suites (XX, IK, NK x SHA256 & BLAKE2b; OpenSSL 3.5.9 oracle pinned).
+(def- t-noise-aesgcm ((tl Tally)) -> Tally
+  (->> tl
+    (check-noise-xx "Noise_XX_25519_AESGCM_SHA256"
+      "1b7aefb1125762aa21a252890d00af54519638b76437444538f9a52f21e2e0dc"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843757117acceb05bd7a45733bc22015c97a9d0cbaf41b80446d5988ff5127235d76b79eade70f473d6a4ef521fdcbeda5340d01e028ba793fc059f2724a83af05f12dda0448a7621a926b379a92477fd"
+      "c90f1cf77eba4e50edb038991565e36c9758943a989229b6051244dc4fbecb6946744b401af2ee1a5881b65fbb87fd07cb6a328ececc9ce6ce84c399dc332d4fd521fa4bb7f467ce909395"
+      "bc3fa77f6aca3e8466d7dc6bea10013e88a6a29add5132b461806c"
+      "250b01074cdfe0df2ecf8ccbf1737b15a2ddb5b52fd9a396604e9c793cee3b3bb9")
+    (check-noise-2msg "Noise_IK_25519_AESGCM_SHA256" nil
+      "669c8640d9e42a3cda2f232f78597ceefb01daa6e3df81181ccce6fc6b5026bf"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444e417bc55c7a8166c993356c1be41ef67818a292426f301556c7f26b21d25ddb097153891a9a956cff47b83e63ad8d701c1342c209cff1ca5ecd43402762ac249e3bd3a4c0a145fe07cb5dae28ea13a3"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843af2ccf9972e22afc67aeafcd25162f7f98c363b7762e3e4cb7d272e39f27a5"
+      "66acfc92e3197de166809e6d4d5d003dcc819a84bc3522ca53c9d9"
+      "71f89aa6533a6de70b0826864dd75f60806ee40170c16290189eb3"
+      "4795a3423550c8bf00386bd496a3e2c76c10669d2a75ab8f79b5094c5412a25705")
+    (check-noise-2msg "Noise_NK_25519_AESGCM_SHA256" t
+      "f8a87aa8add4fea6e33365b89637486c2f6564546ce29d1df9ce9abf78c507d7"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794475ab4d66d222457dd414bc5f296bc7b4078cc7d72af5192628b68bca7d28844b"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884303c7d89310502baa8299520ba451624c3c0492e2698f8d457c32400b91fd8a"
+      "304f70c37c93573099228016d54cb15213af94eb598d1b17df1153"
+      "a1bf6c954529f29b31d8ae9f67d2c18dbd332aa1a0918690c6d80b"
+      "2e8f3e51888360b2b2d83a64dde9943c7dd3c5e84ac7c4b4e2d5cfc025b6c854d3")
+    (check-noise-xx "Noise_XX_25519_AESGCM_BLAKE2b"
+      "93bc73059d78d6409b76bc43e76ec5b3a6a3612d5a94c1c8f81308d06a8a049511f717a87d4d8b4abe0f12ac73d7a9047d0d4fcac80456fbff1349655c454046"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843cf031a86733a890297fda30d4b471d0ceeff97124c67a7b656356862398ad52e08b423271d80894ace0fc531c39492823f2cc8f5ebe97a7feffaae500aef491ef9815e8e024ac906b3678983549ec8"
+      "ee1c5e4fe3060d7014884f9328573c4f2e3c5593c3ef574b418e8bb397792a77db4cc497ce5db0c79d29afbbb78a3059d289413105384ef2738071c015c39467f6e9b61eb3e2f1db47d5f6"
+      "7ab9b6ee246550448f838ec94ab1c3cb93e7d475dc8aa7434e6462"
+      "3d741aa91dff33adf4758746ddbf2b6afef8b64768b1d589e6bd999f7e7c7e4287")
+    (check-noise-2msg "Noise_IK_25519_AESGCM_BLAKE2b" nil
+      "8ddf8b582c496c745188bfa839b17d70be1682160af9276158d921816b2493504976f76644607e07f2c260273c73c4d7e97607e76a838fe1ce3d0f60ee4ada50"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794410ade309f400533fbc81fb0e8b55288091ab5fe35d8c3d5033dbec503bcfa06269d8692447295ef3f3f47a1d6e6048bc4889db4631c5f5d18d37edd34e113a664e2eb59ac55371831af42186f54915eb"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884361923da61bbe936aa0e52e679c8a0341ab3e9ebca061b0423d0758f1c92d86"
+      "76c378c26ad0616d8b5d12fb30069a3d2006f09c736d133b1b00e2"
+      "44256a9fc73f965bb05905cea2c7f42446fdaeaad4005e3bfd5363"
+      "a760601455d420b671156c561657a8fdc110686208d9ef8f524ad3841f5718ffa9")
+    (check-noise-2msg "Noise_NK_25519_AESGCM_BLAKE2b" t
+      "048ff8ede89a0f5646775cda7fc6167b63403d10a95dc43364f849a4268d1fe32e70c71c1a4cc84015eeff2d1cb6391f99bab426829749d7a6cc2bfaeb5d3ad9"
+      "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79441a2fd66fb1397d8d7b7165acfc695e7f26fd702eb0eeff8680b7a1c99a13ce09"
+      "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843259947125be4dbd015e5f7fa1023d269f81c3ed76cc3a7712b0dc1cc255c64"
+      "9cf7016579213e0c25d5e7676843bf99f4062cba40aa67fb6e78c5"
+      "30e0e39dc24d5fee76a6225945e220817c394f7dabba439874cf04"
+      "5ae4a8839694d2f0895e5d6eb0aa68b68a231bc2db04f6bc97cd2e416c839a690d")
+    (t-noise-aesgcm-audit)))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. C2SP age-encryption.org/v1 Vectors, Multi-Recipient, and STREAM Attacks
@@ -704,6 +801,7 @@
                (t-argon2-audit)
                (t-proto-oracle-audit)
                (t-noise)
+               (t-noise-aesgcm)
                (t-noise-audit)
                (t-noise-dh-audit)
                (t-age-valid)
