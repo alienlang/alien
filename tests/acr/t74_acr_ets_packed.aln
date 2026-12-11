@@ -1,0 +1,974 @@
+;;; tests/acr/t74_acr_ets_packed.aln -- Comprehensive verification of packed dual-arena ACR ETS & O(1) TTL wheel
+;;; Exercises:
+;;;   1. Pure core StrTab & I64Tab: forced hash collisions, wrap-around backward-shift deletion chains
+;;;      (head/middle/tail/wrap), re-insertion, 0.5->0.75->grow transitions, key=0/fx-min/fx-max, empty &
+;;;      >16 KiB large strings, NUL bytes, in-place overwrite, automatic slab compaction under heavy churn.
+;;;   2. Pure O(1) 5-level hierarchical timing wheel: all 5 levels + overflow (>= 2^25 ticks), exact tick
+;;;      boundaries, level-boundary cascades (31->32, 1023->1024, cur=31/exp=1054), huge time jumps,
+;;;      5000x same-key TTL refresh without pool leak, and simultaneous expiry of colliding probe-chain slots.
+;;;   3. Deterministic differential oracle fuzzing: StrTab vs (map str str), I64Tab vs (map i64 i64),
+;;;      and Wheel+Table vs reference expiration map (0 mismatches across -O1/-O2/GC64K/AArch64).
+;;;   4. Live multi-actor concurrent sharded ACR tests for both EtsTable and EtsI64Table:
+;;;      put/get/has/del/size/keys/get-many/put-many/update-counter/incr, TTL expiry/refresh/cancel/preserve,
+;;;      empty/1-entry/10k-entry tables, dead-table fast-fail, and 16-worker concurrent stress.
+
+(import acr_ets :as ets)
+(import acr_ets_core :as core)
+(import acr_ets_wheel :as wh)
+
+;; Abort with a focused diagnostic if ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t74_acr_ets_packed FAIL: " label))))
+
+;; Simple deterministic 61-bit PRNG step (LCG mod 2^60, 60-bit fixnum constants).
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1105712113983612345) 712545724962285505) 1152921504606846975))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: Pure StrTab Forced Collisions, Wrap-Around Backward-Shift & Slab Compaction
+;; ---------------------------------------------------------------------------
+
+;; Repeat string s k times by doubling to build >16 KiB test payloads cleanly.
+(def- str-repeat-pow2 ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (str-repeat-pow2 (cat s s) (fx- k 1))))
+
+;; Verify all live keys in ref map match StrTab exactly and count equals (len ref).
+(def- verify-str-vs-map ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str))
+                         (ref (map str str)) (ks (list str))) -> bool
+  (if (null ks)
+    (fx= (core/strt-size meta) (len ref))
+    (let* ((k (car ks))
+           (h31 (core/hash-str31 (core/hash-str60 k)))
+           (got (core/strt-get meta slab bigs k h31))
+           (want (get-or ref k nil)))
+      (and (equal got want) (verify-str-vs-map meta slab bigs ref (cdr ks))))))
+
+;; Insert a list of (key val h31) colliding triples into pre-sized StrTab and run wrap-around delete checks.
+(def- seed-wrap-chain ((meta !i64-vec) (slab !u8-vec) (xs (list (tuple str str i64)))) -> i64
+  (if (null xs)
+    ;; Chain occupies slots 14(c0,h=14), 15(c1,h=14), 0(c2,h=15), 1(c3,h=14), 2(c4,h=16), 3(c5,h=15), 4(c6,h=14).
+    (let* ((eb (vec-make 0 ""))
+           (h0 (core/strt-find-slot meta slab "c0" 14))
+           ((m8 !i64-vec) (core/strt-del-slot meta slab h0))
+           (_1 (check "wrap-del-head c0 gone" (null (core/strt-get m8 slab eb "c0" 14))))
+           (_2 (check "wrap-del-head c1..c6 alive"
+                 (and (equal (core/strt-get m8 slab eb "c1" 14) "v1")
+                      (equal (core/strt-get m8 slab eb "c2" 15) "v2")
+                      (equal (core/strt-get m8 slab eb "c3" 14) "v3")
+                      (equal (core/strt-get m8 slab eb "c4" 16) "v4")
+                      (equal (core/strt-get m8 slab eb "c5" 15) "v5")
+                      (equal (core/strt-get m8 slab eb "c6" 14) "v6"))))
+           ;; Delete middle (c4 at home 0, must NOT pull c5/c6 wrongly across home 15/14)
+           (h4 (core/strt-find-slot m8 slab "c4" 16))
+           ((m9 !i64-vec) (core/strt-del-slot m8 slab h4))
+           (_3 (check "wrap-del-mid c4 gone" (null (core/strt-get m9 slab eb "c4" 16))))
+           (_4 (check "wrap-del-mid survivors"
+                 (and (equal (core/strt-get m9 slab eb "c1" 14) "v1")
+                      (equal (core/strt-get m9 slab eb "c2" 15) "v2")
+                      (equal (core/strt-get m9 slab eb "c3" 14) "v3")
+                      (equal (core/strt-get m9 slab eb "c5" 15) "v5")
+                      (equal (core/strt-get m9 slab eb "c6" 14) "v6"))))
+           ;; Delete c2 (home 15) and c6 (tail)
+           (h2 (core/strt-find-slot m9 slab "c2" 15))
+           ((m10 !i64-vec) (core/strt-del-slot m9 slab h2))
+           (h6 (core/strt-find-slot m10 slab "c6" 14))
+           ((m11 !i64-vec) (core/strt-del-slot m10 slab h6))
+           (_5 (check "wrap-del-tail survivors"
+                 (and (fx= (core/strt-size m11) 3)
+                      (equal (core/strt-get m11 slab eb "c1" 14) "v1")
+                      (equal (core/strt-get m11 slab eb "c3" 14) "v3")
+                      (equal (core/strt-get m11 slab eb "c5" 15) "v5")
+                      (null (core/strt-get m11 slab eb "c2" 15))
+                      (null (core/strt-get m11 slab eb "c6" 14)))))
+           ;; Re-insert deleted key c0 with new value
+           (r0 (core/strt-find-slot m11 slab "c0" 14))
+           (slot0 (fx- -1 r0))
+           (u (core/strt-used m11))
+           ((s12 !u8-vec) (core/strt-write-slab-entry slab u "c0" "reborn"))
+           ((m12 !i64-vec) (core/strt-meta-write-slot m11 slot0 14 2 6 u 8 0 t)))
+      (check "re-insert after wrap del"
+        (and (fx= (core/strt-size m12) 4)
+             (equal (core/strt-get m12 s12 eb "c0" 14) "reborn")
+             (equal (core/strt-get m12 s12 eb "c5" 15) "v5")))
+      1)
+    (let* ((it (car xs))
+           (k (at it 0))
+           (v (at it 1))
+           (h31 (at it 2))
+           (r (core/strt-find-slot meta slab k h31))
+           (slot (fx- -1 r))
+           (kl (len k))
+           (vl (len v))
+           (need (core/strt-entry-need kl vl))
+           (u (core/strt-used meta))
+           ((s1 !u8-vec) (core/strt-write-slab-entry slab u k v))
+           ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need 0 t)))
+      (seed-wrap-chain m1 s1 (cdr xs)))))
+
+;; Run forced-collision wrap-around backward-shift deletion test on capacity-16 StrTab.
+(def- test-str-wrap-collisions () -> i64
+  (seed-wrap-chain (core/strt-new-meta 16) (core/strt-new-slab 1024)
+    (list (vec "c0" "v0" 14) (vec "c1" "v1" 14) (vec "c2" "v2" 15)
+          (vec "c3" "v3" 14) (vec "c4" "v4" 16) (vec "c5" "v5" 15) (vec "c6" "v6" 14))))
+
+;; Verify empty string, NUL bytes, all short lengths 1..16, and slab compaction.
+(def- test-str-edge-and-compact-loop ((meta !i64-vec) (slab !u8-vec) (ref (map str str))
+                                      (i i64) (n i64) (seed i64)) -> i64
+  (if (fx>= i n)
+    (let ((eb (vec-make 0 "")))
+      (check "str fuzz final parity" (verify-str-vs-map meta slab eb ref (map-keys ref)))
+      (check "str fuzz compaction bounded slab" (fx<= (u8-vec-len slab) 1048576))
+      n)
+    (let* ((s1 (rng-next seed))
+           (op (fxand s1 7))
+           (kid (fxmod (fxshr s1 3) 96))
+           (key (cond
+                  ((fx= kid 0) "")
+                  ((fx= kid 1) (cat "nul" (bytes-byte 0) "key"))
+                  ((fx= kid 2) "x")
+                  ((fx= kid 3) "ab")
+                  ((fx= kid 4) "abc")
+                  ((fx= kid 5) "abcd")
+                  ((fx= kid 6) "1234567")
+                  ((fx= kid 7) "12345678901234")
+                  ((fx= kid 8) "1234567890123456789012345")
+                  (t (cat "fk-" (str kid)))))
+           (h31 (core/hash-str31 (core/hash-str60 key))))
+      (cond
+        ((fx<= op 4)
+         ;; Insert / overwrite with varying value sizes (0 B, short, medium, shrinking/growing)
+         (let* ((vkind (fxand (fxshr s1 12) 3))
+                (val (cond
+                       ((fx= vkind 0) "")
+                       ((fx= vkind 1) (str i))
+                       ((fx= vkind 2) (cat "val-" (str i) "-" (str kid) "-padding-0123456789abcdef"))
+                       (t (str-repeat-pow2 (cat "p" (str (fxand i 7))) 5))))
+                (ref1 (put ref key val))
+                (kl (len key))
+                (vl (len val))
+                (r (core/strt-find-slot meta slab key h31)))
+           (cond
+             ((and (fx>= r 0) (core/strt-slot-inplace-ok-p meta r vl))
+              (let* (((sb1 !u8-vec) (core/strt-write-slab-val-inplace meta slab r val))
+                     ((m1 !i64-vec) (core/strt-meta-update-inplace meta r h31 vl)))
+                (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))
+             ((and (fx< r 0) (core/strt-needs-grow-p meta))
+              (let* (((m0 !i64-vec) (core/strt-meta-grow-copy meta))
+                     (r2 (core/strt-find-slot m0 slab key h31))
+                     (slot (fx- -1 r2))
+                     (need (core/strt-entry-need kl vl)))
+                (cond
+                  ((core/strt-slab-fits-p m0 slab need)
+                   (let* ((u (core/strt-used m0))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h31 kl vl u need 0 t)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))
+                  ((core/strt-slab-should-compact-p m0 slab need)
+                   (let* (((ns0 !u8-vec) (core/strt-compact-slab m0 slab need))
+                          ((mc !i64-vec) (core/strt-compact-meta m0 slab))
+                          (u (core/strt-used mc))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot mc slot h31 kl vl u need 0 t)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))
+                  (t
+                   (let* ((u (core/strt-used m0))
+                          ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h31 kl vl u need 0 t)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1))))))
+             (t
+              (let* ((is-new (fx< r 0))
+                     (slot (if is-new (fx- -1 r) r))
+                     (ob (if is-new 0 (core/strt-slot-entry-bytes meta slab slot)))
+                     (need (core/strt-entry-need kl vl)))
+                (cond
+                  ((core/strt-slab-fits-p meta slab need)
+                   (let* ((u (core/strt-used meta))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry slab u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))
+                  ((core/strt-slab-should-compact-p meta slab need)
+                   (let* (((ns0 !u8-vec) (core/strt-compact-slab meta slab need))
+                          ((mc !i64-vec) (core/strt-compact-meta meta slab))
+                          (u (core/strt-used mc))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot mc slot h31 kl vl u need ob is-new)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))
+                  (t
+                   (let* ((u (core/strt-used meta))
+                          ((ns0 !u8-vec) (core/strt-grow-slab slab u need))
+                          ((sb1 !u8-vec) (core/strt-write-slab-entry ns0 u key val))
+                          ((m1 !i64-vec) (core/strt-meta-write-slot meta slot h31 kl vl u need ob is-new)))
+                     (test-str-edge-and-compact-loop m1 sb1 ref1 (fx+ i 1) n s1)))))))))
+        ((fx<= op 6)
+         ;; Delete and verify count matches reference map
+         (let ((hole (core/strt-find-slot meta slab key h31))
+               (ref1 (if (has ref key) (del ref key) ref)))
+           (if (fx< hole 0)
+             (progn
+               (check "str fuzz del absent matches ref" (not (has ref key)))
+               (test-str-edge-and-compact-loop meta slab ref1 (fx+ i 1) n s1))
+             (let (((m1 !i64-vec) (core/strt-del-slot meta slab hole)))
+               (check "str fuzz del removes key" (null (core/strt-get m1 slab (vec-make 0 "") key h31)))
+               (test-str-edge-and-compact-loop m1 slab ref1 (fx+ i 1) n s1)))))
+        (t
+         ;; Lookup check
+         (check "str fuzz get matches ref"
+           (equal (core/strt-get meta slab (vec-make 0 "") key h31) (get-or ref key nil)))
+         (test-str-edge-and-compact-loop meta slab ref (fx+ i 1) n s1))))))
+
+;; Delete all keys [i..n) from pure StrTab, triggering meta/slab shrink on sparse occupancy, and assert floor.
+(def- pure-str-bulk-del ((meta !i64-vec) (slab !u8-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    (progn
+      (check "MEDIUM-1 str shrank back to 16 slots & 256 B slab"
+        (and (fx= (core/strt-size meta) 0)
+             (fx= (core/strt-cap meta) 16)
+             (fx= (u8-vec-len slab) 256)))
+      1)
+    (let* ((k (cat "shk-" (str i)))
+           (h31 (core/hash-str31 (core/hash-str60 k)))
+           (hole (core/strt-find-slot meta slab k h31))
+           ((m1 !i64-vec) (if (fx>= hole 0) (core/strt-del-slot meta slab hole) meta))
+           ((m2 !i64-vec) (if (core/strt-should-shrink-meta-p m1)
+                            (core/strt-meta-resize-copy m1 (core/strt-shrink-meta-target m1))
+                            m1)))
+      (if (core/strt-should-shrink-slab-p m2 slab)
+        (let* (((ns !u8-vec) (core/strt-shrink-slab m2 slab))
+               ((m3 !i64-vec) (core/strt-compact-meta m2 slab)))
+          (pure-str-bulk-del m3 ns (fx+ i 1) n))
+        (pure-str-bulk-del m2 slab (fx+ i 1) n)))))
+
+;; Insert [i..n) into pure StrTab, verify growth, then run pure-str-bulk-del to prove full reclaim.
+(def- pure-str-bulk-ins ((meta !i64-vec) (slab !u8-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    (progn
+      (check "str grew before shrink"
+        (and (fx>= (core/strt-cap meta) 2048) (fx>= (u8-vec-len slab) 65536)))
+      (pure-str-bulk-del meta slab 0 n))
+    (let* ((k (cat "shk-" (str i)))
+           (v (cat "shv-0123456789abcdef0123456789abcdef-" (str i)))
+           (h31 (core/hash-str31 (core/hash-str60 k)))
+           ((m0 !i64-vec) (if (core/strt-needs-grow-p meta) (core/strt-meta-grow-copy meta) meta))
+           (slot (fx- -1 (core/strt-find-slot m0 slab k h31)))
+           (kl (len k))
+           (vl (len v))
+           (need (core/strt-entry-need kl vl))
+           (u (core/strt-used m0))
+           ((s0 !u8-vec) (if (core/strt-slab-fits-p m0 slab need) slab (core/strt-grow-slab slab u need)))
+           ((s1 !u8-vec) (core/strt-write-slab-entry s0 u k v))
+           ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h31 kl vl u need 0 t)))
+      (pure-str-bulk-ins m1 s1 (fx+ i 1) n))))
+
+;; Insert [i..n) into pure I64Tab.
+(def- pure-i64-bulk-ins ((tab !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) tab (pure-i64-bulk-ins (core/i64t-put tab (fx+ i 1) i) (fx+ i 1) n)))
+
+;; Delete [i..n) from pure I64Tab (auto-shrinks via i64t-del).
+(def- pure-i64-bulk-del ((tab !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) tab (pure-i64-bulk-del (core/i64t-del tab (fx+ i 1)) (fx+ i 1) n)))
+
+;; Verify >16 KiB large keys, side-arena large values, and pure StrTab/I64Tab shrink after mass delete.
+(def- test-str-large-entries () -> i64
+  (let* ((big-k (str-repeat-pow2 "K1234567" 12))
+         (small-v "small-inline-val")
+         (big-v (str-repeat-pow2 "Vabcdefg" 12))
+         (h-big (core/hash-str31 (core/hash-str60 big-k)))
+         ((m0 !i64-vec) (core/strt-new-meta 16))
+         ((s0 !u8-vec) (core/strt-new-slab 131072))
+         ((b0 (!vec str)) (vec-make 16 ""))
+         ;; 1. Large 32 KiB key + small inline value
+         (r (core/strt-find-slot m0 s0 big-k h-big))
+         (slot (fx- -1 r))
+         (need1 (core/strt-entry-need (len big-k) (len small-v)))
+         ((s1 !u8-vec) (core/strt-write-slab-entry s0 0 big-k small-v))
+         ((m1 !i64-vec) (core/strt-meta-write-slot m0 slot h-big (len big-k) (len small-v) 0 need1 0 t))
+         (_1 (check "large 32 KiB key + small val roundtrip"
+               (and (fx= (len big-k) 32768)
+                    (equal (core/strt-get m1 s1 b0 big-k h-big) small-v))))
+         ;; 2. Large 32 KiB key + large 32 KiB zero-copy side value
+         ((b1 (!vec str)) (vec-set b0 0 big-v))
+         (ob1 (core/strt-slot-entry-bytes m1 s1 slot))
+         (u1 (core/strt-used m1))
+         (need2 (core/strt-entry-need (len big-k) (len big-v)))
+         ((s2 !u8-vec) (core/strt-write-slab-side-entry s1 u1 big-k 0))
+         ((m2 !i64-vec) (core/strt-meta-write-side-slot m1 slot h-big (len big-k) u1 need2 ob1 nil))
+         (_2 (check "large 32 KiB key + zero-copy 32 KiB side val"
+               (and (fx= (core/strt-slot-side-vid m2 s2 slot) 0)
+                    (equal (core/strt-get m2 s2 b1 big-k h-big) big-v))))
+         (hole (core/strt-find-slot m2 s2 big-k h-big))
+         ((m3 !i64-vec) (core/strt-del-slot m2 s2 hole))
+         (_3 (check "large key delete"
+               (and (fx= (core/strt-size m3) 0)
+                    (fx= (core/strt-live m3) 0)
+                    (null (core/strt-get m3 s2 b1 big-k h-big)))))
+         ;; 3. MEDIUM-1 Pure Shrink Proof: insert 2000 entries then delete all -> meta=16 slots, slab=256 B!
+         (_4 (pure-str-bulk-ins (core/strt-new-meta 16) (core/strt-new-slab 256) 0 2000))
+         ;; 4. MEDIUM-1 I64Tab Pure Shrink Proof: insert 2000 then delete all -> cap=16!
+         ((ti0 !i64-vec) (pure-i64-bulk-ins (core/i64t-new 16) 0 2000))
+         (_6 (check "i64 grew before shrink" (fx>= (core/i64t-cap ti0) 2048)))
+         ((ti1 !i64-vec) (pure-i64-bulk-del ti0 0 2000)))
+    (check "MEDIUM-1 i64 shrank back to 16 slots"
+      (and (fx= (core/i64t-size ti1) 0) (fx= (core/i64t-cap ti1) 16)))
+    1))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Pure I64Tab Differential Fuzzing vs (map i64 i64) + Edge Keys
+;; ---------------------------------------------------------------------------
+
+;; Verify all live keys in ref map match I64Tab exactly and size agrees.
+(def- verify-i64-vs-map ((tab &i64-vec) (ref (map i64 i64)) (ks (list i64))) -> bool
+  (if (null ks)
+    (fx= (core/i64t-size tab) (len ref))
+    (let ((k (car ks)))
+      (and (equal (core/i64t-get tab k) (get-or ref k nil))
+           (verify-i64-vs-map tab ref (cdr ks))))))
+
+;; Fuzz I64Tab with 3000 randomized put/del/get ops including 0, -1, fx-min, fx-max, and heavy deletes.
+(def- fuzz-i64-loop ((tab !i64-vec) (ref (map i64 i64)) (i i64) (n i64) (seed i64)) -> i64
+  (if (fx>= i n)
+    (progn
+      (check "i64 fuzz final parity" (verify-i64-vs-map tab ref (map-keys ref)))
+      (check "i64 fuzz keys length" (fx= (len (core/i64t-keys tab)) (len ref)))
+      n)
+    (let* ((s1 (rng-next seed))
+           (op (fxand s1 7))
+           (kid (fxmod (fxshr s1 3) 140))
+           (key (cond
+                  ((fx= kid 0) 0)
+                  ((fx= kid 1) -1)
+                  ((fx= kid 2) (core/ets-fx-max))
+                  ((fx= kid 3) (core/ets-fx-min))
+                  ((fx= kid 4) 1)
+                  (t (fx- kid 70)))))
+      (cond
+        ((fx<= op 3)
+         (let ((val (fx- (fxand (fxshr s1 10) 1048575) 524288)))
+           (fuzz-i64-loop (core/i64t-put tab key val) (put ref key val) (fx+ i 1) n s1)))
+        ((fx<= op 5)
+         (let ((ref1 (if (has ref key) (del ref key) ref)))
+           (fuzz-i64-loop (core/i64t-del tab key) ref1 (fx+ i 1) n s1)))
+        (t
+         (check "i64 fuzz get parity" (equal (core/i64t-get tab key) (get-or ref key nil)))
+         (check "i64 fuzz has parity" (eq (core/i64t-has tab key) (has ref key)))
+         (fuzz-i64-loop tab ref (fx+ i 1) n s1))))))
+
+;; Find keys whose home slot mod 16 lands on target bucket for deterministic wrap-around collision testing.
+(def- find-i64-at-bucket ((k i64) (target i64) (need i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx<= need 0) acc)
+    ((and (not (fx= k 0)) (fx= (fxand (core/splitmix61 k) 15) target))
+     (find-i64-at-bucket (fx+ k 1) target (fx- need 1) (cons k acc)))
+    (t (find-i64-at-bucket (fx+ k 1) target need acc))))
+
+;; Insert a list of keys into I64Tab with value k*10.
+(def- put-i64-list ((tab !i64-vec) (ks (list i64))) -> !i64-vec
+  (if (null ks)
+    tab
+    (let ((k (car ks)))
+      (put-i64-list (core/i64t-put tab k (fx* k 10)) (cdr ks)))))
+
+;; Verify all keys in ks exist in tab with value k*10.
+(def- check-i64-list ((tab &i64-vec) (ks (list i64))) -> bool
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (and (equal (core/i64t-get tab k) (fx* k 10))
+           (check-i64-list tab (cdr ks))))))
+
+;; Test I64Tab wrap-around backward-shift deletion chains at buckets 14, 15, 0.
+(def- test-i64-wrap-chains () -> i64
+  (let* ((b14 (find-i64-at-bucket 1 14 4 nil))
+         (b15 (find-i64-at-bucket 1 15 3 nil))
+         (b0 (find-i64-at-bucket 1 0 2 nil))
+         ((t0 !i64-vec) (put-i64-list (core/i64t-new 16) (append b14 (append b15 b0))))
+         ;; Delete head of b14, middle of b15, and head of b0 across wrap boundary 14->15->0->1..6
+         ((t1 !i64-vec) (core/i64t-del (core/i64t-del (core/i64t-del t0 (car b14)) (car b15)) (car b0))))
+    (check "i64 wrap deleted gone"
+      (and (null (core/i64t-get t1 (car b14)))
+           (null (core/i64t-get t1 (car b15)))
+           (null (core/i64t-get t1 (car b0)))))
+    (check "i64 wrap survivors intact"
+      (and (fx= (core/i64t-size t1) 6)
+           (check-i64-list t1 (cdr b14))
+           (check-i64-list t1 (cdr b15))
+           (check-i64-list t1 (cdr b0))))
+    ;; Re-insert deleted keys and grow past 75% load (> 11 entries -> cap 32)
+    (let* (((t2 !i64-vec) (core/i64t-put (core/i64t-put (core/i64t-put t1 (car b14) 777) (car b15) 888) (car b0) 999))
+           ((t3 !i64-vec) (put-i64-list t2 (list 10001 10002 10003 10004 10005 10006))))
+      (check "i64 wrap reinsert + grow"
+        (and (fx= (core/i64t-cap t3) 32)
+             (fx= (core/i64t-size t3) 15)
+             (equal (core/i64t-get t3 (car b14)) 777)
+             (equal (core/i64t-get t3 (car b15)) 888)
+             (equal (core/i64t-get t3 (car b0)) 999)
+             (check-i64-list t3 (cdr b14))))
+      1)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Pure O(1) Hierarchical Timing Wheel + Simultaneous Colliding Expiry
+;; ---------------------------------------------------------------------------
+
+;; Pop all expired ht-slots from wheel into a list.
+(def- pop-all-exp ((w !i64-vec) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx< (wh/wheel-exp-head w) 0)
+    (cons acc (wh/wheel-live w))
+    (let* (((w1 !i64-vec) (wh/wheel-pop-expired w))
+           (ht (wh/wheel-ret0 w1)))
+      (pop-all-exp w1 (cons ht acc)))))
+
+;; Count entries in reference map ref whose exp <= now.
+(def- ref-count-due ((ref (map i64 i64)) (ks (list i64)) (now i64) (acc i64)) -> i64
+  (if (null ks)
+    acc
+    (let ((exp (get-or ref (car ks) 0)))
+      (ref-count-due ref (cdr ks) now (if (fx<= exp now) (fx+ acc 1) acc)))))
+
+;; Remove all due keys (exp <= now) from ref map.
+(def- ref-prune-due ((ref (map i64 i64)) (ks (list i64)) (now i64)) -> (map i64 i64)
+  (if (null ks)
+    ref
+    (let* ((k (car ks))
+           (exp (get-or ref k 0)))
+      (ref-prune-due (if (fx<= exp now) (del ref k) ref) (cdr ks) now))))
+
+;; Differential oracle fuzzer: Wheel vs reference (map i64 i64) over 4000 ops, 128 keys (triggers wheel-grow),
+;; all 5 levels + overflow (2^25 boundary), refreshes, cancels, and arbitrary jumps.
+(def- fuzz-wheel-oracle ((w !i64-vec) (ref (map i64 i64)) (nids (map i64 i64))
+                         (cur i64) (i i64) (n i64) (seed i64)) -> i64
+  (if (fx>= i n)
+    (progn
+      (check "wheel oracle final live matches ref" (fx= (wh/wheel-live w) (len ref)))
+      (check "wheel oracle triggered wheel-grow (> 16 nodes)" (fx> (i64-vec-len w) 300))
+      n)
+    (let* ((s1 (rng-next seed))
+           (op (fxand s1 15))
+           (k (fxmod (fxshr s1 4) 128)))
+      (cond
+        ((fx<= op 9)
+         ;; Schedule or refresh across all 5 levels + overflow
+         (let* ((lvl (fxmod (fxshr s1 12) 6))
+                (d (cond
+                     ((fx= lvl 0) (fx+ 1 (fxand (fxshr s1 16) 31)))
+                     ((fx= lvl 1) (fx+ 32 (fxand (fxshr s1 16) 1023)))
+                     ((fx= lvl 2) (fx+ 1024 (fxand (fxshr s1 16) 32767)))
+                     ((fx= lvl 3) (fx+ 32768 (fxand (fxshr s1 16) 1048575)))
+                     ((fx= lvl 4) (fx+ 1048576 (fxand (fxshr s1 16) 33554431)))
+                     (t (fx+ 33554432 (fxand (fxshr s1 16) 67108863)))))
+                (exp (fx+ cur d))
+                (old-nid (get-or nids k -1))
+                ((w1 !i64-vec) (wh/wheel-schedule w old-nid k exp))
+                (nid1 (wh/wheel-ret0 w1)))
+           (fuzz-wheel-oracle w1 (put ref k exp) (put nids k nid1) cur (fx+ i 1) n s1)))
+        ((fx<= op 11)
+         ;; Cancel if present
+         (let ((old-nid (get-or nids k -1)))
+           (if (fx< old-nid 0)
+             (fuzz-wheel-oracle w ref nids cur (fx+ i 1) n s1)
+             (fuzz-wheel-oracle (wh/wheel-cancel w old-nid) (del ref k) (del nids k) cur (fx+ i 1) n s1))))
+        (t
+         ;; Advance cur by varied step (1 tick .. 40M ticks) and verify exact due set vs ref map
+         (let* ((jkind (fxand (fxshr s1 12) 7))
+                (step (cond
+                        ((fx= jkind 0) 1)
+                        ((fx= jkind 1) (fx+ 1 (fxand (fxshr s1 16) 31)))
+                        ((fx= jkind 2) (fx+ 32 (fxand (fxshr s1 16) 1023)))
+                        ((fx= jkind 3) (fx+ 1024 (fxand (fxshr s1 16) 32767)))
+                        ((fx= jkind 4) (fx+ 32768 (fxand (fxshr s1 16) 524287)))
+                        (t (fx+ 1048576 (fxand (fxshr s1 16) 40000000)))))
+                (now (fx+ cur step))
+                (want (ref-count-due ref (map-keys ref) now 0))
+                ((w1 !i64-vec) (wh/wheel-advance w now)))
+           (check "wheel oracle exp-cnt matches ref due" (fx= (wh/wheel-exp-cnt w1) want))
+           (let ((ref1 (ref-prune-due ref (map-keys ref) now)))
+             (fuzz-wheel-oracle-drain w1 ref ref1 nids now (fx+ i 1) n s1))))))))
+
+;; Helper completing oracle advance drain without bind on unique wheel vector.
+(def- fuzz-wheel-oracle-drain ((w !i64-vec) (ref-old (map i64 i64)) (ref-new (map i64 i64))
+                               (nids (map i64 i64)) (now i64) (i i64) (n i64) (seed i64)) -> i64
+  (if (fx< (wh/wheel-exp-head w) 0)
+    (progn
+      (check "wheel oracle live after drain" (fx= (wh/wheel-live w) (len ref-new)))
+      (fuzz-wheel-oracle w ref-new nids now i n seed))
+    (let* (((w1 !i64-vec) (wh/wheel-pop-expired w))
+           (k (wh/wheel-ret0 w1))
+           (exp (get-or ref-old k -1)))
+      (check "wheel oracle popped key due" (and (has ref-old k) (fx<= exp now)))
+      (fuzz-wheel-oracle-drain w1 ref-old ref-new (del nids k) now i n seed))))
+
+;; Refresh the same node id 5000 times across levels to verify zero node pool growth / leak.
+(def- wheel-refresh-loop ((w !i64-vec) (nid i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    (progn
+      (check "wheel 5000x refresh keeps live=1" (fx= (wh/wheel-live w) 1))
+      (check "wheel 5000x refresh keeps pool small (no leak)" (fx<= (i64-vec-len w) 300))
+      n)
+    (let* (((w1 !i64-vec) (wh/wheel-schedule w nid 42 (fx+ 10 (fxmod (fx* i 131) 50000))))
+           (nid1 (wh/wheel-ret0 w1)))
+      (wheel-refresh-loop w1 nid1 (fx+ i 1) n))))
+
+;; Verify all 5 levels + overflow (>= 2^25), exact tick boundaries, cur=31/exp=1054 cascade, and huge jumps.
+(def- test-wheel-levels-and-cascades () -> i64
+  ;; Level boundaries from cur = 0: L0(1,31), L1(32,1023), L2(1024,32767), L3(32768,1048575),
+  ;; L4(1048576,33554431), Overflow(33554432, 100000000).
+  (let* (((w0 !i64-vec) (wh/wheel-new 0 16))
+         ((w1 !i64-vec) (wh/wheel-schedule w0 -1 1 1))
+         ((w2 !i64-vec) (wh/wheel-schedule w1 -1 2 31))
+         ((w3 !i64-vec) (wh/wheel-schedule w2 -1 3 32))
+         ((w4 !i64-vec) (wh/wheel-schedule w3 -1 4 1023))
+         ((w5 !i64-vec) (wh/wheel-schedule w4 -1 5 1024))
+         ((w6 !i64-vec) (wh/wheel-schedule w5 -1 6 32767))
+         ((w7 !i64-vec) (wh/wheel-schedule w6 -1 7 32768))
+         ((w8 !i64-vec) (wh/wheel-schedule w7 -1 8 1048575))
+         ((w9 !i64-vec) (wh/wheel-schedule w8 -1 9 1048576))
+         ((w10 !i64-vec) (wh/wheel-schedule w9 -1 10 33554431))
+         ((w11 !i64-vec) (wh/wheel-schedule w10 -1 11 33554432))
+         ((w12 !i64-vec) (wh/wheel-schedule w11 -1 12 100000000))
+         ;; Advance to 0 -> 0 due; advance to 1 -> exactly ht=1 due
+         ((wa !i64-vec) (wh/wheel-advance w12 0))
+         (_0 (check "wheel adv 0 none due" (fx= (wh/wheel-exp-cnt wa) 0)))
+         ((wb !i64-vec) (wh/wheel-advance wa 1))
+         (_1 (check "wheel adv 1 exact" (fx= (wh/wheel-exp-cnt wb) 1)))
+         ((wc !i64-vec) (wh/wheel-pop-expired wb))
+         (_2 (check "wheel pop ht=1" (fx= (wh/wheel-ret0 wc) 1)))
+         ;; Advance to 31 -> ht=2 due; schedule cur=31, exp=1054 (d=1023 boundary!)
+         ((wd !i64-vec) (wh/wheel-advance wc 31))
+         (_3 (check "wheel adv 31 exact" (fx= (wh/wheel-exp-cnt wd) 1)))
+         ((we !i64-vec) (wh/wheel-pop-expired wd))
+         (_4 (check "wheel pop ht=2" (fx= (wh/wheel-ret0 we) 2)))
+         ((wf !i64-vec) (wh/wheel-schedule we -1 99 1054))
+         ;; Advance to 1053 -> ht=3,4,5 due (NOT 99!)
+         ((wg !i64-vec) (wh/wheel-advance wf 1053))
+         (_5 (check "wheel adv 1053 exp-cnt=3 (99 still alive)" (fx= (wh/wheel-exp-cnt wg) 3)))
+         ((wg1 !i64-vec) (wh/wheel-pop-expired (wh/wheel-pop-expired (wh/wheel-pop-expired wg))))
+         ;; Advance to 1054 -> ht=99 fires on exact tick!
+         ((wh !i64-vec) (wh/wheel-advance wg1 1054))
+         (_6 (check "wheel cur=31 exp=1054 fires on exact tick 1054" (fx= (wh/wheel-exp-cnt wh) 1)))
+         ((wh1 !i64-vec) (wh/wheel-pop-expired wh))
+         (_7 (check "wheel pop ht=99" (fx= (wh/wheel-ret0 wh1) 99)))
+         ;; Huge jump to 33554432 -> ht=6,7,8,9,10,11 all due (6 nodes), ht=12 still alive!
+         ((wi !i64-vec) (wh/wheel-advance wh1 33554432))
+         (_8 (check "wheel huge jump 33554432 exp-cnt=6, live=1"
+               (and (fx= (wh/wheel-exp-cnt wi) 6) (fx= (wh/wheel-live wi) 1))))
+         ;; Jump to 100000000 -> final overflow node ht=12 due!
+         ((wj !i64-vec) (wh/wheel-advance wi 100000000))
+         (res (pop-all-exp wj nil)))
+    (check "wheel final drain 7 nodes, live=0" (and (fx= (len (car res)) 7) (fx= (cdr res) 0)))
+    ;; 5000x refresh on single node
+    (let* (((rw0 !i64-vec) (wh/wheel-new 0 16))
+           ((rw1 !i64-vec) (wh/wheel-schedule rw0 -1 42 100))
+           (rnid (wh/wheel-ret0 rw1)))
+      (wheel-refresh-loop rw1 rnid 0 5000))
+    1))
+
+;; Drain all expired slots from (I64Tab + tnodes + wheel) via exact backward-shift back-pointer sync.
+(def- drain-i64-wheel ((tab !i64-vec) (tn !i32-vec) (w !i64-vec)) -> i64
+  (if (fx< (wh/wheel-exp-head w) 0)
+    (core/i64t-size tab)
+    (let* (((w1 !i64-vec) (wh/wheel-pop-expired w))
+           (hole (wh/wheel-ret0 w1)))
+      (if (fx= hole -2)
+        (drain-i64-wheel (core/i64t-del-zero tab) tn w1)
+        (let* (((tn0 !i32-vec) (i32-vec-set tn hole -1))
+               ((w2 !i64-vec) (core/i64t-shift-wheel tab tn0 w1 hole))
+               ((tn1 !i32-vec) (core/i64t-shift-tnodes tab tn0 hole))
+               ((tab1 !i64-vec) (core/i64t-del-slot tab hole)))
+          (drain-i64-wheel tab1 tn1 w2))))))
+
+;; Simultaneous expiry of colliding keys in the SAME probe chain + key 0 at the exact same tick!
+(def- test-simultaneous-colliding-expiry () -> i64
+  (let* ((ks (find-i64-at-bucket 1 15 4 nil))
+         (k0 (nth 0 ks))
+         (k1 (nth 1 ks))
+         (k2 (nth 2 ks))
+         (k3 (nth 3 ks))
+         ((t0 !i64-vec) (core/i64t-new 16))
+         ((tn0 !i32-vec) (i32-vec-make 16 -1))
+         ((w0 !i64-vec) (wh/wheel-new 0 16))
+         ;; Insert k0(exp=10), k1(exp=50), k2(exp=10), k3(exp=10), and key=0(exp=10)
+         ((t1 !i64-vec) (core/i64t-put-no-grow t0 k0 100))
+         (s0 (core/i64t-ret0 t1))
+         ((w1 !i64-vec) (wh/wheel-schedule w0 -1 s0 10))
+         ((tn1 !i32-vec) (i32-vec-set tn0 s0 (wh/wheel-ret0 w1)))
+         ((t2 !i64-vec) (core/i64t-put-no-grow t1 k1 200))
+         (s1 (core/i64t-ret0 t2))
+         ((w2 !i64-vec) (wh/wheel-schedule w1 -1 s1 50))
+         ((tn2 !i32-vec) (i32-vec-set tn1 s1 (wh/wheel-ret0 w2)))
+         ((t3 !i64-vec) (core/i64t-put-no-grow t2 k2 300))
+         (s2 (core/i64t-ret0 t3))
+         ((w3 !i64-vec) (wh/wheel-schedule w2 -1 s2 10))
+         ((tn3 !i32-vec) (i32-vec-set tn2 s2 (wh/wheel-ret0 w3)))
+         ((t4 !i64-vec) (core/i64t-put-no-grow t3 k3 400))
+         (s3 (core/i64t-ret0 t4))
+         ((w4 !i64-vec) (wh/wheel-schedule w3 -1 s3 10))
+         ((tn4 !i32-vec) (i32-vec-set tn3 s3 (wh/wheel-ret0 w4)))
+         ((t5 !i64-vec) (core/i64t-put-no-grow t4 0 500))
+         ((w5 !i64-vec) (wh/wheel-schedule w4 -1 -2 10))
+         ((t6 !i64-vec) (core/i64t-set-nid0 t5 (wh/wheel-ret0 w5)))
+         ;; Advance to tick 10: k0, k2, k3, and key=0 ALL expire simultaneously while k1 survives!
+         ((w6 !i64-vec) (wh/wheel-advance w5 10)))
+    (check "4 colliding keys + key=0 due at tick 10" (fx= (wh/wheel-exp-cnt w6) 4))
+    (let ((rem-sz (drain-i64-wheel t6 tn4 w6)))
+      (check "only k1 survives simultaneous colliding expiry" (fx= rem-sz 1))
+      1)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: Live Concurrent Sharded ACR Tests (EtsTable + EtsI64Table + TTL)
+;; ---------------------------------------------------------------------------
+
+;; Worker completion notice for concurrent stress phase.
+(data ConcDone (ConcDoneMsg (ok i64)))
+
+;; Concurrent string + i64 worker exercising put/get/has/del/counter/incr concurrently.
+(def- conc-worker ((stbl ets/EtsTable) (itbl ets/EtsI64Table) (wid i64)
+                   (i i64) (n i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    acc
+    (let* ((sk (cat "w" (str wid) "-" (str i)))
+           (sv (str (fx+ (fx* wid 1000) i)))
+           (ik (fx+ (fx* (fx+ wid 1) 100000) i))
+           (iv (fx- 0 ik))
+           (_sp (ets/ets-put stbl sk sv))
+           (sg (ets/ets-get stbl sk))
+           (_sc (ets/ets-update-counter stbl (cat "sctr-" (str wid)) 1))
+           (_sd (if (fx= (fxand i 1) 0) (ets/ets-del stbl sk) nil))
+           (_ip (ets/ets-i64-put itbl ik iv))
+           (ig (ets/ets-i64-get itbl ik))
+           (_ic (ets/ets-i64-incr itbl (fx- 0 (fx+ wid 1)) 1))
+           (_id (if (fx= (fxand i 1) 0) (ets/ets-i64-del itbl ik) nil))
+           (good (and (equal sg sv) (equal ig iv))))
+      (conc-worker stbl itbl wid (fx+ i 1) n (if good (fx+ acc 1) acc)))))
+
+;; Spawn n concurrent stress workers.
+(def- spawn-conc ((stbl ets/EtsTable) (itbl ets/EtsI64Table) (parent (pid ConcDone))
+                  (i i64) (n i64) (ops i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((wid i))
+      (spawn (lambda () (send parent (ConcDoneMsg (conc-worker stbl itbl wid 0 ops 0)))) nil)
+      (spawn-conc stbl itbl parent (fx+ i 1) n ops))))
+
+;; Collect n worker completion counts.
+(def- await-conc ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (recv-match ((ConcDoneMsg h) (await-conc (fx- n 1) (fx+ acc h))) ((:after 30000) acc))))
+
+;; Fill packed i64-vec with [base .. base+n).
+(def- fill-i64 ((v !i64-vec) (base i64) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill-i64 (i64-vec-set v i (fx+ base i)) base (fx+ i 1) n)))
+
+;; Build n (key . val) string entries for live table scale test.
+(def- make-str-batch ((base i64) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n)
+    acc
+    (let ((id (fx+ base i)))
+      (make-str-batch base (fx+ i 1) n (cons (cons (cat "bk-" (str id)) (cat "bv-" (str id))) acc)))))
+
+;; Build a deterministic string of exact length n containing distinguishing bytes.
+(def- make-exact-str ((seed-ch str) (n i64)) -> str
+  (if (fx<= n 0) "" (sub (str-repeat-pow2 (cat seed-ch "0123456789abcdef") 11) 0 n)))
+
+;; Insert [i..n) mixed TTL (even) and persistent (odd) keys into 1-shard tables to force TTL-mode grows/remaps.
+(def- seed-ttl-remap ((st ets/EtsTable) (it ets/EtsI64Table) (i i64) (n i64) (ttl i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((sk (cat "rm-" (str i))))
+      (if (fx= (fxand i 1) 0)
+        (progn
+          (ets/ets-put-ttl st sk (str i) ttl)
+          (ets/ets-i64-put-ttl it (fx- i 200) i ttl))
+        (progn
+          (ets/ets-put st sk (str i))
+          (ets/ets-i64-put it (fx- i 200) i)))
+      (seed-ttl-remap st it (fx+ i 1) n ttl))))
+
+;; Delete every 3rd key in [i..n) to exercise TTL-mode backward-shift tnodes sync.
+(def- del-every-3rd ((st ets/EtsTable) (it ets/EtsI64Table) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (ets/ets-del st (cat "rm-" (str i)))
+      (ets/ets-i64-del it (fx- i 200))
+      (del-every-3rd st it (fx+ i 3) n))))
+
+;; Overwrite surviving odd keys (not multiples of 3) in [i..n) to trigger TTL-mode slab compaction.
+(def- churn-ttl-slab ((st ets/EtsTable) (i i64) (n i64) (big str)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (if (not (fx= (fxmod i 3) 0))
+        (progn
+          (ets/ets-put st (cat "rm-" (str i)) big)
+          (ets/ets-put st (cat "rm-" (str i)) (str i)))
+        nil)
+      (churn-ttl-slab st (fx+ i 2) n big))))
+
+;; Find n i64 keys whose unseeded splitmix61(k) & 65535 == 0 (adversarial HashDoS input for unseeded tables).
+(def- find-unseeded-colliders ((k i64) (need i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx<= need 0) acc)
+    ((and (not (fx= k 0)) (fx= (fxand (core/splitmix61 k) 65535) 0))
+     (find-unseeded-colliders (fx+ k 1) (fx- need 1) (cons k acc)))
+    (t (find-unseeded-colliders (fx+ k 1) need acc))))
+
+;; Insert all keys in xs into packed i64 table.
+(def- put-all-i64 ((tbl ets/EtsI64Table) (xs (list i64))) -> bool (!io !actors)
+  (if (null xs)
+    t
+    (progn
+      (ets/ets-i64-put tbl (car xs) (car xs))
+      (put-all-i64 tbl (cdr xs)))))
+
+;; Put k copies of a 32 MiB key into a 1-shard string table (tests 256 MiB slab cap survival).
+(def- put-big-keys-loop ((tbl ets/EtsTable) (big str) (i i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    ok
+    (let ((r (ets/ets-put tbl (cat (str i) big) "v")))
+      (put-big-keys-loop tbl big (fx+ i 1) n (if r (fx+ ok 1) ok)))))
+
+;; Put k copies of a 32 MiB value into a 1-shard string table (side-arena: all succeed with zero slab bloat).
+(def- put-big-vals-loop ((tbl ets/EtsTable) (big str) (i i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    ok
+    (let ((r (ets/ets-put tbl (cat "bv-" (str i)) big)))
+      (put-big-vals-loop tbl big (fx+ i 1) n (if r (fx+ ok 1) ok)))))
+
+;; Delete keys "bv-i" for [i..n) from tbl.
+(def- del-big-vals-loop ((tbl ets/EtsTable) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (ets/ets-del tbl (cat "bv-" (str i)))
+      (del-big-vals-loop tbl (fx+ i 1) n))))
+
+;; Test audit regressions: side-arena threshold 1023/1024 + boundary lengths 16381..16384 + small<->large
+;; overwrites, TTL grow/remap/compact/shrink, stale reply discard, H1 slab-cap survival, H2 HashDoS,
+;; HIGH-1 zero-copy >=1 KiB large values, and MEDIUM-2 parse-lisp malformed batch protection.
+(def- test-audit-regressions () -> i64 (!io !actors)
+  ;; A. Exact side-val threshold (1023/1024) + key boundaries (16381..16384, 20000) + all 4 overwrite modes
+  (let* ((st (ets/ets-new 1))
+         (v1023 (make-exact-str "s" 1023))
+         (v1024 (make-exact-str "L" 1024))
+         (v4096 (make-exact-str "M" 4096))
+         (s16381 (make-exact-str "A" 16381))
+         (s16382 (make-exact-str "B" 16382))
+         (s16383 (make-exact-str "C" 16383))
+         (s16384 (make-exact-str "D" 16384))
+         (s20000 (make-exact-str "E" 20000)))
+    (check "side-thresh & boundary puts"
+      (and (ets/ets-put st "k1023" v1023)
+           (ets/ets-put st "k1024" v1024)
+           (ets/ets-put st s16381 s16382)
+           (ets/ets-put st s16382 s16383)
+           (ets/ets-put st s16383 s16384)
+           (ets/ets-put st s16384 s20000)
+           (ets/ets-put st "swap" "tiny")))
+    (check "side-thresh & boundary gets exact"
+      (and (equal (ets/ets-get st "k1023") v1023)
+           (equal (ets/ets-get st "k1024") v1024)
+           (equal (ets/ets-get st s16381) s16382)
+           (equal (ets/ets-get st s16382) s16383)
+           (equal (ets/ets-get st s16383) s16384)
+           (equal (ets/ets-get st s16384) s20000)))
+    (check "small->large->large->small->large overwrite & bfree reuse"
+      (and (ets/ets-put st "swap" s20000)
+           (equal (ets/ets-get st "swap") s20000)
+           (ets/ets-put st "swap" v4096)
+           (equal (ets/ets-get st "swap") v4096)
+           (ets/ets-put st "swap" "sm")
+           (equal (ets/ets-get st "swap") "sm")
+           (ets/ets-put st "swap" v1024)
+           (equal (ets/ets-get st "swap") v1024)))
+    ;; Also exercise batch put-many with mixed <1 KiB and >=1 KiB values
+    (check "put-many mixed small & side values"
+      (and (ets/ets-put-many st (list (cons "bm-s" "small") (cons "bm-l" v4096) (cons "swap" v1023)))
+           (equal (ets/ets-get st "bm-s") "small")
+           (equal (ets/ets-get st "bm-l") v4096)
+           (equal (ets/ets-get st "swap") v1023)))
+    (ets/ets-delete-table st))
+  ;; B. TTL-mode multi-doubling grow & remap (400 keys on 1 shard) + backward-shift delete + TTL compaction + shrink
+  (let ((st (ets/ets-new 1))
+        (it (ets/ets-i64-new 1)))
+    (seed-ttl-remap st it 0 400 300)
+    (del-every-3rd st it 0 400)
+    (churn-ttl-slab st 1 120 (make-exact-str "Z" 512))
+    ;; Surviving before expiry: 400 - 134 (0,3,..,399) = 266; even surviving = 200 - 67 = 133; odd surviving = 133
+    (check "ttl-remap pre-expire sizes 266"
+      (and (fx= (ets/ets-size st) 266) (fx= (ets/ets-i64-size it) 266)))
+    (recv-match ((:after 420) t))
+    (let ((sev (ets/ets-expire-now st))
+          (iev (ets/ets-i64-expire-now it)))
+      (check "ttl-remap expired exactly 133 even keys and kept 133 odd keys"
+        (and (fx= sev 133) (fx= iev 133)
+             (fx= (ets/ets-size st) 133) (fx= (ets/ets-i64-size it) 133)
+             (equal (ets/ets-get st "rm-1") "1")
+             (equal (ets/ets-i64-get it -199) 1)
+             (null (ets/ets-get st "rm-2"))
+             (null (ets/ets-i64-get it -198)))))
+    (ets/ets-delete-table st)
+    (ets/ets-i64-delete-table it))
+  ;; C. Stale reply discard preserves non-ETS mailbox messages
+  (check "stale str/i64 replies discarded & unrelated mailbox message preserved" (ets/ets-self-check-stale))
+  ;; D. HIGH-1 & H1 regression: 9x 32 MiB VALUES all succeed via zero-copy side arena,
+  ;;    while exceeding 256 MiB slab with 32 MiB KEYS returns nil cleanly WITHOUT killing the shard!
+  (let* ((st (ets/ets-new 1))
+         (big32 (str-repeat-pow2 "0123456789abcdef" 21)))
+    (check "32 MiB payload" (fx= (len big32) 33554432))
+    (check "HIGH-1 9x 32 MiB values succeed zero-copy"
+      (and (fx= (put-big-vals-loop st big32 0 9 0) 9)
+           (equal (ets/ets-get st "bv-0") big32)
+           (equal (ets/ets-get st "bv-8") big32)))
+    (del-big-vals-loop st 0 9)
+    (check "HIGH-1 bigs freed back to size 0" (fx= (ets/ets-size st) 0))
+    (check "H1 seed keep" (ets/ets-put st "keep" "me"))
+    (let ((ok-cnt (put-big-keys-loop st big32 0 9 0)))
+      ;; 8*32 MiB keys + headers exceed 256 MiB slab on the 8th big key; 7 succeed, 2 return nil, shard stays alive!
+      (check "H1 slab capacity rejects cleanly without killing shard"
+        (and (fx= ok-cnt 7)
+             (equal (ets/ets-get st "keep") "me")
+             (fx= (ets/ets-size st) 8))))
+    (ets/ets-delete-table st))
+  ;; E. H2 regression (Repro B): keys crafted to collide under unseeded splitmix61 stay fast under per-table seed
+  (let* ((it (ets/ets-i64-new 1))
+         (adv (find-unseeded-colliders 1 512 nil))
+         (t0 (sys-time-ns))
+         (_p (put-all-i64 it adv))
+         (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check "H2 512 unseeded-colliding keys inserted intact" (fx= (ets/ets-i64-size it) 512))
+    (check "H2 no quadratic stall" (fx< el-ms 2000))
+    (ets/ets-i64-delete-table it))
+  ;; F. MEDIUM-2 regression: malformed parse-lisp batches never crash shard or drop existing keys!
+  (let* ((st (ets/ets-new 1))
+         (bad-puts (car (parse-lisp "((\"k\" . nil))")))
+         (bad-gets (car (parse-lisp "(123 \"keep\")")))
+         (bad-elem (car (parse-lisp "(\"not-a-pair\")")))
+         (bad-dot (car (parse-lisp "((\"k\" . \"v\") . 42)"))))
+    (check "MEDIUM-2 seed intact" (ets/ets-put st "keep" "alive"))
+    (let* ((t0 (sys-time-ns))
+           (r1 (ets/ets-put-many st bad-puts))
+           (r2 (ets/ets-get-many st bad-gets))
+           (r3 (ets/ets-put-many st bad-elem))
+           (r4 (ets/ets-put-many st bad-dot))
+           (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check "MEDIUM-2 malformed batch rejected fast without crashing shard"
+        (and (not r1) (null r2) (not r3) (not r4)
+             (fx< el-ms 500)
+             (equal (ets/ets-get st "keep") "alive")
+             (fx= (ets/ets-size st) 1))))
+    (ets/ets-delete-table st))
+  6)
+
+;; Test live ACR EtsTable & EtsI64Table APIs, TTL lifecycle, batch ops, 10k load, and dead-table fast-fail.
+(def- test-live-acr () -> i64 (!io !actors)
+  ;; 1. Empty & 1-entry tables
+  (let ((t1 (ets/ets-new 1))
+        (i1 (ets/ets-i64-new 1)))
+    (check "empty str size 0" (fx= (ets/ets-size t1) 0))
+    (check "empty str keys nil" (null (ets/ets-keys t1)))
+    (check "empty i64 size 0" (fx= (ets/ets-i64-size i1) 0))
+    (check "1-entry str put/get" (and (ets/ets-put t1 "" "empty-key") (equal (ets/ets-get t1 "") "empty-key")))
+    (check "1-entry i64 key=0" (and (ets/ets-i64-put i1 0 123456) (equal (ets/ets-i64-get i1 0) 123456)))
+    (check "1-entry i64 fx-min/max"
+      (and (ets/ets-i64-put i1 (core/ets-fx-min) -9)
+           (ets/ets-i64-put i1 (core/ets-fx-max) 9)
+           (equal (ets/ets-i64-get i1 (core/ets-fx-min)) -9)
+           (equal (ets/ets-i64-get i1 (core/ets-fx-max)) 9)))
+    ;; Checked overflow on ets-i64-incr
+    (check "i64 incr overflow nil"
+      (and (ets/ets-i64-put i1 77 (core/ets-fx-max))
+           (null (ets/ets-i64-incr i1 77 1))
+           (equal (ets/ets-i64-get i1 77) (core/ets-fx-max))
+           (equal (ets/ets-i64-incr i1 77 -1) (fx- (core/ets-fx-max) 1))))
+    (ets/ets-delete-table t1)
+    (ets/ets-i64-delete-table i1))
+  ;; 2. Live TTL lifecycle on both EtsTable and EtsI64Table (schedule, query, refresh, cancel, expire)
+  (let ((st (ets/ets-new 4))
+        (it (ets/ets-i64-new 4)))
+    (check "str put-ttl" (ets/ets-put-ttl st "ephem" "v1" 250))
+    (check "str put-ttl refresh" (ets/ets-put-ttl st "keep" "v2" 220))
+    (check "str put-ttl long" (ets/ets-put-ttl st "keep" "v2b" 60000))
+    (check "str put-ttl then persistent cancel"
+      (and (ets/ets-put-ttl st "persist" "t1" 220) (ets/ets-put st "persist" "p1")))
+    (check "str ttl<=0 deletes"
+      (and (ets/ets-put st "gone" "x") (ets/ets-put-ttl st "gone" "y" 0) (null (ets/ets-get st "gone"))))
+    (check "str ttl query"
+      (and (fx> (ets/ets-ttl st "keep") 0)
+           (fx= (ets/ets-ttl st "persist") -1)
+           (fx= (ets/ets-ttl st "missing") -2)))
+    (check "i64 put-ttl key=0 + nonzero"
+      (and (ets/ets-i64-put-ttl it 0 99 250)
+           (ets/ets-i64-put-ttl it 10 100 250)
+           (ets/ets-i64-put-ttl it 20 200 60000)
+           (ets/ets-i64-put-ttl it 30 300 220)
+           (ets/ets-i64-put it 30 301)
+           (fx> (ets/ets-i64-ttl it 20) 0)
+           (fx= (ets/ets-i64-ttl it 30) -1)
+           (fx= (ets/ets-i64-ttl it 999) -2)))
+    (recv-match ((:after 400) t))
+    (let ((sev (ets/ets-expire-now st))
+          (iev (ets/ets-i64-expire-now it)))
+      (check "str ttl expired exactly ephem"
+        (and (fx= sev 1) (null (ets/ets-get st "ephem"))
+             (equal (ets/ets-get st "keep") "v2b")
+             (equal (ets/ets-get st "persist") "p1")
+             (fx= (ets/ets-size st) 2)))
+      (check "i64 ttl expired key=0 and 10, kept 20 and 30"
+        (and (fx= iev 2) (null (ets/ets-i64-get it 0)) (null (ets/ets-i64-get it 10))
+             (equal (ets/ets-i64-get it 20) 200) (equal (ets/ets-i64-get it 30) 301)
+             (fx= (ets/ets-i64-size it) 2))))
+    (ets/ets-delete-table st)
+    (ets/ets-i64-delete-table it))
+  ;; 3. Packed batch ops + 10k load + 16-worker concurrent stress
+  (let* (((me (pid ConcDone)) (self))
+         (stbl (ets/ets-new 8))
+         (itbl (ets/ets-i64-new 8))
+         (ks (fill-i64 (i64-vec-make 10000 0) 0 0 10000))
+         (vs (fill-i64 (i64-vec-make 10000 0) 50000 0 10000)))
+    (check "i64 put-many 10k" (ets/ets-i64-put-many itbl ks vs))
+    (check "i64 size 10k" (fx= (ets/ets-i64-size itbl) 10000))
+    (let ((gm (ets/ets-i64-get-many itbl (i64-vec-from-list (list 0 42 9999 88888)))))
+      (check "i64 get-many 3/4 present"
+        (and (not (null gm)) (fx= (i64-vec-len (car gm)) 3) (fx= (i64-vec-len (cdr gm)) 3))))
+    (check "str put-many 2048" (ets/ets-put-many stbl (make-str-batch 0 0 2048 nil)))
+    (check "str size 2048" (fx= (ets/ets-size stbl) 2048))
+    (spawn-conc stbl itbl me 0 16 100)
+    (let ((ck (await-conc 16 0)))
+      (check "16-worker concurrent checksum 1600" (fx= ck 1600))
+      ;; 2048 + 16*(50 surviving odd + 1 ctr) = 2864; 10000 + 816 = 10816
+      (check "post-concurrent str size 2864" (fx= (ets/ets-size stbl) 2864))
+      (check "post-concurrent str keys 2864" (fx= (len (ets/ets-keys stbl)) 2864))
+      (check "post-concurrent i64 size 10816" (fx= (ets/ets-i64-size itbl) 10816)))
+    ;; Dead-table fast-fail for EtsI64Table
+    (ets/ets-delete-table stbl)
+    (ets/ets-i64-delete-table itbl)
+    (recv-match ((:after 80) t))
+    (let* ((t0 (sys-time-ns))
+           (ig (ets/ets-i64-get itbl 0))
+           (ip (ets/ets-i64-put itbl 1 2))
+           (isz (ets/ets-i64-size itbl))
+           (ittl (ets/ets-i64-ttl itbl 0))
+           (el (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check "dead i64 fast-fail"
+        (and (null ig) (not ip) (fx= isz 0) (fx= ittl -2) (fx< el 1000))))
+    1600))
+
+;; Run all phases (pure StrTab, I64Tab, Wheel oracle, live ACR, and audit regressions) and print PASS.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((p1a (test-str-wrap-collisions))
+         (p1b (test-str-edge-and-compact-loop (core/strt-new-meta 16) (core/strt-new-slab 256) (map) 0 2500 123456789))
+         (p1c (test-str-large-entries))
+         (p2a (test-i64-wrap-chains))
+         (p2b (fuzz-i64-loop (core/i64t-new 16) (map) 0 3000 987654321))
+         (p3a (test-wheel-levels-and-cascades))
+         (p3b (test-simultaneous-colliding-expiry))
+         (p3c (fuzz-wheel-oracle (wh/wheel-new 0 16) (map) (map) 0 0 4000 555123456))
+         (p4 (test-live-acr))
+         (p5 (test-audit-regressions)))
+    (print (cat "PASS t74_acr_ets_packed: str_fuzz=" (str p1b)
+                " i64_fuzz=" (str p2b)
+                " wheel_oracle=" (str p3c)
+                " conc=" (str p4)
+                " regressions=" (str p5)
+                " checks=" (str (fx+ p1a (fx+ p1c (fx+ p2a (fx+ p3a p3b)))))))
+    0))

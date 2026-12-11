@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 40 fns, 3 structs | 26 effectful]
-// effects: spawn=1
+// [Alien pure view (cpp) | 92 fns, 3 structs | 79 effectful]
+// effects: spawn=2
 
 #include <any>
 #include <cstddef>
@@ -181,15 +181,6 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
-template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
-template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
-template <typename... Args> struct al_list_elem { using type = void; };
-template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
-template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector
-  using E = typename al_list_elem<Args...>::type;
-  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
-  else return std::vector<E>{E(std::forward<Args>(xs))...};
-}
 template <typename T> inline bool al_is_null(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
@@ -208,30 +199,7 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
-template <typename R, typename T> inline R al_narrow(T&& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
-  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
-  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
-    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
-    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
-    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
-  } else if constexpr (requires { x.template try_as<R>(); }) {
-    if (const auto* p = x.template try_as<R>()) return *p;
-    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
-    else return R{};
-  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
-  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
-  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
-                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
-                     requires { x.begin(); x.end(); x.size(); }) {
-    R out;
-    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
-    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
-    return out;
-  } else { (void)x; return R{}; }
-}
+template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -265,16 +233,6 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
-}
-template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("modulo by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
-    const int64_t m = x % y;
-    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
-  } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -368,10 +326,24 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_sym(const T& x) {
   if constexpr (requires { x.is_sym(); }) return x.is_sym();
   else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_int(const T& x) {
@@ -390,6 +362,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
+}
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
 }
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
@@ -427,11 +406,20 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
-template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
-template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
-  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
-  else { (void)b; }
-  return a;
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int32_t> al_i32_vec_make(int64_t n, int64_t v) { return std::vector<int32_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<int32_t>(v)); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -448,15 +436,10 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
-template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
-    auto it = m.find(static_cast<typename DM::key_type>(k));
-    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
-  } else if constexpr (std::is_same_v<DM, AlVal>) {
-    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
-    return AlVal(d);
-  } else { (void)m; (void)k; return AlVal(d); }
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
 }
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
@@ -471,31 +454,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
-template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
-    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
-  } else if constexpr (std::is_same_v<DM, AlVal>) {
-    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
-    return false;
-  } else { (void)m; (void)k; return false; }
-}
-template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
-    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
   } else if constexpr (std::is_same_v<DM, AlVal>) {
-    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
-    return AlMap{};
-  } else { (void)m; (void)k; return AlMap{}; }
-}
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 inline AlVal al_recv() { return nullptr; }
 inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }
@@ -504,6 +471,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline std::string al_sha256(const std::string&) { return std::string(32, '\0'); }
+inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 inline int64_t al_sys_time_ns() { return 0; }
 inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
@@ -542,11 +511,21 @@ inline auto al_get_if(const U& x) {
 
 namespace acr_ets {
 
-// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-new-cap, ets-put, ets-put-ttl, ets-get, ets-has, ets-del, ets-ttl, ets-expire-now, ets-update-counter, ets-get-many, ets-put-many, ets-size, ets-keys, ets-delete-table, etsi64table, etsi64cmd, etsi64reply, ets-i64-new, ets-i64-new-cap, ets-i64-put, ets-i64-put-ttl, ets-i64-get, ets-i64-has, ets-i64-del, ets-i64-ttl, ets-i64-incr, ets-i64-put-many, ets-i64-get-many, ets-i64-size, ets-i64-expire-now, ets-i64-delete-table, ets-self-check-stale
 
 // namespace ref = acr_ref  (import acr_ref)
+// namespace core = acr_ets_core  (import acr_ets_core)
+// namespace wh = acr_ets_wheel  (import acr_ets_wheel)
+// namespace i64m = acr_ets_i64  (import acr_ets_i64)
 
-/// Reply messages sent from a shard actor back to the calling actor.
+/// Re-exported packed i64->i64 ETS table types.
+using EtsI64Table = i64m::Etsi64table;
+
+using EtsI64Cmd = i64m::Etsi64cmd;
+
+using EtsI64Reply = i64m::Etsi64reply;
+
+/// Reply messages sent from a string ETS shard actor back to the calling actor.
 struct EtsReplyOk {
   int64_t ref;
 };
@@ -583,10 +562,19 @@ struct EtsReplyErr {
 
 using EtsShardReply = std::variant<EtsReplyOk, EtsReplyVal, EtsReplyBool, EtsReplyInt, EtsReplyKeys, EtsReplyMany, EtsReplyErr>;
 
-/// Command messages accepted by each ETS shard actor; deadline is an absolute sys-time-ns (0 = none).
+/// Command messages accepted by each string ETS shard actor.
 struct EtsCmdPut {
   std::string key;
   std::string val;
+  AlPid<EtsShardReply> reply_to;
+  int64_t ref;
+  int64_t deadline;
+};
+
+struct EtsCmdPutTtl {
+  std::string key;
+  std::string val;
+  int64_t ttl_ms;
   AlPid<EtsShardReply> reply_to;
   int64_t ref;
   int64_t deadline;
@@ -613,21 +601,22 @@ struct EtsCmdDel {
   int64_t deadline;
 };
 
+struct EtsCmdTtl {
+  std::string key;
+  AlPid<EtsShardReply> reply_to;
+  int64_t ref;
+  int64_t deadline;
+};
+
+struct EtsCmdExpireNow {
+  AlPid<EtsShardReply> reply_to;
+  int64_t ref;
+  int64_t deadline;
+};
+
 struct EtsCmdUpdateCounter {
   std::string key;
   int64_t delta;
-  AlPid<EtsShardReply> reply_to;
-  int64_t ref;
-  int64_t deadline;
-};
-
-struct EtsCmdSize {
-  AlPid<EtsShardReply> reply_to;
-  int64_t ref;
-  int64_t deadline;
-};
-
-struct EtsCmdKeys {
   AlPid<EtsShardReply> reply_to;
   int64_t ref;
   int64_t deadline;
@@ -647,19 +636,41 @@ struct EtsCmdPutMany {
   int64_t deadline;
 };
 
+struct EtsCmdSize {
+  AlPid<EtsShardReply> reply_to;
+  int64_t ref;
+  int64_t deadline;
+};
+
+struct EtsCmdKeys {
+  AlPid<EtsShardReply> reply_to;
+  int64_t ref;
+  int64_t deadline;
+};
+
 struct EtsCmdStop {};
 
-using EtsShardCmd = std::variant<EtsCmdPut, EtsCmdGet, EtsCmdHas, EtsCmdDel, EtsCmdUpdateCounter, EtsCmdSize, EtsCmdKeys, EtsCmdGetMany, EtsCmdPutMany, EtsCmdStop>;
+using EtsShardCmd = std::variant<EtsCmdPut, EtsCmdPutTtl, EtsCmdGet, EtsCmdHas, EtsCmdDel, EtsCmdTtl, EtsCmdExpireNow, EtsCmdUpdateCounter, EtsCmdGetMany, EtsCmdPutMany, EtsCmdSize, EtsCmdKeys, EtsCmdStop>;
 
-/// Sharded ETS table handle holding the list of typed shard actor pids.
+/// Sharded string ETS table handle keeping shards/n-shards compatible while adding O(1) vec + HashDoS seed.
 struct EtsTable {
   std::vector<AlPid<EtsShardCmd>> shards;
   int64_t n_shards;
+  std::vector<AlPid<EtsShardCmd>> shard_vec;
+  int64_t seed;
 };
 
-[[nodiscard]] inline EtsTable make_etstable(std::vector<AlPid<EtsShardCmd>> shards, int64_t n_shards) {
-  return EtsTable{std::move(shards), std::move(n_shards)};
+[[nodiscard]] inline EtsTable make_etstable(std::vector<AlPid<EtsShardCmd>> shards, int64_t n_shards, std::vector<AlPid<EtsShardCmd>> shard_vec, int64_t seed) {
+  return EtsTable{std::move(shards), std::move(n_shards), std::move(shard_vec), std::move(seed)};
 }
+
+struct EtsTable;
+[[nodiscard]] AlSym str_fast_put_many(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<std::pair<std::string, std::string>> entries, AlPid<EtsShardReply> from, int64_t ref);
+[[nodiscard]] AlSym ets_shard_loop_fast(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree);
+[[nodiscard]] AlSym str_ttl_put(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::string key, std::string val, bool with_ttl, int64_t exp_ms, AlPid<EtsShardReply> from, int64_t ref);
+[[nodiscard]] AlSym str_ttl_put_many(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::vector<std::pair<std::string, std::string>> entries, AlPid<EtsShardReply> from, int64_t ref);
+[[nodiscard]] AlSym str_ttl_dispatch(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, EtsShardCmd cmd, int64_t now_ns, int64_t now_ms, int64_t evicted);
+[[nodiscard]] AlSym ets_shard_loop_ttl(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w);
 
 /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
 // local
@@ -686,296 +697,31 @@ template <typename M = AlVal>
   }
 }
 
-/// Accumulate a DJB2-style hash one byte at a time for string keys.
+/// Build a 32-key HAMT map whose traversal order exposes the runtime's getrandom HashDoS seed.
 // local
-[[nodiscard]] int64_t hash_bytes_loop(std::string s, int64_t i, int64_t n, int64_t h) {
-  if (i >= n) {
-    return h;
+// !unique: m: (!map i64 i64)
+[[nodiscard]] std::unordered_map<int64_t, int64_t> ets_seed_map(int64_t i, std::unordered_map<int64_t, int64_t> m) {
+  if (i >= int64_t{32}) {
+    return m;
   } else {
-    return hash_bytes_loop(
-      s,
-      al_fx_add(i, int64_t{1}),
-      n,
-      (al_fx_add(al_fx_add(al_shl(h, int64_t{5}), h), al_at(s, i)) & int64_t{2147483647})
-    );
+    return ets_seed_map(al_fx_add(i, int64_t{1}), al_put(m, i, i));
   }
 }
 
-/// Deterministic non-negative shard index for a string key.
-// local
-[[nodiscard]] int64_t ets_hash_key(std::string key, int64_t n_shards) {
-  return al_mod(hash_bytes_loop(key, int64_t{0}, al_len(key), int64_t{5381}), n_shards);
-}
-
-/// Largest 61-bit fixnum; counters never leave the fixnum range so shard arithmetic cannot trap.
-// local
-[[nodiscard]] int64_t ets_fx_max() {
-  return int64_t{1152921504606846975LL};
-}
-
-/// Smallest 61-bit fixnum.
-// local
-[[nodiscard]] int64_t ets_fx_min() {
-  return int64_t{-1152921504606846976LL};
-}
-
-/// Accumulate a decimal magnitude with fixnum-only arithmetic, checking acc*10+d <= max before each step;
-/// nil on a non-digit byte or when the magnitude would exceed the largest fixnum.
-// local
-[[nodiscard]] std::optional<int64_t> ets_parse_digits(std::string s, int64_t i, int64_t n, int64_t acc) {
-  if (i >= n) {
-    return acc;
-  } else {
-    const auto b = al_at(s, i);
-    if ((b < int64_t{48}) || (b > int64_t{57})) {
-      return std::nullopt;
-    } else {
-      const auto d = al_fx_sub(b, int64_t{48});
-      if (acc > al_fx_div(al_fx_sub(ets_fx_max(), d), int64_t{10})) {
-        return std::nullopt;
-      } else {
-        return ets_parse_digits(
-          s,
-          al_fx_add(i, int64_t{1}),
-          n,
-          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
-        );
-      }
-    }
-  }
-}
-
-/// Parse an optionally negative decimal string into a fixnum; nil when malformed or out of fixnum range.
-/// The one magnitude above the largest fixnum, the smallest fixnum itself, is matched exactly.
-// local
-[[nodiscard]] std::optional<int64_t> ets_parse_fixnum(std::string s) {
-  const auto n = al_len(s);
-  const auto neg = ((n > int64_t{0}) && (al_at_c<0>(s) == int64_t{45}));
-  const auto start = (al_truthy(neg) ? int64_t{1} : int64_t{0});
-  if (start >= n) {
-    return std::nullopt;
-  } else if (al_equal(s, "-1152921504606846976")) {
-    return ets_fx_min();
-  } else {
-    const auto mag = ets_parse_digits(s, start, n, int64_t{0});
-    if (al_is_null(mag)) {
-      return std::nullopt;
-    } else if (al_truthy(neg)) {
-      return al_fx_sub(int64_t{0}, mag);
-    } else {
-      return al_narrow<std::optional<int64_t>>(mag);
-    }
-  }
-}
-
-/// Add delta to the counter text, returning the new fixnum or a failure symbol ('badarg / 'overflow);
-/// the range check runs before the addition so fixnum arithmetic never wraps.
-// local
-[[nodiscard]] AlVal /* int64_t | AlSym */ ets_counter_add(std::optional<std::string> cur_text, int64_t delta) {
-  const auto cur = al_if(al_is_null(cur_text), [&]() { return int64_t{0}; }, [&]() { return ets_parse_fixnum((*cur_text)); });
-  if (al_is_null(cur)) {
-    return al_sym("badarg");
-  } else if ((delta > int64_t{0}) && (cur > al_fx_sub(ets_fx_max(), delta))) {
-    return al_sym("overflow");
-  } else if ((delta < int64_t{0}) && (cur < al_fx_sub(ets_fx_min(), delta))) {
-    return al_sym("overflow");
-  } else {
-    return al_fx_add(cur, delta);
-  }
-}
-
-/// True when a request deadline has passed, so the shard drops it without applying it.
-// local
-// effects: !io
-[[nodiscard]] bool ets_expired_p(int64_t deadline) {
-  return ((deadline > int64_t{0}) && (al_sys_time_ns() > deadline));
-}
-
-/// Collect only present keys without a separate membership probe.
-// local
-[[nodiscard]] std::vector<std::pair<std::string, std::string>> ets_read_entries(std::unordered_map<std::string, std::string> data, std::vector<std::string> keys, std::vector<std::pair<std::string, std::string>> acc) {
-  if (al_list_empty(keys)) {
-    return acc;
-  } else {
-    const auto key = al_head(keys);
-    const auto value = al_map_get_or(data, key, nullptr);
-    return ets_read_entries(
-      data,
-      al_tail(keys),
-      al_if(al_is_null(value), [&]() { return acc; }, [&]() { return al_cons(al_cons(key, value), acc); })
-    );
-  }
-}
-
-/// Apply writes in list order so later duplicate keys win.
-// local
-[[nodiscard]] std::unordered_map<std::string, std::string> ets_write_entries(std::unordered_map<std::string, std::string> data, std::vector<std::pair<std::string, std::string>> entries) {
-  if (al_list_empty(entries)) {
-    return data;
-  } else {
-    const auto entry = al_head(entries);
-    return ets_write_entries(al_put(data, al_head(entry), al_tail(entry)), al_tail(entries));
-  }
-}
-
-/// Shard actor recv-match TCO loop managing one partition of the key-value table.
+/// Derive an unpredictable non-zero 60-bit per-table HashDoS seed using only !io !actors.
 // local
 // effects: (!io !actors)
-[[nodiscard]] AlSym ets_shard_loop(std::unordered_map<std::string, std::string> data) {
-  const auto xar_msg = al_recv(); // recv-match
-  if (const auto* xar_v = al_get_if<EtsCmdPut>(xar_msg)) {
-    const auto key = xar_v->key;
-    const auto val = xar_v->val;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      return ets_shard_loop(data);
-    } else {
-      (void)(al_send(from, EtsReplyOk{ref_2}));
-      return ets_shard_loop(al_put(data, key, val));
-    }
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdGet>(xar_msg)) {
-    const auto key = xar_v->key;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      (void)(nullptr);
-    } else {
-      (void)(al_send(from, EtsReplyVal{ref_2, al_narrow<std::optional<std::string>>(al_map_get_or(data, key, nullptr))}));
-    }
-    return ets_shard_loop(data);
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdHas>(xar_msg)) {
-    const auto key = xar_v->key;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      (void)(nullptr);
-    } else {
-      (void)(al_send(from, EtsReplyBool{ref_2, al_has(data, key)}));
-    }
-    return ets_shard_loop(data);
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdDel>(xar_msg)) {
-    const auto key = xar_v->key;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      return ets_shard_loop(data);
-    } else {
-      const auto data1 = al_if(al_has(data, key), [&]() { return al_del(data, key); }, [&]() { return data; });
-      (void)(al_send(from, EtsReplyOk{ref_2}));
-      return ets_shard_loop(data1);
-    }
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdUpdateCounter>(xar_msg)) {
-    const auto key = xar_v->key;
-    const auto delta = xar_v->delta;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      return ets_shard_loop(data);
-    } else {
-      const auto res = ets_counter_add(
-        al_narrow<std::optional<std::string>>(al_map_get_or(data, key, nullptr)),
-        delta
-      );
-      if (al_is_sym(res)) {
-        (void)(al_send(from, EtsReplyErr{ref_2, res}));
-        return ets_shard_loop(data);
-      } else {
-        const int64_t new_val = res;
-        (void)(al_send(from, EtsReplyInt{ref_2, new_val}));
-        return ets_shard_loop(al_put(data, key, al_str(new_val)));
-      }
-    }
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdSize>(xar_msg)) {
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      (void)(nullptr);
-    } else {
-      (void)(al_send(from, EtsReplyInt{ref_2, al_len(data)}));
-    }
-    return ets_shard_loop(data);
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdKeys>(xar_msg)) {
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      (void)(nullptr);
-    } else {
-      (void)(al_send(from, EtsReplyKeys{ref_2, al_map_keys(data)}));
-    }
-    return ets_shard_loop(data);
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdGetMany>(xar_msg)) {
-    const auto keys = xar_v->keys;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      (void)(nullptr);
-    } else {
-      (void)(al_send(from, EtsReplyMany{ref_2, ets_read_entries(data, keys, {})}));
-    }
-    return ets_shard_loop(data);
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdPutMany>(xar_msg)) {
-    const auto entries = xar_v->entries;
-    const auto from = xar_v->reply_to;
-    const auto ref_2 = xar_v->ref;
-    const auto dl = xar_v->deadline;
-    if (ets_expired_p(dl)) {
-      return ets_shard_loop(data);
-    } else {
-      const auto data1 = ets_write_entries(data, entries);
-      (void)(al_send(from, EtsReplyOk{ref_2}));
-      return ets_shard_loop(data1);
-    }
-  }
-  if (const auto* xar_v = al_get_if<EtsCmdStop>(xar_msg)) {
-    (void)xar_v;
-    return al_sym("stopped");
-  }
-  return ets_shard_loop(data);
-}
-
-/// Spawn n shard actors and collect their typed pids.
-// local
-// effects: (!io !actors)
-[[nodiscard]] std::vector<AlPid<EtsShardCmd>> ets_spawn_shards(int64_t n, std::vector<AlPid<EtsShardCmd>> acc) {
-  if (n <= int64_t{0}) {
-    return acc;
+[[nodiscard]] int64_t ets_fresh_seed() {
+  const auto perm = al_map_fold([=](int64_t acc, int64_t k, [[maybe_unused]] int64_t _v) -> int64_t {
+    return (al_fx_add(al_fx_mul(acc, int64_t{1105712113983612345LL}), al_fx_add(k, int64_t{31})) & int64_t{1152921504606846975LL});
+  }, int64_t{17}, ets_seed_map(int64_t{0}, {}));
+  const auto d = al_sha256(al_cat(al_bytes_u64(perm), al_bytes_u64(al_sys_time_ns()), al_bytes_u64(ets_fresh_ref())));
+  const auto s = ((bytes_u56_at(d, int64_t{0}) | al_shl((al_at_c<7>(d) & int64_t{15}), int64_t{56})) & int64_t{1152921504606846975LL});
+  if (s == int64_t{0}) {
+    return int64_t{712545724962285505LL};
   } else {
-    const AlPid<EtsShardCmd> p = al_spawn([=]() -> AlVal {
-      return ets_shard_loop({});
-    }, nullptr);
-    return ets_spawn_shards(al_fx_sub(n, int64_t{1}), al_cons(p, acc));
+    return s;
   }
-}
-
-/// Create a new sharded ETS table with at least 1 actor shard.
-// effects: (!io !actors)
-[[nodiscard]] EtsTable ets_new(int64_t n_shards) {
-  const auto n = ((n_shards < int64_t{1}) ? int64_t{1} : n_shards);
-  const auto pids = ets_spawn_shards(n, {});
-  return make_etstable(pids, n);
-}
-
-/// Route a key to its shard actor pid.
-// local
-[[nodiscard]] AlPid<EtsShardCmd> ets_shard_for(EtsTable tbl, std::string key) {
-  return al_nth(ets_hash_key(key, tbl.n_shards), tbl.shards);
 }
 
 /// Milliseconds a request may wait in a shard queue before it is dropped unapplied.
@@ -984,182 +730,20 @@ template <typename M = AlVal>
   return int64_t{10000};
 }
 
-/// Absolute deadline for a new request.
+/// Absolute deadline for a new request in nanoseconds.
 // local
 // effects: !io
 [[nodiscard]] int64_t ets_deadline() {
   return al_fx_add(al_sys_time_ns(), al_fx_mul(ets_timeout_ms(), int64_t{1000000}));
 }
 
-/// Caller wait: the request deadline plus a grace period for a reply sent just before it.
+/// Caller wait: request deadline plus a 2 s grace period for replies sent just before expiry.
 // local
 [[nodiscard]] int64_t ets_wait_ms() {
   return al_fx_add(ets_timeout_ms(), int64_t{2000});
 }
 
-/// Discard replies left over from earlier timed-out calls; calls are synchronous, so none are current.
-// local
-// effects: !actors
-[[nodiscard]] bool ets_flush_stale() {
-  const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-  if (al_is_null(xar_msg)) {
-    return true;
-  } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
-      (void)xar_v;
-      return ets_flush_stale();
-    }
-    return false;
-  }
-}
-
-/// Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
-// macro
-[[nodiscard]] AlVal ets_key_rpc(auto tbl, auto key, auto command, auto args, auto reply, auto field, auto error_reply) {
-  const auto guard = sexp(al_sym("fx="), al_sym("r2#"), al_sym("ref#"));
-  const auto pat = al_if(al_truthy(field), [&]() { return al_list(reply, al_sym("r2#"), field); }, [&]() { return al_list(reply, al_sym("r2#")); });
-  const auto ok = al_list(
-    pat,
-    al_sym(":when"),
-    guard,
-    al_if(al_truthy(field), [&]() { return field; }, [&]() { return true; })
-  );
-  const auto timeout = al_list(al_list(al_sym(":after"), al_list(al_sym("ets-wait-ms"))), nullptr);
-  const auto clauses = [&]() -> AlVal {
-    if (al_truthy(error_reply)) {
-      return al_list(
-        ok,
-        al_list(
-          al_list(error_reply, al_sym("r2#"), al_sym("_")),
-          al_sym(":when"),
-          guard,
-          nullptr
-        ),
-        timeout
-      );
-    } else {
-      return al_list(ok, timeout);
-    }
-  }();
-  return al_list(
-    al_sym("let"),
-    al_list(al_list(al_sym("sh#"), al_list(al_sym("ets-shard-for"), tbl, key))),
-    al_list(
-      al_sym("if"),
-      sexp(al_sym("not"), sexp(al_sym("__acr_rt_pid_alive"), al_sym("sh#"))),
-      nullptr,
-      al_list(
-        al_sym("progn"),
-        al_list(al_sym("ets-flush-stale")),
-        al_list(
-          al_sym("let*"),
-          al_list(
-            al_list(
-              al_list(al_sym("me#"), al_list(al_sym("pid"), al_sym("etsshardreply"))),
-              sexp(al_sym("self"))
-            ),
-            sexp(al_sym("ref#"), sexp(al_sym("ets-fresh-ref")))
-          ),
-          al_list(
-            al_sym("send"),
-            al_sym("sh#"),
-            al_cons(command, al_cons(key, al_append(args, al_list(al_sym("me#"), al_sym("ref#"), al_list(al_sym("ets-deadline"))))))
-          ),
-          al_cons(al_sym("recv-match"), clauses)
-        )
-      )
-    )
-  );
-}
-
-/// Insert or update a key-value pair in the sharded ETS table.
-// effects: (!io !actors)
-[[nodiscard]] bool ets_put(EtsTable tbl, std::string key, std::string val) {
-  return al_truthy(ets_key_rpc(tbl, key, etscmdput, val(), etsreplyok, nullptr, nullptr));
-}
-
-/// Retrieve the value for a key, or nil if absent.
-// effects: (!io !actors)
-[[nodiscard]] std::optional<std::string> ets_get(EtsTable tbl, std::string key) {
-  return ets_key_rpc(tbl, key, etscmdget, nullptr, etsreplyval, val, nullptr);
-}
-
-/// Check whether a key exists in the sharded ETS table.
-// effects: (!io !actors)
-[[nodiscard]] bool ets_has(EtsTable tbl, std::string key) {
-  return al_truthy(ets_key_rpc(tbl, key, etscmdhas, nullptr, etsreplybool, flag, nullptr));
-}
-
-/// Delete a key from the sharded ETS table.
-// effects: (!io !actors)
-[[nodiscard]] bool ets_del(EtsTable tbl, std::string key) {
-  return al_truthy(ets_key_rpc(tbl, key, etscmddel, nullptr, etsreplyok, nullptr, nullptr));
-}
-
-/// Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
-// effects: (!io !actors)
-[[nodiscard]] std::optional<int64_t> ets_update_counter(EtsTable tbl, std::string key, int64_t delta) {
-  return ets_key_rpc(tbl, key, etscmdupdatecounter, delta(), etsreplyint, val, etsreplyerr);
-}
-
-/// Group keys by shard; a read does not need to preserve input order.
-// local
-[[nodiscard]] std::unordered_map<int64_t, std::vector<std::string>> ets_group_keys(std::vector<std::string> keys, int64_t n, std::unordered_map<int64_t, std::vector<std::string>> groups) {
-  if (al_list_empty(keys)) {
-    return groups;
-  } else {
-    const auto key = al_head(keys);
-    const auto idx = ets_hash_key(key, n);
-    return ets_group_keys(
-      al_tail(keys),
-      n,
-      al_put(groups, idx, al_cons(key, al_map_get_or(groups, idx, nullptr)))
-    );
-  }
-}
-
-/// Accumulate writes in reverse input order. Reverse each group before sending.
-// local
-[[nodiscard]] std::unordered_map<int64_t, std::vector<std::pair<std::string, std::string>>> ets_group_entries(std::vector<std::pair<std::string, std::string>> entries, int64_t n, std::unordered_map<int64_t, std::vector<std::pair<std::string, std::string>>> groups) {
-  if (al_list_empty(entries)) {
-    return groups;
-  } else {
-    const auto entry = al_head(entries);
-    const auto idx = ets_hash_key(al_head(entry), n);
-    return ets_group_entries(
-      al_tail(entries),
-      n,
-      al_put(groups, idx, al_cons(entry, al_map_get_or(groups, idx, nullptr)))
-    );
-  }
-}
-
-/// Bound each wait against the same batch deadline with the scalar reply grace period.
+/// Remaining wait in milliseconds against deadline plus the 2 s reply grace period.
 // local
 // effects: !io
 [[nodiscard]] int64_t ets_batch_wait(int64_t deadline) {
@@ -1171,52 +755,2529 @@ template <typename M = AlVal>
   }
 }
 
-/// Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
+/// True when a request deadline has passed (no cached clock).
 // local
-// effects: !actors
-[[nodiscard]] bool ets_send_reads(std::vector<AlPid<EtsShardCmd>> shards, int64_t idx, std::unordered_map<int64_t, std::vector<std::string>> groups, AlPid<EtsShardReply> me, int64_t ref, int64_t deadline) {
-  if (al_list_empty(shards)) {
-    return true;
+// effects: !io
+[[nodiscard]] bool ets_expired_p(int64_t deadline) {
+  return ((deadline > int64_t{0}) && (al_sys_time_ns() > deadline));
+}
+
+/// Check request deadline reusing cached now-ns (> 0) when already fetched for TTL advancement.
+// local
+// effects: !io
+[[nodiscard]] bool ets_expired_with_p(int64_t deadline, int64_t now_ns) {
+  if (deadline <= int64_t{0}) {
+    return false;
   } else {
-    const auto keys = al_map_get_or(groups, idx, nullptr);
-    if (al_is_null(keys)) {
-      return ets_send_reads(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
-    } else if (!_x_acr_rt_pid_alive(al_head(shards))) {
-      return false;
+    const auto t_ns = al_if((now_ns > int64_t{0}), [&]() { return now_ns; }, [&]() { return al_sys_time_ns(); });
+    return (t_ns > deadline);
+  }
+}
+
+/// Overflow-safe absolute expiration tick (now-ms + ttl-ms, clamped to ets-fx-max).
+// local
+[[nodiscard]] int64_t ets_calc_exp(int64_t now_ms, int64_t ttl_ms) {
+  const auto mx = core::ets_fx_max();
+  if (ttl_ms > al_fx_sub(mx, now_ms)) {
+    return mx;
+  } else {
+    return al_fx_add(now_ms, ttl_ms);
+  }
+}
+
+/// Compute the shard-seeded 31-bit non-zero hash tag for key.
+// local
+[[nodiscard]] int64_t str_hash(const std::vector<int64_t>& meta, std::string key) {
+  return core::hash_str31(core::hash_str60_seeded(key, core::strt_seed(meta)));
+}
+
+/// Validate at runtime that xs is a proper list of strings (guards decoded parse-lisp input).
+// local
+[[nodiscard]] bool ets_valid_keys_p(std::vector<std::string> xs) {
+  if (al_list_empty(xs)) {
+    return true;
+  } else if (!al_is_pair(xs)) {
+    return false;
+  } else if (!al_is_str(al_head(xs))) {
+    return false;
+  } else {
+    const auto tl = al_tail(xs);
+    if (al_list_empty(tl)) {
+      return true;
+    } else if (al_is_pair(tl)) {
+      return ets_valid_keys_p(tl);
     } else {
-      (void)(al_send(al_head(shards), EtsCmdGetMany{keys, me, ref, deadline}));
-      return ets_send_reads(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
+      return false;
     }
   }
 }
 
-/// Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
+/// Validate at runtime that xs is a proper list of (str . str) pairs (guards decoded parse-lisp input).
 // local
-// effects: !actors
-[[nodiscard]] bool ets_send_writes(std::vector<AlPid<EtsShardCmd>> shards, int64_t idx, std::unordered_map<int64_t, std::vector<std::pair<std::string, std::string>>> groups, AlPid<EtsShardReply> me, int64_t ref, int64_t deadline) {
-  if (al_list_empty(shards)) {
+[[nodiscard]] bool ets_valid_entries_p(std::vector<std::pair<std::string, std::string>> xs) {
+  if (al_list_empty(xs)) {
     return true;
+  } else if (!al_is_pair(xs)) {
+    return false;
   } else {
-    const auto entries = al_map_get_or(groups, idx, nullptr);
-    if (al_is_null(entries)) {
-      return ets_send_writes(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
-    } else if (!_x_acr_rt_pid_alive(al_head(shards))) {
+    const auto e = al_head(xs);
+    if (!(al_is_pair(e) && al_is_str(al_head(e)) && al_is_str(al_tail(e)))) {
       return false;
     } else {
-      (void)(al_send(al_head(shards), EtsCmdPutMany{al_reverse(entries), me, ref, deadline}));
-      return ets_send_writes(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
+      const auto tl = al_tail(xs);
+      if (al_list_empty(tl)) {
+        return true;
+      } else if (al_is_pair(tl)) {
+        return ets_valid_entries_p(tl);
+      } else {
+        return false;
+      }
     }
   }
 }
 
-/// Merge shard replies as they arrive, discarding partial read results on timeout.
+/// Shrink meta and/or slab in fast mode after deletion if occupancy fell below hysteresis thresholds.
 // local
 // effects: (!io !actors)
-[[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> ets_await_reads(int64_t n, int64_t ref, int64_t deadline, std::unordered_map<std::string, std::string> acc) {
-  if (n == int64_t{0}) {
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_shrink_core(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree) {
+  const std::vector<int64_t> m1 = al_if(al_truthy(core::strt_should_shrink_meta_p(meta)), [&]() { return core::strt_meta_resize_copy(meta, core::strt_shrink_meta_target(meta)); }, [&]() { return meta; }); // !unique
+  if (al_truthy(core::strt_should_shrink_slab_p(m1, slab))) {
+    const std::vector<uint8_t> ns = core::strt_shrink_slab(m1, slab); // !unique
+    const std::vector<int64_t> m2 = core::strt_compact_meta(m1, slab); // !unique
+    return ets_shard_loop_fast(m2, ns, bigs, bfree);
+  } else {
+    return ets_shard_loop_fast(m1, slab, bigs, bfree);
+  }
+}
+
+/// Reclaim empty side bigs vector if big-live hit 0, then check meta/slab shrink in fast mode.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_maybe_shrink(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree) {
+  if (al_truthy(core::strt_should_reset_bigs_p(meta, bigs))) {
+    return str_fast_shrink_core(
+      core::strt_meta_reset_bigs(meta),
+      slab,
+      al_vec_make(int64_t{0}, ""),
+      al_i32_vec_make(int64_t{0}, int64_t{0})
+    );
+  } else {
+    return str_fast_shrink_core(meta, slab, bigs, bfree);
+  }
+}
+
+/// Append inline (<1 KiB) string entry into slab (compact at 1.25x or grow at 1.5x if full), then loop.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_write_inline(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, int64_t s, std::string key, std::string val, int64_t h31, int64_t old_bytes, bool is_new) {
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto need = core::strt_entry_need(kl, vl);
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(slab, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    return str_fast_maybe_shrink(m1, s1, bigs, bfree);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(m0, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    return str_fast_maybe_shrink(m1, s1, bigs, bfree);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    return str_fast_maybe_shrink(m1, s1, bigs, bfree);
+  }
+}
+
+/// Append side-arena (>=1 KiB) entry [key][u32 vid] into slab after vid was placed in bigs, then loop.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_write_side_slab(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, int64_t s, std::string key, int64_t vid, int64_t h31, int64_t old_bytes, bool is_new) {
+  const auto kl = al_len(key);
+  const auto need = core::strt_entry_need(kl, core::strt_side_thresh());
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(slab, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return ets_shard_loop_fast(m1, s1, bigs, bfree);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(m0, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return ets_shard_loop_fast(m1, s1, bigs, bfree);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return ets_shard_loop_fast(m1, s1, bigs, bfree);
+  }
+}
+
+/// Allocate a side-arena slot in bigs (reusing bfree or growing 1.5x) and write [key][u32 vid] in slab.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_write_side(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, int64_t s, std::string key, std::string val, int64_t h31, int64_t old_bytes, bool is_new) {
+  const auto bfl = core::strt_bfree_len(meta);
+  if (bfl > int64_t{0}) {
+    const auto vid = al_vec_ref(bfree, al_fx_sub(bfl, int64_t{1}));
+    const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+    const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, true); // !unique
+    return str_fast_write_side_slab(m0, slab, b1, bfree, s, key, vid, h31, old_bytes, is_new);
+  } else {
+    const auto vid = core::strt_big_len(meta);
+    const auto bcap = al_len(bigs);
+    if (vid < bcap) {
+      const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+      return str_fast_write_side_slab(m0, slab, b1, bfree, s, key, vid, h31, old_bytes, is_new);
+    } else {
+      const std::vector<std::string> nb = core::strt_grow_bigs(bigs); // !unique
+      const auto ncap = al_len(nb);
+      const std::vector<int32_t> nbf = core::strt_grow_bfree(bfree, int64_t{0}, ncap); // !unique
+      const std::vector<std::string> b1 = al_vec_set(nb, vid, val); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+      return str_fast_write_side_slab(m0, slab, b1, nbf, s, key, vid, h31, old_bytes, is_new);
+    }
+  }
+}
+
+/// Execute non-TTL string put: zero-copy side arena for >=1 KiB, compact slab for <1 KiB, atomic cap check.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_put(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::string key, std::string val, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto h31 = str_hash(meta, key);
+  const auto r = core::strt_find_slot(meta, slab, key, h31);
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto is_big = (vl >= core::strt_side_thresh());
+  const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+  if ((old_vid >= int64_t{0}) && al_truthy(is_big)) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    return ets_shard_loop_fast(meta, slab, al_vec_set(bigs, old_vid, val), bfree);
+  } else if ((r >= int64_t{0}) && al_truthy(core::strt_slot_inplace_ok_p(meta, r, vl))) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+    return ets_shard_loop_fast(m1, s1, bigs, bfree);
+  } else if (((r < int64_t{0}) &&
+      al_truthy(core::strt_needs_grow_p(meta)) &&
+      (!al_truthy(core::strt_can_grow_meta_p(meta)))) ||
+    (al_truthy(is_big) && (!al_truthy(core::strt_can_alloc_big_p(meta)))) ||
+    (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+    (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  } else if (old_vid >= int64_t{0}) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+    const auto bfl = core::strt_bfree_len(meta);
+    const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+    const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+    const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+    return str_fast_write_inline(m0, slab, b1, bf1, r, key, val, h31, ob, false);
+  } else if (r >= int64_t{0}) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+    if (al_truthy(is_big)) {
+      return str_fast_write_side(meta, slab, bigs, bfree, r, key, val, h31, ob, false);
+    } else {
+      return str_fast_write_inline(meta, slab, bigs, bfree, r, key, val, h31, ob, false);
+    }
+  } else if (al_truthy(core::strt_needs_grow_p(meta))) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const std::vector<int64_t> m1 = core::strt_meta_grow_copy(meta); // !unique
+    const auto s2 = al_fx_sub(int64_t{-1}, core::strt_find_slot(m1, slab, key, h31));
+    if (al_truthy(is_big)) {
+      return str_fast_write_side(m1, slab, bigs, bfree, s2, key, val, h31, int64_t{0}, true);
+    } else {
+      return str_fast_write_inline(m1, slab, bigs, bfree, s2, key, val, h31, int64_t{0}, true);
+    }
+  } else {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto s2 = al_fx_sub(int64_t{-1}, r);
+    if (al_truthy(is_big)) {
+      return str_fast_write_side(meta, slab, bigs, bfree, s2, key, val, h31, int64_t{0}, true);
+    } else {
+      return str_fast_write_inline(meta, slab, bigs, bfree, s2, key, val, h31, int64_t{0}, true);
+    }
+  }
+}
+
+/// Execute non-TTL string counter update atomically with capacity pre-check and loop.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_counter(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::string key, int64_t delta, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto h31 = str_hash(meta, key);
+  const auto r = core::strt_find_slot(meta, slab, key, h31);
+  const auto cur_text = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_val_at(meta, slab, bigs, r); }, [&]() { return nullptr; });
+  const auto res = core::ets_counter_add(cur_text, delta);
+  if (al_is_sym(res)) {
+    (void)(al_send(from, EtsReplyErr{ref, res}));
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  } else {
+    const int64_t nv = res;
+    const auto ns = al_str(nv);
+    const auto kl = al_len(key);
+    const auto vl = al_len(ns);
+    const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+    if ((r >= int64_t{0}) && al_truthy(core::strt_slot_inplace_ok_p(meta, r, vl))) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, ns); // !unique
+      const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+      return ets_shard_loop_fast(m1, s1, bigs, bfree);
+    } else if (((r < int64_t{0}) &&
+        al_truthy(core::strt_needs_grow_p(meta)) &&
+        (!al_truthy(core::strt_can_grow_meta_p(meta)))) ||
+      (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+      (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (old_vid >= int64_t{0}) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+      const auto bfl = core::strt_bfree_len(meta);
+      const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+      const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+      return str_fast_write_inline(m0, slab, b1, bf1, r, key, ns, h31, ob, false);
+    } else if (r >= int64_t{0}) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+      return str_fast_write_inline(meta, slab, bigs, bfree, r, key, ns, h31, ob, false);
+    } else if (al_truthy(core::strt_needs_grow_p(meta))) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const std::vector<int64_t> m1 = core::strt_meta_grow_copy(meta); // !unique
+      const auto s2 = al_fx_sub(int64_t{-1}, core::strt_find_slot(m1, slab, key, h31));
+      return str_fast_write_inline(m1, slab, bigs, bfree, s2, key, ns, h31, int64_t{0}, true);
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      return str_fast_write_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        al_fx_sub(int64_t{-1}, r),
+        key,
+        ns,
+        h31,
+        int64_t{0},
+        true
+      );
+    }
+  }
+}
+
+/// Delete string key in fast mode, releasing any side large value and auto-shrinking sparse arenas.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_del(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::string key, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto hole = core::strt_find_slot(meta, slab, key, str_hash(meta, key));
+  (void)(al_send(from, EtsReplyOk{ref}));
+  if (hole < int64_t{0}) {
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  } else {
+    const auto vid = core::strt_slot_side_vid(meta, slab, hole);
+    if (vid >= int64_t{0}) {
+      const auto bfl = core::strt_bfree_len(meta);
+      const std::vector<std::string> b1 = al_vec_set(bigs, vid, ""); // !unique
+      const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, vid); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+      const std::vector<int64_t> m1 = core::strt_del_slot(m0, slab, hole); // !unique
+      return str_fast_maybe_shrink(m1, slab, b1, bf1);
+    } else {
+      return str_fast_maybe_shrink(core::strt_del_slot(meta, slab, hole), slab, bigs, bfree);
+    }
+  }
+}
+
+/// Write one side-val batch item in fast mode into slab and continue batch.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_pm_side_slab(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, int64_t slot, std::string key, int64_t vid, int64_t h31, int64_t ob, bool is_new, std::vector<std::pair<std::string, std::string>> rest, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto kl = al_len(key);
+  const auto need = core::strt_entry_need(kl, core::strt_side_thresh());
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(slab, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(m0, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  }
+}
+
+/// Write one inline batch item in fast mode into slab and continue batch.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_pm_inline(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, int64_t slot, std::string key, std::string val, int64_t h31, int64_t ob, bool is_new, std::vector<std::pair<std::string, std::string>> rest, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto need = core::strt_entry_need(kl, vl);
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(slab, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(m0, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+  }
+}
+
+/// Apply one validated ordered batch of string writes in non-TTL fast mode, then reply Ok.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym str_fast_put_many(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<std::pair<std::string, std::string>> entries, AlPid<EtsShardReply> from, int64_t ref) {
+  if (al_list_empty(entries)) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    return str_fast_maybe_shrink(meta, slab, bigs, bfree);
+  } else {
+    const auto entry = al_head(entries);
+    const auto rest = al_tail(entries);
+    const auto key = al_head(entry);
+    const auto val = al_tail(entry);
+    const auto kl = al_len(key);
+    const auto vl = al_len(val);
+    const auto is_big = (vl >= core::strt_side_thresh());
+    const auto h31 = str_hash(meta, key);
+    const auto r = core::strt_find_slot(meta, slab, key, h31);
+    const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+    if ((old_vid >= int64_t{0}) && al_truthy(is_big)) {
+      return str_fast_put_many(meta, slab, al_vec_set(bigs, old_vid, val), bfree, rest, from, ref);
+    } else if ((r >= int64_t{0}) && al_truthy(core::strt_slot_inplace_ok_p(meta, r, vl))) {
+      const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, val); // !unique
+      const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+      return str_fast_put_many(m1, s1, bigs, bfree, rest, from, ref);
+    } else if ((r < int64_t{0}) && al_truthy(core::strt_needs_grow_p(meta))) {
+      if (!al_truthy(core::strt_can_grow_meta_p(meta))) {
+        (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+        return ets_shard_loop_fast(meta, slab, bigs, bfree);
+      } else {
+        return str_fast_put_many(
+          core::strt_meta_grow_copy(meta),
+          slab,
+          bigs,
+          bfree,
+          entries,
+          from,
+          ref
+        );
+      }
+    } else if ((al_truthy(is_big) && (!al_truthy(core::strt_can_alloc_big_p(meta)))) ||
+      (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+      (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (old_vid >= int64_t{0}) {
+      const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+      const auto bfl = core::strt_bfree_len(meta);
+      const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+      const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+      return str_fast_pm_inline(m0, slab, b1, bf1, r, key, val, h31, ob, false, rest, from, ref);
+    } else if (al_truthy(is_big)) {
+      const auto is_new = (r < int64_t{0});
+      const auto slot = al_if(al_truthy(is_new), [&]() { return al_fx_sub(int64_t{-1}, r); }, [&]() { return r; });
+      const auto ob = al_if(al_truthy(is_new), [&]() { return int64_t{0}; }, [&]() { return core::strt_slot_entry_bytes(meta, slab, slot); });
+      const auto bfl = core::strt_bfree_len(meta);
+      if (bfl > int64_t{0}) {
+        const auto vid = al_vec_ref(bfree, al_fx_sub(bfl, int64_t{1}));
+        const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+        const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, true); // !unique
+        return str_fast_pm_side_slab(
+          m0,
+          slab,
+          b1,
+          bfree,
+          slot,
+          key,
+          vid,
+          h31,
+          ob,
+          al_truthy(is_new),
+          rest,
+          from,
+          ref
+        );
+      } else {
+        const auto vid = core::strt_big_len(meta);
+        const auto bcap = al_len(bigs);
+        if (vid < bcap) {
+          const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+          const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+          return str_fast_pm_side_slab(
+            m0,
+            slab,
+            b1,
+            bfree,
+            slot,
+            key,
+            vid,
+            h31,
+            ob,
+            al_truthy(is_new),
+            rest,
+            from,
+            ref
+          );
+        } else {
+          const std::vector<std::string> nb = core::strt_grow_bigs(bigs); // !unique
+          const auto ncap = al_len(nb);
+          const std::vector<int32_t> nbf = core::strt_grow_bfree(bfree, int64_t{0}, ncap); // !unique
+          const std::vector<std::string> b1 = al_vec_set(nb, vid, val); // !unique
+          const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+          return str_fast_pm_side_slab(
+            m0,
+            slab,
+            b1,
+            nbf,
+            slot,
+            key,
+            vid,
+            h31,
+            ob,
+            al_truthy(is_new),
+            rest,
+            from,
+            ref
+          );
+        }
+      }
+    } else {
+      const auto is_new = (r < int64_t{0});
+      const auto slot = al_if(al_truthy(is_new), [&]() { return al_fx_sub(int64_t{-1}, r); }, [&]() { return r; });
+      const auto ob = al_if(al_truthy(is_new), [&]() { return int64_t{0}; }, [&]() { return core::strt_slot_entry_bytes(meta, slab, slot); });
+      return str_fast_pm_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        slot,
+        key,
+        val,
+        h31,
+        ob,
+        al_truthy(is_new),
+        rest,
+        from,
+        ref
+      );
+    }
+  }
+}
+
+/// Zero-TTL-overhead string shard TCO loop; promotes seamlessly to TTL mode on first EtsCmdPutTtl.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec
+[[nodiscard]] AlSym ets_shard_loop_fast(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree) {
+  const auto xar_msg = al_recv(); // recv-match
+  if (const auto* xar_v = al_get_if<EtsCmdGet>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyVal{ref_2, core::strt_get(meta, slab, bigs, key, str_hash(meta, key))}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdPut>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto val = xar_v->val;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (!(al_is_str(key) && al_is_str(val))) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else {
+      return str_fast_put(meta, slab, bigs, bfree, key, val, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdHas>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyBool{ref_2, al_truthy(core::strt_has(meta, slab, key, str_hash(meta, key)))}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdDel>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else {
+      return str_fast_del(meta, slab, bigs, bfree, key, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdPutMany>(xar_msg)) {
+    const auto entries = xar_v->entries;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (!ets_valid_entries_p(entries)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else {
+      return str_fast_put_many(meta, slab, bigs, bfree, entries, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdGetMany>(xar_msg)) {
+    const auto keys = xar_v->keys;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else if (!ets_valid_keys_p(keys)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyMany{ref_2, core::strt_read_many(meta, slab, bigs, keys, nullptr)}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdUpdateCounter>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto delta = xar_v->delta;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else {
+      return str_fast_counter(meta, slab, bigs, bfree, key, delta, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdSize>(xar_msg)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref_2, core::strt_size(meta)}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdKeys>(xar_msg)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyKeys{ref_2, core::strt_keys(meta, slab)}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdTtl>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      const auto hit = core::strt_has(meta, slab, key, str_hash(meta, key));
+      (void)(al_send(from, EtsReplyInt{ref_2, (al_truthy(hit) ? int64_t{-1} : int64_t{-2})}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdExpireNow>(xar_msg)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref_2, int64_t{0}}));
+    }
+    return ets_shard_loop_fast(meta, slab, bigs, bfree);
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdPutTtl>(xar_msg)) {
+    const auto key = xar_v->key;
+    const auto val = xar_v->val;
+    const auto ttl_ms = xar_v->ttl_ms;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_p(dl)) {
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (!(al_is_str(key) && al_is_str(val))) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_fast(meta, slab, bigs, bfree);
+    } else if (ttl_ms <= int64_t{0}) {
+      return str_fast_del(meta, slab, bigs, bfree, key, from, ref_2);
+    } else {
+      const auto nms = al_fx_div(al_sys_time_ns(), int64_t{1000000});
+      const auto cap = core::strt_cap(meta);
+      return str_ttl_put(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        al_i32_vec_make(cap, int64_t{-1}),
+        wh::wheel_new(nms, int64_t{16}),
+        key,
+        val,
+        true,
+        ets_calc_exp(nms, ttl_ms),
+        from,
+        ref_2
+      );
+    }
+  }
+  if (const auto* xar_v = al_get_if<EtsCmdStop>(xar_msg)) {
+    (void)xar_v;
+    return al_sym("stopped");
+  }
+  return ets_shard_loop_fast(meta, slab, bigs, bfree);
+}
+
+/// Shrink meta (remapping tn/w) and/or slab in TTL mode if occupancy fell below hysteresis thresholds.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_shrink_core(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w) {
+  if (al_truthy(core::strt_should_shrink_meta_p(meta))) {
+    const auto ocap = core::strt_cap(meta);
+    const auto ncap = core::strt_shrink_meta_target(meta);
+    const std::vector<int64_t> nm = core::strt_meta_resize_copy(meta, ncap); // !unique
+    const std::vector<int32_t> ntn = core::strt_remap_tnodes(
+      meta,
+      nm,
+      tn,
+      al_i32_vec_make(ncap, int64_t{-1}),
+      int64_t{0},
+      ocap
+    ); // !unique
+    const std::vector<int64_t> nw = core::strt_remap_wheel(meta, nm, tn, w, int64_t{0}, ocap); // !unique
+    if (al_truthy(core::strt_should_shrink_slab_p(nm, slab))) {
+      const std::vector<uint8_t> ns = core::strt_shrink_slab(nm, slab); // !unique
+      const std::vector<int64_t> nm2 = core::strt_compact_meta(nm, slab); // !unique
+      return ets_shard_loop_ttl(nm2, ns, bigs, bfree, ntn, nw);
+    } else {
+      return ets_shard_loop_ttl(nm, slab, bigs, bfree, ntn, nw);
+    }
+  } else if (al_truthy(core::strt_should_shrink_slab_p(meta, slab))) {
+    const std::vector<uint8_t> ns = core::strt_shrink_slab(meta, slab); // !unique
+    const std::vector<int64_t> m2 = core::strt_compact_meta(meta, slab); // !unique
+    return ets_shard_loop_ttl(m2, ns, bigs, bfree, tn, w);
+  } else {
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+}
+
+/// Reclaim empty side bigs vector if big-live hit 0, then check meta/slab shrink in TTL mode.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_maybe_shrink(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w) {
+  if (al_truthy(core::strt_should_reset_bigs_p(meta, bigs))) {
+    return str_ttl_shrink_core(
+      core::strt_meta_reset_bigs(meta),
+      slab,
+      al_vec_make(int64_t{0}, ""),
+      al_i32_vec_make(int64_t{0}, int64_t{0}),
+      tn,
+      w
+    );
+  } else {
+    return str_ttl_shrink_core(meta, slab, bigs, bfree, tn, w);
+  }
+}
+
+/// After draining expired TTL entries, shrink sparse arenas before dispatching cmd.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_drain_done(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, EtsShardCmd cmd, int64_t now_ns, int64_t now_ms, int64_t evicted) {
+  const auto rst = core::strt_should_reset_bigs_p(meta, bigs);
+  const std::vector<int64_t> m0 = al_if(al_truthy(rst), [&]() { return core::strt_meta_reset_bigs(meta); }, [&]() { return meta; }); // !unique
+  const std::vector<std::string> b0 = al_if(al_truthy(rst), [&]() { return al_vec_make(int64_t{0}, ""); }, [&]() { return bigs; }); // !unique
+  const std::vector<int32_t> bf0 = al_if(al_truthy(rst), [&]() { return al_i32_vec_make(int64_t{0}, int64_t{0}); }, [&]() { return bfree; }); // !unique
+  if (al_truthy(core::strt_should_shrink_meta_p(m0))) {
+    const auto ocap = core::strt_cap(m0);
+    const auto ncap = core::strt_shrink_meta_target(m0);
+    const std::vector<int64_t> nm = core::strt_meta_resize_copy(m0, ncap); // !unique
+    const std::vector<int32_t> ntn = core::strt_remap_tnodes(
+      m0,
+      nm,
+      tn,
+      al_i32_vec_make(ncap, int64_t{-1}),
+      int64_t{0},
+      ocap
+    ); // !unique
+    const std::vector<int64_t> nw = core::strt_remap_wheel(m0, nm, tn, w, int64_t{0}, ocap); // !unique
+    if (al_truthy(core::strt_should_shrink_slab_p(nm, slab))) {
+      const std::vector<uint8_t> ns = core::strt_shrink_slab(nm, slab); // !unique
+      const std::vector<int64_t> nm2 = core::strt_compact_meta(nm, slab); // !unique
+      return str_ttl_dispatch(nm2, ns, b0, bf0, ntn, nw, cmd, now_ns, now_ms, evicted);
+    } else {
+      return str_ttl_dispatch(nm, slab, b0, bf0, ntn, nw, cmd, now_ns, now_ms, evicted);
+    }
+  } else if (al_truthy(core::strt_should_shrink_slab_p(m0, slab))) {
+    const std::vector<uint8_t> ns = core::strt_shrink_slab(m0, slab); // !unique
+    const std::vector<int64_t> m2 = core::strt_compact_meta(m0, slab); // !unique
+    return str_ttl_dispatch(m2, ns, b0, bf0, tn, w, cmd, now_ns, now_ms, evicted);
+  } else {
+    return str_ttl_dispatch(m0, slab, b0, bf0, tn, w, cmd, now_ns, now_ms, evicted);
+  }
+}
+
+/// Drain all due entries from wheel W-EXP-HEAD via 3-pass backward-shift (freeing side bigs), then dispatch.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_drain(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, EtsShardCmd cmd, int64_t now_ns, int64_t now_ms, int64_t evicted) {
+  if (wh::wheel_exp_head(w) < int64_t{0}) {
+    return str_ttl_drain_done(meta, slab, bigs, bfree, tn, w, cmd, now_ns, now_ms, evicted);
+  } else {
+    const std::vector<int64_t> w1 = wh::wheel_pop_expired(w); // !unique
+    const auto hole = wh::wheel_ret0(w1);
+    if ((hole < int64_t{0}) || (hole >= core::strt_cap(meta))) {
+      return str_ttl_drain(meta, slab, bigs, bfree, tn, w1, cmd, now_ns, now_ms, evicted);
+    } else {
+      const auto vid = core::strt_slot_side_vid(meta, slab, hole);
+      const std::vector<int32_t> tn0 = al_vec_set(tn, hole, int64_t{-1}); // !unique
+      const std::vector<int64_t> w2 = core::strt_shift_wheel(meta, tn0, w1, hole); // !unique
+      const std::vector<int32_t> tn1 = core::strt_shift_tnodes(meta, tn0, hole); // !unique
+      if (vid >= int64_t{0}) {
+        const auto bfl = core::strt_bfree_len(meta);
+        const std::vector<std::string> b1 = al_vec_set(bigs, vid, ""); // !unique
+        const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, vid); // !unique
+        const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+        const std::vector<int64_t> m1 = core::strt_del_slot(m0, slab, hole); // !unique
+        return str_ttl_drain(
+          m1,
+          slab,
+          b1,
+          bf1,
+          tn1,
+          w2,
+          cmd,
+          now_ns,
+          now_ms,
+          al_fx_add(evicted, int64_t{1})
+        );
+      } else {
+        return str_ttl_drain(
+          core::strt_del_slot(meta, slab, hole),
+          slab,
+          bigs,
+          bfree,
+          tn1,
+          w2,
+          cmd,
+          now_ns,
+          now_ms,
+          al_fx_add(evicted, int64_t{1})
+        );
+      }
+    }
+  }
+}
+
+/// Schedule or cancel wheel node for slot s after a TTL-mode string write, then loop.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_finish_link(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t s, bool with_ttl, int64_t exp_ms) {
+  const auto old_nid = al_vec_ref(tn, s);
+  if (with_ttl) {
+    const std::vector<int64_t> w1 = wh::wheel_schedule(w, old_nid, s, exp_ms); // !unique
+    const std::vector<int32_t> tn1 = al_vec_set(tn, s, wh::wheel_ret0(w1)); // !unique
+    return str_ttl_maybe_shrink(meta, slab, bigs, bfree, tn1, w1);
+  } else if (old_nid >= int64_t{0}) {
+    const std::vector<int64_t> w1 = wh::wheel_cancel(w, old_nid); // !unique
+    const std::vector<int32_t> tn1 = al_vec_set(tn, s, int64_t{-1}); // !unique
+    return str_ttl_maybe_shrink(meta, slab, bigs, bfree, tn1, w1);
+  } else {
+    return str_ttl_maybe_shrink(meta, slab, bigs, bfree, tn, w);
+  }
+}
+
+/// Append inline string entry in TTL mode and finish wheel scheduling (or preserve TTL for counters).
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_write_inline(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t s, std::string key, std::string val, int64_t h31, int64_t old_bytes, bool is_new, bool with_ttl, int64_t exp_ms, bool preserve_ttl) {
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto need = core::strt_entry_need(kl, vl);
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(slab, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    if (preserve_ttl) {
+      return str_ttl_maybe_shrink(m1, s1, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+    }
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(m0, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    if (preserve_ttl) {
+      return str_ttl_maybe_shrink(m1, s1, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+    }
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, s, h31, kl, vl, u, need, old_bytes, is_new); // !unique
+    if (preserve_ttl) {
+      return str_ttl_maybe_shrink(m1, s1, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+    }
+  }
+}
+
+/// Append side-arena (>=1 KiB) entry [key][u32 vid] into slab in TTL mode, then finish wheel link.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_write_side_slab(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t s, std::string key, int64_t vid, int64_t h31, int64_t old_bytes, bool is_new, bool with_ttl, int64_t exp_ms) {
+  const auto kl = al_len(key);
+  const auto need = core::strt_entry_need(kl, core::strt_side_thresh());
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(slab, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(m0, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, s, h31, kl, u, need, old_bytes, is_new); // !unique
+    return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, s, with_ttl, exp_ms);
+  }
+}
+
+/// Allocate a side-arena slot in TTL mode and write [key][u32 vid] into slab.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_write_side(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t s, std::string key, std::string val, int64_t h31, int64_t old_bytes, bool is_new, bool with_ttl, int64_t exp_ms) {
+  const auto bfl = core::strt_bfree_len(meta);
+  if (bfl > int64_t{0}) {
+    const auto vid = al_vec_ref(bfree, al_fx_sub(bfl, int64_t{1}));
+    const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+    const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, true); // !unique
+    return str_ttl_write_side_slab(
+      m0,
+      slab,
+      b1,
+      bfree,
+      tn,
+      w,
+      s,
+      key,
+      vid,
+      h31,
+      old_bytes,
+      is_new,
+      with_ttl,
+      exp_ms
+    );
+  } else {
+    const auto vid = core::strt_big_len(meta);
+    const auto bcap = al_len(bigs);
+    if (vid < bcap) {
+      const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+      return str_ttl_write_side_slab(
+        m0,
+        slab,
+        b1,
+        bfree,
+        tn,
+        w,
+        s,
+        key,
+        vid,
+        h31,
+        old_bytes,
+        is_new,
+        with_ttl,
+        exp_ms
+      );
+    } else {
+      const std::vector<std::string> nb = core::strt_grow_bigs(bigs); // !unique
+      const auto ncap = al_len(nb);
+      const std::vector<int32_t> nbf = core::strt_grow_bfree(bfree, int64_t{0}, ncap); // !unique
+      const std::vector<std::string> b1 = al_vec_set(nb, vid, val); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+      return str_ttl_write_side_slab(
+        m0,
+        slab,
+        b1,
+        nbf,
+        tn,
+        w,
+        s,
+        key,
+        vid,
+        h31,
+        old_bytes,
+        is_new,
+        with_ttl,
+        exp_ms
+      );
+    }
+  }
+}
+
+/// Put or put-ttl in TTL mode with atomic capacity pre-check, zero-copy side arena, and 2x growth/remap.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_put(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::string key, std::string val, bool with_ttl, int64_t exp_ms, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto h31 = str_hash(meta, key);
+  const auto r = core::strt_find_slot(meta, slab, key, h31);
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto is_big = (vl >= core::strt_side_thresh());
+  const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+  const auto needs_wn = al_and(
+    with_ttl,
+    [&]() -> AlVal {
+      return ((r < int64_t{0}) || (al_vec_ref(tn, r) < int64_t{0}));
+    }
+  );
+  const auto inpl = al_and(
+    (r >= int64_t{0}),
+    [&]() -> AlVal {
+      return core::strt_slot_inplace_ok_p(meta, r, vl);
+    }
+  );
+  if (al_truthy(needs_wn) && (!al_truthy(wh::wheel_can_alloc_p(w)))) {
+    (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  } else if ((old_vid >= int64_t{0}) && al_truthy(is_big)) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    return str_ttl_finish_link(
+      meta,
+      slab,
+      al_vec_set(bigs, old_vid, val),
+      bfree,
+      tn,
+      w,
+      r,
+      with_ttl,
+      exp_ms
+    );
+  } else if (al_truthy(inpl)) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+    return str_ttl_finish_link(m1, s1, bigs, bfree, tn, w, r, with_ttl, exp_ms);
+  } else if (((r < int64_t{0}) &&
+      al_truthy(core::strt_needs_grow_p(meta)) &&
+      (!al_truthy(core::strt_can_grow_meta_p(meta)))) ||
+    (al_truthy(is_big) && (!al_truthy(core::strt_can_alloc_big_p(meta)))) ||
+    (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+    (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  } else if (old_vid >= int64_t{0}) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+    const auto bfl = core::strt_bfree_len(meta);
+    const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+    const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+    const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+    return str_ttl_write_inline(
+      m0,
+      slab,
+      b1,
+      bf1,
+      tn,
+      w,
+      r,
+      key,
+      val,
+      h31,
+      ob,
+      false,
+      with_ttl,
+      exp_ms,
+      false
+    );
+  } else if (r >= int64_t{0}) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+    if (al_truthy(is_big)) {
+      return str_ttl_write_side(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        r,
+        key,
+        val,
+        h31,
+        ob,
+        false,
+        with_ttl,
+        exp_ms
+      );
+    } else {
+      return str_ttl_write_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        r,
+        key,
+        val,
+        h31,
+        ob,
+        false,
+        with_ttl,
+        exp_ms,
+        false
+      );
+    }
+  } else if (al_truthy(core::strt_needs_grow_p(meta))) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto ocap = core::strt_cap(meta);
+    const std::vector<int64_t> nm = core::strt_meta_grow_copy(meta); // !unique
+    const auto ncap = core::strt_cap(nm);
+    const std::vector<int32_t> ntn = core::strt_remap_tnodes(
+      meta,
+      nm,
+      tn,
+      al_i32_vec_make(ncap, int64_t{-1}),
+      int64_t{0},
+      ocap
+    ); // !unique
+    const std::vector<int64_t> nw = core::strt_remap_wheel(meta, nm, tn, w, int64_t{0}, ocap); // !unique
+    const auto s2 = al_fx_sub(int64_t{-1}, core::strt_find_slot(nm, slab, key, h31));
+    if (al_truthy(is_big)) {
+      return str_ttl_write_side(
+        nm,
+        slab,
+        bigs,
+        bfree,
+        ntn,
+        nw,
+        s2,
+        key,
+        val,
+        h31,
+        int64_t{0},
+        true,
+        with_ttl,
+        exp_ms
+      );
+    } else {
+      return str_ttl_write_inline(
+        nm,
+        slab,
+        bigs,
+        bfree,
+        ntn,
+        nw,
+        s2,
+        key,
+        val,
+        h31,
+        int64_t{0},
+        true,
+        with_ttl,
+        exp_ms,
+        false
+      );
+    }
+  } else {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    const auto s2 = al_fx_sub(int64_t{-1}, r);
+    if (al_truthy(is_big)) {
+      return str_ttl_write_side(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        s2,
+        key,
+        val,
+        h31,
+        int64_t{0},
+        true,
+        with_ttl,
+        exp_ms
+      );
+    } else {
+      return str_ttl_write_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        s2,
+        key,
+        val,
+        h31,
+        int64_t{0},
+        true,
+        with_ttl,
+        exp_ms,
+        false
+      );
+    }
+  }
+}
+
+/// Delete string key in TTL mode via 3-pass backward-shift, freeing any side value and shrinking if sparse.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_del(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::string key, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto hole = core::strt_find_slot(meta, slab, key, str_hash(meta, key));
+  (void)(al_send(from, EtsReplyOk{ref}));
+  if (hole < int64_t{0}) {
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  } else {
+    const auto old_nid = al_vec_ref(tn, hole);
+    const auto vid = core::strt_slot_side_vid(meta, slab, hole);
+    const std::vector<int64_t> w1 = al_if((old_nid >= int64_t{0}), [&]() { return wh::wheel_cancel(w, old_nid); }, [&]() { return w; }); // !unique
+    const std::vector<int32_t> tn0 = al_vec_set(tn, hole, int64_t{-1}); // !unique
+    const std::vector<int64_t> w2 = core::strt_shift_wheel(meta, tn0, w1, hole); // !unique
+    const std::vector<int32_t> tn1 = core::strt_shift_tnodes(meta, tn0, hole); // !unique
+    if (vid >= int64_t{0}) {
+      const auto bfl = core::strt_bfree_len(meta);
+      const std::vector<std::string> b1 = al_vec_set(bigs, vid, ""); // !unique
+      const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, vid); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+      const std::vector<int64_t> m1 = core::strt_del_slot(m0, slab, hole); // !unique
+      return str_ttl_maybe_shrink(m1, slab, b1, bf1, tn1, w2);
+    } else {
+      return str_ttl_maybe_shrink(core::strt_del_slot(meta, slab, hole), slab, bigs, bfree, tn1, w2);
+    }
+  }
+}
+
+/// Update counter in TTL mode with capacity pre-check, preserving any existing TTL on live keys.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_counter(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::string key, int64_t delta, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto h31 = str_hash(meta, key);
+  const auto r = core::strt_find_slot(meta, slab, key, h31);
+  const auto cur_text = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_val_at(meta, slab, bigs, r); }, [&]() { return nullptr; });
+  const auto res = core::ets_counter_add(cur_text, delta);
+  if (al_is_sym(res)) {
+    (void)(al_send(from, EtsReplyErr{ref, res}));
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  } else {
+    const int64_t nv = res;
+    const auto ns = al_str(nv);
+    const auto kl = al_len(key);
+    const auto vl = al_len(ns);
+    const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+    if ((r >= int64_t{0}) && al_truthy(core::strt_slot_inplace_ok_p(meta, r, vl))) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, ns); // !unique
+      const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+      return ets_shard_loop_ttl(m1, s1, bigs, bfree, tn, w);
+    } else if (((r < int64_t{0}) &&
+        al_truthy(core::strt_needs_grow_p(meta)) &&
+        (!al_truthy(core::strt_can_grow_meta_p(meta)))) ||
+      (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+      (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (old_vid >= int64_t{0}) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+      const auto bfl = core::strt_bfree_len(meta);
+      const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+      const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+      const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+      return str_ttl_write_inline(
+        m0,
+        slab,
+        b1,
+        bf1,
+        tn,
+        w,
+        r,
+        key,
+        ns,
+        h31,
+        ob,
+        false,
+        false,
+        int64_t{0},
+        true
+      );
+    } else if (r >= int64_t{0}) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const auto ob = core::strt_slot_entry_bytes(meta, slab, r);
+      return str_ttl_write_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        r,
+        key,
+        ns,
+        h31,
+        ob,
+        false,
+        false,
+        int64_t{0},
+        true
+      );
+    } else if (al_truthy(core::strt_needs_grow_p(meta))) {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      const auto ocap = core::strt_cap(meta);
+      const std::vector<int64_t> nm = core::strt_meta_grow_copy(meta); // !unique
+      const auto ncap = core::strt_cap(nm);
+      const std::vector<int32_t> ntn = core::strt_remap_tnodes(
+        meta,
+        nm,
+        tn,
+        al_i32_vec_make(ncap, int64_t{-1}),
+        int64_t{0},
+        ocap
+      ); // !unique
+      const std::vector<int64_t> nw = core::strt_remap_wheel(meta, nm, tn, w, int64_t{0}, ocap); // !unique
+      const auto s2 = al_fx_sub(int64_t{-1}, core::strt_find_slot(nm, slab, key, h31));
+      return str_ttl_write_inline(
+        nm,
+        slab,
+        bigs,
+        bfree,
+        ntn,
+        nw,
+        s2,
+        key,
+        ns,
+        h31,
+        int64_t{0},
+        true,
+        false,
+        int64_t{0},
+        true
+      );
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref, nv}));
+      return str_ttl_write_inline(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w,
+        al_fx_sub(int64_t{-1}, r),
+        key,
+        ns,
+        h31,
+        int64_t{0},
+        true,
+        false,
+        int64_t{0},
+        true
+      );
+    }
+  }
+}
+
+/// Write one side-val batch item in TTL mode into slab (TTL already cancelled) and continue batch.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_pm_side_slab(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t slot, std::string key, int64_t vid, int64_t h31, int64_t ob, bool is_new, std::vector<std::pair<std::string, std::string>> rest, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto kl = al_len(key);
+  const auto need = core::strt_entry_need(kl, core::strt_side_thresh());
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(slab, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(m0, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_side_entry(ns0, u, key, vid); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_side_slot(meta, slot, h31, kl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  }
+}
+
+/// Write one inline batch item in TTL mode into slab (TTL already cancelled) and continue batch.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_pm_inline(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, int64_t slot, std::string key, std::string val, int64_t h31, int64_t ob, bool is_new, std::vector<std::pair<std::string, std::string>> rest, AlPid<EtsShardReply> from, int64_t ref) {
+  const auto kl = al_len(key);
+  const auto vl = al_len(val);
+  const auto need = core::strt_entry_need(kl, vl);
+  if (al_truthy(core::strt_slab_fits_p(meta, slab, need))) {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(slab, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  } else if (al_truthy(core::strt_slab_should_compact_p(meta, slab, need))) {
+    const std::vector<uint8_t> ns0 = core::strt_compact_slab(meta, slab, need); // !unique
+    const std::vector<int64_t> m0 = core::strt_compact_meta(meta, slab); // !unique
+    const auto u = core::strt_used(m0);
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(m0, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  } else {
+    const auto u = core::strt_used(meta);
+    const std::vector<uint8_t> ns0 = core::strt_grow_slab(slab, u, need); // !unique
+    const std::vector<uint8_t> s1 = core::strt_write_slab_entry(ns0, u, key, val); // !unique
+    const std::vector<int64_t> m1 = core::strt_meta_write_slot(meta, slot, h31, kl, vl, u, need, ob, is_new); // !unique
+    return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+  }
+}
+
+/// Apply one validated ordered write batch in TTL mode (cancelling overwritten TTLs), then reply Ok.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_put_many(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, std::vector<std::pair<std::string, std::string>> entries, AlPid<EtsShardReply> from, int64_t ref) {
+  if (al_list_empty(entries)) {
+    (void)(al_send(from, EtsReplyOk{ref}));
+    return str_ttl_maybe_shrink(meta, slab, bigs, bfree, tn, w);
+  } else {
+    const auto entry = al_head(entries);
+    const auto rest = al_tail(entries);
+    const auto key = al_head(entry);
+    const auto val = al_tail(entry);
+    const auto kl = al_len(key);
+    const auto vl = al_len(val);
+    const auto is_big = (vl >= core::strt_side_thresh());
+    const auto h31 = str_hash(meta, key);
+    const auto r = core::strt_find_slot(meta, slab, key, h31);
+    const auto old_vid = al_if((r >= int64_t{0}), [&]() { return core::strt_slot_side_vid(meta, slab, r); }, [&]() { return int64_t{-1}; });
+    if ((r < int64_t{0}) && al_truthy(core::strt_needs_grow_p(meta))) {
+      if (!al_truthy(core::strt_can_grow_meta_p(meta))) {
+        (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+        return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+      } else {
+        const auto ocap = core::strt_cap(meta);
+        const std::vector<int64_t> nm = core::strt_meta_grow_copy(meta); // !unique
+        const auto ncap = core::strt_cap(nm);
+        const std::vector<int32_t> ntn = core::strt_remap_tnodes(
+          meta,
+          nm,
+          tn,
+          al_i32_vec_make(ncap, int64_t{-1}),
+          int64_t{0},
+          ocap
+        ); // !unique
+        const std::vector<int64_t> nw = core::strt_remap_wheel(meta, nm, tn, w, int64_t{0}, ocap); // !unique
+        return str_ttl_put_many(nm, slab, bigs, bfree, ntn, nw, entries, from, ref);
+      }
+    } else if ((old_vid >= int64_t{0}) && al_truthy(is_big)) {
+      const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, val); // !unique
+      const auto old_nid = al_vec_ref(tn, r);
+      if (old_nid >= int64_t{0}) {
+        return str_ttl_put_many(
+          meta,
+          slab,
+          b1,
+          bfree,
+          al_vec_set(tn, r, int64_t{-1}),
+          wh::wheel_cancel(w, old_nid),
+          rest,
+          from,
+          ref
+        );
+      } else {
+        return str_ttl_put_many(meta, slab, b1, bfree, tn, w, rest, from, ref);
+      }
+    } else if ((r >= int64_t{0}) && al_truthy(core::strt_slot_inplace_ok_p(meta, r, vl))) {
+      const std::vector<uint8_t> s1 = core::strt_write_slab_val_inplace(meta, slab, r, val); // !unique
+      const std::vector<int64_t> m1 = core::strt_meta_update_inplace(meta, r, h31, vl); // !unique
+      const auto old_nid = al_vec_ref(tn, r);
+      if (old_nid >= int64_t{0}) {
+        return str_ttl_put_many(
+          m1,
+          s1,
+          bigs,
+          bfree,
+          al_vec_set(tn, r, int64_t{-1}),
+          wh::wheel_cancel(w, old_nid),
+          rest,
+          from,
+          ref
+        );
+      } else {
+        return str_ttl_put_many(m1, s1, bigs, bfree, tn, w, rest, from, ref);
+      }
+    } else if ((al_truthy(is_big) && (!al_truthy(core::strt_can_alloc_big_p(meta)))) ||
+      (!(al_truthy(core::strt_can_fit_slab_p(meta, slab, core::strt_entry_need(kl, vl)))))) {
+      (void)(al_send(from, EtsReplyErr{ref, al_sym("capacity")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else {
+      const auto is_new = (r < int64_t{0});
+      const auto slot = al_if(al_truthy(is_new), [&]() { return al_fx_sub(int64_t{-1}, r); }, [&]() { return r; });
+      const auto ob = al_if(al_truthy(is_new), [&]() { return int64_t{0}; }, [&]() { return core::strt_slot_entry_bytes(meta, slab, slot); });
+      const auto old_nid = al_if(al_truthy(is_new), [&]() { return int64_t{-1}; }, [&]() { return al_vec_ref(tn, slot); });
+      const std::vector<int64_t> w1 = al_if((old_nid >= int64_t{0}), [&]() { return wh::wheel_cancel(w, old_nid); }, [&]() { return w; }); // !unique
+      const std::vector<int32_t> tn1 = al_if((old_nid >= int64_t{0}), [&]() { return al_vec_set(tn, slot, int64_t{-1}); }, [&]() { return tn; }); // !unique
+      if (old_vid >= int64_t{0}) {
+        const auto bfl = core::strt_bfree_len(meta);
+        const std::vector<std::string> b1 = al_vec_set(bigs, old_vid, ""); // !unique
+        const std::vector<int32_t> bf1 = al_vec_set(bfree, bfl, old_vid); // !unique
+        const std::vector<int64_t> m0 = core::strt_meta_free_big(meta); // !unique
+        return str_ttl_pm_inline(
+          m0,
+          slab,
+          b1,
+          bf1,
+          tn1,
+          w1,
+          slot,
+          key,
+          val,
+          h31,
+          ob,
+          false,
+          rest,
+          from,
+          ref
+        );
+      } else if (al_truthy(is_big)) {
+        const auto bfl = core::strt_bfree_len(meta);
+        if (bfl > int64_t{0}) {
+          const auto vid = al_vec_ref(bfree, al_fx_sub(bfl, int64_t{1}));
+          const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+          const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, true); // !unique
+          return str_ttl_pm_side_slab(
+            m0,
+            slab,
+            b1,
+            bfree,
+            tn1,
+            w1,
+            slot,
+            key,
+            vid,
+            h31,
+            ob,
+            al_truthy(is_new),
+            rest,
+            from,
+            ref
+          );
+        } else {
+          const auto vid = core::strt_big_len(meta);
+          const auto bcap = al_len(bigs);
+          if (vid < bcap) {
+            const std::vector<std::string> b1 = al_vec_set(bigs, vid, val); // !unique
+            const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+            return str_ttl_pm_side_slab(
+              m0,
+              slab,
+              b1,
+              bfree,
+              tn1,
+              w1,
+              slot,
+              key,
+              vid,
+              h31,
+              ob,
+              al_truthy(is_new),
+              rest,
+              from,
+              ref
+            );
+          } else {
+            const std::vector<std::string> nb = core::strt_grow_bigs(bigs); // !unique
+            const auto ncap = al_len(nb);
+            const std::vector<int32_t> nbf = core::strt_grow_bfree(bfree, int64_t{0}, ncap); // !unique
+            const std::vector<std::string> b1 = al_vec_set(nb, vid, val); // !unique
+            const std::vector<int64_t> m0 = core::strt_meta_alloc_big(meta, nullptr); // !unique
+            return str_ttl_pm_side_slab(
+              m0,
+              slab,
+              b1,
+              nbf,
+              tn1,
+              w1,
+              slot,
+              key,
+              vid,
+              h31,
+              ob,
+              al_truthy(is_new),
+              rest,
+              from,
+              ref
+            );
+          }
+        }
+      } else {
+        return str_ttl_pm_inline(
+          meta,
+          slab,
+          bigs,
+          bfree,
+          tn1,
+          w1,
+          slot,
+          key,
+          val,
+          h31,
+          ob,
+          al_truthy(is_new),
+          rest,
+          from,
+          ref
+        );
+      }
+    }
+  }
+}
+
+/// Compute remaining TTL in ms for a string key in TTL mode (>0 expiring, -1 persistent, -2 absent).
+// local
+[[nodiscard]] int64_t str_ttl_of(const std::vector<int64_t>& meta, const std::vector<uint8_t>& slab, const std::vector<int32_t>& tn, const std::vector<int64_t>& w, std::string key, int64_t now_ms) {
+  const auto r = core::strt_find_slot(meta, slab, key, str_hash(meta, key));
+  if (r < int64_t{0}) {
+    return int64_t{-2};
+  } else {
+    const auto nid = al_vec_ref(tn, r);
+    if (nid < int64_t{0}) {
+      return int64_t{-1};
+    } else {
+      const auto rem = al_fx_sub(wh::wheel_node_exp(w, nid), now_ms);
+      if (rem > int64_t{0}) {
+        return rem;
+      } else {
+        return int64_t{1};
+      }
+    }
+  }
+}
+
+/// Dispatch one string shard command in TTL mode after due expirations have been drained.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym str_ttl_dispatch(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w, EtsShardCmd cmd, int64_t now_ns, int64_t now_ms, int64_t evicted) {
+  const auto xar_m = cmd;
+  if (const auto* xar_v = std::get_if<EtsCmdPut>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto val = xar_v->val;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (!(al_is_str(key) && al_is_str(val))) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_put(meta, slab, bigs, bfree, tn, w, key, val, false, int64_t{0}, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdPutTtl>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto val = xar_v->val;
+    const auto ttl_ms = xar_v->ttl_ms;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (!(al_is_str(key) && al_is_str(val))) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (ttl_ms <= int64_t{0}) {
+      return str_ttl_del(meta, slab, bigs, bfree, tn, w, key, from, ref_2);
+    } else {
+      const auto nms = al_if((now_ns > int64_t{0}), [&]() { return now_ms; }, [&]() { return al_fx_div(al_sys_time_ns(), int64_t{1000000}); });
+      const std::vector<int64_t> w1 = wh::wheel_advance(w, nms); // !unique
+      return str_ttl_put(
+        meta,
+        slab,
+        bigs,
+        bfree,
+        tn,
+        w1,
+        key,
+        val,
+        true,
+        ets_calc_exp(nms, ttl_ms),
+        from,
+        ref_2
+      );
+    }
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdGet>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyVal{ref_2, core::strt_get(meta, slab, bigs, key, str_hash(meta, key))}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdHas>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyBool{ref_2, al_truthy(core::strt_has(meta, slab, key, str_hash(meta, key)))}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdDel>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_del(meta, slab, bigs, bfree, tn, w, key, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdUpdateCounter>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto delta = xar_v->delta;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_counter(meta, slab, bigs, bfree, tn, w, key, delta, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdSize>(&xar_m)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref_2, core::strt_size(meta)}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdKeys>(&xar_m)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyKeys{ref_2, core::strt_keys(meta, slab)}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdGetMany>(&xar_m)) {
+    const auto keys = xar_v->keys;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else if (!ets_valid_keys_p(keys)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      (void)(al_send(from, EtsReplyMany{ref_2, core::strt_read_many(meta, slab, bigs, keys, nullptr)}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdPutMany>(&xar_m)) {
+    const auto entries = xar_v->entries;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else if (!ets_valid_entries_p(entries)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+      return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+    } else {
+      return str_ttl_put_many(meta, slab, bigs, bfree, tn, w, entries, from, ref_2);
+    }
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdTtl>(&xar_m)) {
+    const auto key = xar_v->key;
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else if (!al_is_str(key)) {
+      (void)(al_send(from, EtsReplyErr{ref_2, al_sym("badarg")}));
+    } else {
+      const auto nms = al_if((now_ns > int64_t{0}), [&]() { return now_ms; }, [&]() { return al_fx_div(al_sys_time_ns(), int64_t{1000000}); });
+      (void)(al_send(from, EtsReplyInt{ref_2, str_ttl_of(meta, slab, tn, w, key, nms)}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  if (const auto* xar_v = std::get_if<EtsCmdExpireNow>(&xar_m)) {
+    const auto from = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto dl = xar_v->deadline;
+    if (ets_expired_with_p(dl, now_ns)) {
+      (void)(nullptr);
+    } else {
+      (void)(al_send(from, EtsReplyInt{ref_2, evicted}));
+    }
+    return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+  }
+  return ets_shard_loop_ttl(meta, slab, bigs, bfree, tn, w);
+}
+
+/// TTL-mode string shard TCO loop; advances the O(1) wheel whenever live TTLs exist.
+// local
+// effects: (!io !actors)
+// !unique: meta: !i64-vec, slab: !u8-vec, bigs: (!vec str), bfree: !i32-vec, tn: !i32-vec, w: !i64-vec
+[[nodiscard]] AlSym ets_shard_loop_ttl(std::vector<int64_t> meta, std::vector<uint8_t> slab, std::vector<std::string> bigs, std::vector<int32_t> bfree, std::vector<int32_t> tn, std::vector<int64_t> w) {
+  const auto xar_msg = al_recv(); // recv-match
+  if (const auto* xar_v = al_get_if<EtsCmdStop>(xar_msg)) {
+    (void)xar_v;
+    return al_sym("stopped");
+  }
+  const auto cmd = xar_msg;
+  if (wh::wheel_live(w) > int64_t{0}) {
+    const auto now_ns = al_sys_time_ns();
+    const auto now_ms = al_fx_div(now_ns, int64_t{1000000});
+    const std::vector<int64_t> w1 = wh::wheel_advance(w, now_ms); // !unique
+    if (wh::wheel_exp_cnt(w1) > int64_t{0}) {
+      return str_ttl_drain(meta, slab, bigs, bfree, tn, w1, cmd, now_ns, now_ms, int64_t{0});
+    } else {
+      return str_ttl_dispatch(meta, slab, bigs, bfree, tn, w1, cmd, now_ns, now_ms, int64_t{0});
+    }
+  } else {
+    return str_ttl_dispatch(
+      meta,
+      slab,
+      bigs,
+      bfree,
+      tn,
+      w,
+      cmd,
+      int64_t{0},
+      int64_t{0},
+      int64_t{0}
+    );
+  }
+}
+
+/// Spawn n string shard actors with initial capacity init-cap, capped initial slab, and HashDoS seed.
+// local
+// effects: (!io !actors)
+// !unique: sv: (!vec (pid etsshardcmd))
+[[nodiscard]] EtsTable ets_spawn_shards(int64_t n, int64_t i, int64_t init_cap, int64_t init_slab, int64_t seed, int64_t sseed, std::vector<AlPid<EtsShardCmd>> sv, std::vector<AlPid<EtsShardCmd>> acc) {
+  if (i < int64_t{0}) {
+    return make_etstable(acc, n, sv, seed);
+  } else {
+    const AlPid<EtsShardCmd> p = al_spawn([=]() -> AlVal {
+      return ets_shard_loop_fast(
+        core::strt_new_meta_seeded(init_cap, init_slab, sseed),
+        core::strt_new_slab(init_slab),
+        al_vec_make(int64_t{0}, ""),
+        al_i32_vec_make(int64_t{0}, int64_t{0})
+      );
+    }, nullptr);
+    const std::vector<AlPid<EtsShardCmd>> sv1 = al_vec_set(sv, i, p); // !unique
+    return ets_spawn_shards(
+      n,
+      al_fx_sub(i, int64_t{1}),
+      init_cap,
+      init_slab,
+      seed,
+      sseed,
+      sv1,
+      al_cons(p, acc)
+    );
+  }
+}
+
+/// Create a new sharded string ETS table with explicit initial per-shard slot capacity (slab capped <= 4 MiB).
+// effects: (!io !actors)
+[[nodiscard]] EtsTable ets_new_cap(int64_t n_shards, int64_t init_shard_cap) {
+  const auto n = ((n_shards < int64_t{1}) ? int64_t{1} : n_shards);
+  const auto cap = core::ets_pow2_cap(init_shard_cap, int64_t{8388608});
+  const auto raw_slab = al_shl(cap, int64_t{4});
+  const auto init_slab = al_if((raw_slab > int64_t{4194304}), [&]() { return int64_t{4194304}; }, [&]() { return raw_slab; });
+  const auto seed = ets_fresh_seed();
+  const auto sseed = core::splitmix61_seeded(seed, int64_t{712545724962285505LL});
+  const AlPid<EtsShardCmd> p0 = al_spawn([=]() -> AlVal {
+    return ets_shard_loop_fast(
+      core::strt_new_meta_seeded(cap, init_slab, sseed),
+      core::strt_new_slab(init_slab),
+      al_vec_make(int64_t{0}, ""),
+      al_i32_vec_make(int64_t{0}, int64_t{0})
+    );
+  }, nullptr);
+  const std::vector<AlPid<EtsShardCmd>> sv0 = al_vec_make(n, p0); // !unique
+  return ets_spawn_shards(
+    n,
+    al_fx_sub(n, int64_t{2}),
+    cap,
+    init_slab,
+    seed,
+    sseed,
+    sv0,
+    std::vector<AlPid<EtsShardCmd>>{p0}
+  );
+}
+
+/// Create a new sharded string ETS table with at least 1 actor shard (16 initial slots/shard).
+// effects: (!io !actors)
+[[nodiscard]] EtsTable ets_new(int64_t n_shards) {
+  return ets_new_cap(n_shards, int64_t{16});
+}
+
+/// Route a string key to its shard actor pid in O(1) via keyed Lemire fastrange + flat vector lookup.
+// local
+[[nodiscard]] AlPid<EtsShardCmd> ets_shard_for(EtsTable tbl, std::string key) {
+  return al_vec_ref(tbl.shard_vec, core::ets_shard_idx_str_seeded(key, tbl.n_shards, tbl.seed));
+}
+
+/// Await EtsReplyOk matching ref, discarding stale EtsReply* messages inline without a pre-flush.
+// local
+// effects: (!io !actors)
+[[nodiscard]] bool ets_await_ok(int64_t ref, int64_t dl, int64_t wait_ms) {
+  const auto xar_msg = al_recv_timeout(wait_ms); // recv-match
+  if (al_is_null(xar_msg)) {
+    return false;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return true;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_ok(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    return false;
+  }
+}
+
+/// Await EtsReplyVal matching ref, discarding stale EtsReply* messages inline.
+// local
+// effects: (!io !actors)
+[[nodiscard]] std::optional<std::string> ets_await_val(int64_t ref, int64_t dl, int64_t wait_ms) {
+  const auto xar_msg = al_recv_timeout(wait_ms); // recv-match
+  if (al_is_null(xar_msg)) {
+    return std::nullopt;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      const auto val = xar_v->val;
+      if (r2 == ref) {
+        return val;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_val(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    return std::nullopt;
+  }
+}
+
+/// Await EtsReplyBool matching ref, discarding stale EtsReply* messages inline.
+// local
+// effects: (!io !actors)
+[[nodiscard]] bool ets_await_bool(int64_t ref, int64_t dl, int64_t wait_ms) {
+  const auto xar_msg = al_recv_timeout(wait_ms); // recv-match
+  if (al_is_null(xar_msg)) {
+    return false;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      const auto flag = xar_v->flag;
+      if (r2 == ref) {
+        return al_truthy(flag);
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return false;
+      } else {
+        return ets_await_bool(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    return false;
+  }
+}
+
+/// Await EtsReplyInt (or EtsReplyErr -> nil) matching ref, discarding stale EtsReply* messages inline.
+// local
+// effects: (!io !actors)
+[[nodiscard]] std::optional<int64_t> ets_await_int(int64_t ref, int64_t dl, int64_t wait_ms) {
+  const auto xar_msg = al_recv_timeout(wait_ms); // recv-match
+  if (al_is_null(xar_msg)) {
+    return std::nullopt;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      const auto num = xar_v->num;
+      if (r2 == ref) {
+        return num;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+      const auto r2 = xar_v->ref;
+      if (r2 == ref) {
+        return std::nullopt;
+      } else {
+        return ets_await_int(ref, dl, ets_batch_wait(dl));
+      }
+    }
+    return std::nullopt;
+  }
+}
+
+/// Insert or update a persistent string key-value pair (cancels any prior TTL); returns nil on dead/badarg.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_put(EtsTable tbl, std::string key, std::string val) {
+  if (!(al_is_str(key) && al_is_str(val))) {
+    return false;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return false;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdPut{key, val, me, ref_2, dl}));
+      return ets_await_ok(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Insert or update a string key-value pair expiring after ttl-ms ms (ttl-ms <= 0 deletes).
+// effects: (!io !actors)
+[[nodiscard]] bool ets_put_ttl(EtsTable tbl, std::string key, std::string val, int64_t ttl_ms) {
+  if (!(al_is_str(key) && al_is_str(val))) {
+    return false;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return false;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdPutTtl{key, val, ttl_ms, me, ref_2, dl}));
+      return ets_await_ok(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Retrieve the value for key, or nil if absent, expired, malformed, or dead shard (zero-copy for >=1 KiB).
+// effects: (!io !actors)
+[[nodiscard]] std::optional<std::string> ets_get(EtsTable tbl, std::string key) {
+  if (!al_is_str(key)) {
+    return std::nullopt;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return std::nullopt;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdGet{key, me, ref_2, dl}));
+      return ets_await_val(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Check whether a live string key exists in the table.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_has(EtsTable tbl, std::string key) {
+  if (!al_is_str(key)) {
+    return false;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return false;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdHas{key, me, ref_2, dl}));
+      return ets_await_bool(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Delete a string key from the table via backward-shift deletion.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_del(EtsTable tbl, std::string key) {
+  if (!al_is_str(key)) {
+    return false;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return false;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdDel{key, me, ref_2, dl}));
+      return ets_await_ok(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Query remaining TTL in ms for a string key (>0 expiring, -1 persistent, -2 absent/dead/badarg).
+// effects: (!io !actors)
+[[nodiscard]] int64_t ets_ttl(EtsTable tbl, std::string key) {
+  if (!al_is_str(key)) {
+    return int64_t{-2};
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return int64_t{-2};
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      [[maybe_unused]] const auto _s = al_send(sh, EtsCmdTtl{key, me, ref_2, dl});
+      const auto res = ets_await_int(ref_2, dl, ets_wait_ms());
+      if (al_is_null(res)) {
+        return int64_t{-2};
+      } else {
+        return (*res);
+      }
+    }
+  }
+}
+
+/// Atomically add delta to a decimal counter key, returning nil on invalid input, overflow or timeout.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<int64_t> ets_update_counter(EtsTable tbl, std::string key, int64_t delta) {
+  if (!al_is_str(key)) {
+    return std::nullopt;
+  } else {
+    const auto sh = ets_shard_for(tbl, key);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return std::nullopt;
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      const auto dl = ets_deadline();
+      (void)(al_send(sh, EtsCmdUpdateCounter{key, delta, me, ref_2, dl}));
+      return ets_await_int(ref_2, dl, ets_wait_ms());
+    }
+  }
+}
+
+/// Group validated read keys into a flat affine vector of per-shard lists using the table's HashDoS seed.
+// local
+// !unique: groups: (!vec (list str))
+[[nodiscard]] std::vector<std::vector<std::string>> ets_group_keys(std::vector<std::string> keys, int64_t n, int64_t seed, std::vector<std::vector<std::string>> groups) {
+  if (al_list_empty(keys)) {
+    return groups;
+  } else {
+    const auto key = al_head(keys);
+    const auto idx = core::ets_shard_idx_str_seeded(key, n, seed);
+    const auto cur = al_vec_ref(groups, idx);
+    return ets_group_keys(al_tail(keys), n, seed, al_vec_set(groups, idx, al_cons(key, cur)));
+  }
+}
+
+/// Group validated write entries into a flat affine vector of per-shard reversed lists.
+// local
+// !unique: groups: (!vec (list (pair str str)))
+[[nodiscard]] std::vector<std::vector<std::pair<std::string, std::string>>> ets_group_entries(std::vector<std::pair<std::string, std::string>> entries, int64_t n, int64_t seed, std::vector<std::vector<std::pair<std::string, std::string>>> groups) {
+  if (al_list_empty(entries)) {
+    return groups;
+  } else {
+    const auto entry = al_head(entries);
+    const auto idx = core::ets_shard_idx_str_seeded(al_head(entry), n, seed);
+    const auto cur = al_vec_ref(groups, idx);
+    return ets_group_entries(
+      al_tail(entries),
+      n,
+      seed,
+      al_vec_set(groups, idx, al_cons(entry, cur))
+    );
+  }
+}
+
+/// Send one read batch per occupied shard; returns sent count or -1 if any target shard is dead.
+// local
+// effects: !actors
+[[nodiscard]] int64_t ets_send_reads(std::vector<AlPid<EtsShardCmd>> svec, std::vector<std::vector<std::string>> groups, int64_t i, int64_t n, AlPid<EtsShardReply> me, int64_t ref, int64_t dl, int64_t sent) {
+  if (i >= n) {
+    return sent;
+  } else {
+    const auto ks = al_vec_ref(groups, i);
+    if (al_is_null(ks)) {
+      return ets_send_reads(svec, groups, al_fx_add(i, int64_t{1}), n, me, ref, dl, sent);
+    } else {
+      const auto sh = al_vec_ref(svec, i);
+      if (!_x_acr_rt_pid_alive(sh)) {
+        return int64_t{-1};
+      } else {
+        (void)(al_send(sh, EtsCmdGetMany{ks, me, ref, dl}));
+        return ets_send_reads(
+          svec,
+          groups,
+          al_fx_add(i, int64_t{1}),
+          n,
+          me,
+          ref,
+          dl,
+          al_fx_add(sent, int64_t{1})
+        );
+      }
+    }
+  }
+}
+
+/// Send one ordered write batch per occupied shard; returns sent count or -1 if any target shard is dead.
+// local
+// effects: !actors
+[[nodiscard]] int64_t ets_send_writes(std::vector<AlPid<EtsShardCmd>> svec, std::vector<std::vector<std::pair<std::string, std::string>>> groups, int64_t i, int64_t n, AlPid<EtsShardReply> me, int64_t ref, int64_t dl, int64_t sent) {
+  if (i >= n) {
+    return sent;
+  } else {
+    const auto es = al_vec_ref(groups, i);
+    if (al_is_null(es)) {
+      return ets_send_writes(svec, groups, al_fx_add(i, int64_t{1}), n, me, ref, dl, sent);
+    } else {
+      const auto sh = al_vec_ref(svec, i);
+      if (!_x_acr_rt_pid_alive(sh)) {
+        return int64_t{-1};
+      } else {
+        (void)(al_send(sh, EtsCmdPutMany{al_reverse(es), me, ref, dl}));
+        return ets_send_writes(
+          svec,
+          groups,
+          al_fx_add(i, int64_t{1}),
+          n,
+          me,
+          ref,
+          dl,
+          al_fx_add(sent, int64_t{1})
+        );
+      }
+    }
+  }
+}
+
+/// Merge (key . val) pairs into an affine !map in place via FBIP.
+// local
+// !unique: acc: (!map str str), -> (!map str str)
+[[nodiscard]] std::unordered_map<std::string, std::string> ets_merge_pairs(std::unordered_map<std::string, std::string> acc, std::vector<std::pair<std::string, std::string>> entries) {
+  if (al_list_empty(entries)) {
     return acc;
   } else {
-    const auto xar_msg = al_recv_timeout(ets_batch_wait(deadline)); // recv-match
+    const auto e = al_head(entries);
+    return ets_merge_pairs(al_put(acc, al_head(e), al_tail(e)), al_tail(entries));
+  }
+}
+
+/// Await n EtsReplyMany batch responses, discarding stale EtsReply* messages inline.
+// local
+// effects: (!io !actors)
+// !unique: acc: (!map str str)
+[[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> ets_await_reads(int64_t n, int64_t ref, int64_t dl, std::unordered_map<std::string, std::string> acc) {
+  if (n <= int64_t{0}) {
+    return acc;
+  } else {
+    const auto xar_msg = al_recv_timeout(ets_batch_wait(dl)); // recv-match
     if (al_is_null(xar_msg)) {
       return std::nullopt;
     } else {
@@ -1225,12 +3286,57 @@ template <typename M = AlVal>
         const auto r2 = xar_v->ref;
         const auto entries = xar_v->entries;
         if (r2 == ref) {
-          return ets_await_reads(
-            al_fx_sub(n, int64_t{1}),
-            ref,
-            deadline,
-            ets_write_entries(acc, entries)
-          );
+          return ets_await_reads(al_fx_sub(n, int64_t{1}), ref, dl, ets_merge_pairs(acc, entries));
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return std::nullopt;
+        } else {
+          return ets_await_reads(n, ref, dl, acc);
         }
       }
       return std::nullopt;
@@ -1238,14 +3344,14 @@ template <typename M = AlVal>
   }
 }
 
-/// Acknowledge success only after every destination shard completes its batch.
+/// Await n EtsReplyOk batch acknowledgements, discarding stale EtsReply* messages inline.
 // local
 // effects: (!io !actors)
-[[nodiscard]] bool ets_await_writes(int64_t n, int64_t ref, int64_t deadline) {
-  if (n == int64_t{0}) {
+[[nodiscard]] bool ets_await_writes(int64_t n, int64_t ref, int64_t dl) {
+  if (n <= int64_t{0}) {
     return true;
   } else {
-    const auto xar_msg = al_recv_timeout(ets_batch_wait(deadline)); // recv-match
+    const auto xar_msg = al_recv_timeout(ets_batch_wait(dl)); // recv-match
     if (al_is_null(xar_msg)) {
       return false;
     } else {
@@ -1253,7 +3359,57 @@ template <typename M = AlVal>
       if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
         const auto r2 = xar_v->ref;
         if (r2 == ref) {
-          return ets_await_writes(al_fx_sub(n, int64_t{1}), ref, deadline);
+          return ets_await_writes(al_fx_sub(n, int64_t{1}), ref, dl);
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return false;
+        } else {
+          return ets_await_writes(n, ref, dl);
         }
       }
       return false;
@@ -1261,142 +3417,468 @@ template <typename M = AlVal>
   }
 }
 
-/// Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
+/// Read one snapshot per occupied shard in parallel, omitting missing keys; nil on malformed/dead/timeout.
 // effects: (!io !actors)
 [[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> ets_get_many(EtsTable tbl, std::vector<std::string> keys) {
   if (al_list_empty(keys)) {
     return AlMap{};
+  } else if (!ets_valid_keys_p(keys)) {
+    return std::nullopt;
   } else {
-    const auto groups = ets_group_keys(keys, tbl.n_shards, {});
-    [[maybe_unused]] const auto _flushed = ets_flush_stale();
+    const auto n = tbl.n_shards;
+    const auto svec = tbl.shard_vec;
+    const AlPid<EtsShardReply> me = al_self();
     const auto ref_2 = ets_fresh_ref();
-    const auto deadline = ets_deadline();
-    if (ets_send_reads(tbl.shards, int64_t{0}, groups, al_self(), ref_2, deadline)) {
-      return ets_await_reads(al_len(groups), ref_2, deadline, {});
+    const auto dl = ets_deadline();
+    if (n == int64_t{1}) {
+      const auto sh = al_at_c<0>(svec);
+      if (!_x_acr_rt_pid_alive(sh)) {
+        return std::nullopt;
+      } else {
+        (void)(al_send(sh, EtsCmdGetMany{keys, me, ref_2, dl}));
+        return ets_await_reads(int64_t{1}, ref_2, dl, {});
+      }
     } else {
-      return std::nullopt;
+      const auto groups = ets_group_keys(keys, n, tbl.seed, al_vec_make(n, nullptr));
+      const auto sent = ets_send_reads(svec, groups, int64_t{0}, n, me, ref_2, dl, int64_t{0});
+      if (sent < int64_t{0}) {
+        return std::nullopt;
+      } else {
+        return ets_await_reads(sent, ref_2, dl, {});
+      }
     }
   }
 }
 
-/// Write independently across shards; last duplicate wins. Failure may leave partial writes.
+/// Write independently across shards in parallel; last duplicate wins. Failure may leave partial writes.
 // effects: (!io !actors)
 [[nodiscard]] bool ets_put_many(EtsTable tbl, std::vector<std::pair<std::string, std::string>> entries) {
   if (al_list_empty(entries)) {
     return true;
+  } else if (!ets_valid_entries_p(entries)) {
+    return false;
   } else {
-    const auto groups = ets_group_entries(entries, tbl.n_shards, {});
-    [[maybe_unused]] const auto _flushed = ets_flush_stale();
+    const auto n = tbl.n_shards;
+    const auto svec = tbl.shard_vec;
+    const AlPid<EtsShardReply> me = al_self();
     const auto ref_2 = ets_fresh_ref();
-    const auto deadline = ets_deadline();
-    if (ets_send_writes(tbl.shards, int64_t{0}, groups, al_self(), ref_2, deadline)) {
-      return ets_await_writes(al_len(groups), ref_2, deadline);
+    const auto dl = ets_deadline();
+    if (n == int64_t{1}) {
+      const auto sh = al_at_c<0>(svec);
+      if (!_x_acr_rt_pid_alive(sh)) {
+        return false;
+      } else {
+        (void)(al_send(sh, EtsCmdPutMany{entries, me, ref_2, dl}));
+        return ets_await_writes(int64_t{1}, ref_2, dl);
+      }
     } else {
-      return false;
+      const auto groups = ets_group_entries(entries, n, tbl.seed, al_vec_make(n, nullptr));
+      const auto sent = ets_send_writes(svec, groups, int64_t{0}, n, me, ref_2, dl, int64_t{0});
+      if (sent < int64_t{0}) {
+        return false;
+      } else {
+        return ets_await_writes(sent, ref_2, dl);
+      }
     }
   }
 }
 
-/// Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
+/// Fan out an integer query (kind 0 = size, 1 = expire-now) across all live string shards in parallel.
+// local
+// effects: !actors
+[[nodiscard]] int64_t ets_fanout_int(std::vector<AlPid<EtsShardCmd>> svec, int64_t i, int64_t n, int64_t kind, AlPid<EtsShardReply> me, int64_t ref, int64_t dl, int64_t sent) {
+  if (i >= n) {
+    return sent;
+  } else {
+    const auto sh = al_vec_ref(svec, i);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return ets_fanout_int(svec, al_fx_add(i, int64_t{1}), n, kind, me, ref, dl, sent);
+    } else {
+      (void)(al_send(sh, al_if((kind == int64_t{0}), [&]() { return EtsCmdSize{me, ref, dl}; }, [&]() { return EtsCmdExpireNow{me, ref, dl}; })));
+      return ets_fanout_int(
+        svec,
+        al_fx_add(i, int64_t{1}),
+        n,
+        kind,
+        me,
+        ref,
+        dl,
+        al_fx_add(sent, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Collect and sum n EtsReplyInt responses, discarding stale EtsReply* messages inline.
 // local
 // effects: (!io !actors)
-[[nodiscard]] int64_t ets_size_loop(EtsTable tbl, int64_t i, int64_t n, int64_t acc) {
-  if (i >= n) {
+[[nodiscard]] int64_t ets_await_sum(int64_t n, int64_t ref, int64_t dl, int64_t acc) {
+  if (n <= int64_t{0}) {
     return acc;
   } else {
-    const auto shard = al_nth(i, tbl.shards);
-    if (!_x_acr_rt_pid_alive(shard)) {
-      return ets_size_loop(tbl, al_fx_add(i, int64_t{1}), n, acc);
+    const auto xar_msg = al_recv_timeout(ets_batch_wait(dl)); // recv-match
+    if (al_is_null(xar_msg)) {
+      return acc;
     } else {
-      const AlPid<EtsShardReply> me = al_self();
-      const auto ref_2 = ets_fresh_ref();
-      [[maybe_unused]] const auto _s = al_send(shard, EtsCmdSize{me, ref_2, ets_deadline()});
-      const auto sz = [&]() -> AlVal {
-        const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
-        if (al_is_null(xar_msg)) {
-          return int64_t{0};
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        const auto val = xar_v->num;
+        if (r2 == ref) {
+          return ets_await_sum(al_fx_sub(n, int64_t{1}), ref, dl, al_fx_add(acc, val));
         } else {
-          const auto xar_m = al_at_c<1>(xar_msg);
-          if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
-            const auto r2 = xar_v->ref;
-            const auto val = xar_v->num;
-            if (r2 == ref_2) {
-              return val;
-            }
-          }
-          return nullptr;
+          return ets_await_sum(n, ref, dl, acc);
         }
-      }();
-      return ets_size_loop(tbl, al_fx_add(i, int64_t{1}), n, al_fx_add(acc, sz));
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_sum(n, ref, dl, acc);
+        }
+      }
+      return {};
     }
   }
 }
 
-/// Return the total number of entries across all shards (not an atomic cross-shard snapshot).
+/// Return the total number of live entries across all string shards via 1-RTT parallel fan-out.
 // effects: (!io !actors)
 [[nodiscard]] int64_t ets_size(EtsTable tbl) {
-  (void)(ets_flush_stale());
-  return ets_size_loop(tbl, int64_t{0}, tbl.n_shards, int64_t{0});
+  const AlPid<EtsShardReply> me = al_self();
+  const auto ref_2 = ets_fresh_ref();
+  const auto dl = ets_deadline();
+  const auto sent = ets_fanout_int(
+    tbl.shard_vec,
+    int64_t{0},
+    tbl.n_shards,
+    int64_t{0},
+    me,
+    ref_2,
+    dl,
+    int64_t{0}
+  );
+  if (sent <= int64_t{0}) {
+    return int64_t{0};
+  } else {
+    return ets_await_sum(sent, ref_2, dl, int64_t{0});
+  }
 }
 
-/// Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
-// local
+/// Advance every live string shard's timing wheel to now and return total expired entries evicted.
 // effects: (!io !actors)
-[[nodiscard]] std::vector<std::string> ets_keys_loop(EtsTable tbl, int64_t i, int64_t n, std::vector<std::string> acc) {
-  if (i >= n) {
-    return acc;
+[[nodiscard]] int64_t ets_expire_now(EtsTable tbl) {
+  const AlPid<EtsShardReply> me = al_self();
+  const auto ref_2 = ets_fresh_ref();
+  const auto dl = ets_deadline();
+  const auto sent = ets_fanout_int(
+    tbl.shard_vec,
+    int64_t{0},
+    tbl.n_shards,
+    int64_t{1},
+    me,
+    ref_2,
+    dl,
+    int64_t{0}
+  );
+  if (sent <= int64_t{0}) {
+    return int64_t{0};
   } else {
-    const auto shard = al_nth(i, tbl.shards);
-    if (!_x_acr_rt_pid_alive(shard)) {
-      return ets_keys_loop(tbl, al_fx_add(i, int64_t{1}), n, acc);
+    return ets_await_sum(sent, ref_2, dl, int64_t{0});
+  }
+}
+
+/// Fan out EtsCmdKeys across all live string shards in parallel.
+// local
+// effects: !actors
+[[nodiscard]] int64_t ets_fanout_keys(std::vector<AlPid<EtsShardCmd>> svec, int64_t i, int64_t n, AlPid<EtsShardReply> me, int64_t ref, int64_t dl, int64_t sent) {
+  if (i >= n) {
+    return sent;
+  } else {
+    const auto sh = al_vec_ref(svec, i);
+    if (!_x_acr_rt_pid_alive(sh)) {
+      return ets_fanout_keys(svec, al_fx_add(i, int64_t{1}), n, me, ref, dl, sent);
     } else {
-      const AlPid<EtsShardReply> me = al_self();
-      const auto ref_2 = ets_fresh_ref();
-      [[maybe_unused]] const auto _s = al_send(shard, EtsCmdKeys{me, ref_2, ets_deadline()});
-      const auto ks = [&]() -> AlVal {
-        const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
-        if (al_is_null(xar_msg)) {
-          return nullptr;
-        } else {
-          const auto xar_m = al_at_c<1>(xar_msg);
-          if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
-            const auto r2 = xar_v->ref;
-            const auto val = xar_v->ks;
-            if (r2 == ref_2) {
-              return val;
-            }
-          }
-          return nullptr;
-        }
-      }();
-      return ets_keys_loop(tbl, al_fx_add(i, int64_t{1}), n, al_append(acc, ks));
+      (void)(al_send(sh, EtsCmdKeys{me, ref, dl}));
+      return ets_fanout_keys(
+        svec,
+        al_fx_add(i, int64_t{1}),
+        n,
+        me,
+        ref,
+        dl,
+        al_fx_add(sent, int64_t{1})
+      );
     }
   }
 }
 
-/// Return all keys across all shards as a single flat list (not an atomic cross-shard snapshot).
-// effects: (!io !actors)
-[[nodiscard]] std::vector<std::string> ets_keys(EtsTable tbl) {
-  (void)(ets_flush_stale());
-  return ets_keys_loop(tbl, int64_t{0}, tbl.n_shards, {});
-}
-
-/// Send stop signal to each shard actor in the list.
+/// Prepend every element of ks onto acc in O(len ks) without intermediate list copies.
 // local
-// effects: !actors
-[[nodiscard]] bool ets_delete_shards(std::vector<AlPid<EtsShardCmd>> shards) {
-  if (al_list_empty(shards)) {
-    return true;
+[[nodiscard]] std::vector<std::string> ets_prepend_keys(std::vector<std::string> ks, std::vector<std::string> acc) {
+  if (al_list_empty(ks)) {
+    return acc;
   } else {
-    (void)(al_send(al_head(shards), EtsCmdStop{}));
-    return ets_delete_shards(al_tail(shards));
+    return ets_prepend_keys(al_tail(ks), al_cons(al_head(ks), acc));
   }
 }
 
-/// Delete the entire ETS table by asking every shard actor to stop (asynchronous; no exit barrier).
+/// Collect n EtsReplyKeys responses in parallel, discarding stale EtsReply* messages inline.
+// local
+// effects: (!io !actors)
+[[nodiscard]] std::vector<std::string> ets_await_keys(int64_t n, int64_t ref, int64_t dl, std::vector<std::string> acc) {
+  if (n <= int64_t{0}) {
+    return acc;
+  } else {
+    const auto xar_msg = al_recv_timeout(ets_batch_wait(dl)); // recv-match
+    if (al_is_null(xar_msg)) {
+      return acc;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        const auto ks = xar_v->ks;
+        if (r2 == ref) {
+          return ets_await_keys(al_fx_sub(n, int64_t{1}), ref, dl, ets_prepend_keys(ks, acc));
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyOk>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyVal>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyBool>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyMany>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      if (const auto* xar_v = al_get_if<EtsReplyErr>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref) {
+          return acc;
+        } else {
+          return ets_await_keys(n, ref, dl, acc);
+        }
+      }
+      return {};
+    }
+  }
+}
+
+/// Collect all live string keys across all shards via 1-RTT parallel fan-out.
+// effects: (!io !actors)
+[[nodiscard]] std::vector<std::string> ets_keys(EtsTable tbl) {
+  const AlPid<EtsShardReply> me = al_self();
+  const auto ref_2 = ets_fresh_ref();
+  const auto dl = ets_deadline();
+  const auto sent = ets_fanout_keys(tbl.shard_vec, int64_t{0}, tbl.n_shards, me, ref_2, dl, int64_t{0});
+  if (sent <= int64_t{0}) {
+    return {};
+  } else {
+    return ets_await_keys(sent, ref_2, dl, {});
+  }
+}
+
+/// Send stop signal to each string shard actor.
+// local
+// effects: !actors
+[[nodiscard]] bool ets_stop_vec(std::vector<AlPid<EtsShardCmd>> svec, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    (void)(al_send(al_vec_ref(svec, i), EtsCmdStop{}));
+    return ets_stop_vec(svec, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Delete the entire string ETS table by stopping every shard actor asynchronously.
 // effects: !actors
 [[nodiscard]] bool ets_delete_table(EtsTable tbl) {
-  return ets_delete_shards(tbl.shards);
+  return ets_stop_vec(tbl.shard_vec, int64_t{0}, tbl.n_shards);
+}
+
+/// Create a keyed packed i64->i64 sharded ETS table with explicit initial per-shard slot capacity.
+// effects: (!io !actors)
+[[nodiscard]] EtsI64Table ets_i64_new_cap(int64_t n_shards, int64_t init_shard_cap) {
+  return i64m::ets_i64_new_cap(n_shards, init_shard_cap);
+}
+
+/// Create a packed i64->i64 sharded ETS table with default 16 initial slots per shard.
+// effects: (!io !actors)
+[[nodiscard]] EtsI64Table ets_i64_new(int64_t n_shards) {
+  return i64m::ets_i64_new(n_shards);
+}
+
+/// Insert or update a persistent i64 key-value pair (cancels any prior TTL).
+// effects: (!io !actors)
+[[nodiscard]] bool ets_i64_put(EtsI64Table tbl, int64_t key, int64_t val) {
+  return al_truthy(i64m::ets_i64_put(tbl, key, val));
+}
+
+/// Insert or update an i64 key-value pair expiring after ttl-ms ms (ttl-ms <= 0 deletes).
+// effects: (!io !actors)
+[[nodiscard]] bool ets_i64_put_ttl(EtsI64Table tbl, int64_t key, int64_t val, int64_t ttl_ms) {
+  return al_truthy(i64m::ets_i64_put_ttl(tbl, key, val, ttl_ms));
+}
+
+/// Retrieve the i64 value for key, or nil if absent, expired, or dead shard.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<int64_t> ets_i64_get(EtsI64Table tbl, int64_t key) {
+  return i64m::ets_i64_get(tbl, key);
+}
+
+/// Check whether a live i64 key exists in the packed table.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_i64_has(EtsI64Table tbl, int64_t key) {
+  return al_truthy(i64m::ets_i64_has(tbl, key));
+}
+
+/// Delete an i64 key via backward-shift deletion with hysteresis auto-shrink.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_i64_del(EtsI64Table tbl, int64_t key) {
+  return al_truthy(i64m::ets_i64_del(tbl, key));
+}
+
+/// Query remaining TTL in ms for an i64 key (>0 expiring, -1 persistent, -2 absent/dead).
+// effects: (!io !actors)
+[[nodiscard]] int64_t ets_i64_ttl(EtsI64Table tbl, int64_t key) {
+  return i64m::ets_i64_ttl(tbl, key);
+}
+
+/// Atomically add delta to an i64 counter key, returning nil on 61-bit overflow or timeout.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<int64_t> ets_i64_incr(EtsI64Table tbl, int64_t key, int64_t delta) {
+  return i64m::ets_i64_incr(tbl, key, delta);
+}
+
+/// Write packed i64-vec (keys, vals) across shards in parallel via O(N) chunked scatter.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_i64_put_many(EtsI64Table tbl, std::vector<int64_t> keys, std::vector<int64_t> vals) {
+  return al_truthy(i64m::ets_i64_put_many(tbl, keys, vals));
+}
+
+/// Read packed i64-vec keys across shards in parallel via O(N) chunked scatter.
+// effects: (!io !actors)
+[[nodiscard]] std::optional<std::pair<std::vector<int64_t>, std::vector<int64_t>>> ets_i64_get_many(EtsI64Table tbl, std::vector<int64_t> keys) {
+  return i64m::ets_i64_get_many(tbl, keys);
+}
+
+/// Return the total number of live entries across all packed i64 shards via 1-RTT fan-out.
+// effects: (!io !actors)
+[[nodiscard]] int64_t ets_i64_size(EtsI64Table tbl) {
+  return i64m::ets_i64_size(tbl);
+}
+
+/// Advance every live i64 shard's timing wheel to now and return total expired entries evicted.
+// effects: (!io !actors)
+[[nodiscard]] int64_t ets_i64_expire_now(EtsI64Table tbl) {
+  return i64m::ets_i64_expire_now(tbl);
+}
+
+/// Delete the entire packed i64 ETS table by stopping every shard actor asynchronously.
+// effects: !actors
+[[nodiscard]] bool ets_i64_delete_table(EtsI64Table tbl) {
+  return al_truthy(i64m::ets_i64_delete_table(tbl));
+}
+
+/// Self-check: stale EtsReply* / EtsI64Reply* messages are discarded inline while unrelated messages stay queued.
+// effects: (!io !actors)
+[[nodiscard]] bool ets_self_check_stale() {
+  const AlPid<EtsShardReply> me_s = al_self();
+  const AlPid<AlSym> me_t = al_self();
+  const auto st = ets_new(int64_t{2});
+  (void)(ets_put(st, "k", "real"));
+  (void)(al_send(me_t, al_sym("keep-str")));
+  (void)(al_send(me_s, EtsReplyVal{int64_t{1}, "stale-1"}));
+  (void)(al_send(me_s, EtsReplyOk{int64_t{2}}));
+  const auto g1 = al_equal(ets_get(st, "k"), "real");
+  const auto kept = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{500}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return nullptr;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_eq(xar_m, al_sym("keep-str"))) {
+        return true;
+      }
+      return nullptr;
+    }
+  }();
+  (void)(ets_delete_table(st));
+  return (al_truthy(g1) && al_truthy(kept) && al_truthy(i64m::i64_self_check_stale()));
 }
 
 }  // namespace acr_ets
