@@ -164,7 +164,8 @@
                    (cat "    def " nm "(self" (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
                      (if (null rt) "" (cat " -> " rt)) ": ...\n"))
                   ((equal lang "js")
-                   (cat " * @property {(" ps ") => " (if (null rt) "any" rt) "} " nm "\n"))
+                   (cat " * @property {(" (xar-sanitize-comment ps t) ") => "
+                     (xar-sanitize-comment (if (null rt) "any" rt) t) "} " nm "\n"))
                   ((equal lang "ts")
                    (cat "  " nm "(" ps "): " (if (null rt) "unknown" rt) ";\n"))
                   (t

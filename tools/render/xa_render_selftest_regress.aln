@@ -1959,6 +1959,65 @@
                         (cat "py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok" (xar-live-skip-note py-det js-det))
                         (cat "py=" py-det " js=" js-det " go_txt=" (xar-st-m-tf go-txt) " go=" go-det)))))))))))))
 
+;; Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
+;; neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
+(def xar-st-render-esc-inject (td) (!io !fs !exec !try)
+  (let* ((rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+         (src (cat
+                ";; doc " rlo " */\n"
+                "(def my-fn () -> i64 42)\n"
+                "(export-c \"foo() { evil(); } fn bar\" my-fn () -> i64)\n"
+                "(extern-c ext-fn \"ext\\\"fn\" ((x |i64\nEVIL_PARAM|)) -> |void\nEVIL_RET\\\\|)\n"
+                "(def bidi-fn ((x '|a*/b??=c" rlo "d|)) -> '|ok??=1| '|ok??=1|)\n"
+                "(trait (Store s |!*/ EVIL_EFF /*\nEVIL_EFF2|)\n"
+                "  (def get-v ((x s) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| |!*/ EVIL_EFF /*\nEVIL_EFF2|))\n"
+                "(impl (Store '|*/ EVIL_IMPL /*|)\n"
+                "  (def get-v ((x '|*/ EVIL_IMPL /*|) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| '|*/ EVIL_RET2 /*|))\n"
+                "(trait (Conv a b) (:type Elem) (def cvt ((x a)) -> b))\n"
+                "(impl (Conv '|*/ EVIL_T15 /*| i64) (:type Elem '|*/ EVIL_ASSOC /*|)\n"
+                "  (def cvt ((x '|*/ EVIL_T15 /*|)) -> i64 1))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "render-esc-inject" nil (cat "parse error: " (cdr pres)))
+      (let* ((fs (cdr pres))
+             (rs (xar-st-m-rs src fs "rust" nil))
+             (py (xar-st-m-rs src fs "py" nil))
+             (js (xar-st-m-rs src fs "js" nil))
+             (cpp (xar-st-m-rs src fs "cpp" nil))
+             (go (xar-st-m-rgo src fs nil))
+             (erl (xar-st-m-rs src fs "erl" nil))
+             (sw (xar-st-m-rs src fs "swift" nil))
+             (kt (xar-st-m-rs src fs "kotlin" nil))
+             (rs-ok (xar-st-m-chk rs
+                      (:has "#[export_name = \"foo() { evil(); } fn bar\"]")
+                      (:no "fn foo() {" "\nevil_param" "\nevil_eff2" rlo)))
+             (py-ok (xar-st-m-chk py (:no "\nevil_param" "\nevil_ret" "\nevil_eff2" (cat "# doc " rlo))))
+             (js-ok (xar-st-m-chk js (:no "\nevil_param" "\nevil_eff2" "*/ evil_eff" "*/ evil_sym" "*/ evil_impl" "*/ evil_t15" rlo)))
+             (cpp-ok (xar-st-m-chk cpp (:has "\\ //") (:no "\nevil_param" "\nevil_eff2" "??=" rlo)))
+             (other-ok (and (xar-st-m-chk go (:no "\nevil_param" "\nevil_eff2" rlo))
+                            (xar-st-m-chk erl (:no "\nevil_param" "\nevil_eff2" rlo))
+                            (xar-st-m-chk sw (:no "\nevil_param" "\nevil_eff2" rlo))
+                            (xar-st-m-chk kt (:no "\nevil_param" "\nevil_eff2" rlo))))
+             (pyb (xar-which-cached "python3" td))
+             (nodeb (xar-which-cached "node" td))
+             (pyf (xar-path-join td "esc_inj.py"))
+             (jsf (xar-path-join td "esc_inj.js"))
+             (_wp (write-file pyf py))
+             (_wj (write-file jsf js))
+             (py-syn (if (or (null pyb) (fx= (len pyb) 0)) t
+                       (fx= (car (sys-exec (list pyb "-m" "py_compile" pyf) "")) 0)))
+             (js-syn (if (or (null nodeb) (fx= (len nodeb) 0)) t
+                       (fx= (car (sys-exec (list nodeb "--check" jsf) "")) 0)))
+             (ok (and rs-ok py-ok js-ok cpp-ok other-ok py-syn js-syn)))
+        (xar-safe-unlink pyf)
+        (xar-safe-unlink jsf)
+        (xar-st-report "render-esc-inject" ok
+          (if ok
+            "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
+            (cat "rs=" (xar-st-m-tf rs-ok) " py=" (xar-st-m-tf py-ok) " js=" (xar-st-m-tf js-ok)
+                 " cpp=" (xar-st-m-tf cpp-ok) " other=" (xar-st-m-tf other-ok)
+                 " pysyn=" (xar-st-m-tf py-syn) " jssyn=" (xar-st-m-tf js-syn))))))))
+
 ;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 ;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
 (def xar-st-t9b-src ()
