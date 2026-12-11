@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7421,7 +7421,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
-/// has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+/// has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+/// sibling return slot, closure, or data structure observes the box's `eq` identity.
 // local
 [[nodiscard]] bool xa_air_ipa_chain_uniq_p(auto op, auto vt, auto blocks, auto inc1, auto uc, int64_t fuel) {
   if (al_is_null(uc) || (fuel <= int64_t{0}) || (!(al_eq(xa_air_v_op_tag(op), al_sym("var"))))) {
@@ -7437,7 +7438,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto args = al_get(inc1, xa_air_blk_name(blk));
       const auto j = al_if(al_is_null(args), [&]() { return int64_t{-1}; }, [&]() { return xa_air_ipa_param_idx(xa_air_blk_params(blk), nm, int64_t{0}); });
       if ((j < int64_t{0}) || (j >= xa_list_len(args))) {
-        return true;
+        return false;
       } else {
         return xa_air_ipa_chain_uniq_p(
           al_nth(j, args),
@@ -7453,10 +7454,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto args = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(ins); });
       const auto src = al_if(al_equal(dop, "h.check"), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return al_head(args); });
       if (al_is_null(src)) {
-        return true;
+        return false;
       } else {
         return xa_air_ipa_chain_uniq_p(src, vt, blocks, inc1, uc, al_fx_sub(fuel, int64_t{1}));
       }
+    } else if (al_equal(dop, "call.rt")) {
+      const auto ins = xa_air_ipa_def_inst(nm, vt, blocks);
+      const auto args = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(ins); });
+      return (!(al_is_pair(args) &&
+        al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
+        al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "rt_b_f64")));
     } else {
       return true;
     }
@@ -7478,6 +7485,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return al_sym("fresh");
   } else {
     return al_sym("f64");
+  }
+}
+
+/// True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`.
+[[nodiscard]] AlVal xa_air_opt_h_refine_prefix_ok_p(auto insts, auto i, auto n, auto cval_m) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = xa_air_inst_op(ins);
+    const auto opstr = al_if(al_is_str(op), [&]() { return op; }, [&]() { return al_str(op); });
+    if (!(al_equal(opstr, "h.refine"))) {
+      return true;
+    } else {
+      const auto dsts = xa_air_inst_dsts(ins);
+      const auto d0 = al_if(al_is_pair(dsts), [&]() { return xa_air_v_dst_name(al_head(dsts)); }, [&]() { return nullptr; });
+      const auto args = xa_air_inst_args(ins);
+      const auto cv = al_if((al_is_str(d0) && al_is_pair(args)), [&]() { return xa_air_opt_h_resolve_cval(al_head(args), cval_m); }, [&]() { return nullptr; });
+      if (al_is_pair(cv) && al_eq(al_head(cv), al_sym("fix")) && al_is_null(xa_air_inst_attrs(ins))) {
+        return xa_air_opt_h_refine_prefix_ok_p(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_put(cval_m, d0, cv)
+        );
+      } else {
+        return nullptr;
+      }
+    }
   }
 }
 
