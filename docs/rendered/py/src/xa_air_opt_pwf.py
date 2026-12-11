@@ -926,7 +926,7 @@ def xa_air_pwf_ro_fns(fns, acc):
         blks = xa_air_fn_blocks(fn)
         nb = (al_len(blks) if vecp(blks) else 0)
         return xa_air_pwf_ro_fns(tail(fns), (
-            map_put(acc, xa_air_fn_name(fn), True)
+            map_put(acc, str(xa_air_fn_name(fn)), True)
             if ((nb > 0) and al_truthy(xa_air_pwf_ro_blks_p(blks, 0, nb)))
             else acc
         ))

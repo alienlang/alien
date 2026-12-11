@@ -5809,7 +5809,11 @@ xa_air_ipa_lr_lpres_pass(Rpo, Idom, Blks, Blkidx, Fname, P0nm, Bmap, ExM, OkP, R
                 true -> [nil, Bmap, nil];
                 false ->
                     DomSt = case (B =:= 0) of
-                        true -> al_put(#{}, P0nm, true);
+                        true ->
+                            case (maps:get("0:0", Bmap, nil) =:= bad) of
+                                true -> #{};
+                                false -> al_put(#{}, P0nm, true)
+                            end;
                         false ->
                             D = maps:get(B, Idom, nil),
                             case (D =:= nil orelse D =:= []) of

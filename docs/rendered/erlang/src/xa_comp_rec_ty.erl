@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/3, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/4, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7]).
+-export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field/2, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_push_pairs/2, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_push_inside/3, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/3, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/4, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_op_merge/3, xa_gtrec_merge_widen/3, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4]).
 
 %% True for a reserved record term name (`" rec:<shape>"`).
 xa_gtrec_name_p(Nm) ->
@@ -1691,13 +1691,47 @@ xa_gtrec_narrow_has_env(Vnm, K, Env, Dyn) ->
             end
     end.
 
+%% True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container.
+% local
+xa_air_ptw_param_facts_ok_p(Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> true;
+        false ->
+            F = al_car(Fs),
+            case ((al_str(F) =:= "fix") orelse (al_str(F) =:= "non-ptr")) of
+                true -> nil;
+                false -> case ((is_list(F) andalso F =/= []) andalso
+                    (al_str(al_car(F)) =:= "tag") andalso
+                    al_pairp(al_cdr(F)) andalso
+                    (not (al_nth(1, F) == 5))) of
+                    true -> nil;
+                    false -> case ((is_list(F) andalso F =/= []) andalso
+                        (al_str(al_car(F)) =:= "kind") andalso
+                        al_pairp(al_cdr(F))) of
+                        true -> K = al_str(al_nth(1, F)),
+                        case ((K =:= "f64-vec") orelse
+                            (K =:= "f32-vec") orelse
+                            (K =:= "i64-vec") orelse
+                            (K =:= "i32-vec") orelse
+                            (K =:= "u8-vec") orelse
+                            (K =:= "strbuf")) of
+                            true -> xa_air_ptw_param_facts_ok_p(al_cdr(Fs));
+                            false -> nil
+                        end;
+                        false -> xa_air_ptw_param_facts_ok_p(al_cdr(Fs))
+                    end
+                end
+            end
+    end.
+
 %% Multi-param PTW helpers shared with `xa_comp_rec.aln`.
 xa_air_ptw_pick_params(Params, Idx, Limit, Acc) ->
     case ((Params =:= nil orelse Params =:= []) orelse (Limit =< 0)) of
         true -> lists:reverse(Acc);
         false ->
             P = al_car(Params),
-            case (al_str(xa_air_v_param_type(P)) =:= "val") of
+            case ((al_str(xa_air_v_param_type(P)) =:= "val") andalso
+                al_truthy(xa_air_ptw_param_facts_ok_p(xa_air_v_param_facts(P)))) of
                 true ->
                     xa_air_ptw_pick_params(
                         al_cdr(Params),
@@ -1895,6 +1929,52 @@ xa_air_ptw_wrap_checks(Plist, K, Bid, Wvs, Sub, Fbref, Acc) ->
                 Fbref,
                 [BOw | [BHd | al_cons(BTg, Acc)]]
             )
+    end.
+
+%% True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`.
+% local
+xa_air_ptw_has_ext_tc_p(Cs, Cands, RoFns, ExtTc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> nil;
+        false ->
+            C = al_car(Cs),
+            Tag = al_car(C),
+            Cn = al_car(al_cdr(C)),
+            case (maps:is_key(Cn, ExtTc) orelse
+                ((Tag =:= tc) andalso (not maps:is_key(Cn, Cands)) andalso (not maps:is_key(Cn, RoFns)))) of
+                true -> true;
+                false -> xa_air_ptw_has_ext_tc_p(al_cdr(Cs), Cands, RoFns, ExtTc)
+            end
+    end.
+
+%% One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`.
+% local
+xa_air_ptw_ext_tc_step(Ks, Cands, RoFns, ExtTc, Chg) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(ExtTc, Chg);
+        false ->
+            Nm = al_car(Ks),
+            case maps:is_key(Nm, ExtTc) of
+                true -> xa_air_ptw_ext_tc_step(al_cdr(Ks), Cands, RoFns, ExtTc, Chg);
+                false ->
+                    R = maps:get(Nm, Cands, nil),
+                    case al_truthy(xa_air_ptw_has_ext_tc_p(al_at(R, 5), Cands, RoFns, ExtTc)) of
+                        true -> xa_air_ptw_ext_tc_step(al_cdr(Ks), Cands, RoFns, al_put(ExtTc, Nm, true), true);
+                        false -> xa_air_ptw_ext_tc_step(al_cdr(Ks), Cands, RoFns, ExtTc, Chg)
+                    end
+            end
+    end.
+
+%% Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed).
+xa_air_ptw_ext_tc_set(Cands, RoFns, ExtTc, Rounds) ->
+    case (Rounds =< 0) of
+        true -> Cands;
+        false ->
+            Pr = xa_air_ptw_ext_tc_step(maps:keys(Cands), Cands, RoFns, ExtTc, nil),
+            case al_truthy(al_cdr(Pr)) of
+                true -> xa_air_ptw_ext_tc_set(Cands, RoFns, al_car(Pr), al_wrap((Rounds - 1)));
+                false -> al_car(Pr)
+            end
     end.
 
 %% Alien semantics helpers
