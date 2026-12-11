@@ -24,6 +24,11 @@
     ;; Initialization & state updaters
     os-net-ds-init os-net-ds-with-broker os-net-ds-with-v6-facts
     ;; Certified IPv4 off-link gateway ARP & 3-case IPv4 ingress verification
+    DualStackIfcTable make-dualstackifctable dualstackifctable-p
+    dualstackifctable-ctxs dualstackifctable-active-ifc-id
+    dualstackifctable-failover-epoch dualstackifctable-route-table-epoch
+    os-net-ds-table-new os-net-ds-table-put os-net-ds-table-get
+    os-net-ds-table-switch-active os-net-ds-table-intake-rx
     os-net-ds-v4-resolve-next-hop os-net-ds-v4-ingress-check
     os-net-ds-v4-owe-egress-mac os-net-ds-v4-owe-ingress-frame
     ;; Dual-stack RX frame dispatch (IPv4 3-case ingress + EtherType 0x86dd IPv6/NDP) & fence
@@ -234,6 +239,54 @@
            (z (rt/os-net-v4-ingress-zone src-ip src-mac (l2/linkfacts-ipv4 lk)
                                          (l2/linkfacts-prefix-len lk) gw4 gw-mac)))
       (cons ds1 z)))
+
+  ;; Per-interface generation-bound DualStackState table (native_ctx[ifc_id]) for 2-ifc failover (Section 4).
+  (struct DualStackIfcTable
+    (ctxs (map i64 DualStackState))
+    (active-ifc-id i64)
+    (failover-epoch i64)
+    (route-table-epoch i64))
+
+  ;; Construct an empty DualStackIfcTable with independent per-interface ARP/NDP/link/FSM contexts.
+  (def os-net-ds-table-new ((active-ifc-id i64)) -> DualStackIfcTable
+    (make-dualstackifctable (map) active-ifc-id 1 1))
+
+  ;; Insert or replace per-interface DualStackState for ifc-id (isolated ARP/NDP/link state).
+  (def os-net-ds-table-put ((tbl DualStackIfcTable) (ifc-id i64) (ds DualStackState)) -> DualStackIfcTable
+    (make-dualstackifctable
+      (put (dualstackifctable-ctxs tbl) ifc-id ds)
+      (dualstackifctable-active-ifc-id tbl)
+      (dualstackifctable-failover-epoch tbl)
+      (dualstackifctable-route-table-epoch tbl)))
+
+  ;; Retrieve independent DualStackState for ifc-id (nil if absent).
+  (def os-net-ds-table-get ((tbl DualStackIfcTable) (ifc-id i64)) -> (? DualStackState)
+    (get-or (dualstackifctable-ctxs tbl) ifc-id nil))
+
+  ;; Switch active interface in DualStackIfcTable advancing both failover_epoch and route_table_epoch.
+  (def os-net-ds-table-switch-active ((tbl DualStackIfcTable) (new-active-id i64)) -> DualStackIfcTable
+    (make-dualstackifctable
+      (dualstackifctable-ctxs tbl)
+      new-active-id
+      (fx+ (dualstackifctable-failover-epoch tbl) 1)
+      (fx+ (dualstackifctable-route-table-epoch tbl) 1)))
+
+  ;; Demultiplex RX completion strictly into native_ctx[ifc_id] checking live active_ifc_id,
+  ;; failover_epoch, and route_table_epoch so pre-failover completions never cross-contaminate.
+  (def os-net-ds-table-intake-rx ((tbl DualStackIfcTable) (ifc-id i64)
+                                  (rx-failover-ep i64) (rx-rt-ep i64))
+      -> (res/Result DualStackState str)
+    (cond
+      ((not (fx= ifc-id (dualstackifctable-active-ifc-id tbl)))
+       (res/Err "ERR_STALE: RX ifc_id does not match live active_ifc_id"))
+      ((or (not (fx= rx-failover-ep (dualstackifctable-failover-epoch tbl)))
+           (not (fx= rx-rt-ep (dualstackifctable-route-table-epoch tbl))))
+       (res/Err "ERR_STALE: delayed RX completion from prior failover/route epoch dropped"))
+      (t
+       (let ((ctx (os-net-ds-table-get tbl ifc-id)))
+         (if (null ctx)
+           (res/Err "ERR_STATE: active interface missing from DualStackIfcTable")
+           (res/Ok ctx))))))
 
   ;; Pinned-gateway IPv4 OWE L2 egress (Cut 1): unconditionally bypass ARP and return pinned-gw-mac.
   (def os-net-ds-v4-owe-egress-mac ((pinned-gw-mac str)) -> (res/Result str str)
