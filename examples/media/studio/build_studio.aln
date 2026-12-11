@@ -1,0 +1,57 @@
+#!/usr/bin/env alien-run
+;;; examples/media/studio/build_studio.aln -- Builds the zero-import Wasm32 Mobile Media Studio bundle.
+;;; Compiles lib/media_ffi_full_wasm.aln into examples/media/studio/dist/alien_media_full.wasm
+;;; and copies ext/media_mobile/web/index.mjs so examples/media/studio/ is self-contained.
+;;; Usage: ./build/alien-run --lib-dir lib examples/media/studio/build_studio.aln [OUT_DIR] [ALIEN_BIN]
+
+(import sh :as sh)
+
+;; Compiles the full Wasm32 media module with stripped flags and reports raw + gzip9 sizes.
+(def- compile-full-wasm ((alien-bin str) (out-wasm str)) -> i64 (!exec !fs-ro !io)
+  (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
+                              "--strict-types" "--strict-c-abi"
+                              "--wasm-min-pages" "16" "--wasm-max-pages" "4096"
+                              "--wasm-strip"
+                              "--file" "lib/media_ffi_full_wasm.aln"
+                              "--out-obj" out-wasm) "")))
+    (if (not (= (at r 0) 0))
+      (progn
+        (print (cat "build_studio: failed to compile " out-wasm))
+        (print (at r 2))
+        1)
+      (let* ((raw-sz (sh/file-size out-wasm))
+             (gz-r (sh/exec-cmd (list "gzip" "-9nc" out-wasm) "")))
+        (if (or (< raw-sz 0) (not (= (at gz-r 0) 0)))
+          (progn
+            (print (cat "build_studio: failed to measure " out-wasm))
+            1)
+          (progn
+            (print (cat "Built " out-wasm " (raw=" (str raw-sz)
+                        " B, gzip9=" (str (len (at gz-r 1))) " B)"))
+            0))))))
+
+;; Copies ext/media_mobile/web/index.mjs into the studio dist directory.
+(def- copy-sdk-mjs ((out-dir str)) -> i64 (!fs !fs-ro !io)
+  (let* ((src "ext/media_mobile/web/index.mjs")
+         (dst (sh/path-join out-dir "index.mjs"))
+         (raw (read-file src))
+         (_w (write-file dst raw)))
+    (print (cat "Copied " dst " (" (str (len raw)) " B)"))
+    0))
+
+;; Entrypoint: builds alien_media_full.wasm and copies index.mjs into OUT_DIR.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
+  (let* ((args (cdr (sys-argv)))
+         (out-dir (if (pairp args) (car args) "examples/media/studio/dist"))
+         (rest (if (pairp args) (cdr args) nil))
+         (alien-bin (if (pairp rest) (car rest) "build/alien")))
+    (sh/mkdir-p out-dir)
+    (let ((rc (compile-full-wasm alien-bin (sh/path-join out-dir "alien_media_full.wasm"))))
+      (if (not (fx= rc 0))
+        rc
+        (let ((rc2 (copy-sdk-mjs out-dir)))
+          (if (not (fx= rc2 0))
+            rc2
+            (progn
+              (print (cat "[PASS] Mobile Media Studio bundle ready in " out-dir))
+              0)))))))
