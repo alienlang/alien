@@ -12,7 +12,6 @@
         ((eq tag 'imm-i) (= (mod (nth 1 opnd) 8) 0))
         ((eq tag 'var) (has tag0-m (nth 1 opnd)))
         (t nil)))))
-
 ;; Tail-recursive helper searching for an unsigned 64-bit power-of-two exponent in 1..63, or -1.
 (def xa-air-opt-u64-pow2-exp-loop (n p k)
   (cond
@@ -20,34 +19,28 @@
     ((= n p) k)
     ((< n p) -1)
     (t (xa-air-opt-u64-pow2-exp-loop n (* p 2) (fx+ k 1)))))
-
 ;; Returns the base-2 exponent for powers of two in 2..2^63, or -1; used by constant div/rem strength reduction.
 (def xa-air-opt-u64-pow2-exp (n)
   (if (or (not (numberp n)) (f64p n) (< n 2))
     -1
     (xa-air-opt-u64-pow2-exp-loop n 2 1)))
-
 ;; Computes (ceil(log2(d)) . 2^ceil(log2(d))) for Granlund-Montgomery unsigned division magic synthesis.
 (def xa-air-opt-ceil-log2-pair (d p k)
   (if (< d p)
     (cons k p)
     (xa-air-opt-ceil-log2-pair d (* p 2) (fx+ k 1))))
-
 ;; Reinterprets a signed 64-bit integer as its unsigned [0, 2^64-1] value for udiv/urem constant folding.
 (def xa-air-opt-u64-wrap (n)
   (if (< n 0) (+ n 18446744073709551616) n))
-
 ;; Wraps an unsigned 64-bit value [0, 2^64-1] back into signed two's-complement 64-bit range.
 (def xa-air-opt-i64-wrap (n)
   (if (>= n 9223372036854775808) (- n 18446744073709551616) n))
-
 ;; Allocates a fresh suffixed SSA or block name that does not collide with existing keys in valtbl.
 (def xa-air-opt-fresh-var (pfx id valtbl)
   (let ((cand (cat pfx (number-to-string id))))
     (if (and (not (null valtbl)) (has valtbl cand))
       (xa-air-opt-fresh-var pfx (fx+ id 1) valtbl)
       (cons cand (fx+ id 1)))))
-
 ;; Classifies an AIR-L val operand as statically 'k-nil or 'k-non-nil to detect boolean l.select patterns.
 (def xa-air-opt-val-kind (opnd def-m)
   (if (not (pairp opnd))
@@ -67,7 +60,6 @@
               'k-non-nil)
              (t nil))))
         (t nil)))))
-
 ;; Matches (l.eq v 7) or (l.ne v 7) (either argument order) representing a runtime nil-tag test.
 (def xa-air-opt-match-eq7-var (opstr args)
   (if (and (or (equal opstr "l.eq") (equal opstr "l.ne"))
@@ -85,7 +77,6 @@
          (xa-air-v-op-arg1 a1))
         (t nil)))
     nil))
-
 ;; Resolves an AIR-L i64 operand to a known integer constant from 'imm-i or the propagated ci64-m map.
 (def xa-air-opt-l-op-const-i64 (opnd ci64-m)
   (if (not (pairp opnd))
@@ -95,7 +86,6 @@
         ((eq tag 'imm-i) (cons t (nth 1 opnd)))
         ((eq tag 'var) (xa-sb-get (nth 1 opnd) ci64-m))
         (t nil)))))
-
 ;; Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops (61-bit fast path + full 64-bit bitwise/shift).
 (def xa-air-opt-l-eval-bin (opstr a b)
   (cond
@@ -1089,7 +1079,7 @@
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 nci64 cb1-m not-b1-m def-m nsubst (list nfit alloc-m fstore1) tmp-id
          (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
 
-    ;; Round-trip: (l.sar (l.shl x 3) 3) -> x when x is provably 61-bit signed
+    ;; Round-trip: (l.sar (l.shl x 3) 3) -> x (fit61) or (l.sar (l.add (l.shl narrow_x 3) 8*k) 3) -> (l.add narrow_x k)
     ((and (equal opstr "l.sar") (not (null cb)) (= (cdr cb) 3) (eq (xa-air-v-op-tag a0) 'var)
           (let ((da0 (get def-m (xa-air-v-op-arg1 a0))))
             (and (not (null da0)) (eq (car da0) 'shl) (= (nth 2 da0) 3)
@@ -1099,6 +1089,12 @@
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
          (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id
          (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
+    ((and (equal opstr "l.sar") (not (null cb)) (= (cdr cb) 3) (not (null (xa-air-opt-l-match-sar3-add a0 def-m valtbl))))
+     (let* ((mr (xa-air-opt-l-match-sar3-add a0 def-m valtbl))
+            (nins (xa-air-mk-inst dsts "l.add" (list (car mr) (list 'imm-i (cdr mr))) facts isrc attrs)))
+       (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+         (put def-m d0 (list 'add-imm (car mr) (cdr mr))) subst (list (put fit61-m d0 t) alloc-m fstore1) tmp-id
+         (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
 
     ;; Strength reduction: l.mul x pow2 -> l.shl x k
     ((and (equal opstr "l.mul")

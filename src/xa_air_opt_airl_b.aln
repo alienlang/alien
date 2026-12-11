@@ -435,10 +435,7 @@
       (xa-air-opt-gvn-filter-keys (cdr keys) src
         (if keep (xa-air-opt-pmap-put acc k ent) acc)))))
 
-;; Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
-;; (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
-;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
-;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+;; Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe).
 (def xa-air-opt-gvn-filter-pure (pm)
   (if (fx= (map-len (vec-ref pm 0)) 0) pm (xa-air-opt-gvn-av-of (xa-air-opt-gvn-av-safe pm))))
 
@@ -551,11 +548,12 @@
            (key (if (and cold (xa-air-opt-gvn-arith-key-p key0)) nil key0))
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
-        ;; h.arena.exit kills every `val` its region defined (a later use is an AIR verify error), even a pure one
-        ;; (`h.car` of an outer pair), so no available entry survives it.
+        ;; h.arena.exit kills every `val` its region defined; plain `l.store`/`l.storex` are non-safepoints.
         (let ((next (cond
                       ((not av-nonempty) av)
                       ((equal op "h.arena.exit") (xa-air-opt-gvn-av-empty))
+                      ((and (not hi) (null attrs) (or (equal op "l.store") (equal op "l.storex")))
+                       (xa-air-opt-gvn-filter-store av op (xa-air-inst-args ins) valtbl))
                       ((xa-air-opt-gvn-barrier-p op attrs) (xa-air-opt-gvn-filter-pure av))
                       (t av)))
               (nacc (cond (chg (cons ins acc))
