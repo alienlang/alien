@@ -1414,41 +1414,47 @@
         (t
          (let* ((idx (s/parse-int-strict (sub ln 0 t1)))
                 (rest1 (sub ln (fx+ t1 1) (len ln)))
-                (t2 (string-find rest1 "\t" 0))
-                (code (s/parse-int-strict (sub rest1 0 t2)))
-                (rest2 (sub rest1 (fx+ t2 1) (len rest1)))
-                (t3 (string-find rest2 "\t" 0))
-                (us (s/parse-int-strict (sub rest2 0 t3)))
-                (body (sub rest2 (fx+ t3 1) (len rest2))))
-           (cond
-             ((and (not (null idx)) (fx= idx -1))
-              (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt fail-cnt v1-cnt v2-cnt
-                                  (and (not (null code)) (fx= code 200)) max-drift lats wall-us))
-             ((or (null idx) (null code) (not (fx= code 200)))
-              (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
-                                  reload-ok max-drift lats wall-us))
-             (t
-              (let ((jr (sj/decode body)))
-                (if (not (and (pairp jr) (eq (car jr) 'ok)))
-                  (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
-                                      reload-ok max-drift lats wall-us)
-                  (let* ((j (cdr jr))
-                         (ver (get j "bundle_version"))
-                         (lgs (get j "logits")))
-                    (if (not (and (or (equal ver 1) (equal ver 2))
-                                  (not (null lgs)) (fx> (len lgs) 0)))
+                (t2 (string-find rest1 "\t" 0)))
+           (if (fx< t2 0)
+             (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                 reload-ok max-drift lats wall-us)
+             (let* ((code (s/parse-int-strict (sub rest1 0 t2)))
+                    (rest2 (sub rest1 (fx+ t2 1) (len rest1)))
+                    (t3 (string-find rest2 "\t" 0)))
+               (if (fx< t3 0)
+                 (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                     reload-ok max-drift lats wall-us)
+                 (let* ((us (s/parse-int-strict (sub rest2 0 t3)))
+                        (body (sub rest2 (fx+ t3 1) (len rest2))))
+                   (cond
+                     ((and (not (null idx)) (fx= idx -1))
+                      (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt fail-cnt v1-cnt v2-cnt
+                                          (and (not (null code)) (fx= code 200)) max-drift lats wall-us))
+                     ((or (null idx) (null code) (not (fx= code 200)))
                       (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
-                                          reload-ok max-drift lats wall-us)
-                      (let* ((sidx (fxmod idx n-va))
-                             (got-z (jnum (at lgs 0)))
-                             (ref-z (if (fx= ver 2) (f64-vec-ref z-v2 sidx) (f64-vec-ref z-v1 sidx)))
-                             (dr (abs-f64 (f64- got-z ref-z)))
-                             (md (if (f64> dr max-drift) dr max-drift))
-                             (lat-ms (f64/ (f64 (if (null us) 0 us)) 1000.0)))
-                        (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va (fx+ ok-cnt 1) fail-cnt
-                                            (if (fx= ver 1) (fx+ v1-cnt 1) v1-cnt)
-                                            (if (fx= ver 2) (fx+ v2-cnt 1) v2-cnt)
-                                            reload-ok md (cons lat-ms lats) wall-us))))))))))))))
+                                          reload-ok max-drift lats wall-us))
+                     (t
+                      (let ((jr (sj/decode body)))
+                        (if (not (and (pairp jr) (eq (car jr) 'ok)))
+                          (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                              reload-ok max-drift lats wall-us)
+                          (let* ((j (cdr jr))
+                                 (ver (get j "bundle_version"))
+                                 (lgs (get j "logits")))
+                            (if (not (and (or (equal ver 1) (equal ver 2))
+                                          (not (null lgs)) (fx> (len lgs) 0)))
+                              (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                                  reload-ok max-drift lats wall-us)
+                              (let* ((sidx (fxmod idx n-va))
+                                     (got-z (jnum (at lgs 0)))
+                                     (ref-z (if (fx= ver 2) (f64-vec-ref z-v2 sidx) (f64-vec-ref z-v1 sidx)))
+                                     (dr (abs-f64 (f64- got-z ref-z)))
+                                     (md (if (f64> dr max-drift) dr max-drift))
+                                     (lat-ms (f64/ (f64 (if (null us) 0 us)) 1000.0)))
+                                (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va (fx+ ok-cnt 1) fail-cnt
+                                                    (if (fx= ver 1) (fx+ v1-cnt 1) v1-cnt)
+                                                    (if (fx= ver 2) (fx+ v2-cnt 1) v2-cnt)
+                                                    reload-ok md (cons lat-ms lats) wall-us))))))))))))))))))
 
 ;; Strictly parses post-reload POST output and asserts HTTP 200, bundle_version == 2, and drift <= 1e-4 vs z-v2[0].
 (def- verify-post-reload-v2! ((out str) (ref-z2 f64)) -> f64
@@ -1475,12 +1481,12 @@
 ;; Best-effort force kill of serve_recsys and its child daemon processes using its PID file.
 (def- kill-pid-tree! ((pidf str)) -> bool (!fs-ro !exec !try)
   (if (sh/file-p pidf)
-    (let ((p (s/trim (read-file pidf))))
-      (if (fx> (len p) 0)
-        (progn
-          (sh/exec-cmd (list "/bin/sh" "-c"
-                             (cat "kill -TERM " p " 2>/dev/null; pkill -KILL -P " p
-                                  " 2>/dev/null; kill -KILL " p " 2>/dev/null; true")) "")
+    (let ((pid (s/parse-int-strict (s/trim (read-file pidf)))))
+      (if (and (not (null pid)) (fx> pid 0) (fx<= pid 2147483647))
+        (let ((ps (str pid)))
+          (sh/exec-cmd (list "kill" "-TERM" ps) "")
+          (sh/exec-cmd (list "pkill" "-KILL" "-P" ps) "")
+          (sh/exec-cmd (list "kill" "-KILL" ps) "")
           t)
         t))
     t))
@@ -1551,7 +1557,6 @@
              (soak-out (at (at tr-res 1) 0))
              (post-drift (at (at tr-res 1) 1))
              (an (analyze-soak-lines (s/split-lines (s/trim soak-out)) z-v1 z-v2 n-bodies 0 0 0 0 nil 0.0 nil 1))
-             (_c6 (assert-true "Stage D requests_ok + requests_failed != n_reqs" (fx= (fx+ (at an 0) (at an 1)) n-reqs)))
              (_c6 (assert-true "Stage D requests_ok + requests_failed != n_reqs" (fx= (fx+ (at an 0) (at an 1)) n-reqs)))
              (max-drift (if (f64> post-drift (at an 5)) post-drift (at an 5)))
              (sorted-lats (sort-f64-list (at an 6) nil))
