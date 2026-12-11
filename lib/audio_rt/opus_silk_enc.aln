@@ -70,6 +70,14 @@
           (lo (fx- 0 (fxshr 2147483648 sh))))
       (cond ((fx> a lim) 2147483647) ((fx< a lo) -2147483648) (t (fxshl a sh)))))
 
+  ;; Sanitize PCM sample: maps NaN to 0.0 and clamps Inf/extreme magnitudes to [-1e4, 1e4].
+  (def- sanitize-pcm ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) 0.0)
+      ((f64< x -10000.0) -10000.0)
+      ((f64> x 10000.0) 10000.0)
+      (t x)))
+
   ;; Round `f64` to nearest integer (saturating safely on NaN, Inf, or out-of-range values).
   (def- round-i64 ((x f64)) -> i64
     (cond
@@ -126,7 +134,8 @@
   (def- fill-ds-buf ((pcm f64-vec) (cc i64) (ch i64) (i i64) (n48 i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n48)
       dst
-      (fill-ds-buf pcm cc ch (fx+ i 1) n48 (f64-vec-set dst (fx+ 32 i) (f64-vec-ref pcm (fx+ (fx* i cc) ch))))))
+      (let ((v (sanitize-pcm (f64-vec-ref pcm (fx+ (fx* i cc) ch)))))
+        (fill-ds-buf pcm cc ch (fx+ i 1) n48 (f64-vec-set dst (fx+ 32 i) v)))))
 
   ;; Convolve 33-tap FIR `fir` with `buf` ending at `end-idx` (`k = 0..32`).
   (def- ds-fir-dot ((buf f64-vec) (fir f64-vec) (base i64) (k i64) (acc f64)) -> f64
@@ -192,7 +201,7 @@
       a
       (let* ((num (f64- (f64-vec-ref r (fx+ k 1)) (ld-num r a k 0 0.0)))
              (rc0 (if (f64> err 1e-12) (f64/ num err) 0.0))
-             (rc1 (cond ((f64> rc0 0.98) 0.98) ((f64< rc0 -0.98) -0.98) (t rc0)))
+             (rc1 (cond ((not (f64= rc0 rc0)) 0.0) ((f64> rc0 0.98) 0.98) ((f64< rc0 -0.98) -0.98) (t rc0)))
              (a1 (ld-update a (f64-vec-make ord 0.0) k 0 rc1))
              (nerr (f64* err (f64- 1.0 (f64* rc1 rc1)))))
         (levinson-loop r ord (fx+ k 1) a1 nerr))))
@@ -543,7 +552,7 @@
              (rv (fx+ e3 ltp-q14))
              (sv (add-sat32 rv lp-q14))
              (ov (st/silk-sat16 (st/silk-rshift-round (st/silk-smulww sv gain-q10) 8)))
-             (err-i (round-i64 (f64- (f64 sv) target-q14)))
+             (err-i (imax -2147483648 (imin 2147483647 (round-i64 (f64- (f64 sv) target-q14)))))
              (rs1 (wrap-s32 (fx+ rs q))))
         (nsq-subfr-loop in base a a-sh ord sig b-q14 b-off lag gain-q10 off-q14 (fx+ i 1) slen (fx+ s-idx 1) rs1
                         (i64-vec-set slpc idx sv) (i64-vec-set ebuf idx err-i)
@@ -832,7 +841,7 @@
           (nsq-all-subfrs 0 nb slen ord ltp-m sig lag ltp-q14 ltp-sc in (silkchanenc-out-buf c)
                           a-q12 a-sh g-q16 off-q14 (silkchanenc-prev-gain-q16 c) seed ltp-m
                           (i64-vec-make (fx+ ltp-m flen) 0) (silkchanenc-slpc-q14 c)
-                          (silkchanenc-err-q14 c) (i64-vec-make plen 0) (i64-vec-make flen 0))
+                          (silkchanenc-err-q14 c) (i64-vec-make flen 0) (i64-vec-make plen 0))
           (let* ((e1 (silk-encode-indices enc fs wb-p nb cond-p sig g-ind nlsf-i lag-idx ltp-i seed))
                  (e2 (silk-encode-pulses e1 pulses sig 0 flen))
                  (mv-len (fx- ltp-m flen))
@@ -879,12 +888,12 @@
       (encode-chan-bsearch c in a-q12 a-sh nlsf-i nlsf-q15 sig lag-idx ltp-i ltp-q14
                            nb slen flen cond-p enc budget-bits 0.01 24.0 0 nil c enc)))
 
-  ;; Backward Schur-Cohn stability & inverse prediction gain check on Q12 LPC vector `a`.
+  ;; Backward Schur-Cohn stability & inverse prediction gain check on Q12 LPC vector `a` (NaN-safe fail-closed).
   (def- schur-step ((cur f64-vec) (k i64) (inv-g f64)) -> bool
     (if (fx< k 0)
-      (not (f64< inv-g 0.001))
+      (and (f64= inv-g inv-g) (not (f64< inv-g 0.001)))
       (let ((rc (f64-vec-ref cur k)))
-        (if (f64> (fabs rc) 0.995)
+        (if (or (not (f64= rc rc)) (f64> (fabs rc) 0.995))
           nil
           (let ((denom (f64- 1.0 (f64* rc rc))))
             (schur-step (schur-red cur (f64-vec-make k 0.0) 0 k rc denom) (fx- k 1) (f64* inv-g denom)))))))
@@ -1004,8 +1013,9 @@
     -> (values str SilkEncState)
     (let ((enc0 (rc/ec-enc-init nb-bytes)))
       (bind (st1 enc1) (silk-encode-with-ec st pcm dur-half-ms (fx- (fxshl nb-bytes 3) 8) enc0)
-        (let* ((used-b (fxshr (fx+ (rc/ec-enc-tell enc1) 7) 3))
+        (let* ((used-b (fxshr (fx+ (rc/ec-enc-tell enc1) 8) 3))
                (trim-b (cond ((fx< used-b 1) 1) ((fx> used-b nb-bytes) nb-bytes) (t used-b)))
-               (enc2 (rc/ec-enc-shrink enc1 trim-b)))
-          (bind (bytes _ef) (rc/ec-enc-done enc2)
+               (enc2 (if (not (rc/ecenc-error enc1)) (rc/ec-enc-shrink enc1 trim-b) enc1))
+               (enc-use (if (rc/ecenc-error enc2) enc1 enc2)))
+          (bind (bytes _ef) (rc/ec-enc-done enc-use)
             (values bytes st1)))))))
