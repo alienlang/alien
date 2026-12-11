@@ -2230,6 +2230,22 @@ func xalStDbgParity() -> String? {
         return dec != nil
     }()) {
         return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
+    } else if (xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-pc-windows-msvc", ["f64", "f64"], ["f64"]) != nil ||
+        xaXaoAeWorkerKindOkP("raw-mv", "x86_64-linux", ["i64"], ["i64", "i64", "i64", "i64", "i64"]) != nil ||
+        xaXaoAeWorkerKindOkP(
+            "raw-mv",
+            "x86_64-pc-windows-msvc",
+            ["f64"],
+            ["f64", "f64", "f64", "f64", "f64", "f64", "f64"]
+        ) != nil ||
+        !(xaXaoAeWorkerKindOkP(
+            "raw-mv",
+            "aarch64-linux",
+            ["i64"],
+            ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"]
+        ) != nil) ||
+        !(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", ["f64", "f64"], ["f64"]) != nil)) {
+        return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
     } else {
         return nil
     }

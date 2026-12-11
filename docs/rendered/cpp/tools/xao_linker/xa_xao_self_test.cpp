@@ -3251,6 +3251,54 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
     return (!al_is_null(dec));
   }())) {
     return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
+  } else if (al_truthy(xa_xao_ae_worker_kind_ok_p(
+      "raw-f64-v2",
+      "x86_64-pc-windows-msvc",
+      sexp(al_sym("f64"), al_sym("f64")),
+      sexp(al_sym("f64"))
+    )) ||
+    al_truthy(xa_xao_ae_worker_kind_ok_p(
+      "raw-mv",
+      "x86_64-linux",
+      sexp(al_sym("i64")),
+      sexp(al_sym("i64"), al_sym("i64"), al_sym("i64"), al_sym("i64"), al_sym("i64"))
+    )) ||
+    al_truthy(xa_xao_ae_worker_kind_ok_p(
+      "raw-mv",
+      "x86_64-pc-windows-msvc",
+      sexp(al_sym("f64")),
+      sexp(
+        al_sym("f64"),
+        al_sym("f64"),
+        al_sym("f64"),
+        al_sym("f64"),
+        al_sym("f64"),
+        al_sym("f64"),
+        al_sym("f64")
+      )
+    )) ||
+    (!(al_truthy(xa_xao_ae_worker_kind_ok_p(
+      "raw-mv",
+      "aarch64-linux",
+      sexp(al_sym("i64")),
+      sexp(
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64"),
+        al_sym("i64")
+      )
+    )))) ||
+    (!(al_truthy(xa_xao_ae_worker_kind_ok_p(
+      "raw-f64-v2",
+      "x86_64-linux",
+      sexp(al_sym("f64"), al_sym("f64")),
+      sexp(al_sym("f64"))
+    ))))) {
+    return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed";
   } else {
     return std::nullopt;
   }

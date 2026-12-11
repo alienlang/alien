@@ -796,8 +796,8 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                 }
                                 val fpc = opts["fp-contract"]
                                 val r8 = if (fpc == null) r7 else Pair("--fp-contract=" + fpc, r7)
-                                val lseF = if (xacA64TargetP(opts) != null) xacA64LseFlag(opts) else null
-                                val dpF = if (xacA64TargetP(opts) != null) xacA64DotprodFlag(opts) else null
+                                val lseF = if (xacAnyA64TargetP(opts) != null) xacA64LseFlag(opts) else null
+                                val dpF = if (xacAnyA64TargetP(opts) != null) xacA64DotprodFlag(opts) else null
                                 val r9 = if (lseF == null) r8 else Pair(lseF, r8)
                                 val r9b = if (dpF == null) r9 else Pair(dpF, r9)
                                 val r10 = xacPushOptFlag(r9b, "-g", opts["debug-info"])
@@ -810,6 +810,7 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                 xacRmTempDir(tmpDir)
                                 when {
                                     (!(rc == 0L) &&
+                                        xacElfExeTargetP(opts) != null &&
                                         opts["xao-nan-fallback"] != null &&
                                         manOpt == null &&
                                         run {

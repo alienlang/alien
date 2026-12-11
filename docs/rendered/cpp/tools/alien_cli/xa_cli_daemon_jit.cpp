@@ -1364,14 +1364,14 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-/// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+/// or non-x86-64-linux --acr) unsupported by XAO linker mode.
 [[nodiscard]] AlVal xac_unsupported_xao_flags_err(XacOpts opts, std::string mode) {
   const auto sec_err = xac_unsupported_sec_flags_err(opts, mode);
   if (!al_is_null(sec_err)) {
     return sec_err;
-  } else if (al_truthy(al_get(opts, "acr")) && al_truthy(xac_a64_target_p(opts))) {
-    return al_cat(mode, " does not support --acr for aarch64-linux yet");
+  } else if (al_truthy(al_get(opts, "acr")) && (!(al_equal(xac_xao_link_target(opts), "x86_64-linux")))) {
+    return al_cat(mode, " does not support --acr for non-x86-64-linux targets");
   } else if (al_truthy(al_get(opts, "acr")) && al_truthy(al_get(opts, "acr-rt-qos"))) {
     return al_cat(mode, " does not support --acr-rt-qos");
   } else if (al_truthy(al_get(opts, "shake"))) {
@@ -1380,6 +1380,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     return al_cat(mode, " does not support --profile / --profile-json");
   } else if (!(al_is_null(al_get(opts, "trace")))) {
     return al_cat(mode, " does not support --trace");
+  } else if (!(al_is_null(al_get(opts, "minos")))) {
+    return al_cat(mode, " does not support --minos");
+  } else if (!(al_is_null(al_get(opts, "sdk-version")))) {
+    return al_cat(mode, " does not support --sdk-version");
+  } else if (!(al_is_null(al_get(opts, "lib-prefix")))) {
+    return al_cat(mode, " does not support --lib-prefix");
   } else {
     return nullptr;
   }

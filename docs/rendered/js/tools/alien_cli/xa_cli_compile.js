@@ -898,8 +898,8 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                 const r7 = (al_truthy((opts.get("acr-coop") ?? null)) ? cons("--acr-coop", r6) : (al_truthy((opts.get("acr") ?? null)) ? cons("--acr", r6) : r6));
                 const fpc = (opts.get("fp-contract") ?? null);
                 const r8 = ((fpc === null) ? r7 : cons(("--fp-contract=" + fpc), r7));
-                const lseF = (al_truthy(xacA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
-                const dpF = (al_truthy(xacA64TargetP(opts)) ? xacA64DotprodFlag(opts) : null);
+                const lseF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
+                const dpF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64DotprodFlag(opts) : null);
                 const r9 = ((lseF === null) ? r8 : cons(lseF, r8));
                 const r9b = ((dpF === null) ? r9 : cons(dpF, r9));
                 const r10 = xacPushOptFlag(r9b, "-g", (opts.get("debug-info") ?? null));
@@ -911,6 +911,7 @@ function xacBuildXao(opts, compiler, selfDir, binPath, t0, emitOk) {
                 const err = nth(2n, ex);
                 xacRmTempDir(tmpDir);
                 if (((!(rc === 0n)) &&
+                  al_truthy(xacElfExeTargetP(opts)) &&
                   al_truthy((opts.get("xao-nan-fallback") ?? null)) &&
                   (manOpt === null) &&
                   al_truthy((() => {

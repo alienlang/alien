@@ -951,16 +951,16 @@ function xacUnsupportedSecFlagsErr(opts, mode) {
 }
 
 /**
- * Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
- * XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+ * Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+ * or non-x86-64-linux --acr) unsupported by XAO linker mode.
  */
 /** @param {XacOpts} opts @param {string} mode @returns {unknown} */
 function xacUnsupportedXaoFlagsErr(opts, mode) {
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
   if ((!(secErr === null))) {
     return secErr;
-  } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy(xacA64TargetP(opts)))) {
-    return (mode + " does not support --acr for aarch64-linux yet");
+  } else if ((al_truthy((opts.get("acr") ?? null)) && (!(al_equal(xacXaoLinkTarget(opts), "x86_64-linux"))))) {
+    return (mode + " does not support --acr for non-x86-64-linux targets");
   } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy((opts.get("acr-rt-qos") ?? null)))) {
     return (mode + " does not support --acr-rt-qos");
   } else if (al_truthy((opts.get("shake") ?? null))) {
@@ -969,6 +969,12 @@ function xacUnsupportedXaoFlagsErr(opts, mode) {
     return (mode + " does not support --profile / --profile-json");
   } else if ((!((opts.get("trace") ?? null) === null))) {
     return (mode + " does not support --trace");
+  } else if ((!((opts.get("minos") ?? null) === null))) {
+    return (mode + " does not support --minos");
+  } else if ((!((opts.get("sdk-version") ?? null) === null))) {
+    return (mode + " does not support --sdk-version");
+  } else if ((!((opts.get("lib-prefix") ?? null) === null))) {
+    return (mode + " does not support --lib-prefix");
   } else {
     return null;
   }

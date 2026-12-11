@@ -4219,42 +4219,52 @@ pub fn xa_xif_abi_guards_p(xs: Val) -> Val {
     }
 }
 
-/// True when rep list `rs` contains at least one `f64` representation.
-pub fn xa_xif_abi_has_f64_p(rs: Val) -> Val {
+/// Count `(ngpr . nfp)` representations in rep list `rs`.
+pub fn xa_xif_abi_cnt_reps(rs: Val, ng: Val, nf: Val) -> Val {
     if rs.is_none() {
-        None
+        cons(ng, nf)
     } else if (head(rs).to_string() == "f64") {
-        true
+        xa_xif_abi_cnt_reps(tail(rs), ng, al_wrap((nf + 1)))
     } else {
-        xa_xif_abi_has_f64_p(tail(rs))
+        xa_xif_abi_cnt_reps(tail(rs), al_wrap((ng + 1)), nf)
     }
 }
 
-/// True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-pub fn xa_xif_abi_worker_kind_ok_p(k: Val, ps: Val, rs: Val) -> Val {
+/// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+pub fn xa_xif_abi_worker_kind_ok_p(k: Val, tgt: Val, ps: Val, rs: Val) -> Val {
     let nrs = xa_list_len(rs);
     let nps = xa_list_len(ps);
+    let rc = xa_xif_abi_cnt_reps(rs, 0, 0);
+    let ng = head(rc);
+    let nf = tail(rc);
+    let win64 = ((string_find(tgt, "windows", 0) >= 0) || (tgt == "win64"));
+    let x64 = if al_truthy(&(win64)) {
+        win64
+    } else {
+        ((string_find(tgt, "x86_64", 0) >= 0) || (string_find(tgt, "x86-64", 0) >= 0))
+    };
+    let mv_ok = (
+        (nrs >= 2) &&
+        ((nrs <= 8) && (((!al_truthy(&(x64))) || (ng <= 4)) && ((!al_truthy(&(win64))) || (nf <= 6))))
+    );
+    let v2_ok = ((!al_truthy(&(win64))) && ((nps <= 32) && (tail(xa_xif_abi_cnt_reps(ps, 0, 0)) > 0)));
     if ((k == "raw-f64") || (k == "raw-f64+unchecked")) {
-        (if (nrs == 1) { al_or(xa_xif_abi_has_f64_p(ps), || xa_xif_abi_has_f64_p(rs)) } else { None })
+        ((nrs == 1) && ((tail(xa_xif_abi_cnt_reps(ps, 0, 0)) > 0) || (nf > 0)))
     } else if (k == "unchecked") {
         (nrs == 1)
     } else if ((k == "raw-f64-v2") || (k == "raw-f64-v2+unchecked")) {
-        (if (nrs == 1) { (if (nps <= 32) { xa_xif_abi_has_f64_p(ps) } else { None }) } else { None })
+        (if (nrs == 1) { v2_ok } else { None })
     } else if ((k == "raw-mv") || (k == "raw-mv+unchecked")) {
-        ((nrs >= 2) && (nrs <= 8))
+        mv_ok
     } else if ((k == "raw-f64-v2+raw-mv") || (k == "raw-f64-v2+raw-mv+unchecked")) {
-        if (nrs >= 2) {
-            (if (nrs <= 8) { (if (nps <= 32) { xa_xif_abi_has_f64_p(ps) } else { None }) } else { None })
-        } else {
-            None
-        }
+        (if al_truthy(&(mv_ok)) { v2_ok } else { None })
     } else {
         None
     }
 }
 
 /// True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-/// `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+/// `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
     let ab = xa_xif_abi_field(m, "abi");
     let pv = xa_xif_abi_field(m, "provider");
@@ -4288,8 +4298,20 @@ pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
                                                                                     if pairp(dg) {
                                                                                         if al_truthy(&(xa_xif_abi_guards_p(tail(dg)))) {
                                                                                             if pairp(wk) {
-                                                                                                if al_truthy(&(xa_xif_abi_worker_kind_ok_p((nth(1, wk)).to_string(), tail(ps), tail(rs)))) {
-                                                                                                    (nth(2, m) == xa_xif_abi_entry_wsym(m))
+                                                                                                if pairp(tail(wk)) {
+                                                                                                    if tail(tail(wk)).is_none() {
+                                                                                                        if symbolp(nth(1, wk)) {
+                                                                                                            if al_truthy(&(xa_xif_abi_worker_kind_ok_p((nth(1, wk)).to_string(), nth(1, tg), tail(ps), tail(rs)))) {
+                                                                                                                (nth(2, m) == xa_xif_abi_entry_wsym(m))
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
                                                                                                 } else {
                                                                                                     None
                                                                                                 }
@@ -4416,6 +4438,19 @@ pub fn xa_xif_abi_entry_selftest() -> Val {
     let r2 = xa_xif_abi_entry_mk("rows", "m2", "unchecked", vec![sym("val"), sym("val"), sym("val")], vec![sym("val")], vec![vec![0, vec![sym("len-lin"), 1, vec![1, 1]]]], "x86_64-linux", "o2", obj);
     let bad_name = cons(sym("abi-entry"), cons("other", tail(tail(r))));
     let bad_abi = xa_xif_abi_st_set(r, "abi", vec![sym("abi"), 2]);
+    let bad_w64_v2 = xa_xif_abi_entry_mk("k", "m1", "raw-f64-v2", vec![sym("f64"), sym("f64")], vec![sym("f64")], None, "x86_64-pc-windows-msvc", "o2", obj);
+    let bad_x64_mv = xa_xif_abi_entry_mk("k", "m1", "raw-mv", vec![sym("i64")], vec![sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")], None, "x86_64-linux", "o2", obj);
+    let bad_w64_mvf = xa_xif_abi_entry_mk("k", "m1", "raw-mv", vec![sym("f64")], vec![sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")], None, "x86_64-pc-windows-msvc", "o2", obj);
+    let wk_str0 = xa_xif_abi_st_set(r, "worker-kind", vec![sym("worker-kind"), "unchecked"]);
+    let wk_str = cons(
+        sym("abi-entry"),
+        cons("rows", cons(xa_xif_abi_entry_wsym(wk_str0), tail(tail(tail(wk_str0)))))
+    );
+    let wk_ext0 = xa_xif_abi_st_set(r, "worker-kind", vec![sym("worker-kind"), sym("unchecked"), sym("extra")]);
+    let wk_ext = cons(
+        sym("abi-entry"),
+        cons("rows", cons(xa_xif_abi_entry_wsym(wk_ext0), tail(tail(tail(wk_ext0)))))
+    );
     let items = vec![
         vec![sym("xif-meta"), r],
         vec![sym("xif-sig"), "f", 1, None],
@@ -4455,6 +4490,11 @@ pub fn xa_xif_abi_entry_selftest() -> Val {
         ),
         cons("tampered", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_name))))),
         cons("version", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_abi))))),
+        cons("win64-v2", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_w64_v2))))),
+        cons("x64-mv5g", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_x64_mv))))),
+        cons("win64-mv7f", (!al_truthy(&(xa_xif_abi_entry_valid_p(bad_w64_mvf))))),
+        cons("wk-str", (!al_truthy(&(xa_xif_abi_entry_valid_p(wk_str))))),
+        cons("wk-extra", (!al_truthy(&(xa_xif_abi_entry_valid_p(wk_ext))))),
         cons("stale", (xa_xif_abi_entry_stale_items(items) == vec![head(items), nth(1, items)])),
         cons(
             "no-records-eq",

@@ -2289,6 +2289,27 @@ function xalStDbgParity() {
     return al_bool((!(dec === null)));
   })())) {
     return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
+  } else if ((al_truthy(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-pc-windows-msvc", [sym("f64"), sym("f64")], [sym("f64")])) ||
+    al_truthy(xaXaoAeWorkerKindOkP(
+      "raw-mv",
+      "x86_64-linux",
+      [sym("i64")],
+      [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+    )) ||
+    al_truthy(xaXaoAeWorkerKindOkP(
+      "raw-mv",
+      "x86_64-pc-windows-msvc",
+      [sym("f64")],
+      [sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")]
+    )) ||
+    (!(al_truthy(xaXaoAeWorkerKindOkP(
+      "raw-mv",
+      "aarch64-linux",
+      [sym("i64")],
+      [sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+    )))) ||
+    (!(al_truthy(xaXaoAeWorkerKindOkP("raw-f64-v2", "x86_64-linux", [sym("f64"), sym("f64")], [sym("f64")])))))) {
+    return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed";
   } else {
     return null;
   }

@@ -838,14 +838,14 @@ func xacUnsupportedSecFlagsErr(_ opts: XacOpts, _ mode: String) -> Any {
     }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
-/// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,
+/// or non-x86-64-linux --acr) unsupported by XAO linker mode.
 func xacUnsupportedXaoFlagsErr(_ opts: XacOpts, _ mode: String) -> Any {
     let secErr = xacUnsupportedSecFlagsErr(opts, mode)
     if secErr != nil {
         return secErr
-    } else if (opts["acr"] != nil && xacA64TargetP(opts) != nil) {
-        return mode + " does not support --acr for aarch64-linux yet"
+    } else if (opts["acr"] != nil && !(xacXaoLinkTarget(opts) == "x86_64-linux")) {
+        return mode + " does not support --acr for non-x86-64-linux targets"
     } else if (opts["acr"] != nil && opts["acr-rt-qos"] != nil) {
         return mode + " does not support --acr-rt-qos"
     } else if opts["shake"] != nil {
@@ -854,6 +854,12 @@ func xacUnsupportedXaoFlagsErr(_ opts: XacOpts, _ mode: String) -> Any {
         return mode + " does not support --profile / --profile-json"
     } else if opts["trace"] != nil {
         return mode + " does not support --trace"
+    } else if opts["minos"] != nil {
+        return mode + " does not support --minos"
+    } else if opts["sdk-version"] != nil {
+        return mode + " does not support --sdk-version"
+    } else if opts["lib-prefix"] != nil {
+        return mode + " does not support --lib-prefix"
     } else {
         return nil
     }
