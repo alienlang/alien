@@ -944,9 +944,21 @@
           ((fx< nxt 0) "")
           (t (extract-concrete-subp-loop dump needle nxt)))))))
 
+;; Count abstract (`DW_INL_inlined`) trait-specialization subprograms (`__xat_` names) in `dump` from `pos`; returns
+;; `(total . with-fallback-decl-line-1)`.
+(def- count-xat-abstract ((dump str) (pos i64) (tot i64) (one i64)) -> any
+  (let ((p (string-find dump "__xat_" pos)))
+    (if (fx< p 0)
+      (cons tot one)
+      (let* ((nxt (string-find dump "DW_TAG_" p))
+             (blk (sub dump p (if (fx< nxt 0) (len dump) nxt)))
+             (ab (has-sub-p blk "DW_INL_inlined")))
+        (count-xat-abstract dump (fx+ p 6) (if ab (fx+ tot 1) tot)
+          (if (and ab (has-sub-p blk "DW_AT_decl_line\t(1)")) (fx+ one 1) one))))))
+
 ;; Verify N5: disjoint sibling-branch locals preserved, tail-inline closes before cold stack guard, and AArch64 `cidr`
 ;; emits 0 uninitialized pre-store `'mem` ranges on `stp`-paired call spills.
-(def- test-n5-dwarf-soundness ((cli str) (work str) (dd any)) -> i64 (!io !fs !exec !try)
+(def- test-n5-dwarf-soundness ((cli str) (work str) (dd any) (objd any)) -> i64 (!io !fs !exec !try)
   (let* ((src (sh/path-join work "n5_sound.aln"))
          (bx (sh/path-join work "n5_sound_x64"))
          (ba (sh/path-join work "n5_sound_a64"))
@@ -963,6 +975,23 @@
              (da (run-cmd (list dd "--debug-info" ba)))
              (bs-x (extract-concrete-subp-loop (cdr dx) "DW_AT_name\t(\"branch-shadow\")" 0))
              (bs-a (extract-concrete-subp-loop (cdr da) "DW_AT_name\t(\"branch-shadow\")" 0))
+             ;; Sibling-branch `x` ranges must stay inside their own branch: no outside branch may enter one (pins the
+             ;; `inner-e` overlap guard of `xa-dwl-clip-outer`; without it a disjoint later-placed sibling is re-started
+             ;; at the inner end and spans the other branch's entry).
+             (bs-lo (parse-attr-hex bs-a "DW_AT_low_pc\t(0x"))
+             (bs-hi (parse-attr-hex bs-a "DW_AT_high_pc\t(0x"))
+             (bs-od (if (and (not (null objd)) (fx>= bs-lo 0) (fx> bs-hi bs-lo))
+                      (run-cmd (list objd "-d" (cat "--start-address=" (fmt-hex bs-lo))
+                                     (cat "--stop-address=" (fmt-hex bs-hi)) ba))
+                      (cons 1 "missing branch-shadow bounds or llvm-objdump")))
+             (bs-brs (if (fx= (car bs-od) 0) (extract-a64-branches (split-nl (cdr bs-od) 0 nil) nil) nil))
+             (bs-bad (count-outside-branch-entries (extract-subp-var-ranges (split-nl bs-a 0 nil) "" nil) bs-brs 0))
+             ;; Inlined trait specializations get their generic definition's line (`xa-dw-line-key`), never fallback 1.
+             (troot (let ((c (sh/cwd))) (if (stringp c) c ".")))
+             (tb (sh/path-join work "n5_traits_x64"))
+             (rt (run-cmd (list cli "--lib-dir" (sh/path-join troot "lib") "--file"
+                                (sh/path-join troot "examples/traits_fs_demo.aln") "--bin" tb "-O2" "-g")))
+             (xat (if (fx= (car rt) 0) (count-xat-abstract (cdr (run-cmd (list dd "--debug-info" tb))) 0 0 0) (cons 0 0)))
              (tw-x (extract-concrete-subp-loop (cdr dx) "DW_AT_name\t(\"tail-wrap\")" 0))
              (tw-lo (parse-attr-hex tw-x "DW_AT_low_pc\t(0x"))
              (tw-hi (parse-attr-hex tw-x "DW_AT_high_pc\t(0x"))
@@ -988,9 +1017,15 @@
                                         (cat " a64=" (str (count-sub bs-a "DW_AT_name\t(\"x\")" 0 0)))))))
              (fx+ (chk "N5 tail-wrap inlined subroutine closes before unlabeled cold stack guard"
                        tw-split-ok tw-x)
-                  (chk "N5 AArch64 cidr numeric-tests: no 8-byte uninitialized pre-store range on stp-paired spill"
-                       (and (fx= (car dc) 0) ok-no-prestore)
-                       (if (null nt-b) "clean" (str nt-b)))))))))
+                  (fx+ (chk "N5 AArch64 cidr numeric-tests: no 8-byte uninitialized pre-store range on stp-paired spill"
+                            (and (fx= (car dc) 0) ok-no-prestore)
+                            (if (null nt-b) "clean" (str nt-b)))
+                       (fx+ (chk "N5 AArch64 branch-shadow: 0 sibling x ranges entered by an outside branch"
+                                 (and (fx= (car bs-od) 0) (pairp bs-brs) (fx= bs-bad 0))
+                                 (cat "branches=" (cat (str (len bs-brs)) (cat " bad-entries=" (str bs-bad)))))
+                            (chk "N5 traits_fs_demo: inlined __xat_ abstract subprograms carry their generic decl line"
+                                 (and (fx= (car rt) 0) (fx>= (car xat) 1) (fx= (cdr xat) 0))
+                                 (cat "abstract=" (cat (str (car xat)) (cat " line1=" (str (cdr xat))))))))))))))
 
 ;; Entry point: create isolated temp workspace and verify locals + inlined frames on all 3 targets.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -1017,7 +1052,7 @@
                                                     (test-n2-fpr-overwrite cli lib work dd objd))
                                                (fx+ (fx+ (test-n3-jt-join cli lib work dd objd)
                                                          (test-n4-fused-len-gdb cli lib work dd gdb))
-                                                    (test-n5-dwarf-soundness cli work dd))))))))))))
+                                                    (test-n5-dwarf-soundness cli work dd objd))))))))))))
     (if (fx= fails 0)
       (progn (print "p4-dwarf-locals-inlined: ALL PASS") 0)
       (progn (print (cat "p4-dwarf-locals-inlined: " (cat (str fails) " check(s) failed"))) 1))))
