@@ -6,7 +6,7 @@
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_open
   (export
-    handle-create handle-open-select handle-open-begin handle-inspect handle-load
+    handle-create handle-open-select fast-step-open-select handle-open-begin handle-inspect handle-load
     handle-load-chunk handle-open-defs step-load-ext handle-open-end)
 
   (import result :as res)
@@ -106,6 +106,56 @@
       ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (car segs))
       (t (find-reg-seg-entry (cdr segs)))))
 
+  ;; Shared OK completion builder for OP-OPEN-SELECT (used by both handle-open-select and fast-step-open-select).
+  (def- (finish-open-select r m) ((st (ss/CoreState r m)) (sl i64) (m0 sg/Manifest)) -> (ss/StepOut (ss/CoreState r m))
+    (let* ((rseg (find-reg-seg-entry (sg/manifest-segs m0)))
+           (st1 (ss/make-corestate (ss/corestate-profile st) 0 (ss/PHASE-OPEN-SELECTED) nil
+                                   (ss/corestate-live st) (ss/corestate-sync-rep st)
+                                   (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st)
+                                   0 0 sl m0 nil nil
+                                   nil 0 0 0 0 nil nil nil (map) (map) 0 nil (map) 0 (sg/manifest-structs m0)
+                                   rseg nil (map) (map) (ss/corestate-decode-budget st) 0 nil nil
+                                   (ss/r2-ext-empty)))
+           (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
+                              (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
+                              (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
+                              (pr/MvInt (sg/manifest-cut-lsn m0)) (pr/MvInt (sg/manifest-durable-frontier m0)))))
+           (resp (pr/MvList (vec hdr (pr/MvBytes (sg/manifest-schema-fp m0))
+                               (pr/MvInt (sg/manifest-active-log-seq m0))
+                               (sc/structs-to-mv (sg/manifest-structs m0))
+                               (sc/segs-to-mv (sg/manifest-segs m0))
+                               (sc/logs-to-mv (sg/manifest-logs m0))))))
+      (ss/core-ok-out st1 resp)))
+
+  ;; Zero-copy fast path for single-slot OP-OPEN-SELECT (raw[26..65562) or raw[31..65567)): decodes the 64 KiB
+  ;; manifest directly in place via admn-decode-at without allocating a 64 KiB MvBytes slice (falls back on nil).
+  (def (fast-step-open-select r m) ((st (ss/CoreState r m)) (raw str) (budget i64))
+      -> (? (ss/StepOut (ss/CoreState r m)))
+    (let ((rlen (len raw)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT)))
+              (not (fx= rlen 65571))
+              (fx< budget 66560)
+              (not (string-eq-at raw 0 "ADMQ"))
+              (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
+              (not (fx= (bytes-u32-at raw 8) 65571))
+              (not (fx= (bytes-u32-at raw 12) (pr/OP-OPEN-SELECT)))
+              (not (fx= (char-code-at raw 16) 7))
+              (not (fx= (bytes-u32-at raw 17) 2))
+              (not (fx= (char-code-at raw 21) 6))
+              (not (fx= (bytes-u32-at raw 65567) (bytes-crc32c raw 0 65567))))
+        nil
+        (let ((n0 (bytes-u32-at raw 22)))
+          (cond
+            ((and (fx= n0 65536) (fx= (char-code-at raw 65562) 6) (fx= (bytes-u32-at raw 65563) 0))
+             (match (sg/admn-decode-at raw 26)
+               ((res/Ok m0) (finish-open-select st 0 m0))
+               ((res/Err _) nil)))
+            ((and (fx= n0 0) (fx= (char-code-at raw 26) 6) (fx= (bytes-u32-at raw 27) 65536))
+             (match (sg/admn-decode-at raw 31)
+               ((res/Ok m0) (finish-open-select st 1 m0))
+               ((res/Err _) nil)))
+            (t nil))))))
+
   ;; OP-OPEN-SELECT body: [slot0-bytes, slot1-bytes]. Bounded manifest selection only (section 6.10 S7).
   (def (handle-open-select r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (if (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT)))
@@ -119,26 +169,7 @@
               (match (rc/open-select s0 s1)
                 ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
                 ((res/Ok pick)
-                 (let* ((sl (sg/slotpick-slot pick))
-                        (m0 (sg/slotpick-manifest pick))
-                        (rseg (find-reg-seg-entry (sg/manifest-segs m0)))
-                        (st1 (ss/make-corestate (ss/corestate-profile st) 0 (ss/PHASE-OPEN-SELECTED) nil
-                                                (ss/corestate-live st) (ss/corestate-sync-rep st)
-                                                (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st)
-                                                0 0 sl m0 nil nil
-                                                nil 0 0 0 0 nil nil nil (map) (map) 0 nil (map) 0 (sg/manifest-structs m0)
-                                                rseg nil (map) (map) (ss/corestate-decode-budget st) 0 nil nil
-                                                (ss/r2-ext-empty)))
-                        (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
-                                           (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
-                                           (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
-                                           (pr/MvInt (sg/manifest-cut-lsn m0)) (pr/MvInt (sg/manifest-durable-frontier m0)))))
-                        (resp (pr/MvList (vec hdr (pr/MvBytes (sg/manifest-schema-fp m0))
-                                            (pr/MvInt (sg/manifest-active-log-seq m0))
-                                            (sc/structs-to-mv (sg/manifest-structs m0))
-                                            (sc/segs-to-mv (sg/manifest-segs m0))
-                                            (sc/logs-to-mv (sg/manifest-logs m0))))))
-                   (ss/core-ok-out st1 resp))))))))))
+                 (finish-open-select st (sg/slotpick-slot pick) (sg/slotpick-manifest pick))))))))))
 
   ;; Collect segment and log filenames listed in manifest m.
   (def- manifest-file-names ((segs (list sg/SegEntry)) (logs (list sg/LogEntry)) (acc (list str))) -> (list str)

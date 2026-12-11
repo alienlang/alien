@@ -7,42 +7,42 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Teal: AlienDB Mobile · Amber: SQLite3 FTS5</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Lower is better (per-row scaled us)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Match 1-2cp p50</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">3.50</tspan> vs <tspan font-weight="600" fill="#fbbf24">122.5 us</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">3.90</tspan> vs <tspan font-weight="600" fill="#fbbf24">108.9 us</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="95.5" width="10.1" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="95.5" width="12.7" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="132.5" font-size="14.5" font-weight="700" fill="#f0f6fc">Match 1-2cp p99</text>
-  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">22.1</tspan> vs <tspan font-weight="600" fill="#fbbf24">2677 us</tspan></text>
+  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">25.5</tspan> vs <tspan font-weight="600" fill="#fbbf24">331.2 us</tspan></text>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="139.0" width="4.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="139.0" width="27.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Match 3+cp p50</text>
-  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">2.29</tspan> vs <tspan font-weight="600" fill="#fbbf24">93.4 us</tspan></text>
+  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">2.54</tspan> vs <tspan font-weight="600" fill="#fbbf24">73.2 us</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="182.5" width="8.7" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="182.5" width="12.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="219.5" font-size="14.5" font-weight="700" fill="#f0f6fc">Match 3+cp p99</text>
-  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">33.1</tspan> vs <tspan font-weight="600" fill="#fbbf24">2490 us</tspan></text>
+  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">39.3</tspan> vs <tspan font-weight="600" fill="#fbbf24">275.2 us</tspan></text>
   <rect x="16.0" y="226.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="226.0" width="4.7" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="226.0" width="50.5" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="263.0" font-size="14.5" font-weight="700" fill="#f0f6fc">StaticRank p50</text>
-  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">1.07</tspan> vs <tspan font-weight="600" fill="#fbbf24">20115 us</tspan></text>
+  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">1.25</tspan> vs <tspan font-weight="600" fill="#fbbf24">13991 us</tspan></text>
   <rect x="16.0" y="269.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="269.5" width="4.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="306.5" font-size="14.5" font-weight="700" fill="#f0f6fc">StaticRank p99</text>
-  <text x="370.0" y="306.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">2.18</tspan> vs <tspan font-weight="600" fill="#fbbf24">40247 us</tspan></text>
+  <text x="370.0" y="306.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">2.33</tspan> vs <tspan font-weight="600" fill="#fbbf24">32349 us</tspan></text>
   <rect x="16.0" y="313.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="322.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="313.0" width="4.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="322.5" width="354.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <rect x="16.0" y="356.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="375.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Exact Parity · Match p99 121.2x faster</text>
-  <text x="193.0" y="393.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Static-Rank p50 18798.6x faster at 100k docs</text>
+  <text x="193.0" y="375.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Exact Parity · Match p99 13.0x faster</text>
+  <text x="193.0" y="393.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Static-Rank p50 11192.8x faster at 100k docs</text>
 </svg>
