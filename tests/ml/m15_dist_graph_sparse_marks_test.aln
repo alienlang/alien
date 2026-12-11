@@ -1,0 +1,434 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_dist_graph_sparse_marks_test.aln -- Sparse replay marks for graph-captured NCCL collectives
+;;;
+;;; Certifies DIST_GRAPH_MARKS <pg> <stride> (rt_dist_graph.h): only every stride-th captured collective of a CUDA
+;;; graph keeps its two event-record replay marks, while hangs stay bounded by launch-wait + group timeout.
+;;; Live on W = 8, 4 or 2 CUDA GPUs (prints [SKIP] and exits 0 with fewer than 2):
+;;;   1. Exact replays of a 20-collective chained f32 all-reduce graph for stride 1, 4, 8 and 16 (payload check of
+;;;      the effective stride, 3 replays each).
+;;;   2. Capture abort: a failed RPC mid-capture after 2 captured collectives makes every rank's CGRAPH_END fail
+;;;      together; the group stays healthy and the next stride-4 graph replays exactly.
+;;;   3. Graph collective microbench (161 x 1 KiB all-reduces + small GEMMs, decode-shaped) for stride 1, 8, 16.
+;;;   4. Hang bound (ALIEN_ML_NCCL_LAUNCH_WAIT_MS=1500, group timeout 3000 ms, stride 4): when the last rank is late
+;;;      inside a replay (extra GEMMs, sized from a timed warm GEMM to last >= launch-wait + timeout + 2.5 s, captured
+;;;      in front of collective `at` of the same collectives), the others fail with ERR_DIST_TIMEOUT no later than a
+;;;      stride-1 (fully marked) control of the same shape + launch-wait: an unmarked tail, unmarked collectives in
+;;;      front of a marked one, and an unmarked tail after a marked collective; groups are re-created between cases.
+;;;      Trailing compute longer than launch-wait + timeout after an unmarked tail replays without error.
+;;;   5. Refusal guard (ALIEN_ML_NCCL_LAUNCH_WAIT_MS=0): DIST_GRAPH_MARKS reports stride 1 and replays stay exact.
+;;;   active_handles == 0 on every rank of every role. --quick runs only section 1 (stride 1 and 4), for
+;;;   compute-sanitizer wrappers passed through --rt.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+
+;; Unwraps (ok . v) or fails with context label.
+(def- must ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Returns t when flag appears anywhere in argv.
+(def- cli-has ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Returns t if needle appears in hay.
+(def- str-has ((hay str) (needle str)) -> bool (not (fx< (string-find hay needle 0) 0)))
+
+;; Milliseconds elapsed since t0 (ns).
+(def- ms-since ((t0 i64)) -> f64 !io (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+
+;; Returns active_handles count from daemon INFO.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Sets this rank's mark stride on pg and returns the effective stride reported by the runtime.
+(def- set-stride! ((sess rt/RtSession) (pg i64) (stride i64)) -> i64 (!io !net !try)
+  (let* ((pl (str (must "marks" (rt/rt-rpc sess (cat "DIST_GRAPH_MARKS " (str pg) " " (str stride))))))
+         (i (string-find pl "mark_stride=" 0)))
+    (check! (cat "DIST_GRAPH_MARKS payload: " pl) (fx>= i 0))
+    (parse-i64 (s/trim (substring pl (fx+ i 12) (len pl))) -1)))
+
+;; Creates NCCL group pg over w ranks (timeout tmo ms) with graph capture negotiated.
+(def- make-group! ((sess rt/RtSession) (pg i64) (rank i64) (w i64) (port i64) (tmo i64)) -> bool (!io !net !try)
+  (must "init" (rt/rt-dist-init sess pg rank w "nccl" "127.0.0.1" port (cat "m15_sparse_" (str pg) "_" (str port)) tmo))
+  (must "enable" (rt/rt-rpc sess (cat "DIST_GRAPH_ENABLE " (str pg) " 1")))
+  ;; one-shot off: every captured all-reduce takes the NCCL path, the only one that carries replay marks
+  (must "oneshot off" (rt/rt-rpc sess (cat "DIST_ONESHOT " (str pg) " 0")))
+  (must "negotiate" (rt/rt-dist-barrier sess pg 1))
+  t)
+
+;; Captures k chained all-reduces alternating a -> b -> a ... on pg (seq base s0) into one graph, returning its id.
+(def- chain-graph! ((sess rt/RtSession) (pg i64) (a i64) (b i64) (k i64) (s0 i64)) -> i64 (!io !net !try)
+  (must "begin" (cg/cg-begin! sess))
+  (chain-cap! sess pg a b 0 k s0)
+  (must "end" (cg/cg-end! sess)))
+
+;; Capture loop of chain-graph!.
+(def- chain-cap! ((sess rt/RtSession) (pg i64) (a i64) (b i64) (i i64) (k i64) (s0 i64)) -> bool (!io !net !try)
+  (if (fx>= i k) t
+    (progn (if (fx= (fxmod i 2) 0)
+             (must "cap" (rt/rt-dist-allreduce-into sess pg (fx+ s0 i) "sum" a b))
+             (must "cap" (rt/rt-dist-allreduce-into sess pg (fx+ s0 i) "sum" b a)))
+           (chain-cap! sess pg a b (fx+ i 1) k s0))))
+
+;; Resets the chain buffers in place: a = (rank + 1) * 2^-10 (from src a0), b = 0 (from src z).
+(def- chain-reset! ((sess rt/RtSession) (a i64) (b i64) (a0 i64) (z i64)) -> bool (!io !net !try)
+  (must "reset a" (cg/cg-copy-into! sess a0 a))
+  (must "reset b" (cg/cg-copy-into! sess z b))
+  t)
+
+;; Allocates the 4 chain buffers (a, b, a0 = (rank + 1) * 2^-10, z = 0) of n f32 elements.
+(def- chain-bufs! ((sess rt/RtSession) (n i64) (rank i64)) -> (list i64) (!io !net !try)
+  (list (must "a" (rt/rt-fill sess "f32" n 0.0)) (must "b" (rt/rt-fill sess "f32" n 0.0))
+        (must "a0" (rt/rt-fill sess "f32" n (f64* (f64 (fx+ rank 1)) 0.0009765625)))
+        (must "z" (rt/rt-fill sess "f32" n 0.0))))
+
+;; Frees a list of handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+;; Exact value after k chained all-reduces of (rank + 1) * 2^-10 over w ranks: w (w + 1) / 2 * 2^-10 * w^(k-1).
+(def- chain-want ((w i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 1) (f64* acc (f64* (f64 (fx/ (fx* w (fx+ w 1)) 2)) 0.0009765625))
+    (chain-want w (fx- k 1) (f64* acc (f64 w)))))
+
+;; Checks the chain result buffer (b for odd k, a for even k) element 0 and n-1 equal want exactly.
+(def- chain-check! ((sess rt/RtSession) (h i64) (n i64) (want f64) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((v (must "dl" (rt/rt-download-f32 sess h))))
+    (check! (cat label ": exact chain sum " (str want) " (got " (str (at v 0)) ", " (str (at v (fx- n 1))) ")")
+            (and (f64< (f64abs (f64- (at v 0) want)) (f64* want 0.0000001))
+                 (f64< (f64abs (f64- (at v (fx- n 1)) want)) (f64* want 0.0000001))))))
+
+;; Section 1: exact 20-collective chained replays for one stride (3 replays, inputs reset before each).
+(def- stride-case! ((sess rt/RtSession) (rank i64) (w i64) (stride i64) (bufs (list i64)) (n i64) (k i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (nth 0 bufs)) (b (nth 1 bufs))
+         (eff (set-stride! sess 1 stride))
+         (_e (check! (cat "effective stride " (str eff) " == " (str stride)) (fx= eff stride)))
+         (_r (chain-reset! sess a b (nth 2 bufs) (nth 3 bufs)))
+         (g (chain-graph! sess 1 a b k (fx* 100 stride)))
+         (want (chain-want w k 1.0)))
+    (replay-check! sess g bufs n k want (cat "stride " (str stride)) 3)
+    (must "free" (cg/cg-free! sess g))
+    (if (fx= rank 0) (print-err (cat "  [PASS] stride " (str stride) ": " (str k) "-collective graph, 3 exact replays")) nil)
+    t))
+
+;; Resets the chain inputs, replays g once and checks the exact result, `left` times.
+(def- replay-check! ((sess rt/RtSession) (g i64) (bufs (list i64)) (n i64) (k i64) (want f64)
+                     (label str) (left i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx<= left 0) t
+    (let ((a (nth 0 bufs)) (b (nth 1 bufs)))
+      (chain-reset! sess a b (nth 2 bufs) (nth 3 bufs))
+      (must "run" (cg/cg-run! sess g t 1))
+      (chain-check! sess (if (fx= (fxmod k 2) 1) b a) n want label)
+      (replay-check! sess g bufs n k want label (fx- left 1)))))
+
+;; Section 2: a failed RPC mid-capture aborts the capture; every rank's CGRAPH_END then fails together and the group
+;; stays healthy (an exact stride-4 replay follows).
+(def- abort-case! ((sess rt/RtSession) (rank i64) (w i64) (bufs (list i64)) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (nth 0 bufs)) (b (nth 1 bufs))
+         (_s (set-stride! sess 1 4))
+         (_b (must "abort begin" (cg/cg-begin! sess)))
+         (_c (chain-cap! sess 1 a b 0 2 500))
+         (bad (rt/rt-rpc sess "COPY_INTO 987654321 987654320"))
+         (_bd (check! (cat "mid-capture invalid RPC fails: " (str bad)) (eq (car bad) 'err)))
+         (e (cg/cg-end! sess))
+         (_ed (check! (cat "CGRAPH_END after an aborted capture fails on every rank: " (str e)) (eq (car e) 'err)))
+         (_r (chain-reset! sess a b (nth 2 bufs) (nth 3 bufs)))
+         (g (chain-graph! sess 1 a b 6 520)))
+    (replay-check! sess g bufs n 6 (chain-want w 6 1.0) "after capture abort" 2)
+    (must "free" (cg/cg-free! sess g))
+    (if (fx= rank 0) (print-err "  [PASS] capture abort: CGRAPH_END fails together, group healthy, exact replay after") nil)
+    t))
+
+;; Captures n decode-shaped steps (small BF16 GEMM + latency-bound 1 KiB f32 NCCL all-reduce).
+(def- decode-cap! ((sess rt/RtSession) (x i64) (wgt i64) (y i64) (ar i64) (i i64) (n i64) (seq i64)) -> bool (!io !net !try)
+  (if (fx>= i n) t
+    (progn
+      (must "gemm" (xf/xf-gemm! sess x wgt y 1 8 1024 1024 nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+      (must "ar" (rt/rt-dist-allreduce-into sess 1 (fx+ seq i) "sum" ar ar))
+      (decode-cap! sess x wgt y ar (fx+ i 1) n seq))))
+
+;; Section 3: graph collective microbench for one stride: ms per replay of a 161-collective decode-shaped graph.
+(def- bench-stride! ((sess rt/RtSession) (stride i64) (bufs (list i64)) (seq i64)) -> f64 (!io !fs !net !try)
+  (let* ((_s (set-stride! sess 1 stride))
+         (_b (must "bench begin" (cg/cg-begin! sess)))
+         (_c (decode-cap! sess (nth 0 bufs) (nth 1 bufs) (nth 2 bufs) (nth 3 bufs) 0 161 seq))
+         (g (must "bench end" (cg/cg-end! sess)))
+         (_w (must "bench warm" (cg/cg-run! sess g t 3)))
+         (t0 (sys-time-ns))
+         (_r (must "bench run" (cg/cg-run! sess g t 20)))
+         (ms (f64/ (ms-since t0) 20.0)))
+    (must "bench free" (cg/cg-free! sess g))
+    ms))
+
+;; Section 3 driver: stride 1 vs 8 vs 16 (two interleaved rounds, best of each), printed on rank 0.
+(def- bench-section! ((sess rt/RtSession) (rank i64) (w i64)) -> bool (!io !fs !net !try)
+  (let* ((x (must "bx" (rt/rt-fill sess "bf16" (fx* 8 1024) 0.01)))
+         (wgt (must "bw" (rt/rt-fill sess "bf16" (fx* 1024 1024) 0.01)))
+         (y (must "by" (rt/rt-fill sess "bf16" (fx* 8 1024) 0.0)))
+         (ar (must "bar" (rt/rt-fill sess "f32" 256 0.0)))
+         (bufs (list x wgt y ar))
+         (s1a (bench-stride! sess 1 bufs 1000)) (s8a (bench-stride! sess 8 bufs 2000)) (s16a (bench-stride! sess 16 bufs 3000))
+         (s1b (bench-stride! sess 1 bufs 4000)) (s8b (bench-stride! sess 8 bufs 5000)) (s16b (bench-stride! sess 16 bufs 6000))
+         (s1 (if (f64< s1a s1b) s1a s1b)) (s8 (if (f64< s8a s8b) s8a s8b)) (s16 (if (f64< s16a s16b) s16a s16b)))
+    (rt/rt-free sess x) (rt/rt-free sess wgt) (rt/rt-free sess y) (rt/rt-free sess ar)
+    (if (fx= rank 0)
+      (print-err (cat "  [BENCH] W=" (str w) " 161 x 1 KiB graph all-reduces + GEMMs per replay: stride 1 = " (str s1)
+                      " ms, stride 8 = " (str s8) " ms, stride 16 = " (str s16) " ms (saved "
+                      (str (f64/ (f64* (f64- s1 s16) 1000.0) 161.0)) " us per collective at stride 16)"))
+      nil)
+    (check! (cat "stride 16 replay is not slower than stride 1 by more than 15% (" (str s16) " vs " (str s1) " ms)")
+            (f64< s16 (f64* s1 1.15)))))
+
+;; Rank role for sections 1-3 (and --quick section 1 only).
+(def- rank-main! ((rt-bin str) (rank i64) (w i64) (port i64) (quick bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((n 4096)
+         (sess (must "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_g (make-group! sess 1 rank w port 120000))
+         (bufs (chain-bufs! sess n rank)))
+    (stride-case! sess rank w 1 bufs n 20)
+    (stride-case! sess rank w 4 bufs n 20)
+    (if quick nil (progn (stride-case! sess rank w 8 bufs n 20)
+                         (stride-case! sess rank w 16 bufs n 20)
+                         (abort-case! sess rank w bufs n)
+                         (bench-section! sess rank w)))
+    (free-all! sess bufs)
+    (finish-rank! sess rank "rank role")))
+
+;; Destroys every group of the role, stops the session and checks active_handles == 0.
+(def- finish-rank! ((sess rt/RtSession) (rank i64) (label str)) -> i64 (!io !fs !net !exec !try)
+  (let ((ah (active-handles! sess)))
+    (must "destroy" (rt/rt-dist-destroy sess 1))
+    (rt/rt-stop sess)
+    (check! (cat label " rank " (str rank) " active_handles == 0 (got " (str ah) ")") (fx= ah 0))
+    0))
+
+;; Captures n batched 8192^3 BF16 GEMMs (A = B shared, 16 disjoint C slices, about 60 ms each) in front of the
+;; collectives: a late peer.
+(def- delay-cap! ((sess rt/RtSession) (big i64) (cbuf i64) (i i64) (n i64)) -> bool (!io !net !try)
+  (if (fx>= i n) t
+    (progn (must "delay gemm" (xf/xf-gemm! sess big big cbuf 16 8192 8192 8192 nil nil 8192 8192 8192 0 0 (fx* 8192 8192) 1.0 0.0))
+           (delay-cap! sess big cbuf (fx+ i 1) n))))
+
+;; Number of delay GEMMs that keeps the late rank busy for at least lw + tmo + 2500 ms on this GPU: times one warm
+;; eager GEMM (so the delay holds on any GPU generation), clamped to [4, 4000].
+(def- delay-count! ((sess rt/RtSession) (big i64) (cbuf i64) (lw i64) (tmo i64)) -> i64 (!io !net !try)
+  (let* ((_w (delay-cap! sess big cbuf 0 1))
+         (_s (must "delay warm sync" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (_g (delay-cap! sess big cbuf 0 2))
+         (_s2 (must "delay time sync" (rt/rt-sync sess)))
+         (per (f64/ (ms-since t0) 2.0))
+         (want (f64 (fx+ (fx+ lw tmo) 2500)))
+         (c (f64->int (f64+ (f64/ want (if (f64< per 0.01) 0.01 per)) 1.0))))
+    (cond ((fx< c 4) 4) ((fx> c 4000) 4000) (t c))))
+
+;; Section 4 helper: the last rank captures GEMMs worth at least lw + tmo + 2500 ms in front of collective `at` of the
+;; same k collectives (schedule records are identical, so the replay header verifies), i.e. it is a peer that is late
+;; inside the replay. The others must fail with ERR_DIST_TIMEOUT no later than the same-shape marked control plus
+;; launch-wait (+ slack), clocked through unmarked collectives; the late rank fails too. pg 1 is destroyed (after
+;; every stream drains) and the ranks line up on pg 0.
+(def- hang-case! ((sess rt/RtSession) (rank i64) (w i64) (a i64) (b i64) (k i64) (at i64) (lw i64) (tmo i64)
+                  (seq i64) (ctl f64) (label str)) -> f64 (!io !fs !net !try)
+  (let* ((last (fx= rank (fx- w 1)))
+         (big (if last (must "big" (rt/rt-fill sess "bf16" (fx* 8192 8192) 0.001)) 0))
+         (cbuf (if last (must "cbuf" (cg/cg-alloc! sess "bf16" (fx* 16 (fx* 8192 8192)))) 0))
+         (nd (if last (delay-count! sess big cbuf lw tmo) 0))
+         (_b (must "hang begin" (cg/cg-begin! sess)))
+         (_c0 (chain-cap! sess 1 a b 0 at 100))
+         (_d (if last (delay-cap! sess big cbuf 0 nd) t))
+         (_c (chain-cap! sess 1 a b at k 100))
+         (g (must "hang end" (cg/cg-end! sess)))
+         (_sy (must "hang pre-run sync" (rt/rt-dist-barrier sess 0 (fx* seq 10))))
+         (t0 (sys-time-ns))
+         (r (cg/cg-run! sess g t 1))
+         (ms (ms-since t0))
+         (_dr (rt/rt-rpc sess "DIST_GRAPH_DRAIN 25000")))
+    (must "hang free" (cg/cg-free! sess g))
+    (if (fx> big 0) (progn (rt/rt-free sess big) (rt/rt-free sess cbuf)) nil)
+    (if last
+      (check! (cat label ": late rank fails too: " (str r)) (eq (car r) 'err))
+      (check! (cat label ": survivor ERR_DIST_TIMEOUT in " (str ms) " ms (timeout " (str tmo) " ms; marked control "
+                   (str ctl) " ms + launch-wait " (str lw) " ms + 4000 ms slack): " (str r))
+              (and (eq (car r) 'err) (str-has (str r) "ERR_DIST_TIMEOUT") (f64> ms (f64 tmo))
+                   (or (f64< ctl 0.0) (f64< ms (f64+ ctl (f64 (fx+ lw 4000))))))))
+    (must "hang destroy" (rt/rt-dist-destroy sess 1))
+    (must "hang sync" (rt/rt-dist-barrier sess 0 (fx+ (fx* seq 10) 1)))
+    (if (fx= rank 0) (print-err (cat "  [PASS] hang bound, " label ": survivors ERR_DIST_TIMEOUT in " (str ms) " ms")) nil)
+    ms))
+
+;; Section 4 trailing-compute case: every rank captures 3 unmarked all-reduces (stride 4, so the graph ends with an
+;; unmarked tail) followed by GEMMs worth more than launch-wait + timeout. The replay must succeed: the sparse tail
+;; is closed by one event right after the last collective, so trailing compute is never clocked.
+(def- trailing-case! ((sess rt/RtSession) (rank i64) (a i64) (b i64) (lw i64) (tmo i64)) -> bool (!io !fs !net !try)
+  (let* ((big (must "big" (rt/rt-fill sess "bf16" (fx* 8192 8192) 0.001)))
+         (cbuf (must "cbuf" (cg/cg-alloc! sess "bf16" (fx* 16 (fx* 8192 8192)))))
+         (nd (delay-count! sess big cbuf lw tmo))
+         (_s (set-stride! sess 1 4))
+         (_b (must "trail begin" (cg/cg-begin! sess)))
+         (_c (chain-cap! sess 1 a b 0 3 40))
+         (_d (delay-cap! sess big cbuf 0 nd))
+         (g (must "trail end" (cg/cg-end! sess)))
+         (_sy (must "trail pre-run sync" (rt/rt-dist-barrier sess 0 80)))
+         (t0 (sys-time-ns))
+         (r (cg/cg-run! sess g t 1))
+         (ms (ms-since t0)))
+    (must "trail free" (cg/cg-free! sess g))
+    (rt/rt-free sess big)
+    (rt/rt-free sess cbuf)
+    (check! (cat "trailing compute after an unmarked tail is not clocked: replay of " (str ms) " ms (> launch-wait + "
+                 "timeout = " (str (fx+ lw tmo)) " ms) succeeds: " (str r))
+            (and (eq (car r) 'ok) (f64> ms (f64 (fx+ lw tmo)))))
+    (if (fx= rank 0) (print-err (cat "  [PASS] trailing compute after an unmarked tail: " (str ms) " ms replay, not clocked")) nil)
+    t))
+
+;; Section 4 role (spawned with ALIEN_ML_NCCL_LAUNCH_WAIT_MS=1500): stride-4 hang bounds for an unmarked tail
+;; (3 collectives, none marked) and for unmarked collectives in front of a marked one (5 collectives, index 3 marked).
+(def- hang-main! ((rt-bin str) (rank i64) (w i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((lw 1500) (tmo 3000) (n 4096)
+         (sess (must "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_d0 (must "pg0" (rt/rt-dist-init sess 0 rank w "nccl" "127.0.0.1" port "m15_sparse_sync" 60000)))
+         (_s0 (must "pg0 sync" (rt/rt-dist-barrier sess 0 1)))
+         (a (must "a" (rt/rt-fill sess "f32" n 1.0)))
+         (b (must "b" (rt/rt-fill sess "f32" n 0.0))))
+    (make-group! sess 1 rank w (fx+ port 1) tmo)
+    ;; Each sparse case is compared with a fully marked control of the same collective count (an abort drains every
+    ;; queued NCCL kernel of the replay, which dominates the return time on slow interconnects).
+    (let ((ctl3 (hang-case! sess rank w a b 3 0 lw tmo 2 -1.0 "marked control (stride 1, 3 collectives)")))
+      (make-group! sess 1 rank w (fx+ port 2) tmo)
+      (check! "stride 4 accepted with launch-wait 1500 ms" (fx= (set-stride! sess 1 4) 4))
+      (hang-case! sess rank w a b 3 0 lw tmo 3 ctl3 "unmarked tail (stride 4, 3 collectives)"))
+    (make-group! sess 1 rank w (fx+ port 3) tmo)
+    (let ((ctl5 (hang-case! sess rank w a b 5 0 lw tmo 4 -1.0 "marked control (stride 1, 5 collectives)")))
+      (make-group! sess 1 rank w (fx+ port 4) tmo)
+      (set-stride! sess 1 4)
+      (hang-case! sess rank w a b 5 0 lw tmo 5 ctl5 "unmarked before marked (stride 4, 5 collectives)"))
+    ;; Late after the marked collective 3 of 6: the stall sits in the unmarked tail {4, 5}, clocked from the
+    ;; completion of collective 3.
+    (make-group! sess 1 rank w (fx+ port 5) tmo)
+    (let ((ctl6 (hang-case! sess rank w a b 6 4 lw tmo 6 -1.0 "marked control (stride 1, late at 4 of 6)")))
+      (make-group! sess 1 rank w (fx+ port 6) tmo)
+      (set-stride! sess 1 4)
+      (hang-case! sess rank w a b 6 4 lw tmo 7 ctl6 "unmarked tail after marked 3 (stride 4, late at 4 of 6)"))
+    ;; Last, on a fresh group: its stride-4 setting must not leak into a marked control.
+    (make-group! sess 1 rank w (fx+ port 7) tmo)
+    (trailing-case! sess rank a b lw tmo)
+    (rt/rt-free sess a)
+    (rt/rt-free sess b)
+    (let ((ah (active-handles! sess)))
+      (must "destroy pg0" (rt/rt-dist-destroy sess 0))
+      (rt/rt-stop sess)
+      (check! (cat "hang role rank " (str rank) " active_handles == 0 (got " (str ah) ")") (fx= ah 0))
+      0)))
+
+;; Section 5 role (spawned with ALIEN_ML_NCCL_LAUNCH_WAIT_MS=0): sparse marks are refused and replays stay exact.
+(def- refuse-main! ((rt-bin str) (rank i64) (w i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((n 4096)
+         (sess (must "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_g (make-group! sess 1 rank w port 120000))
+         (eff (set-stride! sess 1 8))
+         (bufs (chain-bufs! sess n rank))
+         (a (nth 0 bufs)) (b (nth 1 bufs)))
+    (check! (cat "ALIEN_ML_NCCL_LAUNCH_WAIT_MS=0 refuses sparse marks (effective stride " (str eff) ")") (fx= eff 1))
+    (chain-reset! sess a b (nth 2 bufs) (nth 3 bufs))
+    (let ((g (chain-graph! sess 1 a b 7 700)))
+      (replay-check! sess g bufs n 7 (chain-want w 7 1.0) "refusal guard" 2)
+      (must "free" (cg/cg-free! sess g)))
+    (if (fx= rank 0) (print-err "  [PASS] launch-wait 0: DIST_GRAPH_MARKS refused (stride 1), exact replays") nil)
+    (free-all! sess bufs)
+    (finish-rank! sess rank "refusal role")))
+
+;; Spawns one process per rank running role with the given extra argv.
+(def- spawn-role! ((self str) (role str) (rt-bin str) (w i64) (port i64) (extra (list str)) (r i64) (acc (list i64)))
+  -> (list i64) (!exec)
+  (if (fx>= r w) (reverse acc)
+    (spawn-role! self role rt-bin w port extra (fx+ r 1)
+                 (cons (proc-spawn (append (list self "--call" "xa-cli-main" "--" "--role" role "--rt" rt-bin
+                                                 "--rank" (str r) "--world" (str w) "--port" (str port)) extra)) acc))))
+
+;; Waits for every rank first (so a failing rank never orphans the others' daemons), then checks each exited 0.
+(def- wait-ranks! ((pids (list i64)) (r i64) (label str)) -> bool (!io !exec !try)
+  (check-rcs! (wait-all pids nil) r label))
+
+;; Collects the exit codes of all pids in order.
+(def- wait-all ((pids (list i64)) (acc (list i64))) -> (list i64) !exec
+  (if (null pids) (reverse acc) (wait-all (cdr pids) (cons (proc-wait (car pids)) acc))))
+
+;; Checks every collected exit code is 0.
+(def- check-rcs! ((rcs (list i64)) (r i64) (label str)) -> bool (!io !try)
+  (if (null rcs) t
+    (progn (check! (cat label " rank " (str r) " exited 0 (rc " (str (car rcs)) ")") (fx= (car rcs) 0))
+           (check-rcs! (cdr rcs) (fx+ r 1) label))))
+
+;; Runs a group role in a child coordinator with one environment override, capturing its output in a file (so a
+;; daemon outliving a failed rank never holds a pipe open) under a 300 s wall bound, then prints and checks it.
+(def- env-role! ((self str) (role str) (rt-bin str) (w i64) (port i64) (lw str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((logp (s/trim (str (at (sh/exec-cmd (list "mktemp") nil) 1))))
+         (r (sh/exec-in-dir "." (list (cons "ALIEN_ML_NCCL_LAUNCH_WAIT_MS" lw))
+                            (list "timeout" "-k" "10" "300" "sh" "-c"
+                                  "exec \"$0\" --call xa-cli-main -- --role \"$1\" --rt \"$2\" --world \"$3\" --port \"$4\" >\"$5\" 2>&1"
+                                  self (cat role "-coord") rt-bin (str w) (str port) logp) ""))
+         (txt (read-file logp)))
+    (sh/exec-cmd (list "rm" "-f" logp) nil)
+    (if (fx> (len txt) 0) (print-err (s/rstrip-nl txt)) nil)
+    (check! (cat role " role (ALIEN_ML_NCCL_LAUNCH_WAIT_MS=" lw ") exited 0") (fx= (at r 0) 0))))
+
+;; Returns the largest world in {8, 4, 2} whose highest device index starts a CUDA session, else 0.
+(def- detect-world! ((rt-bin str) (cands (list i64))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (null cands) 0
+    (let ((r (rt/rt-start-device rt-bin "cuda" (fx- (car cands) 1))))
+      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (car cands)) (detect-world! rt-bin (cdr cands))))))
+
+;; Entrypoint: coordinator (detects GPUs, runs the rank, hang and refusal roles) or one of the role processes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (self (car (sys-argv)))
+         (role (cli-get args "--role" "coord"))
+         (rt-flag (cli-get args "--rt" ""))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
+                       ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                       (t (str (must "build" (rt/rt-build-daemon "." nil))))))
+         (rank (parse-i64 (cli-get args "--rank" "0") 0))
+         (w (parse-i64 (cli-get args "--world" "0") 0))
+         (port (parse-i64 (cli-get args "--port" "29911") 29911))
+         (quick (cli-has args "--quick")))
+    (cond
+      ((equal role "rank") (rank-main! rt-bin rank w port quick))
+      ((equal role "hang") (hang-main! rt-bin rank w port))
+      ((equal role "refuse") (refuse-main! rt-bin rank w port))
+      ((equal role "hang-coord") (progn (wait-ranks! (spawn-role! self "hang" rt-bin w port nil 0 nil) 0 "hang") 0))
+      ((equal role "refuse-coord") (progn (wait-ranks! (spawn-role! self "refuse" rt-bin w port nil 0 nil) 0 "refusal") 0))
+      (t
+       (let ((wd (if (fx> w 0) w (detect-world! rt-bin (list 8 4 2)))))
+         (if (fx< wd 2)
+           (progn (tk/skip-suite! "m15_dist_graph_sparse_marks_test" "fewer than 2 CUDA GPUs") 0)
+           (progn
+             (print-err (cat "  sparse replay marks live on W=" (str wd) (if quick " (quick)" "")))
+             (wait-ranks! (spawn-role! self "rank" rt-bin wd port (if quick (list "--quick") nil) 0 nil) 0 "rank")
+             (if quick nil
+               (progn (env-role! self "hang" rt-bin wd (fx+ port 10) "1500")
+                      (env-role! self "refuse" rt-bin wd (fx+ port 20) "0")))
+             (print (cat "[PASS] m15_dist_graph_sparse_marks_test (W=" (str wd) ")"))
+             0)))))))
