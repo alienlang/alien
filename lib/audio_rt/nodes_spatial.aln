@@ -476,10 +476,10 @@
           (ev/VF (fe/f32-of-bits (PI-F32-BITS)))
           (ev/VF (fe/f32-round -1.5707963267948966))))
 
-  ;; `KConst` regions for `NPitchShift` (`pv_win_syn` folded into `1/1536` IFFT scale; `pv_omega` computed inline).
+  ;; `KConst` regions for `NPitchShift` (compact 1024-pt FFT quarter-wave, Hann window, nominal advance).
   (def pv-const-regions () -> (list ir/Region)
     (append
-      (nfft/fft-const-regions "pv" 1024)
+      (nfft/fft-compact-const-regions "pv" 1024)
       (list
         (ir/make-region "pv_win" (ir/EF32) 1024 16 (ir/KConst) "")
         (ir/make-region "pv_nom_adv" (ir/EF32) 4 16 (ir/KConst) ""))))
@@ -487,7 +487,7 @@
   ;; `ConstInit` payloads for `NPitchShift`.
   (def pv-const-inits () -> (list sc/ConstInit)
     (append
-      (nfft/fft-const-inits "pv" 1024)
+      (nfft/fft-compact-const-inits "pv" 1024)
       (list
         (sc/make-constinit "pv_win" (pv-hann-vals 0 1.0 nil))
         (sc/make-constinit "pv_nom_adv" (pv-nom-adv-vals)))))
@@ -502,16 +502,18 @@
         (ir/make-region (cat "prev_phi_" s) (ir/EF32) 513 16 (ir/KState) "pv")
         (ir/make-region (cat "prev_mv_" s) (ir/EI32) 513 16 (ir/KState) "pv"))))
 
-  ;; All persistent `KState` regions for `NPitchShift` (zero dead `prev_peak_of` array!).
+  ;; All persistent `KState` regions for `NPitchShift` (including unpacked `pv_{perm,tw}` populated once on frame 0).
   (def pv-state-regions ((chans i64)) -> (list ir/Region)
     (append
-      (pv-chan-state-regions 0)
+      (nfft/fft-compact-state-regions "pv" 1024 "pv")
       (append
-        (if (fx= chans 2) (pv-chan-state-regions 1) nil)
-        (list
-          (ir/make-region "prev_rot" (ir/EF32) 513 16 (ir/KState) "pv")
-          (ir/make-region "prev_rv" (ir/EI32) 513 16 (ir/KState) "pv")
-          (ir/make-region "pv_ctrl" (ir/EI32) 8 16 (ir/KState) "pv")))))
+        (pv-chan-state-regions 0)
+        (append
+          (if (fx= chans 2) (pv-chan-state-regions 1) nil)
+          (list
+            (ir/make-region "prev_rot" (ir/EF32) 513 16 (ir/KState) "pv")
+            (ir/make-region "prev_rv" (ir/EI32) 513 16 (ir/KState) "pv")
+            (ir/make-region "pv_ctrl" (ir/EI32) 8 16 (ir/KState) "pv"))))))
 
   ;; Per-channel `KScratch` regions for channel `c` of `NPitchShift` (`516` half-spectrum for stereo 2-in-1 FFT).
   (def- pv-chan-scratch-regions ((c i64) (spec-n i64)) -> (list ir/Region)
@@ -1195,6 +1197,10 @@
                                   (append (pv-state-regions chans) (pv-scratch-regions chans)))))
               (blk-head
                 (list
+                  (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "pv_ctrl" (ir/IConst 3)) (ir/XInt i32 0))
+                    (append (nfft/emit-unpack-fft-qcos "pv" 1024)
+                            (list (ir/SStore i32 "pv_ctrl" (ir/IConst 3) (ir/XInt i32 1))))
+                    nil)
                   (ir/SLet "pv_rat" f32 (clamp-f (ir/XLoad f32 "g_params" (ir/IConst 0)) 0.5 2.0 1.0))
                   (ir/SLet "pv_rm1" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "pv_rat") (kf32 1.0)))
                   (ir/SLet "pv_is_uni" (ir/TMask)

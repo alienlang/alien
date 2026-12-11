@@ -8,7 +8,7 @@
   (export
     Scr make-scr scr-i0 scr-i1 scr-i2 scr-l0 scr-l1 scr-f0 scr-f1 scr-d0 scr-d1 scr-v0 scr-v1
     Pool make-pool pool-next pool-types pool-scr pool-env pool-ins pool-outs pool-dcur pool-dwr pool-si
-    pool-new pool-alloc pool-free pool-bind pool-lookup pool-finish-locals
+    pool-new pool-alloc pool-free pool-bind pool-lookup pool-finish-locals emit-pool-const-init!
     ir-ty-to-wt proven-align
     emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-hoist-stmts-with-env
     emit-inlined-body-with-env emit-inlined-body-with-env-nn emit-inlined-body-with-env-dcur emit-inlined-step)
@@ -16,12 +16,16 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
+  (import audio_rt.emit_common :as ec)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_layout :as wl)
 
   ;; Fixed per-function scratch locals (only ever touched after all subexpressions finish onto the operand stack).
   (struct Scr (i0 i64) (i1 i64) (i2 i64) (l0 i64) (l1 i64) (f0 i64) (f1 i64) (d0 i64) (d1 i64) (v0 i64) (v1 i64))
+
+  ;; Pinned immutable constant locals (`zf=0.0f`, `zv=v128(0)` zero-initialized by Wasm; others initialized once at entry).
+  (struct ConstLocs (zf i64) (zv i64) (f1 i64) (fh i64) (fm i64) (slo i64) (ssp i64))
 
   ;; Local allocation pool and lexical scope while building one leaf Wasm function body.
   ;; `freep`: typed local free-lists (`wt -> (list idx)`) for scoped & last-use local recycling.
@@ -30,13 +34,14 @@
     (next i64) (types (list i64)) (scr Scr) (env (list (pair str i64)))
     (ins (list i64)) (outs (list i64))
     (dcur (list (pair str i64))) (dwr (list (pair str i64))) (si i64)
-    (nonneg (list str)) (freep (map i64 (list i64))) (nn-f32 (list str)))
+    (nonneg (list str)) (freep (map i64 (list i64))) (nn-f32 (list str)) (clocs ConstLocs))
 
   (type Pool PoolRec)
+  (def- no-clocs () -> ConstLocs (make-ConstLocs -1 -1 -1 -1 -1 -1 -1))
   (def make-pool ((next i64) (types (list i64)) (scr Scr) (env (list (pair str i64)))
                   (ins (list i64)) (outs (list i64))
                   (dcur (list (pair str i64))) (dwr (list (pair str i64))) (si i64)) -> Pool
-    (make-PoolRec next types scr env ins outs dcur dwr si nil (map) nil))
+    (make-PoolRec next types scr env ins outs dcur dwr si nil (map) nil (no-clocs)))
   (def pool-next ((pl Pool)) -> i64 (PoolRec-next pl))
   (def pool-types ((pl Pool)) -> (list i64) (PoolRec-types pl))
   (def pool-scr ((pl Pool)) -> Scr (PoolRec-scr pl))
@@ -63,16 +68,48 @@
       ((ir/TMask) (we/WT-I32))
       (_ (we/WT-V128))))
 
-  ;; Create a fresh local pool starting right after `n-params` parameter locals, pre-allocating 11 scratch locals.
+  ;; Create a fresh local pool starting right after `n-params` parameter locals, pre-allocating 11 scratch locals
+  ;; plus 7 pinned immutable constant locals (`0.0f`, `v128(0)`, `1.0f`, `0.5f`, `FLT_MAX`, `0x0D800000`, `0x72000000`).
   (def pool-new ((n-params i64)) -> Pool
     (let* ((i0 n-params) (i1 (fx+ i0 1)) (i2 (fx+ i0 2))
            (l0 (fx+ i0 3)) (l1 (fx+ i0 4))
            (f0 (fx+ i0 5)) (f1 (fx+ i0 6))
            (d0 (fx+ i0 7)) (d1 (fx+ i0 8))
            (v0 (fx+ i0 9)) (v1 (fx+ i0 10))
+           (czf (fx+ i0 11)) (czv (fx+ i0 12))
+           (cf1 (fx+ i0 13)) (cfh (fx+ i0 14)) (cfm (fx+ i0 15))
+           (cslo (fx+ i0 16)) (cssp (fx+ i0 17))
            (ts (reverse (list (we/WT-I32) (we/WT-I32) (we/WT-I32) (we/WT-I64) (we/WT-I64)
-                              (we/WT-F32) (we/WT-F32) (we/WT-F64) (we/WT-F64) (we/WT-V128) (we/WT-V128)))))
-      (make-pool (fx+ n-params 11) ts (make-scr i0 i1 i2 l0 l1 f0 f1 d0 d1 v0 v1) nil nil nil nil nil 0)))
+                              (we/WT-F32) (we/WT-F32) (we/WT-F64) (we/WT-F64) (we/WT-V128) (we/WT-V128)
+                              (we/WT-F32) (we/WT-V128)
+                              (we/WT-F32) (we/WT-F32) (we/WT-F32) (we/WT-I32) (we/WT-I32)))))
+      (make-PoolRec (fx+ n-params 18) ts (make-scr i0 i1 i2 l0 l1 f0 f1 d0 d1 v0 v1)
+                    nil nil nil nil nil 0 nil (map) nil
+                    (make-ConstLocs czf czv cf1 cfh cfm cslo cssp))))
+
+  ;; Initialize non-zero pinned constant locals once at function entry (`zf` and `zv` are Wasm zero-initialized).
+  (def emit-pool-const-init! ((sb !strbuf) (pl Pool)) -> !strbuf
+    (let ((cl (PoolRec-clocs pl)))
+      (if (fx< (ConstLocs-f1 cl) 0) sb
+        (we/sb-lset! (we/sb-i32-c!
+          (we/sb-lset! (we/sb-i32-c!
+            (we/sb-lset! (we/sb-f32-c!
+              (we/sb-lset! (we/sb-f32-c!
+                (we/sb-lset! (we/sb-f32-c! sb 1065353216) (ConstLocs-f1 cl))
+                1056964608) (ConstLocs-fh cl))
+              (F32-MAX-BITS)) (ConstLocs-fm cl))
+            226492416) (ConstLocs-slo cl))
+          1912602624) (ConstLocs-ssp cl)))))
+
+  ;; Emit compact `f32` constant (2-byte `local.get` for pinned `0.0f`/`1.0f`/`0.5f`/`FLT_MAX`, else 5-byte `f32.const`).
+  (def- emit-f32-c! ((sb !strbuf) (pl Pool) (bits i64)) -> !strbuf
+    (let ((cl (PoolRec-clocs pl)))
+      (cond
+        ((and (fx= bits 0) (fx>= (ConstLocs-zf cl) 0)) (we/sb-lget! sb (ConstLocs-zf cl)))
+        ((and (fx= bits 1065353216) (fx>= (ConstLocs-f1 cl) 0)) (we/sb-lget! sb (ConstLocs-f1 cl)))
+        ((and (fx= bits 1056964608) (fx>= (ConstLocs-fh cl) 0)) (we/sb-lget! sb (ConstLocs-fh cl)))
+        ((and (fx= bits (F32-MAX-BITS)) (fx>= (ConstLocs-fm cl) 0)) (we/sb-lget! sb (ConstLocs-fm cl)))
+        (t (we/sb-f32-c! sb bits)))))
 
   ;; Allocate one local of WebAssembly value type `wt` (reusing a freed slot when available).
   (def pool-alloc ((pl Pool) (wt i64)) -> (pair i64 Pool)
@@ -81,18 +118,21 @@
         (cons (car fl)
               (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
                             (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                            (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cdr fl)) (PoolRec-nn-f32 pl)))
+                            (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cdr fl))
+                            (PoolRec-nn-f32 pl) (PoolRec-clocs pl)))
         (let ((idx (pool-next pl)))
           (cons idx (make-PoolRec (fx+ idx 1) (cons wt (pool-types pl)) (pool-scr pl) (pool-env pl)
                                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                                  (PoolRec-nonneg pl) (PoolRec-freep pl) (PoolRec-nn-f32 pl)))))))
+                                  (PoolRec-nonneg pl) (PoolRec-freep pl)
+                                  (PoolRec-nn-f32 pl) (PoolRec-clocs pl)))))))
 
   ;; Return local `idx` of type `wt` to `pl`'s free-list for reuse in later blocks/statements.
   (def pool-free ((pl Pool) (wt i64) (idx i64)) -> Pool
     (let ((fl (or (map-get (PoolRec-freep pl) wt) nil)))
       (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
                     (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                    (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cons idx fl)) (PoolRec-nn-f32 pl))))
+                    (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cons idx fl))
+                    (PoolRec-nn-f32 pl) (PoolRec-clocs pl))))
 
   ;; Release a list of `(pair wt idx)` locals back onto `pl`'s free-lists.
   (def- pool-free-pairs ((pl Pool) (xs (list (pair i64 i64)))) -> Pool
@@ -102,37 +142,29 @@
   (def pool-bind ((pl Pool) (name str) (idx i64)) -> Pool
     (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (remove-str (PoolRec-nonneg pl) name nil) (PoolRec-freep pl) (PoolRec-nn-f32 pl)))
+                  (remove-str (PoolRec-nonneg pl) name nil) (PoolRec-freep pl)
+                  (PoolRec-nn-f32 pl) (PoolRec-clocs pl)))
 
   ;; Bind non-negative `SFor`/`SLoopExit` loop counter `name` to local index `idx` in `pl`.
   (def- pool-bind-nonneg ((pl Pool) (name str) (idx i64)) -> Pool
     (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (cons name (PoolRec-nonneg pl)) (PoolRec-freep pl) (PoolRec-nn-f32 pl)))
+                  (cons name (PoolRec-nonneg pl)) (PoolRec-freep pl)
+                  (PoolRec-nn-f32 pl) (PoolRec-clocs pl)))
 
   ;; Update straight-line non-NaN scalar `TF32` variable list `nn` on `pl`.
   (def- pool-with-nn ((pl Pool) (nn (list str))) -> Pool
     (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (PoolRec-nonneg pl) (PoolRec-freep pl) nn))
+                  (PoolRec-nonneg pl) (PoolRec-freep pl) nn (PoolRec-clocs pl)))
 
-  ;; Exact canonical binary32 quiet NaN bit pattern (0x7FC00000).
-  (def- F32-QNAN-BITS () -> i64 (fe/f32-bits (fe/nan-c)))
-
-  ;; Exact canonical binary64 quiet NaN bit pattern (0x7FF8000000000000).
-  (def- F64-QNAN-BITS () -> int (fe/f64-bits-u (fe/nan-c)))
-
-  ;; Exact binary32 flush threshold 2^-100 = (127 - 100) << 23 = 0x0D800000.
-  (def- F32-FLUSH-BITS () -> i64 (fxshl 27 23))
-
-  ;; Exact binary64 flush threshold 2^-100 = (1023 - 100) * 2^52 = 0x39B0000000000000.
-  (def- F64-FLUSH-BITS () -> int (* 923 4503599627370496))
-
-  ;; Exact maximum finite binary32 bit pattern (FLT_MAX = 0x7F7FFFFF).
-  (def- F32-MAX-BITS () -> i64 (fe/f32-bits (fe/f32-max)))
-
-  ;; Exact maximum finite binary64 bit pattern (DBL_MAX = 0x7FEFFFFFFFFFFFFF).
-  (def- F64-MAX-BITS () -> int (fe/f64-bits-u (fe/f64-max)))
+  ;; Shared IEEE-754 sentinel bit constants from `audio_rt.emit_common`.
+  (def- F32-QNAN-BITS () -> i64 (ec/F32-QNAN-BITS))
+  (def- F64-QNAN-BITS () -> int (ec/F64-QNAN-BITS))
+  (def- F32-FLUSH-BITS () -> i64 (ec/F32-FLUSH-BITS))
+  (def- F64-FLUSH-BITS () -> int (ec/F64-FLUSH-BITS))
+  (def- F32-MAX-BITS () -> i64 (ec/F32-MAX-BITS))
+  (def- F64-MAX-BITS () -> int (ec/F64-MAX-BITS))
 
   ;; Lookup lexical IR variable `name` in `pl`, raising on an unbound variable.
   (def pool-lookup ((pl Pool) (name str)) -> i64
@@ -181,19 +213,17 @@
            (ia (iexpr-byte-align idx eb)))
       (log2-pow2 (imin nat (imin ba ia)))))
 
-  ;; Clean two-step signed 32-bit clamp: pops `x` into `tmp`, pushes `clamp(x, lo, hi)`.
+  ;; Clean two-step signed 32-bit clamp: pops `x` into `tmp`, pushes `clamp(x, lo, hi)` via `local.tee`.
   (def emit-clamp-i32! ((sb !strbuf) (tmp i64) (lo int) (hi int)) -> !strbuf
-    (let* (((sb1 !strbuf) (we/sb-lset! sb tmp))
-           ;; x = (x < lo) ? lo : x
+    (let* (((sb1 !strbuf) (we/sb-ltee! sb tmp))
+           ;; x = (x >= lo) ? x : lo
            ((sb2 !strbuf) (we/sb-i32-c! sb1 lo))
-           ((sb3 !strbuf) (we/sb-lget! sb2 tmp))
-           ((sb4 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb3 tmp) lo) (we/OP-I32-LT-S)))
-           ((sb5 !strbuf) (we/sb-lset! (we/sb-select! sb4) tmp))
-           ;; res = (x > hi) ? hi : x
-           ((sb6 !strbuf) (we/sb-i32-c! sb5 hi))
-           ((sb7 !strbuf) (we/sb-lget! sb6 tmp))
-           ((sb8 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb7 tmp) hi) (we/OP-I32-GT-S))))
-      (we/sb-select! sb8)))
+           ((sb3 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb2 tmp) lo) (we/OP-I32-GE-S)))
+           ((sb4 !strbuf) (we/sb-ltee! (we/sb-select! sb3) tmp))
+           ;; res = (x <= hi) ? x : hi
+           ((sb5 !strbuf) (we/sb-i32-c! sb4 hi))
+           ((sb6 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb5 tmp) hi) (we/OP-I32-LE-S))))
+      (we/sb-select! sb6)))
 
   ;; Return shift `k` (`1..10`) when `c == 2^k`, else `-1`.
   (def- pow2-sh ((c int)) -> i64
@@ -329,8 +359,11 @@
         ((ir/TF32x4)
          (let ((va (scr-v0 sc)))
            (we/sb-simd!
-             (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-v128-c-u32x4! (we/sb-ltee! sb va) q32 q32 q32 q32) va) va)
-                          (we/SIMD-F32X4-EQ))
+             (we/sb-simd!
+               (we/sb-lget! (we/sb-lget!
+                              (we/sb-simd! (we/sb-i32-c! (we/sb-ltee! sb va) q32) (we/SIMD-I32X4-SPLAT))
+                              va) va)
+               (we/SIMD-F32X4-EQ))
              (we/SIMD-V128-BITSELECT))))
         ((ir/TF64x2)
          (let ((va (scr-v0 sc)))
@@ -343,49 +376,37 @@
   ;; Emit fused `FFlush(XGuard(x, 0.0f))` in 4 single-cycle ops (`((|x|_bits - 0x0D800000) <_u 0x72000000) ? x : 0`),
   ;; 0-ULP bit-exact on all 2^32 binary32 values (including -0.0, subnormals, +-Inf, and NaN).
   (def- emit-safe-f32! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
-    (let ((sc (pool-scr pl))
-          (lo 226492416)    ; 0x0D800000 (2^-100)
-          (span 1912602624)) ; 0x72000000 (0x7F800000 - 0x0D800000)
+    (let* ((sc (pool-scr pl))
+           (cl (PoolRec-clocs pl))
+           (l-lo (ConstLocs-slo cl))
+           (l-sp (ConstLocs-ssp cl))
+           (lo 226492416)    ; 0x0D800000 (2^-100)
+           (span 1912602624)) ; 0x72000000 (0x7F800000 - 0x0D800000)
       (match ty
         ((ir/TF32)
-         (let ((ta (scr-f0 sc)))
-           (we/sb-select!
-             (we/sb-op!
-               (we/sb-i32-c!
-                 (we/sb-op!
-                   (we/sb-i32-c!
-                     (we/sb-op!
-                       (we/sb-i32-c!
-                         (we/sb-op! (we/sb-lget! (we/sb-f32-c! (we/sb-ltee! sb ta) 0) ta) (we/OP-I32-REINT-F32))
-                         2147483647)
-                       (we/OP-I32-AND))
-                     lo)
-                   (we/OP-I32-SUB))
-                 span)
-               (we/OP-I32-LT-U)))))
+         (let* ((ta (scr-f0 sc))
+                ((s1 !strbuf) (we/sb-op! (we/sb-op! (we/sb-lget! (emit-f32-c! (we/sb-ltee! sb ta) pl 0) ta)
+                                                    (we/OP-F32-ABS))
+                                         (we/OP-I32-REINT-F32)))
+                ((s2 !strbuf) (we/sb-op! (if (fx>= l-lo 0) (we/sb-lget! s1 l-lo) (we/sb-i32-c! s1 lo)) (we/OP-I32-SUB)))
+                ((s3 !strbuf) (we/sb-op! (if (fx>= l-sp 0) (we/sb-lget! s2 l-sp) (we/sb-i32-c! s2 span)) (we/OP-I32-LT-U))))
+           (we/sb-select! s3)))
         ((ir/TF32x4)
-         ;; Compact `i32.const + i32x4.splat` (12 B vs 36 B for two `v128.const`s; V8 constant-folds identically).
-         (let ((va (scr-v0 sc)))
-           (we/sb-simd!
-             (we/sb-simd!
-               (we/sb-simd!
-                 (we/sb-i32-c!
-                   (we/sb-simd!
-                     (we/sb-simd!
-                       (we/sb-i32-c!
-                         (we/sb-simd! (we/sb-lget! (we/sb-ltee! sb va) va) (we/SIMD-F32X4-ABS))
-                         lo)
-                       (we/SIMD-I32X4-SPLAT))
-                     (we/SIMD-I32X4-SUB))
-                   span)
-                 (we/SIMD-I32X4-SPLAT))
-               (we/SIMD-I32X4-LT-U))
-             (we/SIMD-V128-AND))))
+         (let* ((va (scr-v0 sc))
+                ((s1 !strbuf) (we/sb-simd! (we/sb-lget! (we/sb-ltee! sb va) va) (we/SIMD-F32X4-ABS)))
+                ((s2 !strbuf) (we/sb-simd! (we/sb-simd! (if (fx>= l-lo 0) (we/sb-lget! s1 l-lo) (we/sb-i32-c! s1 lo))
+                                                        (we/SIMD-I32X4-SPLAT))
+                                           (we/SIMD-I32X4-SUB)))
+                ((s3 !strbuf) (we/sb-simd! (we/sb-simd! (if (fx>= l-sp 0) (we/sb-lget! s2 l-sp) (we/sb-i32-c! s2 span))
+                                                        (we/SIMD-I32X4-SPLAT))
+                                           (we/SIMD-I32X4-LT-U))))
+           (we/sb-simd! s3 (we/SIMD-V128-AND))))
         (_ sb))))
 
   ;; Emit denormal flush `|x| < 2^-100 ? 0 : x` for `ty` consuming value on top of stack.
   (def- emit-flush! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let ((sc (pool-scr pl))
+          (cl (PoolRec-clocs pl))
           (fl32 (F32-FLUSH-BITS))
           (fl64 (F64-FLUSH-BITS)))
       (match ty
@@ -393,7 +414,7 @@
          (let ((ta (scr-f0 sc)))
            (we/sb-select!
              (we/sb-op!
-               (we/sb-f32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-f32-c! (we/sb-lset! sb ta) 0) ta) ta)
+               (we/sb-f32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (emit-f32-c! (we/sb-lset! sb ta) pl 0) ta) ta)
                                         (we/OP-F32-ABS))
                              fl32)
                (we/OP-F32-LT)))))
@@ -406,13 +427,18 @@
                              fl64)
                (we/OP-F64-LT)))))
         ((ir/TF32x4)
-         (let ((va (scr-v0 sc)))
+         (let* ((va (scr-v0 sc))
+                (zv (ConstLocs-zv cl))
+                ((s0 !strbuf) (we/sb-lset! sb va))
+                ((s1 !strbuf) (if (fx>= zv 0) (we/sb-lget! s0 zv)
+                                (we/sb-simd! (we/sb-i32-c! s0 0) (we/SIMD-I32X4-SPLAT)))))
            (we/sb-simd!
              (we/sb-simd!
-               (we/sb-v128-c-u32x4!
-                 (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-v128-c-u32x4! (we/sb-lset! sb va) 0 0 0 0) va) va)
-                              (we/SIMD-F32X4-ABS))
-                 fl32 fl32 fl32 fl32)
+               (we/sb-simd!
+                 (we/sb-i32-c!
+                   (we/sb-simd! (we/sb-lget! (we/sb-lget! s1 va) va) (we/SIMD-F32X4-ABS))
+                   fl32)
+                 (we/SIMD-I32X4-SPLAT))
                (we/SIMD-F32X4-LT))
              (we/SIMD-V128-BITSELECT))))
         ((ir/TF64x2)
@@ -717,10 +743,10 @@
          (let ((ta (scr-f0 sc)) (tb (scr-f1 sc)))
            (we/sb-select!
              (we/sb-op!
-               (we/sb-f32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb tb) ta)
-                                                                               ta) tb) ta)
-                                        (we/OP-F32-ABS))
-                             m32)
+               (emit-f32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb tb) ta)
+                                                                              ta) tb) ta)
+                                       (we/OP-F32-ABS))
+                            pl m32)
                (we/OP-F32-LE)))))
         ((ir/TF64)
          (let ((da (scr-d0 sc)) (db (scr-d1 sc)))
@@ -735,10 +761,12 @@
          (let ((va (scr-v0 sc)) (vb (scr-v1 sc)))
            (we/sb-simd!
              (we/sb-simd!
-               (we/sb-v128-c-u32x4!
-                 (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb vb) va) va) vb) va)
-                              (we/SIMD-F32X4-ABS))
-                 m32 m32 m32 m32)
+               (we/sb-simd!
+                 (emit-f32-c!
+                   (we/sb-simd! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lset! (we/sb-lset! sb vb) va) va) vb) va)
+                                (we/SIMD-F32X4-ABS))
+                   pl m32)
+                 (we/SIMD-F32X4-SPLAT))
                (we/SIMD-F32X4-LE))
              (we/SIMD-V128-BITSELECT))))
         ((ir/TF64x2)
@@ -850,7 +878,7 @@
   (def emit-expr! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (e ir/Expr)) -> !strbuf
     (let ((sc (pool-scr pl)))
       (match e
-        ((ir/XF32 b) (we/sb-f32-c! sb b))
+        ((ir/XF32 b) (emit-f32-c! sb pl b))
         ((ir/XF64 v) (we/sb-f64-c! sb (fe/f64-bits-u v)))
         ((ir/XInt ty v) (if (equal ty (ir/TI64)) (we/sb-i64-c! sb v) (we/sb-i32-c! sb v)))
         ((ir/XVar n) (we/sb-lget! sb (pool-lookup pl n)))
@@ -897,18 +925,26 @@
          (emit-guard! (emit-expr! (emit-expr! sb p wml pl a) p wml pl r) pl ty))
         ((ir/XCvt op from to a) (emit-cvt! (emit-expr! sb p wml pl a) pl op from to))
         ((ir/XSplat ty a)
-         (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
-           (match ty
-             ((ir/TF32x4) (we/sb-simd! sb1 (we/SIMD-F32X4-SPLAT)))
-             ((ir/TF64x2) (we/sb-simd! sb1 (we/SIMD-F64X2-SPLAT)))
-             ((ir/TI32x4) (we/sb-simd! sb1 (we/SIMD-I32X4-SPLAT)))
-             ((ir/TI16x8) (we/sb-simd! sb1 (we/SIMD-I16X8-SPLAT)))
-             ((ir/TMask4) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I32X4-SPLAT)))
-             ((ir/TMask2)
-              (we/sb-simd! (we/sb-op! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/OP-I64-EXTEND-I32-S))
-                           (we/SIMD-I64X2-SPLAT)))
-             ((ir/TMask8) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I16X8-SPLAT)))
-             (_ sb1))))
+         (let ((zv (ConstLocs-zv (PoolRec-clocs pl)))
+               (is-zero (match a
+                          ((ir/XF32 b) (fx= b 0))
+                          ((ir/XInt _ v) (= v 0))
+                          (_ nil))))
+           (if (and is-zero (fx>= zv 0)
+                    (or (equal ty (ir/TF32x4)) (equal ty (ir/TI32x4)) (equal ty (ir/TI16x8))))
+             (we/sb-lget! sb zv)
+             (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
+               (match ty
+                 ((ir/TF32x4) (we/sb-simd! sb1 (we/SIMD-F32X4-SPLAT)))
+                 ((ir/TF64x2) (we/sb-simd! sb1 (we/SIMD-F64X2-SPLAT)))
+                 ((ir/TI32x4) (we/sb-simd! sb1 (we/SIMD-I32X4-SPLAT)))
+                 ((ir/TI16x8) (we/sb-simd! sb1 (we/SIMD-I16X8-SPLAT)))
+                 ((ir/TMask4) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I32X4-SPLAT)))
+                 ((ir/TMask2)
+                  (we/sb-simd! (we/sb-op! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/OP-I64-EXTEND-I32-S))
+                               (we/SIMD-I64X2-SPLAT)))
+                 ((ir/TMask8) (we/sb-simd! (emit-mask-fill32! sb1 (scr-i0 sc)) (we/SIMD-I16X8-SPLAT)))
+                 (_ sb1))))))
         ((ir/XExtract ty lane a)
          (let (((sb1 !strbuf) (emit-expr! sb p wml pl a)))
            (match ty
@@ -1130,7 +1166,7 @@
   (def- restore-env ((pl Pool) (saved-env (list (pair str i64))) (saved-nn (list str))) -> Pool
     (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) saved-env
                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  saved-nn (PoolRec-freep pl) nil))
+                  saved-nn (PoolRec-freep pl) nil (PoolRec-clocs pl)))
 
   ;; Emit one IR statement returning `(encoded-bytes . updated-pool)`.
   (def- emit-stmt ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (s ir/Stmt)) -> (pair str Pool)
@@ -1164,26 +1200,30 @@
        (let* ((saved (pool-env pl)) (snn (PoolRec-nonneg pl))
               (ap (pool-alloc pl (we/WT-I32)))
               (vi (car ap))
-              (pl1 (pool-with-nn (pool-bind-nonneg (cdr ap) vn vi) nil))
-              (hd (strbuf-to-str
-                    (we/sb-br-if!
-                      (we/sb-op!
-                        (we/sb-i32-c!
-                          (we/sb-lget!
-                            (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 32) 0) vi) (we/WT-VOID))
-                                         (we/WT-VOID))
-                            vi)
-                          n)
-                        (we/OP-I32-GE-S))
-                      1)))
-              (pb (emit-stmts p wml pl1 body))
-              (tl (strbuf-to-str
-                    (we/sb-end!
-                      (we/sb-end!
-                        (we/sb-br!
-                          (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) vi) 1) (we/OP-I32-ADD)) vi)
-                          0))))))
-         (cons (cat hd (car pb) tl) (pool-free (restore-env (cdr pb) saved snn) (we/WT-I32) vi))))
+              (pl1 (pool-with-nn (pool-bind-nonneg (cdr ap) vn vi) nil)))
+         (if (fx= n 1)
+           (let ((hd (strbuf-to-str (we/sb-lset! (we/sb-i32-c! (strbuf-new 8) 0) vi)))
+                 (pb (emit-stmts p wml pl1 body)))
+             (cons (cat hd (car pb)) (pool-free (restore-env (cdr pb) saved snn) (we/WT-I32) vi)))
+           (let ((hd (strbuf-to-str
+                       (we/sb-br-if!
+                         (we/sb-op!
+                           (we/sb-i32-c!
+                             (we/sb-lget!
+                               (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 32) 0) vi) (we/WT-VOID))
+                                            (we/WT-VOID))
+                               vi)
+                             n)
+                           (we/OP-I32-GE-S))
+                         1)))
+                 (pb (emit-stmts p wml pl1 body))
+                 (tl (strbuf-to-str
+                       (we/sb-end!
+                         (we/sb-end!
+                           (we/sb-br!
+                             (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) vi) 1) (we/OP-I32-ADD)) vi)
+                             0))))))
+             (cons (cat hd (car pb) tl) (pool-free (restore-env (cdr pb) saved snn) (we/WT-I32) vi))))))
       ((ir/SLoopExit vn m ex body)
        (let* ((saved (pool-env pl)) (snn (PoolRec-nonneg pl))
               (ap (pool-alloc pl (we/WT-I32)))
@@ -1277,7 +1317,8 @@
                                     (pool-ins pl2) (pool-outs pl2)
                                     (cons (cons ln promo-lc) (pool-dcur pl2))
                                     (cons (cons ln lw) (pool-dwr pl2))
-                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2) (PoolRec-nn-f32 pl2)))
+                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2)
+                                    (PoolRec-nn-f32 pl2) (PoolRec-clocs pl2)))
                  (bs (strbuf-to-str (we/sb-lset! (we/sb-i32-c! (strbuf-new 8) 0) lw))))
             (init-step-delays p wml pl3 (cdr lns) seg-dcur (cons bs acc) (cons lw tmps)))
           (let* ((di (delay-idx (sc/program-delays p) ln 0))
@@ -1291,7 +1332,8 @@
                                     (pool-ins pl2) (pool-outs pl2)
                                     (cons (cons ln lc) (pool-dcur pl2))
                                     (cons (cons ln lw) (pool-dwr pl2))
-                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2) (PoolRec-nn-f32 pl2)))
+                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2)
+                                    (PoolRec-nn-f32 pl2) (PoolRec-clocs pl2)))
                  (bs (strbuf-to-str
                        (we/sb-lset!
                          (we/sb-i32-c!
@@ -1317,13 +1359,13 @@
       (let* ((saved-env (pool-env pl))
              (saved-nn (PoolRec-nonneg pl))
              (pl0 (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) init-env nil nil nil nil si nn
-                                (PoolRec-freep pl) nil))
+                                (PoolRec-freep pl) nil (PoolRec-clocs pl)))
              (sp (emit-stmts-rec p wml pl0 hoist nil))
              (plf (cdr sp))
              (henv (pool-env plf)))
         (cons (car sp)
               (cons (make-PoolRec (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0 saved-nn
-                                  (PoolRec-freep plf) nil)
+                                  (PoolRec-freep plf) nil (PoolRec-clocs plf))
                     henv)))))
 
   ;; Emit segment-hoisted invariant `SLet` statements once before the inner frame loop;
@@ -1340,14 +1382,14 @@
     (let* ((saved-env (pool-env pl))
            (saved-nn (PoolRec-nonneg pl))
            (pl0 (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) init-env in-ls out-ls nil nil si nn
-                              (PoolRec-freep pl) nil))
+                              (PoolRec-freep pl) nil (PoolRec-clocs pl)))
            (ud (used-delays-stmts body nil))
            (dp (init-step-delays p wml pl0 ud seg-dcur nil nil))
            (sp (emit-stmts-rec p wml (car (cdr dp)) body t))
            (plf (free-i32s (cdr sp) (cdr (cdr dp)))))
       (cons (cat (car dp) (car sp))
             (make-PoolRec (pool-next plf) (pool-types plf) (pool-scr plf) saved-env nil nil nil nil 0 saved-nn
-                          (PoolRec-freep plf) nil))))
+                          (PoolRec-freep plf) nil (PoolRec-clocs plf)))))
 
   ;; Inline one step body `body` (index `si`) with pre-bound `init-env` and non-negative index names `nn`.
   (def emit-inlined-body-with-env-nn ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)

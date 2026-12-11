@@ -7,8 +7,10 @@
 ;;; in a single complex FFT + IFFT pair. Zero libm, zero allocations, 100% bounds/check/audit clean.
 (module audio_rt.nodes_fft
   (export
-    fft-size-log2 fft-perm-values fft-twiddle-values
+    fft-size-log2 fft-perm-values fft-twiddle-values fft-qcos-values
     fft-const-regions fft-const-inits
+    fft-compact-const-regions fft-compact-const-inits fft-compact-state-regions
+    emit-qcos-cs-store emit-unpack-fft-qcos
     emit-fft-perm-load-blk emit-fft-perm-load-bufs emit-fft-perm-load-win
     emit-fft-stages emit-fft-scale
     emit-stereo-fft-unpack emit-stereo-ifft-pack
@@ -106,6 +108,111 @@
   (def fft-const-inits ((pfx str) (n i64)) -> (list sc/ConstInit)
     (list (sc/make-constinit (cat pfx "_perm") (fft-perm-values n))
           (sc/make-constinit (cat pfx "_tw") (fft-twiddle-values n))))
+
+  ;; Guarded + denormal-flushed scalar f32 expression for `KState` table unpack stores.
+  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+
+  ;; Build `(n/4 + 1)`-entry quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = n/4`).
+  (def- qcos-loop ((k i64) (q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx> k q) (reverse acc)
+      (let ((v (if (fx= k q) 0.0 (fe/f32-round (mp/cos (f64/ (f64* (two-pi) (f64 k)) (f64 n)))))))
+        (qcos-loop (fx+ k 1) q n (cons (ev/VF v) acc)))))
+
+  ;; Compile-time compact `(n/4 + 1)`-float quarter-wave cosine table reconstructing all twiddles for `n`.
+  (def fft-qcos-values ((n i64)) -> (list ev/Val) (qcos-loop 0 (fxshr n 2) n nil))
+
+  ;; Compact `KConst` region (`<pfx>_qcos`, `n/4 + 1` floats) for an N-point mixed-radix FFT.
+  (def fft-compact-const-regions ((pfx str) (n i64)) -> (list ir/Region)
+    (list (ir/make-region (cat pfx "_qcos") (ir/EF32) (fx+ (fxshr n 2) 1) 16 (ir/KConst) "")))
+
+  ;; `ConstInit` payload matching `fft-compact-const-regions`.
+  (def fft-compact-const-inits ((pfx str) (n i64)) -> (list sc/ConstInit)
+    (list (sc/make-constinit (cat pfx "_qcos") (fft-qcos-values n))))
+
+  ;; Unpacked `KState` regions (`<pfx>_perm`, `<pfx>_tw`) populated once on frame 0 via `emit-unpack-fft-qcos`.
+  (def fft-compact-state-regions ((pfx str) (n i64) (owner str)) -> (list ir/Region)
+    (let ((tw-n (len (fft-twiddle-values n))))
+      (list (ir/make-region (cat pfx "_perm") (ir/EI32) n 16 (ir/KState) owner)
+            (ir/make-region (cat pfx "_tw") (ir/EF32) tw-n 16 (ir/KState) owner))))
+
+  ;; Emit branchless quarter-wave `cos(2*pi*a/n)` and `sin(2*pi*a/n)` writes into `dst-rn[dst-c]` / `dst-rn[dst-s]`.
+  (def emit-qcos-cs-store ((qcos-rn str) (dst-rn str) (dst-max i64) (n i64)
+                           (a-v str) (dst-c-v str) (dst-s-v str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (q (fxshr n 2)) (h (fxshr n 1)))
+      (list
+        (ir/SLet "cd" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 h) (ir/XVar a-v))
+                                      (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 n) (ir/XVar a-v)) (ir/XVar a-v)))
+        (ir/SLet "cneg" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 q) (ir/XVar "cd")))
+        (ir/SLet "cix" i32 (ir/XSelect i32 (ir/XVar "cneg")
+                                       (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 h) (ir/XVar "cd")) (ir/XVar "cd")))
+        (ir/SLet "cv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 q (ir/IVar "cix"))))
+        (ir/SStore f32 dst-rn (ir/IClamp 0 dst-max (ir/IVar dst-c-v))
+                   (safe-f (ir/XSelect f32 (ir/XVar "cneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "cv0")) (ir/XVar "cv0"))))
+        (ir/SLet "sneg" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 h) (ir/XVar a-v)))
+        (ir/SLet "sd" i32 (ir/XSelect i32 (ir/XVar "sneg")
+                                      (ir/XIBin (ir/ISubW) i32 (ir/XVar a-v) (ir/XInt i32 h)) (ir/XVar a-v)))
+        (ir/SLet "six" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 q) (ir/XVar "sd"))
+                                       (ir/XIBin (ir/ISubW) i32 (ir/XVar "sd") (ir/XInt i32 q))
+                                       (ir/XIBin (ir/ISubW) i32 (ir/XInt i32 q) (ir/XVar "sd"))))
+        (ir/SLet "sv0" f32 (ir/XLoad f32 qcos-rn (ir/IClamp 0 q (ir/IVar "six"))))
+        (ir/SStore f32 dst-rn (ir/IClamp 0 dst-max (ir/IVar dst-s-v))
+                   (safe-f (ir/XSelect f32 (ir/XVar "sneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "sv0")) (ir/XVar "sv0")))))))
+
+  ;; Unpack `<pfx>_perm` (pure bit reversal) and `<pfx>_tw` (from `<pfx>_qcos`) into `KState` once on frame 0.
+  (def emit-unpack-fft-qcos ((pfx str) (n i64)) -> (list ir/Stmt)
+    (let* ((i32 (ir/TI32))
+           (k (fft-size-log2 n))
+           (odd (fx= (fxand k 1) 1))
+           (ns (fxshr k 1))
+           (q0 (first-simd-q n))
+           (qmax (fxshr n 2))
+           (nst (fxshr (fx- k (if odd 3 2)) 1))
+           (step0 (fx/ n (fx* 4 q0)))
+           (tw-max (fx- (len (fft-twiddle-values n)) 1))
+           (perm-rn (cat pfx "_perm"))
+           (tw-rn (cat pfx "_tw"))
+           (qcos-rn (cat pfx "_qcos")))
+      (list
+        (ir/SFor "pi" n
+          (list
+            (ir/SLet "rem" i32 (if odd (ir/XIBin (ir/IShrU) i32 (ir/XIdx (ir/IVar "pi")) (ir/XInt i32 1))
+                                 (ir/XIdx (ir/IVar "pi"))))
+            (ir/SLet "r4" i32 (ir/XInt i32 0))
+            (ir/SFor "pd" ns
+              (list
+                (ir/SSet "r4" (ir/XIBin (ir/IOr) i32
+                                        (ir/XIBin (ir/IShl) i32 (ir/XVar "r4") (ir/XInt i32 2))
+                                        (ir/XIBin (ir/IAnd) i32 (ir/XVar "rem") (ir/XInt i32 3))))
+                (ir/SSet "rem" (ir/XIBin (ir/IShrU) i32 (ir/XVar "rem") (ir/XInt i32 2)))))
+            (ir/SStore i32 perm-rn (ir/IVar "pi")
+                       (if odd
+                         (ir/XIBin (ir/IOr) i32
+                                   (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAnd) i32 (ir/XIdx (ir/IVar "pi")) (ir/XInt i32 1))
+                                             (ir/XInt i32 (fx- k 1)))
+                                   (ir/XVar "r4"))
+                         (ir/XVar "r4")))))
+        (ir/SLet "fq" i32 (ir/XInt i32 q0))
+        (ir/SLet "fo" i32 (ir/XInt i32 0))
+        (ir/SLet "fs" i32 (ir/XInt i32 step0))
+        (ir/SFor "fst" nst
+          (list
+            (ir/SFor "k0" 3
+              (list
+                (ir/SLet "km" i32 (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx (ir/IVar "k0")) (ir/XInt i32 1))
+                                            (ir/XVar "fs")))
+                (ir/SLet "cb" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "fo")
+                                            (ir/XIBin (ir/IMulW) i32 (ir/XIBin (ir/IShl) i32 (ir/XIdx (ir/IVar "k0")) (ir/XInt i32 1))
+                                                      (ir/XVar "fq"))))
+                (ir/SLoopExit "tj" qmax (ir/XICmp (ir/ILeS) i32 (ir/XVar "fq") (ir/XIdx (ir/IVar "tj")))
+                  (append
+                    (list
+                      (ir/SLet "ta" i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "km") (ir/XIdx (ir/IVar "tj"))))
+                      (ir/SLet "dc" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "cb") (ir/XIdx (ir/IVar "tj"))))
+                      (ir/SLet "ds" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "dc") (ir/XVar "fq"))))
+                    (emit-qcos-cs-store qcos-rn tw-rn tw-max n "ta" "dc" "ds")))))
+            (ir/SSet "fo" (ir/XIBin (ir/IAddW) i32 (ir/XVar "fo") (ir/XIBin (ir/IMulW) i32 (ir/XInt i32 6) (ir/XVar "fq"))))
+            (ir/SSet "fq" (ir/XIBin (ir/IShl) i32 (ir/XVar "fq") (ir/XInt i32 2)))
+            (ir/SSet "fs" (ir/XIBin (ir/IShrU) i32 (ir/XVar "fs") (ir/XInt i32 2))))))))
 
   ;; Complex fused/unfused multiply-add helper (`a * b + c` or `c - a * b` when `sub-p`).
   (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
