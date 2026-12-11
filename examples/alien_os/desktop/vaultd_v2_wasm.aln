@@ -31,8 +31,9 @@
   (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
        (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
 
+;; RFC 5869 salt=lbl, ikm=seed (never inverted!), domain-separated by context label.
 (def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
-  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl "av2-wasm-drbg" n)))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 lbl seed "av2-wasm-drbg-v2" n)))
 
 (def- i64-pos-loop ((n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc)
@@ -57,14 +58,20 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf cap s) n))))
 
-;; Escape JSON string bytes so error text never breaks worker JSON parsing.
+;; Escape JSON string bytes faithfully (control bytes -> \n/\r/\t/\u00XX, high bytes > 126 escaped).
+(def- hex-nib ((n i64)) -> i64 (byte "0123456789abcdef" (fxand n 15)))
 (def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (let ((c (byte s i)))
       (json-esc-loop s (fx+ i 1) n
         (cond
           ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
-          ((fx< c 32) (strbuf-push-byte! sb 32))
+          ((fx= c 10) (strbuf-push-byte! (strbuf-push-byte! sb 92) 110))
+          ((fx= c 13) (strbuf-push-byte! (strbuf-push-byte! sb 92) 114))
+          ((fx= c 9)  (strbuf-push-byte! (strbuf-push-byte! sb 92) 116))
+          ((or (fx< c 32) (fx= c 127))
+           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+             (strbuf-push-byte! (strbuf-push-byte! sb 92) 117) 48) 48) (hex-nib (fxshr c 4))) (hex-nib c)))
           (t (strbuf-push-byte! sb c)))))))
 
 ;; Return a JSON-safe escaped copy of s.
@@ -330,9 +337,8 @@
                     (c1 (car p1))
                     (v1a (res/ok-val (pqs/vlt-pq-cast-vote sa0 c1 rng)))
                     (sa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)))
-                    (sb1 (pqs/make-vaultpqstate uuid16 kb 1 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sa1)
-                           (pqs/vaultpqepochctrl-ctrl-digest c1) (pqs/vaultpqepochctrl-key-commit c1) (cdr p1)
-                           (pqs/vaultpqepochctrl-members c1) nil (pqs/vaultpqstate-overflow-chain sa1) 0 nil 0 ""))
+                    ;; Device B verifies c1 & unwraps its OWN ML-KEM-768 + X25519 hybrid wrap (zero shortcut!).
+                    (sb1 (res/ok-val (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
                     (p2 (res/ok-val (pqs/vlt-pq-propose-epoch sa1 (list ma mb) t rcpt 3000 rng)))
                     (c2 (car p2))
                     (v2a (res/ok-val (pqs/vlt-pq-cast-vote sa1 c2 rng)))
@@ -340,12 +346,15 @@
                     (sa2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2a) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
                     (sb2 (res/ok-val (pqs/vlt-pq-accept-epoch (car v2b) c2 (list (cdr v2a) (cdr v2b)) rcpt 3100)))
                     (down-blk (res/err-p (pqs/vlt-pq-propose-epoch sa1 (list ma mb mc) nil rcpt 3000 rng)))
+                    (rng-split (mk-rng (cat seed ":split-key-test")))
                     (split-w (res/ok-val (pqs/vlt-pq-wrap-epoch-key uuid16 2 mb (cr/sha256 "bad-key")
-                                           (pqs/vaultpqepochctrl-key-commit c2) rng)))
+                                           (pqs/vaultpqepochctrl-key-commit c2) rng-split)))
                     (split-blk (res/err-p (pqs/vlt-pq-unwrap-epoch-key uuid16 2 kb split-w
                                             (pqs/vaultpqepochctrl-key-commit c2))))
                     (df (res/ok-val (pqs/vlt-pq-seal-data-frame sa2 1 3200 1 "pq-u1" "pq-live-msg" rng)))
-                    (pt-ok (equal (res/ok-val (pqs/vlt-pq-open-data-frame sb2 (cdr df))) "pq-live-msg")))
+                    (open-r (res/ok-val (pqs/vlt-pq-open-data-frame sb2 (cdr df))))
+                    (pt-ok (and (equal (cdr open-r) "pq-live-msg")
+                                (res/err-p (pqs/vlt-pq-open-data-frame (car open-r) (cdr df))))))
                (write-out
                  (cat "{\"ok\":true,\"mlkem768_ek_bytes\":" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma))) ","
                       "\"mldsa65_pk_bytes\":" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma))) ","

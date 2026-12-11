@@ -557,14 +557,9 @@
          (c1 (car p1))
          (v1a (res/ok-val (pqs/vlt-pq-cast-vote sa0 c1 rng)))
          (sa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)))
-         ;; Bootstrap B and C to Epoch 1 state (representing checkpoint bootstrap with zero subsequent envelopes):
-         (ek1 (cdr p1))
-         (sb1 (pqs/make-vaultpqstate uuid kb 1 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sa1)
-                (pqs/vaultpqepochctrl-ctrl-digest c1) (pqs/vaultpqepochctrl-key-commit c1) ek1
-                (pqs/vaultpqepochctrl-members c1) nil (pqs/vaultpqstate-overflow-chain sa1) 0 nil 0 ""))
-         (sc1 (pqs/make-vaultpqstate uuid kc 1 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sa1)
-                (pqs/vaultpqepochctrl-ctrl-digest c1) (pqs/vaultpqepochctrl-key-commit c1) ek1
-                (pqs/vaultpqepochctrl-members c1) nil (pqs/vaultpqstate-overflow-chain sa1) 0 nil 0 ""))
+         ;; Bootstrap B and C via vlt-pq-join-from-cert (validates widths/digest/PoPs & unwraps own hybrid ML-KEM+X25519 wrap!).
+         (sb1 (res/ok-val (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
+         (sc1 (res/ok-val (pqs/vlt-pq-join-from-cert kc c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
          ;; Verify canonical 142 B header prefix & envelope size <= 256 KiB!
          (hdr-ok (and (equal (sub (pqs/vaultpqepochctrl-body-bytes c1) 0 17) (pqs/AOSVLTSYNC2-CTRL-MAGIC))
                       (fx<= (pqs/vlt-pq-envelope-bytes-estimate c1 3) (pqs/AOSVLTSYNC2-MAX-ENVELOPE))))
@@ -606,16 +601,20 @@
          ;; Seal real AOSVLTSYNC2 data frame from C at Epoch 2, verify idempotent reinstall preserves sender_msg_count!
          (df2c (res/ok-val (pqs/vlt-pq-seal-data-frame sc2 1 3200 1 "uid-pq-1" "pq-secret-ep2" rng)))
          (sc2-idem (res/ok-val (pqs/vlt-pq-accept-epoch (car df2c) c2 (list (cdr v2a) (cdr v2b)) rcpt 3210)))
-         (pt2-ok (equal (res/ok-val (pqs/vlt-pq-open-data-frame sa2 (cdr df2c))) "pq-secret-ep2"))
+         (open2-r (res/ok-val (pqs/vlt-pq-open-data-frame sa2 (cdr df2c))))
+         (sa2-rx (car open2-r))
+         (pt2-ok (equal (cdr open2-r) "pq-secret-ep2"))
+         ;; Track M1 red-team regression: replaying df2c against updated state MUST fail ERR_REPLAY!
+         (df2-replay-rej (res/err-p (pqs/vlt-pq-open-data-frame sa2-rx (cdr df2c))))
          ;; Legacy AOSVLTSYNC1 data frame rejected post-MIG-1!
          (df-v1 (pqs/make-vaultpqdataframe "AOSVLTSYNC1" uuid 2 (pqs/vaultpqstate-ctrl-digest sa2)
                   (pqs/vaultpqstate-key-commit sa2) t "pq-dev-C-0000003" 1 3200 1 "uid-pq-1"
                   "123456789012" (pqs/vaultpqdataframe-ct (cdr df2c)) "sig"))
          (v1-rej (res/err-p (pqs/vlt-pq-open-data-frame sa2 df-v1)))
          (t2 (chk t1 (and hdr-ok (res/err-p down-err) relay-is-frame split-is-auth
-                          dom-rej dsa-rej dup-rej pt2-ok v1-rej
+                          dom-rej dsa-rej dup-rej pt2-ok df2-replay-rej v1-rej
                           (fx= (pqs/vaultpqstate-sender-msg-count sc2-idem) 1))
-                  "Track 4 Live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65: 2-of-3 quorum, split-key ERR_AUTH, relay ERR_FRAME, domain sep & idempotent msg_count OK"))
+                  "Track 4 Live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65: 2-of-3 quorum, split-key ERR_AUTH, relay ERR_FRAME, replay-block & idempotent msg_count OK"))
          ;; 3) Epoch 3: Revoke Device C -> advances min_sync_epoch:=3, excludes C from wraps, blocks C's Epoch 2 frame!
          (p3 (res/ok-val (pqs/vlt-pq-propose-epoch sa2 (list ma mb) t rcpt 4000 rng)))
          (c3 (car p3))
@@ -634,10 +633,12 @@
          (c-excluded (res/err-p (pqs/vlt-pq-accept-epoch sc2 c3 (list (cdr v3a) (cdr v3b)) rcpt 4100)))
          (old-c-df-rej (res/err-p (pqs/vlt-pq-open-data-frame sa3 (cdr df2c))))
          (df3a (res/ok-val (pqs/vlt-pq-seal-data-frame sa3 1 4200 1 "uid-pq-2" "post-revoke-ep3" rng)))
-         (ep3-ok (equal (res/ok-val (pqs/vlt-pq-open-data-frame sb3 (cdr df3a))) "post-revoke-ep3"))
+         (ep3-ok (equal (cdr (res/ok-val (pqs/vlt-pq-open-data-frame sb3 (cdr df3a)))) "post-revoke-ep3"))
          ;; 4) Persistent ERR_FORK halt + PQ-6 fresh-vault MIG-2 rotation!
          (sa3-hlt (pqs/vlt-pq-record-fork-halt sa3))
          (hlt-blocks-send (res/err-p (pqs/vlt-pq-seal-data-frame sa3-hlt 2 4300 1 "uid-pq-3" "blocked" rng)))
+         ;; Halted state MUST reject even idempotent reinstall of current epoch (Track M1 fix)!
+         (hlt-blocks-idem (res/err-p (pqs/vlt-pq-accept-epoch sa3-hlt c3 (list (cdr v3a) (cdr v3b)) rcpt 4300)))
          (new-uuid "pq-vault-rot--02")
          (ka-rot (res/ok-val (pqs/vlt-pq-device-keygen new-uuid "pq-dev-A-rot0001" 192 rng)))
          (same-uuid-rej (res/err-p (pqs/vlt-pq-fork-rotate sa3-hlt uuid ka-rot rcpt 4400 rng)))
@@ -645,13 +646,63 @@
          (t3 (chk t2 (and equiv-rej c-excluded old-c-df-rej ep3-ok
                           (fx= (pqs/vaultpqstate-min-sync-epoch sa3) 3)
                           (fx= (len (pqs/vaultpqstate-tombstones sa3)) 1)
-                          hlt-blocks-send same-uuid-rej
+                          (fx= (byte (pqs/vaultpqstate-overflow-chain sa0) 0) 0)
+                          hlt-blocks-send hlt-blocks-idem same-uuid-rej
                           (fx= (pqs/vaultpqstate-epoch sa-rot) 0)
                           (pqs/vaultpqstate-pq-enforced sa-rot)
                           (not (pqs/vaultpqstate-sync-halted sa-rot))
                           (not (pqs/vaultpqstate-has-voted sa-rot)))
-                  "Track 4 Revocation (min_sync_epoch:=3, C excluded & old frame rejected), Vote Equivocation Block & PQ-6 Fresh-Vault Rotation OK")))
-    t3))
+                  "Track 4 Revocation (min_sync_epoch:=3, C excluded & old frame rejected), Vote Equivocation Block & PQ-6 Fresh-Vault Rotation OK"))
+         ;; 5) Track M1 3-Provider PQ Red-Team Adversarial Regression Matrix!
+         ;; (a) Forged cast-vote with huge epoch 2^52-2 (vote-latch poison) or tampered digest MUST fail closed!
+         (c-poison (pqs/make-vaultpqepochctrl uuid 4503599627370494 2 3 (pqs/vaultpqepochctrl-parent-digest c3) t
+                     (pqs/vaultpqepochctrl-key-commit c3) (pqs/vaultpqepochctrl-proposer-id c3)
+                     (list ma) nil (pqs/vaultpqepochctrl-tombstones c3) (pqs/vaultpqepochctrl-overflow-chain c3)
+                     (list (car (pqs/vaultpqepochctrl-wraps c3))) (pqs/vaultpqepochctrl-proposer-sig c3)
+                     (cr/sha256 "poison") (pqs/vaultpqepochctrl-body-bytes c3)))
+         (poison-rej (res/err-p (pqs/vlt-pq-cast-vote sb2 c-poison rng)))
+         ;; (b) Pre-quorum uncertified envelope with empty votes MUST return ERR_POLICY (NOT certified ERR_AUTH)!
+         (no-votes-r (pqs/vlt-pq-accept-epoch sc2 c3 nil rcpt 4100))
+         (no-votes-not-auth (match no-votes-r ((res/Err e) (fx< (string-find e "ERR_AUTH" 0) 0)) (_ nil)))
+         ;; (c) Tombstone-drop attack on c3 MUST be rejected by validate-ctrl-proposal!
+         (c3-notomb (pqs/make-vaultpqepochctrl uuid 3 2 3 (pqs/vaultpqepochctrl-parent-digest c3) t
+                      (pqs/vaultpqepochctrl-key-commit c3) (pqs/vaultpqepochctrl-proposer-id c3)
+                      (pqs/vaultpqepochctrl-members c3) nil nil (pqs/vaultpqepochctrl-overflow-chain c3)
+                      (pqs/vaultpqepochctrl-wraps c3) (pqs/vaultpqepochctrl-proposer-sig c3)
+                      (pqs/vaultpqepochctrl-ctrl-digest c3) (pqs/vaultpqepochctrl-body-bytes c3)))
+         (tomb-drop-rej (res/err-p (pqs/vlt-pq-accept-epoch (car v3a) c3-notomb (list (cdr v3a) (cdr v3b)) rcpt 4100)))
+         ;; (d) Parent-epoch mismatch & proposer self-removal MUST be rejected!
+         (c3-badpep (pqs/make-vaultpqepochctrl uuid 3 999 3 (pqs/vaultpqepochctrl-parent-digest c3) t
+                      (pqs/vaultpqepochctrl-key-commit c3) (pqs/vaultpqepochctrl-proposer-id c3)
+                      (pqs/vaultpqepochctrl-members c3) nil (pqs/vaultpqepochctrl-tombstones c3)
+                      (pqs/vaultpqepochctrl-overflow-chain c3) (pqs/vaultpqepochctrl-wraps c3)
+                      (pqs/vaultpqepochctrl-proposer-sig c3) (pqs/vaultpqepochctrl-ctrl-digest c3)
+                      (pqs/vaultpqepochctrl-body-bytes c3)))
+         (badpep-rej (res/err-p (pqs/vlt-pq-accept-epoch (car v3a) c3-badpep (list (cdr v3a) (cdr v3b)) rcpt 4100)))
+         (self-rm-rej (res/err-p (pqs/vlt-pq-propose-epoch sa2 (list mb) t rcpt 4000 rng)))
+         ;; (e) Quota 61-bit wraparound & op_kind=257 & spoofed key_commit on data frame MUST be rejected!
+         (ma-bigq (pqs/make-vaultpqmember (pqs/vaultpqmember-dev-id ma) (pqs/vaultpqmember-ed-pk ma)
+                    (pqs/vaultpqmember-x-pk ma) (pqs/vaultpqmember-mldsa-pk ma) (pqs/vaultpqmember-mlkem-ek ma)
+                    576460752303423488 (pqs/vaultpqmember-pop ma)))
+         (bigq-rej (res/err-p (pqs/vlt-pq-propose-epoch sa2 (list ma-bigq mb) t rcpt 4000 rng)))
+         (op257-rej (res/err-p (pqs/vlt-pq-seal-data-frame sa3 2 4201 257 "uid-pq-badop" "x" rng)))
+         (df-badkc (pqs/make-vaultpqdataframe "AOSVLTSYNC2" uuid 3 (pqs/vaultpqstate-ctrl-digest sa3)
+                     (cr/sha256 "spoof-kc") t (pqs/vaultpqdataframe-sender-id (cdr df3a)) 2 4200 1 "uid-pq-2"
+                     (pqs/vaultpqdataframe-nonce12 (cdr df3a)) (pqs/vaultpqdataframe-ct (cdr df3a))
+                     (pqs/vaultpqdataframe-sig-ed (cdr df3a))))
+         (badkc-rej (res/err-p (pqs/vlt-pq-open-data-frame sb3 df-badkc)))
+         ;; (f) Conflicting sibling cert at voted epoch MUST fail with ERR_FORK!
+         (sb2-voted-alt (pqs/make-vaultpqstate uuid kb 2 0 t t nil nil 0 (pqs/vaultpqstate-ckpt-digest sb2)
+                          (pqs/vaultpqstate-ctrl-digest sb2) (pqs/vaultpqstate-key-commit sb2)
+                          (cr/sha256 "dummy-ek") (pqs/vaultpqstate-members sb2)
+                          (pqs/vaultpqstate-tombstones sb2) (pqs/vaultpqstate-overflow-chain sb2)
+                          0 t 3 (cr/sha256 "other-sibling-digest") (map)))
+         (sib-r (pqs/vlt-pq-accept-epoch sb2-voted-alt c3 (list (cdr v3a) (cdr v3b)) rcpt 4100))
+         (sib-is-fork (match sib-r ((res/Err e) (fx>= (string-find e "ERR_FORK" 0) 0)) (_ nil)))
+         (t4 (chk t3 (and poison-rej no-votes-not-auth tomb-drop-rej badpep-rej
+                          self-rm-rej bigq-rej op257-rej badkc-rej sib-is-fork)
+                  "Track M1 3-Provider PQ Red-Team Regressions (cast-vote poison, pre-quorum !ERR_AUTH, tomb-drop, parent_ep, self-rm, quota wrap, op=257, key_commit, ERR_FORK) ALL SEALED")))
+    t4))
 
 (def- has-flag-p ((args (list str)) (f str)) -> bool
   (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
