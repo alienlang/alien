@@ -2151,7 +2151,7 @@
 
 ;; Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 ;; label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
-(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (allow-fpx bool))
+(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) bopts)
   (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
     (if (not (or (fx= flen 5) (fx= flen 6)))
       "malformed AIR MIR function entry"
@@ -2168,7 +2168,7 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p allow-fpx)))))))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))))))
 
 ;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 ;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
@@ -2463,7 +2463,7 @@
                    (t
                     (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
                            (strict-p (xav-rt-strict-unpriv-p rt-tbls))
-                           (allow-fpx (xav-rt-image-fpx-p rt-tbls))
+                           (bopts (fxor (if (xav-rt-image-fpx-p rt-tbls) 1 0) (if (xav-rt-allow-priv-isa-p rt-tbls) 2 0)))
                            (d4a-err (if (and (not strict-p) (or (not (null hmod)) (not (null lmod))))
                                       (xav-amir-check-unpriv-d4a-fns mir-fns) nil)))
                       (if (not (null d4a-err))
@@ -2471,7 +2471,7 @@
                       (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                         (if (or (null mir-fns) (not (null dup-err)))
                           (values nil (map) (map) (map) (map) (map) (map))
-                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p allow-fpx)))
+                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p bopts)))
                        (let* ((fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                            (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
                                            fn-mvmin))

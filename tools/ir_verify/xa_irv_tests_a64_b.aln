@@ -1530,6 +1530,220 @@
             clob))
         "ret returns a call-clobbered dead register in x1"))))
 
+;; Build a minimal x86-64 MIR dump wrapping `insts` under `xfn_fsp`.
+(def- xav-fs-x64-dump ((insts list)) -> list
+  (list 'xa-air-mir-dump "fs-x64" nil nil (list (list "xfn_fsp" 0 0 t (cons (list 0 "xfn_fsp") insts)))))
+
+;; Build a minimal versioned AArch64 `-v2` MIR dump wrapping `insts` under `leaf_fsa`.
+(def- xav-fs-a64-v2-dump ((insts list)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+    (list (list "leaf_fsa" 0 32 t (cons (list 'lbl "leaf_fsa") insts) nil
+                '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)))))))
+
+;; Verify every `(label dump want-ok substr)` row in `rows` using `xav-verify-dump-form-bound-rt` with `rt-tbls`, `req-arch`, and `fs-p`.
+(def- xav-fs-run-rows ((rows list) (rt-tbls list) req-arch (fs-p bool)) -> (? str)
+  (if (null rows)
+    nil
+    (let* ((r (car rows))
+           (lbl (nth 0 r))
+           (dump (nth 1 r))
+           (want-ok (nth 2 r))
+           (sub-s (nth 3 r)))
+      (bind (ok msg _af _mf _mi) (xav-verify-dump-form-bound-rt dump rt-tbls req-arch fs-p)
+        (cond
+          ((and want-ok (not ok)) (cat "fs-irv positive failed [" lbl "]: " msg))
+          ((and (not want-ok) ok) (cat "fs-irv negative unexpectedly passed [" lbl "]"))
+          ((and (not want-ok) (stringp sub-s) (not (xav-str-contains-p msg sub-s)))
+           (cat "fs-irv negative wrong msg [" lbl "]: got '" msg "' expected '" sub-s "'"))
+          (t (xav-fs-run-rows (cdr rows) rt-tbls req-arch fs-p)))))))
+
+;; Check every x86-64 0-arg privileged opcode in `ops` fails under `rt-b` and passes under `rt-bp`.
+(def- xav-fs-check-x64-ops ((ops list) (rt-b list) (rt-bp list)) -> (? str)
+  (if (null ops)
+    nil
+    (let* ((op (car ops))
+           (d (xav-fs-x64-dump (list (list op) (list 4 0 7) (list 21)))))
+      (bind (ok1 _m1 _a1 _f1 _i1) (xav-verify-air-form-rt d rt-b)
+        (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt d rt-bp)
+          (cond
+            (ok1 (cat "fs-irv x64 op " (str op) " unexpectedly passed --strict-unpriv"))
+            ((not ok2) (cat "fs-irv x64 op " (str op) " failed --strict-unpriv --allow-priv-isa: " m2))
+            (t (xav-fs-check-x64-ops (cdr ops) rt-b rt-bp))))))))
+
+;; Test x86-64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` allowlist and negative security boundaries.
+(def- xav-fs-test-x64-priv-isa ((rt-b list) (rt-bp list)) -> (? str)
+  (let ((e0 (xav-fs-check-x64-ops '(227 228 229 230 231 232 233 234 237) rt-b rt-bp)))
+    (if (not (null e0))
+      e0
+      (xav-fs-run-rows
+        (list
+          (list "x64-pos-rdtsc" (xav-fs-x64-dump '((68) (4 0 7) (21))) t nil)
+          (list "x64-pos-cpuid" (xav-fs-x64-dump '((18 3) (4 0 0) (4 1 0) (103) (19 3) (4 0 7) (21))) t nil)
+          (list "x64-pos-rdrand" (xav-fs-x64-dump '((235 0) (4 0 7) (21))) t nil)
+          (list "x64-pos-rdseed" (xav-fs-x64-dump '((236 0) (4 0 7) (21))) t nil)
+          (list "x64-neg-syscall" (xav-fs-x64-dump '((53) (4 0 7) (21))) nil "forbidden raw syscall")
+          (list "x64-neg-rdgsbase" (xav-fs-x64-dump '((177 0) (4 0 7) (21))) nil "forbidden rdgsbase")
+          (list "x64-neg-wrgsbase" (xav-fs-x64-dump '((178 0) (4 0 7) (21))) nil "forbidden wrgsbase")
+          (list "x64-neg-ind-call" (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (59 0) (1 4 5) (19 5) (21))) nil "call")
+          (list "x64-neg-ind-jmp" (xav-fs-x64-dump '((60 0))) nil "jmp")
+          (list "x64-neg-gs-write" (xav-fs-x64-dump '((71 0 0) (4 0 7) (21))) nil "gs:")
+          (list "x64-neg-rt-ffi" (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_ffi_call") (4 0 7) (1 4 5) (19 5) (21)))
+                nil "rt_b_ffi_call")
+          (list "x64-neg-rt-io" (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_read_file") (4 0 7) (1 4 5) (19 5) (21)))
+                nil "rt_b_read_file")
+          (list "x64-neg-rt-fd-open" (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_fd_open") (4 0 7) (1 4 5) (19 5) (21)))
+                nil "rt_b_fd_open")
+          (list "x64-neg-cross-unit" (xav-fs-x64-dump '((18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_ext_other") (4 0 7) (1 4 5) (19 5) (21)))
+                nil "cross-unit")
+          (list "x64-neg-cpuid-rbx" (xav-fs-x64-dump '((4 0 0) (103) (4 0 7) (21))) nil "rbx"))
+        rt-bp "x86-64" t))))
+
+;; Check every sysreg encoding in `encs` with `op` (`mrs-sysreg` or `msr-sysreg`) fails under `rt-b` and passes under `rt-bp`.
+(def- xav-fs-check-a64-sysregs (op (encs list) (rt-b list) (rt-bp list)) -> (? str)
+  (if (null encs)
+    nil
+    (let* ((enc (car encs))
+           (d (xav-fs-a64-v2-dump (list (list op 0 enc) '(movz 0 7 0) '(ret)))))
+      (bind (ok1 _m1 _a1 _f1 _i1) (xav-a64-verify-form-rt d rt-b)
+        (bind (ok2 m2 _a2 _f2 _i2) (xav-a64-verify-form-rt d rt-bp)
+          (cond
+            (ok1 (cat "fs-irv a64 " (str op) " " (str enc) " unexpectedly passed --strict-unpriv"))
+            ((not ok2) (cat "fs-irv a64 " (str op) " " (str enc) " failed --strict-unpriv --allow-priv-isa: " m2))
+            (t (xav-fs-check-a64-sysregs op (cdr encs) rt-b rt-bp))))))))
+
+;; Check every AArch64 instruction in `ins-list` fails under plain `--strict-unpriv` (`rt-b`) and passes under `rt-bp`.
+(def- xav-fs-check-a64-priv-ops ((ins-list list) (rt-b list) (rt-bp list)) -> (? str)
+  (if (null ins-list)
+    nil
+    (let* ((ins (car ins-list))
+           (d (xav-fs-a64-v2-dump (list ins '(movz 0 7 0) '(ret)))))
+      (bind (ok1 _m1 _a1 _f1 _i1) (xav-a64-verify-form-rt d rt-b)
+        (bind (ok2 m2 _a2 _f2 _i2) (xav-a64-verify-form-rt d rt-bp)
+          (cond
+            (ok1 (cat "fs-irv a64 " (str (car ins)) " unexpectedly passed --strict-unpriv"))
+            ((not ok2) (cat "fs-irv a64 " (str (car ins)) " failed --strict-unpriv --allow-priv-isa: " m2))
+            (t (xav-fs-check-a64-priv-ops (cdr ins-list) rt-b rt-bp))))))))
+
+;; Test AArch64 `--strict-unpriv` vs `--strict-unpriv --allow-priv-isa` (all 27 sysregs, `hvc/smc #0`, barriers, and negatives).
+(def- xav-fs-test-a64-priv-isa ((rt-b list) (rt-bp list)) -> (? str)
+  (let* ((ro-rw '(16389 16432 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
+                  22816 22817 24320 24322 24344 24345 24346))
+         (wo-rw '(16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
+                  24344 24345 24346))
+         (e1 (xav-fs-check-a64-sysregs 'mrs-sysreg ro-rw rt-b rt-bp))
+         (e2 (if (null e1) (xav-fs-check-a64-sysregs 'msr-sysreg wo-rw rt-b rt-bp) e1))
+         (e3 (if (null e2)
+               (xav-fs-check-a64-priv-ops '((hvc 0) (smc 0) (wfi) (dc-cvac 0) (dc-civac 0) (dc-ivac 0) (ic-ivau 0)) rt-b rt-bp)
+               e2)))
+    (if (not (null e3))
+      e3
+      (xav-fs-run-rows
+        (list
+          (list "a64-pos-fences"
+                (xav-fs-a64-v2-dump '((dmb-oshld) (dmb-osh) (dsb-sy) (dsb-ish) (dsb-ishst) (isb) (movz 0 7 0) (ret))) t nil)
+          (list "a64-neg-mrs-16640" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16640) (ret))) nil "disallowed mrs-sysreg encoding: 16640")
+          (list "a64-neg-msr-16640" (xav-fs-a64-v2-dump '((msr-sysreg 0 16640) (ret))) nil "disallowed msr-sysreg encoding: 16640")
+          (list "a64-neg-mrs-unlisted" (xav-fs-a64-v2-dump '((mrs-sysreg 0 16512) (ret))) nil "disallowed mrs-sysreg encoding: 16512")
+          (list "a64-neg-mrs-wo" (xav-fs-a64-v2-dump '((mrs-sysreg 0 18013) (ret))) nil "disallowed mrs-sysreg encoding: 18013")
+          (list "a64-neg-msr-ro" (xav-fs-a64-v2-dump '((msr-sysreg 0 24322) (ret))) nil "disallowed msr-sysreg encoding: 24322")
+          (list "a64-neg-msr-x28" (xav-fs-a64-v2-dump '((msr-sysreg 28 24345) (ret))) nil "forbidden msr-sysreg from x28")
+          (list "a64-neg-msr-tc-copy" (xav-fs-a64-v2-dump '((mov-rr 0 28) (msr-sysreg 0 24345) (ret))) nil "TC/unknown pointer")
+          (list "a64-neg-hvc-1" (xav-fs-a64-v2-dump '((hvc 1) (ret))) nil "only #0 allowed")
+          (list "a64-neg-smc-1" (xav-fs-a64-v2-dump '((smc 1) (ret))) nil "only #0 allowed")
+          (list "a64-neg-dead-hvc-1" (xav-fs-a64-v2-dump '((movz 0 7 0) (ret) (hvc 1))) nil "only #0 allowed")
+          (list "a64-neg-tlbi-asid" (xav-fs-a64-v2-dump '((tlbi-aside1is 0) (ret))) nil "tlbi-aside1is")
+          (list "a64-neg-tlbi-va" (xav-fs-a64-v2-dump '((tlbi-vae1is 0) (ret))) nil "tlbi-vae1is")
+          (list "a64-neg-daifset" (xav-fs-a64-v2-dump '((msr-daifset 2) (ret))) nil "msr-daifset")
+          (list "a64-neg-daifclr" (xav-fs-a64-v2-dump '((msr-daifclr 2) (ret))) nil "msr-daifclr")
+          (list "a64-neg-dead-tlbi" (xav-fs-a64-v2-dump '((movz 0 7 0) (ret) (tlbi-aside1is 0))) nil "tlbi-aside1is")
+          (list "a64-neg-svc" (xav-fs-a64-v2-dump '((svc 0) (ret))) nil "forbidden privileged/system instruction: svc")
+          (list "a64-neg-blr" (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (blr 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "unvalidated indirect call blr")
+          (list "a64-neg-rt-io"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_read_file") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "rt_b_read_file")
+          (list "a64-neg-rt-fd-open"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_fd_open") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "rt_b_fd_open")
+          (list "a64-neg-rt-ffi"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_ffi_call") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "rt_b_ffi_call"))
+        rt-bp "aarch64" t))))
+
+;; Verify all hosted and freestanding `--target` aliases parse to the expected `(arch arch-explicit fs-target)` triple.
+(def- xav-fs-check-target-aliases ((cases list)) -> (? str)
+  (if (null cases)
+    nil
+    (let* ((c (car cases))
+           (tr (nth 0 c))
+           (wa (nth 1 c))
+           (wfs (nth 2 c))
+           (pr (xav-parse-args-loop (list "--target" tr "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
+      (cond
+        ((null (car pr)) (cat "fs-irv target parse failed for " tr ": " (str (cdr pr))))
+        ((not (equal (get (cdr pr) "arch") wa)) (cat "fs-irv wrong arch for " tr))
+        ((not (get (cdr pr) "arch-explicit")) (cat "fs-irv missing arch-explicit for " tr))
+        ((not (eq (not (null (get (cdr pr) "fs-target"))) wfs)) (cat "fs-irv wrong fs-target for " tr))
+        ((not (and (get (cdr pr) "strict-unpriv") (get (cdr pr) "allow-priv-isa"))) (cat "fs-irv missing priv flags for " tr))
+        (t (xav-fs-check-target-aliases (cdr cases)))))))
+
+;; Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
+(def- xav-fs-test-target-and-root-binding ((rt-a list) (rt-b list)) -> (? str)
+  (let* ((e0 (xav-fs-check-target-aliases
+               '(("x86-64-none" "x86-64" t) ("x86_64-none" "x86-64" t) ("x86_64-unknown-none" "x86-64" t)
+                 ("x86-64-unknown-none" "x86-64" t) ("x86_64-none-elf" "x86-64" t)
+                 ("aarch64-none" "aarch64" t) ("arm64-none" "aarch64" t) ("aarch64-unknown-none" "aarch64" t)
+                 ("aarch64-none-elf" "aarch64" t)
+                 ("x86_64-linux" "x86-64" nil) ("x86-64-linux" "x86-64" nil) ("aarch64-linux" "aarch64" nil))))
+         (bad-t (xav-parse-args-loop '("--target" "riscv64-none") (xav-default-cfg)))
+         (x64-v1 (xav-fs-x64-dump '((4 0 7) (21))))
+         (x64-v2 (list 'xa-air-mir-dump-v2 "fs-v2" nil nil (list (list "xfn_fsv2" 0 0 t '((0 "xfn_fsv2") (4 0 7) (21)) nil (list 'ev 1 'sec)))))
+         (a64-v2 (xav-fs-a64-v2-dump '((movz 0 7 0) (ret))))
+         (a64-v1 (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "leaf_v1" 0 32 t '((lbl "leaf_v1") (movz 0 7 0) (ret))))))
+         (air-ok '(air-module m (func f () -> (val) (block entry () (ret nil)))))
+         (rt-leg (xav-a64-csp-legacy-tbls rt-b)))
+    (cond
+      ((not (null e0)) e0)
+      ((car bad-t) "fs-irv invalid --target riscv64-none unexpectedly parsed")
+      (t
+       (or (xav-fs-run-rows
+             (list (list "bind-fs-x64-v1" x64-v1 t nil)
+                   (list "bind-fs-x64-v2" x64-v2 t nil)
+                   (list "bind-fs-x64-rej-a64v2" a64-v2 nil "does not match")
+                   (list "bind-fs-x64-rej-a64v1" a64-v1 nil "does not match")
+                   (list "bind-fs-x64-rej-air" air-ok nil "requires a MIR dump"))
+             rt-b "x86-64" t)
+           (xav-fs-run-rows
+             (list (list "bind-fs-a64-v2" a64-v2 t nil)
+                   (list "bind-fs-a64-v1-noleg" a64-v1 nil "requires --legacy-dump")
+                   (list "bind-fs-a64-rej-x64v1" x64-v1 nil "does not match")
+                   (list "bind-fs-a64-rej-x64v2" x64-v2 nil "does not match")
+                   (list "bind-fs-a64-rej-air" air-ok nil "requires a MIR dump"))
+             rt-b "aarch64" t)
+           (xav-fs-run-rows (list (list "bind-fs-a64-v1-leg" a64-v1 t nil)) rt-leg "aarch64" t)
+           (xav-fs-run-rows
+             (list (list "bind-hosted-x64-v2" x64-v2 t nil)
+                   (list "bind-hosted-x64-air" air-ok t nil)
+                   (list "bind-hosted-x64-rej-a64" a64-v2 nil "does not match"))
+             rt-a "x86-64" nil)
+           (xav-fs-run-rows
+             (list (list "bind-hosted-a64-v2" a64-v2 t nil)
+                   (list "bind-hosted-a64-rej-x64" x64-v2 nil "does not match"))
+             rt-a "aarch64" nil)
+           (xav-fs-run-rows
+             (list (list "bind-auto-x64-v1" x64-v1 t nil)
+                   (list "bind-auto-x64-v2" x64-v2 t nil)
+                   (list "bind-auto-a64-v2" a64-v2 t nil)
+                   (list "bind-auto-air" air-ok t nil))
+             rt-a nil nil))))))
+
+;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
+(def xav-run-fs-irv-tests ((rt-a list) (rt-b list)) -> (? str)
+  (let ((rt-bp (xav-rt-with-allow-priv-isa rt-b)))
+    (or (xav-fs-test-x64-priv-isa rt-b rt-bp)
+        (xav-fs-test-a64-priv-isa rt-b rt-bp)
+        (xav-fs-test-target-and-root-binding rt-a rt-b))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -1577,13 +1791,16 @@
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((rc (xav-a64-csp-run-real comp td rt-a)))
-             (if (stringp rc)
-              (vec nil nn np nil rc)
-            (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
-              (if (null okct)
-                (vec nil nn np nil errct)
-                (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
-                  (if (null okr)
-                    (vec nil nn np logs errr)
-                    (vec t (fx+ (fx+ nn nct) rc) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))
+            (let ((fse (xav-run-fs-irv-tests rt-a rt-b)))
+              (if (not (null fse))
+                (vec nil nn np nil fse)
+                (let ((rc (xav-a64-csp-run-real comp td rt-a)))
+                  (if (stringp rc)
+                    (vec nil nn np nil rc)
+                    (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
+                      (if (null okct)
+                        (vec nil nn np nil errct)
+                        (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
+                          (if (null okr)
+                            (vec nil nn np logs errr)
+                            (vec t (fx+ (fx+ nn nct) rc) np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))))))))
