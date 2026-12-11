@@ -5703,6 +5703,7 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, align32P: unknown, singleRe
     } else if (((op === 4n) &&
       numberp(nth(2n, ins)) &&
       (nth(2n, ins) > 0n) &&
+      (nth(2n, ins) <= 9223372036854775807n) &&
       pairp(r1) &&
       (head(head(r1)) === 28n) &&
       (head(tail(head(r1))) === head(tail(ins))) &&

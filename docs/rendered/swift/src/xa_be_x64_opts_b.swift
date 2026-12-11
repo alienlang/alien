@@ -4750,6 +4750,7 @@ private func xaBeX64PpRawLoop(_ xs: Any?, _ ltM: Any?, _ align32P: Any?, _ singl
         } else if (op == 4 &&
             numberp(nth(2, ins)) &&
             nth(2, ins) > 0 &&
+            nth(2, ins) <= 9223372036854775807 &&
             pairp(r1) &&
             r1.0.0 == 28 &&
             cadr(r1.0) == cadr(ins) &&

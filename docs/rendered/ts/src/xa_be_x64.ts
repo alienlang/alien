@@ -1067,7 +1067,6 @@ export function xaBeX64RtFixedArityBHi(rtName: unknown, c5: unknown): unknown {
     {
       if ((al_equal(rtName, "rt_b_reverse") ||
         al_equal(rtName, "rt_b_read_file") ||
-        al_equal(rtName, "rt_b_sys_random_bytes") ||
         al_equal(rtName, "rt_b_recv_timeout") ||
         al_equal(rtName, "rt_b_recv_deadline") ||
         al_equal(rtName, "rt_b_recv_mbox_raw") ||
@@ -1101,6 +1100,7 @@ export function xaBeX64RtFixedArityBHi(rtName: unknown, c5: unknown): unknown {
         al_equal(rtName, "rt_b_sys_mkdir") ||
         al_equal(rtName, "rt_b_sys_unlink") ||
         al_equal(rtName, "rt_b_sys_readdir") ||
+        al_equal(rtName, "rt_b_sys_random_bytes") ||
         al_equal(rtName, "rt_b_slice_to_string") ||
         al_equal(rtName, "rt_b_slice_to_symbol") ||
         al_equal(rtName, "rt_b_shm_ring_attach") ||

@@ -3897,6 +3897,7 @@ def xa_be_x64_pp_raw_loop(xs, lt_m, align32_p, single_ret_p, acc):
         elif (al_num_eq(op, 4) and
             numberp(nth(2, ins)) and
             (nth(2, ins) > 0) and
+            (nth(2, ins) <= 9223372036854775807) and
             pairp(r1) and
             al_num_eq(head(head(r1)), 28) and
             al_num_eq(head(tail(head(r1))), head(tail(ins))) and

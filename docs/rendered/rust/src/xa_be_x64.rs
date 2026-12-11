@@ -936,7 +936,6 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
         114 => {
             if ((rt_name == "rt_b_reverse") ||
                 (rt_name == "rt_b_read_file") ||
-                (rt_name == "rt_b_sys_random_bytes") ||
                 (rt_name == "rt_b_recv_timeout") ||
                 (rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
@@ -969,6 +968,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_sys_mkdir") ||
                 (rt_name == "rt_b_sys_unlink") ||
                 (rt_name == "rt_b_sys_readdir") ||
+                (rt_name == "rt_b_sys_random_bytes") ||
                 (rt_name == "rt_b_slice_to_string") ||
                 (rt_name == "rt_b_slice_to_symbol") ||
                 (rt_name == "rt_b_shm_ring_attach") ||

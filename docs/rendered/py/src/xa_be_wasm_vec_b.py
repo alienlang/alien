@@ -284,15 +284,11 @@ def xa_be_wasm_emit_tree(ins, want, fx, mc, acc):
                                                     [xa_be_wasm_wrap(dt, cons(opc, head(r1))), tail(r1), 126]
                                             )((134 if al_equal(op, "l.shl") else (136 if al_equal(op, "l.shr") else 135)))
                                     )(xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a1))
-                            )((
-                                    (
-                                        cons(173, cons(167, head(r0)))
-                                        if al_num_eq(zm, 4294967295)
-                                        else cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-                                    )
-                                    if (al_equal(op, "l.shr") and (not (zm is None)))
-                                    else head(r0)
-                                ))
+                            )(((
+                                    cons(173, cons(167, head(r0)))
+                                    if al_num_eq(zm, 4294967295)
+                                    else cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
+                                ) if (al_equal(op, "l.shr") and (not (zm is None))) else (xa_be_wasm_wrap(dt, head(r0)) if (al_equal(op, "l.sar") and (not (zm is None))) else head(r0))))
                     )(xa_be_wasm_zmask(dt))
             )(xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc))
         ),

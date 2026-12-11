@@ -794,6 +794,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           } else {
             return al_cons(int64_t{131}, xa_obj_wasm_i64_const(zm, al_head(r0)));
           }
+        } else if (al_equal(op, "l.sar") && (!al_is_null(zm))) {
+          return xa_be_wasm_wrap(dt, al_head(r0));
         } else {
           return al_head(r0);
         }

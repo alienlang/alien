@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 109 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -355,10 +355,12 @@ func xaObjCoffEncodeUop(op any, useFpP any, slotsRev any) any {
 		}
 	} else if alEq(kind, alSym("alloc")) {
 		sz := nth(2, op)
-		if ((sz >= 8) && (sz <= 128) && ((sz & 7) == 0)) {
+		if (!(numberp(sz) && (!f64p(sz)) && (sz > 0) && (sz <= 4294967288) && ((sz & 7) == 0))) {
+			panic(alCat("xa-obj-coff-emit: invalid Win64 unwind alloc size: ", alStr(sz)))
+		} else if ((sz >= 8) && (sz <= 128)) {
 			info := alWrap((alShr(sz, 3) - 1))
 			return alCons((off | alWrap(alShl((2 | alWrap(alShl(info, 4))), 8))), slotsRev)
-		} else if ((sz > 128) && (sz <= 524280) && ((sz & 7) == 0)) {
+		} else if (sz <= 524280) {
 			s0 := (off | alWrap(alShl(1, 8)))
 			s1 := alShr(sz, 3)
 			return alCons(s1, alCons(s0, slotsRev))
@@ -371,15 +373,19 @@ func xaObjCoffEncodeUop(op any, useFpP any, slotsRev any) any {
 	} else if alEq(kind, alSym("save-xmm128")) {
 		xmm := (nth(2, op) & 15)
 		disp := nth(3, op)
-		scaled := alShr(disp, 4)
-		if (scaled <= 65535) {
-			s0 := (off | alWrap(alShl((8 | alWrap(alShl(xmm, 4))), 8)))
-			return alCons(scaled, alCons(s0, slotsRev))
+		if (!(numberp(disp) && (!f64p(disp)) && (disp >= 0) && (disp <= 4294967280) && ((disp & 15) == 0))) {
+			panic(alCat("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: ", alStr(disp)))
 		} else {
-			s0 := (off | alWrap(alShl((9 | alWrap(alShl(xmm, 4))), 8)))
-			s1 := (disp & 65535)
-			s2 := (alShr(disp, 16) & 65535)
-			return alCons(s2, alCons(s1, alCons(s0, slotsRev)))
+			scaled := alShr(disp, 4)
+			if (scaled <= 65535) {
+				s0 := (off | alWrap(alShl((8 | alWrap(alShl(xmm, 4))), 8)))
+				return alCons(scaled, alCons(s0, slotsRev))
+			} else {
+				s0 := (off | alWrap(alShl((9 | alWrap(alShl(xmm, 4))), 8)))
+				s1 := (disp & 65535)
+				s2 := (alShr(disp, 16) & 65535)
+				return alCons(s2, alCons(s1, alCons(s0, slotsRev)))
+			}
 		}
 	} else {
 		return slotsRev
@@ -601,6 +607,16 @@ func xaObjCoffEmitExtSyms(exts any, idx any, extM any, strRev any, strOff any, a
 	}
 }
 
+// Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
+// local
+func xaObjCoffChkRel32(val any, sname any) any {
+	if (numberp(val) && (!f64p(val)) && (val >= -2147483648) && (val <= 2147483647)) {
+		return val
+	} else {
+		panic(alCat("xa-obj-coff-emit: 32-bit relocation addend out of range for ", alCat(alStr(sname), alCat(": ", alStr(val)))))
+	}
+}
+
 // Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM any, acc any) any {
 	if (trelocs == nil) {
@@ -625,7 +641,8 @@ func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM 
 				if (sidx == nil) {
 					panic(alCat("xa-obj-coff-emit: undefined external symbol: ", sname))
 				} else {
-					pm1 := func() any { if (!(addend == 0)) { return xaObjCoffPatchU32(patchM, off, addend) }; return patchM }()
+					a32 := xaObjCoffChkRel32(addend, sname)
+					pm1 := func() any { if (!(a32 == 0)) { return xaObjCoffPatchU32(patchM, off, a32) }; return patchM }()
 					return xaObjCoffProcTrelocs(
 						alTail(trelocs),
 						textSz,
@@ -641,7 +658,7 @@ func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM 
 					panic(alCat("xa-obj-coff-emit: undefined local symbol: ", sname))
 				} else {
 					sidx := alHead(hit)
-					inl := (alTail(hit) + addend)
+					inl := xaObjCoffChkRel32((alTail(hit) + addend), sname)
 					pm1 := xaObjCoffPatchU32(patchM, off, inl)
 					return xaObjCoffProcTrelocs(
 						alTail(trelocs),
