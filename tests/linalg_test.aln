@@ -585,6 +585,34 @@
       (assert-true (f64< err 1.0e-12) "geom svd U^T*U orthonormal")
       (assert-true (fx= rk 29) "geom svd mat-rank == 29"))))
 
+;; Verifies LU on subnormal matrices and SVD/cond/rank-tol on high-dynamic-range matrices.
+(def- test-subnormal-lu-and-dynrange-svd () -> bool
+  (let* ((sv0 1.0e-315)
+         (a-sub (ok-m (la/mat-new 2 2 (f64-vec-from-list (list sv0 0.0 0.0 sv0))) "lu sub a"))
+         (b-sub (f64-vec-from-list (list (f64* 2.0 sv0) (f64* 3.0 sv0))))
+         (x-sub (match (la/lu-solve a-sub b-sub) ((r/Ok x) x) ((r/Err e) (error (cat "lu-solve sub: " e)))))
+         (a-dr (ok-m (la/mat-new 2 2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0e-200))) "svd dr a"))
+         (sv (match (la/svd a-dr) ((r/Ok x) x) ((r/Err e) (error (cat "svd dr: " e)))))
+         (s0 (f64-vec-ref (la/svdresult-s sv) 0))
+         (s1 (f64-vec-ref (la/svdresult-s sv) 1))
+         (cn (match (la/mat-cond a-dr) ((r/Ok x) x) ((r/Err e) (error (cat "cond dr: " e)))))
+         (rk (match (la/mat-rank-tol a-dr 1.0e-250) ((r/Ok x) x) ((r/Err e) (error (cat "rank dr: " e)))))
+         (a-rot (ok-m (la/mat-new 3 3 (f64-vec-from-list
+                        (list 1.0 0.0 0.0 0.0 1.0e-200 1.0e-200 0.0 1.0e-200 -1.0e-200))) "svd rot"))
+         (svr (match (la/svd a-rot) ((r/Ok x) x) ((r/Err e) (error (cat "svd rot: " e)))))
+         (sr1 (f64-vec-ref (la/svdresult-s svr) 1))
+         (sr2 (f64-vec-ref (la/svdresult-s svr) 2)))
+    (progn
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x-sub 0) 2.0)) 1.0e-12) "lu-solve sub x0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref x-sub 1) 3.0)) 1.0e-12) "lu-solve sub x1")
+      (assert-true (f64< (rm/f64-abs (f64- s0 1.0)) 1.0e-14) "svd dr s0")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ s1 1.0e-200) 1.0)) 1.0e-14) "svd dr s1")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ cn 1.0e200) 1.0)) 1.0e-14) "cond dr 1e200")
+      (assert-true (fx= rk 2) "rank-tol dr == 2")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ sr1 1.4142135623730951e-200) 1.0)) 1.0e-12) "svd rot s1")
+      (assert-true (f64< (rm/f64-abs (f64- (f64/ sr2 1.4142135623730951e-200) 1.0)) 1.0e-12) "svd rot s2")
+      t)))
+
 ;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -602,4 +630,5 @@
     (test-qr-mixed-columns)
     (test-qr-tiny-column)
     (test-svd-geometric-spectrum)
+    (test-subnormal-lu-and-dynrange-svd)
     "ALL_TESTS_PASSED"))

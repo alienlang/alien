@@ -334,6 +334,46 @@
                  (near (f64-vec-ref ok5 4) (f64-vec-ref d5 4) 0.0)))))))
 
 ;; Prepends name when the check failed.
+;; R445: csr-to-dense rejects corrupt out-of-range column indices and non-finite data.
+(def reg-r445-csr-dense () -> bool
+  (let ((bad-col (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 1))
+                                    (i32-vec-from-list (list 99)) (f64-vec-from-list (list 5.0))))
+        (bad-nan (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 1))
+                                    (i32-vec-from-list (list 0)) (f64-vec-from-list (list (f64/ 0.0 0.0))))))
+    (and (res/err-p (sp/csr-to-dense bad-col)) (res/err-p (sp/csr-to-dense bad-nan)))))
+
+;; R445: sparse-cg and sparse-bicgstab converge across extreme A and b scale combinations.
+(def reg-r445-iter-scale () -> bool
+  (let ((opts (sp/solve-opts 1.0e-10 0.0 100 10))
+        (x0 (f64-vec-make 2 0.0)))
+    (and
+      (match (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 0 1))
+                              (f64-vec-from-list (list 1.0e-150 1.0e-150)))
+        ((res/Err _e) nil)
+        ((res/Ok a)
+         (let ((b (f64-vec-from-list (list 1.0e-100 1.0e-100))))
+           (and (match (sp/sparse-cg a b x0 opts)
+                  ((res/Ok r) (and (fx= (sp/solveresult-status r) 0)
+                                   (near (f64-vec-ref (sp/solveresult-x r) 0) 1.0e50 1.0e-10)))
+                  ((res/Err _e) nil))
+                (match (sp/sparse-bicgstab a b x0 'none opts)
+                  ((res/Ok r) (and (fx= (sp/solveresult-status r) 0)
+                                   (near (f64-vec-ref (sp/solveresult-x r) 0) 1.0e50 1.0e-10)))
+                  ((res/Err _e) nil))))))
+      (match (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 0 1))
+                              (f64-vec-from-list (list 1.0e150 1.0e150)))
+        ((res/Err _e) nil)
+        ((res/Ok a)
+         (let ((b (f64-vec-from-list (list 1.0e100 1.0e100))))
+           (and (match (sp/sparse-cg a b x0 opts)
+                  ((res/Ok r) (and (fx= (sp/solveresult-status r) 0)
+                                   (near (f64-vec-ref (sp/solveresult-x r) 0) 1.0e-50 1.0e-10)))
+                  ((res/Err _e) nil))
+                (match (sp/sparse-bicgstab a b x0 'none opts)
+                  ((res/Ok r) (and (fx= (sp/solveresult-status r) 0)
+                                   (near (f64-vec-ref (sp/solveresult-x r) 0) 1.0e-50 1.0e-10)))
+                  ((res/Err _e) nil)))))))))
+
 (def- tally ((name str) (ok bool) (acc (list str))) -> (list str)
   (if ok acc (cons name acc)))
 
@@ -362,5 +402,7 @@
                     (tally "m5" (reg-m5))
                     (tally "m6-rk45" (reg-m6-rk45))
                     (tally "m6-rodas" (reg-m6-rodas))
-                    (tally "m7-axis-solve" (reg-m7-axis-solve)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=23 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "m7-axis-solve" (reg-m7-axis-solve))
+                    (tally "r445-csr-dense" (reg-r445-csr-dense))
+                    (tally "r445-iter-scale" (reg-r445-iter-scale)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=25 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
