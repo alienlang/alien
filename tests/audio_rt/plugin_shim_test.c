@@ -567,6 +567,32 @@ static int test_auv3_render_c(void) {
   CHECK(ad.active_ctx->pending_note_off_mask == 0ull, "AUv3 pending_note_off_mask must drain to 0");
   CHECK(ad.active_ctx->active_voice_mask == 0ull, "AUv3 voice 0 must clear after drain");
 
+  /* Regression: partial validation failure on channel 1 must NOT mutate channel 0's NULL output buffer! */
+  float small_buf[4] = {0.0f};
+  struct adsp_au_buffer bad_obufs[2];
+  memset(bad_obufs, 0, sizeof(bad_obufs));
+  bad_obufs[0].num_channels = 1u;
+  bad_obufs[0].data = NULL;
+  bad_obufs[0].data_byte_size = 0u;
+  bad_obufs[1].num_channels = 1u;
+  bad_obufs[1].data = small_buf;
+  bad_obufs[1].data_byte_size = sizeof(small_buf); /* < 128 * sizeof(float) */
+  struct adsp_au_buffer_list bad_olist = {2u, bad_obufs};
+  CHECK(adsp_auv3_render_c(&ad, 0, 128u, NULL, NULL, &bad_olist) == ADSP_AU_ERR_PARAM,
+        "AUv3 short channel 1 must fail with PARAM");
+  CHECK(bad_obufs[0].data == NULL && bad_obufs[0].data_byte_size == 0u,
+        "AUv3 param_err must not leave channel 0 mutated with internal scratch pointer");
+
+  /* Regression: single held gate span via adsp_auv3_render_c_locked succeeds cleanly. */
+  {
+    struct adsp_auv3_active_ctx *lctx = ad.active_ctx;
+    int lgap = 0;
+    CHECK(adsp_gate_try_enter(&lctx->gate, &lgap) == ADSP_GATE_ADMITTED, "AUv3 gate enter failed");
+    CHECK(adsp_auv3_render_c_locked(&ad, lctx, 0, 128u, NULL, NULL, &olist) == ADSP_AU_OK,
+          "AUv3 render_c_locked failed under held gate");
+    adsp_gate_exit(&lctx->gate);
+  }
+
   /* Repeated allocate/deallocate cycles + retired-list cleanup. */
   for (int i = 0; i < 4; ++i) {
     adsp_auv3_adapter_deallocate(&ad);
