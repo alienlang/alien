@@ -213,9 +213,19 @@
     (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win rej-ew-both rej-ss-out rej-ss-win
          ok-ss-exact rej-ss-exact-win rej-ss-cap1 ok-cat-exact rej-cat-over)))
 
+;; Verifies repeat-offset r1-1=0 rejection and depth-11 4-stream empty fourth-stream boundaries.
+(def- hostile-offsets-and-d11-streams () -> bool
+  (let ((rep0 (hex "28b52ffd0000080000413d000000015400010003"))
+        (d11-ok (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070100"))
+        (d11-bad (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070200"))
+        (zeros6 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+    (and (reject "repeat offset r1-1 == 0" (z/decompress rep0) "zstd: offset exceeds window or available history")
+         (expect "depth-11 4-stream empty fourth stream" (z/decompress d11-ok) zeros6)
+         (reject "depth-11 4-stream extra bit in empty fourth stream" (z/decompress d11-bad) "zstd: invalid Huffman literals"))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
