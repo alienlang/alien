@@ -134,7 +134,7 @@ function xaAirRtPalWinCore(): unknown {
           [
             sym("if"),
             [sym("!="), sym("no_avx"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0n, 4n]
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0n, 8n]
           ]
         ],
         [

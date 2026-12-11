@@ -1143,30 +1143,35 @@
                                        (fx+ off loc-len) (fx+ cd-sz cdh-len) (fx+ cnt 1)
                                        (strbuf-new 128) (cons comp (cons (strbuf-to-str l1) loc-chunks)) c1)))))))))))))
 
-  ;; Computes exact central directory capacity and bounded local !strbuf capacity up to first >= 512 B blob (<= 256 KiB).
+  ;; Computes bounded central-directory and local !strbuf initial capacities (each <= 256 KiB) without
+  ;; pre-allocating megabytes for oversized or invalid entries before validate-encode-entry runs.
   (def- zip-init-caps ((es (list ArchiveEntry)) (method i64) (loc i64) (cd i64) (open-loc bool)) -> (values i64 i64)
     (cond
       ((null es)
-       (let ((c-ok (if (> cd (max-output-bytes)) 65536 (imax cd 256))))
-         (if (and open-loc (fx<= (fx+ loc cd) 262144))
-           (values (imax (fx+ loc cd) 256) c-ok)
+       (let ((c-ok (imin (imax cd 256) 262144)))
+         (if (and open-loc (fx<= (fx+ loc c-ok) 262144))
+           (values (imax (fx+ loc c-ok) 256) c-ok)
            (values (imin (imax loc 128) 262144) c-ok))))
-      ((> cd (max-output-bytes)) (values 262144 65536))
+      ((and (fx>= cd 262144) (or (not open-loc) (fx>= loc 262144)))
+       (values (imin (imax loc 128) 262144) 262144))
       (t
        (let* ((e (car es))
-              (is-dir (eq (archiveentry-kind e) 'dir))
               (p (archiveentry-path e))
-              (nlen (if is-dir (fx+ (len p) 1) (len p)))
-              (mt (archiveentry-mtime e))
-              (elen (if (and (>= mt -2147483648) (<= mt 2147483647)) 9 0))
-              (cd2 (fx+ cd (fx+ (fx+ 46 nlen) elen)))
-              (sz (len (archiveentry-data e))))
-         (cond
-           ((not open-loc) (zip-init-caps (cdr es) method loc cd2 nil))
-           ((fx= method 8)
-            (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) (fxshr sz 1))) 262144) cd2 t))
-           ((fx>= sz 512) (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ 30 (fx+ nlen elen))) 262144) cd2 nil))
-           (t (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) sz)) 262144) cd2 t)))))))
+              (plen (len p)))
+         (if (fx> plen (max-path-bytes))
+           (values 256 256)
+           (let* ((is-dir (eq (archiveentry-kind e) 'dir))
+                  (nlen (if is-dir (fx+ plen 1) plen))
+                  (mt (archiveentry-mtime e))
+                  (elen (if (and (>= mt -2147483648) (<= mt 2147483647)) 9 0))
+                  (cd2 (imin (fx+ cd (fx+ (fx+ 46 nlen) elen)) 262144))
+                  (sz (len (archiveentry-data e))))
+             (cond
+               ((not open-loc) (zip-init-caps (cdr es) method loc cd2 nil))
+               ((fx= method 8)
+                (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) (fxshr sz 1))) 262144) cd2 t))
+               ((fx>= sz 512) (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ 30 (fx+ nlen elen))) 262144) cd2 nil))
+               (t (zip-init-caps (cdr es) method (imin (fx+ loc (fx+ (fx+ 30 (fx+ nlen elen)) sz)) 262144) cd2 t)))))))))
 
   ;; Packs ArchiveEntry list into a PKZIP .zip archive using explicit method, level, and comment options.
   (def zip-pack-opts ((entries (list ArchiveEntry)) (opts ZipPackOpts)) -> (res/Result str str)

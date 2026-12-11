@@ -13,8 +13,8 @@
                 ((_sz !f64-vec) (f64-vec-set ,v _sa _sv)))
            (f64-vec-set _sz _sb _su)))))
 
-  ;; Extracts one strided feature column 4-wide into a contiguous buffer.
-  (def- extract-col ((x f64-vec) (src i64) (stride i64) (i i64) (rows i64) (v !f64-vec)) -> !f64-vec
+  ;; Extracts one strided feature column into a contiguous buffer (param 0 enables __pwf).
+  (def- extract-col ((v !f64-vec) (x f64-vec) (src i64) (stride i64) (i i64) (rows i64)) -> f64-vec
     (cond
       ((fx<= (fx+ i 4) rows)
        (let* ((s1 (fx+ src stride)) (s2 (fx+ s1 stride)) (s3 (fx+ s2 stride))
@@ -22,21 +22,13 @@
               ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64-vec-ref x s1)))
               ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64-vec-ref x s2)))
               ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64-vec-ref x s3))))
-         (extract-col x (fx+ s3 stride) stride (fx+ i 4) rows w3)))
+         (extract-col w3 x (fx+ s3 stride) stride (fx+ i 4) rows)))
       ((fx= i rows) v)
-      (t (extract-col x (fx+ src stride) stride (fx+ i 1) rows (f64-vec-set v i (f64-vec-ref x src))))))
+      (t (extract-col (f64-vec-set v i (f64-vec-ref x src)) x (fx+ src stride) stride (fx+ i 1) rows))))
 
-  ;; Copies a contiguous column 4-wide into the quantile selection workspace.
-  (def- copy-f64 ((src f64-vec) (i i64) (n0 i64) (dst !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n0)
-       (let* (((w0 !f64-vec) (f64-vec-set dst i (f64-vec-ref src i)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64-vec-ref src (fx+ i 1))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64-vec-ref src (fx+ i 2))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64-vec-ref src (fx+ i 3)))))
-         (copy-f64 src (fx+ i 4) n0 w3)))
-      ((fx= i n0) dst)
-      (t (copy-f64 src (fx+ i 1) n0 (f64-vec-set dst i (f64-vec-ref src i))))))
+  ;; Copies a contiguous column into the reusable quantile selection workspace (param 0 enables __pwf).
+  (def- copy-f64 ((dst !f64-vec) (src f64-vec) (i i64) (n0 i64)) -> !f64-vec
+    (if (fx= i n0) dst (copy-f64 (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n0)))
 
   ;; Inserts one value into a sorted prefix for small subranges and median-of-five groups.
   (def- ins-f64 ((v !f64-vec) (lo i64) (i i64)) -> !f64-vec
@@ -61,22 +53,22 @@
     `(fx/ (fx- (fx* ,j ,rows) 1) 256))
 
   ;; Merges adjacent runs into dst for the O(N log N) fallback if Hoare hits its budget.
-  (def- merge-run ((src !f64-vec) (dst !f64-vec) (size i64) (run i64)
+  (def- merge-run ((dst !f64-vec) (src !f64-vec) (size i64) (run i64)
                    (a i64) (mid i64) (b i64) (end i64) (i i64)) -> !f64-vec
     (cond ((and (fx= i end) (fx= end size)) (sort-pass dst src size (fx* run 2) 0))
       ((fx= i end) (sort-pass src dst size run end))
       ((and (fx< a mid) (or (fx= b end) (not (f64> (f64-vec-ref src a) (f64-vec-ref src b)))))
        (let ((value (f64-vec-ref src a)))
-         (merge-run src (f64-vec-set dst i value) size run (fx+ a 1) mid b end (fx+ i 1))))
+         (merge-run (f64-vec-set dst i value) src size run (fx+ a 1) mid b end (fx+ i 1))))
       (t (let ((value (f64-vec-ref src b)))
-           (merge-run src (f64-vec-set dst i value) size run a mid (fx+ b 1) end (fx+ i 1))))))
+           (merge-run (f64-vec-set dst i value) src size run a mid (fx+ b 1) end (fx+ i 1))))))
 
   ;; Bottom-up merge sort fallback guaranteeing O(N log N) worst-case time on adversarial inputs.
   (def- sort-pass ((src !f64-vec) (dst !f64-vec) (size i64) (run i64) (i i64)) -> !f64-vec
     (if (fx>= run size) src
       (let* ((m (fx+ i run)) (e (fx+ m run))
              (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
-        (merge-run src dst size run i mid mid end i))))
+        (merge-run dst src size run i mid mid end i))))
 
   ;; Self-tail-recursive two-way Hoare partition: splits <=pivot in [lo, split) and >=pivot in [split, hi).
   ;; Holds the mismatched left value when has-held is true so every swap writes both lanes with zero redundant loads.
@@ -103,16 +95,16 @@
              (hoare w lo hi pivot (fx+ i 1) (fx- j 1) 0.0 nil qlo qhi rows budget)))))))
 
   ;; Copies [lo, lo+sz) from v into tmp, merge-sorts tmp in O(sz log sz), and writes the result back to v.
-  (def- sort-slice ((v !f64-vec) (lo i64) (i i64) (sz i64) (tmp !f64-vec)) -> !f64-vec
+  (def- sort-slice ((tmp !f64-vec) (v !f64-vec) (lo i64) (i i64) (sz i64)) -> !f64-vec
     (if (fx= i sz)
-      (copy-back (sort-pass tmp (f64-vec-make sz 0.0) sz 1 0) lo 0 sz v)
+      (copy-back v (sort-pass tmp (f64-vec-make sz 0.0) sz 1 0) lo 0 sz)
       (let ((val (f64-vec-ref v (fx+ lo i))))
-        (sort-slice v lo (fx+ i 1) sz (f64-vec-set tmp i val)))))
+        (sort-slice (f64-vec-set tmp i val) v lo (fx+ i 1) sz))))
 
-  ;; Writes a sorted slice back into [lo, lo+sz) in place.
-  (def- copy-back ((src f64-vec) (lo i64) (i i64) (sz i64) (dst !f64-vec)) -> !f64-vec
+  ;; Writes a sorted slice back into [lo, lo+sz) in place (param 0 enables __pwf).
+  (def- copy-back ((dst !f64-vec) (src f64-vec) (lo i64) (i i64) (sz i64)) -> !f64-vec
     (if (fx= i sz) dst
-      (copy-back src lo (fx+ i 1) sz (f64-vec-set dst (fx+ lo i) (f64-vec-ref src i)))))
+      (copy-back (f64-vec-set dst (fx+ lo i) (f64-vec-ref src i)) src lo (fx+ i 1) sz)))
 
   ;; Places every quantile rank in [qlo, qhi] at its exact sorted index without sorting inside buckets.
   ;; On adversarial budget exhaustion, sorts only the active [lo, hi) slice in guaranteed O(sz log sz).
@@ -124,25 +116,17 @@
         ((fx> budget sz)
          (let ((p (med3-val (f64-vec-ref v lo) (f64-vec-ref v (fx+ lo (fx/ sz 2))) (f64-vec-ref v (fx- hi 1)))))
            (hoare v lo hi p lo (fx- hi 1) 0.0 nil qlo qhi rows (fx- budget sz))))
-        (t (sort-slice v lo 0 sz (f64-vec-make sz 0.0))))))
+        (t (sort-slice (f64-vec-make sz 0.0) v lo 0 sz)))))
 
-  ;; Extracts the 255 exact quantile cuts into an L1-hot local vector.
-  (def- collect-cuts ((xs f64-vec) (rows i64) (j i64) (loc !f64-vec)) -> f64-vec
+  ;; Extracts the 255 exact quantile cuts into a compact L1-hot local vector (param 0 enables __pwf).
+  (def- collect-cuts ((loc !f64-vec) (xs f64-vec) (rows i64) (j i64)) -> f64-vec
     (if (fx= j 256) loc
-      (collect-cuts xs rows (fx+ j 1) (f64-vec-set loc (fx- j 1) (f64-vec-ref xs (qrank j rows))))))
+      (collect-cuts (f64-vec-set loc (fx- j 1) (f64-vec-ref xs (qrank j rows))) xs rows (fx+ j 1))))
 
-  ;; Copies the 255 local cuts into the flat threshold matrix 4-wide.
-  (def- store-cuts ((src f64-vec) (i i64) (off i64) (all !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) 255)
-       (let* ((d (fx+ off i))
-              ((w0 !f64-vec) (f64-vec-set all d (f64-vec-ref src i)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ d 1) (f64-vec-ref src (fx+ i 1))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ d 2) (f64-vec-ref src (fx+ i 2))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ d 3) (f64-vec-ref src (fx+ i 3)))))
-         (store-cuts src (fx+ i 4) off w3)))
-      ((fx= i 255) all)
-      (t (store-cuts src (fx+ i 1) off (f64-vec-set all (fx+ off i) (f64-vec-ref src i))))))
+  ;; Copies the 255 local cuts into the flat threshold matrix (param 0 enables __pwf).
+  (def- store-cuts ((all !f64-vec) (src f64-vec) (i i64) (off i64)) -> !f64-vec
+    (if (fx= i 255) all
+      (store-cuts (f64-vec-set all (fx+ off i) (f64-vec-ref src i)) src (fx+ i 1) off)))
 
   ;; Unrolled 8-step branch tree over a 255-cut L1 table: exact smallest bin with x <= cut[bin], or 255.
   (defmacro locate-255 (cs c127 x)
@@ -156,18 +140,10 @@
             (_b6 (if (f64> _xv (f64-vec-ref ,cs (fx+ _b5 1))) (fx+ _b5 2) _b5)))
        (if (f64> _xv (f64-vec-ref ,cs _b6)) (fx+ _b6 1) _b6)))
 
-  ;; Encodes one contiguous feature column 4-wide into contiguous feature-major bin IDs (feat * rows + i).
-  (def- encode-col ((col f64-vec) (cs f64-vec) (c127 f64) (i i64) (rows i64) (off i64) (v !u8-vec)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* ((d (fx+ off i))
-              ((w0 !u8-vec) (u8-vec-set v d (locate-255 cs c127 (f64-vec-ref col i))))
-              ((w1 !u8-vec) (u8-vec-set w0 (fx+ d 1) (locate-255 cs c127 (f64-vec-ref col (fx+ i 1)))))
-              ((w2 !u8-vec) (u8-vec-set w1 (fx+ d 2) (locate-255 cs c127 (f64-vec-ref col (fx+ i 2)))))
-              ((w3 !u8-vec) (u8-vec-set w2 (fx+ d 3) (locate-255 cs c127 (f64-vec-ref col (fx+ i 3))))))
-         (encode-col col cs c127 (fx+ i 4) rows off w3)))
-      ((fx= i rows) v)
-      (t (encode-col col cs c127 (fx+ i 1) rows off (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref col i)))))))
+  ;; Encodes one contiguous feature column into feature-major bin IDs (param 0 enables __pwf).
+  (def- encode-col ((v !u8-vec) (col f64-vec) (cs f64-vec) (c127 f64) (i i64) (rows i64) (off i64)) -> !u8-vec
+    (if (fx= i rows) v
+      (encode-col (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref col i))) col cs c127 (fx+ i 1) rows off)))
 
   ;; Copies 4 features of one row from feature-major cols into contiguous row-major bytes.
   (defmacro tr-four (cols i rows j dst v)
@@ -176,40 +152,39 @@
             ((_t2 !u8-vec) (u8-vec-set _t1 (fx+ ,dst 2) (u8-vec-ref ,cols (fx+ (fx* (fx+ ,j 2) ,rows) ,i)))))
        (u8-vec-set _t2 (fx+ ,dst 3) (u8-vec-ref ,cols (fx+ (fx* (fx+ ,j 3) ,rows) ,i)))))
 
-  ;; Transposes 16-feature column-major bins into contiguous row-major bins (16 fused stores per row).
-  (def- transpose-16 ((cols u8-vec) (i i64) (rows i64) (v !u8-vec)) -> u8-vec
+  ;; Transposes 16-feature column-major bins into contiguous row-major bins (param 0 enables __pwf).
+  (def- transpose-16 ((v !u8-vec) (cols u8-vec) (i i64) (rows i64)) -> u8-vec
     (if (fx= i rows) v
       (let* ((d (fx* i 16))
              ((w0 !u8-vec) (tr-four cols i rows 0 d v))
              ((w1 !u8-vec) (tr-four cols i rows 4 (fx+ d 4) w0))
              ((w2 !u8-vec) (tr-four cols i rows 8 (fx+ d 8) w1))
              ((w3 !u8-vec) (tr-four cols i rows 12 (fx+ d 12) w2)))
-        (transpose-16 cols (fx+ i 1) rows w3))))
+        (transpose-16 w3 cols (fx+ i 1) rows))))
 
-  ;; Transposes arbitrary-dimension column-major bins into row-major bins.
-  (def- transpose-gen ((cols u8-vec) (rows i64) (dim i64) (i i64) (j i64) (dst i64) (v !u8-vec)) -> u8-vec
+  ;; Transposes arbitrary-dimension column-major bins into row-major bins (param 0 enables __pwf).
+  (def- transpose-gen ((v !u8-vec) (cols u8-vec) (rows i64) (dim i64) (i i64) (j i64) (dst i64)) -> u8-vec
     (cond ((fx= i rows) v)
-      ((fx= j dim) (transpose-gen cols rows dim (fx+ i 1) 0 dst v))
-      ((fx<= (fx+ j 4) dim) (transpose-gen cols rows dim i (fx+ j 4) (fx+ dst 4) (tr-four cols i rows j dst v)))
-      (t (transpose-gen cols rows dim i (fx+ j 1) (fx+ dst 1)
-           (u8-vec-set v dst (u8-vec-ref cols (fx+ (fx* j rows) i)))))))
+      ((fx= j dim) (transpose-gen v cols rows dim (fx+ i 1) 0 dst))
+      ((fx<= (fx+ j 4) dim) (transpose-gen (tr-four cols i rows j dst v) cols rows dim i (fx+ j 4) (fx+ dst 4)))
+      (t (transpose-gen (u8-vec-set v dst (u8-vec-ref cols (fx+ (fx* j rows) i)))
+           cols rows dim i (fx+ j 1) (fx+ dst 1)))))
 
   ;; Freezes feature-major bins and builds their row-major transpose once per training matrix.
   (def- finish-bins ((cuts f64-vec) (cols u8-vec) (rows i64) (dim i64)) -> Bins
     (let* ((sz (u8-vec-len cols))
-           (rids (if (fx= dim 16) (transpose-16 cols 0 rows (u8-vec-make sz 0))
-                   (transpose-gen cols rows dim 0 0 0 (u8-vec-make sz 0)))))
+           (rids (if (fx= dim 16) (transpose-16 (u8-vec-make sz 0) cols 0 rows)
+                   (transpose-gen (u8-vec-make sz 0) cols rows dim 0 0 0))))
       (make-bins cuts cols rids)))
 
-  ;; Extracts, quantiles, and encodes each feature in one pass, then builds row-major bins once.
-  (def- bin-columns ((x f64-vec) (rows i64) (dim i64) (j i64)
-                     (cuts !f64-vec) (ids !u8-vec)) -> Bins
+  ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs.
+  (def- bin-columns ((x f64-vec) (rows i64) (dim i64) (j i64) (cuts !f64-vec) (ids !u8-vec)) -> Bins
     (if (fx= j dim) (finish-bins cuts ids rows dim)
-      (let* ((col (extract-col x j dim 0 rows (f64-vec-make rows 0.0)))
-             (work (part-quantiles (copy-f64 col 0 rows (f64-vec-make rows 0.0)) 0 rows 1 255 rows (fx* 16 rows)))
-             (cs (collect-cuts work rows 1 (f64-vec-make 255 0.0)))
-             ((cuts1 !f64-vec) (store-cuts cs 0 (fx* j 255) cuts))
-             ((ids1 !u8-vec) (encode-col col cs (f64-vec-ref cs 127) 0 rows (fx* j rows) ids)))
+      (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
+             (qs (part-quantiles (copy-f64 (f64-vec-make rows 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows)))
+             (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
+             ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* j 255)))
+             ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* j rows))))
         (bin-columns x rows dim (fx+ j 1) cuts1 ids1))))
 
   ;; Transforms a validated matrix into at most 256 ordinal bins per feature.

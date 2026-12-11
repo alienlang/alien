@@ -1,0 +1,1473 @@
+;;; lib/ml/recsys_serve_http.aln -- Coordinator actor and HTTP/1.1 router for RecSys serving v2.5.
+;;;
+;;; Extracted from examples/ml/serve_recsys.aln. Provides the micro-batching worker-pool
+;;; coordinator (backpressure, two-phase atomic reload, health probes, telemetry) and all
+;;; HTTP/1.1 endpoint handlers (/v1/predict, /v1/recommend, /v1/reload, /healthz, /readyz,
+;;; /v1/workers, /v1/metrics, /v1/shutdown, /v1/bench-rpc).
+
+(module ml.recsys_serve_http
+  (import acr_http :as http)
+  (import acr_net :as net)
+  (import sjson :as sjson)
+  (import str :as strx)
+  (import ml.recsys_serve :as rs)
+  (import ml.serve_pool :as sp)
+  (import ml.serve_quant :as sq)
+  (import ml.recsys_serve_cli :as rsc)
+  (export
+    CoordState make-coordstate coord-loop health-timer-loop
+    make-router handle-predict handle-reload handle-healthz
+    handle-readyz handle-workers handle-bench-rpc handle-metrics
+    handle-shutdown handle-recommend await-http-reply any-ge-loop)
+
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ready micro-batch awaiting a worker. Delay CSR construction until dispatch so ready work stays cancellable.
+  (struct ReadyBatch
+    (qs (list rsc/QueuedReq)))
+
+  ;; Raw prediction request buffered during reload draining/committing (parsed after version swap).
+  (struct RawPendingReq
+    (reply rsc/HttpReply)
+    (body str)
+    (is-bin bool)
+    (enqueue-ns i64)
+    (deadline-ns i64))
+
+  ;; Pending reload with an absolute commit deadline and a correlated reply target.
+  (struct ReloadJob
+    (reply rsc/HttpReply)
+    (dir str)
+    (deadline i64))
+
+  ;; Full coordinator state threaded through the tail-recursive event loop.
+  (struct CoordState
+    (pool sp/PoolState)
+    (worker-pids (pvec pid))
+    (daemon-pids (pvec i64))
+    (active-ver i64)
+    (active-schema rs/ServeSchema)
+    (active-dir str)
+    (engine sym)
+    (transport-mode str)
+    (fp32-bytes i64)
+    (active-bytes i64)
+    (telem rs/ServeTelemetry)
+    (start-ns i64)
+    (max-batch i64)
+    (max-wait-ms i64)
+    (max-queue i64)
+    (pending (list rsc/QueuedReq))
+    (pending-reqs i64)
+    (pending-items i64)
+    (deadline-ns i64)
+    (ready-q (list ReadyBatch))
+    (ready-reqs i64)
+    (held-raw (list RawPendingReq))
+    (held-reqs i64)
+    (reload-txn (? sp/ReloadTxn))
+    (reload-job (? ReloadJob))
+    (reload-queue (list ReloadJob))
+    (reload-next-id i64)
+    (staged-schema (? rs/ServeSchema))
+    (staged-fp32 i64)
+    (staged-act i64)
+    (rpc-batch-count i64)
+    (rpc-batch-us-sum i64)
+    (inflight (pvec (list rsc/QueuedReq)))
+    (probe-wid i64)
+    (probe-ref i64)
+    (probe-waiters (list rsc/HttpReply))
+    (deferred-probes (list rsc/HttpReply))
+    (active-digest str)
+    (staged-digest str)
+    (generations (pvec i64))
+    (batch-ids (pvec i64))
+    (control-wids (list i64))
+    (control-ids (pvec i64))
+    (bench-wid i64)
+    (inner-pids (pvec i64))
+    (proc-hs (pvec i64))
+    (sess-dirs (pvec str))
+    (restart-p bool)
+    (shutdown-timeout-ms i64))
+
+  ;; Returns t iff a reload transaction is in the committing phase (blocks ready-q dispatch).
+  (def- reload-committing-p ((tx (? sp/ReloadTxn))) -> bool
+    (and (not (null tx))
+         (eq (sp/reloadtxn-phase tx) 'committing)))
+
+  ;; Collects IDs of all healthy workers in pool state ps.
+  (def- healthy-ids-loop ((ps sp/PoolState) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((s (sp/pool-get-worker ps i)))
+        (healthy-ids-loop ps (fx+ i 1) n
+                          (if (eq (sp/workerslot-status s) 'healthy) (cons i acc) acc)))))
+
+  ;; Chooses a link not already reserved for control work, optionally requiring an idle slot.
+  (def- first-control-worker ((ps sp/PoolState) (reserved (list i64)) (i i64) (idle bool)) -> i64
+    (if (fx>= i (sp/pool-size ps)) -1
+      (let ((slot (sp/pool-get-worker ps i)))
+        (if (and (eq (sp/workerslot-status slot) 'healthy) (not (mem-i64-p i reserved))
+                 (or (not idle) (fx= (sp/workerslot-inflight slot) 0)))
+          i
+          (first-control-worker ps reserved (fx+ i 1) idle)))))
+
+  ;; Checks whether integer x appears in xs.
+  (def- mem-i64-p ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (mem-i64-p x (cdr xs)))))
+
+  ;; Broadcasts msg to every worker in worker-pids whose id is in wids.
+  (def- send-to-wids-loop ((wpids (pvec pid)) (wids (list i64)) (msg any)) -> bool (!io !actors)
+    (if (null wids)
+      t
+      (progn
+        (send (pvec-ref wpids (car wids)) msg)
+        (send-to-wids-loop wpids (cdr wids) msg))))
+
+  ;; Broadcasts msg to all N workers 0..n-1.
+  (def- send-to-all-workers-loop ((wpids (pvec pid)) (i i64) (n i64) (msg any)) -> bool (!io !actors)
+    (if (fx>= i n)
+      t
+      (progn
+        (send (pvec-ref wpids i) msg)
+        (send-to-all-workers-loop wpids (fx+ i 1) n msg))))
+
+  ;; Appends element x to the end of a FIFO list.
+  (def- snoc-ready ((xs (list ReadyBatch)) (x ReadyBatch)) -> (list ReadyBatch)
+    (append xs (list x)))
+
+  ;; Returns a copy of CoordState with updated fields for common state transitions.
+  (def- update-coord-pool-q ((st CoordState) (pool sp/PoolState) (telem rs/ServeTelemetry)
+                             (pending (list rsc/QueuedReq)) (pending-reqs i64) (pending-items i64)
+                             (deadline-ns i64) (ready-q (list ReadyBatch)) (ready-reqs i64)) -> CoordState
+    (coordstate-with-ready-reqs
+      (coordstate-with-ready-q
+        (coordstate-with-deadline-ns
+          (coordstate-with-pending-items
+            (coordstate-with-pending-reqs
+              (coordstate-with-pending (coordstate-with-telem (coordstate-with-pool st pool) telem) pending)
+              pending-reqs) pending-items) deadline-ns) ready-q) ready-reqs))
+
+  ;; Dispatches as many queued ReadyBatches as healthy worker capacity allows (blocked only during 'committing).
+  (def- dispatch-ready-batches! ((st CoordState)) -> CoordState (!io !actors !try)
+    (if (or (null (coordstate-ready-q st)) (reload-committing-p (coordstate-reload-txn st)))
+      st
+      (let ((sel (sp/pool-select-worker-except (coordstate-pool st) (coordstate-control-wids st))))
+        (if (null sel)
+          st
+          (let* ((wid (car sel))
+                 (pool2 (cdr sel))
+                 (rb (car (coordstate-ready-q st)))
+                 (rest-q (cdr (coordstate-ready-q st)))
+                 (qs (readybatch-qs rb))
+                 (id (rsc/next-rpc-id))
+                 (rem-reqs (fx- (coordstate-ready-reqs st) (len qs)))
+                 (msg (list 'exec qs id (pvec-ref (coordstate-generations st) wid) (coordstate-active-digest st)))
+                 (target (pvec-ref (coordstate-worker-pids st) wid))
+                 (sent (xa-try (lambda () (send target msg))))
+                 (ok (and (eq (at sent 0) 'ok) (at sent 1)))
+                 (next (if ok
+                         (coordstate-with-batch-ids
+                           (coordstate-with-inflight st (pvec-set (coordstate-inflight st) wid qs))
+                           (pvec-set (coordstate-batch-ids st) wid id))
+                         (progn
+                           (rsc/reply-batch-unavailable-loop qs "inference dispatch unavailable")
+                           (coordstate-with-telem st (record-n-errors (coordstate-telem st) (len qs)))))))
+            (dispatch-ready-batches!
+              (update-coord-pool-q next (if ok pool2 (coordstate-pool st)) (coordstate-telem next)
+                                   (coordstate-pending st) (coordstate-pending-reqs st)
+                                   (coordstate-pending-items st) (coordstate-deadline-ns st)
+                                   rest-q (if (fx< rem-reqs 0) 0 rem-reqs))))))))
+
+  ;; Coalesces pending requests into a ReadyBatch and dispatches immediately if capacity is available.
+  (def- flush-pending-to-pool! ((st CoordState)) -> CoordState (!io !actors !try)
+    (if (null (coordstate-pending st))
+      (dispatch-ready-batches! st)
+      (let* ((qs (reverse (coordstate-pending st)))
+             (rq2 (snoc-ready (coordstate-ready-q st) (make-readybatch qs))))
+        (->> (fx+ (coordstate-ready-reqs st) (len qs))
+          (update-coord-pool-q st
+            (coordstate-pool st)
+            (coordstate-telem st)
+            nil
+            0
+            0
+            0
+            rq2)
+          dispatch-ready-batches!))))
+
+  ;; Sums original body lengths to bound encoded actor messages before building a batch.
+  (def- pending-wire-bytes ((qs (list rsc/QueuedReq)) (n i64)) -> i64
+    (if (null qs) n (pending-wire-bytes (cdr qs) (fx+ n (rsc/queuedreq-wire-bytes (car qs))))))
+
+  ;; Empty placeholder request carried by passed-through binary QueuedReqs.
+  (def- wire-placeholder-req () -> rs/PredictRequest
+    (rs/make-predictrequest nil ""))
+
+  ;; Validates and admits one prediction request against the active model configuration. Non-HSTU binary bodies
+  ;; are only scanned (same checks and 400 messages as a full decode, zero allocation) and passed through.
+  (def- admit-predict-req! ((st CoordState) (reply rsc/HttpReply) (body str) (is-bin bool)
+                           (enq-ns i64) (dl-ns i64)) -> CoordState (!io !actors !try)
+    (let* ((schema (coordstate-active-schema st))
+           (mb (coordstate-max-batch st))
+           (pass (and is-bin (not (eq (rs/serveschema-model-type schema) 'hstu))))
+           (rp (cond
+                 (pass (rs/scan-predict-binary-schema body schema mb))
+                 (is-bin (rs/decode-predict-binary-schema body schema mb))
+                 (t (rs/parse-predict-request-schema body schema mb)))))
+      (admit-parsed-req! st reply rp (len body) is-bin enq-ns dl-ns (if pass body ""))))
+
+  ;; Admits a validated request into the open micro-batch window: rp is (ok . PredictRequest), or (ok . item-count)
+  ;; when raw holds the passed-through binary body, or (err . msg) which is answered 400.
+  (def- admit-parsed-req! ((st CoordState) (reply rsc/HttpReply) (rp (pair sym any)) (wire i64) (is-bin bool)
+                           (enq-ns i64) (dl-ns i64) (raw str)) -> CoordState (!io !actors !try)
+    (let ((mb (coordstate-max-batch st)))
+      (if (eq (car rp) 'err)
+        (progn
+          (rsc/send-http-reply! reply (list 'bad-request (str (cdr rp))))
+          (update-coord-pool-q st (coordstate-pool st) (rs/telemetry-record-error (coordstate-telem st))
+                               (coordstate-pending st) (coordstate-pending-reqs st)
+                               (coordstate-pending-items st) (coordstate-deadline-ns st)
+                               (coordstate-ready-q st) (coordstate-ready-reqs st)))
+        (let* ((raw-p (fx> (len raw) 0))
+               (req (if raw-p (wire-placeholder-req) (cdr rp)))
+               (n-items (if raw-p (cdr rp) (len (rs/predictrequest-items req))))
+               (qitem (rsc/make-queuedreq reply req is-bin enq-ns wire dl-ns raw n-items))
+               (pi (coordstate-pending-items st))
+               (pr (coordstate-pending-reqs st))
+               (mw (coordstate-max-wait-ms st)))
+          (cond
+            ;; Keep aggregate bodies within 4 MiB. Even small JSON IDs expanded to tagged
+            ;; cons cells and 10-byte integers then fit below the 64 MiB ACR encoder cap.
+            ((and (fx> pi 0) (or (fx> (fx+ pi n-items) mb)
+                                     (fx> (pending-wire-bytes (coordstate-pending st) wire) 4194304)))
+             (let ((st1 (flush-pending-to-pool! st)))
+               (if (or (fx>= n-items mb) (fx<= mw 0))
+                 (flush-pending-to-pool!
+                   (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1)
+                                        (list qitem) 1 n-items 0
+                                        (coordstate-ready-q st1) (coordstate-ready-reqs st1)))
+                 (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1)
+                                      (list qitem) 1 n-items (+ (sys-time-ns) (* mw 1000000))
+                                      (coordstate-ready-q st1) (coordstate-ready-reqs st1)))))
+            ;; Reaches max-batch or zero coalescing window: flush immediately.
+            ((or (fx>= (fx+ pi n-items) mb) (fx<= mw 0))
+             (flush-pending-to-pool!
+               (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
+                                    (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items) 0
+                                    (coordstate-ready-q st) (coordstate-ready-reqs st))))
+            ;; Accumulate into open micro-batch window.
+            (t
+             (let ((next-dl (if (fx= pr 0)
+                              (+ (sys-time-ns) (* mw 1000000))
+                              (coordstate-deadline-ns st))))
+               (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
+                                    (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items)
+                                    next-dl (coordstate-ready-q st) (coordstate-ready-reqs st)))))))))
+
+  ;; Replays all RawPendingReqs buffered during reload commit against the newly committed model version.
+  (def- replay-held-raw-loop! ((st CoordState) (raws (list RawPendingReq))) -> CoordState (!io !actors !try)
+    (if (null raws)
+      st
+      (let* ((r (car raws))
+             (st1 (if (>= (sys-time-ns) (rawpendingreq-deadline-ns r))
+                    (progn
+                      (rsc/send-http-reply! (rawpendingreq-reply r) (list 'timeout "prediction timed out"))
+                      (coordstate-with-telem st (rs/telemetry-record-error (coordstate-telem st))))
+                    (admit-predict-req! st (rawpendingreq-reply r) (rawpendingreq-body r)
+                                        (rawpendingreq-is-bin r) (rawpendingreq-enqueue-ns r)
+                                        (rawpendingreq-deadline-ns r)))))
+        (replay-held-raw-loop! st1 (cdr raws)))))
+
+  ;; Formats one worker JSON entry including its OS daemon PID for /v1/workers diagnostics.
+  (def- fmt-worker-diag-loop ((ps sp/PoolState) (dpids (pvec i64)) (i i64) (n i64)
+                              (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons "]" acc)))
+      (let* ((s (sp/pool-get-worker ps i))
+             (acc1 (if (fx= i 0) acc (cons "," acc)))
+             (obj (cat "{\"id\":" (str (sp/workerslot-id s))
+                       ",\"status\":\"" (symbol-to-string (sp/workerslot-status s)) "\""
+                       ",\"inflight\":" (str (sp/workerslot-inflight s))
+                       ",\"total_batches\":" (str (sp/workerslot-total-batches s))
+                       ",\"restarts\":" (str (sp/workerslot-restart-count s))
+                       ",\"transport\":\"" (sp/workerslot-transport s) "\""
+                       ",\"version\":" (str (sp/workerslot-version s))
+                       ",\"daemon_pid\":" (str (pvec-ref dpids i)) "}")))
+        (fmt-worker-diag-loop ps dpids (fx+ i 1) n (cons obj acc1)))))
+
+  ;; Formats full /v1/workers diagnostic JSON payload.
+  (def- format-workers-endpoint-json ((st CoordState)) -> str
+    (let* ((ps (coordstate-pool st))
+           (n (sp/pool-size ps))
+           (h (sp/pool-healthy-count ps))
+           (cnt (coordstate-rpc-batch-count st))
+           (avg-us (if (fx> cnt 0) (fx/ (coordstate-rpc-batch-us-sum st) cnt) 0)))
+      (cat "{\"version\":" (str (coordstate-active-ver st))
+           ",\"engine\":\"" (symbol-to-string (coordstate-engine st)) "\""
+           ",\"quant\":\"" (let ((e (coordstate-engine st))) (if (or (eq e 'legacy) (eq e 'fused)) "none" (symbol-to-string e))) "\""
+           ",\"model_type\":\"" (symbol-to-string (rs/serveschema-model-type (coordstate-active-schema st))) "\""
+           ",\"daemon_recovery\":\"" (if (coordstate-restart-p st) "restart" "fail-closed") "\""
+           ",\"transport_mode\":\"" (coordstate-transport-mode st) "\""
+           ",\"total_workers\":" (str n)
+           ",\"healthy_workers\":" (str h)
+           ",\"inflight_batches\":" (str (sp/pool-total-inflight ps))
+           ",\"fp32_bytes\":" (str (coordstate-fp32-bytes st))
+           ",\"active_bytes\":" (str (coordstate-active-bytes st))
+           ",\"avg_batch_rpc_us\":" (str avg-us)
+           ",\"workers\":" (fmt-worker-diag-loop ps (coordstate-daemon-pids st) 0 n (list "["))
+           "}")))
+
+  ;; Waits for N worker shutdown acknowledgements with a bounded deadline. A 'force-shutdown from main (its
+  ;; shutdown timeout expired, e.g. a SIGSTOPped daemon in fail-closed mode) SIGKILLs every tracked daemon and
+  ;; returns 'forced with the requester so no daemon can be orphaned.
+  (def- await-workers-stopped ((st CoordState) (rem i64) (deadline i64) (ah i64) (ab i64)) -> (list any)
+                              (!io !fs !fs-ro !exec !actors !try)
+    (if (fx<= rem 0) (list 'done ah ab)
+      (let ((ms (rsc/remaining-ms deadline)))
+        (if (fx<= ms 0) (list 'done -1 -1)
+          (recv-match
+            ((list 'worker-stopped _ h b)
+             (await-workers-stopped st (fx- rem 1) deadline
+               (if (or (fx< h 0) (fx< ah 0)) -1 (fx+ ah h))
+               (if (or (fx< b 0) (fx< ab 0)) -1 (fx+ ab b))))
+            ((list 'daemon-active wid dp ip ph dir)
+             (await-workers-stopped (coord-daemon-active st wid dp ip ph dir) rem deadline ah ab))
+            ((list 'force-shutdown rp)
+             (kill-all-daemons! st 0)
+             (list 'forced rp))
+            ((:after ms) (list 'done -1 -1)))))))
+
+  ;; Records a worker's current daemon identity (zeros after reaping, so it is never signalled again).
+  (def- coord-daemon-active ((st CoordState) (wid i64) (dp i64) (ip i64) (ph i64) (dir str)) -> CoordState
+    (if (or (fx< wid 0) (fx>= wid (pvec-len (coordstate-daemon-pids st))))
+      st
+      (coordstate-with-sess-dirs
+        (coordstate-with-proc-hs
+          (coordstate-with-inner-pids
+            (coordstate-with-daemon-pids st (pvec-set (coordstate-daemon-pids st) wid dp))
+            (pvec-set (coordstate-inner-pids st) wid ip))
+          (pvec-set (coordstate-proc-hs st) wid ph))
+        (pvec-set (coordstate-sess-dirs st) wid dir))))
+
+  ;; SIGKILLs one worker's daemon (and a distinct inner daemon) and removes its session dir; the owning worker
+  ;; still reaps the process handle, so the coordinator never waits on a child it does not own.
+  (def- kill-worker-daemon! ((st CoordState) (wid i64)) -> bool (!fs !fs-ro !exec !try)
+    (let ((dp (pvec-ref (coordstate-daemon-pids st) wid))
+          (ip (pvec-ref (coordstate-inner-pids st) wid)))
+      (rsc/kill-pid-9! dp)
+      (if (and (fx> ip 0) (not (fx= ip dp))) (rsc/kill-pid-9! ip) t)
+      (rsc/safe-cleanup-sess-dir! (pvec-ref (coordstate-sess-dirs st) wid))
+      t))
+
+  ;; SIGKILLs every tracked daemon (shutdown timeout path).
+  (def- kill-all-daemons! ((st CoordState) (i i64)) -> bool (!fs !fs-ro !exec !try)
+    (if (fx>= i (pvec-len (coordstate-daemon-pids st)))
+      t
+      (progn
+        (if (fx> (pvec-ref (coordstate-daemon-pids st) i) 0) (kill-worker-daemon! st i) t)
+        (kill-all-daemons! st (fx+ i 1)))))
+
+  ;; Fail-closed shutdown nudge: SIGKILLs daemons of stalled slots so workers blocked on a held reply wake up,
+  ;; reap the daemon and report unverifiable teardown instead of waiting for the shutdown timeout.
+  (def- nudge-stalled-daemons! ((st CoordState) (i i64)) -> bool (!fs !fs-ro !exec !try)
+    (let ((ps (coordstate-pool st)))
+      (if (fx>= i (sp/pool-size ps))
+        t
+        (progn
+          (if (and (eq (sp/workerslot-status (sp/pool-get-worker ps i)) 'stalled)
+                   (fx> (pvec-ref (coordstate-daemon-pids st) i) 0))
+            (kill-worker-daemon! st i)
+            t)
+          (nudge-stalled-daemons! st (fx+ i 1))))))
+
+  ;; Prunes expired queued requests (now >= deadline), answering each 504 before admission or dispatch.
+  (def- prune-queued-loop ((xs (list rsc/QueuedReq)) (now i64) (acc (list rsc/QueuedReq)) (items i64) (n-exp i64))
+    -> (list any) (!io !actors)
+    (if (null xs)
+      (list (reverse acc) items n-exp)
+      (let ((q (car xs)))
+        (if (>= now (rsc/queuedreq-deadline-ns q))
+          (progn
+            (rsc/send-http-reply! (rsc/queuedreq-reply q) (list 'timeout "prediction timed out"))
+            (prune-queued-loop (cdr xs) now acc items (fx+ n-exp 1)))
+          (prune-queued-loop (cdr xs) now (cons q acc) (fx+ items (rsc/queuedreq-n-items q))
+                             n-exp)))))
+
+  ;; Prunes expired requests from every ready batch, dropping batches that become empty.
+  (def- prune-ready-loop ((xs (list ReadyBatch)) (now i64) (acc (list ReadyBatch)) (n i64) (n-exp i64))
+    -> (list any) (!io !actors)
+    (if (null xs)
+      (list (reverse acc) n n-exp)
+      (let* ((pr (prune-queued-loop (readybatch-qs (car xs)) now nil 0 0))
+             (qs (nth 0 pr)))
+        (prune-ready-loop (cdr xs) now (if (null qs) acc (cons (make-readybatch qs) acc)) (fx+ n (len qs))
+                          (fx+ n-exp (nth 2 pr))))))
+
+  ;; Prunes expired raw requests held behind a reload.
+  (def- prune-raw-loop ((xs (list RawPendingReq)) (now i64) (acc (list RawPendingReq)) (n-exp i64))
+    -> (pair (list RawPendingReq) i64) (!io !actors)
+    (if (null xs)
+      (cons (reverse acc) n-exp)
+      (let ((r (car xs)))
+        (if (>= now (rawpendingreq-deadline-ns r))
+          (progn
+            (rsc/send-http-reply! (rawpendingreq-reply r) (list 'timeout "prediction timed out"))
+            (prune-raw-loop (cdr xs) now acc (fx+ n-exp 1)))
+          (prune-raw-loop (cdr xs) now (cons r acc) n-exp)))))
+
+  ;; True iff a queued request of xs has reached its deadline at now (allocation-free pre-check).
+  (def- any-queued-expired-p ((xs (list rsc/QueuedReq)) (now i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((>= now (rsc/queuedreq-deadline-ns (car xs))) t)
+      (t (any-queued-expired-p (cdr xs) now))))
+
+  ;; True iff a request of any ready batch has reached its deadline at now.
+  (def- any-ready-expired-p ((xs (list ReadyBatch)) (now i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((any-queued-expired-p (readybatch-qs (car xs)) now) t)
+      (t (any-ready-expired-p (cdr xs) now))))
+
+  ;; True iff a held raw request has reached its deadline at now.
+  (def- any-raw-expired-p ((xs (list RawPendingReq)) (now i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((>= now (rawpendingreq-deadline-ns (car xs))) t)
+      (t (any-raw-expired-p (cdr xs) now))))
+
+  ;; Prunes all expired pending, ready and held requests (#230: a fresh request is never stuck behind dead ones).
+  ;; The allocation-free scan keeps the per-message cost O(queue) reads when nothing has expired.
+  (def- prune-expired! ((st CoordState)) -> CoordState (!io !actors)
+    (if (or (fx= 0 (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
+            (let ((now0 (sys-time-ns)))
+              (not (or (any-queued-expired-p (coordstate-pending st) now0)
+                       (any-ready-expired-p (coordstate-ready-q st) now0)
+                       (any-raw-expired-p (coordstate-held-raw st) now0)))))
+      st
+      (let* ((now (sys-time-ns))
+             (pp (prune-queued-loop (reverse (coordstate-pending st)) now nil 0 0))
+             (pr (prune-ready-loop (coordstate-ready-q st) now nil 0 0))
+             (ph (prune-raw-loop (reverse (coordstate-held-raw st)) now nil 0))
+             (n-exp (fx+ (nth 2 pp) (fx+ (nth 2 pr) (cdr ph)))))
+        (if (fx= n-exp 0)
+          st
+          (let* ((kept-p (reverse (nth 0 pp)))
+                 (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st (reverse (car ph))) (len (car ph)))))
+            (update-coord-pool-q st1 (coordstate-pool st1) (record-n-errors (coordstate-telem st1) n-exp)
+                                 kept-p (len kept-p) (nth 1 pp)
+                                 (if (null kept-p) 0 (coordstate-deadline-ns st1))
+                                 (nth 0 pr) (nth 1 pr)))))))
+
+  ;; Re-validates one queued request against a target schema, returning (ok . QueuedReq') or (err . msg). A
+  ;; passed-through binary body is decoded under its own (previously validated) header and checked with the same
+  ;; validate-predict-request-for-schema rules and messages as a parsed request; it stays passed through unless
+  ;; the target is HSTU, which needs the parsed items.
+  (def- revalidate-queued-req ((q rsc/QueuedReq) (schema rs/ServeSchema) (mb i64)) -> (pair sym any)
+    (let* ((raw (rsc/queuedreq-wire q))
+           (raw-p (fx> (len raw) 0))
+           (dr (if raw-p
+                 (rs/decode-predict-binary raw (bytes-u32-at raw 12) (bytes-u32-at raw 16) 1073741824 nil)
+                 (cons 'ok (rsc/queuedreq-req q))))
+           (rv (if (eq (car dr) 'ok) (rs/validate-predict-request-for-schema (cdr dr) schema mb) dr)))
+      (cond
+        ((eq (car rv) 'err) rv)
+        ((not raw-p) (cons 'ok q))
+        ((eq (rs/serveschema-model-type schema) 'hstu)
+         (cons 'ok (rsc/queuedreq-with-wire (rsc/queuedreq-with-req q (cdr dr)) "")))
+        (t (cons 'ok q)))))
+
+  ;; Re-validates queued requests against a target schema, answering each mismatch 400.
+  (def- revalidate-queued-loop ((xs (list rsc/QueuedReq)) (schema rs/ServeSchema) (mb i64) (acc (list rsc/QueuedReq))
+                                (items i64) (n-bad i64)) -> (list any) (!io !actors)
+    (if (null xs)
+      (list (reverse acc) items n-bad)
+      (let* ((q (car xs))
+             (rv (revalidate-queued-req q schema mb)))
+        (if (eq (car rv) 'ok)
+          (revalidate-queued-loop (cdr xs) schema mb (cons (cdr rv) acc) (fx+ items (rsc/queuedreq-n-items (cdr rv))) n-bad)
+          (progn
+            (rsc/send-http-reply! (rsc/queuedreq-reply q)
+                              (list 'bad-request (cat "model config changed during reload: " (str (cdr rv)))))
+            (revalidate-queued-loop (cdr xs) schema mb acc items (fx+ n-bad 1)))))))
+
+  ;; Re-validates every undispatched queued request (pending window and ready batches) after a reload commit
+  ;; (#230 validate-predict-request-for-cfg semantics: a schema mismatch answers 400, never a padded 200).
+  (def- revalidate-queued! ((st CoordState)) -> CoordState (!io !actors)
+    (if (fx= 0 (fx+ (coordstate-pending-reqs st) (coordstate-ready-reqs st)))
+      st
+      (let* ((schema (coordstate-active-schema st))
+             (mb (coordstate-max-batch st))
+             (vp (revalidate-queued-loop (reverse (coordstate-pending st)) schema mb nil 0 0))
+             (vr (revalidate-ready-loop (coordstate-ready-q st) schema mb nil 0 0))
+             (kept-p (reverse (nth 0 vp))))
+        (update-coord-pool-q st (coordstate-pool st)
+                             (record-n-errors (coordstate-telem st) (fx+ (nth 2 vp) (nth 2 vr)))
+                             kept-p (len kept-p) (nth 1 vp) (if (null kept-p) 0 (coordstate-deadline-ns st))
+                             (nth 0 vr) (nth 1 vr)))))
+
+  ;; Re-validates every ready batch.
+  (def- revalidate-ready-loop ((xs (list ReadyBatch)) (schema rs/ServeSchema) (mb i64) (acc (list ReadyBatch))
+                               (n i64) (n-bad i64)) -> (list any) (!io !actors)
+    (if (null xs)
+      (list (reverse acc) n n-bad)
+      (let* ((vr (revalidate-queued-loop (readybatch-qs (car xs)) schema mb nil 0 0))
+             (qs (nth 0 vr)))
+        (revalidate-ready-loop (cdr xs) schema mb (if (null qs) acc (cons (make-readybatch qs) acc))
+                               (fx+ n (len qs)) (fx+ n-bad (nth 2 vr))))))
+
+  ;; Reserves a slot before any control work so no inference can queue behind a failing health RPC.
+  (def- reserve-control ((st CoordState) (wid i64) (id i64)) -> CoordState
+    (coordstate-with-control-ids
+      (coordstate-with-control-wids st (cons wid (coordstate-control-wids st)))
+      (pvec-set (coordstate-control-ids st) wid id)))
+
+  ;; Removes the control reservation while retaining the order of all other reserved slots.
+  (def- remove-control ((ids (list i64)) (wid i64) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc)
+      (remove-control (cdr ids) wid (if (fx= (car ids) wid) acc (cons (car ids) acc)))))
+
+  ;; Releases one control job, including the globally exclusive bench slot if applicable.
+  (def- release-control ((st CoordState) (wid i64)) -> CoordState
+    (let* ((s (coordstate-with-control-wids st (remove-control (coordstate-control-wids st) wid nil)))
+           (next (coordstate-with-control-ids s (pvec-set (coordstate-control-ids st) wid 0))))
+      (if (fx= wid (coordstate-bench-wid next)) (coordstate-with-bench-wid next -1) next)))
+
+  ;; Ignores a late control completion from a retired generation.
+  (def- release-matching-control ((st CoordState) (wid i64) (id i64)) -> CoordState
+    (if (and (fx> id 0) (fx= (pvec-ref (coordstate-control-ids st) wid) id)) (release-control st wid) st))
+
+  ;; Pings idle slots and retries a sync per unhealthy runtime, never sending traffic to a dead actor.
+  (def- health-check-workers-loop ((st CoordState) (i i64) (n i64)) -> CoordState (!io !actors)
+    (if (fx>= i n) st
+      (let* ((ps (coordstate-pool st))
+             (s (sp/pool-get-worker ps i))
+             (status (sp/workerslot-status s))
+             (st1
+               (cond
+                 ((mem-i64-p i (coordstate-control-wids st)) st)
+                 ((and (eq status 'unhealthy) (coordstate-restart-p st))
+                  (send (pvec-ref (coordstate-worker-pids st) i)
+                        (list 'sync-bundle (coordstate-active-dir st) (coordstate-active-ver st) (coordstate-active-digest st)))
+                  (coordstate-with-pool st (sp/pool-mark-syncing ps i (sp/workerslot-transport s) (sp/workerslot-version s))))
+                 ((and (eq status 'healthy) (fx= (sp/workerslot-inflight s) 0))
+                  (let ((id (rsc/next-rpc-id)))
+                    (send (pvec-ref (coordstate-worker-pids st) i) (list 'health-ping id))
+                    (reserve-control st i id)))
+                 (t st))))
+        (health-check-workers-loop st1 (fx+ i 1) n))))
+
+  ;; Counts failures even when a whole micro-batch was rejected by one runtime link.
+  (def- record-n-errors ((telem rs/ServeTelemetry) (n i64)) -> rs/ServeTelemetry
+    (if (fx<= n 0) telem
+      (record-n-errors (rs/telemetry-record-error telem) (fx- n 1))))
+
+  ;; Counts requests already assigned to workers towards the main admission limit.
+  (def- inflight-request-count ((qs (pvec (list rsc/QueuedReq))) (i i64) (acc i64)) -> i64
+    (if (fx>= i (pvec-len qs)) acc
+      (inflight-request-count qs (fx+ i 1) (fx+ acc (len (pvec-ref qs i))))))
+
+  ;; Finds a stalled link when the pool is unavailable, so 503s distinguish a temporary stall from a dead daemon.
+  (def- pool-stalled-p ((ps sp/PoolState) (i i64)) -> bool
+    (and (fx< i (sp/pool-size ps))
+         (or (eq (sp/workerslot-status (sp/pool-get-worker ps i)) 'stalled)
+             (pool-stalled-p ps (fx+ i 1)))))
+
+  ;; Finds a worker being respawned (restart mode), so admission can queue behind its recovery.
+  (def- pool-recovering-p ((ps sp/PoolState) (i i64)) -> bool
+    (and (fx< i (sp/pool-size ps))
+         (or (eq (sp/workerslot-status (sp/pool-get-worker ps i)) 'restarting)
+             (pool-recovering-p ps (fx+ i 1)))))
+
+  ;; Restart mode queues new work while a worker respawns (deadline pruning still answers 504); otherwise a
+  ;; pool with no healthy worker fails new work immediately with 503.
+  (def- pool-admits-p ((st CoordState) (ps sp/PoolState)) -> bool
+    (or (fx> (sp/pool-healthy-count ps) 0)
+        (and (coordstate-restart-p st) (pool-recovering-p ps 0))))
+
+  ;; Describes an unavailable pool without exposing daemon failure text to HTTP clients.
+  (def- pool-unavailable-reason ((ps sp/PoolState)) -> str
+    (if (pool-stalled-p ps 0) "inference runtime stalled" "inference runtime unavailable"))
+
+  ;; Clears the current transaction, leaving raw requests and queued reload jobs for the next admission pass.
+  (def- clear-reload ((st CoordState)) -> CoordState
+    (coordstate-with-reload-job (coordstate-with-reload-txn (coordstate-with-staged-schema st nil) nil) nil))
+
+  ;; Records a rejected reload and sends a correlated final verdict.
+  (def- reject-reload! ((st CoordState) (job ReloadJob) (tag sym) (why str)) -> CoordState (!io !actors)
+    (rsc/send-http-reply! (reloadjob-reply job) (list tag why))
+    (coordstate-with-telem st (rs/telemetry-record-reload-fail (coordstate-telem st))))
+
+  ;; Aborts before commit, with the abort ordered behind any in-progress stage on each worker mailbox.
+  (def- abort-reload-txn! ((st CoordState) (tag sym) (why str)) -> CoordState (!io !actors)
+    (let* ((tx (coordstate-reload-txn st))
+           (job (coordstate-reload-job st)))
+      (if (or (null tx) (null job)) st
+        (progn
+          (send-to-wids-loop (coordstate-worker-pids st) (sp/reloadtxn-expected-ids tx)
+                             (list 'abort-reload (sp/reloadtxn-id tx)))
+          (clear-reload (reject-reload! st job tag why))))))
+
+  ;; Marks excluded workers non-dispatchable before requesting sync to the new version.
+  (def- sync-other-workers! ((st CoordState) (committed (list i64)) (i i64)) -> CoordState (!io !actors)
+    (let ((ps (coordstate-pool st)))
+      (cond
+        ((fx>= i (sp/pool-size ps)) st)
+        ((mem-i64-p i committed) (sync-other-workers! st committed (fx+ i 1)))
+        (t
+         (let ((slot (sp/pool-get-worker ps i)))
+           (send (pvec-ref (coordstate-worker-pids st) i)
+                 (list 'sync-bundle (coordstate-active-dir st) (coordstate-active-ver st) (coordstate-active-digest st)))
+           (sync-other-workers!
+             (coordstate-with-pool st (sp/pool-mark-syncing ps i (sp/workerslot-transport slot)
+                                                         (sp/workerslot-version slot)))
+             committed (fx+ i 1)))))))
+
+  ;; Publishes only the commit-acknowledged workers; no raw predict is decoded until after this swap.
+  (def- complete-reload-commit! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
+    (let* ((ver (sp/reloadtxn-target-version tx))
+           (committed (sp/reloadtxn-committed-ok tx))
+           (st1 (coordstate-with-active-digest (coordstate-with-active-ver st ver) (coordstate-staged-digest st)))
+           (st2 (coordstate-with-active-dir st1 (sp/reloadtxn-bundle-dir tx)))
+           (cfg (coordstate-staged-schema st))
+           (job (coordstate-reload-job st))
+           (st3 (if (null cfg) st2 (coordstate-with-active-schema st2 cfg)))
+           (st4 (coordstate-with-active-bytes (coordstate-with-fp32-bytes st3 (coordstate-staged-fp32 st))
+                                            (coordstate-staged-act st)))
+           (st5 (coordstate-with-pool st4 (sp/pool-update-worker-versions (coordstate-pool st) committed ver)))
+           (st6 (sync-other-workers! st5 committed 0)))
+      (if (null job) nil (rsc/send-http-reply! (reloadjob-reply job) (list 'ok ver)))
+      (revalidate-queued! (clear-reload (coordstate-with-telem st6 (rs/telemetry-record-reload-ok (coordstate-telem st) ver))))))
+
+  ;; Finishes the commit barrier or waits for more acks. Excluded workers cannot serve until synced.
+  (def- advance-commit! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
+    (cond
+      ((null (sp/reloadtxn-expected-ids tx))
+       (abort-reload-txn! st 'unavailable "inference runtime unavailable"))
+      ((sp/reload-commit-complete-p tx) (complete-reload-commit! st tx))
+      (t (coordstate-with-reload-txn st tx))))
+
+  ;; Selects the next transaction only when previously admitted work has drained on the old schema.
+  (def- maybe-start-reload! ((st CoordState)) -> CoordState (!io !actors)
+    (let ((q (coordstate-reload-queue st)))
+      (if (or (null q) (not (null (coordstate-reload-txn st)))
+              (not (null (coordstate-pending st))) (not (null (coordstate-ready-q st)))
+              (fx> (sp/pool-total-inflight (coordstate-pool st)) 0) (not (null (coordstate-control-wids st))))
+        st
+        (let* ((job (car q))
+               (st1 (coordstate-with-reload-queue st (cdr q)))
+               (ps (coordstate-pool st))
+               (ids (healthy-ids-loop ps 0 (sp/pool-size ps) nil))
+               (tid (coordstate-reload-next-id st)))
+          (cond
+            ((fx= (rsc/remaining-ms (reloadjob-deadline job)) 0)
+             (maybe-start-reload! (reject-reload! st1 job 'cancelled "")))
+            ((null ids)
+             (maybe-start-reload! (reject-reload! st1 job 'unavailable (pool-unavailable-reason ps))))
+            (t
+             (send-to-wids-loop (coordstate-worker-pids st) ids (list 'stage-reload tid (reloadjob-dir job)))
+             (coordstate-with-reload-txn
+               (coordstate-with-reload-job (coordstate-with-reload-next-id st1 (fx+ tid 1)) job)
+               (sp/reload-begin tid (reloadjob-dir job) 0 ids))))))))
+
+  ;; Starts the irrevocable commit only before the deadline; cancellation thereafter cannot yield a 504.
+  (def- commit-if-live! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
+    (let ((job (coordstate-reload-job st)))
+      (if (or (null job) (fx= (rsc/remaining-ms (reloadjob-deadline job)) 0))
+        (abort-reload-txn! st 'cancelled "")
+        (let ((next (sp/reload-enter-committing (sp/reload-enter-draining tx))))
+          (send-to-wids-loop (coordstate-worker-pids st) (sp/reloadtxn-expected-ids next)
+                             (list 'commit-reload (sp/reloadtxn-id next) (sp/reloadtxn-bundle-dir next)))
+          (coordstate-with-reload-txn st next)))))
+
+  ;; Matches a worker message to its current transaction and expected phase.
+  (def- reload-event-p ((tx (? sp/ReloadTxn)) (tid i64) (wid i64) (phase sym)) -> bool
+    (and (not (null tx)) (fx= (sp/reloadtxn-id tx) tid) (eq (sp/reloadtxn-phase tx) phase)
+         (sp/reload-expected-p tx wid)))
+
+  ;; Accepts a stage only if all workers saw the same bundle identity, then checks the commit fence.
+  (def- accept-stage! ((st CoordState) (msg (list any))) -> CoordState (!io !actors)
+    (let* ((tx (coordstate-reload-txn st))
+           (wid (nth 1 msg))
+           (tid (nth 2 msg))
+           (ver (nth 3 msg))
+           (digest (nth 7 msg)))
+      (cond
+        ((or (null tx) (not (reload-event-p tx tid wid 'staging))) st)
+        ((and (not (null (sp/reloadtxn-staged-ok tx))) (not (equal (coordstate-staged-digest st) digest)))
+         (abort-reload-txn! st 'err "bundle changed during reload"))
+        (t
+         (let* ((tx1 (sp/reload-record-stage-ok tx wid))
+                (next (sp/make-reloadtxn tid 'staging (sp/reloadtxn-bundle-dir tx1) ver
+                         (sp/reloadtxn-expected-ids tx1) (sp/reloadtxn-staged-ok tx1)
+                         (sp/reloadtxn-failed-msg tx1) (sp/reloadtxn-committed-ok tx1)))
+                (st1 (coordstate-with-staged-digest (coordstate-with-staged-schema st (nth 4 msg)) digest))
+                (st2 (coordstate-with-staged-act (coordstate-with-staged-fp32 st1 (nth 5 msg)) (nth 6 msg)))
+                (st3 (coordstate-with-reload-txn st2 next)))
+           (if (sp/reload-stage-complete-p next) (commit-if-live! st3 next) st3))))))
+
+  ;; Removes a timed-out reload by its full HTTP correlation target, never by bundle path.
+  (def- cancel-queued-reload! ((st CoordState) (target rsc/HttpReply) (jobs (list ReloadJob))
+                               (kept (list ReloadJob))) -> CoordState (!io !actors)
+    (if (null jobs)
+      (coordstate-with-reload-queue st (reverse kept))
+      (let ((job (car jobs)))
+        (if (http-reply-equal-p (reloadjob-reply job) target)
+          (cancel-queued-reload! (reject-reload! st job 'cancelled "") target (cdr jobs) kept)
+          (cancel-queued-reload! st target (cdr jobs) (cons job kept))))))
+
+  ;; Clears expired predicts before dispatch (or suppresses their stale completion via HTTP correlation).
+  (def- filter-raw-request ((xs (list RawPendingReq)) (target rsc/HttpReply) (acc (list RawPendingReq))) -> (list RawPendingReq)
+    (if (null xs) (reverse acc)
+      (filter-raw-request (cdr xs) target
+        (if (http-reply-equal-p (rawpendingreq-reply (car xs)) target) acc (cons (car xs) acc)))))
+
+  ;; Removes a cancelled request from the open micro-batching window.
+  (def- filter-queued-request ((xs (list rsc/QueuedReq)) (target rsc/HttpReply) (acc (list rsc/QueuedReq))
+                               (items i64)) -> (pair (list rsc/QueuedReq) i64)
+    (if (null xs) (cons (reverse acc) items)
+      (let ((q (car xs)))
+        (if (http-reply-equal-p (rsc/queuedreq-reply q) target)
+          (filter-queued-request (cdr xs) target acc items)
+          (filter-queued-request (cdr xs) target (cons q acc) (fx+ items (rsc/queuedreq-n-items q)))))))
+
+  ;; Retains FIFO ready batches while dropping a cancelled request (and any newly empty batch).
+  (def- filter-ready-loop ((xs (list ReadyBatch)) (target rsc/HttpReply) (acc (list ReadyBatch)) (n i64))
+                         -> (pair (list ReadyBatch) i64)
+    (if (null xs) (cons (reverse acc) n)
+      (let* ((rs (filter-queued-request (readybatch-qs (car xs)) target nil 0))
+             (qs (car rs)))
+        (filter-ready-loop (cdr xs) target
+          (if (null qs) acc (cons (make-readybatch qs) acc)) (fx+ n (len qs))))))
+
+  ;; Removes a cancelled predict from all undispatched queues while preserving the remaining window.
+  (def- cancel-predict! ((st CoordState) (target rsc/HttpReply)) -> CoordState
+    (let* ((raw (filter-raw-request (coordstate-held-raw st) target nil))
+           (q (filter-queued-request (coordstate-pending st) target nil 0))
+           (ready (filter-ready-loop (coordstate-ready-q st) target nil 0))
+           (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st raw) (len raw))))
+      (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1) (car q) (len (car q)) (cdr q)
+                           (if (null (car q)) 0 (coordstate-deadline-ns st1)) (car ready) (cdr ready))))
+
+  ;; Rejects ready but undispatched batches without touching a live in-flight RPC.
+  (def- fail-ready-loop! ((xs (list ReadyBatch)) (why str)) -> bool (!io !actors)
+    (if (null xs) t
+      (progn (rsc/reply-batch-unavailable-loop (readybatch-qs (car xs)) why) (fail-ready-loop! (cdr xs) why))))
+
+  ;; Rejects requests still held raw behind a reload on a pool that cannot accept new work.
+  (def- fail-raw-loop! ((xs (list RawPendingReq)) (why str)) -> bool (!io !actors)
+    (if (null xs) t
+      (progn (rsc/send-http-reply! (rawpendingreq-reply (car xs)) (list 'unavailable why))
+             (fail-raw-loop! (cdr xs) why))))
+
+  ;; Fails queued reloads when no link remains usable (in-flight reload keeps its own fence).
+  (def- fail-reloads-loop! ((st CoordState) (jobs (list ReloadJob)) (why str)) -> CoordState (!io !actors)
+    (if (null jobs) (coordstate-with-reload-queue st nil)
+      (fail-reloads-loop! (reject-reload! st (car jobs) 'unavailable why) (cdr jobs) why)))
+
+  ;; Answers a coalesced readiness probe and clears its correlation target.
+  (def- finish-probe! ((st CoordState) (answer (list any))) -> CoordState (!io !actors)
+    (reply-probe-loop! (coordstate-probe-waiters st) answer)
+    (coordstate-with-probe-waiters (coordstate-with-probe-wid st -1) nil))
+
+  ;; Sends the same fresh probe result to each waiter with its own HTTP correlation target.
+  (def- reply-probe-loop! ((xs (list rsc/HttpReply)) (answer (list any))) -> bool (!io !actors)
+    (if (null xs) t
+      (progn (rsc/send-http-reply! (car xs) answer) (reply-probe-loop! (cdr xs) answer))))
+
+  ;; Main's fail-closed queue policy, generalized to a pool: other live slots can still serve.
+  (def- fail-queued! ((st CoordState) (why str)) -> CoordState (!io !actors)
+    (rsc/reply-batch-unavailable-loop (coordstate-pending st) why)
+    (fail-ready-loop! (coordstate-ready-q st) why)
+    (fail-raw-loop! (coordstate-held-raw st) why)
+    (let* ((n (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
+           (st1 (fail-reloads-loop! st (coordstate-reload-queue st) why))
+           (st2 (coordstate-with-held-reqs (coordstate-with-held-raw st1 nil) 0)))
+      (update-coord-pool-q st2 (coordstate-pool st2) (record-n-errors (coordstate-telem st2) n) nil 0 0 0 nil 0)))
+
+  ;; Holds raw requests until all pending reloads resolve, then applies the resulting schema in FIFO order.
+  (def- advance-coord! ((st CoordState)) -> CoordState (!io !actors !try)
+    (let* ((dispatched (dispatch-ready-batches! st))
+           (next (maybe-start-probe! (maybe-start-reload! dispatched))))
+      (if (and (null (coordstate-reload-txn next)) (null (coordstate-reload-queue next))
+               (not (null (coordstate-held-raw next))))
+        (replay-held-raw-loop! (coordstate-with-held-reqs (coordstate-with-held-raw next nil) 0)
+                               (reverse (coordstate-held-raw next)))
+        next)))
+
+  ;; A late job completion cannot release a replacement worker's new batch.
+  (def- current-batch-p ((st CoordState) (wid i64) (id i64)) -> bool
+    (fx= (pvec-ref (coordstate-batch-ids st) wid) id))
+
+  ;; Finishes accounting for one dispatched job, even if a transport failure preceded the batch result.
+  (def- release-job ((st CoordState) (wid i64) (n-ok i64) (items i64) (lats (list i64)) (us i64)) -> CoordState
+    (let* ((qs (pvec-ref (coordstate-inflight st) wid))
+           (telem (record-n-errors (coordstate-telem st) (fx- (len qs) n-ok)))
+           (ok (fx> n-ok 0))
+           (st1 (coordstate-with-batch-ids (coordstate-with-inflight st (pvec-set (coordstate-inflight st) wid nil))
+                                        (pvec-set (coordstate-batch-ids st) wid 0)))
+           (st2 (coordstate-with-pool st1 (sp/pool-release-worker (coordstate-pool st1) wid ok))))
+      (if ok
+        (coordstate-with-rpc-batch-us-sum
+          (coordstate-with-rpc-batch-count
+            (coordstate-with-telem st2 (rs/telemetry-record-batch telem n-ok items lats))
+            (fx+ (coordstate-rpc-batch-count st2) 1))
+          (fx+ (coordstate-rpc-batch-us-sum st2) us))
+        (coordstate-with-telem st2 telem))))
+
+  ;; Retires a dead runtime before any replacement can be admitted.
+  (def- coord-crash! ((st CoordState) (wid i64)) -> CoordState (!io !actors)
+    (rsc/reply-batch-unavailable-loop (pvec-ref (coordstate-inflight st) wid) "inference runtime unavailable")
+    (let* ((st1 (release-job (release-control st wid) wid 0 0 nil 0))
+           (ps (sp/pool-mark-restarting (coordstate-pool st1) wid))
+           (next (coordstate-with-pool st1 ps))
+           (tx (coordstate-reload-txn next)))
+      (cond
+        ((or (null tx) (not (sp/reload-expected-p tx wid))) next)
+        ((reload-committing-p tx) (advance-commit! next (sp/reload-remove-expected tx wid)))
+        (t (abort-reload-txn! next 'unavailable "inference runtime unavailable")))))
+
+  ;; A replacement is dispatchable only after it confirms the current bundle; stale restarts queue a sync.
+  (def- coord-recovered! ((st CoordState) (msg (list any))) -> CoordState (!io !actors)
+    (let* ((wid (nth 1 msg))
+           (tr (nth 2 msg))
+           (ver (nth 3 msg))
+           (dir (nth 4 msg))
+           (ps (coordstate-pool st))
+           (slot (sp/pool-get-worker ps wid))
+           (st1 (coordstate-with-generations
+                  (coordstate-with-daemon-pids st (pvec-set (coordstate-daemon-pids st) wid (nth 5 msg)))
+                  (pvec-set (coordstate-generations st) wid (nth 7 msg))))
+           (matches (and (fx= ver (coordstate-active-ver st)) (equal dir (coordstate-active-dir st))
+                         (equal (nth 6 msg) (coordstate-active-digest st)))))
+      (cond
+        ((and matches (eq (sp/workerslot-status slot) 'healthy) (fx= (sp/workerslot-version slot) ver)) st1)
+        ;; The reload barrier itself blocks dispatch. On commit, nonparticipants are fenced again
+        ;; before the new schema is published; on abort this exact-match slot is already usable.
+        (matches (coordstate-with-pool st1 (sp/pool-mark-recovered ps wid tr ver)))
+        ((and (fx= ver (coordstate-active-ver st)) (equal dir (coordstate-active-dir st)))
+         (coordstate-with-pool st1 (sp/pool-mark-unhealthy ps wid)))
+        (t
+         ;; A directory can be replaced without changing the version. Keep it offline until a health retry
+         ;; can verify the exact active manifest, rather than accepting a different model under the same label.
+         (send (pvec-ref (coordstate-worker-pids st1) wid)
+               (list 'sync-bundle (coordstate-active-dir st1) (coordstate-active-ver st1) (coordstate-active-digest st1)))
+         (coordstate-with-pool st1 (sp/pool-mark-syncing ps wid tr ver))))))
+
+  ;; Drops readiness waiters whose HTTP handlers have reached the five-second deadline.
+  (def- live-probe-waiters ((xs (list rsc/HttpReply)) (cutoff i64) (acc (list rsc/HttpReply))) -> (list rsc/HttpReply)
+    (if (null xs) acc
+      (live-probe-waiters (cdr xs) cutoff
+        (if (fx> (rsc/httpreply-nonce (car xs)) cutoff) (cons (car xs) acc) acc))))
+
+  ;; Starts one fresh INFO probe after the reload barrier, never at a partly staged version.
+  (def- maybe-start-probe! ((st CoordState)) -> CoordState (!io !actors)
+    (if (or (and (null (coordstate-probe-waiters st)) (null (coordstate-deferred-probes st)))
+            (fx>= (coordstate-probe-wid st) 0)
+            (not (null (coordstate-reload-txn st))) (not (null (coordstate-reload-queue st))))
+      st
+      (let* ((now (net/acr-monotonic-ns))
+             (all (append (coordstate-deferred-probes st) (coordstate-probe-waiters st)))
+             (waiters (live-probe-waiters all (fx- now 5000000000) nil))
+             (st1 (coordstate-with-probe-waiters (coordstate-with-deferred-probes st nil) waiters))
+             (ps (coordstate-pool st))
+             (wid (first-control-worker ps (coordstate-control-wids st) 0 nil)))
+        (cond
+          ((null waiters) st1)
+          ((fx< wid 0)
+           (finish-probe! st1 (list 'unavailable
+             (if (fx= (sp/pool-healthy-count ps) 0) (pool-unavailable-reason ps) "readiness probe pending"))))
+          (t
+           (send (pvec-ref (coordstate-worker-pids st) wid)
+                 (list 'probe now (pvec-ref (coordstate-generations st) wid)))
+           (coordstate-with-probe-ref (coordstate-with-probe-wid (reserve-control st1 wid now) wid) now))))))
+
+  ;; Probes admitted after a reload cannot join an INFO RPC queued before that reload.
+  (def- coord-probe! ((st CoordState) (reply rsc/HttpReply)) -> CoordState (!io !actors)
+    (let* ((defer (or (not (null (coordstate-reload-txn st))) (not (null (coordstate-reload-queue st)))))
+           (qs (if defer (coordstate-deferred-probes st) (coordstate-probe-waiters st)))
+           (waiters (live-probe-waiters qs (fx- (net/acr-monotonic-ns) 5000000000) nil)))
+      (cond
+        ((fx>= (len waiters) 128)
+         (rsc/send-http-reply! reply (list 'unavailable "readiness probe overloaded")) st)
+        (defer (coordstate-with-deferred-probes st (cons reply waiters)))
+        (t (coordstate-with-probe-waiters st (cons reply waiters))))))
+
+  ;; Handles prediction admission and worker lifecycle messages for the coordinator.
+  (def- coord-dispatch-work ((st CoordState) (tag sym) (msg any)) -> CoordState (!io !fs !fs-ro !exec !actors !try)
+    (let ((ps (coordstate-pool st))
+          (tx (coordstate-reload-txn st)))
+      (cond
+             ((or (eq tag 'predict) (eq tag 'predict-req))
+              (let* ((st0 (prune-expired! st))
+                     (ps0 (coordstate-pool st0))
+                     (reply (nth 1 msg))
+                     (dl-ns (nth 5 msg))
+                     (queued (fx+ (coordstate-pending-reqs st0)
+                                  (fx+ (coordstate-ready-reqs st0) (coordstate-held-reqs st0))))
+                     (total (fx+ queued (inflight-request-count (coordstate-inflight st0) 0 0))))
+                (cond
+                  ((not (pool-admits-p st0 ps0))
+                   (rsc/send-http-reply! reply (list 'unavailable (pool-unavailable-reason ps0)))
+                   (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0))))
+                  ((>= (sys-time-ns) dl-ns)
+                   (rsc/send-http-reply! reply (list 'timeout "prediction timed out"))
+                   (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0))))
+                  ((fx>= total (coordstate-max-queue st0))
+                   (rsc/send-http-reply! reply (list 'overloaded))
+                   (coordstate-with-telem st0 (rs/telemetry-record-429 (coordstate-telem st0))))
+                  ((eq tag 'predict-req)
+                   (if (or (not (null tx)) (not (null (coordstate-reload-queue st0))))
+                     (progn
+                       (rsc/send-http-reply! reply (list 'unavailable "model reload in progress"))
+                       st0)
+                     (admit-parsed-req! st0 reply
+                                        (rs/validate-predict-request-for-schema (nth 2 msg) (coordstate-active-schema st0)
+                                                                                (coordstate-max-batch st0))
+                                        4096 nil (nth 4 msg) dl-ns "")))
+                  ((or (not (null tx)) (not (null (coordstate-reload-queue st0))))
+                   (let ((raw (make-rawpendingreq reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))
+                     (coordstate-with-held-reqs (coordstate-with-held-raw st0 (cons raw (coordstate-held-raw st0)))
+                                              (fx+ (coordstate-held-reqs st0) 1))))
+                  (t (admit-predict-req! st0 reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))))
+             ((eq tag 'daemon-active)
+              (coord-daemon-active st (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg) (nth 5 msg)))
+             ((eq tag 'cancel) (cancel-predict! st (nth 1 msg)))
+             ((eq tag 'worker-reply)
+              (let ((wid (nth 1 msg)) (id (nth 2 msg)))
+                (if (current-batch-p st wid id)
+                  (send (nth 3 msg) (cons (nth 4 msg) (nth 5 msg))) nil)
+                st))
+             ((eq tag 'worker-done)
+              (let ((wid (nth 1 msg)) (id (nth 2 msg)))
+                (if (current-batch-p st wid id)
+                  (release-job st wid (nth 3 msg) (nth 4 msg) (nth 5 msg) (nth 6 msg)) st)))
+             ((eq tag 'worker-failed)
+              (if (current-batch-p st (nth 1 msg) (nth 2 msg)) (release-job st (nth 1 msg) 0 0 nil 0) st))
+             ((eq tag 'worker-crashed) (coord-crash! st (nth 1 msg)))
+             ((eq tag 'worker-recovered) (coord-recovered! st msg))
+             ((eq tag 'worker-unhealthy)
+              (let* ((pool (sp/pool-mark-unhealthy ps (nth 1 msg)))
+                     (next (coordstate-with-pool st pool)))
+                ;; Work queued behind a failed respawn must not wait for its deadline.
+                (if (pool-admits-p next pool) next (fail-queued! next (pool-unavailable-reason pool)))))
+             ((eq tag 'link-state)
+              (let* ((wid (nth 1 msg))
+                     (link (nth 2 msg))
+                     (pool (sp/pool-link-state ps wid link))
+                     (next (coordstate-with-pool st pool))
+                     (why (pool-unavailable-reason pool))
+                     (st0 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid next)))
+                            (finish-probe! next (list 'unavailable why)) next))
+                     ;; A dead link can never answer its control job (e.g. a failed fail-closed health ping): release
+                     ;; the reservation so reloads, probes and bench requests keep using the surviving workers.
+                     (st1 (if (eq link 'dead) (release-control st0 wid) st0)))
+                ;; Best-effort cleanup or an INFO probe can discover death outside the batch error path.
+                (if (and (eq link 'dead) (coordstate-restart-p st)
+                         (not (eq (sp/workerslot-status (sp/pool-get-worker ps wid)) 'dead))
+                         (eq (sp/workerslot-status (sp/pool-get-worker pool wid)) 'dead))
+                  (send (pvec-ref (coordstate-worker-pids st) wid)
+                        (list 'health-ping 0 (pvec-ref (coordstate-generations st) wid))) nil)
+                (if (and (not (eq link 'ok)) (fx= (sp/pool-healthy-count pool) 0))
+                  (fail-queued! st1 why) st1)))
+             (t st))))
+
+  ;; Handles reload, health probe, metrics, and control messages for the coordinator.
+  (def- coord-dispatch-ctrl ((st CoordState) (tag sym) (msg any)) -> CoordState (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ps (coordstate-pool st))
+           (n (sp/pool-size ps))
+           (tx (coordstate-reload-txn st)))
+      (cond
+             ((eq tag 'reload)
+              (let ((job (make-reloadjob (nth 1 msg) (nth 2 msg) (nth 3 msg))))
+                (cond
+                  ((fx= (sp/pool-healthy-count ps) 0) (reject-reload! st job 'unavailable (pool-unavailable-reason ps)))
+                  ((fx>= (len (coordstate-reload-queue st)) 16) (reject-reload! st job 'overloaded ""))
+                  (t (coordstate-with-reload-queue (flush-pending-to-pool! st)
+                       (append (coordstate-reload-queue st) (list job)))))))
+             ((eq tag 'reload-cancel)
+              (let ((target (nth 1 msg)) (job (coordstate-reload-job st)))
+                (if (and (not (null job)) (http-reply-equal-p target (reloadjob-reply job)))
+                  (if (reload-committing-p tx) st (abort-reload-txn! st 'cancelled ""))
+                  (cancel-queued-reload! st target (coordstate-reload-queue st) nil))))
+             ((eq tag 'stage-ok) (accept-stage! st msg))
+             ((eq tag 'stage-err)
+              (let ((why (nth 3 msg)))
+                (if (reload-event-p tx (nth 2 msg) (nth 1 msg) 'staging)
+                  (if (sq/link-fatal-err-p why)
+                    (abort-reload-txn! st 'unavailable "inference runtime unavailable")
+                    (abort-reload-txn! st 'err why))
+                  st)))
+             ((eq tag 'commit-ok)
+              (if (and (not (null tx)) (reload-event-p tx (nth 2 msg) (nth 1 msg) 'committing))
+                (advance-commit! st (sp/reload-record-commit-ok tx (nth 1 msg))) st))
+             ((eq tag 'commit-err)
+              (if (and (not (null tx)) (reload-event-p tx (nth 2 msg) (nth 1 msg) 'committing))
+                (let* ((wid (nth 1 msg))
+                       (slot (sp/pool-get-worker ps wid))
+                       (pool (sp/pool-mark-syncing ps wid (sp/workerslot-transport slot) (sp/workerslot-version slot))))
+                  (advance-commit! (coordstate-with-pool st pool) (sp/reload-remove-expected tx wid)))
+                st))
+             ((eq tag 'health-tick)
+              (if (or (not (null tx)) (not (null (coordstate-reload-queue st)))) st
+                (health-check-workers-loop st 0 n)))
+             ((or (eq tag 'health-done) (eq tag 'bench-done)) (release-matching-control st (nth 1 msg) (nth 2 msg)))
+             ((eq tag 'metrics)
+              (let* ((up (/ (- (sys-time-ns) (coordstate-start-ns st)) 1000000))
+                     (body (if (nth 2 msg) (rs/format-metrics-prom (coordstate-telem st) up)
+                             (rs/format-metrics-json (coordstate-telem st) up))))
+                (rsc/send-http-reply! (nth 1 msg) (list 'ok body)) st))
+             ((eq tag 'health) (coord-probe! st (nth 1 msg)))
+             ((eq tag 'probe-done)
+              (let ((st1 (release-matching-control st (nth 1 msg) (nth 2 msg))))
+                (if (and (fx= (coordstate-probe-wid st) (nth 1 msg)) (fx= (coordstate-probe-ref st) (nth 2 msg)))
+                (let ((res (nth 3 msg)))
+                  (finish-probe! st1
+                    (if (and (eq (car res) 'ok) (fx= (nth 4 msg) (coordstate-active-ver st))
+                             (equal (nth 5 msg) (coordstate-active-digest st)))
+                      (list 'ok (nth 4 msg) (car (cdr res)) (cdr (cdr res)) (sp/pool-healthy-count ps) n)
+                      (list 'unavailable (pool-unavailable-reason ps)))))
+                st1)))
+             ((eq tag 'workers)
+              (rsc/send-http-reply! (nth 1 msg) (list 'ok (format-workers-endpoint-json st))) st)
+             ((eq tag 'active-schema)
+              (rsc/send-http-reply! (nth 1 msg) (list 'ok (coordstate-active-ver st) (coordstate-active-schema st))) st)
+             ((eq tag 'bench-rpc)
+              (let ((wid (first-control-worker ps (coordstate-control-wids st) 0 t))
+                    (reply (nth 1 msg)))
+                (if (or (fx< wid 0) (fx>= (coordstate-bench-wid st) 0) (not (null tx))
+                        (not (null (coordstate-reload-queue st))))
+                  (progn (rsc/send-http-reply! reply (list 'err "no idle worker available for bench-rpc")) st)
+                  (progn
+                    (send (pvec-ref (coordstate-worker-pids st) wid)
+                          (list 'bench-rpc reply (nth 2 msg) (+ (sys-time-ns) 30000000000)))
+                    (coordstate-with-bench-wid (reserve-control st wid (rsc/httpreply-nonce reply)) wid)))))
+             (t st))))
+
+  ;; Processes one coordinator message, preserving FIFO admission and per-worker link state.
+  (def- coord-dispatch ((st CoordState) (msg any)) -> sym (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tag (if (pairp msg) (car msg) nil))
+           (ps (coordstate-pool st))
+           (n (sp/pool-size ps)))
+      (cond
+        ((eq tag 'shutdown)
+         (fail-queued! st "server unavailable")
+         (finish-probe! st (list 'unavailable "server unavailable"))
+         (reply-probe-loop! (coordstate-deferred-probes st) (list 'unavailable "server unavailable"))
+         (if (coordstate-restart-p st) nil (nudge-stalled-daemons! st 0))
+         (send-to-all-workers-loop (coordstate-worker-pids st) 0 n (list 'shutdown (self)))
+         (let ((res (await-workers-stopped st n (+ (sys-time-ns) (* (+ (coordstate-shutdown-timeout-ms st) 5000) 1000000))
+                                           0 0)))
+           (if (eq (car res) 'forced)
+             (send (nth 1 res) (list 'force-shutdown-done))
+             (send (nth 1 msg) (list 'shutdown-done (nth 1 res) (nth 2 res)))))
+         'stopped)
+        ((eq tag 'force-shutdown)
+         (kill-all-daemons! st 0)
+         (send (nth 1 msg) (list 'force-shutdown-done))
+         'stopped)
+        ((or (eq tag 'reload) (eq tag 'reload-cancel) (eq tag 'stage-ok) (eq tag 'stage-err)
+             (eq tag 'commit-ok) (eq tag 'commit-err) (eq tag 'health-tick) (eq tag 'health-done)
+             (eq tag 'bench-done) (eq tag 'metrics) (eq tag 'health) (eq tag 'probe-done)
+             (eq tag 'workers) (eq tag 'active-schema) (eq tag 'bench-rpc))
+         (coord-loop (coord-dispatch-ctrl st tag msg)))
+        (t (coord-loop (coord-dispatch-work st tag msg))))))
+
+  ;; Tail-recursive batching coordinator actor loop using recv when idle and recv-timeout when batching.
+  (def coord-loop ((state CoordState)) -> sym (!io !fs !fs-ro !exec !actors !try)
+    (let ((st (advance-coord! (prune-expired! state))))
+    (if (fx= (coordstate-pending-reqs st) 0)
+      (coord-dispatch st (recv))
+      (let ((rem (rsc/remaining-ms (coordstate-deadline-ns st))))
+        (if (fx<= rem 0)
+          (coord-loop (flush-pending-to-pool! st))
+          (let ((got (recv-timeout rem)))
+            (if (null got)
+              (coord-loop (flush-pending-to-pool! st))
+              (coord-dispatch st (cdr got)))))))))
+
+  ;; Periodic health check timer actor that notifies coord every interval-ms until stopped.
+  (def health-timer-loop ((coord pid) (interval-ms i64)) -> sym (!io !actors)
+    (let ((got (recv-timeout interval-ms)))
+      (if (and (not (null got)) (pairp (cdr got)) (eq (car (cdr got)) 'stop))
+        'stopped
+        (progn
+          (send coord (list 'health-tick))
+          (health-timer-loop coord interval-ms)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP/1.1 Route Handlers (JSON default + application/x-alien-recsys binary)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks whether any '&'-delimited query parameter equals "format=prom".
+  (def- query-prom-parts-p ((parts (list str))) -> bool
+    (cond
+      ((null parts) nil)
+      ((equal (car parts) "format=prom") t)
+      (t (query-prom-parts-p (cdr parts)))))
+
+  ;; Returns t iff query string contains exact parameter format=prom.
+  (def- query-prom-p ((q str)) -> bool
+    (if (or (not (stringp q)) (fx= (len q) 0))
+      nil
+      (query-prom-parts-p (strx/split-char q 38))))
+
+  ;; Parses optional integer query parameter "iters=N" from query string q.
+  (def- query-iters-loop ((parts (list str)) (dflt i64)) -> i64
+    (if (null parts)
+      dflt
+      (let ((p (car parts)))
+        (if (strx/starts-with p "iters=")
+          (let ((v (strx/parse-int-strict (sub p 6 (len p)))))
+            (if (and (not (null v)) (fx> v 0) (fx<= v 2000)) v dflt))
+          (query-iters-loop (cdr parts) dflt)))))
+
+  ;; Extracts ?iters=N from query string q (clamped to 1..2000, default 200).
+  (def- query-iters ((q str)) -> i64
+    (if (or (not (stringp q)) (fx= (len q) 0))
+      200
+      (query-iters-loop (strx/split-char q 38) 200)))
+
+  ;; Discards unmatched replies on the reused connection mailbox without extending the request deadline.
+  (def await-http-reply ((target rsc/HttpReply) (tmo-ms i64)) -> (? (list any)) (!io !actors)
+    (let* ((nonce (rsc/httpreply-nonce target))
+           (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) nonce) 1000000))
+           (remaining (fx- tmo-ms elapsed-ms)))
+      (if (fx<= remaining 0)
+        nil
+        (let ((got (recv-timeout remaining)))
+          (if (null got)
+            nil
+            (let ((msg (cdr got)))
+              (if (and (pairp msg) (equal (car msg) nonce))
+                (cdr msg)
+                (await-http-reply target tmo-ms))))))))
+
+  ;; Extracts an optional lowercased request header value from req's :headers map, defaulting to "".
+  (def- req-hdr ((req map) (hname str)) -> str
+    (let ((hdrs (if (has req ':headers) (get req ':headers) nil)))
+      (if (and (mapp hdrs) (has hdrs hname))
+        (let ((val (get hdrs hname)))
+          (if (stringp val) val ""))
+        "")))
+
+  ;; Computes the effective per-request predict timeout: X-Request-Timeout-Ms tightens default-ms when it is a
+  ;; strict integer in [1, default-ms - 1]; BigInt-safe bounds so arbitrarily large header values never throw.
+  (def- effective-predict-timeout-ms ((req map) (default-ms i64)) -> i64
+    (let ((raw (strx/trim (req-hdr req "x-request-timeout-ms"))))
+      (if (fx= (len raw) 0)
+        default-ms
+        (let ((parsed (strx/parse-int-strict raw)))
+          (if (rsc/int-in-bounds-p parsed 1 (fx- default-ms 1)) parsed default-ms)))))
+
+  ;; Picks every n-th value starting at the first (task 0 of a row-major [items, n] output).
+  (def- task0-of ((xs (list f64)) (n i64) (i i64) (acc (list f64))) -> (list f64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (fxmod i n) 0) (task0-of (cdr xs) n (fx+ i 1) (cons (car xs) acc)))
+      (t (task0-of (cdr xs) n (fx+ i 1) acc))))
+
+  ;; Maps a coordinator/worker answer for a predict-style request onto an HTTP response.
+  (def- predict-answer-response ((ans (? (list any)))) -> map
+    (cond
+      ((null ans) (json-close-response 504 (rs/format-error-response "prediction timed out")))
+      ((eq (car ans) 'ok)
+       (let ((nt (nth 7 ans)))
+         (if (nth 6 ans)
+           (let ((l0 (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
+             (http/acr-http-response 200
+               (map "content-type" "application/x-alien-recsys")
+               (rs/encode-predict-response-binary l0 (rs/logits-to-probs l0) (nth 3 ans) (nth 4 ans) (nth 5 ans))))
+           (http/acr-http-json 200
+             (rs/format-predict-response-tasks (nth 1 ans) nt (nth 3 ans) (nth 4 ans) (nth 5 ans))))))
+      ((eq (car ans) 'overloaded) (http/acr-http-json 429 (rs/format-error-response "queue overloaded")))
+      ((eq (car ans) 'bad-request) (http/acr-http-json 400 (rs/format-error-response (str (nth 1 ans)))))
+      ((eq (car ans) 'timeout) (json-close-response 504 (rs/format-error-response (str (nth 1 ans)))))
+      ((eq (car ans) 'unavailable) (http/acr-http-json 503 (rs/format-error-response (str (nth 1 ans)))))
+      ((eq (car ans) 'error) (http/acr-http-json 500 (rs/format-error-response (str (nth 1 ans)))))
+      (t (http/acr-http-json 500 (rs/format-error-response "inference failed")))))
+
+  ;; Handles POST /v1/predict (JSON or application/x-alien-recsys) with a finite per-request deadline.
+  (def handle-predict ((req map) (coord pid) (tmo-ms i64)) -> map (!io !actors)
+    (let* ((body (get req ':body))
+           (is-bin (rs/content-type-binary-p (req-hdr req "content-type")))
+           (reply (rsc/http-reply-target))
+           (enq-ns (sys-time-ns))
+           (eff-tmo (effective-predict-timeout-ms req tmo-ms))
+           (dl-ns (+ enq-ns (* eff-tmo 1000000))))
+      (send coord (list 'predict reply body is-bin enq-ns dl-ns))
+      (let ((ans (await-http-reply reply eff-tmo)))
+        (if (null ans) (send coord (list 'cancel reply)) nil)
+        (predict-answer-response ans))))
+
+  ;; Builds a JSON response with Connection: close for main's timeout and shutdown semantics.
+  (def- json-close-response ((status i64) (body str)) -> map
+    (http/acr-http-response status (map "content-type" "application/json; charset=utf-8" "connection" "close") body))
+
+  ;; Compares the full reply address when cancelling a queued request.
+  (def- http-reply-equal-p ((a rsc/HttpReply) (b rsc/HttpReply)) -> bool
+    (and (equal (rsc/httpreply-receiver a) (rsc/httpreply-receiver b)) (fx= (rsc/httpreply-nonce a) (rsc/httpreply-nonce b))))
+
+  ;; Reports only confirmed cancellation as 504; a decision already committed must report its actual verdict.
+  (def- reload-verdict-response ((ans (? (list any)))) -> map
+    (cond
+      ((null ans) (json-close-response 503 (rs/format-error-response "reload outcome unconfirmed")))
+      ((eq (car ans) 'ok)
+       (http/acr-http-json 200 (cat "{\"status\":\"reloaded\",\"version\":" (str (nth 1 ans)) "}")))
+      ((eq (car ans) 'cancelled)
+       (json-close-response 504 (rs/format-error-response "reload timed out (cancelled, not applied)")))
+      ((eq (car ans) 'overloaded) (http/acr-http-json 429 (rs/format-error-response "reload queue overloaded")))
+      ((eq (car ans) 'unavailable) (http/acr-http-json 503 (rs/format-error-response (nth 1 ans))))
+      (t (http/acr-http-json 422 (rs/format-error-response (nth 1 ans))))))
+
+  ;; Handles the coordinator's deadline fence without replying 504 after commit has begun.
+  (def handle-reload ((req map) (coord pid) (tmo i64)) -> map (!io !actors)
+    (let ((rp (rs/parse-reload-request (get req ':body))))
+      (if (eq (car rp) 'err)
+        (http/acr-http-json 400 (rs/format-error-response (str (cdr rp))))
+        (let ((reply (rsc/http-reply-target)))
+          (send coord (list 'reload reply (cdr rp) (+ (sys-time-ns) (* tmo 1000000))))
+          (let ((ans (await-http-reply reply tmo)))
+            (if (not (null ans)) (reload-verdict-response ans)
+              (progn
+                (send coord (list 'reload-cancel reply))
+                (reload-verdict-response (await-http-reply reply (+ tmo 5000))))))))))
+
+  ;; Handles GET /healthz returning 200 ok JSON.
+  (def handle-healthz () -> map
+    (http/acr-http-json 200 "{\"status\":\"ok\"}"))
+
+  ;; Reports fresh INFO counts from a live worker, never cached counts from a retired session.
+  (def handle-readyz ((coord pid)) -> map (!io !actors)
+    (let ((reply (rsc/http-reply-target)))
+      (send coord (list 'health reply))
+      (let ((ans (await-http-reply reply 5000)))
+        (cond
+          ((null ans) (json-close-response 503 "{\"ready\":false,\"reason\":\"readiness probe timed out\"}"))
+          ((eq (car ans) 'ok)
+           (http/acr-http-json 200
+             (cat "{\"ready\":true,\"version\":" (str (nth 1 ans)) ",\"active_handles\":" (str (nth 2 ans))
+                  ",\"active_blobs\":" (str (nth 3 ans)) ",\"healthy_workers\":" (str (nth 4 ans))
+                  ",\"total_workers\":" (str (nth 5 ans)) "}")))
+          (t (http/acr-http-json 503 (cat "{\"ready\":false,\"reason\":\"" (sjson/json-escape (nth 1 ans)) "\"}")))))))
+
+  ;; Handles GET /v1/workers returning live multi-daemon pool diagnostics as JSON.
+  (def handle-workers ((coord pid)) -> map (!io !actors)
+    (let ((reply (rsc/http-reply-target)))
+      (send coord (list 'workers reply))
+      (let ((ans (await-http-reply reply 5000)))
+        (if (and (not (null ans)) (eq (car ans) 'ok))
+          (http/acr-http-json 200 (nth 1 ans))
+          (http/acr-http-json 503 (rs/format-error-response "workers unavailable"))))))
+
+  ;; Handles GET /v1/bench-rpc measuring live in-server per-RPC latency on a healthy worker.
+  (def handle-bench-rpc ((req map) (coord pid)) -> map (!io !actors)
+    (let ((n-iters (query-iters (get req ':query)))
+          (reply (rsc/http-reply-target)))
+      (send coord (list 'bench-rpc reply n-iters))
+      (let ((ans (await-http-reply reply 30000)))
+        (cond
+          ((null ans)
+           (http/acr-http-json 503 (rs/format-error-response "bench-rpc timed out")))
+          ((eq (car ans) 'ok)
+           (let* ((tr (nth 1 ans))
+                  (ni (nth 2 ans))
+                  (ns (nth 3 ans))
+                  (us100 (/ ns (* ni 10)))
+                  (whole (/ us100 100))
+                  (frac (mod us100 100))
+                  (frac-s (if (< frac 10) (cat "0" (str frac)) (str frac))))
+             (http/acr-http-json 200
+               (cat "{\"transport\":\"" tr "\",\"iters\":" (str ni)
+                    ",\"total_ns\":" (str ns)
+                    ",\"us_per_rpc\":" (str whole) "." frac-s "}"))))
+          (t
+           (http/acr-http-json 503 (rs/format-error-response (str (nth 1 ans)))))))))
+
+  ;; Handles GET /metrics (JSON default, or Prometheus text when ?format=prom).
+  (def handle-metrics ((req map) (coord pid)) -> map (!io !actors)
+    (let ((prom-p (query-prom-p (get req ':query)))
+          (reply (rsc/http-reply-target)))
+      (send coord (list 'metrics reply prom-p))
+      (let ((ans (await-http-reply reply 5000)))
+        (if (and (not (null ans)) (eq (car ans) 'ok))
+          (if prom-p
+            (http/acr-http-response 200
+              (map "content-type" "text/plain; version=0.0.4; charset=utf-8")
+              (nth 1 ans))
+            (http/acr-http-json 200 (nth 1 ans)))
+          (http/acr-http-json 503 (rs/format-error-response "metrics unavailable"))))))
+
+  ;; Handles POST /v1/shutdown by scheduling graceful server teardown after writing the HTTP 200 reply.
+  (def handle-shutdown ((main-pid pid)) -> map (!io !actors)
+    (spawn (lambda ()
+             (recv-timeout 25)
+             (send main-pid (list 'shutdown-now))
+             'ok)
+           nil)
+    (json-close-response 200 "{\"status\":\"shutting_down\"}"))
+
+  ;; Builds an HTTP 405 Method Not Allowed JSON response carrying the required Allow header.
+  (def- method-not-allowed ((allow str)) -> map
+    (http/acr-http-response 405
+      (map "content-type" "application/json; charset=utf-8"
+           "allow" allow)
+      (rs/format-error-response "method not allowed")))
+
+  ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 responses.
+  (def make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64) (predict-tmo-ms i64)
+                     (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)) (!io !actors !dyn)
+    (lambda ((req map)) -> map
+      (let ((method (get req ':method))
+            (path (get req ':path)))
+        (cond
+          ((equal path "/v1/predict")
+           (if (equal method "POST")
+             (handle-predict req sched predict-tmo-ms)
+             (method-not-allowed "POST")))
+          ((equal path "/v1/recommend")
+           (if (equal method "POST")
+             (handle-recommend req sched rv-pid rcfg dim predict-tmo-ms)
+             (method-not-allowed "POST")))
+          ((equal path "/v1/reload")
+           (if (equal method "POST")
+             (handle-reload req sched reload-timeout-ms)
+             (method-not-allowed "POST")))
+          ((equal path "/healthz")
+           (if (or (equal method "GET") (equal method "HEAD"))
+             (handle-healthz)
+             (method-not-allowed "GET, HEAD")))
+          ((equal path "/readyz")
+           (if (or (equal method "GET") (equal method "HEAD"))
+             (handle-readyz sched)
+             (method-not-allowed "GET, HEAD")))
+          ((equal path "/v1/workers")
+           (if (or (equal method "GET") (equal method "HEAD"))
+             (handle-workers sched) (method-not-allowed "GET, HEAD")))
+          ((equal path "/v1/bench-rpc")
+           (if (equal method "GET") (handle-bench-rpc req sched) (method-not-allowed "GET")))
+          ((equal path "/metrics")
+           (if (or (equal method "GET") (equal method "HEAD"))
+             (handle-metrics req sched)
+             (method-not-allowed "GET, HEAD")))
+          ((equal path "/v1/shutdown")
+           (if (equal method "POST")
+             (handle-shutdown main-pid)
+             (method-not-allowed "POST")))
+          (t (http/acr-http-json 404 (rs/format-error-response "not found")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live two-stage /v1/recommend: retrieval actor (feature preparation + ANN) and ranking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff any id in xs is >= hi.
+  (def any-ge-loop ((xs (list i64)) (hi i64)) -> bool
+    (and (not (null xs)) (or (fx>= (car xs) hi) (any-ge-loop (cdr xs) hi))))
+
+  ;; Starts a fresh retrieval daemon from proto's configuration (rt-bin, recommend config, RPC timeout); nil when
+  ;; that fails. proto's session is the reaped placeholder and the dead daemon was already killed and reaped by
+  ;; retriever-loop, so nothing is signalled here (#230 M1: a reaped PID is never SIGKILLed again).
+
+  ;; Waits for this request's retrieval answer within tmo-ms.
+  (def- await-retrieved ((ref i64) (tmo-ms i64)) -> (? (pair sym any)) (!io !actors)
+    (recv-match
+      ((list 'retrieved r res) :when (fx= r ref) res)
+      ((:after tmo-ms) nil)))
+
+  ;; True iff the recommend config's candidate slot and featprep sparse slots all index sparse features of a
+  ;; ranking model with num-sparse tables (a reload may change the active model's table count).
+  (def- recommend-slots-fit-p ((rcfg rs/RecommendCfg) (num-sparse i64)) -> bool
+    (and (fx< (rs/recommendcfg-cand-slot rcfg) num-sparse)
+         (not (any-ge-loop (rs/recommendcfg-fp-sparse-slots rcfg) num-sparse))))
+
+  ;; Handles POST /v1/recommend: reads the coordinator's live active model (version and schema, so a reload that
+  ;; changes the table count is honored), retrieves top-K candidates (ANN + feature preparation) on the retrieval
+  ;; actor, then ranks them as one micro-batched predict request on the worker pool, all within the deadline.
+  (def handle-recommend ((req map) (coord pid) (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)
+                          (tmo-ms i64)) -> map (!io !actors)
+    (if (or (null rv-pid) (null rcfg))
+      (http/acr-http-json 404 (rs/format-error-response "recommend endpoint not enabled (start with --ann-index)"))
+      (let ((rp (rs/parse-recommend-request (get req ':body) dim (rs/recommendcfg-k-max rcfg))))
+        (if (eq (car rp) 'err)
+          (http/acr-http-json 400 (rs/format-error-response (str (cdr rp))))
+          (let* ((rq (cdr rp))
+                 (t0 (sys-time-ns))
+                 (eff-tmo (effective-predict-timeout-ms req tmo-ms))
+                 (sreply (rsc/http-reply-target))
+                 (_q (send coord (list 'active-schema sreply)))
+                 (sa (await-http-reply sreply eff-tmo)))
+            (if (or (null sa) (not (eq (car sa) 'ok)))
+              (json-close-response 504 (rs/format-error-response "ranking model query timed out"))
+              (let* ((schema (nth 2 sa))
+                     (num-sparse (len (rs/serveschema-table-names schema)))
+                     (req-sparse (rs/recommendreq-sparse rq)))
+                (cond
+                  ((not (recommend-slots-fit-p rcfg num-sparse))
+                   (http/acr-http-json 503 (rs/format-error-response
+                                             "recommend candidate/featprep feature slots do not fit the active ranking model")))
+                  ((and (not (null req-sparse)) (fx> (len req-sparse) num-sparse))
+                   (http/acr-http-json 400 (rs/format-error-response
+                                             (cat "'sparse' holds more bags than the active ranking model's "
+                                                  (str num-sparse) " sparse features"))))
+                  (t (recommend-retrieve-rank! rq coord rv-pid rcfg (nth 1 sa) schema t0 eff-tmo))))))))))
+
+  ;; Second half of /v1/recommend: retrieval, context validation against the active schema, and ranking.
+  (def- recommend-retrieve-rank! ((rq rs/RecommendReq) (coord pid) (rv-pid pid) (rcfg rs/RecommendCfg) (ver i64)
+                                  (schema rs/ServeSchema) (t0 i64) (eff-tmo i64)) -> map (!io !actors)
+    (let* ((dl-ns (+ t0 (* eff-tmo 1000000)))
+           (ref (rsc/next-rpc-id))
+           (_s (send rv-pid (list 'retrieve (self) ref rq)))
+           (rem-ms (fx- eff-tmo (/ (- (sys-time-ns) t0) 1000000)))
+           (res (await-retrieved ref (if (fx< rem-ms 1) 1 rem-ms)))
+           (t1 (sys-time-ns))
+           (num-dense (rs/serveschema-num-dense schema)))
+      (cond
+        ((null res) (json-close-response 504 (rs/format-error-response "retrieval timed out")))
+        ((eq (car res) 'bad) (http/acr-http-json 400 (rs/format-error-response (str (cdr res)))))
+        ((eq (car res) 'err) (http/acr-http-json 503 (rs/format-error-response "retrieval stage unavailable")))
+        (t
+         (let* ((r (cdr res))
+                (ids (nth 0 r))
+                (anns (nth 1 r))
+                (fp-dense (nth 2 r))
+                (dense (if (null fp-dense) (rs/recommendreq-dense rq) fp-dense)))
+           (cond
+             ((null dense)
+              (http/acr-http-json 400 (rs/format-error-response "'dense' (or a featprep dense spec) is required")))
+             ((not (fx= (len dense) num-dense))
+              (http/acr-http-json 400 (rs/format-error-response
+                                        (cat "'dense' must hold " (str num-dense) " values for the active ranking model"))))
+             ((null ids)
+              (http/acr-http-json 200 (rs/format-recommend-response (rs/recommendreq-request-id rq) nil nil nil
+                                                                    (rs/recommendreq-top-n rq) ver
+                                                                    (/ (- t1 t0) 1000) 0)))
+             (t
+              (let* ((bags (rs/merge-context-bags (rs/recommendreq-sparse rq) (len (rs/serveschema-table-names schema))
+                                                  (rs/recommendcfg-fp-sparse-slots rcfg) (nth 3 r)))
+                     (items (rs/build-recommend-items ids dense bags (rs/recommendcfg-cand-slot rcfg) nil))
+                     (preq (rs/make-predictrequest items (rs/recommendreq-request-id rq)))
+                     (reply (rsc/http-reply-target)))
+                (send coord (list 'predict-req reply preq nil t1 dl-ns))
+                (let ((ans (await-http-reply reply (fx- eff-tmo (/ (- t1 t0) 1000000)))))
+                  (cond
+                    ((null ans)
+                     (send coord (list 'cancel reply))
+                     (json-close-response 504 (rs/format-error-response "ranking timed out")))
+                    ((eq (car ans) 'ok)
+                     (let* ((nt (nth 7 ans))
+                            (scores (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
+                       (http/acr-http-json 200
+                         (rs/format-recommend-response (rs/recommendreq-request-id rq) ids anns scores
+                                                       (rs/recommendreq-top-n rq) (nth 3 ans)
+                                                       (/ (- t1 t0) 1000) (/ (- (sys-time-ns) t1) 1000)))))
+                    (t (predict-answer-response ans))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Startup pool initialization & CLI entrypoint
+)

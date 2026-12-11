@@ -270,6 +270,7 @@ public final class AlienJniBridge {
     public static native byte[]  nativeEmitRecoveryReset(long handle, long[] outMeta, int[] outReceipts);
     public static native int     nativeCommit(long handle, long token);
     public static native byte[]  nativeReadEffects(long handle);
+    public static native byte[]  nativeReadEffectsInto(long handle, byte[] outBuf, int[] outLen);
     public static native int     nativeAckEffects(long handle);
     public static native int     nativeAbort(long handle, long token, int reason);
     public static native int     nativeDestroy(long handle);

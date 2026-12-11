@@ -1097,8 +1097,8 @@
     nil))
 
 ;; Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-;; invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-;; constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+;; invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+;; disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 (def xa-air-opt-loop-lin (a b lp iv fx (d i64))
   (let* ((op (xa-air-opt-loop-def-op a fx))
          (args (xa-air-opt-loop-def-args a fx))
@@ -1116,6 +1116,10 @@
       ((or (equal op "l.add") (equal op "l.sub"))
        (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx d) (xa-air-opt-loop-lin1 y b lp iv fx d)
          (if (equal op "l.add") 1 -1)))
+      ((and (equal op "l.or") (numberp ky) (xa-air-opt-or-disjoint-p x ky fx))
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx d) (xa-air-opt-loop-lin-mk 0 nil nil ky) 1))
+      ((and (equal op "l.or") (numberp kx) (xa-air-opt-or-disjoint-p y kx fx))
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 y b lp iv fx d) (xa-air-opt-loop-lin-mk 0 nil nil kx) 1))
       ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
       ((not (equal op "l.mul")) nil)

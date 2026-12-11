@@ -338,7 +338,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_sse42")),
               int64_t{0},
-              int64_t{4}
+              int64_t{8}
             )
           )
         ),

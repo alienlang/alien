@@ -38,22 +38,22 @@
             ((w2 !f64-vec) (f64-vec-set w1 (fx+ ,j 2) (f64-vec-ref ,x (fx+ b 2)))))
        (f64-vec-set w2 (fx+ ,j 3) (f64-vec-ref ,x (fx+ b 3)))))
 
-  ;; Gathers a row directly into its packed buffer using 4-wide fused stores.
-  (def- copy-row ((x f64-vec) (off i64) (j i64) (dim i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx<= (fx+ j 4) dim) (copy-row x off (fx+ j 4) dim (copy-four x off j out)))
+  ;; Gathers a row directly into its packed buffer using 4-wide fused stores (param 0 enables __pwf).
+  (def- copy-row ((out !f64-vec) (x f64-vec) (off i64) (j i64) (dim i64)) -> f64-vec
+    (cond ((fx<= (fx+ j 4) dim) (copy-row (copy-four x off j out) x off (fx+ j 4) dim))
       ((fx= j dim) out)
-      (t (copy-row x off (fx+ j 1) dim (f64-vec-set out j (f64-vec-ref x (fx+ off j)))))))
+      (t (copy-row (f64-vec-set out j (f64-vec-ref x (fx+ off j))) x off (fx+ j 1) dim))))
 
   ;; Packs all rows into a flat vector and fills their squared norms without intermediate cons lists.
-  (def- pack-loop ((x f64-vec) (i i64) (rows i64) (dim i64) (out (!vec f64-vec)) (norms !f64-vec)) -> Pack
+  (def- pack-loop ((norms !f64-vec) (out (!vec f64-vec)) (x f64-vec) (i i64) (rows i64) (dim i64)) -> Pack
     (if (fx= i rows) (make-pack out norms)
-      (let ((v (copy-row x (fx* i dim) 0 dim (f64-vec-make dim 0.0))))
-        (pack-loop x (fx+ i 1) rows dim (put out i v) (f64-vec-set norms i (f64-vec-dot v v))))))
+      (let ((v (copy-row (f64-vec-make dim 0.0) x (fx* i dim) 0 dim)))
+        (pack-loop (f64-vec-set norms i (f64-vec-dot v v)) (put out i v) x (fx+ i 1) rows dim))))
 
   ;; Prepares packed rows and flat squared norms once for repeated SIMD operations.
   (def- pack-matrix ((x f64-vec) (rows i64) (dim i64)) -> Pack
     (let ((empty (f64-vec-make 0 0.0)))
-      (pack-loop x 0 rows dim (vec-make rows empty) (f64-vec-make rows 0.0))))
+      (pack-loop (f64-vec-make rows 0.0) (vec-make rows empty) x 0 rows dim)))
 
   ;; Park-Miller step, using exact fixnum multiplication before reduction.
   (def- random-next ((seed i64)) -> i64
@@ -66,9 +66,9 @@
         (if (f64< d near) (seed-separation x (cdr centers) dim d)
           (seed-separation x (cdr centers) dim near)))))
 
-  ;; Updates nearest-seed distances and seed IDs in place, then immediately selects the next seed.
-  (def- seed-update ((dp Pack) (dim i64) (c f64-vec) (cn0 f64) (step i64) (k i64) (near f64)
-                     (seed i64) (acc (list f64-vec)) (cn !f64-vec) (d !f64-vec) (sids !i32-vec) (i i64)) -> Seeded
+  ;; Updates nearest-seed distances and seed IDs in place (param 0 d enables __pwf), then selects the next seed.
+  (def- seed-update ((d !f64-vec) (sids !i32-vec) (dp Pack) (dim i64) (c f64-vec) (cn0 f64) (step i64) (k i64)
+                     (near f64) (seed i64) (acc (list f64-vec)) (cn !f64-vec) (i i64)) -> Seeded
     (let ((xs (pack-rows dp)))
       (if (fx= i (len xs))
         (let ((total (f64-vec-sum d)) (rng (random-next seed)))
@@ -77,12 +77,12 @@
             (seed-centers dp dim d sids (fxmod (fx+ step 1) (len xs)) rng (fx+ step 1) k acc cn)))
         (let ((old (f64-vec-ref d i)))
           (if (and (fx> step 0) (f64> old 1e-280) (f64< (f64* old 4.001) near))
-            (seed-update dp dim c cn0 step k near seed acc cn d sids (fx+ i 1))
+            (seed-update d sids dp dim c cn0 step k near seed acc cn (fx+ i 1))
             (let ((ds (dist-fast (at xs i) (f64-vec-ref (pack-norms dp) i) c cn0 dim)))
               (if (or (fx= step 0) (f64< ds old))
-                (seed-update dp dim c cn0 step k near seed acc cn
-                  (f64-vec-set d i ds) (i32-vec-set sids i step) (fx+ i 1))
-                (seed-update dp dim c cn0 step k near seed acc cn d sids (fx+ i 1)))))))))
+                (seed-update (f64-vec-set d i ds) (i32-vec-set sids i step)
+                  dp dim c cn0 step k near seed acc cn (fx+ i 1))
+                (seed-update d sids dp dim c cn0 step k near seed acc cn (fx+ i 1)))))))))
 
   ;; Samples the next seed in place, keeping both nearest-distance and hint-ID buffers linear.
   (def- weighted-seed ((dp Pack) (dim i64) (d !f64-vec) (sids !i32-vec) (seed i64) (step i64) (k i64)
@@ -101,89 +101,89 @@
            (near (seed-separation c acc dim (f64/ 1.0 0.0)))
            (xs1 (cons c acc)) ((cn1 !f64-vec) (f64-vec-set cn i cn0)))
       (if (fx= (fx+ i 1) k) (make-seeded (make-pack (apply vec (reverse xs1)) cn1) sids)
-        (seed-update dp dim c cn0 i k near seed xs1 cn1 d sids 0))))
+        (seed-update d sids dp dim c cn0 i k near seed xs1 cn1 0))))
 
-  ;; Copies an i32-vec into a fresh linear buffer for lazy in-place mutation.
-  (def- clone-i32 ((src i32-vec) (i i64) (n0 i64) (dst !i32-vec)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n0)
-       (let* (((w0 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i)))
-              ((w1 !i32-vec) (i32-vec-set w0 (fx+ i 1) (i32-vec-ref src (fx+ i 1))))
-              ((w2 !i32-vec) (i32-vec-set w1 (fx+ i 2) (i32-vec-ref src (fx+ i 2))))
-              ((w3 !i32-vec) (i32-vec-set w2 (fx+ i 3) (i32-vec-ref src (fx+ i 3)))))
-         (clone-i32 src (fx+ i 4) n0 w3)))
-      ((fx= i n0) dst)
-      (t (clone-i32 src (fx+ i 1) n0 (i32-vec-set dst i (i32-vec-ref src i))))))
+  ;; Copies an i32-vec into a fresh linear buffer for lazy in-place mutation (param 0 enables __pwf).
+  (def- clone-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n0 i64)) -> !i32-vec
+    (if (fx= i n0) dst (clone-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n0)))
 
   ;; Stores pairwise squared separations and each center's half nearest-other Euclidean distance.
-  (def- fill-sep ((cs Rows) (dim i64) (k i64) (i i64) (j i64) (near f64)
-                  (sep !f64-vec) (shalf !f64-vec)) -> (pair f64-vec f64-vec)
+  (def- fill-sep ((sep !f64-vec) (shalf !f64-vec) (cs Rows) (dim i64) (k i64) (i i64) (j i64)
+                  (near f64)) -> (pair f64-vec f64-vec)
     (cond ((fx= i k) (cons sep shalf))
       ((fx= j k)
        (let (((s !f64-vec) (f64-vec-set sep (fx+ (fx* i (fx+ k 1)) k) near))
              ((h !f64-vec) (f64-vec-set shalf i (if (n/finite? near) (f64* 0.5 (f64sqrt near)) near))))
-         (fill-sep cs dim k (fx+ i 1) 0 (f64/ 1.0 0.0) s h)))
-      ((fx= i j) (fill-sep cs dim k i (fx+ j 1) near sep shalf))
+         (fill-sep s h cs dim k (fx+ i 1) 0 (f64/ 1.0 0.0))))
+      ((fx= i j) (fill-sep sep shalf cs dim k i (fx+ j 1) near))
       (t (let* ((d (tnum/distance2 (at cs i) 0 (at cs j) 0 0 dim 0.0))
                 (next (if (f64< d near) d near)))
-           (fill-sep cs dim k i (fx+ j 1) next (f64-vec-set sep (fx+ (fx* i (fx+ k 1)) j) d) shalf)))))
+           (fill-sep (f64-vec-set sep (fx+ (fx* i (fx+ k 1)) j) d) shalf cs dim k i (fx+ j 1) next)))))
 
-  ;; Compares candidate distance ds against best with exact fallback on near ties.
-  (def- beats? ((x f64-vec) (c f64-vec) (best-c f64-vec) (dim i64) (ds f64) (best f64) (j i64) (id i64)) -> (pair bool f64)
-    (let* ((gap (f64- ds best)) (mx (if (f64> ds best) ds best)) (slack (f64* 1e-7 mx)))
-      (if (or (f64> gap slack) (f64< gap (f64- 0.0 slack)))
-        (cons (f64< ds best) ds)
-        (let* ((a (tnum/distance2 x 0 c 0 0 dim 0.0)) (b (tnum/distance2 x 0 best-c 0 0 dim 0.0))
-               (use (or (f64< a b) (and (f64= a b) (fx< j id)))))
-          (cons use (if use a b))))))
+  ;; Exact squared-distance tie breaker invoked only on rare near-ties within 1e-7 relative slack.
+  (def- beats-tie ((x f64-vec) (c f64-vec) (best-c f64-vec) (dim i64) (j i64) (id i64)) -> (values bool f64)
+    (let* ((a (tnum/distance2 x 0 c 0 0 dim 0.0)) (b (tnum/distance2 x 0 best-c 0 0 dim 0.0))
+           (use (or (f64< a b) (and (f64= a b) (fx< j id)))))
+      (values use (if use a b))))
 
-  ;; Skips centers too far from the incumbent using the Elkan half-separation criterion.
-  ;; Scans centers with loop-invariant row-off and lim=best*4.001, skipping provably farther centers.
+  ;; Scans centers with inline clear-cut comparisons (no call or allocation on non-ties), returning (values id best).
   (def- closest ((x f64-vec) (xn f64) (cs Rows) (cn f64-vec) (sep f64-vec) (dim i64)
-                 (j i64) (k i64) (id i64) (row-off i64) (best f64) (lim f64)) -> (pair i64 f64)
-    (cond ((fx= j k) (cons id best))
+                 (j i64) (k i64) (id i64) (row-off i64) (best f64) (lim f64)) -> (values i64 f64)
+    (cond ((fx= j k) (values id best))
       ((or (fx= id j) (f64< lim (f64-vec-ref sep (fx+ row-off j))))
        (closest x xn cs cn sep dim (fx+ j 1) k id row-off best lim))
       (t (let* ((cand (at cs j)) (ds (dist-fast x xn cand (f64-vec-ref cn j) dim))
-                (cmp (beats? x cand (at cs id) dim ds best j id)))
-           (if (car cmp)
-             (let ((nb (cdr cmp)))
-               (closest x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) nb (f64* nb 4.001)))
-             (closest x xn cs cn sep dim (fx+ j 1) k id row-off best lim))))))
+                (gap (f64- ds best)) (mx (if (f64> ds best) ds best)) (slack (f64* 1e-7 mx)))
+           (cond
+             ((f64> gap slack) (closest x xn cs cn sep dim (fx+ j 1) k id row-off best lim))
+             ((f64< gap (f64- 0.0 slack))
+              (closest x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) ds (f64* ds 4.001)))
+             (t (bind ((win bool) (nb f64)) (beats-tie x cand (at cs id) dim j id)
+                  (if win
+                    (closest x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) nb (f64* nb 4.001))
+                    (closest x xn cs cn sep dim (fx+ j 1) k id row-off best lim)))))))))
 
-  ;; Finds exact closest center and second-closest squared lower bound without multiplying on skipped centers.
-  ;; Tracks smin = min sep over skipped centers; after the loop, 0.2499*smin is a guaranteed lower bound.
+  ;; Finds exact closest center and second-closest squared lower bound with inline clear-cut comparisons.
   (def- closest-two ((x f64-vec) (xn f64) (cs Rows) (cn f64-vec) (sep f64-vec) (dim i64)
-                     (j i64) (k i64) (id i64) (row-off i64) (best f64) (lim f64) (sec f64) (smin f64)) -> (tuple i64 f64 f64)
-    (cond ((fx= j k) (let ((lb (f64* 0.2499 smin))) (vec id best (if (f64< lb sec) lb sec))))
+                     (j i64) (k i64) (id i64) (row-off i64) (best f64) (lim f64)
+                     (sec f64) (smin f64)) -> (values i64 f64 f64)
+    (cond ((fx= j k) (let ((lb (f64* 0.2499 smin))) (values id best (if (f64< lb sec) lb sec))))
       ((fx= j id) (closest-two x xn cs cn sep dim (fx+ j 1) k id row-off best lim sec smin))
       (t (let ((s (f64-vec-ref sep (fx+ row-off j))))
            (if (f64< lim s)
              (closest-two x xn cs cn sep dim (fx+ j 1) k id row-off best lim sec (if (f64< s smin) s smin))
              (let* ((cand (at cs j)) (ds (dist-fast x xn cand (f64-vec-ref cn j) dim))
-                    (cmp (beats? x cand (at cs id) dim ds best j id)))
-               (if (car cmp)
-                 (let ((nb (cdr cmp)))
-                   (closest-two x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) nb (f64* nb 4.001)
-                     (if (f64< best sec) best sec) smin))
-                 (closest-two x xn cs cn sep dim (fx+ j 1) k id row-off best lim (if (f64< ds sec) ds sec) smin))))))))
+                    (gap (f64- ds best)) (mx (if (f64> ds best) ds best)) (slack (f64* 1e-7 mx)))
+               (cond
+                 ((f64> gap slack)
+                  (closest-two x xn cs cn sep dim (fx+ j 1) k id row-off best lim
+                    (if (f64< ds sec) ds sec) smin))
+                 ((f64< gap (f64- 0.0 slack))
+                  (closest-two x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) ds (f64* ds 4.001)
+                    (if (f64< best sec) best sec) smin))
+                 (t (bind ((win bool) (nb f64)) (beats-tie x cand (at cs id) dim j id)
+                      (if win
+                        (closest-two x xn cs cn sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) nb (f64* nb 4.001)
+                          (if (f64< best sec) best sec) smin)
+                        (closest-two x xn cs cn sep dim (fx+ j 1) k id row-off best lim
+                          (if (f64< ds sec) ds sec) smin)))))))))))
 
-  ;; Assigns a contiguous tile with Elkan pruning, used for predict, parallel tiles, and final inertia.
-  (def- assign-tile ((dp Pack) (cp Pack) (sep f64-vec) (dim i64) (prev i32-vec)
-                     (i i64) (lo i64) (hi i64) (ids !i32-vec) (loss f64)) -> Assignment
+  ;; Assigns a contiguous tile with Elkan pruning (param 0 ids enables __pwf).
+  (def- assign-tile ((ids !i32-vec) (dp Pack) (cp Pack) (sep f64-vec) (dim i64) (prev i32-vec)
+                     (i i64) (lo i64) (hi i64) (loss f64)) -> Assignment
     (if (fx= i hi) (cons ids loss)
       (let* ((xs (pack-rows dp)) (xnorms (pack-norms dp)) (cs (pack-rows cp)) (cn (pack-norms cp))
              (k (len cs)) (x (at xs i)) (xn (f64-vec-ref xnorms i)) (id (i32-vec-ref prev i))
              (d (dist-fast x xn (at cs id) (f64-vec-ref cn id) dim))
              (ro (fx* id (fx+ k 1))) (lim (f64* d 4.001)))
         (if (f64< lim (f64-vec-ref sep (fx+ ro k)))
-          (assign-tile dp cp sep dim prev (fx+ i 1) lo hi (i32-vec-set ids (fx- i lo) id) (f64+ loss d))
-          (let ((best (closest x xn cs cn sep dim 0 k id ro d lim)))
-            (assign-tile dp cp sep dim prev (fx+ i 1) lo hi (i32-vec-set ids (fx- i lo) (car best)) (f64+ loss (cdr best))))))))
+          (assign-tile (i32-vec-set ids (fx- i lo) id) dp cp sep dim prev (fx+ i 1) lo hi (f64+ loss d))
+          (bind ((bid i64) (bd f64)) (closest x xn cs cn sep dim 0 k id ro d lim)
+            (assign-tile (i32-vec-set ids (fx- i lo) bid) dp cp sep dim prev (fx+ i 1) lo hi (f64+ loss bd)))))))
 
-  ;; Initializes exact labels and interleaved [u, l] Hamerly bounds using nearest-seed hints and sep pruning.
-  (def- hamerly-init ((dp Pack) (cp Pack) (sep f64-vec) (shalf f64-vec) (hint i32-vec) (dim i64) (i i64) (size i64)
-                      (ids !i32-vec) (bl !f64-vec) (left i64) (early bool)) -> KMeans
+  ;; Initializes exact labels and interleaved [u, l] Hamerly bounds (param 0 bl enables __pwf).
+  (def- hamerly-init ((bl !f64-vec) (ids !i32-vec) (dp Pack) (cp Pack) (sep f64-vec) (shalf f64-vec)
+                      (hint i32-vec) (dim i64) (i i64) (size i64) (left i64) (early bool)) -> KMeans
     (if (fx= i size)
       (lloyd-post dp cp (f64-vec-make 0 0.0) ids bl (i32-vec-make 0 0) (i32-vec-make 0 0) dim left 0 early t)
       (let* ((xs (pack-rows dp)) (xnorms (pack-norms dp)) (cs (pack-rows cp)) (cn (pack-norms cp))
@@ -193,12 +193,13 @@
         (if (f64< (f64+ (f64* u0 1.0001) 1e-12) sh)
           (let* ((l0 (f64- (f64* 2.0 sh) (f64* u0 1.0001)))
                  ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u0) (fx+ off 1) l0)))
-            (hamerly-init dp cp sep shalf hint dim (fx+ i 1) size (i32-vec-set ids i a) bl1 left early))
-          (let* ((k (len cs)) (inf (f64/ 1.0 0.0))
-                 (res0 (closest-two x xn cs cn sep dim 0 k a (fx* a (fx+ k 1)) d0 (f64* d0 4.001) inf inf))
-                 (u (f64sqrt (at res0 1))) (l (f64* 0.9999 (f64sqrt (at res0 2))))
-                 ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l)))
-            (hamerly-init dp cp sep shalf hint dim (fx+ i 1) size (i32-vec-set ids i (at res0 0)) bl1 left early))))))
+            (hamerly-init bl1 (i32-vec-set ids i a) dp cp sep shalf hint dim (fx+ i 1) size left early))
+          (let ((k (len cs)) (inf (f64/ 1.0 0.0)))
+            (bind ((nid i64) (b1 f64) (b2 f64))
+              (closest-two x xn cs cn sep dim 0 k a (fx* a (fx+ k 1)) d0 (f64* d0 4.001) inf inf)
+              (let* ((u (f64sqrt b1)) (l (f64* 0.9999 (f64sqrt b2)))
+                     ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l)))
+                (hamerly-init bl1 (i32-vec-set ids i nid) dp cp sep shalf hint dim (fx+ i 1) size left early))))))))
 
   ;; Tests one stationary point against its Hamerly upper/lower bounds without memory writes.
   (defmacro zero-drift-ok (ids shalf bl idx)
@@ -207,29 +208,29 @@
        (f64< (f64+ (f64* u1 1.0001) 1e-12) m)))
 
   ;; Scans stationary points 4-wide without memory writes, keeping bl linear for any fallback.
-  (def- hamerly-zero-drift ((dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64) (i i64) (size i64)
-                            (ids i32-vec) (bl !f64-vec) (ord i32-vec) (starts i32-vec)
+  (def- hamerly-zero-drift ((bl !f64-vec) (dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64) (i i64) (size i64)
+                            (ids i32-vec) (ord i32-vec) (starts i32-vec)
                             (left i64) (done i64) (early bool)) -> KMeans
     (let ((shalf (hstate-shalf hs)))
       (cond
         ((fx<= (fx+ i 4) size)
          (cond ((not (zero-drift-ok ids shalf bl i))
-                (hamerly-ro dp cp flat hs dim i size ids bl ord starts left done early))
+                (hamerly-ro bl dp cp flat hs dim i size ids ord starts left done early))
            ((not (zero-drift-ok ids shalf bl (fx+ i 1)))
-            (hamerly-ro dp cp flat hs dim (fx+ i 1) size ids bl ord starts left done early))
+            (hamerly-ro bl dp cp flat hs dim (fx+ i 1) size ids ord starts left done early))
            ((not (zero-drift-ok ids shalf bl (fx+ i 2)))
-            (hamerly-ro dp cp flat hs dim (fx+ i 2) size ids bl ord starts left done early))
+            (hamerly-ro bl dp cp flat hs dim (fx+ i 2) size ids ord starts left done early))
            ((not (zero-drift-ok ids shalf bl (fx+ i 3)))
-            (hamerly-ro dp cp flat hs dim (fx+ i 3) size ids bl ord starts left done early))
-           (t (hamerly-zero-drift dp cp flat hs dim (fx+ i 4) size ids bl ord starts left done early))))
+            (hamerly-ro bl dp cp flat hs dim (fx+ i 3) size ids ord starts left done early))
+           (t (hamerly-zero-drift bl dp cp flat hs dim (fx+ i 4) size ids ord starts left done early))))
         ((fx= i size) (lloyd-post dp cp flat ids bl ord starts dim left done early nil))
         ((zero-drift-ok ids shalf bl i)
-         (hamerly-zero-drift dp cp flat hs dim (fx+ i 1) size ids bl ord starts left done early))
-        (t (hamerly-ro dp cp flat hs dim i size ids bl ord starts left done early)))))
+         (hamerly-zero-drift bl dp cp flat hs dim (fx+ i 1) size ids ord starts left done early))
+        (t (hamerly-ro bl dp cp flat hs dim i size ids ord starts left done early)))))
 
-  ;; Read-only label path: keeps bl linear in place and clones ids lazily only if a label changes.
-  (def- hamerly-ro ((dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64) (i i64) (size i64)
-                    (ids i32-vec) (bl !f64-vec) (ord i32-vec) (starts i32-vec)
+  ;; Read-only label path: param 0 bl enables __pwf, clones ids lazily only if a label changes.
+  (def- hamerly-ro ((bl !f64-vec) (dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64) (i i64) (size i64)
+                    (ids i32-vec) (ord i32-vec) (starts i32-vec)
                     (left i64) (done i64) (early bool)) -> KMeans
     (if (fx= i size) (lloyd-post dp cp flat ids bl ord starts dim left done early nil)
       (let* ((a (i32-vec-ref ids i)) (sh (f64-vec-ref (hstate-shalf hs) a)) (off (fx* i 2))
@@ -237,27 +238,28 @@
              (l1 (f64- (f64-vec-ref bl (fx+ off 1)) (if (fx= a (hstate-arg1 hs)) (hstate-d2 hs) (hstate-d1 hs))))
              (m (if (f64> l1 sh) l1 sh)))
         (if (f64< (f64+ (f64* u1 1.0001) 1e-12) m)
-          (hamerly-ro dp cp flat hs dim (fx+ i 1) size ids
-            (f64-vec-set (f64-vec-set bl off u1) (fx+ off 1) l1) ord starts left done early)
+          (hamerly-ro (f64-vec-set (f64-vec-set bl off u1) (fx+ off 1) l1)
+            dp cp flat hs dim (fx+ i 1) size ids ord starts left done early)
           (let* ((xs (pack-rows dp)) (xnorms (pack-norms dp)) (cs (pack-rows cp)) (cn (pack-norms cp))
                  (x (at xs i)) (xn (f64-vec-ref xnorms i))
                  (d (dist-fast x xn (at cs a) (f64-vec-ref cn a) dim)) (u (f64sqrt d)))
             (if (f64< (f64+ (f64* u 1.0001) 1e-12) m)
               (let* ((lb-s (f64- (f64* 2.0 sh) (f64* u 1.0001))) (l2 (if (f64> l1 lb-s) l1 lb-s)))
-                (hamerly-ro dp cp flat hs dim (fx+ i 1) size ids
-                  (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l2) ord starts left done early))
-              (let* ((k (len cs)) (inf (f64/ 1.0 0.0))
-                     (res0 (closest-two x xn cs cn (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1)) d (f64* d 4.001) inf inf))
-                     (nid (at res0 0)) (nu (f64sqrt (at res0 1))) (nl (f64* 0.9999 (f64sqrt (at res0 2))))
-                     ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off nu) (fx+ off 1) nl)))
-                (if (fx= nid a)
-                  (hamerly-ro dp cp flat hs dim (fx+ i 1) size ids bl1 ord starts left done early)
-                  (let (((mids !i32-vec) (clone-i32 ids 0 size (i32-vec-make size 0))))
-                    (hamerly-rw dp cp flat hs dim (fx+ i 1) size (i32-vec-set mids i nid) bl1 ord starts left done early))))))))))
+                (hamerly-ro (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l2)
+                  dp cp flat hs dim (fx+ i 1) size ids ord starts left done early))
+              (let ((k (len cs)) (inf (f64/ 1.0 0.0)))
+                (bind ((nid i64) (b1 f64) (b2 f64))
+                  (closest-two x xn cs cn (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1)) d (f64* d 4.001) inf inf)
+                  (let* ((nu (f64sqrt b1)) (nl (f64* 0.9999 (f64sqrt b2)))
+                         ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off nu) (fx+ off 1) nl)))
+                    (if (fx= nid a)
+                      (hamerly-ro bl1 dp cp flat hs dim (fx+ i 1) size ids ord starts left done early)
+                      (let (((mids !i32-vec) (clone-i32 (i32-vec-make size 0) ids 0 size)))
+                        (hamerly-rw bl1 (i32-vec-set mids i nid) dp cp flat hs dim (fx+ i 1) size ord starts left done early))))))))))))
 
-  ;; Writable label path entered only after at least one point changes cluster in this round.
-  (def- hamerly-rw ((dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64) (i i64) (size i64)
-                    (ids !i32-vec) (bl !f64-vec) (ord i32-vec) (starts i32-vec)
+  ;; Writable label path entered only after at least one point changes cluster (param 0 bl enables __pwf).
+  (def- hamerly-rw ((bl !f64-vec) (ids !i32-vec) (dp Pack) (cp Pack) (flat f64-vec) (hs HState) (dim i64)
+                    (i i64) (size i64) (ord i32-vec) (starts i32-vec)
                     (left i64) (done i64) (early bool)) -> KMeans
     (if (fx= i size) (lloyd-post dp cp flat ids bl ord starts dim left done early t)
       (let* ((a (i32-vec-ref ids i)) (sh (f64-vec-ref (hstate-shalf hs) a)) (off (fx* i 2))
@@ -265,21 +267,22 @@
              (l1 (f64- (f64-vec-ref bl (fx+ off 1)) (if (fx= a (hstate-arg1 hs)) (hstate-d2 hs) (hstate-d1 hs))))
              (m (if (f64> l1 sh) l1 sh)))
         (if (f64< (f64+ (f64* u1 1.0001) 1e-12) m)
-          (hamerly-rw dp cp flat hs dim (fx+ i 1) size ids
-            (f64-vec-set (f64-vec-set bl off u1) (fx+ off 1) l1) ord starts left done early)
+          (hamerly-rw (f64-vec-set (f64-vec-set bl off u1) (fx+ off 1) l1)
+            ids dp cp flat hs dim (fx+ i 1) size ord starts left done early)
           (let* ((xs (pack-rows dp)) (xnorms (pack-norms dp)) (cs (pack-rows cp)) (cn (pack-norms cp))
                  (x (at xs i)) (xn (f64-vec-ref xnorms i))
                  (d (dist-fast x xn (at cs a) (f64-vec-ref cn a) dim)) (u (f64sqrt d)))
             (if (f64< (f64+ (f64* u 1.0001) 1e-12) m)
               (let* ((lb-s (f64- (f64* 2.0 sh) (f64* u 1.0001))) (l2 (if (f64> l1 lb-s) l1 lb-s)))
-                (hamerly-rw dp cp flat hs dim (fx+ i 1) size ids
-                  (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l2) ord starts left done early))
-              (let* ((k (len cs)) (inf (f64/ 1.0 0.0))
-                     (res0 (closest-two x xn cs cn (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1)) d (f64* d 4.001) inf inf))
-                     (nid (at res0 0)) (nu (f64sqrt (at res0 1))) (nl (f64* 0.9999 (f64sqrt (at res0 2))))
-                     ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off nu) (fx+ off 1) nl)))
-                (hamerly-rw dp cp flat hs dim (fx+ i 1) size
-                  (if (fx= nid a) ids (i32-vec-set ids i nid)) bl1 ord starts left done early))))))))
+                (hamerly-rw (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l2)
+                  ids dp cp flat hs dim (fx+ i 1) size ord starts left done early))
+              (let ((k (len cs)) (inf (f64/ 1.0 0.0)))
+                (bind ((nid i64) (b1 f64) (b2 f64))
+                  (closest-two x xn cs cn (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1)) d (f64* d 4.001) inf inf)
+                  (let* ((nu (f64sqrt b1)) (nl (f64* 0.9999 (f64sqrt b2)))
+                         ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off nu) (fx+ off 1) nl)))
+                    (hamerly-rw bl1 (if (fx= nid a) ids (i32-vec-set ids i nid))
+                      dp cp flat hs dim (fx+ i 1) size ord starts left done early))))))))))
 
   ;; Builds bounded tiles for optional stock pure fork-join assignment.
   (def- tiles ((lo i64) (size i64) (rev (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -287,99 +290,67 @@
       (let ((hi (if (fx> (fx+ lo 4096) size) size (fx+ lo 4096))))
         (tiles hi size (cons (cons lo hi) rev)))))
 
-  ;; Copies a worker's labels to their original row positions.
-  (def- copy-ids ((src i32-vec) (dst !i32-vec) (i i64) (base i64) (size i64)) -> !i32-vec
+  ;; Copies a worker's labels to their original row positions (param 0 enables __pwf).
+  (def- copy-ids ((dst !i32-vec) (src i32-vec) (i i64) (base i64) (size i64)) -> !i32-vec
     (if (fx= i size) dst
-      (copy-ids src (i32-vec-set dst (fx+ base i) (i32-vec-ref src i)) (fx+ i 1) base size)))
+      (copy-ids (i32-vec-set dst (fx+ base i) (i32-vec-ref src i)) src (fx+ i 1) base size)))
 
   ;; Merges tile outputs in deterministic row order.
-  (def- combine ((xs (vec Assignment)) (i i64) (off i64) (out !i32-vec) (loss f64)) -> Assignment
+  (def- combine ((out !i32-vec) (xs (vec Assignment)) (i i64) (off i64) (loss f64)) -> Assignment
     (if (fx= i (len xs)) (cons out loss)
       (let* ((a (at xs i)) (ids (car a)) (k (i32-vec-len ids)))
-        (combine xs (fx+ i 1) (fx+ off k) (copy-ids ids out 0 off k) (f64+ loss (cdr a))))))
+        (combine (copy-ids out ids 0 off k) xs (fx+ i 1) (fx+ off k) (f64+ loss (cdr a))))))
 
   ;; Uses exactly the same centroid comparison and tie order in both execution modes.
   (def- all-assign ((dp Pack) (cp Pack) (dim i64) (prev i32-vec) (par bool)) -> Assignment
     (let* ((size (len (pack-rows dp))) (k (len (pack-rows cp)))
-           (sp (fill-sep (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0) (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k)))
+           (sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0)))
            (sep (car sp)) ((out !i32-vec) (i32-vec-make size 0)))
       (if (and par (fx> size 4096))
-        (combine (pmap-vec (lambda ((rg (pair i64 i64))) -> Assignment
+        (combine out (pmap-vec (lambda ((rg (pair i64 i64))) -> Assignment
                     (let* ((lo (car rg)) (hi (cdr rg)) ((local !i32-vec) (i32-vec-make (fx- hi lo) 0)))
-                      (assign-tile dp cp sep dim prev lo lo hi local 0.0))) (tiles 0 size nil)) 0 0 out 0.0)
-        (assign-tile dp cp sep dim prev 0 0 size out 0.0))))
+                      (assign-tile local dp cp sep dim prev lo lo hi 0.0))) (tiles 0 size nil)) 0 0 0.0)
+        (assign-tile out dp cp sep dim prev 0 0 size 0.0))))
 
-  ;; Increments one cluster's histogram count inside a 4-wide fused counting step.
+  ;; Increments one cluster's histogram count inside a counting step.
   (defmacro bump-cnt (ids i cnt)
     `(let ((c (i32-vec-ref ,ids ,i)))
        (i32-vec-set ,cnt c (fx+ (i32-vec-ref ,cnt c) 1))))
 
-  ;; Counts cluster sizes in one linear scan with 4-wide fused packed updates.
-  (def- count-clusters ((ids i32-vec) (i i64) (size i64) (cnt !i32-vec)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) size)
-       (let* (((w0 !i32-vec) (bump-cnt ids i cnt))
-              ((w1 !i32-vec) (bump-cnt ids (fx+ i 1) w0))
-              ((w2 !i32-vec) (bump-cnt ids (fx+ i 2) w1))
-              ((w3 !i32-vec) (bump-cnt ids (fx+ i 3) w2)))
-         (count-clusters ids (fx+ i 4) size w3)))
-      ((fx= i size) cnt)
-      (t (count-clusters ids (fx+ i 1) size (bump-cnt ids i cnt)))))
+  ;; Counts cluster sizes in one linear scan (param 0 cnt enables __pwf).
+  (def- count-clusters ((cnt !i32-vec) (ids i32-vec) (i i64) (size i64)) -> !i32-vec
+    (if (fx= i size) cnt (count-clusters (bump-cnt ids i cnt) ids (fx+ i 1) size)))
 
-  ;; Builds exclusive prefix offsets so row scattering preserves ascending row order per cluster.
-  (def- prefix-starts ((cnt i32-vec) (i i64) (k i64) (acc i64) (starts !i32-vec)) -> i32-vec
+  ;; Builds exclusive prefix offsets so row scattering preserves ascending row order per cluster (param 0 enables __pwf).
+  (def- prefix-starts ((starts !i32-vec) (cnt i32-vec) (i i64) (k i64) (acc i64)) -> i32-vec
     (if (fx= i k) (i32-vec-set starts k acc)
-      (prefix-starts cnt (fx+ i 1) k (fx+ acc (i32-vec-ref cnt i)) (i32-vec-set starts i acc))))
+      (prefix-starts (i32-vec-set starts i acc) cnt (fx+ i 1) k (fx+ acc (i32-vec-ref cnt i)))))
 
-  ;; Groups row indices by cluster in strictly ascending row order within each cluster.
-  (def- scatter-rows ((ids i32-vec) (i i64) (size i64) (cur !i32-vec) (ord !i32-vec)) -> i32-vec
-    (cond
-      ((fx<= (fx+ i 2) size)
-       (let* ((c0 (i32-vec-ref ids i)) (p0 (i32-vec-ref cur c0))
-              ((cur1 !i32-vec) (i32-vec-set cur c0 (fx+ p0 1)))
-              (c1 (i32-vec-ref ids (fx+ i 1))) (p1 (i32-vec-ref cur1 c1))
-              ((cur2 !i32-vec) (i32-vec-set cur1 c1 (fx+ p1 1)))
-              ((ord1 !i32-vec) (i32-vec-set (i32-vec-set ord p0 i) p1 (fx+ i 1))))
-         (scatter-rows ids (fx+ i 2) size cur2 ord1)))
-      ((fx= i size) ord)
-      (t (let* ((c (i32-vec-ref ids i)) (p (i32-vec-ref cur c)))
-           (scatter-rows ids (fx+ i 1) size (i32-vec-set cur c (fx+ p 1)) (i32-vec-set ord p i))))))
+  ;; Groups row indices by cluster in strictly ascending row order within each cluster (param 0 ord enables __pwf).
+  (def- scatter-rows ((ord !i32-vec) (cur !i32-vec) (ids i32-vec) (i i64) (size i64)) -> i32-vec
+    (if (fx= i size) ord
+      (let* ((c (i32-vec-ref ids i)) (p (i32-vec-ref cur c)))
+        (scatter-rows (i32-vec-set ord p i) (i32-vec-set cur c (fx+ p 1)) ids (fx+ i 1) size))))
 
-  ;; Sums all rows assigned to one cluster using 4-way unrolled in-place AVX2+FMA3 f64-vec-axpy.
-  (def- sum-cluster ((xs Rows) (ord i32-vec) (i i64) (hi i64) (acc !f64-vec)) -> !f64-vec
+  ;; Sums all rows assigned to one cluster using 4-way unrolled in-place AVX2+FMA3 f64-vec-axpy (param 0 acc).
+  (def- sum-cluster ((acc !f64-vec) (xs Rows) (ord i32-vec) (i i64) (hi i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) hi)
        (let* (((a0 !f64-vec) (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord i)) acc))
               ((a1 !f64-vec) (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord (fx+ i 1))) a0))
               ((a2 !f64-vec) (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord (fx+ i 2))) a1))
               ((a3 !f64-vec) (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord (fx+ i 3))) a2)))
-         (sum-cluster xs ord (fx+ i 4) hi a3)))
+         (sum-cluster a3 xs ord (fx+ i 4) hi)))
       ((fx= i hi) acc)
-      (t (sum-cluster xs ord (fx+ i 1) hi (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord i)) acc)))))
+      (t (sum-cluster (f64-vec-axpy 1.0 (at xs (i32-vec-ref ord i)) acc) xs ord (fx+ i 1) hi))))
 
-  ;; Divides a cluster's sum vector by its count in place with 4-wide fused stores.
+  ;; Divides a cluster's sum vector by its count in place (param 0 v enables __pwf).
   (def- div-center ((v !f64-vec) (j i64) (dim i64) (cnt f64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ j 4) dim)
-       (let* (((w0 !f64-vec) (f64-vec-set v j (f64/ (f64-vec-ref v j) cnt)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ j 1) (f64/ (f64-vec-ref w0 (fx+ j 1)) cnt)))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ j 2) (f64/ (f64-vec-ref w1 (fx+ j 2)) cnt)))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ j 3) (f64/ (f64-vec-ref w2 (fx+ j 3)) cnt))))
-         (div-center w3 (fx+ j 4) dim cnt)))
-      ((fx= j dim) v)
-      (t (div-center (f64-vec-set v j (f64/ (f64-vec-ref v j) cnt)) (fx+ j 1) dim cnt))))
+    (if (fx= j dim) v (div-center (f64-vec-set v j (f64/ (f64-vec-ref v j) cnt)) (fx+ j 1) dim cnt)))
 
-  ;; Copies one center into the flat row-major output buffer using 4-wide fused stores.
-  (def- write-flat ((src f64-vec) (j i64) (dim i64) (off i64) (dst !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) dim)
-       (let* (((w0 !f64-vec) (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ off (fx+ j 1)) (f64-vec-ref src (fx+ j 1))))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ off (fx+ j 2)) (f64-vec-ref src (fx+ j 2))))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ off (fx+ j 3)) (f64-vec-ref src (fx+ j 3)))))
-         (write-flat src (fx+ j 4) dim off w3)))
-      ((fx= j dim) dst)
-      (t (write-flat src (fx+ j 1) dim off (f64-vec-set dst (fx+ off j) (f64-vec-ref src j))))))
+  ;; Copies one center into the flat row-major output buffer (param 0 dst enables __pwf).
+  (def- write-flat ((dst !f64-vec) (src f64-vec) (j i64) (dim i64) (off i64)) -> !f64-vec
+    (if (fx= j dim) dst (write-flat (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)) src (fx+ j 1) dim off)))
 
   ;; Recomputes each cluster center, its norm, and its exact drift from the previous center.
   (def- update-loop ((xs Rows) (ord i32-vec) (starts i32-vec) (old-cs Rows) (i i64) (k i64) (dim i64)
@@ -391,19 +362,15 @@
              (hi (i32-vec-ref starts (fx+ i 1)))
              (cnt (fx- hi lo))
              (old (at old-cs i))
-             (nc (if (fx= cnt 0) old (div-center (sum-cluster xs ord lo hi (f64-vec-make dim 0.0)) 0 dim (f64 cnt))))
+             (nc (if (fx= cnt 0) old (div-center (sum-cluster (f64-vec-make dim 0.0) xs ord lo hi) 0 dim (f64 cnt))))
              (dr (if (fx= cnt 0) 0.0 (f64sqrt (tnum/distance2 nc 0 old 0 0 dim 0.0))))
              (gt1 (f64> dr d1))
              (nd1 (if gt1 dr d1))
              (narg (if gt1 i arg1))
-             (nd2
-               (cond
-                 (gt1 d1)
-                 ((f64> dr d2) dr)
-                 (t d2))))
+             (nd2 (cond (gt1 d1) ((f64> dr d2) dr) (t d2))))
         (update-loop xs ord starts old-cs (fx+ i 1) k dim (put ncs i nc)
           (f64-vec-set cn i (f64-vec-dot nc nc))
-          (write-flat nc 0 dim (fx* i dim) flat)
+          (write-flat flat nc 0 dim (fx* i dim))
           (f64-vec-set drift i dr) nd1 nd2 narg))))
 
   ;; Executes one full Lloyd centroid update via cluster bucketing and AVX2 accumulation.
@@ -413,9 +380,9 @@
            (empty (f64-vec-make 0 0.0))
            (reuse (and (not changed) (fx= (i32-vec-len prev-ord) size)))
            (starts (if reuse prev-starts
-                     (prefix-starts (count-clusters ids 0 size (i32-vec-make k 0)) 0 k 0 (i32-vec-make (fx+ k 1) 0))))
+                     (prefix-starts (i32-vec-make (fx+ k 1) 0) (count-clusters (i32-vec-make k 0) ids 0 size) 0 k 0)))
            (ord (if reuse prev-ord
-                  (scatter-rows ids 0 size (clone-i32 starts 0 k (i32-vec-make k 0)) (i32-vec-make size 0)))))
+                  (scatter-rows (i32-vec-make size 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 size))))
       (update-loop xs ord starts old-cs 0 k dim (vec-make k empty) (f64-vec-make k 0.0)
         (f64-vec-make (fx* k dim) 0.0) (f64-vec-make k 0.0) 0.0 0.0 -1)))
 
@@ -424,21 +391,21 @@
                     (dim i64) (left i64) (done i64) (early bool) (changed bool)) -> KMeans
     (let ((size (len (pack-rows dp))) (k (len (pack-rows cp))))
       (if (and early (fx> done 0) (not changed))
-        (let* ((sp (fill-sep (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0) (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k)))
-               (a (assign-tile dp cp (car sp) dim ids 0 0 size (i32-vec-make size 0) 0.0)))
+        (let* ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0)))
+               (a (assign-tile (i32-vec-make size 0) dp cp (car sp) dim ids 0 0 size 0.0)))
           (make-kmeans flat (car a) (cdr a) dim done))
         (let* ((up (recompute-centers (pack-rows dp) ids (pack-rows cp) dim ord starts changed))
                (ncp (update-pack up)) (nflat (update-flat up))
                (nord (update-ord up)) (nstarts (update-starts up))
                (nleft (fx- left 1)) (ndone (fx+ done 1))
-               (sp (fill-sep (pack-rows ncp) dim k 0 0 (f64/ 1.0 0.0) (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k))))
+               (sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) (pack-rows ncp) dim k 0 0 (f64/ 1.0 0.0))))
           (if (fx= nleft 0)
-            (let ((a (assign-tile dp ncp (car sp) dim ids 0 0 size (i32-vec-make size 0) 0.0)))
+            (let ((a (assign-tile (i32-vec-make size 0) dp ncp (car sp) dim ids 0 0 size 0.0)))
               (make-kmeans nflat (car a) (cdr a) dim ndone))
             (let ((hs (make-hstate (car sp) (cdr sp) (update-drift up) (update-d1 up) (update-d2 up) (update-arg1 up))))
               (if (f64= (update-d1 up) 0.0)
-                (hamerly-zero-drift dp ncp nflat hs dim 0 size ids bl nord nstarts nleft ndone early)
-                (hamerly-ro dp ncp nflat hs dim 0 size ids bl nord nstarts nleft ndone early))))))))
+                (hamerly-zero-drift bl dp ncp nflat hs dim 0 size ids nord nstarts nleft ndone early)
+                (hamerly-ro bl dp ncp nflat hs dim 0 size ids nord nstarts nleft ndone early))))))))
 
   ;; Labels are stable exactly when the next deterministic centroid update would be a no-op.
   (def- same-labels? ((a i32-vec) (b i32-vec) (i i64) (size i64)) -> bool
@@ -469,8 +436,9 @@
              (cp (seeded-pack sd)) (hint (seeded-ids sd)))
         (res/Ok (if (and parallel (fx> rows 4096))
                   (lloyd-par dp cp empty hint dim iters 0 early)
-                  (let ((sp (fill-sep (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0) (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k))))
-                    (hamerly-init dp cp (car sp) (cdr sp) hint dim 0 rows (i32-vec-make rows 0) (f64-vec-make (fx* rows 2) 0.0) iters early)))))))
+                  (let ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) (pack-rows cp) dim k 0 0 (f64/ 1.0 0.0))))
+                    (hamerly-init (f64-vec-make (fx* rows 2) 0.0) (i32-vec-make rows 0)
+                      dp cp (car sp) (cdr sp) hint dim 0 rows iters early)))))))
 
   ;; Fits a reproducible k-means++ model, stopping when labels stabilize.
   (def kmeans-fit ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (parallel bool)) -> (res/Result KMeans str)

@@ -818,11 +818,7 @@ func xaAirRtW1fCrc32cRawRoutine() -> Any? {
         [
             "let",
             [["f", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0]]],
-            [
-                "if",
-                ["or", ["==", "f", 0], ["==", "f", 4]],
-                ["set!", "f", ["call", "rt_crc32c_hw", 0, 0, -1]]
-            ],
+            ["if", ["==", ["and", "f", 3], 0], ["set!", "f", ["call", "rt_crc32c_hw", 0, 0, -1]]],
             [
                 "if",
                 ["!=", ["and", "f", 1], 0],
@@ -2111,8 +2107,8 @@ func xaAirRtW1fFbipU8VecSetU56Routine() -> Any? {
     ]
 }
 
-/// AVX2 non-overlapping byte copy for `u8-vec-copy` (`n >= 32`, 4 YMMs live, Win64-safe): uses branchless 64B/32B/tail
-/// vector stores for `32 <= n < 128` and 32B-destination-aligned 256B/iter streaming stores for `n >= 128`.
+/// SIMD non-overlapping byte copy for `u8-vec-copy` (`n >= 32`): AVX2 256B/iter on x86-64 (fallback memcpy if no AVX2)
+/// and 64B-unrolled NEON `(vec i32 4)` on AArch64 (`Apple Silicon`, Linux/Android ARM64).
 func xaAirRtW1fU8CopyAvxRoutine() -> Any? {
     return [
         "routine",
@@ -2126,108 +2122,162 @@ func xaAirRtW1fU8CopyAvxRoutine() -> Any? {
             [
                 "x86-64",
                 [
+                    "if",
+                    ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_avx2_fma"]], 0], 0],
+                    ["memcpy", ["i64->ptr", "d"], ["i64->ptr", "s"], "n"],
+                    [
+                        "progn",
+                        [
+                            "let",
+                            [
+                                ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 32]]]],
+                                ["sp_end", "ptr", ["i64->ptr", ["+", "s", ["-", "n", 32]]]]
+                            ],
+                            [
+                                "if",
+                                ["u<", "n", 128],
+                                [
+                                    "let",
+                                    [["dp", "ptr", ["i64->ptr", "d"]], ["sp", "ptr", ["i64->ptr", "s"]], ["rem", "i64", "n"]],
+                                    [
+                                        "if",
+                                        ["u>=", "rem", 64],
+                                        [
+                                            "let",
+                                            [
+                                                ["v0", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 0]],
+                                                ["v1", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 32]]
+                                            ],
+                                            ["vstore", ["vec", "i32", 8], "dp", 0, "v0"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 32, "v1"],
+                                            ["set!", "dp", ["ptr+", "dp", 64]],
+                                            ["set!", "sp", ["ptr+", "sp", 64]],
+                                            ["set!", "rem", ["-", "rem", 64]]
+                                        ]
+                                    ],
+                                    [
+                                        "if",
+                                        ["u>=", "rem", 32],
+                                        [
+                                            "progn",
+                                            ["vstore", ["vec", "i32", 8], "dp", 0, ["vload", ["vec", "i32", 8], "sp", 0]],
+                                            ["set!", "rem", ["-", "rem", 32]]
+                                        ]
+                                    ],
+                                    [
+                                        "if",
+                                        [">", "rem", 0],
+                                        ["vstore", ["vec", "i32", 8], "dp_end", 0, ["vload", ["vec", "i32", 8], "sp_end", 0]]
+                                    ]
+                                ],
+                                [
+                                    "let*",
+                                    [
+                                        ["adv", "i64", ["-", 32, ["and", "d", 31]]],
+                                        ["dp", "ptr", ["i64->ptr", ["+", "d", "adv"]]],
+                                        ["sp", "ptr", ["i64->ptr", ["+", "s", "adv"]]],
+                                        ["rem", "i64", ["-", "n", "adv"]]
+                                    ],
+                                    [
+                                        "vstore",
+                                        ["vec", "i32", 8],
+                                        ["i64->ptr", "d"],
+                                        0,
+                                        ["vload", ["vec", "i32", 8], ["i64->ptr", "s"], 0]
+                                    ],
+                                    [
+                                        "while",
+                                        ["u>=", "rem", 256],
+                                        [
+                                            "let",
+                                            [
+                                                ["v0", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 0]],
+                                                ["v1", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 32]],
+                                                ["v2", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 64]],
+                                                ["v3", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 96]]
+                                            ],
+                                            ["vstore", ["vec", "i32", 8], "dp", 0, "v0"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 32, "v1"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 64, "v2"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 96, "v3"]
+                                        ],
+                                        [
+                                            "let",
+                                            [
+                                                ["v4", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 128]],
+                                                ["v5", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 160]],
+                                                ["v6", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 192]],
+                                                ["v7", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 224]]
+                                            ],
+                                            ["vstore", ["vec", "i32", 8], "dp", 128, "v4"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 160, "v5"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 192, "v6"],
+                                            ["vstore", ["vec", "i32", 8], "dp", 224, "v7"]
+                                        ],
+                                        ["set!", "dp", ["ptr+", "dp", 256]],
+                                        ["set!", "sp", ["ptr+", "sp", 256]],
+                                        ["set!", "rem", ["-", "rem", 256]]
+                                    ],
+                                    [
+                                        "while",
+                                        ["u>=", "rem", 32],
+                                        ["vstore", ["vec", "i32", 8], "dp", 0, ["vload", ["vec", "i32", 8], "sp", 0]],
+                                        ["set!", "dp", ["ptr+", "dp", 32]],
+                                        ["set!", "sp", ["ptr+", "sp", 32]],
+                                        ["set!", "rem", ["-", "rem", 32]]
+                                    ],
+                                    ["vstore", ["vec", "i32", 8], "dp_end", 0, ["vload", ["vec", "i32", 8], "sp_end", 0]]
+                                ]
+                            ],
+                            ["vzeroupper"]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                "aarch64",
+                [
                     "let",
                     [
-                        ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 32]]]],
-                        ["sp_end", "ptr", ["i64->ptr", ["+", "s", ["-", "n", 32]]]]
+                        ["dp", "ptr", ["i64->ptr", "d"]],
+                        ["sp", "ptr", ["i64->ptr", "s"]],
+                        ["rem", "i64", "n"],
+                        ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 16]]]],
+                        ["sp_end", "ptr", ["i64->ptr", ["+", "s", ["-", "n", 16]]]]
+                    ],
+                    [
+                        "while",
+                        ["u>=", "rem", 64],
+                        [
+                            "let",
+                            [
+                                ["v0", ["vec", "i32", 4], ["vload", ["vec", "i32", 4], "sp", 0]],
+                                ["v1", ["vec", "i32", 4], ["vload", ["vec", "i32", 4], "sp", 16]],
+                                ["v2", ["vec", "i32", 4], ["vload", ["vec", "i32", 4], "sp", 32]],
+                                ["v3", ["vec", "i32", 4], ["vload", ["vec", "i32", 4], "sp", 48]]
+                            ],
+                            ["vstore", ["vec", "i32", 4], "dp", 0, "v0"],
+                            ["vstore", ["vec", "i32", 4], "dp", 16, "v1"],
+                            ["vstore", ["vec", "i32", 4], "dp", 32, "v2"],
+                            ["vstore", ["vec", "i32", 4], "dp", 48, "v3"]
+                        ],
+                        ["set!", "dp", ["ptr+", "dp", 64]],
+                        ["set!", "sp", ["ptr+", "sp", 64]],
+                        ["set!", "rem", ["-", "rem", 64]]
+                    ],
+                    [
+                        "while",
+                        ["u>=", "rem", 16],
+                        ["vstore", ["vec", "i32", 4], "dp", 0, ["vload", ["vec", "i32", 4], "sp", 0]],
+                        ["set!", "dp", ["ptr+", "dp", 16]],
+                        ["set!", "sp", ["ptr+", "sp", 16]],
+                        ["set!", "rem", ["-", "rem", 16]]
                     ],
                     [
                         "if",
-                        ["u<", "n", 128],
-                        [
-                            "let",
-                            [["dp", "ptr", ["i64->ptr", "d"]], ["sp", "ptr", ["i64->ptr", "s"]], ["rem", "i64", "n"]],
-                            [
-                                "if",
-                                ["u>=", "rem", 64],
-                                [
-                                    "let",
-                                    [
-                                        ["v0", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 0]],
-                                        ["v1", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 32]]
-                                    ],
-                                    ["vstore", ["vec", "i32", 8], "dp", 0, "v0"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 32, "v1"],
-                                    ["set!", "dp", ["ptr+", "dp", 64]],
-                                    ["set!", "sp", ["ptr+", "sp", 64]],
-                                    ["set!", "rem", ["-", "rem", 64]]
-                                ]
-                            ],
-                            [
-                                "if",
-                                ["u>=", "rem", 32],
-                                [
-                                    "progn",
-                                    ["vstore", ["vec", "i32", 8], "dp", 0, ["vload", ["vec", "i32", 8], "sp", 0]],
-                                    ["set!", "rem", ["-", "rem", 32]]
-                                ]
-                            ],
-                            [
-                                "if",
-                                [">", "rem", 0],
-                                ["vstore", ["vec", "i32", 8], "dp_end", 0, ["vload", ["vec", "i32", 8], "sp_end", 0]]
-                            ]
-                        ],
-                        [
-                            "let*",
-                            [
-                                ["adv", "i64", ["-", 32, ["and", "d", 31]]],
-                                ["dp", "ptr", ["i64->ptr", ["+", "d", "adv"]]],
-                                ["sp", "ptr", ["i64->ptr", ["+", "s", "adv"]]],
-                                ["rem", "i64", ["-", "n", "adv"]]
-                            ],
-                            [
-                                "vstore",
-                                ["vec", "i32", 8],
-                                ["i64->ptr", "d"],
-                                0,
-                                ["vload", ["vec", "i32", 8], ["i64->ptr", "s"], 0]
-                            ],
-                            [
-                                "while",
-                                ["u>=", "rem", 256],
-                                [
-                                    "let",
-                                    [
-                                        ["v0", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 0]],
-                                        ["v1", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 32]],
-                                        ["v2", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 64]],
-                                        ["v3", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 96]]
-                                    ],
-                                    ["vstore", ["vec", "i32", 8], "dp", 0, "v0"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 32, "v1"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 64, "v2"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 96, "v3"]
-                                ],
-                                [
-                                    "let",
-                                    [
-                                        ["v4", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 128]],
-                                        ["v5", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 160]],
-                                        ["v6", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 192]],
-                                        ["v7", ["vec", "i32", 8], ["vload", ["vec", "i32", 8], "sp", 224]]
-                                    ],
-                                    ["vstore", ["vec", "i32", 8], "dp", 128, "v4"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 160, "v5"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 192, "v6"],
-                                    ["vstore", ["vec", "i32", 8], "dp", 224, "v7"]
-                                ],
-                                ["set!", "dp", ["ptr+", "dp", 256]],
-                                ["set!", "sp", ["ptr+", "sp", 256]],
-                                ["set!", "rem", ["-", "rem", 256]]
-                            ],
-                            [
-                                "while",
-                                ["u>=", "rem", 32],
-                                ["vstore", ["vec", "i32", 8], "dp", 0, ["vload", ["vec", "i32", 8], "sp", 0]],
-                                ["set!", "dp", ["ptr+", "dp", 32]],
-                                ["set!", "sp", ["ptr+", "sp", 32]],
-                                ["set!", "rem", ["-", "rem", 32]]
-                            ],
-                            ["vstore", ["vec", "i32", 8], "dp_end", 0, ["vload", ["vec", "i32", 8], "sp_end", 0]]
-                        ]
-                    ],
-                    ["vzeroupper"]
+                        [">", "rem", 0],
+                        ["vstore", ["vec", "i32", 4], "dp_end", 0, ["vload", ["vec", "i32", 4], "sp_end", 0]]
+                    ]
                 ]
             ],
             ["portable", ["memcpy", ["i64->ptr", "d"], ["i64->ptr", "s"], "n"]]
@@ -2235,7 +2285,8 @@ func xaAirRtW1fU8CopyAvxRoutine() -> Any? {
     ]
 }
 
-/// AVX2 32B-destination-aligned 256B/iter byte fill for `u8-vec-fill` (`n >= 128`, 1 YMM live, Win64-safe).
+/// SIMD byte fill for `u8-vec-fill` (`n >= 128`): AVX2 256B/iter on x86-64 (fallback memset if no AVX2)
+/// and 64B-unrolled NEON `(vec i64 2)` on AArch64.
 private func xaAirRtW1fU8FillAvxRoutine() -> Any? {
     return [
         "routine",
@@ -2249,39 +2300,75 @@ private func xaAirRtW1fU8FillAvxRoutine() -> Any? {
             [
                 "x86-64",
                 [
+                    "if",
+                    ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_avx2_fma"]], 0], 0],
+                    ["memset", ["i64->ptr", "d"], ["trunc", "i8", "bv"], "n"],
+                    [
+                        "let*",
+                        [
+                            ["w64", "i64", ["*", ["and", "bv", 255], 72340172838076673]],
+                            ["v", ["vec", "i64", 4], ["vbcast", ["vec", "i64", 4], "w64"]],
+                            ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 32]]]],
+                            ["adv", "i64", ["-", 32, ["and", "d", 31]]],
+                            ["dp", "ptr", ["i64->ptr", ["+", "d", "adv"]]],
+                            ["rem", "i64", ["-", "n", "adv"]]
+                        ],
+                        ["vstore", ["vec", "i64", 4], ["i64->ptr", "d"], 0, "v"],
+                        [
+                            "while",
+                            ["u>=", "rem", 256],
+                            ["vstore", ["vec", "i64", 4], "dp", 0, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 32, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 64, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 96, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 128, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 160, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 192, "v"],
+                            ["vstore", ["vec", "i64", 4], "dp", 224, "v"],
+                            ["set!", "dp", ["ptr+", "dp", 256]],
+                            ["set!", "rem", ["-", "rem", 256]]
+                        ],
+                        [
+                            "while",
+                            ["u>=", "rem", 32],
+                            ["vstore", ["vec", "i64", 4], "dp", 0, "v"],
+                            ["set!", "dp", ["ptr+", "dp", 32]],
+                            ["set!", "rem", ["-", "rem", 32]]
+                        ],
+                        ["vstore", ["vec", "i64", 4], "dp_end", 0, "v"],
+                        ["vzeroupper"]
+                    ]
+                ]
+            ],
+            [
+                "aarch64",
+                [
                     "let*",
                     [
                         ["w64", "i64", ["*", ["and", "bv", 255], 72340172838076673]],
-                        ["v", ["vec", "i64", 4], ["vbcast", ["vec", "i64", 4], "w64"]],
-                        ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 32]]]],
-                        ["adv", "i64", ["-", 32, ["and", "d", 31]]],
-                        ["dp", "ptr", ["i64->ptr", ["+", "d", "adv"]]],
-                        ["rem", "i64", ["-", "n", "adv"]]
-                    ],
-                    ["vstore", ["vec", "i64", 4], ["i64->ptr", "d"], 0, "v"],
-                    [
-                        "while",
-                        ["u>=", "rem", 256],
-                        ["vstore", ["vec", "i64", 4], "dp", 0, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 32, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 64, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 96, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 128, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 160, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 192, "v"],
-                        ["vstore", ["vec", "i64", 4], "dp", 224, "v"],
-                        ["set!", "dp", ["ptr+", "dp", 256]],
-                        ["set!", "rem", ["-", "rem", 256]]
+                        ["v", ["vec", "i64", 2], ["vbcast", ["vec", "i64", 2], "w64"]],
+                        ["dp", "ptr", ["i64->ptr", "d"]],
+                        ["rem", "i64", "n"],
+                        ["dp_end", "ptr", ["i64->ptr", ["+", "d", ["-", "n", 16]]]]
                     ],
                     [
                         "while",
-                        ["u>=", "rem", 32],
-                        ["vstore", ["vec", "i64", 4], "dp", 0, "v"],
-                        ["set!", "dp", ["ptr+", "dp", 32]],
-                        ["set!", "rem", ["-", "rem", 32]]
+                        ["u>=", "rem", 64],
+                        ["vstore", ["vec", "i64", 2], "dp", 0, "v"],
+                        ["vstore", ["vec", "i64", 2], "dp", 16, "v"],
+                        ["vstore", ["vec", "i64", 2], "dp", 32, "v"],
+                        ["vstore", ["vec", "i64", 2], "dp", 48, "v"],
+                        ["set!", "dp", ["ptr+", "dp", 64]],
+                        ["set!", "rem", ["-", "rem", 64]]
                     ],
-                    ["vstore", ["vec", "i64", 4], "dp_end", 0, "v"],
-                    ["vzeroupper"]
+                    [
+                        "while",
+                        ["u>=", "rem", 16],
+                        ["vstore", ["vec", "i64", 2], "dp", 0, "v"],
+                        ["set!", "dp", ["ptr+", "dp", 16]],
+                        ["set!", "rem", ["-", "rem", 16]]
+                    ],
+                    ["if", [">", "rem", 0], ["vstore", ["vec", "i64", 2], "dp_end", 0, "v"]]
                 ]
             ],
             ["portable", ["memset", ["i64->ptr", "d"], ["trunc", "i8", "bv"], "n"]]
@@ -2451,12 +2538,7 @@ func xaAirRtW1fU8CopyRoutine() -> Any? {
                                             ]
                                         ]
                                     ],
-                                    [
-                                        "if",
-                                        ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_avx2_fma"]], 0], 0],
-                                        ["call-void", "rt_w1f_u8_copy_avx", "dp", "sp", "cnt"],
-                                        ["memcpy", ["i64->ptr", "dp"], ["i64->ptr", "sp"], "cnt"]
-                                    ]
+                                    ["call-void", "rt_w1f_u8_copy_avx", "dp", "sp", "cnt"]
                                 ]
                             ],
                             ["ret", "dst"]
@@ -2591,11 +2673,7 @@ func xaAirRtW1fU8FillRoutine() -> Any? {
                         [["dp", "i64", ["+", ["+", "obj", 16], "off"]]],
                         [
                             "if",
-                            [
-                                "and",
-                                ["u>=", "cnt", 128],
-                                ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_avx2_fma"]], 0], 0]
-                            ],
+                            ["u>=", "cnt", 128],
                             ["call-void", "rt_w1f_u8_fill_avx", "dp", ["zext", "i64", "bv"], "cnt"],
                             ["memset", ["i64->ptr", "dp"], "bv", "cnt"]
                         ]

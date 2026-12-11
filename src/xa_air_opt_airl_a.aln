@@ -1288,6 +1288,14 @@
           ((pairp zb)
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m
              (put not-b1-m d0 (car zb)) def-m subst ext1 tmp-id acc-keep nchg-keep))
+          ((and (not (null sel-op))
+                (or (eq (car sel-op) 'const-nil) (eq (car sel-op) 'const-non-nil) (eq (car sel-op) 'const-fix)))
+           (let* ((is-nil-val (eq (car sel-op) 'const-nil))
+                  (truth (eq (equal opstr "l.eq") is-nil-val))
+                  (nins (xa-air-opt-l-b1-fold-inst dsts isrc attrs truth)))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m
+               (put cb1-m d0 (if truth 'true 'false)) not-b1-m def-m subst ext1 tmp-id
+               (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
           ((and (not (null sel-op)) (eq (car sel-op) 'select-bool)
                 (eq (xa-air-v-op-tag (nth 1 sel-op)) 'var))
            (let* ((flag-op (nth 1 sel-op))

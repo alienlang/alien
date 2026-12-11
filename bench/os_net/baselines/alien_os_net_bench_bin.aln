@@ -387,23 +387,24 @@
          (tot (fx- (sys-time-ns) t0)))
     (stats-map samples tot 2000 0)))
 
-;; Execute one HTTP/2 12-header HPACK encode+decode + 16 KiB DATA frame, asserting success.
+;; Execute one HTTP/2 12-header HPACK encode+decode + 16 KiB DATA frame, asserting exact 16 headers and 16 KiB payload.
 (def- h2-step ((dt0 h2/H2DynTable) (hdrs (list (pair str str))) (data16k str)) -> i64
-  (let* ((enc-r (h2/os-net-h2-hpack-encode-request "GET" "api.lan" "/v1/items" hdrs))
-         (n1 (match enc-r
-               ((res/Ok blk)
-                (match (h2/os-net-h2-hpack-decode-block dt0 blk)
-                  ((res/Ok pr) (len (cdr pr)))
-                  ((res/Err e) (error (cat "h2 hpack decode failed: " (str e))))))
-               ((res/Err e) (error (cat "h2 hpack encode failed: " (str e))))))
-         (frm (h2/os-net-h2-encode-frame (h2/H2-FRAME-DATA) 0 1 data16k))
-         (dec (h2/os-net-h2-decode-frame frm 0 16384))
-         (n2 (match dec
-               ((h2/H2FrameOk f _) (len (h2/h2frame-payload f)))
-               (_ (error "h2 decode-frame failed")))))
-    (if (or (fx<= n1 0) (not (fx= n2 16384)))
-      (error "h2 unexpected output size")
-      (fx+ n1 n2))))
+  (with-arena
+    (let* ((enc-r (h2/os-net-h2-hpack-encode-request "GET" "api.lan" "/v1/items" hdrs))
+           (n1 (match enc-r
+                 ((res/Ok blk)
+                  (match (h2/os-net-h2-hpack-decode-block dt0 blk)
+                    ((res/Ok pr) (len (cdr pr)))
+                    ((res/Err e) (error (cat "h2 hpack decode failed: " (str e))))))
+                 ((res/Err e) (error (cat "h2 hpack encode failed: " (str e))))))
+           (frm (h2/os-net-h2-encode-frame (h2/H2-FRAME-DATA) 0 1 data16k))
+           (dec (h2/os-net-h2-decode-frame frm 0 16384))
+           (n2 (match dec
+                 ((h2/H2FrameOk f _) (len (h2/h2frame-payload f)))
+                 (_ (error "h2 decode-frame failed")))))
+      (if (or (not (fx= n1 16)) (not (fx= n2 16384)))
+        (error "h2 unexpected output size")
+        (fx+ n1 n2)))))
 
 ;; Run HTTP/2 warmup + measured loop.
 (def- bench-h2-loop ((dt0 h2/H2DynTable) (hdrs (list (pair str str))) (data16k str)
