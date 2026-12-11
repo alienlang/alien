@@ -2180,7 +2180,8 @@ xa_acr_reactor_tcp_write_routines() ->
                                 ['!=', ['and', st, 2097151], 0],
                                 ['==', ['and', st, 6291456], 4194304],
                                 ['==', ['and', [shr, st, 54], 511], ['+', wid, 1]],
-                                ['==', ['load-acq', i64, ['i64->ptr', ep], 0], [shr, th, 20]]
+                                ['==', ['load-acq', i64, ['i64->ptr', ep], 0], [shr, th, 20]],
+                                ['==', ['load-acq', i64, ['i64->ptr', ep], 40], 0]
                             ],
                             [
                                 'let',
@@ -2270,16 +2271,31 @@ xa_acr_reactor_tcp_write_routines() ->
                             cw,
                             i64,
                             ['if', ['!=', pins, 0], [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0], 0]
-                        ]
+                        ],
+                        [on, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_pbuf_on"]], 0]],
+                        [slen, i64, [load, i64, ['i64->ptr', ['-', dw, 2]], 8]]
                     ],
                     [
                         'if',
                         [
                             'and',
                             ['!=', cw, 0],
-                            ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_pbuf_on"]], 0], 0],
                             ['>=', th, 1048576],
-                            ['u<', th, 1152921504606846976]
+                            ['u<', th, 1152921504606846976],
+                            [
+                                'or',
+                                ['==', on, 0],
+                                [
+                                    'and',
+                                    ['==', ['and', on, 65536], 0],
+                                    ['<=', slen, 65536],
+                                    [
+                                        'or',
+                                        ['<', slen, 16384],
+                                        ['==', ['and', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_p3_ok"]], 0], 4], 0]
+                                    ]
+                                ]
+                            ]
                         ],
                         [tailcall, "rt_acr_tcp_write_pinned", th, data_str, tmo_ms, pins, cw]
                     ],

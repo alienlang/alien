@@ -1,0 +1,360 @@
+;;; tests/acr/t74_acr_uring_rtt_slab_hyst.aln -- Regression test for io_uring single-flight
+;;; loopback TCP RPC fast paths (hazard-pinned multishot RECV, synchronous sendto, deferred
+;;; relative timeouts, zero-syscall CQ/SQ_TASKRUN repoll) and ALIEN_ACR_SLAB=1 grown-nursery
+;;; pooling, chunk-grow serialization, capture-block pooling, and idle-trim hysteresis.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Fail immediately with a clear label when ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL t74_acr_uring_rtt_slab_hyst: " label))))
+
+;; Find next NUL byte in /proc/self/environ starting at i.
+(def- env-nul-at ((raw str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte raw i) 0)) i (env-nul-at raw (fx+ i 1) n)))
+
+;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
+(def- env-scan ((raw str) (pfx str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((e (env-nul-at raw i n))
+          (plen (len pfx)))
+      (if (and (fx>= (fx- e i) plen) (string-eq-at raw i pfx))
+        (sub raw (fx+ i plen) e)
+        (env-scan raw pfx (fx+ e 1) n)))))
+
+;; Read a positive integer from env var key, falling back to defv when unset or empty.
+(def- env-i64 ((key str) (defv i64)) -> i64 !fs-ro
+  (let* ((raw (read-file "/proc/self/environ"))
+         (v (if (null raw) nil (env-scan raw (cat key "=") 0 (len raw)))))
+    (if (or (null v) (fx= (len v) 0)) defv (int v))))
+
+;; Find the last index of byte code b in raw scanning backwards from i, or -1.
+(def- find-last-byte ((raw str) (b i64) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte raw i) b) i)
+    (t (find-last-byte raw b (fx- i 1)))))
+
+;; Skip ASCII spaces and tabs starting at i.
+(def- skip-ws ((raw str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte raw i) 32) (fx= (byte raw i) 9)))
+    (skip-ws raw (fx+ i 1) n)
+    i))
+
+;; Skip non-space bytes starting at i.
+(def- skip-tok ((raw str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (fx= (byte raw i) 32)) (not (fx= (byte raw i) 9)) (not (fx= (byte raw i) 10)))
+    (skip-tok raw (fx+ i 1) n)
+    i))
+
+;; Return the k-th (0-based) whitespace-separated token in raw starting at i, or "".
+(def- nth-tok ((raw str) (i i64) (n i64) (k i64)) -> str
+  (let ((s (skip-ws raw i n)))
+    (if (fx>= s n)
+      ""
+      (let ((e (skip-tok raw s n)))
+        (if (fx= k 0) (sub raw s e) (nth-tok raw e n (fx- k 1)))))))
+
+;; Read minor page faults (field 10) from /proc/self/stat, or -1 if unavailable.
+(def- self-minflt () -> i64 !fs-ro
+  (let ((raw (read-file "/proc/self/stat")))
+    (if (or (null raw) (fx= (len raw) 0))
+      -1
+      (let ((rp (find-last-byte raw 41 (fx- (len raw) 1))))
+        (if (fx< rp 0)
+          -1
+          (let ((tok (nth-tok raw (fx+ rp 1) (len raw) 7)))
+            (if (fx> (len tok) 0) (int tok) -1)))))))
+
+;; Read VmRSS in KiB from /proc/self/status, or -1 if unavailable.
+(def- self-vmrss-kb () -> i64 !fs-ro
+  (let ((raw (read-file "/proc/self/status")))
+    (if (or (null raw) (fx= (len raw) 0))
+      -1
+      (let ((idx (string-find raw "VmRSS:" 0)))
+        (if (fx< idx 0)
+          -1
+          (let ((tok (nth-tok raw (fx+ idx 6) (len raw) 0)))
+            (if (fx> (len tok) 0) (int tok) -1)))))))
+
+;; Read process CPU jiffies (utime + stime, fields 14+15) from /proc/self/stat, or -1.
+(def- self-cpu-jiffies () -> i64 !fs-ro
+  (let ((raw (read-file "/proc/self/stat")))
+    (if (or (null raw) (fx= (len raw) 0))
+      -1
+      (let ((rp (find-last-byte raw 41 (fx- (len raw) 1))))
+        (if (fx< rp 0)
+          -1
+          (let ((u (nth-tok raw (fx+ rp 1) (len raw) 11))
+                (s (nth-tok raw (fx+ rp 1) (len raw) 12)))
+            (if (and (fx> (len u) 0) (fx> (len s) 0)) (fx+ (int u) (int s)) -1)))))))
+
+;; Sleep ms milliseconds without consuming real mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ('__t74_never__ t)
+    ((:after ms) t)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: Single-flight loopback TCP RPC (tmo=15000, tmo=-1, tmo=25, timeout, EOF)
+;; ---------------------------------------------------------------------------
+
+;; Echo server actor: reads with timeout tmo and echoes every chunk until peer EOF.
+(def- rpc-echo-srv ((lfd i64) (tmo i64) (done pid)) -> i64 (!io !net !actors)
+  (let ((cfd (net/acr-tcp-accept lfd 5000)))
+    (if (null cfd)
+      (progn (send done (list 'srv-err "accept")) 0)
+      (progn
+        (rpc-echo-loop cfd tmo 0)
+        (net/acr-tcp-close cfd)
+        (send done (list 'srv-ok 1))
+        1))))
+
+;; Tail-recursive echo loop returning count of echoed chunks.
+(def- rpc-echo-loop ((cfd i64) (tmo i64) (n i64)) -> i64 (!io !net !actors)
+  (let ((msg (net/acr-tcp-read cfd 4096 tmo)))
+    (if (or (null msg) (fx= (len msg) 0))
+      n
+      (let ((w (net/acr-tcp-write cfd msg tmo)))
+        (if (or (null w) (fx<= w 0)) n (rpc-echo-loop cfd tmo (fx+ n 1)))))))
+
+;; Client actor executing n single-flight 4B ping-pong exchanges with timeout tmo.
+(def- rpc-client-loop ((fd i64) (n i64) (tmo i64) (ok i64)) -> i64 (!io !net !actors)
+  (if (fx<= n 0)
+    ok
+    (let ((w (net/acr-tcp-write fd "PING" tmo)))
+      (if (or (null w) (not (fx= w 4)))
+        -1
+        (let ((r (net/acr-tcp-read fd 64 tmo)))
+          (if (or (null r) (not (equal r "PING")))
+            -2
+            (rpc-client-loop fd (fx- n 1) tmo (fx+ ok 1))))))))
+
+;; Run one complete single-flight TCP RPC burst between two green actors on loopback.
+(def- run-rpc-burst ((iters i64) (tmo i64)) -> i64 (!io !net !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (port (cdr lp))
+         (me (self)))
+    (assert-ok "rpc listen succeeded" (not (null lp)))
+    (spawn rpc-echo-srv (list lfd tmo me))
+    (let ((cfd (net/acr-tcp-connect "127.0.0.1" port 5000)))
+      (assert-ok "rpc connect succeeded" (not (null cfd)))
+      (let ((got (rpc-client-loop cfd iters tmo 0)))
+        (net/acr-tcp-close cfd)
+        (let ((sm (recv-match
+                    ((list 'srv-ok k) k)
+                    ((list 'srv-err e) (error (cat "rpc srv err: " e)))
+                    ((:after 10000) (error "rpc srv timeout")))))
+          (net/acr-tcp-close lfd)
+          (assert-ok "rpc server finished" (fx= sm 1))
+          (assert-ok "rpc all rounds matched" (fx= got iters))
+          got)))))
+
+;; Echo exactly n chunks on cfd to promote the handle past the 5-borrow PINNED_EVER threshold.
+(def- echo-n-times ((cfd i64) (n i64)) -> i64 (!io !net !actors)
+  (if (fx<= n 0)
+    0
+    (let ((m (net/acr-tcp-read cfd 64 5000)))
+      (if (or (null m) (fx= (len m) 0))
+        -1
+        (progn
+          (net/acr-tcp-write cfd m 5000)
+          (echo-n-times cfd (fx- n 1)))))))
+
+;; Timeout peer actor: runs 8 exchanges to promote the socket, holds silent, then closes cleanly on signal.
+(def- tmo-peer-srv ((lf i64) (p pid)) -> i64 (!io !net !actors)
+  (let ((c (net/acr-tcp-accept lf 5000)))
+    (if (null c)
+      (progn (send p (list 'tmo-srv 0)) 0)
+      (progn
+        (echo-n-times c 8)
+        (recv-match
+          ((list 'close-now) nil)
+          ((:after 5000) nil))
+        (net/acr-tcp-close c)
+        (send p (list 'tmo-srv 1))
+        1))))
+
+;; Verify deferred relative timeout (60 ms) and clean peer EOF ("") on a promoted hazard-pinned socket.
+(def- run-rpc-timeout-check () -> i64 (!io !net !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (port (cdr lp))
+         (me (self))
+         (srv (spawn tmo-peer-srv (list lfd me)))
+         (fd (net/acr-tcp-connect "127.0.0.1" port 5000)))
+    (assert-ok "tmo connect" (not (null fd)))
+    ;; 8 warmup exchanges guarantee PINNED_EVER promotion (> 5 borrows) -> rt_acr_upb_read_pinned.
+    (assert-ok "tmo warmup 8 exchanges" (fx= (rpc-client-loop fd 8 5000 0) 8))
+    (let* ((t0 (sys-time-ns))
+           (r (net/acr-tcp-read fd 64 60))
+           (ms (/ (- (sys-time-ns) t0) 1000000)))
+      (assert-ok "tmo read returned nil on 60ms silence" (null r))
+      (assert-ok (cat "tmo elapsed in [58, 5000] ms, got " (str ms)) (and (fx>= ms 58) (fx< ms 5000)))
+      ;; Trigger peer close and verify pinned read returns clean EOF ("").
+      (send srv (list 'close-now))
+      (let ((eof (net/acr-tcp-read fd 64 5000)))
+        (assert-ok "pinned read returned empty string on peer EOF" (and (not (null eof)) (fx= (len eof) 0))))
+      (net/acr-tcp-close fd)
+      (recv-match
+        ((list 'tmo-srv k) (assert-ok "tmo srv exit" (fx= k 1)))
+        ((:after 10000) (error "tmo srv hung")))
+      (net/acr-tcp-close lfd)
+      ms)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Bursty multi-worker actor churn (grown-nursery pool + capture pool + idle trim)
+;; ---------------------------------------------------------------------------
+
+;; Build a string of at least n bytes via doubling so actors grow past the 16 KiB nursery.
+(def- grow-str ((n i64) (s str)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (grow-str n (cat s s))))
+
+;; Build a cons list of length n and return its head-sum to exercise 64K/128K nursery growth.
+(def- build-list-sum ((n i64) (acc (list i64))) -> i64
+  (if (fx<= n 0)
+    (sum-list acc 0)
+    (build-list-sum (fx- n 1) (cons n acc))))
+
+;; Sum an i64 list tail-recursively.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Leaf actor combining grown string nursery (>16 KiB), cons-list growth, and a capturing closure.
+(def- churn-leaf ((parent pid) (id i64) (heavy bool)) -> i64 !actors
+  (let* ((s (grow-str 16384 (cat "n" (str id) "0123456789abcdef")))
+         (cs (if heavy (build-list-sum 2000 nil) 0))
+         (cap-fn (lambda ((k i64)) -> i64 (fx+ k (fx+ id (len s)))))
+         (v (fx+ (cap-fn 7) cs)))
+    (send parent v)
+    v))
+
+;; Spawn batch churn leaves on the current worker.
+(def- spawn-churn-batch ((parent pid) (k i64) (base i64) (heavy bool)) -> i64 !actors
+  (if (fx<= k 0)
+    0
+    (progn
+      (spawn churn-leaf (list parent (fx+ base k) heavy))
+      (spawn-churn-batch parent (fx- k 1) base heavy))))
+
+;; Collect k integer replies and return their sum.
+(def- collect-ints ((k i64) (acc i64)) -> i64 !actors
+  (if (fx<= k 0) acc (collect-ints (fx- k 1) (fx+ acc (recv)))))
+
+;; Wave driver actor spawning b leaves and reporting their checksum to p.
+(def- churn-driver ((id i64) (b i64) (h bool) (p pid)) -> i64 !actors
+  (let ((selfp (self)))
+    (spawn-churn-batch selfp b (fx* id 1000) h)
+    (let ((s (collect-ints b 0)))
+      (send p s)
+      s)))
+
+;; Run one wave of nd concurrent driver actors x batch leaves and return total checksum.
+(def- run-churn-wave ((nd i64) (batch i64) (heavy bool)) -> i64 (!io !actors)
+  (let ((me (self)))
+    (spawn-churn-drivers nd batch heavy me)
+    (collect-ints nd 0)))
+
+;; Spawn nd wave driver actors in parallel.
+(def- spawn-churn-drivers ((nd i64) (batch i64) (heavy bool) (parent pid)) -> i64 !actors
+  (if (fx<= nd 0)
+    0
+    (progn
+      (spawn churn-driver (list nd batch heavy parent))
+      (spawn-churn-drivers (fx- nd 1) batch heavy parent))))
+
+;; Run n consecutive bursty churn waves with short 5 ms gaps and verify deterministic checksums.
+(def- run-churn-waves ((n i64) (nd i64) (batch i64) (heavy bool) (expect i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    expect
+    (let ((got (run-churn-wave nd batch heavy)))
+      (assert-ok (cat "churn wave checksum mismatch: got=" (str got) " expect=" (str expect))
+        (fx= got expect))
+      (if (fx> n 1) (sleep-ms 5) nil)
+      (run-churn-waves (fx- n 1) nd batch heavy expect))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Concurrent kill/close safety while parked in hazard-pinned io_uring read
+;; ---------------------------------------------------------------------------
+
+;; Kill/close victim actor: runs 8 warmup exchanges to promote past PINNED_EVER, then parks in hazard-pinned read.
+(def- kc-victim-srv ((lf i64) (p pid)) -> i64 (!io !net !actors)
+  (let ((c (net/acr-tcp-accept lf 5000)))
+    (if (not (null c))
+      (progn
+        (echo-n-times c 8)
+        (send p (list 'armed c))
+        ;; Park in hazard-pinned io_uring read (borrow >= 17) until killed or closed.
+        (net/acr-tcp-read c 64 15000)
+        (net/acr-tcp-close c)
+        1)
+      0)))
+
+;; Run n rounds of promoting a socket then killing or closing a parked reader mid-wait.
+(def- run-kill-close-rounds ((n i64) (done i64)) -> i64 (!io !net !actors)
+  (if (fx<= n 0)
+    done
+    (let* ((lp (net/acr-tcp-listen 0))
+           (lfd (car lp))
+           (port (cdr lp))
+           (me (self))
+           (srv (spawn kc-victim-srv (list lfd me))))
+      (let ((ref (monitor srv))
+            (cfd (net/acr-tcp-connect "127.0.0.1" port 5000)))
+        (assert-ok "kc connect" (not (null cfd)))
+        (assert-ok "kc warmup 8 exchanges" (fx= (rpc-client-loop cfd 8 5000 0) 8))
+        (let ((sfd (recv-match
+                     ((list 'armed c) c)
+                     ((:after 5000) (error "kc arm timeout")))))
+          (sleep-ms 2)
+          (if (fx= (mod n 2) 0)
+            (sup/exit-actor srv 'kill)
+            (net/acr-tcp-close sfd))
+          (recv-match
+            ((list 'down p _) :when (equal p srv) t)
+            ((:after 10000) (error "kc reader hung on kill/close"))))
+        (net/acr-tcp-close cfd)
+        (net/acr-tcp-close lfd)
+        (run-kill-close-rounds (fx- n 1) (fx+ done 1))))))
+
+;; Entry point verifying io_uring single-flight RPC, slab/nursery hysteresis churn, and kill/close safety.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !actors)
+  (let* ((rpc-iters (env-i64 "T74_RPC_ITERS" 1000))
+         (nd (env-i64 "T74_CHURN_DRIVERS" 8))
+         (batch (env-i64 "T74_CHURN_BATCH" 32))
+         (kc-rounds (env-i64 "T74_KC_ROUNDS" 24))
+         (r1 (run-rpc-burst rpc-iters 15000))
+         (r2 (run-rpc-burst 200 -1))
+         (r3 (run-rpc-burst 100 25))
+         (tmo-ms (run-rpc-timeout-check))
+         ;; Warm wave 1 establishes reference checksum, then waves 2..7 reuse warm nurseries/slabs.
+         (ref-light (run-churn-wave nd batch nil))
+         (flt-before (self-minflt))
+         (_w1 (run-churn-waves 6 nd batch nil ref-light))
+         (flt-after (self-minflt))
+         (ref-heavy (run-churn-wave 4 16 t))
+         (_w2 (run-churn-waves 4 4 16 t ref-heavy))
+         ;; Sleep > 250 ms idle so slab (20 ms) + nursery/oldgen/capture (250 ms) idle trims run cleanly,
+         ;; then verify another 250 ms completely idle burns near-zero CPU (guards against idle wake storms).
+         (_idle (sleep-ms 320))
+         (j0 (self-cpu-jiffies))
+         (_idle2 (sleep-ms 250))
+         (j1 (self-cpu-jiffies))
+         (idle-j (if (and (fx>= j0 0) (fx>= j1 j0)) (fx- j1 j0) -1))
+         (rss-post-idle (self-vmrss-kb))
+         ;; Post-idle churn + RPC must still pass cleanly after trim.
+         (post-chk (run-churn-wave 4 16 nil))
+         (kc (run-kill-close-rounds kc-rounds 0))
+         (flt-delta (if (and (fx>= flt-before 0) (fx>= flt-after flt-before)) (fx- flt-after flt-before) -1)))
+    (assert-ok "post-idle churn checksum" (fx> post-chk 0))
+    (assert-ok (cat "post-trim idle CPU jiffies <= 10 over 250 ms, got " (str idle-j))
+      (or (fx< idle-j 0) (fx<= idle-j 10)))
+    (assert-ok (cat "post-idle VmRSS sane (< 1 GiB), got " (str rss-post-idle))
+      (or (fx< rss-post-idle 0) (fx< rss-post-idle 1048576)))
+    (print (cat "PASS t74_acr_uring_rtt_slab_hyst: rpc=" (str r1) "/" (str r2) "/" (str r3)
+                " tmo_ms=" (str tmo-ms) " warm_flt=" (str flt-delta)
+                " idle_j=" (str idle-j) " rss_kb=" (str rss-post-idle) " kc=" (str kc)))
+    0))

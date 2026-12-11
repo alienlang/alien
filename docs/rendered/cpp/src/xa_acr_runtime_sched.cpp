@@ -4418,7 +4418,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               ),
               sexp(
                 al_sym("progn"),
-                sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("saved_ns"), al_sym("bnsz")),
+                sexp(al_sym("call-void"), "rt_acr_nur_free", al_sym("saved_ns"), al_sym("bnsz")),
                 sexp(al_sym("set!"), al_sym("saved_ns"), int64_t{0})
               )
             ),
@@ -6955,7 +6955,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   ),
                   sexp(
                     al_sym("let"),
-                    sexp(sexp(al_sym("td"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_msg_trim_due"))),
+                    sexp(sexp(al_sym("td"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_all_trim_due"))),
                     sexp(
                       al_sym("if"),
                       sexp(
@@ -6968,23 +6968,6 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                         )
                       ),
                       sexp(al_sym("set!"), al_sym("min_dl"), al_sym("td"))
-                    )
-                  ),
-                  sexp(
-                    al_sym("let"),
-                    sexp(sexp(al_sym("tdo"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_old_trim_due"))),
-                    sexp(
-                      al_sym("if"),
-                      sexp(
-                        al_sym("and"),
-                        sexp(al_sym(">"), al_sym("tdo"), int64_t{0}),
-                        sexp(
-                          al_sym("or"),
-                          sexp(al_sym("=="), al_sym("min_dl"), int64_t{0}),
-                          sexp(al_sym("<"), al_sym("tdo"), al_sym("min_dl"))
-                        )
-                      ),
-                      sexp(al_sym("set!"), al_sym("min_dl"), al_sym("tdo"))
                     )
                   )
                 )
@@ -10916,6 +10899,13 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
           sexp(
             al_sym("store-rel"),
             al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_nur_pool_cap")),
+            int64_t{0},
+            int64_t{0}
+          ),
+          sexp(
+            al_sym("store-rel"),
+            al_sym("i64"),
             sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_pool_cap")),
             int64_t{0},
             al_sym("pool_cap")
@@ -12262,11 +12252,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                       sexp(al_sym(">"), al_sym("nsz"), int64_t{0})
                     ),
                     sexp(
-                      al_sym("progn"),
-                      sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("ns"), al_sym("nsz")),
+                      al_sym("if"),
+                      sexp(al_sym("!="), al_sym("slab1"), int64_t{0}),
                       sexp(
-                        al_sym("if"),
-                        sexp(al_sym("!="), al_sym("slab1"), int64_t{0}),
+                        al_sym("progn"),
+                        sexp(al_sym("call-void"), "rt_acr_nur_free", al_sym("ns"), al_sym("nsz")),
                         sexp(
                           al_sym("xadd"),
                           al_sym("i64"),
@@ -12274,7 +12264,8 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                           int64_t{0},
                           sexp(al_sym("-"), int64_t{0}, al_sym("nsz"))
                         )
-                      )
+                      ),
+                      sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("ns"), al_sym("nsz"))
                     )
                   )
                 )

@@ -3779,7 +3779,8 @@ fn xa_acr_reactor_tcp_write_routines() -> Val {
                                     sym("=="),
                                     vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 0],
                                     vec![sym("shr"), sym("th"), 20]
-                                ]
+                                ],
+                                vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 40], 0]
                             ],
                             vec![
                                 sym("let"),
@@ -3952,6 +3953,21 @@ fn xa_acr_reactor_tcp_write_routines() -> Val {
                                 ],
                                 0
                             ]
+                        ],
+                        vec![
+                            sym("on"),
+                            sym("i64"),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_uring_pbuf_on"]],
+                                0
+                            ]
+                        ],
+                        vec![
+                            sym("slen"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("dw"), 2]], 8]
                         ]
                     ],
                     vec![
@@ -3959,18 +3975,35 @@ fn xa_acr_reactor_tcp_write_routines() -> Val {
                         vec![
                             sym("and"),
                             vec![sym("!="), sym("cw"), 0],
-                            vec![
-                                sym("=="),
-                                vec![
-                                    sym("load-acq"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_uring_pbuf_on"]],
-                                    0
-                                ],
-                                0
-                            ],
                             vec![sym(">="), sym("th"), 1048576],
-                            vec![sym("u<"), sym("th"), 1152921504606846976]
+                            vec![sym("u<"), sym("th"), 1152921504606846976],
+                            vec![
+                                sym("or"),
+                                vec![sym("=="), sym("on"), 0],
+                                vec![
+                                    sym("and"),
+                                    vec![sym("=="), vec![sym("and"), sym("on"), 65536], 0],
+                                    vec![sym("<="), sym("slen"), 65536],
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("<"), sym("slen"), 16384],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("and"),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_uring_p3_ok"]],
+                                                    0
+                                                ],
+                                                4
+                                            ],
+                                            0
+                                        ]
+                                    ]
+                                ]
+                            ]
                         ],
                         vec![
                             sym("tailcall"),

@@ -561,6 +561,22 @@
             (set! r (+ r 1))))
         (store i64 (i64->ptr (+ stc 128088)) 0 0)
         (ret 0)))
+
+    ;; Materialize deferred relative-timeout waiters on shard sh after an idle blocking wait timed out with no events.
+    ;; Clears the worker's deferred timestamp (+127512) and returns the first woken expired actor if take_first != 0.
+    (routine "rt_acr_reactor_arm_rel_idle" ((w i64) (sh i64) (stc i64) (is_own i64) (take_first i64)) -> (i64)
+      (attrs noguard)
+      (let ((now2 i64 (call "rt_acr_now_ns")))
+        (if (and (!= is_own 0) (> now2 0) (> now2 (load i64 (i64->ptr (+ stc 126464)) 0)))
+          (store i64 (i64->ptr (+ stc 126464)) 0 now2))
+        (call-void "rt_spin_lock" sh)
+        (let-mv ((_nx i64) (wake i64))
+          (call "rt_acr_reactor_expire_locked" sh (if (< now2 0) 9223372036854775807 now2) 0)
+          (call-void "rt_spin_unlock" sh)
+          (if (!= is_own 0) (store i64 (i64->ptr (+ stc 127512)) 0 0))
+          (if (!= wake 0)
+            (ret (call "rt_acr_wake_batch_on_worker" w wake take_first)))
+          (ret 0))))
     ))
 
 ;; Emit shard polling and the stalled-peer probe.
@@ -587,11 +603,10 @@
                    (ndl i64 (load-acq i64 (i64->ptr sh) 40))
                    (is_own i64 (if (== sid (load i64 (i64->ptr w) 72)) 1 0))
                    (stc i64 (load i64 (i64->ptr w) 48))
-                   ;; Deferred local relative-timeout waiters (sh+80 bit 1, tns >= 50 ms) do not clobber sh+40.
-                   ;; They arm within <= 4 ms of the first deferred park (tracked at owner sched TC +127512),
-                   ;; on a blocking idle timeout (n == 0), or alongside any real heap deadline expiry.
-                   (def_rel i64 (if (and (!= is_own 0)
-                                         (!= (and (load-acq i64 (i64->ptr sh) 80) 2) 0)) 1 0))
+                   ;; Deferred relative-timeout waiters (sh+80 bit 1, tns >= 50 ms) do not clobber sh+40. The owner
+                   ;; arms them within <= 12 ms of the first deferred park (owner sched TC +127512), on a blocking
+                   ;; idle timeout, or with any heap expiry; a steal-poller of a stalled owner arms them at once.
+                   (def_rel i64 (if (!= (and (load-acq i64 (i64->ptr sh) 80) 2) 0) 1 0))
                    (now i64 (if (or (!= ndl 0) (!= def_rel 0) (and (!= blocking 0) (> timer_dl 0)))
                               (call "rt_acr_now_ns") 0))
                    (arm_now i64 0)
@@ -608,7 +623,8 @@
                         (if (<= t0 1)
                           (if (> now 0) (store i64 (i64->ptr (+ stc 127512)) 0 now))
                           (if (or (< now t0) (>= (- now t0) 12000000))
-                            (set! arm_now 1))))))))
+                            (set! arm_now 1)))))))
+                (if (and (!= def_rel 0) (== blocking 0)) (set! arm_now 1)))
               ;; Finish this sampled expiry round before dispatching readiness or returning an actor.
               ;; In particular that actor may run a long native call on the only polling worker.
               (while (or (!= arm_now 0) (and (!= ndl 0) (or (< now 0) (>= now ndl))))
@@ -645,8 +661,24 @@
                 (if (and (!= ring 0) (== first_act 0) (!= do_wait 0))
                   (let* ((own i64 (if (== sid (load i64 (i64->ptr w) 72)) 1 0))
                          (wake i64 (call "rt_acr_uring_inline_poll" sh ring ns own)))
+                    ;; inline_poll may have migrated the ring to epoll and unmapped it (sh+48 = 0).
+                    (if (and (== wake 0) (== blocking 0) (!= take_first 0) (!= own 0)
+                             (== (load-acq i64 (i64->ptr sh) 48) ring)
+                             (or (== ndl 0) (> (- ndl now) 1000000))
+                             (!= (load-acq i64 (i64->ptr ring) 232) 0)
+                             (== (load-acq i64 (i64->ptr ring) 216) 0)
+                             (== (load i64 (i64->ptr ring) 176) 1)
+                             (== (load-acq i64 (i64->ptr ring) 392) 0))
+                      (let ((sa i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
+                        (if (and (!= sa 0) (!= (call "rt_acr_uring_repoll" w ring sa) 0))
+                          (set! wake (call "rt_acr_uring_inline_poll" sh ring 0 own)))))
                     (if (!= wake 0)
-                      (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))
+                      (progn
+                        (if (and (!= blocking 0) (!= own 0) (== (load i64 (i64->ptr (+ stc 128088)) 0) 0))
+                          (store i64 (i64->ptr (+ stc 128088)) 0 2))
+                        (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))
+                      (if (and (!= blocking 0) (!= def_rel 0))
+                        (set! first_act (call "rt_acr_reactor_arm_rel_idle" w sh stc is_own take_first))))
                     (set! do_wait 0))))
               (if (and (== first_act 0) (!= do_wait 0))
                 (let* ((epfd_w i64 (load i64 (i64->ptr sh) 8))
@@ -673,16 +705,7 @@
                         (if (!= wake 0)
                           (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))))
                     (if (and (== n 0) (!= blocking 0) (!= def_rel 0))
-                      (let ((now2 i64 (call "rt_acr_now_ns")))
-                        (if (and (!= is_own 0) (> now2 0) (> now2 (load i64 (i64->ptr (+ stc 126464)) 0)))
-                          (store i64 (i64->ptr (+ stc 126464)) 0 now2))
-                        (call-void "rt_spin_lock" sh)
-                        (let-mv ((_nx i64) (wake i64))
-                          (call "rt_acr_reactor_expire_locked" sh (if (< now2 0) 9223372036854775807 now2) 0)
-                          (call-void "rt_spin_unlock" sh)
-                          (if (!= is_own 0) (store i64 (i64->ptr (+ stc 127512)) 0 0))
-                          (if (!= wake 0)
-                            (set! first_act (call "rt_acr_wake_batch_on_worker" w wake take_first)))))))))
+                      (set! first_act (call "rt_acr_reactor_arm_rel_idle" w sh stc is_own take_first))))))
               (if (!= blocking 0) (store-rel i64 (i64->ptr sh) 72 0))
               (store-rel i64 (i64->ptr sh) 88 0)
               (if (!= (load-acq i64 (i64->ptr sh) 56) 0) (call-void "rt_acr_upb_accept_release" sh))
@@ -1698,8 +1721,8 @@
                 (progn
                   (set! dl 1)
                   (store i64 (i64->ptr w) 144 tns)
-                  ;; Local epoll waits with timeouts >= 50 ms skip heap push until <= 4 ms poll scan or idle timeout.
-                  (if (and (== (load i64 (i64->ptr sb) 48) 0) (>= tns 50000000))
+                  ;; Local epoll or io_uring read waits with timeouts >= 50 ms skip heap push until <= 12 ms poll scan or idle timeout.
+                  (if (and (or (== (load i64 (i64->ptr sb) 48) 0) (== events_mask 1)) (>= tns 50000000))
                     (let ((stc i64 (load i64 (i64->ptr cw) 48)))
                       (set! defer_rel 1)
                       (if (== (load i64 (i64->ptr (+ stc 127512)) 0) 0)

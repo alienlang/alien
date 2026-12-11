@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_links_data_forms/0, xa_acr_links_dimg_pack/0, xa_acr_links_dimg_unpack/0, xa_acr_links_mlane/0, xa_acr_rt_core_main_actor/0, xa_acr_links_stpl_alloc/0, xa_acr_links_routines/0, xa_acr_links_expected_sigs/0]).
+-export([xa_acr_links_data_forms/0, xa_acr_links_dimg_pack/0, xa_acr_links_dimg_unpack/0, xa_acr_links_mlane/0, xa_acr_rt_core_main_actor/0, xa_acr_links_stpl_alloc/0, xa_acr_links_data_ir/1, xa_acr_links_data_labels/0, xa_acr_links_routines/0, xa_acr_links_expected_sigs/0]).
 
 %% Return static AIR (data ...) forms for supervision exit symbols and error diagnostics.
 xa_acr_links_data_forms() ->
@@ -3316,6 +3316,782 @@ xa_acr_links_stpl_alloc() ->
         ]
     ].
 
+%% Emit static .data globals for the grown-nursery slab pool, chunk-grow serialization and idle-trim hysteresis.
+xa_acr_links_data_ir(Acc) ->
+    xa_asm(
+        Acc,
+        label("acr_slab_growing"),
+        quad_data(0),
+        label("acr_tcp_growing"),
+        quad_data(0),
+        label("acr_slab_act"),
+        quad_data(0),
+        label("acr_slab_trim_seen"),
+        quad_data(0),
+        label("acr_slab_trim_ns"),
+        quad_data(0),
+        label("acr_cap_act"),
+        quad_data(0),
+        label("acr_cap_trim_seen"),
+        quad_data(0),
+        label("acr_cap_trim_ns"),
+        quad_data(0),
+        label("acr_nur_pool_lock"),
+        quad_data(0),
+        label("acr_nur_pool_free"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_nur_pool_cnt"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_nur_pool_cap"),
+        quad_data(0),
+        label("acr_nur_pool_bytes"),
+        quad_data(0),
+        label("acr_nur_bkt_act"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_nur_bkt_seen"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_nur_bkt_ns"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0)
+    ).
+
+%% Return the static .data labels emitted by xa-acr-links-data-ir.
+xa_acr_links_data_labels() ->
+    [
+        "acr_slab_growing",
+        "acr_tcp_growing",
+        "acr_slab_act",
+        "acr_slab_trim_seen",
+        "acr_slab_trim_ns",
+        "acr_cap_act",
+        "acr_cap_trim_seen",
+        "acr_cap_trim_ns",
+        "acr_nur_pool_lock",
+        "acr_nur_pool_free",
+        "acr_nur_pool_cnt",
+        "acr_nur_pool_cap",
+        "acr_nur_pool_bytes",
+        "acr_nur_bkt_act",
+        "acr_nur_bkt_seen",
+        "acr_nur_bkt_ns"
+    ].
+
+%% Emit grown-nursery pool allocation and release (32K, 64K, 128K, 256K; lock-free worker mags at TC+130176).
+% local
+xa_acr_links_nur_pool_core() ->
+    [
+        [
+            routine,
+            "rt_acr_nur_bucket",
+            [[sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', sz, 32768], [ret, 0]],
+            ['if', ['==', sz, 65536], [ret, 1]],
+            ['if', ['==', sz, 131072], [ret, 2]],
+            ['if', ['==', sz, 262144], [ret, 3]],
+            [ret, -1]
+        ],
+        [
+            routine,
+            "rt_acr_nur_pool_cap",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['<', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_cap"]], 0], 0], [ret, 0]],
+            ['if', ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0], 0], [ret, 0]],
+            [
+                'let',
+                [[bud, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_budget"]], 0]]],
+                [ret, ['if', ['<', bud, 33554432], 33554432, ['if', ['>', bud, 268435456], 268435456, bud]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_pool_reserve",
+            [[sz, i64], [cap, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[bp, ptr, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]]]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[cur, i64, ['load-acq', i64, bp, 0]]],
+                        ['if', ['or', ['<', cur, 0], ['u>', ['+', cur, sz], cap]], [ret, 0]],
+                        ['let-mv', [['_old', i64], [ok, b1]], [cas, i64, bp, 0, cur, ['+', cur, sz]], ['if', ok, [ret, 1]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_alloc",
+            [[sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [b, i64, [call, "rt_acr_nur_bucket", sz]],
+                    [cap, i64, ['if', ['>=', b, 0], [call, "rt_acr_nur_pool_cap"], 0]]
+                ],
+                [
+                    'if',
+                    ['and', ['>=', b, 0], ['>', cap, 0]],
+                    [
+                        progn,
+                        [
+                            'let',
+                            [[mslot, i64, [call, "rt_acr_mag_slot", ['+', 130176, [shl, b, 4]]]]],
+                            [
+                                'if',
+                                ['!=', mslot, 0],
+                                [
+                                    'let',
+                                    [[hd, i64, [load, i64, ['i64->ptr', mslot], 0]]],
+                                    [
+                                        'if',
+                                        ['!=', hd, 0],
+                                        [
+                                            progn,
+                                            [store, i64, ['i64->ptr', mslot], 0, [load, i64, ['i64->ptr', hd], 0]],
+                                            [store, i64, ['i64->ptr', mslot], 8, ['-', [load, i64, ['i64->ptr', mslot], 8], 1]],
+                                            [ret, hd]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [lk, i64, ['sym-addr', "acr_nur_pool_lock"]],
+                                [fp, i64, ['+', ['sym-addr', "acr_nur_pool_free"], [shl, b, 3]]],
+                                [cp, i64, ['+', ['sym-addr', "acr_nur_pool_cnt"], [shl, b, 3]]]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['load-acq', i64, ['i64->ptr', fp], 0], 0],
+                                [
+                                    progn,
+                                    ['if', ['!=', [xchg, i64, ['i64->ptr', lk], 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
+                                    [
+                                        'let',
+                                        [[hd, i64, [load, i64, ['i64->ptr', fp], 0]]],
+                                        [
+                                            'if',
+                                            ['!=', hd, 0],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', fp], 0, [load, i64, ['i64->ptr', hd], 0]],
+                                                [store, i64, ['i64->ptr', cp], 0, ['-', [load, i64, ['i64->ptr', cp], 0], 1]],
+                                                ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                                [xadd, i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]], 0, ['-', 0, sz]],
+                                                [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1],
+                                                [ret, hd]
+                                            ]
+                                        ]
+                                    ],
+                                    ['store-rel', i64, ['i64->ptr', lk], 0, 0]
+                                ]
+                            ]
+                        ],
+                        [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1]
+                    ]
+                ],
+                [ret, [sys, mmap, 0, sz, 3, 34, -1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_free",
+            [[p, i64], [sz, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['or', ['==', p, 0], ['<=', sz, 0]], [ret]],
+            [
+                'let*',
+                [
+                    [b, i64, [call, "rt_acr_nur_bucket", sz]],
+                    [cap, i64, ['if', ['>=', b, 0], [call, "rt_acr_nur_pool_cap"], 0]]
+                ],
+                [
+                    'if',
+                    ['and', ['>=', b, 0], ['>', cap, 0]],
+                    [
+                        'let',
+                        [[mslot, i64, [call, "rt_acr_mag_slot", ['+', 130176, [shl, b, 4]]]], [wcap, i64, [shr, 8, b]]],
+                        [
+                            'if',
+                            ['!=', mslot, 0],
+                            [
+                                'let',
+                                [[cnt, i64, [load, i64, ['i64->ptr', mslot], 8]]],
+                                [
+                                    'if',
+                                    ['<', cnt, wcap],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', p], 0, [load, i64, ['i64->ptr', mslot], 0]],
+                                        [store, i64, ['i64->ptr', mslot], 0, p],
+                                        [store, i64, ['i64->ptr', mslot], 8, ['+', cnt, 1]],
+                                        [ret]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', [call, "rt_acr_nur_pool_reserve", sz, cap], 0],
+                            [
+                                'let*',
+                                [
+                                    [lk, i64, ['sym-addr', "acr_nur_pool_lock"]],
+                                    [fp, i64, ['+', ['sym-addr', "acr_nur_pool_free"], [shl, b, 3]]],
+                                    [cp, i64, ['+', ['sym-addr', "acr_nur_pool_cnt"], [shl, b, 3]]]
+                                ],
+                                ['if', ['!=', [xchg, i64, ['i64->ptr', lk], 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
+                                [store, i64, ['i64->ptr', p], 0, [load, i64, ['i64->ptr', fp], 0]],
+                                [store, i64, ['i64->ptr', fp], 0, p],
+                                [store, i64, ['i64->ptr', cp], 0, ['+', [load, i64, ['i64->ptr', cp], 0], 1]],
+                                ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1],
+                                [ret]
+                            ]
+                        ]
+                    ]
+                ],
+                ['sys-void', munmap, p, sz],
+                [ret]
+            ]
+        ]
+    ].
+
+%% Emit grown-nursery pool idle trimming (250 ms hysteresis) and --lib no-TC drain.
+% local
+xa_acr_links_nur_pool_maint() ->
+    [
+        [
+            routine,
+            "rt_acr_nur_keep_floor",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[pcap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0]]],
+                [ret, ['if', ['<=', pcap, 16], 0, 2097152]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_bkt_idle",
+            [[b, i64], [now, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [o, i64, [shl, b, 3]],
+                    [act, i64, ['load-acq', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], o]], 0]],
+                    [sp, i64, ['+', ['sym-addr', "acr_nur_bkt_seen"], o]],
+                    [tp, i64, ['+', ['sym-addr', "acr_nur_bkt_ns"], o]],
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', tp], 0]]
+                ],
+                ['if', ['<=', now, 0], [ret, 1]],
+                [
+                    'if',
+                    ['or', ['==', ts, 0], ['!=', act, ['load-acq', i64, ['i64->ptr', sp], 0]]],
+                    [
+                        progn,
+                        ['store-rel', i64, ['i64->ptr', sp], 0, act],
+                        ['store-rel', i64, ['i64->ptr', tp], 0, now],
+                        [ret, 0]
+                    ]
+                ],
+                [ret, ['if', ['>=', ['-', now, ts], 250000000], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_trim_due",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [keep_b, i64, [call, "rt_acr_nur_keep_floor"]],
+                    [bytes, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]], 0]]
+                ],
+                ['if', ['==', keep_b, 0], [ret, 0]],
+                [
+                    'let',
+                    [[b, i64, 0], [ts, i64, 0]],
+                    [
+                        while,
+                        ['<', b, 4],
+                        [
+                            'let',
+                            [
+                                [bt, i64, ['load-acq', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_ns"], [shl, b, 3]]], 0]],
+                                [ms, i64, [call, "rt_acr_mag_slot", ['+', 130176, [shl, b, 4]]]]
+                            ],
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['!=', bt, 0],
+                                    ['or', ['==', ts, 0], ['<', bt, ts]],
+                                    [
+                                        'or',
+                                        [
+                                            'and',
+                                            ['>', bytes, keep_b],
+                                            ['!=', ['load-acq', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_pool_cnt"], [shl, b, 3]]], 0], 0]
+                                        ],
+                                        ['and', ['!=', ms, 0], ['>', [load, i64, ['i64->ptr', ms], 8], ['if', ['==', b, 0], 1, 0]]]
+                                    ]
+                                ],
+                                ['set!', ts, bt]
+                            ]
+                        ],
+                        ['set!', b, ['+', b, 1]]
+                    ],
+                    ['if', ['==', ts, 0], [ret, 0]],
+                    [
+                        'let',
+                        [[now, i64, [call, "rt_acr_now_ns"]], [due, i64, ['+', ts, 251000000]]],
+                        ['if', ['<=', now, 0], [ret, 0]],
+                        [ret, ['if', ['>', due, now], due, ['+', now, 10000000]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_pool_trim_idle",
+            [[w, i64], [wseq_s, i64], [dl, i64], [epfd, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [keep_b, i64, [call, "rt_acr_nur_keep_floor"]],
+                    [ba, i64, ['sym-addr', "acr_nur_pool_bytes"]],
+                    [lk, i64, ['sym-addr', "acr_nur_pool_lock"]],
+                    [now, i64, 0]
+                ],
+                [
+                    'if',
+                    ['and', ['!=', keep_b, 0], ['<=', ['load-acq', i64, ['i64->ptr', ba], 0], keep_b]],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['!=', w, 0],
+                            [
+                                'let',
+                                [[has_m, i64, 0], [bm, i64, 0]],
+                                [
+                                    while,
+                                    ['<', bm, 4],
+                                    [
+                                        'if',
+                                        [
+                                            '>',
+                                            [load, i64, ['i64->ptr', ['+', [load, i64, ['i64->ptr', w], 48], ['+', 130176, [shl, bm, 4]]]], 8],
+                                            ['if', ['==', bm, 0], 1, 0]
+                                        ],
+                                        ['set!', has_m, 1]
+                                    ],
+                                    ['set!', bm, ['+', bm, 1]]
+                                ],
+                                ['if', ['==', has_m, 0], [ret]]
+                            ],
+                            [ret]
+                        ]
+                    ]
+                ],
+                ['if', ['!=', keep_b, 0], ['set!', now, [call, "rt_acr_now_ns"]]],
+                [
+                    'if',
+                    ['and', ['!=', w, 0], ['or', ['==', keep_b, 0], ['!=', now, 0]]],
+                    [
+                        'let',
+                        [[b, i64, 0]],
+                        [
+                            while,
+                            ['<', b, 4],
+                            [
+                                'let',
+                                [
+                                    [mslot, i64, ['+', [load, i64, ['i64->ptr', w], 48], ['+', 130176, [shl, b, 4]]]],
+                                    [sz, i64, [shl, 32768, b]],
+                                    [mkeep, i64, ['if', ['or', ['==', keep_b, 0], ['>', b, 0]], 0, 1]]
+                                ],
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['>', [load, i64, ['i64->ptr', mslot], 8], mkeep],
+                                        ['or', ['==', keep_b, 0], ['!=', [call, "rt_acr_nur_bkt_idle", b, now], 0]]
+                                    ],
+                                    [
+                                        while,
+                                        [
+                                            'and',
+                                            ['>', [load, i64, ['i64->ptr', mslot], 8], mkeep],
+                                            ['!=', [load, i64, ['i64->ptr', mslot], 0], 0],
+                                            ['==', [call, "rt_acr_slab_reclaim_yield", w, wseq_s, dl, epfd], 0]
+                                        ],
+                                        [
+                                            'let*',
+                                            [[hd, i64, [load, i64, ['i64->ptr', mslot], 0]], [nx, i64, [load, i64, ['i64->ptr', hd], 0]]],
+                                            [store, i64, ['i64->ptr', mslot], 0, nx],
+                                            [store, i64, ['i64->ptr', mslot], 8, ['-', [load, i64, ['i64->ptr', mslot], 8], 1]],
+                                            ['sys-void', munmap, hd, sz]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['set!', b, ['+', b, 1]]
+                        ]
+                    ]
+                ],
+                [
+                    while,
+                    ['>', ['load-acq', i64, ['i64->ptr', ba], 0], keep_b],
+                    [
+                        'if',
+                        ['and', ['!=', w, 0], ['!=', [call, "rt_acr_slab_reclaim_yield", w, wseq_s, dl, epfd], 0]],
+                        [ret]
+                    ],
+                    [
+                        'let',
+                        [[b, i64, 3], [popped, i64, 0]],
+                        [
+                            while,
+                            ['>=', b, 0],
+                            [
+                                'let*',
+                                [
+                                    [sz, i64, [shl, 32768, b]],
+                                    [fp, i64, ['+', ['sym-addr', "acr_nur_pool_free"], [shl, b, 3]]],
+                                    [cp, i64, ['+', ['sym-addr', "acr_nur_pool_cnt"], [shl, b, 3]]],
+                                    [batch, i64, 0],
+                                    [n, i64, 0]
+                                ],
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['!=', ['load-acq', i64, ['i64->ptr', fp], 0], 0],
+                                        ['or', ['==', keep_b, 0], ['!=', [call, "rt_acr_nur_bkt_idle", b, now], 0]]
+                                    ],
+                                    [
+                                        progn,
+                                        ['if', ['!=', [xchg, i64, ['i64->ptr', lk], 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
+                                        [
+                                            'let',
+                                            [
+                                                [cur_b, i64, ['load-acq', i64, ['i64->ptr', ba], 0]],
+                                                [cur, i64, [load, i64, ['i64->ptr', fp], 0]],
+                                                [cnt, i64, [load, i64, ['i64->ptr', cp], 0]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['or', ['==', w, 0], ['==', ['load-acq', i64, ['i64->ptr', w], 32], wseq_s]],
+                                                [
+                                                    while,
+                                                    ['and', ['>', cur_b, keep_b], ['!=', cur, 0], ['<', n, 8]],
+                                                    [
+                                                        'let',
+                                                        [[nx, i64, [load, i64, ['i64->ptr', cur], 0]]],
+                                                        [store, i64, ['i64->ptr', cur], 0, batch],
+                                                        ['set!', batch, cur],
+                                                        ['set!', cur, nx],
+                                                        ['set!', cnt, ['-', cnt, 1]],
+                                                        ['set!', cur_b, ['-', cur_b, sz]],
+                                                        ['set!', n, ['+', n, 1]]
+                                                    ]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', fp], 0, cur],
+                                            [store, i64, ['i64->ptr', cp], 0, cnt]
+                                        ],
+                                        ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                        [
+                                            'if',
+                                            ['>', n, 0],
+                                            [
+                                                progn,
+                                                [xadd, i64, ['i64->ptr', ba], 0, ['-', 0, ['*', n, sz]]],
+                                                ['set!', popped, ['+', popped, n]],
+                                                [
+                                                    while,
+                                                    ['!=', batch, 0],
+                                                    [
+                                                        'let',
+                                                        [[nx, i64, [load, i64, ['i64->ptr', batch], 0]]],
+                                                        ['sys-void', munmap, batch, sz],
+                                                        ['set!', batch, nx]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['set!', b, ['-', b, 1]]
+                        ],
+                        ['if', ['==', popped, 0], [ret]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_nur_pool_drain",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [lp, ptr, ['i64->ptr', ['sym-addr', "acr_nur_pool_lock"]]],
+                    [fbase, i64, ['sym-addr', "acr_nur_pool_free"]],
+                    [cbase, i64, ['sym-addr', "acr_nur_pool_cnt"]],
+                    [hds, i64, ['ptr->i64', [alloca, 32]]],
+                    [b, i64, 0]
+                ],
+                [
+                    while,
+                    ['!=', [xchg, i64, lp, 0, 1], 0],
+                    [while, ['!=', ['load-acq', i64, lp, 0], 0], ['spin-hint']]
+                ],
+                [
+                    while,
+                    ['<', b, 4],
+                    [storex, i64, ['i64->ptr', hds], b, 8, 0, [load, i64, ['i64->ptr', ['+', fbase, [shl, b, 3]]], 0]],
+                    [store, i64, ['i64->ptr', ['+', fbase, [shl, b, 3]]], 0, 0],
+                    [store, i64, ['i64->ptr', ['+', cbase, [shl, b, 3]]], 0, 0],
+                    [
+                        'store-rel',
+                        i64,
+                        ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_seen"], [shl, b, 3]]],
+                        0,
+                        ['load-acq', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0]
+                    ],
+                    ['store-rel', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_ns"], [shl, b, 3]]], 0, 0],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_cap"]], 0, -1],
+                ['store-rel', i64, lp, 0, 0],
+                ['set!', b, 0],
+                [
+                    while,
+                    ['<', b, 4],
+                    [
+                        'let',
+                        [[cur, i64, [loadx, i64, ['i64->ptr', hds], b, 8, 0]], [sz, i64, [shl, 32768, b]]],
+                        [
+                            while,
+                            ['!=', cur, 0],
+                            [
+                                'let',
+                                [[nx, i64, [load, i64, ['i64->ptr', cur], 0]]],
+                                ['call-void', "rt_pal_munmap_raw", cur, sz],
+                                ['set!', cur, nx]
+                            ]
+                        ]
+                    ],
+                    ['set!', b, ['+', b, 1]]
+                ],
+                [ret]
+            ]
+        ]
+    ].
+
+%% Emit idle-trim hysteresis for slab slots/TC batches (20 ms), capture blocks (250 ms), and combined trim deadline.
+% local
+xa_acr_links_slab_hyst() ->
+    [
+        [
+            routine,
+            "rt_acr_slab_trim_ready",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0], 16], [ret, 1]],
+            [
+                'let',
+                [
+                    [act, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_act"]], 0]],
+                    [now, i64, [call, "rt_acr_now_ns"]],
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_ns"]], 0]]
+                ],
+                ['if', ['<=', now, 0], [ret, 1]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ts, 0],
+                        ['!=', act, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_seen"]], 0]]
+                    ],
+                    [
+                        progn,
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_seen"]], 0, act],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_ns"]], 0, now],
+                        [ret, 0]
+                    ]
+                ],
+                [ret, ['if', ['>=', ['-', now, ts], 20000000], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_slab_trim_due",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [pcap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0]],
+                    [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
+                    [keep, i64, ['if', ['<=', pcap, 16], 0, ['if', ['>', nw, 16], [shl, nw, 2], 64]]],
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_ns"]], 0]]
+                ],
+                ['if', ['or', ['==', ts, 0], ['<=', pcap, 16]], [ret, 0]],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_warm_count"]], 0], keep],
+                        ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_batches"]], 0], 0]
+                    ],
+                    [ret, 0]
+                ],
+                [
+                    'let',
+                    [[now, i64, [call, "rt_acr_now_ns"]], [due, i64, ['+', ts, 21000000]]],
+                    ['if', ['<=', now, 0], [ret, 0]],
+                    [ret, ['if', ['>', due, now], due, ['+', now, 10000000]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_cap_trim_ready",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0], 16], [ret, 1]],
+            [
+                'let',
+                [
+                    [act, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_act"]], 0]],
+                    [now, i64, [call, "rt_acr_now_ns"]],
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0]]
+                ],
+                ['if', ['<=', now, 0], [ret, 1]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ts, 0],
+                        ['!=', act, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_seen"]], 0]]
+                    ],
+                    [
+                        progn,
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_seen"]], 0, act],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0, now],
+                        [ret, 0]
+                    ]
+                ],
+                [ret, ['if', ['>=', ['-', now, ts], 250000000], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_cap_trim_due",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [pcap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0]],
+                    [ts, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0]]
+                ],
+                ['if', ['or', ['==', ts, 0], ['<=', pcap, 16]], [ret, 0]],
+                [
+                    'let',
+                    [[now, i64, [call, "rt_acr_now_ns"]], [due, i64, ['+', ts, 251000000]]],
+                    ['if', ['<=', now, 0], [ret, 0]],
+                    [ret, ['if', ['>', due, now], due, ['+', now, 10000000]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_all_trim_due",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [best, i64, [call, "rt_acr_msg_trim_due"]],
+                    [d1, i64, [call, "rt_acr_old_trim_due"]],
+                    [d2, i64, [call, "rt_acr_nur_trim_due"]],
+                    [d3, i64, [call, "rt_acr_slab_trim_due"]],
+                    [d4, i64, [call, "rt_acr_cap_trim_due"]]
+                ],
+                ['if', ['and', ['>', d1, 0], ['or', ['==', best, 0], ['<', d1, best]]], ['set!', best, d1]],
+                ['if', ['and', ['>', d2, 0], ['or', ['==', best, 0], ['<', d2, best]]], ['set!', best, d2]],
+                ['if', ['and', ['>', d3, 0], ['or', ['==', best, 0], ['<', d3, best]]], ['set!', best, d3]],
+                ['if', ['and', ['>', d4, 0], ['or', ['==', best, 0], ['<', d4, best]]], ['set!', best, d4]],
+                [ret, best]
+            ]
+        ]
+    ].
+
 %% Return the ACR supervision and remote-monitor runtime routines in manifest order.
 xa_acr_links_routines() ->
     xa_append_fast(
@@ -3340,7 +4116,16 @@ xa_acr_links_routines() ->
                                             xa_acr_links_glane_routines(),
                                             xa_append_fast(
                                                 xa_acr_links_fast_helpers(),
-                                                xa_append_fast(xa_acr_links_park_direct(), xa_acr_links_fast_msg())
+                                                xa_append_fast(
+                                                    xa_acr_links_park_direct(),
+                                                    xa_append_fast(
+                                                        xa_acr_links_fast_msg(),
+                                                        xa_append_fast(
+                                                            xa_acr_links_nur_pool_core(),
+                                                            xa_append_fast(xa_acr_links_nur_pool_maint(), xa_acr_links_slab_hyst())
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -3401,6 +4186,21 @@ xa_acr_links_expected_sigs() ->
         ["rt_acr_deliver_imm_fast", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_recv_stash_take", nil, ["val"]],
         ["rt_acr_recv_stash_put", ["val"], ["val"]],
-        ["rt_acr_pool_lock", ["i64"], nil]
+        ["rt_acr_pool_lock", ["i64"], nil],
+        ["rt_acr_nur_bucket", ["i64"], ["i64"]],
+        ["rt_acr_nur_pool_cap", nil, ["i64"]],
+        ["rt_acr_nur_pool_reserve", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nur_alloc", ["i64"], ["i64"]],
+        ["rt_acr_nur_free", ["i64", "i64"], nil],
+        ["rt_acr_nur_keep_floor", nil, ["i64"]],
+        ["rt_acr_nur_bkt_idle", ["i64", "i64"], ["i64"]],
+        ["rt_acr_nur_trim_due", nil, ["i64"]],
+        ["rt_acr_nur_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
+        ["rt_acr_nur_pool_drain", nil, nil],
+        ["rt_acr_slab_trim_ready", nil, ["i64"]],
+        ["rt_acr_slab_trim_due", nil, ["i64"]],
+        ["rt_acr_cap_trim_ready", nil, ["i64"]],
+        ["rt_acr_cap_trim_due", nil, ["i64"]],
+        ["rt_acr_all_trim_due", nil, ["i64"]]
     ].
 

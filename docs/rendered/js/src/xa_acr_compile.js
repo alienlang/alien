@@ -1608,6 +1608,7 @@ function xaAcrLibStopRoutines() {
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 0n, 0n],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600n]], 8n, 0n],
                   [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
+                  [sym("call-void"), "rt_acr_lib_drain_nur_mags", sym("tc")],
                   [sym("call-void"), "rt_acr_lib_zero_words", [sym("+"), sym("tc"), 127616n], 22n],
                   [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                   [
@@ -1942,6 +1943,44 @@ function xaAcrLibFreeSchedRoutines() {
     ],
     [
       sym("routine"),
+      "rt_acr_lib_drain_nur_mags",
+      [[sym("tc"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [[sym("b"), sym("i64"), 0n]],
+        [
+          sym("while"),
+          [sym("<"), sym("b"), 4n],
+          [
+            sym("let*"),
+            [
+              [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 130176n, [sym("shl"), sym("b"), 4n]]]],
+              [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n]],
+              [sym("sz"), sym("i64"), [sym("shl"), 32768n, sym("b")]]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n, 0n],
+            [
+              sym("while"),
+              [sym("!="), sym("hd"), 0n],
+              [
+                sym("let"),
+                [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0n]]],
+                [sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("sz")],
+                [sym("set!"), sym("hd"), sym("nx")]
+              ]
+            ]
+          ],
+          [sym("set!"), sym("b"), [sym("+"), sym("b"), 1n]]
+        ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_lib_free_sched",
       null,
       sym("->"),
@@ -2101,6 +2140,7 @@ function xaAcrLibFreeSchedRoutines() {
         ],
         [sym("call-void"), "rt_acr_msg_pool_drain"],
         [sym("call-void"), "rt_acr_old_pool_drain"],
+        [sym("call-void"), "rt_acr_nur_pool_drain"],
         [sym("tailcall"), "rt_acr_lib_reset_sched"]
       ]
     ]
@@ -2139,6 +2179,14 @@ function xaAcrLibGateRoutines() {
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_batches"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_cold_pages"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_warm_count"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_growing"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_growing"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_act"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_trim_seen"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_trim_ns"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_act"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_seen"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_trim_ns"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_free"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_ptr"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sarg_end"]], 0n, 0n],
@@ -2493,6 +2541,7 @@ function xaAcrLibExpectedSigs() {
     ["rt_acr_lib_zero_words", ["i64", "i64"], null],
     ["rt_acr_lib_drain_cap_list", ["i64"], null],
     ["rt_acr_lib_drain_old_mags", ["i64"], null],
+    ["rt_acr_lib_drain_nur_mags", ["i64"], null],
     ["rt_acr_lib_free_sched", null, null],
     ["rt_acr_lib_reset_sched", null, null],
     ["rt_acr_lib_precheck", null, ["i64"]],
