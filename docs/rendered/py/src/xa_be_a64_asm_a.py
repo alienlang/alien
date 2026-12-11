@@ -2002,7 +2002,13 @@ def xa_be_a64_peep_pair_copy16(xs, x16_ok, x17_ok):
                 dq = (al_div(dlo, 8) if al_num_eq((dlo % 8), 0) else 999)
                 dq_ok = (
                     al_bool((dq >= -64)) and
-                    (al_bool((dq <= 63)) and (al_bool((not al_num_eq(nth(3, m1), 28))) or al_bool((dlo >= 232))))
+                    (
+                        al_bool((dq <= 63)) and
+                        (
+                            (al_bool((not al_num_eq(nth(3, m1), 28))) or al_bool((dlo >= 232))) and
+                            al_bool((not (al_num_eq(nth(3, m1), 29) and (dlo >= -16) and (dlo <= 8))))
+                        )
+                    )
                 )
                 if (not al_truthy(dq_ok)):
                     return None
@@ -3638,7 +3644,10 @@ def xa_be_a64_post_find_cset_def(rev_tail, bop, r, rbit, tgt, fuel, mids_fwd):
             al_equal(nth(1, ins), r) and
             al_equal(nth(4, ins), 0) and
             (nth(2, ins) < 31) and
-            al_truthy(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(nth(2, ins))))):
+            ((mids_fwd is None) or
+                ((nth(2, ins) >= 0) and
+                    (nth(2, ins) <= 28) and
+                    al_truthy(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(nth(2, ins))))))):
             bit = (al_wrap((64 - nth(3, ins))) & 63)
             return cons(
                 [(sym("tbz") if al_eq(bop, sym("cbz")) else sym("tbnz")), nth(2, ins), bit, tgt],
@@ -3688,13 +3697,14 @@ def xa_be_a64_post_flags_dead_ft_p(next_fwd, flag_m):
 def xa_be_a64_post_b1_step(ins, b1m):
     op = head(ins)
     ud = xa_be_a64_peep_live_ud(ins, 477630463, 477626369, None)
-    d = (xa_be_a64_peep_gbit(nth(1, ins)) if al_eq(op, sym("movk")) else (536870911 if al_num_eq(ud, 536870911) else (ud >> 29)))
+    d = (xa_be_a64_peep_gbit(nth(1, ins)) if al_eq(op, sym("movk")) else (((ud >> 29) | 262144) if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))) else (536870911 if al_num_eq(ud, 536870911) else (ud >> 29))))
     b1a = (b1m & (536870911 ^ d))
     if (al_eq(op, sym("cset")) and (nth(1, ins) < 29)):
         return (b1a | xa_be_a64_peep_gbit(nth(1, ins)))
     elif (al_eq(op, sym("movz")) and
         (nth(1, ins) < 29) and
         al_num_eq(nth(3, ins), 0) and
+        (nth(2, ins) >= 0) and
         (nth(2, ins) <= 1)):
         return (b1a | xa_be_a64_peep_gbit(nth(1, ins)))
     elif (al_eq(op, sym("and-bm")) and
