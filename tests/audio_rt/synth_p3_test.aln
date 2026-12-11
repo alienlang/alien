@@ -982,7 +982,44 @@
     "  assert(Math.abs(oL[i] - 0.25) < 1e-6, `shared mirrored L[${i}] got ${oL[i]} want 0.25`);\n"
     "  assert(Math.abs(oR[i] - 0.75) < 1e-6, `shared mirrored R[${i}] got ${oR[i]} want 0.75`);\n"
     "}\n"
+    (hotswap-mjs-extra)
     "console.log('HOTSWAP_OK');\n"))
+
+;; Additional Node hot-swap regressions: unshared live answer replication (`EV_PARAM` + `EV_PARAM_GROUP`),
+;; shared-mode full-ring non-corruption of `sb.paramHas`/`sb.paramVals`, and cross-module param isolation.
+(def- hotswap-mjs-extra () -> str
+  (cat
+    "// 8. Unshared live answer replication during active dual-slot swap (EV_PARAM + EV_PARAM_GROUP): exact group=members+1!\n"
+    "const pRep = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: t15.manifest, wasmBytes: t15.wasmBytes } });\n"
+    "pRep.port.onmessage({ data: { type: 'swap', swapId: 11, variant: 'unshared', manifest: t15.manifest, wasmModule: new WebAssembly.Module(t15.wasmBytes) } });\n"
+    "assert(pRep._slotB !== null, 'swap 11 active');\n"
+    "pRep.port.onmessage({ data: { type: 'answer', events: [\n"
+    "  { kind: 1, flags: 0, target: 0, offset: 0, group: 0, value: 3.5 },\n"
+    "  { kind: 2, flags: 1, target: 0, offset: 1, group: 3, value: 0 },\n"
+    "  { kind: 1, flags: 2, target: 1, offset: 1, group: 0, value: 0.25 },\n"
+    "  { kind: 1, flags: 2, target: 2, offset: 1, group: 0, value: 0.75 },\n"
+    "] } });\n"
+    "assert(pRep.rejectedAnswers === 0, `swap answer replication must not throw/reject (got rejectedAnswers=${pRep.rejectedAnswers})`);\n"
+    "assert(pRep._slotB.paramHas[0] === 1 && pRep._slotB.paramVals[0] === 3.5, 'replicated EV_PARAM to slot B');\n"
+    "assert(pRep._slotB.paramHas[1] === 1 && pRep._slotB.paramVals[1] === 0.25, 'replicated EV_PARAM_GROUP member 1 to slot B');\n"
+    "assert(pRep._slotB.paramHas[2] === 1 && pRep._slotB.paramVals[2] === 0.75, 'replicated EV_PARAM_GROUP member 2 to slot B');\n"
+    "// 9. Shared-mode mirror MUST NOT mutate sb.paramHas/sb.paramVals when Slot B ring is full!\n"
+    "const pFull = new Proc({ processorOptions: { rackMode: true, variant: 'shared', manifest: mDA, wasmBytes: dA.sharedBytes } });\n"
+    "const rFull = pFull.msgs.find((m) => m.type === 'ready');\n"
+    "const prodFull = new SharedRingProducer(rFull.memoryBuffer, mDA);\n"
+    "pFull.port.onmessage({ data: { type: 'swap', swapId: 43, variant: 'shared', manifest: mDB, wasmModule: new WebAssembly.Module(dB.sharedBytes), replicateParams: false } });\n"
+    "assert(pFull._slotB !== null, 'swap 43 active');\n"
+    "const sbF = pFull._slotB;\n"
+    "const cB = Atomics.load(sbF.hdrI32, sbF.consIdx) >>> 0;\n"
+    "Atomics.store(sbF.hdrI32, sbF.prodIdx, (cB + sbF.ringCap) | 0);\n"
+    "assert(prodFull.pushBatch([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, when: prodFull.position(), group: 0, value: 0.99 }]) === ADSP_OK, 'push on A');\n"
+    "pFull._mirrorSharedEventsToSlotB();\n"
+    "assert(sbF.paramHas[1] === 0 && sbF.paramVals[1] === 0, 'full Slot B ring must not corrupt sb.paramHas/sb.paramVals');\n"
+    "// 10. Different unnamed-param modules MUST NOT build blind identity paramMapAtoB!\n"
+    "const mNoA = { ...dA.manifest, params: undefined }, mNoB = { ...t15.manifest, params: undefined };\n"
+    "const pIso = new Proc({ processorOptions: { rackMode: true, variant: 'unshared', manifest: mNoA, wasmBytes: dA.wasmBytes } });\n"
+    "pIso.port.onmessage({ data: { type: 'swap', swapId: 44, variant: 'unshared', manifest: mNoB, wasmModule: new WebAssembly.Module(t15.wasmBytes) } });\n"
+    "assert(pIso._paramMapAtoB[0] === -1 && pIso._paramMapAtoB[1] === -1, 'different layout_hash unnamed manifests must not identity-map params');\n"))
 
 ;; Run Node dual-slot modular hot-swap verification on `ext/audio_rt/web/adsp_processor.mjs`.
 (def- test-worklet-hotswap ((tdir str) (utp sc/Program)) -> i64 (!io !fs !fs-ro !exec)
