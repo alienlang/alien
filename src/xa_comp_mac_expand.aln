@@ -14,29 +14,29 @@
 (def xa-qq-const-val (e)
   (if (and (pairp e) (eq (car e) 'quote)) (nth 1 e) e))
 
-;; Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-;; args) or `append`.
+;; Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+;; `__xa_b_list` (<=64 args) or `__xa_b_append`.
 (def xa-qq-mk-cons (a b)
   (cond
     ((and (xa-qq-const-p a) (xa-qq-const-p b))
      (list 'quote (cons (xa-qq-const-val a) (xa-qq-const-val b))))
-    ((null b) (list 'list a))
-    ((and (pairp b) (eq (car b) 'list) (< (xa-list-len (cdr b)) 64))
-     (cons 'list (cons a (cdr b))))
-    ((and (pairp b) (eq (car b) 'list))
-     (list 'append (list 'list a) b))
-    ((and (pairp b) (eq (car b) 'append) (pairp (cdr b)) (pairp (cdr (cdr b)))
+    ((null b) (list '__xa_b_list a))
+    ((and (pairp b) (eq (car b) '__xa_b_list) (< (xa-list-len (cdr b)) 64))
+     (cons '__xa_b_list (cons a (cdr b))))
+    ((and (pairp b) (eq (car b) '__xa_b_list))
+     (list '__xa_b_append (list '__xa_b_list a) b))
+    ((and (pairp b) (eq (car b) '__xa_b_append) (pairp (cdr b)) (pairp (cdr (cdr b)))
           (null (cdr (cdr (cdr b))))
-          (pairp (nth 1 b)) (eq (car (nth 1 b)) 'list))
+          (pairp (nth 1 b)) (eq (car (nth 1 b)) '__xa_b_list))
      (if (< (xa-list-len (cdr (nth 1 b))) 64)
-       (list 'append (cons 'list (cons a (cdr (nth 1 b)))) (nth 2 b))
-       (list 'append (list 'list a) b)))
-    ((and (pairp b) (eq (car b) 'append))
-     (list 'append (list 'list a) b))
+       (list '__xa_b_append (cons '__xa_b_list (cons a (cdr (nth 1 b)))) (nth 2 b))
+       (list '__xa_b_append (list '__xa_b_list a) b)))
+    ((and (pairp b) (eq (car b) '__xa_b_append))
+     (list '__xa_b_append (list '__xa_b_list a) b))
     ((and (pairp b) (eq (car b) 'quote) (pairp (cdr b)) (null (cdr (cdr b)))
           (xa-proper-list-p (nth 1 b)))
-     (list 'append (list 'list a) b))
-    (t (list 'cons a b))))
+     (list '__xa_b_append (list '__xa_b_list a) b))
+    (t (list '__xa_b_cons a b))))
 
 ;; Checks that `quasiquote`, `unquote`, or `unquote-splicing` carries exactly one operand.
 (def xa-qq-one-arg-p (tl)
@@ -123,11 +123,11 @@
          (xa-qq-cont (xa-qq-mk-cons (nth 1 fr) val) rem))
         ((equal kind 2)
          (let ((spl (xa-qq-splice-chk (nth 1 fr))))
-           (xa-qq-cont (if (null val) spl (list 'append spl val)) rem)))
+           (xa-qq-cont (if (null val) spl (list '__xa_b_append spl val)) rem)))
         ((equal kind 4)
          (let ((vres (if (xa-qq-const-p val)
                        (cons '__xa_vec_lit (xa-qq-const-val val))
-                       (list 'apply 'vec val))))
+                       (list '__xa_b_apply '__xa_b_vec val))))
            (xa-qq-cont vres rem)))
         ((equal kind 5)
          (xa-qq-vec-eval (nth 1 fr) (nth 2 fr) (cons (list 1 val) rem)))
@@ -139,7 +139,7 @@
   (list 'let (list (list '__xa_qs x))
     (list 'if (list 'xa-std-proper-list-p '__xa_qs)
       '__xa_qs
-      (list 'error (list 'cat "unquote-splicing: expected proper list, got " (list 'format-sexp '__xa_qs))))))
+      (list '__xa_b_error (list '__xa_b_cat "unquote-splicing: expected proper list, got " (list '__xa_b_format-sexp '__xa_qs))))))
 
 ;; Entry point validating 1-arg `quasiquote` and lowering its template via `xa-qq-eval`.
 (def xa-qq-expand-args (args)
@@ -152,6 +152,51 @@
   (let* ((form (xa-qq-expand-args args))
          (_sbx (xa-mac-sbx-chk form stbl)))
     (xa-mac-rw-eval form kstk stbl gid)))
+
+;; True when `x` is the symbol `map` (case-insensitive).
+(def xa-mac-sym-is-map-p (x)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "map")))
+
+;; True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+(def xa-mac-params-bind-map-p (ps)
+  (cond
+    ((null ps) nil)
+    ((symbolp ps) (xa-mac-sym-is-map-p ps))
+    ((null (pairp ps)) nil)
+    ((let ((p (car ps)))
+       (or (xa-mac-sym-is-map-p p)
+           (and (pairp p) (xa-mac-sym-is-map-p (car p)))))
+     t)
+    (t (xa-mac-params-bind-map-p (cdr ps)))))
+
+;; True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+(def xa-mac-bnds-bind-map-p (bs)
+  (cond
+    ((null (pairp bs)) nil)
+    ((let ((b (car bs))) (and (pairp b) (xa-mac-sym-is-map-p (xa-mac-bnd-var b)))) t)
+    (t (xa-mac-bnds-bind-map-p (cdr bs)))))
+
+;; True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+(def xa-mac-pat-binds-map-p (pat)
+  (not (null (xa-sb-has-p "map" (xa-mac-pat-syms-avl (list pat) nil)))))
+
+;; True when any top-level definition in `forms` defines a bare function or global named `map`.
+(def xa-mac-forms-def-map-p (forms)
+  (if (null (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+               (xa-str-in (string-downcase (str (car f))) "def" "def-" "defun" "defun-local" "defvar")
+               (xa-mac-sym-is-map-p (xa-def-hdr-name (nth 1 f))))
+        t
+        (xa-mac-forms-def-map-p (cdr forms))))))
+
+;; Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+;; `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+(def xa-mac-with-map-shad (cond-p stbl kstk)
+  (if (and cond-p (null (xa-sb-get-val " ?map_shad" stbl)))
+    (cons (xa-avl-put " ?map_shad" t stbl) (cons (list 13 stbl) kstk))
+    (cons stbl kstk)))
 
 ;; Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
 ;; `par-let`, `->>`, and `map`.
@@ -177,11 +222,14 @@
             ((equal hn "cond") (xa-mac-rw-cond hd args kstk stbl gid))
             ((equal hn "lambda")
              (let* ((lh (xa-parse-lambda-hdr args))
-                    (pfx (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh)))))
-               (xa-mac-rw-list (nth 4 lh) (cons (list 1 pfx) kstk) stbl gid)))
+                    (pfx (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh))))
+                    (sc (xa-mac-with-map-shad (xa-mac-params-bind-map-p (nth 0 lh)) stbl (cons (list 1 pfx) kstk))))
+               (xa-mac-rw-list (nth 4 lh) (cdr sc) (car sc) gid)))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (let ((nhd (if (equal hn "bind") 'mv-let hd)))
-               (xa-mac-rw-list (cdr args) (cons (list 1 (list nhd (car args))) kstk) stbl gid)))
+               (if (and (pairp args) (pairp (cdr args)) (xa-mac-params-bind-map-p (car args)))
+                 (xa-mac-rw-eval (nth 1 args) (cons (list 14 nhd (car args) (cdr (cdr args))) kstk) stbl gid)
+                 (xa-mac-rw-list (cdr args) (cons (list 1 (list nhd (car args))) kstk) stbl gid))))
             ((equal hn "__xa_setq")
              (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
             ((equal hn "case")
@@ -193,10 +241,10 @@
                (xa-mac-rw-eval (car bf) kstk stbl (cdr bf))))
             ((equal hn "recv-match")
              (let ((parsed (xa-mac-parse-recv-raw args nil nil nil)))
-               (xa-mac-rw-clauses (xa-mac-recv-to-clauses parsed) (cons (list 9) kstk) stbl gid)))
-            ((and (equal hn "map") (xa-mac-even-len-p args))
+               (xa-mac-rw-clauses-mode (xa-mac-recv-to-clauses parsed) t (cons (list 9) kstk) stbl gid)))
+            ((and (equal hn "map") (xa-mac-even-len-p args) (null (xa-sb-get-val " ?map_shad" stbl)))
              (if (null args)
-               (xa-mac-rw-cont (list 'make-map) kstk stbl gid)
+               (xa-mac-rw-cont (list '__xa_b_make-map) kstk stbl gid)
                (xa-mac-rw-list args (cons (list 8) kstk) stbl gid)))
             (t (xa-mac-rw-list args (cons (list 1 (list hd)) kstk) stbl gid))))))))
 
@@ -223,11 +271,18 @@
                 (bval (if (null tinfo) val (list '__xa_uniq (car tinfo) val (list 'quote (cdr tinfo)))))
                 (ndone (cons (list (nth 5 fr) bval) (nth 2 fr)))
                 (btodo (nth 3 fr))
-                (body (nth 4 fr)))
+                (body (nth 4 fr))
+                (is-star (equal (string-downcase (str hd)) "let*")))
            (if (null btodo)
-             (xa-mac-rw-list body (cons (list 1 (list hd (reverse ndone))) rem) stbl gid)
-             (let ((bn (car btodo)))
-               (xa-mac-rw-eval (nth 1 bn) (cons (list 2 hd ndone (cdr btodo) body (xa-mac-bnd-var bn) (xa-mac-rw-bnd-type-in bn stbl)) rem) stbl gid)))))
+             (let ((sc (xa-mac-with-map-shad
+                         (if is-star (xa-mac-sym-is-map-p (nth 5 fr)) (xa-mac-bnds-bind-map-p ndone))
+                         stbl (cons (list 1 (list hd (reverse ndone))) rem))))
+               (xa-mac-rw-list body (cdr sc) (car sc) gid))
+             (let* ((bn (car btodo))
+                    (sc (xa-mac-with-map-shad (and is-star (xa-mac-sym-is-map-p (nth 5 fr))) stbl rem)))
+               (xa-mac-rw-eval (nth 1 bn)
+                 (cons (list 2 hd ndone (cdr btodo) body (xa-mac-bnd-var bn) (xa-mac-rw-bnd-type-in bn (car sc))) (cdr sc))
+                 (car sc) gid)))))
         ((equal kind 3)
          (let* ((ndone (cons val (nth 1 fr)))
                 (todo (nth 2 fr)))
@@ -237,20 +292,23 @@
         ((equal kind 4)
          (let* ((ncl (cons (nth 3 fr) val))
                 (ndone (cons ncl (nth 1 fr)))
-                (todo (nth 2 fr)))
+                (todo (nth 2 fr))
+                (pat-p (xa-nth-safe 4 fr)))
            (if (null todo)
              (xa-mac-rw-cont (reverse ndone) rem stbl gid)
-             (let ((nxt (car todo)))
-               (xa-mac-rw-list (cdr nxt) (cons (list 4 ndone (cdr todo) (car nxt)) rem) stbl gid)))))
+             (let* ((nxt (car todo))
+                    (k1 (cons (list 4 ndone (cdr todo) (car nxt) pat-p) rem))
+                    (sc (xa-mac-with-map-shad (and pat-p (xa-mac-pat-binds-map-p (car nxt))) stbl k1)))
+               (xa-mac-rw-list (cdr nxt) (cdr sc) (car sc) gid)))))
         ((equal kind 5)
          (xa-mac-rw-clauses (nth 2 fr) (cons (list 1 (list (nth 1 fr) val)) rem) stbl gid))
         ((equal kind 6)
-         (xa-mac-rw-clauses (nth 1 fr) (cons (list 7 val) rem) stbl gid))
+         (xa-mac-rw-clauses-mode (nth 1 fr) t (cons (list 7 val) rem) stbl gid))
         ((equal kind 7)
          (let ((mr (xa-mac-expand-match (nth 1 fr) val stbl gid)))
            (xa-mac-rw-cont (car mr) rem stbl (cdr mr))))
         ((equal kind 8)
-         (xa-mac-rw-cont (xa-mac-build-map-put val (list 'make-map)) rem stbl gid))
+         (xa-mac-rw-cont (xa-mac-build-map-put val (list '__xa_b_make-map)) rem stbl gid))
         ((equal kind 9)
          (let ((mr (xa-mac-expand-recv-match val stbl gid)))
            (xa-mac-rw-cont (car mr) rem stbl (cdr mr))))
@@ -264,9 +322,16 @@
                 (lhss (nth 3 fr))
                 (body (nth 4 fr)))
            (if (null btodo)
-             (xa-mac-rw-list body (cons (list 12 (reverse lhss) (reverse ndone)) rem) stbl gid)
+             (let ((sc (xa-mac-with-map-shad (xa-mac-params-bind-map-p lhss) stbl
+                         (cons (list 12 (reverse lhss) (reverse ndone)) rem))))
+               (xa-mac-rw-list body (cdr sc) (car sc) gid))
              (let ((bn (car btodo)))
                (xa-mac-rw-eval (nth 1 bn) (cons (list 11 ndone (cdr btodo) (cons (car bn) lhss) body) rem) stbl gid)))))
+        ((equal kind 13)
+         (xa-mac-rw-cont val rem (nth 1 fr) gid))
+        ((equal kind 14)
+         (let ((sc (xa-mac-with-map-shad t stbl (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))))
+           (xa-mac-rw-list (nth 3 fr) (cdr sc) (car sc) gid)))
         (t
          (let* ((lhss (nth 1 fr))
                 (vals (nth 2 fr)))
@@ -518,8 +583,12 @@
                     (xa-mac-top-next rem stbl gid (cons nf acc) acc lim cnt))
                   (let* ((rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
                          (rwr (xa-mac-rw-ret-pred hasret rawret fnstbl (cdr rwp)))
+                         (body-stbl (let ((s0 (xa-mac-def-scope-stbl (nth 2 f) body fnstbl)))
+                                      (if (and (xa-mac-params-bind-map-p (nth 2 f)) (null (xa-sb-get-val " ?map_shad" s0)))
+                                        (xa-avl-put " ?map_shad" t s0)
+                                        s0)))
                          (rw (if body-needs
-                               (xa-mac-rw-list body nil (xa-mac-def-scope-stbl (nth 2 f) body fnstbl) (cdr rwr))
+                               (xa-mac-rw-list body nil body-stbl (cdr rwr))
                                (cons body (cdr rwr))))
                          (withcap (if hascap (cons rawcap (car rw)) (car rw)))
                          (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap))
@@ -538,12 +607,15 @@
 
 ;; Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 (def xa-mac-expand-top-loop (forms stbl gid acc)
-  (let* ((hit (xa-avl-get "__sbx_nodelim" stbl))
+  (let* ((stbl1 (if (and (xa-mac-forms-def-map-p forms) (null (xa-sb-get-val " ?map_shad" stbl)))
+                  (xa-avl-put " ?map_shad" t stbl)
+                  stbl))
+         (hit (xa-avl-get "__sbx_nodelim" stbl1))
          (lim (cdr hit))
          (cnt (if (null hit) 0 (xa-mac-count-nodes-spine acc nil 0 lim))))
     (if (and hit (> cnt lim))
       (error "Sandbox error: expanded expression too large")
-      (xa-mac-expand-top-counted forms stbl gid acc lim cnt))))
+      (xa-mac-expand-top-counted forms stbl1 gid acc lim cnt))))
 
 ;; Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 (def xa-internal-op-name-p (hn)
