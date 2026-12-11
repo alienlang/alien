@@ -1,24 +1,32 @@
 ;;; examples/alien_os/wireless_lab/wireless_lab_wasm.aln -- Zero-import Wasm32 interactive AlienOS Wireless Lab.
 ;;;
 ;;; Compiles via:
-;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib \
+;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
 ;;;     --file examples/alien_os/wireless_lab/wireless_lab_wasm.aln --out-obj /tmp/alien_os_wireless_lab.wasm
 ;;;
-;;; Executes the real pure --caps none wireless protocol & access-kernel modules inside Wasm32:
+;;; Executes the real pure --caps none wireless protocol & access-kernel modules inside Wasm32 (8 scenarios):
 ;;;   0: Wi-Fi WPA3-SAE-H2E / IPv6 OWE / PMF + EAPOL-Key M3 parse & classify + WPA2/open rejection
 ;;;   1: BLE 5.x LESC odd->even 0x59 promotion + 256 B 10-frag L2CAP reasm + ATT 0x12 instant fence
 ;;;   2: IEEE 802.15.4 + 6LoWPAN 1,280 B 12-frag reassembly + CCM* replay rejection
 ;;;   3: LTE/5G WWAN MBIM NTB32 4x1,500 B deframe + p2p ZONE-PUBLIC TLS-only route guard
-;;;   4: One-way terminal RFKILL latch (dominates all 4 radio families until reboot)
+;;;   4: One-way terminal RFKILL latch (dominates all 4 radio families; wl_lab_init refuses unlatch)
+;;;   5: Wireless v4 Multi-Peripheral BLE (4 concurrent slots) + Vault Bond terminal lockout
+;;;   6: Wireless v4 Wi-Fi AKM 24 Group 20 + FT-SAE AKM 9 roam + IPv4 OWE Cut 1/2
+;;;   7: Wireless v4 Multi-Interface Wi-Fi <-> WWAN/OWE Failover (Case A fencing & non-downgrade)
 
 (import result :as res)
 (import os_net_wl_abi :as wlabi)
+(import os_net_wl_abi_v4 :as v4abi)
 (import os_net_wl_access :as wla)
+(import os_net_wl_v4_access :as wla4)
 (import os_net_wpa3 :as wpa3)
+(import os_net_wpa3_v4 :as wpa3v4)
 (import os_net_ble_hci :as hci)
 (import os_net_ble_gatt :as gatt)
+(import os_net_ble_v4 :as blev4)
 (import os_net_wpan :as wpan)
 (import os_net_wwan :as wwan)
+(import os_net_wl_failover :as fo)
 
 ;; Append n copies of byte b into string builder sb.
 (def- fill-bytes-loop ((n i64) (b i64) (sb !strbuf)) -> str
@@ -213,7 +221,7 @@
         (ffi-state-set (vec 0 "{\"ready\":true,\"rfkill\":0}"))
         1))))
 
-;; Latch one-way terminal RFKILL inside Wasm32 state (irreversible until reboot/re-init).
+;; Latch one-way terminal RFKILL inside Wasm32 state (irreversible until fresh Wasm instance; wl_lab_init refuses unlatch).
 (def wl-lab-rfkill-latch () -> i64 !ffi
   (let* ((pr (run-scen-rfkill))
          (ok (car pr)))
@@ -226,7 +234,79 @@
   (let ((st (ffi-state-get)))
     (if (vecp st) (at st 0) 0)))
 
-;; Run interactive scenario id (0..4), respecting sticky terminal RFKILL latch when active.
+;; Scenario 5: Wireless v4 Multi-Peripheral BLE (4 concurrent slots) + Vault Bond lifecycle (respects RFKILL).
+(def- run-scen-v4-ble ((rf i64)) -> (pair i64 str)
+  (let* ((slot-ok (wla4/os-wl-v4-ble-slot-ok 4 2 102 100 101 -1 103 1 0 rf 0))
+         (dup-rej (not (wla4/os-wl-v4-ble-slot-ok 4 2 100 100 101 -1 103 1 0 rf 0)))
+         (p0 (res/ok-val (blev4/ble-v4-pool-new 4 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (p-eff (if (fx= rf 1) (blev4/ble-v4-cmd-timeout-escalate p0 nil) p0))
+         (s0r (blev4/ble-v4-slot-open p-eff 0 100))
+         (slots-open
+           (if (res/err-p s0r)
+             0
+             (let* ((p2 (res/ok-val (blev4/ble-v4-slot-open (res/ok-val s0r) 1 101)))
+                    (p3 (res/ok-val (blev4/ble-v4-slot-open p2 2 102)))
+                    (_p4 (res/ok-val (blev4/ble-v4-slot-open p3 3 103))))
+               4)))
+         (bv0 (blev4/ble-v4-bond-vault-new 42 1 1 (blev4/BOND-DUR-ACTIVE)))
+         (bv-term (blev4/ble-v4-vault-enter-terminal bv0))
+         (term-blk (not (blev4/ble-v4-vault-commit-allowed-p bv-term 1 1)))
+         (expect-slots (if (fx= rf 0) 4 0))
+         (ok (and (equal slot-ok (fx= rf 0)) dup-rej term-blk (fx= slots-open expect-slots)))
+         (msg (cat "{\"scenario\":\"v4_ble\",\"rfkill\":" (str rf)
+                   ",\"slots_open\":" (str slots-open)
+                   ",\"dup_handle_rejected\":" (if dup-rej "true" "false")
+                   ",\"vault_terminal_blocked\":" (if term-blk "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Scenario 6: Wireless v4 Wi-Fi AKM 24 Group 20 (24 B MIC) + FT-SAE AKM 9 roam + IPv4 OWE Cut 1/2.
+(def- run-scen-v4-wifi ((rf i64)) -> (pair i64 str)
+  (let* ((a24-ok (wla4/os-wl-v4-wifi-auth-ok 3 24 20 1 126 0 1 1 9 9 12 0 0 0 0 0 1 0 1 rf 0))
+         (g21-rej (not (wla4/os-wl-v4-wifi-auth-ok 3 24 21 1 126 0 1 1 9 9 12 0 0 0 0 0 1 0 1 rf 0)))
+         (ft-ok (wla4/os-wl-v4-ft-roam-ok 9 9 4 4 6 1 1 4660 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 rf 0))
+         (owe4-ok (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 1 0 3 1 1 0 0 rf 0))
+         (h196-rej (not (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 1 1 3 1 1 0 0 rf 0)))
+         (cut2-blk (res/err-p (wpa3v4/wpa3-v4-owe-cut2-deliver nil "SECRET")))
+         (exp (fx= rf 0))
+         (ok (and (equal a24-ok exp) g21-rej (equal ft-ok exp) (equal owe4-ok exp) h196-rej cut2-blk))
+         (msg (cat "{\"scenario\":\"v4_wifi\",\"rfkill\":" (str rf)
+                   ",\"akm24_group20\":" (if a24-ok "true" "false")
+                   ",\"group21_rejected\":" (if g21-rej "true" "false")
+                   ",\"ft_sae_roam\":" (if ft-ok "true" "false")
+                   ",\"owe_v4_admitted\":" (if owe4-ok "true" "false")
+                   ",\"owe_v4_hole196_blocked\":" (if h196-rej "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Scenario 7: Wireless v4 Multi-Interface Wi-Fi <-> WWAN/OWE Failover (respects RFKILL terminal DEAD).
+(def- run-scen-v4-failover ((rf i64)) -> (pair i64 str)
+  (let* ((fo-ok (wla4/os-wl-v4-failover-route-ok 1 1 1 3 1 1 0 0 1 1 1 rf 0))
+         (lan-rej (not (wla4/os-wl-v4-failover-route-ok 1 1 1 2 1 1 0 0 1 1 1 rf 0)))
+         (p-st (if (fx= rf 1) (fo/FO-IFC-DEAD) (fo/FO-IFC-UP)))
+         (b-st (if (fx= rf 1) (fo/FO-IFC-DEAD) (fo/FO-IFC-UP)))
+         (p-ctx (fo/make-dualstackifcctx 1 1 p-st 1 nil (cat (bytes-byte 10) (cat (bytes-byte 0) (cat (bytes-byte 1) (bytes-byte 2)))) 24 "" "" 0 0))
+         (b-ctx (fo/make-dualstackifcctx 2 1 b-st 2 nil (cat (bytes-byte 100) (cat (bytes-byte 64) (cat (bytes-byte 0) (bytes-byte 5)))) 32 "" "" 0 0))
+         (st0 (res/ok-val (fo/wl-failover-broker-new 7 t 0 p-ctx b-ctx)))
+         (peer-pub (cat (bytes-byte 93) (cat (bytes-byte 184) (cat (bytes-byte 216) (bytes-byte 34)))))
+         (r-admit (fo/wl-failover-admit-new-flow st0 peer-pub 6 1 t 0 nil))
+         (after-id
+           (if (res/err-p r-admit)
+             0
+             (let* ((pr (res/ok-val r-admit))
+                    (st1 (res/ok-val (fo/wl-failover-set-ifc-state (car pr) 1 (fo/FO-IFC-FENCING)))))
+               (if (not (fo/wl-failover-flow-alive-p st1 (fo/failoverflowentry-flow-id (cdr pr))))
+                 (fo/failoverbrokerstate-active-ifc-id st1)
+                 -1))))
+         (expect-id (if (fx= rf 0) 2 0))
+         (ok (and (equal fo-ok (fx= rf 0)) lan-rej (fx= after-id expect-id)))
+         (msg (cat "{\"scenario\":\"v4_failover\",\"rfkill\":" (str rf)
+                   ",\"active_after_fence\":" (str after-id)
+                   ",\"backup_lan_rejected\":" (if lan-rej "true" "false")
+                   ",\"pass\":" (if ok "true" "false") "}")))
+    (cons (if ok 1 0) msg)))
+
+;; Run interactive scenario id (0..7), respecting sticky terminal RFKILL latch when active.
 (def wl-lab-run-scenario ((id i64) (req-rfkill i64)) -> i64 !ffi
   (let* ((st (ffi-state-get))
          (latched (if (vecp st) (at st 0) 0))
@@ -237,6 +317,9 @@
                ((fx= id 2) (run-scen-wpan rf))
                ((fx= id 3) (run-scen-wwan rf))
                ((fx= id 4) (run-scen-rfkill))
+               ((fx= id 5) (run-scen-v4-ble rf))
+               ((fx= id 6) (run-scen-v4-wifi rf))
+               ((fx= id 7) (run-scen-v4-failover rf))
                (t (cons 0 "{\"error\":\"unknown_scenario\"}"))))
          (next-latch (if (or (fx= latched 1) (fx= id 4)) 1 0)))
     (progn
