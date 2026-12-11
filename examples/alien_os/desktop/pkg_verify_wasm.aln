@@ -289,8 +289,9 @@
     (if (or (fx< n 0) (fx> n 1)) (scan-fail st "wasm table section count must be <= 1")
       (parse-table-entries b p end n st))))
 
-;; Parse Section 7 (Export) entries verifying alien_lib_init and worker_step are FUNC (kind=0) exports.
-(def- parse-exp-entries ((b str) (p i64) (end i64) (rem i64) (st WasmScan)) -> WasmScan
+;; Parse Section 7 (Export) entries verifying valid export kinds (0..3), unique export names,
+;; and that alien_lib_init and worker_step are FUNC (kind=0) exports.
+(def- parse-exp-entries ((b str) (p i64) (end i64) (rem i64) (seen-exp (map str bool)) (st WasmScan)) -> WasmScan
   (if (or (not (wasmscan-ok st)) (fx= rem 0))
     (if (and (wasmscan-ok st) (not (fx= p end))) (scan-fail st "wasm export section trailing bytes") st)
     (let* ((nl (leb-u32 b p end 0 0)) (nlen (at nl 0)) (np (at nl 1)))
@@ -298,36 +299,36 @@
         (let* ((nm (sub b np (fx+ np nlen))) (kp (fx+ np nlen)) (kind (byte b kp))
                (ir (leb-u32 b (fx+ kp 1) end 0 0)) (idx (at ir 0)) (nxt (at ir 1)))
           (cond
+            ((or (fx< kind 0) (fx> kind 3)) (scan-fail st "wasm export invalid export kind"))
             ((fx< idx 0) (scan-fail st "wasm export bad index"))
+            ((has seen-exp nm) (scan-fail st (cat "duplicate wasm export name: " nm)))
             ((equal nm "alien_lib_init")
-             (cond
-               ((not (fx= kind 0)) (scan-fail st "alien_lib_init export must be FUNC (kind=0)"))
-               ((fx>= (wasmscan-init-idx st) 0) (scan-fail st "duplicate alien_lib_init export"))
-               (t (parse-exp-entries b nxt end (fx- rem 1)
-                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
-                                   (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                                   (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
-                                   (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
-                                   (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                                   (wasmscan-mem-max st) idx (wasmscan-step-idx st))))))
+             (if (not (fx= kind 0))
+               (scan-fail st "alien_lib_init export must be FUNC (kind=0)")
+               (parse-exp-entries b nxt end (fx- rem 1) (put seen-exp nm t)
+                 (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                                (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                                (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                                (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
+                                (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
+                                (wasmscan-mem-max st) idx (wasmscan-step-idx st)))))
             ((equal nm "worker_step")
-             (cond
-               ((not (fx= kind 0)) (scan-fail st "worker_step export must be FUNC (kind=0)"))
-               ((fx>= (wasmscan-step-idx st) 0) (scan-fail st "duplicate worker_step export"))
-               (t (parse-exp-entries b nxt end (fx- rem 1)
-                    (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
-                                   (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
-                                   (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
-                                   (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
-                                   (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
-                                   (wasmscan-mem-max st) (wasmscan-init-idx st) idx)))))
-            (t (parse-exp-entries b nxt end (fx- rem 1) st))))))))
+             (if (not (fx= kind 0))
+               (scan-fail st "worker_step export must be FUNC (kind=0)")
+               (parse-exp-entries b nxt end (fx- rem 1) (put seen-exp nm t)
+                 (make-wasmscan t "" (wasmscan-seen-mask st) (wasmscan-last-sec st)
+                                (wasmscan-type-tags st) (wasmscan-fn-tidxs st)
+                                (wasmscan-nimp st) (wasmscan-ndef-fns st) (wasmscan-code-cnt st)
+                                (wasmscan-fn-mask st) (wasmscan-pe-tidx st) (wasmscan-pr-tidx st)
+                                (wasmscan-pw-tidx st) (wasmscan-mem-cnt st) (wasmscan-mem-min st)
+                                (wasmscan-mem-max st) (wasmscan-init-idx st) idx))))
+            (t (parse-exp-entries b nxt end (fx- rem 1) (put seen-exp nm t) st))))))))
 
 ;; Parse Section 7 (Export) header and delegate to entry parser.
 (def- parse-exp-sec ((b str) (start i64) (end i64) (st WasmScan)) -> WasmScan
   (let* ((cnt (leb-u32 b start end 0 0)) (n (at cnt 0)) (p (at cnt 1)))
     (if (fx< n 0) (scan-fail st "wasm export section bad count")
-      (parse-exp-entries b p end n st))))
+      (parse-exp-entries b p end n (map) st))))
 
 ;; Walk Section 10 (Code) body sizes to verify framing and exact section end.
 (def- parse-code-bodies ((b str) (p i64) (end i64) (rem i64)) -> (res/Result i64 str)
@@ -387,6 +388,61 @@
     (let ((ti (at fidxs i)))
       (and (fx>= ti 0) (fx< ti ntypes) (fn-tidxs-valid-p fidxs ntypes (fx+ i 1))))))
 
+;; Return (start . end) of the body of the first section with id sid, or (-1 . -1) when absent.
+(def- find-sec ((b str) (pos i64) (n i64) (sid i64)) -> (pair i64 i64)
+  (if (fx>= pos n) (cons -1 -1)
+    (let* ((szr (leb-u32 b (fx+ pos 1) n 0 0)) (sz (at szr 0)) (bs (at szr 1)))
+      (cond
+        ((or (fx< sz 0) (fx> sz (fx- n bs))) (cons -1 -1))
+        ((fx= (byte b pos) sid) (cons bs (fx+ bs sz)))
+        (t (find-sec b (fx+ bs sz) n sid))))))
+
+;; Leading u32 entry count of section sid (0 when absent).
+(def- sec-count ((b str) (sid i64)) -> i64
+  (let ((r (find-sec b 8 (len b) sid)))
+    (if (fx< (car r) 0) 0 (at (leb-u32 b (car r) (cdr r) 0 0) 0))))
+
+;; True iff byte c is a UTF-8 continuation byte (10xxxxxx).
+(def- utf8-cont-p ((c i64)) -> bool (fx= (fxand c 192) 128))
+
+;; True iff s[i..n) is well-formed UTF-8 (no overlong forms, surrogates, or code points above U+10FFFF).
+(def- utf8-ok-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (byte s i)))
+      (cond
+        ((fx< c 128) (utf8-ok-p s (fx+ i 1) n))
+        ((and (fx>= c 194) (fx<= c 223))
+         (and (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))) (utf8-ok-p s (fx+ i 2) n)))
+        ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n))
+         (let ((c1 (byte s (fx+ i 1))))
+           (and (utf8-cont-p c1) (utf8-cont-p (byte s (fx+ i 2)))
+                (not (and (fx= c 224) (fx< c1 160))) (not (and (fx= c 237) (fx> c1 159)))
+                (utf8-ok-p s (fx+ i 3) n))))
+        ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n))
+         (let ((c1 (byte s (fx+ i 1))))
+           (and (utf8-cont-p c1) (utf8-cont-p (byte s (fx+ i 2))) (utf8-cont-p (byte s (fx+ i 3)))
+                (not (and (fx= c 240) (fx< c1 144))) (not (and (fx= c 244) (fx> c1 143)))
+                (utf8-ok-p s (fx+ i 4) n))))
+        (t nil)))))
+
+;; Walk the (already framed) Section 7 entries checking every index against its kind's index space
+;; (functions nf, tables nt, memories nm, globals ng) and every export name as UTF-8.
+(def- exp-idx-ok-p ((b str) (p i64) (end i64) (rem i64) (nf i64) (nt i64) (nm i64) (ng i64)) -> bool
+  (if (fx= rem 0) t
+    (let* ((nl (leb-u32 b p end 0 0)) (np (at nl 1)) (kp (fx+ np (at nl 0))) (kind (byte b kp))
+           (ir (leb-u32 b (fx+ kp 1) end 0 0))
+           (lim (cond ((fx= kind 0) nf) ((fx= kind 1) nt) ((fx= kind 2) nm) (t ng))))
+      (and (utf8-ok-p b np kp) (fx< (at ir 0) lim)
+           (exp-idx-ok-p b (at ir 1) end (fx- rem 1) nf nt nm ng)))))
+
+;; True iff every export of b names an in-range index for its kind and has a UTF-8 name (TC1 imports neither
+;; tables nor globals, so their index spaces are the Section 4 / Section 6 counts).
+(def- exports-valid-p ((b str) (nf i64) (nm i64)) -> bool
+  (let ((r (find-sec b 8 (len b) 7)))
+    (or (fx< (car r) 0)
+        (let ((c (leb-u32 b (car r) (cdr r) 0 0)))
+          (exp-idx-ok-p b (at c 1) (cdr r) (at c 0) nf (sec-count b 4) nm (sec-count b 6))))))
+
 ;; Perform full pre-instantiation TC1 + Export-ABI binary check on wasm_bytes.
 (def- check-wasm-tc1-abi ((b str)) -> (res/Result bool str)
   (let ((n (len b)))
@@ -402,6 +458,8 @@
         (cond
           ((not (wasmscan-ok st)) (res/Err (wasmscan-err st)))
           ((not (fx= (wasmscan-mem-cnt st) 1)) (res/Err "TC1 requires exactly 1 env.memory import"))
+          ((not (exports-valid-p b (vec-len fidxs) (wasmscan-mem-cnt st)))
+           (res/Err "wasm export index out of range for its kind or export name not UTF-8"))
           ((or (fx< (wasmscan-mem-min st) 1) (fx< (wasmscan-mem-max st) (wasmscan-mem-min st))
                (fx> (wasmscan-mem-max st) 64))
            (res/Err "TC1 env.memory page limits exceed 64 pages"))
@@ -561,23 +619,26 @@
                  (cons nil (format-manifest-report nil "ERR_POLICY" pe man-hex wasm-hex m thr 0 aid-ok akid 0 wlen)))
                 ((res/Ok _m)
                  (let ((ent (car (bc/appmanifest-entries m))))
-                   (match (bb/bpk-blob-check wb (bc/appentry-cid ent) (bc/appmanifest-chunk-size m))
-                     ((res/Err ce)
-                      (cons nil (format-manifest-report nil "ERR_CORRUPT" (cat "entry BlobRef CID mismatch: " ce)
-                                                        man-hex wasm-hex m thr 0 aid-ok akid 0 wlen)))
-                     ((res/Ok _cid)
-                      (match (sg/bpk-sig-count-store-doc skeys (cat aosa1-w wasm-dig) sblk)
-                        ((res/Err se)
-                         (cons nil (format-manifest-report nil "ERR_SIG" se man-hex wasm-hex m thr 0 aid-ok akid 0 wlen)))
-                        ((res/Ok n-st)
-                         (if (not (sg/bpk-sig-meets n-st thr))
-                           (cons nil (format-manifest-report nil "ERR_SIG" "store signature threshold not met"
-                                                             man-hex wasm-hex m thr n-st aid-ok akid 0 wlen))
-                           (match (check-wasm-tc1-abi wb)
-                             ((res/Err we)
-                              (cons nil (format-manifest-report nil "ERR_WASM_ABI" we man-hex wasm-hex m thr n-st aid-ok akid 0 wlen)))
-                             ((res/Ok _ok)
-                              (cons t (format-manifest-report t "OK" "" man-hex wasm-hex m thr n-st aid-ok akid 1 wlen))))))))))))))))))))
+                   (if (not (equal (bc/appentry-symbol ent) "worker_step"))
+                     (cons nil (format-manifest-report nil "ERR_POLICY" "store bundle entry symbol must be worker_step"
+                                                       man-hex wasm-hex m thr 0 aid-ok akid 0 wlen))
+                     (match (bb/bpk-blob-check wb (bc/appentry-cid ent) (bc/appmanifest-chunk-size m))
+                       ((res/Err ce)
+                        (cons nil (format-manifest-report nil "ERR_CORRUPT" (cat "entry BlobRef CID mismatch: " ce)
+                                                          man-hex wasm-hex m thr 0 aid-ok akid 0 wlen)))
+                       ((res/Ok _cid)
+                        (match (sg/bpk-sig-count-store-doc skeys (cat aosa1-w wasm-dig) sblk)
+                          ((res/Err se)
+                           (cons nil (format-manifest-report nil "ERR_SIG" se man-hex wasm-hex m thr 0 aid-ok akid 0 wlen)))
+                          ((res/Ok n-st)
+                           (if (not (sg/bpk-sig-meets n-st thr))
+                             (cons nil (format-manifest-report nil "ERR_SIG" "store signature threshold not met"
+                                                               man-hex wasm-hex m thr n-st aid-ok akid 0 wlen))
+                             (match (check-wasm-tc1-abi wb)
+                               ((res/Err we)
+                                (cons nil (format-manifest-report nil "ERR_WASM_ABI" we man-hex wasm-hex m thr n-st aid-ok akid 0 wlen)))
+                               ((res/Ok _ok)
+                                (cons t (format-manifest-report t "OK" "" man-hex wasm-hex m thr n-st aid-ok akid 1 wlen)))))))))))))))))))))
 
 ;; Store report JSON into linear-memory output buffer and update PvState.out-len.
 (def- store-report! ((st PvState) (ok bool) (rep str)) -> i64 !ffi
