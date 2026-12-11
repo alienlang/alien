@@ -20,6 +20,7 @@
 (import os_whole_ceilings :as ceil)
 (import os_whole_audit_v2 :as v2)
 (import os_whole_audit_v3 :as v3)
+(import os_whole_audit_v4 :as v4)
 (import os_access_profiles :as aprof)
 (import os_access_cert :as acert)
 (import os_net_profiles :as nprof)
@@ -1806,41 +1807,29 @@
 ;; ---------------------------------------------------------------------------
 
 ;; The arity of a known option (-1 for an unknown one).
-(def- opt-arity ((o str)) -> i64 (cond ((member-s o (list "--canonical" "--require-v2" "--require-v3")) 0)
-    ((member-s o (list "--tier" "--manifest" "--app" "--emit-lean" "--check" "--snapshot" "--hal-trust")) 1)
+(def- opt-arity ((o str)) -> i64 (cond ((member-s o (list "--canonical" "--require-v2" "--require-v3" "--require-v4")) 0)
+    ((member-s o (list "--tier" "--manifest" "--app" "--emit-lean" "--check" "--snapshot" "--hal-trust"
+                       "--expect-policy-digest" "--expect-anchor" "--expect-boot-pair" "--expect-step-sha256")) 1)
     ((equal o "--canonical-bind-check") 2) (t -1)))
-
-;; String membership.
 (def- member-s ((x str) (xs (list str))) -> bool (not (null (member x xs))))
-
-;; Parse the arguments once into option -> operands; an unknown option, a duplicate, or a missing operand (absent, or
-;; itself an option) is an error string.
 (def- parse-opts ((args (list str)) (m (map str (list str)))) -> (res/Result (map str (list str)) str) (if (null args)
     (res/Ok m) (let* ((o (car args)) (n (opt-arity o)) (vs (take-s (cdr args) n nil))) (cond
         ((fx< n 0) (res/Err (cat "unknown argument " o))) ((has m o) (res/Err (cat "duplicate option " o)))
         ((not (fx= (len vs) n)) (res/Err (cat "option " o " needs " (str n) " operand(s)")))
         (t (parse-opts (drop-s (cdr args) n) (put m o vs)))))))
-
-;; Up to n leading elements of xs that are non-empty and not options.
 (def- take-s ((xs (list str)) (n i64) (acc (list str))) -> (list str)
   (if (or (fx= n 0) (null xs) (equal (car xs) "") (s/starts-with (car xs) "--")) (reverse acc) (take-s (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-;; xs without its first n elements.
 (def- drop-s ((xs (list str)) (n i64)) -> (list str) (if (or (fx= n 0) (null xs)) xs (drop-s (cdr xs) (fx- n 1))))
-
-;; The single operand of option o ("" when absent).
 (def- opt ((m (map str (list str))) (o str)) -> str (if (has m o) (car (get m o)) ""))
-
-;; The usage error of an option combination ("" when consistent): one mode (canonical, manifest, snapshot alone,
-;; bind check, trust map), --tier only with --canonical, --app/--emit-lean/--check only with an audit mode, and
-;; --emit-lean and --check not together.
 (def- combo-error ((m (map str (list str)))) -> str
   (let* ((c (has m "--canonical")) (mf (has m "--manifest")) (sn (has m "--snapshot")) (bc (has m "--canonical-bind-check"))
          (ht (has m "--hal-trust")) (audit (or c mf))) (cond
       ((and c mf) "--canonical and --manifest are mutually exclusive")
       ((and (or bc ht) (fx> (len (map-keys m)) 1)) "--canonical-bind-check and --hal-trust take no other option")
       ((and (has m "--tier") (not c)) "--tier needs --canonical")
-      ((and (or (has m "--require-v2") (has m "--require-v3")) (not mf)) "--require-v2/--require-v3 needs --manifest")
+      ((and (or (has m "--require-v2") (has m "--require-v3") (has m "--require-v4")
+                (has m "--expect-policy-digest") (has m "--expect-anchor") (has m "--expect-boot-pair") (has m "--expect-step-sha256")) (not mf))
+       "--require-v2/--require-v3/--require-v4/--expect-* needs --manifest")
       ((and (not audit) (or (has m "--app") (has m "--emit-lean") (has m "--check"))) "--app, --emit-lean and --check need --canonical or --manifest")
       ((and (has m "--emit-lean") (has m "--check")) "--emit-lean and --check are mutually exclusive")
       ((not (or audit sn bc ht)) "no mode selected") (t ""))))
@@ -1859,79 +1848,41 @@
     (t (progn (print (cat "[INFO] WOS_DELEGATION_BOUND_BY_GRANTOR grantor=" (str (app-dom g)) " recipient=" (str (app-dom (car as)))))
               (info-pairs g (cdr as))))))
 
-;; Audit the canonical tables of one tier: findings (validators, materialization, bind join, items 1 to 8).
-(def- canonical-findings ((tier i64)) -> (list Finding) (let ((v (canonical-validate tier)))
-    (if (not (null v)) v (audit (canonical-man tier) (canonical-bind-findings tier tier)))))
-
-;; Run every canonical tier of ts; print findings and per-tier PASS lines; returns (failures . item-1 failures).
+(def- canonical-findings ((tier i64)) -> (list Finding) (let ((v (canonical-validate tier))) (if (not (null v)) v (audit (canonical-man tier) (canonical-bind-findings tier tier)))))
 (def- run-canonical ((ts (list i64)) (app str)) -> (pair i64 i64) !io (if (null ts) (cons 0 0)
     (let* ((fs (sort-findings (canonical-findings (car ts)) nil)) (n (print-findings fs app)) (m (canonical-man (car ts))))
-      (progn (if (fx= n 0) (progn (delegation-info m)
-                 (print (cat "[PASS] canonical tier " (ceil/os-whole-tier-name (car ts)) " aosw1_digest=" (aosw1-digest m) " apps="
-                             (str (len (man-apps m)))))) 0)
+      (progn (if (fx= n 0) (progn (delegation-info m) (print (cat "[PASS] canonical tier " (ceil/os-whole-tier-name (car ts)) " aosw1_digest=" (aosw1-digest m) " apps=" (str (len (man-apps m)))))) 0)
         (let ((r (run-canonical (cdr ts) app))) (cons (fx+ n (car r)) (fx+ (count-arg fs) (cdr r))))))))
-
-;; The number of ERR_WOS_ARG findings.
-(def- count-arg ((fs (list Finding))) -> i64
-  (if (null fs) 0 (fx+ (if (equal (finding-code (car fs)) "ERR_WOS_ARG") 1 0) (count-arg (cdr fs)))))
-
-;; All canonical facts hold (on the apps the selection keeps).
-(def- all-facts-ok ((ms (list Man)) (app str)) -> bool
-  (or (null ms) (and (canonical-facts-ok (filter-man (car ms) app)) (all-facts-ok (cdr ms) app))))
-
-;; The manifest with only the apps named app (all when app is "").
+(def- count-arg ((fs (list Finding))) -> i64 (if (null fs) 0 (fx+ (if (equal (finding-code (car fs)) "ERR_WOS_ARG") 1 0) (count-arg (cdr fs)))))
+(def- all-facts-ok ((ms (list Man)) (app str)) -> bool (or (null ms) (and (canonical-facts-ok (filter-man (car ms) app)) (all-facts-ok (cdr ms) app))))
 (def- filter-man ((m Man) (app str)) -> Man
-  (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m)
-            (filter-apps (sort-apps (man-apps m) nil) app nil) (man-v2 m) (man-v3 m)))
-
-;; The identifier stem of a certificate path (basename without .lean; "" unless it is [A-Za-z_][A-Za-z0-9_]* and not "_").
+  (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m) (filter-apps (sort-apps (man-apps m) nil) app nil) (man-v2 m) (man-v3 m)))
 (def- module-of ((path str)) -> str
   (let* ((b (car (reverse (s/split-char path 47)))) (n (if (s/ends-with b ".lean") (sub b 0 (fx- (len b) 5)) b)))
     (if (and (fx> (len n) 0) (not (equal n "_")) (not (in-p (byte n 0) 48 57)) (lean-id-p n 0)) n "")))
+(def- lean-id-p ((x str) (i i64)) -> bool (or (fx>= i (len x)) (let ((c (byte x i))) (and (or (in-p c 65 90) (in-p c 97 122) (in-p c 48 57) (fx= c 95)) (lean-id-p x (fx+ i 1))))))
 
-;; Every byte of x from i is a letter, digit or underscore.
-(def- lean-id-p ((x str) (i i64)) -> bool (or (fx>= i (len x))
-      (let ((c (byte x i))) (and (or (in-p c 65 90) (in-p c 97 122) (in-p c 48 57) (fx= c 95)) (lean-id-p x (fx+ i 1))))))
-
-;; True when path has a .. traversal segment, is a symlink/directory, or fails lstat (fail closed for --emit-lean).
 (def- bad-emit-path-p ((path str)) -> bool (!fs-ro !try)
   (or (member-s ".." (s/split-char path 47))
       (let ((tr (xa-try (lambda () (sys-lstat path)))))
-        (if (not (eq (at tr 0) 'ok)) t
-          (let ((st (at tr 1))) (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 32768))))))))
-
-;; Emit (--emit-lean) or byte-compare (--check) the certificate; returns 0 ok, 1 ERR_WOS_CERT, 2 I/O or unsafe path.
+        (if (not (eq (at tr 0) 'ok)) t (let ((st (at tr 1))) (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 32768))))))))
 (def- emit-or-check ((text str) (check-p bool) (path str)) -> i64 (!io !fs !try)
   (cond
-    (check-p
-     (let ((tr (xa-try (lambda () (read-file path))))) (cond
+    (check-p (let ((tr (xa-try (lambda () (read-file path))))) (cond
          ((not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2))
          ((equal (at tr 1) text) (progn (print (cat "[PASS] certificate " path " is byte-exact")) 0))
          (t (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 certificate bytes differ from a fresh emission") 1)))))
-    ((bad-emit-path-p path)
-     (progn (print-err (cat "ERROR: refusing unsafe certificate path " path)) 2))
-    (t
-     (let ((tr (xa-try (lambda () (write-file path text)))))
-       (if (eq (at tr 0) 'ok) (progn (print (cat "[OK] wrote " path)) 0) (progn (print-err (cat "ERROR: cannot write " path)) 2))))))
-
-;; The certificate namespace: always starts with AlienOsWholeSystemCert or WosCert_ so it can never collide with any
-;; Lean 4 keyword regardless of output basename or --app name; "" when invalid.
+    ((bad-emit-path-p path) (progn (print-err (cat "ERROR: refusing unsafe certificate path " path)) 2))
+    (t (let ((tr (xa-try (lambda () (write-file path text)))))
+         (if (eq (at tr 0) 'ok) (progn (print (cat "[OK] wrote " path)) 0) (progn (print-err (cat "ERROR: cannot write " path)) 2))))))
 (def- cert-module ((canonical bool) (has-app bool) (app str) (path str)) -> str (cond
     (has-app (let ((n (cat "AlienOsWholeSystemCert_" (s/replace-all app "-" "_")))) (if (lean-id-p n 0) n "")))
     (canonical "AlienOsWholeSystemCert")
-    (t (let ((n (module-of path)))
-         (cond ((equal n "") "") ((s/starts-with n "AlienOsWholeSystemCert") n) (t (cat "WosCert_" n)))))))
-
-;; The number of apps named app across ms (each manifest counted separately; 0 when app is "").
+    (t (let ((n (module-of path))) (cond ((equal n "") "") ((s/starts-with n "AlienOsWholeSystemCert") n) (t (cat "WosCert_" n)))))))
 (def- app-count ((ms (list Man)) (app str)) -> (pair i64 i64) (if (null ms) (cons 0 0)
-    (let ((n (len (filter-apps (man-apps (car ms)) app nil))) (r (app-count (cdr ms) app)))
-      (cons (fx+ n (car r)) (if (fx> n 1) (fx+ 1 (cdr r)) (cdr r))))))
-
-;; The usage error of an --app selection over ms ("" when it selects exactly one app per manifest it occurs in).
+    (let ((n (len (filter-apps (man-apps (car ms)) app nil))) (r (app-count (cdr ms) app))) (cons (fx+ n (car r)) (if (fx> n 1) (fx+ 1 (cdr r)) (cdr r))))))
 (def- app-error ((ms (list Man)) (has-app bool) (app str)) -> str (let ((c (app-count ms app)))
     (cond ((not has-app) "") ((fx= (car c) 0) (cat "--app " app " names no app")) ((fx> (cdr c) 0) (cat "--app " app " is ambiguous")) (t ""))))
-
-;; The emission step shared by both modes: dispatch by explicit option presence, refuse a disagreeing theorem, then emit or check.
 (def- emit-step ((ms (list Man)) (o (map str (list str))) (canonical bool) (facts bool) (whole-d3 str)) -> i64 (!io !fs !try)
   (let* ((has-e (has o "--emit-lean")) (has-c (has o "--check")) (has-a (has o "--app")) (app (if has-a (opt o "--app") ""))
          (path (if has-c (opt o "--check") (opt o "--emit-lean"))) (mod (cert-module canonical has-a app path))) (cond
@@ -1939,8 +1890,6 @@
       ((equal mod "") (progn (print-err "ERROR: the certificate module name must be a non-keyword Lean identifier") 2))
       ((not facts) (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 a theorem's runtime verdict disagrees with its statement") 1))
       (t (emit-or-check (cert-text mod (if canonical ms (lmap (lambda ((m Man)) -> Man (filter-man m app)) ms)) app canonical whole-d3) has-c path)))))
-
-;; Item 9 over the --snapshot file when one was requested (0 when none; 2 on an I/O error).
 (def- run-snapshot ((o (map str (list str))) (expected-dig str)) -> i64 (!io !fs-ro !try) (if (not (has o "--snapshot")) 0
     (let* ((path (opt o "--snapshot")) (tr (xa-try (lambda () (read-file path))))) (if (not (eq (at tr 0) 'ok))
         (progn (print-err (cat "ERROR: cannot read " path)) 2)
@@ -1962,25 +1911,63 @@
 (def- keep-with-app ((ms (list Man)) (app str) (acc (list Man))) -> (list Man) (cond ((null ms) (reverse acc))
     ((or (equal app "") (not (null (filter-apps (man-apps (car ms)) app nil)))) (keep-with-app (cdr ms) app (cons (car ms) acc))) (t (keep-with-app (cdr ms) app acc))))
 (def- canonical-mans ((ts (list i64)) (acc (list Man))) -> (list Man) (if (null ts) (reverse acc) (canonical-mans (cdr ts) (cons (canonical-man (car ts)) acc))))
+(def- any-apps-p ((p (fn (App) bool)) (xs (list App))) -> bool (and (not (null xs)) (or (funcall p (car xs)) (any-apps-p p (cdr xs)))))
+(def- v4-inh-sub-v1 ((m Man)) -> i64
+  (let ((bs (man-binds m)) (as (man-apps m)))
+    (fxor (if (or (not (null (at bs 0))) (any-apps-p (lambda ((a App)) -> bool (not (null (app-fscap a)))) as)) 1 0)
+      (fxor (if (or (not (null (at bs 1))) (any-apps-p (lambda ((a App)) -> bool (not (null (app-netcap a)))) as)) 2 0)
+        (fxor (if (or (not (null (at bs 2))) (any-apps-p (lambda ((a App)) -> bool (not (null (app-uicap a)))) as)) 4 0)
+              (if (or (not (null (at bs 3))) (any-apps-p (lambda ((a App)) -> bool (not (null (app-devcap a)))) as)) 8 0))))))
+(def- v4-rows-from-man ((m Man) (h3m (map i64 i64)) (exts (map i64 v4/V4DomExt))) -> (list v4/V4Row)
+  (append (lmap (lambda ((p Prin)) -> v4/V4Row (v4/v4-build-row (prin-dom p) t 0 0 (get-or h3m (prin-dom p) 0) (v4/v4-prin-ks-bits (prin-caps p) 0) exts)) (man-prins m))
+          (lmap (lambda ((a App)) -> v4/V4Row (v4/v4-build-row (app-dom a) nil (app-tc a) (app-untr a) (get-or h3m (app-dom a) 0) 0 exts)) (man-apps m))))
+(def- map-each-v4-err ((xs (list (pair i64 str)))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat "[FAIL] ERR_WOS_V4 app=- dom=" (str (car (car xs))) " row=0 " (cdr (car xs)))) (map-each-v4-err (cdr xs)))))
+(def- main-manifest-v4 ((o (map str (list str))) (path str) (raw str) (has-a bool) (app str)) -> i64 (!io !fs !try)
+  (let ((sp (v4/v4-split-manifest raw))) (if (res/err-p sp) (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err sp))) 1)
+    (let* ((vp (res/ok-val sp)) (pm (parse-manifest (v4/v4parsed-v3-text vp)))) (if (res/err-p pm) (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err pm))) 1)
+      (let* ((m (res/ok-val pm)) (fa (arg-findings m)) (ae (if (null fa) (app-error (list m) has-a app) "")))
+        (if (not (equal ae "")) (progn (print-err (cat "ERROR: " ae)) 2)
+          (let* ((d1 (aosw1-digest m)) (mv2 (man-v2 m)) (mv3 (man-v3 m)) (d2 (if (null mv2) "" (v2/v2-spec-digest-hex d1 mv2)))
+                 (d3 (if (or (null mv2) (null mv3)) "" (v3/v3-spec-digest-hex d2 mv3))) (n3 (print-findings (sort-findings (audit m nil) nil) app))
+                 (inh-sv1 (v4-inh-sub-v1 m)) (eff-sv1 (if (fx>= (v4/v4parsed-sub-v1 vp) 0) (v4/v4parsed-sub-v1 vp) inh-sv1))
+                 (h3m (if (or (null mv2) (null mv3)) (v3-held-map (man-apps m) (map)) (v4/v4-derive-held-v3-map (v3-held-map (man-apps m) (map)) mv2 mv3)))
+                 (rows (v4/v4-sort-rows (v4-rows-from-man m h3m (v4/v4parsed-exts vp)) nil)) (d4 (v4/v4-digest-hex d3 eff-sv1 rows))
+                 (v4fs (if (or (fx> n3 0) (not (null fa))) nil (v4/v4-audit-rows rows eff-sv1 inh-sv1)))
+                 (sn-tr (if (has o "--snapshot") (xa-try (lambda () (read-file (opt o "--snapshot")))) (vec 'ok ""))))
+            (if (not (eq (at sn-tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " (opt o "--snapshot"))) 2)
+              (let* ((sn-raw (at sn-tr 1)) (sn-rc (if (and (null fa) (fx= n3 0) (null v4fs) (has o "--snapshot")) (run-snapshot o d4) 0))
+                     (am (if (null mv3) 0 (v3/v3spec-anchor-mode mv3))) (ad (if (null mv3) "" (v3/v3spec-anchor-digest mv3)))
+                     (hb (if (and (null fa) (fx= n3 0) (null v4fs) (fx= sn-rc 0))
+                           (v4/v4-check-host-binding d4 (man-boot m) am ad (opt o "--expect-policy-digest") (opt o "--expect-anchor")
+                                                     (opt o "--expect-boot-pair") (opt o "--expect-step-sha256") sn-raw) (res/Ok nil))))
+                (progn (if (null fa) (progn (print (cat "[INFO] aosw1_digest=" d1)) (if (null mv2) nil (print (cat "[INFO] aosw2_digest=" d2)))
+                                            (if (null mv3) nil (print (cat "[INFO] aosw3_digest=" d3))) (print (cat "[INFO] aosw4_digest=" d4))) nil)
+                       (map-each-v4-err v4fs)
+                       (cond ((fx= sn-rc 2) 2) ((or (fx> n3 0) (not (null v4fs)) (fx> sn-rc 0)) 1)
+                             ((res/err-p hb) (progn (print (cat "[FAIL] " (res/err-err hb))) 1))
+                             (t (progn (print (cat "[PASS] consistency report " path " aosw4_digest=" d4 " apps=" (str (len (man-apps m)))))
+                                       (if (or (has o "--emit-lean") (has o "--check"))
+                                         (let* ((cp (if (has o "--check") (opt o "--check") (opt o "--emit-lean"))) (mod (cert-module nil has-a app cp)))
+                                           (if (equal mod "") (progn (print-err "ERROR: invalid cert module name") 2)
+                                             (emit-or-check (v4/v4-emit-cert-lean mod d4 eff-sv1 rows am ad (man-boot m) (res/ok-val hb)) (has o "--check") cp))) 0)))))))))))))))
 (def- main-manifest ((o (map str (list str)))) -> i64 (!io !fs !try)
   (let* ((path (opt o "--manifest")) (tr (xa-try (lambda () (read-file path)))) (has-a (has o "--app")) (app (if has-a (opt o "--app") "")))
     (if (not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2)
-      (let ((pm (parse-manifest (at tr 1)))) (if (res/err-p pm)
-          (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err pm))) 1)
+      (if (v4/v4-raw-is-v4-p (at tr 1)) (main-manifest-v4 o path (at tr 1) has-a app)
+        (let ((pm (parse-manifest (at tr 1)))) (if (res/err-p pm) (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err pm))) 1)
           (let* ((m (res/ok-val pm)) (fa (arg-findings m))
-                 (f-req (cond ((not (null fa)) nil)
+                 (f-req (cond ((not (null fa)) nil) ((or (has o "--require-v4") (has o "--expect-policy-digest") (has o "--expect-anchor") (has o "--expect-boot-pair") (has o "--expect-step-sha256")) (list (make-finding 0 1 0 "ERR_WOS_VERSION" "-" "--require-v4/--expect-* rejects AOSW1/AOSW2/AOSW3 manifest")))
                               ((and (has o "--require-v3") (null (man-v3 m))) (list (make-finding 0 1 0 "ERR_WOS_VERSION" "-" "--require-v3 rejects AOSW1/AOSW2 manifest")))
                               ((and (has o "--require-v2") (null (man-v2 m))) (list (make-finding 0 1 0 "ERR_WOS_VERSION" "-" "--require-v2 rejects AOSW1 manifest"))) (t nil)))
                  (f1 (append fa f-req)) (ae (if (null f1) (app-error (list m) has-a app) "")))
             (if (not (equal ae "")) (progn (print-err (cat "ERROR: " ae)) 2)
-              (let* ((d1 (aosw1-digest m)) (mv2 (man-v2 m)) (mv3 (man-v3 m)) (d2 (if (null mv2) "" (v2/v2-spec-digest-hex d1 mv2)))
-                     (d3 (if (or (null mv2) (null mv3)) "" (v3/v3-spec-digest-hex d2 mv3)))
-                     (_ (if (null f1) (progn (print (cat "[INFO] aosw1_digest=" d1)) (if (null mv2) nil (print (cat "[INFO] aosw2_digest=" d2)))
-                                             (if (null mv3) nil (print (cat "[INFO] aosw3_digest=" d3)))) nil))
+              (let* ((d1 (aosw1-digest m)) (mv2 (man-v2 m)) (mv3 (man-v3 m)) (d2 (if (null mv2) "" (v2/v2-spec-digest-hex d1 mv2))) (d3 (if (or (null mv2) (null mv3)) "" (v3/v3-spec-digest-hex d2 mv3)))
+                     (_ (if (null f1) (progn (print (cat "[INFO] aosw1_digest=" d1)) (if (null mv2) nil (print (cat "[INFO] aosw2_digest=" d2))) (if (null mv3) nil (print (cat "[INFO] aosw3_digest=" d3)))) nil))
                      (n (print-findings (sort-findings (if (null f-req) (audit m nil) f-req) nil) app)) (sn (if (null f1) (run-snapshot o d3) 0)))
                 (cond ((fx= sn 2) 2) ((or (fx> n 0) (fx> sn 0)) 1)
                   (t (progn (print (cat "[PASS] consistency report " path " aosw1_digest=" d1 " apps=" (str (len (man-apps m)))))
-                            (emit-step (list m) o nil (mic-facts-ok (mic-apps (filter-apps (man-apps m) app nil) nil)) d3))))))))))))
+                            (emit-step (list m) o nil (mic-facts-ok (mic-apps (filter-apps (man-apps m) app nil) nil)) d3)))))))))))))
 (def- main-bind-check ((tiers (list str))) -> i64 !io (let ((a (ceil/os-whole-tier-code (at tiers 0))) (b (ceil/os-whole-tier-code (at tiers 1))))
     (if (or (res/err-p a) (res/err-p b)) (progn (print-err "ERROR: --canonical-bind-check needs two tier names") 2)
       (let ((n (print-findings (canonical-bind-findings (res/ok-val a) (res/ok-val b)) ""))) (if (fx= n 0) (progn (print "[PASS] canonical bind join") 0) 1)))))
