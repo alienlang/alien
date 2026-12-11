@@ -1200,14 +1200,14 @@ AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnv
     const AmTNode *cn = am_tree_nodes(cb);
     uint32_t list_idx = UINT32_MAX;
     for (uint32_t i = 0; i < ch->node_count; ++i) {
-        uint8_t k = cn[i].kind;
-        if (k == AM_VIEW_SCROLL_VIEW) {
-            if (cn[i].req_jump_seq > cn[i].jump_seq || (cn[i].flags & AM_TN_NEW_JUMP) != 0U) return false;
-            if (is_sv && cn[i].node_id == app->staged_sv[0].old_node_id) list_idx = i;
-        } else if (k == AM_VIEW_LAZY_LIST) {
-            if ((cn[i].flags & AM_TN_NEW_JUMP) != 0U) return false;
-            if (is_sv) {
-                if (cn[i].req_jump_seq > cn[i].jump_seq || cn[i].velocity != 0) return false;
+        const AmTNode *c = &cn[i];
+        uint8_t k = c->kind;
+        if (k == AM_VIEW_SCROLL_VIEW || k == AM_VIEW_LAZY_LIST) {
+            if (c->req_jump_seq > c->jump_seq || (c->flags & AM_TN_NEW_JUMP) != 0U) return false;
+            if (k == AM_VIEW_SCROLL_VIEW) {
+                if (is_sv && c->node_id == app->staged_sv[0].old_node_id) list_idx = i;
+            } else if (is_sv) {
+                if (c->velocity != 0) return false;
             } else {
                 if (list_idx != UINT32_MAX) return false;
                 list_idx = i;
@@ -1222,7 +1222,7 @@ AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnv
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     if (!is_sv) {
-        if (o->list_id != ss->list_id || o->req_jump_seq > o->jump_seq) return false;
+        if (o->list_id != ss->list_id) return false;
         int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;
         int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;
         if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return false;
