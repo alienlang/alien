@@ -3,7 +3,7 @@
 ;;; `silk_LPC_inverse_pred_gain`, and `silk_NLSF2A`). Pure (`--caps none --strict-types`).
 (module audio_rt.opus_silk_exact
   (export
-    silk-smmul silk-div32-varq-exact silk-inv32-varq-exact silk-nlsf2a-exact)
+    silk-smmul silk-div32-varq-exact silk-inv32-varq-exact silk-nlsf2a-exact silk-nlsf2a-exact-fast)
 
   (import audio_rt.opus_rc :as rc)
   (import audio_rt.opus_silk_tables :as st)
@@ -262,14 +262,18 @@
         (bind (na12 _a32o) (a32-to-q12 na32 0 d nil (i64-vec-make d 0) (i64-vec-make d 0))
           (lpc-stabilize-exact na12 na32 d (fx+ i 1))))))
 
-  ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` matching `silk/NLSF2A.c`, `LPC_fit.c`, and `LPC_inv_pred_gain.c`.
-  (def silk-nlsf2a-exact ((nlsf i64-vec) (d i64)) -> i64-vec
+  ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` using precomputed cosine table `ctab`.
+  (def silk-nlsf2a-exact-fast ((ctab i64-vec) (nlsf i64-vec) (d i64)) -> i64-vec
     (let* ((dd (fxshr d 1))
-           (clsf (nlsf-to-cos nlsf (st/silk-lsf-cos-q12) d 0 (i64-vec-make d 0)))
+           (clsf (nlsf-to-cos nlsf ctab d 0 (i64-vec-make d 0)))
            ((p0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 0))))
            ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
            (p (poly-outer p0 clsf 0 1 dd))
            (q (poly-outer q0 clsf 1 1 dd))
            (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
       (bind (a12 a32-fit) (lpc-fit-exact a32 d 0)
-        (lpc-stabilize-exact a12 a32-fit d 0)))))
+        (lpc-stabilize-exact a12 a32-fit d 0))))
+
+  ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` matching `silk/NLSF2A.c`, `LPC_fit.c`, and `LPC_inv_pred_gain.c`.
+  (def silk-nlsf2a-exact ((nlsf i64-vec) (d i64)) -> i64-vec
+    (silk-nlsf2a-exact-fast (st/silk-lsf-cos-q12) nlsf d)))
