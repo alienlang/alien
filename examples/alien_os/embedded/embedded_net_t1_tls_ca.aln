@@ -4,8 +4,8 @@
 ;;; Opt-in T1-TLS-CA (PROFILE-T1-TLS = 2, V6FLAG-ALLOW-T1-TLS-CA = 4) profile root adding ONLY
 ;;; os_net_t1_tls_ca_loop, os_net_timed, and os_time over base T1-TLS. Enforces the
 ;;; 174,576 B <= 192 KiB logical static buffer envelope, on-link IPv4 ZONE-LAN Roughtime UDP-2002
-;;; relay validation, holdover-checked os_time whole-interval cert-chain validation, and fail-closed
-;;; ERR_NOSYS / [UNAVAILABLE] until live TlsSansIoPortV2 lands.
+;;; relay validation, holdover-checked os_time whole-interval cert-chain validation, and live
+;;; crypto-owned acr_tls_sansio/acr-tls-sansio-port-v2 qualification.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.3, 4.1, 4.2, 9.1.
 
 (import result :as res)
@@ -14,9 +14,11 @@
 (import os_net_profiles_v6 :as v6p)
 (import os_net_core_state :as cs)
 (import os_net_entropy_hal :as ent)
+(import os_net_tls_native :as tls)
 (import os_net_timed :as timed)
 (import os_time :as ot)
 (import os_net_t1_tls_ca_loop :as t1ca)
+(import acr_tls_sansio :as atls)
 
 ;; Build a certified AOSN1 v6 T1-TLS-CA policy (PROFILE-T1-TLS = 2, BACKEND-NATIVE,
 ;; V6FLAG-ALLOW-T1-TLS-CA = 4, gf = 70 = allow_timed | allow_plaintext_lan | allow_native_tcp,
@@ -63,6 +65,13 @@
                  (bad-relay (not (t1ca/t1-tls-ca-roughtime-relay-ok-p pol offlink-ip (timed/ROUGHTIME-PORT))))
                  (tcfg (ot/make-timeconfig 1 1700000000000 86400000 3600000 1000 100 nil))
                  (tb-r (ot/time-broker-init tcfg 1000000 1700000000000 1700000000000))
+                 (port (atls/acr-tls-sansio-port-v2))
+                 (self-ok (tls/tls-sans-io-port-self-test-p port))
+                 (live-ok (match tb-r
+                            ((res/Err _) nil)
+                            ((res/Ok tb0)
+                             (res/ok-p (t1ca/t1-tls-ca-boot-production
+                                         br e2 (res/None) (res/Some port) t nil tb0 relay-ip 1000)))))
                  (prod-nosys (match tb-r
                                ((res/Err _) nil)
                                ((res/Ok tb0)
@@ -70,12 +79,19 @@
                                          br e2 (res/None) (res/None) t nil tb0 relay-ip 1000)
                                   ((res/Err code) (equal code "ERR_NOSYS"))
                                   ((res/Ok _) nil)))))
+                 (bm-nosys (match tb-r
+                             ((res/Err _) nil)
+                             ((res/Ok tb0)
+                              (match (t1ca/t1-tls-ca-boot-production
+                                       br e2 (res/None) (res/Some port) nil nil tb0 relay-ip 1000)
+                                ((res/Err code) (equal code "ERR_NOSYS"))
+                                ((res/Ok _) nil)))))
                  (m (t1ca/t1-tls-ca-measure-metrics)))
-            (if (and env-ok relay-ok bad-relay prod-nosys
+            (if (and env-ok relay-ok bad-relay self-ok live-ok prod-nosys bm-nosys
                      (fx= (t1ca/t1tlscaqualmetrics-logical-static-bytes m) 174576)
                      (not (t1ca/t1tlscaqualmetrics-bare-metal-qualified m)))
               (progn
-                (print (cat "[UNAVAILABLE] embedded_net_t1_tls_ca: live TlsSansIoPortV2 provider absent (fail-closed ERR_NOSYS); static="
+                (print (cat "[PASS] embedded_net_t1_tls_ca: live acr_tls_sansio TlsSansIoPortV2 qualified; static="
                             (str (t1ca/t1tlscaqualmetrics-logical-static-bytes m))
                             " B <= 192 KiB gc="
                             (str (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes m))
@@ -85,7 +101,8 @@
               (progn
                 (print-err (cat "[FAIL] embedded_net_t1_tls_ca: env=" (str env-ok)
                                 " relay=" (str relay-ok) " bad=" (str bad-relay)
-                                " nosys=" (str prod-nosys)))
+                                " self=" (str self-ok) " live=" (str live-ok)
+                                " nosys=" (str prod-nosys) " bm=" (str bm-nosys)))
                 nil)))))))))
 
 ;; CLI entry point for T1-TLS-CA profile root.

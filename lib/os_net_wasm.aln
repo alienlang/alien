@@ -76,7 +76,34 @@
     os-net-wasm-live-abort os-net-wasm-live-settle
     os-net-wasm-live-poll os-net-wasm-live-recv os-net-wasm-live-close
     os-net-wasm-live-derive os-net-wasm-live-revoke os-net-wasm-live-drop
-    os-net-wasm-live-quarantine-latch)
+    os-net-wasm-live-quarantine-latch
+    ;; Wave anet-v3-4 V2 isolated TabFetchTable, no-preflight, ACAO/3xx & 4-exit custody (v3 §6.1)
+    WASM-V2-BRIDGE-BASE WASM-V2-MAX-INFLIGHT WASM-V2-MAX-RECEIPTS
+    WASM-V2-HDR-SINGLE-MAX WASM-V2-HDR-AGG-MAX
+    WASM-V2-EXIT-ADMISSION-FAIL WASM-V2-EXIT-PRE-BIND-CANCEL
+    WASM-V2-EXIT-CLOSE WASM-V2-EXIT-CLOSE-RETIRE
+    WASM-V2-RCPT-ACTIVE WASM-V2-RCPT-TIMED-OUT WASM-V2-RCPT-RETIRED WASM-V2-RCPT-CONSUMED
+    WasmV2Ticket make-wasmv2ticket wasmv2ticket-p
+    wasmv2ticket-bridge-id wasmv2ticket-auth-slot wasmv2ticket-auth-gen
+    wasmv2ticket-tab-slot wasmv2ticket-tab-gen wasmv2ticket-dispatch-id
+    wasmv2ticket-nav-hi28 wasmv2ticket-nav-lo28 wasmv2ticket-tab-origin
+    wasmv2ticket-target-url wasmv2ticket-method wasmv2ticket-state wasmv2ticket-exit-kind
+    WasmV2Table make-wasmv2table wasmv2table-p
+    wasmv2table-host-origin wasmv2table-allow-host-origin wasmv2table-ipc-prov-verified
+    wasmv2table-next-bridge-id wasmv2table-inflight wasmv2table-tickets
+    wasmv2table-tabs wasmv2table-did-hwm
+    os-net-wasm-v2-table-new os-net-wasm-v2-with-ipc-prov
+    WasmV2TabBinding make-wasmv2tabbinding wasmv2tabbinding-p
+    wasmv2tabbinding-auth-slot wasmv2tabbinding-auth-gen wasmv2tabbinding-tab-slot
+    wasmv2tabbinding-tab-gen wasmv2tabbinding-tab-origin wasmv2tabbinding-nav-hi28
+    wasmv2tabbinding-nav-lo28
+    os-net-wasm-v2-register-tab
+    os-net-wasm-v2-method-ok-p os-net-wasm-v2-hdr-safelist-ok-p
+    os-net-wasm-v2-nopreflight-ok-p os-net-wasm-v2-check-response
+    os-net-wasm-v2-admit os-net-wasm-v2-record-no-handle-final
+    os-net-wasm-v2-close-retire os-net-wasm-v2-poll-ticket
+    os-net-wasm-v2-ack-ticket os-net-wasm-v2-teardown-gen
+    os-net-wasm-v2-deliver-gen-prov)
 
   (import os_net_abi :as abi)
   (import os_access :as acc-fs)
@@ -85,6 +112,7 @@
   (import os_net_core :as core)
   (import os_net_access :as acc)
   (import os_net_url :as url)
+  (import browser.net_tab_access :as tacc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -1150,4 +1178,372 @@
   (def os-net-wasm-live-quarantine-latch ((ls WasmLiveState) (reason str)) -> WasmLiveState
     (let* ((ls1 (abort-all-bridges ls (map-keys (wasmlivestate-bridges ls))))
            (p1 (wp/os-net-wasm-port-quarantine-latch (wasmlivestate-port ls1) reason)))
-      (with-port ls1 p1))))
+      (with-port ls1 p1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Wave anet-v3-4 V2 Isolated TabFetchTable & Host-Bound Broker ABI (v3 §6.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Isolated V2 bridge-ID base, inflight/receipt caps, and WHATWG Fetch header caps.
+  (def WASM-V2-BRIDGE-BASE () -> i64 (wp/WASM-V2-HANDLE-BASE))
+  ;; Maximum active V2 in-flight tickets per host-bound table.
+  (def WASM-V2-MAX-INFLIGHT () -> i64 16)
+  ;; Maximum total retained V2 receipts (active + timed-out + retired awaiting ack).
+  (def WASM-V2-MAX-RECEIPTS () -> i64 64)
+  ;; WHATWG Fetch single safelisted header value byte cap.
+  (def WASM-V2-HDR-SINGLE-MAX () -> i64 128)
+  ;; WHATWG Fetch aggregate safelisted request-header value byte cap.
+  (def WASM-V2-HDR-AGG-MAX () -> i64 1024)
+  ;; Exit 1: admission failure (NoHandleFinal).
+  (def WASM-V2-EXIT-ADMISSION-FAIL () -> i64 1)
+  ;; Exit 2: pre-bind cancel (NoHandleFinal).
+  (def WASM-V2-EXIT-PRE-BIND-CANCEL () -> i64 2)
+  ;; Exit 3: legacy NetReqClose.
+  (def WASM-V2-EXIT-CLOSE () -> i64 3)
+  ;; Exit 4: NetReqCloseRetire.
+  (def WASM-V2-EXIT-CLOSE-RETIRE () -> i64 4)
+  ;; Receipt state 0: active in-flight.
+  (def WASM-V2-RCPT-ACTIVE () -> i64 0)
+  ;; Receipt state 1: non-consuming interim CloseTimedOut.
+  (def WASM-V2-RCPT-TIMED-OUT () -> i64 1)
+  ;; Receipt state 2: settled CloseRetired awaiting one-use ack.
+  (def WASM-V2-RCPT-RETIRED () -> i64 2)
+  ;; Receipt state 3: consumed (removed from table).
+  (def WASM-V2-RCPT-CONSUMED () -> i64 3)
+
+  ;; Host-authenticated tab registry entry binding (auth_slot, auth_gen, tab_slot, tab_gen,
+  ;; tab_origin, expected nav_token limbs) so untrusted admit calls cannot spoof origin or nav_token.
+  (struct WasmV2TabBinding
+    (auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
+    (tab-origin str) (nav-hi28 i64) (nav-lo28 i64))
+
+  ;; Host-bound V2 TabFetchTicket record keyed by (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id).
+  (struct WasmV2Ticket
+    (bridge-id i64) (auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
+    (dispatch-id i64) (nav-hi28 i64) (nav-lo28 i64) (tab-origin str) (target-url str)
+    (method str) (state i64) (exit-kind i64))
+
+  ;; Isolated V2 TabFetchTable (inaccessible from legacy raw Wasm exports) with host-authenticated
+  ;; tab registry and monotonic per-(auth_slot, tab_slot, tab_gen) dispatch_id high-water marks.
+  (struct WasmV2Table
+    (host-origin str) (allow-host-origin bool) (ipc-prov-verified bool)
+    (next-bridge-id i64) (inflight i64) (tickets (map str WasmV2Ticket))
+    (tabs (map str WasmV2TabBinding)) (did-hwm (map str i64)))
+
+  ;; Construct an isolated V2 TabFetchTable; BACKEND-BROWSER-LIVE stays gated until ipc-prov-verified=t.
+  (def os-net-wasm-v2-table-new ((host-origin str) (allow-host-origin bool)
+                                 (ipc-prov-verified bool)) -> WasmV2Table
+    (make-wasmv2table host-origin allow-host-origin ipc-prov-verified
+                      (WASM-V2-BRIDGE-BASE) 0 (map) (map) (map)))
+
+  ;; Update the real IPC + provenance readiness gate on a V2 TabFetchTable.
+  (def os-net-wasm-v2-with-ipc-prov ((tbl WasmV2Table) (ok bool)) -> WasmV2Table
+    (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                      ok (wasmv2table-next-bridge-id tbl) (wasmv2table-inflight tbl)
+                      (wasmv2table-tickets tbl) (wasmv2table-tabs tbl) (wasmv2table-did-hwm tbl)))
+
+  ;; Register or update a host-authenticated tab binding (origin, generations, nav_token limbs).
+  ;; Rejects rebinding an existing slot unless tab-gen strictly increases (ERR_EXIST on equal,
+  ;; ERR_STALE on lower), tearing down old-gen receipts and clearing old-gen did-hwm on upgrade.
+  (def os-net-wasm-v2-register-tab ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                    (tab-slot str) (tab-gen i64) (tab-origin str)
+                                    (nav-str str)) -> (res/Result WasmV2Table str)
+    (cond
+      ((or (equal auth-slot "") (equal tab-slot "") (fx<= auth-gen 0) (fx<= tab-gen 0)
+           (equal tab-origin ""))
+       (res/Err "ERR_ARG"))
+      (t
+       (let ((tabs0 (wasmv2table-tabs tbl)))
+         (cond
+           ((and (has tabs0 tab-slot)
+                 (fx= tab-gen (wasmv2tabbinding-tab-gen (get tabs0 tab-slot))))
+            (res/Err "ERR_EXIST"))
+           ((and (has tabs0 tab-slot)
+                 (fx< tab-gen (wasmv2tabbinding-tab-gen (get tabs0 tab-slot))))
+            (res/Err "ERR_STALE"))
+           (t
+            (match (wp/os-net-wasm-parse-nav-token-limbs nav-str)
+              ((res/Err e) (res/Err e))
+              ((res/Ok limbs)
+               (let* ((has-old (has tabs0 tab-slot))
+                      (tbl1 (if has-old
+                              (os-net-wasm-v2-teardown-gen
+                                tbl tab-slot (wasmv2tabbinding-tab-gen (get tabs0 tab-slot)))
+                              tbl))
+                      (hwm1 (if has-old
+                              (let ((old (get tabs0 tab-slot)))
+                                (del (wasmv2table-did-hwm tbl1)
+                                     (v2-hwm-key (wasmv2tabbinding-auth-slot old)
+                                                 tab-slot (wasmv2tabbinding-tab-gen old))))
+                              (wasmv2table-did-hwm tbl1)))
+                      (tb (make-wasmv2tabbinding auth-slot auth-gen tab-slot tab-gen
+                                                 tab-origin (car limbs) (cdr limbs)))
+                      (tabs1 (put (wasmv2table-tabs tbl1) tab-slot tb)))
+                 (res/Ok (make-wasmv2table (wasmv2table-host-origin tbl1)
+                                           (wasmv2table-allow-host-origin tbl1)
+                                           (wasmv2table-ipc-prov-verified tbl1)
+                                           (wasmv2table-next-bridge-id tbl1)
+                                           (wasmv2table-inflight tbl1)
+                                           (wasmv2table-tickets tbl1)
+                                           tabs1 hwm1)))))))))))
+
+  ;; Rebuild WasmV2Table with updated inflight count and ticket map.
+  (def- v2-tbl-with ((tbl WasmV2Table) (inf i64) (tm (map str WasmV2Ticket))) -> WasmV2Table
+    (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                      (wasmv2table-ipc-prov-verified tbl) (wasmv2table-next-bridge-id tbl)
+                      inf tm (wasmv2table-tabs tbl) (wasmv2table-did-hwm tbl)))
+
+  ;; Build monotonic dispatch_id high-water mark key per (auth_slot, tab_slot, tab_gen).
+  (def- v2-hwm-key ((as str) (ts str) (tg i64)) -> str
+    (cat as "#" ts "#" (str tg)))
+
+  ;; Build canonical owner-qualified receipt map key (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id).
+  (def- v2-rcpt-key ((as str) (ag i64) (ts str) (tg i64) (did i64)) -> str
+    (cat as "#" (str ag) "#" ts "#" (str tg) "#" (str did)))
+
+  ;; Trim leading and trailing ASCII OWS (space/tab) from s.
+  (def- trim-ows-hi ((s str) (lo i64) (hi i64)) -> str
+    (if (and (fx> hi lo) (or (fx= (byte s (fx- hi 1)) 32) (fx= (byte s (fx- hi 1)) 9)))
+      (trim-ows-hi s lo (fx- hi 1))
+      (sub s lo hi)))
+
+  ;; Trim leading ASCII OWS (space/tab) from s.
+  (def- trim-ows ((s str)) -> str
+    (trim-ows-lo s 0 (len s)))
+
+  ;; Loop helper trimming leading ASCII OWS.
+  (def- trim-ows-lo ((s str) (i i64) (n i64)) -> str
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (trim-ows-lo s (fx+ i 1) n)
+      (trim-ows-hi s i n)))
+
+  ;; True iff s omits WHATWG Fetch CORS-safelisted unsafe punctuation bytes.
+  (def- v2-safe-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx>= b 127) (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 58)
+                (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64) (fx= b 91) (fx= b 92)
+                (fx= b 93) (fx= b 123) (fx= b 125))
+          nil (v2-safe-bytes-loop s (fx+ i 1) n)))))
+
+  ;; True iff s uses strictly [0-9A-Za-z *,-.;=] for Accept-Language / Content-Language.
+  (def- v2-lang-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (fx= b 32) (fx= b 42) (fx= b 44) (fx= b 45) (fx= b 46) (fx= b 59) (fx= b 61))
+          (v2-lang-bytes-loop s (fx+ i 1) n) nil))))
+
+  ;; True iff method is strictly in the V2 browser-live no-preflight set {GET, HEAD, POST}.
+  (def os-net-wasm-v2-method-ok-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+
+  ;; True iff (name, val) passes the exact browser/cors.aln 4-header safelist (<= 128 B single).
+  (def os-net-wasm-v2-hdr-safelist-ok-p ((name str) (val str)) -> bool
+    (let* ((ln (bytes-ascii-downcase (trim-ows name))) (tv (trim-ows val)))
+      (cond
+        ((or (fx= (len ln) 0) (fx> (len tv) (WASM-V2-HDR-SINGLE-MAX))) nil)
+        ((equal ln "accept") (v2-safe-bytes-loop tv 0 (len tv)))
+        ((or (equal ln "accept-language") (equal ln "content-language")) (v2-lang-bytes-loop tv 0 (len tv)))
+        ((equal ln "content-type")
+         (and (v2-safe-bytes-loop tv 0 (len tv))
+              (let* ((semi (bytes-find-byte tv 0 59))
+                     (ess (bytes-ascii-downcase (trim-ows (if (fx< semi 0) tv (sub tv 0 semi))))))
+                (or (equal ess "application/x-www-form-urlencoded")
+                    (equal ess "multipart/form-data") (equal ess "text/plain")))))
+        (t nil))))
+
+  ;; Check every header against the 4-header safelist and enforce aggregate <= 1,024 B.
+  (def- v2-hdrs-nopreflight-loop ((hs (list (pair str str))) (agg i64)) -> bool
+    (if (null hs) (fx<= agg (WASM-V2-HDR-AGG-MAX))
+      (let* ((k (car (car hs))) (v (cdr (car hs))) (tv (trim-ows v)))
+        (if (not (os-net-wasm-v2-hdr-safelist-ok-p k v)) nil
+          (v2-hdrs-nopreflight-loop (cdr hs) (fx+ agg (len tv)))))))
+
+  ;; Actual-host_origin no-preflight predicate: {GET, HEAD, POST} + 4-header safelist + <= 1,024 B agg.
+  (def os-net-wasm-v2-nopreflight-ok-p ((method str) (headers (list (pair str str)))) -> bool
+    (and (os-net-wasm-v2-method-ok-p method) (v2-hdrs-nopreflight-loop headers 0)))
+
+  ;; Derive canonical HTTPS origin string ("https://host" or "https://host:port") from ParsedUrl.
+  (def- parsed-url-origin ((pu url/ParsedUrl)) -> str
+    (let ((h (url/parsedurl-host pu)) (pt (url/parsedurl-port pu)))
+      (if (fx= pt 443) (cat "https://" h) (cat "https://" h ":" (str pt)))))
+
+  ;; Fail-closed V2 response status (302 vs 304) and ACAO readability check (v3 Section 6.1).
+  (def os-net-wasm-v2-check-response ((status i64) (tab-origin str) (host-origin str)
+                                      (acao-exposed bool) (acao-val str)) -> (res/Result bool str)
+    (cond
+      ((or (fx= status 301) (fx= status 302) (fx= status 303) (fx= status 307) (fx= status 308))
+       (res/Err "fetch_rejected"))
+      ((and (fx>= status 300) (fx<= status 399)) (res/Err "ERR_PROTO"))
+      ((or (fx< status 100) (fx> status 599)) (res/Err "fetch_rejected"))
+      ((and (not (equal tab-origin host-origin))
+            (not (and acao-exposed (or (equal acao-val "*") (equal acao-val tab-origin)))))
+       (res/Err "ERR_PERM"))
+      (t (res/Ok t))))
+
+  ;; Admit a host-bound V2 TabFetchTicket with host-authenticated tab registry verification,
+  ;; monotonic per-(auth_slot, tab_slot, tab_gen) dispatch_id high-water mark (anti-replay),
+  ;; default-deny host_origin, separated no-preflight guard, and split-limb nav_token comparison.
+  (def os-net-wasm-v2-admit ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                             (tab-slot str) (tab-gen i64) (did-str str) (nav-str str)
+                             (tab-origin str) (raw-url str) (method str)
+                             (headers (list (pair str str))))
+      -> (res/Result (pair WasmV2Table WasmV2Ticket) str)
+    (cond
+      ((not (wasmv2table-ipc-prov-verified tbl)) (res/Err "ERR_NOSYS"))
+      ((or (equal auth-slot "") (equal tab-slot "") (fx<= auth-gen 0) (fx<= tab-gen 0)) (res/Err "ERR_ARG"))
+      ((or (fx>= (wasmv2table-inflight tbl) (WASM-V2-MAX-INFLIGHT))
+           (fx>= (length (map-keys (wasmv2table-tickets tbl))) (WASM-V2-MAX-RECEIPTS)))
+       (res/Err "ERR_LIMIT"))
+      (t
+       (match (wp/os-net-wasm-parse-u52-str did-str)
+         ((res/Err e) (res/Err e))
+         ((res/Ok did)
+          (match (wp/os-net-wasm-parse-nav-token-limbs nav-str)
+            ((res/Err e) (res/Err e))
+            ((res/Ok limbs)
+             (let ((tabs (wasmv2table-tabs tbl)))
+               (if (not (has tabs tab-slot))
+                 (res/Err "ERR_RIGHTS")
+                 (let* ((tb (get tabs tab-slot))
+                        (eff-torig (wasmv2tabbinding-tab-origin tb))
+                        (exp-hi (wasmv2tabbinding-nav-hi28 tb))
+                        (exp-lo (wasmv2tabbinding-nav-lo28 tb))
+                        (hk (v2-hwm-key auth-slot tab-slot tab-gen))
+                        (hwm (get-or (wasmv2table-did-hwm tbl) hk 0)))
+                   (cond
+                     ((or (not (equal auth-slot (wasmv2tabbinding-auth-slot tb)))
+                          (not (fx= auth-gen (wasmv2tabbinding-auth-gen tb)))
+                          (not (equal tab-origin eff-torig)))
+                      (res/Err "ERR_RIGHTS"))
+                     ((not (fx= tab-gen (wasmv2tabbinding-tab-gen tb)))
+                      (res/Err "ERR_STALE"))
+                     ((not (tacc/browser-tab-nav-token-limbs-ok (car limbs) (cdr limbs) exp-hi exp-lo))
+                      (res/Err "ERR_STALE"))
+                     ((fx<= did hwm) (res/Err "ERR_EXIST"))
+                     (t
+                      (match (os-net-wasm-live-b0-check raw-url)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pu)
+                         (let* ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did))
+                                (horig (wasmv2table-host-origin tbl))
+                                (same-host (equal (parsed-url-origin pu) horig)))
+                           (cond
+                             ((not (fx= (url/parsedurl-scheme-bit pu) 1)) (res/Err "ERR_RIGHTS"))
+                             ((has (wasmv2table-tickets tbl) rk) (res/Err "ERR_EXIST"))
+                             ((and same-host (not (wasmv2table-allow-host-origin tbl))) (res/Err "ERR_PERM"))
+                             ((and (not same-host) (not (os-net-wasm-v2-nopreflight-ok-p method headers))) (res/Err "ERR_ARG"))
+                             (t
+                              (let* ((bid (wasmv2table-next-bridge-id tbl))
+                                     (tkt (make-wasmv2ticket bid auth-slot auth-gen tab-slot tab-gen did
+                                                             (car limbs) (cdr limbs) eff-torig
+                                                             (url/parsedurl-canonical pu) method (WASM-V2-RCPT-ACTIVE) 0))
+                                     (tbl1 (make-wasmv2table horig (wasmv2table-allow-host-origin tbl) t
+                                                             (fx+ bid 1) (fx+ (wasmv2table-inflight tbl) 1)
+                                                             (put (wasmv2table-tickets tbl) rk tkt)
+                                                             tabs (put (wasmv2table-did-hwm tbl) hk did))))
+                                (res/Ok (cons tbl1 tkt))))))))))))))))))))
+
+  ;; Record Exit 1 (admission-fail) or Exit 2 (pre-bind-cancel) NoHandleFinal receipt.
+  ;; Rejects existing TIMED-OUT or RETIRED tickets with ERR_STATE.
+  (def os-net-wasm-v2-record-no-handle-final ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                              (tab-slot str) (tab-gen i64) (did i64)
+                                              (exit-kind i64)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((not (or (fx= exit-kind (WASM-V2-EXIT-ADMISSION-FAIL)) (fx= exit-kind (WASM-V2-EXIT-PRE-BIND-CANCEL))))
+         (res/Err "ERR_ARG"))
+        ((and (has tm rk)
+              (let ((st (wasmv2ticket-state (get tm rk))))
+                (or (fx= st (WASM-V2-RCPT-TIMED-OUT)) (fx= st (WASM-V2-RCPT-RETIRED)))))
+         (res/Err "ERR_STATE"))
+        ((and (not (has tm rk)) (fx>= (length (map-keys tm)) (WASM-V2-MAX-RECEIPTS))) (res/Err "ERR_LIMIT"))
+        (t
+         (let* ((was-act (and (has tm rk) (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-ACTIVE))))
+                (tkt (make-wasmv2ticket 0 auth-slot auth-gen tab-slot tab-gen did 0 0 "" "" "" (WASM-V2-RCPT-RETIRED) exit-kind))
+                (inf1 (if was-act (nonneg (fx- (wasmv2table-inflight tbl) 1)) (wasmv2table-inflight tbl))))
+           (res/Ok (v2-tbl-with tbl inf1 (put tm rk tkt))))))))
+
+  ;; Transition a V2 ticket through Exit 3 (CLOSE) or Exit 4 (CLOSE-RETIRE):
+  ;; timed-out=t yields non-consuming interim TIMED-OUT; timed-out=nil settles to RETIRED (idempotent).
+  (def os-net-wasm-v2-close-retire ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                    (tab-slot str) (tab-gen i64) (did i64)
+                                    (exit-kind i64) (timed-out bool)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((not (or (fx= exit-kind (WASM-V2-EXIT-CLOSE)) (fx= exit-kind (WASM-V2-EXIT-CLOSE-RETIRE)))) (res/Err "ERR_ARG"))
+        ((not (has tm rk)) (res/Err "ERR_STALE"))
+        (t
+         (let* ((cur (get tm rk)) (st (wasmv2ticket-state cur)))
+           (cond
+             ((and (fx= st (WASM-V2-RCPT-RETIRED)) (not timed-out)) (res/Ok tbl))
+             ((and (fx= st (WASM-V2-RCPT-RETIRED)) timed-out) (res/Err "ERR_STATE"))
+             (t
+              (let* ((nst (if timed-out (WASM-V2-RCPT-TIMED-OUT) (WASM-V2-RCPT-RETIRED)))
+                     (inf1 (if (and (not timed-out) (not (fx= st (WASM-V2-RCPT-RETIRED))))
+                             (nonneg (fx- (wasmv2table-inflight tbl) 1)) (wasmv2table-inflight tbl)))
+                     (tkt1 (make-wasmv2ticket (wasmv2ticket-bridge-id cur) auth-slot auth-gen tab-slot tab-gen did
+                                              (wasmv2ticket-nav-hi28 cur) (wasmv2ticket-nav-lo28 cur)
+                                              (wasmv2ticket-tab-origin cur) (wasmv2ticket-target-url cur)
+                                              (wasmv2ticket-method cur) nst exit-kind)))
+                (res/Ok (v2-tbl-with tbl inf1 (put tm rk tkt1)))))))))))
+
+  ;; Non-consuming poll of an owner-qualified V2 ticket receipt.
+  (def os-net-wasm-v2-poll-ticket ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                   (tab-slot str) (tab-gen i64) (did i64)) -> (res/Result WasmV2Ticket str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (if (has tm rk) (res/Ok (get tm rk)) (res/Err "ERR_STALE"))))
+
+  ;; One-use ack/consumption of a V2 receipt: succeeds ONLY in RETIRED (refuses ACTIVE & TIMED-OUT!).
+  (def os-net-wasm-v2-ack-ticket ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                  (tab-slot str) (tab-gen i64) (did i64)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((not (has tm rk)) (res/Err "ERR_STALE"))
+        ((not (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-RETIRED))) (res/Err "ERR_STATE"))
+        (t (res/Ok (v2-tbl-with tbl (wasmv2table-inflight tbl) (del tm rk)))))))
+
+  ;; Deterministically reclaim all V2 receipts for (tab-slot, tab-gen) on navigation teardown.
+  (def os-net-wasm-v2-teardown-gen ((tbl WasmV2Table) (tab-slot str) (tab-gen i64)) -> WasmV2Table
+    (let* ((tm (wasmv2table-tickets tbl))
+           (pr (map-fold (lambda ((acc (pair (map str WasmV2Ticket) i64)) (k str) (tkt WasmV2Ticket))
+                           -> (pair (map str WasmV2Ticket) i64)
+                           (if (and (equal (wasmv2ticket-tab-slot tkt) tab-slot)
+                                    (fx= (wasmv2ticket-tab-gen tkt) tab-gen))
+                             acc
+                             (cons (put (car acc) k tkt)
+                                   (if (not (fx= (wasmv2ticket-state tkt) (WASM-V2-RCPT-RETIRED)))
+                                     (fx+ (cdr acc) 1) (cdr acc)))))
+                         (cons (map) 0) tm)))
+      (v2-tbl-with tbl (cdr pr) (car pr))))
+
+  ;; Single-commit-owner delivery gate: validates ACTIVE ticket + ACAO/3xx status, invokes commit-fn,
+  ;; and atomically moves the ticket ACTIVE -> RETIRED (rejecting any second delivery with ERR_STATE).
+  (def os-net-wasm-v2-deliver-gen-prov ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                        (tab-slot str) (tab-gen i64) (did i64) (status i64)
+                                        (acao-exposed bool) (acao-val str)
+                                        (commit-fn (fn (WasmV2Ticket) (res/Result bool str))))
+      -> (res/Result WasmV2Table str)
+    (match (os-net-wasm-v2-poll-ticket tbl auth-slot auth-gen tab-slot tab-gen did)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tkt)
+       (if (not (fx= (wasmv2ticket-state tkt) (WASM-V2-RCPT-ACTIVE)))
+         (res/Err "ERR_STATE")
+         (match (os-net-wasm-v2-check-response
+                  status (wasmv2ticket-tab-origin tkt) (wasmv2table-host-origin tbl) acao-exposed acao-val)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (commit-fn tkt)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (let* ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did))
+                      (tkt1 (make-wasmv2ticket
+                              (wasmv2ticket-bridge-id tkt) auth-slot auth-gen tab-slot tab-gen did
+                              (wasmv2ticket-nav-hi28 tkt) (wasmv2ticket-nav-lo28 tkt)
+                              (wasmv2ticket-tab-origin tkt) (wasmv2ticket-target-url tkt)
+                              (wasmv2ticket-method tkt) (WASM-V2-RCPT-RETIRED)
+                              (WASM-V2-EXIT-CLOSE-RETIRE)))
+                      (inf1 (nonneg (fx- (wasmv2table-inflight tbl) 1))))
+                 (res/Ok (v2-tbl-with tbl inf1 (put (wasmv2table-tickets tbl) rk tkt1)))))))))))))
