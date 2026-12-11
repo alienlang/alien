@@ -1344,7 +1344,7 @@
     (let* ((blk (xa-air-v-blk-at blocks i))
            (bname (xa-air-blk-name blk))
            (battrs (xa-air-blk-attrs blk))
-           (cold-p (xa-air-v-has-attr-p battrs "cold"))
+           (cold-p (or (xa-air-v-has-attr-p battrs "cold") (xa-air-v-has-attr-p battrs "pwf-cold")))
            (handler-p (xa-air-v-has-attr-p battrs "handler"))
            (params (vec-ref bpvids i))
            (insts (xa-air-blk-insts blk))
