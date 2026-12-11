@@ -4342,8 +4342,8 @@ def xa_a64md_crc_fold_reg(acc, src, dst, kv):
     __th_4 = cons([sym("v-eor"), dst, dst, 4], __th_3)
     return cons([sym("v-eor"), dst, dst, 7], __th_4)
 
-# Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-# 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+# Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+# 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 # local
 def xa_a64md_crc32_ieee_ir(lbl):
     a0 = (
@@ -4370,18 +4370,24 @@ def xa_a64md_crc32_ieee_ir(lbl):
                                                                                         lambda __th_11:
                                                                                             (
                                                                                                 lambda __th_12:
-                                                                                                    cons([sym("bcond"), "lo", ".La_crc_f4"], __th_12)
-                                                                                            )(cons([sym("cmp-i"), 2, 64], __th_11))
-                                                                                    )(cons([sym("sub-i"), 2, 2, 64], __th_10))
-                                                                            )(cons([sym("add-i"), 1, 1, 64], __th_9))
-                                                                    )(cons([sym("v-eor"), 0, 0, 4], __th_8))
-                                                            )(cons([sym("fmov-dx"), 4, 0], __th_7))
-                                                    )(cons([sym("ubfm"), 0, 0, 0, 31], __th_6))
-                                            )(cons([sym("mvn-r"), 0, 0], __th_5))
-                                    )(cons([sym("ldr-q"), 3, 1, 48], __th_4))
-                            )(cons([sym("ldr-q"), 2, 1, 32], __th_3))
-                    )(cons([sym("ldr-q"), 1, 1, 16], __th_2))
-            )(cons([sym("ldr-q"), 0, 1, 0], __th_1))
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    cons([sym("bcond"), "lo", ".La_crc_f4"], __th_14)
+                                                                                                            )(cons([sym("cmp-i"), 2, 64], __th_13))
+                                                                                                    )(cons([sym("sub-i"), 2, 2, 64], __th_12))
+                                                                                            )(cons([sym("add-i"), 1, 1, 64], __th_11))
+                                                                                    )(cons([sym("v-eor"), 0, 0, 4], __th_10))
+                                                                            )(cons([sym("fmov-dx"), 4, 0], __th_9))
+                                                                    )(cons([sym("ubfm"), 0, 0, 0, 31], __th_8))
+                                                            )(cons([sym("mvn-r"), 0, 0], __th_7))
+                                                    )(cons([sym("ldr-q"), 3, 1, 48], __th_6))
+                                            )(cons([sym("ldr-q"), 2, 1, 32], __th_5))
+                                    )(cons([sym("ldr-q"), 1, 1, 16], __th_4))
+                            )(cons([sym("ldr-q"), 0, 1, 0], __th_3))
+                    )(cons([sym("bcond"), "lo", ".La_crc_short"], __th_2))
+            )(cons([sym("cmp-i"), 2, 64], __th_1))
     )([[sym("lbl"), lbl]])
     a1 = cons([sym("lbl"), ".La_crc_lp64"], xa_a64md_load_q(a0, 5, 5708721108, 7631803798))
     a2 = xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48)
@@ -4402,6 +4408,31 @@ def xa_a64md_crc32_ieee_ir(lbl):
             )(cons([sym("add-i"), 1, 1, 64], __th_1))
     )(a2), 6, 6259578832, 3433693342)
     a4 = xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+    a4s = xa_a64md_load_q((
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (lambda __th_9: cons([sym("sub-i"), 2, 2, 16], __th_9))(cons([sym("add-i"), 1, 1, 16], __th_8))
+                                                            )(cons([sym("v-eor"), 3, 3, 4], __th_7))
+                                                    )(cons([sym("fmov-dx"), 4, 0], __th_6))
+                                            )(cons([sym("ubfm"), 0, 0, 0, 31], __th_5))
+                                    )(cons([sym("mvn-r"), 0, 0], __th_4))
+                            )(cons([sym("ldr-q"), 3, 1, 0], __th_3))
+                    )(cons([sym("lbl"), ".La_crc_short"], __th_2))
+            )(cons([sym("b"), ".La_crc_lp16"], __th_1))
+    )(a4), 6, 6259578832, 3433693342)
     a5 = (
         lambda __th_1:
             (
@@ -4450,7 +4481,7 @@ def xa_a64md_crc32_ieee_ir(lbl):
                             )(cons([sym("v-pmull"), 4, 3, 6], __th_3))
                     )(cons([sym("bcond"), "lo", ".La_crc_red"], __th_2))
             )(cons([sym("cmp-i"), 2, 16], __th_1))
-    )(cons([sym("lbl"), ".La_crc_lp16"], a4))
+    )(cons([sym("lbl"), ".La_crc_lp16"], a4s))
     a6 = xa_a64md_load_q(xa_a64md_load_q(a5, 5, 5969371428, 0), 19, 4294967295, 0)
     a7 = (
         lambda __th_1:

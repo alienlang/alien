@@ -615,6 +615,8 @@ func xaBeA64RtDataGlobalsBaseCore() any {
 		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_rl_stdin_poison"},
 		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_media_hw_flags"},
+		[]any{alSym("u64"), 0},
 		[]any{alSym("lbl"), "rt_proc_tab"},
 		[]any{alSym("zeros"), 2048},
 		[]any{alSym("lbl"), "rt_mmap_tab"},

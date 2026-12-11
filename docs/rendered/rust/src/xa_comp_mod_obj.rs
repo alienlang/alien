@@ -2613,7 +2613,7 @@ pub fn xa_obj_modmap_name(lib_pfx: Val, hdr_path: Val) -> Val {
 }
 
 /// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val) -> Val {
     xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
 }
@@ -2917,7 +2917,7 @@ pub fn xa_obj_wasm_nosimd_check_cli() -> Val {
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, nursery_bytes: Val, check_p: Val, shk: Val) -> Val {
     let isa = xa_tgt_isa(td);
     if (isa == "x86-64") {
@@ -2946,19 +2946,19 @@ pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, s
 
 /// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 /// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val) -> Val {
     xa_compile_air_obj_opts_ir(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, None)
 }
 
 /// Materialize and verify user AIR before dispatching to the checked native object backend.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_opts_ir(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val, check_p: Val) -> Val {
     xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p, None)
 }
 
 /// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_opts_ir_fpc(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, modmap_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, nursery_bytes: Val, allow_stash: Val, check_p: Val, fp_contract: Val) -> Val {
     let td = (if stringp(tgt_desc) { xa_tgt_lookup(tgt_desc) } else { tgt_desc });
     let _tchk = if td.is_none() {
@@ -3005,7 +3005,7 @@ pub fn xa_compile_air_obj_opts_ir_fpc(forms: Val, tgt_desc: Val, out_obj_path: V
 }
 
 /// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj(forms: Val, tgt_desc: Val, out_obj_path: Val, lib_p: Val, lib_pfx: Val, hdr_path: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val) -> Val {
     xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode, 4194304)
 }

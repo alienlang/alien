@@ -6066,7 +6066,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         }
                         case int64_t{17}:
                         {
-                          return al_equal(lbl, "rt_main_stk_limit");
+                          return (al_equal(lbl, "rt_main_stk_limit") || al_equal(lbl, "rt_media_hw_flags"));
                         }
                         case int64_t{19}:
                         {

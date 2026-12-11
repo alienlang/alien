@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -45,7 +45,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alApply(fn any, args any) any { _ = args; return fn }
 
 // Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
-// 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+// and 8 KiB native slicing-by-8 IEEE CRC-32 table.
 func xaAirRtW1fData() any {
 	return []any{
 		[]any{alSym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"},
@@ -61,7 +61,6 @@ func xaAirRtW1fData() any {
 			"string",
 			"adler32-combine: len2 must be non-negative",
 		},
-		[]any{alSym("data"), "rt_d_w1f_media_hw_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
 		[]any{alSym("data"), "rt_d_w1f_crc32c_tab", "raw", xaAirRtW1fCrcTableBytes()},
 		[]any{alSym("data"), "rt_d_w1f_crc32_ieee_t0", "raw", xaAirRtW1fCrcIeeeT0Bytes()},
 		[]any{alSym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xaAirRtW1fCrcIeeeS8Bytes()},
@@ -1843,7 +1842,7 @@ func xaAirRtW1fMediaHwProbeRoutine() any {
 	}
 }
 
-// Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+// Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64.
 func xaAirRtW1fCrc32IeeeHwRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -1852,6 +1851,7 @@ func xaAirRtW1fCrc32IeeeHwRoutine() any {
 			[]any{alSym("seed"), alSym("i64")},
 			[]any{alSym("base"), alSym("i64")},
 			[]any{alSym("len"), alSym("i64")},
+			[]any{alSym("mode"), alSym("i64")},
 		},
 		alSym("->"),
 		[]any{alSym("i64")},
@@ -1891,7 +1891,8 @@ func xaAirRtW1fAdler32HwRoutine() any {
 }
 
 // Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
-// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+// (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
 // rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 func xaAirRtW1fMediaHwFlagsRoutine() any {
 	return []any{
@@ -1907,7 +1908,30 @@ func xaAirRtW1fMediaHwFlagsRoutine() any {
 			[]any{alSym("windows"), []any{alSym("ret"), 1}},
 			[]any{
 				alSym("apple"),
-				[]any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 7, 1}},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("p"),
+							alSym("ptr"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_media_hw_flags"}},
+						},
+						[]any{alSym("f"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("p"), 0}},
+					},
+					[]any{alSym("if"), []any{alSym("!="), alSym("f"), 0}, []any{alSym("ret"), alSym("f")}},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("v"),
+								alSym("i64"),
+								[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 7, 1},
+							},
+						},
+						[]any{alSym("store-rel"), alSym("i64"), alSym("p"), 0, alSym("v")},
+						[]any{alSym("ret"), alSym("v")},
+					},
+				},
 			},
 			[]any{
 				alSym("portable"),
@@ -1917,12 +1941,9 @@ func xaAirRtW1fMediaHwFlagsRoutine() any {
 						[]any{
 							alSym("p"),
 							alSym("ptr"),
-							[]any{
-								alSym("i64->ptr"),
-								[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_w1f_media_hw_flags"}},
-							},
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_media_hw_flags"}},
 						},
-						[]any{alSym("f"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("p"), 0}},
+						[]any{alSym("f"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("p"), 0}},
 					},
 					[]any{alSym("if"), []any{alSym("!="), alSym("f"), 0}, []any{alSym("ret"), alSym("f")}},
 					[]any{
@@ -1943,7 +1964,7 @@ func xaAirRtW1fMediaHwFlagsRoutine() any {
 								},
 							},
 						},
-						[]any{alSym("store"), alSym("i64"), alSym("p"), 0, alSym("v")},
+						[]any{alSym("store-rel"), alSym("i64"), alSym("p"), 0, alSym("v")},
 						[]any{alSym("ret"), alSym("v")},
 					},
 				},
@@ -2391,8 +2412,76 @@ func xaAirRtW1fCrc32IeeeSwRoutine() any {
 	}
 }
 
-// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
-// multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+// Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+// handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+func xaAirRtW1fCrc32IeeeRawSlowRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_crc32_ieee_raw_slow",
+		[]any{
+			[]any{alSym("seed"), alSym("i64")},
+			[]any{alSym("base"), alSym("i64")},
+			[]any{alSym("len"), alSym("i64")},
+			[]any{alSym("f"), alSym("i64")},
+		},
+		alSym("->"),
+		[]any{alSym("i64")},
+		[]any{alSym("attrs"), alSym("noguard"), alSym("noinline")},
+		[]any{
+			alSym("if"),
+			[]any{alSym("=="), alSym("f"), 0},
+			[]any{alSym("set!"), alSym("f"), []any{alSym("call"), "rt_w1f_media_hw_flags"}},
+		},
+		[]any{
+			alSym("if"),
+			[]any{alSym("=="), []any{alSym("and"), alSym("f"), 10}, 10},
+			[]any{
+				alSym("tailcall"),
+				"rt_crc32_ieee_hw",
+				[]any{alSym("and"), alSym("seed"), 4294967295},
+				alSym("base"),
+				alSym("len"),
+				alSym("f"),
+			},
+		},
+		[]any{
+			alSym("if"),
+			[]any{alSym("!="), []any{alSym("and"), alSym("f"), 2}, 0},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("n16"), alSym("i64"), []any{alSym("and"), alSym("len"), -16}},
+					[]any{
+						alSym("crc"),
+						alSym("i64"),
+						[]any{
+							alSym("call"),
+							"rt_crc32_ieee_hw",
+							[]any{alSym("and"), alSym("seed"), 4294967295},
+							alSym("base"),
+							alSym("n16"),
+							alSym("f"),
+						},
+					},
+					[]any{alSym("rem"), alSym("i64"), []any{alSym("-"), alSym("len"), alSym("n16")}},
+				},
+				[]any{alSym("if"), []any{alSym("=="), alSym("rem"), 0}, []any{alSym("ret"), alSym("crc")}},
+				[]any{
+					alSym("tailcall"),
+					"rt_crc32_ieee_sw",
+					alSym("crc"),
+					[]any{alSym("+"), alSym("base"), alSym("n16")},
+					alSym("rem"),
+				},
+			},
+		},
+		[]any{alSym("tailcall"), "rt_crc32_ieee_sw", alSym("seed"), alSym("base"), alSym("len")},
+	}
+}
+
+// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+// Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+// PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
 func xaAirRtW1fCrc32IeeeRawRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -2419,43 +2508,75 @@ func xaAirRtW1fCrc32IeeeRawRoutine() any {
 				alSym("portable"),
 				[]any{
 					alSym("if"),
-					[]any{alSym("<"), alSym("len"), 64},
+					[]any{alSym("<"), alSym("len"), 16},
 					[]any{alSym("tailcall"), "rt_crc32_ieee_sw", alSym("seed"), alSym("base"), alSym("len")},
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("f"), alSym("i64"), []any{alSym("call"), "rt_w1f_media_hw_flags"}}},
 					[]any{
-						alSym("if"),
-						[]any{alSym("!="), []any{alSym("and"), alSym("f"), 2}, 0},
 						[]any{
-							alSym("let*"),
+							alSym("f"),
+							alSym("i64"),
 							[]any{
-								[]any{alSym("n16"), alSym("i64"), []any{alSym("and"), alSym("len"), -16}},
-								[]any{
-									alSym("crc"),
-									alSym("i64"),
-									[]any{
-										alSym("call"),
-										"rt_crc32_ieee_hw",
-										[]any{alSym("and"), alSym("seed"), 4294967295},
-										alSym("base"),
-										alSym("n16"),
-									},
-								},
-								[]any{alSym("rem"), alSym("i64"), []any{alSym("-"), alSym("len"), alSym("n16")}},
-							},
-							[]any{alSym("if"), []any{alSym("=="), alSym("rem"), 0}, []any{alSym("ret"), alSym("crc")}},
-							[]any{
-								alSym("tailcall"),
-								"rt_crc32_ieee_sw",
-								alSym("crc"),
-								[]any{alSym("+"), alSym("base"), alSym("n16")},
-								alSym("rem"),
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_media_hw_flags"}},
+								0,
 							},
 						},
 					},
-					[]any{alSym("tailcall"), "rt_crc32_ieee_sw", alSym("seed"), alSym("base"), alSym("len")},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("and"), alSym("f"), 10}, 10},
+						[]any{
+							alSym("tailcall"),
+							"rt_crc32_ieee_hw",
+							[]any{alSym("and"), alSym("seed"), 4294967295},
+							alSym("base"),
+							alSym("len"),
+							alSym("f"),
+						},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_crc32_ieee_raw_slow",
+						alSym("seed"),
+						alSym("base"),
+						alSym("len"),
+						alSym("f"),
+					},
+				},
+			},
+		},
+	}
+}
+
+// Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill).
+func xaAirRtW1fCrc32IeeeSbRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_w1f_crc32_ieee_sb",
+		[]any{
+			[]any{alSym("seed"), alSym("i64")},
+			[]any{alSym("base"), alSym("i64")},
+			[]any{alSym("blen"), alSym("i64")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{alSym("attrs"), alSym("noguard"), alSym("noinline")},
+		[]any{
+			alSym("call-void"),
+			"rt_w1d_sb_charge",
+			[]any{alSym("+"), 1, []any{alSym("shr"), alSym("blen"), 6}},
+		},
+		[]any{
+			alSym("ret"),
+			[]any{
+				alSym("fix-word"),
+				[]any{
+					alSym("shl"),
+					[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("base"), alSym("blen")},
+					3,
 				},
 			},
 		},
@@ -2507,10 +2628,21 @@ func xaAirRtW1fCrc32IeeeU8VecRoutine() any {
 				[]any{
 					alSym("if"),
 					[]any{
-						alSym("or"),
-						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("seed_v")}, 7}, 0},
-						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("off_v")}, 7}, 0},
-						[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("len_v")}, 7}, 0},
+						alSym("!="),
+						[]any{
+							alSym("and"),
+							[]any{
+								alSym("or"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("val->i64"), alSym("seed_v")},
+									[]any{alSym("val->i64"), alSym("off_v")},
+								},
+								[]any{alSym("val->i64"), alSym("len_v")},
+							},
+							7,
+						},
+						0,
 					},
 					[]any{
 						alSym("progn"),
@@ -2542,8 +2674,7 @@ func xaAirRtW1fCrc32IeeeU8VecRoutine() any {
 						alSym("if"),
 						[]any{
 							alSym("or"),
-							[]any{alSym("<"), alSym("off"), 0},
-							[]any{alSym("<"), alSym("blen"), 0},
+							[]any{alSym("<"), []any{alSym("or"), alSym("off"), alSym("blen")}, 0},
 							[]any{alSym("u>"), []any{alSym("+"), alSym("off"), alSym("blen")}, alSym("vlen")},
 						},
 						[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
@@ -2557,34 +2688,30 @@ func xaAirRtW1fCrc32IeeeU8VecRoutine() any {
 						},
 					},
 					[]any{
-						alSym("if"),
-						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-						[]any{
-							alSym("call-void"),
-							"rt_w1d_sb_charge",
-							[]any{alSym("+"), 1, []any{alSym("shr"), alSym("blen"), 6}},
-						},
-					},
-					[]any{
-						alSym("let*"),
+						alSym("let"),
 						[]any{
 							[]any{
 								alSym("base"),
 								alSym("i64"),
-								[]any{
-									alSym("+"),
-									[]any{alSym("-"), []any{alSym("val->i64"), alSym("buf_v")}, 5},
-									16,
-									alSym("off"),
-								},
-							},
-							[]any{
-								alSym("crc"),
-								alSym("i64"),
-								[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("base"), alSym("blen")},
+								[]any{alSym("+"), []any{alSym("-"), alSym("bw"), 5}, 16, alSym("off")},
 							},
 						},
-						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("crc"), 3}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+							[]any{alSym("tailcall"), "rt_w1f_crc32_ieee_sb", alSym("seed"), alSym("base"), alSym("blen")},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("fix-word"),
+								[]any{
+									alSym("shl"),
+									[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("base"), alSym("blen")},
+									3,
+								},
+							},
+						},
 					},
 				},
 			},
@@ -2621,10 +2748,21 @@ func xaAirRtW1fCrc32IeeeStrRoutine() any {
 			[]any{
 				alSym("if"),
 				[]any{
-					alSym("or"),
-					[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("seed_v")}, 7}, 0},
-					[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("off_v")}, 7}, 0},
-					[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("len_v")}, 7}, 0},
+					alSym("!="),
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("or"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("val->i64"), alSym("seed_v")},
+								[]any{alSym("val->i64"), alSym("off_v")},
+							},
+							[]any{alSym("val->i64"), alSym("len_v")},
+						},
+						7,
+					},
+					0,
 				},
 				[]any{
 					alSym("progn"),
@@ -2657,8 +2795,7 @@ func xaAirRtW1fCrc32IeeeStrRoutine() any {
 					alSym("if"),
 					[]any{
 						alSym("or"),
-						[]any{alSym("<"), alSym("off"), 0},
-						[]any{alSym("<"), alSym("blen"), 0},
+						[]any{alSym("<"), []any{alSym("or"), alSym("off"), alSym("blen")}, 0},
 						[]any{alSym("u>"), []any{alSym("+"), alSym("off"), alSym("blen")}, alSym("slen")},
 					},
 					[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
@@ -2672,34 +2809,30 @@ func xaAirRtW1fCrc32IeeeStrRoutine() any {
 					},
 				},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-					[]any{
-						alSym("call-void"),
-						"rt_w1d_sb_charge",
-						[]any{alSym("+"), 1, []any{alSym("shr"), alSym("blen"), 6}},
-					},
-				},
-				[]any{
-					alSym("let*"),
+					alSym("let"),
 					[]any{
 						[]any{
 							alSym("base"),
 							alSym("i64"),
-							[]any{
-								alSym("+"),
-								[]any{alSym("-"), []any{alSym("val->i64"), alSym("s_v")}, 2},
-								16,
-								alSym("off"),
-							},
-						},
-						[]any{
-							alSym("crc"),
-							alSym("i64"),
-							[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("base"), alSym("blen")},
+							[]any{alSym("+"), []any{alSym("-"), alSym("sw"), 2}, 16, alSym("off")},
 						},
 					},
-					[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("crc"), 3}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+						[]any{alSym("tailcall"), "rt_w1f_crc32_ieee_sb", alSym("seed"), alSym("base"), alSym("blen")},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("fix-word"),
+							[]any{
+								alSym("shl"),
+								[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("base"), alSym("blen")},
+								3,
+							},
+						},
+					},
 				},
 			},
 		},
@@ -10264,7 +10397,9 @@ func xaAirRtW1fRoutines() any {
 			xaAirRtW1fAdler32HwRoutine(),
 			xaAirRtW1fMediaHwFlagsRoutine(),
 			xaAirRtW1fCrc32IeeeSwRoutine(),
+			xaAirRtW1fCrc32IeeeRawSlowRoutine(),
 			xaAirRtW1fCrc32IeeeRawRoutine(),
+			xaAirRtW1fCrc32IeeeSbRoutine(),
 			xaAirRtW1fCrc32IeeeU8VecRoutine(),
 			xaAirRtW1fCrc32IeeeStrRoutine(),
 			xaAirRtW1fAdler32SwRoutine(),

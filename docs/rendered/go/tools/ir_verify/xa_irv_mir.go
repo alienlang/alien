@@ -726,7 +726,8 @@ func xavAmirRtDataGlobalP(lbl string, c3 int64) bool {
 			alEqual(lbl, "rt_msg_slab_lock") ||
 			alEqual(lbl, "rt_msg_slab_head") ||
 			alEqual(lbl, "rt_msg_slab_cnt") ||
-			alEqual(lbl, "rt_mmap_tab"))
+			alEqual(lbl, "rt_mmap_tab") ||
+			alEqual(lbl, "rt_media_hw_flags"))
 	case 110:
 		return (alEqual(lbl, "rt_node_id") ||
 			alEqual(lbl, "rt_next_local_id") ||

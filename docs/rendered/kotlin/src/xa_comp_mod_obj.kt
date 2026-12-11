@@ -2612,7 +2612,7 @@ fun xaObjModmapName(libPfx: Any?, hdrPath: Any?): Any? {
 }
 
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObjOpts(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?, libPfx: Any?, hdrPath: Any?, modmapPath: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, nurseryBytes: Any?): Any? {
     return xaCompileAirObjOptsStash(
         forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk,
@@ -2929,7 +2929,7 @@ fun xaObjWasmNosimdCheckCli(): Any? {
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, nurseryBytes: Any?, checkP: Any?, shk: Any?): Any? {
     val isa = xaTgtIsa(td)
     when {
@@ -2991,7 +2991,7 @@ fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk
 
 // `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 // evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObjOptsStash(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?, libPfx: Any?, hdrPath: Any?, modmapPath: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, nurseryBytes: Any?, allowStash: Any?): Any? {
     return xaCompileAirObjOptsIr(
         forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk,
@@ -3000,7 +3000,7 @@ fun xaCompileAirObjOptsStash(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP:
 }
 
 // Materialize and verify user AIR before dispatching to the checked native object backend.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObjOptsIr(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?, libPfx: Any?, hdrPath: Any?, modmapPath: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, nurseryBytes: Any?, allowStash: Any?, checkP: Any?): Any? {
     return xaCompileAirObjOptsIrFpc(
         forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk,
@@ -3009,7 +3009,7 @@ fun xaCompileAirObjOptsIr(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: An
 }
 
 // `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObjOptsIrFpc(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?, libPfx: Any?, hdrPath: Any?, modmapPath: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?, nurseryBytes: Any?, allowStash: Any?, checkP: Any?, fpContract: Any?): Any? {
     val td = if (stringp(tgtDesc)) xaTgtLookup(tgtDesc) else tgtDesc
     val _tchk = if (td == null) error("Target error: unknown target: " + tgtDesc.toString()) else true
@@ -3043,7 +3043,7 @@ fun xaCompileAirObjOptsIrFpc(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP:
 }
 
 // End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObj(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP: Any?, libPfx: Any?, hdrPath: Any?, minos: Any?, sdk: Any?, capsStr: Any?, shk: Any?, o2: Any?, contracts: Any?, tcMode: Any?): Any? {
     return xaCompileAirObjOpts(
         forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk,

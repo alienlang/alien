@@ -5501,7 +5501,7 @@ func xaBeWasmWasiImports(wasi any) any {
 
 // Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 // Lowering marks modules with validated extern-c imports privileged for FFI.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any) any {
 	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
 	check := xaAirVerifyModOpts(lmod, ffiPrivP)
@@ -5714,7 +5714,7 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 }
 
 // Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	return xaBeWasmCompileModOpts(
 		cmod,

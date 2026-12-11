@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3776,8 +3776,9 @@ function xaMdVex(acc, mmmmm, w, l, vvvv, opc, reg, rm, imm) {
 }
 
 /**
- * Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
- * `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+ * Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+ * bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+ * `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
  */
 // local
 function xaRtMediaProbeX64Ir() {
@@ -3828,8 +3829,13 @@ function xaRtMediaProbeX64Ir() {
       cmpRi(0n, 49n),
       jcc("e", 9n),
       cmpRi(0n, 50n),
+      jcc("e", 10n),
+      cmpRi(0n, 51n),
       jcc("ne", 1n),
-      movRi(6n, -5n),
+      movRi(6n, -17n),
+      jmp(4n),
+      label(10n),
+      movRi(6n, -21n),
       jmp(4n),
       label(9n),
       addRi(4n, 24n),
@@ -3874,86 +3880,15 @@ function xaRtMediaProbeX64Ir() {
       testRi(3n, 32n),
       jcc("e", 8n),
       orRi(8n, 4n),
+      testRi(1n, 1024n),
+      jcc("e", 8n),
+      testRi(8n, 2n),
+      jcc("e", 8n),
+      orRi(8n, 16n),
       label(8n),
       andRr(8n, 6n),
       pop(3n),
       movRr(0n, 8n),
-      ret()
-    )
-  );
-}
-
-/** Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`. */
-// local
-function xaMdCrcFoldMem(acc, reg, keyreg, off) {
-  const a0 = xaAsm(acc, movdqaXx(4n, reg));
-  const a1 = xaMdPclmul(xaMdPclmul(a0, reg, keyreg, 0n), 4n, keyreg, 17n);
-  return xaAsm(a1, movdquXm(7n, 6n, off), pxorXx(reg, 4n), pxorXx(reg, 7n));
-}
-
-/** Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`). */
-// local
-function xaMdCrcFoldReg(acc, src, dst, keyreg) {
-  const a0 = xaAsm(acc, movdqaXx(4n, src));
-  const a1 = xaMdPclmul(xaMdPclmul(a0, src, keyreg, 0n), 4n, keyreg, 17n);
-  return xaAsm(a1, pxorXx(dst, src), pxorXx(dst, 4n));
-}
-
-/**
- * Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
- * 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
- */
-// local
-function xaRtCrc32IeeeX64Ir() {
-  const a0 = xaAsm(
-    null,
-    label("rt_crc32_ieee_hw"),
-    subRi(4n, 24n),
-    movdquXm(0n, 6n, 0n),
-    movdquXm(1n, 6n, 16n),
-    movdquXm(2n, 6n, 32n),
-    movdquXm(3n, 6n, 48n),
-    movRr32(0n, 7n),
-    movRi(1n, 4294967295n),
-    xorRr(0n, 1n),
-    movqXr(4n, 0n),
-    pxorXx(0n, 4n),
-    addRi(6n, 64n),
-    subRi(2n, 64n),
-    cmpRi(2n, 64n),
-    jcc("b", 2n)
-  );
-  const a1 = xaAsm(xaMdLoadXmm128(a0, 5n, 0n, 0n, [1413753812n, 1n, 3336836502n, 1n]), label(1n));
-  const a2 = xaMdCrcFoldMem(xaMdCrcFoldMem(xaMdCrcFoldMem(xaMdCrcFoldMem(a1, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
-  const a3 = xaMdLoadXmm128(xaAsm(a2, addRi(6n, 64n), subRi(2n, 64n), cmpRi(2n, 64n), jcc("ae", 1n), label(2n)), 6n, 0n, 0n, [1964611536n, 1n, 3433693342n, 0n]);
-  const a4 = xaMdCrcFoldReg(xaMdCrcFoldReg(xaMdCrcFoldReg(a3, 0n, 1n, 6n), 1n, 2n, 6n), 2n, 3n, 6n);
-  const a5 = xaAsm(
-    xaMdCrcFoldMem(xaAsm(a4, label(3n), cmpRi(2n, 16n), jcc("b", 4n)), 3n, 6n, 0n),
-    addRi(6n, 16n),
-    subRi(2n, 16n),
-    jmp(3n),
-    label(4n)
-  );
-  const a6 = xaAsm(
-    xaMdPclmul(xaMdSseShift(xaAsm(a5, movdqaXx(4n, 3n)), 115n, 3n, 4n, 8n), 3n, 6n, 16n),
-    pxorXx(3n, 4n)
-  );
-  const a7 = xaMdLoadXmm128(a6, 5n, 0n, 0n, [1674404132n, 1n, 0n, 0n]);
-  const a8 = xaAsm(
-    xaMdPclmul(xaMdSse2(xaMdSseShift(xaAsm(a7, movRi(0n, 4294967295n), movqXr(7n, 0n), movdqaXx(4n, 3n)), 115n, 3n, 4n, 4n), 219n, 3n, 7n), 3n, 5n, 0n),
-    pxorXx(3n, 4n)
-  );
-  const a9 = xaMdLoadXmm128(a8, 5n, 0n, 0n, [4144043585n, 1n, 3681617473n, 1n]);
-  const a10 = xaMdPclmul(xaMdSse2(xaMdPclmul(xaMdSse2(xaAsm(a9, movdqaXx(4n, 3n)), 219n, 3n, 7n), 3n, 5n, 0n), 219n, 3n, 7n), 3n, 5n, 16n);
-  return reverse(
-    xaAsm(
-      a10,
-      pxorXx(3n, 4n),
-      movqRx(0n, 3n),
-      shrRi(0n, 32n),
-      movRi(1n, 4294967295n),
-      xorRr(0n, 1n),
-      addRi(4n, 24n),
       ret()
     )
   );
@@ -4106,7 +4041,7 @@ function xaX64MediaLeafIr(fname) {
   } else if (al_equal(fname, "rt_media_hw_probe")) {
     return xaRtMediaProbeX64Ir();
   } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
-    return xaRtCrc32IeeeX64Ir();
+    return xaX64Crc32IeeeIr();
   } else if (al_equal(fname, "rt_adler32_hw")) {
     return xaRtAdler32X64Ir();
   } else {
