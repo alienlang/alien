@@ -15,7 +15,8 @@
     '(data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
     (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))
     (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes))
-    (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))))
+    (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))
+    (list 'data "rt_d_w1r5_qrecip" "raw" (xa-air-rt-w1r5-qrecip-bytes))))
 
 ;; Translate portable Alien open-flags bitmask to Linux kernel flags, always OR-ing O_CLOEXEC.
 ;; Portable: 0=RDONLY 1=WRONLY 2=RDWR 4=CREAT 8=EXCL 16=TRUNC 32=APPEND 64=NOFOLLOW.
