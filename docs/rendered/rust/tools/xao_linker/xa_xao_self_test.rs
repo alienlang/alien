@@ -2184,6 +2184,37 @@ pub fn xal_st_dbg_parity() -> Option<String> {
         (!dec.is_none())
     })) {
         "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
+    } else if (al_truthy(&(xa_xao_ae_worker_kind_ok_p(
+            "raw-f64-v2",
+            "x86_64-pc-windows-msvc",
+            vec![sym("f64"), sym("f64")],
+            vec![sym("f64")]
+        ))) ||
+        al_truthy(&(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "x86_64-linux",
+            vec![sym("i64")],
+            vec![sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+        ))) ||
+        al_truthy(&(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "x86_64-pc-windows-msvc",
+            vec![sym("f64")],
+            vec![sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64"), sym("f64")]
+        ))) ||
+        (!(al_truthy(&(xa_xao_ae_worker_kind_ok_p(
+            "raw-mv",
+            "aarch64-linux",
+            vec![sym("i64")],
+            vec![sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64"), sym("i64")]
+        ))))) ||
+        (!(al_truthy(&(xa_xao_ae_worker_kind_ok_p(
+            "raw-f64-v2",
+            "x86_64-linux",
+            vec![sym("f64"), sym("f64")],
+            vec![sym("f64")]
+        )))))) {
+        "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
     } else {
         None
     }

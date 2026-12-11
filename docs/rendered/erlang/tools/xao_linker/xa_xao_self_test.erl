@@ -2343,7 +2343,24 @@ end));
                                                         (not (Dec =:= nil orelse Dec =:= []))
                                                     end) of
                                                         true -> "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
-                                                        false -> nil
+                                                        false -> case (al_truthy(xa_xao_ae_worker_kind_ok_p("raw-f64-v2", "x86_64-pc-windows-msvc", [f64, f64], [f64])) orelse
+                                                            al_truthy(xa_xao_ae_worker_kind_ok_p("raw-mv", "x86_64-linux", [i64], [i64, i64, i64, i64, i64])) orelse
+                                                            al_truthy(xa_xao_ae_worker_kind_ok_p(
+                                                                "raw-mv",
+                                                                "x86_64-pc-windows-msvc",
+                                                                [f64],
+                                                                [f64, f64, f64, f64, f64, f64, f64]
+                                                            )) orelse
+                                                            (not al_truthy(xa_xao_ae_worker_kind_ok_p(
+                                                                "raw-mv",
+                                                                "aarch64-linux",
+                                                                [i64],
+                                                                [i64, i64, i64, i64, i64, i64, i64, i64]
+                                                            ))) orelse
+                                                            (not al_truthy(xa_xao_ae_worker_kind_ok_p("raw-f64-v2", "x86_64-linux", [f64, f64], [f64])))) of
+                                                            true -> "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed";
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end
