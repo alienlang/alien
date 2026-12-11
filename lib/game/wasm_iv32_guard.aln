@@ -1,0 +1,35 @@
+;;; lib/game/wasm_iv32_guard.aln -- Pure float-free Wasm32 b32/tiv32 hoist & differential oracle guards (G-P16).
+;;; Extracted directly into Lean 4 (`bench/verify/game/GameExtracted.lean`).
+
+(module game.wasm_iv32_guard
+  (export g16-b32-slot-limit g16-iv32-byte-offset-safe g16-stride-pow2-ok
+          g16-moff-inline-ok g16-tlim8-guard-page g16-diff-cases-valid
+          g16-diff-ulp-zero)
+
+  ;; Enforces preheader i32 base-pointer hoist allocates at most 2 scratch slots [0, 2].
+  (def g16-b32-slot-limit ((k i64)) -> i64
+    (if (fx< k 0) 0 (if (fx> k 2) 2 k)))
+
+  ;; Proves stride-8 byte offset `idx * 8` fits strictly inside signed 32-bit i32 when `0 <= idx <= 268435455`.
+  (def g16-iv32-byte-offset-safe ((idx i64)) -> i64
+    (if (or (fx< idx 0) (fx> idx 268435455)) -1 (fx* idx 8)))
+
+  ;; Validates supported power-of-two indexed load/store strides {1, 2, 4, 8}.
+  (def g16-stride-pow2-ok ((s i64)) -> i64
+    (if (or (fx= s 1) (fx= s 2) (fx= s 4) (fx= s 8)) 1 0))
+
+  ;; Enforces unchecked Wasm memarg offset fold range [0, 4096].
+  (def g16-moff-inline-ok ((k i64)) -> i64
+    (if (and (fx>= k 0) (fx<= k 4096)) 1 0))
+
+  ;; Proves null-guard page bias `addr - 4096` stays in [0, 1073737728] for valid heap addresses [4096, 1073741824].
+  (def g16-tlim8-guard-page ((addr i64)) -> i64
+    (if (or (fx< addr 4096) (fx> addr 1073741824)) -1 (fx- addr 4096)))
+
+  ;; Validates cross-engine AGMP v2 differential oracle suite size [1000, 20000].
+  (def g16-diff-cases-valid ((n i64)) -> i64
+    (if (and (fx>= n 1000) (fx<= n 20000)) 1 0))
+
+  ;; Enforces strict zero-divergence acceptance on differential f64 parity checks.
+  (def g16-diff-ulp-zero ((mismatches i64)) -> i64
+    (if (fx= mismatches 0) 1 0)))
