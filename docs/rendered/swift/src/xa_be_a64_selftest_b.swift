@@ -2992,6 +2992,45 @@ func xaBeA64W256Selftest() -> Any? {
         nil,
         true
     )
+    let live16 = xaBeA64PeepPairLdstEx(
+        [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["ldr-rq", 0, 20, 1, 0],
+            ["ldr-rq", 1, 20, 2, 0],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ],
+        nil,
+        nil
+    )
+    let live16Br = xaBeA64PeepPairLdstEx(
+        [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["ldr-rq", 0, 20, 1, 0],
+            ["ldr-rq", 1, 20, 2, 0],
+            ["b", ".Luse16"],
+            ["lbl", ".Luse16"],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ],
+        nil,
+        nil
+    )
+    let dead16Ok = xaBeA64PeepPairLdstEx(
+        [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["ldr-rq", 0, 20, 1, 0],
+            ["ldr-rq", 1, 20, 2, 0],
+            ["movz", 16, 99, 0],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ],
+        nil,
+        nil
+    )
     let pr = xaAirParseStr(xaBeA64W256SelftestSrc())
     let fn0 = (pr.0 != nil ? xaAirModFuncs(pr.1).0 : nil)
     let fn1 = (fn0 == nil ? nil : xaBeA64NeonW256Fn(fn0))
@@ -3041,6 +3080,33 @@ func xaBeA64W256Selftest() -> Any? {
             ["ldr-rq", 1, 20, 2, 0]
         ] &&
         vol == [["add-i", 2, 1, 16], ["ldr-rq", 0, 20, 1, 0], ["ldr-rq", 1, 20, 2, 0]] &&
+        live16 == [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["ldr-rq", 0, 20, 1, 0],
+            ["ldr-rq", 1, 20, 2, 0],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ] &&
+        live16Br == [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["ldr-rq", 0, 20, 1, 0],
+            ["ldr-rq", 1, 20, 2, 0],
+            ["b", ".Luse16"],
+            ["lbl", ".Luse16"],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ] &&
+        dead16Ok == [
+            ["add-i", 2, 1, 16],
+            ["movz", 16, 42, 0],
+            ["add-r", 16, 20, 1],
+            ["ldp-q-off", 0, 1, 16, 0],
+            ["movz", 16, 99, 0],
+            ["add-r", 0, 0, 16],
+            ["ret"]
+        ] &&
         fn1 != nil &&
         !(xaAirOptLvAvx2P(fn1) != nil) &&
         bfn1 != nil &&

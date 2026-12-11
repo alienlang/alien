@@ -2672,7 +2672,7 @@ pub fn xal_check_rels_bounds(rels: Vec<XalIntStrPair>, sec_len: i64, is_a64: boo
         let raw = head(r);
         let kind = (if (al_truthy(&(is_a64)) && (!al_truthy(&(is_cdata)))) { (raw >> 29) } else { 0 });
         let off = (if (al_truthy(&(is_a64)) && (!al_truthy(&(is_cdata)))) { (raw & 536870911) } else { raw });
-        let need = (if al_truthy(&(is_cdata)) { 8 } else { (if (al_truthy(&(is_a64)) && (kind == 3)) { 8 } else { 4 }) });
+        let need = (if al_truthy(&(is_cdata)) { 8 } else { (if (al_truthy(&(is_a64)) && (kind >= 2)) { 8 } else { 4 }) });
         let tag = (if al_truthy(&(is_cdata)) { "CDATA_REL64" } else { (if al_truthy(&(is_a64)) { "TEXT_REL_A64" } else { "TEXT_REL32" }) });
         if ((off < 0) || (al_wrap((off + need)) > sec_len)) {
             concat("Object ", obj_id, ": ", tag, " offset out of range")

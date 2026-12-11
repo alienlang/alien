@@ -2746,7 +2746,7 @@ func xalCheckRelsBounds(_ rels: [XalIntStrPair], _ secLen: Int64, _ isA64: Bool,
         let need = ({
             if isCdata {
                 return 8
-            } else if (isA64 && kind == 3) {
+            } else if (isA64 && kind >= 2) {
                 return 8
             } else {
                 return 4
