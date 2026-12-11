@@ -126,6 +126,9 @@
     (peer-mitm-flag i64)
     (peer-bonding-flag i64)
     (peer-key-size i64)
+    (peer-io-cap i64)
+    (peer-oob i64)
+    (peer-auth-req i64)
     (entropy-ok i64)
     (numeric-code i64)
     (consent-confirmed bool)
@@ -174,13 +177,17 @@
            ((sb !strbuf) (strbuf-push-str! sb addr)))
       (strbuf-to-str sb)))
 
-  ;; Encode the 3-byte IOcap field for f6 (AuthReq || OOB || IOcap) under mandatory LESC defaults.
-  (def- encode-f6-iocap3 () -> str
+  ;; Encode the 3-byte IOcap field for f6 (AuthReq || OOB || IOcap) from validated parameters.
+  (def- encode-f6-iocap3-from ((ar i64) (oob i64) (io i64)) -> str
     (let* (((sb !strbuf) (strbuf-new 3))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxor (SMP-AUTH-SC) (SMP-AUTH-MITM))))
-           ((sb !strbuf) (strbuf-push-byte! sb 0))
-           ((sb !strbuf) (strbuf-push-byte! sb (SMP-IO-DISPLAY-YESNO))))
+           ((sb !strbuf) (strbuf-push-byte! sb ar))
+           ((sb !strbuf) (strbuf-push-byte! sb oob))
+           ((sb !strbuf) (strbuf-push-byte! sb io)))
       (strbuf-to-str sb)))
+
+  ;; Encode the 3-byte Initiator IOcap field for f6 Ea under mandatory LESC Numeric Comparison defaults.
+  (def- encode-f6-iocap3 () -> str
+    (encode-f6-iocap3-from (fxor (SMP-AUTH-SC) (SMP-AUTH-MITM)) 0 (SMP-IO-DISPLAY-YESNO)))
 
   ;; Build an f5 AES-CMAC input block (counter || "btle" || N1 || N2 || A1 || A2 || 0x0100).
   (def- build-f5-msg ((ctr i64) (n1 str) (n2 str) (a1 str) (a2 str)) -> str
@@ -248,9 +255,11 @@
                ((sb !strbuf) (strbuf-push-byte! sb rd)))
           (res/Ok (strbuf-to-str sb))))))
 
-  ;; Parse an exact 7-byte SMP Pairing Response PDU into BlePairingParams.
+  ;; Parse an exact 7-byte SMP Pairing Response PDU (or recognize 2-byte SMP Pairing Failed 0x05).
   (def ble-lesc-parse-pairing-rsp ((pdu str)) -> (res/Result BlePairingParams str)
     (cond
+      ((and (fx= (len pdu) 2) (fx= (byte pdu 0) (SMP-PAIRING-FAILED)))
+       (res/Err "ERR_NET_PROTO: peer sent SMP Pairing Failed"))
       ((not (fx= (len pdu) 7))
        (res/Err "ERR_SIZE: SMP Pairing Response must be exactly 7 bytes"))
       ((fx= (byte pdu 0) (SMP-PAIRING-FAILED))
@@ -276,6 +285,8 @@
       (cond
         ((not (byte-ok-p ar))
          (res/Err "ERR_ARG: SMP AuthReq out of byte range"))
+        ((not (fx= (fxand ar 192) 0))
+         (res/Err "ERR_NET_PROTO: SMP AuthReq reserved RFU bits must be zero"))
         ((fx= sc-flag 0)
          (res/Err "ERR_RIGHTS: BLE Legacy pairing rejected (SC=0)"))
         ((fx= mitm-flag 0)
@@ -313,12 +324,14 @@
        (res/Err "ERR_SIZE: BLE device addresses must be exactly 6 bytes"))
       ((or (all-zero-p own-a) (all-zero-p peer-a))
        (res/Err "ERR_ARG: BLE device address must not be all-zero"))
+      ((and (fx= own-at peer-at) (cr/ct-eq own-a peer-a))
+       (res/Err "ERR_ARG: peer BLE address must not match own address"))
       ((not (ble-lesc-slots-distinct-p slots))
        (res/Err "ERR_ARG: BLE LESC key slots must be valid and strictly distinct"))
       (t
        (res/Ok (make-blelescsession
                  (BLE-LESC-PHASE-INIT) boot-id radio-id conn-gen own-at own-a peer-at peer-a
-                 "" "" "" "" "" "" "" "" "" -1 "" 0 0 0 0 0 -1 nil nil nil slots)))))
+                 "" "" "" "" "" "" "" "" "" -1 "" 0 0 0 0 0 0 0 0 -1 nil nil nil slots)))))
 
   ;; Advance phase 0 -> 1 and emit the exact 7-byte SMP Pairing Request for LESC Numeric Comparison.
   (def ble-lesc-start-pairing ((sess BleLescSession) (entropy-ok i64))
@@ -345,7 +358,7 @@
                              (blelescsession-conn-gen sess) (blelescsession-own-addr-type sess)
                              (blelescsession-own-addr sess) (blelescsession-peer-addr-type sess)
                              (blelescsession-peer-addr sess)
-                             "" "" "" "" "" "" "" "" "" -1 "" 0 0 0 0 entropy-ok -1 nil nil nil
+                             "" "" "" "" "" "" "" "" "" -1 "" 0 0 0 0 0 0 0 entropy-ok -1 nil nil nil
                              (blelescsession-slots sess))))
                  (res/Ok (cons next pdu)))))))))))
 
@@ -371,8 +384,9 @@
                         (blelescsession-conn-gen sess) (blelescsession-own-addr-type sess)
                         (blelescsession-own-addr sess) (blelescsession-peer-addr-type sess)
                         (blelescsession-peer-addr sess)
-                        "" "" "" "" "" "" "" "" "" -1 "" sc-f mitm-f bond-f ks entropy-ok
-                        -1 nil nil nil (blelescsession-slots sess))))))))))
+                        "" "" "" "" "" "" "" "" "" -1 "" sc-f mitm-f bond-f ks
+                        (blepairingparams-io-cap params) (blepairingparams-oob params) ar
+                        entropy-ok -1 nil nil nil (blelescsession-slots sess))))))))))
 
   ;; Process 65-byte SMP Public Key, reject zero/reflected keys, emit P-256 ECDH op, advance phase 2 -> 3.
   (def ble-lesc-on-public-key ((sess BleLescSession) (own-x str) (own-y str) (peer-pdu str))
@@ -416,6 +430,9 @@
                              (blelescsession-peer-mitm-flag sess)
                              (blelescsession-peer-bonding-flag sess)
                              (blelescsession-peer-key-size sess)
+                             (blelescsession-peer-io-cap sess)
+                             (blelescsession-peer-oob sess)
+                             (blelescsession-peer-auth-req sess)
                              (blelescsession-entropy-ok sess)
                              -1 nil nil nil slots)))
                 (res/Ok (cons next ops))))))))))
@@ -444,6 +461,9 @@
                    (blelescsession-peer-mitm-flag sess)
                    (blelescsession-peer-bonding-flag sess)
                    (blelescsession-peer-key-size sess)
+                   (blelescsession-peer-io-cap sess)
+                   (blelescsession-peer-oob sess)
+                   (blelescsession-peer-auth-req sess)
                    (blelescsession-entropy-ok sess)
                    -1 nil nil nil (blelescsession-slots sess)))))))
 
@@ -507,16 +527,21 @@
                              (blelescsession-peer-mitm-flag sess)
                              (blelescsession-peer-bonding-flag sess)
                              (blelescsession-peer-key-size sess)
+                             (blelescsession-peer-io-cap sess)
+                             (blelescsession-peer-oob sess)
+                             (blelescsession-peer-auth-req sess)
                              (blelescsession-entropy-ok sess)
                              -1 nil nil nil slots)))
                 (res/Ok (cons next ops))))))))))
 
-  ;; Bind WlCryptoPort f4 expected confirm Cb (16 B) and g2 Numeric Comparison code (0..999999) at phase 5.
+  ;; Bind WlCryptoPort f4 expected confirm Cb (16 B) and g2 Numeric Comparison code once at phase 5.
   (def ble-lesc-bind-crypto-f4-g2 ((sess BleLescSession) (cb16 str) (g2-code i64))
       -> (res/Result BleLescSession str)
     (cond
       ((not (fx= (blelescsession-phase sess) (BLE-LESC-PHASE-RANDOM-RX)))
        (res/Err "ERR_STATE: ble-lesc-bind-crypto-f4-g2 requires phase 5"))
+      ((not (fx= (len (blelescsession-port-expected-cb sess)) 0))
+       (res/Err "ERR_STATE: port expected confirm Cb already bound"))
       ((not (fx= (len cb16) 16))
        (res/Err "ERR_SIZE: port expected confirm Cb must be exactly 16 bytes"))
       ((or (fx< g2-code 0) (fx> g2-code 999999))
@@ -538,6 +563,9 @@
                  (blelescsession-peer-mitm-flag sess)
                  (blelescsession-peer-bonding-flag sess)
                  (blelescsession-peer-key-size sess)
+                 (blelescsession-peer-io-cap sess)
+                 (blelescsession-peer-oob sess)
+                 (blelescsession-peer-auth-req sess)
                  (blelescsession-entropy-ok sess)
                  (blelescsession-numeric-code sess) nil nil nil
                  (blelescsession-slots sess))))))
@@ -565,26 +593,40 @@
          (res/Err "ERR_NET_PROTO: BLE LESC confirm Cb constant-time check failed"))
         ((or (fx< g2-code 0) (fx> g2-code 999999))
          (res/Err "ERR_STATE: port Numeric Comparison g2 code not bound"))
-        ((or (not (wla/os-wl-valid-ts-p now-ms)) (not (wla/os-wl-valid-ts-p c-exp)))
+        ((or (not (wla/os-wl-valid-ts-p now-ms)) (fx< now-ms 1)
+             (not (wla/os-wl-valid-ts-p c-exp)))
          (res/Err "ERR_ARG: invalid consent timestamp"))
         ((not (fx= (abi/wlconsentreservation-boot-id consent) (blelescsession-boot-id sess)))
          (res/Err "ERR_PERM: consent reservation boot-id mismatch"))
+        ((not (fx= (abi/wlconsentreservation-consumer-dom consent) (abi/DOM-BLED)))
+         (res/Err "ERR_PERM: consent reservation consumer-dom mismatch"))
         ((not (fx= (abi/wlconsentreservation-radio-id consent) (blelescsession-radio-id sess)))
          (res/Err "ERR_PERM: consent reservation radio-id mismatch"))
+        ((not (and (wla/os-wl-valid-id-p (abi/wlconsentreservation-consumer-epoch consent))
+                   (wla/os-wl-valid-id-p (abi/wlconsentreservation-action-kind consent))
+                   (wla/os-wl-valid-id-p (abi/wlconsentreservation-attach-gen consent))
+                   (wla/os-wl-valid-id-p (abi/wlconsentreservation-sess-epoch consent))
+                   (wla/os-wl-valid-id-p (abi/wlconsentreservation-rf-power-epoch consent))))
+         (res/Err "ERR_PERM: consent reservation metadata invalid"))
         ((not (fx< now-ms c-exp))
          (res/Err "ERR_STALE: consent reservation expired"))
         ((not (fx= (len c-dig) 32))
          (res/Err "ERR_SIZE: consent reservation target-digest must be 32 bytes"))
+        ((all-zero-p c-dig)
+         (res/Err "ERR_ARG: consent reservation target-digest must not be all-zero"))
         (t
          (let* ((a1 (encode-lesc-addr (blelescsession-own-addr-type sess)
                                       (blelescsession-own-addr sess)))
                 (a2 (encode-lesc-addr (blelescsession-peer-addr-type sess)
                                       (blelescsession-peer-addr sess)))
-                (iocap3 (encode-f6-iocap3))
+                (iocap-a (encode-f6-iocap3))
+                (iocap-b (encode-f6-iocap3-from (blelescsession-peer-auth-req sess)
+                                                (blelescsession-peer-oob sess)
+                                                (blelescsession-peer-io-cap sess)))
                 (ea-msg (build-f6-msg (blelescsession-own-rand sess)
-                                      (blelescsession-peer-rand sess) iocap3 a1 a2))
+                                      (blelescsession-peer-rand sess) iocap-a a1 a2))
                 (eb-msg (build-f6-msg (blelescsession-peer-rand sess)
-                                      (blelescsession-own-rand sess) iocap3 a2 a1))
+                                      (blelescsession-own-rand sess) iocap-b a2 a1))
                 (mk (blelescslots-mackey-slot slots))
                 (ops (list (abi/WlOpAes128Cmac mk ea-msg 16)
                            (abi/WlOpAes128Cmac mk eb-msg 16)))
@@ -603,16 +645,21 @@
                         (blelescsession-peer-mitm-flag sess)
                         (blelescsession-peer-bonding-flag sess)
                         (blelescsession-peer-key-size sess)
+                        (blelescsession-peer-io-cap sess)
+                        (blelescsession-peer-oob sess)
+                        (blelescsession-peer-auth-req sess)
                         (blelescsession-entropy-ok sess)
                         g2-code t nil nil slots)))
            (res/Ok (cons next ops)))))))
 
-  ;; Bind WlCryptoPort f6 expected peer DHKey Check Eb (16 B) at phase 6.
+  ;; Bind WlCryptoPort f6 expected peer DHKey Check Eb (16 B) once at phase 6.
   (def ble-lesc-bind-crypto-f6 ((sess BleLescSession) (eb16 str))
       -> (res/Result BleLescSession str)
     (cond
       ((not (fx= (blelescsession-phase sess) (BLE-LESC-PHASE-CONSENT-EA-SENT)))
        (res/Err "ERR_STATE: ble-lesc-bind-crypto-f6 requires phase 6"))
+      ((not (fx= (len (blelescsession-port-expected-eb sess)) 0))
+       (res/Err "ERR_STATE: port expected DHKey Check Eb already bound"))
       ((not (fx= (len eb16) 16))
        (res/Err "ERR_SIZE: port expected DHKey Check Eb must be exactly 16 bytes"))
       (t
@@ -633,6 +680,9 @@
                  (blelescsession-peer-mitm-flag sess)
                  (blelescsession-peer-bonding-flag sess)
                  (blelescsession-peer-key-size sess)
+                 (blelescsession-peer-io-cap sess)
+                 (blelescsession-peer-oob sess)
+                 (blelescsession-peer-auth-req sess)
                  (blelescsession-entropy-ok sess)
                  (blelescsession-numeric-code sess)
                  (blelescsession-consent-confirmed sess) nil nil
@@ -703,6 +753,9 @@
                         (blelescsession-peer-mitm-flag sess)
                         (blelescsession-peer-bonding-flag sess)
                         (blelescsession-peer-key-size sess)
+                        (blelescsession-peer-io-cap sess)
+                        (blelescsession-peer-oob sess)
+                        (blelescsession-peer-auth-req sess)
                         (blelescsession-entropy-ok sess)
                         (blelescsession-numeric-code sess)
                         t t t (blelescsession-slots sess)))))))))))
