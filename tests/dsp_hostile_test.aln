@@ -423,6 +423,22 @@
          (f64= (val (dsp/dsp-yin-pitch (f64-vec-scale s220 1.0e153) 48000.0 60.0 2000.0 0.1)) p220)
          (near (f64-vec-ref tr-sp 0) 220.0 0.5))))
 
+;; M10: NaN propagation in amp-to-db and kaiser-beta, and overflow/underflow-safe SOS magnitude gain at 1e200 and 1e-200.
+(def- reg-m10 () -> bool
+  (let* ((nan (f64 "nan"))
+         (db-nan (dc/dsp-amp-to-db nan))
+         (kb-nan (dc/dsp-kaiser-beta nan))
+         (g-hi (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0 0.0 0.0)))
+                 ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
+                 ((res/Err _) nan)))
+         (g-lo (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e-200 0.0 0.0 1.0 0.0 0.0)))
+                 ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
+                 ((res/Err _) nan))))
+    (and (not (f64= db-nan db-nan))
+         (not (f64= kb-nan kb-nan))
+         (near (f64/ g-hi 1.0e200) 1.0 1.0e-12)
+         (near (f64/ g-lo 1.0e-200) 1.0 1.0e-12))))
+
 ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
 (def- reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
   (let* ((r (xa-try f))
@@ -446,7 +462,8 @@
        (fx+ (fx+ (reg-run "M6 window validation before n = 1" (lambda () -> bool (reg-m6)))
                  (reg-run "M7 butterworth unit-circle poles" (lambda () -> bool (reg-m7))))
             (fx+ (reg-run "M8 yin scaling, biquad stability, rms compressor scaling" (lambda () -> bool (reg-m8)))
-                 (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))))))
+                 (fx+ (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))
+                      (reg-run "M10 NaN amp-to-db/kaiser-beta and extreme SOS gain scaling" (lambda () -> bool (reg-m10))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)
