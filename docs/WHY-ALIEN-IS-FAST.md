@@ -345,7 +345,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Zero-VM direct ARM64 & Wasm32 AOT with register-ABI leaf stubs: **89.8 KB** Android core, **83.7 KiB** iOS AlienPic Mach-O, and **37.5 KB** iOS AlienBrowser-on-AlienTouch Mach-O (**-19.4%** smaller than Apple Clang `-O2`).
   - Apple M4 Pro pinch turn: **9.67 us** p50 (**1.13x** faster than Clang `-O2` `10.88 us`).
   - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
-  - Live frames & PWA footprint: **34 us** iOS / **277 us** Android gesture p50, **0.00%** 120 Hz jank, and **64.0-64.2 KiB** gz9 cold PWA shell.
+  - Live frames & PWA footprint: **24 us** iOS / **277 us** Android gesture p50 (**0.00%** 120 Hz jank, `2.72 ms` max scroll), **64.54 KiB** gz9 cold PWA shell, and **475 public / 504 total** Lean 4 proofs.
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
 - **AlienGames:**
   - Two-pass branch-free + 4x-unrolled read-only fast-reject `!f64-vec` SoA simulation over hoisted FBIP and Wasm32 SIMD128 SLP.
@@ -360,6 +360,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Direct x86-64 AVX2/FMA 256-bit YMM (`zero Clang`) sweeps all 4 native workloads vs bare C++ `-O3`, beating even bare C++ `-ffast-math` on `W1_biquad8` (**1.04 us**, **2.10x**), `W2_svf16` (**1.20 us**, **1.08x**), and `W3_synth64` (**18.70 us**, **1.98x** C++ SIMD / **1.71x** `-ffast-math`), plus `W6_comp_lim` (**5.01 us**, **1.20x** C++ scalar); direct Wasm32 SIMD128 sweeps all 8 Node V8 & Bun JSC runs (**1.03x-2.84x**).
   - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON sweeps all 5 workloads (**1.05x-2.67x** JUCE), hitting **16.63 us** on `W3_synth64` (**1.07x** faster than bare `<arm_neon.h>` C++ SIMD `17.81 us`, **1.05x** JUCE `17.38 us`, **1.37x** Clang C11 `22.75 us`), with physical Android 16 (`SM-S721U1`) 7/7 0-ULP pass.
   - Voice vs WebRTC 1.3: **7.05x** faster AEC (`11.05` vs `77.93 us/10ms`, `59.17` vs `29.51 dB` ERLE), **1.76x-1.93x** RNN-VAD (`F1=1.0`), and **1.53x-1.82x** full APM.
+  - Neural speech denoiser & pure-Alien RFC 6716 Opus: `w8b_neural_ns` beats native C `xiph/rnnoise v0.1.1` across every backend (**1.51x-3.06x**, including **2.46x** in browser Wasm32 SIMD128); Opus SILK resamplers run **1.51x-2.50x** faster than `libopus 1.5.2`.
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
   - Exploratory encode suite vs C libraries: **1.15x-1.99x** faster PNG encode vs `libpng 1.6.59` across all 4 rows (`37.44` vs `42.93 ms` on `ui_840x630` up to `163.7` vs `326.0 ms` on `gray_1920x1080`) and **1.09x-1.58x** faster `VP8L` preset-6 encode vs `libwebp 1.6.0` across all 3 rows (`60.15` vs `65.83 ms` up to `502.6` vs `795.3 ms`).
