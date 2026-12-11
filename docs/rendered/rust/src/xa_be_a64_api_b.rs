@@ -2351,11 +2351,11 @@ fn xa_be_a64_peep_build_jmp_only(xs: Val, jmp_m: Val, has_ft: Val) -> Val {
     }
 }
 
-/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
 // local
-fn xa_be_a64_peep_thread_jmps_late(ir_list: Val) -> Val {
+fn xa_be_a64_peep_thread_jmps_late(ir_list: Val, bp_lbls: Val) -> Val {
     let r = xa_be_a64_peep_build_jmp_only(ir_list, HashMap::new(), None);
-    let jm = head(r);
+    let jm = xa_be_a64_peep_drop_keys(head(r), bp_lbls);
     let has_jm = (jm.len() > 0);
     if (!(al_truthy(&(has_jm)) || al_truthy(&(tail(r))))) {
         ir_list
@@ -3885,11 +3885,12 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let safe_slot_min = (if al_truthy(&(has_fp)) { 0 } else { (if (xa_be_a64_fr_alloca_base(fr) < 0) { xa_be_a64_fr_tmp3(fr) } else { -1000000000 }) });
         let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
         let raw_mv_p = xa_air_int_fn_raw_mv_p(air_l_fn);
+        let bp_lbls = xa_be_a64_bp_lbl_map(blks, 0, nblks, blk_lbl_map, HashMap::new());
         let ir_pre = (if al_truthy(&(isr_p)) { head(em) } else { xa_be_a64_peep_pre(head(em)) });
         let ir_peep = if al_truthy(&(isr_p)) {
             ir_pre
         } else {
-            xa_be_a64_peephole_core_sv_ex(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p)
+            xa_be_a64_peephole_core_sv_bp(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m, raw_mv_p, bp_lbls)
         };
         let ir_tco = if (al_truthy(&(isr_p)) || al_truthy(&(raw_mv_p))) {
             ir_peep
@@ -3920,10 +3921,10 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
             xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
         };
         let ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res));
-        let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
+        let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls);
         let has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks);
         let ir_post = xa_be_a64_peep_post(ir_thr);
-        let ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, None, has_vol);
+        let ir_pair = xa_be_a64_peep_pair_ldst_bp(ir_post, has_vol, bp_lbls);
         let ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None);
         let no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc");
         let single_ret_p = if al_truthy(&(no_tc_p)) {
