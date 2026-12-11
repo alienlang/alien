@@ -522,13 +522,7 @@
              (p (cond
                   ((fx= ft 2) b)
                   ((fx= ft 3) (fxshr (fx+ a b) 1))
-                  (t (let* ((p0 (fx- (fx+ a b) c))
-                            (pa (let ((d (fx- p0 a))) (if (fx< d 0) (fx- 0 d) d)))
-                            (pb (let ((d (fx- p0 b))) (if (fx< d 0) (fx- 0 d) d)))
-                            (pc (let ((d (fx- p0 c))) (if (fx< d 0) (fx- 0 d) d))))
-                       (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
-                             ((fx<= pb pc) b)
-                             (t c)))))))
+                  (t (pg/paeth a b c)))))
         (unfilter-wide-str-row raw soff prev ft bpp (fx+ i 1) rb (u8-vec-set dst i (fxand (fx+ x p) 255))))))
 
   ;; Direct SWAR Up unfilter from u8-vec raw[si..end) into dst[di..) reading prev from dst[pi..).

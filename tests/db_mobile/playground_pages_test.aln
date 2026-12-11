@@ -69,6 +69,62 @@
       0
       (progn (print-err "[FAIL] playground_pages_test: build_playground did not refuse symlinked out-dir") 1))))
 
+;; Convert raw 32-byte SHA-256 string to 64-char lowercase hex.
+(def- hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (byte b i)) (hx "0123456789abcdef"))
+      (hex-loop b (fx+ i 1) n
+                (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
+                                   (byte hx (fxand v 15)))))))
+
+;; Compute lowercase hex SHA-256 digest of s.
+(def- sha256-hex ((s str)) -> str
+  (let ((h (sha256 s))) (hex-loop h 0 (len h) (strbuf-new 64))))
+
+;; Replace first occurrence of old with rep in s.
+(def- replace-once ((s str) (old str) (rep str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len old)) (len s))))))
+
+;; Verify publish_pages.aln --check-only rejects an index.html snippet after updating manifest digests.
+(def- test-one-csp-bypass ((root str) (wd str) (orig-html str) (orig-mf str) (orig-sha str)
+                           (inject str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((html-p (sh/path-join wd "index.html"))
+         (mf-p (sh/path-join wd "playground_manifest.json"))
+         (bad-html (replace-once orig-html "</body>" (cat inject "</body>")))
+         (bad-sha (sha256-hex bad-html))
+         (old-ent (cat "\"index.html\":{\"bytes\":" (str (len orig-html)) ",\"sha256\":\"" orig-sha "\"}"))
+         (new-ent (cat "\"index.html\":{\"bytes\":" (str (len bad-html)) ",\"sha256\":\"" bad-sha "\"}"))
+         (bad-mf (replace-once orig-mf old-ent new-ent))
+         (_w1 (write-file html-p bad-html))
+         (_w2 (write-file mf-p bad-mf))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (pub (sh/path-join root "examples/db_mobile/playground/publish_pages.aln"))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir pub "--check-only" "--out-dir" wd) ""))
+         (_r1 (write-file html-p orig-html))
+         (_r2 (write-file mf-p orig-mf)))
+    (if (not (fx= (at r 0) 0))
+      0
+      (progn (print-err (cat "[FAIL] playground_pages_test: publish_pages accepted CSP bypass: " label)) 1))))
+
+;; Verify publish_pages.aln --check-only rejects slash-separated, quote-adjacent, and quoted-'>' HTML5 CSP bypasses.
+(def- test-rejects-csp-bypasses ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((orig-html (read-file (sh/path-join wd "index.html")))
+         (orig-mf (read-file (sh/path-join wd "playground_manifest.json")))
+         (orig-sha (sha256-hex orig-html))
+         (c1 (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div/onclick=\"alert(1)\"></div>" "slash-onclick"))
+         (c2 (if (fx= c1 0)
+               (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<img src=\"./index.html\"onerror=\"alert(1)\">" "quote-adj-onerror")
+               c1))
+         (c3 (if (fx= c2 0)
+               (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div title=\"a>b\" onclick=\"alert(1)\"></div>" "quoted-gt-onclick")
+               c2)))
+    (if (fx= c3 0)
+      (test-one-csp-bypass root wd orig-html orig-mf orig-sha "<div/style=\"color:red\"></div>" "slash-style")
+      c3)))
+
 ;; CLI entrypoint: run publish_pages.aln + Node E2E + security regression checks in temp dirs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -89,7 +145,8 @@
                    (progn (print "[SKIP] playground_pages_test E2E: node not found") 0))
                   (t (run-node-e2e root node wd))))
               (rc3 (if (fx= rc2 0) (test-rejects-stray-file root wd) rc2))
-              (rc4 (if (fx= rc3 0) (test-rejects-symlink-out root) rc3)))
+              (rc4 (if (fx= rc3 0) (test-rejects-csp-bypasses root wd) rc3))
+              (rc5 (if (fx= rc4 0) (test-rejects-symlink-out root) rc4)))
          (sh/rm-rf wd)
-         (print rc4)
-         rc4)))))
+         (print rc5)
+         rc5)))))
