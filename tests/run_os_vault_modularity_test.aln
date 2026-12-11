@@ -108,6 +108,7 @@
                           "lib/os_vault_sync_relay.aln"
                           "lib/os_vault_kvm_tpm_bridge.aln"
                           "lib/os_vault_browser_v18.aln"
+                          "lib/os_vault_ssh.aln"
                           "lib/os_vault_pq_access.aln"
                           "lib/os_vault_pq_sync.aln"))
          (caps-mods (list "lib/os_vault_import.aln"

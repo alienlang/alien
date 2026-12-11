@@ -62,6 +62,10 @@
     vlt-pq-accept-epoch
     vlt-pq-seal-data-frame
     vlt-pq-open-data-frame
+    vlt-pq-encode-data-frame
+    vlt-pq-decode-data-frame
+    vlt-pq-encode-state-ext
+    vlt-pq-decode-state-ext
     vlt-pq-record-fork-halt
     vlt-pq-fork-rotate)
 
@@ -1151,6 +1155,115 @@
                                          (vaultpqstate-last-voted-epoch st) (vaultpqstate-last-voted-digest st)
                                          (put rxm sid dseq))))
                               (res/Ok (cons st1 pt))))))))))))))))))
+
+  ;; Safe 52-bit little-endian u64 reader (zero BigInt overflow on untrusted high-bit wire bytes!).
+  (def- read-u64-52 ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 8) (len s))) -1
+      (let ((b6 (byte s (fx+ off 6))) (b7 (byte s (fx+ off 7))))
+        (if (or (not (fx= b7 0)) (fx> b6 15)) -1
+          (fxor (byte s off)
+            (fxor (fxshl (byte s (fx+ off 1)) 8)
+              (fxor (fxshl (byte s (fx+ off 2)) 16)
+                (fxor (fxshl (byte s (fx+ off 3)) 24)
+                  (fxor (fxshl (byte s (fx+ off 4)) 32)
+                    (fxor (fxshl (byte s (fx+ off 5)) 40) (fxshl b6 48)))))))))))
+
+  (def- read-u16-le ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 2) (len s))) -1
+      (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))))
+
+  (def- read-u32-le ((s str) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> (fx+ off 4) (len s))) -1 (bytes-u32-at s off)))
+
+  ;; Canonical binary wire codec for `VaultPqDataFrame` (for live AOSRLY1 + X25519MLKEM768 TLS 1.3 transport!).
+  (def vlt-pq-encode-data-frame ((fr VaultPqDataFrame)) -> (res/Result str str)
+    (let ((eu (vaultpqdataframe-entry-uid fr)) (ct (vaultpqdataframe-ct fr)) (sig (vaultpqdataframe-sig-ed fr)))
+      (if (or (not (equal (vaultpqdataframe-magic fr) "AOSVLTSYNC2"))
+              (not (fx= (len (vaultpqdataframe-vault-uuid fr)) 16))
+              (not (fx= (len (vaultpqdataframe-ctrl-digest fr)) 32))
+              (not (fx= (len (vaultpqdataframe-key-commit fr)) 32))
+              (not (fx= (len (vaultpqdataframe-sender-id fr)) 16))
+              (not (fx= (len (vaultpqdataframe-nonce12 fr)) 12))
+              (not (fx= (len sig) 64))
+              (fx< (len eu) 1) (fx> (len eu) 256) (fx> (len ct) 131200))
+        (res/Err "ERR_FRAME: invalid VaultPqDataFrame field widths for wire encode")
+        (res/Ok (cat "AOSVLTSYNC2" (bytes-byte 0)
+                     (vaultpqdataframe-vault-uuid fr)
+                     (u64-le (vaultpqdataframe-epoch fr))
+                     (vaultpqdataframe-ctrl-digest fr)
+                     (vaultpqdataframe-key-commit fr)
+                     (bytes-byte (b2i (vaultpqdataframe-pq-enforced fr)))
+                     (vaultpqdataframe-sender-id fr)
+                     (u64-le (vaultpqdataframe-dev-seq fr))
+                     (u64-le (vaultpqdataframe-hlc-ms fr))
+                     (bytes-byte (vaultpqdataframe-op-kind fr))
+                     (u16-le (len eu)) eu
+                     (vaultpqdataframe-nonce12 fr)
+                     (u32-le (len ct)) ct
+                     sig)))))
+
+  (def vlt-pq-decode-data-frame ((raw str)) -> (res/Result VaultPqDataFrame str)
+    (let ((n (len raw)))
+      (if (or (fx< n 213) (fx> n 132000)
+              (not (equal (sub raw 0 12) (cat "AOSVLTSYNC2" (bytes-byte 0)))))
+        (res/Err "ERR_FRAME: bad AOSVLTSYNC2 wire frame magic or size")
+        (let* ((uuid (sub raw 12 28))
+               (ep (read-u64-52 raw 28))
+               (cdig (sub raw 36 68))
+               (kc (sub raw 68 100))
+               (pqb (byte raw 100))
+               (sid (sub raw 101 117))
+               (dseq (read-u64-52 raw 117))
+               (hlc (read-u64-52 raw 125))
+               (opk (byte raw 133))
+               (eul (read-u16-le raw 134)))
+          (if (or (fx< ep 0) (fx< dseq 1) (fx< hlc 0) (not (or (fx= pqb 0) (fx= pqb 1)))
+                  (fx< eul 1) (fx> eul 256) (fx> (fx+ 136 (fx+ eul 80)) n))
+            (res/Err "ERR_FRAME: malformed AOSVLTSYNC2 wire integer or length")
+            (let* ((p0 (fx+ 136 eul))
+                   (eu (sub raw 136 p0))
+                   (n12 (sub raw p0 (fx+ p0 12)))
+                   (ctl (read-u32-le raw (fx+ p0 12)))
+                   (ct0 (fx+ p0 16))
+                   (ct1 (fx+ ct0 ctl)))
+              (if (or (fx< ctl 16) (fx> ctl 131200) (not (fx= (fx+ ct1 64) n)))
+                (res/Err "ERR_FRAME: AOSVLTSYNC2 ciphertext/signature length mismatch")
+                (res/Ok (make-vaultpqdataframe "AOSVLTSYNC2" uuid ep cdig kc (fx= pqb 1)
+                          sid dseq hlc opk eu n12 (sub raw ct0 ct1) (sub raw ct1 n))))))))))
+
+  ;; Compact authenticated PQ state summary blob (`AOSPQST1`, 132 B) for encrypted `AOSVLT2` `v2_ext_ct` persistence!
+  (def vlt-pq-encode-state-ext ((st VaultPqState)) -> str
+    (let ((fl (fxor (if (vaultpqstate-has-pq-keys st) 1 0)
+                (fxor (if (vaultpqstate-pq-enforced st) 2 0)
+                  (fxor (if (vaultpqstate-enrollment-frozen st) 4 0)
+                    (fxor (if (vaultpqstate-sync-halted st) 8 0)
+                      (if (vaultpqstate-has-voted st) 16 0))))))
+          (lvd (let ((d (vaultpqstate-last-voted-digest st)))
+                 (if (fx= (len d) 32) d (zero32)))))
+      (cat "AOSPQST1" (vaultpqstate-vault-uuid st)
+           (u64-le (vaultpqstate-epoch st)) (u64-le (vaultpqstate-min-sync-epoch st))
+           (u64-le (vaultpqstate-ckpt-epoch st)) (u64-le (vaultpqstate-sender-msg-count st))
+           (u64-le (vaultpqstate-last-voted-epoch st))
+           (bytes-byte fl) (bytes-byte (len (vaultpqstate-members st)))
+           (bytes-byte (len (vaultpqstate-tombstones st))) (bytes-byte 0)
+           (vaultpqstate-ctrl-digest st) (vaultpqstate-key-commit st) lvd)))
+
+  ;; Decode & verify `AOSPQST1` persisted PQ state summary (returns (uuid, epoch, min_sync_epoch, flags, ctrl_digest, key_commit)).
+  (def vlt-pq-decode-state-ext ((raw str)) -> (res/Result (pair (pair str (pair i64 i64)) (pair i64 (pair str str))) str)
+    (if (or (not (fx= (len raw) 164)) (not (equal (sub raw 0 8) "AOSPQST1")))
+      (res/Err "ERR_CORRUPT: malformed AOSPQST1 persisted PQ state blob")
+      (let* ((uuid (sub raw 8 24))
+             (ep (read-u64-52 raw 24))
+             (mep (read-u64-52 raw 32))
+             (ckep (read-u64-52 raw 40))
+             (mc (read-u64-52 raw 48))
+             (lve (read-u64-52 raw 56))
+             (fl (byte raw 64))
+             (cdig (sub raw 68 100))
+             (kc (sub raw 100 132)))
+        (if (or (fx< ep 0) (fx< mep 0) (fx> mep ep) (fx< ckep 0) (fx< mc 0) (fx< lve 0))
+          (res/Err "ERR_CORRUPT: invalid AOSPQST1 numeric fields")
+          (res/Ok (cons (cons uuid (cons ep mep)) (cons fl (cons cdig kc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Persistent Fork/Auth Halt & PQ-6 Fresh-Vault MIG-2 Rotation
