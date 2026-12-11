@@ -40,7 +40,8 @@
     vlt-tls13-scrub!
     vlt-tls13-secret-slot-stage-and-wipe
     vlt-tls13-blind-http-send
-    vlt-tls13-relay-seal-frame)
+    vlt-tls13-relay-seal-frame
+    vlt-tls13-seal-raw-relay-packet)
 
   ;; Opaque pending handshake binding `ctx0` to its immutable `cfg` (prevents finish-time downgrade!).
   (struct VaultTls13Pending
@@ -329,4 +330,12 @@
     (match (vrl/vlt-relay-encode-frame fr)
       ((res/Err e) (res/Err e))
       ((res/Ok pkt) (vlt-tls13-seal-app tls-sess pkt))))
+
+  ;; Double-encrypted PQ/v2.1 sync relay framing: seal pre-encoded `AOSVLTSYNC2` wire frame
+  ;; directly inside a live pinned `X25519MLKEM768` TLS 1.3 application record (0 PQ transitive bloat here!).
+  (def vlt-tls13-seal-raw-relay-packet ((tls-sess VaultTls13Session) (pkt str))
+      -> (res/Result (pair VaultTls13Session str) str)
+    (if (or (fx< (len pkt) 16) (fx> (len pkt) 132000))
+      (res/Err "ERR_FRAME: invalid relay packet size")
+      (vlt-tls13-seal-app tls-sess pkt)))
 )
