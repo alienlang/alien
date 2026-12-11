@@ -2113,8 +2113,8 @@ xa_air_opt_loop_lin_str(L, Y, Lp, Fx) ->
     end.
 
 %% Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-%% invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-%% constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+%% invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+%% disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 % -spec xa_air_opt_loop_lin(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_loop_lin(A, B, Lp, Iv, Fx, D) ->
     Op = xa_air_opt_loop_def_op(A, Fx),
@@ -2144,22 +2144,36 @@ xa_air_opt_loop_lin(A, B, Lp, Iv, Fx, D) ->
                                 false -> -1
                             end
                         );
-                        false -> case ((Op =:= "l.shl") andalso is_number(Ky) andalso (Ky >= 0) andalso (Ky =< 20)) of
+                        false -> case ((Op =:= "l.or") andalso is_number(Ky) andalso al_truthy(xa_air_opt_or_disjoint_p(X, Ky, Fx))) of
                             true -> xa_air_opt_loop_lin_add(
-                                [0, nil, nil, 0],
                                 xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D),
-                                al_wrap((1 bsl (Ky band 63)))
+                                xa_air_opt_loop_lin_mk(0, nil, nil, Ky),
+                                1
                             );
-                            false -> case (not (Op =:= "l.mul")) of
-                                true -> nil;
-                                false -> case (is_number(Ky) andalso (Ky =< 1048576) andalso (Ky >= -1048576)) of
-                                    true -> xa_air_opt_loop_lin_add([0, nil, nil, 0], xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D), Ky);
-                                    false -> case (is_number(Kx) andalso (Kx =< 1048576) andalso (Kx >= -1048576)) of
-                                        true -> xa_air_opt_loop_lin_add([0, nil, nil, 0], xa_air_opt_loop_lin1(Y, B, Lp, Iv, Fx, D), Kx);
-                                        false -> S1 = xa_air_opt_loop_lin_str(xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D), Y, Lp, Fx),
-                                        case (S1 =:= nil orelse S1 =:= []) of
-                                            true -> xa_air_opt_loop_lin_str(xa_air_opt_loop_lin1(Y, B, Lp, Iv, Fx, D), X, Lp, Fx);
-                                            false -> S1
+                            false -> case ((Op =:= "l.or") andalso is_number(Kx) andalso al_truthy(xa_air_opt_or_disjoint_p(Y, Kx, Fx))) of
+                                true -> xa_air_opt_loop_lin_add(
+                                    xa_air_opt_loop_lin1(Y, B, Lp, Iv, Fx, D),
+                                    xa_air_opt_loop_lin_mk(0, nil, nil, Kx),
+                                    1
+                                );
+                                false -> case ((Op =:= "l.shl") andalso is_number(Ky) andalso (Ky >= 0) andalso (Ky =< 20)) of
+                                    true -> xa_air_opt_loop_lin_add(
+                                        [0, nil, nil, 0],
+                                        xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D),
+                                        al_wrap((1 bsl (Ky band 63)))
+                                    );
+                                    false -> case (not (Op =:= "l.mul")) of
+                                        true -> nil;
+                                        false -> case (is_number(Ky) andalso (Ky =< 1048576) andalso (Ky >= -1048576)) of
+                                            true -> xa_air_opt_loop_lin_add([0, nil, nil, 0], xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D), Ky);
+                                            false -> case (is_number(Kx) andalso (Kx =< 1048576) andalso (Kx >= -1048576)) of
+                                                true -> xa_air_opt_loop_lin_add([0, nil, nil, 0], xa_air_opt_loop_lin1(Y, B, Lp, Iv, Fx, D), Kx);
+                                                false -> S1 = xa_air_opt_loop_lin_str(xa_air_opt_loop_lin1(X, B, Lp, Iv, Fx, D), Y, Lp, Fx),
+                                                case (S1 =:= nil orelse S1 =:= []) of
+                                                    true -> xa_air_opt_loop_lin_str(xa_air_opt_loop_lin1(Y, B, Lp, Iv, Fx, D), X, Lp, Fx);
+                                                    false -> S1
+                                                end
+                                            end
                                         end
                                     end
                                 end

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -471,6 +471,14 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -3127,11 +3135,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     );
     const auto ptr_m0 = al_if(((!al_truthy(has_ptr)) || al_truthy(keep_ptr)), [&]() { return ptr_m; }, [&]() { return AlMap{}; });
-    const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return AlMap{}; });
+    const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return xa_air_opt_dp_keep_vbits(al_map_keys(add_m), add_m, AlMap{}); });
     const auto srng1 = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng); }, [&]() { return srng; });
     const auto dp_ex = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1); }, [&]() { return nullptr; });
     const auto ptr_m1 = al_if(al_is_null(dp_ex), [&]() { return ptr_m0; }, [&]() { return al_head(dp_ex); });
     const auto srng2 = al_if(al_is_null(dp_ex), [&]() { return srng1; }, [&]() { return al_tail(dp_ex); });
+    const auto fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0);
     const auto keep_acc = [&]() -> AlVal {
       if (al_truthy(chg)) {
         return al_cons(ins, acc);
@@ -3141,7 +3150,68 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return nullptr;
       }
     }();
-    if (al_truthy(one) &&
+    if (!al_is_null(fsub)) {
+      const auto ft = al_head(fsub);
+      const auto fv = al_tail(fsub);
+      if (al_eq(ft, al_sym("imm"))) {
+        return xa_air_opt_l_dp_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          std::vector<AlVal>{
+            lsubst,
+            ubnd,
+            zext32,
+            add1,
+            ptr_m1,
+            add_m0,
+            cmp_m,
+            al_put(srng2, d0, al_cons(fv, fv)),
+          },
+          al_put(gsubst, d0, al_list(al_sym("imm-i"), fv)),
+          valtbl,
+          no_tc_p,
+          blocks,
+          al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
+          true
+        );
+      } else if (al_eq(ft, al_sym("hit"))) {
+        return xa_air_opt_l_dp_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2},
+          al_put(gsubst, d0, al_list(al_sym("var"), fv)),
+          valtbl,
+          no_tc_p,
+          blocks,
+          al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
+          true
+        );
+      } else {
+        return xa_air_opt_l_dp_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          std::vector<AlVal>{
+            lsubst,
+            ubnd,
+            zext32,
+            add1,
+            ptr_m1,
+            al_put(add_m0, fv, d0),
+            cmp_m,
+            srng2,
+          },
+          gsubst,
+          valtbl,
+          no_tc_p,
+          blocks,
+          keep_acc,
+          sub_chg
+        );
+      }
+    } else if (al_truthy(one) &&
       al_equal(op, "l.i64.to.ptr") &&
       al_equal(dty, "ptr") &&
       al_is_null(facts) &&
@@ -3329,7 +3399,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (!al_truthy(ub_hit)),
         [&]() -> AlVal {
           return al_and(
-            al_is_null(attrs),
+            xa_air_opt_l_sr_cmp_attrs_ok_p(attrs),
             [&]() -> AlVal {
               return al_and(
                 xa_air_opt_l_cmp_op_p(op),
@@ -3874,6 +3944,75 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else {
         return nfn;
       }
+    }
+  }
+}
+
+/// True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+/// `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+[[nodiscard]] AlVal xa_air_opt_tag0_i64_p(auto y, auto fx) {
+  if (!al_truthy(xa_air_opt_licm_var_p(y))) {
+    return nullptr;
+  } else {
+    const auto op = xa_air_opt_loop_def_op(y, fx);
+    const auto as = xa_air_opt_loop_def_args(y, fx);
+    const auto n = xa_list_len(as);
+    if (al_equal(op, "l.val.bits") &&
+      (n == int64_t{1}) &&
+      al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{0}, as)))) {
+      return xa_air_opt_tags_has_p(
+        xa_air_opt_licm_facts_of(al_nth(int64_t{1}, al_nth(int64_t{0}, as)), al_at_c<2>(fx)),
+        "fix"
+      );
+    } else if (al_equal(op, "l.shl") && (n == int64_t{2})) {
+      const auto k = xa_air_opt_loop_imm(al_nth(int64_t{1}, as));
+      return (al_is_int(k) && (k >= int64_t{3}) && (k <= int64_t{60}));
+    } else if (al_equal(op, "l.and") && (n == int64_t{2})) {
+      const auto k1 = xa_air_opt_loop_imm(al_nth(int64_t{1}, as));
+      const auto k0 = xa_air_opt_loop_imm(al_nth(int64_t{0}, as));
+      return ((al_is_int(k1) && (al_mod(k1, int64_t{8}) == int64_t{0})) ||
+        (al_is_int(k0) && (al_mod(k0, int64_t{8}) == int64_t{0})));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks.
+[[nodiscard]] AlVal xa_air_opt_low20(auto m) {
+  const auto r = al_mod(m, int64_t{1048576});
+  if (r < int64_t{0}) {
+    return (r + int64_t{1048576});
+  } else {
+    return r;
+  }
+}
+
+/// True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+/// (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+/// so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+[[nodiscard]] AlVal xa_air_opt_or_disjoint_p(auto x, auto c, auto fx) {
+  if ((!al_is_int(c)) ||
+    (c < int64_t{0}) ||
+    (c >= int64_t{1048576}) ||
+    (!al_truthy(xa_air_opt_licm_var_p(x)))) {
+    return nullptr;
+  } else {
+    const auto op = xa_air_opt_loop_def_op(x, fx);
+    const auto args = xa_air_opt_loop_def_args(x, fx);
+    const auto n = xa_list_len(args);
+    const auto k1 = al_if((n == int64_t{2}), [&]() { return xa_air_opt_loop_imm(al_nth(int64_t{1}, args)); }, [&]() { return nullptr; });
+    const auto k0 = al_if((n == int64_t{2}), [&]() { return xa_air_opt_loop_imm(al_nth(int64_t{0}, args)); }, [&]() { return nullptr; });
+    if (al_equal(op, "l.shl") && al_is_int(k1) && (k1 >= int64_t{1}) && (k1 <= int64_t{20})) {
+      const auto extra = (al_truthy(xa_air_opt_tag0_i64_p(al_nth(int64_t{0}, args), fx)) ? int64_t{3} : int64_t{0});
+      const auto tz = al_fx_add(k1, extra);
+      return (c < al_shl(int64_t{1}, al_if((tz > int64_t{20}), [&]() { return int64_t{20}; }, [&]() { return tz; })));
+    } else if (al_equal(op, "l.and") && al_is_int(k1)) {
+      return ((xa_air_opt_low20(k1) & c) == int64_t{0});
+    } else if (al_equal(op, "l.and") && al_is_int(k0)) {
+      return ((xa_air_opt_low20(k0) & c) == int64_t{0});
+    } else {
+      return nullptr;
     }
   }
 }

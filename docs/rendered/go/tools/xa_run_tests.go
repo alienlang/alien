@@ -4106,6 +4106,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"m8-simd-copy-bce-a64",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"m8t4",
+				xrtAlnScript(repo, "tests/compiler/m8_simd_copy_bce_a64_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"o2-licm-loopsroa-soundness",
 			"",
 			[]any{

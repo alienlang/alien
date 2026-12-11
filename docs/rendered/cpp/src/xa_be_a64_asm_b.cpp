@@ -5969,6 +5969,65 @@ template <typename C> inline auto al_reverse(const C& xs) {
       edge_m,
       al_cons(ins, acc)
     );
+  } else if (al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fsqrt-d")) || al_equal(xar_case_k, al_sym("fmadd-d")) || al_equal(xar_case_k, al_sym("fmsub-d")) || al_equal(xar_case_k, al_sym("fmov-dd")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("fsqrt-s")) || al_equal(xar_case_k, al_sym("fmadd-s")) || al_equal(xar_case_k, al_sym("fmsub-s")) || al_equal(xar_case_k, al_sym("fmov-ss")) || al_equal(xar_case_k, al_sym("fcvt-ds")) || al_equal(xar_case_k, al_sym("fcvt-sd"))) {
+    if (al_eq(op, al_sym("fmov-dd")) && al_equal(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins))) {
+      return xa_be_a64_peep_run_r6(
+        r1,
+        cfg,
+        safe_slot_min,
+        fpd_env,
+        fpd1,
+        copy_m,
+        and_m,
+        slot_m,
+        nullptr,
+        ext_m,
+        kt,
+        cmp_sig,
+        mvclr_p,
+        edge_m,
+        acc
+      );
+    } else {
+      const auto fret = xa_be_a64_peep_try_fp_retarget(ins, r1);
+      if (!al_is_null(fret)) {
+        return xa_be_a64_peep_run_r6(
+          al_cons(fret, al_tail(r1)),
+          cfg,
+          safe_slot_min,
+          fpd_env,
+          fpd1,
+          copy_m,
+          and_m,
+          slot_m,
+          nullptr,
+          ext_m,
+          kt,
+          cmp_sig,
+          mvclr_p,
+          edge_m,
+          acc
+        );
+      } else {
+        return xa_be_a64_peep_run_r6(
+          r1,
+          cfg,
+          safe_slot_min,
+          fpd_env,
+          fpd1,
+          copy_m,
+          and_m,
+          slot_m,
+          nullptr,
+          ext_m,
+          kt,
+          cmp_sig,
+          mvclr_p,
+          edge_m,
+          al_cons(ins, acc)
+        );
+      }
+    }
   } else {
     return xa_be_a64_peep_run_r6(
       r1,
