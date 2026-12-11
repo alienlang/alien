@@ -21,9 +21,10 @@
     pubsub-publish pubsub-stop
     acr-otp-self-check)
   (import acr_supervisor :as sup)
+  (import acr_ref :as ref)
 
   ;; ================================================================
-  ;; Runtime Hook: demonitor
+  ;; Runtime Hooks & Correlation Helpers
   ;; ================================================================
 
   ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_demonitor) ref).
@@ -31,9 +32,26 @@
     (let ((_s (self)))
       (if (pidp _s) (fx>= ref 0) nil)))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
   ;; Cancel an active remote monitor by reference to avoid stale down messages.
   (def- otp-demonitor ((ref i64)) -> bool !actors
     (__acr_rt_demonitor ref))
+
+  ;; Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+  (def- otp-fresh-ref () -> i64 (!io !actors)
+    (let ((r (ref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Clamp a non-negative millisecond duration to 1_000_000_000 ms so ns scaling and grace additions never wrap i64.
+  (def- otp-clamp-ms ((ms i64)) -> i64
+    (cond
+      ((fx<= ms 0) 0)
+      ((fx> ms 1000000000) 1000000000)
+      (t ms)))
 
   ;; Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
   (defmacro recv-match-opt (neg-expr after-expr default-expr &rest clauses)
@@ -129,9 +147,10 @@
   (def (gen-call q r k) ((srv (pid (GenMsg q r k))) (req q) (timeout-ms i64)) -> (? r) (!io !actors)
     (gen-flush-stale)
     (let* (((me (pid (GenReply r))) (self))
-           (ref (sys-time-ns))
-           (_p (spawn (lambda () (gen-call-proxy srv req ref me timeout-ms)) nil)))
-      (recv-match-opt timeout-ms (fx+ timeout-ms 2000) nil
+           (ref (otp-fresh-ref))
+           (tms (if (fx< timeout-ms 0) -1 (otp-clamp-ms timeout-ms)))
+           (_p (spawn (lambda () (gen-call-proxy srv req ref me tms)) nil)))
+      (recv-match-opt tms (fx+ tms 2000) nil
         ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
         ((GenCallFailed r2) :when (fx= r2 ref) nil))))
 
@@ -144,14 +163,15 @@
   (def (gen-stop q r k) ((srv (pid (GenMsg q r k))) (timeout-ms i64)) -> bool (!io !actors)
     (gen-flush-stale)
     (let* (((me (pid (GenReply r))) (self))
-           (ref (sys-time-ns))
+           (ref (otp-fresh-ref))
+           (tms (otp-clamp-ms timeout-ms))
            (mref (monitor srv)))
       (send srv (GenStop ref me))
       (let ((how (recv-match
                    ((GenStopped r2) :when (fx= r2 ref) 'stopped)
                    ((list 'down p _) :when (and (pidp p) (equal p srv)) 'down)
                    ((list ':DOWN mr _ _) :when (and (numberp mref) (equal mr mref)) 'down)
-                   ((:after timeout-ms) nil))))
+                   ((:after tms) nil))))
         (if (numberp mref) (otp-demonitor (fx+ mref 0)) nil)
         (cond
           ((null how) nil)
@@ -189,12 +209,12 @@
     (max-restarts i64)
     (max-seconds i64))
 
-  ;; Prune restart timestamps older than the sliding window cutoff.
-  (def- dsup-prune-ts ((ts (list i64)) (cutoff i64) (acc (list i64))) -> (list i64)
+  ;; Prune restart timestamps strictly older than window-ns relative to now (overflow-proof age check).
+  (def- dsup-prune-ts ((ts (list i64)) (now i64) (window-ns i64) (acc (list i64))) -> (list i64)
     (cond
       ((null ts) (reverse acc))
-      ((>= (car ts) cutoff) (dsup-prune-ts (cdr ts) cutoff (cons (car ts) acc)))
-      (t (dsup-prune-ts (cdr ts) cutoff acc))))
+      ((fx<= (fx- now (car ts)) window-ns) (dsup-prune-ts (cdr ts) now window-ns (cons (car ts) acc)))
+      (t (dsup-prune-ts (cdr ts) now window-ns acc))))
 
   ;; Spawn a child that links itself to the supervisor before running its body, so a fast
   ;; normal exit can never race the link into a spurious noproc crash report.
@@ -210,13 +230,14 @@
   (def- (dsup-await-downs m) ((waiting (map (pid m) bool)) (deadline-ns i64)) -> (map (pid m) bool) (!io !actors)
     (if (fx= (len waiting) 0)
       waiting
-      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
+      (let ((rem (fx- deadline-ns (sys-time-ns))))
+        (if (fx<= rem 0)
           waiting
-          (recv-match
-            ((list 'down p _) :when (and (pidp p) (has waiting p))
-             (dsup-await-downs (del waiting p) deadline-ns))
-            ((:after rem-ms) waiting))))))
+          (let ((rem-ms (fx+ 1 (fx/ (fx- rem 1) 1000000))))
+            (recv-match
+              ((list 'down p _) :when (and (pidp p) (has waiting p))
+               (dsup-await-downs (del waiting p) deadline-ns))
+              ((:after rem-ms) waiting)))))))
 
   ;; Monitor and kill every child pid without waiting, collecting the pids that owe a 'down.
   (def- (dsup-kill-pids m) ((pids (list (pid m))) (acc (map (pid m) bool))) -> (map (pid m) bool) !actors
@@ -235,8 +256,17 @@
 
   ;; Kill all children concurrently and wait for them under one shared deadline; t when all died.
   (def- (dsup-kill-all m) ((ch (map sym (pid m))) (timeout-ms i64)) -> bool (!io !actors)
-    (let* ((waiting (dsup-kill-pids (dsup-pids-of (map-keys ch) ch nil) (map)))
-           (left (dsup-await-downs waiting (+ (sys-time-ns) (* timeout-ms 1000000)))))
+    (let* ((tms (otp-clamp-ms timeout-ms))
+           (waiting (dsup-kill-pids (dsup-pids-of (map-keys ch) ch nil) (map)))
+           (left (dsup-await-downs waiting (fx+ (sys-time-ns) (fx* tms 1000000)))))
+      (fx= (len left) 0)))
+
+  ;; Kill both live children and unreaped zombies concurrently under one shared deadline.
+  (def- (dsup-kill-both m) ((ch (map sym (pid m))) (zs (map sym (pid m))) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((tms (otp-clamp-ms timeout-ms))
+           (all-pids (dsup-pids-of (map-keys zs) zs (dsup-pids-of (map-keys ch) ch nil)))
+           (waiting (dsup-kill-pids all-pids (map)))
+           (left (dsup-await-downs waiting (fx+ (sys-time-ns) (fx* tms 1000000)))))
       (fx= (len left) 0)))
 
   ;; Collect (pair id pid) entries from the children map tail-recursively.
@@ -292,7 +322,7 @@
          (send from (DynSupChildren ref (dsup-children-list (map-keys children) children nil)))
          (dsup-loop body st))
         ((DynSupStop ref from)
-         (dsup-kill-all children 5000)
+         (dsup-kill-both children zombies 5000)
          (send from (DynSupStopped ref))
          'stopped)
         ((list 'down dead-pid _)
@@ -308,12 +338,13 @@
               (dsup-loop body (dsup-with st (del children cid) zombies)))
              (t
               (let* ((now (sys-time-ns))
-                     (window-ns (* (dsupstate-max-seconds st) 1000000000))
-                     (cutoff (- now window-ns))
-                     (recent (cons now (dsup-prune-ts (dsupstate-restart-ts st) cutoff nil))))
-                (if (> (len recent) (dsupstate-max-restarts st))
+                     (win-sec (let ((s0 (dsupstate-max-seconds st)))
+                                (cond ((fx< s0 1) 1) ((fx> s0 1000000000) 1000000000) (t s0))))
+                     (window-ns (fx* win-sec 1000000000))
+                     (recent (cons now (dsup-prune-ts (dsupstate-restart-ts st) now window-ns nil))))
+                (if (fx> (len recent) (dsupstate-max-restarts st))
                   (progn
-                    (dsup-kill-all (del children cid) 5000)
+                    (dsup-kill-both (del children cid) zombies 5000)
                     'max-restarts)
                   (let ((new-pid (dsup-spawn-child me body cid)))
                     (dsup-loop body (make-dsupstate (put children cid new-pid) zombies recent
@@ -324,10 +355,15 @@
   ;; restart-intensity window; each child is linked to the supervisor before its body starts.
   (def (dyn-sup-start m r !ef) ((max-restarts i64) (max-seconds i64)
                                 (child-body (fn (sym) r !ef))) -> (pid (DynSupCmd m)) (!io !actors !ef)
-    (spawn (lambda ()
-      (sup/trap-exit t)
-      (dsup-loop child-body (make-dsupstate (map) (map) nil max-restarts max-seconds)))
-      nil))
+    (cond
+      ((fx< max-restarts 0) (error (cat "dyn-sup: max-restarts must be >= 0, got: " (str max-restarts))))
+      ((fx< max-seconds 1) (error (cat "dyn-sup: max-seconds must be >= 1, got: " (str max-seconds))))
+      (t
+       (let ((wsec (if (fx> max-seconds 1000000000) 1000000000 max-seconds)))
+         (spawn (lambda ()
+           (sup/trap-exit t)
+           (dsup-loop child-body (make-dsupstate (map) (map) nil max-restarts wsec)))
+           nil)))))
 
   ;; Discard dynamic-supervisor replies left over from earlier timed-out calls.
   (def- (dsup-flush-stale m) () -> bool !actors
@@ -338,17 +374,19 @@
       ((DynSupStopped _) (dsup-flush-stale))
       ((:after 0) t)))
 
-  ;; Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+  ;; Emit a synchronous dynamic-supervisor RPC: fast-fail if dead, flush stale replies, match on fresh ref.
   (defmacro dsup-rpc (sup-pid msg-ctor msg-args reply-ctor has-val)
     (let ((reply-pat (if has-val (list reply-ctor 'r2 'val) (list reply-ctor 'r2)))
           (reply-res (if has-val 'val 't)))
-      (list 'progn
-        (list 'dsup-flush-stale)
-        (list 'let* (list (list (list 'me (list 'pid (list 'DynSupReply 'm))) '(self)) '(ref (sys-time-ns)))
-          (list 'send sup-pid (cons msg-ctor (cons 'ref (cons 'me msg-args))))
-          (list 'recv-match
-            (list reply-pat ':when '(fx= r2 ref) reply-res)
-            '((:after 10000) nil))))))
+      (list 'if (list 'not (list '__acr_rt_pid_alive sup-pid))
+        nil
+        (list 'progn
+          (list 'dsup-flush-stale)
+          (list 'let* (list (list (list 'me (list 'pid (list 'DynSupReply 'm))) '(self)) '(ref (otp-fresh-ref)))
+            (list 'send sup-pid (cons msg-ctor (cons 'ref (cons 'me msg-args))))
+            (list 'recv-match
+              (list reply-pat ':when '(fx= r2 ref) reply-res)
+              '((:after 10000) nil)))))))
 
   ;; Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying.
   (def (dyn-sup-start-child m) ((sup-pid (pid (DynSupCmd m))) (id sym)) -> (? (pid m)) (!io !actors)
@@ -484,6 +522,23 @@
       acc
       (tp-spawn-workers pool worker-fn (fx- n 1) (cons (tp-spawn-worker pool worker-fn) acc))))
 
+  ;; Keep only non-expired pending tasks in FIFO order, counting how many survive.
+  (def- (tp-filter-live a r) ((xs (list (TpPending a r))) (now i64)
+                              (acc (list (TpPending a r))) (n i64)) -> (pair (list (TpPending a r)) i64)
+    (if (null xs)
+      (cons (reverse acc) n)
+      (let* ((task (car xs))
+             (dl (tppending-deadline task)))
+        (if (and (fx> dl 0) (fx> now dl))
+          (tp-filter-live (cdr xs) now acc n)
+          (tp-filter-live (cdr xs) now (cons task acc) (fx+ n 1))))))
+
+  ;; Purge expired entries from both pending lists before enforcing max-pend so dead tasks cannot cause TpFull.
+  (def- (tp-purge-expired a r) ((st (TpState a r)) (now i64)) -> (TpState a r)
+    (let* ((all (append (tpstate-front st) (reverse (tpstate-back st))))
+           (kept (tp-filter-live all now nil 0)))
+      (upd-tpstate st (:front (car kept)) (:back nil) (:npend (cdr kept)))))
+
   ;; Pop the next pending task whose caller has not given up, dropping expired ones; returns
   ;; (pair task-or-nil state).
   (def- (tp-pop-live a r) ((st (TpState a r))) -> (pair (? (TpPending a r)) (TpState a r)) !io
@@ -538,20 +593,25 @@
           (busy (tpstate-busy st)))
       (recv-match
         ((TpSubmit ref caller arg dl)
-         (cond
-           ((not (null idle))
-            (let ((w (car idle)))
-              (send w (TpRunTask ref caller arg))
-              (tp-pool-loop pool-self worker-fn
-                (upd-tpstate st (:idle (cdr idle)) (:busy (put busy w (make-tpinflight ref caller)))))))
-           ((fx>= (tpstate-npend st) (tpstate-max-pend st))
-            (send caller (TpFull ref))
-            (tp-pool-loop pool-self worker-fn st))
-           (t
-            (tp-pool-loop pool-self worker-fn
-              (upd-tpstate st
-                (:back (cons (make-tppending ref caller arg dl) (tpstate-back st)))
-                (:npend (fx+ (tpstate-npend st) 1)))))))
+         (let ((now (sys-time-ns)))
+           (cond
+             ((and (fx> dl 0) (fx> now dl))
+              (tp-pool-loop pool-self worker-fn st))
+             ((not (null idle))
+              (let ((w (car idle)))
+                (send w (TpRunTask ref caller arg))
+                (tp-pool-loop pool-self worker-fn
+                  (upd-tpstate st (:idle (cdr idle)) (:busy (put busy w (make-tpinflight ref caller)))))))
+             (t
+              (let ((st1 (if (fx>= (tpstate-npend st) (tpstate-max-pend st)) (tp-purge-expired st now) st)))
+                (if (fx>= (tpstate-npend st1) (tpstate-max-pend st1))
+                  (progn
+                    (send caller (TpFull ref))
+                    (tp-pool-loop pool-self worker-fn st1))
+                  (tp-pool-loop pool-self worker-fn
+                    (upd-tpstate st1
+                      (:back (cons (make-tppending ref caller arg dl) (tpstate-back st1)))
+                      (:npend (fx+ (tpstate-npend st1) 1))))))))))
         ((TpDone ref caller result worker-pid)
          (if (and (has busy worker-pid)
                   (fx= (tpinflight-ref (get busy worker-pid)) ref)
@@ -607,20 +667,57 @@
       ((TpFull _) (tp-flush-stale))
       ((:after 0) t)))
 
-  ;; Submit a serializable argument and block until result, worker crash, full queue, or timeout
+  ;; Wait in a task-pool submit proxy for the pool reply, pool exit (link/monitor), or timeout.
+  (def- (tp-proxy-wait a r) ((pool (pid (TaskPoolCmd a r))) (ref i64) (mref i64)
+                             (timeout-ms i64)) -> (TaskPoolReply r) (!io !actors)
+    (recv-match-opt timeout-ms timeout-ms (TpError ref)
+      ((TpResult r2 result) :when (fx= r2 ref) (TpResult ref result))
+      ((TpError r2) :when (fx= r2 ref) (TpError ref))
+      ((TpFull r2) :when (fx= r2 ref) (TpFull ref))
+      ((list 'exit p _) :when (equal p pool) (TpError ref))
+      ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) (TpError ref))))
+
+  ;; One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+  ;; crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+  (def- (tp-submit-proxy a r) ((pool (pid (TaskPoolCmd a r))) (arg a) (ref i64) (dl i64)
+                               (caller (pid (TaskPoolReply r))) (timeout-ms i64)) -> sym (!io !actors)
+    (sup/trap-exit t)
+    (sup/link pool)
+    (let* (((me (pid (TaskPoolReply r))) (self))
+           (mref (recv-match
+                   ((list 'exit p why) :when (and (equal p pool) (eq why 'noproc))
+                    (let ((m (monitor pool)))
+                      (if (numberp m) (fx+ m 0) -1)))
+                   ((:after 0) 0))))
+      (if (fx< mref 0)
+        (progn
+          (send caller (TpError ref))
+          'noproc)
+        (progn
+          (send pool (TpSubmit ref me arg dl))
+          (let ((rep (tp-proxy-wait pool ref mref timeout-ms)))
+            (if (fx> mref 0) (otp-demonitor mref) (sup/unlink pool))
+            (send caller rep)
+            'done)))))
+
+  ;; Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
   ;; (nil for all failures); a task still queued at its deadline is dropped unexecuted.
   (def (task-pool-submit a r) ((pool (pid (TaskPoolCmd a r)))
                                (arg a)
                                (timeout-ms i64)) -> (? r) (!io !actors)
-    (tp-flush-stale)
-    (let* (((me (pid (TaskPoolReply r))) (self))
-           (ref (sys-time-ns))
-           (dl (if (fx< timeout-ms 0) 0 (fx+ ref (fx* timeout-ms 1000000)))))
-      (send pool (TpSubmit ref me arg dl))
-      (recv-match-opt timeout-ms timeout-ms nil
-        ((TpResult r2 result) :when (fx= r2 ref) result)
-        ((TpError r2) :when (fx= r2 ref) nil)
-        ((TpFull r2) :when (fx= r2 ref) nil))))
+    (if (not (__acr_rt_pid_alive pool))
+      nil
+      (progn
+        (tp-flush-stale)
+        (let* (((me (pid (TaskPoolReply r))) (self))
+               (ref (otp-fresh-ref))
+               (tms (if (fx< timeout-ms 0) -1 (otp-clamp-ms timeout-ms)))
+               (dl (if (fx< tms 0) 0 (fx+ (sys-time-ns) (fx* tms 1000000))))
+               (_p (spawn (lambda () (tp-submit-proxy pool arg ref dl me tms)) nil)))
+          (recv-match-opt tms (fx+ tms 2000) nil
+            ((TpResult r2 result) :when (fx= r2 ref) result)
+            ((TpError r2) :when (fx= r2 ref) nil)
+            ((TpFull r2) :when (fx= r2 ref) nil))))))
 
   ;; Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
   (def (task-pool-stop a r) ((pool (pid (TaskPoolCmd a r)))) -> bool !actors
@@ -774,11 +871,21 @@
   (def (pubsub-publish q) ((ps (pid (PubSubCmd q))) (topic sym) (msg q)) -> bool !actors
     (send ps (PsPublish topic msg)))
 
+  ;; Discard pub-sub stop replies left over from earlier timed-out calls.
+  (def- ps-flush-stale () -> bool !actors
+    (recv-match
+      ((PubSubStopped _) (ps-flush-stale))
+      ((:after 0) t)))
+
   ;; Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
   (def (pubsub-stop q) ((ps (pid (PubSubCmd q)))) -> bool (!io !actors)
-    (let* (((me (pid PubSubReply)) (self))
-           (ref (sys-time-ns)))
-      (send ps (PsStop ref me))
-      (recv-match
-        ((PubSubStopped r2) :when (fx= r2 ref) t)
-        ((:after 5000) nil)))))
+    (if (not (__acr_rt_pid_alive ps))
+      nil
+      (progn
+        (ps-flush-stale)
+        (let* (((me (pid PubSubReply)) (self))
+               (ref (otp-fresh-ref)))
+          (send ps (PsStop ref me))
+          (recv-match
+            ((PubSubStopped r2) :when (fx= r2 ref) t)
+            ((:after 5000) nil)))))))
