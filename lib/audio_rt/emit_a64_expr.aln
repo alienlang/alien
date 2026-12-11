@@ -26,6 +26,7 @@
   (import audio_rt.a64_buf :as buf)
   (import audio_rt.a64_regalloc :as ra)
   (import audio_rt.emit_a64_ops :as ops)
+  (import audio_rt.emit_a64_gemv :as gemv)
 
   ;; Re-export `LocSlot` / `LocPool` constructors & accessors for `emit_a64` and `emit_a64_xf`.
   (type LocSlot ra/LocSlot)
@@ -495,10 +496,14 @@
                    (buf/b-ldr-sp b (if (equal ty (ir/TI64)) 1 0) reload-reg off (R-TMP1)))))
         (cons b1 reload-reg))))
 
-  ;; Return register number if `e` is an `XVar` resident in a register, else `-1`.
+  ;; Return register number if `e` is a register-resident `XVar` or `XIdx (IVar ...)`, else `-1`.
   (def- var-reg-of ((env (map str ra/LocSlot)) (e ir/Expr)) -> i64
     (match e
       ((ir/XVar nm)
+       (if-some (sl (map-get env nm))
+         (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
+         -1))
+      ((ir/XIdx (ir/IVar nm))
        (if-some (sl (map-get env nm))
          (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
          -1))
@@ -945,11 +950,13 @@
         ((ir/XFCmp op cty ca cb)
          (cond
            ((and (equal op (ir/FEq)) (equal cty ty) (equal ca cb) (equal ca a))
-            (let* ((px (eval-op b ctx env wrote ca depth))
-                   (pf (eval-op (car px) ctx env wrote rhs (cdr (cdr px))))
-                   (mx (mat-op (car pf) ctx ty (car (cdr px)) 5))
-                   (mf (mat-op (car mx) ctx ty (car (cdr pf)) 6)))
-              (ops/emit-denan (car mf) ty dst (cdr mx) (cdr mf))))
+            (if (and (equal ty (ir/TF32)) (opt/expr-nonnan-f32-p (StepCtxRec-nn-vars ctx) ca))
+              (eval-expr-to b ctx env wrote ca dst depth)
+              (let* ((px (eval-op b ctx env wrote ca depth))
+                     (pf (eval-op (car px) ctx env wrote rhs (cdr (cdr px))))
+                     (mx (mat-op (car pf) ctx ty (car (cdr px)) 5))
+                     (mf (mat-op (car mx) ctx ty (car (cdr pf)) 6)))
+                (ops/emit-denan (car mf) ty dst (cdr mx) (cdr mf)))))
            ((and is-sc (or (equal cty (ir/TF32)) (equal cty (ir/TF64))))
             (eval-select-4op b ctx env wrote cty ty ca cb a rhs depth
               (lambda ((b0 buf/A64Buf) (rca i64) (rcb i64) (ra i64) (rb i64)) -> buf/A64Buf
@@ -1254,11 +1261,13 @@
          (ops/emit-icmp (car mb) op ty dst (cdr ma) (cdr mb))))
       ((ir/XSelect ty m a rhs) (eval-select b ctx env wrote ty m a rhs dst depth))
       ((ir/XGuard ty a r)
-       (let* ((pa (eval-op b ctx env wrote a depth))
-              (pr (eval-op (car pa) ctx env wrote r (cdr (cdr pa))))
-              (ma (mat-op (car pr) ctx ty (car (cdr pa)) 5))
-              (mr (mat-op (car ma) ctx ty (car (cdr pr)) 6)))
-         (ops/emit-guard (car mr) ty dst (cdr ma) (cdr mr))))
+       (if (and (equal ty (ir/TF32)) (finite-const-p (StepCtxRec-fin-vars ctx) ty a))
+         (eval-expr-to b ctx env wrote a dst depth)
+         (let* ((pa (eval-op b ctx env wrote a depth))
+                (pr (eval-op (car pa) ctx env wrote r (cdr (cdr pa))))
+                (ma (mat-op (car pr) ctx ty (car (cdr pa)) 5))
+                (mr (mat-op (car ma) ctx ty (car (cdr pr)) 6)))
+           (ops/emit-guard (car mr) ty dst (cdr ma) (cdr mr)))))
       ((ir/XCvt op fr to a)
        (let* ((pa (eval-op b ctx env wrote a depth))
               (ma (mat-op (car pa) ctx fr (car (cdr pa)) 5)))
@@ -1454,7 +1463,11 @@
                          (b6 (buf/buf-def-lbl (car re) l-end)))
                     (cons b6 (cons lp-e (cons env (cons (cdr (cdr (cdr rt))) pf))))))
                  ((ir/SFor vn n body)
-                  (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
+                  (if-some (bg (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) env vn n body
+                                 (lambda ((bx buf/A64Buf) (ix ir/IExpr) (d i64)) -> buf/A64Buf
+                                   (eval-iexpr-to bx ctx env ix d 0))))
+                    (cons bg (cons lp (cons env (cons wrote pf))))
+                    (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
                          (pvc (if (fx>= n 2)
                                 (emit-pin-vconsts-for b lp1 (StepCtxRec-vconsts ctx) body 4)
                                 (cons b (cons lp1 (StepCtxRec-vconsts ctx)))))
@@ -1483,7 +1496,7 @@
                          (rb (emit-stmts-w b3p ctx-b lp3 (map-put env vn sl) wrote body t))
                          (b4 (buf/buf-def-lbl (buf/buf-b (emit-loop-inc (car rb) ctx sl) l-top) l-end))
                          (lp-out (ra/lp-reset-to lp (car (cdr rb)))))
-                    (cons b4 (cons lp-out (cons env (cons (cdr (cdr (cdr rb))) pf))))))
+                    (cons b4 (cons lp-out (cons env (cons (cdr (cdr (cdr rb))) pf)))))))
                  ((ir/SLoopExit vn n test body)
                   (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
                          (env1 (map-put env vn sl))

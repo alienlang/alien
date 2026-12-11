@@ -192,6 +192,15 @@
 
   ;; ---- Segment-level LICM Hoisting, `KState` Promotion & Inner Frame Step Emission ----
 
+  ;; True when statement list `ss` contains an inner `SFor` or `SLoopExit` loop.
+  (def- stmts-has-loop-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SFor _ _ _) t)
+        ((ir/SLoopExit _ _ _ _) t)
+        ((ir/SIf _ th el) (or (stmts-has-loop-p th) (stmts-has-loop-p el) (stmts-has-loop-p (cdr ss))))
+        (_ (stmts-has-loop-p (cdr ss))))))
+
   ;; Emit segment-hoisted `SLet`s and register-resident `KState` promotions (leaving XMM/YMM headroom for inner loops).
   (def- emit-seg-hoist ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (n-fr i64) (rem-b i64)
                         (eval-base i64) (loc-base i64) (out-base i64)
@@ -218,12 +227,17 @@
                   (ctx (ex/stepctx-with-accum-v4s (ex/stepctx-with-ymm ctx0 ymm-p) av4))
                   (used-v0 (fx- vcap (ra/lp-free-vregs-cap lp vcap)))
                   (inner-pk (car (ra/stmts-peak-regs (cdr sp))))
-                  (need-in (cond ((fx< inner-pk 2) 2) ((fx> inner-pk 5) 5) (t inner-pk)))
+                  (has-loop (stmts-has-loop-p (cdr sp)))
+                  (need-in (cond
+                             (has-loop (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 7) 7) (t inner-pk)))
+                             ((fx< inner-pk 2) 2)
+                             ((fx> inner-pk 6) 6)
+                             (t inner-pk)))
                   ;; Pre-plan `KState` promotion first so we know exact state register demand before sizing `hcap`!
                   (excl (opt/excl-kstate-rns k si (delay-rns (sc/program-delays p) nil)))
                   (free-v0 (ra/lp-free-vregs-cap lp vcap))
                   (free-g0 (ra/lp-free-gregs lp))
-                  (ks-res0 (cond ((fx> n-fr 1) 4) ((fx<= inner-pk 3) 2) ((fx< need-in 4) need-in) (t 4)))
+                  (ks-res0 (cond ((fx> n-fr 1) 4) ((fx<= inner-pk 3) 2) (has-loop 4) ((fx< need-in 6) need-in) (t 6)))
                   (ks-cap0 (if (and (fx> free-v0 ks-res0) (fx> free-g0 0))
                              (let ((c (fx- free-v0 ks-res0))) (if (fx> c 10) 10 c)) 0))
                   (kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap0))
@@ -233,11 +247,12 @@
                   (need-y (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 5) 5) (t inner-pk)))
                   (rem-hoist-v (if ymm-p
                                  (fx- (fx- vcap (fx+ n-ks need-y)) used-v0)
-                                 (fx- (fx- vcap need-in) used-v0)))
+                                 (fx- (fx- vcap (fx+ n-ks need-in)) used-v0)))
                   (hcap (cond
                           ((fx> n-fr 1) 0)
                           ((and (not ymm-p) (fx> (len (car sp)) 12)) 0)
                           ((fx<= rem-hoist-v 0) 0)
+                          ((and has-loop (fx> rem-hoist-v 3)) 3)
                           ((fx> rem-hoist-v 8) 8)
                           (t rem-hoist-v)))
                   (hr (ex/emit-hoist-stmts-cap b ctx lp (car sp) (cdr sp) hcap))
@@ -246,7 +261,7 @@
                   (h-tw (ex/stmts-collect-twos (car sp) (map)))
                   (free-v (ra/lp-free-vregs-cap lp1 vcap))
                   (free-g (ra/lp-free-gregs lp1))
-                  (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) ((fx< need-in 4) need-in) (t 4)))
+                  (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) (has-loop 4) ((fx< need-in 6) need-in) (t 6)))
                   (ks-cap (if (and (fx> free-v ks-res) (fx> free-g 0))
                             (let ((c (fx- free-v ks-res))) (if (fx> c 10) 10 c)) 0))
                   (kp (if (fx= ks-cap ks-cap0) kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
