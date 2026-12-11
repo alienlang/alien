@@ -1727,6 +1727,199 @@ theorem gp18_jni_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 
     · simp only [hgt, ↓reduceDIte]; omega
     · simp only [hgt, ↓reduceDIte]; omega
 
+-- ===========================================================================
+-- G-P19: Wasm32 SIMD128 f64x2 Early-Exit 2D Distance Pre-Loop Soundness
+-- ===========================================================================
+
+theorem gp19_u32_no_wrap_bounds (iv endb : Int)
+    (hi0 : -1000000 ≤ iv) (hi1 : iv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_u32_no_wrap_p_typed iv endb = 1 →
+      (0 ≤ iv ∧ iv + 16 ≤ 2147483648 ∧ 0 ≤ endb ∧ endb ≤ 2147483632) := by
+  unfold game_wasm_f64x2_guard_g19_u32_no_wrap_p_typed
+  rw [wrap_id iv (by omega) (by omega), wrap_id endb (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 2147483632 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp19_tlim_safe_no_underflow (tiv endb : Int)
+    (hi0 : -1000000 ≤ tiv) (hi1 : tiv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_tlim_safe_p_typed tiv endb = 1 →
+      (0 ≤ tiv ∧ 0 ≤ endb - 16 ∧ tiv ≤ endb - 16) := by
+  unfold game_wasm_f64x2_guard_g19_tlim_safe_p_typed
+  have hadd : aFxAddInt tiv 16 = tiv + 16 := by
+    unfold aFxAddInt
+    rw [wrap_id tiv (by omega) (by omega), wrap_id 16 (by decide) (by decide)]
+    exact wrap_id (tiv + 16) (by omega) (by omega)
+  rw [hadd, wrap_id tiv (by omega) (by omega), wrap_id endb (by omega) (by omega),
+      wrap_id (tiv + 16) (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 2147483632 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+private theorem fmod_nonneg_eq_emod (x d : Int) (hx : 0 ≤ x) (hd : 0 < d) :
+    x.fmod d = x % d := by
+  cases x with
+  | ofNat m =>
+    cases d with
+    | ofNat k =>
+      cases m with
+      | zero => simp [Int.fmod]
+      | succ m' =>
+        change Int.fmod (Int.ofNat (m' + 1)) (Int.ofNat k) = Int.ofNat (m' + 1) % Int.ofNat k
+        simp [Int.fmod]
+    | negSucc _ => omega
+  | negSucc _ => omega
+
+theorem gp19_bitmask_hit_offset_exact (tiv m : Int)
+    (ht0 : 0 ≤ tiv) (ht1 : tiv ≤ 2147483616) (hm0 : 1 ≤ m) (hm1 : m ≤ 3) :
+    let hit := game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed tiv m
+    (m = 1 → hit = tiv) ∧ (m = 3 → hit = tiv) ∧ (m = 2 → hit = tiv + 8) ∧
+    (tiv ≤ hit ∧ hit < tiv + 16) := by
+  dsimp only
+  unfold game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed
+  have hadd : aFxAddInt tiv 8 = tiv + 8 := by
+    unfold aFxAddInt
+    rw [wrap_id tiv (by omega) (by omega), wrap_id 8 (by decide) (by decide)]
+    exact wrap_id (tiv + 8) (by omega) (by omega)
+  have hmod : aFxModInt m 2 = m % 2 := by
+    unfold aFxModInt
+    rw [wrap_id m (by omega) (by omega), wrap_id 2 (by decide) (by decide)]
+    simp only [show ((2 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    rw [fmod_nonneg_eq_emod m 2 (by omega) (by decide)]
+    exact wrap_id (m % 2) (by omega) (by omega)
+  rw [hmod, hadd, wrap_id (m % 2) (by omega) (by omega), wrap_id 1 (by decide) (by decide)]
+  split <;> omega
+
+theorem gp19_lane_pair_in_bounds_both_lanes (tiv endb vlen : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000)
+    (hv0 : 0 ≤ vlen) (hv1 : vlen ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p_typed tiv endb vlen = 1 →
+      (0 ≤ tiv / 8 ∧ tiv / 8 < vlen ∧ (tiv + 8) / 8 < vlen) := by
+  unfold game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p_typed
+  have hadd : aFxAddInt tiv 16 = tiv + 16 := by
+    unfold aFxAddInt
+    rw [wrap_id tiv (by omega) (by omega), wrap_id 16 (by decide) (by decide)]
+    exact wrap_id (tiv + 16) (by omega) (by omega)
+  have hmul : aFxMulInt vlen 8 = vlen * 8 := by
+    unfold aFxMulInt
+    rw [wrap_id vlen (by omega) (by omega), wrap_id 8 (by decide) (by decide)]
+    exact wrap_id (vlen * 8) (by omega) (by omega)
+  rw [hadd, hmul,
+      wrap_id tiv (by omega) (by omega), wrap_id endb (by omega) (by omega),
+      wrap_id (tiv + 16) (by omega) (by omega), wrap_id (vlen * 8) (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split
+  · intro _
+    rename_i hc
+    have htge : 0 ≤ tiv := by omega
+    have hele : tiv + 16 ≤ endb := by omega
+    have hbl : endb ≤ vlen * 8 := by omega
+    omega
+  · intro h; omega
+
+theorem gp19_tail_at_most_one_elem (tiv endb : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_tail_at_most_one_p_typed tiv endb = 1 →
+      (endb - tiv = 0 ∨ endb - tiv = 8) := by
+  unfold game_wasm_f64x2_guard_g19_tail_at_most_one_p_typed
+  have hadd : aFxAddInt tiv 16 = tiv + 16 := by
+    unfold aFxAddInt
+    rw [wrap_id tiv (by omega) (by omega), wrap_id 16 (by decide) (by decide)]
+    exact wrap_id (tiv + 16) (by omega) (by omega)
+  rw [hadd,
+      wrap_id tiv (by omega) (by omega), wrap_id endb (by omega) (by omega),
+      wrap_id (tiv + 16) (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split
+  · rename_i hc
+    intro _
+    have htge : 0 ≤ tiv := by omega
+    have hege : 0 ≤ endb := by omega
+    have hmt : aFxModInt tiv 8 = tiv % 8 := by
+      unfold aFxModInt
+      rw [wrap_id tiv (by omega) (by omega), wrap_id 8 (by decide) (by decide)]
+      simp only [show ((8 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+      rw [fmod_nonneg_eq_emod tiv 8 htge (by decide)]
+      exact wrap_id (tiv % 8) (by omega) (by omega)
+    have hme : aFxModInt endb 8 = endb % 8 := by
+      unfold aFxModInt
+      rw [wrap_id endb (by omega) (by omega), wrap_id 8 (by decide) (by decide)]
+      simp only [show ((8 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+      rw [fmod_nonneg_eq_emod endb 8 hege (by decide)]
+      exact wrap_id (endb % 8) (by omega) (by omega)
+    rw [hmt, hme, wrap_id (tiv % 8) (by omega) (by omega), wrap_id (endb % 8) (by omega) (by omega)] at hc
+    omega
+  · intro h; omega
+
+-- ===========================================================================
+-- G-P20: AIR-L 2-Param PTW, Read-Only PWF, Polymorphic lpres & Cousot Widening
+-- ===========================================================================
+
+theorem gp20_ro_callee_preserves_pwf_iff (w a c h : Int)
+    (hw0 : -1000 ≤ w) (hw1 : w ≤ 1000) (ha0 : -1000 ≤ a) (ha1 : a ≤ 1000)
+    (hc0 : -1000 ≤ c) (hc1 : c ≤ 1000) (hh0 : -1000 ≤ h) (hh1 : h ≤ 1000) :
+    game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed w a c h = 1 ↔
+      (w = 0 ∧ a = 0 ∧ c = 0 ∧ h = 0) := by
+  unfold game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed
+  rw [wrap_id w (by omega) (by omega), wrap_id a (by omega) (by omega),
+      wrap_id c (by omega) (by omega), wrap_id h (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp20_ptw_two_param_ok_iff (sb t0 s0 w0 t1 s1 w1 sub : Int)
+    (hsb0 : -1000 ≤ sb) (hsb1 : sb ≤ 1000)
+    (ht0a : -1000 ≤ t0) (ht0b : t0 ≤ 1000) (hs0a : -1000 ≤ s0) (hs0b : s0 ≤ 1000)
+    (hw0a : -1000 ≤ w0) (hw0b : w0 ≤ 1000) (ht1a : -1000 ≤ t1) (ht1b : t1 ≤ 1000)
+    (hs1a : -1000 ≤ s1) (hs1b : s1 ≤ 1000) (hw1a : -1000 ≤ w1) (hw1b : w1 ≤ 1000)
+    (hsuba : -1000 ≤ sub) (hsubb : sub ≤ 1000) :
+    game_ptw_ipa_guard_g20_ptw_two_param_ok_p_typed sb t0 s0 w0 t1 s1 w1 sub = 1 ↔
+      (sb ≠ 2 ∧ t0 = 5 ∧ s0 = sub ∧ w0 ≠ 0 ∧ t1 = 5 ∧ s1 = sub ∧ w1 ≠ 0) := by
+  unfold game_ptw_ipa_guard_g20_ptw_two_param_ok_p_typed
+  rw [wrap_id sb (by omega) (by omega), wrap_id t0 (by omega) (by omega),
+      wrap_id s0 (by omega) (by omega), wrap_id w0 (by omega) (by omega),
+      wrap_id t1 (by omega) (by omega), wrap_id s1 (by omega) (by omega),
+      wrap_id w1 (by omega) (by omega), wrap_id sub (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 2 (by decide) (by decide), wrap_id 5 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
+  split <;> omega
+
+theorem gp20_ptw_ext_tailcall_clears_retk (inCands rk : Int)
+    (hc0 : -1000 ≤ inCands) (hc1 : inCands ≤ 1000) :
+    (inCands ≠ 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = 0) ∧
+    (inCands = 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = rk) := by
+  unfold game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed
+  rw [wrap_id inCands (by omega) (by omega), wrap_id 1 (by decide) (by decide)]
+  split <;> constructor <;> intro h <;> omega
+
+theorem gp20_lpres_len_sound (lpres alen rlen : Int)
+    (hl0 : -1000 ≤ lpres) (hl1 : lpres ≤ 1000)
+    (ha0 : -1000000 ≤ alen) (ha1 : alen ≤ 1000000)
+    (hr0 : -1000000 ≤ rlen) (hr1 : rlen ≤ 1000000) :
+    game_ptw_ipa_guard_g20_lpres_len_ok_p_typed lpres alen rlen = 1 →
+      (lpres = 1 ∧ 0 ≤ alen ∧ rlen = alen) := by
+  unfold game_ptw_ipa_guard_g20_lpres_len_ok_p_typed
+  rw [wrap_id lpres (by omega) (by omega), wrap_id alen (by omega) (by omega),
+      wrap_id rlen (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 1 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp20_widen_hi_thresh_sound (hi : Int)
+    (h0 : -10000000 ≤ hi) (h1 : hi ≤ 10000000) :
+    let w := game_ptw_ipa_guard_g20_widen_hi_thresh_typed hi
+    (hi ≤ 1048576 → w = 1048576 ∧ hi ≤ w ∧ w * 8 + 8 ≤ 4611686018427387903) ∧
+    (hi > 1048576 → w = -1) := by
+  dsimp only
+  unfold game_ptw_ipa_guard_g20_widen_hi_thresh_typed
+  rw [wrap_id hi (by omega) (by omega), wrap_id 1048576 (by decide) (by decide)]
+  split <;> constructor <;> intro h <;> omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -1862,3 +2055,13 @@ end GameProofs
 #print axioms GameProofs.gp18_jni_pcm_len_ok_iff
 #print axioms GameProofs.gp18_jni_sfx_clamp_bounds
 #print axioms GameProofs.gp18_jni_sr_clamp_bounds
+#print axioms GameProofs.gp19_u32_no_wrap_bounds
+#print axioms GameProofs.gp19_tlim_safe_no_underflow
+#print axioms GameProofs.gp19_bitmask_hit_offset_exact
+#print axioms GameProofs.gp19_lane_pair_in_bounds_both_lanes
+#print axioms GameProofs.gp19_tail_at_most_one_elem
+#print axioms GameProofs.gp20_ro_callee_preserves_pwf_iff
+#print axioms GameProofs.gp20_ptw_two_param_ok_iff
+#print axioms GameProofs.gp20_ptw_ext_tailcall_clears_retk
+#print axioms GameProofs.gp20_lpres_len_sound
+#print axioms GameProofs.gp20_widen_hi_thresh_sound
