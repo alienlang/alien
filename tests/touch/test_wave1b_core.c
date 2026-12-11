@@ -1627,6 +1627,21 @@ static void test_lazy_kernel(void) {
     in.committed_max_scroll = o.max_scroll + 1;
     CHECK_EQ(am_lazy_compute_window(&in, &o), AM_OK);
     CHECK(o.gen_bumped);
+    /* fail-closed NULL & out-of-envelope guards prevent div-by-zero and signed overflow */
+    CHECK_EQ(am_lazy_compute_window(NULL, &o), AM_ERR_INVALID);
+    CHECK_EQ(am_lazy_compute_window(&in, NULL), AM_ERR_INVALID);
+    AmLazyIn bad = in;
+    bad.item_h = 0;
+    CHECK_EQ(am_lazy_compute_window(&bad, &o), AM_ERR_INVALID);
+    bad = in;
+    bad.item_h = INT32_MIN;
+    CHECK_EQ(am_lazy_compute_window(&bad, &o), AM_ERR_INVALID);
+    bad = in;
+    bad.display_scale = 0;
+    CHECK_EQ(am_lazy_compute_window(&bad, &o), AM_ERR_INVALID);
+    bad = in;
+    bad.total = AM_MAX_LAZY_TOTAL + 1U;
+    CHECK_EQ(am_lazy_compute_window(&bad, &o), AM_ERR_INVALID);
 }
 
 static void test_lazy_pipeline(void) {

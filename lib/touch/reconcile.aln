@@ -287,9 +287,10 @@
                        ((res/Err e) (i64-vec-set ht2 513 e))
                        ((res/Ok _) (validate-dryrun-kids kids (fx+ depth 1) c6 (i64-vec-set ht2 515 c6)))))
                     ((= st -1)
-                     (match (check-sibling-keys kids)
-                       ((res/Err e) (i64-vec-set ht2 513 e))
-                       ((res/Ok _) (validate-dryrun-kids kids (fx+ depth 1) c6 (i64-vec-set ht2 515 c6)))))
+                     (let (((ht3 !i64-vec) (i64-vec-set ht2 512 0)))
+                       (match (check-sibling-keys kids)
+                         ((res/Err e) (i64-vec-set ht3 513 e))
+                         ((res/Ok _) (validate-dryrun-kids kids (fx+ depth 1) c6 (i64-vec-set ht3 515 c6))))))
                     (t (validate-dryrun-kids kids (fx+ depth 1) c6 (i64-vec-set ht2 515 c6)))))))))))))
 
   ;; Walk sibling children keeping leaf cost purely in a register (zero ht array reads/writes on leaves).
