@@ -996,12 +996,38 @@
                             (if (null mdl) "" (sq/servemodel-digest mdl)) gen))
           (if fatal (worker-fault! wid coord wcfg st (str (cdr ri))) st)))))
 
-  ;; Runs n consecutive PING RPCs to measure exact in-server per-RPC latency.
-  (def- bench-ping-loop! ((sess RtSess) (i i64) (n i64)) -> bool (!io !net !actors !try)
+  ;; Runs n consecutive PING RPCs returning (ok . "") or (err . msg) on first failure.
+  (def- bench-ping-loop! ((sess RtSess) (i i64) (n i64)) -> (pair sym str) (!io !net !actors !try)
     (if (fx>= i n)
-      t
+      (cons 'ok "")
       (let ((r (rts-rpc! sess "PING")))
-        (if (eq (car r) 'ok) (bench-ping-loop! sess (fx+ i 1) n) nil))))
+        (if (eq (car r) 'ok) (bench-ping-loop! sess (fx+ i 1) n) (cons 'err (str (cdr r)))))))
+
+  ;; Handles one /v1/bench-rpc request on a reserved idle worker; short-circuits if warmup fails and triggers
+  ;; worker-fault! BEFORE releasing the control reservation (bench-done), so a dead/closed link is never left live.
+  (def- worker-bench-rpc! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (reply HttpReply) (n-iters i64)
+                           (dl-ns i64)) -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let* ((sess (wstate-sess st))
+           (res
+             (cond
+               ((or (not (live-sess-p sess)) (fx= (remaining-ms dl-ns) 0))
+                (send-http-reply! reply (list 'err "bench-rpc expired or worker daemon offline"))
+                (cons 'ok ""))
+               (t
+                (let ((rw (bench-ping-loop! sess 0 10)))
+                  (if (eq (car rw) 'err)
+                    (progn (send-http-reply! reply (list 'err "bench-rpc ping failed")) rw)
+                    (let* ((t0 (sys-time-ns))
+                           (rr (bench-ping-loop! sess 0 n-iters))
+                           (dt-ns (- (sys-time-ns) t0)))
+                      (if (eq (car rr) 'ok)
+                        (progn (send-http-reply! reply (list 'ok (rtsess-transport sess) n-iters dt-ns)) rr)
+                        (progn (send-http-reply! reply (list 'err "bench-rpc ping failed")) rr))))))))
+           (st1 (if (and (eq (car res) 'err) (or (sq/link-fatal-err-p (cdr res)) (not (rts-ping-ok! sess))))
+                  (worker-fault! wid coord wcfg st (cdr res))
+                  st)))
+      (send coord (list 'bench-done wid (httpreply-nonce reply)))
+      st1))
 
   ;; Stops the worker: a bounded INFO first (so a stopped daemon cannot delay shutdown), then frees models,
   ;; reads the final leak counts and stops (or kills and reaps) the daemon.
@@ -1043,8 +1069,12 @@
         ((eq tag 'stage-reload) (worker-stage! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
         ((eq tag 'commit-reload) (worker-commit! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
         ((eq tag 'abort-reload)
-         (if (live-sess-p sess) (free-opt-model! sess (wstate-staged st)) nil)
-         (wstate-with-staged st nil))
+         (let ((st1 (wstate-with-staged st nil)))
+           (if (and (live-sess-p sess) (not (null (wstate-staged st))))
+             (progn
+               (free-opt-model! sess (wstate-staged st))
+               (if (rts-ping-ok! sess) st1 (worker-fault! wid coord wcfg st1 "daemon fault while aborting reload")))
+             st1)))
         ((eq tag 'sync-bundle) (worker-sync! wid coord wcfg st (nth 1 msg) (nth 2 msg) (nth 3 msg)))
         ((eq tag 'probe) (worker-probe! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
         ((eq tag 'health-ping)
@@ -1060,20 +1090,7 @@
                       (t (worker-fault! wid coord wcfg st "periodic health ping failed")))))
            (if (fx> (nth 1 msg) 0) (send coord (list 'health-done wid (nth 1 msg))) nil)
            st1))
-        ((eq tag 'bench-rpc)
-         (let ((reply (nth 1 msg))
-               (n-iters (nth 2 msg)))
-           (if (or (not (live-sess-p sess)) (fx= (remaining-ms (nth 3 msg)) 0))
-             (send-http-reply! reply (list 'err "bench-rpc expired or worker daemon offline"))
-             (let* ((_w (bench-ping-loop! sess 0 10))
-                    (t0 (sys-time-ns))
-                    (ok (bench-ping-loop! sess 0 n-iters))
-                    (dt-ns (- (sys-time-ns) t0)))
-               (if ok
-                 (send-http-reply! reply (list 'ok (rtsess-transport sess) n-iters dt-ns))
-                 (send-http-reply! reply (list 'err "bench-rpc ping failed")))))
-           (send coord (list 'bench-done wid (httpreply-nonce reply)))
-           st))
+        ((eq tag 'bench-rpc) (worker-bench-rpc! wid coord wcfg st (nth 1 msg) (nth 2 msg) (nth 3 msg)))
         ((eq tag 'shutdown)
          (worker-shutdown! wid coord st (nth 1 msg))
          (wstate-with-stopped st t))
