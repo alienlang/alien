@@ -4627,6 +4627,11 @@ func xaAcrReactorTcpWriteRoutines() any {
 									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 0},
 									[]any{alSym("shr"), alSym("th"), 20},
 								},
+								[]any{
+									alSym("=="),
+									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 40},
+									0,
+								},
 							},
 							[]any{
 								alSym("let"),
@@ -4832,24 +4837,61 @@ func xaAcrReactorTcpWriteRoutines() any {
 								0,
 							},
 						},
+						[]any{
+							alSym("on"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_uring_pbuf_on"}},
+								0,
+							},
+						},
+						[]any{
+							alSym("slen"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("dw"), 2}},
+								8,
+							},
+						},
 					},
 					[]any{
 						alSym("if"),
 						[]any{
 							alSym("and"),
 							[]any{alSym("!="), alSym("cw"), 0},
-							[]any{
-								alSym("=="),
-								[]any{
-									alSym("load-acq"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_uring_pbuf_on"}},
-									0,
-								},
-								0,
-							},
 							[]any{alSym(">="), alSym("th"), 1048576},
 							[]any{alSym("u<"), alSym("th"), 1152921504606846976},
+							[]any{
+								alSym("or"),
+								[]any{alSym("=="), alSym("on"), 0},
+								[]any{
+									alSym("and"),
+									[]any{alSym("=="), []any{alSym("and"), alSym("on"), 65536}, 0},
+									[]any{alSym("<="), alSym("slen"), 65536},
+									[]any{
+										alSym("or"),
+										[]any{alSym("<"), alSym("slen"), 16384},
+										[]any{
+											alSym("=="),
+											[]any{
+												alSym("and"),
+												[]any{
+													alSym("load-acq"),
+													alSym("i64"),
+													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_uring_p3_ok"}},
+													0,
+												},
+												4,
+											},
+											0,
+										},
+									},
+								},
+							},
 						},
 						[]any{
 							alSym("tailcall"),
