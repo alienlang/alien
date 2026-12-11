@@ -229,7 +229,7 @@ xa_dwl_inv_walk(Wl, Fname, Pnames, Inv, Mut) ->
                     Args = al_cdr(Expr),
                     case (Hn =:= "quote") of
                         true -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut);
-                        false -> case (Hn =:= "setq") of
+                        false -> case ((Hn =:= "setq") orelse (Hn =:= "__xa_setq")) of
                             true -> Vs = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
                                 true -> al_str(al_car(Args));
                                 false -> nil
@@ -249,7 +249,7 @@ xa_dwl_inv_walk(Wl, Fname, Pnames, Inv, Mut) ->
                                 false -> Rest
                             end,
                             xa_dwl_inv_walk(Wl1, Fname, Pnames, Inv1, Mut1);
-                            false -> case (Hn =:= "let") of
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "par-let")) of
                                 true -> case (is_list(Args) andalso Args =/= []) of
                                     true ->
                                         Lr = xa_dwl_inv_push_let(al_car(Args), Sh, Rest, Sh),
@@ -272,7 +272,7 @@ xa_dwl_inv_walk(Wl, Fname, Pnames, Inv, Mut) ->
                                                 xa_dwl_inv_walk(Wl1_3, Fname, Pnames, Inv, Mut);
                                             false -> xa_dwl_inv_walk(Rest, Fname, Pnames, Inv, Mut)
                                         end;
-                                        false -> case ((Hn =:= "mv-let") orelse (Hn =:= "multiple-value-bind")) of
+                                        false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind") orelse (Hn =:= "multiple-value-bind")) of
                                             true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                 true ->
                                                     Wl1_4 = al_cons(al_cons(al_car(al_cdr(Args)), Sh), Rest),
@@ -918,7 +918,7 @@ xa_dwl_a64_fp_mem_ops(W, X16o, X17o, LoadP) ->
     true -> al_wrap((Imm9 - 512));
     false -> Imm9
 end)),
-                case (Rt < 31) of
+                case ((not al_truthy(LoadP)) orelse (Rt < 31)) of
                     true -> [al_cons(Rt, D)];
                     false -> nil
                 end;
@@ -927,7 +927,7 @@ end)),
                     false -> 4177526784
                 end) of
                     true -> D_1 = al_wrap((Boff + al_wrap((8 * ((W bsr 10) band 4095))))),
-                    case (Rt < 31) of
+                    case ((not al_truthy(LoadP)) orelse (Rt < 31)) of
                         true -> [al_cons(Rt, D_1)];
                         false -> nil
                     end;
@@ -940,11 +940,11 @@ end)),
     true -> al_wrap((Imm7 - 128));
     false -> Imm7
 end)))),
-                        A1 = case (Rt2 < 31) of
+                        A1 = case ((not al_truthy(LoadP)) orelse (Rt2 < 31)) of
                             true -> [al_cons(Rt2, al_wrap((D_2 + 8)))];
                             false -> nil
                         end,
-                        case (Rt < 31) of
+                        case ((not al_truthy(LoadP)) orelse (Rt < 31)) of
                             true -> al_cons(al_cons(Rt, D_2), A1);
                             false -> A1
                         end;
@@ -1144,7 +1144,7 @@ xa_dwl_apply_spills(Mask, Slots, Spills) ->
             R = al_car(Sp),
             D = al_cdr(Sp),
             S1 = xa_dwl_slot_kill_rng(Slots, D, al_wrap((D + 8)), nil),
-            S2 = case (not ((Mask band xa_dwl_bit(R)) =:= 0)) of
+            S2 = case ((R >= 0) andalso (R < 31) andalso (not ((Mask band xa_dwl_bit(R)) =:= 0))) of
                 true -> xa_dwl_slot_add(S1, D, nil);
                 false -> S1
             end,

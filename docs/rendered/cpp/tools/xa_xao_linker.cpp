@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 4 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 3 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -233,7 +233,8 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    return static_cast<double>(a) == static_cast<double>(b);
+    const double x = static_cast<double>(a), y = static_cast<double>(b);
+    return ((x != x) && (y != y)) || x == y;
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -346,21 +347,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return (al_equal(arg0, "--help") || al_equal(arg0, "-h"));
 }
 
-/// Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity.
-// local
-// effects: !io
-[[nodiscard]] AlVal xal_print_help() {
-  (void)(al_print(xal_usage_line()));
-  return al_print("Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.");
-}
-
 /// Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] int64_t xa_cli_main() {
   const auto argv = al_sys_argv();
   const auto cli_args = al_if(al_is_null(argv), [&]() { return nullptr; }, [&]() { return al_tail(argv); });
   if (xal_help_arg_p(cli_args)) {
-    (void)(xal_print_help());
+    (void)(al_print(xal_usage_line()));
     return int64_t{0};
   } else {
     const auto [opts, perr] = xal_parse_cli(cli_args, xal_default_cli_opts());
@@ -368,7 +361,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       (void)(al_print(al_cat("ERROR: ", perr)));
       return int64_t{1};
     } else if (al_eq(opts, al_sym("help"))) {
-      (void)(xal_print_help());
+      (void)(al_print(xal_usage_line()));
       return int64_t{0};
     } else if (al_truthy(al_at_c<7>(opts)) && al_truthy(al_at_c<10>(opts))) {
       (void)(al_print("ERROR: --verify-ir cannot be combined with --self-test"));

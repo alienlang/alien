@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 4 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 3 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
 
@@ -13,13 +13,6 @@ xal_help_arg_p(CliArgs) ->
     Arg0 = al_list_head_or(CliArgs, ""),
     ((Arg0 =:= "--help") orelse (Arg0 =:= "-h")).
 
-%% Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity.
-% local
-% !caps: !io
-xal_print_help() ->
-    print(xal_usage_line()),
-    print("Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.").
-
 %% Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xa_cli_main() -> integer().
@@ -31,7 +24,7 @@ xa_cli_main() ->
     end,
     case al_truthy(xal_help_arg_p(CliArgs)) of
         true ->
-            xal_print_help(),
+            print(xal_usage_line()),
             0;
         false ->
             {values, Opts, Perr} = xal_parse_cli(CliArgs, xal_default_cli_opts()),
@@ -39,7 +32,7 @@ xa_cli_main() ->
                 true -> print(("ERROR: " ++ Perr)),
                 1;
                 false -> case (Opts =:= help) of
-                    true -> xal_print_help(),
+                    true -> print(xal_usage_line()),
                     0;
                     false -> case (al_truthy(al_at(Opts, 7)) andalso al_truthy(al_at(Opts, 10))) of
                         true -> print("ERROR: --verify-ir cannot be combined with --self-test"),

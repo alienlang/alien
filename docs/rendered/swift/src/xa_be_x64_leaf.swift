@@ -3782,10 +3782,12 @@ private func xaRtMediaProbeX64Ir() -> Any? {
             subRi(11, 1),
             jmp(2),
             label(3),
-            movzxRm8(0, 9, 1),
-            cmpRi(0, 0),
-            jcc("ne", 1),
             movzxRm8(0, 9, 0),
+            cmpRi(0, 0),
+            jcc("e", 1),
+            movzxRm8(2, 9, 1),
+            cmpRi(2, 0),
+            jcc("ne", 1),
             cmpRi(0, 49),
             jcc("e", 9),
             cmpRi(0, 50),
@@ -4830,7 +4832,7 @@ func xaBeX64SdotTemp(_ avoid: Any?) -> Any? {
     return xaBeX64PickTempLoop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 }
 
-/// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+/// Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 private func xaBeX64SdotUsedXmms(_ xm: Any?, _ i: Int64, _ n: Int64, _ mask: Int64) -> Any? {
     if !vecp(xm) {
         return 65535
@@ -4838,7 +4840,12 @@ private func xaBeX64SdotUsedXmms(_ xm: Any?, _ i: Int64, _ n: Int64, _ mask: Int
         return mask
     } else {
         let xl = xm[i]
-        return xaBeX64SdotUsedXmms(xm, i + 1, n, ((pairp(xl) && xl.0 == "xmm") ? mask | (1 << xl.1) : mask))
+        return xaBeX64SdotUsedXmms(
+            xm,
+            i + 1,
+            n,
+            ((pairp(xl) && (xl.0 == "xmm" || xl.0 == "ymm")) ? mask | (1 << xl.1) : mask)
+        )
     }
 }
 
