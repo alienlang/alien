@@ -895,13 +895,67 @@
                   "refinement TL8: tls-native-emit-alert-cut matches os-net-tls-alert-post-ok" ok)))
     ok))
 
+;; Regress affine ctx scrub on multi-record feed error, close-orderly fatal scrub & negative cert-chain-bytes.
+(def- test-v2-hardening-regressions ((acc bool)) -> bool !io
+  (let* ((iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (port (mk-test-port-v2 (good-prov-opts (tacc/TLS-AEAD-LIMIT-GCM))))
+         (cfg (tls/make-tlssansioconfig 3 1 "sensor.lan" "http/1.1" nil (list (test-pin32)) nil nil 10))
+         ;; Bug 2: Multi-record feed where record 1 advances HS (next-record-id 2 -> 3, ctx0 -> ctx1)
+         ;; and record 2 triggers ERR_NET_RESET MUST scrub the updated state (next-record-id == 3).
+         (st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                            port cfg 3 (prof/PROFILE-T1-TLS) nil
+                            (tls/tls-backing-bufs-new) (test-seed32) 11 22 1)))
+         (two-recs (cat (enc-rec 23 "HS-OK") (enc-rec 23 "EXTRA-IN-FIN-QUEUED")))
+         (fo2 (tls/tls-sans-io-feed-ciphertext st0 two-recs (len two-recs) nil iv))
+         (st-fo2 (tls/tlsfeedoutcome-state fo2))
+         (ok (chk (and (equal (tls/tlsfeedoutcome-err-code fo2) "ERR_NET_RESET")
+                       (tls/tlssansiostate-scrubbed st-fo2)
+                       (fx= (tls/tlssansiostate-next-record-id st-fo2) 3))
+                  "v2 regress: multi-record feed error scrubs latest ctx1 state (next-record-id == 3)" acc))
+         ;; Bug 3a: close-notify TlsFatal with dirty out-span MUST fail closed ERR_STATE with scrubbed span.
+         (dirty-cn-port
+          (tls/make-tlssansioportv2
+            (tls/tlssansioportv2-init-ctx port)
+            (tls/tlssansioportv2-on-hs-record port)
+            (tls/tlssansioportv2-open-app port)
+            (tls/tlssansioportv2-seal-app port)
+            (tls/tlssansioportv2-seal-key-update port)
+            (lambda ((ctx tls/TlsCryptoCtx) (sp tls/TlsByteSpan) (_cap i64)) -> tls/TlsPortOutcome
+              (tls/TlsFatal (tls/make-tlswipedproof (tls/tlscryptoctx-ctx-id ctx) t)
+                            (tls/tls-span-write sp "LEAK!" 5) "ERR_CRYPTO"))
+            (tls/tlssansioportv2-scrub-keys port)
+            "dirty-cn" (enc-rec 23 "HS-OK") ""))
+         (ses-d (open-ready-v2-session dirty-cn-port 10 iv))
+         (cn-d (tls/tls-sans-io-close-notify (car ses-d) (tls/tls-span-new 71 64) 64))
+         (ok (chk (and (equal (tls/tlsclosenotifyoutcome-err-code cn-d) "ERR_STATE")
+                       (tls/tlsbytespan-scrubbed (tls/tlsclosenotifyoutcome-span cn-d))
+                       (fx= (tls/tlsbytespan-used (tls/tlsclosenotifyoutcome-span cn-d)) 0)
+                       (tls/tlssansiostate-scrubbed (tls/tlsclosenotifyoutcome-state cn-d)))
+                  "v2 regress: close-notify rejects dirty TlsFatal span with ERR_STATE + scrubbed span" ok))
+         ;; Bug 3b: close-orderly MUST propagate scrubbed TLS state & close TCP on fatal close-notify!
+         (cl-d (tls/os-net-tls-native-close-orderly (car ses-d) (car (cdr ses-d)) (cdr (cdr ses-d)) 1050))
+         (ok (chk (and (equal (tls/tlstcpstepoutcome-err-code cl-d) "ERR_STATE")
+                       (tls/tlssansiostate-scrubbed (tls/tlstcpstepoutcome-tls cl-d))
+                       (not (tls/tlssansiostate-conn-open (tls/tlstcpstepoutcome-tls cl-d)))
+                       (not (fx= (tcp/tcpconn-state (tls/tlstcpstepoutcome-tcp cl-d)) 2)))
+                  "v2 regress: close-orderly propagates scrubbed TLS state & closes TCP on fatal error" ok))
+         ;; Bug 4: verify-facts MUST reject negative or zero cert-chain-bytes with ERR_SIZE.
+         (neg-facts (tls/make-tlspeerfacts
+                      13 "pk" "pk" (list "sensor.lan") nil t t t t "http/1.1" nil
+                      1700000000000 1700000500000 1 -4 nil 0 10 (list (cons 1700000000000 1700000500000))))
+         (vf-neg (tls/os-net-tls-native-verify-facts cfg 3 neg-facts iv))
+         (ok (chk (is-err-code vf-neg "ERR_SIZE")
+                  "v2 regress: verify-facts rejects negative cert-chain-bytes with ERR_SIZE" ok)))
+    ok))
+
 ;; CLI entry point for the Wave anet-v3-2 native TLS 1.3 live & T1-TLS-CA test suite.
 (def xa-cli-main () -> i64 !io
   (let* ((ok (test-port-self-test t))
          (ok (test-migrated-t1-tls-production ok))
          (ok (test-v2-state-machine-and-protocol ok))
          (ok (test-t1-tls-ca-suite ok))
-         (ok (test-refinement-and-mutant-kills ok)))
+         (ok (test-refinement-and-mutant-kills ok))
+         (ok (test-v2-hardening-regressions ok)))
     (if ok
       (progn (print "[PASS] run_os_net_tls_live_test: all Wave anet-v3-2 live TLS 1.3 & T1-TLS-CA checks passed") 0)
       1)))

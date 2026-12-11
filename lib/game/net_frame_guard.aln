@@ -18,17 +18,23 @@
   (def nf-bundle-len-ok? ((n i64)) -> bool
     (and (fx> n 0) (fx<= n 32)))
 
-  ;; Remote tick must be non-negative and within cur_tick + 16 to bound remoteAuth memory.
+  ;; Remote tick must be non-negative and within cur_tick + 16 to bound remoteAuth memory (overflow-safe).
   (def nf-tick-in-horizon? ((pkt-tick i64) (cur-tick i64)) -> bool
-    (if (or (fx< pkt-tick 0) (fx< cur-tick 0))
-      nil
-      (fx<= pkt-tick (fx+ cur-tick 16))))
+    (cond
+      ((or (fx< pkt-tick 0) (fx< cur-tick 0)) nil)
+      ((fx<= pkt-tick cur-tick) t)
+      (t (fx<= (fx- pkt-tick cur-tick) 16))))
 
   ;; Clamp simulated WAN one-way latency ticks into [0, 16].
   (def nf-clamp-latency-ticks ((ticks i64)) -> i64
-    (if (fx< ticks 0) 0 (if (fx> ticks 16) 16 ticks)))
+    (cond
+      ((fx< ticks 0) 0)
+      ((fx> ticks 16) 16)
+      (t ticks)))
 
   ;; Clamp simulated packet-loss percentage into [0, 50].
   (def nf-clamp-loss-pct ((p i64)) -> i64
-    (if (fx< p 0) 0 (if (fx> p 50) 50 p)))
-)
+    (cond
+      ((fx< p 0) 0)
+      ((fx> p 50) 50)
+      (t p))))
