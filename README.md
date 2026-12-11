@@ -1013,11 +1013,12 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
-    - **0.67 / 1.00 ns** v4 failover decision roots (vs GCC `-O3` `5.44 / 4.92 ns`, Rust `-O3` `1.77 / 1.77 ns`)
-    - **31.45 ns** BLE 10-frag (**1.38x** faster than C11 `43.27 ns`, **2.75x** Rust `86.43 ns`) and **187.38 ns** v4 4-slot 40-frag BLE (**1.96x** C11, **1.37x** Rust)
-    - **123.30 / 129.89 ns** 6LoWPAN 12-frag reassembly (beating C11 `123.68 / 139.81 ns` and Rust `172.26 / 205.91 ns`)
-    - **1.26x** faster constant-time `HMAC-SHA-384` (**2.67 us** vs OpenSSL `3.5.9` `3.36 us`)
-    - **61.0 KiB** gz9 zero-import lazy Wasm32 wireless lab
+    - **#1** across every v3+v4 decision kernel (**1.03-1.38 ns** vs GCC `-O3` `1.79-4.25 ns`, Rust `-O3` `1.70-2.07 ns`)
+    - **11.61 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.12 ns` and Rust `12.62 ns`) and **41.63 ns** canonical `AOSWL1 v2` encode+validate (C11 `44.60 ns`, Rust `55.30 ns`)
+    - **32.65 ns** BLE 10-frag (**1.79x** faster than C11 `58.49 ns`, **2.67x** Rust `87.33 ns`) and **222.63 ns** v4 4-slot 40-frag BLE (C11 `295.42 ns`, Rust `237.92 ns`)
+    - **130.49 / 132.80 ns** 6LoWPAN 12-frag reassembly (C11 `188.58 / 193.49 ns`, Rust `175.86 / 195.49 ns`) and **84.23 / 84.82 ns** 4x1500 B WWAN NTB16/32 (C11 `104.06 / 102.25 ns`, Rust `105.27 / 110.76 ns`)
+    - **1.26x** faster constant-time `HMAC-SHA-384` (**2.67 us** vs OpenSSL `3.5.9` `3.36 us`, **20/20** x86-64 `--ct-check-all` PASS)
+    - **58.6 KiB** gz9 (`151.4 KiB` raw) zero-import lazy Wasm32 wireless lab
     - **203** public (**294** total) machine-checked Lean 4 wireless proofs
 - **Formally verified & hardened:**
   - **3,235 public (4,002 total)** machine-checked Lean 4.36.0 AlienOS proofs with zero unproven gaps (plus **201** public / **387** total composed Whole-OS proofs)

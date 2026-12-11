@@ -955,10 +955,28 @@
        2)
       (t 1))))
 
+;; Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+;; AIR-L `"cold"` queries in `loop_slp` untouched).
+(def xa-air-pwf-mark-cold (blk)
+  (let ((at (xa-air-blk-attrs blk)))
+    (if (xa-air-v-has-attr-p at "pwf-cold")
+      blk
+      (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+        (xa-air-blk-insts blk) (xa-air-blk-term blk) (cons "pwf-cold" at)))))
+
+;; Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+(def xa-air-pwf-cold-ids (bs bv hmap)
+  (if (null bs)
+    hmap
+    (let* ((id (car bs))
+           (cur (get hmap id)))
+      (xa-air-pwf-cold-ids (cdr bs) bv
+        (put hmap id (xa-air-pwf-mark-cold (if (null cur) (vec-ref bv id) cur)))))))
+
 ;; Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 ;; `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-;; index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-;; `(fl new-h h2-or-nil)`.
+;; index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+;; check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 (def xa-air-pwf-rw-site (dec bv uses fl nid)
   (let* ((s (car dec))
          (h (nth 0 s))
@@ -981,15 +999,19 @@
           (xa-air-mk-blk h (xa-air-blk-name hb) (xa-air-blk-params hb) (xa-air-pwf-take insts 0 (fx- n k) (list tst) nil)
             (xa-air-mk-term "br" (list (list 'var (car tr)) (list 'blk-ref (car br) nil) pref) (xa-air-term-src term) nil)
             (xa-air-blk-attrs hb))
-          (xa-air-mk-blk nid (car br) nil (xa-air-pwf-take insts (fx- n k) n nil nil) term nil))))))
+          (xa-air-mk-blk nid (car br) nil (xa-air-pwf-take insts (fx- n k) n nil nil) term (list "pwf-cold")))))))
 
-;; Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-;; the new H2 blocks (reverse order, indices from `nid`).
+;; Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+;; probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 (def xa-air-pwf-rw-sites (decs bv uses fl hmap extra nid)
   (if (null decs)
     (list fl hmap extra)
-    (let ((r (xa-air-pwf-rw-site (car decs) bv uses fl nid)))
-      (xa-air-pwf-rw-sites (cdr decs) bv uses (nth 0 r) (put hmap (nth 0 (car (car decs))) (nth 1 r))
+    (let* ((dec (car decs))
+           (s (car dec))
+           (r (xa-air-pwf-rw-site dec bv uses fl nid))
+           (hm1 (put hmap (nth 0 s) (nth 1 r)))
+           (hm2 (if (null (nth 2 r)) hm1 (xa-air-pwf-cold-ids (cons (nth 1 s) (nth 6 s)) bv hm1))))
+      (xa-air-pwf-rw-sites (cdr decs) bv uses (nth 0 r) hm2
         (if (null (nth 2 r)) extra (cons (nth 2 r) extra))
         (if (null (nth 2 r)) nid (fx+ nid 1))))))
 
@@ -1040,15 +1062,28 @@
                 (car args))
               acc)))))
 
-;; Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-;; the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+;; Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+;; run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 (def xa-air-pwf-run (fn blocks nb ro-fns)
-  (let* ((blkidx (xa-air-fn-blkidx fn))
-         (cfg (xa-air-pwf-cfg blocks 0 nb blkidx (map) (map)))
+  (let* ((blkidx0 (xa-air-fn-blkidx fn))
+         (cfg0 (xa-air-pwf-cfg blocks 0 nb blkidx0 (map) (map)))
+         (preds0 (car cfg0))
+         (defs0 (xa-air-pwf-defs blocks 0 nb nil 0 (map)))
+         (uses0 (xa-air-pwf-uses blocks 0 nb (map)))
+         (sites0 (xa-air-pwf-sites blocks 0 nb preds0 defs0 uses0 blkidx0 nil))
+         (fn-c (if (fx>= (xa-list-len sites0) 3)
+                 (xa-air-pwf-fuse-chains fn blocks nb blkidx0 preds0 uses0 sites0)
+                 fn))
+         (fused (not (eq fn-c fn)))
+         (fn fn-c)
+         (blocks (if fused (xa-air-fn-blocks fn) blocks))
+         (nb (if fused (vec-len blocks) nb))
+         (blkidx (if fused (xa-air-fn-blkidx fn) blkidx0))
+         (cfg (if fused (xa-air-pwf-cfg blocks 0 nb blkidx (map) (map)) cfg0))
          (preds (car cfg))
-         (defs (xa-air-pwf-defs blocks 0 nb nil 0 (map)))
-         (uses (xa-air-pwf-uses blocks 0 nb (map)))
-         (sites (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil))
+         (defs (if fused (xa-air-pwf-defs blocks 0 nb nil 0 (map)) defs0))
+         (uses (if fused (xa-air-pwf-uses blocks 0 nb (map)) uses0))
+         (sites (if fused (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil) sites0))
          (rr (if (null sites) nil (xa-air-opt-blks-rpo blocks blkidx)))
          (wr (if (null sites)
                nil
