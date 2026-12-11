@@ -308,7 +308,7 @@
                              (cons nil (cons (cat "Whisper Q8_0 L1 scale byte count mismatch: " (ps/whtask-name t0))
                                              (cons c1 (cdr (cdr (cdr sp)))))))
                             (t (cons t (cons "" (cons (fx+ so sl) (cdr (cdr (cdr sp)))))))))))))))
-            (t
+            ((fx= k 4)
              (let* ((cin (ps/whtask-c-in t0)) (cout (ps/whtask-c-out t0))
                     (chan-out-b (fx* (fx* 3 cin) 4))
                     (raw-to (if (fx> chan-out-b 0) (fx/ 2097152 chan-out-b) 1))
@@ -320,7 +320,8 @@
                  ((or (not (fx= (car (cdr (cdr r))) ql)) (not (fx= sl 0)))
                   (cons nil (cons (cat "Whisper Conv1d byte count mismatch: " (ps/whtask-name t0))
                                   (cons cur (cdr (cdr (cdr r)))))))
-                 (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r)))))))))))))))
+                 (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r))))))))))
+            (t (cons nil (cons "unknown Whisper stream task kind" (cons cur st0)))))))))
 
   ;; Stream all Whisper tasks sequentially into WEIGHTS with trailing zero pad and streaming XXH64.
   (def- stream-wh-weights-loop ((in-fd i64) (out-fd i64) (sl ps/WhStreamLayout) (cur i64)
@@ -362,17 +363,43 @@
                      (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing Whisper AMPK")))
                     (t (cons t "")))))))))))
 
-  ;; True when `sys-stat` tuple represents a regular file (S_IFREG).
+  ;; True when `sys-stat`/`sys-lstat` tuple represents a regular file (S_IFREG).
   (def- regular-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
 
-  ;; True when two `sys-stat` tuples denote the exact same inode (same path or hardlink alias).
-  (def- same-inode-p ((a (? (list i64))) (b (? (list i64)))) -> bool
-    (and (not (null a)) (not (null b)) (fx= (nth 0 a) (nth 0 b)) (fx= (nth 1 a) (nth 1 b))))
-
-  ;; True when `sys-stat` tuple represents a directory (S_IFDIR).
+  ;; True when `sys-stat`/`sys-lstat` tuple represents a directory (S_IFDIR).
   (def- dir-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+  ;; Collapse `.`, `..`, and repeated `/` segments of absolute path `p` starting at index `i`.
+  (def- norm-path-loop ((p str) (i i64) (n i64) (stk (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse stk))
+      ((fx= (byte p i) 47) (norm-path-loop p (fx+ i 1) n stk))
+      (t
+       (let* ((j0 (bytes-find-byte p i 47))
+              (j (if (fx< j0 0) n j0))
+              (seg (sub p i j))
+              (stk1 (cond
+                      ((equal seg ".") stk)
+                      ((equal seg "..") (if (null stk) nil (cdr stk)))
+                      (t (cons seg stk)))))
+         (norm-path-loop p j n stk1)))))
+
+  ;; Join normalized path segments with leading `/`.
+  (def- join-abs-segs ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (if (null acc) "/" (bytes-concat (reverse acc)))
+      (join-abs-segs (cdr xs) (cons (car xs) (cons "/" acc)))))
+
+  ;; Lexically canonical absolute path for `p` relative to current working directory.
+  (def- norm-abs-path ((p str)) -> str !fs-ro
+    (let ((ab (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (cat (sys-getcwd) (cat "/" p)))))
+      (join-abs-segs (norm-path-loop ab 0 (len ab) nil) nil)))
+
+  ;; True when `a` and `b` resolve to the same lexical path.
+  (def- same-canon-path-p ((a str) (b str)) -> bool !fs-ro
+    (or (equal a b) (equal (norm-abs-path a) (norm-abs-path b))))
 
   ;; Inner streaming Whisper driver with open `in-fd`.
   (def- pack-whisper-from-fd ((in-fd i64) (out-path str) (wmode i64) (kv-fmt i64)
@@ -395,13 +422,17 @@
   ;; `out-path` via bounded <= 8 MiB chunk/tile `fd-pread`/`fd-pwrite`, streaming XXH64, and atomic sibling `sys-rename`.
   (def pack-ggml-whisper-file ((in-path str) (out-path str) (wmode i64) (kv-fmt i64)
                                (p-cap i64) (max-threads i64) (audio-window i64)) -> (pair bool str) (!fs !fs-ro)
-    (let ((in-st (sys-stat in-path)) (out-st (sys-stat out-path)))
+    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
       (cond
-        ((not (regular-stat-p in-st))
+        ((equal out-path "")
+         (cons nil "output AMPK path is empty"))
+        ((not (regular-stat-p in-lst))
          (cons nil (cat "input Whisper ggml is not a regular file: " in-path)))
-        ((dir-stat-p out-st)
+        ((dir-stat-p out-lst)
          (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((or (equal in-path out-path) (same-inode-p in-st out-st))
+        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
+         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
+        ((same-canon-path-p in-path out-path)
          (cons nil "input and output paths refer to the same file"))
         (t (let ((in-fd (fd-open in-path 64 0)))
              (if (fx< in-fd 0)

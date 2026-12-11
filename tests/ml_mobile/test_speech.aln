@@ -948,14 +948,22 @@
          (n-h (car (parse-std-vocab-ov 51864 50256 nil 50255 "<|endoftext|>")))
          (n-j (car (parse-std-vocab-ov 51864 50257 t 100 "<|startoflm|>")))
          (n-cdup (car (gm/ggml-parse-whisper (dup-eot-custom-whisper))))
+         (n-msolm (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 5 "<|startoflm|>"))))))
+         (n-ptr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>"))))))
+         (n-dtr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>") (cons 195 "<|transcribe|>"))))))
+         (n-dnsp (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|nospeech|>") (cons 195 "<|nospeech|>"))))))
+         (n-mnsp (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 5 "<|nospeech|>"))))))
+         (tok-48m (ps/build-whisper-tokenizer (rep-tok-list 262144 (ad/zeros 256) nil)))
+         (n-t48m (or (car tok-48m) (not (s/contains (cdr tok-48m) "48 MiB"))))
+         (n-tcap (car (gm/ggml-parse-vad (many-vad-tensors-ggml 16385))))
          (few (car (gm/ggml-parse-whisper (few-ts-whisper)))))
     (cond
       ((not (null e-en)) (print-err (cat "[FAIL] speech English-only standard vocab (50256): " e-en)) 1)
       ((not (null e-en-eot)) (print-err (cat "[FAIL] speech English-only standard vocab (50257+eot): " e-en-eot)) 1)
       ((not (null e-mu)) (print-err (cat "[FAIL] speech multilingual standard vocab: " e-mu)) 1)
-      ((or n1 n2 n3 n4 n-d n-l n-f n-h n-j n-cdup few)
-       (print-err "[FAIL] speech malformed Whisper vocab accepted (base count, non-eot 50256, dup/misplaced special or < 51 timestamps)") 1)
-      (t (print "[PASS] speech Whisper standard vocab: en (50256 & 50257+eot: eot 50256, translate 50357, <|0.00|> 50363) and multilingual (eot 50257, translate 50358, <|0.00|> 50364) ids match whisper.cpp; malformed & dup-special variants refused") 0))))
+      ((or n1 n2 n3 n4 n-d n-l n-f n-h n-j n-cdup n-msolm n-ptr n-dtr n-dnsp n-mnsp n-t48m n-tcap few)
+       (print-err "[FAIL] speech malformed Whisper vocab/tokenizer/tensor-cap accepted") 1)
+      (t (print "[PASS] speech Whisper standard vocab: en (50256 & 50257+eot: eot 50256, translate 50357, <|0.00|> 50363) and multilingual (eot 50257, translate 50358, <|0.00|> 50364) ids match whisper.cpp; malformed, misplaced/partial/dup-special, >48 MiB tokenizer & >16384-tensor variants refused") 0))))
 
 ;; Write `n` zero bytes at offset `off` to `fd` in 4 MiB chunks (returns 0 on success).
 (def- write-zeros-fd ((fd i64) (off i64) (n i64)) -> i64 !fs
@@ -1064,16 +1072,24 @@
          (p-q8 (gm/ggml-parse-whisper raw-q8)) (m-q8 (cdr (cdr p-q8)))
          (p-f16 (gm/ggml-parse-whisper raw-f16)) (m-f16 (cdr (cdr p-f16)))
          (in-q8 (cat dir "/stream_wh_q8.bin")) (out-q8 (cat dir "/stream_wh_q8.ampk"))
+         (out-eq (cat dir "/stream_wh_eq.ampk"))
          (in-f16 (cat dir "/stream_wh_f16.bin")) (out-f16 (cat dir "/stream_wh_f16.ampk"))
-         (_w1 (write-file in-q8 raw-q8)) (_w2 (write-file in-f16 raw-f16))
+         (_w1 (write-file in-q8 raw-q8)) (_w2 (write-file in-f16 raw-f16)) (_weq (write-file out-eq raw-q8))
          (rm-q8 (if (and (car p-q8) (not (null m-q8))) (ps/pack-ggml-whisper m-q8 (gm/ggml-buf-reader raw-q8) 1 1 8 2 0) (cons nil "parse")))
          (rf-q8 (wio/pack-ggml-whisper-file in-q8 out-q8 1 1 8 2 0))
+         (rf-eq (wio/pack-ggml-whisper-file in-q8 out-eq 1 1 8 2 0))
          (rm-f16 (if (and (car p-f16) (not (null m-f16))) (ps/pack-ggml-whisper m-f16 (gm/ggml-buf-reader raw-f16) 0 8 8 2 0) (cons nil "parse")))
          (rf-f16 (wio/pack-ggml-whisper-file in-f16 out-f16 0 8 8 2 0))
          (g-dir (wio/pack-ggml-whisper-file in-q8 dir 0 1 8 2 0))
          (g-same (wio/pack-ggml-whisper-file in-q8 in-q8 0 1 8 2 0))
+         (g-dot (wio/pack-ggml-whisper-file in-q8 (cat dir "/./stream_wh_q8.bin") 0 1 8 2 0))
+         (g-empty (wio/pack-ggml-whisper-file in-q8 "" 0 1 8 2 0))
+         (g-odev (wio/pack-ggml-whisper-file in-q8 "/dev/null" 0 1 8 2 0))
          (g-miss (wio/pack-ggml-whisper-file (cat dir "/no_such.bin") (cat dir "/no_such.ampk") 0 1 8 2 0))
          (g-dev (wio/pack-ggml-whisper-file "/dev/null" (cat dir "/dev_null.ampk") 0 1 8 2 0))
+         (g-wm2 (wio/pack-ggml-whisper-file in-q8 (cat dir "/bad_wm2.ampk") 2 1 8 2 0))
+         (g-wmn (wio/pack-ggml-whisper-file in-q8 (cat dir "/bad_wmn.ampk") -1 1 8 2 0))
+         (g-awn (wio/pack-ggml-whisper-file in-q8 (cat dir "/bad_awn.ampk") 0 1 8 2 -1))
          (big-in (cat dir "/stream_wh_big76m.bin")) (big-out (cat dir "/stream_wh_big76m.ampk"))
          (big-w (write-big-whisper-ggml big-in))
          (big-r (if big-w (wio/pack-ggml-whisper-file big-in big-out 0 1 8 2 0) (cons nil "big write failed")))
@@ -1082,19 +1098,72 @@
          (big-p1152 (if (fx>= big-fd 0) (fd-pread big-fd 1152 0) ""))
          (_bc (if (fx>= big-fd 0) (fd-close big-fd) 0))
          (big-v (and (fx> big-sz 80000000) (fx= (len big-p1152) 1152) (ac/v-ok-p (ac/check-prefix big-p1152 big-sz nil))))
-         (_rm1 (sys-unlink big-in)) (_rm2 (sys-unlink big-out))
+         (eq-ok (and (car rf-eq) (equal (read-file out-eq) (cdr rm-q8))))
+         (_rm1 (sys-unlink big-in)) (_rm2 (sys-unlink big-out)) (_rm3 (sys-unlink out-eq))
          (leaked (has-tmp-leak-p (sys-readdir dir))))
     (cond
       ((or (not (car rm-q8)) (not (car rf-q8)) (not (equal (read-file out-q8) (cdr rm-q8))))
        (print-err (cat "[FAIL] speech stream parity (Q8_0 L1): " (cdr rf-q8))) 1)
+      ((not eq-ok)
+       (print-err (cat "[FAIL] speech stream equal-size/mtime distinct output falsely rejected: " (cdr rf-eq))) 1)
       ((or (not (car rm-f16)) (not (car rf-f16)) (not (equal (read-file out-f16) (cdr rm-f16))))
        (print-err (cat "[FAIL] speech stream parity (F16 L0): " (cdr rf-f16))) 1)
-      ((or (car g-dir) (car g-same) (car g-miss) (car g-dev))
-       (print-err "[FAIL] speech stream packer file guard accepted bad path") 1)
+      ((or (car g-dir) (car g-same) (car g-dot) (car g-empty) (car g-odev) (car g-miss) (car g-dev)
+           (car g-wm2) (car g-wmn) (car g-awn))
+       (print-err "[FAIL] speech stream packer file/param guard accepted bad path or arg") 1)
       ((or (not (car big-r)) (not big-v))
        (print-err (cat "[FAIL] speech stream >64 MiB single-tensor F16 pack: " (cdr big-r))) 1)
       (leaked (print-err "[FAIL] speech stream packer leaked sibling .ampk.tmp file") 1)
-      (t (print (cat "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 byte-exact parity, file guards + 0 temp leaks, and 76 MiB single-tensor F16 pack (" (cat (str big-sz) " B)"))) 0))))
+      (t (print (cat "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 byte-exact parity, file/param guards + 0 temp leaks, and 76 MiB single-tensor F16 pack (" (cat (str big-sz) " B)"))) 0))))
+
+;; Lookup override token string for index `i` in `ovs`, or nil.
+(def- ov-lookup ((ovs (list (pair i64 str))) (i i64)) -> (? str)
+  (cond ((null ovs) nil) ((fx= (car (car ovs)) i) (cdr (car ovs))) (t (ov-lookup (cdr ovs) i))))
+
+;; Full 256-token custom Whisper ggml with base controls at 190..193/196 and optional token overrides `ovs`.
+(def- custom-ov-whisper ((ovs (list (pair i64 str)))) -> str
+  (let ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 1))
+        (toks (cons " " (custom-ov-toks 1 256 ovs nil))))
+    (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) toks
+                           (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
+
+;; Tokens 1 .. 255 for custom-ov-whisper.
+(def- custom-ov-toks ((i i64) (n i64) (ovs (list (pair i64 str))) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((ov (ov-lookup ovs i)))
+      (custom-ov-toks (fx+ i 1)
+        n
+        ovs
+        (cons
+          (cond
+            ((not (null ov)) ov)
+            ((fx= i 190) "<|endoftext|>")
+            ((fx= i 191) "<|startoftranscript|>")
+            ((fx= i 192) "<|startofprev|>")
+            ((fx= i 193) "<|notimestamps|>")
+            ((fx= i 196) "<|0.00|>")
+            (t (cat "t" (str i))))
+          acc)))))
+
+;; Build a list repeating string `s` `n` times (for >48 MiB tokenizer cap regression).
+(def- rep-tok-list ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-tok-list (fx- n 1) s (cons s acc))))
+
+;; Build a Silero VAD ggml containing `n` tiny 0-dim F32 tensors to exercise the 16384-tensor cap.
+(def- many-vad-tensors-ggml ((n i64)) -> str
+  (let* ((hp (gm/make-ggmlvadhparams "silero-16k" (list 5 0 0) 512 64 (list 129 128 64 64)
+                                     (list 128 64 64 128) (list 3 3 3 3) 128 128 128 1))
+         (hdr (gm/ggml-write-vad hp nil)))
+    (bytes-concat (cons hdr (many-vad-tens-loop 0 n nil)))))
+
+;; Emit `n` minimal unique 0-dim F32 ggml tensor entries (12 + name_len + 4 bytes each).
+(def- many-vad-tens-loop ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nm (cat "t" (str i)))
+           (rec (bytes-concat (list (ad/le32 0) (ad/le32 (len nm)) (ad/le32 0) nm (ad/zeros 4)))))
+      (many-vad-tens-loop (fx+ i 1) n (cons rec acc)))))
 
 ;; A full 256-token custom Whisper vocabulary with duplicate <|endoftext|> at ids 180 and 190.
 (def- dup-eot-custom-whisper () -> str
