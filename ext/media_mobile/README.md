@@ -5,7 +5,19 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 ## Profiles
 
 - **Decode-only (`AMM_PROFILE=0`, default):** PNG, WebP (lossless, VP8 lossy, animated), JPEG, GIF, BMP decoding plus unified EXIF orientation and lossless D4 auto-orient. Zero transitive dependency on encoders or camera-pipeline modules.
-- **Full (`AMM_PROFILE=1`):** Adds PNG, WebP lossless, WebP VP8 lossy, and Baseline JPEG encoding plus NV21 camera grading.
+- **Full (`AMM_PROFILE=1`):** Adds PNG, WebP lossless, WebP VP8 lossy, and Baseline JPEG encoding, NV21 camera grading, header-only container probing (`amm_probe`), stored-orientation region decoding (`amm_decode_region`), and ICC/EXIF/XMP metadata extraction (`amm_extract_meta`).
+
+## Swift & Kotlin SDK Wrappers
+
+- **Apple Swift (`ext/media_mobile/ios/Sources/AlienMedia/AlienMedia.swift`):**
+  - `AlienMedia.probe(_ data: Data) throws -> AlienMediaProbe` (header-only probe returning `format`, `width`, `height`, `channels`, `bitDepth`, `interlaced`, `progressive`, `orientation`, plus `hasAlpha` and `isAnimated`).
+  - `AlienMedia.decodeRegion(_ data: Data, x: Int, y: Int, width: Int, height: Int, limits: AmmLimits? = nil) throws -> AlienDecodedImage` (stored-orientation ROI decode with unconditional `amm_image_free`).
+  - `AlienMedia.extractMeta(_ data: Data) throws -> AlienMediaMeta` (raw `icc`, normalized TIFF `exif`, and NUL-free UTF-8 `xmp` `Data?` with unconditional `amm_meta_free`).
+  - `AlienMediaError.profileDisabled` maps `AMM_ERR_PROFILE_DISABLED` (7) when called against an `AMM_PROFILE=0` binary.
+- **Android Kotlin / zero-pin JNI (`ext/media_mobile/android/kotlin/AlienMedia.kt` + `jni/amm_jni.c`):**
+  - `AlienMedia.probe(data: ByteArray): ProbeInfo` via `nativeProbe` (zero-pin `GetByteArrayRegion` + `SetIntArrayRegion`).
+  - `AlienMedia.decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int, autoOrient: Boolean = false): DecodedImage` via `nativeDecodeRegion`.
+  - `AlienMedia.extractMeta(data: ByteArray): MediaMeta` via `nativeExtractMeta` (returns `icc`, `exif`, `xmp` `ByteArray?` slots via `NewObjectArray` + `NewByteArray` + `SetByteArrayRegion` with unconditional `amm_meta_free`).
 
 ## Frozen Error Codes (`AmmError`)
 
