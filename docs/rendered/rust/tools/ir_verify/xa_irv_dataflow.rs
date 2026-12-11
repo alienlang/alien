@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2971,30 +2971,125 @@ pub fn xav_amir_copy_eq(n: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llis
     }
 }
 
-/// rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
-/// (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
-/// same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
-/// Nil otherwise.
-pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
-    let i0 = al_wrap((e - 1));
-    if (al_wrap((i0 - 2)) < s) {
+/// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
+/// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
+// local
+fn xav_fx_slot_skip_p(ins: Vec<Val>, tr: i64) -> bool {
+    match head(ins) {
+        1 | 2 | 4 | 14 | 15 | 16 | 38 | 40 | 42 | 44 | 56 | 120 | 135 | 143 | 148 | 163 | 187 | 245 | 246 | 247 => {
+            let d = nth(1, ins);
+            (numberp(d) && ((!(d == tr)) && (!(d == 5))))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+/// instructions that write neither `tr` nor `rbp`.
+// local
+fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64) -> Val {
+    if (j < s) {
         None
     } else {
-        let ins1 = al_at(imap, al_wrap((i0 - 1)));
-        let ins2 = al_at(imap, al_wrap((i0 - 2)));
-        let op2 = head(ins2);
-        let tr = (if ((head(ins1) == 13) && (nth(2, ins1) == 7)) { nth(1, ins1) } else { -1 });
-        let off = (if ((tr < 0) || (tr == 5)) { None } else { (if ((op2 == 2) && (nth(1, ins2) == tr) && (nth(2, ins2) == 5)) { nth(3, ins2) } else { (if ((op2 == 3) && (nth(1, ins2) == 5) && (nth(3, ins2) == tr)) { nth(2, ins2) } else { None }) }) });
-        if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
-            off
+        let ins = al_at(imap, j);
+        let op = head(ins);
+        if ((op == 2) && (nth(1, ins) == tr) && (nth(2, ins) == 5)) {
+            let off = nth(3, ins);
+            if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+                off
+            } else {
+                None
+            }
+        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == tr)) {
+            let off = nth(2, ins);
+            if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+                off
+            } else {
+                None
+            }
+        } else if al_truthy(&(xav_fx_slot_skip_p(ins, tr))) {
+            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr)
         } else {
             None
         }
     }
 }
 
+/// Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
+/// returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
+// local
+fn xav_fx_guard_pre_jcc(imap: XaiInstVec, s: i64, i0: i64) -> (i64, i64) {
+    let k1 = al_wrap((i0 - 1));
+    if (al_wrap((i0 - 3)) >= s) {
+        let a = al_at(imap, k1);
+        let b = al_at(imap, al_wrap((i0 - 2)));
+        if ((head(a) == 141) &&
+            numberp(nth(1, a)) &&
+            (nth(1, a) >= 0) &&
+            (nth(1, a) < 16) &&
+            (head(b) == 140) &&
+            (nth(2, b) == nth(1, a))) {
+            (al_wrap((i0 - 3)), xav_bitm(nth(1, a)))
+        } else {
+            (k1, 0)
+        }
+    } else {
+        (k1, 0)
+    }
+}
+
+/// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
+/// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
+/// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
+/// value, so raw or uninitialized words stay raw). Nil otherwise.
+pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
+    let i0 = al_wrap((e - 1));
+    if (al_wrap((i0 - 2)) < s) {
+        None
+    } else {
+        let (k, kill_m) = xav_fx_guard_pre_jcc(imap, s, i0);
+        if (k <= s) {
+            None
+        } else {
+            let ins1 = al_at(imap, k);
+            let tr = (if ((head(ins1) == 13) && (nth(2, ins1) == 7)) { nth(1, ins1) } else { -1 });
+            if ((tr < 0) || (tr == 5) || (!((kill_m & xav_bitm(tr)) == 0))) {
+                None
+            } else {
+                xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+            }
+        }
+    }
+}
+
+/// Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
+/// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
+// local
+fn xav_fx_guard_mask(imap: XaiInstVec, s: i64, k: i64, reg: i64, kill_m: i64, eq0: Val) -> i64 {
+    let km = ((65535 ^ kill_m) & 65535);
+    if ((al_wrap((k - 1)) >= s) &&
+        al_truthy(&({
+            let p = al_at(imap, al_wrap((k - 1)));
+            ((head(p) == 25) && (nth(1, p) == reg))
+        }))) {
+        let p = al_at(imap, al_wrap((k - 1)));
+        let r2 = nth(2, p);
+        let vids = xav_vid_sim_loop(imap, s, al_wrap((k - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+        let v1 = al_map_get_or(vids, reg, reg);
+        let v2 = al_map_get_or(vids, r2, r2);
+        (xav_vid_match_mask_loop(vids, v1, v2, 0, 0) & km)
+    } else {
+        let vids = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+        let v1 = al_map_get_or(vids, reg, reg);
+        (xav_vid_match_mask_loop(vids, v1, v1, 0, 0) & km)
+    }
+}
+
 /// Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
-/// Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+/// Handles `(5|6 "ne"|"e" tgt)` preceded by optional flag-preserving `(140 cc f) (141 f)` and either
+/// `[or tr r2] (13 tr 7)`, `[or tmp r2] (31 tmp 7)`, or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
 /// Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
 /// simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
 pub fn xav_fx_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64, eq0: Val) -> Val {
@@ -3035,49 +3130,20 @@ pub fn xav_fx_guard_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fa
         if (fx_blk < 0) {
             (-1, 0)
         } else {
-            let ins1 = al_at(imap, al_wrap((i0 - 1)));
+            let (k, kill_m) = xav_fx_guard_pre_jcc(imap, s, i0);
+            let ins1 = al_at(imap, k);
             if ((head(ins1) == 13) && (nth(2, ins1) == 7)) {
-                let tr = nth(1, ins1);
-                if ((al_wrap((i0 - 2)) >= s) &&
-                    al_truthy(&({
-                        let ins2 = al_at(imap, al_wrap((i0 - 2)));
-                        ((head(ins2) == 25) && (nth(1, ins2) == tr))
-                    }))) {
-                    let ins2 = al_at(imap, al_wrap((i0 - 2)));
-                    let r2 = nth(2, ins2);
-                    let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-                    let v1 = al_map_get_or(vids, tr, tr);
-                    let v2 = al_map_get_or(vids, r2, r2);
-                    (fx_blk, xav_vid_match_mask_loop(vids, v1, v2, 0, 0))
-                } else {
-                    let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-                    let v1 = al_map_get_or(vids, tr, tr);
-                    (fx_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
-                }
-            } else if ((i0 >= al_wrap((s + 2))) &&
+                (fx_blk, xav_fx_guard_mask(imap, s, k, nth(1, ins1), kill_m, eq0))
+            } else if ((head(ins1) == 31) && (nth(2, ins1) == 7)) {
+                (fx_blk, xav_fx_guard_mask(imap, s, k, nth(1, ins1), kill_m, eq0))
+            } else if ((k >= al_wrap((s + 1))) &&
                 (((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) ||
                     ((head(ins1) == 10) && (nth(2, ins1) == 0))) &&
                 al_truthy(&({
-                    let ins2 = al_at(imap, al_wrap((i0 - 2)));
+                    let ins2 = al_at(imap, al_wrap((k - 1)));
                     ((head(ins2) == 31) && ((nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)))
                 }))) {
-                let tmp = nth(1, al_at(imap, al_wrap((i0 - 2))));
-                if ((al_wrap((i0 - 3)) >= s) &&
-                    al_truthy(&({
-                        let ins3 = al_at(imap, al_wrap((i0 - 3)));
-                        ((head(ins3) == 25) && (nth(1, ins3) == tmp))
-                    }))) {
-                    let ins3 = al_at(imap, al_wrap((i0 - 3)));
-                    let r2 = nth(2, ins3);
-                    let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 3)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-                    let v1 = al_map_get_or(vids, tmp, tmp);
-                    let v2 = al_map_get_or(vids, r2, r2);
-                    (fx_blk, xav_vid_match_mask_loop(vids, v1, v2, 0, 0))
-                } else {
-                    let vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-                    let v1 = al_map_get_or(vids, tmp, tmp);
-                    (fx_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
-                }
+                (fx_blk, xav_fx_guard_mask(imap, s, al_wrap((k - 1)), nth(1, al_at(imap, al_wrap((k - 1)))), kill_m, eq0))
             } else {
                 (-1, 0)
             }

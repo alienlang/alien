@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5400,6 +5400,199 @@ fn xav_pol_pos_fp3_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ])
+        ],
+        vec![
+            "fp3-pos-and-ri-copy-fx7",
+            true,
+            xav_pol_dump("xfn_fp3p8", 2, vec![
+                vec![0, "xfn_fp3p8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 1, 7],
+                vec![1, 2, 1],
+                vec![31, 2, 7],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![23, 1, 1],
+                vec![3, 5, -24, 1],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-and-ri-setcc-movzx-jne",
+            true,
+            xav_pol_dump("xfn_fp3p9", 2, vec![
+                vec![0, "xfn_fp3p9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 1, 7],
+                vec![1, 2, 1],
+                vec![31, 2, 7],
+                vec![140, "e", 6],
+                vec![141, 6],
+                vec![5, "ne", 9],
+                vec![23, 1, 1],
+                vec![3, 5, -24, 1],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-fx-guard-slot-intervening-load",
+            true,
+            xav_pol_dump("xfn_fp3p10", 2, vec![
+                vec![0, "xfn_fp3p10"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![3, 5, -48, 6],
+                vec![3, 5, -56, 7],
+                vec![2, 1, 5, -56],
+                vec![2, 2, 5, -48],
+                vec![13, 1, 7],
+                vec![5, "ne", 9],
+                vec![9, "rt_b_cons"],
+                vec![2, 0, 5, -56],
+                vec![12, 0, 8],
+                vec![3, 5, -24, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+/// store / register-clobber boundaries.
+// local
+fn xav_pol_neg_fp3b_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "fp3-neg-and-ri-setcc-clobbers-copy",
+            true,
+            xav_pol_dump("xfn_fp3n3b", 2, vec![
+                vec![0, "xfn_fp3n3b"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 1, 7],
+                vec![1, 2, 1],
+                vec![31, 2, 7],
+                vec![140, "e", 1],
+                vec![141, 1],
+                vec![5, "ne", 9],
+                vec![3, 5, -24, 1],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-fx-guard-slot-intervening-store",
+            true,
+            xav_pol_dump("xfn_fp3n3c", 2, vec![
+                vec![0, "xfn_fp3n3c"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![4, 6, 7],
+                vec![3, 5, -56, 7],
+                vec![2, 1, 5, -56],
+                vec![3, 5, -56, 6],
+                vec![13, 1, 7],
+                vec![5, "ne", 9],
+                vec![2, 0, 5, -56],
+                vec![12, 0, 8],
+                vec![3, 5, -24, 0],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-fx-guard-slot-intervening-clobber-tr",
+            true,
+            xav_pol_dump("xfn_fp3n3d", 2, vec![
+                vec![0, "xfn_fp3n3d"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![4, 6, 7],
+                vec![3, 5, -56, 6],
+                vec![3, 5, -64, 7],
+                vec![2, 1, 5, -56],
+                vec![2, 1, 5, -64],
+                vec![13, 1, 7],
+                vec![5, "ne", 9],
+                vec![2, 0, 5, -56],
+                vec![12, 0, 8],
+                vec![3, 5, -24, 0],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
         ]
     ]
 }
@@ -5447,7 +5640,7 @@ fn xav_pol_neg_fp3_cases() -> Vec<Val> {
                 vec![4, 2, 8],
                 vec![31, 2, 1],
                 vec![1, 6, 2],
-                vec![31, 6, 7],
+                vec![31, 6, 8],
                 vec![5, "e", 9],
                 vec![4, 0, 7],
                 vec![2, 3, 5, -16],
@@ -8119,7 +8312,7 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                                 append(
                                                     xav_pol_neg_isr_cases(),
                                                     append(
-                                                        append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()),
+                                                        append(xav_pol_neg_tsv_all(), append(xav_pol_neg_fp3_cases(), xav_pol_neg_fp3b_cases())),
                                                         append(
                                                             xav_pol_neg_bsx_cases(),
                                                             append(
