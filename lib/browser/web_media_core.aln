@@ -187,7 +187,7 @@
 
   ;; Collect inline data:image/* and <svg> payloads using the canonical serializer-independent enumerator.
   (def web-h5-inline-media-json ((html str) (max-items i64)) -> str
-    (match (h5/html-parse-opts html (h5/html-limits 2097152 128 16384 256 2097152))
+    (match (h5/html-parse-opts html (h5/html-limits-i64 2097152 128 16384 256 2097152))
       ((res/Err _) "[]")
       ((res/Ok doc)
        (inl-items-go doc (wmc/web-h5-enum-inline-media doc max-items) t (strbuf-push-byte! (strbuf-new 64) 91))))))

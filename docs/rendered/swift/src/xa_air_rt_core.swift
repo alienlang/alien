@@ -1222,16 +1222,7 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                             [
                                 ["m1", "val", ["call", "rt_str_append2", ["data", "rt_d_ar_pfx"], "nm"]],
                                 ["m2", "val", ["call", "rt_str_append2", "m1", ["data", "rt_d_ar_expects"]]],
-                                [
-                                    "m3",
-                                    "val",
-                                    [
-                                        "call",
-                                        "rt_str_append2",
-                                        "m2",
-                                        ["call", "rt_b_number_to_string", ["fix-word", ["shl", "ar", 3]]]
-                                    ]
-                                ],
+                                ["m3", "val", ["call", "rt_str_append2", "m2", ["call", "rt_w1n_fmt_u64", "ar", 0]]],
                                 ["m4", "val", ["call", "rt_str_append2", "m3", ["data", "rt_d_ar_arg"]]],
                                 [
                                     "m5",
@@ -1239,16 +1230,7 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                                     ["if", ["==", "ar", 1], "m4", ["call", "rt_str_append2", "m4", ["data", "rt_d_ar_s"]]]
                                 ],
                                 ["m6", "val", ["call", "rt_str_append2", "m5", ["data", "rt_d_ar_got"]]],
-                                [
-                                    "m7",
-                                    "val",
-                                    [
-                                        "call",
-                                        "rt_str_append2",
-                                        "m6",
-                                        ["call", "rt_b_number_to_string", ["fix-word", ["shl", "got", 3]]]
-                                    ]
-                                ],
+                                ["m7", "val", ["call", "rt_str_append2", "m6", ["call", "rt_w1n_fmt_u64", "got", 0]]],
                                 ["m8", "val", ["call", "rt_str_append2", "m7", ["data", "rt_d_nl"]]]
                             ],
                             ["tailcall", "rt_fatal_str", "m8"]
