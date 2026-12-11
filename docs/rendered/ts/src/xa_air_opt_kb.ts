@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 244 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -705,9 +705,9 @@ export function xaAirOptKbExt(zextP: unknown, args: unknown, valtbl: unknown): u
 
 /**
  * `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
- * length slen-m records.
+ * length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
  */
-export function xaAirOptKbLoad(args: unknown, slenM: unknown): unknown {
+export function xaAirOptKbLoad(args: unknown, slenM: unknown, valtbl: unknown): unknown {
   const ty = head(args);
   const base = nth(1n, args);
   const off = nth(2n, args);
@@ -721,6 +721,12 @@ export function xaAirOptKbLoad(args: unknown, slenM: unknown): unknown {
     } else {
       return xaAirOptKbK(n);
     }
+  } else if ((al_eq(xaAirVOpTag(ty), sym("imm-type")) &&
+    al_equal(al_str(xaAirVOpArg1(ty)), "i64") &&
+    al_eq(xaAirVOpTag(base), sym("var")) &&
+    al_equal(off, [sym("imm-i"), 3n]) &&
+    al_truthy(xaAirOptLicmPvecKindP(xaAirVValFacts(xaAirVOpArg1(base), valtbl))))) {
+    return xaAirOptKbMk(null, 0n, 2251799813685247n, 0n, 1125899906842624n);
   } else {
     return null;
   }
@@ -766,7 +772,7 @@ export function xaAirOptKbXfer(opstr: unknown, args: unknown, avM: unknown, fold
   } else if (al_equal(opstr, "l.sext")) {
     return xaAirOptKbExt(null, args, valtbl);
   } else if (al_equal(opstr, "l.load")) {
-    return xaAirOptKbLoad(args, slenM);
+    return xaAirOptKbLoad(args, slenM, valtbl);
   } else if ((al_equal(opstr, "call.rt") && pairp(args))) {
     const rtn = xaAirVCalleeName(args);
     if (al_equal(rtn, "rt_b_i32_vec_ref")) {
@@ -1119,7 +1125,7 @@ export function xaAirOptKbInsts(insts: readonly unknown[], i: bigint, n: bigint,
     const op = xaAirInstOp(ins);
     const opstr = (stringp(op) ? op : al_str(op));
     const c0 = ((al_len(opstr) >= 4n) ? al_at(opstr, 0n) : 0n);
-    const r = ((c0 === 108n) ? xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand) : ((c0 === 104n) ? xaAirOptKbStepH(ins, opstr, blkidx, valtbl, avM, foldM, slenM, specM, cand) : null));
+    const r = ((c0 === 108n) ? xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand) : ((c0 === 104n) ? xaAirOptKbStepH(ins, opstr, blkidx, valtbl, avM, foldM, slenM, specM, cand) : (((c0 === 99n) && al_equal(opstr, "call.rt")) ? xaAirOptKbStepL(ins, opstr, valtbl, avM, foldM, slenM, specM, cand) : null)));
     if ((r === null)) {
       return xaAirOptKbInsts(insts, al_wrap((i + 1n)), n, blkidx, valtbl, avM, foldM, slenM, specM, cand);
     } else {
@@ -1230,9 +1236,28 @@ export function xaAirOptKbTails(edges: unknown, acc: unknown): unknown {
   }
 }
 
+/** Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil. */
+export function xaAirOptKbParamRng(fs: unknown): unknown {
+  if ((fs === null)) {
+    return null;
+  } else if ((pairp(head(fs)) &&
+    al_equal(al_str(head(head(fs))), "range") &&
+    pairp(tail(head(fs))) &&
+    pairp(tail(tail(head(fs)))) &&
+    numberp(nth(1n, head(fs))) &&
+    (!(f64p(nth(1n, head(fs))))) &&
+    numberp(nth(2n, head(fs))) &&
+    (!(f64p(nth(2n, head(fs))))) &&
+    (nth(1n, head(fs)) <= nth(2n, head(fs))))) {
+    return cons(nth(1n, head(fs)), nth(2n, head(fs)));
+  } else {
+    return xaAirOptKbParamRng(tail(fs));
+  }
+}
+
 /**
  * Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
- * unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+ * unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
  */
 export function xaAirOptKbParams(params: unknown, edges: unknown, avM: unknown): unknown {
   if ((params === null)) {
@@ -1240,8 +1265,19 @@ export function xaAirOptKbParams(params: unknown, edges: unknown, avM: unknown):
   } else {
     const p = head(params);
     const j = ((edges === null) ? null : xaAirOptKbJoinHeads(tail(edges), head(head(edges))));
-    const av = ((!(j === null)) ? j : ((al_equal(al_str(xaAirVParamType(p)), "val") &&
-      al_truthy(xaAirVHasFactP(xaAirVParamFacts(p), "fix"))) ? [null, 0n, -8n, null, null] : null));
+    const fs = xaAirVParamFacts(p);
+    const av = ((!(j === null)) ? j : ((al_equal(al_str(xaAirVParamType(p)), "val") && al_truthy(xaAirVHasFactP(fs, "fix"))) ? (() => {
+      const rg = xaAirOptKbParamRng(fs);
+      if (((!(rg === null)) &&
+        ((head(rg) * 8n) >= -9223372036854775808n) &&
+        ((tail(rg) * 8n) <= 9223372036854775807n))) {
+        const lo8 = (head(rg) * 8n);
+        const hi8 = (tail(rg) * 8n);
+        return xaAirOptKbMk(null, 0n, ((lo8 >= 0n) ? 9223372036854775800n : -8n), lo8, hi8);
+      } else {
+        return [null, 0n, -8n, null, null];
+      }
+    })() : null));
     return xaAirOptKbParams(tail(params), ((edges === null) ? null : xaAirOptKbTails(edges, null)), ((av === null) ? avM : mapPut(avM, xaAirVParamName(p), av)));
   }
 }
@@ -1810,6 +1846,8 @@ export function xaAirOptKbNearAv(insts: readonly unknown[], i: bigint, v: unknow
   const op = (stringp(op0) ? op0 : al_str(op0));
   if ((!(al_eq(xaAirVOpTag(v), sym("var"))))) {
     return xaAirOptKbOpnd(v, new Map());
+  } else if (al_equal(op, "call.rt")) {
+    return xaAirOptKbXfer(op, xaAirInstArgs(d), new Map(), new Map(), new Map(), valtbl);
   } else if (((d === null) ||
     (!(al_truthy(xaAirOptKbRangeOpP(op)) || al_equal(op, "l.fix.word") || al_equal(op, "l.val.bits"))))) {
     return null;
@@ -1872,7 +1910,8 @@ export function xaAirOptKbDefAv(v: unknown, valtbl: unknown, blocks: unknown): u
       al_equal(op, "l.shr") ||
       al_equal(op, "l.sar") ||
       al_equal(op, "l.zext") ||
-      al_equal(op, "l.sext"))) {
+      al_equal(op, "l.sext") ||
+      al_equal(op, "call.rt"))) {
       return xaAirOptKbXfer(op, args, new Map(), new Map(), new Map(), valtbl);
     } else {
       return null;

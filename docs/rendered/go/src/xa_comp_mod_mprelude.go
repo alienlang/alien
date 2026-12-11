@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 37 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3349,19 +3363,19 @@ func xaAirOptHlFnsLoop(fns any, dataKinds any, kdCtx any, acc any) any {
 			alTail(fns),
 			dataKinds,
 			kdCtx,
-			alCons(xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alHead(fns), dataKinds), dataKinds), kdCtx)), acc),
+			alCons(xaAirOptLFnPre(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alHead(fns), dataKinds), dataKinds), kdCtx)), acc),
 		)
 	}
 }
 
-// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket.
 // local
 func xaAirOptHlParLoop(items any, dk any, kdCtx any, acc any) any {
 	if (items == nil) {
 		return alCons(true, reverse(acc))
 	} else {
 		it := alHead(items)
-		nfn := xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alTail(it), dk), dk), kdCtx))
+		nfn := xaAirOptLFnPre(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alTail(it), dk), dk), kdCtx))
 		return xaAirOptHlParLoop(alTail(items), dk, kdCtx, alCons(alCons(alHead(it), nfn), acc))
 	}
 }
@@ -3400,6 +3414,121 @@ func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
 	}
 }
 
+// True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+// (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+func xaAirPtwForbidAttrP(fn any) any {
+	attrs := xaAirFnAttrs(fn)
+	fname := xaAirFnName(fn)
+	return alOr(
+		xaAirVHasAttrP(attrs, "raw-f64-v2"),
+		func() any {
+			return alOr(
+				xaAirVHasAttrP(attrs, "raw-mv"),
+				func() any {
+					return alOr(
+						xaAirVHasAttrP(attrs, "wproof-body"),
+						func() any {
+							return alOr(
+								xaAirVHasAttrP(attrs, "no-tc"),
+								func() any {
+									return alOr(
+										xaAirVHasAttrP(attrs, "isr"),
+										func() any {
+											return alOr(
+												xaAirVHasAttrP(attrs, "noguard"),
+												func() any {
+													return alOr(
+														xaAirVHasAttrP(attrs, "abi-entry"),
+														func() any {
+															return alOr(
+																xaAirVHasAttrP(attrs, "prof"),
+																func() any {
+																	return alOr(
+																		xaAirVHasAttrP(attrs, "prof-id"),
+																		func() any {
+																			return alOr(
+																				xaAirVHasAttrP(attrs, "prof-fid"),
+																				func() any {
+																					return alOr(xaAirVHasAttrP(attrs, "trace"), func() any { return xaAirWproofWorkerSymP(fname) })
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+// `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+// local
+func xaAirPtwMaskFns(fns any, acc any, origs any) any {
+	if (fns == nil) {
+		return alCons(reverse(acc), origs)
+	} else {
+		fn := alHead(fns)
+		attrs := xaAirFnAttrs(fn)
+		if (alTruthy(xaAirPtwForbidAttrP(fn)) && (!(alTruthy(xaAirVHasAttrP(attrs, "ffi-export"))))) {
+			mfn := xaAirMkFn(
+				xaAirFnName(fn),
+				xaAirFnParams(fn),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				xaAirFnBlocks(fn),
+				xaAirFnValtbl(fn),
+				xaAirFnValord(fn),
+				xaAirFnBlkidx(fn),
+				alCons("ffi-export", attrs),
+			)
+			return xaAirPtwMaskFns(alTail(fns), alCons(mfn, acc), alPut(origs, xaAirFnName(fn), fn))
+		} else {
+			return xaAirPtwMaskFns(alTail(fns), alCons(fn, acc), origs)
+		}
+	}
+}
+
+// Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`.
+// local
+func xaAirPtwUnmaskFns(fns any, origs any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		orig := alGet(origs, xaAirFnName(fn))
+		return xaAirPtwUnmaskFns(
+			alTail(fns),
+			origs,
+			alCons(func() any { if (orig == nil) { return fn }; return orig }(), acc),
+		)
+	}
+}
+
+// Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+// twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+func xaAirPtwModPassSafe(fns any, modData any) any {
+	mr := xaAirPtwMaskFns(fns, nil, map[any]any{})
+	origs := alTail(mr)
+	if (alLen(origs) == 0) {
+		return xaAirPtwModPass(fns, modData)
+	} else {
+		return xaAirPtwUnmaskFns(xaAirPtwModPass(alHead(mr), modData), origs, nil)
+	}
+}
+
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 func xaAirOptHlFnsOpts(fns0 any, dataKinds0 any, modData any, minN int64, minW int64) any {
 	wcr := xaAirWproofCertifyFnsOpt(fns0, dataKinds0)
@@ -3409,14 +3538,17 @@ func xaAirOptHlFnsOpts(fns0 any, dataKinds0 any, modData any, minN int64, minW i
 	tg := xaAirOptParTagAll(fns, 0, nil, 0)
 	n := nth(1, tg)
 	tw := nth(2, tg)
-	if ((n < minN) || (tw < minW)) {
-		return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, nil)
-	} else {
-		buckets := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(n, nil))
-		tasks := xaAirOptParMkTasks(buckets, alCons(dataKinds, kdCtx), nil)
-		m := xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks))
-		return xaAirOptParStripIdx(alTail(m), nil)
-	}
+	pre := func() any {
+		if ((n < minN) || (tw < minW)) {
+			return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, nil)
+		} else {
+			buckets := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(n, nil))
+			tasks := xaAirOptParMkTasks(buckets, alCons(dataKinds, kdCtx), nil)
+			m := xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks))
+			return xaAirOptParStripIdx(alTail(m), nil)
+		}
+	}()
+	return xaAirPtwPostFns(xaAirPtwModPassSafe(pre, modData), nil)
 }
 
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
