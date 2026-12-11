@@ -1969,7 +1969,7 @@ int am_ios_host_tape_replay_reload(AmIosHost *h, const uint8_t *b, size_t n,
 #endif
 
 bool am_ios_host_is_bulk_update(const AmIosHost *h) {
-  return h ? h->bulk_update_in_progress : false;
+  return h && on_owner_thread(h) && h->bulk_update_in_progress;
 }
 
 #include "am_ios_reconciler_events.h"

@@ -60,7 +60,8 @@ if (prev && this.now() - prev.at <= 300 && dist(prev, p) <= 24) {
 const [x, y] = h.local(id, p.x, p.y);
 return h.emitDirect(this.rec(DTAP, id, { arg0: x, arg2: y }), e);
 }
-this.taps.set(id, { ...p, at: this.now(), timer: this.t.setTimeout(() => { this.taps.delete(id); h.bound(id, TAP) && h.emitDirect(this.rec(TAP, id), null); }, 300) });
+const ep = h.epoch();
+this.taps.set(id, { ...p, at: this.now(), timer: this.t.setTimeout(() => { this.taps.delete(id); h.epoch() === ep && h.bound(id, TAP) && h.emitDirect(this.rec(TAP, id), null); }, 300) });
 }
 change(e, id, el) { el.type === "checkbox" && this.h.bound(id, TOGGLE) && this.h.emitDirect(this.rec(TOGGLE, id, { arg1: +el.checked }), e); }
 input(e, id, el) {
@@ -142,6 +143,10 @@ const c = pt(e), at = (r) => [{ x: c.x - r, y: c.y }, { x: c.x + r, y: c.y }];
 if (!s) { this.begin(id, PINCH, at(50)); (s = this.sess.get(id)).k = 1; }
 s.k = cl(s.k * Math.exp(-e.deltaY / 100), 1 / 16, 16); this.step(id, at(50 * s.k));
 this.clr(s.timer); s.timer = this.t.setTimeout(() => { if (this.sess.get(id) === s) this.end(id, 2); }, 150);
+}
+drop(id, el) {
+ for (const m of [this.taps, this.sess]) { const x = m.get(id); if (x) { this.clr(x.timer); m.delete(id); if (m === this.sess) this.h.gesture?.(id, x.kind, false); } }
+ if (this.tp?.id === id) this.tp = 0; if (el) { el.amG?.clear(); this.els.delete(el); }
 }
 reset(d) {
 for (const p of [...this.taps.values(), ...this.sess.values()]) this.clr(p.timer);

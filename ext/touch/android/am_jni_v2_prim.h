@@ -448,12 +448,11 @@ Java_com_alien_touch_AlienJniBridge_nativeStickyHeader(
     }
     if (ids == NULL || tops == NULL || heights == NULL) return (jint)AM_ERR_INVALID;
     jsize n = (*env)->GetArrayLength(env, ids);
-    if ((*env)->ExceptionCheck(env) || n < 0 || n > 4096 ||
-        (*env)->GetArrayLength(env, tops) != n ||
-        (*env)->GetArrayLength(env, heights) != n ||
-        (*env)->ExceptionCheck(env)) {
-        return (jint)AM_ERR_INVALID;
-    }
+    if ((*env)->ExceptionCheck(env) || n < 0 || n > 4096) return (jint)AM_ERR_INVALID;
+    jsize tn = (*env)->GetArrayLength(env, tops);
+    if ((*env)->ExceptionCheck(env) || tn != n) return (jint)AM_ERR_INVALID;
+    jsize hn = (*env)->GetArrayLength(env, heights);
+    if ((*env)->ExceptionCheck(env) || hn != n) return (jint)AM_ERR_INVALID;
     if (n == 0) return 0;
 
     AmPrimSection stack_buf[128];
@@ -466,7 +465,9 @@ Java_com_alien_touch_AlienJniBridge_nativeStickyHeader(
     for (jsize base = 0; base < n && ok; base += 128) {
         jsize cnt = (n - base < 128) ? (n - base) : 128;
         (*env)->GetLongArrayRegion(env, ids, base, cnt, id_chunk);
+        if ((*env)->ExceptionCheck(env)) { ok = false; break; }
         (*env)->GetLongArrayRegion(env, tops, base, cnt, top_chunk);
+        if ((*env)->ExceptionCheck(env)) { ok = false; break; }
         (*env)->GetLongArrayRegion(env, heights, base, cnt, h_chunk);
         if ((*env)->ExceptionCheck(env)) { ok = false; break; }
         for (jsize j = 0; j < cnt; ++j) {
