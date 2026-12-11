@@ -332,7 +332,7 @@
       "set_option maxRecDepth 100000 in\n"
       "theorem manifest_aosd1_digest_pinned :\n"
       "    encProfile demoParams demoRows demoCeils = aosd1Wire /\\ aosd1Wire.length = 993 /\\\n"
-      "    aosd1_demo_sha256 = \"3093362149e1e0cfdbbf067fd272862528b3ef6656c8f70dd1892901186e89df\" := by decide\n\n"
+      "    aosd1_demo_sha256 = \"6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977\" := by decide\n\n"
       "theorem manifest_display_media_unique :\n"
       "    (demoRows.filter (fun r => r.holder == 0)).length = 1 /\\ (demoRows.filter (fun r => r.holder == 2)).length = 1 /\\\n"
       "    (demoRows.filter (fun r => r.holder == 4)).length = 1 := by decide\n\n"

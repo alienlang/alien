@@ -1671,7 +1671,7 @@
 (def- canonical-facts-ok ((m Man)) -> bool (let* ((as (man-apps m)) (tier (man-tier m))
          (h5 (held-dom as 5)) (h6 (held-dom as 6)) (h11 (held-dom as 11))) (cond ((fx= tier 5)
        (and (or (not (has-dom as 3)) (files-facts-ok (app-of as 3))) (or (not (has-dom as 6))
-                (and (fx= h6 3015) (fx= (fxand h6 192544) 0) (gates-are (list 1 2 3 5 6 7 8) 6 h6 nil) (gates-are (list 9) 6 h6 t)))
+                (and (fx= h6 4039) (fx= (fxand h6 192544) 0) (gates-are (list 1 2 3 5 6 7 8) 6 h6 nil) (gates-are (list 9) 6 h6 t)))
             (or (not (has-dom as 5))
                 (and (fx= h5 2504) (gates-are (list 1 2 3 5 6 7 8 9) 5 h5 nil) (gates-are (list 4) 5 h5 t) (browser-no-fs-p (app-of as 5))))
             (or (not (has-dom as 11)) (and (fx= h11 448) (gates-are (list 4 6 7 8) 11 h11 nil)))))

@@ -597,24 +597,26 @@ end T2
 
 namespace T3Wasm
 
-def aosw1_digest : String := "cd2e64b00c22ee7a43204c19ab3c98f225fa851c7dfeecb77608a5f6230dd0c0"
+def aosw1_digest : String := "cb19d0f2cb68d05758f1d98e04f439484fdbf9f28a3194b356d07faaebb2c913"
 def aosp1_digest : Option String := some "1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9"
 def aosn1_digest : Option String := some "96b9311edabe137ef03bb1914ecab2a4a11443b620ca0b78e2029a0ee2b51875"
-def aosd1_digest : Option String := some "a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4"
+def aosd1_digest : Option String := some "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977"
 def aosh1_digest : Option String := none
 
 def apps : List WosAppRec := [
   { dom_id := 3, name := "files", trust_class := 1, untrusted := 0, holder := 3, held := 2503, tier_code := 5 },
+  { dom_id := 4, name := "terminal", trust_class := 1, untrusted := 0, holder := 3, held := 448, tier_code := 5 },
   { dom_id := 5, name := "alien-browser", trust_class := 1, untrusted := 0, holder := 3, held := 2504, tier_code := 5 },
-  { dom_id := 6, name := "alien-pic", trust_class := 1, untrusted := 0, holder := 3, held := 3015, tier_code := 5 },
+  { dom_id := 6, name := "alien-pic", trust_class := 1, untrusted := 0, holder := 3, held := 4039, tier_code := 5 },
   { dom_id := 11, name := "sec-inspector", trust_class := 1, untrusted := 0, holder := 3, held := 448, tier_code := 5 },
   { dom_id := 17, name := "ui-decode", trust_class := 1, untrusted := 1, holder := 4, held := 0, tier_code := 5 }
 ]
 
 def uiRows : List WosUiRow := [
   { dom_id := 3, consent_mask := 0, owner_mask := 1, media_mask := 4, cam_sinks := 0, mic_sinks := 0, sub_mode := 0 },
+  { dom_id := 4, consent_mask := 0, owner_mask := 0, media_mask := 0, cam_sinks := 0, mic_sinks := 0, sub_mode := 0 },
   { dom_id := 5, consent_mask := 0, owner_mask := 0, media_mask := 4, cam_sinks := 0, mic_sinks := 0, sub_mode := 1 },
-  { dom_id := 6, consent_mask := 3, owner_mask := 0, media_mask := 5, cam_sinks := 27, mic_sinks := 0, sub_mode := 0 },
+  { dom_id := 6, consent_mask := 7, owner_mask := 0, media_mask := 7, cam_sinks := 27, mic_sinks := 3, sub_mode := 0 },
   { dom_id := 11, consent_mask := 0, owner_mask := 0, media_mask := 0, cam_sinks := 0, mic_sinks := 0, sub_mode := 0 },
   { dom_id := 17, consent_mask := 0, owner_mask := 0, media_mask := 0, cam_sinks := 0, mic_sinks := 0, sub_mode := 0 }
 ]
@@ -648,13 +650,15 @@ def netCaps : List WosNetCap := [
 
 def uiCeils : List WosUiCeil := [
   { dom := 3, kinds := 39, surf_rights := 5, in_mask := 31, cam_rights := 3 },
+  { dom := 4, kinds := 7, surf_rights := 5, in_mask := 31, cam_rights := 3 },
   { dom := 5, kinds := 39, surf_rights := 7, in_mask := 31, cam_rights := 3 },
-  { dom := 6, kinds := 47, surf_rights := 13, in_mask := 31, cam_rights := 3 },
+  { dom := 6, kinds := 63, surf_rights := 13, in_mask := 31, cam_rights := 3 },
   { dom := 11, kinds := 7, surf_rights := 5, in_mask := 31, cam_rights := 3 }
 ]
 
 def uiCaps : List WosUiCap := [
   { dom := 3, rid := 1, cap_kind := 0, rights := 1, surf_kind := 0, layer := 0 },
+  { dom := 4, rid := 1, cap_kind := 0, rights := 1, surf_kind := 0, layer := 0 },
   { dom := 5, rid := 1, cap_kind := 0, rights := 1, surf_kind := 0, layer := 0 },
   { dom := 6, rid := 1, cap_kind := 0, rights := 1, surf_kind := 0, layer := 0 },
   { dom := 11, rid := 1, cap_kind := 0, rights := 0, surf_kind := 0, layer := 0 }
@@ -674,17 +678,18 @@ def ksCaps : List WosKsCap := [
 
 def launchRows : List WosLaunch := [
   { dom := 3, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 },
+  { dom := 4, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 },
   { dom := 5, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 },
   { dom := 6, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 },
   { dom := 11, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 },
   { dom := 17, digest_ok := 1, cid_ok := 1, signer_ok := 1, reg_state := 2, app_svn := 1, app_floor := 0, min_os_svn := 0, entry_mask := 7, iso := 1, sip_verified := 0, quarantined := 0, scope := 0, lock_state := 1, tier_mask := 127, install_classes := 15, os_svn := 1, arch_bit := 4, tier_code := 5, trust_class := 1 }
 ]
 
-theorem wos_aosw1_digest_pinned : aosw1_digest = "cd2e64b00c22ee7a43204c19ab3c98f225fa851c7dfeecb77608a5f6230dd0c0" := rfl
+theorem wos_aosw1_digest_pinned : aosw1_digest = "cb19d0f2cb68d05758f1d98e04f439484fdbf9f28a3194b356d07faaebb2c913" := rfl
 
 theorem wos_profile_digests_pinned :
     aosp1_digest = some "1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9" /\ aosn1_digest = some "96b9311edabe137ef03bb1914ecab2a4a11443b620ca0b78e2029a0ee2b51875" /\
-    aosd1_digest = some "a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4" /\ aosh1_digest = none :=
+    aosd1_digest = some "6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977" /\ aosh1_digest = none :=
   And.intro rfl (And.intro rfl (And.intro rfl rfl))
 
 theorem wos_all_launch_rows_consistent :
@@ -868,7 +873,7 @@ theorem wos_alienpic_photos_never_to_ai :
     (by unfold OsWholeSystemSafety.inFix61; decide) h_r_active h_obj_erased h_r_anc_alive h_r_boot h_live_boot h_r_owner h_caller_dom h_r_gen h_caller_gen h_r_obj_ep h_live_obj_ep h_r_slot_ep h_live_r_slot_ep h_r_space h_target_space h_r_obj_id h_target_obj_id h_r_grantor h_r_pol_ep h_obj_pol_ep h_r_ops h_r_types h_r_sinks h_r_flags h_r_max_cls h_conf_cls h_sealed h_obj_owner h_obj_type h_obj_sinks h_scope_ok h_now_ms h_r_lease h_obj_foreign h_cur_hwm h_cur_fhwm h_cur_sinks h_e_active h_e_anc_alive h_e_boot h_e_owner h_e_gen h_e_obj_ep h_live_e_obj_ep h_e_slot_ep h_live_e_slot_ep h_e_sinks h_e_lease 32 (by decide) hx
 
 theorem wos_alienpic_contained :
-    (apps.any fun a => a.dom_id == 6 && a.held == 3015) = true /\
+    (apps.any fun a => a.dom_id == 6 && a.held == 4039) = true /\
     (forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok : Int),
       OsWholeSystemSafety.inFix61 cap_active ->
       OsWholeSystemSafety.inFix61 anc_alive ->
@@ -900,7 +905,7 @@ theorem wos_alienpic_contained :
       OsWholeSystemSafety.inFix61 owner_sinks ->
       OsWholeSystemSafety.inFix61 owner_frozen ->
       OsWholeSystemSafety.inFix61 iommu_ok ->
-      os_whole_access_os_wc_dma_map_ok_typed 3015 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok = false) /\
+      os_whole_access_os_wc_dma_map_ok_typed 4039 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok = false) /\
     (forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only : Int),
       OsWholeSystemSafety.inFix61 cap_active ->
       OsWholeSystemSafety.inFix61 anc_alive ->
@@ -938,7 +943,7 @@ theorem wos_alienpic_contained :
       OsWholeSystemSafety.inFix61 in_erase ->
       OsWholeSystemSafety.inFix61 power_fail ->
       OsWholeSystemSafety.inFix61 read_only ->
-      os_whole_access_os_wc_flash_write_ok_typed 3015 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only = false) /\
+      os_whole_access_os_wc_flash_write_ok_typed 4039 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only = false) /\
     (forall (n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema : Int),
       OsWholeSystemSafety.inFix61 n_valid ->
       OsWholeSystemSafety.inFix61 thr ->
@@ -963,7 +968,7 @@ theorem wos_alienpic_contained :
       OsWholeSystemSafety.inFix61 run_svn ->
       OsWholeSystemSafety.inFix61 rel_schema ->
       OsWholeSystemSafety.inFix61 run_schema ->
-      os_whole_access_os_wc_policy_update_ok_typed 3015 6 n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema = false) /\
+      os_whole_access_os_wc_policy_update_ok_typed 4039 6 n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema = false) /\
     (forall (key_class lock_state afu auth_ok key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence : Int),
       OsWholeSystemSafety.inFix61 key_class ->
       OsWholeSystemSafety.inFix61 lock_state ->
@@ -983,27 +988,27 @@ theorem wos_alienpic_contained :
       OsWholeSystemSafety.inFix61 cap_ops ->
       OsWholeSystemSafety.inFix61 req_op ->
       OsWholeSystemSafety.inFix61 presence ->
-      os_whole_access_os_wc_ks_priv_ok_typed 3015 key_class lock_state afu auth_ok 6 key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence = false) /\
-    os_whole_access_os_wc_held_gate_p_typed 1 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 2 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 3 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 5 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 6 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 7 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 8 6 3015 = false /\
-    os_whole_access_os_wc_held_gate_p_typed 9 6 3015 = true :=
+      os_whole_access_os_wc_ks_priv_ok_typed 4039 key_class lock_state afu auth_ok 6 key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence = false) /\
+    os_whole_access_os_wc_held_gate_p_typed 1 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 2 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 3 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 5 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 6 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 7 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 8 6 4039 = false /\
+    os_whole_access_os_wc_held_gate_p_typed 9 6 4039 = true :=
   And.intro (by decide)
     (And.intro ((fun cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_dev_ep h_live_dev_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_dev_quarantined h_cap_kind h_cap_ops h_cap_flags h_iova_lo h_iova_hi h_iova h_len h_perm h_frame_kind h_frame_owner h_frame_holder h_owner_hwm h_owner_sinks h_owner_frozen h_iommu_ok =>
-      OsWholeSystemSafety.dma_denied_of_nopriv 3015 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok
+      OsWholeSystemSafety.dma_denied_of_nopriv 4039 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok
         (by unfold OsWholeSystemSafety.inFix61; decide) h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_dev_ep h_live_dev_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_dev_quarantined h_cap_kind h_cap_ops h_cap_flags h_iova_lo h_iova_hi h_iova h_len h_perm h_frame_kind h_frame_owner h_frame_holder h_owner_hwm h_owner_sinks h_owner_frozen h_iommu_ok (by unfold OsWholeSystemSafety.NoPriv; decide)))
     (And.intro ((fun cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_dev_ep h_live_dev_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_dev_quarantined h_cap_kind h_cap_ops h_cap_dev_id h_part_dev_id h_part_dom h_op h_off h_len h_erase_blk h_prog_unit h_ppage h_part_size h_part_off h_wp_lo h_wp_hi h_blank_cert h_reprog_ok h_erase_no_rev h_in_erase h_power_fail h_read_only =>
-      OsWholeSystemSafety.flash_denied_of_nopriv 3015 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only
+      OsWholeSystemSafety.flash_denied_of_nopriv 4039 cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok erase_no_rev in_erase power_fail read_only
         (by unfold OsWholeSystemSafety.inFix61; decide) h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_dev_ep h_live_dev_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_dev_quarantined h_cap_kind h_cap_ops h_cap_dev_id h_part_dev_id h_part_dom h_op h_off h_len h_erase_blk h_prog_unit h_ppage h_part_size h_part_off h_wp_lo h_wp_hi h_blank_cert h_reprog_ok h_erase_no_rev h_in_erase h_power_fail h_read_only (by unfold OsWholeSystemSafety.NoPriv; decide)))
     (And.intro ((fun n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema h_n_valid h_thr h_rotating h_n_cur h_thr_cur h_rel_kind h_want_kind h_rel_epoch h_eff_epoch h_rel_svn h_floor h_max_svn h_rel_class h_dev_class h_rel_tier h_dev_tier h_rel_min_s1 h_s1_ver h_rel_seq h_run_seq h_run_svn h_rel_schema h_run_schema =>
-      OsWholeSystemSafety.policy_denied_of_app 3015 6 n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema
+      OsWholeSystemSafety.policy_denied_of_app 4039 6 n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema
         (by unfold OsWholeSystemSafety.inFix61; decide) (by unfold OsWholeSystemSafety.inFix61; decide) h_n_valid h_thr h_rotating h_n_cur h_thr_cur h_rel_kind h_want_kind h_rel_epoch h_eff_epoch h_rel_svn h_floor h_max_svn h_rel_class h_dev_class h_rel_tier h_dev_tier h_rel_min_s1 h_s1_ver h_rel_seq h_run_seq h_run_svn h_rel_schema h_run_schema (by unfold OsWholeSystemSafety.AppDom; decide)))
     (And.intro ((fun key_class lock_state afu auth_ok key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence h_key_class h_lock_state h_afu h_auth_ok h_key_owner h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_cap_gen h_caller_gen h_cap_slot_ep h_live_slot_ep h_cap_classes h_cap_ops h_req_op h_presence =>
-      OsWholeSystemSafety.ks_denied_of_app 3015 key_class lock_state afu auth_ok 6 key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence
+      OsWholeSystemSafety.ks_denied_of_app 4039 key_class lock_state afu auth_ok 6 key_owner cap_active anc_alive cap_boot live_boot cap_owner cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence
         (by unfold OsWholeSystemSafety.inFix61; decide) h_key_class h_lock_state h_afu h_auth_ok (by unfold OsWholeSystemSafety.inFix61; decide) h_key_owner h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_cap_gen h_caller_gen h_cap_slot_ep h_live_slot_ep h_cap_classes h_cap_ops h_req_op h_presence (by unfold OsWholeSystemSafety.AppDom; decide)))
     (And.intro (by decide)
     (And.intro (by decide)
