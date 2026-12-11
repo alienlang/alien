@@ -127,7 +127,15 @@
         "AlienOSCapstoneBridge.capstone_c13_a64_short_slice_denies"
         "AlienOSCapstoneBridge.capstone_c13_a64_slot_ab_symmetric_sufficient"
         "AlienOSCapstoneBridge.capstone_c13_quarantine_latch_irreversible"
-        "AlienOSCapstoneBridge.capstone_c13_quarantine_latch_blocks_boot"))
+        "AlienOSCapstoneBridge.capstone_c13_quarantine_latch_blocks_boot"
+        "AlienOSCapstoneBridge.capstone_c14_short_slice_denied"
+        "AlienOSCapstoneBridge.capstone_c14_hw_frozen_denied"
+        "AlienOSCapstoneBridge.capstone_c14_sig_or_merkle_or_aosw_denied"
+        "AlienOSCapstoneBridge.capstone_c14_svn_rollback_denied"
+        "AlienOSCapstoneBridge.capstone_c14_unauth_cap_denied"
+        "AlienOSCapstoneBridge.capstone_c14_cls_escalation_denied"
+        "AlienOSCapstoneBridge.capstone_c14_admit_implies_sound"
+        "AlienOSCapstoneBridge.capstone_c14_valid_admitted"))
 
 ;; Return the first required qualified theorem missing from `pubs`, or "".
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -661,7 +669,7 @@
 ;; Expected 4 pure decision-model leaf names emitted by `xa-cap-v21-audit-leaves-src`.
 (def- audit-leaf-names () -> (list str)
   (list "cap_v21_afs_flow_admit" "cap_aosw1_snap_admit"
-        "cap_a64_boot_admit" "cap_a64_quarantine_latch"))
+        "cap_a64_boot_admit" "cap_a64_quarantine_latch" "cap_dyn_pkg_admit"))
 
 ;; Check every name in `names` appears inside emitted MIR dump `txt`; returns first missing or "".
 (def- missing-mir-leaf ((txt str) (names (list str))) -> str
@@ -689,7 +697,7 @@
                   (s/starts-with (car fields) "mir_insts=")
                   (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
                   (s/starts-with (car (cdr (cdr fields))) "air_fns="))
-           (progn (print (cat "[PASS] strict-unpriv MIR (" arch ", 4/4 C11..C13 leaves): " out)) t)
+           (progn (print (cat "[PASS] strict-unpriv MIR (" arch ", 5/5 C11..C14 leaves): " out)) t)
            (progn (print-err (cat "[FAIL] strict-unpriv MIR (" arch "): rc=" (str (at res 0)) " " out (at res 2))) nil)))))))
 
 ;; Emit & verify all 4 `xa-cap-v21-audit-leaves-src` leaves under `--strict-unpriv` on x86-64 and AArch64.
@@ -721,8 +729,8 @@
                       (dout (s/rstrip-nl (at dr 1))))
                  (if (not (and (fx= (at dr 0) 0) (equal dout "\"ok\"")))
                    (progn (print-err (cat "[FAIL] dump C11..C13 MIRs: " (at dr 1) (at dr 2))) nil)
-                   (and (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_x64.mir") "x86-64" 4)
-                        (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_a64.mir") "aarch64" 4))))))))))))
+                   (and (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_x64.mir") "x86-64" 5)
+                        (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_a64.mir") "aarch64" 5))))))))))))
 
 ;; Main gate runner.
 (def- capstone-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !try)
@@ -741,17 +749,17 @@
        (let ((st (audit-capstone-static src-dir)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] static-audit: " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 92))
-            (progn (print-err (cat "[FAIL] expected 92 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 112))
-            (progn (print-err (cat "[FAIL] expected 112 total theorems, got "
+           ((not (fx= (len (at st 1)) 100))
+            (progn (print-err (cat "[FAIL] expected 100 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 120))
+            (progn (print-err (cat "[FAIL] expected 120 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required theorem: "
                                    (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
            (t
             (let ((lean (sh/which "lean")))
-              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (92 public, 20 private, 112 total, 0 forbidden)"))
+              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (100 public, 20 private, 120 total, 0 forbidden)"))
               (if (null lean)
                 (if require-lean
                   (progn (print-err "[FAIL] lean not found (--require-lean)") 1)

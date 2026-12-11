@@ -271,4 +271,35 @@
              (fault_event i64 (load-u64 args 8)))
         (if (or (!= prev_faulted 0) (!= fault_event 0))
           (return 1)
-          (return 0))))))
+          (return 0))))
+
+    ;; Pure dynamic alien-pkg admission decision-model leaf (C14).
+    ;; args[0..80) holds 10 packed i64 fields:
+    ;;   0: pkg_sig_ok, 8: pkg_merkle_ok, 16: pkg_svn, 24: floor_svn,
+    ;;   32: pkg_req_caps, 40: policy_allowed_caps, 48: pkg_cls, 56: max_dom_cls,
+    ;;   64: hw_frozen, 72: aosw_bound_ok.
+    ;; Returns 1 admitted, 0 denied.
+    (def cap_dyn_pkg_admit ((args (slice u8))) -> i64
+      (if (< (len args) 80) (return 0))
+      (let* ((pkg_sig_ok i64 (load-u64 args 0))
+             (pkg_merkle_ok i64 (load-u64 args 8))
+             (pkg_svn i64 (load-u64 args 16))
+             (floor_svn i64 (load-u64 args 24))
+             (pkg_req_caps i64 (load-u64 args 32))
+             (policy_allowed_caps i64 (load-u64 args 40))
+             (pkg_cls i64 (load-u64 args 48))
+             (max_dom_cls i64 (load-u64 args 56))
+             (hw_frozen i64 (load-u64 args 64))
+             (aosw_bound_ok i64 (load-u64 args 72)))
+        (if (!= hw_frozen 0) (return 0))
+        (if (or (!= pkg_sig_ok 1) (!= pkg_merkle_ok 1) (!= aosw_bound_ok 1))
+          (return 0))
+        (if (or (< floor_svn 0) (< pkg_svn floor_svn)) (return 0))
+        (if (or (< pkg_req_caps 0) (< policy_allowed_caps 0)
+                (!= (bit-and pkg_req_caps (bit-not policy_allowed_caps)) 0))
+          (return 0))
+        (if (or (< pkg_cls 0) (> pkg_cls 3)
+                (< max_dom_cls 0) (> max_dom_cls 3)
+                (> pkg_cls max_dom_cls))
+          (return 0))
+        (return 1)))))
