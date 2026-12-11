@@ -827,7 +827,7 @@
       (cond
         ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=82")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=52")))
+        ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=56")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
         (t (let ((k (+ (child-skips r) (child-skips st))))
              (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))

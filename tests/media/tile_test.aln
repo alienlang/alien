@@ -895,7 +895,7 @@
   (let ((lim (mt/tile-default-limits))
         (lim-tail (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
     ;; 1. SOF2 progressive JPEG: real non-flat AC + successive-approx + DRI + odd 33x25 fixture (0-diff vs full decode)
-    (let* ((p-real (read-file "tests/data/media/sof2_prog_dri_33x25.jpg"))
+    (let* ((p-real (read-file "tests/media/fixtures/sof2_prog_dri_33x25.jpg"))
            (full-real (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode p-real) "full sof2 real 33x25"))))
       (verify-roi-vs-image p-real full-real 5 7 19 13 lim "sof2-real-dri-33x25-roi")
       (verify-roi-vs-image p-real full-real 0 0 33 25 lim "sof2-real-dri-33x25-full"))

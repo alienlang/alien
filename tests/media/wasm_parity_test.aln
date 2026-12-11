@@ -528,13 +528,13 @@
                "(cat g \"|\" r))")
           "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")
     (list "w13_jpeg_thumb"
-          (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as j)\n"
+          (cat "(import result :as res)\n(import image :as img)\n"
                "(import jpeg_enc :as je)\n(import jpeg_thumb_geom :as jtg)\n(import jpeg_thumb :as jth)\n")
           (cat "(let* ((g (cat (if (jtg/jpeg-scale-ok? 4) \"1\" \"0\") \":\" (str (jtg/jpeg-scaled-dim 17 2)) \":\" "
                "(str (jtg/jpeg-choose-scale 4000 3000 6 t 200 200)) \":\" (str (jth/scaled-stride4 5 2)))) "
                "(im (match (img/image-make 16 12 3 8 (u8-vec-make 576 120)) ((res/Ok x) x) ((res/Err e) (error e)))) "
                "(r (match (je/jpeg-encode im 85) ((res/Err e) e) "
-               "((res/Ok enc) (match (j/jpeg-decode-scaled enc 2 (img/image-default-limits)) ((res/Err e) e) "
+               "((res/Ok enc) (match (jth/jpeg-decode-scaled enc 2 (img/image-default-limits)) ((res/Err e) e) "
                "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
                "(str (img/image-byte-at dec 0))))))))) "
                "(cat g \"|\" r))")
@@ -1660,6 +1660,175 @@
                                  " B <= " (str max-raw) " B, gzip9=" (str gz-sz) " B <= " (str max-gz) " B"))
                      0)))))))))))
 
+;; JS helper for W13-D §6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit.
+(def- wasm-reach-audit-js-src () -> str
+  (cat "const fs = require('fs');\n"
+       "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+       "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+       "function splitSections(b) {\n"
+       "  const secs = []; let p = 8;\n"
+       "  while (p < b.length) { const id = b[p++]; const [sz, q] = uleb(b, p); secs.push({ id, start: q, end: q + sz, payload: b.subarray(q, q + sz) }); p = q + sz; }\n"
+       "  return secs;\n"
+       "}\n"
+       "function verifyNonCustomIdentical(bS, bU) {\n"
+       "  const ncS = splitSections(bS).filter(s => s.id !== 0), ncU = splitSections(bU).filter(s => s.id !== 0);\n"
+       "  if (ncS.length !== ncU.length) throw new Error('non-custom section count mismatch: ' + ncS.length + ' vs ' + ncU.length);\n"
+       "  for (let i = 0; i < ncS.length; i++) {\n"
+       "    if (ncS[i].id !== ncU[i].id) throw new Error('non-custom section id mismatch at ' + i + ': ' + ncS[i].id + ' vs ' + ncU[i].id);\n"
+       "    if (Buffer.compare(ncS[i].payload, ncU[i].payload) !== 0) throw new Error('non-custom section ' + ncS[i].id + ' bytes differ');\n"
+       "  }\n"
+       "}\n"
+       "function readNames(bU) {\n"
+       "  const names = new Map();\n"
+       "  for (const s of splitSections(bU)) {\n"
+       "    if (s.id !== 0) continue;\n"
+       "    const b = s.payload; const [nl, nq] = uleb(b, 0);\n"
+       "    if (Buffer.from(b.subarray(nq, nq + nl)).toString('utf8') !== 'name') continue;\n"
+       "    let c = nq + nl; while (c < b.length) { const sid = b[c++]; const [ssz, sq] = uleb(b, c); c = sq; const send = c + ssz;\n"
+       "      if (sid === 1) { const [cnt, mq] = uleb(b, c); let m = mq;\n"
+       "        for (let i = 0; i < cnt; i++) { const [fi, iq] = uleb(b, m); const [fl, lq] = uleb(b, iq);\n"
+       "          names.set(fi, Buffer.from(b.subarray(lq, lq + fl)).toString('utf8')); m = lq + fl; } }\n"
+       "      c = send; }\n"
+       "  }\n"
+       "  return names;\n"
+       "}\n"
+       "function skipConstExpr(b, k) {\n"
+       "  while (true) { const op = b[k++]; if (op === 0x0b) return k;\n"
+       "    if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2) k = skipLeb(b, k);\n"
+       "    else if (op === 0x43) k += 4; else if (op === 0x44) k += 8; else if (op === 0xd0) k += 1;\n"
+       "    else throw new Error('const expr op 0x' + op.toString(16)); }\n"
+       "}\n"
+       "function walkReachable(bS) {\n"
+       "  let nImpFn = 0; const roots = [], edges = [];\n"
+       "  for (const s of splitSections(bS)) {\n"
+       "    const b = s.payload;\n"
+       "    if (s.id === 2) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+       "      for (let i = 0; i < n; i++) { const [l1, a1] = uleb(b, c); c = a1 + l1; const [l2, a2] = uleb(b, c); c = a2 + l2;\n"
+       "        const k = b[c++]; if (k === 0) { nImpFn++; c = skipLeb(b, c); }\n"
+       "        else if (k === 1) { c++; const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+       "        else if (k === 2) { const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+       "        else if (k === 3) { c += 2; } } }\n"
+       "    else if (s.id === 7) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+       "      for (let i = 0; i < n; i++) { const [nl, a1] = uleb(b, c); c = a1 + nl; const kind = b[c++]; const [idx, a2] = uleb(b, c); c = a2;\n"
+       "        if (kind === 0) roots.push(idx); } }\n"
+       "    else if (s.id === 8) { const [idx] = uleb(b, 0); roots.push(idx); }\n"
+       "    else if (s.id === 9) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+       "      for (let i = 0; i < n; i++) { const [fl, a0] = uleb(b, c); c = a0;\n"
+       "        if (fl === 0) { c = skipConstExpr(b, c); const [cnt, a1] = uleb(b, c); c = a1; for (let j = 0; j < cnt; j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+       "        else if (fl === 1 || fl === 3) { c++; const [cnt, a1] = uleb(b, c); c = a1; for (let j = 0; j < cnt; j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+       "        else if (fl === 2) { c = skipLeb(b, c); c = skipConstExpr(b, c); c++; const [cnt, a1] = uleb(b, c); c = a1; for (let j = 0; j < cnt; j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+       "        else throw new Error('unsupported elem flags=' + fl); } }\n"
+       "    else if (s.id === 10) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+       "      for (let i = 0; i < n; i++) { const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let lp = q2;\n"
+       "        for (let d = 0; d < nd; d++) { const [, q3] = uleb(b, lp); lp = q3 + 1; }\n"
+       "        const calls = []; let k = lp;\n"
+       "        while (k < be) { const op = b[k++];\n"
+       "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+       "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; k = (bt & 0x80) ? skipLeb(b, k) : k + 1; }\n"
+       "          else if (op === 0x10 || op === 0x12 || op === 0xd2) { const [fi, nk] = uleb(b, k); k = nk; calls.push(fi); }\n"
+       "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42) k = skipLeb(b, k);\n"
+       "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = skipLeb(b, k); }\n"
+       "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { k = skipLeb(b, skipLeb(b, k)); }\n"
+       "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); k = vq + vc; }\n"
+       "          else if (op === 0xd0) k += 1; else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+       "          else if (op === 0xfc) { const [sub, sq] = uleb(b, k); k = sq;\n"
+       "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+       "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = skipLeb(b, k);\n"
+       "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub); }\n"
+       "          else if (op === 0xfd) { const [sub, sq] = uleb(b, k); k = sq;\n"
+       "            if ((sub <= 11) || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+       "            else if (sub === 12 || sub === 13) k += 16;\n"
+       "            else if ((sub >= 21 && sub <= 34)) k += 1;\n"
+       "            else if (sub >= 84 && sub <= 91) { k = skipLeb(b, skipLeb(b, k)) + 1; } }\n"
+       "          else throw new Error('unknown wasm opcode 0x' + op.toString(16)); }\n"
+       "        if (k !== be) throw new Error('body decode desync');\n"
+       "        edges.push(calls); c = be; } }\n"
+       "  }\n"
+       "  const seen = new Set(roots), q = [...roots];\n"
+       "  while (q.length > 0) { const fi = q.pop(); const bi = fi - nImpFn;\n"
+       "    if (bi >= 0 && bi < edges.length) { for (const t of edges[bi]) { if (!seen.has(t)) { seen.add(t); q.push(t); } } } }\n"
+       "  return seen;\n"
+       "}\n"
+       "const [mode, pS, pU, ...targets] = process.argv.slice(2);\n"
+       "const bS = fs.readFileSync(pS), bU = fs.readFileSync(pU);\n"
+       "if (mode === 'mutate-export-test') {\n"
+       "  const mut = Buffer.from(bS);\n"
+       "  const expSec = splitSections(mut).find(s => s.id === 7);\n"
+       "  if (!expSec || expSec.payload.length < 3) { console.error('missing export section'); process.exit(1); }\n"
+       "  mut[expSec.start + 2] ^= 0x01;\n"
+       "  let caught = false; try { verifyNonCustomIdentical(mut, bU); } catch (e) { caught = String(e.message).includes('section 7'); }\n"
+       "  if (!caught) { console.error('mutate-export-test did NOT fail on section 7'); process.exit(1); }\n"
+       "  console.log('MUTATE_EXPORT_NEG_OK'); process.exit(0);\n"
+       "}\n"
+       "verifyNonCustomIdentical(bS, bU);\n"
+       "const names = readNames(bU), reach = walkReachable(bS);\n"
+       "const reachNames = new Set(); for (const fi of reach) { const nm = names.get(fi); if (nm) reachNames.add(nm); }\n"
+       "if (mode === 'forbid') {\n"
+       "  for (const t of targets) { if (reachNames.has(t)) { console.error('FORBIDDEN_REACHABLE: ' + t); process.exit(1); } }\n"
+       "  console.log('REACH_FORBID_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
+       "} else if (mode === 'require') {\n"
+       "  for (const t of targets) { if (!reachNames.has(t)) { console.error('REQUIRED_MISSING: ' + t); process.exit(1); } }\n"
+       "  console.log('REACH_REQUIRE_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
+       "} else { console.error('bad mode ' + mode); process.exit(2); }\n"))
+
+;; Compiles one Wasm32 SDK module with exact build_web.aln flags, optionally omitting --wasm-strip.
+(def- build-sdk-wasm-opt ((alien str) (src str) (out-path str) (strip bool)) -> i64 (!exec !fs-ro)
+  (let* ((base (list alien "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
+                     "--strict-types" "--strict-c-abi"
+                     "--wasm-min-pages" "16" "--wasm-max-pages" "4096" "--wasm-compact"))
+         (cmd (append base (if strip
+                             (list "--wasm-strip" "--file" src "--out-obj" out-path)
+                             (list "--file" src "--out-obj" out-path))))
+         (r (sh/exec-cmd cmd "")))
+    (at r 0)))
+
+;; Runs W13-D §6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit + 2 negative self-tests.
+(def- run-wasm-reach-audit ((alien str) (tmp str) (dist str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st))
+                   ((equal (car bun-st) "ok") (cdr bun-st))
+                   (t ""))))
+    (if (fx= (len eng) 0)
+      (progn (print "[SKIP] wasm32 reachability audit: no node/bun runtime found") 0)
+      (let* ((js (sh/path-join tmp "wasm_reach_audit.js"))
+             (_ (write-file js (wasm-reach-audit-js-src)))
+             (dec-s (sh/path-join dist "alien_media_decode.wasm"))
+             (full-s (sh/path-join dist "alien_media_full.wasm"))
+             (dec-u (sh/path-join tmp "alien_media_decode_unstripped.wasm"))
+             (full-u (sh/path-join tmp "alien_media_full_unstripped.wasm"))
+             (neg-src (sh/path-join tmp "neg1_enc_leak.aln"))
+             (neg-s (sh/path-join tmp "neg1_enc_leak.wasm"))
+             (neg-u (sh/path-join tmp "neg1_enc_leak_unstripped.wasm"))
+             (_ (write-file neg-src
+                  (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
+                       "(def leak-call () -> i64\n"
+                       "  (match (img/image-make 8 8 3 8 (u8-vec-make 192 128))\n"
+                       "    ((res/Err _) -1)\n"
+                       "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536))\n"
+                       "                   ((res/Err _) -2) ((res/Ok s) (len s))))))\n"
+                       "(export-c \"leak_call\" leak-call () -> i64)\n")))
+             (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil))
+             (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
+             (b3 (build-sdk-wasm-opt alien neg-src neg-s t))
+             (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
+             (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
+                            "media_tile/media-decode-region" "media_meta/media-extract-meta")))
+        (if (or (not (= b1 0)) (not (= b2 0)) (not (= b3 0)) (not (= b4 0)))
+          (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
+          (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
+                 (r-full (sh/exec-cmd (append (list eng js "require" full-s full-u) targets) ""))
+                 (r-neg1 (sh/exec-cmd (list eng js "forbid" neg-s neg-u "jpeg_enc/jpeg-encode-opts") ""))
+                 (r-neg2 (sh/exec-cmd (list eng js "mutate-export-test" dec-s dec-u) "")))
+            (cond
+              ((not (= (at r-dec 0) 0))
+               (progn (print (cat "[FAIL] wasm32 reachability audit (decode forbid): " (s/trim (cat (at r-dec 2) (at r-dec 1))))) 1))
+              ((not (= (at r-full 0) 0))
+               (progn (print (cat "[FAIL] wasm32 reachability audit (full require): " (s/trim (cat (at r-full 2) (at r-full 1))))) 1))
+              ((or (= (at r-neg1 0) 0) (not (s/contains (at r-neg1 2) "FORBIDDEN_REACHABLE: jpeg_enc/jpeg-encode-opts")))
+               (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): " (s/trim (cat (at r-neg1 2) (at r-neg1 1))))) 1))
+              ((not (= (at r-neg2 0) 0))
+               (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): " (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
+              (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability audit (decode forbid 5 + full require 5 + 2 neg self-tests)") 0)))))))))
+
 ;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
 (def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
@@ -1668,10 +1837,11 @@
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
     (if (not (= (at b 0) 0))
       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
-      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 789414 302273)
-                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1423193 553989))))
+      (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 732782 280802)
+                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1423193 553989)))
+             (f-reach (if (= f-sz 0) (run-wasm-reach-audit alien tmp dist node-st bun-st) 0)))
         (cond
-          ((not (= f-sz 0)) (list f-sz 0))
+          ((not (= (+ f-sz f-reach) 0)) (list (+ f-sz f-reach) 0))
           ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
            (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
           (t
