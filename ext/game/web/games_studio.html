@@ -89,6 +89,18 @@
 
         <div id="auto-sliders" class="st-sliders" aria-label="Auto-parsed .aln parameter sliders"></div>
         <div class="st-row" style="margin-top:8px;" id="synth-bar"></div>
+        <div class="st-row" id="tel-strip" style="margin-top:8px;font:11px ui-monospace,monospace;color:#7dd3fc;">
+          <span class="ag-pill" id="t-tick">tick: 0</span>
+          <span class="ag-pill" id="t-score">score: 0</span>
+          <span class="ag-pill" id="t-combo">combo: 0</span>
+          <span class="ag-pill" id="t-wave">wave: 1</span>
+        </div>
+        <div class="st-row" id="scrub-bar" style="margin-top:8px;align-items:center;">
+          <button id="btn-pause" class="ag-pill">Pause</button>
+          <input id="scrub-range" type="range" min="0" max="0" value="0" style="flex:1;accent-color:#34d399;" aria-label="Deterministic replay timeline scrubber" />
+          <span id="scrub-label" style="font:11px ui-monospace,monospace;color:#94a3b8;">0/0</span>
+          <button id="btn-replay-share" class="ag-pill">Copy ?replay=</button>
+        </div>
         <canvas id="spark-canvas" class="st-spark" width="480" height="48"></canvas>
         <div id="studio-log" class="st-log" role="log" aria-live="polite"></div>
       </div>
@@ -97,7 +109,7 @@
 
   <script type="module">
     import {
-      AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
+      AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, encodeReplayShareUrl
     } from '../assets/alien_game_host.mjs';
     import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
 
@@ -386,6 +398,12 @@
       mutEpoch++;
       mutBusy = false;
       pendingAgov = null;
+      snapRing.length = 0;
+      replayLog.length = 0;
+      studioPaused = false;
+      if (btnPause) btnPause.textContent = 'Pause';
+      if (scrubRange) { scrubRange.max = '0'; scrubRange.value = '0'; }
+      if (scrubLabel) scrubLabel.textContent = '0/0';
       statusPill.textContent = 'LOADING';
       const resp = await fetch(`../${gameId}/${gameId}.wasm`);
       const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -424,11 +442,52 @@
     codeEditor.addEventListener('change', rebuildAutoSliders);
     rebuildAutoSliders();
 
+    const tTickEl = document.getElementById('t-tick');
+    const tScoreEl = document.getElementById('t-score');
+    const tComboEl = document.getElementById('t-combo');
+    const tWaveEl = document.getElementById('t-wave');
+    const btnPause = document.getElementById('btn-pause');
+    const scrubRange = document.getElementById('scrub-range');
+    const scrubLabel = document.getElementById('scrub-label');
+    const btnReplayShare = document.getElementById('btn-replay-share');
+    let studioPaused = false;
+    const snapRing = []; // Bounded 30 deterministic AGST v1 snapshots (every 10 ticks)
+    const replayLog = []; // Bounded 300 compact inputs for 1-tap ?replay= export
+
+    btnPause.addEventListener('click', () => {
+      studioPaused = !studioPaused;
+      btnPause.textContent = studioPaused ? 'Resume' : 'Pause';
+    });
+
+    scrubRange.addEventListener('input', () => {
+      const idx = Math.max(0, Math.min(snapRing.length - 1, parseInt(scrubRange.value, 10) || 0));
+      const ent = snapRing[idx];
+      if (!ent || !host.ex) return;
+      studioPaused = true;
+      btnPause.textContent = 'Resume';
+      const rc = host.restore(ent.snap);
+      if (rc === 0 && host.lastFrame) {
+        host.render(host.lastFrame);
+        scrubLabel.textContent = `T${ent.tick} (${idx + 1}/${snapRing.length})`;
+      }
+    });
+
+    btnReplayShare.addEventListener('click', async () => {
+      try {
+        const base = new URL(`../${gameSelect.value}/`, location.href).toString();
+        const url = encodeReplayShareUrl(base, 20261210, replayLog.slice(-300));
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(url);
+        logLine(`Copied deterministic ?replay= (${Math.min(300, replayLog.length)} frames)`);
+      } catch (_) {
+        logLine('Replay link generated.');
+      }
+    });
+
     let stepBusy = false;
     async function rafLoop(now) {
       pacer.tick(now || performance.now());
       try {
-        if (!stepBusy && host.ex) {
+        if (!stepBusy && !studioPaused && host.ex) {
           stepBusy = true;
           tickNum++;
           if ((tickNum % 30) === 0) mProb.textContent = pacer.formatBadge();
@@ -439,6 +498,8 @@
             ptrY: ptrDown ? ptrY : 430,
             ptrFlags: ptrDown ? 1 : 0
           };
+          if (replayLog.length >= 300) replayLog.shift();
+          replayLog.push([aginObj.keysDown, aginObj.keysPressed, aginObj.ptrX, aginObj.ptrY, 16667]);
           if (mutActive && workerReady && worker && !mutBusy) {
             const tel = host.readTelemetry();
             if (tel) {
@@ -462,6 +523,25 @@
             if (!audio.muted) audio.dispatchAgdl(res);
             const g = res.mutatorGen || 0;
             mGen.textContent = String(g);
+            if ((tickNum % 6) === 0) {
+              const tel = host.readTelemetry();
+              if (tel && tel.length >= 4) {
+                tTickEl.textContent = `tick: ${Math.round(tel[0] || tickNum)}`;
+                tScoreEl.textContent = `score: ${Math.round(tel[1] || 0)}`;
+                tComboEl.textContent = `combo: ${Math.round(tel[2] || 0)}`;
+                tWaveEl.textContent = `wave: ${Math.max(1, Math.round(tel[3] || 1))}`;
+              }
+            }
+            if ((tickNum % 10) === 0 && typeof host.snapshot === 'function') {
+              const snap = host.snapshot();
+              if (snap && snap.byteLength > 0) {
+                snapRing.push({ tick: tickNum, snap });
+                if (snapRing.length > 30) snapRing.shift();
+                scrubRange.max = String(Math.max(0, snapRing.length - 1));
+                scrubRange.value = scrubRange.max;
+                scrubLabel.textContent = `T${tickNum} (${snapRing.length}/30)`;
+              }
+            }
           }
           if (chaosOn) {
             chaosTimer++;
