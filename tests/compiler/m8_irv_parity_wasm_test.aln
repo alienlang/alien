@@ -31,6 +31,52 @@
       "    (print (cat \"WIRV:\" (str s1) \":\" (str s2))) 0))")
     "\n"))
 
+;; Build a function with `n` 2-use i64 locals plus a non-inlined call whose native-reserve exceeds compact shadow stack.
+(def- mk-big-nat-lines ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((prev (cat "v" (str (fx- i 1))))
+          (cur (cat "v" (str i))))
+      (mk-big-nat-lines (fx+ i 1) n (cons (cat "    (" cur " (fx+ " prev " (fxand " prev " 3)))") acc)))))
+
+;; Assemble the oversized-native-reserve fixture (`K=0`, `nat > 131072 B`) that must fail closed under `--wasm-compact --verify-ir`.
+(def- big-nat-src ((n i64)) -> str
+  (string-join
+    (append
+      (list "(def id1 ((x i64)) -> i64 !io (if (fx< x 0) (print \"x\") nil) x)"
+            "(def- huge-i64 ((x i64)) -> i64 !io"
+            "  (let* ("
+            "    (v0 (fx+ x 1))")
+      (append
+        (mk-big-nat-lines 1 n nil)
+        (list "    (r (id1 v0)))"
+              (cat "    (fx+ r v" (str (fx- n 1)) ")))")
+              "(def xa-cli-main () -> i64 !io (print (str (huge-i64 1))) 0)")))
+    "\n"))
+
+;; Verify `--wasm-no-tail-call`, `--wasm-no-simd`, `--wasm-no-eh`, `--wasm-embedded`, and oversized-frame rejection.
+(def- check-extra-modes ((alien str) (tdir str) (fp str)) -> i64 (!io !fs !exec !try)
+  (let* ((bntc (sh/path-join tdir "app_ntc.wasm"))
+         (bns (sh/path-join tdir "app_ns.wasm"))
+         (bneh (sh/path-join tdir "app_neh.wasm"))
+         (bemb (sh/path-join tdir "app_emb.wasm"))
+         (r1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-no-tail-call" "--verify-ir" "--file" fp "--out-obj" bntc) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-no-simd" "--verify-ir" "--file" fp "--out-obj" bns) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-no-eh" "--verify-ir" "--file" fp "--out-obj" bneh) ""))
+         (r4 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--verify-ir" "--file" fp "--out-obj" bemb) ""))
+         (f1 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0) (fx= (vec-ref r3 0) 0) (fx= (vec-ref r4 0) 0))
+                     "wasm32-wasi -O2 --verify-ir with --wasm-no-tail-call/--wasm-no-simd/--wasm-no-eh/--wasm-embedded"
+                     (cat (vec-ref r1 2) " " (vec-ref r2 2) " " (vec-ref r3 2) " " (vec-ref r4 2))))
+         (fp-nat (sh/path-join tdir "big_nat.aln"))
+         (_wn (write-file fp-nat (big-nat-src 14000)))
+         (bnat (sh/path-join tdir "big_nat.wasm"))
+         (rnat (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O1" "--wasm-compact" "--verify-ir" "--file" fp-nat "--out-obj" bnat) ""))
+         (f2 (report (and (not (fx= (vec-ref rnat 0) 0)) (not (sh/file-p bnat))
+                          (s/contains (cat (vec-ref rnat 1) (vec-ref rnat 2)) "shadow-frame bytes exceeding target cap"))
+                     "wasm32 --wasm-compact --verify-ir rejects oversized native-reserve shadow frame (K=0, nat>131KB)"
+                     (cat "rc=" (str (vec-ref rnat 0)) " err=" (vec-ref rnat 2)))))
+    (fx+ f1 f2)))
+
 ;; Entry point: verify wasm32 --verify-ir positive/negative cases and binary mutant selftest.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien")
@@ -58,7 +104,7 @@
                          (cat (vec-ref r4 2) " " (vec-ref r4b 2))))
              (rs (sh/exec-cmd (list comp "--call" "xa-be-wasm-verify-bin-selftest-cli") ""))
              (f5 (report (and (fx= (vec-ref rs 0) 0) (s/contains (vec-ref rs 1) "[PASS]"))
-                         "xa-be-wasm-verify-bin positive + 10 negative binary mutants"
+                         "xa-be-wasm-verify-bin positive + 26 binary/feature mutants + shadow-frame caps"
                          (cat (vec-ref rs 1) (vec-ref rs 2))))
              (node (sh/which "node"))
              (f6 (cond
@@ -91,7 +137,8 @@
                               (s/contains (cat (vec-ref rpriv 1) (vec-ref rpriv 2)) "AIR"))
                          "wasm32-web extern-c succeeds without --verify-ir and fails closed in AIR verifier with --verify-ir"
                          (cat "ctl_rc=" (str (vec-ref rpriv-ctl 0)) " v_rc=" (str (vec-ref rpriv 0)) " err=" (vec-ref rpriv 2))))
-             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))
+             (f8 (check-extra-modes alien tdir fp))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8)))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_irv_parity_wasm_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
