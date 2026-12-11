@@ -26,7 +26,15 @@
           dcn-tc-wide-zero-db-ptx-for dcn-tc-wide-zero-db-ptx
           dcn-tc-wide-zero-db1-name dcn-tc-wide-zero-db1-ptx-for dcn-tc-wide-zero-db1-ptx
           dcn-f32-fused-fwd-eligible-p dcn-f32-fused-fwd-grid-x dcn-f32-fused-fwd-block
-          dcn-f32-fused-fwd-name dcn-f32-fused-fwd-ptx-for dcn-f32-fused-fwd-ptx)
+          dcn-f32-fused-fwd-name dcn-f32-fused-fwd-ptx-for dcn-f32-fused-fwd-ptx
+          dcn-tc-wide-bwd-dw-eligible-p dcn-tc-wide-bwd-dw-splits
+          dcn-tc-wide-bwd-dw-grid-x dcn-tc-wide-bwd-dw-grid-y dcn-tc-wide-bwd-dw-block
+          dcn-tc-wide-bwd-dw-smem-bytes dcn-tc-wide-bwd-dw-ws-elems dcn-tc-wide-bwd-dw-red-grid-x
+          dcn-tc-wide-bwd-dw-name dcn-tc-wide-bwd-dw-ptx-for dcn-tc-wide-bwd-dw-ptx
+          dcn-tc-wide-bwd-dw4-name dcn-tc-wide-bwd-dw4-ptx-for dcn-tc-wide-bwd-dw4-ptx
+          dcn-tc-wide-bwd-dw-red-name dcn-tc-wide-bwd-dw-red-ptx-for dcn-tc-wide-bwd-dw-red-ptx
+          dcn-tc-wide-bwd-dw-red4-name dcn-tc-wide-bwd-dw-red4-ptx-for dcn-tc-wide-bwd-dw-red4-ptx)
+  (import ml.cuda_dcn_tc_dw :as tdw)
 
   ;; ---------------------------------------------------------------------------
   ;; Validation & Launch Geometry
@@ -1543,4 +1551,69 @@
 
   ;; Generates sm_80 PTX module for fused strict-FP32 DCN-V2 cross forward.
   (def dcn-f32-fused-fwd-ptx () -> str
-    (dcn-f32-fused-fwd-ptx-for "sm_80")))
+    (dcn-f32-fused-fwd-ptx-for "sm_80"))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; CR20-W1 Split-K Deterministic 64x128x64 TC Backward dW Engine (delegates to ml.cuda_dcn_tc_dw)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when (m, n, k) is eligible for the 64x128x64 Split-K TC backward dW kernel.
+  (def dcn-tc-wide-bwd-dw-eligible-p ((m i64) (n i64) (k i64)) -> bool (tdw/dcn-tc-wide-bwd-dw-eligible-p m n k))
+
+  ;; Split-K factor S in [1, 16] targeting ~96 CTAs across 108 A100 SMs.
+  (def dcn-tc-wide-bwd-dw-splits ((m i64) (n i64) (k i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-splits m n k))
+
+  ;; Grid X for Split-K dW (ceil(M/64) * ceil(N/128) output tiles).
+  (def dcn-tc-wide-bwd-dw-grid-x ((m i64) (n i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-grid-x m n))
+
+  ;; Grid Y for Split-K dW (Split-K factor S; planner supplies identical S to bwd_dw and bwd_dw_red).
+  (def dcn-tc-wide-bwd-dw-grid-y ((m i64) (n i64) (k i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-grid-y m n k))
+
+  ;; Block thread count for Split-K dW (128 threads = 2x2 warps).
+  (def dcn-tc-wide-bwd-dw-block () -> i64 (tdw/dcn-tc-wide-bwd-dw-block))
+
+  ;; Dynamic SMEM bytes required for 3-stage 64x128x64 Split-K dW (72 KiB).
+  (def dcn-tc-wide-bwd-dw-smem-bytes () -> i64 (tdw/dcn-tc-wide-bwd-dw-smem-bytes))
+
+  ;; Required f32 workspace element count (tiles * S * 8192; min 1 when S == 1).
+  (def dcn-tc-wide-bwd-dw-ws-elems ((m i64) (n i64) (k i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-ws-elems m n k))
+
+  ;; Grid X for parallel deterministic Split-K reduction (4 CTAs per 64x128 tile).
+  (def dcn-tc-wide-bwd-dw-red-grid-x ((m i64) (n i64)) -> i64 (tdw/dcn-tc-wide-bwd-dw-red-grid-x m n))
+
+  ;; Kernel entry name for 2-kernel Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw-name ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-name dt))
+
+  ;; Generates full PTX module for 2-kernel Split-K TC backward dW for target arch.
+  (def dcn-tc-wide-bwd-dw-ptx-for ((arch str) (dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-ptx-for arch dt))
+
+  ;; Generates sm_80 PTX module for 2-kernel Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw-ptx ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-ptx dt))
+
+  ;; Kernel entry name for batched 4-layer Split-K TC backward dW (grid.z = 4).
+  (def dcn-tc-wide-bwd-dw4-name ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw4-name dt))
+
+  ;; Generates full PTX module for batched 4-layer Split-K TC backward dW for target arch.
+  (def dcn-tc-wide-bwd-dw4-ptx-for ((arch str) (dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw4-ptx-for arch dt))
+
+  ;; Generates sm_80 PTX module for batched 4-layer Split-K TC backward dW.
+  (def dcn-tc-wide-bwd-dw4-ptx ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw4-ptx dt))
+
+  ;; Kernel entry name for parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red-name ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red-name dt))
+
+  ;; Generates full PTX module for parallel deterministic Split-K dW reduction for target arch.
+  (def dcn-tc-wide-bwd-dw-red-ptx-for ((arch str) (dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red-ptx-for arch dt))
+
+  ;; Generates sm_80 PTX module for parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red-ptx ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red-ptx dt))
+
+  ;; Kernel entry name for batched 4-layer parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red4-name ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red4-name dt))
+
+  ;; Generates full PTX module for batched 4-layer parallel deterministic Split-K dW reduction for target arch.
+  (def dcn-tc-wide-bwd-dw-red4-ptx-for ((arch str) (dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red4-ptx-for arch dt))
+
+  ;; Generates sm_80 PTX module for batched 4-layer parallel deterministic Split-K dW reduction.
+  (def dcn-tc-wide-bwd-dw-red4-ptx ((dt sym)) -> str (tdw/dcn-tc-wide-bwd-dw-red4-ptx dt)))
