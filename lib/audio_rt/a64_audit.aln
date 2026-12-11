@@ -35,12 +35,12 @@
           "_init" "_param_set" "_table_set" "_bank_set" "_prefault" "_position"
           "_ring_push_n" "_process" "_process_interleaved"))
 
-  ;; Minimum required Mach-O `minos` for valid `platform` (`1`, `2`, `7`), or `-1`.
+  ;; Minimum required Mach-O `minos` for valid `platform` (`1` -> macOS 11.0, `2`/`7` -> iOS 12.0), or `-1`.
   (def- req-minos ((plat i64)) -> i64
     (cond
-      ((fx= plat (om/PLAT-MACOS)) (om/MINOS-MACOS-14))
-      ((fx= plat (om/PLAT-IOS)) (om/MINOS-IOS-17))
-      ((fx= plat (om/PLAT-IOSSIM)) (om/MINOS-IOS-17))
+      ((fx= plat (om/PLAT-MACOS)) (om/MINOS-MACOS-11))
+      ((fx= plat (om/PLAT-IOS)) (om/MINOS-IOS-12))
+      ((fx= plat (om/PLAT-IOSSIM)) (om/MINOS-IOS-12))
       (t -1)))
 
   ;; Strip leading `_` from Mach-O C symbol name; returns `""` if missing `_` when `is-elf` is nil.
