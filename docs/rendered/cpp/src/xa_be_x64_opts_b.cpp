@@ -4179,7 +4179,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto spill_m = al_nth(int64_t{3}, sp);
       const auto forbid_wm = (int64_t{61496} | spill_m);
       const auto cand_m = xa_be_x64_sw_prefix_cands(rest, AlMap{}, forbid_wm, int64_t{0}, nullptr);
-      if (al_is_null(cand_m)) {
+      if (al_is_null(cand_m) ||
+        ((!al_is_null(cmod)) && al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))) {
         return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
       } else {
         const auto allow_et = al_and(
@@ -6123,6 +6124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_pair(clo_self_vids) ||
     ((!al_is_null(air_l_fn)) &&
       (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), int64_t{0}) >= int64_t{2})) ||
+    ((!al_is_null(cmod)) && al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) ||
     al_truthy(xa_cmod_sandbox_p(cmod))) {
     return al_cons(ir, cmod);
   } else {
