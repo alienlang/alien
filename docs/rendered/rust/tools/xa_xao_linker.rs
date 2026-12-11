@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 4 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 3 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -25,21 +25,13 @@ pub fn xal_help_arg_p(cli_args: XalStrlist) -> bool {
     ((arg0 == "--help") || (arg0 == "-h"))
 }
 
-/// Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity.
-// local
-// !caps: !io
-fn xal_print_help() -> Val {
-    print(xal_usage_line());
-    print("Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.")
-}
-
 /// Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> i64 {
     let argv = sys_argv();
     let cli_args = (if argv.is_none() { None } else { tail(argv) });
     if al_truthy(&(xal_help_arg_p(cli_args))) {
-        xal_print_help();
+        print(xal_usage_line());
         0
     } else {
         let (opts, perr) = xal_parse_cli(cli_args, xal_default_cli_opts());
@@ -47,7 +39,7 @@ pub fn xa_cli_main() -> i64 {
             print(concat("ERROR: ", perr));
             1
         } else if al_eq(opts, sym("help")) {
-            xal_print_help();
+            print(xal_usage_line());
             0
         } else if (al_truthy(&(al_at(opts, 7))) && al_truthy(&(al_at(opts, 10)))) {
             print("ERROR: --verify-ir cannot be combined with --self-test");

@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2539,7 +2539,12 @@ def xa_dw_x64_ffi_sweep(pts, evs, all, pending, fnlen, pro, cur, prev_r, prev_cm
             arg = xa_dwc_pk_arg(pk)
             cfa1 = xa_dwc_step_ev(head(in_), pk, kind, tail(evs), all, fnlen, None)
             bit = xa_dw_x64_ffi_bit(arg)
-            cm1 = ((tail(in_) | bit) if (al_num_eq(kind, 1) and (p >= pro) and (p < al_wrap((pro + 10))) and (not al_num_eq(bit, 0))) else ((tail(in_) & (bit ^ 31)) if (al_num_eq(kind, 2) and (not al_num_eq(bit, 0))) else tail(in_)))
+            exp_sp = (16 if al_num_eq(arg, 3) else (32 if al_num_eq(arg, 12) else (40 if al_num_eq(arg, 13) else (48 if al_num_eq(arg, 14) else (56 if al_num_eq(arg, 15) else -1)))))
+            cm1 = ((tail(in_) | bit) if (al_num_eq(kind, 1) and
+                (p >= pro) and
+                (p < al_wrap((pro + 10))) and
+                (not al_num_eq(bit, 0)) and
+                al_num_eq(xa_dwc_st_sp(cfa1), exp_sp)) else ((tail(in_) & (bit ^ 31)) if (al_num_eq(kind, 2) and (not al_num_eq(bit, 0))) else tail(in_)))
             out = cons(cfa1, cm1)
             rec = xa_dw_x64_ffi_edge(pending, head(evs), fnlen, p, out)
             cur2 = (None if al_truthy(xa_dwc_path_end_p(kind)) else (cons(xa_dwc_st_weak(cfa1), cm1) if al_num_eq(kind, 18) else out))

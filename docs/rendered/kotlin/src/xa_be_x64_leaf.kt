@@ -4458,10 +4458,12 @@ private fun xaRtMediaProbeX64Ir(): Any? {
             subRi(11L, 1L),
             jmp(2L),
             label(3L),
-            movzxRm8(0L, 9L, 1L),
-            cmpRi(0L, 0L),
-            jcc("ne", 1L),
             movzxRm8(0L, 9L, 0L),
+            cmpRi(0L, 0L),
+            jcc("e", 1L),
+            movzxRm8(2L, 9L, 1L),
+            cmpRi(2L, 0L),
+            jcc("ne", 1L),
             cmpRi(0L, 49L),
             jcc("e", 9L),
             cmpRi(0L, 50L),
@@ -5676,7 +5678,7 @@ fun xaBeX64SdotTemp(avoid: Any?): Any? {
     )
 }
 
-// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+// Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 private fun xaBeX64SdotUsedXmms(xm: Any?, i: Long, n: Long, mask: Long): Any? {
     when {
         !vecp(xm) -> {
@@ -5691,7 +5693,7 @@ private fun xaBeX64SdotUsedXmms(xm: Any?, i: Long, n: Long, mask: Long): Any? {
                 xm,
                 i + 1L,
                 n,
-                if (pairp(xl) && xl.first == "xmm") mask or (1L shl xl.second) else mask
+                if (pairp(xl) && (xl.first == "xmm" || xl.first == "ymm")) mask or (1L shl xl.second) else mask
             )
         }
     }

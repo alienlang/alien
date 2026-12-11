@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 
 #include <any>
@@ -312,7 +312,8 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    return static_cast<double>(a) == static_cast<double>(b);
+    const double x = static_cast<double>(a), y = static_cast<double>(b);
+    return ((x != x) && (y != y)) || x == y;
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -436,12 +437,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
-    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
-    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
-    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
-    return 0;
-  }
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -6724,140 +6720,5 @@ template <typename A = AlVal>
       }
     }()
   );
-}
-
-/// Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
-// local
-[[nodiscard]] int64_t xal_elf_u16le(std::string bs, int64_t off) {
-  return (al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}));
-}
-
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
-// local
-[[nodiscard]] int64_t xal_elf_u64le(std::string bs, int64_t off) {
-  return (xal_u32_le(bs, off) | al_shl(xal_u32_le(bs, al_fx_add(off, int64_t{4})), int64_t{32}));
-}
-
-/// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
-// local
-[[nodiscard]] bool xal_elf_shstr_eq_bss_p(std::string bs, int64_t pos, int64_t lim) {
-  return ((pos >= int64_t{0}) &&
-    (al_fx_add(pos, int64_t{5}) <= lim) &&
-    (al_at(bs, pos) == int64_t{46}) &&
-    (al_at(bs, al_fx_add(pos, int64_t{1})) == int64_t{98}) &&
-    (al_at(bs, al_fx_add(pos, int64_t{2})) == int64_t{115}) &&
-    (al_at(bs, al_fx_add(pos, int64_t{3})) == int64_t{115}) &&
-    (al_at(bs, al_fx_add(pos, int64_t{4})) == int64_t{0}));
-}
-
-/// Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
-// local
-[[nodiscard]] int64_t xal_elf_find_bss_shdr_loop(std::string bs, int64_t shoff, int64_t i, int64_t shnum, int64_t str_off, int64_t str_end) {
-  if (i >= shnum) {
-    return int64_t{-1};
-  } else {
-    const auto hdr = al_fx_add(shoff, al_fx_mul(i, int64_t{64}));
-    const auto sh_name = xal_u32_le(bs, hdr);
-    const auto sh_type = xal_u32_le(bs, al_fx_add(hdr, int64_t{4}));
-    if ((sh_type == int64_t{8}) &&
-      xal_elf_shstr_eq_bss_p(bs, al_fx_add(str_off, sh_name), str_end)) {
-      return hdr;
-    } else {
-      return xal_elf_find_bss_shdr_loop(bs, shoff, al_fx_add(i, int64_t{1}), shnum, str_off, str_end);
-    }
-  }
-}
-
-/// Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
-// local
-[[nodiscard]] int64_t xal_elf_find_bss_shdr(std::string bs) {
-  const auto n = al_len(bs);
-  if (n < int64_t{176}) {
-    return int64_t{-1};
-  } else {
-    const auto shoff = xal_elf_u64le(bs, int64_t{40});
-    const auto shent = xal_elf_u16le(bs, int64_t{58});
-    const auto shnum = xal_elf_u16le(bs, int64_t{60});
-    const auto shstr = xal_elf_u16le(bs, int64_t{62});
-    const auto tbl_sz = al_fx_mul(shnum, int64_t{64});
-    if ((!(shent == int64_t{64})) ||
-      (shnum <= int64_t{0}) ||
-      (shstr >= shnum) ||
-      (shoff < int64_t{176}) ||
-      (shoff > al_fx_sub(n, tbl_sz))) {
-      return int64_t{-1};
-    } else {
-      const auto shstr_hdr = al_fx_add(shoff, al_fx_mul(shstr, int64_t{64}));
-      const auto str_type = xal_u32_le(bs, al_fx_add(shstr_hdr, int64_t{4}));
-      const auto str_off = xal_elf_u64le(bs, al_fx_add(shstr_hdr, int64_t{24}));
-      const auto str_sz = xal_elf_u64le(bs, al_fx_add(shstr_hdr, int64_t{32}));
-      if ((!(str_type == int64_t{3})) ||
-        (str_off < int64_t{0}) ||
-        (str_sz < int64_t{0}) ||
-        (str_off > n) ||
-        (str_sz > al_fx_sub(n, str_off))) {
-        return int64_t{-1};
-      } else {
-        return xal_elf_find_bss_shdr_loop(
-          bs,
-          shoff,
-          int64_t{0},
-          shnum,
-          str_off,
-          al_fx_add(str_off, str_sz)
-        );
-      }
-    }
-  }
-}
-
-/// True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
-// local
-[[nodiscard]] bool xal_elf64_rw_hdr_ok_p(std::string bs) {
-  return ((al_len(bs) >= int64_t{176}) &&
-    (al_at_c<0>(bs) == int64_t{127}) &&
-    (al_at_c<1>(bs) == int64_t{69}) &&
-    (al_at_c<2>(bs) == int64_t{76}) &&
-    (al_at_c<3>(bs) == int64_t{70}) &&
-    (al_at_c<4>(bs) == int64_t{2}) &&
-    (al_at_c<5>(bs) == int64_t{1}) &&
-    (xal_u32_le(bs, int64_t{120}) == int64_t{1}) &&
-    (xal_u32_le(bs, int64_t{124}) == int64_t{6}));
-}
-
-/// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
-[[nodiscard]] std::optional<std::string> xal_dbg_patch_elf_bss_size(std::string bs, int64_t bss_size) {
-  if (bss_size == int64_t{180224}) {
-    return bs;
-  } else if ((bss_size < int64_t{180224}) || (!xal_elf64_rw_hdr_ok_p(bs))) {
-    return std::nullopt;
-  } else {
-    const auto bss_hdr = xal_elf_find_bss_shdr(bs);
-    if ((bss_hdr < int64_t{176}) || (al_fx_add(bss_hdr, int64_t{64}) > al_len(bs))) {
-      return std::nullopt;
-    } else {
-      const auto p_vaddr = xal_elf_u64le(bs, int64_t{136});
-      const auto p_memsz = xal_elf_u64le(bs, int64_t{160});
-      const auto sh_addr = xal_elf_u64le(bs, al_fx_add(bss_hdr, int64_t{16}));
-      const auto sh_sz_off = al_fx_add(bss_hdr, int64_t{32});
-      const auto sh_sz = xal_elf_u64le(bs, sh_sz_off);
-      if (!((sh_addr >= p_vaddr) &&
-        (sh_sz >= int64_t{0}) &&
-        (al_fx_add(sh_addr, sh_sz) == al_fx_add(p_vaddr, p_memsz)))) {
-        return std::nullopt;
-      } else {
-        const auto delta = al_fx_sub(bss_size, int64_t{180224});
-        const auto new_memsz = al_fx_add(p_memsz, delta);
-        const auto new_sh_sz = al_fx_add(sh_sz, delta);
-        return al_bytes_concat(al_list(
-          al_sub(bs, int64_t{0}, int64_t{160}),
-          al_bytes_u64(new_memsz),
-          al_sub(bs, int64_t{168}, sh_sz_off),
-          al_bytes_u64(new_sh_sz),
-          al_sub(bs, al_fx_add(sh_sz_off, int64_t{8}), al_len(bs))
-        ));
-      }
-    }
-  }
 }
 

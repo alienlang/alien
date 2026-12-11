@@ -2960,7 +2960,12 @@ pub fn xa_dw_x64_ffi_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Va
             let arg = xa_dwc_pk_arg(pk);
             let cfa1 = xa_dwc_step_ev(head(in_), pk, kind, tail(evs), all, fnlen, None);
             let bit = xa_dw_x64_ffi_bit(arg);
-            let cm1 = (if ((kind == 1) && (p >= pro) && (p < al_wrap((pro + 10))) && (!(bit == 0))) { (tail(in_) | bit) } else { (if ((kind == 2) && (!(bit == 0))) { (tail(in_) & (bit ^ 31)) } else { tail(in_) }) });
+            let exp_sp = (if (arg == 3) { 16 } else { (if (arg == 12) { 32 } else { (if (arg == 13) { 40 } else { (if (arg == 14) { 48 } else { (if (arg == 15) { 56 } else { -1 }) }) }) }) });
+            let cm1 = (if ((kind == 1) &&
+                (p >= pro) &&
+                (p < al_wrap((pro + 10))) &&
+                (!(bit == 0)) &&
+                (xa_dwc_st_sp(cfa1) == exp_sp)) { (tail(in_) | bit) } else { (if ((kind == 2) && (!(bit == 0))) { (tail(in_) & (bit ^ 31)) } else { tail(in_) }) });
             let out = cons(cfa1, cm1);
             let rec = xa_dw_x64_ffi_edge(pending, head(evs), fnlen, p, out);
             let cur2 = (if al_truthy(&(xa_dwc_path_end_p(kind))) { None } else { (if (kind == 18) { cons(xa_dwc_st_weak(cfa1), cm1) } else { out }) });
