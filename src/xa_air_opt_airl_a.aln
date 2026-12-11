@@ -1473,12 +1473,13 @@
 (def- xa-air-pwf-ptw-val-param-p (ps)
   (cond ((null ps) nil) ((equal (str (xa-air-v-param-type (car ps))) "val") t) (t (xa-air-pwf-ptw-val-param-p (cdr ps)))))
 
-;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 (def- xa-air-pwf-ptw-elig-p (fn)
   (let* ((nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
     (and (vecp bs) (fx>= (vec-len bs) 1) (xa-air-v-has-attr-p at "loop-opt")
          (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "acr-preempt"))
          (not (xa-air-v-has-attr-p at "wproof-calls")) (not (xa-air-v-has-attr-p at "ffi-export"))
+         (not (xa-air-ptw-forbid-attr-p fn))
          (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
          (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
 
@@ -1600,7 +1601,7 @@
   (if (null lfns) (reverse acc) (xa-air-pwf-ptw-tag (cdr lfns) (cons (cons 'ptw-l (car lfns)) acc))))
 
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 ;; retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
@@ -1615,7 +1616,7 @@
                                (ts (xa-air-opt-par-mk-tasks bks (cons data-kinds nil) nil))
                                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
                           (xa-air-opt-par-strip-idx (cdr m) nil))))
-                 (mid (xa-air-ptw-mod-pass pre mod-data)))
+                 (mid (xa-air-ptw-mod-pass-safe pre mod-data)))
             (if (eq mid pre) (list hfuncs nil nil)
               (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
                 (if (fx= (map-len keep) 0) (list hfuncs nil nil)

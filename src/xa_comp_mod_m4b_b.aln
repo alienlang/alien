@@ -810,7 +810,7 @@
          (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
-         (ptw (if (null prof) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
+         (ptw (if (and (xa-cmod-o2-p cmod0) (null prof)) (xa-air-pwf-ptw-par-prep (car wcr) data-kinds mod-data fn-lbl-map0) (list (car wcr) nil nil)))
          (reg-fns (if (null (nth 2 ptw)) hfuncs (xa-append-fast hfuncs (nth 2 ptw))))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
          (cmod0b (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))

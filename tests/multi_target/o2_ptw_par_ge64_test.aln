@@ -275,7 +275,35 @@
                        (progn (print (cat "[SKIP] " tag " alien-ir-verify not found")) 0)))))
     (cons f3 out1)))
 
-;; Checks AArch64 (-O1/-O2/GC64K), Wasm32 (-O1/-O2), sandbox mode 2, and alien-eval parity on `inlined` corpus.
+;; Checks one Wasm32 flag variant (`flag`: "" or "--wasm-no-eh" etc.) on `pp` against `pure-exp`.
+(def- check-wasm-flag ((alien str) (comp str) (node str) (pp str) (out str) (flag str) (pure-exp str)) -> i64 (!io !exec)
+  (let* ((cmd (if (fx= (len flag) 0)
+                (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" pp "--out-obj" out)
+                (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" flag "--file" pp "--out-obj" out)))
+         (cw (sh/exec-cmd cmd ""))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const wasi=new WASI({version:'preview1',args:['t']});"
+                  "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                  ".then(({instance})=>wasi.start(instance));"))
+         (rw (if (fx= (at cw 0) 0) (run-bin (list node "-e" js out)) (cons nil (cat (at cw 1) (at cw 2)))))
+         (lbl (if (fx= (len flag) 0) "Wasm32 -O2 >=64-fn parity" (cat "Wasm32 -O2 " flag " >=64-fn parity"))))
+    (ck (and (car rw) (equal (cdr rw) pure-exp)) lbl (cdr rw))))
+
+;; Checks >= 64-fn parallel -O2 ABI safety (`raw-f64-v2` i64/string overflow GPRs + `raw-mv`) and `ptw-outer` twin.
+(def- check-abi-safe ((alien str) (comp str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((ap "tests/regress/o2_ptw_par_ge64_abi_ok.aln")
+         (b1 (join-path dir "abi_o1")) (b2 (join-path dir "abi_o2"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" ap "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" ap "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (at c1 2))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (at c2 2))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--call" "main")) (cons nil (at c2 2))))
+         (exp "(12800 120 16 6 132 63)"))
+    (fx+ (fx+ (ck (and (car r1) (equal (cdr r1) exp)) "ABI raw-f64-v2/raw-mv >=64-fn -O1" (cdr r1))
+              (ck (and (car r2) (equal (cdr r2) exp)) "ABI raw-f64-v2/raw-mv >=64-fn -O2 parallel" (cdr r2)))
+         (ck (and (car rg) (equal (cdr rg) exp)) "ABI raw-f64-v2/raw-mv >=64-fn -O2 GC64K" (cdr rg)))))
+
+;; Checks AArch64 (-O1/-O2/GC64K), Wasm32 (-O1/-O2/no-eh/no-tail-call/no-simd), sandbox mode 2, and alien-eval parity.
 (def- check-cross ((alien str) (comp str) (ev str) (dir str) (exp str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((fp (join-path dir "inlined_full.aln"))
          (pp (join-path dir "inlined_pure.aln"))
@@ -298,15 +326,16 @@
                (progn (print "[SKIP] AArch64 >=64-fn parity: qemu-aarch64 not found") 0)))
          (fw (if (and (stringp node) (fx> (len node) 0))
                (let* ((cw1 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O1" "--file" pp "--out-obj" w1) ""))
-                      (cw2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" pp "--out-obj" w2) ""))
                       (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
                                "const wasi=new WASI({version:'preview1',args:['t']});"
                                "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
                                ".then(({instance})=>wasi.start(instance));"))
-                      (rw1 (if (fx= (at cw1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at cw1 1) (at cw1 2)))))
-                      (rw2 (if (fx= (at cw2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
-                 (fx+ (ck (and (car rw1) (equal (cdr rw1) pure-exp)) "Wasm32 -O1 >=64-fn parity" (cdr rw1))
-                      (ck (and (car rw2) (equal (cdr rw2) pure-exp)) "Wasm32 -O2 >=64-fn parity" (cdr rw2))))
+                      (rw1 (if (fx= (at cw1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at cw1 1) (at cw1 2))))))
+                 (fx+ (fx+ (ck (and (car rw1) (equal (cdr rw1) pure-exp)) "Wasm32 -O1 >=64-fn parity" (cdr rw1))
+                           (check-wasm-flag alien comp node pp w2 "" pure-exp))
+                      (fx+ (check-wasm-flag alien comp node pp (join-path dir "w32_noeh.wasm") "--wasm-no-eh" pure-exp)
+                           (fx+ (check-wasm-flag alien comp node pp (join-path dir "w32_notc.wasm") "--wasm-no-tail-call" pure-exp)
+                                (check-wasm-flag alien comp node pp (join-path dir "w32_nosimd.wasm") "--wasm-no-simd" pure-exp)))))
                (progn (print "[SKIP] Wasm32 >=64-fn parity: node not found") 0)))
          (rsb (run-bin (list alien "--compiler" comp "--sandbox" "--max-steps" "5000000" "--max-bytes" "16777216" "--jit-aln" sp "--run" "run-pure")))
          (sb-out (let ((t0 (cdr rsb)))
@@ -337,7 +366,8 @@
              (v2 (check-variant alien comp irv tmp "noplan" nil))
              (fc (check-cross alien comp ev tmp (cdr v1)))
              (fb (check-bt-prof-stream alien comp tmp))
-             (tot (fx+ (fx+ (car v1) (car v2)) (fx+ fc fb))))
+             (fa (check-abi-safe alien comp tmp))
+             (tot (fx+ (fx+ (car v1) (car v2)) (fx+ (fx+ fc fb) fa))))
         (if own (sh/exec-cmd (list "rm" "-rf" tmp) "") nil)
         (print (cat "=== o2_ptw_par_ge64_test: FAIL=" (str tot) " ==="))
         (if (fx= tot 0) 0 1)))))
