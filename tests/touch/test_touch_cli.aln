@@ -712,6 +712,74 @@
                       (not (= (at r-rp7 0) 0)))))
     (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (replay-edge-checks cli app out))))
 
+;; Wave 26C: Verify `init`, `pack --target all` (SwiftPM/AAR/Web SRI), repo overlap guard, and file:line:col caret diagnostics.
+(def- init-pack-diag-check ((cli str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((app-dir (cat out "/w26c_init_app"))
+         (dist-dir (cat out "/w26c_pack_dist"))
+         (r-init (sh/exec-cmd (list cli "init" app-dir "--name" "Wave26Demo") ""))
+         (f1 (result "CLI init scaffolds multi-target starter project" r-init
+                     (and (= (at r-init 0) 0) (sh/file-p (cat app-dir "/app.aln"))
+                          (sh/file-p (cat app-dir "/smoke.tape")) (sh/file-p (cat app-dir "/touch.manifest")))))
+         (r-dup (sh/exec-cmd (list cli "init" app-dir "--name" "Wave26Demo") ""))
+         (f2 (result "CLI init refuses to clobber existing starter files" r-dup (not (= (at r-dup 0) 0))))
+         (r-bad (sh/exec-cmd (list cli "init" (cat out "/w26c_bad_name") "--name" "class") ""))
+         (f3 (result "CLI init rejects Java keyword / invalid package --name" r-bad (not (= (at r-bad 0) 0))))
+         (r-a11y (sh/exec-cmd (list cli "a11y-lint" "--strict" (cat app-dir "/app.aln")) ""))
+         (f4 (result "CLI init starter app passes a11y-lint --strict" r-a11y (= (at r-a11y 0) 0)))
+         (r-rep (sh/exec-cmd (list cli "replay" (cat app-dir "/app.aln") (cat app-dir "/smoke.tape")) ""))
+         (f5 (result "CLI init starter smoke.tape replays cleanly" r-rep
+                     (and (= (at r-rep 0) 0) (s/contains (at r-rep 1) "[PASS] replay 3 turn(s)"))))
+         (r-ovl (sh/exec-cmd (list cli "pack" (cat app-dir "/app.aln") "--target" "all" "--out" "ext/touch") ""))
+         (pwd-res (sh/exec-cmd (list "pwd") ""))
+         (abs-ovl (cat (s/trim (at pwd-res 1)) "/ext/touch"))
+         (r-ovl-abs (sh/exec-cmd (list cli "pack" (cat app-dir "/app.aln") "--target" "all" "--out" abs-ovl) ""))
+         (f6 (result "CLI pack refuses relative & absolute --out overlapping repository source tree" r-ovl-abs
+                     (and (not (= (at r-ovl 0) 0)) (not (= (at r-ovl-abs 0) 0))
+                          (s/contains (at r-ovl-abs 2) "overlapping repository source tree"))))
+         (r-pack (sh/exec-cmd (list cli "pack" (cat app-dir "/app.aln") "--target" "all"
+                                    "--out" dist-dir "--name" "Wave26Demo") ""))
+         (sri-path (cat dist-dir "/web/sri-manifest.json"))
+         (html-path (cat dist-dir "/web/index.html"))
+         (sri-txt (if (sh/file-p sri-path) (read-file sri-path) ""))
+         (html-txt (if (sh/file-p html-path) (read-file html-path) ""))
+         (f7 (result "CLI pack --target all emits SwiftPM, Gradle/AAR & SRI-pinned Web PWA" r-pack
+                     (and (= (at r-pack 0) 0)
+                          (sh/file-p (cat dist-dir "/ios/Package.swift"))
+                          (sh/file-p (cat dist-dir "/ios/Sources/AlienTouchSwiftUI/AMSwiftUIBridge.swift"))
+                          (sh/file-p (cat dist-dir "/ios/Artifacts/wave26demo_ios_arm64.o"))
+                          (sh/file-p (cat dist-dir "/android/build.gradle"))
+                          (sh/file-p (cat dist-dir "/android/src/main/java/com/alien/touch/compose/AlienComposeBridge.kt"))
+                          (sh/file-p (cat dist-dir "/android/Artifacts/wave26demo_android_arm64.o"))
+                          (sh/file-p (cat dist-dir "/web/app.aot.wasm"))
+                          (sh/file-p (cat dist-dir "/web/alien_touch_core.wasm"))
+                          (sh/file-p (cat dist-dir "/web/alien_touch_web.mjs"))
+                          (sh/file-p (cat dist-dir "/web/boot.mjs"))
+                          (s/contains html-txt "integrity=\"sha256-")
+                          (s/contains sri-txt "\"schema\": \"alien.touch.sri.v1\"")
+                          (s/contains sri-txt "\"boot.mjs\""))))
+         (bad-src (cat out "/w26c_diag_err.aln"))
+         (_ (write-file bad-src
+              (cat "; comment with |pipe| and missing_tok\r\n"
+                   "(struct State (n i64))\r\n"
+                   "(def init () -> State (make-State 0))\r\n"
+                   "(def update ((s State) (ev Event)) (cons (make-State missing_tok) nil))\r\n"
+                   "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\r\n")))
+         (r-diag (sh/exec-cmd (list cli "a11y-lint" bad-src) ""))
+         (derr (at r-diag 2))
+         (f8 (result "CLI compile diagnostic prints exact CRLF line:col caret ignoring comments" r-diag
+                     (and (not (= (at r-diag 0) 0))
+                          (s/contains derr (cat " --> " bad-src ":4:54"))
+                          (s/contains derr "^~~~~~~~~~~")
+                          (s/contains derr " = hint:"))))
+         (bad-syn (cat out "/w26c_diag_syn.aln"))
+         (_ (write-file bad-syn "(struct State (n i64))\n(def init () -> State (make-State 0))\n)\n"))
+         (r-syn (sh/exec-cmd (list cli "a11y-lint" bad-syn) ""))
+         (f9 (result "CLI syntax diagnostic pinpoints unmatched ')' with paren hint" r-syn
+                     (and (not (= (at r-syn 0) 0))
+                          (s/contains (at r-syn 2) (cat " --> " bad-syn ":3:1"))
+                          (s/contains (at r-syn 2) "balanced parentheses")))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9)))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -723,6 +791,7 @@
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
              (wa (release-wasm-a11y-check cli app product))
              (dbr (doctor-bench-replay-check cli app product)) (ao (aot-target-checks cli app product))
+             (ipd (init-pack-diag-check cli out))
              (k (apk cli app product))
              (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
@@ -732,7 +801,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao k a j w d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd k a j w d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

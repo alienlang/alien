@@ -35,7 +35,7 @@
           mirmod-entry-view mirmod-entry-migrate mirmod-entry-render-row
           FeResult FeOk FeErr fe-ok? fe-err? fe-ok-mir fe-err-code fe-err-msg
           FeEnv fe-compile-env fe-form-fn-index fe-lower-single-def fe-init-schema-stable?
-          fe-compile fe-schema-hash-hex fe-pack-layout-flags-body)
+          fe-compile fe-schema-hash-hex fe-pack-layout-flags-body fe-format-diag)
 
   ;; ---------------------------------------------------------------------------
   ;; Public MIR-Mob data structures (shared by bc_emit.aln and aot_c11.aln)
@@ -1902,6 +1902,10 @@
              ((sx/SList items)
               (if (equal hd "") (res/Err "expected def or def-") (lower-matching-def items hd env idx)))
              (_ (res/Err "expected a definition"))))))))
+
+  ;; Format a Touch frontend error with file:line:col, source line, caret underline, and fix hint.
+  (def fe-format-diag ((src str) (file str) (code i64) (msg str)) -> str
+    (sx/format-fe-diag src file code msg))
 
   ;; An unannotated init can change the inferred State schema without a header edit.
   (def fe-init-schema-stable? ((m MirMod) (fn MirFn)) -> bool

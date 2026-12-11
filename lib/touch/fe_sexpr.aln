@@ -16,7 +16,7 @@
           parse-case-keys extract-pat-vars
           wr-u16 enc-sd-name hash-bytes-to-hex-loop
           escape-str-loop join-strs ints-to-strs
-          fresh-case-keys pat-seen? emit-caps)
+          fresh-case-keys pat-seen? emit-caps format-fe-diag)
 
   ;; ---------------------------------------------------------------------------
   ;; Typed S-expression ADT lifted from builtin parse-lisp + format-sexp
@@ -534,4 +534,168 @@
                        (append (if (= (fxand mask (p/AM-CAP-NET)) 0) nil (list "net"))
                          (append (if (= (fxand mask (p/AM-CAP-STORAGE)) 0) nil (list "storage"))
                                  (if (= (fxand mask (p/AM-CAP-NATIVE)) 0) nil (list "native")))))))))
-      (if (null names) nil (list (cat "(caps " (join-strs names " " nil) ")"))))))
+      (if (null names) nil (list (cat "(caps " (join-strs names " " nil) ")")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure source-location caret diagnostics & actionable fix hints (0 B runtime bloat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte b is an S-expression token delimiter (whitespace, parens, quotes, or comment).
+  (def- diag-delim? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 13) (= b 40) (= b 41)
+        (= b 91) (= b 93) (= b 34) (= b 59)))
+
+  ;; Find byte offset of substring needle inside hay starting at pos, or -1.
+  (def- diag-find-sub ((hay str) (needle str) (pos i64) (nh i64) (nn i64)) -> i64
+    (cond
+      ((or (= nn 0) (> (+ pos nn) nh)) -1)
+      ((equal (sub hay pos (+ pos nn)) needle) pos)
+      (t (diag-find-sub hay needle (+ pos 1) nh nn))))
+
+  ;; True iff hay contains needle.
+  (def- diag-has? ((hay str) (needle str)) -> bool
+    (>= (diag-find-sub hay needle 0 (len hay) (len needle)) 0))
+
+  ;; Extract candidate symbol/token from a diagnostic message (trimmed substring after last ": ").
+  (def- diag-extract-token ((msg str) (pos i64) (last i64)) -> str
+    (let ((hit (diag-find-sub msg ": " pos (len msg) 2)))
+      (if (< hit 0)
+        (if (< last 0)
+          ""
+          (let* ((tail (sub msg (+ last 2) (len msg)))
+                 (sp (diag-find-sub tail " " 0 (len tail) 1))
+                 (raw (if (< sp 0) tail (sub tail 0 sp))))
+            (if (and (>= (len raw) 2) (= (at raw 0) 39) (= (at raw (- (len raw) 1)) 39))
+              (sub raw 1 (- (len raw) 1))
+              raw)))
+        (diag-extract-token msg (+ hit 2) hit))))
+
+  ;; Skip a line comment starting at pos until newline or EOF.
+  (def- diag-skip-comment ((src str) (pos i64) (n i64)) -> i64
+    (cond
+      ((>= pos n) n)
+      ((= (at src pos) 10) (+ pos 1))
+      (t (diag-skip-comment src (+ pos 1) n))))
+
+  ;; Skip a double-quoted string literal whose opening '"' is at pos; returns next index or -1 if unterminated.
+  (def- diag-skip-str ((src str) (pos i64) (n i64) (esc bool)) -> i64
+    (cond
+      ((>= pos n) -1)
+      (esc (diag-skip-str src (+ pos 1) n nil))
+      ((= (at src pos) 92) (diag-skip-str src (+ pos 1) n t))
+      ((= (at src pos) 34) (+ pos 1))
+      (t (diag-skip-str src (+ pos 1) n nil))))
+
+  ;; Skip a pipe-quoted symbol |...| starting at pos (after opening '|'); returns next index or -1 if unterminated.
+  (def- diag-skip-pipe ((src str) (pos i64) (n i64) (esc bool)) -> i64
+    (cond
+      ((>= pos n) -1)
+      (esc (diag-skip-pipe src (+ pos 1) n nil))
+      ((= (at src pos) 92) (diag-skip-pipe src (+ pos 1) n t))
+      ((= (at src pos) 124) (+ pos 1))
+      (t (diag-skip-pipe src (+ pos 1) n nil))))
+
+  ;; Scan src outside comments, strings, and |...| symbols for whole-token occurrence of tok; returns byte offset or -1.
+  (def- diag-scan-tok ((src str) (tok str) (pos i64) (n i64) (nt i64)) -> i64
+    (cond
+      ((or (= nt 0) (>= pos n)) -1)
+      ((= (at src pos) 59) (diag-scan-tok src tok (diag-skip-comment src pos n) n nt))
+      ((= (at src pos) 34)
+       (let ((nxt (diag-skip-str src (+ pos 1) n nil)))
+         (if (< nxt 0) -1 (diag-scan-tok src tok nxt n nt))))
+      ((= (at src pos) 124)
+       (let ((nxt (diag-skip-pipe src (+ pos 1) n nil)))
+         (if (< nxt 0) -1 (diag-scan-tok src tok nxt n nt))))
+      ((and (<= (+ pos nt) n)
+            (or (= pos 0) (diag-delim? (at src (- pos 1))))
+            (or (= (+ pos nt) n) (diag-delim? (at src (+ pos nt))))
+            (equal (sub src pos (+ pos nt)) tok))
+       pos)
+      (t (diag-scan-tok src tok (+ pos 1) n nt))))
+
+  ;; Scan src for the first unbalanced ')' or unclosed '(' or unterminated string/|...|; returns byte offset or -1.
+  (def- diag-scan-syntax ((src str) (pos i64) (n i64) (opens (list i64))) -> i64
+    (cond
+      ((>= pos n) (if (null opens) -1 (car opens)))
+      ((= (at src pos) 59) (diag-scan-syntax src (diag-skip-comment src pos n) n opens))
+      ((= (at src pos) 34)
+       (let ((nxt (diag-skip-str src (+ pos 1) n nil)))
+         (if (< nxt 0) pos (diag-scan-syntax src nxt n opens))))
+      ((= (at src pos) 124)
+       (let ((nxt (diag-skip-pipe src (+ pos 1) n nil)))
+         (if (< nxt 0) pos (diag-scan-syntax src nxt n opens))))
+      ((= (at src pos) 40) (diag-scan-syntax src (+ pos 1) n (cons pos opens)))
+      ((= (at src pos) 41)
+       (if (null opens) pos (diag-scan-syntax src (+ pos 1) n (cdr opens))))
+      (t (diag-scan-syntax src (+ pos 1) n opens))))
+
+  ;; Compute (line, col, line-start, line-end) for byte offset off in src (1-based line and col).
+  (def- diag-line-info ((src str) (off i64) (pos i64) (ln i64) (lstart i64)) -> (list i64)
+    (cond
+      ((>= pos off)
+       (let ((lend (diag-line-end src off (len src))))
+         (list ln (+ (- off lstart) 1) lstart lend)))
+      ((= (at src pos) 10)
+       (diag-line-info src off (+ pos 1) (+ ln 1) (+ pos 1)))
+      (t (diag-line-info src off (+ pos 1) ln lstart))))
+
+  ;; Find end-of-line index at or after pos (excluding CR/LF).
+  (def- diag-line-end ((src str) (pos i64) (n i64)) -> i64
+    (cond
+      ((>= pos n) n)
+      ((or (= (at src pos) 10) (= (at src pos) 13)) pos)
+      (t (diag-line-end src (+ pos 1) n))))
+
+  ;; Repeat a single-character string k times (bounded to 120 columns).
+  (def- diag-rep ((ch str) (k i64) (acc (list str))) -> str
+    (if (<= k 0)
+      (bytes-concat acc)
+      (diag-rep ch (- k 1) (cons ch acc))))
+
+  ;; Produce an actionable fix hint for common AlienTouch frontend/verifier errors.
+  (def- diag-hint ((msg str)) -> str
+    (let ((lo (ascii-lower msg)))
+      (cond
+        ((or (diag-has? lo "forbidden effect") (diag-has? lo "!io") (diag-has? lo "!fs") (diag-has? lo "!net"))
+         "AlienTouch app logic must be pure (--caps none); return an Effect via (make-effect kind payload) instead of direct side effects.")
+        ((or (diag-has? lo "parse") (diag-has? lo "paren") (diag-has? lo "unterminated") (diag-has? lo "unexpected"))
+         "Check balanced parentheses '(' / ')' and properly closed double-quoted string literals.")
+        ((or (diag-has? lo "missing") (diag-has? lo "required entry"))
+         "Define (def init () -> State ...), (def update ((s State) (ev Event)) ...), and (def view ((s State)) ...) at top level.")
+        ((or (diag-has? lo "float") (diag-has? lo "f64") (diag-has? lo "f32"))
+         "AlienTouch uses deterministic fixed-point i64 (Q4 pixels, Q8 opacity/scale) so iOS, Android, and Web layout stay bit-identical.")
+        ((or (diag-has? lo "unbound") (diag-has? lo "unknown function") (diag-has? lo "unknown variable"))
+         "Check identifier spelling or declare the helper with (def name (...) ...) before referencing it.")
+        ((or (diag-has? lo "state schema") (diag-has? lo "struct state") (diag-has? lo "schema"))
+         "Declare (struct State (...)) once at top level and ensure (def init () -> State ...) returns State.")
+        (t "Run `touch_cli.aln a11y-lint --strict <APP.aln>` or check docs/TOUCH.md for valid Touch forms."))))
+
+  ;; Format a compiler error with file:line:col, source snippet, caret underline (omitted when unlocated), and hint.
+  (def format-fe-diag ((src str) (file str) (code i64) (msg str)) -> str
+    (let* ((tok (diag-extract-token msg 0 -1))
+           (tok-off (if (> (len tok) 0) (diag-scan-tok src tok 0 (len src) (len tok)) -1))
+           (syn-off (if (< tok-off 0) (diag-scan-syntax src 0 (len src) nil) -1))
+           (off (cond ((>= tok-off 0) tok-off) ((>= syn-off 0) syn-off) (t -1)))
+           (hint (diag-hint msg)))
+      (if (or (< off 0) (= (len src) 0))
+        (cat "error[AM_ERR=" (str code) "]: " msg "\n"
+             " --> " file "\n"
+             " = hint: " hint)
+        (let* ((span (if (and (>= tok-off 0) (> (len tok) 1)) (if (> (len tok) 32) 32 (len tok)) 1))
+               (info (diag-line-info src off 0 1 0))
+               (ln (car info))
+               (col (car (cdr info)))
+               (lstart (car (cdr (cdr info))))
+               (lend (car (cdr (cdr (cdr info)))))
+               (lnum (str ln))
+               (pad (diag-rep " " (len lnum) nil))
+               (raw-line (if (<= lstart lend) (sub src lstart lend) ""))
+               (src-line (if (> (len raw-line) 120) (sub raw-line 0 120) raw-line))
+               (caret-pad (diag-rep " " (if (> col 1) (if (> (- col 1) 120) 120 (- col 1)) 0) nil))
+               (caret (cat "^" (diag-rep "~" (- span 1) nil))))
+          (cat "error[AM_ERR=" (str code) "]: " msg "\n"
+               " --> " file ":" lnum ":" (str col) "\n"
+               pad " |\n"
+               lnum " | " src-line "\n"
+               pad " | " caret-pad caret "\n"
+               " = hint: " hint))))))
