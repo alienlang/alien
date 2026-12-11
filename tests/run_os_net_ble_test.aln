@@ -71,10 +71,12 @@
     (wlabi/make-keyslotid 1 1) (wlabi/make-keyslotid 2 2) (wlabi/make-keyslotid 3 3)
     (wlabi/make-keyslotid 4 4) (wlabi/make-keyslotid 5 5)))
 
-;; Build a WlConsentReservation bound to (boot-id, radio-id) expiring at exp-ms.
+;; Build a WlConsentReservation bound to (boot-id, radio-id) and WL-CONSENT-BLE-PAIR target digest.
 (def- mk-consent ((boot-id i64) (radio-id i64) (exp-ms i64)) -> wlabi/WlConsentReservation
-  (wlabi/make-wlconsentreservation
-    boot-id (wlabi/DOM-BLED) 1 1 radio-id 1 1 2 exp-ms (mk-bytes 32 199 (strbuf-new 32))))
+  (let ((dig (lesc/ble-lesc-consent-target-digest
+               boot-id radio-id 1 1 2 1 1 (mk-bytes 6 34 (strbuf-new 6)) 123456)))
+    (wlabi/make-wlconsentreservation
+      boot-id (wlabi/DOM-BLED) 1 (lesc/BLE-CONSENT-ACTION-PAIR) radio-id 1 1 2 exp-ms dig)))
 
 ;; Build a valid Root 15 BlePairProof for direct HCI 0x59 promotion unit tests.
 (def- mk-good-pair-proof () -> hci/BlePairProof
@@ -1098,9 +1100,9 @@
          (ok (chk (err-has-p (lesc/ble-lesc-parse-pairing-rsp (cat (bytes-byte 5) (bytes-byte 3)))
                              "ERR_NET_PROTO")
                   "LESC parse-pairing-rsp recognizes 2-byte SMP Pairing Failed as ERR_NET_PROTO" ok))
-         (ok (chk (err-has-p (lesc/ble-lesc-validate-pairing-params
-                               (lesc/make-blepairingparams 1 0 76 16 0 0) 1) "ERR_NET_PROTO")
-                  "LESC rejects reserved RFU AuthReq bits (0x40/0x80)" ok))
+         (ok (chk (res/ok-p (lesc/ble-lesc-validate-pairing-params
+                              (lesc/make-blepairingparams 1 0 204 16 0 0) 1))
+                  "LESC ignores reserved RFU AuthReq bits (0x40/0x80) on receipt" ok))
          (ok (chk (err-has-p (lesc/ble-lesc-session-new 1 2 1 1 own-a 1 own-a (mk-lesc-slots)) "ERR_ARG")
                   "LESC rejects reflected own/peer BLE address" ok))
          (s0 (res/ok-val (lesc/ble-lesc-session-new 1 2 1 1 own-a 1 peer-a (mk-lesc-slots))))
@@ -1221,10 +1223,347 @@
     ok))
 
 ;; ---------------------------------------------------------------------------
+;; 8b. Section 7b -- R573 Single-Guard Regression Pins (Suites 22-23)
+;; ---------------------------------------------------------------------------
+
+;; Build a 7-byte SMP Pairing Response (io, oob, auth-req, key size 16, no key distribution).
+(def- r573-rsp7 ((io i64) (oob i64) (ar i64)) -> str
+  (cat (bytes-byte 2) (bytes-byte io) (bytes-byte oob) (bytes-byte ar)
+       (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
+
+;; Build a DOM-BLED consent reservation with the 5 metadata IDs given explicitly and canonical target digest.
+(def- r573-consent ((ce i64) (ak i64) (ag i64) (se i64) (rf i64)) -> wlabi/WlConsentReservation
+  (let ((dig (lesc/ble-lesc-consent-target-digest
+               1 2 ag se rf 1 1 (mk-bytes 6 34 (strbuf-new 6)) 123456)))
+    (wlabi/make-wlconsentreservation 1 (wlabi/DOM-BLED) ce ak 2 ag se rf 60000 dig)))
+
+;; Drive a fresh LESC session to phase 5 with Pairing Response rsp and verify consent c at now-ms 1000.
+(def- r573-lesc-f6 ((rsp str) (c wlabi/WlConsentReservation))
+    -> (res/Result (pair lesc/BleLescSession (list wlabi/WlCryptoOp)) str)
+  (let* ((own-a (mk-bytes 6 17 (strbuf-new 6)))
+         (peer-a (mk-bytes 6 34 (strbuf-new 6)))
+         (s0 (res/ok-val (lesc/ble-lesc-session-new 1 2 1 1 own-a 1 peer-a (mk-lesc-slots))))
+         (s1 (car (res/ok-val (lesc/ble-lesc-start-pairing s0 1)))))
+    (match (lesc/ble-lesc-on-pairing-rsp s1 rsp 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s2)
+       (let* ((s3 (car (res/ok-val (lesc/ble-lesc-on-public-key s2 (mk-bytes 32 51 (strbuf-new 32))
+                                     (mk-bytes 32 68 (strbuf-new 32))
+                                     (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                                          (mk-bytes 32 102 (strbuf-new 32)))))))
+              (cb (mk-bytes 16 119 (strbuf-new 16)))
+              (s4 (res/ok-val (lesc/ble-lesc-on-confirm s3 (cat (bytes-byte 3) cb))))
+              (s5 (car (res/ok-val (lesc/ble-lesc-on-random s4 (mk-bytes 16 153 (strbuf-new 16))
+                                     (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16)))))))
+              (s5b (res/ok-val (lesc/ble-lesc-bind-crypto-f4-g2 s5 cb 123456))))
+         (lesc/ble-lesc-verify-confirm-and-consent s5b c 1000))))))
+
+;; True iff the f6 Eb message for Pairing Response (io, ar) equals the spec block Nb || Na || 0 || IOcapB || B || A.
+(def- r573-eb-spec-p ((io i64) (ar i64)) -> bool
+  (match (r573-lesc-f6 (r573-rsp7 io 0 ar) (mk-consent 1 2 60000))
+    ((res/Err _) nil)
+    ((res/Ok pr)
+     (let ((want (cat (mk-bytes 16 170 (strbuf-new 16)) (mk-bytes 16 153 (strbuf-new 16))
+                      (mk-bytes 16 0 (strbuf-new 16)) (bytes-byte ar) (bytes-byte 0) (bytes-byte io)
+                      (bytes-byte 1) (mk-bytes 6 34 (strbuf-new 6))
+                      (bytes-byte 1) (mk-bytes 6 17 (strbuf-new 6)))))
+       (match (car (cdr (cdr pr)))
+         ((wlabi/WlOpAes128Cmac _ msg _) (equal msg want))
+         (_ nil))))))
+
+;; Build a Robust-Caching Step 4 GATT state with the 0x1801 service at [10..20] (SC 11, CCCD 12, CSF 15).
+(def- r573-gatt-step4 () -> gatt/GattClientState
+  (let* ((g0 (res/ok-val (gatt/gatt-state-new 1 1 247 12 15 1048576)))
+         (h16 (mk-bytes 16 187 (strbuf-new 16)))
+         (g1 (res/ok-val (gatt/gatt-rc-step1-pre-hash g0 h16)))
+         (g2 (car (res/ok-val (gatt/gatt-rc-step2-verify-ctrl-handles g1 10 20 11 12 15))))
+         (g3 (res/ok-val (gatt/gatt-rc-step3-ctrl-written g2))))
+    (res/ok-val (gatt/gatt-rc-step4-verify-post-ctrl g3 h16 1 2))))
+
+;; True iff RC Step 5 rejects the single characteristic (decl, val, cccd) next to a valid service.
+(def- r573-chr-rejected-p ((g gatt/GattClientState) (d i64) (v i64) (c i64)) -> bool
+  (err-has-p (gatt/gatt-rc-step5-record-discovery
+               g (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+               (list (gatt/make-gattdiscoveredchar d v c 2 10807 "")))
+             "ERR_ARG"))
+
+;; True iff RC Step 5 rejects the single service [lo..hi] (no characteristics).
+(def- r573-svc-rejected-p ((g gatt/GattClientState) (lo i64) (hi i64)) -> bool
+  (err-has-p (gatt/gatt-rc-step5-record-discovery
+               g (list (gatt/make-gattdiscoveredsvc lo hi 6157 "")) nil)
+             "ERR_ARG"))
+
+;; Rebuild ticket t with field idx (6 reset-inc, 7 tx-phase, 10 ep-or-q, 11 op-kind) replaced by v.
+(def- r573-tkt ((t wlabi/WlTxTicket) (idx i64) (v i64)) -> wlabi/WlTxTicket
+  (wlabi/make-wltxticket
+    (wlabi/wltxticket-boot-id t) (wlabi/wltxticket-radio-id t) (wlabi/wltxticket-att-gen t)
+    (wlabi/wltxticket-rf-ep t) (wlabi/wltxticket-link-gen t)
+    (if (fx= idx 6) v (wlabi/wltxticket-reset-inc t))
+    (if (fx= idx 7) v (wlabi/wltxticket-tx-phase t))
+    (wlabi/wltxticket-cmd-class t) (wlabi/wltxticket-func-id t)
+    (if (fx= idx 10) v (wlabi/wltxticket-ep-or-q t))
+    (if (fx= idx 11) v (wlabi/wltxticket-op-kind t))
+    (wlabi/wltxticket-op-id t) (wlabi/wltxticket-frag-idx t) (wlabi/wltxticket-total-frags t)
+    (wlabi/wltxticket-sec-gen t) (wlabi/wltxticket-reg-gen t) (wlabi/wltxticket-pdn-gen t)
+    (wlabi/wltxticket-ifc-epoch t) (wlabi/wltxticket-scan-ticket t)
+    (wlabi/wltxticket-bytes-sha256 t)))
+
+;; True iff consuming payload (att-req-gen arg) on radio r fails, fences, and clears the LESC session.
+(def- r573-fenced-cleared-p ((r bled/BledRadioState) (seq i64) (arg i64) (payload str)) -> bool
+  (let ((pr (bled/bled-consume-sdu r (mk-rx-comp 2 1 2 4 seq arg payload))))
+    (and (not (res/ok-p (cdr pr)))
+         (hci-both-fenced-p (bled/bledradiostate-hci (car pr)))
+         (null (bled/bledradiostate-lesc (car pr))))))
+
+;; Build an ATT_READ_RSP carrying n value bytes.
+(def- r573-rd-rsp ((n i64)) -> str
+  (cat (bytes-byte (hci/ATT-OP-READ-RSP)) (mk-bytes n 65 (strbuf-new n))))
+
+;; Build an ATT_ERROR_RSP for request op on handle 23 with error code and trailing extra bytes.
+(def- r573-err-rsp ((op i64) (code i64) (extra str)) -> str
+  (cat (bytes-byte (hci/ATT-OP-ERROR-RSP)) (bytes-byte op) (u16-le 23) (bytes-byte code) extra))
+
+;; True iff posting ticket tk on sealed radio s is refused as a stale ticket binding.
+(def- r573-post-err-p ((s bled/BledRadioState) (tk wlabi/WlTxTicket)) -> bool
+  (err-has-p (cdr (bled/bled-post-att-fragment s tk nil)) "ERR_STALE"))
+
+;; Advance state-rev by registering two fresh cap slots (7 and 8).
+(def- r573-bump2 ((r bled/BledRadioState)) -> bled/BledRadioState
+  (res/ok-val (bled/bled-register-cap-slot (res/ok-val (bled/bled-register-cap-slot r 7 1)) 8 1)))
+
+;; Verify LESC, HCI, ble_drv and GATT single-guard cases that the Suite 17-21 compound checks mask.
+(def- test-r573-lesc-gatt-pins () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (r573-eb-spec-p 1 12) (r573-eb-spec-p 1 44) (r573-eb-spec-p 4 28)
+                       (r573-eb-spec-p 4 60) (r573-eb-spec-p 1 204))
+                  "LESC f6 Eb equals the spec block for peer AuthReq CT2/Keypress/RFU bits and IOcapB" ok))
+         (rsp (r573-rsp7 1 0 12))
+         (ok (chk (and (res/ok-p (r573-lesc-f6 rsp (r573-consent 1 1 1 1 2)))
+                       (err-has-p (r573-lesc-f6 rsp (r573-consent 0 1 1 1 2)) "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp (r573-consent 1 0 1 1 2)) "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp (r573-consent 1 1 0 1 2)) "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp (r573-consent 1 1 1 0 2)) "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp (r573-consent 1 1 1 1 0)) "ERR_PERM"))
+                  "LESC consent rejects each zero metadata ID individually" ok))
+         (h0 (hci/ble-hci-state-new 4 t t))
+         (good-p (cat (bytes-byte 18) (bytes-byte 52) (bytes-byte 86)))
+         (irk (wlabi/make-keyslotid 1 1))
+         (ok (chk (and (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 1000 irk
+                                    (wlabi/make-keyslotid 0 1)) "ERR_ARG")
+                       (err-has-p (hci/ble-hci-rpa-check-and-op h0 good-p 1000 irk
+                                    (wlabi/make-keyslotid 2 0)) "ERR_ARG"))
+                  "ble_hci RPA rejects invalid out-slot slot-id and gen" ok))
+         (d-gr (bdrv/ble-drv-grant-rx-slice (res/ok-val (bdrv/ble-drv-new 1 2 1))))
+         (ok (chk (and (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr
+                                    (wlabi/make-wlrxcompletion 1 9 1 2 0 0 0 0 0 1 2 4 0 1 0 0 0 "x"))
+                                  "ERR_STALE")
+                       (err-has-p (bdrv/ble-drv-mint-sdu-handle d-gr
+                                    (wlabi/make-wlrxcompletion 1 2 9 2 0 0 0 0 0 1 2 4 0 1 0 0 0 "x"))
+                                  "ERR_STALE"))
+                  "ble_drv mint-sdu-handle rejects radio-id-only and att-gen-only mismatches" ok))
+         (g4 (r573-gatt-step4))
+         (ok (chk (and (r573-svc-rejected-p g4 5 10) (r573-svc-rejected-p g4 20 30)
+                       (not (r573-svc-rejected-p g4 5 9)) (not (r573-svc-rejected-p g4 21 30)))
+                  "GATT RC Step 5 0x1801 overlap boundaries (touching rejected, adjacent accepted)" ok))
+         (ok (chk (and (r573-chr-rejected-p g4 22 22 0) (r573-chr-rejected-p g4 22 23 23)
+                       (r573-chr-rejected-p g4 22 24 23) (r573-chr-rejected-p g4 13 22 0)
+                       (r573-chr-rejected-p g4 5 13 0) (r573-chr-rejected-p g4 5 6 13)
+                       (r573-chr-rejected-p g4 13 14 0) (not (r573-chr-rejected-p g4 22 23 24)))
+                  "GATT RC Step 5 rejects equal handles and each single handle inside 0x1801" ok))
+         (h16 (mk-bytes 16 187 (strbuf-new 16)))
+         (g6 (res/ok-val (gatt/gatt-rc-step6-verify-final-hash
+                           (res/ok-val (gatt/gatt-rc-step5-record-discovery
+                                         g4 (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+                                         (list (gatt/make-gattdiscoveredchar 22 23 24 2 10807 ""))))
+                           h16)))
+         (g-rd (car (res/ok-val (gatt/gatt-build-read-req g6 23))))
+         (ok (chk (and (res/ok-p (cdr (gatt/gatt-on-att-response
+                                        g-rd (cat (bytes-byte (hci/ATT-OP-READ-RSP))
+                                                  (mk-bytes 22 65 (strbuf-new 22))))))
+                       (err-has-p (cdr (gatt/gatt-on-att-response
+                                         g-rd (cat (bytes-byte (hci/ATT-OP-READ-RSP))
+                                                   (mk-bytes 23 65 (strbuf-new 23)))))
+                                  "gatt_read_rsp_exceeds_mtu"))
+                  "GATT accepts ATT_READ_RSP of exactly ATT_MTU and rejects ATT_MTU + 1" ok)))
+    ok))
+
+;; Verify bled single-guard ATT response fences, LESC clearing, ticket fields, SMP bounds and broker monotonicity.
+(def- test-r573-bled-pins () -> bool !io
+  (let* ((ok t)
+         (r-v (mk-verified-radio))
+         (r-arm (res/ok-val (bled/bled-arm-att-request r-v (hci/ATT-OP-READ-REQ))))
+         (ok (chk (and (r573-fenced-cleared-p r-arm 0 1 (cat (bytes-byte 15) "AB"))
+                       (r573-fenced-cleared-p r-arm 0 1 (cat (bytes-byte 33) "AB")))
+                  "bled fences 0x0F/0x21 responses to a pending request and clears LESC" ok))
+         (ok (chk (and (r573-fenced-cleared-p r-v 0 0 (bytes-byte (hci/ATT-OP-READ-RSP)))
+                       (r573-fenced-cleared-p r-arm 0 7 (bytes-byte (hci/ATT-OP-READ-RSP))))
+                  "bled fences unsolicited and att-req-gen-mismatched ATT responses" ok))
+         (ok (chk (and (res/ok-p (cdr (bled/bled-consume-sdu r-arm (mk-rx-comp 2 1 2 4 0 1 (r573-rd-rsp 22)))))
+                       (r573-fenced-cleared-p r-arm 0 1 (r573-rd-rsp 23)))
+                  "bled accepts a broker-level response of exactly ATT_MTU and fences ATT_MTU + 1" ok))
+         (ok (chk (and (res/ok-p (cdr (bled/bled-consume-sdu
+                                        r-arm (mk-rx-comp 2 1 2 4 0 1 (r573-err-rsp 10 10 "")))))
+                       (r573-fenced-cleared-p r-arm 0 1 (r573-err-rsp 10 10 (bytes-byte 0)))
+                       (r573-fenced-cleared-p r-arm 0 1 (r573-err-rsp 12 10 "")))
+                  "bled fences 6-byte and wrong-request ATT_ERROR_RSP, accepts the exact form" ok))
+         (ok (chk (and (r573-fenced-cleared-p r-arm 0 1 (r573-err-rsp 10 18 ""))
+                       (null (bled/bledradiostate-lesc
+                               (car (bled/bled-consume-sdu
+                                      r-v (mk-rx-comp 2 1 2 4 0 0
+                                            (cat (bytes-byte (hci/ATT-OP-HANDLE-VALUE-IND))
+                                                 (u16-le 11) (u16-le 21) (u16-le 30)))))))
+                       (r573-fenced-cleared-p r-v 5 0 (bytes-byte (hci/ATT-OP-READ-RSP))))
+                  "bled clears LESC on 0x12, Service Changed and sdu-seq gap fences" ok))
+         (sealed (res/ok-val (bled/bled-seal-att-op r-v 1 1 60000 1000 5 1
+                               (cat (bytes-byte (hci/ATT-OP-READ-REQ)) (u16-le 23)) 27)))
+         (s1 (car sealed))
+         (tk0 (car (cdr (cdr sealed))))
+         (ok (chk (null (bled/bledradiostate-lesc (car (bled/bled-post-att-fragment s1 tk0 t))))
+                  "bled partial-ACL abort fence clears the LESC session" ok))
+         (ok (chk (and (res/ok-p (cdr (bled/bled-post-att-fragment s1 tk0 nil)))
+                       (r573-post-err-p s1 (r573-tkt tk0 6 (fx+ (wlabi/wltxticket-reset-inc tk0) 1)))
+                       (r573-post-err-p s1 (r573-tkt tk0 7 (hci/BLE-LANE-B-BOOT)))
+                       (r573-post-err-p s1 (r573-tkt tk0 10 (hci/BLE-CID-SIGNALING)))
+                       (r573-post-err-p s1 (r573-tkt tk0 11 0)))
+                  "bled-post-att-fragment rejects each single forged ticket field" ok))
+         (r-pre (res/ok-val (bled/bled-open-connection
+                              (mk-active-radio (wlp/WL-QUAL-HCI-HANDLE-DRAIN) nil) 64 12 15 247 1048576)))
+         (smp0 (bled/bled-consume-sdu r-pre (mk-rx-comp 2 1 0 6 0 0 "")))
+         (smp65 (bled/bled-consume-sdu r-pre (mk-rx-comp 2 1 0 6 0 0
+                                               (cat (bytes-byte 12) (mk-bytes 64 9 (strbuf-new 64))))))
+         (att0 (bled/bled-consume-sdu r-pre (mk-rx-comp 2 1 0 4 0 0 (cat (bytes-byte 2) (u16-le 23)))))
+         (ok (chk (and (hci-both-fenced-p (bled/bledradiostate-hci (car smp0)))
+                       (res/ok-p (cdr smp65))
+                       (not (hci-both-fenced-p (bled/bledradiostate-hci (car smp65))))
+                       (hci-both-fenced-p (bled/bledradiostate-hci (car att0))))
+                  "bled fences 0-byte SMP and pre-encryption ATT SDUs, accepts a 65-byte SMP SDU" ok))
+         (r-l (res/ok-val (bled/bled-submit-enable-encryption (mk-lesc-ready-radio nil))))
+         (ok (chk (hci-both-fenced-p (bled/bledradiostate-hci
+                                       (car (bled/bled-promote-encryption
+                                              r-l (mk-enc-v2 0 64 1 16)
+                                              (fx+ (wlabi/WL-ACC-MAX-ID) 1) t 0))))
+                  "bled-promote-encryption fences a drain-epoch above WL-ACC-MAX-ID" ok))
+         (port (bled/bledbroker-crypto-port (bled/bled-broker-new 1 8)))
+         (ok (chk (and (err-has-p (bled/bled-broker-register-radio (bled/make-bledbroker 1 t (map) port)
+                                    (bled/bled-radio-new 1 2 1 145 4 nil)) "ERR_STATE")
+                       (err-has-p (bled/bled-broker-register-radio (bled/bled-broker-new 1 8)
+                                    (bled/bled-radio-new 1 0 1 145 4 nil)) "ERR_ARG")
+                       (err-has-p (bled/bled-broker-register-radio (bled/bled-broker-new 1 8)
+                                    (bled/bled-radio-new 1 2 0 145 4 nil)) "ERR_ARG"))
+                  "bled-broker-register-radio rejects a terminated broker and invalid radio/att IDs" ok))
+         (br1 (res/ok-val (bled/bled-broker-register-radio (bled/bled-broker-new 1 8)
+                            (bled/bled-radio-new 1 2 1 145 4 nil))))
+         (br2 (res/ok-val (bled/bled-broker-put-radio
+                            (res/ok-val (bled/bled-broker-register-radio (bled/bled-broker-new 1 8) r-v))
+                            r-arm)))
+         (posted (car (bled/bled-post-att-fragment s1 tk0 nil)))
+         (br3 (res/ok-val (bled/bled-broker-put-radio
+                            (res/ok-val (bled/bled-broker-put-radio
+                                          (res/ok-val (bled/bled-broker-register-radio
+                                                        (bled/bled-broker-new 1 8) r-v))
+                                          s1))
+                            posted)))
+         (ok (chk (and (res/ok-p (bled/bled-broker-put-radio br1 (r573-bump2 (bled/bled-radio-new 1 2 1 145 4 nil))))
+                       (err-has-p (bled/bled-broker-put-radio br1 (r573-bump2 (bled/bled-radio-new 99 2 1 145 4 nil)))
+                                  "ERR_STATE")
+                       (err-has-p (bled/bled-broker-put-radio br1 (r573-bump2 (bled/bled-radio-new 1 2 9 145 4 nil)))
+                                  "ERR_STATE")
+                       (err-has-p (bled/bled-broker-put-radio br2 (r573-bump2 r-v)) "ERR_STATE")
+                       (err-has-p (bled/bled-broker-put-radio br3 (r573-bump2 s1)) "ERR_STATE")
+                       (res/ok-p (bled/bled-broker-put-radio br3 (r573-bump2 posted))))
+                  "bled-broker-put-radio rejects boot-id/att-gen swaps, att-req-gen and ticket rollbacks" ok)))
+    ok))
+
+;; Rebuild ticket t with bytes-sha256 replaced by dig.
+(def- r313-tkt-dig ((t wlabi/WlTxTicket) (dig str)) -> wlabi/WlTxTicket
+  (wlabi/make-wltxticket
+    (wlabi/wltxticket-boot-id t) (wlabi/wltxticket-radio-id t) (wlabi/wltxticket-att-gen t)
+    (wlabi/wltxticket-rf-ep t) (wlabi/wltxticket-link-gen t) (wlabi/wltxticket-reset-inc t)
+    (wlabi/wltxticket-tx-phase t) (wlabi/wltxticket-cmd-class t) (wlabi/wltxticket-func-id t)
+    (wlabi/wltxticket-ep-or-q t) (wlabi/wltxticket-op-kind t) (wlabi/wltxticket-op-id t)
+    (wlabi/wltxticket-frag-idx t) (wlabi/wltxticket-total-frags t) (wlabi/wltxticket-sec-gen t)
+    (wlabi/wltxticket-reg-gen t) (wlabi/wltxticket-pdn-gen t) (wlabi/wltxticket-ifc-epoch t)
+    (wlabi/wltxticket-scan-ticket t) dig))
+
+;; Build a DOM-BLED consent reservation with explicit target digest bytes.
+(def- r313-consent-dig ((ak i64) (dig str)) -> wlabi/WlConsentReservation
+  (wlabi/make-wlconsentreservation 1 (wlabi/DOM-BLED) 1 ak 2 1 1 2 60000 dig))
+
+;; Verify Suite 24: WlConsentReservation BLE-pair action-kind & canonical target-digest binding + sealed ticket digest check.
+(def- test-r313-consent-and-ticket-digest-pins () -> bool !io
+  (let* ((ok t)
+         (rsp (r573-rsp7 1 0 12))
+         (pa (mk-bytes 6 34 (strbuf-new 6)))
+         (pa-other (mk-bytes 6 35 (strbuf-new 6)))
+         (good-dig (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 123456))
+         (ok (chk (and (res/ok-p (r573-lesc-f6 rsp (r313-consent-dig (lesc/BLE-CONSENT-ACTION-PAIR) good-dig)))
+                       (err-has-p (r573-lesc-f6 rsp (r313-consent-dig 2 good-dig)) "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp (r313-consent-dig 77 good-dig)) "ERR_PERM"))
+                  "LESC consent rejects non-BLE-pair action-kind even with matching target-digest" ok))
+         (ok (chk (and (err-has-p (r573-lesc-f6 rsp (r313-consent-dig 1 (mk-bytes 32 199 (strbuf-new 32))))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 9 2 1 1 2 1 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 9 1 1 2 1 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 9 1 2 1 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 9 2 1 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 1 9 1 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 9 1 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 0 pa 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa-other 123456)))
+                                  "ERR_PERM")
+                       (err-has-p (r573-lesc-f6 rsp
+                                    (r313-consent-dig 1 (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 654321)))
+                                  "ERR_PERM"))
+                  "LESC consent rejects forged or single-field-mismatched WL-CONSENT-BLE-PAIR target-digest" ok))
+         (r-v (mk-verified-radio))
+         (wr-pdu (cat (bytes-byte (hci/ATT-OP-WRITE-REQ)) (u16-le 23) (mk-bytes 16 90 (strbuf-new 16))))
+         (sealed (res/ok-val (bled/bled-seal-att-op r-v 1 1 60000 1000 5 1 wr-pdu 12)))
+         (r-s (car sealed))
+         (tkts (cdr (cdr sealed)))
+         (t0 (car tkts))
+         (t1 (car (cdr tkts)))
+         (t0-forged (r313-tkt-dig t0 (mk-bytes 32 7 (strbuf-new 32))))
+         (t0-swap (r313-tkt-dig t0 (wlabi/wltxticket-bytes-sha256 t1)))
+         (ok (chk (and (fx= (length tkts) 2)
+                       (err-has-p (cdr (bled/bled-post-att-fragment r-s t0-forged nil)) "ERR_STALE")
+                       (err-has-p (cdr (bled/bled-post-att-fragment r-s t0-swap nil)) "ERR_STALE"))
+                  "bled-post-att-fragment rejects forged or swapped non-zero digest on fragment 0" ok))
+         (p0 (bled/bled-post-att-fragment r-s t0 nil))
+         (r-mid (car p0))
+         (t1-forged (r313-tkt-dig t1 (mk-bytes 32 9 (strbuf-new 32))))
+         (t1-swap (r313-tkt-dig t1 (wlabi/wltxticket-bytes-sha256 t0)))
+         (ok (chk (and (res/ok-p (cdr p0))
+                       (err-has-p (cdr (bled/bled-post-att-fragment r-mid t1-forged nil)) "ERR_STALE")
+                       (err-has-p (cdr (bled/bled-post-att-fragment r-mid t1-swap nil)) "ERR_STALE"))
+                  "bled-post-att-fragment rejects forged or frag-0-swapped digest on fragment 1" ok))
+         (p1 (bled/bled-post-att-fragment r-mid t1 nil))
+         (ab (bled/bled-post-att-fragment r-mid t1 t))
+         (ok (chk (and (res/ok-p (cdr p1))
+                       (null (bled/bledradiostate-active-op-frag-digests (car p1)))
+                       (null (bled/bledradiostate-active-op-frag-digests (car ab))))
+                  "bled-post-att-fragment accepts sealed multi-fragment digests and clears digests on completion/abort" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Run all 21 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
+;; Run all 24 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
 (def xa-cli-main () -> i64 !io
   (let* ((p1 (test-ble-drv-rx-and-tx))
          (p2 (test-ble-drv-sdu-handles-and-gap))
@@ -1247,8 +1586,11 @@
          (p19 (test-ble-gatt-hardening-regress))
          (p20 (test-ble-lesc-hardening-regress))
          (p21 (test-bled-hardening-regress))
+         (p22 (test-r573-lesc-gatt-pins))
+         (p23 (test-r573-bled-pins))
+         (p24 (test-r313-consent-and-ticket-digest-pins))
          (all-ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16
-                      p17 p18 p19 p20 p21)))
+                      p17 p18 p19 p20 p21 p22 p23 p24)))
     (if all-ok
-      (progn (print "[PASS] run_os_net_ble_test: all 21 BLE 5.x adversarial test suites passed") 0)
+      (progn (print "[PASS] run_os_net_ble_test: all 24 BLE 5.x adversarial test suites passed") 0)
       (progn (print-err "[FAIL] run_os_net_ble_test: one or more BLE 5.x test suites failed") 1))))
