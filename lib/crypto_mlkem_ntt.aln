@@ -123,8 +123,9 @@
                        (fx+ (fx+ (fx* a10# b11#) (fx* a11# b10#)) (fx+ (fx* a20# b21#) (fx* a21# b20#)))))
             (r0# (mont-red (fx+ s00# (fx* (mont-red s11#) ,z))))
             (r1# (mont-red s01#))
-            ((,dst !i64-vec) (put ,dst (fx+ ,o ii#) r0#))
-            ((,dst !i64-vec) (put ,dst (fx+ (fx+ ,o ii#) 1) r1#)))
+            (io# (fxand (fx+ ,o ii#) 8191))
+            ((,dst !i64-vec) (put ,dst io# r0#))
+            ((,dst !i64-vec) (put ,dst (fx+ io# 1) r1#)))
        ,dst))
 
   ;; Fast k = 3 BaseCaseMultiply for row walk (as = 256, bo = 0): 6 register args, 2 pairs per iter (64 iters).
@@ -297,8 +298,8 @@
   ;; The coefficient-loop BaseCaseMultiply paths of basemul-acc-at.
   (def- bm-scalar ((dst !i64-vec) (o i64) (a i64-vec) (ao i64) (as i64) (b i64-vec) (bo i64) (k i64)) -> !i64-vec
     (cond
-      ((and (fx= k 3) (fx= bo 0) (fx= as 256)) (bm-k3-row dst o a ao b 0))
-      ((and (fx= k 3) (fx= bo 0) (fx= as 768)) (bm-k3-col dst o a ao b 0))
+      ((and (fx= k 3) (fx= bo 0) (fx= as 256) (fx>= o 0) (fx<= o 4096)) (bm-k3-row dst o a ao b 0))
+      ((and (fx= k 3) (fx= bo 0) (fx= as 768) (fx>= o 0) (fx<= o 4096)) (bm-k3-col dst o a ao b 0))
       ((fx= k 3) (bm-pairs-k3 dst o a ao as b bo 0))
       ((fx= k 4) (bm-pairs-k4 dst o a ao as b bo 0))
       ((fx= k 1) (bm-pairs-k1 dst o a ao b bo 0))
