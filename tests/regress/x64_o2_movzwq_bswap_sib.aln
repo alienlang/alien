@@ -42,6 +42,27 @@
 (def unbounded-swar16 ((x i64)) -> i64
   (fxor (fxshl (fxand x 255) 8) (fxshr x 8)))
 
+;; Shifted u8 value exceeding 16 bits (`200 << 9 = 102400`) across single-link blocks (bypassing known-bits):
+;; MUST NOT fold to `l.bswap` (`xa-air-bsw-ubound-p` must enforce `lim >= 255` on `i8` `l.zext`).
+(def shifted-u8-swar16 ((v &u8-vec) (k i64)) -> int
+  (let ((b0 (u8-vec-ref v 0)))
+    (if (fx< k 0) b0
+      (let ((b (u64 b0)))
+        (if (fx< k 1) b
+          (let ((x1 (u64* b 8)))
+            (if (fx< k 2) 2
+              (let ((x2 (u64* x1 8)))
+                (if (fx< k 3) 3
+                  (let ((x3 (u64* x2 8)))
+                    (if (fx< k 4) 4
+                      (let ((lo (u64-and x3 255)))
+                        (if (fx< k 5) 5
+                          (let ((lo8 (u64-shl lo 8)))
+                            (if (fx< k 6) 6
+                              (let ((hi (u64-shr x3 8)))
+                                (if (fx< k 7) 7
+                                  (u64-or lo8 hi))))))))))))))))))
+
 ;; Copy bytes of u8-vec `v[i..n)` into strbuf `sb`.
 (def- u8v-to-sb ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb) (u8v-to-sb v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
@@ -81,6 +102,7 @@
       (unbounded-swar32 (hide -305419896))
       (unbounded-swar16 (hide 8393268))
       (unbounded-swar16 (hide -4660))
+      (shifted-u8-swar16 (u8-vec-make 4 200) (hide 10))
       (try1 (lambda () (bytes-u16-at (hide s) 7)))
       (try1 (lambda () (bytes-u32be-at (hide s) 5)))
       (try1 (lambda () (u8-vec-u16-at (hide v4) -1))))))

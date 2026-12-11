@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,9 +28,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -4550,8 +4550,8 @@ def xa_air_opt_lv_st_fmm(name, win, exit):
 def xa_air_opt_lv_st_fn(name, body, back):
     return ("  (func " + name + " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n" + "      (jump (hdr d (i 0))))\n" + "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + body + "    (block st ()\n" + "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (xm f64) (l.fmul xa k))\n" + "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n" + "      (jump (lat dv)))\n" + "    (block lat ((mv val ((kind f64-vec))))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump " + back + "))\n" + "    (block done ()\n" + "      (ret dv)))\n")
 
-# Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
-# min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+# Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+# min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
 def xa_air_opt_lv_st_checks(m):
     return xa_air_opt_licm_st_fails(
         [
@@ -4582,8 +4582,93 @@ def xa_air_opt_lv_st_checks(m):
             xa_air_opt_licm_st_check(
                 al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_fcache", "v.min"), 1)),
                 "loop-vec-fmm-cache"
-            )
+            ),
+            xa_air_opt_licm_st_check(xa_air_opt_lv_st_sar_ovf_ok_p(), "loop-sar-u-ovf-kept"),
+            xa_air_opt_licm_st_check(xa_air_opt_lv_st_vsum_dom_ok_p(), "vsum-jump-dom-kept")
         ],
         None
     )
+
+# Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
+# local
+def xa_air_opt_lv_st_sar_ovf_ok_p():
+    s = "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"
+    m0 = tail(xa_air_parse_mod(head(xa_std_parse_lisp(s))))
+    f1 = xa_air_opt_loop_fn(head(xa_air_mod_funcs(m0)))
+    return al_bool(al_num_eq(xa_air_opt_loop_st_count(
+        xa_air_fn_blocks(f1),
+        0,
+        al_len(xa_air_fn_blocks(f1)),
+        sym("loop-header"),
+        0
+    ), 1))
+
+# Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs.
+# local
+def xa_air_opt_lv_st_vsum_dom_ok_p():
+    s = "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))"
+    m0 = tail(xa_air_parse_mod(head(xa_std_parse_lisp(s))))
+    f0 = head(xa_air_mod_funcs(m0))
+    f1 = xa_air_opt_licm_vsum_fn(f0)
+    m1 = xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_attrs(m0), xa_air_mod_data(m0), [f1])
+    return (head(xa_air_verify_mod(m1)) if al_eq(f1, f0) else None)
+
+# Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+# constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+def xa_air_opt_loop_idx_sar_u(i, iv, fx):
+    op = xa_air_opt_loop_def_op(i, fx)
+    as_ = xa_air_opt_loop_def_args(i, fx)
+    if (not al_num_eq(xa_list_len(as_), 2)):
+        return None
+    elif (al_equal(op, "l.sar") and al_equal(xa_air_opt_loop_imm(nth(1, as_)), 3)):
+        return xa_air_opt_loop_lin_sar_u(nth(0, as_), iv, fx)
+    elif (al_equal(op, "l.add") or al_equal(op, "l.sub")):
+        sub_p = al_equal(op, "l.sub")
+        a0 = nth(0, as_)
+        a1 = nth(1, as_)
+        k0 = xa_air_opt_loop_imm(a0)
+        k1 = xa_air_opt_loop_imm(a1)
+        sr = (cons(a0, ((0 - k1) if al_truthy(sub_p) else k1)) if (numberp(k1) and (k1 >= -1048576) and (k1 <= 1048576)) else (cons(a1, k0) if ((not al_truthy(sub_p)) and numberp(k0) and (k0 >= -1048576) and (k0 <= 1048576)) else None))
+        base = (None if (sr is None) else xa_air_opt_loop_idx_sar_u_base(head(sr), iv, fx))
+        if (base is None):
+            return None
+        else:
+            return [1, None, None, al_wrap((nth(3, base) + tail(sr)))]
+    else:
+        return None
+
+# Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil.
+# local
+def xa_air_opt_loop_idx_sar_u_base(a, iv, fx):
+    as_ = xa_air_opt_loop_def_args(a, fx)
+    if (al_equal(xa_air_opt_loop_def_op(a, fx), "l.sar") and
+        al_num_eq(xa_list_len(as_), 2) and
+        al_equal(xa_air_opt_loop_imm(nth(1, as_)), 3)):
+        return xa_air_opt_loop_lin_sar_u(nth(0, as_), iv, fx)
+    else:
+        return None
+
+# Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+# unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+def xa_air_opt_loop_lin_sar_u(x, iv, fx):
+    op = xa_air_opt_loop_def_op(x, fx)
+    as_ = xa_air_opt_loop_def_args(x, fx)
+    sub_p = al_equal(op, "l.sub")
+    if (not ((al_equal(op, "l.add") or al_truthy(sub_p)) and al_num_eq(xa_list_len(as_), 2))):
+        return None
+    else:
+        a0 = nth(0, as_)
+        a1 = nth(1, as_)
+        k0 = xa_air_opt_loop_imm(a0)
+        k1 = xa_air_opt_loop_imm(a1)
+        pn = iv[1]
+        k = (((0 - k1) if al_truthy(sub_p) else k1) if (numberp(k1) and al_truthy(xa_air_opt_loop_x_p(a0, pn, True, fx))) else (k0 if ((not al_truthy(sub_p)) and numberp(k0) and al_truthy(xa_air_opt_loop_x_p(a1, pn, True, fx))) else None))
+        if (numberp(k) and al_num_eq((k & 7), 0)):
+            q = (k >> 3)
+            if ((q >= -1048576) and (q <= 1048576)):
+                return [1, None, None, q]
+            else:
+                return None
+        else:
+            return None
 

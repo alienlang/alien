@@ -2229,13 +2229,19 @@
   (xa-air-mk-term (xa-air-term-op tm)
     (xa-air-vsum-retarget-ops (xa-air-term-args tm) old-nm new-nm nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))
 
-;; Operand list helper for `xa-air-vsum-retarget-term`.
+;; Operand list helper for `xa-air-vsum-retarget-term` (retargets both direct `blk-ref` and `sw-arm` targets).
 (def- xa-air-vsum-retarget-ops (ops old-nm new-nm acc)
   (if (null ops)
     (reverse acc)
-    (let ((o (car ops)))
-      (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm
-        (cons (if (and (pairp o) (eq (car o) 'blk-ref) (equal (nth 1 o) old-nm)) (list 'blk-ref new-nm nil) o) acc)))))
+    (let* ((o (car ops))
+           (o2 (cond
+                 ((and (pairp o) (eq (car o) 'blk-ref) (equal (nth 1 o) old-nm))
+                  (list 'blk-ref new-nm nil))
+                 ((and (pairp o) (eq (car o) 'sw-arm) (pairp (nth 2 o))
+                       (eq (car (nth 2 o)) 'blk-ref) (equal (nth 1 (nth 2 o)) old-nm))
+                  (list 'sw-arm (nth 1 o) (list 'blk-ref new-nm nil)))
+                 (t o))))
+      (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm (cons o2 acc)))))
 
 ;; Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
 (def- xa-air-vsum-try-loop (fn h hm preds-m rn rpo idom blocks blkidx valtbl)
@@ -2266,7 +2272,11 @@
              (bblk (vec-ref blocks bid)) (bis (xa-air-blk-insts bblk))
              (ps (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0
                    (xa-air-opt-licm-edge-args (get hm h) blocks hnm nil) pre-args entry-p pre blocks blkidx preds-m idom valtbl (map)))
-             (vidx (if (and (or (equal eop "ret") (equal eop "jump")) (fx<= (vec-len (xa-air-blk-insts eblk)) 4)
+             (exit-ok (or (equal eop "ret")
+                          (and (equal eop "jump")
+                               (fx= (map-len (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (put body eid t)
+                                               (xa-air-opt-loop-defs (list h eid) blocks (map)) (map))) 0))))
+             (vidx (if (and exit-ok (fx<= (vec-len (xa-air-blk-insts eblk)) 4)
                             (xa-air-vsum-pure-insts-p (xa-air-blk-insts eblk) 0 (vec-len (xa-air-blk-insts eblk))))
                      (xa-air-vsum-find-idx bis 0 (vec-len bis) ps body entry-p pre blocks blkidx preds-m idom valtbl) -1)))
         (if (fx< vidx 0)
