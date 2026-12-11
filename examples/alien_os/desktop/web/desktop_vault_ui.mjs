@@ -150,9 +150,11 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const bAll = el('button', 'ak-btn ak-btn-teal', 'Run All v2');
       bAll.type = 'button'; bAll.id = 'ak-btn-v2-all';
       trustedClick(bAll, async () => {
-        await vault.runV2Lab('rk1');
-        await vault.runV2Lab('hw_uv1');
-        await vault.runV2Lab('sync_relay');
+        for (const dk of ['rk1', 'hw_uv1', 'sync_relay']) {
+          if (vault.locked) break;
+          const res = await vault.runV2Lab(dk);
+          if (!res || !res.ok || vault.locked) break;
+        }
       });
       bRow.appendChild(bAll);
       hdrCard.appendChild(bRow);
@@ -169,7 +171,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       if (r2) {
         const c2 = el('div', 'ak-entry');
         c2.appendChild(el('div', 'ak-entry-top', '2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey'));
-        c2.appendChild(el('div', 'ak-muted', `HW sign_count=${r2.hw_sc_after} | AOSVLT2=${r2.aosvlt2_bytes} B (header_tag=${r2.header_tag_verified}) | Passkey flags=0x0${r2.passkey_flags} (UP=1|UV=1) | sc=${r2.passkey_sign_count} | UV copy replay blocked=${r2.uv_copy_replay_blocked}`));
+        c2.appendChild(el('div', 'ak-muted', `HW sign_count=${r2.hw_sc_after} | AOSVLT2=${r2.aosvlt2_bytes} B (header_tag=${r2.header_tag_verified}) | Passkey flags=0x${Number(r2.passkey_flags).toString(16).padStart(2, '0')} (UP=1|UV=1) | sc=${r2.passkey_sign_count} | UV copy replay blocked=${r2.uv_copy_replay_blocked}`));
         sec.appendChild(c2);
       }
       const r3 = vault.v2Results.sync_relay;

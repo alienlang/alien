@@ -164,6 +164,8 @@ static int gif_dec_lzw(GifDecoder *dec, uint8_t *out, size_t expected) {
     uint16_t prefix[4096];
     uint8_t suffix[4096];
     uint8_t stack[4096];
+    memset(prefix, 0, sizeof(prefix));
+    memset(suffix, 0, sizeof(suffix));
 
     const int clear_code = 1 << min_code;
     const int eoi_code = clear_code + 1;
@@ -252,8 +254,8 @@ static int gif_dec_next_frame(GifDecoder *dec) {
             if (label == 0xF9) {
                 if (dec->pos >= dec->size) return -1;
                 uint8_t bsz = dec->data[dec->pos++];
-                if (bsz == 0 || (size_t)bsz > dec->size - dec->pos) return -1;
-                if (bsz == 4) {
+                if (bsz != 4 || (size_t)bsz > dec->size - dec->pos) return -1;
+                {
                     uint8_t g_packed = dec->data[dec->pos];
                     gce_disposal = (g_packed >> 2) & 7;
                     gce_has_trans = g_packed & 1;
@@ -581,6 +583,10 @@ static int build_unified_palette(const ColorHist *h, uint8_t pal[256 * 3], int *
         }
     }
     memset(pal, 0, 256 * 3);
+    if (n <= 0) {
+        free(entries);
+        return -1;
+    }
     if (n <= 255) {
         for (int i = 0; i < n; ++i) {
             pal[i * 3 + 0] = entries[i].r;
@@ -712,7 +718,7 @@ static void draw_divider(Image *canvas, int y, int gap) {
         /* Crisp horizontal line break between stacked platform GIFs */
         fill_rect(canvas, 0, y, canvas->w, gap, 0x0B1120);
         int mid = y + gap / 2;
-        fill_rect(canvas, 24, mid - 1, canvas->w - 48, 2, 0x475569);
+        if (canvas->w > 48) fill_rect(canvas, 24, mid - 1, canvas->w - 48, 2, 0x475569);
     } else if (gap >= 4) {
         fill_rect(canvas, 0, y, canvas->w, 1, 0x0B1120);
         fill_rect(canvas, 0, y + 1, canvas->w, gap - 2, 0x334155);
@@ -986,6 +992,7 @@ static int run_combine_stack(const char *top_path, const char *bot_path, const c
 
     int64_t out_frames = 0;
     int64_t out_total_cs = 0;
+    int err_dec = 0;
     for (int64_t t_cs = 0; t_cs < total_cs; ) {
         int64_t rem = total_cs - t_cs;
         int64_t delay64 = (dt_cs <= rem) ? dt_cs : rem;
@@ -996,13 +1003,16 @@ static int run_combine_stack(const char *top_path, const char *bot_path, const c
         while (!top_done && (top_want_final || top_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&top);
             if (r == 1) top_end_cs += (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
+            else if (r < 0) { err_dec = 1; top_done = 1; break; }
             else { top_done = 1; break; }
         }
         while (!bot_done && (bot_want_final || bot_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&bot);
             if (r == 1) bot_end_cs += (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
+            else if (r < 0) { err_dec = 1; bot_done = 1; break; }
             else { bot_done = 1; break; }
         }
+        if (err_dec) break;
 
         blit_area(&canvas, top.canvas, top.w, top.h, 0, 0, out_w, top_h);
         draw_divider(&canvas, top_h, gap);
@@ -1023,7 +1033,7 @@ static int run_combine_stack(const char *top_path, const char *bot_path, const c
     gif_write_comment(f, comment);
     fputc(0x3B, f);
     long out_bytes = ftell(f);
-    int err = ferror(f);
+    int err = ferror(f) || err_dec;
     if (fclose(f) != 0) err = 1;
 
     free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);

@@ -65,7 +65,7 @@ await test('1. Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm & pr
   const akGz = zlib.gzipSync(akBytes, { level: 9 }).length;
   assert.ok(akGz <= 32768, `alien_key.wasm gz9 ${akGz} > 32768 (32 KiB)`);
 
-  for (const asset of ['desktop_vault_bridge.mjs', 'desktop_vault_worker.mjs']) {
+  for (const asset of ['desktop_vault_bridge.mjs', 'desktop_vault_runtime.mjs', 'desktop_vault_ui.mjs', 'desktop_vault_worker.mjs']) {
     const src = fs.readFileSync(path.join(DIST_DIR, asset), 'utf8').replace(/\/\/.*$/gm, '');
     assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `forbidden HTML sink in ${asset}`);
     assert.ok(!/\b(eval|new\s+Function)\s*\(/.test(src), `forbidden eval/Function in ${asset}`);
@@ -303,6 +303,63 @@ await test('7. Lazy 0-import vaultd_v2.wasm (<= 256 KiB gz9, 0 cold fetch, tampe
   let badErr = '';
   try { await vBad.ensureV2Loaded(); } catch (e) { badErr = String(e.message || e); }
   assert.ok(badErr.includes('SHA-256 mismatch'), `expected SHA-256 tamper rejection, got: ${badErr}`);
+});
+
+// 8. Adversarial v2 Lab races: single-flight ensureV2Loaded, unknown demoKind before fetch, lock-fence mid-fetch & worker wipe.
+await test('8. Adversarial v2 Lab hardening (single-flight fetch, unknown demoKind pre-fetch reject, lock-fence race)', async () => {
+  const v2Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm'));
+  const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
+
+  // 8a. Concurrent ensureV2Loaded() MUST single-flight to exactly 1 fetch.
+  let concFetches = 0;
+  let releaseFetch = null;
+  const vConc = new AlienVaultBridge({
+    manifest,
+    fetchFn: async () => {
+      concFetches++;
+      await new Promise((r) => { releaseFetch = r; });
+      return { ok: true, status: 200, arrayBuffer: async () => v2Buf.buffer.slice(v2Buf.byteOffset, v2Buf.byteOffset + v2Buf.byteLength) };
+    },
+    bootId: 9,
+  });
+  const pA = vConc.ensureV2Loaded();
+  const pB = vConc.ensureV2Loaded();
+  await new Promise((r) => setTimeout(r, 10));
+  releaseFetch();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(concFetches, 1, `concurrent ensureV2Loaded fetched ${concFetches} times (expected 1)`);
+  assert.equal(resA.cid, resB.cid);
+
+  // 8b. Invalid demoKind MUST reject before fetching vaultd_v2.wasm.
+  let raceFetches = 0;
+  let releaseV2 = null;
+  const fetchRace = async (url) => {
+    if (url.includes('vaultd_v2.wasm')) {
+      raceFetches++;
+      await new Promise((r) => { releaseV2 = r; });
+      return { ok: true, status: 200, arrayBuffer: async () => v2Buf.buffer.slice(v2Buf.byteOffset, v2Buf.byteOffset + v2Buf.byteLength) };
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => v1Buf.buffer.slice(v1Buf.byteOffset, v1Buf.byteOffset + v1Buf.byteLength) };
+  };
+  const vRace = new AlienVaultBridge({ manifest, fetchFn: fetchRace, bootId: 10 });
+  const u10 = await vRace.unlockVault('AlienKey-Demo-2026!', { freshDemo: true, prodKdf: false });
+  assert.equal(u10.ok, true);
+  const badKind = await vRace.runV2Lab('__proto__');
+  assert.equal(badKind.ok, false);
+  assert.ok(String(badKind.error).includes('ERR_NOSYS'));
+  assert.equal(raceFetches, 0, 'invalid demoKind must NOT trigger vaultd_v2.wasm fetch');
+
+  // 8c. Lock fence firing while ensureV2Loaded() is awaiting MUST abort runV2Lab without populating v2Results!
+  const pRun = vRace.runV2Lab('rk1');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(raceFetches, 1);
+  await vRace.onLockFence();
+  releaseV2();
+  const rCancelled = await pRun;
+  assert.equal(rCancelled.ok, false, 'runV2Lab must fail closed when lock fence fires mid-fetch');
+  assert.ok(String(rCancelled.error).includes('ERR_REVOKED'), `expected ERR_REVOKED, got ${rCancelled.error}`);
+  assert.equal(vRace.locked, true);
+  assert.equal(vRace.v2Results.rk1, null, 'locked vault must not retain v2Results after lock fence');
 });
 
 console.log(`[PASS] desktop_vault_e2e_test: ${passed}/${passed} checks passed`);

@@ -145,26 +145,46 @@ export function createInProcVaultExec(wasmModule) {
 }
 
 export function runInProcV2Lab(v2WasmModule, demoKind, seedHex) {
-  const inst = new WebAssembly.Instance(v2WasmModule, {});
-  const ex = inst.exports;
-  if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
   const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
     : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
       : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
-  if (!fnName || typeof ex[fnName] !== 'function') {
+  if (!fnName) {
     return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
   }
-  const sb = TE.encode(seedHex);
-  const sp = Number(ex.alien_wasm_alloc(sb.length || 1));
-  const op2 = Number(ex.alien_wasm_alloc(32768));
+  let ex = null;
+  let sb = null;
+  let sp = 0;
+  let op2 = 0;
   try {
-    new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
+    const inst = new WebAssembly.Instance(v2WasmModule, {});
+    ex = inst.exports;
+    if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
+    if (typeof ex[fnName] !== 'function' || typeof ex.alien_wasm_alloc !== 'function' ||
+        typeof ex.alien_wasm_free !== 'function' || !ex.memory) {
+      return { ok: false, error: `ERR_CORRUPT: vaultd_v2.wasm missing required export ${fnName}` };
+    }
+    sb = TE.encode(seedHex);
+    sp = Number(ex.alien_wasm_alloc(sb.length || 1));
+    op2 = Number(ex.alien_wasm_alloc(32768));
+    if (sp <= 0 || op2 <= 0) {
+      return { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
+    }
+    if (sb.length > 0) new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
     const n2 = Number(ex[fnName](sp, BigInt(sb.length), op2, 32768n));
-    return n2 >= 0
+    return (n2 >= 0 && n2 <= 32768)
       ? JSON.parse(TD.decode(new Uint8Array(ex.memory.buffer, op2, n2).slice()))
       : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+  } catch (err) {
+    return { ok: false, error: `ERR_TRAP: ${String(err?.message || err)}` };
   } finally {
-    try { new Uint8Array(ex.memory.buffer, sp, sb.length).fill(0); ex.alien_wasm_free(sp); } catch (_) {}
-    try { new Uint8Array(ex.memory.buffer, op2, 32768).fill(0); ex.alien_wasm_free(op2); } catch (_) {}
+    if (sb) sb.fill(0);
+    if (ex && ex.memory) {
+      try { if (sp > 0 && sb) new Uint8Array(ex.memory.buffer, sp, sb.length).fill(0); } catch (_) {}
+      try { if (sp > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(sp); } catch (_) {}
+      try { if (op2 > 0) new Uint8Array(ex.memory.buffer, op2, 32768).fill(0); } catch (_) {}
+      try { if (op2 > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(op2); } catch (_) {}
+      try { if (typeof ex.alien_wasm_reset === 'function') ex.alien_wasm_reset(); } catch (_) {}
+      try { new Uint8Array(ex.memory.buffer).fill(0); } catch (_) {}
+    }
   }
 }
