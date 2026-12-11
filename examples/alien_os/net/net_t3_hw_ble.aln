@@ -34,10 +34,12 @@
          ((sb !strbuf) (strbuf-push-byte! sb 16)))
     (strbuf-to-str sb)))
 
-;; Build a valid WlConsentReservation bound to (boot-id, radio-id) expiring at exp-ms.
+;; Build a valid WlConsentReservation bound to (boot-id, radio-id) and WL-CONSENT-BLE-PAIR target digest.
 (def- mk-consent ((boot-id i64) (radio-id i64) (exp-ms i64)) -> wlabi/WlConsentReservation
-  (wlabi/make-wlconsentreservation
-    boot-id (wlabi/DOM-BLED) 1 1 radio-id 1 1 2 exp-ms (mk-bytes 32 199 (strbuf-new 32))))
+  (let ((dig (lesc/ble-lesc-consent-target-digest
+               boot-id radio-id 1 1 2 1 1 (mk-bytes 6 34 (strbuf-new 6)) 123456)))
+    (wlabi/make-wlconsentreservation
+      boot-id (wlabi/DOM-BLED) 1 (lesc/BLE-CONSENT-ACTION-PAIR) radio-id 1 1 2 exp-ms dig)))
 
 ;; Drive broker-owned BLE 5.x LESC Numeric Comparison pairing from phase 0 to phase 7 (ltk-ready = t).
 (def- run-broker-lesc ((r bled/BledRadioState)) -> (res/Result bled/BledRadioState str)
