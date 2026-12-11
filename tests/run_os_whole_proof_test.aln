@@ -35,9 +35,10 @@
         "os-wc-vault-blind-lease-ok" "os-wc-vault-blind-commit-ok" "os-wc-vault-ui-reveal-ok" "os-wc-vault-os-cred-ok"
         "os-wc-v2-ext-coherent-p" "os-wc-v2-ext-epoch-revokes-p"))
 
-;; The alien-lean --roots argument.
+;; The alien-lean --roots argument (34 composed roots + 2 os_ui_access helper roots matching run_verify.aln).
 (def- roots-arg () -> str
-  (string-join (prefix-all "os_whole_access/" (roots) nil) ","))
+  (cat (string-join (prefix-all "os_whole_access/" (roots) nil) ",")
+       ",os_ui_access/os-ui-lease-ok,os_ui_access/os-ui-layer-allowed-core"))
 
 ;; Prefix every string.
 (def- prefix-all ((pre str) (xs (list str)) (acc (list str))) -> (list str)
@@ -191,11 +192,12 @@
 (def- verify-jobs ((root str) (lean-bin str) (tdir str) (ms (list str)) (acc (list str))) -> (list str)
   (if (null ms)
     (reverse acc)
-    (let ((m (car ms)))
+    (let* ((m (car ms))
+           (sub (if (equal m "OsWholeSystemSafetyV2") "bench/verify/whole_v2/" "bench/verify/os/")))
       (verify-jobs root lean-bin tdir (cdr ms)
                    (cons (cat "( VERIFY_STEP_TIMEOUT=3600 " (q (sh/path-join root "build/alien-run")) " --lib-dir "
                               (q (sh/path-join root "lib")) " " (q (sh/path-join root "bench/verify/run_verify.aln"))
-                              " --verify-acr-file " (q (sh/path-join root (cat "bench/verify/os/" m ".lean"))) " --lean "
+                              " --verify-acr-file " (q (sh/path-join root (cat sub m ".lean"))) " --lean "
                               (q lean-bin) " > " (q (sh/path-join tdir (cat m ".out"))) " 2>&1; echo $? > "
                               (q (sh/path-join tdir (cat m ".rc"))) " )")
                          acc)))))
@@ -242,7 +244,8 @@
             (cat ex "9 2 8 9 = true") "(8 : Int) = 7")
       (list "drop (fx= tk-child-ref cap-slot-id) from Root 5" "(fx= tk-child-ref cap-slot-id)" "t" "W1f_consent_export_bound"
             (cat ex "10 2 7 9 = true") "(10 : Int) = 9")
-      (list "drop (fx= launch-gen caller-gen) from Root 6" "(fx= launch-gen caller-gen)" "t" "W3b_stale_stamp_denied" "Not ((3 : Int) = 2)"
+      (list "drop (fx= launch-gen caller-gen) from Root 6" "(fx= launch-boot live-boot) (fx= launch-gen caller-gen)"
+            "(fx= launch-boot live-boot) t" "W3b_stale_stamp_denied" "Not ((3 : Int) = 2)"
             "os_whole_access_os_wc_coherent_p_typed 7 6 3 7 7 2 9 6 3 5 1 9 5 1 7 6 3 2 1 7 2 1 7 6 3 4 1 7 4 1 0 0 0 0 0 7 1 1 = false")
       (list "same-boot gen' >= gen replaced by t in Root 7" "(or (fx> boot2 boot) (fx>= gen2 gen))" "(or (fx> boot2 boot) t)"
             "W3c_no_resurrection"

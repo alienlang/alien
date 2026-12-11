@@ -472,6 +472,145 @@
 (def- expected-hardening-symbols () -> (list str)
   (list "__el1_stacks_base" "a64_el1_fatal_fault" "a64_el1_psci_system_off" "a64_el1_wfe_halt"))
 
+;; Encodes a 64-bit little-endian integer as 8 bytes for mutating ELF test fixtures.
+(def- enc-u64-le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))
+       (bytes-byte (fxand (fxshr v 32) 255)) (bytes-byte (fxand (fxshr v 40) 255))
+       (bytes-byte (fxand (fxshr v 48) 255)) (bytes-byte (fxand (fxshr v 56) 255))))
+
+;; Replaces 8 bytes at off in byte string b with little-endian u64 value v.
+(def- patch-u64-at ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off) (enc-u64-le v) (sub b (fx+ off 8) (len b))))
+
+;; Finds the file offset of the first section header matching sh-type want (or -1).
+(def- find-shdr-off-by-type ((b str) (shoff i64) (shent i64) (shnum i64) (want i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let ((off (fx+ shoff (fx* i shent))))
+      (if (fx= (rd-u32 b (fx+ off 4)) want) off
+        (find-shdr-off-by-type b shoff shent shnum want (fx+ i 1))))))
+
+;; Finds the file offset of the first SHF_ALLOC non-empty section header (or -1).
+(def- find-alloc-shdr-off ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let ((off (fx+ shoff (fx* i shent))))
+      (if (and (not (fx= (fxand (rd-i64 b (fx+ off 8)) 2) 0)) (fx> (rd-i64 b (fx+ off 32)) 0)) off
+        (find-alloc-shdr-off b shoff shent shnum (fx+ i 1))))))
+
+;; Runs a64_elf_linker.aln expecting clean rejection (rc != 0, no output file, expected stderr needle, no LispError).
+(def- expect-linker-reject ((mode str) (out str) (objs (list str)) (needle str) (tag str)) -> i64 (!fs-ro !io !exec)
+  (let* ((argv (append (list "./build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                             "--mode" mode "-o" out) objs))
+         (rl (sh/exec-timeout 15 nil argv ""))
+         (err (at rl 2)))
+    (if (or (fx= (at rl 0) 0) (sh/exists-p out)
+            (fx>= (string-find err "LispError" 0) 0)
+            (fx< (string-find err needle 0) 0))
+      (progn (print-err (cat "FAIL a64_elf_linker " tag ": rc=" (str (at rl 0)) " err=" err)) 1)
+      0)))
+
+;; Links an object defining __el1_stacks_base (a .data definition or a .comm COMMON) with --mode el1: the
+;; linker-defined layout value must win
+;; (__el1_stack_top - __el1_stacks_base = 64 KiB, as linker_a64.ld + ld.lld give), never the object .data address.
+(def- check-el1-layout-wins ((elf str) (obj str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((rl (sh/exec-timeout 30 nil (list "./build/alien-run" "--lib-dir" "lib"
+                                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                                          "--mode" "el1" "-o" elf obj) ""))
+         (es (if (fx= (at rl 0) 0) (elf-parse-all-syms (read-file elf)) (map)))
+         (ok (and (has es "__el1_stacks_base") (has es "__el1_stack_top")
+                  (fx= (fx- (nth 3 (get es "__el1_stack_top")) (nth 3 (get es "__el1_stacks_base"))) 65536))))
+    (if ok 0
+      (progn (print-err (cat "FAIL a64_elf_linker EL1 layout symbol override: link=" (str (at rl 0)) " err=" (at rl 2))) 1))))
+
+;; Verifies a64_elf_linker.aln strong-over-weak & strong-over-COMMON symbol resolution (live qemu-aarch64)
+;; plus fail-closed rejection of SHT_SYMTAB sh_entsize=0, OOB SHT_RELA r_offset, non-pow2 sh_addralign,
+;; and non-executable _start entry symbols.
+(def- check-linker-hardening ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((c0 (cat work "/lnk_w0.c"))
+         (o0 (cat work "/lnk_w0.o"))
+         (c1 (cat work "/lnk_w1.c"))
+         (o1 (cat work "/lnk_w1.o"))
+         (sbad (cat work "/lnk_badent.S"))
+         (obad (cat work "/lnk_badent.o"))
+         (welf (cat work "/lnk_weak_common.elf"))
+         (sel1 (cat work "/lnk_el1sym.S"))
+         (oel1 (cat work "/lnk_el1sym.o"))
+         (sel1c (cat work "/lnk_el1com.S"))
+         (oel1c (cat work "/lnk_el1com.o"))
+         (cc-base (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a" "-ffreestanding"
+                        "-mgeneral-regs-only" "-O2" "-fno-pic" "-fcommon" "-fno-builtin"
+                        "-fno-asynchronous-unwind-tables" "-fno-unwind-tables")))
+    (write-file c0 "int target_fn(void) { return 77; }\nint shared_var = 123;\n__attribute__((weak)) int wc_var = 5;\n")
+    (write-file c1
+      (cat "__attribute__((weak, noinline)) int target_fn(void) { return 99; }\n"
+           "int shared_var;\nint wc_var;\n"
+           "__attribute__((section(\".text.start\"))) void _start(void) {\n"
+           "  int r = target_fn() + shared_var + wc_var;\n"
+           "  register unsigned long x0 __asm__(\"x0\") = (unsigned long)(r == 200 ? 0 : r);\n"
+           "  register unsigned long x8 __asm__(\"x8\") = 94UL;\n"
+           "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+           "  for (;;) {}\n}\n"))
+    (write-file sbad ".text\n  nop\n.data\n.globl _start\n_start:\n  .quad 0\n")
+    (write-file sel1 (cat ".section .text.boot,\"ax\"\n.globl _start\n_start:\n  adrp x9, __el1_stacks_base\n"
+                          "  add x9, x9, :lo12:__el1_stacks_base\n  b .\n.data\n.globl __el1_stacks_base\n"
+                          ".balign 16\n__el1_stacks_base:\n  .quad 0\n"))
+    (write-file sel1c (cat ".section .text.boot,\"ax\"\n.globl _start\n_start:\n  adrp x9, __el1_stacks_base\n"
+                           "  add x9, x9, :lo12:__el1_stacks_base\n  b .\n.comm __el1_stacks_base, 8, 8\n"))
+    (let* ((r0 (sh/exec-timeout 30 nil (append cc-base (list "-c" c0 "-o" o0)) ""))
+           (r1 (sh/exec-timeout 30 nil (append cc-base (list "-c" c1 "-o" o1)) ""))
+           (rb (sh/exec-timeout 30 nil (list clang "--target=aarch64-unknown-none-elf" "-c" sbad "-o" obad) ""))
+           (re (sh/exec-timeout 30 nil (list clang "--target=aarch64-unknown-none-elf" "-c" sel1 "-o" oel1) ""))
+           (rc (sh/exec-timeout 30 nil (list clang "--target=aarch64-unknown-none-elf" "-c" sel1c "-o" oel1c) "")))
+      (if (or (not (fx= (at r0 0) 0)) (not (fx= (at r1 0) 0)) (not (fx= (at rb 0) 0)) (not (fx= (at re 0) 0))
+              (not (fx= (at rc 0) 0)))
+        (progn (print-err "FAIL a64_elf_linker hardening fixture compile failed") 1)
+        (let* ((rl (sh/exec-timeout 30 nil
+                     (list "./build/alien-run" "--lib-dir" "lib"
+                           "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                           "--mode" "el0" "-o" welf o0 o1) ""))
+               (q (find-qemu-user))
+               (q-rc
+                 (cond
+                   ((and (fx= (at rl 0) 0) (not (null q)))
+                    (progn
+                      (sh/exec-timeout 10 nil (list "chmod" "+x" welf) "")
+                      (at (sh/exec-timeout 30 nil (list (car q) welf) "") 0)))
+                   ((fx= (at rl 0) 0) 0)
+                   (t 1))))
+          (if (or (not (fx= (at rl 0) 0)) (not (fx= q-rc 0)))
+            (progn (print-err (cat "FAIL a64_elf_linker weak/COMMON override: link=" (str (at rl 0))
+                                   " qemu_rc=" (str q-rc) " err=" (at rl 2))) 1)
+            (let* ((b1 (read-file o1))
+                   (shoff (rd-i64 b1 40)) (shent (rd-u16 b1 58)) (shnum (rd-u16 b1 60))
+                   (sym-sh (find-shdr-off-by-type b1 shoff shent shnum 2 0))
+                   (rel-sh (find-shdr-off-by-type b1 shoff shent shnum 4 0))
+                   (alc-sh (find-alloc-shdr-off b1 shoff shent shnum 0))
+                   (rel-off (if (fx>= rel-sh 0) (rd-i64 b1 (fx+ rel-sh 24)) -1))
+                   (p-ent0 (cat work "/lnk_bad_syment0.o"))
+                   (p-roob (cat work "/lnk_bad_reloob.o"))
+                   (p-al3 (cat work "/lnk_bad_align3.o")))
+              (if (or (fx< sym-sh 0) (fx< rel-sh 0) (fx< alc-sh 0) (fx< rel-off 0))
+                (progn (print-err "FAIL a64_elf_linker hardening fixture missing symtab/rela/alloc") 1)
+                (progn
+                  (write-file p-ent0 (patch-u64-at b1 (fx+ sym-sh 56) 0))
+                  (write-file p-roob (patch-u64-at b1 rel-off 65536))
+                  (write-file p-al3 (patch-u64-at b1 (fx+ alc-sh 48) 3))
+                  (if (and (fx= (expect-linker-reject "el0" (cat work "/out_ent0.elf") (list p-ent0)
+                                  "invalid SHT_SYMTAB sh_entsize=0" "syment0") 0)
+                           (fx= (expect-linker-reject "el0" (cat work "/out_roob.elf") (list o0 p-roob)
+                                  "relocation offset out of section bounds" "rela-oob") 0)
+                           (fx= (expect-linker-reject "el0" (cat work "/out_al3.elf") (list o0 p-al3)
+                                  "non-power-of-two sh_addralign=3" "align3") 0)
+                           (fx= (expect-linker-reject "el0" (cat work "/out_badent.elf") (list obad)
+                                  "entry symbol _start outside executable .text" "bad-entry") 0)
+                           (fx= (check-el1-layout-wins (cat work "/lnk_el1sym.elf") oel1) 0)
+                           (fx= (check-el1-layout-wins (cat work "/lnk_el1com.elf") oel1c) 0))
+                    (progn
+                      (print "PASS a64_elf_linker.aln hardening: strong>weak, strong>COMMON & COMMON>weak (qemu-aarch64 rc=0), EL1 layout symbols beat object defs & COMMONs, syment=0/rela-oob/align=3/non-exec-_start rejected")
+                      0)
+                    1))))))))))
+
 ;; Verifies a64_elf_linker.aln rejects out-of-range R_AARCH64_PREL32 (type 261) instead of truncating.
 (def- check-linker-prel32-range ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((src (cat work "/neg_prel32.S"))
@@ -494,7 +633,7 @@
               1)
             (progn
               (print "PASS L2 a64_elf_linker.aln: out-of-range R_AARCH64_PREL32 rejected cleanly")
-              0)))))))
+              (check-linker-hardening clang work))))))))
 
 ;; Links ONE real ZERO-STUB combined unified_a64_full.elf combining entry/mmu/gicv3/virtio_mmio/kernel
 ;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o + REAL mldsa65-leaf.a64.o using ld.lld/GNU ld
