@@ -145,10 +145,6 @@
             ((fx> (fx* (length ta) (length tb)) (x/caslimits-max-terms lim)) (x/e-bad "cas: limit: expansion has too many terms"))
             (t (x/mk-add lim (cross lim ta tb nil))))))
 
-  ;; Folds mul-expanded over the factors.
-  (def- mul-all ((lim x/CasLimits) (fs (list x/Expr)) (acc x/Expr)) -> x/Expr
-    (if (or (null fs) (x/bad-p acc)) acc (mul-all lim (cdr fs) (mul-expanded lim acc (expand-node lim (car fs))))))
-
   ;; C(n + k - 1, k - 1), stopping once it exceeds cap.
   (def- multinomial-count ((n int) (k int) (cap int)) -> int (mc-loop n k 1 1 cap))
 
@@ -191,22 +187,51 @@
             ((fx= k 2) (binomial lim (car ts) (car (cdr ts)) n 0 1 nil))
             (t (pow-repeat lim s (- n 1) s)))))
 
-  ;; The expansion of one node.
-  (def- expand-node ((lim x/CasLimits) (e x/Expr)) -> x/Expr
-    (match e
-      ((x/EAdd ts _n _d) (x/mk-add lim (map-expand lim ts nil)))
-      ((x/EMul fs _n _d) (mul-all lim fs (x/e-one)))
-      ((x/EPow b ex _n _d)
-       (let ((b2 (expand-node lim b)))
-         (if (and (x/int-value-p ex) (> (q/rat-num (x/rat-of ex)) 1) (match b2 ((x/EAdd _t _n2 _d2) t) (_ nil)))
-           (expand-power lim b2 (q/rat-num (x/rat-of ex)))
-           (x/mk-pow lim b2 (expand-node lim ex)))))
-      ((x/EFun f a _n _d) (x/mk-fun lim f (expand-node lim a)))
-      (_ e)))
+  ;; Explicit continuation frames for O(1)-call-stack expansion.
+  (data ExpK
+    (EKAdd (rest (list x/Expr)) (acc (list x/Expr)))
+    (EKMul (rest (list x/Expr)) (acc x/Expr))
+    (EKPowL (ex x/Expr))
+    (EKPowR (b2 x/Expr))
+    (EKFun (f str)))
 
-  ;; expand-node over a list.
-  (def- map-expand ((lim x/CasLimits) (xs (list x/Expr)) (acc (list x/Expr))) -> (list x/Expr)
-    (if (null xs) acc (map-expand lim (cdr xs) (cons (expand-node lim (car xs)) acc))))
+  ;; Self-tail-recursive expansion machine: mode 0=descend into cur, mode 1=return cur to ks.
+  (def- expand-loop ((lim x/CasLimits) (mode i64) (cur x/Expr) (ks (list ExpK))) -> x/Expr
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((x/EAdd ts _n _d)
+          (if (null ts) (expand-loop lim 1 (x/mk-add lim nil) ks)
+            (expand-loop lim 0 (car ts) (cons (EKAdd (cdr ts) nil) ks))))
+         ((x/EMul fs _n _d)
+          (if (null fs) (expand-loop lim 1 (x/e-one) ks)
+            (expand-loop lim 0 (car fs) (cons (EKMul (cdr fs) (x/e-one)) ks))))
+         ((x/EPow b ex _n _d) (expand-loop lim 0 b (cons (EKPowL ex) ks)))
+         ((x/EFun f a _n _d) (expand-loop lim 0 a (cons (EKFun f) ks)))
+         (_ (expand-loop lim 1 cur ks))))
+      ((x/bad-p cur) cur)
+      ((null ks) cur)
+      (t
+       (let ((k (car ks)) (rest (cdr ks)))
+         (match k
+           ((EKAdd ts acc)
+            (let ((acc2 (cons cur acc)))
+              (if (null ts) (expand-loop lim 1 (x/mk-add lim acc2) rest)
+                (expand-loop lim 0 (car ts) (cons (EKAdd (cdr ts) acc2) rest)))))
+           ((EKMul fs acc)
+            (let ((acc2 (mul-expanded lim acc cur)))
+              (cond ((x/bad-p acc2) acc2)
+                    ((null fs) (expand-loop lim 1 acc2 rest))
+                    (t (expand-loop lim 0 (car fs) (cons (EKMul (cdr fs) acc2) rest))))))
+           ((EKPowL ex)
+            (if (and (x/int-value-p ex) (> (q/rat-num (x/rat-of ex)) 1) (match cur ((x/EAdd _t _n2 _d2) t) (_ nil)))
+              (expand-loop lim 1 (expand-power lim cur (q/rat-num (x/rat-of ex))) rest)
+              (expand-loop lim 0 ex (cons (EKPowR cur) rest))))
+           ((EKPowR b2) (expand-loop lim 1 (x/mk-pow lim b2 cur) rest))
+           ((EKFun f) (expand-loop lim 1 (x/mk-fun lim f cur) rest)))))))
+
+  ;; The expansion of one node.
+  (def- expand-node ((lim x/CasLimits) (e x/Expr)) -> x/Expr (expand-loop lim 0 e nil))
 
   ;; The fully expanded form of e.
   (def expand ((lim x/CasLimits) (e x/Expr)) -> (r/Result x/Expr str) (x/to-result (expand-node lim e)))
@@ -309,18 +334,46 @@
               (let ((rd (remove-term done partner nil)))
                 (if (car rd) (pyth-pass lim (cdr ts) (cons m (cdr rd))) (pyth-pass lim (cdr ts) (cons tm done))))))))))
 
-  ;; Applies the Pythagorean identity bottom-up.
-  (def- pyth ((lim x/CasLimits) (e x/Expr)) -> x/Expr
-    (match e
-      ((x/EAdd ts _n _d) (x/mk-add lim (pyth-pass lim (map-pyth lim ts nil) nil)))
-      ((x/EMul fs _n _d) (x/mk-mul lim (map-pyth lim fs nil)))
-      ((x/EPow b ex _n _d) (x/mk-pow lim (pyth lim b) (pyth lim ex)))
-      ((x/EFun f a _n _d) (x/mk-fun lim f (pyth lim a)))
-      (_ e)))
+  ;; Explicit continuation frames for O(1)-call-stack Pythagorean reduction.
+  (data PythK
+    (PKAdd (rest (list x/Expr)) (acc (list x/Expr)))
+    (PKMul (rest (list x/Expr)) (acc (list x/Expr)))
+    (PKPowL (ex x/Expr))
+    (PKPowR (b x/Expr))
+    (PKFun (f str)))
 
-  ;; pyth over a list.
-  (def- map-pyth ((lim x/CasLimits) (xs (list x/Expr)) (acc (list x/Expr))) -> (list x/Expr)
-    (if (null xs) (reverse acc) (map-pyth lim (cdr xs) (cons (pyth lim (car xs)) acc))))
+  ;; Self-tail-recursive bottom-up Pythagorean reducer: mode 0=descend, mode 1=return cur to ks.
+  (def- pyth-loop ((lim x/CasLimits) (mode i64) (cur x/Expr) (ks (list PythK))) -> x/Expr
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((x/EAdd ts _n _d)
+          (if (null ts) (pyth-loop lim 1 (x/mk-add lim nil) ks)
+            (pyth-loop lim 0 (car ts) (cons (PKAdd (cdr ts) nil) ks))))
+         ((x/EMul fs _n _d)
+          (if (null fs) (pyth-loop lim 1 (x/mk-mul lim nil) ks)
+            (pyth-loop lim 0 (car fs) (cons (PKMul (cdr fs) nil) ks))))
+         ((x/EPow b ex _n _d) (pyth-loop lim 0 b (cons (PKPowL ex) ks)))
+         ((x/EFun f a _n _d) (pyth-loop lim 0 a (cons (PKFun f) ks)))
+         (_ (pyth-loop lim 1 cur ks))))
+      ((null ks) cur)
+      (t
+       (let ((k (car ks)) (rest (cdr ks)))
+         (match k
+           ((PKAdd ts acc)
+            (let ((acc2 (cons cur acc)))
+              (if (null ts) (pyth-loop lim 1 (x/mk-add lim (pyth-pass lim (reverse acc2) nil)) rest)
+                (pyth-loop lim 0 (car ts) (cons (PKAdd (cdr ts) acc2) rest)))))
+           ((PKMul fs acc)
+            (let ((acc2 (cons cur acc)))
+              (if (null fs) (pyth-loop lim 1 (x/mk-mul lim (reverse acc2)) rest)
+                (pyth-loop lim 0 (car fs) (cons (PKMul (cdr fs) acc2) rest)))))
+           ((PKPowL ex) (pyth-loop lim 0 ex (cons (PKPowR cur) rest)))
+           ((PKPowR b) (pyth-loop lim 1 (x/mk-pow lim b cur) rest))
+           ((PKFun f) (pyth-loop lim 1 (x/mk-fun lim f cur) rest)))))))
+
+  ;; Applies the Pythagorean identity bottom-up.
+  (def- pyth ((lim x/CasLimits) (e x/Expr)) -> x/Expr (pyth-loop lim 0 e nil))
 
   ;; The smallest of the canonical, Pythagorean-reduced and expanded forms (ties keep the earlier).
   (def simplify ((lim x/CasLimits) (e x/Expr)) -> (r/Result x/Expr str)
@@ -372,38 +425,90 @@
   ;; True for a finite f64.
   (def- finite-p ((y f64)) -> bool (f64= (f64- y y) 0.0))
 
-  ;; Sum of f64 values of the terms.
-  (def- sum-f64 ((xs (list x/Expr)) (env (list (pair str f64))) (acc f64)) -> (r/Result f64 str)
-    (if (null xs) (r/Ok acc) (ok-let ((y (ev env (car xs)))) (sum-f64 (cdr xs) env (f64+ acc y)))))
+  ;; Explicit continuation frames for O(1)-call-stack f64 evaluation.
+  (data EvK
+    (EvAdd (rest (list x/Expr)) (acc f64))
+    (EvMul (rest (list x/Expr)) (acc f64))
+    (EvPowRat (p q/Rat))
+    (EvPowL (ex x/Expr))
+    (EvPowR (b f64))
+    (EvFun (f str)))
 
-  ;; Product of f64 values of the factors.
-  (def- prod-f64 ((xs (list x/Expr)) (env (list (pair str f64))) (acc f64)) -> (r/Result f64 str)
-    (if (null xs) (r/Ok acc) (ok-let ((y (ev env (car xs)))) (prod-f64 (cdr xs) env (f64* acc y)))))
+  ;; Evaluates b^p when rational exponent p overflows f64 magnitude without silently defaulting p to 0.
+  (def- pow-f64-huge-exp ((b f64) (p q/Rat)) -> (r/Result f64 str)
+    (let* ((is-int (q/rat-is-int p))
+           (neg-p (fx< (q/rat-sign p) 0))
+           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
+      (cond
+        ((not (finite-p b)) (r/Err "cas: result is not finite"))
+        ((and (f64< b 0.0) (not is-int)) (r/Err "cas: result is not finite"))
+        ((f64= b 0.0) (if neg-p (r/Err "cas: result is not finite") (r/Ok 0.0)))
+        ((f64= ab 1.0)
+         (if (or (f64> b 0.0) (= (mod (q/rat-num p) 2) 0)) (r/Ok 1.0) (r/Ok -1.0)))
+        ((f64> ab 1.0) (if neg-p (r/Ok 0.0) (r/Err "cas: result is not finite")))
+        (t (if neg-p (r/Err "cas: result is not finite") (r/Ok 0.0))))))
 
-  ;; b^p for f64 values: exact repeated squaring for integer exponents, else exp(p ln b) for b > 0.
-  (def- pow-f64 ((b f64) (p q/Rat)) -> f64
+  ;; b^p for f64 values: exact repeated squaring for small integer exponents, honest overflow/sign handling above.
+  (def- pow-f64 ((b f64) (p q/Rat)) -> (r/Result f64 str)
     (cond
       ((and (q/rat-is-int p) (< (q/iabs-int (q/rat-num p)) 1000000))
-       (let ((k (q/rat-num p))) (if (< k 0) (f64/ 1.0 (ipow-f64 b (- 0 k) 1.0)) (ipow-f64 b k 1.0))))
-      ((and (= (q/rat-den p) 2) (= (q/rat-num p) 1)) (f64sqrt b))
-      (t (fm/pow b (match (q/rat-to-f64 p) ((r/Ok y) y) ((r/Err _e) 0.0))))))
+       (let ((k (q/rat-num p)))
+         (r/Ok (if (< k 0) (f64/ 1.0 (ipow-f64 b (- 0 k) 1.0)) (ipow-f64 b k 1.0)))))
+      ((and (= (q/rat-den p) 2) (= (q/rat-num p) 1)) (r/Ok (f64sqrt b)))
+      (t (match (q/rat-to-f64 p)
+           ((r/Err _e) (pow-f64-huge-exp b p))
+           ((r/Ok y)
+            (if (and (f64< b 0.0) (q/rat-is-int p))
+              (let ((mag (fm/pow (f64- 0.0 b) y)))
+                (r/Ok (if (= (mod (q/rat-num p) 2) 0) mag (f64- 0.0 mag))))
+              (r/Ok (fm/pow b y))))))))
 
   ;; b^k by squaring.
   (def- ipow-f64 ((b f64) (k int) (acc f64)) -> f64
     (if (<= k 0) acc (ipow-f64 (f64* b b) (/ k 2) (if (= (mod k 2) 1) (f64* acc b) acc))))
 
+  ;; Self-tail-recursive f64 evaluation machine: mode 0=descend into cur, mode 1=return val to ks.
+  (def- ev-loop ((env (list (pair str f64))) (mode i64) (cur x/Expr) (val f64) (ks (list EvK))) -> (r/Result f64 str)
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((x/ENum c)
+          (match (q/rat-to-f64 c) ((r/Err e) (r/Err e)) ((r/Ok y) (ev-loop env 1 cur y ks))))
+         ((x/EVar s)
+          (let ((y (lookup-f64 env s)))
+            (if (null y) (r/Err (cat "cas: unbound variable " s)) (ev-loop env 1 cur y ks))))
+         ((x/EAdd ts _n _d)
+          (if (null ts) (ev-loop env 1 cur 0.0 ks)
+            (ev-loop env 0 (car ts) 0.0 (cons (EvAdd (cdr ts) 0.0) ks))))
+         ((x/EMul fs _n _d)
+          (if (null fs) (ev-loop env 1 cur 1.0 ks)
+            (ev-loop env 0 (car fs) 1.0 (cons (EvMul (cdr fs) 1.0) ks))))
+         ((x/EPow b ex _n _d)
+          (match ex
+            ((x/ENum p) (ev-loop env 0 b 0.0 (cons (EvPowRat p) ks)))
+            (_ (ev-loop env 0 b 0.0 (cons (EvPowL ex) ks)))))
+         ((x/EFun f a _n _d) (ev-loop env 0 a 0.0 (cons (EvFun f) ks)))
+         ((x/EBad w) (r/Err w))))
+      ((null ks) (r/Ok val))
+      (t
+       (let ((k (car ks)) (rest (cdr ks)))
+         (match k
+           ((EvAdd ts acc)
+            (let ((acc2 (f64+ acc val)))
+              (if (null ts) (ev-loop env 1 cur acc2 rest)
+                (ev-loop env 0 (car ts) 0.0 (cons (EvAdd (cdr ts) acc2) rest)))))
+           ((EvMul fs acc)
+            (let ((acc2 (f64* acc val)))
+              (if (null fs) (ev-loop env 1 cur acc2 rest)
+                (ev-loop env 0 (car fs) 1.0 (cons (EvMul (cdr fs) acc2) rest)))))
+           ((EvPowRat p)
+            (match (pow-f64 val p) ((r/Err e) (r/Err e)) ((r/Ok y) (ev-loop env 1 cur y rest))))
+           ((EvPowL ex) (ev-loop env 0 ex 0.0 (cons (EvPowR val) rest)))
+           ((EvPowR b) (ev-loop env 1 cur (fm/pow b val) rest))
+           ((EvFun f) (ev-loop env 1 cur (fun-f64 f val) rest)))))))
+
   ;; The f64 value of e.
-  (def- ev ((env (list (pair str f64))) (e x/Expr)) -> (r/Result f64 str)
-    (match e
-      ((x/ENum c) (q/rat-to-f64 c))
-      ((x/EVar s) (let ((y (lookup-f64 env s))) (if (null y) (r/Err (cat "cas: unbound variable " s)) (r/Ok y))))
-      ((x/EAdd ts _n _d) (sum-f64 ts env 0.0))
-      ((x/EMul fs _n _d) (prod-f64 fs env 1.0))
-      ((x/EPow b ex _n _d) (ok-let ((bv (ev env b)))
-                             (match ex ((x/ENum p) (r/Ok (pow-f64 bv p)))
-                                    (_ (ok-let ((xv (ev env ex))) (r/Ok (fm/pow bv xv)))))))
-      ((x/EFun f a _n _d) (ok-let ((av (ev env a))) (r/Ok (fun-f64 f av))))
-      ((x/EBad w) (r/Err w))))
+  (def- ev ((env (list (pair str f64))) (e x/Expr)) -> (r/Result f64 str) (ev-loop env 0 e 0.0 nil))
 
   ;; An elementary function in f64.
   (def- fun-f64 ((f str) (y f64)) -> f64
@@ -420,54 +525,79 @@
   ;; Decimal evaluation
   ;; ---------------------------------------------------------------------------
 
-  ;; True when e contains any trig application (sin/cos/tan), so pi-fixed is precomputed once per eval-dec.
-  (def- has-trig-list? ((xs (list x/Expr))) -> bool
-    (and (pairp xs) (or (has-trig? (car xs)) (has-trig-list? (cdr xs)))))
+  ;; Explicit continuation frames for O(1)-call-stack decimal evaluation.
+  (data EvdK
+    (EdFold (rest (list x/Expr)) (mul bool) (acc dc/Dec))
+    (EdSqrt)
+    (EdPowL (ex x/Expr))
+    (EdPowR (b dc/Dec))
+    (EdFun (f str)))
+
+  ;; Self-tail-recursive worklist check: true when any expression in wl calls sin, cos, or tan.
+  (def- has-trig-loop ((wl (list x/Expr))) -> bool
+    (if (null wl) nil
+      (let ((e (car wl)) (rest (cdr wl)))
+        (match e
+          ((x/EFun f a _n _d)
+           (if (or (equal f "sin") (equal f "cos") (equal f "tan")) t (has-trig-loop (cons a rest))))
+          ((x/EAdd ts _n _d) (has-trig-loop (append ts rest)))
+          ((x/EMul fs _n _d) (has-trig-loop (append fs rest)))
+          ((x/EPow b ex _n _d) (has-trig-loop (cons b (cons ex rest))))
+          (_ (has-trig-loop rest))))))
 
   ;; Checks whether an expression contains sin, cos or tan.
-  (def- has-trig? ((e x/Expr)) -> bool
-    (match e
-      ((x/EFun f a _n _d) (or (equal f "sin") (equal f "cos") (equal f "tan") (has-trig? a)))
-      ((x/EAdd ts _n _d) (has-trig-list? ts))
-      ((x/EMul fs _n _d) (has-trig-list? fs))
-      ((x/EPow b ex _n _d) (or (has-trig? b) (has-trig? ex)))
-      (_ nil)))
+  (def- has-trig? ((e x/Expr)) -> bool (has-trig-loop (list e)))
 
   ;; The decimal value of e at ctx's precision (precomputes pi once for trig trees instead of per trig node).
   (def eval-dec ((ctx dc/DecCtx) (e x/Expr) (env (list (pair str dc/Dec)))) -> (r/Result dc/Dec str)
     (let* ((w (dc/ctx-work ctx (fx+ (dc/decctx-prec ctx) 12) (dc/RHalfEven) nil))
            (p0 (fx+ (dc/decctx-prec w) 10))
            (pi0 (if (has-trig? e) (pi-fixed p0) 0)))
-      (ok-let ((v (evd w env e p0 pi0))) (dc/dec-plus ctx v))))
+      (ok-let ((v (evd-loop w env 0 e (dc/dec-zero) nil p0 pi0))) (dc/dec-plus ctx v))))
 
   ;; The decimal bound to v.
   (def- lookup-dec ((env (list (pair str dc/Dec))) (v str)) -> (r/Result dc/Dec str)
     (cond ((null env) (r/Err (cat "cas: unbound variable " v))) ((equal (car (car env)) v) (r/Ok (cdr (car env))))
           (t (lookup-dec (cdr env) v))))
 
-  ;; Folds dec-add or dec-mul over values.
-  (def- fold-dec ((w dc/DecCtx) (env (list (pair str dc/Dec))) (xs (list x/Expr)) (mul bool) (acc dc/Dec)
-                  (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
-    (if (null xs) (r/Ok acc)
-      (ok-let ((y (evd w env (car xs) p0 pi0)) (z (if mul (dc/dec-mul w acc y) (dc/dec-add w acc y))))
-        (fold-dec w env (cdr xs) mul z p0 pi0))))
+  ;; Converts an exact rational constant into a working-context decimal.
+  (def- rat-to-dec ((w dc/DecCtx) (c q/Rat)) -> (r/Result dc/Dec str)
+    (if (and (q/rat-is-int c) (< (q/rat-num c) 10000000000000) (> (q/rat-num c) -10000000000000))
+      (dc/dec-from-int w (q/rat-num c))
+      (ok-let ((n (dc/dec-from-int w (q/rat-num c))) (dd (dc/dec-from-int w (q/rat-den c)))) (dc/dec-div w n dd))))
 
-  ;; Decimal evaluation at the working context (skips redundant /1 division on integer constants).
-  (def- evd ((w dc/DecCtx) (env (list (pair str dc/Dec))) (e x/Expr) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
-    (match e
-      ((x/ENum c)
-       (if (and (q/rat-is-int c) (< (q/rat-num c) 10000000000000) (> (q/rat-num c) -10000000000000))
-         (dc/dec-from-int w (q/rat-num c))
-         (ok-let ((n (dc/dec-from-int w (q/rat-num c))) (dd (dc/dec-from-int w (q/rat-den c)))) (dc/dec-div w n dd))))
-      ((x/EVar s) (lookup-dec env s))
-      ((x/EAdd ts _n _d) (fold-dec w env ts nil (dc/dec-zero) p0 pi0))
-      ((x/EMul fs _n _d) (fold-dec w env fs t (dc/dec-one) p0 pi0))
-      ((x/EPow b ex _n _d)
-       (ok-let ((bv (evd w env b p0 pi0)))
-         (if (and (x/num-p ex) (= (q/rat-num (x/rat-of ex)) 1) (= (q/rat-den (x/rat-of ex)) 2)) (dm/dec-sqrt w bv)
-           (ok-let ((xv (evd w env ex p0 pi0))) (dm/dec-pow w bv xv)))))
-      ((x/EFun f a _n _d) (ok-let ((av (evd w env a p0 pi0))) (fun-dec w f av p0 pi0)))
-      ((x/EBad m) (r/Err m))))
+  ;; Self-tail-recursive decimal evaluation machine: mode 0=descend into cur, mode 1=return val to ks.
+  (def- evd-loop ((w dc/DecCtx) (env (list (pair str dc/Dec))) (mode i64) (cur x/Expr) (val dc/Dec)
+                  (ks (list EvdK)) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((x/ENum c) (ok-let ((v (rat-to-dec w c))) (evd-loop w env 1 cur v ks p0 pi0)))
+         ((x/EVar s) (ok-let ((v (lookup-dec env s))) (evd-loop w env 1 cur v ks p0 pi0)))
+         ((x/EAdd ts _n _d)
+          (if (null ts) (evd-loop w env 1 cur (dc/dec-zero) ks p0 pi0)
+            (evd-loop w env 0 (car ts) val (cons (EdFold (cdr ts) nil (dc/dec-zero)) ks) p0 pi0)))
+         ((x/EMul fs _n _d)
+          (if (null fs) (evd-loop w env 1 cur (dc/dec-one) ks p0 pi0)
+            (evd-loop w env 0 (car fs) val (cons (EdFold (cdr fs) t (dc/dec-one)) ks) p0 pi0)))
+         ((x/EPow b ex _n _d)
+          (if (and (x/num-p ex) (= (q/rat-num (x/rat-of ex)) 1) (= (q/rat-den (x/rat-of ex)) 2))
+            (evd-loop w env 0 b val (cons (EdSqrt) ks) p0 pi0)
+            (evd-loop w env 0 b val (cons (EdPowL ex) ks) p0 pi0)))
+         ((x/EFun f a _n _d) (evd-loop w env 0 a val (cons (EdFun f) ks) p0 pi0))
+         ((x/EBad m) (r/Err m))))
+      ((null ks) (r/Ok val))
+      (t
+       (let ((k (car ks)) (rest (cdr ks)))
+         (match k
+           ((EdFold xs mul acc)
+            (ok-let ((z (if mul (dc/dec-mul w acc val) (dc/dec-add w acc val))))
+              (if (null xs) (evd-loop w env 1 cur z rest p0 pi0)
+                (evd-loop w env 0 (car xs) z (cons (EdFold (cdr xs) mul z) rest) p0 pi0))))
+           ((EdSqrt) (ok-let ((v (dm/dec-sqrt w val))) (evd-loop w env 1 cur v rest p0 pi0)))
+           ((EdPowL ex) (evd-loop w env 0 ex val (cons (EdPowR val) rest) p0 pi0))
+           ((EdPowR b) (ok-let ((v (dm/dec-pow w b val))) (evd-loop w env 1 cur v rest p0 pi0)))
+           ((EdFun f) (ok-let ((v (fun-dec w f val p0 pi0))) (evd-loop w env 1 cur v rest p0 pi0))))))))
 
   ;; An elementary function in decimal.
   (def- fun-dec ((w dc/DecCtx) (f str) (y dc/Dec) (p0 i64) (pi0 int)) -> (r/Result dc/Dec str)
