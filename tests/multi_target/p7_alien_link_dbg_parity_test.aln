@@ -1,0 +1,642 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/p7_alien_link_dbg_parity_test.aln -- Verify alien-link -g / --debug-prefix-map
+;;; parity across Apple Silicon (macOS, iOS, iOS-Sim), Win64 COFF, and Linux ELF64 --bss-size .bss shdr sync.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
+(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at bs i)))
+      (bytes-to-hex-loop bs (fx+ i 1) n
+        (cons (bytes-byte (hex-nib (fxand b 15)))
+          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
+
+;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+(def- file-sha ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-ref r 0) 'ok)
+      (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
+      "")))
+
+;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((opt-p (cat "/opt/llvm/bin/" name)))
+    (if (sys-stat opt-p)
+      opt-p
+      (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+        (s/trim-right (cadr r))))))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Read unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+(def- rd-u16le ((bs str) (off i64)) -> i64
+  (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8)))
+
+;; Read unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+(def- rd-u32le ((bs str) (off i64)) -> i64
+  (fxor (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8))
+        (fxor (fxshl (at bs (fx+ off 2)) 16) (fxshl (at bs (fx+ off 3)) 24))))
+
+;; Read unsigned 64-bit little-endian integer at byte offset `off` in `bs`.
+(def- rd-u64le ((bs str) (off i64)) -> i64
+  (fxor (rd-u32le bs off) (fxshl (rd-u32le bs (fx+ off 4)) 32)))
+
+;; Trim trailing NUL bytes from a fixed-width section name field.
+(def- trim-nul ((s str) (i i64) (n i64)) -> str
+  (if (or (fx>= i n) (fx= (at s i) 0)) (sub s 0 i) (trim-nul s (fx+ i 1) n)))
+
+;; Scan Mach-O 64 `section_64` records inside `LC_SEGMENT_64` for `(sect . seg)`, returning raw bytes or "".
+(def- macho-scan-sects ((bs str) (off i64) (rem i64) (want-sect str) (want-seg str)) -> str
+  (if (or (fx<= rem 0) (fx> (fx+ off 80) (len bs)))
+    ""
+    (let ((sname (trim-nul (sub bs off (fx+ off 16)) 0 16))
+          (gname (trim-nul (sub bs (fx+ off 16) (fx+ off 32)) 0 16)))
+      (if (and (equal sname want-sect) (equal gname want-seg))
+        (let ((sz (rd-u64le bs (fx+ off 40)))
+              (foff (rd-u32le bs (fx+ off 48))))
+          (if (and (fx>= foff 0) (fx<= (fx+ foff sz) (len bs)))
+            (sub bs foff (fx+ foff sz))
+            ""))
+        (macho-scan-sects bs (fx+ off 80) (fx- rem 1) want-sect want-seg)))))
+
+;; Scan Mach-O 64 load commands for `LC_SEGMENT_64` (25) and extract `(want-sect, want-seg)` raw bytes.
+(def- macho-section-bytes-loop ((bs str) (off i64) (rem i64) (want-sect str) (want-seg str)) -> str
+  (if (or (fx<= rem 0) (fx> (fx+ off 8) (len bs)))
+    ""
+    (let ((cmd (rd-u32le bs off))
+          (csz (rd-u32le bs (fx+ off 4))))
+      (cond
+        ((fx< csz 8) "")
+        ((and (fx= cmd 25) (fx>= csz 72))
+         (let ((hit (macho-scan-sects bs (fx+ off 72) (rd-u32le bs (fx+ off 64)) want-sect want-seg)))
+           (if (fx> (len hit) 0)
+             hit
+             (macho-section-bytes-loop bs (fx+ off csz) (fx- rem 1) want-sect want-seg))))
+        (t (macho-section-bytes-loop bs (fx+ off csz) (fx- rem 1) want-sect want-seg))))))
+
+;; Extract raw section bytes `(want-sect, want-seg)` from a 64-bit Mach-O object file at `path`.
+(def- macho-section-bytes ((path str) (want-sect str) (want-seg str)) -> str (!fs-ro !try)
+  (let ((bs (read-file path)))
+    (if (fx< (len bs) 32)
+      ""
+      (macho-section-bytes-loop bs 32 (rd-u32le bs 16) want-sect want-seg))))
+
+;; True when `bs` contains an `LC_BUILD_VERSION` (0x32 = 50) load command with platform `want-plat`.
+(def- macho-has-build-ver-loop ((bs str) (off i64) (rem i64) (want-plat i64)) -> bool
+  (if (or (fx<= rem 0) (fx> (fx+ off 8) (len bs)))
+    nil
+    (let ((cmd (rd-u32le bs off))
+          (csz (rd-u32le bs (fx+ off 4))))
+      (cond
+        ((fx< csz 8) nil)
+        ((and (fx= cmd 50) (fx>= csz 24) (fx= (rd-u32le bs (fx+ off 8)) want-plat)) t)
+        (t (macho-has-build-ver-loop bs (fx+ off csz) (fx- rem 1) want-plat))))))
+
+;; Parse decimal digits starting at `i` in `s` until non-digit or end.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Decode a COFF section name (8-byte inline or `/offset` into string table at `strtab-off`).
+(def- coff-sec-name ((bs str) (hdr i64) (strtab-off i64)) -> str
+  (let ((raw (trim-nul (sub bs hdr (fx+ hdr 8)) 0 8)))
+    (if (and (fx> (len raw) 1) (fx= (at raw 0) 47))
+      (let* ((soff (fx+ strtab-off (parse-dec-loop raw 1 (len raw) 0)))
+             (n (len bs)))
+        (if (or (fx< soff strtab-off) (fx>= soff n))
+          raw
+          (trim-nul (sub bs soff n) 0 (fx- n soff))))
+      raw)))
+
+;; Scan COFF section headers for `want-name`, returning its raw bytes or "".
+(def- coff-sec-bytes-loop ((bs str) (hdr i64) (rem i64) (strtab-off i64) (want-name str)) -> str
+  (cond
+    ((or (fx<= rem 0) (fx> (fx+ hdr 40) (len bs))) "")
+    ((equal (coff-sec-name bs hdr strtab-off) want-name)
+     (let ((rsz (rd-u32le bs (fx+ hdr 16)))
+           (rptr (rd-u32le bs (fx+ hdr 20))))
+       (if (and (fx>= rptr 0) (fx<= (fx+ rptr rsz) (len bs)))
+         (sub bs rptr (fx+ rptr rsz))
+         "")))
+    (t (coff-sec-bytes-loop bs (fx+ hdr 40) (fx- rem 1) strtab-off want-name))))
+
+;; Extract raw bytes of COFF section `want-name` from `.obj` file at `path`.
+(def- coff-section-bytes ((path str) (want-name str)) -> str (!fs-ro !try)
+  (let ((bs (read-file path)))
+    (if (fx< (len bs) 20)
+      ""
+      (let* ((nsec (rd-u16le bs 2))
+             (symoff (rd-u32le bs 8))
+             (nsyms (rd-u32le bs 12))
+             (optsz (rd-u16le bs 16))
+             (strtab-off (fx+ symoff (fx* nsyms 18))))
+        (coff-sec-bytes-loop bs (fx+ 20 optsz) nsec strtab-off want-name)))))
+
+;; Collect `(name . characteristics)` pairs for all sections in a Win64 COFF `.obj` file.
+(def- coff-sec-meta-loop ((bs str) (hdr i64) (rem i64) (strtab-off i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (or (fx<= rem 0) (fx> (fx+ hdr 40) (len bs)))
+    (reverse acc)
+    (let ((nm (coff-sec-name bs hdr strtab-off))
+          (ch (rd-u32le bs (fx+ hdr 36))))
+      (coff-sec-meta-loop bs (fx+ hdr 40) (fx- rem 1) strtab-off (cons (cons nm ch) acc)))))
+
+;; True when COFF section metadata list `secs` contains `nm` marked `IMAGE_SCN_MEM_DISCARDABLE` (0x02000000).
+(def- coff-has-discardable-p ((secs (list (pair str i64))) (nm str)) -> bool
+  (cond
+    ((null secs) nil)
+    ((and (equal (car (car secs)) nm) (not (fx= (fxand (cdr (car secs)) 33554432) 0))) t)
+    (t (coff-has-discardable-p (cdr secs) nm))))
+
+;; Verify all 8 required `.debug_*` sections exist and carry `IMAGE_SCN_MEM_DISCARDABLE` in COFF `.obj` at `path`.
+(def- coff-has-all-debug-secs-p ((path str)) -> bool (!fs-ro !try)
+  (let ((bs (read-file path)))
+    (if (fx< (len bs) 20)
+      nil
+      (let* ((nsec (rd-u16le bs 2))
+             (symoff (rd-u32le bs 8))
+             (nsyms (rd-u32le bs 12))
+             (optsz (rd-u16le bs 16))
+             (strtab-off (fx+ symoff (fx* nsyms 18)))
+             (secs (coff-sec-meta-loop bs (fx+ 20 optsz) nsec strtab-off nil)))
+        (and (coff-has-discardable-p secs ".debug_abbrev")
+             (coff-has-discardable-p secs ".debug_info")
+             (coff-has-discardable-p secs ".debug_line")
+             (coff-has-discardable-p secs ".debug_ranges")
+             (coff-has-discardable-p secs ".debug_aranges")
+             (coff-has-discardable-p secs ".debug_frame")
+             (coff-has-discardable-p secs ".debug_loc")
+             (coff-has-discardable-p secs ".debug_str"))))))
+
+;; Extract member `member-name` from BSD `.a` or COFF `.lib` archive `ar-path` into `out-path`.
+(def- extract-ar-member ((ar-path str) (member-name str) (out-path str)) -> bool (!fs !try)
+  (let* ((bs (read-file ar-path))
+         (n (len bs)))
+    (if (or (fx< n 68) (not (equal (sub bs 0 8) "!<arch>\n")))
+      nil
+      (extract-ar-loop bs 8 n member-name out-path))))
+
+;; Walk standard/BSD `ar` members starting at `pos` until `member-name` matches, writing raw object bytes to `out-path`.
+(def- extract-ar-loop ((bs str) (pos i64) (n i64) (want str) (out-path str)) -> bool (!fs !try)
+  (if (fx> (fx+ pos 60) n)
+    nil
+    (let* ((nm-raw (s/trim-right (sub bs pos (fx+ pos 16))))
+           (sz-s (s/trim-right (sub bs (fx+ pos 48) (fx+ pos 58))))
+           (sz (parse-dec-loop sz-s 0 (len sz-s) 0))
+           (body (fx+ pos 60))
+           (next-pos (fx+ body (fx+ sz (fxand sz 1)))))
+      (cond
+        ((fx> (fx+ body sz) n) nil)
+        ((and (fx>= (len nm-raw) 3) (equal (sub nm-raw 0 3) "#1/"))
+         (let* ((nlen (parse-dec-loop nm-raw 3 (len nm-raw) 0))
+                (ext-nm (trim-nul (sub bs body (fx+ body nlen)) 0 nlen)))
+           (if (equal ext-nm want)
+             (bytes-write-file (sub bs (fx+ body nlen) (fx+ body sz)) out-path 384)
+             (extract-ar-loop bs next-pos n want out-path))))
+        ((or (equal nm-raw want) (equal nm-raw (cat want "/")))
+         (bytes-write-file (sub bs body (fx+ body sz)) out-path 384))
+        (t (extract-ar-loop bs next-pos n want out-path))))))
+
+;; Find offset of the 64-bit Mach-O magic `0xFEEDFACF` inside archive bytes `bs`, or -1 if absent.
+(def- find-macho64-magic ((bs str) (i i64) (lim i64)) -> i64
+  (cond
+    ((fx>= i lim) -1)
+    ((and (fx= (at bs i) 207) (fx= (at bs (fx+ i 1)) 250)
+          (fx= (at bs (fx+ i 2)) 237) (fx= (at bs (fx+ i 3)) 254))
+     i)
+    (t (find-macho64-magic bs (fx+ i 1) lim))))
+
+;; Run `build/alien-link` with the given argument list and return `(vec rc stdout stderr)`.
+(def- run-link ((args (list str))) -> vec (!exec)
+  (let ((r (sys-exec (cons "build/alien-link" args) "")))
+    (vec (car r) (cadr r) (nth 2 r))))
+
+;; Verify `llvm-dwarfdump --verify` (`No errors.`) and `--debug-info` `DW_AT_comp_dir`/`DW_AT_name` remapping on `obj-path`.
+(def- verify-dwarf ((dd str) (obj-path str) (want-dir str) (want-name str) (label str)) -> i64 (!io !exec)
+  (if (equal dd "")
+    (progn (print (cat "[SKIP] " label ": llvm-dwarfdump not found")) 0)
+    (let* ((vr (sys-exec (list dd "--verify" obj-path) ""))
+           (dr (sys-exec (list dd "--debug-info" obj-path) ""))
+           (info (cadr dr)))
+      (report (and (fx= (car vr) 0) (has-sub (cadr vr) "No errors.")
+                   (fx= (car dr) 0) (has-sub info want-dir) (has-sub info want-name))
+        label
+        (cat "verify=" (cadr vr) (nth 2 vr) " dir=" (str (has-sub info want-dir)) " name=" (str (has-sub info want-name)))))))
+
+;; Check 1: `aarch64-apple-darwin` `-g` & `--debug-prefix-map` parity, cache isolation, DWARF verify, 0-byte __text drift.
+(def- test-darwin-dbg ((tmp str) (man str) (dd str) (nm str)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (cat tmp "/cache_darwin"))
+         (a-dbg1 (cat tmp "/darwin_dbg1.a"))
+         (a-dbg2 (cat tmp "/darwin_dbg2.a"))
+         (a-nodbg (cat tmp "/darwin_nodbg.a"))
+         (a-alt (cat tmp "/darwin_alt.a"))
+         (a-ord1 (cat tmp "/darwin_ord1.a"))
+         (a-ord2 (cat tmp "/darwin_ord2.a"))
+         (o-dbg (cat tmp "/darwin_dbg.o"))
+         (o-nodbg (cat tmp "/darwin_nodbg.o"))
+         (base (list "--manifest" man "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-darwin" "--json"))
+         (r1 (run-link (append base (list "--out" a-dbg1 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (r2 (run-link (append base (list "--out" a-dbg2 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (rnd (run-link (append base (list "--out" a-nodbg))))
+         (ralt (run-link (append base (list "--out" a-alt "-g" "--debug-prefix-map" (cat tmp "=/altdbg")))))
+         (ro1 (run-link (append base (list "--out" a-ord1 "-g" "--debug-prefix-map" (cat tmp "=/first") "--debug-prefix-map" "/=/root"))))
+         (ro2 (run-link (append base (list "--out" a-ord2 "-g" "--debug-prefix-map" "/=/root" "--debug-prefix-map" (cat tmp "=/first")))))
+         (plan1 (if (sys-stat (cat a-dbg1 ".darwin-link.json")) (read-file (cat a-dbg1 ".darwin-link.json")) ""))
+         (sha1 (file-sha a-dbg1))
+         (sha2 (file-sha a-dbg2))
+         (shand (file-sha a-nodbg))
+         (shaalt (file-sha a-alt))
+         (shao1 (file-sha a-ord1))
+         (shao2 (file-sha a-ord2))
+         (ex1 (extract-ar-member a-dbg1 "app.o" o-dbg))
+         (ex2 (extract-ar-member a-nodbg "app.o" o-nodbg))
+         (txt-dbg (if ex1 (macho-section-bytes o-dbg "__text" "__TEXT") ""))
+         (txt-nd (if ex2 (macho-section-bytes o-nodbg "__text" "__TEXT") ""))
+         (ar-bs (if (sys-stat a-dbg1) (read-file a-dbg1) ""))
+         (m-off (find-macho64-magic ar-bs 0 (if (fx> (len ar-bs) 4) (fx- (len ar-bs) 4) 0)))
+         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+                          (fx> (len sha1) 0) (equal sha1 sha2)
+                          (fx>= m-off 0) (fx= (fxand m-off 7) 0)
+                          (has-sub plan1 "\"debug\": true"))
+               "darwin -g: cold+warm cache hit, 8B-aligned BSD .a, .darwin-link.json debug=true"
+               (cat (at r1 2) (at r2 2) " m-off=" (str m-off))))
+         (f1 (report (and (fx= (at rnd 0) 0) (has-sub (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
+                          (fx= (at ralt 0) 0) (has-sub (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt))
+                          (fx= (at ro1 0) 0) (fx= (at ro2 0) 0)
+                          (has-sub (at ro2 1) "\"obj_hit\": false") (not (equal shao1 shao2)))
+               "darwin -g: cache isolation vs non--g, different prefix-map, and reordered prefix-map list"
+               (cat (at rnd 2) (at ralt 2) (at ro1 2) (at ro2 2))))
+         (f2 (report (and ex1 ex2 (fx> (len txt-dbg) 0) (equal txt-dbg txt-nd))
+               (cat "darwin -g: 0-byte __TEXT,__text drift vs non--g (" (str (len txt-dbg)) " B)")
+               (cat "dbg=" (str (len txt-dbg)) " nodbg=" (str (len txt-nd)))))
+         (f3 (verify-dwarf dd o-dbg "DW_AT_comp_dir\t(\"/p7dbg\")" "DW_AT_name\t(\"/p7dbg/main.aln\")"
+               "darwin -g: llvm-dwarfdump --verify No errors. + /p7dbg comp_dir & name"))
+         (f4 (if (equal nm "")
+               (progn (print "[SKIP] darwin -g: llvm-nm --print-armap: llvm-nm not found") 0)
+               (let ((rn (sys-exec (list nm "--print-armap" a-dbg1) "")))
+                 (report (and (fx= (car rn) 0) (has-sub (cadr rn) "Archive map") (has-sub (cadr rn) "_main in app.o"))
+                   "darwin -g: BSD __.SYMDEF SORTED TOC intact (llvm-nm --print-armap)" (cat (cadr rn) (nth 2 rn)))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Check 2: `aarch64-apple-ios` and `aarch64-apple-ios-sim` `-g` parity, LC_BUILD_VERSION, DWARF verify, 0-byte drift.
+(def- test-ios-target-dbg ((tmp str) (man str) (dd str) (tgt str) (want-plat i64) (tag str)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (cat tmp "/cache_" tag))
+         (a1 (cat tmp "/" tag "_dbg1.a"))
+         (a2 (cat tmp "/" tag "_dbg2.a"))
+         (and-a (cat tmp "/" tag "_nodbg.a"))
+         (o-dbg (cat tmp "/" tag "_dbg.o"))
+         (o-nd (cat tmp "/" tag "_nodbg.o"))
+         (base (list "--manifest" man "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" tgt "--json"))
+         (r1 (run-link (append base (list "--out" a1 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (r2 (run-link (append base (list "--out" a2 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (rnd (run-link (append base (list "--out" and-a))))
+         (plan (if (sys-stat (cat a1 ".ios-link.json")) (read-file (cat a1 ".ios-link.json")) ""))
+         (ex1 (extract-ar-member a1 "app.o" o-dbg))
+         (ex2 (extract-ar-member and-a "app.o" o-nd))
+         (obs (if ex1 (read-file o-dbg) ""))
+         (bv-ok (and (fx>= (len obs) 32) (macho-has-build-ver-loop obs 32 (rd-u32le obs 16) want-plat)))
+         (txt1 (if ex1 (macho-section-bytes o-dbg "__text" "__TEXT") ""))
+         (txt2 (if ex2 (macho-section-bytes o-nd "__text" "__TEXT") ""))
+         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+                          (equal (file-sha a1) (file-sha a2))
+                          (has-sub plan "\"debug\": true")
+                          bv-ok)
+               (cat tag " -g: cold+warm cache hit, .ios-link.json debug=true, LC_BUILD_VERSION preserved")
+               (cat (at r1 2) (at r2 2) " bv=" (str bv-ok))))
+         (f1 (report (and (fx= (at rnd 0) 0) ex1 ex2 (fx> (len txt1) 0) (equal txt1 txt2))
+               (cat tag " -g: 0-byte __TEXT,__text drift vs non--g (" (str (len txt1)) " B)")
+               (cat "dbg=" (str (len txt1)) " nodbg=" (str (len txt2)))))
+         (f2 (verify-dwarf dd o-dbg "DW_AT_comp_dir\t(\"/p7dbg\")" "DW_AT_name\t(\"/p7dbg/main.aln\")"
+               (cat tag " -g: llvm-dwarfdump --verify No errors. + /p7dbg comp_dir & name"))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Check 3: `x86_64-pc-windows-msvc` `-g` parity, 8 discardable `.debug_*` sections, DWARF verify, 0-byte .text/.data drift.
+(def- test-win64-dbg ((tmp str) (man str) (dd str) (nm str)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (cat tmp "/cache_win64"))
+         (l1 (cat tmp "/win64_dbg1.lib"))
+         (l2 (cat tmp "/win64_dbg2.lib"))
+         (lnd (cat tmp "/win64_nodbg.lib"))
+         (lalt (cat tmp "/win64_alt.lib"))
+         (o-dbg (cat tmp "/win64_dbg.obj"))
+         (o-nd (cat tmp "/win64_nodbg.obj"))
+         (base (list "--manifest" man "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "x86_64-pc-windows-msvc" "--json"))
+         (r1 (run-link (append base (list "--out" l1 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (r2 (run-link (append base (list "--out" l2 "-g" "--debug-prefix-map" (cat tmp "=/p7dbg") "--debug-prefix-map" ".=/p7dbg"))))
+         (rnd (run-link (append base (list "--out" lnd))))
+         (ralt (run-link (append base (list "--out" lalt "-g" "--debug-prefix-map" (cat tmp "=/win_alt")))))
+         (plan (if (sys-stat (cat l1 ".win64-link.json")) (read-file (cat l1 ".win64-link.json")) ""))
+         (sha1 (file-sha l1))
+         (sha2 (file-sha l2))
+         (shand (file-sha lnd))
+         (shaalt (file-sha lalt))
+         (ex1 (extract-ar-member l1 "app.obj" o-dbg))
+         (ex2 (extract-ar-member lnd "app.obj" o-nd))
+         (t1 (if ex1 (coff-section-bytes o-dbg ".text") ""))
+         (t2 (if ex2 (coff-section-bytes o-nd ".text") ""))
+         (d1 (if ex1 (coff-section-bytes o-dbg ".data") ""))
+         (d2 (if ex2 (coff-section-bytes o-nd ".data") ""))
+         (secs-ok (and ex1 (coff-has-all-debug-secs-p o-dbg)))
+         (f0 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "\"obj_hit\": false")
+                          (fx= (at r2 0) 0) (has-sub (at r2 1) "\"obj_hit\": true")
+                          (fx> (len sha1) 0) (equal sha1 sha2)
+                          (has-sub plan "\"debug\": true")
+                          (has-sub plan "/debug:dwarf")
+                          secs-ok)
+               "win64 -g: cold+warm cache hit, .win64-link.json debug=true, all 8 discardable .debug_* sections"
+               (cat (at r1 2) (at r2 2) " secs=" (str secs-ok))))
+         (f1 (report (and (fx= (at rnd 0) 0) (has-sub (at rnd 1) "\"obj_hit\": false") (not (equal sha1 shand))
+                          (fx= (at ralt 0) 0) (has-sub (at ralt 1) "\"obj_hit\": false") (not (equal sha1 shaalt)))
+               "win64 -g: cache isolation vs non--g and different --debug-prefix-map"
+               (cat (at rnd 2) (at ralt 2))))
+         (f2 (report (and ex1 ex2 (fx> (len t1) 0) (equal t1 t2) (equal d1 d2))
+               (cat "win64 -g: 0-byte .text/.data drift vs non--g (text=" (str (len t1)) " B, data=" (str (len d1)) " B)")
+               (cat "t1=" (str (len t1)) " t2=" (str (len t2)) " d1=" (str (len d1)) " d2=" (str (len d2)))))
+         (f3 (verify-dwarf dd o-dbg "DW_AT_comp_dir\t(\"/p7dbg\")" "DW_AT_name\t(\"/p7dbg/main.aln\")"
+               "win64 -g: llvm-dwarfdump --verify No errors. + /p7dbg comp_dir & name"))
+         (f4 (if (equal nm "")
+               (progn (print "[SKIP] win64 -g: llvm-nm --print-armap: llvm-nm not found") 0)
+               (let ((rn (sys-exec (list nm "--print-armap" l1) "")))
+                 (report (and (fx= (car rn) 0) (has-sub (cadr rn) "Archive map") (has-sub (cadr rn) "main in app.obj"))
+                   "win64 -g: COFF .lib armap intact (llvm-nm --print-armap)" (cat (cadr rn) (nth 2 rn)))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Locate `.bss` `Elf64_Shdr` `sh_size` and RW `PT_LOAD` `(p_filesz . p_memsz)` from static ELF64 at `path`.
+(def- elf-bss-metrics ((path str)) -> vec (!fs-ro !try)
+  (let* ((bs (read-file path))
+         (n (len bs)))
+    (if (fx< n 176)
+      (vec -1 -1 -1)
+      (let* ((p-filesz (rd-u64le bs 152))
+             (p-memsz (rd-u64le bs 160))
+             (shoff (rd-u64le bs 40))
+             (shnum (rd-u16le bs 60))
+             (shstr (rd-u16le bs 62))
+             (shstr-hdr (fx+ shoff (fx* shstr 64))))
+        (->> (rd-u64le bs (fx+ shstr-hdr 24))
+          (elf-find-bss-sz-loop bs shoff 0 shnum)
+          (vec p-filesz p-memsz))))))
+
+;; Scan ELF64 section headers `i..shnum-1` for `SHT_NOBITS` `".bss"` and return its `sh_size`, or -1.
+(def- elf-find-bss-sz-loop ((bs str) (shoff i64) (i i64) (shnum i64) (str-off i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((hdr (fx+ shoff (fx* i 64)))
+           (sh-name (rd-u32le bs hdr))
+           (sh-type (rd-u32le bs (fx+ hdr 4)))
+           (nm-off (fx+ str-off sh-name)))
+      (if (and (fx= sh-type 8) (fx<= (fx+ nm-off 5) (len bs))
+               (equal (sub bs nm-off (fx+ nm-off 5)) (cat ".bss" (bytes-byte 0))))
+        (rd-u64le bs (fx+ hdr 32))
+        (elf-find-bss-sz-loop bs shoff (fx+ i 1) shnum str-off)))))
+
+;; Format unsigned integer `v` as lowercase `0x...` hex string to match `llvm-readobj` output.
+(def- fmt-hex-loop ((v i64) (acc (list str))) -> str
+  (if (fx= v 0)
+    (if (null acc) "0x0" (cat "0x" (bytes-concat acc)))
+    (fmt-hex-loop (fxshr v 4) (cons (bytes-byte (hex-nib (fxand v 15))) acc))))
+
+;; Check 4: Linux ELF64 `-g --bss-size 524288` syncs BOTH RW `PT_LOAD` `p_memsz` AND `.bss` `Elf64_Shdr` `sh_size`.
+(def- test-linux-bss-shdr-sync ((tmp str) (man str) (dd str) (ro str)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (cat tmp "/cache_linux"))
+         (e-def (cat tmp "/lin_dbg_def.elf"))
+         (e-big (cat tmp "/lin_dbg_big.elf"))
+         (e-a64-def (cat tmp "/a64_dbg_def.elf"))
+         (e-a64 (cat tmp "/a64_dbg_big.elf"))
+         (r-def (run-link (list "--manifest" man "--out-elf" e-def "--compiler" "build/alien-compiler"
+                                "--cache-dir" cdir "--target" "x86_64-linux" "-g"
+                                "--debug-prefix-map" (cat tmp "=/p7dbg"))))
+         (r-big (run-link (list "--manifest" man "--out-elf" e-big "--compiler" "build/alien-compiler"
+                                "--cache-dir" cdir "--target" "x86_64-linux" "-g"
+                                "--debug-prefix-map" (cat tmp "=/p7dbg") "--bss-size" "524288")))
+         (r-a64-def (run-link (list "--manifest" man "--out-elf" e-a64-def "--compiler" "build/alien-compiler"
+                                    "--cache-dir" cdir "--target" "aarch64-linux" "-g"
+                                    "--debug-prefix-map" (cat tmp "=/p7dbg"))))
+         (r-a64 (run-link (list "--manifest" man "--out-elf" e-a64 "--compiler" "build/alien-compiler"
+                                "--cache-dir" cdir "--target" "aarch64-linux" "-g"
+                                "--debug-prefix-map" (cat tmp "=/p7dbg") "--bss-size" "524288")))
+         (m-def (if (fx= (at r-def 0) 0) (elf-bss-metrics e-def) (vec -1 -1 -1)))
+         (m-big (if (fx= (at r-big 0) 0) (elf-bss-metrics e-big) (vec -1 -1 -1)))
+         (m-a64-def (if (fx= (at r-a64-def 0) 0) (elf-bss-metrics e-a64-def) (vec -1 -1 -1)))
+         (m-a64 (if (fx= (at r-a64 0) 0) (elf-bss-metrics e-a64) (vec -1 -1 -1)))
+         (delta (fx- 524288 180224))
+         (sync-ok (and (fx= (at r-def 0) 0) (fx= (at r-big 0) 0)
+                       (fx= (at m-big 0) (at m-def 0))
+                       (fx= (fx- (at m-big 1) (at m-def 1)) delta)
+                       (fx= (fx- (at m-big 2) (at m-def 2)) delta)
+                       (fx= (at m-big 2) (fx- (at m-big 1) (at m-big 0)))))
+         (a64-ok (and (fx= (at r-a64-def 0) 0) (fx= (at r-a64 0) 0)
+                      (fx= (at m-a64 0) (at m-a64-def 0))
+                      (fx= (fx- (at m-a64 1) (at m-a64-def 1)) delta)
+                      (fx= (fx- (at m-a64 2) (at m-a64-def 2)) delta)
+                      (fx= (at m-a64 2) (fx- (at m-a64 1) (at m-a64 0)))))
+         (run-big (if (fx= (at r-big 0) 0) (sys-exec (list e-big "--call" "main") "") (list 1 "" "")))
+         (f0 (report (and sync-ok a64-ok)
+               (cat "linux -g --bss-size 524288: PT_LOAD p_memsz and .bss sh_size both synced (+" (str delta) " B, x64+a64)")
+               (cat "def=" (str m-def) " big=" (str m-big) " a64def=" (str m-a64-def) " a64=" (str m-a64))))
+         (f1 (if (equal ro "")
+               (progn (print "[SKIP] linux -g --bss-size: llvm-readobj cross-check: llvm-readobj not found") 0)
+               (let* ((rr (sys-exec (list ro "--sections" "--program-headers" e-big) ""))
+                      (out (cadr rr))
+                      (want-mem-d (str (at m-big 1)))
+                      (want-mem-x (fmt-hex-loop (at m-big 1) nil))
+                      (want-bss-d (str (at m-big 2)))
+                      (want-bss-x (fmt-hex-loop (at m-big 2) nil))
+                      (lout (string-downcase out)))
+                 (report (and (fx= (car rr) 0)
+                              (has-sub out "Name: .bss")
+                              (or (has-sub lout (cat "memsize: " want-mem-d))
+                                  (has-sub lout (cat "memsize: " want-mem-x)))
+                              (or (has-sub lout (cat "size: " want-bss-d))
+                                  (has-sub lout (cat "size: " want-bss-x))))
+                   (cat "linux -g --bss-size: llvm-readobj confirms MemSize=" want-mem-d " and .bss Size=" want-bss-d)
+                   (cat "rc=" (str (car rr)) " want-mem=" want-mem-d " want-bss=" want-bss-d)))))
+         (f2 (verify-dwarf dd e-big "DW_AT_comp_dir" "/p7dbg/main.aln" "linux x64 -g --bss-size 524288: llvm-dwarfdump --verify No errors."))
+         (f3 (verify-dwarf dd e-a64 "DW_AT_comp_dir" "/p7dbg/main.aln" "linux a64 -g --bss-size 524288: llvm-dwarfdump --verify No errors."))
+         (f4 (report (and (fx= (car run-big) 0) (has-sub (cadr run-big) "54"))
+               "linux x64 -g --bss-size 524288: binary executes cleanly (54)"
+               (cat "rc=" (str (car run-big)) " out=" (cadr run-big) (nth 2 run-big)))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; True when the current host kernel is macOS (`uname -s` equals `"Darwin"`).
+(def- host-darwin-p () -> bool (!exec)
+  (let ((r (sys-exec (list "/bin/sh" "-c" "uname -s 2>/dev/null || true") "")))
+    (and (fx= (car r) 0) (equal (s/trim-right (cadr r)) "Darwin"))))
+
+;; Extract the UUID token following `"UUID: "` from `dwarfdump --uuid` output, or `""` if absent.
+(def- parse-dwarfdump-uuid ((txt str)) -> str
+  (let ((p (string-find txt "UUID: " 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((s0 (fx+ p 6))
+             (n (len txt))
+             (sp (string-find txt " " s0))
+             (nl (string-find txt "\n" s0))
+             (e1 (if (fx>= sp 0) sp n))
+             (e2 (if (fx>= nl 0) (if (fx< nl e1) nl e1) e1)))
+        (sub txt s0 e2)))))
+
+;; Check 5: Darwin-host direct link `-g` + `.dSYM` generation, UUID parity, and failed-`dsymutil` preservation.
+(def- test-darwin-host-direct-dsym ((tmp str) (man str) (dd str)) -> i64 (!io !fs !exec !try)
+  (if (not (host-darwin-p))
+    (progn (print "[SKIP] darwin -g direct link + dSYM: macOS host not found") 0)
+    (let* ((cdir (cat tmp "/cache_darwin_direct"))
+           (out (cat tmp "/darwin_direct_app"))
+           (dsym (cat out ".dSYM"))
+           (bad-ds (cat tmp "/fail_dsymutil"))
+           (r (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler"
+                              "--cache-dir" cdir "--target" "aarch64-apple-darwin"
+                              "-g" "--debug-prefix-map" (cat tmp "=/p7dbg"))))
+           (run-r (if (fx= (at r 0) 0) (sys-exec (list out "--call" "main") "") (list 1 "" "")))
+           (dst (sys-stat dsym))
+           (orig-sha (file-sha out))
+           (dd-tool (let ((d0 (find-tool "dwarfdump"))) (if (equal d0 "") dd d0)))
+           (f0 (report (and (fx= (at r 0) 0) (pairp dst) (nth 3 dst)
+                            (fx= (car run-r) 0) (has-sub (cadr run-r) "54"))
+                 "darwin -g direct link: emits <out>.dSYM and executable runs cleanly (54)"
+                 (cat (at r 1) (at r 2) " run=" (cadr run-r) (nth 2 run-r))))
+           (f1 (if (equal dd-tool "")
+                 (progn (print "[SKIP] darwin -g direct link dSYM verify/UUID: dwarfdump not found") 0)
+                 (let* ((vr (sys-exec (list dd-tool "--verify" dsym) ""))
+                        (u1 (sys-exec (list dd-tool "--uuid" out) ""))
+                        (u2 (sys-exec (list dd-tool "--uuid" dsym) ""))
+                        (id1 (parse-dwarfdump-uuid (cadr u1)))
+                        (id2 (parse-dwarfdump-uuid (cadr u2))))
+                   (report (and (fx= (car vr) 0) (has-sub (cadr vr) "No errors.")
+                                (fx= (car u1) 0) (fx= (car u2) 0)
+                                (fx> (len id1) 0) (equal id1 id2))
+                     "darwin -g direct link: dwarfdump --verify No errors. and dSYM UUID matches executable"
+                     (cat "verify=" (cadr vr) (nth 2 vr) " u1=" id1 " u2=" id2)))))
+           (_wf (bytes-write-file "#!/bin/sh\nexit 1\n" bad-ds 493))
+           (rf (sys-exec (list "/bin/sh" "-c"
+                  (cat "DSYMUTIL='" bad-ds "' build/alien-link --manifest '" man "' --out '" out
+                       "' --compiler build/alien-compiler --cache-dir '" cdir
+                       "' --target aarch64-apple-darwin -g")) ""))
+           (f2 (report (and (not (fx= (car rf) 0)) (fx> (len orig-sha) 0) (equal orig-sha (file-sha out)))
+                 "darwin -g direct link: failed dsymutil fails closed without destroying pre-existing <out>"
+                 (cat "rc=" (str (car rf)) " sha=" orig-sha " vs " (file-sha out)))))
+      (fx+ f0 (fx+ f1 f2)))))
+
+;; Check 6: Linux ELF64 `--acr -g` and `--acr-coop -g` via `alien-link` (x64 + a64) and `alien --xao-cache`.
+(def- test-linux-acr-dbg ((tmp str) (f-main str) (man str) (dd str)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (cat tmp "/cache_acr_dbg"))
+         (e-acr (cat tmp "/lin_acr_dbg.elf"))
+         (e-coop (cat tmp "/lin_acrcoop_dbg.elf"))
+         (e-cli (cat tmp "/cli_acr_dbg.elf"))
+         (e-a64 (cat tmp "/a64_acr_dbg.elf"))
+         (r-acr (run-link (list "--manifest" man "--out-elf" e-acr "--compiler" "build/alien-compiler"
+                                "--cache-dir" cdir "--target" "x86_64-linux" "--acr" "-g"
+                                "--debug-prefix-map" (cat tmp "=/p7acr"))))
+         (r-coop (run-link (list "--manifest" man "--out-elf" e-coop "--compiler" "build/alien-compiler"
+                                 "--cache-dir" cdir "--target" "x86_64-linux" "--acr-coop" "-g"
+                                 "--debug-prefix-map" (cat tmp "=/p7acr"))))
+         (r-cli (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--xao-cache" cdir
+                                "--acr" "-g" "--debug-prefix-map" (cat tmp "=/p7acr") "--bin" e-cli) ""))
+         (r-a64 (run-link (list "--manifest" man "--out-elf" e-a64 "--compiler" "build/alien-compiler"
+                                "--cache-dir" cdir "--target" "aarch64-linux" "--acr" "-g"
+                                "--debug-prefix-map" (cat tmp "=/p7acr"))))
+         (run-acr (if (fx= (at r-acr 0) 0) (sys-exec (list e-acr "--call" "main") "") (list 1 "" "")))
+         (run-coop (if (fx= (at r-coop 0) 0) (sys-exec (list e-coop "--call" "main") "") (list 1 "" "")))
+         (run-cli (if (fx= (car r-cli) 0) (sys-exec (list e-cli "--call" "main") "") (list 1 "" "")))
+         (qemu (find-tool "qemu-aarch64"))
+         (f0 (report (and (fx= (at r-acr 0) 0) (fx= (car run-acr) 0) (has-sub (cadr run-acr) "54")
+                          (fx= (at r-coop 0) 0) (fx= (car run-coop) 0) (has-sub (cadr run-coop) "54")
+                          (fx= (car r-cli) 0) (fx= (car run-cli) 0) (has-sub (cadr run-cli) "54")
+                          (fx= (at r-a64 0) 0) (fx> (len (file-sha e-a64)) 0))
+               "linux --acr -g: alien-link (--acr/--acr-coop x64, --acr a64) + alien --xao-cache build & run (54)"
+               (cat (at r-acr 1) (at r-acr 2) " | " (at r-coop 1) (at r-coop 2) " | " (nth 2 r-cli) " | " (at r-a64 1) (at r-a64 2))))
+         (f1 (verify-dwarf dd e-acr "DW_AT_comp_dir" "/p7acr/main.aln" "linux x64 alien-link --acr -g: llvm-dwarfdump --verify No errors."))
+         (f2 (verify-dwarf dd e-coop "DW_AT_comp_dir" "/p7acr/main.aln" "linux x64 alien-link --acr-coop -g: llvm-dwarfdump --verify No errors."))
+         (f3 (verify-dwarf dd e-cli "DW_AT_comp_dir" "/p7acr/main.aln" "linux x64 alien --acr -g --xao-cache: llvm-dwarfdump --verify No errors."))
+         (f4 (verify-dwarf dd e-a64 "DW_AT_comp_dir" "/p7acr/main.aln" "linux a64 alien-link --acr -g: llvm-dwarfdump --verify No errors."))
+         (f5 (if (equal qemu "")
+               (progn (print "[SKIP] linux a64 alien-link --acr -g execution: qemu-aarch64 not found") 0)
+               (let ((rq (sys-exec (list qemu e-a64 "--call" "main") "")))
+                 (report (and (fx= (car rq) 0) (has-sub (cadr rq) "54"))
+                   "linux a64 alien-link --acr -g: executes cleanly under qemu-aarch64 (54)"
+                   (cat "rc=" (str (car rq)) " out=" (cadr rq) (nth 2 rq)))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+;; Check 7: Fail-closed rejection of `--acr` / `--acr-coop` on Apple Silicon & Win64 and `--debug-prefix-map` without `-g`.
+(def- test-acr-dbg-rejection ((tmp str) (man str)) -> i64 (!io !exec)
+  (let* ((cdir (cat tmp "/cache_neg"))
+         (out (cat tmp "/neg_out"))
+         (r-mac (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-darwin" "--acr" "-g")))
+         (r-ios (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-ios" "--acr-coop" "-g")))
+         (r-sim (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-ios-sim" "--acr" "-g")))
+         (r-win (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "x86_64-pc-windows-msvc" "--acr" "-g")))
+         (r-nom (run-link (list "--manifest" man "--out" out "--compiler" "build/alien-compiler" "--cache-dir" cdir "--target" "aarch64-apple-darwin" "--debug-prefix-map" "/a=/b")))
+         (ok-acr (and (not (fx= (at r-mac 0) 0)) (has-sub (cat (at r-mac 1) (at r-mac 2)) "--acr")
+                      (not (fx= (at r-ios 0) 0)) (has-sub (cat (at r-ios 1) (at r-ios 2)) "--acr")
+                      (not (fx= (at r-sim 0) 0)) (has-sub (cat (at r-sim 1) (at r-sim 2)) "--acr")
+                      (not (fx= (at r-win 0) 0)) (has-sub (cat (at r-win 1) (at r-win 2)) "--acr")))
+         (f0 (report ok-acr
+               "negative: --acr/--acr-coop with -g fails closed on Apple Silicon (macOS/iOS/iOS-Sim) and Win64"
+               (cat (at r-mac 1) (at r-ios 1) (at r-sim 1) (at r-win 1))))
+         (f1 (report (and (not (fx= (at r-nom 0) 0)) (has-sub (cat (at r-nom 1) (at r-nom 2)) "requires -g"))
+               "negative: --debug-prefix-map without -g fails closed on Apple Silicon"
+               (cat (at r-nom 1) (at r-nom 2)))))
+    (fx+ f0 f1)))
+
+;; Run all alien-link -g parity checks and return 0 on pass, 1 on failure.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "p7_alink_dbg"
+    (lambda ((tmp str)) -> i64
+      (let* ((f-mod (cat tmp "/mod_math.aln"))
+             (f-main (cat tmp "/main.aln"))
+             (man (cat tmp "/app.manifest"))
+             (dd (find-tool "llvm-dwarfdump"))
+             (nm (find-tool "llvm-nm"))
+             (ro (find-tool "llvm-readobj")))
+        (bytes-write-file
+          (cat "(module mod_math\n"
+               "  (export add-scaled)\n"
+               "  (def add-scaled ((a i64) (b i64)) -> i64 !io\n"
+               "    (let* ((scaled (fx* a 10))\n"
+               "           (total (fx+ scaled b)))\n"
+               "      (print scaled)\n"
+               "      (fx+ total (fx- scaled scaled)))))\n")
+          f-mod 384)
+        (bytes-write-file
+          (cat "(import mod_math :as m)\n"
+               "(def compute ((n i64)) -> i64 !io\n"
+               "  (let* ((base (fx+ n 1))\n"
+               "         (delta (fx+ n 2))\n"
+               "         (ans (m/add-scaled base delta)))\n"
+               "    (print base)\n"
+               "    (fx+ ans (fx+ base delta))))\n"
+               "(def main () -> i64 !io\n"
+               "  (compute 3))\n")
+          f-main 384)
+        (bytes-write-file (cat f-mod "\n" f-main "\n") man 384)
+        (let* ((f0 (test-darwin-dbg tmp man dd nm))
+               (f1 (test-ios-target-dbg tmp man dd "aarch64-apple-ios" 2 "ios"))
+               (f2 (test-ios-target-dbg tmp man dd "aarch64-apple-ios-sim" 7 "iossim"))
+               (f3 (test-win64-dbg tmp man dd nm))
+               (f4 (test-linux-bss-shdr-sync tmp man dd ro))
+               (f5 (test-darwin-host-direct-dsym tmp man dd))
+               (f6 (test-linux-acr-dbg tmp f-main man dd))
+               (f7 (test-acr-dbg-rejection tmp man))
+               (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+          (if (fx= fails 0)
+            (progn (print "ALL P7 ALIEN-LINK -g PARITY CHECKS PASSED!") 0)
+            (progn (print (cat "P7 ALIEN-LINK -g PARITY FAILED: " (str fails) " check(s)")) 1)))))))
