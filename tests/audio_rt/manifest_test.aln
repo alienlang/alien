@@ -132,12 +132,50 @@
          ((res/Ok _) (error "[FAIL] manifest_test: accepted unpaired capture bus without validity")))
        0))))
 
+;; Verify Phase 3 modular synth/FX kernels and Win64 COFF manifest bundle positive & negative invariants.
+(def- t-phase3-and-coff () -> i64
+  (progn
+    (check-kernel "fm4_synth" "adsp_fm4_synth" "adsp_fm4_synth" "fused")
+    (check-kernel "wt_synth" "adsp_wt_synth" "adsp_wt_synth" "fused")
+    (check-kernel "granular" "adsp_granular" "adsp_granular" "fused")
+    (check-kernel "zdf_ladder" "adsp_zdf_ladder" "adsp_zdf_ladder" "fused")
+    (check-kernel "tape_sat" "adsp_tape_sat" "adsp_tape_sat" "fused")
+    (check-kernel "shimmer_delay" "adsp_shimmer_delay" "adsp_shimmer_delay" "fused")
+    (match (man/kernel-program "fm4_synth")
+      ((res/Err m) (error (cat "[FAIL] manifest_test: fm4_synth lookup: " m)))
+      ((res/Ok p)
+       (match (man/build-x64-coff-bundle p (mini-model))
+         ((res/Err m) (error (cat "[FAIL] manifest_test: build-x64-coff-bundle fm4_synth: " m)))
+         ((res/Ok cb)
+          (let* ((cm (man/xbundle-manifest cb))
+                 (bad-cb (man/make-X64Bundle (man/xbundle-prefix cb) (man/xbundle-stem cb)
+                                             (man/xbundle-elf cb) (man/xbundle-header cb)
+                                             (man/xbundle-cert cb) cm
+                                             (man/xbundle-header-sha cb) (man/xbundle-elf-sha cb)
+                                             (man/xbundle-cert-sha cb))))
+            (progn
+              (assert-true (man/verify-x64-coff-bundle cb) "verify-x64-coff-bundle must succeed")
+              (assert-true (not (man/verify-x64-coff-bundle bad-cb))
+                           "verify-x64-coff-bundle must reject swapped digests")
+              (assert-true (has-p cm "\"schema\": \"adsp-x64-coff-bundle-v1\"") "coff schema")
+              (assert-true (has-p cm "\"target\": \"x86_64-windows-coff\"") "coff target")
+              (assert-true (has-p cm "\"coff_x64\": { \"file\": \"adsp_fm4_synth.x86_64.obj\"")
+                           "coff artifact entry")))))))
+    (match (man/kernel-program "fm4_synth_unfused")
+      ((res/Err m) (error (cat "[FAIL] manifest_test: fm4_synth_unfused lookup: " m)))
+      ((res/Ok pu)
+       (match (man/build-x64-coff-bundle pu (mini-model))
+         ((res/Err _) 0)
+         ((res/Ok _) (error "[FAIL] manifest_test: build-x64-coff-bundle accepted unfused profile")))))
+    0))
+
 ;; Suite entry point: returns 0 when all manifest checks pass.
 (def main () -> i64
   (progn
     (t-primitives)
     (t-negatives)
     (t-wasm-buses)
+    (t-phase3-and-coff)
     (check-kernel "gain_mix" "adsp_w1_gain_mix" "adsp_w1_gain_mix" "fused")
     (check-kernel "gain_mix_unfused" "adsp_w1_gain_mix" "adsp_w1_gain_mix_unfused" "unfused")
     (check-kernel "biquad8" "adsp_w1_biquad8" "adsp_w1_biquad8" "fused")
