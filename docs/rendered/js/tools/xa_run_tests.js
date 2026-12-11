@@ -3236,6 +3236,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       "zerogapcg",
       xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", [
+      repo,
+      needCd,
+      "r434fe",
+      xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", null),
+      envS
     ])
   ];
 }
