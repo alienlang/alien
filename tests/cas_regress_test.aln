@@ -260,19 +260,40 @@
         (cons "900 nested sin calls parse under the default limits" (match (c/cas-parse (cl) (cat (rep "sin(" 900) "x" (rep ")" 900))) ((r/Ok e) (fx= (c/cas-depth e) 901)) ((r/Err _m) nil)))
         (cons "1,100 nested parentheses exceed the default depth" (eerr-p (c/cas-parse (cl) (cat (rep "(" 1100) "x" (rep ")" 1100)))))))
 
+;; M5: decimal zero-exponent bounds, dec-to-int digit cap, rational max-digits enforcement, and O(1)-stack nbits.
+(def- m5-checks () -> (list (pair str bool))
+  (let* ((dl (d/dec-limits-default))
+         (rl64 (q/rat-limits 64))
+         (rl60k (q/rat-limits 60000))
+         (zpos (match (d/dec-parse-exact dl "0E+2000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (zneg (match (d/dec-parse-exact dl "-0E+2000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (big1 (match (d/dec-parse-exact dl "1E+20000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (ok1 (match (d/dec-parse-exact dl "1E+19999") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (r50k (q/rat-from-str rl60k (rep "9" 50000))))
+    (list (cons "dec-to-int(0E+2000000) is Ok 0" (match (d/dec-to-int dl zpos (d/rnd-half-even)) ((r/Ok n) (= n 0)) ((r/Err _e) nil)))
+          (cons "dec-to-int(1E+20000) (20001 digits) rejected under max-digits 20000" (match (d/dec-to-int dl big1 (d/rnd-half-even)) ((r/Ok _n) nil) ((r/Err _e) t)))
+          (cons "dec-to-int(1E+19999) (20000 digits) succeeds" (match (d/dec-to-int dl ok1 (d/rnd-half-even)) ((r/Ok n) (> n 0)) ((r/Err _e) nil)))
+          (cons "dec-to-plain(0E+2000000) is Ok 0" (match (d/dec-to-plain dl zpos) ((r/Ok s) (equal s "0")) ((r/Err _e) nil)))
+          (cons "dec-to-plain(-0E+2000000) is Ok -0" (match (d/dec-to-plain dl zneg) ((r/Ok s) (equal s "-0")) ((r/Err _e) nil)))
+          (cons "rat-from-str rejects 65-digit int under max-digits 64" (match (q/rat-from-str rl64 (rep "9" 65)) ((r/Ok _v) nil) ((r/Err _e) t)))
+          (cons "rat-from-str rejects 65-digit numerator under max-digits 64" (match (q/rat-from-str rl64 (cat (rep "9" 65) "/1")) ((r/Ok _v) nil) ((r/Err _e) t)))
+          (cons "rat-from-str rejects 64-digit*10^64 under max-digits 64" (match (q/rat-from-str rl64 (cat (rep "9" 64) "e+64")) ((r/Ok _v) nil) ((r/Err _e) t)))
+          (cons "rat-from-str accepts 64-digit int and 1e63 under max-digits 64" (and (r/ok-p (q/rat-from-str rl64 (rep "9" 64))) (r/ok-p (q/rat-from-str rl64 "1e63"))))
+          (cons "tail-recursive nbits handles 50000-digit rat-pow" (match r50k ((r/Ok v) (r/ok-p (q/rat-pow rl60k v 1))) ((r/Err _e) nil))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
 ;; The finding identifiers in order.
-(def- ids () -> (list str) (list "C1" "C2" "C3" "H1" "H2" "H3" "H4" "H5" "H6" "H7" "M1" "M2" "M3" "M4"))
+(def- ids () -> (list str) (list "C1" "C2" "C3" "H1" "H2" "H3" "H4" "H5" "H6" "H7" "M1" "M2" "M3" "M4" "M5"))
 
 ;; The checks of one finding.
 (def- group ((id str)) -> (list (pair str bool))
   (cond ((equal id "C1") (c1-checks)) ((equal id "C2") (c2-checks)) ((equal id "C3") (c3-checks)) ((equal id "H1") (h1-checks))
         ((equal id "H2") (h2-checks)) ((equal id "H3") (h3-checks)) ((equal id "H4") (h4-checks)) ((equal id "H5") (h5-checks))
         ((equal id "H6") (h6-checks)) ((equal id "H7") (h7-checks)) ((equal id "M1") (m1-checks)) ((equal id "M2") (m2-checks))
-        ((equal id "M3") (m3-checks)) ((equal id "M4") (m4-checks)) (t nil)))
+        ((equal id "M3") (m3-checks)) ((equal id "M4") (m4-checks)) ((equal id "M5") (m5-checks)) (t nil)))
 
 ;; Runs one finding's group under xa-try with a time bound; returns the number of failures.
 (def- run-group ((id str) (bound-ms i64)) -> i64 (!io !try)
