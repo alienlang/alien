@@ -1752,21 +1752,6 @@
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
         (t nil)))))
 
-;; Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
-(def xa-air-opt-h-inline-build-data-kinds (data-list acc)
-  (if (null data-list)
-    acc
-    (let* ((d (car data-list))
-           (name (str (nth 0 d)))
-           (kind (str (nth 1 d)))
-           (payload (nth 2 d))
-           (next (put acc name kind)))
-      (xa-air-opt-h-inline-build-data-kinds (cdr data-list)
-        (if (and (equal kind "vec") (vecp payload))
-          (let ((old (get acc 'literal-vecs)))
-            (put next 'literal-vecs (put (if (null old) (map) old) name payload)))
-          next)))))
-
 ;; Indexes each module function name to its declared AIR return-type list.
 (def- xa-air-opt-h-inline-build-rets-map (fns acc)
   (if (null fns) acc
@@ -2824,7 +2809,7 @@
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 ;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-opt-h-mv-stamp-fns
+  (xa-air-opt-h-mv-stamp-fns-dk
     (xa-air-w13b-promote-mod
       (xa-air-ipa-ret-sroa
         (xa-air-opt-h-inline-leaf-loops-fns
@@ -2834,7 +2819,8 @@
               data-kinds))
           data-kinds)
         data-kinds)
-      data-kinds)))
+      data-kinds)
+    data-kinds))
 
 ;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
 ;; sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
@@ -2844,7 +2830,7 @@
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-opt-h-mv-stamp-fns
+           (nfuns (xa-air-opt-h-mv-stamp-fns-dk
                     (xa-air-w13b-promote-mod
                       (xa-air-ipa-ret-sroa
                         (xa-air-opt-h-inline-leaf-loops-fns
@@ -2853,7 +2839,8 @@
                             data-kinds)
                           data-kinds)
                         data-kinds)
-                      data-kinds))))
+                      data-kinds)
+                    data-kinds)))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))
