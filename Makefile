@@ -1220,13 +1220,19 @@ verify-dw: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 
-# Verify the Init-only AlienTouch LazyList, Wave 3, ARM64/Wasm32 and C11 model proofs (lib/touch/verify_touch_theorems.lean)
-# with the canonical proof gate, including its AlienTouch headline-theorem manifest. FAILS, exit 1, if lean is missing.
-verify-touch: build/alien-compiler build/alien build/alien-run
+# AlienTouch extracted Lean 4 files (generated extraction + proofs; referenced by verify-touch, verify-domains, and check-test-hygiene).
+TOUCH_LEAN_FILES := bench/verify/touch/TouchExtracted.lean bench/verify/touch/TouchExtractedProof.lean
+
+# Verify the Init-only AlienTouch proofs (lib/touch/verify_touch_theorems.lean + extracted bench/verify/touch/TouchExtractedProof.lean)
+# with the canonical proof gate, including fresh alien-lean extraction drift and clean-scope contract re-check. FAILS, exit 1, if lean is missing.
+verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	[ -f lib/touch/verify_touch_theorems.lean ] || { echo "ERROR: missing lib/touch/verify_touch_theorems.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean
+	for req in lib/touch/verify_touch_theorems.lean $(TOUCH_LEAN_FILES) bench/verify/touch/TouchExtractedContract.txt; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/touch/TouchExtractedProof.lean
 
 # Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (lib/browser/verify_sec_theorems.lean).
 # FAILS, exit 1, if lean is missing.
@@ -1271,14 +1277,15 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
 	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean \
-	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
+	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
+	bench/verify/touch/TouchExtractedProof.lean bench/verify/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
 verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) $(TOUCH_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/touch/TouchExtractedContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
