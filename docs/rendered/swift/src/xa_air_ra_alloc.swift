@@ -2282,10 +2282,11 @@ private func xaAirRaLsLoopU(_ sortedIvs: Any?, _ cx: Any?, _ locMap: Any?, _ act
     }
 }
 
-/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+/// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`, refilling any
+/// earlier-spilled intervals whose blocking occupant was later evicted.
 private func xaAirRaLsRun(_ sortedIvs: Any?, _ cx: Any?, _ target: Any?, _ wst: Any?) -> Any? {
     let n = Int64(xaAirRaTgtRegNames(target).count)
-    return xaAirRaLsLoopU(
+    let st = xaAirRaLsLoopU(
         sortedIvs,
         cx,
         [:],
@@ -2295,6 +2296,7 @@ private func xaAirRaLsRun(_ sortedIvs: Any?, _ cx: Any?, _ target: Any?, _ wst: 
         0,
         i64VecMake(n, -1)
     )
+    return xaAirRaLxRefillSpills(sortedIvs, cx, st)
 }
 
 /// Drives the linear-scan allocator across all intervals sorted by start position.
@@ -4038,12 +4040,17 @@ func xaAirRaAllocate(_ mfn: Any?, _ target: Any?) -> Any? {
     return xaAirRaAllocateOpts(mfn, target, true)
 }
 
-/// True when an `h.const` operand is a non-pointer immediate one instruction materializes on `tname`: nil, or a
-/// fixnum whose tagged word fits a sign-extended imm32 (x86-64) or one movz/movn (AArch64).
+/// True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
+/// fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
 func xaAirRaRematImmP(_ a: Any?, _ tname: Any?) -> Any? {
     if !pairp(a) {
         return nil
     } else if a.0 == "imm-nil" {
+        return true
+    } else if (tname == "x86-64" &&
+        (a.0 == "imm-t" ||
+            a.0 == "imm-sym" ||
+            (a.0 == "imm-str" && pairp(a.1) && stringp(nth(1, a)) && Int64((nth(1, a)).count) == 0))) {
         return true
     } else if (a.0 == "imm-i" && pairp(a.1) && numberp(nth(1, a))) {
         let n = nth(1, a)
@@ -4682,10 +4689,11 @@ func xaAirRaRematPresplit(_ airFn0: Any?, _ target: Any?) -> Any? {
     if (sc == nil || !(nth(4, sc) != nil) || Int64((nth(0, sc)).count) == 0) {
         return airFn
     } else {
-        let split = xaAirRaRematPresplitKeep(
+        let split = xaAirRaRematPresplitKeepBlks(
             xaAirRaRematSpSplitU(blocks, 0, nb, 0, nil, 0, nil, 0, nth(2, sc), nth(3, sc), nth(1, sc), [:]),
             nth(0, sc),
-            target
+            target,
+            airFn
         )
         if Int64(split.count) == 0 {
             return airFn
