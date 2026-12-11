@@ -391,12 +391,15 @@
   (def adme-is-sealed-magic-p ((raw str)) -> bool
     (and (fx>= (len raw) 4) (string-eq-at raw 0 (ADME-MAGIC))))
 
-  ;; True iff slot is a 64 KiB ADMN v1 manifest slot carrying ADMN-FLAG-SEALED (bit 0 at offset 18..19).
+  ;; True iff slot is a 64 KiB ADMN v1 manifest slot carrying ADMN-FLAG-SEALED AND non-zero cipher suite bits
+  ;; (distinguishing sealed manifests from unsealed ADMS v2 manifests whose feature bit r1=1 has suite=0).
   (def adme-is-sealed-manifest-p ((slot str)) -> bool
     (and (fx= (len slot) (sg/ADMN-SLOT-BYTES))
          (string-eq-at slot 0 "ADMN")
          (fx= (bytes-u32-at slot 4) (sg/ADMN-VERSION))
-         (not (fx= (fxand (bytes-u16-at slot 18) (ADMN-FLAG-SEALED)) 0))))
+         (let ((fl (bytes-u16-at slot 18)))
+           (and (not (fx= (fxand fl (ADMN-FLAG-SEALED)) 0))
+                (not (fx= (fxand fl 14) 0))))))
 
   ;; Validate ADMN offset 18..19 seal_flags: Ok 0 (unsealed), Ok 1 (sealed suite 1), or fail closed.
   (def adme-check-manifest-flags ((flags i64)) -> (res/Result i64 SealErr)

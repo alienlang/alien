@@ -1831,6 +1831,88 @@ static void run_full_tests(AdmShell *sh) {
     free(resp);
 }
 
+/* External test hook from adm_core.c for barrier-controlled mid-flight ckpt_in_flight & post-flush readback tamper. */
+/* Declared in adm_core.h under ADM_ENABLE_TEST_HOOKS. */
+
+typedef struct CkptTamperCtx {
+    int mode; /* 1=flip payload, 2=flip trailer, 3=append byte, 4=barrier, 5=CRC-valid bad ADRS dir, 6=ADRG-only flip */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+} CkptTamperCtx;
+
+static void ckpt_tamper_hook(AdmDbHandle *h, const char *seg_name, void *vctx) {
+    CkptTamperCtx *ctx = (CkptTamperCtx *)vctx;
+    if (ctx == NULL || h == NULL || seg_name == NULL) return;
+    AdmStoreHandle *sth = adm_db_store_handle(h);
+    if (ctx->mode == 4) {
+        pthread_mutex_lock(&ctx->mu);
+        ctx->entered = true;
+        pthread_cond_signal(&ctx->cv);
+        while (!ctx->release) {
+            pthread_cond_wait(&ctx->cv, &ctx->mu);
+        }
+        pthread_mutex_unlock(&ctx->mu);
+        return;
+    }
+    if (ctx->mode == 6) {
+        /* Corrupt ONLY ADRG register segment (seg-*-2.adms), leaving ROWS segment untouched! */
+        size_t slen = strlen(seg_name);
+        if (slen < 7u || strcmp(seg_name + slen - 7u, "-2.adms") != 0) return;
+    }
+    if (sth == NULL || sth->ed_fd < 0) return;
+    int fd = openat(sth->ed_fd, seg_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= 84) {
+        if (ctx->mode == 1 || ctx->mode == 6) {
+            uint8_t b = 0u;
+            off_t pos = (st.st_size > 200) ? 120 : 80;
+            if (pread(fd, &b, 1u, pos) == 1) {
+                b ^= 0x01u;
+                (void)pwrite(fd, &b, 1u, pos);
+            }
+        } else if (ctx->mode == 2) {
+            uint8_t b = 0u;
+            off_t pos = st.st_size - 1;
+            if (pread(fd, &b, 1u, pos) == 1) {
+                b ^= 0x01u;
+                (void)pwrite(fd, &b, 1u, pos);
+            }
+        } else if (ctx->mode == 3) {
+            uint8_t z = 0x5Au;
+            (void)pwrite(fd, &z, 1u, st.st_size);
+        } else if (ctx->mode == 5) {
+            /* CRC-consistent malformed ADRS directory: corrupt nrows in dir entry 0 and recompute block 0 & meta CRC! */
+            uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+            if (buf != NULL && pread(fd, buf, (size_t)st.st_size, 0) == st.st_size) {
+                uint32_t ver = adm_get_le32(buf + 4u);
+                uint64_t pay_len = adm_get_le64(buf + 64u);
+                if (ver == 2u && pay_len >= 48u && memcmp(buf + 80u, "ADRS", 4u) == 0) {
+                    uint32_t dir_off = adm_get_le32(buf + 80u + 12u);
+                    if (dir_off + 24u <= pay_len && dir_off + 24u <= 65536u) {
+                        /* Corrupt nrows to 999999 (breaks offs_off == pk_off + nrows * 8) while keeping ALL CRCs valid! */
+                        adm_put_le32(buf + 80u + dir_off + 8u, 999999u);
+                        size_t b0_len = (pay_len > 65536u) ? 65536u : (size_t)pay_len;
+                        uint32_t b0_crc = adm_crc32c(buf + 80u, b0_len);
+                        uint32_t nb = (uint32_t)((pay_len + 65535u) >> 16);
+                        size_t ft_off = (size_t)(80u + pay_len);
+                        size_t ft_len = 20u + (size_t)nb * 4u;
+                        adm_put_le32(buf + ft_off + 16u, b0_crc);
+                        uint32_t mcrc = adm_crc32c_update(adm_crc32c(buf, 80u), buf + ft_off, ft_len - 4u);
+                        adm_put_le32(buf + ft_off + ft_len - 4u, mcrc);
+                        (void)pwrite(fd, buf, (size_t)st.st_size, 0);
+                    }
+                }
+            }
+            free(buf);
+        }
+        (void)fsync(fd);
+    }
+    (void)close(fd);
+}
+
 #ifdef ADM_HAS_SEAL
 static void build_dummy_admc_c(uint8_t out[68], uint8_t kind, uint64_t gid) {
     memset(out, 0, 68u);
@@ -2370,6 +2452,22 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
             }
             uint64_t sfl = 0u;
             CHECK(adm_db_flush(sdb, &sfl) == ADM_OK, "seal-3m: flush before >3MiB checkpoint");
+            /* Sealed handle rejects seg_format == 2 and tampered ADME v1 ciphertext readback with 0 manifest bump! */
+            CHECK(adm_db_set_seg_format(sdb, 2) == ADM_ERR_BAD_ARG,
+                  "seal-3m: adm_db_set_seg_format(2) rejected on sealed handle");
+            {
+                uint64_t sgen0 = 0u, sgen1 = 0u;
+                CHECK(adm_db_manifest_generation(sdb, &sgen0) == ADM_OK, "seal-3m: read gen before tamper");
+                CkptTamperCtx stctx;
+                memset(&stctx, 0, sizeof(stctx));
+                stctx.mode = 1;
+                adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &stctx);
+                int32_t tst = adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen);
+                adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+                CHECK(tst != ADM_OK, "seal-3m: tampered ADME v1 checkpoint readback fails closed");
+                CHECK(adm_db_manifest_generation(sdb, &sgen1) == ADM_OK && sgen1 == sgen0,
+                      "seal-3m: tampered ADME v1 checkpoint publishes ZERO manifest slot");
+            }
             CHECK(adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen) == ADM_OK,
                   "seal-3m: >3 MiB streamed sealed checkpoint succeeds");
             CHECK(adm_db_close(sdb) == ADM_OK, "seal-3m: close after >3MiB checkpoint");
@@ -3169,6 +3267,394 @@ static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const ch
     buf_free(&msg);
 }
 
+typedef struct BusyThreadArg {
+    AdmDbHandle *db;
+    int32_t rc;
+} BusyThreadArg;
+
+static void *run_ckpt_thread(void *varg) {
+    BusyThreadArg *a = (BusyThreadArg *)varg;
+    uint8_t *rb = (uint8_t *)malloc(262144u);
+    size_t rl = 0u;
+    a->rc = adm_db_maintain_checkpoint(a->db, rb, 262144u, &rl);
+    free(rb);
+    return NULL;
+}
+
+static void build_create_sync_table_p2(Buf *msg, const char *tbl_name, int64_t replica_id, const uint8_t salt[8]) {
+    Buf body;
+    buf_init(&body, 2048u);
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, tbl_name);
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 1); /* sync_granularity = cell */
+      mv_int(&body, 0);
+      mv_list(&body, 3u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 3); mv_str(&body, "rank"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_FULL);
+    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, replica_id);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt, 8u);
+    mv_int(&body, 1);
+    finish_admq(msg, 1u, &body);
+    buf_free(&body);
+}
+
+static void run_r2_p2_adms_v2_tests(AdmShell *sh) {
+    Buf body, msg;
+    buf_init(&body, 65536u);
+    buf_init(&msg, 65536u);
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+
+    /* 1. Create DUR-MODE-FULL DB, write 300 ~512B rows (~160 KiB -> >=3 64KiB blocks). */
+    const uint8_t salt[8] = {41, 42, 43, 44, 45, 46, 47, 48};
+    build_create_3col_table(&msg, "items", salt);
+    CHECK(adm_db_create(sh, "r2_p2_v2_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "P2: create r2_p2_v2_db");
+
+    /* 2. AdmOpenOptsV2 ABI validation: bad struct_size, bad abi_version, bad open_verify, bad seg_format. */
+    AdmOpenOptsV2 bad_v2;
+    memset(&bad_v2, 0, sizeof(bad_v2));
+    AdmDbHandle *db_bad = NULL;
+    int32_t w = 0, d = 0;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &bad_v2, &db_bad, &w, &d) == ADM_ERR_BAD_ARG,
+          "P2: AdmOpenOptsV2 rejects struct_size==0");
+    bad_v2.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    bad_v2.abi_version = 99u;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &bad_v2, &db_bad, &w, &d) == ADM_ERR_BAD_ARG,
+          "P2: AdmOpenOptsV2 rejects bad abi_version");
+    bad_v2.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    bad_v2.open_verify = 9;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &bad_v2, &db_bad, &w, &d) == ADM_ERR_BAD_ARG,
+          "P2: AdmOpenOptsV2 rejects bad open_verify");
+    bad_v2.open_verify = 0;
+    bad_v2.seg_format_override = 7;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &bad_v2, &db_bad, &w, &d) == ADM_ERR_BAD_ARG,
+          "P2: AdmOpenOptsV2 rejects bad seg_format_override");
+
+    /* 3. Open via AdmOpenOptsV2 (writable, mmap=1), verify raw act==30 blocked, switch seg_format -> 2,
+     *    write 300 rows, checkpoint ADMS v2! */
+    AdmOpenOptsV2 opts_w;
+    memset(&opts_w, 0, sizeof(opts_w));
+    opts_w.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    opts_w.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    opts_w.require_writable = 1;
+    opts_w.mmap_override = 1;
+    AdmDbHandle *db = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_w, &db, &w, &d) == ADM_OK && db != NULL,
+          "P2: adm_db_open_with_opts2 writable open succeeds");
+
+    body.len = 0u;
+    mv_list(&body, 3u);
+    mv_int(&body, 30); mv_int(&body, 2); mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 70u, &body);
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+          "P2: adm_db_exec_raw unconditionally blocks OP-MAINTAIN act == 30");
+
+    CHECK(adm_db_set_seg_format(db, 2) == ADM_OK, "P2: adm_db_set_seg_format(2) succeeds");
+    CHECK(adm_db_set_seg_format(db, 9) == ADM_ERR_BAD_ARG, "P2: adm_db_set_seg_format(9) fails bad arg");
+
+    char pad[513];
+    memset(pad, 'q', 512u);
+    pad[512] = '\0';
+    for (int64_t b0 = 1; b0 <= 300; b0 += 100) {
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 100u);
+        for (int64_t k = b0; k < b0 + 100; k++) {
+            mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+            mv_list(&body, 2u); mv_int(&body, k);
+            mv_list(&body, 3u); mv_int(&body, k); mv_str(&body, pad); mv_int(&body, k * 3);
+        }
+        mv_int(&body, INT64_C(64) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK,
+              "P2: write 100-row batch");
+    }
+    uint64_t fl = 0u;
+    CHECK(adm_db_flush(db, &fl) == ADM_OK, "P2: flush before ADMS v2 checkpoint");
+
+    /* 4. Barrier-controlled mid-flight checkpoint test: pause checkpoint mid-flight and call
+     *    adm_db_set_seg_format(1) from another thread -> MUST immediately return ADM_ERR_BUSY! */
+    CkptTamperCtx bctx;
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.mode = 4;
+    pthread_mutex_init(&bctx.mu, NULL);
+    pthread_cond_init(&bctx.cv, NULL);
+    adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &bctx);
+
+    BusyThreadArg targ = { db, -999 };
+    pthread_t cth;
+    CHECK(pthread_create(&cth, NULL, run_ckpt_thread, &targ) == 0, "P2: spawn checkpoint thread");
+    pthread_mutex_lock(&bctx.mu);
+    while (!bctx.entered) {
+        pthread_cond_wait(&bctx.cv, &bctx.mu);
+    }
+    pthread_mutex_unlock(&bctx.mu);
+
+    CHECK(adm_db_set_seg_format(db, 1) == ADM_ERR_BUSY,
+          "P2: mid-flight adm_db_set_seg_format returns ADM_ERR_BUSY immediately before op_mu");
+
+    pthread_mutex_lock(&bctx.mu);
+    bctx.release = true;
+    pthread_cond_signal(&bctx.cv);
+    pthread_mutex_unlock(&bctx.mu);
+    (void)pthread_join(cth, NULL);
+    adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+    pthread_cond_destroy(&bctx.cv);
+    pthread_mutex_destroy(&bctx.mu);
+    CHECK(targ.rc == ADM_OK, "P2: paused ADMS v2 checkpoint completed cleanly");
+    CHECK(adm_db_close(db) == ADM_OK, "P2: close after ADMS v2 checkpoint");
+
+    /* 5. Reopen with ADM_OPEN_VERIFY_LAZY_BLOCK (mmap_override=1) & verify reads + ZERO MADV_WILLNEED (Opus L6)! */
+    adm_test_reset_madv_counts();
+    AdmOpenOptsV2 opts_lazy;
+    memset(&opts_lazy, 0, sizeof(opts_lazy));
+    opts_lazy.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    opts_lazy.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    opts_lazy.require_writable = 1;
+    opts_lazy.mmap_override = 1;
+    opts_lazy.open_verify = ADM_OPEN_VERIFY_LAZY_BLOCK;
+    opts_lazy.seg_format_override = 2;
+    AdmDbHandle *db_lazy = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_lazy, &db_lazy, &w, &d) == ADM_OK && db_lazy != NULL,
+          "P2: reopen ADMS v2 with ADM_OPEN_VERIFY_LAZY_BLOCK succeeds");
+    {
+        uint64_t n_norm = 0u, n_rand = 0u, n_will = 0u;
+        adm_test_get_madv_counts(&n_norm, &n_rand, &n_will);
+        CHECK(n_will == 0u && n_norm >= 1u,
+              "P2: lazy mmap open issues ZERO MADV_WILLNEED calls and defaults to MADV_NORMAL (Opus L6)");
+    }
+    uint8_t pk_buf[2048];
+    size_t pk_len = 0u;
+    CHECK(adm_db_get_pk(db_lazy, 1, 1, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "P2: lazy-block adm_db_get_pk(1) succeeds");
+    CHECK(adm_db_get_pk(db_lazy, 1, 250, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "P2: lazy-block adm_db_get_pk(250) succeeds");
+    uint8_t rng_buf[16384];
+    size_t rng_len = 0u;
+    CHECK(adm_db_range_pk(db_lazy, 1, 10, 15, 10, rng_buf, sizeof(rng_buf), &rng_len) == ADM_OK && rng_len > 0u,
+          "P2: lazy-block adm_db_range_pk(10..15) succeeds");
+    CHECK(adm_db_close(db_lazy) == ADM_OK, "P2: close lazy-block db");
+
+    /* 5b. Sol #2 end-to-end native non-mmap (heap) lazy reopen -> 3 checkpoints -> GET/RANGE/WRITE/4th ckpt! */
+    AdmOpenOptsV2 opts_heap_lazy = opts_lazy;
+    opts_heap_lazy.mmap_override = 2;
+    AdmDbHandle *db_hl = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_heap_lazy, &db_hl, &w, &d) == ADM_OK && db_hl != NULL,
+          "P2: Sol #2 heap lazy reopen succeeds");
+    for (int ci = 0; ci < 3; ci++) {
+        CHECK(adm_db_maintain_checkpoint(db_hl, resp, 262144u, &rlen) == ADM_OK,
+              "P2: Sol #2 heap lazy checkpoint succeeds");
+    }
+    CHECK(adm_db_get_pk(db_hl, 1, 140, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "P2: Sol #2 GET after 3 heap checkpoints succeeds (no 914)");
+    CHECK(adm_db_range_pk(db_hl, 1, 1, 10, 5, rng_buf, sizeof(rng_buf), &rng_len) == ADM_OK && rng_len > 0u,
+          "P2: Sol #2 RANGE after 3 heap checkpoints succeeds");
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 777);
+      mv_list(&body, 3u); mv_int(&body, 777); mv_str(&body, "after3"); mv_int(&body, 7);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db_hl, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+          "P2: Sol #2 WRITE after 3 heap checkpoints succeeds");
+    CHECK(adm_db_maintain_checkpoint(db_hl, resp, 262144u, &rlen) == ADM_OK,
+          "P2: Sol #2 4th heap checkpoint succeeds");
+    CHECK(adm_db_close(db_hl) == ADM_OK, "P2: Sol #2 close heap lazy db");
+
+    /* 5c. Opus M4: read-only adm_db_set_seg_format returns ADM_ERR_BAD_ARG (NEVER ADM_ERR_CORRUPT)! */
+    {
+        AdmOpenOptsV2 opts_ro = opts_lazy;
+        opts_ro.require_writable = 0;
+        int64_t prev_fs = adm_shell_store(sh)->faults.override_free_space;
+        adm_shell_store(sh)->faults.override_free_space = 0;
+        AdmDbHandle *db_ro = NULL;
+        int32_t rw_ro = 1, deg_ro = 0;
+        CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_ro, &db_ro, &rw_ro, &deg_ro) == ADM_OK &&
+                  db_ro != NULL && rw_ro == 0,
+              "P2: open read-only handle for Opus M4 check");
+        adm_shell_store(sh)->faults.override_free_space = prev_fs;
+        CHECK(adm_db_set_seg_format(db_ro, 1) == ADM_ERR_BAD_ARG,
+              "P2: Opus M4 read-only adm_db_set_seg_format returns ADM_ERR_BAD_ARG (not CORRUPT)");
+        CHECK(adm_db_close(db_ro) == ADM_OK, "P2: close read-only handle");
+    }
+
+    /* 6. Unsealed non-mmap (mmap_override=2) pre-publication 64 KiB readback fault-injection tests
+     *    (payload flip, trailer-only flip, trailing byte past EOF, AND CRC-consistent bad ADRS dir!) -> 0 manifest bump! */
+    AdmOpenOptsV2 opts_nommap = opts_w;
+    opts_nommap.mmap_override = 2;
+    opts_nommap.seg_format_override = 2;
+    AdmDbHandle *db_nm = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_nommap, &db_nm, &w, &d) == ADM_OK,
+          "P2: open non-mmap (mmap_override=2) for readback fault-injection");
+    uint64_t gen_before = 0u, gen_after = 0u;
+    CHECK(adm_db_manifest_generation(db_nm, &gen_before) == ADM_OK, "P2: read manifest_gen before tamper");
+
+    const int tamper_modes[4] = { 1, 2, 3, 5 };
+    for (int mi = 0; mi < 4; mi++) {
+        CkptTamperCtx tctx;
+        memset(&tctx, 0, sizeof(tctx));
+        tctx.mode = tamper_modes[mi];
+        adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &tctx);
+        int32_t cst = adm_db_maintain_checkpoint(db_nm, resp, 262144u, &rlen);
+        adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+        CHECK(cst == ADM_ERR_CORRUPT, "P2: non-mmap ADMS v2 readback rejects post-flush tamper / bad ADRS dir");
+        CHECK(adm_db_manifest_generation(db_nm, &gen_after) == ADM_OK && gen_after == gen_before,
+              "P2: failed readback publishes ZERO manifest slot");
+    }
+    CHECK(adm_db_maintain_checkpoint(db_nm, resp, 262144u, &rlen) == ADM_OK,
+          "P2: healthy non-mmap ADMS v2 checkpoint passes 64 KiB readback");
+    CHECK(adm_db_manifest_generation(db_nm, &gen_after) == ADM_OK && gen_after == gen_before + 1u,
+          "P2: healthy non-mmap ADMS v2 checkpoint bumps manifest_gen");
+
+    CHECK(adm_db_set_seg_format(db_nm, 1) == ADM_OK, "P2: switch back to ADMS v1");
+    gen_before = gen_after;
+    {
+        CkptTamperCtx tctx;
+        memset(&tctx, 0, sizeof(tctx));
+        tctx.mode = 2;
+        adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &tctx);
+        CHECK(adm_db_maintain_checkpoint(db_nm, resp, 262144u, &rlen) == ADM_ERR_CORRUPT,
+              "P2: non-mmap ADMS v1 readback rejects trailer-only bit flip");
+        adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+        CHECK(adm_db_manifest_generation(db_nm, &gen_after) == ADM_OK && gen_after == gen_before,
+              "P2: failed ADMS v1 readback publishes ZERO manifest slot");
+    }
+    CHECK(adm_db_set_seg_format(db_nm, 2) == ADM_OK, "P2: switch back to ADMS v2");
+    CHECK(adm_db_maintain_checkpoint(db_nm, resp, 262144u, &rlen) == ADM_OK,
+          "P2: final clean ADMS v2 checkpoint");
+    {
+        AdmStoreHandle *sth = adm_db_store_handle(db_nm);
+        char fnames[64][64];
+        size_t fcnt = 0u;
+        char latest_seg[64] = {0};
+        if (sth != NULL && adm_store_handle_list_engine_files(sth, fnames, 64u, &fcnt) == ADM_OK) {
+            for (size_t i = 0u; i < fcnt; i++) {
+                if (strncmp(fnames[i], "seg-", 4u) == 0 && strcmp(fnames[i], latest_seg) > 0) {
+                    strncpy(latest_seg, fnames[i], sizeof(latest_seg) - 1u);
+                }
+            }
+        }
+        CHECK(latest_seg[0] != '\0', "P2: located latest ADMS v2 segment on disk");
+        int fd = openat(sth->ed_fd, latest_seg, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        CHECK(fd >= 0, "P2: open latest segment to inject mid-block bit flip");
+        if (fd >= 0) {
+            uint8_t b = 0u;
+            CHECK(pread(fd, &b, 1u, (off_t)(80 + 75000)) == 1, "P2: read block-1 byte");
+            b ^= 0x01u;
+            CHECK(pwrite(fd, &b, 1u, (off_t)(80 + 75000)) == 1, "P2: write flipped block-1 byte");
+            (void)fsync(fd);
+            (void)close(fd);
+        }
+    }
+    CHECK(adm_db_close(db_nm) == ADM_OK, "P2: close before corrupted lazy reopen");
+
+    /* 7. FULL open rejects mid-block flip upfront; LAZY_BLOCK opens, pk=1 succeeds, pk=140 returns ADM_ERR_CORRUPT
+     *    and latches degraded read-only quarantine rejecting subsequent write & checkpoint! */
+    AdmOpenOptsV2 opts_full = opts_lazy;
+    opts_full.open_verify = ADM_OPEN_VERIFY_FULL;
+    AdmDbHandle *db_f = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_full, &db_f, &w, &d) == ADM_ERR_CORRUPT && db_f == NULL,
+          "P2: ADM_OPEN_VERIFY_FULL rejects mid-block bit flip at open");
+
+    AdmDbHandle *db_q = NULL;
+    CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_lazy, &db_q, &w, &d) == ADM_OK && db_q != NULL,
+          "P2: ADM_OPEN_VERIFY_LAZY_BLOCK opens with untouched mid-block flip");
+    /* Sol #4 / Opus M7: short-buffer direct R1 call commits vcache; limit=1 range does NOT touch corrupt block 1! */
+    {
+        uint8_t tiny[2];
+        size_t need = 0u;
+        CHECK(adm_db_get_pk(db_q, 1, 1, tiny, sizeof(tiny), &need) == ADM_ERR_CAPACITY_EXCEEDED && need > 2u,
+              "P2: direct R1 lazy short-buffer returns CAPACITY_EXCEEDED with exact length");
+        CHECK(adm_db_range_pk(db_q, 1, 1, 300, 1, rng_buf, sizeof(rng_buf), &rng_len) == ADM_OK && rng_len > 0u,
+              "P2: direct R1 lazy range(1..300, limit=1) stops before corrupt block 1 (no PageAll detour!)");
+    }
+    CHECK(adm_db_get_pk(db_q, 1, 1, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "P2: lazy-block read from healthy block 0 succeeds");
+    CHECK(adm_db_get_pk(db_q, 1, 140, pk_buf, sizeof(pk_buf), &pk_len) == ADM_ERR_CORRUPT,
+          "P2: lazy-block read touching flipped block 1 returns ADM_ERR_CORRUPT");
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 999);
+      mv_list(&body, 3u); mv_int(&body, 999); mv_str(&body, "blocked"); mv_int(&body, 1);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    MvCur qcur;
+    uint32_t qst = 0u;
+    CHECK(adm_db_write_raw(db_q, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &qst, &qcur) && qst == 914u,
+          "P2: degraded quarantine rejects subsequent write with ADMR STATUS-CORRUPT (914)");
+    qst = 0u;
+    CHECK(adm_db_maintain_checkpoint(db_q, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &qst, &qcur) && qst == 914u,
+          "P2: degraded quarantine rejects subsequent checkpoint with ADMR STATUS-CORRUPT (914)");
+    CHECK(adm_db_close(db_q) == ADM_OK, "P2: close quarantined lazy-block handle cleanly");
+
+    /* 8. Sol #5: ADRG register segment post-flush tamper MUST fail checkpoint & leave manifest unchanged! */
+    {
+        const uint8_t rg_salt[8] = {51, 52, 53, 54, 55, 56, 57, 58};
+        build_create_sync_table_p2(&msg, "sync_notes", 2001, rg_salt);
+        CHECK(adm_db_create(sh, "r2_p2_adrg_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                            msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "P2: Sol #5 create synced ADRG test DB");
+        AdmDbHandle *db_rg = NULL;
+        CHECK(adm_db_open_with_opts2(sh, "r2_p2_adrg_db", &opts_w, &db_rg, &w, &d) == ADM_OK && db_rg != NULL,
+              "P2: Sol #5 open synced ADRG test DB");
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 1);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_str(&body, "synced-val"); mv_int(&body, 7);
+        mv_int(&body, INT64_C(32) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(db_rg, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "P2: Sol #5 write synced row");
+        uint64_t rg_gen0 = 0u, rg_gen1 = 0u;
+        CHECK(adm_db_manifest_generation(db_rg, &rg_gen0) == ADM_OK, "P2: Sol #5 read manifest_gen before ADRG tamper");
+        CkptTamperCtx rg_ctx;
+        memset(&rg_ctx, 0, sizeof(rg_ctx));
+        rg_ctx.mode = 6; /* Tamper ONLY seg-*-2.adms (ADRG)! */
+        adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &rg_ctx);
+        CHECK(adm_db_maintain_checkpoint(db_rg, resp, 262144u, &rlen) == ADM_ERR_CORRUPT,
+              "P2: Sol #5 tampered ADRG register segment rejected BEFORE OP-WRITTEN & manifest");
+        adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+        CHECK(adm_db_manifest_generation(db_rg, &rg_gen1) == ADM_OK && rg_gen1 == rg_gen0,
+              "P2: Sol #5 tampered ADRG leaves manifest slots unchanged");
+        CHECK(adm_db_maintain_checkpoint(db_rg, resp, 262144u, &rlen) == ADM_OK,
+              "P2: Sol #5 clean synced checkpoint with ADRG succeeds");
+        CHECK(adm_db_close(db_rg) == ADM_OK, "P2: Sol #5 close ADRG test DB");
+        CHECK(adm_db_destroy(sh, "r2_p2_adrg_db") == ADM_OK, "P2: Sol #5 destroy ADRG test DB");
+    }
+
+    CHECK(adm_db_destroy(sh, "r2_p2_v2_db") == ADM_OK, "P2: destroy r2_p2_v2_db");
+    free(resp);
+    buf_free(&body);
+    buf_free(&msg);
+}
+
 int main(int argc, char **argv) {
     /* Optional mode: --expect-reject <container_dir> <db_name> */
     if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
@@ -3267,6 +3753,7 @@ int main(int argc, char **argv) {
     if (prof == 1) {
         run_core_tests(sh, root, tmpdir);
         run_r2_mmap_tests(sh);
+        run_r2_p2_adms_v2_tests(sh);
 #ifdef ADM_HAS_SEAL
         run_sealed_e2e_tests(sh, root);
 #endif

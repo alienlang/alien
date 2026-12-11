@@ -48,13 +48,28 @@
 (def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-read h dst cap))
 
-;; Direct point PK lookup callback bridging FullState to fast-get-body.
-(def- full-get-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (res/Result str i64)
-  (loc/fast-get-body (sstep/searchstate-core (fstep/fullstate-search st)) tid pk))
+;; Stateful direct point PK lookup callback bridging FullState to fast-get-body-vcache.
+(def- full-get-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (pair (? fstep/FullState) (res/Result str i64))
+  (let* ((ss0 (fstep/fullstate-search st))
+         (pr0 (loc/fast-get-body-vcache (sstep/searchstate-core ss0) tid pk))
+         (nc (car pr0)))
+    (cons (if (null nc)
+            nil
+            (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
+                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)))
+          (cdr pr0))))
 
-;; Direct PK range scan callback bridging FullState to fast-range-body.
-(def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
-  (loc/fast-range-body (sstep/searchstate-core (fstep/fullstate-search st)) tid lo hi lim))
+;; Stateful direct PK range scan callback bridging FullState to fast-range-body-vcache.
+(def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64))
+    -> (pair (? fstep/FullState) (res/Result str i64))
+  (let* ((ss0 (fstep/fullstate-search st))
+         (pr0 (loc/fast-range-body-vcache (sstep/searchstate-core ss0) tid lo hi lim))
+         (nc (car pr0)))
+    (cons (if (null nc)
+            nil
+            (fstep/make-fullstate (sstep/search-state-with-core ss0 nc) (fstep/fullstate-vectors st)
+                                  (fstep/fullstate-vec-tids st) (fstep/fullstate-inc-seq st)))
+          (cdr pr0))))
 
 ;; Zero-GC read-only arena fast path for `OP-VECTOR-SEARCH` (returns `rlen > 0` on hit, or `-999` to fall back).
 (def- try-fast-vec-search-into ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
@@ -94,13 +109,13 @@
       fast
       (flib/r1-adm-exec-into h req-ptr req-len dst cap full-step-cb))))
 
-;; Direct read-only point PK lookup on per-thread R1 handle h; writes raw Mv [found, row-or-null] into dst.
+;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk h tid pk dst cap full-get-cb))
+  (flib/r1-adm-get-pk-v2 h tid pk dst cap full-get-cb))
 
-;; Direct read-only PK range scan on per-thread R1 handle h; writes raw Mv [rows...] into dst.
+;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk h tid lo hi lim dst cap full-range-cb))
+  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap full-range-cb))
 
 ;; Pure ext-bytes open-load callback bridging FullState to step-load-ext.
 (def- full-load-ext-cb ((st fstep/FullState) (nm str) (eb ext-bytes) (hm bool))
