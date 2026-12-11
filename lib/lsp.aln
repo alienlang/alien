@@ -501,7 +501,7 @@
                 (FMsg (sub buf b0 (fx+ b0 clen)) (make-framer buf (fx+ b0 clen) 0 0)))))
            ((HsSkip msg clen)
             (let ((b0 (fx+ j 1)))
-              (if (fx> (fx+ b0 clen) n) (FNeed (make-framer buf start 0 0)) (FBad msg (make-framer buf (fx+ b0 clen) 0 0)))))
+              (if (fx> (fx+ b0 clen) n) (FBad msg (make-framer buf n 4 (fx- (fx+ b0 clen) n))) (FBad msg (make-framer buf (fx+ b0 clen) 0 0)))))
            ((HsBad msg resume) (frame-bad buf (fx+ start resume) msg)))))))
 
   ;; Reports a rejected block and resumes at the next Content-Length header at or after from, or enters body-skip
@@ -570,16 +570,17 @@
         ((fx= mode 4) (max-i 0 (fx- (framer-aux fr) (fx- (len buf) p))))
         (t 0))))
 
-  ;; Header walk of framer-wanted.
+  ;; Header walk of framer-wanted (dropping leading blank lines before a block, like frame-hdr-loop).
   (def- wanted-loop ((buf str) (n i64) (i i64) (st HdrSt)) -> i64
     (let ((j (bytes-find-byte buf i 10)))
-      (if (fx< j 0)
-        0
-        (match (hdr-feed st (sub buf i j))
-          ((HsMore st2) (wanted-loop buf n (fx+ j 1) st2))
-          ((HsDone clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
-          ((HsSkip _ clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
-          ((HsBad _ _) 0)))))
+      (cond
+        ((fx< j 0) 0)
+        ((and (not (hdrst-seen st)) (or (fx= j i) (and (fx= j (fx+ i 1)) (fx= (byte buf i) 13)))) (wanted-loop buf n (fx+ j 1) (hdr-new)))
+        (t (match (hdr-feed st (sub buf i j))
+             ((HsMore st2) (wanted-loop buf n (fx+ j 1) st2))
+             ((HsDone clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
+             ((HsSkip _ clen) (max-i 0 (fx- (fx+ (fx+ j 1) clen) n)))
+             ((HsBad _ _) 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Positions (LSP lines end at \n, \r\n or \r; characters count UTF-8, UTF-16 or UTF-32 code units)
