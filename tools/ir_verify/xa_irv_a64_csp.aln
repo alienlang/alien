@@ -1789,7 +1789,8 @@
       (xav-a64-csp-bad-sel-clob-ins st (xav-a64-csp-rename-chain st ch (at ax 8)) (at v (fx- j 1)) ch (at ax 8))
       st)))
 
-;; Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+;; Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+;; `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 (def- xav-a64-csp-run-blk ((v vec) (j i64) (e i64) (st vec) (cx vec) (ax vec) (bstart map) (s i64)) -> vec
   (if (fx>= j e)
     st
@@ -1797,8 +1798,10 @@
            (ins (at v j)))
       (if (and (fx>= bid 0) (eq (car ins) 'csneg))
         (let* ((st1 (xav-a64-csp-step st ins j cx))
-               (st2 (xav-a64-csp-rename-chain st1 (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8))))
-          (xav-a64-csp-run-blk v (fx+ j 1) e st2 cx ax bstart s))
+               (ch (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)))
+               (st2 (xav-a64-csp-rename-chain st1 ch (at ax 8)))
+               (st3 (if (pairp ch) (xav-a64-csp-bad-sel-clob-ins st1 st2 (at v (fx- j 1)) ch (at ax 8)) st2)))
+          (xav-a64-csp-run-blk v (fx+ j 1) e st3 cx ax bstart s))
         (let ((st1 (if (fx>= bid 0) (xav-a64-csp-mid-ren st v j bid ax) st)))
           (xav-a64-csp-run-blk v (fx+ j 1) e (xav-a64-csp-step st1 ins j cx) cx ax bstart s))))))
 
