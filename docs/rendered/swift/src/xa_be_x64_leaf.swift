@@ -1124,7 +1124,7 @@ func xaBeX64EmitExportCTrampsLoopOpt(_ exps: Any?, _ libPfx: Any?, _ td: Any?, _
     } else {
         let d = exps.0
         let flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-        let lir = (idx == nil ? nil : xaBeX64LeafTrampTry(d, flbl, idx, td))
+        let lir = (idx == nil ? nil : xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td))
         let r15Gen = (lir == nil && td != nil && xaTgtTcR15P(td) != nil && !(xaTgtWin64AbiP(td) != nil))
         let tir = ({
             if lir == nil {

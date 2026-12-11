@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8,6 +8,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -35,6 +36,8 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # True for a reserved record term name (`" rec:<shape>"`).
 def xa_gtrec_name_p(nm):
@@ -1324,4 +1327,168 @@ def xa_gtrec_narrow_has_env(vnm, k, env, dyn):
             return env
         else:
             return xa_gtyp_env_put(vnm, nt, env)
+
+# Multi-param PTW helpers shared with `xa_comp_rec.aln`.
+def xa_air_ptw_pick_params(params, idx, limit, acc):
+    if ((params is None) or (limit <= 0)):
+        return reverse(acc)
+    else:
+        p = head(params)
+        if al_equal(str(xa_air_v_param_type(p)), "val"):
+            return xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), al_wrap((limit - 1)), cons(cons(idx, xa_air_v_param_name(p)), acc))
+        else:
+            return xa_air_ptw_pick_params(tail(params), al_wrap((idx + 1)), limit, acc)
+
+def xa_air_ptw_seed_est(plist, sk, acc):
+    if (plist is None):
+        return acc
+    else:
+        return xa_air_ptw_seed_est(tail(plist), sk, map_put(acc, tail(head(plist)), sk))
+
+# local
+def xa_air_ptw_local_xfer(insts, i, n, st):
+    if (i >= n):
+        return st
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = xa_air_pwf_op(ins)
+        args = xa_air_inst_args(ins)
+        dst = xa_air_pwf_dst(ins)
+        if (al_equal(op, "l.copy") or al_equal(op, "h.refine")):
+            v = (xa_air_pwf_var(head(args)) if pairp(args) else None)
+            vk = (None if (v is None) else st.get(v))
+            st1 = (st if (dst is None) else (xa_air_pwf_kill(st, dst) if (vk is None) else map_put(st, dst, vk)))
+            return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
+        elif (al_equal(op, "call.rt") and al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))):
+            fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
+            v = (xa_air_pwf_var(nth(1, args)) if (pairp(args) and pairp(tail(args))) else None)
+            st1 = (
+                map_put(st, dst, fk)
+                if ((not (v is None)) and al_eq(st.get(v), fk) and (not (dst is None)))
+                else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
+            )
+            return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
+        else:
+            return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st))
+
+# local
+def xa_air_ptw_local_pass(rpo, blocks, preds, deadf, exits, entry_st, strict_p):
+    if (rpo is None):
+        return exits
+    else:
+        b = head(rpo)
+        if (b in deadf):
+            return xa_air_ptw_local_pass(tail(rpo), blocks, preds, deadf, exits, entry_st, strict_p)
+        else:
+            blk = al_vec_ref(blocks, b)
+            es = preds.get(b)
+            bps = xa_air_blk_params(blk)
+            st0 = (entry_st if (al_num_eq(b, 0) and (es is None)) else (tail(xa_air_ptw_join_edges(es, exits, bps, entry_st, {}, None, strict_p, deadf)) if al_num_eq(b, 0) else (
+                lambda jr:
+                    xa_air_ptw_merge_params(map_keys(tail(jr)), tail(jr), xa_air_ptw_kill_params(bps, head(jr)))
+            )(xa_air_ptw_join_edges(es, exits, bps, {}, {}, True, strict_p, deadf))))
+            insts = xa_air_blk_insts(blk)
+            st1 = xa_air_ptw_local_xfer(insts, 0, xa_air_v_ninsts(insts), st0)
+            return xa_air_ptw_local_pass(tail(rpo), blocks, preds, deadf, map_put(exits, b, st1), entry_st, strict_p)
+
+# local
+def xa_air_ptw_local_fp(rpo, blocks, preds, deadf, est, exits, prev, rounds):
+    if (rounds <= 0):
+        return None
+    else:
+        nex = xa_air_ptw_local_pass(rpo, blocks, preds, deadf, exits, est, al_bool((not (prev is None))))
+        if ((not (prev is None)) and al_equal(nex, prev)):
+            return nex
+        else:
+            return xa_air_ptw_local_fp(rpo, blocks, preds, deadf, est, nex, nex, al_wrap((rounds - 1)))
+
+def xa_air_ptw_local_sites_ok_p(rpo, blocks, preds, deadf, sites, plist, sk):
+    est = xa_air_ptw_seed_est(plist, sk, {})
+    ex = xa_air_ptw_local_fp(rpo, blocks, preds, deadf, est, {}, None, 8)
+    return (xa_air_ptw_sites_ok_p(sites, ex) if (not (ex is None)) else None)
+
+# Emit chained `(tag==5, subtag==sub, rt_w1d_vec_writable)` guard blocks for each `(pidx . _)` in `plist`.
+def xa_air_ptw_wrap_checks(plist, k, bid, wvs, sub, fbref, acc):
+    if (plist is None):
+        return reverse(acc)
+    else:
+        vp = nth(head(head(plist)), wvs)
+        ks = ("" if al_num_eq(k, 0) else ("_" + str(k)))
+        nxt = ("ptw_go" if (tail(plist) is None) else ("ptw_tg_" + str(al_wrap((k + 1)))))
+        v_vb = ("ptw_vb" + ks)
+        v_t = ("ptw_t" + ks)
+        v_tc = ("ptw_tc" + ks)
+        v_h = ("ptw_h" + ks)
+        v_st = ("ptw_st" + ks)
+        v_hc = ("ptw_hc" + ks)
+        v_ob = ("ptw_ob" + ks)
+        v_ow = ("ptw_ow" + ks)
+        v_oc = ("ptw_oc" + ks)
+        b_tg = xa_air_mk_blk(
+            bid,
+            ("ptw_tg" + ks),
+            None,
+            xa_air_list_to_vec(
+                [
+                    xa_air_mk_inst([[v_vb, "i64"]], "l.val.bits", [vp], None, None, None),
+                    xa_air_mk_inst([[v_t, "i64"]], "l.and", [[sym("var"), v_vb], [sym("imm-i"), 7]], None, None, None),
+                    xa_air_mk_inst([[v_tc, "b1"]], "l.eq", [[sym("var"), v_t], [sym("imm-i"), 5]], None, None, None)
+                ]
+            ),
+            xa_air_mk_term(
+                "br",
+                [[sym("var"), v_tc], [sym("blk-ref"), ("ptw_hd" + ks), None], fbref],
+                None,
+                None
+            ),
+            None
+        )
+        b_hd = xa_air_mk_blk(
+            al_wrap((bid + 1)),
+            ("ptw_hd" + ks),
+            None,
+            xa_air_list_to_vec(
+                [
+                    xa_air_mk_inst(
+                        [[v_h, "i64"]],
+                        "l.load",
+                        [[sym("imm-type"), "i64"], vp, [sym("imm-i"), -5]],
+                        None,
+                        None,
+                        None
+                    ),
+                    xa_air_mk_inst([[v_st, "i64"]], "l.and", [[sym("var"), v_h], [sym("imm-i"), 248]], None, None, None),
+                    xa_air_mk_inst([[v_hc, "b1"]], "l.eq", [[sym("var"), v_st], [sym("imm-i"), sub]], None, None, None)
+                ]
+            ),
+            xa_air_mk_term(
+                "br",
+                [[sym("var"), v_hc], [sym("blk-ref"), ("ptw_ow" + ks), None], fbref],
+                None,
+                None
+            ),
+            None
+        )
+        b_ow = xa_air_mk_blk(
+            al_wrap((bid + 2)),
+            ("ptw_ow" + ks),
+            None,
+            xa_air_list_to_vec(
+                [
+                    xa_air_mk_inst([[v_ob, "i64"]], "l.sub", [[sym("var"), v_vb], [sym("imm-i"), 5]], None, None, None),
+                    xa_air_mk_inst(
+                        [[v_ow, "i64"]],
+                        "call.rt",
+                        [[sym("imm-sym"), "rt_w1d_vec_writable"], [sym("var"), v_ob]],
+                        None,
+                        None,
+                        None
+                    ),
+                    xa_air_mk_inst([[v_oc, "b1"]], "l.ne", [[sym("var"), v_ow], [sym("imm-i"), 0]], None, None, None)
+                ]
+            ),
+            xa_air_mk_term("br", [[sym("var"), v_oc], [sym("blk-ref"), nxt, None], fbref], None, None),
+            None
+        )
+        return xa_air_ptw_wrap_checks(tail(plist), al_wrap((k + 1)), al_wrap((bid + 3)), wvs, sub, fbref, cons(b_ow, cons(b_hd, cons(b_tg, acc))))
 
