@@ -192,18 +192,28 @@
   (def- str-has-byte-loop ((s str) (i i64) (n i64) (target i64)) -> bool
     (cond ((fx>= i n) nil) ((fx= (byte s i) target) t) (t (str-has-byte-loop s (fx+ i 1) n target))))
 
-  ;; True iff s starts with ASCII lowercase prefix "proxy-" case-insensitively.
+  ;; True iff s starts with ASCII lowercase prefix "proxy-" case-insensitively (zero allocation).
   (def- starts-proxy-dash-p ((s str)) -> bool
-    (and (fx>= (len s) 6) (ascii-eq-lower-loop (sub s 0 6) "proxy-" 0 6)))
+    (and (fx>= (len s) 6) (ascii-eq-lower-loop s "proxy-" 0 6)))
 
   ;; True iff header name is reserved/forbidden for caller supply (exact Section 6.4 set).
   (def- reserved-hdr-name-p ((nm str)) -> bool
-    (or (ascii-eq-lower-p nm "host") (ascii-eq-lower-p nm "content-length")
-        (ascii-eq-lower-p nm "transfer-encoding") (ascii-eq-lower-p nm "connection")
-        (ascii-eq-lower-p nm "keep-alive") (ascii-eq-lower-p nm "te")
-        (ascii-eq-lower-p nm "trailer") (ascii-eq-lower-p nm "upgrade")
-        (ascii-eq-lower-p nm "expect") (ascii-eq-lower-p nm "accept-encoding")
-        (starts-proxy-dash-p nm)))
+    (if (fx= (len nm) 0)
+      nil
+      (let* ((b0 (byte nm 0))
+             (lb0 (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+        (case lb0
+          (97 (ascii-eq-lower-p nm "accept-encoding"))
+          (99 (or (ascii-eq-lower-p nm "content-length") (ascii-eq-lower-p nm "connection")))
+          (101 (ascii-eq-lower-p nm "expect"))
+          (104 (ascii-eq-lower-p nm "host"))
+          (107 (ascii-eq-lower-p nm "keep-alive"))
+          (112 (starts-proxy-dash-p nm))
+          (116 (or (ascii-eq-lower-p nm "transfer-encoding")
+                   (ascii-eq-lower-p nm "te")
+                   (ascii-eq-lower-p nm "trailer")))
+          (117 (ascii-eq-lower-p nm "upgrade"))
+          (t nil)))))
 
   ;; True iff method is in exact Section 6.4 allowlist.
   (def os-net-http1-codec-method-allowed-p ((method str)) -> bool
@@ -280,35 +290,63 @@
            (def-port (url/os-net-scheme-default-port (url/parsedurl-scheme pu))))
       (if (fx= (url/parsedurl-port pu) def-port) h-fmt (cat h-fmt ":" (str (url/parsedurl-port pu))))))
 
-  ;; Build HTTP/1.1 request with explicit head and body caps (shared by standard and T1-TLS paths).
-  (def- build-request-capped ((method str) (pu url/ParsedUrl)
-                              (caller-headers (list (pair str str))) (body str)
-                              (max-req-bytes i64) (max-head-bytes i64)
-                              (max-body-cap i64)) -> (res/Result Http1CodecRequest str)
-    (let ((hdr-err (os-net-http1-codec-caller-headers-check caller-headers))
-          (blen (len body)))
+  ;; Format validated HTTP/1.1 request directly into a single pre-sized buffer without redundant checks.
+  (def- push-req-hdrs! ((sb !strbuf) (hs (list (pair str str)))) -> !strbuf
+    (if (null hs)
+      sb
+      (let* ((kv (car hs))
+             ((s1 !strbuf) (strbuf-push-str! sb (car kv)))
+             ((s2 !strbuf) (strbuf-push-str! s1 ": "))
+             ((s3 !strbuf) (strbuf-push-str! s2 (cdr kv)))
+             ((s4 !strbuf) (strbuf-push-str! s3 "\r\n")))
+        (push-req-hdrs! s4 (cdr hs)))))
+
+  ;; Serialize already-validated HTTP/1.1 request into one pre-sized buffer, enforcing head/body caps.
+  (def- build-request-capped-checked ((method str) (pu url/ParsedUrl)
+                                      (caller-headers (list (pair str str))) (body str)
+                                      (max-req-bytes i64) (max-head-bytes i64)
+                                      (max-body-cap i64)) -> (res/Result Http1CodecRequest str)
+    (let ((blen (len body)))
       (cond
-        ((not (os-net-http1-codec-method-allowed-p method)) (res/Err "ERR_ARG"))
-        ((not (equal hdr-err "")) (res/Err hdr-err))
         ((fx> blen max-body-cap) (res/Err "ERR_SIZE"))
         ((fx< max-req-bytes 0) (res/Err "ERR_QUOTA"))
         ((fx> blen max-req-bytes) (res/Err "ERR_QUOTA"))
         (t
          (let* ((host-hdr (os-net-http1-codec-format-host pu))
+                (target (url/parsedurl-target pu))
                 (needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
-                (base-hdrs (if needs-cl
-                             (list (cons "Host" host-hdr) (cons "Connection" "close")
-                                   (cons "Accept-Encoding" "identity") (cons "Content-Length" (str blen)))
-                             (list (cons "Host" host-hdr) (cons "Connection" "close")
-                                   (cons "Accept-Encoding" "identity"))))
-                (all-hdrs (append base-hdrs caller-headers)))
-           (match (http/http-format-request method (url/parsedurl-target pu) "HTTP/1.1" all-hdrs body)
-             ((res/Err _) (res/Err "ERR_SIZE"))
-             ((res/Ok raw)
-              (let ((head-bytes (fx- (len raw) blen)))
-                (if (fx> head-bytes max-head-bytes)
-                  (res/Err "ERR_SIZE")
-                  (res/Ok (make-http1codecrequest raw head-bytes blen host-hdr)))))))))))
+                ((sb !strbuf) (strbuf-new (fx+ 512 blen)))
+                ((s1 !strbuf) (strbuf-push-str! sb method))
+                ((s2 !strbuf) (strbuf-push-byte! s1 32))
+                ((s3 !strbuf) (strbuf-push-str! s2 target))
+                ((s4 !strbuf) (strbuf-push-str! s3 " HTTP/1.1\r\nHost: "))
+                ((s5 !strbuf) (strbuf-push-str! s4 host-hdr))
+                ((s6 !strbuf) (strbuf-push-str! s5 "\r\nConnection: close\r\nAccept-Encoding: identity\r\n"))
+                ((s7 !strbuf) (if needs-cl
+                                (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s6 "Content-Length: ")
+                                                                    (str blen))
+                                                  "\r\n")
+                                s6))
+                ((s8 !strbuf) (push-req-hdrs! s7 caller-headers))
+                ((s9 !strbuf) (strbuf-push-str! s8 "\r\n"))
+                ((s10 !strbuf) (if (fx> blen 0) (strbuf-push-str! s9 body) s9))
+                (raw (strbuf-to-str s10))
+                (head-bytes (fx- (len raw) blen)))
+           (if (fx> head-bytes max-head-bytes)
+             (res/Err "ERR_SIZE")
+             (res/Ok (make-http1codecrequest raw head-bytes blen host-hdr))))))))
+
+  ;; Build HTTP/1.1 request with explicit head and body caps (shared by standard and T1-TLS paths).
+  (def- build-request-capped ((method str) (pu url/ParsedUrl)
+                              (caller-headers (list (pair str str))) (body str)
+                              (max-req-bytes i64) (max-head-bytes i64)
+                              (max-body-cap i64)) -> (res/Result Http1CodecRequest str)
+    (let ((hdr-err (os-net-http1-codec-caller-headers-check caller-headers)))
+      (cond
+        ((not (os-net-http1-codec-method-allowed-p method)) (res/Err "ERR_ARG"))
+        ((not (equal hdr-err "")) (res/Err hdr-err))
+        (t (build-request-capped-checked method pu caller-headers body max-req-bytes
+                                         max-head-bytes max-body-cap)))))
 
   ;; Build standard HTTP/1.1 client request enforcing 32 KiB TX framing cap and max_req_bytes.
   (def os-net-http1-codec-build-request ((method str) (pu url/ParsedUrl)
@@ -317,11 +355,13 @@
     (let ((blen (len body)))
       (cond
         ((not (os-net-http1-codec-method-allowed-p method)) (res/Err "ERR_ARG"))
-        ((not (equal (os-net-http1-codec-caller-headers-check caller-headers) ""))
-         (res/Err (os-net-http1-codec-caller-headers-check caller-headers)))
-        ((or (fx< max-req-bytes 0) (fx> blen max-req-bytes)) (res/Err "ERR_QUOTA"))
-        (t (build-request-capped method pu caller-headers body max-req-bytes
-                                 (HTTP1-TX-FRAMING-MAX-BYTES) (HTTP1-MAX-BODY-BYTES))))))
+        (t
+         (let ((hdr-err (os-net-http1-codec-caller-headers-check caller-headers)))
+           (cond
+             ((not (equal hdr-err "")) (res/Err hdr-err))
+             ((or (fx< max-req-bytes 0) (fx> blen max-req-bytes)) (res/Err "ERR_QUOTA"))
+             (t (build-request-capped-checked method pu caller-headers body max-req-bytes
+                                              (HTTP1-TX-FRAMING-MAX-BYTES) (HTTP1-MAX-BODY-BYTES)))))))))
 
   ;; Build T1-TLS HTTP/1.1 request enforcing pinned 2,048 B head and 4,096 B body limits (v2 Section 7.2).
   (def os-net-http1-codec-build-request-t1-tls ((method str) (pu url/ParsedUrl)
@@ -364,39 +404,45 @@
             ((fx>= comma n) (res/Ok ref-cl))
             (t (check-cl-items-loop val (fx+ comma 1) n ref-cl)))))))
 
-  ;; Enforce Section 6.4 strict response header rules on top of http1.
-  (def- validate-headers-loop ((hs (list (pair str str))) (is-no-framing bool) (cnt i64)
+  ;; Enforce Section 6.4 strict response header rules and packed 64 KiB budget in a single pass.
+  (def- validate-headers-loop ((hs (list (pair str str))) (is-no-framing bool) (cnt i64) (packed i64)
                                (cl-str str) (te-seen bool) (loc-cnt i64)) -> bool
     (cond
-      ((fx> cnt (HTTP1-HEAD-MAX-FIELDS)) nil)
+      ((or (fx> cnt (HTTP1-HEAD-MAX-FIELDS)) (fx> packed (HTTP1-HEAD-MAX-BYTES))) nil)
       ((null hs) t)
       (t
-       (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv)))
-         (if (or (not (url/os-net-http-token-p nm)) (not (url/os-net-http-field-value-p vl)))
-           nil
-           (let ((nlen (len nm)))
-             (cond
-               ((and (fx= nlen 14) (ascii-eq-lower-p nm "content-length"))
-                (if (or is-no-framing te-seen)
-                  nil
-                  (match (check-cl-items-loop vl 0 (len vl) cl-str)
-                    ((res/Err _) nil)
-                    ((res/Ok cl2)
-                     (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl2 te-seen loc-cnt)))))
-               ((and (fx= nlen 17) (ascii-eq-lower-p nm "transfer-encoding"))
-                (if (or is-no-framing te-seen (not (equal cl-str ""))
-                        (not (ascii-eq-lower-p vl "chunked")))
-                  nil
-                  (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str t loc-cnt)))
-               ((and (fx= nlen 16) (ascii-eq-lower-p nm "content-encoding"))
-                (if (not (ascii-eq-lower-p vl "identity"))
-                  nil
-                  (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str te-seen loc-cnt)))
-               ((and (fx= nlen 8) (ascii-eq-lower-p nm "location"))
-                (if (fx>= loc-cnt 1)
-                  nil
-                  (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str te-seen (fx+ loc-cnt 1))))
-               (t (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) cl-str te-seen loc-cnt)))))))))
+       (let* ((kv (car hs))
+              (nm (car kv))
+              (vl (cdr kv))
+              (nlen (len nm))
+              (vlen (len vl))
+              (np (fx+ packed (fx+ (fx+ nlen vlen) 4))))
+         (cond
+           ((or (fx> np (HTTP1-HEAD-MAX-BYTES))
+                (not (url/os-net-http-token-p nm))
+                (not (url/os-net-http-field-value-p vl)))
+            nil)
+           ((and (fx= nlen 14) (ascii-eq-lower-p nm "content-length"))
+            (if (or is-no-framing te-seen)
+              nil
+              (match (check-cl-items-loop vl 0 vlen cl-str)
+                ((res/Err _) nil)
+                ((res/Ok cl2)
+                 (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) np cl2 te-seen loc-cnt)))))
+           ((and (fx= nlen 17) (ascii-eq-lower-p nm "transfer-encoding"))
+            (if (or is-no-framing te-seen (not (equal cl-str ""))
+                    (not (ascii-eq-lower-p vl "chunked")))
+              nil
+              (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) np cl-str t loc-cnt)))
+           ((and (fx= nlen 16) (ascii-eq-lower-p nm "content-encoding"))
+            (if (not (ascii-eq-lower-p vl "identity"))
+              nil
+              (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) np cl-str te-seen loc-cnt)))
+           ((and (fx= nlen 8) (ascii-eq-lower-p nm "location"))
+            (if (fx>= loc-cnt 1)
+              nil
+              (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) np cl-str te-seen (fx+ loc-cnt 1))))
+           (t (validate-headers-loop (cdr hs) is-no-framing (fx+ cnt 1) np cl-str te-seen loc-cnt)))))))
 
   ;; Enforce all Section 6.4 head invariants on a parsed response head.
   (def- validate-response-head-p ((ver str) (status i64) (hdrs (list (pair str str)))
@@ -404,8 +450,7 @@
     (let ((is-no-framing (or (and (fx>= status 100) (fx<= status 199)) (fx= status 204))))
       (and (equal ver "HTTP/1.1") (fx>= status 100) (fx<= status 599)
            (fx>= consumed 0) (fx<= consumed (HTTP1-HEAD-MAX-BYTES))
-           (validate-headers-loop hdrs is-no-framing 0 "" nil 0)
-           (os-net-http1-codec-resp-head-budget-ok-p (abi/make-netresponsehead status hdrs -1)))))
+           (validate-headers-loop hdrs is-no-framing 0 8 "" nil 0))))
 
   ;; Internal result of scanning a buffer slice for CRLF.
   (data LineScanRes (LineFound (line-end i64) (next-pos i64)) (LineNeedMore) (LineBad))

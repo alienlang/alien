@@ -33,6 +33,17 @@
     (cat (fmt1 (f64/ (f64 kb) 1024.0)) " MiB")
     (cat (str kb) " KiB")))
 
+;; Format a non-negative integer with thousands commas (e.g. 9832 -> "9,832").
+(def- fmt-commas-loop ((s str) (i i64) (acc str)) -> str
+  (if (fx<= i 3)
+    (cat (sub s 0 i) acc)
+    (fmt-commas-loop s (fx- i 3) (cat "," (sub s (fx- i 3) i) acc))))
+
+;; Format an integer with thousands commas for README verification.
+(def- fmt-commas ((n i64)) -> str
+  (let ((s (str n)))
+    (if (fx<= (len s) 3) s (fmt-commas-loop s (len s) ""))))
+
 ;; Format a byte size compactly (e.g. 1.4 MiB, 564 KiB).
 (def- fmt-bytes ((b i64)) -> str
   (cond
@@ -120,17 +131,26 @@
     ((sh/exists-p (car paths)) t)
     (t (any-path-exists-p (cdr paths)))))
 
+;; Return the first existing path from paths, or nil if none exist.
+(def- find-first-existing-path ((paths (list str))) -> (? str) !fs-ro
+  (cond
+    ((null paths) nil)
+    ((sh/exists-p (car paths)) (car paths))
+    (t (find-first-existing-path (cdr paths)))))
+
 ;; Build candidate local install paths for an optional comparator tool (disk paths . symbolic paths).
 (def- comparator-probe-paths ((slug str)) -> (pair (list str) (list str)) !exec
   (let ((home (let ((h (sh/getenv "HOME"))) (if (null h) "" h))))
     (if (equal home "")
-      (cons (list (cat "bench/os_net/vendor/" slug))
-            (list (cat "bench/os_net/vendor/" slug)))
+      (cons (list (cat "third_party/" slug) (cat "bench/os_net/vendor/" slug))
+            (list (cat "third_party/" slug) (cat "bench/os_net/vendor/" slug)))
       (cons (list (cat home "/.local/opt/" slug)
                   (cat home "/.local/opt/os_net/" slug)
+                  (cat "third_party/" slug)
                   (cat "bench/os_net/vendor/" slug))
             (list (cat "$HOME/.local/opt/" slug)
                   (cat "$HOME/.local/opt/os_net/" slug)
+                  (cat "third_party/" slug)
                   (cat "bench/os_net/vendor/" slug))))))
 
 ;; Probe local install paths for an optional comparator and emit honest [SKIP] + unavailable row.
@@ -192,8 +212,10 @@
          (stats-iters-ok-p (mget-map s2 "h2_12hdr_16k"))
          (stats-iters-ok-p (mget-map s2 "h3_qpack_16k"))
          (stats-iters-ok-p (mget-map s3 "handshake"))
+         (stats-iters-ok-p (mget-map s3 "pair_handshake"))
          (stats-iters-ok-p rec)
-         (stats-iters-ok-p (mget-map rec "wrapper_only_noop_aead")))))
+         (stats-iters-ok-p (mget-map rec "wrapper_only_noop_aead"))
+         (stats-iters-ok-p (mget-map s3 "record_16k_seal_open")))))
 
 ;; Compile one Alien native -O2 ELF binary, strip it, and probe /proc/<pid>/smaps via smaps_probe.
 (def- measure-alien-native ((tmp str) (name str) (src str) (strip-p (? str))
@@ -337,6 +359,87 @@
                               " Pss(probe)=" (fmt-kb (mget-i64 pm "pss_kb"))))
                   (vec jm sz pm))))))))))
 
+;; Compile and run an optional C11 -O3 -march=native Suite 2 comparator binary if present.
+(def- run-c-codec-bench ((tmp str) (id str) (tool str) (slug str) (role str) (metric-key str)
+                         (gcc-p (? str)) (strip-p (? str)) (taskset-p (? str))
+                         (features (list str)) (artifacts (list str))
+                         (build-args-fn (fn (str str) (list (? str)))))
+  -> (map str any) (!exec !io !fs-ro)
+  (let* ((ppr (comparator-probe-paths slug))
+         (dir (find-first-existing-path (car ppr))))
+    (if (or (null gcc-p) (null dir))
+      (probe-optional-comparator id tool slug role "in-memory-codec" features artifacts)
+      (let* ((out (sh/path-join tmp id))
+             (argv (cons gcc-p (build-args-fn dir out)))
+             (cr (run-cmd argv)))
+        (if (not (fx= (at cr 0) 0))
+          (progn
+            (print-err (cat "[SKIP] " id ": build failed: " (at cr 2)))
+            (mk-row id "unavailable" role "in-memory-codec" features artifacts
+                    (put (map) "reason" (cat tool " present locally but build failed"))))
+          (let* ((_st (strip-bin strip-p out))
+                 (sz (sh/file-size out))
+                 (rr (run-cmd (pin-argv taskset-p (list out))))
+                 (jm (if (fx= (at rr 0) 0) (decode-json-map (at rr 1)) nil))
+                 (mm (if (null jm) (map) (mget-map jm metric-key))))
+            (if (or (null jm) (not (stats-iters-ok-p mm)))
+              (progn
+                (print-err (cat "[FAIL] " id ": run failed or ok_iters != iters"))
+                (mk-row id "error" role "in-memory-codec" features artifacts (map)))
+              (progn
+                (print (cat "[OK] " id ": stripped=" (fmt-bytes sz)
+                            " ops=" (fmt-ops (mget-f64 mm "ops_per_sec")) "/s"
+                            " p50=" (fmt2 (mget-f64 mm "p50_us")) " us"))
+                (mk-row id "ok" role "in-memory-codec" features artifacts
+                        (put mm "stripped_bytes" sz))))))))))
+
+;; Run optional C11 -O3 -march=native llhttp HTTP/1.1 standalone callback+span comparator (Suite 2).
+(def- run-c-llhttp ((tmp str) (gcc-p (? str)) (strip-p (? str)) (taskset-p (? str)))
+  -> (map str any) (!exec !io !fs-ro)
+  (run-c-codec-bench
+    tmp "c_llhttp" "llhttp" "llhttp" "standalone-codec" "http1_12hdr" gcc-p strip-p taskset-p
+    (list "http1_12hdr_req_resp" "callback_span_parser_no_gc_map" "gcc_O3_march_native")
+    (list "bench/os_net/baselines/c_llhttp_bench.c" "llhttp")
+    (lambda ((dir str) (out str)) -> (list (? str))
+      (list "-O3" "-march=native" "-DNDEBUG" (cat "-I" dir "/include")
+            "bench/os_net/baselines/c_llhttp_bench.c"
+            (cat dir "/src/llhttp.c") (cat dir "/src/api.c") (cat dir "/src/http.c")
+            "-o" out))))
+
+;; Run optional C11 -O3 -march=native nghttp2 HTTP/2 HPACK + 16K DATA comparator (Suite 2).
+;; Compiles nghttp2's C HPACK sources directly with -O3 -march=native -DNDEBUG (never prebuilt .a).
+(def- run-c-nghttp2 ((tmp str) (gcc-p (? str)) (strip-p (? str)) (taskset-p (? str)))
+  -> (map str any) (!exec !io !fs-ro)
+  (run-c-codec-bench
+    tmp "c_nghttp2" "nghttp2" "nghttp2" "standalone-codec" "h2_12hdr_16k" gcc-p strip-p taskset-p
+    (list "h2_hpack_huffman" "h2_16k_data_frame" "gcc_O3_march_native")
+    (list "bench/os_net/baselines/c_nghttp2_bench.c" "nghttp2")
+    (lambda ((dir str) (out str)) -> (list (? str))
+      (list "-O3" "-march=native" "-DNDEBUG" "-DHAVE_ARPA_INET_H=1" "-DHAVE_NETINET_IN_H=1"
+            (cat "-I" dir "/lib") (cat "-I" dir "/lib/includes") (cat "-I" dir "/build/lib/includes")
+            "bench/os_net/baselines/c_nghttp2_bench.c"
+            (cat dir "/lib/nghttp2_hd.c")
+            (cat dir "/lib/nghttp2_hd_huffman.c")
+            (cat dir "/lib/nghttp2_hd_huffman_data.c")
+            (cat dir "/lib/nghttp2_buf.c")
+            (cat dir "/lib/nghttp2_mem.c")
+            (cat dir "/lib/nghttp2_rcbuf.c")
+            (cat dir "/lib/nghttp2_helper.c")
+            "-o" out))))
+
+;; Run optional C11 -O3 -march=native ls-qpack HTTP/3 QPACK + 16K DATA comparator (Suite 2).
+(def- run-c-lsqpack ((tmp str) (gcc-p (? str)) (strip-p (? str)) (taskset-p (? str)))
+  -> (map str any) (!exec !io !fs-ro)
+  (run-c-codec-bench
+    tmp "c_ls_qpack" "ls-qpack" "ls-qpack" "standalone-codec" "h3_qpack_16k" gcc-p strip-p taskset-p
+    (list "h3_qpack_huffman_history" "h3_16k_data_frame" "gcc_O3_march_native")
+    (list "bench/os_net/baselines/c_lsqpack_bench.c" "ls-qpack")
+    (lambda ((dir str) (out str)) -> (list (? str))
+      (list "-O3" "-march=native" "-DNDEBUG"
+            (cat "-I" dir) (cat "-I" dir "/deps/xxhash")
+            "bench/os_net/baselines/c_lsqpack_bench.c"
+            (cat dir "/lsqpack.c") (cat dir "/deps/xxhash/xxhash.c") "-lm" "-o" out))))
+
 ;; Compile and run Alien -O2 Suite 1..3 benchmark binary, asserting exit 0 and ok_iters == iters.
 (def- run-alien-suites ((tmp str) (strip-p (? str)) (taskset-p (? str)))
   -> (pair (? (map str any)) i64) (!exec !io !fs-ro)
@@ -450,7 +553,7 @@
                    (cat (fmt1 a-tls-seal) " MiB/s") (cat (fmt1 o-tls-seal) " MiB/s") a-tls-seal o-tls-seal fg sub trk c-al c-sl)
          "  <line x1=\"16.0\" y1=\"392.0\" x2=\"370.0\" y2=\"392.0\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"410.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" sub "\">Standalone (unmatched scopes, unranked)</text>\n"
-         (svg-bar1 430 "Alien H2 HPACK+16K / PQ Client-Only HS"
+         (svg-bar1 430 "Alien H2 (non-Huff) / PQ Client-Only HS"
                    (cat (fmt-ops a-h2) " H2/s | " (fmt-ops a-tls-hs) " client HS/s") a-h2 a-h2 fg trk c-al)
          (svg-bar1 478 "OpenSSL 3.5 PQ Client+Server Pair HS"
                    (cat (fmt-ops o-tls-hs-pq) " pair HS/s (X25519MLKEM768)") o-tls-hs-pq o-tls-hs-pq fg trk c-sl)
@@ -506,7 +609,7 @@
          "  <text x=\"193.0\" y=\"519.0\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" c-al "\">All binaries probed via smaps_probe (Sec 8.1)</text>\n"
          "</svg>\n")))
 
-;; Build Suite 3 rows with honest standalone handshake scopes and matched seal-only record pairing.
+;; Build Suite 3 rows with standalone handshake scopes and matched seal-only & seal+open pairings.
 (def- build-s3-rows ((a-s3 (map str any)) (ossl-jm (? (map str any))) (ossl-sz i64)
                      (s3-skips (list (map str any)))) -> (vec (map str any))
   (let* ((a-hs-row (mk-row "alien_os_net_tls_native_handshake" "ok"
@@ -518,12 +621,31 @@
                                           "scope" "client_only_pin_verified")
                                      "kex" "X25519MLKEM768")
                                 "qualification_gate" "tls-sans-io-port-v2-live-p")))
+         (a-pair-hs-row (mk-row "alien_os_net_tls_native_pair_handshake" "ok"
+                                "standalone-tls-handshake" "in-memory-bio"
+                                (list "tls13_aes128gcm" "x25519mlkem768_hybrid_pqc"
+                                      "client_full_plus_server_flight_build_pin"
+                                      "one_shot_server_flight"
+                                      "no_server_client_finished_verify"
+                                      "no_x509_chain_path_validation"
+                                      "fresh_per_iter_seeds" "tls_sans_io_port_v2_live_p")
+                                (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                                (put (put (put (mget-map a-s3 "pair_handshake")
+                                               "scope" "client_full_plus_server_flight_build_pin")
+                                          "kex" "X25519MLKEM768")
+                                     "qualification_gate" "tls-sans-io-port-v2-live-p")))
          (a-rec-row (mk-row "alien_os_net_tls_native_record_16k_seal" "ok"
                             "ranked-tls-record-seal" "in-memory-bio"
                             (list "tls13_aes128gcm" "16k_unidirectional_seal_only"
                                   "tls_v2_seal_tx_checked" "wrapper_noop_aead_attribution")
                             (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
                             (mget-map a-s3 "record_16k_seal")))
+         (a-rw-row (mk-row "alien_os_net_tls_native_record_16k_seal_open" "ok"
+                           "ranked-tls-record-rw" "in-memory-bio"
+                           (list "tls13_aes128gcm" "16k_bidirectional_seal_open"
+                                 "tls_v2_seal_tx_checked" "open_app_bit_exact_verified")
+                           (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                           (mget-map a-s3 "record_16k_seal_open")))
          (o-hs-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_handshake" "unavailable"
                              "standalone-tls-handshake" "in-memory-bio"
@@ -534,7 +656,7 @@
                              (list "tls13_aes128gcm" "client_server_pair" "x509_ed25519_verify"
                                    "x25519_and_x25519mlkem768" "gcc_O3_march_native")
                              (list "bench/os_net/baselines/c_openssl_bio.c")
-                             (put (put (put (put (map) "scope" "client_server_pair")
+                             (put (put (put (put (map) "scope" "client_server_pair_x509_verified")
                                             "handshake_x25519" (mget-map ossl-jm "handshake_x25519"))
                                        "handshake_x25519mlkem768" (mget-map ossl-jm "handshake_x25519mlkem768"))
                                   "stripped_bytes" ossl-sz))))
@@ -551,20 +673,24 @@
                                (mget-map ossl-jm "record_16k_seal_only"))))
          (o-rw-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_record_16k_write_read" "unavailable"
-                             "standalone-tls-record-rw" "in-memory-bio"
+                             "ranked-tls-record-rw" "in-memory-bio"
                              (list "tls13_aes128gcm" "16k_bidirectional_write_read")
                              (list "bench/os_net/baselines/c_openssl_bio.c") (map))
                      (mk-row "c_openssl3_bio_record_16k_write_read" "ok"
-                             "standalone-tls-record-rw" "in-memory-bio"
-                             (list "tls13_aes128gcm" "16k_bidirectional_write_read" "gcc_O3_march_native")
+                             "ranked-tls-record-rw" "in-memory-bio"
+                             (list "tls13_aes128gcm" "16k_bidirectional_write_read"
+                                   "plaintext_memcmp_verified" "gcc_O3_march_native")
                              (list "bench/os_net/baselines/c_openssl_bio.c")
                              (mget-map ossl-jm "record_16k_write_read")))))
-    (list->vec (append (list a-hs-row a-rec-row o-hs-row o-seal-row o-rw-row) s3-skips))))
+    (list->vec (append (list a-hs-row a-pair-hs-row a-rec-row a-rw-row o-hs-row o-seal-row o-rw-row)
+                       s3-skips))))
 
 ;; Build the complete Suite 1..4 results map with the Section 8.1-8.2 Pairing Matrix.
 (def- build-results-json ((a-jm (map str any)) (c-lo (? (map str any))) (c-lo-sz i64)
                           (go-jm (? (map str any))) (go-sz i64)
                           (ossl-jm (? (map str any))) (ossl-sz i64)
+                          (c-llhttp-row (map str any)) (c-nghttp2-row (map str any))
+                          (c-lsqpack-row (map str any))
                           (s4-rows (vec (map str any)))
                           (s1-skips (list (map str any)))
                           (s2-skips (list (map str any)))
@@ -602,12 +728,15 @@
                                   (list "http1_12hdr_req_resp" "preparsed_url" "go_ldflags_s_w")
                                   (list "bench/os_net/baselines/go_http_bench.go")
                                   (put (mget-map go-jm "http1_12hdr") "stripped_bytes" go-sz)))
+                        c-llhttp-row
                         (mk-row "alien_os_net_h2" "ok" "standalone-codec" "in-memory-codec"
-                                (list "h2_hpack_12hdr" "h2_16k_data_frame" "rfc9113_strict")
+                                (list "h2_hpack_non_huffman" "h2_16k_data_frame" "rfc9113_strict")
                                 (list "lib/os_net_h2.aln") (mget-map s2-al "h2_12hdr_16k"))
+                        c-nghttp2-row
                         (mk-row "alien_os_net_h3" "ok" "standalone-codec" "in-memory-codec"
-                                (list "h3_static_qpack_non_huffman" "h3_16k_data_frame" "rfc9114_strict")
-                                (list "lib/os_net_h3.aln") (mget-map s2-al "h3_qpack_16k")))
+                                (list "h3_qpack_static_non_huffman" "h3_16k_data_frame" "rfc9114_strict")
+                                (list "lib/os_net_h3.aln") (mget-map s2-al "h3_qpack_16k"))
+                        c-lsqpack-row)
                       s2-skips)))
          (s3-rows (build-s3-rows (mget-map a-jm "suite3_tls") ossl-jm ossl-sz s3-skips))
          (s1-rows (list->vec (append (list s1a-row s1b-row s1c-row) s1-skips))))
@@ -622,6 +751,9 @@
 (def- mk-baseline-s4-row ((id str) (jm (? (map str any))) (sz i64) (pm (map str any))
                           (features (list str)) (artifacts (list str))) -> (map str any)
   (let* ((pst (get-or pm "probe_status" "skipped"))
+         (eff-pst (if (and (equal pst "skipped") (not (null jm)))
+                    "in_process_fallback"
+                    pst))
          (st (cond
                ((null jm) "unavailable")
                ((equal pst "error") "error")
@@ -640,14 +772,15 @@
     (mk-row id st "standalone-process-only" "os-kernel-socket" features artifacts
             (put (put (put (put (put (put (map) "stripped_bytes" sz)
                                      "workload_state" "post_benchmark_exit")
-                                "smaps_probe_status" pst)
+                                "smaps_probe_status" eff-pst)
                            "rss_kb" rss)
                       "pss_kb" pss)
                  "anon_rw_kb" anon))))
 
 ;; Build Suite 4 whole-process memory & binary/Wasm32 size rows with strict boundary pairing.
 (def- build-s4-rows ((m-t1-live (map str any)) (m-t1-stub (map str any)) (m-t1-ca (map str any))
-                     (m-t2-ds (map str any)) (m-t2-tls (map str any)) (m-t2-host (map str any))
+                     (m-t2-ds (map str any)) (m-t2-tls-http (map str any))
+                     (m-t2-tls (map str any)) (m-t2-host (map str any))
                      (m-w-prod (map str any)) (m-w-v2 (map str any)) (bridge str)
                      (c-lo-v (vec any)) (go-v (vec any)) (ossl-v (vec any))
                      (s4-skips (list (map str any)))) -> (vec (map str any))
@@ -670,11 +803,10 @@
         (mk-row "T2-native-dualstack" (get-or m-t2-ds "status" "ok") "ranked-userspace-plain" "userspace-ring"
                 (list "ipv4_gw" "ipv6_ndp" "tcp_client_server" "loopback_sink8")
                 (list "examples/alien_os/net/net_t2_native_dualstack.aln") m-t2-ds)
-        (mk-row "T2-native-tls-http" "unavailable" "ranked-userspace-tls-http" "userspace-ring"
-                (list "ipv4_ipv6" "tls13_ca_live" "h1_h2" "os_net_timed_os_time_no_doh_ws")
-                (list "T2-native-tls-http")
-                (put (map) "reason"
-                     "Dedicated T2-native-tls-http profile without DoH/WS not yet split from net_t2_native_tls.aln"))
+        (mk-row "T2-native-tls-http" (get-or m-t2-tls-http "status" "ok")
+                "ranked-userspace-tls-http" "userspace-ring"
+                (list "tls13_pin_live" "http1_codec" "http2_codec" "no_doh_no_ws")
+                (list "examples/alien_os/net/net_t2_native_tls_http.aln") m-t2-tls-http)
         (mk-row "T2-native-tls" (get-or m-t2-tls "status" "ok") "standalone-userspace-full" "userspace-ring"
                 (list "ipv4_ipv6" "tls13_ca_live" "h1_h2" "doh_dot" "ws_alnr")
                 (list "examples/alien_os/net/net_t2_native_tls.aln") m-t2-tls)
@@ -752,6 +884,36 @@
          (_w4 (sh/write-atomic "docs/assets/bench/os-net-2-dark.svg" (at svgs 3) nil)))
     nil))
 
+;; Check whether needle occurs in haystack, printing a diagnostic on mismatch.
+(def- check-readme-needle ((readme str) (label str) (needle str)) -> bool !io
+  (if (fx>= (string-find readme needle 0) 0)
+    t
+    (progn
+      (print-err (cat "[FAIL] --check: README missing " label ": " needle))
+      nil)))
+
+;; Verify Suite 4 Pss and Wasm32 bundle numbers in bench/os_net/README.md match results.json.
+(def- check-readme-s4-p ((readme str) (doc (map str any))) -> bool !io
+  (let* ((s4-pss (lambda ((id str)) -> i64
+                   (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" id) "metrics") "pss_kb")))
+         (wp-m (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-prod") "metrics"))
+         (wv-m (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-browser-v2") "metrics"))
+         (c1 (check-readme-needle readme "T1-TLS-Live Pss" (cat "Pss = " (fmt-commas (s4-pss "T1-TLS-Live")) " KiB")))
+         (c2 (check-readme-needle readme "T1-TLS Pss" (cat "Pss = " (fmt-commas (s4-pss "T1-TLS")) " KiB")))
+         (c3 (check-readme-needle readme "T1-TLS-CA Pss" (cat "Pss = " (fmt-commas (s4-pss "T1-TLS-CA")) " KiB")))
+         (c4 (check-readme-needle readme "T2-native-dualstack Pss" (cat "Pss = " (fmt-commas (s4-pss "T2-native-dualstack")) " KiB")))
+         (c4b (check-readme-needle readme "T2-native-tls-http Pss" (cat "Pss = " (fmt-commas (s4-pss "T2-native-tls-http")) " KiB")))
+         (c5 (check-readme-needle readme "T2-native-tls Pss" (cat "Pss = " (fmt-commas (s4-pss "T2-native-tls")) " KiB")))
+         (c6 (check-readme-needle readme "T2-host-v2 Pss" (cat "Pss = " (fmt-commas (s4-pss "T2-host-v2")) " KiB")))
+         (c7 (check-readme-needle readme "go_net_http_proc Pss" (cat "Pss = " (fmt-commas (s4-pss "go_net_http_proc")) " KiB")))
+         (c8 (check-readme-needle readme "c_openssl3_bio_proc Pss" (cat "Pss = " (fmt-commas (s4-pss "c_openssl3_bio_proc")) " KiB")))
+         (c9 (check-readme-needle readme "c_loopback_v6_proc Pss" (cat "Pss = " (fmt-commas (s4-pss "c_loopback_v6_proc")) " KiB")))
+         (c10 (check-readme-needle readme "T3-Wasm-prod wasm raw" (cat (fmt-commas (mget-i64 wp-m "wasm_raw_bytes")) " B")))
+         (c11 (check-readme-needle readme "T3-Wasm-prod total gz" (cat (fmt-commas (mget-i64 wp-m "bundle_total_gzip_bytes")) " B")))
+         (c12 (check-readme-needle readme "T3-Wasm-browser-v2 wasm raw" (cat (fmt-commas (mget-i64 wv-m "wasm_raw_bytes")) " B")))
+         (c13 (check-readme-needle readme "T3-Wasm-browser-v2 total gz" (cat (fmt-commas (mget-i64 wv-m "bundle_total_gzip_bytes")) " B"))))
+    (and c1 c2 c3 c4 c4b c5 c6 c7 c8 c9 c10 c11 c12 c13)))
+
 ;; Verify checked-in SVGs and bench/os_net/README.md match bench/os_net/results.json (--check).
 (def- run-check-mode () -> i64 (!io !fs-ro)
   (let* ((raw-j (read-file "bench/os_net/results.json"))
@@ -768,20 +930,18 @@
              (g-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "go_net_http") "metrics") "ops_per_sec"))
              (a-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "metrics") "mib_per_sec"))
              (o-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "metrics") "mib_per_sec"))
-             (ok-r1 (fx>= (string-find readme (cat (fmt-ops a-h1) " ops/s") 0) 0))
-             (ok-r2 (fx>= (string-find readme (cat (fmt-ops g-h1) " ops/s") 0) 0))
-             (ok-r3 (fx>= (string-find readme (cat (fmt1 a-seal) " MiB/s") 0) 0))
-             (ok-r4 (fx>= (string-find readme (cat (fmt1 o-seal) " MiB/s") 0) 0)))
-        (if (and ok1 ok2 ok3 ok4 ok-r1 ok-r2 ok-r3 ok-r4)
+             (ok-r1 (check-readme-needle readme "alien H1 ops/s" (cat (fmt-ops a-h1) " ops/s")))
+             (ok-r2 (check-readme-needle readme "go H1 ops/s" (cat (fmt-ops g-h1) " ops/s")))
+             (ok-r3 (check-readme-needle readme "alien TLS seal MiB/s" (cat (fmt1 a-seal) " MiB/s")))
+             (ok-r4 (check-readme-needle readme "openssl TLS seal MiB/s" (cat (fmt1 o-seal) " MiB/s")))
+             (ok-s4 (check-readme-s4-p readme doc)))
+        (if (and ok1 ok2 ok3 ok4 ok-r1 ok-r2 ok-r3 ok-r4 ok-s4)
           (progn (print "[PASS] bench/os_net/run_bench.aln --check: SVGs and README match results.json") 0)
           (progn
             (if (not ok1) (print-err "[FAIL] --check: os-net-1-light.svg is stale") nil)
             (if (not ok2) (print-err "[FAIL] --check: os-net-1-dark.svg is stale") nil)
             (if (not ok3) (print-err "[FAIL] --check: os-net-2-light.svg is stale") nil)
             (if (not ok4) (print-err "[FAIL] --check: os-net-2-dark.svg is stale") nil)
-            (if (not (and ok-r1 ok-r2 ok-r3 ok-r4))
-              (print-err "[FAIL] --check: bench/os_net/README.md headline numbers do not match results.json")
-              nil)
             1))))))
 
 ;; Check whether "--check" was passed in argv.
@@ -800,18 +960,12 @@
       (probe-optional-comparator "rust_smoltcp_ring" "smoltcp" "smoltcp" "ranked-userspace" "userspace-ring"
                                  (list "ipv4_ipv6" "tcp_loopback_device") (list "smoltcp")))
     (list
-      (probe-optional-comparator "c_llhttp" "llhttp" "llhttp" "ranked-codec" "in-memory-codec"
-                                 (list "http1_12hdr") (list "llhttp"))
       (probe-optional-comparator "rust_httparse" "httparse" "httparse" "ranked-codec" "in-memory-codec"
                                  (list "http1_12hdr") (list "httparse"))
-      (probe-optional-comparator "c_nghttp2" "nghttp2" "nghttp2" "ranked-codec" "in-memory-codec"
-                                 (list "h2_hpack_12hdr" "h2_16k_data") (list "nghttp2"))
       (probe-optional-comparator "rust_h2" "h2" "rust-h2" "ranked-codec" "in-memory-codec"
                                  (list "h2_hpack_12hdr" "h2_16k_data") (list "h2"))
       (probe-optional-comparator "go_x_net_http2" "x/net/http2" "x-net-http2" "ranked-codec" "in-memory-codec"
                                  (list "h2_hpack_12hdr" "h2_16k_data") (list "golang.org/x/net/http2"))
-      (probe-optional-comparator "c_ls_qpack" "ls-qpack" "ls-qpack" "ranked-codec" "in-memory-codec"
-                                 (list "h3_static_qpack") (list "ls-qpack"))
       (probe-optional-comparator "rust_h3" "h3" "rust-h3" "ranked-codec" "in-memory-codec"
                                  (list "h3_static_qpack" "h3_16k_data") (list "h3")))
     (list
@@ -855,7 +1009,10 @@
              (a-jm (car a-pr))
              (c-lo-v (run-c-loopback tmp gcc-p strip-p probe-bin taskset-p))
              (go-v (run-go-http tmp go-p probe-bin taskset-p))
-             (ossl-v (run-c-openssl tmp gcc-p pkg-p strip-p probe-bin taskset-p)))
+             (ossl-v (run-c-openssl tmp gcc-p pkg-p strip-p probe-bin taskset-p))
+             (c-llhttp-r (run-c-llhttp tmp gcc-p strip-p taskset-p))
+             (c-nghttp2-r (run-c-nghttp2 tmp gcc-p strip-p taskset-p))
+             (c-lsqpack-r (run-c-lsqpack tmp gcc-p strip-p taskset-p)))
         (if (null a-jm)
           (progn (sh/rm-rf tmp) (print-err "[FAIL] alien_os_net_bench_bin failed") 1)
           (let* ((m-t1-live (measure-alien-native tmp "t1_tls_live"
@@ -870,6 +1027,9 @@
                  (m-t2-ds (measure-alien-native tmp "t2_native_dualstack"
                             "examples/alien_os/net/net_t2_native_dualstack.aln"
                             strip-p probe-bin taskset-p))
+                 (m-t2-tls-http (measure-alien-native tmp "t2_native_tls_http"
+                                  "examples/alien_os/net/net_t2_native_tls_http.aln"
+                                  strip-p probe-bin taskset-p))
                  (m-t2-tls (measure-alien-native tmp "t2_native_tls"
                              "examples/alien_os/net/net_t2_native_tls.aln"
                              strip-p probe-bin taskset-p))
@@ -882,10 +1042,12 @@
                  (m-w-v2 (measure-alien-wasm tmp "t3_wasm_browser_v2"
                            "examples/alien_os/net_wasm_browser_v2.aln" bridge gzip-p))
                  (skips (build-all-skip-rows))
-                 (s4-rows (build-s4-rows m-t1-live m-t1-stub m-t1-ca m-t2-ds m-t2-tls m-t2-host
-                                         m-w-prod m-w-v2 bridge c-lo-v go-v ossl-v (at skips 3)))
+                 (s4-rows (build-s4-rows m-t1-live m-t1-stub m-t1-ca m-t2-ds m-t2-tls-http
+                                         m-t2-tls m-t2-host m-w-prod m-w-v2 bridge
+                                         c-lo-v go-v ossl-v (at skips 3)))
                  (res-doc (build-results-json a-jm (at c-lo-v 0) (at c-lo-v 1)
                                               (at go-v 0) (at go-v 1) (at ossl-v 0) (at ossl-v 1)
+                                              c-llhttp-r c-nghttp2-r c-lsqpack-r
                                               s4-rows (at skips 0) (at skips 1) (at skips 2)))
                  (_wr (write-all-outputs res-doc))
                  (_rm (sh/rm-rf tmp)))
