@@ -824,10 +824,7 @@
                                 ((eq (at a 5) (at b 5)) (at a 5))
                                 ((or (fx= (map-len (at a 5)) 0) (fx= (map-len (at b 5)) 0)) (map))
                                 (t (xav-a64-map-eq-inter-loop (map-keys (at a 5)) (at a 5) (at b 5) (map)))))
-                    (hp-pre (cond
-                              ((eq (at a 8) (at b 8)) (at a 8))
-                              ((or (fx= (map-len (at a 8)) 0) (fx= (map-len (at b 8)) 0)) (map))
-                              (t (xav-a64-map-eq-inter-loop (map-keys (at a 8)) (at a 8) (at b 8) (map)))))
+                    (hp-pre (xav-a64-hp-pre-merge (at a 8) (at b 8)))
                     (consts0 (cond
                                ((eq (at a 13) (at b 13)) (at a 13))
                                ((or (fx= (map-len (at a 13)) 0) (fx= (map-len (at b 13)) 0)) (map))
@@ -1527,30 +1524,20 @@
          (values tc0 stk0 (fxor unk0 (if reads-ptr (fxand wmask 2147483647) (xav-a64-link-taint-mask ins st wmask t2-in-b)))
                  ctop0 ccand0 crec0)))))))
 
-;; Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
-;; whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
-(def- xav-a64-step-hp-pre ((ins list) (hp-pre xai-int-int-map) (consts xai-int-int-map)
-                           (wmask i64)) -> xai-int-int-map
-  (if (not (fx= (fxand wmask (fxor (xav-bit 27) (xav-bit 26))) 0))
-    (map)
-    (let* ((op (car ins))
-           (hp0 (xav-a64-del-mask-loop hp-pre wmask 0))
-           (rd (if (and (pairp (cdr ins)) (fixnump (xav-i1 ins))) (xav-i1 ins) -1)))
-      (cond
-        ((or (fx< rd 0) (fx>= rd 31)) hp0)
-        ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx= (xav-i2 ins) 27))
-         (let ((d (if (eq op 'add-i12) (fx* (xav-i3 ins) 4096) (xav-i3 ins))))
-           (if (fx> d 0) (put hp0 rd d) hp0)))
-        ((and (or (eq op 'add-i) (eq op 'add-i12)) (has hp-pre (xav-i2 ins)))
-         (let ((b (get hp-pre (xav-i2 ins)))
-               (d (if (eq op 'add-i12) (fx* (xav-i3 ins) 4096) (xav-i3 ins))))
-           (if (and (fx> b 0) (fx> d 0)) (put hp0 rd (fx+ b d)) (put hp0 rd -1))))
-        ((and (or (eq op 'add-r) (eq op 'add-ext)) (fx= (xav-i2 ins) 27))
-         (let ((rm (xav-i3 ins)))
-           (if (and (has consts rm) (fx> (get consts rm) 0))
-             (put hp0 rd (get consts rm))
-             (put hp0 rd -1))))
-        (t hp0)))))
+;; Write mask of `ins` for facts anchored on the current `x27` (`hp-pre`, `hp-cand`): a call may allocate or collect,
+;; moving `x27` and `x26`, so `bl`/`blr` count as writing both.
+(def- xav-a64-hp-wmask ((ins list) (wmask i64)) -> i64
+  (if (or (eq (car ins) 'bl) (eq (car ins) 'blr)) (fxor wmask (fxor (xav-bit 27) (xav-bit 26))) wmask))
+
+;; Advance `hp-pre` (positive 8-byte-aligned deltas above `x27` and dynamic alignment mask `100`, xav-a64-hp-pre-step).
+(def- xav-a64-step-hp-pre ((ins list) (hp-pre xai-int-int-map) (consts xai-int-int-map) (ubnds xai-int-int-map)
+                           (um i64) (wmask i64)) -> xai-int-int-map
+  (let ((op (car ins)))
+    (if (and (fx= (map-len hp-pre) 0)
+             (not (or (eq op 'add-i) (eq op 'add-i12) (eq op 'add-r) (eq op 'add-ext) (eq op 'ubfm)
+                      (and (eq op 'and-bm) (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60)))))
+      hp-pre
+      (xav-a64-hp-pre-step ins hp-pre consts ubnds um wmask))))
 
 ;;; ---- A4b: Closure Provenance (Eligibility, Stack/TC Word Tracking & Indirect-Transfer Sinks) ----
 
@@ -1981,7 +1968,7 @@
                         (case op ((movn and-bm orr-bm eor-bm ubfm sbfm sub-i add-i12 sub-i12
                                         adds-i subs-i neg-r mvn-r add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv) t)
                           (else nil))))
-         (e-st (if nonst-gpr "" (xav-a64-check-store ins st strict-p fn-name idx in-pat))))
+         (e-st (if nonst-gpr "" (xav-a64-check-store ins st strict-p fn-name idx in-pat (at ctx 10)))))
         (if (not (equal e-st ""))
           (values nil st e-st)
           (bind (e-res nhp-rem)
@@ -2038,12 +2025,10 @@
                                                    (has (at (at ctx 9) 7) fn-name) (at (at ctx 9) 9))))
                                      (nconsts1 (if (not (has nconsts0 101)) nconsts0
                                                  (xav-a64-inval-disc-consts nconsts0 ins st wmask nsp)))
-                                     (nhp-pre (if (and (fx= (map-len (at st 8)) 0)
-                                                       (not (or (eq op 'add-i) (eq op 'add-i12) (eq op 'add-r) (eq op 'add-ext))))
-                                                (at st 8)
-                                                (xav-a64-step-hp-pre ins (at st 8) (at st 13) wmask)))
+                                     (hwm (xav-a64-hp-wmask ins wmask))
+                                     (nhp-pre (xav-a64-step-hp-pre ins (at st 8) (at st 13) (at st 6) (at st 7) hwm))
                                      (keep (fxxor wmask 2147483647))
-                                     (hp-cand (if (not (fx= (fxand wmask (fxor (xav-bit 27) (xav-bit 26))) 0))
+                                     (hp-cand (if (not (fx= (fxand hwm (fxor (xav-bit 27) (xav-bit 26))) 0))
                                                 0 (fxand (at st 9) keep)))
                                      (f0 (fxand (at st 20) (if (or is-call
                                                                    (and (or (eq op 'str-x) (eq op 'stur-x) (eq op 'stp-off) (eq op 'stp-pre))
@@ -2281,6 +2266,15 @@
                      (values st (xav-a64-st-promote-crec st r)))
                     ((or (equal cc "cc") (equal cc "lo") (equal cc "b"))
                      (values (xav-a64-st-promote-crec st r) st))
+                    (t (values st st)))))
+               ((and (eq op1 'cmp-r) (fx< (xav-i1 ins1) 31) (fx< (xav-i2 ins1) 31) (has (at st 13) (xav-i2 ins1)))
+                (let ((r (xav-i1 ins1)) (k (get (at st 13) (xav-i2 ins1))))
+                  (cond
+                    ((or (fx<= k 0) (fx> k 1073741824)) (values st st))
+                    ((or (equal cc "hi") (equal cc "a")) (values st (xav-a64-st-with-ubnd st r (fx+ k 1))))
+                    ((or (equal cc "ls") (equal cc "be")) (values (xav-a64-st-with-ubnd st r (fx+ k 1)) st))
+                    ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) (values st (xav-a64-st-with-ubnd st r k)))
+                    ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) (values (xav-a64-st-with-ubnd st r k) st))
                     (t (values st st)))))
                (t (values st st)))))))
       (t (values st st)))))
@@ -2763,7 +2757,7 @@
 ;; Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 (def xav-a64-verify-fn ((fent list) (fn-entries xai-str-set) (strict-p bool)) -> (values bool str i64)
   (xav-a64-verify-fn-cfg fent fn-entries strict-p nil nil
-    (vec nil (map) nil nil (vec (map) (map) (map)) (map) 1 nil t (vec (map) 0 (map) (map) 0 (map) (map) (map) nil))))
+    (vec nil (map) nil nil (vec (map) (map) (map)) (map) 1 nil t (vec (map) 0 (map) (map) 0 (map) (map) (map) nil) (map))))
 
 ;; xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 ;; passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
@@ -2812,7 +2806,7 @@
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
-                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9)))
+                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name)))
                       (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
                         (values ok1 msg1 n)))))))))))))
 
@@ -2900,7 +2894,7 @@
                                  (v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
                             (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
                               (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
-                                     (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info)))
+                                     (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod))))
                                 (bind (ok-m msg-m mf mi)
                                   (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
                                     (xav-a64-csp-prep-form form lmod mir-fns rt-tbls))

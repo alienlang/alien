@@ -809,6 +809,30 @@
            (fx>= (get-or (rf/raftnode-next-index n2) fol 0) (fx+ m0 1))
            (null rpcs)))))
 
+;; Verify a self-addressed RPC (from == self) is ignored and cannot defeat CheckQuorum by double-counting self.
+(def- test-self-rpc-check-quorum () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (net (sim/make-netconfig 1 1 0 0 t (rl/raft-default-limits)))
+         (s0 (wait-leader (match (sim/sim-new 3 cfg net 105) ((r/Ok s) s) (_ (error "s0"))) 100))
+         (ldr (sim/sim-find-leader s0))
+         (ln0 (match (sim/sim-get-node s0 ldr) ((r/Some n) n) (_ (error "ln0"))))
+         (tm (rf/raftnode-current-term ln0))
+         (self-ack (rl/make-raftrpc ldr ldr (rl/BodyAppendResp (rl/make-appendresp tm t (rf/raft-last-index ln0) 0 0 1)))))
+    (bind ((ln1 rf/RaftNode) (rpcs1 (list rl/RaftRpc)) (_r1 (list rf/ReadyItem)) (_p1 (list rf/PersistAction)))
+      (rf/raft-step ln0 (rf/InRpc self-ack))
+      (let ((ln2 (tick-node-n ln1 25)))
+        (and (null rpcs1)
+             (null (rf/raftnode-recent-active ln1))
+             (not (rf/raft-is-leader-p ln2)))))))
+
+;; Advance a single RaftNode by k logical ticks without delivering peer RPCs.
+(def- tick-node-n ((n rf/RaftNode) (k i64)) -> rf/RaftNode
+  (if (fx<= k 0)
+    n
+    (bind ((n2 rf/RaftNode) (_rpcs (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InTick))
+      (tick-node-n n2 (fx- k 1)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Test 10: 2,048 randomized 3-node & 5-node Jepsen chaos simulations
 ;; ---------------------------------------------------------------------------
@@ -870,6 +894,7 @@
     ((not (test-m2-l3-ceilings)) "FAIL: M2/L3 fixnum ceilings & encoder guards")
     ((not (test-m3-readindex-batching)) "FAIL: M3 ReadIndex batching & cap")
     ((not (test-l1-stale-rejection)) "FAIL: L1 stale rejection next-index floor")
+    ((not (test-self-rpc-check-quorum)) "FAIL: self-addressed RPC CheckQuorum bypass")
     (t
      (match (chaos-loop 0 2048 2166136261 0 0 0 0 0 0 0 0 0 0 0 0)
        ((r/Err e) (cat "FAIL: chaos " e))

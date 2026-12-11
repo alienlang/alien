@@ -499,8 +499,8 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
 
 /** Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix. */
 // local
-/** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {XaiStrIntMap} l2b @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @returns {string} */
-function xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be) {
+/** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {XaiStrIntMap} l2b @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {boolean} rawMvP @returns {string} */
+function xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be, rawMvP) {
   const op = head(ins);
   const rsp = al_at(st, 0n);
   const framed = xavFlagPm(al_at(st, 2n), 1n);
@@ -520,6 +520,36 @@ function xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be)
     al_truthy(isWr) &&
     (!(al_equal(xavAmirTcWriteErr(ins, base, disp, width, fpm, xavAmirHlblP(ins, prevIns, l2b)), ""))))) {
     return xavAmirTcWriteErr(ins, base, disp, width, fpm, xavAmirHlblP(ins, prevIns, l2b));
+  } else if ((al_truthy(rawMvP) &&
+    al_truthy(fpmNe) &&
+    al_truthy(isBd) &&
+    al_truthy(isWr) &&
+    al_truthy((() => {
+      const tcbp = xavFpmTcProv(fpm, base);
+      return (
+        pairp(tcbp) &&
+        (
+          al_eq(head(tcbp), sym("tcb")) &&
+          (
+            numberp(tail(tcbp)) &&
+            (
+              numberp(disp) &&
+              (
+                al_bool((disp >= -1000000000n)) &&
+                (
+                  al_bool((disp <= 1000000000n)) &&
+                  (
+                    al_bool((al_wrap((tail(tcbp) + disp)) < 264n)) &&
+                    al_bool((al_wrap((al_wrap((tail(tcbp) + disp)) + width)) > 216n))
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    })()))) {
+    return "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]";
   } else if ((al_truthy(fpmNe) &&
     al_truthy(isSibWr) &&
     ((!(xavFpmTcProv(fpm, base) === null)) || (!(xavFpmTcProv(fpm, xavI2(ins)) === null))))) {
@@ -960,7 +990,10 @@ function xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         (op === 92n) ||
         (op === 150n))))
       ? ""
-      : xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be)
+      : xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be, (() => {
+        const rm = xavRtTbl(rtTbls, 16n, null);
+        return (al_bool((!(rm === null))) && al_bool(rm.has(fnName)));
+      })())
   );
   const nhrRerr = (
     al_equal(rerr, "")
@@ -3697,7 +3730,7 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP, allowFpx) {
  * Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
  * maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
  * (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
- * bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+ * bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
  * second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
  * the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
  * frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
@@ -3706,7 +3739,7 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP, allowFpx) {
 /** @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {XaiStateMap} in0 @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {boolean} hasJt @param {XaiJtblMap} jtblMap @param {XaiStrIntMap} jspanMap @param {ReadonlyMap<unknown, unknown>} eqM @param {bigint} need */
 function xavAmirWlRun(nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, hasJt, jtblMap, jspanMap, eqM, need) {
   const fuel = al_wrap((40000n + al_wrap((64n * nb))));
-  const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, hasJt, jtblMap, jspanMap, new Map(), fuel, eqM, (al_truthy(xavRtTbl(rtTbls, 16n, null)) ? (need | 8n) : need), new Map());
+  const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, hasJt, jtblMap, jspanMap, new Map(), fuel, eqM, (al_truthy(xavRtTbl(rtTbls, 17n, null)) ? (need | 8n) : need), new Map());
   if (al_truthy(ok)) {
     return [true, msg];
   } else {
@@ -4107,7 +4140,8 @@ function xavVerifyAirFormRt(form, rtTbls) {
               envExt,
               mirIpra,
               dumpNoTc,
-              xavT2InBytesMap(nth(4n, form), lmod, new Map())
+              xavT2InBytesMap(nth(4n, form), lmod, new Map()),
+              xavT2RawMvSet(nth(4n, form), lmod)
             ];
             const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : ((!(bErr === null)) ? [null, bErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0n, 0n))));
             if ((okM === null)) {
@@ -4137,7 +4171,7 @@ function xavVerifyAirFormRt(form, rtTbls) {
 /**
  * The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
  * (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
- * stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+ * stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
  * accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
  */
 // local

@@ -602,7 +602,9 @@
                     (ir/SStore i32 "vad_nm" g0 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_nm" g0) (ir/XVar "ov"))))
                     (ir/SStore i32 "vad_nm" g1 (vr/s16-wrap (ir/XIBin (ir/ISubW) i32 (ir/XLoad i32 "vad_nm" g1) (ir/XVar "ov")))))
                   nil)))))
-        (ir/SSet "fcnt" (ir/XIBin (ir/IAddW) i32 (ir/XVar "fcnt") (ki32 1))))))
+        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "fcnt") (ki32 1000))
+          (list (ir/SSet "fcnt" (ir/XIBin (ir/IAddW) i32 (ir/XVar "fcnt") (ki32 1))))
+          nil))))
 
   ;; Emit full 8 kHz 10 ms WebRTC VAD core (`nb-rn[0..79]` -> updates `vad_meta[3]` = 0/1 decision) using `mode-expr` in `0..3`.
   (def emit-vad-8khz-10ms ((nb-rn str) (mode-expr ir/Expr)) -> (list ir/Stmt)

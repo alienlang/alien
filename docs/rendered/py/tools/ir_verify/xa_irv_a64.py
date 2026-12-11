@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1387,7 +1387,7 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
     )(*(xav_a64_ptr_merge_a(map_keys(al_at(a, 15)), al_at(a, 15), al_at(b, 15), 0, {}, unk1b)))
 )
         cs_saves = (al_at(a, 5) if al_eq(al_at(a, 5), al_at(b, 5)) else ({} if (al_num_eq(al_len(al_at(a, 5)), 0) or al_num_eq(al_len(al_at(b, 5)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), {})))
-        hp_pre = (al_at(a, 8) if al_eq(al_at(a, 8), al_at(b, 8)) else ({} if (al_num_eq(al_len(al_at(a, 8)), 0) or al_num_eq(al_len(al_at(b, 8)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 8)), al_at(a, 8), al_at(b, 8), {})))
+        hp_pre = xav_a64_hp_pre_merge(al_at(a, 8), al_at(b, 8))
         consts0 = (al_at(a, 13) if al_eq(al_at(a, 13), al_at(b, 13)) else ({} if (al_num_eq(al_len(al_at(a, 13)), 0) or al_num_eq(al_len(al_at(b, 13)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), {})))
         consts = xav_a64_merge_disc_consts(
             consts0,
@@ -2431,39 +2431,29 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
                 else xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)
             )), ctop0, ccand0, crec0)
 
-# Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
-# whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
+# Write mask of `ins` for facts anchored on the current `x27` (`hp-pre`, `hp-cand`): a call may allocate or collect,
+# moving `x27` and `x26`, so `bl`/`blr` count as writing both.
 # local
-def xav_a64_step_hp_pre(ins: list[Any], hp_pre: XaiIntIntMap, consts: XaiIntIntMap, wmask: int) -> XaiIntIntMap:
-    if (not al_num_eq((wmask & (xav_bit(27) | xav_bit(26))), 0)):
-        return {}
+def xav_a64_hp_wmask(ins: list[Any], wmask: int) -> int:
+    if (al_eq(head(ins), sym("bl")) or al_eq(head(ins), sym("blr"))):
+        return (wmask | (xav_bit(27) | xav_bit(26)))
     else:
-        op = head(ins)
-        hp0 = xav_a64_del_mask_loop(hp_pre, wmask, 0)
-        rd = (xav_i1(ins) if (pairp(tail(ins)) and al_truthy(fixnump(xav_i1(ins)))) else -1)
-        if ((rd < 0) or (rd >= 31)):
-            return hp0
-        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and al_num_eq(xav_i2(ins), 27)):
-            d = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
-            if (d > 0):
-                return map_put(hp0, rd, d)
-            else:
-                return hp0
-        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and (xav_i2(ins) in hp_pre)):
-            b = hp_pre.get(xav_i2(ins))
-            d = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
-            if ((b > 0) and (d > 0)):
-                return map_put(hp0, rd, al_wrap((b + d)))
-            else:
-                return map_put(hp0, rd, -1)
-        elif ((al_eq(op, sym("add-r")) or al_eq(op, sym("add-ext"))) and al_num_eq(xav_i2(ins), 27)):
-            rm = xav_i3(ins)
-            if ((rm in consts) and (consts.get(rm) > 0)):
-                return map_put(hp0, rd, consts.get(rm))
-            else:
-                return map_put(hp0, rd, -1)
-        else:
-            return hp0
+        return wmask
+
+# Advance `hp-pre` (positive 8-byte-aligned deltas above `x27` and dynamic alignment mask `100`, xav-a64-hp-pre-step).
+# local
+def xav_a64_step_hp_pre(ins: list[Any], hp_pre: XaiIntIntMap, consts: XaiIntIntMap, ubnds: XaiIntIntMap, um: int, wmask: int) -> XaiIntIntMap:
+    op = head(ins)
+    if (al_num_eq(al_len(hp_pre), 0) and
+        (not (al_eq(op, sym("add-i")) or
+            al_eq(op, sym("add-i12")) or
+            al_eq(op, sym("add-r")) or
+            al_eq(op, sym("add-ext")) or
+            al_eq(op, sym("ubfm")) or
+            (al_eq(op, sym("and-bm")) and al_equal(xav_i3(ins), 61) and al_equal(xav_i4(ins), 60))))):
+        return hp_pre
+    else:
+        return xav_a64_hp_pre_step(ins, hp_pre, consts, ubnds, um, wmask)
 
 # True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
 # object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
@@ -3143,7 +3133,11 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
         if al_truthy(nonst_gpr)
         else None
     )
-    e_st = ("" if al_truthy(nonst_gpr) else xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat))
+    e_st = (
+        ""
+        if al_truthy(nonst_gpr)
+        else xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat, al_at(ctx, 10))
+    )
     if (not al_equal(e_st, "")):
         return (None, st, e_st)
     else:
@@ -3214,17 +3208,10 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
                     if (not (101 in nconsts0))
                     else xav_a64_inval_disc_consts(nconsts0, ins, st, wmask, nsp)
                 )
-                nhp_pre = (
-                    al_at(st, 8)
-                    if (al_num_eq(al_len(al_at(st, 8)), 0) and
-                        (not (al_eq(op, sym("add-i")) or
-                            al_eq(op, sym("add-i12")) or
-                            al_eq(op, sym("add-r")) or
-                            al_eq(op, sym("add-ext")))))
-                    else xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask)
-                )
+                hwm = xav_a64_hp_wmask(ins, wmask)
+                nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), al_at(st, 6), al_at(st, 7), hwm)
                 keep = (wmask ^ 2147483647)
-                hp_cand = (0 if (not al_num_eq((wmask & (xav_bit(27) | xav_bit(26))), 0)) else (al_at(st, 9) & keep))
+                hp_cand = (0 if (not al_num_eq((hwm & (xav_bit(27) | xav_bit(26))), 0)) else (al_at(st, 9) & keep))
                 f0 = (al_at(st, 20) & (
                     (9 ^ 67108863)
                     if (al_truthy(is_call) or
@@ -3599,6 +3586,24 @@ def xav_a64_refine_branch(imap: list[Any], s: int, e: int, st: list[Any]) -> tup
                     return (st, xav_a64_st_promote_crec(st, r))
                 elif (al_equal(cc, "cc") or al_equal(cc, "lo") or al_equal(cc, "b")):
                     return (xav_a64_st_promote_crec(st, r), st)
+                else:
+                    return (st, st)
+            elif (al_eq(op1, sym("cmp-r")) and
+                (xav_i1(ins1) < 31) and
+                (xav_i2(ins1) < 31) and
+                (xav_i2(ins1) in al_at(st, 13))):
+                r = xav_i1(ins1)
+                k = (al_at(st, 13)).get(xav_i2(ins1))
+                if ((k <= 0) or (k > 1073741824)):
+                    return (st, st)
+                elif (al_equal(cc, "hi") or al_equal(cc, "a")):
+                    return (st, xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))))
+                elif (al_equal(cc, "ls") or al_equal(cc, "be")):
+                    return (xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))), st)
+                elif (al_equal(cc, "cs") or al_equal(cc, "hs") or al_equal(cc, "ae")):
+                    return (st, xav_a64_st_with_ubnd(st, r, k))
+                elif (al_equal(cc, "cc") or al_equal(cc, "lo") or al_equal(cc, "b")):
+                    return (xav_a64_st_with_ubnd(st, r, k), st)
                 else:
                     return (st, st)
             else:
@@ -4325,7 +4330,7 @@ def xav_a64_dup_entry_err(fents, seen: XaiStrSet, s_mode_p: bool) -> str | None:
 
 # Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 def xav_a64_verify_fn(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool) -> tuple[bool, str, int]:
-    return xav_a64_verify_fn_cfg(fent, fn_entries, strict_p, None, None, [None, {}, None, None, [{}, {}, {}], {}, 1, None, True, [{}, 0, {}, {}, 0, {}, {}, {}, None]])
+    return xav_a64_verify_fn_cfg(fent, fn_entries, strict_p, None, None, [None, {}, None, None, [{}, {}, {}], {}, 1, None, True, [{}, 0, {}, {}, 0, {}, {}, {}, None], {}])
 
 # xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 # passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
@@ -4393,7 +4398,8 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
     al_map_get_or(al_at(ctx, 1), fn_name, 1),
     mv_en,
     mv_wr,
-    al_at(ctx, 9)
+    al_at(ctx, 9),
+    al_bool((fn_name in al_at(ctx, 10)))
 ])
                     ok1, msg1 = (xav_a64_csp_check(fent, imap, cfg, lmod) if al_truthy(ok) else (ok, msg))
                     return (ok1, msg1, n)
@@ -4505,7 +4511,7 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                     v2_p = al_equal(nth(1, xav_mir_dump_root_of(form, "a64")), 2)
                     rmv_m, t2_pm = xav_t2_a64_air_maps(mir_fns, lmod)
                     sa_info = xav_a64_build_sa_ret(cfgs, cfgm, mv_sets, rmv_m, mir_fns, lmod)
-                    ctx = [am1, rmv_m, cfgm, None, mv_sets, t2_pm, 1, None, None, sa_info]
+                    ctx = [am1, rmv_m, cfgm, None, mv_sets, t2_pm, 1, None, None, sa_info, xav_t2_raw_mv_set(mir_fns, lmod)]
                     ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls))
                     if (not al_truthy(ok_m)):
                         return (None, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_wrap((nf_h + nf_l)), mf, mi)

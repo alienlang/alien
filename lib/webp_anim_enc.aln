@@ -1,0 +1,884 @@
+;;; Opt-in pure-Alien RFC 9649 animated WebP (VP8X/ANIM/ANMF) multi-frame encoder.
+
+(module webp_anim_enc
+  (export AnimFrameSpec animframespec-p make-animframespec anim-frame-spec
+          animframespec-image animframespec-x animframespec-y animframespec-duration-ms
+          animframespec-blend animframespec-dispose-bg animframespec-lossy animframespec-quality
+          AnimEncOpts animencopts-p make-animencopts anim-enc-opts webp-anim-enc-default-opts
+          animencopts-canvas-w animencopts-canvas-h animencopts-bg-argb animencopts-loop-count
+          animencopts-vp8l-preset animencopts-max-frames animencopts-max-canvas-px
+          animencopts-max-cum-px animencopts-max-output-bytes animencopts-max-working-bytes
+          animencopts-max-work animencopts-auto-crop animencopts-exact
+          animencopts-with-bg-argb animencopts-with-loop-count animencopts-with-vp8l-preset
+          animencopts-with-max-frames animencopts-with-max-canvas-px animencopts-with-max-cum-px
+          animencopts-with-max-output-bytes animencopts-with-max-working-bytes
+          animencopts-with-max-work animencopts-with-auto-crop animencopts-with-exact
+          webp-encode-anim)
+
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_encode :as wll)
+  (import webp_vp8_enc :as wvp8)
+  (import webp_vp8_enc_geom :as veg)
+  (import webp_anim_enc_geom :as aeg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public structs, constructors, and option updaters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-frame specification for RFC 9649 animated WebP encoding.
+  (struct AnimFrameSpec
+    (image img/Image)
+    (x i64)
+    (y i64)
+    (duration-ms i64)
+    (blend bool)
+    (dispose-bg bool)
+    (lossy bool)
+    (quality i64))
+
+  ;; Canvas, wire-header, codec, and resource-budget options for animated WebP encoding.
+  (struct AnimEncOpts
+    (canvas-w i64)
+    (canvas-h i64)
+    (bg-argb i64)
+    (loop-count i64)
+    (vp8l-preset i64)
+    (max-frames i64)
+    (max-canvas-px i64)
+    (max-cum-px i64)
+    (max-output-bytes i64)
+    (max-working-bytes i64)
+    (max-work i64)
+    (auto-crop bool)
+    (exact bool))
+
+  ;; Retained encoded sub-frame metadata and stripped VP8L/VP8 chunk bytes.
+  (struct EncodedFrame
+    (x i64)
+    (y i64)
+    (w i64)
+    (h i64)
+    (dur i64)
+    (blend bool)
+    (dispose-bg bool)
+    (chunk str))
+
+  ;; Result of encoding one inner VP8L or VP8 frame chunk.
+  (struct EncodedChunk
+    (chunk str)
+    (has-alpha bool)
+    (work-used i64))
+
+  ;; Inclusive bounding box of differing RGBA8 pixels between frame and tracked canvas.
+  (struct CropBox
+    (has-diff bool)
+    (x0 i64)
+    (y0 i64)
+    (x1 i64)
+    (y1 i64))
+
+  ;; Immutable loop state carried across frames (affine canvas passed separately).
+  (struct AnimState
+    (opts AnimEncOpts)
+    (idx i64)
+    (cum-dur i64)
+    (cum-px i64)
+    (cur-out i64)
+    (live-mem i64)
+    (rem-work i64)
+    (any-alpha bool)
+    (f0-full bool)
+    (canvas-valid bool)
+    (frames (list EncodedFrame)))
+
+  ;; Constructs an AnimFrameSpec value.
+  (def anim-frame-spec ((image img/Image) (x i64) (y i64) (duration-ms i64)
+                        (blend bool) (dispose-bg bool) (lossy bool) (quality i64)) -> AnimFrameSpec
+    (make-animframespec image x y duration-ms blend dispose-bg lossy quality))
+
+  ;; Constructs an AnimEncOpts value with explicit fields.
+  (def anim-enc-opts ((canvas-w i64) (canvas-h i64) (bg-argb i64) (loop-count i64)
+                      (vp8l-preset i64) (max-frames i64) (max-canvas-px i64)
+                      (max-cum-px i64) (max-output-bytes i64) (max-working-bytes i64)
+                      (max-work i64) (auto-crop bool) (exact bool)) -> AnimEncOpts
+    (make-animencopts canvas-w canvas-h bg-argb loop-count vp8l-preset max-frames
+                      max-canvas-px max-cum-px max-output-bytes max-working-bytes
+                      max-work auto-crop exact))
+
+  ;; Default animated WebP encoder options for canvas (cw, ch).
+  (def webp-anim-enc-default-opts ((cw i64) (ch i64)) -> AnimEncOpts
+    (make-animencopts cw ch 0 0 0 256 16777216 67108864 33554432 67108864 1073741824 nil t))
+
+  ;; Returns a copy of opts with bg-argb updated.
+  (def animencopts-with-bg-argb ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) v
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
+                      (animencopts-max-working-bytes o) (animencopts-max-work o)
+                      (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with loop-count updated.
+  (def animencopts-with-loop-count ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      v (animencopts-vp8l-preset o) (animencopts-max-frames o)
+                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
+                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with vp8l-preset updated.
+  (def animencopts-with-vp8l-preset ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) v (animencopts-max-frames o)
+                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
+                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-frames updated.
+  (def animencopts-with-max-frames ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o) v
+                      (animencopts-max-canvas-px o) (animencopts-max-cum-px o)
+                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-canvas-px updated.
+  (def animencopts-with-max-canvas-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) v (animencopts-max-cum-px o)
+                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-cum-px updated.
+  (def animencopts-with-max-cum-px ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o) v
+                      (animencopts-max-output-bytes o) (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-output-bytes updated.
+  (def animencopts-with-max-output-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) v (animencopts-max-working-bytes o)
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-working-bytes updated.
+  (def animencopts-with-max-working-bytes ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o) v
+                      (animencopts-max-work o) (animencopts-auto-crop o) (animencopts-exact o)))
+
+  ;; Returns a copy of opts with max-work updated.
+  (def animencopts-with-max-work ((o AnimEncOpts) (v i64)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
+                      (animencopts-max-working-bytes o) v (animencopts-auto-crop o)
+                      (animencopts-exact o)))
+
+  ;; Returns a copy of opts with auto-crop updated.
+  (def animencopts-with-auto-crop ((o AnimEncOpts) (v bool)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
+                      (animencopts-max-working-bytes o) (animencopts-max-work o)
+                      v (animencopts-exact o)))
+
+  ;; Returns a copy of opts with exact updated.
+  (def animencopts-with-exact ((o AnimEncOpts) (v bool)) -> AnimEncOpts
+    (make-animencopts (animencopts-canvas-w o) (animencopts-canvas-h o) (animencopts-bg-argb o)
+                      (animencopts-loop-count o) (animencopts-vp8l-preset o)
+                      (animencopts-max-frames o) (animencopts-max-canvas-px o)
+                      (animencopts-max-cum-px o) (animencopts-max-output-bytes o)
+                      (animencopts-max-working-bytes o) (animencopts-max-work o)
+                      (animencopts-auto-crop o) v))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scalar bit and size helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smaller of two signed fixnums.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two signed fixnums.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Ceil(n / 2^shift) matching webp_pixels/ceil-shift.
+  (def- ceil-shift ((n i64) (shift i64)) -> i64
+    (fxshr (fx+ n (fx- (fxshl 1 shift) 1)) shift))
+
+  ;; Next power of two >= max(x, p0), saturating at 1 << 59.
+  (def- next-pow2 ((x i64) (p0 i64)) -> i64
+    (cond
+      ((fx<= x p0) p0)
+      ((fx> x 576460752303423488) 576460752303423488)
+      (t (let* ((v0 (fx- x 1))
+                (v1 (fxor v0 (fxshr v0 1)))
+                (v2 (fxor v1 (fxshr v1 2)))
+                (v3 (fxor v2 (fxshr v2 4)))
+                (v4 (fxor v3 (fxshr v3 8)))
+                (v5 (fxor v4 (fxshr v4 16)))
+                (v6 (fxor v5 (fxshr v5 32))))
+           (fx+ v6 1)))))
+
+  ;; Largest power of two <= x (returns 0 for x <= 0).
+  (def- prev-pow2 ((x i64)) -> i64
+    (if (fx<= x 0)
+      0
+      (let* ((v1 (fxor x (fxshr x 1)))
+             (v2 (fxor v1 (fxshr v1 2)))
+             (v3 (fxor v2 (fxshr v2 4)))
+             (v4 (fxor v3 (fxshr v3 8)))
+             (v5 (fxor v4 (fxshr v4 16)))
+             (v6 (fxor v5 (fxshr v5 32))))
+        (fx- v6 (fxshr v6 1)))))
+
+  ;; Writes the low three bytes of v in little-endian wire order.
+  (def- push-u24le ((out !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-u16! out (fxand v 65535)) (fxand (fxshr v 16) 255)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Image metadata, backing-storage validation, and row-by-row pixel helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff colorspace matches channel count.
+  (def- valid-cs? ((ch i64) (cs sym)) -> bool
+    (cond
+      ((fx= ch 1) (eq cs 'gray))
+      ((fx= ch 2) (eq cs 'gray-alpha))
+      ((fx= ch 3) (eq cs 'rgb))
+      ((fx= ch 4) (or (eq cs 'rgba) (eq cs 'cmyk)))
+      (t nil)))
+
+  ;; Verifies row-aligned chunk strip lengths match (h, crows, row-b).
+  (def- check-chunks-ok ((chunks (vec u8-vec)) (k i64) (nchunks i64) (h i64) (crows i64) (row-b i64)) -> bool
+    (if (fx>= k nchunks)
+      t
+      (let* ((rem-rows (fx- h (fx* k crows)))
+             (nr (if (fx< rem-rows crows) rem-rows crows)))
+        (if (fx= (u8-vec-len (at chunks k)) (fx* nr row-b))
+          (check-chunks-ok chunks (fx+ k 1) nchunks h crows row-b)
+          nil))))
+
+  ;; Validates image depth, channels, colorspace, and backing storage size.
+  (def- image-valid? ((im img/Image)) -> bool
+    (let* ((w (img/image-width im))
+           (h (img/image-height im))
+           (ch (img/image-channels im))
+           (depth (img/image-depth im))
+           (cs (img/image-colorspace im))
+           (crows (img/image-chunk-rows im)))
+      (if (not (and (fx>= w 1) (fx<= w 16383) (fx>= h 1) (fx<= h 16383)
+                    (or (fx= depth 8) (fx= depth 16)) (fx>= ch 1) (fx<= ch 4)
+                    (valid-cs? ch cs) (fx>= crows 0)))
+        nil
+        (let* ((row-b (fx* (fx* w ch) (fxshr depth 3)))
+               (src-bytes (fx* h row-b))
+               (bytes (img/image-bytes im))
+               (chunks (img/image-chunks im))
+               (nchunks (len chunks)))
+          (if (fx= crows 0)
+            (and (fx= nchunks 0) (fx= (u8-vec-len bytes) src-bytes))
+            (let ((exp-chunks (fx+ 1 (fx/ (fx- h 1) crows))))
+              (and (fx= (u8-vec-len bytes) 0) (fx= nchunks exp-chunks)
+                   (check-chunks-ok chunks 0 nchunks h crows row-b))))))))
+
+  ;; Converts one 16-bit sample to 8-bit matching round(v * 255 / 65535).
+  (def- u16-to-u8 ((v i64)) -> i64
+    (fxshr (fx+ (fx* v 255) 32895) 16))
+
+  ;; Converts one 8-bit CMYK channel and K value to RGB matching image_ops/cmyk-chan.
+  (def- cmyk8-chan ((c i64) (k i64)) -> i64
+    (fx/ (fx+ (fx* (fx- 255 c) (fx- 255 k)) 127) 255))
+
+  ;; Packs four 8-bit channels into little-endian RGBA32 word.
+  (def- pack-rgba32 ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+
+  ;; Reads one 16-bit big-endian sample at buf[off..off+2) and scales to 8-bit.
+  (def- read-u16-as-u8 ((buf u8-vec) (off i64)) -> i64
+    (u16-to-u8 (fxor (fxshl (u8-vec-ref buf off) 8) (u8-vec-ref buf (fx+ off 1)))))
+
+  ;; Reads one pixel from buf at byte offset off and converts to packed RGBA32 matching c/rgba8.
+  (def- read-rgba32 ((buf u8-vec) (off i64) (ch i64) (depth i64) (cs sym)) -> i64
+    (cond
+      ((fx= depth 8)
+       (cond
+         ((and (fx= ch 4) (eq cs 'rgba)) (u8-vec-u32-at buf off))
+         ((fx= ch 3) (pack-rgba32 (u8-vec-ref buf off) (u8-vec-ref buf (fx+ off 1)) (u8-vec-ref buf (fx+ off 2)) 255))
+         ((fx= ch 1) (let ((v (u8-vec-ref buf off))) (pack-rgba32 v v v 255)))
+         ((fx= ch 2) (let ((v (u8-vec-ref buf off))) (pack-rgba32 v v v (u8-vec-ref buf (fx+ off 1)))))
+         (t (let ((k (u8-vec-ref buf (fx+ off 3))))
+              (pack-rgba32 (cmyk8-chan (u8-vec-ref buf off) k)
+                           (cmyk8-chan (u8-vec-ref buf (fx+ off 1)) k)
+                           (cmyk8-chan (u8-vec-ref buf (fx+ off 2)) k) 255)))))
+      ((and (fx= ch 4) (eq cs 'rgba))
+       (pack-rgba32 (read-u16-as-u8 buf off) (read-u16-as-u8 buf (fx+ off 2))
+                    (read-u16-as-u8 buf (fx+ off 4)) (read-u16-as-u8 buf (fx+ off 6))))
+      ((fx= ch 3)
+       (pack-rgba32 (read-u16-as-u8 buf off) (read-u16-as-u8 buf (fx+ off 2))
+                    (read-u16-as-u8 buf (fx+ off 4)) 255))
+      ((fx= ch 1) (let ((v (read-u16-as-u8 buf off))) (pack-rgba32 v v v 255)))
+      ((fx= ch 2) (let ((v (read-u16-as-u8 buf off))) (pack-rgba32 v v v (read-u16-as-u8 buf (fx+ off 2)))))
+      (t (let ((k (read-u16-as-u8 buf (fx+ off 6))))
+           (pack-rgba32 (cmyk8-chan (read-u16-as-u8 buf off) k)
+                        (cmyk8-chan (read-u16-as-u8 buf (fx+ off 2)) k)
+                        (cmyk8-chan (read-u16-as-u8 buf (fx+ off 4)) k) 255)))))
+
+  ;; Returns (pair backing-u8-vec row-byte-offset) for row y of contiguous or chunked image im.
+  (def- row-slice-ref ((im img/Image) (y i64) (row-b i64)) -> (pair u8-vec i64)
+    (let ((crows (img/image-chunk-rows im)))
+      (if (fx= crows 0)
+        (cons (img/image-bytes im) (fx* y row-b))
+        (let* ((ci (fx/ y crows))
+               (ry (fx- y (fx* ci crows))))
+          (cons (at (img/image-chunks im) ci) (fx* ry row-b))))))
+
+  ;; Copies one scanline from source image into affine !u8-vec RGBA8 canvas at (dx, dy).
+  (def- copy-row-to-canvas! ((canvas !u8-vec) (buf u8-vec) (soff i64) (doff i64)
+                             (x i64) (w i64) (ch i64) (depth i64) (cs sym) (step i64)) -> !u8-vec
+    (if (fx>= x w)
+      canvas
+      (let ((px (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs)))
+        (copy-row-to-canvas! (u8-vec-set-u32 canvas (fx+ doff (fxshl x 2)) px)
+                             buf soff doff (fx+ x 1) w ch depth cs step))))
+
+  ;; Copies image im (fw x fh) row-by-row into affine !u8-vec RGBA8 canvas (cw wide) at (fx, fy).
+  (def- copy-img-to-canvas! ((canvas !u8-vec) (im img/Image) (cw i64) (fx i64) (fy i64)
+                             (fw i64) (fh i64) (y i64)) -> !u8-vec
+    (if (fx>= y fh)
+      canvas
+      (let* ((ch (img/image-channels im))
+             (depth (img/image-depth im))
+             (cs (img/image-colorspace im))
+             (step (fx* ch (fxshr depth 3)))
+             (row-b (fx* fw step))
+             (sr (row-slice-ref im y row-b))
+             (doff (fxshl (fx+ (fx* (fx+ fy y) cw) fx) 2))
+             ((c1 !u8-vec) (copy-row-to-canvas! canvas (car sr) (cdr sr) doff 0 fw ch depth cs step)))
+        (copy-img-to-canvas! c1 im cw fx fy fw fh (fx+ y 1)))))
+
+  ;; Copies one RGBA8 row from source image sub-rect into affine !u8-vec dst.
+  (def- copy-img-crop-row! ((dst !u8-vec) (buf u8-vec) (soff i64) (doff i64) (x i64) (w i64)
+                            (ch i64) (depth i64) (cs sym) (step i64)) -> !u8-vec
+    (if (fx>= x w)
+      dst
+      (let ((px (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs)))
+        (copy-img-crop-row! (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) px)
+                            buf soff doff (fx+ x 1) w ch depth cs step))))
+
+  ;; Extracts sub-rectangle [rx..rx+rw) x [ry..ry+rh) from im into a fresh contiguous RGBA8 u8-vec.
+  (def- extract-img-crop-rgba8! ((dst !u8-vec) (im img/Image) (rx i64) (ry i64)
+                                 (rw i64) (rh i64) (y i64)) -> u8-vec
+    (if (fx>= y rh)
+      dst
+      (let* ((cw (img/image-width im))
+             (ch (img/image-channels im))
+             (depth (img/image-depth im))
+             (cs (img/image-colorspace im))
+             (step (fx* ch (fxshr depth 3)))
+             (sr (row-slice-ref im (fx+ ry y) (fx* cw step)))
+             (soff (fx+ (cdr sr) (fx* rx step)))
+             (doff (fxshl (fx* y rw) 2))
+             ((d1 !u8-vec) (copy-img-crop-row! dst (car sr) soff doff 0 rw ch depth cs step)))
+        (extract-img-crop-rgba8! d1 im rx ry rw rh (fx+ y 1)))))
+
+  ;; True iff every pixel in row of RGBA8 buffer has alpha == 255.
+  (def- row-rgba8-opaque? ((buf u8-vec) (off i64) (x i64) (w i64)) -> bool
+    (cond
+      ((fx>= x w) t)
+      ((fx= (u8-vec-ref buf (fx+ off (fx+ (fxshl x 2) 3))) 255)
+       (row-rgba8-opaque? buf off (fx+ x 1) w))
+      (t nil)))
+
+  ;; True iff every pixel in RGBA8 image im has alpha == 255.
+  (def- rgba8-all-opaque? ((im img/Image) (w i64) (h i64) (y i64)) -> bool
+    (if (fx>= y h)
+      t
+      (let ((sr (row-slice-ref im y (fxshl w 2))))
+        (if (row-rgba8-opaque? (car sr) (cdr sr) 0 w)
+          (rgba8-all-opaque? im w h (fx+ y 1))
+          nil))))
+
+  ;; Copies RGB channels of one RGBA8 scanline into affine !u8-vec RGB8 buffer.
+  (def- copy-rgba8-to-rgb8-row! ((dst !u8-vec) (buf u8-vec) (soff i64) (doff i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w)
+      dst
+      (let* ((sp (fx+ soff (fxshl x 2)))
+             (dp (fx+ doff (fx* x 3)))
+             ((d1 !u8-vec) (u8-vec-set dst dp (u8-vec-ref buf sp)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ dp 1) (u8-vec-ref buf (fx+ sp 1))))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ dp 2) (u8-vec-ref buf (fx+ sp 2)))))
+        (copy-rgba8-to-rgb8-row! d3 buf soff doff (fx+ x 1) w))))
+
+  ;; Converts opaque RGBA8 image im to contiguous RGB8 u8-vec.
+  (def- rgba8-to-rgb8-rows! ((dst !u8-vec) (im img/Image) (w i64) (h i64) (y i64)) -> u8-vec
+    (if (fx>= y h)
+      dst
+      (let* ((sr (row-slice-ref im y (fxshl w 2)))
+             (doff (fx* y (fx* w 3)))
+             ((d1 !u8-vec) (copy-rgba8-to-rgb8-row! dst (car sr) (cdr sr) doff 0 w)))
+        (rgba8-to-rgb8-rows! d1 im w h (fx+ y 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Inner RIFF chunk stripping and per-frame codec admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strips the 12-byte RIFF/WEBP wrapper from a single-frame WebP and returns (pair inner-chunk has-alpha).
+  (def- strip-riff-inner ((raw str) (expect-lossy bool)) -> (res/Result (pair str bool) str)
+    (let ((n (len raw)))
+      (if (or (fx< n 20) (not (string-eq-at raw 0 "RIFF")) (not (string-eq-at raw 8 "WEBP"))
+              (not (fx= (c/u32le raw 4) (fx- n 8))))
+        (res/Err "webp-anim: invalid inner RIFF container")
+        (let* ((inner-sz (c/u32le raw 16))
+               (chunk-len (aeg/anim-riff-chunk-size inner-sz)))
+          (cond
+            ((or (not (fx= (fx+ 12 chunk-len) n)) (not (fx= (fxand chunk-len 1) 0)))
+             (res/Err "webp-anim: malformed inner WebP chunk length"))
+            (expect-lossy
+             (if (and (string-eq-at raw 12 "VP8 ") (fx>= inner-sz 10))
+               (res/Ok (cons (sub raw 12 n) nil))
+               (res/Err "webp-anim: expected VP8 inner chunk")))
+            ((and (string-eq-at raw 12 "VP8L") (fx>= inner-sz 5) (fx= (byte raw 20) 47))
+             (let* ((hd (c/u32le raw 21))
+                    (a-used (not (fx= (fxand (fxshr hd 28) 1) 0))))
+               (res/Ok (cons (sub raw 12 n) a-used))))
+            (t (res/Err "webp-anim: expected VP8L inner chunk")))))))
+
+  ;; Computes non-output Phase 4 base working bytes for webp_encode/encode-with-opts.
+  (def- ll-p4-base ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64) (preset i64)) -> i64
+    (let* ((tw (fxshr (fx+ w 31) 5))
+           (th (fxshr (fx+ h 31) 5))
+           (pbits (if (fx<= preset 3) 4 3))
+           (pred-sub-b (if (or (fx< w 2) (fx< h 2)) 0 (fxshl (fx* (ceil-shift w pbits) (ceil-shift h pbits)) 2)))
+           (cc-sub-b (if (fx< preset 4) 0 (fxshl (fx* (ceil-shift w 4) (ceil-shift h 4)) 2)))
+           (sub-b (fx+ pred-sub-b cc-sub-b))
+           (chunk-hdr (if (fx> chunk-cnt 0) (fx+ (next-pow2 (fxshl chunk-cnt 3) 64) (fxshl chunk-cnt 6)) 0))
+           (base (fx+ src-bytes chunk-hdr))
+           (p4-meta (if (and (fx>= preset 5) (fx>= w 64) (fx>= h 64))
+                      (fx+ (fx* (fx+ 16 tw) 5376) (fxshl (fx* tw th) 2))
+                      0)))
+      (fx+ base (fx+ (fxshl n 3) (fx+ sub-b (fx+ p4-meta 65536))))))
+
+  ;; Admits budgets and encodes one lossless VP8L frame, returning EncodedChunk.
+  (def- encode-lossless-frame ((im img/Image) (opts AnimEncOpts) (live-mem i64)
+                               (rem-work i64) (rem-out i64) (crop-work i64))
+                               -> (res/Result EncodedChunk str)
+    (let* ((fw (img/image-width im))
+           (fh (img/image-height im))
+           (n (fx* fw fh))
+           (src-bytes (fx* n (fx* (img/image-channels im) (fxshr (img/image-depth im) 3))))
+           (chunk-cnt (if (fx= (img/image-chunk-rows im) 0) 0 (len (img/image-chunks im))))
+           (preset (animencopts-vp8l-preset opts))
+           (max-out (animencopts-max-output-bytes opts))
+           (max-work-b (animencopts-max-working-bytes opts))
+           (rem-work-b (fx- max-work-b live-mem))
+           (inner-work (wll/webp-encode-work-max preset n))
+           (frame-work (fx+ inner-work (fx+ crop-work 24)))
+           (p123-peak (wll/webp-encode-peak-mem fw fh n src-bytes chunk-cnt preset 64))
+           (p4-base (ll-p4-base fw fh n src-bytes chunk-cnt preset)))
+      (cond
+        ((fx< rem-work frame-work) (res/Err "webp-anim: work budget exceeded"))
+        ((or (fx<= p123-peak 0) (fx< rem-work-b p123-peak) (fx< rem-work-b (fx+ p4-base 196608)))
+         (res/Err "webp-anim: working memory budget exceeded"))
+        (t
+         (let* ((out-avail (fx/ (fx- rem-work-b p4-base) 3))
+                (nat-ll-cap (max2 65536 (fx+ (fx* 5 n) 4096)))
+                (outer-cap (min2 67108864 (max2 65536 (fx+ max-out 12))))
+                (eff-ll-out (min2 outer-cap (min2 nat-ll-cap (max2 65536 (prev-pow2 out-avail)))))
+                (final-peak (wll/webp-encode-peak-mem fw fh n src-bytes chunk-cnt preset eff-ll-out)))
+           (if (or (fx<= final-peak 0) (fx> (fx+ live-mem final-peak) max-work-b))
+             (res/Err "webp-anim: working memory budget exceeded")
+             (let ((eopts (wll/webp-encode-opts preset nil (animencopts-exact opts) eff-ll-out inner-work))
+                   (elim (c/codec-limits-webp 16383 16383 n (min2 rem-work-b 67108864)
+                                              (max2 eff-ll-out 65536) 1 1048576)))
+               (match (wll/encode-with-opts im eopts elim)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok raw)
+                  (match (strip-riff-inner raw nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ch-a)
+                     (if (fx> (len (car ch-a)) rem-out)
+                       (res/Err "webp-anim: output byte budget exceeded")
+                       (res/Ok (make-encodedchunk (car ch-a) (cdr ch-a) frame-work))))))))))))))
+
+  ;; Prepares an opaque Gray8 or RGB8 image for lossy VP8 encoding, pre-admitting any RGBA8->RGB8 copy.
+  (def- prepare-lossy-img ((im img/Image) (rem-work-b i64)) -> (res/Result (pair img/Image i64) str)
+    (let* ((fw (img/image-width im))
+           (fh (img/image-height im))
+           (ch (img/image-channels im))
+           (depth (img/image-depth im))
+           (cs (img/image-colorspace im)))
+      (cond
+        ((not (fx= depth 8)) (res/Err "webp-anim: lossy VP8 frame requires 8-bit image"))
+        ((or (fx= ch 1) (fx= ch 3)) (res/Ok (cons im rem-work-b)))
+        ((fx= ch 2) (res/Err "webp-anim: lossy VP8 frame requires opaque pixels"))
+        ((not (eq cs 'rgba)) (res/Err "webp-anim: lossy VP8 frame supports gray8, rgb8, or opaque rgba8"))
+        (t
+         (let* ((raw-rgb (fx* (fx* fw fh) 3))
+                (rgb-bytes (veg/vp8-enc-cap-align raw-rgb)))
+           (cond
+             ((not (rgba8-all-opaque? im fw fh 0))
+              (res/Err "webp-anim: lossy VP8 frame requires opaque pixels"))
+             ((fx> rgb-bytes rem-work-b)
+              (res/Err "webp-anim: working memory budget exceeded"))
+             (t
+              (let ((rgb-vec (rgba8-to-rgb8-rows! (u8-vec-make raw-rgb 0) im fw fh 0)))
+                (match (img/image-make fw fh 3 8 rgb-vec)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok rgb-im) (res/Ok (cons rgb-im (fx- rem-work-b rgb-bytes)))))))))))))
+
+  ;; Admits budgets and encodes one opaque lossy VP8 frame, returning EncodedChunk.
+  (def- encode-lossy-frame ((im img/Image) (qual i64) (opts AnimEncOpts) (live-mem i64)
+                            (rem-work i64) (rem-out i64))
+                            -> (res/Result EncodedChunk str)
+    (let* ((fw (img/image-width im))
+           (fh (img/image-height im))
+           (mb-w (fxshr (fx+ fw 15) 4))
+           (mb-h (fxshr (fx+ fh 15) 4))
+           (mb-cnt (fx* mb-w mb-h))
+           (frame-work (fx+ 16384 (fx+ (fx* mb-cnt 16384) 24)))
+           (max-out (animencopts-max-output-bytes opts))
+           (rem-work-b (fx- (animencopts-max-working-bytes opts) live-mem)))
+      (cond
+        ((or (fx< qual 0) (fx> qual 100)) (res/Err "webp-anim: quality must be in 0..100"))
+        ((fx< rem-work frame-work) (res/Err "webp-anim: work budget exceeded"))
+        (t
+         (match (prepare-lossy-img im rem-work-b)
+           ((res/Err e) (res/Err e))
+           ((res/Ok prep)
+            (let* ((vp8-im (car prep))
+                   (rem-b (cdr prep))
+                   (strip-b (fx+ (fx* 512 mb-w) 16384))
+                   (avail (fx/ (fx- rem-b (fx+ strip-b 262144)) 4))
+                   (outer-cap (min2 67108864 (max2 1024 (fx+ max-out 12))))
+                   (eff-vp8-out (min2 outer-cap (max2 1024 avail))))
+              (if (or (fx< rem-b 65536) (fx< eff-vp8-out 1024)
+                      (fx> (veg/vp8-enc-working-peak fw eff-vp8-out) rem-b))
+                (res/Err "webp-anim: working memory budget exceeded")
+                (let ((vopts (wvp8/vp8-enc-opts qual -1 0 eff-vp8-out (min2 rem-b 268435456))))
+                  (match (wvp8/webp-encode-vp8-opts vp8-im vopts)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok raw)
+                     (match (strip-riff-inner raw t)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ch-a)
+                        (if (fx> (len (car ch-a)) rem-out)
+                          (res/Err "webp-anim: output byte budget exceeded")
+                          (res/Ok (make-encodedchunk (car ch-a) nil frame-work))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frame encoding step and sticky-validity auto-crop state machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Updates AnimState after encoding one frame and continues the frame loop.
+  (def- finish-frame-step ((st AnimState) (rest (list AnimFrameSpec)) (canvas !u8-vec)
+                           (ex i64) (ey i64) (ew i64) (eh i64) (dur i64) (eblend bool)
+                           (edisp bool) (fpx i64) (chunk str) (has-alpha bool)
+                           (work-used i64) (next-valid bool) (is-f0-full bool))
+                           -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (let* ((opts (animstate-opts st))
+           (idx (animstate-idx st))
+           (clen (len chunk))
+           (anmf-bytes (fx+ 24 clen))
+           (ef (make-encodedframe ex ey ew eh dur eblend edisp chunk))
+           (st1 (make-animstate opts
+                                (fx+ idx 1)
+                                (fx+ (animstate-cum-dur st) dur)
+                                (fx+ (animstate-cum-px st) fpx)
+                                (fx+ (animstate-cur-out st) anmf-bytes)
+                                (fx+ (animstate-live-mem st) clen)
+                                (fx- (animstate-rem-work st) work-used)
+                                (or (animstate-any-alpha st) has-alpha)
+                                (if (fx= idx 0) is-f0-full (animstate-f0-full st))
+                                next-valid
+                                (cons ef (animstate-frames st)))))
+      (encode-frames-loop st1 rest canvas)))
+
+  ;; Finishes an auto-cropped lossless frame after diffing and updating affine !u8-vec canvas.
+  (def- finish-autocrop-diff ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
+                              (canvas !u8-vec) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
+                              (box CropBox)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (let* ((opts (animstate-opts st))
+           (im (animframespec-image spec))
+           (dur (animframespec-duration-ms spec))
+           (crop-work (fx* cw ch-h)))
+      (if (not (cropbox-has-diff box))
+        (match (img/image-make 1 1 4 8 (u8-vec-make 4 0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok noop-im)
+           (match (encode-lossless-frame noop-im opts (animstate-live-mem st)
+                                         (animstate-rem-work st) rem-out crop-work)
+             ((res/Err e) (res/Err e))
+             ((res/Ok enc)
+              (finish-frame-step st rest canvas 0 0 1 1 dur t nil fpx
+                                 (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                 (encodedchunk-work-used enc) t nil)))))
+        (let* ((x0e (fxand (cropbox-x0 box) -2))
+               (y0e (fxand (cropbox-y0 box) -2))
+               (w1 (fx+ (fx- (cropbox-x1 box) x0e) 1))
+               (h1 (fx+ (fx- (cropbox-y1 box) y0e) 1))
+               (crop-px (fx* w1 h1))
+               (crop-bytes (fxshl crop-px 2))
+               (crop-work-need (fx+ (wll/webp-encode-work-max (animencopts-vp8l-preset opts) crop-px)
+                                    (fx+ crop-work (fx+ crop-px 24))))
+               (rem-work-b (fx- (animencopts-max-working-bytes opts) (animstate-live-mem st))))
+          (cond
+            ((fx< (animstate-rem-work st) crop-work-need)
+             (res/Err "webp-anim: work budget exceeded"))
+            ((fx> crop-bytes rem-work-b)
+             (res/Err "webp-anim: working memory budget exceeded"))
+            (t (let ((crop-vec (extract-img-crop-rgba8! (u8-vec-make crop-bytes 0) im x0e y0e w1 h1 0)))
+                 (match (img/image-make w1 h1 4 8 crop-vec)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok crop-im)
+                    (match (encode-lossless-frame crop-im opts (animstate-live-mem st)
+                                                  (animstate-rem-work st) rem-out crop-work)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok enc)
+                       (finish-frame-step st rest canvas x0e y0e w1 h1 dur nil nil fpx
+                                          (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                          (encodedchunk-work-used enc) t nil))))))))))))
+
+  ;; Tail-recursively diffs and updates pixels across scanline y of affine !u8-vec canvas.
+  (def- diff-update-px! ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
+                         (canvas !u8-vec) (im img/Image) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
+                         (buf u8-vec) (soff i64) (coff i64) (x i64) (y i64)
+                         (ch i64) (depth i64) (cs sym) (step i64)
+                         (has bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64))
+                         -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (fx>= x cw)
+      (diff-update-rows! st spec rest canvas im cw ch-h fpx rem-out (fx+ y 1)
+                         (make-cropbox has x0 y0 x1 y1))
+      (let* ((spx (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs))
+             (cpos (fx+ coff (fxshl x 2)))
+             (cpx (u8-vec-u32-at canvas cpos)))
+        (if (fx= spx cpx)
+          (diff-update-px! st spec rest canvas im cw ch-h fpx rem-out buf soff coff
+                           (fx+ x 1) y ch depth cs step has x0 y0 x1 y1)
+          (let (((c1 !u8-vec) (u8-vec-set-u32 canvas cpos spx)))
+            (if has
+              (diff-update-px! st spec rest c1 im cw ch-h fpx rem-out buf soff coff
+                               (fx+ x 1) y ch depth cs step t
+                               (min2 x0 x) (min2 y0 y) (max2 x1 x) (max2 y1 y))
+              (diff-update-px! st spec rest c1 im cw ch-h fpx rem-out buf soff coff
+                               (fx+ x 1) y ch depth cs step t x y x y)))))))
+
+  ;; Tail-recursively diffs and updates scanlines y..ch-h of affine !u8-vec canvas, then encodes crop.
+  (def- diff-update-rows! ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
+                           (canvas !u8-vec) (im img/Image) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
+                           (y i64) (box CropBox)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (fx>= y ch-h)
+      (finish-autocrop-diff st spec rest canvas cw ch-h fpx rem-out box)
+      (let* ((ch (img/image-channels im))
+             (depth (img/image-depth im))
+             (cs (img/image-colorspace im))
+             (step (fx* ch (fxshr depth 3)))
+             (sr (row-slice-ref im y (fx* cw step)))
+             (coff (fxshl (fx* y cw) 2)))
+        (diff-update-px! st spec rest canvas im cw ch-h fpx rem-out (car sr) (cdr sr) coff
+                         0 y ch depth cs step (cropbox-has-diff box) (cropbox-x0 box)
+                         (cropbox-y0 box) (cropbox-x1 box) (cropbox-y1 box)))))
+
+  ;; Encodes an auto-cropped lossless full-canvas frame when canvas-valid is true.
+  (def- encode-autocrop-diff ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
+                              (canvas !u8-vec) (cw i64) (ch-h i64) (fpx i64) (rem-out i64))
+                              -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (fx< (animstate-rem-work st) (fx* cw ch-h))
+      (res/Err "webp-anim: work budget exceeded")
+      (diff-update-rows! st spec rest canvas (animframespec-image spec) cw ch-h fpx rem-out 0
+                         (make-cropbox nil 0 0 0 0))))
+
+  ;; Encodes one validated AnimFrameSpec and updates tracked auto-crop canvas when enabled.
+  (def- encode-one-frame ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
+                          (canvas !u8-vec)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (let* ((opts (animstate-opts st))
+           (cw (animencopts-canvas-w opts))
+           (ch-h (animencopts-canvas-h opts))
+           (im (animframespec-image spec))
+           (fx (animframespec-x spec))
+           (fy (animframespec-y spec))
+           (fw (img/image-width im))
+           (fh (img/image-height im))
+           (dur (animframespec-duration-ms spec))
+           (blend (animframespec-blend spec))
+           (disp (animframespec-dispose-bg spec))
+           (lossy (animframespec-lossy spec))
+           (qual (animframespec-quality spec))
+           (idx (animstate-idx st))
+           (fpx (fx* fw fh))
+           (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch-h)))
+           (ac (animencopts-auto-crop opts))
+           (rem-out (fx- (fx- (animencopts-max-output-bytes opts) (animstate-cur-out st)) 24)))
+      (cond
+        ((and ac (fx> idx 0) (not lossy) (not blend) (not disp) is-full (animstate-canvas-valid st))
+         (encode-autocrop-diff st spec rest canvas cw ch-h fpx rem-out))
+        (lossy
+         (match (encode-lossy-frame im qual opts (animstate-live-mem st) (animstate-rem-work st) rem-out)
+           ((res/Err e) (res/Err e))
+           ((res/Ok enc)
+            (finish-frame-step st rest canvas fx fy fw fh dur blend disp fpx
+                               (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                               (encodedchunk-work-used enc) nil is-full))))
+        (t
+         (let* ((can-track (and ac (not blend) (not disp)))
+                (upd-full (and can-track is-full))
+                (upd-sub (and can-track (not is-full) (fx> idx 0) (animstate-canvas-valid st)))
+                (crop-work (if (or upd-full upd-sub) (fx* cw ch-h) 0)))
+           (match (encode-lossless-frame im opts (animstate-live-mem st) (animstate-rem-work st) rem-out crop-work)
+             ((res/Err e) (res/Err e))
+             ((res/Ok enc)
+              (cond
+                (upd-full
+                 (let (((c1 !u8-vec) (copy-img-to-canvas! canvas im cw 0 0 cw ch-h 0)))
+                   (finish-frame-step st rest c1 fx fy fw fh dur blend disp fpx
+                                      (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                      (encodedchunk-work-used enc) t is-full)))
+                (upd-sub
+                 (let (((c1 !u8-vec) (copy-img-to-canvas! canvas im cw fx fy fw fh 0)))
+                   (finish-frame-step st rest c1 fx fy fw fh dur blend disp fpx
+                                      (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                      (encodedchunk-work-used enc) t is-full)))
+                (t
+                 (finish-frame-step st rest canvas fx fy fw fh dur blend disp fpx
+                                    (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                    (encodedchunk-work-used enc) nil is-full))))))))))
+
+  ;; Tail-recursively validates and encodes every frame in frames.
+  (def- encode-frames-loop ((st AnimState) (frames (list AnimFrameSpec)) (canvas !u8-vec))
+                            -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (null frames)
+      (res/Ok (cons st (reverse (animstate-frames st))))
+      (let* ((spec (car frames))
+             (opts (animstate-opts st))
+             (im (animframespec-image spec))
+             (cw (animencopts-canvas-w opts))
+             (ch-h (animencopts-canvas-h opts))
+             (fx (animframespec-x spec))
+             (fy (animframespec-y spec))
+             (fw (img/image-width im))
+             (fh (img/image-height im))
+             (dur (animframespec-duration-ms spec)))
+        (cond
+          ((not (image-valid? im))
+           (res/Err "webp-anim: invalid frame image metadata or backing buffer"))
+          ((not (aeg/anim-rect-ok? cw ch-h fx fy fw fh))
+           (res/Err "webp-anim: frame rectangle invalid or out of bounds"))
+          ((not (aeg/anim-duration-ok? dur))
+           (res/Err "webp-anim: frame duration out of range"))
+          ((not (aeg/anim-cum-dur-ok? (animstate-cum-dur st) dur))
+           (res/Err "webp-anim: cumulative duration exceeds INT32_MAX"))
+          ((not (aeg/anim-frame-budget-ok? (animstate-idx st) (animencopts-max-frames opts)
+                                           (animstate-cum-px st) (fx* fw fh) (animencopts-max-cum-px opts)
+                                           (animstate-cur-out st) 24 (animencopts-max-output-bytes opts)))
+           (res/Err "webp-anim: frame count, pixel, or output budget exceeded"))
+          (t (encode-one-frame st spec (cdr frames) canvas))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Final RIFF / VP8X / ANIM / ANMF container assembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends all encoded ANMF chunks in order to affine !strbuf out.
+  (def- emit-anmf-chunks! ((out !strbuf) (efs (list EncodedFrame))) -> !strbuf
+    (if (null efs)
+      out
+      (let* ((ef (car efs))
+             (chunk (encodedframe-chunk ef))
+             (flags (fxor (if (encodedframe-dispose-bg ef) 1 0)
+                          (if (encodedframe-blend ef) 0 2)))
+             ((b1 !strbuf) (strbuf-push-str! out "ANMF"))
+             ((b2 !strbuf) (c/push-u32le b1 (fx+ 16 (len chunk))))
+             ((b3 !strbuf) (push-u24le b2 (fxshr (encodedframe-x ef) 1)))
+             ((b4 !strbuf) (push-u24le b3 (fxshr (encodedframe-y ef) 1)))
+             ((b5 !strbuf) (push-u24le b4 (fx- (encodedframe-w ef) 1)))
+             ((b6 !strbuf) (push-u24le b5 (fx- (encodedframe-h ef) 1)))
+             ((b7 !strbuf) (push-u24le b6 (encodedframe-dur ef)))
+             ((b8 !strbuf) (strbuf-push-byte! b7 flags))
+             ((b9 !strbuf) (strbuf-push-str! b8 chunk)))
+        (emit-anmf-chunks! b9 (cdr efs)))))
+
+  ;; Assembles the final RIFF + VP8X + ANIM + ANMF container string after verifying final output and work bounds.
+  (def- assemble-container ((st AnimState) (efs (list EncodedFrame))) -> (res/Result str str)
+    (let* ((opts (animstate-opts st))
+           (total-len (animstate-cur-out st))
+           (max-out (animencopts-max-output-bytes opts)))
+      (cond
+        ((or (fx> total-len max-out) (fx> total-len 67108864))
+         (res/Err "webp-anim: output byte budget exceeded"))
+        ((fx> (fx+ (animstate-live-mem st) total-len) (animencopts-max-working-bytes opts))
+         (res/Err "webp-anim: working memory budget exceeded"))
+        ((fx< (animstate-rem-work st) total-len)
+         (res/Err "webp-anim: work budget exceeded"))
+        (t
+         (let* ((has-alpha (or (animstate-any-alpha st) (not (animstate-f0-full st))))
+                (vp8x-fl (if has-alpha 18 2))
+                (cw (animencopts-canvas-w opts))
+                (ch-h (animencopts-canvas-h opts))
+                ((b0 !strbuf) (strbuf-new total-len))
+                ((b1 !strbuf) (strbuf-push-str! b0 "RIFF"))
+                ((b2 !strbuf) (c/push-u32le b1 (fx- total-len 8)))
+                ((b3 !strbuf) (strbuf-push-str! b2 "WEBPVP8X"))
+                ((b4 !strbuf) (c/push-u32le b3 10))
+                ((b5 !strbuf) (strbuf-push-byte! b4 vp8x-fl))
+                ((b6 !strbuf) (push-u24le b5 0))
+                ((b7 !strbuf) (push-u24le b6 (fx- cw 1)))
+                ((b8 !strbuf) (push-u24le b7 (fx- ch-h 1)))
+                ((b9 !strbuf) (strbuf-push-str! b8 "ANIM"))
+                ((b10 !strbuf) (c/push-u32le b9 6))
+                ((b11 !strbuf) (c/push-u32le b10 (animencopts-bg-argb opts)))
+                ((b12 !strbuf) (c/push-u16le b11 (animencopts-loop-count opts)))
+                ((b13 !strbuf) (emit-anmf-chunks! b12 efs)))
+           (res/Ok (strbuf-to-str b13)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public entrypoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encodes a non-empty list of AnimFrameSpec frames into an RFC 9649 animated WebP container.
+  (def webp-encode-anim ((frames (list AnimFrameSpec)) (opts AnimEncOpts)) -> (res/Result str str)
+    (let* ((cw (animencopts-canvas-w opts))
+           (ch-h (animencopts-canvas-h opts))
+           (bg (animencopts-bg-argb opts))
+           (loops (animencopts-loop-count opts))
+           (preset (animencopts-vp8l-preset opts))
+           (mf (animencopts-max-frames opts))
+           (mcpx (animencopts-max-canvas-px opts))
+           (mcum (animencopts-max-cum-px opts))
+           (mob (animencopts-max-output-bytes opts))
+           (mwb (animencopts-max-working-bytes opts))
+           (mw (animencopts-max-work opts))
+           (ac (animencopts-auto-crop opts)))
+      (cond
+        ((null frames) (res/Err "webp-anim: frame list must not be empty"))
+        ((and ac (not (animencopts-exact opts))) (res/Err "webp-anim: auto-crop requires exact=true"))
+        ((or (fx< loops 0) (fx> loops 65535)) (res/Err "webp-anim: loop-count must be in 0..65535"))
+        ((or (fx< bg 0) (fx> bg 4294967295)) (res/Err "webp-anim: bg-argb must be in 0..4294967295"))
+        ((or (fx< preset 0) (fx> preset 6)) (res/Err "webp-anim: vp8l-preset must be in 0..6"))
+        ((or (fx< mob 1) (fx> mob 67108864)) (res/Err "webp-anim: max-output-bytes must be in 1..67108864"))
+        ((or (fx< mwb 1) (fx> mwb 268435456)) (res/Err "webp-anim: max-working-bytes must be in 1..268435456"))
+        ((fx< mw 1) (res/Err "webp-anim: max-work must be >= 1"))
+        ((or (fx< mf 1) (fx> mf 65536)) (res/Err "webp-anim: max-frames must be in 1..65536"))
+        ((or (fx< mcum 1) (fx> mcum 268435456)) (res/Err "webp-anim: max-cum-px must be in 1..268435456"))
+        ((not (aeg/anim-dims-ok? cw ch-h 16383 16383 mcpx)) (res/Err "webp-anim: canvas dimensions exceed limits"))
+        ((fx> 44 mob) (res/Err "webp-anim: output byte budget exceeded"))
+        (t
+         (let ((canvas-bytes (if ac (fxshl (fx* cw ch-h) 2) 0)))
+           (if (fx> canvas-bytes mwb)
+             (res/Err "webp-anim: working memory budget exceeded")
+             (let* (((canvas !u8-vec) (u8-vec-make canvas-bytes 0))
+                    (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil)))
+               (match (encode-frames-loop st0 frames canvas)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok done) (assemble-container (car done) (cdr done))))))))))))

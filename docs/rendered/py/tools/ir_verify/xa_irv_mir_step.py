@@ -459,7 +459,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
 
 # Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 # local
-def xav_amir_step_regs_err(ins: list[Any], prev_ins, st: XaiAmirSt, l2b: XaiStrIntMap, mkind: int, base: int, disp: int, width: int, be) -> str:
+def xav_amir_step_regs_err(ins: list[Any], prev_ins, st: XaiAmirSt, l2b: XaiStrIntMap, mkind: int, base: int, disp: int, width: int, be, raw_mv_p: bool) -> str:
     op = head(ins)
     rsp = al_at(st, 0)
     framed = xav_flag_pm(al_at(st, 2), 1)
@@ -479,6 +479,36 @@ def xav_amir_step_regs_err(ins: list[Any], prev_ins, st: XaiAmirSt, l2b: XaiStrI
         al_truthy(is_wr) and
         (not al_equal(xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b)), ""))):
         return xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b))
+    elif (al_truthy(raw_mv_p) and
+        al_truthy(fpm_ne) and
+        al_truthy(is_bd) and
+        al_truthy(is_wr) and
+        al_truthy((
+            lambda tcbp:
+                (
+                    pairp(tcbp) and
+                    (
+                        al_eq(head(tcbp), sym("tcb")) and
+                        (
+                            numberp(tail(tcbp)) and
+                            (
+                                numberp(disp) and
+                                (
+                                    al_bool((disp >= -1000000000)) and
+                                    (
+                                        al_bool((disp <= 1000000000)) and
+                                        (
+                                            al_bool((al_wrap((tail(tcbp) + disp)) < 264)) and
+                                            al_bool((al_wrap((al_wrap((tail(tcbp) + disp)) + width)) > 216))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+        )(xav_fpm_tc_prov(fpm, base)))):
+        return "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
     elif (al_truthy(fpm_ne) and
         al_truthy(is_sib_wr) and
         ((not (xav_fpm_tc_prov(fpm, base) is None)) or
@@ -875,7 +905,10 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                 al_num_eq(op, 79) or
                 al_num_eq(op, 92) or
                 al_num_eq(op, 150))))
-        else xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be)
+        else xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be, (
+            lambda rm:
+                (al_bool((not (rm is None))) and al_bool((fn_name in rm)))
+        )(xav_rt_tbl(rt_tbls, 16, None)))
     )
     nhr_rerr = (
         xav_amir_nhr_read_err(ins, prev_ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
@@ -3359,14 +3392,14 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
 # Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 # maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 # (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-# bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+# bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 # second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 # the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 # frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
 # local
 def xav_amir_wl_run(nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, in0: XaiStateMap, fn_name: str, meta_ngc, rt_tbls: list[Any], code_lbls: XaiStrSet, has_jt: bool, jtbl_map: XaiJtblMap, jspan_map: XaiStrIntMap, eq_m: dict[Any, Any], need: int):
     fuel = al_wrap((40000 + al_wrap((64 * nb))))
-    ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, has_jt, jtbl_map, jspan_map, {}, fuel, eq_m, ((need | 8) if al_truthy(xav_rt_tbl(rt_tbls, 16, None)) else need), {})
+    ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, has_jt, jtbl_map, jspan_map, {}, fuel, eq_m, ((need | 8) if al_truthy(xav_rt_tbl(rt_tbls, 17, None)) else need), {})
     if al_truthy(ok):
         return (True, msg)
     else:
@@ -3709,7 +3742,8 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
                             env_ext,
                             mir_ipra,
                             dump_no_tc,
-                            xav_t2_in_bytes_map(nth(4, form), lmod, {})
+                            xav_t2_in_bytes_map(nth(4, form), lmod, {}),
+                            xav_t2_raw_mv_set(nth(4, form), lmod)
                         ]
                         ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else ((None, b_err, 0, 0) if (not (b_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, 0, 0))))
                         if (ok_m is None):
@@ -3730,7 +3764,7 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
 
 # The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 # (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-# stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+# stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 # accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 # local
 def xav_amir_mir_fail_msg(mir_fns, fn_entries, tbls: list[Any], code_lbls, form, lmod, mode: str, msg: str) -> str:

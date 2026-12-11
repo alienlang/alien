@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 23 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -277,6 +277,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_l1_l2_cases();
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_t2_rmv_cases();
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -3987,7 +3988,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
     },
     {}
-  ), al_list(
+  ), al_append(al_list(
     al_list(
       "l2-neg-x64-unpriv-air-in",
       nullptr,
@@ -4029,8 +4030,634 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+    ),
+    al_list(
+      "t2-neg-x64-raw-mv-tail-rt",
+      nullptr,
+      sexp(
+        al_sym("xa-air-mir-dump-v2"),
+        "m4b",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_bad_mv",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          ),
+          sexp(
+            al_sym("func"),
+            "caller",
+            sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val")),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(
+                al_sym("="),
+                sexp(sexp(al_sym("r0"), al_sym("val")), sexp(al_sym("r1"), al_sym("val"))),
+                sexp(al_sym("call"), sexp(al_sym("sym"), al_sym("f_bad_mv")), al_sym("a"), al_sym("b")),
+                sexp(
+                  al_sym("attr"),
+                  al_sym("abi"),
+                  sexp(
+                    sexp(al_sym("raw-mv")),
+                    sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                    sexp(al_sym("rets"), al_sym("val"), al_sym("val"))
+                  )
+                )
+              ),
+              sexp(al_sym("ret"), al_sym("r1"))
+            )
+          )
+        ),
+        sexp(
+          sexp(
+            "xfn_f_bad_mv",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(sexp(int64_t{0}, "xfn_f_bad_mv"), sexp(int64_t{7}, "rt_add2")),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "f_bad_mv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          ),
+          sexp(
+            "xfn_caller",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_caller"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_f_bad_mv"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{2}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "caller"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val")),
+                  al_sym("legacy")
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_caller@9: call-clobbered register passed in rax to <return>"
+    ),
+    al_list(
+      "t2-neg-x64-raw-mv-tail-op8",
+      nullptr,
+      sexp(
+        al_sym("xa-air-mir-dump-v2"),
+        "m4b",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_sv",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val")),
+            sexp(al_sym("block"), al_sym("entry"), nullptr, sexp(al_sym("ret"), al_sym("x")))
+          ),
+          sexp(
+            al_sym("func"),
+            "f_bad_mv",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          ),
+          sexp(
+            al_sym("func"),
+            "caller",
+            sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val")),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(
+                al_sym("="),
+                sexp(sexp(al_sym("r0"), al_sym("val")), sexp(al_sym("r1"), al_sym("val"))),
+                sexp(al_sym("call"), sexp(al_sym("sym"), al_sym("f_bad_mv")), al_sym("a"), al_sym("b")),
+                sexp(
+                  al_sym("attr"),
+                  al_sym("abi"),
+                  sexp(
+                    sexp(al_sym("raw-mv")),
+                    sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                    sexp(al_sym("rets"), al_sym("val"), al_sym("val"))
+                  )
+                )
+              ),
+              sexp(al_sym("ret"), al_sym("r1"))
+            )
+          )
+        ),
+        sexp(
+          sexp(
+            "xfn_f_sv",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_f_sv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "rt_add2"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "f_sv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val")),
+                  al_sym("legacy")
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          ),
+          sexp(
+            "xfn_f_bad_mv",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(sexp(int64_t{0}, "xfn_f_bad_mv"), sexp(int64_t{8}, "xfn_f_sv")),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "f_bad_mv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          ),
+          sexp(
+            "xfn_caller",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_caller"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_f_bad_mv"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{2}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "caller"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val")),
+                  al_sym("legacy")
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_caller@9: call-clobbered register passed in rax to <return>"
     )
-  ));
+  ), xav_pol_neg_t2_rmv_cases()));
+}
+
+/// Tier-2 x86-64 raw-mv indirect tail-jump (T05) and copied gs:[0] TC mv-count/mv-roots write negatives.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_t2_rmv_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "t2-neg-x64-raw-mv-tail-op60",
+      nullptr,
+      sexp(
+        al_sym("xa-air-mir-dump-v2"),
+        "m4b",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "f_bad_mv",
+            sexp(sexp(al_sym("x"), al_sym("val")), sexp(al_sym("y"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), sexp(al_sym("conv"), al_sym("raw-mv"))),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(al_sym("ret"), al_sym("x"), al_sym("y"))
+            )
+          ),
+          sexp(
+            al_sym("func"),
+            "sv",
+            sexp(sexp(al_sym("a"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val")),
+            sexp(al_sym("block"), al_sym("entry"), nullptr, sexp(al_sym("ret"), al_sym("a")))
+          ),
+          sexp(
+            al_sym("func"),
+            "caller",
+            sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val")),
+            sexp(
+              al_sym("block"),
+              al_sym("entry"),
+              nullptr,
+              sexp(
+                al_sym("="),
+                sexp(sexp(al_sym("r0"), al_sym("val")), sexp(al_sym("r1"), al_sym("val"))),
+                sexp(al_sym("call"), sexp(al_sym("sym"), al_sym("f_bad_mv")), al_sym("a"), al_sym("b")),
+                sexp(
+                  al_sym("attr"),
+                  al_sym("abi"),
+                  sexp(
+                    sexp(al_sym("raw-mv")),
+                    sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                    sexp(al_sym("rets"), al_sym("val"), al_sym("val"))
+                  )
+                )
+              ),
+              sexp(al_sym("ret"), al_sym("r1"))
+            )
+          )
+        ),
+        sexp(
+          sexp(
+            "xfn_f_bad_mv",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_f_bad_mv"),
+              sexp(int64_t{4}, int64_t{10}, int64_t{7}),
+              sexp(int64_t{15}, int64_t{11}, "xfn_sv"),
+              sexp(int64_t{60}, int64_t{11})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "f_bad_mv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          ),
+          sexp(
+            "xfn_sv",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_sv"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "sv"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val")),
+                  al_sym("legacy")
+                ),
+                sexp(al_sym("layout"), sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0})),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          ),
+          sexp(
+            "xfn_caller",
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            sexp(
+              sexp(int64_t{0}, "xfn_caller"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_f_bad_mv"),
+              sexp(int64_t{1}, int64_t{0}, int64_t{2}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(al_sym("air-fn"), "caller"),
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val")),
+                  al_sym("legacy")
+                ),
+                sexp(
+                  al_sym("layout"),
+                  sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0}),
+                  sexp(int64_t{1}, al_sym("val"), al_sym("gpr"), int64_t{1})
+                ),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_caller@9: call-clobbered register passed in rax to <return>"
+    ),
+    al_list(
+      "t2-neg-x64-raw-mv-tc216-gs0-copy",
+      nullptr,
+      sexp(
+        al_sym("xa-air-mir-dump-v2"),
+        "m4b",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "xfn_mv",
+            sexp(sexp(al_sym("a"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), al_sym("noguard"), al_sym("closed-world"), al_sym("raw-mv")),
+            sexp(
+              al_sym("block"),
+              al_sym("b0"),
+              sexp(sexp(al_sym("a"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("a"), al_sym("a"))
+            )
+          )
+        ),
+        sexp(
+          sexp(
+            "xfn_mv",
+            int64_t{0},
+            int64_t{16},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_mv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{16}),
+              sexp(int64_t{70}, int64_t{1}, int64_t{0}),
+              sexp(int64_t{3}, int64_t{1}, int64_t{216}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(al_sym("layout"), sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0})),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+    ),
+    al_list(
+      "t2-neg-x64-raw-mv-tc240-gs0-copy",
+      nullptr,
+      sexp(
+        al_sym("xa-air-mir-dump-v2"),
+        "m4b",
+        nullptr,
+        sexp(
+          al_sym("air-module"),
+          "m",
+          sexp(
+            al_sym("func"),
+            "xfn_mv",
+            sexp(sexp(al_sym("a"), al_sym("val"))),
+            al_sym("->"),
+            sexp(al_sym("val"), al_sym("val")),
+            sexp(al_sym("attrs"), al_sym("noguard"), al_sym("closed-world"), al_sym("raw-mv")),
+            sexp(
+              al_sym("block"),
+              al_sym("b0"),
+              sexp(sexp(al_sym("a"), al_sym("val"))),
+              sexp(al_sym("ret"), al_sym("a"), al_sym("a"))
+            )
+          )
+        ),
+        sexp(
+          sexp(
+            "xfn_mv",
+            int64_t{0},
+            int64_t{16},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_mv"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{16}),
+              sexp(int64_t{70}, int64_t{1}, int64_t{0}),
+              sexp(int64_t{3}, int64_t{1}, int64_t{240}, int64_t{0}),
+              sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            ),
+            nullptr,
+            sexp(
+              al_sym("ev"),
+              int64_t{1},
+              sexp(
+                al_sym("tier2-v1"),
+                sexp(
+                  al_sym("sig"),
+                  sexp(al_sym("params"), al_sym("val")),
+                  sexp(al_sym("rets"), al_sym("val"), al_sym("val")),
+                  sexp(al_sym("raw-mv"))
+                ),
+                sexp(al_sym("layout"), sexp(int64_t{0}, al_sym("val"), al_sym("gpr"), int64_t{0})),
+                int64_t{0},
+                int64_t{0},
+                sexp(al_sym("entry-copy"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("calls"))
+              )
+            )
+          )
+        )
+      ),
+      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+    ),
+  };
 }
 
 /// Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's

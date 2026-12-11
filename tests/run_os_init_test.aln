@@ -2326,7 +2326,12 @@
          ;; 5) Duplicate requires, missing dep & cycle on sparse path
          (sp-dupr (ini/init-topo-order (list (funcall mk (fx+ b40 5) (list (fx+ b40 3) (fx+ b40 3))) (funcall mk (fx+ b40 3) nil))))
          (sp-mis (ini/init-topo-order (list (funcall mk (fx+ b40 3) (list (fx+ b40 99))))))
-         (sp-cyc (ini/init-topo-order (list (funcall mk (fx+ b40 3) (list (fx+ b40 4))) (funcall mk (fx+ b40 4) (list (fx+ b40 3)))))))
+         (sp-cyc (ini/init-topo-order (list (funcall mk (fx+ b40 3) (list (fx+ b40 4))) (funcall mk (fx+ b40 4) (list (fx+ b40 3))))))
+         ;; 6) Extreme 61-bit fixnum bounds & dense missing extreme-negative req (zero signed-subtraction overflow)
+         (fx-lo -1152921504606846976)
+         (fx-hi 1152921504606846975)
+         (ext-sp (ini/init-topo-order (list (funcall mk fx-hi (list fx-lo)) (funcall mk fx-lo nil))))
+         (ext-dmis (ini/init-topo-order (list (funcall mk 10 (list fx-lo))))))
     (and (chk (and (res/ok-p emp) (null (res/ok-val emp))) "M1 Kahn empty graph" t)
          (chk (and (res/ok-p sng) (equal (res/ok-val sng) (list 42))) "M1 Kahn singleton graph" t)
          (chk (and (res/ok-p uns) (equal (res/ok-val uns) (list 3 5 7 10))) "M1 Kahn unsorted diamond tie-break" t)
@@ -2344,7 +2349,9 @@
          (chk (and (res/ok-p wide-sp) (equal (res/ok-val wide-sp) wide-sp-exp)) "M6 Kahn dense vs sparse +2^40 order equivalence" t)
          (chk (and (res/ok-p sp-dupr) (equal (res/ok-val sp-dupr) (list (fx+ b40 3) (fx+ b40 5)))) "M6 Kahn sparse duplicate requires" t)
          (chk (res/err-p sp-mis) "M6 Kahn sparse rejects missing requirement" t)
-         (chk (res/err-p sp-cyc) "M6 Kahn sparse rejects 2-cycle" t))))
+         (chk (res/err-p sp-cyc) "M6 Kahn sparse rejects 2-cycle" t)
+         (chk (and (res/ok-p ext-sp) (equal (res/ok-val ext-sp) (list fx-lo fx-hi))) "M6 Kahn extreme 61-bit dom_id span" t)
+         (chk (res/err-p ext-dmis) "M6 Kahn dense rejects extreme negative missing req" t))))
 
 ;; Run all 25 bpk-5/M1 conformance & adversarial test groups.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

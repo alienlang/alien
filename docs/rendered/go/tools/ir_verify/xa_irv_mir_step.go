@@ -679,7 +679,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 
 // Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 // local
-func xavAmirStepRegsErr(ins []any, prevIns any, st XaiAmirSt, l2b XaiStrIntMap, mkind int64, base int64, disp int64, width int64, be any) string {
+func xavAmirStepRegsErr(ins []any, prevIns any, st XaiAmirSt, l2b XaiStrIntMap, mkind int64, base int64, disp int64, width int64, be any, rawMvP bool) string {
 	op := alHead(ins)
 	rsp := alAt(st, 0)
 	framed := xavFlagPm(alAt(st, 2), 1)
@@ -699,6 +699,22 @@ func xavAmirStepRegsErr(ins []any, prevIns any, st XaiAmirSt, l2b XaiStrIntMap, 
 		alTruthy(isWr) &&
 		(!(alEqual(xavAmirTcWriteErr(ins, base, disp, width, fpm, xavAmirHlblP(ins, prevIns, l2b)), "")))) {
 		return xavAmirTcWriteErr(ins, base, disp, width, fpm, xavAmirHlblP(ins, prevIns, l2b))
+	} else if (alTruthy(rawMvP) &&
+		alTruthy(fpmNe) &&
+		alTruthy(isBd) &&
+		alTruthy(isWr) &&
+		alTruthy(func() any {
+			tcbp := xavFpmTcProv(fpm, base)
+			return (pairp(tcbp) &&
+				alEq(alHead(tcbp), alSym("tcb")) &&
+				numberp(alTail(tcbp)) &&
+				numberp(disp) &&
+				(disp >= -1000000000) &&
+				(disp <= 1000000000) &&
+				(alWrap((alTail(tcbp) + disp)) < 264) &&
+				(alWrap((alWrap((alTail(tcbp) + disp)) + width)) > 216))
+		}())) {
+		return "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
 	} else if (alTruthy(fpmNe) &&
 		alTruthy(isSibWr) &&
 		((!(xavFpmTcProv(fpm, base) == nil)) || (!(xavFpmTcProv(fpm, xavI2(ins)) == nil)))) {
@@ -1132,7 +1148,21 @@ func xavAmirStepRegs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				(op == 150)))) {
 			return ""
 		} else {
-			return xavAmirStepRegsErr(ins, prevIns, st, l2b, mkind, base, disp, width, be)
+			return xavAmirStepRegsErr(
+				ins,
+				prevIns,
+				st,
+				l2b,
+				mkind,
+				base,
+				disp,
+				width,
+				be,
+				func() any {
+					rm := xavRtTbl(rtTbls, 16, nil)
+					return ((!(rm == nil)) && alHas(rm, fnName))
+				}(),
+			)
 		}
 	}()
 	nhrRerr := func() any { if alEqual(rerr, "") { return xavAmirNhrReadErr(ins, prevIns, st, fnName, idx, metaNgc, rtTbls, rmask, isUncountedCsSave) }; return "" }()
@@ -4465,7 +4495,7 @@ func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSe
 // Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 // maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 // (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 // second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 // the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 // frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
@@ -4490,7 +4520,7 @@ func xavAmirWlRun(nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b Xa
 	map[any]any{},
 	fuel,
 	eqM,
-	func() any { if alTruthy(xavRtTbl(rtTbls, 16, nil)) { return (need | 8) }; return need }(),
+	func() any { if alTruthy(xavRtTbl(rtTbls, 17, nil)) { return (need | 8) }; return need }(),
 	map[any]any{},
 )
 	if alTruthy(ok) {
@@ -4911,6 +4941,7 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 							mirIpra,
 							dumpNoTc,
 							xavT2InBytesMap(nth(4, form), lmod, map[any]any{}),
+							xavT2RawMvSet(nth(4, form), lmod),
 						}
 						okM, msgM, mFns, mInsts := func() any {
 	if (mirFns == nil) {
@@ -4945,7 +4976,7 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 
 // The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 // (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-// stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+// stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 // accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 // local
 func xavAmirMirFailMsg(mirFns any, fnEntries any, tbls []any, codeLbls any, form any, lmod any, mode string, msg string) string {

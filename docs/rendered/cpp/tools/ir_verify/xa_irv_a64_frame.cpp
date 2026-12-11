@@ -1637,7 +1637,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 /// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-[[nodiscard]] std::string xav_a64_check_store(std::vector<AlVal> ins, std::vector<AlVal> st, bool strict_p, std::string fn_name, int64_t idx, bool in_pat) {
+[[nodiscard]] std::string xav_a64_check_store(std::vector<AlVal> ins, std::vector<AlVal> st, bool strict_p, std::string fn_name, int64_t idx, bool in_pat, bool raw_mv_p) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
   if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("mov-rr")) || al_equal(xar_case_k, al_sym("add-i")) || al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("and-bm")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("ubfm")) || al_equal(xar_case_k, al_sym("sbfm"))) {
@@ -1722,6 +1722,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
           const auto ehi = al_fx_add(boff, hi);
           if ((!(base == int64_t{28})) && (elo < int64_t{232}) && (ehi > int64_t{216})) {
             return al_cat(fn_name, "@", al_str(idx), ": forbidden MV count/marker store through non-x28 TC copy [x28 + ", al_str(elo), "]");
+          } else if (raw_mv_p && (!(base == int64_t{28})) && (elo < int64_t{264}) && (ehi > int64_t{216})) {
+            return al_cat(fn_name, "@", al_str(idx), ": raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + ", al_str(elo), "]");
           } else if ((elo < int64_t{232}) &&
             (ehi > int64_t{216}) &&
             (!(al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stur-x"))))) {
