@@ -1,6 +1,5 @@
-;;; lib/graphql_ast.aln -- Internal AST types and structural equality for graphql. Every definition here is
-;;; a private AST node shared by the parser, printer, validator and analyzer; nothing in this module is reachable
-;;; from user code because the root graphql module never re-exports these names.
+;;; lib/graphql_ast.aln -- Immutable AST types and structural equality for graphql. Shared by the parser,
+;;; printer, validator, analyzer, and downstream executors inspecting parsed definitions via graphql/gql-defs.
 
 (module graphql_ast
   (import result :as res)

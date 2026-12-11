@@ -90,12 +90,119 @@
     ((r/Ok p) (and (fx= (car p) 3) (equal (c/number-field (cdr p) 1 5) 2)))
     (_ nil)))
 
+;; Builds a dense 12-field nested struct exercising fast-path scalar, list, map, and nested struct encoding.
+(def- dense-nested-sample () -> c/Compact
+  (let* ((inner (c/Fields
+                  (put (put (put (put (map) 1 (c/Number 6 9876543210)) 2 (c/Binary "nested-val-xyz-123456"))
+                            3 (c/Flag t))
+                       4 (c/Number 5 42))))
+         (m1 (put (put (put (put (map) 1 (c/Number 6 123456789012345))
+                                 2 (c/Binary "hello-thrift-compact-payload-0123456789"))
+                            3 (c/Number 5 424242))
+                       4 (c/Flag t)))
+         (m2 (put (put (put (put m1 5 (c/Flag nil)) 6 (c/DoubleBits (bytes-u64 4614256656552045848)))
+                            7 (c/Seq 9 6 (list (c/Number 6 10) (c/Number 6 200) (c/Number 6 -3000)
+                                               (c/Number 6 40000) (c/Number 6 500000))))
+                       8 (c/Assoc 8 8 (list (cons (c/Binary "k1") (c/Binary "value-one"))
+                                            (cons (c/Binary "k2") (c/Binary "value-two"))
+                                            (cons (c/Binary "k3") (c/Binary "val3")))))))
+    (c/Fields (put (put (put (put m2 9 inner) 10 (c/Number 4 1024)) 11 (c/Number 3 -7)) 12 (c/Binary "tail-field-xy")))))
+
+;; Checks dense nested struct canonical wire size (169 B, 1-byte short deltas) and round-trip equality.
+(def- dense-nested? () -> bool
+  (let ((v (dense-nested-sample)))
+    (match (c/encode v)
+      ((r/Ok wire)
+       (and (fx= (len wire) 169)
+            (fx= (byte wire 0) 22)
+            (match (c/decode wire) ((r/Ok got) (equal v got)) (_ nil))))
+      (_ nil))))
+
+;; Builds an n-byte deterministic binary payload using repeated doubling.
+(def- repeat-chunk ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-chunk (cat s s) (fxshr n 1) (cat acc s)))
+    (t (repeat-chunk (cat s s) (fxshr n 1) acc))))
+
+;; Checks >= 4 KiB borrowed Binary chunk encoding across dense structs, sparse structs, lists, and maps.
+(def- large-bin? () -> bool
+  (let* ((b4095 (repeat-chunk "a" 4095 ""))
+         (b4096 (repeat-chunk "b" 4096 ""))
+         (b16k (repeat-chunk "0123456789abcdef" 1024 ""))
+         (s-dense (c/Fields (put (put (put (put (map) 1 (c/Binary b4095)) 2 (c/Binary b4096)) 3 (c/Binary b16k)) 4 (c/Flag t))))
+         (s-sparse (c/Fields (put (put (put (map) -5 (c/Binary b4096)) 100 (c/Seq 9 8 (list (c/Binary b4096) (c/Binary "x"))))
+                                  32767 (c/Assoc 8 8 (list (cons (c/Binary "k") (c/Binary b16k)) (cons (c/Binary b4096) (c/Binary "v"))))))))
+    (and (match (c/encode s-dense)
+           ((r/Ok w1) (match (c/decode w1) ((r/Ok g1) (equal s-dense g1)) (_ nil)))
+           (_ nil))
+         (match (c/encode s-sparse)
+           ((r/Ok w2) (match (c/decode w2) ((r/Ok g2) (equal s-sparse g2)) (_ nil)))
+           (_ nil)))))
+
+;; Builds a wide struct with n unsorted field IDs (exercises insertion sort <= 32 and heapsort > 32).
+(def- wide-struct ((i i64) (n i64) (m (map i64 c/Compact))) -> c/Compact
+  (if (fx>= i n)
+    (c/Fields m)
+    (wide-struct (fx+ i 1) n (put m (fx- (fx* (fxmod (fx* i 37) n) 3) 40) (c/Number 5 (fx- i 10))))))
+
+;; Checks canonical ascending field-ID ordering across negative/zero/max i16 IDs, wide structs, and BigInt i64s.
+(def- ordering-and-wide? () -> bool
+  (let* ((mixed (c/Fields (put (put (put (put (put (put (map) 32767 (c/Flag t)) -32768 (c/Flag nil)) 0 (c/Number 3 127))
+                                         1 (c/Number 6 576460752303423488))
+                                    -1 (c/Number 6 -576460752303423488))
+                               16 (c/Number 6 -9223372036854775808))))
+         (dense-big (c/Fields (put (put (put (map) 1 (c/Number 6 9223372036854775807))
+                                        2 (c/Number 6 -9223372036854775808))
+                                   3 (c/Seq 9 6 (list (c/Number 6 9223372036854775807) (c/Number 6 -9223372036854775808))))))
+         (s25 (wide-struct 0 25 (map)))
+         (s80 (wide-struct 0 80 (map)))
+         (one-neg (c/Fields (put (map) -32768 (c/Number 4 -32768))))
+         (empty (c/Fields (map))))
+    (and (match (c/encode mixed)
+           ;; Field -32768 must appear first (0-delta tag=2, then zigzag(-32768)=65535 -> 0xff 0xff 0x03).
+           ((r/Ok wm)
+            (and (fx= (byte wm 0) 2) (fx= (byte wm 1) 255) (fx= (byte wm 2) 255) (fx= (byte wm 3) 3)
+                 (match (c/decode wm) ((r/Ok gm) (equal mixed gm)) (_ nil))))
+           (_ nil))
+         (match (c/encode dense-big) ((r/Ok w) (match (c/decode w) ((r/Ok g) (equal dense-big g)) (_ nil))) (_ nil))
+         (match (c/encode s25) ((r/Ok w) (match (c/decode w) ((r/Ok g) (equal s25 g)) (_ nil))) (_ nil))
+         (match (c/encode s80) ((r/Ok w) (match (c/decode w) ((r/Ok g) (equal s80 g)) (_ nil))) (_ nil))
+         (match (c/encode one-neg) ((r/Ok w) (match (c/decode w) ((r/Ok g) (equal one-neg g)) (_ nil))) (_ nil))
+         (match (c/encode empty) ((r/Ok w) (and (fx= (len w) 1) (fx= (byte w 0) 0))) (_ nil)))))
+
+;; Builds an n-deep nested struct ending in leaf.
+(def- nested-struct ((n i64) (leaf c/Compact)) -> c/Compact
+  (if (fx<= n 0) leaf (nested-struct (fx- n 1) (c/Fields (put (map) 1 leaf)))))
+
+;; Checks encoder rejection of out-of-range field IDs, integer widths, invalid tags, and depth overflow.
+(def- enc-rejects? () -> bool
+  (and (r/err-p (c/encode (c/Fields (put (map) 32768 (c/Flag t)))))
+       (r/err-p (c/encode (c/Fields (put (map) -32769 (c/Flag t)))))
+       (r/err-p (c/encode (c/Fields (put (put (map) 1 (c/Flag t)) 100000 (c/Flag nil)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Number 3 128)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Number 3 -129)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Number 5 2147483648)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Number 6 9223372036854775808)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Number 7 1)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Uuid "too-short")))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Seq 9 0 nil)))))
+       (r/err-p (c/encode (c/Fields (put (map) 1 (c/Seq 11 5 nil)))))
+       (r/ok-p (c/encode (nested-struct 64 (c/Fields (map)))))
+       (r/ok-p (c/encode (nested-struct 64 (c/Fields (put (map) 1 (c/Flag t))))))
+       (r/err-p (c/encode (nested-struct 64 (c/Fields (put (map) 1 (c/Number 5 1))))))
+       (r/err-p (c/encode (nested-struct 65 (c/Fields (map)))))))
+
 ;; Runs every check.
 (def main () -> str
   (cond
     ((not (exact?)) "FAIL: exact field decoding")
     ((not (roundtrip?)) "FAIL: encode/decode round trip")
+    ((not (dense-nested?)) "FAIL: dense nested struct encoding")
+    ((not (large-bin?)) "FAIL: large >= 4 KiB binary chunk encoding")
+    ((not (ordering-and-wide?)) "FAIL: canonical ordering, wide structs, and BigInt i64")
     ((not (bool-elements?)) "FAIL: bool collection elements")
     ((not (prefix?)) "FAIL: prefix decoding")
     ((not (rejects?)) "FAIL: malformed input rejection")
+    ((not (enc-rejects?)) "FAIL: encoder boundary and limit rejection")
     (t "ALL_TESTS_PASSED")))
