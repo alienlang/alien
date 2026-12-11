@@ -1,0 +1,630 @@
+/-
+  Formal safety proofs for AlienPic Full-Stack Wasm Playground on AlienOS:
+    1. AlienDW dual-layer resource guard (`examples/alienpic/playground/wh_guard.aln`)
+    2. AlienOS Wasm32 host trap-recovery & fail-closed state machine (`playground_os_host.mjs`)
+    3. Wasm32 linear-memory bounds & buffer disjointness (`playground_wasm_rt.mjs`)
+
+  Init-only Lean 4.36.0, zero external imports, zero `sorry`, zero custom axioms.
+  Every public theorem is audited via `#print axioms` at the bottom of this file.
+-/
+
+set_option maxRecDepth 4096
+
+namespace PlaygroundGuardProofs
+
+-- ===========================================================================
+-- Part 1: AlienDW wh_guard Dual-Layer Resource Guard Invariants
+-- ===========================================================================
+
+def WH_MAX_SCAN_ROWS  : Nat := 66536
+def WH_MAX_PROJ_COLS  : Nat := 24
+def WH_MAX_AGGS       : Nat := 16
+def WH_MAX_WINS       : Nat := 8
+def WH_MAX_WIN_ROWS   : Nat := 2048
+def WH_MAX_CTES       : Nat := 4
+def WH_MAX_MEM_BUDGET : Nat := 16777216
+def WH_MAX_DIM_ROWS   : Nat := 200
+
+structure PlanSummary where
+  rows     : Nat
+  cols     : Nat
+  joins    : Nat
+  ctes     : Nat
+  cteBytes : Nat
+  deriving DecidableEq, Repr
+
+inductive PlanOp where
+  | scan (rows cols : Nat) (isDim : Bool)
+  | filter (child : PlanOp)
+  | project (child : PlanOp) (outCols : Nat)
+  | hashAgg (child : PlanOp) (keyCols aggCount workBytes : Nat)
+  | window (child : PlanOp) (winCount outCols workBytes : Nat)
+  | hashJoin (left right : PlanOp) (rightIsDim : Bool) (outCols : Nat)
+  | sort (child : PlanOp) (workBytes : Nat)
+  | limit (child : PlanOp) (lim : Nat)
+  | cteBind (binding body : PlanOp) (matBytes : Nat)
+  | setOp (left right : PlanOp) (workBytes : Nat)
+
+def guardPlan : PlanOp → Option PlanSummary
+  | .scan rows cols isDim =>
+    if rows ≤ WH_MAX_SCAN_ROWS ∧ cols ≤ WH_MAX_PROJ_COLS ∧ (!isDim ∨ rows ≤ WH_MAX_DIM_ROWS) then
+      some { rows := rows, cols := cols, joins := 0, ctes := 0, cteBytes := 0 }
+    else none
+  | .filter child => guardPlan child
+  | .project child outCols =>
+    match guardPlan child with
+    | none => none
+    | some s =>
+      if outCols ≤ WH_MAX_PROJ_COLS then some { s with cols := outCols } else none
+  | .hashAgg child keyCols aggCount workBytes =>
+    match guardPlan child with
+    | none => none
+    | some s =>
+      let outCols := keyCols + aggCount
+      if aggCount ≤ WH_MAX_AGGS ∧ outCols ≤ WH_MAX_PROJ_COLS ∧ workBytes ≤ WH_MAX_MEM_BUDGET then
+        some { s with cols := outCols }
+      else none
+  | .window child winCount outCols workBytes =>
+    match guardPlan child with
+    | none => none
+    | some s =>
+      if winCount ≤ WH_MAX_WINS ∧ s.rows ≤ WH_MAX_WIN_ROWS ∧
+         outCols ≤ WH_MAX_PROJ_COLS ∧ workBytes ≤ WH_MAX_MEM_BUDGET then
+        some { s with cols := outCols }
+      else none
+  | .hashJoin left right rightIsDim outCols =>
+    match guardPlan left, guardPlan right with
+    | some sl, some sr =>
+      if rightIsDim ∧ sr.rows ≤ WH_MAX_DIM_ROWS ∧
+         sl.joins + sr.joins + 1 ≤ 1 ∧
+         sl.ctes + sr.ctes ≤ WH_MAX_CTES ∧
+         sl.cteBytes + sr.cteBytes ≤ WH_MAX_MEM_BUDGET ∧
+         outCols ≤ WH_MAX_PROJ_COLS then
+        some {
+          rows := sl.rows,
+          cols := outCols,
+          joins := sl.joins + sr.joins + 1,
+          ctes := sl.ctes + sr.ctes,
+          cteBytes := sl.cteBytes + sr.cteBytes
+        }
+      else none
+    | _, _ => none
+  | .sort child workBytes =>
+    match guardPlan child with
+    | none => none
+    | some s => if workBytes ≤ WH_MAX_MEM_BUDGET then some s else none
+  | .limit child lim =>
+    match guardPlan child with
+    | none => none
+    | some s => some { s with rows := Nat.min s.rows lim }
+  | .cteBind binding body matBytes =>
+    match guardPlan binding, guardPlan body with
+    | some sb, some sy =>
+      let totalCtes := sb.ctes + sy.ctes + 1
+      let totalBytes := sb.cteBytes + sy.cteBytes + matBytes
+      if totalCtes ≤ WH_MAX_CTES ∧ totalBytes ≤ WH_MAX_MEM_BUDGET ∧
+         sb.joins + sy.joins ≤ 1 then
+        some {
+          rows := sy.rows,
+          cols := sy.cols,
+          joins := sb.joins + sy.joins,
+          ctes := totalCtes,
+          cteBytes := totalBytes
+        }
+      else none
+    | _, _ => none
+  | .setOp left right workBytes =>
+    match guardPlan left, guardPlan right with
+    | some sl, some sr =>
+      let totalRows := sl.rows + sr.rows
+      if totalRows ≤ WH_MAX_SCAN_ROWS ∧ workBytes ≤ WH_MAX_MEM_BUDGET ∧
+         sl.joins + sr.joins ≤ 1 ∧
+         sl.ctes + sr.ctes ≤ WH_MAX_CTES ∧
+         sl.cteBytes + sr.cteBytes ≤ WH_MAX_MEM_BUDGET then
+        some {
+          rows := totalRows,
+          cols := Nat.min sl.cols sr.cols,
+          joins := sl.joins + sr.joins,
+          ctes := sl.ctes + sr.ctes,
+          cteBytes := sl.cteBytes + sr.cteBytes
+        }
+      else none
+    | _, _ => none
+
+def summaryBounded (s : PlanSummary) : Prop :=
+  s.rows ≤ WH_MAX_SCAN_ROWS ∧
+  s.cols ≤ WH_MAX_PROJ_COLS ∧
+  s.joins ≤ 1 ∧
+  s.ctes ≤ WH_MAX_CTES ∧
+  s.cteBytes ≤ WH_MAX_MEM_BUDGET
+
+private theorem guardPlan_bounded_aux :
+    ∀ (p : PlanOp) (s : PlanSummary), guardPlan p = some s → summaryBounded s := by
+  intro p
+  induction p with
+  | scan rows cols isDim =>
+    intro s h
+    simp only [guardPlan] at h
+    split at h
+    · injection h with hs; subst hs
+      simp only [summaryBounded, WH_MAX_CTES, WH_MAX_MEM_BUDGET] at *
+      omega
+    · cases h
+  | filter child ih =>
+    intro s h
+    exact ih s h
+  | project child outCols ih =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hc : guardPlan child with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      have hsc := ih sc hc
+      split at h
+      · injection h with hs; subst hs
+        simp only [summaryBounded] at hsc ⊢; omega
+      · cases h
+  | hashAgg child keyCols aggCount workBytes ih =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hc : guardPlan child with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      have hsc := ih sc hc
+      split at h
+      · injection h with hs; subst hs
+        simp only [summaryBounded] at hsc ⊢; omega
+      · cases h
+  | window child winCount outCols workBytes ih =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hc : guardPlan child with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      have hsc := ih sc hc
+      split at h
+      · injection h with hs; subst hs
+        simp only [summaryBounded] at hsc ⊢; omega
+      · cases h
+  | hashJoin left right rightIsDim outCols ihl ihr =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hl : guardPlan left with
+    | none => rw [hl] at h; cases h
+    | some sl =>
+      cases hr : guardPlan right with
+      | none => rw [hl, hr] at h; cases h
+      | some sr =>
+        rw [hl, hr] at h; dsimp only at h
+        have hsl := ihl sl hl
+        split at h
+        · injection h with hs; subst hs
+          simp only [summaryBounded] at hsl ⊢; omega
+        · cases h
+  | sort child workBytes ih =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hc : guardPlan child with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      have hsc := ih sc hc
+      split at h
+      · injection h with hs; subst hs; exact hsc
+      · cases h
+  | limit child lim ih =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hc : guardPlan child with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      have hsc := ih sc hc
+      injection h with hs; subst hs
+      simp only [summaryBounded] at hsc ⊢
+      have hm : Nat.min sc.rows lim ≤ sc.rows := Nat.min_le_left _ _
+      omega
+  | cteBind binding body matBytes ihb ihy =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hb : guardPlan binding with
+    | none => rw [hb] at h; cases h
+    | some sb =>
+      cases hy : guardPlan body with
+      | none => rw [hb, hy] at h; cases h
+      | some sy =>
+        rw [hb, hy] at h; dsimp only at h
+        have hsy := ihy sy hy
+        split at h
+        · injection h with hs; subst hs
+          simp only [summaryBounded] at hsy ⊢; omega
+        · cases h
+  | setOp left right workBytes ihl ihr =>
+    intro s h
+    simp only [guardPlan] at h
+    cases hl : guardPlan left with
+    | none => rw [hl] at h; cases h
+    | some sl =>
+      cases hr : guardPlan right with
+      | none => rw [hl, hr] at h; cases h
+      | some sr =>
+        rw [hl, hr] at h; dsimp only at h
+        have hsl := ihl sl hl
+        split at h
+        · injection h with hs; subst hs
+          simp only [summaryBounded] at hsl ⊢
+          have hm : Nat.min sl.cols sr.cols ≤ sl.cols := Nat.min_le_left _ _
+          omega
+        · cases h
+
+theorem wh_guard_sound_rows (p : PlanOp) (s : PlanSummary) (h : guardPlan p = some s) :
+    s.rows ≤ WH_MAX_SCAN_ROWS := (guardPlan_bounded_aux p s h).1
+
+theorem wh_guard_sound_cols (p : PlanOp) (s : PlanSummary) (h : guardPlan p = some s) :
+    s.cols ≤ WH_MAX_PROJ_COLS := (guardPlan_bounded_aux p s h).2.1
+
+theorem wh_guard_sound_joins (p : PlanOp) (s : PlanSummary) (h : guardPlan p = some s) :
+    s.joins ≤ 1 := (guardPlan_bounded_aux p s h).2.2.1
+
+theorem wh_guard_sound_ctes (p : PlanOp) (s : PlanSummary) (h : guardPlan p = some s) :
+    s.ctes ≤ WH_MAX_CTES ∧ s.cteBytes ≤ WH_MAX_MEM_BUDGET :=
+  ⟨(guardPlan_bounded_aux p s h).2.2.2.1, (guardPlan_bounded_aux p s h).2.2.2.2⟩
+
+def allWindowsBounded : PlanOp → Prop
+  | .scan _ _ _ => True
+  | .filter c => allWindowsBounded c
+  | .project c _ => allWindowsBounded c
+  | .hashAgg c _ _ _ => allWindowsBounded c
+  | .window c winCount _ workBytes =>
+    allWindowsBounded c ∧
+    winCount ≤ WH_MAX_WINS ∧
+    workBytes ≤ WH_MAX_MEM_BUDGET ∧
+    ∃ sc, guardPlan c = some sc ∧ sc.rows ≤ WH_MAX_WIN_ROWS ∧ sc.rows * sc.rows ≤ 4194304
+  | .hashJoin l r _ _ => allWindowsBounded l ∧ allWindowsBounded r
+  | .sort c _ => allWindowsBounded c
+  | .limit c _ => allWindowsBounded c
+  | .cteBind b y _ => allWindowsBounded b ∧ allWindowsBounded y
+  | .setOp l r _ => allWindowsBounded l ∧ allWindowsBounded r
+
+theorem wh_guard_all_windows_bounded :
+    ∀ (p : PlanOp) (s : PlanSummary), guardPlan p = some s → allWindowsBounded p := by
+  intro p
+  induction p with
+  | scan _ _ _ => intro _ _; trivial
+  | filter c ih => intro s h; exact ih s h
+  | project c _ ih =>
+    intro s h; simp only [guardPlan] at h
+    cases hc : guardPlan c with
+    | none => rw [hc] at h; cases h
+    | some sc => exact ih sc hc
+  | hashAgg c _ _ _ ih =>
+    intro s h; simp only [guardPlan] at h
+    cases hc : guardPlan c with
+    | none => rw [hc] at h; cases h
+    | some sc => exact ih sc hc
+  | window c winCount outCols workBytes ih =>
+    intro s h; simp only [guardPlan] at h
+    cases hc : guardPlan c with
+    | none => rw [hc] at h; cases h
+    | some sc =>
+      rw [hc] at h; dsimp only at h
+      split at h
+      · rename_i hcond
+        refine ⟨ih sc hc, hcond.1, hcond.2.2.2, sc, hc, hcond.2.1, ?_⟩
+        have hr : sc.rows ≤ 2048 := hcond.2.1
+        exact Nat.mul_le_mul hr hr
+      · cases h
+  | hashJoin l r _ _ ihl ihr =>
+    intro s h; simp only [guardPlan] at h
+    cases hl : guardPlan l with
+    | none => rw [hl] at h; cases h
+    | some sl =>
+      cases hr : guardPlan r with
+      | none => rw [hl, hr] at h; cases h
+      | some sr => exact ⟨ihl sl hl, ihr sr hr⟩
+  | sort c _ ih =>
+    intro s h; simp only [guardPlan] at h
+    cases hc : guardPlan c with
+    | none => rw [hc] at h; cases h
+    | some sc => exact ih sc hc
+  | limit c _ ih =>
+    intro s h; simp only [guardPlan] at h
+    cases hc : guardPlan c with
+    | none => rw [hc] at h; cases h
+    | some sc => exact ih sc hc
+  | cteBind b y _ ihb ihy =>
+    intro s h; simp only [guardPlan] at h
+    cases hb : guardPlan b with
+    | none => rw [hb] at h; cases h
+    | some sb =>
+      cases hy : guardPlan y with
+      | none => rw [hb, hy] at h; cases h
+      | some sy => exact ⟨ihb sb hb, ihy sy hy⟩
+  | setOp l r _ ihl ihr =>
+    intro s h; simp only [guardPlan] at h
+    cases hl : guardPlan l with
+    | none => rw [hl] at h; cases h
+    | some sl =>
+      cases hr : guardPlan r with
+      | none => rw [hl, hr] at h; cases h
+      | some sr => exact ⟨ihl sl hl, ihr sr hr⟩
+
+theorem wh_guard_join_no_cartesian
+    (l r : PlanOp) (rightIsDim : Bool) (outCols : Nat) (s : PlanSummary)
+    (h : guardPlan (.hashJoin l r rightIsDim outCols) = some s) :
+    rightIsDim = true ∧
+    ∃ sl sr, guardPlan l = some sl ∧ guardPlan r = some sr ∧
+      sr.rows ≤ WH_MAX_DIM_ROWS ∧ s.rows = sl.rows := by
+  simp only [guardPlan] at h
+  cases hl : guardPlan l with
+  | none => rw [hl] at h; cases h
+  | some sl =>
+    cases hr : guardPlan r with
+    | none => rw [hl, hr] at h; cases h
+    | some sr =>
+      rw [hl, hr] at h; dsimp only at h
+      split at h
+      · rename_i hcond
+        injection h with hs; subst hs
+        exact ⟨hcond.1, sl, sr, rfl, rfl, hcond.2.1, rfl⟩
+      · cases h
+
+-- ===========================================================================
+-- Part 2: AlienOS Host Trap-Recovery & Fail-Closed State Machine
+-- ===========================================================================
+
+structure OsHostState where
+  bootId         : Nat
+  framedRo       : Bool
+  kernelFramedRo : Bool
+  opRevoked      : List Nat
+  kernelRevoked  : List Nat
+  faulted        : Bool
+  deriving DecidableEq, Repr
+
+inductive OsEvent where
+  | execOk
+  | opRevoke (obj : Nat) (ok : Bool)
+  | latchRo (ok : Bool)
+  | trapRecover (bootOk snapOk reRevokeOk latchOk : Bool)
+  | operatorReboot (bootOk snapOk reRevokeOk latchOk : Bool)
+
+def initOsHost (framedRo : Bool) : OsHostState :=
+  { bootId := 1, framedRo := framedRo, kernelFramedRo := framedRo,
+    opRevoked := [], kernelRevoked := [], faulted := false }
+
+def rehydrateKernel (s : OsHostState) (bootOk snapOk reRevokeOk latchOk : Bool) : OsHostState :=
+  -- Matches playground_os_host.mjs (including neon-r413 491f0ca6e):
+  -- 1. Instantiate & boot fresh kernel (bootId + 1)
+  -- 2. Re-revoke every operator-revoked object BEFORE re-latching framed_ro
+  -- 3. Re-latch framed_ro if s.framedRo = true
+  -- 4. On ANY failure, fail closed (faulted := true, clear kernel handles)
+  if bootOk && snapOk && reRevokeOk && (!s.framedRo || latchOk) then
+    { bootId := s.bootId + 1,
+      framedRo := s.framedRo,
+      kernelFramedRo := s.framedRo,
+      opRevoked := s.opRevoked,
+      kernelRevoked := s.opRevoked,
+      faulted := false }
+  else
+    { bootId := s.bootId + 1,
+      framedRo := s.framedRo,
+      kernelFramedRo := false,
+      opRevoked := s.opRevoked,
+      kernelRevoked := [],
+      faulted := true }
+
+def stepOs (s : OsHostState) (e : OsEvent) : OsHostState :=
+  match e with
+  | .execOk => s
+  | .opRevoke obj ok =>
+    if s.faulted then s
+    else if ok then
+      { s with opRevoked := obj :: s.opRevoked, kernelRevoked := obj :: s.kernelRevoked }
+    else s
+  | .latchRo ok =>
+    if s.faulted then { s with framedRo := true }
+    else if ok then { s with framedRo := true, kernelFramedRo := true }
+    else { s with framedRo := true, kernelFramedRo := false, kernelRevoked := [], faulted := true }
+  | .trapRecover bootOk snapOk reRevokeOk latchOk =>
+    rehydrateKernel s bootOk snapOk reRevokeOk latchOk
+  | .operatorReboot bootOk snapOk reRevokeOk latchOk =>
+    rehydrateKernel s bootOk snapOk reRevokeOk latchOk
+
+def runOsTrace (s : OsHostState) : List OsEvent → OsHostState
+  | [] => s
+  | e :: es => runOsTrace (stepOs s e) es
+
+def osSafeInv (s : OsHostState) : Prop :=
+  s.faulted = false →
+    (s.framedRo = true → s.kernelFramedRo = true) ∧
+    (∀ obj, obj ∈ s.opRevoked → obj ∈ s.kernelRevoked)
+
+theorem os_framed_ro_sticky_step (s : OsHostState) (e : OsEvent)
+    (h : s.framedRo = true) : (stepOs s e).framedRo = true := by
+  cases e with
+  | execOk => exact h
+  | opRevoke obj ok =>
+    simp only [stepOs]
+    split
+    · exact h
+    · split <;> exact h
+  | latchRo ok =>
+    simp only [stepOs]
+    split
+    · rfl
+    · split <;> rfl
+  | trapRecover b sn rr lt =>
+    simp only [stepOs, rehydrateKernel]
+    split <;> exact h
+  | operatorReboot b sn rr lt =>
+    simp only [stepOs, rehydrateKernel]
+    split <;> exact h
+
+theorem os_framed_ro_sticky_trace (es : List OsEvent) :
+    ∀ (s : OsHostState), s.framedRo = true → (runOsTrace s es).framedRo = true := by
+  induction es with
+  | nil => intro s h; exact h
+  | cons e rest ih =>
+    intro s h
+    exact ih (stepOs s e) (os_framed_ro_sticky_step s e h)
+
+theorem os_boot_id_monotone_step (s : OsHostState) (e : OsEvent) :
+    s.bootId ≤ (stepOs s e).bootId := by
+  cases e with
+  | execOk => exact Nat.le_refl _
+  | opRevoke _ _ =>
+    simp only [stepOs]
+    split
+    · exact Nat.le_refl _
+    · split <;> exact Nat.le_refl _
+  | latchRo _ =>
+    simp only [stepOs]
+    split
+    · exact Nat.le_refl _
+    · split <;> exact Nat.le_refl _
+  | trapRecover _ _ _ _ =>
+    simp only [stepOs, rehydrateKernel]
+    split <;> exact Nat.le_succ _
+  | operatorReboot _ _ _ _ =>
+    simp only [stepOs, rehydrateKernel]
+    split <;> exact Nat.le_succ _
+
+theorem os_boot_id_monotone_trace (es : List OsEvent) :
+    ∀ (s : OsHostState), s.bootId ≤ (runOsTrace s es).bootId := by
+  induction es with
+  | nil => intro s; exact Nat.le_refl _
+  | cons e rest ih =>
+    intro s
+    exact Nat.le_trans (os_boot_id_monotone_step s e) (ih (stepOs s e))
+
+theorem os_safe_inv_step (s : OsHostState) (e : OsEvent) (h : osSafeInv s) :
+    osSafeInv (stepOs s e) := by
+  cases e with
+  | execOk => exact h
+  | opRevoke obj ok =>
+    simp only [stepOs, osSafeInv] at h ⊢
+    split
+    · exact h
+    · split
+      · intro hnf
+        have hs := h hnf
+        refine ⟨hs.1, ?_⟩
+        intro x hx
+        cases hx with
+        | head => exact List.Mem.head _
+        | tail _ hmem => exact List.Mem.tail _ (hs.2 x hmem)
+      · exact h
+  | latchRo ok =>
+    simp only [stepOs, osSafeInv] at h ⊢
+    split
+    · intro hnf; rename_i hf; rw [hf] at hnf; cases hnf
+    · split
+      · intro hnf
+        have hs := h hnf
+        exact ⟨fun _ => rfl, hs.2⟩
+      · intro hnf; cases hnf
+  | trapRecover b sn rr lt =>
+    simp only [stepOs, rehydrateKernel, osSafeInv]
+    split
+    · intro _; exact ⟨fun hr => hr, fun _ hx => hx⟩
+    · intro hnf; cases hnf
+  | operatorReboot b sn rr lt =>
+    simp only [stepOs, rehydrateKernel, osSafeInv]
+    split
+    · intro _; exact ⟨fun hr => hr, fun _ hx => hx⟩
+    · intro hnf; cases hnf
+
+theorem os_nonfaulted_enforces_revocations (framedRo : Bool) (es : List OsEvent) :
+    osSafeInv (runOsTrace (initOsHost framedRo) es) := by
+  have hinit : osSafeInv (initOsHost framedRo) := by
+    simp only [osSafeInv, initOsHost]
+    intro _
+    exact ⟨fun hr => hr, fun _ hx => hx⟩
+  suffices ∀ (xs : List OsEvent) (s : OsHostState), osSafeInv s → osSafeInv (runOsTrace s xs) from
+    this es (initOsHost framedRo) hinit
+  intro xs
+  induction xs with
+  | nil => intro s hs; exact hs
+  | cons e rest ih =>
+    intro s hs
+    exact ih (stepOs s e) (os_safe_inv_step s e hs)
+
+theorem os_failed_recovery_halts_fail_closed (s : OsHostState)
+    (bootOk snapOk reRevokeOk latchOk : Bool)
+    (hfail : bootOk = false ∨ snapOk = false ∨ reRevokeOk = false ∨ (s.framedRo = true ∧ latchOk = false)) :
+    (stepOs s (.trapRecover bootOk snapOk reRevokeOk latchOk)).faulted = true := by
+  simp only [stepOs, rehydrateKernel]
+  rcases hfail with hb | hsn | hrr | ⟨hfr, hlt⟩
+  · simp [hb]
+  · simp [hsn]
+  · simp [hrr]
+  · simp [hfr, hlt]
+
+theorem os_faulted_blocks_exec (s : OsHostState) (hf : s.faulted = true) :
+    (stepOs s .execOk).faulted = true := hf
+
+-- ===========================================================================
+-- Part 3: Wasm32 Linear-Memory Region & Buffer Disjointness Arithmetic
+-- ===========================================================================
+
+def WASM_U32_MAX    : Nat := 4294967295
+def WASM_MAX_RESIZE : Nat := 16777216
+
+def validRegion (memLen ptr len : Nat) : Prop :=
+  0 < ptr ∧ ptr + len ≤ WASM_U32_MAX ∧ ptr + len ≤ memLen
+
+def disjointRegions (p1 l1 p2 l2 : Nat) : Prop :=
+  p1 + l1 ≤ p2 ∨ p2 + l2 ≤ p1
+
+theorem wasm_region_no_wrap32 (memLen ptr len i : Nat)
+    (hv : validRegion memLen ptr len) (hi : i < len) :
+    0 < ptr + i ∧ ptr + i ≤ WASM_U32_MAX ∧ ptr + i < memLen := by
+  simp only [validRegion, WASM_U32_MAX] at hv ⊢
+  omega
+
+theorem wasm_disjoint_no_byte_alias (p1 l1 p2 l2 i j : Nat)
+    (hd : disjointRegions p1 l1 p2 l2) (hi : i < l1) (hj : j < l2) :
+    p1 + i ≠ p2 + j := by
+  simp only [disjointRegions] at hd
+  omega
+
+def nextResizeCap (cap needed : Nat) : Option Nat :=
+  if Nat.max (cap * 2) needed ≤ WASM_MAX_RESIZE then some (Nat.max (cap * 2) needed) else none
+
+theorem wasm_resize_cap_bounded (cap needed res : Nat)
+    (h : nextResizeCap cap needed = some res) :
+    res ≤ WASM_MAX_RESIZE ∧ needed ≤ res := by
+  simp only [nextResizeCap] at h
+  split at h
+  · rename_i hle
+    injection h with hr; subst hr
+    have hm : needed ≤ Nat.max (cap * 2) needed := Nat.le_max_right _ _
+    omega
+  · cases h
+
+end PlaygroundGuardProofs
+
+-- ===========================================================================
+-- Axiom Audit: every public theorem must depend ONLY on standard Lean Init
+-- ===========================================================================
+#print axioms PlaygroundGuardProofs.wh_guard_sound_rows
+#print axioms PlaygroundGuardProofs.wh_guard_sound_cols
+#print axioms PlaygroundGuardProofs.wh_guard_sound_joins
+#print axioms PlaygroundGuardProofs.wh_guard_sound_ctes
+#print axioms PlaygroundGuardProofs.wh_guard_all_windows_bounded
+#print axioms PlaygroundGuardProofs.wh_guard_join_no_cartesian
+#print axioms PlaygroundGuardProofs.os_framed_ro_sticky_step
+#print axioms PlaygroundGuardProofs.os_framed_ro_sticky_trace
+#print axioms PlaygroundGuardProofs.os_boot_id_monotone_step
+#print axioms PlaygroundGuardProofs.os_boot_id_monotone_trace
+#print axioms PlaygroundGuardProofs.os_safe_inv_step
+#print axioms PlaygroundGuardProofs.os_nonfaulted_enforces_revocations
+#print axioms PlaygroundGuardProofs.os_failed_recovery_halts_fail_closed
+#print axioms PlaygroundGuardProofs.os_faulted_blocks_exec
+#print axioms PlaygroundGuardProofs.wasm_region_no_wrap32
+#print axioms PlaygroundGuardProofs.wasm_disjoint_no_byte_alias
+#print axioms PlaygroundGuardProofs.wasm_resize_cap_bounded

@@ -211,7 +211,7 @@ const runMetrics = {
 
 let result = {
   schema_version: 1,
-  opt_level: "-O1 --wasm-strip --wasm-min-pages 16",
+  opt_level: "-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: --wasm-compact --wasm-stack-size 512; workers: --wasm-stack-size 256)",
   bundle_sizes: {
     wasm_modules: modules,
     wasm_total_raw_bytes: totalWasmRaw,

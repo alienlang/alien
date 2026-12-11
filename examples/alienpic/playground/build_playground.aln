@@ -264,7 +264,7 @@
          (alien-run (cat root "/build/alien-run"))
          (_ (need (and (sh/file-p alien-bin) (sh/file-p alien-run))
               "build/alien and build/alien-run must exist (run make build/alien build/alien-run; no stale PATH fallback)"))
-         (play-js (list "playground_wasm_rt.mjs" "playground_packs.mjs"
+         (play-js (list "playground_wasm_rt.mjs" "playground_share.mjs" "playground_packs.mjs"
                         "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
                         "playground_wh_client.mjs" "playground_engine.mjs"
                         "playground_editor.mjs"
@@ -292,39 +292,45 @@
     ;; 1. Build audited Dev alien_touch_vm_dev.wasm (exports am_wasm_hot_reload)
     (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
-    ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm)
+    ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/touch_compiler_wasm.aln")
                    "--out-obj" (cat out-dir "/alien_touch_compiler.wasm")))
-    ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm)
+    ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/backend_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_backend.wasm")))
-    ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm)
+    ;; 4. Build browser AlienDW Warehouse engine (alienpic_warehouse.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/warehouse_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_warehouse.wasm")))
-    ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm)
+    ;; 5. Build browser Alien-ML RecSys engine (alienpic_ml.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/ml_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_ml.wasm")))
-    ;; 6. Build browser Alien-ML KV-cached Mini-GPT engine (alienpic_llm.wasm)
+    ;; 6. Build browser Alien-ML KV-cached Mini-GPT engine (alienpic_llm.wasm -- lazy compute worker: full-speed SIMD + 256 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "256"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat play-dir "/llm_wasm.aln")
                    "--out-obj" (cat out-dir "/alienpic_llm.wasm")))
-    ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm from examples/alien_os/os_wasm_live.aln)
+    ;; 6b. Build stateful AlienOS microkernel binary (alien_os.wasm -- eager cold-boot: --wasm-compact + 512 KiB stack)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--lib" "--no-macro-cache" "-O1"
-                   "--wasm-strip" "--wasm-min-pages" "16"
+                   "--verify-ir" "--warn=non-exhaustive"
+                   "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-stack-size" "512"
                    "--lib-dir" (cat root "/lib")
                    "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                    "--out-obj" (cat out-dir "/alien_os.wasm")))

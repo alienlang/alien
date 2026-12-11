@@ -626,3 +626,16 @@ body { display: flex; flex-direction: column; }
   .pg-os-insp-col { min-height: 280px; }
   .pg-os-insp-body { overflow-x: auto; }
 }
+
+.pg-btn:focus-visible,
+.pg-tab:focus-visible,
+.pg-subtab:focus-visible,
+.pg-os-btn:focus-visible,
+.pg-ws-mode-btn:focus-visible,
+.pg-select:focus-visible,
+.pg-input-sm:focus-visible,
+.pg-ai-input:focus-visible,
+.pg-os-term-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
