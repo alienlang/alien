@@ -596,7 +596,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Files:** 11
   - **Public Theorems:** 616
   - **Total Theorems:** 631
-  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, Appendix C pin certificate, plus stateful `lib/os_boot_sm.aln` extraction and 68 public universal/multi-step inductive theorems across `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15); see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md))
+  - **Make Target / Notes:** `make verify-alienboot` (also run by `make verify`; `B0..B22`, 161 Appendix D witnesses and 10 supplementary witnesses, Appendix C pin certificate, stateful v1 `lib/os_boot_sm.aln` extraction with 68 public theorems across `OsBootCtlSafety` (19), `OsBootCommitSafety` (17), `OsKeystoreSafety` (17), and `OsInitSafety` (15), plus post-v1 `lib/os_boot_m5_sm.aln` extraction with 47 public universal/multi-step inductive & boxed-agreement theorems in `OsBootM5Safety` covering `AOSHF-AGG1`, Display Lock Fence, `T-RESERVE`/`AOSPR1`/2-phase uninstall, and `AOSPV2` rollover; see [AlienOS Boot, Packages & Keystore](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md) and [Post-v1 Amendments](ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md))
 - **AlienOS HW-HAL Proven Device Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
   - **Files:** 4

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-pkg.aln -- AlienOS boot-pkg release tool: anchors, build, sign, verify, inspect, release
+;;; tools/scripts/alien-pkg.aln -- AlienOS boot-pkg tool: anchors, build, sign, verify, inspect, release, install-verify, rotate-pub, ota-stage, board-qual
 ;;;
 ;;; Usage (exit 0 ok, 1 a refused or failed artifact, 2 usage error):
 ;;;   alien-pkg.aln anchors --epoch N --device-class N --thr P,R,S,V --pin HEX --key KEY:ROLE ... --out FILE
@@ -11,6 +11,12 @@
 ;;;   alien-pkg.aln inspect FILE [--partition-size N]    AOST1, AOSU1, AOSA1, AOSI1, a slot image or a system bundle
 ;;;   alien-pkg.aln release --spec FILE --out FILE [--history FILE] [--first-release] [--history-out FILE]
 ;;;                         [--lineage HEX] [--strict-runtime]
+;;;   alien-pkg.aln install-verify --aosa FILE --store-sig FILE --anchors FILE [--pub-sig FILE --pub-key KEY ... --pub-thr N]
+;;;                                ([--entry FILE ...] [--resource FILE ...] | --manifest-only)
+;;;   alien-pkg.aln rotate-pub --app-id ID --rot-seq N --device-class N --lineage HEX --old-key KEY ... --old-thr N --new-key KEY ... --new-thr N --store-key KEY ... --out PREFIX
+;;;   alien-pkg.aln ota-stage --ota FILE --anchors FILE --device-class N --tier N --stage1-version N --svn-floor N --rec-floor N --max-svn N --run-seq N --run-svn N --run-schema N --aosh1 HEX [--retained-rec-svn N]
+;;;                           (offline preflight: sets net_prereqs_ok=1 and binds --device-class to AOST1)
+;;;   alien-pkg.aln board-qual --spec FILE              full 25-field Section 11.1 BoardQualReport evaluation
 ;;;
 ;;; KEY is demo:1..8 (public test seeds sha256("AOST1-DEMO-ED25519-k") and sha256("AOST1-DEMO-MLDSA65-k"), never for
 ;;; devices; 1..4 are the Appendix C anchors of docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md, 5..8 a second set; the
@@ -53,6 +59,8 @@
 (import os_boot_blob :as bb)
 (import os_boot_sig :as sg)
 (import os_boot_policy :as bp)
+(import os_pkg_install :as pi)
+(import os_boot_ops_v2 :as ops2)
 
 ;; ---------------------------------------------------------------------------
 ;; Arguments, files and specs
@@ -62,7 +70,9 @@
 (def- value-opts () -> (list str)
   (list "--spec" "--out" "--history" "--history-out" "--lineage" "--slot" "--anchors" "--partition-size" "--tier"
         "--stage1-version" "--floor" "--svn-bound" "--max-epoch" "--kind" "--doc" "--key" "--epoch" "--device-class" "--thr"
-        "--pin"))
+        "--pin" "--aosa" "--store-sig" "--pub-sig" "--pub-key" "--pub-thr" "--entry" "--resource" "--app-id" "--rot-seq"
+        "--old-key" "--old-thr" "--new-key" "--new-thr" "--store-key" "--ota" "--svn-floor" "--rec-floor"
+        "--max-svn" "--run-seq" "--run-svn" "--run-schema" "--aosh1" "--retained-rec-svn"))
 
 ;; The value of the first occurrence of value option flag in args, or nil (values are consumed in order, so a value
 ;; that spells an option name is never taken for one).
@@ -250,7 +260,7 @@
 
 ;; Print usage and return 2.
 (def- usage () -> i64 !io
-  (progn (print-err "usage: alien-pkg.aln anchors|build|sign|verify|inspect|release ... (see the file header)") 2))
+  (progn (print-err "usage: alien-pkg.aln anchors|build|sign|verify|inspect|release|install-verify|rotate-pub|ota-stage|board-qual ... (see header)") 2))
 
 ;; ---------------------------------------------------------------------------
 ;; Signing keys
@@ -406,9 +416,12 @@
          (keys (if (fx> nk 16) nil (load-keys (arg-all args "--key" nil) nil))) (raw (if (null doc) nil (read-capped doc 65536))))
     (cond
       ((fx> nk 16) (fail "more than 16 --key arguments (checked before any key is loaded)"))
-      ((or (null doc) (null out) (null keys) (fx< (sg/bpk-sig-kind-role kind) 1)) (usage))
+      ((or (null doc) (null out) (null keys)
+           (and (fx< (sg/bpk-sig-kind-role kind) 1)
+                (not (or (fx= kind (pi/PKG-KIND-APP-STORE)) (fx= kind (pi/PKG-KIND-APP-PUB)) (fx= kind (pi/PKG-KIND-PUB-ROT))))))
+       (usage))
       ((null raw) (fail "no such document, or it exceeds the 65,536-byte cap of signed documents"))
-      ((fx= (len raw) 0) (fail "the document is empty (every signed document is a non-empty AOST1, AOSU1 or AOSTR1)"))
+      ((fx= (len raw) 0) (fail "the document is empty (every signed document is a non-empty AOST1, AOSU1, AOSTR1, AOSA1 or AOSPR1)"))
       ((fx> (len keys) 16) (fail "a SigBlock holds at most 16 entries"))
       ((not (distinct-keys-p keys)) (fail "the same key is given twice"))
       ((not (out-free-p out (cons doc (file-refs (arg-all args "--key" nil) nil)))) (fail "--out names the document or a key file"))
@@ -1635,33 +1648,407 @@
     (t (nonblank (cdr ls) (cons (s/trim (car ls)) acc)))))
 
 ;; ---------------------------------------------------------------------------
+;; Post-v1 CLI subcommands: install-verify, rotate-pub, ota-stage, board-qual
+;; ---------------------------------------------------------------------------
+
+;; Convert CLI Key structs into TrustKey entries tagged with role.
+(def- keys-to-trust ((ks (list Key)) (role i64) (acc (list bc/TrustKey))) -> (list bc/TrustKey)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (keys-to-trust (cdr ks) role (cons (bc/make-trustkey (key-id k) role (key-ed-pk k) (key-ml-pk k)) acc)))))
+
+;; True when any key in ks shares a key_id, Ed25519 pk, or ML-DSA-65 pk with k.
+(def- comp-key-in-p ((k Key) (ks (list Key))) -> bool
+  (and (not (null ks))
+       (let ((x (car ks)))
+         (or (equal (key-id k) (key-id x))
+             (equal (key-ed-pk k) (key-ed-pk x))
+             (equal (key-ml-pk k) (key-ml-pk x))
+             (comp-key-in-p k (cdr ks))))))
+
+;; True when no two keys in ks share a key_id, Ed25519 pk, or ML-DSA-65 pk (matches AOST1 duplicate-component rule).
+(def- distinct-comp-keys-p ((ks (list Key))) -> bool
+  (or (null ks) (and (not (comp-key-in-p (car ks) (cdr ks))) (distinct-comp-keys-p (cdr ks)))))
+
+;; True when no key in xs shares a key_id, Ed25519 pk, or ML-DSA-65 pk with any key in ys.
+(def- key-sets-disjoint-p ((xs (list Key)) (ys (list Key))) -> bool
+  (or (null xs) (and (not (comp-key-in-p (car xs) ys)) (key-sets-disjoint-p (cdr xs) ys))))
+
+;; True when v is within unsigned 32-bit range [0, 4294967295].
+(def- u32-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
+
+;; True when v is within the 52-bit release_seq range [0, 4503599627370495].
+(def- seq52-ok-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4503599627370495)))
+
+;; True when path p already exists (any entry type, including dangling or looping symlinks) via no-follow sys-lstat,
+;; failing closed (t) on probe errors.
+(def- path-occupied-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (xa-try (lambda () (sys-lstat p)))))
+    (or (not (eq (at st 0) 'ok)) (not (null (at st 1))))))
+
+;; Non-recursive unlink of a single regular file created by this invocation (never uses -r, never follows symlinks).
+;; Uses no-follow sys-lstat before and after removal and converts any probe/exec error to 1 so rollback always continues.
+(def- unlink-created-file ((p str)) -> i64 (!fs-ro !exec !try)
+  (let ((r (xa-try
+             (lambda ()
+               (let ((st (sys-lstat p)))
+                 (cond
+                   ((null st) 0)
+                   ((not (fx= (fxand (at st 2) 61440) 32768)) 1)
+                   ((and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" p) "") 0) 0) (null (sys-lstat p))) 0)
+                   (t 1)))))))
+    (if (eq (at r 0) 'ok) (at r 1) 1)))
+
+;; Non-recursive exact-destination no-clobber link (`ln -T`: treats dst strictly as a normal file like link(2),
+;; returning EEXIST on any pre-existing file, directory, or symlink-to-directory rather than linking into a directory).
+(def- link-noclobber-p ((src str) (dst str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "ln" "-T" "--" src dst) "") 0) 0))
+
+;; Cleanup staged temp files inside our exclusive lock directory and remove the empty lock directory (never uses -r).
+(def- cleanup-rot-lock ((lck str) (s1 str) (s2 str) (s3 str) (s4 str)) -> i64 (!fs-ro !exec !try)
+  (progn
+    (unlink-created-file s1) (unlink-created-file s2) (unlink-created-file s3) (unlink-created-file s4)
+    (at (sh/exec-cmd (list "rmdir" "--" lck) "") 0)))
+
+;; Verify every manifest AppEntry payload against its positional --entry file (exact byte size and BlobRef CID).
+(def- verify-entry-files-p ((es (list bc/AppEntry)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
+  (cond
+    ((and (null es) (null paths)) t)
+    ((or (null es) (null paths)) nil)
+    (t (let* ((e (car es)) (raw (read-capped (car paths) 67108864)))
+         (and (not (null raw)) (fx= (len raw) (bc/appentry-size e))
+              (res/ok-p (bb/bpk-blob-check raw (bc/appentry-cid e) csz))
+              (verify-entry-files-p (cdr es) (cdr paths) csz))))))
+
+;; Verify every manifest AppResource payload against its positional --resource file (exact byte size and BlobRef CID).
+(def- verify-resource-files-p ((rs (list bc/AppResource)) (paths (list str)) (csz i64)) -> bool (!fs-ro !try !fs)
+  (cond
+    ((and (null rs) (null paths)) t)
+    ((or (null rs) (null paths)) nil)
+    (t (let* ((r (car rs)) (raw (read-capped (car paths) 67108864)))
+         (and (not (null raw)) (fx= (len raw) (bc/appresource-size r))
+              (res/ok-p (bb/bpk-blob-check raw (bc/appresource-cid r) csz))
+              (verify-resource-files-p (cdr rs) (cdr paths) csz))))))
+
+;; `install-verify`: P2 auth-before-parse verification of a dynamic .aosa (kind=4 STORE across full <=32-anchor AOST1,
+;; manifest-driven kind=5 PUB, static post-v1 manifest checks, and explicit payload scope: full entries+resources or --manifest-only).
+(def- cmd-install-verify ((args (list str))) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((aosa-f (arg args "--aosa")) (ssig-f (arg args "--store-sig")) (anc-f (arg args "--anchors"))
+         (psig-f (arg args "--pub-sig")) (pk-refs (arg-all args "--pub-key" nil)) (pthr-s (arg args "--pub-thr"))
+         (want-pub (or (not (null psig-f)) (not (null pk-refs)) (not (null pthr-s))))
+         (pthr (int-tok (or pthr-s "0")))
+         (ent-fs (arg-all args "--entry" nil)) (res-fs (arg-all args "--resource" nil))
+         (man-only (flag-p args "--manifest-only")))
+    (cond
+      ((or (null aosa-f) (null ssig-f) (null anc-f)) (usage))
+      ((and want-pub (or (null psig-f) (null pk-refs) (null pthr-s) (fx< pthr 1) (fx> pthr 8) (fx> pthr (len pk-refs)))) (usage))
+      ((and want-pub (fx> (len pk-refs) 16)) (fail "more than 16 --pub-key arguments (checked before loading)"))
+      ((and man-only (or (not (null ent-fs)) (not (null res-fs)))) (usage))
+      (t (let* ((aosa-w (read-capped aosa-f 65536))
+                (ssig-w (read-capped ssig-f 54481))
+                (anc-w (read-capped anc-f 64000)))
+           (if (or (null aosa-w) (null ssig-w) (null anc-w))
+               (fail "cannot read --aosa, --store-sig, or --anchors within framing cap")
+             (let ((da (bc/bpk-aost1-decode anc-w)))
+               (if (res/err-p da) (fail (cat "AOST1 decode failed: " (res/err-err da)))
+                 (let* ((anc (res/ok-val da))
+                        (sk-r (sg/bpk-sig-prepare anc))
+                        (a-dig (sha256 aosa-w))
+                        (sv (if (res/ok-p sk-r)
+                                (sg/bpk-sig-count-store-doc (res/ok-val sk-r) aosa-w ssig-w)
+                              (res/Err "prep")))
+                        (thr-s (bc/trustanchorset-thr-store anc)))
+                   (cond
+                     ((or (res/err-p sk-r) (res/err-p sv) (fx< thr-s 1) (fx< (res/ok-val sv) thr-s))
+                      (fail "AOSA1 STORE (kind=4) signature failed AOST1 threshold"))
+                     (t (let ((dm (bc/bpk-aosa1-decode aosa-w)))
+                          (if (res/err-p dm) (fail (cat "AOSA1 decode failed: " (res/err-err dm)))
+                            (let* ((am (res/ok-val dm))
+                                   (spol (bc/appmanifest-sig-policy am))
+                                   (tc (bc/appmanifest-trust-class am))
+                                   (need-pub (fx= (fxand spol 2) 2))
+                                   (pkid (bc/appmanifest-publisher-key-id am))
+                                   (csz (bc/appmanifest-chunk-size am)))
+                              (cond
+                                ((not (or (fx= spol 1) (fx= spol 3)))
+                                 (fail "dynamic AOSA1 requires sig_policy 1 (STORE) or 3 (STORE|PUB)"))
+                                ((not (or (fx= tc 2) (fx= tc 8)))
+                                 (fail "dynamic AOSA1 requires trust_class 2 (VENDOR) or 8 (THIRD_PARTY)"))
+                                ((or (fx< (bc/appmanifest-app-svn am) 1) (fx< (bc/appmanifest-min-os-svn am) 1)
+                                     (null (bc/appmanifest-entries am)))
+                                 (fail "dynamic AOSA1 requires positive app_svn/min_os_svn and at least one entry"))
+                                ((or (not (null (bc/appmanifest-ipc am)))
+                                     (not (null (bc/appmanifest-ks am)))
+                                     (not (null (bc/appmanifest-ui am))))
+                                 (fail "dynamic AOSA1 forbids ipc, ks, and ui manifest requests (ERR_POLICY)"))
+                                ((and need-pub (not want-pub))
+                                 (fail "AOSA1 sig_policy=3 requires PUBLISHER (kind=5) --pub-sig, --pub-key, and --pub-thr"))
+                                ((and (not need-pub) want-pub)
+                                 (fail "AOSA1 sig_policy=1 (STORE-only) forbids --pub-sig/--pub-key/--pub-thr"))
+                                ((and (not need-pub) (not (bc/bpk-zero32-p pkid)))
+                                 (fail "AOSA1 sig_policy=1 (STORE-only) requires zero publisher_key_id"))
+                                (t (let* ((psig-w (if (or (not need-pub) (null psig-f)) "" (read-capped psig-f 54481)))
+                                          (pks (if need-pub (load-keys pk-refs nil) nil))
+                                          (ptks (if (null pks) nil (keys-to-trust pks (pi/PKG-ROLE-PUBLISHER) nil)))
+                                          (pp-r (if need-pub (pi/pkg-sig-prepare-list ptks) (res/Ok nil)))
+                                          (pin-r (if need-pub (pi/pkg-pub-set-digest pthr ptks) (res/Ok pkid)))
+                                          (pv (if (and need-pub (res/ok-p pp-r) (not (null psig-w)))
+                                                  (pi/pkg-sig-verify-stmt-keys (res/ok-val pp-r) (pi/PKG-ROLE-PUBLISHER)
+                                                                               (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a-dig) psig-w)
+                                                (res/Ok 0))))
+                                     (cond
+                                       ((and need-pub (or (null psig-w) (null pks) (not (distinct-comp-keys-p pks))
+                                                          (res/err-p pp-r) (res/err-p pin-r)
+                                                          (res/err-p pv) (fx< (res/ok-val pv) pthr)
+                                                          (not (equal (res/ok-val pin-r) pkid))))
+                                        (fail "AOSA1 PUBLISHER (kind=5) signature, distinct-key check, or pub_set_digest failed"))
+                                       ((and (not man-only)
+                                             (not (verify-entry-files-p (bc/appmanifest-entries am) ent-fs csz)))
+                                        (fail "entry payload count, size, or BlobRef CID verification failed (pass --entry per entry or --manifest-only)"))
+                                       ((and (not man-only)
+                                             (not (verify-resource-files-p (bc/appmanifest-resources am) res-fs csz)))
+                                        (fail "resource payload count, size, or BlobRef CID verification failed (pass --resource per resource or --manifest-only)"))
+                                       (t (progn
+                                            (print (cat "install-verify OK scope=" (if man-only "manifest-only" "full")
+                                                        " sig_policy=" (str spol)
+                                                        " app_id=" (bc/appmanifest-app-id am)
+                                                        " svn=" (str (bc/appmanifest-app-svn am))
+                                                        " aosa1_dig=" (bc/bpk-hex a-dig)))
+                                            0))))))))))))))))))))
+
+;; Roll back a list of paths created by this invocation, checking each unlink's actual exit status.
+(def- rot-rollback-msg ((failed-dst str) (created (list str)) (ok-cnt i64) (fail-cnt i64)) -> str (!fs-ro !exec !try)
+  (cond
+    ((null created)
+     (if (fx= fail-cnt 0)
+         (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; rolled back "
+              (str ok-cnt) " created file(s))")
+       (cat "cannot publish AOSPR1 output files (ln -T failed on " failed-dst "; INCOMPLETE rollback: removed "
+            (str ok-cnt) ", failed " (str fail-cnt) ")")))
+    ((fx= (unlink-created-file (car created)) 0)
+     (rot-rollback-msg failed-dst (cdr created) (fx+ ok-cnt 1) fail-cnt))
+    (t (rot-rollback-msg failed-dst (cdr created) ok-cnt (fx+ fail-cnt 1)))))
+
+;; Publish the 4 rotation bundle files under an exclusive kernel-atomic mkdir lock (<out>.lck), staging inside
+;; the lock directory and publishing each exact destination with no-clobber `ln -T` (EEXIST on any pre-existing
+;; file, directory, or symlink-to-directory). Returns "" on success or a step-specific diagnostic on failure after
+;; non-recursive checked rollback of ONLY destinations whose `ln -T` succeeded in this invocation and rmdir of <out>.lck.
+(def- write-rot-bundle ((lck str) (p1 str) (b1 str) (p2 str) (b2 str) (p3 str) (b3 str) (p4 str) (b4 str)) -> str (!fs !fs-ro !exec !try)
+  (if (not (fx= (at (sh/exec-cmd (list "mkdir" "--" lck) "") 0) 0))
+      "cannot publish AOSPR1 output files (exclusive lock mkdir failed)"
+    (let* ((s1 (sh/path-join lck "1")) (s2 (sh/path-join lck "2"))
+           (s3 (sh/path-join lck "3")) (s4 (sh/path-join lck "4"))
+           (staged (and (sh/write-atomic s1 b1 nil) (sh/write-atomic s2 b2 nil)
+                        (sh/write-atomic s3 b3 nil) (sh/write-atomic s4 b4 nil)))
+           (err (cond
+                  ((not staged) "cannot publish AOSPR1 output files (staging write failed)")
+                  ((not (link-noclobber-p s1 p1)) (rot-rollback-msg p1 nil 0 0))
+                  ((not (link-noclobber-p s2 p2)) (rot-rollback-msg p2 (list p1) 0 0))
+                  ((not (link-noclobber-p s3 p3)) (rot-rollback-msg p3 (list p2 p1) 0 0))
+                  ((not (link-noclobber-p s4 p4)) (rot-rollback-msg p4 (list p3 p2 p1) 0 0))
+                  (t ""))))
+      (progn (cleanup-rot-lock lck s1 s2 s3 s4) err))))
+
+;; `rotate-pub`: emit & self-verify tri-signed AOSPR1 publisher rotation bundle (<out>.aospr1 + .{old,new,store}.sig).
+(def- cmd-rotate-pub ((args (list str))) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((aid (arg args "--app-id")) (rseq (int-tok (or (arg args "--rot-seq") "")))
+         (dcls (int-tok (or (arg args "--device-class") ""))) (lin (digest-tok (or (arg args "--lineage") "")))
+         (ok-refs (arg-all args "--old-key" nil)) (othr (int-tok (or (arg args "--old-thr") "")))
+         (nk-refs (arg-all args "--new-key" nil)) (nthr (int-tok (or (arg args "--new-thr") "")))
+         (sk-refs (arg-all args "--store-key" nil)) (out (arg args "--out"))
+         (too-many (or (fx> (len ok-refs) 16) (fx> (len nk-refs) 16) (fx> (len sk-refs) 16)))
+         (all-in (file-refs (append ok-refs (append nk-refs sk-refs)) nil)))
+    (cond
+      (too-many (fail "more than 16 keys in --old-key, --new-key, or --store-key (checked before loading)"))
+      ((or (null aid) (null out) (equal out "") (s/ends-with out "/")
+           (fx< rseq 1) (not (seq52-ok-p rseq)) (fx< dcls 1) (not (u32-ok-p dcls))
+           (not (fx= (len lin) 32)) (bc/bpk-zero32-p lin)
+           (null ok-refs) (null nk-refs) (null sk-refs)
+           (fx< othr 1) (fx> othr 8) (fx> othr (len ok-refs))
+           (fx< nthr 1) (fx> nthr 8) (fx> nthr (len nk-refs))) (usage))
+      (t (let* ((p1 (cat out ".aospr1")) (p2 (cat out ".old.sig"))
+                (p3 (cat out ".new.sig")) (p4 (cat out ".store.sig"))
+                (lck (cat out ".lck")))
+           (cond
+             ((and (not (null all-in))
+                   (not (and (out-free-p p1 all-in) (out-free-p p2 all-in) (out-free-p p3 all-in)
+                             (out-free-p p4 all-in) (out-free-p lck all-in))))
+              (fail "--out collides with an input key file"))
+             ((or (path-occupied-p p1) (path-occupied-p p2) (path-occupied-p p3) (path-occupied-p p4))
+              (fail "one or more AOSPR1 output paths already exist (refusing to overwrite or delete pre-existing paths)"))
+             (t (let* ((oks (load-keys ok-refs nil)) (nks (load-keys nk-refs nil)) (sks (load-keys sk-refs nil)))
+                  (cond
+                    ((or (null oks) (null nks) (null sks)) (fail "cannot load one or more key files"))
+                    ((or (not (distinct-comp-keys-p oks)) (not (distinct-comp-keys-p nks)) (not (distinct-comp-keys-p sks)))
+                     (fail "duplicate key or component public key in --old-key, --new-key, or --store-key"))
+                    ((or (not (key-sets-disjoint-p sks oks)) (not (key-sets-disjoint-p sks nks)))
+                     (fail "STORE key or component public key cannot be reused in --old-key or --new-key publisher sets"))
+                    (t (let* ((otks (keys-to-trust oks (pi/PKG-ROLE-PUBLISHER) nil))
+                              (ntks (keys-to-trust nks (pi/PKG-ROLE-PUBLISHER) nil))
+                              (stks (keys-to-trust sks (pi/PKG-ROLE-STORE) nil))
+                              (opin (pi/pkg-pub-set-digest othr otks))
+                              (npin (pi/pkg-pub-set-digest nthr ntks))
+                              (sprep (pi/pkg-sig-prepare-list stks)))
+                         (cond
+                           ((or (res/err-p opin) (res/err-p npin) (res/err-p sprep))
+                            (fail "failed to build canonical pub_set_digest or prepare store keys"))
+                           ((equal (res/ok-val opin) (res/ok-val npin))
+                            (fail "identity publisher rotation refused (old and new pub_set_digest are identical)"))
+                           (t (let ((rw-r (pi/pkg-aospr1-encode (pi/make-pubrotationcert aid rseq dcls lin (res/ok-val opin) (res/ok-val npin)))))
+                                (if (res/err-p rw-r) (fail (cat "AOSPR1 encode failed: " (res/err-err rw-r)))
+                                  (let* ((rw (res/ok-val rw-r))
+                                         (osig (sign-doc oks (pi/PKG-KIND-PUB-ROT) rw))
+                                         (nsig (sign-doc nks (pi/PKG-KIND-PUB-ROT) rw))
+                                         (ssig (sign-doc sks (pi/PKG-KIND-PUB-ROT) rw))
+                                         (vr (pi/pkg-verify-pub-rotation (res/ok-val sprep) (len sks) dcls lin aid (res/ok-val opin)
+                                                                         (fx- rseq 1) otks othr ntks nthr rw osig nsig ssig)))
+                                    (cond
+                                      ((res/err-p vr) (fail (cat "AOSPR1 self-verify failed: " (res/err-err vr))))
+                                      (t (let ((werr (write-rot-bundle lck p1 rw p2 osig p3 nsig p4 ssig)))
+                                           (if (not (equal werr ""))
+                                               (fail werr)
+                                             (progn (print (cat "rotate-pub OK app_id=" aid " rot_seq=" (str rseq)
+                                                                " new_pin=" (bc/bpk-hex (res/ok-val npin)))) 0)))))))))))))))))))))
+
+;; `ota-stage`: offline preflight validator for an AOSUPD1 container via ops-ota-stage-aosupd1 (F1 <= 64 MiB).
+;; Sets net_prereqs_ok=true (host preflight; runtime AlienNet certification is checked on-device) and binds --device-class to AOST1.
+(def- cmd-ota-stage ((args (list str))) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((ota-f (arg args "--ota")) (anc-f (arg args "--anchors"))
+         (dcls (int-tok (or (arg args "--device-class") ""))) (tier (int-tok (or (arg args "--tier") "")))
+         (s1v (int-tok (or (arg args "--stage1-version") ""))) (sf (int-tok (or (arg args "--svn-floor") "")))
+         (rf (int-tok (or (arg args "--rec-floor") ""))) (msvn (int-tok (or (arg args "--max-svn") "")))
+         (rseq (int-tok (or (arg args "--run-seq") ""))) (rsvn (int-tok (or (arg args "--run-svn") "")))
+         (rscm (int-tok (or (arg args "--run-schema") ""))) (aosh1 (digest-tok (or (arg args "--aosh1") "")))
+         (rrec (int-tok (or (arg args "--retained-rec-svn") "0"))))
+    (cond
+      ((or (null ota-f) (null anc-f)
+           (fx< dcls 1) (not (u32-ok-p dcls)) (fx< tier 0) (fx> tier 31)
+           (not (u32-ok-p s1v)) (not (u32-ok-p sf)) (not (u32-ok-p rf))
+           (fx< msvn 1) (not (u32-ok-p msvn)) (not (seq52-ok-p rseq)) (not (u32-ok-p rsvn))
+           (not (u32-ok-p rscm)) (not (u32-ok-p rrec)) (not (fx= (len aosh1) 32))) (usage))
+      (t (let* ((ota-w (read-capped ota-f 67108864))
+                (anc-w (read-capped anc-f 64000)))
+           (if (or (null ota-w) (null anc-w))
+               (fail "cannot read --ota (<=64 MiB) or --anchors")
+             (let ((da (bc/bpk-aost1-decode anc-w)))
+               (if (res/err-p da) (fail (cat "AOST1 decode failed: " (res/err-err da)))
+                 (let* ((anc (res/ok-val da)) (pk (sg/bpk-sig-prepare anc)))
+                   (cond
+                     ((not (fx= dcls (bc/trustanchorset-device-class anc)))
+                      (fail "OTA --device-class does not match AOST1 trust anchor device_class"))
+                     ((res/err-p pk) (fail (cat "AOST1 prepare failed: " (res/err-err pk))))
+                     (t (let* ((req (ops2/make-otafetchreq t dcls tier s1v (bc/trustanchorset-trust-epoch anc)
+                                                           sf rf msvn rseq rsvn rscm aosh1 ota-w rrec))
+                               (st (ops2/ops-ota-stage-aosupd1 (res/ok-val pk) (bc/trustanchorset-thr-release anc)
+                                                               (res/ok-val pk) (bc/trustanchorset-thr-recovery anc) req)))
+                          (if (res/err-p st) (fail (res/err-err st))
+                            (let ((su (res/ok-val st)))
+                              (print (cat "ota-stage OK rel_seq=" (str (ops2/otastagedupdate-rel-seq su))
+                                          " rel_svn=" (str (ops2/otastagedupdate-rel-svn su))
+                                          " aosu1_dig=" (bc/bpk-hex (ops2/otastagedupdate-aosu1-dig su))))
+                              0))))))))))))))
+
+;; All 25 required keys of a `board-qual --spec <file>` report (zero aliased or hardcoded fields).
+(def- bq-spec-keys () -> (list str)
+  (list "board_id" "fw_ver" "s1_ver" "tpm_profile" "qual_mode"
+        "worst_case_boot_ms" "wdt_budget_ms" "hw_wdt_max_ms" "progress_to_confirm_ok"
+        "s1_peak_mem_bytes" "payload_bytes" "board_mem_bound"
+        "tpm_atomic_nv_ok" "nv_writes_per_boot" "max_boots" "unlock_install_nv_budget" "tpm_nv_endurance"
+        "all_resets_via_stage1" "secondary_cpu_reset_ok" "dma_reset_qualified"
+        "tcg_mor_locked" "s3_ph_disabled" "crb_retire_ok" "nor_readback_ok" "vb_enforced"))
+
+;; True when integer spec flag v is strictly 0 or 1.
+(def- bq-bool-ok-p ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
+
+;; Print each failing board qualification gate diagnostic to stderr.
+(def- bq-print-failures ((fs (list str))) -> i64 !io
+  (if (null fs) 0 (progn (print-err (cat "  - " (car fs))) (bq-print-failures (cdr fs)))))
+
+;; `board-qual`: evaluate full 25-field Section 11.1 BoardQualReport from `--spec <file>` (zero aliased/hardcoded fields).
+(def- cmd-board-qual ((args (list str))) -> i64 (!io !fs !fs-ro !try)
+  (let* ((sf (arg args "--spec"))
+         (raw (if (null sf) nil (read-capped sf 65536))))
+    (cond
+      ((null sf) (usage))
+      ((null raw) (fail "cannot read --spec within 65,536-byte cap"))
+      (t (let* ((sp (spec-of sf raw)) (bk (bad-key sp (bq-spec-keys) nil)) (ba-k (bad-arity sp)))
+           (cond
+             ((not (equal bk "")) (fail (cat "unknown or repeated board-qual spec key: " bk)))
+             ((not (equal ba-k "")) (fail (cat "bad token arity in board-qual spec key: " ba-k)))
+             (t (let* ((bid (stext sp "board_id")) (fwv (stext sp "fw_ver")) (s1v (sint sp "s1_ver"))
+                       (tpf (stext sp "tpm_profile")) (ms (stext sp "qual_mode"))
+                       (mode (cond ((equal ms "fixture") (ops2/QUAL-MODE-FIXTURE))
+                                   ((equal ms "physical") (ops2/QUAL-MODE-PHYSICAL-BOARD))
+                                   (t -1)))
+                       (wcb (sint sp "worst_case_boot_ms")) (wdt (sint sp "wdt_budget_ms")) (wmx (sint sp "hw_wdt_max_ms"))
+                       (ptc (sint sp "progress_to_confirm_ok"))
+                       (s1m (sint sp "s1_peak_mem_bytes")) (plb (sint sp "payload_bytes")) (bmb (sint sp "board_mem_bound"))
+                       (tan (sint sp "tpm_atomic_nv_ok")) (nwb (sint sp "nv_writes_per_boot")) (mbt (sint sp "max_boots"))
+                       (uib (sint sp "unlock_install_nv_budget")) (nve (sint sp "tpm_nv_endurance"))
+                       (ars (sint sp "all_resets_via_stage1")) (scr (sint sp "secondary_cpu_reset_ok"))
+                       (drq (sint sp "dma_reset_qualified")) (mor (sint sp "tcg_mor_locked"))
+                       (s3d (sint sp "s3_ph_disabled")) (crb (sint sp "crb_retire_ok"))
+                       (nor (sint sp "nor_readback_ok")) (vbe (sint sp "vb_enforced")))
+                  (if (or (equal bid "") (equal fwv "") (fx< s1v 1) (equal tpf "") (fx< mode 0)
+                          (fx< wcb 0) (fx< wdt 0) (fx< wmx 0) (not (bq-bool-ok-p ptc))
+                          (fx< s1m 0) (fx< plb 0) (fx< bmb 0)
+                          (not (bq-bool-ok-p tan)) (fx< nwb 0) (fx< mbt 0) (fx< uib 0) (fx< nve 0)
+                          (not (bq-bool-ok-p ars)) (not (bq-bool-ok-p scr)) (not (bq-bool-ok-p drq))
+                          (not (bq-bool-ok-p mor)) (not (bq-bool-ok-p s3d)) (not (bq-bool-ok-p crb))
+                          (not (bq-bool-ok-p nor)) (not (bq-bool-ok-p vbe)))
+                      (fail "missing or out-of-range field in board-qual --spec (all 25 fields required)")
+                    (let* ((rep (ops2/make-boardqualreport
+                                  bid fwv s1v tpf mode wcb wdt wmx (fx= ptc 1)
+                                  s1m plb bmb (fx= tan 1) nwb mbt uib nve
+                                  (fx= ars 1) (fx= scr 1) (fx= drq 1) (fx= mor 1)
+                                  (fx= s3d 1) (fx= crb 1) (fx= nor 1) (fx= vbe 1)))
+                           (ev (ops2/ops-board-qual-eval rep)))
+                      (print (cat "board-qual pass=" (if (ops2/boardqualeval-pass ev) "1" "0")
+                                  " certifiable=" (if (ops2/boardqualeval-certifiable ev) "1" "0")
+                                  " failures=" (str (len (ops2/boardqualeval-failures ev)))))
+                      (if (ops2/boardqualeval-pass ev) 0
+                        (progn (bq-print-failures (ops2/boardqualeval-failures ev)) 1))))))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
 
 ;; Dispatch the subcommand; an option the subcommand does not define, a value option without its value, a stray
-;; operand (inspect takes exactly one) or a repeated value option other than --key is a usage error.
+;; operand (inspect takes exactly one) or a repeated value option other than repeatable key/entry flags is a usage error.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv))) (cmd (if (null args) "" (car args))) (rest (if (null args) nil (cdr args))))
     (cond
       ((not (equal (bad-opt rest (cmd-values cmd) (cmd-switches cmd)) "")) (usage))
       ((and (not (equal cmd "inspect")) (not (null (operands rest nil)))) (usage))
-      ((repeated-opt-p rest (cmd-values cmd) nil) (usage))
+      ((repeated-opt-p rest (cmd-values cmd) (cmd-switches cmd) nil) (usage))
       ((equal cmd "anchors") (cmd-anchors rest))
       ((equal cmd "build") (cmd-build rest))
       ((equal cmd "sign") (cmd-sign rest))
       ((equal cmd "verify") (cmd-verify rest))
       ((equal cmd "inspect") (cmd-inspect rest))
       ((equal cmd "release") (cmd-release rest))
+      ((equal cmd "install-verify") (cmd-install-verify rest))
+      ((equal cmd "rotate-pub") (cmd-rotate-pub rest))
+      ((equal cmd "ota-stage") (cmd-ota-stage rest))
+      ((equal cmd "board-qual") (cmd-board-qual rest))
       (t (usage)))))
 
-;; True when a value option other than --key (the only repeatable one) appears twice.
-(def- repeated-opt-p ((args (list str)) (values (list str)) (seen (list str))) -> bool
+;; True when option o may legitimately appear multiple times on one command line.
+(def- repeatable-opt-p ((o str)) -> bool
+  (or (equal o "--key") (equal o "--pub-key") (equal o "--entry") (equal o "--resource")
+      (equal o "--old-key") (equal o "--new-key") (equal o "--store-key")))
+
+;; True when a non-repeatable value option or switch appears twice.
+(def- repeated-opt-p ((args (list str)) (values (list str)) (switches (list str)) (seen (list str))) -> bool
   (cond
     ((null args) nil)
     ((member (car args) values)
-     (or (and (member (car args) seen) (not (equal (car args) "--key")))
-         (repeated-opt-p (if (null (cdr args)) nil (cdr (cdr args))) values (cons (car args) seen))))
-    (t (repeated-opt-p (cdr args) values seen))))
+     (or (and (member (car args) seen) (not (repeatable-opt-p (car args))))
+         (repeated-opt-p (if (null (cdr args)) nil (cdr (cdr args))) values switches (cons (car args) seen))))
+    ((member (car args) switches)
+     (or (member (car args) seen)
+         (repeated-opt-p (cdr args) values switches (cons (car args) seen))))
+    (t (repeated-opt-p (cdr args) values switches seen))))
 
 ;; The value options each subcommand defines.
 (def- cmd-values ((cmd str)) -> (list str)
@@ -1673,6 +2060,13 @@
      (list "--slot" "--anchors" "--partition-size" "--tier" "--stage1-version" "--svn-bound" "--floor" "--max-epoch" "--lineage"))
     ((equal cmd "inspect") (list "--partition-size"))
     ((equal cmd "release") (list "--spec" "--out" "--history" "--history-out" "--lineage"))
+    ((equal cmd "install-verify") (list "--aosa" "--store-sig" "--anchors" "--pub-sig" "--pub-key" "--pub-thr" "--entry" "--resource"))
+    ((equal cmd "rotate-pub")
+     (list "--app-id" "--rot-seq" "--device-class" "--lineage" "--old-key" "--old-thr" "--new-key" "--new-thr" "--store-key" "--out"))
+    ((equal cmd "ota-stage")
+     (list "--ota" "--anchors" "--device-class" "--tier" "--stage1-version" "--svn-floor" "--rec-floor"
+           "--max-svn" "--run-seq" "--run-svn" "--run-schema" "--aosh1" "--retained-rec-svn"))
+    ((equal cmd "board-qual") (list "--spec"))
     (t nil)))
 
 ;; The switches (options without a value) each subcommand defines.
@@ -1680,5 +2074,6 @@
   (cond
     ((equal cmd "verify") (list "--recovery" "--no-trial" "--rotation" "--recovery-slots"))
     ((equal cmd "release") (list "--first-release" "--strict-runtime"))
+    ((equal cmd "install-verify") (list "--manifest-only"))
     (t nil)))
 
