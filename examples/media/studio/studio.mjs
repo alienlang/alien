@@ -690,7 +690,7 @@ export function decodeStudioSource(media, bytes, opts = {}) {
         decodeMs = performance.now() - tFallback;
         cropFallback = true;
         modeLabel = 'Full (ROI N/A)';
-        cropDetail = 'Region decode supports JPEG/PNG; showing full frame';
+        cropDetail = 'Region decode supports JPEG/PNG/WebP; showing full frame';
       } else {
         throw cropErr;
       }
