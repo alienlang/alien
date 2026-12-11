@@ -5304,10 +5304,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(sexp(al_sym("fl"), al_sym("i64"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"))),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{12}), int64_t{0}),
                   sexp(
-                    al_sym("let"),
+                    al_sym("and"),
+                    sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{12}), int64_t{0}),
+                    sexp(al_sym(">="), al_sym("coff"), int64_t{0}),
+                    sexp(al_sym("<"), al_sym("coff"), int64_t{4294967296LL})
+                  ),
+                  sexp(
+                    al_sym("let*"),
                     sexp(
+                      sexp(
+                        al_sym("coff_m"),
+                        al_sym("i64"),
+                        sexp(
+                          al_sym("if"),
+                          sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{8}), int64_t{0}),
+                          sexp(al_sym("or"), al_sym("coff"), int64_t{4294967296LL}),
+                          al_sym("coff")
+                        )
+                      ),
                       sexp(
                         al_sym("hd"),
                         al_sym("i64"),
@@ -5315,7 +5330,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                           al_sym("call"),
                           "rt_r5_fdct8x8_hw",
                           al_sym("wsp"),
-                          al_sym("coff"),
+                          al_sym("coff_m"),
                           al_sym("sp"),
                           al_sym("stride"),
                           al_sym("qp"),

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 47 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1507,15 +1507,330 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
+/// Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
+// local
+[[nodiscard]] AlVal xa_r4x_macc_st1_lane(auto acc, auto preg, auto cymm) {
+  const auto a0 = xa_asm(
+    xa_r4x_vxmm_mem(acc, nullptr, int64_t{2}, preg, int64_t{0}),
+    add_ri(preg, int64_t{16})
+  );
+  const auto a1 = xa_r4x_vex(
+    xa_r4x_vex(
+      xa_r4x_vex(
+        a0,
+        int64_t{2},
+        int64_t{0},
+        int64_t{1},
+        int64_t{0},
+        int64_t{49},
+        int64_t{3},
+        int64_t{2},
+        int64_t{-1}
+      ),
+      int64_t{2},
+      int64_t{0},
+      int64_t{1},
+      int64_t{3},
+      int64_t{64},
+      int64_t{3},
+      cymm,
+      int64_t{-1}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{254},
+    int64_t{0},
+    int64_t{3},
+    int64_t{-1}
+  );
+  return xa_r4x_vex(
+    xa_r4x_vex(
+      xa_r4x_vex(
+        xa_r4x_vex(
+          a1,
+          int64_t{1},
+          int64_t{0},
+          int64_t{0},
+          int64_t{4},
+          int64_t{115},
+          int64_t{3},
+          int64_t{2},
+          int64_t{8}
+        ),
+        int64_t{2},
+        int64_t{0},
+        int64_t{1},
+        int64_t{0},
+        int64_t{49},
+        int64_t{4},
+        int64_t{4},
+        int64_t{-1}
+      ),
+      int64_t{2},
+      int64_t{0},
+      int64_t{1},
+      int64_t{4},
+      int64_t{64},
+      int64_t{4},
+      cymm,
+      int64_t{-1}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{254},
+    int64_t{1},
+    int64_t{4},
+    int64_t{-1}
+  );
+}
+
+/// Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
+/// Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
+// local
+[[nodiscard]] AlVal xa_r4x_macc_avx_st1(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    mov_rm(int64_t{3}, int64_t{2}, int64_t{0}),
+    cmp_ri(int64_t{3}, int64_t{2}),
+    jcc("b", int64_t{34}),
+    cmp_ri(int64_t{3}, int64_t{4}),
+    jcc("a", int64_t{34}),
+    mov_rm(int64_t{0}, int64_t{2}, int64_t{48}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", int64_t{34}),
+    mov_rm(int64_t{0}, int64_t{2}, int64_t{56}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", int64_t{34}),
+    cmp_ri(int64_t{3}, int64_t{3}),
+    jcc("b", int64_t{35}),
+    mov_rm(int64_t{0}, int64_t{2}, int64_t{64}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", int64_t{34}),
+    cmp_ri(int64_t{3}, int64_t{4}),
+    jcc("b", int64_t{35}),
+    mov_rm(int64_t{0}, int64_t{2}, int64_t{72}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", int64_t{34}),
+    label(int64_t{35}),
+    mov_rm(int64_t{8}, int64_t{6}, int64_t{0}),
+    mov_rm(int64_t{9}, int64_t{6}, int64_t{8})
+  );
+  const auto a1 = xa_r4x_vex(
+    xa_r4x_vmovq_xr(
+      xa_asm(a0, mov_rm(int64_t{0}, int64_t{2}, int64_t{16})),
+      int64_t{11},
+      int64_t{0}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{88},
+    int64_t{11},
+    int64_t{11},
+    int64_t{-1}
+  );
+  const auto a2 = xa_r4x_vex(
+    xa_r4x_vmovq_xr(
+      xa_asm(a1, mov_rm(int64_t{0}, int64_t{2}, int64_t{24})),
+      int64_t{12},
+      int64_t{0}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{88},
+    int64_t{12},
+    int64_t{12},
+    int64_t{-1}
+  );
+  const auto a3 = xa_r4x_vex(
+    xa_r4x_vmovq_xr(
+      xa_asm(
+        a2,
+        cmp_ri(int64_t{3}, int64_t{3}),
+        jcc("b", int64_t{31}),
+        mov_rm(int64_t{10}, int64_t{6}, int64_t{16}),
+        mov_rm(int64_t{0}, int64_t{2}, int64_t{32})
+      ),
+      int64_t{13},
+      int64_t{0}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{88},
+    int64_t{13},
+    int64_t{13},
+    int64_t{-1}
+  );
+  const auto a4 = xa_r4x_vex(
+    xa_r4x_vmovq_xr(
+      xa_asm(
+        a3,
+        cmp_ri(int64_t{3}, int64_t{4}),
+        jcc("b", int64_t{31}),
+        mov_rm(int64_t{11}, int64_t{6}, int64_t{24}),
+        mov_rm(int64_t{0}, int64_t{2}, int64_t{40})
+      ),
+      int64_t{14},
+      int64_t{0}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{88},
+    int64_t{14},
+    int64_t{14},
+    int64_t{-1}
+  );
+  const auto a5 = xa_r4x_vex(
+    xa_r4x_vex(
+      xa_asm(a4, label(int64_t{31})),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{0},
+      int64_t{111},
+      int64_t{0},
+      int64_t{9},
+      int64_t{-1}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{0},
+    int64_t{111},
+    int64_t{1},
+    int64_t{9},
+    int64_t{-1}
+  );
+  const auto a6 = xa_r4x_macc_st1_lane(
+    xa_r4x_macc_st1_lane(a5, int64_t{8}, int64_t{11}),
+    int64_t{9},
+    int64_t{12}
+  );
+  const auto a7 = xa_r4x_macc_st1_lane(
+    xa_asm(a6, cmp_ri(int64_t{3}, int64_t{2}), jcc("e", int64_t{33})),
+    int64_t{10},
+    int64_t{13}
+  );
+  const auto a8 = xa_r4x_macc_st1_lane(
+    xa_asm(a7, cmp_ri(int64_t{3}, int64_t{3}), jcc("e", int64_t{33})),
+    int64_t{11},
+    int64_t{14}
+  );
+  const auto a9 = xa_r4x_vex(
+    xa_r4x_vex(
+      xa_r4x_vex(
+        xa_r4x_vex(
+          xa_r4x_vex(
+            xa_r4x_vex(
+              xa_asm(a8, label(int64_t{33})),
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{0},
+              int64_t{226},
+              int64_t{0},
+              int64_t{10},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{1},
+            int64_t{226},
+            int64_t{1},
+            int64_t{10},
+            int64_t{-1}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{0},
+          int64_t{107},
+          int64_t{0},
+          int64_t{1},
+          int64_t{-1}
+        ),
+        int64_t{3},
+        int64_t{1},
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{216}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{0},
+      int64_t{103},
+      int64_t{0},
+      int64_t{0},
+      int64_t{-1}
+    ),
+    int64_t{3},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{216}
+  );
+  return xa_asm(
+    xa_r4x_vxmm_mem(a9, true, int64_t{0}, int64_t{7}, int64_t{0}),
+    add_ri(int64_t{7}, int64_t{16}),
+    sub_ri(int64_t{1}, int64_t{16}),
+    jcc("ne", int64_t{31}),
+    vzeroupper(),
+    jmp(int64_t{29}),
+    label(int64_t{34})
+  );
+}
+
 /// Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-/// AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter.
+/// AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
 /// SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
 // local
 [[nodiscard]] AlVal xa_r4x_macc_avx_body(auto acc) {
+  const auto a3 = xa_r4x_vmovq_xr(
+    xa_asm(
+      xa_r4x_vex(
+        xa_r4x_vmovq_xr(
+          xa_asm(acc, mov_rm(int64_t{0}, int64_t{2}, int64_t{80})),
+          int64_t{9},
+          int64_t{0}
+        ),
+        int64_t{2},
+        int64_t{0},
+        int64_t{1},
+        int64_t{0},
+        int64_t{88},
+        int64_t{9},
+        int64_t{9},
+        int64_t{-1}
+      ),
+      mov_rm(int64_t{0}, int64_t{2}, int64_t{88})
+    ),
+    int64_t{10},
+    int64_t{0}
+  );
+  const auto as = xa_r4x_macc_avx_st1(a3);
   const auto a0 = xa_r4x_st32s(
     xa_r4x_st32s(
       xa_r4x_st32s(
-        acc,
+        as,
         int64_t{0},
         int64_t{0},
         sexp(int64_t{100925952}, int64_t{235670024}, int64_t{-2139062144}, int64_t{-2139062144})
@@ -1546,33 +1861,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{4},
     int64_t{32}
   );
-  const auto a3 = xa_r4x_vmovq_xr(
-    xa_asm(
-      xa_r4x_vex(
-        xa_r4x_vmovq_xr(
-          xa_asm(a1, mov_rm(int64_t{0}, int64_t{2}, int64_t{80})),
-          int64_t{9},
-          int64_t{0}
-        ),
-        int64_t{2},
-        int64_t{0},
-        int64_t{1},
-        int64_t{0},
-        int64_t{88},
-        int64_t{9},
-        int64_t{9},
-        int64_t{-1}
-      ),
-      mov_rm(int64_t{0}, int64_t{2}, int64_t{88})
-    ),
-    int64_t{10},
-    int64_t{0}
-  );
   const auto a4 = xa_asm(
     xa_r4x_vex(
       xa_r4x_vex(
         xa_asm(
-          a3,
+          a1,
           mov_rm(int64_t{0}, int64_t{6}, int64_t{0}),
           mov_mr(int64_t{4}, int64_t{80}, int64_t{0}),
           mov_rm(int64_t{0}, int64_t{6}, int64_t{8}),
