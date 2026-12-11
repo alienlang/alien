@@ -135,9 +135,9 @@
 (def- count-calls-of ((rs (list any)) (f str) (ns (list str)) (acc i64)) -> i64
   (if (null ns) acc (count-calls-of rs f (cdr ns) (count-calls (body-of rs (car ns)) f acc))))
 
-;; The ACR runtime module and its Wave R5 shards (src/xa_acr_runtime_split.sexp).
+;; The ACR runtime module and its Wave R5 shards (src/xa_acr_runtime_split.sexp) plus xa_acr_links.aln.
 (def- runtime-files () -> (list str)
-  (list "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln" "src/xa_acr_runtime_sched.aln"))
+  (list "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln" "src/xa_acr_runtime_sched.aln" "src/xa_acr_links.aln"))
 
 ;; Top-level forms of every runtime source that exists, in file order.
 (def- runtime-forms ((fs (list str)) (acc (list any))) -> (list any) !fs-ro

@@ -1787,6 +1787,58 @@ private fun xaAcrReactorCoreRepollRoutines(): Any? {
                 listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 128088L)), 0L, 0L),
                 listOf("ret", 0L)
             )
+        ),
+        listOf(
+            "routine",
+            "rt_acr_reactor_arm_rel_idle",
+            listOf(
+                listOf("w", "i64"),
+                listOf("sh", "i64"),
+                listOf("stc", "i64"),
+                listOf("is_own", "i64"),
+                listOf("take_first", "i64")
+            ),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let",
+                listOf(listOf("now2", "i64", listOf("call", "rt_acr_now_ns"))),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("!=", "is_own", 0L),
+                        listOf(">", "now2", 0L),
+                        listOf(">", "now2", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 126464L)), 0L))
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 126464L)), 0L, "now2")
+                ),
+                listOf("call-void", "rt_spin_lock", "sh"),
+                listOf(
+                    "let-mv",
+                    listOf(listOf("_nx", "i64"), listOf("wake", "i64")),
+                    listOf(
+                        "call",
+                        "rt_acr_reactor_expire_locked",
+                        "sh",
+                        listOf("if", listOf("<", "now2", 0L), 9223372036854775807L, "now2"),
+                        0L
+                    ),
+                    listOf("call-void", "rt_spin_unlock", "sh"),
+                    listOf(
+                        "if",
+                        listOf("!=", "is_own", 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127512L)), 0L, 0L)
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", "wake", 0L),
+                        listOf("ret", listOf("call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first"))
+                    ),
+                    listOf("ret", 0L)
+                )
+            )
         )
     )
 }
@@ -1875,11 +1927,7 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                     "i64",
                                     listOf(
                                         "if",
-                                        listOf(
-                                            "and",
-                                            listOf("!=", "is_own", 0L),
-                                            listOf("!=", listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 80L), 2L), 0L)
-                                        ),
+                                        listOf("!=", listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 80L), 2L), 0L),
                                         1L,
                                         0L
                                     )
@@ -1944,6 +1992,11 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                             )
                                         )
                                     )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("and", listOf("!=", "def_rel", 0L), listOf("==", "blocking", 0L)),
+                                    listOf("set!", "arm_now", 1L)
                                 )
                             ),
                             listOf(
@@ -2117,11 +2170,68 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                         ),
                                         listOf(
                                             "if",
+                                            listOf(
+                                                "and",
+                                                listOf("==", "wake", 0L),
+                                                listOf("==", "blocking", 0L),
+                                                listOf("!=", "take_first", 0L),
+                                                listOf("!=", "own", 0L),
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "sh"), 48L), "ring"),
+                                                listOf("or", listOf("==", "ndl", 0L), listOf(">", listOf("-", "ndl", "now"), 1000000L)),
+                                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "ring"), 232L), 0L),
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ring"), 216L), 0L),
+                                                listOf("==", listOf("load", "i64", listOf("i64->ptr", "ring"), 176L), 1L),
+                                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ring"), 392L), 0L)
+                                            ),
+                                            listOf(
+                                                "let",
+                                                listOf(
+                                                    listOf(
+                                                        "sa",
+                                                        "i64",
+                                                        listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122888L)), 0L)
+                                                    )
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "and",
+                                                        listOf("!=", "sa", 0L),
+                                                        listOf("!=", listOf("call", "rt_acr_uring_repoll", "w", "ring", "sa"), 0L)
+                                                    ),
+                                                    listOf("set!", "wake", listOf("call", "rt_acr_uring_inline_poll", "sh", "ring", 0L, "own"))
+                                                )
+                                            )
+                                        ),
+                                        listOf(
+                                            "if",
                                             listOf("!=", "wake", 0L),
                                             listOf(
-                                                "set!",
-                                                "first_act",
-                                                listOf("call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first")
+                                                "progn",
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "and",
+                                                        listOf("!=", "blocking", 0L),
+                                                        listOf("!=", "own", 0L),
+                                                        listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 128088L)), 0L), 0L)
+                                                    ),
+                                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 128088L)), 0L, 2L)
+                                                ),
+                                                listOf(
+                                                    "set!",
+                                                    "first_act",
+                                                    listOf("call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first")
+                                                )
+                                            ),
+                                            listOf(
+                                                "if",
+                                                listOf("and", listOf("!=", "blocking", 0L), listOf("!=", "def_rel", 0L)),
+                                                listOf(
+                                                    "set!",
+                                                    "first_act",
+                                                    listOf("call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first")
+                                                )
                                             )
                                         ),
                                         listOf("set!", "do_wait", 0L)
@@ -2222,45 +2332,9 @@ private fun xaAcrReactorCorePollRoutines(): Any? {
                                             "if",
                                             listOf("and", listOf("==", "n", 0L), listOf("!=", "blocking", 0L), listOf("!=", "def_rel", 0L)),
                                             listOf(
-                                                "let",
-                                                listOf(listOf("now2", "i64", listOf("call", "rt_acr_now_ns"))),
-                                                listOf(
-                                                    "if",
-                                                    listOf(
-                                                        "and",
-                                                        listOf("!=", "is_own", 0L),
-                                                        listOf(">", "now2", 0L),
-                                                        listOf(">", "now2", listOf("load", "i64", listOf("i64->ptr", listOf("+", "stc", 126464L)), 0L))
-                                                    ),
-                                                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 126464L)), 0L, "now2")
-                                                ),
-                                                listOf("call-void", "rt_spin_lock", "sh"),
-                                                listOf(
-                                                    "let-mv",
-                                                    listOf(listOf("_nx", "i64"), listOf("wake", "i64")),
-                                                    listOf(
-                                                        "call",
-                                                        "rt_acr_reactor_expire_locked",
-                                                        "sh",
-                                                        listOf("if", listOf("<", "now2", 0L), 9223372036854775807L, "now2"),
-                                                        0L
-                                                    ),
-                                                    listOf("call-void", "rt_spin_unlock", "sh"),
-                                                    listOf(
-                                                        "if",
-                                                        listOf("!=", "is_own", 0L),
-                                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127512L)), 0L, 0L)
-                                                    ),
-                                                    listOf(
-                                                        "if",
-                                                        listOf("!=", "wake", 0L),
-                                                        listOf(
-                                                            "set!",
-                                                            "first_act",
-                                                            listOf("call", "rt_acr_wake_batch_on_worker", "w", "wake", "take_first")
-                                                        )
-                                                    )
-                                                )
+                                                "set!",
+                                                "first_act",
+                                                listOf("call", "rt_acr_reactor_arm_rel_idle", "w", "sh", "stc", "is_own", "take_first")
                                             )
                                         )
                                     )
@@ -5529,7 +5603,11 @@ private fun xaAcrReactorWaitParkRoutines(): Any? {
                                         "if",
                                         listOf(
                                             "and",
-                                            listOf("==", listOf("load", "i64", listOf("i64->ptr", "sb"), 48L), 0L),
+                                            listOf(
+                                                "or",
+                                                listOf("==", listOf("load", "i64", listOf("i64->ptr", "sb"), 48L), 0L),
+                                                listOf("==", "events_mask", 1L)
+                                            ),
                                             listOf(">=", "tns", 50000000L)
                                         ),
                                         listOf(
