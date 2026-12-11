@@ -18,7 +18,7 @@
     BusSpec make-busspec busspec-kind busspec-width
     sha256-hex u64-hex json-escape kernel-names kernel-program
     build-c11-bundle verify-bundle build-wasm-bundle build-wasm-bundle-buses verify-wasm-bundle
-    build-a64-bundle verify-a64-bundle build-x64-bundle verify-x64-bundle
+    build-a64-bundle build-a64-bundle-minos verify-a64-bundle build-x64-bundle verify-x64-bundle
     build-x64-coff-bundle verify-x64-coff-bundle)
 
   (import result :as res)
@@ -682,11 +682,14 @@
       (cat p1 p2 p3)))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
-  ;; (Android ELF64 + macOS/iOS/iOS-Sim Mach-O), header, and standalone Lean 4 certificate with SHA-256 manifest.
-  (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
+  ;; (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional `minos-opt` override), header, and standalone Lean 4 cert.
+  (def build-a64-bundle-minos ((p sc/Program) (model-text str) (minos-opt (? i64))) -> (res/Result A64Bundle str)
     (let* ((k (sc/program-kernel p))
            (vs (sc/program-violations p))
-           (mvs (cert/cert-source-violations model-text)))
+           (mvs (cert/cert-source-violations model-text))
+           (m-mac (if (null minos-opt) (om/default-minos (om/PLAT-MACOS)) minos-opt))
+           (m-ios (if (null minos-opt) (om/default-minos (om/PLAT-IOS)) minos-opt))
+           (m-sim (if (null minos-opt) (om/default-minos (om/PLAT-IOSSIM)) minos-opt)))
       (cond
         ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
         ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
@@ -695,13 +698,13 @@
          (match (ea/emit-a64-elf p)
            ((res/Err m) (res/Err (cat "emit-a64-elf failed: " m)))
            ((res/Ok b-elf)
-            (match (ea/emit-a64-macho p (om/PLAT-MACOS))
+            (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m-mac)
               ((res/Err m) (res/Err (cat "emit-a64-macho (macos) failed: " m)))
               ((res/Ok b-mac)
-               (match (ea/emit-a64-macho p (om/PLAT-IOS))
+               (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) m-ios)
                  ((res/Err m) (res/Err (cat "emit-a64-macho (ios) failed: " m)))
                  ((res/Ok b-ios)
-                  (match (ea/emit-a64-macho p (om/PLAT-IOSSIM))
+                  (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m-sim)
                     ((res/Err m) (res/Err (cat "emit-a64-macho (iossim) failed: " m)))
                     ((res/Ok b-sim)
                      (let ((ae (aa/audit-a64-elf p b-elf))
@@ -714,6 +717,11 @@
                          ((not (null ai)) (res/Err (cat "a64_audit (ios) failed: " (car ai))))
                          ((not (null as)) (res/Err (cat "a64_audit (iossim) failed: " (car as))))
                          (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))))))))))
+
+  ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects
+  ;; using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 12.0`).
+  (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
+    (build-a64-bundle-minos p model-text nil))
 
   ;; Emit header, certificate, and SHA-256 manifest for already-audited direct AArch64 objects.
   (def- finish-a64-bundle ((p sc/Program) (model-text str) (b-elf str) (b-mac str)
