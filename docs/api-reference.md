@@ -478,7 +478,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L159):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2162)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2165)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L167):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1227,6 +1227,26 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-resample-v16 dst doff hbuf hstride taps-idx taps-w taps-off params) -> u8-vec`
   - **Cap:** `pure`
   - **Description:** Metered, overflow-free vertical FIR resampler from signed `i32-vec` `hbuf` into `u8-vec` `dst` (`params` length-9 `i64-vec` `[dst-w dst-h ch sy0 y0 dstride mode round-bias shift-or-div]`), using unconditional 64-bit SIMD accumulators (`vpmuldq`/`vpaddq` on AVX2, `smlal`/`smlal2` on NEON) matching 64-bit portable scalar for all `i32` inputs.
+- **`u8-vec-png-unfilter-row`:**
+  - **Signature:** `(u8-vec-png-unfilter-row filter bpp dst doff raw roff prev poff row-bytes) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Unfilters one PNG scanline of `row-bytes` bytes into `dst[doff..]` (`filter` in `0..6`: None, Sub, Up, Avg, Paeth, FirstRowAvg, FirstRowPaeth; `bpp` in `{1, 2, 3, 4, 6, 8}`; `raw` accepts `u8-vec` or `str`). Uses exact floor average `(left + up) >> 1` and exact 3-byte stores for `bpp=3`, never dereferences `prev` for filters `0/1/5/6`, supports affine `!u8-vec` FBIP updates with sibling read-only borrow of `prev`/`raw`, and dispatches to x86-64 AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
+- **`i32-vec-vp8l-xform`:**
+  - **Signature:** `(i32-vec-vp8l-xform op dst doff prev poff px-count) -> i32-vec`
+  - **Cap:** `pure`
+  - **Description:** Applies RFC 9649 VP8L inverse SubtractGreen (`op = 0`) or predictor modes (`op` in `1..13`) over `px-count` packed little-endian `0xAARRGGBB` pixels directly on live `i32-vec` buffers (pixel-unit offsets, exact Mode 11 `sad(T,TL) < sad(L,TL)` tie-to-`T`, exact Mode 13 truncation toward zero). Supports affine `!i32-vec` FBIP updates with sibling read-only borrow of `prev` and dispatches to AVX2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
+- **`i32-vec-jpeg-idct8x8`:**
+  - **Signature:** `(i32-vec-jpeg-idct8x8 dst doff stride4 coeffs coff) -> i32-vec`
+  - **Cap:** `pure`
+  - **Description:** Runs bit-exact `libjpeg-turbo` `islow` 8x8 integer IDCT reading 64 natural-order dequantized `i64-vec` coefficients `coeffs[coff..coff+63]` in `[-2147483647, 2147483647]` and writing 8 rows of 8 clamped `u8` pixels packed 4-pixels-per-`i32` into `dst[doff..]` with `i32` row stride `stride4 >= 2`. Uses provably overflow-free direct dot-product SIMD when all 64 coefficients lie in `[-1024, 1024]` and exact 64-bit scalar fallback otherwise.
+- **`i64-vec-jpeg-fdct8x8`:**
+  - **Signature:** `(i64-vec-jpeg-fdct8x8 ws coff src soff stride quant qoff) -> i64-vec`
+  - **Cap:** `pure`
+  - **Description:** Runs bit-exact IJG `jpeg_fdct_islow` + symmetric `8*q` quantization + zigzag scatter from an 8x8 `u8-vec` block `src[soff..]` (row stride `stride >= 8`) using 64 natural-order raw quantizers `quant[qoff..qoff+63]` (`1..255`). Writes zigzag coefficients into `ws[coff..coff+63]` (`coff >= 1`), writes `last-nz` (`0..63`) into `ws[0]`, and leaves all other words of `ws` strictly unchanged.
+- **`u8-vec-vp8-lpf`:**
+  - **Signature:** `(u8-vec-vp8-lpf mode dst doff stride count blim-lim-hev) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Applies RFC 6386 Section 15.2-15.3 normal VP8 loop filtering (`mode` in `0..3`: MB H, MB V, inner H, inner V; `count` in `{8, 16}`; `blim-lim-hev = (blim << 16) | (lim << 8) | hev` with `blim` in `0..193`, `lim` in `0..63`, `hev` in `0..2`). Enforces wrap-free H/V row-local column bounds, writes only modified taps (never `p3`/`q3`), supports affine `!u8-vec` FBIP updates, and dispatches to x86-64 SSE2/SSSE3, AArch64 NEON, Wasm32 SIMD128, or portable scalar.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
