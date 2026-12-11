@@ -191,6 +191,14 @@
     (check (= (at verdict 0) 0) (cat "Lean proof gate failed: " out))
     (check (>= n (min-touch-theorems))
            (cat "Lean proof gate must audit >= " (str (min-touch-theorems)) " public theorems: " out))
+    (let* ((ext-v (sh/exec-env (list (cons "PATH" path))
+                    (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                          "--verify-acr-file" "bench/verify/touch/TouchExtractedProof.lean" "--lean" lean) ""))
+           (ext-out (cat (at ext-v 1) (at ext-v 2)))
+           (ext-n (gate-audited-count (at ext-v 1) "TouchExtractedProof.lean")))
+      (check (= (at ext-v 0) 0) (cat "Lean extracted Touch proof gate failed: " ext-out))
+      (check (>= ext-n 35)
+             (cat "Lean extracted Touch proof gate must audit >= 35 public theorems: " ext-out)))
     (require-mobile-decls
       (list "mob_lazy_max_rows_agrees" "mob_lazy_worst_vis_agrees" "mob_lazy_guard_theorem"
             "mob_lazy_vis_le_worst" "mob_lazy_success_bounds" "mob_lazy_surface_runway"
