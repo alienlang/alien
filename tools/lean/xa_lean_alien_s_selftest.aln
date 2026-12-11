@@ -24,14 +24,22 @@
          (cons nil (cat "case " (str idx) " wrong error '" (cdr r) "' (expected '" want "')")))
         (t (xal-as-check-neg-cases (cdr cases) (fx+ idx 1)))))))
 
-;; Builds the core negative & expander-vs-extractor conformance test matrix (part 1: syntax, ABI, DAG, aliasing, ISR).
+;; Builds negative validation cases part 1: syntax, ABI, DAG, aliasing, ISR, name collisions, keywords, L4 dead-leaf.
 (def- xal-as-neg-matrix-a () -> (list (list any))
   (let ((d (map))
-        (st (put (map) "standalone-leaves" t)))
+        (st (put (map) "standalone-leaves" t))
+        (rk (put (map) "roots" (list "keep"))))
     (list
       (list "(def rt_bad ((x i64)) -> i64 (return x))" d "reserved leaf name")
       (list "(def main () -> i64 (return 0))" d "reserved leaf name")
       (list "(def xa_bad () -> i64 (return 0))" d "reserved leaf name")
+      (list "(def foo-bar () -> i64 (return 1)) (def foo_bar () -> i64 (return 2))" d "emitted Lean definition collision")
+      (list "(def end () -> i64 (return 0))" d "Lean keyword")
+      (list "(def none () -> i64 (return 0))" d "Lean keyword")
+      (list "(def match () -> i64 (return 0))" d "Lean keyword")
+      (list "(def oracle () -> i64 (return 0))" d "AlienSModel prelude symbol")
+      (list "(def io () -> i64 (return 0))" d "AlienSModel prelude symbol")
+      (list "(def fuel () -> i64 (return 0))" d "collides with")
       (list "(def too_many ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 (return a))" d "6 flattened ABI")
       (list "(def too_many_sl ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d i64)) -> i64 (return d))" d "6 flattened ABI")
       (list "(struct-layout S (a u8)) (def f () -> i64 (return (sizeof S)))" st "not allowed in --standalone-leaves")
@@ -45,13 +53,14 @@
       (list "(def norm () -> i64 (return 1)) (def irq () -> i64 (attrs isr) (return (call-leaf norm)))" d "ISR leaf cannot call non-ISR")
       (list "(def fall ((x i64)) -> i64 (if (= x 0) (return 1)))" d "missing return")
       (list "(def wfall ((x i64)) -> i64 (while (< x 10) (return 1)))" d "missing return")
+      (list "(def keep () -> i64 (return 1)) (def dead_bad ((x i64)) -> i64 (if (= x 0) (return 1)))" rk "missing return")
       (list "(def f () -> i64 (break) (return 0))" d "break outside while")
       (list "(def f ((s (slice u8))) -> i64 (return (at-unchecked s 0)))" d "at-unchecked fails closed")
       (list "(def f ((s (slice u8))) -> i64 (put! s 0 1) (return 0))" d "(slice u8 mut)")
       (list "(def f ((x i64)) -> i64 (let ((a i64 1) (a i64 2)) (return a)))" d "duplicate let binding")
       (list "(def f ((x i64)) -> i64 (return 1.5))" d "f64"))))
 
-;; Builds the negative matrix part 2: mixed RAM+MMIO slices (direct & transitive, incl. at-unchecked) and ISA/sysreg gating.
+;; Builds negative validation cases part 2: mixed RAM+MMIO slices (direct & transitive, incl. at-unchecked) and ISA/sysreg gating.
 (def- xal-as-neg-matrix-b () -> (list (list any))
   (let ((d (map))
         (u (put (map) "model-unchecked" t))
@@ -76,11 +85,25 @@
       (list "(def f () -> i64 (return (a64-mrs ICC_EOIR1_EL1)))" a64 "cannot read write-only")
       (list "(def f () -> i64 (a64-msr! MPIDR_EL1 0) (return 0))" a64 "cannot write read-only"))))
 
-;; Tests closed syntactic `--quoted-def` shapes (literal quote, append, standalone-leaves, cycles, depth > 16, dynamic).
+;; Builds a depth-`n` quoted-def append chain `(def d0 () (append (d1))) ...` to test strict depth < 16.
+(def- xal-as-mk-depth-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx= i n)
+    (bytes-concat (reverse (cons (cat "(def d" (str n) " () '((def ok () -> i64 (return 0))))") acc)))
+    (xal-as-mk-depth-chain (fx+ i 1) n
+      (cons (cat "(def d" (str i) " () (append (d" (str (fx+ i 1)) "))) ") acc))))
+
+;; Builds a 13-level doubling diamond `(append (b_{i+1}) (b_{i+1}))` yielding 8192 forms (> 4096 cap) to test blowup protection.
+(def- xal-as-mk-diamond ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx= i n)
+    (bytes-concat (reverse (cons (cat "(def b" (str n) " () '((def ok () -> i64 (return 0))))") acc)))
+    (let ((nx (str (fx+ i 1))))
+      (xal-as-mk-diamond (fx+ i 1) n
+        (cons (cat "(def b" (str i) " () (append (b" nx ") (b" nx "))) ") acc)))))
+
+;; Tests closed syntactic `--quoted-def` shapes: quote, append, standalone-leaves, cycles, depth >= 16, >4096 diamond blowup.
 (def- xal-as-st-quoted-defs () -> xal-ResPair
   (let* ((good-src "(def a () '((def fa () -> i64 (return 1)))) (def b () '((def fb () -> i64 (return 2)))) (def ab () (append (a) (b)))")
-         (pr (try-parse-lisp good-src))
-         (ext1 (xal-as-extract-quoted-defs (at pr 1) (list "ab") nil))
+         (ext1 (xal-as-extract-quoted-defs (at (try-parse-lisp good-src) 1) (list "ab") nil))
          (st-src "(def rt1 () (xa-air-rt-s-expand '(def rt_ok () -> i64 (return 7))))")
          (pr2 (try-parse-lisp st-src))
          (ext-st-bad (xal-as-extract-quoted-defs (at pr2 1) (list "rt1") nil))
@@ -92,7 +115,9 @@
          (dup-src "(def x () '()) (def x () '())")
          (ext-dup (xal-as-extract-quoted-defs (at (try-parse-lisp dup-src) 1) (list "x") nil))
          (arg-src "(def g (x) '())")
-         (ext-arg (xal-as-extract-quoted-defs (at (try-parse-lisp arg-src) 1) (list "g") nil)))
+         (ext-arg (xal-as-extract-quoted-defs (at (try-parse-lisp arg-src) 1) (list "g") nil))
+         (ext-d16 (xal-as-extract-quoted-defs (at (try-parse-lisp (xal-as-mk-depth-chain 0 16 nil)) 1) (list "d0") nil))
+         (ext-dia (xal-as-extract-quoted-defs (at (try-parse-lisp (xal-as-mk-diamond 0 13 nil)) 1) (list "b0") nil)))
     (cond
       ((or (null (car ext1)) (not (fx= (xal-proper-list-len (cdr ext1)) 2)))
        (cons nil "quoted-def append extraction failed"))
@@ -104,9 +129,76 @@
       ((car ext-dyn) (cons nil "dynamic quoted-def body was not rejected"))
       ((car ext-dup) (cons nil "duplicate quoted-def name was not rejected"))
       ((car ext-arg) (cons nil "non-zero-arity quoted-def was not rejected"))
-      (t (cons t "7 quoted-def checks ok")))))
+      ((or (car ext-d16) (not (xal-str-contains-p (cdr ext-d16) "depth")))
+       (cons nil "quoted-def depth 16 was not rejected"))
+      ((or (car ext-dia) (not (xal-str-contains-p (cdr ext-dia) "4096")))
+       (cons nil "quoted-def >4096 diamond blowup was not rejected"))
+      (t (cons t "9 quoted-def checks ok (incl. depth=16 & 4096 diamond cap)")))))
 
-;; Tests fence-only signatures across trace / ram / ram+isa modes, region-neutral `len` helper, and `--roots` shaking.
+;; Trims leading and trailing ASCII spaces/CR/tabs from a string slice.
+(def- xal-as-trim-spaces ((s str)) -> str
+  (let* ((n (len s))
+         (lo (xal-as-skip-ws-l s 0 n))
+         (hi (xal-as-skip-ws-r s lo n)))
+    (sub s lo hi)))
+
+;; Finds the first non-whitespace index in `s` starting at `i`.
+(def- xal-as-skip-ws-l ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (or (fx= (at s i) 32) (fx= (at s i) 9) (fx= (at s i) 13))))
+    i
+    (xal-as-skip-ws-l s (fx+ i 1) n)))
+
+;; Finds one past the last non-whitespace index in `s[lo..hi)`.
+(def- xal-as-skip-ws-r ((s str) (lo i64) (hi i64)) -> i64
+  (if (or (fx<= hi lo) (not (or (fx= (at s (fx- hi 1)) 32) (fx= (at s (fx- hi 1)) 9) (fx= (at s (fx- hi 1)) 13))))
+    hi
+    (xal-as-skip-ws-r s lo (fx- hi 1))))
+
+;; Checks that every comma-separated axiom token inside `[...]` is strictly in `{propext, Classical.choice, Quot.sound}`.
+(def- xal-as-check-ax-list ((toks (list str))) -> bool
+  (if (null toks)
+    t
+    (let ((ax (xal-as-trim-spaces (car toks))))
+      (if (or (equal ax "propext") (equal ax "Classical.choice") (equal ax "Quot.sound"))
+        (xal-as-check-ax-list (cdr toks))
+        nil))))
+
+;; Splits string `s` at byte `sep` into a list of substrings.
+(def- xal-as-split-byte ((s str) (sep i64) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len s)) (reverse (cons (sub s start (len s)) acc)))
+    ((fx= (at s i) sep) (xal-as-split-byte s sep (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+    (t (xal-as-split-byte s sep (fx+ i 1) start acc))))
+
+;; Audits every non-empty `#print axioms` output line, rejecting any unexpected axiom or non-axiom output.
+(def- xal-as-audit-ax-lines ((lines (list str)) (cnt i64)) -> i64
+  (if (null lines)
+    cnt
+    (let ((ln (xal-as-trim-spaces (car lines))))
+      (cond
+        ((fx= (len ln) 0) (xal-as-audit-ax-lines (cdr lines) cnt))
+        ((xal-str-contains-p ln " does not depend on any axioms")
+         (xal-as-audit-ax-lines (cdr lines) (fx+ cnt 1)))
+        ((xal-str-contains-p ln " depends on axioms: [")
+         (let ((lb (bytes-find-byte ln 0 91))
+               (rb (bytes-find-byte ln 0 93)))
+           (if (or (fx< lb 0) (fx<= rb lb) (not (fx= (fx+ rb 1) (len ln))))
+             -1
+             (let* ((inner (sub ln (fx+ lb 1) rb))
+                    (toks (xal-as-split-byte inner 44 0 0 nil)))
+               (if (xal-as-check-ax-list toks)
+                 (xal-as-audit-ax-lines (cdr lines) (fx+ cnt 1))
+                 -1)))))
+        (t -1)))))
+
+;; Strictly verifies Lean `#print axioms` output: empty stderr, >= `min-reports` reports, only standard Lean 4 axioms.
+(def xal-as-axioms-strict-p ((out str) (err str) (min-reports i64)) -> bool
+  (if (or (fx> (len err) 0) (xal-str-contains-p out "sorry"))
+    nil
+    (let ((cnt (xal-as-audit-ax-lines (xal-as-split-byte out 10 0 0 nil) 0)))
+      (fx>= cnt min-reports))))
+
+;; Tests fence-only signatures across trace/ram/ram+isa, region-neutral `len`, `--roots`, L7 module names, and strict axiom audit.
 (def- xal-as-st-modes-and-neutral () -> xal-ResPair
   (let* ((fsrc "(def fence_only () -> i64 (fence-seq) (return 0))")
          (r-tr (xal-as-translate-str fsrc (put (map) "mmio-model" "trace")))
@@ -123,7 +215,15 @@
          (rsrc (cat "(struct-layout Used (x u64)) (struct-layout Unused (y u64))\n"
                     "(def dead () -> i64 (return (sizeof Unused)))\n"
                     "(def keep () -> i64 (return (sizeof Used)))"))
-         (r-sh (xal-as-translate-str rsrc (put (map) "roots" (list "keep")))))
+         (r-sh (xal-as-translate-str rsrc (put (map) "roots" (list "keep"))))
+         (mod-ok (and (xal-as-valid-lean-mod-p "Foo.Bar")
+                      (not (xal-as-valid-lean-mod-p "Foo.end"))
+                      (xal-as-valid-lean-seg-p "AlienSModel")
+                      (not (xal-as-valid-lean-seg-p "Foo.Bar"))
+                      (not (xal-as-valid-lean-seg-p "end"))))
+         (ax-ok (and (xal-as-axioms-strict-p "'t1' depends on axioms: [propext, Quot.sound]\n't2' does not depend on any axioms\n" "" 2)
+                     (not (xal-as-axioms-strict-p "'t1' depends on axioms: [propext, Lean.ofReduceBool]\n" "" 1))
+                     (not (xal-as-axioms-strict-p "'t1' depends on axioms: [myCustomAx]\n" "" 1)))))
     (cond
       ((or (null (car r-tr)) (not (xal-str-contains-p (at (cdr r-tr) 0) "def fence_only {σ : Type}")))
        (cons nil "fence_only trace mode should thread IoEnv"))
@@ -140,13 +240,15 @@
            (xal-str-contains-p (at (cdr r-sh) 0) "unused_sizeof")
            (not (xal-str-contains-p (at (cdr r-sh) 0) "used_sizeof")))
        (cons nil "--roots dependency shaking failed"))
-      (t (cons t "fence trace/ram/ram+isa, region-neutral len, provenance, --roots ok")))))
+      ((not mod-ok) (cons nil "L7 Lean module/prelude-module keyword or dotted validation failed"))
+      ((not ax-ok) (cons nil "strict #print axioms allowlist parser failed"))
+      (t (cons t "fence trace/ram/ram+isa, neutral len, provenance, --roots, L7 mod, strict axioms ok")))))
 
-;; Alien-S source program covering structs, mut->ro readback, callee-trap writeback, CAS spinlock, short-circuit, and mixed MMIO+ISA.
+;; Alien-S source program covering structs, mut->ro, callee-trap wb, CAS spinlock, short-circuit, MMIO+ISA, and variable-capture immunity.
 (def- xal-as-live-kernel-src () -> str
   (cat
-    "(struct-layout Rec (a u8) (b u16) (c u32) (d u64))\n"
-    "(struct-layout :packed PRec (a u8) (b u16))\n"
+    "(struct-layout MyRec (a u8) (b u16) (c u32) (d u64))\n"
+    "(struct-layout :packed MyPRec (a u8) (b u16))\n"
     "(def slen ((s (slice u8))) -> i64 (return (len s)))\n"
     "(def bump ((s (slice u8 mut))) -> i64 (put! s 0 (+ (at s 0) 1)) (return (at s 0)))\n"
     "(def read0 ((s (slice u8))) -> i64 (return (at s 0)))\n"
@@ -173,9 +275,22 @@
     "    (let ((x i64 20))\n"
     "      (set! x 30))\n"
     "    (return (+ x y))))\n"
+    "(def cap_x1 ((x i64) (x_1 i64)) -> i64\n"
+    "  (let ((y i64 x_1))\n"
+    "    (set! x (+ x 1))\n"
+    "    (return (+ x_1 y))))\n"
+    "(def cap_dash ((a-b i64) (a_b i64)) -> i64\n"
+    "  (return (+ (* a-b 10) a_b)))\n"
+    "(def cap_resv ((oracle i64) (p_oracle i64) (_x i64) (p_x i64) (none i64) (some i64)) -> i64\n"
+    "  (return (+ (+ (+ oracle p_oracle) (+ _x p_x)) (+ none some))))\n"
+    "(def cap_bitvec ((|BitVec| i64) (|Nat| i64) (io i64) (fuel i64)) -> i64\n"
+    "  (while (> fuel 0)\n"
+    "    (set! fuel (- fuel 1))\n"
+    "    (set! io (+ io 1)))\n"
+    "  (return (+ (+ |BitVec| |Nat|) io)))\n"
     "(def le_struct ((buf (slice u8 mut))) -> i64\n"
-    "  (field-put! Rec b buf 0 513)\n"
-    "  (return (+ (field-get Rec b buf 0) (+ (sizeof Rec) (sizeof PRec)))))\n"
+    "  (field-put! MyRec b buf 0 513)\n"
+    "  (return (+ (field-get MyRec b buf 0) (+ (sizeof MyRec) (sizeof MyPRec)))))\n"
     "(def mixed_mmio_isa ((regs (slice u8 mut)) (ram (slice u8))) -> i64\n"
     "  (let* ((n1 i64 (call-leaf slen regs))\n"
     "         (n2 i64 (call-leaf slen ram))\n"
@@ -185,7 +300,7 @@
     "    (mmio-put-u32! regs 4 (bit-or m0 (bit-and sr 255)))\n"
     "    (return (+ n1 n2))))\n"))
 
-;; Lean 4 kernel theorems verifying operational semantics of the extracted Alien-S self-test suite.
+;; Lean 4 kernel theorems verifying operational semantics and variable-capture immunity of the extracted suite.
 (def- xal-as-live-kernel-checks () -> str
   (cat
     "\nopen AlienSModel\n"
@@ -215,6 +330,22 @@
     "    (match AlienSSelfTest.shadow_let 7#64 with\n"
     "    | SRes.ok v () => v == 17#64\n"
     "    | _ => false) = true := rfl\n"
+    "theorem st_cap_x1 :\n"
+    "    (match AlienSSelfTest.cap_x1 5#64 7#64 with\n"
+    "    | SRes.ok v () => v == 14#64\n"
+    "    | _ => false) = true := rfl\n"
+    "theorem st_cap_dash :\n"
+    "    (match AlienSSelfTest.cap_dash 3#64 4#64 with\n"
+    "    | SRes.ok v () => v == 34#64\n"
+    "    | _ => false) = true := rfl\n"
+    "theorem st_cap_resv :\n"
+    "    (match AlienSSelfTest.cap_resv 1#64 2#64 3#64 4#64 5#64 6#64 with\n"
+    "    | SRes.ok v () => v == 21#64\n"
+    "    | _ => false) = true := rfl\n"
+    "theorem st_cap_bitvec :\n"
+    "    (match AlienSSelfTest.cap_bitvec_loop_0 10 3#64 5#64 with\n"
+    "    | SRes.ok (Flow.next (f', io')) () => f' == 0#64 && io' == 8#64\n"
+    "    | _ => false) = true := rfl\n"
     "theorem st_le_struct :\n"
     "    (match AlienSSelfTest.le_struct (zSlice 0#64 32#64) with\n"
     "    | SRes.ok v s' => v == 532#64 && s'.data 2 == 1 && s'.data 3 == 2\n"
@@ -239,6 +370,10 @@
     "#print axioms st_callee_trap_wb\n"
     "#print axioms st_spin_lock_cas\n"
     "#print axioms st_sc_and_lhs_mut\n"
+    "#print axioms st_cap_x1\n"
+    "#print axioms st_cap_dash\n"
+    "#print axioms st_cap_resv\n"
+    "#print axioms st_cap_bitvec\n"
     "#print axioms st_mixed_mmio_isa_order\n"))
 
 ;; Runs Lean 4 with `-DwarningAsError=true` in private `tmp-dir` with isolated `LEAN_PATH`.
@@ -250,62 +385,84 @@
                        "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; exec -- \"$@\""
                        "_" lp) cmd) "")))
 
-;; Runs live Lean 4.36.0 kernel verification of `AlienSModel.lean` + `--import-prelude` extracted suite + 1-byte drift check.
-(def- xal-as-st-live-lean ((lean-bin (? str)) (tmp-dir str)) -> (pair bool i64) (!io !fs !exec)
+;; Runs the live `alien-lean` binary via `/bin/sh` so relative or PATH-resolved `argv[0]` executes cleanly without stderr leakage.
+(def- xal-as-exec-self ((args (list str))) -> (list any) (!io !exec)
+  (sys-exec (append (list "/bin/sh" "-c" "exec -- \"$@\"" "_" (car (sys-argv))) args) ""))
+
+;; Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
+(def- xal-as-st-cli-check ((as-dir str) (src str)) -> bool (!io !fs !exec)
+  (let* ((src-path (cat as-dir "/cli_check.aln"))
+         (out-path (cat as-dir "/cli_check.lean"))
+         (_ws (write-file src-path src))
+         (base (list "--alien-s" "--file" src-path "--out" out-path
+                     "--module" "AlienSSelfTest" "--import-prelude"
+                     "--mmio-model" "trace" "--isa-oracle" "aarch64"))
+         (ex-gen (xal-as-exec-self base))
+         (gen-ok (and (fx= (nth 0 ex-gen) 0) (xal-regular-file-p out-path)))
+         (ex-ok (if gen-ok (xal-as-exec-self (append base (list "--check"))) (list 1 "" "gen failed")))
+         (_wt (if gen-ok (write-file out-path (cat (read-file out-path) " ")) nil))
+         (ex-bad (if gen-ok (xal-as-exec-self (append base (list "--check"))) (list 0 "" "")))
+         (ex-m (xal-as-exec-self (list "--alien-s" "--file" src-path "--module" "Foo.end")))
+         (ex-p (xal-as-exec-self (list "--alien-s" "--file" src-path "--import-prelude" "--prelude-module" "Foo.Bar")))
+         (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
+                  (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0)))))
+    (xal-st-report "alien-s-cli-check-and-flags" ok
+      (if ok
+        "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"
+        (cat "gen=" (str (nth 0 ex-gen)) " ok=" (str (nth 0 ex-ok))
+             " bad=" (str (nth 0 ex-bad)) " mod=" (str (nth 0 ex-m)) " pre=" (str (nth 0 ex-p))
+             " err=" (nth 2 ex-gen))))))
+
+;; Runs real `--import-prelude --verify-lean` CLI path + live Lean 4.36.0 kernel verification with strict axiom audit.
+(def- xal-as-st-live-lean ((lean-bin (? str)) (tmp-dir str)) -> (pair bool i64) (!io !fs !exec !try)
   (let* ((as-dir (cat tmp-dir "/alien_s_st"))
          (_mk (sys-mkdir as-dir))
+         (src (xal-as-live-kernel-src))
+         (dk (xal-as-st-cli-check as-dir src))
          (cfg (put (put (put (put (map) "module" "AlienSSelfTest") "import-prelude" t)
                         "mmio-model" "trace") "isa-oracle" "aarch64"))
-         (tr (xal-as-translate-str (xal-as-live-kernel-src) cfg)))
-    (if (null (car tr))
-      (cons (xal-st-report "alien-s-live-lean4" nil (cdr tr)) 0)
-      (let* ((emitted (at (cdr tr) 0))
-             (drift-path (cat as-dir "/drift.lean"))
-             (_w0 (write-file drift-path emitted))
-             (exact-ok (equal (read-file drift-path) emitted))
-             (mutated (cat emitted " "))
-             (_w1 (write-file drift-path mutated))
-             (drift-rej (not (equal (read-file drift-path) emitted)))
-             (dk (xal-st-report "alien-s-check-drift" (and exact-ok drift-rej)
-                   (if (and exact-ok drift-rej) "0-byte match PASS, 1-byte drift REJECT" "drift check failed"))))
-        (if (null lean-bin)
-          (cons (and dk (xal-st-skip "alien-s-live-lean4")) 1)
-          (let* ((pre-lean (cat as-dir "/AlienSModel.lean"))
-                 (pre-olean (cat as-dir "/AlienSModel.olean"))
-                 (pre-src (xal-as-emit-prelude-standalone "AlienSModel"))
-                 (_wp (write-file pre-lean pre-src))
-                 (ex-pre (xal-as-run-lean-strict lean-bin as-dir pre-lean nil pre-olean))
-                 (pre-ok (and (fx= (nth 0 ex-pre) 0) (xal-regular-file-p pre-olean)
-                              (not (xal-str-contains-p pre-src "sorry")))))
-            (if (not pre-ok)
-              (cons (and dk (xal-st-report "alien-s-live-lean4" nil
-                              (cat "AlienSModel.lean build failed rc=" (str (nth 0 ex-pre)) " " (nth 1 ex-pre) (nth 2 ex-pre))))
-                    0)
-              (let* ((test-lean (cat as-dir "/AlienSSelfTest.lean"))
-                     (full-src (cat emitted (xal-as-live-kernel-checks)))
-                     (_wt (write-file test-lean full-src))
-                     (ex-t (xal-as-run-lean-strict lean-bin as-dir test-lean t nil))
-                     (rc (nth 0 ex-t))
-                     (out (nth 1 ex-t))
-                     (err (nth 2 ex-t))
-                     (no-sorry (and (not (xal-str-contains-p full-src "sorry")) (xal-st-no-sorry-ax-p out err)))
-                     (ok (and (fx= rc 0) no-sorry)))
-                (cons (and dk (xal-st-report "alien-s-live-lean4" ok
-                                (if ok
-                                  (cat "exit=0 warnings=0 sorry=0 import-prelude=AlienSModel lines=" (str (at (at (cdr tr) 1) 4)))
-                                  (cat "rc=" (str rc) " out=" out " err=" err))))
-                      0)))))))))
+         (tr (xal-as-translate-str src cfg)))
+    (cond
+      ((null (car tr)) (cons (and dk (xal-st-report "alien-s-live-lean4" nil (cdr tr))) 0))
+      ((null lean-bin) (cons (and dk (xal-st-skip "alien-s-live-lean4")) 1))
+      (t
+       (let* ((emitted (at (cdr tr) 0))
+              (vopts (put (map) "lean" lean-bin))
+              (vcli (xal-as-verify-lean vopts "AlienSSelfTest" emitted t "AlienSModel"))
+              (pre-lean (cat as-dir "/AlienSModel.lean"))
+              (pre-olean (cat as-dir "/AlienSModel.olean"))
+              (_wp (write-file pre-lean (xal-as-emit-prelude-standalone "AlienSModel")))
+              (ex-pre (xal-as-run-lean-strict lean-bin as-dir pre-lean nil pre-olean))
+              (test-lean (cat as-dir "/AlienSSelfTest.lean"))
+              (full-src (cat emitted (xal-as-live-kernel-checks)))
+              (_wt (write-file test-lean full-src))
+              (ex-t (if (fx= (nth 0 ex-pre) 0)
+                      (xal-as-run-lean-strict lean-bin as-dir test-lean t nil)
+                      ex-pre))
+              (rc (nth 0 ex-t))
+              (out (nth 1 ex-t))
+              (err (nth 2 ex-t))
+              (ax-ok (xal-as-axioms-strict-p out err 10))
+              (ok (and (car vcli) (fx= (nth 0 ex-pre) 0) (fx= rc 0) ax-ok)))
+         (cons (and dk (xal-st-report "alien-s-live-lean4" ok
+                         (if ok
+                           (cat "exit=0 warnings=0 axioms=strict(10) verify-lean=ok import-prelude=AlienSModel lines="
+                                (str (at (at (cdr tr) 1) 4)))
+                           (cat "vcli=" (if (car vcli) "ok" (cdr vcli))
+                                " rc=" (str rc) " ax=" (if ax-ok "ok" "bad") " out=" out " err=" err))))
+               0))))))
 
-;; Runs all Typed Alien-S extractor self-tests (pure, negative/conformance, quoted-def, modes, drift, live Lean 4).
-(def xal-st-run-alien-s ((lean-bin (? str)) (tmp-dir str)) -> (pair bool i64) (!io !fs !exec)
+;; Runs all Typed Alien-S extractor self-tests (negative validation, quoted-def, modes, real CLI --check, live Lean 4).
+(def xal-st-run-alien-s ((lean-bin (? str)) (tmp-dir str)) -> (pair bool i64) (!io !fs !exec !try)
   (let* ((na (xal-as-check-neg-cases (xal-as-neg-matrix-a) 0))
          (nb (xal-as-check-neg-cases (xal-as-neg-matrix-b) 0))
          (k-neg
-           (xal-st-report "alien-s-negative-conformance"
+           (xal-st-report "alien-s-negative-validation"
              (and (car na) (car nb))
              (cond
                ((and (car na) (car nb))
-                (cat "rejected=" (str (fx+ (cdr na) (cdr nb))) " (syntax/ABI/DAG/alias/ISR/RAM+MMIO/ISA/sysreg)"))
+                (cat "rejected=" (str (fx+ (cdr na) (cdr nb)))
+                     " (syntax/ABI/DAG/alias/ISR/collisions/keywords/L4-dead-leaf/RAM+MMIO/ISA/sysreg)"))
                ((null (car na)) (cdr na))
                (t (cdr nb)))))
          (qd (xal-as-st-quoted-defs))
