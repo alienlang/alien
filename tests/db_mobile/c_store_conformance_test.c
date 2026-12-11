@@ -870,7 +870,7 @@ static int64_t mock_serve_loop(void *ctx) {
                 memset(sbuf, 0, sizeof(sbuf));
                 memcpy(sbuf, "ADMS", 4u);
                 adm_put_le32(sbuf + 4u, 1u);
-                sbuf[8] = 1u; /* SEG-KIND-ROWS */
+                sbuf[8] = (uint8_t)ADM_SEG_KIND_ROWS; /* SEG-KIND-ROWS */
                 adm_put_le64(sbuf + 64u, 44u); /* payload_len */
                 memcpy(sbuf + 80u, "ADRS", 4u);
                 adm_put_le32(sbuf + 84u, 2u); /* ADRS v2 */
@@ -888,7 +888,7 @@ static int64_t mock_serve_loop(void *ctx) {
                 make_valid_slot(mslot, mg, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
                 /* Embed 1 SegEntry at offset 96 (ns=0, ng=1) and recompute ADMN CRC32C. */
                 adm_put_le16(mslot + 90u, 1u);
-                mslot[96u] = 1u; /* SEG-KIND-ROWS */
+                mslot[96u] = (uint8_t)ADM_SEG_KIND_ROWS; /* SEG-KIND-ROWS */
                 adm_put_le16(mslot + 96u + 4u, (uint16_t)snlen);
                 memcpy(mslot + 96u + 6u, sname, snlen);
                 adm_put_le64(mslot + 96u + 40u, (uint64_t)sizeof(sbuf));
