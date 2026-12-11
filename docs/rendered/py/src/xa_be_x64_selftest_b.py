@@ -3337,6 +3337,45 @@ def xa_be_x64_raw_mv_peep_selftest():
     ]
     rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, True)
     rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, None)
+    pp_k63 = xa_be_x64_post_peep_raw(
+        [
+            [0, "xfn_pp_k63"],
+            [4, 0, 9223372036854775808],
+            [28, 0, 0],
+            [5, "s", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
+    pp_k64 = xa_be_x64_post_peep_raw(
+        [
+            [0, "xfn_pp_k64"],
+            [4, 0, 18446744073709551616],
+            [28, 0, 0],
+            [5, "e", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
+    pp_pos = xa_be_x64_post_peep_raw(
+        [
+            [0, "xfn_pp_pos"],
+            [4, 0, 42],
+            [28, 0, 0],
+            [5, "s", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
     ok = (
         (
             (
@@ -3344,7 +3383,25 @@ def xa_be_x64_raw_mv_peep_selftest():
                     (
                         (
                             (
-                                xa_be_x64_ir_has_exact_op_p(rcs_sv, [1, 8, 7])
+                                (
+                                    (
+                                        (
+                                            (
+                                                al_bool((not al_truthy(xa_be_x64_ir_has_exact_op_p(pp_pos, [5, "s", 1])))) and
+                                                (
+                                                    al_eq(xa_be_x64_peep_static_jcc("e", [sym("test-rr"), 0, 0], [cons(0, 18446744073709551616)]), sym("taken")) and
+                                                    al_bool(al_num_eq(xa_be_x64_rt_fixed_arity_1("rt_b_sys_random_bytes"), 1))
+                                                )
+                                            )
+                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(pp_k64, [5, "e", 1]))
+                                            else None
+                                        )
+                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(pp_k63, [5, "s", 1]))
+                                        else None
+                                    )
+                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_sv, [1, 8, 7]))
+                                    else None
+                                )
                                 if (not al_truthy(xa_be_x64_ir_has_exact_op_p(rcs_sv, [3, 5, -16, 3])))
                                 else None
                             )

@@ -1393,6 +1393,8 @@ func xaBeWasmShift(_ ins: Any?, _ kind: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any
     let a1 = ({
         if (kind == "shr" && zm != nil) {
             return (131, xaObjWasmI64Const(zm, r0.0))
+        } else if (kind == "sar" && zm != nil) {
+            return xaBeWasmWrap(dt, r0.0)
         } else {
             return r0.0
         }

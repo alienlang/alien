@@ -277,15 +277,11 @@ pub fn xa_be_wasm_emit_tree(ins: Val, want: Val, fx: Val, mc: Val, acc: Val) -> 
             {
                 let r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc);
                 let zm = xa_be_wasm_zmask(dt);
-                let a1 = if ((op == "l.shr") && (!zm.is_none())) {
-                    if (zm == 4294967295) {
-                        cons(173, cons(167, head(r0)))
-                    } else {
-                        cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-                    }
+                let a1 = (if ((op == "l.shr") && (!zm.is_none())) { if (zm == 4294967295) {
+                    cons(173, cons(167, head(r0)))
                 } else {
-                    head(r0)
-                };
+                    cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
+                } } else { (if ((op == "l.sar") && (!zm.is_none())) { xa_be_wasm_wrap(dt, head(r0)) } else { head(r0) }) });
                 let r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a1);
                 let opc = (if (op == "l.shl") { 134 } else { (if (op == "l.shr") { 136 } else { 135 }) });
                 vec![xa_be_wasm_wrap(dt, cons(opc, head(r1))), tail(r1), 126]
