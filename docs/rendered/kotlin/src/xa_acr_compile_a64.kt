@@ -1306,7 +1306,9 @@ fun xaAcrCompileUserFormsA64(forms: Any?, o2P: Any?, preemptP: Any?, capsStr: An
             val dataNorm0 = nth(5L, vv)
             val userLfuncs = xaAirModFuncs(lmod1)
             val uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null)
-            val optUserRefs0 = if (bcloRefs1 == null) uRefs0 else xaRevPrepend(bcloRefs1, uRefs0)
+            val hasStPut = xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0)
+            val hasStTake = xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0)
+            val optUserRefs0 = xaAcrAddStashOptRefs(uRefs0, if (bcloRefs1 == null) uRefs0 else xaRevPrepend(bcloRefs1, uRefs0))
             val optUserRefs1 = Pair("rt_acr_gc_run", optUserRefs0)
             val optUserRefs = if (preemptP != null) Pair("rt_acr_poll_slow", optUserRefs1) else optUserRefs1
             val asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null)
@@ -1349,7 +1351,7 @@ fun xaAcrCompileUserFormsA64(forms: Any?, o2P: Any?, preemptP: Any?, capsStr: An
                 val bcloTbl = xaAirRtBcloTable()
                 val bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
                 val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null)
-                val uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0)
+                val uRefs1 = xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), null)
                 val asmRefs = xaAcrRtStockAsmRefs()
                 val uRefs = if (asmRefs == null) uRefs1 else xaAppendFast(asmRefs, uRefs1)
                 val extraRoots = xaAppendFast(uRefs, xaBeA64ExtraRoots(cmod0c, bcloFlbls, null))
@@ -1370,7 +1372,24 @@ fun xaAcrCompileUserFormsA64(forms: Any?, o2P: Any?, preemptP: Any?, capsStr: An
                 val optPl = if (xaAirErrP(optRes) != null) error(optRes.second) else optRes.second
                 val optChunks = nth(0L, optPl)
                 val cmod2 = xaBeA64CmodResetCode(nth(1L, optPl))
-                val asmChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(xaAcrShakeAsm(a64AsmIr, "lbl", shaken), 0L, xaBeA64StreamNew(0L, null)))
+                val stA640 = if (hasStPut != null) listOf(listOf("lbl", "rt_b_recv_stash_put"), listOf("b", "rt_acr_recv_stash_put")) else null
+                val stA64 = run {
+                    if (hasStTake != null) {
+                        xaAppendFast(
+                            stA640,
+                            listOf(listOf("lbl", "rt_b_recv_stash_take"), listOf("b", "rt_acr_recv_stash_take"))
+                        )
+                    } else {
+                        stA640
+                    }
+                }
+                val asmChunk = xaBeA64StreamFinishChunk(
+                    xaBeA64StreamAddFnIr(
+                        xaAppendFast(stA64, xaAcrShakeAsm(a64AsmIr, "lbl", shaken)),
+                        0L,
+                        xaBeA64StreamNew(0L, null)
+                    )
+                )
                 val ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
                 val modf = ipr.first
                 val initIr = ipr.second
