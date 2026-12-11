@@ -54,6 +54,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -210,6 +213,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2135,6 +2149,9 @@ func xarGoPreludeValues(used map[any]any) string {
 			"\t\t\t}\n",
 			"\t\t}\n",
 			"\t\treturn true\n",
+			"\tcase AlPair:\n",
+			"\t\ty, ok := b.(AlPair)\n",
+			"\t\treturn ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)\n",
 			"\tdefault:\n",
 			"\t\treturn alEq(a, b)\n",
 			"\t}\n",
@@ -2317,6 +2334,17 @@ func xarGoPreludeVectorOps(used map[any]any) string {
 			"\t\treturn int64(len(x))\n",
 			"\tcase map[any]any:\n",
 			"\t\treturn int64(len(x))\n",
+			"\tcase AlPair:\n",
+			"\t\tvar n int64\n",
+			"\t\tcur := v\n",
+			"\t\tfor p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {\n",
+			"\t\t\tn++\n",
+			"\t\t\tcur = p.Tail\n",
+			"\t\t}\n",
+			"\t\tif s, ok := cur.([]any); ok {\n",
+			"\t\t\tn += int64(len(s))\n",
+			"\t\t}\n",
+			"\t\treturn n\n",
 			"\tdefault:\n",
 			"\t\treturn 0\n",
 			"\t}\n",
@@ -2548,7 +2576,9 @@ func xarGoRenderPrelude(body any) any {
 	u5 := func() any {
 		if (alTruthy(xarStrContainsP(body, "AlPair")) ||
 			alHas(u4, "alListHeadOr") ||
-			alHas(u4, "alVecFromList")) {
+			alHas(u4, "alVecFromList") ||
+			alHas(u4, "alLen") ||
+			alHas(u4, "alEqual")) {
 			return alPut(u4, "AlPair", true)
 		} else {
 			return u4

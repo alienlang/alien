@@ -2547,7 +2547,12 @@ xaire_evac_finish(Val, Stk, DeadGens, OuterGen, Evst) ->
                                         true -> Done_2 = al_cons(Val, al_nth(3, Fr)),
                                         Todo_2 = al_nth(4, Fr),
                                         case (Todo_2 =:= nil orelse Todo_2 =:= []) of
-                                            true -> xaire_evac_finish(xaire_mk_clo(al_nth(2, Fr), lists:reverse(Done_2)), Rem, DeadGens, OuterGen, Evst);
+                                            true ->
+                                                Nclo = case al_truthy(al_nth(1, Fr)) of
+                                                    true -> ['xaire-clo', al_nth(2, Fr), lists:reverse(Done_2), builtin];
+                                                    false -> xaire_mk_clo(al_nth(2, Fr), lists:reverse(Done_2))
+                                                end,
+                                                xaire_evac_finish(Nclo, Rem, DeadGens, OuterGen, Evst);
                                             false ->
                                                 xaire_evac_push(
                                                     al_car(Todo_2),
@@ -2645,12 +2650,13 @@ xaire_evac_push(V, Stk, DeadGens, OuterGen, Evst) ->
                 end;
                 false -> case al_truthy(xaire_tag_head_p(V, 'xaire-clo')) of
                     true -> Caps = al_nth(2, V),
+                    IsBclo = (al_pairp(al_cdr(al_cdr(al_cdr(V)))) andalso (al_nth(3, V) =:= builtin)),
                     case (Caps =:= nil orelse Caps =:= []) of
                         true -> xaire_evac_finish(V, Stk, DeadGens, OuterGen, Evst);
                         false ->
                             xaire_evac_push(
                                 al_car(Caps),
-                                al_cons(['ev-clo', 0, al_nth(1, V), nil, al_cdr(Caps)], Stk),
+                                al_cons(['ev-clo', IsBclo, al_nth(1, V), nil, al_cdr(Caps)], Stk),
                                 DeadGens,
                                 OuterGen,
                                 Evst

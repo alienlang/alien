@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 28 fns, 0 structs | 24 effectful]
+// [Alien pure view (cpp) | 29 fns, 0 structs | 25 effectful]
 
 #include <any>
 #include <cstddef>
@@ -250,8 +250,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -336,7 +335,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2081,6 +2085,62 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
   );
 }
 
+/// Runs self-test cases `67a`..`67d`: map-fold tailcall ret-guard frame preservation and failure trapping,
+/// v.fma lane-count mismatch trap, and arena evacuation preserving builtin-closure dispatch tags.
+// local
+// effects: (!io !try)
+[[nodiscard]] XaaeStList xaire_tests_22_audit(XaaeStList acc) {
+  const auto m67a = "(air-module m67a\n                 (func id_fn ((x val)) -> (val)\n                   (block entry ((x val)) (ret x)))\n                 (func cb_ok ((acc val) (k val) (v val)) -> (val)\n                   (block entry ((acc val) (k val) (v val))\n                     (= s (h.add acc v))\n                     (tailcall (sym id_fn) s (attr ret-guard \"fix\"))))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= m0 (call.rt (sym rt_b_make_map)))\n                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))\n                     (= k2 (h.const (str \"b\"))) (= v2 (h.const 2))\n                     (= k3 (h.const (str \"c\"))) (= v3 (h.const 3))\n                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))\n                     (= m2 (call.rt (sym rt_b_map_put) m1 k2 v2))\n                     (= m3 (call.rt (sym rt_b_map_put) m2 k3 v3))\n                     (= clo (h.clo.new cb_ok))\n                     (= z (h.const 0))\n                     (= r (call.rt (sym rt_b_map_fold) clo z m3))\n                     (ret r))))";
+  const auto m67b = "(air-module m67b\n                 (func bad_fn ((x val)) -> (val)\n                   (block entry ((x val)) (= s (h.const (str \"oops\"))) (ret s)))\n                 (func cb_bad ((acc val) (k val) (v val)) -> (val)\n                   (block entry ((acc val) (k val) (v val))\n                     (= s (h.add acc v))\n                     (tailcall (sym bad_fn) s (attr ret-guard \"fix\"))))\n                 (func thunk () -> (val)\n                   (block entry ()\n                     (= m0 (call.rt (sym rt_b_make_map)))\n                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))\n                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))\n                     (= clo (h.clo.new cb_bad))\n                     (= z (h.const 0))\n                     (= r (call.rt (sym rt_b_map_fold) clo z m1))\n                     (ret r)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= th (h.clo.new thunk))\n                     (= r (call.rt (sym rt_b_xa_try) th))\n                     (ret r))))";
+  const auto m67c = "(air-module m67c\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= f1 (h.const (f 1.0)))\n                     (= v4 (v.broadcast (vec f64 4) f1))\n                     (= v2 (v.broadcast (vec f64 2) f1))\n                     (= r (v.fma v4 v2 v2))\n                     (ret r))))";
+  const auto m67d = "(air-module m67d\n                 (func + ((a val) (b val)) -> (val)\n                   (block entry ((a val) (b val)) (= c (h.const 999)) (ret c)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (h.arena.enter)\n                     (= b (call.rt (sym rt_b_string_to_number) (str \"9223372036854775807\")))\n                     (= c (h.clo.new __xa_b_+ b))\n                     (= ev (h.arena.exit c))\n                     (= one (h.const 1))\n                     (= r (call.clo ev one))\n                     (ret r))))";
+  [[maybe_unused]] const auto _x_th_1 = acc;
+  [[maybe_unused]] const auto _x_th_2 = xaire_st_check(
+    "67a.map_fold_tail_retguard_ok",
+    m67a,
+    "xa_main",
+    nullptr,
+    int64_t{20000},
+    false,
+    al_sym("done"),
+    "6",
+    _x_th_1
+  );
+  [[maybe_unused]] const auto _x_th_3 = xaire_st_check(
+    "67b.map_fold_tail_retguard_trap",
+    m67b,
+    "xa_main",
+    nullptr,
+    int64_t{20000},
+    false,
+    al_sym("done"),
+    "#(err \"ret-guard failed: expected fix\")",
+    _x_th_2
+  );
+  [[maybe_unused]] const auto _x_th_4 = xaire_st_check(
+    "67c.simd_vfma_lane_mismatch",
+    m67c,
+    "xa_main",
+    nullptr,
+    int64_t{10000},
+    false,
+    al_sym("trap"),
+    "type",
+    _x_th_3
+  );
+  return xaire_st_check(
+    "67d.arena_evac_builtin_clo_caps",
+    m67d,
+    "xa_main",
+    nullptr,
+    int64_t{10000},
+    false,
+    al_sym("done"),
+    "9223372036854775808",
+    _x_th_4
+  );
+}
+
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
 // effects: (!io !try)
@@ -2107,7 +2167,8 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
   [[maybe_unused]] const auto _x_th_20 = xaire_tests_19(_x_th_19);
   [[maybe_unused]] const auto _x_th_21 = xaire_tests_20_t21(_x_th_20);
   [[maybe_unused]] const auto _x_th_22 = xaire_tests_21_html(_x_th_21);
-  return al_reverse(_x_th_22);
+  [[maybe_unused]] const auto _x_th_23 = xaire_tests_22_audit(_x_th_22);
+  return al_reverse(_x_th_23);
 }
 
 /// Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

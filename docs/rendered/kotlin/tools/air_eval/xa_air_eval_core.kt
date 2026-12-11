@@ -2751,7 +2751,8 @@ fun xaireEvacFinish(`val`: Any?, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGe
                 val done = Pair(`val`, nth(3L, fr))
                 val todo = nth(4L, fr)
                 if (todo == null) {
-                    return xaireEvacFinish(xaireMkClo(nth(2L, fr), reverse(done)), rem, deadGens, outerGen, evst)
+                    val nclo = if (nth(1L, fr) != null) listOf("xaire-clo", nth(2L, fr), reverse(done), "builtin") else xaireMkClo(nth(2L, fr), reverse(done))
+                    return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst)
                 } else {
                     return xaireEvacPush(
                         todo.first,
@@ -2855,12 +2856,13 @@ fun xaireEvacPush(v: Any?, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGen: Lon
         }
         xaireTagHeadP(v, "xaire-clo") -> {
             val caps = nth(2L, v)
+            val isBclo = (pairp(v.second.second.second) && nth(3L, v) == "builtin")
             if (caps == null) {
                 return xaireEvacFinish(v, stk, deadGens, outerGen, evst)
             } else {
                 return xaireEvacPush(
                     caps.first,
-                    Pair(listOf("ev-clo", 0L, nth(1L, v), null, caps.second), stk),
+                    Pair(listOf("ev-clo", isBclo, nth(1L, v), null, caps.second), stk),
                     deadGens,
                     outerGen,
                     evst
