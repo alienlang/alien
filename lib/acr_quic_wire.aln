@@ -606,8 +606,9 @@
         (if (and (not (null r)) (fx= (cdr r) (len raw))) (imin (car r) (max-stream-count)) -1))))
 
   ;; Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-  ;; or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-  ;; without Retry, neither side sends 0x10.
+  ;; or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+  ;; 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+  ;; and without Retry neither side sends 0x10.
   (def peer-tp-flow ((m (map i64 str)) (fl QFlow) (client bool) (dcid str) (odcid str)) -> (? QFlow)
     (let* ((idle (tp-get m 1 0))
            (udp (tp-get m 3 65527))
@@ -621,11 +622,17 @@
            (mad (tp-get m 11 25))
            (acl (tp-get m 14 2))
            (mig-bad (and (has m 12) (not (fx= (len (get m 12)) 0))))
+           (srt-bad (and (has m 2) (not (fx= (len (get m 2)) 16))))
+           (pa-bad (and (has m 13)
+                        (let ((pa (get m 13)))
+                          (or (fx< (len pa) 41)
+                              (let ((cl (byte pa 24)))
+                                (or (fx> cl 20) (not (fx= (len pa) (fx+ 41 cl)))))))))
            (cid-ok (and (has m 15) (equal (get m 15) dcid)))
            (odcid-ok (or (not client) (and (has m 0) (equal (get m 0) odcid))))
            (role-ok (if client (not (has m 16))
                       (not (or (has m 0) (has m 2) (has m 13) (has m 16)))))
-           (bad (or mig-bad (fx< idle 0) (fx< udp 1200) (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0)
+           (bad (or mig-bad srt-bad pa-bad (fx< idle 0) (fx< udp 1200) (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0)
                     (fx< mb 0) (fx< mu 0)
                     (fx< ade 0) (fx> ade 20) (fx< mad 0) (fx>= mad 16384) (fx< acl 2))))
       (if (or bad (not cid-ok) (not odcid-ok) (not role-ok)) nil

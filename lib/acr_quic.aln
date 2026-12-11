@@ -994,12 +994,12 @@
                  (ku2 (qtx/kuopenres-ku res)))
             (cond
               ((fx= st 0) (open-failed c-ex ku2))
-              ((reserved-set nil (qtx/kuopenres-b0 res)) (if (fx= st 2) (fail c-ex 10 "reserved header bits set") c-ex))
+              ((reserved-set nil (qtx/kuopenres-b0 res)) (fail c-ex 10 "reserved header bits set"))
               ((quic-pn-window-dup (qspace-rx-ranges sp2) (qspace-rx-floor sp2) (qtx/kuopenres-pn res)) c-ex)
               (t
                (let* ((up (make-qpacket (qtx/kuopenres-pn res) (qtx/kuopenres-payload res) (qtx/kuopenres-b0 res)))
                       (fs (quic-decode-frames (qpacket-payload up))))
-                 (if (null fs) c-ex
+                 (if (null fs) (fail c-ex 7 "frame encoding error")
                    (let* ((c0 (commit-1rtt-ku c-ex sp2 rx res st ku2 now))
                           (sp2b (qconn-sp2 c0))
                           (p0 (qconn-path c0)))
