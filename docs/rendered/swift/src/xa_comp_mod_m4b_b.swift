@@ -1294,7 +1294,7 @@ func xaAirM4bFinishHmodPar(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _ hfuncs:
     let wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, [:]))
     let dataKinds = wcr.1
     let kdCtx = xaAirOptKdCollectSeeds(wcr.0, modData)
-    let ptw = (prof == nil ? xaAirPwfPtwParPrep(wcr.0, dataKinds, modData, fnLblMap0) : [wcr.0, nil, nil])
+    let ptw = ((xaCmodO2P(cmod0) != nil && prof == nil) ? xaAirPwfPtwParPrep(wcr.0, dataKinds, modData, fnLblMap0) : [wcr.0, nil, nil])
     let regFns = ((nth(2, ptw)) == nil ? hfuncs : xaAppendFast(hfuncs, nth(2, ptw)))
     let fnLblMap1 = xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0)
     let cmod0b = xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0)

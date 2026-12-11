@@ -2196,7 +2196,11 @@ xa_air_wproof_retarget_fn_opt(Ss, Tw, Gefs, Cps, Subst, Fi, Fn, Acc) ->
                             );
                         false -> Sfs0
                     end,
-                    Have0 = xa_air_wproof_facts_union(Sfs, W3),
+                    Sfs1 = case ((Gefs =:= nil orelse Gefs =:= []) andalso al_truthy(xa_air_wproof_any_shape_p(Efs))) of
+                        true -> xa_air_wproof_facts_union(Sfs, xa_air_wproof_shape_up(Efs, Sfs, nil));
+                        false -> Sfs
+                    end,
+                    Have0 = xa_air_wproof_facts_union(Sfs1, W3),
                     Have = xa_air_wproof_facts_union(Have0, xa_air_wproof_shape_up(Efs, Have0, nil)),
                     xa_air_wproof_retarget_fn_opt(
                         al_cdr(Ss),
@@ -2207,7 +2211,7 @@ xa_air_wproof_retarget_fn_opt(Ss, Tw, Gefs, Cps, Subst, Fi, Fn, Acc) ->
                         Fi,
                         Fn,
                         case al_truthy(xa_air_wproof_facts_sub_p(Efs, Have)) of
-                            true -> al_put(Acc, xa_air_wproof_site_key(al_at(S, 0), al_at(S, 1)), [xa_air_wproof_twin_name(al_at(S, 2)), xa_air_wproof_wits(Efs, Sfs, nil)]);
+                            true -> al_put(Acc, xa_air_wproof_site_key(al_at(S, 0), al_at(S, 1)), [xa_air_wproof_twin_name(al_at(S, 2)), xa_air_wproof_wits(Efs, Sfs1, nil)]);
                             false -> Acc
                         end
                     )
@@ -2774,7 +2778,7 @@ end, DataKinds);
                             Fns1 = xa_air_wproof_merge_final(Fns, FinM2, nil),
                             Wr = xa_air_wproof_w3_rounds_inc(SlW, xa_air_wproof_sl_keys(SlW, #{}), FinM2, DataKinds, Tw0, 4, Nm),
                             Tw = al_car(Wr),
-                            Sl = al_cdr(Wr),
+                            Sl = xa_air_wproof_sl_add_extra_shape(Fns1, FinM2, Nm, Tw, SfsM, al_cdr(Wr)),
                             Sm = xa_air_wproof_all_sites(Sl, FinM2, Tw, #{}),
                             Live = xa_air_wproof_live(maps:keys(FinM2), Sm, #{}),
                             case (al_len(Live) =:= 0) of

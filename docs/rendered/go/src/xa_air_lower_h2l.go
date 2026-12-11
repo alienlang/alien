@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4758,6 +4758,58 @@ func xaAirWproofSlKeys(sl any, m map[any]any) map[any]any {
 		return m
 	} else {
 		return xaAirWproofSlKeys(alTail(sl), alPut(m, alHead(alHead(sl)), true))
+	}
+}
+
+// Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
+// local
+// !unique: acc: !map, -> !map
+func xaAirWproofTwExtraShape(ks any, tw any, sfsM any, acc map[any]any) map[any]any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return xaAirWproofTwExtraShape(
+			alTail(ks),
+			tw,
+			sfsM,
+			func() any { if ((!(alHas(sfsM, k))) && alTruthy(xaAirWproofAnyShapeP(alGet(tw, k)))) { return alPut(acc, k, true) }; return acc }(),
+		)
+	}
+}
+
+// Append site lists for finalized callers in `fns` not yet in `sl-m` that witness a shape fact for a W3 non-`sfs-m` twin in `tsh`.
+// local
+func xaAirWproofSlAddShLoop(fns any, fm any, nm any, tsh any, slM any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		k := xaAirFnName(fn)
+		if alHas(slM, k) {
+			return xaAirWproofSlAddShLoop(alTail(fns), fm, nm, tsh, slM, acc)
+		} else {
+			blks := xaAirFnBlocks(fn)
+			role := xaAirWproofRoleBlks(blks, 0, alLen(blks), fm, tsh, true, 0)
+			return xaAirWproofSlAddShLoop(
+				alTail(fns),
+				fm,
+				nm,
+				tsh,
+				slM,
+				func() any { if ((!((role & 4) == 0)) && (!((role & 8) == 0))) { return alCons(alCons(k, xaAirWproofFnSites(fn, fm, nm)), acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Extend `sl` with any non-`wcs` shape-witness callers of W3 twins that gained a `shape` entry fact without being in `sfs-m`.
+func xaAirWproofSlAddExtraShape(fns any, fm any, nm any, tw any, sfsM any, sl any) any {
+	tsh := xaAirWproofTwExtraShape(mapKeys(tw), tw, sfsM, map[any]any{})
+	if (alLen(tsh) == 0) {
+		return sl
+	} else {
+		return xaAirWproofSlAddShLoop(fns, fm, nm, tsh, xaAirWproofSlKeys(sl, map[any]any{}), sl)
 	}
 }
 

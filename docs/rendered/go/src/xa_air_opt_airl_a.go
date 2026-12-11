@@ -3789,7 +3789,7 @@ func xaAirPwfPtwValParamP(ps any) any {
 	}
 }
 
-// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` and `xa-air-ptw-forbid-attr-p` invariants.
 // local
 func xaAirPwfPtwEligP(fn any) any {
 	nm := xaAirFnName(fn)
@@ -3818,9 +3818,14 @@ func xaAirPwfPtwEligP(fn any) any {
 														(!(alTruthy(xaAirVHasAttrP(at, "ffi-export")))),
 														func() any {
 															return alAnd(
-																(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
+																(!alTruthy(xaAirPtwForbidAttrP(fn))),
 																func() any {
-																	return xaAirPwfPtwValParamP(xaAirBlkParams(alVecRef(bs, 0)))
+																	return alAnd(
+																		(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
+																		func() any {
+																			return xaAirPwfPtwValParamP(xaAirBlkParams(alVecRef(bs, 0)))
+																		},
+																	)
 																},
 															)
 														},
@@ -4129,7 +4134,7 @@ func xaAirPwfPtwTag(lfns any, acc any) any {
 }
 
 // Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
-// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 // retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 	sc := xaAirPwfPtwScanAll(hfuncs, map[any]any{}, map[any]any{}, nil)
@@ -4155,7 +4160,7 @@ func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 					return xaAirOptParStripIdx(alTail(m), nil)
 				}
 			}()
-			mid := xaAirPtwModPass(pre, modData)
+			mid := xaAirPtwModPassSafe(pre, modData)
 			if alEq(mid, pre) {
 				return []any{hfuncs, nil, nil}
 			} else {

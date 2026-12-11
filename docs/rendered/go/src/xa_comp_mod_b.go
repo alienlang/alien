@@ -200,9 +200,12 @@ func xaParPackStr(s any, pos any, cacc any, revIdx any, pkFwd any, relsFwd any) 
 	}
 }
 
-// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
+// Pack a chunk's code accumulator into an `i64-vec` and indexed relocations (`!i64-vec` native, list fallback on Stage-0 VM).
 func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
-	if ((revIdx == 0) && (pkFwd == nil) && (relsFwd == nil)) {
+	if ((revIdx == 0) &&
+		(pkFwd == nil) &&
+		(relsFwd == nil) &&
+		(!(alEq(i64VecMake(0, 0), i64VecMake(0, 0))))) {
 		total := xaParCountCacc(cacc, 0)
 		if (total == 0) {
 			return []any{0, i64VecMake(0, 0), nil}
