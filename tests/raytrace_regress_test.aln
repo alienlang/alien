@@ -365,6 +365,19 @@
          (all-unit-normals? (mc/mesh-normals s3) 0 (f64-vec-len (mc/mesh-normals s3)))
          ax-ok)))
 
+;; M14: forged BvhConfig fields (negative/huge max-depth, zero max-leaf, NaN/negative SAH costs) clamp cleanly without raising or poisoning SAH.
+(def- m14-forged-bvh-config? () -> bool
+  (let* ((m (rs/cornell-mesh))
+         (nan (f64/ 0.0 0.0))
+         (ok-one (lambda ((cfg bb/BvhConfig)) -> bool
+                   (match (bb/bvh-build-cfg m cfg)
+                     ((res/Ok b) (and (mc/f64-finite? (bb/bvh-sah-cost b)) (fx> (bb/bvh-node-count b) 0)))
+                     ((res/Err _) nil)))))
+    (and (funcall ok-one (bb/make-bvhconfig 16 4 -100 1.0 1.0))
+         (funcall ok-one (bb/make-bvhconfig 16 4 100000000 1.0 1.0))
+         (funcall ok-one (bb/make-bvhconfig 0 0 64 nan -2.0))
+         (funcall ok-one (bb/make-bvhconfig 99 999 64 1.0 (f64/ 1.0 0.0))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry points
 ;; ---------------------------------------------------------------------------
@@ -390,7 +403,8 @@
                               (cons "m10-scene-scale" m10-scene-scale?)
                               (cons "m11-transforms-and-format" m11-transforms-and-format?)
                               (cons "m12-subnormal-and-bounds" m12-subnormal-and-bounds?)
-                              (cons "m13-tiny-unit-and-aniso" m13-tiny-unit-and-aniso?))
+                              (cons "m13-tiny-unit-and-aniso" m13-tiny-unit-and-aniso?)
+                              (cons "m14-forged-bvh-config" m14-forged-bvh-config?))
                         (run-h3))))
     (if (fx= fails 0) "ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression checks"))))
 
