@@ -1928,14 +1928,30 @@
 
 ;; Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 ;; makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-;; them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+;; them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+;; another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 (def xa-be-x64-dss-nhr-selftest ()
-  (if (and (equal (xa-be-x64-st-dss-nhr-kept 1515870806) (list t t nil))
-           (equal (xa-be-x64-st-dss-nhr-kept 1515870800) (list t nil nil))
-           (equal (xa-be-x64-st-dss-nhr-kept 1515870726) (list nil t nil))
-           (equal (xa-be-x64-st-dss-nhr-kept 0) (list nil nil nil)))
-    t
-    (error "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")))
+  (let* ((emg-ir (list (list 0 "f_emg") (list 18 5) (list 1 5 4) (list 20 2) (list 12 4 48)
+                       (list 3 5 -48 1) (list 1 1 7) (list 3 5 -40 1) (list 2 1 5 -48)
+                       (list 3 5 -48 1) (list 1 1 6) (list 3 5 -32 1) (list 2 1 5 -48)
+                       (list 14 6 5 -24) (list 4 7 1) (list 9 "rt_b_string_append")
+                       (list 0 9) (list 96 5 -48 0) (list 95 0 5 -48)
+                       (list 2 0 5 -40) (list 1 4 5) (list 19 5) (list 21)))
+         (emg-out (xa-be-x64-liveness-opt-r3 emg-ir nil nil nil -1000000000 nil))
+         (dss-gc-lea (xa-be-x64-dss-scan-ex
+                       (list (list 14 6 5 -24) (list 3 5 -48 1) (list 21)) -24 -1000000000 (map)))
+         (dss-raw-lea (xa-be-x64-dss-scan-ex
+                        (list (list 14 6 5 -48) (list 3 5 -48 1) (list 21)) -24 -1000000000 (map))))
+    (if (and (equal (xa-be-x64-st-dss-nhr-kept 1515870806) (list t t nil))
+             (equal (xa-be-x64-st-dss-nhr-kept 1515870800) (list t nil nil))
+             (equal (xa-be-x64-st-dss-nhr-kept 1515870726) (list nil t nil))
+             (equal (xa-be-x64-st-dss-nhr-kept 0) (list nil nil nil))
+             (not (xa-be-x64-ir-has-exact-op-p emg-out (list 3 5 -48 1)))
+             (not (xa-be-x64-ir-has-exact-op-p emg-out (list 2 1 5 -48)))
+             (not (eq dss-gc-lea 'bail))
+             (eq dss-raw-lea 'bail))
+      t
+      (error "x64 selftest: dead-slot-store / emergency-scratch liveness regression failed"))))
 
 ;; Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
 ;; r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
