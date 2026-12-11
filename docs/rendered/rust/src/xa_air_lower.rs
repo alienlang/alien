@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 243 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2868,32 +2868,21 @@ pub fn xa_air_l_apply_retcnt_defs(defs: Val, fn_ret_map: Val, exact_m: Val, fn_s
     } else {
         let d = head(defs);
         let fname = nth(0, d);
-        let params = nth(1, d);
         let rc = xa_sb_get_val(fname, fn_ret_map);
-        let caps = nth(3, d);
-        let fbip = (if (xa_list_len(d) > 10) { nth(10, d) } else { None });
-        let nd = xa_append_fast(
-            vec![
-                fname,
-                params,
-                rc,
-                caps,
-                nth(4, d),
-                nth(5, d),
-                nth(6, d),
-                nth(7, d),
-                nth(8, d),
-                nth(9, d),
-                fbip
-            ],
-            xa_air_l_def_tail(d, 11)
+        let ex = xa_sb_get_val(fname, exact_m);
+        let old_sig = xa_sb_get_val(fname, fn_sigs);
+        let same = (
+            (rc == nth(2, d)) &&
+            (
+                ex.is_none() &&
+                (pairp(old_sig) && ((xa_list_len(old_sig) >= 5) && (nth(4, old_sig)).is_none()))
+            )
         );
-        let nsigs = xa_sb_put(
-            fname,
-            vec![xa_list_len(params), rc, caps, nth(7, d), xa_sb_get_val(fname, exact_m)],
-            fn_sigs
-        );
-        xa_air_l_apply_retcnt_defs(tail(defs), fn_ret_map, exact_m, nsigs, cons(nd, acc))
+        if al_truthy(&(same)) {
+            xa_air_l_apply_retcnt_defs(tail(defs), fn_ret_map, exact_m, fn_sigs, cons(d, acc))
+        } else {
+            xa_air_l_apply_retcnt_upd(d, fname, rc, ex, tail(defs), fn_ret_map, exact_m, fn_sigs, acc)
+        }
     }
 }
 
@@ -5050,5 +5039,35 @@ pub fn xa_air_l_ret_guards_covered_p(caller: Val, callee: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed.
+// local
+fn xa_air_l_apply_retcnt_upd(d: Val, fname: Val, rc: Val, ex: Val, rest: Val, fn_ret_map: Val, exact_m: Val, fn_sigs: Val, acc: Val) -> Val {
+    let params = nth(1, d);
+    let caps = nth(3, d);
+    let fbip = (if (xa_list_len(d) > 10) { nth(10, d) } else { None });
+    let nd = if (rc == nth(2, d)) {
+        d
+    } else {
+        xa_append_fast(
+            vec![
+                fname,
+                params,
+                rc,
+                caps,
+                nth(4, d),
+                nth(5, d),
+                nth(6, d),
+                nth(7, d),
+                nth(8, d),
+                nth(9, d),
+                fbip
+            ],
+            xa_air_l_def_tail(d, 11)
+        )
+    };
+    let nsigs = xa_sb_put(fname, vec![xa_list_len(params), rc, caps, nth(7, d), ex], fn_sigs);
+    xa_air_l_apply_retcnt_defs(rest, fn_ret_map, exact_m, nsigs, cons(nd, acc))
 }
 

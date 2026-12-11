@@ -1400,7 +1400,9 @@ export namespace acr_ets {
       } else {
         const nms = ((nowNs > 0n) ? nowMs : al_wrap(al_div(sysTimeNs(), 1000000n)));
         const w1: bigint[] = wh.wheelAdvance(w, nms); // !unique
-        return strTtlPut(meta, slab, bigs, bfree, tn, w1, key, val, true, etsCalcExp(nms, ttlMs), from, ref_2);
+        const wcur = wh.wheelCur(w1);
+        const effMs = ((nms < wcur) ? wcur : nms);
+        return strTtlPut(meta, slab, bigs, bfree, tn, w1, key, val, true, etsCalcExp(effMs, ttlMs), from, ref_2);
       }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsCmdGet")) {

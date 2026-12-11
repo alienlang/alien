@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2998,28 +2998,19 @@ func xaAirLApplyRetcntDefs(defs any, fnRetMap any, exactM any, fnSigs any, acc a
 	} else {
 		d := alHead(defs)
 		fname := nth(0, d)
-		params := nth(1, d)
 		rc := xaSbGetVal(fname, fnRetMap)
-		caps := nth(3, d)
-		fbip := func() any { if (xaListLen(d) > 10) { return nth(10, d) }; return nil }()
-		nd := xaAppendFast(
-			[]any{
-				fname,
-				params,
-				rc,
-				caps,
-				nth(4, d),
-				nth(5, d),
-				nth(6, d),
-				nth(7, d),
-				nth(8, d),
-				nth(9, d),
-				fbip,
-			},
-			xaAirLDefTail(d, 11),
-		)
-		nsigs := xaSbPut(fname, []any{xaListLen(params), rc, caps, nth(7, d), xaSbGetVal(fname, exactM)}, fnSigs)
-		return xaAirLApplyRetcntDefs(alTail(defs), fnRetMap, exactM, nsigs, alCons(nd, acc))
+		ex := xaSbGetVal(fname, exactM)
+		oldSig := xaSbGetVal(fname, fnSigs)
+		same := ((rc == nth(2, d)) &&
+			(ex == nil) &&
+			pairp(oldSig) &&
+			(xaListLen(oldSig) >= 5) &&
+			(nth(4, oldSig) == nil))
+		if alTruthy(same) {
+			return xaAirLApplyRetcntDefs(alTail(defs), fnRetMap, exactM, fnSigs, alCons(d, acc))
+		} else {
+			return xaAirLApplyRetcntUpd(d, fname, rc, ex, alTail(defs), fnRetMap, exactM, fnSigs, acc)
+		}
 	}
 }
 
@@ -5667,5 +5658,37 @@ func xaAirLRetGuardsCoveredP(caller any, callee any) any {
 	} else {
 		return nil
 	}
+}
+
+// Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed.
+// local
+func xaAirLApplyRetcntUpd(d any, fname any, rc any, ex any, rest any, fnRetMap any, exactM any, fnSigs any, acc any) any {
+	params := nth(1, d)
+	caps := nth(3, d)
+	fbip := func() any { if (xaListLen(d) > 10) { return nth(10, d) }; return nil }()
+	nd := func() any {
+		if (rc == nth(2, d)) {
+			return d
+		} else {
+			return xaAppendFast(
+				[]any{
+					fname,
+					params,
+					rc,
+					caps,
+					nth(4, d),
+					nth(5, d),
+					nth(6, d),
+					nth(7, d),
+					nth(8, d),
+					nth(9, d),
+					fbip,
+				},
+				xaAirLDefTail(d, 11),
+			)
+		}
+	}()
+	nsigs := xaSbPut(fname, []any{xaListLen(params), rc, caps, nth(7, d), ex}, fnSigs)
+	return xaAirLApplyRetcntDefs(rest, fnRetMap, exactM, nsigs, alCons(nd, acc))
 }
 

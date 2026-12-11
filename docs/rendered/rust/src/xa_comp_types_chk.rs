@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2951,6 +2951,129 @@ pub fn xa_strict_check_mod(mod_: Val) -> Val {
     }
 }
 
+/// Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+/// closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+pub fn xa_infer_types_mod_chk_subset(mod_: Val, chk_names: Val) -> Val {
+    let _cf = xa_check_strict_notc_conflict(mod_);
+    let strict_p = xa_cmod_strict_types_p(mod_);
+    let tt0 = xa_cmod_typtbl(mod_);
+    let hasexp = (if al_truthy(&(strict_p)) { strict_p } else { (!al_truthy(&(xa_typ_table_empty_p(tt0)))) });
+    let st0pre = (if tt0.is_none() { None } else { head(tail(tt0)) });
+    let untyped_ho = if hasexp.is_none() {
+        if (!st0pre.is_none()) {
+            if al_truthy(&(xa_sb_has_p(" ?has_ho_strong", st0pre))) {
+                (xa_cmod_sandbox_p(mod_).is_none() && (xa_sb_has_p(" ?o2_transformed", st0pre)).is_none())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if (hasexp.is_none() &&
+        untyped_ho.is_none() &&
+        xa_cmod_o2_p(mod_).is_none() &&
+        xa_nte_needed_p(st0pre).is_none()) {
+        true
+    } else {
+        let ft0 = (if tt0.is_none() { None } else { head(tt0) });
+        let st0 = (if tt0.is_none() { None } else { head(tail(tt0)) });
+        let names = xa_cmod_xcmfunord(mod_);
+        let funs = xa_cmod_xcmfuns(mod_);
+        let synced = xa_typ_sync_fix_loop(names, funs, ft0, xa_cmod_xcmfixparams(mod_));
+        let ft0s = head(synced);
+        let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none());
+        let _sck = if (al_truthy(&(strict_p)) &&
+                notc.is_none() &&
+                (st0.is_none() || (xa_sb_has_p(" ?o2_transformed", st0)).is_none())) {
+            xa_strict_check_mod(mod_)
+        } else {
+            true
+        };
+        let run_gtyp = if notc.is_none() {
+            if al_truthy(&(untyped_ho)) {
+                untyped_ho
+            } else {
+                if al_truthy(&(hasexp)) {
+                    if al_truthy(&(if al_truthy(&(strict_p)) {
+                            strict_p
+                        } else {
+                            al_or(
+                                xa_sb_has_p(" ?has_gen", st0),
+                                || al_or(xa_sb_has_p(" ?has_ho", st0), || xa_sb_has_p(" ?has_ho_strong", st0))
+                            )
+                        })) {
+                        (st0.is_none() || (xa_sb_has_p(" ?o2_transformed", st0)).is_none())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let ut0 = xa_cmod_utbl(mod_);
+        let msets = (if al_truthy(&(notc)) { HashMap::new() } else { (if ((!ut0.is_none()) && al_truthy(&(xa_sb_has_p(" ?saw_setq_scan", ut0)))) { {
+            let sfns = xa_sb_get_val(" ?setq_fns", ut0);
+            if sfns.is_none() {
+                HashMap::new()
+            } else {
+                xa_typ_build_msets(sfns, funs, HashMap::new())
+            }
+        } } else { xa_typ_build_msets(names, funs, HashMap::new()) }) });
+        let ft1 = (if al_truthy(&(notc)) { ft0s } else { xa_typ_infer_round(names, funs, ft0s, st0, msets) });
+        let ft2 = if (al_truthy(&(notc)) || al_eq(ft1, ft0s)) {
+            ft1
+        } else {
+            xa_typ_infer_round(names, funs, ft1, st0, msets)
+        };
+        let ftc0 = if (al_truthy(&(notc)) || al_eq(ft0s, ft0)) {
+            ft2
+        } else {
+            {
+                let fc1 = xa_typ_infer_round(names, funs, ft0, st0, msets);
+                if al_eq(fc1, ft0) {
+                    fc1
+                } else {
+                    xa_typ_infer_round(names, funs, fc1, st0, msets)
+                }
+            }
+        };
+        let ftc = (if al_truthy(&(notc)) { ft2 } else { xa_xif_merge_extft(ftc0, st0) });
+        let stg0 = if al_truthy(&(run_gtyp)) {
+            {
+                let s1 = xa_sb_put(" ?xfglobs", xa_cmod_xcmglobs(mod_), st0);
+                if al_truthy(&(strict_p)) {
+                    xa_sb_put(" ?strict_tc", true, s1)
+                } else {
+                    s1
+                }
+            }
+        } else {
+            st0
+        };
+        if (al_truthy(&(hasexp)) && notc.is_none()) {
+            if al_truthy(&(xa_typ_chk_defuns_par(chk_names, funs, ftc, st0, msets, xa_cmod_sandbox_p(mod_)))) {
+                if al_truthy(&(run_gtyp)) {
+                    xa_gtyp_check_mod_lim_sub(names, chk_names, funs, None, ftc, stg0, msets, xa_gtyp_work_lim(mod_))
+                } else {
+                    true
+                }
+            } else {
+                None
+            }
+        } else if al_truthy(&(run_gtyp)) {
+            xa_gtyp_check_mod_lim_sub(names, chk_names, funs, None, ftc, stg0, msets, xa_gtyp_work_lim(mod_))
+        } else {
+            true
+        }
+    }
+}
+
 /// Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 /// enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
@@ -3168,6 +3291,74 @@ pub fn xa_xif_merge_extft(ft: Val, st: Val) -> Val {
         ft
     } else {
         xa_xif_merge_extft_loop(tail(h), ft)
+    }
+}
+
+/// Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+pub fn xa_gtyp_check_mod_lim_sub(names: Val, chk_names: Val, funs: Val, tops: Val, ft2: Val, st0: Val, msets: Val, wlim: Val) -> Val {
+    let has_gen = xa_sb_has_p(" ?has_gen", st0);
+    let st1 = (if st0.is_none() { HashMap::new() } else { st0 });
+    let keys = map_keys(st1);
+    let ix = xa_gtyp_index_all(keys, st1, HashMap::new(), HashMap::new(), HashMap::new(), None, None);
+    let gidx0 = nth(0, ix);
+    let tpidx0 = nth(1, ix);
+    let efidx0 = nth(2, ix);
+    let has_ustd = nth(3, ix);
+    let has_sd = nth(4, ix);
+    let gidx = (if (al_truthy(&(has_gen)) && (gidx0.len() > 0)) { gidx0 } else { None });
+    let tpidx = (if (al_truthy(&(has_gen)) && (tpidx0.len() > 0)) { tpidx0 } else { None });
+    let efidx = (if (al_truthy(&(has_gen)) && (efidx0.len() > 0)) { efidx0 } else { None });
+    let alltp = (if gidx.is_none() { None } else { xa_sb_get_val(" ?all_tparams", st1) });
+    let midx = if gidx.is_none() {
+        None
+    } else {
+        xa_gtyp_build_mono(map_keys(gidx), gidx, tpidx, efidx, alltp, st1, HashMap::new())
+    };
+    let fnidx = if ft2.is_none() {
+        None
+    } else {
+        xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, HashMap::new())
+    };
+    let st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
+    let st0b = if al_truthy(&(has_gen)) {
+        xa_gtyp_with_fn_noms(
+            keys,
+            xa_gtyp_with_pid_noms(
+                keys,
+                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+            )
+        )
+    } else {
+        st0a
+    };
+    let evtbl = (if al_truthy(&(has_gen)) { xa_gtyp_effvar_tbl(keys, st0b) } else { None });
+    let st0_2 = (if evtbl.is_none() { st0b } else { map_put(st0b, " ?effcov", evtbl) });
+    let eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, None);
+    let c1 = if al_truthy(&(has_gen)) {
+        xa_gtyp_flag_cands(names, funs, st0_2, None, true, None)
+    } else {
+        None
+    };
+    let f1 = if c1.is_none() {
+        cons(None, 1)
+    } else {
+        xa_gtyp_flags_fix(c1, funs, ft2, st0_2, msets, xa_gtyp_flags_seed(c1, None), 0, wlim, 1)
+    };
+    let r3 = if eligible.is_none() {
+        f1
+    } else {
+        xa_gtyp_infer_mod(names, eligible, funs, ft2, st0_2, has_gen, msets, wlim, f1)
+    };
+    let gr3 = head(r3);
+    let w3 = xa_gtyp_chk_defuns(chk_names, funs, ft2, st0_2, has_gen, msets, gr3, wlim, tail(r3));
+    if tops.is_none() {
+        true
+    } else {
+        let tmset = xa_typ_scan_mset_loop(tops, None);
+        let tstate = xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim);
+        let tdyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), tstate, xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(st0_2, wlim, w3)));
+        let _dr = xa_gtyp_eff_tp_drain(tstate, tdyn);
+        true
     }
 }
 

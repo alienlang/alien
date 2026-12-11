@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 106 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -363,6 +363,13 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -454,11 +461,13 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_fev_tchk_seq(auto xs, auto tenv, auto fn_map, auto req, auto kstk);
 [[nodiscard]] AlVal xa_fev_tchk_list(auto xs, auto tenv, auto fn_map, auto kstk);
 [[nodiscard]] AlVal xa_fev_tchk_cond(auto cls, auto acc_ty, auto has_def, auto tenv, auto fn_map, auto req, auto kstk);
-[[nodiscard]] AlVal xa_fev_tchk_call(auto hn, auto atys, auto fn_map, auto req, auto kstk);
+[[nodiscard]] AlVal xa_fev_tchk_call(auto hd, auto atys, auto fn_map, auto req, auto kstk);
 [[nodiscard]] AlVal xa_fev_tchk_co(auto ty, auto fn_map, auto req, auto kstk);
+[[nodiscard]] AlVal xa_fev_tchk_lam_penv(auto pnames, auto env);
+[[nodiscard]] AlVal xa_fev_val_ty_fuel(auto v, auto ty, auto fuel);
 [[nodiscard]] AlVal xa_fev_eval_seq(auto xs, auto env, auto fn_map, auto fuel, auto mem, auto depth, auto kstk);
 [[nodiscard]] AlVal xa_fev_eval(auto e, auto env, auto fn_map, auto fuel, auto mem, auto depth, auto kstk);
-[[nodiscard]] AlVal xa_fev_apply_call(auto hn, auto vals, auto fn_map, auto fuel, auto mem, auto depth, auto kstk);
+[[nodiscard]] AlVal xa_fev_apply_call(auto hd, auto vals, auto env, auto fn_map, auto fuel, auto mem, auto depth, auto kstk);
 [[nodiscard]] AlVal xa_fev_co(auto val, auto fn_map, auto fuel, auto mem, auto depth, auto kstk);
 
 /// Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
@@ -1706,8 +1715,9 @@ inline std::string al_string_downcase(std::string s) {
   return xa_pure_syntax_loop(xa_pure_push_items(forms, nullptr, true, nullptr));
 }
 
-/// True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
-/// so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+/// True when raw AST worklist `stk` holds a vector object, `__xa_vec_lit`, `__xa_qs`, or the empty symbol `||` (failing
+/// closed to sandbox: quoted vectors compile as vectors, only quasiquote `__xa_qs` binders are admitted, and the sandbox
+/// types `'||` as the singleton `sym:` that never widens to `sym`).
 // local
 [[nodiscard]] AlVal xa_fev_has_veclit_p(auto stk) {
   if (al_is_null(stk)) {
@@ -1718,7 +1728,8 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_vec(x)) {
       return true;
     } else if (al_is_sym(x)) {
-      if (al_equal(al_string_downcase(al_str(x)), "__xa_vec_lit")) {
+      const auto s = al_string_downcase(al_str(x));
+      if (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_qs") || al_equal(s, "")) {
         return true;
       } else {
         return xa_fev_has_veclit_p(rem);
@@ -1828,12 +1839,16 @@ inline std::string al_string_downcase(std::string s) {
     "f64p",
     "vecp",
     "str",
+    "symbol-to-string",
     "sym",
     "string-to-symbol",
     "string-downcase",
     "len",
     "length",
     "string-length",
+    "bytes-concat",
+    "bytes-byte",
+    "bytes-u32",
     "format-sexp",
     "error",
     "__xam_spl",
@@ -1861,9 +1876,7 @@ inline std::string al_string_downcase(std::string s) {
     "fx>",
     "fx<=",
     "fx>=",
-    "+",
     "-",
-    "*",
     "/",
     "mod",
     "=",
@@ -1876,6 +1889,8 @@ inline std::string al_string_downcase(std::string s) {
     "__xam_drop"
   ))) {
     return (argc == int64_t{2});
+  } else if (al_equal(hn, "+") || al_equal(hn, "*")) {
+    return (argc >= int64_t{2});
   } else if (al_truthy(xa_str_in(hn, "sub", "substring", "string-find", "string-eq-at"))) {
     return (argc == int64_t{3});
   } else {
@@ -1895,7 +1910,8 @@ inline std::string al_string_downcase(std::string s) {
     (!al_is_null(al_head(al_head(bs)))) &&
     (!(al_eq(al_head(al_head(bs)), true)))) {
     const auto bn = al_string_downcase(al_str(al_head(al_head(bs))));
-    if (al_truthy(xa_chk_bad_bind_p(bn, nullptr)) || ((!al_truthy(is_star)) && al_has(seen, bn))) {
+    if ((al_truthy(xa_chk_bad_bind_p(bn, nullptr)) && (!(al_equal(bn, "__xa_qs")))) ||
+      ((!al_truthy(is_star)) && al_has(seen, bn))) {
       return nullptr;
     } else {
       return xa_fev_let_bnds_ok_p(
@@ -1906,6 +1922,36 @@ inline std::string al_string_downcase(std::string s) {
     }
   } else {
     return nullptr;
+  }
+}
+
+/// Validate plain unannotated `lambda` parameter list into `(t . lowercase-symbols)`, or `nil` on invalid/duplicate params.
+// local
+[[nodiscard]] AlVal xa_fev_lam_params_ok(auto ps, auto seen, auto acc) {
+  if (al_is_null(ps)) {
+    return al_cons(true, al_reverse(acc));
+  } else if (al_is_pair(ps) &&
+    al_is_sym(al_head(ps)) &&
+    (!al_is_null(al_head(ps))) &&
+    (!(al_eq(al_head(ps), true)))) {
+    const auto bn = al_string_downcase(al_str(al_head(ps)));
+    if (al_equal(bn, "&rest") || al_truthy(xa_chk_bad_bind_p(bn, nullptr)) || al_has(seen, bn)) {
+      return nullptr;
+    } else {
+      return xa_fev_lam_params_ok(al_tail(ps), al_put(seen, bn, true), al_cons(al_sym(bn), acc));
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+// local
+[[nodiscard]] AlVal xa_fev_shadow_names(auto xs, auto lex) {
+  if (al_is_null(xs)) {
+    return lex;
+  } else {
+    return xa_fev_shadow_names(al_tail(xs), al_put(lex, al_str(al_head(xs)), true));
   }
 }
 
@@ -1973,15 +2019,16 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
-/// bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+/// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
+/// call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
 // local
 [[nodiscard]] AlVal xa_fev_prep_ev(auto e, auto lex, auto harity, auto kstk) {
   if (al_is_null(e) || al_eq(e, true) || al_is_int(e) || al_is_f64(e) || al_is_str(e)) {
     return xa_fev_prep_co(e, harity, kstk);
   } else if (al_is_sym(e)) {
-    if (al_has(lex, al_string_downcase(al_str(e)))) {
-      return xa_fev_prep_co(e, harity, kstk);
+    const auto nm = al_string_downcase(al_str(e));
+    if (al_has(lex, nm)) {
+      return xa_fev_prep_co(al_sym(nm), harity, kstk);
     } else {
       return nullptr;
     }
@@ -1992,14 +2039,14 @@ inline std::string al_string_downcase(std::string s) {
     (xa_fev_plen(e, int64_t{0}) < int64_t{1})) {
     return nullptr;
   } else {
-    const auto hd = al_head(e);
     const auto args = al_tail(e);
     const auto hn = al_string_downcase(al_str(al_head(e)));
+    const auto hd = al_sym(hn);
     if (al_equal(hn, "quote")) {
       if (al_is_pair(args) &&
         al_is_null(al_tail(args)) &&
         (!al_truthy(xa_fev_has_veclit_p(al_list(al_head(args)))))) {
-        return xa_fev_prep_co(e, harity, kstk);
+        return xa_fev_prep_co(al_cons(al_sym("quote"), args), harity, kstk);
       } else {
         return nullptr;
       }
@@ -2063,8 +2110,30 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         return nullptr;
       }
+    } else if (al_equal(hn, "lambda")) {
+      if (al_is_pair(args) &&
+        al_is_pair(al_tail(args)) &&
+        (!(al_is_sym(al_nth(int64_t{1}, args)) &&
+          al_equal(al_string_downcase(al_str(al_nth(int64_t{1}, args))), "->")))) {
+        const auto pr = xa_fev_lam_params_ok(al_head(args), AlMap{}, nullptr);
+        if (al_is_null(pr)) {
+          return nullptr;
+        } else {
+          const auto pnames = al_tail(pr);
+          const auto body = al_tail(args);
+          const auto b0 = al_if(al_is_null(al_tail(body)), [&]() { return al_head(body); }, [&]() { return al_cons(al_sym("progn"), body); });
+          return xa_fev_prep_ev(
+            b0,
+            xa_fev_shadow_names(pnames, lex),
+            harity,
+            al_cons(al_list(int64_t{7}, hd, pnames), kstk)
+          );
+        }
+      } else {
+        return nullptr;
+      }
     } else if (al_has(lex, hn)) {
-      return nullptr;
+      return xa_fev_prep_list(args, lex, harity, al_cons(al_list(int64_t{1}, hd), kstk));
     } else if (al_has(harity, hn)) {
       if (xa_fev_plen(args, int64_t{0}) == al_get(harity, hn)) {
         return xa_fev_prep_list(args, lex, harity, al_cons(al_list(int64_t{1}, hd), kstk));
@@ -2115,7 +2184,7 @@ inline std::string al_string_downcase(std::string s) {
       al_cons(al_list(
         int64_t{3},
         hd,
-        al_head(b),
+        al_sym(bn),
         done,
         al_tail(bs),
         body,
@@ -2146,7 +2215,7 @@ inline std::string al_string_downcase(std::string s) {
             al_tail(cl),
             lex,
             harity,
-            al_cons(al_list(int64_t{1}, ct), al_cons(al_list(int64_t{5}, hd, done, al_tail(cls), lex), kstk))
+            al_cons(al_list(int64_t{1}, al_sym("else")), al_cons(al_list(int64_t{5}, hd, done, al_tail(cls), lex), kstk))
           );
         }
       } else {
@@ -2251,7 +2320,7 @@ inline std::string al_string_downcase(std::string s) {
         harity,
         rem
       );
-    } else {
+    } else if (k == int64_t{6}) {
       return xa_fev_prep_case(
         al_nth(int64_t{5}, fr),
         al_cons(al_cons(al_nth(int64_t{3}, fr), val), al_nth(int64_t{4}, fr)),
@@ -2262,13 +2331,29 @@ inline std::string al_string_downcase(std::string s) {
         al_nth(int64_t{7}, fr),
         rem
       );
+    } else {
+      return xa_fev_prep_co(
+        al_list(al_nth(int64_t{1}, fr), al_nth(int64_t{2}, fr), val),
+        harity,
+        rem
+      );
     }
   }
 }
 
-/// Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+/// Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors.
 // local
-[[nodiscard]] AlVal xa_fev_scalar_ty(auto rawt) {
+[[nodiscard]] AlVal xa_fev_wrap_list_ty(auto ty, int64_t d) {
+  if (d <= int64_t{0}) {
+    return ty;
+  } else {
+    return xa_fev_wrap_list_ty(al_cons(al_sym("list-of"), ty), al_fx_sub(d, int64_t{1}));
+  }
+}
+
+/// Tail-recursive parser for scalar/list or nested `(list T)` type annotations (up to depth 4), else `nil`.
+// local
+[[nodiscard]] AlVal xa_fev_scalar_ty_loop(auto rawt, int64_t d) {
   if (al_is_sym(rawt) && (!al_is_null(rawt))) {
     const auto s = al_string_downcase(al_str(rawt));
     if (al_equal(s, "i64") ||
@@ -2277,13 +2362,25 @@ inline std::string al_string_downcase(std::string s) {
       al_equal(s, "sym") ||
       al_equal(s, "any") ||
       al_equal(s, "list")) {
-      return s;
+      return xa_fev_wrap_list_ty(s, d);
     } else {
       return nullptr;
     }
+  } else if ((d < int64_t{4}) &&
+    al_is_pair(rawt) &&
+    (xa_fev_plen(rawt, int64_t{0}) == int64_t{2}) &&
+    al_is_sym(al_head(rawt)) &&
+    al_equal(al_string_downcase(al_str(al_head(rawt))), "list")) {
+    return xa_fev_scalar_ty_loop(al_nth(int64_t{1}, rawt), al_fx_add(d, int64_t{1}));
   } else {
     return nullptr;
   }
+}
+
+/// Normalize a simple scalar/list or nested `(list T)` type annotation to a tag, else `nil`.
+// local
+[[nodiscard]] AlVal xa_fev_scalar_ty(auto rawt) {
+  return xa_fev_scalar_ty_loop(rawt, int64_t{0});
 }
 
 /// Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
@@ -2379,6 +2476,16 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Convert a list of lowercase string names to interned symbols for zero-alloc symbol-keyed `xa-fev-eval` envs.
+// local
+[[nodiscard]] AlVal xa_fev_strs_to_syms(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_fev_strs_to_syms(al_tail(xs), al_cons(al_sym(al_head(xs)), acc));
+  }
+}
+
 /// Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
 // local
 [[nodiscard]] AlVal xa_fev_index_helpers(auto helpers, auto harity, auto fn_map, auto typed_p) {
@@ -2416,7 +2523,7 @@ inline std::string al_string_downcase(std::string s) {
           return xa_fev_index_helpers(
             al_tail(helpers),
             harity,
-            al_put(fn_map, hnm, al_list(al_head(pinfo), al_tail(pinfo), rty1, al_tail(bp))),
+            al_put(fn_map, al_sym(hnm), al_list(xa_fev_strs_to_syms(al_head(pinfo), nullptr), al_tail(pinfo), rty1, al_tail(bp))),
             al_or(
               typed_p,
               [&]() -> AlVal {
@@ -2473,25 +2580,62 @@ inline std::string al_string_downcase(std::string s) {
       return xa_fev_index_macros(
         al_tail(ready),
         harity,
-        al_put(mac_map, mname, al_list(fixed, rname, xa_fev_plen(fixed, int64_t{0}), al_tail(bp)))
+        al_put(mac_map, mname, al_list(
+          xa_fev_strs_to_syms(fixed, nullptr),
+          al_if(al_is_null(rname), [&]() { return nullptr; }, [&]() { return al_sym(rname); }),
+          xa_fev_plen(fixed, int64_t{0}),
+          al_tail(bp)
+        ))
       );
     }
   }
 }
 
 /// True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+/// True when static type `ty` is a `lambda` function descriptor `('fn arity . ret)`.
+// local
+[[nodiscard]] AlVal xa_fev_fn_ty_p(auto ty) {
+  return (al_is_pair(ty) && al_eq(al_head(ty), al_sym("fn")));
+}
+
+/// Check whether actual static type `act` is compatible with expected `exp` (treating `"lam-p"` like `"any"` for builtins).
 // local
 [[nodiscard]] AlVal xa_fev_ty_compat_p(auto act, auto exp_) {
   if (al_is_null(exp_) ||
     al_equal(exp_, "any") ||
     al_equal(act, "any") ||
+    al_equal(act, "lam-p") ||
     al_equal(act, "bot") ||
     al_equal(act, exp_)) {
     return true;
-  } else if (al_equal(act, "nil") && (al_equal(exp_, "bool") || al_equal(exp_, "list"))) {
+  } else if (al_equal(act, "nil") &&
+    (al_equal(exp_, "bool") ||
+      al_equal(exp_, "list") ||
+      (al_is_pair(exp_) && al_eq(al_head(exp_), al_sym("list-of"))))) {
     return true;
   } else if (al_equal(act, "pair") && al_equal(exp_, "list")) {
     return true;
+  } else if (al_is_pair(act) && al_eq(al_head(act), al_sym("list-of")) && al_equal(exp_, "list")) {
+    return true;
+  } else {
+    return nullptr;
+  }
+}
+
+/// Check helper-call argument types `atys` against `ptys`, rejecting unannotated lambda parameters (`"lam-p"`) into
+/// concrete typed helper parameters so dead-branch call mismatches fall back to the sandbox compiler.
+// local
+[[nodiscard]] AlVal xa_fev_tchk_uargs_p(auto atys, auto ptys) {
+  if (al_is_null(atys) && al_is_null(ptys)) {
+    return true;
+  } else if (al_is_null(atys) || al_is_null(ptys)) {
+    return nullptr;
+  } else if (al_equal(al_head(atys), "lam-p") &&
+    (!al_is_null(al_head(ptys))) &&
+    (!(al_equal(al_head(ptys), "any")))) {
+    return nullptr;
+  } else if (al_truthy(xa_fev_ty_compat_p(al_head(atys), al_head(ptys)))) {
+    return xa_fev_tchk_uargs_p(al_tail(atys), al_tail(ptys));
   } else {
     return nullptr;
   }
@@ -2508,12 +2652,22 @@ inline std::string al_string_downcase(std::string s) {
     return t1;
   } else if (al_equal(t1, "unk") || al_equal(t2, "unk")) {
     return "unk";
-  } else if ((al_equal(t1, "pair") || al_equal(t1, "list")) &&
-    (al_equal(t2, "pair") || al_equal(t2, "list"))) {
+  } else if ((al_equal(t1, "pair") ||
+      al_equal(t1, "list") ||
+      (al_is_pair(t1) && al_eq(al_head(t1), al_sym("list-of")))) &&
+    (al_equal(t2, "pair") ||
+      al_equal(t2, "list") ||
+      (al_is_pair(t2) && al_eq(al_head(t2), al_sym("list-of"))))) {
     return "list";
-  } else if (al_equal(t1, "nil") && (al_equal(t2, "bool") || al_equal(t2, "list"))) {
+  } else if (al_equal(t1, "nil") &&
+    (al_equal(t2, "bool") ||
+      al_equal(t2, "list") ||
+      (al_is_pair(t2) && al_eq(al_head(t2), al_sym("list-of"))))) {
     return t2;
-  } else if (al_equal(t2, "nil") && (al_equal(t1, "bool") || al_equal(t1, "list"))) {
+  } else if (al_equal(t2, "nil") &&
+    (al_equal(t1, "bool") ||
+      al_equal(t1, "list") ||
+      (al_is_pair(t1) && al_eq(al_head(t1), al_sym("list-of"))))) {
     return t1;
   } else {
     return "any";
@@ -2598,9 +2752,14 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     }
   } else if (al_truthy(xa_str_in(hn, "len", "length"))) {
-    return "i64";
+    if (al_truthy(xa_fev_fn_ty_p(al_head(atys)))) {
+      return nullptr;
+    } else {
+      return "i64";
+    }
   } else if (al_equal(hn, "at")) {
-    if (al_truthy(xa_fev_ty_compat_p(al_nth(int64_t{1}, atys), "i64"))) {
+    if ((!al_truthy(xa_fev_fn_ty_p(al_head(atys)))) &&
+      al_truthy(xa_fev_ty_compat_p(al_nth(int64_t{1}, atys), "i64"))) {
       if (al_equal(al_head(atys), "str")) {
         return "i64";
       } else if (al_equal(al_head(atys), "unk")) {
@@ -2613,10 +2772,34 @@ inline std::string al_string_downcase(std::string s) {
     }
   } else if (al_truthy(xa_str_in(hn, "str", "format-sexp"))) {
     return "str";
+  } else if (al_equal(hn, "symbol-to-string")) {
+    if (al_truthy(xa_fev_tchk_args_p(atys, al_list("sym")))) {
+      return "str";
+    } else {
+      return nullptr;
+    }
+  } else if (al_truthy(xa_str_in(hn, "bytes-byte", "bytes-u32"))) {
+    if (al_truthy(xa_fev_tchk_args_p(atys, al_list("i64")))) {
+      return "str";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "bytes-concat")) {
+    if (al_truthy(xa_fev_tchk_args_p(atys, al_list("list")))) {
+      return "str";
+    } else {
+      return nullptr;
+    }
   } else if (al_truthy(xa_str_in(hn, "sym", "string-to-symbol"))) {
     return "sym";
-  } else if (al_truthy(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "+", "-", "*", "/", "mod"))) {
+  } else if (al_truthy(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod"))) {
     if (al_truthy(xa_fev_tchk_args_p(atys, al_list("i64", "i64")))) {
+      return "i64";
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(hn, "+") || al_equal(hn, "*")) {
+    if (al_truthy(xa_fev_tchk_all_p(atys, "i64"))) {
       return "i64";
     } else {
       return nullptr;
@@ -2706,7 +2889,7 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_is_sym(e)) {
     return xa_fev_tchk_co(
       [&]() -> AlVal {
-        const auto v = al_get(tenv, al_string_downcase(al_str(e)));
+        const auto v = al_get(tenv, e);
         if (al_is_null(v)) {
           return "any";
         } else {
@@ -2718,13 +2901,17 @@ inline std::string al_string_downcase(std::string s) {
       kstk
     );
   } else {
-    const auto hn = al_string_downcase(al_str(al_head(e)));
+    const auto hd = al_head(e);
     const auto args = al_tail(e);
-    if (al_equal(hn, "quote")) {
+    if (al_eq(hd, al_sym("quote"))) {
       const auto q = al_head(args);
       return xa_fev_tchk_co(
         [&]() -> AlVal {
-          if (al_is_null(q)) {
+          if (al_is_pair(req) &&
+            al_eq(al_head(req), al_sym("list-of")) &&
+            (xa_fev_val_ty_fuel(q, req, int64_t{65536}) > int64_t{0})) {
+            return req;
+          } else if (al_is_null(q)) {
             return "nil";
           } else if (al_eq(q, true)) {
             return "bool";
@@ -2753,7 +2940,17 @@ inline std::string al_string_downcase(std::string s) {
         req,
         kstk
       );
-    } else if (al_equal(hn, "if")) {
+    } else if (al_eq(hd, al_sym("lambda"))) {
+      const auto pnames = al_head(args);
+      const auto body = al_nth(int64_t{1}, args);
+      return xa_fev_tchk_ev(
+        body,
+        xa_fev_tchk_lam_penv(pnames, tenv),
+        fn_map,
+        nullptr,
+        al_cons(al_list(int64_t{12}, xa_fev_plen(pnames, int64_t{0}), req), kstk)
+      );
+    } else if (al_eq(hd, al_sym("if"))) {
       return xa_fev_tchk_ev(
         al_head(args),
         tenv,
@@ -2767,9 +2964,9 @@ inline std::string al_string_downcase(std::string s) {
           req
         ), kstk)
       );
-    } else if (al_equal(hn, "progn")) {
+    } else if (al_eq(hd, al_sym("progn"))) {
       return xa_fev_tchk_seq(args, tenv, fn_map, req, kstk);
-    } else if (al_equal(hn, "and") || al_equal(hn, "or")) {
+    } else if (al_eq(hd, al_sym("and")) || al_eq(hd, al_sym("or"))) {
       if (al_is_null(args)) {
         return xa_fev_tchk_co("bool", fn_map, req, kstk);
       } else {
@@ -2777,10 +2974,10 @@ inline std::string al_string_downcase(std::string s) {
           args,
           tenv,
           fn_map,
-          al_cons(al_list(int64_t{7}, al_equal(hn, "or"), req), kstk)
+          al_cons(al_list(int64_t{7}, al_eq(hd, al_sym("or")), req), kstk)
         );
       }
-    } else if (al_equal(hn, "let") || al_equal(hn, "let*")) {
+    } else if (al_eq(hd, al_sym("let")) || al_eq(hd, al_sym("let*"))) {
       const auto bs = al_head(args);
       const auto body = al_tail(args);
       if (al_is_null(bs)) {
@@ -2793,23 +2990,23 @@ inline std::string al_string_downcase(std::string s) {
           nullptr,
           al_cons(al_list(
             int64_t{2},
-            al_string_downcase(al_str(al_head(al_head(bs)))),
+            al_head(al_head(bs)),
             al_tail(bs),
             body,
             tenv,
             tenv,
-            al_equal(hn, "let*"),
+            al_eq(hd, al_sym("let*")),
             req
           ), kstk)
         );
       }
-    } else if (al_equal(hn, "cond")) {
+    } else if (al_eq(hd, al_sym("cond"))) {
       if (al_is_null(args)) {
         return xa_fev_tchk_co("nil", fn_map, req, kstk);
       } else {
         return xa_fev_tchk_cond(args, "bot", nullptr, tenv, fn_map, req, kstk);
       }
-    } else if (al_equal(hn, "case")) {
+    } else if (al_eq(hd, al_sym("case"))) {
       return xa_fev_tchk_ev(
         al_head(args),
         tenv,
@@ -2817,10 +3014,30 @@ inline std::string al_string_downcase(std::string s) {
         nullptr,
         al_cons(al_list(int64_t{4}, al_tail(args), tenv, req), kstk)
       );
+    } else if (al_has(tenv, hd)) {
+      const auto tv = al_get(tenv, hd);
+      if (al_equal(tv, "any") || al_equal(tv, "lam-p")) {
+        if (al_is_null(args)) {
+          return xa_fev_tchk_co("any", fn_map, req, kstk);
+        } else {
+          return xa_fev_tchk_list(args, tenv, fn_map, al_cons(al_list(int64_t{13}, "any", req), kstk));
+        }
+      } else if (al_is_pair(tv) &&
+        al_eq(al_head(tv), al_sym("fn")) &&
+        (al_head(al_tail(tv)) == xa_fev_plen(args, int64_t{0}))) {
+        const auto rt = al_tail(al_tail(tv));
+        if (al_is_null(args)) {
+          return xa_fev_tchk_co(rt, fn_map, req, kstk);
+        } else {
+          return xa_fev_tchk_list(args, tenv, fn_map, al_cons(al_list(int64_t{13}, rt, req), kstk));
+        }
+      } else {
+        return nullptr;
+      }
     } else if (al_is_null(args)) {
-      return xa_fev_tchk_call(hn, nullptr, fn_map, req, kstk);
+      return xa_fev_tchk_call(hd, nullptr, fn_map, req, kstk);
     } else {
-      return xa_fev_tchk_list(args, tenv, fn_map, al_cons(al_list(int64_t{6}, hn, req), kstk));
+      return xa_fev_tchk_list(args, tenv, fn_map, al_cons(al_list(int64_t{6}, hd, req), kstk));
     }
   }
 }
@@ -2889,9 +3106,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto cl = al_head(cls);
     const auto ct = al_head(cl);
     const auto cb = al_tail(cl);
-    if (al_is_sym(ct) &&
-      al_equal(al_string_downcase(al_str(ct)), "else") &&
-      (!(al_has(tenv, "else")))) {
+    if (al_eq(ct, al_sym("else")) && (!(al_has(tenv, al_sym("else"))))) {
       return xa_fev_tchk_seq(
         cb,
         tenv,
@@ -2964,12 +3179,12 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Verify call `(hn . atys)` against helper signature or builtin table.
+/// Verify call `(hd . atys)` against helper signature or builtin table.
 // local
-[[nodiscard]] AlVal xa_fev_tchk_call(auto hn, auto atys, auto fn_map, auto req, auto kstk) {
-  if (al_has(fn_map, hn)) {
-    const auto hf = al_get(fn_map, hn);
-    if (al_truthy(xa_fev_tchk_args_p(atys, al_nth(int64_t{1}, hf)))) {
+[[nodiscard]] AlVal xa_fev_tchk_call(auto hd, auto atys, auto fn_map, auto req, auto kstk) {
+  if (al_has(fn_map, hd)) {
+    const auto hf = al_get(fn_map, hd);
+    if (al_truthy(xa_fev_tchk_uargs_p(atys, al_nth(int64_t{1}, hf)))) {
       return xa_fev_tchk_co(
         [&]() -> AlVal {
           const auto rt = al_nth(int64_t{2}, hf);
@@ -2992,7 +3207,7 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     }
   } else {
-    const auto rt = xa_fev_bi_tchk(hn, atys);
+    const auto rt = xa_fev_bi_tchk(al_str(hd), atys);
     if (al_is_null(rt)) {
       return nullptr;
     } else {
@@ -3047,7 +3262,7 @@ inline std::string al_string_downcase(std::string s) {
           nullptr,
           al_cons(al_list(
             int64_t{2},
-            al_string_downcase(al_str(al_head(al_head(td)))),
+            al_head(al_head(td)),
             al_tail(td),
             al_nth(int64_t{3}, fr),
             al_nth(int64_t{4}, fr),
@@ -3153,14 +3368,83 @@ inline std::string al_string_downcase(std::string s) {
         al_nth(int64_t{5}, fr),
         rem
       );
-    } else {
+    } else if (k == int64_t{11}) {
       return xa_fev_tchk_co(
         xa_fev_ty_join(al_nth(int64_t{1}, fr), ty),
         fn_map,
         al_nth(int64_t{2}, fr),
         rem
       );
+    } else if (k == int64_t{12}) {
+      return xa_fev_tchk_co(
+        al_cons(al_sym("fn"), al_cons(al_nth(int64_t{1}, fr), ty)),
+        fn_map,
+        al_nth(int64_t{2}, fr),
+        rem
+      );
+    } else {
+      return xa_fev_tchk_co(al_nth(int64_t{1}, fr), fn_map, al_nth(int64_t{2}, fr), rem);
     }
+  }
+}
+
+/// Bind unannotated `lambda` parameters to `"lam-p"` in `tenv` so typed user helper calls on them fall back cleanly.
+// local
+[[nodiscard]] AlVal xa_fev_tchk_lam_penv(auto pnames, auto env) {
+  if (al_is_null(pnames)) {
+    return env;
+  } else {
+    return xa_fev_tchk_lam_penv(al_tail(pnames), al_put(env, al_head(pnames), "lam-p"));
+  }
+}
+
+/// Push every element of list `xs` onto stack `stk` (elements only, never list tails).
+// local
+[[nodiscard]] AlVal xa_fev_push_elems(auto xs, auto stk) {
+  if (al_is_pair(xs)) {
+    return xa_fev_push_elems(al_tail(xs), al_cons(al_head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/// True when any non-quoted subexpression in element stack `stk` is a `(lambda ...)` form.
+// local
+[[nodiscard]] AlVal xa_fev_expr_has_lam_p(auto stk) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto e = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (!al_is_pair(e)) {
+      return xa_fev_expr_has_lam_p(rem);
+    } else if (al_eq(al_head(e), al_sym("quote"))) {
+      return xa_fev_expr_has_lam_p(rem);
+    } else if (al_eq(al_head(e), al_sym("lambda"))) {
+      return true;
+    } else {
+      return xa_fev_expr_has_lam_p(xa_fev_push_elems(e, rem));
+    }
+  }
+}
+
+/// True when any indexed helper or macro body contains a `(lambda ...)` form.
+// local
+[[nodiscard]] AlVal xa_fev_env_has_lam_p(auto fks, auto fn_map, auto mks, auto mac_map) {
+  if (al_is_pair(fks)) {
+    if (al_truthy(xa_fev_expr_has_lam_p(al_list(al_nth(int64_t{3}, al_get(fn_map, al_head(fks))))))) {
+      return true;
+    } else {
+      return xa_fev_env_has_lam_p(al_tail(fks), fn_map, mks, mac_map);
+    }
+  } else if (al_is_pair(mks)) {
+    if (al_truthy(xa_fev_expr_has_lam_p(al_list(al_nth(int64_t{3}, al_get(mac_map, al_head(mks))))))) {
+      return true;
+    } else {
+      return xa_fev_env_has_lam_p(nullptr, fn_map, al_tail(mks), mac_map);
+    }
+  } else {
+    return nullptr;
   }
 }
 
@@ -3201,7 +3485,7 @@ inline std::string al_string_downcase(std::string s) {
     return true;
   } else {
     const auto mf = al_get(mac_map, al_head(ks));
-    const auto t0 = al_put(AlMap{}, "__xam_mid", "i64");
+    const auto t0 = al_put(AlMap{}, al_sym("__xam_mid"), "i64");
     const auto t1 = al_if(al_is_null(al_nth(int64_t{1}, mf)), [&]() { return t0; }, [&]() { return al_put(t0, al_nth(int64_t{1}, mf), "list"); });
     const auto tenv = xa_fev_tchk_penv(al_nth(int64_t{0}, mf), nullptr, t1);
     if (al_is_null(xa_fev_tchk_ev(al_nth(int64_t{3}, mf), tenv, fn_map, nullptr, nullptr))) {
@@ -3284,7 +3568,8 @@ inline std::string al_string_downcase(std::string s) {
         const auto mac_map = xa_fev_index_macros(ready, hset, AlMap{});
         if (al_is_null(fn_map) || al_is_null(mac_map)) {
           return nullptr;
-        } else if (al_truthy(typed_p) &&
+        } else if ((al_truthy(typed_p) ||
+            al_truthy(xa_fev_env_has_lam_p(al_map_keys(fn_map), fn_map, al_map_keys(mac_map), mac_map))) &&
           (al_is_null(xa_fev_tchk_helpers(al_map_keys(fn_map), fn_map)) ||
             al_is_null(xa_fev_tchk_macros(al_map_keys(mac_map), mac_map, fn_map)))) {
           return nullptr;
@@ -3296,11 +3581,75 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+/// Iterative fuel-charged runtime value guard supporting scalar, `list`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+// local
+[[nodiscard]] AlVal xa_fev_val_ty_stk(auto stk, auto fuel) {
+  if (fuel <= int64_t{0}) {
+    return int64_t{-1};
+  } else if (al_is_null(stk)) {
+    return fuel;
+  } else {
+    const auto it = al_head(stk);
+    const auto rem = al_tail(stk);
+    const auto v = al_head(it);
+    const auto ty = al_tail(it);
+    if (al_is_null(ty) || al_equal(ty, "any")) {
+      return xa_fev_val_ty_stk(rem, fuel);
+    } else if (al_equal(ty, "bool")) {
+      if (al_is_null(v) || al_eq(v, true)) {
+        return xa_fev_val_ty_stk(rem, fuel);
+      } else {
+        return int64_t{-1};
+      }
+    } else if (al_equal(ty, "i64")) {
+      if (al_is_int(v) && (!al_is_f64(v)) && al_truthy(xa_fixnum_fits(v))) {
+        return xa_fev_val_ty_stk(rem, fuel);
+      } else {
+        return int64_t{-1};
+      }
+    } else if (al_equal(ty, "str")) {
+      if (al_is_str(v)) {
+        return xa_fev_val_ty_stk(rem, fuel);
+      } else {
+        return int64_t{-1};
+      }
+    } else if (al_equal(ty, "sym")) {
+      if (al_is_sym(v)) {
+        return xa_fev_val_ty_stk(rem, fuel);
+      } else {
+        return int64_t{-1};
+      }
+    } else if (al_equal(ty, "list")) {
+      const auto pl = xa_fev_plen_lim(v, int64_t{0}, fuel);
+      if (pl >= int64_t{0}) {
+        return xa_fev_val_ty_stk(rem, al_fx_sub(fuel, al_fx_add(pl, int64_t{1})));
+      } else {
+        return int64_t{-1};
+      }
+    } else if (al_is_pair(ty) && al_eq(al_head(ty), al_sym("list-of"))) {
+      if (al_is_null(v)) {
+        return xa_fev_val_ty_stk(rem, al_fx_sub(fuel, int64_t{1}));
+      } else if (al_is_pair(v)) {
+        return xa_fev_val_ty_stk(
+          al_cons(al_cons(al_head(v), al_tail(ty)), al_cons(al_cons(al_tail(v), ty), rem)),
+          al_fx_sub(fuel, int64_t{1})
+        );
+      } else {
+        return int64_t{-1};
+      }
+    } else {
+      return int64_t{-1};
+    }
+  }
+}
+
+/// Check whether runtime value `v` satisfies scalar/list/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 // local
 [[nodiscard]] AlVal xa_fev_val_ty_fuel(auto v, auto ty, auto fuel) {
   if (al_is_null(ty) || al_equal(ty, "any")) {
     return fuel;
+  } else if (al_is_pair(ty)) {
+    return xa_fev_val_ty_stk(al_list(al_cons(v, ty)), fuel);
   } else if (al_equal(ty, "bool")) {
     if (al_is_null(v) || al_eq(v, true)) {
       return fuel;
@@ -3337,6 +3686,18 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Fast pointer-`eq` lookup of interned symbol `sy` in alist `env`, returning the `(sy . val)` cell or `nil`.
+// local
+[[nodiscard]] AlVal xa_fev_env_find(auto sy, auto env) {
+  if (al_is_null(env)) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(env)), sy)) {
+    return al_head(env);
+  } else {
+    return xa_fev_env_find(sy, al_tail(env));
+  }
+}
+
 /// Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 // local
 [[nodiscard]] AlVal xa_fev_bind_hargs(auto pnames, auto ptys, auto vals, auto env, auto fuel) {
@@ -3353,32 +3714,32 @@ inline std::string al_string_downcase(std::string s) {
         al_tail(pnames),
         al_tail(ptys),
         al_tail(vals),
-        al_put(env, al_head(pnames), al_head(vals)),
+        al_cons(al_cons(al_head(pnames), al_head(vals)), env),
         f1
       );
     }
   }
 }
 
-/// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+/// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning alist env or `'bad` on arity error.
 // local
 [[nodiscard]] AlVal xa_fev_bind_margs(auto fixed, auto rest_name, auto args, auto env) {
   if (al_is_null(fixed)) {
     if (!al_is_null(rest_name)) {
-      return al_put(env, rest_name, args);
+      return al_cons(al_cons(rest_name, args), env);
     } else if (al_is_null(args)) {
       return env;
     } else {
-      return nullptr;
+      return al_sym("bad");
     }
   } else if (al_is_null(al_is_pair(args))) {
-    return nullptr;
+    return al_sym("bad");
   } else {
     return xa_fev_bind_margs(
       al_tail(fixed),
       rest_name,
       al_tail(args),
-      al_put(env, al_head(fixed), al_head(args))
+      al_cons(al_cons(al_head(fixed), al_head(args)), env)
     );
   }
 }
@@ -3452,20 +3813,34 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_null(e) || al_eq(e, true) || al_is_int(e) || al_is_f64(e) || al_is_str(e)) {
       return xa_fev_co(e, fn_map, f1, mem, depth, kstk);
     } else if (al_is_sym(e)) {
-      const auto nm = al_string_downcase(al_str(e));
-      if (al_has(env, nm)) {
-        return xa_fev_co(al_get(env, nm), fn_map, f1, mem, depth, kstk);
+      const auto hit = xa_fev_env_find(e, env);
+      if (!al_is_null(hit)) {
+        return xa_fev_co(al_tail(hit), fn_map, f1, mem, depth, kstk);
       } else {
         return nullptr;
       }
     } else if (!al_is_pair(e)) {
       return nullptr;
     } else {
-      const auto hn = al_string_downcase(al_str(al_head(e)));
+      const auto hd = al_head(e);
       const auto args = al_tail(e);
-      if (al_equal(hn, "quote")) {
+      if (al_eq(hd, al_sym("quote"))) {
         return xa_fev_co(al_head(args), fn_map, f1, mem, depth, kstk);
-      } else if (al_equal(hn, "if")) {
+      } else if (al_eq(hd, al_sym("lambda"))) {
+        const auto m1 = al_fx_sub(mem, int64_t{64});
+        if (m1 <= int64_t{0}) {
+          return nullptr;
+        } else {
+          return xa_fev_co(
+            std::vector<AlVal>{al_sym("__fev_clo"), al_head(args), al_nth(int64_t{1}, args), env},
+            fn_map,
+            f1,
+            m1,
+            depth,
+            kstk
+          );
+        }
+      } else if (al_eq(hd, al_sym("if"))) {
         return xa_fev_eval(
           al_head(args),
           env,
@@ -3480,15 +3855,13 @@ inline std::string al_string_downcase(std::string s) {
             env
           ), kstk)
         );
-      } else if (al_equal(hn, "cond")) {
+      } else if (al_eq(hd, al_sym("cond"))) {
         if (al_is_null(args)) {
           return xa_fev_co(nullptr, fn_map, f1, mem, depth, kstk);
         } else {
           const auto ct = al_head(al_head(args));
           const auto cb = al_tail(al_head(args));
-          if (al_is_sym(ct) &&
-            al_equal(al_string_downcase(al_str(ct)), "else") &&
-            (!(al_has(env, "else")))) {
+          if (al_eq(ct, al_sym("else")) && al_is_null(xa_fev_env_find(al_sym("else"), env))) {
             return xa_fev_eval_seq(cb, env, fn_map, f1, mem, depth, kstk);
           } else {
             return xa_fev_eval(
@@ -3502,7 +3875,7 @@ inline std::string al_string_downcase(std::string s) {
             );
           }
         }
-      } else if (al_equal(hn, "and")) {
+      } else if (al_eq(hd, al_sym("and"))) {
         if (al_is_null(args)) {
           return xa_fev_co(true, fn_map, f1, mem, depth, kstk);
         } else if (al_is_null(al_tail(args))) {
@@ -3518,7 +3891,7 @@ inline std::string al_string_downcase(std::string s) {
             al_cons(al_list(int64_t{2}, al_tail(args), env), kstk)
           );
         }
-      } else if (al_equal(hn, "or")) {
+      } else if (al_eq(hd, al_sym("or"))) {
         if (al_is_null(args)) {
           return xa_fev_co(nullptr, fn_map, f1, mem, depth, kstk);
         } else if (al_is_null(al_tail(args))) {
@@ -3534,9 +3907,9 @@ inline std::string al_string_downcase(std::string s) {
             al_cons(al_list(int64_t{3}, al_tail(args), env), kstk)
           );
         }
-      } else if (al_equal(hn, "progn")) {
+      } else if (al_eq(hd, al_sym("progn"))) {
         return xa_fev_eval_seq(args, env, fn_map, f1, mem, depth, kstk);
-      } else if (al_equal(hn, "let") || al_equal(hn, "let*")) {
+      } else if (al_eq(hd, al_sym("let")) || al_eq(hd, al_sym("let*"))) {
         const auto bs = al_head(args);
         const auto body = al_tail(args);
         if (al_is_null(bs)) {
@@ -3551,17 +3924,17 @@ inline std::string al_string_downcase(std::string s) {
             depth,
             al_cons(al_list(
               int64_t{5},
-              al_string_downcase(al_str(al_head(al_head(bs)))),
+              al_head(al_head(bs)),
               nullptr,
               al_tail(bs),
               body,
               env,
               env,
-              al_equal(hn, "let*")
+              al_eq(hd, al_sym("let*"))
             ), kstk)
           );
         }
-      } else if (al_equal(hn, "case")) {
+      } else if (al_eq(hd, al_sym("case"))) {
         return xa_fev_eval(
           al_head(args),
           env,
@@ -3572,7 +3945,7 @@ inline std::string al_string_downcase(std::string s) {
           al_cons(al_list(int64_t{6}, al_tail(args), env), kstk)
         );
       } else if (al_is_null(args)) {
-        return xa_fev_apply_call(hn, nullptr, fn_map, f1, mem, depth, kstk);
+        return xa_fev_apply_call(hd, nullptr, env, fn_map, f1, mem, depth, kstk);
       } else {
         return xa_fev_eval(
           al_head(args),
@@ -3581,45 +3954,83 @@ inline std::string al_string_downcase(std::string s) {
           f1,
           mem,
           depth,
-          al_cons(al_list(int64_t{7}, hn, nullptr, al_tail(args), env), kstk)
+          al_cons(al_list(int64_t{7}, hd, nullptr, al_tail(args), env), kstk)
         );
       }
     }
   }
 }
 
-/// Bind parallel `let` results `(name . val)` onto `env`.
+/// Bind parallel `let` results `(name . val)` onto alist `env`.
 // local
 [[nodiscard]] AlVal xa_fev_bind_pairs(auto ps, auto env) {
   if (al_is_null(ps)) {
     return env;
   } else {
-    return xa_fev_bind_pairs(al_tail(ps), al_put(env, al_head(al_head(ps)), al_tail(al_head(ps))));
+    return xa_fev_bind_pairs(al_tail(ps), al_cons(al_head(ps), env));
   }
 }
 
-/// Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
+/// Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 // local
-[[nodiscard]] AlVal xa_fev_apply_call(auto hn, auto vals, auto fn_map, auto fuel, auto mem, auto depth, auto kstk) {
-  if (al_has(fn_map, hn)) {
-    const auto hf = al_get(fn_map, hn);
-    const auto br = xa_fev_bind_hargs(al_nth(int64_t{0}, hf), al_nth(int64_t{1}, hf), vals, AlMap{}, fuel);
+[[nodiscard]] AlVal xa_fev_bind_cargs(auto pnames, auto vals, auto env) {
+  if (al_is_null(pnames) && al_is_null(vals)) {
+    return env;
+  } else if (al_is_null(pnames) || al_is_null(vals)) {
+    return al_sym("bad");
+  } else {
+    return xa_fev_bind_cargs(
+      al_tail(pnames),
+      al_tail(vals),
+      al_cons(al_cons(al_head(pnames), al_head(vals)), env)
+    );
+  }
+}
+
+/// Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
+// local
+[[nodiscard]] AlVal xa_fev_apply_call(auto hd, auto vals, auto env, auto fn_map, auto fuel, auto mem, auto depth, auto kstk) {
+  const auto ehit = xa_fev_env_find(hd, env);
+  if (!al_is_null(ehit)) {
+    const auto clo = al_tail(ehit);
+    if (!al_truthy(xa_fev_clo_p(clo))) {
+      return nullptr;
+    } else {
+      const auto nenv = xa_fev_bind_cargs(al_at_c<1>(clo), vals, al_at_c<3>(clo));
+      if (al_eq(nenv, al_sym("bad"))) {
+        return nullptr;
+      } else if (al_is_null(kstk) || (al_head(al_head(kstk)) == int64_t{8})) {
+        return xa_fev_eval(al_at_c<2>(clo), nenv, fn_map, fuel, mem, depth, kstk);
+      } else if ((depth >= int64_t{256}) || (mem <= int64_t{64})) {
+        return nullptr;
+      } else {
+        return xa_fev_eval(
+          al_at_c<2>(clo),
+          nenv,
+          fn_map,
+          fuel,
+          al_fx_sub(mem, int64_t{64}),
+          al_fx_add(depth, int64_t{1}),
+          al_cons(al_list(int64_t{8}, nullptr, depth), kstk)
+        );
+      }
+    }
+  } else if (al_has(fn_map, hd)) {
+    const auto hf = al_get(fn_map, hd);
+    const auto br = xa_fev_bind_hargs(al_nth(int64_t{0}, hf), al_nth(int64_t{1}, hf), vals, nullptr, fuel);
     if (al_is_null(br)) {
       return nullptr;
     } else {
       const auto nenv = al_head(br);
       const auto f1 = al_tail(br);
-      const auto m1 = al_fx_sub(mem, int64_t{64});
       const auto rty = al_nth(int64_t{2}, hf);
       const auto tail_ok = (al_is_null(rty) ||
         (al_is_pair(kstk) &&
           (al_head(al_head(kstk)) == int64_t{8}) &&
           al_equal(al_nth(int64_t{1}, al_head(kstk)), rty)));
-      if (m1 <= int64_t{0}) {
-        return nullptr;
-      } else if (al_truthy(tail_ok) && (al_is_null(kstk) || (al_head(al_head(kstk)) == int64_t{8}))) {
-        return xa_fev_eval(al_nth(int64_t{3}, hf), nenv, fn_map, f1, m1, depth, kstk);
-      } else if (depth >= int64_t{64}) {
+      if (al_truthy(tail_ok) && (al_is_null(kstk) || (al_head(al_head(kstk)) == int64_t{8}))) {
+        return xa_fev_eval(al_nth(int64_t{3}, hf), nenv, fn_map, f1, mem, depth, kstk);
+      } else if ((depth >= int64_t{256}) || (mem <= int64_t{64})) {
         return nullptr;
       } else {
         return xa_fev_eval(
@@ -3627,14 +4038,14 @@ inline std::string al_string_downcase(std::string s) {
           nenv,
           fn_map,
           f1,
-          m1,
+          al_fx_sub(mem, int64_t{64}),
           al_fx_add(depth, int64_t{1}),
           al_cons(al_list(int64_t{8}, rty, depth), kstk)
         );
       }
     }
   } else {
-    const auto r = xa_fev_apply_bi(hn, vals, fuel, mem);
+    const auto r = xa_fev_apply_bi_sym(hd, vals, fuel, mem);
     if (al_is_null(r)) {
       return nullptr;
     } else {
@@ -3684,9 +4095,8 @@ inline std::string al_string_downcase(std::string s) {
         } else {
           const auto ct = al_head(al_head(rc));
           const auto cb = al_tail(al_head(rc));
-          if (al_is_sym(ct) &&
-            al_equal(al_string_downcase(al_str(ct)), "else") &&
-            (!(al_has(al_nth(int64_t{3}, fr), "else")))) {
+          if (al_eq(ct, al_sym("else")) &&
+            al_is_null(xa_fev_env_find(al_sym("else"), al_nth(int64_t{3}, fr)))) {
             return xa_fev_eval_seq(cb, al_nth(int64_t{3}, fr), fn_map, fuel, mem, depth, rem);
           } else {
             return xa_fev_eval(
@@ -3752,7 +4162,7 @@ inline std::string al_string_downcase(std::string s) {
     } else if (k == int64_t{5}) {
       const auto is_st = al_nth(int64_t{7}, fr);
       const auto td = al_nth(int64_t{3}, fr);
-      const auto nenv = al_if(al_truthy(is_st), [&]() { return al_put(al_nth(int64_t{6}, fr), al_nth(int64_t{1}, fr), val); }, [&]() { return al_nth(int64_t{6}, fr); });
+      const auto nenv = al_if(al_truthy(is_st), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, fr), val), al_nth(int64_t{6}, fr)); }, [&]() { return al_nth(int64_t{6}, fr); });
       const auto nd = al_if(al_truthy(is_st), [&]() { return nullptr; }, [&]() { return al_cons(al_cons(al_nth(int64_t{1}, fr), val), al_nth(int64_t{2}, fr)); });
       if (al_is_null(td)) {
         return xa_fev_eval_seq(
@@ -3775,7 +4185,7 @@ inline std::string al_string_downcase(std::string s) {
           depth,
           al_cons(al_list(
             int64_t{5},
-            al_string_downcase(al_str(al_head(b))),
+            al_head(b),
             nd,
             al_tail(td),
             al_nth(int64_t{4}, fr),
@@ -3800,7 +4210,16 @@ inline std::string al_string_downcase(std::string s) {
       const auto nd = al_cons(val, al_nth(int64_t{2}, fr));
       const auto td = al_nth(int64_t{3}, fr);
       if (al_is_null(td)) {
-        return xa_fev_apply_call(al_nth(int64_t{1}, fr), al_reverse(nd), fn_map, fuel, mem, depth, rem);
+        return xa_fev_apply_call(
+          al_nth(int64_t{1}, fr),
+          al_reverse(nd),
+          al_nth(int64_t{4}, fr),
+          fn_map,
+          fuel,
+          mem,
+          depth,
+          rem
+        );
       } else {
         return xa_fev_eval(
           al_head(td),
@@ -3836,12 +4255,17 @@ inline std::string al_string_downcase(std::string s) {
       al_nth(int64_t{0}, mspec),
       al_nth(int64_t{1}, mspec),
       args,
-      al_put(AlMap{}, "__xam_mid", mid)
+      al_list(al_cons(al_sym("__xam_mid"), mid))
     );
-    if (al_is_null(menv)) {
+    if (al_eq(menv, al_sym("bad"))) {
       return nullptr;
     } else {
-      return xa_fev_eval(al_nth(int64_t{3}, mspec), menv, fn_map, fuel, mem, int64_t{0}, nullptr);
+      const auto r = xa_fev_eval(al_nth(int64_t{3}, mspec), menv, fn_map, fuel, mem, int64_t{0}, nullptr);
+      if (al_is_null(r) || al_truthy(xa_fev_has_clo_p(al_list(al_nth(int64_t{1}, r))))) {
+        return nullptr;
+      } else {
+        return r;
+      }
     }
   }
 }

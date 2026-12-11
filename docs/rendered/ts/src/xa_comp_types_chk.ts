@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3100,6 +3100,130 @@ export function xaStrictCheckMod(mod: unknown): unknown {
 }
 
 /**
+ * Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+ * closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+ */
+export function xaInferTypesModChkSubset(mod: unknown, chkNames: unknown): unknown {
+  const _cf = xaCheckStrictNotcConflict(mod);
+  const strictP = xaCmodStrictTypesP(mod);
+  const tt0 = xaCmodTyptbl(mod);
+  const hasexp = (al_truthy(strictP) ? strictP : al_bool((!al_truthy(xaTypTableEmptyP(tt0)))));
+  const st0pre = ((tt0 === null) ? null : head(tail(tt0)));
+  const untyped_ho = (
+    (hasexp === null)
+      ? (
+        (!(st0pre === null))
+          ? (
+            al_truthy(xaSbHasP(" ?has_ho_strong", st0pre))
+              ? (
+                al_bool((xaCmodSandboxP(mod) === null)) &&
+                al_bool((xaSbHasP(" ?o2_transformed", st0pre) === null))
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (((hasexp === null) &&
+    (untyped_ho === null) &&
+    (xaCmodO2P(mod) === null) &&
+    (xaNteNeededP(st0pre) === null))) {
+    return true;
+  } else {
+    const ft0 = ((tt0 === null) ? null : head(tt0));
+    const st0 = ((tt0 === null) ? null : head(tail(tt0)));
+    const names = xaCmodXcmfunord(mod);
+    const funs = xaCmodXcmfuns(mod);
+    const synced = xaTypSyncFixLoop(names, funs, ft0, xaCmodXcmfixparams(mod));
+    const ft0s = head(synced);
+    const notc = al_bool((!(xaNthSafe(6n, xaCmodCflags(mod)) === null)));
+    const _sck = (
+      (al_truthy(strictP) &&
+        (notc === null) &&
+        ((st0 === null) || (xaSbHasP(" ?o2_transformed", st0) === null)))
+        ? xaStrictCheckMod(mod)
+        : true
+    );
+    const runGtyp = (
+      (notc === null)
+        ? (
+          al_truthy(untyped_ho)
+            ? untyped_ho
+            : (
+              al_truthy(hasexp)
+                ? (
+                  al_truthy((
+                    al_truthy(strictP)
+                      ? strictP
+                      : al_or(
+                        xaSbHasP(" ?has_gen", st0),
+                        () => al_or(xaSbHasP(" ?has_ho", st0), () => xaSbHasP(" ?has_ho_strong", st0))
+                      )
+                  ))
+                    ? (al_bool((st0 === null)) || al_bool((xaSbHasP(" ?o2_transformed", st0) === null)))
+                    : null
+                )
+                : null
+            )
+        )
+        : null
+    );
+    const ut0 = xaCmodUtbl(mod);
+    const msets = (al_truthy(notc) ? new Map() : (((!(ut0 === null)) && al_truthy(xaSbHasP(" ?saw_setq_scan", ut0))) ? (() => {
+      const sfns = xaSbGetVal(" ?setq_fns", ut0);
+      if ((sfns === null)) {
+        return new Map();
+      } else {
+        return xaTypBuildMsets(sfns, funs, new Map());
+      }
+    })() : xaTypBuildMsets(names, funs, new Map())));
+    const ft1 = (al_truthy(notc) ? ft0s : xaTypInferRound(names, funs, ft0s, st0, msets));
+    const ft2 = ((al_truthy(notc) || al_eq(ft1, ft0s)) ? ft1 : xaTypInferRound(names, funs, ft1, st0, msets));
+    const ftc0 = (
+      (al_truthy(notc) || al_eq(ft0s, ft0))
+        ? ft2
+        : (() => {
+          const fc1 = xaTypInferRound(names, funs, ft0, st0, msets);
+          if (al_eq(fc1, ft0)) {
+            return fc1;
+          } else {
+            return xaTypInferRound(names, funs, fc1, st0, msets);
+          }
+        })()
+    );
+    const ftc = (al_truthy(notc) ? ft2 : xaXifMergeExtft(ftc0, st0));
+    const stg0 = (
+      al_truthy(runGtyp)
+        ? (() => {
+          const s1 = xaSbPut(" ?xfglobs", xaCmodXcmglobs(mod), st0);
+          if (al_truthy(strictP)) {
+            return xaSbPut(" ?strict_tc", true, s1);
+          } else {
+            return s1;
+          }
+        })()
+        : st0
+    );
+    if ((al_truthy(hasexp) && (notc === null))) {
+      if (al_truthy(xaTypChkDefunsPar(chkNames, funs, ftc, st0, msets, xaCmodSandboxP(mod)))) {
+        if (al_truthy(runGtyp)) {
+          return xaGtypCheckModLimSub(names, chkNames, funs, null, ftc, stg0, msets, xaGtypWorkLim(mod));
+        } else {
+          return true;
+        }
+      } else {
+        return null;
+      }
+    } else if (al_truthy(runGtyp)) {
+      return xaGtypCheckModLimSub(names, chkNames, funs, null, ftc, stg0, msets, xaGtypWorkLim(mod));
+    } else {
+      return true;
+    }
+  }
+}
+
+/**
  * Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
  * enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
  */
@@ -3323,6 +3447,66 @@ export function xaXifMergeExtft(ft: unknown, st: unknown): unknown {
     return ft;
   } else {
     return xaXifMergeExtftLoop(tail(h), ft);
+  }
+}
+
+/** Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all). */
+export function xaGtypCheckModLimSub(names: unknown, chkNames: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown, msets: unknown, wlim: unknown): unknown {
+  const hasGen = xaSbHasP(" ?has_gen", st0);
+  const st1 = ((st0 === null) ? new Map() : st0);
+  const keys = mapKeys(st1);
+  const ix = xaGtypIndexAll(keys, st1, new Map(), new Map(), new Map(), null, null);
+  const gidx0 = nth(0n, ix);
+  const tpidx0 = nth(1n, ix);
+  const efidx0 = nth(2n, ix);
+  const hasUstd = nth(3n, ix);
+  const hasSd = nth(4n, ix);
+  const gidx = ((al_truthy(hasGen) && (al_len(gidx0) > 0n)) ? gidx0 : null);
+  const tpidx = ((al_truthy(hasGen) && (al_len(tpidx0) > 0n)) ? tpidx0 : null);
+  const efidx = ((al_truthy(hasGen) && (al_len(efidx0) > 0n)) ? efidx0 : null);
+  const alltp = ((gidx === null) ? null : xaSbGetVal(" ?all_tparams", st1));
+  const midx = (
+    (gidx === null)
+      ? null
+      : xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, new Map())
+  );
+  const fnidx = ((ft2 === null) ? null : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, new Map()));
+  const st0a = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd);
+  const st0b = (
+    al_truthy(hasGen)
+      ? xaGtypWithFnNoms(
+        keys,
+        xaGtypWithPidNoms(
+          keys,
+          xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+        )
+      )
+      : st0a
+  );
+  const evtbl = (al_truthy(hasGen) ? xaGtypEffvarTbl(keys, st0b) : null);
+  const st0_2 = ((evtbl === null) ? st0b : mapPut(st0b, " ?effcov", evtbl));
+  const eligible = xaGtypInferNames(names, funs, st0_2, hasGen, null);
+  const c1 = (al_truthy(hasGen) ? xaGtypFlagCands(names, funs, st0_2, null, true, null) : null);
+  const f1 = (
+    (c1 === null)
+      ? cons(null, 1n)
+      : xaGtypFlagsFix(c1, funs, ft2, st0_2, msets, xaGtypFlagsSeed(c1, null), 0n, wlim, 1n)
+  );
+  const r3 = (
+    (eligible === null)
+      ? f1
+      : xaGtypInferMod(names, eligible, funs, ft2, st0_2, hasGen, msets, wlim, f1)
+  );
+  const gr3 = head(r3);
+  const w3 = xaGtypChkDefuns(chkNames, funs, ft2, st0_2, hasGen, msets, gr3, wlim, tail(r3));
+  if ((tops === null)) {
+    return true;
+  } else {
+    const tmset = xaTypScanMsetLoop(tops, null);
+    const tstate = xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, null, null, wlim);
+    const tdyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), tstate, xaGtypWithFn("<top>", xaGtypInitDyn(st0_2, wlim, w3)));
+    const _dr = xaGtypEffTpDrain(tstate, tdyn);
+    return true;
   }
 }
 

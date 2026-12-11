@@ -1798,23 +1798,23 @@
        (xa-air-shake-all-loop (cdr res) funs (car res) remaining)))))
 
 ;; Use a saturated reachable set to retain the original function order without walking every public body.
+;; Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 (def xa-air-shake-all-std (mod)
-  (let* ((names (xa-cmod-xcmfunord mod))
-         (funs (xa-cmod-xcmfuns mod))
-         (pubs (xa-append-fast (xa-shake-collect-pub names (xa-cmod-xcmlocals mod) nil)
-                 (xa-trm-impl-roots names nil)))
-         (stds (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse"))
-         (tfn (xa-cmod-trace-fn mod))
-         (roots (if (and (not (null tfn)) (fx> (len tfn) 0)) (cons "xa-std-json-str" stds) stds))
-         (seeds (xa-shake-seed-names roots funs (map) nil))
-         (r1 (xa-shake-seed-names pubs funs (car seeds) (cdr seeds)))
-         (r2 (xa-ref-scan-loop (xa-cmod-xcmtops mod) funs (car r1) (cdr r1)))
-         (vis (xa-air-shake-all-loop (cdr r2) funs (car r2) (map-len funs))))
-    (if (null vis)
+  (let ((funs (xa-cmod-xcmfuns mod)))
+    (if (null funs)
       mod
-      (let ((kept (xa-shake-filter-ord names vis nil))
-            (v (cdr (cdr (cdr mod)))))
-        (xa-cmod-with-v mod (put v 1 kept))))))
+      (let* ((names (xa-cmod-xcmfunord mod))
+             (pubs (xa-append-fast (xa-shake-collect-pub names (xa-cmod-xcmlocals mod) nil)
+                     (xa-trm-impl-roots names nil)))
+             (stds (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse"))
+             (tfn (xa-cmod-trace-fn mod))
+             (roots (if (and (not (null tfn)) (fx> (len tfn) 0)) (cons "xa-std-json-str" stds) stds))
+             (vis (xa-air-shake-seed2-u roots pubs (xa-cmod-xcmtops mod) funs (map) nil (map-len funs))))
+        (if (null vis)
+          mod
+          (let ((kept (xa-shake-filter-ord names vis nil))
+                (v (cdr (cdr (cdr mod)))))
+            (xa-cmod-with-v mod (put v 1 kept))))))))
 
 ;; Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
 ;; their definitions are public. A user override of a public stdlib name remains a normal export.
@@ -1838,18 +1838,16 @@
       (if (and force (null (xa-cmod-xcmexports mod1)) (not (null (xa-cmod-xcmfuns mod1))))
         (xa-air-shake-all-std mod1)
         (xa-shake-mod-opts mod1 force t))
-      (let* ((exps (xa-cmod-xcmexports mod1))
-             (funs (xa-cmod-xcmfuns mod1))
-             (r0 (xa-shake-seed-names std-roots funs nil nil)))
+      (let ((exps (xa-cmod-xcmexports mod1)))
         (cond
           ((and (null exps) (null force))
-           (xa-shake-mod-finish mod1 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) nil) r0))
+           (xa-air-shake-finish-u mod1 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) nil) std-roots))
           ((null exps)
            (let* ((tt (xa-cmod-typtbl mod1))
                   (st (if (null tt) nil (cadr tt)))
                   (pubs (xa-air-shake-pub-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) st nil)))
-             (xa-shake-mod-finish mod1 pubs r0)))
-          (t (xa-shake-mod-finish mod1 exps r0)))))))
+             (xa-air-shake-finish-u mod1 pubs std-roots)))
+          (t (xa-air-shake-finish-u mod1 exps std-roots)))))))
 
 ;; Collect, in source order, user functions missing from the retained subsequence. A user override of a
 ;; prelude name is still user code and must go through the same dead-definition checking.
@@ -1868,7 +1866,7 @@
 ;; The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 ;; results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 ;; its error slot `any`, which no effect-annotated function type admits.
-(def xa-air-check-dropped-user-fns (mod1u mod1s)
+(def xa-air-check-dropped-user-fns (mod1u mod1s) !try
   (let ((names (xa-cmod-xcmfunord mod1u))
         (kept (xa-cmod-xcmfunord mod1s)))
     (if (or (eq names kept) (not (null (xa-cmod-xcmexports mod1u))))
@@ -1883,8 +1881,11 @@
                  (seed (xa-shake-seed-names dead funs nil nil))
                  (reach (xa-shake-filter-ord names (xa-shake-bfs-loop (cdr seed) funs (car seed)) nil))
                  (v (cdr (cdr (cdr mod1u))))
-                 (_ty (xa-infer-types-mod-opts (xa-cmod-with-v mod1u (put (put v 1 reach) 4 nil)) t nil)))
-            t))))))
+                 (rmod (xa-cmod-with-v mod1u (put (put v 1 reach) 4 nil)))
+                 (r (xa-try (lambda () (xa-infer-types-mod-chk-subset rmod dead)))))
+            (if (and (equal (at r 0) 'ok) (not (null (at r 1))))
+              t
+              (let ((_ty (xa-infer-types-mod-opts rmod t nil))) t))))))))
 
 ;; Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.
 (def xa-air-cli-tc-mode () (!io !try)
@@ -2849,3 +2850,114 @@
 (def xa-w13-scaffold-selftest () (!io !try)
   (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
     (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))
+
+;; Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+(def- xa-air-shake-push-all (xs stk)
+  (if (pairp xs) (xa-air-shake-push-all (cdr xs) (cons (car xs) stk)) stk))
+
+;; Push `case` clause bodies onto `stk`, skipping datum keys.
+(def- xa-air-shake-push-case (cls stk)
+  (if (pairp cls)
+    (let ((cl (car cls)))
+      (xa-air-shake-push-case (cdr cls) (if (pairp cl) (xa-air-shake-push-all (cdr cl) stk) stk)))
+    stk))
+
+;; Push `cond` clause forms onto `stk`.
+(def- xa-air-shake-push-cond (cls stk)
+  (if (pairp cls)
+    (let ((cl (car cls)))
+      (xa-air-shake-push-cond (cdr cls) (if (pairp cl) (xa-air-shake-push-all cl stk) stk)))
+    stk))
+
+;; Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+(def- xa-air-shake-push-let-rhss (bnds stk)
+  (if (pairp bnds)
+    (let ((b (car bnds)))
+      (xa-air-shake-push-let-rhss (cdr bnds) (if (and (pairp b) (pairp (cdr b))) (cons (nth 1 b) stk) stk)))
+    stk))
+
+;; Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+;; undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+(def- xa-air-shake-scan-u (stk work funs (vis !map) (seen !map) (stop-at i64))
+  (if (null stk)
+    (xa-air-shake-bfs-u work funs vis seen stop-at)
+    (let ((expr (car stk)) (rem (cdr stk)))
+      (cond
+        ((symbolp expr)
+         (if (or (null expr) (has seen expr))
+           (xa-air-shake-scan-u rem work funs vis seen stop-at)
+           (let* ((nm (symbol-to-string expr))
+                  ((ns !map) (put seen expr t)))
+             (if (and (xa-sb-has-p nm funs) (not (has vis nm)))
+               (xa-air-shake-scan-u rem (cons nm work) funs (put vis nm t) ns stop-at)
+               (xa-air-shake-scan-u rem work funs vis ns stop-at)))))
+        ((not (pairp expr)) (xa-air-shake-scan-u rem work funs vis seen stop-at))
+        (t
+         (let ((hd (car expr)) (args (cdr expr)))
+           (cond
+             ((not (symbolp hd)) (xa-air-shake-scan-u (xa-air-shake-push-all expr rem) work funs vis seen stop-at))
+             ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) (xa-air-shake-scan-u rem work funs vis seen stop-at))
+             ((and (eq hd '__xa_ffi_cb) (pairp args) (stringp (car args)))
+              (let ((nm (car args)))
+                (if (and (xa-sb-has-p nm funs) (not (has vis nm)))
+                  (xa-air-shake-scan-u rem (cons nm work) funs (put vis nm t) seen stop-at)
+                  (xa-air-shake-scan-u rem work funs vis seen stop-at))))
+             ((eq hd '__xa_uniq)
+              (xa-air-shake-scan-u (if (pairp (cdr args)) (cons (nth 1 args) rem) rem) work funs vis seen stop-at))
+             ((eq hd 'case)
+              (xa-air-shake-scan-u (cons (car args) (xa-air-shake-push-case (cdr args) rem)) work funs vis seen stop-at))
+             ((or (eq hd 'let) (eq hd 'let*))
+              (xa-air-shake-scan-u (xa-air-shake-push-all (cdr args) (xa-air-shake-push-let-rhss (car args) rem))
+                work funs vis seen stop-at))
+             ((eq hd 'mv-let) (xa-air-shake-scan-u (xa-air-shake-push-all (cdr args) rem) work funs vis seen stop-at))
+             ((eq hd 'lambda)
+              (xa-air-shake-scan-u (xa-air-shake-push-all (nth 4 (xa-parse-lambda-hdr args)) rem) work funs vis seen stop-at))
+             ((eq hd 'cond) (xa-air-shake-scan-u (xa-air-shake-push-cond args rem) work funs vis seen stop-at))
+             (t
+              (let ((s1 (xa-air-shake-push-all args rem)))
+                (if (or (null hd) (has seen hd))
+                  (xa-air-shake-scan-u s1 work funs vis seen stop-at)
+                  (let* ((nm (symbol-to-string hd))
+                         ((ns !map) (put seen hd t)))
+                    (if (and (xa-sb-has-p nm funs) (not (has vis nm)))
+                      (xa-air-shake-scan-u s1 (cons nm work) funs (put vis nm t) ns stop-at)
+                      (xa-air-shake-scan-u s1 work funs vis ns stop-at)))))))))))))
+
+;; Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+(def- xa-air-shake-seed2-u (names1 names2 tops funs (vis !map) work (stop-at i64))
+  (cond
+    ((pairp names1)
+     (let ((nm (car names1)))
+       (if (and (xa-sb-has-p nm funs) (not (has vis nm)))
+         (xa-air-shake-seed2-u (cdr names1) names2 tops funs (put vis nm t) (cons nm work) stop-at)
+         (xa-air-shake-seed2-u (cdr names1) names2 tops funs vis work stop-at))))
+    ((pairp names2)
+     (let ((nm (car names2)))
+       (if (and (xa-sb-has-p nm funs) (not (has vis nm)))
+         (xa-air-shake-seed2-u nil (cdr names2) tops funs (put vis nm t) (cons nm work) stop-at)
+         (xa-air-shake-seed2-u nil (cdr names2) tops funs vis work stop-at))))
+    (t (xa-air-shake-scan-u tops work funs vis (map) stop-at))))
+
+;; BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+(def- xa-air-shake-bfs-u (work funs (vis !map) (seen !map) (stop-at i64))
+  (cond
+    ((and (fx> stop-at 0) (fx= (map-len vis) stop-at)) nil)
+    ((null work) vis)
+    (t
+     (let ((frec (xa-sb-get-val (car work) funs)))
+       (if (null frec)
+         (xa-air-shake-bfs-u (cdr work) funs vis seen stop-at)
+         (xa-air-shake-scan-u (nth 3 frec) (cdr work) funs vis seen stop-at))))))
+
+;; Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+(def- xa-air-shake-finish-u (mod roots std-roots)
+  (let ((funs (xa-cmod-xcmfuns mod)))
+    (if (null funs)
+      mod
+      (let* ((names (xa-cmod-xcmfunord mod))
+             (vis (xa-air-shake-seed2-u std-roots roots (xa-cmod-xcmtops mod) funs (map) nil (map-len funs))))
+        (if (null vis)
+          mod
+          (let ((kept (xa-shake-filter-ord names vis nil))
+                (v (cdr (cdr (cdr mod)))))
+            (xa-cmod-with-v mod (put v 1 kept))))))))

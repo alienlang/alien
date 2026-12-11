@@ -1,7 +1,8 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package acr_ets_wheel
 
 // Alien semantics helpers used below
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -257,22 +258,28 @@ func wheelSetHt(w []int64, nid int64, newHt int64) []int64 {
 	}
 }
 
-// Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow.
+// Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
 // local
 func bucketFor(cur int64, exp int64) int64 {
-	d := alWrap((exp - cur))
-	if (d < 32) {
-		return (exp & 31)
-	} else if (d < 1024) {
-		return alWrap((32 + (alShr(exp, 5) & 31)))
-	} else if (d < 32768) {
-		return alWrap((64 + (alShr(exp, 10) & 31)))
-	} else if (d < 1048576) {
-		return alWrap((96 + (alShr(exp, 15) & 31)))
-	} else if (d < 33554432) {
-		return alWrap((128 + (alShr(exp, 20) & 31)))
-	} else {
+	if (exp <= cur) {
+		return (alWrap((cur + 1)) & 31)
+	} else if ((cur < 0) && (exp > alWrap((1152921504606846975 + cur)))) {
 		return wBktOvf()
+	} else {
+		d := alWrap((exp - cur))
+		if (d < 32) {
+			return (exp & 31)
+		} else if (d < 1024) {
+			return alWrap((32 + (alShr(exp, 5) & 31)))
+		} else if (d < 32768) {
+			return alWrap((64 + (alShr(exp, 10) & 31)))
+		} else if (d < 1048576) {
+			return alWrap((96 + (alShr(exp, 15) & 31)))
+		} else if (d < 33554432) {
+			return alWrap((128 + (alShr(exp, 20) & 31)))
+		} else {
+			return wBktOvf()
+		}
 	}
 }
 
@@ -389,15 +396,39 @@ func wheelFreeNode(w []int64, nid int64) []int64 {
 	)
 }
 
-// Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0.
+// Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
+// local
+// !unique: w: !i64-vec, -> !i64-vec
+func wheelUnlinkExp(w []int64, nid int64) []int64 {
+	nb := nodeBase(nid)
+	prev := alVecRef(w, alWrap((nb + 1)))
+	nxt := alVecRef(w, alWrap((nb + 2)))
+	meta := alVecRef(w, alWrap((nb + 3)))
+	ec := alVecRef(w, wOffExpCnt())
+	var w1 []int64 = func() any { if (prev >= 0) { return i64VecSet(w, alWrap((nodeBase(prev) + 2)), nxt) }; return i64VecSet(w, wOffExpHead(), nxt) }() // !unique
+	var w2 []int64 = func() any { if (nxt >= 0) { return i64VecSet(w1, alWrap((nodeBase(nxt) + 1)), prev) }; return w1 }() // !unique
+	return i64VecSet(
+		i64VecSet(w2, wOffExpCnt(), func() any { if (ec > 0) { return alWrap((ec - 1)) }; return 0 }()),
+		alWrap((nb + 3)),
+		packMeta(wBktNone(), metaHt(meta)),
+	)
+}
+
+// Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
 // !unique: w: !i64-vec, -> !i64-vec
 func wheelSchedule(w []int64, oldNid int64, ht int64, exp int64) []int64 {
 	cur := alVecRef(w, wOffCur())
 	bkt := bucketFor(cur, exp)
-	if (oldNid >= 0) {
+	obkt := func() any { if (oldNid >= 0) { return metaBkt(alVecRef(w, alWrap((nodeBase(oldNid) + 3)))) }; return wBktNone() }()
+	if (obkt < 161) {
 		var w1 []int64 = wheelUnlink(w, oldNid) // !unique
 		var w2 []int64 = wheelLink(w1, oldNid, bkt, ht, exp) // !unique
 		return i64VecSet(w2, wOffRet0(), oldNid)
+	} else if (obkt == wBktExp()) {
+		var w1 []int64 = wheelUnlinkExp(w, oldNid) // !unique
+		var w2 []int64 = wheelLink(w1, oldNid, bkt, ht, exp) // !unique
+		live := alVecRef(w2, wOffLive())
+		return i64VecSet(i64VecSet(w2, wOffLive(), alWrap((live + 1))), wOffRet0(), oldNid)
 	} else {
 		var w1 []int64 = wheelAllocNode(w) // !unique
 		nid := alVecRef(w1, wOffRet0())
@@ -407,20 +438,27 @@ func wheelSchedule(w []int64, oldNid int64, ht int64, exp int64) []int64 {
 	}
 }
 
-// Cancel an active TTL node in O(1) and return it to the freelist.
+// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
 // !unique: w: !i64-vec, -> !i64-vec
 func wheelCancel(w []int64, nid int64) []int64 {
 	if (nid < 0) {
 		return w
 	} else {
-		var w1 []int64 = wheelUnlink(w, nid) // !unique
-		var w2 []int64 = wheelFreeNode(w1, nid) // !unique
-		live := alVecRef(w2, wOffLive())
-		return i64VecSet(
-			w2,
-			wOffLive(),
-			func() any { if (live > 0) { return alWrap((live - 1)) }; return 0 }(),
-		)
+		bkt := metaBkt(alVecRef(w, alWrap((nodeBase(nid) + 3))))
+		if (bkt == wBktNone()) {
+			return w
+		} else if (bkt == wBktExp()) {
+			return wheelFreeNode(wheelUnlinkExp(w, nid), nid)
+		} else {
+			var w1 []int64 = wheelUnlink(w, nid) // !unique
+			var w2 []int64 = wheelFreeNode(w1, nid) // !unique
+			live := alVecRef(w2, wOffLive())
+			return i64VecSet(
+				w2,
+				wOffLive(),
+				func() any { if (live > 0) { return alWrap((live - 1)) }; return 0 }(),
+			)
+		}
 	}
 }
 
@@ -436,7 +474,7 @@ func rangeMask32(lo int64, hi int64) int64 {
 	}
 }
 
-// Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now.
+// Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
 // local
 // !unique: w: !i64-vec, -> !i64-vec
 func drainChain(w []int64, nid int64, now int64) []int64 {
@@ -456,8 +494,9 @@ func drainChain(w []int64, nid int64, now int64) []int64 {
 				alWrap((nb + 3)),
 				packMeta(wBktExp(), ht),
 			) // !unique
+			var w1b []int64 = func() any { if (eh >= 0) { return i64VecSet(w1, alWrap((nodeBase(eh) + 1)), nid) }; return w1 }() // !unique
 			var w2 []int64 = i64VecSet(
-				i64VecSet(i64VecSet(w1, wOffExpHead(), nid), wOffExpCnt(), alWrap((ec + 1))),
+				i64VecSet(i64VecSet(w1b, wOffExpHead(), nid), wOffExpCnt(), alWrap((ec + 1))),
 				wOffLive(),
 				func() any { if (live > 0) { return alWrap((live - 1)) }; return 0 }(),
 			) // !unique
@@ -496,15 +535,15 @@ func sweepLevel(w []int64, lvl int64, cur int64, now int64) []int64 {
 	shift := alWrap((lvl * 5))
 	cLo := alShr(cur, shift)
 	cHi := alShr(now, shift)
-	step := alWrap((cHi - cLo))
-	if (step <= 0) {
+	if (cHi <= cLo) {
 		return w
 	} else {
 		bm := alVecRef(w, alWrap((wOffBm0() + lvl)))
 		if (bm == 0) {
 			return w
 		} else {
-			todo := func() any { if (step >= 32) { return bm }; return (bm & rangeMask32((alWrap((cLo + 1)) & 31), (cHi & 31))) }()
+			ovf := ((cLo < 0) && (cHi > alWrap((1152921504606846975 + cLo))))
+			todo := func() any { if (alTruthy(ovf) || (alWrap((cHi - cLo)) >= 32)) { return bm }; return (bm & rangeMask32((alWrap((cLo + 1)) & 31), (cHi & 31))) }()
 			return sweepMask(w, lvl, todo, now)
 		}
 	}
@@ -557,8 +596,9 @@ func wheelPopExpired(w []int64) []int64 {
 		nxt := alVecRef(w, alWrap((nb + 2)))
 		ht := metaHt(alVecRef(w, alWrap((nb + 3))))
 		ec := alVecRef(w, wOffExpCnt())
+		var w0 []int64 = func() any { if (nxt >= 0) { return i64VecSet(w, alWrap((nodeBase(nxt) + 1)), -1) }; return w }() // !unique
 		var w1 []int64 = i64VecSet(
-			i64VecSet(w, wOffExpHead(), nxt),
+			i64VecSet(w0, wOffExpHead(), nxt),
 			wOffExpCnt(),
 			func() any { if (ec > 0) { return alWrap((ec - 1)) }; return 0 }(),
 		) // !unique

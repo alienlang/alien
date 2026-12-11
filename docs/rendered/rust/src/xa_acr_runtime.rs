@@ -3693,7 +3693,12 @@ fn xa_acr_rt_abi_spawn_publish() -> Val {
                             sym("i64"),
                             vec![
                                 sym("if"),
-                                vec![sym("or"), sym("sim_main"), vec![sym("=="), sym("w"), sym("cur_w")]],
+                                vec![
+                                    sym("or"),
+                                    sym("sim_main"),
+                                    vec![sym("=="), sym("w"), sym("cur_w")],
+                                    vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 176], 0]
+                                ],
                                 0,
                                 vec![sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]
                             ]
@@ -3711,22 +3716,14 @@ fn xa_acr_rt_abi_spawn_publish() -> Val {
                             sym("and"),
                             vec![sym("or"), vec![sym(">"), sym("ql"), 1], vec![sym("=="), sym("wake"), 0]],
                             vec![
-                                sym("or"),
+                                sym("!="),
                                 vec![
-                                    sym("!="),
-                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_idle_sleepers"]], 0],
+                                    sym("load-acq"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_idle_sleepers"]],
                                     0
                                 ],
-                                vec![
-                                    sym("if"),
-                                    vec![
-                                        sym(">"),
-                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_live_actors"]], 0],
-                                        256
-                                    ],
-                                    vec![sym("or"), vec![sym("<="), sym("ql"), 2], vec![sym("=="), vec![sym("and"), sym("ql"), 255], 0]],
-                                    vec![sym("or"), vec![sym("<="), sym("ql"), 4], vec![sym("=="), vec![sym("and"), sym("ql"), 15], 0]]
-                                ]
+                                0
                             ]
                         ],
                         vec![sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]

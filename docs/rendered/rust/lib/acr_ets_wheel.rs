@@ -1,9 +1,18 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -228,22 +237,28 @@ pub mod acr_ets_wheel {
         }
     }
 
-    /// Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow.
+    /// Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
     // local
     fn bucket_for(cur: i64, exp: i64) -> i64 {
-        let d = al_wrap((exp - cur));
-        if (d < 32) {
-            (exp & 31)
-        } else if (d < 1024) {
-            al_wrap((32 + ((exp >> 5) & 31)))
-        } else if (d < 32768) {
-            al_wrap((64 + ((exp >> 10) & 31)))
-        } else if (d < 1048576) {
-            al_wrap((96 + ((exp >> 15) & 31)))
-        } else if (d < 33554432) {
-            al_wrap((128 + ((exp >> 20) & 31)))
-        } else {
+        if (exp <= cur) {
+            (al_wrap((cur + 1)) & 31)
+        } else if ((cur < 0) && (exp > al_wrap((1152921504606846975 + cur)))) {
             w_bkt_ovf()
+        } else {
+            let d = al_wrap((exp - cur));
+            if (d < 32) {
+                (exp & 31)
+            } else if (d < 1024) {
+                al_wrap((32 + ((exp >> 5) & 31)))
+            } else if (d < 32768) {
+                al_wrap((64 + ((exp >> 10) & 31)))
+            } else if (d < 1048576) {
+                al_wrap((96 + ((exp >> 15) & 31)))
+            } else if (d < 33554432) {
+                al_wrap((128 + ((exp >> 20) & 31)))
+            } else {
+                w_bkt_ovf()
+            }
         }
     }
 
@@ -363,15 +378,47 @@ pub mod acr_ets_wheel {
         )
     }
 
-    /// Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0.
+    /// Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
+    // local
+    // !unique: w: !i64-vec, -> !i64-vec
+    fn wheel_unlink_exp(w: Vec<i64>, nid: i64) -> Vec<i64> {
+        let nb = node_base(nid);
+        let prev = al_vec_ref(w, al_wrap((nb + 1)));
+        let nxt = al_vec_ref(w, al_wrap((nb + 2)));
+        let meta = al_vec_ref(w, al_wrap((nb + 3)));
+        let ec = al_vec_ref(w, w_off_exp_cnt());
+        let w1: Vec<i64> = if (prev >= 0) {
+            i64_vec_set(w, al_wrap((node_base(prev) + 2)), nxt)
+        } else {
+            i64_vec_set(w, w_off_exp_head(), nxt)
+        }; // !unique
+        let w2: Vec<i64> = (if (nxt >= 0) { i64_vec_set(w1, al_wrap((node_base(nxt) + 1)), prev) } else { w1 }); // !unique
+        i64_vec_set(
+            i64_vec_set(w2, w_off_exp_cnt(), (if (ec > 0) { al_wrap((ec - 1)) } else { 0 })),
+            al_wrap((nb + 3)),
+            pack_meta(w_bkt_none(), meta_ht(meta))
+        )
+    }
+
+    /// Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
     // !unique: w: !i64-vec, -> !i64-vec
     pub fn wheel_schedule(w: Vec<i64>, old_nid: i64, ht: i64, exp: i64) -> Vec<i64> {
         let cur = al_vec_ref(w, w_off_cur());
         let bkt = bucket_for(cur, exp);
-        if (old_nid >= 0) {
+        let obkt = if (old_nid >= 0) {
+            meta_bkt(al_vec_ref(w, al_wrap((node_base(old_nid) + 3))))
+        } else {
+            w_bkt_none()
+        };
+        if (obkt < 161) {
             let w1: Vec<i64> = wheel_unlink(w, old_nid); // !unique
             let w2: Vec<i64> = wheel_link(w1, old_nid, bkt, ht, exp); // !unique
             i64_vec_set(w2, w_off_ret0(), old_nid)
+        } else if (obkt == w_bkt_exp()) {
+            let w1: Vec<i64> = wheel_unlink_exp(w, old_nid); // !unique
+            let w2: Vec<i64> = wheel_link(w1, old_nid, bkt, ht, exp); // !unique
+            let live = al_vec_ref(w2, w_off_live());
+            i64_vec_set(i64_vec_set(w2, w_off_live(), al_wrap((live + 1))), w_off_ret0(), old_nid)
         } else {
             let w1: Vec<i64> = wheel_alloc_node(w); // !unique
             let nid = al_vec_ref(w1, w_off_ret0());
@@ -381,16 +428,23 @@ pub mod acr_ets_wheel {
         }
     }
 
-    /// Cancel an active TTL node in O(1) and return it to the freelist.
+    /// Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
     // !unique: w: !i64-vec, -> !i64-vec
     pub fn wheel_cancel(w: Vec<i64>, nid: i64) -> Vec<i64> {
         if (nid < 0) {
             w
         } else {
-            let w1: Vec<i64> = wheel_unlink(w, nid); // !unique
-            let w2: Vec<i64> = wheel_free_node(w1, nid); // !unique
-            let live = al_vec_ref(w2, w_off_live());
-            i64_vec_set(w2, w_off_live(), (if (live > 0) { al_wrap((live - 1)) } else { 0 }))
+            let bkt = meta_bkt(al_vec_ref(w, al_wrap((node_base(nid) + 3))));
+            if (bkt == w_bkt_none()) {
+                w
+            } else if (bkt == w_bkt_exp()) {
+                wheel_free_node(wheel_unlink_exp(w, nid), nid)
+            } else {
+                let w1: Vec<i64> = wheel_unlink(w, nid); // !unique
+                let w2: Vec<i64> = wheel_free_node(w1, nid); // !unique
+                let live = al_vec_ref(w2, w_off_live());
+                i64_vec_set(w2, w_off_live(), (if (live > 0) { al_wrap((live - 1)) } else { 0 }))
+            }
         }
     }
 
@@ -406,7 +460,7 @@ pub mod acr_ets_wheel {
         }
     }
 
-    /// Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now.
+    /// Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
     // local
     // !unique: w: !i64-vec, -> !i64-vec
     fn drain_chain(w: Vec<i64>, nid: i64, now: i64) -> Vec<i64> {
@@ -426,8 +480,9 @@ pub mod acr_ets_wheel {
                     al_wrap((nb + 3)),
                     pack_meta(w_bkt_exp(), ht)
                 ); // !unique
+                let w1b: Vec<i64> = (if (eh >= 0) { i64_vec_set(w1, al_wrap((node_base(eh) + 1)), nid) } else { w1 }); // !unique
                 let w2: Vec<i64> = i64_vec_set(
-                    i64_vec_set(i64_vec_set(w1, w_off_exp_head(), nid), w_off_exp_cnt(), al_wrap((ec + 1))),
+                    i64_vec_set(i64_vec_set(w1b, w_off_exp_head(), nid), w_off_exp_cnt(), al_wrap((ec + 1))),
                     w_off_live(),
                     (if (live > 0) { al_wrap((live - 1)) } else { 0 })
                 ); // !unique
@@ -466,15 +521,19 @@ pub mod acr_ets_wheel {
         let shift = al_wrap((lvl * 5));
         let c_lo = (cur >> (shift & 63));
         let c_hi = (now >> (shift & 63));
-        let step = al_wrap((c_hi - c_lo));
-        if (step <= 0) {
+        if (c_hi <= c_lo) {
             w
         } else {
             let bm = al_vec_ref(w, al_wrap((w_off_bm0() + lvl)));
             if (bm == 0) {
                 w
             } else {
-                let todo = (if (step >= 32) { bm } else { (bm & range_mask32((al_wrap((c_lo + 1)) & 31), (c_hi & 31))) });
+                let ovf = ((c_lo < 0) && (c_hi > al_wrap((1152921504606846975 + c_lo))));
+                let todo = if (al_truthy(&(ovf)) || (al_wrap((c_hi - c_lo)) >= 32)) {
+                    bm
+                } else {
+                    (bm & range_mask32((al_wrap((c_lo + 1)) & 31), (c_hi & 31)))
+                };
                 sweep_mask(w, lvl, todo, now)
             }
         }
@@ -527,8 +586,9 @@ pub mod acr_ets_wheel {
             let nxt = al_vec_ref(w, al_wrap((nb + 2)));
             let ht = meta_ht(al_vec_ref(w, al_wrap((nb + 3))));
             let ec = al_vec_ref(w, w_off_exp_cnt());
+            let w0: Vec<i64> = (if (nxt >= 0) { i64_vec_set(w, al_wrap((node_base(nxt) + 1)), -1) } else { w }); // !unique
             let w1: Vec<i64> = i64_vec_set(
-                i64_vec_set(w, w_off_exp_head(), nxt),
+                i64_vec_set(w0, w_off_exp_head(), nxt),
                 w_off_exp_cnt(),
                 (if (ec > 0) { al_wrap((ec - 1)) } else { 0 })
             ); // !unique

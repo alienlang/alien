@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 71 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 71 effectful]
 # effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3420,6 +3420,81 @@ def xac_macro_module_output_p(out: str, name: str) -> bool:
         else None
     )
 
+# Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+# local
+def xac_mpm_split_hdrs(xs: Any, hdrs: list[Any]) -> tuple[list[Any], Any]:
+    if (pairp(xs) and
+        pairp(head(xs)) and
+        symbolp(head(head(xs))) and
+        al_truthy((
+            lambda h:
+                (al_equal(h, "import") or al_equal(h, "export"))
+        )(string_downcase(str(head(head(xs))))))):
+        return xac_mpm_split_hdrs(tail(xs), cons(head(xs), hdrs))
+    else:
+        return cons(reverse(hdrs), xs)
+
+# Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+# local
+def xac_mpm_collect_macs(body: Any, acc: XacStrset) -> XacStrset:
+    if (not pairp(body)):
+        return acc
+    else:
+        f = head(body)
+        return xac_mpm_collect_macs(tail(body), (
+            map_put(acc, string_downcase(str(head(tail(f)))), True)
+            if (pairp(f) and
+                symbolp(head(f)) and
+                al_equal(string_downcase(str(head(f))), "defmacro") and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None)))
+            else acc
+        ))
+
+# True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+# local
+def xac_mpm_exports_mac_syms_p(syms: Any, mset: XacStrset) -> bool:
+    if (not pairp(syms)):
+        return None
+    elif (symbolp(head(syms)) and
+        (not (head(syms) is None)) and
+        al_truthy((lambda s: (al_equal(s, "*") or al_bool((s in mset))))(string_downcase(str(head(syms)))))):
+        return True
+    else:
+        return xac_mpm_exports_mac_syms_p(tail(syms), mset)
+
+# True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+# local
+def xac_mpm_hdrs_export_mac_p(hdrs: list[Any], mset: XacStrset) -> bool:
+    if (hdrs is None):
+        return None
+    elif (pairp(head(hdrs)) and
+        symbolp(head(head(hdrs))) and
+        al_equal(string_downcase(str(head(head(hdrs)))), "export") and
+        al_truthy(xac_mpm_exports_mac_syms_p(tail(head(hdrs)), mset))):
+        return True
+    else:
+        return xac_mpm_hdrs_export_mac_p(tail(hdrs), mset)
+
+# Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+# `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+# local
+def xac_macro_not_private_p(src: str) -> bool:
+    r = xac_parse_lisp(src)
+    forms = tail(r)
+    mf = (head(forms) if (al_truthy(head(r)) and pairp(forms) and (tail(forms) is None)) else None)
+    if (pairp(mf) and
+        symbolp(head(mf)) and
+        al_equal(string_downcase(str(head(mf))), "module") and
+        pairp(tail(mf)) and
+        symbolp(head(tail(mf)))):
+        sp = xac_mpm_split_hdrs(tail(tail(mf)), None)
+        mset = xac_mpm_collect_macs(tail(sp), {})
+        return (True if al_num_eq(al_len(mset), 0) else xac_mpm_hdrs_export_mac_p(head(sp), mset))
+    else:
+        return None
+
 # Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 # local
 # !caps: (!fs !exec !try)
@@ -3432,7 +3507,7 @@ def xac_macro_module(runner: Any, ctx: Any, src: str, input: Any, name: str) -> 
         skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (input if al_truthy(input) else src)))
         if al_equal(xac_macro_read(skip), "skip"):
             return src
-        elif (input is None):
+        elif ((input is None) or al_truthy(xac_macro_not_private_p(src))):
             xac_macro_publish(ctx, skip, "skip")
             return src
         else:

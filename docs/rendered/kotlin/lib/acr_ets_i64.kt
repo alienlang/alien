@@ -708,7 +708,9 @@ object AcrEtsI64 {
                     else -> {
                         val nms = if (nowNs > 0L) nowMs else sysTimeNs() / 1000000L
                         val w1: LongArray = Wh.wheelAdvance(w, nms) // !unique
-                        return i64TtlPut(tab, tn, w1, key, `val`, true, i64CalcExp(nms, ttlMs), from, ref)
+                        val wcur = Wh.wheelCur(w1)
+                        val effMs = if (nms < wcur) wcur else nms
+                        return i64TtlPut(tab, tn, w1, key, `val`, true, i64CalcExp(effMs, ttlMs), from, ref)
                     }
                 }
             }

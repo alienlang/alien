@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3493,50 +3493,65 @@ def xa_air_wproof_role_insts(insts, i: int, n: int, names, sfs_m, has_st, mask: 
         return mask
     else:
         ins = al_vec_ref(insts, i)
-        op0 = xa_air_inst_op(ins)
+        isv = vecp(ins)
+        op0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
         op = (op0 if stringp(op0) else str(op0))
-        args = xa_air_inst_args(ins)
-        is_dir = (al_equal(op, "call") or al_equal(op, "call.u"))
-        cn = (xa_air_v_callee_name(args) if al_truthy(is_dir) else None)
-        is_clo = al_equal(op, "call.clo")
-        m1 = (
-            (mask | 1)
-            if ((not al_num_eq((mask & 1), 0)) or
-                al_truthy(is_clo) or
-                (stringp(cn) and al_truthy(xa_sb_has_p(cn, names))))
-            else mask
-        )
-        m2 = (
-            (m1 | 2)
-            if ((not al_num_eq((m1 & 2), 0)) or
-                al_equal(op, "h.num.eq") or
-                al_equal(op, "h.vec.new") or
-                (al_equal(op, "call.rt") and
+        c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
+        if al_num_eq(c0, 99):
+            args = (ins[3] if al_truthy(isv) else xa_air_inst_args(ins))
+            is_dir = (al_equal(op, "call") or al_equal(op, "call.u"))
+            is_clo = (al_bool((not al_truthy(is_dir))) and al_equal(op, "call.clo"))
+            cn = (xa_air_v_callee_name(args) if al_truthy(is_dir) else None)
+            m1 = (
+                (mask | 1)
+                if ((not al_num_eq((mask & 1), 0)) or
+                    al_truthy(is_clo) or
+                    (stringp(cn) and al_truthy(xa_sb_has_p(cn, names))))
+                else mask
+            )
+            m2 = (
+                (m1 | 2)
+                if (al_num_eq((m1 & 2), 0) and
+                    (not al_truthy(is_dir)) and
+                    (not al_truthy(is_clo)) and
+                    al_equal(op, "call.rt") and
                     pairp(args) and
                     al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
-                    al_truthy(xa_air_wproof_make_rt_p(str(xa_air_v_op_arg1(head(args)))))))
-            else m1
-        )
-        m3 = (
-            (m2 | 4)
-            if (al_truthy(has_st) and
-                al_num_eq((m2 & 4), 0) and
-                (al_equal(op, "l.tag") or
-                    al_equal(op, "h.is") or
-                    al_equal(op, "l.eq") or
-                    al_equal(op, "h.fx.eq") or
-                    al_equal(op, "h.eq") or
-                    al_equal(op, "h.vec.new")))
-            else m2
-        )
-        m4 = (
-            (m3 | 8)
-            if (al_truthy(has_st) and
-                al_num_eq((m3 & 8), 0) and
-                (al_truthy(is_clo) or (stringp(cn) and (cn in sfs_m))))
-            else m3
-        )
-        return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+                    al_truthy(xa_air_wproof_make_rt_p(str(xa_air_v_op_arg1(head(args))))))
+                else m1
+            )
+            m4 = (
+                (m2 | 8)
+                if (al_truthy(has_st) and
+                    al_num_eq((m2 & 8), 0) and
+                    (al_truthy(is_clo) or (stringp(cn) and (cn in sfs_m))))
+                else m2
+            )
+            return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+        elif al_num_eq(c0, 104):
+            m2 = (
+                (mask | 2)
+                if (al_num_eq((mask & 2), 0) and (al_equal(op, "h.num.eq") or al_equal(op, "h.vec.new")))
+                else mask
+            )
+            m3 = (
+                (m2 | 4)
+                if (al_truthy(has_st) and
+                    al_num_eq((m2 & 4), 0) and
+                    (al_equal(op, "h.is") or
+                        al_equal(op, "h.fx.eq") or
+                        al_equal(op, "h.eq") or
+                        al_equal(op, "h.vec.new")))
+                else m2
+            )
+            return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m3)
+        elif (al_truthy(has_st) and
+            al_num_eq(c0, 108) and
+            al_num_eq((mask & 4), 0) and
+            (al_equal(op, "l.tag") or al_equal(op, "l.eq"))):
+            return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, (mask | 4))
+        else:
+            return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, mask)
 
 # Role bitmask over blocks `b..nb-1` for Stage-A selective finalization.
 # local
@@ -3688,6 +3703,62 @@ def xa_air_wproof_sl_keys(sl, m: dict[Any, Any]) -> dict[Any, Any]:
         return m
     else:
         return xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), True))
+
+# Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+# `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+# local
+# !unique: loads: !i64-vec, bkts: !vec
+def xa_air_wproof_lpt_pack(fns, nw: int, i: int, bi: int, bv: int, dk, loads: list[int], bkts: list[Any]):
+    if (fns is None):
+        return xa_air_wproof_lpt_wrap(bkts, 0, nw, dk, None)
+    elif (i < nw):
+        v = al_vec_ref(loads, i)
+        if (v < bv):
+            return xa_air_wproof_lpt_pack(fns, nw, al_wrap((i + 1)), i, v, dk, loads, bkts)
+        else:
+            return xa_air_wproof_lpt_pack(fns, nw, al_wrap((i + 1)), bi, bv, dk, loads, bkts)
+    else:
+        fn = head(fns)
+        w = al_wrap((al_len(xa_air_fn_blocks(fn)) + 1))
+        loads1: list[int] = i64_vec_set(loads, bi, al_wrap((al_vec_ref(loads, bi) + w)))  # !unique
+        bkts1: list[Any] = vec_set(bkts, bi, cons(fn, al_vec_ref(bkts, bi)))  # !unique
+        rest = tail(fns)
+        if (rest is None):
+            return xa_air_wproof_lpt_wrap(bkts1, 0, nw, dk, None)
+        else:
+            return xa_air_wproof_lpt_pack(rest, nw, 1, 0, loads1[0], dk, loads1, bkts1)
+
+# Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+# local
+def xa_air_wproof_lpt_wrap(bkts, i: int, nw: int, dk, acc):
+    if (i >= nw):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        b = al_vec_ref(bkts, i)
+        return xa_air_wproof_lpt_wrap(bkts, al_wrap((i + 1)), nw, dk, (acc if (b is None) else cons(cons(b, dk), acc)))
+
+# Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+# local
+def xa_air_wproof_merge_map_res(res, i: int, n: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_air_wproof_merge_map_res(res, al_wrap((i + 1)), n, xa_air_wproof_fn_map_add(al_vec_ref(res, i), acc))
+
+# Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+def xa_air_wproof_final_h_map(fns, dk, acc):
+    n = xa_list_len(fns)
+    if (n < 24):
+        return xa_air_wproof_fn_map_add(xa_air_wproof_final_loop(fns, dk, None), acc)
+    else:
+        nw = (16 if (n >= 128) else 8)
+        tasks = xa_air_wproof_lpt_pack(fns, nw, 1, 0, 0, dk, ([0] * nw), (
+            [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]
+            if al_num_eq(nw, 16)
+            else [None, None, None, None, None, None, None, None]
+        ))
+        res = pmap_vec(xa_air_wproof_final_chunk, tasks)
+        return xa_air_wproof_merge_map_res(res, 0, al_len(res), acc)
 
 # Collect twin names in `ks` absent from `sfs-m` whose entry facts in `tw` carry a `shape` fact (W3-propagated shape twins).
 # local

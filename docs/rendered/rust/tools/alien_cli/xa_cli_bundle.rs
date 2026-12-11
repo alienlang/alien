@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 71 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3992,6 +3992,98 @@ fn xac_macro_module_output_p(out: String, name: String) -> bool {
     }
 }
 
+/// Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+// local
+fn xac_mpm_split_hdrs(xs: Val, hdrs: Vec<Val>) -> (Vec<Val>, Val) {
+    if (pairp(xs) &&
+        pairp(head(xs)) &&
+        symbolp(head(head(xs))) &&
+        al_truthy(&({
+            let h = string_downcase(head(head(xs)).to_string());
+            ((h == "import") || (h == "export"))
+        }))) {
+        xac_mpm_split_hdrs(tail(xs), cons(head(xs), hdrs))
+    } else {
+        cons(reverse(hdrs), xs)
+    }
+}
+
+/// Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+// local
+fn xac_mpm_collect_macs(body: Val, acc: XacStrset) -> XacStrset {
+    if (!pairp(body)) {
+        acc
+    } else {
+        let f = head(body);
+        xac_mpm_collect_macs(tail(body), if (pairp(f) &&
+                symbolp(head(f)) &&
+                (string_downcase(head(f).to_string()) == "defmacro") &&
+                pairp(tail(f)) &&
+                symbolp(head(tail(f))) &&
+                (!head(tail(f)).is_none())) {
+            map_put(acc, string_downcase(head(tail(f)).to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+// local
+fn xac_mpm_exports_mac_syms_p(syms: Val, mset: XacStrset) -> bool {
+    if (!pairp(syms)) {
+        None
+    } else if (symbolp(head(syms)) &&
+        (!head(syms).is_none()) &&
+        al_truthy(&({
+            let s = string_downcase(head(syms).to_string());
+            ((s == "*") || mset.contains_key(s))
+        }))) {
+        true
+    } else {
+        xac_mpm_exports_mac_syms_p(tail(syms), mset)
+    }
+}
+
+/// True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+// local
+fn xac_mpm_hdrs_export_mac_p(hdrs: Vec<Val>, mset: XacStrset) -> bool {
+    if hdrs.is_none() {
+        None
+    } else if (pairp(head(hdrs)) &&
+        symbolp(head(head(hdrs))) &&
+        (string_downcase(head(head(hdrs)).to_string()) == "export") &&
+        al_truthy(&(xac_mpm_exports_mac_syms_p(tail(head(hdrs)), mset)))) {
+        true
+    } else {
+        xac_mpm_hdrs_export_mac_p(tail(hdrs), mset)
+    }
+}
+
+/// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+/// `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+// local
+fn xac_macro_not_private_p(src: String) -> bool {
+    let r = xac_parse_lisp(src);
+    let forms = tail(r);
+    let mf = if (al_truthy(&(head(r))) && pairp(forms) && tail(forms).is_none()) {
+        head(forms)
+    } else {
+        None
+    };
+    if (pairp(mf) &&
+        symbolp(head(mf)) &&
+        (string_downcase(head(mf).to_string()) == "module") &&
+        pairp(tail(mf)) &&
+        symbolp(head(tail(mf)))) {
+        let sp = xac_mpm_split_hdrs(tail(tail(mf)), None);
+        let mset = xac_mpm_collect_macs(tail(sp), HashMap::new());
+        (if (mset.len() == 0) { true } else { xac_mpm_hdrs_export_mac_p(head(sp), mset) })
+    } else {
+        None
+    }
+}
+
 /// Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 // local
 // !caps: (!fs !exec !try)
@@ -4008,7 +4100,7 @@ fn xac_macro_module(runner: Val, ctx: Val, src: String, input: Val, name: String
         let skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (if al_truthy(&(input)) { input } else { src })));
         if (xac_macro_read(skip) == "skip") {
             src
-        } else if input.is_none() {
+        } else if (input.is_none() || al_truthy(&(xac_macro_not_private_p(src)))) {
             xac_macro_publish(ctx, skip, "skip");
             src
         } else {

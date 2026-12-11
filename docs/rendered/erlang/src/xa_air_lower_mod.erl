@@ -1149,7 +1149,7 @@ xa_air_l_cmod_scan_defs_loop(Names, Funs, Cmod, Ftypes, Fncaps, Tfn, FnSigs, Def
                         true -> Dr;
                         false ->
                             D = al_cdr(Dr),
-                            Nsigs = xa_sb_put(Fname, [xa_list_len(al_nth(1, D)), al_nth(2, D), al_nth(3, D), al_nth(7, D)], FnSigs),
+                            Nsigs = xa_sb_put(Fname, [xa_list_len(al_nth(1, D)), al_nth(2, D), al_nth(3, D), al_nth(7, D), nil], FnSigs),
                             xa_air_l_cmod_scan_defs_loop(
                                 al_cdr(Names),
                                 Funs,
@@ -1989,10 +1989,18 @@ xa_air_l_cw_ctx_set_logged(Ctx, I, V, Ev) ->
     ]).
 
 %% Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
-%% mismatched arity).
+%% mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 xa_air_l_cw_escape(Nm, Ctx) ->
     case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
-        true -> xa_air_l_cw_ctx_set_logged(Ctx, 3, xa_sb_put(Nm, true, al_at(Ctx, 3)), al_cons(esc, Nm));
+        true ->
+            Lg = al_at(Ctx, 7),
+            case (not (Lg =:= nil orelse Lg =:= [])) of
+                true -> xa_air_l_cw_ctx_set(Ctx, 7, [log | al_cons(al_cons(esc, Nm), al_cdr(Lg))]);
+                false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 3))) of
+                    true -> Ctx;
+                    false -> xa_air_l_cw_ctx_set(Ctx, 3, xa_sb_put(Nm, true, al_at(Ctx, 3)))
+                end
+            end;
         false -> Ctx
     end.
 
@@ -2030,18 +2038,19 @@ xa_air_l_cw_note_call_rk(Nm, InRk, Ctx) ->
             end
     end.
 
-%% Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
-%% candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+%% Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
+%% binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 xa_air_l_cw_bind(Nm, K, Env, Ctx) ->
     Sq = al_cdr(Env),
-    al_cons(al_cons(xa_sb_put(
-    Nm,
-    case ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Nm, Sq))) of
-        true -> none;
-        false -> xa_air_l_cw_k1(K)
-    end,
-    al_car(Env)
-), Sq), xa_air_l_cw_escape(Nm, Ctx)).
+    Vm = al_car(Env),
+    al_cons(al_cons(case al_truthy(xa_bi_alias_p(Nm)) of
+    true -> Vm;
+    false ->
+        al_put(Vm, al_sym(Nm), case ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Nm, Sq))) of
+    true -> none;
+    false -> xa_air_l_cw_k1(K)
+end)
+end, Sq), xa_air_l_cw_escape(Nm, Ctx)).
 
 %% Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
 xa_air_l_cw_bind_all(Names, Kinds, Env, Ctx) ->
@@ -2132,42 +2141,45 @@ xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
 xa_air_l_cw_forget(Names, Vm) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Vm;
-        false -> case al_truthy(xa_sb_has_p(al_car(Names), Vm)) of
-            true -> xa_air_l_cw_forget(al_cdr(Names), xa_sb_put(al_car(Names), none, Vm));
-            false -> xa_air_l_cw_forget(al_cdr(Names), Vm)
-        end
+        false ->
+            Sy = al_sym(al_car(Names)),
+            xa_air_l_cw_forget(
+                al_cdr(Names),
+                case maps:is_key(Sy, Vm) of
+                    true -> al_put(Vm, Sy, none);
+                    false -> Vm
+                end
+            )
     end.
 
 %% Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 %% Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 xa_air_l_cw_sym_kind(E, Env, Ctx) ->
-    Nm = al_str(E),
-    Alias = xa_bi_alias_p(Nm),
-    Vk = case al_truthy(Alias) of
-        true -> nil;
-        false -> xa_sb_get_val(Nm, al_car(Env))
-    end,
-    case al_truthy(Alias) of
-        true -> al_cons("closure", Ctx);
-        false -> case (not (Vk =:= nil orelse Vk =:= [])) of
-            true -> al_cons(Vk, Ctx);
-            false -> case (E =:= true) of
-                true -> al_cons("symbol", Ctx);
-                false -> case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
-                    true -> al_cons("closure", xa_air_l_cw_escape(Nm, Ctx));
-                    false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 1))) of
-                        true -> al_cons("closure", Ctx);
-                        false -> case (Nm =:= "nil") of
-                            true -> al_cons("nil", Ctx);
-                            false -> case (Nm =:= "t") of
-                                true -> al_cons("symbol", Ctx);
-                                false -> al_cons(none, Ctx)
+    Vk = maps:get(E, al_car(Env), nil),
+    case (not (Vk =:= nil orelse Vk =:= [])) of
+        true -> al_cons(Vk, Ctx);
+        false ->
+            Nm = al_str(E),
+            Alias = xa_bi_alias_p(Nm),
+            case al_truthy(Alias) of
+                true -> al_cons("closure", Ctx);
+                false -> case (E =:= true) of
+                    true -> al_cons("symbol", Ctx);
+                    false -> case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
+                        true -> al_cons("closure", xa_air_l_cw_escape(Nm, Ctx));
+                        false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 1))) of
+                            true -> al_cons("closure", Ctx);
+                            false -> case (Nm =:= "nil") of
+                                true -> al_cons("nil", Ctx);
+                                false -> case (Nm =:= "t") of
+                                    true -> al_cons("symbol", Ctx);
+                                    false -> al_cons(none, Ctx)
+                                end
                             end
                         end
                     end
                 end
             end
-        end
     end.
 
 %% Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
@@ -2227,39 +2239,39 @@ xa_air_l_cw_pop_join(Vs, N, Acc) ->
 xa_air_l_cw_bi_head(Hd, Env, Ctx) ->
     case ((Hd =:= nil orelse Hd =:= []) orelse (not is_atom(Hd))) of
         true -> nil;
-        false ->
-            Hn = al_str(Hd),
+        false -> case maps:is_key(Hd, al_car(Env)) of
+            true -> nil;
+            false -> Hn = al_str(Hd),
             case al_truthy(xa_bi_alias_p(Hn)) of
                 true -> xa_bi_name(Hn);
-                false -> case (al_truthy(xa_sb_has_p(Hn, al_car(Env))) orelse al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1)))) of
+                false -> case al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))) of
                     true -> nil;
                     false -> Hn
                 end
             end
+        end
     end.
 
-%% Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
-%% (`__xa_setq`) or unbound names alone.
+%% Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
+%% reassigned (`__xa_setq`) or unbound names alone.
 xa_air_l_cw_narrow(X, K, Env) ->
-    Nm = al_str(X),
     Vm = al_car(Env),
+    Cur = maps:get(X, Vm, nil),
     Sq = al_cdr(Env),
-    case ((not al_truthy(xa_sb_has_p(Nm, Vm))) orelse
-        ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Nm, Sq))) orelse
-        al_truthy(xa_air_l_cw_sat_p(xa_sb_get_val(Nm, Vm), K))) of
+    case ((Cur =:= nil orelse Cur =:= []) orelse
+        ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(al_str(X), Sq))) orelse
+        al_truthy(xa_air_l_cw_sat_p(Cur, K))) of
         true -> Env;
-        false -> al_cons(xa_sb_put(Nm, K, Vm), Sq)
+        false -> al_cons(al_put(Vm, X, K), Sq)
     end.
 
 %% Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 %% `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
 xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
     case ((is_list(Tst) andalso Tst =/= []) andalso
-        is_atom(al_car(Tst)) andalso
+        ((al_car(Tst) =:= '__xa_raw_f64_struct_p') orelse (al_car(Tst) =:= '__xa_raw_i64_struct_p')) andalso
         al_truthy(xa_air_proper_list_p(Tst)) andalso
         (xa_list_len(Tst) =:= 4) andalso
-        ((al_str(al_car(Tst)) =:= "__xa_raw_f64_struct_p") orelse
-            (al_str(al_car(Tst)) =:= "__xa_raw_i64_struct_p")) andalso
         is_atom(al_nth(1, Tst)) andalso
         (not al_null(al_nth(1, Tst))) andalso
         (not (al_nth(1, Tst) =:= true)) andalso
@@ -2273,7 +2285,7 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
     al_nth(1, Tst),
     [
         s,
-        case (al_str(al_car(Tst)) =:= "__xa_raw_f64_struct_p") of
+        case (al_car(Tst) =:= '__xa_raw_f64_struct_p') of
             true -> 'raw-f64-struct';
             false -> 'raw-i64-struct'
         end,
@@ -2283,35 +2295,23 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
     Env
 ), Env);
         false -> case ((is_list(Tst) andalso Tst =/= []) andalso
-            is_atom(al_car(Tst)) andalso
+            (al_car(Tst) =:= '__xa_plain_vec_p') andalso
             al_truthy(xa_air_proper_list_p(Tst)) andalso
             (xa_list_len(Tst) =:= 2) andalso
-            (al_str(al_car(Tst)) =:= "__xa_plain_vec_p") andalso
             is_atom(al_nth(1, Tst)) andalso
             (not al_null(al_nth(1, Tst))) andalso
             (not (al_nth(1, Tst) =:= true))) of
             true -> al_cons(xa_air_l_cw_narrow(al_nth(1, Tst), "vec", Env), Env);
-            false -> case (is_atom(Tst) andalso
-                (not (Tst =:= nil orelse Tst =:= [])) andalso
-                (not (Tst =:= true)) andalso
-                al_truthy(begin
-                    Vk = xa_sb_get_val(al_str(Tst), al_car(Env)),
-                    case (Vk =:= "list") of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (Vk =:= "plist") of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                _ ->
-                                    xa_air_l_cw_opt_p(Vk)
-                            end
-                    end
-                end)) of
-                true -> Vk_1 = xa_sb_get_val(al_str(Tst), al_car(Env)),
-                case (Vk_1 =:= "plist") of
+            false -> case (is_atom(Tst) andalso (not (Tst =:= nil orelse Tst =:= [])) andalso (not (Tst =:= true))) of
+                true -> Vk = maps:get(Tst, al_car(Env), nil),
+                case (Vk =:= "plist") of
                     true -> al_cons(xa_air_l_cw_narrow(Tst, "ppair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
-                    false -> case (Vk_1 =:= "list") of
+                    false -> case (Vk =:= "list") of
                         true -> al_cons(xa_air_l_cw_narrow(Tst, "pair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
-                        false -> al_cons(xa_air_l_cw_narrow(Tst, al_cdr(Vk_1), Env), xa_air_l_cw_narrow(Tst, "nil", Env))
+                        false -> case al_truthy(xa_air_l_cw_opt_p(Vk)) of
+                            true -> al_cons(xa_air_l_cw_narrow(Tst, al_cdr(Vk), Env), xa_air_l_cw_narrow(Tst, "nil", Env));
+                            false -> al_cons(Env, Env)
+                        end
                     end
                 end;
                 false -> case ((is_list(Tst) andalso Tst =/= []) andalso
@@ -2410,7 +2410,7 @@ xa_air_l_cw_cond_has_def(Cls, Env, FnSigs) ->
         false -> case (al_pairp(al_car(Cls)) andalso
             al_truthy(begin
                 Tst = al_car(al_car(Cls)),
-                case xa_air_l_is_cond_default_p(Tst, al_car(Env), FnSigs) of
+                case xa_air_l_cw_cond_default_p(Tst, al_car(Env), FnSigs) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
                         (al_pairp(al_cdr(al_car(Cls))) andalso (is_number(Tst) orelse is_list(Tst)))
@@ -2438,7 +2438,7 @@ xa_air_l_cw_push_cond_rev(Rcls, Env, Ctx, Ks) ->
                     false ->
                         Tst = al_car(Cl),
                         Body = al_cdr(Cl),
-                        Dflt = case xa_air_l_is_cond_default_p(Tst, al_car(Env), FnSigs) of
+                        Dflt = case xa_air_l_cw_cond_default_p(Tst, al_car(Env), FnSigs) of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
                                 ((not (Body =:= nil orelse Body =:= [])) andalso (is_number(Tst) orelse is_list(Tst)))
@@ -2548,14 +2548,14 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
                             );
                         false ->
                             Hn = al_str(Hd),
-                            case al_truthy(xa_bi_alias_p(Hn)) of
-                                true -> xa_air_l_cw_run(
-                                    xa_air_l_cw_push_args(Eargs, Env, al_cons([bit, xa_bi_name(Hn), Argc], K1)),
-                                    Vs,
-                                    Ctx
-                                );
-                                false -> case al_truthy(xa_sb_has_p(Hn, al_car(Env))) of
-                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([popn, Argc, none], K1)), Vs, Ctx);
+                            case maps:is_key(Hd, al_car(Env)) of
+                                true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([popn, Argc, none], K1)), Vs, Ctx);
+                                false -> case al_truthy(xa_bi_alias_p(Hn)) of
+                                    true -> xa_air_l_cw_run(
+                                        xa_air_l_cw_push_args(Eargs, Env, al_cons([bit, xa_bi_name(Hn), Argc], K1)),
+                                        Vs,
+                                        Ctx
+                                    );
                                     false -> case al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))) of
                                         true -> case (Argc =:= al_nth(0, xa_sb_get_val(Hn, al_at(Ctx, 1)))) of
                                             true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Eargs, Env, al_cons([callt, Hn, Argc], K1)), Vs, Ctx);
@@ -2576,47 +2576,48 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
 
 %% Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 %% function (a direct call site, or an escape on an arity mismatch), then builtin.
-xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx) ->
-    C0 = case (al_len(Hn) > 0) of
-        true -> al_at(Hn, 0);
-        false -> 0
-    end,
-    IsAl = case (C0 =:= 95) of true -> xa_bi_alias_p(Hn); false -> nil end,
-    case ((((C0 =:= 118) andalso (Hn =:= "vec")) orelse (al_truthy(IsAl) andalso (Hn =:= "__xa_b_vec"))) andalso
-        (not al_truthy(xa_sb_has_p(Hn, al_car(Env)))) andalso
-        (al_truthy(IsAl) orelse (not al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))))) andalso
-        (not al_null(xa_air_l_cw_vec_lit_kind(Args, Argc)))) of
-        true -> xa_air_l_cw_run(
-            xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, xa_air_l_cw_vec_lit_kind(Args, Argc)], Ks)),
-            Vs,
-            Ctx
-        );
-        false -> case al_truthy(IsAl) of
-            true -> xa_air_l_cw_run(
-                xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(xa_bi_name(Hn), Args, Argc), Ks)),
-                Vs,
-                Ctx
-            );
-            false -> case al_truthy(xa_sb_has_p(Hn, al_car(Env))) of
-                true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
-                false -> Sig = xa_sb_get_val(Hn, al_at(Ctx, 1)),
-                case (Sig =:= nil orelse Sig =:= []) of
+xa_air_l_cw_ev_call(Hd, Args, Argc, Env, Ks, Vs, Ctx) ->
+    case maps:is_key(Hd, al_car(Env)) of
+        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
+        false ->
+            Hn = al_str(Hd),
+            C0 = case (al_len(Hn) > 0) of
+                true -> al_at(Hn, 0);
+                false -> 0
+            end,
+            IsAl = case (C0 =:= 95) of true -> xa_bi_alias_p(Hn); false -> nil end,
+            case (((Hd =:= vec) orelse (al_truthy(IsAl) andalso (Hd =:= '__xa_b_vec'))) andalso
+                (al_truthy(IsAl) orelse (not al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1))))) andalso
+                (not al_null(xa_air_l_cw_vec_lit_kind(Args, Argc)))) of
+                true -> xa_air_l_cw_run(
+                    xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, xa_air_l_cw_vec_lit_kind(Args, Argc)], Ks)),
+                    Vs,
+                    Ctx
+                );
+                false -> case al_truthy(IsAl) of
                     true -> xa_air_l_cw_run(
-                        xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(Hn, Args, Argc), Ks)),
+                        xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(xa_bi_name(Hn), Args, Argc), Ks)),
                         Vs,
                         Ctx
                     );
-                    false -> case (Argc =:= al_nth(0, Sig)) of
-                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([call, Hn, Argc, Sig], Ks)), Vs, Ctx);
-                        false -> xa_air_l_cw_run(
-                            xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)),
+                    false -> Sig = xa_sb_get_val(Hn, al_at(Ctx, 1)),
+                    case (Sig =:= nil orelse Sig =:= []) of
+                        true -> xa_air_l_cw_run(
+                            xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(Hn, Args, Argc), Ks)),
                             Vs,
-                            xa_air_l_cw_escape(Hn, Ctx)
-                        )
+                            Ctx
+                        );
+                        false -> case (Argc =:= al_nth(0, Sig)) of
+                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([call, Hn, Argc, Sig], Ks)), Vs, Ctx);
+                            false -> xa_air_l_cw_run(
+                                xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)),
+                                Vs,
+                                xa_air_l_cw_escape(Hn, Ctx)
+                            )
+                        end
                     end
                 end
             end
-        end
     end.
 
 %% True when leading byte `c0` can begin a special form dispatched by `xa-air-l-cw-ev-list`.
@@ -2649,218 +2650,200 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
         false ->
             Hd = al_car(E),
             Args = al_cdr(E),
-            Hn = case is_atom(Hd) of
-                true -> al_str(Hd);
-                false -> ""
-            end,
-            C0 = case (al_len(Hn) > 0) of
-                true -> al_at(Hn, 0);
-                false -> 0
-            end,
             case (not is_atom(Hd)) of
                 true -> xa_air_l_cw_run(
                     xa_air_l_cw_push_args(E, Env, al_cons([popn, al_wrap((Argc + 1)), none], Ks)),
                     Vs,
                     Ctx
                 );
-                false -> case (not al_truthy(xa_air_l_cw_special_c0_p(C0))) of
-                    true -> xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx);
-                    false -> case (Hn =:= "quote") of
-                        true -> xa_air_l_cw_run(
-                            Ks,
-                            al_cons(case (Argc =:= 1) of
-                                true -> xa_air_l_cw_datum_kind(al_car(Args));
-                                false -> none
-                            end, Vs),
-                            Ctx
-                        );
-                        false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_vec_lit")) of
-                            true -> K = case ((Argc >= 1) andalso
-                                is_number(al_car(Args)) andalso
-                                (not is_float(al_car(Args))) andalso
-                                al_truthy(xa_air_l_fixnum_fits(al_car(Args)))) of
-                                true -> [r, al_car(Args), al_car(Args), Argc];
-                                false -> [s, tup, Argc]
-                            end,
-                            xa_air_l_cw_run(Ks, al_cons(K, Vs), Ctx);
-                            false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_uniq")) of
-                                true -> case (Argc >= 2) of
-                                    true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);
-                                    false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
-                                end;
-                                false -> case (Hn =:= "lambda") of
-                                    true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
-                                        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                        false ->
-                                            Lsq = xa_air_l_scan_setq_names(al_cdr(Args)),
-                                            Lvm = case (Lsq =:= nil orelse Lsq =:= []) of
-                                                true -> al_car(Env);
-                                                false -> xa_air_l_cw_forget(maps:keys(Lsq), al_car(Env))
-                                            end,
-                                            Br = xa_air_l_cw_bind_unknown(al_car(Args), al_cons(Lvm, Lsq), Ctx),
-                                            xa_air_l_cw_run(
-                                                xa_air_l_cw_push_seq(al_cdr(Args), al_car(Br), al_cons([popn, 1, "closure"], Ks)),
-                                                Vs,
-                                                al_cdr(Br)
-                                            )
-                                    end;
-                                    false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_while")) of
-                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
-                                        false -> case (Hn =:= "values") of
-                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([values, Argc], Ks)), Vs, Ctx);
-                                            false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_setq")) of
-                                                true -> case (Argc =:= 2) of
-                                                    true -> xa_air_l_cw_ev(al_nth(1, Args), Env, al_cons([popn, 1, none], Ks), Vs, Ctx);
-                                                    false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
-                                                end;
-                                                false -> case ((C0 =:= 95) andalso ((Hn =:= "__xa_raw_f64_struct") orelse (Hn =:= "__xa_raw_i64_struct"))) of
+                false -> case (Hd =:= 'if') of
+                    true -> case ((Argc < 2) orelse (Argc > 3)) of
+                        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                        false ->
+                            Rf = xa_air_l_cw_refine(al_nth(0, Args), Env, Ctx),
+                            xa_air_l_cw_ev(
+                                al_nth(0, Args),
+                                Env,
+                                [[pop] | [[ev, al_nth(1, Args), al_car(Rf)] | [case (Argc =:= 3) of
+                                    true -> [ev, al_nth(2, Args), al_cdr(Rf)];
+                                    false -> [push, "nil"]
+                                end | al_cons([join, 2], Ks)]]],
+                                Vs,
+                                Ctx
+                            )
+                    end;
+                    false -> case (Hd =:= 'let') of
+                        true -> Sp = case (is_list(Args) andalso Args =/= []) of
+                            true -> xa_air_l_cw_let_split(al_car(Args), nil, nil);
+                            false -> bad
+                        end,
+                        case (Sp =:= bad) of
+                            true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                            false ->
+                                xa_air_l_cw_run(
+                                    xa_air_l_cw_push_args(al_cdr(Sp), Env, al_cons([letb, al_car(Sp), al_cdr(Args), Env], Ks)),
+                                    Vs,
+                                    Ctx
+                                )
+                        end;
+                        false -> case (Hd =:= 'let*') of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xa_air_proper_list_p(al_car(Args)))) of
+                                true -> xa_air_l_cw_lets_step(al_car(Args), al_cdr(Args), Env, Ks, Vs, Ctx);
+                                false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
+                            end;
+                            false -> case (Hd =:= 'cond') of
+                                true -> Hasdef = xa_air_l_cw_cond_has_def(Args, Env, al_at(Ctx, 1)),
+                                Tail = case al_truthy(Hasdef) of
+                                    true -> al_cons([join, Argc], Ks);
+                                    false -> [[push, "nil"] | al_cons([join, al_wrap((Argc + 1))], Ks)]
+                                end,
+                                xa_air_l_cw_run(xa_air_l_cw_push_cond_rev(lists:reverse(Args), Env, Ctx, Tail), Vs, Ctx);
+                                false -> case (Hd =:= quote) of
+                                    true -> xa_air_l_cw_run(
+                                        Ks,
+                                        al_cons(case (Argc =:= 1) of
+                                            true -> xa_air_l_cw_datum_kind(al_car(Args));
+                                            false -> none
+                                        end, Vs),
+                                        Ctx
+                                    );
+                                    false -> case (Hd =:= 'and') of
+                                        true -> case (Args =:= nil orelse Args =:= []) of
+                                            true -> xa_air_l_cw_run(Ks, al_cons("symbol", Vs), Ctx);
+                                            false -> case al_null(al_cdr(Args)) of
+                                                true -> xa_air_l_cw_ev(al_car(Args), Env, Ks, Vs, Ctx);
+                                                false -> xa_air_l_cw_run(
+                                                    xa_air_l_cw_push_scoped_rev(
+                                                        xa_air_l_cw_and_scopes(Args, Env, Ctx, nil),
+                                                        [[push, "nil"] | al_cons([join, 2], Ks)],
+                                                        true
+                                                    ),
+                                                    Vs,
+                                                    Ctx
+                                                )
+                                            end
+                                        end;
+                                        false -> case (Hd =:= 'or') of
+                                            true -> case (Args =:= nil orelse Args =:= []) of
+                                                true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
+                                                false ->
+                                                    xa_air_l_cw_run(
+                                                        xa_air_l_cw_push_or_rev(lists:reverse(Args), Env, al_cons([join, Argc], Ks), true),
+                                                        Vs,
+                                                        Ctx
+                                                    )
+                                            end;
+                                            false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
+                                                true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, Ks), Vs, Ctx);
+                                                false -> case (Hd =:= 'case') of
                                                     true -> case (Argc < 1) of
                                                         true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                         false ->
-                                                            xa_air_l_cw_run(
-                                                                xa_air_l_cw_push_args(
-                                                                    al_cdr(Args),
-                                                                    Env,
-                                                                    al_cons([popn, al_wrap((Argc - 1)), xa_air_l_cw_raw_ctor_kind((Hn =:= "__xa_raw_f64_struct"), Args, Argc)], Ks)
-                                                                ),
+                                                            Cls = al_cdr(Args),
+                                                            Ncl = xa_list_len(Cls),
+                                                            Tail_1 = case al_truthy(xa_air_l_cw_case_has_def(Cls)) of
+                                                                true -> al_cons([join, Ncl], Ks);
+                                                                false -> [[push, "nil"] | al_cons([join, al_wrap((Ncl + 1))], Ks)]
+                                                            end,
+                                                            xa_air_l_cw_ev(
+                                                                al_car(Args),
+                                                                Env,
+                                                                al_cons([pop], xa_air_l_cw_push_case_rev(lists:reverse(Cls), Env, Tail_1)),
                                                                 Vs,
                                                                 Ctx
                                                             )
                                                     end;
-                                                    false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_raw_f64_ref")) of
-                                                        true -> case (Argc =:= 2) of
-                                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([rawref, al_nth(1, Args)], Ks)), Vs, Ctx);
-                                                            false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
-                                                        end;
-                                                        false -> case ((C0 =:= 95) andalso
-                                                            ((Hn =:= "__xa_raw_i64_ref") orelse
-                                                                (Hn =:= "__xa_plain_vec_p") orelse
-                                                                (Hn =:= "__xa_raw_f64_struct_p") orelse
-                                                                (Hn =:= "__xa_raw_i64_struct_p") orelse
-                                                                (Hn =:= "__xa_lam_ret"))) of
-                                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
-                                                            false -> case (Hn =:= "->>") of
-                                                                true -> case (Argc < 1) of
+                                                    false -> case (Hd =:= '__xa_vec_lit') of
+                                                        true -> K = case ((Argc >= 1) andalso
+                                                            is_number(al_car(Args)) andalso
+                                                            (not is_float(al_car(Args))) andalso
+                                                            al_truthy(xa_air_l_fixnum_fits(al_car(Args)))) of
+                                                            true -> [r, al_car(Args), al_car(Args), Argc];
+                                                            false -> [s, tup, Argc]
+                                                        end,
+                                                        xa_air_l_cw_run(Ks, al_cons(K, Vs), Ctx);
+                                                        false -> case (Hd =:= '__xa_uniq') of
+                                                            true -> case (Argc >= 2) of
+                                                                true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);
+                                                                false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
+                                                            end;
+                                                            false -> case (Hd =:= lambda) of
+                                                                true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
                                                                     true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                                                    false -> xa_air_l_cw_ev(al_car(Args), Env, al_cons([thread, al_cdr(Args), Env], Ks), Vs, Ctx)
-                                                                end;
-                                                                false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
-                                                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, Ks), Vs, Ctx);
-                                                                    false -> case (Hn =:= "let") of
-                                                                        true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xa_air_proper_list_p(al_car(Args)))) of
-                                                                            true -> xa_air_l_cw_let_pairs(al_car(Args), nil);
-                                                                            false -> bad
+                                                                    false ->
+                                                                        Lsq = xa_air_l_scan_setq_names(al_cdr(Args)),
+                                                                        Lvm = case (Lsq =:= nil orelse Lsq =:= []) of
+                                                                            true -> al_car(Env);
+                                                                            false -> xa_air_l_cw_forget(maps:keys(Lsq), al_car(Env))
                                                                         end,
-                                                                        case (Ps =:= bad) of
+                                                                        Br = xa_air_l_cw_bind_unknown(al_car(Args), al_cons(Lvm, Lsq), Ctx),
+                                                                        xa_air_l_cw_run(
+                                                                            xa_air_l_cw_push_seq(al_cdr(Args), al_car(Br), al_cons([popn, 1, "closure"], Ks)),
+                                                                            Vs,
+                                                                            al_cdr(Br)
+                                                                        )
+                                                                end;
+                                                                false -> case (Hd =:= values) of
+                                                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([values, Argc], Ks)), Vs, Ctx);
+                                                                    false -> case ((Hd =:= 'mv-let') orelse (Hd =:= bind)) of
+                                                                        true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
                                                                             true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
                                                                             false ->
-                                                                                xa_air_l_cw_run(
-                                                                                    xa_air_l_cw_push_args(
-                                                                                        xa_air_l_cw_pair_col(Ps, 1, nil),
-                                                                                        Env,
-                                                                                        al_cons([letb, xa_air_l_cw_pair_col(Ps, 0, nil), al_cdr(Args), Env], Ks)
-                                                                                    ),
+                                                                                xa_air_l_cw_ev(
+                                                                                    al_nth(1, Args),
+                                                                                    Env,
+                                                                                    al_cons([mvbind, al_car(Args), al_cdr(al_cdr(Args)), Env], Ks),
                                                                                     Vs,
                                                                                     Ctx
                                                                                 )
                                                                         end;
-                                                                        false -> case (Hn =:= "let*") of
-                                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xa_air_proper_list_p(al_car(Args)))) of
-                                                                                true -> xa_air_l_cw_lets_step(al_car(Args), al_cdr(Args), Env, Ks, Vs, Ctx);
-                                                                                false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
+                                                                        false -> case (Hd =:= '->>') of
+                                                                            true -> case (Argc < 1) of
+                                                                                true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                                                                                false -> xa_air_l_cw_ev(al_car(Args), Env, al_cons([thread, al_cdr(Args), Env], Ks), Vs, Ctx)
                                                                             end;
-                                                                            false -> case (Hn =:= "if") of
-                                                                                true -> case ((Argc < 2) orelse (Argc > 3)) of
-                                                                                    true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                                                                    false ->
-                                                                                        Rf = xa_air_l_cw_refine(al_nth(0, Args), Env, Ctx),
-                                                                                        xa_air_l_cw_ev(
-                                                                                            al_nth(0, Args),
-                                                                                            Env,
-                                                                                            [[pop] | [[ev, al_nth(1, Args), al_car(Rf)] | [case (Argc =:= 3) of
-                                                                                                true -> [ev, al_nth(2, Args), al_cdr(Rf)];
-                                                                                                false -> [push, "nil"]
-                                                                                            end | al_cons([join, 2], Ks)]]],
-                                                                                            Vs,
-                                                                                            Ctx
-                                                                                        )
+                                                                            false -> case (Hd =:= '__xa_setq') of
+                                                                                true -> case (Argc =:= 2) of
+                                                                                    true -> xa_air_l_cw_ev(al_nth(1, Args), Env, al_cons([popn, 1, none], Ks), Vs, Ctx);
+                                                                                    false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                                                                                 end;
-                                                                                false -> case (Hn =:= "cond") of
-                                                                                    true -> Hasdef = xa_air_l_cw_cond_has_def(Args, Env, al_at(Ctx, 1)),
-                                                                                    Tail = case al_truthy(Hasdef) of
-                                                                                        true -> al_cons([join, Argc], Ks);
-                                                                                        false -> [[push, "nil"] | al_cons([join, al_wrap((Argc + 1))], Ks)]
-                                                                                    end,
-                                                                                    xa_air_l_cw_run(xa_air_l_cw_push_cond_rev(lists:reverse(Args), Env, Ctx, Tail), Vs, Ctx);
-                                                                                    false -> case (Hn =:= "case") of
-                                                                                        true -> case (Argc < 1) of
-                                                                                            true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                                                                            false ->
-                                                                                                Cls = al_cdr(Args),
-                                                                                                Ncl = xa_list_len(Cls),
-                                                                                                Tail_1 = case al_truthy(xa_air_l_cw_case_has_def(Cls)) of
-                                                                                                    true -> al_cons([join, Ncl], Ks);
-                                                                                                    false -> [[push, "nil"] | al_cons([join, al_wrap((Ncl + 1))], Ks)]
-                                                                                                end,
-                                                                                                xa_air_l_cw_ev(
-                                                                                                    al_car(Args),
+                                                                                false -> case ((Hd =:= '__xa_raw_f64_struct') orelse (Hd =:= '__xa_raw_i64_struct')) of
+                                                                                    true -> case (Argc < 1) of
+                                                                                        true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
+                                                                                        false ->
+                                                                                            xa_air_l_cw_run(
+                                                                                                xa_air_l_cw_push_args(
+                                                                                                    al_cdr(Args),
                                                                                                     Env,
-                                                                                                    al_cons([pop], xa_air_l_cw_push_case_rev(lists:reverse(Cls), Env, Tail_1)),
-                                                                                                    Vs,
-                                                                                                    Ctx
-                                                                                                )
+                                                                                                    al_cons([popn, al_wrap((Argc - 1)), xa_air_l_cw_raw_ctor_kind((Hd =:= '__xa_raw_f64_struct'), Args, Argc)], Ks)
+                                                                                                ),
+                                                                                                Vs,
+                                                                                                Ctx
+                                                                                            )
+                                                                                    end;
+                                                                                    false -> case (Hd =:= '__xa_raw_f64_ref') of
+                                                                                        true -> case (Argc =:= 2) of
+                                                                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([rawref, al_nth(1, Args)], Ks)), Vs, Ctx);
+                                                                                            false -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx)
                                                                                         end;
-                                                                                        false -> case (Hn =:= "and") of
-                                                                                            true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                                true -> xa_air_l_cw_run(Ks, al_cons("symbol", Vs), Ctx);
-                                                                                                false -> case al_null(al_cdr(Args)) of
-                                                                                                    true -> xa_air_l_cw_ev(al_car(Args), Env, Ks, Vs, Ctx);
-                                                                                                    false -> xa_air_l_cw_run(
-                                                                                                        xa_air_l_cw_push_scoped_rev(
-                                                                                                            xa_air_l_cw_and_scopes(Args, Env, Ctx, nil),
-                                                                                                            [[push, "nil"] | al_cons([join, 2], Ks)],
-                                                                                                            true
-                                                                                                        ),
-                                                                                                        Vs,
-                                                                                                        Ctx
-                                                                                                    )
-                                                                                                end
-                                                                                            end;
-                                                                                            false -> case (Hn =:= "or") of
-                                                                                                true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                                    true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
-                                                                                                    false ->
-                                                                                                        xa_air_l_cw_run(
-                                                                                                            xa_air_l_cw_push_or_rev(lists:reverse(Args), Env, al_cons([join, Argc], Ks), true),
-                                                                                                            Vs,
-                                                                                                            Ctx
-                                                                                                        )
-                                                                                                end;
-                                                                                                false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
-                                                                                                    true -> case ((Argc < 2) orelse (not al_truthy(xa_air_proper_list_p(al_car(Args))))) of
+                                                                                        false -> case ((Hd =:= '__xa_while') orelse
+                                                                                            (Hd =:= '__xa_raw_i64_ref') orelse
+                                                                                            (Hd =:= '__xa_plain_vec_p') orelse
+                                                                                            (Hd =:= '__xa_raw_f64_struct_p') orelse
+                                                                                            (Hd =:= '__xa_raw_i64_struct_p') orelse
+                                                                                            (Hd =:= '__xa_lam_ret')) of
+                                                                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
+                                                                                            false -> case (Hd =:= 'catch-return') of
+                                                                                                true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, al_cons([popn, 1, none], Ks)), Vs, Ctx);
+                                                                                                false -> case (Hd =:= 'return-val') of
+                                                                                                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, bot], Ks)), Vs, Ctx);
+                                                                                                    false -> case ((Hd =:= def) orelse
+                                                                                                        (Hd =:= 'def-') orelse
+                                                                                                        (Hd =:= defun) orelse
+                                                                                                        (Hd =:= 'defun-local') orelse
+                                                                                                        (Hd =:= export)) of
                                                                                                         true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                                                                                        false ->
-                                                                                                            xa_air_l_cw_ev(
-                                                                                                                al_nth(1, Args),
-                                                                                                                Env,
-                                                                                                                al_cons([mvbind, al_car(Args), al_cdr(al_cdr(Args)), Env], Ks),
-                                                                                                                Vs,
-                                                                                                                Ctx
-                                                                                                            )
-                                                                                                    end;
-                                                                                                    false -> case (Hn =:= "catch-return") of
-                                                                                                        true -> xa_air_l_cw_run(xa_air_l_cw_push_seq(Args, Env, al_cons([popn, 1, none], Ks)), Vs, Ctx);
-                                                                                                        false -> case (Hn =:= "return-val") of
-                                                                                                            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, bot], Ks)), Vs, Ctx);
-                                                                                                            false -> case ((Hn =:= "def") orelse
-                                                                                                                (Hn =:= "def-") orelse
-                                                                                                                (Hn =:= "defun") orelse
-                                                                                                                (Hn =:= "defun-local") orelse
-                                                                                                                (Hn =:= "export")) of
-                                                                                                                true -> xa_air_l_cw_run(Ks, al_cons(none, Vs), Ctx);
-                                                                                                                false -> xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx)
-                                                                                                            end
-                                                                                                        end
+                                                                                                        false -> xa_air_l_cw_ev_call(Hd, Args, Argc, Env, Ks, Vs, Ctx)
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -2891,11 +2874,7 @@ xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
     case (E =:= nil orelse E =:= []) of
         true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
         false -> case is_atom(E) of
-            true -> Nm = al_str(E),
-            Vk = case ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 95) andalso al_truthy(xa_bi_alias_p(Nm))) of
-                true -> nil;
-                false -> xa_sb_get_val(Nm, al_car(Env))
-            end,
+            true -> Vk = maps:get(E, al_car(Env), nil),
             case (not (Vk =:= nil orelse Vk =:= [])) of
                 true -> xa_air_l_cw_run(Ks, al_cons(Vk, Vs), Ctx);
                 false ->
@@ -2951,32 +2930,34 @@ xa_air_l_cw_and_proofs(Pg, Kinds, Old, Acc) ->
     end.
 
 %% Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-%% guard proofs, marking a candidate called (slot 12).
+%% guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
 xa_air_l_cw_record(Nm, Kinds, Ctx0) ->
-    Ctx1 = xa_cwh_note(Nm, Kinds, Ctx0),
-    Cs = al_at(Ctx1, 12),
-    CandP = xa_sb_has_p(Nm, al_at(Ctx1, 0)),
-    Ctx = case ((not al_truthy(CandP)) orelse al_truthy(xa_sb_has_p(Nm, Cs))) of
-        true -> Ctx1;
-        false -> xa_air_l_cw_ctx_set(Ctx1, 12, xa_sb_put(Nm, true, Cs))
-    end,
-    Pg = xa_sb_get_val(Nm, al_at(Ctx, 0)),
-    Ev = [rec | al_cons(Nm, Kinds)],
-    case (not (Pg =:= nil orelse Pg =:= [])) of
-        true -> xa_air_l_cw_ctx_set_logged(
-            Ctx,
-            2,
-            xa_sb_put(
-                Nm,
-                xa_air_l_cw_and_proofs(Pg, Kinds, xa_sb_get_val(Nm, al_at(Ctx, 2)), nil),
-                al_at(Ctx, 2)
-            ),
-            Ev
-        );
-        false -> case (al_truthy(CandP) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
-            true -> xa_air_l_cw_ctx_set_logged(Ctx, 2, al_at(Ctx, 2), Ev);
-            false -> Ctx
-        end
+    Lg = al_at(Ctx0, 7),
+    case (not (Lg =:= nil orelse Lg =:= [])) of
+        true ->
+            case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx0, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx0))) of
+                true -> xa_air_l_cw_ctx_set(Ctx0, 7, [log | al_cons([rec | al_cons(Nm, Kinds)], al_cdr(Lg))]);
+                false -> Ctx0
+            end;
+        false ->
+            Ctx1 = xa_cwh_note(Nm, Kinds, Ctx0),
+            Cs = al_at(Ctx1, 12),
+            CandP = xa_sb_has_p(Nm, al_at(Ctx1, 0)),
+            Ctx = case ((not al_truthy(CandP)) orelse al_truthy(xa_sb_has_p(Nm, Cs))) of
+                true -> Ctx1;
+                false -> xa_air_l_cw_ctx_set(Ctx1, 12, xa_sb_put(Nm, true, Cs))
+            end,
+            Pg = xa_sb_get_val(Nm, al_at(Ctx, 0)),
+            case (not (Pg =:= nil orelse Pg =:= [])) of
+                true ->
+                    Old = xa_sb_get_val(Nm, al_at(Ctx, 2)),
+                    Np = xa_air_l_cw_and_proofs(Pg, Kinds, Old, nil),
+                    case (Np =:= Old) of
+                        true -> Ctx;
+                        false -> xa_air_l_cw_ctx_set(Ctx, 2, xa_sb_put(Nm, Np, al_at(Ctx, 2)))
+                    end;
+                false -> Ctx
+            end
     end.
 
 %% Single-value views of a kind list (builtin arguments).
@@ -3175,7 +3156,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
             end
     end.
 
-%% Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+%% Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 % !unique: Vm: !map, -> !map
 % -spec xa_air_l_cw_param_env(any(), any(), any(), map()) -> map().
 xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
@@ -3199,7 +3180,10 @@ xa_air_l_cw_param_env(Rnames, Pguards, Sq, Vm) ->
                     false -> nil
                 end,
                 Sq,
-                al_put(Vm, Nm, K)
+                case al_truthy(xa_bi_alias_p(Nm)) of
+                    true -> Vm;
+                    false -> al_put(Vm, al_sym(Nm), K)
+                end
             )
     end.
 
@@ -3470,50 +3454,20 @@ xa_air_l_cw_enqueue(Names, Q, Qs) ->
         end
     end.
 
-%% Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
-%% return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-%% becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
-%% walk (escape and call events in walk order), or is nil when the fuel ran out.
+%% Worklist least fixpoint of the inferred return kinds: reverses backward-BFS incremental queues (non-empty `logs`) so
+%% seeded callees converge before their callers, preserving the unique monotone least fixpoint.
 xa_air_l_cw_fix(Q, Qs, Dm, Ctx, Fuel, Logs) ->
-    case (Q =:= nil orelse Q =:= []) of
-        true -> al_cons(Ctx, Logs);
-        false -> case (Fuel =< 0) of
-            true -> [xa_air_l_cw_ctx_set(Ctx, 4, xa_air_l_cw_none_kinds(maps:keys(al_at(Ctx, 4)), al_at(Ctx, 4)))];
-            false -> Nm = al_car(Q),
-            Qs1 = maps:remove(Nm, Qs),
-            De = xa_sb_get_val(Nm, Dm),
-            R = xa_air_l_cw_walk_def_sq(
-                al_car(De),
-                al_cdr(De),
-                xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(Ctx, 6, Nm), 7, [log])
-            ),
-            Ctx1 = xa_air_l_cw_ctx_set(al_cdr(R), 7, nil),
-            Nlogs = xa_sb_put(Nm, al_cons(al_car(R), lists:reverse(al_cdr(al_at(al_cdr(R), 7)))), Logs),
-            Old = xa_sb_get_val(Nm, al_at(Ctx1, 4)),
-            Nk = xa_air_l_cw_join(Old, al_car(R)),
-            case (Nk =:= Old) of
-                true -> xa_air_l_cw_fix(al_cdr(Q), Qs1, Dm, Ctx1, al_wrap((Fuel - 1)), Nlogs);
-                false ->
-                    Ctx2 = xa_air_l_cw_ctx_set(Ctx1, 4, xa_sb_put(Nm, Nk, al_at(Ctx1, 4))),
-                    Cs = xa_sb_get_val(Nm, al_at(Ctx2, 5)),
-                    Ks = case (Cs =:= nil orelse Cs =:= []) of
-                        true -> nil;
-                        false -> maps:keys(Cs)
-                    end,
-                    Eq1 = xa_air_l_cw_enqueue(
-                        case (al_truthy(xa_sb_has_p(Nm, Cs)) andalso
-                            (not al_truthy(xa_air_l_cw_mv_p(Nk))) andalso
-                            al_truthy(xa_air_l_cw_tail_self_p(Nm, al_nth(4, al_car(De))))) of
-                            true -> xa_air_l_cw_drop_name(Ks, Nm, nil);
-                            false -> Ks
-                        end,
-                        al_cdr(Q),
-                        Qs1
-                    ),
-                    xa_air_l_cw_fix(al_car(Eq1), al_cdr(Eq1), Dm, Ctx2, al_wrap((Fuel - 1)), Nlogs)
-            end
-        end
-    end.
+    xa_air_l_cw_fix_loop(
+        case (al_len(Logs) > 0) of
+            true -> lists:reverse(Q);
+            false -> Q
+        end,
+        Qs,
+        Dm,
+        Ctx,
+        Fuel,
+        Logs
+    ).
 
 %% Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
 xa_air_l_cw_replay(Evs, Ctx) ->
@@ -4039,9 +3993,9 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                 true -> xa_air_l_rcc_tails(Rem, FnSigs, Acc);
                 false -> case (not is_atom(al_car(E))) of
                     true -> xa_air_l_rcc_tails(Rem, FnSigs, Acc);
-                    false -> Hn = al_str(al_car(E)),
+                    false -> Hd = al_car(E),
                     Args = al_cdr(E),
-                    case (Hn =:= "if") of
+                    case (Hd =:= 'if') of
                         true -> xa_air_l_rcc_tails(
                             case (is_list(Args) andalso Args =/= []) of
                                 true -> xa_air_l_rcc_push_items(al_cdr(Args), Rem);
@@ -4050,10 +4004,10 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                             FnSigs,
                             Acc
                         );
-                        false -> case ((Hn =:= "cond") orelse (Hn =:= "case")) of
+                        false -> case ((Hd =:= 'cond') orelse (Hd =:= 'case')) of
                             true -> xa_air_l_rcc_tails(
                                 xa_air_l_rcc_push_clauses(
-                                    case (Hn =:= "case") of
+                                    case (Hd =:= 'case') of
                                         true ->
                                             case (is_list(Args) andalso Args =/= []) of
                                                 true -> al_cdr(Args);
@@ -4066,7 +4020,7 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                                 FnSigs,
                                 Acc
                             );
-                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                            false -> case ((Hd =:= 'let') orelse (Hd =:= 'let*') orelse (Hd =:= bind) orelse (Hd =:= 'mv-let')) of
                                 true -> xa_air_l_rcc_tails(
                                     case (is_list(Args) andalso Args =/= []) of
                                         true -> xa_air_l_rcc_push_last(al_cdr(Args), Rem);
@@ -4075,14 +4029,14 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                                     FnSigs,
                                     Acc
                                 );
-                                false -> case ((Hn =:= "progn") orelse
-                                    (Hn =:= "and") orelse
-                                    (Hn =:= "or") orelse
-                                    (Hn =:= "with-arena") orelse
-                                    (Hn =:= "catch-return") orelse
-                                    (Hn =:= "__xa_uniq")) of
+                                false -> case ((Hd =:= progn) orelse
+                                    (Hd =:= 'and') orelse
+                                    (Hd =:= 'or') orelse
+                                    (Hd =:= 'with-arena') orelse
+                                    (Hd =:= 'catch-return') orelse
+                                    (Hd =:= '__xa_uniq')) of
                                     true -> xa_air_l_rcc_tails(xa_air_l_rcc_push_last(Args, Rem), FnSigs, Acc);
-                                    false -> case (Hn =:= "->>") of
+                                    false -> case (Hd =:= '->>') of
                                         true -> Ls = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                             true -> al_car(lists:reverse(Args));
                                             false -> nil
@@ -4102,10 +4056,15 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                                                 false -> Acc
                                             end
                                         );
-                                        false -> case al_truthy(xa_sb_has_p(Hn, FnSigs)) of
-                                            true -> xa_air_l_rcc_tails(Rem, FnSigs, xa_sb_put(Hn, true, Acc));
-                                            false -> xa_air_l_rcc_tails(Rem, FnSigs, Acc)
-                                        end
+                                        false -> Hn = al_str(Hd),
+                                        xa_air_l_rcc_tails(
+                                            Rem,
+                                            FnSigs,
+                                            case al_truthy(xa_sb_has_p(Hn, FnSigs)) of
+                                                true -> xa_sb_put(Hn, true, Acc);
+                                                false -> Acc
+                                            end
+                                        )
                                     end
                                 end
                             end
@@ -4124,7 +4083,7 @@ xa_air_l_rcc_lambdas(Stk, Acc) ->
             false -> E = al_car(Stk),
             xa_air_l_rcc_lambdas(
                 xa_air_l_rcc_push_items(E, al_cdr(Stk)),
-                case (is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "lambda")) of
+                case (al_car(E) =:= lambda) of
                     true -> al_cons(E, Acc);
                     false -> Acc
                 end
@@ -4358,10 +4317,14 @@ xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
                     end;
                 false -> nil
             end,
-            Ptys = case al_truthy(Live) of
+            Gs = case al_truthy(Live) of
+                true -> xa_air_l_cw_guards(D);
+                false -> nil
+            end,
+            Ptys = case (al_truthy(Live) andalso al_truthy(xa_air_l_rcc_any_f64_p(Gs))) of
                 true ->
                     xa_air_l_rcc_ptys(
-                        xa_air_l_cw_guards(D),
+                        Gs,
                         xa_sb_get_val(Nm, al_at(Ctx, 2)),
                         al_nth(9, D),
                         xa_air_l_scan_setq_names(al_nth(4, D)),
@@ -4383,7 +4346,7 @@ xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
             xa_air_l_rcc_seed(
                 al_cdr(Defs),
                 Ctx,
-                case (al_truthy(Live) andalso al_truthy(xa_air_l_rcc_any_f64_p(Ptys))) of
+                case ((not (Ptys =:= nil orelse Ptys =:= [])) andalso al_truthy(xa_air_l_rcc_any_f64_p(Ptys))) of
                     true -> xa_sb_put(Nm, Ptys, Pm);
                     false -> Pm
                 end,
@@ -5024,11 +4987,12 @@ xa_air_l_rcc_apply(Defs, Ctx, Fcap, FnSigs) ->
     Pm = case (al_len(Pm0) =:= 0) of
         true -> Pm0;
         false ->
+            Pdefs = xa_air_l_rcc_filter_defs(Defs, Pmu, nil),
             xa_air_l_rcc_param_fix(
-                Defs,
+                Pdefs,
                 Pm0,
                 Rset,
-                xa_air_l_rcc_fpars(Defs, Pmu, FnSigs, #{}),
+                xa_air_l_rcc_fpars(Pdefs, Pmu, FnSigs, #{}),
                 FnSigs,
                 al_wrap((al_len(Pm0) + 8))
             )
@@ -5036,7 +5000,7 @@ xa_air_l_rcc_apply(Defs, Ctx, Fcap, FnSigs) ->
     Names = xa_air_l_rcc_union(maps:keys(Pm), Rset),
     case (Names =:= nil orelse Names =:= []) of
         true -> FnSigs;
-        false -> xa_air_l_rcc_attach(Names, Pm, Rset, xa_air_l_rcc_arities(Defs, #{}), FnSigs)
+        false -> xa_air_l_rcc_attach_direct(Names, Pm, Rset, FnSigs)
     end.
 
 %% Names of `xs` plus the keys of `m` not already in `xs`.
@@ -5110,7 +5074,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                 true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];
                 false ->
                     Sqs = xa_air_l_cw_setq_sets(Defs, nil),
-                    Sr = xa_cwh_solve(Defs, Sqs, Cands, FnSigs, xa_cwh_elig(Defs, Locals, Exports, Tfn, #{})),
+                    Sr = xa_air_l_cwh_solve_fast(Defs, Sqs, Cands, FnSigs, xa_cwh_elig(Defs, Locals, Exports, Tfn, #{})),
                     Res = case (al_len(Dset) > 0) of
                         true -> xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn);
                         false ->

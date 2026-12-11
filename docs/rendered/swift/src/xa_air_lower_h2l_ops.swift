@@ -2959,12 +2959,15 @@ func xaAirH2lCheckKnownP(_ kind: Any?, _ xOp: Any?, _ kmap: Any?) -> Any? {
 
 /// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> Any? {
-    let dsts = xaAirInstDsts(ins)
-    let op0 = xaAirInstOp(ins)
+    let isv = vecp(ins)
+    let dsts = (isv != nil ? ins[1] : xaAirInstDsts(ins))
+    let op0 = (isv != nil ? ins[2] : xaAirInstOp(ins))
     let op = (stringp(op0) ? op0 : String(op0))
-    let src = xaAirInstSrc(ins)
-    let st0 = xaAirH2lStSetSrc(st, src)
-    let action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
+    let src = (isv != nil ? ins[5] : xaAirInstSrc(ins))
+    let c0st = st[5]
+    let st0 = (c0st[3] == src ? st : xaAirH2lStSetSrc(st, src))
+    let vs = xaAirH2lStVs(st0)
+    let action = (vs == nil ? nil : xaAirH2lVsAction(dsts, vs))
     if action == "skip" {
         return st0
     } else if action != nil {
@@ -2977,25 +2980,45 @@ func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> An
             st0
         )
     } else {
-        let origArgs = xaAirInstArgs(ins)
-        let subst = xaAirH2lStSubst(st0)
+        let origArgs = (isv != nil ? ins[3] : xaAirInstArgs(ins))
+        let subst = st0[5][2]
         let args = ((origArgs == nil || Int64(subst.count) == 0) ? origArgs : xaAirH2lSubstScan(origArgs, origArgs, subst))
-        if op == "h.const" {
-            return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
-        } else if (op == "call" &&
-            (xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0)) != nil) {
-            return xaAirH2lLowerGetOr(
-                xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
-                dsts,
-                args,
-                xaAirInstAttrs(ins),
-                st0
-            )
-        } else if (stringEqAt(op, 0, "l.") != nil || op == "call" || op == "call.clo") {
-            let a0 = xaAirInstAttrs(ins)
-            let a1 = ((op == "call" && (xaAirVGetAttr(a0, "bmask")) != nil) ? xaAirH2lDropAttr(a0, "bmask") : a0)
+        let c0 = (Int64(op.count) > 0 ? charCodeAt(op, 0) : 0)
+        if (c0 == 104 && op == "h.const") {
+            let st1 = xaAirH2lEmitInst(ins, st0)
+            if (pairp(args) && xaAirVOpTag(args.0) == "imm-data") {
+                return xaAirH2lF64ConstRaw(dsts, args, st1)
+            } else {
+                return st1
+            }
+        } else if (c0 == 99 && op == "call") {
+            let a0 = (isv != nil ? ins[6] : xaAirInstAttrs(ins))
+            let gc = xaAirH2lGetorCallee(args, dsts, a0, valtbl, blocks, st0)
+            if gc != nil {
+                return xaAirH2lLowerGetOr(gc, dsts, args, a0, st0)
+            } else {
+                let a1 = ((a0 != nil && (xaAirVGetAttr(a0, "bmask")) != nil) ? xaAirH2lDropAttr(a0, "bmask") : a0)
+                return xaAirH2lEmitInst(
+                    ((args == origArgs && a1 == a0) ? ins : xaAirMkInst(dsts, op0, args, (isv != nil ? ins[4] : xaAirInstFacts(ins)), src, a1)),
+                    st0
+                )
+            }
+        } else if ((c0 == 108 && stringEqAt(op, 0, "l.") != nil) || (c0 == 99 && op == "call.clo")) {
             return xaAirH2lEmitInst(
-                ((args == origArgs && a1 == a0) ? ins : xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1)),
+                ({
+                    if args == origArgs {
+                        return ins
+                    } else {
+                        return xaAirMkInst(
+                            dsts,
+                            op0,
+                            args,
+                            (isv != nil ? ins[4] : xaAirInstFacts(ins)),
+                            src,
+                            (isv != nil ? ins[6] : xaAirInstAttrs(ins))
+                        )
+                    }
+                }()),
                 st0
             )
         } else {
@@ -3006,9 +3029,9 @@ func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> An
                 dsts,
                 origArgs,
                 args,
-                xaAirInstFacts(ins),
+                (isv != nil ? ins[4] : xaAirInstFacts(ins)),
                 src,
-                xaAirInstAttrs(ins),
+                (isv != nil ? ins[6] : xaAirInstAttrs(ins)),
                 subst,
                 valtbl,
                 blocks,

@@ -736,7 +736,9 @@ pub mod acr_ets_i64 {
                 } else {
                     let nms = (if (now_ns > 0) { now_ms } else { al_wrap(al_div(sys_time_ns(), 1000000)) });
                     let w1: Vec<i64> = wh::wheel_advance(w, nms); // !unique
-                    i64_ttl_put(tab, tn, w1, key, val, true, i64_calc_exp(nms, ttl_ms), from, ref__2)
+                    let wcur = wh::wheel_cur(w1);
+                    let eff_ms = (if (nms < wcur) { wcur } else { nms });
+                    i64_ttl_put(tab, tn, w1, key, val, true, i64_calc_exp(eff_ms, ttl_ms), from, ref__2)
                 }
             }
             acr_ets_i64::EtsI64Cmd::EtsI64CmdGet(key, from, ref__2, dl) => {

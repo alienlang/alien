@@ -521,9 +521,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
-[[nodiscard]] AlVal xa_air_l_eval_call_literal(auto expr, auto hd, auto hn, auto argc, auto c0, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
-[[nodiscard]] AlVal xa_air_l_eval_call_control(auto hd, auto hn, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
-[[nodiscard]] AlVal xa_air_l_eval_call_region(auto hd, auto hn, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
+[[nodiscard]] AlVal xa_air_l_eval_call_control(auto expr, auto hd, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
+[[nodiscard]] AlVal xa_air_l_eval_call_region(auto hd, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
 [[nodiscard]] AlVal xa_air_l_eval_call_planned(auto hd, auto hn, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st);
 [[nodiscard]] AlVal xa_air_l_send_move_kind(auto e, auto env, auto st);
 [[nodiscard]] AlVal xa_air_l_fbip_var_p(auto kind_idx, auto arg_expr, auto env, auto st);
@@ -563,66 +562,61 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 [[nodiscard]] AlVal xa_air_l_eval_call(auto expr, auto env, auto in_tail, auto want_mv, auto kstk, auto st) {
-  if (!al_truthy(xa_air_proper_list_p(expr))) {
+  const auto hd = al_head(expr);
+  const auto args = al_tail(expr);
+  const auto argc = xa_air_l_cw_plen(args, int64_t{0});
+  if (argc < int64_t{0}) {
     return xa_air_l_cont(al_list(al_sym("err"), "air-lower: improper list in call"), kstk, st);
-  } else {
-    const auto hd = al_head(expr);
-    const auto args = al_tail(expr);
-    if (!al_is_sym(hd)) {
-      if (xa_list_len(args) > int64_t{1030}) {
-        return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st);
-      } else {
-        return xa_air_l_eval_args(
-          al_cons(hd, args),
-          env,
-          al_sym("call-clo"),
-          al_list(in_tail, want_mv),
-          kstk,
-          st
-        );
-      }
+  } else if (!al_is_sym(hd)) {
+    if (argc > int64_t{1030}) {
+      return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st);
     } else {
-      const auto hn = al_str(hd);
-      const auto argc = xa_list_len(args);
-      const auto fn_sigs = xa_air_l_st_fnsigs(st);
-      const auto c0 = al_if((al_len(hn) > int64_t{0}), [&]() { return al_at_c<0>(hn); }, [&]() { return int64_t{0}; });
-      if (al_truthy(xa_air_l_special_c0_p(c0))) {
-        return xa_air_l_eval_call_literal(
-          expr,
-          hd,
-          hn,
-          argc,
-          c0,
-          args,
-          env,
-          fn_sigs,
-          in_tail,
-          want_mv,
-          kstk,
-          st
-        );
-      } else {
-        return xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st);
-      }
+      return xa_air_l_eval_args(
+        al_cons(hd, args),
+        env,
+        al_sym("call-clo"),
+        al_list(in_tail, want_mv),
+        kstk,
+        st
+      );
     }
+  } else {
+    const auto fn_sigs = xa_air_l_st_fnsigs(st);
+    return xa_air_l_eval_call_control(
+      expr,
+      hd,
+      argc,
+      args,
+      env,
+      fn_sigs,
+      in_tail,
+      want_mv,
+      kstk,
+      st
+    );
   }
 }
 
-/// Lower literals, lambdas and internal forms before dispatching surface control forms.
-[[nodiscard]] AlVal xa_air_l_eval_call_literal(auto expr, auto hd, auto hn, auto argc, auto c0, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
-  if (al_equal(hn, "quote")) {
+/// Lower literals, lambdas and internal forms before falling through to region/planned calls.
+/// Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
+[[nodiscard]] AlVal xa_air_l_eval_call_literal(auto expr, auto hd, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
+  if (al_eq(hd, al_sym("quote"))) {
     if (!(argc == int64_t{1})) {
       return xa_air_l_cont(al_list(al_sym("err"), "air-lower: quote expects 1 arg"), kstk, st);
     } else {
       const auto qr = xa_air_l_quote_eval(al_head(args), st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(qr)), in_tail, want_mv, kstk, al_tail(qr));
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_vec_lit")) {
+  } else if (al_eq(hd, al_sym("__xa_vec_lit")) &&
+    al_truthy([&]() -> AlVal {
+      const auto hn = "__xa_vec_lit";
+      return al_equal(hn, "__xa_vec_lit");
+    }())) {
     const auto r = xa_air_l_emit_vec_data_src(expr, xa_air_list_to_vec(args), st);
     return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_ffi_cb")) {
+  } else if (al_eq(hd, al_sym("__xa_ffi_cb"))) {
     return xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st);
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_uniq")) {
+  } else if (al_eq(hd, al_sym("__xa_uniq"))) {
     if (argc < int64_t{2}) {
       return xa_air_l_cont(al_list(al_sym("err"), "air-lower: malformed __xa_uniq"), kstk, st);
     } else if (al_truthy(in_tail) ||
@@ -640,7 +634,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if (al_equal(hn, "lambda")) {
+  } else if (al_eq(hd, al_sym("lambda"))) {
     if (argc < int64_t{2}) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: lambda requires params and body"),
@@ -661,7 +655,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_while")) {
+  } else if (al_eq(hd, al_sym("__xa_while"))) {
     if (argc < int64_t{1}) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_while requires condition"),
@@ -699,7 +693,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         _x_th_3
       );
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_setq")) {
+  } else if (al_eq(hd, al_sym("__xa_setq"))) {
     if (!((argc == int64_t{2}) && al_is_sym(al_head(args)))) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_setq requires var and expr"),
@@ -729,7 +723,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_raw_f64_struct")) {
+  } else if (al_eq(hd, al_sym("__xa_raw_f64_struct"))) {
     if (argc < int64_t{1}) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_raw_f64_struct expects tag"),
@@ -746,7 +740,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_raw_i64_struct")) {
+  } else if (al_eq(hd, al_sym("__xa_raw_i64_struct"))) {
     if (argc < int64_t{1}) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_raw_i64_struct expects tag"),
@@ -763,7 +757,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_raw_f64_ref")) {
+  } else if (al_eq(hd, al_sym("__xa_raw_f64_ref"))) {
     if (!(argc == int64_t{2})) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"),
@@ -784,7 +778,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_raw_i64_ref")) {
+  } else if (al_eq(hd, al_sym("__xa_raw_i64_ref"))) {
     if (!(argc == int64_t{2})) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"),
@@ -805,12 +799,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_self_hdr") && (argc == int64_t{1})) {
+  } else if (al_eq(hd, al_sym("__xa_self_hdr")) && (argc == int64_t{1})) {
     return xa_air_l_s1_open(al_head(args), env, in_tail, want_mv, kstk, st);
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_lam_ret")) {
+  } else if (al_eq(hd, al_sym("__xa_lam_ret"))) {
     const auto nr = xa_air_l_emit_nil(st);
     return xa_air_l_return(al_list(al_sym("ok"), al_head(nr)), in_tail, want_mv, kstk, al_tail(nr));
-  } else if ((c0 == int64_t{95}) && al_equal(hn, "__xa_plain_vec_p")) {
+  } else if (al_eq(hd, al_sym("__xa_plain_vec_p"))) {
     if (!(argc == int64_t{1})) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"),
@@ -827,9 +821,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st
       );
     }
-  } else if ((c0 == int64_t{95}) &&
-    (al_equal(hn, "__xa_raw_f64_struct_p") || al_equal(hn, "__xa_raw_i64_struct_p"))) {
-    const auto sub = (al_equal(hn, "__xa_raw_f64_struct_p") ? int64_t{120} : int64_t{152});
+  } else if (al_eq(hd, al_sym("__xa_raw_f64_struct_p")) || al_eq(hd, al_sym("__xa_raw_i64_struct_p"))) {
+    const auto sub = (al_eq(hd, al_sym("__xa_raw_f64_struct_p")) ? int64_t{120} : int64_t{152});
+    const auto hn = al_str(hd);
     if (!(argc == int64_t{3})) {
       return xa_air_l_cont(
         al_list(al_sym("err"), al_cat("air-lower: ", al_cat(hn, " expects 3 args"))),
@@ -866,39 +860,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   } else {
-    return xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st);
+    return xa_air_l_eval_call_region(hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st);
   }
 }
 
-/// Lower lexical bindings, branches, sequencing and multiple-value forms.
-[[nodiscard]] AlVal xa_air_l_eval_call_control(auto hd, auto hn, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
-  if (al_equal(hn, "->>")) {
-    if (argc < int64_t{1}) {
+/// Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
+[[nodiscard]] AlVal xa_air_l_eval_call_control(auto expr, auto hd, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
+  if (al_eq(hd, al_sym("if"))) {
+    if ((argc < int64_t{2}) || (argc > int64_t{3})) {
       return xa_air_l_cont(
-        al_list(al_sym("err"), "air-lower: ->> requires at least 1 argument"),
+        al_list(al_sym("err"), "air-lower: if expects 2 or 3 arguments"),
         kstk,
         st
       );
     } else {
-      const auto vr = xa_air_l_validate_thread_steps(al_tail(args));
-      if (al_truthy(xa_air_err_p(vr))) {
-        return xa_air_l_cont(al_list(al_sym("err"), al_tail(vr)), kstk, st);
-      } else if (al_is_null(al_tail(args))) {
-        return xa_air_l_eval(al_head(args), env, in_tail, want_mv, kstk, st);
-      } else {
-        return xa_air_l_eval(
-          al_head(args),
-          env,
-          nullptr,
-          int64_t{1},
-          al_cons(al_list(al_sym("thread-step"), al_tail(args), env, in_tail, want_mv), kstk),
-          st
-        );
-      }
+      const auto tst = al_nth(int64_t{0}, args);
+      const auto thn = al_nth(int64_t{1}, args);
+      const auto els = al_if((argc == int64_t{3}), [&]() { return al_nth(int64_t{2}, args); }, [&]() { return nullptr; });
+      const auto brt = xa_air_l_fresh_blk("thn_", st);
+      const auto thn_b = al_head(brt);
+      const auto bre = xa_air_l_fresh_blk("els_", al_tail(brt));
+      const auto els_b = al_head(bre);
+      const auto st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, al_tail(bre));
+      const auto vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1);
+      return xa_air_l_eval_cond(
+        tst,
+        env,
+        thn_b,
+        els_b,
+        true,
+        true,
+        al_cons(al_list(al_sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg), kstk),
+        st1
+      );
     }
-  } else if (al_equal(hn, "progn")) {
-    return xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st);
-  } else if (al_equal(hn, "let")) {
+  } else if (al_eq(hd, al_sym("let"))) {
     if (argc < int64_t{1}) {
       return xa_air_l_cont(al_list(al_sym("err"), "air-lower: let requires bindings"), kstk, st);
     } else if (!al_truthy(xa_air_proper_list_p(al_head(args)))) {
@@ -934,7 +930,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
-  } else if (al_equal(hn, "let*")) {
+  } else if (al_eq(hd, al_sym("let*"))) {
     if (argc < int64_t{1}) {
       return xa_air_l_cont(al_list(al_sym("err"), "air-lower: let* requires bindings"), kstk, st);
     } else if (!al_truthy(xa_air_proper_list_p(al_head(args)))) {
@@ -969,35 +965,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
-  } else if (al_equal(hn, "if")) {
-    if ((argc < int64_t{2}) || (argc > int64_t{3})) {
-      return xa_air_l_cont(
-        al_list(al_sym("err"), "air-lower: if expects 2 or 3 arguments"),
-        kstk,
-        st
-      );
-    } else {
-      const auto tst = al_nth(int64_t{0}, args);
-      const auto thn = al_nth(int64_t{1}, args);
-      const auto els = al_if((argc == int64_t{3}), [&]() { return al_nth(int64_t{2}, args); }, [&]() { return nullptr; });
-      const auto brt = xa_air_l_fresh_blk("thn_", st);
-      const auto thn_b = al_head(brt);
-      const auto bre = xa_air_l_fresh_blk("els_", al_tail(brt));
-      const auto els_b = al_head(bre);
-      const auto st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, al_tail(bre));
-      const auto vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1);
-      return xa_air_l_eval_cond(
-        tst,
-        env,
-        thn_b,
-        els_b,
-        true,
-        true,
-        al_cons(al_list(al_sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg), kstk),
-        st1
-      );
-    }
-  } else if (al_equal(hn, "cond")) {
+  } else if (al_eq(hd, al_sym("cond"))) {
     if (al_is_null(args)) {
       const auto nr = xa_air_l_emit_nil(st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(nr)), in_tail, want_mv, kstk, al_tail(nr));
@@ -1007,20 +975,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto st1 = al_tail(brj);
       return xa_air_l_step_cond_clause(args, env, in_tail, want_mv, jblk, int64_t{0}, kstk, st1);
     }
-  } else if (al_equal(hn, "case")) {
-    if (argc < int64_t{1}) {
-      return xa_air_l_cont(al_list(al_sym("err"), "air-lower: case expects subject"), kstk, st);
-    } else {
-      return xa_air_l_eval(
-        al_head(args),
-        env,
-        nullptr,
-        int64_t{1},
-        al_cons(al_list(al_sym("case-subj"), al_tail(args), env, in_tail, want_mv), kstk),
-        st
-      );
-    }
-  } else if (al_equal(hn, "and")) {
+  } else if (al_eq(hd, al_sym("and"))) {
     if (al_is_null(args)) {
       const auto tr = xa_air_l_emit_t(st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(tr)), in_tail, want_mv, kstk, al_tail(tr));
@@ -1039,7 +994,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st1
       );
     }
-  } else if (al_equal(hn, "or")) {
+  } else if (al_eq(hd, al_sym("or"))) {
     if (al_is_null(args)) {
       const auto nr = xa_air_l_emit_nil(st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(nr)), in_tail, want_mv, kstk, al_tail(nr));
@@ -1058,7 +1013,46 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st1
       );
     }
-  } else if (al_equal(hn, "values")) {
+  } else if (al_eq(hd, al_sym("progn"))) {
+    return xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st);
+  } else if (al_eq(hd, al_sym("case"))) {
+    if (argc < int64_t{1}) {
+      return xa_air_l_cont(al_list(al_sym("err"), "air-lower: case expects subject"), kstk, st);
+    } else {
+      return xa_air_l_eval(
+        al_head(args),
+        env,
+        nullptr,
+        int64_t{1},
+        al_cons(al_list(al_sym("case-subj"), al_tail(args), env, in_tail, want_mv), kstk),
+        st
+      );
+    }
+  } else if (al_eq(hd, al_sym("->>"))) {
+    if (argc < int64_t{1}) {
+      return xa_air_l_cont(
+        al_list(al_sym("err"), "air-lower: ->> requires at least 1 argument"),
+        kstk,
+        st
+      );
+    } else {
+      const auto vr = xa_air_l_validate_thread_steps(al_tail(args));
+      if (al_truthy(xa_air_err_p(vr))) {
+        return xa_air_l_cont(al_list(al_sym("err"), al_tail(vr)), kstk, st);
+      } else if (al_is_null(al_tail(args))) {
+        return xa_air_l_eval(al_head(args), env, in_tail, want_mv, kstk, st);
+      } else {
+        return xa_air_l_eval(
+          al_head(args),
+          env,
+          nullptr,
+          int64_t{1},
+          al_cons(al_list(al_sym("thread-step"), al_tail(args), env, in_tail, want_mv), kstk),
+          st
+        );
+      }
+    }
+  } else if (al_eq(hd, al_sym("values"))) {
     if (argc > int64_t{8}) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "values: more than 8 return values not supported"),
@@ -1068,7 +1062,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return xa_air_l_eval_args(args, env, al_sym("values"), al_list(in_tail, want_mv), kstk, st);
     }
-  } else if (al_equal(hn, "mv-let") || al_equal(hn, "bind")) {
+  } else if (al_eq(hd, al_sym("mv-let")) || al_eq(hd, al_sym("bind"))) {
     if ((argc < int64_t{2}) || (!al_truthy(xa_air_proper_list_p(al_head(args))))) {
       return xa_air_l_cont(
         al_list(al_sym("err"), "air-lower: mv-let requires var list and producer"),
@@ -1103,13 +1097,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   } else {
-    return xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st);
+    return xa_air_l_eval_call_literal(
+      expr,
+      hd,
+      argc,
+      args,
+      env,
+      fn_sigs,
+      in_tail,
+      want_mv,
+      kstk,
+      st
+    );
   }
 }
 
 /// Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-[[nodiscard]] AlVal xa_air_l_eval_call_region(auto hd, auto hn, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
-  if (al_equal(hn, "with-arena")) {
+[[nodiscard]] AlVal xa_air_l_eval_call_region(auto hd, auto argc, auto args, auto env, auto fn_sigs, auto in_tail, auto want_mv, auto kstk, auto st) {
+  if (al_eq(hd, al_sym("with-arena"))) {
     if (al_is_null(args)) {
       const auto nr = xa_air_l_emit_nil(st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(nr)), in_tail, want_mv, kstk, al_tail(nr));
@@ -1127,7 +1132,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         st2
       );
     }
-  } else if (al_equal(hn, "catch-return")) {
+  } else if (al_eq(hd, al_sym("catch-return"))) {
     if (al_is_null(args)) {
       const auto nr = xa_air_l_emit_nil(st);
       return xa_air_l_return(al_list(al_sym("ok"), al_head(nr)), in_tail, want_mv, kstk, al_tail(nr));
@@ -1179,7 +1184,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }
-  } else if (al_equal(hn, "return-val")) {
+  } else if (al_eq(hd, al_sym("return-val"))) {
     const auto cs = xa_air_l_st_cstack(st);
     if (argc > int64_t{1}) {
       return xa_air_l_cont(
@@ -1224,7 +1229,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   } else {
-    return xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st);
+    return xa_air_l_eval_call_planned(
+      hd,
+      al_str(hd),
+      argc,
+      args,
+      env,
+      fn_sigs,
+      in_tail,
+      want_mv,
+      kstk,
+      st
+    );
   }
 }
 
@@ -2236,10 +2252,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
   } else if (al_is_sym(expr)) {
     const auto nm = al_str(expr);
-    const auto is_alias = xa_bi_alias_p(nm);
-    const auto bnm = al_if(al_truthy(is_alias), [&]() { return xa_bi_name(nm); }, [&]() { return nm; });
+    const auto is_alias = al_and(
+      (al_len(nm) > int64_t{0}),
+      [&]() -> AlVal {
+        return al_and((al_at_c<0>(nm) == int64_t{95}), [&]() -> AlVal { return xa_bi_alias_p(nm); });
+      }
+    );
     const auto vh = al_if(al_truthy(is_alias), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, env); });
-    const auto fh = al_if(al_truthy(is_alias), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, xa_air_l_st_fnsigs(st)); });
     if (!al_is_null(vh)) {
       return xa_air_l_return(
         al_list(al_sym("ok"), xa_air_l_lookup_var(vh, st)),
@@ -2248,68 +2267,72 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         kstk,
         st
       );
-    } else if (!al_is_null(fh)) {
-      const auto fcaps = al_if(al_truthy(xa_air_v_dyn_thunk_p(nm)), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, fh); });
-      const auto attrs = xa_air_l_caps_attrs(fcaps);
-      const auto st0 = xa_air_l_st_add_cap(st, fcaps);
-      const auto r = xa_air_l_emit1_attrs(
-        "clo",
-        "val",
-        "h.clo.new",
-        al_list(al_list(al_sym("imm-sym"), nm)),
-        attrs,
-        st0
-      );
-      return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
-    } else if (al_truthy(xa_air_l_builtin_sym_p(bnm)) && al_truthy(xa_air_l_inline_only_builtin_p(bnm))) {
-      const auto lr = xa_air_l_lower_lambda(
-        al_list(al_sym("__xa_fp_x")),
-        al_list(al_list(al_sym(al_cat("__xa_b_", bnm)), al_sym("__xa_fp_x"))),
-        nullptr,
-        st
-      );
-      if (al_truthy(xa_air_err_p(al_head(lr)))) {
-        return xa_air_l_cont(al_list(al_sym("err"), al_tail(al_head(lr))), kstk, al_tail(lr));
-      } else {
-        return xa_air_l_return(
-          al_list(al_sym("ok"), al_tail(al_head(lr))),
-          in_tail,
-          want_mv,
-          kstk,
-          al_tail(lr)
-        );
-      }
-    } else if (al_truthy(xa_air_l_builtin_sym_p(bnm)) &&
-      al_equal(bnm, "ffi-ext-bytes-wrap") &&
-      al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))) {
-      return xa_air_l_cont(
-        al_list(al_sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"),
-        kstk,
-        st
-      );
-    } else if (al_truthy(xa_air_l_builtin_sym_p(bnm))) {
-      const auto bi = xa_air_l_rt_builtin(bnm);
-      const auto cap0 = al_if(al_is_null(bi), [&]() { return xa_op_required_cap(bnm); }, [&]() { return al_nth(int64_t{3}, bi); });
-      const auto cap = al_if((al_equal(cap0, "dyn") && al_truthy(xa_air_l_pure_clo_ok_p(st))), [&]() { return nullptr; }, [&]() { return cap0; });
-      const auto attrs = al_if(al_is_null(cap), [&]() { return nullptr; }, [&]() { return al_list(al_list("cap", cap)); });
-      const auto st0 = al_if(al_is_null(cap), [&]() { return st; }, [&]() { return xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)); });
-      const auto r = xa_air_l_emit1_attrs(
-        "clo",
-        "val",
-        "h.clo.new",
-        al_list(al_list(al_sym("imm-sym"), nm)),
-        attrs,
-        st0
-      );
-      return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
-    } else if (al_equal(nm, "t")) {
-      const auto r = xa_air_l_emit_t(st);
-      return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
-    } else if (al_equal(nm, "nil")) {
-      const auto r = xa_air_l_emit_nil(st);
-      return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
     } else {
-      return xa_air_l_cont(al_list(al_sym("err"), al_cat("Unbound variable: ", nm)), kstk, st);
+      const auto bnm = al_if(al_truthy(is_alias), [&]() { return xa_bi_name(nm); }, [&]() { return nm; });
+      const auto fh = al_if(al_truthy(is_alias), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, xa_air_l_st_fnsigs(st)); });
+      if (!al_is_null(fh)) {
+        const auto fcaps = al_if(al_truthy(xa_air_v_dyn_thunk_p(nm)), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, fh); });
+        const auto attrs = xa_air_l_caps_attrs(fcaps);
+        const auto st0 = xa_air_l_st_add_cap(st, fcaps);
+        const auto r = xa_air_l_emit1_attrs(
+          "clo",
+          "val",
+          "h.clo.new",
+          al_list(al_list(al_sym("imm-sym"), nm)),
+          attrs,
+          st0
+        );
+        return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
+      } else if (al_truthy(xa_air_l_builtin_sym_p(bnm)) && al_truthy(xa_air_l_inline_only_builtin_p(bnm))) {
+        const auto lr = xa_air_l_lower_lambda(
+          al_list(al_sym("__xa_fp_x")),
+          al_list(al_list(al_sym(al_cat("__xa_b_", bnm)), al_sym("__xa_fp_x"))),
+          nullptr,
+          st
+        );
+        if (al_truthy(xa_air_err_p(al_head(lr)))) {
+          return xa_air_l_cont(al_list(al_sym("err"), al_tail(al_head(lr))), kstk, al_tail(lr));
+        } else {
+          return xa_air_l_return(
+            al_list(al_sym("ok"), al_tail(al_head(lr))),
+            in_tail,
+            want_mv,
+            kstk,
+            al_tail(lr)
+          );
+        }
+      } else if (al_truthy(xa_air_l_builtin_sym_p(bnm)) &&
+        al_equal(bnm, "ffi-ext-bytes-wrap") &&
+        al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))) {
+        return xa_air_l_cont(
+          al_list(al_sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"),
+          kstk,
+          st
+        );
+      } else if (al_truthy(xa_air_l_builtin_sym_p(bnm))) {
+        const auto bi = xa_air_l_rt_builtin(bnm);
+        const auto cap0 = al_if(al_is_null(bi), [&]() { return xa_op_required_cap(bnm); }, [&]() { return al_nth(int64_t{3}, bi); });
+        const auto cap = al_if((al_equal(cap0, "dyn") && al_truthy(xa_air_l_pure_clo_ok_p(st))), [&]() { return nullptr; }, [&]() { return cap0; });
+        const auto attrs = al_if(al_is_null(cap), [&]() { return nullptr; }, [&]() { return al_list(al_list("cap", cap)); });
+        const auto st0 = al_if(al_is_null(cap), [&]() { return st; }, [&]() { return xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)); });
+        const auto r = xa_air_l_emit1_attrs(
+          "clo",
+          "val",
+          "h.clo.new",
+          al_list(al_list(al_sym("imm-sym"), nm)),
+          attrs,
+          st0
+        );
+        return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
+      } else if (al_equal(nm, "t")) {
+        const auto r = xa_air_l_emit_t(st);
+        return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
+      } else if (al_equal(nm, "nil")) {
+        const auto r = xa_air_l_emit_nil(st);
+        return xa_air_l_return(al_list(al_sym("ok"), al_head(r)), in_tail, want_mv, kstk, al_tail(r));
+      } else {
+        return xa_air_l_cont(al_list(al_sym("err"), al_cat("Unbound variable: ", nm)), kstk, st);
+      }
     }
   } else if (al_is_pair(expr)) {
     if (al_is_null(xa_air_l_st_dbg(st))) {

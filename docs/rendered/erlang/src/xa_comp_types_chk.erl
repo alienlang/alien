@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
+-export([xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_chk_subset/2, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2, xa_gtyp_check_mod_lim_sub/8]).
 
 %% Explicit-stack generic type evaluator implementing bidirectional HM inference, flow-sensitive narrowing,
 %% `let*` generalization, `mv-let`/`values` destructuring, `case`/`cond` joins, and lambda inference.
@@ -3986,6 +3986,137 @@ xa_strict_check_mod(Mod) ->
         false -> xa_strict_check_body_loop(Tops, St0, "<top-level>")
     end.
 
+%% Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
+%% closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
+xa_infer_types_mod_chk_subset(Mod, ChkNames) ->
+    _Cf = xa_check_strict_notc_conflict(Mod),
+    StrictP = xa_cmod_strict_types_p(Mod),
+    Tt0 = xa_cmod_typtbl(Mod),
+    Hasexp = case StrictP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (not al_truthy(xa_typ_table_empty_p(Tt0)))
+    end,
+    St0pre = case (Tt0 =:= nil orelse Tt0 =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt0))
+    end,
+    UntypedHo = case (Hasexp =:= nil orelse Hasexp =:= []) of
+        true ->
+            case (not (St0pre =:= nil orelse St0pre =:= [])) of
+                true ->
+                    case al_truthy(xa_sb_has_p(" ?has_ho_strong", St0pre)) of
+                        true ->
+                            (al_null(xa_cmod_sandbox_p(Mod)) andalso al_null(xa_sb_has_p(" ?o2_transformed", St0pre)));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case ((Hasexp =:= nil orelse Hasexp =:= []) andalso
+        (UntypedHo =:= nil orelse UntypedHo =:= []) andalso
+        al_null(xa_cmod_o2_p(Mod)) andalso
+        al_null(xa_nte_needed_p(St0pre))) of
+        true -> true;
+        false ->
+            Ft0 = case (Tt0 =:= nil orelse Tt0 =:= []) of
+                true -> nil;
+                false -> al_car(Tt0)
+            end,
+            St0 = case (Tt0 =:= nil orelse Tt0 =:= []) of
+                true -> nil;
+                false -> al_car(al_cdr(Tt0))
+            end,
+            Names = xa_cmod_xcmfunord(Mod),
+            Funs = xa_cmod_xcmfuns(Mod),
+            Synced = xa_typ_sync_fix_loop(Names, Funs, Ft0, xa_cmod_xcmfixparams(Mod)),
+            Ft0s = al_car(Synced),
+            Notc = (not al_null(xa_nth_safe(6, xa_cmod_cflags(Mod)))),
+            _Sck = case (al_truthy(StrictP) andalso
+                (Notc =:= nil orelse Notc =:= []) andalso
+                ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_has_p(" ?o2_transformed", St0)))) of
+                true -> xa_strict_check_mod(Mod);
+                false -> true
+            end,
+            RunGtyp = case (Notc =:= nil orelse Notc =:= []) of
+                true ->
+                    case UntypedHo of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case al_truthy(Hasexp) of
+                                true ->
+                                    case (al_truthy(StrictP) orelse
+                                        al_truthy(xa_sb_has_p(" ?has_gen", St0)) orelse
+                                        al_truthy(xa_sb_has_p(" ?has_ho", St0)) orelse
+                                        al_truthy(xa_sb_has_p(" ?has_ho_strong", St0))) of
+                                        true ->
+                                            ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_has_p(" ?o2_transformed", St0)));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end,
+            Ut0 = xa_cmod_utbl(Mod),
+            Msets = case al_truthy(Notc) of
+                true -> #{};
+                false -> case ((not (Ut0 =:= nil orelse Ut0 =:= [])) andalso al_truthy(xa_sb_has_p(" ?saw_setq_scan", Ut0))) of
+                    true -> Sfns = xa_sb_get_val(" ?setq_fns", Ut0),
+                    case (Sfns =:= nil orelse Sfns =:= []) of
+                        true -> #{};
+                        false -> xa_typ_build_msets(Sfns, Funs, #{})
+                    end;
+                    false -> xa_typ_build_msets(Names, Funs, #{})
+                end
+            end,
+            Ft1 = case al_truthy(Notc) of
+                true -> Ft0s;
+                false -> xa_typ_infer_round(Names, Funs, Ft0s, St0, Msets)
+            end,
+            Ft2 = case (al_truthy(Notc) orelse (Ft1 =:= Ft0s)) of
+                true -> Ft1;
+                false -> xa_typ_infer_round(Names, Funs, Ft1, St0, Msets)
+            end,
+            Ftc0 = case (al_truthy(Notc) orelse (Ft0s =:= Ft0)) of
+                true -> Ft2;
+                false ->
+                    Fc1 = xa_typ_infer_round(Names, Funs, Ft0, St0, Msets),
+                    case (Fc1 =:= Ft0) of
+                        true -> Fc1;
+                        false -> xa_typ_infer_round(Names, Funs, Fc1, St0, Msets)
+                    end
+            end,
+            Ftc = case al_truthy(Notc) of
+                true -> Ft2;
+                false -> xa_xif_merge_extft(Ftc0, St0)
+            end,
+            Stg0 = case al_truthy(RunGtyp) of
+                true ->
+                    S1 = xa_sb_put(" ?xfglobs", xa_cmod_xcmglobs(Mod), St0),
+                    case al_truthy(StrictP) of
+                        true -> xa_sb_put(" ?strict_tc", true, S1);
+                        false -> S1
+                    end;
+                false -> St0
+            end,
+            case (al_truthy(Hasexp) andalso (Notc =:= nil orelse Notc =:= [])) of
+                true -> case al_truthy(xa_typ_chk_defuns_par(ChkNames, Funs, Ftc, St0, Msets, xa_cmod_sandbox_p(Mod))) of
+                    true ->
+                        case al_truthy(RunGtyp) of
+                            true -> xa_gtyp_check_mod_lim_sub(Names, ChkNames, Funs, nil, Ftc, Stg0, Msets, xa_gtyp_work_lim(Mod));
+                            false -> true
+                        end;
+                    false -> nil
+                end;
+                false -> case al_truthy(RunGtyp) of
+                    true -> xa_gtyp_check_mod_lim_sub(Names, ChkNames, Funs, nil, Ftc, Stg0, Msets, xa_gtyp_work_lim(Mod));
+                    false -> true
+                end
+            end
+    end.
+
 %% Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 %% enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 xa_infer_types_mod_opts(Mod, DoChk, DoF64abi) ->
@@ -4215,6 +4346,93 @@ xa_xif_merge_extft(Ft, St) ->
     case (H =:= nil orelse H =:= []) of
         true -> Ft;
         false -> xa_xif_merge_extft_loop(al_cdr(H), Ft)
+    end.
+
+%% Runs postorder return inference and bottom-flag discovery across `names`, then body-checks `chk-names` (subset or all).
+xa_gtyp_check_mod_lim_sub(Names, ChkNames, Funs, Tops, Ft2, St0, Msets, Wlim) ->
+    HasGen = xa_sb_has_p(" ?has_gen", St0),
+    St1 = case (St0 =:= nil orelse St0 =:= []) of
+        true -> #{};
+        false -> St0
+    end,
+    Keys = maps:keys(St1),
+    Ix = xa_gtyp_index_all(Keys, St1, #{}, #{}, #{}, nil, nil),
+    Gidx0 = al_nth(0, Ix),
+    Tpidx0 = al_nth(1, Ix),
+    Efidx0 = al_nth(2, Ix),
+    HasUstd = al_nth(3, Ix),
+    HasSd = al_nth(4, Ix),
+    Gidx = case (al_truthy(HasGen) andalso (al_len(Gidx0) > 0)) of
+        true -> Gidx0;
+        false -> nil
+    end,
+    Tpidx = case (al_truthy(HasGen) andalso (al_len(Tpidx0) > 0)) of
+        true -> Tpidx0;
+        false -> nil
+    end,
+    Efidx = case (al_truthy(HasGen) andalso (al_len(Efidx0) > 0)) of
+        true -> Efidx0;
+        false -> nil
+    end,
+    Alltp = case (Gidx =:= nil orelse Gidx =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(" ?all_tparams", St1)
+    end,
+    Midx = case (Gidx =:= nil orelse Gidx =:= []) of
+        true -> nil;
+        false -> xa_gtyp_build_mono(maps:keys(Gidx), Gidx, Tpidx, Efidx, Alltp, St1, #{})
+    end,
+    Fnidx = case (Ft2 =:= nil orelse Ft2 =:= []) of
+        true -> nil;
+        false -> xa_gtyp_build_ft2_norm(maps:keys(Ft2), Ft2, Gidx, HasGen, St1, #{})
+    end,
+    St0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(St1, " ?gfn-index", Gidx), " ?gfntp-index", Tpidx), " ?gfneff-index", Efidx), " ?gfn-mono", Midx), " ?ft2-norm", Fnidx), " ?has-user-std", HasUstd), " ?has-struct-data", HasSd),
+    St0b = case al_truthy(HasGen) of
+        true ->
+            xa_gtyp_with_fn_noms(
+                Keys,
+                xa_gtyp_with_pid_noms(
+                    Keys,
+                    xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)))
+                )
+            );
+        false -> St0a
+    end,
+    Evtbl = case al_truthy(HasGen) of
+        true -> xa_gtyp_effvar_tbl(Keys, St0b);
+        false -> nil
+    end,
+    St0_1 = case (Evtbl =:= nil orelse Evtbl =:= []) of
+        true -> St0b;
+        false -> al_put(St0b, " ?effcov", Evtbl)
+    end,
+    Eligible = xa_gtyp_infer_names(Names, Funs, St0_1, HasGen, nil),
+    C1 = case al_truthy(HasGen) of
+        true -> xa_gtyp_flag_cands(Names, Funs, St0_1, nil, true, nil);
+        false -> nil
+    end,
+    F1 = case (C1 =:= nil orelse C1 =:= []) of
+        true -> al_cons(nil, 1);
+        false -> xa_gtyp_flags_fix(C1, Funs, Ft2, St0_1, Msets, xa_gtyp_flags_seed(C1, nil), 0, Wlim, 1)
+    end,
+    R3 = case (Eligible =:= nil orelse Eligible =:= []) of
+        true -> F1;
+        false -> xa_gtyp_infer_mod(Names, Eligible, Funs, Ft2, St0_1, HasGen, Msets, Wlim, F1)
+    end,
+    Gr3 = al_car(R3),
+    W3 = xa_gtyp_chk_defuns(ChkNames, Funs, Ft2, St0_1, HasGen, Msets, Gr3, Wlim, al_cdr(R3)),
+    case (Tops =:= nil orelse Tops =:= []) of
+        true -> true;
+        false ->
+            Tmset = xa_typ_scan_mset_loop(Tops, nil),
+            Tstate = xa_gtyp_make_state("<top>", Funs, Ft2, St0_1, Tmset, Gr3, nil, nil, Wlim),
+            Tdyn = xa_gtyp_chk_loop(
+                xa_gtyp_chk_push_seq(Tops, [nil], nil, nil),
+                Tstate,
+                xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(St0_1, Wlim, W3))
+            ),
+            _Dr = xa_gtyp_eff_tp_drain(Tstate, Tdyn),
+            true
     end.
 
 %% Alien semantics helpers

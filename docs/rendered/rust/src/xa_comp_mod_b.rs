@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 11 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1774,7 +1774,7 @@ fn xa_fev_safe_append_loop(args: Val, rev_lists: Val, fuel: Val, mem: Val) -> Va
     }
 }
 
-/// Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+/// Safe `cat`/`string-append` over string arguments capped at 262,144 bytes and charged against both `fuel` and `mem`.
 // local
 fn xa_fev_safe_cat(args: Val, tot: Val, rev_acc: Val, fuel: Val, mem: Val) -> Val {
     if args.is_none() {
@@ -1789,7 +1789,7 @@ fn xa_fev_safe_cat(args: Val, tot: Val, rev_acc: Val, fuel: Val, mem: Val) -> Va
         None
     } else {
         let nt = al_wrap((tot + head(args).len()));
-        if (nt > 65536) {
+        if (nt > 262144) {
             None
         } else {
             xa_fev_safe_cat(tail(args), nt, cons(head(args), rev_acc), fuel, mem)
@@ -1808,7 +1808,9 @@ pub fn xa_fev_safe_equal(stk: Val, fuel: Val) -> Val {
         let b = tail(head(stk));
         let rem = tail(stk);
         let f1 = al_wrap((fuel - 1));
-        if al_eq(a, b) {
+        if (al_truthy(&(xa_fev_clo_p(a))) || al_truthy(&(xa_fev_clo_p(b)))) {
+            None
+        } else if al_eq(a, b) {
             xa_fev_safe_equal(rem, f1)
         } else if (pairp(a) && pairp(b)) {
             xa_fev_safe_equal(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)), f1)
@@ -1903,14 +1905,52 @@ fn xa_fev_fixp(x: Val) -> Val {
     (if numberp(x) { (if (!f64p(x)) { xa_fixnum_fits(x) } else { None }) } else { None })
 }
 
+/// Variadic fixnum sum loop for `+` with 2+ arguments; returns `(list t sum fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+fn xa_fev_sum_loop(xs: Val, acc: Val, fuel: Val, mem: Val) -> Val {
+    if xs.is_none() {
+        vec![true, acc, fuel, mem]
+    } else if (!al_truthy(&(xa_fev_fixp(head(xs))))) {
+        None
+    } else {
+        let r = (acc + head(xs));
+        if al_truthy(&(xa_fixnum_fits(r))) {
+            xa_fev_sum_loop(tail(xs), r, fuel, mem)
+        } else {
+            None
+        }
+    }
+}
+
+/// Variadic fixnum product loop for `*` with 2+ arguments; returns `(list t prod fuel mem)` or `nil` on overflow/non-fixnum.
+// local
+fn xa_fev_mul_loop(xs: Val, acc: Val, fuel: Val, mem: Val) -> Val {
+    if xs.is_none() {
+        vec![true, acc, fuel, mem]
+    } else if (!al_truthy(&(xa_fev_fixp(head(xs))))) {
+        None
+    } else {
+        let b = head(xs);
+        if ((acc >= -100000000) && (acc <= 100000000) && (b >= -100000000) && (b <= 100000000)) {
+            xa_fev_mul_loop(tail(xs), al_wrap((acc * b)), fuel, mem)
+        } else {
+            None
+        }
+    }
+}
+
 /// Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
 // local
 fn xa_fev_bi_num(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
-    if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+    if ((hn == "+") && pairp(args) && pairp(tail(args))) {
+        xa_fev_sum_loop(args, 0, fuel, mem)
+    } else if ((hn == "*") && pairp(args) && pairp(tail(args))) {
+        xa_fev_mul_loop(args, 1, fuel, mem)
+    } else if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
         let a = head(args);
         let b = nth(1, args);
         if (al_truthy(&(xa_fev_fixp(a))) && al_truthy(&(xa_fev_fixp(b)))) {
-            if ((hn == "fx+") || (hn == "+")) {
+            if (hn == "fx+") {
                 let r = (a + b);
                 if al_truthy(&(xa_fixnum_fits(r))) {
                     vec![true, r, fuel, mem]
@@ -1924,7 +1964,7 @@ fn xa_fev_bi_num(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
                 } else {
                     None
                 }
-            } else if ((hn == "fx*") || (hn == "*")) {
+            } else if (hn == "fx*") {
                 if ((a >= -100000000) && (a <= 100000000) && (b >= -100000000) && (b <= 100000000)) {
                     vec![true, al_wrap((a * b)), fuel, mem]
                 } else {
@@ -1974,6 +2014,47 @@ fn xa_fev_bi_num(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
     }
 }
 
+/// True when `v` is an internal direct-host evaluator closure object (must never leak as a vector or AST datum).
+pub fn xa_fev_clo_p(v: Val) -> Val {
+    (vecp(v) && ((v.len() == 4) && al_eq(v[0], sym("__fev_clo"))))
+}
+
+/// True when any node in bounded worklist `stk` is an internal direct-host closure object.
+pub fn xa_fev_has_clo_p(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if al_truthy(&(xa_fev_clo_p(x))) {
+            true
+        } else if pairp(x) {
+            xa_fev_has_clo_p(cons(head(x), cons(tail(x), rem)))
+        } else {
+            xa_fev_has_clo_p(rem)
+        }
+    }
+}
+
+/// Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
+// local
+fn xa_fev_safe_bcat_scan(xs: Val, tot: Val, fuel: Val, mem: Val) -> Val {
+    if ((fuel <= 0) || (mem <= 0)) {
+        None
+    } else if xs.is_none() {
+        cons(tot, fuel)
+    } else if (pairp(xs) && stringp(head(xs))) {
+        let nt = al_wrap((tot + head(xs).len()));
+        if (al_wrap((mem - al_wrap((nt + 32)))) <= 0) {
+            None
+        } else {
+            xa_fev_safe_bcat_scan(tail(xs), nt, al_wrap((fuel - 1)), mem)
+        }
+    } else {
+        None
+    }
+}
+
 /// Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
 // local
 fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
@@ -1989,6 +2070,54 @@ fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
                 None
             } else {
                 vec![true, s, fuel, m1]
+            }
+        } else {
+            None
+        }
+    } else if (hn == "symbol-to-string") {
+        if ((n == 1) && symbolp(head(args))) {
+            let s = symbol_to_string(head(args));
+            let m1 = al_wrap((mem - al_wrap((s.len() + 32))));
+            if (m1 <= 0) {
+                None
+            } else {
+                vec![true, s, fuel, m1]
+            }
+        } else {
+            None
+        }
+    } else if (hn == "bytes-byte") {
+        if ((n == 1) &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            (head(args) >= 0) &&
+            (head(args) <= 255) &&
+            (mem > 32)) {
+            vec![true, bytes_byte(head(args)), fuel, al_wrap((mem - 32))]
+        } else {
+            None
+        }
+    } else if (hn == "bytes-u32") {
+        if ((n == 1) &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            (head(args) >= 0) &&
+            (head(args) <= 4294967295) &&
+            (mem > 32)) {
+            vec![true, bytes_u32(head(args)), fuel, al_wrap((mem - 32))]
+        } else {
+            None
+        }
+    } else if (hn == "bytes-concat") {
+        if (n == 1) {
+            let sc = xa_fev_safe_bcat_scan(head(args), 0, fuel, mem);
+            if sc.is_none() {
+                None
+            } else {
+                let m1 = al_wrap((mem - al_wrap((head(sc) + 32))));
+                if (m1 <= 0) {
+                    None
+                } else {
+                    vec![true, bytes_concat(head(args)), tail(sc), m1]
+                }
             }
         } else {
             None
@@ -2026,7 +2155,7 @@ fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
             let a = head(args);
             if stringp(a) {
                 vec![true, a.len(), fuel, mem]
-            } else if ((!(hn == "string-length")) && vecp(a)) {
+            } else if ((!(hn == "string-length")) && vecp(a) && (!al_truthy(&(xa_fev_clo_p(a))))) {
                 vec![true, a.len(), fuel, mem]
             } else if ((!(hn == "string-length")) && (a.is_none() || pairp(a))) {
                 let pl = xa_fev_plen_lim(a, 0, fuel);
@@ -2093,7 +2222,7 @@ fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
             let i = nth(1, args);
             if (stringp(a) && (i >= 0) && (i < a.len())) {
                 vec![true, al_at(a, i), fuel, mem]
-            } else if ((hn == "at") && vecp(a) && (i >= 0) && (i < a.len())) {
+            } else if ((hn == "at") && vecp(a) && (!al_truthy(&(xa_fev_clo_p(a)))) && (i >= 0) && (i < a.len())) {
                 vec![true, al_vec_ref(a, i), fuel, mem]
             } else if ((hn == "at") && pairp(a)) {
                 xa_fev_safe_nth(i, a, fuel, mem)
@@ -2123,6 +2252,136 @@ fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
         }
     } else {
         xa_fev_bi_num(hn, args, fuel, mem)
+    }
+}
+
+/// Fast symbol-keyed dispatch for hot pure builtins in `xa-fev-apply-call`, falling back to string-keyed `xa-fev-apply-bi`.
+pub fn xa_fev_apply_bi_sym(hd: Val, args: Val, fuel: Val, mem: Val) -> Val {
+    if ((fuel <= 1) || (mem <= 0)) {
+        None
+    } else if al_eq(hd, sym("cons")) {
+        if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none() && (mem > 32)) {
+            vec![true, cons(head(args), head(tail(args))), al_wrap((fuel - 3)), al_wrap((mem - 32))]
+        } else {
+            None
+        }
+    } else if al_eq(hd, sym("car")) {
+        if (pairp(args) && tail(args).is_none() && pairp(head(args))) {
+            vec![true, head(head(args)), al_wrap((fuel - 2)), mem]
+        } else {
+            None
+        }
+    } else if al_eq(hd, sym("cdr")) {
+        if (pairp(args) && tail(args).is_none() && pairp(head(args))) {
+            vec![true, tail(head(args)), al_wrap((fuel - 2)), mem]
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym("null")) || al_eq(hd, sym("not"))) {
+        if (pairp(args) && tail(args).is_none()) {
+            vec![true, head(args).is_none(), al_wrap((fuel - 2)), mem]
+        } else {
+            None
+        }
+    } else if al_eq(hd, sym("byte")) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            stringp(head(args)) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            let s = head(args);
+            let i = head(tail(args));
+            if ((i >= 0) && (i < s.len())) {
+                vec![true, al_at(s, i), al_wrap((fuel - 3)), mem]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            vec![true, (head(args) == head(tail(args))), al_wrap((fuel - 3)), mem]
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            vec![true, (head(args) < head(tail(args))), al_wrap((fuel - 3)), mem]
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            vec![true, (head(args) >= head(tail(args))), al_wrap((fuel - 3)), mem]
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            vec![true, (head(args) <= head(tail(args))), al_wrap((fuel - 3)), mem]
+        } else {
+            None
+        }
+    } else if (al_eq(hd, sym("+")) || al_eq(hd, sym("fx+"))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            let r = (head(args) + head(tail(args)));
+            if al_truthy(&(xa_fixnum_fits(r))) {
+                vec![true, r, al_wrap((fuel - 3)), mem]
+            } else {
+                None
+            }
+        } else {
+            xa_fev_apply_bi(hd.to_string(), args, fuel, mem)
+        }
+    } else if (al_eq(hd, sym("-")) || al_eq(hd, sym("fx-"))) {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            al_truthy(&(xa_fev_fixp(head(tail(args)))))) {
+            let r = (head(args) - head(tail(args)));
+            if al_truthy(&(xa_fixnum_fits(r))) {
+                vec![true, r, al_wrap((fuel - 3)), mem]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if al_eq(hd, sym("bytes-byte")) {
+        if (pairp(args) &&
+            tail(args).is_none() &&
+            al_truthy(&(xa_fev_fixp(head(args)))) &&
+            (head(args) >= 0) &&
+            (head(args) <= 255) &&
+            (mem > 32)) {
+            vec![true, bytes_byte(head(args)), al_wrap((fuel - 2)), al_wrap((mem - 32))]
+        } else {
+            None
+        }
+    } else {
+        xa_fev_apply_bi(hd.to_string(), args, fuel, mem)
     }
 }
 
@@ -2246,7 +2505,7 @@ pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
                 None
             }
         } else if (hn == "vecp") {
-            if (n == 1) {
+            if ((n == 1) && (!al_truthy(&(xa_fev_clo_p(head(args)))))) {
                 vec![true, vecp(head(args)), f1, mem]
             } else {
                 None
@@ -2255,7 +2514,9 @@ pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
             if (n == 2) {
                 let a = head(args);
                 let b = nth(1, args);
-                if al_eq(a, b) {
+                if (al_truthy(&(xa_fev_clo_p(a))) || al_truthy(&(xa_fev_clo_p(b)))) {
+                    None
+                } else if al_eq(a, b) {
                     vec![true, true, f1, mem]
                 } else if ((stringp(a) && stringp(b)) ||
                     (f64p(a) && f64p(b)) ||
@@ -2268,7 +2529,9 @@ pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
                 None
             }
         } else if (hn == "equal") {
-            if (n == 2) {
+            if ((n == 2) &&
+                (!al_truthy(&(xa_fev_clo_p(head(args))))) &&
+                (!(al_truthy(&(xa_fev_clo_p(nth(1, args))))))) {
                 let r = xa_fev_safe_equal(vec![cons(head(args), nth(1, args))], f1);
                 if r.is_none() {
                     None
@@ -2592,6 +2855,227 @@ pub fn xa_umac_fchk_out_l(stk: Val, args: Val, mid: Val, am: Val, hn: Val, ctx: 
         } else {
             None
         }
+    }
+}
+
+/// True when symbol string `s` (length `n`) spells `module`, `import`, `newtype`, or `<alias>/newtype` (case-insensitive).
+// local
+fn xa_umac_decl_cand_p(s: Val, n: i64) -> bool {
+    if (n == 6) {
+        let c0 = al_at(s, 0);
+        let c1 = al_at(s, 1);
+        if (((c0 == 109) || (c0 == 77)) && ((c1 == 111) || (c1 == 79))) {
+            (string_downcase(s) == "module")
+        } else if (((c0 == 105) || (c0 == 73)) && ((c1 == 109) || (c1 == 77))) {
+            (string_downcase(s) == "import")
+        } else {
+            None
+        }
+    } else if (n == 7) {
+        let c0 = al_at(s, 0);
+        let c1 = al_at(s, 1);
+        (
+            ((c0 == 110) || (c0 == 78)) &&
+            (((c1 == 101) || (c1 == 69)) && (string_downcase(s) == "newtype"))
+        )
+    } else if ((n > 8) && (al_at(s, al_wrap((n - 8))) == 47)) {
+        let c1 = al_at(s, al_wrap((n - 7)));
+        let c2 = al_at(s, al_wrap((n - 6)));
+        if ((c1 == 110) || (c1 == 78)) {
+            if ((c2 == 101) || (c2 == 69)) {
+                string_eq_at(string_downcase(s), al_wrap((n - 8)), "/newtype")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+// local
+fn xa_umac_ps_sym(x: Val, in_q: Val, fl: i64) -> i64 {
+    let s = x.to_string();
+    let n = s.len();
+    if ((n >= 2) && (al_at(s, 0) == 95) && (al_at(s, 1) == 95)) {
+        let fl1 = (if al_truthy(&(in_q)) { fl } else { (fl | 2) });
+        if ((n >= 7) &&
+            (al_at(s, 4) == 95) &&
+            al_truthy(&({
+                let c2 = al_at(s, 2);
+                let c3 = al_at(s, 3);
+                (((c2 == 109) || (c2 == 77)) && ((c3 == 103) || (c3 == 71)))
+            }))) {
+            (fl1 | 32)
+        } else {
+            fl1
+        }
+    } else {
+        fl
+    }
+}
+
+/// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
+/// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+/// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+/// atoms from masking subsequent elements.
+// local
+fn xa_umac_ps_walk(x: Val, in_q: Val, is_hd: Val, stk: Val, fl: i64) -> i64 {
+    if pairp(x) {
+        let hd = head(x);
+        let tl = tail(x);
+        if (al_truthy(&(is_hd)) && (!al_truthy(&(in_q))) && al_eq(hd, sym("quote"))) {
+            xa_umac_ps_walk(tl, true, None, stk, fl)
+        } else if pairp(hd) {
+            let hd0 = head(hd);
+            let is_q = ((!al_truthy(&(in_q))) && al_eq(hd0, sym("quote")));
+            let fl1 = if ((!al_truthy(&(in_q))) && (!al_truthy(&(is_q))) && symbolp(hd0) && (!hd0.is_none())) {
+                {
+                    let s = hd0.to_string();
+                    let n = s.len();
+                    let fl0 = xa_umac_ps_sym(hd0, None, fl);
+                    if al_truthy(&(xa_umac_decl_cand_p(s, n))) {
+                        (fl0 | 4)
+                    } else {
+                        fl0
+                    }
+                }
+            } else {
+                fl
+            };
+            if al_truthy(&(is_q)) {
+                xa_umac_ps_walk(tail(hd), true, None, (if tl.is_none() { stk } else { cons(vec![tl, None, None], stk) }), fl1)
+            } else {
+                xa_umac_ps_walk((if ((!al_truthy(&(in_q))) && symbolp(hd0)) { tail(hd) } else { hd }), in_q, (!((!al_truthy(&(in_q))) && symbolp(hd0))), (if tl.is_none() { stk } else { cons(vec![tl, in_q, None], stk) }), fl1)
+            }
+        } else if (symbolp(hd) && (!hd.is_none())) {
+            let fl0 = xa_umac_ps_sym(hd, in_q, fl);
+            let fl1 = if (al_truthy(&(is_hd)) &&
+                    (!al_truthy(&(in_q))) &&
+                    al_truthy(&(xa_umac_decl_cand_p(hd.to_string(), hd.to_string().len())))) {
+                (fl0 | 4)
+            } else {
+                fl0
+            };
+            xa_umac_ps_walk(tl, in_q, None, stk, fl1)
+        } else if vecp(hd) {
+            xa_umac_ps_walk(tl, in_q, None, xa_umac_push_vec_q(hd, 0, hd.len(), in_q, stk), (fl | 1))
+        } else if f64p(hd) {
+            xa_umac_ps_walk(tl, in_q, None, stk, (fl | 1))
+        } else {
+            xa_umac_ps_walk(tl, in_q, None, stk, fl)
+        }
+    } else if (symbolp(x) && (!x.is_none())) {
+        let fl1 = xa_umac_ps_sym(x, in_q, fl);
+        if stk.is_none() {
+            fl1
+        } else {
+            let it = head(stk);
+            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+        }
+    } else if vecp(x) {
+        let s1 = xa_umac_push_vec_q(x, 0, x.len(), in_q, stk);
+        let fl1 = (fl | 1);
+        if s1.is_none() {
+            fl1
+        } else {
+            let it = head(s1);
+            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(s1), fl1)
+        }
+    } else if f64p(x) {
+        let fl1 = (fl | 1);
+        if stk.is_none() {
+            fl1
+        } else {
+            let it = head(stk);
+            xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
+        }
+    } else if stk.is_none() {
+        fl
+    } else {
+        let it = head(stk);
+        xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl)
+    }
+}
+
+/// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+// local
+fn xa_umac_push_vec_q(v: Val, i: i64, n: i64, in_q: Val, stk: Val) -> Val {
+    if (i >= n) {
+        stk
+    } else {
+        xa_umac_push_vec_q(v, al_wrap((i + 1)), n, in_q, cons(vec![al_at(v, i), in_q, true], stk))
+    }
+}
+
+/// Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
+// local
+fn xa_umac_prescan_top_stk(forms: Val, in_mod: Val, stk: Val, fl: i64) -> i64 {
+    if (!pairp(forms)) {
+        let fl1 = (if forms.is_none() { fl } else { xa_umac_ps_walk(forms, None, true, None, fl) });
+        if stk.is_none() {
+            fl1
+        } else {
+            xa_umac_prescan_top_stk(head(head(stk)), tail(head(stk)), tail(stk), fl1)
+        }
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
+            let hd = head(f);
+            let s = hd.to_string();
+            let n = s.len();
+            let fl0 = xa_umac_ps_sym(hd, None, fl);
+            if al_eq(hd, sym("quote")) {
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), true, None, None, fl0))
+            } else if ((n == 6) &&
+                al_truthy(&({
+                    let c0 = al_at(s, 0);
+                    ((c0 == 109) || (c0 == 77))
+                })) &&
+                (string_downcase(s) == "module")) {
+                let fl1 = (if al_truthy(&(in_mod)) { (fl0 | 12) } else { (fl0 | 8) });
+                if ((!al_truthy(&(in_mod))) && pairp(tail(f))) {
+                    xa_umac_prescan_top_stk(tail(tail(f)), true, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), None, true, None, fl1))
+                } else {
+                    xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+                }
+            } else if ((n == 6) &&
+                al_truthy(&({
+                    let c0 = al_at(s, 0);
+                    ((c0 == 105) || (c0 == 73))
+                })) &&
+                (string_downcase(s) == "import")) {
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, (fl0 | 8)))
+            } else if al_truthy(&(xa_umac_decl_cand_p(s, n))) {
+                let low = string_downcase(s);
+                let fl1 = (if al_truthy(&(xa_nt_head_any_p(low))) { (fl0 | 16) } else { fl0 });
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
+            } else {
+                xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl0))
+            }
+        } else {
+            xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, None, true, None, fl))
+        }
+    }
+}
+
+/// Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
+/// bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.
+pub fn xa_umac_prescan_top(forms: Val, in_mod: Val, fl: i64) -> i64 {
+    xa_umac_prescan_top_stk(forms, in_mod, None, fl)
+}
+
+/// Fast post-expansion `xa-nt-desugar-forms` skipping `xa-nt-chk-nested` when no `newtype` candidate appears anywhere.
+pub fn xa_umac_nt_desugar_fast(forms: Val) -> Val {
+    let pf = xa_umac_prescan_top(forms, None, 0);
+    if ((pf & 20) == 0) {
+        forms
+    } else {
+        xa_nt_desugar_forms(forms)
     }
 }
 

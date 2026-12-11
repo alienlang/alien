@@ -57,40 +57,36 @@ def xa_air_l_wide_call_form(fexpr, args):
 
 # Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
-    if (not al_truthy(xa_air_proper_list_p(expr))):
+    hd = head(expr)
+    args = tail(expr)
+    argc = xa_air_l_cw_plen(args, 0)
+    if (argc < 0):
         return xa_air_l_cont([sym("err"), "air-lower: improper list in call"], kstk, st)
-    else:
-        hd = head(expr)
-        args = tail(expr)
-        if (not symbolp(hd)):
-            if (xa_list_len(args) > 1030):
-                return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
-            else:
-                return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), [in_tail, want_mv], kstk, st)
+    elif (not symbolp(hd)):
+        if (argc > 1030):
+            return xa_air_l_eval(xa_air_l_wide_call_form(hd, args), env, in_tail, want_mv, kstk, st)
         else:
-            hn = symbol_to_string(hd)
-            argc = xa_list_len(args)
-            fn_sigs = xa_air_l_st_fnsigs(st)
-            c0 = (al_at(hn, 0) if (al_len(hn) > 0) else 0)
-            if al_truthy(xa_air_l_special_c0_p(c0)):
-                return xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_tail, want_mv, kstk, st)
-            else:
-                return xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+            return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), [in_tail, want_mv], kstk, st)
+    else:
+        fn_sigs = xa_air_l_st_fnsigs(st)
+        return xa_air_l_eval_call_control(expr, hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
 
-# Lower literals, lambdas and internal forms before dispatching surface control forms.
-def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_tail, want_mv, kstk, st):
-    if al_equal(hn, "quote"):
+# Lower literals, lambdas and internal forms before falling through to region/planned calls.
+# Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
+def xa_air_l_eval_call_literal(expr, hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
+    if al_eq(hd, sym("quote")):
         if (not al_num_eq(argc, 1)):
             return xa_air_l_cont([sym("err"), "air-lower: quote expects 1 arg"], kstk, st)
         else:
             qr = xa_air_l_quote_eval(head(args), st)
             return xa_air_l_return([sym("ok"), head(qr)], in_tail, want_mv, kstk, tail(qr))
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_vec_lit")):
+    elif (al_eq(hd, sym("__xa_vec_lit")) and
+        al_truthy((lambda hn: al_equal(hn, "__xa_vec_lit"))("__xa_vec_lit"))):
         r = xa_air_l_emit_vec_data_src(expr, xa_air_list_to_vec(args), st)
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_ffi_cb")):
+    elif al_eq(hd, sym("__xa_ffi_cb")):
         return xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st)
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_uniq")):
+    elif al_eq(hd, sym("__xa_uniq")):
         if (argc < 2):
             return xa_air_l_cont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
         elif (al_truthy(in_tail) or
@@ -100,7 +96,7 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
             return xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
         else:
             return xa_air_l_eval(nth(1, args), env, None, 1, cons([sym("uniq-mark"), head(args)], kstk), st)
-    elif al_equal(hn, "lambda"):
+    elif al_eq(hd, sym("lambda")):
         if (argc < 2):
             return xa_air_l_cont([sym("err"), "air-lower: lambda requires params and body"], kstk, st)
         else:
@@ -109,7 +105,7 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 return xa_air_l_cont([sym("err"), tail(head(lr))], kstk, tail(lr))
             else:
                 return xa_air_l_return([sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_while")):
+    elif al_eq(hd, sym("__xa_while")):
         if (argc < 1):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_while requires condition"], kstk, st)
         else:
@@ -133,7 +129,7 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 cons([sym("while-after-cond"), body_b, exit_b, tail(args), env, in_tail, want_mv, hdr_b], kstk),
                 __th_3
             )
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_setq")):
+    elif al_eq(hd, sym("__xa_setq")):
         if (not (al_num_eq(argc, 2) and symbolp(head(args)))):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_setq requires var and expr"], kstk, st)
         else:
@@ -143,17 +139,17 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 return xa_air_l_cont([sym("err"), ("air-lower: __xa_setq on non-mutable or unbound var " + nm)], kstk, st)
             else:
                 return xa_air_l_eval(nth(1, args), env, None, 1, cons([sym("setq-val"), nth(1, vh), in_tail, want_mv], kstk), st)
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_raw_f64_struct")):
+    elif al_eq(hd, sym("__xa_raw_f64_struct")):
         if (argc < 1):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_raw_f64_struct expects tag"], kstk, st)
         else:
             return xa_air_l_eval_args(tail(args), env, sym("raw-f64-struct"), [head(args), in_tail, want_mv], kstk, st)
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_raw_i64_struct")):
+    elif al_eq(hd, sym("__xa_raw_i64_struct")):
         if (argc < 1):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_raw_i64_struct expects tag"], kstk, st)
         else:
             return xa_air_l_eval_args(tail(args), env, sym("raw-i64-struct"), [head(args), in_tail, want_mv], kstk, st)
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_raw_f64_ref")):
+    elif al_eq(hd, sym("__xa_raw_f64_ref")):
         if (not al_num_eq(argc, 2)):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_raw_f64_ref expects 2 args"], kstk, st)
         else:
@@ -169,7 +165,7 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 kstk,
                 st
             )
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_raw_i64_ref")):
+    elif al_eq(hd, sym("__xa_raw_i64_ref")):
         if (not al_num_eq(argc, 2)):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_raw_i64_ref expects 2 args"], kstk, st)
         else:
@@ -185,19 +181,19 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 kstk,
                 st
             )
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_self_hdr") and al_num_eq(argc, 1)):
+    elif (al_eq(hd, sym("__xa_self_hdr")) and al_num_eq(argc, 1)):
         return xa_air_l_s1_open(head(args), env, in_tail, want_mv, kstk, st)
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_lam_ret")):
+    elif al_eq(hd, sym("__xa_lam_ret")):
         nr = xa_air_l_emit_nil(st)
         return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
-    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_plain_vec_p")):
+    elif al_eq(hd, sym("__xa_plain_vec_p")):
         if (not al_num_eq(argc, 1)):
             return xa_air_l_cont([sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
         else:
             return xa_air_l_eval(nth(0, args), env, None, 1, cons([sym("plain-vec-p"), in_tail, want_mv], kstk), st)
-    elif (al_num_eq(c0, 95) and
-        (al_equal(hn, "__xa_raw_f64_struct_p") or al_equal(hn, "__xa_raw_i64_struct_p"))):
-        sub = (120 if al_equal(hn, "__xa_raw_f64_struct_p") else 152)
+    elif (al_eq(hd, sym("__xa_raw_f64_struct_p")) or al_eq(hd, sym("__xa_raw_i64_struct_p"))):
+        sub = (120 if al_eq(hd, sym("__xa_raw_f64_struct_p")) else 152)
+        hn = symbol_to_string(hd)
         if (not al_num_eq(argc, 3)):
             return xa_air_l_cont([sym("err"), ("air-lower: " + (hn + " expects 3 args"))], kstk, st)
         else:
@@ -210,56 +206,11 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
             else:
                 return xa_air_l_eval(nth(0, args), env, None, 1, cons([sym("raw-struct-p"), sub, nf, tag_sym, in_tail, want_mv], kstk), st)
     else:
-        return xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+        return xa_air_l_eval_call_region(hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
 
-# Lower lexical bindings, branches, sequencing and multiple-value forms.
-def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
-    if al_equal(hn, "->>"):
-        if (argc < 1):
-            return xa_air_l_cont([sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st)
-        else:
-            vr = xa_air_l_validate_thread_steps(tail(args))
-            if al_truthy(xa_air_err_p(vr)):
-                return xa_air_l_cont([sym("err"), tail(vr)], kstk, st)
-            elif (tail(args) is None):
-                return xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
-            else:
-                return xa_air_l_eval(head(args), env, None, 1, cons([sym("thread-step"), tail(args), env, in_tail, want_mv], kstk), st)
-    elif al_equal(hn, "progn"):
-        return xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st)
-    elif al_equal(hn, "let"):
-        if (argc < 1):
-            return xa_air_l_cont([sym("err"), "air-lower: let requires bindings"], kstk, st)
-        elif (not al_truthy(xa_air_proper_list_p(head(args)))):
-            return xa_air_l_cont([sym("err"), "air-lower: let bindings must be proper list"], kstk, st)
-        else:
-            cr = xa_air_l_check_let_binds(head(args), {})
-            if al_truthy(xa_air_err_p(cr)):
-                return xa_air_l_cont([sym("err"), tail(cr)], kstk, st)
-            elif (head(args) is None):
-                return xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
-            else:
-                b0 = xa_air_l_let_bind_name(head(head(args)))
-                return xa_air_l_eval(nth(1, b0), env, None, 1, cons([sym("let-rhs"), head(b0), tail(head(args)), None, tail(args), env, in_tail, want_mv], kstk), st)
-    elif al_equal(hn, "let*"):
-        if (argc < 1):
-            return xa_air_l_cont([sym("err"), "air-lower: let* requires bindings"], kstk, st)
-        elif (not al_truthy(xa_air_proper_list_p(head(args)))):
-            return xa_air_l_cont([sym("err"), "air-lower: let* bindings must be proper list"], kstk, st)
-        elif (head(args) is None):
-            return xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
-        else:
-            b0 = xa_air_l_let_bind_name(head(head(args)))
-            if (b0 is None):
-                return xa_air_l_cont([sym("err"), "air-lower: malformed let* binding"], kstk, st)
-            else:
-                k1 = (
-                    kstk
-                    if (xa_air_l_st_setqnames(st) is None)
-                    else cons([sym("restore-mkeys"), xa_air_l_st_mutkeys(st)], kstk)
-                )
-                return xa_air_l_eval(nth(1, b0), env, None, 1, cons([sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, in_tail, want_mv], k1), st)
-    elif al_equal(hn, "if"):
+# Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
+def xa_air_l_eval_call_control(expr, hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
+    if al_eq(hd, sym("if")):
         if ((argc < 2) or (argc > 3)):
             return xa_air_l_cont([sym("err"), "air-lower: if expects 2 or 3 arguments"], kstk, st)
         else:
@@ -282,7 +233,39 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 cons([sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg], kstk),
                 st1
             )
-    elif al_equal(hn, "cond"):
+    elif al_eq(hd, sym("let")):
+        if (argc < 1):
+            return xa_air_l_cont([sym("err"), "air-lower: let requires bindings"], kstk, st)
+        elif (not al_truthy(xa_air_proper_list_p(head(args)))):
+            return xa_air_l_cont([sym("err"), "air-lower: let bindings must be proper list"], kstk, st)
+        else:
+            cr = xa_air_l_check_let_binds(head(args), {})
+            if al_truthy(xa_air_err_p(cr)):
+                return xa_air_l_cont([sym("err"), tail(cr)], kstk, st)
+            elif (head(args) is None):
+                return xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
+            else:
+                b0 = xa_air_l_let_bind_name(head(head(args)))
+                return xa_air_l_eval(nth(1, b0), env, None, 1, cons([sym("let-rhs"), head(b0), tail(head(args)), None, tail(args), env, in_tail, want_mv], kstk), st)
+    elif al_eq(hd, sym("let*")):
+        if (argc < 1):
+            return xa_air_l_cont([sym("err"), "air-lower: let* requires bindings"], kstk, st)
+        elif (not al_truthy(xa_air_proper_list_p(head(args)))):
+            return xa_air_l_cont([sym("err"), "air-lower: let* bindings must be proper list"], kstk, st)
+        elif (head(args) is None):
+            return xa_air_l_eval_seq(tail(args), env, in_tail, want_mv, kstk, st)
+        else:
+            b0 = xa_air_l_let_bind_name(head(head(args)))
+            if (b0 is None):
+                return xa_air_l_cont([sym("err"), "air-lower: malformed let* binding"], kstk, st)
+            else:
+                k1 = (
+                    kstk
+                    if (xa_air_l_st_setqnames(st) is None)
+                    else cons([sym("restore-mkeys"), xa_air_l_st_mutkeys(st)], kstk)
+                )
+                return xa_air_l_eval(nth(1, b0), env, None, 1, cons([sym("letstar-rhs"), head(b0), tail(head(args)), tail(args), env, in_tail, want_mv], k1), st)
+    elif al_eq(hd, sym("cond")):
         if (args is None):
             nr = xa_air_l_emit_nil(st)
             return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -291,12 +274,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             jblk = head(brj)
             st1 = tail(brj)
             return xa_air_l_step_cond_clause(args, env, in_tail, want_mv, jblk, 0, kstk, st1)
-    elif al_equal(hn, "case"):
-        if (argc < 1):
-            return xa_air_l_cont([sym("err"), "air-lower: case expects subject"], kstk, st)
-        else:
-            return xa_air_l_eval(head(args), env, None, 1, cons([sym("case-subj"), tail(args), env, in_tail, want_mv], kstk), st)
-    elif al_equal(hn, "and"):
+    elif al_eq(hd, sym("and")):
         if (args is None):
             tr = xa_air_l_emit_t(st)
             return xa_air_l_return([sym("ok"), head(tr)], in_tail, want_mv, kstk, tail(tr))
@@ -307,7 +285,7 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             jblk = head(brj)
             st1 = tail(brj)
             return xa_air_l_eval(head(args), env, None, 1, cons([sym("and-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
-    elif al_equal(hn, "or"):
+    elif al_eq(hd, sym("or")):
         if (args is None):
             nr = xa_air_l_emit_nil(st)
             return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -318,12 +296,30 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
             jblk = head(brj)
             st1 = tail(brj)
             return xa_air_l_eval(head(args), env, None, 1, cons([sym("or-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
-    elif al_equal(hn, "values"):
+    elif al_eq(hd, sym("progn")):
+        return xa_air_l_eval_seq(args, env, in_tail, want_mv, kstk, st)
+    elif al_eq(hd, sym("case")):
+        if (argc < 1):
+            return xa_air_l_cont([sym("err"), "air-lower: case expects subject"], kstk, st)
+        else:
+            return xa_air_l_eval(head(args), env, None, 1, cons([sym("case-subj"), tail(args), env, in_tail, want_mv], kstk), st)
+    elif al_eq(hd, sym("->>")):
+        if (argc < 1):
+            return xa_air_l_cont([sym("err"), "air-lower: ->> requires at least 1 argument"], kstk, st)
+        else:
+            vr = xa_air_l_validate_thread_steps(tail(args))
+            if al_truthy(xa_air_err_p(vr)):
+                return xa_air_l_cont([sym("err"), tail(vr)], kstk, st)
+            elif (tail(args) is None):
+                return xa_air_l_eval(head(args), env, in_tail, want_mv, kstk, st)
+            else:
+                return xa_air_l_eval(head(args), env, None, 1, cons([sym("thread-step"), tail(args), env, in_tail, want_mv], kstk), st)
+    elif al_eq(hd, sym("values")):
         if (argc > 8):
             return xa_air_l_cont([sym("err"), "values: more than 8 return values not supported"], kstk, st)
         else:
             return xa_air_l_eval_args(args, env, sym("values"), [in_tail, want_mv], kstk, st)
-    elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
+    elif (al_eq(hd, sym("mv-let")) or al_eq(hd, sym("bind"))):
         if ((argc < 2) or (not al_truthy(xa_air_proper_list_p(head(args))))):
             return xa_air_l_cont([sym("err"), "air-lower: mv-let requires var list and producer"], kstk, st)
         else:
@@ -337,11 +333,11 @@ def xa_air_l_eval_call_control(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 body = tail(tail(args))
                 return xa_air_l_eval(prod, env, None, (8 if (nv > 8) else (nv if (nv > 0) else 1)), cons([sym("mvlet-prod"), vars, nv, body, env, in_tail, want_mv], kstk), st)
     else:
-        return xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+        return xa_air_l_eval_call_literal(expr, hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
 
 # Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-def xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
-    if al_equal(hn, "with-arena"):
+def xa_air_l_eval_call_region(hd, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
+    if al_eq(hd, sym("with-arena")):
         if (args is None):
             nr = xa_air_l_emit_nil(st)
             return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -358,7 +354,7 @@ def xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv
                 cons([sym("arena-end"), old_ad, in_tail, want_mv], kstk),
                 st2
             )
-    elif al_equal(hn, "catch-return"):
+    elif al_eq(hd, sym("catch-return")):
         if (args is None):
             nr = xa_air_l_emit_nil(st)
             return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -387,7 +383,7 @@ def xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv
                     cons([sym("catch-end"), hblk, jblk, bmv, old_cs, in_tail, want_mv, catch_mkeys, pre_mvals], kstk),
                     st3
                 )
-    elif al_equal(hn, "return-val"):
+    elif al_eq(hd, sym("return-val")):
         cs = xa_air_l_st_cstack(st)
         if (argc > 1):
             return xa_air_l_cont([sym("err"), "air-lower: return-val expects at most 1 arg"], kstk, st)
@@ -404,7 +400,7 @@ def xa_air_l_eval_call_region(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv
             else:
                 return xa_air_l_eval(head(args), env, None, rmv, cons([sym("ret-val-done")], kstk), st)
     else:
-        return xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
+        return xa_air_l_eval_call_planned(hd, symbol_to_string(hd), argc, args, env, fn_sigs, in_tail, want_mv, kstk, st)
 
 # Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_mv, kstk, st):
@@ -1257,49 +1253,50 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     elif symbolp(expr):
         nm = symbol_to_string(expr)
-        is_alias = xa_bi_alias_p(nm)
-        bnm = (xa_bi_name(nm) if al_truthy(is_alias) else nm)
+        is_alias = ((xa_bi_alias_p(nm) if al_num_eq(al_at(nm, 0), 95) else None) if (al_len(nm) > 0) else None)
         vh = (None if al_truthy(is_alias) else xa_sb_get_val(nm, env))
-        fh = (None if al_truthy(is_alias) else xa_sb_get_val(nm, xa_air_l_st_fnsigs(st)))
         if (not (vh is None)):
             return xa_air_l_return([sym("ok"), xa_air_l_lookup_var(vh, st)], in_tail, want_mv, kstk, st)
-        elif (not (fh is None)):
-            fcaps = (0 if al_truthy(xa_air_v_dyn_thunk_p(nm)) else nth(2, fh))
-            attrs = xa_air_l_caps_attrs(fcaps)
-            st0 = xa_air_l_st_add_cap(st, fcaps)
-            r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and al_truthy(xa_air_l_inline_only_builtin_p(bnm))):
-            lr = xa_air_l_lower_lambda(
-                [sym("__xa_fp_x")],
-                [[string_to_symbol(("__xa_b_" + bnm)), sym("__xa_fp_x")]],
-                None,
-                st
-            )
-            if al_truthy(xa_air_err_p(head(lr))):
-                return xa_air_l_cont([sym("err"), tail(head(lr))], kstk, tail(lr))
-            else:
-                return xa_air_l_return([sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
-        elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and
-            al_equal(bnm, "ffi-ext-bytes-wrap") and
-            al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))):
-            return xa_air_l_cont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
-        elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
-            bi = xa_air_l_rt_builtin(bnm)
-            cap0 = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))
-            cap = (None if (al_equal(cap0, "dyn") and al_truthy(xa_air_l_pure_clo_ok_p(st))) else cap0)
-            attrs = (None if (cap is None) else [["cap", cap]])
-            st0 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
-            r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif al_equal(nm, "t"):
-            r = xa_air_l_emit_t(st)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
-        elif al_equal(nm, "nil"):
-            r = xa_air_l_emit_nil(st)
-            return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         else:
-            return xa_air_l_cont([sym("err"), ("Unbound variable: " + nm)], kstk, st)
+            bnm = (xa_bi_name(nm) if al_truthy(is_alias) else nm)
+            fh = (None if al_truthy(is_alias) else xa_sb_get_val(nm, xa_air_l_st_fnsigs(st)))
+            if (not (fh is None)):
+                fcaps = (0 if al_truthy(xa_air_v_dyn_thunk_p(nm)) else nth(2, fh))
+                attrs = xa_air_l_caps_attrs(fcaps)
+                st0 = xa_air_l_st_add_cap(st, fcaps)
+                r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and al_truthy(xa_air_l_inline_only_builtin_p(bnm))):
+                lr = xa_air_l_lower_lambda(
+                    [sym("__xa_fp_x")],
+                    [[string_to_symbol(("__xa_b_" + bnm)), sym("__xa_fp_x")]],
+                    None,
+                    st
+                )
+                if al_truthy(xa_air_err_p(head(lr))):
+                    return xa_air_l_cont([sym("err"), tail(head(lr))], kstk, tail(lr))
+                else:
+                    return xa_air_l_return([sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
+            elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and
+                al_equal(bnm, "ffi-ext-bytes-wrap") and
+                al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))):
+                return xa_air_l_cont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
+            elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
+                bi = xa_air_l_rt_builtin(bnm)
+                cap0 = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))
+                cap = (None if (al_equal(cap0, "dyn") and al_truthy(xa_air_l_pure_clo_ok_p(st))) else cap0)
+                attrs = (None if (cap is None) else [["cap", cap]])
+                st0 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
+                r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif al_equal(nm, "t"):
+                r = xa_air_l_emit_t(st)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif al_equal(nm, "nil"):
+                r = xa_air_l_emit_nil(st)
+                return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            else:
+                return xa_air_l_cont([sym("err"), ("Unbound variable: " + nm)], kstk, st)
     elif pairp(expr):
         if (xa_air_l_st_dbg(st) is None):
             return xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st)

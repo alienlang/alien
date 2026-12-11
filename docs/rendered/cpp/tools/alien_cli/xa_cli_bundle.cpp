@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 71 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 
 #include <any>
@@ -4697,6 +4697,99 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     }()));
 }
 
+/// Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+// local
+[[nodiscard]] std::pair<std::vector<AlVal>, AlVal> xac_mpm_split_hdrs(AlVal xs, std::vector<AlVal> hdrs) {
+  if (al_is_pair(xs) &&
+    al_is_pair(al_head(xs)) &&
+    al_is_sym(al_head(al_head(xs))) &&
+    al_truthy([&]() -> AlVal {
+      const auto h = al_string_downcase(al_str(al_head(al_head(xs))));
+      return (al_equal(h, "import") || al_equal(h, "export"));
+    }())) {
+    return xac_mpm_split_hdrs(al_tail(xs), al_cons(al_head(xs), hdrs));
+  } else {
+    return std::pair<std::vector<AlVal>, AlVal>{al_reverse(hdrs), xs};
+  }
+}
+
+/// Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+// local
+[[nodiscard]] XacStrset xac_mpm_collect_macs(AlVal body, XacStrset acc) {
+  if (!al_is_pair(body)) {
+    return acc;
+  } else {
+    const auto f = al_head(body);
+    return xac_mpm_collect_macs(
+      al_tail(body),
+      [&]() -> AlVal {
+        if (al_is_pair(f) &&
+          al_is_sym(al_head(f)) &&
+          al_equal(al_string_downcase(al_str(al_head(f))), "defmacro") &&
+          al_is_pair(al_tail(f)) &&
+          al_is_sym(al_head(al_tail(f))) &&
+          (!al_is_null(al_head(al_tail(f))))) {
+          return al_put(acc, al_string_downcase(al_str(al_head(al_tail(f)))), true);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+// local
+[[nodiscard]] bool xac_mpm_exports_mac_syms_p(AlVal syms, XacStrset mset) {
+  if (!al_is_pair(syms)) {
+    return false;
+  } else if (al_is_sym(al_head(syms)) &&
+    (!al_is_null(al_head(syms))) &&
+    al_truthy([&]() -> AlVal {
+      const auto s = al_string_downcase(al_str(al_head(syms)));
+      return (al_equal(s, "*") || al_has(mset, s));
+    }())) {
+    return true;
+  } else {
+    return xac_mpm_exports_mac_syms_p(al_tail(syms), mset);
+  }
+}
+
+/// True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+// local
+[[nodiscard]] bool xac_mpm_hdrs_export_mac_p(std::vector<AlVal> hdrs, XacStrset mset) {
+  if (al_list_empty(hdrs)) {
+    return false;
+  } else if (al_is_pair(al_head(hdrs)) &&
+    al_is_sym(al_head(al_head(hdrs))) &&
+    al_equal(al_string_downcase(al_str(al_head(al_head(hdrs)))), "export") &&
+    xac_mpm_exports_mac_syms_p(al_tail(al_head(hdrs)), mset)) {
+    return true;
+  } else {
+    return xac_mpm_hdrs_export_mac_p(al_tail(hdrs), mset);
+  }
+}
+
+/// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+/// `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+// local
+[[nodiscard]] bool xac_macro_not_private_p(std::string src) {
+  const auto r = xac_parse_lisp(src);
+  const auto forms = al_tail(r);
+  const auto mf = al_if((al_truthy(al_head(r)) && al_is_pair(forms) && al_is_null(al_tail(forms))), [&]() { return al_head(forms); }, [&]() { return nullptr; });
+  if (al_is_pair(mf) &&
+    al_is_sym(al_head(mf)) &&
+    al_equal(al_string_downcase(al_str(al_head(mf))), "module") &&
+    al_is_pair(al_tail(mf)) &&
+    al_is_sym(al_head(al_tail(mf)))) {
+    const auto sp = xac_mpm_split_hdrs(al_tail(al_tail(mf)), {});
+    const auto mset = xac_mpm_collect_macs(al_tail(sp), AlMap{});
+    return ((al_len(mset) == int64_t{0}) || xac_mpm_hdrs_export_mac_p(al_head(sp), mset));
+  } else {
+    return false;
+  }
+}
+
 /// Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 // local
 // effects: (!fs !exec !try)
@@ -4713,7 +4806,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     );
     if (al_equal(xac_macro_read(skip), "skip")) {
       return src;
-    } else if (al_is_null(input)) {
+    } else if (al_is_null(input) || xac_macro_not_private_p(src)) {
       (void)(xac_macro_publish(ctx, skip, "skip"));
       return src;
     } else {

@@ -2106,7 +2106,9 @@ func xaAirH2lInstsLoop(_ insts: Any?, _ i: Any?, _ n: Any?, _ valtbl: Any?, _ bl
     if i >= n {
         return st
     } else {
-        let ins = xaAirH2lMaybeFxuseInst(insts[i], insts, i, n, valtbl, blocks, st)
+        let ins0 = insts[i]
+        let op0 = (vecp(ins0) ? ins0[2] : xaAirInstOp(ins0))
+        let ins = ((op0 == "call.rt" || op0 == "call.rt") ? xaAirH2lMaybeFxuseInst(ins0, insts, i, n, valtbl, blocks, st) : ins0)
         return xaAirH2lInstsLoop(insts, i + 1, n, valtbl, blocks, xaAirH2lInst(ins, valtbl, blocks, st))
     }
 }
@@ -2170,16 +2172,20 @@ func xaAirH2lFpMatVt(_ ps: Any?, _ subst: Any?, _ valtbl: Any?) -> Any? {
 /// `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
 func xaAirH2lBlksLoopTerm(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ bvt: Any?, _ fp: Any?, _ up: Any?, _ seed: Any?, _ insts: Any?, _ term: Any?, _ st1: Any?, _ st: Any?) -> Any? {
     let st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, Int64(insts.count), bvt, blocks, st1))
+    let sub2 = xaAirH2lStSubst(st2)
     let nterm = ({
         if term == nil {
             return nil
+        } else if Int64(sub2.count) == 0 {
+            return term
         } else {
-            return xaAirMkTerm(
-                xaAirTermOp(term),
-                xaAirH2lSubstOps(xaAirTermArgs(term), xaAirH2lStSubst(st2)),
-                xaAirTermSrc(term),
-                xaAirTermAttrs(term)
-            )
+            let targs = xaAirTermArgs(term)
+            let ntargs = xaAirH2lSubstOps(targs, sub2)
+            if ntargs == targs {
+                return term
+            } else {
+                return xaAirMkTerm(xaAirTermOp(term), ntargs, xaAirTermSrc(term), xaAirTermAttrs(term))
+            }
         }
     }())
     return xaAirH2lBlksLoop(
@@ -2919,13 +2925,23 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
         return ([avail, ml, plain], acc)
     } else {
         let ins = insts[i]
-        let op0 = xaAirInstOp(ins)
+        let isv = vecp(ins)
+        let op0 = (isv != nil ? ins[2] : xaAirInstOp(ins))
         let op = (stringp(op0) ? op0 : String(op0))
-        let d = xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+        let c0 = (Int64(op.count) > 0 ? charCodeAt(op, 0) : 0)
+        let d = ({
+            if ((c0 == 99 && op == "call.rt") ||
+                (c0 == 104 && Int64(op.count) >= 6 && (stringEqAt(op, 0, "h.vec.") != nil || op == "h.str.len"))) {
+                return xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
+            } else {
+                return nil
+            }
+        }())
         if d == nil {
             let vl = ((cseOk != nil && Int64(vne.count) > 0) ? xaAirH2lVsVloadSlot(ins, subst) : nil)
             let fwd = (vl == nil ? nil : xaAirH2lVsVneGet(vl.0, vl.1, vne))
             if fwd != nil {
+                let dsts = (isv != nil ? ins[1] : xaAirInstDsts(ins))
                 return xaAirH2lVsInsts(
                     insts,
                     i + 1,
@@ -2939,23 +2955,26 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                     ml,
                     plain,
                     vne,
-                    [xaSbPut(xaAirInstDsts(ins).0.0, fwd, acc[0]), acc[1], acc[2], acc[3], acc[4], acc[5], acc[6]]
+                    [xaSbPut(dsts.0.0, fwd, acc[0]), acc[1], acc[2], acc[3], acc[4], acc[5], acc[6]]
                 )
             } else {
                 let lenof = acc[2]
                 let ct = (Int64(lenof.count) == 0 ? nil : xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml))
-                let dsts = xaAirInstDsts(ins)
-                let args = xaAirInstArgs(ins)
-                let isConstVec = (op == "h.const" &&
-                    pairp(dsts) &&
-                    dsts.1 == nil &&
-                    pairp(args) &&
-                    xaAirVOpTag(args.0) == "imm-data" &&
-                    xaSbGetVal(String(xaAirVOpArg1(args.0)), dataMap) == "vec")
-                let nplain = (isConstVec != nil ? xaSbPut(dsts.0.0, true, plain) : plain)
+                let isHc = (c0 == 104 && op == "h.const")
+                let isConstVec = (isHc != nil &&
+                    ({
+                        let dsts = (isv != nil ? ins[1] : xaAirInstDsts(ins))
+                        let args = (isv != nil ? ins[3] : xaAirInstArgs(ins))
+                        return (pairp(dsts) &&
+                            dsts.1 == nil &&
+                            pairp(args) &&
+                            xaAirVOpTag(args.0) == "imm-data" &&
+                            xaSbGetVal(String(xaAirVOpArg1(args.0)), dataMap) == "vec")
+                    }()))
+                let nplain = (isConstVec != nil ? xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, plain) : plain)
                 let nvne = ((Int64(vne.count) > 0 && xaAirH2lVsCallClobbersP(ins) != nil) ? [:] : vne)
                 let dr = (Int64(nplain.count) == 0 ? nil : xaAirH2lVsDynVecRoot(ins, subst))
-                let pi = ((dr != nil && xaSbHasP(dr, nplain) != nil) ? xaSbPut(dsts.0.0, true, acc[4]) : acc[4])
+                let pi = ((dr != nil && xaSbHasP(dr, nplain) != nil) ? xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, acc[4]) : acc[4])
                 let nacc = ({
                     if (ct == nil && pi == acc[4]) {
                         return acc
@@ -2964,29 +2983,72 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                             acc[0],
                             acc[1],
                             acc[2],
-                            (ct == nil ? acc[3] : xaSbPut(dsts.0.0, ct, acc[3])),
+                            (ct == nil ? acc[3] : xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, ct, acc[3])),
                             pi,
                             acc[5],
                             acc[6]
                         ]
                     }
                 }())
-                let bi = xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, nacc)
-                return xaAirH2lVsInsts(
-                    insts,
-                    i + 1,
-                    n,
-                    subst,
-                    valtbl,
-                    blocks,
-                    dataMap,
-                    cseOk,
-                    avail,
-                    bi.0,
-                    nplain,
-                    nvne,
-                    bi.1
-                )
+                if (c0 == 104 && (op == "h.fx.add" || op == "h.add")) {
+                    let ml1 = xaAirWproofLinAddOff(
+                        op,
+                        ins,
+                        subst,
+                        valtbl,
+                        blocks,
+                        xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+                    )
+                    return xaAirH2lVsInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        subst,
+                        valtbl,
+                        blocks,
+                        dataMap,
+                        cseOk,
+                        avail,
+                        ml1,
+                        nplain,
+                        nvne,
+                        nacc
+                    )
+                } else if ((c0 == 104 && (op == "h.vec.ref" || op == "h.str.byte")) || (c0 == 99 && op == "call.rt")) {
+                    let vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
+                    let nacc2 = ((vr != nil && xaAirH2lBceInbP(vr.0, vr.1, ml) != nil) ? vecSet(nacc, 1, xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, nacc[1])) : nacc)
+                    return xaAirH2lVsInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        subst,
+                        valtbl,
+                        blocks,
+                        dataMap,
+                        cseOk,
+                        avail,
+                        ml,
+                        nplain,
+                        nvne,
+                        nacc2
+                    )
+                } else {
+                    return xaAirH2lVsInsts(
+                        insts,
+                        i + 1,
+                        n,
+                        subst,
+                        valtbl,
+                        blocks,
+                        dataMap,
+                        cseOk,
+                        avail,
+                        ml,
+                        nplain,
+                        nvne,
+                        nacc
+                    )
+                }
             }
         } else {
             let tag = nth(0, d)
