@@ -15,6 +15,60 @@
     acc
     (progn (print (cat "[FAIL] run_os_net_wl_lab_test: " msg "\n")) nil)))
 
+;; Verify DesktopV2Shell + index.html lazy Wireless Control Panel wiring (0 cold-boot fetch + mount/click E2E).
+(def- run-desktop-shell-e2e ((root str) (wasm-out str) (node-bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((html (read-file (sh/path-join root "examples/alien_os/desktop/web/index.html")))
+         (css (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop.css")))
+         (ok1 (chk (and (s/contains html "id=\"btn-wireless-panel\"")
+                        (s/contains html "id=\"wireless-control-panel\"")
+                        (s/contains css ".wireless-panel"))
+                   "index.html / desktop.css missing wireless panel wiring" t))
+         (js (cat "import fs from 'node:fs';"
+                  "import { createV2Shell } from './examples/alien_os/desktop/web/desktop_v2_shell.mjs';"
+                  "const bytes = fs.readFileSync('" wasm-out "');"
+                  "function mkEl(tag, doc) {"
+                  "  const listeners = new Map();"
+                  "  const attrs = new Map();"
+                  "  const node = {"
+                  "    tagName: tag.toUpperCase(), className: '', textContent: '', hidden: false, type: '',"
+                  "    children: [], parentNode: null, style: {}, ownerDocument: doc,"
+                  "    get firstChild() { return this.children[0] || null; },"
+                  "    get lastChild() { return this.children[this.children.length - 1] || null; },"
+                  "    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },"
+                  "    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); c.parentNode = null; return c; },"
+                  "    setAttribute(k, v) { attrs.set(k, String(v)); },"
+                  "    getAttribute(k) { return attrs.get(k) ?? null; },"
+                  "    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },"
+                  "    removeEventListener(ev, fn) { const a = listeners.get(ev); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },"
+                  "    async click() { for (const fn of (listeners.get('click') || [])) { await fn({ isTrusted: true }); } },"
+                  "  };"
+                  "  return node;"
+                  "}"
+                  "const byId = new Map();"
+                  "const doc = { createElement(t) { return mkEl(t, doc); }, getElementById(id) { return byId.get(id) || null; } };"
+                  "const btnW = mkEl('button', doc); btnW.setAttribute('aria-expanded', 'false'); byId.set('btn-wireless-panel', btnW);"
+                  "const panW = mkEl('section', doc); panW.hidden = true; byId.set('wireless-control-panel', panW);"
+                  "const fetchCalls = [];"
+                  "const fetchImpl = async (u) => { fetchCalls.push(u); return { ok: true, arrayBuffer: async () => bytes }; };"
+                  "const shim = { locked: false, halted: false, framedRo: false, manifest: {}, appWindows: new Map(), kernel: null };"
+                  "const shell = createV2Shell(shim, { fetchImpl });"
+                  "shell.bindDom(doc);"
+                  "if (fetchCalls.length !== 0 || shell.wirelessBridge !== null || !panW.hidden) { console.error('cold-boot violated', fetchCalls, shell.wirelessBridge, panW.hidden); process.exit(1); }"
+                  "const opened = await shell.openWirelessPanel();"
+                  "if (!opened.ok || panW.hidden || btnW.getAttribute('aria-expanded') !== 'true' || fetchCalls.length !== 0) { console.error('lazy open fail', opened, fetchCalls); process.exit(1); }"
+                  "await shell._wirelessUi.btnAll.click();"
+                  "if (fetchCalls.length !== 1 || !shell.wirelessBridge.isRfkillLatched() || shell._wirelessUi.badge.textContent !== 'RFKILL: GATE_DEAD') { console.error('suite click fail', fetchCalls, shell._wirelessUi.badge.textContent); process.exit(1); }"
+                  "if (shell._wirelessUi.cardStates.length !== 4 || !shell._wirelessUi.cardStates.every((c) => c.textContent === 'GATE_DEAD')) { console.error('radio cards fail'); process.exit(1); }"
+                  "shell.onLockFence();"
+                  "if (!panW.hidden || btnW.getAttribute('aria-expanded') !== 'false') { console.error('lock fence hide fail'); process.exit(1); }"
+                  "shell.destroy();"
+                  "console.log('DESKTOP_WIRELESS_PANEL_E2E_OK cold_fetches=0 lazy_fetches=1 cards=4 rfkill=GATE_DEAD');"))
+         (n-res (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) nil))
+         (n-ok (and (fx= (at n-res 0) 0)
+                    (s/contains (at n-res 1) "DESKTOP_WIRELESS_PANEL_E2E_OK"))))
+    (if n-ok (print (at n-res 1)) nil)
+    (chk n-ok (cat "desktop wireless panel E2E failed: " (at n-res 2)) ok1)))
+
 ;; Build and verify the zero-import Wasm32 Wireless Lab inside an isolated temp dir.
 ;; Returns (ok . skipped-node).
 (def- run-wasm-e2e ((root str)) -> (pair bool bool) (!io !fs-ro !fs !exec)
@@ -72,7 +126,9 @@
                         (n-ok (and (fx= (at n-res 0) 0)
                                    (s/contains (at n-res 1) "WASM_E2E_OK"))))
                    (if n-ok (print (at n-res 1)) nil)
-                   (cons (chk n-ok (cat "node Wasm32 E2E failed: " (at n-res 2)) ok1) nil)))))))
+                   (let* ((ok2 (chk n-ok (cat "node Wasm32 E2E failed: " (at n-res 2)) ok1))
+                          (ok3 (if ok2 (run-desktop-shell-e2e root wasm-out node-bin) nil)))
+                     (cons ok3 nil))))))))
     (progn
       (sh/rm-rf tmpdir)
       res-pair)))
