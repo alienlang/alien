@@ -151,12 +151,18 @@
   (def dual-mul ((x Dual) (y Dual)) -> Dual
     (let ((a (dual-val x)) (b (dual-val y)) (u (dual-dot x)) (v (dual-dot y)))
       (make-dual (f64* a b) (f64+ (f64* u b) (f64* a v)))))
-  ;; Uses the quotient rule with a zero-denominator guard.
+  ;; Uses the quotient rule with a zero-denominator guard and subnormal-safe division.
   (def dual-div ((x Dual) (y Dual)) -> Dual
     (let ((a (dual-val x)) (u (dual-dot x)) (b (dual-val y)) (v (dual-dot y)))
       (if (or (not (and (fin? a) (fin? u) (fin? b) (fin? v))) (f64= b 0.0)) (dual-invalid)
-        (let ((q (f64/ a b)))
-          (make-dual q (f64+ (prod-i (f64/ 1.0 b) u) (prod-i (f64/ (f64- 0.0 q) b) v)))))))
+        (let* ((q (f64/ a b))
+               (ab (if (f64< b 0.0) (f64- 0.0 b) b))
+               (dot (cond
+                      ((and (f64= u 0.0) (f64= v 0.0)) 0.0)
+                      ((f64= v 0.0) (f64/ u b))
+                      ((f64> ab 1.0e-300) (f64+ (if (f64= u 0.0) 0.0 (f64/ u b)) (f64* (f64/ (f64- 0.0 q) b) v)))
+                      (t (f64/ (f64- u (f64* q v)) b)))))
+          (make-dual q dot)))))
   ;; Negates both components.
   (def dual-neg ((x Dual)) -> Dual
     (let ((v (dual-val x)) (d (dual-dot x)))
