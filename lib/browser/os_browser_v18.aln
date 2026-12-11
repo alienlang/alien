@@ -116,6 +116,8 @@
          (res/Err "ERR_ALIAS: SHM not currently owned by dom=100"))
         ((not (fx= expected-epoch (desktopshmv18-epoch s)))
          (res/Err "ERR_EPOCH: stale SHM epoch rejected"))
+        ((or (fx< expected-epoch 0) (fx>= expected-epoch 2147483646))
+         (res/Err "ERR_EPOCH: SHM epoch ceiling reached"))
         (t
          (let ((s1 (make-desktopshmv18 (desktopshmv18-handle-id s) (V18-DOM-BROWSER)
                      (fx+ (desktopshmv18-epoch s) 1) (desktopshmv18-w s) (desktopshmv18-h s)
@@ -138,6 +140,7 @@
           (txt (desktopinputv18-text ev)))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
         ((not (fx= src-dom (V18-DOM-INPUT))) (res/Err "ERR_PERM: input must originate from dom=101"))
         ((or (fx< k 1) (fx> k 6) (fx> (len txt) 256))
          (res/Err "ERR_INVAL: malformed Desktop V2 input event"))
@@ -153,11 +156,12 @@
   (def v18-desktop-clipboard-write ((win DesktopWinV18) (caller-dom i64) (gesture-id i64)
                                     (pwd-focused bool) (page-js-req bool) (payload str))
       -> (res/Result (pair str DesktopWinV18) str)
-    (let ((fresh? (fx> gesture-id (desktopwinv18-last-gesture-id win))))
+    (let ((fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
         ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may write browser clipboard"))
-        ((not fresh?) (res/Err "ERR_REPLAY: stale or missing user gesture token for clipboard write"))
+        ((not fresh?) (res/Err "ERR_REPLAY: stale, out-of-range, or missing user gesture token for clipboard write"))
         ((not (desk-gate-ok? caller-dom 0 1 (len payload) pwd-focused page-js-req (desktopwinv18-last-gesture-id win)))
          (res/Err "ERR_PERM: clipboard write denied by contract #88 (quota/password/page-js)"))
         (t
@@ -169,11 +173,12 @@
   (def v18-desktop-clipboard-read ((win DesktopWinV18) (src-dom i64) (gesture-id i64)
                                    (page-js-req bool) (raw-clip str))
       -> (res/Result (pair str DesktopWinV18) str)
-    (let ((fresh? (fx> gesture-id (desktopwinv18-last-gesture-id win))))
+    (let ((fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
         ((not (fx= src-dom (V18-DOM-CLIPBOARD))) (res/Err "ERR_PERM: clipboard must originate from dom=103"))
-        ((not fresh?) (res/Err "ERR_REPLAY: stale or missing user gesture token for clipboard read"))
+        ((not fresh?) (res/Err "ERR_REPLAY: stale, out-of-range, or missing user gesture token for clipboard read"))
         ((not (desk-gate-ok? (V18-DOM-BROWSER) 0 1 (len raw-clip) nil page-js-req (desktopwinv18-last-gesture-id win)))
          (res/Err "ERR_PERM: clipboard read denied by contract #88 (quota/page-js)"))
         (t

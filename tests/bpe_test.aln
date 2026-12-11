@@ -1,5 +1,6 @@
 ;;; Pure BPE and WordPiece regressions. Run at -O1/-O2, GC64K and on AArch64.
 (import bpe :as b)
+(import bpe_model :as m)
 (import bpe_pretok :as pre)
 (import wordpiece :as wp)
 (import crypto :as crypto)
@@ -209,6 +210,15 @@
          (m (ok (b/bpe-with-specials base xs))))
     (special-cases m xs (vec "" "a" "ab" "α" "β" "🙂" "λ" ":") 0)))
 
+;; Verifies rule-at rejects out-of-range IDs without pair-key aliasing.
+(def- review-rule-bounds () -> bool
+  (let* ((l (b/bpe-default-limits))
+         (m (ok (b/bpe-train "abababab" 257 (pre/Raw) l))))
+    (and (check (fx= (m/rule-at m -1 0) -1) "rule-at negative a rejected")
+         (check (fx= (m/rule-at m 0 -1) -1) "rule-at negative b rejected")
+         (check (fx= (m/rule-at m 1048576 0) -1) "rule-at a>=2^20 rejected")
+         (check (fx= (m/rule-at m 0 1048576) -1) "rule-at b>=2^20 rejected"))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
@@ -216,4 +226,4 @@
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
              (files data l) (training l) (wordpiece) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
-             (special-automaton)) "ALL_TESTS_PASSED" (error "failed BPE tests"))))
+             (special-automaton) (review-rule-bounds)) "ALL_TESTS_PASSED" (error "failed BPE tests"))))
