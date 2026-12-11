@@ -11,16 +11,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -42,7 +40,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1352,6 +1351,8 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_add2",
         "rt_alloc_clo",
         "rt_b_add",
+        "rt_b_adler32_combine",
+        "rt_b_adler32_update",
         "rt_b_append",
         "rt_b_append_file",
         "rt_b_apply",
@@ -1375,6 +1376,7 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_bytes_f64be_at",
         "rt_b_bytes_find_byte",
         "rt_b_bytes_find_byte_in",
+        "rt_b_bytes_find_html_special",
         "rt_b_bytes_find_json_special",
         "rt_b_bytes_find_non_ascii",
         "rt_b_bytes_from_tvec",
@@ -1386,6 +1388,8 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_bytes_keccak_xof4x",
         "rt_b_bytes_patch_u32",
         "rt_b_bytes_scan_atom",
+        "rt_b_bytes_sha256_from_midstate",
+        "rt_b_bytes_sha256_midstate",
         "rt_b_bytes_sha384",
         "rt_b_bytes_sha512",
         "rt_b_bytes_skip_json_ws",
@@ -1416,6 +1420,8 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_char_code_at",
         "rt_b_cli_args",
         "rt_b_cons",
+        "rt_b_crc32_ieee_str",
+        "rt_b_crc32_ieee_u8_vec",
         "rt_b_crc32c_str",
         "rt_b_crc32c_u8_vec",
         "rt_b_elt",
@@ -1568,7 +1574,9 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_map_fold",
         "rt_b_map_from_pairs",
         "rt_b_map_get",
+        "rt_b_map_get_id_sub",
         "rt_b_map_get_raw",
+        "rt_b_map_get_str_sub",
         "rt_b_map_get_sym_raw",
         "rt_b_map_has",
         "rt_b_map_has_raw",
@@ -1680,6 +1688,33 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_sys_time_ns",
         "rt_b_sys_unlink",
         "rt_b_sys_wall_seconds",
+        "rt_b_u64",
+        "rt_b_u64_to_i64",
+        "rt_b_u64_not",
+        "rt_b_u64_bswap",
+        "rt_b_u64_add",
+        "rt_b_u64_sub",
+        "rt_b_u64_mul",
+        "rt_b_u64_mulhi",
+        "rt_b_u64_div",
+        "rt_b_u64_rem",
+        "rt_b_u64_add_carry",
+        "rt_b_u64_sub_borrow",
+        "rt_b_u64_and",
+        "rt_b_u64_or",
+        "rt_b_u64_xor",
+        "rt_b_u64_shl",
+        "rt_b_u64_shr",
+        "rt_b_u64_sar",
+        "rt_b_u64_rotl",
+        "rt_b_u64_rotr",
+        "rt_b_u64_eq",
+        "rt_b_u64_lt",
+        "rt_b_u64_le",
+        "rt_b_u64_gt",
+        "rt_b_u64_ge",
+        "rt_w1d_u64_to_val",
+        "rt_w1d_i64_to_val",
         "rt_b_u8_vec_adc_rows",
         "rt_b_u8_vec_copy_str",
         "rt_b_u8_vec_find",
@@ -1690,6 +1725,9 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_u8_vec_ref",
         "rt_b_u8_vec_set",
         "rt_b_u8_vec_sum",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at",
         "rt_b_u8_vecp",
         "rt_b_unix_accept",
         "rt_b_unix_close",
@@ -1728,6 +1766,14 @@ function xavA64CspRtValRetP(sym_2: unknown): boolean {
         "rt_b_xa_try",
         "rt_call_clo",
         "rt_div2",
+        "rt_ext_bytes_cmp_str_range",
+        "rt_ext_bytes_crc32c",
+        "rt_ext_bytes_eq",
+        "rt_ext_bytes_eq_str_at",
+        "rt_ext_bytes_len",
+        "rt_ext_bytes_u16_at",
+        "rt_ext_bytes_u32_at",
+        "rt_ext_bytes_u8_at",
         "rt_i64_to_val",
         "rt_mod2",
         "rt_mul2",

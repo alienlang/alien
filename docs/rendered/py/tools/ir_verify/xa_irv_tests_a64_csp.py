@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,7 +26,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
     if type(x) is int: return x
     if type(x) is float:
@@ -43,8 +43,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1686,16 +1686,23 @@ def xav_a64_csp_bind_muts(form: list[Any], e: int) -> list[Any]:
         ]
     ]
 
-# Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-# diagnostic string when the dump cannot be produced.
+# Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+# local
+def xav_a64_csp_ptw_rng_src() -> str:
+    return ("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n" + "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n" + "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n" + "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n" + "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n" + "(def main () -> i64\n" + "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n" + "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n" + "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n" + "(main)\n")
+
+# Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 # !caps: (!fs !exec !try)
 def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
-    fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src())
-    fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src())
+    fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src(), None)
+    fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src(), None)
+    fc = xav_a64_csp_real_dump(comp, td, "a64_csp_ptw_rng", xav_a64_csp_ptw_rng_src(), True)
     if stringp(fa):
         return fa
     elif stringp(fb):
         return fb
+    elif stringp(fc):
+        return fc
     else:
         pick = xav_a64_csp_pick_site(nth(4, fa), 0)
         pfar = xav_a64_csp_pick_far(nth(4, fb), 0)
@@ -1706,7 +1713,7 @@ def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
         else:
             far = xav_a64_csp_far_muts(fb, pfar)
             return [
-                cons(["a64-csp-real-pos", None, fa], nth(0, far)),
+                cons(["a64-csp-real-pos", None, fa], cons(["a64-csp-real-ptw-rng-o2", None, fc], nth(0, far))),
                 append(
                     xav_a64_csp_site_muts(fa, pick),
                     append(
@@ -1723,17 +1730,15 @@ def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
                 ]
             ]
 
-# Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+# Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
 # local
 # !caps: (!fs !exec !try)
-def xav_a64_csp_real_dump(comp: str, td: str, nm: str, src: str) -> Any:
+def xav_a64_csp_real_dump(comp: str, td: str, nm: str, src: str, o2: bool) -> Any:
     sp = xav_path_join(td, (nm + ".aln"))
     dp = xav_path_join(td, (nm + ".a64dump"))
     _w = write_file(sp, src)
-    ok, msg = xav_run_cmd(
-    [comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
-    ("dump-a64 " + nm)
-)
+    fn = ("xa-dump-air-a64-mir-o2-to" if al_truthy(o2) else "xa-dump-air-a64-mir-to")
+    ok, msg = xav_run_cmd([comp, "--call", fn, "--aln-file-arg", sp, "--arg", dp], ("dump-a64 " + nm))
     if (not al_truthy(ok)):
         return msg
     else:

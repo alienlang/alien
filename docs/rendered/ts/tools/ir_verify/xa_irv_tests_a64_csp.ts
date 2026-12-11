@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 46 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 47 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,16 +6,14 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -37,7 +35,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1980,18 +1979,24 @@ function xavA64CspBindMuts(form: readonly unknown[], e: bigint): readonly unknow
   ];
 }
 
-/**
- * Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
- * diagnostic string when the dump cannot be produced.
- */
+/** Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP]. */
+// local
+function xavA64CspPtwRngSrc(): string {
+  return ("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n" + "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n" + "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n" + "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n" + "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n" + "(def main () -> i64\n" + "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n" + "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n" + "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n" + "(main)\n");
+}
+
+/** Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string. */
 /** @caps (!fs !exec !try) */
 export function xavA64CspRealCases(comp: string, td: string): unknown {
-  const fa = xavA64CspRealDump(comp, td, "a64_csp_real", xavA64CspRealSrc());
-  const fb = xavA64CspRealDump(comp, td, "a64_csp_far", xavA64CspFarSrc());
+  const fa = xavA64CspRealDump(comp, td, "a64_csp_real", xavA64CspRealSrc(), null);
+  const fb = xavA64CspRealDump(comp, td, "a64_csp_far", xavA64CspFarSrc(), null);
+  const fc = xavA64CspRealDump(comp, td, "a64_csp_ptw_rng", xavA64CspPtwRngSrc(), true);
   if (stringp(fa)) {
     return fa;
   } else if (stringp(fb)) {
     return fb;
+  } else if (stringp(fc)) {
+    return fc;
   } else {
     const pick = xavA64CspPickSite(nth(4n, fa), 0n);
     const pfar = xavA64CspPickFar(nth(4n, fb), 0n);
@@ -2002,7 +2007,7 @@ export function xavA64CspRealCases(comp: string, td: string): unknown {
     } else {
       const far = xavA64CspFarMuts(fb, pfar);
       return [
-        cons(["a64-csp-real-pos", null, fa], nth(0n, far)),
+        cons(["a64-csp-real-pos", null, fa], cons(["a64-csp-real-ptw-rng-o2", null, fc], nth(0n, far))),
         append(
           xavA64CspSiteMuts(fa, pick),
           append(xavA64CspCaptureMut(fa, pick), append(xavA64CspBindMuts(fa, nth(0n, pick)), nth(1n, far)))
@@ -2019,17 +2024,15 @@ export function xavA64CspRealCases(comp: string, td: string): unknown {
   }
 }
 
-/** Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string. */
+/** Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic. */
 // local
 /** @caps (!fs !exec !try) */
-function xavA64CspRealDump(comp: string, td: string, nm: string, src: string): unknown {
+function xavA64CspRealDump(comp: string, td: string, nm: string, src: string, o2: boolean): unknown {
   const sp = xavPathJoin(td, (nm + ".aln"));
   const dp = xavPathJoin(td, (nm + ".a64dump"));
   const _w = writeFile(sp, src);
-  const [ok, msg] = xavRunCmd(
-  [comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
-  ("dump-a64 " + nm)
-);
+  const fn = (al_truthy(o2) ? "xa-dump-air-a64-mir-o2-to" : "xa-dump-air-a64-mir-to");
+  const [ok, msg] = xavRunCmd([comp, "--call", fn, "--aln-file-arg", sp, "--arg", dp], ("dump-a64 " + nm));
   if ((!al_truthy(ok))) {
     return msg;
   } else {
