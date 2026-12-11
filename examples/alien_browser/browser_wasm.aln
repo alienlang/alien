@@ -28,6 +28,7 @@
 (import raster :as r)
 (import browser.verify_sec :as vs)
 (import browser.limits :as lim)
+(import browser.web_v17 :as w17)
 (import browser.sec_url :as u)
 (import browser.aml_parse :as ap)
 (import browser.aml_bin :as ab)
@@ -664,20 +665,17 @@
 (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
   (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
-;; Effective DPR in Q4 (x16): clamped to [0.5x, 3x] and lowered so the physical frame fits 2560x1600.
-;; The host mirrors this formula to size its <canvas> (see `physDims` in web/browser_demo.mjs).
+;; Effective DPR in Q4 (x16) delegated to canonical `w17/v17-viewport-desc` (exact parity with lean-web & host).
 (def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
-  (let* ((d0 (clampi dpr-q4 16 48))
-         (dw (fx/ (fx* 2560 16) (clampi vw 1 4096)))
-         (dh (fx/ (fx* 1600 16) (clampi vh 1 4096)))
-         (d1 (if (fx< dw d0) dw d0))
-         (d2 (if (fx< dh d1) dh d1)))
-    (if (fx< d2 8) 8 d2)))
+  (let ((vd (w17/v17-viewport-desc (clampi vw 1 5120) (clampi vh 1 3200) (clampi dpr-q4 8 64))))
+    (if (w17/viewportdesc-ok vd) (w17/viewportdesc-eff-dpr-q4 vd) 8)))
 
-;; Physical frame dimensions `(w . h)` for CSS viewport `(vw, vh)` at Q4 DPR `dq`, clamped to 2560x1600.
+;; Physical frame dimensions `(w . h)` delegated to canonical `w17/v17-viewport-desc` (ceiling division, <= 2560x1600).
 (def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
-  (cons (clampi (fx/ (fx* (clampi vw 1 4096) dq) 16) 1 2560)
-        (clampi (fx/ (fx* (clampi vh 1 4096) dq) 16) 1 1600)))
+  (let ((vd (w17/v17-viewport-desc (clampi vw 1 5120) (clampi vh 1 3200) (clampi dq 8 64))))
+    (if (w17/viewportdesc-ok vd)
+      (cons (w17/viewportdesc-backing-w vd) (w17/viewportdesc-backing-h vd))
+      (cons 1 1))))
 
 ;; Common web typography punctuation (en/em dash, curly quotes, bullet, ellipsis, (c), middle dot, arrows),
 ;; built from UTF-8 bytes so the source stays ASCII-only.
