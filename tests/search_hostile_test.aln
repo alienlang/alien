@@ -434,6 +434,13 @@
 (def- rep-f32v ((v f32-vec) (n i64) (acc (list f32-vec))) -> (list f32-vec)
   (if (fx<= n 0) acc (rep-f32v v (fx- n 1) (cons v acc))))
 
+;; Builds n distinct 4-dim f32-vecs for non-power-of-two ef and large-k search regression testing.
+(def- mk-distinct-f32vs ((i i64) (n i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-distinct-f32vs (fx+ i 1) n
+      (cons (f32-vec-from-list (list (f64 i) (f64* (f64 i) 0.5) 0.25 0.125)) acc))))
+
 ;; Verifies H2 (530k vectors, M=128 returns clean Err without raising) and H3 (20k '-' unary NOT returns clean Err).
 (def- test-review-hostile-regressions? () -> bool (!try)
   (let* ((v1 (f32-vec-make 1 1.0))
@@ -449,8 +456,16 @@
          ;; Also verify crafted BM25 snapshot with k1 = 1e308 is rejected cleanly on decode (L1)
          (bw (make-valid-bm25-wire))
          (bw-big-k1 (patch32 (patch32 bw 20 4294967295) 24 2146435071))
-         (l1-ok (match (bm25/bm25-decode bw-big-k1) ((res/Err _) t) (_ nil))))
-    (and h2-ok h3-ok l1-ok)))
+         (l1-ok (match (bm25/bm25-decode bw-big-k1) ((res/Err _) t) (_ nil)))
+         ;; Non-power-of-two ef-construction and huge k query must succeed without oversized heap allocation.
+         (vs12 (apply vec (mk-distinct-f32vs 0 12 nil)))
+         (np2-ok (match (hnsw/hnsw-build-cfg vs12 (hnsw/hnsw-config 'l2 4 300 17 42))
+                   ((res/Ok hidx)
+                    (match (hnsw/hnsw-search hidx (f32-vec-from-list (list 1.0 0.5 0.25 0.125)) 100000000)
+                      ((res/Ok hs) (fx= (len hs) 12))
+                      (_ nil)))
+                   (_ nil))))
+    (and h2-ok h3-ok l1-ok np2-ok)))
 
 ;; Main entry point (optional CLI args: iterations [seed [bound-ms]], default 4000, 20261206, 25).
 (def main () -> str (!io !try)
