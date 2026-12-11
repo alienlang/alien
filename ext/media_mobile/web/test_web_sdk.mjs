@@ -883,7 +883,7 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     }
   }
 
-  // 4c. extractMeta() on JPEG with EXIF and PNG without metadata
+  // 4c. extractMeta() on JPEG with EXIF, JPEG with EXIF+XMP, and PNG without metadata
   const mJpg = w12.extractMeta(jpegOri6);
   assert.equal(mJpg.icc, null);
   assert.ok(mJpg.exif instanceof Uint8Array && mJpg.exif.length >= 26);
@@ -891,11 +891,43 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
   assert.equal(mJpg.exif[1], 0x49); // 'I'
   assert.equal(mJpg.exif[2], 0x2a);
   assert.equal(mJpg.xmp, null);
+  assert.equal(mJpg.hasIcc, false);
+  assert.equal(mJpg.hasExif, true);
+  assert.equal(mJpg.hasXmp, false);
+  assert.equal(mJpg.totalBytes, mJpg.exif.length);
+  assert.equal(mJpg.xmpText, null);
+
+  // Inject APP1 XMP segment right after JPEG SOI
+  const xmpNs = new TextEncoder().encode('http://ns.adobe.com/xap/1.0/\0');
+  const xmpXml = '<x:xmpmeta xmlns:x="adobe:ns:meta/">AlienMediaW14</x:xmpmeta>';
+  const xmpPayload = new TextEncoder().encode(xmpXml);
+  const xmpSegLen = 2 + xmpNs.length + xmpPayload.length;
+  const jpegOri6Xmp = new Uint8Array(2 + 2 + xmpSegLen + (jpegOri6.length - 2));
+  jpegOri6Xmp[0] = 0xff;
+  jpegOri6Xmp[1] = 0xd8;
+  jpegOri6Xmp[2] = 0xff;
+  jpegOri6Xmp[3] = 0xe1;
+  jpegOri6Xmp[4] = (xmpSegLen >> 8) & 0xff;
+  jpegOri6Xmp[5] = xmpSegLen & 0xff;
+  jpegOri6Xmp.set(xmpNs, 6);
+  jpegOri6Xmp.set(xmpPayload, 6 + xmpNs.length);
+  jpegOri6Xmp.set(jpegOri6.subarray(2), 6 + xmpNs.length + xmpPayload.length);
+  const mJpgXmp = w12.extractMeta(jpegOri6Xmp);
+  assert.equal(mJpgXmp.hasExif, true);
+  assert.equal(mJpgXmp.hasXmp, true);
+  assert.equal(mJpgXmp.hasIcc, false);
+  assert.equal(mJpgXmp.xmpText, xmpXml);
+  assert.equal(mJpgXmp.totalBytes, mJpgXmp.exif.length + mJpgXmp.xmp.length);
 
   const mPng = w12.extractMeta(pngFixture);
   assert.equal(mPng.icc, null);
   assert.equal(mPng.exif, null);
   assert.equal(mPng.xmp, null);
+  assert.equal(mPng.hasIcc, false);
+  assert.equal(mPng.hasExif, false);
+  assert.equal(mPng.hasXmp, false);
+  assert.equal(mPng.totalBytes, 0);
+  assert.equal(mPng.xmpText, null);
 
   // 4d. JS bridge automatic size-discovery retry when outCap is tiny (4 bytes)
   const tinyOut = new AlienMediaWasm(fullBytes, { expectedProfile: 1, inCap: 65536, outCap: 4 });
