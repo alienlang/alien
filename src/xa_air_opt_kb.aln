@@ -248,16 +248,18 @@
 ;; `f & c` for a bitfield f and word c: exact on the mask. A non-negative c bounds the result to [0, c] (and to f's
 ;; bound when f is non-negative); a negative c only clears non-sign bits, so the result is in [f - ~c, f].
 (def xa-air-opt-kb-and-c (f c)
-  (if (eq (car f) 'k)
-    (xa-air-opt-kb-k (xa-air-opt-kb-and (nth 2 f) c))
-    (let ((lo (nth 3 f))
-          (hi (xa-air-opt-kb-hi f)))
-      (xa-air-opt-kb-mk (car f) (nth 1 f) (xa-air-opt-kb-and (nth 2 f) c)
-        (cond ((>= c 0) 0) ((null lo) nil) (t (- lo (xa-air-opt-kb-not c))))
-        (cond
-          ((< c 0) hi)
-          ((and (not (null lo)) (>= lo 0) (not (null hi)) (< hi c)) hi)
-          (t c))))))
+  (cond
+    ((eq (car f) 'k) (xa-air-opt-kb-k (xa-air-opt-kb-and (nth 2 f) c)))
+    ((equal (xa-air-opt-kb-and (nth 2 f) c) (nth 2 f)) f)
+    (t
+     (let ((lo (nth 3 f))
+           (hi (xa-air-opt-kb-hi f)))
+       (xa-air-opt-kb-mk (car f) (nth 1 f) (xa-air-opt-kb-and (nth 2 f) c)
+         (cond ((>= c 0) 0) ((null lo) nil) (t (- lo (xa-air-opt-kb-and (nth 2 f) (xa-air-opt-kb-not c)))))
+         (cond
+           ((< c 0) hi)
+           ((and (not (null lo)) (>= lo 0) (not (null hi)) (< hi c)) hi)
+           (t c)))))))
 
 ;; `a & b` of two non-constant words: masks intersect and a non-negative operand bounds the result by its bound.
 (def xa-air-opt-kb-and-vv (a b)
@@ -456,6 +458,12 @@
     ((equal opstr "l.zext") (xa-air-opt-kb-ext t args valtbl))
     ((equal opstr "l.sext") (xa-air-opt-kb-ext nil args valtbl))
     ((equal opstr "l.load") (xa-air-opt-kb-load args slen-m))
+    ((and (equal opstr "call.rt") (pairp args))
+     (let ((rtn (xa-air-v-callee-name args)))
+       (cond
+         ((equal rtn "rt_b_i32_vec_ref") (xa-air-opt-kb-mk nil 0 -8 -17179869184 17179869176))
+         ((equal rtn "rt_b_u8_vec_ref") (xa-air-opt-kb-mk nil 0 2040 0 2040))
+         (t nil))))
     ((and (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
      (let ((cv (if (eq (xa-air-v-op-tag (car args)) 'var) (get fold-m (xa-air-v-op-arg1 (car args))) nil)))
        (cond

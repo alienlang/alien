@@ -1996,18 +1996,18 @@
   (if (null fns)
     (reverse acc)
     (xa-air-opt-hl-fns-loop (cdr fns) data-kinds kd-ctx
-      (cons (xa-air-opt-l-fn
+      (cons (xa-air-opt-l-fn-pre
               (xa-air-opt-kd-apply-one
                 (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)
                 kd-ctx))
             acc))))
 
-;; Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+;; Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket.
 (def- xa-air-opt-hl-par-loop (items dk kd-ctx acc)
   (if (null items)
     (cons t (reverse acc))
     (let* ((it (car items))
-           (nfn (xa-air-opt-l-fn
+           (nfn (xa-air-opt-l-fn-pre
                   (xa-air-opt-kd-apply-one
                     (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (cdr it) dk) dk)
                     kd-ctx))))
@@ -2041,13 +2041,14 @@
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data))
          (tg (xa-air-opt-par-tag-all fns 0 nil 0))
          (n (nth 1 tg))
-         (tw (nth 2 tg)))
-    (if (or (fx< n min-n) (fx< tw min-w))
-      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil)
-      (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
-             (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
-             (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
-        (xa-air-opt-par-strip-idx (cdr m) nil)))))
+         (tw (nth 2 tg))
+         (pre (if (or (fx< n min-n) (fx< tw min-w))
+                (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil)
+                (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
+                       (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
+                       (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
+                  (xa-air-opt-par-strip-idx (cdr m) nil)))))
+    (xa-air-ptw-post-fns (xa-air-ptw-mod-pass pre mod-data) nil)))
 
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
 ;; the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
