@@ -158,6 +158,18 @@ int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t 
                                  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);
+/* Standalone ADMH v1 vector import flags (Addendum section 2.5). */
+#define ADM_VEC_IMPORT_COPY_ON_MUTABLE    0u
+#define ADM_VEC_IMPORT_INPLACE_IMMUTABLE  1u
+#define ADM_VEC_IMPORT_CERTIFY_LANES      2u
+
+int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const char *path,
+                               uint64_t max_bytes, uint32_t import_flags,
+                               int64_t *out_live_count, int64_t *out_shard_count);
+int32_t adm_db_vec_rebuild(AdmDbHandle *h, int64_t sid, uint32_t *out_shards, uint64_t *out_live);
+int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid);
+int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path);
+
 int32_t adm_db_close(AdmDbHandle *h);
 int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn,
                                int32_t *out_had_loss);

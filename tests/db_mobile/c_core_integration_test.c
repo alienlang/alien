@@ -28,6 +28,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <signal.h>
@@ -2438,6 +2439,343 @@ static void run_r2_mmap_tests(AdmShell *sh) {
     buf_free(&msg);
 }
 
+static bool find_single_ed_dir(const char *name_dir, char *out, size_t cap) {
+    DIR *d = opendir(name_dir);
+    if (d == NULL) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "ed-", 3u) == 0 && strlen(name_dir) + 1u + strlen(de->d_name) < cap) {
+            snprintf(out, cap, "%s/%s", name_dir, de->d_name);
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool vec_search_top1(AdmDbHandle *db, int64_t sid, double q0, double q1,
+                            uint8_t *resp, size_t rcap, int64_t *out_pk) {
+    Buf body, msg;
+    buf_init(&body, 512u);
+    buf_init(&msg, 512u);
+    mv_list(&body, 8u);
+    mv_int(&body, sid);
+    mv_list(&body, 4u); mv_real(&body, q0); mv_real(&body, q1); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, false);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    MvCur cur;
+    size_t rlen = 0u;
+    bool ok = exec_ok(db, 21u, &body, resp, rcap, &rlen, &cur);
+    uint32_t oc = 0u, hc = 0u, pc = 0u;
+    int64_t pk = 0;
+    double sc = 0.0;
+    if (ok) {
+        ok = mv_rd_list(&cur, &oc) && oc == 1u && mv_rd_list(&cur, &hc) && hc >= 1u &&
+             mv_rd_list(&cur, &pc) && pc == 2u && mv_rd_int(&cur, &pk) && mv_rd_real(&cur, &sc);
+    }
+    buf_free(&body);
+    buf_free(&msg);
+    if (ok && out_pk != NULL) *out_pk = pk;
+    return ok;
+}
+
+static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const char *tmpdir) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8];
+    CHECK(adm_shell_random_bytes(salt, sizeof(salt)) == ADM_OK, "p2vec: random salt");
+    build_create_3col_table(&msg, "items", salt);
+    CHECK(adm_db_create(sh, "p2_vec_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "p2vec: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "p2_vec_db", 1, &db, &writable, &degraded) == ADM_OK && writable == 1,
+          "p2vec: open writable");
+
+    /* Insert 2 rows (pk=10, pk=20) and register search index sid=1 + vector sidecar sid=2. */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 2u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 10);
+        mv_list(&body, 3u); mv_int(&body, 10); mv_str(&body, "alpha"); mv_int(&body, 1);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 20);
+        mv_list(&body, 3u); mv_int(&body, 20); mv_str(&body, "beta"); mv_int(&body, 2);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK, "p2vec: write 2 rows");
+
+    MvCur cur;
+    body.len = 0u; mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, false); mv_int(&body, 0); mv_bool(&body, false);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec: register search sid=1");
+
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 20); mv_int(&body, 2); mv_int(&body, 2); mv_int(&body, 4);
+    mv_int(&body, INT64_C(4) * 1024 * 1024); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec: register vec sid=2");
+
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 10);
+    mv_list(&body, 4u); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 1); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec: vec-put pk=10");
+
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 20);
+    mv_list(&body, 4u); mv_real(&body, 0.0); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec: vec-put pk=20");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 23); mv_int(&body, 2);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec: promote delta");
+
+    /* 1. Export certified ADMH v1 to external directory with colliding basename imp-1-7.admh. */
+    char ext_dir[512], exp_path[640], alt_path[1024];
+    snprintf(ext_dir, sizeof(ext_dir), "%s/vec_ext", tmpdir);
+    CHECK(mkdir(ext_dir, 0700) == 0, "p2vec: mkdir vec_ext");
+    snprintf(exp_path, sizeof(exp_path), "%s/imp-1-7.admh", ext_dir);
+    snprintf(alt_path, sizeof(alt_path), "%s/alt.admh", ext_dir);
+    CHECK(adm_db_vec_export_file(db, 2, exp_path) == ADM_OK, "p2vec: adm_db_vec_export_file ok");
+    CHECK(adm_db_vec_export_file(db, INT64_C(4294967297), alt_path) == ADM_ERR_BAD_ARG,
+          "p2vec: export rejects sid > UINT32_MAX with ADM_ERR_BAD_ARG");
+
+    /* 2. Reopen via COPY_ON_MUTABLE (creates private vec_staging/ copy, maps it, op_mu guards raw act 20/24/26/27). */
+    uint32_t m_before = adm_db_mapped_segment_count(db);
+    int64_t live_c = 0, shard_c = 0;
+    CHECK(adm_db_vec_reopen_file(db, 3, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 ADM_VEC_IMPORT_COPY_ON_MUTABLE, &live_c, &shard_c) == ADM_OK &&
+              live_c == 2 && shard_c == 1,
+          "p2vec: reopen COPY_ON_MUTABLE succeeds");
+    CHECK(adm_db_mapped_segment_count(db) == m_before + 1u, "p2vec: mapped_segment_count incremented");
+    int64_t top1 = 0;
+    CHECK(vec_search_top1(db, 3, 0.95, 0.05, resp, 262144u, &top1) && top1 == 10,
+          "p2vec: search on COPY_ON_MUTABLE mapped view returns pk=10");
+
+    /* Unknown import_flags rejected. */
+    CHECK(adm_db_vec_reopen_file(db, 3, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 4u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: unknown import_flags rejected");
+
+    /* STRUCT-KIND-SEARCH sid=1 collision rejected with zero slot leak. */
+    CHECK(adm_db_vec_reopen_file(db, 1, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 ADM_VEC_IMPORT_INPLACE_IMMUTABLE, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: search sid collision fails closed");
+    CHECK(adm_db_mapped_segment_count(db) == m_before + 1u, "p2vec: failed attach leaked 0 mapped slots");
+
+    /* op_mu-serialized host-mapped guard rejects raw OP-MAINTAIN actions {20, 24, 26, 27} AND act 30! */
+    static const int64_t blocked_acts[5] = {20, 24, 26, 27, 30};
+    for (int i = 0; i < 5; i++) {
+        body.len = 0u; mv_list(&body, 2u); mv_int(&body, blocked_acts[i]); mv_int(&body, 3);
+        finish_admq(&msg, 70u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "p2vec: raw OP-MAINTAIN act {20,24,26,27,30} blocked while host-mapped vector active");
+    }
+
+    /* Replace sid=3 with CERTIFY_LANES: retires old mapping cleanly (mapped count stays m_before + 1). */
+    CHECK(adm_db_vec_reopen_file(db, 3, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 ADM_VEC_IMPORT_COPY_ON_MUTABLE | ADM_VEC_IMPORT_CERTIFY_LANES,
+                                 &live_c, &shard_c) == ADM_OK &&
+              live_c == 2 && shard_c == 1,
+          "p2vec: sid replacement with CERTIFY_LANES succeeds");
+    CHECK(adm_db_mapped_segment_count(db) == m_before + 1u, "p2vec: sid replacement retired old mapping");
+
+    /* Quota rejection on COPY_ON_MUTABLE when free space < file size. */
+    adm_shell_store(sh)->faults.override_free_space = 16;
+    CHECK(adm_db_vec_reopen_file(db, 4, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 ADM_VEC_IMPORT_COPY_ON_MUTABLE, &live_c, &shard_c) == ADM_ERR_QUOTA_FULL,
+          "p2vec: COPY_ON_MUTABLE fails closed with ADM_ERR_QUOTA_FULL when disk low");
+    adm_shell_store(sh)->faults.override_free_space = -1;
+
+    /* adm_db_vec_rebuild materializes to heap and retires mapped view! */
+    uint32_t reb_sh = 0u;
+    uint64_t reb_live = 0u;
+    CHECK(adm_db_vec_rebuild(db, 3, &reb_sh, &reb_live) == ADM_OK && reb_sh == 1u && reb_live == 2u,
+          "p2vec: adm_db_vec_rebuild materializes to heap shard");
+    CHECK(adm_db_mapped_segment_count(db) == m_before, "p2vec: rebuild revoked mapped view");
+    CHECK(vec_search_top1(db, 3, 0.05, 0.95, resp, 262144u, &top1) && top1 == 20,
+          "p2vec: search after rebuild returns pk=20");
+
+    /* 3. INPLACE_IMMUTABLE: caller file is NEVER unlinked across replace, drop, or close! */
+    CHECK(adm_db_vec_reopen_file(db, 5, 1, exp_path, UINT64_C(4) * 1024u * 1024u,
+                                 ADM_VEC_IMPORT_INPLACE_IMMUTABLE, &live_c, &shard_c) == ADM_OK,
+          "p2vec: reopen INPLACE_IMMUTABLE succeeds");
+    CHECK(adm_db_mapped_segment_count(db) == m_before + 1u, "p2vec: INPLACE_IMMUTABLE mapped");
+    CHECK(adm_db_vec_drop(db, 5) == ADM_OK, "p2vec: adm_db_vec_drop ok");
+    CHECK(adm_db_mapped_segment_count(db) == m_before, "p2vec: drop revoked INPLACE_IMMUTABLE mapping");
+    struct stat st_keep;
+    CHECK(stat(exp_path, &st_keep) == 0, "p2vec: INPLACE_IMMUTABLE caller file NEVER unlinked on drop");
+
+    /* 4. Path security & OS-native ancestry checks: empty/dot/symlink/FIFO/nested-edition/0111-ancestor! */
+    char enc_name[256], name_dir[512], ed_dir[800], nested_dir[900], sym_parent[640], sym_leaf[700], fifo_path[700];
+    CHECK(adm_encode_name("p2_vec_db", enc_name, sizeof(enc_name)) == ADM_OK, "p2vec: encode name");
+    snprintf(name_dir, sizeof(name_dir), "%s/%s", root, enc_name);
+    CHECK(find_single_ed_dir(name_dir, ed_dir, sizeof(ed_dir)), "p2vec: locate edition dir");
+
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, "", 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: empty path rejected");
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, ext_dir, 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: directory path rejected");
+    snprintf(alt_path, sizeof(alt_path), "%s/.", ext_dir);
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, alt_path, 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: dot leaf rejected");
+    snprintf(alt_path, sizeof(alt_path), "%s/..", ext_dir);
+    CHECK(adm_db_vec_export_file(db, 2, alt_path) == ADM_ERR_BAD_ARG, "p2vec: dotdot leaf rejected on export");
+
+    snprintf(sym_leaf, sizeof(sym_leaf), "%s/sym_leaf.admh", ext_dir);
+    CHECK(symlink(exp_path, sym_leaf) == 0, "p2vec: create symlink leaf");
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, sym_leaf, 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: symlinked leaf rejected on import (O_NOFOLLOW)");
+    CHECK(adm_db_vec_export_file(db, 2, sym_leaf) == ADM_ERR_BAD_ARG,
+          "p2vec: existing symlinked leaf rejected on export (AT_SYMLINK_NOFOLLOW)");
+
+    /* Atomic non-following renameat: if symlink races into place after preflight, target is untouched! */
+    char race_tgt[640], race_sym[640];
+    snprintf(race_tgt, sizeof(race_tgt), "%s/race_target.txt", ext_dir);
+    snprintf(race_sym, sizeof(race_sym), "%s/race_sym.admh", ext_dir);
+    FILE *tfp = fopen(race_tgt, "wb");
+    CHECK(tfp != NULL && fwrite("UNTOUCHED", 1u, 9u, tfp) == 9u && fclose(tfp) == 0, "p2vec: write race target");
+    CHECK(symlink(race_tgt, race_sym) == 0, "p2vec: create race symlink");
+    int epfd = open(ext_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(epfd >= 0 && adm_store_vec_export_commit(epfd, "race_sym.admh", (const uint8_t *)"NEWDATA", 7u) == ADM_OK,
+          "p2vec: atomic renameat replaces symlink entry without following");
+    if (epfd >= 0) close(epfd);
+    char tbuf[16] = {0};
+    tfp = fopen(race_tgt, "rb");
+    CHECK(tfp != NULL && fread(tbuf, 1u, 9u, tfp) == 9u && fclose(tfp) == 0 && memcmp(tbuf, "UNTOUCHED", 9u) == 0,
+          "p2vec: symlink target remained completely untouched");
+
+    snprintf(fifo_path, sizeof(fifo_path), "%s/test.fifo", ext_dir);
+    CHECK(mkfifo(fifo_path, 0600) == 0, "p2vec: create FIFO");
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, fifo_path, 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: FIFO rejected on import");
+
+    /* Nested <edition_dir>/nested relative path & symlinked parent into <edition_dir> rejected! */
+    snprintf(nested_dir, sizeof(nested_dir), "%s/nested", ed_dir);
+    CHECK(mkdir(nested_dir, 0700) == 0, "p2vec: mkdir nested inside edition dir");
+    char saved_cwd[1024];
+    CHECK(getcwd(saved_cwd, sizeof(saved_cwd)) != NULL && chdir(nested_dir) == 0, "p2vec: chdir into nested");
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, "rel.admh", 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: relative import inside <edition_dir>/nested rejected");
+    CHECK(adm_db_vec_export_file(db, 2, "rel_out.admh") == ADM_ERR_BAD_ARG,
+          "p2vec: relative export inside <edition_dir>/nested rejected");
+    CHECK(chdir(saved_cwd) == 0, "p2vec: restore cwd");
+    CHECK(rmdir(nested_dir) == 0, "p2vec: cleanup nested dir");
+
+    snprintf(sym_parent, sizeof(sym_parent), "%s/link_to_ed", tmpdir);
+    CHECK(symlink(ed_dir, sym_parent) == 0, "p2vec: create symlinked parent to edition dir");
+    snprintf(alt_path, sizeof(alt_path), "%s/x.admh", sym_parent);
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, alt_path, 4194304u, 1u, &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: symlinked parent pointing into <edition_dir> rejected on import");
+    CHECK(adm_db_vec_export_file(db, 2, alt_path) == ADM_ERR_BAD_ARG,
+          "p2vec: symlinked parent pointing into <edition_dir> rejected on export");
+
+    /* Linux 0111 (--x) search-only ancestor test (simulating Android /data/user/0): import & export MUST SUCCEED! */
+    char anc_dir[512], sub_dir[640], anc_exp[700];
+    snprintf(anc_dir, sizeof(anc_dir), "%s/anc_0111", tmpdir);
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sub", anc_dir);
+    snprintf(anc_exp, sizeof(anc_exp), "%s/ok.admh", sub_dir);
+    CHECK(mkdir(anc_dir, 0700) == 0 && mkdir(sub_dir, 0700) == 0, "p2vec: create 0111 ancestor dirs");
+    CHECK(chmod(anc_dir, 0111) == 0, "p2vec: chmod ancestor 0111 (search-only)");
+    CHECK(adm_db_vec_export_file(db, 2, anc_exp) == ADM_OK,
+          "p2vec: export beneath 0111 traverse-only ancestor SUCCEEDS");
+    CHECK(adm_db_vec_reopen_file(db, 6, 1, anc_exp, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
+                                 &live_c, &shard_c) == ADM_OK && live_c == 2 && shard_c == 1,
+          "p2vec: import beneath 0111 traverse-only ancestor SUCCEEDS");
+    CHECK(adm_db_vec_drop(db, 6) == ADM_OK, "p2vec: drop sid=6 after 0111 test");
+    CHECK(chmod(anc_dir, 0700) == 0, "p2vec: restore ancestor 0700");
+
+    /* Pinned edition (st_dev, st_ino) rejects managed path even when ed_fd < 0 on Linux! */
+    {
+        AdmStoreHandle *sh_h = adm_db_store_handle(db);
+        int saved_ed = sh_h->ed_fd;
+        sh_h->ed_fd = -1;
+        int tpfd = -1;
+        char tleaf[64];
+        snprintf(alt_path, sizeof(alt_path), "%s/manifest.0", ed_dir);
+        CHECK(adm_store_vec_split_and_check_parent(sh_h, alt_path, true, 3u, &tpfd, tleaf, sizeof(tleaf)) ==
+                  ADM_ERR_BAD_ARG,
+              "p2vec: ed_fd < 0 still rejects <edition_dir> via pinned (st_dev, st_ino) on Linux");
+        if (tpfd >= 0) close(tpfd);
+        sh_h->ed_fd = saved_ed;
+    }
+
+    /* Peak transient FD exhaustion test (23-FD budget: reserve_fds=20 with >= 4 open FDs -> ADM_ERR_CAPACITY_EXCEEDED). */
+    {
+        AdmStoreHandle *sh_h = adm_db_store_handle(db);
+        uint32_t cur_fds = adm_store_handle_open_fd_count(sh_h);
+        int tpfd = -1;
+        char tleaf[64];
+        CHECK(cur_fds >= 4u &&
+                  adm_store_vec_split_and_check_parent(sh_h, exp_path, true, 24u - cur_fds,
+                                                       &tpfd, tleaf, sizeof(tleaf)) == ADM_ERR_CAPACITY_EXCEEDED,
+              "p2vec: peak transient FD exhaustion returns ADM_ERR_CAPACITY_EXCEEDED");
+        if (tpfd >= 0) close(tpfd);
+    }
+
+    /* 5. Close DB, plant crash orphan inside vec_staging/, verify writable reopen sweeps ONLY vec_staging/! */
+    CHECK(adm_db_close(db) == ADM_OK, "p2vec: close writable db");
+    char stg_dir[900], orphan_file[960];
+    snprintf(stg_dir, sizeof(stg_dir), "%s/vec_staging", ed_dir);
+    (void)mkdir(stg_dir, 0700);
+    snprintf(orphan_file, sizeof(orphan_file), "%s/imp-999-9.admh", stg_dir);
+    FILE *ofp = fopen(orphan_file, "wb");
+    CHECK(ofp != NULL && fwrite("ORPHAN", 1u, 6u, ofp) == 6u && fclose(ofp) == 0, "p2vec: plant vec_staging orphan");
+
+    /* 6. Read-only open: COPY_ON_MUTABLE rejected, INPLACE_IMMUTABLE + OP-VECTOR-SEARCH + drop SUCCEED! */
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
+    AdmDbHandle *db_ro = NULL;
+    CHECK(adm_db_open(sh, "p2_vec_db", 0, &db_ro, &writable, &degraded) == ADM_OK && writable == 0,
+          "p2vec: open read-only db");
+    CHECK(adm_db_vec_reopen_file(db_ro, 7, 1, exp_path, 4194304u, ADM_VEC_IMPORT_COPY_ON_MUTABLE,
+                                 &live_c, &shard_c) == ADM_ERR_BAD_ARG,
+          "p2vec: COPY_ON_MUTABLE rejected on read-only handle");
+    CHECK(adm_db_vec_reopen_file(db_ro, 7, 1, exp_path, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
+                                 &live_c, &shard_c) == ADM_OK && live_c == 2 && shard_c == 1,
+          "p2vec: INPLACE_IMMUTABLE succeeds on read-only handle");
+    CHECK(vec_search_top1(db_ro, 7, 0.95, 0.05, resp, 262144u, &top1) && top1 == 10,
+          "p2vec: OP-VECTOR-SEARCH succeeds on read-only handle");
+    CHECK(adm_db_vec_drop(db_ro, 7) == ADM_OK, "p2vec: drop succeeds on read-only handle");
+    CHECK(adm_db_close(db_ro) == ADM_OK, "p2vec: close read-only db");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    /* 7. Writable reopen sweeps vec_staging/ orphan while preserving caller's ext_dir/imp-1-7.admh! */
+    AdmOpenOpts opts_nommap;
+    memset(&opts_nommap, 0, sizeof(opts_nommap));
+    opts_nommap.require_writable = 1;
+    opts_nommap.mmap_override = 2; /* Also test heap-attachment fallback (mmap_override=2)! */
+    AdmDbHandle *db_hm = NULL;
+    CHECK(adm_db_open_with_opts(sh, "p2_vec_db", &opts_nommap, &db_hm, &writable, &degraded) == ADM_OK,
+          "p2vec: open writable with mmap_override=2");
+    CHECK(stat(orphan_file, &st_keep) != 0 && errno == ENOENT,
+          "p2vec: writable open under exclusive flock swept vec_staging orphan");
+    CHECK(stat(exp_path, &st_keep) == 0,
+          "p2vec: caller file with matching basename imp-1-7.admh outside vec_staging NEVER swept");
+    CHECK(adm_db_vec_reopen_file(db_hm, 8, 1, exp_path, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
+                                 &live_c, &shard_c) == ADM_OK && live_c == 2 && shard_c == 1,
+          "p2vec: heap-attachment fallback (mmap_override=2) succeeds");
+    CHECK(adm_db_mapped_segment_count(db_hm) == 0u, "p2vec: mmap_override=2 holds 0 mapped segments");
+    CHECK(vec_search_top1(db_hm, 8, 0.05, 0.95, resp, 262144u, &top1) && top1 == 20,
+          "p2vec: search on heap-attachment fallback returns pk=20");
+    CHECK(adm_db_close(db_hm) == ADM_OK, "p2vec: close heap-fallback db");
+
+    CHECK(adm_db_destroy(sh, "p2_vec_db") == ADM_OK, "p2vec: destroy p2_vec_db (incl vec_staging)");
+    free(resp);
+    buf_free(&body);
+    buf_free(&msg);
+}
+
 int main(int argc, char **argv) {
     /* Optional mode: --expect-reject <container_dir> <db_name> */
     if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
@@ -2527,6 +2865,7 @@ int main(int argc, char **argv) {
         run_search_tests(sh, "search_e2e_db", keep_root);
     } else {
         run_full_tests(sh);
+        run_r2_p2_vector_host_tests(sh, root, tmpdir);
     }
 
     CHECK(adm_shell_destroy(sh) == ADM_OK, "adm_shell_destroy ok after all DBs closed");

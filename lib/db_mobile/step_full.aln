@@ -6,9 +6,12 @@
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_full
   (export
-    FullState make-fullstate fullstate-search fullstate-vectors fullstate-vec-tids fullstate-inc-seq
+    FullState make-fullstate fullstate-search fullstate-vectors fullstate-vec-tids
+    fullstate-inc-seq fullstate-owner-inc-id
     FullStepOut fullstepout-state fullstepout-resp fullstepout-poisoned
-    full-state-new full-step-msg full-step-raw full-step-raw-budget)
+    full-state-new full-state-with-search full-state-bind-inc
+    full-vec-reopen-ext full-vec-rebuild full-vec-drop full-vec-export-admh
+    full-step-msg full-step-raw full-step-raw-budget)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -18,17 +21,25 @@
   (import db_mobile.engine :as en)
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_core :as core)
   (import db_mobile.step_search :as sstep)
 
-  ;; Full-profile handle state: SearchState + per-struct-id VecSidecar + struct-id -> owning tid + row-incarnation counter.
+  ;; Maximum encoded vector snapshot bytes fitting inside inline ADMQ action 25 ADMR response (`4 MiB - 30 B`).
+  (def- ACTION25-MAX-BYTES () -> i64 4194274)
+
+  ;; Maximum u32 value representable in `ADMH v1` header `(tid, col_id)`.
+  (def- ADMH-MAX-U32 () -> i64 4294967295)
+
+  ;; Full-profile handle state: SearchState + per-struct-id VecSidecar + struct-id -> tid + inc-seq + owner-inc-id.
   (struct FullState
     (search sstep/SearchState)
     (vectors (map i64 vc/VecSidecar))
     (vec-tids (map i64 i64))
-    (inc-seq i64))
+    (inc-seq i64)
+    (owner-inc-id i64))
 
   ;; Output of executing one full-profile ADMQ step.
   (struct FullStepOut
@@ -38,7 +49,21 @@
 
   ;; Construct an uninitialized FullState (PROFILE-FULL).
   (def full-state-new ((decode-budget i64)) -> FullState
-    (make-fullstate (sstep/search-state-new (sc/PROFILE-FULL) decode-budget) (map) (map) 1))
+    (make-fullstate (sstep/search-state-new (sc/PROFILE-FULL) decode-budget) (map) (map) 1 0))
+
+  ;; Return a copy of FullState with its SearchState replaced while preserving vectors and owner-inc-id.
+  (def full-state-with-search ((st FullState) (ss1 sstep/SearchState)) -> FullState
+    (make-fullstate ss1 (fullstate-vectors st) (fullstate-vec-tids st)
+                    (fullstate-inc-seq st) (fullstate-owner-inc-id st)))
+
+  ;; Bind the host incarnation tag once on FullState (fails closed if already bound to a different non-zero tag).
+  (def full-state-bind-inc ((st FullState) (inc-id i64)) -> (res/Result FullState i64)
+    (let ((cur (fullstate-owner-inc-id st)))
+      (cond
+        ((fx<= inc-id 0) (res/Err -4))
+        ((and (fx> cur 0) (not (fx= cur inc-id))) (res/Err -1))
+        (t (res/Ok (make-fullstate (fullstate-search st) (fullstate-vectors st) (fullstate-vec-tids st)
+                                   (fullstate-inc-seq st) inc-id))))))
 
   ;; Build an error FullStepOut.
   (def- fail-out ((st FullState) (code i64) (msg str)) -> FullStepOut
@@ -110,46 +135,278 @@
            (hmv (if (fx= nh 0) (sc/mv-list-0) (pr/MvList (vec-hits-mv-loop hs 0 (vec-make nh (pr/MvNull)))))))
       (ok-out st (pr/MvList (vec hmv)))))
 
-  ;; Register a vector sidecar struct in core state and return updated FullStepOut with body.
-  (def- register-vec-sidecar ((st FullState) (sid i64) (tid i64) (vs vc/VecSidecar) (body pr/Mv)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0)))
-      (match (core/core-state-register-struct c (sg/make-structentry sid 1 (sg/STRUCT-KIND-VECTOR) t))
-        ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures"))
-        ((res/Ok c1)
-         (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (put (fullstate-vectors st) sid vs)
-                                 (put (fullstate-vec-tids st) sid tid) (fullstate-inc-seq st))
-                 body)))))
+  ;; True iff active-structs already contains a non-vector entry with matching `sid`.
+  (def- struct-id-non-vec-p ((xs (list sg/StructEntry)) (sid i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (sg/structentry-id (car xs)) sid)
+            (not (fx= (sg/structentry-kind (car xs)) (sg/STRUCT-KIND-VECTOR))))
+       t)
+      (t (struct-id-non-vec-p (cdr xs) sid))))
 
-  ;; Reopen an `ADMH` v1 snapshot into a registered `VecSidecar` (derives tid from header when omitted; rejects mismatch).
+  ;; Check peak `old + new <= max-bytes` when replacing an existing vector sidecar `sid`.
+  (def- peak-replace-ok-p ((vecs (map i64 vc/VecSidecar)) (sid i64) (vs1 vc/VecSidecar) (mb i64)) -> bool
+    (let ((new-b (vc/vec-sidecar-est-bytes vs1)))
+      (cond
+        ((or (fx< new-b 0) (fx> new-b mb)) nil)
+        ((not (has vecs sid)) t)
+        (t
+         (let* ((old-b (vc/vec-sidecar-est-bytes (get vecs sid)))
+                (peak (if (fx< old-b 0) -1 (cd/add-u60 old-b new-b))))
+           (and (fx>= peak 0) (fx<= peak mb)))))))
+
+  ;; Map `ADMH v1` metric code (`0=L2, 1=Cosine, 2=IP`) to `VecMetric`.
+  (def- vseg-code->metric ((c i64)) -> (? vc/VecMetric)
+    (cond ((fx= c 0) (vc/MetricL2)) ((fx= c 1) (vc/MetricCosine)) ((fx= c 2) (vc/MetricIP)) (t nil)))
+
+  ;; Register a vector sidecar struct in core state (skipping `active-structs` mutation when `ro` is true).
+  (def- register-vec-sidecar-opts ((st FullState) (sid i64) (tid i64) (vs vc/VecSidecar)
+                                   (ro bool) (body pr/Mv)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0)))
+      (if ro
+        (if (struct-id-non-vec-p (core/corestate-active-structs c) sid)
+          (fail-out st (sc/STATUS-BAD-REQUEST) "adms: struct id collision with non-vector structure")
+          (ok-out (make-fullstate ss0 (put (fullstate-vectors st) sid vs)
+                                  (put (fullstate-vec-tids st) sid tid)
+                                  (fullstate-inc-seq st) (fullstate-owner-inc-id st))
+                  body))
+        (match (core/core-state-register-struct c (sg/make-structentry sid 1 (sg/STRUCT-KIND-VECTOR) t))
+          ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures"))
+          ((res/Ok c1)
+           (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (put (fullstate-vectors st) sid vs)
+                                   (put (fullstate-vec-tids st) sid tid)
+                                   (fullstate-inc-seq st) (fullstate-owner-inc-id st))
+                   body))))))
+
+  ;; Register a vector sidecar struct on a writable handle and return updated FullStepOut with body.
+  (def- register-vec-sidecar ((st FullState) (sid i64) (tid i64) (vs vc/VecSidecar) (body pr/Mv)) -> FullStepOut
+    (register-vec-sidecar-opts st sid tid vs nil body))
+
+  ;; Export `vs0` as certified `ADMH v1` (or `ADMV` fallback when `allow-admv` is true and single-shard ADMH is ineligible),
+  ;; enforcing `max-bytes` (`ProtoTooLarge` = status 1 if exceeded) and failing closed on corrupt mapped rows/CSR.
+  (def- export-vec-sidecar ((vs0 vc/VecSidecar) (tid i64) (sid i64) (max-bytes i64) (allow-admv bool))
+      -> (res/Result str i64)
+    (let* ((shs0 (vc/vec-sidecar-shards vs0))
+           (dlive (vc/vec-sidecar-delta-count vs0))
+           (nlive (vc/vec-sidecar-live-count vs0))
+           (dim (vc/vec-sidecar-dim vs0))
+           (metric (vc/vec-sidecar-metric vs0))
+           (id-u32 (and (fx>= tid 0) (fx<= tid (ADMH-MAX-U32)) (fx>= sid 0) (fx<= sid (ADMH-MAX-U32))))
+           (is-single (and (fx= (len shs0) 1) (fx= dlive 0)))
+           (sh0 (if is-single (car shs0) nil)))
+      (cond
+        ((and (not allow-admv) (not id-u32))
+         (res/Err (sc/STATUS-BAD-REQUEST)))
+        ;; Clean single ShardMapped: certify full CSR + all rows, check cap, passthrough or rewrite (tid, col_id) + CRC.
+        ((and id-u32 is-single (not (null sh0)) (vc/vec-shard-mapped-p sh0) (fx= (vc/vec-shard-ov-count sh0) 0))
+         (let ((vw0 (vc/vec-shard-view sh0)))
+           (if (null vw0)
+             (res/Err (sc/status-from-vec (vc/vec-err-code (vc/VecBadSegment))))
+             (match (vsv/vseg-certify-all vw0)
+               ((res/Err _) (res/Err (sc/status-from-vec (vc/vec-err-code (vc/VecBadSegment)))))
+               ((res/Ok vw-cert)
+                (if (fx> (ext-bytes-len (vsv/vectorsegview-raw vw-cert)) max-bytes)
+                  (res/Err (sc/status-from-proto (pr/ProtoTooLarge)))
+                  (res/Ok (vsv/vseg-rewrite-ids vw-cert tid sid))))))))
+        ;; Clean single ShardHeap: encode ADMH v1 directly.
+        ((and id-u32 is-single (not (null sh0)) (not (vc/vec-shard-mapped-p sh0)))
+         (match (vseg/admv-encode-shard tid sid metric dim sh0 (vc/vec-sidecar-tokens vs0))
+           ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+           ((res/Ok b)
+            (if (fx> (len b) max-bytes) (res/Err (sc/status-from-proto (pr/ProtoTooLarge))) (res/Ok b)))))
+        ;; Native ADMH-only export (up to 64 MiB): collect all live validated entries and encode canonical ADMH v1.
+        ((not allow-admv)
+         (match (vc/vec-sidecar-collect-live-checked vs0)
+           ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+           ((res/Ok ents)
+            (match (vseg/admv-encode-canon-entries tid sid metric dim ents)
+              ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+              ((res/Ok b)
+               (if (fx> (len b) max-bytes) (res/Err (sc/status-from-proto (pr/ProtoTooLarge))) (res/Ok b)))))))
+        ;; Legacy action 25 with eligible single-shard ADMH v1 live count.
+        ((and id-u32 (fx> nlive 0) (fx<= nlive (vc/vec-shard-cap-for-dim dim)))
+         (match (vc/vec-sidecar-collect-live-checked vs0)
+           ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+           ((res/Ok ents)
+            (match (vseg/admv-encode-canon-entries tid sid metric dim ents)
+              ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+              ((res/Ok b)
+               (if (fx> (len b) max-bytes) (res/Err (sc/status-from-proto (pr/ProtoTooLarge))) (res/Ok b)))))))
+        ;; Legacy action 25 ADMV fallback (`sid/tid > UINT32_MAX`, `nlive == 0`, or `nlive > vec-shard-cap-for-dim`).
+        (t
+         (match (vc/vec-seg-encode-checked vs0)
+           ((res/Err ve) (res/Err (sc/status-from-vec (vc/vec-err-code ve))))
+           ((res/Ok b)
+            (if (fx> (len b) max-bytes) (res/Err (sc/status-from-proto (pr/ProtoTooLarge))) (res/Ok b))))))))
+
+  ;; Reopen an `ADMH` v1 snapshot via legacy ADMQ action 26: pinned to full certification (`certify-lanes = true`
+  ;; + full CSR), preserves `[0, 0]` zero-shard empty snapshot, charges full heap backing + peak `old + new`.
   (def- reopen-vec-admh ((st FullState) (sid i64) (has-tid bool) (req-tid i64) (mb i64) (raw str)) -> FullStepOut
-    (match (vseg/admv-peek-header raw)
-      ((res/Err ve) (vec-err-out st ve))
-      ((res/Ok hdr)
-       (let* ((htid (vseg/admvheader-tid hdr))
-              (tid (if has-tid req-tid htid)))
-         (cond
-           ((or (fx< tid 1) (and has-tid (not (fx= req-tid htid))))
-            (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header"))
-           ((fx= (vseg/admvheader-n-nodes hdr) 0)
-            (match (vseg/admv-decode raw)
-              ((res/Err ve) (vec-err-out st ve))
-              ((res/Ok _)
-               (match (vc/vec-sidecar-new (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr) mb)
-                 ((res/Err ve) (vec-err-out st ve))
-                 ((res/Ok vs1)
-                  (register-vec-sidecar st sid tid vs1
-                                        (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0)))))))))
-           (t
-            (match (vseg/admv-decode-to-shard raw 1)
-              ((res/Err ve) (vec-err-out st ve))
-              ((res/Ok pr)
-               (match (vc/vec-sidecar-from-shards (vseg/admvheader-metric hdr) (vseg/admvheader-dim hdr)
-                                                  mb (list (car pr)) (cdr pr))
-                 ((res/Err ve) (vec-err-out st ve))
-                 ((res/Ok vs1)
-                  (register-vec-sidecar st sid tid vs1
-                                        (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
-                                                      (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))))
+    (let ((eb (ext-bytes-from-str raw)))
+      (match (vsv/admh-open-view-ext eb nil t "")
+        ((res/Err _) (vec-err-out st (vc/VecBadSegment)))
+        ((res/Ok vw)
+         (let* ((hdr (vsv/vectorsegview-hdr vw))
+                (htid (vsegheader-tid-safe hdr))
+                (tid (if has-tid req-tid htid)))
+           (cond
+             ((or (fx< tid 1) (and has-tid (not (fx= req-tid htid))))
+              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header"))
+             ((fx= (vsv/vsegheader-n-nodes hdr) 0)
+              (let ((m0 (vseg-code->metric (vsv/vsegheader-metric-code hdr))))
+                (if (null m0)
+                  (vec-err-out st (vc/VecBadSegment))
+                  (match (vc/vec-sidecar-new m0 (vsv/vsegheader-dim hdr) mb)
+                    ((res/Err ve) (vec-err-out st ve))
+                    ((res/Ok vs1)
+                     (if (not (peak-replace-ok-p (fullstate-vectors st) sid vs1 mb))
+                       (vec-err-out st (vc/VecCapacityExceeded))
+                       (register-vec-sidecar st sid tid vs1
+                                             (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0))))))))))
+             (t
+              (match (vc/vec-sidecar-from-mapped-view vw mb)
+                ((res/Err ve) (vec-err-out st ve))
+                ((res/Ok vs1)
+                 (if (not (peak-replace-ok-p (fullstate-vectors st) sid vs1 mb))
+                   (vec-err-out st (vc/VecCapacityExceeded))
+                   (register-vec-sidecar st sid tid vs1
+                                         (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                                       (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))))
+
+  ;; Extract `tid` from `VsegHeader`.
+  (def- vsegheader-tid-safe ((hdr vsv/VsegHeader)) -> i64 (vsv/vsegheader-tid hdr))
+
+  ;; Native R1 vector reopen entrypoint (`adm_vec_reopen_ext_r1` / `adm_vec_reopen_heap_r1`):
+  ;; supports read-only handles (ephemeral session sidecar skipping `active-structs` mutation), checks peak
+  ;; `old + new <= mb`, and returns `[live_count, shard_count, retired_import_id_or_empty]`.
+  (def full-vec-reopen-ext ((st FullState) (sid i64) (req-tid i64) (mb i64) (certify-lanes bool)
+                            (imp-id str) (eb ext-bytes) (host-mapped bool)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st))
+           (c (sstep/searchstate-core ss0))
+           (eng (core/corestate-eng c))
+           (vecs (fullstate-vectors st)))
+      (cond
+        ((fx= (core/corestate-phase c) (core/PHASE-POISONED))
+         (fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((ss/r2extstate-ckpt-active (core/corestate-r2 c))
+         (fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
+        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+         (fail-out st (sc/STATUS-NOT-OPEN) "adms: vector reopen requires ready handle"))
+        ((or (fx< sid 1) (fx< req-tid 0) (fx<= mb 0))
+         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
+        ((and (not (en/engine-read-only eng)) (not (core/core-state-quiescent-p c)))
+         (fail-out st (sc/status-from-eng (en/EngInvalidState))
+                   "adms: vec-reopen requires quiescent writable handle"))
+        ((struct-id-non-vec-p (core/corestate-active-structs c) sid)
+         (fail-out st (sc/status-from-eng (en/EngInvalidState))
+                   "adms: struct id collision with non-vector structure"))
+        (t
+         (match (vsv/admh-open-view-ext eb host-mapped certify-lanes imp-id)
+           ((res/Err _) (vec-err-out st (vc/VecBadSegment)))
+           ((res/Ok vw)
+            (let* ((hdr (vsv/vectorsegview-hdr vw))
+                   (htid (vsv/vsegheader-tid hdr))
+                   (has-tid (fx> req-tid 0))
+                   (tid (if has-tid req-tid htid))
+                   (ro (en/engine-read-only eng))
+                   (old-ret (if (has vecs sid) (or (vc/vec-sidecar-mapped-import-id (get vecs sid)) "") "")))
+              (if (or (fx< tid 1) (and has-tid (not (fx= req-tid htid))))
+                (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header")
+                (match (vc/vec-sidecar-from-mapped-view vw mb)
+                  ((res/Err ve) (vec-err-out st ve))
+                  ((res/Ok vs1)
+                   (if (not (peak-replace-ok-p vecs sid vs1 mb))
+                     (vec-err-out st (vc/VecCapacityExceeded))
+                     (register-vec-sidecar-opts st sid tid vs1 ro
+                                                (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                                              (pr/MvInt (vc/vec-sidecar-shard-count vs1))
+                                                              (pr/MvStr old-ret)))))))))))))))
+
+  ;; Native R1 vector rebuild entrypoint (`adm_vec_rebuild_r1`): materializes `ShardMapped` or runs bounded heap
+  ;; rebuild, returning `[shard_count, live_count, retired_import_id_or_empty]`.
+  (def full-vec-rebuild ((st FullState) (sid i64)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st))
+           (c (sstep/searchstate-core ss0))
+           (eng (core/corestate-eng c))
+           (vecs (fullstate-vectors st)))
+      (cond
+        ((fx= (core/corestate-phase c) (core/PHASE-POISONED))
+         (fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((ss/r2extstate-ckpt-active (core/corestate-r2 c))
+         (fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
+        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+         (fail-out st (sc/STATUS-NOT-OPEN) "adms: vector rebuild requires ready handle"))
+        ((en/engine-read-only eng)
+         (fail-out st (sc/status-from-eng (en/EngReadOnly)) "adms: vector rebuild forbidden on read-only handle"))
+        ((not (has vecs sid))
+         (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable"))
+        (t
+         (match (vc/vec-rebuild-shards-checked (get vecs sid) t)
+           ((res/Err ve) (vec-err-out st ve))
+           ((res/Ok pr)
+            (let* ((vs1 (car pr))
+                   (ret (or (cdr pr) ""))
+                   (c1 (core/core-state-invalidate-struct c sid))
+                   (ss1 (sstep/search-state-with-core ss0 c1)))
+              (ok-out (make-fullstate ss1 (put vecs sid vs1) (fullstate-vec-tids st)
+                                      (fullstate-inc-seq st) (fullstate-owner-inc-id st))
+                      (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-shard-count vs1))
+                                    (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                    (pr/MvStr ret)))))))))))
+
+  ;; Native R1 vector drop entrypoint (`adm_vec_drop_r1`): drops sidecar (skipping `active-structs` on read-only
+  ;; handles) and returns `[t, retired_import_id_or_empty]`.
+  (def full-vec-drop ((st FullState) (sid i64)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st))
+           (c (sstep/searchstate-core ss0))
+           (eng (core/corestate-eng c))
+           (vecs (fullstate-vectors st))
+           (vtids (fullstate-vec-tids st)))
+      (cond
+        ((fx= (core/corestate-phase c) (core/PHASE-POISONED))
+         (fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((ss/r2extstate-ckpt-active (core/corestate-r2 c))
+         (fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
+        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+         (fail-out st (sc/STATUS-NOT-OPEN) "adms: vector drop requires ready handle"))
+        ((fx< sid 1)
+         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-drop sid"))
+        ((and (not (en/engine-read-only eng)) (not (core/core-state-quiescent-p c)))
+         (fail-out st (sc/status-from-eng (en/EngInvalidState))
+                   "adms: vec-drop requires quiescent writable handle"))
+        (t
+         (let* ((ret (if (has vecs sid) (or (vc/vec-sidecar-mapped-import-id (get vecs sid)) "") ""))
+                (ss1 (if (en/engine-read-only eng)
+                       ss0
+                       (sstep/search-state-with-core ss0 (core/core-state-drop-struct c (sg/STRUCT-KIND-VECTOR) sid)))))
+           (ok-out (make-fullstate ss1 (del vecs sid) (del vtids sid)
+                                   (fullstate-inc-seq st) (fullstate-owner-inc-id st))
+                   (pr/MvList (vec (pr/MvBool t) (pr/MvStr ret)))))))))
+
+  ;; Native R1 vector file export entrypoint (`adm_vec_export_r1`): emits certified `ADMH v1`-only bytes up to 64 MiB.
+  ;; Returns raw `ADMH v1` bytes or negative ABI error code (`-1` bad arg, `-8` busy, `-10` not found, `-11` not open, `-13` too large, `-14` corrupt).
+  (def full-vec-export-admh ((st FullState) (sid i64)) -> (res/Result str i64)
+    (let* ((c (sstep/searchstate-core (fullstate-search st)))
+           (eng (core/corestate-eng c))
+           (vecs (fullstate-vectors st))
+           (vtids (fullstate-vec-tids st)))
+      (cond
+        ((fx= (core/corestate-phase c) (core/PHASE-POISONED)) (res/Err -7))
+        ((ss/r2extstate-ckpt-active (core/corestate-r2 c)) (res/Err -8))
+        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng)) (res/Err -11))
+        ((or (fx< sid 1) (fx> sid (ADMH-MAX-U32))) (res/Err -1))
+        ((not (has vecs sid)) (res/Err -10))
+        (t
+         (let ((tid (get-or vtids sid 1)))
+           (if (or (fx< tid 1) (fx> tid (ADMH-MAX-U32)))
+             (res/Err -1)
+             (match (export-vec-sidecar (get vecs sid) tid sid (vsv/ADM-ADMH-MAX-FILE-BYTES) nil)
+               ((res/Ok raw) (res/Ok raw))
+               ((res/Err st-code)
+                (cond
+                  ((fx= st-code (sc/status-from-proto (pr/ProtoTooLarge))) (res/Err -13))
+                  ((fx= st-code (sc/STATUS-BAD-REQUEST)) (res/Err -1))
+                  (t (res/Err -14)))))))))))
 
   ;; Handle vector OP-MAINTAIN actions 20..27 (requires READY & writable handle):
   ;; 20=register [20, sid, metric, dim, max-bytes, tid?]; 21=put [21, sid, pk, [f64...], tok-a, tok-b];
@@ -206,7 +463,8 @@
                              (match (vc/vec-put (get vecs sid) pk vraw (vc/make-vectoken iseq 0))
                                ((res/Err ve) (vec-err-out st ve))
                                ((res/Ok vs1)
-                                (ok-out (make-fullstate ss0 (put vecs sid vs1) vtids (fx+ iseq 1))
+                                (ok-out (make-fullstate ss0 (put vecs sid vs1) vtids (fx+ iseq 1)
+                                                        (fullstate-owner-inc-id st))
                                         (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
                                                       (pr/MvBool (vc/vec-sidecar-needs-promote-p vs1)))))))))))))))))))
         ((and (fx= act 22) (fx= (vec-len xs) 3))
@@ -214,46 +472,41 @@
            (if (or (null sid) (null pk) (not (has vecs sid)))
              (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable")
              (let ((vs1 (vc/vec-delete (get vecs sid) pk)))
-               (ok-out (make-fullstate ss0 (put vecs sid vs1) vtids (fullstate-inc-seq st))
+               (ok-out (make-fullstate ss0 (put vecs sid vs1) vtids (fullstate-inc-seq st)
+                                       (fullstate-owner-inc-id st))
                        (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1)))))))))
-        ((and (or (fx= act 23) (fx= act 24)) (fx= (vec-len xs) 2))
+        ((and (fx= act 23) (fx= (vec-len xs) 2))
          (let ((sid (sc/mv-as-int (vec-ref xs 1))))
            (if (or (null sid) (not (has vecs sid)))
              (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable")
-             (let* ((vs0 (get vecs sid))
-                    (vs1 (if (fx= act 23) (vc/vec-promote-delta vs0) (vc/vec-rebuild-shards vs0)))
+             (let* ((vs1 (vc/vec-promote-delta (get vecs sid)))
                     (c1 (core/core-state-invalidate-struct c sid))
                     (ss1 (sstep/search-state-with-core ss0 c1)))
-               (ok-out (make-fullstate ss1 (put vecs sid vs1) vtids (fullstate-inc-seq st))
+               (ok-out (make-fullstate ss1 (put vecs sid vs1) vtids (fullstate-inc-seq st)
+                                       (fullstate-owner-inc-id st))
                        (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-shard-count vs1))
                                      (pr/MvInt (vc/vec-sidecar-live-count vs1)))))))))
+        ((and (fx= act 24) (fx= (vec-len xs) 2))
+         (let ((sid (sc/mv-as-int (vec-ref xs 1))))
+           (if (or (null sid) (not (has vecs sid)))
+             (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable")
+             (match (vc/vec-rebuild-shards-checked (get vecs sid) nil)
+               ((res/Err ve) (vec-err-out st ve))
+               ((res/Ok pr)
+                (let* ((vs1 (car pr))
+                       (c1 (core/core-state-invalidate-struct c sid))
+                       (ss1 (sstep/search-state-with-core ss0 c1)))
+                  (ok-out (make-fullstate ss1 (put vecs sid vs1) vtids (fullstate-inc-seq st)
+                                          (fullstate-owner-inc-id st))
+                          (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-shard-count vs1))
+                                        (pr/MvInt (vc/vec-sidecar-live-count vs1)))))))))))
         ((and (fx= act 25) (fx= (vec-len xs) 2))
          (let ((sid (sc/mv-as-int (vec-ref xs 1))))
            (if (or (null sid) (not (has vecs sid)))
              (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable")
-             (let* ((vs0 (get vecs sid))
-                    (tid (get-or vtids sid 1))
-                    (shs0 (vc/vec-sidecar-shards vs0))
-                    (id-u32 (and (fx<= tid 4294967295) (fx<= sid 4294967295)))
-                    (can-admh (and id-u32 (fx= (len shs0) 1) (fx= (vc/vec-sidecar-delta-count vs0) 0)))
-                    (raw (if can-admh
-                           (match (vseg/admv-encode-shard tid sid (vc/vec-sidecar-metric vs0) (vc/vec-sidecar-dim vs0)
-                                                          (car shs0) (vc/vec-sidecar-tokens vs0))
-                             ((res/Ok b) b)
-                             ((res/Err _) (vc/vec-seg-encode vs0)))
-                           (let ((vs1 (if (and id-u32 (fx> (vc/vec-sidecar-live-count vs0) 0)
-                                               (fx<= (vc/vec-sidecar-live-count vs0)
-                                                     (vc/vec-shard-cap-for-dim (vc/vec-sidecar-dim vs0))))
-                                        (vc/vec-rebuild-shards vs0)
-                                        vs0)))
-                             (if (and id-u32 (fx= (len (vc/vec-sidecar-shards vs1)) 1)
-                                      (fx= (vc/vec-sidecar-delta-count vs1) 0))
-                               (match (vseg/admv-encode-shard tid sid (vc/vec-sidecar-metric vs1) (vc/vec-sidecar-dim vs1)
-                                                              (car (vc/vec-sidecar-shards vs1)) (vc/vec-sidecar-tokens vs1))
-                                 ((res/Ok b) b)
-                                 ((res/Err _) (vc/vec-seg-encode vs0)))
-                               (vc/vec-seg-encode vs0))))))
-               (ok-out st (pr/MvList (vec (pr/MvBytes raw))))))))
+             (match (export-vec-sidecar (get vecs sid) (get-or vtids sid 1) sid (ACTION25-MAX-BYTES) t)
+               ((res/Err st-code) (fail-out st st-code "adms: vector snapshot export failed or exceeds 4 MiB wire cap"))
+               ((res/Ok raw) (ok-out st (pr/MvList (vec (pr/MvBytes raw)))))))))
         ((and (fx= act 26) (or (fx= (vec-len xs) 4) (fx= (vec-len xs) 5)))
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState))
@@ -276,9 +529,11 @@
                      (match (vc/vec-sidecar-from-entries m0 dim mb ents)
                        ((res/Err ve) (vec-err-out st ve))
                        ((res/Ok vs1)
-                        (register-vec-sidecar st sid tid vs1
-                                              (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
-                                                            (pr/MvInt (vc/vec-sidecar-shard-count vs1)))))))))))))))
+                        (if (not (peak-replace-ok-p vecs sid vs1 mb))
+                          (vec-err-out st (vc/VecCapacityExceeded))
+                          (register-vec-sidecar st sid tid vs1
+                                                (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
+                                                              (pr/MvInt (vc/vec-sidecar-shard-count vs1))))))))))))))))
         ((and (fx= act 27) (fx= (vec-len xs) 2))
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState))
@@ -288,7 +543,7 @@
                (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-drop sid")
                (let ((c1 (core/core-state-drop-struct c (sg/STRUCT-KIND-VECTOR) sid)))
                  (ok-out (make-fullstate (sstep/search-state-with-core ss0 c1) (del vecs sid) (del vtids sid)
-                                         (fullstate-inc-seq st))
+                                         (fullstate-inc-seq st) (fullstate-owner-inc-id st))
                          (pr/MvList (vec (pr/MvBool t)))))))))
         (t (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vector maintain action")))))
 
@@ -297,7 +552,7 @@
     (if (null hs) (reverse acc) (extract-vec-pks (cdr hs) (cons (vc/vechit-pk (car hs)) acc))))
 
   ;; OP-VECTOR-SEARCH body: [sid, query-f64-list, k, ef-search, exact, allowed-pks-or-null, bm25-pks-or-null, rrf-k].
-  ;; Returns STATUS-INDEX-UNAVAILABLE on read-only handles (section 6.8/8.4: shards are not rebuilt on read-only opens).
+  ;; Permitted on read-only handles when an ephemeral session vector sidecar has been attached (Addendum section 2.5).
   (def- handle-vector-search ((st FullState) (body pr/Mv)) -> FullStepOut
     (let* ((c (sstep/searchstate-core (fullstate-search st)))
            (eng (core/corestate-eng c))
@@ -305,8 +560,6 @@
       (cond
         ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
          (fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready"))
-        ((en/engine-read-only eng)
-         (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector search unavailable on read-only handle"))
         (t
          (let ((xs (sc/mv-as-list body)))
            (if (or (null xs) (not (fx= (vec-len xs) 8)))
@@ -348,7 +601,8 @@
            (vecs1 (if (null drops)
                     (fullstate-vectors st)
                     (sync-dropped-vecs drops (fullstate-vec-tids st) (fullstate-vectors st)))))
-      (make-fullstepout (make-fullstate ss1 vecs1 (fullstate-vec-tids st) (fullstate-inc-seq st))
+      (make-fullstepout (make-fullstate ss1 vecs1 (fullstate-vec-tids st) (fullstate-inc-seq st)
+                                        (fullstate-owner-inc-id st))
                         (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
 
   ;; Execute one decoded ADMQ Msg under FullState (clears stale publish metadata before non-core ops!).
@@ -356,7 +610,8 @@
     (let* ((ss0 (fullstate-search st0))
            (c (core/core-state-clear-step-meta (sstep/searchstate-core ss0)))
            (st (make-fullstate (sstep/search-state-with-core ss0 c) (fullstate-vectors st0)
-                               (fullstate-vec-tids st0) (fullstate-inc-seq st0)))
+                               (fullstate-vec-tids st0) (fullstate-inc-seq st0)
+                               (fullstate-owner-inc-id st0)))
            (op (pr/msg-code msg)) (body (pr/msg-body msg)))
       (cond
         ((and (fx= (core/corestate-phase c) (core/PHASE-POISONED))

@@ -10,6 +10,7 @@
 #include "adm_core.h"
 #include "adm_apple_hooks.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -34,6 +35,33 @@ extern int64_t adm_range_r1(int64_t h, int64_t tid, int64_t lo, int64_t hi, int6
 extern int64_t adm_load_ext_r1(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
 extern int64_t adm_ckpt_attach_ext_r1(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
 extern int64_t adm_close_r1(int64_t h);
+__attribute__((weak)) int64_t adm_vec_bind_incarnation_r1(int64_t h, int64_t inc_id) {
+    (void)h; (void)inc_id;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
+__attribute__((weak)) int64_t adm_vec_reopen_ext_r1(int64_t h, const void *meta_ptr, int64_t meta_len,
+                                                    int64_t slot_tok, void *dst_ptr, int64_t cap) {
+    (void)h; (void)meta_ptr; (void)meta_len; (void)slot_tok; (void)dst_ptr; (void)cap;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
+__attribute__((weak)) int64_t adm_vec_reopen_heap_r1(int64_t h, const void *meta_ptr, int64_t meta_len,
+                                                     const void *raw_ptr, int64_t raw_len,
+                                                     void *dst_ptr, int64_t cap) {
+    (void)h; (void)meta_ptr; (void)meta_len; (void)raw_ptr; (void)raw_len; (void)dst_ptr; (void)cap;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
+__attribute__((weak)) int64_t adm_vec_rebuild_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
+    (void)h; (void)sid; (void)dst_ptr; (void)cap;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
+__attribute__((weak)) int64_t adm_vec_drop_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
+    (void)h; (void)sid; (void)dst_ptr; (void)cap;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
+__attribute__((weak)) int64_t adm_vec_export_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
+    (void)h; (void)sid; (void)dst_ptr; (void)cap;
+    return ADM_ABI_ERR_BAD_HANDLE;
+}
 extern int32_t alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);
 extern int32_t alien_ext_bytes_va_release(uint64_t res_id);
 extern int32_t alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);
@@ -210,15 +238,25 @@ struct AdmDbHandle {
 
     /* R2 POSIX mmap ext-bytes host state (active only in R1 direct mode when mmap_enabled). */
     bool mmap_active;
+    int32_t mmap_override;
     uint64_t db_incarnation_tag;
+    uint64_t vec_import_seq;
     struct {
-        char name[64];
+        uint8_t map_kind; /* 0 = manifest seg, 1 = vec import copy, 2 = vec import external */
+        char name[96];
+        char stage_name[96];
+        int64_t sid;
+        size_t byte_len;
         int64_t slot_tok;
     } mapped_segs[ADM_MAX_SEG_META];
     _Atomic uint32_t mapped_seg_count;
     _Atomic bool ckpt_cancel_req;
     _Atomic uint32_t ckpt_phase; /* 0 = idle, 1 = cancellable, 2 = publishing */
 };
+
+#define ADM_MAP_KIND_MANIFEST_SEG        0u
+#define ADM_MAP_KIND_VEC_IMPORT_COPY     1u
+#define ADM_MAP_KIND_VEC_IMPORT_EXTERNAL 2u
 
 typedef int64_t (*AdmExtCallFn)(AdmShell *sh, void *arg);
 
@@ -248,6 +286,12 @@ struct AdmShell {
     int64_t (*r1_range_pk)(int64_t h, int64_t tid, int64_t lo, int64_t hi, int64_t lim, void *dst_ptr, int64_t cap);
     int64_t (*r1_load_ext)(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
     int64_t (*r1_ckpt_attach_ext)(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
+    int64_t (*r1_vec_bind_inc)(int64_t h, int64_t inc_id);
+    int64_t (*r1_vec_reopen_ext)(int64_t h, const void *meta_ptr, int64_t meta_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
+    int64_t (*r1_vec_reopen_heap)(int64_t h, const void *meta_ptr, int64_t meta_len, const void *raw_ptr, int64_t raw_len, void *dst_ptr, int64_t cap);
+    int64_t (*r1_vec_rebuild)(int64_t h, int64_t sid, void *dst_ptr, int64_t cap);
+    int64_t (*r1_vec_drop)(int64_t h, int64_t sid, void *dst_ptr, int64_t cap);
+    int64_t (*r1_vec_export)(int64_t h, int64_t sid, void *dst_ptr, int64_t cap);
     int64_t (*r1_close)(int64_t h);
     AdmExtCallFn q_ext_fn;
     void *q_ext_arg;
@@ -566,6 +610,21 @@ static int32_t map_admr_status(uint32_t status) {
     }
     if (status == ADM_ADMR_STATUS_BUSY) {
         return ADM_ERR_BUSY;
+    }
+    if (status == 1u || status == 705u) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    if (status == 110u) {
+        return ADM_ERR_QUOTA_FULL;
+    }
+    if (status == 103u || status == 106u || (status >= 701u && status <= 704u)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (status == 706u) {
+        return ADM_ERR_CORRUPT;
+    }
+    if (status == 908u) {
+        return ADM_ERR_NOT_FOUND;
     }
     return ADM_ERR_CORRUPT;
 }
@@ -1033,12 +1092,37 @@ static int64_t ext_cb_unpin_and_revoke(AdmShell *sh, void *varg) {
 #endif
 }
 
+typedef struct ExtVecBindArg {
+    int64_t engine_handle;
+    int64_t inc_id;
+} ExtVecBindArg;
+
+static int64_t ext_cb_vec_bind_inc(AdmShell *sh, void *varg) {
+    ExtVecBindArg *a = (ExtVecBindArg *)varg;
+    if (sh == NULL || sh->r1_vec_bind_inc == NULL) {
+        return ADM_ABI_ERR_BAD_HANDLE;
+    }
+    return sh->r1_vec_bind_inc(a->engine_handle, a->inc_id);
+}
+
 /* Force-revoke all host mappings belonging to db->db_incarnation_tag BEFORE releasing flock.
  * Always dispatches regardless of mapped_seg_count (genesis/pending mappings); quarantines edition if revoke
  * cannot run (e.g. dead worker during trap drain) or returns an error (Opus H8, H9; Sol #2, #3). */
 static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
     if (db == NULL || db->shell == NULL || !db->shell->use_r1_direct || db->db_incarnation_tag == 0u) {
         return ADM_OK;
+    }
+    char staged_to_unlink[ADM_MAX_SEG_META][96];
+    uint32_t staged_cnt = 0u;
+    uint32_t cur_n = atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed);
+    if (cur_n > ADM_MAX_SEG_META) cur_n = ADM_MAX_SEG_META;
+    for (uint32_t i = 0u; i < cur_n; i++) {
+        if (db->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY &&
+            db->mapped_segs[i].stage_name[0] != '\0' && staged_cnt < ADM_MAX_SEG_META) {
+            snprintf(staged_to_unlink[staged_cnt], sizeof(staged_to_unlink[staged_cnt]),
+                     "%s", db->mapped_segs[i].stage_name);
+            staged_cnt++;
+        }
     }
     ExtForceRevokeArg arg;
     arg.tag = db->db_incarnation_tag;
@@ -1050,6 +1134,10 @@ static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
         unmap_quarantine_mark(db->store_h.enc_name, db->store_h.ed_id);
         adm_store_mark_unmap_quarantine(&db->shell->store, db->store_h.enc_name, db->store_h.ed_id);
         return ADM_ERR_UNMAP_FAILED;
+    }
+    /* Strict may_unlink separation: unlink ONLY engine-owned vec_staging/ copies AFTER confirmed revoke == 0. */
+    for (uint32_t i = 0u; i < staged_cnt; i++) {
+        adm_store_vec_unlink_staged(&db->store_h, staged_to_unlink[i]);
     }
     return ADM_OK;
 }
@@ -1162,21 +1250,36 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
 #endif
 }
 
-/* Record a mapped segment token on db->mapped_segs; fails closed (returns false) if 448-entry cap is full (Opus L20). */
-static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot_tok) {
+/* Record a mapped segment or standalone vector import token on db->mapped_segs; fails closed if 448-entry cap is full. */
+static bool db_record_mapped_entry(AdmDbHandle *db, uint8_t map_kind, const char *name,
+                                   const char *stage_name, int64_t sid, size_t byte_len, int64_t slot_tok) {
     uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
     if (db == NULL || name == NULL || slot_tok <= 0 || cur_n >= ADM_MAX_SEG_META) {
         return false;
     }
     uint32_t idx = cur_n;
-    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
+    db->mapped_segs[idx].map_kind = map_kind;
     snprintf(db->mapped_segs[idx].name, sizeof(db->mapped_segs[idx].name), "%s", name);
+    if (stage_name != NULL && stage_name[0] != '\0') {
+        snprintf(db->mapped_segs[idx].stage_name, sizeof(db->mapped_segs[idx].stage_name), "%s", stage_name);
+    } else {
+        db->mapped_segs[idx].stage_name[0] = '\0';
+    }
+    db->mapped_segs[idx].sid = sid;
+    db->mapped_segs[idx].byte_len = byte_len;
     db->mapped_segs[idx].slot_tok = slot_tok;
+    atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     return true;
 }
 
-/* Revoke and remove one mapped segment by name BEFORE unlinkat (S6 invariant).
- * Requires cst == ADM_OK && rrc == 0 before removing entry or permitting unlink (Opus M10; Sol #3). */
+static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot_tok) {
+    return db_record_mapped_entry(db, ADM_MAP_KIND_MANIFEST_SEG, name, NULL, 0, 0u, slot_tok);
+}
+
+/* Revoke and remove one mapped segment or vector import by name BEFORE unlinkat (S6 invariant).
+ * Requires cst == ADM_OK && rrc == 0 before removing entry or permitting unlink (Opus M10; Sol #3).
+ * For VEC_IMPORT_COPY, unlinks the private vec_staging/ copy ONLY after confirmed revoke == 0;
+ * for VEC_IMPORT_EXTERNAL, may_unlink is ALWAYS false. */
 static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
     uint32_t cur_n = (db != NULL) ? atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) : 0u;
     if (db == NULL || name == NULL || cur_n == 0u) {
@@ -1184,6 +1287,9 @@ static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
     }
     for (uint32_t i = 0u; i < cur_n; i++) {
         if (strcmp(db->mapped_segs[i].name, name) == 0) {
+            uint8_t mk = db->mapped_segs[i].map_kind;
+            char stg[96];
+            snprintf(stg, sizeof(stg), "%s", db->mapped_segs[i].stage_name);
             ExtRevokeOneArg rarg;
             rarg.slot_tok = db->mapped_segs[i].slot_tok;
             int64_t rrc = -1;
@@ -1199,10 +1305,25 @@ static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const char *name) {
             }
             db->mapped_segs[i] = db->mapped_segs[cur_n - 1u];
             atomic_store_explicit(&db->mapped_seg_count, cur_n - 1u, memory_order_release);
+            if (mk == ADM_MAP_KIND_VEC_IMPORT_COPY && stg[0] != '\0') {
+                adm_store_vec_unlink_staged(&db->store_h, stg);
+            }
             return ADM_OK;
         }
     }
     return ADM_OK;
+}
+
+static bool db_has_host_mapped_vec_locked(const AdmDbHandle *db) {
+    if (db == NULL) return false;
+    uint32_t cur_n = atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed);
+    for (uint32_t i = 0u; i < cur_n; i++) {
+        if (db->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY ||
+            db->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_EXTERNAL) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* --------------------------------------------------------------------------
@@ -1723,6 +1844,12 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         sh->r1_range_pk = adm_range_r1;
         sh->r1_load_ext = adm_load_ext_r1;
         sh->r1_ckpt_attach_ext = adm_ckpt_attach_ext_r1;
+        sh->r1_vec_bind_inc = adm_vec_bind_incarnation_r1;
+        sh->r1_vec_reopen_ext = adm_vec_reopen_ext_r1;
+        sh->r1_vec_reopen_heap = adm_vec_reopen_heap_r1;
+        sh->r1_vec_rebuild = adm_vec_rebuild_r1;
+        sh->r1_vec_drop = adm_vec_drop_r1;
+        sh->r1_vec_export = adm_vec_export_r1;
         sh->r1_close = adm_close_r1;
         sh->use_r1_direct = true;
         sh->direct_caller_mode = direct_caller;
@@ -2666,6 +2793,8 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     db->slot_reserved = true;
     db->reserved_bytes = stage1;
     db->db_incarnation_tag = atomic_fetch_add_explicit(&g_next_db_incarnation, 1u, memory_order_relaxed) + 1u;
+    db->vec_import_seq = 1u;
+    db->mmap_override = (open_opts != NULL) ? open_opts->mmap_override : 0;
     atomic_init(&db->mapped_seg_count, 0u);
     atomic_init(&db->ckpt_cancel_req, false);
     atomic_init(&db->ckpt_phase, 0u);
@@ -2715,6 +2844,22 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         return (st != ADM_OK) ? st : map_abi_error(eh);
     }
     db->engine_handle = eh;
+    if (shell->use_r1_direct && shell->r1_vec_bind_inc != NULL &&
+        shell->ops.profile_level != NULL && shell->ops.profile_level() >= 3) {
+        ExtVecBindArg barg;
+        barg.engine_handle = eh;
+        barg.inc_id = (int64_t)db->db_incarnation_tag;
+        int64_t brc = 0;
+        int32_t bst = shell_call_ext(shell, ext_cb_vec_bind_inc, &barg, &brc);
+        if (bst != ADM_OK || brc != 0) {
+            (void)shell_call_cmd(shell, ADM_CMD_CLOSE, eh, NULL, 0, false, NULL);
+            adm_store_handle_close(&db->store_h);
+            admit_release(shell, 1u, db->reserved_bytes);
+            pthread_mutex_destroy(&db->op_mu);
+            free(db);
+            return (bst != ADM_OK) ? bst : map_abi_error(brc);
+        }
+    }
 
     AdmStoreHandle *h = &db->store_h;
     AdmBuf body;
@@ -3692,10 +3837,30 @@ static bool adm_exec_raw_disallowed(const uint8_t *req_buf, size_t req_len) {
         uint32_t cnt = 0u;
         int64_t act = 0;
         if (mv_rd_list(&cur, &cnt) && cnt >= 1u && mv_rd_int(&cur, &act)) {
-            if (act == 1 || act == 2) {
+            if (act == 1 || act == 2 || act == 30) {
                 return true;
             }
         }
+    }
+    return false;
+}
+
+static bool adm_exec_raw_is_vec_lifecycle_act(const uint8_t *req_buf, size_t req_len) {
+    if (req_len < ADM_ADMP_MIN_BYTES || memcmp(req_buf, "ADMQ", 4u) != 0) {
+        return false;
+    }
+    uint32_t op = adm_get_le32(req_buf + 12u);
+    if (op != ADM_OP_MAINTAIN) {
+        return false;
+    }
+    AdmMvCur cur;
+    cur.p = req_buf + 16u;
+    cur.len = req_len - 20u;
+    cur.pos = 0u;
+    uint32_t cnt = 0u;
+    int64_t act = 0;
+    if (mv_rd_list(&cur, &cnt) && cnt >= 1u && mv_rd_int(&cur, &act)) {
+        return (act == 20 || act == 24 || act == 26 || act == 27);
     }
     return false;
 }
@@ -3724,6 +3889,12 @@ int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, 
     if (!sh->thread_started || h->engine_handle < 1) {
         pthread_mutex_unlock(&h->op_mu);
         return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+    /* Strict op_mu-serialized host-mapped guard (Addendum section 2.5): reject raw OP-MAINTAIN
+     * actions {20, 24, 26, 27} whenever this handle holds an active host-mapped vector view. */
+    if (adm_exec_raw_is_vec_lifecycle_act(req_buf, req_len) && db_has_host_mapped_vec_locked(h)) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_ARG;
     }
 
     if (sh->use_r1_direct) {
@@ -5692,4 +5863,693 @@ int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64
         cb(user_ctx, store_id, query_tag, gen);
     }
     return ADM_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Standalone ADMH v1 Host Vector Lifecycle APIs (Addendum section 2.5)
+ * -------------------------------------------------------------------------- */
+
+static size_t encode_vec_meta(uint8_t *out, size_t cap, uint64_t inc_id, int64_t sid,
+                              int64_t tid, uint64_t max_bytes, uint32_t flags, const char *imp_id) {
+    size_t ilen = strlen(imp_id);
+    if (36u + ilen > cap) return 0u;
+    adm_put_le64(out, inc_id);
+    adm_put_le64(out + 8u, (uint64_t)sid);
+    adm_put_le64(out + 16u, (uint64_t)tid);
+    adm_put_le64(out + 24u, max_bytes);
+    adm_put_le32(out + 32u, flags);
+    memcpy(out + 36u, imp_id, ilen);
+    return 36u + ilen;
+}
+
+typedef struct ExtVecReopenArg {
+    AdmDbHandle *db;
+    int fd;
+    uint64_t file_size;
+    const uint8_t *meta;
+    size_t meta_len;
+    bool use_mmap;
+    const uint8_t *heap_buf;
+    int64_t out_slot_tok;
+    int32_t out_status;
+    bool out_va_fallback;
+    uint8_t rbuf[512];
+    size_t rlen;
+} ExtVecReopenArg;
+
+static int64_t ext_cb_vec_reopen(AdmShell *sh, void *varg) {
+    ExtVecReopenArg *a = (ExtVecReopenArg *)varg;
+    a->out_slot_tok = 0;
+    a->out_status = ADM_ERR_IO;
+    a->out_va_fallback = false;
+    a->rlen = 0u;
+#ifndef ADM_NO_NATIVE_ENGINE
+    if (a->use_mmap) {
+        if (sh->r1_vec_reopen_ext == NULL) {
+            a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
+            return -1;
+        }
+        uint64_t res_id = 0u;
+        int32_t vrc = alien_ext_bytes_va_reserve(a->file_size, &res_id);
+        if (vrc != 0) {
+            a->out_va_fallback = true;
+            a->out_status = ADM_ERR_CAPACITY_EXCEEDED;
+            return (int64_t)vrc;
+        }
+        size_t mlen = (size_t)a->file_size;
+        void *base = mmap(NULL, mlen, PROT_READ, MAP_PRIVATE, a->fd, 0);
+        int saved_errno = errno;
+        if (base == MAP_FAILED) {
+            (void)alien_ext_bytes_va_release(res_id);
+            if (saved_errno == ENOMEM) {
+                a->out_va_fallback = true;
+                a->out_status = ADM_ERR_CAPACITY_EXCEEDED;
+            } else {
+                a->out_status = ADM_ERR_IO;
+            }
+            return -1;
+        }
+#if defined(MADV_NORMAL)
+        (void)madvise(base, mlen, MADV_NORMAL);
+#endif
+        int64_t tok = alien_ext_bytes_register(base, mlen, a->db->db_incarnation_tag,
+                                               ADM_EXT_BYTES_UNMAP_MUNMAP, res_id);
+        if (tok <= 0) {
+            int urc = munmap(base, mlen);
+            if (urc == 0) {
+                (void)alien_ext_bytes_va_release(res_id);
+                a->out_va_fallback = true;
+                a->out_status = ADM_ERR_CAPACITY_EXCEEDED;
+            } else {
+                long pgsz = sysconf(_SC_PAGESIZE);
+                uint64_t pg = (pgsz >= 4096) ? (uint64_t)pgsz : 4096u;
+                uint64_t rounded = ((uint64_t)mlen + (pg - 1u)) & ~(pg - 1u);
+                uint64_t flo = (uint64_t)(uintptr_t)base;
+                (void)alien_ext_bytes_va_quarantine_raw(res_id, flo, flo + rounded);
+                unmap_quarantine_mark(a->db->store_h.enc_name, a->db->store_h.ed_id);
+                adm_store_mark_unmap_quarantine(&sh->store, a->db->store_h.enc_name, a->db->store_h.ed_id);
+                a->out_status = ADM_ERR_UNMAP_FAILED;
+            }
+            return tok;
+        }
+        int64_t arc = sh->r1_vec_reopen_ext(a->db->engine_handle, a->meta, (int64_t)a->meta_len,
+                                            tok, a->rbuf, (int64_t)sizeof(a->rbuf));
+        /* Three-way commit discipline (Addendum section 2.5):
+         * Pre-commit trap -> DO NOT unmap immediately; poison handle and retain pin until terminal drain. */
+        if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) {
+            sh->trapped = true;
+            a->out_slot_tok = tok;
+            a->out_status = ADM_ERR_POISONED;
+            return 0;
+        }
+        if (arc < (int64_t)ADM_ADMP_MIN_BYTES || arc > (int64_t)sizeof(a->rbuf)) {
+            (void)alien_ext_bytes_unpin(tok);
+            if (alien_ext_bytes_revoke(tok) == ADM_EXT_BYTES_ERR_UNMAP_FAIL) {
+                unmap_quarantine_mark(a->db->store_h.enc_name, a->db->store_h.ed_id);
+                adm_store_mark_unmap_quarantine(&sh->store, a->db->store_h.enc_name, a->db->store_h.ed_id);
+                a->out_status = ADM_ERR_UNMAP_FAILED;
+            } else {
+                a->out_status = (arc < 0) ? map_abi_error(arc) : ADM_ERR_BAD_RECORD;
+            }
+            return arc;
+        }
+        uint32_t admr_st = adm_get_le32(a->rbuf + 12u);
+        if (admr_st != ADM_ADMR_STATUS_OK) {
+            (void)alien_ext_bytes_unpin(tok);
+            if (alien_ext_bytes_revoke(tok) == ADM_EXT_BYTES_ERR_UNMAP_FAIL) {
+                unmap_quarantine_mark(a->db->store_h.enc_name, a->db->store_h.ed_id);
+                adm_store_mark_unmap_quarantine(&sh->store, a->db->store_h.enc_name, a->db->store_h.ed_id);
+                a->out_status = ADM_ERR_UNMAP_FAILED;
+            } else {
+                a->out_status = map_admr_status(admr_st);
+            }
+            return -1;
+        }
+        a->out_slot_tok = tok;
+        a->rlen = (size_t)arc;
+        a->out_status = ADM_OK;
+        return 0;
+    } else {
+        if (sh->r1_vec_reopen_heap == NULL) {
+            a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
+            return -1;
+        }
+        int64_t arc = sh->r1_vec_reopen_heap(a->db->engine_handle, a->meta, (int64_t)a->meta_len,
+                                             a->heap_buf, (int64_t)a->file_size,
+                                             a->rbuf, (int64_t)sizeof(a->rbuf));
+        if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) {
+            sh->trapped = true;
+            a->out_status = ADM_ERR_POISONED;
+            return 0;
+        }
+        if (arc < (int64_t)ADM_ADMP_MIN_BYTES || arc > (int64_t)sizeof(a->rbuf)) {
+            a->out_status = (arc < 0) ? map_abi_error(arc) : ADM_ERR_BAD_RECORD;
+            return arc;
+        }
+        uint32_t admr_st = adm_get_le32(a->rbuf + 12u);
+        if (admr_st != ADM_ADMR_STATUS_OK) {
+            a->out_status = map_admr_status(admr_st);
+            return -1;
+        }
+        a->rlen = (size_t)arc;
+        a->out_status = ADM_OK;
+        return 0;
+    }
+#else
+    (void)sh;
+    a->out_status = ADM_ERR_UNSUPPORTED_PLATFORM;
+    return -1;
+#endif
+}
+
+typedef struct ExtVecOpArg {
+    int64_t engine_handle;
+    int64_t sid;
+    bool is_rebuild;
+    int32_t out_status;
+    uint8_t rbuf[512];
+    size_t rlen;
+} ExtVecOpArg;
+
+static int64_t ext_cb_vec_op(AdmShell *sh, void *varg) {
+    ExtVecOpArg *a = (ExtVecOpArg *)varg;
+    a->out_status = ADM_ERR_IO;
+    a->rlen = 0u;
+    int64_t (*fn)(int64_t, int64_t, void *, int64_t) = a->is_rebuild ? sh->r1_vec_rebuild : sh->r1_vec_drop;
+    if (fn == NULL) {
+        a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
+        return -1;
+    }
+    int64_t arc = fn(a->engine_handle, a->sid, a->rbuf, (int64_t)sizeof(a->rbuf));
+    if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) {
+        sh->trapped = true;
+        a->out_status = ADM_ERR_POISONED;
+        return 0;
+    }
+    if (arc < (int64_t)ADM_ADMP_MIN_BYTES || arc > (int64_t)sizeof(a->rbuf)) {
+        a->out_status = (arc < 0) ? map_abi_error(arc) : ADM_ERR_BAD_RECORD;
+        return arc;
+    }
+    uint32_t admr_st = adm_get_le32(a->rbuf + 12u);
+    if (admr_st != ADM_ADMR_STATUS_OK) {
+        a->out_status = map_admr_status(admr_st);
+        return -1;
+    }
+    a->rlen = (size_t)arc;
+    a->out_status = ADM_OK;
+    return 0;
+}
+
+typedef struct ExtVecExportArg {
+    int64_t engine_handle;
+    int64_t sid;
+    uint8_t *dst;
+    size_t cap;
+    int64_t out_rc;
+} ExtVecExportArg;
+
+static int64_t ext_cb_vec_export(AdmShell *sh, void *varg) {
+    ExtVecExportArg *a = (ExtVecExportArg *)varg;
+    if (sh == NULL || sh->r1_vec_export == NULL) {
+        a->out_rc = ADM_ABI_ERR_BAD_HANDLE;
+        return -1;
+    }
+    a->out_rc = sh->r1_vec_export(a->engine_handle, a->sid, a->dst, (int64_t)a->cap);
+    if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) {
+        sh->trapped = true;
+        a->out_rc = ADM_ABI_ERR_POISONED;
+    }
+    return a->out_rc;
+}
+
+static bool read_all_fd_exact(int fd, uint8_t *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        off += (size_t)r;
+    }
+    uint8_t extra = 0u;
+    ssize_t er = read(fd, &extra, 1u);
+    return (er == 0);
+}
+
+int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const char *path,
+                               uint64_t max_bytes, uint32_t import_flags,
+                               int64_t *out_live_count, int64_t *out_shard_count) {
+    if (h == NULL || h->shell == NULL || path == NULL || path[0] == '\0' ||
+        sid < 1 || sid > ADM_I61_MAX || tid < 0 || tid > ADM_I61_MAX ||
+        max_bytes == 0u || max_bytes > (uint64_t)ADM_I61_MAX ||
+        (import_flags & ~(ADM_VEC_IMPORT_INPLACE_IMMUTABLE | ADM_VEC_IMPORT_CERTIFY_LANES)) != 0u) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (out_live_count != NULL) *out_live_count = 0;
+    if (out_shard_count != NULL) *out_shard_count = 0;
+
+    AdmShell *sh = h->shell;
+    if (!shell_check_direct_owner(sh)) {
+        return ADM_ERR_LOCKED;
+    }
+    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) {
+        return ADM_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    pthread_mutex_lock(&h->op_mu);
+    if (atomic_load_explicit(&h->state, memory_order_acquire) != (int32_t)ADM_DB_LIVE) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_POISONED;
+    }
+    if (!sh->thread_started || h->engine_handle < 1 || !sh->use_r1_direct) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+    if (atomic_load_explicit(&h->ckpt_phase, memory_order_acquire) != 0u) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BUSY;
+    }
+
+    bool copy_mode = ((import_flags & ADM_VEC_IMPORT_INPLACE_IMMUTABLE) == 0u);
+    /* Sealed & read-only guard: reject COPY_ON_MUTABLE BEFORE creating vec_staging/ or any file. */
+    if (copy_mode && (!h->store_h.writable || h->sealed)) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+
+    bool want_mmap = sh->use_r1_direct &&
+        (h->sealed ? (h->mmap_override != 2 && atomic_load_explicit(&sh->mmap_enabled, memory_order_acquire))
+                   : h->mmap_active);
+    /* Pre-reserve a free tracking slot BEFORE mapping/registering (even on sid replacement). */
+    if (want_mmap && atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) >= ADM_MAX_SEG_META) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+
+    uint64_t seq = h->vec_import_seq++;
+    uint64_t fsz = 0u;
+    int mfd = -1;
+    char stage_name[96];
+    stage_name[0] = '\0';
+    AdmStatus sst = adm_store_vec_open_and_stage(&h->store_h, path, copy_mode, seq, sid,
+                                                 &fsz, &mfd, stage_name, sizeof(stage_name));
+    if (sst != ADM_OK) {
+        pthread_mutex_unlock(&h->op_mu);
+        return (int32_t)sst;
+    }
+
+    char imp_id[96];
+    snprintf(imp_id, sizeof(imp_id), "vec-import-%llu-%lld", (unsigned long long)seq, (long long)sid);
+    uint8_t meta_buf[256];
+    size_t meta_len = encode_vec_meta(meta_buf, sizeof(meta_buf), h->db_incarnation_tag,
+                                      sid, tid, max_bytes, import_flags, imp_id);
+    if (meta_len == 0u) {
+        close(mfd);
+        if (stage_name[0] != '\0') adm_store_vec_unlink_staged(&h->store_h, stage_name);
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+
+    ExtVecReopenArg rarg;
+    memset(&rarg, 0, sizeof(rarg));
+    rarg.db = h;
+    rarg.fd = mfd;
+    rarg.file_size = fsz;
+    rarg.meta = meta_buf;
+    rarg.meta_len = meta_len;
+    rarg.use_mmap = want_mmap;
+
+    int32_t rc = ADM_OK;
+    if (want_mmap) {
+        int64_t cb_rc = 0;
+        int32_t cst = shell_call_ext(sh, ext_cb_vec_reopen, &rarg, &cb_rc);
+        if (cst != ADM_OK) {
+            close(mfd);
+            if (stage_name[0] != '\0' && rarg.out_status != ADM_ERR_POISONED) {
+                adm_store_vec_unlink_staged(&h->store_h, stage_name);
+            }
+            pthread_mutex_unlock(&h->op_mu);
+            return cst;
+        }
+        if (rarg.out_va_fallback) {
+            /* Fall back to heap-attachment path below. */
+            want_mmap = false;
+        } else {
+            close(mfd);
+            mfd = -1;
+            if (rarg.out_status != ADM_OK) {
+                if (stage_name[0] != '\0' && rarg.out_status != ADM_ERR_UNMAP_FAILED &&
+                    rarg.out_status != ADM_ERR_POISONED) {
+                    adm_store_vec_unlink_staged(&h->store_h, stage_name);
+                }
+                pthread_mutex_unlock(&h->op_mu);
+                return rarg.out_status;
+            }
+        }
+    }
+
+    if (!want_mmap) {
+        /* Native heap-attachment fallback (mmap_override=2, VA-cap exhaustion, or mmap disabled). */
+        if (fsz > max_bytes || (h->reserved_bytes > 0u && fsz > h->reserved_bytes)) {
+            close(mfd);
+            if (stage_name[0] != '\0') adm_store_vec_unlink_staged(&h->store_h, stage_name);
+            pthread_mutex_unlock(&h->op_mu);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        uint8_t *hbuf = (uint8_t *)malloc((size_t)fsz);
+        if (hbuf == NULL) {
+            close(mfd);
+            if (stage_name[0] != '\0') adm_store_vec_unlink_staged(&h->store_h, stage_name);
+            pthread_mutex_unlock(&h->op_mu);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        bool rok = read_all_fd_exact(mfd, hbuf, (size_t)fsz);
+        close(mfd);
+        mfd = -1;
+        if (stage_name[0] != '\0') {
+            adm_store_vec_unlink_staged(&h->store_h, stage_name);
+            stage_name[0] = '\0';
+        }
+        if (!rok) {
+            free(hbuf);
+            pthread_mutex_unlock(&h->op_mu);
+            return ADM_ERR_IO;
+        }
+        rarg.use_mmap = false;
+        rarg.heap_buf = hbuf;
+        int64_t cb_rc = 0;
+        int32_t cst = shell_call_ext(sh, ext_cb_vec_reopen, &rarg, &cb_rc);
+        free(hbuf);
+        if (cst != ADM_OK) {
+            pthread_mutex_unlock(&h->op_mu);
+            return cst;
+        }
+        if (rarg.out_status != ADM_OK) {
+            pthread_mutex_unlock(&h->op_mu);
+            return rarg.out_status;
+        }
+    }
+
+    /* Decode committed receipt: [live_count, shard_count, retired_import_id_or_empty]. */
+    AdmMvCur cur;
+    cur.p = rarg.rbuf + 16u;
+    cur.len = (rarg.rlen >= 20u) ? (rarg.rlen - 20u) : 0u;
+    cur.pos = 0u;
+    uint32_t cnt = 0u;
+    int64_t live_cnt = 0, shard_cnt = 0;
+    const uint8_t *ret_ptr = NULL;
+    size_t ret_len = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 3u ||
+        !mv_rd_int(&cur, &live_cnt) || !mv_rd_int(&cur, &shard_cnt) ||
+        !mv_rd_span(&cur, 5u, &ret_ptr, &ret_len)) {
+        if (rarg.out_slot_tok > 0) {
+            ExtRevokeOneArg un;
+            un.slot_tok = rarg.out_slot_tok;
+            int64_t urc = -1;
+            (void)shell_call_ext(sh, ext_cb_unpin_and_revoke, &un, &urc);
+        }
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_RECORD;
+    }
+
+    if (rarg.out_slot_tok > 0) {
+        if (shard_cnt > 0) {
+            uint8_t mk = copy_mode ? ADM_MAP_KIND_VEC_IMPORT_COPY : ADM_MAP_KIND_VEC_IMPORT_EXTERNAL;
+            if (!db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL,
+                                        sid, (size_t)fsz, rarg.out_slot_tok)) {
+                ExtRevokeOneArg un;
+                un.slot_tok = rarg.out_slot_tok;
+                int64_t urc = -1;
+                (void)shell_call_ext(sh, ext_cb_unpin_and_revoke, &un, &urc);
+                pthread_mutex_unlock(&h->op_mu);
+                return ADM_ERR_CAPACITY_EXCEEDED;
+            }
+        } else {
+            /* Empty n_nodes == 0 snapshot retained 0 shards: immediately revoke mapping (and unlink copy). */
+            ExtRevokeOneArg un;
+            un.slot_tok = rarg.out_slot_tok;
+            int64_t urc = -1;
+            int32_t ust = shell_call_ext(sh, ext_cb_unpin_and_revoke, &un, &urc);
+            if (ust == ADM_OK && urc == 0 && copy_mode && stage_name[0] != '\0') {
+                adm_store_vec_unlink_staged(&h->store_h, stage_name);
+            }
+        }
+    }
+
+    if (ret_len > 0u && ret_len < 96u) {
+        char retired_id[96];
+        memcpy(retired_id, ret_ptr, ret_len);
+        retired_id[ret_len] = '\0';
+        int32_t rst = db_revoke_mapped_seg_by_name(h, retired_id);
+        if (rst != ADM_OK) {
+            rc = rst;
+        }
+    }
+
+    if (out_live_count != NULL) *out_live_count = live_cnt;
+    if (out_shard_count != NULL) *out_shard_count = shard_cnt;
+    pthread_mutex_unlock(&h->op_mu);
+    return rc;
+}
+
+int32_t adm_db_vec_rebuild(AdmDbHandle *h, int64_t sid, uint32_t *out_shards, uint64_t *out_live) {
+    if (h == NULL || h->shell == NULL || sid < 1 || sid > ADM_I61_MAX) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (out_shards != NULL) *out_shards = 0u;
+    if (out_live != NULL) *out_live = 0u;
+
+    AdmShell *sh = h->shell;
+    if (!shell_check_direct_owner(sh)) {
+        return ADM_ERR_LOCKED;
+    }
+    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) {
+        return ADM_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    pthread_mutex_lock(&h->op_mu);
+    if (atomic_load_explicit(&h->state, memory_order_acquire) != (int32_t)ADM_DB_LIVE) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_POISONED;
+    }
+    if (!sh->thread_started || h->engine_handle < 1 || !sh->use_r1_direct) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+
+    ExtVecOpArg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.engine_handle = h->engine_handle;
+    arg.sid = sid;
+    arg.is_rebuild = true;
+    int64_t cb_rc = 0;
+    int32_t cst = shell_call_ext(sh, ext_cb_vec_op, &arg, &cb_rc);
+    if (cst != ADM_OK || arg.out_status != ADM_OK) {
+        pthread_mutex_unlock(&h->op_mu);
+        return (cst != ADM_OK) ? cst : arg.out_status;
+    }
+
+    AdmMvCur cur;
+    cur.p = arg.rbuf + 16u;
+    cur.len = (arg.rlen >= 20u) ? (arg.rlen - 20u) : 0u;
+    cur.pos = 0u;
+    uint32_t cnt = 0u;
+    int64_t scnt = 0, lcnt = 0;
+    const uint8_t *ret_ptr = NULL;
+    size_t ret_len = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 3u ||
+        !mv_rd_int(&cur, &scnt) || !mv_rd_int(&cur, &lcnt) ||
+        !mv_rd_span(&cur, 5u, &ret_ptr, &ret_len)) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_RECORD;
+    }
+
+    int32_t rc = ADM_OK;
+    if (ret_len > 0u && ret_len < 96u) {
+        char retired_id[96];
+        memcpy(retired_id, ret_ptr, ret_len);
+        retired_id[ret_len] = '\0';
+        rc = db_revoke_mapped_seg_by_name(h, retired_id);
+    }
+    if (out_shards != NULL) *out_shards = (scnt > 0) ? (uint32_t)scnt : 0u;
+    if (out_live != NULL) *out_live = (lcnt > 0) ? (uint64_t)lcnt : 0u;
+    pthread_mutex_unlock(&h->op_mu);
+    return rc;
+}
+
+int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid) {
+    if (h == NULL || h->shell == NULL || sid < 1 || sid > ADM_I61_MAX) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *sh = h->shell;
+    if (!shell_check_direct_owner(sh)) {
+        return ADM_ERR_LOCKED;
+    }
+    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) {
+        return ADM_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    pthread_mutex_lock(&h->op_mu);
+    if (atomic_load_explicit(&h->state, memory_order_acquire) != (int32_t)ADM_DB_LIVE) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_POISONED;
+    }
+    if (!sh->thread_started || h->engine_handle < 1 || !sh->use_r1_direct) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+
+    ExtVecOpArg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.engine_handle = h->engine_handle;
+    arg.sid = sid;
+    arg.is_rebuild = false;
+    int64_t cb_rc = 0;
+    int32_t cst = shell_call_ext(sh, ext_cb_vec_op, &arg, &cb_rc);
+    if (cst != ADM_OK || arg.out_status != ADM_OK) {
+        pthread_mutex_unlock(&h->op_mu);
+        return (cst != ADM_OK) ? cst : arg.out_status;
+    }
+
+    AdmMvCur cur;
+    cur.p = arg.rbuf + 16u;
+    cur.len = (arg.rlen >= 20u) ? (arg.rlen - 20u) : 0u;
+    cur.pos = 0u;
+    uint32_t cnt = 0u;
+    bool ok_b = false;
+    const uint8_t *ret_ptr = NULL;
+    size_t ret_len = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 2u ||
+        !mv_rd_bool(&cur, &ok_b) || !mv_rd_span(&cur, 5u, &ret_ptr, &ret_len)) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_RECORD;
+    }
+
+    int32_t rc = ADM_OK;
+    if (ret_len > 0u && ret_len < 96u) {
+        char retired_id[96];
+        memcpy(retired_id, ret_ptr, ret_len);
+        retired_id[ret_len] = '\0';
+        rc = db_revoke_mapped_seg_by_name(h, retired_id);
+    }
+    pthread_mutex_unlock(&h->op_mu);
+    return rc;
+}
+
+int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path) {
+    if (h == NULL || h->shell == NULL || out_path == NULL || out_path[0] == '\0' ||
+        sid < 1 || sid > (int64_t)UINT32_MAX) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *sh = h->shell;
+    if (!shell_check_direct_owner(sh)) {
+        return ADM_ERR_LOCKED;
+    }
+    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) {
+        return ADM_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    pthread_mutex_lock(&h->op_mu);
+    if (atomic_load_explicit(&h->state, memory_order_acquire) != (int32_t)ADM_DB_LIVE) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_POISONED;
+    }
+    if (!sh->thread_started || h->engine_handle < 1 || !sh->use_r1_direct) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+    /* Unconditionally reject plaintext file export on sealed handles (Addendum section 2.5). */
+    if (h->sealed) {
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+
+    int pfd = -1;
+    char leaf[256];
+    AdmStatus pst = adm_store_vec_export_preflight(&h->store_h, out_path, &pfd, leaf, sizeof(leaf));
+    if (pst != ADM_OK) {
+        pthread_mutex_unlock(&h->op_mu);
+        return (int32_t)pst;
+    }
+
+    /* Pre-size buffer from mapped_segs if sid is mapped (1 call, 0 retries), else 4 MiB with 1 retry up to 64 MiB. */
+    size_t cap = 4u * 1024u * 1024u;
+    uint32_t cur_n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
+    for (uint32_t i = 0u; i < cur_n; i++) {
+        if ((h->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY ||
+             h->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_EXTERNAL) &&
+            h->mapped_segs[i].sid == sid && h->mapped_segs[i].byte_len > 0u) {
+            cap = h->mapped_segs[i].byte_len;
+            break;
+        }
+    }
+    if (cap > ADM_ADMH_MAX_FILE_BYTES) cap = ADM_ADMH_MAX_FILE_BYTES;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (buf == NULL) {
+        close(pfd);
+        pthread_mutex_unlock(&h->op_mu);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+
+    ExtVecExportArg earg;
+    earg.engine_handle = h->engine_handle;
+    earg.sid = sid;
+    earg.dst = buf;
+    earg.cap = cap;
+    earg.out_rc = 0;
+
+    int64_t cb_rc = 0;
+    int32_t cst = shell_call_ext(sh, ext_cb_vec_export, &earg, &cb_rc);
+    if (cst == ADM_OK && earg.out_rc < -ADM_ABI_SHORT_BUF_BIAS) {
+        size_t need = (size_t)(-earg.out_rc - ADM_ABI_SHORT_BUF_BIAS);
+        if (need == 0u || need > ADM_ADMH_MAX_FILE_BYTES) {
+            free(buf);
+            close(pfd);
+            pthread_mutex_unlock(&h->op_mu);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        uint8_t *nbuf = (uint8_t *)realloc(buf, need);
+        if (nbuf == NULL) {
+            free(buf);
+            close(pfd);
+            pthread_mutex_unlock(&h->op_mu);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        buf = nbuf;
+        earg.dst = buf;
+        earg.cap = need;
+        earg.out_rc = 0;
+        cst = shell_call_ext(sh, ext_cb_vec_export, &earg, &cb_rc);
+    }
+
+    if (cst != ADM_OK) {
+        free(buf);
+        close(pfd);
+        pthread_mutex_unlock(&h->op_mu);
+        return cst;
+    }
+    if (earg.out_rc < (int64_t)ADM_ADMH_MIN_FILE_BYTES) {
+        int32_t err;
+        if (earg.out_rc == -14) {
+            err = ADM_ERR_CORRUPT;
+        } else if (earg.out_rc == ADM_ABI_ERR_BUSY) {
+            err = ADM_ERR_BUSY;
+        } else if (earg.out_rc < 0) {
+            err = map_abi_error(earg.out_rc);
+        } else {
+            err = ADM_ERR_BAD_RECORD;
+        }
+        free(buf);
+        close(pfd);
+        pthread_mutex_unlock(&h->op_mu);
+        return err;
+    }
+
+    AdmStatus wst = adm_store_vec_export_commit(pfd, leaf, buf, (size_t)earg.out_rc);
+    free(buf);
+    close(pfd);
+    pthread_mutex_unlock(&h->op_mu);
+    return (int32_t)wst;
 }
