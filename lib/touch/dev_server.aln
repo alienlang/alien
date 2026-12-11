@@ -115,12 +115,6 @@
           (b3 (byte buf (+ off 3))))
       (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
 
-  ;; Read unsigned 64-bit little-endian integer from buf starting at offset off.
-  (def- rd-u64 ((buf str) (off i64)) -> i64
-    (let ((lo (rd-u32 buf off))
-          (hi (rd-u32 buf (+ off 4))))
-      (fxor lo (fxshl hi 32))))
-
   ;; ---------------------------------------------------------------------------
   ;; RFC 2104 HMAC-SHA256 built on Alien's builtin sha256 (block size 64 bytes)
   ;; ---------------------------------------------------------------------------
@@ -243,8 +237,12 @@
                              (cat "request total size mismatch: want "
                                   (str want-total) " got " (str total)))))
              (t
-              (res/Ok (cons (rd-u64 req 16)
-                            (sub req hdr-size total))))))))))
+              (let ((seq-lo (rd-u32 req 16))
+                    (seq-hi (rd-u32 req 20)))
+                (if (or (> seq-hi 268435455) (and (= seq-hi 0) (= seq-lo 0)))
+                  (res/Err (cons (p/AM-ERR-RELOAD-SEQ) "reload_seq out of valid [1, 2^60-1] range"))
+                  (res/Ok (cons (fxor seq-lo (fxshl seq-hi 32))
+                                (sub req hdr-size total))))))))))))
 
   ;; Verify a host-to-client reply MAC in constant time against expected inputs.
   (def reload-verify-host-reply ((key str) (nonce-h str) (nonce-c str)

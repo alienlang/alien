@@ -261,9 +261,11 @@ export class AlienWebVarList {
     const ptr = this._e.am_wasm_buf_ptr(1);
     const dv = new DataView(this._e.memory.buffer, ptr, n * 24);
     for (let i = 0; i < n; i++) {
-      const id = _toI64(sections[i].id);
-      const top = _toI64(sections[i].top);
-      const h = _toI64(sections[i].height);
+      const sec = sections[i];
+      if (!sec || typeof sec !== 'object') return { ok: false, status: -1, pinned: false };
+      const id = _toI64(sec.id);
+      const top = _toI64(sec.top);
+      const h = _toI64(sec.height);
       if (id === null || top === null || h === null) return { ok: false, status: -1, pinned: false };
       dv.setBigInt64(i * 24, id, true);
       dv.setBigInt64(i * 24 + 8, top, true);
@@ -277,17 +279,23 @@ export class AlienWebVarList {
   }
 
   pullStep(state, ev, dragQ4) {
-    return this._e.am_wasm_prim_pull_step(BigInt(state), ev | 0, BigInt(dragQ4));
+    const st = _toI64(state), e = _toI32(ev), d = _toI64(dragQ4);
+    if (st === null || e === null || d === null) return st ?? 0n;
+    return this._e.am_wasm_prim_pull_step(st, e, d);
   }
 
   sheetStep(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss = false) {
-    return this._e.am_wasm_prim_sheet_step(
-      BigInt(state), ev | 0, BigInt(yQ4), BigInt(velQ4), BigInt(vpHQ4),
-      BigInt(kbQ4), BigInt(peekQ4), BigInt(topQ4), dismiss ? 1 : 0);
+    const st = _toI64(state), e = _toI32(ev), y = _toI64(yQ4), v = _toI64(velQ4),
+      vp = _toI64(vpHQ4), kb = _toI64(kbQ4), pk = _toI64(peekQ4), tp = _toI64(topQ4);
+    if (st === null || e === null || y === null || v === null ||
+        vp === null || kb === null || pk === null || tp === null) return st ?? 0n;
+    return this._e.am_wasm_prim_sheet_step(st, e, y, v, vp, kb, pk, tp, dismiss ? 1 : 0);
   }
 
   swipeStep(state, ev, travelQ4, rowWQ4, actionWQ4) {
-    return this._e.am_wasm_prim_swipe_step(
-      BigInt(state), ev | 0, BigInt(travelQ4), BigInt(rowWQ4), BigInt(actionWQ4));
+    const st = _toI64(state), e = _toI32(ev), tr = _toI64(travelQ4),
+      rw = _toI64(rowWQ4), aw = _toI64(actionWQ4);
+    if (st === null || e === null || tr === null || rw === null || aw === null) return st ?? 0n;
+    return this._e.am_wasm_prim_swipe_step(st, e, tr, rw, aw);
   }
 }
