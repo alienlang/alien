@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2014,39 +2014,36 @@ pub fn xa_air_h2l_insts_loop(insts: Val, i: Val, n: Val, valtbl: Val, blocks: Va
 /// Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 /// registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 /// exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
-pub fn xa_air_h2l_blks_loop(blocks: Val, b: Val, nb: Val, valtbl: Val, fp: Val, seed: Val, st: Val) -> Val {
+pub fn xa_air_h2l_blks_loop(blocks: Val, b: Val, nb: Val, valtbl: Val, fp: Val, up: Val, seed: Val, st: Val) -> Val {
     if (b >= nb) {
         st
     } else {
         let blk = al_vec_ref(blocks, b);
         let bname = xa_air_blk_name(blk);
-        let bparams0 = xa_air_blk_params(blk);
-        let bparams = if fp.is_none() {
-            bparams0
-        } else {
-            xa_air_h2l_fp_block_params(bparams0, nth(0, fp), None, None)
-        };
-        let battrs = xa_air_blk_attrs(blk);
         let insts = xa_air_blk_insts(blk);
         let term = xa_air_blk_term(blk);
-        let st0 = xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st));
-        let st1a = (if (b == 0) { xa_air_h2l_st_set_f64map(st0, seed) } else { st0 });
-        let mats = (if fp.is_none() { None } else { xa_sb_get_val(bname, nth(3, fp)) });
-        let st1 = (if mats.is_none() { st1a } else { xa_air_h2l_fp_mat_blk(mats, nth(0, fp), st1a) });
-        let bvt = if mats.is_none() {
-            valtbl
-        } else {
-            xa_air_h2l_fp_mat_vt(mats, xa_air_h2l_st_subst(st1), valtbl)
-        };
+        let bs = xa_word_u64_blk_setup(
+            bname,
+            xa_air_blk_params(blk),
+            xa_air_blk_attrs(blk),
+            b,
+            fp,
+            up,
+            seed,
+            valtbl,
+            st
+        );
+        let st1 = nth(0, bs);
+        let bvt = nth(1, bs);
         let vs1 = xa_air_h2l_st_vs(st1);
         let fz = (if vs1.is_none() { None } else { xa_sb_get_val(b, vs1[7]) });
         if (!fz.is_none()) {
-            xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, seed, xa_air_h2l_st_set_subst(
+            xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
                 xa_air_h2l_emit_is_br(fz, xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_wrap((insts.len() - 1)), bvt, blocks, st1))),
                 xa_air_h2l_st_subst(st)
             ))
         } else {
-            xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st)
+            xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st)
         }
     }
 }
@@ -2065,7 +2062,7 @@ pub fn xa_air_h2l_fp_mat_vt(ps: Val, subst: Val, valtbl: Val) -> Val {
 
 /// Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 /// `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-pub fn xa_air_h2l_blks_loop_term(blocks: Val, b: Val, nb: Val, valtbl: Val, bvt: Val, fp: Val, seed: Val, insts: Val, term: Val, st1: Val, st: Val) -> Val {
+pub fn xa_air_h2l_blks_loop_term(blocks: Val, b: Val, nb: Val, valtbl: Val, bvt: Val, fp: Val, up: Val, seed: Val, insts: Val, term: Val, st1: Val, st: Val) -> Val {
     let st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, insts.len(), bvt, blocks, st1));
     let nterm = if term.is_none() {
         None
@@ -2077,12 +2074,8 @@ pub fn xa_air_h2l_blks_loop_term(blocks: Val, b: Val, nb: Val, valtbl: Val, bvt:
             xa_air_term_attrs(term)
         )
     };
-    xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, seed, xa_air_h2l_st_set_subst(
-        if (fp.is_none() || nterm.is_none()) {
-            xa_air_h2l_close_blk(nterm, st2)
-        } else {
-            xa_air_h2l_fp_close(nterm, nth(0, fp), nth(2, fp), st2)
-        },
+    xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
+        xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
         xa_air_h2l_st_subst(st)
     ))
 }
@@ -4521,9 +4514,15 @@ pub fn xa_air_h2l_vs_leave(b: Val, st: Val) -> Val {
 }
 
 /// Legalize one AIR-H function into AIR-L using module data kinds: check the consumed-builder freeze sites
-/// (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
+/// (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
+/// compute f64/u64 box elision, lower all blocks, and rebuild indices.
 pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
-    let fn_ = xa_air_sbf_fn(xa_air_wproof_gate(fn0, data_map));
+    let fn_base = xa_air_sbf_fn(xa_air_wproof_gate(fn0, data_map));
+    let fn_peeled = xa_word_u64_peel_entry(fn_base, data_map);
+    xa_air_h2l_fn_core(fn_peeled, fn_base, data_map)
+}
+
+pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     let fparams = xa_air_fn_params(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
@@ -4554,13 +4553,21 @@ pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
     let bpm = nth(2, fsel);
     let pbox = nth(2, finfo);
     let elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel));
-    let st0a = xa_air_h2l_st_set_elidebox(
-        xa_air_h2l_st_set_kinds(
-            xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
-            kmap1,
-            data_map
+    let o2_p = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt"))) {
+        (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact")))))
+    } else {
+        None
+    };
+    let st0a = xa_air_h2l_st_set_o2(
+        xa_air_h2l_st_set_elidebox(
+            xa_air_h2l_st_set_kinds(
+                xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0),
+                kmap1,
+                data_map
+            ),
+            elide_m
         ),
-        elide_m
+        o2_p
     );
     let lc = nth(3, sr);
     let st0l = xa_air_h2l_st_set_localf(
@@ -4582,27 +4589,34 @@ pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
         xa_air_h2l_fp_names(map_keys(conv0), nth(1, fsel), HashMap::new(), HashMap::new(), st0b)
     };
     let fp = (if fpn.is_none() { None } else { vec![head(head(fpn)), tail(head(fpn)), bpm, nth(3, fsel)] });
-    let st0 = (if fpn.is_none() { st0b } else { tail(fpn) });
-    let seed = (if (pbox.len() == 0) { (if fp.is_none() { HashMap::new() } else { nth(1, fp) }) } else { (if fp.is_none() { pbox } else { xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp)) }) });
-    let st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, seed, st0);
-    let tt = xa_air_h2l_st_traptype(st1);
-    let st2 = (if pairp(tt) { xa_air_h2l_emit_shared_trap_blks(tt, st1) } else { st1 });
-    let raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)));
-    let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, HashMap::new(), None, 0, HashMap::new());
-    xa_air_h2l_contract_fn(
-        xa_air_mk_fn(
-            xa_air_fn_name(fn_),
-            xa_air_wproof_strip_ps(fparams),
-            xa_air_fn_rets(fn_),
-            xa_air_fn_effects(fn_),
-            xa_air_fn_caps(fn_),
-            xa_air_list_to_vec(nth(0, bi)),
-            nth(1, bi),
-            nth(2, bi),
-            nth(3, bi),
-            xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn_), xa_air_h2l_st_f64map(st2))
+    let st0f = (if fpn.is_none() { st0b } else { tail(fpn) });
+    let ur = xa_word_u64_init(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, data_map, has_reg, conv0, st0f);
+    let up = head(ur);
+    let st0 = tail(ur);
+    if (up.is_none() && (!(al_eq(fn_, fn_base)))) {
+        xa_air_h2l_fn_core(fn_base, fn_base, data_map)
+    } else {
+        let seed = (if (pbox.len() == 0) { (if fp.is_none() { HashMap::new() } else { nth(1, fp) }) } else { (if fp.is_none() { pbox } else { xa_air_h2l_merge_maps(map_keys(pbox), pbox, nth(1, fp)) }) });
+        let st1 = xa_air_h2l_blks_loop(blocks, 0, nb, valtbl, fp, up, seed, st0);
+        let tt = xa_air_h2l_st_traptype(st1);
+        let st2 = (if pairp(tt) { xa_air_h2l_emit_shared_trap_blks(tt, st1) } else { st1 });
+        let raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)));
+        let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, HashMap::new(), None, 0, HashMap::new());
+        xa_air_h2l_contract_fn(
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_wproof_strip_ps(fparams),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                xa_air_list_to_vec(nth(0, bi)),
+                nth(1, bi),
+                nth(2, bi),
+                nth(3, bi),
+                xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn_), xa_air_h2l_st_f64map(st2))
+            )
         )
-    )
+    }
 }
 
 /// Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.

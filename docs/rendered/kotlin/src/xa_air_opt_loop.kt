@@ -552,6 +552,7 @@ fun xaAirOptLoopLenOpndP(n: Any?, lp: Any?, fx: Any?, d: Long): Any? {
             return null
         }
         (xaAirOptLoopLenLoadP(nop, nargs, fx) != null ||
+            xaAirOptLoopHoistedLenP(nth(1L, n), nop, nargs, lp, fx) != null ||
             (xaAirOptLoopStableLenHp(nop, nargs, lp, fx, xaAirOptLoopIdentityAm(lp, fx))) != null) -> {
             return true
         }
