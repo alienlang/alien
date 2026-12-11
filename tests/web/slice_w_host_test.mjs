@@ -372,6 +372,14 @@ test("protocol: AMBP decode, profile gating and malformed rejection", () => {
   thr(ambp(0, 1, 1, [Buffer.from([0x10])]), 2, "unknown opcode");
   thr(ambp(0, 1, 2, [OP.create(1, 0)]).slice(0, 24), 2, "truncated");
   thr(new Uint8Array([...ambp(0, 1, 1, [OP.root(0)]), 0]), 2, "trailing");
+  thr(ambp(0, 1, 1, [OP.frame(1, 0, 0, P.AM.AM_Q4_COORD_MAX + 1, 16)]), 2, "SET_FRAME w > Q4MAX");
+  thr(ambp(0, 1, 1, [OP.frame(1, 0, 0, 16, P.AM.AM_Q4_COORD_MAX + 1)]), 2, "SET_FRAME h > Q4MAX");
+  let err9 = null;
+  try { P.decodeAmbp(ambp(0, 1, 1, [Buffer.from([3, 9])]), 2); } catch (e) { err9 = e; }
+  ok(err9 instanceof P.AmInvalid && err9.message === "pr", "PRESENT_STACK d > 8 rejected before entry loop");
+  const mkStack = (n) => OP.present(Array.from({ length: n }, (_, i) => ({ screen: i + 1, root: i + 1, pres: 1, title: "" })));
+  thr(ambp(0, 1, 1, [mkStack(9)]), 2, "PRESENT_STACK with 9 complete entries rejected");
+  eq(P.decodeAmbp(ambp(0, 1, 1, [mkStack(8)]), 2).ops[0].entries.length, 8, "PRESENT_STACK depth 8 accepted");
   eq(P.decodeAmbp(ambp(0, 1, 1, [OP.root(0)]), 2).ops[0].id, 0, "SET_ROOT 0 unmounts");
 });
 test("protocol: AMEF / AMMQ / AMMR codecs", () => {
@@ -1904,6 +1912,41 @@ test("wave22b audit: rAF receiver binding, wheel/PAN NaN guard, 65KB paste clamp
   ok(tidCountAfterChild === 1 && activeTimers.size === 1, "bubbled LONG pointerdown does not leak child timer");
   gc.lift(evDown, 10, fakeEl, 2);
   ok(activeTimers.size === 0, "pointerup clears single LONG timer");
+  // reset() clears active pointer map so surviving elements do not jump into bogus PINCH
+  const elR = { amG: new Map() };
+  gc.down({ pointerId: 101, pointerType: "touch", clientX: 10, clientY: 10, target: elR }, 12, elR);
+  gc.reset();
+  ok(elR.amG.size === 0, "reset() clears tracked element pointer maps");
+  fired.length = 0;
+  gc.down({ pointerId: 102, pointerType: "touch", clientX: 20, clientY: 20, target: elR }, 12, elR);
+  ok(gc.sess.get(12)?.kind === 16 && fired.at(-1)?.kind === 16, "single touch after reset() starts PAN, not bogus PINCH");
+  // Duplicate pointerdown for already-tracked pointer updates position without re-beginning session
+  fired.length = 0;
+  gc.down({ pointerId: 102, pointerType: "touch", clientX: 25, clientY: 25, target: elR }, 12, elR);
+  ok(fired.length === 0 && elR.amG.size === 1 && gc.sess.get(12)?.kind === 16, "duplicate pointerdown does not re-begin active PAN");
+  // 3rd finger down/up during active 2-finger PINCH does not abort active PINCH
+  gc.down({ pointerId: 103, pointerType: "touch", clientX: 60, clientY: 20, target: elR }, 12, elR);
+  ok(gc.sess.get(12)?.kind === 15, "2nd finger upgrades PAN to PINCH");
+  gc.down({ pointerId: 104, pointerType: "touch", clientX: 90, clientY: 20, target: elR }, 12, elR);
+  gc.lift({ pointerId: 104, pointerType: "touch", clientX: 90, clientY: 20, target: elR }, 12, elR, 2);
+  ok(gc.sess.get(12)?.kind === 15 && elR.amG.size === 2, "3rd finger down/up preserves active 2-finger PINCH");
+  gc.reset();
+  // Extreme/NaN ctrl+wheel deltaY never produces NaN focal point or wedges scale at Infinity/0
+  fired.length = 0;
+  gc.wheel({ ctrlKey: true, deltaY: Number.NaN, clientX: 50, clientY: 40, preventDefault() {} }, 13);
+  ok(!gc.sess.has(13), "NaN wheel deltaY is ignored");
+  gc.wheel({ ctrlKey: true, deltaY: -1e9, clientX: 50, clientY: 40, preventDefault() {} }, 13);
+  const wMax = fired.at(-1);
+  ok(wMax && wMax.arg0 === 4096 && wMax.arg1 === 50 && wMax.arg2 === 40, "huge negative deltaY clamps scale without NaN focal teleport");
+  eq(gc.sess.get(13).k, 16, "wheel max zoom k clamped at 16");
+  gc.wheel({ ctrlKey: true, deltaY: 50, clientX: 50, clientY: 40, preventDefault() {} }, 13);
+  ok(fired.at(-1).arg0 < 4096, "wheel zoom-out recovers immediately from 16x max clamp");
+  gc.wheel({ ctrlKey: true, deltaY: 1e9, clientX: 50, clientY: 40, preventDefault() {} }, 13);
+  ok(fired.at(-1).arg0 === 16, "huge positive deltaY clamps cleanly at min scale 16");
+  eq(gc.sess.get(13).k, 1 / 16, "wheel min zoom k clamped at 1/16");
+  gc.wheel({ ctrlKey: true, deltaY: -50, clientX: 50, clientY: 40, preventDefault() {} }, 13);
+  ok(fired.at(-1).arg0 > 16, "wheel zoom-in recovers immediately from 1/16x min clamp");
+  gc.reset();
 
   // 3. Reconciler: SCROLL_TO + DESTROY of same node in one patch does not crash publish()
   const rEnv = await booted();

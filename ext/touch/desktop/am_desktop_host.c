@@ -99,8 +99,10 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
             break;
         }
         case AM_BP_SET_ROOT: {
-            if (op.node_id != 0U && tree_find_mut(&h->shadow, op.node_id) == NULL)
-                return AM_ERR_INVALID;
+            if (op.node_id != 0U) {
+                AmDesktopNode *rn = tree_find_mut(&h->shadow, op.node_id);
+                if (rn == NULL || rn->parent_id != 0U) return AM_ERR_INVALID;
+            }
             h->shadow.root_id = op.node_id;
             break;
         }
@@ -108,7 +110,8 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
             AmDesktopNode *par = tree_find_mut(&h->shadow, op.a);
             AmDesktopNode *ch  = tree_find_mut(&h->shadow, op.b);
             if (par == NULL || ch == NULL || par->kind == AM_VIEW_NATIVE ||
-                ch->id == par->id || ch->parent_id != 0U || op.c > par->child_count)
+                ch->id == par->id || ch->id == h->shadow.root_id ||
+                ch->parent_id != 0U || op.c > par->child_count)
                 return AM_ERR_INVALID;
             if (par->child_count >= AM_DESKTOP_MAX_CHILDREN)
                 return AM_ERR_OOM;
@@ -197,8 +200,12 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
                 n->text[ncpy] = '\0';
                 n->text_len = ncpy;
             } else if (op.prop_id == AM_PROP_NATIVE_KIND) {
-                if (n->kind != AM_VIEW_NATIVE || op.str_len == 0U ||
-                    op.str_len >= AM_DESKTOP_MAX_NATIVE_KIND)
+                if (n->kind != AM_VIEW_NATIVE ||
+                    !am_ascii_id_valid(op.str, op.str_len, AM_DESKTOP_MAX_NATIVE_KIND - 1U))
+                    return AM_ERR_INVALID;
+                if (n->native_kind_len != 0U &&
+                    (n->native_kind_len != op.str_len ||
+                     am_memcmp(n->native_kind, op.str, op.str_len) != 0))
                     return AM_ERR_INVALID;
                 am_memcpy(n->native_kind, op.str, op.str_len);
                 n->native_kind[op.str_len] = '\0';
@@ -210,10 +217,16 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
             if (!am_profile_prop_i32_admitted(h->profile, op.prop_id) &&
                 !am_profile_prop_str_admitted(h->profile, op.prop_id))
                 return AM_ERR_INVALID;
+            if (op.prop_id == AM_PROP_NATIVE_KIND) return AM_ERR_INVALID;
             AmDesktopNode *n = tree_find_mut(&h->shadow, op.node_id);
             if (n == NULL) return AM_ERR_INVALID;
             if (op.prop_id == AM_PROP_TEXT) { n->text[0] = '\0'; n->text_len = 0U; }
             else if (op.prop_id == AM_PROP_BG_RGBA) n->bg_rgba = 0U;
+            else if (op.prop_id == AM_PROP_FG_RGBA) n->fg_rgba = 0xFFFFFFFFU;
+            else if (op.prop_id == AM_PROP_FONT_SIZE_Q4) n->font_size_q4 = 224;
+            else if (op.prop_id == AM_PROP_BORDER_W_Q4) n->border_w_q4 = 0;
+            else if (op.prop_id == AM_PROP_BORDER_RGBA) n->border_rgba = 0U;
+            else if (op.prop_id == AM_PROP_CLIP) n->clip = 0;
             break;
         }
         case AM_BP_BIND_EVENT: {
@@ -250,6 +263,16 @@ static int phase1_decode_and_validate(AmDesktopHost *h, const AmPatchEnvelope *e
     h->shadow.view_epoch = view_epoch;
     h->shadow.frame_seq = frame_seq;
     return AM_OK;
+}
+
+int am_desktop_validate_patch(AmDesktopHost *h, const uint8_t *patch_bytes, uint32_t patch_len,
+                              uint16_t *out_flags) {
+    if (h == NULL) return AM_ERR_INVALID;
+    AmPatchEnvelope env;
+    am_memset(&env, 0, sizeof(env));
+    env.patch_bytes = patch_bytes;
+    env.patch_len = patch_len;
+    return phase1_decode_and_validate(h, &env, out_flags);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -422,6 +445,70 @@ static int run_4phase_commit(AmDesktopHost *h, const AmPatchEnvelope *patch,
     return AM_OK;
 }
 
+int am_desktop_answer_ammq(AmDesktopHost *h, uint64_t pending_token,
+                           const uint8_t *ammq_bytes, uint32_t ammq_len,
+                           size_t *out_ammr_len) {
+    if (h == NULL || ammq_bytes == NULL || ammq_len < AM_AMMQ_HDR_SIZE)
+        return AM_ERR_INVALID;
+    const uint8_t *q = ammq_bytes;
+    uint16_t qver   = am_rd_u16(q + 4U);
+    uint16_t qround = am_rd_u16(q + 6U);
+    uint64_t qtok   = am_rd_u64(q + 8U);
+    uint32_t qgen   = am_rd_u32(q + 16U);
+    uint32_t qcount = am_rd_u32(q + 20U);
+    if (am_rd_u32(q) != AM_MAGIC_AMMQ || qver != AM_PROTO_VERSION ||
+        qtok != pending_token || qgen != h->measure_env_gen ||
+        qcount > AM_MAX_MEASURE_BATCH) {
+        return AM_ERR_INVALID;
+    }
+    size_t rlen = AM_AMMR_HDR_SIZE + (size_t)qcount * 12U;
+    am_ammr_write_header(h->ammr_buf, sizeof(h->ammr_buf),
+                         qround, pending_token, h->measure_env_gen, qcount);
+    size_t qp = AM_AMMQ_HDR_SIZE;
+    for (uint32_t i = 0U; i < qcount; ++i) {
+        if (ammq_len - qp < 20U) return AM_ERR_INVALID;
+        /* Canonical AMMQ record (am_layout.c): req_id:u32, font_id:u16, font_weight:u16,
+         * font_size_q4:i32, max_w_q4:i32, max_lines:u16, text_len:u16. */
+        uint32_t req_id  = am_rd_u32(q + qp);
+        uint16_t font_id = am_rd_u16(q + qp + 4U);
+        uint16_t weight  = am_rd_u16(q + qp + 6U);
+        int32_t  fs_i32  = am_rd_i32(q + qp + 8U);
+        int32_t  max_w   = am_rd_i32(q + qp + 12U);
+        uint16_t max_l   = am_rd_u16(q + qp + 16U);
+        uint16_t slen    = am_rd_u16(q + qp + 18U);
+        if (fs_i32 < 0 || fs_i32 > 65535 || max_w < 0 || max_w > AM_Q4_COORD_MAX ||
+            ammq_len - qp - 20U < slen) {
+            return AM_ERR_INVALID;
+        }
+        uint16_t fs_q4 = (uint16_t)fs_i32;
+        int64_t cw = (fs_q4 > 0U) ? (int64_t)(fs_q4 / 2U) : 112;
+        int64_t raw_w = (int64_t)slen * cw;
+        if (raw_w > AM_Q4_COORD_MAX) raw_w = AM_Q4_COORD_MAX;
+        int64_t raw_h = (fs_q4 > 0U) ? ((int64_t)fs_q4 + (int64_t)(fs_q4 / 4U)) : 280;
+        if (raw_h > AM_Q4_COORD_MAX) raw_h = AM_Q4_COORD_MAX;
+        int32_t out_w = (int32_t)raw_w;
+        int32_t out_h = (int32_t)raw_h;
+        if (h->cb.measure_text != NULL) {
+            int mrc = h->cb.measure_text(h->cb_ctx, fs_q4, weight, max_w, (int32_t)max_l, font_id,
+                                         q + qp + 20U, slen, &out_w, &out_h);
+            if (mrc != AM_OK) return mrc;
+        }
+        if (out_w < 0) out_w = 0;
+        if (out_h < 0) out_h = 0;
+        if (max_w > 0 && out_w > max_w) out_w = max_w;
+        if (out_w > AM_Q4_COORD_MAX) out_w = AM_Q4_COORD_MAX;
+        if (out_h > AM_Q4_COORD_MAX) out_h = AM_Q4_COORD_MAX;
+        uint8_t *dst = h->ammr_buf + AM_AMMR_HDR_SIZE + (size_t)i * 12U;
+        am_wr_u32(dst, req_id);
+        am_wr_i32(dst + 4U, out_w);
+        am_wr_i32(dst + 8U, out_h);
+        qp += 20U + (size_t)slen;
+    }
+    if (qp != ammq_len) return AM_ERR_INVALID;
+    if (out_ammr_len != NULL) *out_ammr_len = rlen;
+    return AM_OK;
+}
+
 static int run_measure_and_commit(AmDesktopHost *h, int rc,
                                   AmPatchEnvelope *patch, AmMeasureEnvelope *meas) {
     uint32_t rounds = 0U;
@@ -430,49 +517,11 @@ static int run_measure_and_commit(AmDesktopHost *h, int rc,
             (void)am_app_abort(h->app, meas->pending_token, AM_ABORT_VALIDATION);
             return AM_ERR_MEASURE_LIMIT;
         }
-        const uint8_t *q = meas->ammq_bytes;
-        uint16_t qround = am_rd_u16(q + 6U);
-        uint32_t qcount = am_rd_u32(q + 20U);
-        if (am_rd_u32(q) != AM_MAGIC_AMMQ || qcount > AM_MAX_MEASURE_BATCH) {
+        size_t rlen = 0U;
+        int arc = am_desktop_answer_ammq(h, meas->pending_token, meas->ammq_bytes, meas->ammq_len, &rlen);
+        if (arc != AM_OK) {
             (void)am_app_abort(h->app, meas->pending_token, AM_ABORT_VALIDATION);
-            return AM_ERR_INVALID;
-        }
-        size_t rlen = AM_AMMR_HDR_SIZE + (size_t)qcount * 12U;
-        am_ammr_write_header(h->ammr_buf, sizeof(h->ammr_buf),
-                             qround, meas->pending_token, h->measure_env_gen, qcount);
-        size_t qp = AM_AMMQ_HDR_SIZE;
-        for (uint32_t i = 0U; i < qcount; ++i) {
-            if (meas->ammq_len - qp < 20U) {
-                (void)am_app_abort(h->app, meas->pending_token, AM_ABORT_VALIDATION);
-                return AM_ERR_INVALID;
-            }
-            uint32_t req_id = am_rd_u32(q + qp);
-            uint16_t fs_q4  = am_rd_u16(q + qp + 4U);
-            uint16_t weight = am_rd_u16(q + qp + 6U);
-            int32_t  max_w  = am_rd_i32(q + qp + 8U);
-            int32_t  max_l  = am_rd_i32(q + qp + 12U);
-            uint16_t mflags = am_rd_u16(q + qp + 16U);
-            uint16_t slen   = am_rd_u16(q + qp + 18U);
-            if (meas->ammq_len - qp - 20U < slen) {
-                (void)am_app_abort(h->app, meas->pending_token, AM_ABORT_VALIDATION);
-                return AM_ERR_INVALID;
-            }
-            int32_t out_w = (int32_t)slen * ((fs_q4 > 0U) ? (int32_t)(fs_q4 / 2U) : 112);
-            int32_t out_h = (fs_q4 > 0U) ? (int32_t)(fs_q4 + fs_q4 / 4U) : 280;
-            if (h->cb.measure_text != NULL) {
-                int mrc = h->cb.measure_text(h->cb_ctx, fs_q4, weight, max_w, max_l, mflags,
-                                             q + qp + 20U, slen, &out_w, &out_h);
-                if (mrc != AM_OK) {
-                    (void)am_app_abort(h->app, meas->pending_token, AM_ABORT_VALIDATION);
-                    return mrc;
-                }
-            }
-            if (max_w > 0 && out_w > max_w) out_w = max_w;
-            uint8_t *dst = h->ammr_buf + AM_AMMR_HDR_SIZE + (size_t)i * 12U;
-            am_wr_u32(dst, req_id);
-            am_wr_i32(dst + 4U, out_w);
-            am_wr_i32(dst + 8U, out_h);
-            qp += 20U + (size_t)slen;
+            return arc;
         }
         uint64_t tok = meas->pending_token;
         rc = am_app_provide_measures(h->app, tok, h->ammr_buf, rlen, patch, meas);

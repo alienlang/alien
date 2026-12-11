@@ -1091,6 +1091,11 @@ fn xaf_st_t18_forms_and_discovery() -> Val {
             concat("(def f (v)\n", "  (match v\n", "    ((record (:and)) (and (and 1 2) 3))))\n"),
             all
         ),
+        xaf_st_unchanged(
+            "t18-fold-record-pun-shadows-import-blocked",
+            concat("(module foo (export bar) (def bar () -> i64 999))\n", "(import foo)\n", "(defmacro match-bar (x b)\n", "  `(match ,x\n", "     ((record (:bar)) ,b)))\n", "(def main (r)\n", "  (match r\n", "    ((record (:bar)) (+ bar 1))))\n"),
+            vec![true, true, true, true, true, None]
+        ),
         xaf_st_t18_bool("t18-disc-alpha-default-uses-outer-binder", {
             let (_ok, its, _tr) = xaf_parse_cst("(let ((a 1)) (match v ((record (:a) (:b :opt b (+ a 1))) (+ a b))))");
             let nd = xaf_item_node(head(its));
