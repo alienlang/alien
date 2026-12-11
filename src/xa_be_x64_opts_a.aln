@@ -2733,7 +2733,7 @@
       (cond
         ((or (fx= op 9) (fx= op 21) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13)
              (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28)
-             (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 163)) t)
+             (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 163)) t)
         ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 76) (fx= op 140) (fx= op 29) (fx= op 30)) nil)
         ((or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 14) (fx= op 38) (fx= op 39)
              (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 51) (fx= op 186) (fx= op 191)
@@ -2821,36 +2821,36 @@
 
 ;; True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 ;; (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-(def xa-be-x64-pp-dead-at-lbl-p (r lbl lt-m)
+(def xa-be-x64-pp-dead-at-lbl-p (r lbl lt-m single-ret-p)
   (let ((tail (get lt-m lbl)))
     (if (or (null tail) (fx= r 3) (fx= r 4) (fx= r 5) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))
       nil
-      (xa-be-x64-pp-const-ret-p r tail 12))))
+      (xa-be-x64-pp-const-ret-p r tail 12 single-ret-p))))
 
 ;; True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
 (def- xa-be-x64-pp-non-arg-p (r)
   (or (fx= r 0) (fx= r 10) (fx= r 11)))
 
 ;; Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-(def xa-be-x64-pp-const-ret-p (r xs (fuel i64))
+(def xa-be-x64-pp-const-ret-p (r xs (fuel i64) single-ret-p)
   (if (or (null xs) (fx<= fuel 0))
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((fx= op 21) (not (fx= r 0)))
+        ((fx= op 21) (if single-ret-p (not (fx= r 0)) (or (fx= r 10) (fx= r 11))))
         ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins))) (xa-be-x64-pp-non-arg-p r))
         ((and (fx= op 4) (fx= (cadr ins) r)) t)
         ((and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) r) (fx= (nth 2 ins) r)) t)
         ((or (fx= op 4) (and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) (nth 2 ins))))
-         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1)))
+         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1) single-ret-p))
         ((and (fx= op 2) (fx= (nth 2 ins) 5) (not (fx= (cadr ins) r)))
-         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1)))
+         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1) single-ret-p))
         ((and (fx= op 33) (not (fx= (cadr ins) r)))
-         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1)))
+         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1) single-ret-p))
         ((and (fx= op 190) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)) (not (fx= (nth 3 ins) r)))
-         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1)))
+         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1) single-ret-p))
         ((or (equal ins '(1 4 5)) (fx= op 19) (and (fx= op 11) (fx= (cadr ins) 4)))
-         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1)))
+         (xa-be-x64-pp-const-ret-p r (cdr xs) (fx- fuel 1) single-ret-p))
         (t nil)))))
 
 ;; True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
@@ -2921,7 +2921,7 @@
             ((or (fx= op 5) (fx= op 6))
              (let ((tgt (nth 2 ins)))
                (cond
-                 ((or (xa-be-x64-pp-dead-at-lbl-p a tgt lt-m) (xa-be-x64-pp-lbl-overwrites-p a tgt lt-m))
+                 ((or (xa-be-x64-pp-dead-at-lbl-p a tgt lt-m single-ret-p) (xa-be-x64-pp-lbl-overwrites-p a tgt lt-m))
                   (xa-be-x64-pp-ow-work a (cons (cons (cdr xs) (fx- fuel 1)) rest-w) lt-m single-ret-p))
                  ((and (fx> fuel 12) (has lt-m tgt))
                   (xa-be-x64-pp-ow-work a
@@ -2938,10 +2938,10 @@
   (xa-be-x64-pp-ow-work a (list (cons xs fuel)) lt-m single-ret-p))
 
 ;; True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-(def xa-be-x64-pp-dead-at-tgt-p (r lbl lt-m)
-  (or (xa-be-x64-pp-dead-at-lbl-p r lbl lt-m)
+(def xa-be-x64-pp-dead-at-tgt-p (r lbl lt-m single-ret-p)
+  (or (xa-be-x64-pp-dead-at-lbl-p r lbl lt-m single-ret-p)
       (xa-be-x64-pp-lbl-overwrites-p r lbl lt-m)
-      (xa-be-x64-pp-overwrites-soon-p r (get lt-m lbl) lt-m 36)))
+      (xa-be-x64-pp-overwrites-soon-sr-p r (get lt-m lbl) lt-m 36 single-ret-p)))
 
 ;; Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
 ;; whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.

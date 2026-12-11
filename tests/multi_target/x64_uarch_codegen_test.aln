@@ -216,6 +216,67 @@
                                                                                (ck (and (fx= (at up-jcc-inv 0) 0) (s/contains (at up-jcc-inv 1) "(5 \"ne\" 20)"))
                                                                                    "IR-unit: uarch-post widens inverted short jcc (6->5) (L2)" (at up-jcc-inv 1)))))))))))))))))))
 
+;; Direct IR-level regression checks for x86-64 peephole / known-bits soundness bugs:
+;; (1) rmw-sib (190) base/index aliasing in `xa-be-x64-peep-arm-1`;
+;; (2) shift-by-0 flag-preservation in `xa-be-x64-pp-flags-dead-p` (ovf-undo & mov->xor);
+;; (3) multi-value return live `rdx`/`rcx` preservation in `xa-be-x64-post-peep-raw` (`single-ret-p=nil`);
+;; (4) negative `[rbp+idx-k]` rejection in `xa-be-x64-framed-raw-opt` (`sp-scan-add-lea`);
+;; (5) `mov-ripr` (17) far-JIT `r11` clobber in `xa-be-x64-pp-ext-pass`;
+;; (6) non-fixnum BigInt `imm-i` rejection in `xa-air-opt-kb-hconst`.
+(def- check-peep-soundness-units ((comp str)) -> i64 (!io !exec)
+  (let* ((rmw-idx (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-run-ex" "--args"
+                    "(((0 \"f\") (1 0 11) (33 0 -1) (190 7 0 0 0 27) (4 0 0) (21)) (() . ()) 0 () () () () () () () () ())") ""))
+         (rmw-base (sh/exec-cmd (list comp "--call" "xa-be-x64-peep-run-ex" "--args"
+                     "(((0 \"f\") (1 0 11) (33 0 -1) (190 0 7 0 0 27) (4 0 0) (21)) (() . ()) 0 () () () () () () () () ())") ""))
+         (fl-sh0 (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-flags-dead-p" "--args"
+                   "(((34 1 0) (5 \"e\" 10) (21)) 16)") ""))
+         (ovf-sh0 (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+                    "(((0 \"xfn_t\") (1 10 3) (23 10 0) (5 \"o\" 10) (1 3 10) (21) (0 10) (4 10 0) (34 6 0) (5 \"o\" 20) (21) (0 20) (21)) () ())") ""))
+         (xor-sh0 (sh/exec-cmd (list comp "--call" "xa-be-x64-post-peep-raw" "--args"
+                    "(((0 \"f\") (142 5 -16 0) (2 0 5 -16) (34 6 0) (5 \"e\" 10) (21) (0 10) (4 0 1) (21)))") ""))
+         (mv-rdx (sh/exec-cmd (list comp "--call" "xa-be-x64-post-peep-raw" "--args"
+                   "(((0 \"mv_fn\") (10 2 80) (5 \"l\" 10) (12 2 80) (4 0 8) (21) (0 10) (4 0 0) (21)))") ""))
+         (sv-rdx (sh/exec-cmd (list comp "--call" "xa-be-x64-post-peep-raw-opts" "--args"
+                   "(((0 \"sv_fn\") (10 2 80) (5 \"l\" 10) (12 2 80) (4 0 8) (21) (0 10) (4 0 0) (21)) () t)") ""))
+         (mv-rcx (sh/exec-cmd (list comp "--call" "xa-be-x64-post-peep-raw" "--args"
+                   "(((0 \"mv_shl\") (31 1 63) (10 0 0) (57 0) (21)))") ""))
+         (sv-rcx (sh/exec-cmd (list comp "--call" "xa-be-x64-post-peep-raw-opts" "--args"
+                   "(((0 \"sv_shl\") (31 1 63) (10 0 0) (57 0) (21)) () t)") ""))
+         (lea-rbp (sh/exec-cmd (list comp "--call" "xa-be-x64-framed-raw-opt" "--args"
+                    "(((0 \"fn\") (11 0 -16) (148 0 5 0 0 8) (21)) t)") ""))
+         (ripr-r11 (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-ext-pass" "--args"
+                     "(((0 \"f\") (38 11 7 0) (17 \"g_var\" 0) (10 11 65535) (5 \"a\" 10) (4 0 0) (21) (0 10) (4 0 1) (21)))") ""))
+         (kb-big (sh/exec-cmd (list comp "--call" "xa-air-opt-kb-hconst" "--args"
+                   "(((imm-i 4611686018427387904)))") ""))
+         (kb-fix (sh/exec-cmd (list comp "--call" "xa-air-opt-kb-hconst" "--args"
+                   "(((imm-i 42)))") "")))
+    (fx+ (ck (and (fx= (at rmw-idx 0) 0) (s/contains (at rmw-idx 1) "(1 0 11)") (s/contains (at rmw-idx 1) "(190 7 0 0 0 27)"))
+             "IR-unit: peep-arm-1 keeps mov+xor when rmw-sib index aliases d" (at rmw-idx 1))
+         (fx+ (ck (and (fx= (at rmw-base 0) 0) (s/contains (at rmw-base 1) "(1 0 11)") (s/contains (at rmw-base 1) "(190 0 7 0 0 27)"))
+                  "IR-unit: peep-arm-1 keeps mov+xor when rmw-sib base aliases d" (at rmw-base 1))
+              (fx+ (ck (and (fx= (at fl-sh0 0) 0) (equal (s/trim (at fl-sh0 1)) "nil"))
+                       "IR-unit: pp-flags-dead-p does not treat shl-ri 0 as flag sink" (at fl-sh0 1))
+                   (fx+ (ck (and (fx= (at ovf-sh0 0) 0) (not (s/contains (at ovf-sh0 1) ".Lovf_")))
+                            "IR-unit: ovf-undo refuses when L_slow reads flags past shl-ri 0" (at ovf-sh0 1))
+                        (fx+ (ck (and (fx= (at xor-sh0 0) 0) (s/contains (at xor-sh0 1) "(4 0 0)") (not (s/contains (at xor-sh0 1) "(163 0 0)")))
+                                 "IR-unit: post-peep-raw keeps mov 0 (no xor clobber) before shl-ri 0 + jcc" (at xor-sh0 1))
+                             (fx+ (ck (and (fx= (at mv-rdx 0) 0) (s/contains (at mv-rdx 1) "(10 2 80)"))
+                                      "IR-unit: post-peep-raw preserves MV live rdx across cmp+jcc+sub" (at mv-rdx 1))
+                                  (fx+ (ck (and (fx= (at sv-rdx 0) 0) (not (s/contains (at sv-rdx 1) "(10 2 80)")))
+                                           "IR-unit: post-peep-raw-opts still folds cmp+jcc+sub when single-ret-p=t" (at sv-rdx 1))
+                                       (fx+ (ck (and (fx= (at mv-rcx 0) 0) (s/contains (at mv-rcx 1) "(31 1 63)"))
+                                                "IR-unit: post-peep-raw preserves MV live rcx mask before shl-cl+ret" (at mv-rcx 1))
+                                            (fx+ (ck (and (fx= (at sv-rcx 0) 0) (not (s/contains (at sv-rcx 1) "(31 1 63)")))
+                                                     "IR-unit: post-peep-raw-opts still drops dead rcx mask when single-ret-p=t" (at sv-rcx 1))
+                                                 (fx+ (ck (and (fx= (at lea-rbp 0) 0) (not (s/contains (at lea-rbp 1) "(148 0 5 0 0 -8)")))
+                                                          "IR-unit: framed-raw-opt refuses negative [rbp+idx-k] lea-sib fold" (at lea-rbp 1))
+                                                      (fx+ (ck (and (fx= (at ripr-r11 0) 0) (s/contains (at ripr-r11 1) "(10 11 65535)"))
+                                                               "IR-unit: pp-ext-pass invalidates r11 u16 range across mov-ripr (17)" (at ripr-r11 1))
+                                                           (fx+ (ck (and (fx= (at kb-big 0) 0) (equal (s/trim (at kb-big 1)) "nil"))
+                                                                    "IR-unit: kb-hconst refuses non-fixnum BigInt imm-i" (at kb-big 1))
+                                                                (ck (and (fx= (at kb-fix 0) 0) (equal (s/trim (at kb-fix 1)) "(k 0 336 336 336)"))
+                                                                    "IR-unit: kb-hconst still folds valid 61-bit fixnum imm-i" (at kb-fix 1))))))))))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -236,12 +297,14 @@
            (c2g (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src-p "--bin" b2g) ""))
            (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p "--out" al) ""))
            (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+           (rg1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--gc-size" "65536")) (cons nil "no b1")))
            (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
            (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil "no b2")))
            (out1 (cdr r1))
            (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 build+run" out1)
-                    (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
-                        (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
+                    (fx+ (ck (and (car rg1) (equal (cdr rg1) out1)) "x86-64 -O1 GC64K parity" (cdr rg1))
+                         (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
+                             (cat "o1=" (cat out1 (cat " o2=" (cdr r2))))))))
            (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
                             (ck (and (s/starts-with out1 "65|(1152921504606846976 1152921504606846975 1)|")
                                      (s/contains out1 "(-2305843009213693952 -1152921504606846976 -1152921504606846976)")
@@ -257,7 +320,7 @@
                                "independent alien-eval interpreter oracle exact full-string parity" (cat (at re 1) (at re 2))))
                          (progn (print (cat "[SKIP] alien-eval oracle: " (cat ev " not found"))) 0))))
            (f3 (fx+ f2 (if (fx= (at c2g 0) 0) (check-disasm b2g) (ck nil "x86-64 -O2 -g build" (cat (at c2g 1) (at c2g 2))))))
-           (f4 (fx+ f3 (check-ir-units comp)))
+           (f4 (fx+ f3 (fx+ (check-ir-units comp) (check-peep-soundness-units comp))))
            (f5 (fx+ f4 (if (and (fx= (at cl 0) 0) (sh/exec-p irv))
                          (let ((iv (sh/exec-cmd (list irv "--air-file" al) "")))
                            (ck (fx= (at iv 0) 0) "alien-ir-verify on -O2 AIR-L" (cat (at iv 1) (at iv 2))))
