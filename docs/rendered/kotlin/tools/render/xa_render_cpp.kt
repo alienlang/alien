@@ -387,7 +387,7 @@ fun xarCppNoDunderLoop(s: Any?, i: Any?, n: Any?, seg: Any?, acc: Any?): Any? {
             }
         }
         (s[i.toInt()] == 95L && (i + 1L) < n && s[(i + 1L).toInt()] == 95L) -> {
-            return xarCppNoDunderLoop(s, i + 2L, n, i + 2L, Pair("_x_", xarCgeFlush(s, seg, i, acc)))
+            return xarCppNoDunderLoop(s, i + 1L, n, i + 1L, Pair("_x", xarCgeFlush(s, seg, i, acc)))
         }
         else -> {
             return xarCppNoDunderLoop(s, i + 1L, n, seg, acc)
