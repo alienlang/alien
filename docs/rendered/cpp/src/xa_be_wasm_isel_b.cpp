@@ -432,8 +432,6 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 [[nodiscard]] AlVal xa_be_wasm_back_edge(auto bi, auto j, auto d, auto fx, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_edge_push(auto eargs, auto params, auto fx, auto mc, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_edge_pop(auto rparams, auto fx, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_ret_extra(auto vals, auto k, auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_guard_ret(auto tg, auto pvt, auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_emit_switch(auto args, auto bi, auto d, auto fx, auto mc, auto acc);
@@ -613,11 +611,15 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+/// Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 [[nodiscard]] AlVal xa_be_wasm_edge_copy(auto bref, auto j, auto fx, auto mc, auto acc) {
-  const auto params = al_get(al_get(fx, "bparams"), j);
-  const auto r = xa_be_wasm_edge_push(xa_air_v_op_arg2(bref), params, fx, mc, acc);
-  return al_cons(xa_be_wasm_edge_pop(al_reverse(params), fx, al_head(r)), al_tail(r));
+  return xa_be_wasm_edge_copy_opt(
+    xa_air_v_op_arg2(bref),
+    al_get(al_get(fx, "bparams"), j),
+    fx,
+    mc,
+    acc
+  );
 }
 
 /// Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
@@ -1102,7 +1104,7 @@ inline std::string al_string_downcase(std::string s) {
   return xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc);
 }
 
-/// Emit each switch arm test, then the default edge.
+/// Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 [[nodiscard]] AlVal xa_be_wasm_switch_arms(auto scrut, auto valp, auto arms, auto dflt, auto bi, auto d, auto fx, auto mc, auto acc) {
   if (al_is_null(arms)) {
     return xa_be_wasm_edge(dflt, bi, d, fx, mc, acc);
@@ -1120,25 +1122,39 @@ inline std::string al_string_downcase(std::string s) {
         return al_cons(xa_obj_wasm_i64_const(key, al_head(r0)), al_tail(r0));
       }
     }();
-    const auto r2 = xa_be_wasm_edge(
-      bref,
-      bi,
-      al_fx_add(d, int64_t{1}),
-      fx,
-      al_tail(r1),
-      xa_obj_wasm_if(int64_t{64}, al_cons(int64_t{81}, al_head(r1)))
-    );
-    return xa_be_wasm_switch_arms(
-      scrut,
-      valp,
-      al_tail(arms),
-      dflt,
-      bi,
-      d,
-      fx,
-      al_tail(r2),
-      xa_obj_wasm_end(al_head(r2))
-    );
+    if (al_truthy(xa_be_wasm_brif_p(bref, bi, fx))) {
+      return xa_be_wasm_switch_arms(
+        scrut,
+        valp,
+        al_tail(arms),
+        dflt,
+        bi,
+        d,
+        fx,
+        al_tail(r1),
+        xa_be_wasm_brif(bref, bi, d, fx, al_cons(int64_t{81}, al_head(r1)))
+      );
+    } else {
+      const auto r2 = xa_be_wasm_edge(
+        bref,
+        bi,
+        al_fx_add(d, int64_t{1}),
+        fx,
+        al_tail(r1),
+        xa_obj_wasm_if(int64_t{64}, al_cons(int64_t{81}, al_head(r1)))
+      );
+      return xa_be_wasm_switch_arms(
+        scrut,
+        valp,
+        al_tail(arms),
+        dflt,
+        bi,
+        d,
+        fx,
+        al_tail(r2),
+        xa_obj_wasm_end(al_head(r2))
+      );
+    }
   }
 }
 
@@ -2017,6 +2033,8 @@ inline std::string al_string_downcase(std::string s) {
       const auto r = xa_be_wasm_emit_vpair(
         ins,
         xa_air_v_inst_at(insts, al_fx_add(i, int64_t{1})),
+        bi,
+        i,
         fx,
         mc,
         acc
