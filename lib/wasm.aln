@@ -844,19 +844,22 @@
   ;; Continues the dispatch loop at pc with a new stack, stack pointer and fuel; the frame, memory and depth carry over
   ;; from the expansion site (every interpreter arm binds px, code, fp, mem, msz and depth). px is built with sym
   ;; because a quoted px would resolve to the module's Px struct (symbols are case-insensitive).
+  ;; Binds pc, sp, and fuel before st so expressions like (if (fx= (iref st ...) 0) ...) read st before run consumes it.
   (defmacro continue-at (pc st sp fuel)
-    `(run ,(sym "px") code ,pc ,st ,sp fp mem msz ,fuel depth))
+    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i64-vec) ,st))
+       (run st# ,(sym "px") code pc# sp# fp mem msz fl# depth)))
 
   ;; Continues the dispatch loop after a store: the value stack st is unchanged and only the memory is new.
   (defmacro store-at (pc sp mem fuel)
-    `(run ,(sym "px") code ,pc st ,sp fp ,mem msz ,fuel depth))
+    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
+       (run st ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
 
-  ;; Binds names to the top value-stack slots in order, the last name to the slot just below sp.
+  ;; Binds names to the top value-stack slots in order using fixnum-narrowed reads (no rt_b_i64_vec_ref).
   (defmacro with-top (names body)
     (let ((go (lambda (self xs k acc)
                 (if (null xs)
                   (reverse acc)
-                  (self self (cdr xs) (- k 1) (cons (list (car xs) (list 'i64-vec-ref 'st (list 'fx- 'sp k))) acc))))))
+                  (self self (cdr xs) (- k 1) (cons (list (car xs) (list 'iref 'st (list 'fx- 'sp k))) acc))))))
       (list 'let* (go go names (length names) nil) body)))
 
   ;; Stops the interpreter with status (0 returned, 1 trapped), message and the results' base and slot count.
@@ -869,39 +872,39 @@
 
   ;; Resumes an ordinary local.get, also the one-instruction fallback for every fusion starting with it.
   (defmacro push-local (fuel)
-    `(continue-at (fx+ pc 2) (put st sp (i64-vec-ref st (fx+ fp (i64-vec-ref code (fx+ pc 1))))) (fx+ sp 1) ,fuel))
+    `(continue-at (fx+ pc 2) (put st sp (iref st (fx+ fp (iref code (fx+ pc 1))))) (fx+ sp 1) ,fuel))
 
   ;; Runs a fused local.get, right operand and total i32 ALU, optionally consuming the result in a local or branch.
   ;; Every suffix is charged at its old boundary; a short budget resumes the original instructions.
   (defmacro fused-at ()
     `(if (fx< f1 2)
       (push-local f1)
-      (let* ((a (i64-vec-ref st (fx+ fp (i64-vec-ref code (fx+ pc 1)))))
-             (rhs (i64-vec-ref code (fx+ pc 3)))
-             (b (if (fx= (i64-vec-ref code (fx+ pc 2)) 32) (i64-vec-ref st (fx+ fp rhs)) rhs))
-             (v (i32-alu! (i64-vec-ref code (fx+ pc 4)) a b))
+      (let* ((a (iref st (fx+ fp (iref code (fx+ pc 1)))))
+             (rhs (iref code (fx+ pc 3)))
+             (b (if (fx= (iref code (fx+ pc 2)) 32) (iref st (fx+ fp rhs)) rhs))
+             (v (i32-alu! (iref code (fx+ pc 4)) a b))
              (p (fx+ pc 5)))
         (cond
           ((or (fx= op 226) (fx= f1 2)) (continue-at p (put st sp v) (fx+ sp 1) (fx- f1 2)))
           ((fx= op 228) (continue-at (simple-branch-pc code p v) st sp (fx- f1 3)))
-          (t (let (((updated !i64-vec) (put st (fx+ fp (i64-vec-ref code (fx+ p 1))) v)))
+          (t (let (((updated !i64-vec) (put st (fx+ fp (iref code (fx+ p 1))) v)))
                (cond
                  ((and (fx= op 230) (fx>= f1 4)) (continue-at (simple-branch-pc code (fx+ p 2) v) updated sp (fx- f1 4)))
-                 ((fx= (i64-vec-ref code p) 33) (continue-at (fx+ p 2) updated sp (fx- f1 3)))
+                 ((fx= (iref code p) 33) (continue-at (fx+ p 2) updated sp (fx- f1 3)))
                  (t (continue-at (fx+ p 2) (put updated sp v) (fx+ sp 1) (fx- f1 3))))))))))
 
   ;; Runs a fused (local.get | i32.const) + total i32 ALU [+ set/tee | simple-branch] consuming stack top.
   (defmacro fused-top! ()
     `(if (fx< f1 1)
-       (if (fx>= op 234) (continue-at (fx+ pc 2) (put st sp (i64-vec-ref code (fx+ pc 1))) (fx+ sp 1) f1) (push-local f1))
-       (let* ((imm (i64-vec-ref code (fx+ pc 1))) (a (i64-vec-ref st (fx- sp 1)))
-              (b (if (fx>= op 234) imm (i64-vec-ref st (fx+ fp imm))))
-              (v (i32-alu! (i64-vec-ref code (fx+ pc 2)) a b)) (p (fx+ pc 3)))
+       (if (fx>= op 234) (continue-at (fx+ pc 2) (put st sp (iref code (fx+ pc 1))) (fx+ sp 1) f1) (push-local f1))
+       (let* ((imm (iref code (fx+ pc 1))) (a (iref st (fx- sp 1)))
+              (b (if (fx>= op 234) imm (iref st (fx+ fp imm))))
+              (v (i32-alu! (iref code (fx+ pc 2)) a b)) (p (fx+ pc 3)))
          (cond
            ((or (fx= op 231) (fx= op 234) (fx= f1 1)) (continue-at p (put st (fx- sp 1) v) sp (fx- f1 1)))
            ((or (fx= op 233) (fx= op 236)) (continue-at (simple-branch-pc code p v) st (fx- sp 1) (fx- f1 2)))
-           (t (let (((u !i64-vec) (put st (fx+ fp (i64-vec-ref code (fx+ p 1))) v)))
-                (if (fx= (i64-vec-ref code p) 33)
+           (t (let (((u !i64-vec) (put st (fx+ fp (iref code (fx+ p 1))) v)))
+                (if (fx= (iref code p) 33)
                   (continue-at (fx+ p 2) u (fx- sp 1) (fx- f1 2))
                   (continue-at (fx+ p 2) (put u (fx- sp 1) v) sp (fx- f1 2)))))))))
 
@@ -914,90 +917,96 @@
   (defmacro word-load! (fused)
     `(if (and ,fused (fx= f1 0)) (push-local f1)
        (let* ((pos (if ,fused sp (fx- sp 1)))
-              (addr (i64-vec-ref st (if ,fused (fx+ fp (i64-vec-ref code (fx+ pc 1))) pos)))
+              (addr (iref st (if ,fused (fx+ fp (iref code (fx+ pc 1))) pos)))
               (n (if ,fused 4 2)) (fl (if ,fused (fx- f1 1) f1))
-              (ea (fx+ addr (i64-vec-ref code (fx+ pc (fx- n 1))))))
+              (ea (fx+ addr (iref code (fx+ pc (fx- n 1))))))
          (if (fx> (fx+ ea 4) msz) (trap st mem msz fl "wasm: trap: out of bounds memory access")
            (continue-at (fx+ pc n) (put st pos (read-word ea)) (fx+ pos 1) fl)))))
 
   ;; Fast inline defined-function call when the callee has no extra locals and fits the current stack.
   (defmacro call-fast! (callee ret sp-in)
     `(let* ((f# ,callee) (fs# (wcomp-frames (px-c ,(sym "px")))) (fi# (fxshl f# 2))
-            (en# (i64-vec-ref fs# fi#)) (nps# (i64-vec-ref fs# (fx+ fi# 1))) (nls# (i64-vec-ref fs# (fx+ fi# 2)))
-            (nfp# (fx- ,sp-in nps#)) (top# (fx+ nfp# (i64-vec-ref fs# (fx+ fi# 3)))))
+            (en# (iref fs# fi#)) (nps# (iref fs# (fx+ fi# 1))) (nls# (iref fs# (fx+ fi# 2)))
+            (nfp# (fx- ,sp-in nps#)) (top# (fx+ nfp# (iref fs# (fx+ fi# 3)))))
        (if (and (fx>= en# 0) (fx= nps# nls#) (fx< depth (px-maxdepth ,(sym "px"))) (fx<= top# (len st)))
          (let ((sv# (fx+ nfp# nls#)))
-           (run ,(sym "px") code en# (put (put st sv# ,ret) (fx+ sv# 1) fp) (fx+ sv# 2) nfp# mem msz f1 (fx+ depth 1)))
-         (do-call ,(sym "px") code ,ret st ,sp-in fp mem msz f1 depth f# nil))))
+           (run (put (put st sv# ,ret) (fx+ sv# 1) fp) ,(sym "px") code en# (fx+ sv# 2) nfp# mem msz f1 (fx+ depth 1)))
+         (do-call st ,(sym "px") code ,ret ,sp-in fp mem msz f1 depth f# nil))))
 
   ;; Fast inline same-frame tail call for up to 2 argument slots and zero extra locals.
   (defmacro tail-fast! ()
-    `(let* ((f# (i64-vec-ref code (fx+ pc 1))) (cn# (i64-vec-ref code (fx+ pc 2)))
-            (fs# (wcomp-frames (px-c ,(sym "px")))) (fi# (fxshl f# 2)) (en# (i64-vec-ref fs# fi#))
-            (nps# (i64-vec-ref fs# (fx+ fi# 1))) (nls# (i64-vec-ref fs# (fx+ fi# 2)))
-            (top# (fx+ fp (i64-vec-ref fs# (fx+ fi# 3)))))
+    `(let* ((f# (iref code (fx+ pc 1))) (cn# (iref code (fx+ pc 2)))
+            (fs# (wcomp-frames (px-c ,(sym "px")))) (fi# (fxshl f# 2)) (en# (iref fs# fi#))
+            (nps# (iref fs# (fx+ fi# 1))) (nls# (iref fs# (fx+ fi# 2)))
+            (top# (fx+ fp (iref fs# (fx+ fi# 3)))))
        (if (and (fx>= en# 0) (fx= cn# nls#) (fx= nps# nls#) (fx<= nps# 2) (fx<= top# (len st)))
-         (let (((st# !i64-vec) (cond ((fx= nps# 0) st) ((fx= nps# 1) (put st fp (i64-vec-ref st (fx- sp 1))))
-                                     (t (let ((a# (i64-vec-ref st (fx- sp 2))) (b# (i64-vec-ref st (fx- sp 1))))
+         (let (((st# !i64-vec) (cond ((fx= nps# 0) st) ((fx= nps# 1) (put st fp (iref st (fx- sp 1))))
+                                     (t (let ((a# (iref st (fx- sp 2))) (b# (iref st (fx- sp 1))))
                                           (put (put st fp a#) (fx+ fp 1) b#))))))
            (continue-at en# st# (fx+ fp (fx+ nls# 2)) f1))
-         (do-tail ,(sym "px") code st sp fp mem msz f1 depth f# cn#))))
+         (do-tail st ,(sym "px") code sp fp mem msz f1 depth f# cn#))))
 
-  ;; Executes one instruction at pc (the main dispatch loop; every arm tail-calls back here).
-  (def- run ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  ;; Executes one instruction at pc (param 0 st + iref + call-free i32-alu! unlock bw0 fast loop).
+  (def- run ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
              (depth i64)) -> RunOut
     (if (fx<= fuel 0)
       (trap st mem msz fuel "wasm: out of fuel")
-      (let ((f1 (fx- fuel 1)) (op (i64-vec-ref code pc)))
+      (let ((f1 (fx- fuel 1)) (op (iref code pc)))
         (case op
           (32 (push-local f1))
           ((226 227 228 230) (fused-at))
           ((231 232 233 234 235 236) (fused-top!))
+          ((237 238) (fused-f64-body! px code pc st sp fp f1 op (px-pow2 px) continue-at))
+          ((239 240) (fused-f32-body! px code pc st sp fp f1 op (px-pow2 px) continue-at))
           ((40 229) (word-load! (fx= op 229)))
-          (37 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st o)) (hi (i64-vec-ref st (fx+ o 1))))
+          (37 (let* ((o (fx+ fp (iref code (fx+ pc 1)))) (lo (iref st o)) (hi (iref st (fx+ o 1))))
                 (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
-          (33 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (i64-vec-ref code (fx+ pc 1))) v) (fx- sp 1) f1)))
-          (38 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+          (33 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (iref code (fx+ pc 1))) v) (fx- sp 1) f1)))
+          (38 (let* ((o (fx+ fp (iref code (fx+ pc 1)))) (lo (iref st (fx- sp 2))) (hi (iref st (fx- sp 1))))
                 (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
-          (34 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (i64-vec-ref code (fx+ pc 1))) v) sp f1)))
-          (39 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+          (34 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (iref code (fx+ pc 1))) v) sp f1)))
+          (39 (let* ((o (fx+ fp (iref code (fx+ pc 1)))) (lo (iref st (fx- sp 2))) (hi (iref st (fx- sp 1))))
                 (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) sp f1)))
-          (35 (continue-at (fx+ pc 2) (put st sp (i64-vec-ref st (i64-vec-ref code (fx+ pc 1)))) (fx+ sp 1) f1))
-          (197 (let* ((o (i64-vec-ref code (fx+ pc 1))) (lo (i64-vec-ref st o)) (hi (i64-vec-ref st (fx+ o 1))))
+          (35 (continue-at (fx+ pc 2) (put st sp (iref st (iref code (fx+ pc 1)))) (fx+ sp 1) f1))
+          (197 (let* ((o (iref code (fx+ pc 1))) (lo (iref st o)) (hi (iref st (fx+ o 1))))
                  (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
-          (36 (with-top (v) (continue-at (fx+ pc 2) (put st (i64-vec-ref code (fx+ pc 1)) v) (fx- sp 1) f1)))
-          (198 (let* ((o (i64-vec-ref code (fx+ pc 1))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+          (36 (with-top (v) (continue-at (fx+ pc 2) (put st (iref code (fx+ pc 1)) v) (fx- sp 1) f1)))
+          (198 (let* ((o (iref code (fx+ pc 1))) (lo (iref st (fx- sp 2))) (hi (iref st (fx- sp 1))))
                  (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
-          (65 (continue-at (fx+ pc 2) (put st sp (i64-vec-ref code (fx+ pc 1))) (fx+ sp 1) f1))
-          (66 (let ((lo (i64-vec-ref code (fx+ pc 1))) (hi (i64-vec-ref code (fx+ pc 2))))
+          (65 (continue-at (fx+ pc 2) (put st sp (iref code (fx+ pc 1))) (fx+ sp 1) f1))
+          (66 (let ((lo (iref code (fx+ pc 1))) (hi (iref code (fx+ pc 2))))
                 (continue-at (fx+ pc 3) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
-          (2 (continue-at (i64-vec-ref code (fx+ pc 1)) st sp f1))
-          (3 (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 3)))) (keep (i64-vec-ref code (fx+ pc 2))))
-               (if (fx< f1 (fxshr keep 6)) (trap st mem msz f1 "wasm: out of fuel")
-                 (continue-at (i64-vec-ref code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- f1 (fxshr keep 6))))))
-          (4 (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (continue-at (fx+ pc 4) st (fx- sp 1) f1)
-               (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 3)))) (keep (i64-vec-ref code (fx+ pc 2))))
-                 (if (fx< f1 (fxshr keep 6)) (trap st mem msz f1 "wasm: out of fuel")
-                   (continue-at (i64-vec-ref code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) (fx- f1 (fxshr keep 6)))))))
-          (5 (continue-at (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (fx+ pc 2) (i64-vec-ref code (fx+ pc 1))) st (fx- sp 1) f1))
-          (6 (continue-at (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (i64-vec-ref code (fx+ pc 1)) (fx+ pc 2)) st (fx- sp 1) f1))
-          (10 (let ((nres (i64-vec-ref code (fx+ pc 1))) (nls (i64-vec-ref code (fx+ pc 2))))
+          (2 (continue-at (iref code (fx+ pc 1)) st sp f1))
+          (3 (let ((dst (fx+ fp (iref code (fx+ pc 3)))) (keep (iref code (fx+ pc 2))))
+               (cond
+                 ((fx= keep 0) (continue-at (iref code (fx+ pc 1)) st dst f1))
+                 ((fx= keep 1) (continue-at (iref code (fx+ pc 1)) (put st dst (iref st (fx- sp 1))) (fx+ dst 1) f1))
+                 (t (run-ctl st px code pc sp fp mem msz f1 depth op)))))
+          (4 (if (fx= (iref st (fx- sp 1)) 0) (continue-at (fx+ pc 4) st (fx- sp 1) f1)
+               (let ((dst (fx+ fp (iref code (fx+ pc 3)))) (keep (iref code (fx+ pc 2))))
+                 (cond
+                   ((fx= keep 0) (continue-at (iref code (fx+ pc 1)) st dst f1))
+                   ((fx= keep 1) (continue-at (iref code (fx+ pc 1)) (put st dst (iref st (fx- sp 2))) (fx+ dst 1) f1))
+                   (t (run-ctl st px code pc sp fp mem msz f1 depth op))))))
+          (5 (continue-at (if (fx= (iref st (fx- sp 1)) 0) (fx+ pc 2) (iref code (fx+ pc 1))) st (fx- sp 1) f1))
+          (6 (continue-at (if (fx= (iref st (fx- sp 1)) 0) (iref code (fx+ pc 1)) (fx+ pc 2)) st (fx- sp 1) f1))
+          (10 (let ((nres (iref code (fx+ pc 1))) (nls (iref code (fx+ pc 2))))
                 (if (fx= nres 1)
-                  (let ((ret (i64-vec-ref st (fx+ fp nls))) (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1)))))
-                    (if (fx< ret 0) (halt (put st fp (i64-vec-ref st (fx- sp 1))) mem msz f1 0 "" fp 1)
-                      (run px code ret (put st fp (i64-vec-ref st (fx- sp 1))) (fx+ fp 1) cfp mem msz f1 (fx- depth 1))))
-                  (do-return px code st sp fp mem msz f1 depth nres nls))))
-          (11 (call-fast! (i64-vec-ref code (fx+ pc 1)) (fx+ pc 2) sp))
-          (12 (let* ((idx (i64-vec-ref st (fx- sp 1))) (tab (at (px-tabs px) (i64-vec-ref code (fx+ pc 2)))))
+                  (let ((ret (iref st (fx+ fp nls))) (cfp (iref st (fx+ fp (fx+ nls 1)))))
+                    (if (fx< ret 0) (halt (put st fp (iref st (fx- sp 1))) mem msz f1 0 "" fp 1)
+                      (run (put st fp (iref st (fx- sp 1))) px code ret (fx+ fp 1) cfp mem msz f1 (fx- depth 1))))
+                  (do-return st px code sp fp mem msz f1 depth nres nls))))
+          (11 (call-fast! (iref code (fx+ pc 1)) (fx+ pc 2) sp))
+          (12 (let* ((idx (iref st (fx- sp 1))) (tab (at (px-tabs px) (iref code (fx+ pc 2)))))
                 (if (fx>= idx (len tab)) (trap st mem msz f1 "wasm: trap: undefined element")
-                  (let ((callee (i64-vec-ref tab idx)))
+                  (let ((callee (iref tab idx)))
                     (cond
                       ((fx< callee 0) (trap st mem msz f1 "wasm: trap: uninitialized element"))
-                      ((not (fx= (i64-vec-ref (wcomp-fcanon (px-c px)) callee) (i64-vec-ref code (fx+ pc 1))))
+                      ((not (fx= (iref (wcomp-fcanon (px-c px)) callee) (iref code (fx+ pc 1))))
                        (trap st mem msz f1 "wasm: trap: indirect call type mismatch"))
                       (t (call-fast! callee (fx+ pc 3) (fx- sp 1))))))))
           (13 (tail-fast!))
-          (15 (continue-at (fx+ pc 2) st (fx- sp (i64-vec-ref code (fx+ pc 1))) f1))
+          (15 (continue-at (fx+ pc 2) st (fx- sp (iref code (fx+ pc 1))) f1))
           (69 (with-top (a) (continue-at (fx+ pc 1) (put st (fx- sp 1) (if (fx= a 0) 1 0)) sp f1)))
           (80 (with-top (lo hi) (continue-at (fx+ pc 1) (put st (fx- sp 2) (if (and (fx= lo 0) (fx= hi 0)) 1 0)) (fx- sp 1) f1)))
           (106 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand (fx+ a b) 4294967295)) (fx- sp 1) f1)))
@@ -1013,7 +1022,7 @@
              (bind ((rl i64) (rh i64)) (f64-binop (px-pow2 px) op al ah bl bh)
                (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) f1))))
           ((178 183)
-           (let* ((a (i64-vec-ref st (fx- sp 1))) (neg (fx>= a 2147483648)) (mag (if neg (fx- 4294967296 a) a)))
+           (let* ((a (iref st (fx- sp 1))) (neg (fx>= a 2147483648)) (mag (if neg (fx- 4294967296 a) a)))
              (bind ((lo i64) (hi i64)) (int-to-float mag 0 neg (if (fx= op 178) 24 53))
                (if (fx= op 178) (continue-at (fx+ pc 1) (put st (fx- sp 1) lo) sp f1)
                  (continue-at (fx+ pc 1) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) f1)))))
@@ -1031,31 +1040,23 @@
           (82 (with-top (al ah bl bh) (continue-at (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 0 1)) (fx- sp 3) f1)))
           (167 (continue-at (fx+ pc 1) st (fx- sp 1) f1))
           (173 (continue-at (fx+ pc 1) (put st sp 0) (fx+ sp 1) f1))
-          (41 (let ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1)))))
+          (41 (let ((ea (fx+ (iref st (fx- sp 1)) (iref code (fx+ pc 1)))))
                 (if (fx> (fx+ ea 8) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
                   (let* ((w (fxshr ea 2)) (sh (fxand ea 3)) (l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1)))
                          (l2 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 2))))
                          (lo (rd-lanes l0 l1 sh 4)) (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
                     (continue-at (fx+ pc 2) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) f1)))))
-          (55 (let* ((ea (fx+ (i64-vec-ref st (fx- sp 3)) (i64-vec-ref code (fx+ pc 1))))
-                     (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
-                (if (fx> (fx+ ea 8) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
-                  (let ((w (fxshr ea 2)) (sh (fxand ea 3)))
-                    (if (fx= sh 0) (store-at (fx+ pc 2) (fx- sp 3) (put (put mem w (s32 lo)) (fx+ w 1) (s32 hi)) f1)
-                      (let* ((l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1))) (l2 (i32-vec-ref mem (fx+ w 2)))
-                             (n0 (wr-lane-lo l0 lo sh 4)) (n1 (wr-lane-lo (wr-lane-hi l1 lo sh 4) hi sh 4)) (n2 (wr-lane-hi l2 hi sh 4)))
-                        (store-at (fx+ pc 2) (fx- sp 3) (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) f1)))))))
-          ((44 45 46 47 48 49 50 51 52 53) (run-load px code pc st sp fp mem msz f1 depth op))
-          (54 (let ((ea (fx+ (i64-vec-ref st (fx- sp 2)) (i64-vec-ref code (fx+ pc 1)))) (v (i64-vec-ref st (fx- sp 1))))
+          (54 (let ((ea (fx+ (iref st (fx- sp 2)) (iref code (fx+ pc 1)))) (v (iref st (fx- sp 1))))
                 (if (fx> (fx+ ea 4) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
                   (store-at (fx+ pc 2) (fx- sp 2) (store-word-fast! mem ea v) f1))))
-          ((58 59 60 61 62) (run-store px code pc st sp fp mem msz f1 depth op))
-          (else (run-x px code pc st sp fp mem msz f1 depth op))))))
+          ((44 45 46 47 48 49 50 51 52 53) (run-load st px code pc sp fp mem msz f1 depth op))
+          ((55 58 59 60 61 62) (run-store st px code pc sp fp mem msz f1 depth op))
+          (else (run-x st px code pc sp fp mem msz f1 depth op))))))
 
   ;; Executes the narrow integer load instructions (opcodes 44..53) and tail-calls back to run.
-  (def- run-load ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+  (def- run-load ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
                   (depth i64) (op i64)) -> RunOut
-    (let* ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1))))
+    (let* ((ea (fx+ (iref st (fx- sp 1)) (iref code (fx+ pc 1))))
            (w (mem-width op)))
       (if (fx> (fx+ ea w) msz)
         (trap st mem msz f1 "wasm: trap: out of bounds memory access")
@@ -1073,36 +1074,42 @@
                (continue-at (fx+ pc 2) (put (put st (fx- sp 1) v) sp (if (fx>= v 2147483648) 4294967295 0))
                  (fx+ sp 1) f1))))))))
 
-  ;; Executes the narrow integer store instructions (opcodes 58..62) and tail-calls back to run.
-  (def- run-store ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+  ;; Executes 64-bit and narrow memory stores (55, 58..62) and tail-calls back to run.
+  (def- run-store ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
                    (depth i64) (op i64)) -> RunOut
-    (let* ((two (fx>= op 60))
-           (ea (fx+ (i64-vec-ref st (fx- sp (if two 3 2))) (i64-vec-ref code (fx+ pc 1))))
-           (v (i64-vec-ref st (fx- sp (if two 2 1))))
-           (w (mem-width op)))
-      (if (fx> (fx+ ea w) msz)
-        (trap st mem msz f1 "wasm: trap: out of bounds memory access")
-        (let* ((wi (fxshr ea 2))
-               (sh (fxand ea 3))
-               (l0 (i32-vec-ref mem wi))
-               (n0 (wr-lane-lo l0 v sh w)))
-          (if (fx> (fx+ sh w) 4)
-            (let ((n1 (wr-lane-hi (i32-vec-ref mem (fx+ wi 1)) v sh w)))
-              (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put (put mem wi n0) (fx+ wi 1) n1) f1))
-            (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put mem wi n0) f1))))))
+    (if (fx= op 55)
+      (let* ((ea (fx+ (iref st (fx- sp 3)) (iref code (fx+ pc 1))))
+             (lo (iref st (fx- sp 2))) (hi (iref st (fx- sp 1))))
+        (if (fx> (fx+ ea 8) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+          (let ((w (fxshr ea 2)) (sh (fxand ea 3)))
+            (if (fx= sh 0) (store-at (fx+ pc 2) (fx- sp 3) (put (put mem w (s32 lo)) (fx+ w 1) (s32 hi)) f1)
+              (let* ((l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1))) (l2 (i32-vec-ref mem (fx+ w 2)))
+                     (n0 (wr-lane-lo l0 lo sh 4)) (n1 (wr-lane-lo (wr-lane-hi l1 lo sh 4) hi sh 4)) (n2 (wr-lane-hi l2 hi sh 4)))
+                (store-at (fx+ pc 2) (fx- sp 3) (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) f1))))))
+      (let* ((two (fx>= op 60))
+             (ea (fx+ (iref st (fx- sp (if two 3 2))) (iref code (fx+ pc 1))))
+             (v (iref st (fx- sp (if two 2 1))))
+             (w (mem-width op)))
+        (if (fx> (fx+ ea w) msz)
+          (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+          (let* ((wi (fxshr ea 2)) (sh (fxand ea 3)) (n0 (wr-lane-lo (i32-vec-ref mem wi) v sh w)))
+            (if (fx> (fx+ sh w) 4)
+              (let ((n1 (wr-lane-hi (i32-vec-ref mem (fx+ wi 1)) v sh w)))
+                (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put (put mem wi n0) (fx+ wi 1) n1) f1))
+              (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put mem wi n0) f1)))))))
 
   ;; Second-level dispatch for the less frequent instructions.
-  (def- run-x ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+  (def- run-x ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
                (depth i64) (op i64)) -> RunOut
     (cond
-        ((or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 103) (fx<= op 120))) (run-i32 px code pc st sp fp mem msz f1 depth op))
-        ((or (and (fx>= op 81) (fx<= op 90)) (and (fx>= op 121) (fx<= op 138))) (run-i64 px code pc st sp fp mem msz f1 depth op))
-        ((or (and (fx>= op 91) (fx<= op 102)) (and (fx>= op 139) (fx<= op 166))) (run-flt px code pc st sp fp mem msz f1 depth op))
-        ((or (and (fx>= op 167) (fx<= op 196)) (and (fx>= op 208) (fx<= op 215))) (run-cvt px code pc st sp fp mem msz f1 depth op))
-        (t (run-ctl px code pc st sp fp mem msz f1 depth op))))
+        ((or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 103) (fx<= op 120))) (run-i32 st px code pc sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 81) (fx<= op 90)) (and (fx>= op 121) (fx<= op 138))) (run-i64 st px code pc sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 91) (fx<= op 102)) (and (fx>= op 139) (fx<= op 166))) (run-flt st px code pc sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 167) (fx<= op 196)) (and (fx>= op 208) (fx<= op 215))) (run-cvt st px code pc sp fp mem msz f1 depth op))
+        (t (run-ctl st px code pc sp fp mem msz f1 depth op))))
 
   ;; i32 comparisons and arithmetic (0x46..0x4f, 0x67..0x78).
-  (def- run-i32 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- run-i32 ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (if (and (fx>= op 103) (fx<= op 105))
       (with-top (a)
@@ -1117,7 +1124,7 @@
            (continue-at (fx+ pc 1) (put st (fx- sp 2) (i32-binop op a b)) (fx- sp 1) fuel))))))
 
   ;; i64 comparisons and arithmetic (0x51..0x5a, 0x79..0x8a).
-  (def- run-i64 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- run-i64 ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (if (and (fx>= op 121) (fx<= op 123))
       (with-top (lo hi)
@@ -1165,7 +1172,7 @@
              (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fuel)))))))
 
   ;; Float comparisons and arithmetic (0x5b..0x66, 0x8b..0xa6).
-  (def- run-flt ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- run-flt ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (let ((tab (px-pow2 px)))
       (cond
@@ -1193,10 +1200,9 @@
     (if (fx= status 1) "wasm: trap: invalid conversion to integer" "wasm: trap: integer overflow (float unrepresentable in integer range)"))
 
   ;; Conversions, sign extension and saturating truncation (0xa7..0xc4, internal 208..215).
-  (def- run-cvt ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- run-cvt ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
-    (let ((tab (px-pow2 px))
-          (n1 (fx+ pc 1)))
+    (let ((n1 (fx+ pc 1)))
       (case op
         (172 (with-top (a) (continue-at n1 (put st sp (if (fx>= a 2147483648) 4294967295 0)) (fx+ sp 1) fuel)))
         ((168 169 170 171 174 175 176 177 208 209 210 211 212 213 214 215)
@@ -1204,8 +1210,8 @@
                 (src32 (case op ((168 169 174 175 208 209 212 213) t) (else nil)))
                 (sat (fx>= op 208))
                 (np (if src32 1 2))
-                (a (i64-vec-ref st (fx- sp np)))
-                (b (if src32 0 (i64-vec-ref st (fx- sp 1)))))
+                (a (iref st (fx- sp np)))
+                (b (if src32 0 (iref st (fx- sp 1)))))
            (bind ((lo i64) (hi i64)) (if src32 (promote-bits a) (values a b))
              (bind ((status i64) (rl i64) (rh i64)) (f2i lo hi k sat)
                (cond
@@ -1213,7 +1219,7 @@
                  ((fx< k 2) (continue-at n1 (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) fuel))
                  (t (continue-at n1 (put (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) rh) (fx+ (fx- sp np) 2) fuel)))))))
         ((178 179 183 184)
-         (let* ((a (i64-vec-ref st (fx- sp 1)))
+         (let* ((a (iref st (fx- sp 1)))
                 (neg (and (or (fx= op 178) (fx= op 183)) (fx>= a 2147483648)))
                 (mag (if neg (fx- 4294967296 a) a)))
            (bind ((lo i64) (hi i64)) (int-to-float mag 0 neg (if (fx< op 180) 24 53))
@@ -1235,45 +1241,45 @@
         (192 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 8)) sp fuel)))
         (193 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 16)) sp fuel)))
         ((194 195 196)
-         (let* ((a (i64-vec-ref st (fx- sp 2)))
+         (let* ((a (iref st (fx- sp 2)))
                 (lo (case op (194 (sext32 a 8)) (195 (sext32 a 16)) (else a))))
            (continue-at n1 (put (put st (fx- sp 2) lo) (fx- sp 1) (if (fx>= lo 2147483648) 4294967295 0)) sp fuel)))
         (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op)))))))
 
   ;; Returns from the frame at fp: the nres result slots move to fp, for one more unit of fuel per 64 slots, and
   ;; execution resumes at the saved pc (a negative pc ends the invocation).
-  (def- do-return ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+  (def- do-return ((st !i64-vec) (px Px) (code i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                    (nres i64) (nls i64)) -> RunOut
-    (let ((ret (i64-vec-ref st (fx+ fp nls)))
-          (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1))))
+    (let ((ret (iref st (fx+ fp nls)))
+          (cfp (iref st (fx+ fp (fx+ nls 1))))
           (cost (fxshr nres 6)))
       (if (fx< fuel cost)
         (trap st mem msz fuel "wasm: out of fuel")
         (let* ((src (fx- sp nres))
                ((results !i64-vec) (case nres
                                      (0 st)
-                                     (1 (put st fp (i64-vec-ref st src)))
+                                     (1 (put st fp (iref st src)))
                                      (else (move-slots st src fp nres))))
                (left (fx- fuel cost)))
           (if (fx< ret 0) (halt results mem msz left 0 "" fp nres)
-            (run px code ret results (fx+ fp nres) cfp mem msz left (fx- depth 1)))))))
+            (run results px code ret (fx+ fp nres) cfp mem msz left (fx- depth 1)))))))
 
   ;; Calls function f whose arguments end at sp, returning to ret (a host import runs immediately). Zeroing a defined
   ;; callee's declared locals, or passing a host import its argument and result slots, costs one more unit of fuel per
   ;; 64 slots, so a call cannot zero a huge frame or marshal a huge signature for one unit.
-  (def- do-call ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- do-call ((st !i64-vec) (px Px) (code i64-vec) (ret i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (f i64) (tail bool)) -> RunOut
-    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (i64-vec-ref fs i)))
+    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (iref fs i)))
       (if (fx< entry 0)
         (let ((hcost (host-cost c f)))
           (if (fx< fuel hcost)
             (trap st mem msz fuel "wasm: out of fuel")
-            (host-args px code ret st sp fp mem msz (fx- fuel hcost) depth f tail (ftype-params (func-type (px-m px) f))
-              (fx- sp (i64-vec-ref fs (fx+ i 1))) nil)))
-        (let* ((nps (i64-vec-ref fs (fx+ i 1)))
-               (nls (i64-vec-ref fs (fx+ i 2)))
+            (host-args st px code ret sp fp mem msz (fx- fuel hcost) depth f tail (ftype-params (func-type (px-m px) f))
+              (fx- sp (iref fs (fx+ i 1))) nil)))
+        (let* ((nps (iref fs (fx+ i 1)))
+               (nls (iref fs (fx+ i 2)))
                (nfp (fx- sp nps))
-               (top (fx+ nfp (i64-vec-ref fs (fx+ i 3))))
+               (top (fx+ nfp (iref fs (fx+ i 3))))
                (zcost (fxshr (fx- nls nps) 6)))
           (cond
             ((fx>= depth (px-maxdepth px)) (trap st mem msz fuel "wasm: call stack exhausted"))
@@ -1281,39 +1287,39 @@
             ((fx> top (len st))
              (if (fx> top (px-maxslots px))
                (trap st mem msz fuel "wasm: call stack exhausted")
-               (do-call px code ret (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f tail)))
-            (t (run px code entry (frame-init st nfp nps nls ret fp) (fx+ nfp (fx+ nls 2)) nfp mem msz
+               (do-call (grow-st st top (px-maxslots px)) px code ret sp fp mem msz fuel depth f tail)))
+            (t (run (frame-init st nfp nps nls ret fp) px code entry (fx+ nfp (fx+ nls 2)) nfp mem msz
                  (fx- fuel zcost) (fx+ depth 1))))))))
 
   ;; Tail call of f from the frame at fp (cur-nls local slots): the arguments replace the frame, which keeps its
   ;; return pc and caller; a host callee's results (not counted by validation) get stack room first. Moving the
   ;; arguments and zeroing a defined callee's locals costs one more unit of fuel per 64 slots of its frame, and a host
   ;; callee costs what a call to it does.
-  (def- do-tail ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+  (def- do-tail ((st !i64-vec) (px Px) (code i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                  (f i64) (cur-nls i64)) -> RunOut
-    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (i64-vec-ref fs i))
-           (ret (i64-vec-ref st (fx+ fp cur-nls)))
-           (cfp (i64-vec-ref st (fx+ fp (fx+ cur-nls 1)))))
+    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (iref fs i))
+           (ret (iref st (fx+ fp cur-nls)))
+           (cfp (iref st (fx+ fp (fx+ cur-nls 1)))))
       (if (fx< entry 0)
-        (let* ((base (fx- sp (i64-vec-ref fs (fx+ i 1))))
-               (top (fx+ base (i64-vec-ref (wcomp-fnrs c) f)))
+        (let* ((base (fx- sp (iref fs (fx+ i 1))))
+               (top (fx+ base (iref (wcomp-fnrs c) f)))
                (hcost (host-cost c f)))
           (cond
             ((fx> top (px-maxslots px)) (trap st mem msz fuel "wasm: call stack exhausted"))
             ((fx< fuel hcost) (trap st mem msz fuel "wasm: out of fuel"))
-            ((fx> top (len st)) (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls))
-            (t (host-args px code (fxor (fxshl cur-nls 1) 1) st sp fp mem msz (fx- fuel hcost) depth f t
+            ((fx> top (len st)) (do-tail (grow-st st top (px-maxslots px)) px code sp fp mem msz fuel depth f cur-nls))
+            (t (host-args st px code (fxor (fxshl cur-nls 1) 1) sp fp mem msz (fx- fuel hcost) depth f t
                  (ftype-params (func-type (px-m px) f)) base nil))))
-        (let* ((nps (i64-vec-ref fs (fx+ i 1)))
-               (nls (i64-vec-ref fs (fx+ i 2)))
-               (top (fx+ fp (i64-vec-ref fs (fx+ i 3))))
+        (let* ((nps (iref fs (fx+ i 1)))
+               (nls (iref fs (fx+ i 2)))
+               (top (fx+ fp (iref fs (fx+ i 3))))
                (zcost (fxshr nls 6)))
           (cond
             ((fx< fuel zcost) (trap st mem msz fuel "wasm: out of fuel"))
             ((fx> top (len st))
              (if (fx> top (px-maxslots px))
                (trap st mem msz fuel "wasm: call stack exhausted")
-               (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls)))
+               (do-tail (grow-st st top (px-maxslots px)) px code sp fp mem msz fuel depth f cur-nls)))
             (t (let (((moved !i64-vec) (move-slots st (fx- sp nps) fp nps)))
                  (continue-at entry
                    (if (fx= cur-nls nls)
@@ -1328,30 +1334,30 @@
   ;; Extra fuel of a call to host import f: one unit per 64 of the argument and result slots it reads into values and
   ;; writes back.
   (def- host-cost ((c WComp) (f i64)) -> i64
-    (fxshr (fx+ (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 1)) (i64-vec-ref (wcomp-fnrs c) f)) 6))
+    (fxshr (fx+ (iref (wcomp-frames c) (fx+ (fxshl f 2) 1)) (iref (wcomp-fnrs c) f)) 6))
 
   ;; Reads host-call arguments of types ts from slot pos, then invokes import f (tail: ret encodes 2*nls+1); results
   ;; that would pass the end of the value stack trap.
-  (def- host-args ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- host-args ((st !i64-vec) (px Px) (code i64-vec) (ret i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                    (depth i64) (f i64) (tail bool) (ts (list i64)) (pos i64) (acc (list WasmVal))) -> RunOut
     (if (null ts)
-      (let* ((nps (i64-vec-ref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
+      (let* ((nps (iref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
              (res ((at (px-hosts px) f) (reverse acc))))
         (match res
           ((r/Err e) (trap st mem msz fuel (cat "wasm: host: " e)))
           ((r/Ok vals)
            (cond
              ((not (vals-match (ftype-results (func-type (px-m px) f)) vals)) (trap st mem msz fuel "wasm: host: result type mismatch"))
-             ((fx> (fx+ (fx- sp nps) (i64-vec-ref (wcomp-fnrs (px-c px)) f)) (len st)) (trap st mem msz fuel "wasm: call stack exhausted"))
-             (t (host-push px code ret st (fx- sp nps) fp mem msz fuel depth f tail vals))))))
+             ((fx> (fx+ (fx- sp nps) (iref (wcomp-fnrs (px-c px)) f)) (len st)) (trap st mem msz fuel "wasm: call stack exhausted"))
+             (t (host-push st px code ret (fx- sp nps) fp mem msz fuel depth f tail vals))))))
       (let* ((t (car ts))
              (n (tslots t))
-             (w0 (i64-vec-ref st pos))
-             (w1 (if (fx>= n 2) (i64-vec-ref st (fx+ pos 1)) 0))
-             (w2 (if (fx>= n 4) (i64-vec-ref st (fx+ pos 2)) 0))
-             (w3 (if (fx>= n 4) (i64-vec-ref st (fx+ pos 3)) 0))
+             (w0 (iref st pos))
+             (w1 (if (fx>= n 2) (iref st (fx+ pos 1)) 0))
+             (w2 (if (fx>= n 4) (iref st (fx+ pos 2)) 0))
+             (w3 (if (fx>= n 4) (iref st (fx+ pos 3)) 0))
              (v (slot-val t w0 w1 w2 w3)))
-        (host-args px code ret st sp fp mem msz fuel depth f tail (cdr ts) (fx+ pos (tslots t)) (cons v acc)))))
+        (host-args st px code ret sp fp mem msz fuel depth f tail (cdr ts) (fx+ pos (tslots t)) (cons v acc)))))
 
   ;; True when host results match the expected result types.
   (def- vals-match ((ts (list i64)) (vs (list WasmVal))) -> bool
@@ -1366,14 +1372,14 @@
     (match v ((WI32 _) 127) ((WI64 _ _) 126) ((WF32 _) 125) ((WF64 _ _) 124) ((WV128 _ _ _ _) 123)))
 
   ;; Pushes host results from sp, then continues after the call (or returns, for a tail call).
-  (def- host-push ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- host-push ((st !i64-vec) (px Px) (code i64-vec) (ret i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                    (depth i64) (f i64) (tail bool) (vals (list WasmVal))) -> RunOut
     (if (null vals)
       (if tail
-        (do-return px code st sp fp mem msz fuel depth (i64-vec-ref (wcomp-fnrs (px-c px)) f) (fxshr ret 1))
+        (do-return st px code sp fp mem msz fuel depth (iref (wcomp-fnrs (px-c px)) f) (fxshr ret 1))
         (continue-at ret st sp fuel))
       (let ((v (car vals)))
-        (host-push px code ret (put-val st sp v) (fx+ sp (tslots (wasm-val-type v))) fp mem msz fuel depth f tail
+        (host-push (put-val st sp v) px code ret (fx+ sp (tslots (wasm-val-type v))) fp mem msz fuel depth f tail
           (cdr vals)))))
 
   ;; Writes the u32 words of v into slots from p (one for i32 and f32, two for i64 and f64, four for v128).
@@ -1390,7 +1396,7 @@
     (if (fx<= (fx- hi lo) 1)
       lo
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx> (i64-vec-ref (wcomp-frames c) (fxshl mid 2)) p) (func-of-pc c p lo mid) (func-of-pc c p mid hi)))))
+        (if (fx> (iref (wcomp-frames c) (fxshl mid 2)) p) (func-of-pc c p lo mid) (func-of-pc c p mid hi)))))
 
   ;; Innermost exception region of function f containing p, or -1: a binary search of the function's boundary table for
   ;; the last boundary at or before p (O(log n) however many regions the function holds).
@@ -1418,31 +1424,31 @@
         (t -1))))
 
   ;; Searches for a handler of an exception thrown at p in the frame at fp (payload of np slots at src).
-  (def- exn-throw ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+  (def- exn-throw ((st !i64-vec) (px Px) (code i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
                    (tag i64) (src i64) (np i64) (p i64)) -> RunOut
     (let* ((c (px-c px))
            (f (func-of-pc c p (wasmmodule-nfimp (px-m px)) (fxshr (len (wcomp-frames c)) 2))))
-      (exn-region px code st fp mem msz fuel depth tag src np f (region-at c f p))))
+      (exn-region st px code fp mem msz fuel depth tag src np f (region-at c f p))))
 
   ;; Tries region r of function f, then its successor; with no region left the exception unwinds to the caller. Each
   ;; region passed without a handler and each frame unwound costs one unit of fuel, and a handler pays one unit per 64
   ;; payload slots it copies, so a throw through deep try nests or a rethrow loop stays bounded. A handler record that
   ;; would pass the end of the value stack traps instead of writing out of bounds.
-  (def- exn-region ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64) (tag i64)
+  (def- exn-region ((st !i64-vec) (px Px) (code i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64) (tag i64)
                     (src i64) (np i64) (f i64) (r i64)) -> RunOut
     (let ((c (px-c px)))
       (if (fx< r 0)
-        (let* ((nls (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 2)))
-               (ret (i64-vec-ref st (fx+ fp nls)))
-               (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1)))))
+        (let* ((nls (iref (wcomp-frames c) (fx+ (fxshl f 2) 2)))
+               (ret (iref st (fx+ fp nls)))
+               (cfp (iref st (fx+ fp (fx+ nls 1)))))
           (cond
             ((fx< ret 0) (trap st mem msz fuel "wasm: uncaught exception"))
             ((fx<= fuel 0) (trap st mem msz fuel "wasm: out of fuel"))
-            (t (exn-throw px code st cfp mem msz (fx- fuel 1) (fx- depth 1) tag src np (fx- ret 1)))))
+            (t (exn-throw st px code cfp mem msz (fx- fuel 1) (fx- depth 1) tag src np (fx- ret 1)))))
         (let ((h (if (fx= (at (wcomp-rkind c) r) 1) -1 (find-handler c r tag))))
           (cond
             ((and (fx< h 0) (fx<= fuel 0)) (trap st mem msz fuel "wasm: out of fuel"))
-            ((fx< h 0) (exn-region px code st fp mem msz (fx- fuel 1) depth tag src np f (at (wcomp-rnext c) r)))
+            ((fx< h 0) (exn-region st px code fp mem msz (fx- fuel 1) depth tag src np f (at (wcomp-rnext c) r)))
             (t
              (let* ((dst (fx+ fp (at (wcomp-rheight c) r)))
                     (hid (wcomp-hid c))
@@ -1458,82 +1464,88 @@
                       (fx- fuel mcost))))))))))))
 
   ;; Control, call, exception, memory-size and bulk-memory instructions.
-  (def- run-ctl ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+  (def- run-ctl ((st !i64-vec) (px Px) (code i64-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
                  (depth i64) (op i64)) -> RunOut
     (case op
       (0 (trap st mem msz fuel "wasm: trap: unreachable"))
-      (7 (let* ((n (i64-vec-ref code (fx+ pc 1)))
-                (idx (i64-vec-ref st (fx- sp 1)))
+      (3 (let ((dst (fx+ fp (iref code (fx+ pc 3)))) (keep (iref code (fx+ pc 2))))
+           (if (fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel")
+             (continue-at (iref code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- fuel (fxshr keep 6))))))
+      (4 (let ((dst (fx+ fp (iref code (fx+ pc 3)))) (keep (iref code (fx+ pc 2))))
+           (if (fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel")
+             (continue-at (iref code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) (fx- fuel (fxshr keep 6))))))
+      (7 (let* ((n (iref code (fx+ pc 1)))
+                (idx (iref st (fx- sp 1)))
                 (e (fx+ (fx+ pc 4) (fx* 3 (if (fx< idx n) idx n))))
-                (tgt (i64-vec-ref code e))
-                (keep (i64-vec-ref code (fx+ e 1)))
-                (dst (fx+ fp (i64-vec-ref code (fx+ e 2)))))
+                (tgt (iref code e))
+                (keep (iref code (fx+ e 1)))
+                (dst (fx+ fp (iref code (fx+ e 2)))))
            (cond
-             ((fx< tgt 0) (do-return px code st (fx- sp 1) fp mem msz fuel depth (i64-vec-ref code (fx+ pc 2)) (i64-vec-ref code (fx+ pc 3))))
+             ((fx< tgt 0) (do-return st px code (fx- sp 1) fp mem msz fuel depth (iref code (fx+ pc 2)) (iref code (fx+ pc 3))))
              ((fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel"))
              (t (continue-at tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep)
                   (fx- fuel (fxshr keep 6)))))))
       (8
-        (let* ((tag (i64-vec-ref code (fx+ pc 1)))
+        (let* ((tag (iref code (fx+ pc 1)))
                (np (at (wcomp-tagslots (px-c px)) tag)))
-          (exn-throw px code st fp mem msz fuel depth tag (fx- sp np) np pc)))
-      (9 (let* ((hp (fx+ fp (i64-vec-ref code (fx+ pc 1))))
-                (tag (i64-vec-ref st hp)))
-           (exn-throw px code st fp mem msz fuel depth tag (fx+ hp 1) (at (wcomp-tagslots (px-c px)) tag) pc)))
+          (exn-throw st px code fp mem msz fuel depth tag (fx- sp np) np pc)))
+      (9 (let* ((hp (fx+ fp (iref code (fx+ pc 1))))
+                (tag (iref st hp)))
+           (exn-throw st px code fp mem msz fuel depth tag (fx+ hp 1) (at (wcomp-tagslots (px-c px)) tag) pc)))
       ((12 14)
-       (let* ((idx (i64-vec-ref st (fx- sp 1)))
-              (tab (at (px-tabs px) (i64-vec-ref code (fx+ pc 2)))))
+       (let* ((idx (iref st (fx- sp 1)))
+              (tab (at (px-tabs px) (iref code (fx+ pc 2)))))
          (if (fx>= idx (len tab)) (trap st mem msz fuel "wasm: trap: undefined element")
-           (let ((callee (i64-vec-ref tab idx)))
+           (let ((callee (iref tab idx)))
              (cond
                ((fx< callee 0) (trap st mem msz fuel "wasm: trap: uninitialized element"))
-               ((not (fx= (i64-vec-ref (wcomp-fcanon (px-c px)) callee) (i64-vec-ref code (fx+ pc 1))))
+               ((not (fx= (iref (wcomp-fcanon (px-c px)) callee) (iref code (fx+ pc 1))))
                 (trap st mem msz fuel "wasm: trap: indirect call type mismatch"))
-               ((fx= op 12) (do-call px code (fx+ pc 3) st (fx- sp 1) fp mem msz fuel depth callee nil))
-               (t (do-tail px code st (fx- sp 1) fp mem msz fuel depth callee (i64-vec-ref code (fx+ pc 3)))))))))
-      (13 (do-tail px code st sp fp mem msz fuel depth (i64-vec-ref code (fx+ pc 1)) (i64-vec-ref code (fx+ pc 2))))
-      (16 (let ((c (i64-vec-ref st (fx- sp 1)))
-                (n (i64-vec-ref code (fx+ pc 1))))
+               ((fx= op 12) (do-call st px code (fx+ pc 3) (fx- sp 1) fp mem msz fuel depth callee nil))
+               (t (do-tail st px code (fx- sp 1) fp mem msz fuel depth callee (iref code (fx+ pc 3)))))))))
+      (13 (do-tail st px code sp fp mem msz fuel depth (iref code (fx+ pc 1)) (iref code (fx+ pc 2))))
+      (16 (let ((c (iref st (fx- sp 1)))
+                (n (iref code (fx+ pc 1))))
             (cond
               ((fx= n 1)
-               (let ((v (if (fx= c 0) (i64-vec-ref st (fx- sp 2)) (i64-vec-ref st (fx- sp 3)))))
+               (let ((v (if (fx= c 0) (iref st (fx- sp 2)) (iref st (fx- sp 3)))))
                  (continue-at (fx+ pc 2) (put st (fx- sp 3) v) (fx- sp 2) fuel)))
               ((fx= n 2)
-               (let ((lo (if (fx= c 0) (i64-vec-ref st (fx- sp 3)) (i64-vec-ref st (fx- sp 5))))
-                     (hi (if (fx= c 0) (i64-vec-ref st (fx- sp 2)) (i64-vec-ref st (fx- sp 4)))))
+               (let ((lo (if (fx= c 0) (iref st (fx- sp 3)) (iref st (fx- sp 5))))
+                     (hi (if (fx= c 0) (iref st (fx- sp 2)) (iref st (fx- sp 4)))))
                  (continue-at (fx+ pc 2) (put (put st (fx- sp 5) lo) (fx- sp 4) hi) (fx- sp 3) fuel)))
               (t (let ((a (fx- (fx- sp 1) (fx* 2 n))))
                    (continue-at (fx+ pc 2) (if (fx= c 0) (move-slots st (fx+ a n) a n) st) (fx- (fx- sp 1) n) fuel))))))
-      (17 (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 2))))
-                (keep (i64-vec-ref code (fx+ pc 1))))
+      (17 (let ((dst (fx+ fp (iref code (fx+ pc 2))))
+                (keep (iref code (fx+ pc 1))))
             (if (fx< fuel (fxshr keep 6))
               (trap st mem msz fuel "wasm: out of fuel")
               (continue-at (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- fuel (fxshr keep 6))))))
-      (18 (if (fx= (i64-vec-ref st (fx- sp 1)) 0)
+      (18 (if (fx= (iref st (fx- sp 1)) 0)
             (continue-at (fx+ pc 3) st (fx- sp 1) fuel)
-            (do-return px code st (fx- sp 1) fp mem msz fuel depth (i64-vec-ref code (fx+ pc 1)) (i64-vec-ref code (fx+ pc 2)))))
+            (do-return st px code (fx- sp 1) fp mem msz fuel depth (iref code (fx+ pc 1)) (iref code (fx+ pc 2)))))
       (63 (continue-at (fx+ pc 1) (put st sp (fxshr msz 16)) (fx+ sp 1) fuel))
-      (64 (let* ((n (i64-vec-ref st (fx- sp 1)))
+      (64 (let* ((n (iref st (fx- sp 1)))
                  (old (fxshr msz 16))
                  (new (fx+ old n)))
             (if (fx> new (px-maxpages px))
               (continue-at (fx+ pc 1) (put st (fx- sp 1) 4294967295) sp fuel)
               (let ((lanes (fxshl new 14)))
                 (if (fx<= lanes (len mem))
-                  (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp mem (fxshl new 16) fuel depth)
+                  (run (put st (fx- sp 1) old) px code (fx+ pc 1) sp fp mem (fxshl new 16) fuel depth)
                   (let* ((cap (fxshl (px-maxpages px) 14))
                          (dbl (fx* 2 (len mem)))
                          (want (if (fx> dbl lanes) dbl lanes)))
-                    (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp (grow-mem mem (if (fx> want cap) cap want) (fxshr msz 2))
+                    (run (put st (fx- sp 1) old) px code (fx+ pc 1) sp fp (grow-mem mem (if (fx> want cap) cap want) (fxshr msz 2))
                       (fxshl new 16) fuel depth)))))))
       ((216 218 219)
        (with-top (d s n)
          (let ((cost (fxshr n 6)))
            (case op
-             (216 (let* ((seg (i64-vec-ref code (fx+ pc 1)))
+             (216 (let* ((seg (iref code (fx+ pc 1)))
                          (dd (wcomp-ngslots (px-c px)))
                          (wd (at (wasmmodule-datas (px-m px)) seg))
-                         (slen (if (fx= (i64-vec-ref st (fx+ dd seg)) 0) (wdata-len wd) 0)))
+                         (slen (if (fx= (iref st (fx+ dd seg)) 0) (wdata-len wd) 0)))
                     (cond
                       ((or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
                        (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
@@ -1550,11 +1562,11 @@
                      ((fx> (fx+ d n) msz) (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
                      ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
                      (t (store-at (fx+ pc 1) (fx- sp 3) (fill-mem mem d (fxand s 255) n) (fx- fuel cost)))))))))
-      (217 (continue-at (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (i64-vec-ref code (fx+ pc 1))) 1) sp fuel))
-      (220 (continue-at (fx+ pc 2) (move-slots st (fx+ fp (i64-vec-ref code (fx+ pc 1))) sp 4) (fx+ sp 4) fuel))
-      (221 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (i64-vec-ref code (fx+ pc 1))) 4) (fx- sp 4) fuel))
-      (222 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (i64-vec-ref code (fx+ pc 1))) 4) sp fuel))
-      (223 (let ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1)))))
+      (217 (continue-at (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (iref code (fx+ pc 1))) 1) sp fuel))
+      (220 (continue-at (fx+ pc 2) (move-slots st (fx+ fp (iref code (fx+ pc 1))) sp 4) (fx+ sp 4) fuel))
+      (221 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (iref code (fx+ pc 1))) 4) (fx- sp 4) fuel))
+      (222 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (iref code (fx+ pc 1))) 4) sp fuel))
+      (223 (let ((ea (fx+ (iref st (fx- sp 1)) (iref code (fx+ pc 1)))))
              (if (fx> (fx+ ea 16) msz)
                (trap st mem msz fuel "wasm: trap: out of bounds memory access")
                (let* ((w (fxshr ea 2))
@@ -1567,11 +1579,11 @@
                  (continue-at (fx+ pc 2)
                    (put4 st (fx- sp 1) (rd-lanes l0 l1 sh 4) (rd-lanes l1 l2 sh 4) (rd-lanes l2 l3 sh 4)
                      (rd-lanes l3 l4 sh 4)) (fx+ sp 3) fuel)))))
-      (224 (let* ((ea (fx+ (i64-vec-ref st (fx- sp 5)) (i64-vec-ref code (fx+ pc 1))))
-                  (v0 (i64-vec-ref st (fx- sp 4)))
-                  (v1 (i64-vec-ref st (fx- sp 3)))
-                  (v2 (i64-vec-ref st (fx- sp 2)))
-                  (v3 (i64-vec-ref st (fx- sp 1))))
+      (224 (let* ((ea (fx+ (iref st (fx- sp 5)) (iref code (fx+ pc 1))))
+                  (v0 (iref st (fx- sp 4)))
+                  (v1 (iref st (fx- sp 3)))
+                  (v2 (iref st (fx- sp 2)))
+                  (v3 (iref st (fx- sp 1))))
              (if (fx> (fx+ ea 16) msz)
                (trap st mem msz fuel "wasm: trap: out of bounds memory access")
                (let ((w (fxshr ea 2))
@@ -1587,10 +1599,10 @@
                           (n4 (wr-lane-hi (i32-vec-ref mem (fx+ w 4)) v3 sh 4)))
                      (store-at (fx+ pc 2) (fx- sp 5)
                        (put (put (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) (fx+ w 3) n3) (fx+ w 4) n4) fuel)))))))
-      (225 (let ((w0 (i64-vec-ref code (fx+ pc 1)))
-                 (w1 (i64-vec-ref code (fx+ pc 2)))
-                 (w2 (i64-vec-ref code (fx+ pc 3)))
-                 (w3 (i64-vec-ref code (fx+ pc 4))))
+      (225 (let ((w0 (iref code (fx+ pc 1)))
+                 (w1 (iref code (fx+ pc 2)))
+                 (w2 (iref code (fx+ pc 3)))
+                 (w3 (iref code (fx+ pc 4))))
              (continue-at (fx+ pc 5) (put4 st sp w0 w1 w2 w3) (fx+ sp 4) fuel)))
       (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op))))))
 
@@ -1753,7 +1765,7 @@
                   (let* (((mem0 !i32-vec) (i32-vec-make (fxshl pages 14) 0))
                          (mem (init-datas m c gvt vals mem0 msz 0))
                          (px (make-px m c (wcomp-code c) (apply vec hl) tabs maxp (wasmconfig-max-depth cfg) (wasmconfig-max-slots cfg)
-                               (if (wcomp-needs-fp c) (pow2-table) (f64-vec-from-list nil)) (len (wasmmodule-datas m)) ng))
+                               (if (wcomp-needs-fp c) (pow2-table) (f64-vec-make 0 0.0)) (len (wasmmodule-datas m)) ng))
                          (inst (make-wasminstance px gstate mem msz)))
                     (if (fx< (wasmmodule-start m) 0)
                       (r/Ok inst)
@@ -1783,8 +1795,8 @@
   ;; Wasm value of type t read from slot pos of a (non-unique) slot vector.
   (def- slot-val4 ((st i64-vec) (t i64) (pos i64)) -> WasmVal
     (let ((n (tslots t)))
-      (slot-val t (i64-vec-ref st pos) (if (fx>= n 2) (i64-vec-ref st (fx+ pos 1)) 0) (if (fx>= n 4) (i64-vec-ref st (fx+ pos 2)) 0)
-        (if (fx>= n 4) (i64-vec-ref st (fx+ pos 3)) 0))))
+      (slot-val t (iref st pos) (if (fx>= n 2) (iref st (fx+ pos 1)) 0) (if (fx>= n 4) (iref st (fx+ pos 2)) 0)
+        (if (fx>= n 4) (iref st (fx+ pos 3)) 0))))
 
   ;; Runs function f of inst with args under a fuel budget; its frame (parameters included) must fit max-slots above
   ;; the global slots.
@@ -1795,34 +1807,34 @@
            (ft (func-type m f)))
       (cond
         ((not (vals-match (ftype-params ft) args)) (r/Err "wasm: argument type mismatch"))
-        ((fx< (i64-vec-ref (wcomp-frames c) (fxshl f 2)) 0)
+        ((fx< (iref (wcomp-frames c) (fxshl f 2)) 0)
          (match ((at (px-hosts px) f) args)
            ((r/Ok vs) (if (vals-match (ftype-results ft) vs) (r/Ok (make-wasmoutcome vs inst fuel)) (r/Err "wasm: host: result type mismatch")))
            ((r/Err e) (r/Err (cat "wasm: host: " e)))))
         (t
          (let* ((gs (wasminstance-globals inst))
                 (base (len gs))
-                (need (fx+ base (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 3)))))
+                (need (fx+ base (iref (wcomp-frames c) (fx+ (fxshl f 2) 3)))))
            (if (fx> need (px-maxslots px))
              (r/Err "wasm: call stack exhausted")
              (invoke-defined inst f ft args fuel need)))))))
 
-  ;; Runs defined function f of inst on a fresh value stack of at least need slots (need fits max-slots) and a
-  ;; private copy of linear memory, then collects its results and the updated instance.
+  ;; Runs defined function f of inst on a fresh value stack of at least need slots and a single-copy private memory.
   (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
     (let* ((px (wasminstance-px inst))
            (gs (wasminstance-globals inst))
            (base (len gs))
-           (nps (i64-vec-ref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
-           (cap (if (fx> need 128) need 128))
+           (nps (iref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
+           (cap (if (fx> need 16) need 16))
            ((st0 !i64-vec) (i64-vec-make (if (fx> cap (px-maxslots px)) (px-maxslots px) cap) 0))
-           ((st1 !i64-vec) (push-args (copy-slots st0 gs 0 base) base args))
+           ((st1 !i64-vec) (push-args (if (fx= base 0) st0 (copy-slots st0 gs 0 base)) base args))
            (m0 (wasminstance-mem inst))
-           ((mem !i32-vec) (i32-vec-add m0 (i32-vec-make (len m0) 0)))
-           (out (do-call px (px-code px) -1 st1 (fx+ base nps) -1 mem (wasminstance-msz inst) fuel 0 f nil)))
+           (mlen (len m0))
+           ((mem !i32-vec) (if (fx= mlen 0) (i32-vec-make 0 0) (i32-vec-add m0 (i32-vec-make mlen 0))))
+           (out (do-call st1 px (px-code px) -1 (fx+ base nps) -1 mem (wasminstance-msz inst) fuel 0 f nil)))
       (if (fx= (runout-status out) 0)
         (r/Ok (make-wasmoutcome (read-results (runout-st out) (runout-base out) (ftype-results ft) nil)
-                (make-wasminstance px (globals-prefix (runout-st out) base) (runout-mem out) (runout-msz out))
+                (make-wasminstance px (if (fx= base 0) gs (globals-prefix (runout-st out) base)) (runout-mem out) (runout-msz out))
                 (runout-fuel out)))
         (r/Err (runout-msg out)))))
 
@@ -1877,19 +1889,12 @@
   (def wasm-memory-size ((inst WasmInstance)) -> i64
     (wasminstance-msz inst))
 
-  ;; Bytes [addr, addr+n) of linear memory.
+  ;; Bytes [addr, addr+n) of linear memory via single-buffer strbuf extraction.
   (def wasm-memory-read ((inst WasmInstance) (addr i64) (n i64)) -> (r/Result str str)
     (let ((msz (wasminstance-msz inst)))
       (if (or (fx< addr 0) (fx< n 0) (fx> addr msz) (fx> n msz) (fx> (fx+ addr n) msz))
         (r/Err "wasm: out of bounds memory access")
-        (let* ((a0 (fxand addr (fxxor 3 -1)))
-               (chunks (mem-chunks (wasminstance-mem inst) (fxshr a0 2) (fxshr (fx+ (fx+ addr n) 3) 2) nil))
-               (all (bytes-concat chunks)))
-          (r/Ok (sub all (fx- addr a0) (fx+ (fx- addr a0) n)))))))
-
-  ;; Little-endian 4-byte strings of lanes i..n-1.
-  (def- mem-chunks ((mem i32-vec) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc) (mem-chunks mem (fx+ i 1) n (cons (bytes-u32 (fxand (i32-vec-ref mem i) 4294967295)) acc))))
+        (r/Ok (mem-read-str (wasminstance-mem inst) addr n)))))
 
   ;; Instance with bytes written into linear memory at addr.
   (def wasm-memory-write ((inst WasmInstance) (addr i64) (bytes str)) -> (r/Result WasmInstance str)
@@ -1897,7 +1902,8 @@
           (m0 (wasminstance-mem inst)))
       (if (or (fx< addr 0) (fx> addr msz) (fx> (fx+ addr (len bytes)) msz))
         (r/Err "wasm: out of bounds memory access")
-        (let (((mem !i32-vec) (i32-vec-add m0 (i32-vec-make (len m0) 0))))
+        (let* ((mlen (len m0))
+               ((mem !i32-vec) (if (fx= mlen 0) (i32-vec-make 0 0) (i32-vec-add m0 (i32-vec-make mlen 0)))))
           (r/Ok (make-wasminstance (wasminstance-px inst) (wasminstance-globals inst) (init-mem mem addr bytes 0 (len bytes)) msz))))))
 
   ;; Value of the global exported as name.
@@ -1940,31 +1946,14 @@
   (def wasm-f64-hl ((hi i64) (lo i64)) -> WasmVal
     (WF64 (fxand lo 4294967295) (fxand hi 4294967295)))
 
-  ;; f64 value of a native float.
+  ;; f64 value of a native float (lazily materializes pow2-table only for subnormals/extremes).
   (def wasm-f64 ((x f64)) -> WasmVal
-    (bind ((lo i64) (hi i64)) (f64-bits (pow2-table) x)
+    (bind ((lo i64) (hi i64)) (f64-bits (f64-vec-make 0 0.0) x)
       (WF64 lo hi)))
 
-  ;; f32 value of a native float (rounded to nearest even).
+  ;; f32 value of a native float (rounded to nearest even; avoids pow2-table on normal values).
   (def wasm-f32 ((x f64)) -> WasmVal
-    (WF32 (f32-bits (pow2-table) x)))
-
-  ;; Signed decimal of a 64-bit lo/hi pair.
-  (def- i64-dec ((lo i64) (hi i64)) -> str
-    (if (fx>= hi 2147483648)
-      (bind ((ml i64) (mh i64)) (neg64 lo hi) (cat "-" (u64-dec ml mh)))
-      (u64-dec lo hi)))
-
-  ;; Unsigned decimal of a 64-bit lo/hi pair (base 10^8 chunks keep every step in fixnum range).
-  (def- u64-dec ((lo i64) (hi i64)) -> str
-    (if (fx< hi 268435456)
-      (str (fx+ (fxshl hi 32) lo))
-      (let* ((qh (fx/ hi 100000000))
-             (r1 (fx- hi (fx* qh 100000000)))
-             (t (fx+ (fxshl r1 32) lo))
-             (ql (fx/ t 100000000))
-             (r (fx- t (fx* ql 100000000))))
-        (cat (u64-dec (fxand ql 4294967295) (fx+ qh (fxshr ql 32))) (pad0 (str r) 8)))))
+    (WF32 (f32-bits (f64-vec-make 0 0.0) x)))
 
   ;; Text form of a value: "i32:-1", "i64:5", "f32:0x7fc00000", "f64:0x3ff0000000000000", "v128:0x" and 32 digits.
   (def wasm-val-str ((v WasmVal)) -> str
@@ -1992,9 +1981,9 @@
          (if (and (fx< sh 268435456) (fx>= sh -268435456)) (fx+ (fxshl sh 32) lo) nil)))
       (_ nil)))
 
-  ;; Native value of an f32 or f64, otherwise nil.
+  ;; Native value of an f32 or f64, otherwise nil (avoids pow2-table on normal values).
   (def wasm-val-f64 ((v WasmVal)) -> (? f64)
     (match v
-      ((WF32 b) (f32-of (pow2-table) b))
-      ((WF64 lo hi) (f64-of (pow2-table) lo hi))
+      ((WF32 b) (f32-of (f64-vec-make 0 0.0) b))
+      ((WF64 lo hi) (f64-of (f64-vec-make 0 0.0) lo hi))
       (_ nil))))

@@ -7,25 +7,44 @@
   (import unicode_data_prop :as prop)
 
   ;; Limits apply to Unicode scalar counts, not UTF-8 bytes or graphemes.
-  (struct WordPiece (vocab (map str i64)) (unknown i64) (maximum i64) (uncased bool) (first-bytes i64) (tail-bytes i64))
+  ;; Precomputed continuation vocab, single-ASCII tables, and length bitmasks eliminate "##" concats and dead probes.
+  (struct WordPiece (vocab (map str i64)) (tail-vocab (map str i64)) (first-ascii i32-vec) (tail-ascii i32-vec)
+    (unknown i64) (maximum i64) (uncased bool) (first-bytes i64) (tail-bytes i64) (first-mask i64) (tail-mask i64))
 
-  ;; Validates spellings/IDs while computing separate first and continuation byte caps.
-  (def- vocab-caps ((v (map str i64)) (keys (list str)) (first i64) (tail i64)) -> (values i64 i64)
-    (if (null keys) (values first tail)
+  ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
+  (defmacro printable7? (w)
+    `(let ((w# ,w))
+       (fx= (fxand (fxor w# (fxor (fx- w# 9042521604759584) (fx+ w# 282578800148737))) 36170086419038336) 0)))
+
+  ;; Sets bit len (for 1..58) or bit 59 (for len >= 59) in the byte-length existence mask.
+  (def- len-bit ((n i64)) -> i64
+    (fxshl 1 (if (fx>= n 59) 59 n)))
+
+  ;; Validates spellings/IDs while populating continuation vocab, ASCII tables, length masks, and byte caps.
+  (def- vocab-build ((fa !i32-vec) (ta !i32-vec) (v (map str i64)) (keys (list str)) (tv (map str i64))
+                     (first i64) (tail i64) (fm i64) (tm i64))
+                     -> (values i32-vec i32-vec (map str i64) i64 i64 i64 i64)
+    (if (null keys) (values fa ta tv first tail fm tm)
       (let* ((s (car keys)) (id (get-or v s -1)) (n (len s)))
         (if (or (fx= n 0) (fx> n 4100) (fx< id 0) (fx> id 2147483647) (fx< (utf/valid-to s 0 n) n))
-          (values -1 0)
-          (let ((suffix (if (string-eq-at s 0 "##") (fx- n 2) 0)))
-            (vocab-caps v (cdr keys) (if (fx> n first) n first) (if (fx> suffix tail) suffix tail)))))))
+          (values fa ta tv -1 0 0 0)
+          (let* ((is-tail (and (fx> n 2) (string-eq-at s 0 "##")))
+                 (suffix (if is-tail (fx- n 2) 0))
+                 (tv1 (if is-tail (put tv (sub s 2 n) id) tv))
+                 ((fa1 !i32-vec) (if (and (fx= n 1) (fx< (byte s 0) 128)) (i32-vec-set fa (byte s 0) id) fa))
+                 ((ta1 !i32-vec) (if (and is-tail (fx= n 3) (fx< (byte s 2) 128)) (i32-vec-set ta (byte s 2) id) ta)))
+            (vocab-build fa1 ta1 v (cdr keys) tv1 (if (fx> n first) n first) (if (fx> suffix tail) suffix tail)
+              (fxor fm (len-bit n)) (if is-tail (fxor tm (len-bit suffix)) tm)))))))
 
   ;; Validates the vocabulary and configured unknown token before accepting it.
   (def wordpiece-new ((v (map str i64)) (unknown str) (max-chars i64) (uncased bool)) -> (res/Result WordPiece str)
     (let ((id (get-or v unknown -1)))
       (if (or (fx< id 0) (fx< max-chars 1) (fx> max-chars 1024) (fx> (len v) 1048576))
         (res/Err "wordpiece: invalid vocabulary, unknown token or character cap")
-        (bind ((first i64) (tail i64)) (vocab-caps v (map-keys v) 0 0)
+        (bind ((fa i32-vec) (ta i32-vec) (tv (map str i64)) (first i64) (tail i64) (fm i64) (tm i64))
+          (vocab-build (i32-vec-make 128 -1) (i32-vec-make 128 -1) v (map-keys v) (map) 0 0 0 0)
           (if (fx< first 0) (res/Err "wordpiece: invalid vocabulary")
-            (res/Ok (make-wordpiece v id max-chars uncased first tail)))))))
+            (res/Ok (make-wordpiece v tv fa ta id max-chars uncased first tail fm tm)))))))
 
   ;; Restricts candidate length by the vocabulary, rounding down to a UTF-8 boundary.
   (def- candidate-end ((s str) (i i64) (n i64) (cap i64)) -> i64
@@ -34,29 +53,83 @@
             ((fx= (fxand (byte s j) 192) 128) (utf/prev-start s (fx+ j 1)))
             (t j))))
 
-  ;; Looks up the longest candidate while backtracking only at scalar boundaries.
-  (def- longest ((v (map str i64)) (s str) (i i64) (j i64) (first bool)) -> (values i64 i64)
+  ;; Looks up the longest candidate while backtracking only at scalar boundaries, skipping absent byte lengths.
+  (def- longest ((v (map str i64)) (ascii i32-vec) (lmask i64) (s str) (i i64) (j i64)) -> (values i64 i64)
     (if (fx<= j i) (values -1 i)
-      (let* ((token (sub s i j)) (key (if first token (cat "##" token))) (id (get-or v key -1)))
-        (if (fx>= id 0) (values id j) (longest v s i (utf/prev-start s j) first)))))
+      (let ((k (fx- j i)))
+        (if (fx= (fxand lmask (len-bit k)) 0)
+          (longest v ascii lmask s i (utf/prev-start s j))
+          (let ((id (if (and (fx= k 1) (fx< (byte s i) 128))
+                      (i32-vec-ref ascii (byte s i))
+                      (get-or v (sub s i j) -1))))
+            (if (fx>= id 0) (values id j) (longest v ascii lmask s i (utf/prev-start s j))))))))
 
-  ;; Discards all tentative IDs when any suffix has no match.
-  (def- greedy ((w WordPiece) (s str) (i i64) (n i64) (ids (list i64)) (out (list i64))) -> (list i64)
-    (if (fx= i n) (append ids out)
-      (bind ((id i64) (j i64))
-        (longest (wordpiece-vocab w) s i (candidate-end s i n (if (fx= i 0) (wordpiece-first-bytes w) (wordpiece-tail-bytes w))) (fx= i 0))
-        (if (fx< id 0) (cons (wordpiece-unknown w) out) (greedy w s j n (cons id ids) out)))))
+  ;; Copies the first n slots of src into dst (param 0 enables __pwf).
+  (def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) dst (copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Encodes one already-normalized word, accumulating output backwards for the document scanner.
-  (def- one-word ((w WordPiece) (s str) (out (list i64))) -> (list i64)
-    (if (or (fx> (len s) (fx* 4 (wordpiece-maximum w)))
-            (fx> (utf/count-cps s 0 (len s) 0) (wordpiece-maximum w)))
-      (cons (wordpiece-unknown w) out) (greedy w s 0 (len s) nil out)))
+  ;; Writes id at index n of a growable linear token buffer, doubling capacity when full.
+  (def- push-id ((out !i32-vec) (n i64) (id i64)) -> !i32-vec
+    (let ((cap (len out)))
+      (if (fx< n cap)
+        (i32-vec-set out n id)
+        (i32-vec-set (copy-i32 (i32-vec-make (if (fx< cap 16) 16 (fxshl cap 1)) 0) out 0 n) n id))))
+
+  ;; Trims a growable linear token buffer to its exact logical length.
+  (def- finish-ids ((out !i32-vec) (n i64)) -> i32-vec
+    (if (fx= n (len out)) out (copy-i32 (i32-vec-make n 0) out 0 n)))
+
+  ;; Appends token IDs for one normalized word s[start..end) directly onto the linear token buffer via CPS.
+  (def- encode-word-into ((out !i32-vec) (on i64) (w WordPiece) (s str) (start i64) (end i64) (i i64) (n i64)
+                          (next-start i64) (punct-end i64)) -> i32-vec
+    (let ((wlen (fx- end start)) (mx (wordpiece-maximum w)))
+      (cond
+        ((fx= wlen 0) (after-word out on w s i n next-start punct-end))
+        ((or (fx> wlen (fx* 4 mx)) (and (fx> wlen mx) (fx> (utf/count-cps s start end 0) mx)))
+         (after-word (push-id out on (wordpiece-unknown w)) (fx+ on 1) w s i n next-start punct-end))
+        ((and (fx= wlen 1) (fx< (byte s start) 128))
+         (let ((id (i32-vec-ref (wordpiece-first-ascii w) (byte s start))))
+           (after-word (push-id out on (if (fx>= id 0) id (wordpiece-unknown w))) (fx+ on 1) w s i n next-start punct-end)))
+        ((and (fx<= wlen (wordpiece-first-bytes w))
+              (not (fx= (fxand (wordpiece-first-mask w) (len-bit wlen)) 0)))
+         (let ((id (get-or (wordpiece-vocab w) (sub s start end) -1)))
+           (if (fx>= id 0)
+             (after-word (push-id out on id) (fx+ on 1) w s i n next-start punct-end)
+             (greedy-cont out on on w s start start end t i n next-start punct-end))))
+        (t (greedy-cont out on on w s start start end nil i n next-start punct-end)))))
+
+  ;; Linear CPS greedy subword match that keeps out uniquely owned across words without list boxing.
+  (def- greedy-cont ((out !i32-vec) (on i64) (mark i64) (w WordPiece) (s str) (start i64) (pos i64) (end i64)
+                     (skip-whole bool) (i i64) (n i64) (next-start i64) (punct-end i64)) -> i32-vec
+    (if (fx= pos end)
+      (after-word out on w s i n next-start punct-end)
+      (let* ((first (fx= pos start))
+             (cap (if first (wordpiece-first-bytes w) (wordpiece-tail-bytes w)))
+             (v (if first (wordpiece-vocab w) (wordpiece-tail-vocab w)))
+             (asc (if first (wordpiece-first-ascii w) (wordpiece-tail-ascii w)))
+             (lmask (if first (wordpiece-first-mask w) (wordpiece-tail-mask w)))
+             (ce (candidate-end s pos end cap))
+             (j0 (if (and first skip-whole (fx= ce end)) (utf/prev-start s ce) ce)))
+        (bind ((id i64) (j i64)) (longest v asc lmask s pos j0)
+          (if (fx< id 0)
+            (after-word (push-id out mark (wordpiece-unknown w)) (fx+ mark 1) w s i n next-start punct-end)
+            (greedy-cont (push-id out on id) (fx+ on 1) mark w s start j end nil i n next-start punct-end))))))
+
+  ;; Dispatches after finishing a word: encodes trailing punctuation unit, finishes, or resumes word scan.
+  (def- after-word ((out !i32-vec) (on i64) (w WordPiece) (s str) (i i64) (n i64)
+                    (next-start i64) (punct-end i64)) -> i32-vec
+    (cond
+      ((fx> punct-end i) (encode-word-into out on w s i punct-end punct-end n punct-end -1))
+      ((fx>= i n) (finish-ids out on))
+      (t (words out on w s i n next-start))))
 
   ;; Direct WordPiece API for callers with normalized and segmented words.
   (def wordpiece-encode-word ((w WordPiece) (s str)) -> (res/Result i32-vec str)
-    (if (fx< (utf/valid-to s 0 (len s)) (len s)) (res/Err "wordpiece: invalid UTF-8")
-      (res/Ok (i32-vec-from-list (reverse (one-word w s nil))))))
+    (let ((n (len s)))
+      (cond
+        ((fx< (utf/valid-to s 0 n) n) (res/Err "wordpiece: invalid UTF-8"))
+        ((fx= n 0) (res/Ok (i32-vec-make 0 0)))
+        (t (res/Ok (encode-word-into (i32-vec-make 16 0) 0 w s 0 n n n n -1))))))
 
   ;; BERT excludes supplementary compatibility ranges not listed in its original CJK predicate.
   (def- cjk? ((cp i64)) -> bool
@@ -65,24 +138,51 @@
         (and (fx>= cp 177984) (fx<= cp 178207)) (and (fx>= cp 178208) (fx<= cp 183983))
         (and (fx>= cp 63744) (fx<= cp 64255)) (and (fx>= cp 194560) (fx<= cp 195103))))
 
-  ;; Cleans controls, collapses whitespace, and surrounds each CJK scalar before lowercasing.
-  (def- clean ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx= i n) (strbuf-to-str out)
-      (let* ((d (utf/dec s i n)) (cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (gc (prop/gc-of cp)))
-        (cond ((or (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= gc 29))
-               (clean s j n (strbuf-push-byte! out 32)))
-              ((or (fx= cp 65533) (fx= gc 1) (fx= gc 2)) (clean s j n out))
-              ((cjk? cp)
-               (let* (((a !strbuf) (strbuf-push-byte! out 32)) ((b !strbuf) (strbuf-push-slice! a s i j)))
-                 (clean s j n (strbuf-push-byte! b 32))))
-              (t (clean s j n (strbuf-push-slice! out s i j)))))))
+  ;; Scans forward across printable ASCII bytes 0x20..0x7E using 7-byte SWAR.
+  (def- skip-printable ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i))) (skip-printable s (fx+ i 7) n))
+      ((and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (fx< b 127)))) (skip-printable s (fx+ i 1) n))
+      (t i)))
 
-  ;; Implements BERT's accent stripping (NFD followed by deletion of nonspacing marks).
-  (def- strip-marks ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (if (fx= i n) (strbuf-to-str out)
-      (let* ((d (utf/dec s i n)) (j (fx+ i (fxand d 7))))
-        (if (fx= (prop/gc-of (fxshr d 3)) 12) (strip-marks s j n out)
-          (strip-marks s j n (strbuf-push-slice! out s i j))))))
+  ;; Lazily allocates the output buffer on the first edit and flushes s[copied..k).
+  (def- flush-buf ((out !strbuf) (s str) (copied i64) (k i64) (cap i64)) -> !strbuf
+    (if (fx< copied 0) (strbuf-push-slice! (strbuf-new cap) s 0 k) (strbuf-push-slice! out s copied k)))
+
+  ;; Cleans controls, collapses whitespace, and surrounds each CJK scalar; zero-copy when no byte changes.
+  (def- clean-loop ((s str) (i i64) (n i64) (copied i64) (out !strbuf)) -> str
+    (let ((k (skip-printable s i n)))
+      (if (fx>= k n)
+        (if (fx< copied 0) s (strbuf-to-str (strbuf-push-slice! out s copied n)))
+        (let ((b (byte s k)))
+          (cond
+            ((or (fx= b 9) (fx= b 10) (fx= b 13))
+             (clean-loop s (fx+ k 1) n (fx+ k 1) (strbuf-push-byte! (flush-buf out s copied k (fx+ n 16)) 32)))
+            ((or (fx< b 32) (fx= b 127))
+             (clean-loop s (fx+ k 1) n (fx+ k 1) (flush-buf out s copied k (fx+ n 16))))
+            (t (let* ((d (utf/dec s k n)) (cp (fxshr d 3)) (j (fx+ k (fxand d 7))) (gc (prop/gc-of cp)))
+                 (cond
+                   ((fx= gc 29) (clean-loop s j n j (strbuf-push-byte! (flush-buf out s copied k (fx+ n 16)) 32)))
+                   ((or (fx= cp 65533) (fx= gc 1) (fx= gc 2)) (clean-loop s j n j (flush-buf out s copied k (fx+ n 16))))
+                   ((cjk? cp)
+                    (let* (((a !strbuf) (strbuf-push-byte! (flush-buf out s copied k (fx+ n 16)) 32))
+                           ((b1 !strbuf) (strbuf-push-slice! a s k j)))
+                      (clean-loop s j n j (strbuf-push-byte! b1 32))))
+                   (t (clean-loop s j n copied out))))))))))
+
+  ;; Skips ASCII runs via bytes-find-non-ascii and removes only nonspacing marks (Mn, gc 12), zero-copy when none exist.
+  (def- strip-marks ((s str) (i i64) (n i64) (copied i64) (out !strbuf)) -> str
+    (let ((k (bytes-find-non-ascii s i)))
+      (if (fx>= k n)
+        (if (fx< copied 0) s (strbuf-to-str (strbuf-push-slice! out s copied n)))
+        (let* ((d (utf/dec s k n)) (j (fx+ k (fxand d 7))))
+          (if (fx= (prop/gc-of (fxshr d 3)) 12)
+            (strip-marks s j n j (flush-buf out s copied k n))
+            (strip-marks s j n copied out))))))
+
+  ;; True for ASCII alphanumeric bytes (not space and not BERT punctuation).
+  (def- ascii-alnum? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))))
 
   ;; BERT considers ASCII symbol ranges as punctuation, as well as Unicode P*.
   (def- punctuation? ((cp i64) (gc i64)) -> bool
@@ -90,31 +190,56 @@
         (and (fx>= cp 91) (fx<= cp 96)) (and (fx>= cp 123) (fx<= cp 126))
         (and (fx>= gc 16) (fx<= gc 22))))
 
-  ;; Joins each basic word or punctuation unit to the output without crossing whitespace boundaries.
-  (def- words ((w WordPiece) (s str) (i i64) (n i64) (start i64) (out (list i64))) -> (list i64)
-    (if (fx= i n) (if (fx< start i) (one-word w (sub s start i) out) out)
-      (let* ((d (utf/dec s i n)) (cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (gc (prop/gc-of cp))
-             (space (or (fx= cp 32) (fx= cp 133) (fx>= gc 27))) (punct (punctuation? cp gc)))
-        (if (or space punct)
-          (let ((a (if (fx< start i) (one-word w (sub s start i) out) out)))
-            (words w s j n j (if punct (one-word w (sub s i j) a) a)))
-          (words w s j n start out)))))
+  ;; Joins each basic word or punctuation unit directly into the linear token buffer without crossing whitespace.
+  (def- words ((out !i32-vec) (on i64) (w WordPiece) (s str) (i i64) (n i64) (start i64)) -> i32-vec
+    (if (fx= i n)
+      (if (fx< start i) (encode-word-into out on w s start i n n n -1) (finish-ids out on))
+      (let ((b (byte s i)))
+        (cond
+          ((ascii-alnum? b) (words out on w s (fx+ i 1) n start))
+          ((fx= b 32)
+           (if (fx< start i)
+             (encode-word-into out on w s start i (fx+ i 1) n (fx+ i 1) -1)
+             (words out on w s (fx+ i 1) n (fx+ i 1))))
+          ((fx< b 128)
+           (if (fx< start i)
+             (encode-word-into out on w s start i i n (fx+ i 1) (fx+ i 1))
+             (encode-word-into out on w s i (fx+ i 1) (fx+ i 1) n (fx+ i 1) -1)))
+          (t
+           (let* ((d (utf/dec s i n))
+                  (cp (fxshr d 3))
+                  (j (fx+ i (fxand d 7)))
+                  (gc (prop/gc-of cp))
+                  (space (or (fx= cp 133) (fx>= gc 27)))
+                  (punct (punctuation? cp gc)))
+             (cond
+               ((or space punct)
+                (cond
+                  ((fx< start i)
+                   (encode-word-into out on w s start i (if punct i j) n j (if punct j -1)))
+                  (punct (encode-word-into out on w s i j j n j -1))
+                  (t (words out on w s j n j))))
+               (t (words out on w s j n start)))))))))
 
-  ;; Lowercases and removes combining accents only for an uncased vocabulary.
+  ;; Lowercases and removes combining accents only for an uncased vocabulary, short-circuiting pure ASCII.
   (def- normalize ((s str) (uncased bool)) -> (res/Result str str)
-    (if (not uncased) (res/Ok s)
-      (match (uc/to-lower s)
-        ((res/Err e) (res/Err e))
-        ((res/Ok lower)
-         (match (uc/nfd lower)
+    (cond
+      ((not uncased) (res/Ok s))
+      ((fx>= (bytes-find-non-ascii s 0) (len s)) (res/Ok (bytes-ascii-downcase s)))
+      (t (match (uc/to-lower s)
            ((res/Err e) (res/Err e))
-           ((res/Ok nfd) (res/Ok (strip-marks nfd 0 (len nfd) (strbuf-new (len nfd))))))))))
+           ((res/Ok lower)
+            (match (uc/nfd lower)
+              ((res/Err e) (res/Err e))
+              ((res/Ok nfd) (res/Ok (strip-marks nfd 0 (len nfd) -1 (strbuf-new 0))))))))))
 
   ;; Runs BERT-style basic tokenization then full-word-fallback WordPiece.
   (def wordpiece-encode ((w WordPiece) (s str)) -> (res/Result i32-vec str)
     (let ((n (len s)))
       (cond ((fx> n 4194304) (res/Err "wordpiece: input exceeds limit"))
             ((fx< (utf/valid-to s 0 n) n) (res/Err "wordpiece: invalid UTF-8"))
-            (t (match (normalize (clean s 0 n (strbuf-new n)) (wordpiece-uncased w))
+            (t (match (normalize (clean-loop s 0 n -1 (strbuf-new 0)) (wordpiece-uncased w))
                  ((res/Err e) (res/Err e))
-                 ((res/Ok text) (res/Ok (i32-vec-from-list (reverse (words w text 0 (len text) 0 nil)))))))))))
+                 ((res/Ok text)
+                  (let* ((tn (len text)) (cap (if (fx< (fxshr tn 2) 16) 16 (fxshr tn 2))))
+                    (res/Ok (words (i32-vec-make cap 0) 0 w text 0 tn 0))))))))))
