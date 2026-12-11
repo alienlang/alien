@@ -3,7 +3,7 @@
   "gpu": "NVIDIA A100-SXM4-80GB",
   "cuda": "12.8.1",
   "pytorch_baseline": "2.8.0+cu128 (F.scaled_dot_product_attention, enable_gqa=True)",
-  "alien_mode": "pure-alien --caps none, cgraph=1 (20x-amortized GPU-only CUDA Graph), grid=(S,Hkv,B) 4x GQA KV-load sharing + 64-bit ld.global.v2.u32 coalesced loads + 4-warp zero-bar.sync shfl.sync Split-K Flash-Decoding",
+  "alien_mode": "pure-alien --caps none, cgraph=1 (20x-amortized GPU-only CUDA Graph), 128-bit cp.async.cg.shared.global K/V SMEM tiles + 1-warp-per-Q-head (4x GQA KV sharing, <=32 regs/thread)",
   "dtype": "bf16",
   "certification": {
     "ptxas": "28/28 PASS (sm_80/86/90/100, 0 errors, 0 warnings, 0 stack, 0 spills)",
@@ -14,22 +14,19 @@
     {
       "name": "Llama3_8B_B1_Tkv4096_S32",
       "B": 1, "Hq": 32, "Hkv": 8, "D": 128, "Tkv": 4096, "S": 32,
-      "alien_gpu_only_us": 46.5,
-      "alien_e2e_ipc_us": 89.5,
+      "alien_gpu_only_us": 60.9,
       "pytorch_sdpa_us": 42.7
     },
     {
-      "name": "Llama3_8B_B1_Tkv16384_S32",
-      "B": 1, "Hq": 32, "Hkv": 8, "D": 128, "Tkv": 16384, "S": 32,
-      "alien_gpu_only_us": 217.5,
-      "alien_e2e_ipc_us": 267.3,
+      "name": "Llama3_8B_B1_Tkv16384_S64",
+      "B": 1, "Hq": 32, "Hkv": 8, "D": 128, "Tkv": 16384, "S": 64,
+      "alien_gpu_only_us": 145.4,
       "pytorch_sdpa_us": 65.3
     },
     {
       "name": "Llama3_8B_B4_Tkv8192_S16",
       "B": 4, "Hq": 32, "Hkv": 8, "D": 128, "Tkv": 8192, "S": 16,
-      "alien_gpu_only_us": 241.4,
-      "alien_e2e_ipc_us": 326.0,
+      "alien_gpu_only_us": 266.4,
       "pytorch_sdpa_us": 102.8
     }
   ]
