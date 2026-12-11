@@ -1441,6 +1441,42 @@
     (xal-xao7-slices raw pv i (fx- end 1)
       (cons (xal-slice-opt raw (at pv (fx- end 1)) (at pv end)) tail))))
 
+;; Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+(def- xal-validate-defs-bin ((bin str) (pos i64) (end i64) (max-off i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 8) end) nil)
+    (t
+     (let ((off (bytes-u32-at bin pos))
+           (slen (bytes-u32-at bin (fx+ pos 4))))
+       (if (or (and (fx>= max-off 0) (fx> off max-off))
+               (fx> slen 268435456)
+               (fx> slen (fx- end (fx+ pos 8))))
+         nil
+         (xal-validate-defs-bin bin (fx+ (fx+ pos 8) slen) end max-off))))))
+
+;; Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+(def- xal-validate-syms-bin ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         nil
+         (xal-validate-syms-bin bin (fx+ (fx+ pos 4) slen) end))))))
+
+;; Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+(def- xal-validate-u64-tbl-bin ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> (fx+ slen 8) (fx- end (fx+ pos 4))))
+         nil
+         (xal-validate-u64-tbl-bin bin (fx+ (fx+ pos 12) slen) end))))))
+
 ;; Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 ;; XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 ;; 26); an `XAO7` object decodes with both empty.
@@ -1457,6 +1493,8 @@
              (pv (xal-xao7-bounds raw (if is8 (xal-t18c-xao8-sec-names) (xal-xao7-sec-names)) 8 hdr nil))
              (l-id (fx- (at pv 1) (at pv 0)))
              (l-tb (fx- (at pv 3) (at pv 2)))
+             (l-gb (fx- (at pv 4) (at pv 3)))
+             (l-mb (fx- (at pv 5) (at pv 4)))
              (l-cb (fx- (at pv 6) (at pv 5)))
              (l-tr (fx- (at pv 11) (at pv 10)))
              (l-cr (fx- (at pv 12) (at pv 11)))
@@ -1475,6 +1513,16 @@
           ((and (not (null ute))
                 (or (fx< ute 0) (fx> ute l-tb) (and is-a64 (not (fx= (fxand ute 3) 0)))))
            (error "Malformed XAO7 user_text_end"))
+          ((not (and (xal-validate-defs-bin raw (at pv 6) (at pv 7) l-tb)
+                     (xal-validate-defs-bin raw (at pv 7) (at pv 8) l-gb)
+                     (xal-validate-defs-bin raw (at pv 8) (at pv 9) l-mb)
+                     (xal-validate-defs-bin raw (at pv 9) (at pv 10) l-cb)
+                     (xal-validate-syms-bin raw (at pv 12) (at pv 13))
+                     (xal-validate-defs-bin raw (at pv 14) (at pv 15) -1)
+                     (xal-validate-u64-tbl-bin raw (at pv 15) (at pv 16))
+                     (xal-validate-u64-tbl-bin raw (at pv 16) (at pv 17))
+                     (xal-validate-u64-tbl-bin raw (at pv 17) (at pv 18))))
+           (error "Malformed XAO7 packed symbol or metadata table"))
           ((not (xal-validate-cchk-bin raw (at pv 18) (at pv 19)))
            (error "Malformed XAO7 cchk section"))
           ((not (xal-validate-btbl-bin raw (at pv 19) (at pv 20) l-cb))
