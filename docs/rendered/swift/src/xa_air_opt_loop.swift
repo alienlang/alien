@@ -1788,9 +1788,12 @@ func xaAirOptLoopLin1(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, 
 /// shifted left by 3); else nil.
 func xaAirOptLoopIdx(_ i: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
     let l = xaAirOptLoopLin(i, "u", lp, iv, fx, 0)
+    let su = (iv[2] != nil ? xaAirOptLoopIdxSarU(i, iv, fx) : nil)
     let sa = xaAirOptLoopDefArgs(i, fx)
     if l != nil {
         return [l, "u", nil]
+    } else if su != nil {
+        return [su, "u", nil]
     } else if !(iv[2] != nil) {
         return nil
     } else if (xaAirOptLoopDefOp(i, fx) == "l.sar" && nth(1, sa) == ["imm-i", 3]) {
@@ -2075,7 +2078,7 @@ func xaAirOptLoopBceCond(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ iv
     let b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
     let ml = xaAirOptLoopMat(iv[4], lp, fx, am, b0.1, 0)
     let le = (ml == nil ? nil : xaAirOptLoopLeff(iv, ml.0, [nil, nil, ml.1], fx, nil))
-    if le == nil {
+    if (le == nil || xaAirOptLoopShortTripP(le.0, iv, fx, c) != nil) {
         return nil
     } else {
         let lim = le.0
@@ -2572,11 +2575,17 @@ func xaAirOptLoopSetRtP(_ rtn: Any?) -> Any? {
             rtn == "rt_fbip_i32_vec_set" ||
             rtn == "rt_fbip_f32_vec_set" ||
             rtn == "rt_fbip_u8_vec_set" ||
+            rtn == "rt_fbip_u8_vec_set_u16" ||
+            rtn == "rt_fbip_u8_vec_set_u32" ||
+            rtn == "rt_fbip_u8_vec_set_u56" ||
             rtn == "rt_b_i64_vec_set" ||
             rtn == "rt_b_f64_vec_set" ||
             rtn == "rt_b_i32_vec_set" ||
             rtn == "rt_b_f32_vec_set" ||
-            rtn == "rt_b_u8_vec_set"))
+            rtn == "rt_b_u8_vec_set" ||
+            rtn == "rt_b_u8_vec_set_u16" ||
+            rtn == "rt_b_u8_vec_set_u32" ||
+            rtn == "rt_b_u8_vec_set_u56"))
 }
 
 /// Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto

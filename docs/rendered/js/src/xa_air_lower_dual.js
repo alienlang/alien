@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -3176,6 +3175,677 @@ function xaAirW13bAuditSinkList(sinks, rtFm, errs) {
         ? errs
         : cons(("b3-sink-air-audit-failed:" + s), errs)
     ));
+  }
+}
+
+/** SSA variable name of operand `o`, or nil. */
+// local
+function xaAirVsumVar(o) {
+  if ((pairp(o) && al_eq(xaAirVOpTag(o), sym("var")))) {
+    return xaAirVOpArg1(o);
+  } else {
+    return null;
+  }
+}
+
+/** Integer immediate value of operand `o` (non-f64), or nil. */
+// local
+function xaAirVsumImm(o) {
+  if ((pairp(o) &&
+    al_eq(xaAirVOpTag(o), sym("imm-i")) &&
+    numberp(xaAirVOpArg1(o)) &&
+    (!f64p(xaAirVOpArg1(o))))) {
+    return xaAirVOpArg1(o);
+  } else {
+    return null;
+  }
+}
+
+/** `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil. */
+// local
+function xaAirVsumAndVk(ins) {
+  if ((!(al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.and")))) {
+    return null;
+  } else {
+    const as = xaAirInstArgs(ins);
+    const v0 = ((xaListLen(as) === 2n) ? xaAirVsumVar(nth(0n, as)) : null);
+    const v1 = ((xaListLen(as) === 2n) ? xaAirVsumVar(nth(1n, as)) : null);
+    const k0 = ((xaListLen(as) === 2n) ? xaAirVsumImm(nth(0n, as)) : null);
+    const k1 = ((xaListLen(as) === 2n) ? xaAirVsumImm(nth(1n, as)) : null);
+    if (((!(v0 === null)) && (!(k1 === null)))) {
+      return cons(v0, k1);
+    } else if (((!(v1 === null)) && (!(k0 === null)))) {
+      return cons(v1, k0);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Header subtag (`hdr & 248`) of a heap-object kind string, or -1 for tag-only/unknown kinds. */
+// local
+function xaAirLicmKindSubtag(k) {
+  if (al_equal(k, "f64-vec")) {
+    return 56n;
+  } else if (al_equal(k, "f32-vec")) {
+    return 88n;
+  } else if (al_equal(k, "i64-vec")) {
+    return 136n;
+  } else if (al_equal(k, "i32-vec")) {
+    return 184n;
+  } else if (al_equal(k, "u8-vec")) {
+    return 248n;
+  } else if (al_equal(k, "map")) {
+    return 168n;
+  } else if (al_equal(k, "strbuf")) {
+    return 208n;
+  } else {
+    return -1n;
+  }
+}
+
+/** True when `c` tests `(l.eq (l.and (l.val.bits vn) 7) want-tag)` (or subtag `(l.load i64 vn' -5) & 248 == want-sub`). */
+// local
+function xaAirLicmGuardProvesP(c, vn, wantTag, wantSub, blocks, valtbl) {
+  const site = (al_truthy(xaAirOptLicmVarP(c)) ? xaAirOptLicmSite(nth(1n, c), valtbl, blocks) : null);
+  const ins = (pairp(site) ? nth(1n, site) : null);
+  const as = (
+    ((!(ins === null)) && al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.eq"))
+      ? xaAirInstArgs(ins)
+      : null
+  );
+  const want = ((wantSub >= 0n) ? wantSub : wantTag);
+  const x = ((!(xaListLen(as) === 2n)) ? null : (al_equal(xaAirVsumImm(nth(1n, as)), want) ? nth(0n, as) : (al_equal(xaAirVsumImm(nth(0n, as)), want) ? nth(1n, as) : null)));
+  const asite = (al_truthy(xaAirOptLicmVarP(x)) ? xaAirOptLicmSite(nth(1n, x), valtbl, blocks) : null);
+  const ains = (pairp(asite) ? nth(1n, asite) : null);
+  const avk = ((ains === null) ? null : xaAirVsumAndVk(ains));
+  const ssite = (
+    ((!(avk === null)) && al_equal(tail(avk), ((wantSub >= 0n) ? 248n : 7n)))
+      ? xaAirOptLicmSite(head(avk), valtbl, blocks)
+      : null
+  );
+  const sins = (pairp(ssite) ? nth(1n, ssite) : null);
+  const sop = ((sins === null) ? "" : xaAirOptLicmOpstr(xaAirInstOp(sins)));
+  const sas = ((sins === null) ? null : xaAirInstArgs(sins));
+  if ((sins === null)) {
+    return null;
+  } else if ((wantSub < 0n)) {
+    return (al_equal(sop, "l.val.bits") && al_equal(xaAirVsumVar(head(sas)), vn));
+  } else if ((al_equal(sop, "l.load") &&
+    (xaListLen(sas) === 3n) &&
+    al_equal(xaAirVsumImm(nth(2n, sas)), -5n) &&
+    (!(xaAirVsumVar(nth(1n, sas)) === null)))) {
+    const lv = xaAirVsumVar(nth(1n, sas));
+    const rs = (al_equal(lv, vn) ? null : xaAirOptLicmSite(lv, valtbl, blocks));
+    const ri = (pairp(rs) ? nth(1n, rs) : null);
+    return (
+      al_equal(lv, vn) ||
+      (
+        al_bool((!(ri === null))) &&
+        (
+          al_equal(xaAirOptLicmOpstr(xaAirInstOp(ri)), "h.refine") &&
+          al_equal(xaAirVsumVar(head(xaAirInstArgs(ri))), vn)
+        )
+      )
+    );
+  } else {
+    return null;
+  }
+}
+
+/** True when a strict dominator of block `b` proved tag/subtag fact `(want-tag, want-sub)` on `vn` along a sole-pred chain. */
+// local
+/** @param {bigint} wantTag @param {bigint} wantSub @param {bigint} b @param {bigint} n */
+function xaAirLicmDomGuardP(vn, wantTag, wantSub, b, blocks, blkidx, predsM, idom, valtbl, n) {
+  const p = ((idom === null) ? null : (idom.get(b) ?? null));
+  const tm = (((p === null) || (p === b) || (n <= 0n)) ? null : xaAirBlkTerm(al_vec_ref(blocks, p)));
+  const as = ((tm === null) ? null : xaAirTermArgs(tm));
+  if ((tm === null)) {
+    return null;
+  } else if ((al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+    (xaListLen(as) === 3n) &&
+    pairp(nth(1n, as)) &&
+    al_eq(head(nth(1n, as)), sym("blk-ref")) &&
+    al_equal((blkidx.get(nth(1n, nth(1n, as))) ?? null), b) &&
+    (!(al_equal((blkidx.get(nth(1n, nth(2n, as))) ?? null), b))) &&
+    al_equal((predsM.get(b) ?? null), [p]) &&
+    al_truthy(xaAirLicmGuardProvesP(nth(0n, as), vn, wantTag, wantSub, blocks, valtbl)))) {
+    return true;
+  } else {
+    return xaAirLicmDomGuardP(vn, wantTag, wantSub, p, blocks, blkidx, predsM, idom, valtbl, al_wrap((n - 1n)));
+  }
+}
+
+/**
+ * True when every fact in `need` is proven for preheader variable `vn` at `pre` by its own facts or a strict
+ * dominating tag/subtag guard (never uses the header-parameter `pre-jump` shortcut).
+ */
+// local
+function xaAirOptLicmFactsProvedAtPreP(need, vn, pre, blocks, blkidx, predsM, idom, valtbl) {
+  const have = xaAirOptLicmFactsOf(vn, valtbl);
+  if (al_truthy(xaAirOptLicmFactsSubP(need, have))) {
+    return true;
+  } else if (((idom === null) || (!numberp(pre)))) {
+    return null;
+  } else {
+    return xaAirLicmFactsDomAllP(need, have, vn, pre, blocks, blkidx, predsM, idom, valtbl);
+  }
+}
+
+/** True when every fact in `need` holds for a loop-invariant header parameter's preheader value `vn` at `pre`. */
+function xaAirOptLicmFactsAtPreP(need, vn, pre, blocks, blkidx, predsM, idom, valtbl) {
+  if (al_truthy(xaAirOptLicmFactsProvedAtPreP(need, vn, pre, blocks, blkidx, predsM, idom, valtbl))) {
+    return true;
+  } else if (((!(idom === null)) &&
+    numberp(pre) &&
+    al_truthy(xaAirOptLicmPreJumpP(pre, blocks)) &&
+    (!(al_truthy(xaAirOptLicmTagP(need, "len-of")))))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Check each fact of `need` against `have` or a strict dominating guard above `pre`. */
+// local
+/** @param {bigint} pre */
+function xaAirLicmFactsDomAllP(need, have, vn, pre, blocks, blkidx, predsM, idom, valtbl) {
+  if ((need === null)) {
+    return true;
+  } else {
+    const f = head(need);
+    const ok = (al_truthy(xaAirOptListHasEqP(have, f)) ? true : ((al_equal(f, "fix") || al_equal(f, ["tag", 0n])) ? xaAirLicmDomGuardP(vn, 0n, -1n, pre, blocks, blkidx, predsM, idom, valtbl, 32n) : ((pairp(f) && al_equal(head(f), "kind") && pairp(tail(f))) ? (() => {
+      const k = nth(1n, f);
+      if (al_equal(k, "string")) {
+        return xaAirLicmDomGuardP(vn, 2n, -1n, pre, blocks, blkidx, predsM, idom, valtbl, 32n);
+      } else {
+        const st = xaAirLicmKindSubtag(k);
+        return (
+          (st >= 0n)
+            ? xaAirLicmDomGuardP(vn, -1n, st, pre, blocks, blkidx, predsM, idom, valtbl, 32n)
+            : null
+        );
+      }
+    })() : null)));
+    if (al_truthy(ok)) {
+      return xaAirLicmFactsDomAllP(tail(need), have, vn, pre, blocks, blkidx, predsM, idom, valtbl);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Proven container kind required by pure read-only vector-sum runtime callee `rtn`, else nil. */
+// local
+function xaAirVsumRtKind(rtn) {
+  if (al_equal(rtn, "rt_b_i64_vec_sum")) {
+    return "i64-vec";
+  } else if (al_equal(rtn, "rt_b_i32_vec_sum")) {
+    return "i32-vec";
+  } else if ((al_equal(rtn, "rt_b_f64_vec_sum") || al_equal(rtn, "rt_b_f64_vec_sum_u"))) {
+    return "f64-vec";
+  } else if (al_equal(rtn, "rt_b_f32_vec_sum")) {
+    return "f32-vec";
+  } else if (al_equal(rtn, "rt_b_u8_vec_sum")) {
+    return "u8-vec";
+  } else {
+    return null;
+  }
+}
+
+/** True when instruction `ins` is a 1-arg pure vector-sum `call.rt` returning a single value. */
+// local
+function xaAirVsumInstP(ins) {
+  const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+  const as = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  return (
+    al_equal(op, "call.rt")
+      ? (
+        (xaListLen(as) === 2n)
+          ? (
+            pairp(ds)
+              ? (
+                (tail(ds) === null)
+                  ? (
+                    al_truthy(xaAirOptLicmVarP(nth(1n, as)))
+                      ? al_bool((!(xaAirVsumRtKind(xaAirVCalleeName(as)) === null)))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Cheap pre-screen: true when any block of `blocks[b..nb)` contains a pure vector-sum `call.rt`. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} i */
+function xaAirVsumAnyP(blocks, b, nb, i) {
+  if ((b >= nb)) {
+    return null;
+  } else if ((i >= al_len(xaAirBlkInsts(al_vec_ref(blocks, b))))) {
+    return xaAirVsumAnyP(blocks, al_wrap((b + 1n)), nb, 0n);
+  } else if (al_truthy(xaAirVsumInstP(al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, b)), i)))) {
+    return true;
+  } else {
+    return xaAirVsumAnyP(blocks, b, nb, al_wrap((i + 1n)));
+  }
+}
+
+/** True when every instruction in `bids` is read-only (no store/alloc/barrier/write-call; allows `vsum` & `hash_seed`). */
+// local
+/** @param {readonly unknown[]} blocks */
+function xaAirVsumRoLoopP(bids, blocks) {
+  if ((bids === null)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blocks, head(bids));
+    const is = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    const ti = ((tm === null) ? null : xaAirOpInfo(xaAirOptLicmOpstr(xaAirTermOp(tm))));
+    return (
+      (!(ti === null))
+        ? (
+          (nth(4n, ti) === 0n)
+            ? (al_truthy(xaAirVsumRoInstsP(is, 0n, al_len(is))) ? xaAirVsumRoLoopP(tail(bids), blocks) : null)
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Instruction loop backing `xa-air-vsum-ro-loop-p`. */
+// local
+/** @param {readonly unknown[]} is @param {bigint} i @param {bigint} n */
+function xaAirVsumRoInstsP(is, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_vec_ref(is, i);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+    const info = xaAirOpInfo(op);
+    const ok = (al_truthy(xaAirVsumInstP(ins)) ? true : ((al_equal(op, "call.rt") && al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_hash_seed")) ? true : (((info === null) ||
+      al_truthy(stringEqAt(op, 0n, "call")) ||
+      (!((nth(5n, info) & 1022n) === 0n))) ? null : al_bool(((nth(4n, info) & 478n) === 0n)))));
+    if (al_truthy(ok)) {
+      return xaAirVsumRoInstsP(is, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every instruction in `is[i..n)` is pure and non-trapping (effect mask 0). */
+// local
+/** @param {readonly unknown[]} is @param {bigint} i @param {bigint} n */
+function xaAirVsumPureInstsP(is, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const inf = xaAirOpInfo(xaAirOptLicmOpstr(xaAirInstOp(al_vec_ref(is, i))));
+    return (
+      al_bool((!(inf === null))) &&
+      (al_bool((nth(4n, inf) === 0n)) && al_bool((nth(5n, inf) === 0n)))
+    );
+  })())) {
+    return xaAirVsumPureInstsP(is, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** First hoistable `vsum` instruction index in `is[i..n)` ahead of any effectful op, else -1. */
+// local
+/** @param {readonly unknown[]} is @param {bigint} i @param {bigint} n @returns {bigint} */
+function xaAirVsumFindIdx(is, i, n, ps, body, entryP, pre, blocks, blkidx, predsM, idom, valtbl) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const ins = al_vec_ref(is, i);
+    const inf = xaAirOpInfo(xaAirOptLicmOpstr(xaAirInstOp(ins)));
+    if (al_truthy(xaAirVsumInstP(ins))) {
+      const vn = nth(1n, nth(1n, xaAirInstArgs(ins)));
+      const knd = xaAirVsumRtKind(xaAirVCalleeName(xaAirInstArgs(ins)));
+      const mo = (ps.has(vn) ? (ps.get(vn) ?? null) : [sym("var"), vn]);
+      const mv = (al_truthy(xaAirOptLicmVarP(mo)) ? nth(1n, mo) : null);
+      const db = (
+        (mv === null)
+          ? null
+          : (() => {
+            const s = xaAirOptLicmSite(mv, valtbl, blocks);
+            if (pairp(s)) {
+              return nth(0n, s);
+            } else {
+              return null;
+            }
+          })()
+      );
+      const ok = (
+        al_truthy(entryP)
+          ? (
+            (!(mv === null))
+              ? (ps.has(vn) ? xaAirOptLicmFactsSubP([["kind", knd]], xaAirOptLicmFactsOf(mv, valtbl)) : null)
+              : null
+          )
+          : (
+            (!(mv === null))
+              ? (
+                numberp(db)
+                  ? (
+                    (!body.has(db))
+                      ? xaAirOptLicmFactsProvedAtPreP([["kind", knd]], mv, pre, blocks, blkidx, predsM, idom, valtbl)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+      );
+      if (al_truthy(ok)) {
+        return i;
+      } else {
+        return -1n;
+      }
+    } else if (((!(inf === null)) && (nth(4n, inf) === 0n) && (nth(5n, inf) === 0n))) {
+      return xaAirVsumFindIdx(is, al_wrap((i + 1n)), n, ps, body, entryP, pre, blocks, blkidx, predsM, idom, valtbl);
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Clone pure instructions `is[i..n)` with fresh names (`pfx`), updating substitution `sm`: `(rev-insts . sm)`. */
+// local
+/** @param {readonly unknown[]} is @param {bigint} i @param {bigint} n */
+function xaAirVsumCloneInsts(is, i, n, pfx, valtbl, sm, acc) {
+  if ((i >= n)) {
+    return cons(reverse(acc), sm);
+  } else {
+    const ins = xaAirOptSubstInst(al_vec_ref(is, i), sm);
+    const ds = xaAirInstDsts(ins);
+    const d0 = (pairp(ds) ? head(ds) : null);
+    const nn = ((d0 === null) ? null : xaAirOptLicmFresh(nth(0n, d0), pfx, 0n, valtbl, sm));
+    const nins = (
+      (d0 === null)
+        ? ins
+        : xaAirMkInst(
+          [[nn, nth(1n, d0)]],
+          xaAirInstOp(ins),
+          xaAirInstArgs(ins),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        )
+    );
+    return xaAirVsumCloneInsts(is, al_wrap((i + 1n)), n, pfx, valtbl, ((d0 === null) ? sm : mapPut(sm, nth(0n, d0), [sym("var"), nn])), cons(nins, acc));
+  }
+}
+
+/** Parameter substitution map binding header `params` to `eargs`. */
+// local
+function xaAirVsumBindMap(params, eargs, sm) {
+  if (((params === null) || (eargs === null))) {
+    return sm;
+  } else {
+    return xaAirVsumBindMap(tail(params), tail(eargs), mapPut(sm, nth(0n, head(params)), head(eargs)));
+  }
+}
+
+/** Rewrite terminator `tm` replacing target block name `old-nm` with `(blk-ref new-nm nil)`. */
+// local
+function xaAirVsumRetargetTerm(tm, oldNm, newNm) {
+  return xaAirMkTerm(
+    xaAirTermOp(tm),
+    xaAirVsumRetargetOps(xaAirTermArgs(tm), oldNm, newNm, null),
+    xaAirTermSrc(tm),
+    xaAirTermAttrs(tm)
+  );
+}
+
+/** Operand list helper for `xa-air-vsum-retarget-term` (retargets both direct `blk-ref` and `sw-arm` targets). */
+// local
+function xaAirVsumRetargetOps(ops, oldNm, newNm, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(ops);
+    const o2 = ((pairp(o) && al_eq(head(o), sym("blk-ref")) && al_equal(nth(1n, o), oldNm)) ? [sym("blk-ref"), newNm, null] : ((pairp(o) &&
+      al_eq(head(o), sym("sw-arm")) &&
+      pairp(nth(2n, o)) &&
+      al_eq(head(nth(2n, o)), sym("blk-ref")) &&
+      al_equal(nth(1n, nth(2n, o)), oldNm)) ? [sym("sw-arm"), nth(1n, o), [sym("blk-ref"), newNm, null]] : o));
+    return xaAirVsumRetargetOps(tail(ops), oldNm, newNm, cons(o2, acc));
+  }
+}
+
+/** Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`. */
+// local
+function xaAirVsumTryLoop(fn, h, hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl) {
+  const body = xaAirOptLicmBodyWl((hm.get(h) ?? null), mapPut(new Map(), h, true), predsM, rn);
+  const bids = xaAirOptLicmBodyOrder(rpo, body, null);
+  const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
+  const entryP = (al_bool((h === 0n)) && al_bool((outs === null)));
+  const pre = (al_truthy(entryP) ? sym("entry") : (((!(h === 0n)) && pairp(outs) && (tail(outs) === null)) ? head(outs) : null));
+  const hblk = al_vec_ref(blocks, h);
+  const hnm = xaAirBlkName(hblk);
+  const htm = xaAirBlkTerm(hblk);
+  const htas = ((htm === null) ? null : xaAirTermArgs(htm));
+  const preArgs = (numberp(pre) ? xaAirOptLicmEdgeArgs([pre], blocks, hnm, null) : null);
+  const brOk = (
+    al_truthy((al_truthy(entryP) ? entryP : (numberp(pre) && al_bool((xaListLen(preArgs) === 1n)))))
+      ? (
+        (!(htm === null))
+          ? (
+            al_equal(xaAirOptLicmOpstr(xaAirTermOp(htm)), "br")
+              ? (
+                (xaListLen(htas) === 3n)
+                  ? (
+                    (nth(2n, nth(1n, htas)) === null)
+                      ? (
+                        (nth(2n, nth(2n, htas)) === null)
+                          ? (
+                            al_truthy(xaAirVsumPureInstsP(xaAirBlkInsts(hblk), 0n, al_len(xaAirBlkInsts(hblk))))
+                              ? xaAirVsumRoLoopP(bids, blocks)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const t1 = (al_truthy(brOk) ? (blkidx.get(nth(1n, nth(1n, htas))) ?? null) : null);
+  const t2 = (al_truthy(brOk) ? (blkidx.get(nth(1n, nth(2n, htas))) ?? null) : null);
+  const t1Exit = (numberp(t1) && (al_bool((!body.has(t1))) && (numberp(t2) && al_bool(body.has(t2)))));
+  const t2Exit = (numberp(t2) && (al_bool((!body.has(t2))) && (numberp(t1) && al_bool(body.has(t1)))));
+  const eid = (al_truthy(t1Exit) ? t1 : (al_truthy(t2Exit) ? t2 : null));
+  const bid = (al_truthy(t1Exit) ? t2 : (al_truthy(t2Exit) ? t1 : null));
+  if (((eid === null) ||
+    (bid === null) ||
+    (!(al_equal((predsM.get(bid) ?? null), [h]))) ||
+    pairp(xaAirBlkParams(al_vec_ref(blocks, bid))) ||
+    pairp(xaAirBlkParams(al_vec_ref(blocks, eid))))) {
+    return null;
+  } else {
+    const eblk = al_vec_ref(blocks, eid);
+    const etm = xaAirBlkTerm(eblk);
+    const eop = ((etm === null) ? "" : xaAirOptLicmOpstr(xaAirTermOp(etm)));
+    const bblk = al_vec_ref(blocks, bid);
+    const bis = xaAirBlkInsts(bblk);
+    const ps = xaAirOptLicmInvParams(
+      xaAirBlkParams(hblk),
+      0n,
+      xaAirOptLicmEdgeArgs((hm.get(h) ?? null), blocks, hnm, null),
+      preArgs,
+      entryP,
+      pre,
+      blocks,
+      blkidx,
+      predsM,
+      idom,
+      valtbl,
+      new Map()
+    );
+    const exitOk = (
+      al_equal(eop, "ret") ||
+      (
+        al_equal(eop, "jump") &&
+        al_bool((al_len(xaAirOptLoopOutUses(
+          blocks,
+          0n,
+          al_len(blocks),
+          mapPut(body, eid, true),
+          xaAirOptLoopDefs([h, eid], blocks, new Map()),
+          new Map()
+        )) === 0n))
+      )
+    );
+    const vidx = (
+      (al_truthy(exitOk) &&
+        (al_len(xaAirBlkInsts(eblk)) <= 4n) &&
+        al_truthy(xaAirVsumPureInstsP(xaAirBlkInsts(eblk), 0n, al_len(xaAirBlkInsts(eblk)))))
+        ? xaAirVsumFindIdx(bis, 0n, al_len(bis), ps, body, entryP, pre, blocks, blkidx, predsM, idom, valtbl)
+        : -1n
+    );
+    if ((vidx < 0n)) {
+      return null;
+    } else {
+      const vins = al_vec_ref(bis, vidx);
+      const rdst = nth(0n, head(xaAirInstDsts(vins)));
+      const vn = nth(1n, nth(1n, xaAirInstArgs(vins)));
+      const vpre = (ps.has(vn) ? (ps.get(vn) ?? null) : [sym("var"), vn]);
+      if ((al_len(xaAirOptLoopOutUses(blocks, 0n, al_len(blocks), body, mapPut(new Map(), rdst, true), new Map())) > 0n)) {
+        return null;
+      } else if (al_truthy(entryP)) {
+        return xaAirOptLicmVsumFn(xaAirOptRebuildFn(
+          fn,
+          xaAirListToVec(
+            xaAirOptLicmEntryPre(
+              xaAirOptLicmVecToList(blocks, al_wrap((al_len(blocks) - 1n)), null),
+              null,
+              blkidx,
+              valtbl
+            )
+          )
+        ));
+      } else {
+        const pgNm = xaAirOptLicmFreshBlk("vsum_g", 0n, blkidx);
+        const peNm = xaAirOptLicmFreshBlk("vsum_e", 0n, mapPut(blkidx, pgNm, -1n));
+        const phNm = xaAirOptLicmFreshBlk("vsum_h", 0n, mapPut(mapPut(blkidx, pgNm, -1n), peNm, -1n));
+        const sm0 = xaAirVsumBindMap(xaAirBlkParams(hblk), head(preArgs), new Map());
+        const ch = xaAirVsumCloneInsts(xaAirBlkInsts(hblk), 0n, al_len(xaAirBlkInsts(hblk)), "_vg", valtbl, sm0, null);
+        const ce = xaAirVsumCloneInsts(xaAirBlkInsts(eblk), 0n, al_len(xaAirBlkInsts(eblk)), "_ve", valtbl, tail(ch), null);
+        const cg = xaAirOptSubstOp(nth(0n, htas), tail(ch));
+        const pgBlk = xaAirMkBlk(
+          -1n,
+          pgNm,
+          null,
+          xaAirListToVec(head(ch)),
+          xaAirMkTerm(
+            "br",
+            [
+              cg,
+              [sym("blk-ref"), (al_truthy(t1Exit) ? peNm : phNm), null],
+              [sym("blk-ref"), (al_truthy(t1Exit) ? phNm : peNm), null]
+            ],
+            null,
+            null
+          ),
+          null
+        );
+        const peBlk = xaAirMkBlk(-1n, peNm, null, xaAirListToVec(head(ce)), xaAirOptSubstTerm(etm, tail(ce)), null);
+        const hvins = xaAirMkInst(
+          xaAirInstDsts(vins),
+          "call.rt",
+          [nth(0n, xaAirInstArgs(vins)), vpre],
+          xaAirInstFacts(vins),
+          xaAirInstSrc(vins),
+          xaAirInstAttrs(vins)
+        );
+        const phBlk = xaAirMkBlk(
+          -1n,
+          phNm,
+          null,
+          xaAirListToVec([hvins]),
+          xaAirMkTerm("jump", [[sym("blk-ref"), hnm, head(preArgs)]], null, null),
+          null
+        );
+        const pblk = al_vec_ref(blocks, pre);
+        const pblk2 = xaAirMkBlk(
+          xaAirBlkId(pblk),
+          xaAirBlkName(pblk),
+          xaAirBlkParams(pblk),
+          xaAirBlkInsts(pblk),
+          xaAirVsumRetargetTerm(xaAirBlkTerm(pblk), hnm, pgNm),
+          xaAirBlkAttrs(pblk)
+        );
+        const bblk2 = xaAirMkBlk(
+          xaAirBlkId(bblk),
+          xaAirBlkName(bblk),
+          null,
+          xaAirOptLicmDropInsts(bis, 0n, al_len(bis), mapPut(new Map(), rdst, true), null, null),
+          xaAirBlkTerm(bblk),
+          xaAirBlkAttrs(bblk)
+        );
+        const rm = mapPut(mapPut(new Map(), pre, pblk2), bid, bblk2);
+        return xaAirOptRebuildFn(
+          fn,
+          xaAirListToVec(xaAirOptLoopBlkList(blocks, 0n, al_len(blocks), rm, [pgBlk, peBlk, phBlk], null))
+        );
+      }
+    }
+  }
+}
+
+/** Hoist pure loop-invariant `*_vec_sum` calls out of read-only counted loops via zero-speculation guarded preheaders. */
+function xaAirOptLicmVsumFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = (vecp(blocks) ? al_len(blocks) : 0n);
+  const blkidx = xaAirFnBlkidx(fn);
+  if (((nb <= 2n) ||
+    (blkidx === null) ||
+    (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx)))) ||
+    al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
+    (!(al_truthy(xaAirVsumAnyP(blocks, 0n, nb, 0n)))))) {
+    return fn;
+  } else {
+    const pri = xaAirOptBlksPri(blocks, blkidx);
+    const predsM = nth(0n, pri);
+    const rpo = nth(1n, pri);
+    const idom = nth(2n, pri);
+    const hm = xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, new Map());
+    if ((al_len(hm) === 0n)) {
+      return fn;
+    } else {
+      return xaAirVsumTryHdrs(xaAirOptLicmHeaders(rpo, hm, null), fn, hm, predsM, xaAirOptBuildRpoNum(rpo, 0n, new Map()), rpo, idom, blocks, blkidx, xaAirFnValtbl(fn));
+    }
+  }
+}
+
+/** Try each natural loop header for `xa-air-opt-licm-vsum-fn`, returning after the first hoist (or original `fn`). */
+// local
+function xaAirVsumTryHdrs(hdrs, fn, hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl) {
+  if ((hdrs === null)) {
+    return fn;
+  } else {
+    const r = xaAirVsumTryLoop(fn, head(hdrs), hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl);
+    if ((!(r === null))) {
+      return r;
+    } else {
+      return xaAirVsumTryHdrs(tail(hdrs), fn, hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl);
+    }
   }
 }
 

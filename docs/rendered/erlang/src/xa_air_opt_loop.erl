@@ -2180,21 +2180,28 @@ xa_air_opt_loop_lin1(A, B, Lp, Iv, Fx, D) ->
 %% shifted left by 3); else nil.
 xa_air_opt_loop_idx(I, Lp, Iv, Fx) ->
     L = xa_air_opt_loop_lin(I, u, Lp, Iv, Fx, 0),
+    Su = case al_truthy(al_at(Iv, 2)) of
+        true -> xa_air_opt_loop_idx_sar_u(I, Iv, Fx);
+        false -> nil
+    end,
     Sa = xa_air_opt_loop_def_args(I, Fx),
     case (not (L =:= nil orelse L =:= [])) of
         true -> [L, u, nil];
-        false -> case (not al_truthy(al_at(Iv, 2))) of
-            true -> nil;
-            false -> case ((xa_air_opt_loop_def_op(I, Fx) =:= "l.sar") andalso (al_nth(1, Sa) =:= ['imm-i', 3])) of
-                true -> W = xa_air_opt_loop_lin(al_car(Sa), x, Lp, Iv, Fx, 0),
-                case (W =:= nil orelse W =:= []) of
-                    true -> nil;
-                    false -> [W, x, true]
-                end;
-                false -> W_1 = xa_air_opt_loop_lin(I, x, Lp, Iv, Fx, 0),
-                case (W_1 =:= nil orelse W_1 =:= []) of
-                    true -> nil;
-                    false -> [W_1, x, nil]
+        false -> case (not (Su =:= nil orelse Su =:= [])) of
+            true -> [Su, u, nil];
+            false -> case (not al_truthy(al_at(Iv, 2))) of
+                true -> nil;
+                false -> case ((xa_air_opt_loop_def_op(I, Fx) =:= "l.sar") andalso (al_nth(1, Sa) =:= ['imm-i', 3])) of
+                    true -> W = xa_air_opt_loop_lin(al_car(Sa), x, Lp, Iv, Fx, 0),
+                    case (W =:= nil orelse W =:= []) of
+                        true -> nil;
+                        false -> [W, x, true]
+                    end;
+                    false -> W_1 = xa_air_opt_loop_lin(I, x, Lp, Iv, Fx, 0),
+                    case (W_1 =:= nil orelse W_1 =:= []) of
+                        true -> nil;
+                        false -> [W_1, x, nil]
+                    end
                 end
             end
         end
@@ -2597,7 +2604,8 @@ xa_air_opt_loop_bce_cond(Cks, Fcks, Wf, Lp, Iv, Fx, Dk) ->
         true -> nil;
         false -> xa_air_opt_loop_leff(Iv, al_car(Ml), al_vec([nil, nil, al_cdr(Ml)]), Fx, nil)
     end,
-    case (Le =:= nil orelse Le =:= []) of
+    case ((Le =:= nil orelse Le =:= []) orelse
+        al_truthy(xa_air_opt_loop_short_trip_p(al_car(Le), Iv, Fx, C))) of
         true -> nil;
         false ->
             Lim = al_car(Le),
@@ -3175,11 +3183,17 @@ xa_air_opt_loop_set_rt_p(Rtn) ->
             (Rtn =:= "rt_fbip_i32_vec_set") orelse
             (Rtn =:= "rt_fbip_f32_vec_set") orelse
             (Rtn =:= "rt_fbip_u8_vec_set") orelse
+            (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
+            (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
+            (Rtn =:= "rt_fbip_u8_vec_set_u56") orelse
             (Rtn =:= "rt_b_i64_vec_set") orelse
             (Rtn =:= "rt_b_f64_vec_set") orelse
             (Rtn =:= "rt_b_i32_vec_set") orelse
             (Rtn =:= "rt_b_f32_vec_set") orelse
-            (Rtn =:= "rt_b_u8_vec_set"))).
+            (Rtn =:= "rt_b_u8_vec_set") orelse
+            (Rtn =:= "rt_b_u8_vec_set_u16") orelse
+            (Rtn =:= "rt_b_u8_vec_set_u32") orelse
+            (Rtn =:= "rt_b_u8_vec_set_u56"))).
 
 %% Arguments at parameter index `j` of the edges from the blocks `preds` into the block named `bname`, consed onto
 %% `acc`, or 'no when an index is out of range or a predecessor has no single edge there.

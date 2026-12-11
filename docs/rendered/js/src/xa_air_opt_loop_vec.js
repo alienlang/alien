@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -32,7 +30,8 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -5049,8 +5048,8 @@ function xaAirOptLvStFn(name, body, back) {
 }
 
 /**
- * Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
- * min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+ * Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+ * min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
  */
 function xaAirOptLvStChecks(m) {
   return xaAirOptLicmStFails(
@@ -5082,9 +5081,103 @@ function xaAirOptLvStChecks(m) {
       xaAirOptLicmStCheck(
         al_bool((xaAirOptLoopStN(m, "lp_fcache", "v.min") === 1n)),
         "loop-vec-fmm-cache"
-      )
+      ),
+      xaAirOptLicmStCheck(xaAirOptLvStSarOvfOkP(), "loop-sar-u-ovf-kept"),
+      xaAirOptLicmStCheck(xaAirOptLvStVsumDomOkP(), "vsum-jump-dom-kept")
     ],
     null
   );
+}
+
+/** Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap. */
+// local
+function xaAirOptLvStSarOvfOkP() {
+  const s = "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))";
+  const m0 = tail(xaAirParseMod(head(xaStdParseLisp(s))));
+  const f1 = xaAirOptLoopFn(head(xaAirModFuncs(m0)));
+  return al_bool((xaAirOptLoopStCount(xaAirFnBlocks(f1), 0n, al_len(xaAirFnBlocks(f1)), sym("loop-header"), 0n) === 1n));
+}
+
+/** Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs. */
+// local
+function xaAirOptLvStVsumDomOkP() {
+  const s = "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))";
+  const m0 = tail(xaAirParseMod(head(xaStdParseLisp(s))));
+  const f0 = head(xaAirModFuncs(m0));
+  const f1 = xaAirOptLicmVsumFn(f0);
+  const m1 = xaAirMkMod(xaAirModName(m0), xaAirModAttrs(m0), xaAirModData(m0), [f1]);
+  return (al_eq(f1, f0) ? head(xaAirVerifyMod(m1)) : null);
+}
+
+/**
+ * Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+ * constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+ */
+function xaAirOptLoopIdxSarU(i, iv, fx) {
+  const op = xaAirOptLoopDefOp(i, fx);
+  const as = xaAirOptLoopDefArgs(i, fx);
+  if ((!(xaListLen(as) === 2n))) {
+    return null;
+  } else if ((al_equal(op, "l.sar") && al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))) {
+    return xaAirOptLoopLinSarU(nth(0n, as), iv, fx);
+  } else if ((al_equal(op, "l.add") || al_equal(op, "l.sub"))) {
+    const subP = al_equal(op, "l.sub");
+    const a0 = nth(0n, as);
+    const a1 = nth(1n, as);
+    const k0 = xaAirOptLoopImm(a0);
+    const k1 = xaAirOptLoopImm(a1);
+    const sr = ((numberp(k1) && (k1 >= -1048576n) && (k1 <= 1048576n)) ? cons(a0, (al_truthy(subP) ? (0n - k1) : k1)) : (((!al_truthy(subP)) && numberp(k0) && (k0 >= -1048576n) && (k0 <= 1048576n)) ? cons(a1, k0) : null));
+    const base = ((sr === null) ? null : xaAirOptLoopIdxSarUBase(head(sr), iv, fx));
+    if ((base === null)) {
+      return null;
+    } else {
+      return [1n, null, null, al_wrap((nth(3n, base) + tail(sr)))];
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil. */
+// local
+function xaAirOptLoopIdxSarUBase(a, iv, fx) {
+  const as = xaAirOptLoopDefArgs(a, fx);
+  if ((al_equal(xaAirOptLoopDefOp(a, fx), "l.sar") &&
+    (xaListLen(as) === 2n) &&
+    al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))) {
+    return xaAirOptLoopLinSarU(nth(0n, as), iv, fx);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+ * unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+ */
+function xaAirOptLoopLinSarU(x, iv, fx) {
+  const op = xaAirOptLoopDefOp(x, fx);
+  const as = xaAirOptLoopDefArgs(x, fx);
+  const subP = al_equal(op, "l.sub");
+  if ((!((al_equal(op, "l.add") || al_truthy(subP)) && (xaListLen(as) === 2n)))) {
+    return null;
+  } else {
+    const a0 = nth(0n, as);
+    const a1 = nth(1n, as);
+    const k0 = xaAirOptLoopImm(a0);
+    const k1 = xaAirOptLoopImm(a1);
+    const pn = al_vec_ref(iv, 1n);
+    const k = ((numberp(k1) && al_truthy(xaAirOptLoopXP(a0, pn, true, fx))) ? (al_truthy(subP) ? (0n - k1) : k1) : (((!al_truthy(subP)) && numberp(k0) && al_truthy(xaAirOptLoopXP(a1, pn, true, fx))) ? k0 : null));
+    if ((numberp(k) && ((k & 7n) === 0n))) {
+      const q = (k >> 3n);
+      if (((q >= -1048576n) && (q <= 1048576n))) {
+        return [1n, null, null, q];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
 }
 

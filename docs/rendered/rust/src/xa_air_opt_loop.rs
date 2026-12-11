@@ -1797,9 +1797,12 @@ pub fn xa_air_opt_loop_lin1(a: Val, b: Val, lp: Val, iv: Val, fx: Val, d: i64) -
 /// shifted left by 3); else nil.
 pub fn xa_air_opt_loop_idx(i: Val, lp: Val, iv: Val, fx: Val) -> Val {
     let l = xa_air_opt_loop_lin(i, sym("u"), lp, iv, fx, 0);
+    let su = (if al_truthy(&(iv[2])) { xa_air_opt_loop_idx_sar_u(i, iv, fx) } else { None });
     let sa = xa_air_opt_loop_def_args(i, fx);
     if (!l.is_none()) {
         vec![l, sym("u"), None]
+    } else if (!su.is_none()) {
+        vec![su, sym("u"), None]
     } else if (!al_truthy(&(iv[2]))) {
         None
     } else if ((xa_air_opt_loop_def_op(i, fx) == "l.sar") && (nth(1, sa) == vec![sym("imm-i"), 3])) {
@@ -2135,7 +2138,7 @@ pub fn xa_air_opt_loop_bce_cond(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, 
     } else {
         xa_air_opt_loop_leff(iv, head(ml), vec![None, None, tail(ml)], fx, None)
     };
-    if le.is_none() {
+    if (le.is_none() || al_truthy(&(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c)))) {
         None
     } else {
         let lim = head(le);
@@ -2604,10 +2607,31 @@ pub fn xa_air_opt_loop_set_rt_p(rtn: Val) -> Val {
                         (
                             (rtn == "rt_fbip_u8_vec_set") ||
                             (
-                                (rtn == "rt_b_i64_vec_set") ||
+                                (rtn == "rt_fbip_u8_vec_set_u16") ||
                                 (
-                                    (rtn == "rt_b_f64_vec_set") ||
-                                    ((rtn == "rt_b_i32_vec_set") || ((rtn == "rt_b_f32_vec_set") || (rtn == "rt_b_u8_vec_set")))
+                                    (rtn == "rt_fbip_u8_vec_set_u32") ||
+                                    (
+                                        (rtn == "rt_fbip_u8_vec_set_u56") ||
+                                        (
+                                            (rtn == "rt_b_i64_vec_set") ||
+                                            (
+                                                (rtn == "rt_b_f64_vec_set") ||
+                                                (
+                                                    (rtn == "rt_b_i32_vec_set") ||
+                                                    (
+                                                        (rtn == "rt_b_f32_vec_set") ||
+                                                        (
+                                                            (rtn == "rt_b_u8_vec_set") ||
+                                                            (
+                                                                (rtn == "rt_b_u8_vec_set_u16") ||
+                                                                ((rtn == "rt_b_u8_vec_set_u32") || (rtn == "rt_b_u8_vec_set_u56"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
                                 )
                             )
                         )

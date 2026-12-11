@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,11 +50,15 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -101,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -5874,8 +5889,8 @@ func xaAirOptLvStFn(name any, body any, back any) any {
 	return alCat("  (func ", name, " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n", "      (jump (hdr d (i 0))))\n", "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", body, "    (block st ()\n", "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xm f64) (l.fmul xa k))\n", "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n", "      (jump (lat dv)))\n", "    (block lat ((mv val ((kind f64-vec))))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump ", back, "))\n", "    (block done ()\n", "      (ret dv)))\n")
 }
 
-// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
-// min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+// min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
 func xaAirOptLvStChecks(m any) any {
 	return xaAirOptLicmStFails(
 		[]any{
@@ -5893,8 +5908,118 @@ func xaAirOptLvStChecks(m any) any {
 			xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_fslow", "v.mul") == 0), "loop-vec-cold-call-kept"),
 			xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_amin", "v.min") == 0), "loop-vec-fmm-carry-kept"),
 			xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_fcache", "v.min") == 1), "loop-vec-fmm-cache"),
+			xaAirOptLicmStCheck(xaAirOptLvStSarOvfOkP(), "loop-sar-u-ovf-kept"),
+			xaAirOptLicmStCheck(xaAirOptLvStVsumDomOkP(), "vsum-jump-dom-kept"),
 		},
 		nil,
 	)
+}
+
+// Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
+// local
+func xaAirOptLvStSarOvfOkP() any {
+	s := "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))"
+	m0 := alTail(xaAirParseMod(alHead(xaStdParseLisp(s))))
+	f1 := xaAirOptLoopFn(alHead(xaAirModFuncs(m0)))
+	return (xaAirOptLoopStCount(xaAirFnBlocks(f1), 0, alLen(xaAirFnBlocks(f1)), alSym("loop-header"), 0) == 1)
+}
+
+// Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs.
+// local
+func xaAirOptLvStVsumDomOkP() any {
+	s := "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))"
+	m0 := alTail(xaAirParseMod(alHead(xaStdParseLisp(s))))
+	f0 := alHead(xaAirModFuncs(m0))
+	f1 := xaAirOptLicmVsumFn(f0)
+	m1 := xaAirMkMod(xaAirModName(m0), xaAirModAttrs(m0), xaAirModData(m0), []any{f1})
+	return alAnd(alEq(f1, f0), func() any { return alHead(xaAirVerifyMod(m1)) })
+}
+
+// Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+// constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+func xaAirOptLoopIdxSarU(i any, iv any, fx any) any {
+	op := xaAirOptLoopDefOp(i, fx)
+	as := xaAirOptLoopDefArgs(i, fx)
+	if (!(xaListLen(as) == 2)) {
+		return nil
+	} else if (alEqual(op, "l.sar") && alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
+		return xaAirOptLoopLinSarU(nth(0, as), iv, fx)
+	} else if (alEqual(op, "l.add") || alEqual(op, "l.sub")) {
+		subP := alEqual(op, "l.sub")
+		a0 := nth(0, as)
+		a1 := nth(1, as)
+		k0 := xaAirOptLoopImm(a0)
+		k1 := xaAirOptLoopImm(a1)
+		sr := func() any {
+			if (numberp(k1) && (k1 >= -1048576) && (k1 <= 1048576)) {
+				return alCons(a0, func() any { if alTruthy(subP) { return (0 - k1) }; return k1 }())
+			} else if ((!alTruthy(subP)) && numberp(k0) && (k0 >= -1048576) && (k0 <= 1048576)) {
+				return alCons(a1, k0)
+			} else {
+				return nil
+			}
+		}()
+		base := func() any { if (sr == nil) { return nil }; return xaAirOptLoopIdxSarUBase(alHead(sr), iv, fx) }()
+		if (base == nil) {
+			return nil
+		} else {
+			return []any{1, nil, nil, alWrap((nth(3, base) + alTail(sr)))}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil.
+// local
+func xaAirOptLoopIdxSarUBase(a any, iv any, fx any) any {
+	as := xaAirOptLoopDefArgs(a, fx)
+	if (alEqual(xaAirOptLoopDefOp(a, fx), "l.sar") &&
+		(xaListLen(as) == 2) &&
+		alEqual(xaAirOptLoopImm(nth(1, as)), 3)) {
+		return xaAirOptLoopLinSarU(nth(0, as), iv, fx)
+	} else {
+		return nil
+	}
+}
+
+// Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+// unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+func xaAirOptLoopLinSarU(x any, iv any, fx any) any {
+	op := xaAirOptLoopDefOp(x, fx)
+	as := xaAirOptLoopDefArgs(x, fx)
+	subP := alEqual(op, "l.sub")
+	if (!((alEqual(op, "l.add") || alTruthy(subP)) && (xaListLen(as) == 2))) {
+		return nil
+	} else {
+		a0 := nth(0, as)
+		a1 := nth(1, as)
+		k0 := xaAirOptLoopImm(a0)
+		k1 := xaAirOptLoopImm(a1)
+		pn := alVecRef(iv, 1)
+		k := func() any {
+			if (numberp(k1) && alTruthy(xaAirOptLoopXP(a0, pn, true, fx))) {
+				if alTruthy(subP) {
+					return (0 - k1)
+				} else {
+					return k1
+				}
+			} else if ((!alTruthy(subP)) && numberp(k0) && alTruthy(xaAirOptLoopXP(a1, pn, true, fx))) {
+				return k0
+			} else {
+				return nil
+			}
+		}()
+		if (numberp(k) && ((k & 7) == 0)) {
+			q := alShr(k, 3)
+			if ((q >= -1048576) && (q <= 1048576)) {
+				return []any{1, nil, nil, q}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
 }
 

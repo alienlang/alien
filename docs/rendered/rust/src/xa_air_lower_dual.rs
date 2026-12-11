@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3132,6 +3132,696 @@ pub fn xa_air_w13b_audit_sink_list(sinks: Val, rt_fm: Val, errs: Val) -> Val {
         } else {
             cons(concat("b3-sink-air-audit-failed:", s), errs)
         })
+    }
+}
+
+/// SSA variable name of operand `o`, or nil.
+// local
+fn xa_air_vsum_var(o: Val) -> Val {
+    if (pairp(o) && al_eq(xa_air_v_op_tag(o), sym("var"))) {
+        xa_air_v_op_arg1(o)
+    } else {
+        None
+    }
+}
+
+/// Integer immediate value of operand `o` (non-f64), or nil.
+// local
+fn xa_air_vsum_imm(o: Val) -> Val {
+    if (pairp(o) &&
+        al_eq(xa_air_v_op_tag(o), sym("imm-i")) &&
+        numberp(xa_air_v_op_arg1(o)) &&
+        (!f64p(xa_air_v_op_arg1(o)))) {
+        xa_air_v_op_arg1(o)
+    } else {
+        None
+    }
+}
+
+/// `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
+// local
+fn xa_air_vsum_and_vk(ins: Val) -> Val {
+    if (!(xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.and")) {
+        None
+    } else {
+        let as_ = xa_air_inst_args(ins);
+        let v0 = (if (xa_list_len(as_) == 2) { xa_air_vsum_var(nth(0, as_)) } else { None });
+        let v1 = (if (xa_list_len(as_) == 2) { xa_air_vsum_var(nth(1, as_)) } else { None });
+        let k0 = (if (xa_list_len(as_) == 2) { xa_air_vsum_imm(nth(0, as_)) } else { None });
+        let k1 = (if (xa_list_len(as_) == 2) { xa_air_vsum_imm(nth(1, as_)) } else { None });
+        if ((!v0.is_none()) && (!k1.is_none())) {
+            cons(v0, k1)
+        } else if ((!v1.is_none()) && (!k0.is_none())) {
+            cons(v1, k0)
+        } else {
+            None
+        }
+    }
+}
+
+/// Header subtag (`hdr & 248`) of a heap-object kind string, or -1 for tag-only/unknown kinds.
+// local
+fn xa_air_licm_kind_subtag(k: Val) -> Val {
+    if (k == "f64-vec") {
+        56
+    } else if (k == "f32-vec") {
+        88
+    } else if (k == "i64-vec") {
+        136
+    } else if (k == "i32-vec") {
+        184
+    } else if (k == "u8-vec") {
+        248
+    } else if (k == "map") {
+        168
+    } else if (k == "strbuf") {
+        208
+    } else {
+        -1
+    }
+}
+
+/// True when `c` tests `(l.eq (l.and (l.val.bits vn) 7) want-tag)` (or subtag `(l.load i64 vn' -5) & 248 == want-sub`).
+// local
+fn xa_air_licm_guard_proves_p(c: Val, vn: Val, want_tag: Val, want_sub: Val, blocks: Val, valtbl: Val) -> Val {
+    let site = if al_truthy(&(xa_air_opt_licm_var_p(c))) {
+        xa_air_opt_licm_site(nth(1, c), valtbl, blocks)
+    } else {
+        None
+    };
+    let ins = (if pairp(site) { nth(1, site) } else { None });
+    let as_ = if ((!ins.is_none()) && (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.eq")) {
+        xa_air_inst_args(ins)
+    } else {
+        None
+    };
+    let want = (if (want_sub >= 0) { want_sub } else { want_tag });
+    let x = (if (!(xa_list_len(as_) == 2)) { None } else { (if (xa_air_vsum_imm(nth(1, as_)) == want) { nth(0, as_) } else { (if (xa_air_vsum_imm(nth(0, as_)) == want) { nth(1, as_) } else { None }) }) });
+    let asite = if al_truthy(&(xa_air_opt_licm_var_p(x))) {
+        xa_air_opt_licm_site(nth(1, x), valtbl, blocks)
+    } else {
+        None
+    };
+    let ains = (if pairp(asite) { nth(1, asite) } else { None });
+    let avk = (if ains.is_none() { None } else { xa_air_vsum_and_vk(ains) });
+    let ssite = if ((!avk.is_none()) && (tail(avk) == (if (want_sub >= 0) { 248 } else { 7 }))) {
+        xa_air_opt_licm_site(head(avk), valtbl, blocks)
+    } else {
+        None
+    };
+    let sins = (if pairp(ssite) { nth(1, ssite) } else { None });
+    let sop = (if sins.is_none() { "" } else { xa_air_opt_licm_opstr(xa_air_inst_op(sins)) });
+    let sas = (if sins.is_none() { None } else { xa_air_inst_args(sins) });
+    if sins.is_none() {
+        None
+    } else if (want_sub < 0) {
+        ((sop == "l.val.bits") && (xa_air_vsum_var(head(sas)) == vn))
+    } else if ((sop == "l.load") &&
+        (xa_list_len(sas) == 3) &&
+        (xa_air_vsum_imm(nth(2, sas)) == -5) &&
+        (!(xa_air_vsum_var(nth(1, sas))).is_none())) {
+        let lv = xa_air_vsum_var(nth(1, sas));
+        let rs = (if (lv == vn) { None } else { xa_air_opt_licm_site(lv, valtbl, blocks) });
+        let ri = (if pairp(rs) { nth(1, rs) } else { None });
+        (
+            (lv == vn) ||
+            (
+                (!ri.is_none()) &&
+                (
+                    (xa_air_opt_licm_opstr(xa_air_inst_op(ri)) == "h.refine") &&
+                    (xa_air_vsum_var(head(xa_air_inst_args(ri))) == vn)
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// True when a strict dominator of block `b` proved tag/subtag fact `(want-tag, want-sub)` on `vn` along a sole-pred chain.
+// local
+fn xa_air_licm_dom_guard_p(vn: Val, want_tag: i64, want_sub: i64, b: i64, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val, n: i64) -> Val {
+    let p = (if idom.is_none() { None } else { idom.get(b) });
+    let tm = if (p.is_none() || (p == b) || (n <= 0)) {
+        None
+    } else {
+        xa_air_blk_term(al_vec_ref(blocks, p))
+    };
+    let as_ = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+    if tm.is_none() {
+        None
+    } else if ((xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br") &&
+        (xa_list_len(as_) == 3) &&
+        pairp(nth(1, as_)) &&
+        al_eq(head(nth(1, as_)), sym("blk-ref")) &&
+        (blkidx.get(nth(1, nth(1, as_))) == b) &&
+        (!(blkidx.get(nth(1, nth(2, as_))) == b)) &&
+        (preds_m.get(b) == vec![p]) &&
+        al_truthy(&(xa_air_licm_guard_proves_p(nth(0, as_), vn, want_tag, want_sub, blocks, valtbl)))) {
+        true
+    } else {
+        xa_air_licm_dom_guard_p(vn, want_tag, want_sub, p, blocks, blkidx, preds_m, idom, valtbl, al_wrap((n - 1)))
+    }
+}
+
+/// True when every fact in `need` is proven for preheader variable `vn` at `pre` by its own facts or a strict
+/// dominating tag/subtag guard (never uses the header-parameter `pre-jump` shortcut).
+// local
+fn xa_air_opt_licm_facts_proved_at_pre_p(need: Val, vn: Val, pre: Val, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val) -> Val {
+    let have = xa_air_opt_licm_facts_of(vn, valtbl);
+    if al_truthy(&(xa_air_opt_licm_facts_sub_p(need, have))) {
+        true
+    } else if (idom.is_none() || (!numberp(pre))) {
+        None
+    } else {
+        xa_air_licm_facts_dom_all_p(need, have, vn, pre, blocks, blkidx, preds_m, idom, valtbl)
+    }
+}
+
+/// True when every fact in `need` holds for a loop-invariant header parameter's preheader value `vn` at `pre`.
+pub fn xa_air_opt_licm_facts_at_pre_p(need: Val, vn: Val, pre: Val, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val) -> Val {
+    if al_truthy(&(xa_air_opt_licm_facts_proved_at_pre_p(need, vn, pre, blocks, blkidx, preds_m, idom, valtbl))) {
+        true
+    } else if ((!idom.is_none()) &&
+        numberp(pre) &&
+        al_truthy(&(xa_air_opt_licm_pre_jump_p(pre, blocks))) &&
+        (!(al_truthy(&(xa_air_opt_licm_tag_p(need, "len-of")))))) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Check each fact of `need` against `have` or a strict dominating guard above `pre`.
+// local
+fn xa_air_licm_facts_dom_all_p(need: Val, have: Val, vn: Val, pre: i64, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val) -> Val {
+    if need.is_none() {
+        true
+    } else {
+        let f = head(need);
+        let ok = (if al_truthy(&(xa_air_opt_list_has_eq_p(have, f))) { true } else { (if ((f == "fix") || (f == vec!["tag", 0])) { xa_air_licm_dom_guard_p(vn, 0, -1, pre, blocks, blkidx, preds_m, idom, valtbl, 32) } else { (if (pairp(f) && (head(f) == "kind") && pairp(tail(f))) { {
+            let k = nth(1, f);
+            if (k == "string") {
+                xa_air_licm_dom_guard_p(vn, 2, -1, pre, blocks, blkidx, preds_m, idom, valtbl, 32)
+            } else {
+                let st = xa_air_licm_kind_subtag(k);
+                if (st >= 0) {
+                    xa_air_licm_dom_guard_p(vn, -1, st, pre, blocks, blkidx, preds_m, idom, valtbl, 32)
+                } else {
+                    None
+                }
+            }
+        } } else { None }) }) });
+        if al_truthy(&(ok)) {
+            xa_air_licm_facts_dom_all_p(tail(need), have, vn, pre, blocks, blkidx, preds_m, idom, valtbl)
+        } else {
+            None
+        }
+    }
+}
+
+/// Proven container kind required by pure read-only vector-sum runtime callee `rtn`, else nil.
+// local
+fn xa_air_vsum_rt_kind(rtn: Val) -> Val {
+    if (rtn == "rt_b_i64_vec_sum") {
+        "i64-vec"
+    } else if (rtn == "rt_b_i32_vec_sum") {
+        "i32-vec"
+    } else if ((rtn == "rt_b_f64_vec_sum") || (rtn == "rt_b_f64_vec_sum_u")) {
+        "f64-vec"
+    } else if (rtn == "rt_b_f32_vec_sum") {
+        "f32-vec"
+    } else if (rtn == "rt_b_u8_vec_sum") {
+        "u8-vec"
+    } else {
+        None
+    }
+}
+
+/// True when instruction `ins` is a 1-arg pure vector-sum `call.rt` returning a single value.
+// local
+fn xa_air_vsum_inst_p(ins: Val) -> Val {
+    let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+    let as_ = xa_air_inst_args(ins);
+    let ds = xa_air_inst_dsts(ins);
+    if (op == "call.rt") {
+        if (xa_list_len(as_) == 2) {
+            if pairp(ds) {
+                if tail(ds).is_none() {
+                    if al_truthy(&(xa_air_opt_licm_var_p(nth(1, as_)))) {
+                        (!xa_air_vsum_rt_kind(xa_air_v_callee_name(as_)).is_none())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Cheap pre-screen: true when any block of `blocks[b..nb)` contains a pure vector-sum `call.rt`.
+// local
+fn xa_air_vsum_any_p(blocks: Vec<Val>, b: i64, nb: i64, i: i64) -> Val {
+    if (b >= nb) {
+        None
+    } else if (i >= (xa_air_blk_insts(al_vec_ref(blocks, b))).len()) {
+        xa_air_vsum_any_p(blocks, al_wrap((b + 1)), nb, 0)
+    } else if al_truthy(&(xa_air_vsum_inst_p(al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, b)), i)))) {
+        true
+    } else {
+        xa_air_vsum_any_p(blocks, b, nb, al_wrap((i + 1)))
+    }
+}
+
+/// True when every instruction in `bids` is read-only (no store/alloc/barrier/write-call; allows `vsum` & `hash_seed`).
+// local
+fn xa_air_vsum_ro_loop_p(bids: Val, blocks: Vec<Val>) -> Val {
+    if bids.is_none() {
+        true
+    } else {
+        let blk = al_vec_ref(blocks, head(bids));
+        let is = xa_air_blk_insts(blk);
+        let tm = xa_air_blk_term(blk);
+        let ti = (if tm.is_none() { None } else { xa_air_op_info(xa_air_opt_licm_opstr(xa_air_term_op(tm))) });
+        if (!ti.is_none()) {
+            if (nth(4, ti) == 0) {
+                if al_truthy(&(xa_air_vsum_ro_insts_p(is, 0, is.len()))) {
+                    xa_air_vsum_ro_loop_p(tail(bids), blocks)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Instruction loop backing `xa-air-vsum-ro-loop-p`.
+// local
+fn xa_air_vsum_ro_insts_p(is: Vec<Val>, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_vec_ref(is, i);
+        let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
+        let info = xa_air_op_info(op);
+        let ok = (if al_truthy(&(xa_air_vsum_inst_p(ins))) { true } else { (if ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_hash_seed")) { true } else { (if (info.is_none() || al_truthy(&(string_eq_at(op, 0, "call"))) || (!((nth(5, info) & 1022) == 0))) { None } else { ((nth(4, info) & 478) == 0) }) }) });
+        if al_truthy(&(ok)) {
+            xa_air_vsum_ro_insts_p(is, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every instruction in `is[i..n)` is pure and non-trapping (effect mask 0).
+// local
+fn xa_air_vsum_pure_insts_p(is: Vec<Val>, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy(&({
+        let inf = xa_air_op_info(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(is, i))));
+        ((!inf.is_none()) && ((nth(4, inf) == 0) && (nth(5, inf) == 0)))
+    })) {
+        xa_air_vsum_pure_insts_p(is, al_wrap((i + 1)), n)
+    } else {
+        None
+    }
+}
+
+/// First hoistable `vsum` instruction index in `is[i..n)` ahead of any effectful op, else -1.
+// local
+fn xa_air_vsum_find_idx(is: Vec<Val>, i: i64, n: i64, ps: Val, body: Val, entry_p: Val, pre: Val, blocks: Val, blkidx: Val, preds_m: Val, idom: Val, valtbl: Val) -> i64 {
+    if (i >= n) {
+        -1
+    } else {
+        let ins = al_vec_ref(is, i);
+        let inf = xa_air_op_info(xa_air_opt_licm_opstr(xa_air_inst_op(ins)));
+        if al_truthy(&(xa_air_vsum_inst_p(ins))) {
+            let vn = nth(1, nth(1, xa_air_inst_args(ins)));
+            let knd = xa_air_vsum_rt_kind(xa_air_v_callee_name(xa_air_inst_args(ins)));
+            let mo = (if ps.contains_key(vn) { ps.get(vn) } else { vec![sym("var"), vn] });
+            let mv = (if al_truthy(&(xa_air_opt_licm_var_p(mo))) { nth(1, mo) } else { None });
+            let db = if mv.is_none() {
+                None
+            } else {
+                {
+                    let s = xa_air_opt_licm_site(mv, valtbl, blocks);
+                    if pairp(s) {
+                        nth(0, s)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let ok = if al_truthy(&(entry_p)) {
+                if (!mv.is_none()) {
+                    if ps.contains_key(vn) {
+                        xa_air_opt_licm_facts_sub_p(vec![vec!["kind", knd]], xa_air_opt_licm_facts_of(mv, valtbl))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                if (!mv.is_none()) {
+                    if numberp(db) {
+                        if (!body.contains_key(db)) {
+                            xa_air_opt_licm_facts_proved_at_pre_p(vec![vec!["kind", knd]], mv, pre, blocks, blkidx, preds_m, idom, valtbl)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if al_truthy(&(ok)) {
+                i
+            } else {
+                -1
+            }
+        } else if ((!inf.is_none()) && (nth(4, inf) == 0) && (nth(5, inf) == 0)) {
+            xa_air_vsum_find_idx(is, al_wrap((i + 1)), n, ps, body, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl)
+        } else {
+            -1
+        }
+    }
+}
+
+/// Clone pure instructions `is[i..n)` with fresh names (`pfx`), updating substitution `sm`: `(rev-insts . sm)`.
+// local
+fn xa_air_vsum_clone_insts(is: Vec<Val>, i: i64, n: i64, pfx: Val, valtbl: Val, sm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(reverse(acc), sm)
+    } else {
+        let ins = xa_air_opt_subst_inst(al_vec_ref(is, i), sm);
+        let ds = xa_air_inst_dsts(ins);
+        let d0 = (if pairp(ds) { head(ds) } else { None });
+        let nn = (if d0.is_none() { None } else { xa_air_opt_licm_fresh(nth(0, d0), pfx, 0, valtbl, sm) });
+        let nins = if d0.is_none() {
+            ins
+        } else {
+            xa_air_mk_inst(
+                vec![vec![nn, nth(1, d0)]],
+                xa_air_inst_op(ins),
+                xa_air_inst_args(ins),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+        };
+        xa_air_vsum_clone_insts(is, al_wrap((i + 1)), n, pfx, valtbl, (if d0.is_none() { sm } else { map_put(sm, nth(0, d0), vec![sym("var"), nn]) }), cons(nins, acc))
+    }
+}
+
+/// Parameter substitution map binding header `params` to `eargs`.
+// local
+fn xa_air_vsum_bind_map(params: Val, eargs: Val, sm: Val) -> Val {
+    if (params.is_none() || eargs.is_none()) {
+        sm
+    } else {
+        xa_air_vsum_bind_map(tail(params), tail(eargs), map_put(sm, nth(0, head(params)), head(eargs)))
+    }
+}
+
+/// Rewrite terminator `tm` replacing target block name `old-nm` with `(blk-ref new-nm nil)`.
+// local
+fn xa_air_vsum_retarget_term(tm: Val, old_nm: Val, new_nm: Val) -> Val {
+    xa_air_mk_term(
+        xa_air_term_op(tm),
+        xa_air_vsum_retarget_ops(xa_air_term_args(tm), old_nm, new_nm, None),
+        xa_air_term_src(tm),
+        xa_air_term_attrs(tm)
+    )
+}
+
+/// Operand list helper for `xa-air-vsum-retarget-term` (retargets both direct `blk-ref` and `sw-arm` targets).
+// local
+fn xa_air_vsum_retarget_ops(ops: Val, old_nm: Val, new_nm: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let o = head(ops);
+        let o2 = (if (pairp(o) && al_eq(head(o), sym("blk-ref")) && (nth(1, o) == old_nm)) { vec![sym("blk-ref"), new_nm, None] } else { (if (pairp(o) &&
+            al_eq(head(o), sym("sw-arm")) &&
+            pairp(nth(2, o)) &&
+            al_eq(head(nth(2, o)), sym("blk-ref")) &&
+            (nth(1, nth(2, o)) == old_nm)) { vec![sym("sw-arm"), nth(1, o), vec![sym("blk-ref"), new_nm, None]] } else { o }) });
+        xa_air_vsum_retarget_ops(tail(ops), old_nm, new_nm, cons(o2, acc))
+    }
+}
+
+/// Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
+// local
+fn xa_air_vsum_try_loop(fn_: Val, h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, idom: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
+    let body = xa_air_opt_licm_body_wl(hm.get(h), map_put(HashMap::new(), h, true), preds_m, rn);
+    let bids = xa_air_opt_licm_body_order(rpo, body, None);
+    let outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None);
+    let entry_p = ((h == 0) && outs.is_none());
+    let pre = (if al_truthy(&(entry_p)) { sym("entry") } else { (if ((!(h == 0)) && pairp(outs) && tail(outs).is_none()) { head(outs) } else { None }) });
+    let hblk = al_vec_ref(blocks, h);
+    let hnm = xa_air_blk_name(hblk);
+    let htm = xa_air_blk_term(hblk);
+    let htas = (if htm.is_none() { None } else { xa_air_term_args(htm) });
+    let pre_args = (if numberp(pre) { xa_air_opt_licm_edge_args(vec![pre], blocks, hnm, None) } else { None });
+    let br_ok = if al_truthy(&((if al_truthy(&(entry_p)) { entry_p } else { (numberp(pre) && (xa_list_len(pre_args) == 1)) }))) {
+        if (!htm.is_none()) {
+            if (xa_air_opt_licm_opstr(xa_air_term_op(htm)) == "br") {
+                if (xa_list_len(htas) == 3) {
+                    if (nth(2, nth(1, htas))).is_none() {
+                        if (nth(2, nth(2, htas))).is_none() {
+                            if al_truthy(&(xa_air_vsum_pure_insts_p(xa_air_blk_insts(hblk), 0, xa_air_blk_insts(hblk).len()))) {
+                                xa_air_vsum_ro_loop_p(bids, blocks)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let t1 = (if al_truthy(&(br_ok)) { blkidx.get(nth(1, nth(1, htas))) } else { None });
+    let t2 = (if al_truthy(&(br_ok)) { blkidx.get(nth(1, nth(2, htas))) } else { None });
+    let t1_exit = (numberp(t1) && ((!body.contains_key(t1)) && (numberp(t2) && body.contains_key(t2))));
+    let t2_exit = (numberp(t2) && ((!body.contains_key(t2)) && (numberp(t1) && body.contains_key(t1))));
+    let eid = (if al_truthy(&(t1_exit)) { t1 } else { (if al_truthy(&(t2_exit)) { t2 } else { None }) });
+    let bid = (if al_truthy(&(t1_exit)) { t2 } else { (if al_truthy(&(t2_exit)) { t1 } else { None }) });
+    if (eid.is_none() ||
+        bid.is_none() ||
+        (!(preds_m.get(bid) == vec![h])) ||
+        pairp(xa_air_blk_params(al_vec_ref(blocks, bid))) ||
+        pairp(xa_air_blk_params(al_vec_ref(blocks, eid)))) {
+        None
+    } else {
+        let eblk = al_vec_ref(blocks, eid);
+        let etm = xa_air_blk_term(eblk);
+        let eop = (if etm.is_none() { "" } else { xa_air_opt_licm_opstr(xa_air_term_op(etm)) });
+        let bblk = al_vec_ref(blocks, bid);
+        let bis = xa_air_blk_insts(bblk);
+        let ps = xa_air_opt_licm_inv_params(
+            xa_air_blk_params(hblk),
+            0,
+            xa_air_opt_licm_edge_args(hm.get(h), blocks, hnm, None),
+            pre_args,
+            entry_p,
+            pre,
+            blocks,
+            blkidx,
+            preds_m,
+            idom,
+            valtbl,
+            HashMap::new()
+        );
+        let exit_ok = (
+            (eop == "ret") ||
+            (
+                (eop == "jump") &&
+                ((xa_air_opt_loop_out_uses(
+                    blocks,
+                    0,
+                    blocks.len(),
+                    map_put(body, eid, true),
+                    xa_air_opt_loop_defs(vec![h, eid], blocks, HashMap::new()),
+                    HashMap::new()
+                )).len() == 0)
+            )
+        );
+        let vidx = if (al_truthy(&(exit_ok)) &&
+                (xa_air_blk_insts(eblk).len() <= 4) &&
+                al_truthy(&(xa_air_vsum_pure_insts_p(xa_air_blk_insts(eblk), 0, xa_air_blk_insts(eblk).len())))) {
+            xa_air_vsum_find_idx(bis, 0, bis.len(), ps, body, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl)
+        } else {
+            -1
+        };
+        if (vidx < 0) {
+            None
+        } else {
+            let vins = al_vec_ref(bis, vidx);
+            let rdst = nth(0, head(xa_air_inst_dsts(vins)));
+            let vn = nth(1, nth(1, xa_air_inst_args(vins)));
+            let vpre = (if ps.contains_key(vn) { ps.get(vn) } else { vec![sym("var"), vn] });
+            if ((xa_air_opt_loop_out_uses(
+                blocks,
+                0,
+                blocks.len(),
+                body,
+                map_put(HashMap::new(), rdst, true),
+                HashMap::new()
+            )).len() > 0) {
+                None
+            } else if al_truthy(&(entry_p)) {
+                xa_air_opt_licm_vsum_fn(xa_air_opt_rebuild_fn(
+                    fn_,
+                    xa_air_list_to_vec(
+                        xa_air_opt_licm_entry_pre(
+                            xa_air_opt_licm_vec_to_list(blocks, al_wrap((blocks.len() - 1)), None),
+                            None,
+                            blkidx,
+                            valtbl
+                        )
+                    )
+                ))
+            } else {
+                let pg_nm = xa_air_opt_licm_fresh_blk("vsum_g", 0, blkidx);
+                let pe_nm = xa_air_opt_licm_fresh_blk("vsum_e", 0, map_put(blkidx, pg_nm, -1));
+                let ph_nm = xa_air_opt_licm_fresh_blk("vsum_h", 0, map_put(map_put(blkidx, pg_nm, -1), pe_nm, -1));
+                let sm0 = xa_air_vsum_bind_map(xa_air_blk_params(hblk), head(pre_args), HashMap::new());
+                let ch = xa_air_vsum_clone_insts(xa_air_blk_insts(hblk), 0, xa_air_blk_insts(hblk).len(), "_vg", valtbl, sm0, None);
+                let ce = xa_air_vsum_clone_insts(xa_air_blk_insts(eblk), 0, xa_air_blk_insts(eblk).len(), "_ve", valtbl, tail(ch), None);
+                let cg = xa_air_opt_subst_op(nth(0, htas), tail(ch));
+                let pg_blk = xa_air_mk_blk(
+                    -1,
+                    pg_nm,
+                    None,
+                    xa_air_list_to_vec(head(ch)),
+                    xa_air_mk_term(
+                        "br",
+                        vec![
+                            cg,
+                            vec![sym("blk-ref"), (if al_truthy(&(t1_exit)) { pe_nm } else { ph_nm }), None],
+                            vec![sym("blk-ref"), (if al_truthy(&(t1_exit)) { ph_nm } else { pe_nm }), None]
+                        ],
+                        None,
+                        None
+                    ),
+                    None
+                );
+                let pe_blk = xa_air_mk_blk(
+                    -1,
+                    pe_nm,
+                    None,
+                    xa_air_list_to_vec(head(ce)),
+                    xa_air_opt_subst_term(etm, tail(ce)),
+                    None
+                );
+                let hvins = xa_air_mk_inst(
+                    xa_air_inst_dsts(vins),
+                    "call.rt",
+                    vec![nth(0, xa_air_inst_args(vins)), vpre],
+                    xa_air_inst_facts(vins),
+                    xa_air_inst_src(vins),
+                    xa_air_inst_attrs(vins)
+                );
+                let ph_blk = xa_air_mk_blk(
+                    -1,
+                    ph_nm,
+                    None,
+                    xa_air_list_to_vec(vec![hvins]),
+                    xa_air_mk_term("jump", vec![vec![sym("blk-ref"), hnm, head(pre_args)]], None, None),
+                    None
+                );
+                let pblk = al_vec_ref(blocks, pre);
+                let pblk2 = xa_air_mk_blk(
+                    xa_air_blk_id(pblk),
+                    xa_air_blk_name(pblk),
+                    xa_air_blk_params(pblk),
+                    xa_air_blk_insts(pblk),
+                    xa_air_vsum_retarget_term(xa_air_blk_term(pblk), hnm, pg_nm),
+                    xa_air_blk_attrs(pblk)
+                );
+                let bblk2 = xa_air_mk_blk(
+                    xa_air_blk_id(bblk),
+                    xa_air_blk_name(bblk),
+                    None,
+                    xa_air_opt_licm_drop_insts(bis, 0, bis.len(), map_put(HashMap::new(), rdst, true), None, None),
+                    xa_air_blk_term(bblk),
+                    xa_air_blk_attrs(bblk)
+                );
+                let rm = map_put(map_put(HashMap::new(), pre, pblk2), bid, bblk2);
+                xa_air_opt_rebuild_fn(
+                    fn_,
+                    xa_air_list_to_vec(xa_air_opt_loop_blk_list(blocks, 0, blocks.len(), rm, vec![pg_blk, pe_blk, ph_blk], None))
+                )
+            }
+        }
+    }
+}
+
+/// Hoist pure loop-invariant `*_vec_sum` calls out of read-only counted loops via zero-speculation guarded preheaders.
+pub fn xa_air_opt_licm_vsum_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if ((nb <= 2) ||
+        blkidx.is_none() ||
+        (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) ||
+        al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+        (!(al_truthy(&(xa_air_vsum_any_p(blocks, 0, nb, 0)))))) {
+        fn_
+    } else {
+        let pri = xa_air_opt_blks_pri(blocks, blkidx);
+        let preds_m = nth(0, pri);
+        let rpo = nth(1, pri);
+        let idom = nth(2, pri);
+        let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+        if (hm.len() == 0) {
+            fn_
+        } else {
+            xa_air_vsum_try_hdrs(xa_air_opt_licm_headers(rpo, hm, None), fn_, hm, preds_m, xa_air_opt_build_rpo_num(rpo, 0, HashMap::new()), rpo, idom, blocks, blkidx, xa_air_fn_valtbl(fn_))
+        }
+    }
+}
+
+/// Try each natural loop header for `xa-air-opt-licm-vsum-fn`, returning after the first hoist (or original `fn`).
+// local
+fn xa_air_vsum_try_hdrs(hdrs: Val, fn_: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, idom: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
+    if hdrs.is_none() {
+        fn_
+    } else {
+        let r = xa_air_vsum_try_loop(fn_, head(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl);
+        if (!r.is_none()) {
+            r
+        } else {
+            xa_air_vsum_try_hdrs(tail(hdrs), fn_, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl)
+        }
     }
 }
 

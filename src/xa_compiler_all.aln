@@ -39738,13 +39738,19 @@
   (xa-air-mk-term (xa-air-term-op tm)
     (xa-air-vsum-retarget-ops (xa-air-term-args tm) old-nm new-nm nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))
 
-;; Operand list helper for `xa-air-vsum-retarget-term`.
+;; Operand list helper for `xa-air-vsum-retarget-term` (retargets both direct `blk-ref` and `sw-arm` targets).
 (def- xa-air-vsum-retarget-ops (ops old-nm new-nm acc)
   (if (null ops)
     (reverse acc)
-    (let ((o (car ops)))
-      (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm
-        (cons (if (and (pairp o) (eq (car o) 'blk-ref) (equal (nth 1 o) old-nm)) (list 'blk-ref new-nm nil) o) acc)))))
+    (let* ((o (car ops))
+           (o2 (cond
+                 ((and (pairp o) (eq (car o) 'blk-ref) (equal (nth 1 o) old-nm))
+                  (list 'blk-ref new-nm nil))
+                 ((and (pairp o) (eq (car o) 'sw-arm) (pairp (nth 2 o))
+                       (eq (car (nth 2 o)) 'blk-ref) (equal (nth 1 (nth 2 o)) old-nm))
+                  (list 'sw-arm (nth 1 o) (list 'blk-ref new-nm nil)))
+                 (t o))))
+      (xa-air-vsum-retarget-ops (cdr ops) old-nm new-nm (cons o2 acc)))))
 
 ;; Attempt zero-speculation guarded preheader hoisting of one pure `*_vec_sum` call in natural loop `h`.
 (def- xa-air-vsum-try-loop (fn h hm preds-m rn rpo idom blocks blkidx valtbl)
@@ -39775,7 +39781,11 @@
              (bblk (vec-ref blocks bid)) (bis (xa-air-blk-insts bblk))
              (ps (xa-air-opt-licm-inv-params (xa-air-blk-params hblk) 0
                    (xa-air-opt-licm-edge-args (get hm h) blocks hnm nil) pre-args entry-p pre blocks blkidx preds-m idom valtbl (map)))
-             (vidx (if (and (or (equal eop "ret") (equal eop "jump")) (fx<= (vec-len (xa-air-blk-insts eblk)) 4)
+             (exit-ok (or (equal eop "ret")
+                          (and (equal eop "jump")
+                               (fx= (map-len (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (put body eid t)
+                                               (xa-air-opt-loop-defs (list h eid) blocks (map)) (map))) 0))))
+             (vidx (if (and exit-ok (fx<= (vec-len (xa-air-blk-insts eblk)) 4)
                             (xa-air-vsum-pure-insts-p (xa-air-blk-insts eblk) 0 (vec-len (xa-air-blk-insts eblk))))
                      (xa-air-vsum-find-idx bis 0 (vec-len bis) ps body entry-p pre blocks blkidx preds-m idom valtbl) -1)))
         (if (fx< vidx 0)
@@ -140132,7 +140142,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              (and (not (null vk)) (>= (cdr vk) 0) (<= (cdr vk) lim))))
           ((and (equal op "l.zext") (fx= (xa-list-len as) 2))
            (let ((st (xa-air-bsw-op-ty (nth 1 as) defs valtbl)))
-             (or (equal st "i8") (and (equal st "i16") (>= lim 65535)) (and (equal st "i32") (>= lim 4294967295)))))
+             (or (and (equal st "i8") (>= lim 255))
+                 (and (equal st "i16") (>= lim 65535))
+                 (and (equal st "i32") (>= lim 4294967295)))))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (equal (xa-air-bsw-imm (nth 1 as)) 3)
                 (not (null (xa-air-bsw-var (nth 0 as)))))
            (xa-air-bsw-ubound-p (xa-air-bsw-var (nth 0 as)) (fxshr lim 3) defs valtbl))
@@ -153432,8 +153444,6 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (if (equal op "l.add") 1 -1)))
       ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
-      ((and (eq b 'u) (vec-ref iv 2) (equal op "l.sar") (equal ky 3))
-       (xa-air-opt-loop-lin-sar-u x iv fx))
       ((not (equal op "l.mul")) nil)
       ((and (numberp ky) (fx<= ky 1048576) (fx>= ky -1048576))
        (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) ky))
@@ -153451,9 +153461,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 ;; shifted left by 3); else nil.
 (def xa-air-opt-loop-idx (i lp iv fx)
   (let ((l (xa-air-opt-loop-lin i 'u lp iv fx 0))
+        (su (if (vec-ref iv 2) (xa-air-opt-loop-idx-sar-u i iv fx) nil))
         (sa (xa-air-opt-loop-def-args i fx)))
     (cond
       ((not (null l)) (list l 'u nil))
+      ((not (null su)) (list su 'u nil))
       ((not (vec-ref iv 2)) nil)
       ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 sa) (list 'imm-i 3)))
        (let ((w (xa-air-opt-loop-lin (car sa) 'x lp iv fx 0))) (if (null w) nil (list w 'x t))))
@@ -158151,8 +158163,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     "    (block done ()\n"
     "      (ret dv)))\n"))
 
-;; Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
-;; min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+;; Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+;; min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
 (def xa-air-opt-lv-st-checks (m)
   (xa-air-opt-licm-st-fails
     (list
@@ -158162,8 +158174,57 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fswap" "v.mul") 0) "loop-vec-swapped-dst-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fslow" "v.mul") 0) "loop-vec-cold-call-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_amin" "v.min") 0) "loop-vec-fmm-carry-kept")
-      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 1) "loop-vec-fmm-cache"))
+      (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcache" "v.min") 1) "loop-vec-fmm-cache")
+      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-sar-ovf-ok-p) "loop-sar-u-ovf-kept")
+      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-vsum-dom-ok-p) "vsum-jump-dom-kept"))
     nil))
+
+;; Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
+(def- xa-air-opt-lv-st-sar-ovf-ok-p ()
+  (let* ((s "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")
+         (m0 (cdr (xa-air-parse-mod (car (xa-std-parse-lisp s)))))
+         (f1 (xa-air-opt-loop-fn (car (xa-air-mod-funcs m0)))))
+    (fx= (xa-air-opt-loop-st-count (xa-air-fn-blocks f1) 0 (vec-len (xa-air-fn-blocks f1)) 'loop-header 0) 1)))
+
+;; Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs.
+(def- xa-air-opt-lv-st-vsum-dom-ok-p ()
+  (let* ((s "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))")
+         (m0 (cdr (xa-air-parse-mod (car (xa-std-parse-lisp s)))))
+         (f0 (car (xa-air-mod-funcs m0)))
+         (f1 (xa-air-opt-licm-vsum-fn f0))
+         (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-attrs m0) (xa-air-mod-data m0) (list f1))))
+    (and (eq f1 f0) (car (xa-air-verify-mod m1)))))
+
+;; Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+;; constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+(def xa-air-opt-loop-idx-sar-u (i iv fx)
+  (let* ((op (xa-air-opt-loop-def-op i fx))
+         (as (xa-air-opt-loop-def-args i fx)))
+    (cond
+      ((not (fx= (xa-list-len as) 2)) nil)
+      ((and (equal op "l.sar") (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
+       (xa-air-opt-loop-lin-sar-u (nth 0 as) iv fx))
+      ((or (equal op "l.add") (equal op "l.sub"))
+       (let* ((sub-p (equal op "l.sub"))
+              (a0 (nth 0 as)) (a1 (nth 1 as))
+              (k0 (xa-air-opt-loop-imm a0)) (k1 (xa-air-opt-loop-imm a1))
+              (sr (cond
+                    ((and (numberp k1) (fx>= k1 -1048576) (fx<= k1 1048576))
+                     (cons a0 (if sub-p (- 0 k1) k1)))
+                    ((and (not sub-p) (numberp k0) (fx>= k0 -1048576) (fx<= k0 1048576))
+                     (cons a1 k0))
+                    (t nil)))
+              (base (if (null sr) nil (xa-air-opt-loop-idx-sar-u-base (car sr) iv fx))))
+         (if (null base) nil (list 1 nil nil (fx+ (nth 3 base) (cdr sr))))))
+      (t nil))))
+
+;; Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil.
+(def- xa-air-opt-loop-idx-sar-u-base (a iv fx)
+  (let ((as (xa-air-opt-loop-def-args a fx)))
+    (if (and (equal (xa-air-opt-loop-def-op a fx) "l.sar") (fx= (xa-list-len as) 2)
+             (equal (xa-air-opt-loop-imm (nth 1 as)) 3))
+      (xa-air-opt-loop-lin-sar-u (nth 0 as) iv fx)
+      nil)))
 
 ;; Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
 ;; unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
