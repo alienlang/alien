@@ -3681,18 +3681,12 @@ private func xaBeWasmVmemAddr32(_ base: Any?, _ off: Any?, _ fx: Any?, _ mc: Any
     }
 }
 
-/// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
-private func xaBeWasmVpairSkipP(_ bop: Any?, _ oop: Any?, _ fx: Any?) -> Any? {
-    let bi = fx["cur-bi"]
-    if (bi != nil && xaAirVOpTag(bop) == "var" && xaAirVOpTag(oop) == "var") {
-        let vk = String(bi) + ":" + String(xaAirVOpArg1(bop)) + ":" + String(xaAirVOpArg1(oop))
-        let vp1 = fx["vp-skip"]
-        let sp = fx["mchk-span"]
-        let vp2 = (sp == nil ? nil : sp["vp-skip"])
-        return ((vp1 != nil && vp1[vk] != nil) || (vp2 != nil && vp2[vk] != nil))
-    } else {
-        return nil
-    }
+/// True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
+private func xaBeWasmVpairSkipP(_ k0: Any?, _ fx: Any?) -> Any? {
+    let vp1 = fx["vp-skip"]
+    let sp = fx["mchk-span"]
+    let vp2 = (sp == nil ? nil : sp["vp-skip"])
+    return ((vp1 != nil && vp1[k0] != nil) || (vp2 != nil && vp2[k0] != nil))
 }
 
 /// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
@@ -3707,7 +3701,7 @@ func xaBeWasmEmitVpair(_ ins0: Any?, _ ins1: Any?, _ bi: Any?, _ ii: Any?, _ fx:
     let k0 = (bi * 4294967296) + ii
     let unck = (skip != nil && skip[k0] != nil && (skip[k0 + 1]) != nil)
     let r0 = ({
-        if xaBeWasmVpairSkipP(bop, oop, fx) != nil {
+        if xaBeWasmVpairSkipP(k0, fx) != nil {
             let rb = xaBeWasmOp(bop, 126, nil, fx, mc, acc)
             let ro = xaBeWasmOp(oop, 126, nil, fx, rb.1, xaObjWasmOp(167, rb.0))
             return [xaObjWasmOp(106, xaObjWasmOp(167, ro.0)), ro.1, 0]

@@ -4255,9 +4255,10 @@ fun xaBeWasmLhInnermostP(hs: Any?, lh: Any?, le: Any?): Any? {
     }
 }
 
-// Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
-fun xaBeWasmLhMatchVpair(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
-    if ((ii + 1L) >= n) {
+// Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`.
+fun xaBeWasmLhMatchVpair(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, cands: Any?): Any? {
+    val key = (bi * 4294967296L) + ii
+    if ((ii + 1L) >= n || vpPos == null || vpPos[key] == null) {
         return null
     } else {
         val ins0 = xaAirVInstAt(insts, ii)
@@ -4305,10 +4306,9 @@ fun xaBeWasmLhMatchVpair(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?,
                     val e = k + 32L
                     val ck = bnm + bytesByte(0L) + "1:" + sh.toString()
                     val prev = cands[ck]
-                    val vk = bi.toString() + ":" + bnm + ":" + onm0
                     val ent = run {
                         if (prev == null) {
-                            listOf(bsym, 1L, sh, k, e, null, isBody, listOf(vk))
+                            listOf(bsym, 1L, sh, k, e, null, isBody, listOf(key))
                         } else {
                             listOf(
                                 bsym,
@@ -4318,7 +4318,7 @@ fun xaBeWasmLhMatchVpair(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?,
                                 if (e > nth(4L, prev)) e else nth(4L, prev),
                                 nth(5L, prev),
                                 (nth(6L, prev) != null || isBody != null),
-                                Pair(vk, nth(7L, prev))
+                                Pair(key, nth(7L, prev))
                             )
                         }
                     }
@@ -4332,7 +4332,7 @@ fun xaBeWasmLhMatchVpair(insts: Any?, ii: Any?, n: Any?, bi: Any?, isBody: Any?,
 }
 
 // Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-fun xaBeWasmLhCollectAllBlks(blks: Any?, bi: Any?, le: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, cands: Any?): Any? {
+fun xaBeWasmLhCollectAllBlks(blks: Any?, bi: Any?, le: Any?, ivNm: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, cands: Any?): Any? {
     if (bi > le) {
         return cands
     } else {
@@ -4350,9 +4350,23 @@ fun xaBeWasmLhCollectAllBlks(blks: Any?, bi: Any?, le: Any?, ivNm: Any?, defs: A
             valtbl,
             aff,
             sar3,
+            vpPos,
             cands
         )
-        return xaBeWasmLhCollectAllBlks(blks, bi + 1L, le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2)
+        return xaBeWasmLhCollectAllBlks(
+            blks,
+            bi + 1L,
+            le,
+            ivNm,
+            defs,
+            hpm,
+            invMap,
+            valtbl,
+            aff,
+            sar3,
+            vpPos,
+            c2
+        )
     }
 }
 
@@ -4383,7 +4397,7 @@ fun xaBeWasmLhCommitV(cks: Any?, cands: Any?, ivSym: Any?, limOp: Any?, step: An
 }
 
 // Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
-fun xaBeWasmLhPlanLoop(blks: Any?, lh: Any?, le: Any?, bodyBi: Any?, bidx: Any?, allHs: Any?, ivSym: Any?, ivNm: Any?, limNorm: Any?, step: Any?, leP: Any?, trapOk: Any?, ninsts: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
+fun xaBeWasmLhPlanLoop(blks: Any?, lh: Any?, le: Any?, bodyBi: Any?, bidx: Any?, allHs: Any?, ivSym: Any?, ivNm: Any?, limNorm: Any?, step: Any?, leP: Any?, trapOk: Any?, ninsts: Any?, defs: Any?, hpm: Any?, invMap: Any?, valtbl: Any?, aff: Any?, sar3: Any?, vpPos: Any?, skip: Any?, vpSkip: Any?, lhoist: Any?, ghoist: Any?): Any? {
     val cm1 = run {
         if (trapOk != null) {
             val c1 = xaBeWasmLhCollectChain(
@@ -4399,6 +4413,7 @@ fun xaBeWasmLhPlanLoop(blks: Any?, lh: Any?, le: Any?, bodyBi: Any?, bidx: Any?,
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 emptyMap()
             )
             xaBeWasmLhCommitV(mapKeys(c1), c1, ivSym, limNorm, step, leP, skip, vpSkip, null)
@@ -4422,6 +4437,7 @@ fun xaBeWasmLhPlanLoop(blks: Any?, lh: Any?, le: Any?, bodyBi: Any?, bidx: Any?,
                 valtbl,
                 aff,
                 sar3,
+                vpPos,
                 emptyMap()
             )
             val cm2 = xaBeWasmLhCommitV(mapKeys(c2), c2, ivSym, limNorm, step, leP, emptyMap(), emptyMap(), null)
@@ -5651,7 +5667,7 @@ private fun xaBeWasmVlhStepP(st: Any?): Any? {
 }
 
 // True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`).
-private fun xaBeWasmVlhI64TyP(ty: Any?): Any? {
+fun xaBeWasmVlhI64TyP(ty: Any?): Any? {
     val s = xaBeWasmTyname(ty)
     return (s == "i64" || s == "val" || s == "ptr")
 }
@@ -5850,7 +5866,7 @@ private fun xaBeWasmVlhCollect(insts: Any?, ii: Any?, n: Any?, bi: Any?, ivNm: A
     }
 }
 
-// Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`.
+// Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`.
 private fun xaBeWasmVlhScanPure(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: Any?): Any? {
     if (ii >= n) {
         return Pair(true, defs)
@@ -5859,14 +5875,7 @@ private fun xaBeWasmVlhScanPure(insts: Any?, ii: Any?, n: Any?, ng: Any?, defs: 
         if (xaBeWasmSafepointP(ins, ng) != null || xaBeWasmMayGrowP(ins, ng) != null) {
             return Pair(null, defs)
         } else {
-            val ds = xaAirInstDsts(ins)
-            return xaBeWasmVlhScanPure(
-                insts,
-                ii + 1L,
-                n,
-                ng,
-                if (pairp(ds)) (defs + (xaAirVDstName(ds.first).toString() to true)) else defs
-            )
+            return xaBeWasmVlhScanPure(insts, ii + 1L, n, ng, xaBeWasmLhAddParams(xaAirInstDsts(ins), defs))
         }
     }
 }

@@ -1669,11 +1669,13 @@ func xaBeWasmMchkXkey(bnm any, inm any, sc any) any {
 	return alCat(alStr(bnm), alCat(bytesByte(0), alCat(alStr(inm), alCat(bytesByte(0), alStr(sc)))))
 }
 
-// Record SSA affine index aliases (`l.val.bits`, `l.mov`, `l.add`/`l.sub` with small const) into `aff`.
+// Record 64-bit SSA affine index aliases (`l.val.bits`, `l.val.from.i64`, `l.mov`, `(tag0)` `l.fix.word`, `l.add`/`l.sub` with small const) into `aff`.
 // local
 func xaBeWasmMchkAffInst(ins any, aff any) any {
 	dsts := xaAirInstDsts(ins)
-	if ((dsts == nil) || pairp(alTail(dsts))) {
+	if ((dsts == nil) ||
+		pairp(alTail(dsts)) ||
+		(!alTruthy(xaBeWasmVlhI64TyP(xaAirVDstType(alHead(dsts)))))) {
 		return aff
 	} else {
 		dn := alStr(xaAirVDstName(alHead(dsts)))
@@ -1682,7 +1684,7 @@ func xaBeWasmMchkAffInst(ins any, aff any) any {
 		if (alEqual(op, "l.val.bits") ||
 			alEqual(op, "l.val.from.i64") ||
 			alEqual(op, "l.mov") ||
-			alEqual(op, "l.fix.word")) {
+			(alEqual(op, "l.fix.word") && (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)))) {
 			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 				vn := alStr(xaAirVOpArg1(alHead(args)))
 				p := alGet(aff, vn)
@@ -2215,7 +2217,9 @@ func xaBeWasmLhScanInsts(insts any, ii any, n any, ng any, defs any, hasSt any, 
 						alEqual(op, "l.memset") ||
 						alEqual(op, "l.cas") ||
 						alEqual(op, "l.xchg") ||
-						alEqual(op, "l.xadd"))
+						alEqual(op, "l.xadd") ||
+						alEqual(op, "l.hp.set") ||
+						alEqual(op, "l.hl.set"))
 				},
 			)
 			tr2 := alOr(
@@ -2227,8 +2231,7 @@ func xaBeWasmLhScanInsts(insts any, ii any, n any, ng any, defs any, hasSt any, 
 						alEqual(op, "l.urem"))
 				},
 			)
-			ds := xaAirInstDsts(ins)
-			defs2 := func() any { if pairp(ds) { return alPut(defs, alStr(xaAirVDstName(alHead(ds))), true) }; return defs }()
+			defs2 := xaBeWasmLhAddParams(xaAirInstDsts(ins), defs)
 			return xaBeWasmLhScanInsts(insts, alWrap((ii + 1)), n, ng, defs2, st2, tr2)
 		}
 	}
@@ -2293,8 +2296,7 @@ func xaBeWasmLhScanBlks(blks any, bi any, lh any, le any, bidx any, ng any, defs
 	}
 }
 
-// Add block parameter names to defined-in-loop map `defs`.
-// local
+// Add destination/parameter names `ps` to defined-in-loop map `defs`.
 func xaBeWasmLhAddParams(ps any, defs any) any {
 	if (ps == nil) {
 		return defs
@@ -2389,7 +2391,11 @@ func xaBeWasmLhSar3Inst(ins any, aff any, sar3 any) any {
 	} else {
 		ds := xaAirInstDsts(ins)
 		args := xaAirInstArgs(ins)
-		if (!(pairp(ds) && pairp(args) && pairp(alTail(args)))) {
+		if (!(pairp(ds) &&
+			(alTail(ds) == nil) &&
+			alTruthy(xaBeWasmVlhI64TyP(xaAirVDstType(alHead(ds)))) &&
+			pairp(args) &&
+			pairp(alTail(args)))) {
 			return sar3
 		} else {
 			a0 := nth(0, args)
@@ -2648,7 +2654,7 @@ func xaBeWasmLhMatchIdx(inm any, sc any, offVal any, ivNm any, aff any, sar3 any
 }
 
 // Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
+func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, vpPos any, cands any) any {
 	b := xaAirVBlkAt(blks, cur)
 	insts := xaAirBlkInsts(b)
 	c2 := xaBeWasmLhCollectInsts(
@@ -2664,13 +2670,29 @@ func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm an
 		valtbl,
 		aff,
 		sar3,
+		vpPos,
 		cands,
 	)
 	tm := xaAirBlkTerm(b)
 	if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "jump")) {
 		nxt := alGet(bidx, alStr(xaAirVOpArg1(nth(0, xaAirTermArgs(tm)))))
 		if ((!(nxt == nil)) && (nxt > cur) && (nxt <= le)) {
-			return xaBeWasmLhCollectChain(blks, nxt, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2)
+			return xaBeWasmLhCollectChain(
+				blks,
+				nxt,
+				lh,
+				le,
+				bidx,
+				ivNm,
+				defs,
+				hpm,
+				invMap,
+				valtbl,
+				aff,
+				sar3,
+				vpPos,
+				c2,
+			)
 		} else {
 			return c2
 		}
@@ -2680,7 +2702,7 @@ func xaBeWasmLhCollectChain(blks any, cur any, lh any, le any, bidx any, ivNm an
 }
 
 // Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
-func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
+func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, vpPos any, cands any) any {
 	if (ii >= n) {
 		return cands
 	} else {
@@ -2700,6 +2722,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 				valtbl,
 				aff,
 				sar3,
+				vpPos,
 				cands,
 			)
 			if (!(vc == nil)) {
@@ -2716,6 +2739,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					valtbl,
 					aff,
 					sar3,
+					vpPos,
 					vc,
 				)
 			} else {
@@ -2732,6 +2756,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					valtbl,
 					aff,
 					sar3,
+					vpPos,
 					cands,
 				)
 			}
@@ -2749,6 +2774,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 				valtbl,
 				aff,
 				sar3,
+				vpPos,
 				cands,
 			)
 		} else {
@@ -2786,6 +2812,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 					valtbl,
 					aff,
 					sar3,
+					vpPos,
 					cands,
 				)
 			} else {
@@ -2829,6 +2856,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 						valtbl,
 						aff,
 						sar3,
+						vpPos,
 						alPut(cands, ck, ent),
 					)
 				} else {
@@ -2845,6 +2873,7 @@ func xaBeWasmLhCollectInsts(insts any, ii any, n any, bi any, isBody any, ivNm a
 						valtbl,
 						aff,
 						sar3,
+						vpPos,
 						cands,
 					)
 				}
@@ -2864,7 +2893,7 @@ func xaBeWasmLhMarkSkip(ks any, skip any) any {
 
 // Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
 // local
-func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, vpSkip any, lhoist any, ghoist any) any {
+func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, valtbl any, aff any, sar3 any, vpPos any, skip any, vpSkip any, lhoist any, ghoist any) any {
 	hb := xaAirVBlkAt(blks, lh)
 	tm := xaAirBlkTerm(hb)
 	unch := []any{skip, vpSkip, lhoist, ghoist}
@@ -2918,7 +2947,7 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, va
 				hps := xaAirBlkParams(hb)
 				ivNm := func() any { if ((!(ivAp == nil)) && (alTail(ivAp) == 0)) { return alHead(ivAp) }; return nil }()
 				ivPi := func() any { if (ivNm == nil) { return -1 }; return xaBeWasmLhParamIdx(hps, ivNm, 0) }()
-				if (ivPi < 0) {
+				if ((ivPi < 0) || (!(alTruthy(xaBeWasmVlhI64TyP(xaAirVDstType(nth(ivPi, hps))))))) {
 					return unch
 				} else {
 					sc := xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, map[any]any{}, nil, nil, nil, 0)
@@ -2973,7 +3002,12 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, va
 										return alAnd(
 											alEq(xaAirVOpTag(limNorm), alSym("var")),
 											func() any {
-												return xaBeWasmLhInvP(alStr(xaAirVOpArg1(limNorm)), defs, hpm, invMap)
+												return alAnd(
+													xaBeWasmVlhI64TyP(xaAirVOpType(limNorm, valtbl)),
+													func() any {
+														return xaBeWasmLhInvP(alStr(xaAirVOpArg1(limNorm)), defs, hpm, invMap)
+													},
+												)
 											},
 										)
 									},
@@ -3015,6 +3049,7 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, va
 								valtbl,
 								aff,
 								sar3,
+								vpPos,
 								skip,
 								vpSkip,
 								lhoist,
@@ -3030,7 +3065,7 @@ func xaBeWasmLhOneLoop(blks any, lh any, le any, allHs any, bidx any, ng any, va
 
 // Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
 // local
-func xaBeWasmLhAllLoops(hs any, allHs any, blks any, lend any, bidx any, ng any, valtbl any, aff any, sar3 any, skip any, vpSkip any, lhoist any, ghoist any) any {
+func xaBeWasmLhAllLoops(hs any, allHs any, blks any, lend any, bidx any, ng any, valtbl any, aff any, sar3 any, vpPos any, skip any, vpSkip any, lhoist any, ghoist any) any {
 	if (hs == nil) {
 		return []any{skip, vpSkip, lhoist, ghoist}
 	} else {
@@ -3045,6 +3080,7 @@ func xaBeWasmLhAllLoops(hs any, allHs any, blks any, lend any, bidx any, ng any,
 			valtbl,
 			aff,
 			sar3,
+			vpPos,
 			skip,
 			vpSkip,
 			lhoist,
@@ -3060,6 +3096,7 @@ func xaBeWasmLhAllLoops(hs any, allHs any, blks any, lend any, bidx any, ng any,
 			valtbl,
 			aff,
 			sar3,
+			vpPos,
 			nth(0, r),
 			nth(1, r),
 			nth(2, r),
@@ -3208,7 +3245,7 @@ func xaBeWasmLhoistEmitList(hlst any, fx_2 any, mc any, acc any) any {
 }
 
 // Build `(cons skip-chk span-chk)` bounds-check plan (with affine index coalescing and loop hoisting) for a function.
-func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any) any {
+func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any, vpPos any) any {
 	preds := xaBeWasmSsyncPreds(infos, 0, nb, map[any]any{})
 	lend := func() any { if (scfg == nil) { return map[any]any{} }; return nth(1, scfg) }()
 	lhs := func() any { if ((scfg == nil) || (alLen(lend) == 0)) { return nil }; return mapKeys(lend) }()
@@ -3228,6 +3265,7 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any)
 				valtbl,
 				aff,
 				sar3,
+				vpPos,
 				map[any]any{},
 				map[any]any{},
 				map[any]any{},

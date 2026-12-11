@@ -1307,7 +1307,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
     Srm = xa_be_wasm_slot_res_map(al_car(Sl), Across, Uses, Blks),
     Vpair = xa_be_wasm_vpair_plan(Blks, Nb, al_nth(1, Al), Valtbl, Uses, Srm, al_car(Sl)),
-    Mchk = xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, maps:get("nogc", Mc, nil), Valtbl),
+    Mchk = xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, maps:get("nogc", Mc, nil), Valtbl, al_car(Vpair)),
     Ilb = case (Scfg =:= nil orelse Scfg =:= []) of
         true -> nil;
         false -> al_nth(4, Scfg)
