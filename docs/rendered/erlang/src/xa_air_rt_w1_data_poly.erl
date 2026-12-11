@@ -2322,7 +2322,17 @@ xa_air_rt_w1d_poly_part_05() ->
             '->',
             [val],
             [attrs, noguard],
-            [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', src], n],
+            [
+                'if',
+                ['u>=', n, 64],
+                [
+                    impl,
+                    ['x86-64', ['call-void', "rt_w1f_u8_copy_avx", ['+', cur, 16], src, n]],
+                    [aarch64, ['call-void', "rt_w1f_u8_copy_avx", ['+', cur, 16], src, n]],
+                    [portable, [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', src], n]]
+                ],
+                [memcpy, ['i64->ptr', ['+', cur, 16]], ['i64->ptr', src], n]
+            ],
             [ret, ['i64->val', ['or', cur, 2]]]
         ],
         [
@@ -2338,7 +2348,17 @@ xa_air_rt_w1d_poly_part_05() ->
                     [oo, i64, ['-', ['val->i64', out], 2]],
                     [os, i64, ['-', ['val->i64', s], 2]]
                 ],
-                [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', ['+', ['+', os, 16], si]], sub_len],
+                [
+                    'if',
+                    ['u>=', sub_len, 64],
+                    [
+                        impl,
+                        ['x86-64', ['call-void', "rt_w1f_u8_copy_avx", ['+', oo, 16], ['+', ['+', os, 16], si], sub_len]],
+                        [aarch64, ['call-void', "rt_w1f_u8_copy_avx", ['+', oo, 16], ['+', ['+', os, 16], si], sub_len]],
+                        [portable, [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', ['+', ['+', os, 16], si]], sub_len]]
+                    ],
+                    [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', ['+', ['+', os, 16], si]], sub_len]
+                ],
                 [ret, out]
             ]
         ],
@@ -5258,7 +5278,12 @@ xa_air_rt_w1d_poly_part_19() ->
                 [
                     'if',
                     ['u>=', count, 2048],
-                    [memcpy, dp, sp, count],
+                    [
+                        impl,
+                        ['x86-64', ['call-void', "rt_w1f_u8_copy_avx", dst_i, src_i, count]],
+                        [aarch64, ['call-void', "rt_w1f_u8_copy_avx", dst_i, src_i, count]],
+                        [portable, [memcpy, dp, sp, count]]
+                    ],
                     [
                         'let',
                         [[off, i64, 0], [lim, i64, ['-', count, 32]]],
