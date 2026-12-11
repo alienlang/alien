@@ -113,13 +113,19 @@
         (feed-4slot-buf-round pbuf fpack flens (fx+ idx 1)
                               (fx+ acc (fx+ b0 (fx+ b1 (fx+ b2 b3)))))))))
 
-;; Run n iterations of zero-alloc 4-slot 40-fragment interleaved BLE reassembly (5 params).
+;; Run n iterations of zero-alloc 4-slot 40-fragment interleaved BLE reassembly via ble-v4-pool-buf-acl-rx-batch4!.
 (def- bench-4slot-ble-buf-loop ((pbuf !u8-vec) (fpack &u8-vec) (flens &u8-vec) (n i64) (acc i64)) -> !u8-vec
   (if (fx<= n 0)
     (u8-vec-set-u56 pbuf 2264 acc)
-    (let* (((pbuf !u8-vec) (feed-4slot-buf-round pbuf fpack flens 0 acc))
-           (acc2 (u8-vec-u56-at pbuf 2256)))
-      (bench-4slot-ble-buf-loop pbuf fpack flens (fx- n 1) acc2))))
+    (let* (((pbuf !u8-vec) (bv4/ble-v4-pool-buf-acl-rx-batch4! pbuf fpack flens 10 100 1))
+           (sdu-len (u8-vec-u16-at pbuf 2248))
+           (chk (if (fx= sdu-len 256)
+                  (fx+ (fx+ (u8-vec-ref pbuf 0) (u8-vec-ref pbuf 255))
+                       (fx+ (fx+ (u8-vec-ref pbuf 560) (u8-vec-ref pbuf 815))
+                            (fx+ (fx+ (u8-vec-ref pbuf 1120) (u8-vec-ref pbuf 1375))
+                                 (fx+ (u8-vec-ref pbuf 1680) (u8-vec-ref pbuf 1935)))))
+                  (error "ble v4 unexpected pool status during 4-slot benchmark"))))
+      (bench-4slot-ble-buf-loop pbuf fpack flens (fx- n 1) (fx+ acc chk)))))
 
 ;; Run n iterations of WL4-R5 scalar failover route decision root with varying non-hoistable inputs.
 (def- bench-wl4-r5-loop ((unauth-zone i64) (n i64) (acc i64)) -> i64
