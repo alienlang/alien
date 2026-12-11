@@ -157,23 +157,21 @@ export function restoreWindowForShim(shim, sid) {
   return res;
 }
 
-export function snapWindowForShim(shim, sid, side = 'left') {
+export function snapWindowForShim(shim, sid, side = 'left', ev = null) {
   shim.tickHost();
   const ws = shim.getWindows();
   const win = ws?.ok ? (ws.windows || []).find((w) => w.sid === sid && w.kind === 0) : null;
   if (!win) return { ok: false, code: 'ERR_ARG' };
-  if (!shim.savedWindowGeoms.has(sid)) shim.savedWindowGeoms.set(sid, { x: win.x, y: win.y, w: win.w, h: win.h, mode: 'normal' });
-  if (win.dom === 5 && (win.w > 400 || win.h > 256)) {
-    shim.kernel.execHostCtrl({ op: 'host_wm_resize', sid, w: Math.min(win.w, 400), h: Math.min(win.h, 256), no_compose: true });
-  }
-  const r = shim.v2Shell ? shim.v2Shell.snapWindow(sid, side) : null;
+  const r = shim.v2Shell ? shim.v2Shell.snapWindow(sid, side, ev) : null;
   if (!r || !r.ok) return r || { ok: false, code: 'ERR_STATE' };
-  const rr = win.dom === 5 ? shim.resizeWindow(sid, r.w, r.h) : null;
+  if (!shim.savedWindowGeoms.has(sid)) shim.savedWindowGeoms.set(sid, { x: win.x, y: win.y, w: win.w, h: win.h, mode: 'normal' });
+  const rr = (win.dom === 5 && !r.sub_sid) ? shim.resizeWindow(sid, r.w, r.h) : null;
+  if (win.dom === 5 && r.sub_sid && typeof shim._commitBrowserFrames === 'function') shim._commitBrowserFrames();
   shim.savedWindowGeoms.get(sid).mode = side === 'right' ? 'snap-right' : 'snap-left';
   shim._notifyStatus(`Snapped #${sid} ${side}`);
   return {
     ok: true, sid, x: r.x, y: r.y, title_y: r.y - TITLE_BAR_H, w: r.w, h: r.h,
-    sub_sid: rr?.sub_sid || 0, sub_w: rr?.sub_w || 0, sub_h: rr?.sub_h || 0,
+    sub_sid: r.sub_sid || rr?.sub_sid || 0, sub_w: r.sub_w || rr?.sub_w || 0, sub_h: r.sub_h || rr?.sub_h || 0,
   };
 }
 
@@ -339,6 +337,7 @@ function handleAppContentClick(shim, w, ws, rx, ry) {
 
 export function handleCanvasPointerForShim(shim, rec) {
   if (!rec || shim.halted || shim.framedRo || shim.locked) return;
+  if (shim.v2Shell && typeof shim.v2Shell.routePointer === 'function') shim.v2Shell.routePointer(rec, 0, 1);
   const x = rec.x ?? 0, y = rec.y ?? 0;
   if (rec.kind === 'PTR-RETIRE') { shim.dragState = null; shim.resizeState = null; shim.overlayPress = null; return; }
   if (rec.kind === 'PTR-UP') {
