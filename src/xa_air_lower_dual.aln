@@ -2,6 +2,273 @@
 ;;; Dual-entry unboxed f64 calling convention for exported functions: a raw worker for direct calls behind a guarded
 ;;; boxed wrapper for every other entry.
 
+;; Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
+(def xa-air-l-cw-let-split (bs nacc racc)
+  (cond
+    ((null bs) (cons (reverse nacc) (reverse racc)))
+    ((not (pairp bs)) 'bad)
+    (t
+     (let ((p (xa-air-l-let-bind-name (car bs))))
+       (if (null p)
+         'bad
+         (xa-air-l-cw-let-split (cdr bs) (cons (car p) nacc) (cons (nth 1 p) racc)))))))
+
+;; Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`) against symbol-keyed local scope `vm`.
+(def xa-air-l-cw-cond-default-p (tst vm fn-sigs)
+  (cond
+    ((eq tst t) (and (not (has vm t)) (not (xa-sb-has-p "t" fn-sigs))))
+    ((eq tst 'else) (and (not (has vm 'else)) (not (xa-sb-has-p "else" fn-sigs))))
+    ((eq tst 'otherwise) (and (not (has vm 'otherwise)) (not (xa-sb-has-p "otherwise" fn-sigs))))
+    (t nil)))
+
+;; Filter caller list `ks` to names present in `dm` so non-`dm` callers recorded by `xa-air-l-cwh-walk-ext` never enter `xa-air-l-cw-fix-loop`.
+(def- xa-air-l-cwh-only-dm (ks dm acc)
+  (if (null ks)
+    acc
+    (xa-air-l-cwh-only-dm (cdr ks) dm (if (xa-sb-has-p (car ks) dm) (cons (car ks) acc) acc))))
+
+;; Worklist fixpoint body of `xa-air-l-cw-fix` after optional initial queue ordering.
+(def xa-air-l-cw-fix-loop (q qs dm ctx fuel logs)
+  (cond
+    ((null q) (cons ctx logs))
+    ((fx<= fuel 0)
+     (cons (xa-air-l-cw-ctx-set ctx 4 (xa-air-l-cw-none-kinds (map-keys (vec-ref ctx 4)) (vec-ref ctx 4))) nil))
+    (t
+     (let* ((nm (car q))
+            (qs1 (del qs nm))
+            (de (xa-sb-get-val nm dm)))
+       (if (null de)
+         (xa-air-l-cw-fix-loop (cdr q) qs1 dm ctx fuel logs)
+         (let* ((r (xa-air-l-cw-walk-def-sq (car de) (cdr de) (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set ctx 6 nm) 7 (list 'log))))
+                (ctx1 (xa-air-l-cw-ctx-set (cdr r) 7 nil))
+                (nlogs (xa-sb-put nm (cons (car r) (reverse (cdr (vec-ref (cdr r) 7)))) logs))
+                (old (xa-sb-get-val nm (vec-ref ctx1 4)))
+                (nk (xa-air-l-cw-join old (car r))))
+           (if (equal nk old)
+             (xa-air-l-cw-fix-loop (cdr q) qs1 dm ctx1 (fx- fuel 1) nlogs)
+             (let* ((ctx2 (xa-air-l-cw-ctx-set ctx1 4 (xa-sb-put nm nk (vec-ref ctx1 4))))
+                    (cs (xa-sb-get-val nm (vec-ref ctx2 5)))
+                    (ks (if (null cs) nil (xa-air-l-cwh-only-dm (map-keys cs) dm nil)))
+                    (eq1 (xa-air-l-cw-enqueue
+                           (if (and (xa-sb-has-p nm cs) (not (xa-air-l-cw-mv-p nk)) (xa-air-l-cw-tail-self-p nm (nth 4 (car de))))
+                             (xa-air-l-cw-drop-name ks nm nil)
+                             ks)
+                           (cdr q) qs1)))
+               (xa-air-l-cw-fix-loop (car eq1) (cdr eq1) dm ctx2 (fx- fuel 1) nlogs)))))))))
+
+;; Collect uniquely-named non-`dm` definitions (e.g. return-guarded defs) into `(ext-dm . ext-ord)` so `xa-air-l-cwh-solve-fast`
+;; caches their call/escape event logs and `dm`-callee edges, avoiding repeated full AST walks across `iter-inc` rounds.
+(def- xa-air-l-cwh-ext-defs (defs sqs dm (em !map) (dups !map) ord)
+  (if (null defs)
+    (cons em (reverse ord))
+    (let* ((d (car defs))
+           (sq (car sqs))
+           (nm (nth 0 d)))
+      (cond
+        ((or (not (stringp nm)) (xa-sb-has-p nm dm) (has dups nm))
+         (xa-air-l-cwh-ext-defs (cdr defs) (cdr sqs) dm em dups ord))
+        ((has em nm)
+         (xa-air-l-cwh-ext-defs (cdr defs) (cdr sqs) dm (del em nm) (put dups nm t) ord))
+        (t
+         (xa-air-l-cwh-ext-defs (cdr defs) (cdr sqs) dm (put em nm (cons d sq)) dups (cons nm ord)))))))
+
+;; Walk non-`dm` definitions `names` once with logging enabled (`cur-fn` set when `rec-callers` is true so `dm` callees
+;; record their non-`dm` callers), returning `(ctx . ext-logs)`.
+(def- xa-air-l-cwh-walk-ext (names ext-dm ctx ext-logs rec-callers)
+  (if (null names)
+    (cons ctx ext-logs)
+    (let* ((nm (car names))
+           (de (xa-sb-get-val nm ext-dm)))
+      (if (null de)
+        (xa-air-l-cwh-walk-ext (cdr names) ext-dm ctx ext-logs rec-callers)
+        (let* ((c0 (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set ctx 6 (if rec-callers nm nil)) 7 (list 'log)))
+               (r (xa-air-l-cw-walk-def-sq (car de) (cdr de) c0))
+               (ctx1 (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set (cdr r) 7 nil) 6 nil))
+               (nlogs (xa-sb-put nm (cons (car r) (reverse (cdr (vec-ref (cdr r) 7)))) ext-logs)))
+          (xa-air-l-cwh-walk-ext (cdr names) ext-dm ctx1 nlogs rec-callers))))))
+
+;; Replay cached event logs from both `logs` (`dm`) and `ext-logs` (`ext-dm`) in exact definition order, falling back to
+;; `xa-air-l-cw-walk-def-sq` only for uncached or duplicate-named definitions.
+(def- xa-air-l-cw-scan-logged2 (defs sqs dm ext-dm logs ext-logs ctx bks)
+  (if (null defs)
+    (cons ctx bks)
+    (let* ((d (car defs))
+           (nm (nth 0 d))
+           (lg (if (stringp nm) (xa-sb-get-val nm logs) nil))
+           (de (if (null lg) nil (xa-sb-get-val nm dm)))
+           (elg
+             (cond
+               ((and (pairp de) (eq (car de) d)) nil)
+               ((stringp nm) (xa-sb-get-val nm ext-logs))
+               (t nil)))
+           (ede (if (null elg) nil (xa-sb-get-val nm ext-dm)))
+           (r (cond
+                ((and (pairp de) (eq (car de) d)) (cons (car lg) (xa-air-l-cw-replay (cdr lg) ctx)))
+                ((and (pairp ede) (eq (car ede) d)) (cons (car elg) (xa-air-l-cw-replay (cdr elg) ctx)))
+                (t (xa-air-l-cw-walk-def-sq d (car sqs) ctx)))))
+      (xa-air-l-cw-scan-logged2 (cdr defs) (cdr sqs) dm ext-dm logs ext-logs (cdr r)
+        (if (stringp nm) (xa-sb-put nm (car r) bks) bks)))))
+
+;; Backward BFS over `callers0` restricted to `dm` from `hyps` keys, returning `(aff-list . aff-set)`.
+(def- xa-air-l-cwh-aff-bfs (wl q callers dm (seen !map) acc)
+  (cond
+    ((null wl) (if (null q) (cons acc seen) (xa-air-l-cwh-aff-bfs (reverse q) nil callers dm seen acc)))
+    (t
+     (let* ((cs (xa-sb-get-val (car wl) callers))
+            (ks (if (null cs) nil (map-keys cs))))
+       (xa-air-l-cwh-aff-bfs-add ks (cdr wl) q callers dm seen acc)))))
+
+;; Enqueue unseen `dm` callers `ks` onto the backward BFS frontier.
+(def- xa-air-l-cwh-aff-bfs-add (ks wl q callers dm (seen !map) acc)
+  (if (null ks)
+    (xa-air-l-cwh-aff-bfs wl q callers dm seen acc)
+    (let ((c (car ks)))
+      (if (and (xa-sb-has-p c dm) (not (has seen c)))
+        (xa-air-l-cwh-aff-bfs-add (cdr ks) wl (cons c q) callers dm (put seen c t) (cons c acc))
+        (xa-air-l-cwh-aff-bfs-add (cdr ks) wl q callers dm seen acc)))))
+
+;; Seed backward BFS with hypothesis targets in `dm`.
+(def- xa-air-l-cwh-aff-seed (ks callers dm wl (seen !map))
+  (if (null ks)
+    (xa-air-l-cwh-aff-bfs wl nil callers dm seen wl)
+    (let ((nm (car ks)))
+      (if (and (xa-sb-has-p nm dm) (not (has seen nm)))
+        (xa-air-l-cwh-aff-seed (cdr ks) callers dm (cons nm wl) (put seen nm t))
+        (xa-air-l-cwh-aff-seed (cdr ks) callers dm wl seen)))))
+
+;; Reset return kinds of affected `dm` names `xs` to `'bot`.
+(def- xa-air-l-cwh-reset-rk (xs rk)
+  (if (null xs) rk (xa-air-l-cwh-reset-rk (cdr xs) (xa-sb-put (car xs) 'bot rk))))
+
+;; Mark every `ext-dm` name in `ks` inside `dirty` and prepend unseen ones to `ord`.
+(def- xa-air-l-cwh-mark-ext (ks ext-dm dirty ord)
+  (if (null ks)
+    (cons dirty ord)
+    (let ((nm (car ks)))
+      (if (and (xa-sb-has-p nm ext-dm) (not (has dirty nm)))
+        (xa-air-l-cwh-mark-ext (cdr ks) ext-dm (put dirty nm t) (cons nm ord))
+        (xa-air-l-cwh-mark-ext (cdr ks) ext-dm dirty ord)))))
+
+;; Mark every `ext-dm` direct caller of an `aff` function whose inferred return kind changed between `rk0` and `rk1`.
+(def- xa-air-l-cwh-dirty-ext-callers (aff rk0 rk1 callers0 ext-dm dirty ord)
+  (if (null aff)
+    ord
+    (let ((nm (car aff)))
+      (if (equal (xa-sb-get-val nm rk1) (xa-sb-get-val nm rk0))
+        (xa-air-l-cwh-dirty-ext-callers (cdr aff) rk0 rk1 callers0 ext-dm dirty ord)
+        (let* ((cs (xa-sb-get-val nm callers0))
+               (r (if (null cs) (cons dirty ord) (xa-air-l-cwh-mark-ext (map-keys cs) ext-dm dirty ord))))
+          (xa-air-l-cwh-dirty-ext-callers (cdr aff) rk0 rk1 callers0 ext-dm (car r) (cdr r)))))))
+
+;; Base closed-world walk caching both `dm` logs and non-`dm` (`ext-dm`) logs + callers for incremental rounds.
+(def- xa-air-l-cwh-pass-raw (defs sqs ir ext cands fn-sigs elig)
+  (let* ((dm (car ir))
+         (names (cdr ir))
+         (ext-dm (car ext))
+         (ext-ord (cdr ext))
+         (bottoms (xa-air-l-cw-bot-kinds names (map)))
+         (eh (cons elig (map)))
+         (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map) eh (map) (map)))
+         (fx (xa-air-l-cw-fix names bottoms dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
+         (ctx1 (car fx))
+         (logs0 (cdr fx)))
+    (if (null logs0)
+      (let* ((sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
+                        (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map)))
+             (sr (xa-air-l-cw-scan-defs defs sqs sctx (map))))
+        (list sr ctx1 nil nil))
+      (let* ((er (xa-air-l-cwh-walk-ext ext-ord ext-dm ctx1 (map) t))
+             (ctx2 (car er))
+             (ext-logs0 (cdr er))
+             (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx2 4)
+                        (map) nil nil (vec-ref ctx2 8) (vec-ref ctx2 9) eh (map) (map)))
+             (sr (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs0 ext-logs0 sctx (map))))
+        (list sr ctx2 logs0 ext-logs0)))))
+
+;; Incremental closed-world walk under `hyps`: re-walks only affected `dm` defs and dirty `ext-dm` defs (those in `hyps`
+;; or directly calling a `dm` function whose return kind changed), replaying all other cached logs in exact `defs` order.
+(def- xa-air-l-cwh-pass-inc (defs sqs ir ext cands fn-sigs elig hyps base)
+  (let ((logs0 (nth 2 base)))
+    (if (null logs0)
+      (xa-cwh-pass defs sqs ir cands fn-sigs elig hyps)
+      (let* ((dm (car ir))
+             (names (cdr ir))
+             (ext-dm (car ext))
+             (ext-logs0 (nth 3 base))
+             (ctx-b (nth 1 base))
+             (rk0 (vec-ref ctx-b 4))
+             (callers0 (vec-ref ctx-b 5))
+             (bcache0 (vec-ref ctx-b 8))
+             (rcache0 (vec-ref ctx-b 9))
+             (aff (xa-air-l-cwh-aff-seed (map-keys hyps) callers0 dm nil (map)))
+             (aff-list (car aff))
+             (aff-set (cdr aff))
+             (eh (cons elig hyps))
+             (d0 (xa-air-l-cwh-mark-ext (map-keys hyps) ext-dm (map) nil)))
+        (if (null aff-list)
+          (let* ((c0 (vec cands fn-sigs (map) (map) rk0 (map) nil nil bcache0 rcache0 eh (map) (map)))
+                 (er (if (null (cdr d0)) (cons c0 ext-logs0) (xa-air-l-cwh-walk-ext (cdr d0) ext-dm c0 ext-logs0 nil)))
+                 (c1 (car er))
+                 (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) rk0
+                            (map) nil nil (vec-ref c1 8) (vec-ref c1 9) eh (map) (map))))
+            (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs0 (cdr er) sctx (map)))
+          (let* ((rk-seed (xa-air-l-cwh-reset-rk aff-list rk0))
+                 (ctx0 (vec cands fn-sigs (map) (map) rk-seed callers0 nil nil bcache0 rcache0 eh (map) (map)))
+                 (fx (xa-air-l-cw-fix aff-list aff-set dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) logs0))
+                 (ctx1 (car fx))
+                 (logs1 (cdr fx)))
+            (if (null logs1)
+              (let ((sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
+                               (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map))))
+                (xa-air-l-cw-scan-defs defs sqs sctx (map)))
+              (let* ((rk1 (vec-ref ctx1 4))
+                     (dord (xa-air-l-cwh-dirty-ext-callers aff-list rk0 rk1 callers0 ext-dm (car d0) (cdr d0)))
+                     (er (if (null dord) (cons ctx1 ext-logs0) (xa-air-l-cwh-walk-ext dord ext-dm ctx1 ext-logs0 nil)))
+                     (ctx2 (car er))
+                     (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) rk1
+                                (map) nil nil (vec-ref ctx2 8) (vec-ref ctx2 9) eh (map) (map))))
+                (xa-air-l-cw-scan-logged2 defs sqs dm ext-dm logs1 (cdr er) sctx (map))))))))))
+
+;; Incremental hypothesis solver loop using cached `ext-dm` logs.
+(def- xa-air-l-cwh-iter-fast (defs sqs ir ext cands fn-sigs elig hyps sr0 b0 round)
+  (let* ((sr (xa-air-l-cwh-pass-inc defs sqs ir ext cands fn-sigs elig hyps b0))
+         (pr (xa-cwh-prune (map-keys hyps) hyps (vec-ref (car sr) 11) (vec-ref (car sr) 3) nil)))
+    (cond
+      ((not (cdr pr)) sr)
+      ((or (fx>= round 4) (fx= (map-len (car pr)) 0)) sr0)
+      (t (xa-air-l-cwh-iter-fast defs sqs ir ext cands fn-sigs elig (car pr) sr0 b0 (fx+ round 1))))))
+
+;; Fast drop-in replacement for `xa-cwh-solve` caching both `dm` and return-guarded `ext-dm` event logs.
+(def xa-air-l-cwh-solve-fast (defs sqs cands fn-sigs elig)
+  (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
+         (ext (xa-air-l-cwh-ext-defs defs sqs (car ir) (map) (map) nil))
+         (b0 (xa-air-l-cwh-pass-raw defs sqs ir ext cands fn-sigs elig))
+         (sr0 (nth 0 b0))
+         (seeds (xa-cwh-seeds defs sqs elig (car sr0) (map))))
+    (if (fx= (map-len seeds) 0) sr0 (xa-air-l-cwh-iter-fast defs sqs ir ext cands fn-sigs elig seeds sr0 b0 0))))
+
+;; Filter `defs` to only definitions whose name is present in `pm`.
+(def xa-air-l-rcc-filter-defs (defs pm acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (nm (nth 0 d)))
+      (xa-air-l-rcc-filter-defs (cdr defs) pm (if (and (stringp nm) (xa-sb-has-p nm pm)) (cons d acc) acc)))))
+
+;; Attach `(ptys . rty)` to the signature of every function with a raw parameter or return using `fn-sigs` arities directly.
+(def xa-air-l-rcc-attach-direct (names pm rset fn-sigs)
+  (if (null names)
+    fn-sigs
+    (let* ((nm (car names))
+           (sig (xa-sb-get-val nm fn-sigs)))
+      (if (or (not (pairp sig)) (fx< (xa-list-len sig) 5))
+        (xa-air-l-rcc-attach-direct (cdr names) pm rset fn-sigs)
+        (let* ((ptys0 (xa-sb-get-val nm pm))
+               (ptys (if (null ptys0) (xa-air-l-n-vals (nth 0 sig) nil) ptys0))
+               (rty (if (xa-sb-has-p nm rset) "f64" "val")))
+          (xa-air-l-rcc-attach-direct (cdr names) pm rset
+            (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) (cons ptys rty)) fn-sigs)))))))
+
 ;;; ============================================================================
 ;;; Dual-Entry Unboxed f64 Calling Convention (xa-air-l-dual-*)
 ;;; ============================================================================

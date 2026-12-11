@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 177 fns, 0 structs | 71 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 71 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
 -export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_macro_digest/1, xac_cleanup_source_stage/1, xac_stage_source/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_mc_resolve_dir_checked/1, xac_mc_comp_fp/2, xac_mc_self_fp/1, xac_mc_prune_dir/2, xac_scan_file_imports/2, xac_resolve_dfs_loop/9, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
@@ -4293,6 +4293,104 @@ xac_macro_module_output_p(Out, Name) ->
         false -> nil
     end.
 
+%% Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+% local
+% -spec xac_mpm_split_hdrs(any(), list(any())) -> {list(any()), any()}.
+xac_mpm_split_hdrs(Xs, Hdrs) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_car(Xs)) andalso
+        is_atom(al_car(al_car(Xs))) andalso
+        al_truthy(begin
+            H = string:lowercase(al_str(al_car(al_car(Xs)))),
+            ((H =:= "import") orelse (H =:= "export"))
+        end)) of
+        true -> xac_mpm_split_hdrs(al_cdr(Xs), al_cons(al_car(Xs), Hdrs));
+        false -> al_cons(lists:reverse(Hdrs), Xs)
+    end.
+
+%% Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+% local
+% -spec xac_mpm_collect_macs(any(), xac_strset()) -> xac_strset().
+xac_mpm_collect_macs(Body, Acc) ->
+    case (not (is_list(Body) andalso Body =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Body),
+            xac_mpm_collect_macs(
+                al_cdr(Body),
+                case ((is_list(F) andalso F =/= []) andalso
+                    is_atom(al_car(F)) andalso
+                    (string:lowercase(al_str(al_car(F))) =:= "defmacro") andalso
+                    al_pairp(al_cdr(F)) andalso
+                    is_atom(al_car(al_cdr(F))) andalso
+                    (not al_null(al_car(al_cdr(F))))) of
+                    true -> al_put(Acc, string:lowercase(al_str(al_car(al_cdr(F)))), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+% local
+% -spec xac_mpm_exports_mac_syms_p(any(), xac_strset()) -> boolean().
+xac_mpm_exports_mac_syms_p(Syms, Mset) ->
+    case (not (is_list(Syms) andalso Syms =/= [])) of
+        true -> nil;
+        false -> case (is_atom(al_car(Syms)) andalso
+            (not al_null(al_car(Syms))) andalso
+            al_truthy(begin
+                S = string:lowercase(al_str(al_car(Syms))),
+                ((S =:= "*") orelse maps:is_key(S, Mset))
+            end)) of
+            true -> true;
+            false -> xac_mpm_exports_mac_syms_p(al_cdr(Syms), Mset)
+        end
+    end.
+
+%% True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+% local
+% -spec xac_mpm_hdrs_export_mac_p(list(any()), xac_strset()) -> boolean().
+xac_mpm_hdrs_export_mac_p(Hdrs, Mset) ->
+    case (Hdrs =:= nil orelse Hdrs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Hdrs)) andalso
+            is_atom(al_car(al_car(Hdrs))) andalso
+            (string:lowercase(al_str(al_car(al_car(Hdrs)))) =:= "export") andalso
+            al_truthy(xac_mpm_exports_mac_syms_p(al_cdr(al_car(Hdrs)), Mset))) of
+            true -> true;
+            false -> xac_mpm_hdrs_export_mac_p(al_cdr(Hdrs), Mset)
+        end
+    end.
+
+%% Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+%% `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+% local
+% -spec xac_macro_not_private_p(string()) -> boolean().
+xac_macro_not_private_p(Src) ->
+    R = xac_parse_lisp(Src),
+    Forms = al_cdr(R),
+    Mf = case (al_truthy(al_car(R)) andalso
+        (is_list(Forms) andalso Forms =/= []) andalso
+        al_null(al_cdr(Forms))) of
+        true -> al_car(Forms);
+        false -> nil
+    end,
+    case ((is_list(Mf) andalso Mf =/= []) andalso
+        is_atom(al_car(Mf)) andalso
+        (string:lowercase(al_str(al_car(Mf))) =:= "module") andalso
+        al_pairp(al_cdr(Mf)) andalso
+        is_atom(al_car(al_cdr(Mf)))) of
+        true ->
+            Sp = xac_mpm_split_hdrs(al_cdr(al_cdr(Mf)), nil),
+            Mset = xac_mpm_collect_macs(al_cdr(Sp), #{}),
+            case (al_len(Mset) =:= 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xac_mpm_hdrs_export_mac_p(al_car(Sp), Mset)
+            end;
+        false -> nil
+    end.
+
 %% Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 % local
 % !caps: (!fs !exec !try)
@@ -4323,7 +4421,7 @@ xac_macro_module(Runner, Ctx, Src, Input, Name) ->
             ),
             case (xac_macro_read(Skip) =:= "skip") of
                 true -> Src;
-                false -> case (Input =:= nil orelse Input =:= []) of
+                false -> case ((Input =:= nil orelse Input =:= []) orelse al_truthy(xac_macro_not_private_p(Src))) of
                     true -> xac_macro_publish(Ctx, Skip, "skip"),
                     Src;
                     false -> R = xac_macro_run_snapshot(Runner, "xa-expand-module-private-macros-source", Input),

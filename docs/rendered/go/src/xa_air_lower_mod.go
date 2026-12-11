@@ -169,6 +169,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -1261,7 +1262,7 @@ func xaAirLCmodScanDefsLoop(names any, funs any, cmod any, ftypes any, fncaps an
 				return dr
 			} else {
 				d := alTail(dr)
-				nsigs := xaSbPut(fname, []any{xaListLen(nth(1, d)), nth(2, d), nth(3, d), nth(7, d)}, fnSigs)
+				nsigs := xaSbPut(fname, []any{xaListLen(nth(1, d)), nth(2, d), nth(3, d), nth(7, d), nil}, fnSigs)
 				return xaAirLCmodScanDefsLoop(
 					alTail(names),
 					funs,
@@ -1966,10 +1967,17 @@ func xaAirLCwCtxSetLogged(ctx any, i any, v any, ev any) any {
 }
 
 // Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
-// mismatched arity).
+// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 func xaAirLCwEscape(nm any, ctx any) any {
 	if (alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) || alTruthy(xaCwhEligP(nm, ctx))) {
-		return xaAirLCwCtxSetLogged(ctx, 3, xaSbPut(nm, true, alVecRef(ctx, 3)), alCons(alSym("esc"), nm))
+		lg := alVecRef(ctx, 7)
+		if (!(lg == nil)) {
+			return xaAirLCwCtxSet(ctx, 7, alCons(alSym("log"), alCons(alCons(alSym("esc"), nm), alTail(lg))))
+		} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 3))) {
+			return ctx
+		} else {
+			return xaAirLCwCtxSet(ctx, 3, xaSbPut(nm, true, alVecRef(ctx, 3)))
+		}
 	} else {
 		return ctx
 	}
@@ -2004,15 +2012,12 @@ func xaAirLCwNoteCallRk(nm any, inRk any, ctx any) any {
 	}
 }
 
-// Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
-// candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
+// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 func xaAirLCwBind(nm any, k any, env any, ctx any) any {
 	sq := alTail(env)
-	return alCons(alCons(xaSbPut(
-		nm,
-		func() any { if ((!(sq == nil)) && alTruthy(xaSbHasP(nm, sq))) { return alSym("none") }; return xaAirLCwK1(k) }(),
-		alHead(env),
-	), sq), xaAirLCwEscape(nm, ctx))
+	vm := alHead(env)
+	return alCons(alCons(func() any { if alTruthy(xaBiAliasP(nm)) { return vm }; return alPut(vm, alSym(nm), func() any { if ((!(sq == nil)) && alTruthy(xaSbHasP(nm, sq))) { return alSym("none") }; return xaAirLCwK1(k) }()) }(), sq), xaAirLCwEscape(nm, ctx))
 }
 
 // Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
@@ -2103,35 +2108,39 @@ func xaAirLCwBindMv(vars any, p any, env any, ctx any) any {
 func xaAirLCwForget(names any, vm any) any {
 	if (names == nil) {
 		return vm
-	} else if alTruthy(xaSbHasP(alHead(names), vm)) {
-		return xaAirLCwForget(alTail(names), xaSbPut(alHead(names), alSym("none"), vm))
 	} else {
-		return xaAirLCwForget(alTail(names), vm)
+		sy := alSym(alHead(names))
+		return xaAirLCwForget(
+			alTail(names),
+			func() any { if alHas(vm, sy) { return alPut(vm, sy, alSym("none")) }; return vm }(),
+		)
 	}
 }
 
 // Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 // Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 func xaAirLCwSymKind(e any, env any, ctx any) any {
-	nm := alStr(e)
-	alias := xaBiAliasP(nm)
-	vk := func() any { if alTruthy(alias) { return nil }; return xaSbGetVal(nm, alHead(env)) }()
-	if alTruthy(alias) {
-		return alCons("closure", ctx)
-	} else if (!(vk == nil)) {
+	vk := alGet(alHead(env), e)
+	if (!(vk == nil)) {
 		return alCons(vk, ctx)
-	} else if alEq(e, true) {
-		return alCons("symbol", ctx)
-	} else if (alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) || alTruthy(xaCwhEligP(nm, ctx))) {
-		return alCons("closure", xaAirLCwEscape(nm, ctx))
-	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 1))) {
-		return alCons("closure", ctx)
-	} else if alEqual(nm, "nil") {
-		return alCons("nil", ctx)
-	} else if alEqual(nm, "t") {
-		return alCons("symbol", ctx)
 	} else {
-		return alCons(alSym("none"), ctx)
+		nm := alStr(e)
+		alias := xaBiAliasP(nm)
+		if alTruthy(alias) {
+			return alCons("closure", ctx)
+		} else if alEq(e, true) {
+			return alCons("symbol", ctx)
+		} else if (alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) || alTruthy(xaCwhEligP(nm, ctx))) {
+			return alCons("closure", xaAirLCwEscape(nm, ctx))
+		} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 1))) {
+			return alCons("closure", ctx)
+		} else if alEqual(nm, "nil") {
+			return alCons("nil", ctx)
+		} else if alEqual(nm, "t") {
+			return alCons("symbol", ctx)
+		} else {
+			return alCons(alSym("none"), ctx)
+		}
 	}
 }
 
@@ -2200,11 +2209,13 @@ func xaAirLCwPopJoin(vs any, n any, acc any) any {
 func xaAirLCwBiHead(hd any, env any, ctx any) any {
 	if ((hd == nil) || (!symbolp(hd))) {
 		return nil
+	} else if alHas(alHead(env), hd) {
+		return nil
 	} else {
 		hn := alStr(hd)
 		if alTruthy(xaBiAliasP(hn)) {
 			return xaBiName(hn)
-		} else if (alTruthy(xaSbHasP(hn, alHead(env))) || alTruthy(xaSbHasP(hn, alVecRef(ctx, 1)))) {
+		} else if alTruthy(xaSbHasP(hn, alVecRef(ctx, 1))) {
 			return nil
 		} else {
 			return hn
@@ -2212,18 +2223,18 @@ func xaAirLCwBiHead(hd any, env any, ctx any) any {
 	}
 }
 
-// Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
-// (`__xa_setq`) or unbound names alone.
+// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
+// reassigned (`__xa_setq`) or unbound names alone.
 func xaAirLCwNarrow(x any, k any, env any) any {
-	nm := alStr(x)
 	vm := alHead(env)
+	cur := alGet(vm, x)
 	sq := alTail(env)
-	if ((!(alTruthy(xaSbHasP(nm, vm)))) ||
-		((!(sq == nil)) && alTruthy(xaSbHasP(nm, sq))) ||
-		alTruthy(xaAirLCwSatP(xaSbGetVal(nm, vm), k))) {
+	if ((cur == nil) ||
+		((!(sq == nil)) && alTruthy(xaSbHasP(alStr(x), sq))) ||
+		alTruthy(xaAirLCwSatP(cur, k))) {
 		return env
 	} else {
-		return alCons(xaSbPut(nm, k, vm), sq)
+		return alCons(alPut(vm, x, k), sq)
 	}
 }
 
@@ -2231,11 +2242,10 @@ func xaAirLCwNarrow(x any, k any, env any) any {
 // `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
 func xaAirLCwRefineAtom(tst any, env any, ctx any) any {
 	if (pairp(tst) &&
-		symbolp(alHead(tst)) &&
+		(alEq(alHead(tst), alSym("__xa_raw_f64_struct_p")) ||
+			alEq(alHead(tst), alSym("__xa_raw_i64_struct_p"))) &&
 		alTruthy(xaAirProperListP(tst)) &&
 		(xaListLen(tst) == 4) &&
-		(alEqual(alStr(alHead(tst)), "__xa_raw_f64_struct_p") ||
-			alEqual(alStr(alHead(tst)), "__xa_raw_i64_struct_p")) &&
 		symbolp(nth(1, tst)) &&
 		(!(nth(1, tst) == nil)) &&
 		(!(alEq(nth(1, tst), true))) &&
@@ -2249,40 +2259,30 @@ func xaAirLCwRefineAtom(tst any, env any, ctx any) any {
 			nth(1, tst),
 			[]any{
 				alSym("s"),
-				func() any { if alEqual(alStr(alHead(tst)), "__xa_raw_f64_struct_p") { return alSym("raw-f64-struct") }; return alSym("raw-i64-struct") }(),
+				func() any { if alEq(alHead(tst), alSym("__xa_raw_f64_struct_p")) { return alSym("raw-f64-struct") }; return alSym("raw-i64-struct") }(),
 				nth(2, tst),
 				alStr(xaAirLUnwrapTagSym(nth(3, tst))),
 			},
 			env,
 		), env)
 	} else if (pairp(tst) &&
-		symbolp(alHead(tst)) &&
+		alEq(alHead(tst), alSym("__xa_plain_vec_p")) &&
 		alTruthy(xaAirProperListP(tst)) &&
 		(xaListLen(tst) == 2) &&
-		alEqual(alStr(alHead(tst)), "__xa_plain_vec_p") &&
 		symbolp(nth(1, tst)) &&
 		(!(nth(1, tst) == nil)) &&
 		(!(alEq(nth(1, tst), true)))) {
 		return alCons(xaAirLCwNarrow(nth(1, tst), "vec", env), env)
-	} else if (symbolp(tst) &&
-		(!(tst == nil)) &&
-		(!(alEq(tst, true))) &&
-		alTruthy(func() any {
-			vk := xaSbGetVal(alStr(tst), alHead(env))
-			return alOr(
-				alEqual(vk, "list"),
-				func() any {
-					return alOr(alEqual(vk, "plist"), func() any { return xaAirLCwOptP(vk) })
-				},
-			)
-		}())) {
-		vk := xaSbGetVal(alStr(tst), alHead(env))
+	} else if (symbolp(tst) && (!(tst == nil)) && (!(alEq(tst, true)))) {
+		vk := alGet(alHead(env), tst)
 		if alEqual(vk, "plist") {
 			return alCons(xaAirLCwNarrow(tst, "ppair", env), xaAirLCwNarrow(tst, "nil", env))
 		} else if alEqual(vk, "list") {
 			return alCons(xaAirLCwNarrow(tst, "pair", env), xaAirLCwNarrow(tst, "nil", env))
-		} else {
+		} else if alTruthy(xaAirLCwOptP(vk)) {
 			return alCons(xaAirLCwNarrow(tst, alTail(vk), env), xaAirLCwNarrow(tst, "nil", env))
+		} else {
+			return alCons(env, env)
 		}
 	} else if (pairp(tst) &&
 		pairp(alTail(tst)) &&
@@ -2375,7 +2375,7 @@ func xaAirLCwCondHasDef(cls any, env any, fnSigs any) any {
 		alTruthy(func() any {
 			tst := alHead(alHead(cls))
 			return alOr(
-				xaAirLIsCondDefaultP(tst, alHead(env), fnSigs),
+				xaAirLCwCondDefaultP(tst, alHead(env), fnSigs),
 				func() any {
 					return (pairp(alTail(alHead(cls))) && (numberp(tst) || stringp(tst)))
 				},
@@ -2406,7 +2406,7 @@ func xaAirLCwPushCondRev(rcls any, env any, ctx any, ks any) any {
 					tst := alHead(cl)
 					body := alTail(cl)
 					dflt := alOr(
-						xaAirLIsCondDefaultP(tst, alHead(env), fnSigs),
+						xaAirLCwCondDefaultP(tst, alHead(env), fnSigs),
 						func() any {
 							return ((!(body == nil)) && (numberp(tst) || stringp(tst)))
 						},
@@ -2522,15 +2522,15 @@ func xaAirLCwThread(steps any, env any, ks any, vs any, ctx any) any {
 				)
 			} else {
 				hn := alStr(hd)
-				if alTruthy(xaBiAliasP(hn)) {
+				if alHas(alHead(env), hd) {
 					return xaAirLCwRun(
-						xaAirLCwPushArgs(eargs, env, alCons([]any{alSym("bit"), xaBiName(hn), argc}, k1)),
+						xaAirLCwPushArgs(eargs, env, alCons([]any{alSym("popn"), argc, alSym("none")}, k1)),
 						vs,
 						ctx,
 					)
-				} else if alTruthy(xaSbHasP(hn, alHead(env))) {
+				} else if alTruthy(xaBiAliasP(hn)) {
 					return xaAirLCwRun(
-						xaAirLCwPushArgs(eargs, env, alCons([]any{alSym("popn"), argc, alSym("none")}, k1)),
+						xaAirLCwPushArgs(eargs, env, alCons([]any{alSym("bit"), xaBiName(hn), argc}, k1)),
 						vs,
 						ctx,
 					)
@@ -2554,50 +2554,52 @@ func xaAirLCwThread(steps any, env any, ks any, vs any, ctx any) any {
 
 // Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 // function (a direct call site, or an escape on an arity mismatch), then builtin.
-func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any) any {
-	c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
-	isAl := alAnd((c0 == 95), func() any { return xaBiAliasP(hn) })
-	if ((((c0 == 118) && alEqual(hn, "vec")) || (alTruthy(isAl) && alEqual(hn, "__xa_b_vec"))) &&
-		(!(alTruthy(xaSbHasP(hn, alHead(env))))) &&
-		(alTruthy(isAl) || (!(alTruthy(xaSbHasP(hn, alVecRef(ctx, 1)))))) &&
-		(!(xaAirLCwVecLitKind(args, argc) == nil))) {
-		return xaAirLCwRun(
-			xaAirLCwPushArgs(
-				args,
-				env,
-				alCons([]any{alSym("popn"), argc, xaAirLCwVecLitKind(args, argc)}, ks),
-			),
-			vs,
-			ctx,
-		)
-	} else if alTruthy(isAl) {
-		return xaAirLCwRun(
-			xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
-			vs,
-			ctx,
-		)
-	} else if alTruthy(xaSbHasP(hn, alHead(env))) {
+func xaAirLCwEvCall(hd any, args any, argc any, env any, ks any, vs any, ctx any) any {
+	if alHas(alHead(env), hd) {
 		return xaAirLCwRun(
 			xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
 			vs,
 			ctx,
 		)
 	} else {
-		sig := xaSbGetVal(hn, alVecRef(ctx, 1))
-		if (sig == nil) {
-			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
-		} else if (argc == nth(0, sig)) {
+		hn := alStr(hd)
+		c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
+		isAl := alAnd((c0 == 95), func() any { return xaBiAliasP(hn) })
+		if ((alEq(hd, alSym("vec")) || (alTruthy(isAl) && alEq(hd, alSym("__xa_b_vec")))) &&
+			(alTruthy(isAl) || (!(alTruthy(xaSbHasP(hn, alVecRef(ctx, 1)))))) &&
+			(!(xaAirLCwVecLitKind(args, argc) == nil))) {
 			return xaAirLCwRun(
-				xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc, sig}, ks)),
+				xaAirLCwPushArgs(
+					args,
+					env,
+					alCons([]any{alSym("popn"), argc, xaAirLCwVecLitKind(args, argc)}, ks),
+				),
+				vs,
+				ctx,
+			)
+		} else if alTruthy(isAl) {
+			return xaAirLCwRun(
+				xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
 				vs,
 				ctx,
 			)
 		} else {
-			return xaAirLCwRun(
-				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
-				vs,
-				xaAirLCwEscape(hn, ctx),
-			)
+			sig := xaSbGetVal(hn, alVecRef(ctx, 1))
+			if (sig == nil) {
+				return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
+			} else if (argc == nth(0, sig)) {
+				return xaAirLCwRun(
+					xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc, sig}, ks)),
+					vs,
+					ctx,
+				)
+			} else {
+				return xaAirLCwRun(
+					xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
+					vs,
+					xaAirLCwEscape(hn, ctx),
+				)
+			}
 		}
 	}
 }
@@ -2631,136 +2633,13 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 	} else {
 		hd := alHead(e)
 		args := alTail(e)
-		hn := func() any { if symbolp(hd) { return alStr(hd) }; return "" }()
-		c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
 		if (!symbolp(hd)) {
 			return xaAirLCwRun(
 				xaAirLCwPushArgs(e, env, alCons([]any{alSym("popn"), alWrap((argc + 1)), alSym("none")}, ks)),
 				vs,
 				ctx,
 			)
-		} else if (!alTruthy(xaAirLCwSpecialC0P(c0))) {
-			return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
-		} else if alEqual(hn, "quote") {
-			return xaAirLCwRun(
-				ks,
-				alCons(func() any { if (argc == 1) { return xaAirLCwDatumKind(alHead(args)) }; return alSym("none") }(), vs),
-				ctx,
-			)
-		} else if ((c0 == 95) && alEqual(hn, "__xa_vec_lit")) {
-			k := func() any {
-				if ((argc >= 1) &&
-					numberp(alHead(args)) &&
-					(!f64p(alHead(args))) &&
-					alTruthy(xaAirLFixnumFits(alHead(args)))) {
-					return []any{alSym("r"), alHead(args), alHead(args), argc}
-				} else {
-					return []any{alSym("s"), alSym("tup"), argc}
-				}
-			}()
-			return xaAirLCwRun(ks, alCons(k, vs), ctx)
-		} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
-			if (argc >= 2) {
-				return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
-			} else {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			}
-		} else if alEqual(hn, "lambda") {
-			if ((argc < 2) || (!alTruthy(xaAirProperListP(alHead(args))))) {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			} else {
-				lsq := xaAirLScanSetqNames(alTail(args))
-				lvm := func() any { if (lsq == nil) { return alHead(env) }; return xaAirLCwForget(mapKeys(lsq), alHead(env)) }()
-				br := xaAirLCwBindUnknown(alHead(args), alCons(lvm, lsq), ctx)
-				return xaAirLCwRun(
-					xaAirLCwPushSeq(alTail(args), alHead(br), alCons([]any{alSym("popn"), 1, "closure"}, ks)),
-					vs,
-					alTail(br),
-				)
-			}
-		} else if ((c0 == 95) && alEqual(hn, "__xa_while")) {
-			return xaAirLCwRun(
-				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
-				vs,
-				ctx,
-			)
-		} else if alEqual(hn, "values") {
-			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("values"), argc}, ks)), vs, ctx)
-		} else if ((c0 == 95) && alEqual(hn, "__xa_setq")) {
-			if (argc == 2) {
-				return xaAirLCwEv(nth(1, args), env, alCons([]any{alSym("popn"), 1, alSym("none")}, ks), vs, ctx)
-			} else {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			}
-		} else if ((c0 == 95) && (alEqual(hn, "__xa_raw_f64_struct") || alEqual(hn, "__xa_raw_i64_struct"))) {
-			if (argc < 1) {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			} else {
-				return xaAirLCwRun(
-					xaAirLCwPushArgs(
-						alTail(args),
-						env,
-						alCons([]any{
-							alSym("popn"),
-							alWrap((argc - 1)),
-							xaAirLCwRawCtorKind(alEqual(hn, "__xa_raw_f64_struct"), args, argc),
-						}, ks),
-					),
-					vs,
-					ctx,
-				)
-			}
-		} else if ((c0 == 95) && alEqual(hn, "__xa_raw_f64_ref")) {
-			if (argc == 2) {
-				return xaAirLCwRun(
-					xaAirLCwPushArgs(args, env, alCons([]any{alSym("rawref"), nth(1, args)}, ks)),
-					vs,
-					ctx,
-				)
-			} else {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			}
-		} else if ((c0 == 95) &&
-			(alEqual(hn, "__xa_raw_i64_ref") ||
-				alEqual(hn, "__xa_plain_vec_p") ||
-				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p") ||
-				alEqual(hn, "__xa_lam_ret"))) {
-			return xaAirLCwRun(
-				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
-				vs,
-				ctx,
-			)
-		} else if alEqual(hn, "->>") {
-			if (argc < 1) {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			} else {
-				return xaAirLCwEv(alHead(args), env, alCons([]any{alSym("thread"), alTail(args), env}, ks), vs, ctx)
-			}
-		} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
-			return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
-		} else if alEqual(hn, "let") {
-			ps := func() any { if (pairp(args) && alTruthy(xaAirProperListP(alHead(args)))) { return xaAirLCwLetPairs(alHead(args), nil) }; return alSym("bad") }()
-			if alEq(ps, alSym("bad")) {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			} else {
-				return xaAirLCwRun(
-					xaAirLCwPushArgs(
-						xaAirLCwPairCol(ps, 1, nil),
-						env,
-						alCons([]any{alSym("letb"), xaAirLCwPairCol(ps, 0, nil), alTail(args), env}, ks),
-					),
-					vs,
-					ctx,
-				)
-			}
-		} else if alEqual(hn, "let*") {
-			if (pairp(args) && alTruthy(xaAirProperListP(alHead(args)))) {
-				return xaAirLCwLetsStep(alHead(args), alTail(args), env, ks, vs, ctx)
-			} else {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			}
-		} else if alEqual(hn, "if") {
+		} else if alEq(hd, alSym("if")) {
 			if ((argc < 2) || (argc > 3)) {
 				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 			} else {
@@ -2773,26 +2652,38 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 					ctx,
 				)
 			}
-		} else if alEqual(hn, "cond") {
-			hasdef := xaAirLCwCondHasDef(args, env, alVecRef(ctx, 1))
-			tail := func() any { if alTruthy(hasdef) { return alCons([]any{alSym("join"), argc}, ks) }; return alCons([]any{alSym("push"), "nil"}, alCons([]any{alSym("join"), alWrap((argc + 1))}, ks)) }()
-			return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
-		} else if alEqual(hn, "case") {
-			if (argc < 1) {
+		} else if alEq(hd, alSym("let")) {
+			sp := func() any { if pairp(args) { return xaAirLCwLetSplit(alHead(args), nil, nil) }; return alSym("bad") }()
+			if alEq(sp, alSym("bad")) {
 				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 			} else {
-				cls := alTail(args)
-				ncl := xaListLen(cls)
-				tail := func() any { if alTruthy(xaAirLCwCaseHasDef(cls)) { return alCons([]any{alSym("join"), ncl}, ks) }; return alCons([]any{alSym("push"), "nil"}, alCons([]any{alSym("join"), alWrap((ncl + 1))}, ks)) }()
-				return xaAirLCwEv(
-					alHead(args),
-					env,
-					alCons([]any{alSym("pop")}, xaAirLCwPushCaseRev(reverse(cls), env, tail)),
+				return xaAirLCwRun(
+					xaAirLCwPushArgs(
+						alTail(sp),
+						env,
+						alCons([]any{alSym("letb"), alHead(sp), alTail(args), env}, ks),
+					),
 					vs,
 					ctx,
 				)
 			}
-		} else if alEqual(hn, "and") {
+		} else if alEq(hd, alSym("let*")) {
+			if (pairp(args) && alTruthy(xaAirProperListP(alHead(args)))) {
+				return xaAirLCwLetsStep(alHead(args), alTail(args), env, ks, vs, ctx)
+			} else {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			}
+		} else if alEq(hd, alSym("cond")) {
+			hasdef := xaAirLCwCondHasDef(args, env, alVecRef(ctx, 1))
+			tail := func() any { if alTruthy(hasdef) { return alCons([]any{alSym("join"), argc}, ks) }; return alCons([]any{alSym("push"), "nil"}, alCons([]any{alSym("join"), alWrap((argc + 1))}, ks)) }()
+			return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
+		} else if alEq(hd, alSym("quote")) {
+			return xaAirLCwRun(
+				ks,
+				alCons(func() any { if (argc == 1) { return xaAirLCwDatumKind(alHead(args)) }; return alSym("none") }(), vs),
+				ctx,
+			)
+		} else if alEq(hd, alSym("and")) {
 			if (args == nil) {
 				return xaAirLCwRun(ks, alCons("symbol", vs), ctx)
 			} else if (alTail(args) == nil) {
@@ -2808,7 +2699,7 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 					ctx,
 				)
 			}
-		} else if alEqual(hn, "or") {
+		} else if alEq(hd, alSym("or")) {
 			if (args == nil) {
 				return xaAirLCwRun(ks, alCons("nil", vs), ctx)
 			} else {
@@ -2818,7 +2709,57 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 					ctx,
 				)
 			}
-		} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+		} else if (alEq(hd, alSym("progn")) || alEq(hd, alSym("with-arena"))) {
+			return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
+		} else if alEq(hd, alSym("case")) {
+			if (argc < 1) {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			} else {
+				cls := alTail(args)
+				ncl := xaListLen(cls)
+				tail := func() any { if alTruthy(xaAirLCwCaseHasDef(cls)) { return alCons([]any{alSym("join"), ncl}, ks) }; return alCons([]any{alSym("push"), "nil"}, alCons([]any{alSym("join"), alWrap((ncl + 1))}, ks)) }()
+				return xaAirLCwEv(
+					alHead(args),
+					env,
+					alCons([]any{alSym("pop")}, xaAirLCwPushCaseRev(reverse(cls), env, tail)),
+					vs,
+					ctx,
+				)
+			}
+		} else if alEq(hd, alSym("__xa_vec_lit")) {
+			k := func() any {
+				if ((argc >= 1) &&
+					numberp(alHead(args)) &&
+					(!f64p(alHead(args))) &&
+					alTruthy(xaAirLFixnumFits(alHead(args)))) {
+					return []any{alSym("r"), alHead(args), alHead(args), argc}
+				} else {
+					return []any{alSym("s"), alSym("tup"), argc}
+				}
+			}()
+			return xaAirLCwRun(ks, alCons(k, vs), ctx)
+		} else if alEq(hd, alSym("__xa_uniq")) {
+			if (argc >= 2) {
+				return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)
+			} else {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			}
+		} else if alEq(hd, alSym("lambda")) {
+			if ((argc < 2) || (!alTruthy(xaAirProperListP(alHead(args))))) {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			} else {
+				lsq := xaAirLScanSetqNames(alTail(args))
+				lvm := func() any { if (lsq == nil) { return alHead(env) }; return xaAirLCwForget(mapKeys(lsq), alHead(env)) }()
+				br := xaAirLCwBindUnknown(alHead(args), alCons(lvm, lsq), ctx)
+				return xaAirLCwRun(
+					xaAirLCwPushSeq(alTail(args), alHead(br), alCons([]any{alSym("popn"), 1, "closure"}, ks)),
+					vs,
+					alTail(br),
+				)
+			}
+		} else if alEq(hd, alSym("values")) {
+			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("values"), argc}, ks)), vs, ctx)
+		} else if (alEq(hd, alSym("mv-let")) || alEq(hd, alSym("bind"))) {
 			if ((argc < 2) || (!alTruthy(xaAirProperListP(alHead(args))))) {
 				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 			} else {
@@ -2830,26 +2771,77 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 					ctx,
 				)
 			}
-		} else if alEqual(hn, "catch-return") {
+		} else if alEq(hd, alSym("->>")) {
+			if (argc < 1) {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			} else {
+				return xaAirLCwEv(alHead(args), env, alCons([]any{alSym("thread"), alTail(args), env}, ks), vs, ctx)
+			}
+		} else if alEq(hd, alSym("__xa_setq")) {
+			if (argc == 2) {
+				return xaAirLCwEv(nth(1, args), env, alCons([]any{alSym("popn"), 1, alSym("none")}, ks), vs, ctx)
+			} else {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			}
+		} else if (alEq(hd, alSym("__xa_raw_f64_struct")) || alEq(hd, alSym("__xa_raw_i64_struct"))) {
+			if (argc < 1) {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			} else {
+				return xaAirLCwRun(
+					xaAirLCwPushArgs(
+						alTail(args),
+						env,
+						alCons([]any{
+							alSym("popn"),
+							alWrap((argc - 1)),
+							xaAirLCwRawCtorKind(alEq(hd, alSym("__xa_raw_f64_struct")), args, argc),
+						}, ks),
+					),
+					vs,
+					ctx,
+				)
+			}
+		} else if alEq(hd, alSym("__xa_raw_f64_ref")) {
+			if (argc == 2) {
+				return xaAirLCwRun(
+					xaAirLCwPushArgs(args, env, alCons([]any{alSym("rawref"), nth(1, args)}, ks)),
+					vs,
+					ctx,
+				)
+			} else {
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
+			}
+		} else if (alEq(hd, alSym("__xa_while")) ||
+			alEq(hd, alSym("__xa_raw_i64_ref")) ||
+			alEq(hd, alSym("__xa_plain_vec_p")) ||
+			alEq(hd, alSym("__xa_raw_f64_struct_p")) ||
+			alEq(hd, alSym("__xa_raw_i64_struct_p")) ||
+			alEq(hd, alSym("__xa_lam_ret"))) {
+			return xaAirLCwRun(
+				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
+				vs,
+				ctx,
+			)
+		} else if alEq(hd, alSym("catch-return")) {
 			return xaAirLCwRun(
 				xaAirLCwPushSeq(args, env, alCons([]any{alSym("popn"), 1, alSym("none")}, ks)),
 				vs,
 				ctx,
 			)
-		} else if alEqual(hn, "return-val") {
+		} else if alEq(hd, alSym("return-val")) {
 			return xaAirLCwRun(
 				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("bot")}, ks)),
 				vs,
 				ctx,
 			)
-		} else if (alEqual(hn, "def") ||
-			alEqual(hn, "def-") ||
-			alEqual(hn, "defun") ||
-			alEqual(hn, "defun-local") ||
-			alEqual(hn, "export")) {
+		} else if (alEq(hd, alSym("def")) ||
+			alEq(hd, alSym("def-")) ||
+			alEq(hd, alSym("defun")) ||
+			alEq(hd, alSym("defun-local")) ||
+			alEq(hd, alSym("export"))) {
 			return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 		} else {
-			return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
+			return xaAirLCwEvCall(hd, args, argc, env, ks, vs, ctx)
 		}
 	}
 }
@@ -2859,8 +2851,7 @@ func xaAirLCwEv(e any, env any, ks any, vs any, ctx any) any {
 	if (e == nil) {
 		return xaAirLCwRun(ks, alCons("nil", vs), ctx)
 	} else if symbolp(e) {
-		nm := alStr(e)
-		vk := func() any { if ((alLen(nm) > 0) && (alAt(nm, 0) == 95) && alTruthy(xaBiAliasP(nm))) { return nil }; return xaSbGetVal(nm, alHead(env)) }()
+		vk := alGet(alHead(env), e)
 		if (!(vk == nil)) {
 			return xaAirLCwRun(ks, alCons(vk, vs), ctx)
 		} else {
@@ -2908,29 +2899,36 @@ func xaAirLCwAndProofs(pg any, kinds any, old any, acc any) any {
 }
 
 // Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-// guard proofs, marking a candidate called (slot 12).
+// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
 func xaAirLCwRecord(nm any, kinds any, ctx0 any) any {
-	ctx1 := xaCwhNote(nm, kinds, ctx0)
-	cs := alVecRef(ctx1, 12)
-	candP := xaSbHasP(nm, alVecRef(ctx1, 0))
-	ctx := func() any { if ((!alTruthy(candP)) || alTruthy(xaSbHasP(nm, cs))) { return ctx1 }; return xaAirLCwCtxSet(ctx1, 12, xaSbPut(nm, true, cs)) }()
-	pg := xaSbGetVal(nm, alVecRef(ctx, 0))
-	ev := alCons(alSym("rec"), alCons(nm, kinds))
-	if (!(pg == nil)) {
-		return xaAirLCwCtxSetLogged(
-			ctx,
-			2,
-			xaSbPut(
-				nm,
-				xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, alVecRef(ctx, 2)), nil),
-				alVecRef(ctx, 2),
-			),
-			ev,
-		)
-	} else if (alTruthy(candP) || alTruthy(xaCwhEligP(nm, ctx))) {
-		return xaAirLCwCtxSetLogged(ctx, 2, alVecRef(ctx, 2), ev)
+	lg := alVecRef(ctx0, 7)
+	if (!(lg == nil)) {
+		if (alTruthy(xaSbHasP(nm, alVecRef(ctx0, 0))) || alTruthy(xaCwhEligP(nm, ctx0))) {
+			return xaAirLCwCtxSet(
+				ctx0,
+				7,
+				alCons(alSym("log"), alCons(alCons(alSym("rec"), alCons(nm, kinds)), alTail(lg))),
+			)
+		} else {
+			return ctx0
+		}
 	} else {
-		return ctx
+		ctx1 := xaCwhNote(nm, kinds, ctx0)
+		cs := alVecRef(ctx1, 12)
+		candP := xaSbHasP(nm, alVecRef(ctx1, 0))
+		ctx := func() any { if ((!alTruthy(candP)) || alTruthy(xaSbHasP(nm, cs))) { return ctx1 }; return xaAirLCwCtxSet(ctx1, 12, xaSbPut(nm, true, cs)) }()
+		pg := xaSbGetVal(nm, alVecRef(ctx, 0))
+		if (!(pg == nil)) {
+			old := xaSbGetVal(nm, alVecRef(ctx, 2))
+			np := xaAirLCwAndProofs(pg, kinds, old, nil)
+			if alEqual(np, old) {
+				return ctx
+			} else {
+				return xaAirLCwCtxSet(ctx, 2, xaSbPut(nm, np, alVecRef(ctx, 2)))
+			}
+		} else {
+			return ctx
+		}
 	}
 }
 
@@ -3100,7 +3098,7 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 	}
 }
 
-// Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 // !unique: vm: !map, -> !map
 func xaAirLCwParamEnv(rnames any, pguards any, sq any, vm map[any]any) map[any]any {
 	if (!pairp(rnames)) {
@@ -3113,7 +3111,7 @@ func xaAirLCwParamEnv(rnames any, pguards any, sq any, vm map[any]any) map[any]a
 			alTail(rnames),
 			func() any { if pairp(pguards) { return alTail(pguards) }; return nil }(),
 			sq,
-			alPut(vm, nm, k),
+			func() any { if alTruthy(xaBiAliasP(nm)) { return vm }; return alPut(vm, alSym(nm), k) }(),
 		)
 	}
 }
@@ -3395,50 +3393,17 @@ func xaAirLCwEnqueue(names any, q any, qs any) any {
 	}
 }
 
-// Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
-// return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-// becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
-// walk (escape and call events in walk order), or is nil when the fuel ran out.
+// Worklist least fixpoint of the inferred return kinds: reverses backward-BFS incremental queues (non-empty `logs`) so
+// seeded callees converge before their callers, preserving the unique monotone least fixpoint.
 func xaAirLCwFix(q any, qs any, dm any, ctx any, fuel any, logs any) any {
-	if (q == nil) {
-		return alCons(ctx, logs)
-	} else if (fuel <= 0) {
-		return alCons(xaAirLCwCtxSet(ctx, 4, xaAirLCwNoneKinds(mapKeys(alVecRef(ctx, 4)), alVecRef(ctx, 4))), nil)
-	} else {
-		nm := alHead(q)
-		qs1 := alDel(qs, nm)
-		de := xaSbGetVal(nm, dm)
-		r := xaAirLCwWalkDefSq(
-			alHead(de),
-			alTail(de),
-			xaAirLCwCtxSet(xaAirLCwCtxSet(ctx, 6, nm), 7, []any{alSym("log")}),
-		)
-		ctx1 := xaAirLCwCtxSet(alTail(r), 7, nil)
-		nlogs := xaSbPut(nm, alCons(alHead(r), reverse(alTail(alVecRef(alTail(r), 7)))), logs)
-		old := xaSbGetVal(nm, alVecRef(ctx1, 4))
-		nk := xaAirLCwJoin(old, alHead(r))
-		if alEqual(nk, old) {
-			return xaAirLCwFix(alTail(q), qs1, dm, ctx1, alWrap((fuel - 1)), nlogs)
-		} else {
-			ctx2 := xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, alVecRef(ctx1, 4)))
-			cs := xaSbGetVal(nm, alVecRef(ctx2, 5))
-			ks := func() any { if (cs == nil) { return nil }; return mapKeys(cs) }()
-			eq1 := xaAirLCwEnqueue(
-				func() any {
-					if (alTruthy(xaSbHasP(nm, cs)) &&
-						(!alTruthy(xaAirLCwMvP(nk))) &&
-						alTruthy(xaAirLCwTailSelfP(nm, nth(4, alHead(de))))) {
-						return xaAirLCwDropName(ks, nm, nil)
-					} else {
-						return ks
-					}
-				}(),
-				alTail(q),
-				qs1,
-			)
-			return xaAirLCwFix(alHead(eq1), alTail(eq1), dm, ctx2, alWrap((fuel - 1)), nlogs)
-		}
-	}
+	return xaAirLCwFixLoop(
+		func() any { if (alLen(logs) > 0) { return reverse(q) }; return q }(),
+		qs,
+		dm,
+		ctx,
+		fuel,
+		logs,
+	)
 }
 
 // Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
@@ -3921,37 +3886,40 @@ func xaAirLRccTails(stk any, fnSigs any, acc any) any {
 		} else if (!symbolp(alHead(e))) {
 			return xaAirLRccTails(rem, fnSigs, acc)
 		} else {
-			hn := alStr(alHead(e))
+			hd := alHead(e)
 			args := alTail(e)
-			if alEqual(hn, "if") {
+			if alEq(hd, alSym("if")) {
 				return xaAirLRccTails(
 					func() any { if pairp(args) { return xaAirLRccPushItems(alTail(args), rem) }; return rem }(),
 					fnSigs,
 					acc,
 				)
-			} else if (alEqual(hn, "cond") || alEqual(hn, "case")) {
+			} else if (alEq(hd, alSym("cond")) || alEq(hd, alSym("case"))) {
 				return xaAirLRccTails(
 					xaAirLRccPushClauses(
-						func() any { if alEqual(hn, "case") { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(),
+						func() any { if alEq(hd, alSym("case")) { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(),
 						rem,
 					),
 					fnSigs,
 					acc,
 				)
-			} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+			} else if (alEq(hd, alSym("let")) ||
+				alEq(hd, alSym("let*")) ||
+				alEq(hd, alSym("bind")) ||
+				alEq(hd, alSym("mv-let"))) {
 				return xaAirLRccTails(
 					func() any { if pairp(args) { return xaAirLRccPushLast(alTail(args), rem) }; return rem }(),
 					fnSigs,
 					acc,
 				)
-			} else if (alEqual(hn, "progn") ||
-				alEqual(hn, "and") ||
-				alEqual(hn, "or") ||
-				alEqual(hn, "with-arena") ||
-				alEqual(hn, "catch-return") ||
-				alEqual(hn, "__xa_uniq")) {
+			} else if (alEq(hd, alSym("progn")) ||
+				alEq(hd, alSym("and")) ||
+				alEq(hd, alSym("or")) ||
+				alEq(hd, alSym("with-arena")) ||
+				alEq(hd, alSym("catch-return")) ||
+				alEq(hd, alSym("__xa_uniq"))) {
 				return xaAirLRccTails(xaAirLRccPushLast(args, rem), fnSigs, acc)
-			} else if alEqual(hn, "->>") {
+			} else if alEq(hd, alSym("->>")) {
 				ls := func() any { if (pairp(args) && pairp(alTail(args))) { return alHead(reverse(args)) }; return nil }()
 				lh := func() any {
 					if symbolp(ls) {
@@ -3967,10 +3935,13 @@ func xaAirLRccTails(stk any, fnSigs any, acc any) any {
 					fnSigs,
 					func() any { if ((!(lh == nil)) && alTruthy(xaSbHasP(alStr(lh), fnSigs))) { return xaSbPut(alStr(lh), true, acc) }; return acc }(),
 				)
-			} else if alTruthy(xaSbHasP(hn, fnSigs)) {
-				return xaAirLRccTails(rem, fnSigs, xaSbPut(hn, true, acc))
 			} else {
-				return xaAirLRccTails(rem, fnSigs, acc)
+				hn := alStr(hd)
+				return xaAirLRccTails(
+					rem,
+					fnSigs,
+					func() any { if alTruthy(xaSbHasP(hn, fnSigs)) { return xaSbPut(hn, true, acc) }; return acc }(),
+				)
 			}
 		}
 	}
@@ -3986,7 +3957,7 @@ func xaAirLRccLambdas(stk any, acc any) any {
 		e := alHead(stk)
 		return xaAirLRccLambdas(
 			xaAirLRccPushItems(e, alTail(stk)),
-			func() any { if (symbolp(alHead(e)) && alEqual(alStr(alHead(e)), "lambda")) { return alCons(e, acc) }; return acc }(),
+			func() any { if alEq(alHead(e), alSym("lambda")) { return alCons(e, acc) }; return acc }(),
 		)
 	}
 }
@@ -4194,10 +4165,11 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 				)
 			},
 		)
+		gs := func() any { if alTruthy(live) { return xaAirLCwGuards(d) }; return nil }()
 		ptys := func() any {
-			if alTruthy(live) {
+			if (alTruthy(live) && alTruthy(xaAirLRccAnyF64P(gs))) {
 				return xaAirLRccPtys(
-					xaAirLCwGuards(d),
+					gs,
 					xaSbGetVal(nm, alVecRef(ctx, 2)),
 					nth(9, d),
 					xaAirLScanSetqNames(nth(4, d)),
@@ -4222,7 +4194,7 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 		return xaAirLRccSeed(
 			alTail(defs),
 			ctx,
-			func() any { if (alTruthy(live) && alTruthy(xaAirLRccAnyF64P(ptys))) { return xaSbPut(nm, ptys, pm) }; return pm }(),
+			func() any { if ((!(ptys == nil)) && alTruthy(xaAirLRccAnyF64P(ptys))) { return xaSbPut(nm, ptys, pm) }; return pm }(),
 			func() any { if alTruthy(rraw) { return xaSbPut(nm, true, rset) }; return rset }(),
 		)
 	}
@@ -4822,11 +4794,12 @@ func xaAirLRccApply(defs any, ctx any, fcap any, fnSigs any) any {
 		if (alLen(pm0) == 0) {
 			return pm0
 		} else {
+			pdefs := xaAirLRccFilterDefs(defs, pmu, nil)
 			return xaAirLRccParamFix(
-				defs,
+				pdefs,
 				pm0,
 				rset,
-				xaAirLRccFpars(defs, pmu, fnSigs, map[any]any{}),
+				xaAirLRccFpars(pdefs, pmu, fnSigs, map[any]any{}),
 				fnSigs,
 				alWrap((alLen(pm0) + 8)),
 			)
@@ -4836,7 +4809,7 @@ func xaAirLRccApply(defs any, ctx any, fcap any, fnSigs any) any {
 	if (names == nil) {
 		return fnSigs
 	} else {
-		return xaAirLRccAttach(names, pm, rset, xaAirLRccArities(defs, map[any]any{}), fnSigs)
+		return xaAirLRccAttachDirect(names, pm, rset, fnSigs)
 	}
 }
 
@@ -4909,7 +4882,13 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 			return []any{fnSigs, xaVlinSvStripDefs(defs, cmod)}
 		} else {
 			sqs := xaAirLCwSetqSets(defs, nil)
-			sr := xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, map[any]any{}))
+			sr := xaAirLCwhSolveFast(
+				defs,
+				sqs,
+				cands,
+				fnSigs,
+				xaCwhElig(defs, locals, exports, tfn, map[any]any{}),
+			)
 			res := func() any {
 				if (alLen(dset) > 0) {
 					return xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn)

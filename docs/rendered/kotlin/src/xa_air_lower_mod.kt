@@ -1162,7 +1162,7 @@ fun xaAirLCmodScanDefsLoop(names: Any?, funs: Any?, cmod: Any?, ftypes: Any?, fn
                     return dr
                 } else {
                     val d = dr.second
-                    val nsigs = xaSbPut(fname, listOf(xaListLen(nth(1L, d)), nth(2L, d), nth(3L, d), nth(7L, d)), fnSigs)
+                    val nsigs = xaSbPut(fname, listOf(xaListLen(nth(1L, d)), nth(2L, d), nth(3L, d), nth(7L, d), null), fnSigs)
                     return xaAirLCmodScanDefsLoop(names.second, funs, cmod, ftypes, fncaps, tfn, nsigs, Pair(d, defsRev))
                 }
             }
@@ -1999,10 +1999,21 @@ fun xaAirLCwCtxSetLogged(ctx: Any?, i: Any?, v: Any?, ev: Any?): Any? {
 }
 
 // Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
-// mismatched arity).
+// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 fun xaAirLCwEscape(nm: Any?, ctx: Any?): Any? {
     if (xaSbHasP(nm, ctx[0]) != null || xaCwhEligP(nm, ctx) != null) {
-        return xaAirLCwCtxSetLogged(ctx, 3L, xaSbPut(nm, true, ctx[3]), Pair("esc", nm))
+        val lg = ctx[7]
+        when {
+            lg != null -> {
+                return xaAirLCwCtxSet(ctx, 7L, Pair("log", Pair(Pair("esc", nm), lg.second)))
+            }
+            xaSbHasP(nm, ctx[3]) != null -> {
+                return ctx
+            }
+            else -> {
+                return xaAirLCwCtxSet(ctx, 3L, xaSbPut(nm, true, ctx[3]))
+            }
+        }
     } else {
         return ctx
     }
@@ -2033,11 +2044,12 @@ fun xaAirLCwNoteCallRk(nm: Any?, inRk: Any?, ctx: Any?): Any? {
     }
 }
 
-// Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
-// candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
+// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 fun xaAirLCwBind(nm: Any?, k: Any?, env: Any?, ctx: Any?): Any? {
     val sq = env.second
-    return Pair(Pair(xaSbPut(nm, if (sq != null && xaSbHasP(nm, sq) != null) "none" else xaAirLCwK1(k), env.first), sq), xaAirLCwEscape(nm, ctx))
+    val vm = env.first
+    return Pair(Pair(if (xaBiAliasP(nm) != null) vm else (vm + (stringToSymbol(nm) to if (sq != null && xaSbHasP(nm, sq) != null) "none" else xaAirLCwK1(k))), sq), xaAirLCwEscape(nm, ctx))
 }
 
 // Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
@@ -2128,49 +2140,45 @@ fun xaAirLCwBindMv(vars: Any?, p: Any?, env: Any?, ctx: Any?): Any? {
 // Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 // other captured variable keeps its kind).
 fun xaAirLCwForget(names: Any?, vm: Any?): Any? {
-    when {
-        names == null -> {
-            return vm
-        }
-        xaSbHasP(names.first, vm) != null -> {
-            return xaAirLCwForget(names.second, xaSbPut(names.first, "none", vm))
-        }
-        else -> {
-            return xaAirLCwForget(names.second, vm)
-        }
+    if (names == null) {
+        return vm
+    } else {
+        val sy = stringToSymbol(names.first)
+        return xaAirLCwForget(names.second, if (vm.containsKey(sy)) (vm + (sy to "none")) else vm)
     }
 }
 
 // Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 // Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 fun xaAirLCwSymKind(e: Any?, env: Any?, ctx: Any?): Any? {
-    val nm = symbolToString(e)
-    val alias = xaBiAliasP(nm)
-    val vk = if (alias != null) null else xaSbGetVal(nm, env.first)
-    when {
-        alias != null -> {
-            return Pair("closure", ctx)
-        }
-        vk != null -> {
-            return Pair(vk, ctx)
-        }
-        e == true -> {
-            return Pair("symbol", ctx)
-        }
-        (xaSbHasP(nm, ctx[0]) != null || xaCwhEligP(nm, ctx) != null) -> {
-            return Pair("closure", xaAirLCwEscape(nm, ctx))
-        }
-        xaSbHasP(nm, ctx[1]) != null -> {
-            return Pair("closure", ctx)
-        }
-        nm == "nil" -> {
-            return Pair("nil", ctx)
-        }
-        nm == "t" -> {
-            return Pair("symbol", ctx)
-        }
-        else -> {
-            return Pair("none", ctx)
+    val vk = env.first[e]
+    if (vk != null) {
+        return Pair(vk, ctx)
+    } else {
+        val nm = symbolToString(e)
+        val alias = xaBiAliasP(nm)
+        when {
+            alias != null -> {
+                return Pair("closure", ctx)
+            }
+            e == true -> {
+                return Pair("symbol", ctx)
+            }
+            (xaSbHasP(nm, ctx[0]) != null || xaCwhEligP(nm, ctx) != null) -> {
+                return Pair("closure", xaAirLCwEscape(nm, ctx))
+            }
+            xaSbHasP(nm, ctx[1]) != null -> {
+                return Pair("closure", ctx)
+            }
+            nm == "nil" -> {
+                return Pair("nil", ctx)
+            }
+            nm == "t" -> {
+                return Pair("symbol", ctx)
+            }
+            else -> {
+                return Pair("none", ctx)
+            }
         }
     }
 }
@@ -2238,36 +2246,42 @@ fun xaAirLCwPopJoin(vs: Any?, n: Any?, acc: Any?): Any? {
 
 // Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
 fun xaAirLCwBiHead(hd: Any?, env: Any?, ctx: Any?): Any? {
-    if (hd == null || !symbolp(hd)) {
-        return null
-    } else {
-        val hn = symbolToString(hd)
-        when {
-            xaBiAliasP(hn) != null -> {
-                return xaBiName(hn)
-            }
-            (xaSbHasP(hn, env.first) != null || xaSbHasP(hn, ctx[1]) != null) -> {
-                return null
-            }
-            else -> {
-                return hn
+    when {
+        (hd == null || !symbolp(hd)) -> {
+            return null
+        }
+        env.first.containsKey(hd) -> {
+            return null
+        }
+        else -> {
+            val hn = symbolToString(hd)
+            when {
+                xaBiAliasP(hn) != null -> {
+                    return xaBiName(hn)
+                }
+                xaSbHasP(hn, ctx[1]) != null -> {
+                    return null
+                }
+                else -> {
+                    return hn
+                }
             }
         }
     }
 }
 
-// Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
-// (`__xa_setq`) or unbound names alone.
+// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
+// reassigned (`__xa_setq`) or unbound names alone.
 fun xaAirLCwNarrow(x: Any?, k: Any?, env: Any?): Any? {
-    val nm = symbolToString(x)
     val vm = env.first
+    val cur = vm[x]
     val sq = env.second
-    if (!(xaSbHasP(nm, vm) != null) ||
-        (sq != null && xaSbHasP(nm, sq) != null) ||
-        xaAirLCwSatP(xaSbGetVal(nm, vm), k) != null) {
+    if (cur == null ||
+        (sq != null && xaSbHasP(symbolToString(x), sq) != null) ||
+        xaAirLCwSatP(cur, k) != null) {
         return env
     } else {
-        return Pair(xaSbPut(nm, k, vm), sq)
+        return Pair((vm + (x to k)), sq)
     }
 }
 
@@ -2276,11 +2290,9 @@ fun xaAirLCwNarrow(x: Any?, k: Any?, env: Any?): Any? {
 fun xaAirLCwRefineAtom(tst: Any?, env: Any?, ctx: Any?): Any? {
     when {
         (pairp(tst) &&
-            symbolp(tst.first) &&
+            (tst.first == "__xa_raw_f64_struct_p" || tst.first == "__xa_raw_i64_struct_p") &&
             xaAirProperListP(tst) != null &&
             xaListLen(tst) == 4L &&
-            (tst.first.toString() == "__xa_raw_f64_struct_p" ||
-                tst.first.toString() == "__xa_raw_i64_struct_p") &&
             symbolp(nth(1L, tst)) &&
             (nth(1L, tst)) != null &&
             !(nth(1L, tst) == true) &&
@@ -2294,7 +2306,7 @@ fun xaAirLCwRefineAtom(tst: Any?, env: Any?, ctx: Any?): Any? {
                 nth(1L, tst),
                 listOf(
                     "s",
-                    if (tst.first.toString() == "__xa_raw_f64_struct_p") "raw-f64-struct" else "raw-i64-struct",
+                    if (tst.first == "__xa_raw_f64_struct_p") "raw-f64-struct" else "raw-i64-struct",
                     nth(2L, tst),
                     symbolToString(xaAirLUnwrapTagSym(nth(3L, tst)))
                 ),
@@ -2302,23 +2314,16 @@ fun xaAirLCwRefineAtom(tst: Any?, env: Any?, ctx: Any?): Any? {
             ), env)
         }
         (pairp(tst) &&
-            symbolp(tst.first) &&
+            tst.first == "__xa_plain_vec_p" &&
             xaAirProperListP(tst) != null &&
             xaListLen(tst) == 2L &&
-            tst.first.toString() == "__xa_plain_vec_p" &&
             symbolp(nth(1L, tst)) &&
             (nth(1L, tst)) != null &&
             !(nth(1L, tst) == true)) -> {
             return Pair(xaAirLCwNarrow(nth(1L, tst), "vec", env), env)
         }
-        (symbolp(tst) &&
-            tst != null &&
-            !(tst == true) &&
-            run {
-                val vk = xaSbGetVal(symbolToString(tst), env.first)
-                (vk == "list" || vk == "plist" || xaAirLCwOptP(vk) != null)
-            } != null) -> {
-            val vk = xaSbGetVal(symbolToString(tst), env.first)
+        (symbolp(tst) && tst != null && !(tst == true)) -> {
+            val vk = env.first[tst]
             when {
                 vk == "plist" -> {
                     return Pair(xaAirLCwNarrow(tst, "ppair", env), xaAirLCwNarrow(tst, "nil", env))
@@ -2326,8 +2331,11 @@ fun xaAirLCwRefineAtom(tst: Any?, env: Any?, ctx: Any?): Any? {
                 vk == "list" -> {
                     return Pair(xaAirLCwNarrow(tst, "pair", env), xaAirLCwNarrow(tst, "nil", env))
                 }
-                else -> {
+                xaAirLCwOptP(vk) != null -> {
                     return Pair(xaAirLCwNarrow(tst, vk.second, env), xaAirLCwNarrow(tst, "nil", env))
+                }
+                else -> {
+                    return Pair(env, env)
                 }
             }
         }
@@ -2427,7 +2435,7 @@ fun xaAirLCwCondHasDef(cls: Any?, env: Any?, fnSigs: Any?): Any? {
         (pairp(cls.first) &&
             run {
                 val tst = cls.first.first
-                (xaAirLIsCondDefaultP(tst, env.first, fnSigs) != null ||
+                (xaAirLCwCondDefaultP(tst, env.first, fnSigs) != null ||
                     (pairp(cls.first.second) && (numberp(tst) || stringp(tst))))
             } != null) -> {
             return true
@@ -2456,7 +2464,7 @@ fun xaAirLCwPushCondRev(rcls: Any?, env: Any?, ctx: Any?, ks: Any?): Any? {
                 } else {
                     val tst = cl.first
                     val body = cl.second
-                    val dflt = (xaAirLIsCondDefaultP(tst, env.first, fnSigs) != null ||
+                    val dflt = (xaAirLCwCondDefaultP(tst, env.first, fnSigs) != null ||
                         (body != null && (numberp(tst) || stringp(tst))))
                     when {
                         (dflt != null && body == null) -> {
@@ -2573,11 +2581,11 @@ fun xaAirLCwThread(steps: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? 
             } else {
                 val hn = symbolToString(hd)
                 when {
+                    env.first.containsKey(hd) -> {
+                        return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, Pair(listOf("popn", argc, "none"), k1)), vs, ctx)
+                    }
                     xaBiAliasP(hn) != null -> {
                         return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, Pair(listOf("bit", xaBiName(hn), argc), k1)), vs, ctx)
-                    }
-                    xaSbHasP(hn, env.first) != null -> {
-                        return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, Pair(listOf("popn", argc, "none"), k1)), vs, ctx)
                     }
                     xaSbHasP(hn, ctx[1]) != null -> {
                         if (argc == nth(0L, xaSbGetVal(hn, ctx[1]))) {
@@ -2601,45 +2609,46 @@ fun xaAirLCwThread(steps: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? 
 
 // Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 // function (a direct call site, or an escape on an arity mismatch), then builtin.
-fun xaAirLCwEvCall(hn: Any?, args: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? {
-    val c0 = if (hn.size > 0L) charCodeAt(hn, 0L) else 0L
-    val isAl = (c0 == 95L && xaBiAliasP(hn) != null)
-    when {
-        (((c0 == 118L && hn == "vec") || (isAl != null && hn == "__xa_b_vec")) &&
-            !(xaSbHasP(hn, env.first) != null) &&
-            (isAl != null || !(xaSbHasP(hn, ctx[1]) != null)) &&
-            (xaAirLCwVecLitKind(args, argc)) != null) -> {
-            return xaAirLCwRun(
-                xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, xaAirLCwVecLitKind(args, argc)), ks)),
-                vs,
-                ctx
-            )
-        }
-        isAl != null -> {
-            return xaAirLCwRun(
-                xaAirLCwPushArgs(args, env, Pair(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
-                vs,
-                ctx
-            )
-        }
-        xaSbHasP(hn, env.first) != null -> {
-            return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)), vs, ctx)
-        }
-        else -> {
-            val sig = xaSbGetVal(hn, ctx[1])
-            when {
-                sig == null -> {
-                    return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
-                }
-                argc == nth(0L, sig) -> {
-                    return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("call", hn, argc, sig), ks)), vs, ctx)
-                }
-                else -> {
-                    return xaAirLCwRun(
-                        xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)),
-                        vs,
-                        xaAirLCwEscape(hn, ctx)
-                    )
+fun xaAirLCwEvCall(hd: Any?, args: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? {
+    if (env.first.containsKey(hd)) {
+        return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)), vs, ctx)
+    } else {
+        val hn = symbolToString(hd)
+        val c0 = if (hn.size > 0L) charCodeAt(hn, 0L) else 0L
+        val isAl = (c0 == 95L && xaBiAliasP(hn) != null)
+        when {
+            ((hd == "vec" || (isAl != null && hd == "__xa_b_vec")) &&
+                (isAl != null || !(xaSbHasP(hn, ctx[1]) != null)) &&
+                (xaAirLCwVecLitKind(args, argc)) != null) -> {
+                return xaAirLCwRun(
+                    xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, xaAirLCwVecLitKind(args, argc)), ks)),
+                    vs,
+                    ctx
+                )
+            }
+            isAl != null -> {
+                return xaAirLCwRun(
+                    xaAirLCwPushArgs(args, env, Pair(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)),
+                    vs,
+                    ctx
+                )
+            }
+            else -> {
+                val sig = xaSbGetVal(hn, ctx[1])
+                when {
+                    sig == null -> {
+                        return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx)
+                    }
+                    argc == nth(0L, sig) -> {
+                        return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("call", hn, argc, sig), ks)), vs, ctx)
+                    }
+                    else -> {
+                        return xaAirLCwRun(
+                            xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)),
+                            vs,
+                            xaAirLCwEscape(hn, ctx)
+                        )
+                    }
                 }
             }
         }
@@ -2679,120 +2688,11 @@ fun xaAirLCwEvForm(e: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?
     } else {
         val hd = e.first
         val args = e.second
-        val hn = if (symbolp(hd)) symbolToString(hd) else ""
-        val c0 = if (hn.size > 0L) charCodeAt(hn, 0L) else 0L
         when {
             !symbolp(hd) -> {
                 return xaAirLCwRun(xaAirLCwPushArgs(e, env, Pair(listOf("popn", argc + 1L, "none"), ks)), vs, ctx)
             }
-            !(xaAirLCwSpecialC0P(c0) != null) -> {
-                return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
-            }
-            hn == "quote" -> {
-                return xaAirLCwRun(ks, Pair(if (argc == 1L) xaAirLCwDatumKind(args.first) else "none", vs), ctx)
-            }
-            (c0 == 95L && hn == "__xa_vec_lit") -> {
-                val k = if (argc >= 1L && numberp(args.first) && !f64p(args.first) && xaAirLFixnumFits(args.first) != null) listOf("r", args.first, args.first, argc) else listOf("s", "tup", argc)
-                return xaAirLCwRun(ks, Pair(k, vs), ctx)
-            }
-            (c0 == 95L && hn == "__xa_uniq") -> {
-                if (argc >= 2L) {
-                    return xaAirLCwEv(nth(1L, args), env, ks, vs, ctx)
-                } else {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                }
-            }
-            hn == "lambda" -> {
-                if (argc < 2L || !(xaAirProperListP(args.first) != null)) {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                } else {
-                    val lsq = xaAirLScanSetqNames(args.second)
-                    val lvm = if (lsq == null) env.first else xaAirLCwForget(mapKeys(lsq), env.first)
-                    val br = xaAirLCwBindUnknown(args.first, Pair(lvm, lsq), ctx)
-                    return xaAirLCwRun(
-                        xaAirLCwPushSeq(args.second, br.first, Pair(listOf("popn", 1L, "closure"), ks)),
-                        vs,
-                        br.second
-                    )
-                }
-            }
-            (c0 == 95L && hn == "__xa_while") -> {
-                return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)), vs, ctx)
-            }
-            hn == "values" -> {
-                return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("values", argc), ks)), vs, ctx)
-            }
-            (c0 == 95L && hn == "__xa_setq") -> {
-                if (argc == 2L) {
-                    return xaAirLCwEv(nth(1L, args), env, Pair(listOf("popn", 1L, "none"), ks), vs, ctx)
-                } else {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                }
-            }
-            (c0 == 95L && (hn == "__xa_raw_f64_struct" || hn == "__xa_raw_i64_struct")) -> {
-                if (argc < 1L) {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                } else {
-                    return xaAirLCwRun(
-                        xaAirLCwPushArgs(
-                            args.second,
-                            env,
-                            Pair(listOf("popn", argc - 1L, xaAirLCwRawCtorKind(hn == "__xa_raw_f64_struct", args, argc)), ks)
-                        ),
-                        vs,
-                        ctx
-                    )
-                }
-            }
-            (c0 == 95L && hn == "__xa_raw_f64_ref") -> {
-                if (argc == 2L) {
-                    return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("rawref", nth(1L, args)), ks)), vs, ctx)
-                } else {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                }
-            }
-            (c0 == 95L &&
-                (hn == "__xa_raw_i64_ref" ||
-                    hn == "__xa_plain_vec_p" ||
-                    hn == "__xa_raw_f64_struct_p" ||
-                    hn == "__xa_raw_i64_struct_p" ||
-                    hn == "__xa_lam_ret")) -> {
-                return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)), vs, ctx)
-            }
-            hn == "->>" -> {
-                if (argc < 1L) {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                } else {
-                    return xaAirLCwEv(args.first, env, Pair(listOf("thread", args.second, env), ks), vs, ctx)
-                }
-            }
-            (hn == "progn" || hn == "with-arena") -> {
-                return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
-            }
-            hn == "let" -> {
-                val ps = if (pairp(args) && xaAirProperListP(args.first) != null) xaAirLCwLetPairs(args.first, null) else "bad"
-                if (ps == "bad") {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                } else {
-                    return xaAirLCwRun(
-                        xaAirLCwPushArgs(
-                            xaAirLCwPairCol(ps, 1L, null),
-                            env,
-                            Pair(listOf("letb", xaAirLCwPairCol(ps, 0L, null), args.second, env), ks)
-                        ),
-                        vs,
-                        ctx
-                    )
-                }
-            }
-            hn == "let*" -> {
-                if (pairp(args) && xaAirProperListP(args.first) != null) {
-                    return xaAirLCwLetsStep(args.first, args.second, env, ks, vs, ctx)
-                } else {
-                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
-                }
-            }
-            hn == "if" -> {
+            hd == "if" -> {
                 if (argc < 2L || argc > 3L) {
                     return xaAirLCwRun(ks, Pair("none", vs), ctx)
                 } else {
@@ -2806,28 +2706,34 @@ fun xaAirLCwEvForm(e: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?
                     )
                 }
             }
-            hn == "cond" -> {
-                val hasdef = xaAirLCwCondHasDef(args, env, ctx[1])
-                val tail = if (hasdef != null) Pair(listOf("join", argc), ks) else Pair(listOf("push", "nil"), Pair(listOf("join", argc + 1L), ks))
-                return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
-            }
-            hn == "case" -> {
-                if (argc < 1L) {
+            hd == "let" -> {
+                val sp = if (pairp(args)) xaAirLCwLetSplit(args.first, null, null) else "bad"
+                if (sp == "bad") {
                     return xaAirLCwRun(ks, Pair("none", vs), ctx)
                 } else {
-                    val cls = args.second
-                    val ncl = xaListLen(cls)
-                    val tail = if (xaAirLCwCaseHasDef(cls) != null) Pair(listOf("join", ncl), ks) else Pair(listOf("push", "nil"), Pair(listOf("join", ncl + 1L), ks))
-                    return xaAirLCwEv(
-                        args.first,
-                        env,
-                        Pair(listOf("pop"), xaAirLCwPushCaseRev(reverse(cls), env, tail)),
+                    return xaAirLCwRun(
+                        xaAirLCwPushArgs(sp.second, env, Pair(listOf("letb", sp.first, args.second, env), ks)),
                         vs,
                         ctx
                     )
                 }
             }
-            hn == "and" -> {
+            hd == "let*" -> {
+                if (pairp(args) && xaAirProperListP(args.first) != null) {
+                    return xaAirLCwLetsStep(args.first, args.second, env, ks, vs, ctx)
+                } else {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                }
+            }
+            hd == "cond" -> {
+                val hasdef = xaAirLCwCondHasDef(args, env, ctx[1])
+                val tail = if (hasdef != null) Pair(listOf("join", argc), ks) else Pair(listOf("push", "nil"), Pair(listOf("join", argc + 1L), ks))
+                return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
+            }
+            hd == "quote" -> {
+                return xaAirLCwRun(ks, Pair(if (argc == 1L) xaAirLCwDatumKind(args.first) else "none", vs), ctx)
+            }
+            hd == "and" -> {
                 when {
                     args == null -> {
                         return xaAirLCwRun(ks, Pair("symbol", vs), ctx)
@@ -2848,7 +2754,7 @@ fun xaAirLCwEvForm(e: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?
                     }
                 }
             }
-            hn == "or" -> {
+            hd == "or" -> {
                 if (args == null) {
                     return xaAirLCwRun(ks, Pair("nil", vs), ctx)
                 } else {
@@ -2859,7 +2765,54 @@ fun xaAirLCwEvForm(e: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?
                     )
                 }
             }
-            (hn == "mv-let" || hn == "bind") -> {
+            (hd == "progn" || hd == "with-arena") -> {
+                return xaAirLCwRun(xaAirLCwPushSeq(args, env, ks), vs, ctx)
+            }
+            hd == "case" -> {
+                if (argc < 1L) {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                } else {
+                    val cls = args.second
+                    val ncl = xaListLen(cls)
+                    val tail = if (xaAirLCwCaseHasDef(cls) != null) Pair(listOf("join", ncl), ks) else Pair(listOf("push", "nil"), Pair(listOf("join", ncl + 1L), ks))
+                    return xaAirLCwEv(
+                        args.first,
+                        env,
+                        Pair(listOf("pop"), xaAirLCwPushCaseRev(reverse(cls), env, tail)),
+                        vs,
+                        ctx
+                    )
+                }
+            }
+            hd == "__xa_vec_lit" -> {
+                val k = if (argc >= 1L && numberp(args.first) && !f64p(args.first) && xaAirLFixnumFits(args.first) != null) listOf("r", args.first, args.first, argc) else listOf("s", "tup", argc)
+                return xaAirLCwRun(ks, Pair(k, vs), ctx)
+            }
+            hd == "__xa_uniq" -> {
+                if (argc >= 2L) {
+                    return xaAirLCwEv(nth(1L, args), env, ks, vs, ctx)
+                } else {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                }
+            }
+            hd == "lambda" -> {
+                if (argc < 2L || !(xaAirProperListP(args.first) != null)) {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                } else {
+                    val lsq = xaAirLScanSetqNames(args.second)
+                    val lvm = if (lsq == null) env.first else xaAirLCwForget(mapKeys(lsq), env.first)
+                    val br = xaAirLCwBindUnknown(args.first, Pair(lvm, lsq), ctx)
+                    return xaAirLCwRun(
+                        xaAirLCwPushSeq(args.second, br.first, Pair(listOf("popn", 1L, "closure"), ks)),
+                        vs,
+                        br.second
+                    )
+                }
+            }
+            hd == "values" -> {
+                return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("values", argc), ks)), vs, ctx)
+            }
+            (hd == "mv-let" || hd == "bind") -> {
                 if (argc < 2L || !(xaAirProperListP(args.first) != null)) {
                     return xaAirLCwRun(ks, Pair("none", vs), ctx)
                 } else {
@@ -2872,17 +2825,61 @@ fun xaAirLCwEvForm(e: Any?, argc: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?
                     )
                 }
             }
-            hn == "catch-return" -> {
+            hd == "->>" -> {
+                if (argc < 1L) {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                } else {
+                    return xaAirLCwEv(args.first, env, Pair(listOf("thread", args.second, env), ks), vs, ctx)
+                }
+            }
+            hd == "__xa_setq" -> {
+                if (argc == 2L) {
+                    return xaAirLCwEv(nth(1L, args), env, Pair(listOf("popn", 1L, "none"), ks), vs, ctx)
+                } else {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                }
+            }
+            (hd == "__xa_raw_f64_struct" || hd == "__xa_raw_i64_struct") -> {
+                if (argc < 1L) {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                } else {
+                    return xaAirLCwRun(
+                        xaAirLCwPushArgs(
+                            args.second,
+                            env,
+                            Pair(listOf("popn", argc - 1L, xaAirLCwRawCtorKind(hd == "__xa_raw_f64_struct", args, argc)), ks)
+                        ),
+                        vs,
+                        ctx
+                    )
+                }
+            }
+            hd == "__xa_raw_f64_ref" -> {
+                if (argc == 2L) {
+                    return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("rawref", nth(1L, args)), ks)), vs, ctx)
+                } else {
+                    return xaAirLCwRun(ks, Pair("none", vs), ctx)
+                }
+            }
+            (hd == "__xa_while" ||
+                hd == "__xa_raw_i64_ref" ||
+                hd == "__xa_plain_vec_p" ||
+                hd == "__xa_raw_f64_struct_p" ||
+                hd == "__xa_raw_i64_struct_p" ||
+                hd == "__xa_lam_ret") -> {
+                return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "none"), ks)), vs, ctx)
+            }
+            hd == "catch-return" -> {
                 return xaAirLCwRun(xaAirLCwPushSeq(args, env, Pair(listOf("popn", 1L, "none"), ks)), vs, ctx)
             }
-            hn == "return-val" -> {
+            hd == "return-val" -> {
                 return xaAirLCwRun(xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, "bot"), ks)), vs, ctx)
             }
-            (hn == "def" || hn == "def-" || hn == "defun" || hn == "defun-local" || hn == "export") -> {
+            (hd == "def" || hd == "def-" || hd == "defun" || hd == "defun-local" || hd == "export") -> {
                 return xaAirLCwRun(ks, Pair("none", vs), ctx)
             }
             else -> {
-                return xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx)
+                return xaAirLCwEvCall(hd, args, argc, env, ks, vs, ctx)
             }
         }
     }
@@ -2895,8 +2892,7 @@ fun xaAirLCwEv(e: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? {
             return xaAirLCwRun(ks, Pair("nil", vs), ctx)
         }
         symbolp(e) -> {
-            val nm = symbolToString(e)
-            val vk = if (nm.size > 0L && charCodeAt(nm, 0L) == 95L && xaBiAliasP(nm) != null) null else xaSbGetVal(nm, env.first)
+            val vk = env.first[e]
             if (vk != null) {
                 return xaAirLCwRun(ks, Pair(vk, vs), ctx)
             } else {
@@ -2932,27 +2928,30 @@ fun xaAirLCwAndProofs(pg: Any?, kinds: Any?, old: Any?, acc: Any?): Any? {
 }
 
 // Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-// guard proofs, marking a candidate called (slot 12).
+// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
 fun xaAirLCwRecord(nm: Any?, kinds: Any?, ctx0: Any?): Any? {
-    val ctx1 = xaCwhNote(nm, kinds, ctx0)
-    val cs = ctx1[12]
-    val candP = xaSbHasP(nm, ctx1[0])
-    val ctx = if (!(candP != null) || xaSbHasP(nm, cs) != null) ctx1 else xaAirLCwCtxSet(ctx1, 12L, xaSbPut(nm, true, cs))
-    val pg = xaSbGetVal(nm, ctx[0])
-    val ev = Pair("rec", Pair(nm, kinds))
-    when {
-        pg != null -> {
-            return xaAirLCwCtxSetLogged(
-                ctx,
-                2L,
-                xaSbPut(nm, xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, ctx[2]), null), ctx[2]),
-                ev
-            )
+    val lg = ctx0[7]
+    if (lg != null) {
+        if (xaSbHasP(nm, ctx0[0]) != null || xaCwhEligP(nm, ctx0) != null) {
+            return xaAirLCwCtxSet(ctx0, 7L, Pair("log", Pair(Pair("rec", Pair(nm, kinds)), lg.second)))
+        } else {
+            return ctx0
         }
-        (candP != null || xaCwhEligP(nm, ctx) != null) -> {
-            return xaAirLCwCtxSetLogged(ctx, 2L, ctx[2], ev)
-        }
-        else -> {
+    } else {
+        val ctx1 = xaCwhNote(nm, kinds, ctx0)
+        val cs = ctx1[12]
+        val candP = xaSbHasP(nm, ctx1[0])
+        val ctx = if (!(candP != null) || xaSbHasP(nm, cs) != null) ctx1 else xaAirLCwCtxSet(ctx1, 12L, xaSbPut(nm, true, cs))
+        val pg = xaSbGetVal(nm, ctx[0])
+        if (pg != null) {
+            val old = xaSbGetVal(nm, ctx[2])
+            val np = xaAirLCwAndProofs(pg, kinds, old, null)
+            if (np == old) {
+                return ctx
+            } else {
+                return xaAirLCwCtxSet(ctx, 2L, xaSbPut(nm, np, ctx[2]))
+            }
+        } else {
             return ctx
         }
     }
@@ -3147,7 +3146,7 @@ fun xaAirLCwRun(ks: Any?, vs: Any?, ctx: Any?): Any? {
     }
 }
 
-// Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 // !unique: vm: !map, -> !map
 fun xaAirLCwParamEnv(rnames: Any?, pguards: Any?, sq: Any?, vm: Map<Any?, Any?>): Map<Any?, Any?> {
     if (!pairp(rnames)) {
@@ -3160,7 +3159,7 @@ fun xaAirLCwParamEnv(rnames: Any?, pguards: Any?, sq: Any?, vm: Map<Any?, Any?>)
             rnames.second,
             if (pairp(pguards)) pguards.second else null,
             sq,
-            (vm + (nm to k))
+            if (xaBiAliasP(nm) != null) vm else (vm + (stringToSymbol(nm) to k))
         )
     }
 }
@@ -3476,54 +3475,10 @@ fun xaAirLCwEnqueue(names: Any?, q: Any?, qs: Any?): Any? {
     }
 }
 
-// Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
-// return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-// becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
-// walk (escape and call events in walk order), or is nil when the fuel ran out.
+// Worklist least fixpoint of the inferred return kinds: reverses backward-BFS incremental queues (non-empty `logs`) so
+// seeded callees converge before their callers, preserving the unique monotone least fixpoint.
 fun xaAirLCwFix(q: Any?, qs: Any?, dm: Any?, ctx: Any?, fuel: Any?, logs: Any?): Any? {
-    when {
-        q == null -> {
-            return Pair(ctx, logs)
-        }
-        fuel <= 0L -> {
-            return Pair(xaAirLCwCtxSet(ctx, 4L, xaAirLCwNoneKinds(mapKeys(ctx[4]), ctx[4])), null)
-        }
-        else -> {
-            val nm = q.first
-            val qs1 = (qs - nm)
-            val de = xaSbGetVal(nm, dm)
-            val r = xaAirLCwWalkDefSq(
-                de.first,
-                de.second,
-                xaAirLCwCtxSet(xaAirLCwCtxSet(ctx, 6L, nm), 7L, listOf("log"))
-            )
-            val ctx1 = xaAirLCwCtxSet(r.second, 7L, null)
-            val nlogs = xaSbPut(nm, Pair(r.first, reverse(r.second[7].second)), logs)
-            val old = xaSbGetVal(nm, ctx1[4])
-            val nk = xaAirLCwJoin(old, r.first)
-            if (nk == old) {
-                return xaAirLCwFix(q.second, qs1, dm, ctx1, fuel - 1L, nlogs)
-            } else {
-                val ctx2 = xaAirLCwCtxSet(ctx1, 4L, xaSbPut(nm, nk, ctx1[4]))
-                val cs = xaSbGetVal(nm, ctx2[5])
-                val ks = if (cs == null) null else mapKeys(cs)
-                val eq1 = xaAirLCwEnqueue(
-                    run {
-                        if (xaSbHasP(nm, cs) != null &&
-                            !(xaAirLCwMvP(nk) != null) &&
-                            xaAirLCwTailSelfP(nm, nth(4L, de.first)) != null) {
-                            xaAirLCwDropName(ks, nm, null)
-                        } else {
-                            ks
-                        }
-                    },
-                    q.second,
-                    qs1
-                )
-                return xaAirLCwFix(eq1.first, eq1.second, dm, ctx2, fuel - 1L, nlogs)
-            }
-        }
-    }
+    return xaAirLCwFixLoop(if (logs.size > 0L) reverse(q) else q, qs, dm, ctx, fuel, logs)
 }
 
 // Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
@@ -4002,31 +3957,31 @@ fun xaAirLRccTails(stk: Any?, fnSigs: Any?, acc: Any?): Any? {
                 return xaAirLRccTails(rem, fnSigs, acc)
             }
             else -> {
-                val hn = symbolToString(e.first)
+                val hd = e.first
                 val args = e.second
                 when {
-                    hn == "if" -> {
+                    hd == "if" -> {
                         return xaAirLRccTails(if (pairp(args)) xaAirLRccPushItems(args.second, rem) else rem, fnSigs, acc)
                     }
-                    (hn == "cond" || hn == "case") -> {
+                    (hd == "cond" || hd == "case") -> {
                         return xaAirLRccTails(
-                            xaAirLRccPushClauses(if (hn == "case") if (pairp(args)) args.second else null else args, rem),
+                            xaAirLRccPushClauses(if (hd == "case") if (pairp(args)) args.second else null else args, rem),
                             fnSigs,
                             acc
                         )
                     }
-                    (hn == "let" || hn == "let*" || hn == "bind" || hn == "mv-let") -> {
+                    (hd == "let" || hd == "let*" || hd == "bind" || hd == "mv-let") -> {
                         return xaAirLRccTails(if (pairp(args)) xaAirLRccPushLast(args.second, rem) else rem, fnSigs, acc)
                     }
-                    (hn == "progn" ||
-                        hn == "and" ||
-                        hn == "or" ||
-                        hn == "with-arena" ||
-                        hn == "catch-return" ||
-                        hn == "__xa_uniq") -> {
+                    (hd == "progn" ||
+                        hd == "and" ||
+                        hd == "or" ||
+                        hd == "with-arena" ||
+                        hd == "catch-return" ||
+                        hd == "__xa_uniq") -> {
                         return xaAirLRccTails(xaAirLRccPushLast(args, rem), fnSigs, acc)
                     }
-                    hn == "->>" -> {
+                    hd == "->>" -> {
                         val ls = if (pairp(args) && pairp(args.second)) reverse(args).first else null
                         val lh = run {
                             when {
@@ -4047,11 +4002,9 @@ fun xaAirLRccTails(stk: Any?, fnSigs: Any?, acc: Any?): Any? {
                             if (lh != null && xaSbHasP(symbolToString(lh), fnSigs) != null) xaSbPut(symbolToString(lh), true, acc) else acc
                         )
                     }
-                    xaSbHasP(hn, fnSigs) != null -> {
-                        return xaAirLRccTails(rem, fnSigs, xaSbPut(hn, true, acc))
-                    }
                     else -> {
-                        return xaAirLRccTails(rem, fnSigs, acc)
+                        val hn = symbolToString(hd)
+                        return xaAirLRccTails(rem, fnSigs, if (xaSbHasP(hn, fnSigs) != null) xaSbPut(hn, true, acc) else acc)
                     }
                 }
             }
@@ -4072,7 +4025,7 @@ fun xaAirLRccLambdas(stk: Any?, acc: Any?): Any? {
             val e = stk.first
             return xaAirLRccLambdas(
                 xaAirLRccPushItems(e, stk.second),
-                if (symbolp(e.first) && symbolToString(e.first) == "lambda") Pair(e, acc) else acc
+                if (e.first == "lambda") Pair(e, acc) else acc
             )
         }
     }
@@ -4263,19 +4216,8 @@ fun xaAirLRccSeed(defs: Any?, ctx: Any?, pm: Any?, rset: Any?): Any? {
         val d = defs.first
         val nm = nth(0L, d)
         val live = (stringp(nm) && xaSbHasP(nm, ctx[0]) != null && !(xaSbHasP(nm, ctx[3]) != null))
-        val ptys = run {
-            if (live != null) {
-                xaAirLRccPtys(
-                    xaAirLCwGuards(d),
-                    xaSbGetVal(nm, ctx[2]),
-                    nth(9L, d),
-                    xaAirLScanSetqNames(nth(4L, d)),
-                    null
-                )
-            } else {
-                null
-            }
-        }
+        val gs = if (live != null) xaAirLCwGuards(d) else null
+        val ptys = if (live != null && xaAirLRccAnyF64P(gs) != null) xaAirLRccPtys(gs, xaSbGetVal(nm, ctx[2]), nth(9L, d), xaAirLScanSetqNames(nth(4L, d)), null) else null
         val rg = nth(7L, d)
         val rraw = (live != null &&
             nth(2L, d) == 1L &&
@@ -4287,7 +4229,7 @@ fun xaAirLRccSeed(defs: Any?, ctx: Any?, pm: Any?, rset: Any?): Any? {
         return xaAirLRccSeed(
             defs.second,
             ctx,
-            if (live != null && xaAirLRccAnyF64P(ptys) != null) xaSbPut(nm, ptys, pm) else pm,
+            if (ptys != null && xaAirLRccAnyF64P(ptys) != null) xaSbPut(nm, ptys, pm) else pm,
             if (rraw != null) xaSbPut(nm, true, rset) else rset
         )
     }
@@ -4925,11 +4867,12 @@ fun xaAirLRccApply(defs: Any?, ctx: Any?, fcap: Any?, fnSigs: Any?): Any? {
         if (pm0.size == 0L) {
             pm0
         } else {
+            val pdefs = xaAirLRccFilterDefs(defs, pmu, null)
             xaAirLRccParamFix(
-                defs,
+                pdefs,
                 pm0,
                 rset,
-                xaAirLRccFpars(defs, pmu, fnSigs, emptyMap()),
+                xaAirLRccFpars(pdefs, pmu, fnSigs, emptyMap()),
                 fnSigs,
                 pm0.size + 8L
             )
@@ -4939,7 +4882,7 @@ fun xaAirLRccApply(defs: Any?, ctx: Any?, fcap: Any?, fnSigs: Any?): Any? {
     if (names == null) {
         return fnSigs
     } else {
-        return xaAirLRccAttach(names, pm, rset, xaAirLRccArities(defs, emptyMap()), fnSigs)
+        return xaAirLRccAttachDirect(names, pm, rset, fnSigs)
     }
 }
 
@@ -5020,7 +4963,7 @@ fun xaAirLCwApply(sd: Any?, cmod: Any?, tfn: Any?): Any? {
             return listOf(fnSigs, xaVlinSvStripDefs(defs, cmod))
         } else {
             val sqs = xaAirLCwSetqSets(defs, null)
-            val sr = xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, emptyMap()))
+            val sr = xaAirLCwhSolveFast(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, emptyMap()))
             val res = run {
                 if (dset.size > 0L) {
                     xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn)

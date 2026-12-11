@@ -2298,6 +2298,58 @@
               (pairp (cdr form)) (symbolp (cadr form)) (equal (str (cadr form)) name)
               (fx>= (xac-proper-list-len-loop form 0) 2)))))
 
+;; Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form.
+(def- xac-mpm-split-hdrs ((xs any) (hdrs (list any))) -> (pair (list any) any)
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs)))
+           (let ((h (string-downcase (str (car (car xs))))))
+             (or (equal h "import") (equal h "export"))))
+    (xac-mpm-split-hdrs (cdr xs) (cons (car xs) hdrs))
+    (cons (reverse hdrs) xs)))
+
+;; Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body.
+(def- xac-mpm-collect-macs ((body any) (acc xac-StrSet)) -> xac-StrSet
+  (if (not (pairp body))
+    acc
+    (let ((f (car body)))
+      (xac-mpm-collect-macs (cdr body)
+        (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "defmacro")
+                 (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+          (put acc (string-downcase (str (cadr f))) t)
+          acc)))))
+
+;; True when an `(export ...)` symbol list contains `*` or any macro name in `mset`.
+(def- xac-mpm-exports-mac-syms-p ((syms any) (mset xac-StrSet)) -> bool
+  (cond
+    ((not (pairp syms)) nil)
+    ((and (symbolp (car syms)) (not (null (car syms)))
+          (let ((s (string-downcase (str (car syms)))))
+            (or (equal s "*") (has mset s))))
+     t)
+    (t (xac-mpm-exports-mac-syms-p (cdr syms) mset))))
+
+;; True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`.
+(def- xac-mpm-hdrs-export-mac-p ((hdrs (list any)) (mset xac-StrSet)) -> bool
+  (cond
+    ((null hdrs) nil)
+    ((and (pairp (car hdrs)) (symbolp (car (car hdrs)))
+          (equal (string-downcase (str (car (car hdrs)))) "export")
+          (xac-mpm-exports-mac-syms-p (cdr (car hdrs)) mset))
+     t)
+    (t (xac-mpm-hdrs-export-mac-p (cdr hdrs) mset))))
+
+;; Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+;; `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+(def- xac-macro-not-private-p ((src str)) -> bool
+  (let* ((r (xac-parse-lisp src))
+         (forms (cdr r))
+         (mf (if (and (car r) (pairp forms) (null (cdr forms))) (car forms) nil)))
+    (if (and (pairp mf) (symbolp (car mf)) (equal (string-downcase (str (car mf))) "module")
+             (pairp (cdr mf)) (symbolp (cadr mf)))
+      (let* ((sp (xac-mpm-split-hdrs (cddr mf) nil))
+             (mset (xac-mpm-collect-macs (cdr sp) (map))))
+        (or (fx= (map-len mset) 0) (xac-mpm-hdrs-export-mac-p (car sp) mset)))
+      nil)))
+
 ;; Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 (def- xac-macro-module ((runner any) (ctx any) (src str) (input any) (name str)) -> str (!fs !exec !try)
   (let* ((entry (if input (xac-macro-entry ctx "mod" (xac-macro-key ctx "mod" input)) nil))
@@ -2306,7 +2358,8 @@
       (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
         (cond
           ((equal (xac-macro-read skip) "skip") src)
-          ((null input) (progn (xac-macro-publish ctx skip "skip") src))
+          ((or (null input) (xac-macro-not-private-p src))
+           (progn (xac-macro-publish ctx skip "skip") src))
           (t
            (let* ((r (xac-macro-run-snapshot runner "xa-expand-module-private-macros-source" input))
                   (rc (nth 0 r))
