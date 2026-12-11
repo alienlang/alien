@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1894,8 +1894,7 @@ pub fn xa_air_opt_lv_vt_eq(wl: Val, l: i64, eb: i64) -> Val {
             if ((nth(1, x) == nth(1, y)) &&
                 (nth(2, x) == nth(2, y)) &&
                 (al_wrap((nth(3, x) + al_wrap((eb * l)))) == nth(3, y)) &&
-                (nth(4, x) == nth(4, y)) &&
-                (nth(5, x) == nth(5, y))) {
+                (nth(4, x) == nth(4, y))) {
                 xa_air_opt_lv_vt_eq(tail(wl), l, eb)
             } else {
                 None
@@ -1979,8 +1978,7 @@ pub fn xa_air_opt_lv_slp_lanes(es: Val, first: Val, c0: i64, g: i64, eb: i64, m:
             (!(nth(2, e) == nth(2, first))) ||
             (!(nth(3, e) == nth(3, first))) ||
             (!(nth(4, e) == nth(4, first))) ||
-            (!(nth(6, e) == nth(6, first))) ||
-            (!(nth(7, e) == nth(7, first)))) {
+            (!(nth(6, e) == nth(6, first)))) {
             None
         } else {
             xa_air_opt_lv_slp_lanes(tail(es), first, c0, g, eb, map_put(m, k, e))
@@ -2072,7 +2070,7 @@ pub fn xa_air_opt_lv_ms_alias(ls: Val, gs: Val, mode: Val, cx: Val, c: i64, u: i
     } else {
         let x = head(ls);
         let ok = if al_eq(mode, sym("u")) {
-            chk.contains_key((nth(7, x)).to_string())
+            chk.contains_key(xa_air_opt_lv_slp_idx_key(nth(7, x), cx[3], cx[1]))
         } else {
             (xa_air_opt_lv_dv(nth(2, x), cx, c, 0) == eb)
         };
@@ -2186,23 +2184,38 @@ pub fn xa_air_opt_lv_ms_plan(gs: Val, ety: Val, u: i64, mode: Val, cx: Val, c: i
     }
 }
 
-/// Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-pub fn xa_air_opt_lv_slp_chk(chks: Val, pb: Val, m: Val) -> Val {
+/// Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+pub fn xa_air_opt_lv_slp_idx_key(op: Val, pb: Val, fx: Val) -> Val {
+    let da = if (xa_air_opt_loop_def_op(op, fx) == "l.val.bits") {
+        xa_air_opt_loop_def_args(op, fx)
+    } else {
+        None
+    };
+    let v = (if (pairp(da) && tail(da).is_none()) { xa_air_opt_lv_u_res(head(da), pb, 0) } else { None });
+    if (al_truthy(&(xa_air_opt_licm_var_p(v))) && al_truthy(&(xa_air_opt_bw_nonptr_p(nth(1, v), fx)))) {
+        concat("vb:", nth(1, v))
+    } else {
+        op.to_string()
+    }
+}
+
+/// Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+pub fn xa_air_opt_lv_slp_chk(chks: Val, pb: Val, fx: Val, m: Val) -> Val {
     if chks.is_none() {
         m
     } else if al_eq(head(head(chks)), sym("b")) {
-        xa_air_opt_lv_slp_chk(tail(chks), pb, map_put(m, (xa_air_opt_lv_u_res(nth(1, head(chks)), pb, 0)).to_string(), true))
+        xa_air_opt_lv_slp_chk(tail(chks), pb, fx, map_put(m, xa_air_opt_lv_slp_idx_key(xa_air_opt_lv_u_res(nth(1, head(chks)), pb, 0), pb, fx), true))
     } else {
-        xa_air_opt_lv_slp_chk(tail(chks), pb, m)
+        xa_air_opt_lv_slp_chk(tail(chks), pb, fx, m)
     }
 }
 
 /// True when the index of every store entry of `es` is a checked index of `chk`.
-pub fn xa_air_opt_lv_slp_st_chk_p(es: Val, chk: Val) -> Val {
+pub fn xa_air_opt_lv_slp_st_chk_p(es: Val, chk: Val, pb: Val, fx: Val) -> Val {
     if es.is_none() {
         true
-    } else if chk.contains_key((nth(9, head(es))).to_string()) {
-        xa_air_opt_lv_slp_st_chk_p(tail(es), chk)
+    } else if chk.contains_key(xa_air_opt_lv_slp_idx_key(nth(9, head(es)), pb, fx)) {
+        xa_air_opt_lv_slp_st_chk_p(tail(es), chk, pb, fx)
     } else {
         None
     }
@@ -2226,7 +2239,7 @@ pub fn xa_air_opt_lv_slp_part(es: Val, keys: Val, m: Val) -> Val {
         xa_air_opt_lv_slp_part_out(keys, m, None)
     } else {
         let e = head(es);
-        let k = (vec![nth(2, e), nth(3, e), nth(4, e), nth(6, e), nth(7, e)]).to_string();
+        let k = (vec![nth(2, e), nth(3, e), nth(4, e), nth(6, e)]).to_string();
         xa_air_opt_lv_slp_part(tail(es), (if m.contains_key(k) { keys } else { cons(k, keys) }), map_put(m, k, cons(e, m.get(k))))
     }
 }
@@ -2280,9 +2293,9 @@ pub fn xa_air_opt_lv_slp_gbuild(ps: Val, cx: Val, ety: Val, lds: Val, acc: Val) 
 /// bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 pub fn xa_air_opt_lv_slp_plan(ws: Val, cx: Val) -> Val {
     let es = xa_air_opt_lv_slp_ents(reverse(ws[4]), cx, None);
-    let chk = xa_air_opt_lv_slp_chk(ws[5], ws[1], HashMap::new());
+    let chk = xa_air_opt_lv_slp_chk(ws[5], ws[1], cx[1], HashMap::new());
     let ety = (if pairp(es) { nth(2, head(es)) } else { "" });
-    let ps = if (pairp(es) && al_truthy(&(xa_air_opt_lv_slp_st_chk_p(es, chk)))) {
+    let ps = if (pairp(es) && al_truthy(&(xa_air_opt_lv_slp_st_chk_p(es, chk, ws[1], cx[1])))) {
         xa_air_opt_lv_slp_part(es, None, HashMap::new())
     } else {
         None

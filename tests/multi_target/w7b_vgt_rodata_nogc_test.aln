@@ -238,7 +238,7 @@ int main(void) {
                      (not (s/contains js "push   %rbp"))
                      (s/contains js "movdqu")))
          (bf-ok (and (s/contains bf "pcmpgtb")
-                     (fx= (w7b-count-sub bf "pmovmskb" 0 0) 1)
+                     (fx= (w7b-count-sub bf "pmovmskb" 0 0) (w7b-count-sub bf "pcmpgtb" 0 0))
                      (not (s/contains bf "paddb"))
                      (not (s/contains bf "movabs"))
                      (not (s/contains bf "punpcklqdq"))

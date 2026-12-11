@@ -547,7 +547,7 @@ fun xaireParseFact(form: Any?): XaaeParseRes {
             when {
                 (hd == "kind" && n == 2L) -> {
                     val k = xaireIdentStr(nth(1L, form))
-                    if (stringp(k) && xaireKindInfo(k) != null) {
+                    if (stringp(k) && (k == "list" || xaireKindInfo(k) != null)) {
                         return xaireOk(listOf("kind", k))
                     } else {
                         return xaireErr("invalid kind in fact")
@@ -576,6 +576,22 @@ fun xaireParseFact(form: Any?): XaaeParseRes {
                         return xaireOk(listOf("len-of", vn))
                     } else {
                         return xaireErr("invalid len-of in fact")
+                    }
+                }
+                (hd == "len-is" && n == 2L) -> {
+                    val k = nth(1L, form)
+                    if (numberp(k) && !f64p(k) && k >= 0L && k <= 1048576L) {
+                        return xaireOk(listOf("len-is", k))
+                    } else {
+                        return xaireErr("invalid len-is in fact")
+                    }
+                }
+                (hd == "len-class" && n == 2L) -> {
+                    val c = xaireIdentStr(nth(1L, form))
+                    if (stringp(c) && c.size > 0L) {
+                        return xaireOk(listOf("len-class", c))
+                    } else {
+                        return xaireErr("invalid len-class in fact")
                     }
                 }
                 (hd == "len-lin" && n >= 2L) -> {

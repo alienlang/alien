@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1412,16 +1412,21 @@ def xav_t2_step_call_tok(arch: str, tgt, lbl_to_air, idx: int, tmap):
                 return map_put(map_put(map_put(t1c, ck, "?"), "f:0", itok), "g:0", itok)
     else:
         is_air = al_bool((tgt in lbl_to_air))
+        t1a = (
+            map_put(t1, "hclean", "1")
+            if ((not al_truthy(is_air)) and al_equal(tgt, "rt_w1d_vec_writable") and ("hclean" in tmap))
+            else t1
+        )
         cname = (lbl_to_air.get(tgt) if al_truthy(is_air) else tgt)
         ck = (("cc:" if al_truthy(is_air) else "rcc:") + cname)
         pfx = ("call:" if al_truthy(is_air) else "rtcall:")
-        k = (t1.get(ck) if (ck in t1) else 0)
+        k = (t1a.get(ck) if (ck in t1a) else 0)
         if al_truthy(fixnump(k)):
             ctok = (pfx + cname + "#" + str(k))
-            return map_put(map_put(map_put(t1, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
+            return map_put(map_put(map_put(t1a, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
         else:
             itok = ("inst:" + str(idx))
-            return map_put(map_put(map_put(t1, ck, "?"), "f:0", itok), "g:0", itok)
+            return map_put(map_put(map_put(t1a, ck, "?"), "f:0", itok), "g:0", itok)
 
 # Decode ARM64 8-bit VFP `fmov` immediate `imm8` into its exact 64-bit IEEE-754 decimal bit string.
 # local
@@ -1493,7 +1498,54 @@ def xav_t2_air_blk_pnames(ps, acc):
         p = head(ps)
         return xav_t2_air_blk_pnames(tail(ps), cons((xav_air_id(head(p)) if pairp(p) else ""), acc))
 
-# Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+# Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+# local
+def xav_t2_air_arm_tgt(arm) -> str:
+    return xav_air_id((head(arm) if pairp(arm) else arm))
+
+# Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+# local
+def xav_t2_air_add_arm(arm, jmap):
+    tgt = xav_t2_air_arm_tgt(arm)
+    if (al_len(tgt) > 0):
+        return map_put(jmap, tgt, cons((tail(arm) if pairp(arm) else None), al_map_get_or(jmap, tgt, None)))
+    else:
+        return jmap
+
+# Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+# local
+def xav_t2_air_add_sw_arms(cases, jmap):
+    if (not pairp(cases)):
+        return jmap
+    else:
+        c = head(cases)
+        return xav_t2_air_add_sw_arms(tail(cases), (xav_t2_air_add_arm(nth(1, c), jmap) if (pairp(c) and (xav_list_len(c) >= 2)) else jmap))
+
+# Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+# local
+def xav_t2_air_add_term_jumps(term, jmap):
+    if (not pairp(term)):
+        return jmap
+    else:
+        op = xav_air_id(head(term))
+        n = xav_list_len(term)
+        if (al_equal(op, "jump") and (n >= 2)):
+            if pairp(nth(1, term)):
+                return xav_t2_air_add_arm(nth(1, term), jmap)
+            else:
+                tgt = xav_air_id(nth(1, term))
+                if (al_len(tgt) > 0):
+                    return map_put(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, None)))
+                else:
+                    return jmap
+        elif (al_equal(op, "br") and (n >= 4)):
+            return xav_t2_air_add_arm(nth(3, term), xav_t2_air_add_arm(nth(2, term), jmap))
+        elif (al_equal(op, "switch") and (n >= 3)):
+            return xav_t2_air_add_sw_arms(tail(tail(tail(term))), xav_t2_air_add_arm(nth(2, term), jmap))
+        else:
+            return jmap
+
+# Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 # local
 def xav_t2_air_collect_jumps(blks, bparams, jmap):
     if (not pairp(blks)):
@@ -1513,14 +1565,7 @@ def xav_t2_air_collect_jumps(blks, bparams, jmap):
                 else b0
             )
             term = (head(reverse(body)) if pairp(body) else None)
-            jm1 = (
-                (
-                    lambda tgt:
-                        map_put(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, None)))
-                )(xav_air_id(nth(1, term)))
-                if (pairp(term) and al_equal(xav_air_id(head(term)), "jump") and (xav_list_len(term) >= 3))
-                else jmap
-            )
+            jm1 = xav_t2_air_add_term_jumps(term, jmap)
             return xav_t2_air_collect_jumps(tail(blks), bp1, jm1)
 
 # Return the unanimous expected token for block parameter index `k` across all incoming `(jump ...)` arg lists, or nil.
@@ -1573,11 +1618,11 @@ def xav_t2_air_term_succs(term):
         op = xav_air_id(head(term))
         n = xav_list_len(term)
         if (al_equal(op, "jump") and (n >= 2)):
-            return [xav_air_id(nth(1, term))]
+            return [xav_t2_air_arm_tgt(nth(1, term))]
         elif (al_equal(op, "br") and (n >= 4)):
-            return [xav_air_id(nth(2, term)), xav_air_id(nth(3, term))]
+            return [xav_t2_air_arm_tgt(nth(2, term)), xav_t2_air_arm_tgt(nth(3, term))]
         elif (al_equal(op, "switch") and (n >= 3)):
-            return xav_t2_air_switch_succs(tail(tail(tail(term))), [xav_air_id(nth(2, term))])
+            return xav_t2_air_switch_succs(tail(tail(tail(term))), [xav_t2_air_arm_tgt(nth(2, term))])
         else:
             return None
 
@@ -1588,7 +1633,7 @@ def xav_t2_air_switch_succs(cases, acc):
         return acc
     else:
         c = head(cases)
-        return xav_t2_air_switch_succs(tail(cases), (cons(xav_air_id(nth(1, c)), acc) if (pairp(c) and (xav_list_len(c) >= 2)) else acc))
+        return xav_t2_air_switch_succs(tail(cases), (cons(xav_t2_air_arm_tgt(nth(1, c)), acc) if (pairp(c) and (xav_list_len(c) >= 2)) else acc))
 
 # True when any statement in AIR-L block body `forms` may write mutable heap memory.
 # local
@@ -1881,7 +1926,8 @@ def xav_t2_air_heap_write_p(op: str, rhs) -> bool:
         al_equal(op, "call.ind")):
         return True
     elif (al_equal(op, "call.rt") and pairp(rhs) and (xav_list_len(rhs) >= 2)):
-        return al_bool((not al_equal(xav_t2_air_call_name(nth(1, rhs)), "rt_f64_unbox")))
+        cn = xav_t2_air_call_name(nth(1, rhs))
+        return al_bool((not (al_equal(cn, "rt_f64_unbox") or al_equal(cn, "rt_w1d_vec_writable"))))
     else:
         return None
 

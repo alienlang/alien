@@ -214,7 +214,7 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                 "impl",
                 ["static", ["ret"]],
                 [
-                    "x86-64",
+                    "x86-64-linux",
                     [
                         "let*",
                         [
@@ -286,6 +286,86 @@ private func xaAirRtPalCoreOpenFlags() -> Any? {
                             ["i64->ptr", ["sym-addr", "rt_has_fsgsbase"]],
                             0,
                             ["if", ["!=", ["and", "hw2", 2], 0], 1, 0]
+                        ],
+                        [
+                            "if",
+                            ["!=", "no_sse", 0],
+                            ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 2],
+                            ["if", ["!=", "no_avx", 0], ["store", "i64", ["i64->ptr", ["sym-addr", "rt_has_sse42"]], 0, 8]]
+                        ],
+                        [
+                            "if",
+                            ["and", ["==", "no_avx", 0], ["==", "no_fma", 0]],
+                            ["call-void", "rt_x64_detect_avx2_fma"]
+                        ],
+                        ["ret"]
+                    ]
+                ],
+                [
+                    "x86-64-linux-android",
+                    [
+                        "let*",
+                        [
+                            [
+                                "p_no_avx",
+                                "i64",
+                                ["call-ext-raw", "getenv", 0, ["+", ["val->i64", ["data", "rt_d_pal_no_avx2"]], 14]]
+                            ],
+                            [
+                                "p_no_fma",
+                                "i64",
+                                ["call-ext-raw", "getenv", 0, ["+", ["val->i64", ["data", "rt_d_pal_no_fma3"]], 14]]
+                            ],
+                            [
+                                "p_no_sse",
+                                "i64",
+                                ["call-ext-raw", "getenv", 0, ["+", ["val->i64", ["data", "rt_d_pal_no_sse42"]], 14]]
+                            ],
+                            [
+                                "no_avx",
+                                "i64",
+                                [
+                                    "if",
+                                    [
+                                        "and",
+                                        ["!=", "p_no_avx", 0],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_avx"], 0]], 49],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_avx"], 1]], 0]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [
+                                "no_fma",
+                                "i64",
+                                [
+                                    "if",
+                                    [
+                                        "and",
+                                        ["!=", "p_no_fma", 0],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_fma"], 0]], 49],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_fma"], 1]], 0]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [
+                                "no_sse",
+                                "i64",
+                                [
+                                    "if",
+                                    [
+                                        "and",
+                                        ["!=", "p_no_sse", 0],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_sse"], 0]], 49],
+                                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", "p_no_sse"], 1]], 0]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
                         ],
                         [
                             "if",

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1317,9 +1317,9 @@ fn xa_be_wasm_nl_layer(fns: Val, nogc: Val, ok_callees: Val) -> Val {
 /// Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 /// (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 pub fn xa_be_wasm_nat_leaf_set(fns: Val, nogc: Val) -> Val {
-    let l0 = xa_be_wasm_nl_layer(fns, nogc, HashMap::new());
-    let l1 = xa_be_wasm_nl_layer(fns, nogc, l0);
-    xa_be_wasm_nl_layer(fns, nogc, l1)
+    let __th_1 = xa_be_wasm_nl_layer(fns, nogc, HashMap::new());
+    let __th_2 = xa_be_wasm_nl_layer(fns, nogc, __th_1);
+    xa_be_wasm_nl_layer(fns, nogc, __th_2)
 }
 
 /// Scan instructions of one block (see xa-be-wasm-scan-fn).
@@ -2987,6 +2987,28 @@ pub fn xa_be_wasm_shake_compact(fs: Val, nimp: Val, roots: Val, all_nms: Val) ->
         let ordered = xa_append_fast(hot, cold);
         let remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
         cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
+    }
+}
+
+/// Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+pub fn xa_be_wasm_shake_compact_dbg(fs: Val, nimp: Val, roots: Val, all_nms: Val) -> Val {
+    let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
+    let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
+    if (al_wrap((nimp + seen.len())) <= 128) {
+        let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
+        let kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None);
+        vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+    } else {
+        let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
+        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
+        let sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None);
+        let hot = head(sp);
+        let nm_m = xa_be_wasm_nm_map(all_nms, 0, HashMap::new());
+        let cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None));
+        let ordered = xa_append_fast(hot, cold);
+        let remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
+        let kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, None, None, None);
+        vec![nth(0, kr), remap, nth(1, kr), nth(2, kr)]
     }
 }
 

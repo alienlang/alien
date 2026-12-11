@@ -490,7 +490,7 @@
                   (call-void "rt_spin_unlock" init_lk)
                   (sys-void close fd)
                   (ret (nil))))
-              (call "rt_acr_madvise" tbl 67108864 15)
+              (impl (linux-kernel (call "rt_acr_madvise" tbl 67108864 15)) (portable (progn)))
               ;; Register Linux PRIVATE_EXPEDITED membarrier once before publishing tbl so every thread that
               ;; observes tbl via load-acq also observes the immutable per-worker hazard-pin table.
               (impl
