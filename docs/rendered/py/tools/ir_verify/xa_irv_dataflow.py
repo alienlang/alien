@@ -2506,6 +2506,11 @@ def xav_fx_guard_slot_scan(imap: XaiInstVec, s: int, j: int, tr: int):
                 return off
             else:
                 return None
+        elif (al_num_eq(op, 1) and
+            al_num_eq(nth(1, ins), tr) and
+            numberp(nth(2, ins)) and
+            (not al_num_eq(nth(2, ins), 5))):
+            return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins))
         elif al_truthy(xav_fx_slot_skip_p(ins, tr)):
             return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr)
         else:
@@ -2549,7 +2554,18 @@ def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
             if ((tr < 0) or al_num_eq(tr, 5) or (not al_num_eq((kill_m & xav_bitm(tr)), 0))):
                 return None
             else:
-                return xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+                prev = al_at(imap, al_wrap((k - 1)))
+                if (al_num_eq(head(prev), 25) and al_num_eq(nth(1, prev), tr) and (al_wrap((k - 2)) >= s)):
+                    r2 = nth(2, prev)
+                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr)
+                    if (not (s1 is None)):
+                        return s1
+                    elif (numberp(r2) and (not al_num_eq(r2, 5))):
+                        return xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2)
+                    else:
+                        return None
+                else:
+                    return xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
 
 # Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 # `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).

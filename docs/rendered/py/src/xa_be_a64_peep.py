@@ -689,6 +689,7 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
             (nth(1, ins) < 31) and
             (nth(2, ins) < 31) and
             (not al_num_eq(nth(1, ins), 29)) and
+            (not al_num_eq(nth(1, ins), 9)) and
             (not al_num_eq(nth(1, ins), nth(2, ins))) and
             al_truthy((
                 lambda fmo:
@@ -4218,7 +4219,7 @@ def xa_be_a64_ev_defs_loop(hr, hs, v, afn, bound, acc, bind, claimed, pass_):
             None
             if ((d0 is None) or
                 al_truthy(xa_be_a64_ev_call_op_p(op)) or
-                (not (src is None)) or
+                (not (xa_be_a64_ev_copy_src(ins) is None)) or
                 al_num_eq(pass_, 1))
             else (lambda x: (None if (x is None) else x))((al_at(bind, 11)).get(cons(al_at(o, 0), al_at(o, 1))))
         )
@@ -4261,7 +4262,9 @@ def xa_be_a64_ev_dup_anchors(v, own, afn, j, n, m):
             ins = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1))
             ds = (
                 None
-                if ((ins is None) or al_truthy(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1))))
+                if ((ins is None) or
+                    al_truthy(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1))) or
+                    (not (xa_be_a64_ev_copy_src(ins) is None)))
                 else xa_air_inst_dsts(ins)
             )
             ja = (xa_be_a64_ev_last_nonaddr(v, j, e) if pairp(ds) else -1)

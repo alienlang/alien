@@ -1615,58 +1615,82 @@
 (def- xav-a64-gc-last-elem (xs) -> any
   (cond ((not (pairp xs)) nil) ((null (cdr xs)) (car xs)) (t (xav-a64-gc-last-elem (cdr xs)))))
 
-;; True when every `ret` in `blks` returns a single proven-fixnum in `fvars` and every `tailcall` stays in `cand`.
-(def- xav-a64-gc-fn-rets-fix-blks-p (blks (fvars xai-str-set) (cand xai-str-set)) -> bool
-  (if (not (pairp blks))
-    t
+;; Return `t` when every parameter/return type in AIR-L return-type list `rtys` is `"val"` (so return index == GPR `x0..x7`).
+(def- xav-a64-gc-all-val-rtys-p (rtys) -> bool
+  (cond
+    ((not (pairp rtys)) t)
+    ((equal (xav-air-id (car rtys)) "val") (xav-a64-gc-all-val-rtys-p (cdr rtys)))
+    (t nil)))
+
+;; Compute 8-bit proven-fixnum bitmask (`x0..x7`) of `ret`/`ret.u` operands `args` given proven-fixnum SSA set `fvars`.
+(def- xav-a64-gc-ret-args-fix-mask (args (i i64) (fvars xai-str-set) (acc i64)) -> i64
+  (if (or (not (pairp args)) (fx>= i 8))
+    acc
+    (let* ((arg (car args))
+           (is-fx (or (and (pairp arg) (equal (xav-air-id (car arg)) "i"))
+                      (let ((vn (xav-air-id arg))) (and (stringp vn) (has fvars vn))))))
+      (xav-a64-gc-ret-args-fix-mask (cdr args) (fx+ i 1) fvars (if is-fx (fxor acc (xav-bit i)) acc)))))
+
+;; Intersect 8-bit proven-fixnum return bitmask (`x0..x7`) across every `ret`/`tailcall` terminator in `blks`.
+(def- xav-a64-gc-fn-rets-fix-mask (blks (fvars xai-str-set) (cand xai-str-int-map) (acc i64)) -> i64
+  (if (or (not (pairp blks)) (fx= acc 0))
+    acc
     (let ((b (car blks)))
       (if (not (and (pairp b) (equal (xav-air-id (car b)) "block") (fx>= (xav-list-len b) 4)))
-        (xav-a64-gc-fn-rets-fix-blks-p (cdr blks) fvars cand)
+        (xav-a64-gc-fn-rets-fix-mask (cdr blks) fvars cand acc)
         (let* ((tm (xav-a64-gc-last-elem (cdr (cdr (cdr b)))))
                (top (if (pairp tm) (xav-air-id (car tm)) "")))
           (cond
             ((or (equal top "ret") (equal top "ret.u"))
-             (if (and (fx= (xav-list-len tm) 2)
-                      (let ((arg (nth 1 tm)))
-                        (or (and (pairp arg) (equal (xav-air-id (car arg)) "i"))
-                            (let ((vn (xav-air-id arg))) (and (stringp vn) (has fvars vn))))))
-               (xav-a64-gc-fn-rets-fix-blks-p (cdr blks) fvars cand)
-               nil))
+             (xav-a64-gc-fn-rets-fix-mask (cdr blks) fvars cand
+               (fxand acc (xav-a64-gc-ret-args-fix-mask (cdr tm) 0 fvars 0))))
             ((or (equal top "tailcall") (equal top "tailcall.u"))
              (let ((tc (if (and (pairp (cdr tm)) (pairp (nth 1 tm)) (equal (xav-air-id (car (nth 1 tm))) "sym"))
                          (xav-air-id (nth 1 (nth 1 tm))) "")))
-               (if (has cand tc) (xav-a64-gc-fn-rets-fix-blks-p (cdr blks) fvars cand) nil)))
-            ((or (equal top "tailcall.rt") (equal top "tailcall.clo")) nil)
-            (t (xav-a64-gc-fn-rets-fix-blks-p (cdr blks) fvars cand))))))))
+               (xav-a64-gc-fn-rets-fix-mask (cdr blks) fvars cand (fxand acc (get-or cand tc 0)))))
+            ((or (equal top "tailcall.rt") (equal top "tailcall.clo")) 0)
+            (t (xav-a64-gc-fn-rets-fix-mask (cdr blks) fvars cand acc))))))))
 
-;; Collect all AIR-L function names in `afns` as the initial optimistic set for greatest-fixpoint fixnum-return proof.
-(def- xav-a64-gc-air-fn-names (afns (acc xai-str-set)) -> xai-str-set
+;; Collect all AIR-L functions with `val` or all-`val` MV return signature mapped to initial optimistic mask `255` for GFP.
+(def- xav-a64-gc-air-fn-masks (afns (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp afns))
     acc
-    (let* ((f (car afns)) (fnm (if (and (pairp f) (pairp (cdr f))) (xav-air-id (nth 1 f)) nil)))
-      (xav-a64-gc-air-fn-names (cdr afns) (if (stringp fnm) (put acc fnm t) acc)))))
+    (let* ((f (car afns))
+           (fnm (if (and (pairp f) (fx>= (xav-list-len f) 6)) (xav-air-id (nth 1 f)) nil))
+           (rtys (if (and (pairp f) (fx>= (xav-list-len f) 6)) (nth 4 f) nil))
+           (ok (or (equal (xav-air-id rtys) "val")
+                   (and (pairp rtys) (xav-a64-gc-all-val-rtys-p rtys)))))
+      (xav-a64-gc-air-fn-masks (cdr afns) (if (and (stringp fnm) ok) (put acc fnm 255) acc)))))
 
-;; One greatest-fixpoint pruning pass over `afns`, dropping any function whose `ret`/`tailcall` escapes `cand`.
-(def- xav-a64-gc-gfp-fixret-pass (afns (cand xai-str-set) (acc xai-str-set)) -> xai-str-set
+;; One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
+(def- xav-a64-gc-gfp-fixret-pass (afns (cand xai-str-int-map) (acc xai-str-int-map) (chg bool)) -> (values xai-str-int-map bool)
   (if (not (pairp afns))
-    acc
+    (values acc chg)
     (let ((f (car afns)))
       (if (and (pairp f) (fx>= (xav-list-len f) 5))
         (let* ((fnm (xav-air-id (nth 1 f)))
-               (blks (cdr (cdr (cdr (cdr f))))))
-          (if (and (stringp fnm) (has cand fnm))
-            (let ((fvars (xav-a64-gc-fn-fix-vars-blks blks (xav-a64-gc-fn-fix-vars-params (nth 2 f) (map)))))
+               (old (if (stringp fnm) (get-or cand fnm 0) 0)))
+          (if (fx> old 0)
+            (let* ((blks (cdr (cdr (cdr (cdr f)))))
+                   (fvars (xav-a64-gc-fn-fix-vars-blks blks (xav-a64-gc-fn-fix-vars-params (nth 2 f) (map))))
+                   (nm (fxand old (xav-a64-gc-fn-rets-fix-mask blks fvars cand old))))
               (xav-a64-gc-gfp-fixret-pass (cdr afns) cand
-                (if (xav-a64-gc-fn-rets-fix-blks-p blks fvars cand) (put acc fnm t) acc)))
-            (xav-a64-gc-gfp-fixret-pass (cdr afns) cand acc)))
-        (xav-a64-gc-gfp-fixret-pass (cdr afns) cand acc)))))
+                (if (fx> nm 0) (put acc fnm nm) acc) (or chg (not (fx= nm old)))))
+            (xav-a64-gc-gfp-fixret-pass (cdr afns) cand acc chg)))
+        (xav-a64-gc-gfp-fixret-pass (cdr afns) cand acc chg)))))
 
-;; Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles like scan16 -> scan4 -> scan-scalar -> scan16).
-(def- xav-a64-gc-gfp-fixret-loop (afns (cand xai-str-set) (rem i64)) -> xai-str-set
+;; Iterate greatest-fixpoint pruning to convergence (closing mutual tailcall cycles across single & multi-value returns).
+(def- xav-a64-gc-gfp-fixret-loop (afns (cand xai-str-int-map) (rem i64)) -> xai-str-int-map
   (if (or (fx<= rem 0) (fx= (map-len cand) 0))
     (if (fx<= rem 0) (map) cand)
-    (let ((nxt (xav-a64-gc-gfp-fixret-pass afns cand (map))))
-      (if (fx= (map-len nxt) (map-len cand)) nxt (xav-a64-gc-gfp-fixret-loop afns nxt (fx- rem 1))))))
+    (bind (nxt chg) (xav-a64-gc-gfp-fixret-pass afns cand (map) nil)
+      (if (not chg) nxt (xav-a64-gc-gfp-fixret-loop afns nxt (fx- rem 1))))))
+
+;; Merge verified `(facts fix)` direct call targets (bit 0 = `x0`) into 8-bit fixnum return mask map `acc`.
+(def- xav-a64-gc-merge-fixcalls ((ks list) (acc xai-str-int-map)) -> xai-str-int-map
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xav-a64-gc-merge-fixcalls (cdr ks) (put acc k (fxor (get-or acc k 0) 1))))))
 
 ;; Collect verified `(facts fix)` direct call targets across `afns`.
 (def- xav-a64-gc-scan-fixcalls-fns (afns (acc xai-str-set)) -> xai-str-set
@@ -1678,25 +1702,28 @@
           (xav-a64-gc-scan-fixcalls-blks (cdr (cdr (cdr (cdr f)))) acc)
           acc)))))
 
-;; Map verified AIR-L fixnum-returning function names in `air-fix` onto MIR labels of `fents`.
-(def- xav-a64-gc-map-fixret-mir ((fents list) (air-fix xai-str-set) (acc xai-str-set)) -> xai-str-set
+;; Map verified AIR-L 8-bit fixnum-return masks in `air-fix` onto MIR labels of `fents`.
+(def- xav-a64-gc-map-fixret-mir ((fents list) (air-fix xai-str-int-map) (acc xai-str-int-map)) -> xai-str-int-map
   (if (null fents)
     acc
     (let* ((fe (car fents))
            (mnm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
            (ev (if (and (pairp fe) (fx>= (xav-list-len fe) 7)) (nth 6 fe) nil))
            (anm (if (and (pairp ev) (eq (car ev) 'ev)) (xav-t2-find-air-fn-tag ev) nil))
-           (hit (or (and (stringp anm) (has air-fix anm)) (and (stringp mnm) (has air-fix mnm)))))
-      (xav-a64-gc-map-fixret-mir (cdr fents) air-fix (if (and hit (stringp mnm)) (put acc mnm t) acc)))))
+           (m (cond ((and (stringp anm) (has air-fix anm)) (get air-fix anm))
+                    ((and (stringp mnm) (has air-fix mnm)) (get air-fix mnm))
+                    (t 0))))
+      (xav-a64-gc-map-fixret-mir (cdr fents) air-fix (if (and (fx> m 0) (stringp mnm)) (put acc mnm m) acc)))))
 
-;; Build set of MIR labels in `mir-fns` proven to return fixnums in verified AIR-L module `lmod`.
-(def- xav-a64-gc-local-fixret ((mir-fns list) lmod) -> xai-str-set
+;; Build map `mir-name -> 8-bit x0..x7 fixnum return mask` over `mir-fns` from verified AIR-L module `lmod`.
+(def- xav-a64-gc-local-fixret ((mir-fns list) lmod) -> xai-str-int-map
   (if (not (pairp lmod))
     (map)
     (let* ((afns (xav-t2-lmod-funcs lmod))
-           (c0 (xav-a64-gc-air-fn-names afns (map)))
-           (gfp (xav-a64-gc-gfp-fixret-loop afns c0 (fx+ (map-len c0) 2)))
-           (af (xav-a64-gc-scan-fixcalls-fns afns gfp)))
+           (c0 (xav-a64-gc-air-fn-masks afns (map)))
+           (gfp (xav-a64-gc-gfp-fixret-loop afns c0 (fx+ (fx* (map-len c0) 8) 4)))
+           (fcs (xav-a64-gc-scan-fixcalls-fns afns (map)))
+           (af (xav-a64-gc-merge-fixcalls (map-keys fcs) gfp)))
       (if (fx= (map-len af) 0) (map) (xav-a64-gc-map-fixret-mir mir-fns af (map))))))
 
 ;; Compute `(values gpr-pfix extra-pfix)` for `fent` from verified AIR-L module `lmod` (`0, 0` without AIR-L).
@@ -1953,7 +1980,7 @@
       (xav-str-starts-with-p tgt "rt_b_fx_")))
 
 ;; Compute post-call `xav-a64-gc-mk` state after checking R1/R4 at a `bl`/`blr` instruction `ins`.
-(def- xav-a64-gc-step-call ((ins list) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-set)
+(def- xav-a64-gc-step-call ((ins list) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map)
                             (fn-name str) (idx i64)) -> (values bool vec str)
   (let* ((op (car ins))
          (tgt (if (eq op 'bl) (xav-i1 ins) nil))
@@ -1990,7 +2017,10 @@
               (rr1 (xav-a64-gc-bset rr0 0 (or is-alloc is-f64 is-unbox)))
               (nfx1 (fxand (at st 5) (fxxor 262143 -1)))
               (pfix0 (fxand (at st 14) (fxxor 262143 -1)))
-              (pfix1 (if (and (stringp tgt) (or (xav-a64-gc-rt-fix-ret-p tgt) (has lf tgt))) (fxor pfix0 1) pfix0))
+              (fmask (if (stringp tgt)
+                       (fxor (if (xav-a64-gc-rt-fix-ret-p tgt) 1 0) (fxand (get-or lf tgt 0) 255))
+                       0))
+              (pfix1 (fxor pfix0 fmask))
               (am1 (if is-gc (if is-alloc (fxor (xav-bit 27) 1) (xav-bit 27)) (fxand (at st 6) (fxxor 262143 -1)))))
          (values t (xav-a64-gc-mk (at st 0) fr (at st 2) hn rr1 nfx1 am1 0 sl (map) cd csl 0 -2 pfix1 (map)) ""))))))
 
@@ -2020,8 +2050,9 @@
        (values nil st (cat fn-name "@" (str idx) ": R3/R4 violation: non-64-bit/FP write corrupts GC frame header [x29-8]")))
       ((or is-q is-fp is-narrow unaligned)
        (let* ((sl1 (xav-a64-gc-set-span (xav-align-down-8 lo) hi (if (and (not unaligned) vn-ok) 1 2) sl))
-              (csl1 (xav-a64-gc-inval-cs (map-keys csl) csl lo hi)))
-         (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) hn rr (at st 5) (at st 6) (at st 7) sl1 cs cd csl1 (at st 12) (at st 13) (at st 14) (at st 15)) "")))
+              (csl1 (xav-a64-gc-inval-cs (map-keys csl) csl lo hi))
+              (om1 (xav-a64-gc-orrm-kill-stk (map-keys (at st 15)) (at st 15) lo hi)))
+         (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) hn rr (at st 5) (at st 6) (at st 7) sl1 cs cd csl1 (at st 12) (at st 13) (at st 14) om1) "")))
       ((eq op 'stp-off)
        (let* ((r0 (xav-i1 ins)) (r1 (xav-i2 ins)) (pf (at st 14))
               (k0 (cond ((xav-a64-gc-reg-pfix-p r0 pf) 3) ((xav-a64-gc-reg-tag-p r0 rr) 1) (t 2)))
@@ -2038,8 +2069,12 @@
                   (csl2 (if (and hdr-at1 (fx>= nhn 0)) csl1 (xav-a64-gc-rec-csroot r1 (fx+ lo 8) cd csl1)))
                   (sl0 (if (and hdr-at1 (fx> nhn 0)) (xav-a64-gc-init-slots -16 (fx* -8 (fx+ nhn 1)) sl) sl))
                   (sl1 (put sl0 lo k0))
-                  (sl2 (if (and hdr-at1 (fx>= nhn 0)) sl1 (put sl1 (fx+ lo 8) k1))))
-             (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) nhn rr (at st 5) (at st 6) (at st 7) sl2 cs cd csl2 (at st 12) (at st 13) (at st 14) (at st 15)) "")))))
+                  (sl2 (if (and hdr-at1 (fx>= nhn 0)) sl1 (put sl1 (fx+ lo 8) k1)))
+                  (om0 (xav-a64-gc-orrm-kill-stk (map-keys (at st 15)) (at st 15) lo hi))
+                  (om1 (if (and (fx>= r0 0) (fx< r0 31) (fx<= lo -16) (not (fx= r0 r1))) (put om0 (fx+ r0 512) lo) om0))
+                  (om2 (if (and (not (and hdr-at1 (fx>= nhn 0))) (fx>= r1 0) (fx< r1 31) (fx<= (fx+ lo 8) -16))
+                         (put om1 (fx+ r1 512) (fx+ lo 8)) om1)))
+             (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) nhn rr (at st 5) (at st 6) (at st 7) sl2 cs cd csl2 (at st 12) (at st 13) (at st 14) om2) "")))))
       (t
        (let* ((rs (xav-i1 ins)) (pf (at st 14))
               (ks (cond ((xav-a64-gc-reg-pfix-p rs pf) 3) ((xav-a64-gc-reg-tag-p rs rr) 1) (t 2)))
@@ -2053,20 +2088,34 @@
            (let* ((csl0 (xav-a64-gc-inval-cs (map-keys csl) csl lo hi))
                   (csl1 (if (and is-hdr (fx>= nhn 0)) csl0 (xav-a64-gc-rec-csroot rs lo cd csl0)))
                   (sl0 (if (and is-hdr (fx> nhn 0)) (xav-a64-gc-init-slots -16 (fx* -8 (fx+ nhn 1)) sl) sl))
-                  (sl1 (if (and is-hdr (fx>= nhn 0)) sl0 (put sl0 lo ks))))
-             (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) nhn rr (at st 5) (at st 6) (at st 7) sl1 cs cd csl1 (at st 12) (at st 13) (at st 14) (at st 15)) ""))))))))
+                  (sl1 (if (and is-hdr (fx>= nhn 0)) sl0 (put sl0 lo ks)))
+                  (om0 (xav-a64-gc-orrm-kill-stk (map-keys (at st 15)) (at st 15) lo hi))
+                  (om1 (if (and (not (and is-hdr (fx>= nhn 0))) (fx>= rs 0) (fx< rs 31) (fx<= lo -16)) (put om0 (fx+ rs 512) lo) om0)))
+             (values t (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) nhn rr (at st 5) (at st 6) (at st 7) sl1 cs cd csl1 (at st 12) (at st 13) (at st 14) om1) ""))))))))
 
-;; Drop any `orr-m` entry whose key is `rd` (or `rd + 64` for fp-derived offset) or whose input mask mentions `rd`.
+;; Drop any `orr-m` entry whose key is `rd` (or `rd + 64`/`rd + 256`/`rd + 512`) or whose input mask mentions `rd`.
 (def- xav-a64-gc-orrm-kill ((ks list) (om xai-int-int-map) (wm i64)) -> xai-int-int-map
   (if (null ks) om
     (let* ((k (car ks)) (v (get om k))
            (hit (cond
+                  ((and (fx>= k 512) (fx< k 543)) (not (fx= (fxand wm (xav-bit (fx- k 512))) 0)))
+                  ((and (fx>= k 256) (fx< k 287))
+                   (or (not (fx= (fxand wm (xav-bit (fx- k 256))) 0)) (not (fx= (fxand wm (xav-bit v)) 0))))
                   ((and (fx>= k 64) (fx< k 95)) (not (fx= (fxand wm (xav-bit (fx- k 64))) 0)))
                   ((and (fx>= k 0) (fx< k 31)) (or (not (fx= (fxand wm (xav-bit k)) 0)) (not (fx= (fxand wm v) 0))))
                   (t nil))))
       (xav-a64-gc-orrm-kill (cdr ks) (if hit (del om k) om) wm))))
 
+;; Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
+(def- xav-a64-gc-orrm-kill-stk ((ks list) (om xai-int-int-map) (lo i64) (hi i64)) -> xai-int-int-map
+  (if (null ks) om
+    (let* ((k (car ks)) (w (get om k))
+           (hit (and (fx>= k 512) (fx< k 543) (fx< w hi) (fx> (fx+ w 8) lo))))
+      (xav-a64-gc-orrm-kill-stk (cdr ks) (if hit (del om k) om) lo hi))))
+
 ;; Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
+;; When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
+;; if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
 (def- xav-a64-gc-upd-gpr ((st vec) (rd i64) (is-tag bool) (is-nfx bool) (is-pfix bool) (is-alloc bool) (cval any) (cfxm i64) (cinv i64)) -> vec
   (if (or (fx< rd 0) (fx>= rd 31))
     st
@@ -2076,13 +2125,44 @@
            (am (xav-a64-gc-bset (at st 6) rd is-alloc))
            (cs (if (fixnump cval) (put (at st 9) rd cval) (del (at st 9) rd)))
            (cd (if (and (fx>= rd 19) (fx<= rd 22)) (fxor (at st 10) (xav-bit (fx- rd 19))) (at st 10)))
-           (om (xav-a64-gc-orrm-kill (map-keys (at st 15)) (at st 15) (xav-bit rd))))
-      (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) (at st 3) rr nfx am (at st 7) (at st 8) cs cd (at st 11) cfxm cinv pfix om))))
+           (om (xav-a64-gc-orrm-kill (map-keys (at st 15)) (at st 15) (xav-bit rd)))
+           (keep-gpr-ci (and (fx= cfxm 0) (fx= cinv -2) (fx>= (at st 13) 0)
+                             (not (fx= rd (at st 13))) (fx= (fxand (at st 12) (xav-bit rd)) 0)))
+           (ncfxm (if keep-gpr-ci (at st 12) cfxm))
+           (ncinv (if keep-gpr-ci (at st 13) cinv)))
+      (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) (at st 3) rr nfx am (at st 7) (at st 8) cs cd (at st 11) ncfxm ncinv pfix om))))
 
 ;; Step arithmetic/bitwise/load GPR updates for AArch64 R1-R4 verification (companion of `xav-a64-gc-step-gpr`).
 (def- xav-a64-gc-step-gpr-alu ((ins list) (st0 vec)) -> vec
   (let ((op (car ins)) (rr (at st0 4)) (nfx (at st0 5)) (am (at st0 6)) (cs (at st0 9)) (pfix (at st0 14)) (om (at st0 15)))
     (cond
+      ((or (eq op 'and-r-lsl) (eq op 'and-r-lsr) (eq op 'and-r-asr))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (rm (xav-i3 ins)) (sh (xav-i4 ins)))
+         (if (not (and (fixnump rd) (fixnump rn) (fixnump rm) (fixnump sh))) st0
+           (let ((is-pf (or (xav-a64-gc-reg-pfix-p rn pfix)
+                            (and (eq op 'and-r-lsl) (or (fx>= sh 3) (xav-a64-gc-reg-pfix-p rm pfix))))))
+             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
+      ((or (eq op 'orr-r-lsl) (eq op 'eor-r-lsl) (eq op 'add-r-lsl) (eq op 'sub-r-lsl))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (rm (xav-i3 ins)) (sh (xav-i4 ins)))
+         (if (not (and (fixnump rd) (fixnump rn) (fixnump rm) (fixnump sh))) st0
+           (let ((is-pf (and (xav-a64-gc-reg-pfix-p rn pfix) (or (fx>= sh 3) (xav-a64-gc-reg-pfix-p rm pfix)))))
+             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
+      ((or (eq op 'bic-r) (eq op 'bic-r-lsl) (eq op 'bic-r-lsr) (eq op 'bic-r-asr))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)))
+         (if (not (and (fixnump rd) (fixnump rn))) st0
+           (let ((is-pf (xav-a64-gc-reg-pfix-p rn pfix)))
+             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
+      ((or (eq op 'madd) (eq op 'msub))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (rm (xav-i3 ins)) (ra (xav-i4 ins)))
+         (if (not (and (fixnump rd) (fixnump rn) (fixnump rm) (fixnump ra))) st0
+           (let ((is-pf (and (xav-a64-gc-reg-pfix-p ra pfix)
+                             (or (xav-a64-gc-reg-pfix-p rn pfix) (xav-a64-gc-reg-pfix-p rm pfix)))))
+             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
+      ((eq op 'lslv)
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)))
+         (if (not (and (fixnump rd) (fixnump rn))) st0
+           (let ((is-pf (xav-a64-gc-reg-pfix-p rn pfix)))
+             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
       ((eq op 'neg-r)
        (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)))
          (if (not (and (fixnump rd) (fixnump rn))) st0
@@ -2139,8 +2219,11 @@
                     (pf-p (or (and is-fp (fx< w 16) (fx= sk 3))
                               (and (fx= base 28) (fx>= off 512) (fx< off 928) (fx= (fxand off 7) 0)
                                    (let ((ek (fxshr (fx- off 512) 3)) (em (get-or om 128 0)))
-                                     (and (fx< ek 52) (not (fx= (fxand em (xav-bit ek)) 0))))))))
-               (xav-a64-gc-upd-gpr st0 rd tag-p nil pf-p nil nil 0 -2))))))
+                                     (and (fx< ek 52) (not (fx= (fxand em (xav-bit ek)) 0)))))))
+                    (s1 (xav-a64-gc-upd-gpr st0 rd tag-p nil pf-p nil nil 0 -2)))
+               (if (and is-fp (fx<= w -16) (fx= (fxand w 7) 0) (fx>= rd 0) (fx< rd 31))
+                 (put s1 15 (put (at s1 15) (fx+ rd 512) w))
+                 s1))))))
       ((eq op 'ldp-off)
        (let ((r0 (xav-i1 ins)) (r1 (xav-i2 ins)) (base (xav-i3 ins)) (imm (xav-i4 ins)))
          (if (not (and (fixnump r0) (fixnump r1) (fixnump base) (fixnump imm))) st0
@@ -2151,8 +2234,14 @@
                     (t0 (if is-fp (if (fx>= w0 16) t (or (fx= sk0 1) (fx= sk0 3))) t))
                     (t1 (if is-fp (if (fx>= w1 16) t (or (fx= sk1 1) (fx= sk1 3))) t))
                     (p0 (and is-fp (fx< w0 16) (fx= sk0 3)))
-                    (p1 (and is-fp (fx< w1 16) (fx= sk1 3))))
-               (xav-a64-gc-upd-gpr (xav-a64-gc-upd-gpr st0 r0 t0 nil p0 nil nil 0 -2) r1 t1 nil p1 nil nil 0 -2))))))
+                    (p1 (and is-fp (fx< w1 16) (fx= sk1 3)))
+                    (s1 (xav-a64-gc-upd-gpr (xav-a64-gc-upd-gpr st0 r0 t0 nil p0 nil nil 0 -2) r1 t1 nil p1 nil nil 0 -2))
+                    (om0 (at s1 15))
+                    (om1 (if (and is-fp (fx<= w0 -16) (fx= (fxand w0 7) 0) (fx>= r0 0) (fx< r0 31) (not (fx= r0 r1)))
+                           (put om0 (fx+ r0 512) w0) om0))
+                    (om2 (if (and is-fp (fx<= w1 -16) (fx= (fxand w1 7) 0) (fx>= r1 0) (fx< r1 31))
+                           (put om1 (fx+ r1 512) w1) om1)))
+               (put s1 15 om2))))))
       (t
        (let ((wm (fxand (xav-a64-gpr-write-mask ins) 1073741823)))
          (if (fx= wm 0)
@@ -2190,14 +2279,17 @@
            (let* ((keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0)))
                   (ncfxm (if keep-ci (at st0 12) 0))
                   (ncinv (if keep-ci (at st0 13) -2))
+                  (orig (if (and (fx>= rs 0) (fx< rs 31) (has om (fx+ rs 256))) (get om (fx+ rs 256)) rs))
                   (s1 (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-reg-tag-p rs rr) (xav-a64-gc-reg-nfx-p rs nfx)
                         (xav-a64-gc-reg-pfix-p rs pfix)
                         (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0)))
                         (cond ((fx= rs 31) 0) ((has cs rs) (get cs rs)) (t nil)) ncfxm ncinv)))
-             (if (and (at st0 1) (fx>= rd 0) (fx< rd 31))
-               (bind (is-fp boff) (xav-a64-gc-fp-base rs st0)
-                 (if is-fp (put s1 15 (put (at s1 15) (fx+ rd 64) boff)) s1))
-               s1)))))
+             (bind (is-fp boff) (if (and (at st0 1) (fx>= rd 0) (fx< rd 31)) (xav-a64-gc-fp-base rs st0) (values nil 0))
+               (cond
+                 (is-fp (put s1 15 (put (at s1 15) (fx+ rd 64) boff)))
+                 ((and (fx>= rd 0) (fx< rd 31) (fx>= orig 0) (fx< orig 31) (not (fx= rd orig)))
+                  (put s1 15 (put (at s1 15) (fx+ rd 256) orig)))
+                 (t s1)))))))
       ((eq op 'csel)
        (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
          (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
@@ -2223,9 +2315,10 @@
                   (fm (if (and is-t7 (fx>= rn 0) (fx< rn 31) (not (fx= rd rn))) (fxor (xav-bit rn) (get-or om rn 0)) 0)))
              (xav-a64-gc-upd-gpr st0 rd is-fx nil is-fx nil nil fm (if (not (fx= fm 0)) rd -2))))))
       ((eq op 'ubfm)
-       (let ((rd (xav-i1 ins)) (ir (xav-i3 ins)) (is (xav-i4 ins)))
-         (if (not (and (fixnump rd) (fixnump ir) (fixnump is))) st0
-           (let ((fxp (xav-a64-gc-ubfm-fix-p ir is)))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (ir (xav-i3 ins)) (is (xav-i4 ins)))
+         (if (not (and (fixnump rd) (fixnump rn) (fixnump ir) (fixnump is))) st0
+           (let ((fxp (or (xav-a64-gc-ubfm-fix-p ir is)
+                          (and (fx= ir (fx+ is 1)) (fx>= is 0) (fx<= is 62) (xav-a64-gc-reg-pfix-p rn pfix)))))
              (xav-a64-gc-upd-gpr st0 rd fxp nil fxp nil nil 0 -2)))))
       ((or (eq op 'add-i) (eq op 'sub-i) (eq op 'adds-i) (eq op 'subs-i)
            (eq op 'add-i12) (eq op 'sub-i12) (eq op 'adds-i12) (eq op 'subs-i12))
@@ -2241,17 +2334,22 @@
                   (is-fx (or is-pf (and (fx= imm 0) (xav-a64-gc-reg-tag-p rn rr))))
                   (s1 (xav-a64-gc-upd-gpr st0 rd (or is-tag-alloc is-fx)
                         (or is-tag-alloc (and (fx= imm 0) (xav-a64-gc-reg-nfx-p rn nfx)))
-                        is-pf is-alloc-bump nil 0 -2)))
-             (if (and (at st0 1) (fx>= rd 0) (fx< rd 31) (or (eq op 'add-i) (eq op 'sub-i) (eq op 'add-i12) (eq op 'sub-i12)))
-               (bind (is-fp boff) (xav-a64-gc-fp-base rn st0)
-                 (if is-fp
-                   (put s1 15 (put (at s1 15) (fx+ rd 64) (if (or (eq op 'sub-i) (eq op 'sub-i12)) (fx- boff imm) (fx+ boff imm))))
-                   s1))
-               s1)))))
+                        is-pf is-alloc-bump nil 0 -2))
+                  (is-fp-op (and (at st0 1) (fx>= rd 0) (fx< rd 31) (or (eq op 'add-i) (eq op 'sub-i) (eq op 'add-i12) (eq op 'sub-i12)))))
+             (bind (is-fp boff) (if is-fp-op (xav-a64-gc-fp-base rn st0) (values nil 0))
+               (cond
+                 (is-fp
+                  (put s1 15 (put (at s1 15) (fx+ rd 64) (if (or (eq op 'sub-i) (eq op 'sub-i12)) (fx- boff imm) (fx+ boff imm)))))
+                 ((and imm8 (not rn-am) (fx>= rd 0) (fx< rd 26) (fx>= rn 0) (fx< rn 26) (not (has om (fx+ rn 64))))
+                  (let ((orig (if (has om (fx+ rn 256)) (get om (fx+ rn 256)) rn)))
+                    (if (and (fx>= orig 0) (fx< orig 26) (not (fx= rd orig)))
+                      (put s1 15 (put (at s1 15) (fx+ rd 256) orig))
+                      s1)))
+                 (t s1)))))))
       (t (xav-a64-gc-step-gpr-alu ins st0)))))
 
 ;; Step one non-branch AArch64 instruction for R1-R4 GC-root value-kind tracking.
-(def- xav-a64-gc-step-inst ((ins list) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-set)
+(def- xav-a64-gc-step-inst ((ins list) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map)
                             (fn-name str) (idx i64)) -> (values bool vec str)
   (let* ((op (car ins)) (rr (at st 4)) (nfx (at st 5)) (am (at st 6)) (cs (at st 9)) (pf (at st 14)) (om (at st 15))
          (vn (fxand (at st 7) (fxxor (xav-a64-fp-dest-mask ins) -1)))
@@ -2308,7 +2406,7 @@
 
 ;; Step instructions `[i, lim)` of one basic block for R1-R4 GC-root verification.
 (def- xav-a64-gc-step-blk ((imap vec) (i i64) (lim i64) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set)
-                           (lf xai-str-set) (fn-name str)) -> (values bool vec str bool)
+                           (lf xai-str-int-map) (fn-name str)) -> (values bool vec str bool)
   (if (fx>= i lim)
     (values t st "" nil)
     (let* ((ins (at imap i)) (op (car ins))
@@ -2331,14 +2429,38 @@
       (xav-a64-gc-bset (at st 6) r nil) (at st 7) (at st 8) (put (at st 9) r 0)
       (at st 10) (at st 11) (at st 12) (at st 13) (xav-a64-gc-bset (at st 14) r t) (at st 15))))
 
-;; Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm` is proven fixnum: tagged, non-nfx, and pfix).
+;; Expand fixnum-proven bitmask `rm` across live exact register copies (`om[256+rd] == rs` implies `reg[rd] == reg[rs]`).
+(def- xav-a64-gc-expand-copies ((ks list) (om xai-int-int-map) (rm i64) (acc i64)) -> i64
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (if (and (fx>= k 256) (fx< k 287))
+        (let* ((rd (fx- k 256)) (rs (get om k))
+               (bd (xav-bit rd)) (bs (xav-bit rs))
+               (hit (or (not (fx= (fxand rm bd) 0)) (not (fx= (fxand rm bs) 0)))))
+          (xav-a64-gc-expand-copies (cdr ks) om rm (if hit (fxor acc (fxor bd bs)) acc)))
+        (xav-a64-gc-expand-copies (cdr ks) om rm acc)))))
+
+;; Upgrade tagged stack slots aliased to a newly proven-fixnum register (`om[512+r] == off`) to slot kind `3` (`pfix`).
+(def- xav-a64-gc-refine-fx-slots ((ks list) (om xai-int-int-map) (okm i64) (sl xai-int-int-map)) -> xai-int-int-map
+  (if (null ks) sl
+    (let ((k (car ks)))
+      (if (and (fx>= k 512) (fx< k 543) (not (fx= (fxand okm (xav-bit (fx- k 512))) 0)))
+        (let* ((w (get om k)) (sk (get-or sl w 2)))
+          (xav-a64-gc-refine-fx-slots (cdr ks) om okm (if (fx= sk 1) (put sl w 3) sl)))
+        (xav-a64-gc-refine-fx-slots (cdr ks) om okm sl)))))
+
+;; Refine `st` on a fixnum-guard edge (every GPR in bitmask `rm`, its live reg copies, and aliased tagged stack slots).
 (def- xav-a64-gc-refine-fx ((st vec) (rm i64)) -> vec
-  (let ((okm (fxand rm (fxxor (fxor (at st 6) 1006632960) -1))))
+  (let* ((om (at st 15))
+         (ks (map-keys om))
+         (rm1 (xav-a64-gc-expand-copies ks om rm rm))
+         (rm2 (xav-a64-gc-expand-copies ks om rm1 rm1))
+         (okm (fxand rm2 (fxxor (fxor (at st 6) 1040187392) -1))))
     (if (fx= okm 0) st
       (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) (at st 3)
         (fxand (at st 4) (fxxor okm -1)) (fxand (at st 5) (fxxor okm -1)) (at st 6)
-        (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) 0 -2
-        (fxor (at st 14) okm) (at st 15)))))
+        (at st 7) (xav-a64-gc-refine-fx-slots ks om okm (at st 8)) (at st 9) (at st 10) (at st 11) 0 -2
+        (fxor (at st 14) okm) om))))
 
 ;; Enqueue successor edge `(tgt-blk . edge-st)` into worklist `(wl . in-map)`.
 (def- xav-a64-gc-push ((bi i64) (st vec) (wl list) (in-m map)) -> (values list map)
@@ -2367,7 +2489,7 @@
 
 ;; Worklist CFG fixpoint for AArch64 GC-root value-kind R1-R4 verification on one function.
 (def- xav-a64-gc-wl ((wl list) (in-m map) (bmap vec) (imap vec) (l2b xai-str-int-map) (jtbls list)
-                     (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-set) (fn-name str) (steps i64) (lim i64))
+                     (meta-ngc i64) (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map) (fn-name str) (steps i64) (lim i64))
   -> (values bool str)
   (cond
     ((null wl) (values t "OK"))
@@ -2424,7 +2546,7 @@
                   (xav-a64-gc-wl w2 m2 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))))))))))
 
 ;; Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent`.
-(def- xav-a64-gc-verify-fn ((fent list) lmod cfg (sn xai-str-set) (ln xai-str-set) (lf xai-str-set)) -> (values bool str)
+(def- xav-a64-gc-verify-fn ((fent list) lmod cfg (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map)) -> (values bool str)
   (let* ((fn-name (nth 0 fent))
          (meta-ngc (nth 1 fent))
          (insts (nth 4 fent))
@@ -2444,7 +2566,7 @@
     (xav-a64-gc-verify-mod-loop mir-fns lmod cfgm strict-noalloc ln lf)))
 
 ;; Loop verifying every function in `fents` under `xav-a64-gc-verify-fn`.
-(def- xav-a64-gc-verify-mod-loop ((fents list) lmod (cfgm map) (sn xai-str-set) (ln xai-str-set) (lf xai-str-set)) -> (values bool str)
+(def- xav-a64-gc-verify-mod-loop ((fents list) lmod (cfgm map) (sn xai-str-set) (ln xai-str-set) (lf xai-str-int-map)) -> (values bool str)
   (if (null fents)
     (values t "OK")
     (let* ((fe (car fents)) (nm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "")))

@@ -1391,6 +1391,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_nth(int64_t{1}, ins) < int64_t{31}) &&
       (al_nth(int64_t{2}, ins) < int64_t{31}) &&
       (!(al_nth(int64_t{1}, ins) == int64_t{29})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{9})) &&
       (!(al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins))) &&
       al_truthy([&]() -> AlVal {
         const auto fmo = al_or(
@@ -6773,7 +6774,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto dsa = [&]() -> AlVal {
       if (al_is_null(d0) ||
         al_truthy(xa_be_a64_ev_call_op_p(op)) ||
-        (!al_is_null(src)) ||
+        (!al_is_null(xa_be_a64_ev_copy_src(ins))) ||
         (pass == int64_t{1})) {
         return nullptr;
       } else {
@@ -6878,7 +6879,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(xa_be_a64_ev_dup_p(o)) && (al_at_c<3>(o) > int64_t{0})) {
       const auto e = xa_be_a64_ev_same_run(own, j, n, o);
       const auto ins = xa_be_a64_ev_air_ins(afn, al_at_c<0>(o), al_at_c<1>(o));
-      const auto ds = al_if((al_is_null(ins) || al_truthy(xa_be_a64_ev_term_p(afn, al_at_c<0>(o), al_at_c<1>(o)))), [&]() { return nullptr; }, [&]() { return xa_air_inst_dsts(ins); });
+      const auto ds = [&]() -> AlVal {
+        if (al_is_null(ins) ||
+          al_truthy(xa_be_a64_ev_term_p(afn, al_at_c<0>(o), al_at_c<1>(o))) ||
+          (!al_is_null(xa_be_a64_ev_copy_src(ins)))) {
+          return nullptr;
+        } else {
+          return xa_air_inst_dsts(ins);
+        }
+      }();
       const auto ja = al_if(al_is_pair(ds), [&]() { return xa_be_a64_ev_last_nonaddr(v, j, e); }, [&]() { return int64_t{-1}; });
       const auto r = al_if((ja >= int64_t{0}), [&]() { return xa_be_a64_ev_anchor_reg(al_at(v, ja), ""); }, [&]() { return ""; });
       const auto k = al_cons(al_at_c<0>(o), al_at_c<1>(o));

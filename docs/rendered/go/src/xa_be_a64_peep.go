@@ -948,6 +948,7 @@ func xaBeA64PeepPostLoopEx(xs any, refM any, flagM any, backM any, x16OkP any, c
 			(nth(1, ins) < 31) &&
 			(nth(2, ins) < 31) &&
 			(!(nth(1, ins) == 29)) &&
+			(!(nth(1, ins) == 9)) &&
 			(!(nth(1, ins) == nth(2, ins))) &&
 			alTruthy(func() any {
 				fmo := alOr(
@@ -5657,7 +5658,10 @@ func xaBeA64EvDefsLoop(hr any, hs any, v any, afn any, bound any, acc any, bind 
 		}()
 		src := func() any { if alTruthy(aliasP) { return xaBeA64EvCopySrc(ins) }; return nil }()
 		dsa := func() any {
-			if ((d0 == nil) || alTruthy(xaBeA64EvCallOpP(op)) || (!(src == nil)) || (pass == 1)) {
+			if ((d0 == nil) ||
+				alTruthy(xaBeA64EvCallOpP(op)) ||
+				(!(xaBeA64EvCopySrc(ins) == nil)) ||
+				(pass == 1)) {
 				return nil
 			} else {
 				x := alGet(alAt(bind, 11), alCons(alAt(o, 0), alAt(o, 1)))
@@ -5746,7 +5750,15 @@ func xaBeA64EvDupAnchors(v any, own any, afn any, j any, n any, m any) any {
 		if (alTruthy(xaBeA64EvDupP(o)) && (alAt(o, 3) > 0)) {
 			e := xaBeA64EvSameRun(own, j, n, o)
 			ins := xaBeA64EvAirIns(afn, alAt(o, 0), alAt(o, 1))
-			ds := func() any { if ((ins == nil) || alTruthy(xaBeA64EvTermP(afn, alAt(o, 0), alAt(o, 1)))) { return nil }; return xaAirInstDsts(ins) }()
+			ds := func() any {
+				if ((ins == nil) ||
+					alTruthy(xaBeA64EvTermP(afn, alAt(o, 0), alAt(o, 1))) ||
+					(!(xaBeA64EvCopySrc(ins) == nil))) {
+					return nil
+				} else {
+					return xaAirInstDsts(ins)
+				}
+			}()
 			ja := func() any { if pairp(ds) { return xaBeA64EvLastNonaddr(v, j, e) }; return -1 }()
 			r := func() any { if (ja >= 0) { return xaBeA64EvAnchorReg(alAt(v, ja), "") }; return "" }()
 			k := alCons(alAt(o, 0), alAt(o, 1))
