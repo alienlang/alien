@@ -290,48 +290,22 @@
   ;; Zero-alloc Rabiner-scaled linear Baum-Welch fast path for discrete HMMs
   ;; ---------------------------------------------------------------------------
 
-  ;; Fills a contiguous slice [i..end) of dst with val via 4x two-latch SLP.
-  (def- fill4 ((dst !f64-vec) (i i64) (end i64) (val f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (fill4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i val) (fx+ i 1) val)
-         (fx+ i 2) val) (fx+ i 3) val) (fx+ i 4) end val))
-      ((fx< i end) (fill4 (f64-vec-set dst i val) (fx+ i 1) end val))
-      (t dst)))
+  ;; Fills slice [i..end) with val in step-1 BCE order (hits zero-bounds-check loop for all k >= 8).
+  (def- fill1 ((dst !f64-vec) (i i64) (end i64) (val f64)) -> !f64-vec
+    (if (fx>= i end) dst (fill1 (f64-vec-set dst i val) (fx+ i 1) end val)))
 
-  ;; Computes a 4x-unrolled unit-stride dot product a[ao..ao+k) . b[bo..bo+k).
-  (def- dot4 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) k)
-       (let* ((p0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))
-              (p1 (f64* (f64-vec-ref a (fx+ ao (fx+ i 1))) (f64-vec-ref b (fx+ bo (fx+ i 1)))))
-              (p2 (f64* (f64-vec-ref a (fx+ ao (fx+ i 2))) (f64-vec-ref b (fx+ bo (fx+ i 2)))))
-              (p3 (f64* (f64-vec-ref a (fx+ ao (fx+ i 3))) (f64-vec-ref b (fx+ bo (fx+ i 3))))))
-         (dot4 a ao b bo (fx+ i 4) k (f64+ acc (f64+ (f64+ p0 p1) (f64+ p2 p3))))))
-      ((fx< i k)
-       (dot4 a ao b bo (fx+ i 1) k (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))))
-      (t acc)))
+  ;; Unit-stride step-1 dot product a[ao..ao+k) . b[bo..bo+k) (enters BCE for k >= 8).
+  (def- dot1 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+    (if (fx>= i k) acc
+      (dot1 a ao b bo (fx+ i 1) k (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))))))
 
-  ;; Sums a contiguous slice [i..end) via 4x unrolling.
-  (def- sum4 ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (sum4 v (fx+ i 4) end
-         (f64+ acc (f64+ (f64+ (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)))
-                         (f64+ (f64-vec-ref v (fx+ i 2)) (f64-vec-ref v (fx+ i 3)))))))
-      ((fx< i end) (sum4 v (fx+ i 1) end (f64+ acc (f64-vec-ref v i))))
-      (t acc)))
+  ;; Sums a contiguous slice [i..end) in step-1 BCE order.
+  (def- sum1 ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (sum1 v (fx+ i 1) end (f64+ acc (f64-vec-ref v i)))))
 
-  ;; Scales a contiguous slice [i..end) of dst in place by s via 4x two-latch SLP.
-  (def- scale4 ((dst !f64-vec) (i i64) (end i64) (s f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let ((v0 (f64* (f64-vec-ref dst i) s)) (v1 (f64* (f64-vec-ref dst (fx+ i 1)) s))
-             (v2 (f64* (f64-vec-ref dst (fx+ i 2)) s)) (v3 (f64* (f64-vec-ref dst (fx+ i 3)) s)))
-         (scale4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i v0) (fx+ i 1) v1)
-           (fx+ i 2) v2) (fx+ i 3) v3) (fx+ i 4) end s)))
-      ((fx< i end) (scale4 (f64-vec-set dst i (f64* (f64-vec-ref dst i) s)) (fx+ i 1) end s))
-      (t dst)))
+  ;; Scales slice [i..end) of dst in place by s in step-1 BCE order.
+  (def- scale1 ((dst !f64-vec) (i i64) (end i64) (s f64)) -> !f64-vec
+    (if (fx>= i end) dst (scale1 (f64-vec-set dst i (f64* (f64-vec-ref dst i) s)) (fx+ i 1) end s)))
 
   ;; Transposes an r x c matrix src into c x r out in place.
   (def- transpose-rect ((src &f64-vec) (r i64) (c i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
@@ -347,102 +321,97 @@
       (bw-init-row pi bt bo (fx+ j 1) k
         (f64-vec-set alpha j (f64* (f64-vec-ref pi j) (f64-vec-ref bt (fx+ bo j)))))))
 
-  ;; Computes one linear forward row alpha[off + j] = (alpha[prev] . at[j]) * bt[bo + j].
-  (def- bw-fwd-row ((alpha !f64-vec) (at &f64-vec) (bt &f64-vec) (prev i64) (off i64) (bo i64)
-                    (j i64) (k i64)) -> !f64-vec
-    (if (fx= j k) alpha
-      (let ((v (f64* (dot4 alpha prev at (fx* j k) 0 k 0.0) (f64-vec-ref bt (fx+ bo j)))))
-        (bw-fwd-row (f64-vec-set alpha (fx+ off j) v) at bt prev off bo (fx+ j 1) k))))
+  ;; Multiplies predicted forward row pred[0..k) by bt[bo..bo+k) into alpha[off..off+k) in step-1 BCE order.
+  (def- bw-emit-row ((alpha !f64-vec) (pred &f64-vec) (bt &f64-vec) (off i64) (bo i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) alpha
+      (bw-emit-row (f64-vec-set alpha (fx+ off j) (f64* (f64-vec-ref pred j) (f64-vec-ref bt (fx+ bo j))))
+        pred bt off bo (fx+ j 1) k)))
 
-  ;; Runs Rabiner-scaled forward steps t = 1..nframes-1 in place, returning FwdRes (-Inf on underflow).
-  (def- bw-fwd-loop ((obs &i64-vec) (at &f64-vec) (bt &f64-vec) (t0 i64) (nframes i64) (off i64) (k i64)
-                     (total f64) (err f64) (alpha !f64-vec)) -> FwdRes
+  ;; Runs Rabiner-scaled forward steps t = 1..nframes-1 using 8-wide panel mat-vec (step-1 BCE for k >= 8).
+  (def- bw-fwd-loop ((obs &i64-vec) (pf &f64-vec) (bt &f64-vec) (t0 i64) (nframes i64) (off i64) (k i64)
+                     (total f64) (err f64) (pred !f64-vec) (alpha !f64-vec)) -> FwdRes
     (if (fx= t0 nframes) (make-FwdRes total alpha)
       (let ((sym (i64-vec-ref obs t0)))
         (if (not (fixnump sym)) (make-FwdRes (f64/ -1.0 0.0) alpha)
-          (let* (((a1 !f64-vec) (bw-fwd-row alpha at bt (fx- off k) off (fx* sym k) 0 k))
+          (let* (((p1 !f64-vec) (chain/chain-mv0! pf alpha (fx- off k) k pred))
+                 ((a1 !f64-vec) (bw-emit-row alpha p1 bt off (fx* sym k) 0 k))
                  (stop (fx+ off k))
-                 (ct (sum4 a1 off stop 0.0)))
+                 (ct (sum1 a1 off stop 0.0)))
             (if (not (f64> ct 1.0e-50)) (make-FwdRes (f64/ -1.0 0.0) a1)
               (let* ((y (f64- (m/log ct) err)) (val (f64+ total y)))
-                (bw-fwd-loop obs at bt (fx+ t0 1) nframes stop k val (f64- (f64- val total) y)
-                  (scale4 a1 off stop (f64/ 1.0 ct))))))))))
+                (bw-fwd-loop obs pf bt (fx+ t0 1) nframes stop k val (f64- (f64- val total) y)
+                  p1 (scale1 a1 off stop (f64/ 1.0 ct))))))))))
 
-  ;; Forms rhs[j] = bt[bo + j] * beta[j] in place via 4x two-latch SLP.
-  (def- bw-rhs4 ((bt &f64-vec) (bo i64) (beta &f64-vec) (j i64) (k i64) (rhs !f64-vec)) -> !f64-vec
+  ;; Forms rhs[j] = bt[bo + j] * beta[j] in step-1 BCE order.
+  (def- bw-rhs1 ((rhs !f64-vec) (bt &f64-vec) (bo i64) (beta &f64-vec) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) rhs
+      (bw-rhs1 (f64-vec-set rhs j (f64* (f64-vec-ref bt (fx+ bo j)) (f64-vec-ref beta j)))
+        bt bo beta (fx+ j 1) k)))
+
+  ;; Accumulates 4 rank-1 transition rows simultaneously in step-1 BCE order (reads rhs[j] once for 4 rows).
+  (def- bw-axpy-r4 ((stats !f64-vec) (rhs &f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                    (u0 i64) (u1 i64) (u2 i64) (u3 i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) stats
+      (let* ((rj (f64-vec-ref rhs j))
+             (d0 (fx+ u0 j)) (d1 (fx+ u1 j)) (d2 (fx+ u2 j)) (d3 (fx+ u3 j))
+             ((t0 !f64-vec) (f64-vec-set stats d0 (f64+ (f64-vec-ref stats d0) (f64* s0 rj))))
+             ((t1 !f64-vec) (f64-vec-set t0 d1 (f64+ (f64-vec-ref t0 d1) (f64* s1 rj))))
+             ((t2 !f64-vec) (f64-vec-set t1 d2 (f64+ (f64-vec-ref t1 d2) (f64* s2 rj))))
+             ((t3 !f64-vec) (f64-vec-set t2 d3 (f64+ (f64-vec-ref t2 d3) (f64* s3 rj)))))
+        (bw-axpy-r4 t3 rhs s0 s1 s2 s3 u0 u1 u2 u3 (fx+ j 1) k))))
+
+  ;; Accumulates one rank-1 transition row stats[uo + j] += sc * rhs[j] in step-1 BCE order.
+  (def- bw-axpy-r1 ((stats !f64-vec) (rhs &f64-vec) (sc f64) (uo i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) stats
+      (let ((d (fx+ uo j)))
+        (bw-axpy-r1 (f64-vec-set stats d (f64+ (f64-vec-ref stats d) (f64* sc (f64-vec-ref rhs j))))
+          rhs sc uo (fx+ j 1) k))))
+
+  ;; Accumulates rank-1 transition statistics into stats[u-base + i*k + j], 4 rows at a time.
+  (def- bw-outer ((stats !f64-vec) (alpha &f64-vec) (rhs &f64-vec) (off i64) (inv-z f64) (u-base i64)
+                  (i i64) (k i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((v0 (f64* (f64-vec-ref bt (fx+ bo j)) (f64-vec-ref beta j)))
-              (v1 (f64* (f64-vec-ref bt (fx+ bo (fx+ j 1))) (f64-vec-ref beta (fx+ j 1))))
-              (v2 (f64* (f64-vec-ref bt (fx+ bo (fx+ j 2))) (f64-vec-ref beta (fx+ j 2))))
-              (v3 (f64* (f64-vec-ref bt (fx+ bo (fx+ j 3))) (f64-vec-ref beta (fx+ j 3)))))
-         (bw-rhs4 bt bo beta (fx+ j 4) k
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set rhs j v0) (fx+ j 1) v1)
-             (fx+ j 2) v2) (fx+ j 3) v3))))
-      ((fx< j k)
-       (bw-rhs4 bt bo beta (fx+ j 1) k
-         (f64-vec-set rhs j (f64* (f64-vec-ref bt (fx+ bo j)) (f64-vec-ref beta j)))))
-      (t rhs)))
-
-  ;; Computes unnormalized bn[i] = a[i] . rhs in place.
-  (def- bw-bwd-row ((a &f64-vec) (rhs &f64-vec) (i i64) (k i64) (bn !f64-vec)) -> !f64-vec
-    (if (fx= i k) bn
-      (bw-bwd-row a rhs (fx+ i 1) k (f64-vec-set bn i (dot4 a (fx* i k) rhs 0 0 k 0.0)))))
-
-  ;; Accumulates stats[uo + j] += sc * rhs[j] for j in [0..k) via 4x two-latch SLP.
-  (def- bw-axpy4 ((rhs &f64-vec) (sc f64) (uo i64) (j i64) (k i64) (stats !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((d (fx+ uo j))
-              (v0 (f64+ (f64-vec-ref stats d) (f64* sc (f64-vec-ref rhs j))))
-              (v1 (f64+ (f64-vec-ref stats (fx+ d 1)) (f64* sc (f64-vec-ref rhs (fx+ j 1)))))
-              (v2 (f64+ (f64-vec-ref stats (fx+ d 2)) (f64* sc (f64-vec-ref rhs (fx+ j 2)))))
-              (v3 (f64+ (f64-vec-ref stats (fx+ d 3)) (f64* sc (f64-vec-ref rhs (fx+ j 3))))))
-         (bw-axpy4 rhs sc uo (fx+ j 4) k
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set stats d v0) (fx+ d 1) v1)
-             (fx+ d 2) v2) (fx+ d 3) v3))))
-      ((fx< j k)
-       (let ((d (fx+ uo j)))
-         (bw-axpy4 rhs sc uo (fx+ j 1) k
-           (f64-vec-set stats d (f64+ (f64-vec-ref stats d) (f64* sc (f64-vec-ref rhs j)))))))
+      ((fx<= (fx+ i 4) k)
+       (let* ((s0 (f64* (f64-vec-ref alpha (fx+ off i)) inv-z))
+              (s1 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 1))) inv-z))
+              (s2 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 2))) inv-z))
+              (s3 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 3))) inv-z))
+              (u0 (fx+ u-base (fx* i k))))
+         (bw-outer (bw-axpy-r4 stats rhs s0 s1 s2 s3 u0 (fx+ u0 k) (fx+ u0 (fx* 2 k)) (fx+ u0 (fx* 3 k)) 0 k)
+           alpha rhs off inv-z u-base (fx+ i 4) k)))
+      ((fx< i k)
+       (bw-outer (bw-axpy-r1 stats rhs (f64* (f64-vec-ref alpha (fx+ off i)) inv-z) (fx+ u-base (fx* i k)) 0 k)
+         alpha rhs off inv-z u-base (fx+ i 1) k))
       (t stats)))
 
-  ;; Accumulates rank-1 transition statistics into stats[u-base + i*k + j].
-  (def- bw-outer ((alpha &f64-vec) (rhs &f64-vec) (off i64) (inv-z f64) (u-base i64)
-                  (i i64) (k i64) (stats !f64-vec)) -> !f64-vec
-    (if (fx= i k) stats
-      (let ((sc (f64* (f64-vec-ref alpha (fx+ off i)) inv-z)))
-        (bw-outer alpha rhs off inv-z u-base (fx+ i 1) k
-          (bw-axpy4 rhs sc (fx+ u-base (fx* i k)) 0 k stats)))))
-
   ;; Accumulates emission counts into stats[b-base + i*d + sym] and optional pi0 into stats[0..k).
-  (def- bw-add-node ((alpha &f64-vec) (bn &f64-vec) (off i64) (sym i64) (inv-z f64)
-                     (last bool) (first bool) (b-base i64) (i i64) (k i64) (d i64) (stats !f64-vec)) -> !f64-vec
+  (def- bw-add-node ((stats !f64-vec) (alpha &f64-vec) (bn &f64-vec) (off i64) (sym i64) (inv-z f64)
+                     (last bool) (first bool) (b-base i64) (i i64) (k i64) (d i64)) -> !f64-vec
     (if (fx= i k) stats
       (let* ((g (if last (f64-vec-ref alpha (fx+ off i))
                   (f64* (f64* (f64-vec-ref alpha (fx+ off i)) (f64-vec-ref bn i)) inv-z)))
              (bidx (fx+ b-base (fx+ (fx* i d) sym)))
              ((s1 !f64-vec) (f64-vec-set stats bidx (f64+ (f64-vec-ref stats bidx) g)))
              ((s2 !f64-vec) (if first (f64-vec-set s1 i (f64+ (f64-vec-ref s1 i) g)) s1)))
-        (bw-add-node alpha bn off sym inv-z last first b-base (fx+ i 1) k d s2))))
+        (bw-add-node s2 alpha bn off sym inv-z last first b-base (fx+ i 1) k d))))
 
   ;; Runs fused linear backward + packed sufficient-statistics accumulation into stats ([pi0 | u0 | b0 | ok-flag]).
-  (def- bw-bwd-loop ((obs &i64-vec) (a &f64-vec) (bt &f64-vec) (alpha &f64-vec) (t0 i64) (off i64)
+  (def- bw-bwd-loop ((obs &i64-vec) (pb &f64-vec) (bt &f64-vec) (alpha &f64-vec) (t0 i64) (off i64)
                      (k i64) (d i64) (b-base i64) (flag-idx i64)
                      (beta !f64-vec) (bn !f64-vec) (rhs !f64-vec) (stats !f64-vec)) -> !f64-vec
     (if (fx< t0 0) stats
       (let ((sym (i64-vec-ref obs t0)) (sym1 (i64-vec-ref obs (fx+ t0 1))))
         (if (not (and (fixnump sym) (fixnump sym1))) (f64-vec-set stats flag-idx 0.0)
-          (let* (((rhs1 !f64-vec) (bw-rhs4 bt (fx* sym1 k) beta 0 k rhs))
-                 ((bn1 !f64-vec) (bw-bwd-row a rhs1 0 k bn))
-                 (bt-sum (sum4 bn1 0 k 0.0))
-                 (z (dot4 alpha off bn1 0 0 k 0.0)))
+          (let* (((rhs1 !f64-vec) (bw-rhs1 rhs bt (fx* sym1 k) beta 0 k))
+                 ((bn1 !f64-vec) (chain/chain-mv0! pb rhs1 0 k bn))
+                 (bt-sum (sum1 bn1 0 k 0.0))
+                 (z (dot1 alpha off bn1 0 0 k 0.0)))
             (if (or (not (f64> bt-sum 1.0e-50)) (not (f64> z 1.0e-50))) (f64-vec-set stats flag-idx 0.0)
               (let* ((inv-z (f64/ 1.0 z))
-                     ((st1 !f64-vec) (bw-outer alpha rhs1 off inv-z k 0 k stats))
-                     ((st2 !f64-vec) (bw-add-node alpha bn1 off sym inv-z nil (fx= t0 0) b-base 0 k d st1))
-                     ((bnext !f64-vec) (scale4 bn1 0 k (f64/ 1.0 bt-sum))))
-                (bw-bwd-loop obs a bt alpha (fx- t0 1) (fx- off k) k d b-base flag-idx bnext beta rhs1 st2))))))))
+                     ((st1 !f64-vec) (bw-outer stats alpha rhs1 off inv-z k 0 k))
+                     ((st2 !f64-vec) (bw-add-node st1 alpha bn1 off sym inv-z nil (fx= t0 0) b-base 0 k d))
+                     ((bnext !f64-vec) (scale1 bn1 0 k (f64/ 1.0 bt-sum))))
+                (bw-bwd-loop obs pb bt alpha (fx- t0 1) (fx- off k) k d b-base flag-idx bnext beta rhs1 st2))))))))
 
   ;; Extracts slice [src0..src0+len) into a fresh f64-vec, optionally scaling elementwise by mult.
   (def- extract-stats ((stats &f64-vec) (src0 i64) (mult &f64-vec) (use-m bool)
@@ -453,31 +422,31 @@
         (extract-stats stats src0 mult use-m (fx+ i 1) n (f64-vec-set out i y)))))
 
   ;; Verifies backward mass and forward-backward overlap remain > 1e-50 on final evaluation rounds.
-  (def- bw-bwd-guard ((obs &i64-vec) (a &f64-vec) (bt &f64-vec) (alpha &f64-vec) (t0 i64) (off i64)
+  (def- bw-bwd-guard ((obs &i64-vec) (pb &f64-vec) (bt &f64-vec) (alpha &f64-vec) (t0 i64) (off i64)
                       (k i64) (beta !f64-vec) (bn !f64-vec) (rhs !f64-vec)) -> bool
     (if (fx< t0 0) t
       (let ((sym1 (i64-vec-ref obs (fx+ t0 1))))
         (if (not (fixnump sym1)) nil
-          (let* (((rhs1 !f64-vec) (bw-rhs4 bt (fx* sym1 k) beta 0 k rhs))
-                 ((bn1 !f64-vec) (bw-bwd-row a rhs1 0 k bn))
-                 (bt-sum (sum4 bn1 0 k 0.0))
-                 (z (dot4 alpha off bn1 0 0 k 0.0)))
+          (let* (((rhs1 !f64-vec) (bw-rhs1 rhs bt (fx* sym1 k) beta 0 k))
+                 ((bn1 !f64-vec) (chain/chain-mv0! pb rhs1 0 k bn))
+                 (bt-sum (sum1 bn1 0 k 0.0))
+                 (z (dot1 alpha off bn1 0 0 k 0.0)))
             (if (or (not (f64> bt-sum 1.0e-50)) (not (f64> z 1.0e-50))) nil
-              (let (((bnext !f64-vec) (scale4 bn1 0 k (f64/ 1.0 bt-sum))))
-                (bw-bwd-guard obs a bt alpha (fx- t0 1) (fx- off k) k bnext beta rhs1))))))))
+              (let (((bnext !f64-vec) (scale1 bn1 0 k (f64/ 1.0 bt-sum))))
+                (bw-bwd-guard obs pb bt alpha (fx- t0 1) (fx- off k) k bnext beta rhs1))))))))
 
   ;; Runs one complete linear-domain E-step across all sequences, storing total LL at stats[flag-idx+1].
-  (def- bw-estep-batch ((xs (list Series)) (pi f64-vec) (a f64-vec) (at &f64-vec) (bt &f64-vec)
+  (def- bw-estep-batch ((xs (list Series)) (pi f64-vec) (pf &f64-vec) (pb &f64-vec) (bt &f64-vec)
                         (k i64) (d i64) (b-base i64) (flag-idx i64) (need-m bool)
                         (total f64) (err f64) (stats !f64-vec)) -> !f64-vec
     (if (null xs) (f64-vec-set stats (fx+ flag-idx 1) total)
       (let* ((s (car xs)) (obs (series-ids s)) (nf (series-frames s)) (sym0 (i64-vec-ref obs 0)))
         (if (not (fixnump sym0)) (f64-vec-set stats flag-idx 0.0)
           (let* (((a0 !f64-vec) (bw-init-row pi bt (fx* sym0 k) 0 k (f64-vec-make (fx* nf k) 0.0)))
-                 (c0 (sum4 a0 0 k 0.0)))
+                 (c0 (sum1 a0 0 k 0.0)))
             (if (not (f64> c0 1.0e-50)) (f64-vec-set stats flag-idx 0.0)
-              (let* (((a1 !f64-vec) (scale4 a0 0 k (f64/ 1.0 c0)))
-                     (fr (bw-fwd-loop obs at bt 1 nf k k (m/log c0) 0.0 a1))
+              (let* (((a1 !f64-vec) (scale1 a0 0 k (f64/ 1.0 c0)))
+                     (fr (bw-fwd-loop obs pf bt 1 nf k k (m/log c0) 0.0 (f64-vec-make k 0.0) a1))
                      (seq-ll (fwdres-ll fr))
                      (a2 (fwdres-alpha fr)))
                 (if (not (p/finite? seq-ll)) (f64-vec-set stats flag-idx 0.0)
@@ -485,32 +454,33 @@
                          (last-off (fx* (fx- nf 1) k)))
                     (if (not need-m)
                       (if (or (fx= nf 1)
-                              (bw-bwd-guard obs a bt a2 (fx- nf 2) (fx- last-off k) k
+                              (bw-bwd-guard obs pb bt a2 (fx- nf 2) (fx- last-off k) k
                                 (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)))
-                        (bw-estep-batch (cdr xs) pi a at bt k d b-base flag-idx need-m v nerr stats)
+                        (bw-estep-batch (cdr xs) pi pf pb bt k d b-base flag-idx need-m v nerr stats)
                         (f64-vec-set stats flag-idx 0.0))
                       (let ((last-sym (i64-vec-ref obs (fx- nf 1))))
                         (if (not (fixnump last-sym)) (f64-vec-set stats flag-idx 0.0)
-                          (let* (((st1 !f64-vec) (bw-add-node a2 a2 last-off last-sym 1.0 t (fx= nf 1) b-base 0 k d stats))
+                          (let* (((st1 !f64-vec) (bw-add-node stats a2 a2 last-off last-sym 1.0 t (fx= nf 1) b-base 0 k d))
                                  ((st2 !f64-vec)
                                   (if (fx= nf 1) st1
-                                    (bw-bwd-loop obs a bt a2 (fx- nf 2) (fx- last-off k) k d b-base flag-idx
+                                    (bw-bwd-loop obs pb bt a2 (fx- nf 2) (fx- last-off k) k d b-base flag-idx
                                       (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0) st1))))
                             (if (f64= (f64-vec-ref st2 flag-idx) 0.0) st2
-                              (bw-estep-batch (cdr xs) pi a at bt k d b-base flag-idx need-m v nerr st2)))))))))))))))
+                              (bw-estep-batch (cdr xs) pi pf pb bt k d b-base flag-idx need-m v nerr st2)))))))))))))))
 
   ;; Zero-alloc linear-domain discrete Baum-Welch round loop with automatic log-domain fallback.
   (def- (fit-discrete-fast a) ((try0 PgmHmm) (old PgmHmm) (prev f64) (xs (list Series)) (l a)
-                               (d i64) (i i64) (n i64) (history !f64-vec) (at !f64-vec)
+                               (d i64) (i i64) (n i64) (history !f64-vec) (pf !f64-vec) (pb !f64-vec)
                                (bt !f64-vec) (stats !f64-vec)) -> (r/Result PgmHmmFit str)
     (let* ((pi (pgmhmm-initial try0)) (a0 (pgmhmm-transition try0)) (tab (pgmhmm-table try0))
            (k (f64-vec-len pi)) (kk (fx* k k)) (kd (fx* k d))
            (b-base (fx+ k kk)) (flag-idx (fx+ b-base kd))
            (next (fx+ i 1)) (need-m (fx< next n))
-           ((at1 !f64-vec) (transpose-rect a0 k k 0 0 at))
+           ((pf1 !f64-vec) (chain/chain-panel! a0 k 1 k 0 pf))
+           ((pb1 !f64-vec) (chain/chain-panel! a0 1 k k 0 pb))
            ((bt1 !f64-vec) (transpose-rect tab k d 0 0 bt))
-           ((st0 !f64-vec) (f64-vec-set (fill4 stats 0 flag-idx 0.0) flag-idx 1.0))
-           ((st1 !f64-vec) (bw-estep-batch xs pi a0 at1 bt1 k d b-base flag-idx need-m 0.0 0.0 st0)))
+           ((st0 !f64-vec) (f64-vec-set (fill1 stats 0 flag-idx 0.0) flag-idx 1.0))
+           ((st1 !f64-vec) (bw-estep-batch xs pi pf1 pb1 bt1 k d b-base flag-idx need-m 0.0 0.0 st0)))
       (if (f64= (f64-vec-ref st1 flag-idx) 0.0)
         (fit-round try0 old prev xs 0.0 l i n history)
         (let ((ll (f64-vec-ref st1 (fx+ flag-idx 1))))
@@ -525,7 +495,7 @@
                        (b-new (normalize b-cnt tab pi nil d 0 kd (f64-vec-make kd 0.0))))
                   (match (pgm-hmm-discrete d pi-new a-new b-new l)
                     ((r/Err why) (if (fx= i 0) (r/Err why) (plateau try0 ll next n trace)))
-                    ((r/Ok h) (fit-discrete-fast h try0 ll xs l d next n trace at1 bt1 st1)))))))))))
+                    ((r/Ok h) (fit-discrete-fast h try0 ll xs l d next n trace pf1 pb1 bt1 st1)))))))))))
 
   ;; Fills the remaining history with the last accepted likelihood on a stalled iteration.
   (def- plateau ((h PgmHmm) (v f64) (i i64) (n i64) (history !f64-vec)) -> (r/Result PgmHmmFit str)
@@ -594,7 +564,7 @@
                                  (and (fx>= (fx* tf kk) 512)
                                       (fx<= k rem) (fx<= kk (fx- rem k)) (fx<= kd (fx- (fx- rem k) kk)))))
                         (fit-discrete-fast start start (p/log-zero) data l d 0 n (f64-vec-make n 0.0)
-                          (f64-vec-make (fx* k k) 0.0) (f64-vec-make (fx* k d) 0.0)
+                          (f64-vec-make (fx* k k) 0.0) (f64-vec-make (fx* k k) 0.0) (f64-vec-make (fx* k d) 0.0)
                           (f64-vec-make (fx+ (fx+ k (fx+ (fx* k k) (fx* k d))) 2) 0.0))
                         (fit-round start start (p/log-zero) data floor l 0 n (f64-vec-make n 0.0))))))))))))))
 

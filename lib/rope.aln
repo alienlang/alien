@@ -27,8 +27,8 @@
   ;; Types, limits and node constructors
   ;; ---------------------------------------------------------------------------
 
-  ;; A rope: a leaf chunk with its char and newline counts, or a node with its height, bytes, chars and newlines.
-  (data Rope (RLeaf (s str) (c i64) (l i64)) (RNode (a Rope) (b Rope) (h i64) (n i64) (c i64) (l i64)))
+  ;; A rope node: leaves have h=1, a=nil, b=nil, na=0, ca=0; interior nodes have h>1, s="", caching left na/ca.
+  (struct Rope (h i64) (n i64) (c i64) (l i64) (na i64) (ca i64) (s str) (a (? Rope)) (b (? Rope)))
 
   ;; Resource limit: the largest byte length a rope may reach (clamped to the 64 MiB string cap); a zero-cost
   ;; nominal newtype, so a limit is a plain fixnum at run time and never allocates.
@@ -61,48 +61,56 @@
 
   ;; The empty rope.
   (def rope-empty () -> Rope
-    (RLeaf "" 0 0))
+    (make-rope 1 0 0 0 0 0 "" nil nil))
+
+  ;; Private leaf constructor with precomputed byte, char and newline counts.
+  (def- mk-leaf ((s str) (n i64) (c i64) (l i64)) -> Rope
+    (make-rope 1 n c l 0 0 s nil nil))
+
+  ;; Out-of-line child accessors for cold rotation/balance code to avoid duplicating (? Rope) guards in Wasm32.
+  (def- child-a ((r Rope)) -> Rope
+    (let ((a (rope-a r))) (if (null a) r a)))
+
+  ;; Out-of-line right child accessor for cold rotation/balance code.
+  (def- child-b ((r Rope)) -> Rope
+    (let ((b (rope-b r))) (if (null b) r b)))
 
   ;; Byte length.
   (def rope-len ((r Rope)) -> i64
-    (match r ((RLeaf s _c _l) (len s)) ((RNode _a _b _h n _c _l) n)))
+    (rope-n r))
 
   ;; Char (code point) count.
   (def rope-char-len ((r Rope)) -> i64
-    (match r ((RLeaf _s c _l) c) ((RNode _a _b _h _n c _l) c)))
-
-  ;; Newline count of r.
-  (def- nls ((r Rope)) -> i64
-    (match r ((RLeaf _s _c l) l) ((RNode _a _b _h _n _c l) l)))
+    (rope-c r))
 
   ;; Line count: newlines plus one (a trailing newline starts an empty last line).
   (def rope-line-count ((r Rope)) -> i64
-    (fx+ (nls r) 1))
+    (fx+ (rope-l r) 1))
 
   ;; Tree height (a leaf has height 1).
   (def rope-height ((r Rope)) -> i64
-    (match r ((RLeaf _s _c _l) 1) ((RNode _a _b h _n _c _l) h)))
+    (rope-h r))
 
   ;; True for the empty rope.
   (def rope-empty-p ((r Rope)) -> bool
-    (fx= (rope-len r) 0))
+    (fx= (rope-n r) 0))
+
+  ;; Number of leaf chunks (private closed-world worker).
+  (def- leaf-count ((r Rope)) -> i64
+    (if (fx= (rope-h r) 1) 1 (fx+ (leaf-count (child-a r)) (leaf-count (child-b r)))))
 
   ;; Number of leaf chunks.
   (def rope-leaf-count ((r Rope)) -> i64
-    (match r ((RLeaf _s _c _l) 1) ((RNode a b _h _n _c _l) (fx+ (rope-leaf-count a) (rope-leaf-count b)))))
-
-  ;; Build a node from metrics unpacked once per child, rather than matching each child for every accessor.
-  (def- node-left ((a Rope) (b Rope) (ha i64) (na i64) (ca i64) (la i64)) -> Rope
-    (match b
-      ((RLeaf s cb lb) (RNode a b (fx+ ha 1) (fx+ na (len s)) (fx+ ca cb) (fx+ la lb)))
-      ((RNode _x _y hb nb cb lb)
-       (RNode a b (fx+ 1 (if (fx> ha hb) ha hb)) (fx+ na nb) (fx+ ca cb) (fx+ la lb)))))
+    (leaf-count r))
 
   ;; Node over a and b with cached metrics (no balancing).
   (def- node ((a Rope) (b Rope)) -> Rope
-    (match a
-      ((RLeaf s c l) (node-left a b 1 (len s) c l))
-      ((RNode _x _y h n c l) (node-left a b h n c l))))
+    (let ((ha (rope-h a)) (hb (rope-h b)) (na (rope-n a)) (ca (rope-c a)))
+      (make-rope (fx+ 1 (if (fx> ha hb) ha hb))
+                 (fx+ na (rope-n b))
+                 (fx+ ca (rope-c b))
+                 (fx+ (rope-l a) (rope-l b))
+                 na ca "" a b)))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte scanning helpers
@@ -123,12 +131,31 @@
 
   ;; Newlines in s[i..e).
   (def- nls-in ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (let ((k (if (fx< i e) (bytes-find-byte s i 10) -1)))
-      (if (or (fx< k 0) (fx>= k e)) acc (nls-in s (fx+ k 1) e (fx+ acc 1)))))
+    (let ((k (if (fx< i e) (bytes-find-byte-in s i e 10) -1)))
+      (if (fx< k 0) acc (nls-in s (fx+ k 1) e (fx+ acc 1)))))
+
+  ;; Counts both continuation bytes and newlines over a short valid UTF-8 span s[i..e) in one pass.
+  (def- span-counts-short ((s str) (i i64) (e i64) (cc i64) (nl i64)) -> (values i64 i64)
+    (if (fx>= i e)
+      (values cc nl)
+      (let ((b (byte s i)))
+        (span-counts-short s (fx+ i 1) e
+          (if (cont-p b) (fx+ cc 1) cc)
+          (if (fx= b 10) (fx+ nl 1) nl)))))
+
+  ;; Counts (chars, newlines) in valid UTF-8 span s[i..e), avoiding runtime scanner calls on short spans.
+  (def- span-counts ((s str) (i i64) (e i64)) -> (values i64 i64)
+    (let ((m (fx- e i)))
+      (if (fx<= m 32)
+        (bind ((cc i64) (nl i64)) (span-counts-short s i e 0 0)
+          (values (fx- m cc) nl))
+        (values (chars-in s i e) (nls-in s i e 0)))))
 
   ;; Leaf holding s with its counts.
   (def- leaf ((s str)) -> Rope
-    (RLeaf s (chars-in s 0 (len s)) (nls-in s 0 (len s) 0)))
+    (let ((n (len s)))
+      (bind ((c i64) (l i64)) (span-counts s 0 n)
+        (mk-leaf s n c l))))
 
   ;; Length of the UTF-8 sequence led by b, or 0 when b cannot lead one.
   (def- seq-len ((b i64)) -> i64
@@ -151,35 +178,71 @@
         (let ((n (seq-len (byte s k))))
           (and (fx>= n 2) (fx<= (fx+ k n) e) (seq-ok s k n) (utf8-from s (fx+ k n) e))))))
 
+  ;; Single-pass UTF-8 validation plus (char-count, newline-count) for short strings (<= 32 bytes).
+  (def- validate-counts-short ((s str) (i i64) (e i64) (cc i64) (nl i64)) -> (values bool i64 i64)
+    (if (fx>= i e)
+      (values t cc nl)
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (validate-counts-short s (fx+ i 1) e (fx+ cc 1) (if (fx= b 10) (fx+ nl 1) nl))
+          (let ((n (seq-len b)))
+            (if (and (fx>= n 2) (fx<= (fx+ i n) e) (seq-ok s i n))
+              (validate-counts-short s (fx+ i n) e (fx+ cc 1) nl)
+              (values nil 0 0)))))))
+
+  ;; Validates UTF-8 and computes (ok?, char-count, newline-count) in one pass for short inputs.
+  (def- validate-counts ((s str) (n i64)) -> (values bool i64 i64)
+    (cond
+      ((fx<= n 32) (validate-counts-short s 0 n 0 0))
+      ((utf8-from s 0 n) (values t (chars-in s 0 n) (nls-in s 0 n 0)))
+      (t (values nil 0 0))))
+
   ;; True when s is valid UTF-8.
   (def rope-valid-utf8-p ((s str)) -> bool
     (utf8-from s 0 (len s)))
 
-  ;; Count UTF-8 continuation bytes in seven packed lanes. Only the low 56 bits of the wrapping sum matter.
-  (def- conts-word ((w i64)) -> i64
-    ;; High bits of each byte lane, then one in each byte lane for the horizontal sum.
-    (let ((lsbs (fxshr (fxand w (fxand (fxxor (fxshl w 1) -1) 36170086419038336)) 7)))
-      (fxand (fxshr (fx* lsbs 282578800148737) 48) 255)))
+  ;; Continuation-byte 1-bit indicator per byte lane for seven packed bytes (bits 0..55).
+  (def- conts-lanes ((w i64)) -> i64
+    (fxshr (fxand w (fxand (fxxor (fxshl w 1) -1) 36170086419038336)) 7))
 
-  ;; Byte offset of char ci when a UTF-8 leaf is scanned from the left.
+  ;; Horizontal sum of seven byte lanes each in 0..36.
+  (def- sum-lanes ((lsbs i64)) -> i64
+    (fxand (fxshr (fx* lsbs 282578800148737) 48) 255))
+
+  ;; Byte offset of char ci when a UTF-8 leaf is scanned from the left (28-byte and 7-byte SWAR strides).
   (def- char-off ((s str) (i i64) (n i64) (ci i64)) -> i64
     (cond
       ((fx>= i n) n)
+      ((and (fx>= ci 28) (fx<= (fx+ i 28) n))
+       (let ((c (sum-lanes (fx+ (fx+ (conts-lanes (bytes-u56-at s i))
+                                     (conts-lanes (bytes-u56-at s (fx+ i 7))))
+                                (fx+ (conts-lanes (bytes-u56-at s (fx+ i 14)))
+                                     (conts-lanes (bytes-u56-at s (fx+ i 21))))))))
+         (char-off s (fx+ i 28) n (fx- ci (fx- 28 c)))))
       ((and (fx>= ci 7) (fx<= (fx+ i 7) n))
-       (char-off s (fx+ i 7) n (fx- ci (fx- 7 (conts-word (bytes-u56-at s i))))))
+       (char-off s (fx+ i 7) n (fx- ci (fx- 7 (sum-lanes (conts-lanes (bytes-u56-at s i)))))))
       ((cont-p (byte s i)) (char-off s (fx+ i 1) n ci))
       ((fx= ci 0) i)
       (t (char-off s (fx+ i 1) n (fx- ci 1)))))
 
-  ;; Byte offset of the k-th char start before i, for 1 <= k <= chars before i.
+  ;; Byte offset of the k-th char start before i, for 1 <= k <= chars before i (28-byte and 7-byte SWAR strides).
   (def- char-off-back ((s str) (i i64) (k i64)) -> i64
-    (let ((j (fx- i 1)))
-      (cond
-        ((and (fx> k 7) (fx>= i 7))
-         (char-off-back s (fx- i 7) (fx- k (fx- 7 (conts-word (bytes-u56-at s (fx- i 7)))))))
-        ((cont-p (byte s j)) (char-off-back s j k))
-        ((fx= k 1) j)
-        (t (char-off-back s j (fx- k 1))))))
+    (cond
+      ((and (fx> k 28) (fx>= i 28))
+       (let* ((p (fx- i 28))
+              (c (sum-lanes (fx+ (fx+ (conts-lanes (bytes-u56-at s p))
+                                      (conts-lanes (bytes-u56-at s (fx+ p 7))))
+                                 (fx+ (conts-lanes (bytes-u56-at s (fx+ p 14)))
+                                      (conts-lanes (bytes-u56-at s (fx+ p 21))))))))
+         (char-off-back s p (fx- k (fx- 28 c)))))
+      ((and (fx> k 7) (fx>= i 7))
+       (let ((p (fx- i 7)))
+         (char-off-back s p (fx- k (fx- 7 (sum-lanes (conts-lanes (bytes-u56-at s p))))))))
+      (t (let ((j (fx- i 1)))
+           (cond
+             ((cont-p (byte s j)) (char-off-back s j k))
+             ((fx= k 1) j)
+             (t (char-off-back s j (fx- k 1))))))))
 
   ;; Offset just past the k-th newline (k >= 1) of s at or after i, or -1.
   (def- nl-after ((s str) (i i64) (k i64)) -> i64
@@ -190,13 +253,28 @@
   (def- back-to-boundary ((s str) (i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len s)) (cont-p (byte s i))) (back-to-boundary s (fx- i 1)) i))
 
+  ;; Builds t0[0..i) + s + t0[i..nt) with one strbuf allocation and zero intermediate substrings.
+  (def- splice-insert ((t0 str) (nt i64) (i i64) (s str) (ns i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ nt ns)))
+           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-slice! sb0 t0 0 i) sb0))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 s))
+           ((sb3 !strbuf) (if (fx< i nt) (strbuf-push-slice! sb2 t0 i nt) sb2)))
+      (strbuf-to-str sb3)))
+
+  ;; Builds t0[0..i) + t0[j..nt) with one strbuf allocation and zero intermediate substrings.
+  (def- splice-delete ((t0 str) (nt i64) (i i64) (j i64) (m i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new m))
+           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-slice! sb0 t0 0 i) sb0))
+           ((sb2 !strbuf) (if (fx< j nt) (strbuf-push-slice! sb1 t0 j nt) sb1)))
+      (strbuf-to-str sb2)))
+
   ;; ---------------------------------------------------------------------------
   ;; AVL balancing and concatenation
   ;; ---------------------------------------------------------------------------
 
   ;; Node over a and b rotated back into AVL balance (their heights may differ by up to 2).
   (def- bal ((a Rope) (b Rope)) -> Rope
-    (let ((ha (rope-height a)) (hb (rope-height b)))
+    (let ((ha (rope-h a)) (hb (rope-h b)))
       (cond
         ((fx> ha (fx+ hb 1)) (bal-left a b))
         ((fx> hb (fx+ ha 1)) (bal-right a b))
@@ -204,52 +282,52 @@
 
   ;; Rotation for a left-heavy pair: single when a's outer child is the taller one, double otherwise.
   (def- bal-left ((a Rope) (b Rope)) -> Rope
-    (match a
-      ((RNode x y _h _n _c _l)
-       (if (fx>= (rope-height x) (rope-height y))
-         (node x (node y b))
-         (match y
-           ((RNode y1 y2 _h2 _n2 _c2 _l2) (node (node x y1) (node y2 b)))
-           ((RLeaf _s _c3 _l3) (node x (node y b))))))
-      ((RLeaf _s _c _l) (node a b))))
+    (if (fx= (rope-h a) 1)
+      (node a b)
+      (let ((x (child-a a))
+            (y (child-b a)))
+        (cond
+          ((fx>= (rope-h x) (rope-h y)) (node x (node y b)))
+          ((fx= (rope-h y) 1) (node x (node y b)))
+          (t (node (node x (child-a y)) (node (child-b y) b)))))))
 
   ;; Rotation for a right-heavy pair (mirror of bal-left).
   (def- bal-right ((a Rope) (b Rope)) -> Rope
-    (match b
-      ((RNode x y _h _n _c _l)
-       (if (fx>= (rope-height y) (rope-height x))
-         (node (node a x) y)
-         (match x
-           ((RNode x1 x2 _h2 _n2 _c2 _l2) (node (node a x1) (node x2 y)))
-           ((RLeaf _s _c3 _l3) (node (node a x) y)))))
-      ((RLeaf _s _c _l) (node a b))))
+    (if (fx= (rope-h b) 1)
+      (node a b)
+      (let ((x (child-a b))
+            (y (child-b b)))
+        (cond
+          ((fx>= (rope-h y) (rope-h x)) (node (node a x) y))
+          ((fx= (rope-h x) 1) (node (node a x) y))
+          (t (node (node a (child-a x)) (node (child-b x) y)))))))
 
   ;; AVL join of a and b (all of a before b) in O(|height a - height b| + 1); empty ropes vanish.
   (def- join ((a Rope) (b Rope)) -> Rope
     (cond
-      ((fx= (rope-len a) 0) b)
-      ((fx= (rope-len b) 0) a)
-      ((fx> (rope-height a) (fx+ (rope-height b) 1))
-       (match a ((RNode x y _h _n _c _l) (bal x (join y b))) ((RLeaf _s _c _l) (node a b))))
-      ((fx> (rope-height b) (fx+ (rope-height a) 1))
-       (match b ((RNode x y _h _n _c _l) (bal (join a x) y)) ((RLeaf _s _c _l) (node a b))))
+      ((fx= (rope-n a) 0) b)
+      ((fx= (rope-n b) 0) a)
+      ((fx> (rope-h a) (fx+ (rope-h b) 1))
+       (if (fx= (rope-h a) 1) (node a b) (bal (child-a a) (join (child-b a) b))))
+      ((fx> (rope-h b) (fx+ (rope-h a) 1))
+       (if (fx= (rope-h b) 1) (node a b) (bal (join a (child-a b)) (child-b b))))
       (t (node a b))))
 
   ;; Last leaf text of a non-empty rope.
   (def- last-text ((r Rope)) -> str
-    (match r ((RLeaf s _c _l) s) ((RNode _a b _h _n _c _l) (last-text b))))
+    (if (fx= (rope-h r) 1) (rope-s r) (last-text (child-b r))))
 
   ;; First leaf text of a non-empty rope.
   (def- first-text ((r Rope)) -> str
-    (match r ((RLeaf s _c _l) s) ((RNode a _b _h _n _c _l) (first-text a))))
+    (if (fx= (rope-h r) 1) (rope-s r) (first-text (child-a r))))
 
   ;; r without its last leaf.
   (def- drop-last ((r Rope)) -> Rope
-    (match r ((RLeaf _s _c _l) (rope-empty)) ((RNode a b _h _n _c _l) (join a (drop-last b)))))
+    (if (fx= (rope-h r) 1) (rope-empty) (join (child-a r) (drop-last (child-b r)))))
 
   ;; r without its first leaf.
   (def- drop-first ((r Rope)) -> Rope
-    (match r ((RLeaf _s _c _l) (rope-empty)) ((RNode a b _h _n _c _l) (join (drop-first a) b))))
+    (if (fx= (rope-h r) 1) (rope-empty) (join (drop-first (child-a r)) (child-b r))))
 
   ;; One leaf for s when it fits, else a balanced run of chunks of 256 to 1024 bytes cut at char boundaries.
   (def- leaves-of ((s str)) -> Rope
@@ -259,8 +337,8 @@
   ;; neighbor when the merged chunk is still small and would be interior).
   (def- concat ((a Rope) (b Rope)) -> Rope
     (cond
-      ((fx= (rope-len a) 0) b)
-      ((fx= (rope-len b) 0) a)
+      ((fx= (rope-n a) 0) b)
+      ((fx= (rope-n b) 0) a)
       (t (let ((x (last-text a)) (y (first-text b)))
            (if (and (fx>= (len x) (leaf-min)) (fx>= (len y) (leaf-min)))
              (join a b)
@@ -269,7 +347,7 @@
   ;; Joins a, the merged seam chunk c and b, absorbing a neighbor leaf when c is small and interior.
   (def- seam ((a Rope) (c str) (b Rope)) -> Rope
     (cond
-      ((or (fx>= (len c) (leaf-min)) (fx= (rope-len a) 0) (fx= (rope-len b) 0)) (join (join a (leaves-of c)) b))
+      ((or (fx>= (len c) (leaf-min)) (fx= (rope-n a) 0) (fx= (rope-n b) 0)) (join (join a (leaves-of c)) b))
       (t (join (join (drop-last a) (leaves-of (cat (last-text a) c))) b))))
 
   ;; ---------------------------------------------------------------------------
@@ -288,7 +366,7 @@
   (def- build ((v (vec Rope)) (lo i64) (hi i64)) -> Rope
     (if (fx= (fx- hi lo) 1)
       (vec-ref v lo)
-      (let ((m (fx/ (fx+ lo hi) 2)))
+      (let ((m (fxshr (fx+ lo hi) 1)))
         (node (build v lo m) (build v m hi)))))
 
   ;; Rope of a string already known valid and within limits.
@@ -302,7 +380,7 @@
   (def rope-from-str-with ((lim RopeLimits) (s str)) -> (res/Result Rope str)
     (cond
       ((fx> (len s) (cap-of lim)) (res/Err "rope: input exceeds max-bytes"))
-      ((not (rope-valid-utf8-p s)) (res/Err "rope: input is not valid UTF-8"))
+      ((not (utf8-from s 0 (len s))) (res/Err "rope: input is not valid UTF-8"))
       (t (res/Ok (of-str s)))))
 
   ;; Rope of s under the default limits.
@@ -311,19 +389,21 @@
 
   ;; Appends every leaf of r to sb in order.
   (def- push-leaves ((sb !strbuf) (r Rope)) -> !strbuf
-    (match r
-      ((RLeaf s _c _l) (strbuf-push-str! sb s))
-      ((RNode a b _h _n _c _l) (push-leaves (push-leaves sb a) b))))
+    (if (fx= (rope-h r) 1)
+      (strbuf-push-str! sb (rope-s r))
+      (push-leaves (push-leaves sb (child-a r)) (child-b r))))
 
   ;; The whole text (never raises: a rope never exceeds the 64 MiB string cap).
   (def rope-to-str ((r Rope)) -> str
-    (match r
-      ((RLeaf s _c _l) s)
-      ((RNode _a _b _h n _c _l) (strbuf-to-str (push-leaves (strbuf-new (fx+ n 1)) r)))))
+    (if (fx= (rope-h r) 1)
+      (rope-s r)
+      (strbuf-to-str (push-leaves (strbuf-new (fx+ (rope-n r) 1)) r))))
 
   ;; Leaf chunks of r in order onto acc (reversed).
   (def- chunks-rev ((r Rope) (acc (list str))) -> (list str)
-    (match r ((RLeaf s _c _l) (if (fx= (len s) 0) acc (cons s acc))) ((RNode a b _h _n _c _l) (chunks-rev b (chunks-rev a acc)))))
+    (if (fx= (rope-h r) 1)
+      (if (fx= (rope-n r) 0) acc (cons (rope-s r) acc))
+      (chunks-rev (child-b r) (chunks-rev (child-a r) acc))))
 
   ;; The leaf chunks in order (for streaming output); they concatenate to rope-to-str.
   (def rope-chunks ((r Rope)) -> (list str)
@@ -331,69 +411,94 @@
 
   ;; True when a and b hold the same bytes (lengths compared first, then the flattened texts).
   (def rope-equal ((a Rope) (b Rope)) -> bool
-    (and (fx= (rope-len a) (rope-len b)) (equal (rope-to-str a) (rope-to-str b))))
+    (and (fx= (rope-n a) (rope-n b)) (equal (rope-to-str a) (rope-to-str b))))
 
   ;; ---------------------------------------------------------------------------
   ;; Descents
   ;; ---------------------------------------------------------------------------
 
-  ;; Byte at offset i (0 <= i < len).
+  ;; Byte at offset i (0 <= i < len); touches only the single child along the descent path.
   (def- byte-at ((r Rope) (i i64)) -> i64
-    (match r
-      ((RLeaf s _c _l) (byte s i))
-      ((RNode a b _h _n _c _l) (if (fx< i (rope-len a)) (byte-at a i) (byte-at b (fx- i (rope-len a)))))))
+    (if (fx= (rope-h r) 1)
+      (byte (rope-s r) i)
+      (let ((na (rope-na r)))
+        (if (fx< i na)
+          (let ((a (rope-a r))) (if (null a) 0 (byte-at a i)))
+          (let ((b (rope-b r))) (if (null b) 0 (byte-at b (fx- i na))))))))
 
   ;; The byte at offset i, or -1 when i is out of range.
   (def rope-byte-at ((r Rope) (i i64)) -> i64
-    (if (or (fx< i 0) (fx>= i (rope-len r))) -1 (byte-at r i)))
+    (if (or (fx< i 0) (fx>= i (rope-n r))) -1 (byte-at r i)))
+
+  ;; Internal char boundary check for i inside [0, len].
+  (def- char-boundary-p ((r Rope) (i i64)) -> bool
+    (let ((nr (rope-n r)))
+      (cond
+        ((or (fx< i 0) (fx> i nr)) nil)
+        ((or (fx= i 0) (fx= i nr)) t)
+        (t (not (cont-p (byte-at r i)))))))
 
   ;; True when i is a char boundary inside [0, len].
   (def rope-char-boundary-p ((r Rope) (i i64)) -> bool
-    (cond
-      ((or (fx< i 0) (fx> i (rope-len r))) nil)
-      ((or (fx= i 0) (fx= i (rope-len r))) t)
-      (t (not (cont-p (byte-at r i))))))
+    (char-boundary-p r i))
 
-  ;; Byte offset of char ci (0 <= ci <= chars) plus acc.
+  ;; Byte offset of char ci (0 <= ci <= chars) plus acc; touches only the child descended into.
   (def- c2b ((r Rope) (ci i64) (acc i64)) -> i64
-    (match r
-      ((RLeaf s c _l)
-       (let ((n (len s)))
-         (fx+ acc (cond ((fx= c n) ci)
+    (if (fx= (rope-h r) 1)
+      (let ((s (rope-s r)) (n (rope-n r)) (c (rope-c r)))
+        (fx+ acc (cond ((fx= c n) ci)
                        ((fx= ci c) n)
                        ((fx<= ci (fxshr c 1)) (char-off s 0 n ci))
-                       (t (char-off-back s n (fx- c ci)))))))
-      ((RNode a b _h _n _c _l)
-       (let ((ca (rope-char-len a)))
-         (if (fx< ci ca) (c2b a ci acc) (c2b b (fx- ci ca) (fx+ acc (rope-len a))))))))
+                       (t (char-off-back s n (fx- c ci))))))
+      (let ((ca (rope-ca r)))
+        (if (fx< ci ca)
+          (let ((a (rope-a r))) (if (null a) acc (c2b a ci acc)))
+          (let ((b (rope-b r))) (if (null b) acc (c2b b (fx- ci ca) (fx+ acc (rope-na r)))))))))
 
   ;; Chars before byte offset i plus acc.
   (def- b2c ((r Rope) (i i64) (acc i64)) -> i64
-    (match r
-      ((RLeaf s _c _l) (fx+ acc (chars-in s 0 i)))
-      ((RNode a b _h _n _c _l)
-       (if (fx< i (rope-len a)) (b2c a i acc) (b2c b (fx- i (rope-len a)) (fx+ acc (rope-char-len a)))))))
+    (if (fx= (rope-h r) 1)
+      (fx+ acc (if (fx= (rope-c r) (rope-n r)) i (chars-in (rope-s r) 0 i)))
+      (let ((na (rope-na r)))
+        (if (fx< i na)
+          (let ((a (rope-a r))) (if (null a) acc (b2c a i acc)))
+          (let ((b (rope-b r))) (if (null b) acc (b2c b (fx- i na) (fx+ acc (rope-ca r)))))))))
 
   ;; Newlines before byte offset i plus acc.
   (def- b2l ((r Rope) (i i64) (acc i64)) -> i64
-    (match r
-      ((RLeaf s _c _l) (nls-in s 0 i acc))
-      ((RNode a b _h _n _c _l)
-       (if (fx< i (rope-len a)) (b2l a i acc) (b2l b (fx- i (rope-len a)) (fx+ acc (nls a)))))))
+    (if (fx= (rope-h r) 1)
+      (nls-in (rope-s r) 0 i acc)
+      (let ((na (rope-na r)) (a (child-a r)))
+        (if (fx< i na) (b2l a i acc) (b2l (child-b r) (fx- i na) (fx+ acc (rope-l a)))))))
 
   ;; Byte offset just past the k-th newline (1 <= k <= newlines) plus acc.
   (def- l2b ((r Rope) (k i64) (acc i64)) -> i64
-    (match r
-      ((RLeaf s _c _l) (fx+ acc (nl-after s 0 k)))
-      ((RNode a b _h _n _c _l) (if (fx<= k (nls a)) (l2b a k acc) (l2b b (fx- k (nls a)) (fx+ acc (rope-len a)))))))
+    (if (fx= (rope-h r) 1)
+      (fx+ acc (nl-after (rope-s r) 0 k))
+      (let* ((a (child-a r)) (la (rope-l a)))
+        (if (fx<= k la) (l2b a k acc) (l2b (child-b r) (fx- k la) (fx+ acc (rope-na r)))))))
+
+  ;; Single-descent extraction of line k (0 <= k <= newlines) when it lies inside one leaf; nil if it spans leaves.
+  (def- line-in-leaf ((r Rope) (k i64) (lst bool)) -> (? str)
+    (if (fx= (rope-h r) 1)
+      (let* ((s (rope-s r)) (p0 (if (fx= k 0) 0 (nl-after s 0 k))))
+        (if (fx< p0 0)
+          nil
+          (let ((p1 (bytes-find-byte s p0 10)))
+            (cond
+              ((fx>= p1 0) (sub s p0 (fx+ p1 1)))
+              (lst (sub s p0 (rope-n r)))
+              (t nil)))))
+      (let* ((a (child-a r)) (la (rope-l a)))
+        (if (fx<= k la) (line-in-leaf a k nil) (line-in-leaf (child-b r) (fx- k la) lst)))))
 
   ;; Byte offset of char index ci, or Err when ci is outside [0, chars].
   (def rope-char->byte ((r Rope) (ci i64)) -> (res/Result i64 str)
-    (if (or (fx< ci 0) (fx> ci (rope-char-len r))) (res/Err "rope: char index out of range") (res/Ok (c2b r ci 0))))
+    (if (or (fx< ci 0) (fx> ci (rope-c r))) (res/Err "rope: char index out of range") (res/Ok (c2b r ci 0))))
 
   ;; Char index of byte offset i, or Err when i is not a char boundary inside [0, len].
   (def rope-byte->char ((r Rope) (i i64)) -> (res/Result i64 str)
-    (if (rope-char-boundary-p r i) (res/Ok (b2c r i 0)) (res/Err "rope: offset is not a char boundary")))
+    (if (char-boundary-p r i) (res/Ok (b2c r i 0)) (res/Err "rope: offset is not a char boundary")))
 
   ;; Start offset of line k, assuming 0 <= k < line count.
   (def- line-start ((r Rope) (k i64)) -> i64
@@ -401,11 +506,11 @@
 
   ;; Byte offset where line k starts, or Err when k is outside [0, line count).
   (def rope-line-start ((r Rope) (k i64)) -> (res/Result i64 str)
-    (if (or (fx< k 0) (fx>= k (rope-line-count r))) (res/Err "rope: line out of range") (res/Ok (line-start r k))))
+    (if (or (fx< k 0) (fx> k (rope-l r))) (res/Err "rope: line out of range") (res/Ok (line-start r k))))
 
   ;; End of line k excluding its newline, assuming 0 <= k < line count.
   (def- line-end ((r Rope) (k i64)) -> i64
-    (if (fx= k (nls r)) (rope-len r) (fx- (l2b r (fx+ k 1) 0) 1)))
+    (if (fx= k (rope-l r)) (rope-n r) (fx- (l2b r (fx+ k 1) 0) 1)))
 
   ;; ---------------------------------------------------------------------------
   ;; Split, slice and text extraction
@@ -413,24 +518,23 @@
 
   ;; Splits at byte offset i (0 <= i <= len, a char boundary) into the ropes before and after it.
   (def- split-at ((r Rope) (i i64)) -> (pair Rope Rope)
-    (match r
-      ((RLeaf s _c _l)
-       (cond
-         ((fx<= i 0) (cons (rope-empty) r))
-         ((fx>= i (len s)) (cons r (rope-empty)))
-         (t (cons (leaf (sub s 0 i)) (leaf (sub s i (len s)))))))
-      ((RNode a b _h _n _c _l)
-       (let ((na (rope-len a)))
-         (cond
-           ((fx= i na) (cons a b))
-           ((fx< i na) (let ((p (split-at a i))) (cons (car p) (join (cdr p) b))))
-           (t (let ((p (split-at b (fx- i na)))) (cons (join a (car p)) (cdr p)))))))))
+    (if (fx= (rope-h r) 1)
+      (let ((s (rope-s r)) (ns (rope-n r)))
+        (cond
+          ((fx<= i 0) (cons (rope-empty) r))
+          ((fx>= i ns) (cons r (rope-empty)))
+          (t (cons (leaf (sub s 0 i)) (leaf (sub s i ns))))))
+      (let ((na (rope-na r)) (a (child-a r)) (b (child-b r)))
+        (cond
+          ((fx= i na) (cons a b))
+          ((fx< i na) (let ((p (split-at a i))) (cons (car p) (join (cdr p) b))))
+          (t (let ((p (split-at b (fx- i na)))) (cons (join a (car p)) (cdr p))))))))
 
   ;; Err text unless i is a char boundary of r.
   (def- check-off ((r Rope) (i i64)) -> (? str)
     (cond
-      ((or (fx< i 0) (fx> i (rope-len r))) "rope: offset out of range")
-      ((not (rope-char-boundary-p r i)) "rope: offset is not a char boundary")
+      ((or (fx< i 0) (fx> i (rope-n r))) "rope: offset out of range")
+      ((not (char-boundary-p r i)) "rope: offset is not a char boundary")
       (t nil)))
 
   ;; Err text unless [i, j) is a range of char boundaries of r with i <= j.
@@ -457,14 +561,14 @@
 
   ;; Appends bytes [i, j) of r (offsets relative to r) to sb.
   (def- push-range ((sb !strbuf) (r Rope) (i i64) (j i64)) -> !strbuf
-    (cond
-      ((or (fx>= i j) (fx>= i (rope-len r)) (fx<= j 0)) sb)
-      ((and (fx<= i 0) (fx>= j (rope-len r))) (push-leaves sb r))
-      (t (match r
-           ((RLeaf s _c _l) (strbuf-push-str! sb (sub s (if (fx< i 0) 0 i) (if (fx> j (len s)) (len s) j))))
-           ((RNode a b _h _n _c _l)
-            (let ((na (rope-len a)))
-              (push-range (push-range sb a i j) b (fx- i na) (fx- j na))))))))
+    (let ((nr (rope-n r)))
+      (cond
+        ((or (fx>= i j) (fx>= i nr) (fx<= j 0)) sb)
+        ((and (fx<= i 0) (fx>= j nr)) (push-leaves sb r))
+        ((fx= (rope-h r) 1)
+         (strbuf-push-slice! sb (rope-s r) (if (fx< i 0) 0 i) (if (fx> j nr) nr j)))
+        (t (let ((na (rope-na r)))
+             (push-range (push-range sb (child-a r) i j) (child-b r) (fx- i na) (fx- j na)))))))
 
   ;; Bytes [i, j) of r as a string, assuming a valid range.
   (def- substr-raw ((r Rope) (i i64) (j i64)) -> str
@@ -478,9 +582,12 @@
   ;; Text of line k with its newline (when it has one), or Err when k is outside [0, line count).
   (def rope-line ((r Rope) (k i64)) -> (res/Result str str)
     (cond
-      ((or (fx< k 0) (fx>= k (rope-line-count r))) (res/Err "rope: line out of range"))
-      (t (let ((s0 (line-start r k)) (e0 (if (fx= k (nls r)) (rope-len r) (l2b r (fx+ k 1) 0))))
-           (res/Ok (substr-raw r s0 e0))))))
+      ((or (fx< k 0) (fx> k (rope-l r))) (res/Err "rope: line out of range"))
+      (t (let ((fast (line-in-leaf r k t)))
+           (if (not (null fast))
+             (res/Ok fast)
+             (let ((s0 (line-start r k)) (e0 (if (fx= k (rope-l r)) (rope-n r) (l2b r (fx+ k 1) 0))))
+               (res/Ok (substr-raw r s0 e0))))))))
 
   ;; (line . column) of byte offset i, the column counted in chars from the line start.
   (def rope-byte->line-col ((r Rope) (i i64)) -> (res/Result (pair i64 i64) str)
@@ -493,7 +600,7 @@
   ;; Byte offset of (line, column); the column may reach the line end (before its newline) but not pass it.
   (def rope-line-col->byte ((r Rope) (ln i64) (col i64)) -> (res/Result i64 str)
     (cond
-      ((or (fx< ln 0) (fx>= ln (rope-line-count r))) (res/Err "rope: line out of range"))
+      ((or (fx< ln 0) (fx> ln (rope-l r))) (res/Err "rope: line out of range"))
       ((fx< col 0) (res/Err "rope: column out of range"))
       (t (let* ((st (line-start r ln)) (c0 (b2c r st 0)) (cmax (fx- (b2c r (line-end r ln) 0) c0)))
            (if (fx> col cmax) (res/Err "rope: column out of range") (res/Ok (c2b r (fx+ c0 col) 0)))))))
@@ -502,81 +609,134 @@
   ;; Insert, delete and concat
   ;; ---------------------------------------------------------------------------
 
-  ;; Fast insert of s (at most 1024 bytes, cs chars and ls newlines) at offset i: rewrites one leaf with adjusted
-  ;; counts (or re-chunks it into up to three) and rebuilds the path, re-joining only where a height grew.
-  (def- ins-leaf ((r Rope) (i i64) (s str) (cs i64) (ls i64)) -> Rope
-    (match r
-      ((RLeaf t0 c l)
-       (if (fx<= (fx+ (len t0) (len s)) (leaf-max))
-         (RLeaf (cat (sub t0 0 i) s (sub t0 i (len t0))) (fx+ c cs) (fx+ l ls))
-         (of-str (cat (sub t0 0 i) s (sub t0 i (len t0))))))
-      ((RNode a b _h _n _c _l)
-       (let ((na (rope-len a)))
-         (if (fx< i na)
-           (let ((x (ins-leaf a i s cs ls))) (if (fx= (rope-height x) (rope-height a)) (node x b) (join x b)))
-           (let ((x (ins-leaf b (fx- i na) s cs ls))) (if (fx= (rope-height x) (rope-height b)) (node a x) (join a x))))))))
-
-  ;; Rope of s cut into balanced chunks (s already validated).
-  (def- mid-of ((s str)) -> Rope
-    (of-str s))
-
-  ;; Inserts s (validated) at offset i (validated).
-  (def- ins-raw ((r Rope) (i i64) (s str)) -> Rope
-    (cond
-      ((fx= (len s) 0) r)
-      ((fx= (rope-len r) 0) (of-str s))
-      ((fx<= (len s) (leaf-max)) (ins-leaf r i s (chars-in s 0 (len s)) (nls-in s 0 (len s) 0)))
-      (t (let ((p (split-at r i)))
-           (concat (concat (car p) (mid-of s)) (cdr p))))))
+  ;; Fast single-descent insert of s (at most 1024 bytes, ns bytes, cs chars, ls newlines) at offset i.
+  ;; Status: 1 = inserted with same height, 2 = height changed, 0 = bad char boundary.
+  (def- ins-leaf ((r Rope) (i i64) (s str) (ns i64) (cs i64) (ls i64)) -> (values i64 Rope)
+    (if (fx= (rope-h r) 1)
+      (let ((t0 (rope-s r)) (nt (rope-n r)))
+        (if (and (fx> i 0) (fx< i nt) (cont-p (byte t0 i)))
+          (values 0 r)
+          (let ((nw (fx+ nt ns)))
+            (if (fx<= nw (leaf-max))
+              (values 1 (mk-leaf (splice-insert t0 nt i s ns) nw (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)))
+              (values 2 (of-str (splice-insert t0 nt i s ns)))))))
+      (let ((na (rope-na r)))
+        (if (fx< i na)
+          (let ((a (rope-a r)))
+            (if (null a)
+              (values 0 r)
+              (bind ((st i64) (x Rope)) (ins-leaf a i s ns cs ls)
+                (cond
+                  ((fx= st 1)
+                   (values 1 (make-rope (rope-h r) (fx+ (rope-n r) ns) (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)
+                                        (fx+ na ns) (fx+ (rope-ca r) cs) "" x (rope-b r))))
+                  ((fx= st 2) (let ((j (join x (child-b r)))) (values (if (fx= (rope-h j) (rope-h r)) 1 2) j)))
+                  (t (values 0 r))))))
+          (let ((b (rope-b r)))
+            (if (null b)
+              (values 0 r)
+              (bind ((st i64) (x Rope)) (ins-leaf b (fx- i na) s ns cs ls)
+                (cond
+                  ((fx= st 1)
+                   (values 1 (make-rope (rope-h r) (fx+ (rope-n r) ns) (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)
+                                        na (rope-ca r) "" (rope-a r) x)))
+                  ((fx= st 2) (let ((j (join (child-a r) x))) (values (if (fx= (rope-h j) (rope-h r)) 1 2) j)))
+                  (t (values 0 r))))))))))
 
   ;; Inserts s at byte offset i under lim.
   (def rope-insert-with ((lim RopeLimits) (r Rope) (i i64) (s str)) -> (res/Result Rope str)
-    (let ((e (check-off r i)))
+    (let ((nr (rope-n r)) (ns (len s)))
       (cond
-        ((not (null e)) (res/Err e))
-        ((fx> (len s) (fx- (cap-of lim) (rope-len r))) (res/Err "rope: result exceeds max-bytes"))
-        ((not (rope-valid-utf8-p s)) (res/Err "rope: inserted text is not valid UTF-8"))
-        (t (res/Ok (ins-raw r i s))))))
+        ((or (fx< i 0) (fx> i nr)) (res/Err "rope: offset out of range"))
+        ((fx> ns (fx- (cap-of lim) nr))
+         (if (not (char-boundary-p r i))
+           (res/Err "rope: offset is not a char boundary")
+           (res/Err "rope: result exceeds max-bytes")))
+        ((fx= ns 0)
+         (if (not (char-boundary-p r i)) (res/Err "rope: offset is not a char boundary") (res/Ok r)))
+        ((fx= nr 0)
+         (if (not (utf8-from s 0 ns)) (res/Err "rope: inserted text is not valid UTF-8") (res/Ok (of-str s))))
+        ((fx<= ns (leaf-max))
+         (bind ((vok bool) (cs i64) (ls i64)) (validate-counts s ns)
+           (if (not vok)
+             (if (not (char-boundary-p r i))
+               (res/Err "rope: offset is not a char boundary")
+               (res/Err "rope: inserted text is not valid UTF-8"))
+             (bind ((st i64) (x Rope)) (ins-leaf r i s ns cs ls)
+               (if (fx> st 0) (res/Ok x) (res/Err "rope: offset is not a char boundary"))))))
+        (t (cond
+             ((not (char-boundary-p r i)) (res/Err "rope: offset is not a char boundary"))
+             ((not (utf8-from s 0 ns)) (res/Err "rope: inserted text is not valid UTF-8"))
+             (t (let ((p (split-at r i)))
+                  (res/Ok (concat (concat (car p) (of-str s)) (cdr p))))))))))
 
   ;; Inserts s at byte offset i under the default limits.
   (def rope-insert ((r Rope) (i i64) (s str)) -> (res/Result Rope str)
     (rope-insert-with (rope-default-limits) r i s))
 
-  ;; Fast delete of [i, j) inside one leaf when the shrunk leaf stays non-empty and either keeps >= 256 bytes or
-  ;; is the first or last leaf (edge flags fst/lst); nil when the general path is needed.
-  (def- del-leaf ((r Rope) (i i64) (j i64) (fst bool) (lst bool)) -> (? Rope)
-    (match r
-      ((RLeaf t0 c l)
-       (let ((m (fx- (len t0) (fx- j i))))
-         (if (and (fx> m 0) (or fst lst (fx>= m (leaf-min))))
-           (RLeaf (cat (sub t0 0 i) (sub t0 j (len t0))) (fx- c (chars-in t0 i j)) (fx- l (nls-in t0 i j 0)))
-           nil)))
-      ((RNode a b _h _n _c _l)
-       (let ((na (rope-len a)))
-         (cond
-           ((fx<= j na) (let ((x (del-leaf a i j fst nil))) (if (null x) nil (node x b))))
-           ((fx>= i na) (let ((x (del-leaf b (fx- i na) (fx- j na) nil lst))) (if (null x) nil (node a x))))
-           (t nil))))))
-
-  ;; Deletes [i, j) (validated, i < j).
-  (def- del-raw ((r Rope) (i i64) (j i64)) -> Rope
-    (let ((f (del-leaf r i j t t)))
-      (if (null f)
-        (let ((p (split-at r i)))
-          (concat (car p) (cdr (split-at (cdr p) (fx- j i)))))
-        f)))
+  ;; Fast single-descent delete of [i, j) (dn = j - i > 0) inside one leaf.
+  ;; Status: 1 = deleted in leaf, 0 = needs general split/concat, -1 = i or j is not a char boundary.
+  (def- del-leaf ((r Rope) (i i64) (j i64) (dn i64) (fst bool) (lst bool)) -> (values i64 Rope i64 i64)
+    (if (fx= (rope-h r) 1)
+      (let ((t0 (rope-s r)) (nt (rope-n r)))
+        (if (or (and (fx> i 0) (cont-p (byte t0 i)))
+                (and (fx< j nt) (cont-p (byte t0 j))))
+          (values -1 r 0 0)
+          (let ((m (fx- nt dn)))
+            (if (and (fx> m 0) (or fst lst (fx>= m (leaf-min))))
+              (bind ((dc i64) (dl i64)) (span-counts t0 i j)
+                (values 1 (mk-leaf (splice-delete t0 nt i j m) m (fx- (rope-c r) dc) (fx- (rope-l r) dl)) dc dl))
+              (values 0 r 0 0)))))
+      (let ((na (rope-na r)))
+        (cond
+          ((fx<= j na)
+           (let ((a (rope-a r)))
+             (if (null a)
+               (values 0 r 0 0)
+               (bind ((st i64) (x Rope) (dc i64) (dl i64)) (del-leaf a i j dn fst nil)
+                 (if (fx= st 1)
+                   (values 1 (make-rope (rope-h r) (fx- (rope-n r) dn) (fx- (rope-c r) dc) (fx- (rope-l r) dl)
+                                        (fx- na dn) (fx- (rope-ca r) dc) "" x (rope-b r)) dc dl)
+                   (values st r 0 0))))))
+          ((fx>= i na)
+           (let ((b (rope-b r)))
+             (if (null b)
+               (values 0 r 0 0)
+               (bind ((st i64) (x Rope) (dc i64) (dl i64)) (del-leaf b (fx- i na) (fx- j na) dn nil lst)
+                 (if (fx= st 1)
+                   (values 1 (make-rope (rope-h r) (fx- (rope-n r) dn) (fx- (rope-c r) dc) (fx- (rope-l r) dl)
+                                        na (rope-ca r) "" (rope-a r) x) dc dl)
+                   (values st r 0 0))))))
+          (t (values 0 r 0 0))))))
 
   ;; Deletes bytes [i, j).
   (def rope-delete ((r Rope) (i i64) (j i64)) -> (res/Result Rope str)
-    (let ((e (check-range r i j)))
+    (let ((nr (rope-n r)))
       (cond
-        ((not (null e)) (res/Err e))
-        ((fx= i j) (res/Ok r))
-        (t (res/Ok (del-raw r i j))))))
+        ((or (fx< i 0) (fx> i nr)) (res/Err "rope: offset out of range"))
+        ((fx< j i)
+         (if (not (char-boundary-p r i))
+           (res/Err "rope: offset is not a char boundary")
+           (res/Err "rope: range end before start")))
+        ((fx> j nr)
+         (if (not (char-boundary-p r i))
+           (res/Err "rope: offset is not a char boundary")
+           (res/Err "rope: offset out of range")))
+        ((fx= i j)
+         (if (not (char-boundary-p r i)) (res/Err "rope: offset is not a char boundary") (res/Ok r)))
+        (t (bind ((st i64) (x Rope) (_dc i64) (_dl i64)) (del-leaf r i j (fx- j i) t t)
+             (cond
+               ((fx= st 1) (res/Ok x))
+               ((fx= st -1) (res/Err "rope: offset is not a char boundary"))
+               (t (let ((e (check-range r i j)))
+                    (if (not (null e))
+                      (res/Err e)
+                      (let ((p (split-at r i)))
+                        (res/Ok (concat (car p) (cdr (split-at (cdr p) (fx- j i)))))))))))))))
 
   ;; Concatenation of a and b under lim.
   (def rope-concat-with ((lim RopeLimits) (a Rope) (b Rope)) -> (res/Result Rope str)
-    (if (fx> (rope-len b) (fx- (cap-of lim) (rope-len a)))
+    (if (fx> (rope-n b) (fx- (cap-of lim) (rope-n a)))
       (res/Err "rope: result exceeds max-bytes")
       (res/Ok (concat a b))))
 
@@ -651,12 +811,13 @@
   ;; Byte offset of the first occurrence of needle at or after start, or -1 when absent or start is out of range;
   ;; needles over 64 bytes use linear-time two-way matching, so no needle makes the search quadratic.
   (def rope-find ((r Rope) (needle str) (start i64)) -> i64
-    (cond
-      ((or (fx< start 0) (fx> start (rope-len r))) -1)
-      ((fx= (len needle) 0) start)
-      ((fx> (len needle) (fx- (rope-len r) start)) -1)
-      ((fx<= (len needle) 64) (find-loop r needle start (rope-len r)))
-      (t (let ((k (two-way (substr-raw r start (rope-len r)) needle))) (if (fx< k 0) -1 (fx+ start k))))))
+    (let ((nr (rope-n r)) (mn (len needle)))
+      (cond
+        ((or (fx< start 0) (fx> start nr)) -1)
+        ((fx= mn 0) start)
+        ((fx> mn (fx- nr start)) -1)
+        ((fx<= mn 64) (find-loop r needle start nr))
+        (t (let ((k (two-way (substr-raw r start nr) needle))) (if (fx< k 0) -1 (fx+ start k)))))))
 
   ;; Checks every invariant (balance, cached metrics, chunk sizes, UTF-8, interior chunks >= 256 bytes): nil when
   ;; all hold, else a description of the first violation.
@@ -664,12 +825,12 @@
     (let ((e (check-node r)))
       (cond
         ((not (null e)) e)
-        ((and (fx> (rope-leaf-count r) 1) (has-empty r)) "empty leaf")
+        ((and (fx> (leaf-count r) 1) (has-empty r)) "empty leaf")
         (t (check-interior (rope-chunks r) t)))))
 
   ;; True when some leaf is empty.
   (def- has-empty ((r Rope)) -> bool
-    (match r ((RLeaf s _c _l) (fx= (len s) 0)) ((RNode a b _h _n _c _l) (or (has-empty a) (has-empty b)))))
+    (if (fx= (rope-h r) 1) (fx= (rope-n r) 0) (or (has-empty (child-a r)) (has-empty (child-b r)))))
 
   ;; Violation among the chunks xs (fst set for the first chunk): interior chunks under 256 bytes.
   (def- check-interior ((xs (list str)) (fst bool)) -> (? str)
@@ -680,26 +841,28 @@
 
   ;; Violation in r's balance, metrics, chunk sizes or UTF-8, or nil.
   (def- check-node ((r Rope)) -> (? str)
-    (match r
-      ((RLeaf s c l)
-       (cond
-         ((fx> (len s) (leaf-max)) "leaf over 1024 bytes")
-         ((not (rope-valid-utf8-p s)) "leaf is not valid UTF-8")
-         ((not (fx= c (chars-in s 0 (len s)))) "leaf char count")
-         ((not (fx= l (nls-in s 0 (len s) 0))) "leaf newline count")
-         (t nil)))
-      ((RNode a b h n c l)
-       (let ((ea (check-node a)) (eb (check-node b)))
-         (cond
-           ((not (null ea)) ea)
-           ((not (null eb)) eb)
-           ((fx> (fxabs (fx- (rope-height a) (rope-height b))) 1) "unbalanced node")
-           ((not (fx= h (rope-height (node a b)))) "node height")
-           ((not (and (fx= n (fx+ (rope-len a) (rope-len b))) (fx= c (fx+ (rope-char-len a) (rope-char-len b)))
-                      (fx= l (fx+ (nls a) (nls b)))))
-            "node metrics")
-           ((or (fx= (rope-len a) 0) (fx= (rope-len b) 0)) "empty child")
-           (t nil))))))
+    (if (fx= (rope-h r) 1)
+      (let ((s (rope-s r)))
+        (cond
+          ((not (fx= (rope-n r) (len s))) "leaf byte length")
+          ((fx> (len s) (leaf-max)) "leaf over 1024 bytes")
+          ((not (utf8-from s 0 (len s))) "leaf is not valid UTF-8")
+          ((not (fx= (rope-c r) (chars-in s 0 (len s)))) "leaf char count")
+          ((not (fx= (rope-l r) (nls-in s 0 (len s) 0))) "leaf newline count")
+          (t nil)))
+      (let* ((a (child-a r)) (b (child-b r)) (ea (check-node a)) (eb (check-node b)))
+        (cond
+          ((not (null ea)) ea)
+          ((not (null eb)) eb)
+          ((fx> (fxabs (fx- (rope-h a) (rope-h b))) 1) "unbalanced node")
+          ((not (fx= (rope-h r) (rope-h (node a b)))) "node height")
+          ((not (and (fx= (rope-na r) (rope-n a)) (fx= (rope-ca r) (rope-c a))
+                     (fx= (rope-n r) (fx+ (rope-n a) (rope-n b)))
+                     (fx= (rope-c r) (fx+ (rope-c a) (rope-c b)))
+                     (fx= (rope-l r) (fx+ (rope-l a) (rope-l b)))))
+           "node metrics")
+          ((or (fx= (rope-n a) 0) (fx= (rope-n b) 0)) "empty child")
+          (t nil)))))
 
   ;; Absolute value.
   (def- fxabs ((x i64)) -> i64

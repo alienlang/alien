@@ -5,7 +5,8 @@
   (import prob_limits :as p)
   (import ml.math_pure :as m)
   (export ChainMarginals chainmarginals-log-z chainmarginals-nodes chainmarginals-edges
-    ChainPath chainpath-score chainpath-states chain-marginals chain-viterbi chain-fits?)
+    ChainPath chainpath-score chainpath-states chain-marginals chain-viterbi chain-fits?
+    chain-panel! chain-mv0!)
 
   ;; Adjacent pair probabilities are ordered by time, predecessor, then successor.
   (struct ChainMarginals (log-z f64) (nodes f64-vec) (edges f64-vec))
@@ -45,7 +46,7 @@
   (def- safe-range? ((lo f64) (hi f64) (lz f64)) -> bool
     (and (not (f64= hi lz)) (not (f64> (f64- hi lo) 50.0))))
 
-  ;; Transposes a k x k square matrix so forward transitions read with unit stride.
+  ;; Transposes a k x k square matrix so log-domain forward transitions read with unit stride.
   (def- transpose-sq ((src f64-vec) (k i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
     (cond
       ((fx= i k) out)
@@ -70,154 +71,200 @@
               (exp-shifted e off stop hi lz em)
               (f64-vec-set me (fx/ off k) hi)))))))
 
-  ;; Computes a 4x-unrolled unit-stride inner product of a[ao..ao+k) and b[bo..bo+k).
-  (def- dot4 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+  ;; Copies source lanes (i0 + c, j) into consecutive panel lanes starting at w, for every j.
+  (def- panel-run! ((src &f64-vec) (rs i64) (cs i64) (i0 i64) (width i64) (k i64) (j i64) (c i64) (w i64)
+                    (out !f64-vec)) -> !f64-vec
     (cond
-      ((fx<= (fx+ i 4) k)
-       (let* ((p0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))
-              (p1 (f64* (f64-vec-ref a (fx+ ao (fx+ i 1))) (f64-vec-ref b (fx+ bo (fx+ i 1)))))
-              (p2 (f64* (f64-vec-ref a (fx+ ao (fx+ i 2))) (f64-vec-ref b (fx+ bo (fx+ i 2)))))
-              (p3 (f64* (f64-vec-ref a (fx+ ao (fx+ i 3))) (f64-vec-ref b (fx+ bo (fx+ i 3))))))
-         (dot4 a ao b bo (fx+ i 4) k (f64+ acc (f64+ (f64+ p0 p1) (f64+ p2 p3))))))
-      ((fx< i k)
-       (dot4 a ao b bo (fx+ i 1) k (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))))
-      (t acc)))
+      ((fx>= j k) out)
+      ((fx>= c width) (panel-run! src rs cs i0 width k (fx+ j 1) 0 w out))
+      (t (panel-run! src rs cs i0 width k j (fx+ c 1) (fx+ w 1)
+           (f64-vec-set out w (f64-vec-ref src (fx+ (fx* (fx+ i0 c) rs) (fx* j cs))))))))
 
-  ;; Scales a contiguous slice [i..end) of dst in place by s via 4x two-latch SLP.
+  ;; Builds an 8-wide panel of matrix entry (i, j) = src[i*rs + j*cs] in place into out.
+  (def chain-panel! ((src &f64-vec) (rs i64) (cs i64) (k i64) (i0 i64) (out !f64-vec)) -> !f64-vec
+    (let ((left (fx- k i0)) (w (fx* i0 k)))
+      (cond
+        ((fx>= left 8) (chain-panel! src rs cs k (fx+ i0 8) (panel-run! src rs cs i0 8 k 0 0 w out)))
+        ((fx>= left 4) (chain-panel! src rs cs k (fx+ i0 4) (panel-run! src rs cs i0 4 k 0 0 w out)))
+        ((fx>= left 1) (chain-panel! src rs cs k (fx+ i0 1) (panel-run! src rs cs i0 1 k 0 0 w out)))
+        (t out))))
+
+  ;; Builds an immutable 8-wide panel for local chain-marginals-lin.
+  (def- panel! ((src f64-vec) (rs i64) (cs i64) (k i64) (i0 i64) (out !f64-vec)) -> f64-vec
+    (chain-panel! src rs cs k i0 out))
+
+  ;; Product of panel lane q + c with source weight x.
+  (defmacro pq (p q c x) `(f64* (f64-vec-ref ,p (fx+ ,q ,c)) ,x))
+
+  ;; 8-way tree reduction of panel lanes q..q+7 against x0..x7.
+  (defmacro tree8-m (p q x0 x1 x2 x3 x4 x5 x6 x7)
+    `(f64+ (f64+ (f64+ (pq ,p ,q 0 ,x0) (pq ,p ,q 1 ,x1)) (f64+ (pq ,p ,q 2 ,x2) (pq ,p ,q 3 ,x3)))
+           (f64+ (f64+ (pq ,p ,q 4 ,x4) (pq ,p ,q 5 ,x5)) (f64+ (pq ,p ,q 6 ,x6) (pq ,p ,q 7 ,x7)))))
+
+  ;; First 8-state panel block into dst[0..k) in step-1 BCE order.
+  (def- lin-tree8-first! ((p &f64-vec) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
+                          (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let ((q (fx* 8 j)))
+        (lin-tree8-first! p x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
+          (f64-vec-set dst j (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7))))))
+
+  ;; Accumulates an 8-state panel block into dst[0..k) in step-1 BCE order.
+  (def- lin-tree8! ((p &f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
+                    (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let ((q (fx+ pb (fx* 8 j))))
+        (lin-tree8! p pb x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
+          (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7)))))))
+
+  ;; Accumulates a 4-state panel block into dst[0..k) in step-1 BCE order.
+  (def- lin-tree4! ((p &f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let ((q (fx+ pb (fx* 4 j))))
+        (lin-tree4! p pb x0 x1 x2 x3 k (fx+ j 1)
+          (f64-vec-set dst j (f64+ (f64-vec-ref dst j)
+                               (f64+ (f64+ (pq p q 0 x0) (pq p q 1 x1))
+                                     (f64+ (pq p q 2 x2) (pq p q 3 x3)))))))))
+
+  ;; Accumulates one trailing source stripe into dst[0..k) in step-1 BCE order.
+  (def- lin-seq1! ((p &f64-vec) (pb i64) (x f64) (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j k) dst
+      (lin-seq1! p pb x k (fx+ j 1) (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (f64* (f64-vec-ref p (fx+ pb j)) x))))))
+
+  ;; Zeroes dst[0..k) in step-1 BCE order.
+  (def- zero-k ((dst !f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) dst (zero-k (f64-vec-set dst i 0.0) (fx+ i 1) k)))
+
+  ;; Panel mat-vec dst[0..k) += panel * x[xo..xo+k) for sources starting at i0.
+  (def- lin-mv! ((p &f64-vec) (x &f64-vec) (xo i64) (k i64) (i0 i64) (dst !f64-vec)) -> !f64-vec
+    (let ((left (fx- k i0)) (pb (fx* i0 k)) (b (fx+ xo i0)))
+      (cond
+        ((fx>= left 8)
+         (lin-mv! p x xo k (fx+ i0 8)
+           (lin-tree8! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
+             (f64-vec-ref x (fx+ b 4)) (f64-vec-ref x (fx+ b 5)) (f64-vec-ref x (fx+ b 6)) (f64-vec-ref x (fx+ b 7))
+             k 0 dst)))
+        ((fx>= left 4)
+         (lin-mv! p x xo k (fx+ i0 4)
+           (lin-tree4! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
+             k 0 dst)))
+        ((fx>= left 1) (lin-mv! p x xo k (fx+ i0 1) (lin-seq1! p pb (f64-vec-ref x b) k 0 dst)))
+        (t dst))))
+
+  ;; Full panel mat-vec into dst[0..k); shared by pgm_chain and pgm_hmm to avoid Wasm32 duplication.
+  (def chain-mv0! ((p &f64-vec) (x &f64-vec) (xo i64) (k i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx< k 8) (lin-mv! p x xo k 0 (zero-k dst 0 k))
+      (lin-mv! p x xo k 8
+        (lin-tree8-first! p (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
+          (f64-vec-ref x (fx+ xo 4)) (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7))
+          k 0 dst))))
+
+  ;; Step-1 unit-stride inner product of a[ao..ao+k) and b[bo..bo+k) (enters BCE for k >= 8).
+  (def- dot1 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
+    (if (fx>= i k) acc
+      (dot1 a ao b bo (fx+ i 1) k (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))))))
+
+  ;; Scales slice [i..end) of dst in place by s in step-1 BCE order.
   (def- scale-slice ((dst !f64-vec) (i i64) (end i64) (s f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let ((v0 (f64* (f64-vec-ref dst i) s)) (v1 (f64* (f64-vec-ref dst (fx+ i 1)) s))
-             (v2 (f64* (f64-vec-ref dst (fx+ i 2)) s)) (v3 (f64* (f64-vec-ref dst (fx+ i 3)) s)))
-         (scale-slice (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i v0) (fx+ i 1) v1)
-           (fx+ i 2) v2) (fx+ i 3) v3) (fx+ i 4) end s)))
-      ((fx< i end) (scale-slice (f64-vec-set dst i (f64* (f64-vec-ref dst i) s)) (fx+ i 1) end s))
-      (t dst)))
+    (if (fx>= i end) dst (scale-slice (f64-vec-set dst i (f64* (f64-vec-ref dst i) s)) (fx+ i 1) end s)))
 
-  ;; Copies a[ao..ao+k) into dst[do..do+k) via 4x two-latch SLP.
-  (def- copy-row4 ((src &f64-vec) (so i64) (dst !f64-vec) (do i64) (i i64) (k i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) k)
-       (let ((s (fx+ so i)) (d (fx+ do i)))
-         (copy-row4 src so (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src s))
-           (fx+ d 1) (f64-vec-ref src (fx+ s 1))) (fx+ d 2) (f64-vec-ref src (fx+ s 2)))
-           (fx+ d 3) (f64-vec-ref src (fx+ s 3))) do (fx+ i 4) k)))
-      ((fx< i k) (copy-row4 src so (f64-vec-set dst (fx+ do i) (f64-vec-ref src (fx+ so i))) do (fx+ i 1) k))
-      (t dst)))
+  ;; Copies src[so..so+k) into dst[do..do+k) in step-1 BCE order.
+  (def- copy-row1 ((src &f64-vec) (so i64) (dst !f64-vec) (do i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) dst
+      (copy-row1 src so (f64-vec-set dst (fx+ do i) (f64-vec-ref src (fx+ so i))) do (fx+ i 1) k)))
 
-  ;; Sums a contiguous slice [i..end) via 4x unrolling for normalization denominators.
+  ;; Sums a contiguous slice [i..end) in step-1 BCE order.
   (def- sum-slice ((v &f64-vec) (i i64) (end i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (sum-slice v (fx+ i 4) end
-         (f64+ acc (f64+ (f64+ (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)))
-                         (f64+ (f64-vec-ref v (fx+ i 2)) (f64-vec-ref v (fx+ i 3)))))))
-      ((fx< i end) (sum-slice v (fx+ i 1) end (f64+ acc (f64-vec-ref v i))))
-      (t acc)))
+    (if (fx>= i end) acc (sum-slice v (fx+ i 1) end (f64+ acc (f64-vec-ref v i)))))
 
   ;; Computes initial linear alpha[0, j] = s_lin[j] * em[0, j] in place.
   (def- lin-init ((sl &f64-vec) (em &f64-vec) (j i64) (k i64) (alpha !f64-vec)) -> !f64-vec
     (if (fx= j k) alpha
       (lin-init sl em (fx+ j 1) k (f64-vec-set alpha j (f64* (f64-vec-ref sl j) (f64-vec-ref em j))))))
 
-  ;; Computes one linear forward row alpha[off, j] = (alpha[prev] . at[j]) * em[off + j].
-  (def- lin-fwd-row ((alpha !f64-vec) (at &f64-vec) (em &f64-vec) (prev i64) (off i64)
-                     (j i64) (k i64)) -> !f64-vec
-    (if (fx= j k) alpha
-      (let ((v (f64* (dot4 alpha prev at (fx* j k) 0 k 0.0) (f64-vec-ref em (fx+ off j)))))
-        (lin-fwd-row (f64-vec-set alpha (fx+ off j) v) at em prev off (fx+ j 1) k))))
+  ;; Multiplies predicted forward row pred[0..k) by em[off..off+k) into alpha[off..off+k) in step-1 BCE order.
+  (def- lin-emit-row ((alpha !f64-vec) (pred &f64-vec) (em &f64-vec) (off i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) alpha
+      (lin-emit-row (f64-vec-set alpha (fx+ off j) (f64* (f64-vec-ref pred j) (f64-vec-ref em (fx+ off j))))
+        pred em off (fx+ j 1) k)))
 
-  ;; Runs Rabiner-scaled linear forward pass with Kahan log-partition accumulation.
-  (def- lin-fwd ((at f64-vec) (em f64-vec) (me f64-vec) (ma f64) (off i64) (n i64) (k i64)
-                 (total f64) (err f64) (alpha !f64-vec)) -> (r/Option Alpha)
+  ;; Runs Rabiner-scaled linear forward pass with 8-wide panel mat-vec and Kahan log-partition accumulation.
+  (def- lin-fwd ((pf f64-vec) (em f64-vec) (me f64-vec) (ma f64) (off i64) (n i64) (k i64)
+                 (total f64) (err f64) (pred !f64-vec) (alpha !f64-vec)) -> (r/Option Alpha)
     (if (fx= off n) (r/Some (make-Alpha alpha total))
-      (let* (((a1 !f64-vec) (lin-fwd-row alpha at em (fx- off k) off 0 k))
+      (let* (((p1 !f64-vec) (chain-mv0! pf alpha (fx- off k) k pred))
+             ((a1 !f64-vec) (lin-emit-row alpha p1 em off 0 k))
              (stop (fx+ off k))
              (ct (sum-slice a1 off stop 0.0)))
         (if (not (f64> ct 1.0e-50)) (r/None)
           (let* ((y (f64- (f64+ (f64+ ma (f64-vec-ref me (fx/ off k))) (m/log ct)) err))
                  (val (f64+ total y)))
-            (lin-fwd at em me ma stop n k val (f64- (f64- val total) y)
-              (scale-slice a1 off stop (f64/ 1.0 ct))))))))
+            (lin-fwd pf em me ma stop n k val (f64- (f64- val total) y)
+              p1 (scale-slice a1 off stop (f64/ 1.0 ct))))))))
 
-  ;; Forms rhs[j] = em[next + j] * beta[j] in place via 4x two-latch SLP.
-  (def- lin-rhs ((em &f64-vec) (next i64) (beta &f64-vec) (j i64) (k i64) (rhs !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((v0 (f64* (f64-vec-ref em (fx+ next j)) (f64-vec-ref beta j)))
-              (v1 (f64* (f64-vec-ref em (fx+ next (fx+ j 1))) (f64-vec-ref beta (fx+ j 1))))
-              (v2 (f64* (f64-vec-ref em (fx+ next (fx+ j 2))) (f64-vec-ref beta (fx+ j 2))))
-              (v3 (f64* (f64-vec-ref em (fx+ next (fx+ j 3))) (f64-vec-ref beta (fx+ j 3)))))
-         (lin-rhs em next beta (fx+ j 4) k
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set rhs j v0) (fx+ j 1) v1)
-             (fx+ j 2) v2) (fx+ j 3) v3))))
-      ((fx< j k)
-       (lin-rhs em next beta (fx+ j 1) k
-         (f64-vec-set rhs j (f64* (f64-vec-ref em (fx+ next j)) (f64-vec-ref beta j)))))
-      (t rhs)))
+  ;; Forms rhs[j] = em[next + j] * beta[j] in step-1 BCE order.
+  (def- lin-rhs ((rhs !f64-vec) (em &f64-vec) (next i64) (beta &f64-vec) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) rhs
+      (lin-rhs (f64-vec-set rhs j (f64* (f64-vec-ref em (fx+ next j)) (f64-vec-ref beta j)))
+        em next beta (fx+ j 1) k)))
 
-  ;; Computes unnormalized beta_nxt[i] = a[i] . rhs in place.
-  (def- lin-bwd-row ((a &f64-vec) (rhs &f64-vec) (i i64) (k i64) (bn !f64-vec)) -> !f64-vec
-    (if (fx= i k) bn
-      (lin-bwd-row a rhs (fx+ i 1) k (f64-vec-set bn i (dot4 a (fx* i k) rhs 0 0 k 0.0)))))
+  ;; Writes normalized node posteriors nodes[off + i] = alpha[off + i] * bn[i] * inv-z in step-1 BCE order.
+  (def- lin-write-nodes ((out !f64-vec) (alpha &f64-vec) (bn &f64-vec) (off i64) (inv-z f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) out
+      (let ((d (fx+ off i)))
+        (lin-write-nodes (f64-vec-set out d (f64* (f64* (f64-vec-ref alpha d) (f64-vec-ref bn i)) inv-z))
+          alpha bn off inv-z (fx+ i 1) k))))
 
-  ;; Writes normalized node posteriors nodes[off + i] = alpha[off + i] * bn[i] * inv-z via 4x SLP.
-  (def- lin-write-nodes ((alpha &f64-vec) (bn &f64-vec) (off i64) (inv-z f64) (i i64) (k i64) (out !f64-vec)) -> !f64-vec
+  ;; Writes 4 rows of edge posteriors simultaneously in step-1 BCE order (reads rhs[j] once for 4 rows).
+  (def- lin-edge-r4 ((out !f64-vec) (a &f64-vec) (rhs &f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                     (a0 i64) (a1 i64) (a2 i64) (a3 i64) (q i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) out
+      (let* ((rj (f64-vec-ref rhs j))
+             (i0 (fx+ a0 j)) (i1 (fx+ a1 j)) (i2 (fx+ a2 j)) (i3 (fx+ a3 j))
+             ((t0 !f64-vec) (f64-vec-set out (fx+ q i0) (f64* s0 (f64* (f64-vec-ref a i0) rj))))
+             ((t1 !f64-vec) (f64-vec-set t0 (fx+ q i1) (f64* s1 (f64* (f64-vec-ref a i1) rj))))
+             ((t2 !f64-vec) (f64-vec-set t1 (fx+ q i2) (f64* s2 (f64* (f64-vec-ref a i2) rj))))
+             ((t3 !f64-vec) (f64-vec-set t2 (fx+ q i3) (f64* s3 (f64* (f64-vec-ref a i3) rj)))))
+        (lin-edge-r4 t3 a rhs s0 s1 s2 s3 a0 a1 a2 a3 q (fx+ j 1) k))))
+
+  ;; Writes one row of edge posteriors out[do + j] = sc * a[ao + j] * rhs[j] in step-1 BCE order.
+  (def- lin-edge-r1 ((out !f64-vec) (a &f64-vec) (ao i64) (rhs &f64-vec) (sc f64) (do i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) out
+      (lin-edge-r1 (f64-vec-set out (fx+ do j) (f64* sc (f64* (f64-vec-ref a (fx+ ao j)) (f64-vec-ref rhs j))))
+        a ao rhs sc do (fx+ j 1) k)))
+
+  ;; Writes all k x k pair posteriors for transition off -> off+k directly into edge-out, 4 rows at a time.
+  (def- lin-write-edges ((out !f64-vec) (a &f64-vec) (alpha &f64-vec) (rhs &f64-vec) (off i64) (q i64) (inv-z f64)
+                         (i i64) (k i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) k)
-       (let* ((d (fx+ off i))
-              (v0 (f64* (f64* (f64-vec-ref alpha d) (f64-vec-ref bn i)) inv-z))
-              (v1 (f64* (f64* (f64-vec-ref alpha (fx+ d 1)) (f64-vec-ref bn (fx+ i 1))) inv-z))
-              (v2 (f64* (f64* (f64-vec-ref alpha (fx+ d 2)) (f64-vec-ref bn (fx+ i 2))) inv-z))
-              (v3 (f64* (f64* (f64-vec-ref alpha (fx+ d 3)) (f64-vec-ref bn (fx+ i 3))) inv-z)))
-         (lin-write-nodes alpha bn off inv-z (fx+ i 4) k
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out d v0) (fx+ d 1) v1)
-             (fx+ d 2) v2) (fx+ d 3) v3))))
+       (let* ((s0 (f64* (f64-vec-ref alpha (fx+ off i)) inv-z))
+              (s1 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 1))) inv-z))
+              (s2 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 2))) inv-z))
+              (s3 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 3))) inv-z))
+              (a0 (fx* i k)))
+         (lin-write-edges (lin-edge-r4 out a rhs s0 s1 s2 s3 a0 (fx+ a0 k) (fx+ a0 (fx* 2 k)) (fx+ a0 (fx* 3 k)) q 0 k)
+           a alpha rhs off q inv-z (fx+ i 4) k)))
       ((fx< i k)
-       (let ((d (fx+ off i)))
-         (lin-write-nodes alpha bn off inv-z (fx+ i 1) k
-           (f64-vec-set out d (f64* (f64* (f64-vec-ref alpha d) (f64-vec-ref bn i)) inv-z)))))
+       (let ((sc (f64* (f64-vec-ref alpha (fx+ off i)) inv-z)) (ik (fx* i k)))
+         (lin-write-edges (lin-edge-r1 out a ik rhs sc (fx+ q ik) 0 k) a alpha rhs off q inv-z (fx+ i 1) k)))
       (t out)))
-
-  ;; Writes one row of edge posteriors out[do + j] = sc * a[ao + j] * rhs[j] via 4x two-latch SLP.
-  (def- lin-edge-j ((a &f64-vec) (ao i64) (rhs &f64-vec) (sc f64) (do i64) (j i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((v0 (f64* sc (f64* (f64-vec-ref a (fx+ ao j)) (f64-vec-ref rhs j))))
-              (v1 (f64* sc (f64* (f64-vec-ref a (fx+ ao (fx+ j 1))) (f64-vec-ref rhs (fx+ j 1)))))
-              (v2 (f64* sc (f64* (f64-vec-ref a (fx+ ao (fx+ j 2))) (f64-vec-ref rhs (fx+ j 2)))))
-              (v3 (f64* sc (f64* (f64-vec-ref a (fx+ ao (fx+ j 3))) (f64-vec-ref rhs (fx+ j 3))))))
-         (lin-edge-j a ao rhs sc do (fx+ j 4) k
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out (fx+ do j) v0)
-             (fx+ do (fx+ j 1)) v1) (fx+ do (fx+ j 2)) v2) (fx+ do (fx+ j 3)) v3))))
-      ((fx< j k)
-       (lin-edge-j a ao rhs sc do (fx+ j 1) k
-         (f64-vec-set out (fx+ do j) (f64* sc (f64* (f64-vec-ref a (fx+ ao j)) (f64-vec-ref rhs j))))))
-      (t out)))
-
-  ;; Writes all k x k pair posteriors for transition off -> off+k directly into edge-out.
-  (def- lin-write-edges ((a &f64-vec) (alpha &f64-vec) (rhs &f64-vec) (off i64) (q i64) (inv-z f64)
-                         (i i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i k) out
-      (let ((sc (f64* (f64-vec-ref alpha (fx+ off i)) inv-z)) (ik (fx* i k)))
-        (lin-write-edges a alpha rhs off q inv-z (fx+ i 1) k
-          (lin-edge-j a ik rhs sc (fx+ q ik) 0 k out)))))
 
   ;; Fused zero-alloc backward pass producing node and optional edge posteriors in one sweep.
-  (def- lin-bwd ((a f64-vec) (alpha f64-vec) (em f64-vec) (off i64) (q i64) (k i64) (kk i64)
+  (def- lin-bwd ((a f64-vec) (pb f64-vec) (alpha f64-vec) (em f64-vec) (off i64) (q i64) (k i64) (kk i64)
                  (pairs bool) (log-z f64) (beta !f64-vec) (bn !f64-vec) (rhs !f64-vec)
                  (nodes-out !f64-vec) (edges-out !f64-vec)) -> (r/Option ChainMarginals)
     (if (fx< off 0) (r/Some (make-ChainMarginals log-z nodes-out edges-out))
-      (let* (((rhs1 !f64-vec) (lin-rhs em (fx+ off k) beta 0 k rhs))
-             ((bn1 !f64-vec) (lin-bwd-row a rhs1 0 k bn))
+      (let* (((rhs1 !f64-vec) (lin-rhs rhs em (fx+ off k) beta 0 k))
+             ((bn1 !f64-vec) (chain-mv0! pb rhs1 0 k bn))
              (bt (sum-slice bn1 0 k 0.0))
-             (z (dot4 alpha off bn1 0 0 k 0.0)))
+             (z (dot1 alpha off bn1 0 0 k 0.0)))
         (if (or (not (f64> bt 1.0e-50)) (not (f64> z 1.0e-50))) (r/None)
           (let* ((inv-z (f64/ 1.0 z))
-                 ((no1 !f64-vec) (lin-write-nodes alpha bn1 off inv-z 0 k nodes-out))
-                 ((eo1 !f64-vec) (if pairs (lin-write-edges a alpha rhs1 off q inv-z 0 k edges-out) edges-out))
+                 ((no1 !f64-vec) (lin-write-nodes nodes-out alpha bn1 off inv-z 0 k))
+                 ((eo1 !f64-vec) (if pairs (lin-write-edges edges-out a alpha rhs1 off q inv-z 0 k) edges-out))
                  ((bnext !f64-vec) (scale-slice bn1 0 k (f64/ 1.0 bt))))
-            (lin-bwd a alpha em (fx- off k) (fx- q kk) k kk pairs log-z bnext beta rhs1 no1 eo1))))))
+            (lin-bwd a pb alpha em (fx- off k) (fx- q kk) k kk pairs log-z bnext beta rhs1 no1 eo1))))))
 
   ;; Attempts Rabiner-scaled linear-domain forward-backward; returns None if log-domain fallback is required.
   (def- chain-marginals-lin ((s f64-vec) (a0 f64-vec) (e f64-vec) (k i64) (n i64) (kk i64)
@@ -233,18 +280,19 @@
                (let* ((em (car em-me)) (me (cdr em-me))
                       (sl (exp-shifted s 0 k s-hi lz (f64-vec-make k 0.0)))
                       (al (if (fx= n k) (f64-vec-make 0 0.0) (exp-shifted a0 0 kk a-hi lz (f64-vec-make kk 0.0))))
-                      (at (if (fx= n k) al (transpose-sq al k 0 0 (f64-vec-make kk 0.0))))
+                      (pf (if (fx= n k) al (panel! al k 1 k 0 (f64-vec-make kk 0.0))))
                       ((a-buf !f64-vec) (lin-init sl em 0 k (f64-vec-make n 0.0)))
                       (c0 (sum-slice a-buf 0 k 0.0)))
                  (if (not (f64> c0 1.0e-50)) (r/None)
                    (let* ((tot0 (f64+ (f64+ s-hi (f64-vec-ref me 0)) (m/log c0)))
                           ((a-norm !f64-vec) (scale-slice a-buf 0 k (f64/ 1.0 c0))))
-                     (match (lin-fwd at em me a-hi k n k tot0 0.0 a-norm)
+                     (match (lin-fwd pf em me a-hi k n k tot0 0.0 (f64-vec-make k 0.0) a-norm)
                        ((r/None) (r/None))
                        ((r/Some alpha)
                         (let* ((f (alpha-rows alpha)) (last-off (fx- n k))
-                               ((no0 !f64-vec) (copy-row4 f last-off (f64-vec-make n 0.0) last-off 0 k)))
-                          (lin-bwd al f em (fx- last-off k) (fx- nx kk) k kk pairs (alpha-total alpha)
+                               (pb (if (fx= n k) al (panel! al 1 k k 0 (f64-vec-make kk 0.0))))
+                               ((no0 !f64-vec) (copy-row1 f last-off (f64-vec-make n 0.0) last-off 0 k)))
+                          (lin-bwd al pb f em (fx- last-off k) (fx- nx kk) k kk pairs (alpha-total alpha)
                             (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
                             no0 (f64-vec-make nx 0.0)))))))))))))))
 
@@ -314,7 +362,7 @@
         (let* ((z (m/log (expsum row 0 k mx 0.0))) (y (f64- (f64+ mx z) err))
                (val (f64+ total y)) (stop (fx+ off k))
                ((n1 !f64-vec) (write-row row 0 k 0 mx z norm))
-               ((buf !f64-vec) (copy-row4 n1 0 out off 0 k)))
+               ((buf !f64-vec) (copy-row1 n1 0 out off 0 k)))
           (if (fx= stop n) (r/Ok (make-Alpha buf val))
             (advance-log at e (message-log n1 at e stop k nil lz 0 row) n1 stop k n
               lz val (f64- (f64- val total) y) buf))))))
@@ -328,7 +376,7 @@
              ((row1 !f64-vec) (message-log rhs1 a e 0 k t lz 0 row))
              (mx (peak row1 0 k lz))
              ((src1 !f64-vec) (write-row row1 0 k 0 mx (m/log (expsum row1 0 k mx 0.0)) src))
-             ((buf1 !f64-vec) (copy-row4 src1 0 buf q 0 k)))
+             ((buf1 !f64-vec) (copy-row1 src1 0 buf q 0 k)))
         (retreat-log a e src1 rhs1 row1 q k lz buf1))))
 
   ;; Normalizes each node row using both log directions without per-step allocations.
