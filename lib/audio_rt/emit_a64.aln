@@ -7,7 +7,7 @@
 (module audio_rt.emit_a64
   (export
     A64Parts make-a64parts a64parts-text a64parts-rodata a64parts-rodata-align a64parts-syms a64parts-rels
-    emit-a64-parts emit-a64-elf emit-a64-macho)
+    emit-a64-parts emit-a64-elf emit-a64-macho emit-a64-macho-minos)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -1698,14 +1698,19 @@
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: elf audit failed: " (car errs))))))))))
 
   ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`)
-  ;; for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`).
-  (def emit-a64-macho ((p sc/Program) (platform i64)) -> (res/Result str str)
+  ;; for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`) with explicit packed `minos` version.
+  (def emit-a64-macho-minos ((p sc/Program) (platform i64) (minos i64)) -> (res/Result str str)
     (match (emit-a64-parts p)
       ((res/Err m) (res/Err m))
       ((res/Ok pt)
-       (match (om/emit-macho64-reloc platform (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
-                                     (A64Parts-syms pt) (A64Parts-rels pt))
+       (match (om/emit-macho64-reloc-minos platform minos (A64Parts-text pt) (A64Parts-rodata pt)
+                                           (A64Parts-rodata-align pt) (A64Parts-syms pt) (A64Parts-rels pt))
          ((res/Err m) (res/Err m))
          ((res/Ok bs)
           (let ((errs (au/audit-a64-macho p platform bs)))
-            (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: macho audit failed: " (car errs)))))))))))
+            (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: macho audit failed: " (car errs))))))))))
+
+  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`)
+  ;; for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 12.0`).
+  (def emit-a64-macho ((p sc/Program) (platform i64)) -> (res/Result str str)
+    (emit-a64-macho-minos p platform (om/default-minos platform))))
