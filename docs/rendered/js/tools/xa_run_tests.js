@@ -3243,6 +3243,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       "r434fe",
       xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o1-mv-leaf-abi-r4", "", [
+      repo,
+      needCd,
+      "o1mvleaf",
+      xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
+      envS
     ])
   ];
 }
