@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -14,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -365,15 +366,38 @@ def xa_gtyp_join2(t1, t2, dyn):
 def xa_gtyp_join2_strict(t1, t2, dyn, strict_p):
     return xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn, 0, strict_p))
 
-# Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+# Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+# name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 def xa_gtyp_env_rebind(vn, tp, alias, env):
-    tm = xa_avl_put(vn, tp, head(env))
+    tm0 = head(env)
+    shd = (xa_sb_has_p(vn, tm0) if (not (tm0 is None)) else None)
+    tm = xa_avl_put(vn, tp, tm0)
     vt0 = tail(env)
-    vkey = (" ?ver:" + vn)
-    ver = xa_sb_get_val(vkey, vt0)
-    nver = ((ver + 1) if (al_truthy(ver) or al_truthy(xa_sb_has_p(vkey, vt0))) else 1)
-    vt1 = xa_avl_put(vn, None, vt0)
-    return cons(tm, map_put(map_put(map_put(vt1, (" ?al:" + vn), alias), (" ?le:" + vn), None), vkey, nver))
+    vempty = (al_bool((vt0 is None)) or al_bool(al_num_eq(al_len(vt0), 0)))
+    if (not al_truthy(shd)):
+        return cons(
+            tm,
+            (xa_avl_put((" ?al:" + vn), alias, vt0) if (not (alias is None)) else ({} if (vt0 is None) else vt0))
+        )
+    elif al_truthy(vempty):
+        return cons(
+            tm,
+            map_put(({} if (alias is None) else xa_avl_put((" ?al:" + vn), alias, {})), (" ?ver:" + vn), 1)
+        )
+    else:
+        vkey = (" ?ver:" + vn)
+        ver = xa_sb_get_val(vkey, vt0)
+        nver = ((ver + 1) if (al_truthy(ver) or al_truthy(xa_sb_has_p(vkey, vt0))) else 1)
+        vt1 = (map_put(vt0, vn, None) if al_truthy(xa_sb_has_p(vn, vt0)) else vt0)
+        akey = (" ?al:" + vn)
+        vt2 = (
+            map_put(vt1, akey, alias)
+            if ((not (alias is None)) or al_truthy(xa_sb_has_p(akey, vt1)))
+            else vt1
+        )
+        lkey = (" ?le:" + vn)
+        vt3 = (map_put(vt2, lkey, None) if al_truthy(xa_sb_has_p(lkey, vt2)) else vt2)
+        return cons(tm, map_put(vt3, vkey, nver))
 
 # Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
 def xa_gtyp_env_put(vn, tp, env):
@@ -386,9 +410,13 @@ def xa_gtyp_env_put_alias(vn, tp, rhs, evalenv, mset, cenv):
             lambda rnm:
                 (
                     (
-                        lambda evh:
-                            cons(rnm, (0 if (evh is None) else tail(evh)))
-                    )(xa_sb_get((" ?ver:" + rnm), tail(evalenv)))
+                        lambda vt:
+                            (
+                                cons(rnm, 0)
+                                if ((vt is None) or al_num_eq(al_len(vt), 0))
+                                else (lambda evh: cons(rnm, (0 if (evh is None) else tail(evh))))(xa_sb_get((" ?ver:" + rnm), vt))
+                            )
+                    )(tail(evalenv))
                     if ((not al_equal(rnm, vn)) and
                         (xa_sb_has_p(rnm, mset) is None) and
                         al_truthy(xa_sb_has_p(rnm, head(evalenv))))
@@ -417,10 +445,21 @@ def xa_gtyp_refine_alias_chain(cur, rt, vfields, env1, vt1, steps):
         else:
             return cons(env2, vt2)
 
+# In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+# local
+# !unique: tm: !map, -> !map
+def xa_gtyp_env_bind_params_u(params, ptypes, tm: dict[Any, Any]) -> dict[Any, Any]:
+    if (params is None):
+        return tm
+    else:
+        return xa_gtyp_env_bind_params_u(tail(params), (None if (ptypes is None) else tail(ptypes)), map_put(tm, str(head(params)), (None if (ptypes is None) else head(ptypes))))
+
 # Binds formal parameters to their instantiated generic types in the local generic type environment.
 def xa_gtyp_env_bind_params(params, ptypes, env):
     if (params is None):
         return env
+    elif ((head(env) is None) and (tail(env) is None)):
+        return cons(xa_gtyp_env_bind_params_u(params, ptypes, {}), {})
     else:
         tp = (None if (ptypes is None) else head(ptypes))
         rp = (None if (ptypes is None) else tail(ptypes))

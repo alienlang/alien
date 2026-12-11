@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -395,8 +398,9 @@ def xa_air_l_r1w_targets(args, acc):
     else:
         return xa_air_l_r1w_targets(tail(args), acc)
 
-# xa-air-l-r1w-preds entries for edges from block `b` to the names `ts`.
-def xa_air_l_r1w_preds_add(ts, b, m):
+# xa-air-l-r1w-preds entries for edges from block `b` to the names `ts` using in-place `!map`.
+# !unique: m: !map, -> !map
+def xa_air_l_r1w_preds_add(ts, b, m: dict[Any, Any]) -> dict[Any, Any]:
     if (ts is None):
         return m
     else:
@@ -417,7 +421,8 @@ def xa_air_l_r1w_catch_targets(insts, i, n, acc):
 
 # Map from block name to `(edge-count . last-predecessor-index)` over `blocks[b..nb)`: terminator edges, the implicit
 # edges of `h.catch.enter` handlers, and (seeded by xa-air-l-r1w-fn) the function entry into block 0.
-def xa_air_l_r1w_preds(blocks, b, nb, m):
+# !unique: m: !map, -> !map
+def xa_air_l_r1w_preds(blocks, b, nb, m: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return m
     else:
@@ -727,6 +732,29 @@ def xa_air_l_r1w_blks(blocks, b, nb, tm, acc, chg):
             acc
         ), (chg if al_truthy(chg) else al_bool((not (ni is None)))))
 
+# Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf` seed, bit 2 `l.fix.word` sink.
+# local
+def xa_air_l_r1w_need_insts(insts, i: int, n: int, mask: int) -> int:
+    if ((i >= n) or al_num_eq(mask, 3)):
+        return mask
+    else:
+        ins = al_vec_ref(insts, i)
+        o0 = (ins[2] if vecp(ins) else xa_air_inst_op(ins))
+        op = (o0 if stringp(o0) else str(o0))
+        m1 = ((mask | 1) if (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf")) else ((mask | 2) if al_equal(op, "l.fix.word") else mask))
+        return xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
+
+# True when `blocks[b..nb)` contains both an `l.mul`/`l.mul.ovf` taint source and an `l.fix.word` target.
+# local
+def xa_air_l_r1w_needs_p(blocks, b: int, nb: int, mask: int) -> bool:
+    if al_num_eq(mask, 3):
+        return True
+    elif (b >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_l_r1w_needs_p(blocks, al_wrap((b + 1)), nb, xa_air_l_r1w_need_insts(insts, 0, al_len(insts), mask))
+
 # GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
 # Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
 # built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
@@ -734,10 +762,10 @@ def xa_air_l_r1w_blks(blocks, b, nb, tm, acc, chg):
 def xa_air_l_r1w_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
-    if al_num_eq(nb, 0):
+    if (al_num_eq(nb, 0) or (not al_truthy(xa_air_l_r1w_needs_p(blocks, 0, nb, 0)))):
         return fn
     else:
-        preds0 = map_put({}, xa_air_blk_name(blocks[0]), cons(1, -1))
+        preds0: dict[Any, Any] = map_put({}, xa_air_blk_name(blocks[0]), cons(1, -1))  # !unique
         preds = xa_air_l_r1w_preds(blocks, 0, nb, preds0)
         tm = xa_air_l_r1w_taint_fix(blocks, nb, fn, preds, {})
         nbs = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None))
@@ -757,10 +785,330 @@ def xa_air_l_r1w_fn(fn):
                 xa_air_fn_attrs(fn)
             )
 
+# Zero-allocation static RO-data `"l_64".."l_127"` lookup via binary dispatch.
+# local
+def xa_air_h2l_l_name_hi(vid: int) -> str:
+    if (vid < 96):
+        if (vid < 80):
+            if (vid < 72):
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 64):
+                    return "l_64"
+                elif al_equal(__xar_case_k, 65):
+                    return "l_65"
+                elif al_equal(__xar_case_k, 66):
+                    return "l_66"
+                elif al_equal(__xar_case_k, 67):
+                    return "l_67"
+                elif al_equal(__xar_case_k, 68):
+                    return "l_68"
+                elif al_equal(__xar_case_k, 69):
+                    return "l_69"
+                elif al_equal(__xar_case_k, 70):
+                    return "l_70"
+                else:
+                    return "l_71"
+            else:
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 72):
+                    return "l_72"
+                elif al_equal(__xar_case_k, 73):
+                    return "l_73"
+                elif al_equal(__xar_case_k, 74):
+                    return "l_74"
+                elif al_equal(__xar_case_k, 75):
+                    return "l_75"
+                elif al_equal(__xar_case_k, 76):
+                    return "l_76"
+                elif al_equal(__xar_case_k, 77):
+                    return "l_77"
+                elif al_equal(__xar_case_k, 78):
+                    return "l_78"
+                else:
+                    return "l_79"
+        elif (vid < 88):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 80):
+                return "l_80"
+            elif al_equal(__xar_case_k, 81):
+                return "l_81"
+            elif al_equal(__xar_case_k, 82):
+                return "l_82"
+            elif al_equal(__xar_case_k, 83):
+                return "l_83"
+            elif al_equal(__xar_case_k, 84):
+                return "l_84"
+            elif al_equal(__xar_case_k, 85):
+                return "l_85"
+            elif al_equal(__xar_case_k, 86):
+                return "l_86"
+            else:
+                return "l_87"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 88):
+                return "l_88"
+            elif al_equal(__xar_case_k, 89):
+                return "l_89"
+            elif al_equal(__xar_case_k, 90):
+                return "l_90"
+            elif al_equal(__xar_case_k, 91):
+                return "l_91"
+            elif al_equal(__xar_case_k, 92):
+                return "l_92"
+            elif al_equal(__xar_case_k, 93):
+                return "l_93"
+            elif al_equal(__xar_case_k, 94):
+                return "l_94"
+            else:
+                return "l_95"
+    elif (vid < 112):
+        if (vid < 104):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 96):
+                return "l_96"
+            elif al_equal(__xar_case_k, 97):
+                return "l_97"
+            elif al_equal(__xar_case_k, 98):
+                return "l_98"
+            elif al_equal(__xar_case_k, 99):
+                return "l_99"
+            elif al_equal(__xar_case_k, 100):
+                return "l_100"
+            elif al_equal(__xar_case_k, 101):
+                return "l_101"
+            elif al_equal(__xar_case_k, 102):
+                return "l_102"
+            else:
+                return "l_103"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 104):
+                return "l_104"
+            elif al_equal(__xar_case_k, 105):
+                return "l_105"
+            elif al_equal(__xar_case_k, 106):
+                return "l_106"
+            elif al_equal(__xar_case_k, 107):
+                return "l_107"
+            elif al_equal(__xar_case_k, 108):
+                return "l_108"
+            elif al_equal(__xar_case_k, 109):
+                return "l_109"
+            elif al_equal(__xar_case_k, 110):
+                return "l_110"
+            else:
+                return "l_111"
+    elif (vid < 120):
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 112):
+            return "l_112"
+        elif al_equal(__xar_case_k, 113):
+            return "l_113"
+        elif al_equal(__xar_case_k, 114):
+            return "l_114"
+        elif al_equal(__xar_case_k, 115):
+            return "l_115"
+        elif al_equal(__xar_case_k, 116):
+            return "l_116"
+        elif al_equal(__xar_case_k, 117):
+            return "l_117"
+        elif al_equal(__xar_case_k, 118):
+            return "l_118"
+        else:
+            return "l_119"
+    else:
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 120):
+            return "l_120"
+        elif al_equal(__xar_case_k, 121):
+            return "l_121"
+        elif al_equal(__xar_case_k, 122):
+            return "l_122"
+        elif al_equal(__xar_case_k, 123):
+            return "l_123"
+        elif al_equal(__xar_case_k, 124):
+            return "l_124"
+        elif al_equal(__xar_case_k, 125):
+            return "l_125"
+        elif al_equal(__xar_case_k, 126):
+            return "l_126"
+        else:
+            return "l_127"
+
+# Zero-allocation static RO-data `"l_0".."l_127"` lookup via binary dispatch, else `cat` + `number-to-string`.
+# local
+def xa_air_h2l_l_name(vid: int) -> str:
+    if ((vid < 0) or (vid >= 128)):
+        return ("l_" + number_to_string(vid))
+    elif (vid >= 64):
+        return xa_air_h2l_l_name_hi(vid)
+    elif (vid < 32):
+        if (vid < 16):
+            if (vid < 8):
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 0):
+                    return "l_0"
+                elif al_equal(__xar_case_k, 1):
+                    return "l_1"
+                elif al_equal(__xar_case_k, 2):
+                    return "l_2"
+                elif al_equal(__xar_case_k, 3):
+                    return "l_3"
+                elif al_equal(__xar_case_k, 4):
+                    return "l_4"
+                elif al_equal(__xar_case_k, 5):
+                    return "l_5"
+                elif al_equal(__xar_case_k, 6):
+                    return "l_6"
+                else:
+                    return "l_7"
+            else:
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 8):
+                    return "l_8"
+                elif al_equal(__xar_case_k, 9):
+                    return "l_9"
+                elif al_equal(__xar_case_k, 10):
+                    return "l_10"
+                elif al_equal(__xar_case_k, 11):
+                    return "l_11"
+                elif al_equal(__xar_case_k, 12):
+                    return "l_12"
+                elif al_equal(__xar_case_k, 13):
+                    return "l_13"
+                elif al_equal(__xar_case_k, 14):
+                    return "l_14"
+                else:
+                    return "l_15"
+        elif (vid < 24):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 16):
+                return "l_16"
+            elif al_equal(__xar_case_k, 17):
+                return "l_17"
+            elif al_equal(__xar_case_k, 18):
+                return "l_18"
+            elif al_equal(__xar_case_k, 19):
+                return "l_19"
+            elif al_equal(__xar_case_k, 20):
+                return "l_20"
+            elif al_equal(__xar_case_k, 21):
+                return "l_21"
+            elif al_equal(__xar_case_k, 22):
+                return "l_22"
+            else:
+                return "l_23"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 24):
+                return "l_24"
+            elif al_equal(__xar_case_k, 25):
+                return "l_25"
+            elif al_equal(__xar_case_k, 26):
+                return "l_26"
+            elif al_equal(__xar_case_k, 27):
+                return "l_27"
+            elif al_equal(__xar_case_k, 28):
+                return "l_28"
+            elif al_equal(__xar_case_k, 29):
+                return "l_29"
+            elif al_equal(__xar_case_k, 30):
+                return "l_30"
+            else:
+                return "l_31"
+    elif (vid < 48):
+        if (vid < 40):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 32):
+                return "l_32"
+            elif al_equal(__xar_case_k, 33):
+                return "l_33"
+            elif al_equal(__xar_case_k, 34):
+                return "l_34"
+            elif al_equal(__xar_case_k, 35):
+                return "l_35"
+            elif al_equal(__xar_case_k, 36):
+                return "l_36"
+            elif al_equal(__xar_case_k, 37):
+                return "l_37"
+            elif al_equal(__xar_case_k, 38):
+                return "l_38"
+            else:
+                return "l_39"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 40):
+                return "l_40"
+            elif al_equal(__xar_case_k, 41):
+                return "l_41"
+            elif al_equal(__xar_case_k, 42):
+                return "l_42"
+            elif al_equal(__xar_case_k, 43):
+                return "l_43"
+            elif al_equal(__xar_case_k, 44):
+                return "l_44"
+            elif al_equal(__xar_case_k, 45):
+                return "l_45"
+            elif al_equal(__xar_case_k, 46):
+                return "l_46"
+            else:
+                return "l_47"
+    elif (vid < 56):
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 48):
+            return "l_48"
+        elif al_equal(__xar_case_k, 49):
+            return "l_49"
+        elif al_equal(__xar_case_k, 50):
+            return "l_50"
+        elif al_equal(__xar_case_k, 51):
+            return "l_51"
+        elif al_equal(__xar_case_k, 52):
+            return "l_52"
+        elif al_equal(__xar_case_k, 53):
+            return "l_53"
+        elif al_equal(__xar_case_k, 54):
+            return "l_54"
+        else:
+            return "l_55"
+    else:
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 56):
+            return "l_56"
+        elif al_equal(__xar_case_k, 57):
+            return "l_57"
+        elif al_equal(__xar_case_k, 58):
+            return "l_58"
+        elif al_equal(__xar_case_k, 59):
+            return "l_59"
+        elif al_equal(__xar_case_k, 60):
+            return "l_60"
+        elif al_equal(__xar_case_k, 61):
+            return "l_61"
+        elif al_equal(__xar_case_k, 62):
+            return "l_62"
+        else:
+            return "l_63"
+
+# Scan forward from `vid` until `"l_<vid>"` is absent from `used`, returning `(name . next-vid)`.
+# local
+def xa_air_h2l_fresh_l_loop(vid: int, used):
+    cand = xa_air_h2l_l_name(vid)
+    if (al_bool((cand in used)) is None):
+        return cons(cand, al_wrap((vid + 1)))
+    else:
+        return xa_air_h2l_fresh_l_loop(al_wrap((vid + 1)), used)
+
 # Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 def xa_air_h2l_fresh_val(st):
-    r = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st))
-    return cons(head(r), xa_air_h2l_st_set_vid(st, tail(r)))
+    vid = xa_air_h2l_st_vid(st)
+    uv = xa_air_h2l_st_uvals(st)
+    if (uv is None):
+        return cons(xa_air_h2l_l_name(vid), xa_air_h2l_st_set_vid(st, al_wrap((vid + 1))))
+    else:
+        r = xa_air_h2l_fresh_l_loop(vid, uv)
+        return cons(head(r), xa_air_h2l_st_set_vid(st, tail(r)))
 
 # Allocate a fresh `lb_*` basic-block label avoiding all pre-existing block labels in the function.
 def xa_air_h2l_fresh_blk(st):
@@ -884,17 +1232,31 @@ def xa_air_h2l_emit_dst(dname, ty, op, args, attrs, st):
 
 # Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with no attributes.
 def xa_air_h2l_emit_fresh(ty, op, args, st):
-    vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st))
-    vn = head(vr)
-    ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), None)
-    return cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    vid = xa_air_h2l_st_vid(st)
+    uv = xa_air_h2l_st_uvals(st)
+    if (uv is None):
+        vn = xa_air_h2l_l_name(vid)
+        ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), None)
+        return cons(vn, xa_air_h2l_st_set_vid_inst(st, al_wrap((vid + 1)), ins))
+    else:
+        vr = xa_air_h2l_fresh_l_loop(vid, uv)
+        vn = head(vr)
+        ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), None)
+        return cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
 
 # Emit a single-destination AIR-L instruction into a fresh `l_*` SSA variable with explicit attributes.
 def xa_air_h2l_emit_fresh_attrs(ty, op, args, attrs, st):
-    vr = xa_air_l_fresh_val_loop("l_", xa_air_h2l_st_vid(st), xa_air_h2l_st_uvals(st))
-    vn = head(vr)
-    ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs)
-    return cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
+    vid = xa_air_h2l_st_vid(st)
+    uv = xa_air_h2l_st_uvals(st)
+    if (uv is None):
+        vn = xa_air_h2l_l_name(vid)
+        ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs)
+        return cons(vn, xa_air_h2l_st_set_vid_inst(st, al_wrap((vid + 1)), ins))
+    else:
+        vr = xa_air_h2l_fresh_l_loop(vid, uv)
+        vn = head(vr)
+        ins = xa_air_mk_inst([[vn, ty]], op, args, None, xa_air_h2l_st_src(st), attrs)
+        return cons(vn, xa_air_h2l_st_set_vid_inst(st, tail(vr), ins))
 
 # Construct an unconditional AIR-L `jump` terminator forwarding SSA variable arguments.
 def xa_air_h2l_jump_term(target, arg_vars, src):
@@ -1514,14 +1876,17 @@ def xa_air_h2l_const_fixnum(opnd, valtbl, blocks):
             else:
                 b = head(def_site)
                 i = head(def_inst)
-                if ((b >= 0) and (i >= 0)):
-                    blk = xa_air_v_blk_at(blocks, b)
-                    inst = xa_air_v_inst_at(xa_air_blk_insts(blk), i)
-                    iargs = xa_air_inst_args(inst)
-                    if (pairp(iargs) and al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))):
-                        n = xa_air_v_op_arg1(head(iargs))
-                        if (numberp(n) and (not f64p(n)) and al_truthy(xa_air_l_fixnum_fits(n))):
-                            return cons(True, n)
+                if ((b >= 0) and (b < al_len(blocks)) and (i >= 0)):
+                    insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+                    if (i < al_len(insts)):
+                        inst = al_vec_ref(insts, i)
+                        iargs = (inst[3] if vecp(inst) else xa_air_inst_args(inst))
+                        if (pairp(iargs) and al_eq(xa_air_v_op_tag(head(iargs)), sym("imm-i"))):
+                            n = xa_air_v_op_arg1(head(iargs))
+                            if (numberp(n) and (not f64p(n)) and al_truthy(xa_air_l_fixnum_fits(n))):
+                                return cons(True, n)
+                            else:
+                                return None
                         else:
                             return None
                     else:
@@ -2901,55 +3266,71 @@ def xa_air_opt_h_filter_mv_fns(funcs, acc):
         fn = head(funcs)
         return xa_air_opt_h_filter_mv_fns(tail(funcs), (cons(fn, acc) if pairp(tail(xa_air_fn_rets(fn))) else acc))
 
+# Populates dense predecessor vector `pv` from `preds-m` over `0..nb-1`.
+# local
+# !unique: pv: !vec, -> !vec
+def xa_air_opt_idom_pv_loop(preds_m, b: int, nb: int, pv: list[Any]) -> list[Any]:
+    if (b >= nb):
+        return pv
+    else:
+        return xa_air_opt_idom_pv_loop(preds_m, al_wrap((b + 1)), nb, vec_set(pv, b, preds_m.get(b)))
+
 # Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
-# Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+# Modes: `0` intersect, `1` merge remaining preds, `2` find first processed pred, `3` next RPO block (single-pred fast path).
 # local
 # !unique: idv: !i64-vec, -> !i64-vec
-def xa_air_opt_idom_d_step(mode, rpo, preds_m, nb: int, b: int, ps, cur: int, f1: int, f2: int, idv: list[int], rnv) -> list[int]:
-    if al_eq(mode, sym("int")):
+def xa_air_opt_idom_d_step(mode: int, rpo, pv: list[Any], nb: int, b: int, ps, cur: int, f1: int, f2: int, idv: list[int], rnv: list[int]) -> list[int]:
+    if al_num_eq(mode, 0):
         if al_num_eq(f1, f2):
-            return xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, ps, f1, 0, 0, idv, rnv)
+            return xa_air_opt_idom_d_step(1, rpo, pv, nb, b, ps, f1, 0, 0, idv, rnv)
         elif (al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2)):
-            return xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv)
+            return xa_air_opt_idom_d_step(0, rpo, pv, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv)
         else:
-            return xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv)
-    elif al_eq(mode, sym("mrg")):
+            return xa_air_opt_idom_d_step(0, rpo, pv, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv)
+    elif al_num_eq(mode, 1):
         if (ps is None):
             if al_num_eq(al_vec_ref(idv, b), cur):
-                return xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+                return xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, idv, rnv)
             else:
-                return xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, b, cur), nb, 1), rnv)
+                return xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, b, cur), nb, 1), rnv)
         else:
             p = head(ps)
             if (al_vec_ref(idv, p) < 0):
-                return xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), cur, 0, 0, idv, rnv)
+                return xa_air_opt_idom_d_step(1, rpo, pv, nb, b, tail(ps), cur, 0, 0, idv, rnv)
             else:
-                return xa_air_opt_idom_d_step(sym("int"), rpo, preds_m, nb, b, tail(ps), cur, p, cur, idv, rnv)
-    elif al_eq(mode, sym("fst")):
+                return xa_air_opt_idom_d_step(0, rpo, pv, nb, b, tail(ps), cur, p, cur, idv, rnv)
+    elif al_num_eq(mode, 2):
         if (ps is None):
-            return xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+            return xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, idv, rnv)
         elif (al_vec_ref(idv, head(ps)) >= 0):
-            return xa_air_opt_idom_d_step(sym("mrg"), rpo, preds_m, nb, b, tail(ps), head(ps), 0, 0, idv, rnv)
+            return xa_air_opt_idom_d_step(1, rpo, pv, nb, b, tail(ps), head(ps), 0, 0, idv, rnv)
         else:
-            return xa_air_opt_idom_d_step(sym("fst"), rpo, preds_m, nb, b, tail(ps), 0, 0, 0, idv, rnv)
+            return xa_air_opt_idom_d_step(2, rpo, pv, nb, b, tail(ps), 0, 0, 0, idv, rnv)
     elif (rpo is None):
         return idv
     else:
         nb0 = head(rpo)
-        if al_num_eq(nb0, 0):
-            return xa_air_opt_idom_d_step(sym("blk"), tail(rpo), preds_m, nb, 0, None, 0, 0, 0, idv, rnv)
+        ps0 = (None if al_num_eq(nb0, 0) else al_vec_ref(pv, nb0))
+        if (ps0 is None):
+            return xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, idv, rnv)
+        elif (tail(ps0) is None):
+            p0 = head(ps0)
+            if ((al_vec_ref(idv, p0) < 0) or al_num_eq(al_vec_ref(idv, nb0), p0)):
+                return xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, idv, rnv)
+            else:
+                return xa_air_opt_idom_d_step(3, tail(rpo), pv, nb, 0, None, 0, 0, 0, i64_vec_set(i64_vec_set(idv, nb0, p0), nb, 1), rnv)
         else:
-            return xa_air_opt_idom_d_step(sym("fst"), tail(rpo), preds_m, nb, nb0, preds_m.get(nb0), 0, 0, 0, idv, rnv)
+            return xa_air_opt_idom_d_step(2, tail(rpo), pv, nb, nb0, ps0, 0, 0, 0, idv, rnv)
 
 # Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
 # local
 # !unique: idv: !i64-vec, -> !i64-vec
-def xa_air_opt_idom_d_fix(rpo, preds_m, nb: int, idv: list[int], rnv) -> list[int]:
-    v1: list[int] = xa_air_opt_idom_d_step(sym("blk"), rpo, preds_m, nb, 0, None, 0, 0, 0, i64_vec_set(idv, nb, 0), rnv)  # !unique
+def xa_air_opt_idom_d_fix(rpo, pv: list[Any], nb: int, idv: list[int], rnv: list[int]) -> list[int]:
+    v1: list[int] = xa_air_opt_idom_d_step(3, rpo, pv, nb, 0, None, 0, 0, 0, i64_vec_set(idv, nb, 0), rnv)  # !unique
     if al_num_eq(al_vec_ref(v1, nb), 0):
         return v1
     else:
-        return xa_air_opt_idom_d_fix(rpo, preds_m, nb, v1, rnv)
+        return xa_air_opt_idom_d_fix(rpo, pv, nb, v1, rnv)
 
 # Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
 # local
@@ -2965,6 +3346,462 @@ def xa_air_opt_idom_d_tomap(rpo, idv, m: dict[Any, Any]) -> dict[Any, Any]:
 # Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
 # !unique: -> !map
 def xa_air_opt_idom_dense(rpo, preds_m, nb: int, rnv) -> dict[Any, Any]:
-    idv: list[int] = xa_air_opt_idom_d_fix(rpo, preds_m, nb, i64_vec_set(([-1] * (al_wrap((nb + 1)))), 0, 0), rnv)  # !unique
-    return xa_air_opt_idom_d_tomap(rpo, idv, {})
+    if (rpo is None):
+        return {}
+    elif ((tail(rpo) is None) and al_num_eq(head(rpo), 0)):
+        return map_put({}, 0, 0)
+    else:
+        pv = xa_air_opt_idom_pv_loop(preds_m, 0, nb, xa_air_mk_vec_fill(nb, None))
+        idv: list[int] = xa_air_opt_idom_d_fix(rpo, pv, nb, i64_vec_set(([-1] * (al_wrap((nb + 1)))), 0, 0), rnv)  # !unique
+        return xa_air_opt_idom_d_tomap(rpo, idv, {})
+
+# True when every successor in `ss` has strictly greater RPO rank than `ru`.
+# local
+def xa_air_wproof_dag_succs_p(ss, ru: int, rnv: list[int]) -> bool:
+    if (ss is None):
+        return True
+    elif (al_vec_ref(rnv, head(ss)) <= ru):
+        return None
+    else:
+        return xa_air_wproof_dag_succs_p(tail(ss), ru, rnv)
+
+# True when the reachable subgraph of `sm` is a DAG under RPO rank vector `rnv`.
+def xa_air_wproof_dag_p(sm: list[Any], rnv: list[int], b: int, nb: int) -> bool:
+    if (b >= nb):
+        return True
+    else:
+        ru = al_vec_ref(rnv, b)
+        if ((ru >= 0) and (not al_truthy(xa_air_wproof_dag_succs_p(al_vec_ref(sm, b), ru, rnv)))):
+            return None
+        else:
+            return xa_air_wproof_dag_p(sm, rnv, al_wrap((b + 1)), nb)
+
+# Analysis record of an AIR-H function with optional RPO and dominators plus slot 11 DAG RPO rank vector.
+def xa_air_wproof_h_info_opts(fn, need_rpo, need_idom):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    valtbl = xa_air_fn_valtbl(fn)
+    subst = xa_air_wproof_subst_of(fn)
+    lenof = xa_air_wproof_scan_lenof_blks(blocks, 0, nb, valtbl, subst, {})
+    blkidx = xa_air_fn_blkidx(fn)
+    if (nb > xa_air_opt_dense_cap()):
+        cr = xa_air_opt_blks_cfg_rpo(blocks, blkidx)
+        preds = nth(2, nth(0, cr))
+        return [
+            fn,
+            blocks,
+            valtbl,
+            subst,
+            lenof,
+            preds,
+            nth(1, cr),
+            nth(3, cr),
+            -1,
+            {},
+            xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None)),
+            None
+        ]
+    else:
+        has_hnd = xa_air_opt_has_handler_p(blocks, 0, nb)
+        sp = xa_air_opt_pri_loop(blocks, al_wrap((nb - 1)), blkidx, has_hnd, None, {})
+        preds = tail(sp)
+        sm = head(sp)
+        rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, sm)
+        rnv = xa_air_opt_rpo_rank(rpo, nb)
+        idom = (xa_air_opt_idom_dense(rpo, preds, nb, rnv) if al_truthy(need_idom) else None)
+        dag_rnv = (rnv if al_truthy(xa_air_wproof_dag_p(sm, rnv, 0, nb)) else None)
+        return [
+            fn,
+            blocks,
+            valtbl,
+            subst,
+            lenof,
+            preds,
+            (rpo if al_truthy(need_rpo) else None),
+            idom,
+            -1,
+            {},
+            sm,
+            dag_rnv
+        ]
+
+# Collect `!map` of function names that load a `__struct_*` constant.
+# !unique: acc: !map, -> !map
+def xa_air_wproof_struct_set(fns, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        return xa_air_wproof_struct_set(tail(fns), (map_put(acc, xa_air_fn_name(fn), True) if al_truthy(xa_air_wproof_struct_fn_p(fn)) else acc))
+
+# Role bitmask over `insts[i..n)`: bit 1 call to `names`, bit 2 len-src, bit 4 shape-src, bit 8 call to `sfs-m`/clo.
+# local
+def xa_air_wproof_role_insts(insts, i: int, n: int, names, sfs_m, has_st, mask: int) -> int:
+    if ((i >= n) or al_num_eq(mask, (15 if al_truthy(has_st) else 3))):
+        return mask
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        args = xa_air_inst_args(ins)
+        is_dir = (al_equal(op, "call") or al_equal(op, "call.u"))
+        cn = (xa_air_v_callee_name(args) if al_truthy(is_dir) else None)
+        is_clo = al_equal(op, "call.clo")
+        m1 = (
+            (mask | 1)
+            if ((not al_num_eq((mask & 1), 0)) or
+                al_truthy(is_clo) or
+                (stringp(cn) and al_truthy(xa_sb_has_p(cn, names))))
+            else mask
+        )
+        m2 = (
+            (m1 | 2)
+            if ((not al_num_eq((m1 & 2), 0)) or
+                al_equal(op, "h.num.eq") or
+                al_equal(op, "h.vec.new") or
+                (al_equal(op, "call.rt") and
+                    pairp(args) and
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                    al_truthy(xa_air_wproof_make_rt_p(str(xa_air_v_op_arg1(head(args)))))))
+            else m1
+        )
+        m3 = (
+            (m2 | 4)
+            if (al_truthy(has_st) and
+                al_num_eq((m2 & 4), 0) and
+                (al_equal(op, "l.tag") or
+                    al_equal(op, "h.is") or
+                    al_equal(op, "l.eq") or
+                    al_equal(op, "h.fx.eq") or
+                    al_equal(op, "h.eq") or
+                    al_equal(op, "h.vec.new")))
+            else m2
+        )
+        m4 = (
+            (m3 | 8)
+            if (al_truthy(has_st) and
+                al_num_eq((m3 & 8), 0) and
+                (al_truthy(is_clo) or (stringp(cn) and (cn in sfs_m))))
+            else m3
+        )
+        return xa_air_wproof_role_insts(insts, al_wrap((i + 1)), n, names, sfs_m, has_st, m4)
+
+# Role bitmask over blocks `b..nb-1` for Stage-A selective finalization.
+# local
+def xa_air_wproof_role_blks(blocks, b: int, nb: int, names, sfs_m, has_st, mask: int) -> int:
+    if ((b >= nb) or al_num_eq(mask, (15 if al_truthy(has_st) else 3))):
+        return mask
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else (lambda o: (o if stringp(o) else str(o)))(xa_air_term_op(term)))
+        is_dir = (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+        cn = (xa_air_v_callee_name(xa_air_term_args(term)) if al_truthy(is_dir) else None)
+        is_clo = al_equal(top, "tailcall.clo")
+        m0 = (
+            (mask | 1)
+            if ((not al_num_eq((mask & 1), 0)) or
+                al_truthy(is_clo) or
+                (stringp(cn) and al_truthy(xa_sb_has_p(cn, names))))
+            else mask
+        )
+        m1 = (
+            (m0 | 8)
+            if (al_truthy(has_st) and
+                al_num_eq((m0 & 8), 0) and
+                (al_truthy(is_clo) or (stringp(cn) and (cn in sfs_m))))
+            else m0
+        )
+        insts = xa_air_blk_insts(blk)
+        return xa_air_wproof_role_blks(blocks, al_wrap((b + 1)), nb, names, sfs_m, has_st, xa_air_wproof_role_insts(insts, 0, al_len(insts), names, sfs_m, has_st, m1))
+
+# Partition `fns` into `(list stage-a-fns wcaller-names sfunc-names)` for Stage-A selective wproof finalization.
+def xa_air_wproof_stage_a_split(fns, names, sfs_m, has_st, stg, wcs, sfs):
+    if (fns is None):
+        return [reverse(stg), reverse(wcs), reverse(sfs)]
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        blks = xa_air_fn_blocks(fn)
+        role = xa_air_wproof_role_blks(blks, 0, al_len(blks), names, sfs_m, has_st, 0)
+        is_wc = (
+            (al_bool((not al_num_eq((role & 1), 0))) and al_bool((not al_num_eq((role & 2), 0)))) or
+            (al_bool((not al_num_eq((role & 8), 0))) and al_bool((not al_num_eq((role & 4), 0))))
+        )
+        is_sf = (al_bool((nm in sfs_m)) if al_truthy(has_st) else None)
+        return xa_air_wproof_stage_a_split(tail(fns), names, sfs_m, has_st, (cons(fn, stg) if (al_truthy(is_wc) or al_truthy(is_sf)) else stg), (cons(nm, wcs) if al_truthy(is_wc) else wcs), (cons(nm, sfs) if al_truthy(is_sf) else sfs))
+
+# True when `insts[i..)` holds a direct `call` or a `call.clo` that AIR-H opt may devirtualize into `call`.
+# local
+def xa_air_wproof_has_call_or_clo_p(insts, i: int) -> bool:
+    if (i >= al_len(insts)):
+        return None
+    else:
+        o0 = xa_air_inst_op(al_vec_ref(insts, i))
+        o = (o0 if stringp(o0) else str(o0))
+        if (al_equal(o, "call") or al_equal(o, "call.clo")):
+            return True
+        else:
+            return xa_air_wproof_has_call_or_clo_p(insts, al_wrap((i + 1)))
+
+# True when `blocks[b..)` holds a `loop-header`, a direct `call`, or a devirtualizable `call.clo`.
+def xa_air_wproof_has_loop_or_clo_p(blocks, b: int) -> bool:
+    if (b >= al_len(blocks)):
+        return None
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header")):
+        return True
+    elif al_truthy(xa_air_wproof_has_call_or_clo_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0)):
+        return True
+    else:
+        return xa_air_wproof_has_loop_or_clo_p(blocks, al_wrap((b + 1)))
+
+# Map functions of `fns` by name into `!map` `acc`.
+# !unique: acc: !map, -> !map
+def xa_air_wproof_fn_map_u(fns, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (fns is None):
+        return acc
+    else:
+        return xa_air_wproof_fn_map_u(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+
+# Add functions of `fns` by name into persistent map `acc`.
+def xa_air_wproof_fn_map_add(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        return xa_air_wproof_fn_map_add(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+
+# Collect functions named in `ks` from `fm` that are not yet in `fin-m`, have a free twin name in `fm`, and may satisfy `loop-kernel-p`.
+def xa_air_wproof_pick_cands(ks, fm, fin_m, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        k = head(ks)
+        fn = (None if ((k in fin_m) or (xa_air_wproof_twin_name(k) in fm)) else fm.get(k))
+        return xa_air_wproof_pick_cands(tail(ks), fm, fin_m, (
+            cons(fn, acc)
+            if ((not (fn is None)) and
+                al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt")) and
+                al_truthy(xa_air_wproof_has_loop_or_clo_p(xa_air_fn_blocks(fn), 0)))
+            else acc
+        ))
+
+# Drop keys of `ks` whose twin name is already taken in module map `fm0`.
+def xa_air_wproof_free_keys(ks, fm0, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        return xa_air_wproof_free_keys(tail(ks), fm0, (acc if (xa_air_wproof_twin_name(head(ks)) in fm0) else cons(head(ks), acc)))
+
+# Replace every function in `fns` whose name appears in `fin-m` with its finalized record, preserving order.
+def xa_air_wproof_merge_final(fns, fin_m, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        hit = fin_m.get(xa_air_fn_name(fn))
+        return xa_air_wproof_merge_final(tail(fns), fin_m, cons((fn if (hit is None) else hit), acc))
+
+# Collect functions in `fns` not yet finalized in `fin-m`, preserving order.
+def xa_air_wproof_unfinalized(fns, fin_m, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        return xa_air_wproof_unfinalized(tail(fns), fin_m, (acc if (xa_air_fn_name(fn) in fin_m) else cons(fn, acc)))
+
+# Look up each name in `ks` inside `fin-m`, preserving order.
+def xa_air_wproof_lookup_fns(ks, fin_m, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        fn = fin_m.get(head(ks))
+        return xa_air_wproof_lookup_fns(tail(ks), fin_m, (acc if (fn is None) else cons(fn, acc)))
+
+# Extend cached site list `sl-m` (caller -> t) with any twin in `tw` not yet analyzed, returning list `sl`.
+def xa_air_wproof_sl_add_twins(ks, fm, nm, sl_m, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        if (k in sl_m):
+            return xa_air_wproof_sl_add_twins(tail(ks), fm, nm, sl_m, acc)
+        else:
+            fn = fm.get(k)
+            return xa_air_wproof_sl_add_twins(tail(ks), fm, nm, map_put(sl_m, k, True), (acc if (fn is None) else cons(cons(k, xa_air_wproof_fn_sites(fn, fm, nm)), acc)))
+
+# Build `(name -> t)` set of callers already present in site list `sl`.
+# !unique: m: !map, -> !map
+def xa_air_wproof_sl_keys(sl, m: dict[Any, Any]) -> dict[Any, Any]:
+    if (sl is None):
+        return m
+    else:
+        return xa_air_wproof_sl_keys(tail(sl), map_put(m, head(head(sl)), True))
+
+# True when SSA name `nm` starts with `"l_"` (may collide with H2L fresh names).
+# local
+def xa_air_h2l_l_pfx_p(nm) -> bool:
+    return (
+        stringp(nm) and
+        (
+            al_bool((al_len(nm) >= 2)) and
+            (al_bool(al_num_eq(al_at(nm, 0), 108)) and al_bool(al_num_eq(al_at(nm, 1), 95)))
+        )
+    )
+
+# True when any destination in `dsts` starts with `"l_"`.
+# local
+def xa_air_h2l_dsts_l_pfx_p(dsts) -> bool:
+    if (dsts is None):
+        return None
+    elif al_truthy(xa_air_h2l_l_pfx_p(head(head(dsts)))):
+        return True
+    else:
+        return xa_air_h2l_dsts_l_pfx_p(tail(dsts))
+
+# Fused in-place `!map` H2L metadata seeder over `blocks[0..nb)` (plus `fparams`): populates `subst` and `localf`
+# via `!map` with zero HAMT spine copies and tracks `has-f64` (bit 1), `has-claim` (bit 2), and `has-l-pfx` (bit 4).
+# !unique: subst: !map, localf: !map
+def xa_air_h2l_seed_blks_u(blocks, b: int, nb: int, bparams, insts, i: int, ni: int, subst: dict[Any, Any], kind_map, sites, localf: dict[Any, Any], flags: int, data_map):
+    if pairp(bparams):
+        p = head(bparams)
+        pn = head(p)
+        pf = nth(2, p)
+        pk = xa_air_h2l_extract_fact_kind(pf)
+        f1 = ((flags | 1) if (al_num_eq((flags & 1), 0) and al_equal(pk, "f64")) else flags)
+        f2 = (
+            (f1 | 2)
+            if (al_num_eq((f1 & 2), 0) and pairp(pf) and al_truthy(xa_air_wproof_facts_claim_p(pf)))
+            else f1
+        )
+        f3 = ((f2 | 4) if (al_num_eq((f2 & 4), 0) and al_truthy(xa_air_h2l_l_pfx_p(pn))) else f2)
+        return xa_air_h2l_seed_blks_u(blocks, b, nb, tail(bparams), insts, i, ni, subst, (kind_map if (pk is None) else map_put(kind_map, pn, pk)), sites, localf, f3, data_map)
+    elif (i < ni):
+        ins = al_vec_ref(insts, i)
+        isv = vecp(ins)
+        dsts = (ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins))
+        facts = (ins[4] if al_truthy(isv) else xa_air_inst_facts(ins))
+        f0 = (
+            (flags | 2)
+            if (al_num_eq((flags & 2), 0) and pairp(facts) and al_truthy(xa_air_wproof_facts_claim_p(facts)))
+            else flags
+        )
+        if ((dsts is None) or (not (tail(dsts) is None))):
+            fl = (
+                (f0 | 4)
+                if (pairp(dsts) and al_num_eq((f0 & 4), 0) and al_truthy(xa_air_h2l_dsts_l_pfx_p(dsts)))
+                else f0
+            )
+            return xa_air_h2l_seed_blks_u(blocks, b, nb, None, insts, al_wrap((i + 1)), ni, subst, kind_map, sites, localf, fl, data_map)
+        else:
+            dnm = head(head(dsts))
+            op0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
+            op = (op0 if stringp(op0) else str(op0))
+            args = (ins[3] if al_truthy(isv) else xa_air_inst_args(ins))
+            ns: dict[Any, Any] = ((
+                subst
+                if al_truthy(xa_air_h2l_refine_narrows_p(args, kind_map))
+                else map_put(subst, dnm, xa_air_v_op_arg1(head(args)))
+            ) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) if (al_equal(op, "h.check") and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) else subst))  # !unique
+            ik = xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map)
+            nkm = (kind_map if (ik is None) else map_put(kind_map, dnm, ik))
+            is_unb = al_equal(op, "h.f64.unbox")
+            nl: dict[Any, Any] = (map_put(localf, dnm, al_wrap((b - 1))) if al_truthy(is_unb) else localf)  # !unique
+            is_fs = xa_air_h2l_f64_site_p(op, args)
+            nsites = (cons(cons(al_wrap((b - 1)), ins), sites) if al_truthy(is_fs) else sites)
+            f1 = (
+                (f0 | 1)
+                if (al_num_eq((f0 & 1), 0) and (al_truthy(is_fs) or al_truthy(is_unb) or al_equal(ik, "f64")))
+                else f0
+            )
+            f2 = (
+                (f1 | 4)
+                if (al_num_eq((f1 & 4), 0) and
+                    (al_len(dnm) >= 2) and
+                    al_num_eq(al_at(dnm, 0), 108) and
+                    al_num_eq(al_at(dnm, 1), 95))
+                else f1
+            )
+            return xa_air_h2l_seed_blks_u(blocks, b, nb, None, insts, al_wrap((i + 1)), ni, ns, nkm, nsites, nl, f2, data_map)
+    elif (b >= nb):
+        return [
+            subst,
+            kind_map,
+            sites,
+            localf,
+            al_bool((not al_num_eq((flags & 1), 0))),
+            al_bool((not al_num_eq((flags & 2), 0))),
+            al_bool((not al_num_eq((flags & 4), 0)))
+        ]
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        return xa_air_h2l_seed_blks_u(blocks, al_wrap((b + 1)), nb, xa_air_blk_params(blk), iv, 0, al_len(iv), subst, kind_map, sites, localf, flags, data_map)
+
+# In-place `!map` terminator edge recorder matching `xa-air-h2l-rec-edge-args`.
+# local
+# !unique: emap: !map, -> !map
+def xa_air_h2l_rec_edge_u(ops, b: int, emap: dict[Any, Any]) -> dict[Any, Any]:
+    if (ops is None):
+        return emap
+    else:
+        opnd = head(ops)
+        if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")):
+            tname = nth(1, opnd)
+            return xa_air_h2l_rec_edge_u(tail(ops), b, map_put(emap, tname, cons(cons(b, nth(2, opnd)), emap.get(tname))))
+        elif (pairp(opnd) and al_eq(head(opnd), sym("sw-arm"))):
+            return xa_air_h2l_rec_edge_u(cons(nth(2, opnd), tail(ops)), b, emap)
+        else:
+            return xa_air_h2l_rec_edge_u(tail(ops), b, emap)
+
+# In-place `!map` instruction block-ref collector matching `xa-air-h2l-mark-inst-blkrefs`.
+# local
+# !unique: acc: !map, -> !map
+def xa_air_h2l_mark_refs_u(ops, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (ops is None):
+        return acc
+    else:
+        o = head(ops)
+        tag = (head(o) if pairp(o) else None)
+        if al_eq(tag, sym("blk-ref")):
+            return xa_air_h2l_mark_refs_u(tail(ops), map_put(acc, head(tail(o)), True))
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_air_h2l_mark_refs_u(cons(nth(2, o), tail(ops)), acc)
+        else:
+            return xa_air_h2l_mark_refs_u(tail(ops), acc)
+
+# Fused in-place `!map` H2L metadata scanner collecting `((emap . irefs) region cls)` with zero HAMT spine copies.
+# !unique: emap: !map, irefs: !map
+def xa_air_h2l_scan_meta_u(blocks, b: int, nb: int, insts, i: int, ni: int, subst, valtbl, emap: dict[Any, Any], irefs: dict[Any, Any], region, cls):
+    if (i < ni):
+        ins = al_vec_ref(insts, i)
+        isv = vecp(ins)
+        op0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
+        op = (op0 if stringp(op0) else str(op0))
+        args = (ins[3] if al_truthy(isv) else xa_air_inst_args(ins))
+        next_refs: dict[Any, Any] = xa_air_h2l_mark_refs_u(args, irefs)  # !unique
+        next_region = (
+            region
+            if al_truthy(region)
+            else (
+                al_equal(op, "h.arena.enter") or
+                (
+                    al_equal(op, "h.arena.exit") or
+                    (al_equal(op, "h.catch.enter") or al_equal(op, "h.catch.exit"))
+                )
+            )
+        )
+        next_cls = (sym("none") if (al_truthy(next_region) or (al_len(next_refs) > 0)) else (cls if al_eq(cls, sym("fbip")) else (sym("fbip") if al_truthy(xa_air_h2l_vs_fbip_p(op, args)) else (sym("ok") if (al_eq(cls, sym("none")) and
+            ((not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None)) or
+                (not (xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks) is None)))) else cls))))
+        return xa_air_h2l_scan_meta_u(blocks, b, nb, insts, al_wrap((i + 1)), ni, subst, valtbl, emap, next_refs, next_region, next_cls)
+    elif (b >= nb):
+        return [cons(emap, irefs), region, cls]
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        iv = xa_air_blk_insts(blk)
+        nemap: dict[Any, Any] = (emap if (term is None) else xa_air_h2l_rec_edge_u(xa_air_term_args(term), b, emap))  # !unique
+        return xa_air_h2l_scan_meta_u(blocks, al_wrap((b + 1)), nb, iv, 0, al_len(iv), subst, valtbl, nemap, irefs, (region if al_truthy(region) else xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")), cls)
 

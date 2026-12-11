@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -261,65 +275,46 @@ func xaQsRewriteIr(ir any, lbls any, acc any) any {
 	}
 }
 
-// Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-// `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-func xaQsSrcWord(lbl any, tag any, st any) any {
-	hit := xaSbGetVal(lbl, alAt(st, 1))
-	if (hit == nil) {
-		idx := alAt(st, 3)
-		_chk := func() any { if (idx >= 536870912) { return func() any { panic("xa-qs-src-word: source table index overflow") }() }; return nil }()
-		st1 := alPut(alPut(alPut(st, 1, xaSbPut(lbl, idx, alAt(st, 1))), 2, alCons(lbl, alAt(st, 2))), 3, alWrap((idx + 1)))
-		return alCons((alWrap(alShl(idx, 3)) | tag), st1)
-	} else {
-		return alCons((alWrap(alShl(hit, 3)) | tag), st)
-	}
-}
-
-// Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+// Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
 // local
-func xaQsWideWord(x any, st any) any {
-	hit := alGet(alAt(st, 4), x)
-	if (!(hit == nil)) {
-		return xaQsSrcWord(hit, 2, st)
-	} else {
-		wi := alAt(st, 6)
-		lbl := xaObjSym("xqw_", wi, alAt(st, 0))
-		st1 := alPut(alPut(alPut(st, 4, alPut(alAt(st, 4), x, lbl)), 5, alCons(alCons(lbl, (x * 8)), alAt(st, 5))), 6, alWrap((wi + 1)))
-		return xaQsSrcWord(lbl, 2, st1)
-	}
-}
-
-// Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-func xaQsEncAtom(x any, st any) any {
-	if (x == nil) {
-		return alCons(7, st)
-	} else if f64p(x) {
-		pr := xaCmodAddQuote(x, alAt(st, 0))
-		return xaQsSrcWord(xaObjSym("xq_", alHead(pr), alTail(pr)), 2, alPut(st, 0, alTail(pr)))
+func xaQsAtomInfo(x any, qmod any, wideM any, wideRev any, nwide any) any {
+	if f64p(x) {
+		pr := xaCmodAddQuote(x, qmod)
+		return []any{xaObjSym("xq_", alHead(pr), alTail(pr)), 2, alTail(pr), wideM, wideRev, nwide}
 	} else if numberp(x) {
-		if ((x >= -268435456) && (x <= 268435455)) {
-			w0 := alWrap((x * 8))
-			return alCons(func() any { if (w0 < 0) { return (w0 + 4294967296) }; return w0 }(), st)
-		} else if alTruthy(xaFixnumFits(x)) {
-			return xaQsWideWord(x, st)
+		if alTruthy(xaFixnumFits(x)) {
+			hit := alGet(wideM, x)
+			if (!(hit == nil)) {
+				return []any{hit, 2, qmod, wideM, wideRev, nwide}
+			} else {
+				lbl := xaObjSym("xqw_", nwide, qmod)
+				return []any{
+					lbl,
+					2,
+					qmod,
+					alPut(wideM, x, lbl),
+					alCons(alCons(lbl, (x * 8)), wideRev),
+					alWrap((nwide + 1)),
+				}
+			}
 		} else {
-			pr := xaCmodInternBig(alStr(x), alAt(st, 0))
-			return xaQsSrcWord(xaObjSym("xbig_", alHead(pr), alTail(pr)), 2, alPut(st, 0, alTail(pr)))
+			pr := xaCmodInternBig(alStr(x), qmod)
+			return []any{xaObjSym("xbig_", alHead(pr), alTail(pr)), 2, alTail(pr), wideM, wideRev, nwide}
 		}
 	} else if stringp(x) {
 		if (alLen(x) == 0) {
-			return xaQsSrcWord("rt_val_empty_str", 2, st)
+			return []any{"rt_val_empty_str", 2, qmod, wideM, wideRev, nwide}
 		} else {
-			pr := xaCmodInternStr(x, alAt(st, 0))
-			return xaQsSrcWord(xaObjSym("xstr_", alHead(pr), alTail(pr)), 4, alPut(st, 0, alTail(pr)))
+			pr := xaCmodInternStr(x, qmod)
+			return []any{xaObjSym("xstr_", alHead(pr), alTail(pr)), 4, alTail(pr), wideM, wideRev, nwide}
 		}
 	} else {
 		low := stringDowncase(alStr(x))
 		if alEqual(low, "t") {
-			return xaQsSrcWord("rt_val_t", 2, st)
+			return []any{"rt_val_t", 2, qmod, wideM, wideRev, nwide}
 		} else {
-			pr := xaCmodInternSym(low, alAt(st, 0))
-			return xaQsSrcWord(xaObjSym("xsym_", alHead(pr), alTail(pr)), 2, alPut(st, 0, alTail(pr)))
+			pr := xaCmodInternSym(low, qmod)
+			return []any{xaObjSym("xsym_", alHead(pr), alTail(pr)), 2, alTail(pr), wideM, wideRev, nwide}
 		}
 	}
 }
@@ -345,50 +340,167 @@ func xaQsPushCell(carW any, cdrW any, acc any) any {
 	}
 }
 
-// Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+// Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+// (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 // local
-func xaQsInternPair(carW any, cdrW any, st any) any {
-	fastP := ((carW < 1073741824) && (cdrW < 1073741824))
-	k := func() any { if alTruthy(fastP) { return (alWrap(alShl(carW, 30)) | cdrW) }; return ((carW * 4294967296) + cdrW) }()
-	slot := func() any { if alTruthy(fastP) { return 7 }; return 8 }()
-	tbl := alAt(st, slot)
-	hit := alGet(tbl, k)
-	if (!(hit == nil)) {
-		return alCons((alWrap(alShl(hit, 3)) | 1), st)
-	} else {
-		idx := alAt(st, 10)
-		_chk := func() any { if (idx >= 536870912) { return func() any { panic("xa-qs-intern-pair: DAG cell index overflow") }() }; return nil }()
-		b1 := xaQsPushCell(carW, cdrW, alAt(st, 9))
-		st1 := alPut(alPut(alPut(st, slot, alPut(tbl, k, idx)), 9, b1), 10, alWrap((idx + 1)))
-		return alCons((alWrap(alShl(idx, 3)) | 1), st1)
-	}
-}
-
-// Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-// local
-func xaQsHcLoop(stk any, wStk any, st any) any {
+// !unique: srcM: !map, hcF: !map, hcS: !map, misc: !vec
+func xaQsHcU(sq any, rootsRev any, qid any, stk any, wStk any, mark any, srcM map[any]any, hcF map[any]any, hcS map[any]any, misc []any, bytesRev any, ncells int64) any {
 	if (stk == nil) {
-		return alCons(alShr(alHead(wStk), 3), st)
+		roots1 := alCons(alCons(qid, alShr(alHead(wStk), 3)), rootsRev)
+		if (sq == nil) {
+			return []any{
+				reverse(roots1),
+				[]any{
+					alAt(misc, 0),
+					srcM,
+					alAt(misc, 1),
+					alAt(misc, 2),
+					alAt(misc, 3),
+					alAt(misc, 4),
+					alAt(misc, 5),
+					hcF,
+					hcS,
+					bytesRev,
+					ncells,
+				},
+			}
+		} else {
+			ent := alHead(sq)
+			return xaQsHcU(
+				alTail(sq),
+				roots1,
+				alHead(ent),
+				[]any{alTail(ent)},
+				nil,
+				mark,
+				srcM,
+				hcF,
+				hcS,
+				misc,
+				bytesRev,
+				ncells,
+			)
+		}
 	} else {
 		top := alHead(stk)
 		rem := alTail(stk)
-		if (alHead(top) == 0) {
-			x := alTail(top)
-			if pairp(x) {
-				return xaQsHcLoop(
-					alCons(alCons(0, alHead(x)), alCons(alCons(0, alTail(x)), alCons(alCons(1, nil), rem))),
-					wStk,
-					st,
+		if alEq(top, mark) {
+			cdrW := alHead(wStk)
+			w1 := alTail(wStk)
+			carW := alHead(w1)
+			w2 := alTail(w1)
+			fastP := ((carW < 1073741824) && (cdrW < 1073741824))
+			k := func() any { if alTruthy(fastP) { return (alWrap(alShl(carW, 30)) | cdrW) }; return ((carW * 4294967296) + cdrW) }()
+			hit := func() any { if alTruthy(fastP) { return alGet(hcF, k) }; return alGet(hcS, k) }()
+			if (!(hit == nil)) {
+				return xaQsHcU(
+					sq,
+					rootsRev,
+					qid,
+					rem,
+					alCons((alWrap(alShl(hit, 3)) | 1), w2),
+					mark,
+					srcM,
+					hcF,
+					hcS,
+					misc,
+					bytesRev,
+					ncells,
 				)
 			} else {
-				r := xaQsEncAtom(x, st)
-				return xaQsHcLoop(rem, alCons(alHead(r), wStk), alTail(r))
+				_chk := func() any { if (ncells >= 536870912) { return func() any { panic("xa-qs-intern-pair: DAG cell index overflow") }() }; return nil }()
+				return xaQsHcU(
+					sq,
+					rootsRev,
+					qid,
+					rem,
+					alCons((alWrap(alShl(ncells, 3)) | 1), w2),
+					mark,
+					srcM,
+					func() any { if alTruthy(fastP) { return alPut(hcF, k, ncells) }; return hcF }(),
+					func() any { if alTruthy(fastP) { return hcS }; return alPut(hcS, k, ncells) }(),
+					misc,
+					xaQsPushCell(carW, cdrW, bytesRev),
+					alWrap((ncells + 1)),
+				)
 			}
+		} else if pairp(top) {
+			return xaQsHcU(
+				sq,
+				rootsRev,
+				qid,
+				alCons(alHead(top), alCons(alTail(top), alCons(mark, rem))),
+				wStk,
+				mark,
+				srcM,
+				hcF,
+				hcS,
+				misc,
+				bytesRev,
+				ncells,
+			)
+		} else if (top == nil) {
+			return xaQsHcU(sq, rootsRev, qid, rem, alCons(7, wStk), mark, srcM, hcF, hcS, misc, bytesRev, ncells)
+		} else if (numberp(top) && (!f64p(top)) && (top >= -268435456) && (top <= 268435455)) {
+			w0 := alWrap((top * 8))
+			return xaQsHcU(
+				sq,
+				rootsRev,
+				qid,
+				rem,
+				alCons(func() any { if (w0 < 0) { return (w0 + 4294967296) }; return w0 }(), wStk),
+				mark,
+				srcM,
+				hcF,
+				hcS,
+				misc,
+				bytesRev,
+				ncells,
+			)
 		} else {
-			cdrW := alHead(wStk)
-			carW := alHead(alTail(wStk))
-			r := xaQsInternPair(carW, cdrW, st)
-			return xaQsHcLoop(rem, alCons(alHead(r), alTail(alTail(wStk))), alTail(r))
+			info := xaQsAtomInfo(top, alAt(misc, 0), alAt(misc, 3), alAt(misc, 4), alAt(misc, 5))
+			lbl := nth(0, info)
+			tag := nth(1, info)
+			var m1 []any = vecSet(
+				vecSet(vecSet(vecSet(misc, 0, nth(2, info)), 3, nth(3, info)), 4, nth(4, info)),
+				5,
+				nth(5, info),
+			) // !unique
+			hit := alGet(srcM, lbl)
+			if (!(hit == nil)) {
+				return xaQsHcU(
+					sq,
+					rootsRev,
+					qid,
+					rem,
+					alCons((alWrap(alShl(hit, 3)) | tag), wStk),
+					mark,
+					srcM,
+					hcF,
+					hcS,
+					m1,
+					bytesRev,
+					ncells,
+				)
+			} else {
+				idx := alAt(m1, 2)
+				_chk := func() any { if (idx >= 536870912) { return func() any { panic("xa-qs-src-word: source table index overflow") }() }; return nil }()
+				var m2 []any = vecSet(vecSet(m1, 1, alCons(lbl, alAt(m1, 1))), 2, alWrap((idx + 1))) // !unique
+				return xaQsHcU(
+					sq,
+					rootsRev,
+					qid,
+					rem,
+					alCons((alWrap(alShl(idx, 3)) | tag), wStk),
+					mark,
+					alPut(srcM, lbl, idx),
+					hcF,
+					hcS,
+					m2,
+					bytesRev,
+					ncells,
+				)
+			}
 		}
 	}
 }
@@ -399,8 +511,27 @@ func xaQsImagesLoop(sq any, rootsRev any, st any) any {
 		return []any{reverse(rootsRev), st}
 	} else {
 		ent := alHead(sq)
-		r := xaQsHcLoop([]any{alCons(0, alTail(ent))}, nil, st)
-		return xaQsImagesLoop(alTail(sq), alCons(alCons(alHead(ent), alHead(r)), rootsRev), alTail(r))
+		s1 := alAt(st, 1)
+		s7 := alAt(st, 7)
+		s8 := alAt(st, 8)
+		var srcM map[any]any = func() any { if (alLen(s1) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(s1), s1, map[any]any{}) }() // !unique
+		var hcF map[any]any = func() any { if (alLen(s7) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(s7), s7, map[any]any{}) }() // !unique
+		var hcS map[any]any = func() any { if (alLen(s8) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(s8), s8, map[any]any{}) }() // !unique
+		var misc []any = []any{alAt(st, 0), alAt(st, 2), alAt(st, 3), alAt(st, 4), alAt(st, 5), alAt(st, 6)} // !unique
+		return xaQsHcU(
+			alTail(sq),
+			rootsRev,
+			alHead(ent),
+			[]any{alTail(ent)},
+			nil,
+			[]any{},
+			srcM,
+			hcF,
+			hcS,
+			misc,
+			alAt(st, 9),
+			alAt(st, 10),
+		)
 	}
 }
 
@@ -2470,23 +2601,48 @@ func xaAirM4bMergeJumps(fn any) any {
 	}
 }
 
+// Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+// local
+func xaAirExprWeightWalk(x any, stk any, w int64, lim int64) int64 {
+	if (w >= lim) {
+		return w
+	} else if pairp(x) {
+		hd := alHead(x)
+		tl := alTail(x)
+		if alEq(hd, alSym("quote")) {
+			w2 := alWrap((w + 2))
+			if ((w2 >= lim) || (stk == nil)) {
+				return w2
+			} else {
+				return xaAirExprWeightWalk(alHead(stk), alTail(stk), w2, lim)
+			}
+		} else if pairp(hd) {
+			return xaAirExprWeightWalk(
+				hd,
+				func() any { if pairp(tl) { return alCons(tl, stk) }; return stk }(),
+				alWrap((w + 1)),
+				lim,
+			)
+		} else if pairp(tl) {
+			return xaAirExprWeightWalk(tl, stk, alWrap((w + 1)), lim)
+		} else if (stk == nil) {
+			return alWrap((w + 1))
+		} else {
+			return xaAirExprWeightWalk(alHead(stk), alTail(stk), alWrap((w + 1)), lim)
+		}
+	} else if (stk == nil) {
+		return w
+	} else {
+		return xaAirExprWeightWalk(alHead(stk), alTail(stk), w, lim)
+	}
+}
+
 // Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 func xaAirExprWeightLoop(stk any, w any, lim any) any {
 	if ((stk == nil) || (w >= lim)) {
 		return w
 	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		if pairp(x) {
-			hd := alHead(x)
-			if alEq(hd, alSym("quote")) {
-				return xaAirExprWeightLoop(rem, alWrap((w + 2)), lim)
-			} else {
-				return xaAirExprWeightLoop(alCons(hd, alCons(alTail(x), rem)), alWrap((w + 1)), lim)
-			}
-		} else {
-			return xaAirExprWeightLoop(rem, w, lim)
-		}
+		return xaAirExprWeightWalk(alHead(stk), alTail(stk), w, lim)
 	}
 }
 

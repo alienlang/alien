@@ -1705,7 +1705,7 @@ func xaAirLPlanBuiltin(_ fnName: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, 
 /// Resolve a symbol call following Lisp-1 precedence: `__xa_b_` aliases, lexical bindings (closure call),
 /// user functions, then builtins.
 func xaAirLPlanCallOpts(_ fnName: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ fnSigs: Any?, _ inTail: Any?, _ wantMv: Any?, _ pureCloOk: Any?) -> Any? {
-    if xaBiAliasP(fnName) != nil {
+    if (Int64(fnName.count) > 0 && charCodeAt(fnName, 0) == 95 && xaBiAliasP(fnName) != nil) {
         return xaAirLPlanBuiltinOpts(xaBiName(fnName), argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
     } else if xaSbHasP(fnName, env) != nil {
         if argc > 1030 {
@@ -1713,45 +1713,58 @@ func xaAirLPlanCallOpts(_ fnName: Any?, _ argc: Any?, _ args: Any?, _ env: Any?,
         } else {
             return xaAirOk(["call-clo-sym", [inTail, wantMv]])
         }
-    } else if xaSbHasP(fnName, fnSigs) != nil {
-        let sig = xaSbGetVal(fnName, fnSigs)
-        let arity = nth(0, sig)
-        let retcnt = nth(1, sig)
-        let fcaps = nth(2, sig)
-        if !(argc == arity) {
-            return xaAirLArityErr(fnName, arity, arity, argc)
-        } else if (xaListLen(sig) > 6 && nth(6, sig) == "extern-c") {
-            return xaAirOk(["call-ext", [nth(7, sig), nth(8, sig), nth(9, sig), inTail, wantMv]])
-        } else if argc > 1030 {
-            return xaAirErr("Too many call arguments (max 1030)")
-        } else {
-            let wn = xaAirLDualTarget(sig)
-            let s = (wn == nil ? sig : xaSbGetVal(wn, fnSigs))
-            return xaAirOk(
-                [
-                    "call-fn",
-                    [
-                        (wn == nil ? fnName : wn),
-                        retcnt,
-                        fcaps,
-                        inTail,
-                        wantMv,
-                        nth(3, s),
-                        nth(4, s),
-                        (xaListLen(s) > 5 ? nth(5, s) : nil),
-                        ((xaListLen(s) > 7 && nth(6, s) == "sacc") ? nth(7, s) : nil)
-                    ]
-                ]
-            )
-        }
-    } else if (fnName == "t" || fnName == "nil") {
-        if argc > 1030 {
-            return xaAirErr("Too many call arguments (max 1030)")
-        } else {
-            return xaAirOk(["call-clo-sym", [inTail, wantMv]])
-        }
     } else {
-        return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
+        let sig = xaSbGetVal(fnName, fnSigs)
+        if pairp(sig) {
+            let arity = sig.0
+            let t1 = sig.1
+            let retcnt = t1.0
+            let t2 = t1.1
+            let fcaps = t2.0
+            let t3 = t2.1
+            let t4 = (pairp(t3) ? t3.1 : nil)
+            let t5 = (pairp(t4) ? t4.1 : nil)
+            let t6 = (pairp(t5) ? t5.1 : nil)
+            if !(argc == arity) {
+                return xaAirLArityErr(fnName, arity, arity, argc)
+            } else if (pairp(t6) && t6.0 == "extern-c") {
+                let t7 = t6.1
+                let t8 = t7.1
+                return xaAirOk(["call-ext", [t7.0, t8.0, t8.1.0, inTail, wantMv]])
+            } else if argc > 1030 {
+                return xaAirErr("Too many call arguments (max 1030)")
+            } else {
+                let wn = ((pairp(t6) && t6.0 == "dual" && pairp(t6.1)) ? t6.1.0 : nil)
+                let s3 = (wn == nil ? t3 : (((xaSbGetVal(wn, fnSigs)).1).1).1)
+                let s4 = s3.1
+                let s5 = s4.1
+                let s6 = (pairp(s5) ? s5.1 : nil)
+                return xaAirOk(
+                    [
+                        "call-fn",
+                        [
+                            (wn == nil ? fnName : wn),
+                            retcnt,
+                            fcaps,
+                            inTail,
+                            wantMv,
+                            s3.0,
+                            s4.0,
+                            (pairp(s5) ? s5.0 : nil),
+                            ((pairp(s6) && s6.0 == "sacc" && pairp(s6.1)) ? s6.1.0 : nil)
+                        ]
+                    ]
+                )
+            }
+        } else if (fnName == "t" || fnName == "nil") {
+            if argc > 1030 {
+                return xaAirErr("Too many call arguments (max 1030)")
+            } else {
+                return xaAirOk(["call-clo-sym", [inTail, wantMv]])
+            }
+        } else {
+            return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
+        }
     }
 }
 
@@ -1805,13 +1818,15 @@ func xaAirLPushListItems(_ xs: Any?, _ itemTag: Any?, _ extra: Any?, _ acc: Any?
     }
 }
 
-/// Queue only potential assignment-containing children, preserving the scanner's visit order.
-private func xaAirLPushSetqForms(_ xs: Any?, _ acc: Any?) -> Any? {
+/// Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
+private func xaAirLPushSetqProper(_ xs: Any?, _ orig: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
+    } else if !pairp(xs) {
+        return orig
     } else {
         let e = xs.0
-        return xaAirLPushSetqForms(xs.1, (pairp(e) ? (e, acc) : acc))
+        return xaAirLPushSetqProper(xs.1, orig, (pairp(e) ? (e, acc) : acc))
     }
 }
 
@@ -1821,11 +1836,7 @@ func xaAirLPushCondScan(_ cls: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let cl = cls.0
-        if !(pairp(cl) && xaAirProperListP(cl) != nil) {
-            return xaAirLPushCondScan(cls.1, acc)
-        } else {
-            return xaAirLPushCondScan(cls.1, xaAirLPushSetqForms(cl, acc))
-        }
+        return xaAirLPushCondScan(cls.1, (pairp(cl) ? xaAirLPushSetqProper(cl, acc, acc) : acc))
     }
 }
 
@@ -1835,11 +1846,7 @@ func xaAirLPushCaseScan(_ cls: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let cl = cls.0
-        if !(pairp(cl) && xaAirProperListP(cl) != nil) {
-            return xaAirLPushCaseScan(cls.1, acc)
-        } else {
-            return xaAirLPushCaseScan(cls.1, xaAirLPushSetqForms(cl.1, acc))
-        }
+        return xaAirLPushCaseScan(cls.1, (pairp(cl) ? xaAirLPushSetqProper(cl.1, acc, acc) : acc))
     }
 }
 
@@ -1850,27 +1857,39 @@ func xaAirLScanSetqLoop(_ stk: Any?, _ acc: Any?) -> Any? {
     } else {
         let e = stk.0
         let rem = stk.1
-        if !(pairp(e) && xaAirProperListP(e) != nil) {
+        if !pairp(e) {
             return xaAirLScanSetqLoop(rem, acc)
         } else if !symbolp(e.0) {
-            return xaAirLScanSetqLoop(xaAirLPushSetqForms(e, rem), acc)
+            return xaAirLScanSetqLoop(xaAirLPushSetqProper(e, rem, rem), acc)
         } else {
             let hn = e.0
             let args = e.1
             if (hn == "quote" || hn == "lambda" || hn == "__xa_vec_lit") {
                 return xaAirLScanSetqLoop(rem, acc)
             } else if hn == "__xa_setq" {
-                let nm = ((pairp(args) && symbolp(args.0)) ? symbolToString(args.0) : nil)
-                let nacc = (nm == nil ? acc : xaSbPut(nm, true, acc))
-                let rhs = nth(1, args)
-                return xaAirLScanSetqLoop((pairp(rhs) ? (rhs, rem) : rem), nacc)
+                if !(xaAirProperListP(args) != nil) {
+                    return xaAirLScanSetqLoop(rem, acc)
+                } else {
+                    let nm = ((pairp(args) && symbolp(args.0)) ? symbolToString(args.0) : nil)
+                    let nacc = (nm == nil ? acc : xaSbPut(nm, true, acc))
+                    let rhs = nth(1, args)
+                    return xaAirLScanSetqLoop((pairp(rhs) ? (rhs, rem) : rem), nacc)
+                }
             } else if hn == "case" {
-                let tail = xaAirLPushCaseScan(args.1, rem)
-                return xaAirLScanSetqLoop((pairp(args.0) ? (args.0, tail) : tail), acc)
+                if !(xaAirProperListP(args) != nil) {
+                    return xaAirLScanSetqLoop(rem, acc)
+                } else {
+                    let tail = xaAirLPushCaseScan(args.1, rem)
+                    return xaAirLScanSetqLoop((pairp(args.0) ? (args.0, tail) : tail), acc)
+                }
             } else if hn == "cond" {
-                return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+                if !(xaAirProperListP(args) != nil) {
+                    return xaAirLScanSetqLoop(rem, acc)
+                } else {
+                    return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc)
+                }
             } else {
-                return xaAirLScanSetqLoop(xaAirLPushSetqForms(args, rem), acc)
+                return xaAirLScanSetqLoop(xaAirLPushSetqProper(args, rem, rem), acc)
             }
         }
     }

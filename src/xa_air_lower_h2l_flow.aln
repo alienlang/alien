@@ -1,14 +1,6 @@
 ;;; xa_air_lower_h2l_flow.aln
 ;;; Analyze AIR-H value and block flow and drive per-function AIR-L legalization.
 
-;; Seed the kind map from function and block parameter facts, in lowering order.
-(def- xa-air-h2l-seed-params (ps kind-map)
-  (if (null ps)
-    kind-map
-    (let* ((p (car ps))
-           (pk (xa-air-h2l-extract-fact-kind (nth 2 p))))
-      (xa-air-h2l-seed-params (cdr ps) (if (null pk) kind-map (put kind-map (car p) pk))))))
-
 ;; Keep function-signature names reserved even in parsed AIR where only block parameters are indexed.
 (def- xa-air-h2l-reserve-params (ps used)
   (if (null ps)
@@ -17,7 +9,7 @@
       (xa-air-h2l-reserve-params (cdr ps) (if (has used name) used (xa-sb-put name t used))))))
 
 ;; Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-(def- xa-air-h2l-f64-site-p (op args)
+(def xa-air-h2l-f64-site-p (op args)
   (or (equal op "h.f64.box")
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((callee (str (xa-air-v-op-arg1 (car args)))))
@@ -25,43 +17,6 @@
                  (equal callee "rt_b_bits_to_f64")
                  (equal callee "rt_ffi_read_f64") (equal callee "rt_ffi_read_f32") (equal callee "rt_ffi_f64_dot_ptr")
                  (xa-word-rt-f64-p callee))))))
-
-;; Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
-;; Candidate classification waits until edge kinds and vector-read substitutions are complete.
-(def- xa-air-h2l-seed-insts (insts i n b subst kind-map sites localf data-map)
-  (if (fx>= i n)
-    (list subst kind-map sites localf)
-    (let* ((ins (vec-ref insts i))
-           (dsts (xa-air-inst-dsts ins)))
-      (if (or (null dsts) (not (null (cdr dsts))))
-        (xa-air-h2l-seed-insts insts (fx+ i 1) n b subst kind-map sites localf data-map)
-        (let* ((dnm (car (car dsts)))
-               (op0 (xa-air-inst-op ins))
-               (op (if (stringp op0) op0 (str op0)))
-               (args (xa-air-inst-args ins))
-               (ns (cond
-                     ((and (equal op "h.refine") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
-                      (if (xa-air-h2l-refine-narrows-p args kind-map)
-                        subst
-                        (put subst dnm (xa-air-v-op-arg1 (car args)))))
-                     ((and (equal op "h.check") (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
-                      (put subst dnm (xa-air-v-op-arg1 (nth 1 args))))
-                     (t subst)))
-               (ik (xa-air-h2l-inst-kind op args (xa-air-inst-facts ins) kind-map data-map))
-               (nkm (if (null ik) kind-map (put kind-map dnm ik)))
-               (nl (if (equal op "h.f64.unbox") (put localf dnm b) localf))
-               (nsites (if (xa-air-h2l-f64-site-p op args) (cons (cons b ins) sites) sites)))
-          (xa-air-h2l-seed-insts insts (fx+ i 1) n b ns nkm nsites nl data-map))))))
-
-;; Seed H-to-L metadata in block order, reusing the AIR function's existing name indices for fresh-name checks.
-(def- xa-air-h2l-seed-blks (blocks b nb subst kind-map sites localf data-map)
-  (if (fx>= b nb)
-    (list subst kind-map sites localf)
-    (let* ((blk (vec-ref blocks b))
-           (km (xa-air-h2l-seed-params (xa-air-blk-params blk) kind-map))
-           (insts (xa-air-blk-insts blk))
-           (r (xa-air-h2l-seed-insts insts 0 (vec-len insts) b subst km sites localf data-map)))
-      (xa-air-h2l-seed-blks blocks (fx+ b 1) nb (car r) (nth 1 r) (nth 2 r) (nth 3 r) data-map))))
 
 ;; Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 ;; arguments to target block parameters.
@@ -124,40 +79,6 @@
         ((eq tag 'sw-arm)
          (xa-air-h2l-mark-inst-blkrefs (cons (nth 2 o) (cdr ops)) acc))
         (t (xa-air-h2l-mark-inst-blkrefs (cdr ops) acc))))))
-
-;; Collect instruction-level edges, region barriers and vector-shape eligibility in one walk.
-;; Once an instruction names a block or opens/closes a region, vector analysis is disabled.
-(def- xa-air-h2l-scan-inst-meta (insts i n subst valtbl blocks irefs region cls)
-  (if (fx>= i n)
-    (list irefs region cls)
-    (let* ((ins (vec-ref insts i))
-           (op0 (xa-air-inst-op ins))
-           (op (if (stringp op0) op0 (str op0)))
-           (args (xa-air-inst-args ins))
-           (next-refs (xa-air-h2l-mark-inst-blkrefs args irefs))
-           (next-region (or region (equal op "h.arena.enter") (equal op "h.arena.exit")
-                           (equal op "h.catch.enter") (equal op "h.catch.exit")))
-           (next-cls (cond
-                       ((or next-region (not (null next-refs))) 'none)
-                       ((eq cls 'fbip) cls)
-                       ((xa-air-h2l-vs-fbip-p op args) 'fbip)
-                       ((and (eq cls 'none) (or (not (null (xa-air-h2l-vs-desc op ins subst valtbl blocks)))
-                                                (not (null (xa-air-h2l-bce-var-read op ins subst valtbl blocks)))))
-                        'ok)
-                       (t cls))))
-      (xa-air-h2l-scan-inst-meta insts (fx+ i 1) n subst valtbl blocks next-refs next-region next-cls))))
-
-;; Compute ((terminator edges . instruction edges) region? vector-class) for one AIR-H function.
-(def- xa-air-h2l-scan-meta (blocks b nb subst valtbl emap irefs region cls)
-  (if (fx>= b nb)
-    (list (cons emap (if (null irefs) (map) irefs)) region cls)
-    (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (insts (xa-air-blk-insts blk))
-           (nemap (if (null term) emap (xa-air-h2l-rec-edge-args (xa-air-term-args term) b emap)))
-           (meta (xa-air-h2l-scan-inst-meta insts 0 (vec-len insts) subst valtbl blocks irefs
-                   (or region (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) cls)))
-      (xa-air-h2l-scan-meta blocks (fx+ b 1) nb subst valtbl nemap (car meta) (nth 1 meta) (nth 2 meta)))))
 
 ;; True iff every recorded edge passes exactly np arguments.
 (def xa-air-h2l-mp-edges-arity-p (edges np)
@@ -1578,14 +1499,16 @@
 
 ;; Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
 (def xa-air-h2l-vs-def-inst (vn valtbl blocks)
-  (let* ((ve (xa-air-v-val-entry vn valtbl))
-         (vb (if (pairp ve) (nth 3 ve) nil))
-         (vi (if (pairp ve) (car (cdr (cdr (cdr (cdr ve))))) nil)))
-    (if (or (null ve) (not (numberp vb)) (not (numberp vi)) (fx< vb 0) (fx< vi 0)
-            (fx>= vb (vec-len blocks)))
+  (let ((ve (xa-air-v-val-entry vn valtbl)))
+    (if (not (pairp ve))
       nil
-      (let ((insts (xa-air-blk-insts (vec-ref blocks vb))))
-        (if (fx>= vi (vec-len insts)) nil (vec-ref insts vi))))))
+      (let* ((t3 (cdr (cdr (cdr ve))))
+             (vb (car t3))
+             (vi (car (cdr t3))))
+        (if (or (not (numberp vb)) (not (numberp vi)) (fx< vb 0) (fx< vi 0) (fx>= vb (vec-len blocks)))
+          nil
+          (let ((insts (xa-air-blk-insts (vec-ref blocks vb))))
+            (if (fx>= vi (vec-len insts)) nil (vec-ref insts vi))))))))
 
 ;; Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
 (def xa-air-h2l-vs-rel (op)
@@ -2890,29 +2813,37 @@
          (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))
          (blkidx (xa-air-fn-blkidx fn))
-         (sr (xa-air-h2l-seed-blks blocks 0 nb (map) (xa-air-h2l-seed-params fparams (map)) nil (map) data-map))
-         (meta (xa-air-h2l-scan-meta blocks 0 nb (car sr) valtbl (map) nil nil 'none))
+         (sr (xa-air-h2l-seed-blks-u blocks 0 nb fparams nil 0 0 (map) (map) nil (map) 0 data-map))
+         (meta (xa-air-h2l-scan-meta-u blocks 0 nb nil 0 0 (car sr) valtbl (map) (map) nil 'none))
          (escan (car meta))
-         (kmap1 (xa-air-h2l-prop-multi-pred blocks nb escan
-                  (xa-air-h2l-prop-single-pred blocks 1 nb (car escan) (cdr escan) (nth 1 sr))))
+         (kmap1 (if (fx<= nb 1)
+                  (nth 1 sr)
+                  (xa-air-h2l-prop-multi-pred blocks nb escan
+                    (xa-air-h2l-prop-single-pred blocks 1 nb (car escan) (cdr escan) (nth 1 sr)))))
          (has-reg (nth 1 meta))
+         (has-f64 (nth 4 sr))
+         (has-claim (or (nth 5 sr) (not (null (xa-air-wproof-tbl data-map)))))
          (vsr (if (or has-reg (fx> (map-len (cdr escan)) 0))
                 nil
                 (xa-air-h2l-vs-analyze fn (car sr) valtbl data-map (nth 2 meta))))
          (subst0 (if (null vsr) (car sr) (xa-air-h2l-vs-merge-subst (map-keys (car vsr)) (car vsr) (car sr))))
-         (finfo (xa-air-h2l-f64-sites (reverse (nth 2 sr)) valtbl blocks subst0 kmap1 (map) nil (map)))
-         (fsel (if has-reg
-                 (list (map) (map) nil (map) (map))
+         (em0 (map))
+         (finfo (if (null (nth 2 sr))
+                  (list em0 nil em0)
+                  (xa-air-h2l-f64-sites (reverse (nth 2 sr)) valtbl blocks subst0 kmap1 (map) nil (map))))
+         (fsel (if (or has-reg (not has-f64) (fx<= nb 1))
+                 (list em0 em0 nil em0 em0)
                  (xa-air-h2l-fp-select blocks nb blkidx escan kmap1 subst0 valtbl (car finfo))))
          (conv0 (car fsel))
          (bpm (nth 2 fsel))
          (pbox (nth 2 finfo))
-         (elide-m (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel)))
+         (elide-m (if (null (nth 1 finfo)) em0 (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel))))
          (o2-p (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")
                     (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))))
+         (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
          (st0a (xa-air-h2l-st-set-o2
                  (xa-air-h2l-st-set-elidebox
-                   (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st (xa-air-h2l-reserve-params fparams valtbl) blkidx subst0) kmap1 data-map)
+                   (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st uvals0 blkidx subst0) kmap1 data-map)
                    elide-m)
                  o2-p))
          (lc (nth 3 sr))
@@ -2927,20 +2858,22 @@
          (fp (if (null fpn) nil (list (car (car fpn)) (cdr (car fpn)) bpm (nth 3 fsel))))
          (st0f (if (null fpn) st0b (cdr fpn)))
          (ur (xa-word-u64-init blocks nb blkidx escan kmap1 subst0 valtbl data-map has-reg conv0 st0f))
-         (up (car ur)) (st0 (cdr ur)))
+         (up (car ur))
+         (st0 (cdr ur)))
     (if (and (null up) (not (eq fn fn-base)))
       (xa-air-h2l-fn-core fn-base fn-base data-map)
       (let* ((seed (cond
-                     ((fx= (map-len pbox) 0) (if (null fp) (map) (nth 1 fp)))
+                     ((fx= (map-len pbox) 0) (if (null fp) em0 (nth 1 fp)))
                      ((null fp) pbox)
                      (t (xa-air-h2l-merge-maps (map-keys pbox) pbox (nth 1 fp)))))
              (st1 (xa-air-h2l-blks-loop blocks 0 nb valtbl fp up seed st0))
              (tt (xa-air-h2l-st-traptype st1))
              (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
-             (raw-blks (xa-air-wproof-strip-raw (reverse (xa-air-h2l-st-fblks st2))))
-             (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil (map) nil 0 (map))))
+             (rblks0 (reverse (xa-air-h2l-st-fblks st2)))
+             (raw-blks (if has-claim (xa-air-wproof-strip-raw rblks0) rblks0))
+             (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil em0 nil 0 em0)))
         (xa-air-h2l-contract-fn
-          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
+          (xa-air-mk-fn (xa-air-fn-name fn) (if has-claim (xa-air-wproof-strip-ps fparams) fparams) (xa-air-fn-rets fn)
             (xa-air-fn-effects fn) (xa-air-fn-caps fn)
             (xa-air-list-to-vec (nth 0 bi))
             (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -102,12 +102,14 @@ pub fn xa_gtyp_eval(expr: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Va
                     xa_gtyp_cont("future", env, kstk, state, dyn_)
                 }
             } else if __xar_case_k == sym("if") {
-                if (xa_list_len(args) == 3) {
-                    xa_gtyp_eval(head(args), env, cons(vec![5, args, env, None], kstk), state, dyn_)
-                } else if (xa_list_len(args) == 2) {
-                    xa_gtyp_eval(head(args), env, cons(vec![5, vec![head(args), nth(1, args), None], env, true], kstk), state, dyn_)
-                } else if args.is_none() {
+                if args.is_none() {
                     xa_gtyp_cont(None, env, kstk, state, dyn_)
+                } else if (!pairp(tail(args))) {
+                    xa_gtyp_eval(head(args), env, cons(vec![4, xa_gtyp_push_pairs_env(tail(args), env), None, None], kstk), state, dyn_)
+                } else if tail(tail(args)).is_none() {
+                    xa_gtyp_eval(head(args), env, cons(vec![5, vec![head(args), head(tail(args)), None], env, true], kstk), state, dyn_)
+                } else if (pairp(tail(tail(args))) && tail(tail(tail(args))).is_none()) {
+                    xa_gtyp_eval(head(args), env, cons(vec![5, args, env, None], kstk), state, dyn_)
                 } else {
                     xa_gtyp_eval(head(args), env, cons(vec![4, xa_gtyp_push_pairs_env(tail(args), env), None, None], kstk), state, dyn_)
                 }
@@ -1336,71 +1338,6 @@ pub fn xa_gtyp_name_sym_set(names: Val, nset: Val, acc: HashMap<Val, Val>) -> Ha
     }
 }
 
-/// Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-/// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
-// !unique: seen: !map
-pub fn xa_gtyp_body_callees(x: Val, stk: Val, nset: Val, nsym: Val, self_: Val, self_s: Val, self_ls: Val, seen: HashMap<Val, Val>, acc: Val, selfr: Val) -> Val {
-    let has_tail = pairp(x);
-    let hd = (if al_truthy(&(has_tail)) { head(x) } else { x });
-    let tl = (if al_truthy(&(has_tail)) { tail(x) } else { None });
-    if (al_truthy(&(has_tail)) && pairp(hd)) {
-        xa_gtyp_body_callees(hd, (if tl.is_none() { stk } else { cons(tl, stk) }), nset, nsym, self_, self_s, self_ls, seen, acc, selfr)
-    } else if (symbolp(hd) && (!hd.is_none())) {
-        if (al_eq(hd, self_s) || al_eq(hd, self_ls)) {
-            if al_truthy(&(tl)) {
-                xa_gtyp_body_callees(tl, stk, nset, nsym, self_, self_s, self_ls, seen, acc, true)
-            } else if stk.is_none() {
-                cons(true, acc)
-            } else {
-                xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self_, self_s, self_ls, seen, acc, true)
-            }
-        } else {
-            let r0 = nsym.get(hd);
-            if (!r0.is_none()) {
-                let add = (!seen.contains_key(r0));
-                let a1 = (if al_truthy(&(add)) { cons(r0, acc) } else { acc });
-                if al_truthy(&(tl)) {
-                    xa_gtyp_body_callees(tl, stk, nset, nsym, self_, self_s, self_ls, (if al_truthy(&(add)) { map_put(seen, r0, true) } else { seen }), a1, selfr)
-                } else if stk.is_none() {
-                    cons(selfr, a1)
-                } else {
-                    xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self_, self_s, self_ls, (if al_truthy(&(add)) { map_put(seen, r0, true) } else { seen }), a1, selfr)
-                }
-            } else {
-                let s = hd.to_string();
-                let slen = s.len();
-                if al_truthy(&(xa_str_has_upper_p(s, 0, slen))) {
-                    let k = string_downcase(s);
-                    let is_self = (k == self_);
-                    let r = (if (!al_truthy(&(is_self))) { nset.get(k) } else { None });
-                    let add = (if al_truthy(&(r)) { (!seen.contains_key(r)) } else { None });
-                    let a1 = (if al_truthy(&(add)) { cons(r, acc) } else { acc });
-                    let s1 = (if al_truthy(&(selfr)) { selfr } else { is_self });
-                    if al_truthy(&(tl)) {
-                        xa_gtyp_body_callees(tl, stk, nset, nsym, self_, self_s, self_ls, (if al_truthy(&(add)) { map_put(seen, r, true) } else { seen }), a1, s1)
-                    } else if stk.is_none() {
-                        cons(s1, a1)
-                    } else {
-                        xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self_, self_s, self_ls, (if al_truthy(&(add)) { map_put(seen, r, true) } else { seen }), a1, s1)
-                    }
-                } else if al_truthy(&(tl)) {
-                    xa_gtyp_body_callees(tl, stk, nset, nsym, self_, self_s, self_ls, seen, acc, selfr)
-                } else if stk.is_none() {
-                    cons(selfr, acc)
-                } else {
-                    xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self_, self_s, self_ls, seen, acc, selfr)
-                }
-            }
-        }
-    } else if al_truthy(&(tl)) {
-        xa_gtyp_body_callees(tl, stk, nset, nsym, self_, self_s, self_ls, seen, acc, selfr)
-    } else if stk.is_none() {
-        cons(selfr, acc)
-    } else {
-        xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self_, self_s, self_ls, seen, acc, selfr)
-    }
-}
-
 /// Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 // !unique: acc: !map, -> !map
 pub fn xa_gtyp_name_set(names: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
@@ -1428,25 +1365,110 @@ pub fn xa_gtyp_infer_names_idx(names: Val, funs: Val, gidx: Val, acc: Val) -> Va
     }
 }
 
-/// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
-/// A dependency on a declared function can still order inferred functions through its body; the reverse map is
-/// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-// !unique: deps: !map, selfs: !map
-pub fn xa_gtyp_call_graph(ns: Val, nset: Val, nsym: Val, funs: Val, deps: HashMap<Val, Val>, selfs: HashMap<Val, Val>) -> Val {
+/// Advance fused call-graph builder to the next non-empty function body in `ns`.
+// local
+// !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+fn xa_gtyp_cg_next(ns: Val, nset: Val, funs: Val, fid: i64, nsym: HashMap<Val, Val>, seen: HashMap<Val, Val>, deps: HashMap<Val, Val>, selfs: HashMap<Val, Val>) -> Val {
     if ns.is_none() {
         cons(deps, selfs)
     } else {
         let fn_ = head(ns);
         let body = nth(3, funs.get(fn_));
-        let low = string_downcase(fn_);
-        let rel = if al_truthy(&(body)) {
-            xa_gtyp_body_callees(body, None, nset, nsym, low, string_to_symbol(fn_), string_to_symbol(low), HashMap::new(), None, None)
+        if body.is_none() {
+            xa_gtyp_cg_next(tail(ns), nset, funs, fid, nsym, seen, deps, selfs)
         } else {
-            None
-        };
-        let cs = (if rel.is_none() { None } else { tail(rel) });
-        xa_gtyp_call_graph(tail(ns), nset, nsym, funs, (if al_truthy(&(cs)) { map_put(deps, fn_, cs) } else { deps }), (if (al_truthy(&(rel)) && al_truthy(&(head(rel)))) { map_put(selfs, fn_, true) } else { selfs }))
+            let low = string_downcase(fn_);
+            xa_gtyp_cg_walk(body, None, vec![tail(ns), nset, funs, fn_, low, string_to_symbol(fn_), string_to_symbol(low)], fid, None, None, nsym, seen, deps, selfs)
+        }
     }
+}
+
+/// Fused body-callee walker across all functions: caches non-function symbol misses as `0` in `!map` `nsym` across the
+/// module (eliminating repeated `str`/`xa-str-has-upper-p` scans) and reuses one epoch-stamped `!map` `seen`.
+// local
+// !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+fn xa_gtyp_cg_walk(x: Val, stk: Val, info: Val, fid: i64, acc: Val, selfr: Val, nsym: HashMap<Val, Val>, seen: HashMap<Val, Val>, deps: HashMap<Val, Val>, selfs: HashMap<Val, Val>) -> Val {
+    let has_tail = pairp(x);
+    let hd = (if al_truthy(&(has_tail)) { head(x) } else { x });
+    let tl = (if al_truthy(&(has_tail)) { tail(x) } else { None });
+    if (al_truthy(&(has_tail)) && pairp(hd)) {
+        xa_gtyp_cg_walk(hd, (if tl.is_none() { stk } else { cons(tl, stk) }), info, fid, acc, selfr, nsym, seen, deps, selfs)
+    } else if (symbolp(hd) && (!hd.is_none())) {
+        if (al_eq(hd, info[5]) || al_eq(hd, info[6])) {
+            if al_truthy(&(tl)) {
+                xa_gtyp_cg_walk(tl, stk, info, fid, acc, true, nsym, seen, deps, selfs)
+            } else if stk.is_none() {
+                let fn_ = info[3];
+                xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (if al_truthy(&(acc)) { map_put(deps, fn_, acc) } else { deps }), map_put(selfs, fn_, true))
+            } else {
+                xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, true, nsym, seen, deps, selfs)
+            }
+        } else {
+            let r0 = nsym.get(hd);
+            if al_eq(r0, 0) {
+                if al_truthy(&(tl)) {
+                    xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs)
+                } else if stk.is_none() {
+                    let fn_ = info[3];
+                    xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (if al_truthy(&(acc)) { map_put(deps, fn_, acc) } else { deps }), (if al_truthy(&(selfr)) { map_put(selfs, fn_, true) } else { selfs }))
+                } else {
+                    xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, nsym, seen, deps, selfs)
+                }
+            } else if (!r0.is_none()) {
+                let add = (!(seen.get(r0) == fid));
+                let a1 = (if al_truthy(&(add)) { cons(r0, acc) } else { acc });
+                if al_truthy(&(tl)) {
+                    xa_gtyp_cg_walk(tl, stk, info, fid, a1, selfr, nsym, (if al_truthy(&(add)) { map_put(seen, r0, fid) } else { seen }), deps, selfs)
+                } else if stk.is_none() {
+                    let fn_ = info[3];
+                    xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, (if al_truthy(&(add)) { map_put(seen, r0, fid) } else { seen }), (if al_truthy(&(a1)) { map_put(deps, fn_, a1) } else { deps }), (if al_truthy(&(selfr)) { map_put(selfs, fn_, true) } else { selfs }))
+                } else {
+                    xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, a1, selfr, nsym, (if al_truthy(&(add)) { map_put(seen, r0, fid) } else { seen }), deps, selfs)
+                }
+            } else {
+                let s = hd.to_string();
+                let slen = s.len();
+                if al_truthy(&(xa_str_has_upper_p(s, 0, slen))) {
+                    let k = string_downcase(s);
+                    let is_self = (k == info[4]);
+                    let r = (if (!al_truthy(&(is_self))) { info[1].get(k) } else { None });
+                    let add = (if al_truthy(&(r)) { (!(seen.get(r) == fid)) } else { None });
+                    let a1 = (if al_truthy(&(add)) { cons(r, acc) } else { acc });
+                    let s1 = (if al_truthy(&(selfr)) { selfr } else { is_self });
+                    if al_truthy(&(tl)) {
+                        xa_gtyp_cg_walk(tl, stk, info, fid, a1, s1, (if (al_truthy(&(is_self)) || al_truthy(&(r))) { nsym } else { map_put(nsym, hd, 0) }), (if al_truthy(&(add)) { map_put(seen, r, fid) } else { seen }), deps, selfs)
+                    } else if stk.is_none() {
+                        let fn_ = info[3];
+                        xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), (if (al_truthy(&(is_self)) || al_truthy(&(r))) { nsym } else { map_put(nsym, hd, 0) }), (if al_truthy(&(add)) { map_put(seen, r, fid) } else { seen }), (if al_truthy(&(a1)) { map_put(deps, fn_, a1) } else { deps }), (if al_truthy(&(s1)) { map_put(selfs, fn_, true) } else { selfs }))
+                    } else {
+                        xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, a1, s1, (if (al_truthy(&(is_self)) || al_truthy(&(r))) { nsym } else { map_put(nsym, hd, 0) }), (if al_truthy(&(add)) { map_put(seen, r, fid) } else { seen }), deps, selfs)
+                    }
+                } else if al_truthy(&(tl)) {
+                    xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, map_put(nsym, hd, 0), seen, deps, selfs)
+                } else if stk.is_none() {
+                    let fn_ = info[3];
+                    xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), map_put(nsym, hd, 0), seen, (if al_truthy(&(acc)) { map_put(deps, fn_, acc) } else { deps }), (if al_truthy(&(selfr)) { map_put(selfs, fn_, true) } else { selfs }))
+                } else {
+                    xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, map_put(nsym, hd, 0), seen, deps, selfs)
+                }
+            }
+        }
+    } else if al_truthy(&(tl)) {
+        xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs)
+    } else if stk.is_none() {
+        let fn_ = info[3];
+        xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (if al_truthy(&(acc)) { map_put(deps, fn_, acc) } else { deps }), (if al_truthy(&(selfr)) { map_put(selfs, fn_, true) } else { selfs }))
+    } else {
+        xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, nsym, seen, deps, selfs)
+    }
+}
+
+/// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+/// A dependency on a declared function can still order inferred functions through its body; the reverse map is
+/// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+// !unique: nsym: !map, deps: !map, selfs: !map
+pub fn xa_gtyp_call_graph(ns: Val, nset: Val, nsym: HashMap<Val, Val>, funs: Val, deps: HashMap<Val, Val>, selfs: HashMap<Val, Val>) -> Val {
+    xa_gtyp_cg_next(ns, nset, funs, 1, nsym, HashMap::new(), deps, selfs)
 }
 
 /// Records `fn` as a caller of every callee in `cs` in the reverse call map.
@@ -1806,7 +1828,7 @@ pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Va
 /// read entry).
 pub fn xa_gtyp_infer_mod(names: Val, eligible: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, wlim: Val, f1: Val) -> Val {
     let nset = xa_gtyp_name_set(names, HashMap::new());
-    let nsym = xa_gtyp_name_sym_set(names, nset, HashMap::new());
+    let nsym: HashMap<Val, Val> = xa_gtyp_name_sym_set(names, nset, HashMap::new()); // !unique
     let nn = names.len();
     let cg = xa_gtyp_call_graph(names, nset, nsym, funs, HashMap::new(), HashMap::new());
     let deps = head(cg);

@@ -134,18 +134,21 @@ func xaTypF64TestVars(_ stk: Any?, _ env: Any?, _ funs: Any?, _ mset: Any?, _ ac
         let rem = stk.1
         if (pairp(test) && symbolp(test.0)) {
             let hn = String(test.0)
+            let c0 = (Int64(hn.count) > 0 ? charCodeAt(hn, 0) : 0)
             let args = test.1
-            if ((truth != nil && hn == "and") || (truth == nil && hn == "or")) {
+            if ((truth != nil && c0 == 97 && hn == "and") || (truth == nil && c0 == 111 && hn == "or")) {
                 return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc)
-            } else if (xaSymMonoEqFact(hn, args, env, funs, mset, truth)) != nil {
-                return xaTypF64TestVars(rem, env, funs, mset, (xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc))
-            } else if (pairp(args) && args.1 == nil) {
-                let name = xaBiName(hn)
+            } else if ((c0 == 101 || c0 == 95) && pairp(args) && pairp(args.1) && args.1.1 == nil) {
+                let eqf = xaSymMonoEqFact(hn, args, env, funs, mset, truth)
+                return xaTypF64TestVars(rem, env, funs, mset, (eqf == nil ? acc : (eqf, acc)))
+            } else if (pairp(args) && args.1 == nil && (c0 == 110 || c0 == 102 || c0 == 105 || c0 == 95)) {
+                let isAl = (c0 == 95 && xaBiAliasP(hn) != nil)
+                let name = (isAl != nil ? xaBiName(hn) : hn)
                 let isnot = name == "not"
                 let tgt = (symbolp(args.0) ? xaTypScalarPredFact(name, truth) : nil)
                 if !(isnot != nil || tgt != nil) {
                     return xaTypF64TestVars(rem, env, funs, mset, acc)
-                } else if (!(xaBiAliasP(hn) != nil) && (xaSbHasP(hn, env) != nil || xaSbHasP(hn, funs) != nil)) {
+                } else if (!(isAl != nil) && (xaSbHasP(hn, env) != nil || xaSbHasP(hn, funs) != nil)) {
                     return xaTypF64TestVars(rem, env, funs, mset, acc)
                 } else if isnot != nil {
                     return xaTypF64TestVars(((args.0, truth == nil), rem), env, funs, mset, acc)
@@ -1786,11 +1789,19 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
                 return 1
             } else if (argc == 1 && xaStrIn(hn, "i64-vec-len", "i64-vec-sum") != nil) {
                 return "i64-vec"
-            } else if ((argc == 2 && hn == "i64-vec-ref") || (argc == 3 && hn == "i64-vec-set")) {
+            } else if (argc == 2 && hn == "i64-vec-ref") {
                 if idx == 0 {
                     return "i64-vec"
                 } else {
                     return 1
+                }
+            } else if (argc == 3 && hn == "i64-vec-set") {
+                if idx == 0 {
+                    return "i64-vec"
+                } else if idx == 1 {
+                    return 1
+                } else {
+                    return "int"
                 }
             } else {
                 let ty = xaTypBuiltinVec3Arg(hn, argc, idx)
@@ -1803,7 +1814,7 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         case 117:
             let ty = xaTypBuiltinVec3Arg(hn, argc, idx)
             if ty == nil {
-                return 0
+                return xaWordArgType(hn, argc, idx)
             } else {
                 return ty
             }

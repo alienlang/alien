@@ -63,11 +63,13 @@
               (xa-gtyp-cont "future" env kstk state dyn)))
            (if
             (cond
-              ((equal (xa-list-len args) 3)
-               (xa-gtyp-eval (car args) env (cons (vec 5 args env nil) kstk) state dyn))
-              ((equal (xa-list-len args) 2)
-               (xa-gtyp-eval (car args) env (cons (vec 5 (list (car args) (nth 1 args) nil) env t) kstk) state dyn))
               ((null args) (xa-gtyp-cont nil env kstk state dyn))
+              ((not (pairp (cdr args)))
+               (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn))
+              ((null (cdr (cdr args)))
+               (xa-gtyp-eval (car args) env (cons (vec 5 (list (car args) (car (cdr args)) nil) env t) kstk) state dyn))
+              ((and (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args)))))
+               (xa-gtyp-eval (car args) env (cons (vec 5 args env nil) kstk) state dyn))
               (t
                (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn))))
            (cond (xa-gtyp-eval-cond args env nil "__err__" kstk state dyn nil))
@@ -979,52 +981,6 @@
            ((a1 !map) (put acc (sym fn) canon)))
       (xa-gtyp-name-sym-set (cdr names) nset (if (equal low fn) a1 (put a1 (sym low) canon))))))
 
-;; Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-;; to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
-(def xa-gtyp-body-callees (x stk nset nsym self self-s self-ls (seen !map) acc selfr)
-  (let* ((has-tail (pairp x))
-         (hd (if has-tail (car x) x))
-         (tl (if has-tail (cdr x) nil)))
-    (cond
-      ((and has-tail (pairp hd))
-       (xa-gtyp-body-callees hd (if (null tl) stk (cons tl stk)) nset nsym self self-s self-ls seen acc selfr))
-      ((and (symbolp hd) (not (null hd)))
-       (cond
-         ((or (eq hd self-s) (eq hd self-ls))
-          (cond
-            (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls seen acc t))
-            ((null stk) (cons t acc))
-            (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls seen acc t))))
-         (t
-          (let ((r0 (get nsym hd)))
-            (if (not (null r0))
-              (let* ((add (not (has seen r0)))
-                     (a1 (if add (cons r0 acc) acc)))
-                (cond
-                  (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls (if add (put seen r0 t) seen) a1 selfr))
-                  ((null stk) (cons selfr a1))
-                  (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls (if add (put seen r0 t) seen) a1 selfr))))
-              (let* ((s (str hd))
-                     (slen (len s)))
-                (cond
-                  ((xa-str-has-upper-p s 0 slen)
-                   (let* ((k (string-downcase s))
-                          (is-self (equal k self))
-                          (r (and (not is-self) (get nset k)))
-                          (add (and r (not (has seen r))))
-                          (a1 (if add (cons r acc) acc))
-                          (s1 (or selfr is-self)))
-                     (cond
-                       (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls (if add (put seen r t) seen) a1 s1))
-                       ((null stk) (cons s1 a1))
-                       (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls (if add (put seen r t) seen) a1 s1)))))
-                  (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls seen acc selfr))
-                  ((null stk) (cons selfr acc))
-                  (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls seen acc selfr)))))))))
-      (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls seen acc selfr))
-      ((null stk) (cons selfr acc))
-      (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls seen acc selfr)))))
-
 ;; Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 (def xa-gtyp-name-set (names (acc !map)) -> !map
   (if (null names)
@@ -1045,19 +1001,96 @@
       (xa-gtyp-infer-names-idx (cdr names) funs gidx
         (if (and body (null rawret)) (cons fn acc) acc)))))
 
-;; Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
-;; A dependency on a declared function can still order inferred functions through its body; the reverse map is
-;; rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-(def xa-gtyp-call-graph (ns nset nsym funs (deps !map) (selfs !map))
+;; Advance fused call-graph builder to the next non-empty function body in `ns`.
+(def- xa-gtyp-cg-next (ns nset funs (fid i64) (nsym !map) (seen !map) (deps !map) (selfs !map))
   (if (null ns)
     (cons deps selfs)
     (let* ((fn (car ns))
-           (body (nth 3 (get funs fn)))
-           (low (string-downcase fn))
-           (rel (if body (xa-gtyp-body-callees body nil nset nsym low (sym fn) (sym low) (map) nil nil) nil))
-           (cs (if (null rel) nil (cdr rel))))
-      (xa-gtyp-call-graph (cdr ns) nset nsym funs (if cs (put deps fn cs) deps)
-        (if (and rel (car rel)) (put selfs fn t) selfs)))))
+           (body (nth 3 (get funs fn))))
+      (if (null body)
+        (xa-gtyp-cg-next (cdr ns) nset funs fid nsym seen deps selfs)
+        (let ((low (string-downcase fn)))
+          (xa-gtyp-cg-walk body nil (vec (cdr ns) nset funs fn low (sym fn) (sym low)) fid nil nil nsym seen deps selfs))))))
+
+;; Fused body-callee walker across all functions: caches non-function symbol misses as `0` in `!map` `nsym` across the
+;; module (eliminating repeated `str`/`xa-str-has-upper-p` scans) and reuses one epoch-stamped `!map` `seen`.
+(def- xa-gtyp-cg-walk (x stk info (fid i64) acc selfr (nsym !map) (seen !map) (deps !map) (selfs !map))
+  (let* ((has-tail (pairp x))
+         (hd (if has-tail (car x) x))
+         (tl (if has-tail (cdr x) nil)))
+    (cond
+      ((and has-tail (pairp hd))
+       (xa-gtyp-cg-walk hd (if (null tl) stk (cons tl stk)) info fid acc selfr nsym seen deps selfs))
+      ((and (symbolp hd) (not (null hd)))
+       (cond
+         ((or (eq hd (vec-ref info 5)) (eq hd (vec-ref info 6)))
+          (cond
+            (tl (xa-gtyp-cg-walk tl stk info fid acc t nsym seen deps selfs))
+            ((null stk)
+             (let ((fn (vec-ref info 3)))
+               (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1) nsym seen
+                 (if acc (put deps fn acc) deps) (put selfs fn t))))
+            (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid acc t nsym seen deps selfs))))
+         (t
+          (let ((r0 (get nsym hd)))
+            (cond
+              ((eq r0 0)
+               (cond
+                 (tl (xa-gtyp-cg-walk tl stk info fid acc selfr nsym seen deps selfs))
+                 ((null stk)
+                  (let ((fn (vec-ref info 3)))
+                    (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1) nsym seen
+                      (if acc (put deps fn acc) deps) (if selfr (put selfs fn t) selfs))))
+                 (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid acc selfr nsym seen deps selfs))))
+              ((not (null r0))
+               (let* ((add (not (equal (get seen r0) fid)))
+                      (a1 (if add (cons r0 acc) acc)))
+                 (cond
+                   (tl (xa-gtyp-cg-walk tl stk info fid a1 selfr nsym (if add (put seen r0 fid) seen) deps selfs))
+                   ((null stk)
+                    (let ((fn (vec-ref info 3)))
+                      (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1) nsym
+                        (if add (put seen r0 fid) seen) (if a1 (put deps fn a1) deps) (if selfr (put selfs fn t) selfs))))
+                   (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid a1 selfr nsym (if add (put seen r0 fid) seen) deps selfs)))))
+              (t
+               (let* ((s (str hd))
+                      (slen (len s)))
+                 (cond
+                   ((xa-str-has-upper-p s 0 slen)
+                    (let* ((k (string-downcase s))
+                           (is-self (equal k (vec-ref info 4)))
+                           (r (and (not is-self) (get (vec-ref info 1) k)))
+                           (add (and r (not (equal (get seen r) fid))))
+                           (a1 (if add (cons r acc) acc))
+                           (s1 (or selfr is-self)))
+                      (cond
+                        (tl (xa-gtyp-cg-walk tl stk info fid a1 s1 (if (or is-self r) nsym (put nsym hd 0))
+                              (if add (put seen r fid) seen) deps selfs))
+                        ((null stk)
+                         (let ((fn (vec-ref info 3)))
+                           (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1)
+                             (if (or is-self r) nsym (put nsym hd 0)) (if add (put seen r fid) seen)
+                             (if a1 (put deps fn a1) deps) (if s1 (put selfs fn t) selfs))))
+                        (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid a1 s1 (if (or is-self r) nsym (put nsym hd 0))
+                             (if add (put seen r fid) seen) deps selfs)))))
+                   (tl (xa-gtyp-cg-walk tl stk info fid acc selfr (put nsym hd 0) seen deps selfs))
+                   ((null stk)
+                    (let ((fn (vec-ref info 3)))
+                      (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1) (put nsym hd 0) seen
+                        (if acc (put deps fn acc) deps) (if selfr (put selfs fn t) selfs))))
+                   (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid acc selfr (put nsym hd 0) seen deps selfs))))))))))
+      (tl (xa-gtyp-cg-walk tl stk info fid acc selfr nsym seen deps selfs))
+      ((null stk)
+       (let ((fn (vec-ref info 3)))
+         (xa-gtyp-cg-next (vec-ref info 0) (vec-ref info 1) (vec-ref info 2) (fx+ fid 1) nsym seen
+           (if acc (put deps fn acc) deps) (if selfr (put selfs fn t) selfs))))
+      (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid acc selfr nsym seen deps selfs)))))
+
+;; Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+;; A dependency on a declared function can still order inferred functions through its body; the reverse map is
+;; rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+(def xa-gtyp-call-graph (ns nset (nsym !map) funs (deps !map) (selfs !map))
+  (xa-gtyp-cg-next ns nset funs 1 nsym (map) deps selfs))
 
 ;; Records `fn` as a caller of every callee in `cs` in the reverse call map.
 (def xa-gtyp-add-callers (cs fn (rdeps !map)) -> !map
@@ -1321,7 +1354,7 @@
 ;; read entry).
 (def xa-gtyp-infer-mod (names eligible funs ft2 st0 has-gen msets wlim f1)
   (let* ((nset (xa-gtyp-name-set names (map)))
-         (nsym (xa-gtyp-name-sym-set names nset (map)))
+         ((nsym !map) (xa-gtyp-name-sym-set names nset (map)))
          (nn (len names))
          (cg (xa-gtyp-call-graph names nset nsym funs (map) (map)))
          (deps (car cg))

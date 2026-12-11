@@ -1473,6 +1473,35 @@
     acc
     (xa-par-pack-str-word s (fx+ lo 1) hi (fx+ shift 8) (fxor acc (fxshl (char-code-at s lo) shift)))))
 
+;; Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
+(def- xa-par-count-cacc (cacc (acc i64)) -> i64
+  (if (null cacc)
+    acc
+    (let ((el (car cacc)))
+      (xa-par-count-cacc (cdr cacc) (fx+ acc (if (stringp el) (fx/ (fx+ (len el) 5) 6) 1))))))
+
+;; Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`.
+(def- xa-par-fill-str (s (pos i64) cacc (rev-idx i64) (dst i64) (out !i64-vec) rels-fwd)
+  (if (fx<= pos 0)
+    (xa-par-fill-cacc cacc rev-idx dst out rels-fwd)
+    (let* ((k (if (fx>= pos 6) 6 pos))
+           (lo (fx- pos k))
+           (w (xa-par-pack-str-word s lo pos 0 (fxshl k 56))))
+      (xa-par-fill-str s lo cacc (fx+ rev-idx 1) (fx- dst 1) (i64-vec-set out dst w) rels-fwd))))
+
+;; Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
+(def- xa-par-fill-cacc (cacc (rev-idx i64) (dst i64) (out !i64-vec) rels-fwd)
+  (if (null cacc)
+    (list rev-idx out rels-fwd)
+    (let ((el (car cacc)))
+      (cond
+        ((pairp el)
+         (xa-par-fill-cacc (cdr cacc) (fx+ rev-idx 1) (fx- dst 1) out (cons (cons rev-idx el) rels-fwd)))
+        ((stringp el)
+         (xa-par-fill-str el (len el) (cdr cacc) rev-idx dst out rels-fwd))
+        (t
+         (xa-par-fill-cacc (cdr cacc) (fx+ rev-idx 1) (fx- dst 1) (i64-vec-set out dst el) rels-fwd))))))
+
 ;; Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 (def- xa-par-pack-str (s pos cacc rev-idx pk-fwd rels-fwd)
   (if (fx<= pos 0)
@@ -1484,16 +1513,22 @@
 
 ;; Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 (def xa-par-pack-cacc (cacc rev-idx pk-fwd rels-fwd)
-  (if (null cacc)
-    (list rev-idx (i64-vec-from-list pk-fwd) rels-fwd)
-    (let ((el (car cacc)))
-      (cond
-        ((pairp el)
-         (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons 0 pk-fwd) (cons (cons rev-idx el) rels-fwd)))
-        ((stringp el)
-         (xa-par-pack-str el (len el) (cdr cacc) rev-idx pk-fwd rels-fwd))
-        (t
-         (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons el pk-fwd) rels-fwd))))))
+  (cond
+    ((and (fx= rev-idx 0) (null pk-fwd) (null rels-fwd))
+     (let ((total (xa-par-count-cacc cacc 0)))
+       (if (fx= total 0)
+         (list 0 (i64-vec-make 0 0) nil)
+         (xa-par-fill-cacc cacc 0 (fx- total 1) (i64-vec-make total 0) nil))))
+    ((null cacc) (list rev-idx (i64-vec-from-list pk-fwd) rels-fwd))
+    (t
+     (let ((el (car cacc)))
+       (cond
+         ((pairp el)
+          (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons 0 pk-fwd) (cons (cons rev-idx el) rels-fwd)))
+         ((stringp el)
+          (xa-par-pack-str el (len el) (cdr cacc) rev-idx pk-fwd rels-fwd))
+         (t
+          (xa-par-pack-cacc (cdr cacc) (fx+ rev-idx 1) (cons el pk-fwd) rels-fwd)))))))
 
 ;; Prepend `n` single-byte `nop` (0x90) instructions to 16-byte-align a parallel code chunk.
 (def xa-push-nops (n acc)
@@ -1570,46 +1605,62 @@
           (xa-par-preintern-case-cls (cdr cls) m1 (cons (cdr cl) stk)))
         (xa-par-preintern-case-cls (cdr cls) mod stk)))))
 
-;; Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
-;; so comparing the head symbol with `eq` matches the downcased-name test without building strings).
-(def xa-par-preintern-head (hd)
-  (cond
-    ((eq hd 'quote) 1)
-    ((eq hd 'case) 2)
-    (t 0)))
-
-;; Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+;; Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+;; preserving exact left-to-right literal intern order.
 (def xa-par-preintern-node (cur rem mod)
   (cond
-    ((stringp cur)
-     (xa-par-preintern-loop rem (cdr (xa-cmod-intern-str cur mod))))
-    ((numberp cur)
-     (if (xa-fixnum-fits cur)
-       (xa-par-preintern-loop rem mod)
-       (xa-par-preintern-loop rem (cdr (xa-cmod-intern-big (str cur) mod)))))
     ((pairp cur)
-     (let* ((hd (car cur))
-            (tl (cdr cur))
-            (name (xa-par-preintern-head hd)))
+     (let ((hd (car cur))
+           (tl (cdr cur)))
        (cond
-         ((fx= name 1)
-          (xa-par-preintern-loop rem
-            (if (pairp tl)
-              (let ((qv (car tl)))
-                (cond
-                  ((stringp qv) (cdr (xa-cmod-intern-str qv mod)))
-                  ((numberp qv) (if (xa-fixnum-fits qv) mod (cdr (xa-cmod-intern-big (str qv) mod))))
-                  ((and (symbolp qv) (not (null qv)) (not (eq qv t)))
-                   (cdr (xa-cmod-intern-sym (str qv) mod)))
-                  (t mod)))
-              mod)))
-         ((and (fx= name 2) (pairp tl))
+         ((eq hd 'quote)
+          (let ((m1 (if (pairp tl)
+                      (let ((qv (car tl)))
+                        (cond
+                          ((stringp qv) (cdr (xa-cmod-intern-str qv mod)))
+                          ((numberp qv) (if (xa-fixnum-fits qv) mod (cdr (xa-cmod-intern-big (str qv) mod))))
+                          ((and (symbolp qv) (not (null qv)) (not (eq qv t)))
+                           (cdr (xa-cmod-intern-sym (str qv) mod)))
+                          (t mod)))
+                      mod)))
+            (if (null rem) m1 (xa-par-preintern-node (car rem) (cdr rem) m1))))
+         ((and (eq hd 'case) (pairp tl))
           (let ((pr (xa-par-preintern-case-cls (cdr tl) mod (cons (car tl) rem))))
             (xa-par-preintern-loop (cdr pr) (car pr))))
-         (t (xa-par-preintern-node hd (cons tl rem) mod)))))
+         ((pairp hd)
+          (xa-par-preintern-node hd (if (null tl) rem (cons tl rem)) mod))
+         ((or (symbolp hd) (null hd))
+          (cond
+            ((not (null tl)) (xa-par-preintern-node tl rem mod))
+            ((null rem) mod)
+            (t (xa-par-preintern-node (car rem) (cdr rem) mod))))
+         ((stringp hd)
+          (let ((m1 (cdr (xa-cmod-intern-str hd mod))))
+            (cond
+              ((not (null tl)) (xa-par-preintern-node tl rem m1))
+              ((null rem) m1)
+              (t (xa-par-preintern-node (car rem) (cdr rem) m1)))))
+         ((numberp hd)
+          (let ((m1 (if (xa-fixnum-fits hd) mod (cdr (xa-cmod-intern-big (str hd) mod)))))
+            (cond
+              ((not (null tl)) (xa-par-preintern-node tl rem m1))
+              ((null rem) m1)
+              (t (xa-par-preintern-node (car rem) (cdr rem) m1)))))
+         ((vecp hd)
+          (xa-par-preintern-loop (xa-par-push-vec hd (- (len hd) 1) (if (null tl) rem (cons tl rem))) mod))
+         ((not (null tl)) (xa-par-preintern-node tl rem mod))
+         ((null rem) mod)
+         (t (xa-par-preintern-node (car rem) (cdr rem) mod)))))
+    ((stringp cur)
+     (let ((m1 (cdr (xa-cmod-intern-str cur mod))))
+       (if (null rem) m1 (xa-par-preintern-node (car rem) (cdr rem) m1))))
+    ((numberp cur)
+     (let ((m1 (if (xa-fixnum-fits cur) mod (cdr (xa-cmod-intern-big (str cur) mod)))))
+       (if (null rem) m1 (xa-par-preintern-node (car rem) (cdr rem) m1))))
     ((vecp cur)
      (xa-par-preintern-loop (xa-par-push-vec cur (- (len cur) 1) rem) mod))
-    (t (xa-par-preintern-loop rem mod))))
+    ((null rem) mod)
+    (t (xa-par-preintern-node (car rem) (cdr rem) mod))))
 
 ;; Visit literals in source order so parallel workers share the same pre-assigned IDs.
 (def xa-par-preintern-loop (stk mod)
@@ -2875,3 +2926,73 @@
          ((vecp x) nil)
          ((or (null x) (numberp x) (f64p x) (stringp x)) (xa-umac-fchk-out-l rem args mid am hn ctx gm b1))
          (t nil))))))
+
+;; Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
+(def xa-umac-cmap-syms (ks (acc !map)) -> !map
+  (if (null ks) acc (xa-umac-cmap-syms (cdr ks) (put acc (sym (car ks)) (car ks)))))
+
+;; Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`.
+(def- xa-umac-syms-in-walk (forms cmap dups x stk (csym !map) out)
+  (cond
+    ((pairp x)
+     (let ((hd (car x)) (tl (cdr x)))
+       (cond
+         ((pairp hd) (xa-umac-syms-in-walk forms cmap dups hd (if (null tl) stk (cons tl stk)) csym out))
+         ((and (symbolp hd) (not (null hd)))
+          (let ((r0 (get csym hd)))
+            (cond
+              ((eq r0 0)
+               (cond
+                 ((not (null tl)) (xa-umac-syms-in-walk forms cmap dups tl stk csym out))
+                 ((pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym out))
+                 (t (xa-umac-syms-in-next forms cmap dups csym out))))
+              ((not (null r0))
+               (let ((o1 (cons r0 out)))
+                 (cond
+                   ((not (null tl)) (xa-umac-syms-in-walk forms cmap dups tl stk csym o1))
+                   ((pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym o1))
+                   (t (xa-umac-syms-in-next forms cmap dups csym o1)))))
+              (t
+               (let* ((s (str hd))
+                      (up (xa-str-has-upper-p s 0 (len s)))
+                      (low (if up (string-downcase s) s))
+                      (hit (if up (xa-sb-has-p low cmap) nil))
+                      (o1 (if hit (cons low out) out))
+                      ((c1 !map) (put csym hd (if hit low 0))))
+                 (cond
+                   ((not (null tl)) (xa-umac-syms-in-walk forms cmap dups tl stk c1 o1))
+                   ((pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) c1 o1))
+                   (t (xa-umac-syms-in-next forms cmap dups c1 o1))))))))
+         ((vecp hd) (xa-umac-syms-in-walk forms cmap dups (if (null tl) nil tl) (xa-umac-push-vec hd 0 (len hd) stk) csym out))
+         ((not (null tl)) (xa-umac-syms-in-walk forms cmap dups tl stk csym out))
+         ((pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym out))
+         (t (xa-umac-syms-in-next forms cmap dups csym out)))))
+    ((and (symbolp x) (not (null x)))
+     (let ((r0 (get csym x)))
+       (cond
+         ((eq r0 0)
+          (if (pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym out) (xa-umac-syms-in-next forms cmap dups csym out)))
+         ((not (null r0))
+          (if (pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym (cons r0 out)) (xa-umac-syms-in-next forms cmap dups csym (cons r0 out))))
+         (t
+          (let* ((s (str x))
+                 (up (xa-str-has-upper-p s 0 (len s)))
+                 (low (if up (string-downcase s) s))
+                 (hit (if up (xa-sb-has-p low cmap) nil))
+                 (o1 (if hit (cons low out) out))
+                 ((c1 !map) (put csym x (if hit low 0))))
+            (if (pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) c1 o1) (xa-umac-syms-in-next forms cmap dups c1 o1)))))))
+    ((vecp x)
+     (let ((s1 (xa-umac-push-vec x 0 (len x) stk)))
+       (if (pairp s1) (xa-umac-syms-in-walk forms cmap dups (car s1) (cdr s1) csym out) (xa-umac-syms-in-next forms cmap dups csym out))))
+    ((pairp stk) (xa-umac-syms-in-walk forms cmap dups (car stk) (cdr stk) csym out))
+    (t (xa-umac-syms-in-next forms cmap dups csym out))))
+
+;; Advance fused non-candidate symbol scan to the next non-prunable top-level form.
+(def xa-umac-syms-in-next (forms cmap dups (csym !map) out)
+  (if (null forms)
+    out
+    (let ((f (car forms)))
+      (if (xa-umac-is-prunable-cand-p f cmap dups)
+        (xa-umac-syms-in-next (cdr forms) cmap dups csym out)
+        (xa-umac-syms-in-walk (cdr forms) cmap dups f nil csym out)))))

@@ -7,16 +7,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,7 +36,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -2081,7 +2080,7 @@ function xaAirLPlanBuiltin(fnName, argc, args, env, fnSigs, inTail, wantMv) {
  * user functions, then builtins.
  */
 function xaAirLPlanCallOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk) {
-  if (al_truthy(xaBiAliasP(fnName))) {
+  if (((al_len(fnName) > 0n) && (al_at(fnName, 0n) === 95n) && al_truthy(xaBiAliasP(fnName)))) {
     return xaAirLPlanBuiltinOpts(xaBiName(fnName), argc, args, env, fnSigs, inTail, wantMv, pureCloOk);
   } else if (al_truthy(xaSbHasP(fnName, env))) {
     if ((argc > 1030n)) {
@@ -2089,45 +2088,58 @@ function xaAirLPlanCallOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pur
     } else {
       return xaAirOk([sym("call-clo-sym"), [inTail, wantMv]]);
     }
-  } else if (al_truthy(xaSbHasP(fnName, fnSigs))) {
-    const sig = xaSbGetVal(fnName, fnSigs);
-    const arity = nth(0n, sig);
-    const retcnt = nth(1n, sig);
-    const fcaps = nth(2n, sig);
-    if ((!(argc === arity))) {
-      return xaAirLArityErr(fnName, arity, arity, argc);
-    } else if (((xaListLen(sig) > 6n) && al_eq(nth(6n, sig), sym("extern-c")))) {
-      return xaAirOk([sym("call-ext"), [nth(7n, sig), nth(8n, sig), nth(9n, sig), inTail, wantMv]]);
-    } else if ((argc > 1030n)) {
-      return xaAirErr("Too many call arguments (max 1030)");
-    } else {
-      const wn = xaAirLDualTarget(sig);
-      const s = ((wn === null) ? sig : xaSbGetVal(wn, fnSigs));
-      return xaAirOk(
-        [
-          sym("call-fn"),
-          [
-            ((wn === null) ? fnName : wn),
-            retcnt,
-            fcaps,
-            inTail,
-            wantMv,
-            nth(3n, s),
-            nth(4n, s),
-            ((xaListLen(s) > 5n) ? nth(5n, s) : null),
-            (((xaListLen(s) > 7n) && al_eq(nth(6n, s), sym("sacc"))) ? nth(7n, s) : null)
-          ]
-        ]
-      );
-    }
-  } else if ((al_equal(fnName, "t") || al_equal(fnName, "nil"))) {
-    if ((argc > 1030n)) {
-      return xaAirErr("Too many call arguments (max 1030)");
-    } else {
-      return xaAirOk([sym("call-clo-sym"), [inTail, wantMv]]);
-    }
   } else {
-    return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk);
+    const sig = xaSbGetVal(fnName, fnSigs);
+    if (pairp(sig)) {
+      const arity = head(sig);
+      const t1 = tail(sig);
+      const retcnt = head(t1);
+      const t2 = tail(t1);
+      const fcaps = head(t2);
+      const t3 = tail(t2);
+      const t4 = (pairp(t3) ? tail(t3) : null);
+      const t5 = (pairp(t4) ? tail(t4) : null);
+      const t6 = (pairp(t5) ? tail(t5) : null);
+      if ((!(argc === arity))) {
+        return xaAirLArityErr(fnName, arity, arity, argc);
+      } else if ((pairp(t6) && al_eq(head(t6), sym("extern-c")))) {
+        const t7 = tail(t6);
+        const t8 = tail(t7);
+        return xaAirOk([sym("call-ext"), [head(t7), head(t8), head(tail(t8)), inTail, wantMv]]);
+      } else if ((argc > 1030n)) {
+        return xaAirErr("Too many call arguments (max 1030)");
+      } else {
+        const wn = ((pairp(t6) && al_eq(head(t6), sym("dual")) && pairp(tail(t6))) ? head(tail(t6)) : null);
+        const s3 = ((wn === null) ? t3 : tail(tail(tail(xaSbGetVal(wn, fnSigs)))));
+        const s4 = tail(s3);
+        const s5 = tail(s4);
+        const s6 = (pairp(s5) ? tail(s5) : null);
+        return xaAirOk(
+          [
+            sym("call-fn"),
+            [
+              ((wn === null) ? fnName : wn),
+              retcnt,
+              fcaps,
+              inTail,
+              wantMv,
+              head(s3),
+              head(s4),
+              (pairp(s5) ? head(s5) : null),
+              ((pairp(s6) && al_eq(head(s6), sym("sacc")) && pairp(tail(s6))) ? head(tail(s6)) : null)
+            ]
+          ]
+        );
+      }
+    } else if ((al_equal(fnName, "t") || al_equal(fnName, "nil"))) {
+      if ((argc > 1030n)) {
+        return xaAirErr("Too many call arguments (max 1030)");
+      } else {
+        return xaAirOk([sym("call-clo-sym"), [inTail, wantMv]]);
+      }
+    } else {
+      return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk);
+    }
   }
 }
 
@@ -2176,14 +2188,16 @@ function xaAirLPushListItems(xs, itemTag, extra, acc) {
   }
 }
 
-/** Queue only potential assignment-containing children, preserving the scanner's visit order. */
+/** Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper. */
 // local
-function xaAirLPushSetqForms(xs, acc) {
+function xaAirLPushSetqProper(xs, orig, acc) {
   if ((xs === null)) {
     return acc;
+  } else if ((!pairp(xs))) {
+    return orig;
   } else {
     const e = head(xs);
-    return xaAirLPushSetqForms(tail(xs), (pairp(e) ? cons(e, acc) : acc));
+    return xaAirLPushSetqProper(tail(xs), orig, (pairp(e) ? cons(e, acc) : acc));
   }
 }
 
@@ -2193,11 +2207,7 @@ function xaAirLPushCondScan(cls, acc) {
     return acc;
   } else {
     const cl = head(cls);
-    if ((!(pairp(cl) && al_truthy(xaAirProperListP(cl))))) {
-      return xaAirLPushCondScan(tail(cls), acc);
-    } else {
-      return xaAirLPushCondScan(tail(cls), xaAirLPushSetqForms(cl, acc));
-    }
+    return xaAirLPushCondScan(tail(cls), (pairp(cl) ? xaAirLPushSetqProper(cl, acc, acc) : acc));
   }
 }
 
@@ -2207,11 +2217,7 @@ function xaAirLPushCaseScan(cls, acc) {
     return acc;
   } else {
     const cl = head(cls);
-    if ((!(pairp(cl) && al_truthy(xaAirProperListP(cl))))) {
-      return xaAirLPushCaseScan(tail(cls), acc);
-    } else {
-      return xaAirLPushCaseScan(tail(cls), xaAirLPushSetqForms(tail(cl), acc));
-    }
+    return xaAirLPushCaseScan(tail(cls), (pairp(cl) ? xaAirLPushSetqProper(tail(cl), acc, acc) : acc));
   }
 }
 
@@ -2222,27 +2228,39 @@ function xaAirLScanSetqLoop(stk, acc) {
   } else {
     const e = head(stk);
     const rem = tail(stk);
-    if ((!(pairp(e) && al_truthy(xaAirProperListP(e))))) {
+    if ((!pairp(e))) {
       return xaAirLScanSetqLoop(rem, acc);
     } else if ((!symbolp(head(e)))) {
-      return xaAirLScanSetqLoop(xaAirLPushSetqForms(e, rem), acc);
+      return xaAirLScanSetqLoop(xaAirLPushSetqProper(e, rem, rem), acc);
     } else {
       const hn = head(e);
       const args = tail(e);
       if ((al_eq(hn, sym("quote")) || al_eq(hn, sym("lambda")) || al_eq(hn, sym("__xa_vec_lit")))) {
         return xaAirLScanSetqLoop(rem, acc);
       } else if (al_eq(hn, sym("__xa_setq"))) {
-        const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
-        const nacc = ((nm === null) ? acc : xaSbPut(nm, true, acc));
-        const rhs = nth(1n, args);
-        return xaAirLScanSetqLoop((pairp(rhs) ? cons(rhs, rem) : rem), nacc);
+        if ((!al_truthy(xaAirProperListP(args)))) {
+          return xaAirLScanSetqLoop(rem, acc);
+        } else {
+          const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
+          const nacc = ((nm === null) ? acc : xaSbPut(nm, true, acc));
+          const rhs = nth(1n, args);
+          return xaAirLScanSetqLoop((pairp(rhs) ? cons(rhs, rem) : rem), nacc);
+        }
       } else if (al_eq(hn, sym("case"))) {
-        const tail_2 = xaAirLPushCaseScan(tail(args), rem);
-        return xaAirLScanSetqLoop((pairp(head(args)) ? cons(head(args), tail_2) : tail_2), acc);
+        if ((!al_truthy(xaAirProperListP(args)))) {
+          return xaAirLScanSetqLoop(rem, acc);
+        } else {
+          const tail_2 = xaAirLPushCaseScan(tail(args), rem);
+          return xaAirLScanSetqLoop((pairp(head(args)) ? cons(head(args), tail_2) : tail_2), acc);
+        }
       } else if (al_eq(hn, sym("cond"))) {
-        return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc);
+        if ((!al_truthy(xaAirProperListP(args)))) {
+          return xaAirLScanSetqLoop(rem, acc);
+        } else {
+          return xaAirLScanSetqLoop(xaAirLPushCondScan(args, rem), acc);
+        }
       } else {
-        return xaAirLScanSetqLoop(xaAirLPushSetqForms(args, rem), acc);
+        return xaAirLScanSetqLoop(xaAirLPushSetqProper(args, rem, rem), acc);
       }
     }
   }

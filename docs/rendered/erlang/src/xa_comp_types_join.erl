@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_gtyp_join_eval/6, xa_gtyp_join_het_keep/3, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/5, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_member_kind_st/2, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/4, xa_gtyp_or_filter_keep/4, xa_gtyp_narrow_or_pred/5, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/4, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/5, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/6, xa_gtyp_narrow_struct_type/7, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_u_members/2, xa_gtyp_u_unk_member_p/1, xa_gtyp_narrow_u_pred/5, xa_gtyp_narrow_nt_pred/5, xa_gtyp_narrow_pred_type/4, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_arg_pairs_fit/4, xa_gtyp_arg_pairs_fit_loop/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_chk_arg_pairs_raise_loop/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_elem_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_fit_obl_list/6, xa_gtyp_lit_fit_obl/5, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/5, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/3, xa_gtyp_join_list_keep_neg/2, xa_gtyp_eval_vec_elems/3, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/5, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_vecset_obl/3, xa_gtyp_vecset_widen/4, xa_gtyp_first_neg/2, xa_gtyp_neg_kept_chk/5, xa_gtyp_upd_keep_neg/4, xa_gtyp_has_err_p/1, xa_gtyp_rec_upd_keep_neg/4, xa_gtyp_put_inferred_map_chk/6, xa_gtyp_merge_inferred_maps/5, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/3, xa_gtyp_append_keep_neg/3, xa_gtyp_append_obl/3, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
 
@@ -579,18 +579,50 @@ xa_gtyp_join2(T1, T2, Dyn) ->
 xa_gtyp_join2_strict(T1, T2, Dyn, StrictP) ->
     xa_gtyp_join_top_keep_neg(T1, T2, xa_gtyp_join_eval(T1, T2, nil, Dyn, 0, StrictP)).
 
-%% Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+%% Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+%% name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 xa_gtyp_env_rebind(Vn, Tp, Alias, Env) ->
-    Tm = xa_avl_put(Vn, Tp, al_car(Env)),
+    Tm0 = al_car(Env),
+    Shd = case (not (Tm0 =:= nil orelse Tm0 =:= [])) of true -> xa_sb_has_p(Vn, Tm0); false -> nil end,
+    Tm = xa_avl_put(Vn, Tp, Tm0),
     Vt0 = al_cdr(Env),
-    Vkey = (" ?ver:" ++ Vn),
-    Ver = xa_sb_get_val(Vkey, Vt0),
-    Nver = case (al_truthy(Ver) orelse al_truthy(xa_sb_has_p(Vkey, Vt0))) of
-        true -> (Ver + 1);
-        false -> 1
-    end,
-    Vt1 = xa_avl_put(Vn, nil, Vt0),
-    al_cons(Tm, al_put(al_put(al_put(Vt1, (" ?al:" ++ Vn), Alias), (" ?le:" ++ Vn), nil), Vkey, Nver)).
+    Vempty = ((Vt0 =:= nil orelse Vt0 =:= []) orelse (al_len(Vt0) =:= 0)),
+    case (not al_truthy(Shd)) of
+        true -> al_cons(Tm, case (not (Alias =:= nil orelse Alias =:= [])) of
+    true -> xa_avl_put((" ?al:" ++ Vn), Alias, Vt0);
+    false -> case (Vt0 =:= nil orelse Vt0 =:= []) of
+        true -> #{};
+        false -> Vt0
+    end
+end);
+        false -> case al_truthy(Vempty) of
+            true -> al_cons(Tm, al_put(case (Alias =:= nil orelse Alias =:= []) of
+    true -> #{};
+    false -> xa_avl_put((" ?al:" ++ Vn), Alias, #{})
+end, (" ?ver:" ++ Vn), 1));
+            false -> Vkey = (" ?ver:" ++ Vn),
+            Ver = xa_sb_get_val(Vkey, Vt0),
+            Nver = case (al_truthy(Ver) orelse al_truthy(xa_sb_has_p(Vkey, Vt0))) of
+                true -> (Ver + 1);
+                false -> 1
+            end,
+            Vt1 = case al_truthy(xa_sb_has_p(Vn, Vt0)) of
+                true -> al_put(Vt0, Vn, nil);
+                false -> Vt0
+            end,
+            Akey = (" ?al:" ++ Vn),
+            Vt2 = case ((not (Alias =:= nil orelse Alias =:= [])) orelse al_truthy(xa_sb_has_p(Akey, Vt1))) of
+                true -> al_put(Vt1, Akey, Alias);
+                false -> Vt1
+            end,
+            Lkey = (" ?le:" ++ Vn),
+            Vt3 = case al_truthy(xa_sb_has_p(Lkey, Vt2)) of
+                true -> al_put(Vt2, Lkey, nil);
+                false -> Vt2
+            end,
+            al_cons(Tm, al_put(Vt3, Vkey, Nver))
+        end
+    end.
 
 %% Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
 xa_gtyp_env_put(Vn, Tp, Env) ->
@@ -607,11 +639,16 @@ xa_gtyp_env_put_alias(Vn, Tp, Rhs, Evalenv, Mset, Cenv) ->
                 al_null(xa_sb_has_p(Rnm, Mset)) andalso
                 al_truthy(xa_sb_has_p(Rnm, al_car(Evalenv)))) of
                 true ->
-                    Evh = xa_sb_get((" ?ver:" ++ Rnm), al_cdr(Evalenv)),
-                    al_cons(Rnm, case (Evh =:= nil orelse Evh =:= []) of
+                    Vt = al_cdr(Evalenv),
+                    case ((Vt =:= nil orelse Vt =:= []) orelse (al_len(Vt) =:= 0)) of
+                        true -> al_cons(Rnm, 0);
+                        false ->
+                            Evh = xa_sb_get((" ?ver:" ++ Rnm), Vt),
+                            al_cons(Rnm, case (Evh =:= nil orelse Evh =:= []) of
     true -> 0;
     false -> al_cdr(Evh)
-end);
+end)
+                    end;
                 false -> nil
             end;
         false -> nil
@@ -645,12 +682,34 @@ xa_gtyp_refine_alias_chain(Cur, Rt, Vfields, Env1, Vt1, Steps) ->
             end
     end.
 
+%% In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+% local
+% !unique: Tm: !map, -> !map
+% -spec xa_gtyp_env_bind_params_u(any(), any(), map()) -> map().
+xa_gtyp_env_bind_params_u(Params, Ptypes, Tm) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Tm;
+        false ->
+            xa_gtyp_env_bind_params_u(
+                al_cdr(Params),
+                case (Ptypes =:= nil orelse Ptypes =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Ptypes)
+                end,
+                al_put(Tm, al_str(al_car(Params)), case (Ptypes =:= nil orelse Ptypes =:= []) of
+                    true -> nil;
+                    false -> al_car(Ptypes)
+                end)
+            )
+    end.
+
 %% Binds formal parameters to their instantiated generic types in the local generic type environment.
 xa_gtyp_env_bind_params(Params, Ptypes, Env) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Env;
-        false ->
-            Tp = case (Ptypes =:= nil orelse Ptypes =:= []) of
+        false -> case (al_null(al_car(Env)) andalso al_null(al_cdr(Env))) of
+            true -> al_cons(xa_gtyp_env_bind_params_u(Params, Ptypes, #{}), #{});
+            false -> Tp = case (Ptypes =:= nil orelse Ptypes =:= []) of
                 true -> nil;
                 false -> al_car(Ptypes)
             end,
@@ -659,6 +718,7 @@ xa_gtyp_env_bind_params(Params, Ptypes, Env) ->
                 false -> al_cdr(Ptypes)
             end,
             xa_gtyp_env_bind_params(al_cdr(Params), Rp, xa_gtyp_env_put(al_str(al_car(Params)), Tp, Env))
+        end
     end.
 
 %% Tests whether union member `m` is an instance of the ADT `dstr` (`"struct:<name>"`) a variant tag belongs to.
