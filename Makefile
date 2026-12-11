@@ -1003,10 +1003,16 @@ test-game: build/alien-compiler build/alien build/alien-run
 games-site: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/build-games-site.aln
 
-# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4; pass ML_TEST_ARGS=--full for m2a+m8).
+# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4; pass ML_TEST_ARGS=--full for m2a+m8),
+# then the m15 model auto-detector + alien-ml-rt size ratchet suite and the ratchet itself (`--check`).
 ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
+	printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check
 
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
 # the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit
@@ -1903,7 +1909,7 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
 # Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
-# Q8_0/Q4 quantization bounds) through the m13 driver: one parallel batch (VERIFY_JOBS workers) compiles and audits
+# Q8_0/Q4 quantization bounds, TP4 serving safety) through the m13 driver: one parallel batch (VERIFY_JOBS workers) compiles and audits
 # each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate: static scan, then
 # `lean -DwarningAsError=true` with a synthetic `#print axioms` per public theorem, standard axioms only, and the gate's
 # audited count must equal the driver's own theorem count), alongside the gate's `--scan-lean-file` on each file and
@@ -1912,7 +1918,7 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 verify-ml: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs; do \
+	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs; do \
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
