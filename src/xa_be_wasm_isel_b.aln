@@ -2092,15 +2092,22 @@
 (def- xa-be-wasm-mvn-fn-ids (fns m)
   (if (null fns) m (xa-be-wasm-mvn-fn-ids (cdr fns) (put m (xa-air-fn-name (car fns)) (xa-air-fn-name (car fns))))))
 
-;; Seed any operand whose symbol/label resolves to a function in `l2n`.
+;; Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 (def- xa-be-wasm-mvn-seed-ops (ops l2n seeds)
   (if (null ops)
     seeds
     (let* ((o (car ops))
-           (tg (xa-air-v-op-tag o))
-           (a1 (if (or (eq tg 'sym) (eq tg 'lbl) (eq tg 'imm-s)) (xa-air-v-op-arg1 o) nil))
-           (hit (if (and (not (null a1)) (or (stringp a1) (symbolp a1))) (get l2n (str a1)) nil)))
-      (xa-be-wasm-mvn-seed-ops (cdr ops) l2n (if (null hit) seeds (put seeds hit t))))))
+           (tg (xa-air-v-op-tag o)))
+      (cond
+        ((or (eq tg 'imm-sym) (eq tg 'imm-str) (eq tg 'sym) (eq tg 'lbl) (eq tg 'imm-s))
+         (let* ((a1 (xa-air-v-op-arg1 o))
+                (hit (if (and (not (null a1)) (or (stringp a1) (symbolp a1))) (get l2n (str a1)) nil)))
+           (xa-be-wasm-mvn-seed-ops (cdr ops) l2n (if (null hit) seeds (put seeds hit t)))))
+        ((eq tg 'blk-ref)
+         (xa-be-wasm-mvn-seed-ops (xa-append-fast (xa-air-v-op-arg2 o) (cdr ops)) l2n seeds))
+        ((eq tg 'sw-arm)
+         (xa-be-wasm-mvn-seed-ops (cons (xa-air-v-op-arg2 o) (cdr ops)) l2n seeds))
+        (t (xa-be-wasm-mvn-seed-ops (cdr ops) l2n seeds))))))
 
 ;; Scan instructions of one block seeding closure-addressed functions into `seeds`.
 (def- xa-be-wasm-mvn-scan-insts (insts i n l2n seeds)
@@ -2112,8 +2119,9 @@
            (s1 (cond
                  ((equal op "h.clo.new")
                   (let* ((cn (xa-air-v-callee-name args))
-                         (hit (if (stringp cn) (get l2n cn) nil)))
-                    (if (null hit) (if (stringp cn) (put seeds cn t) seeds) (put seeds hit t))))
+                         (hit (if (stringp cn) (get l2n cn) nil))
+                         (s0 (xa-be-wasm-mvn-seed-ops (cdr args) l2n seeds)))
+                    (if (null hit) (if (stringp cn) (put s0 cn t) s0) (put s0 hit t))))
                  ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                   (let* ((ds (xa-air-inst-dsts ins))
                          (s0 (xa-be-wasm-mvn-seed-ops (cdr args) l2n seeds)))
@@ -2136,20 +2144,23 @@
            (top (if (null tm) "" (str (xa-air-term-op tm)))))
       (if (or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.rt"))
         (let* ((targs (xa-air-term-args tm))
-               (cal (xa-air-v-callee-name targs))
+               (cal0 (xa-air-v-callee-name targs))
+               (cal (if (stringp cal0) (let ((h (get l2n cal0))) (if (null h) cal0 h)) nil))
                (s2 (xa-be-wasm-mvn-seed-ops (cdr targs) l2n s1))
                (ta2 (if (stringp cal) (put tadj nm (cons cal (get tadj nm))) tadj)))
           (xa-be-wasm-mvn-scan-blks nm blks (fx+ i 1) n l2n s2 ta2))
         (let ((s2 (if (null tm) s1 (xa-be-wasm-mvn-seed-ops (xa-air-term-args tm) l2n s1))))
           (xa-be-wasm-mvn-scan-blks nm blks (fx+ i 1) n l2n s2 tadj))))))
 
-;; Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+;; Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 (def- xa-be-wasm-mvn-scan-fns (fns l2n seeds tadj)
   (if (null fns)
     (cons seeds tadj)
     (let* ((f (car fns))
            (nm (xa-air-fn-name f))
-           (s0 (if (xa-air-v-has-attr-p (xa-air-fn-attrs f) "var-results") (put seeds nm t) seeds))
+           (s0 (if (or (xa-air-v-has-attr-p (xa-air-fn-attrs f) "var-results")
+                       (pairp (cdr (xa-air-fn-rets f))))
+                 (put seeds nm t) seeds))
            (blks (xa-air-fn-blocks f))
            (r (xa-be-wasm-mvn-scan-blks nm blks 0 (xa-air-v-nblks blks) l2n s0 tadj)))
       (xa-be-wasm-mvn-scan-fns (cdr fns) l2n (car r) (cdr r)))))

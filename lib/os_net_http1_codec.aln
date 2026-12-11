@@ -1151,9 +1151,9 @@
              (if (fx>= q hi) -1 (span-find-cr-slow s q hi n))))
           (t -1)))))
 
-  ;; Cold handler for Content-Length (14), Transfer-Encoding (17), Content-Encoding (16), and Location (8).
+  ;; Cold handler for Content-Length (14), Transfer-Encoding (17), Content-Encoding (16), Connection (10), and Location (8).
   ;; State flags packs: bit 0 = no-fr, bit 1 = loc-seen, bits 2..17 = cl-ref-len (0 if unseen), bits 18..33 = cl-ref-off.
-  ;; Returns (cl . new-flags) encoded? No, return cl (>= -1) or -2; callers update cl-ref when first CL is seen.
+  ;; Returns cl (>= -1), cl|2^28 or -3 when Location is first seen, or -2 on protocol error.
   (def- span-handle-special ((raw str) (pos i64) (vs i64) (ve i64) (cl i64) (st-nlen i64)) -> i64
     (let* ((nlen (fxand st-nlen 31))
            (no-fr (not (fx= (fxand (fxshr st-nlen 5) 1) 0)))
@@ -1179,6 +1179,8 @@
         ((and (fx= nlen 17) (span-eq-ci raw pos 0 17 "transfer-encoding")) -2)
         ((and (fx= nlen 16) (span-eq-ci raw pos 0 16 "content-encoding"))
          (if (and (fx= vlen 8) (span-eq-ci raw vs 0 8 "identity")) cl -2))
+        ((and (fx= nlen 10) (span-eq-ci raw pos 0 10 "connection"))
+         (if (span-conn-val-ok raw vs ve) cl -2))
         ((and (fx= nlen 8) (span-eq-ci raw pos 0 8 "location"))
          (cond
            (loc-seen -2)
@@ -1203,7 +1205,7 @@
       (t
        (let* ((n (fx+ lim 1))
               (lhi (min-i64 n (fx+ pos 8449)))
-              (col (if (fx= lhi n)
+              (col (if (fx= lhi (len raw))
                      (bytes-find-byte raw pos 58)
                      (bytes-find-byte-in raw pos lhi 58))))
          (if (fx<= col pos)
@@ -1252,16 +1254,16 @@
              (ilen (fx- e0 s0)))
         (fxor flags (fxor (fxshl ilen 2) (fxshl s0 18))))))
 
-  ;; Phase 2b: read-only special header validator (CL/TE/CE/Location) over spans[base..end-base).
-  ;; Skips 11/12 headers with a single nl read + bitmask 213248; returns parsed cl (>= -1) or -2 on error.
+  ;; Phase 2b: read-only special header validator (CL/TE/CE/Connection/Location) over spans[base..end-base).
+  ;; Skips non-special headers with a single nl read + bitmask 214272; returns parsed cl (>= -1) or -2 on error.
   ;; Flags bit 0 = no-fr, bit 1 = loc-seen, bits 2..17 = first CL item len, bits 18..33 = first CL item off.
   (def- span-chk-specials ((raw str) (sp &i64-vec) (base i64) (end-base i64)
                            (cl i64) (flags i64)) -> i64
     (if (fx>= base end-base)
       cl
       (let ((nl (i64-vec-ref sp (fx+ base 1))))
-        ;; Bitmask 213248 = (1<<8)|(1<<14)|(1<<16)|(1<<17) selects Location/CL/CE/TE in 1 shift+and!
-        (if (and (fx<= nl 17) (not (fx= (fxand (fxshr 213248 nl) 1) 0)))
+        ;; Bitmask 214272 = (1<<8)|(1<<10)|(1<<14)|(1<<16)|(1<<17) selects Location/Connection/CL/CE/TE in 1 shift+and!
+        (if (and (fx<= nl 17) (not (fx= (fxand (fxshr 214272 nl) 1) 0)))
           (let* ((pos (i64-vec-ref sp base))
                  (vs (i64-vec-ref sp (fx+ base 2)))
                  (ve (fx+ vs (i64-vec-ref sp (fx+ base 3))))
