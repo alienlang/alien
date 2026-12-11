@@ -239,6 +239,9 @@ typedef struct {
     int mode;
     int scrolls;      /* mode 8: AM_VIEW_SCROLL_VIEW count */
     uint32_t pad;     /* mode 8: total AM_PROP_TEST_ID padding bytes */
+    int prop_id;      /* mode 9/10: Wave 26D prop under test */
+    int prop_val;     /* mode 9/10: Wave 26D scalar value */
+    int focused_val;  /* mode 9: 0=default/unset, 1=int(1), 2=AM_TRUE */
     int last_ev_kind;
     int last_f7_is_empty_str;
     int last_ev_arg0;
@@ -484,6 +487,33 @@ static int fn_view(AmExecCtx *ctx, AmVal state, AmVal *out_vnode) {
         return err;
     }
 
+    if (g_drv.mode == 9) {
+        /* Wave 26D props (30..32) end-to-end through am_rt_mk_vnode -> layout -> reconcile -> AMBP */
+        AmVal foc = (g_drv.focused_val == 2) ? AM_TRUE
+                  : (g_drv.focused_val == 1) ? am_val_from_i59(1)
+                                             : AM_FALSE;
+        AmVal p1 = am_rt_mk_pair(ctx, am_val_from_i59(AM_PROP_INPUT_TYPE),
+                                 am_val_from_i59(AM_INPUT_EMAIL), &err);
+        AmVal p2 = am_rt_mk_pair(ctx, am_val_from_i59(AM_PROP_RETURN_KEY),
+                                 am_val_from_i59(AM_RETURN_SEND), &err);
+        AmVal p3 = am_rt_mk_pair(ctx, am_val_from_i59(AM_PROP_FOCUSED), foc, &err);
+        AmVal ps[3] = {p1, p2, p3};
+        AmVal ba[7] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1),
+                        am_rt_mk_vec(ctx, ps, 3, &err), AM_NIL, AM_NIL, st_root, AM_NIL };
+        *out_vnode = am_rt_mk_vnode(ctx, ba, 7, &err);
+        return err;
+    }
+
+    if (g_drv.mode == 10) {
+        /* Single configurable i32 prop for positive/negative am_rt_mk_vnode profile admission tests */
+        AmVal p1 = am_rt_mk_pair(ctx, am_val_from_i59(g_drv.prop_id),
+                                 am_val_from_i59(g_drv.prop_val), &err);
+        AmVal ba[7] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1),
+                        am_rt_mk_vec(ctx, &p1, 1, &err), AM_NIL, AM_NIL, st_root, AM_NIL };
+        *out_vnode = am_rt_mk_vnode(ctx, ba, 7, &err);
+        return err;
+    }
+
     return AM_ERR_INVALID;
 }
 
@@ -561,6 +591,175 @@ static void test_reset_bound_covers_scroll_restore(const AmAotVTable *vt) {
              "exact-fit FULL_RESET still commits");
     }
     puts("[PASS] §3.1 FULL_RESET bound covers AM_BP_SCROLL_RESTORE: cap + 1 B -> AM_ERR_OOM, exact fit OK");
+}
+
+static void test_wave26d_vnode_and_lifecycle(const AmAotVTable *vt) {
+    uint8_t evbuf[256];
+    AmPatchEnvelope pe;
+    AmMeasureEnvelope me;
+    AmEvHdr dh;
+    AmEvRec dr[4];
+
+    /* 1. Pre-first-mount AM_EV_LIFECYCLE rejected */
+    AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE, &AM_SLAB_WIDGET);
+    need(app != NULL && am_app_register_aot(app, vt) == AM_OK, "w26d ui_v1 app");
+    {
+        AmEvRec lc;
+        memset(&lc, 0, sizeof(lc));
+        lc.kind = AM_EV_LIFECYCLE;
+        lc.arg0 = AM_LIFECYCLE_FOREGROUND;
+        lc.arg3_u = app->committed_code_epoch;
+        lc.arg3 = (int32_t)lc.arg3_u;
+        size_t ll = enc_ev(evbuf, sizeof(evbuf), 0U, 0U, &lc);
+        need(am_app_step(app, evbuf, ll, &pe, &me) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE rejected before first mount");
+    }
+
+    /* 2. Mount VNode carrying Wave 26D props 30..32 (INPUT_TYPE=1, RETURN_KEY=4, FOCUSED=AM_TRUE) */
+    memset(&g_drv, 0, sizeof(g_drv));
+    g_drv.mode = 9;
+    g_drv.focused_val = 2; /* AM_TRUE -> 1 */
+    AmEvRec vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.kind = AM_EV_VIEWPORT;
+    vp.arg0 = 32;
+    vp.arg1 = 390 * 16;
+    vp.arg2 = 844 * 16;
+    vp.aux_seq = 1U;
+    size_t elen = enc_ev(evbuf, sizeof(evbuf), 0U, 0U, &vp);
+    int rc = am_app_step(app, evbuf, elen, &pe, &me);
+    need(rc == AM_STATUS_PATCH_PENDING, "Wave 26D props 30..32 mount via am_rt_mk_vnode");
+    bool saw_in = false, saw_rk = false, saw_foc = false;
+    size_t pos = AM_AMBP_HDR_SIZE;
+    while (pos < pe.patch_len) {
+        AmBpOp op;
+        need(am_ambp_next_op_profile(AM_PROFILE_UI_V1, pe.patch_bytes, pe.patch_len, &pos, &op) == AM_OK,
+             "w26d ambp decode");
+        if (op.op == AM_BP_SET_PROP_I32) {
+            if (op.prop_id == AM_PROP_INPUT_TYPE && op.i32 == AM_INPUT_EMAIL) saw_in = true;
+            if (op.prop_id == AM_PROP_RETURN_KEY && op.i32 == AM_RETURN_SEND) saw_rk = true;
+            if (op.prop_id == AM_PROP_FOCUSED && op.i32 == 1) saw_foc = true;
+        }
+    }
+    need(saw_in && saw_rk && saw_foc, "Wave 26D props 30..32 emitted in AMBP");
+    need(am_app_commit(app, pe.pending_token) == AM_OK, "commit w26d mount");
+
+    /* 3. Transition AM_PROP_FOCUSED 1 -> 0 (AM_FALSE default) emits AM_BP_UNSET_PROP */
+    g_drv.focused_val = 0;
+    AmEvRec lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.kind = AM_EV_LIFECYCLE;
+    lc.arg0 = AM_LIFECYCLE_THEME_DARK;
+    lc.arg3_u = app->committed_code_epoch;
+    lc.arg3 = (int32_t)lc.arg3_u;
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+    rc = am_app_step(app, evbuf, elen, &pe, &me);
+    need(rc == AM_STATUS_PATCH_PENDING && g_drv.last_ev_kind == AM_EV_LIFECYCLE &&
+         g_drv.last_ev_arg0 == AM_LIFECYCLE_THEME_DARK, "w26d lifecycle + focused unset step");
+    bool saw_unset_foc = false;
+    pos = AM_AMBP_HDR_SIZE;
+    while (pos < pe.patch_len) {
+        AmBpOp op;
+        need(am_ambp_next_op_profile(AM_PROFILE_UI_V1, pe.patch_bytes, pe.patch_len, &pos, &op) == AM_OK,
+             "w26d diff ambp decode");
+        if (op.op == AM_BP_UNSET_PROP && op.prop_id == AM_PROP_FOCUSED) saw_unset_foc = true;
+    }
+    need(saw_unset_foc, "AM_PROP_FOCUSED 1 -> 0 emits AM_BP_UNSET_PROP");
+    need(am_app_commit(app, pe.pending_token) == AM_OK, "commit w26d unset");
+
+    /* 4. Out-of-range Wave 26D prop values & prop_id=33 rejected at am_rt_mk_vnode under UI_V1 */
+    static const int bad_cases[][2] = {
+        { AM_PROP_INPUT_TYPE, -1 }, { AM_PROP_INPUT_TYPE, 5 },
+        { AM_PROP_RETURN_KEY, -1 }, { AM_PROP_RETURN_KEY, 5 },
+        { AM_PROP_FOCUSED, -1 },    { AM_PROP_FOCUSED, 2 },
+        { 33, 0 }
+    };
+    g_drv.mode = 10;
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        g_drv.prop_id = bad_cases[i][0];
+        g_drv.prop_val = bad_cases[i][1];
+        lc.arg0 = (int64_t)(i % 5U);
+        elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        need(am_app_step(app, evbuf, elen, &pe, &me) == AM_ERR_INVALID,
+             "out-of-range Wave 26D prop rejected by am_rt_mk_vnode");
+    }
+
+    /* 5. All 5 AmLifecycleKind values (0..4) accepted; negative decode/admission cases rejected */
+    g_drv.mode = 9;
+    g_drv.focused_val = 1;
+    for (int k = AM_LIFECYCLE_FOREGROUND; k <= AM_LIFECYCLE_THEME_DARK; ++k) {
+        lc.arg0 = k;
+        elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+        rc = am_app_step(app, evbuf, elen, &pe, &me);
+        need(rc == AM_STATUS_PATCH_PENDING && g_drv.last_ev_kind == AM_EV_LIFECYCLE &&
+             g_drv.last_ev_arg0 == k && am_app_commit(app, pe.pending_token) == AM_OK,
+             "all 5 AmLifecycleKind values delivered live");
+    }
+    /* Negative decode checks: arg0=-1, arg2!=0, arg4!=0, str_len>0 */
+    lc.arg0 = -1;
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, elen, &dh, dr, 4) == AM_ERR_INVALID,
+         "AM_EV_LIFECYCLE arg0=-1 rejected");
+    lc.arg0 = AM_LIFECYCLE_FOREGROUND; lc.arg2 = 1;
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, elen, &dh, dr, 4) == AM_ERR_INVALID,
+         "AM_EV_LIFECYCLE arg2!=0 rejected");
+    lc.arg2 = 0; lc.arg4 = 1; lc.arg4_u = 1U;
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, elen, &dh, dr, 4) == AM_ERR_INVALID,
+         "AM_EV_LIFECYCLE arg4!=0 rejected");
+    lc.arg4 = 0; lc.arg4_u = 0U; lc.str = (const uint8_t *)"x"; lc.str_len = 1U;
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch, app->committed_frame_seq, &lc);
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, evbuf, elen, &dh, dr, 4) == AM_ERR_INVALID,
+         "AM_EV_LIFECYCLE non-empty str rejected");
+    lc.str = NULL; lc.str_len = 0U;
+    /* REQUEST_RESET flag & stale view_epoch rejected on AM_EV_LIFECYCLE */
+    {
+        uint8_t fb[128];
+        int fh = am_amev_write_header(fb, sizeof(fb), AM_EV_FLAG_REQUEST_RESET,
+                                      app->committed_view_epoch, app->committed_frame_seq, 1U);
+        int fr = am_amev_write_record(fb + fh, sizeof(fb) - (size_t)fh, &lc);
+        need(fh > 0 && fr > 0 && am_app_step(app, fb, (size_t)(fh + fr), &pe, &me) == AM_ERR_INVALID,
+             "AM_EV_LIFECYCLE with REQUEST_RESET rejected");
+    }
+    elen = enc_ev(evbuf, sizeof(evbuf), app->committed_view_epoch + 1U, app->committed_frame_seq, &lc);
+    need(am_app_step(app, evbuf, elen, &pe, &me) == AM_ERR_INVALID,
+         "AM_EV_LIFECYCLE out-of-sync view_epoch rejected");
+    am_app_destroy(app);
+
+    /* 6. Props 30..32 rejected at am_rt_mk_vnode under LEGACY_V1 and WAVE3_V1 */
+    AmAotVTable vt_nocap = *vt;
+    vt_nocap.cap_mask = 0U;
+    static const uint32_t old_profs[2] = { AM_PROFILE_LEGACY_V1, AM_PROFILE_WAVE3_V1 };
+    static const int w26d_pids[3] = { AM_PROP_INPUT_TYPE, AM_PROP_RETURN_KEY, AM_PROP_FOCUSED };
+    for (int pi = 0; pi < 2; ++pi) {
+        AmApp *oapp = am_app_create_with_config_profile(old_profs[pi], 0U, &AM_SLAB_WIDGET);
+        need(oapp != NULL && am_app_register_aot(oapp, &vt_nocap) == AM_OK, "old profile app");
+        g_drv.mode = 10;
+        for (int k = 0; k < 3; ++k) {
+            g_drv.prop_id = w26d_pids[k];
+            g_drv.prop_val = 1;
+            if (old_profs[pi] == AM_PROFILE_WAVE3_V1) {
+                uint8_t pb[256];
+                AmEvRec ins;
+                memset(&ins, 0, sizeof(ins));
+                ins.kind = AM_EV_INSETS;
+                ins.aux_seq = 1U;
+                int ph = am_amev_write_header(pb, sizeof(pb), 0U, 0U, 0U, 2U);
+                int p1 = am_amev_write_record(pb + ph, sizeof(pb) - (size_t)ph, &vp);
+                int p2 = am_amev_write_record(pb + ph + p1, sizeof(pb) - (size_t)(ph + p1), &ins);
+                need(ph > 0 && p1 > 0 && p2 > 0 &&
+                     am_app_step(oapp, pb, (size_t)(ph + p1 + p2), &pe, &me) == AM_ERR_INVALID,
+                     "Wave 26D prop rejected under WAVE3_V1");
+            } else {
+                elen = enc_ev(evbuf, sizeof(evbuf), 0U, 0U, &vp);
+                need(am_app_step(oapp, evbuf, elen, &pe, &me) == AM_ERR_INVALID,
+                     "Wave 26D prop rejected under LEGACY_V1");
+            }
+        }
+        am_app_destroy(oapp);
+    }
+    puts("[PASS] Wave 26D props 30..32 (am_rt_mk_vnode -> AMBP -> unset + profile/range guards) & AM_EV_LIFECYCLE matrix");
 }
 
 static void test_live_ui_v1_runtime(void) {
@@ -807,6 +1006,7 @@ static void test_live_ui_v1_runtime(void) {
     am_app_destroy(app);
     puts("[PASS] Live AM_PROFILE_UI_V1 runtime: AM_VIEW_NATIVE, sheet 864 Q4, AM_EFF_NATIVE, silent drop, kind swap, §3.1 OOM guards, AM_EV_LIFECYCLE");
     test_reset_bound_covers_scroll_restore(&vt);
+    test_wave26d_vnode_and_lifecycle(&vt);
 }
 
 int main(void) {
