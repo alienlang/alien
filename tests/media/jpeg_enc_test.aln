@@ -4,6 +4,7 @@
 (import result :as res)
 (import image :as img)
 (import jpeg :as jd)
+(import jpeg_color :as jc)
 (import jpeg_enc_geom :as eg)
 (import jpeg_fdct :as fdct)
 (import jpeg_enc :as je)
@@ -680,6 +681,194 @@
            "256x256 parallel opt vs fast must decode identically")
       0)))
 
+;; Reference Y loop for RGB->Y420 pair conversion (exact IJG formula + edge replication).
+(def- ref-rgb-pair-y! ((s0 u8-vec) (s1 u8-vec) (w i64) (pad-w i64)
+                       (b !u8-vec) (y0-o i64) (y1-o i64) (x i64)) -> !u8-vec
+  (if (fx>= x pad-w)
+    b
+    (let* ((sx (if (fx< x w) x (fx- w 1)))
+           (p (fx* sx 3))
+           ((b1 !u8-vec) (u8-vec-set b (fx+ y0-o x)
+                                     (fdct/rgb-to-y (u8-vec-ref s0 p) (u8-vec-ref s0 (fx+ p 1))
+                                                    (u8-vec-ref s0 (fx+ p 2))))))
+      (ref-rgb-pair-y! s0 s1 w pad-w
+                       (u8-vec-set b1 (fx+ y1-o x)
+                                   (fdct/rgb-to-y (u8-vec-ref s1 p) (u8-vec-ref s1 (fx+ p 1))
+                                                  (u8-vec-ref s1 (fx+ p 2))))
+                       y0-o y1-o (fx+ x 1)))))
+
+;; Reference chroma loop for RGB->Y420 pair conversion (exact IJG alternating +1/+2 bias + edge replication).
+(def- ref-rgb-pair-c! ((s0 u8-vec) (s1 u8-vec) (w i64) (w2 i64) (cw i64)
+                       (b !u8-vec) (cb-o i64) (cr-o i64) (cx i64)) -> u8-vec
+  (if (fx>= cx cw)
+    b
+    (let* ((x0 (if (fx< cx w2) (fxshl cx 1) (fx- w 1)))
+           (x1 (if (fx< cx w2) (fx+ x0 1) (fx- w 1)))
+           (p0 (fx* x0 3)) (p1 (fx* x1 3))
+           (cb00 (fdct/rgb-to-cb (u8-vec-ref s0 p0) (u8-vec-ref s0 (fx+ p0 1)) (u8-vec-ref s0 (fx+ p0 2))))
+           (cb01 (fdct/rgb-to-cb (u8-vec-ref s0 p1) (u8-vec-ref s0 (fx+ p1 1)) (u8-vec-ref s0 (fx+ p1 2))))
+           (cb10 (fdct/rgb-to-cb (u8-vec-ref s1 p0) (u8-vec-ref s1 (fx+ p0 1)) (u8-vec-ref s1 (fx+ p0 2))))
+           (cb11 (fdct/rgb-to-cb (u8-vec-ref s1 p1) (u8-vec-ref s1 (fx+ p1 1)) (u8-vec-ref s1 (fx+ p1 2))))
+           (cr00 (fdct/rgb-to-cr (u8-vec-ref s0 p0) (u8-vec-ref s0 (fx+ p0 1)) (u8-vec-ref s0 (fx+ p0 2))))
+           (cr01 (fdct/rgb-to-cr (u8-vec-ref s0 p1) (u8-vec-ref s0 (fx+ p1 1)) (u8-vec-ref s0 (fx+ p1 2))))
+           (cr10 (fdct/rgb-to-cr (u8-vec-ref s1 p0) (u8-vec-ref s1 (fx+ p0 1)) (u8-vec-ref s1 (fx+ p0 2))))
+           (cr11 (fdct/rgb-to-cr (u8-vec-ref s1 p1) (u8-vec-ref s1 (fx+ p1 1)) (u8-vec-ref s1 (fx+ p1 2))))
+           (bias (fx+ 1 (fxand cx 1)))
+           ((b1 !u8-vec) (u8-vec-set b (fx+ cb-o cx)
+                                     (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))))
+      (ref-rgb-pair-c! s0 s1 w w2 cw
+                       (u8-vec-set b1 (fx+ cr-o cx)
+                                   (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2))
+                       cb-o cr-o (fx+ cx 1)))))
+
+;; Independent scalar reference for RGB->Y420 pair conversion (exact IJG formula + edge replication).
+(def- ref-rgb-pair-y420 ((s0 u8-vec) (s1 u8-vec) (w i64) (pad-w i64)
+                        (buf !u8-vec) (y0-o i64) (y1-o i64) (cb-o i64) (cr-o i64)) -> u8-vec
+  (ref-rgb-pair-c! s0 s1 w (fxshr w 1) (fxshr pad-w 1)
+                   (ref-rgb-pair-y! s0 s1 w pad-w buf y0-o y1-o 0) cb-o cr-o 0))
+
+;; Independent scalar reference for RGB->YCbCr 4:4:4 row conversion with edge replication.
+(def- ref-rgb-row-ycc ((s u8-vec) (w i64) (pad-w i64) (buf !u8-vec)
+                       (y-o i64) (cb-o i64) (cr-o i64) (x i64)) -> u8-vec
+  (if (fx>= x pad-w)
+    buf
+    (let* ((sx (if (fx< x w) x (fx- w 1)))
+           (p (fx* sx 3))
+           (r (u8-vec-ref s p)) (g (u8-vec-ref s (fx+ p 1))) (b (u8-vec-ref s (fx+ p 2)))
+           ((b1 !u8-vec) (u8-vec-set buf (fx+ y-o x) (fdct/rgb-to-y r g b)))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ cb-o x) (fdct/rgb-to-cb r g b))))
+      (ref-rgb-row-ycc s w pad-w (u8-vec-set b2 (fx+ cr-o x) (fdct/rgb-to-cr r g b)) y-o cb-o cr-o (fx+ x 1)))))
+
+;; Clamps i64 value to [0..255].
+(def- clamp255 ((v i64)) -> i64
+  (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+;; Independent scalar reference for libjpeg-turbo YCbCr -> RGB8.
+(def- ref-ycc-px! ((dst !u8-vec) (off i64) (yv i64) (cb i64) (cr i64)) -> !u8-vec
+  (let* ((dcb (fx- cb 128)) (dcr (fx- cr 128))
+         (r (clamp255 (fx+ yv (fxshr (fx+ (fx* 91881 dcr) 32768) 16))))
+         (g (clamp255 (fx+ yv (fxshr (fx+ (fx+ (fx* -22554 dcb) (fx* -46802 dcr)) 32768) 16))))
+         (b (clamp255 (fx+ yv (fxshr (fx+ (fx* 116130 dcb) 32768) 16))))
+         ((d1 !u8-vec) (u8-vec-set dst off r))
+         ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
+    (u8-vec-set d2 (fx+ off 2) b)))
+
+;; Reads byte (x, y) from a 4-px-per-i32 packed plane with word stride s4.
+(def- plane-px ((p i32-vec) (s4 i64) (x i64) (y i64)) -> i64
+  (fxand (fxshr (i32-vec-ref p (fx+ (fx* y s4) (fxshr x 2))) (fxshl (fxand x 3) 3)) 255))
+
+;; Samples one upsampled chroma value at (x, y) for mode 1 (4:4:4), 2 (4:2:0), or 7 (4:2:2).
+(def- ref-upsample-c ((pl i32-vec) (sc4 i64) (cw i64) (ch i64) (mode i64) (x i64) (y i64)) -> i64
+  (let* ((cx (if (fx= mode 1) x (fxshr x 1)))
+         (cy (if (fx= mode 2) (fxshr y 1) y))
+         (ny (if (fx= mode 2)
+               (cond
+                 ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                 ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                 (t cy))
+               cy)))
+    (cond
+      ((fx= mode 1) (plane-px pl sc4 x y))
+      ((fx<= cw 2) (plane-px pl sc4 cx cy))
+      ((fx= mode 7)
+       (let ((c0 (plane-px pl sc4 cx y)))
+         (cond
+           ((fx= (fxand x 1) 0)
+            (if (fx= cx 0) c0 (fxshr (fx+ (fx+ (fx* c0 3) (plane-px pl sc4 (fx- cx 1) y)) 1) 2)))
+           ((fx>= (fx+ cx 1) cw) c0)
+           (t
+            (fxshr (fx+ (fx+ (fx* c0 3) (plane-px pl sc4 (fx+ cx 1) y)) 2) 2)))))
+      (t
+       (let ((v0 (fx+ (fx* (plane-px pl sc4 cx cy) 3) (plane-px pl sc4 cx ny))))
+         (if (fx= (fxand x 1) 0)
+           (let ((vl (if (fx= cx 0) v0
+                       (fx+ (fx* (plane-px pl sc4 (fx- cx 1) cy) 3)
+                            (plane-px pl sc4 (fx- cx 1) ny)))))
+             (fxshr (fx+ (fx+ (fx* v0 3) vl) 8) 4))
+           (let ((vr (if (fx>= (fx+ cx 1) cw) v0
+                       (fx+ (fx* (plane-px pl sc4 (fx+ cx 1) cy) 3)
+                            (plane-px pl sc4 (fx+ cx 1) ny)))))
+             (fxshr (fx+ (fx+ (fx* v0 3) vr) 7) 4))))))))
+
+;; Pixel loop for independent scalar reference strip renderer.
+(def- ref-render-strip-loop ((py i32-vec) (pcb i32-vec) (pcr i32-vec) (sy4 i64) (sc4 i64)
+                             (cw i64) (ch i64) (mode i64) (w i64) (h i64)
+                             (dst !u8-vec) (y i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y h) dst)
+    ((fx>= x w) (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h dst (fx+ y 1) 0))
+    (t
+     (let ((yv (plane-px py sy4 x y))
+           (cb (ref-upsample-c pcb sc4 cw ch mode x y))
+           (cr (ref-upsample-c pcr sc4 cw ch mode x y))
+           (off (fx* (fx+ (fx* y w) x) 3)))
+       (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h
+                              (ref-ycc-px! dst off yv cb cr) y (fx+ x 1))))))
+
+;; Independent scalar reference for 4:2:0/4:2:2/4:4:4 color strip rendering (matches libjpeg-turbo fancy upsample).
+(def- ref-render-strip ((py i32-vec) (pcb i32-vec) (pcr i32-vec) (sy4 i64) (sc4 i64)
+                        (cw i64) (ch i64) (mode i64) (w i64) (h i64)) -> u8-vec
+  (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h (u8-vec-make (fx* (fx* w h) 3) 0) 0 0))
+
+;; Fills an i32-vec plane of length n with deterministic PRNG bytes.
+(def- fill-rand-i32 ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec
+  (if (fx>= i n) v
+    (let ((ns (rng-next s)))
+      (fill-rand-i32 (i32-vec-set v i (fxand ns 2147483647)) (fx+ i 1) n ns))))
+
+;; Builds a 15-entry geom vector for jpeg_color strip tests.
+(def- make-color-geom ((sy4 i64) (w i64) (h i64) (sc4 i64) (cw i64) (ch i64) (hs i64) (vs i64)) -> i64-vec
+  (let* (((g !i64-vec) (i64-vec-make 15 0))
+         ((g !i64-vec) (i64-vec-set g 0 sy4)) ((g !i64-vec) (i64-vec-set g 1 w)) ((g !i64-vec) (i64-vec-set g 2 h))
+         ((g !i64-vec) (i64-vec-set g 3 1)) ((g !i64-vec) (i64-vec-set g 4 1))
+         ((g !i64-vec) (i64-vec-set g 5 sc4)) ((g !i64-vec) (i64-vec-set g 6 cw)) ((g !i64-vec) (i64-vec-set g 7 ch))
+         ((g !i64-vec) (i64-vec-set g 8 hs)) ((g !i64-vec) (i64-vec-set g 9 vs))
+         ((g !i64-vec) (i64-vec-set g 10 sc4)) ((g !i64-vec) (i64-vec-set g 11 cw)) ((g !i64-vec) (i64-vec-set g 12 ch))
+         ((g !i64-vec) (i64-vec-set g 13 hs)))
+    (i64-vec-set g 14 vs)))
+
+;; Verifies R4 SIMD bit-exactness of jpeg_fdct and jpeg_color across odd/unaligned widths (1..1920).
+(def- test-r4-simd-widths ((ws (list i64))) -> i64
+  (if (null ws)
+    0
+    (let* ((w (car ws))
+           (pw (fxand (fx+ w 15) -16))
+           (cw-enc (fxshr pw 1))
+           (s0 (fill-rand-u8 (u8-vec-make (fx* w 3) 0) 0 (fx* w 3) (fx+ 7001 w)))
+           (s1 (fill-rand-u8 (u8-vec-make (fx* w 3) 0) 0 (fx* w 3) (fx+ 9001 w)))
+           (tot420 (fx+ (fxshl pw 1) (fxshl cw-enc 1)))
+           (got420 (fdct/rgb-pair-to-y420! s0 0 s1 0 w pw (u8-vec-make tot420 0) 0 pw (fxshl pw 1) (fx+ (fxshl pw 1) cw-enc)))
+           (want420 (ref-rgb-pair-y420 s0 s1 w pw (u8-vec-make tot420 0) 0 pw (fxshl pw 1) (fx+ (fxshl pw 1) cw-enc)))
+           (got444 (fdct/rgb-row-to-ycc! s0 0 w pw (u8-vec-make (fx* pw 3) 0) 0 pw (fxshl pw 1)))
+           (want444 (ref-rgb-row-ycc s0 w pw (u8-vec-make (fx* pw 3) 0) 0 pw (fxshl pw 1) 0))
+           (h 4)
+           (sy4 (fxshr (fx+ w 3) 2))
+           (cw2 (fxshr (fx+ w 1) 1))
+           (ch2 (fxshr (fx+ h 1) 1))
+           (sc4 (fxshr (fx+ cw2 3) 2))
+           (py (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 11001 w)))
+           (pcb2 (fill-rand-i32 (i32-vec-make (fx* sc4 h) 0) 0 (fx* sc4 h) (fx+ 13001 w)))
+           (pcr2 (fill-rand-i32 (i32-vec-make (fx* sc4 h) 0) 0 (fx* sc4 h) (fx+ 15001 w)))
+           (pcb4 (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 17001 w)))
+           (pcr4 (fill-rand-i32 (i32-vec-make (fx* sy4 h) 0) 0 (fx* sy4 h) (fx+ 19001 w)))
+           (tabs (jc/make-ycc-tabs))
+           (yb (i64-vec-make 4 0))
+           (g420 (make-color-geom sy4 w h sc4 cw2 ch2 2 2))
+           (g422 (make-color-geom sy4 w h sc4 cw2 h 2 1))
+           (g444 (make-color-geom sy4 w h sy4 w h 1 1))
+           (d420 (jc/render-color-strip-u8 (vec py pcb2 pcr2) g420 yb tabs 2 w (fx* w 3) 0 h))
+           (r420 (ref-render-strip py pcb2 pcr2 sy4 sc4 cw2 ch2 2 w h))
+           (d422 (jc/render-color-strip-u8 (vec py pcb2 pcr2) g422 yb tabs 7 w (fx* w 3) 0 h))
+           (r422 (ref-render-strip py pcb2 pcr2 sy4 sc4 cw2 h 7 w h))
+           (d444 (jc/render-color-strip-u8 (vec py pcb4 pcr4) g444 yb tabs 1 w (fx* w 3) 0 h))
+           (r444 (ref-render-strip py pcb4 pcr4 sy4 sy4 w h 1 w h)))
+      (chk (equal got420 want420) (cat "rgb-pair-to-y420! bit-exact mismatch at w=" (str w)))
+      (chk (equal got444 want444) (cat "rgb-row-to-ycc! bit-exact mismatch at w=" (str w)))
+      (chk (equal d420 r420) (cat "jpeg_color 4:2:0 bit-exact mismatch at w=" (str w)))
+      (chk (equal d422 r422) (cat "jpeg_color 4:2:2 bit-exact mismatch at w=" (str w)))
+      (chk (equal d444 r444) (cat "jpeg_color 4:4:4 bit-exact mismatch at w=" (str w)))
+      (test-r4-simd-widths (cdr ws)))))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -690,6 +879,7 @@
   (test-restart-contracts)
   (test-wire-dht-and-partial-bottom)
   (test-parallel-band-caps)
+  (test-r4-simd-widths (list 1 2 3 7 8 15 16 17 31 32 33 47 48 49 63 64 65 1920))
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
