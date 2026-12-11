@@ -6477,6 +6477,8 @@ func xaBeWasmPeepExtZ(rest any, acc any) any {
 	r1 := alHead(sk1)
 	if (!(pairp(r1) && (!pairp(alHead(r1))))) {
 		return nil
+	} else if (alHead(r1) == 167) {
+		return alCons(alTail(r1), alCons(nil, alTail(sk1)))
 	} else if (alHead(r1) == 80) {
 		return alCons(alTail(r1), alCons(alSym("eqz"), alCons(69, alTail(sk1))))
 	} else if ((alHead(r1) == 66) &&

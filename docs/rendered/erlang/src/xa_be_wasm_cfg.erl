@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 214 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 5 effectful]
 % effects: sys-exec=2
 -module(alien_mod).
 -export([xa_be_wasm_scfg_emit_inlif/6, xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_open_blks/3, xa_be_wasm_scfg_close_loops/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_scfg_selftest_cli/0, xa_be_wasm_may_grow_p/2, xa_be_wasm_lh_add_params/2, xa_be_wasm_lh_inv_p/4, xa_be_wasm_lh_match_idx/6, xa_be_wasm_lh_collect_chain/14, xa_be_wasm_lh_collect_insts/14, xa_be_wasm_lh_mark_skip/2, xa_be_wasm_lhoist_scale/3, xa_be_wasm_lhoist_push_ivmax/7, xa_be_wasm_mchk_plan/7, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/5, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_dwarf_customs/8, xa_be_wasm_p4_selftest_cli/0, xa_be_wasm_detect_darwin_cpus/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_color_locals/3, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
@@ -4936,50 +4936,6 @@ xa_be_wasm_compile_fns_par(Fns, Dm, Flm, RtP, Mc) ->
             end
     end.
 
-%% Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
-% local
-xa_be_wasm_peep_dead_rw(Xs, Np, Gc, Sc, Tc, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case al_pairp(al_car(Xs)) of
-            true -> xa_be_wasm_peep_dead_rw(al_cdr(Xs), Np, Gc, Sc, Tc, al_cons(al_car(Xs), Acc));
-            false -> case (al_car(Xs) =:= 33) of
-                true -> R1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
-                Idx = al_car(R1),
-                Rest = al_cdr(R1),
-                case ((Idx >= Np) andalso al_null(maps:get(Idx, Gc, nil)) andalso al_null(maps:get(Idx, Tc, nil))) of
-                    true -> xa_be_wasm_peep_dead_rw(Rest, Np, Gc, Sc, Tc, al_cons(26, Acc));
-                    false -> case ((Idx >= Np) andalso
-                        (maps:get(Idx, Sc, nil) =:= 1) andalso
-                        (maps:get(Idx, Gc, nil) =:= 1) andalso
-                        al_null(maps:get(Idx, Tc, nil))) of
-                        true -> Sk = xa_obj_wasm_pp_skip_dbg(Rest, Acc),
-                        Rest2 = al_car(Sk),
-                        case ((is_list(Rest2) andalso Rest2 =/= []) andalso
-                            (not al_pairp(al_car(Rest2))) andalso
-                            (al_car(Rest2) =:= 32)) of
-                            true ->
-                                R2 = xa_obj_wasm_pp_uleb(al_cdr(Rest2), 0, 1),
-                                case (al_car(R2) =:= Idx) of
-                                    true -> xa_be_wasm_peep_dead_rw(al_cdr(R2), Np, Gc, Sc, Tc, al_cdr(Sk));
-                                    false ->
-                                        Cp = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
-                                        xa_be_wasm_peep_dead_rw(al_car(Cp), Np, Gc, Sc, Tc, al_cdr(Cp))
-                                end;
-                            false ->
-                                Cp_1 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
-                                xa_be_wasm_peep_dead_rw(al_car(Cp_1), Np, Gc, Sc, Tc, al_cdr(Cp_1))
-                        end;
-                        false -> Cp_2 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
-                        xa_be_wasm_peep_dead_rw(al_car(Cp_2), Np, Gc, Sc, Tc, al_cdr(Cp_2))
-                    end
-                end;
-                false -> Cp_3 = xa_obj_wasm_pp_copy_imm(al_car(Xs), al_cdr(Xs), al_cons(al_car(Xs), Acc)),
-                xa_be_wasm_peep_dead_rw(al_car(Cp_3), Np, Gc, Sc, Tc, al_cdr(Cp_3))
-            end
-        end
-    end.
-
 %% True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
 % local
 xa_be_wasm_peep_pure_push_p(Op) ->
@@ -5000,6 +4956,9 @@ xa_be_wasm_peep_i32z(Rest, Acc) ->
                     (Op2 =:= 107) orelse
                     (Op2 =:= 114) orelse
                     (Op2 =:= 115) orelse
+                    (Op2 =:= 116) orelse
+                    (Op2 =:= 117) orelse
+                    (Op2 =:= 118) orelse
                     (Op2 =:= 26)) of
                     true -> [al_cdr(R), nil, al_cdr(Sk)];
                     false -> case (Op2 =:= 71) of
@@ -5032,6 +4991,9 @@ xa_be_wasm_peep_i64z(Rest, Acc) ->
                     (Op2 =:= 125) orelse
                     (Op2 =:= 132) orelse
                     (Op2 =:= 133) orelse
+                    (Op2 =:= 134) orelse
+                    (Op2 =:= 135) orelse
+                    (Op2 =:= 136) orelse
                     (Op2 =:= 26)) of
                     true -> [al_cdr(R), nil, al_cdr(Sk)];
                     false -> case (Op2 =:= 82) of
@@ -5192,50 +5154,75 @@ xa_be_wasm_peep_bytes(Xs, PrevOp, Cstk, Acc) ->
                         (not al_pairp(al_car(Rest))) andalso
                         (al_car(Rest) =:= 0)) of
                         true -> xa_be_wasm_peep_i32z(al_cdr(Rest), Acc);
-                        false -> case ((Op =:= 66) andalso
+                        false -> case ((Op =:= 65) andalso
                             (is_list(Rest) andalso Rest =/= []) andalso
                             (not al_pairp(al_car(Rest))) andalso
-                            (al_car(Rest) =:= 0)) of
-                            true -> xa_be_wasm_peep_i64z(al_cdr(Rest), Acc);
-                            false -> case (Op =:= 66) of
-                                true -> M0 = xa_be_wasm_peep_i64and_ne0(Rest, Acc),
-                                case (M0 =:= nil orelse M0 =:= []) of
-                                    true -> nil;
-                                    false -> [al_car(M0), nil, al_cdr(M0)]
-                                end;
-                                false -> case ((Op =:= 172) orelse (Op =:= 173)) of
-                                    true -> M0_1 = xa_be_wasm_peep_ext_z(Rest, Acc),
-                                    case (M0_1 =:= nil orelse M0_1 =:= []) of
-                                        true -> nil;
-                                        false -> [al_car(M0_1), al_car(al_cdr(M0_1)), al_cdr(al_cdr(M0_1))]
-                                    end;
-                                    false -> case (Op =:= 4) of
-                                        true -> M0_2 = xa_be_wasm_peep_if_br(Rest, Acc),
-                                        case (M0_2 =:= nil orelse M0_2 =:= []) of
+                            (((al_car(Rest) =:= 1) andalso al_truthy(xa_be_wasm_peep_bool_p(PrevOp))) orelse
+                                (al_car(Rest) =:= 127))) of
+                            true -> xa_be_wasm_peep_and_id(
+                                113,
+                                case (al_car(Rest) =:= 1) of
+                                    true -> PrevOp;
+                                    false -> nil
+                                end,
+                                al_cdr(Rest),
+                                Acc
+                            );
+                            false -> case ((Op =:= 66) andalso
+                                (is_list(Rest) andalso Rest =/= []) andalso
+                                (not al_pairp(al_car(Rest))) andalso
+                                (al_car(Rest) =:= 0)) of
+                                true -> xa_be_wasm_peep_i64z(al_cdr(Rest), Acc);
+                                false -> case ((Op =:= 66) andalso
+                                    (is_list(Rest) andalso Rest =/= []) andalso
+                                    (not al_pairp(al_car(Rest))) andalso
+                                    (al_car(Rest) =:= 127)) of
+                                    true -> xa_be_wasm_peep_and_id(131, nil, al_cdr(Rest), Acc);
+                                    false -> case (Op =:= 66) of
+                                        true -> M0 = xa_be_wasm_peep_i64and_ne0(Rest, Acc),
+                                        case (M0 =:= nil orelse M0 =:= []) of
                                             true -> nil;
-                                            false -> [al_car(M0_2), nil, al_cdr(M0_2)]
+                                            false -> [al_car(M0), nil, al_cdr(M0)]
                                         end;
-                                        false -> case (Op =:= 13) of
-                                            true -> M0_3 = xa_be_wasm_peep_brif0_br(Rest, Cstk, PrevOp, Acc),
-                                            case (M0_3 =:= nil orelse M0_3 =:= []) of
-                                                true -> nil;
-                                                false -> [al_car(M0_3), nil, al_cdr(M0_3)]
+                                        false -> case ((Op =:= 172) orelse (Op =:= 173)) of
+                                            true -> M0_1 = xa_be_wasm_peep_ext_z(Rest, Acc),
+                                            case (not (M0_1 =:= nil orelse M0_1 =:= [])) of
+                                                true -> [al_car(M0_1), al_car(al_cdr(M0_1)), al_cdr(al_cdr(M0_1))];
+                                                false -> xa_be_wasm_peep_narrow_unscale(Rest, al_cons(Op, Acc))
                                             end;
-                                            false -> case (Op =:= 69) of
-                                                true -> M0_4 = case al_truthy(xa_be_wasm_peep_bool_p(PrevOp)) of
-                                                    true -> xa_be_wasm_peep_eqz_bool(Rest, Acc);
-                                                    false -> nil
-                                                end,
-                                                case (not (M0_4 =:= nil orelse M0_4 =:= [])) of
-                                                    true -> M0_4;
-                                                    false ->
-                                                        M1 = xa_be_wasm_peep_eqz2(Rest, Acc),
-                                                        case (not (M1 =:= nil orelse M1 =:= [])) of
-                                                            true -> M1;
-                                                            false -> xa_be_wasm_peep_eqz_if(Rest, Acc)
+                                            false -> case ((Op >= 48) andalso (Op =< 53)) of
+                                                true -> Cp = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
+                                                xa_be_wasm_peep_narrow_unscale(al_car(Cp), al_cdr(Cp));
+                                                false -> case (Op =:= 4) of
+                                                    true -> M0_2 = xa_be_wasm_peep_if_br(Rest, Acc),
+                                                    case (M0_2 =:= nil orelse M0_2 =:= []) of
+                                                        true -> nil;
+                                                        false -> [al_car(M0_2), nil, al_cdr(M0_2)]
+                                                    end;
+                                                    false -> case (Op =:= 13) of
+                                                        true -> M0_3 = xa_be_wasm_peep_brif0_br(Rest, Cstk, PrevOp, Acc),
+                                                        case (M0_3 =:= nil orelse M0_3 =:= []) of
+                                                            true -> nil;
+                                                            false -> [al_car(M0_3), nil, al_cdr(M0_3)]
+                                                        end;
+                                                        false -> case (Op =:= 69) of
+                                                            true -> M0_4 = case al_truthy(xa_be_wasm_peep_bool_p(PrevOp)) of
+                                                                true -> xa_be_wasm_peep_eqz_bool(Rest, Acc);
+                                                                false -> nil
+                                                            end,
+                                                            case (not (M0_4 =:= nil orelse M0_4 =:= [])) of
+                                                                true -> M0_4;
+                                                                false ->
+                                                                    M1 = xa_be_wasm_peep_eqz2(Rest, Acc),
+                                                                    case (not (M1 =:= nil orelse M1 =:= [])) of
+                                                                        true -> M1;
+                                                                        false -> xa_be_wasm_peep_eqz_if(Rest, Acc)
+                                                                    end
+                                                            end;
+                                                            false -> nil
                                                         end
-                                                end;
-                                                false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -5252,10 +5239,10 @@ xa_be_wasm_peep_bytes(Xs, PrevOp, Cstk, Acc) ->
                             case ((is_list(R) andalso R =/= []) andalso (not al_pairp(al_car(R))) andalso (al_car(R) =:= 26)) of
                                 true -> xa_be_wasm_peep_bytes(al_cdr(R), nil, Cstk, al_cdr(Sk));
                                 false ->
-                                    Cp = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
-                                    xa_be_wasm_peep_bytes(al_car(Cp), nil, Cstk, al_cdr(Cp))
+                                    Cp_1 = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
+                                    xa_be_wasm_peep_bytes(al_car(Cp_1), nil, Cstk, al_cdr(Cp_1))
                             end;
-                            false -> Cp_1 = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
+                            false -> Cp_2 = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
                             Cstk2 = case (Op =:= 2) of
                                 true -> al_cons(case ((is_list(Rest) andalso Rest =/= []) andalso
     (not al_pairp(al_car(Rest))) andalso
@@ -5277,7 +5264,7 @@ end, Cstk);
                                     end
                                 end
                             end,
-                            xa_be_wasm_peep_bytes(al_car(Cp_1), xa_be_wasm_peep_next_prev(Op), Cstk2, al_cdr(Cp_1))
+                            xa_be_wasm_peep_bytes(al_car(Cp_2), xa_be_wasm_peep_next_prev(Op), Cstk2, al_cdr(Cp_2))
                         end
                     end
                 end

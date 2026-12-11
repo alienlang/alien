@@ -65,16 +65,25 @@ pub fn xa_be_a64_peep_al_has_copy_p(r: i64, al: XaBeA64RegPairList) -> bool {
     }
 }
 
-/// Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-pub fn xa_be_a64_peep_al_del_copy_loop(r: i64, al: XaBeA64RegPairList, acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
+/// Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+pub fn xa_be_a64_peep_al_del_copy_loop(r: i64, al: XaBeA64RegPairList, peer: i64, acc: XaBeA64RegPairList) -> XaBeA64RegPairList {
     if al.is_none() {
         acc
     } else {
         let p = head(al);
         if ((head(p) == r) || (tail(p) == r)) {
-            xa_be_a64_peep_al_del_copy_loop(r, tail(al), acc)
+            let other = (if (head(p) == r) { tail(p) } else { head(p) });
+            if (other == r) {
+                xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            } else if (peer < 0) {
+                xa_be_a64_peep_al_del_copy_loop(r, tail(al), other, acc)
+            } else if (other == peer) {
+                xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            } else {
+                xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, cons(cons(other, peer), acc))
+            }
         } else {
-            xa_be_a64_peep_al_del_copy_loop(r, tail(al), cons(p, acc))
+            xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, cons(p, acc))
         }
     }
 }
@@ -84,7 +93,7 @@ pub fn xa_be_a64_peep_al_del_copy(r: i64, al: XaBeA64RegPairList, acc: XaBeA64Re
     if (acc.is_none() && (!(al_truthy(&(xa_be_a64_peep_al_has_copy_p(r, al)))))) {
         al
     } else {
-        xa_be_a64_peep_al_del_copy_loop(r, al, acc)
+        xa_be_a64_peep_al_del_copy_loop(r, al, -1, acc)
     }
 }
 

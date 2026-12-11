@@ -4831,6 +4831,8 @@ func xaBeWasmPeepExtZ(_ rest: Any?, _ acc: Any?) -> Any? {
     let r1 = sk1.0
     if !(pairp(r1) && !pairp(r1.0)) {
         return nil
+    } else if r1.0 == 167 {
+        return (r1.1, (nil, sk1.1))
     } else if r1.0 == 80 {
         return (r1.1, ("eqz", (69, sk1.1)))
     } else if (r1.0 == 66 && pairp(r1.1) && !pairp(r1.1.0) && r1.1.0 == 0) {
