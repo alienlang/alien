@@ -376,7 +376,7 @@
     (verify-wasm-file (cat out-dir "/alienpic_ml.wasm") nil
       (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ml_validate_pack" "ml_train_step" "ml_eval_split" "ml_score_online") nil)
     (verify-wasm-file (cat out-dir "/alienpic_llm.wasm") nil
-      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "llm_validate_pack" "llm_generate" "llm_parity_check") nil)
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "llm_validate_pack" "llm_generate" "llm_eval_logits") nil)
     (verify-wasm-file (cat out-dir "/alien_os.wasm") nil
       (list "memory" "alien_wasm_alloc" "alien_wasm_free" "os_k_boot" "os_k_exec" "os_k_read")
       (list "os_step_json" "os_boot_json"))

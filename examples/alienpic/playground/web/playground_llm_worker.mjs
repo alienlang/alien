@@ -6,7 +6,8 @@
 import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder();
-const LLM_RECYCLE_BYTES = 24 * 1024 * 1024;
+const LLM_RECYCLE_BYTES = 64 * 1024 * 1024;
+const LLM_LARGE_THRESHOLD = 48 * 1024 * 1024;
 
 let wasmCaller = null;
 let packB64 = "";
@@ -34,6 +35,7 @@ async function handleMsg(msg) {
     wasmCaller = createStatelessWasmCaller({
       module: mod,
       maxLinearBytes: LLM_RECYCLE_BYTES,
+      largePayloadThreshold: LLM_LARGE_THRESHOLD,
       label: "llm",
     });
     if (msg.packBytes) {
@@ -89,9 +91,9 @@ async function handleMsg(msg) {
     };
   }
 
-  if (type === "PARITY_CHECK") {
+  if (type === "EVAL_LOGITS") {
     const req = { pack_b64: msg.packB64 || packB64, token_ids: msg.tokenIds || [85, 58, 32, 115, 104, 111, 119] };
-    const res = callWasm("llm_parity_check", TE.encode(JSON.stringify(req)), 65536);
+    const res = callWasm("llm_eval_logits", TE.encode(JSON.stringify(req)), 262144);
     return { id, type, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 

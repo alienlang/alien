@@ -207,7 +207,7 @@
               (collect-exports (cdr lines) nil acc)
               (let ((nxt (scan-backticks raw 0 nil 0)))
                 (cond
-                  ((equal ln "export { AM };")
+                  ((or (equal ln "export { AM };") (equal ln "export {AM};"))
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
                   ((str-starts-with ln "export const ")
                    (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
@@ -299,7 +299,7 @@
              (t (res/Err (cat "web_bundle: unsupported import binding: " ln))))))
         ((str-starts-with ln "import ")
          (res/Err (cat "web_bundle: unsupported import form: " ln)))
-        ((equal ln "export { AM };") (res/Ok ""))
+        ((or (equal ln "export { AM };") (equal ln "export {AM};")) (res/Ok ""))
         ((or (str-starts-with ln "export const ")
              (str-starts-with ln "export let ")
              (str-starts-with ln "export function ")
@@ -1097,12 +1097,18 @@
       "native" (list-to-set (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson") (map)))
       "measure" (list-to-set (list "TextMeasurer") (map))))
 
-  ;; Exact canonical lines of am_web_host.mjs's legacy <meta name="alien-wasm"> auto-boot tail.
+  ;; Exact canonical lines of am_web_host.mjs's legacy <meta name="alien-wasm"> auto-boot tail
+  ;; (spaced form + compact Wave 28 form).
   (def- CANON-META-LINE () -> str
     "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;")
+  (def- CANON-META-LINE-COMPACT () -> str
+    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;")
   (def- CANON-BOOT-HDR () -> str "export async function boot() {")
+  (def- CANON-BOOT-HDR-COMPACT () -> str "export async function boot(){")
   (def- CANON-BOOT-GUARD () -> str
     "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));")
+  (def- CANON-BOOT-GUARD-COMPACT () -> str
+    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));")
 
   ;; JS-lexically find the exact closing '}' index matching an opening '{' at depth=1.
   ;; Skips quoted strings, nested templates, regex literals, // comments, and /* ... */ block comments.
@@ -1163,25 +1169,33 @@
   ;; JS-lexically matched closing `}`, followed ONLY by optional whitespace + exact canonical
   ;; auto-boot guard + optional whitespace, and zero remaining `boot`/`meta` references in kept prefix.
   (def- strip-host-boot ((host-src str)) -> (res/Result str str)
-    (let* ((needle (cat "\n" (CANON-META-LINE) "\n"))
-           (pos (str-index-of host-src needle)))
-      (if (< pos 0)
+    (let* ((needle1 (cat "\n" (CANON-META-LINE) "\n"))
+           (needle2 (cat "\n" (CANON-META-LINE-COMPACT) "\n"))
+           (pos1 (str-index-of host-src needle1))
+           (pos2 (if (fx>= pos1 0) -1 (str-index-of host-src needle2)))
+           (pos (if (fx>= pos1 0) pos1 pos2))
+           (needle (if (fx>= pos1 0) needle1 needle2)))
+      (if (fx< pos 0)
         (res/Err "web_bundle: slim host canonical meta line not found")
         (let* ((kept (sub host-src 0 (fx+ pos 1)))
                (raw-tail (sub host-src (fx+ pos (len needle)) (len host-src))))
           (if (not (ascii-clean-loop? raw-tail 0))
             (res/Err "web_bundle: slim host tail contains non-ASCII or control byte")
             (let* ((after-meta (str-trim raw-tail))
-                   (hdr (CANON-BOOT-HDR)))
-              (if (not (str-starts-with after-meta hdr))
+                   (hdr (cond
+                          ((str-starts-with after-meta (CANON-BOOT-HDR)) (CANON-BOOT-HDR))
+                          ((str-starts-with after-meta (CANON-BOOT-HDR-COMPACT)) (CANON-BOOT-HDR-COMPACT))
+                          (t ""))))
+              (if (fx= (len hdr) 0)
                 (res/Err "web_bundle: slim host expected exact canonical boot() header after meta")
                 (let* ((body-start (len hdr))
                        (close-i (find-js-block-close after-meta body-start 1 123 "" 0 nil nil)))
-                  (if (< close-i 0)
+                  (if (fx< close-i 0)
                     (res/Err "web_bundle: slim host unclosed boot() block")
                     (let ((tail (str-trim (sub after-meta (fx+ close-i 1) (len after-meta)))))
                       (cond
-                        ((not (equal tail (CANON-BOOT-GUARD)))
+                        ((and (not (equal tail (CANON-BOOT-GUARD)))
+                              (not (equal tail (CANON-BOOT-GUARD-COMPACT))))
                          (res/Err "web_bundle: slim host unexpected tail after boot() closing brace"))
                         ((or (contains-word? kept "boot" 0) (contains-word? kept "meta" 0))
                          (res/Err "web_bundle: slim host kept prefix still references boot/meta"))

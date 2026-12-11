@@ -5,6 +5,7 @@
 
 (module touch.inc_compile
   (import touch.fe :as fe)
+  (import touch.fe_sexpr :as sx)
   (import touch.bc_emit :as bc)
   (import touch.proto_ids :as p)
   (import result :as res)
@@ -239,7 +240,7 @@
              (from (mod-start src (pvec-len out)))
              (forms (split-loop src from (len src) nil))
              (n (len forms))
-             (split (or (> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
+             (split (or (fx> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
         (plan-mods (cdr mods) (fx+ pos n) (push-forms forms acc)
           (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
           (if (or split (not (null bad))) bad (car mods))))))
@@ -248,7 +249,7 @@
   (def- boundary-err ((name str) (src str)) -> IncResult
     (IncErr (p/AM-ERR-INVALID)
             (cat "parse error: " name ": "
-                 (match (res/parse-lisp-result src)
+                 (match (sx/parse-source-forms src)
                    ((res/Err e) e)
                    ((res/Ok _) "a top-level form crosses the module boundary")))))
 
@@ -385,8 +386,8 @@
 
   ;; Rebuild instead of retaining indefinitely the literals removed by source edits.
   (def- compact? ((sess IncSession) (pools bc/BcPools)) -> bool
-    (or (> (bc/bcpools-const-count pools) (fx+ (fx* 2 (incsession-base-const-count sess)) 1024))
-        (> (bc/bcpools-str-count pools) (fx+ (fx* 2 (incsession-base-str-count sess)) 1024))))
+    (or (fx> (bc/bcpools-const-count pools) (fx+ (fx* 2 (incsession-base-const-count sess)) 1024))
+        (fx> (bc/bcpools-str-count pools) (fx+ (fx* 2 (incsession-base-str-count sess)) 1024))))
 
   ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit.
   (def- publish ((sess IncSession) (edit StagedEdit) (in ColdInput) (schema str)

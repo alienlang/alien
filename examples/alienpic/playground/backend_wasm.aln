@@ -193,37 +193,52 @@
          ((res/Err e) (res/Err (dbt/db-err-msg e)))
          ((res/Ok r2) (res/Ok (at r2 0))))))))
 
-;; Reconstruct a live DbEngine by decoding ADBM v1 manifest + ADBC v1 ckpt and replaying ADBW v1 WAL frames.
-(def- hydrate-engine ((mf-b64 str) (ckpt-b64 str) (wal-b64 str)) -> (res/Result dbs/DbEngine str)
+;; Cached immutable AlienDB snapshot keyed by exact (manifest_b64, ckpt_b64, wal_b64) equality.
+(struct BackendSnapCache
+  (mf-b64 str)
+  (ckpt-b64 str)
+  (wal-b64 str)
+  (snap dbs/DbSnap))
+
+;; Reconstruct a live DbEngine by decoding ADBM v1 manifest + ADBC v1 ckpt and replaying ADBW v1 WAL frames,
+;; reusing an exact-3-tuple-matched immutable DbSnap from GC-rooted ffi-state when unchanged.
+(def- hydrate-engine ((mf-b64 str) (ckpt-b64 str) (wal-b64 str)) -> (res/Result dbs/DbEngine str) !ffi
   (if (or (fx= (len mf-b64) 0) (fx= (len ckpt-b64) 0))
     (build-seeded-engine)
-    (match (crypto/base64-decode mf-b64)
-      ((res/Err e) (res/Err (cat "manifest base64 error: " e)))
-      ((res/Ok mf-raw)
-       (match (wal/manifest-decode mf-raw)
-         ((res/Err e) (res/Err (dbt/db-err-msg e)))
-         ((res/Ok mf)
-          (match (crypto/base64-decode ckpt-b64)
-            ((res/Err e) (res/Err (cat "ckpt base64 error: " e)))
-            ((res/Ok ckpt-raw)
-             (match (wal/ckpt-decode ckpt-raw mf)
-               ((res/Err e) (res/Err (dbt/db-err-msg e)))
-               ((res/Ok base-snap)
-                (let ((snap-res
-                        (if (fx= (len wal-b64) 0)
-                          (res/Ok base-snap)
-                          (match (crypto/base64-decode wal-b64)
-                            ((res/Err e) (res/Err (cat "wal base64 error: " e)))
-                            ((res/Ok wal-raw)
-                             (if (fx<= (len wal-raw) 36)
-                               (res/Ok base-snap)
-                               (match (wal/wal-replay base-snap (wal/manifest-epoch mf) wal-raw)
-                                 ((res/Err e) (res/Err (dbt/db-err-msg e)))
-                                 ((res/Ok rec) (res/Ok (wal/walrecovery-snap rec))))))))))
-                  (match snap-res
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok final-snap)
-                     (res/Ok (dbs/make-dbengine final-snap nil 0 (map) 1 nil 20000)))))))))))))))
+    (let ((c (ffi-state-get)))
+      (if (and (backendsnapcache-p c)
+               (equal (backendsnapcache-mf-b64 c) mf-b64)
+               (equal (backendsnapcache-ckpt-b64 c) ckpt-b64)
+               (equal (backendsnapcache-wal-b64 c) wal-b64))
+        (res/Ok (dbs/make-dbengine (backendsnapcache-snap c) nil 0 (map) 1 nil 20000))
+        (match (crypto/base64-decode mf-b64)
+          ((res/Err e) (res/Err (cat "manifest base64 error: " e)))
+          ((res/Ok mf-raw)
+           (match (wal/manifest-decode mf-raw)
+             ((res/Err e) (res/Err (dbt/db-err-msg e)))
+             ((res/Ok mf)
+              (match (crypto/base64-decode ckpt-b64)
+                ((res/Err e) (res/Err (cat "ckpt base64 error: " e)))
+                ((res/Ok ckpt-raw)
+                 (match (wal/ckpt-decode ckpt-raw mf)
+                   ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                   ((res/Ok base-snap)
+                    (let ((snap-res
+                            (if (fx= (len wal-b64) 0)
+                              (res/Ok base-snap)
+                              (match (crypto/base64-decode wal-b64)
+                                ((res/Err e) (res/Err (cat "wal base64 error: " e)))
+                                ((res/Ok wal-raw)
+                                 (if (fx<= (len wal-raw) 36)
+                                   (res/Ok base-snap)
+                                   (match (wal/wal-replay base-snap (wal/manifest-epoch mf) wal-raw)
+                                     ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                                     ((res/Ok rec) (res/Ok (wal/walrecovery-snap rec))))))))))
+                      (match snap-res
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok final-snap)
+                         (ffi-state-set (make-backendsnapcache mf-b64 ckpt-b64 wal-b64 final-snap))
+                         (res/Ok (dbs/make-dbengine final-snap nil 0 (map) 1 nil 20000)))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. AlienDB Row Helpers, AlienGraph Projection & Statistics
