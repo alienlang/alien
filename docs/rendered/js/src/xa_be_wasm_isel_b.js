@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2983,9 +2983,42 @@ function xaBeWasmRekeyNm(es, nmM, acc) {
   }
 }
 
+/** Partition hot-entries `es` into `(cons named unnamed)` using `nm-m`, keeping unnamed thunks for the contiguous tail. */
+// local
+function xaBeWasmSplitNamed(es, nmM, named, unnamed) {
+  if ((es === null)) {
+    return cons(reverse(named), reverse(unnamed));
+  } else {
+    const e = head(es);
+    const idx = head(tail(e));
+    if ((xaBeWasmDebugName((nmM.get(idx) ?? null)) === null)) {
+      return xaBeWasmSplitNamed(tail(es), nmM, named, cons(cons("", tail(e)), unnamed));
+    } else {
+      return xaBeWasmSplitNamed(tail(es), nmM, cons(e, named), unnamed);
+    }
+  }
+}
+
 /**
- * Compact Wasm32 shaker: places the top `128 - nimp` hottest callees in 1-byte ULEB128 indices `nimp..127`,
- * then clusters remaining functions by `(kind, name)` so Gzip's 32 KiB window maximizes cross-function matches.
+ * Order surviving functions for `--wasm-compact`: top `128 - nimp` hottest named callees in 1-byte ULEB128 indices,
+ * remaining named functions clustered by `(kind, name)` for Gzip LZ77 matches, and unnamed thunks at the tail.
+ */
+// local
+function xaBeWasmCompactOrder(fs, nimp, seen, allNms) {
+  const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
+  const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
+  const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
+  const part = xaBeWasmSplitNamed(sorted, nmM, null, null);
+  const sp = xaBeWasmSplitAt(head(part), al_wrap((128n - nimp)), null);
+  const hot = head(sp);
+  const cold = xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
+  const thunks = xaBeWasmNmFold(xaObjWasmPpHotRuns(tail(part), null));
+  return xaAppendFast(hot, xaAppendFast(cold, thunks));
+}
+
+/**
+ * Compact Wasm32 shaker: places the top `128 - nimp` hottest named callees in 1-byte ULEB128 indices `nimp..127`,
+ * clusters remaining named functions by `(kind, name)` for Gzip LZ77 matches, and keeps unnamed thunks at the tail.
  */
 function xaBeWasmShakeCompact(fs, nimp, roots, allNms) {
   const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
@@ -2994,13 +3027,7 @@ function xaBeWasmShakeCompact(fs, nimp, roots, allNms) {
     const remap = xaObjWasmPpRenum(fs, nimp, nimp, seen, impM);
     return cons(xaObjWasmPpKeep(fs, nimp, seen, remap, null), remap);
   } else {
-    const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
-    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
-    const sp = xaBeWasmSplitAt(sorted, al_wrap((128n - nimp)), null);
-    const hot = head(sp);
-    const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
-    const cold = xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
-    const ordered = xaAppendFast(hot, cold);
+    const ordered = xaBeWasmCompactOrder(fs, nimp, seen, allNms);
     const remap = xaObjWasmPpHotRenum(ordered, nimp, impM);
     return cons(xaObjWasmPpHotKeep(ordered, remap, null), remap);
   }
@@ -3015,13 +3042,7 @@ function xaBeWasmShakeCompactDbg(fs, nimp, roots, allNms) {
     const kr = xaObjWasmPpKeepDbg(fs, nimp, seen, remap, null, null, null);
     return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
   } else {
-    const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
-    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
-    const sp = xaBeWasmSplitAt(sorted, al_wrap((128n - nimp)), null);
-    const hot = head(sp);
-    const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
-    const cold = xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
-    const ordered = xaAppendFast(hot, cold);
+    const ordered = xaBeWasmCompactOrder(fs, nimp, seen, allNms);
     const remap = xaObjWasmPpHotRenum(ordered, nimp, impM);
     const kr = xaObjWasmPpHotKeepDbg(ordered, remap, null, null, null);
     return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
