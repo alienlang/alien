@@ -117,9 +117,17 @@
     (read-file (cat web-core "/am_web_reconciler.mjs"))
     (read-file (cat web-core "/am_web_host.mjs"))))
 
+;; Strip unreachable dev-client branch from static production alienpic_web.mjs (build_web never ships am_web_dev_client.mjs).
+(def- strip-dev-branch ((src str)) -> str
+  (let* ((needle "if (d.getElementById(\"aw-dev-cfg\")) Q(location.search).get(\"dev\") === \"1\" && (await import(\"./am_web_dev_client.mjs\")).connectDevClient({ host: h, win: w });\nelse if (navigator.serviceWorker) {")
+         (pos (s/index-of src needle)))
+    (if (< pos 0) src
+      (cat (sub src 0 pos) "if (navigator.serviceWorker) {"
+           (sub src (+ pos (len needle)) (len src))))))
+
 ;; Rewrite alienpic_web.mjs / db.mjs source imports to the consolidated alien_touch_web.mjs bundle and minify.
 (def- rewrite-app-glue ((src str)) -> str
-  (wb/minify-glue-js (wb/rewrite-core-imports src)))
+  (wb/minify-glue-js (wb/rewrite-core-imports (strip-dev-branch src))))
 
 ;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
 (def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
@@ -160,6 +168,7 @@
     ;; 4. Bundle 7 core ES modules into 1 alien_touch_web.mjs + stage stripped app glue/db/css
     (let* ((core-js-raw (bundle-core-js web-core))
            (glue-js-raw (rewrite-app-glue (read-file (cat app-dir "/web/alienpic_web.mjs"))))
+           (_no-dev (need (not (s/contains glue-js-raw "am_web_dev_client")) "dev client import leaked in alienpic_web.mjs"))
            (db-js-raw (rewrite-app-glue (read-file (cat app-dir "/web/db.mjs"))))
            (css-raw (wb/minify-css (read-file (cat app-dir "/web/styles.css"))))
            (_ (need (and (sh/write-atomic (cat stage "/alien_touch_web.mjs") core-js-raw 420)

@@ -51,6 +51,7 @@ const m = N.get(id); if (!m || seen.has(id) || d > 256 || (m.kind === 12 && (m.c
 seen.add(id); m.children.forEach((c) => walk(c, d + 1, lz || m.kind === 9));
 };
 [sh.root, ...sh.stack.map((e) => e.root)].forEach((r) => r && walk(r, 1));
+if (seen.size !== N.size) bad(0);
 for (const m of N.values()) if (m.kind === 12 && !m.s[108]) bad(108);
 return { patch, sh, td, cr, st, sc, nextLedger: patch.reset ? EMPTY_LEDGER : ledgerRetain(ledger, (id, k) => !!N.get(id)?.b[k]) };
 }
@@ -62,16 +63,17 @@ export class ModalHistory {
 constructor(h, id, count, navPop) { OA(this, { h, id, count, navPop, seq: 0, active: 0, cleanup: false }); }
 st(amModal, amBase, markerSeq) { return { amModal, amBase, hostId: this.id, markerSeq }; }
 mark(fn) { this.h[fn](this.st(true, false, this.active = ++this.seq), ""); }
+base(s) { this.h.replaceState({ ...s, ...this.st(false, true, 0) }, ""); }
 push() {
 const s = this.h.state;
-if (!(s?.amBase && s.hostId === this.id)) this.h.replaceState({ ...s, ...this.st(false, true, 0) }, "");
+if (!(s?.amBase && s.hostId === this.id)) this.base(s);
 this.mark("pushState");
 }
 back() { this.cleanup = true; this.h.back(); }
 resume() {
 const s = this.h.state; this.cleanup = false;
 if (this.count()) s?.amModal === true ? this.mark("replaceState") : this.push();
-else { this.active = 0; if (s?.amModal === true) this.h.replaceState({ ...s, ...this.st(false, true, 0) }, ""); }
+else { this.active = 0; if (s?.amModal === true) this.base(s); }
 }
 changed(prev, next) {
 if (this.cleanup) return;
@@ -85,6 +87,7 @@ else if (!n) { if (st) this.back(); }
 else if (this.active && !(st && s.hostId === this.id && s.markerSeq === this.active)) { this.active = 0; this.navPop(() => this.settle()); }
 }
 settle() { if (!this.cleanup && !this.active && this.count()) this.h.state?.amModal === true ? this.mark("replaceState") : this.push(); }
+dispose() { this.cleanup = true; this.active = 0; const s = this.h.state; if (s?.hostId === this.id && s.amModal === true) this.base(s); }
 }
 export function springEasing(c) {
 const z = c === 2 ? .86 : .62, w = 2 * Math.PI, d = w * Math.sqrt(1 - z * z), p = [];
@@ -209,6 +212,7 @@ if (destroy) try { i?.destroy(); } catch {}
 r.el.replaceChildren();
 }
 drop(id, r) {
+this.gestures?.drop(id, r.el);
 if (r.nat) this.kill(r, !!r.nat.inst);
 r.el.remove(); this.measurer?.unpin(id); this.els.delete(id);
 }
