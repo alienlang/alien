@@ -1723,6 +1723,7 @@
          (e6 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nXAO1 o2_\nEND\n")))
          (e7 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n")))
          (e8 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")))
+         (e9 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n")))
          (ex1 (xal-err-of (xal-decode-xao2-safe (cat "XAO7" (xal-zeros 88)))))
          (ex2 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 32) (bytes-u32 3) (xal-zeros 80) "o1_")))))
          (ex3 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 16) (bytes-u32 3) (bytes-u32 0) (bytes-u32 5) (xal-zeros 72) "o1_12345")))))
@@ -1736,7 +1737,7 @@
          (ei8 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_base \"m0/s\" 1001)\n")))
          (ei9 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_base \"\" 1000)\n")))
          (efp (xal-err-of (xal-xif-refine-fp 4 4 (map) (map) (vec) nil nil nil nil nil "" "" "" "" nil (map) 1))))
-    (if (and e1 e2 e3 e4 e5 e6 e7 e8 ex1 ex2 ex3 ei1 ei2 ei3 ei4 ei5 ei6 ei7 ei8 ei9
+    (if (and e1 e2 e3 e4 e5 e6 e7 e8 e9 ex1 ex2 ex3 ei1 ei2 ei3 ei4 ei5 ei6 ei7 ei8 ei9
              efp (fx>= (string-find efp "did not converge" 0) 0))
       nil
       "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded")))
