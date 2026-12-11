@@ -108,7 +108,7 @@
          (fx= chal-eq 1) (fx= rp-eq 1) (fx= prf-len 32) (flag-p c-strict)
          (fx>= sc-prev 0) (fx<= sc-prev 4294967295)
          (fx>= sc-new 0) (fx<= sc-new 4294967295)
-         (or (and (fx= c-strict 0) (fx>= sc-new sc-prev))
+         (or (and (fx= c-strict 0) (or (and (fx= sc-prev 0) (fx= sc-new 0)) (fx> sc-new sc-prev)))
              (and (fx= c-strict 1) (fx> sc-new sc-prev)))))
 
   ;; Root V2-5: Passphrase-only unlock allowed strictly when hw_required == 0.
@@ -155,7 +155,7 @@
     (and (fx= unlocked 1) (fx= sig-ok 1) (fx= in-grp 1) (fx= is-self 0)
          (fx= aead-ok 1) (fx= uuid-eq 1) (fx= ekid-eq 1) (fx= phash-eq 1)
          (fx>= dbytes 1) (fx<= dbytes 8192)
-         (valid-ts-p min-ep) (valid-ts-p sepoch) (fx>= sepoch min-ep)
+         (valid-ts-p min-ep) (valid-ts-p sepoch) (fx= sepoch min-ep)
          (fx>= s-frames 0) (fx< s-frames 1048576)
          (fx>= p-last-seq 0) (fx< p-last-seq 4503599627370495)
          (fx= d-seq (fx+ p-last-seq 1))
@@ -164,8 +164,7 @@
          (fx<= wall-ms (fx- 4503599627370495 600000))
          (fx<= hlc-ms (fx+ wall-ms 600000))
          (fx>= hlc-cnt 0) (fx<= hlc-cnt 65535)
-         (fx= hlc-gt-prev 1) (fx= app-del 0)
-         (or (fx= sop 2) (fx= cquota-ok 1))))
+         (fx= hlc-gt-prev 1) (fx= app-del 0) (fx= cquota-ok 1)))
 
   ;; Root V2-9: Total-order join-semilattice comparator over (ms, cnt, op, dhi, dlo, dig) -> 1 iff a >=_lex b.
   ;; Ordering op (2=TOMBSTONE > 1=UPSERT) right after (ms, cnt) guarantees tombstone dominance at equal clocks!

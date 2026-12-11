@@ -101,6 +101,7 @@
                           "lib/os_vault_profiles.aln"
                           "lib/os_vault_store.aln"
                           "lib/os_vault_v2_access.aln"
+                          "lib/os_vault_v2_sm.aln"
                           "lib/os_vault_hw_uv.aln"
                           "lib/os_vault_sync.aln"))
          (caps-mods (list "lib/os_vault_import.aln"
