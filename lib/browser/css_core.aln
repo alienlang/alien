@@ -37,7 +37,6 @@
     (urls-found (list str))
     (index (map str (list CssRule))))
 
-
   (def css-ws? ((b i64)) -> bool (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))))
   ;; First non-whitespace byte index in s[i, n).
   (def css-trim-l ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (css-ws? (byte s i))) (css-trim-l s (fx+ i 1) n) i))
@@ -214,21 +213,20 @@
       ((or (fx= (byte s i) c1) (fx= (byte s i) c2)) i)
       (t (find-unquoted s (atom-end s i n) n c1 c2))))
 
-  ;; Splits s on byte sep outside quoted strings, escapes and ()/[]/{} nesting, so `:is(h1, h2)`, `[title="a,b"]`,
-  ;; `url(data:image/png;base64,...)` and a custom property's `{ a: 1; b: 2 }` stay whole (CSS Syntax 3 component
-  ;; values). One depth counts every bracket kind, so a mismatched closer in invalid CSS only splits less.
-  (def- split-top ((s str) (sep i64)) -> (list str)
-    (split-top-go s 0 0 (len s) sep 0 nil))
+  ;; Splits s on byte sep outside quoted strings, escapes and ()/[]/{} nesting, capped at `cap` segments so
+  ;; comma-flooded selector lists cannot bypass max_styles or allocate unbounded lists.
+  (def- split-top ((s str) (sep i64) (cap i64)) -> (list str)
+    (split-top-go s 0 0 (len s) sep 0 cap nil))
 
-  (def- split-top-go ((s str) (i i64) (st0 i64) (n i64) (sep i64) (depth i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse (cons (sub s st0 n) acc))
+  (def- split-top-go ((s str) (i i64) (st0 i64) (n i64) (sep i64) (depth i64) (rem i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i n) (fx<= rem 0))
+      (reverse (if (fx<= rem 0) acc (cons (sub s st0 n) acc)))
       (let ((b (byte s i)))
         (cond
-          ((and (fx= b sep) (fx= depth 0)) (split-top-go s (fx+ i 1) (fx+ i 1) n sep depth (cons (sub s st0 i) acc)))
-          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (split-top-go s (fx+ i 1) st0 n sep (fx+ depth 1) acc))
-          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (split-top-go s (fx+ i 1) st0 n sep (if (fx> depth 0) (fx- depth 1) 0) acc))
-          (t (split-top-go s (atom-end s i n) st0 n sep depth acc))))))
+          ((and (fx= b sep) (fx= depth 0)) (split-top-go s (fx+ i 1) (fx+ i 1) n sep depth (fx- rem 1) (cons (sub s st0 i) acc)))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (split-top-go s (fx+ i 1) st0 n sep (fx+ depth 1) rem acc))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (split-top-go s (fx+ i 1) st0 n sep (if (fx> depth 0) (fx- depth 1) 0) rem acc))
+          (t (split-top-go s (atom-end s i n) st0 n sep depth rem acc))))))
 
   ;; Strip /* ... */ CSS comments with bounded linear scan; quoted strings, unquoted url(...) tokens and identifiers
   ;; (escapes included, so `\"` opens no string) are copied verbatim, exactly as the block scanners read them.
@@ -344,7 +342,9 @@
                      ((equal nm "where") (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a b c in-where dep))
                      ((or (equal nm "is") (equal nm "not") (equal nm "has"))
                       (let* ((sub-sc (if (fx>= dep 8) 0 (spec-l4-list s (fx+ ne 1) (if (fx< rp 0) end rp) 0 (fx+ dep 1))))
-                             (sa (fxshr sub-sc 16)) (sb (fxand (fxshr sub-sc 8) 255)) (sc0 (fxand sub-sc 255)))
+                             (sa (fx/ sub-sc 1000000000000))
+                             (sb (fxmod (fx/ sub-sc 1000000) 1000000))
+                             (sc0 (fxmod sub-sc 1000000)))
                         (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end
                           (if in-where a (fx+ a sa)) (if in-where b (fx+ b sb)) (if in-where c (fx+ c sc0)) in-where dep)))
                      (t (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a (if in-where b (fx+ b 1)) c in-where dep))))
@@ -386,7 +386,6 @@
         ((fx= n 0) 0)
         ((simple-spec-sel? tr 0 n) (spec-scan tr 0 n 0 0 0))
         (t (spec-l4-list tr 0 n 0 0)))))
-
 
   (def- string-body ((s str) (j i64) (n i64)) -> str
     (sub s (+ j 1) (css-string-end s (+ j 1) n (byte s j))))
@@ -530,16 +529,17 @@
     (let ((clean (strip-css-comments raw)))
       (parse-decls-slice clean 0 (len clean) nil nil)))
 
-  ;; Add comma-separated selector variants for one ruleset block.
-  (def- add-sel-rules ((sels (list str)) (decls (list CssDecl)) (ord i64) (acc (list CssRule)))
+  ;; Add comma-separated selector variants for one ruleset block, strictly enforcing `max-rules`.
+  (def- add-sel-rules ((sels (list str)) (decls (list CssDecl)) (ord i64) (max-rules i64) (acc (list CssRule)))
       -> (pair (list CssRule) i64)
     (if (null sels)
       (cons acc ord)
       (let ((sl (trim (car sels))))
-        (if (= (len sl) 0)
-          (add-sel-rules (cdr sels) decls ord acc)
-          (add-sel-rules (cdr sels) decls (+ ord 1)
-            (cons (make-cssrule sl (css-specificity-of sl) decls ord) acc))))))
+        (cond
+          ((= (len sl) 0) (add-sel-rules (cdr sels) decls ord max-rules acc))
+          ((>= ord max-rules) (cons acc (+ max-rules 1)))
+          (t (add-sel-rules (cdr sels) decls (+ ord 1) max-rules
+               (cons (make-cssrule sl (css-specificity-of sl) decls ord) acc)))))))
 
   ;; Find matching closing '}' from pos after '{' (braces inside quoted strings, unquoted url(...) tokens, identifiers
   ;; or escapes never count); rulesets and @-rule blocks both close here, so a nested `{}` value stays inside.
@@ -650,9 +650,11 @@
                  (let* ((rb (if (< rb0 0) n rb0))
                         (sel-raw (trim (sub s i lb)))
                         (dp (parse-decls-slice s (+ lb 1) rb nil nil))
-                        (ar (add-sel-rules (split-top sel-raw 44) (car dp) ord rules)))
-                   (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar)
-                                     (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls)) depth forg))))))))))
+                        (ar (add-sel-rules (split-top sel-raw 44 (+ (- max-rules ord) 2)) (car dp) ord max-rules rules))
+                        (u2 (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls))))
+                   (if (> (cdr ar) max-rules)
+                     (if forg (res/Ok (finish-sheet (car ar) u2)) (res/Err "ERR_LIMIT: CSS rules exceed max_styles"))
+                     (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
 
   (def- parse-sheet-forg ((s str) (i0 i64) (n i64) (vw-px i64) (dark bool) (ord i64) (max-rules i64)
                            (rules (list CssRule)) (urls (list str)) (depth i64) (forg bool)) -> (res/Result CssSheet str)
@@ -706,10 +708,11 @@
                  (let* ((rb (if (< rb0 0) n rb0))
                         (sel-raw (trim (sub s i lb)))
                         (dp (cons (parse-decls-fast s (+ lb 1) rb nil) nil))
-                        (ar (add-sel-rules (split-top sel-raw 44) (car dp) ord rules)))
-                   (parse-sheet-forg s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar)
-                                     (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls)) depth forg))))))))))
-
+                        (ar (add-sel-rules (split-top sel-raw 44 (+ (- max-rules ord) 2)) (car dp) ord max-rules rules))
+                        (u2 (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls))))
+                   (if (> (cdr ar) max-rules)
+                     (if forg (res/Ok (finish-sheet (car ar) u2)) (res/Err "ERR_LIMIT: CSS rules exceed max_styles"))
+                     (parse-sheet-forg s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
 
   ;; Parse a CSS stylesheet string with BrowserLimits and viewport/theme env.
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
@@ -759,7 +762,6 @@
              ((fx> hash 0) (and (equal (sub s 0 hash) tl) (equal (sub s (fx+ hash 1) n) id-val)))
              (t (equal s tl))))))))
 
-
   (def css-side-idx ((p str) (pre str)) -> i64
     (let ((k (len pre)) (pn (len p)))
       (if (or (fx<= pn k) (not (string-eq-at p 0 pre)))
@@ -771,7 +773,6 @@
             ((and (fx= rem 6) (string-eq-at p k "bottom")) 2)
             ((and (fx= rem 4) (string-eq-at p k "left")) 3)
             (t -1))))))
-
 
   (def- rule-before? ((a CssRule) (b CssRule)) -> bool
     (let ((sa (cssrule-specificity a)) (sb (cssrule-specificity b)))
@@ -869,7 +870,6 @@
            (c2 (if (fx= (len id-val) 0) c1 (prepend-rules (get-or idx (cat "#" (fast-lo id-val)) nil) c1))))
       (elem-cls-cands idx classes c2)))
 
-
   (def css-milli ((raw str)) -> i64
     (let* ((s (css-trim raw)) (n (len s)) (nv (num-milli s 0 n)))
       (if (and (fx> (cdr nv) 0) (fx= (cdr nv) n)) (car nv) -1)))
@@ -910,7 +910,6 @@
   (def- frac-milli ((s str) (i i64) (e i64) (acc i64) (scale i64)) -> i64
     (if (or (fx>= i e) (fx= scale 0)) acc (frac-milli s (fx+ i 1) e (fx+ acc (fx* (fx- (byte s i) 48) scale)) (fx/ scale 10))))
 
-
   ;; Parse any CSS length or calc/min/max/clamp expression via canonical browser.web_v17 (`#74`).
   (def css-len-px ((raw str) (font-px i64) (rel-px i64)) -> i64
     (let* ((vw (if (fx> rel-px 0) rel-px 1280))
@@ -926,7 +925,6 @@
       ((and (= depth 0) (ws? (byte s i)))
        (value-tokens s (+ i 1) n (+ i 1) 0 (if (> i st0) (cons (sub s st0 i) acc) acc)))
       (t (value-tokens s (+ i 1) n st0 depth acc))))
-
 
   (def css-box-sides ((raw str)) -> (vec str)
     (let* ((s (trim raw)) (ts (value-tokens s 0 (len s) 0 0 nil)) (k (len ts)))
@@ -1059,7 +1057,6 @@
       val
       (let ((r (resolve-css-var-b val vars depth 256 nil))) (if (fx<= (cdr r) 0) "" (car r)))))
 
-
   (def css-resolve-var ((val str) (vars (map str str))) -> str
     (resolve-css-var val vars 0))
 
@@ -1068,12 +1065,13 @@
     ";black:000000ff;white:ffffffff;red:ff0000ff;green:008000ff;blue:0000ffff;transparent:00000000;gray:808080ff;grey:808080ff;silver:c0c0c0ff;yellow:ffff00ff;orange:ffa500ff;purple:800080ff;navy:000080ff;teal:008080ff;maroon:800000ff;olive:808000ff;lime:00ff00ff;aqua:00ffffff;cyan:00ffffff;fuchsia:ff00ffff;magenta:ff00ffff;pink:ffc0cbff;brown:a52a2aff;gold:ffd700ff;indigo:4b0082ff;violet:ee82eeff;darkgray:a9a9a9ff;darkgrey:a9a9a9ff;lightgray:d3d3d3ff;lightgrey:d3d3d3ff;whitesmoke:f5f5f5ff;gainsboro:dcdcdcff;crimson:dc143cff;tomato:ff6347ff;coral:ff7f50ff;salmon:fa8072ff;darkblue:00008bff;darkgreen:006400ff;darkred:8b0000ff;steelblue:4682b4ff;royalblue:4169e1ff;dodgerblue:1e90ffff;skyblue:87ceebff;slategray:708090ff;dimgray:696969ff;beige:f5f5dcff;ivory:fffff0ff;linen:faf0e6ff;lavender:e6e6faff;orchid:da70d6ff;tan:d2b48cff;khaki:f0e68cff;chocolate:d2691eff;firebrick:b22222ff;seagreen:2e8b57ff;")
 
   (def- find-named-hex ((tab str) (tn i64) (key str) (kn i64) (i i64)) -> i64
-    (if (fx> (fx+ i (fx+ kn 9)) tn)
-      -1
-      (if (and (fx= (byte tab i) 59) (string-eq-at tab (fx+ i 1) key) (fx= (byte tab (fx+ i (fx+ kn 1))) 58))
-        (let ((h0 (fx+ i (fx+ kn 2)))) (hex-val tab h0 (fx+ h0 8) 0))
-        (let ((nx (find-b tab (fx+ i 1) tn 59)))
-          (if (fx< nx 0) -1 (find-named-hex tab tn key kn nx))))))
+    (cond
+      ((fx> (fx+ i (fx+ kn 9)) tn) -1)
+      ((and (fx= (byte tab i) 59) (string-eq-at tab (fx+ i 1) key) (fx= (byte tab (fx+ i (fx+ kn 1))) 58))
+       (let ((h0 (fx+ i (fx+ kn 2)))) (hex-val tab h0 (fx+ h0 8) 0)))
+      (t
+       (let ((nx (find-b tab (fx+ i 1) tn 59)))
+         (if (fx< nx 0) -1 (find-named-hex tab tn key kn nx))))))
 
   ;; Packed 0xRRGGBBAA of an extended named CSS color, or -1.
   (def- named-color ((s str)) -> i64
@@ -1228,7 +1226,6 @@
         ((>= ds1 0) (cat "." (sub s (+ ds1 1) (sel-name-end s (+ ds1 1) n))))
         ((and (< c0 n) (ident-start-byte? (byte s c0))) (cat "t:" (bytes-ascii-downcase (sub s c0 (sel-name-end s c0 n)))))
         (t "*"))))
-
 
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)

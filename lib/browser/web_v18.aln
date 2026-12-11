@@ -146,17 +146,17 @@
         ((equal lo "transparent") (pack-rgba 0 0 0 0))
         (t -1))))
 
-  ;; Split comma-separated tokens outside parentheses.
-  (def- split-top-comma ((s str) (i i64) (n i64) (st i64) (dep i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse (cons (trim (sub s st n)) acc))
+  ;; Split comma-separated tokens outside parentheses, bounded to `rem` parts to prevent comma-flood DoS.
+  (def- split-top-comma ((s str) (i i64) (n i64) (st i64) (dep i64) (rem i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i n) (fx<= rem 0))
+      (reverse (if (fx<= rem 0) acc (cons (trim (sub s st n)) acc)))
       (let ((b (byte s i)))
         (cond
-          ((fx= b 40) (split-top-comma s (fx+ i 1) n st (fx+ dep 1) acc))
-          ((fx= b 41) (split-top-comma s (fx+ i 1) n st (imax 0 (fx- dep 1)) acc))
+          ((fx= b 40) (split-top-comma s (fx+ i 1) n st (fx+ dep 1) rem acc))
+          ((fx= b 41) (split-top-comma s (fx+ i 1) n st (imax 0 (fx- dep 1)) rem acc))
           ((and (fx= b 44) (fx= dep 0))
-           (split-top-comma s (fx+ i 1) n (fx+ i 1) 0 (cons (trim (sub s st i)) acc)))
-          (t (split-top-comma s (fx+ i 1) n st dep acc))))))
+           (split-top-comma s (fx+ i 1) n (fx+ i 1) 0 (fx- rem 1) (cons (trim (sub s st i)) acc)))
+          (t (split-top-comma s (fx+ i 1) n st dep rem acc))))))
 
   ;; --- Gradients (`linear-gradient`, `radial-gradient`, 2..16 stops, 61-bit-safe box-local paint) ---
 
@@ -192,12 +192,13 @@
     (let* ((lo (bytes-ascii-downcase (trim raw)))
            (n (len lo))
            (kind (cond
+                   ((fx> n 4096) 0)
                    ((and (fx> n 17) (equal (sub lo 0 16) "linear-gradient(")) 1)
                    ((and (fx> n 17) (equal (sub lo 0 16) "radial-gradient(")) 2)
                    (t 0))))
       (if (or (fx= kind 0) (not (fx= (byte lo (fx- n 1)) 41)))
         nil
-        (let ((parts (split-top-comma (sub lo 16 (fx- n 1)) 0 (fx- n 17) 0 0 nil)))
+        (let ((parts (split-top-comma (sub lo 16 (fx- n 1)) 0 (fx- n 17) 0 0 32 nil)))
           (if (null parts)
             nil
             (let* ((ang (if (fx= kind 1) (parse-grad-angle (car parts)) (cons nil 0)))
@@ -264,10 +265,13 @@
   ;; and degenerate-direction fallback to the first stop color.
   (def v18-paint-gradient-box! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                 (g GradV18)) -> !u8-vec
-    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0))
+    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600)
+            (fx< x0 -1048576) (fx> x0 1048576) (fx< y0 -1048576) (fx> y0 1048576))
       buf
-      (let* ((cx0 (clampi x0 0 bw)) (cy0 (clampi y0 0 bh))
-             (cx1 (clampi (fx+ x0 rw) 0 bw)) (cy1 (clampi (fx+ y0 rh) 0 bh)))
+      (let* ((srw (imin rw 1048576))
+             (srh (imin rh 1048576))
+             (cx0 (clampi x0 0 bw)) (cy0 (clampi y0 0 bh))
+             (cx1 (clampi (fx+ x0 srw) 0 bw)) (cy1 (clampi (fx+ y0 srh) 0 bh)))
         (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
           buf
           (let* ((ang (gradv18-angle-deg g))
@@ -275,8 +279,8 @@
                  (dy (fx- 0 (v18-cos-q12 ang)))
                  (adx (if (fx< dx 0) (fx- 0 dx) dx))
                  (ady (if (fx< dy 0) (fx- 0 dy) dy))
-                 (span (fx+ (fx* rw adx) (fx* rh ady))))
-            (paint-grad-rows! buf bw bh g x0 y0 rw rh cx0 cx1 cy0 cy1 dx dy span))))))
+                 (span (fx+ (fx* srw adx) (fx* srh ady))))
+            (paint-grad-rows! buf bw bh g x0 y0 srw srh cx0 cx1 cy0 cy1 dx dy span))))))
 
   ;; --- `box-shadow` (up to 4 + `inset`) & `text-shadow` ---
 
@@ -290,10 +294,13 @@
           (split-ws-go s e n (cons (sub s i0 e) acc))))))
 
   (def- parse-px ((tok str)) -> (pair bool i64)
-    (let* ((lo (bytes-ascii-downcase (trim tok))) (n (len lo)))
-      (if (and (fx>= n 2) (equal (sub lo (fx- n 2) n) "px"))
-        (parse-signed (sub lo 0 (fx- n 2)))
-        (if (equal lo "0") (cons t 0) (cons nil 0)))))
+    (let* ((lo (bytes-ascii-downcase (trim tok)))
+           (n (len lo)))
+      (cond
+        ((and (fx>= n 2) (equal (sub lo (fx- n 2) n) "px"))
+         (parse-signed (sub lo 0 (fx- n 2))))
+        ((equal lo "0") (cons t 0))
+        (t (cons nil 0)))))
 
   (struct ShAcc (ins bool) (col i64) (nums (list i64)))
 
@@ -329,8 +336,8 @@
 
   (def v18-parse-box-shadows ((raw str)) -> (list ShadowV18)
     (let ((lo (bytes-ascii-downcase (trim raw))))
-      (if (or (fx= (len lo) 0) (equal lo "none")) nil
-        (parse-shadows-go (split-top-comma raw 0 (len raw) 0 0 nil) 0 nil))))
+      (if (or (fx= (len lo) 0) (fx> (len lo) 4096) (equal lo "none")) nil
+        (parse-shadows-go (split-top-comma raw 0 (len raw) 0 0 16 nil) 0 nil))))
 
   (def v18-parse-text-shadow ((raw str)) -> (? ShadowV18)
     (let ((lo (bytes-ascii-downcase (trim raw))))
@@ -348,16 +355,18 @@
         ((fx<= sum dim) 65536)
         (t (fx/ (fxshl dim 16) sum)))))
 
-  ;; CSS Backgrounds 3 §5.5 circular floor normalization (zero-sum safe, ntl+ntr<=bw, nbl+nbr<=bw, etc.).
+  ;; CSS Backgrounds 3 §5.5 circular floor normalization (overflow-safe, zero-sum safe, ntl+ntr<=bw, nbl+nbr<=bw, etc.).
   (def v18-norm-radii ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> RRectV18
-    (let* ((w (imax 0 bw)) (h (imax 0 bh))
-           (rtl (imax 0 tl)) (rtr (imax 0 tr)) (rbr (imax 0 br)) (rbl (imax 0 bl))
+    (let* ((w (clampi bw 0 1000000000)) (h (clampi bh 0 1000000000))
+           (rtl (clampi tl 0 1000000000)) (rtr (clampi tr 0 1000000000))
+           (rbr (clampi br 0 1000000000)) (rbl (clampi bl 0 1000000000))
            (ft (pair-factor-q16 w rtl rtr))
            (fb (pair-factor-q16 w rbl rbr))
            (fl (pair-factor-q16 h rtl rbl))
            (fr (pair-factor-q16 h rtr rbr))
            (f (imin (imin ft fb) (imin fl fr))))
-      (make-rrectv18 x y w h (scale-floor-q16 rtl f) (scale-floor-q16 rtr f)
+      (make-rrectv18 (clampi x -1000000000 1000000000) (clampi y -1000000000 1000000000) w h
+                     (scale-floor-q16 rtl f) (scale-floor-q16 rtr f)
                      (scale-floor-q16 rbr f) (scale-floor-q16 rbl f))))
 
   ;; Exact zero-shift Q16 circle test `dx^2 + dy^2 <= r^2` up to full backing width 2560 px
@@ -370,22 +379,27 @@
 
   ;; Exact circular rounded-rect hit test at Q16 coordinates `(px-q16, py-q16)` (shared by paint & hit-test).
   (def v18-point-in-rrect-q16? ((rr RRectV18) (px-q16 i64) (py-q16 i64)) -> bool
-    (let* ((x0 (fxshl (rrectv18-x rr) 16)) (y0 (fxshl (rrectv18-y rr) 16))
-           (x1 (fxshl (fx+ (rrectv18-x rr) (rrectv18-w rr)) 16))
-           (y1 (fxshl (fx+ (rrectv18-y rr) (rrectv18-h rr)) 16)))
-      (if (or (fx<= (rrectv18-w rr) 0) (fx<= (rrectv18-h rr) 0)
-              (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
+    (let ((rx (rrectv18-x rr)) (ry (rrectv18-y rr)) (rw0 (rrectv18-w rr)) (rh0 (rrectv18-h rr)))
+      (if (or (fx<= rw0 0) (fx<= rh0 0) (fx< rx -1000000000) (fx> rx 1000000000)
+              (fx< ry -1000000000) (fx> ry 1000000000) (fx> rw0 1000000000) (fx> rh0 1000000000))
         nil
-        (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
-               (rw (fxshl (rrectv18-w rr) 16)) (rh (fxshl (rrectv18-h rr) 16))
-               (tl (fxshl (rrectv18-tl rr) 16)) (tr (fxshl (rrectv18-tr rr) 16))
-               (br (fxshl (rrectv18-br rr) 16)) (bl (fxshl (rrectv18-bl rr) 16)))
-          (cond
-            ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
-            ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
-            ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
-            ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
-            (t t))))))
+        (let* ((x0 (fxshl rx 16)) (y0 (fxshl ry 16))
+               (x1 (fxshl (fx+ rx rw0) 16))
+               (y1 (fxshl (fx+ ry rh0) 16)))
+          (if (or (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
+            nil
+            (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
+                   (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
+                   (tl (fxshl (clampi (rrectv18-tl rr) 0 1000000000) 16))
+                   (tr (fxshl (clampi (rrectv18-tr rr) 0 1000000000) 16))
+                   (br (fxshl (clampi (rrectv18-br rr) 0 1000000000) 16))
+                   (bl (fxshl (clampi (rrectv18-bl rr) 0 1000000000) 16)))
+              (cond
+                ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
+                ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
+                ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
+                ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
+                (t t))))))))
 
   (def v18-clip-stack-empty () -> ClipStackV18 (make-clipstackv18 nil 0 nil))
 
@@ -431,8 +445,10 @@
       (animkeyframev18-val-q16 prev)
       (let ((cur (car kfs)))
         (if (fx<= t-q16 (animkeyframev18-t-q16 cur))
-          (let* ((t0 (animkeyframev18-t-q16 prev)) (t1 (animkeyframev18-t-q16 cur))
-                 (v0 (animkeyframev18-val-q16 prev)) (v1 (animkeyframev18-val-q16 cur))
+          (let* ((t0 (clampi (animkeyframev18-t-q16 prev) 0 65536))
+                 (t1 (clampi (animkeyframev18-t-q16 cur) 0 65536))
+                 (v0 (clampi (animkeyframev18-val-q16 prev) -34359738368 34359738368))
+                 (v1 (clampi (animkeyframev18-val-q16 cur) -34359738368 34359738368))
                  (span (fx- t1 t0)))
             (if (fx<= span 0) v1
               (fx+ v0 (fxshr (fx* (fx- v1 v0) (clampi (fx/ (fxshl (fx- t-q16 t0) 16) span) 0 65536)) 16))))
@@ -441,15 +457,18 @@
   (def- last-kf-val ((xs (list AnimKeyframeV18))) -> i64
     (if (null (cdr xs)) (animkeyframev18-val-q16 (car xs)) (last-kf-val (cdr xs))))
 
-  ;; Evaluate an animation at monotonic document-relative `tick-ms` (reduced-motion snaps immediately to end).
+  ;; Evaluate an animation at monotonic document-relative `tick-ms` (overflow-safe; reduced-motion snaps to end).
   (def v18-anim-eval-q16 ((sp AnimSpecV18) (tick-ms i64) (reduced-motion bool)) -> i64
     (let ((kfs (animspecv18-frames sp))
-          (dur (animspecv18-dur-ms sp)))
+          (dur0 (animspecv18-dur-ms sp)))
       (cond
         ((null kfs) 0)
-        ((or reduced-motion (fx<= dur 0)) (last-kf-val kfs))
+        ((or reduced-motion (fx<= dur0 0)) (last-kf-val kfs))
         (t
-         (let ((el (fx- tick-ms (animspecv18-delay-ms sp))))
+         (let* ((dur (imin dur0 86400000))
+                (del0 (clampi (animspecv18-delay-ms sp) -86400000 86400000))
+                (tk (clampi tick-ms -86400000000 86400000000))
+                (el (fx- tk del0)))
            (if (fx<= el 0)
              (animkeyframev18-val-q16 (car kfs))
              (let* ((icap (clampi (animspecv18-iter-cap sp) 1 1000))
