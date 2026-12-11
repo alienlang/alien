@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 68 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3011,9 +3011,6 @@ pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compil
         xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     } else if ((bss_size < 0) || (bss_size > 268435456)) {
         xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
-    } else if (al_truthy(&(xal_dbg_mode_p(tc_mode))) &&
-        (!((target == "x86_64-linux") || (target == "aarch64-linux")))) {
-        xal_fail_staged(stage_info, concat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target))
     } else if (target == "aarch64-apple-darwin") {
         xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     } else if ((target == "aarch64-apple-ios") ||
@@ -3797,18 +3794,6 @@ pub fn xal_sig_override_sigs(names: XalStrlist, smap: XalVecmap, ovr: XalStrset,
     }
 }
 
-/// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
-// local
-fn xal_coff_u16le(bs: String, off: i64) -> i64 {
-    (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
-}
-
-/// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
-// local
-fn xal_coff_u32le(bs: String, off: i64) -> i64 {
-    ((al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8))) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | al_wrap((al_at(bs, al_wrap((off + 3))) << 24))))
-}
-
 /// Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 // local
 fn xal_coff_u32be(v: i64) -> String {
@@ -3822,9 +3807,9 @@ fn xal_coff_x64_valid_p(bs: String) -> bool {
     if (n < 20) {
         None
     } else {
-        let mach = xal_coff_u16le(bs, 0);
-        let sym_off = xal_coff_u32le(bs, 8);
-        let nsyms = xal_coff_u32le(bs, 12);
+        let mach = xal_elf_u16le(bs, 0);
+        let sym_off = xal_u32_le(bs, 8);
+        let nsyms = xal_u32_le(bs, 12);
         (
             (mach == 34404) &&
             ((sym_off == 0) || ((sym_off >= 20) && (al_wrap((sym_off + al_wrap((nsyms * 18)))) <= n)))
@@ -3845,8 +3830,8 @@ fn xal_coff_nul_end(bs: String, i: i64, lim: i64) -> i64 {
 /// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
 // local
 fn xal_coff_sym_name(bs: String, pos: i64, strtab_off: i64, n: i64) -> String {
-    if (xal_coff_u32le(bs, pos) == 0) {
-        let soff = al_wrap((strtab_off + xal_coff_u32le(bs, al_wrap((pos + 4)))));
+    if (xal_u32_le(bs, pos) == 0) {
+        let soff = al_wrap((strtab_off + xal_u32_le(bs, al_wrap((pos + 4)))));
         if ((soff < strtab_off) || (soff >= n)) {
             ""
         } else {
@@ -3864,7 +3849,7 @@ fn xal_coff_ext_syms_loop(bs: String, sym_off: i64, nsyms: i64, strtab_off: i64,
         reverse(acc)
     } else {
         let pos = al_wrap((sym_off + al_wrap((idx * 18))));
-        let sec = xal_coff_u16le(bs, al_wrap((pos + 12)));
+        let sec = xal_elf_u16le(bs, al_wrap((pos + 12)));
         let sclass = al_at(bs, al_wrap((pos + 16)));
         let naux = al_at(bs, al_wrap((pos + 17)));
         let next_idx = al_wrap((idx + al_wrap((1 + naux))));
@@ -3920,8 +3905,8 @@ fn xal_coff_nul_join(syms: XalStrlist, acc: XalStrlist) -> String {
 // local
 fn xal_coff_lib_pack(member_name: String, obj_bytes: String) -> String {
     let n = obj_bytes.len();
-    let sym_off = xal_coff_u32le(obj_bytes, 8);
-    let nsyms = xal_coff_u32le(obj_bytes, 12);
+    let sym_off = xal_u32_le(obj_bytes, 8);
+    let nsyms = xal_u32_le(obj_bytes, 12);
     let strtab_off = al_wrap((sym_off + al_wrap((nsyms * 18))));
     let syms = if ((sym_off > 0) && (nsyms > 0)) {
         xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, 0, None)
@@ -3950,7 +3935,7 @@ fn xal_coff_lib_pack(member_name: String, obj_bytes: String) -> String {
 
 /// Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
 // local
-fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: String, in_val: String, out_obj: String) -> XalStrlist {
+fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: String, in_val: String, out_obj: String, cwd: String, dbg_srcs: XalStrlist) -> XalStrlist {
     let is_ios = ((target == "aarch64-apple-ios") || (target == "aarch64-apple-ios-sim"));
     let b0 = append(
         vec![comp_bin, "--call", "xa-compile-air-obj-cli", "--", "--target", target],
@@ -3976,7 +3961,9 @@ fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: 
     let dp = (if al_truthy(&(is_ios)) { xal_a64_dp_dd_flag(tc_mode) } else { None });
     let b5 = (if al_truthy(&(lse)) { append(b4, vec![lse]) } else { b4 });
     let b6 = (if al_truthy(&(dp)) { append(b5, vec![dp]) } else { b5 });
-    append(b6, vec![in_flag, in_val])
+    let dflags = xal_dbg_obj_cli_flags(tc_mode, cwd, dbg_srcs);
+    let b7 = (if al_truthy(&(dflags)) { append(b6, dflags) } else { b6 });
+    append(b7, vec![in_flag, in_val])
 }
 
 /// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
@@ -3986,7 +3973,24 @@ fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: 
 fn xal_ext_ensure_obj(target: String, topo_idxs: Vec<i64>, fvec: Vec<Val>, ord_hashes: XalStrlist, src_map: Val, compiler: Vec<Val>, tc_mode: String, cache_dir: String) -> Val {
     let is_win = (target == "x86_64-pc-windows-msvc");
     let comp_key = al_at(compiler, 1);
-    let okey = xal_hash16_multi(cons("ext-obj-v1", cons(comp_key, cons(target, cons(tc_mode, ord_hashes)))));
+    let dbg_p = xal_dbg_mode_p(tc_mode);
+    let cwd = (if al_truthy(&(dbg_p)) { xal_dbg_cwd() } else { "" });
+    let abs_paths = if al_truthy(&(dbg_p)) {
+        xal_dbg_abs_paths(cwd, xal_macho_idx_field(topo_idxs, fvec, 1, None), None)
+    } else {
+        None
+    };
+    let dbg_srcs = (if al_truthy(&(dbg_p)) { reverse(abs_paths) } else { None });
+    let okey = if al_truthy(&(dbg_p)) {
+        xal_hash16_multi(
+            cons(
+                "ext-obj-dbg-v1",
+                cons(comp_key, cons(target, cons(tc_mode, cons(cwd, append(abs_paths, ord_hashes)))))
+            )
+        )
+    } else {
+        xal_hash16_multi(cons("ext-obj-v1", cons(comp_key, cons(target, cons(tc_mode, ord_hashes)))))
+    };
     let pfx = (if al_truthy(&(is_win)) { "coff_" } else { "ios_" });
     let ext = (if al_truthy(&(is_win)) { ".obj" } else { ".o" });
     let dom = (if al_truthy(&(is_win)) { "COFF-OBJ-V1\n" } else { "IOS-OBJ-V1\n" });
@@ -4036,7 +4040,7 @@ fn xal_ext_ensure_obj(target: String, topo_idxs: Vec<i64>, fvec: Vec<Val>, ord_h
                     } else {
                         None
                     };
-                    let argv = xal_ext_obj_argv(comp_bin, target, tc_mode, (if al_truthy(&(tmp_man)) { "--aln-manifest" } else { "--file" }), (if al_truthy(&(tmp_man)) { tmp_man } else { head(staged_paths) }), tmp_obj);
+                    let argv = xal_ext_obj_argv(comp_bin, target, tc_mode, (if al_truthy(&(tmp_man)) { "--aln-manifest" } else { "--file" }), (if al_truthy(&(tmp_man)) { tmp_man } else { head(staged_paths) }), tmp_obj, cwd, dbg_srcs);
                     let ex = sys_exec(argv, "");
                     if al_truthy(&(tmp_man)) {
                         sys_unlink(tmp_man);
@@ -4090,8 +4094,18 @@ fn xal_ext_ensure_obj(target: String, topo_idxs: Vec<i64>, fvec: Vec<Val>, ord_h
 
 /// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 // local
-fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool) -> String {
-    let cmd = (if (target == "aarch64-apple-ios") { vec!["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if (target == "aarch64-apple-ios-sim") { vec!["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] } else { vec![
+fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool, dbg_p: bool) -> String {
+    let cmd = (if (target == "aarch64-apple-ios") { vec!["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if (target == "aarch64-apple-ios-sim") { vec!["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if al_truthy(&(dbg_p)) { vec![
+        "lld-link",
+        "/nologo",
+        "/debug:dwarf",
+        "/subsystem:console",
+        out_path,
+        "kernel32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "libcmt.lib"
+    ] } else { vec![
         "lld-link",
         "/nologo",
         "/subsystem:console",
@@ -4100,7 +4114,7 @@ fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, pa
         "ws2_32.lib",
         "bcrypt.lib",
         "libcmt.lib"
-    ] }) });
+    ] }) }) });
     bytes_concat(
         vec![
             "{\n",
@@ -4124,6 +4138,9 @@ fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, pa
             ",\n",
             "  \"obj_hit\": ",
             (if al_truthy(&(obj_hit)) { "true" } else { "false" }),
+            ",\n",
+            "  \"debug\": ",
+            (if al_truthy(&(dbg_p)) { "true" } else { "false" }),
             "\n",
             "}\n"
         ]
@@ -4187,7 +4204,7 @@ pub fn xal_build_ext_target_manifest(target: String, manifest_path: String, out_
                         } else {
                             xal_bsd_ar_pack("app.o", obj_bytes)
                         };
-                        let plan_json = xal_ext_link_plan_json(target, out_path, obj_path, parse_hits, parse_misses, obj_hit);
+                        let plan_json = xal_ext_link_plan_json(target, out_path, obj_path, parse_hits, parse_misses, obj_hit, xal_dbg_mode_p(tc_mode));
                         let link_err = xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info);
                         if al_truthy(&(link_err)) {
                             xal_fail_staged(stage_info, link_err)
@@ -4436,55 +4453,10 @@ fn xal_dbg_hashes_match_p(ps: XalStrlist, hs: XalStrlist) -> bool {
     }
 }
 
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
-// local
-fn xal_dbg_rd_u64_le(bs: String, off: i64) -> i64 {
-    (al_at(bs, off) | (al_wrap((al_at(bs, al_wrap((off + 1))) << 8)) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | (al_wrap((al_at(bs, al_wrap((off + 3))) << 24)) | (al_wrap((al_at(bs, al_wrap((off + 4))) << 32)) | (al_wrap((al_at(bs, al_wrap((off + 5))) << 40)) | (al_wrap((al_at(bs, al_wrap((off + 6))) << 48)) | al_wrap((al_at(bs, al_wrap((off + 7))) << 56)))))))))
-}
-
-/// Encode a 64-bit integer as 8 little-endian bytes.
-// local
-fn xal_dbg_wr_u64_le(v: i64) -> String {
-    bytes_concat(
-        vec![
-            bytes_byte((v & 255)),
-            bytes_byte(((v >> 8) & 255)),
-            bytes_byte(((v >> 16) & 255)),
-            bytes_byte(((v >> 24) & 255)),
-            bytes_byte(((v >> 32) & 255)),
-            bytes_byte(((v >> 40) & 255)),
-            bytes_byte(((v >> 48) & 255)),
-            bytes_byte(((v >> 56) & 255))
-        ]
-    )
-}
-
-/// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+/// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
 // local
 fn xal_dbg_patch_bss_size(bs: String, bss_size: i64) -> Option<String> {
-    if (bss_size == 180224) {
-        bs
-    } else if ((bs.len() < 176) ||
-        (!(al_at(bs, 120) == 1)) ||
-        (!(al_at(bs, 121) == 0)) ||
-        (!(al_at(bs, 122) == 0)) ||
-        (!(al_at(bs, 123) == 0)) ||
-        (!(al_at(bs, 124) == 6)) ||
-        (!(al_at(bs, 125) == 0)) ||
-        (!(al_at(bs, 126) == 0)) ||
-        (!(al_at(bs, 127) == 0))) {
-        None
-    } else {
-        let old_memsz = xal_dbg_rd_u64_le(bs, 160);
-        let new_memsz = al_wrap((old_memsz + al_wrap((bss_size - 180224))));
-        bytes_concat(
-            vec![
-                (&bs[0..160] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                xal_dbg_wr_u64_le(new_memsz),
-                (&bs[168..bs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            ]
-        )
-    }
+    xal_dbg_patch_elf_bss_size(bs, bss_size)
 }
 
 /// Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
@@ -4494,7 +4466,7 @@ fn xal_dbg_ensure_elf(target: String, abs_paths: XalStrlist, ord_hashes: XalStrl
     let comp_key = al_at(compiler, 1);
     let dkey = xal_hash16_multi(
         cons(
-            "elf-dbg-v1",
+            "elf-dbg-v2",
             cons(
                 comp_key,
                 cons(target, cons(tc_mode, cons(bss_size.to_string(), cons(cwd, append(abs_paths, ord_hashes)))))
@@ -4506,7 +4478,7 @@ fn xal_dbg_ensure_elf(target: String, abs_paths: XalStrlist, ord_hashes: XalStrl
     let c_elf = xal_read_input(elf_path);
     let c_sha = xal_read_input(sha_path);
     let hit_p = if al_truthy(&(xal_dbg_elf_valid_p(c_elf))) {
-        (stringp(c_sha) && (xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", c_elf)) == c_sha))
+        (stringp(c_sha) && (xal_sha256_hex(concat("ELF-DBG-V2\n", dkey, "\n", c_elf)) == c_sha))
     } else {
         None
     };
@@ -4571,10 +4543,10 @@ fn xal_dbg_ensure_elf(target: String, abs_paths: XalStrlist, ord_hashes: XalStrl
                                     sys_unlink(tmp_elf)
                                 })
                             );
-                            (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                            (None, None, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64")
                         } else {
                             let wrote_p = (if (bss_size == 180224) { true } else { bytes_write_file(bs, tmp_elf, 384) });
-                            let dig = xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", bs));
+                            let dig = xal_sha256_hex(concat("ELF-DBG-V2\n", dkey, "\n", bs));
                             let ch_ok = if al_truthy(&(wrote_p)) {
                                 (head(sys_exec(vec!["/bin/chmod", "0600", tmp_elf], "")) == 0)
                             } else {

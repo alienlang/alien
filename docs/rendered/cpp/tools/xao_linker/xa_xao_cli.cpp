@@ -551,9 +551,9 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     if ((al_string_find(tcm, "+dmap:", int64_t{0}) >= int64_t{0}) &&
       (al_string_find(tcm, "+dbg", int64_t{0}) < int64_t{0})) {
       return std::make_tuple(nullptr, "CLI error: --debug-prefix-map requires -g");
-    } else if ((al_string_find(tcm, "+dbg", int64_t{0}) >= int64_t{0}) &&
+    } else if ((!(al_equal(al_vec_get_or(opts, int64_t{13}, ""), ""))) &&
       (!(al_equal(tgt, "x86_64-linux") || al_equal(tgt, "aarch64-linux")))) {
-      return std::make_tuple(nullptr, al_cat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt));
+      return std::make_tuple(nullptr, al_cat("CLI error: --acr / --acr-coop is not supported on --target ", tgt, " in alien-link"));
     } else {
       return std::make_tuple(opts, nullptr);
     }
@@ -4585,7 +4585,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       return al_or(
         xal_st_name_escape(),
         [&]() -> AlVal {
-          return al_or(xal_st_cache_checks(), [&]() -> AlVal { return xal_st_a64_tests(); });
+          return al_or(
+            xal_st_cache_checks(),
+            [&]() -> AlVal {
+              return al_or(xal_st_a64_tests(), [&]() -> AlVal { return xal_st_dbg_parity(); });
+            }
+          );
         }
       );
     }

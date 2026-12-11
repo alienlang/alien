@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1956,5 +1956,198 @@ pub fn xal_st_xif_t14_cross_unit(comp: String, qemu: String) -> Val {
             )
         )
     )
+}
+
+/// Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing.
+// local
+fn xal_st_synth_dbg_elf(with_bss: bool, ei_class: i64, ei_data: i64, bss_addr: i64) -> String {
+    let shnum = (if al_truthy(&(with_bss)) { 3 } else { 2 });
+    let shstrndx = (if al_truthy(&(with_bss)) { 2 } else { 1 });
+    let ehdr = bytes_concat(
+        vec![
+            bytes_byte(127),
+            "ELF",
+            bytes_byte(ei_class),
+            bytes_byte(ei_data),
+            xal_zeros(34),
+            bytes_u64(192),
+            xal_zeros(10),
+            bytes_byte(64),
+            bytes_byte(0),
+            bytes_byte(shnum),
+            bytes_byte(0),
+            bytes_byte(shstrndx),
+            bytes_byte(0)
+        ]
+    );
+    let ph_rx = xal_zeros(56);
+    let ph_rw = bytes_concat(
+        vec![
+            bytes_u32(1),
+            bytes_u32(6),
+            bytes_u64(0),
+            bytes_u64(4194304),
+            bytes_u64(4194304),
+            bytes_u64(4096),
+            bytes_u64(184320),
+            bytes_u64(4096)
+        ]
+    );
+    let shstr = bytes_concat(vec![bytes_byte(0), ".bss", bytes_byte(0), ".shstrtab", bytes_byte(0)]);
+    let sh_null = xal_zeros(64);
+    let sh_bss = bytes_concat(
+        vec![
+            bytes_u32(1),
+            bytes_u32(8),
+            bytes_u64(3),
+            bytes_u64(bss_addr),
+            bytes_u64(4096),
+            bytes_u64(180224),
+            xal_zeros(24)
+        ]
+    );
+    let sh_str = bytes_concat(
+        vec![
+            bytes_u32(6),
+            bytes_u32(3),
+            bytes_u64(0),
+            bytes_u64(0),
+            bytes_u64(176),
+            bytes_u64(16),
+            xal_zeros(24)
+        ]
+    );
+    if al_truthy(&(with_bss)) {
+        bytes_concat(vec![ehdr, ph_rx, ph_rw, shstr, sh_null, sh_bss, sh_str])
+    } else {
+        bytes_concat(vec![ehdr, ph_rx, ph_rw, shstr, sh_null, sh_str])
+    }
+}
+
+/// Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+pub fn xal_st_dbg_parity() -> Option<String> {
+    let ok_mac = xal_err_of(
+        xal_parse_cli(
+            vec![
+                "--target",
+                "aarch64-apple-darwin",
+                "-g",
+                "--debug-prefix-map",
+                "/a=/b",
+                "--debug-prefix-map",
+                "/c=/d"
+            ],
+            xal_default_cli_opts()
+        )
+    );
+    let ok_ios = xal_err_of(
+        xal_parse_cli(
+            vec!["--target", "aarch64-apple-ios", "-g", "--debug-prefix-map", "/a=/b"],
+            xal_default_cli_opts()
+        )
+    );
+    let ok_sim = xal_err_of(xal_parse_cli(vec!["--target", "aarch64-apple-ios-sim", "-g"], xal_default_cli_opts()));
+    let ok_win = xal_err_of(
+        xal_parse_cli(
+            vec!["--target", "x86_64-pc-windows-msvc", "-g", "--debug-prefix-map", "/x=/y"],
+            xal_default_cli_opts()
+        )
+    );
+    let ok_acr_lin = xal_err_of(xal_parse_cli(vec!["--target", "x86_64-linux", "--acr", "-g"], xal_default_cli_opts()));
+    let ok_acr_a64 = xal_err_of(xal_parse_cli(vec!["--target", "aarch64-linux", "--acr-coop", "-g"], xal_default_cli_opts()));
+    let bad_map = xal_err_of(
+        xal_parse_cli(
+            vec!["--target", "aarch64-apple-darwin", "--debug-prefix-map", "/a=/b"],
+            xal_default_cli_opts()
+        )
+    );
+    let bad_acr_mac = xal_err_of(xal_parse_cli(vec!["--target", "aarch64-apple-darwin", "--acr-coop", "-g"], xal_default_cli_opts()));
+    let bad_acr_ios = xal_err_of(xal_parse_cli(vec!["--target", "aarch64-apple-ios", "--acr", "-g"], xal_default_cli_opts()));
+    let bad_acr_win = xal_err_of(xal_parse_cli(vec!["--target", "x86_64-pc-windows-msvc", "--acr", "-g"], xal_default_cli_opts()));
+    let mopts = {
+        let (o, _e) = xal_parse_cli(
+        vec![
+            "--target",
+            "aarch64-apple-darwin",
+            "-g",
+            "--debug-prefix-map",
+            "/a=/b",
+            "--debug-prefix-map",
+            "/c=/d"
+        ],
+        xal_default_cli_opts()
+    );
+        o
+    };
+    let dflags = if al_truthy(&(mopts)) {
+        xal_dbg_obj_cli_flags(al_at(mopts, 9), "/wd", vec!["/wd/main.aln", "/wd/lib.aln"])
+    } else {
+        None
+    };
+    let elf0 = xal_st_synth_dbg_elf(true, 2, 1, 4198400);
+    let elf_same = xal_dbg_patch_elf_bss_size(elf0, 180224);
+    let elf_big = xal_dbg_patch_elf_bss_size(elf0, 524288);
+    let elf_nobss = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(None, 2, 1, 4198400), 524288);
+    let elf_cls32 = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(true, 1, 1, 4198400), 524288);
+    let elf_be = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(true, 2, 2, 4198400), 524288);
+    let elf_drift = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(true, 2, 1, 4198408), 524288);
+    if (al_truthy(&(ok_mac)) ||
+        al_truthy(&(ok_ios)) ||
+        al_truthy(&(ok_sim)) ||
+        al_truthy(&(ok_win)) ||
+        al_truthy(&(ok_acr_lin)) ||
+        al_truthy(&(ok_acr_a64))) {
+        concat("dbg-parity self-test: valid -g target rejected: ", (if al_truthy(&(ok_mac)) {
+            ok_mac
+        } else {
+            if al_truthy(&(ok_ios)) {
+                ok_ios
+            } else {
+                if al_truthy(&(ok_sim)) {
+                    ok_sim
+                } else {
+                    if al_truthy(&(ok_win)) {
+                        ok_win
+                    } else {
+                        (if al_truthy(&(ok_acr_lin)) { ok_acr_lin } else { ok_acr_a64 })
+                    }
+                }
+            }
+        }).to_string())
+    } else if bad_map.is_none() {
+        "dbg-parity self-test: --debug-prefix-map without -g was not rejected"
+    } else if (bad_acr_mac.is_none() || bad_acr_ios.is_none() || bad_acr_win.is_none()) {
+        "dbg-parity self-test: non-Linux --acr/--acr-coop was not rejected"
+    } else if (!(dflags == vec![
+        "--debug-comp-dir",
+        "/wd",
+        "--debug-src",
+        "/wd/main.aln",
+        "--debug-src",
+        "/wd/lib.aln",
+        "--debug-map",
+        "/a=/b",
+        "--debug-map",
+        "/c=/d"
+    ])) {
+        concat("dbg-parity self-test: unexpected obj CLI debug flags: ", dflags.to_string())
+    } else if (!(elf_same == elf0)) {
+        "dbg-parity self-test: --bss-size 180224 mutated ELF bytes"
+    } else if (elf_big.is_none() ||
+        (!(elf_big.len() == elf0.len())) ||
+        (!(xal_elf_u64le(elf_big, 160) == 528384)) ||
+        (!(xal_elf_u64le(elf_big, 288) == 524288)) ||
+        (!((&elf_big[0..160] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&elf0[0..160] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) ||
+        (!((&elf_big[168..288] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&elf0[168..288] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) ||
+        (!((&elf_big[296..elf_big.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&elf0[296..elf0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
+        "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch"
+    } else if ((!elf_nobss.is_none()) ||
+        (!elf_cls32.is_none()) ||
+        (!elf_be.is_none()) ||
+        (!elf_drift.is_none())) {
+        "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
+    } else {
+        None
+    }
 }
 

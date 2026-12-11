@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 205 fns, 0 structs | 68 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 
 #include <any>
@@ -655,6 +655,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_sig_override_sigs(XalStrlist names, XalVecmap smap, XalStrset ovr, XalStrset sovr, XalIntmap gmap, XalIntmap umap, XalIntmap cmap);
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_build_ext_target_manifest(std::string target, std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
 [[nodiscard]] bool xal_dbg_mode_p(std::string tc_mode);
+[[nodiscard]] std::string xal_dbg_cwd();
+[[nodiscard]] XalStrlist xal_dbg_abs_paths(std::string cwd, XalStrlist ps, XalStrlist acc);
 [[nodiscard]] AlVal xal_build_linux_dbg_manifest(std::string target, std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
 
 /// Fold an ASCII uppercase byte to lowercase during fast defmacro prescanning.
@@ -4266,12 +4268,6 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)");
   } else if ((bss_size < int64_t{0}) || (bss_size > int64_t{268435456})) {
     return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)");
-  } else if (xal_dbg_mode_p(tc_mode) &&
-    (!(al_equal(target, "x86_64-linux") || al_equal(target, "aarch64-linux")))) {
-    return xal_fail_staged(
-      stage_info,
-      al_cat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target)
-    );
   } else if (al_equal(target, "aarch64-apple-darwin")) {
     return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0);
   } else if (al_equal(target, "aarch64-apple-ios") ||
@@ -5047,18 +5043,6 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
-// local
-[[nodiscard]] int64_t xal_coff_u16le(std::string bs, int64_t off) {
-  return (al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}));
-}
-
-/// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
-// local
-[[nodiscard]] int64_t xal_coff_u32le(std::string bs, int64_t off) {
-  return ((al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8})) | (al_shl(al_at(bs, al_fx_add(off, int64_t{2})), int64_t{16}) | al_shl(al_at(bs, al_fx_add(off, int64_t{3})), int64_t{24})));
-}
-
 /// Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 // local
 [[nodiscard]] std::string xal_coff_u32be(int64_t v) {
@@ -5079,9 +5063,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   if (n < int64_t{20}) {
     return false;
   } else {
-    const auto mach = xal_coff_u16le(bs, int64_t{0});
-    const auto sym_off = xal_coff_u32le(bs, int64_t{8});
-    const auto nsyms = xal_coff_u32le(bs, int64_t{12});
+    const auto mach = xal_elf_u16le(bs, int64_t{0});
+    const auto sym_off = xal_u32_le(bs, int64_t{8});
+    const auto nsyms = xal_u32_le(bs, int64_t{12});
     return ((mach == int64_t{34404}) &&
       ((sym_off == int64_t{0}) ||
         ((sym_off >= int64_t{20}) && (al_fx_add(sym_off, al_fx_mul(nsyms, int64_t{18})) <= n))));
@@ -5101,8 +5085,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 /// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
 // local
 [[nodiscard]] std::string xal_coff_sym_name(std::string bs, int64_t pos, int64_t strtab_off, int64_t n) {
-  if (xal_coff_u32le(bs, pos) == int64_t{0}) {
-    const auto soff = al_fx_add(strtab_off, xal_coff_u32le(bs, al_fx_add(pos, int64_t{4})));
+  if (xal_u32_le(bs, pos) == int64_t{0}) {
+    const auto soff = al_fx_add(strtab_off, xal_u32_le(bs, al_fx_add(pos, int64_t{4})));
     if ((soff < strtab_off) || (soff >= n)) {
       return "";
     } else {
@@ -5120,7 +5104,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     return al_reverse(acc);
   } else {
     const auto pos = al_fx_add(sym_off, al_fx_mul(idx, int64_t{18}));
-    const auto sec = xal_coff_u16le(bs, al_fx_add(pos, int64_t{12}));
+    const auto sec = xal_elf_u16le(bs, al_fx_add(pos, int64_t{12}));
     const auto sclass = al_at(bs, al_fx_add(pos, int64_t{16}));
     const auto naux = al_at(bs, al_fx_add(pos, int64_t{17}));
     const auto next_idx = al_fx_add(idx, al_fx_add(int64_t{1}, naux));
@@ -5187,8 +5171,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 // local
 [[nodiscard]] std::string xal_coff_lib_pack(std::string member_name, std::string obj_bytes) {
   const auto n = al_len(obj_bytes);
-  const auto sym_off = xal_coff_u32le(obj_bytes, int64_t{8});
-  const auto nsyms = xal_coff_u32le(obj_bytes, int64_t{12});
+  const auto sym_off = xal_u32_le(obj_bytes, int64_t{8});
+  const auto nsyms = xal_u32_le(obj_bytes, int64_t{12});
   const auto strtab_off = al_fx_add(sym_off, al_fx_mul(nsyms, int64_t{18}));
   const auto syms = al_if(((sym_off > int64_t{0}) && (nsyms > int64_t{0})), [&]() { return xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, int64_t{0}, nullptr); }, [&]() { return nullptr; });
   const auto cnt = xal_list_len(syms);
@@ -5211,7 +5195,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
 // local
-[[nodiscard]] XalStrlist xal_ext_obj_argv(std::string comp_bin, std::string target, std::string tc_mode, std::string in_flag, std::string in_val, std::string out_obj) {
+[[nodiscard]] XalStrlist xal_ext_obj_argv(std::string comp_bin, std::string target, std::string tc_mode, std::string in_flag, std::string in_val, std::string out_obj, std::string cwd, XalStrlist dbg_srcs) {
   const auto is_ios = (al_equal(target, "aarch64-apple-ios") || al_equal(target, "aarch64-apple-ios-sim"));
   const auto b0 = al_append(al_list(comp_bin, "--call", "xa-compile-air-obj-cli", "--", "--target", target), al_if(al_truthy(is_ios), [&]() { return al_list("--lib", "--out-obj", out_obj); }, [&]() { return al_list("--out-obj", out_obj); }));
   const auto b1 = al_if(xal_o2_mode_p(tc_mode), [&]() { return al_append(b0, al_list("-O2")); }, [&]() { return al_append(b0, al_list("-O1")); });
@@ -5230,7 +5214,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   const auto dp = al_if(al_truthy(is_ios), [&]() { return xal_a64_dp_dd_flag(tc_mode); }, [&]() { return nullptr; });
   const auto b5 = al_if(al_truthy(lse), [&]() { return al_append(b4, al_list(lse)); }, [&]() { return b4; });
   const auto b6 = al_if(al_truthy(dp), [&]() { return al_append(b5, al_list(dp)); }, [&]() { return b5; });
-  return al_append(b6, al_list(in_flag, in_val));
+  const auto dflags = xal_dbg_obj_cli_flags(tc_mode, cwd, dbg_srcs);
+  const auto b7 = al_if(al_truthy(dflags), [&]() { return al_append(b6, dflags); }, [&]() { return b6; });
+  return al_append(b7, al_list(in_flag, in_val));
 }
 
 /// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
@@ -5240,7 +5226,21 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_ext_ensure_obj(std::string target, std::vector<int64_t> topo_idxs, std::vector<AlVal> fvec, XalStrlist ord_hashes, AlVal src_map, std::vector<AlVal> compiler, std::string tc_mode, std::string cache_dir) {
   const auto is_win = al_equal(target, "x86_64-pc-windows-msvc");
   const auto comp_key = al_at_c<1>(compiler);
-  const auto okey = xal_hash16_multi(al_cons("ext-obj-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, ord_hashes)))));
+  const auto dbg_p = xal_dbg_mode_p(tc_mode);
+  const auto cwd = al_if(al_truthy(dbg_p), [&]() { return xal_dbg_cwd(); }, [&]() { return ""; });
+  const auto abs_paths = [&]() -> AlVal {
+    if (al_truthy(dbg_p)) {
+      return xal_dbg_abs_paths(
+        cwd,
+        xal_macho_idx_field(topo_idxs, fvec, int64_t{1}, nullptr),
+        nullptr
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto dbg_srcs = al_if(al_truthy(dbg_p), [&]() { return al_reverse(abs_paths); }, [&]() { return nullptr; });
+  const auto okey = al_if(al_truthy(dbg_p), [&]() { return xal_hash16_multi(al_cons("ext-obj-dbg-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, al_cons(cwd, al_append(abs_paths, ord_hashes))))))); }, [&]() { return xal_hash16_multi(al_cons("ext-obj-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, ord_hashes))))); });
   const auto pfx = (al_truthy(is_win) ? "coff_" : "ios_");
   const auto ext = (al_truthy(is_win) ? ".obj" : ".o");
   const auto dom = (al_truthy(is_win) ? "COFF-OBJ-V1\n" : "IOS-OBJ-V1\n");
@@ -5308,7 +5308,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
             tc_mode,
             (al_truthy(tmp_man) ? al_str("--aln-manifest") : al_str("--file")),
             al_or(tmp_man, [&]() -> AlVal { return al_head(staged_paths); }),
-            tmp_obj
+            tmp_obj,
+            cwd,
+            dbg_srcs
           );
           const auto ex = al_sys_exec(argv, "");
           if (al_truthy(tmp_man)) {
@@ -5366,7 +5368,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 // local
-[[nodiscard]] std::string xal_ext_link_plan_json(std::string target, std::string out_path, std::string obj_path, int64_t parse_hits, int64_t parse_misses, bool obj_hit) {
+[[nodiscard]] std::string xal_ext_link_plan_json(std::string target, std::string out_path, std::string obj_path, int64_t parse_hits, int64_t parse_misses, bool obj_hit, bool dbg_p) {
   const auto cmd = [&]() -> AlVal {
     if (al_equal(target, "aarch64-apple-ios")) {
       return al_list(
@@ -5385,6 +5387,18 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         "-mios-simulator-version-min=17.0",
         "-Wl,-dead_strip",
         out_path
+      );
+    } else if (dbg_p) {
+      return al_list(
+        "lld-link",
+        "/nologo",
+        "/debug:dwarf",
+        "/subsystem:console",
+        out_path,
+        "kernel32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "libcmt.lib"
       );
     } else {
       return al_list(
@@ -5421,6 +5435,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     ",\n",
     "  \"obj_hit\": ",
     (obj_hit ? "true" : "false"),
+    ",\n",
+    "  \"debug\": ",
+    (dbg_p ? "true" : "false"),
     "\n",
     "}\n"
   ));
@@ -5514,7 +5531,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
               obj_path,
               parse_hits,
               parse_misses,
-              al_truthy(obj_hit)
+              al_truthy(obj_hit),
+              xal_dbg_mode_p(tc_mode)
             );
             const auto link_err = xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info);
             if (al_truthy(link_err)) {
@@ -5808,51 +5826,10 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
-// local
-[[nodiscard]] int64_t xal_dbg_rd_u64_le(std::string bs, int64_t off) {
-  return (al_at(bs, off) | (al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{2})), int64_t{16}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{3})), int64_t{24}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{4})), int64_t{32}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{5})), int64_t{40}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{6})), int64_t{48}) | al_shl(al_at(bs, al_fx_add(off, int64_t{7})), int64_t{56}))))))));
-}
-
-/// Encode a 64-bit integer as 8 little-endian bytes.
-// local
-[[nodiscard]] std::string xal_dbg_wr_u64_le(int64_t v) {
-  return al_bytes_concat(al_list(
-    al_bytes_byte((v & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{8}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{16}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{24}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{32}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{40}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{48}) & int64_t{255})),
-    al_bytes_byte((al_shr(v, int64_t{56}) & int64_t{255}))
-  ));
-}
-
-/// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+/// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
 // local
 [[nodiscard]] std::optional<std::string> xal_dbg_patch_bss_size(std::string bs, int64_t bss_size) {
-  if (bss_size == int64_t{180224}) {
-    return bs;
-  } else if ((al_len(bs) < int64_t{176}) ||
-    (!(al_at(bs, int64_t{120}) == int64_t{1})) ||
-    (!(al_at(bs, int64_t{121}) == int64_t{0})) ||
-    (!(al_at(bs, int64_t{122}) == int64_t{0})) ||
-    (!(al_at(bs, int64_t{123}) == int64_t{0})) ||
-    (!(al_at(bs, int64_t{124}) == int64_t{6})) ||
-    (!(al_at(bs, int64_t{125}) == int64_t{0})) ||
-    (!(al_at(bs, int64_t{126}) == int64_t{0})) ||
-    (!(al_at(bs, int64_t{127}) == int64_t{0}))) {
-    return std::nullopt;
-  } else {
-    const auto old_memsz = xal_dbg_rd_u64_le(bs, int64_t{160});
-    const auto new_memsz = al_fx_add(old_memsz, al_fx_sub(bss_size, int64_t{180224}));
-    return al_bytes_concat(al_list(
-      al_sub(bs, int64_t{0}, int64_t{160}),
-      xal_dbg_wr_u64_le(new_memsz),
-      al_sub(bs, int64_t{168}, al_len(bs))
-    ));
-  }
+  return xal_dbg_patch_elf_bss_size(bs, bss_size);
 }
 
 /// Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
@@ -5860,14 +5837,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 // effects: (!io !fs !exec !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_dbg_ensure_elf(std::string target, XalStrlist abs_paths, XalStrlist ord_hashes, std::vector<AlVal> compiler, std::string tc_mode, int64_t bss_size, std::string cache_dir, std::string cwd) {
   const auto comp_key = al_at_c<1>(compiler);
-  const auto dkey = xal_hash16_multi(al_cons("elf-dbg-v1", al_cons(comp_key, al_cons(target, al_cons(tc_mode, al_cons(al_str(bss_size), al_cons(cwd, al_append(abs_paths, ord_hashes))))))));
+  const auto dkey = xal_hash16_multi(al_cons("elf-dbg-v2", al_cons(comp_key, al_cons(target, al_cons(tc_mode, al_cons(al_str(bss_size), al_cons(cwd, al_append(abs_paths, ord_hashes))))))));
   const auto elf_path = xal_path_join(cache_dir, al_cat("elfdbg_", dkey, ".elf"));
   const auto sha_path = xal_path_join(cache_dir, al_cat("elfdbg_", dkey, ".sha256"));
   const auto c_elf = xal_read_input(elf_path);
   const auto c_sha = xal_read_input(sha_path);
   const auto hit_p = (xal_dbg_elf_valid_p(c_elf) &&
     al_is_str(c_sha) &&
-    al_equal(xal_sha256_hex(al_cat("ELF-DBG-V1\n", dkey, "\n", c_elf)), c_sha));
+    al_equal(xal_sha256_hex(al_cat("ELF-DBG-V2\n", dkey, "\n", c_elf)), c_sha));
   if (al_truthy(hit_p)) {
     return std::make_tuple(c_elf, true, nullptr);
   } else {
@@ -5929,7 +5906,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
               (void)(al_try([=]() -> AlVal {
                 return al_sys_unlink(tmp_elf);
               }));
-              return std::make_tuple(nullptr, nullptr, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64");
+              return std::make_tuple(nullptr, nullptr, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64");
             } else {
               const auto wrote_p = al_or(
                 (bss_size == int64_t{180224}),
@@ -5937,7 +5914,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
                   return bytes_write_file(bs, tmp_elf, int64_t{384});
                 }
               );
-              const auto dig = xal_sha256_hex(al_cat("ELF-DBG-V1\n", dkey, "\n", bs));
+              const auto dig = xal_sha256_hex(al_cat("ELF-DBG-V2\n", dkey, "\n", bs));
               const auto ch_ok = al_and(
                 wrote_p,
                 [&]() -> AlVal {
