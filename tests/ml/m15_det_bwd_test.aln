@@ -1,0 +1,726 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_det_bwd_test.aln -- Bitwise-deterministic BF16 training backward under SET_DETERMINISTIC
+;;;
+;;; SET_DETERMINISTIC 1 routes the two backward reductions that used floating-point atomics onto fixed-order kernels:
+;;; XFORM_EMBED_BWD (token and position embedding scatter) and the FlashAttention training backward dQ (plus the
+;;; grouped-query dK / dV). Sections, on one CUDA device (select it with CUDA_VISIBLE_DEVICES):
+;;;   1. XFORM_EMBED_BWD: deterministic vs atomic (f32 and bf16 dout, accum 0 and 1, out-of-range ids skipped),
+;;;      two deterministic runs bit-identical, untouched rows bit-identical to the initial table, and the bf16
+;;;      case exactly equal to an FP64 host reference (sums of bf16 values are exact in f32 at these sizes).
+;;;   2. FLASH_ATTN_TRAIN_BWD (BF16, D 64 / 128, causal and full, BHSD and BSHD, grouped-query, accum, odd lengths,
+;;;      Sq != Sk) and FLASH_ATTN_IEEE_BWD (FP32; the verb has no accum mode): deterministic vs atomic within
+;;;      tolerance, two deterministic runs bit-identical, the deterministic error against an FP64 host reference no
+;;;      worse than the atomic kernel's (+ slack), and the INFO launch counters prove which path ran.
+;;;   3. Training: a BF16 GPT decoder (V=256, D=256, L=4, H=4, S=128, AdamW, clip 1.0) runs 50 steps twice in fresh
+;;;      alien-ml-rt processes under SET_DETERMINISTIC 1: loss and grad norm of every step and the final master
+;;;      weight SHA-256 are bit-identical; a step-25 checkpoint reloaded in a third fresh process replays steps
+;;;      26..50 bit-identically too. Two SET_DETERMINISTIC 0 runs are reported for contrast (not asserted).
+;;;   active_handles == 0 at every teardown.
+;;;
+;;; Modes (run from the repo root):
+;;;   build/alien-run --lib-dir lib tests/ml/m15_det_bwd_test.aln
+;;;       Runs every section on CUDA device 0, or prints [SKIP-SUITE] and exits 0 without a CUDA device.
+;;;   <bin> --call xa-cli-main -- [--rt PATH] [--quick] [--bench]
+;;;       --quick: sections 1 and 2 only (for compute-sanitizer wrappers passed through --rt);
+;;;       --bench: timings of FLASH_ATTN_TRAIN_BWD and XFORM_EMBED_BWD with SET_DETERMINISTIC 0 and 1.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_optim :as co)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.elastic_ft_8gpu :as eft)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) result or raises with context.
+(def- must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Raises an assertion failure naming label unless ok-p holds.
+(def- check! ((label str) (ok-p bool)) -> bool
+  (if ok-p t (error (cat "ASSERTION FAILED: " label))))
+
+;; Asserts ok-p and prints a progress line on stderr.
+(def- pass! ((label str) (ok-p bool)) -> bool !io
+  (check! label ok-p)
+  (print-err (cat "  [PASS] " label))
+  t)
+
+;; Value following flag in args, or dflt.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-get (cdr args) flag dflt))))
+
+;; True when flag occurs in args.
+(def- cli-has ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+;; Absolute value of an f64.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two f64 values.
+(def- f64max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; a <= b (false when either is NaN).
+(def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Monotonic wall clock in milliseconds.
+(def- now-ms () -> f64 !io (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Rounds an f64 value through IEEE-754 RNE bfloat16 precision.
+(def- bf16-val ((x f64)) -> f64 (bc/bits-to-bf16 (bc/bf16-to-bits x)))
+
+;; Deterministic pseudo-random integer in [0, m) from (i, seed) (splitmix-style 30-bit mixing).
+(def- hash-mod ((i i64) (seed i64) (m i64)) -> i64
+  (let* ((h0 (fxand (fx+ (fx* (fx+ i 1) 2654435761) (fx* seed 40503)) 1073741823))
+         (h1 (fxand (fx* (fxxor h0 (fxshr h0 15)) 2246822519) 1073741823))
+         (h2 (fxxor h1 (fxshr h1 13))))
+    (fxmod h2 m)))
+
+;; Fills v[i] for i in [i, n) with values in [-scale, scale] (bf16-rounded when bf).
+(def- gen-loop ((v !f64-vec) (i i64) (n i64) (seed i64) (scale f64) (bf bool)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((u (f64- (f64/ (f64 (hash-mod i seed 2001)) 1000.0) 1.0))
+           (x (f64* u scale))
+           ((v1 !f64-vec) (put v i (if bf (bf16-val x) x))))
+      (gen-loop v1 (fx+ i 1) n seed scale bf))))
+
+;; Deterministic test tensor of n values (bf16-representable when bf).
+(def- gen ((n i64) (seed i64) (scale f64) (bf bool)) -> f64-vec
+  (gen-loop (f64-vec-make n 0.0) 0 n seed scale bf))
+
+;; Copies an f64-vec into an f32-vec.
+(def- f32v-loop ((src f64-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst (f32v-loop src (put dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+;; f32-vec copy of an f64-vec (for uploads).
+(def- f32v-of ((src f64-vec)) -> f32-vec
+  (f32v-loop src (f32-vec-make (f64-vec-len src) 0.0) 0 (f64-vec-len src)))
+
+;; ---------------------------------------------------------------------------
+;; Runtime RPC helpers
+;; ---------------------------------------------------------------------------
+
+;; Runs one verb with string tokens; returns the payload or raises.
+(def- verb! ((sess rt/RtSession) (verb str) (args (list str))) -> any (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 1 " (string-join (cons verb args) " ")))))
+    (if (eq (car r) 'err)
+      (error (cat verb " failed: " (str (cdr r))))
+      (let ((resp (str (cdr r))))
+        (if (s/starts-with resp "OK 1")
+          (s/trim (sub resp 4 (len resp)))
+          (error (cat verb " failed: " resp)))))))
+
+;; Decimal renderings of integer handles and shape values, in order.
+(def- strs ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+;; Allocates an uninitialized device slot of numel elements.
+(def- alloc! ((sess rt/RtSession) (dt str) (numel i64)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (verb! sess "ALLOC" (list dt (str numel))))))
+    (if (null v) (error "ALLOC returned no handle") v)))
+
+;; Frees every handle of hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (must (rt/rt-free sess (car hs)) "free") (free-all! sess (cdr hs)))))
+
+;; Uploads values as f32 (bf nil) or bf16 (bf t); returns the handle.
+(def- up! ((sess rt/RtSession) (xs f64-vec) (bf bool)) -> i64 (!io !fs !net !try)
+  (let* ((r (if bf (rt/rt-upload-bf16 sess (f32v-of xs)) (rt/rt-upload-f32 sess (f32v-of xs))))
+         (v (s/parse-int-strict (str (must r "upload")))))
+    (if (null v) (error "upload: no handle") v)))
+
+;; Uploads an i64 index list; returns the handle.
+(def- up-ids! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (let ((v (s/parse-int-strict (str (must (rt/rt-upload-bytes sess "i64" (length xs) (pt/pt-i64-bytes xs)) "up ids")))))
+    (if (null v) (error "upload ids: no handle") v)))
+
+;; Downloads an f32 slot.
+(def- dl! ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (must (rt/rt-download-f32 sess h) "download f32"))
+
+;; Sets SET_DETERMINISTIC on the session.
+(def- set-det! ((sess rt/RtSession) (on bool)) -> bool (!io !net !try)
+  (must (rt/rt-set-deterministic sess on) "set deterministic")
+  t)
+
+;; Runtime INFO value of key as an integer (-1 when absent).
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((info (must (rt/rt-info sess) "info")) (v (s/parse-int-strict (map-get-or info key "-1"))))
+    (if (null v) -1 v)))
+
+;; Asserts zero live handles on a session and stops it; returns active_handles.
+(def- close! ((sess rt/RtSession) (ctx str)) -> i64 (!io !net !exec !try)
+  (let ((ah (info-int sess "active_handles")))
+    (rt/rt-stop sess)
+    (check! (cat ctx ": active_handles == 0 (got " (str ah) ")") (fx= ah 0))
+    ah))
+
+;; ---------------------------------------------------------------------------
+;; Vector comparisons
+;; ---------------------------------------------------------------------------
+
+;; Number of lanes whose f32 bit patterns differ.
+(def- bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bit-diffs a b (fx+ i 1) n
+               (if (fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i))) acc (fx+ acc 1)))))
+
+;; True when two f32-vecs have equal length and identical bits.
+(def- bits-eq ((a f32-vec) (b f32-vec)) -> bool
+  (and (fx= (f32-vec-len a) (f32-vec-len b)) (fx= (bit-diffs a b 0 (f32-vec-len a) 0) 0)))
+
+;; Max |a - b| over two f32-vecs (NaN anywhere gives +inf).
+(def- maxdiff ((a f32-vec) (b f32-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n)
+    m
+    (let* ((d (f64abs (f64- (f32-vec-ref a i) (f32-vec-ref b i)))) (nm (cond ((f64le d m) m) ((f64= d d) d) (t 1e308))))
+      (maxdiff a b (fx+ i 1) n nm))))
+
+;; Max |a - r| of an f32-vec against an f64 reference.
+(def- maxdiff-ref ((a f32-vec) (r f64-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n)
+    m
+    (let* ((d (f64abs (f64- (f32-vec-ref a i) (f64-vec-ref r i)))) (nm (cond ((f64le d m) m) ((f64= d d) d) (t 1e308))))
+      (maxdiff-ref a r (fx+ i 1) n nm))))
+
+;; Max |r| of an f64 vector.
+(def- maxabs ((r f64-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n) m (maxabs r (fx+ i 1) n (f64max m (f64abs (f64-vec-ref r i))))))
+
+;; Number of lanes whose f32 value differs from the f64 reference rounded to f32 (exactness check).
+(def- ref-misses ((a f32-vec) (r f64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (ref-misses a r (fx+ i 1) n
+                (if (fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f64-vec-ref r i))) acc (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: XFORM_EMBED_BWD
+;; ---------------------------------------------------------------------------
+
+;; Token ids of n rows: mostly in [0, v), with every 97th id -1 and every 89th id v (out of range: skipped).
+(def- embed-ids ((n i64) (v i64) (seed i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (embed-ids n v seed (fx+ i 1)
+               (cons (cond ((fx= (fxmod i 97) 50) -1) ((fx= (fxmod i 89) 40) v) (t (hash-mod i seed v))) acc))))
+
+;; FP64 reference of dtable = init + scatter(dout by ids) for the in-range ids.
+(def- embed-ref ((init f64-vec) (dout f64-vec) (ids (list i64)) (n i64) (d i64) (v i64)) -> f64-vec
+  (embed-ref-rows (f64-copy init) dout ids 0 d v))
+
+;; Fresh mutable copy of an f64-vec.
+(def- f64-copy ((src f64-vec)) -> !f64-vec
+  (f64-copy-loop src (f64-vec-make (f64-vec-len src) 0.0) 0 (f64-vec-len src)))
+
+;; Copies src[i..n) into dst.
+(def- f64-copy-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (f64-copy-loop src (put dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Adds dout row r into row ids[r] of acc for every remaining row.
+(def- embed-ref-rows ((acc !f64-vec) (dout f64-vec) (ids (list i64)) (r i64) (d i64) (v i64)) -> f64-vec
+  (if (null ids)
+    acc
+    (let ((tok (car ids)))
+      (embed-ref-rows (if (and (fx>= tok 0) (fx< tok v)) (embed-ref-add acc dout (fx* tok d) (fx* r d) 0 d) acc)
+                      dout (cdr ids) (fx+ r 1) d v))))
+
+;; acc[dst + j] += dout[src + j] for j in [j, d).
+(def- embed-ref-add ((acc !f64-vec) (dout f64-vec) (dst i64) (src i64) (j i64) (d i64)) -> !f64-vec
+  (if (fx>= j d)
+    acc
+    (embed-ref-add (put acc (fx+ dst j) (f64+ (f64-vec-ref acc (fx+ dst j)) (f64-vec-ref dout (fx+ src j))))
+                   dout dst src (fx+ j 1) d)))
+
+;; Number of lanes in rows never hit by ids whose bits differ from init.
+(def- untouched-misses ((a f32-vec) (init f64-vec) (hit (list i64)) (r i64) (v i64) (d i64) (acc i64)) -> i64
+  (if (fx>= r v)
+    acc
+    (untouched-misses a init hit (fx+ r 1) v d
+                      (if (member r hit) acc (fx+ acc (row-misses a init (fx* r d) 0 d 0))))))
+
+;; Bit mismatches of one row against init.
+(def- row-misses ((a f32-vec) (init f64-vec) (base i64) (j i64) (d i64) (acc i64)) -> i64
+  (if (fx>= j d)
+    acc
+    (row-misses a init base (fx+ j 1) d
+                (if (fx= (bc/f32-to-bits (f32-vec-ref a (fx+ base j))) (bc/f32-to-bits (f64-vec-ref init (fx+ base j))))
+                  acc (fx+ acc 1)))))
+
+;; Runs XFORM_EMBED_BWD into a fresh copy of init with SET_DETERMINISTIC det; returns the downloaded table.
+(def- embed-run! ((sess rt/RtSession) (det bool) (hd i64) (hi i64) (init f64-vec) (n i64) (d i64) (s-len i64)
+                  (v i64) (accum bool)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let ((ht (up! sess init nil)))
+    (set-det! sess det)
+    (verb! sess "XFORM_EMBED_BWD" (list (str hd) (str hi) (str ht) (str n) (str d) (str s-len) (str s-len)
+                                       (if accum "1" "0") (str v)))
+    (let ((out (dl! sess ht))) (free-all! sess (list ht)) out)))
+
+;; One embedding case: deterministic twice, atomic once, FP64 reference; returns the det-vs-atomic max diff.
+(def- embed-case! ((sess rt/RtSession) (n i64) (d i64) (s-len i64) (v i64) (bf bool) (accum bool) (seed i64))
+  -> f64 (!io !fs !fs-ro !net !try)
+  (let* ((dout (gen (fx* n d) seed 1.0 bf))
+         (ids (embed-ids n v seed 0 nil))
+         (init (if accum (gen (fx* v d) (fx+ seed 7) 0.5 nil) (f64-vec-make (fx* v d) 0.0)))
+         (hd (up! sess dout bf)) (hi (up-ids! sess ids))
+         (c0 (info-int sess "xform_det_embed_launches"))
+         (a0 (embed-run! sess nil hd hi init n d s-len v accum))
+         (c1 (info-int sess "xform_det_embed_launches"))
+         (a1 (embed-run! sess t hd hi init n d s-len v accum))
+         (a2 (embed-run! sess t hd hi init n d s-len v accum))
+         (c2 (info-int sess "xform_det_embed_launches"))
+         (ref (embed-ref init dout ids n d v))
+         (nv (fx* v d))
+         (md (maxdiff a1 a0 0 nv 0.0)) (mr (maxdiff-ref a1 ref 0 nv 0.0)) (mx (maxabs ref 0 nv 0.0))
+         (label (cat "XFORM_EMBED_BWD N=" (str n) " D=" (str d) " V=" (str v) (if bf " bf16" " f32")
+                     (if accum " accum" ""))))
+    (free-all! sess (list hd hi))
+    (check! (cat label ": the atomic run launched no deterministic kernel, each deterministic run one (INFO "
+                 (str c0) " -> " (str c1) " -> " (str c2) ")")
+            (and (fx>= c0 0) (fx= c1 c0) (fx= c2 (fx+ c1 2))))
+    (check! (cat label ": two deterministic runs bit-identical") (bits-eq a1 a2))
+    (check! (cat label ": deterministic vs atomic max |diff| " (str md) " <= 1e-5 (1 + max |ref|)")
+            (f64le md (f64* 0.00001 (f64+ 1.0 mx))))
+    (check! (cat label ": deterministic vs FP64 max |diff| " (str mr) " <= 1e-5 (1 + max |ref|)")
+            (f64le mr (f64* 0.00001 (f64+ 1.0 mx))))
+    (check! (cat label ": rows without a valid id stay bit-identical to the initial table")
+            (fx= (untouched-misses a1 init ids 0 v d 0) 0))
+    (if (and bf (not accum))
+      (check! (cat label ": exactly equal to the FP64 reference") (fx= (ref-misses a1 ref 0 nv 0) 0))
+      nil)
+    (pass! (cat label ": deterministic, matches atomic (max |diff| " (str md) ") and FP64 (" (str mr) ")") t)
+    md))
+
+;; Section 1 driver.
+(def- embed-section! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (embed-case! sess 1024 768 256 256 t nil 11)
+  (embed-case! sess 1024 768 256 256 nil nil 12)
+  (embed-case! sess 1024 768 256 256 t t 13)
+  (embed-case! sess 2048 320 512 5000 nil t 14)
+  (embed-case! sess 512 96 128 40 t nil 15)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 2: FlashAttention training backward
+;; ---------------------------------------------------------------------------
+
+;; One attention problem: batch, query heads, KV heads, query and key lengths, head dim, causal (Sq = Sk), BSHD.
+(struct FaP (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (causal bool) (bshd bool))
+
+;; Elements of the query-side and key-side tensors, and query rows.
+(def- fa-nq ((p FaP)) -> i64 (fx* (fx* (fx* (fap-b p) (fap-hq p)) (fap-sq p)) (fap-d p)))
+(def- fa-nkv ((p FaP)) -> i64 (fx* (fx* (fx* (fap-b p) (fap-hkv p)) (fap-sk p)) (fap-d p)))
+(def- fa-rows ((p FaP)) -> i64 (fx* (fx* (fap-b p) (fap-hq p)) (fap-sq p)))
+
+;; Softmax scale 1 / sqrt(D).
+(def- fa-scale ((p FaP)) -> f64 (mp/rsqrt (f64 (fap-d p))))
+
+;; First element of row s of head h (h of hn heads, sequence length sl) in the problem layout.
+(def- fa-row ((p FaP) (b i64) (h i64) (hn i64) (sl i64) (s i64)) -> i64
+  (if (fap-bshd p)
+    (fx* (fx+ (fx* (fx+ (fx* b sl) s) hn) h) (fap-d p))
+    (fx* (fx+ (fx* (fx+ (fx* b hn) h) sl) s) (fap-d p))))
+
+;; Shape tail of the FlashAttention verbs.
+(def- fa-shape ((p FaP)) -> (list str)
+  (list (str (fap-b p)) (str (fap-hq p)) (str (fap-hkv p)) (str (fap-sq p)) (str (fap-sk p)) (str (fap-d p))
+        (str (fa-scale p)) (if (fap-causal p) "1" "0")))
+
+;; Short label of a problem.
+(def- fa-label ((p FaP)) -> str
+  (cat "B" (str (fap-b p)) " Hq" (str (fap-hq p)) " Hkv" (str (fap-hkv p)) " Sq" (str (fap-sq p)) " Sk" (str (fap-sk p)) " D"
+       (str (fap-d p))
+       (if (fap-causal p) " causal" " full") (if (fap-bshd p) " BSHD" " BHSD")))
+
+;; Dot product of n lanes of x at xb and y at yb.
+(def- dot ((x f64-vec) (xb i64) (y f64-vec) (yb i64) (j i64) (n i64) (acc f64)) -> f64
+  (if (fx>= j n) acc (dot x xb y yb (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref x (fx+ xb j)) (f64-vec-ref y (fx+ yb j)))))))
+
+;; Inputs of the FP64 reference: problem, q, k, v, dO.
+(struct FaIn (p FaP) (q f64-vec) (k f64-vec) (v f64-vec) (g f64-vec))
+
+;; Scaled score of query row qb against key row kb.
+(def- fa-score ((x FaIn) (qb i64) (kb i64)) -> f64
+  (f64* (fa-scale (fain-p x)) (dot (fain-q x) qb (fain-k x) kb 0 (fap-d (fain-p x)) 0.0)))
+
+;; Row maximum of the scores of query row qb over keys [j, jn) of KV head kh (batch b).
+(def- ref-max ((x FaIn) (b i64) (kh i64) (qb i64) (j i64) (jn i64) (m f64)) -> f64
+  (if (fx>= j jn)
+    m
+    (ref-max x b kh qb (fx+ j 1) jn
+             (f64max m (fa-score x qb (fa-row (fain-p x) b kh (fap-hkv (fain-p x)) (fap-sk (fain-p x)) j))))))
+
+;; (sum exp(s - m) . sum exp(s - m) * dP) over keys [j, jn).
+(def- ref-sum ((x FaIn) (b i64) (kh i64) (qb i64) (m f64) (j i64) (jn i64) (l f64) (dn f64)) -> (pair f64 f64)
+  (if (fx>= j jn)
+    (cons l dn)
+    (let* ((kb (fa-row (fain-p x) b kh (fap-hkv (fain-p x)) (fap-sk (fain-p x)) j))
+           (e (mp/exp (f64- (fa-score x qb kb) m)))
+           (dp (dot (fain-g x) qb (fain-v x) kb 0 (fap-d (fain-p x)) 0.0)))
+      (ref-sum x b kh qb m (fx+ j 1) jn (f64+ l e) (f64+ dn (f64* e dp))))))
+
+;; acc[dq + qb + c] += sds k, acc[dk + kb + c] += sds q, acc[dv + kb + c] += p dO for c in [c, d).
+(def- ref-upd ((acc !f64-vec) (x FaIn) (qb i64) (kb i64) (dko i64) (dvo i64) (sds f64) (pp f64) (c i64) (d i64))
+  -> !f64-vec
+  (if (fx>= c d)
+    acc
+    (let* ((qi (fx+ qb c)) (ki (fx+ kb c))
+           (vq (f64+ (f64-vec-ref acc qi) (f64* sds (f64-vec-ref (fain-k x) ki))))
+           (vk (f64+ (f64-vec-ref acc (fx+ dko ki)) (f64* sds (f64-vec-ref (fain-q x) qi))))
+           (vv (f64+ (f64-vec-ref acc (fx+ dvo ki)) (f64* pp (f64-vec-ref (fain-g x) qi))))
+           ((a1 !f64-vec) (put acc qi vq))
+           ((a2 !f64-vec) (put a1 (fx+ dko ki) vk))
+           ((a3 !f64-vec) (put a2 (fx+ dvo ki) vv)))
+      (ref-upd a3 x qb kb dko dvo sds pp (fx+ c 1) d))))
+
+;; Gradient contributions of query row qb over keys [j, jn) (row statistics m, l, delta).
+(def- ref-keys ((acc !f64-vec) (x FaIn) (b i64) (kh i64) (qb i64) (m f64) (l f64) (delta f64) (j i64) (jn i64))
+  -> !f64-vec
+  (if (fx>= j jn)
+    acc
+    (let* ((p (fain-p x)) (kb (fa-row p b kh (fap-hkv p) (fap-sk p) j))
+           (pp (f64/ (mp/exp (f64- (fa-score x qb kb) m)) l))
+           (dp (dot (fain-g x) qb (fain-v x) kb 0 (fap-d p) 0.0))
+           (sds (f64* (fa-scale p) (f64* pp (f64- dp delta)))))
+      (ref-keys (ref-upd acc x qb kb (fa-nq p) (fx+ (fa-nq p) (fa-nkv p)) sds pp 0 (fap-d p))
+                x b kh qb m l delta (fx+ j 1) jn))))
+
+;; Reference gradients of query rows [i, s) of head h (batch b).
+(def- ref-rows ((acc !f64-vec) (x FaIn) (b i64) (h i64) (i i64)) -> !f64-vec
+  (let ((p (fain-p x)))
+    (if (fx>= i (fap-sq p))
+      acc
+      (let* ((kh (fx/ h (fx/ (fap-hq p) (fap-hkv p)))) (qb (fa-row p b h (fap-hq p) (fap-sq p) i))
+             (jn (if (fap-causal p) (fx+ i 1) (fap-sk p)))
+             (m (ref-max x b kh qb 0 jn -1e308))
+             (ld (ref-sum x b kh qb m 0 jn 0.0 0.0)))
+        (ref-rows (ref-keys acc x b kh qb m (car ld) (f64/ (cdr ld) (car ld)) 0 jn) x b h (fx+ i 1))))))
+
+;; Reference gradients of every (batch, head) pair from index bh on.
+(def- ref-heads ((acc !f64-vec) (x FaIn) (bh i64)) -> !f64-vec
+  (let ((p (fain-p x)))
+    (if (fx>= bh (fx* (fap-b p) (fap-hq p)))
+      acc
+      (ref-heads (ref-rows acc x (fx/ bh (fap-hq p)) (fxmod bh (fap-hq p)) 0) x (fx+ bh 1)))))
+
+;; FP64 reference [dQ | dK | dV] of a problem (dQ in the query layout, dK / dV in the key layout).
+(def- fa-ref ((x FaIn)) -> f64-vec
+  (let ((p (fain-p x)))
+    (ref-heads (f64-vec-make (fx+ (fa-nq p) (fx* 2 (fa-nkv p))) 0.0) x 0)))
+
+;; Slice [off, off + n) of an f64-vec.
+(def- f64-slice ((src f64-vec) (off i64) (n i64)) -> f64-vec
+  (f64-slice-loop src (f64-vec-make n 0.0) off 0 n))
+
+;; Copies src[off + i] into dst[i] for i in [i, n).
+(def- f64-slice-loop ((src f64-vec) (dst !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (f64-slice-loop src (put dst i (f64-vec-ref src (fx+ off i))) off (fx+ i 1) n)))
+
+;; Forward handles: (o lse norm) after FLASH_ATTN_TRAIN_FWD (bf16) or FLASH_ATTN_IEEE_FWD (f32).
+(def- fa-fwd! ((sess rt/RtSession) (p FaP) (bf bool) (ins (list i64))) -> (list i64) (!io !net !try)
+  (let* ((o (alloc! sess (if bf "bf16" "f32") (fa-nq p))) (lse (alloc! sess "f32" (fa-rows p)))
+         (nrm (alloc! sess "f32" (fx* 2 (fa-rows p)))))
+    (verb! sess (if bf "FLASH_ATTN_TRAIN_FWD" "FLASH_ATTN_IEEE_FWD")
+           (append (strs (list (nth 0 ins) (nth 1 ins) (nth 2 ins) o lse nrm))
+                   (append (fa-shape p) (if (fap-bshd p) (list "bshd") nil))))
+    (list o lse nrm)))
+
+;; One backward (twice with accum: the second call reuses delta and accumulates dQ) with SET_DETERMINISTIC det;
+;; returns the downloaded (dq dk dv).
+(def- fa-bwd! ((sess rt/RtSession) (p FaP) (bf bool) (ins (list i64)) (fw (list i64)) (det bool) (accum bool))
+  -> (list f32-vec) (!io !fs-ro !net !try)
+  (let* ((dl (alloc! sess "f32" (fa-rows p))) (dq (alloc! sess "f32" (fa-nq p)))
+         (dk (alloc! sess "f32" (fa-nkv p))) (dv (alloc! sess "f32" (fa-nkv p)))
+         (slots (strs (list (nth 0 ins) (nth 1 ins) (nth 2 ins) (nth 0 fw) (nth 3 ins) (nth 2 fw)
+                                                dl dq dk dv)))
+         (verb (if bf "FLASH_ATTN_TRAIN_BWD" "FLASH_ATTN_IEEE_BWD")))
+    (set-det! sess det)
+    (verb! sess verb (append slots (append (fa-shape p) (if (fap-bshd p) (list "bshd") nil))))
+    (if accum
+      (verb! sess verb (append slots (append (fa-shape p) (list (if (fap-bshd p) "bshd_accum" "accum")))))
+      nil)
+    (let ((out (list (dl! sess dq) (dl! sess dk) (dl! sess dv))))
+      (free-all! sess (list dl dq dk dv))
+      out)))
+
+;; Doubles every lane of an f64-vec (the accum reference: dQ of two identical backwards).
+(def- f64-twice ((src f64-vec)) -> f64-vec
+  (f64-twice-loop src (f64-vec-make (f64-vec-len src) 0.0) 0 (f64-vec-len src)))
+
+;; dst[i] = 2 src[i] for i in [i, n).
+(def- f64-twice-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (f64-twice-loop src (put dst i (f64* 2.0 (f64-vec-ref src i))) (fx+ i 1) n)))
+
+;; Tolerances (det vs atomic, relative to 1 + max |ref|) of BF16 and strict FP32 backwards.
+(def- fa-pair-tol ((bf bool)) -> f64 (if bf 0.001 0.00001))
+
+;; Checks one gradient tensor: deterministic runs bit-identical, close to the atomic kernel, and no less accurate
+;; against FP64 than the atomic kernel (+ the pair tolerance); returns (det-vs-atomic . det-vs-fp64).
+(def- fa-check! ((label str) (name str) (bf bool) (a0 f32-vec) (a1 f32-vec) (a2 f32-vec) (ref f64-vec))
+  -> (pair f64 f64) !io
+  (let* ((n (f64-vec-len ref)) (mx (maxabs ref 0 n 0.0)) (tol (f64* (fa-pair-tol bf) (f64+ 1.0 mx)))
+         (md (maxdiff a1 a0 0 n 0.0)) (ed (maxdiff-ref a1 ref 0 n 0.0)) (ea (maxdiff-ref a0 ref 0 n 0.0)))
+    (print-err (cat "    " label " " name ": max|ref| " (str mx) ", det-atomic " (str md) ", det-fp64 " (str ed)
+                    ", atomic-fp64 " (str ea)))
+    (check! (cat label " " name ": two deterministic runs bit-identical (" (str (bit-diffs a1 a2 0 n 0)) " lanes differ)")
+            (bits-eq a1 a2))
+    (check! (cat label " " name ": deterministic vs atomic " (str md) " <= " (str tol)) (f64le md tol))
+    (check! (cat label " " name ": deterministic FP64 error " (str ed) " <= atomic " (str ea) " + " (str tol))
+            (f64le ed (f64+ ea tol)))
+    (cons md ed)))
+
+;; One attention problem: atomic once, deterministic twice, FP64 reference; checks dQ, dK and dV.
+(def- fa-case! ((sess rt/RtSession) (p FaP) (bf bool) (accum bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nq (fa-nq p)) (nkv (fa-nkv p))
+         (q (gen nq seed 1.0 bf)) (k (gen nkv (fx+ seed 1) 1.0 bf)) (v (gen nkv (fx+ seed 2) 1.0 bf))
+         (g (gen nq (fx+ seed 3) 0.5 bf))
+         (ins (list (up! sess q bf) (up! sess k bf) (up! sess v bf) (up! sess g bf)))
+         (fw (fa-fwd! sess p bf ins))
+         (c0 (info-int sess "flash_det_bwd_launches"))
+         (a0 (fa-bwd! sess p bf ins fw nil accum))
+         (c1 (info-int sess "flash_det_bwd_launches"))
+         (a1 (fa-bwd! sess p bf ins fw t accum))
+         (a2 (fa-bwd! sess p bf ins fw t accum))
+         (c2 (info-int sess "flash_det_bwd_launches"))
+         (ref (fa-ref (make-fain p q k v g)))
+         (rq (f64-slice ref 0 nq))
+         (label (cat (if bf "FLASH_ATTN_TRAIN_BWD " "FLASH_ATTN_IEEE_BWD ") (fa-label p) (if accum " accum" ""))))
+    (free-all! sess (append ins fw))
+    (check! (cat label ": the atomic backward never took the deterministic path, each deterministic one did (INFO "
+                 (str c0) " -> " (str c1) " -> " (str c2) ")")
+            (and (fx>= c0 0) (fx= c1 c0) (fx= c2 (fx+ c1 (if accum 4 2)))))
+    (fa-check! label "dQ" bf (nth 0 a0) (nth 0 a1) (nth 0 a2) (if accum (f64-twice rq) rq))
+    (fa-check! label "dK" bf (nth 1 a0) (nth 1 a1) (nth 1 a2) (f64-slice ref nq nkv))
+    (fa-check! label "dV" bf (nth 2 a0) (nth 2 a1) (nth 2 a2) (f64-slice ref (fx+ nq nkv) nkv))
+    (pass! (cat label ": deterministic dQ / dK / dV bit-identical, match atomic and FP64") t)))
+
+;; Section 2 driver: D 64 / 128, causal / full, BHSD / BSHD, grouped-query, accum, strict FP32.
+(def- fa-section! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (fa-case! sess (make-fap 2 4 4 256 256 64 t nil) t nil 21)
+  (fa-case! sess (make-fap 1 4 2 192 192 128 nil nil) t nil 22)
+  (fa-case! sess (make-fap 2 4 1 160 160 64 nil t) t nil 23)
+  (fa-case! sess (make-fap 1 2 2 256 256 128 t t) t nil 24)
+  (fa-case! sess (make-fap 1 4 2 128 128 64 t nil) t t 25)
+  (fa-case! sess (make-fap 2 4 2 77 77 64 t nil) t nil 28)
+  (fa-case! sess (make-fap 1 4 2 96 200 64 nil nil) t nil 29)
+  (fa-case! sess (make-fap 1 4 2 130 70 128 nil t) t nil 30)
+  (fa-case! sess (make-fap 2 8 2 144 144 128 t t) t t 31)
+  (fa-case! sess (make-fap 1 4 2 160 160 64 t nil) nil nil 26)
+  (fa-case! sess (make-fap 2 2 2 128 128 64 nil nil) nil nil 27)
+  (fa-case! sess (make-fap 1 4 2 77 77 64 t nil) nil nil 32)
+  (fa-case! sess (make-fap 2 2 1 96 160 64 nil nil) nil nil 33)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 3: 50-step BF16 training, two fresh processes and a step-25 checkpoint replay
+;; ---------------------------------------------------------------------------
+
+;; BF16 GPT decoder over a byte vocabulary: D=256, L=4, H=4 (head dim 64), FF=1024, 256 positions.
+(def- tr-model () -> pt/PtModel (pt/make-ptmodel 'gpt 256 256 4 4 4 1024 256 10000.0 0.00001))
+
+;; Sequence length and global batch of the training section.
+(def- tr-seq () -> i64 128)
+(def- tr-batch () -> i64 8)
+
+;; BF16 AMP, FA2 (FLASH_ATTN_TRAIN_*), fused epilogues, multi-tensor AdamW (lr 1e-3, wd 0.1), clip 1.0, eager.
+(def- tr-opts () -> pt/PtOpts
+  (pt/make-ptopts 'single t (tr-batch) (tr-seq) 1 0 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 20261211))
+
+;; Token t of row r at step: a per-row arithmetic byte sequence (learnable), from a hashed start and stride.
+(def- tr-tok ((step i64) (r i64) (t i64)) -> i64
+  (let ((st (hash-mod (fx+ (fx* step 64) r) 5 256)) (dt (fx+ 1 (hash-mod (fx+ (fx* step 64) r) 6 13))))
+    (fxmod (fx+ st (fx* t dt)) 256)))
+
+;; Tokens [t, n) of row r at step offset by off (0: inputs, 1: next-token targets), appended to acc reversed.
+(def- tr-row ((step i64) (r i64) (off i64) (t i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= t n) acc (tr-row step r off (fx+ t 1) n (cons (tr-tok step r (fx+ t off)) acc))))
+
+;; Flattened [batch, seq] inputs (off 0) or targets (off 1) of step.
+(def- tr-batch-toks ((step i64) (off i64) (r i64) (acc (list i64))) -> (list i64)
+  (if (fx>= r (tr-batch))
+    (reverse acc)
+    (tr-batch-toks step off (fx+ r 1) (tr-row step r off 0 (tr-seq) acc))))
+
+;; Uploads the batch of step into the engine's ids / targets slots.
+(def- tr-upload! ((e f2/F8Engine) (step i64)) -> bool (!io !fs !net !try)
+  (let* ((sess (f2/f8engine-sess e)) (sc (get (f2/f8engine-st e) "sc"))
+         (hx (up-ids! sess (tr-batch-toks step 0 0 nil))) (hy (up-ids! sess (tr-batch-toks step 1 0 nil))))
+    (must (cg/cg-copy-into! sess hx (get sc "ids")) "copy ids")
+    (must (cg/cg-copy-into! sess hy (get sc "tgt")) "copy tgt")
+    (free-all! sess (list hx hy))))
+
+;; One training step: (loss grad-norm) read back after the step.
+(def- tr-step! ((e f2/F8Engine) (step i64)) -> (pair f64 f64) (!io !fs !fs-ro !net !try)
+  (tr-upload! e step)
+  (f2/fsdp2-step-safe! e)
+  (let ((loss (f2/fsdp2-read-loss! e)))
+    (must (rt/rt-sync (f2/f8engine-sess e)) "sync")
+    (cons loss (nth 0 (must (co/optim-state-read! (f2/f8engine-sess e) (get (f2/f8engine-st e) "state")) "optim state")))))
+
+;; Saves the full training state (weights, AdamW m / v, optimizer state) of e at step into dir.
+(def- tr-save! ((e f2/F8Engine) (dir str) (step i64)) -> bool (!io !fs !net !try)
+  (let* ((cm (eft/eft-fsdp2-save! e dir step t nil))
+         (wr (must (eft/ckpt-async-wait! (f2/f8engine-sess e) (nth 0 cm) 600000) "ckpt wait")))
+    (check! "step checkpoint written" (equal (nth 0 wr) "done"))))
+
+;; Steps [step, to] (checkpoint after save-at); returns reversed losses and grad norms.
+(def- tr-loop! ((e f2/F8Engine) (dir str) (step i64) (to i64) (save-at i64) (ls (list f64)) (gs (list f64)))
+  -> (pair (list f64) (list f64)) (!io !fs !fs-ro !net !try)
+  (if (fx> step to)
+    (cons ls gs)
+    (let ((r (tr-step! e step)))
+      (check! (cat "finite loss at step " (str step)) (f64= (f64- (car r) (car r)) 0.0))
+      (if (fx= step save-at) (tr-save! e dir step) nil)
+      (tr-loop! e dir (fx+ step 1) to save-at (cons (car r) ls) (cons (cdr r) gs)))))
+
+;; One fresh-process run of steps [from, to] (from > 1 loads the checkpoint of step from - 1 in dir) with
+;; SET_DETERMINISTIC det; returns (losses grad-norms weight-sha256 daemon-pid active-handles det-fa-launches
+;; det-embed-launches).
+(def- tr-run! ((rt-bin str) (det bool) (dir str) (from i64) (to i64) (save-at i64)) -> (list any)
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" 0) "train start"))
+         (_d (set-det! sess det))
+         (_c (must (eft/ckpt-async-init! sess 67108864) "ckpt init"))
+         (dist (f2/fsdp2-init-dist! sess 0 1 'single 0 "ar"))
+         (e (f2/fsdp2-engine-new! sess dist (tr-model) (tr-opts)))
+         (_l (if (fx> from 1) (eft/eft-fsdp2-load! e dir 1) t))
+         (r (tr-loop! e dir from to save-at nil nil))
+         (sha (s/bytes-to-hex (sha256 (string-join (f2/fsdp2-dump-params-raw! e) ""))))
+         (pid (eft/eft-rt-pid sess))
+         (nfa (info-int sess "flash_det_bwd_launches")) (nem (info-int sess "xform_det_embed_launches")))
+    (f2/fsdp2-engine-free! e)
+    (f2/fsdp2-destroy-dist! sess dist)
+    (list (reverse (car r)) (reverse (cdr r)) sha pid (close! sess "training run") nfa nem)))
+
+;; Elements of xs from index n on.
+(def- drop-n ((xs (list f64)) (n i64)) -> (list f64) (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Number of positions where two equal-length f64 lists differ (bitwise f64 equality; length mismatch counts).
+(def- list-diffs ((a (list f64)) (b (list f64)) (acc i64)) -> i64
+  (cond
+    ((and (null a) (null b)) acc)
+    ((or (null a) (null b)) (fx+ acc 1000000))
+    (t (list-diffs (cdr a) (cdr b) (if (equal (bc/f64-to-bits (car a)) (bc/f64-to-bits (car b))) acc (fx+ acc 1))))))
+
+;; Max |a - b| over two f64 lists.
+(def- list-maxdiff ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (if (or (null a) (null b)) m (list-maxdiff (cdr a) (cdr b) (f64max m (f64abs (f64- (car a) (car b)))))))
+
+;; Section 3 driver in the private temp directory dir.
+(def- train-section! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((a (tr-run! rt-bin t dir 1 50 25))
+         (b (tr-run! rt-bin t dir 1 50 0))
+         (c (tr-run! rt-bin t dir 26 50 0))
+         (la (nth 0 a)) (ga (nth 1 a)))
+    (print-err (cat "    det run A: loss step 1 " (str (car la)) " -> step 50 " (str (car (reverse la)))
+                    ", weights sha256 " (nth 2 a)))
+    (check! "training runs ran in three distinct fresh alien-ml-rt processes"
+            (and (not (equal (nth 3 a) (nth 3 b))) (not (equal (nth 3 a) (nth 3 c))) (not (equal (nth 3 b) (nth 3 c)))))
+    (check! "training: loss decreased over 50 steps" (f64< (car (reverse la)) (car la)))
+    (pass! (cat "deterministic training ran the deterministic kernels (FlashAttention backward " (str (nth 5 a))
+                ", embedding backward " (str (nth 6 a)) " launches)")
+           (and (fx> (nth 5 a) 0) (fx> (nth 6 a) 0) (fx> (nth 5 c) 0) (fx> (nth 6 c) 0)))
+    (pass! (cat "50-step BF16 training, two fresh processes: all 50 losses bit-identical ("
+                (str (list-diffs la (nth 0 b) 0)) " differ)") (fx= (list-diffs la (nth 0 b) 0) 0))
+    (pass! "50-step BF16 training, two fresh processes: all 50 grad norms bit-identical" (fx= (list-diffs ga (nth 1 b) 0) 0))
+    (pass! "50-step BF16 training, two fresh processes: final master weight SHA-256 identical" (equal (nth 2 a) (nth 2 b)))
+    (pass! (cat "step-25 checkpoint replayed in a fresh process: losses of steps 26..50 bit-identical ("
+                (str (list-diffs (drop-n la 25) (nth 0 c) 0)) " differ)") (fx= (list-diffs (drop-n la 25) (nth 0 c) 0) 0))
+    (pass! "step-25 checkpoint replay: grad norms of steps 26..50 bit-identical" (fx= (list-diffs (drop-n ga 25) (nth 1 c) 0) 0))
+    (pass! "step-25 checkpoint replay: final master weight SHA-256 identical" (equal (nth 2 a) (nth 2 c)))
+    (let* ((d (tr-run! rt-bin nil dir 1 50 0)) (e (tr-run! rt-bin nil dir 1 50 0)))
+      (check! "SET_DETERMINISTIC 0 training never launches a deterministic kernel"
+              (and (fx= (nth 5 d) 0) (fx= (nth 6 d) 0) (fx= (nth 5 e) 0) (fx= (nth 6 e) 0)))
+      (print-err (cat "    contrast, SET_DETERMINISTIC 0 twice: " (str (list-diffs (nth 0 d) (nth 0 e) 0))
+                      " of 50 losses differ (max |diff| " (str (list-maxdiff (nth 0 d) (nth 0 e) 0.0)) "), weights "
+                      (if (equal (nth 2 d) (nth 2 e)) "identical" "differ"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Timings (--bench) and entry point
+;; ---------------------------------------------------------------------------
+
+;; Median-free mean time (ms) of reps calls of verb after 3 warmups, synchronized.
+(def- time-verb! ((sess rt/RtSession) (verb str) (args (list str)) (reps i64)) -> f64 (!io !net !try)
+  (verb! sess verb args) (verb! sess verb args) (verb! sess verb args)
+  (must (rt/rt-sync sess) "sync")
+  (let ((t0 (now-ms)))
+    (time-loop! sess verb args reps)
+    (must (rt/rt-sync sess) "sync")
+    (f64/ (f64- (now-ms) t0) (f64 reps))))
+
+;; Issues verb reps times.
+(def- time-loop! ((sess rt/RtSession) (verb str) (args (list str)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t (progn (verb! sess verb args) (time-loop! sess verb args (fx- n 1)))))
+
+;; Timings of the BF16 training backward (B=8 H=12 S=512 D=64 causal) and the embedding backward (N=4096 D=768,
+;; V=50304 and V=256) with SET_DETERMINISTIC 0 and 1.
+(def- bench! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (make-fap 8 12 12 512 512 64 t nil)) (nq (fa-nq p)) (nkv (fa-nkv p))
+         (ins (list (up! sess (gen nq 1 1.0 t) t) (up! sess (gen nkv 2 1.0 t) t) (up! sess (gen nkv 3 1.0 t) t)
+                    (up! sess (gen nq 4 0.5 t) t)))
+         (fw (fa-fwd! sess p t ins))
+         (dl (alloc! sess "f32" (fa-rows p))) (dq (alloc! sess "f32" nq)) (dk (alloc! sess "f32" nkv))
+         (dv (alloc! sess "f32" nkv))
+         (fa (append (strs (list (nth 0 ins) (nth 1 ins) (nth 2 ins) (nth 0 fw) (nth 3 ins)
+                                                     (nth 2 fw) dl dq dk dv)) (fa-shape p)))
+         (n 4096) (d 768)
+         (hd (up! sess (gen (fx* n d) 5 1.0 t) t)) (hi (up-ids! sess (embed-ids n 50304 6 0 nil)))
+         (hj (up-ids! sess (embed-ids n 256 7 0 nil))) (ht (alloc! sess "f32" (fx* 50304 d))))
+    (bench-pair! sess "FLASH_ATTN_TRAIN_BWD B8 H12 S512 D64 causal" "FLASH_ATTN_TRAIN_BWD" fa)
+    (bench-pair! sess "XFORM_EMBED_BWD N4096 D768 V50304" "XFORM_EMBED_BWD"
+                 (strs (list hd hi ht n d 512 512 0 50304)))
+    (bench-pair! sess "XFORM_EMBED_BWD N4096 D768 V256" "XFORM_EMBED_BWD"
+                 (strs (list hd hj ht n d 512 512 0 256)))
+    (free-all! sess (append ins (append fw (list dl dq dk dv hd hi hj ht))))))
+
+;; Prints the SET_DETERMINISTIC 0 / 1 timings of one verb.
+(def- bench-pair! ((sess rt/RtSession) (label str) (verb str) (args (list str))) -> bool (!io !net !try)
+  (set-det! sess nil)
+  (let ((t0 (time-verb! sess verb args 20)))
+    (set-det! sess t)
+    (let ((t1 (time-verb! sess verb args 20)))
+      (set-det! sess nil)
+      (print-err (cat "  [BENCH] " label ": SET_DETERMINISTIC 0 = " (str t0) " ms, 1 = " (str t1) " ms"))
+      t)))
+
+;; Entry: every section on CUDA device 0 (or [SKIP-SUITE] without one); --quick sections 1-2, --bench timings.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-flag (cli-get args "--rt" ""))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
+                       ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                       (t (str (must (rt/rt-build-daemon "." nil) "build daemon")))))
+         (r (rt/rt-start-device rt-bin "cuda" 0)))
+    (if (eq (car r) 'err)
+      (progn (tk/skip-suite! "m15_det_bwd_test" "no CUDA device") 0)
+      (let ((sess (cdr r)))
+        (cond
+          ((cli-has args "--bench") (bench! sess) (close! sess "bench") 0)
+          (t
+           (embed-section! sess)
+           (fa-section! sess)
+           (close! sess "kernel sections")
+           (if (cli-has args "--quick")
+             nil
+             (let ((dir (cat "" (sh/mktemp-dir "m15-det-bwd"))))
+               (check! "mktemp dir for the training section" (sh/dir-p dir))
+               (let ((ok (xa-try (lambda () -> bool (train-section! rt-bin dir)))))
+                 (sh/rm-rf dir)
+                 (if (eq (at ok 0) 'ok) nil (error (cat "training section failed (temp dir removed): " (str (at ok 1))))))))
+           (print "[PASS] m15_det_bwd_test")
+           0))))))

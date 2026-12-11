@@ -6868,14 +6868,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+/// Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 [[nodiscard]] AlVal xa_acr_lib_td(auto td, auto lib_p) {
   const auto td0 = [&]() -> AlVal {
-    if (!al_truthy(lib_p)) {
-      return td;
-    } else if (al_truthy(xa_tgt_linux_p(td)) && al_truthy(xa_tgt_x64_p(td))) {
+    if (al_truthy(xa_tgt_linux_p(td)) && al_truthy(xa_tgt_x64_p(td))) {
       return xa_tgt_lookup("x86-64-linux-android");
-    } else if (al_truthy(xa_tgt_linux_p(td))) {
+    } else if (al_truthy(lib_p) && al_truthy(xa_tgt_linux_p(td))) {
       return xa_tgt_lookup("aarch64-linux-android");
     } else {
       return td;
@@ -6989,7 +6987,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+/// Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 // local
 [[nodiscard]] AlVal xa_acr_x64_shani_tramp_ir(auto t2, auto rt_mod, auto opt_fns, auto user_lfuncs) {
   const auto refs = xa_air_rt_shake_scan_mod_fns(
@@ -7000,10 +6998,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     )
   );
   const auto t2b = al_if((!(al_is_null(xa_air_rt_in_list_p("rt_crc32c_hw", refs)))), [&]() { return xa_rt_crc32c_hw_onto(t2); }, [&]() { return t2; });
+  const auto t2c = al_if((!(al_is_null(xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs)))), [&]() { return xa_rt_x64_detect_avx2_onto(t2b); }, [&]() { return t2b; });
   if (!(al_is_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)))) {
-    return xa_air_m4b_tramp_shani_only_ir(t2b);
+    return xa_air_m4b_tramp_shani_only_ir(t2c);
   } else {
-    return t2b;
+    return t2c;
   }
 }
 

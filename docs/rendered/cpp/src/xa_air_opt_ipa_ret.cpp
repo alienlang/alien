@@ -3129,61 +3129,66 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
 /// `data-kinds` name the `f64` literals).
 [[nodiscard]] AlVal xa_air_ipa_ret_sroa(auto funcs, auto data_kinds) {
-  const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
-  const auto lcs = xa_air_ipa_ret_locals(
-    al_map_keys(xa_air_ipa_called_names(funcs, AlMap{})),
-    fm,
-    data_kinds,
-    AlMap{},
-    AlMap{}
-  );
-  if (al_len(lcs) == int64_t{0}) {
+  if (al_is_pair(funcs) &&
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(funcs)), "wasm-compact"))) {
     return funcs;
   } else {
-    const auto specs = xa_air_ipa_spec_fix(
-      al_map_keys(lcs),
-      lcs,
-      AlMap{},
+    const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
+    const auto lcs = xa_air_ipa_ret_locals(
+      al_map_keys(xa_air_ipa_called_names(funcs, AlMap{})),
       fm,
-      al_fx_add(al_len(lcs), int64_t{1})
+      data_kinds,
+      AlMap{},
+      AlMap{}
     );
-    if (!(al_truthy(xa_air_ipa_any_spec_p(al_map_keys(specs), specs)))) {
+    if (al_len(lcs) == int64_t{0}) {
       return funcs;
     } else {
-      const auto p1 = xa_air_ipa_ret_sroa_loop(
-        funcs,
-        true,
-        al_list(fm, specs, AlMap{}, int64_t{0}, int64_t{0}, int64_t{0}, nullptr, lcs),
-        nullptr,
-        nullptr
+      const auto specs = xa_air_ipa_spec_fix(
+        al_map_keys(lcs),
+        lcs,
+        AlMap{},
+        fm,
+        al_fx_add(al_len(lcs), int64_t{1})
       );
-      const auto p2 = xa_air_ipa_ret_sroa_loop(
-        al_nth(int64_t{0}, p1),
-        nullptr,
-        al_nth(int64_t{1}, p1),
-        nullptr,
-        nullptr
-      );
-      const auto c1 = al_reverse(al_nth(int64_t{6}, al_nth(int64_t{1}, p2)));
-      const auto st2 = xa_air_ipa_st_new_fns(al_nth(int64_t{1}, p2), nullptr);
-      const auto p3 = xa_air_ipa_ret_sroa_loop(c1, true, st2, nullptr, nullptr);
-      const auto p4 = xa_air_ipa_ret_sroa_loop(
-        al_nth(int64_t{0}, p3),
-        nullptr,
-        al_nth(int64_t{1}, p3),
-        nullptr,
-        nullptr
-      );
-      if (al_truthy(al_nth(int64_t{2}, p1)) || al_truthy(al_nth(int64_t{2}, p2))) {
-        return xa_append_fast(
-          al_nth(int64_t{0}, p2),
-          xa_append_fast(
-            al_nth(int64_t{0}, p4),
-            al_reverse(al_nth(int64_t{6}, al_nth(int64_t{1}, p4)))
-          )
-        );
-      } else {
+      if (!(al_truthy(xa_air_ipa_any_spec_p(al_map_keys(specs), specs)))) {
         return funcs;
+      } else {
+        const auto p1 = xa_air_ipa_ret_sroa_loop(
+          funcs,
+          true,
+          al_list(fm, specs, AlMap{}, int64_t{0}, int64_t{0}, int64_t{0}, nullptr, lcs),
+          nullptr,
+          nullptr
+        );
+        const auto p2 = xa_air_ipa_ret_sroa_loop(
+          al_nth(int64_t{0}, p1),
+          nullptr,
+          al_nth(int64_t{1}, p1),
+          nullptr,
+          nullptr
+        );
+        const auto c1 = al_reverse(al_nth(int64_t{6}, al_nth(int64_t{1}, p2)));
+        const auto st2 = xa_air_ipa_st_new_fns(al_nth(int64_t{1}, p2), nullptr);
+        const auto p3 = xa_air_ipa_ret_sroa_loop(c1, true, st2, nullptr, nullptr);
+        const auto p4 = xa_air_ipa_ret_sroa_loop(
+          al_nth(int64_t{0}, p3),
+          nullptr,
+          al_nth(int64_t{1}, p3),
+          nullptr,
+          nullptr
+        );
+        if (al_truthy(al_nth(int64_t{2}, p1)) || al_truthy(al_nth(int64_t{2}, p2))) {
+          return xa_append_fast(
+            al_nth(int64_t{0}, p2),
+            xa_append_fast(
+              al_nth(int64_t{0}, p4),
+              al_reverse(al_nth(int64_t{6}, al_nth(int64_t{1}, p4)))
+            )
+          );
+        } else {
+          return funcs;
+        }
       }
     }
   }

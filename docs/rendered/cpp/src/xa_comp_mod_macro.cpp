@@ -787,6 +787,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     al_equal(hn, "t") ||
     al_equal(hn, "quote") ||
     al_equal(hn, "quasiquote") ||
+    al_equal(hn, "dyn") ||
     al_equal(hn, "pack-dyn") ||
     al_equal(hn, "unquote") ||
     al_equal(hn, "unquote-splicing") ||

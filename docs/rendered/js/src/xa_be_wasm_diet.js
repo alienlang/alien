@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1414,91 +1414,6 @@ function xaBeWasmDietFmtNumRoutines(hasBig, compactP) {
       ]
     ];
   }
-}
-
-/** Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8). */
-// local
-function xaBeWasmDietStrbufI64Routines() {
-  return [
-    [
-      sym("routine"),
-      "rt_w1d_strbuf_push_i64",
-      [[sym("sb"), sym("val")], [sym("value"), sym("val")], [sym("unique"), sym("i64")]],
-      sym("->"),
-      [sym("val")],
-      [
-        sym("let*"),
-        [
-          [sym("x"), sym("i64"), [sym("call"), "rt_w1d_val_to_i64", sym("value")]],
-          [sym("neg"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0n], 1n, 0n]],
-          [sym("u"), sym("i64"), [sym("if"), [sym("<"), sym("x"), 0n], [sym("-"), 0n, sym("x")], sym("x")]],
-          [sym("buf"), sym("ptr"), [sym("alloca"), 24n]],
-          [sym("idx"), sym("i64"), 24n]
-        ],
-        [
-          sym("if"),
-          [sym("=="), sym("u"), 0n],
-          [
-            sym("progn"),
-            [sym("set!"), sym("idx"), 23n],
-            [sym("store"), sym("i8"), sym("buf"), 23n, [sym("trunc"), sym("i8"), 48n]]
-          ],
-          [
-            sym("while"),
-            [sym("!="), sym("u"), 0n],
-            [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1n]],
-            [
-              sym("store"),
-              sym("i8"),
-              sym("buf"),
-              sym("idx"),
-              [sym("trunc"), sym("i8"), [sym("+"), [sym("urem"), sym("u"), 10n], 48n]]
-            ],
-            [sym("set!"), sym("u"), [sym("udiv"), sym("u"), 10n]]
-          ]
-        ],
-        [
-          sym("if"),
-          [sym("!="), sym("neg"), 0n],
-          [
-            sym("progn"),
-            [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1n]],
-            [sym("store"), sym("i8"), sym("buf"), sym("idx"), [sym("trunc"), sym("i8"), 45n]]
-          ]
-        ],
-        [
-          sym("let"),
-          [[sym("cnt"), sym("i64"), [sym("-"), 24n, sym("idx")]]],
-          [
-            sym("let-mv"),
-            [[sym("out"), sym("val")], [sym("n"), sym("i64")]],
-            [sym("call"), "rt_w1d_strbuf_reserve", sym("sb"), sym("cnt"), sym("unique")],
-            [
-              sym("let"),
-              [[sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), sym("out")]]]],
-              [
-                sym("memcpy"),
-                [sym("ptr+"), sym("p"), [sym("+"), sym("n"), 19n]],
-                [sym("ptr+"), sym("buf"), sym("idx")],
-                sym("cnt")
-              ],
-              [sym("store"), sym("i64"), sym("p"), 3n, [sym("+"), sym("n"), sym("cnt")]],
-              [sym("ret"), sym("out")]
-            ]
-          ]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_fbip_strbuf_push_i64",
-      [[sym("sb"), sym("val")], [sym("x"), sym("val")]],
-      sym("->"),
-      [sym("val")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_w1d_strbuf_push_i64", sym("sb"), sym("x"), 1n]
-    ]
-  ];
 }
 
 /** Compact Wasm32 `rt_crc32c_sw` building its 4x256 slice-by-4 Castagnoli table lazily in BSS (0 B in `.data`, full speed). */
@@ -7589,7 +7504,10 @@ function xaBeWasmRtDietOverridesFor(caps, rtSet, compactP, ffiFixP) {
       xaBeWasmDietStrbufI64Routines(),
       xaAppendFast(
         xaBeWasmDietCrc32cRoutines(),
-        xaAppendFast(xaBeWasmDietErrorRoutines(), xaAppendFast(xaBeWasmDietHasNanRoutines(hasFlt), r2))
+        xaAppendFast(
+          xaBeWasmDietErrorRoutines(),
+          xaAppendFast(xaBeWasmDietSgetRoutines(), xaAppendFast(xaBeWasmDietHasNanRoutines(hasFlt), r2))
+        )
       )
     )
   );

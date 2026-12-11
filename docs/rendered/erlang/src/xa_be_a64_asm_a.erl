@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/4, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_kills_fpr_p/2, xa_be_a64_peep_try_fp_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add_ex/3, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_sh_cmp_op/2, xa_be_a64_peep_fold_shift_alu_core/3, xa_be_a64_peep_fold_shift_alu_ex/3, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_copy_prop_fpd/3, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst_ex/3, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_fold_cset_bitop/4, xa_be_a64_peep_fold_cmp_1bit/6, xa_be_a64_peep_fold_tail_diamond/5, xa_be_a64_post_share_idx11_blk/4, xa_be_a64_post_b1_solve/4, xa_be_a64_post_rw_blk_tail_ex/6]).
 
@@ -3820,6 +3820,27 @@ xa_be_a64_peep_td_scan_t(Xs, Br, Tgt, SeqS, Ljoin, Rem, TAcc) ->
             end
     end.
 
+%% True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+%% (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+% local
+xa_be_a64_peep_td_s_no_x1617_ue_p(Xs, Defd) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            Ud = xa_be_a64_peep_live_ud(Ins, 477630463, 477626369, nil),
+            U = (Ud band 536870911),
+            D = case (Op =:= movk) of
+                true -> xa_be_a64_peep_gbit(al_nth(1, Ins));
+                false -> (Ud bsr 29)
+            end,
+            case ((Ud =:= 536870911) orelse (not (((U band (Defd bxor 536870911)) band 196608) =:= 0))) of
+                true -> nil;
+                false -> xa_be_a64_peep_td_s_no_x1617_ue_p(al_cdr(Xs), (Defd bor D))
+            end
+    end.
+
 %% Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 %% `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 xa_be_a64_peep_fold_tail_diamond(Br, R1, Tgt, RefM, BackM) ->
@@ -3831,7 +3852,8 @@ xa_be_a64_peep_fold_tail_diamond(Br, R1, Tgt, RefM, BackM) ->
         true -> nil;
         false ->
             Sp = xa_be_a64_peep_td_take_s(R1, Tgt, 4, nil),
-            case (Sp =:= nil orelse Sp =:= []) of
+            case ((Sp =:= nil orelse Sp =:= []) orelse
+                (not al_truthy(xa_be_a64_peep_td_s_no_x1617_ue_p(al_nth(0, Sp), 0)))) of
                 true -> nil;
                 false -> xa_be_a64_peep_td_scan_t(al_nth(2, Sp), Br, Tgt, al_nth(0, Sp), al_nth(1, Sp), 6, nil)
             end

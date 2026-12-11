@@ -4947,13 +4947,40 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
     attr_eff = tail(aeres)
     extra_cap = xa_air_v_op_extra_cap(info)
     ffi_i2p_p = (
-        (
-            lambda ca:
-                (al_bool((not (ca is None))) and al_equal(str(tail(ca)), "ffi"))
-        )(xa_air_v_get_attr(attrs, "cap"))
-        if al_equal(opstr, "l.i64.to.ptr")
-        else None
-    )
+        lambda ca:
+            (
+                (
+                    (
+                        True
+                        if al_equal(opstr, "l.i64.to.ptr")
+                        else (
+                            True
+                            if al_equal(opstr, "call.ext")
+                            else (
+                                (
+                                    (
+                                        (
+                                            lambda sn:
+                                                (string_eq_at(sn, 0, "__alien_cb_") if (al_len(sn) >= 11) else None)
+                                        )(str(xa_air_v_op_arg1(head(args))))
+                                        if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                                        else None
+                                    )
+                                    if pairp(args)
+                                    else None
+                                )
+                                if al_equal(opstr, "l.sym.addr")
+                                else None
+                            )
+                        )
+                    )
+                    if al_equal(str(tail(ca)), "ffi")
+                    else None
+                )
+                if (not (ca is None))
+                else None
+            )
+    )(xa_air_v_get_attr(attrs, "cap"))
     e0 = (
         xa_air_v_push_err(
             errs,

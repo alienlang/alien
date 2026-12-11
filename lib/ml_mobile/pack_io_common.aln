@@ -102,6 +102,9 @@
 
   ;; ---- Bounded positional file I/O and atomic temp-file helpers ----
 
+  ;; Maximum signed 61-bit Alien fixnum (`2^60 - 1`) for offset + length overflow checks.
+  (def- fx-max () -> i64 1152921504606846975)
+
   ;; Inner loop for pread-exact (reads in <= 4 MiB chunks across short preads).
   (def- pread-loop ((fd i64) (off i64) (rem i64) (acc (list str))) -> (pair bool str) !fs-ro
     (if (fx<= rem 0)
@@ -109,21 +112,21 @@
       (let* ((step (if (fx> rem 4194304) 4194304 rem))
              (ch (fd-pread fd step off))
              (got (len ch)))
-        (if (fx<= got 0)
+        (if (or (fx<= got 0) (fx> got step))
           (cons nil "short fd-pread on input file")
           (pread-loop fd (fx+ off got) (fx- rem got) (cons ch acc))))))
 
-  ;; Read exactly `need` bytes (`0 <= need <= 67108864`, `off >= 0`) from `fd` at `off`.
+  ;; Read exactly `need` bytes (`0 <= need <= 67108864`, `fd >= 0`, `off >= 0`, `off + need <= 2^60 - 1`) from `fd` at `off`.
   (def pread-exact ((fd i64) (off i64) (need i64)) -> (pair bool str) !fs-ro
     (cond
-      ((fx= need 0) (cons t ""))
-      ((or (fx< need 0) (fx< off 0) (fx> need 67108864))
+      ((or (fx< fd 0) (fx< need 0) (fx< off 0) (fx> need 67108864) (fx> off (fx- (fx-max) need)))
        (cons nil "internal pread-exact offset/length out of bounds"))
+      ((fx= need 0) (cons t ""))
       (t (pread-loop fd off need nil))))
 
   ;; Bounded positional reader callback returning exactly `cnt` bytes at `off` (<= 64 MiB), or "" if out of range.
   (def fd-range-read ((fd i64) (fsize i64) (off i64) (cnt i64)) -> str !fs-ro
-    (if (or (fx< off 0) (fx< cnt 0) (fx> off fsize) (fx> cnt (fx- fsize off)))
+    (if (or (fx< fd 0) (fx< off 0) (fx< cnt 0) (fx> off fsize) (fx> cnt (fx- fsize off)))
       ""
       (let ((r (pread-exact fd off cnt))) (if (car r) (cdr r) ""))))
 
@@ -133,16 +136,19 @@
       0
       (let* ((slice (if (fx= pos 0) data (sub data pos n)))
              (w (fd-pwrite fd slice (fx+ off pos))))
-        (if (fx<= w 0) -1 (pwrite-loop fd off data (fx+ pos w) n)))))
+        (if (or (fx<= w 0) (fx> w (fx- n pos))) -1 (pwrite-loop fd off data (fx+ pos w) n)))))
 
   ;; Write all bytes of `data` to `fd` starting at `off`; returns 0 on success or -1 on error.
   (def pwrite-exact ((fd i64) (off i64) (data str)) -> i64 !fs
-    (pwrite-loop fd off data 0 (len data)))
+    (let ((n (len data)))
+      (if (or (fx< fd 0) (fx< off 0) (fx> off (fx- (fx-max) n)))
+        -1
+        (pwrite-loop fd off data 0 n))))
 
-  ;; Write `n` zero bytes at `off` in <= 64 KiB chunks while advancing XXH64; rejects negative `n`.
+  ;; Write `n` zero bytes at `off` in <= 64 KiB chunks while advancing XXH64; rejects bad fd, negative args, or overflow.
   (def pwrite-zeros-xxh ((fd i64) (off i64) (n i64) (st XxhState)) -> (pair bool XxhState) !fs
     (cond
-      ((fx< n 0) (cons nil st))
+      ((or (fx< fd 0) (fx< off 0) (fx< n 0) (fx> off (fx- (fx-max) n))) (cons nil st))
       ((fx= n 0) (cons t st))
       (t (let* ((step (if (fx> n 65536) 65536 n))
                 (zs (ad/zeros step)))
@@ -156,11 +162,12 @@
 
   ;; Create an exclusive sibling temp file `<out-path>.ampk.tmp.<k>` (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW`).
   (def open-sibling-tmp ((out-path str) (k i64)) -> (pair i64 str) !fs
-    (if (fx>= k 64)
-      (cons -1 "")
-      (let* ((cand (cat out-path (cat ".ampk.tmp." (str k))))
-             (fd (fd-open cand 77 420)))
-        (if (fx>= fd 0) (cons fd cand) (open-sibling-tmp out-path (fx+ k 1))))))
+    (let ((n (len out-path)))
+      (if (or (fx< k 0) (fx>= k 64) (fx= n 0) (fx= (byte out-path (fx- n 1)) 47))
+        (cons -1 "")
+        (let* ((cand (cat out-path (cat ".ampk.tmp." (str k))))
+               (fd (fd-open cand 77 420)))
+          (if (fx>= fd 0) (cons fd cand) (open-sibling-tmp out-path (fx+ k 1)))))))
 
   ;; True when `sys-stat`/`sys-lstat` tuple represents a regular file (S_IFREG).
   (def regular-stat-p ((st (? (list i64)))) -> bool
@@ -170,20 +177,15 @@
   (def dir-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
 
-  ;; Collapse `.`, `..`, and repeated `/` segments of absolute path `p` starting at index `i`.
-  (def- norm-path-loop ((p str) (i i64) (n i64) (stk (list str))) -> (list str)
+  ;; Split path `p` on `/` into non-empty raw segments starting at `i`.
+  (def- split-path-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
     (cond
-      ((fx>= i n) (reverse stk))
-      ((fx= (byte p i) 47) (norm-path-loop p (fx+ i 1) n stk))
+      ((fx>= i n) (reverse acc))
+      ((fx= (byte p i) 47) (split-path-segs p (fx+ i 1) n acc))
       (t
        (let* ((j0 (bytes-find-byte p i 47))
-              (j (if (fx< j0 0) n j0))
-              (seg (sub p i j))
-              (stk1 (cond
-                      ((equal seg ".") stk)
-                      ((equal seg "..") (if (null stk) nil (cdr stk)))
-                      (t (cons seg stk)))))
-         (norm-path-loop p j n stk1)))))
+              (j (if (fx< j0 0) n j0)))
+         (split-path-segs p j n (cons (sub p i j) acc))))))
 
   ;; Join normalized path segments with leading `/`.
   (def- join-abs-segs ((xs (list str)) (acc (list str))) -> str
@@ -191,11 +193,37 @@
       (if (null acc) "/" (bytes-concat (reverse acc)))
       (join-abs-segs (cdr xs) (cons (car xs) (cons "/" acc)))))
 
-  ;; Lexically canonical absolute path for `p` relative to current working directory.
-  (def- norm-abs-path ((p str)) -> str !fs-ro
-    (let ((ab (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (cat (sys-getcwd) (cat "/" p)))))
-      (join-abs-segs (norm-path-loop ab 0 (len ab) nil) nil)))
+  ;; Resolve `.`, `..`, and symlinks segment-by-segment (bounded to 40 symlink hops to fail closed on loops).
+  (def- resolve-path-segs ((stk (list str)) (segs (list str)) (hops i64)) -> (pair bool str) !fs-ro
+    (cond
+      ((fx> hops 40) (cons nil ""))
+      ((null segs) (cons t (join-abs-segs (reverse stk) nil)))
+      (t
+       (let ((seg (car segs)) (rem (cdr segs)))
+         (cond
+           ((equal seg ".") (resolve-path-segs stk rem hops))
+           ((equal seg "..") (resolve-path-segs (if (null stk) nil (cdr stk)) rem hops))
+           (t
+            (let* ((nxt-stk (cons seg stk))
+                   (cand (join-abs-segs (reverse nxt-stk) nil))
+                   (tgt (sys-readlink cand)))
+              (if (null tgt)
+                (resolve-path-segs nxt-stk rem hops)
+                (let ((tsegs (split-path-segs tgt 0 (len tgt) nil)))
+                  (if (and (fx> (len tgt) 0) (fx= (byte tgt 0) 47))
+                    (resolve-path-segs nil (append tsegs rem) (fx+ hops 1))
+                    (resolve-path-segs stk (append tsegs rem) (fx+ hops 1))))))))))))
 
-  ;; True when `a` and `b` resolve to the same lexical path.
+  ;; Canonical absolute path for `p` relative to current working directory, resolving directory & file symlinks.
+  (def- canon-abs-path ((p str)) -> (pair bool str) !fs-ro
+    (let ((ab (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p (cat (sys-getcwd) (cat "/" p)))))
+      (resolve-path-segs nil (split-path-segs ab 0 (len ab) nil) 0)))
+
+  ;; True when `a` and `b` resolve to the same canonical path (following directory symlinks; fail-closed on loops).
   (def same-canon-path-p ((a str) (b str)) -> bool !fs-ro
-    (or (equal a b) (equal (norm-abs-path a) (norm-abs-path b)))))
+    (if (equal a b)
+      t
+      (let ((ra (canon-abs-path a)) (rb (canon-abs-path b)))
+        (if (or (not (car ra)) (not (car rb)))
+          t
+          (equal (cdr ra) (cdr rb)))))))

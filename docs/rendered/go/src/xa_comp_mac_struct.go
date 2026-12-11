@@ -306,14 +306,14 @@ func xaRevPrependSafe(xs any, acc any) any {
 	}
 }
 
-// Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+// Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 func xaMacBuildMapPut(kvs any, acc any) any {
 	if ((kvs == nil) || (alTail(kvs) == nil)) {
 		return acc
 	} else {
 		return xaMacBuildMapPut(
 			alTail(alTail(kvs)),
-			[]any{alSym("map-put"), acc, alHead(kvs), alHead(alTail(kvs))},
+			[]any{alSym("__xa_b_map-put"), acc, alHead(kvs), alHead(alTail(kvs))},
 		)
 	}
 }

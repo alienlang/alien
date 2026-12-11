@@ -173,12 +173,12 @@ fun xaRevPrependSafe(xs: Any?, acc: Any?): Any? {
     }
 }
 
-// Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+// Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 fun xaMacBuildMapPut(kvs: Any?, acc: Any?): Any? {
     if (kvs == null || kvs.second == null) {
         return acc
     } else {
-        return xaMacBuildMapPut(kvs.second.second, listOf("map-put", acc, kvs.first, kvs.second.first))
+        return xaMacBuildMapPut(kvs.second.second, listOf("__xa_b_map-put", acc, kvs.first, kvs.second.first))
     }
 }
 

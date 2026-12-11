@@ -43,7 +43,7 @@
           recsysloader-kind recsysloader-cfg recsysloader-epoch recsysloader-cursor
           recsysloader-num-batches recsysloader-prefetch
           recsys-loader-create! recsys-loader-create-dlrm! recsys-loader-create-hstu!
-          dlrm-data-cfg-validate hstu-data-cfg-validate
+          dlrm-data-cfg-validate hstu-data-cfg-validate recsys-epoch-perm
           recsys-loader-prefetch! recsys-loader-mark-consumed! recsys-loader-next!
           recsys-loader-reset! recsys-loader-seek! recsys-loader-free!
           recsys-loader-num-batches recsys-loader-epoch)
@@ -167,6 +167,15 @@
       (if do-shuffle
         (shuffle-loop v0 (fx- n 1) (fxand (fx+ (fxand seed 2147483647) (fx* (fxand epoch 1073741823) 1000003)) 2147483647))
         v0)))
+
+  ;; Pure validated epoch permutation builder returning (ok . i64-vec) or (err . msg).
+  (def recsys-epoch-perm ((n i64) (seed i64) (epoch i64) (do-shuffle bool)) -> (pair sym any)
+    (cond
+      ((or (fx<= n 0) (fx> n (max-perm-len)))
+       (cons 'err "recsys-epoch-perm: n out of range [1, 33554432]"))
+      ((or (fx< epoch 0) (fx> epoch 1000000000))
+       (cons 'err "recsys-epoch-perm: epoch out of range [0, 1000000000]"))
+      (t (cons 'ok (make-epoch-perm n seed epoch do-shuffle)))))
 
   ;; Maps dtype symbol ('f32/'bf16/'f16) to wire dtype string, or "" if unsupported.
   (def- dt-wire ((dt sym)) -> str

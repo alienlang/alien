@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1683,6 +1683,34 @@ pub fn xa_be_a64_build_elf_from_air(forms: Val, caps_str: Val, shk: Val, pure: V
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_compile_elf_packed(forms: Val) -> Val {
     xa_be_a64_build_elf_from_air(forms, "all", true, true, None)
+}
+
+/// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+/// stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+// !caps: (!jit !io !try)
+pub fn xa_be_a64_compile_elf_eval(forms: Val) -> Val {
+    let tc_mode = (if al_truthy(&(xa_cli_no_typecheck_p())) { true } else { (if al_truthy(&(xa_cli_strict_types_p())) { sym("strict") } else { None }) });
+    xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_air_prep_cmod_core(
+                forms,
+                "all",
+                true,
+                None,
+                true,
+                None,
+                None,
+                None,
+                true,
+                tc_mode,
+                None,
+                true,
+                None
+            ),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
+    ), None)
 }
 
 /// Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 78 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 79 fns, 2 structs | 0 effectful]
 -module(acr_grpc_codec).
--export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
+-export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, gs_hdr_clen/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
 
 %% Validated request header block: err is "" when well-formed.
 -record(gsreqhdrs, {err, pseudo, headers}).
@@ -752,6 +752,14 @@ gs_parse_clen(V) ->
     case (al_len(V) =:= 0) of
         true -> -1;
         false -> parse_digits(V, 0, al_len(V), 0)
+    end.
+
+%% Declared request content-length from validated headers, or -1 when absent.
+% -spec gs_hdr_clen(#{string() => string()}) -> integer().
+gs_hdr_clen(Hs) ->
+    case maps:is_key("content-length", Hs) of
+        true -> gs_parse_clen(maps:get("content-length", Hs, nil));
+        false -> -1
     end.
 
 %% True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).

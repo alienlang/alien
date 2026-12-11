@@ -400,7 +400,12 @@
       (assert-true (f64< (fabs (f64- (f64-vec-ref (car ht3) 1) 0.5)) 1.0e-14) "build-half-twiddles(3) re[1]==0.5")
       (assert-true (f64< (fabs (f64- (f64-vec-ref (cdr ht3) 1) -0.8660254037844386)) 1.0e-14) "build-half-twiddles(3) im[1]")
       (assert-true (f64< (fabs (f64- (f64-vec-ref (car t6) 1) 0.5)) 1.0e-14) "build-twiddles(6) re[1]==0.5")
-      (assert-true (f64< (fabs (f64- (f64-vec-ref (car t6) 4) -0.5)) 1.0e-14) "build-twiddles(6) re[4]==-0.5"))))
+      (assert-true (f64< (fabs (f64- (f64-vec-ref (car t6) 4) -0.5)) 1.0e-14) "build-twiddles(6) re[4]==-0.5"))
+    ;; Bluestein exact power-of-two prescaling (2^-512 / 2^512) preserves exact power-of-two impulse on prime n=17.
+    (let* ((v2 (f64* 1.3407807929942597e154 281474976710656.0))
+           (re17 (f64-vec-set (f64-vec-make 17 0.0) 0 v2))
+           (out17 (ok-cv (fft/fft (ok-cv (fft/complex-vec-from-real re17) "cvec 17")) "fft 17")))
+      (assert-true (f64= (f64-vec-ref (fft/complexvec-re out17) 0) v2) "bluestein n=17 exact 2^560 prescale"))))
 
 ;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str

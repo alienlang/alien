@@ -3005,6 +3005,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "rt-scan-strbuf-gc-fastpath",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "r2-ext-bytes",
             "",
             xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null),
@@ -3952,6 +3960,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "p9-wasm-frame-f64-acr-obj",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p9t1",
+                xrtAlnScript(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "m8-simd-copy-bce-a64",
             "",
             listOf(
@@ -4007,6 +4027,30 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
                 needCd,
                 "zerogapcg",
                 xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "r434-frontend-soundness-hygiene",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "r434fe",
+                xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "o1-mv-leaf-abi-r4",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "o1mvleaf",
+                xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
                 envS
             )
         )

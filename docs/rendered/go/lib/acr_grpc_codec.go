@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 79 fns, 2 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -181,7 +181,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
 
@@ -878,6 +878,15 @@ func gsParseClen(v string) int64 {
 		return -1
 	} else {
 		return parseDigits(v, 0, alLen(v), 0)
+	}
+}
+
+// Declared request content-length from validated headers, or -1 when absent.
+func gsHdrClen(hs map[string]string) int64 {
+	if alHas(hs, "content-length") {
+		return gsParseClen(hs["content-length"])
+	} else {
+		return -1
 	}
 }
 

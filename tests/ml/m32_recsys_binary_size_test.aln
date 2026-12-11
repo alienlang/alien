@@ -1,6 +1,6 @@
 ;;; tests/ml/m32_recsys_binary_size_test.aln -- Permanent binary-size, banned-symbol, and
 ;;; loopback HTTP/1.1 client ratchet for lean RecSys entrypoints
-;;; (train_dlrm, recsys_multitask_pipeline, loadgen_recsys).
+;;; (train_dlrm, recsys_multitask_pipeline, loadgen_recsys, serve_recsys).
 ;;;
 ;;; Run:
 ;;;   ./build/alien --lib-dir lib --run main --file tests/ml/m32_recsys_binary_size_test.aln
@@ -46,10 +46,16 @@
         "ml.whisper" "ml.llm" "ml.recsys_serve/" "ml.tabular_layers/"
         "crypto_mlkem" "crypto_mldsa" "x509/" "acr_tls/" "acr_http/"))
 
+;; Banned module prefixes specific to serve_recsys (zero TLS/HTTP/crypto/URI/datetime/autograd/ops/optim/tensor/CUDA).
+(def- serve-banned-symbol-prefixes () -> (list str)
+  (list "acr_tls/" "acr_http/" "x509/" "asn1/" "crypto_p256/" "crypto_mlkem" "crypto_mldsa"
+        "uri/" "datetime/" "ml.autograd/" "ml.optim/" "ml.ops/" "ml.tensor/" "ml.recsys_serve/"
+        "ml.cuda_" "ml.ptx_emit/" " sh/" " cli/"))
+
 ;; Verifies stripped raw size, gzip -9 size (when gzip exists), and zero banned symbols (when nm exists).
-(def- audit-binary! ((tmpdir str) (name str) (src str) (use-acr bool)
-                     (max-raw i64) (max-gz i64)
-                     (has-gzip bool) (has-nm bool)) -> str (!io !fs !fs-ro !exec)
+(def- audit-binary-with! ((tmpdir str) (name str) (src str) (use-acr bool)
+                          (max-raw i64) (max-gz i64) (banned (list str))
+                          (has-gzip bool) (has-nm bool)) -> str (!io !fs !fs-ro !exec)
   (let* ((bin (sh/path-join tmpdir name))
          (dbg (sh/path-join tmpdir (cat name ".dbg")))
          (base-flags (if use-acr (list "--acr" "-O2") (list "-O2")))
@@ -72,12 +78,18 @@
       (if has-nm
         (let* ((_c2 (run-ok! (cat "compile -g " name) "./build/alien" c2-args))
                (syms (run-ok! (cat "nm " name) "nm" (list dbg)))
-               (hit (find-banned-sub syms (banned-symbol-prefixes))))
+               (hit (find-banned-sub syms banned)))
           (assert-true (cat name " leaked banned symbol prefix: " (if (null hit) "" hit))
                        (null hit)))
         (print (cat "[SKIP] " name " banned-symbol audit: nm not found")))
       (print (cat "  [OK] " name ": raw=" (str raw-sz) "B (<=" (str max-raw) "B)" gz-msg " banned=0"))
       bin)))
+
+;; Convenience wrapper auditing a binary against the default CPU RecSys banned-symbol list.
+(def- audit-binary! ((tmpdir str) (name str) (src str) (use-acr bool)
+                     (max-raw i64) (max-gz i64)
+                     (has-gzip bool) (has-nm bool)) -> str (!io !fs !fs-ro !exec)
+  (audit-binary-with! tmpdir name src use-acr max-raw max-gz (banned-symbol-prefixes) has-gzip has-nm))
 
 ;; Returns the pure-Alien ACR mock HTTP/1.1 server source supporting ok/chunked/eof/stale/garbage/mixed modes.
 (def- mock-http-server-source () -> str
@@ -212,9 +224,12 @@
                                       1013000 346000 has-gzip has-nm))
              (lg-bin (audit-binary! tmpdir "loadgen_recsys" "examples/ml/loadgen_recsys.aln" t
                                     1239000 439000 has-gzip has-nm))
+             (srv-bin (audit-binary-with! tmpdir "serve_recsys" "examples/ml/serve_recsys.aln" t
+                                          2550000 850000 (serve-banned-symbol-prefixes) has-gzip has-nm))
              (out-dlrm (run-ok! "run train_dlrm" dlrm-bin (list "--call" "main")))
              (out-pipe (run-ok! "run recsys_multitask_pipeline" pipe-bin (list "--call" "main")))
              (out-lg (run-ok! "run loadgen_recsys --help" lg-bin (list "--help")))
+             (out-srv (run-ok! "run serve_recsys --help" srv-bin (list "--help")))
              (_http (verify-loadgen-http! tmpdir lg-bin)))
         (assert-true "train_dlrm emitted TRAIN_DLRM_OK"
                      (fx>= (s/index-of out-dlrm "TRAIN_DLRM_OK") 0))
@@ -224,5 +239,7 @@
                      (fx>= (s/index-of out-pipe "RECSYS_MULTITASK_PIPELINE_OK") 0))
         (assert-true "loadgen_recsys --help emitted Usage"
                      (fx>= (s/index-of out-lg "Usage: loadgen_recsys") 0))
+        (assert-true "serve_recsys --help emitted Usage"
+                     (fx>= (s/index-of out-srv "Usage: serve_recsys") 0))
         (print "M32_RECSYS_BINARY_SIZE_TEST_OK")
         0))))

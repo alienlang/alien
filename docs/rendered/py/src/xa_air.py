@@ -1322,7 +1322,10 @@ def xa_air_fact_valid_p(f):
                 al_equal(f, "nonzero") or
                 (
                     al_equal(f, "immutable") or
-                    (al_equal(f, "unique") or (al_equal(f, "young") or al_equal(f, "noescape")))
+                    (
+                        al_equal(f, "unique") or
+                        (al_equal(f, "young") or (al_equal(f, "noescape") or al_equal(f, "nogc-imm")))
+                    )
                 )
             )
         )

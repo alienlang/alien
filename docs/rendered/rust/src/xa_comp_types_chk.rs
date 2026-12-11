@@ -3033,7 +3033,17 @@ pub fn xa_infer_types_mod_core(mod_: Val, do_chk: Val, do_f64abi: Val, defer: Va
                             } else {
                                 al_or(
                                     xa_sb_has_p(" ?has_gen", st0),
-                                    || al_or(xa_sb_has_p(" ?has_ho", st0), || xa_sb_has_p(" ?has_ho_strong", st0))
+                                    || al_or(
+                                        xa_sb_has_p(" ?has_ho", st0),
+                                        || al_or(
+                                            xa_sb_has_p(" ?has_ho_strong", st0),
+                                            || if al_truthy(&(xa_nte_needed_p(st0))) {
+                                                (xa_sb_has_p(" ?nt_erased", st0)).is_none()
+                                            } else {
+                                                None
+                                            }
+                                        )
+                                    )
                                 )
                             })) {
                             (st0.is_none() || (xa_sb_has_p(" ?o2_transformed", st0)).is_none())

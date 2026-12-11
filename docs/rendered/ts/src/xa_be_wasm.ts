@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 260 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 261 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -213,6 +213,11 @@ export function xaBeWasmGLim(nb: unknown): unknown {
   } else {
     return null;
   }
+}
+
+/** Global index of the cached current shadow-frame root-slot base ($tsb, i32 linear address, mirrors $fp - 8*(N+1)). */
+export function xaBeWasmGTsb(): unknown {
+  return 26n;
 }
 
 /**
@@ -1157,12 +1162,14 @@ export function xaBeWasmVty(name: unknown, valtbl: unknown): unknown {
   }
 }
 
-/** Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`). */
+/** Test whether a value name is GC-traced (AIR type val without proven immediate fact `fix` or `nogc-imm`). */
 export function xaBeWasmValP(name: unknown, valtbl: unknown): unknown {
   const e = ((valtbl === null) ? null : (valtbl.get(name) ?? null));
   return (
     al_equal(((e === null) ? "val" : xaBeWasmTyname(nth(1n, e))), "val") &&
-    al_bool((!(pairp(e) && al_truthy(xaAirVHasFactP(nth(2n, e), "fix")))))
+    al_bool((!(pairp(e) &&
+      (al_truthy(xaAirVHasFactP(nth(2n, e), "fix")) ||
+        al_truthy(xaAirVHasFactP(nth(2n, e), "nogc-imm"))))))
   );
 }
 
@@ -1263,7 +1270,8 @@ export function xaBeWasmGcScanTerm(tm: unknown, known: unknown, gc: unknown, cs:
   if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
     const r = xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), al_equal(op, "tailcall.rt"), known, gc, cs);
     return cons(al_or(head(r), () => al_bool((!(xaBeWasmRetguard(xaAirTermAttrs(tm)) === null)))), tail(r));
-  } else if ((al_equal(op, "br") ||
+  } else if ((al_equal(op, "jump") ||
+    al_equal(op, "br") ||
     al_equal(op, "br.cond") ||
     al_equal(op, "switch") ||
     al_equal(op, "trap") ||
@@ -2455,7 +2463,7 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
           : xaObjWasmI64Const(-5n, null)
       )
     ]
-  ), "rt_wasm_oob_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_oob", al_len(xaBeWasmMsgOob()), mc)]), "rt_wasm_stack_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_stk", al_len(xaBeWasmMsgStk()), mc)]), "rt_wasm_reset_state"([[127n], xaBeWasmResetStateBody(mc)]), "rt_wasm_restore_state"([null, xaBeWasmRestoreStateBody(mc)]), "rt_wasm_host_return"([[127n], xaBeWasmHostReturnBody(mc)]), "rt_wasm_sync_memlim"(
+  ), "rt_wasm_oob_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_oob", al_len(xaBeWasmMsgOob()), mc)]), "rt_wasm_stack_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_stk", al_len(xaBeWasmMsgStk()), mc)]), "rt_wasm_reset_state"([[127n, 127n], xaBeWasmResetStateBody(mc)]), "rt_wasm_restore_state"([[127n], xaBeWasmRestoreStateBody(mc)]), "rt_wasm_host_return"([[127n, 127n], xaBeWasmHostReturnBody(mc)]), "rt_wasm_sync_memlim"(
     [
       [126n],
       xaBeWasmAsm(null, msize(), op(173n), i64(16n), op(134n), i64(4096n), op(125n), ltee(0n), gget(xaBeWasmGMemlim()), op(82n), if_(64n), lget(0n), gset(xaBeWasmGMemlim()), xaBeWasmSyncLims([1n, 2n, 4n, 8n, 16n]), end())
@@ -2497,7 +2505,7 @@ export function xaBeWasmProBody(ng: unknown, mc: unknown): unknown {
   );
   return [
     [126n, 127n, 127n],
-    xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(4n), lget(5n), op(106n), lget(2n), op(173n), mem(55n, 3n, 0n), lget(2n), if_(64n), lget(4n), i32(0n), lget(5n), mfill(), end(), lget(4n), lget(5n), op(106n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), lget(4n))
+    xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(4n), lget(5n), op(106n), lget(2n), op(173n), mem(55n, 3n, 0n), lget(2n), if_(64n), lget(4n), i32(0n), lget(5n), mfill(), end(), lget(4n), lget(5n), op(106n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), lget(4n), gset(xaBeWasmGTsb()), lget(4n))
   ];
 }
 
@@ -2534,13 +2542,13 @@ export function xaBeWasmCompactStubBody(nm: unknown, mc: unknown): unknown {
     ]
   ), "__wasm_pro"(xaBeWasmProBody(null, mc)), "__wasm_pro_ng"(xaBeWasmProBody(true, mc)), "__wasm_pro0"(xaBeWasmPro0Body(null, mc)), "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)), "__wasm_epi"(
     [
-      [126n],
-      xaBeWasmAsm(null, gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()))
+      [126n, 127n],
+      xaBeWasmAsm(null, gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbFromFp(1n))
     ]
   ), "__wasm_epi1"(
     [
-      [126n],
-      xaBeWasmAsm(null, i32(1n), gset(xaBeWasmGMvn()), gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()))
+      [126n, 127n],
+      xaBeWasmAsm(null, i32(1n), gset(xaBeWasmGMvn()), gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbFromFp(1n))
     ]
   ), "__wasm_try_alloc"(
     [
@@ -2634,13 +2642,13 @@ export function xaBeWasmSetCstrTop(tgt: unknown, acc: unknown): unknown {
  * point saved on entry, releasing the arenas and FFI buffers the activation left behind.
  */
 export function xaBeWasmRestoreStateBody(mc: unknown): unknown {
-  return xaBeWasmAsm(null, lget(0n), gset(xaBeWasmGSsp()), lget(1n), gset(xaBeWasmGFp()), xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2n, null), mc), xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3n, null), mc), xaBeWasmSetCstrTop(xaObjWasmLocalGet(4n, null)), lget(5n), gset(xaBeWasmGImpRec()));
+  return xaBeWasmAsm(null, lget(0n), gset(xaBeWasmGSsp()), lget(1n), gset(xaBeWasmGFp()), xaBeWasmSyncTsbFromFp(6n), xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2n, null), mc), xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3n, null), mc), xaBeWasmSetCstrTop(xaObjWasmLocalGet(4n, null)), lget(5n), gset(xaBeWasmGImpRec()));
 }
 
-/** Load the innermost host import record into local 0 and restore $ssp, $fp, arena depth, FFI cleanup head, and c-str top. */
+/** Load the innermost host import record into local 0 and restore $ssp, $fp, $g_tsb, arena depth, FFI cleanup head, and c-str top. */
 export function xaBeWasmRestoreImpRec(mc: unknown, acc: unknown): unknown {
   const rec = xaObjWasmLocalGet(0n, null);
-  return xaBeWasmAsm(acc, gget(xaBeWasmGImpRec()), op(167n), lset(0n), lget(0n), op(173n), gset(xaBeWasmGSsp()), lget(0n), mem(41n, 3n, 8n), gset(xaBeWasmGFp()), xaBeWasmUnwindArenaTo(xaObjWasmMem(41n, 3n, 16n, rec), mc), xaBeWasmUnwindFfiTo(xaObjWasmMem(41n, 3n, 24n, rec), mc), xaBeWasmSetCstrTop(xaObjWasmMem(41n, 3n, 32n, rec)));
+  return xaBeWasmAsm(acc, gget(xaBeWasmGImpRec()), op(167n), lset(0n), lget(0n), op(173n), gset(xaBeWasmGSsp()), lget(0n), mem(41n, 3n, 8n), gset(xaBeWasmGFp()), xaBeWasmSyncTsbFromFp(1n), xaBeWasmUnwindArenaTo(xaObjWasmMem(41n, 3n, 16n, rec), mc), xaBeWasmUnwindFfiTo(xaObjWasmMem(41n, 3n, 24n, rec), mc), xaBeWasmSetCstrTop(xaObjWasmMem(41n, 3n, 32n, rec)));
 }
 
 /**
@@ -2677,7 +2685,7 @@ export function xaBeWasmPoisonBusyHandles(mc: unknown, acc: unknown): unknown {
  */
 export function xaBeWasmResetStateBody(mc: unknown): unknown {
   const zero = xaObjWasmI64Const(0n, null);
-  return xaBeWasmAsm(null, gget(xaBeWasmGImpRec()), op(80n), if_(64n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), xaBeWasmUnwindArenaTo(zero, mc), xaBeWasmUnwindFfiTo(zero, mc), xaBeWasmSetCstrTop(zero), else_(), xaBeWasmRestoreImpRec(mc), end(), xaBeWasmPoisonBusyHandles(mc), i32(0n), gset(xaBeWasmGAct()));
+  return xaBeWasmAsm(null, gget(xaBeWasmGImpRec()), op(80n), if_(64n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), i32(0n), gset(xaBeWasmGTsb()), xaBeWasmUnwindArenaTo(zero, mc), xaBeWasmUnwindFfiTo(zero, mc), xaBeWasmSetCstrTop(zero), else_(), xaBeWasmRestoreImpRec(mc), end(), xaBeWasmPoisonBusyHandles(mc), i32(0n), gset(xaBeWasmGAct()));
 }
 
 /** Root a variadic tail handoff before calling code that can allocate or enter another closure. */
@@ -4139,7 +4147,12 @@ export function xaBeWasmCompileModOptsV(cmod: unknown, lmod: unknown, topFn: unk
       ], 0n, mc0))
       : mc0
   );
-  const mc0c = mapPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))));
+  const nogc0 = xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)));
+  const mc0c = mapPut(mapPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
+    xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+    nogc0,
+    xaBeWasmO(mc0b, "no-tail-call")
+  ));
   const stubSpecs = xaBeWasmStubSpecs();
   const r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c);
   const r1 = xaBeWasmRegAir(ufns, tail(r0), head(r0), true);
@@ -4223,17 +4236,13 @@ export function xaBeWasmCompileModOptsV(cmod: unknown, lmod: unknown, topFn: unk
   const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
   const dbg = xaBeWasmO(mc6, "dbg");
   const shkRoots = xaAppendFast(tslots, rootFidxs);
-  const shk = (
-    (dbg === null)
-      ? xaObjWasmPpShake(nth(0n, fin), nimp, shkRoots)
-      : xaObjWasmPpShakeDbg(nth(0n, fin), nimp, shkRoots)
-  );
+  const allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin));
+  const shk = ((!(dbg === null)) ? xaObjWasmPpShakeDbg(nth(0n, fin), nimp, shkRoots) : (al_truthy(xaBeWasmO(mc6, "compact")) ? xaBeWasmShakeCompact(nth(0n, fin), nimp, shkRoots, allNms) : xaObjWasmPpShake(nth(0n, fin), nimp, shkRoots)));
   const shkFns = head(shk);
   const remap = ((dbg === null) ? tail(shk) : nth(1n, shk));
   const dbgRows = ((dbg === null) ? null : nth(2n, shk));
   const dbgLmaps = ((dbg === null) ? null : nth(3n, shk));
   const exports = xaBeWasmRemapExports(exports0, remap, null);
-  const allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin));
   const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), shkFns);
   const spec = [
     cons(sym("types"), nth(0n, types)),
@@ -4946,7 +4955,8 @@ export function xaBeWasmGlobals(memlim: unknown, ffiBase: unknown, ffiLimit: unk
     xaBeWasmG64((memlim - 2n)),
     xaBeWasmG64((memlim - 4n)),
     xaBeWasmG64((memlim - 8n)),
-    xaBeWasmG64((memlim - 16n))
+    xaBeWasmG64((memlim - 16n)),
+    xaBeWasmG32(0n)
   ];
 }
 

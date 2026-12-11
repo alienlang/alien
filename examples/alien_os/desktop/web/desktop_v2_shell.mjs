@@ -4,15 +4,36 @@
 //
 // Zero external dependencies; zero DOM HTML sinks (createElement/textContent only).
 
-import { DesktopStoreBridge, copyPrivateBytes, sha256Hex } from './desktop_store_bridge.mjs';
-import { validateWorkerWasmSchema } from './desktop_worker.mjs';
+import { DesktopStoreBridge } from './desktop_store_bridge.mjs';
 import {
   MediaSlotController, DesktopAdspObserver,
-  SENSOR_CAMERA, SENSOR_MIC, SLOT_IDLE, SLOT_ACTIVE,
+  SENSOR_CAMERA, SENSOR_MIC, SLOT_ACTIVE,
 } from './desktop_media_bridge.mjs';
 import { mountAudioMonitorPanel } from './desktop_audio_monitor_ui.mjs';
+import {
+  el,
+  TERM_DEFAULT_LINES,
+  evalTermSexp,
+  evalTermWasmDirect,
+  loadTermWasmBytes,
+  evalTermIsolatedAsync,
+  runTermCommandAsync,
+  runTermCommand,
+  renderTermPanel,
+  mountTermPanelDom,
+} from './desktop_v2_term.mjs';
+import {
+  splitAospkg2Wire,
+  stageWireBytes,
+  installPackageBytes,
+  launchVerifiedStoreWorker,
+  relaunchAndBootStoreApp,
+  promptStoreConfirm,
+  installCatalogDemoApp,
+  renderStoreCatalog,
+} from './desktop_v2_store_ui.mjs';
 
-const HEX64_RE = /^[0-9a-f]{64}$/;
+export { splitAospkg2Wire, evalTermSexp };
 
 export const WM_SNAP_NONE = 0;
 export const WM_SNAP_LEFT = 1;
@@ -31,148 +52,6 @@ export const WM_EV_RETIRE = 5;
 
 const DOM_TO_EP = { 3: 'alien-files', 4: 'alien-term', 5: 'alien-browser', 6: 'alien-pic', 11: 'sec-inspector' };
 export const WORKLET_SHA256_PIN = '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9';
-const TERM_I64_MAX = 1152921504606846975n; // 2^60 - 1 (exact Alien fixnum range)
-const TERM_I64_MIN = -1152921504606846976n; // -2^60
-const TERM_WATCHDOG_MS = 250;
-const TERM_RESTART_LIMIT = 3;
-const TERM_RESTART_WINDOW_MS = 60000;
-const TERM_DEFAULT_LINES = [
-  'AlienOS Term (dom=4, --caps none, TC1)',
-  "Type 'help' for commands or 'eval (+ 20 22)'.",
-];
-
-function evalTermSexp(src, deadlineMs = Infinity) {
-  if (typeof src !== 'string' || src.length > 512) return { ok: false, err: 'ERR_LIMIT: input > 512 B' };
-  const toks = [];
-  let i = 0;
-  while (i < src.length) {
-    const c = src.charCodeAt(i);
-    if (c === 32 || c === 9 || c === 10 || c === 13) { i++; continue; }
-    if (toks.length >= 128) return { ok: false, err: 'ERR_LIMIT: tokens > 128' };
-    if (c === 40 || c === 41) { toks.push(src[i++]); continue; }
-    let j = i;
-    while (j < src.length) {
-      const ch = src.charCodeAt(j);
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 40 || ch === 41) break;
-      j++;
-    }
-    toks.push(src.slice(i, j));
-    i = j;
-  }
-  if (toks.length === 0) return { ok: false, err: 'ERR_PARSE: empty expression' };
-  let pos = 0, cells = 0;
-  function parse(depth) {
-    if (depth > 32) throw new Error('ERR_LIMIT: depth > 32');
-    if (cells >= 4096) throw new Error('ERR_LIMIT: cells > 4096');
-    if (pos >= toks.length) throw new Error('ERR_PARSE: unexpected EOF');
-    const t = toks[pos++];
-    cells++;
-    if (t === ')') throw new Error('ERR_PARSE: unexpected )');
-    if (t === '(') {
-      const items = [];
-      while (pos < toks.length && toks[pos] !== ')') items.push(parse(depth + 1));
-      if (pos >= toks.length) throw new Error('ERR_PARSE: missing )');
-      pos++;
-      return items;
-    }
-    if (/^-?[0-9]+$/.test(t)) {
-      const v = BigInt(t);
-      if (v < TERM_I64_MIN || v > TERM_I64_MAX) throw new Error('ERR_OVERFLOW');
-      return v;
-    }
-    return { sym: t };
-  }
-  let steps = 0;
-  const chk = (v) => { if (v < TERM_I64_MIN || v > TERM_I64_MAX) throw new Error('ERR_OVERFLOW'); return v; };
-  function ev(node, env, depth) {
-    if (depth > 32) throw new Error('ERR_LIMIT: depth > 32');
-    if (++steps > 10000) throw new Error('ERR_LIMIT: steps > 10000');
-    if ((steps & 255) === 0 && Date.now() > deadlineMs) throw new Error('ERR_TIMEOUT: watchdog 250ms');
-    if (typeof node === 'bigint') return node;
-    if (node && typeof node === 'object' && 'sym' in node) {
-      if (Object.prototype.hasOwnProperty.call(env, node.sym)) return env[node.sym];
-      throw new Error(`ERR_EVAL: unbound ${node.sym}`);
-    }
-    if (!Array.isArray(node) || node.length === 0 || !node[0] || !('sym' in node[0])) {
-      throw new Error('ERR_EVAL: invalid application');
-    }
-    const op = node[0].sym;
-    if (op === 'if') {
-      if (node.length !== 4) throw new Error('ERR_EVAL: if arity');
-      return ev(node[1], env, depth + 1) !== 0n ? ev(node[2], env, depth + 1) : ev(node[3], env, depth + 1);
-    }
-    if (op === 'let') {
-      if (node.length !== 3 || !Array.isArray(node[1])) throw new Error('ERR_EVAL: let syntax');
-      const nextEnv = { ...env };
-      for (const b of node[1]) {
-        if (!Array.isArray(b) || b.length !== 2 || !b[0] || !('sym' in b[0])) throw new Error('ERR_EVAL: let binding');
-        nextEnv[b[0].sym] = ev(b[1], env, depth + 1);
-      }
-      return ev(node[2], nextEnv, depth + 1);
-    }
-    const args = node.slice(1).map((a) => ev(a, env, depth + 1));
-    if (op === '+') return args.reduce((a, b) => chk(a + b), 0n);
-    if (op === '*') return args.reduce((a, b) => chk(a * b), 1n);
-    if (op === '-') {
-      if (args.length === 1) return chk(-args[0]);
-      if (args.length < 2) throw new Error('ERR_EVAL: - arity');
-      return args.slice(1).reduce((a, b) => chk(a - b), args[0]);
-    }
-    if (op === '/' || op === 'mod') {
-      if (args.length !== 2) throw new Error(`ERR_EVAL: ${op} arity`);
-      if (args[1] === 0n) throw new Error('ERR_DIV0');
-      return op === '/' ? chk(args[0] / args[1]) : chk(args[0] % args[1]);
-    }
-    if (op === 'abs') { if (args.length !== 1) throw new Error('ERR_EVAL: abs arity'); return chk(args[0] < 0n ? -args[0] : args[0]); }
-    if (op === 'min' && args.length >= 1) return args.reduce((a, b) => (a < b ? a : b));
-    if (op === 'max' && args.length >= 1) return args.reduce((a, b) => (a > b ? a : b));
-    if (op === '=' && args.length === 2) return args[0] === args[1] ? 1n : 0n;
-    if (op === '<' && args.length === 2) return args[0] < args[1] ? 1n : 0n;
-    if (op === '>' && args.length === 2) return args[0] > args[1] ? 1n : 0n;
-    if (op === '<=' && args.length === 2) return args[0] <= args[1] ? 1n : 0n;
-    if (op === '>=' && args.length === 2) return args[0] >= args[1] ? 1n : 0n;
-    throw new Error(`ERR_EVAL: unknown op ${op}`);
-  }
-  try {
-    const ast = parse(0);
-    if (pos !== toks.length) return { ok: false, err: 'ERR_PARSE: trailing tokens' };
-    const val = ev(ast, Object.create(null), 0);
-    return { ok: true, val: val.toString() };
-  } catch (err) {
-    return { ok: false, err: String(err?.message || err) };
-  }
-}
-const CHUNK_RAW_BYTES = 131072; // 128 KiB raw -> 256 KiB hex per envelope (< 512 KiB limit)
-const MAX_STAGE_BYTES = 2097152; // 2 MiB AOSPKG2 cumulative bound
-
-function bytesToHex(u8) {
-  let s = '';
-  for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, '0');
-  return s;
-}
-
-export function splitAospkg2Wire(rawPkgBytes) {
-  const pkg = copyPrivateBytes(rawPkgBytes);
-  if (pkg.byteLength < 17) return { ok: false, code: 'ERR_CORRUPT', detail: 'AOSPKG2 too short' };
-  const dv = new DataView(pkg.buffer, pkg.byteOffset, pkg.byteLength);
-  const sbLen = dv.getUint32(9, true);
-  if (sbLen < 4 || sbLen > pkg.byteLength - 17) {
-    return { ok: false, code: 'ERR_CORRUPT', detail: 'AOSPKG2 sysbundle length out of range' };
-  }
-  const aosaLen = dv.getUint32(13, true);
-  if (aosaLen <= 0 || aosaLen > sbLen - 4) {
-    return { ok: false, code: 'ERR_CORRUPT', detail: 'AOSPKG2 AOSA1 length out of range' };
-  }
-  const manifestBytes = pkg.subarray(17, 17 + aosaLen);
-  const wasmBytes = pkg.subarray(17 + aosaLen, 13 + sbLen);
-  return {
-    ok: true,
-    manifestBytes,
-    wasmBytes,
-    manifestHex: bytesToHex(manifestBytes),
-    wasmHex: bytesToHex(wasmBytes),
-  };
-}
 
 function ptrTypeCode(ptype) {
   if (ptype === 'touch') return WM_PTR_TOUCH;
@@ -187,13 +66,6 @@ function ptrKindCode(kind) {
   if (kind === 'PTR-CANCEL') return WM_EV_CANCEL;
   if (kind === 'PTR-RETIRE') return WM_EV_RETIRE;
   return 0;
-}
-
-function el(doc, tag, text, cls) {
-  const n = doc.createElement(tag);
-  if (cls) n.className = cls;
-  if (text !== undefined && text !== null) n.textContent = String(text);
-  return n;
 }
 
 export class DesktopV2Shell {
@@ -429,214 +301,12 @@ export class DesktopV2Shell {
     if (this._dom?.termPanel) this._dom.termPanel.hidden = true;
   }
 
-  // Instantiate and run the real compiled alien_term.wasm TC1 (64-page max imported memory) evaluator.
-  async _evalTermWasmDirect(wasmBytes, expr) {
-    const mem = new WebAssembly.Memory({ initial: 16, maximum: 64 });
-    const imports = { env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n } };
-    const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
-    const ex = instance.exports;
-    if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
-    const enc = new TextEncoder().encode(String(expr || ''));
-    const cap = Number(ex.term_buf_cap());
-    if (enc.length > cap) return { ok: false, code: 'ERR_LIMIT', out: 'ERR_LIMIT: expression too long', via: 'alien_term.wasm' };
-    const inPtr = Number(ex.term_buf_ptr());
-    new Uint8Array(mem.buffer, inPtr, enc.length).set(enc);
-    const outLen = Number(ex.term_eval_buf(BigInt(enc.length)));
-    if (outLen < 0) return { ok: false, code: 'ERR_ARG', out: 'ERR_ARG: invalid expression length', via: 'alien_term.wasm' };
-    const outPtr = Number(ex.term_out_ptr());
-    const txt = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(mem.buffer, outPtr, outLen));
-    if (txt.startsWith('ERR_')) return { ok: false, code: txt.split(':')[0], out: txt, via: 'alien_term.wasm' };
-    return { ok: true, out: txt, via: 'alien_term.wasm' };
-  }
-
-  // Lazily fetch & SHA-256-verify alien_term.wasm bytes from manifest pin (or caller-supplied bytes).
-  async _loadTermWasmBytes(opts = {}) {
-    if (opts.termWasmBytes instanceof Uint8Array) return opts.termWasmBytes;
-    if (this._termWasmBytes instanceof Uint8Array) return this._termWasmBytes;
-    const fetchFn = opts.fetchFn || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
-    if (!fetchFn) return null;
-    const url = opts.termWasmUrl || './alien_term.wasm';
-    const resp = await fetchFn(url);
-    if (!resp || !resp.ok) return null;
-    const bytes = new Uint8Array((await resp.arrayBuffer()).slice(0));
-    const pin = opts.expectedTermSha256 || this.shim?.manifest?.workers?.alien_term?.cid;
-    if (pin && typeof crypto?.subtle?.digest === 'function') {
-      const dg = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
-      if (dg !== pin) throw new Error('ERR_CORRUPT: alien_term.wasm sha256 mismatch');
-    }
-    this._termWasmBytes = bytes;
-    return bytes;
-  }
-
-  // Isolated 64-page alien_term.wasm Worker evaluator with hard 250 ms terminate watchdog & 3-in-60s restart budget.
-  async evalTermIsolatedAsync(expr, opts = {}) {
-    const now = opts.nowMs ?? Date.now();
-    this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
-    if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
-      return { ok: false, code: 'ERR_BUDGET', out: 'ERR_BUDGET: 3 restarts in 60s exceeded' };
-    }
-    if (opts.simulateTimeout) {
-      this._termRestarts.push(now);
-      return { ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms' };
-    }
-    if (opts.simulateTrap) {
-      this._termRestarts.push(now);
-      return { ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated' };
-    }
-    let wasmBytes = null;
-    try { wasmBytes = await this._loadTermWasmBytes(opts); } catch (err) {
-      this._termRestarts.push(now);
-      return { ok: false, code: 'ERR_CORRUPT', out: String(err?.message || err) };
-    }
-    const WorkerCtor = opts.WorkerCtor ?? (typeof Worker === 'function' ? Worker : null);
-    if (wasmBytes && WorkerCtor && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !opts.forceSync) {
-      const code = `self.onmessage = async (e) => { try {
-        const mem = new WebAssembly.Memory({ initial: 16, maximum: 64 });
-        const { instance } = await WebAssembly.instantiate(e.data.wasm, { env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n } });
-        const ex = instance.exports; if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
-        const enc = new TextEncoder().encode(String(e.data.expr || ''));
-        if (enc.length > Number(ex.term_buf_cap())) { self.postMessage({ ok: false, err: 'ERR_LIMIT: expression too long' }); return; }
-        new Uint8Array(mem.buffer, Number(ex.term_buf_ptr()), enc.length).set(enc);
-        const outLen = Number(ex.term_eval_buf(BigInt(enc.length)));
-        const txt = outLen < 0 ? 'ERR_ARG: invalid expression length' : new TextDecoder('utf-8').decode(new Uint8Array(mem.buffer, Number(ex.term_out_ptr()), outLen));
-        self.postMessage(txt.startsWith('ERR_') ? { ok: false, err: txt } : { ok: true, val: txt });
-      } catch (err) { self.postMessage({ ok: false, err: 'ERR_TRAP: ' + String(err?.message || err) }); } };`;
-      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      const w = new WorkerCtor(url);
-      this._termWorker = w;
-      return await new Promise((resolve) => {
-        let done = false;
-        const finish = (res) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          try { w.terminate(); } catch (_) {}
-          try { URL.revokeObjectURL(url); } catch (_) {}
-          if (this._termWorker === w) this._termWorker = null;
-          resolve(res);
-        };
-        const timer = setTimeout(() => {
-          this._termRestarts.push(now);
-          finish({ ok: false, code: 'ERR_TIMEOUT', out: 'ERR_TIMEOUT: watchdog 250ms', via: 'alien_term.wasm' });
-        }, opts.watchdogMs ?? TERM_WATCHDOG_MS);
-        w.onmessage = (ev) => {
-          const r = ev.data || { ok: false, err: 'ERR_TRAP: empty reply' };
-          const codeStr = String(r.err || '').split(':')[0];
-          if (!r.ok && (codeStr === 'ERR_TIMEOUT' || codeStr === 'ERR_TRAP')) this._termRestarts.push(now);
-          finish(r.ok ? { ok: true, out: r.val, via: 'alien_term.wasm' } : { ok: false, code: codeStr, out: r.err, via: 'alien_term.wasm' });
-        };
-        w.onerror = () => { this._termRestarts.push(now); finish({ ok: false, code: 'ERR_TRAP', out: 'ERR_TRAP: worker terminated', via: 'alien_term.wasm' }); };
-        w.postMessage({ wasm: wasmBytes, expr });
-      });
-    }
-    if (wasmBytes) {
-      try {
-        const res = await this._evalTermWasmDirect(wasmBytes, expr);
-        if (!res.ok && (res.code === 'ERR_TIMEOUT' || res.code === 'ERR_TRAP')) this._termRestarts.push(now);
-        return res;
-      } catch (err) {
-        this._termRestarts.push(now);
-        return { ok: false, code: 'ERR_TRAP', out: `ERR_TRAP: ${String(err?.message || err)}`, via: 'alien_term.wasm' };
-      }
-    }
-    const ev = evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS));
-    if (!ev.ok && (ev.err.startsWith('ERR_TIMEOUT') || ev.err.startsWith('ERR_TRAP'))) this._termRestarts.push(now);
-    return ev.ok ? { ok: true, out: ev.val, via: 'js_fallback' } : { ok: false, code: ev.err.split(':')[0], out: ev.err, via: 'js_fallback' };
-  }
-
-  // Async AlienTerm (dom=4) command runner: routes eval <expr> through compiled alien_term.wasm (64-page Worker + 250 ms watchdog).
-  async runTermCommandAsync(rawCmd, opts = {}) {
-    if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
-      const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
-      return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
-    }
-    const cmd = String(rawCmd || '').trim();
-    if (!cmd.startsWith('eval ')) return this.runTermCommand(rawCmd, opts);
-    const ev = await this.evalTermIsolatedAsync(cmd.slice(5).trim(), opts);
-    const out = [ev.out];
-    this._termLines.push(`> ${cmd.slice(0, 64)}`, ...out);
-    if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
-    this._renderTermPanel();
-    if (!ev.ok && ev.code === 'ERR_BUDGET') {
-      return { ok: false, code: 'ERR_BUDGET', out: ev.out, output: out, via: ev.via, restartsInWindow: this._termRestarts.length };
-    }
-    return { ok: true, output: out, via: ev.via, code: ev.ok ? 'OK' : ev.code, restartsInWindow: this._termRestarts.length };
-  }
-
-  // Synchronous AlienTerm (dom=4) command runner (non-eval commands & Node sync fallback; traps & timeouts both count against 3/60s budget).
-  runTermCommand(rawCmd, opts = {}) {
-    if (!this.shim || this.shim.locked || this.shim.halted || this.shim.framedRo || !this.shim.appWindows?.has('alien-term')) {
-      const msg = 'ERR_STATE: AlienTerm (dom=4) requires an open window in an unlocked session';
-      return { ok: false, code: 'ERR_STATE', out: msg, output: [msg] };
-    }
-    const now = opts.nowMs ?? Date.now();
-    this._termRestarts = this._termRestarts.filter((t) => now - t < TERM_RESTART_WINDOW_MS);
-    const cmd = String(rawCmd || '').trim();
-    if (!cmd) return { ok: true, output: [] };
-    let out = [];
-    if (cmd === 'help') {
-      out = [
-        'Commands: help | clear | whoami | caps | wm | clip | fs ls | fs cat <name> | eval <expr> | lock',
-      ];
-    } else if (cmd === 'clear') {
-      this._termLines = [];
-      this._renderTermPanel();
-      return { ok: true, output: [] };
-    } else if (cmd === 'whoami' || cmd === 'caps' || cmd === 'wm') {
-      const si = this.selfInfo('alien-term');
-      if (!si || !si.ok) {
-        out = [`ERR: ${si?.code || 'ERR_STATE'}`];
-      } else if (cmd === 'whoami') {
-        out = [si.self_label || 'alien-term (dom=4)'];
-      } else if (cmd === 'caps') {
-        out = [`caps: ${(Array.isArray(si.active_caps) ? si.active_caps : []).join(', ')}`];
-      } else {
-        const g = si.own_window_geom || { x: 0, y: 0, w: 0, h: 0 };
-        out = [`own_window: x=${g.x} y=${g.y} w=${g.w} h=${g.h}`];
-      }
-    } else if (cmd === 'clip') {
-      const lr = this.clipRead('alien-term', 0);
-      out = [lr?.ok ? `local_clip: ${lr.payload || '(empty)'}` : 'local_clip: (empty)'];
-    } else if (cmd === 'fs ls' || cmd.startsWith('fs cat')) {
-      out = ['ERR_PERM: AlienTerm (dom=4) holds zero AlienFS caps'];
-    } else if (cmd === 'lock') {
-      out = ['Hint: Press Ctrl+Alt+L or click Lock / SAK (dom=4 cannot trigger SAK directly).'];
-    } else if (cmd.startsWith('eval ')) {
-      if (this._termRestarts.length >= TERM_RESTART_LIMIT) {
-        const msg = 'ERR_BUDGET: 3 restarts in 60s exceeded';
-        this._termLines.push(`> ${cmd.slice(0, 64)}`, msg);
-        if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
-        this._renderTermPanel();
-        return { ok: false, code: 'ERR_BUDGET', out: msg, output: [msg], restartsInWindow: this._termRestarts.length };
-      }
-      const expr = cmd.slice(5).trim();
-      const ev = opts.simulateTimeout
-        ? { ok: false, err: 'ERR_TIMEOUT: watchdog 250ms' }
-        : (opts.simulateTrap ? { ok: false, err: 'ERR_TRAP: worker terminated' }
-          : evalTermSexp(expr, Date.now() + (opts.watchdogMs ?? TERM_WATCHDOG_MS)));
-      if (ev.ok) {
-        out = [ev.val];
-      } else {
-        if (ev.err.startsWith('ERR_TIMEOUT') || ev.err.startsWith('ERR_TRAP')) this._termRestarts.push(now);
-        out = [ev.err];
-      }
-    } else {
-      out = [`ERR_CMD: unknown command '${cmd.slice(0, 32)}'`];
-    }
-    this._termLines.push(`> ${cmd.slice(0, 64)}`, ...out);
-    if (this._termLines.length > 64) this._termLines = this._termLines.slice(-64);
-    this._renderTermPanel();
-    return { ok: true, output: out, restartsInWindow: this._termRestarts.length };
-  }
-
-  _renderTermPanel() {
-    if (!this._dom || !this._dom.termOut) return;
-    const doc = this._dom.doc;
-    while (this._dom.termOut.firstChild) this._dom.termOut.removeChild(this._dom.termOut.firstChild);
-    for (const line of this._termLines.slice(-24)) {
-      this._dom.termOut.appendChild(el(doc, 'div', line));
-    }
-  }
+  _evalTermWasmDirect(wasmBytes, expr) { return evalTermWasmDirect(wasmBytes, expr); }
+  _loadTermWasmBytes(opts = {}) { return loadTermWasmBytes(this, opts); }
+  evalTermIsolatedAsync(expr, opts = {}) { return evalTermIsolatedAsync(this, expr, opts); }
+  runTermCommandAsync(rawCmd, opts = {}) { return runTermCommandAsync(this, rawCmd, opts); }
+  runTermCommand(rawCmd, opts = {}) { return runTermCommand(this, rawCmd, opts); }
+  _renderTermPanel() { renderTermPanel(this); }
 
   _isTrustedClick(ev) {
     if (ev?.isTrusted === true) return true;
@@ -785,162 +455,14 @@ export class DesktopV2Shell {
     return this.storeBridge;
   }
 
-  // Stage manifest + wasm bytes (automatically chunking via ui_store_chunk when > 128 KiB raw, up to 2 MiB).
-  stageWireBytes(manifestBytes, wasmBytes, report) {
-    const total = manifestBytes.byteLength + wasmBytes.byteLength;
-    if (total > MAX_STAGE_BYTES) return { ok: false, code: 'ERR_LIMIT', detail: 'exceeds 2 MiB AOSPKG2 bound' };
-    if (total <= CHUNK_RAW_BYTES) {
-      return this._execCtrl('ui_store_stage', [], {
-        manifest_hex: bytesToHex(manifestBytes),
-        wasm_hex: bytesToHex(wasmBytes),
-        report,
-      });
-    }
-    const rst = this._execCtrl('ui_store_chunk', ['reset']);
-    if (!rst || !rst.ok) return rst;
-    for (const [kind, buf] of [['manifest', manifestBytes], ['wasm', wasmBytes]]) {
-      for (let off = 0; off < buf.byteLength; off += CHUNK_RAW_BYTES) {
-        const slice = buf.subarray(off, Math.min(buf.byteLength, off + CHUNK_RAW_BYTES));
-        const cr = this._execCtrl('ui_store_chunk', [], { kind, chunk_hex: bytesToHex(slice) });
-        if (!cr || !cr.ok) return cr;
-      }
-    }
-    return this._execCtrl('ui_store_stage', [], { manifest_hex: '', wasm_hex: '', report });
-  }
-
-  // Full lazy hybrid-verified AlienStore install pipeline (verify -> stage -> explicit consent -> commit -> real worker -> finalize).
-  async installPackageBytes(rawPkgBytes, anchorObjOrStr, opts = {}) {
-    let pkgBytes;
-    try {
-      pkgBytes = copyPrivateBytes(rawPkgBytes, MAX_STAGE_BYTES);
-    } catch (e) {
-      return { ok: false, stage: 'wire', code: e?.code || 'ERR_ARG', detail: String(e?.message || e) };
-    }
-    const bridge = this.ensureStoreBridge(opts);
-    const report = await bridge.verifyPackageBytes(pkgBytes, anchorObjOrStr);
-    if (!report || !report.ok) {
-      return { ok: false, stage: 'verify', code: report?.code || 'ERR_VERIFY', report };
-    }
-    const wire = splitAospkg2Wire(pkgBytes);
-    if (!wire.ok) return { ok: false, stage: 'wire', code: wire.code, detail: wire.detail };
-    const stg = this.stageWireBytes(wire.manifestBytes, wire.wasmBytes, report);
-    if (!stg || !stg.ok) return { ok: false, stage: 'stage', code: stg?.code || 'ERR_PERM', res: stg };
-    if (opts.skipPresent !== true && (typeof opts.confirmFn === 'function' || !this._dom)) {
-      const pr = this.storePresent();
-      if (!pr || !pr.ok) return { ok: false, stage: 'present', code: pr?.code || 'ERR_STATE', res: pr };
-    }
-    // Never auto-confirm: require explicit caller confirmFn or interactive TCB modal, defaulting to DENY!
-    const allow = typeof opts.confirmFn === 'function'
-      ? Boolean(await opts.confirmFn(report, stg))
-      : (this._dom ? await this._promptStoreConfirm(report, stg) : false);
-    const dec = this._execCtrl('ui_store_consent_decide', [allow, 1]);
-    if (!dec || !dec.ok || !dec.decided) {
-      return { ok: false, stage: 'consent', code: dec?.code || 'ERR_PERM', res: dec };
-    }
-    const com = this._execCtrl('ui_store_commit', [stg.op_id, stg.reserved_dom]);
-    if (!com || !com.ok) return { ok: false, stage: 'commit', code: com?.code || 'ERR_STALE', res: com };
-    if (typeof opts.launchWorker !== 'function') {
-      return { ok: false, stage: 'worker', code: 'ERR_WASM_ABI', detail: 'validated launchWorker required before finalize' };
-    }
-    const tok = com.launch_token;
-    const workerRes = await opts.launchWorker(wire.wasmBytes, tok, report);
-    if (!workerRes || !workerRes.ok) {
-      return { ok: false, stage: 'worker', code: workerRes?.code || 'ERR_WASM_ABI', worker: workerRes };
-    }
-    const fin = this._execCtrl('ui_store_relaunch', [
-      'finalize', tok.token_id, report.wasm_sha256,
-      tok.boot_id, tok.session_fence_gen, tok.reg_rev, tok.dom, tok.endpoint_gen,
-    ]);
-    if (!fin || !fin.ok) {
-      if (workerRes.worker && typeof workerRes.worker.terminate === 'function') { try { workerRes.worker.terminate(); } catch (_) {} }
-      return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
-    }
-    if (workerRes.worker) this.storeWorkers.set(report.app_id, workerRes.worker);
-    this.storeWasmCache.set(report.app_id, copyPrivateBytes(wire.wasmBytes));
-    return { ok: true, report, staged: stg, committed: com, published: fin, worker: workerRes };
-  }
-
-  // Default lazy verified TC1 Store Worker launcher (validates Wasm 1.0 TC1 ABI before spawn/instantiation).
-  async _launchVerifiedStoreWorker(wasmBytes, tok) {
-    const clean = copyPrivateBytes(wasmBytes);
-    const abi = validateWorkerWasmSchema(clean, { requireStoreAbi: true, maxPages: 64 });
-    if (!abi || !abi.ok) return { ok: false, code: 'ERR_WASM_ABI', detail: abi?.detail || 'invalid TC1 store wasm' };
-    if (typeof Worker === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      const src = `self.onmessage=async(e)=>{try{const{wasmBytes,memMin,memMax}=e.data;const mem=new WebAssembly.Memory({initial:memMin,maximum:memMax});const{instance}=await WebAssembly.instantiate(wasmBytes,{env:{memory:mem,port_exec:()=>0n,port_read:()=>0n,port_wait:()=>0n}});const rc=Number(instance.exports.alien_lib_init());const out=Number(instance.exports.worker_step(400n,260n));self.postMessage({ok:rc===0,out});}catch(err){self.postMessage({ok:false,detail:String(err?.message||err)});}};`;
-      const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-      try {
-        const w = new Worker(url);
-        const ready = await new Promise((resolve) => {
-          const timer = setTimeout(() => resolve({ ok: false, code: 'ERR_TIMEOUT' }), 4000);
-          w.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data || { ok: false }); };
-          w.onerror = () => { clearTimeout(timer); resolve({ ok: false, code: 'ERR_WASM_ABI' }); };
-          w.postMessage({ wasmBytes: clean, memMin: abi.memMin, memMax: abi.memMax });
-        });
-        if (!ready || !ready.ok) { try { w.terminate(); } catch (_) {} return { ok: false, code: ready?.code || 'ERR_WASM_ABI' }; }
-        return { ok: true, token_id: tok.token_id, worker: w, out: ready.out };
-      } finally { URL.revokeObjectURL(url); }
-    }
-    const mem = new WebAssembly.Memory({ initial: abi.memMin, maximum: abi.memMax });
-    const { instance } = await WebAssembly.instantiate(clean, {
-      env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n },
-    });
-    if (Number(instance.exports.alien_lib_init()) !== 0) return { ok: false, code: 'ERR_WASM_ABI' };
-    const out = Number(instance.exports.worker_step(400n, 260n));
-    return { ok: true, token_id: tok.token_id, out, worker: { terminate: () => {} } };
-  }
-
-  relaunchStoreApp(appId) {
-    return this._execCtrl('ui_store_relaunch', [appId]);
-  }
-
-  // Full relaunch flow: mint token -> SHA-256 verify bytes -> boot verified TC1 Worker -> finalize full 6-field launch tuple.
-  async relaunchAndBootStoreApp(appId, opts = {}) {
-    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
-    const rel = this.relaunchStoreApp(appId);
-    if (!rel || !rel.ok || !rel.launch_token) return { ok: false, stage: 'relaunch', code: rel?.code || 'ERR_STATE', res: rel };
-    const tok = rel.launch_token;
-    if (typeof tok.wasm_sha256 !== 'string' || !HEX64_RE.test(tok.wasm_sha256)) {
-      return { ok: false, stage: 'verify', code: 'ERR_INTEGRITY', detail: 'invalid token wasm_sha256' };
-    }
-    let wasmBytes = this.storeWasmCache.get(appId) || null;
-    if (!wasmBytes && typeof opts.loadAppWasmBytes === 'function') wasmBytes = await opts.loadAppWasmBytes(appId);
-    if (!wasmBytes && typeof fetch === 'function') {
-      const sd = this.shim?.manifest?.store_demo || {};
-      const resp = await fetch(`./${sd.wasm_file || 'alien_calc.wasm'}`);
-      if (resp.ok) wasmBytes = new Uint8Array(await resp.arrayBuffer());
-    }
-    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
-    if (!wasmBytes) return { ok: false, stage: 'worker', code: 'ERR_STATE', detail: 'app wasm bytes unavailable' };
-    let cleanBytes;
-    try {
-      cleanBytes = copyPrivateBytes(wasmBytes, MAX_STAGE_BYTES);
-    } catch (e) {
-      return { ok: false, stage: 'verify', code: e?.code || 'ERR_ARG', detail: String(e?.message || e) };
-    }
-    const actualSha = await sha256Hex(cleanBytes);
-    if (this._isFenced()) return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
-    if (actualSha !== tok.wasm_sha256) {
-      return { ok: false, stage: 'verify', code: 'ERR_INTEGRITY', detail: 'relaunched store wasm SHA-256 mismatch' };
-    }
-    const launchFn = typeof opts.launchWorker === 'function' ? opts.launchWorker : (wb, t) => this._launchVerifiedStoreWorker(wb, t);
-    const wres = await launchFn(cleanBytes, tok);
-    if (this._isFenced()) {
-      if (wres?.worker && typeof wres.worker.terminate === 'function') { try { wres.worker.terminate(); } catch (_) {} }
-      return { ok: false, stage: 'relaunch', code: 'ERR_LOCKED' };
-    }
-    if (!wres || !wres.ok) return { ok: false, stage: 'worker', code: wres?.code || 'ERR_WASM_ABI', worker: wres };
-    const fin = this._execCtrl('ui_store_relaunch', [
-      'finalize', tok.token_id, actualSha,
-      tok.boot_id, tok.session_fence_gen, tok.reg_rev, tok.dom, tok.endpoint_gen,
-    ]);
-    if (!fin || !fin.ok) {
-      if (wres.worker && typeof wres.worker.terminate === 'function') { try { wres.worker.terminate(); } catch (_) {} }
-      return { ok: false, stage: 'finalize', code: fin?.code || 'ERR_STALE', res: fin };
-    }
-    if (wres.worker) this.storeWorkers.set(appId, wres.worker);
-    this.storeWasmCache.set(appId, cleanBytes);
-    return { ok: true, relaunch: rel, published: fin, worker: wres };
-  }
+  stageWireBytes(manifestBytes, wasmBytes, report) { return stageWireBytes(this, manifestBytes, wasmBytes, report); }
+  installPackageBytes(rawPkgBytes, anchorObjOrStr, opts = {}) { return installPackageBytes(this, rawPkgBytes, anchorObjOrStr, opts); }
+  _launchVerifiedStoreWorker(wasmBytes, tok) { return launchVerifiedStoreWorker(wasmBytes, tok); }
+  relaunchStoreApp(appId) { return this._execCtrl('ui_store_relaunch', [appId]); }
+  relaunchAndBootStoreApp(appId, opts = {}) { return relaunchAndBootStoreApp(this, appId, opts); }
+  _promptStoreConfirm(report, stg) { return promptStoreConfirm(this, report, stg); }
+  _installCatalogDemoApp() { return installCatalogDemoApp(this); }
+  renderStoreCatalog() { renderStoreCatalog(this); }
 
   uninstallStoreApp(appId) {
     const r = this._execCtrl('ui_store_uninstall', [appId]);
@@ -1189,106 +711,6 @@ export class DesktopV2Shell {
     return pr;
   }
 
-  _promptStoreConfirm(report, stg) {
-    if (this._pendingStoreConfirmResolve) {
-      const prev = this._pendingStoreConfirmResolve;
-      this._pendingStoreConfirmResolve = null;
-      try { prev(false); } catch (_) {}
-    }
-    return new Promise((resolve) => {
-      const doc = this._dom?.doc;
-      if (!doc || !this._dom?.drawer || this._isFenced()) { resolve(false); return; }
-      let settled = false;
-      const finish = (allow) => {
-        if (settled) return;
-        settled = true;
-        if (this._pendingStoreConfirmResolve === finish) this._pendingStoreConfirmResolve = null;
-        if (this._dom?.drawer) this._dom.drawer.hidden = true;
-        resolve(allow);
-      };
-      this._pendingStoreConfirmResolve = finish;
-      this._clearDrawer();
-      this._dom.drawer.hidden = false;
-      this._dom.drawer.appendChild(el(doc, 'div', `TCB Install Consent: ${report.app_name || report.app_id}`, 'v2-modal-title'));
-      this._dom.drawer.appendChild(el(doc, 'div', `Domain #${stg.reserved_dom} | SVN ${report.app_svn} | TC1 Wasm Worker`, 'v2-modal-body'));
-      const row = el(doc, 'div', null, 'v2-modal-actions');
-      const btnOk = el(doc, 'button', 'Allow Install', 'v2-btn-confirm');
-      const btnNo = el(doc, 'button', 'Deny', 'v2-btn-cancel');
-      const pres = this.storePresent();
-      const presMs = pres?.presented_ms || 0;
-      btnOk.addEventListener('click', (ev) => {
-        if (!this._isTrustedClick(ev) || this._isFenced()) return;
-        this.shim?.tickHost?.();
-        const now = this.shim?.kernel?._lastNowMs || 0;
-        if (presMs > 0 && now - presMs < 400) return;
-        finish(true);
-      });
-      btnNo.addEventListener('click', (ev) => {
-        if (!this._isTrustedClick(ev)) return;
-        this.shim?.tickHost?.();
-        finish(false);
-      });
-      row.appendChild(btnOk);
-      row.appendChild(btnNo);
-      this._dom.drawer.appendChild(row);
-    });
-  }
-
-  async _installCatalogDemoApp() {
-    if (typeof fetch !== 'function' || this._isFenced()) return { ok: false, code: 'ERR_STATE' };
-    const sd = this.shim?.manifest?.store_demo || {};
-    const [pr, ar] = await Promise.all([
-      fetch(`./${sd.pkg_file || 'alien_calc.aospkg2'}`),
-      fetch(`./${sd.anchor_file || 'store_anchor.json'}`),
-    ]);
-    if (!pr.ok || !ar.ok || this._isFenced()) return { ok: false, code: 'ERR_STATE' };
-    const pkgBytes = new Uint8Array(await pr.arrayBuffer());
-    const ancText = await ar.text();
-    const res = await this.installPackageBytes(pkgBytes, ancText, {
-      launchWorker: (wb, tok) => this._launchVerifiedStoreWorker(wb, tok),
-    });
-    this.renderStoreCatalog();
-    return res;
-  }
-
-  renderStoreCatalog() {
-    if (!this._dom || !this._dom.drawer) return;
-    const doc = this._dom.doc;
-    const st = this.listStoreApps();
-    const rows = (st && st.ok && st.rows) ? st.rows : {};
-    const calc = rows['org.alien.calc'];
-    const installed = Boolean(calc && calc.state === 2);
-    this._clearDrawer();
-    this._dom.drawer.appendChild(el(doc, 'div', 'AlienStore (Offline Hybrid AOSA1)', 'v2-modal-title'));
-    const card = el(doc, 'div', null, 'v2-store-card');
-    card.appendChild(el(doc, 'div', `AlienCalc (org.alien.calc) - ${installed ? (calc.live ? 'Running' : 'Installed') : 'Available'}`, 'v2-store-name'));
-    const actions = el(doc, 'div', null, 'v2-modal-actions');
-    if (!installed) {
-      const btnInst = el(doc, 'button', 'Install AlienCalc', 'v2-btn-confirm');
-      btnInst.addEventListener('click', (ev) => {
-        if (!this._isTrustedClick(ev) || this._isFenced()) return;
-        if (typeof this.opts.onStoreInstallClick === 'function') this.opts.onStoreInstallClick('org.alien.calc');
-        else this._installCatalogDemoApp().catch(() => {});
-      });
-      actions.appendChild(btnInst);
-    } else {
-      const btnRun = el(doc, 'button', 'Launch', 'v2-btn-confirm');
-      btnRun.addEventListener('click', (ev) => {
-        if (!this._isTrustedClick(ev) || this._isFenced()) return;
-        this.relaunchAndBootStoreApp('org.alien.calc').then(() => this.renderStoreCatalog()).catch(() => {});
-      });
-      const btnUn = el(doc, 'button', 'Uninstall', 'v2-btn-cancel');
-      btnUn.addEventListener('click', (ev) => {
-        if (!this._isTrustedClick(ev) || this._isFenced()) return;
-        this.uninstallStoreApp('org.alien.calc'); this.renderStoreCatalog();
-      });
-      actions.appendChild(btnRun);
-      actions.appendChild(btnUn);
-    }
-    card.appendChild(actions);
-    this._dom.drawer.appendChild(card);
-  }
-
   bindDom(doc = globalThis.document) {
     if (!doc || typeof doc.getElementById !== 'function') return;
     const audioPanel = doc.getElementById('audio-monitor-panel');
@@ -1297,31 +719,7 @@ export class DesktopV2Shell {
     const btnTerm = doc.getElementById('btn-launch-term');
     const btnAudio = doc.getElementById('btn-audio-monitor');
     const btnWireless = doc.getElementById('btn-wireless-panel');
-    let termOut = null;
-    let termInput = null;
-    if (termPanel && !termPanel.firstChild) {
-      termPanel.appendChild(el(doc, 'div', 'AlienTerm (dom=4, --caps none)', 'v2-modal-title'));
-      termOut = el(doc, 'div', null, 'v2-term-out');
-      const row = el(doc, 'div', null, 'v2-term-row');
-      const inp = doc.createElement('input');
-      inp.type = 'text';
-      inp.className = 'v2-term-input';
-      inp.setAttribute('aria-label', 'AlienTerm command');
-      inp.placeholder = 'help | whoami | eval (+ 20 22)';
-      termInput = inp;
-      const runBtn = el(doc, 'button', 'Run', 'v2-btn-confirm');
-      const execInput = () => {
-        const v = inp.value;
-        inp.value = '';
-        void this.runTermCommandAsync(v);
-      };
-      runBtn.addEventListener('click', execInput);
-      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') execInput(); });
-      row.appendChild(inp);
-      row.appendChild(runBtn);
-      termPanel.appendChild(termOut);
-      termPanel.appendChild(row);
-    }
+    const { termOut, termInput } = mountTermPanelDom(doc, termPanel, (v) => { void this.runTermCommandAsync(v); });
     this._dom = {
       doc,
       banner: doc.getElementById('viewport-too-small-banner'),

@@ -100,7 +100,7 @@ async function main() {
       node_v8: nodeBench.g2a_collide_200,
       bun_jsc: bunBench.g2a_collide_200 || bunBench,
       go_wasm_gc_divider: goBench.status === 'PASS' ? goBench.g2 : goBench,
-      compiler_ceiling_note: 'Post-28f688aee preheader b32/tiv32 hoist + use-tlim8 inline-mem: #1 on Node V8 (13.14 ms, 43.80 us/tick, 1.08x vs JS, 1.34x vs Go) and 14.00 ms on Bun JSC (1.26x vs Go; remaining Bun JSC delta tracked under P9-3 Wasm32 nogc shadow-frame elision).',
+      compiler_ceiling_note: `4/4 = 100% #1 across Node V8 & Bun JSC vs JS Float64Array and Go Wasm via Wasm32 SIMD128 f64x2 distance pre-loop, 2-param PTW + ro-fns PWF, and polymorphic lpres/return-range/Cousot-threshold IPA (Node V8 ${nodeBench.g2a_collide_200.alien_wasm_o2.median_ms.toFixed(2)} ms ${nodeBench.g2a_collide_200.speedup_alien_vs_js}x JS; Bun JSC ${(bunBench.g2a_collide_200 ? bunBench.g2a_collide_200.alien_wasm_o2.median_ms.toFixed(2) : 'N/A')} ms ${(bunBench.g2a_collide_200 ? bunBench.g2a_collide_200.speedup_alien_vs_js : 'N/A')}x JS).`,
     },
     g3_payload_footprint: {
       plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),

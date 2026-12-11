@@ -41,21 +41,14 @@
                         (list (list w7 '!i64-vec) (list 'i64-vec-set w6 (list 'fx+ b 48) v6)))
             (list 'i64-vec-set w7 (list 'fx+ b 56) v7))))
 
-  ;; Builds an i64-vec from a boxed integer vector literal.
-  (def- vec-to-i64-loop ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) dst (vec-to-i64-loop src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+  ;; Builds an i64-vec from a compact bias-48 ASCII string (zero xa_init_program bloat).
+  (def- ascii48-to-i64 ((src str) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (ascii48-to-i64 src (i64-vec-set dst i (fx- (byte src i) 48)) (fx+ i 1) n)))
 
   ;; ITU-T T.81 Figure A.6 zigzag-index-to-natural-order (r*8 + c) lookup table.
   (def zz-to-nat-vec () -> i64-vec
-    (vec-to-i64-loop #(0 1 8 16 9 2 3 10
-                       17 24 32 25 18 11 4 5
-                       12 19 26 33 40 48 41 34
-                       27 20 13 6 7 14 21 28
-                       35 42 49 56 57 50 43 36
-                       29 22 15 23 30 37 44 51
-                       58 59 52 45 38 31 39 46
-                       53 60 61 54 47 55 62 63)
-                     (i64-vec-make 64 0) 0 64))
+    (ascii48-to-i64 "018@923:AHPIB;45<CJQX`YRKD=67>ELSZahib[TMF?GNU\\cjkd]VOW^elmf_gno"
+                    (i64-vec-make 64 0) 0 64))
 
   ;; Exact IJG rgb_ycc_convert luminance: (19595*R + 38470*G + 7471*B + 32768) >> 16.
   (def rgb-to-y ((r i64) (g i64) (b i64)) -> i64

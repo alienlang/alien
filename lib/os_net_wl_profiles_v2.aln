@@ -764,7 +764,7 @@
           nil
           (vbuf-radios-ok w (fx+ off 33) (fx+ i 1) nr)))))
 
-  ;; Walk and validate nf firmware rows (46 B fixed + nops * 5 B), checking both radio_id and fw_id at off+4.
+  ;; Walk and validate nf firmware rows (46 B fixed + nops * 5 B), checking radio_id, fw_id, and WV1 n_init_ops in 1..32.
   (def- vbuf-fws ((w &u8-vec) (off i64) (n i64) (i i64) (nf i64)) -> i64
     (cond
       ((fx>= i nf) off)
@@ -775,7 +775,7 @@
               (fwlen (u8-vec-u32-at w (fx+ off 9)))
               (nops (u8-vec-ref w (fx+ off 45)))
               (nxt (fx+ (fx+ off 46) (fx* nops 5))))
-         (if (or (fx= rid 0) (fx= fwid 0) (fx= fwlen 0) (fx> nxt n))
+         (if (or (fx= rid 0) (fx= fwid 0) (fx= fwlen 0) (fx< nops 1) (fx> nops 32) (fx> nxt n))
            -1
            (vbuf-fws w nxt n (fx+ i 1) nf))))))
 
@@ -850,8 +850,10 @@
              (bpr (fxshr w4 24)))
         (if (or (not (fx= (fxand vf 240) 0)) (fx< mbc 1) (fx> mbc 4)
                 (not (fx= (u8-vec-u16-at w (fx+ off 8)) (fxshl nr 8)))
-                (and (not (fx= (fxand vf 4) 0))
-                     (or (fx= pifc-le 0) (fx= bifc-le 0) (fx= pifc-le bifc-le) (fx>= ppr bpr))))
+                (if (not (fx= (fxand vf 4) 0))
+                  (or (fx= pifc-le 0) (fx= bifc-le 0) (fx= pifc-le bifc-le) (fx< ppr 1) (fx>= ppr bpr))
+                  (or (not (fx= (fxand vf 8) 0))
+                      (not (fx= pifc-le 0)) (not (fx= bifc-le 0)) (not (fx= ppr 0)) (not (fx= bpr 0)))))
           0
           (let* ((o1 (fx+ (fx+ off 10) (fx* 6 nr)))
                  (want-bw (fxor (fxshl (fxand (fxshr nw 8) 255) 16) (fxshl (fxand nw 255) 24)))
@@ -878,15 +880,15 @@
                 (fx> (fx+ o1 2) n) (not (vbuf-radios-ok w 13 0 nr)))
           0
           (let* ((nf (u8-vec-u16-at w o1))
-                 (o2 (vbuf-fws w (fx+ o1 2) n 0 nf)))
+                 (o2 (if (fx> nf 16) -1 (vbuf-fws w (fx+ o1 2) n 0 nf))))
             (if (or (fx< o2 0) (fx> (fx+ o2 2) n))
               0
               (let* ((nw (u8-vec-u16-at w o2))
-                     (o3 (vbuf-wlans w (fx+ o2 2) n 0 nw)))
+                     (o3 (if (fx> nw 32) -1 (vbuf-wlans w (fx+ o2 2) n 0 nw))))
                 (if (or (fx< o3 0) (fx> (fx+ o3 6) n) (not (fx= (u8-vec-u32-at w o3) 0)))
                   0
                   (let* ((nww (u8-vec-u16-at w (fx+ o3 4)))
-                         (o4 (vbuf-wwans w (fx+ o3 6) n 0 nww)))
+                         (o4 (if (fx> nww 8) -1 (vbuf-wwans w (fx+ o3 6) n 0 nww))))
                     (if (fx< o4 0) 0 (vbuf-v2-tail w o4 n nr nw)))))))))))
 
   ;; Single-pass check+encode for WlRadioRow list (33 B each, max 4 rows, wire <= 508).

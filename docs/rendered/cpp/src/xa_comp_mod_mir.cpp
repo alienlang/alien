@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3751,6 +3751,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_compile_air_a64_to_elf_packed(auto forms) {
   return xa_be_a64_compile_elf_packed(forms);
+}
+
+/// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed AArch64 ELF64 binary with actor stash ops admitted.
+// effects: (!jit !io !try)
+[[nodiscard]] AlVal xa_compile_air_a64_to_elf_eval(auto forms) {
+  return xa_be_a64_compile_elf_eval(forms);
 }
 
 /// Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.

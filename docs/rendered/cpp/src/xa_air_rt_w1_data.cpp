@@ -8961,24 +8961,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("if"),
-            sexp(
-              al_sym("and"),
-              sexp(al_sym(">="), al_sym("n"), int64_t{64}),
-              sexp(
-                al_sym("!="),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
-                  int64_t{0}
-                ),
-                int64_t{0}
-              )
-            ),
-            sexp(al_sym("tailcall"), "rt_w1x_eq_bytes_avx", al_sym("pa"), al_sym("pb"), al_sym("n"))
-          ),
-          sexp(
-            al_sym("if"),
             sexp(al_sym(">="), al_sym("n"), int64_t{16}),
             sexp(
               al_sym("let"),
@@ -8988,20 +8970,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym(">="), al_sym("n"), int64_t{32}),
+                sexp(al_sym("<="), al_sym("n"), int64_t{32}),
                 sexp(
-                  al_sym("let"),
+                  al_sym("ret"),
                   sexp(
+                    al_sym("select"),
                     sexp(
-                      al_sym("k"),
-                      al_sym("i64"),
-                      sexp(al_sym("shr"), sexp(al_sym("-"), al_sym("n"), int64_t{1}), int64_t{5})
-                    )
-                  ),
-                  sexp(
-                    al_sym("if"),
-                    sexp(
-                      al_sym("!="),
+                      al_sym("=="),
                       sexp(
                         al_sym("and"),
                         sexp(
@@ -9012,13 +8987,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
                               al_sym("vload"),
                               sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
                               al_sym("a"),
-                              sexp(al_sym("-"), al_sym("n"), int64_t{32})
+                              int64_t{0}
                             ),
                             sexp(
                               al_sym("vload"),
                               sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
                               al_sym("b"),
-                              sexp(al_sym("-"), al_sym("n"), int64_t{32})
+                              int64_t{0}
                             )
                           )
                         ),
@@ -9043,71 +9018,44 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       ),
                       int64_t{65535}
                     ),
-                    sexp(al_sym("ret"), int64_t{0})
-                  ),
-                  sexp(
-                    al_sym("while"),
-                    sexp(al_sym(">"), al_sym("k"), int64_t{0}),
-                    sexp(
-                      al_sym("if"),
-                      sexp(
-                        al_sym("!="),
-                        sexp(
-                          al_sym("and"),
-                          sexp(
-                            al_sym("vmask"),
-                            sexp(
-                              al_sym("veq"),
-                              sexp(
-                                al_sym("vload"),
-                                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                                al_sym("a"),
-                                int64_t{0}
-                              ),
-                              sexp(
-                                al_sym("vload"),
-                                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                                al_sym("b"),
-                                int64_t{0}
-                              )
-                            )
-                          ),
-                          sexp(
-                            al_sym("vmask"),
-                            sexp(
-                              al_sym("veq"),
-                              sexp(
-                                al_sym("vload"),
-                                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                                al_sym("a"),
-                                int64_t{16}
-                              ),
-                              sexp(
-                                al_sym("vload"),
-                                sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                                al_sym("b"),
-                                int64_t{16}
-                              )
-                            )
-                          )
-                        ),
-                        int64_t{65535}
-                      ),
-                      sexp(al_sym("ret"), int64_t{0})
-                    ),
-                    sexp(al_sym("set!"), al_sym("a"), sexp(al_sym("ptr+"), al_sym("a"), int64_t{32})),
-                    sexp(al_sym("set!"), al_sym("b"), sexp(al_sym("ptr+"), al_sym("b"), int64_t{32})),
-                    sexp(al_sym("set!"), al_sym("k"), sexp(al_sym("-"), al_sym("k"), int64_t{1}))
-                  ),
-                  sexp(al_sym("ret"), int64_t{1})
+                    int64_t{1},
+                    int64_t{0}
+                  )
                 )
               ),
               sexp(
-                al_sym("ret"),
+                al_sym("if"),
                 sexp(
-                  al_sym("select"),
+                  al_sym("and"),
+                  sexp(al_sym(">="), al_sym("n"), int64_t{64}),
                   sexp(
-                    al_sym("=="),
+                    al_sym("!="),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("i64"),
+                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                      int64_t{0}
+                    ),
+                    int64_t{0}
+                  )
+                ),
+                sexp(al_sym("tailcall"), "rt_w1x_eq_bytes_avx", al_sym("pa"), al_sym("pb"), al_sym("n"))
+              ),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(al_sym("a0"), al_sym("ptr"), al_sym("a")),
+                  sexp(al_sym("b0"), al_sym("ptr"), al_sym("b")),
+                  sexp(
+                    al_sym("k"),
+                    al_sym("i64"),
+                    sexp(al_sym("shr"), sexp(al_sym("-"), al_sym("n"), int64_t{1}), int64_t{5})
+                  )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("!="),
                     sexp(
                       al_sym("and"),
                       sexp(
@@ -9118,13 +9066,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
                             al_sym("vload"),
                             sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
                             al_sym("a"),
-                            int64_t{0}
+                            sexp(al_sym("-"), al_sym("n"), int64_t{32})
                           ),
                           sexp(
                             al_sym("vload"),
                             sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
                             al_sym("b"),
-                            int64_t{0}
+                            sexp(al_sym("-"), al_sym("n"), int64_t{32})
                           )
                         )
                       ),
@@ -9149,9 +9097,63 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     ),
                     int64_t{65535}
                   ),
-                  int64_t{1},
-                  int64_t{0}
-                )
+                  sexp(al_sym("ret"), int64_t{0})
+                ),
+                sexp(
+                  al_sym("while"),
+                  sexp(al_sym(">"), al_sym("k"), int64_t{0}),
+                  sexp(
+                    al_sym("if"),
+                    sexp(
+                      al_sym("!="),
+                      sexp(
+                        al_sym("and"),
+                        sexp(
+                          al_sym("vmask"),
+                          sexp(
+                            al_sym("veq"),
+                            sexp(
+                              al_sym("vload"),
+                              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                              al_sym("a"),
+                              int64_t{0}
+                            ),
+                            sexp(
+                              al_sym("vload"),
+                              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                              al_sym("b"),
+                              int64_t{0}
+                            )
+                          )
+                        ),
+                        sexp(
+                          al_sym("vmask"),
+                          sexp(
+                            al_sym("veq"),
+                            sexp(
+                              al_sym("vload"),
+                              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                              al_sym("a"),
+                              int64_t{16}
+                            ),
+                            sexp(
+                              al_sym("vload"),
+                              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                              al_sym("b"),
+                              int64_t{16}
+                            )
+                          )
+                        )
+                      ),
+                      int64_t{65535}
+                    ),
+                    sexp(al_sym("ret"), int64_t{0})
+                  ),
+                  sexp(al_sym("set!"), al_sym("a"), sexp(al_sym("ptr+"), al_sym("a"), int64_t{32})),
+                  sexp(al_sym("set!"), al_sym("b"), sexp(al_sym("ptr+"), al_sym("b"), int64_t{32})),
+                  sexp(al_sym("set!"), al_sym("k"), sexp(al_sym("-"), al_sym("k"), int64_t{1}))
+                ),
+                sexp(al_sym("ret"), int64_t{1})
               )
             )
           ),

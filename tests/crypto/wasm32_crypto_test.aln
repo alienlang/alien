@@ -51,14 +51,16 @@
        "  }\n"
        "  throw Error('missing function names for shaking check');\n"
        "}\n"
-       "if (+status === 74 || +status === 75) {\n"
+       "if (+status === 74 || +status === 75 || +status === 76) {\n"
        "  const [section] = WebAssembly.Module.customSections(mod, 'name');\n"
        "  assert(section, 'missing name section for shaking check');\n"
        "  const names = functionNames(section);\n"
-       "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
+       "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : (+status === 75 ? 'rt_b_sha256' : 'webauth/jwt-verify-hs256-opts');\n"
        "  assert(names.includes(expected), `missing ${expected}`);\n"
-       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa',\n"
-       "                        'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
+       "  const banned = ['crypto_mlkem', 'crypto_mldsa',\n"
+       "                  'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'];\n"
+       "  if (+status === 76) banned.push('ed25519', 'sha512', 'crypto_scalar25519', 'crypto_field25519', 'crypto_p256', 'rt_w1d_ecc');\n"
+       "  for (const prefix of banned)\n"
        "    assert(!names.some(name => name.includes(prefix)), `unexpected retained symbol: ${prefix}`);\n"
        "}\n"
        "let host = {};\n"
@@ -130,19 +132,20 @@
 ;; Validate the transcript and report process-inclusive SHA-256 throughput separately.
 (def- run ((label str) (prefix (list str)) (driver str) (bench str)) -> i64 (!io !exec)
   (run-case label prefix driver 72)
-  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 20 transcript pins"))
+  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 21 transcript pins"))
   (let* ((elapsed (run-case (cat label ": SHA-256 throughput") prefix bench 73))
          (ms (if (< elapsed 1) 1 elapsed)))
     (print (cat "[TIME] " label ": 64.125 MiB in " (str ms) " ms (" (str (/ 64125 ms)) " MiB/s, including startup)")))
   0)
 
 ;; Run the minimal binaries as well as the full and benchmark fixtures on each discovered engine.
-(def- run-wasm ((exe (? str)) (name str) (target str) (js str) (full str) (perf str) (field str) (hash str)) -> i64 (!io !exec)
+(def- run-wasm ((exe (? str)) (name str) (target str) (js str) (full str) (perf str) (field str) (hash str) (hs256 str)) -> i64 (!io !exec)
   (if (null exe)
     (progn (print (cat "[SKIP] " target " crypto parity: " name " not found")) 0)
     (let ((prefix (list exe js target)) (label (cat target "/" name)))
       (run-case (cat label " field25519 smoke") prefix field 74)
       (run-case (cat label " crypto smoke") prefix hash 75)
+      (run-case (cat label " webauth_hs256 smoke") prefix hs256 76)
       (run label prefix full perf))))
 
 ;; Compile the driver, benchmark and minimal probes once per Wasm target, not once per engine.
@@ -157,9 +160,17 @@
          (hash (minimal dir target "crypto_sha256"
                  (cat "(import crypto :as c)\n(export xa-cli-main)\n"
                       "(def xa-cli-main () -> i64 (if (equal (c/sha256-hex \"abc\")"
-                      " \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") 75 1))\n") 114688)))
-    (run-wasm node "node" target js full perf field hash)
-    (run-wasm bun "bun" target js full perf field hash)))
+                      " \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") 75 1))\n") 114688))
+         (hs256 (minimal dir target "webauth_hs256"
+                  (cat "(import result :as r)\n(import webauth :as wa)\n(export xa-cli-main)\n"
+                       "(def xa-cli-main () -> i64\n"
+                       "  (let* ((k \"0123456789abcdef0123456789abcdef\")\n"
+                       "         (want \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjIwMH0.wXGqYfd2zHQhC5mBf-AU8qP-HUmiv52QZ25qW2Whz60\")\n"
+                       "         (tok (match (wa/jwt-sign-hs256 k \"{\\\"exp\\\":200}\") ((r/Ok v) v) ((r/Err _) \"\")))\n"
+                       "         (ok (match (wa/jwt-verify-hs256-opts k tok (wa/jwt-default-opts 100)) ((r/Ok p) (equal p \"{\\\"exp\\\":200}\")) ((r/Err _) nil))))\n"
+                       "    (if (and (equal tok want) ok) 76 1)))\n") 245760)))
+    (run-wasm node "node" target js full perf field hash hs256)
+    (run-wasm bun "bun" target js full perf field hash hs256)))
 
 ;; Share the same deterministic fixture and benchmark between native and both Wasm targets.
 (def- suite ((dir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !fs-ro !exec)

@@ -505,6 +505,7 @@ typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
 #include "rt_device_abi.h"
 
 #define RT_XFORM_MAX_FNS 25
+#define RT_FLASH_DET_MAX_FNS 9
 #define RT_VIT_MAX_FNS 48
 
 typedef struct {
@@ -685,12 +686,20 @@ typedef struct {
     CUmodule xform_mod;
     CUfunction xform_fn[RT_XFORM_MAX_FNS];
     int xform_sm_count;
+    /* SET_DETERMINISTIC embedding backward module (RT_CUDA_XFORM_DET_PTX), loaded on first deterministic use. */
+    CUmodule xform_det_mod;
+    CUfunction xform_det_fn;
+    uint64_t xform_det_launches; /* deterministic XFORM_EMBED_BWD launches (INFO xform_det_embed_launches) */
     /* Built-in PTX FlashAttention kernels indexed by dtype, then head dimension. */
     struct {
         CUmodule mod, bwd_v2_mod;
         CUfunction fwd[2][3], decode[2][3], delta[2], dq[2][3], dkv[2][3];
         CUfunction bwd_v2_fn[2]; /* [0]=BHSD, [1]=BSHD D=128 BN=128/BM=64 staggered */
         uint64_t bwd_v2_launches;
+        /* SET_DETERMINISTIC training backward module (RT_CUDA_FLASH_DET_PTX), loaded on first deterministic use. */
+        CUmodule det_mod;
+        CUfunction det_fn[RT_FLASH_DET_MAX_FNS];
+        uint64_t det_launches; /* deterministic training backward launches (INFO flash_det_bwd_launches) */
     } flash;
     /* Split-K GQA decode module (additive, rt_cuda_flash_attn.h). */
     struct {

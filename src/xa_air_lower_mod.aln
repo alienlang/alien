@@ -2956,8 +2956,8 @@
           lr
           (let* ((fns0 (car (cdr lr)))
                  (data (cdr (cdr lr)))
-                 (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 has-ext) cmod tfn cb-map))
-                 (mattrs (if has-ext (list "target-independent" "privileged") (list "target-independent"))))
+                 (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
+                 (mattrs (list "target-independent")))
             (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))
 
 ;; Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.

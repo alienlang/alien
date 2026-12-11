@@ -1,0 +1,88 @@
+;;; tests/game/test_v10_compiler_soundness.aln -- Adversarial edge-case regression suite for:
+;;;   1. Wasm32 SIMD128 f64x2 early-exit 2D distance search (lane 0/1/both/odd-tail/NaN/eq/empty/offset)
+;;;   2. 2-param PTW + read-only PWF + shared-vector fail-closed fallback
+;;;   3. Polymorphic length-preserving IPA (`lpres` with distinct lengths 5 and 20)
+;;;   4. Cousot threshold widening past 1048576 (`1050000` iterations)
+
+(def- find-hit ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64
+  (if (fx< j n)
+    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)))
+      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j
+        (find-hit xs ys (fx+ j 1) n xi yi)))
+    n))
+
+;; Polymorphic length-preserving filler called on two distinct lengths (5 and 20).
+(def- fill-far ((v !f64-vec) (i i64) (n i64) (val f64)) -> !f64-vec
+  (if (fx>= i n) v (fill-far (f64-vec-set v i val) (fx+ i 1) n val)))
+
+;; 2-param PTW + ro-fns PWF kernel mutating both xs and ys while calling read-only find-hit.
+(def- bump-hits ((xs !f64-vec) (ys !f64-vec) (j i64) (n i64) (xi f64) (yi f64) (acc i64)) -> i64
+  (let ((h (find-hit xs ys j n xi yi)))
+    (if (fx>= h n) acc
+      (bump-hits (f64-vec-set xs h 999.0) (f64-vec-set ys h 999.0) (fx+ h 1) n xi yi (fx+ acc 1)))))
+
+;; Shared-vector (non-unique) caller verifying 2-param PTW/PWF fails closed without mutating caller's copy.
+(def- bump-shared ((xs f64-vec) (ys f64-vec) (j i64) (n i64) (xi f64) (yi f64) (acc i64)) -> (pair f64-vec i64)
+  (let ((h (find-hit xs ys j n xi yi)))
+    (if (fx>= h n) (cons ys acc)
+      (bump-shared (f64-vec-set xs h 999.0) (f64-vec-set ys h 888.0) (fx+ h 1) n xi yi (fx+ acc 1)))))
+
+;; Counter loop exceeding Cousot widening threshold 1048576 (tests 2nd-step widening to unbounded).
+(def- count-over-thresh ((i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim) acc (count-over-thresh (fx+ i 1) lim (fx+ acc (fxand i 3)))))
+
+(def- run-all () -> i64
+  (let* (;; Test 1: lane 0, lane 1, both lanes, odd tail, exact boundary 784.0, NaN in lane 0
+         (x9 (fill-far (f64-vec-make 9 100.0) 0 9 100.0))
+         (y9 (fill-far (f64-vec-make 9 100.0) 0 9 100.0))
+         ;; Lane 0 hit at idx 2
+         (x-l0 (f64-vec-set x9 2 0.0)) (y-l0 (f64-vec-set y9 2 0.0))
+         (h-l0 (find-hit x-l0 y-l0 0 9 0.0 0.0))
+         ;; Lane 1 hit at idx 3
+         (x-l1 (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 3 0.0))
+         (y-l1 (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 3 0.0))
+         (h-l1 (find-hit x-l1 y-l1 0 9 0.0 0.0))
+         ;; Both lanes 4 and 5 hit -> must return 4
+         (x-b (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 4 0.0) 5 0.0))
+         (y-b (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 4 0.0) 5 0.0))
+         (h-both (find-hit x-b y-b 0 9 0.0 0.0))
+         ;; Odd scalar tail hit at idx 8
+         (x-od (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 8 0.0))
+         (y-od (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 8 0.0))
+         (h-odd (find-hit x-od y-od 0 9 0.0 0.0))
+         ;; Exact boundary dx=28.0, dy=0.0 => d2=784.0 (NOT < 784.0) at idx 2, real hit at idx 5
+         (x-eq (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 28.0) 5 0.0))
+         (y-eq (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 0.0) 5 0.0))
+         (h-eq (find-hit x-eq y-eq 0 9 0.0 0.0))
+         ;; NaN in lane 0 (idx 2), valid hit in lane 1 (idx 3)
+         (nan (f64/ 0.0 0.0))
+         (x-nan (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 nan) 3 0.0))
+         (y-nan (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 0.0) 3 0.0))
+         (h-nan (find-hit x-nan y-nan 0 9 0.0 0.0))
+         ;; Empty & non-zero start j
+         (h-empty (find-hit x-l0 y-l0 9 9 0.0 0.0))
+         (h-miss (find-hit x-l0 y-l0 3 9 0.0 0.0))
+         ;; Test 2: polymorphic lpres with lengths 5 and 20
+         (v5 (fill-far (f64-vec-make 5 0.0) 0 5 100.0))
+         (v20 (fill-far (f64-vec-make 20 0.0) 0 20 100.0))
+         (lp-ok (and (fx= (f64-vec-len v5) 5) (fx= (f64-vec-len v20) 20)))
+         ;; Test 3: 2-param PTW + ro-fns PWF (3 hits at 1, 4, 17)
+         (cnt (bump-hits
+                (f64-vec-set (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 20 100.0) 0 20 100.0) 1 0.0) 4 0.0) 17 0.0)
+                (f64-vec-set (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 20 100.0) 0 20 100.0) 1 0.0) 4 0.0) 17 0.0)
+                0 20 0.0 0.0 0))
+         ;; Shared-vector non-corruption check
+         (sy0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
+         (sx0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
+         (sr (bump-shared sx0 sy0 0 5 0.0 0.0 0))
+         (shared-ok (and (fx= (cdr sr) 1) (f64= (f64-vec-ref sy0 2) 0.0) (f64= (f64-vec-ref (car sr) 2) 888.0)))
+         ;; Test 4: Cousot widening past 1048576
+         (big-c (count-over-thresh 0 1050000 0))
+         (big-ok (fx= big-c 1575000)))
+    (if (and (fx= h-l0 2) (fx= h-l1 3) (fx= h-both 4) (fx= h-odd 8)
+             (fx= h-eq 5) (fx= h-nan 3) (fx= h-empty 9) (fx= h-miss 9)
+             lp-ok (fx= cnt 3) shared-ok big-ok)
+      1 0)))
+
+(def main () -> i64
+  (if (fx= (run-all) 1) 0 1))

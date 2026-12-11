@@ -463,7 +463,12 @@
                  (reg-run "M7 butterworth unit-circle poles" (lambda () -> bool (reg-m7))))
             (fx+ (reg-run "M8 yin scaling, biquad stability, rms compressor scaling" (lambda () -> bool (reg-m8)))
                  (fx+ (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))
-                      (reg-run "M10 NaN amp-to-db/kaiser-beta and extreme SOS gain scaling" (lambda () -> bool (reg-m10))))))))
+                      (fx+ (reg-run "M10 NaN amp-to-db/kaiser-beta and extreme SOS gain scaling" (lambda () -> bool (reg-m10)))
+                           (reg-run "R445 bessel-i0e large finite x > 2.86e307"
+                                    (lambda () -> bool
+                                      (let ((v (dc/dsp-bessel-i0e 5.0e307)))
+                                        (and (dc/dsp-finite-p v)
+                                             (f64< (dc/dsp-fabs (f64- (f64/ v 5.641895835477563e-155) 1.0)) 1.0e-12)))))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)

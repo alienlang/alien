@@ -21,7 +21,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - The local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
 - **One AST from Transformer blocks down to PTX**:
   - Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, and static SIMT barrier and 32-bank SMEM verification share one representation.
-  - Backed by **508 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `299` hand-modeled in `bench/verify/ml/*.lean`), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
+  - Backed by **600 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
 
 ---
 
@@ -39,7 +39,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
 - **Verification & Performance Engineers**:
   - *Jump to*: [Full-Stack Verifiability](#full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks), [Full-Stack Inference & Closed-Loop RLVR](#full-stack-inference-and-closed-loop-online-rlvr).
-  - *Verification*: 508 Lean 4 `0 sorry` theorems (`209` extracted across `10` pure modules + `299` hand-modeled in `bench/verify/ml/*.lean`).
+  - *Verification*: 600 Lean 4 `0 sorry` theorems (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
   - *Testing & hardening*: 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, and TSan/ASan/UBSan/DST suites.
   - *Performance*: AVX-512F CPU microkernels, SHM-IPC quantized inference, and closed-loop online RLVR.
 - **GPU Infrastructure / Ops** -> [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80)
@@ -145,7 +145,7 @@ Do not modify input files while a reader is open.
 - **Static Kernel Safety**:
   - *PyTorch + Triton + NCCL*: Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync`.
   - *Alien-ML (`ml`)*: Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer (`gpu_bank_check.aln`), `cp.async` drain checks, `:alias` RMW checks, and non-trapping `_err_flag` fault model.
-  - *Formal Proofs*: Backed by **508 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `299` hand-modeled).
+  - *Formal Proofs*: Backed by **600 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `391` hand-modeled).
 - **Distributed Safety**:
   - *PyTorch + Triton + NCCL*: Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout.
   - *Alien-ML (`ml`)*: Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED`.
@@ -1607,7 +1607,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Alien-ML pairs runtime test suites with **end-to-end machine-checked verification**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### Lean 4 `0 sorry` Proof Corpus (508 Theorems)
+### Lean 4 `0 sorry` Proof Corpus (600 Theorems)
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
@@ -1620,13 +1620,13 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`299` theorems, `0 sorry`, `0 sorryAx`)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`391` theorems, `0 sorry`, `0 sorryAx`)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
-  - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`114`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
-  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`42`): TBE and Jagged-HSTU CSR offset-table monotonicity and zero-OOB segment bounds, serving-pool bucket routing and unpadding, 64-bit byte-span overflow and pointer-disjointness PTX trap guards (`cuda_dcn_tc_dw`, `cuda_mmoe_tower_fused`, `cuda_recsys_cross`), and 4-GPU AllToAllV partition conservation.
-- **Grand Total**: **`508` Lean 4 proofs (`0 sorry`)** = **`209` mechanically extracted + `299` hand-modeled**.
+  - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`139`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, LIFO KV-pressure victim preemption leak-freedom/retry-termination/token-conservation proofs, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
+  - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`109`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, atomic two-phase hot-reload FSM and handle uniqueness, round-to-even `q8_0`/`q4_g32` and affine unsigned TBE quantization bounds, and Fisher-Yates shuffle plus mid-epoch checkpoint resume conservation.
+- **Grand Total**: **`600` Lean 4 proofs (`0 sorry`)** = **`209` mechanically extracted + `391` hand-modeled**.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -1714,7 +1714,7 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 ### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
 
 - **Formal Proofs & Exhaustive Bit-Exact Formats** ([`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln), [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln), [`tests/ml/m10_formal_gpu_proofs_test.aln`](../tests/ml/m10_formal_gpu_proofs_test.aln)):
-  - All 10 extracted Lean 4 modules (`209` theorems) + 5 hand-modeled Lean 4 suites (`299` theorems in `bench/verify/ml/*.lean`) = **`508` theorems, `0 sorry`**, plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU proofs.
+  - All 10 extracted Lean 4 modules (`209` theorems) + 5 hand-modeled Lean 4 suites (`391` theorems in `bench/verify/ml/*.lean`) = **`600` theorems, `0 sorry`**, plus `gpu_bank_check` on real kernels and PagedKV/Radix/quant/sampling/mem-plan/checkpoint/TBE/HSTU proofs.
   - Exhaustive **`65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h`.
 - **4-Way GPU-IR Differential Fuzzer** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **26 diverse `GirKernel`s** verified 4 ways (`simt_sim == ptx_interp == cpu_emit == ptxas`).
 - **Certified Fusion Translation Validation** ([`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln)): **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs.
@@ -1913,7 +1913,7 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
   - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/infer_openai.aln`](../lib/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
 - **35 Lean 4 `0 sorry` Serving Theorems**:
   - [`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln) (18 theorems) and [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln) (17 theorems).
-  - Part of the **508 Lean 4 `0 sorry` theorem** corpus (`209` extracted across `10` pure modules + `299` hand-modeled in `bench/verify/ml/*.lean`).
+  - Part of the **600 Lean 4 `0 sorry` theorem** corpus (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
 
 ### Measured Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
 
@@ -2052,14 +2052,14 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Persistent FA3 (`D=128`): **665.4 TF** `BF16` (**1.06x-1.07x** at `S=16384`) and **750.5 TF** `FP8` (**1.19x-1.26x** at `S=16384`; PyTorch SDPA leads `S=2048` at `0.90x-0.97x`); Grouped GEMM (`0.90x-1.01x`), dense GEMM (`0.95x-1.07x`), and fused elementwise (`0.94x-1.04x`) are disclosed in [`docs/benchmarks.md`](benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards).
   - 70B TP2 NV18 decode & prefill (**0** PyTorch wins across all 10 configs): **1.15x-1.25x** `BF16` (`1,087.3 tok/s` `B=32`) and **1.21x-1.29x** `FP8` (`1,681.8 tok/s` `B=32`) decode (`77.4` / `475.1 tok/s` W4A16), plus **1.02x-1.07x** prefill (`925.0 TF/gpu` FP8).
   - 8B FSDP2 NV18 training (**0** PyTorch wins across all 4 configs, `grad cos 0.99998`): **1.04x-1.21x** `BF16` (`422.3 TF/gpu`) and **1.04x-1.22x** `FP8` (`446.2 TF/gpu`).
-- **4x NVIDIA B300 277 GiB HBM3e NVLink-5 + Grace aarch64 (`sm_103`, native `tcgen05` FA4, 70B/405B single-GPU NVFP4, TP4, DP4/CP4 training vs PyTorch `2.9.0.dev20250828+cu130` (Inductor + CUDA Graphs + cuDNN `9.12`) + NCCL `2.27.7`; [`results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
-  - Overall: **1.17x** geomean over **38** scored cells (**24** Alien wins, **14** PyTorch leads, **15/15** serving wins, `0` leaked handles).
-  - Serving and training wins: **1.42x** 8B DP4 training (`193.4` vs `274.4 ms`), **1.67x-2.76x** 70B NVFP4 and **1.27x-2.10x** 405B NVFP4 single-GPU serving, **1.93x-2.03x** TP4 70B `BF16` decode (**3,155 tok/s** `B=32`), and **1.35x-1.38x** TP4 405B `BF16` decode (GQA-16 TC split-K + NVSwitch-5 `multimem`).
-  - GEMM and GEMV wins: **1.02x-1.08x** `MXFP4` (peak **7,704 TF**), **1.19x**/`1.03x` `FP8` (`4096^3`/`8192x28672`), **1.00x-1.01x** `BF16` (`4096^3`/`8192^3`), **1.00x** `NVFP4` (`8192^3`, **7,368 TF**), and **1.25x** M=1 `NVFP4` GEMV.
-  - Native `tcgen05` FlashAttention-4 (`ALIEN_ML_FA4_SM100=0` forces fallback): **733-1,267 TF** `BF16` (`S=2048/8192/32768`) and **1,007 TF** native `E4M3 FP8` (`S=8192`, zero V-transpose scratch), plus **424-1,710 ms** ring-CP4 training (`32K-128K`).
-  - PyTorch leads: explicit cuDNN `9.12` `CUDNN_ATTENTION` (`0.68x-0.78x` BF16 FA4, `0.63x` FP8 vs BF16 `CUDNN_ATTENTION`), ring-CP4 (`0.64x-0.87x`), `NVFP4` `4096^3`/`8192x28672` (`0.997x`/`0.97x`, `7,556` vs `7,756 TF`), `BF16` `8192x28672` (`0.98x`), `FP8` `8192^3` (`0.998x`, `3,742` vs `3,751 TF`), and `16-512 KiB` all-reduce (`0.91x-0.97x`).
-  - Verified live on `sm_103`: Checks A through G (`0` skips: peaked GQA-16 eager+CG, `0xFF`-prefilled fused FP4 across `M=1..128` & `D=8192..24576`, 4-GPU NVSwitch-5 `multimem` varied-input/multi-op CG + `<=64 KiB` fallback, and FA4 BF16/FP8 Fwd+Bwd A/B vs `ALIEN_ML_FA4_SM100=0` with causal `+inf` V guard).
-  - Verified clean: `compute-sanitizer 13.0` (`memcheck`, `initcheck`, `synccheck`, `racecheck`: `0` errors/hazards across Checks A-E + G on both FA4 and fallback daemons; Check F runs unsanitized on 4 GPUs), exact CP4 loss (`7.0397`) and grad-norm (`2.5165`) parity, plus strict C11 and triple-`ptxas` (`12.8`, `13.0`, `nvJitLink`) 0 B-spill entry-kernel gates.
+- **4x NVIDIA B300 277 GiB HBM3e NVLink-5 + Grace aarch64 (`sm_103`, native `tcgen05` FA4 `Br=256` ping-pong + 3-WG bwd, 70B/405B single-GPU NVFP4, TP4, DP4/CP4 training vs PyTorch `2.9.0.dev20250828+cu130` (Inductor + CUDA Graphs + cuDNN `9.12`) + NCCL `2.27.7`; [`results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
+  - Overall: **1.18x** geomean over **38** scored cells (**21** Alien wins, **17** PyTorch leads, **15/15** serving wins, `0` leaked handles).
+  - Serving and training wins: **1.46x** 8B DP4 training (`187.4` vs `274.1 ms`), **1.73x-2.79x** 70B NVFP4 and **1.28x-2.16x** 405B NVFP4 single-GPU serving, **1.96x-2.02x** TP4 70B `BF16` decode (**3,135 tok/s** `B=32`), and **1.35x-1.37x** TP4 405B `BF16` decode (GQA-16 TC split-K + NVSwitch-5 `multimem`).
+  - GEMM and GEMV wins: **1.06x** `NVFP4` `4096^3` (**5,089 TF**), **1.00x** `NVFP4` `8192^3` (**7,499 TF**), **1.08x** `MXFP4` `8192^3` (**7,413 TF**), **1.03x** `MXFP4` `8192x28672` (peak **7,908 TF**), and **1.26x** M=1 `NVFP4` GEMV.
+  - Native `tcgen05` FlashAttention-4 (`ALIEN_ML_FA4_SM100=0` forces fallback; `ALIEN_ML_FA4_B256=0` disables `Br=256`): **917-1,396 TF** `BF16` (`S=2048/8192/32768`) and **1,478 TF** native `E4M3 FP8` (`S=8192`, zero V-transpose scratch, `0.93x` vs BF16 `CUDNN_ATTENTION`), plus **374-1,392 ms** ring-CP4 training (`32K-128K`, **0.98x** at `32K`).
+  - PyTorch leads: explicit cuDNN `9.12` `CUDNN_ATTENTION` (`0.81x-0.85x` BF16 FA4, `0.93x` FP8 vs BF16 `CUDNN_ATTENTION`), ring-CP4 (`0.77x-0.98x`), standalone `16-512 KiB` all-reduce (`0.90x-0.94x`), and `BF16` (`0.97x-1.00x`), `FP8` (`0.90x-0.99x`), and `NVFP4` `8192x28672` (`0.95x`) GEMMs.
+  - Verified live on `sm_103`: Checks A through G (`0` skips: peaked GQA-16 eager+CG, `0xFF`-prefilled fused FP4 across `M=1..128` & `D=8192..24576`, 4-GPU NVSwitch-5 `multimem` varied-input/multi-op CG + `<=64 KiB` fallback, and FA4 BF16/FP8 `Br=128`/`Br=256` Fwd with live `fa4_fwd_b256_launches` counter checks + 3-WG TMA-reduce Bwd A/B vs `ALIEN_ML_FA4_SM100=0` with causal `+inf` V guard and unordered NaN propagation).
+  - Verified clean: `compute-sanitizer 13.0` (`memcheck`, `initcheck`, `synccheck`, `racecheck`: `0` errors/hazards and clean daemon exit across Checks A-E + G on both FA4 and fallback daemons; Check F runs unsanitized on 4 GPUs), exact CP4 loss (`7.0397` vs `7.0397`) and grad-norm (`2.5168` vs `2.5165`) parity, plus strict C11 and 0 B-spill entry-kernel PTX gates (`ptxas 13.0` + `nvJitLink 13.0` for `sm_100f` FA4 and `multimem`; `ptxas 12.8` + `13.0` for non-FA4 kernels).
 - **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference ([`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
   - **1.29x** average speedup (**1.13x-1.48x**, **0** PyTorch wins across all 5 `B=1/8/32` decode and `S=128/512` prefill configs vs PyTorch `2.8.0+cu128`).
 - **Single-GPU A100-80GB Native FP4 Frontier Models (`Gemma-4-31B` NVFP4 & `GPT-OSS-120B` MXFP4):**
@@ -2285,10 +2285,10 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 311 `.aln` modules total; 191 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 317 `.aln` modules total; 191 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
-    - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 299 hand-modeled in `bench/verify/ml/*.lean` = 508 total, `0 sorry`).
+    - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 391 hand-modeled in `bench/verify/ml/*.lean` = 600 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.

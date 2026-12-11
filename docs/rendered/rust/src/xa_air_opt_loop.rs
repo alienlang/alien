@@ -518,14 +518,21 @@ pub fn xa_air_opt_loop_len_opnd_p(n: Val, lp: Val, fx: Val, d: i64) -> Val {
         true
     } else {
         if (d == 0) {
-            if (nop == "l.shl") {
-                if (xa_list_len(nargs) == 2) {
-                    if al_truthy(&(xa_air_opt_licm_var_p(nth(0, nargs)))) {
-                        if (xa_air_opt_loop_imm(nth(1, nargs)) == 3) {
-                            xa_air_opt_loop_len_opnd_p(nth(0, nargs), lp, fx, 1)
+            if (xa_list_len(nargs) == 2) {
+                if al_truthy(&(xa_air_opt_licm_var_p(nth(0, nargs)))) {
+                    if al_truthy(&(if ((nop == "l.shl") && (xa_air_opt_loop_imm(nth(1, nargs)) == 3)) {
+                            true
                         } else {
-                            None
-                        }
+                            if (nop == "l.sub") {
+                                {
+                                    let k = xa_air_opt_loop_imm(nth(1, nargs));
+                                    (numberp(k) && ((k >= 1) && (k <= 15)))
+                                }
+                            } else {
+                                None
+                            }
+                        })) {
+                        xa_air_opt_loop_len_opnd_p(nth(0, nargs), lp, fx, 1)
                     } else {
                         None
                     }
@@ -1841,18 +1848,18 @@ pub fn xa_air_opt_loop_check(b: Val, lp: Val, iv: Val, fx: Val) -> Val {
     } else {
         None
     };
-    let ca = if ((!c.is_none()) &&
-            (xa_air_opt_loop_dblk(nth(1, c), fx) == b) &&
-            (xa_air_opt_loop_def_op(c, fx) == "l.ult")) {
-        xa_air_opt_loop_def_args(c, fx)
+    let cop = if ((!c.is_none()) && (xa_air_opt_loop_dblk(nth(1, c), fx) == b)) {
+        xa_air_opt_loop_def_op(c, fx)
     } else {
-        None
+        ""
     };
+    let ca = (if ((cop == "l.ult") || (cop == "l.ule")) { xa_air_opt_loop_def_args(c, fx) } else { None });
     let n = (if pairp(ca) { nth(1, ca) } else { None });
-    let sp = (if pairp(ca) { xa_air_opt_loop_idx(nth(0, ca), lp, iv, fx) } else { None });
+    let k0 = (if ((cop == "l.ule") && pairp(ca)) { xa_air_opt_loop_imm(nth(0, ca)) } else { None });
+    let sp = (if (!pairp(ca)) { None } else { (if (cop == "l.ult") { xa_air_opt_loop_idx(nth(0, ca), lp, iv, fx) } else { (if (numberp(k0) && (k0 >= 1) && (k0 <= 15)) { vec![vec![0, None, None, al_wrap((k0 - 1))], sym("u"), None] } else { None }) }) });
     if ((!sp.is_none()) &&
         al_truthy(&(xa_air_opt_licm_var_p(n))) &&
-        al_truthy(&(xa_air_opt_loop_len_opnd_p(n, lp, fx, 0))) &&
+        al_truthy(&(xa_air_opt_loop_len_opnd_p(n, lp, fx, (if (cop == "l.ule") { 1 } else { 0 })))) &&
         ((!(nth(0, head(sp)) == 0)) || pairp(nth(2, head(sp))) || (nth(3, head(sp)) >= 0)) &&
         al_truthy(&(xa_air_opt_loop_inv_p(n, lp, fx)))) {
         vec![b, nth(1, c), n, sp]
@@ -2138,17 +2145,18 @@ pub fn xa_air_opt_loop_bce_cond(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, 
     let c = iv[5];
     let b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
     let ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0);
+    let mt = (if (xa_list_len(cks) >= 4) { 3 } else { 8 });
     let le = if ml.is_none() {
         None
     } else {
         xa_air_opt_loop_leff(iv, head(ml), vec![None, None, tail(ml)], fx, None)
     };
-    if (le.is_none() || al_truthy(&(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c)))) {
+    if (le.is_none() || al_truthy(&(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c, mt)))) {
         None
     } else {
         let lim = head(le);
         let tc = xa_air_opt_loop_semit(tail(le), "lv_tc", "i64", "l.sub", vec![lim, head(b0)], fx);
-        let sm = xa_air_opt_loop_semit(tail(tc), "lv_sm", "b1", "l.lt", vec![head(tc), vec![sym("imm-i"), al_wrap((8 * c))]], fx);
+        let sm = xa_air_opt_loop_semit(tail(tc), "lv_sm", "b1", "l.lt", vec![head(tc), vec![sym("imm-i"), al_wrap((mt * c))]], fx);
         let k = xa_list_len(tail(sm)[2][0]);
         let lc = xa_air_opt_loop_semit(xa_air_opt_loop_good("l.lt", head(b0), lim, tail(xa_air_opt_loop_leff(iv, head(ml), tail(sm), fx, true)), fx), "lv_lc", "i64", "l.add", vec![lim, vec![sym("imm-i"), c]], fx);
         let s2 = xa_air_opt_loop_good("l.gt", head(lc), lim, tail(lc), fx);

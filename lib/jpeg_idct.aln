@@ -8,17 +8,9 @@
           idct-row-i32 idct-row4-i32 idct-pass2-st-i32 idct-pass2-st-4-i32
           idct-full-8x8-i32! idct-full-8x8-i32-base!)
 
-  ;; Maps JPEG zigzag index k (0..63) to natural 8x8 row-major index (r * 8 + c).
+  ;; Maps JPEG zigzag index k (0..63) to natural 8x8 row-major index (r * 8 + c) via compact bias-48 ASCII LUT.
   (def zz-to-nat ((k i64)) -> i64
-    (vec-ref #(0 1 8 16 9 2 3 10
-               17 24 32 25 18 11 4 5
-               12 19 26 33 40 48 41 34
-               27 20 13 6 7 14 21 28
-               35 42 49 56 57 50 43 36
-               29 22 15 23 30 37 44 51
-               58 59 52 45 38 31 39 46
-               53 60 61 54 47 55 62 63)
-             k))
+    (fx- (byte "018@923:AHPIB;45<CJQX`YRKD=67>ELSZahib[TMF?GNU\\cjkd]VOW^elmf_gno" k) 48))
 
   ;; Inline single-check clamp of level-shifted sample x to [0, 255] (zero call overhead).
   (defmacro clamp255-m (x)

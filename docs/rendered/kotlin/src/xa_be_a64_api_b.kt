@@ -2480,10 +2480,10 @@ private fun xaBeA64PeepBuildJmpOnly(xs: Any?, jmpM: Any?, hasFt: Any?): Any? {
     }
 }
 
-// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
-private fun xaBeA64PeepThreadJmpsLate(irList: Any?): Any? {
+// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
+private fun xaBeA64PeepThreadJmpsLate(irList: Any?, bpLbls: Any?): Any? {
     val r = xaBeA64PeepBuildJmpOnly(irList, emptyMap(), null)
-    val jm = r.first
+    val jm = xaBeA64PeepDropKeys(r.first, bpLbls)
     val hasJm = jm.size > 0L
     if (!(hasJm != null || r.second != null)) {
         return irList
@@ -4035,8 +4035,9 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
         }
         val isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
         val rawMvP = xaAirIntFnRawMvP(airLFn)
+        val bpLbls = xaBeA64BpLblMap(blks, 0L, nblks, blkLblMap, emptyMap())
         val irPre = if (isrP != null) em.first else xaBeA64PeepPre(em.first)
-        val irPeep = if (isrP != null) irPre else xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP)
+        val irPeep = if (isrP != null) irPre else xaBeA64PeepholeCoreSvBp(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls)
         val irTco = if (isrP != null || rawMvP != null) irPeep else xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM)
         val irRcs = if (isrP != null) irTco else xaBeA64RemapCalleeSavedEx(irTco, fr, cloSelfVids, hasFp, callUseM, rawMvP)
         val irDss = if (isrP != null) irRcs else xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp)
@@ -4051,10 +4052,10 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
             }
         }
         val irScm = xaBeA64PeepSinkColdMov(swRes.first)
-        val irThr = xaBeA64PeepThreadJmpsLate(irScm)
+        val irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         val hasVol = xaBeA64FnHasVolP(blks, 0L, nblks)
         val irPost = xaBeA64PeepPost(irThr)
-        val irPair = xaBeA64PeepPairLdstEx(irPost, null, hasVol)
+        val irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
         val irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null)
         val noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         val singleRetP = (noTcP != null &&

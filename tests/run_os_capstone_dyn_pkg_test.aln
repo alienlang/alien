@@ -135,26 +135,94 @@
                        (progn (print-err (cat "[FAIL] live KVM boot1/reboot2: rc1=" (str (at r-b1 0))
                                               " rc2=" (str (at r-b2 0)) " floor=" floor-s
                                               " err1=" (at r-b1 2))) nil)))
-                ;; Step 3: Evaluate C14 cap_dyn_pkg_admit decision matrix against live_floor
+                ;; Step 3: Compile & execute the REAL Typed Alien-S `cap_dyn_pkg_admit` x86-64 machine-code leaf
+                ;; from `examples/alien_os/unified_x64/capstone_v21_leaves.aln` against live_floor + 10,000-case oracle.
                 (f (if (fx>= live-floor 2) live-floor 2))
-                (c14-eval (lambda ((sig i64) (mk i64) (psvn i64) (fsvn i64) (rc i64) (ac i64) (pcls i64) (mcls i64) (hwf i64) (aosw i64)) -> i64
-                            (if (not (fx= hwf 0)) 0
-                              (if (or (not (fx= sig 1)) (not (fx= mk 1)) (not (fx= aosw 1))) 0
-                                (if (or (fx< fsvn 0) (fx< psvn fsvn)) 0
-                                  (if (or (fx< rc 0) (fx< ac 0) (not (fx= (fxand rc (fxxor ac -1)) 0))) 0
-                                    (if (or (fx< pcls 0) (fx> pcls 3) (fx< mcls 0) (fx> mcls 3) (fx> pcls mcls)) 0 1)))))))
-                (out (cat "pos=" (str (c14-eval 1 1 2 f 5 7 1 2 0 1))
-                          " neg_svn=" (str (c14-eval 1 1 1 f 5 7 1 2 0 1))
-                          " neg_sig=" (str (c14-eval 0 1 2 f 5 7 1 2 0 1))
-                          " neg_mk=" (str (c14-eval 1 0 2 f 5 7 1 2 0 1))
-                          " neg_aosw=" (str (c14-eval 1 1 2 f 5 7 1 2 0 0))
-                          " neg_cap=" (str (c14-eval 1 1 2 f 8 7 1 2 0 1))
-                          " neg_cls=" (str (c14-eval 1 1 2 f 5 7 3 2 0 1))
-                          " neg_hwf=" (str (c14-eval 1 1 2 f 5 7 1 2 1 1))))
-                (want "pos=1 neg_svn=0 neg_sig=0 neg_mk=0 neg_aosw=0 neg_cap=0 neg_cls=0 neg_hwf=0")
-                (ok4 (if (equal out want)
-                       (progn (print (cat "[PASS] c14_dyn_pkg_admit_matrix (1 pos + 7 neg): " out)) t)
-                       (progn (print-err (cat "[FAIL] c14_dyn_pkg_admit_matrix: got=" out)) nil)))
+                (em-src (sh/path-join work "c14_emit.aln"))
+                (em-elf (sh/path-join work "c14_emit.elf"))
+                (c14-bin (sh/path-join work "c14_leaf.bin"))
+                (c14-c (sh/path-join work "c14_harness.c"))
+                (c14-exe (sh/path-join work "c14_harness"))
+                (em-wrap (cat
+                  "\n(def c14-flatten (fn-irs acc)\n"
+                  "  (if (null fn-irs) acc (c14-flatten (cdr fn-irs) (xa-append-fast acc (cons (list 51) (car fn-irs))))))\n"
+                  "(def c14-emit-x64 (out-bin) !fs-rw\n"
+                  "  (let* ((routines (xa-air-rt-s-expand-mod (xa-cap-v21-audit-leaves-src)))\n"
+                  "         (m (xa-os-s-lower-and-verify routines \"x86-64\"))\n"
+                  "         (labels (xa-os-s-build-labels routines (map)))\n"
+                  "         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
+                  "         (ir (if (xa-air-err-p res) (error (cdr res)) (c14-flatten (nth 0 (cdr res)) nil)))\n"
+                  "         (trap (list (list 0 \"rt_prim_oob\") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))\n"
+                  "         (core (xa-emit-elf-core (append '((0 \"_start\")) ir trap) nil 0))\n"
+                  "         (tbl (nth 4 core))\n"
+                  "         (base (xa-lbl-get-val \"_start\" tbl))\n"
+                  "         (fn-off (fx- (xa-lbl-get-val \"cap_dyn_pkg_admit\" tbl) 4194304)))\n"
+                  "    (xa-write-elf-raw out-bin (cons (nth 1 core) (car core)))\n"
+                  "    fn-off))\n"))
+                (_ (write-file em-src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                                          (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln")
+                                                          em-wrap))))
+                (r-ec (sh/exec-timeout 180 nil
+                        (list comp "--call" "xa-compile-air-m4b-elf-packed"
+                              "--aln-file-arg" em-src "--out-elf" em-elf) ""))
+                (r-er (if (fx= (at r-ec 0) 0)
+                        (sh/exec-timeout 60 nil
+                          (list em-elf "--call" "c14-emit-x64" "--args" (cat "(" (format-sexp c14-bin) ")")) "")
+                        (vec 1 "" (cat "compile emit failed: " (at r-ec 2)))))
+                (fn-off-s (s/rstrip-nl (at r-er 1)))
+                (c-src (cat
+                  "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n"
+                  "typedef int64_t (*fn_t)(const uint8_t *, int64_t);\n"
+                  "static int64_t ref(const int64_t *a, int64_t len) {\n"
+                  "  if (len < 80) return 0;\n"
+                  "  if (a[8] != 0) return 0;\n"
+                  "  if (a[0] != 1 || a[1] != 1 || a[9] != 1) return 0;\n"
+                  "  if (a[3] < 0 || a[2] < a[3]) return 0;\n"
+                  "  if (a[4] < 0 || a[5] < 0 || ((uint64_t)a[4] & ~(uint64_t)a[5]) != 0) return 0;\n"
+                  "  if (a[6] < 0 || a[6] > 3 || a[7] < 0 || a[7] > 3 || a[6] > a[7]) return 0;\n"
+                  "  return 1;\n}\n"
+                  "int main(int argc, char **argv) {\n"
+                  "  FILE *fp = fopen(argv[1], \"rb\"); if (!fp) return 2;\n"
+                  "  fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);\n"
+                  "  uint8_t *buf = mmap(NULL, (size_t)sz, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+                  "  if (buf == MAP_FAILED) return 3;\n"
+                  "  if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) return 4; fclose(fp);\n"
+                  "  fn_t fn = (fn_t)(buf + atoll(argv[2]));\n"
+                  "  int64_t f = atoll(argv[3]);\n"
+                  "  int64_t cases[8][10] = {\n"
+                  "    {1,1,2,f,5,7,1,2,0,1}, {1,1,1,f,5,7,1,2,0,1}, {0,1,2,f,5,7,1,2,0,1}, {1,0,2,f,5,7,1,2,0,1},\n"
+                  "    {1,1,2,f,5,7,1,2,0,0}, {1,1,2,f,8,7,1,2,0,1}, {1,1,2,f,5,7,3,2,0,1}, {1,1,2,f,5,7,1,2,1,1}\n"
+                  "  };\n"
+                  "  int64_t r[8];\n"
+                  "  for (int i = 0; i < 8; i++) {\n"
+                  "    r[i] = fn((const uint8_t *)cases[i], 80);\n"
+                  "    if (r[i] != ref(cases[i], 80)) { fprintf(stderr, \"matrix mismatch %d\\n\", i); return 5; }\n"
+                  "  }\n"
+                  "  uint64_t st = 0x9e3779b97f4a7c15ULL;\n"
+                  "  for (int i = 0; i < 10000; i++) {\n"
+                  "    int64_t a[10];\n"
+                  "    for (int j = 0; j < 10; j++) { st ^= st >> 12; st ^= st << 25; st ^= st >> 27; a[j] = (int64_t)((st * 2685821657736338717ULL) % 16) - 2; }\n"
+                  "    if ((i & 3) == 0) { a[0]=1; a[1]=1; a[8]=0; a[9]=1; }\n"
+                  "    int64_t len = (i % 17 == 0) ? (i % 80) : 80;\n"
+                  "    int64_t got = fn((const uint8_t *)a, len), exp = ref(a, len);\n"
+                  "    if (got != exp) { fprintf(stderr, \"fuzz mismatch %d got=%lld exp=%lld\\n\", i, (long long)got, (long long)exp); return 6; }\n"
+                  "  }\n"
+                  "  printf(\"pos=%lld neg_svn=%lld neg_sig=%lld neg_mk=%lld neg_aosw=%lld neg_cap=%lld neg_cls=%lld neg_hwf=%lld fuzz=10000/10000\\n\",\n"
+                  "         (long long)r[0], (long long)r[1], (long long)r[2], (long long)r[3], (long long)r[4], (long long)r[5], (long long)r[6], (long long)r[7]);\n"
+                  "  return 0;\n}\n"))
+                (_ (write-file c14-c c-src))
+                (r-cc (if (fx= (at r-er 0) 0)
+                        (sh/exec-timeout 30 nil (list "cc" "-O2" c14-c "-o" c14-exe) "")
+                        (vec 1 "" (at r-er 2))))
+                (r-run (if (fx= (at r-cc 0) 0)
+                         (sh/exec-timeout 30 nil (list c14-exe c14-bin fn-off-s (str f)) "")
+                         (vec 1 "" (at r-cc 2))))
+                (out (s/rstrip-nl (at r-run 1)))
+                (want "pos=1 neg_svn=0 neg_sig=0 neg_mk=0 neg_aosw=0 neg_cap=0 neg_cls=0 neg_hwf=0 fuzz=10000/10000")
+                (ok4 (if (and (fx= (at r-run 0) 0) (equal out want))
+                       (progn (print (cat "[PASS] c14_native_x64_leaf_and_10k_oracle: " out)) t)
+                       (progn (print-err (cat "[FAIL] c14_native_x64_leaf_and_10k_oracle: got=" out " err=" (at r-run 2))) nil)))
                 (npass (fx+ (if ok1 1 0) (fx+ (if ok2 1 0) (fx+ (if ok3 1 0) (if ok4 1 0)))))
                 (nfail (fx- 4 npass)))
            (print (cat "CAPSTONE-DYN-PKG SUMMARY (live KVM V2.1 + alien-pkg + C14): pass=" (str npass) " fail=" (str nfail)))

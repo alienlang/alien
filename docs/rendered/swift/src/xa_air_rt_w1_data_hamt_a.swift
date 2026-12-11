@@ -2826,6 +2826,7 @@ private func xaAirRtW1dHamtPart08() -> Any? {
                 [
                     "let*",
                     [
+                        ["bm", "i64", ["load", "i64", ["i64->ptr", "rw"], 3]],
                         ["seed", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_hash_seed"]], 0]],
                         ["sn", "i64", ["*", ["xor", "seed", "slen"], -1800455987208640293]],
                         ["h", "i64", 0]
@@ -2899,8 +2900,8 @@ private func xaAirRtW1dHamtPart08() -> Any? {
                         ]
                     ],
                     [
-                        "let*",
-                        [["cur_w", "i64", "rw"], ["bm", "i64", ["load", "i64", ["i64->ptr", "cur_w"], 3]]],
+                        "let",
+                        [["cur_w", "i64", "rw"]],
                         [
                             "if",
                             ["==", ["trunc", "i32", "bm"], -1],
@@ -3143,6 +3144,7 @@ private func xaAirRtW1dHamtPart09() -> Any? {
                 [
                     "let*",
                     [
+                        ["bm", "i64", ["load", "i64", ["i64->ptr", "rw"], 3]],
                         ["seed", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_hash_seed"]], 0]],
                         ["sn", "i64", ["*", ["xor", "seed", "slen"], -1800455987208640293]],
                         ["h", "i64", 0]
@@ -3216,8 +3218,8 @@ private func xaAirRtW1dHamtPart09() -> Any? {
                         ]
                     ],
                     [
-                        "let*",
-                        [["cur_w", "i64", "rw"], ["bm", "i64", ["load", "i64", ["i64->ptr", "cur_w"], 3]]],
+                        "let",
+                        [["cur_w", "i64", "rw"]],
                         [
                             "if",
                             ["==", ["trunc", "i32", "bm"], -1],

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3364,5 +3364,112 @@ pub fn xa_air_wproof_st_peer_drop_p() -> Val {
             )
         )
     )
+}
+
+/// Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+/// and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+pub fn xa_air_wproof_ipa_st_p() -> Val {
+    let lr_src = concat("(air-module st_wp_lr\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n", "      (= (r1 val) (call (sym f) o)) (ret r1))))");
+    let tc_src = concat("(air-module st_wp_tc\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n", "      (tailcall (sym __air_u_f) z))))");
+    let pl_src = concat("(air-module st_wp_pl\n", "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n", "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n", "      (= (r1 val) (call (sym f) e)) (ret r1))))");
+    let sv_src = concat("(air-module st_wp_sv\n", "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n", "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n", "  (func __air_u_f ((x val)) -> (val)\n", "    (block entry ((x val)) (ret x)))\n", "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))");
+    let kd_src = concat("(air-module st_wp_kd\n", "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n", "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n", "      (= (r1 val) (call (sym f) b)) (ret r1))))");
+    let lr_p = xa_air_parse_str(lr_src);
+    let tc_p = xa_air_parse_str(tc_src);
+    let pl_p = xa_air_parse_str(pl_src);
+    let sv_p = xa_air_parse_str(sv_src);
+    let kd_p = xa_air_parse_str(kd_src);
+    let lr_fns = if al_truthy(&(xa_air_err_p(lr_p))) {
+        None
+    } else {
+        xa_air_ipa_len_range_l_mod(xa_air_mod_funcs(tail(lr_p)), None)
+    };
+    let tc_fns = if al_truthy(&(xa_air_err_p(tc_p))) {
+        None
+    } else {
+        xa_air_ipa_len_range_l_mod(xa_air_mod_funcs(tail(tc_p)), None)
+    };
+    let pl_fns = if al_truthy(&(xa_air_err_p(pl_p))) {
+        None
+    } else {
+        xa_air_ipa_plist_mod(xa_air_mod_funcs(tail(pl_p)), HashMap::new())
+    };
+    let sv_fns0 = (if al_truthy(&(xa_air_err_p(sv_p))) { None } else { xa_air_mod_funcs(tail(sv_p)) });
+    let sv_c0 = if (pairp(sv_fns0) && pairp(tail(sv_fns0)) && pairp(tail(tail(sv_fns0)))) {
+        nth(2, sv_fns0)
+    } else {
+        None
+    };
+    let sv_c1 = if sv_c0.is_none() {
+        None
+    } else {
+        xa_air_mk_fn(
+            xa_air_fn_name(sv_c0),
+            xa_air_fn_params(sv_c0),
+            xa_air_fn_rets(sv_c0),
+            xa_air_fn_effects(sv_c0),
+            xa_air_fn_caps(sv_c0),
+            xa_air_fn_blocks(sv_c0),
+            xa_air_fn_valtbl(sv_c0),
+            xa_air_fn_valord(sv_c0),
+            xa_air_fn_blkidx(sv_c0),
+            cons("sv-nomv-a64", xa_air_fn_attrs(sv_c0))
+        )
+    };
+    let sv_fns = if sv_c1.is_none() {
+        None
+    } else {
+        xa_air_ipa_svnm_promote_x64(vec![nth(0, sv_fns0), nth(1, sv_fns0), sv_c1])
+    };
+    let kd_sr = if al_truthy(&(xa_air_err_p(kd_p))) {
+        None
+    } else {
+        xa_air_opt_kd_collect_seeds(xa_air_mod_funcs(tail(kd_p)), None)
+    };
+    let lr_r = if pairp(lr_fns) {
+        xa_air_opt_kb_param_rng(xa_air_v_param_facts(head(xa_air_fn_params(head(lr_fns)))))
+    } else {
+        None
+    };
+    let tc_r = if pairp(tc_fns) {
+        xa_air_opt_kb_param_rng(xa_air_v_param_facts(head(xa_air_fn_params(head(tc_fns)))))
+    } else {
+        None
+    };
+    let pl_fs = (if pairp(pl_fns) { xa_air_v_param_facts(head(xa_air_fn_params(head(pl_fns)))) } else { None });
+    let sv_ok = (
+        pairp(sv_fns) &&
+        (
+            pairp(tail(tail(sv_fns))) &&
+            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(nth(2, sv_fns)), "sv-nomv")))))
+        )
+    );
+    let kd_tup = (if pairp(kd_sr) { tail(kd_sr).get("f") } else { None });
+    let kd_ok = (pairp(kd_tup) && (pairp(head(kd_tup)) && (head(head(kd_tup)) <= -40)));
+    if pairp(lr_r) {
+        if (head(lr_r) <= 0) {
+            if (tail(lr_r) >= 1) {
+                if pairp(tc_r) {
+                    if (head(tc_r) <= 0) {
+                        if (tail(tc_r) >= 2) {
+                            (if pl_fs.is_none() { (if al_truthy(&(sv_ok)) { kd_ok } else { None }) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -630,7 +630,8 @@ func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn
 		p3h := xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
 		p4 := xaBeX64DeadMvClear(p3h, fr, svM)
 		p4x := xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
-		return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
+		p4n := xaBeX64DropNoopTmpsave(p4x, fr, safeSlotMin, hasFpGetP)
+		return xaBeX64DeadSlotStores(p4n, fr, safeSlotMin, hasFpGetP)
 	}
 }
 
@@ -4621,6 +4622,18 @@ func xaBeX64CrfFilterSaves(saves any, usedCs any, acc any) any {
 	}
 }
 
+// True when `saves` keeps either pinned heap register (`r12` or `r13`), which R4 requires inside a framed header.
+// local
+func xaBeX64CrfHasHeapP(saves any) any {
+	if (saves == nil) {
+		return nil
+	} else if ((alTail(alHead(saves)) == 12) || (alTail(alHead(saves)) == 13)) {
+		return true
+	} else {
+		return xaBeX64CrfHasHeapP(alTail(saves))
+	}
+}
+
 // Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
 // and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
 // local
@@ -5661,9 +5674,10 @@ func xaBeX64CompactRawFrame(ir any, airFn any, fr any, noguardP any, hasFpGetP a
 						return alAnd(hasTrapCall, func() any { return evenK })
 					},
 				)
-				if (alTruthy(hasTrapJmp) && ((!alTruthy(evenK)) || alTruthy(pad8))) {
+				if (alTruthy(xaBeX64CrfHasHeapP(kept)) ||
+					(alTruthy(hasTrapJmp) && ((!alTruthy(evenK)) || alTruthy(pad8)))) {
 					if alTruthy(rawOk) {
-						return xaBeX64TrimFramedCs(ir1)
+						return xaBeX64FramedRawOpt(xaBeX64TrimFramedCs(ir1), (!alTruthy(isRtFn)))
 					} else {
 						return ir1
 					}

@@ -161,6 +161,8 @@
     (check! "live launch of a plan-only engine exits 1" (fx= (rc (list "--model" (cat root "/l8bf16"))) 1))
     (check! "flag-shaped value for --model exits 1" (fx= (rc (list "--model" "--plan-only")) 1))
     (check! "--port 0 exits 1" (fx= (rc (list "--model" awq "--port" "0" "--plan-only")) 1))
+    (check! "empty --rt-bin exits 1" (fx= (rc (list "--model" awq "--rt-bin" "" "--plan-only")) 1))
+    (check! "empty --alien-bin exits 1" (fx= (rc (list "--model" awq "--alien-bin" "" "--plan-only")) 1))
     (check! "live tp4 launch outside the repo root exits 1" (fx= (outside-root-rc (list "--model" awq "--vram-gb" "24")) 1))
     (let ((pb (plan-json (cat root "/l8bf16") "80")))
       (check! "llama3-serve plan routes to the standalone build/alien-serve server"

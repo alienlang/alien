@@ -88,6 +88,13 @@
       (let ((p (fx+ off i)))
         (flat-scale! (f64-vec-set w p (f64* (f64-vec-ref w p) s)) off (fx+ i 1) len s))))
 
+  ;; In-place slice division fallback w[off..off+len) /= d for subnormal pivots where 1.0 / d overflows.
+  (def- flat-div! ((w !f64-vec) (off i64) (i i64) (len i64) (d f64)) -> !f64-vec
+    (if (fx>= i len)
+      w
+      (let ((p (fx+ off i)))
+        (flat-div! (f64-vec-set w p (f64/ (f64-vec-ref w p) d)) off (fx+ i 1) len d))))
+
   ;; ---------------------------------------------------------------------------
   ;; Left-Looking Column LU with Partial Pivoting (Zero-Alloc AVX2+FMA3)
   ;; ---------------------------------------------------------------------------
@@ -124,7 +131,10 @@
       (let ((pv (f64-vec-ref ucol j)))
         (if (not (lc/f64-finite-p pv))
           (res/Err "linalg: numeric overflow during LU factorization")
-          (let ((lcol (if (f64= pv 0.0) (f64-vec-make n 0.0) (flat-scale! col 0 0 n (f64/ 1.0 pv)))))
+          (let ((lcol (cond
+                        ((f64= pv 0.0) (f64-vec-make n 0.0))
+                        ((f64> (fabs pv) 1.0e-300) (flat-scale! col 0 0 n (f64/ 1.0 pv)))
+                        (t (flat-div! col 0 0 n pv)))))
             (if (not (lc/f64-vec-all-finite-p lcol))
               (res/Err "linalg: numeric overflow during LU factorization")
               (lu-col-loop atr (vec-set l-cols j lcol) (vec-set u-cols j ucol) piv used (fx+ j 1) n)))))))
@@ -993,6 +1003,35 @@
       out
       (make-eye-cols (fx+ j 1) n (vec-set out j (f64-vec-set (f64-vec-make n 0.0) j 1.0)))))
 
+  ;; Returns a fresh vector v / d by direct division (subnormal-safe fallback when 1.0 / d overflows).
+  (def- vec-div-fresh ((v f64-vec) (d f64)) -> f64-vec
+    (let ((n (f64-vec-len v)))
+      (flat-div! (f64-vec-scale v 1.0) 0 0 n d)))
+
+  ;; Sum of (v[i] / mx)^2 over [i, n) by direct division (overflow- and subnormal-safe norm fallback).
+  (def- col-scaled-ss ((v f64-vec) (mx f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((q (f64/ (f64-vec-ref v i) mx)))
+        (col-scaled-ss v mx (fx+ i 1) n (f64+ acc (f64* q q))))))
+
+  ;; Overflow- and underflow-safe Euclidean column norm (AVX2 dot fast path, direct-division fallback).
+  (def- col-norm2 ((v f64-vec)) -> f64
+    (let ((ss (f64-vec-dot v v)))
+      (if (and (lc/f64-finite-p ss) (f64> ss 1.0e-280))
+        (f64sqrt ss)
+        (let* ((n (f64-vec-len v)) (mx (lc/vec-max-abs v 0 n 0.0)))
+          (if (or (f64= mx 0.0) (not (lc/f64-finite-p mx)))
+            mx
+            (f64* mx (f64sqrt (col-scaled-ss v mx 0 n 0.0))))))))
+
+  ;; Scaled cosine dot((wp / np), (wq / nq)) for Jacobi pairs whose raw dot product underflows.
+  (def- col-cos-scaled ((wp f64-vec) (np f64) (wq f64-vec) (nq f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (col-cos-scaled wp np wq nq (fx+ i 1) n
+        (f64+ acc (f64* (f64/ (f64-vec-ref wp i) np) (f64/ (f64-vec-ref wq i) nq))))))
+
   ;; Inner Jacobi loop with affine w-cols/v-cols (zero pointer-vec copies) and exact AVX2 column norms.
   (def- jacobi-q-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
                        (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
@@ -1001,28 +1040,43 @@
       (jacobi-sweep-p w-cols v-cols norms (fx+ p 1) m n rot sw max-sw)
       (let* ((wq (vec-ref w-cols q))
              (aqq (f64-vec-dot wq wq))
-             (apq (f64-vec-dot wp wq))
+             (use-raw (and (f64> app 1.0e-280) (f64> aqq 1.0e-280)))
+             (apq (if use-raw (f64-vec-dot wp wq) 0.0))
              ;; Compute sqrt(app) * sqrt(aqq) instead of sqrt(app * aqq) to prevent overflow above 1e77.
-             (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
-        (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
-          (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
-          (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq)))
-                 (r (lc/f64-hypot 1.0 tau))
-                 (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-                 (c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
-                 (s (f64* c tval))
-                 (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
-                 (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
-                 (npp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0))
-                 (vp (vec-ref v-cols p))
-                 (vq (vec-ref v-cols q))
-                 (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c)))
-                 (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
-            (jacobi-q-loop
-              (vec-set (vec-set w-cols p nwp) q nwq)
-              (vec-set (vec-set v-cols p nvp) q nvq)
-              norms
-              nwp npp p (fx+ q 1) m n t sw max-sw))))))
+             (thresh (if use-raw (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq))) 0.0)))
+        (if use-raw
+          (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
+            (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
+            (jacobi-apply-rot w-cols v-cols norms wp wq (f64/ (f64- aqq app) (f64* 2.0 apq)) p q m n sw max-sw))
+          (let ((np (col-norm2 wp)) (nq (col-norm2 wq)))
+            (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
+              (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
+              (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
+                (if (not (f64> (fabs cpq) 1.0e-15))
+                  (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
+                  (let ((tau (f64/ (f64- (f64/ nq np) (f64/ np nq)) (f64* 2.0 cpq))))
+                    (jacobi-apply-rot w-cols v-cols norms wp wq tau p q m n sw max-sw))))))))))
+
+  ;; Applies one Jacobi Givens rotation defined by tau to columns (p, q) of W and V and resumes jacobi-q-loop.
+  (def- jacobi-apply-rot ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
+                          (wp f64-vec) (wq f64-vec) (tau f64) (p i64) (q i64) (m i64) (n i64)
+                          (sw i64) (max-sw i64)) -> SvdResult
+    (let* ((r (lc/f64-hypot 1.0 tau))
+           (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+           (c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
+           (s (f64* c tval))
+           (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
+           (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
+           (npp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0))
+           (vp (vec-ref v-cols p))
+           (vq (vec-ref v-cols q))
+           (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c)))
+           (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
+      (jacobi-q-loop
+        (vec-set (vec-set w-cols p nwp) q nwq)
+        (vec-set (vec-set v-cols p nvp) q nvq)
+        norms
+        nwp npp p (fx+ q 1) m n t sw max-sw)))
 
   ;; Runs cyclic Jacobi sweeps over 0 <= p < q < n, chaining directly into exact norm recompute, sort and U/Vt assembly.
   (def- jacobi-sweep-p ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
@@ -1039,7 +1093,7 @@
   (def- svd-exact-norms ((w-cols (&vec f64-vec)) (dst !f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) dst
       (let ((wj (vec-ref w-cols j)))
-        (svd-exact-norms w-cols (f64-vec-set dst j (f64sqrt (f64-vec-dot wj wj))) (fx+ j 1) n))))
+        (svd-exact-norms w-cols (f64-vec-set dst j (col-norm2 wj)) (fx+ j 1) n))))
 
   ;; Selection-sorts affine (s, w-cols, v-cols) descending in place, then builds U and Vt.
   (def- sort-svd-cols ((s !f64-vec) (w-cols (!vec f64-vec)) (v-cols (!vec f64-vec))
@@ -1090,8 +1144,10 @@
       u-cols
       (let ((sj (f64-vec-ref s j)))
         (if (f64> sj s-tol)
-          (svd-build-u-cols w-cols s (vec-set u-cols j (f64-vec-scale (vec-ref w-cols j) (f64/ 1.0 sj)))
-            (fx+ j 1) m n s-tol)
+          (let ((uj (if (f64> sj 1.0e-300)
+                      (f64-vec-scale (vec-ref w-cols j) (f64/ 1.0 sj))
+                      (vec-div-fresh (vec-ref w-cols j) sj))))
+            (svd-build-u-cols w-cols s (vec-set u-cols j uj) (fx+ j 1) m n s-tol))
           (let ((uj (find-ortho-basis u-cols j 0 m)))
             (svd-build-u-cols w-cols s (vec-set u-cols j uj) (fx+ j 1) m n s-tol))))))
 

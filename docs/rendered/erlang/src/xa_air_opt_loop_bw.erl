@@ -490,25 +490,37 @@ xa_air_opt_bw_count(N, B, Cx) ->
 %% that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 % -spec xa_air_opt_bw_bound(any(), integer(), any()) -> any().
 xa_air_opt_bw_bound(N, B, Cx) ->
+    Op = xa_air_opt_loop_def_op(N, Cx),
     As = xa_air_opt_loop_def_args(N, Cx),
-    case ((xa_air_opt_loop_def_op(N, Cx) =:= "l.shl") andalso
+    case ((Op =:= "l.shl") andalso
         (xa_list_len(As) =:= 2) andalso
         (xa_air_opt_loop_imm(al_nth(1, As)) =:= 3)) of
-        true ->
-            V = xa_air_opt_bw_count(al_nth(0, As), B, Cx),
-            case (not (V =:= nil orelse V =:= [])) of
-                true -> al_cons(V, true);
-                false ->
-                    Sv = xa_air_opt_bw_str_count(al_nth(0, As), Cx),
-                    case (Sv =:= nil orelse Sv =:= []) of
-                        true -> nil;
-                        false -> al_cons(Sv, ts)
-                    end
+        true -> V = xa_air_opt_bw_count(al_nth(0, As), B, Cx),
+        case (not (V =:= nil orelse V =:= [])) of
+            true -> al_cons(V, true);
+            false ->
+                Sv = xa_air_opt_bw_str_count(al_nth(0, As), Cx),
+                case (Sv =:= nil orelse Sv =:= []) of
+                    true -> nil;
+                    false -> al_cons(Sv, ts)
+                end
+        end;
+        false -> case ((Op =:= "l.sub") andalso
+            (xa_list_len(As) =:= 2) andalso
+            al_truthy(xa_air_opt_licm_var_p(al_nth(0, As)))) of
+            true -> K = xa_air_opt_loop_imm(al_nth(1, As)),
+            V_1 = xa_air_opt_bw_count(al_nth(0, As), B, Cx),
+            case (is_number(K) andalso
+                (K >= 1) andalso
+                (K =< 15) andalso
+                (not (V_1 =:= nil orelse V_1 =:= [])) andalso
+                al_truthy(xa_air_opt_bw_ule_dom_p(V_1, K, B, Cx, 16))) of
+                true -> al_cons(V_1, K);
+                false -> nil
             end;
-        false ->
-            V_1 = xa_air_opt_bw_count(N, B, Cx),
-            case (not (V_1 =:= nil orelse V_1 =:= [])) of
-                true -> al_cons(V_1, r);
+            false -> V_2 = xa_air_opt_bw_count(N, B, Cx),
+            case (not (V_2 =:= nil orelse V_2 =:= [])) of
+                true -> al_cons(V_2, r);
                 false ->
                     Sv_1 = xa_air_opt_bw_str_count(N, Cx),
                     case (Sv_1 =:= nil orelse Sv_1 =:= []) of
@@ -516,6 +528,7 @@ xa_air_opt_bw_bound(N, B, Cx) ->
                         false -> al_cons(Sv_1, rs)
                     end
             end
+        end
     end.
 
 %% `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
@@ -839,17 +852,22 @@ xa_air_opt_bw_root_avail_p(R, H, Cx) ->
 xa_air_opt_bw_elig_p(S, H, Cx) ->
     case (al_null(al_nth(7, S)) orelse al_truthy(xa_air_opt_bw_root_avail_p(al_nth(7, S), H, Cx))) of
         true ->
-            case xa_air_opt_bw_avail_p(al_nth(9, S), H, Cx) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case al_truthy(xa_air_opt_bw_avail_p(al_nth(4, S), H, Cx)) of
-                        true ->
-                            case ((al_nth(5, S) =:= rs) orelse (al_nth(5, S) =:= ts)) of
-                                true -> xa_air_opt_bw_str_p(al_nth(4, S), Cx);
-                                false -> xa_air_opt_bw_vec_p(al_nth(4, S), H, Cx)
-                            end;
-                        false -> nil
-                    end
+            case ((not is_number(al_nth(5, S))) orelse
+                al_truthy(xa_air_opt_bw_ule_dom_p(al_nth(4, S), al_nth(5, S), H, Cx, 16))) of
+                true ->
+                    case xa_air_opt_bw_avail_p(al_nth(9, S), H, Cx) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(xa_air_opt_bw_avail_p(al_nth(4, S), H, Cx)) of
+                                true ->
+                                    case ((al_nth(5, S) =:= rs) orelse (al_nth(5, S) =:= ts)) of
+                                        true -> xa_air_opt_bw_str_p(al_nth(4, S), Cx);
+                                        false -> xa_air_opt_bw_vec_p(al_nth(4, S), H, Cx)
+                                    end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
             end;
         false -> nil
     end.
@@ -2123,9 +2141,34 @@ xa_air_opt_bw_g_bound(S, H, Cx, Gname, Acc) ->
                 nil,
                 nil
             ),
-            case ((Lk =:= true) orelse (Lk =:= ts)) of
-                true -> [[xa_air_mk_inst([[(Gname ++ "s"), "i64"]], "l.shl", [[var, Gname], ['imm-i', 3]], nil, nil, nil) | al_cons(Ld, Acc)] | [var, (Gname ++ "s")]];
-                false -> [al_cons(Ld, Acc) | [var, Gname]]
+            Op2 = case ((Lk =:= true) orelse (Lk =:= ts)) of
+                true -> "l.shl";
+                false ->
+                    case is_number(Lk) of
+                        true -> "l.sub";
+                        false -> nil
+                    end
+            end,
+            case (Op2 =:= nil orelse Op2 =:= []) of
+                true -> [al_cons(Ld, Acc) | [var, Gname]];
+                false ->
+                    [[xa_air_mk_inst(
+    [[(Gname ++ "s"), "i64"]],
+    Op2,
+    [
+        [var, Gname],
+        [
+            'imm-i',
+            case is_number(Lk) of
+                true -> Lk;
+                false -> 3
+            end
+        ]
+    ],
+    nil,
+    nil,
+    nil
+) | al_cons(Ld, Acc)] | [var, (Gname ++ "s")]]
             end
     end.
 
