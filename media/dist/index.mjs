@@ -797,9 +797,15 @@ export class AlienMediaWasm {
     if (data.byteLength > this._inCap) {
       throw new AlienMediaError(AMM_ERR_LIMIT_EXCEEDED, 'amm: input exceeds exchange buffer');
     }
+    if (options === null || typeof options !== 'object') {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: options must be an object');
+    }
+    if (options.autoOrient !== undefined && typeof options.autoOrient !== 'boolean') {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: autoOrient must be a boolean');
+    }
     const mw = validateU32(maxW, 1, 65535, 'maxW');
     const mh = validateU32(maxH, 1, 65535, 'maxH');
-    const autoOrient = options && options.autoOrient !== undefined ? Boolean(options.autoOrient) : true;
+    const autoOrient = options.autoOrient !== undefined ? options.autoOrient : true;
     const flagsBig = autoOrient ? 1n : 0n;
     const inLenBig = BigInt(data.byteLength);
     const mwBig = BigInt(mw);
@@ -953,7 +959,17 @@ export class AlienMediaWasm {
       const icc = iccLen > 0 ? new Uint8Array(mem, usePtr, iccLen).slice() : null;
       const exif = exifLen > 0 ? new Uint8Array(mem, usePtr + iccLen, exifLen).slice() : null;
       const xmp = xmpLen > 0 ? new Uint8Array(mem, usePtr + iccLen + exifLen, xmpLen).slice() : null;
-      return { icc, exif, xmp };
+      const xmpText = xmp !== null ? textDecoder.decode(xmp) : null;
+      return {
+        icc,
+        exif,
+        xmp,
+        hasIcc: iccLen > 0,
+        hasExif: exifLen > 0,
+        hasXmp: xmpLen > 0,
+        totalBytes: totalLen,
+        xmpText,
+      };
     } finally {
       if (tmpPtr && this._exports && !this._trapped) {
         this._exports.alien_wasm_free(tmpPtr, tmpCap);
