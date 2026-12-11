@@ -1,29 +1,92 @@
 ;;; xa_lean_alien_s_parse.aln -- Pure Typed Alien-S parser, quoted-def extractor, validator, and slice partitioner
 ;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
 
-;; Validates a Lean 4 module or namespace identifier (ASCII letters, digits, underscores, dots; non-empty segments).
-(def xal-as-valid-lean-mod-p ((s str)) -> bool
+;; Returns true if `s` is a Lean 4 keyword or core Init type/constructor name that cannot be a module or def name.
+(def xal-as-lean-keyword-p ((s str)) -> bool
+  (or (xal-lean-keyword-p s)
+      (equal s "end") (equal s "none") (equal s "some") (equal s "match")
+      (equal s "where") (equal s "with") (equal s "let") (equal s "def")
+      (equal s "if") (equal s "then") (equal s "else") (equal s "in")
+      (equal s "by") (equal s "do") (equal s "fun") (equal s "forall")
+      (equal s "return") (equal s "structure") (equal s "inductive") (equal s "theorem")
+      (equal s "lemma") (equal s "axiom") (equal s "namespace") (equal s "section")
+      (equal s "open") (equal s "import") (equal s "true") (equal s "false")
+      (equal s "Nat") (equal s "BitVec") (equal s "UInt8") (equal s "Bool")
+      (equal s "List") (equal s "Option") (equal s "Unit") (equal s "Int")
+      (equal s "String") (equal s "Char") (equal s "Type") (equal s "Prop")
+      (equal s "Sort") (equal s "PUnit") (equal s "Empty") (equal s "Decidable")))
+
+;; Returns true if `s` collides with an AlienSModel prelude declaration or reserved runtime parameter.
+(def xal-as-prelude-symbol-p ((s str)) -> bool
+  (or (equal s "oracle") (equal s "io") (equal s "fuel")
+      (equal s "Word") (equal s "Slice") (equal s "SRes") (equal s "Flow")
+      (equal s "FenceKind") (equal s "IoOp") (equal s "IoReply") (equal s "IoEvent") (equal s "IoEnv")
+      (equal s "defaultFuel") (equal s "widthMask") (equal s "normalizeReply") (equal s "mkEvent")
+      (equal s "sWord") (equal s "sShl") (equal s "sShr") (equal s "sSar")
+      (equal s "sUmulh") (equal s "sMulh") (equal s "byteAt") (equal s "sBswap64")
+      (equal s "sCtz") (equal s "sClz") (equal s "sPopcnt") (equal s "sPopcntSwar")
+      (equal s "sFence") (equal s "sIsaWord") (equal s "sIsaVoid") (equal s "sIsaPair") (equal s "sIsaQuad")
+      (equal s "valFits") (equal s "checkBytes") (equal s "popcnt8Nat")))
+
+;; Tail-recursively validates ASCII identifier characters in one Lean segment.
+(def- xal-as-valid-seg-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+        (xal-as-valid-seg-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Validates a single non-dotted Lean 4 identifier segment, rejecting empty strings and Lean keywords.
+(def xal-as-valid-lean-seg-p ((s str)) -> bool
   (let ((n (len s)))
     (if (fx= n 0)
       nil
-      (xal-as-valid-mod-loop s 0 n t))))
+      (let ((c0 (at s 0)))
+        (and (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95))
+             (xal-as-valid-seg-chars-p s 1 n)
+             (not (xal-as-lean-keyword-p s)))))))
 
-;; Tail-recursively validates dot-separated Lean identifier segments in a module name.
-(def- xal-as-valid-mod-loop ((s str) (i i64) (n i64) (seg-start bool)) -> bool
+;; Tail-recursively validates every dot-separated segment of a Lean module or namespace name.
+(def- xal-as-valid-mod-segs-p ((s str) (start i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (xal-as-valid-lean-seg-p (sub s start n)))
+    ((fx= (at s i) 46)
+     (and (xal-as-valid-lean-seg-p (sub s start i))
+          (xal-as-valid-mod-segs-p s (fx+ i 1) (fx+ i 1) n)))
+    (t (xal-as-valid-mod-segs-p s start (fx+ i 1) n))))
+
+;; Validates a Lean 4 module or namespace identifier (dot-separated non-keyword segments).
+(def xal-as-valid-lean-mod-p ((s str)) -> bool
+  (if (fx= (len s) 0) nil (xal-as-valid-mod-segs-p s 0 0 (len s))))
+
+;; Maps an Alien-S leaf or struct name to its readable Lean def identifier (`-` -> `_`), failing on invalid chars or keywords.
+(def- xal-as-def-ident-loop ((s str) (i i64) (n i64) (acc (list str))) -> xal-ResPair
   (if (fx>= i n)
-    (not seg-start)
+    (cons t (bytes-concat (reverse acc)))
     (let ((c (at s i)))
       (cond
-        ((fx= c 46) (if seg-start nil (xal-as-valid-mod-loop s (fx+ i 1) n t)))
-        (seg-start
-         (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
-           (xal-as-valid-mod-loop s (fx+ i 1) n nil)
-           nil))
-        (t
-         (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-                 (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
-           (xal-as-valid-mod-loop s (fx+ i 1) n nil)
-           nil))))))
+        ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+             (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+         (xal-as-def-ident-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
+        ((fx= c 45) (xal-as-def-ident-loop s (fx+ i 1) n (cons "_" acc)))
+        (t (cons nil (cat "Alien-S: unsupported character in Lean def name " s)))))))
+
+;; Validates and converts a top-level leaf or struct name into a safe, readable Lean 4 definition identifier.
+(def xal-as-lean-def-ident ((raw str)) -> xal-ResPair
+  (if (fx= (len raw) 0)
+    (cons nil "Alien-S: empty definition name")
+    (let ((c0 (at raw 0)))
+      (if (not (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95)))
+        (cons nil (cat "Alien-S: Lean def name must start with ASCII letter or underscore: " raw))
+        (xal-let-ok ((id (xal-as-def-ident-loop raw 0 (len raw) nil)))
+          (cond
+            ((xal-as-lean-keyword-p id)
+             (cons nil (cat "Alien-S: definition name collides with Lean keyword or core type: " id)))
+            ((xal-as-prelude-symbol-p id)
+             (cons nil (cat "Alien-S: definition name collides with AlienSModel prelude symbol: " id)))
+            (t (cons t id))))))))
 
 ;; Returns true when a symbol string starts with prefix `pfx`.
 (def- xal-as-pfx-p ((s str) (pfx str)) -> bool
@@ -121,23 +184,24 @@
             (xal-as-index-top-defs (cdr forms) (put dmap nm f) dups)))
         (xal-as-index-top-defs (cdr forms) dmap dups)))))
 
-;; Expands the closed syntactic argument list of `(append (<d1>) (<d2>) ...)` inside a quoted-def.
+;; Expands the closed syntactic argument list of `(append (<d1>) (<d2>) ...)` with depth and total-form caps.
 (def- xal-as-expand-qdef-append ((args (list any)) (dmap (map str any)) (dups (map str bool))
-                                 (standalone-p bool) (depth i64) (vis (map str bool)) (acc (list any))) -> xal-ResPair
+                                 (standalone-p bool) (depth i64) (vis (map str bool))
+                                 (rem i64) (acc (list any))) -> xal-ResPair
   (if (null args)
-    (cons t (reverse acc))
+    (cons t (cons (reverse acc) rem))
     (let ((a (car args)))
       (if (not (and (pairp a) (xal-proper-list-p a) (fx= (xal-proper-list-len a) 1) (symbolp (car a))))
         (cons nil "quoted-def: append arguments must be 0-arg same-file quoted-def calls (<name>)")
-        (xal-let-ok ((sub (xal-as-expand-one-qdef (symbol-to-string (car a)) dmap dups standalone-p (fx+ depth 1) vis)))
-          (xal-as-expand-qdef-append (cdr args) dmap dups standalone-p depth vis
-            (xal-rev-append (reverse sub) acc)))))))
+        (xal-let-ok ((sub (xal-as-expand-one-qdef (symbol-to-string (car a)) dmap dups standalone-p (fx+ depth 1) vis rem)))
+          (xal-as-expand-qdef-append (cdr args) dmap dups standalone-p depth vis (cdr sub)
+            (xal-rev-append (reverse (car sub)) acc)))))))
 
-;; Expands one named 0-arg quoted-def using only closed syntactic shapes (quoted list, acyclic append, or standalone expand).
+;; Expands one named 0-arg quoted-def enforcing strict depth < 16 and total expanded form budget <= 4096.
 (def- xal-as-expand-one-qdef ((qname str) (dmap (map str any)) (dups (map str bool))
-                              (standalone-p bool) (depth i64) (vis (map str bool))) -> xal-ResPair
+                              (standalone-p bool) (depth i64) (vis (map str bool)) (rem i64)) -> xal-ResPair
   (cond
-    ((fx> depth 16) (cons nil (cat "quoted-def: expansion depth exceeds 16 at " qname)))
+    ((fx>= depth 16) (cons nil (cat "quoted-def: expansion depth reaches limit 16 at " qname)))
     ((has vis qname) (cons nil (cat "quoted-def: cycle detected involving " qname)))
     ((has dups qname) (cons nil (cat "quoted-def: duplicate definition in source file: " qname)))
     ((not (has dmap qname)) (cons nil (cat "quoted-def: definition not found: " qname)))
@@ -150,17 +214,23 @@
            (cond
              ((and (pairp body) (xal-proper-list-p body) (fx= (xal-proper-list-len body) 2)
                    (eq (car body) 'quote) (xal-proper-list-p (nth 1 body)))
-              (cons t (nth 1 body)))
+              (let* ((xs (nth 1 body))
+                     (cnt (xal-proper-list-len xs)))
+                (if (fx> cnt rem)
+                  (cons nil "quoted-def: total expanded forms exceed 4096 limit")
+                  (cons t (cons xs (fx- rem cnt))))))
              ((and (pairp body) (xal-proper-list-p body) (fx>= (xal-proper-list-len body) 2)
                    (eq (car body) 'append))
-              (xal-as-expand-qdef-append (cdr body) dmap dups standalone-p depth vis1 nil))
+              (xal-as-expand-qdef-append (cdr body) dmap dups standalone-p depth vis1 rem nil))
              ((and standalone-p (pairp body) (xal-proper-list-p body) (fx= (xal-proper-list-len body) 2)
                    (eq (car body) 'xa-air-rt-s-expand)
                    (pairp (nth 1 body)) (xal-proper-list-p (nth 1 body))
                    (fx= (xal-proper-list-len (nth 1 body)) 2) (eq (car (nth 1 body)) 'quote)
                    (pairp (nth 1 (nth 1 body))) (xal-proper-list-p (nth 1 (nth 1 body)))
                    (eq (car (nth 1 (nth 1 body))) 'def))
-              (cons t (list (nth 1 (nth 1 body)))))
+              (if (fx< rem 1)
+                (cons nil "quoted-def: total expanded forms exceed 4096 limit")
+                (cons t (cons (list (nth 1 (nth 1 body))) (fx- rem 1)))))
              (t
               (cons nil (cat "quoted-def: unsupported dynamic or non-closed body in " qname))))))))))
 
@@ -169,15 +239,16 @@
   (let* ((idx (xal-as-index-top-defs forms (map) (map)))
          (dmap (car idx))
          (dups (cdr idx)))
-    (xal-as-extract-qdefs-loop qnames dmap dups standalone-p nil)))
+    (xal-as-extract-qdefs-loop qnames dmap dups standalone-p 4096 nil)))
 
-;; Tail-recursively extracts and concatenates each requested quoted-def name in order.
+;; Tail-recursively extracts and concatenates each requested quoted-def name in order under a shared 4096-form cap.
 (def- xal-as-extract-qdefs-loop ((qnames (list str)) (dmap (map str any)) (dups (map str bool))
-                                 (standalone-p bool) (acc (list any))) -> xal-ResPair
+                                 (standalone-p bool) (rem i64) (acc (list any))) -> xal-ResPair
   (if (null qnames)
     (cons t (reverse acc))
-    (xal-let-ok ((xs (xal-as-expand-one-qdef (car qnames) dmap dups standalone-p 0 (map))))
-      (xal-as-extract-qdefs-loop (cdr qnames) dmap dups standalone-p (xal-rev-append (reverse xs) acc)))))
+    (xal-let-ok ((res (xal-as-expand-one-qdef (car qnames) dmap dups standalone-p 0 (map) rem)))
+      (xal-as-extract-qdefs-loop (cdr qnames) dmap dups standalone-p (cdr res)
+        (xal-rev-append (reverse (car res)) acc)))))
 
 ;; Returns byte width of a struct-layout field type or an error diagnostic.
 (def- xal-as-field-width ((ty any)) -> xal-ResPair
@@ -274,9 +345,27 @@
     ((null tail) (cons nil "Alien-S: missing body statements in leaf"))
     (t (cons t (cons nil tail)))))
 
-;; Scans module forms into `(vec structs-list structs-map raw-leaves-list raw-leaves-map)`.
+;; Registers emitted struct constant names (`<S>_sizeof`, `<S>_off_<f>`) in `lean-seen`, failing closed on collision.
+(def- xal-as-reserve-struct-defs ((srec vec) (lean-seen (map str bool))) -> xal-ResPair
+  (xal-let-ok ((sid (xal-as-lean-def-ident (at srec 0))))
+    (let ((sznm (cat sid "_sizeof")))
+      (if (has lean-seen sznm)
+        (cons nil (cat "Alien-S: emitted Lean definition collision on " sznm))
+        (xal-as-reserve-field-defs sid (at srec 4) (put lean-seen sznm t))))))
+
+;; Registers emitted `<S>_off_<field>` constant names in `lean-seen`, failing closed on collision.
+(def- xal-as-reserve-field-defs ((sid str) (flist (list vec)) (lean-seen (map str bool))) -> xal-ResPair
+  (if (null flist)
+    (cons t lean-seen)
+    (xal-let-ok ((fid (xal-as-lean-def-ident (at (car flist) 0))))
+      (let ((onm (cat sid "_off_" fid)))
+        (if (has lean-seen onm)
+          (cons nil (cat "Alien-S: emitted Lean definition collision on " onm))
+          (xal-as-reserve-field-defs sid (cdr flist) (put lean-seen onm t)))))))
+
+;; Scans module forms into `(vec structs-list structs-map raw-leaves-list raw-leaves-map)`, checking Lean def collisions.
 (def- xal-as-scan-forms ((forms (list any)) (standalone-p bool) (slist (list vec)) (smap (map str vec))
-                         (llist (list vec)) (lmap (map str vec))) -> xal-ResPair
+                         (llist (list vec)) (lmap (map str vec)) (lean-seen (map str bool))) -> xal-ResPair
   (if (null forms)
     (cons t (vec (reverse slist) smap (reverse llist) lmap))
     (let ((f (car forms)))
@@ -286,17 +375,23 @@
         ((eq (car f) 'struct-layout)
          (if standalone-p
            (cons nil "Alien-S: struct-layout is not allowed in --standalone-leaves mode")
-           (xal-let-ok ((srec (xal-as-parse-struct f smap)))
-             (xal-as-scan-forms (cdr forms) standalone-p (cons srec slist) (put smap (at srec 0) srec) llist lmap))))
+           (xal-let-ok ((srec (xal-as-parse-struct f smap))
+                        (lseen1 (xal-as-reserve-struct-defs srec lean-seen)))
+             (xal-as-scan-forms (cdr forms) standalone-p (cons srec slist) (put smap (at srec 0) srec)
+               llist lmap lseen1))))
         ((and (eq (car f) 'def) (fx>= (xal-proper-list-len f) 6)
               (xal-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (eq (nth 4 f) 'i64))
-         (xal-let-ok ((nm (xal-as-check-leaf-name (nth 1 f) standalone-p)))
-           (if (has lmap nm)
-             (cons nil (cat "Alien-S: duplicate leaf def " nm))
-             (xal-let-ok ((params (xal-as-parse-params (nth 2 f) standalone-p (map) 0 nil))
-                          (ab (xal-as-parse-attrs (cdr (cdr (cdr (cdr (cdr f))))))))
-               (let ((lrec (vec nm params (car ab) (cdr ab))))
-                 (xal-as-scan-forms (cdr forms) standalone-p slist smap (cons lrec llist) (put lmap nm lrec)))))))
+         (xal-let-ok ((nm (xal-as-check-leaf-name (nth 1 f) standalone-p))
+                      (lid (xal-as-lean-def-ident nm)))
+           (cond
+             ((has lmap nm) (cons nil (cat "Alien-S: duplicate leaf def " nm)))
+             ((has lean-seen lid) (cons nil (cat "Alien-S: emitted Lean definition collision on " lid)))
+             (t
+              (xal-let-ok ((params (xal-as-parse-params (nth 2 f) standalone-p (map) 0 nil))
+                           (ab (xal-as-parse-attrs (cdr (cdr (cdr (cdr (cdr f))))))))
+                (let ((lrec (vec nm params (car ab) (cdr ab))))
+                  (xal-as-scan-forms (cdr forms) standalone-p slist smap (cons lrec llist)
+                    (put lmap nm lrec) (put lean-seen lid t))))))))
         (t (cons nil "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...)"))))))
 
 ;; Pushes let/let* initializer expressions onto a dependency-collection worklist.
@@ -862,7 +957,7 @@
                  (priv-p (at stf 2))
                  (unchk-p (at stf 3))
                  (mslots (xal-as-build-mut-slots params skinds mmio-model uses-io nil))
-                 (lrec (vec nm params isr-p body uses-io skinds mslots priv-p)))
+                 (lrec (vec nm params isr-p body uses-io skinds mslots priv-p unchk-p)))
             (xal-as-analyze-leaves (cdr order) lmap smap cfg
               (put analyzed nm lrec) (cons lrec acc) (or any-unchk unchk-p))))))))
 
@@ -870,7 +965,16 @@
 (def- xal-as-raw-leaf-names ((llist (list vec)) (acc (list str))) -> (list str)
   (if (null llist) (reverse acc) (xal-as-raw-leaf-names (cdr llist) (cons (at (car llist) 0) acc))))
 
-;; Parses, validates, shakes (`--roots`), topologically sorts, and analyzes a Typed Alien-S module.
+;; Collects analyzed leaf records in exact `order` from `analyzed` map and reports whether any kept leaf uses `at-unchecked`.
+(def- xal-as-select-leaves ((order (list str)) (analyzed (map str vec))
+                            (acc (list vec)) (kmap (map str vec)) (any-u bool)) -> vec
+  (if (null order)
+    (vec (reverse acc) kmap any-u)
+    (let* ((nm (car order))
+           (lrec (get analyzed nm)))
+      (xal-as-select-leaves (cdr order) analyzed (cons lrec acc) (put kmap nm lrec) (or any-u (at lrec 8))))))
+
+;; Parses, validates ALL module leaves first, then shakes (`--roots`) and returns the analyzed Typed Alien-S module.
 (def xal-as-analyze-module ((forms (list any)) (cfg (map str any))) -> xal-ResPair
   (cond
     ((xal-has-f64-p forms) (cons nil "Alien-S: f64 literals are not supported"))
@@ -878,7 +982,7 @@
     (t
      (let ((standalone-p (get-or cfg "standalone-leaves" nil))
            (roots (get-or cfg "roots" nil)))
-       (xal-let-ok ((sc (xal-as-scan-forms forms standalone-p nil (map) nil (map))))
+       (xal-let-ok ((sc (xal-as-scan-forms forms standalone-p nil (map) nil (map) (map))))
          (let* ((slist (at sc 0))
                 (smap (at sc 1))
                 (llist (at sc 2))
@@ -886,16 +990,18 @@
                 (deps (xal-as-build-dep-maps llist (map) (map)))
                 (edges (car deps))
                 (srefs (cdr deps))
-                (seed-names (if (null roots) (xal-as-raw-leaf-names llist nil) roots)))
-           (if (null seed-names)
+                (all-names (xal-as-raw-leaf-names llist nil)))
+           (if (null all-names)
              (cons nil "Alien-S: module contains no leaf definitions")
-             (xal-let-ok ((order (xal-as-topo-order seed-names edges lmap (map) nil)))
-               (let* ((kept-slist (if (null roots)
-                                    slist
-                                    (xal-as-filter-structs slist (xal-as-union-struct-refs order srefs (map)) nil)))
-                      (kept-smap (xal-as-structs-to-map kept-slist (map))))
-                 (xal-let-ok ((ares (xal-as-analyze-leaves order lmap kept-smap cfg (map) nil nil)))
-                   (cons t (vec kept-slist kept-smap (at ares 0) (at ares 1) (at ares 2)))))))))))))
+             (xal-let-ok ((full-order (xal-as-topo-order all-names edges lmap (map) nil))
+                          (full-ares (xal-as-analyze-leaves full-order lmap smap cfg (map) nil nil)))
+               (if (null roots)
+                 (cons t (vec slist smap (at full-ares 0) (at full-ares 1) (at full-ares 2)))
+                 (xal-let-ok ((kept-order (xal-as-topo-order roots edges lmap (map) nil)))
+                   (let* ((kept-slist (xal-as-filter-structs slist (xal-as-union-struct-refs kept-order srefs (map)) nil))
+                          (kept-smap (xal-as-structs-to-map kept-slist (map)))
+                          (sel (xal-as-select-leaves kept-order (at full-ares 1) nil (map) nil)))
+                     (cons t (vec kept-slist kept-smap (at sel 0) (at sel 1) (at sel 2))))))))))))))
 
 ;; Indexes a list of struct records into a name-to-record map.
 (def- xal-as-structs-to-map ((slist (list vec)) (acc (map str vec))) -> (map str vec)

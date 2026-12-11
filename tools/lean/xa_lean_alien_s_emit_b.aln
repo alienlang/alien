@@ -473,10 +473,10 @@
          (mutr (xal-as-setup-loop-mut mlids est (at outr 2) (at outr 4) nil nil))
          (msr (xal-as-setup-loop-ms (at ectx 5) est (map) (at mutr 3) nil nil))
          (l-ectx (vec (at ectx 0) (at ectx 1) (at ectx 2) (at ectx 3) (at ectx 4)
-                      (at ectx 5) (at ectx 6) (at ectx 7) (at outr 3)))
+                      (at ectx 5) (at ectx 6) (at ectx 7) (at outr 3) (at ectx 9)))
          (l-est0 (vec (at (at msr 3) 0) (at (at msr 3) 1) (at est 2) (at mutr 2) (at msr 2)
                       (at (at msr 3) 5) (at (at msr 3) 6)))
-         (l-mode (vec 'loop lfn fvar loop-io (xal-as-param-names (at outr 0) nil) mlids))
+         (l-mode (vec 'loop (cat (at ectx 9) "." lfn) fvar loop-io (xal-as-param-names (at outr 0) nil) mlids))
          (rc (xal-as-emit-expr cond-e l-ectx l-est0 nil))
          (est-c (at rc 1))
          (rb (xal-as-emit-stmts body l-ectx est-c l-mode))
@@ -509,7 +509,7 @@
          (call-args (xal-append-fast
                       (cons "defaultFuel" (if loop-io (list "oracle") nil))
                       (xal-append-fast (at outr 1) (xal-append-fast (at mutr 1) (at msr 1)))))
-         (call-s (cat lfn " " (xal-join call-args " ")))
+         (call-s (cat (at ectx 9) "." lfn " " (xal-join call-args " ")))
          (fl (xal-as-fresh-lids mlids (at est-after-def 3) est-after-def nil))
          (fm (xal-as-fresh-slots (at ectx 5) (at (at fl 2) 4) (at fl 2) nil))
          (e-next (vec (at (at fm 2) 0) (at (at fm 2) 1) (at est 2) (at fl 1) (at fm 1)
@@ -686,7 +686,7 @@
 
 ;; Emits all `<fn>_loop_<k>` helpers and the top-level Lean `def` for one analyzed leaf record.
 (def- xal-as-emit-leaf ((lrec vec) (smap (map str vec)) (lmap (map str vec))
-                        (mmio-model str) (isa-oracle (? str))) -> str
+                        (mmio-model str) (isa-oracle (? str)) (mod-name str)) -> str
   (let* ((nm (at lrec 0))
          (params (at lrec 1))
          (isr-p (at lrec 2))
@@ -697,7 +697,7 @@
          (ms-ty (xal-as-tuple-type (xal-as-mslots-types mslots nil)))
          (est0 (vec 0 0 (map) (map) (if uses-io (put (map) "io" "io") (map)) nil 0))
          (seed (xal-as-seed-leaf-params params (xal-as-mslot-set mslots (map)) est0 (map) nil))
-         (ectx (vec fn-id smap lmap mmio-model isa-oracle mslots uses-io ms-ty (at seed 1)))
+         (ectx (vec fn-id smap lmap mmio-model isa-oracle mslots uses-io ms-ty (at seed 1) mod-name))
          (rr (xal-as-emit-stmts body ectx (at seed 0) (vec 'fn)))
          (body-s (car rr))
          (loops (reverse (at (cdr rr) 5)))
@@ -728,7 +728,7 @@
   (if (null flist)
     (reverse acc)
     (let* ((f (car flist))
-           (fid (xal-lean-ident (at f 0))))
+           (fid (xal-as-fn-ident (at f 0))))
       (xal-as-emit-field-consts snm (cdr flist)
         (cons (cat "def " snm "_off_" fid " : Word := " (xal-as-emit-lit (at f 1))) acc)))))
 
@@ -738,11 +738,11 @@
 
 ;; Emits Lean code for all leaves in topological order.
 (def- xal-as-emit-leaves ((leaves (list vec)) (smap (map str vec)) (lmap (map str vec))
-                          (mmio-model str) (isa-oracle (? str)) (acc (list str))) -> (list str)
+                          (mmio-model str) (isa-oracle (? str)) (mod-name str) (acc (list str))) -> (list str)
   (if (null leaves)
     (reverse acc)
-    (xal-as-emit-leaves (cdr leaves) smap lmap mmio-model isa-oracle
-      (cons (xal-as-emit-leaf (car leaves) smap lmap mmio-model isa-oracle) acc))))
+    (xal-as-emit-leaves (cdr leaves) smap lmap mmio-model isa-oracle mod-name
+      (cons (xal-as-emit-leaf (car leaves) smap lmap mmio-model isa-oracle mod-name) acc))))
 
 ;; Counts ISR and privileged leaves in an analyzed leaf list for `--stats`.
 (def- xal-as-count-leaf-flags ((leaves (list vec)) (isr i64) (priv i64)) -> (pair i64 i64)
@@ -776,7 +776,7 @@
                      (cat "import " pre-mod "\n\nnamespace " mod-name "\n\nopen " pre-mod "\n\n")
                      (cat "namespace " mod-name "\n\n" (xal-as-prelude-body) "\n"))))
          (s-parts (xal-as-emit-structs slist nil))
-         (l-parts (xal-as-emit-leaves leaves smap lmap mmio-model isa-oracle nil))
+         (l-parts (xal-as-emit-leaves leaves smap lmap mmio-model isa-oracle mod-name nil))
          (all-parts (xal-append-fast s-parts l-parts))
          (body (xal-join all-parts "\n\n"))
          (out (cat hdr body "\n\nend " mod-name "\n"))
