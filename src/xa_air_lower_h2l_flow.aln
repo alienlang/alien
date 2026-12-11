@@ -2908,9 +2908,13 @@
          (bpm (nth 2 fsel))
          (pbox (nth 2 finfo))
          (elide-m (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel)))
-         (st0a (xa-air-h2l-st-set-elidebox
-                 (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st (xa-air-h2l-reserve-params fparams valtbl) blkidx subst0) kmap1 data-map)
-                 elide-m))
+         (o2-p (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")
+                    (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))))
+         (st0a (xa-air-h2l-st-set-o2
+                 (xa-air-h2l-st-set-elidebox
+                   (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st (xa-air-h2l-reserve-params fparams valtbl) blkidx subst0) kmap1 data-map)
+                   elide-m)
+                 o2-p))
          (lc (nth 3 sr))
          (st0l (xa-air-h2l-st-set-localf st0a (if (fx= (map-len lc) 0) lc (xa-air-h2l-localf-prune blocks 0 nb lc))))
          (st0v (if (null vsr)

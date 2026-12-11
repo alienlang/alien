@@ -1667,7 +1667,8 @@
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-         (hmod (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
+         (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
+         (hmod (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod nil hmod))
@@ -1745,6 +1746,26 @@
 ;; True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
 (def xa-obj-wasm-no-simd-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "no-simd"))))))
+
+;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
+(def xa-obj-wasm-compact-p (td)
+  (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
+
+;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
+(def xa-obj-add-fn-attr-mod (hmod attr)
+  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
+    (xa-obj-add-fn-attr-fns (xa-air-mod-funcs hmod) attr nil) (xa-air-mod-attrs hmod)))
+
+;; `xa-obj-add-fn-attr-mod` over a function list, preserving order.
+(def xa-obj-add-fn-attr-fns (fns attr acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((f (car fns)))
+      (xa-obj-add-fn-attr-fns (cdr fns) attr
+        (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f)
+                (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
+                (cons attr (xa-air-fn-attrs f)))
+              acc)))))
 
 ;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 ;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
