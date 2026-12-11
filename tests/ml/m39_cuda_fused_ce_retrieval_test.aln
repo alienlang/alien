@@ -198,6 +198,12 @@
       (if (or (equal nm "fcer_count_valid") (equal nm "fcer_loss_reduce"))
         (assert-true (cat "N <= 2^31 cap " nm) (fx>= (string-find p "setp.gt.u32 %p0, %r1, 2147483648; @%p0 trap;" 0) 0))
         t)
+      (if (fx>= (string-find nm "fcer_slice_copy_" 0) 0)
+        (assert-true (cat "slice_copy no u64 shl overflow " nm)
+                     (and (fx< (string-find p "shl.b64 %rd12, %rd5," 0) 0)
+                          (fx>= (string-find p "and.b64 %rd12, %rd5," 0) 0)
+                          (fx>= (string-find p "shr.u64 %rd12, %rd5," 0) 0)))
+        t)
       (if (fx>= (string-find nm "fcer_ce_" 0) 0)
         (progn
           (assert-true (cat "max.NaN.f32 " nm) (and (fx>= (string-find p "max.NaN.f32" 0) 0)
@@ -276,21 +282,28 @@
     (assert-true "n=0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 0 8 16 0 'mean -100 1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "v=1" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 1 0 'mean -100 1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "it=0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 0.0 0.0 0.0 0.0 nil nil))))
+    (assert-true "it=1e-100 sub-f32" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 1.0e-100 0.0 0.0 0.0 nil nil))))
     (assert-true "it<0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 -1.0 0.0 0.0 0.0 nil nil))))
     (assert-true "sc<0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 1.0 -1.0 0.0 0.0 nil nil))))
     (assert-true "ls<0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 1.0 0.0 -0.1 0.0 nil nil))))
     (assert-true "ls>=1" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 1.0 0.0 1.0 0.0 nil nil))))
     (assert-true "zl<0" (not (fcer/fcer-cfg-ok-p (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'mean -100 1.0 0.0 0.0 -0.1 nil nil))))
+    (assert-true "sub-f32 optional scalars clear flags"
+                 (fx= (fcer/fcer-flags (fcer/make-fusedceretrievalcfg 'f32 8 8 16 0 'sum -100 1.0 1.0e-100 1.0e-100 1.0e-100 nil nil)) 0))
     (assert-true "auto chunk <= 32MB"
                  (fx<= (fcer/fcer-eff-chunk (fcer/make-fusedceretrievalcfg 'bf16 8192 512 128256 0 'mean -100 1.0 0.0 0.0 0.0 nil nil)) 256))
     (let* ((kids (put (put (put (put (put (map) (fcer/fcer-count-name) 1) (fcer/fcer-ce-bwd-name 'bf16) 2)
                                 (fcer/fcer-loss-red-name) 3) (fcer/fcer-col-s1-name 'bf16) 4) (fcer/fcer-col-s2-name 'bf16) 5))
            (refs (put (put (put (put (map) "logits" "p:0") "targets" "p:1") "bias" "p:2") "logq" "p:3"))
            (pl (fcer/fcer-logits-plan-build okc refs kids))
-           (os (fcer/fcerplan-out-regs pl)))
+           (os (fcer/fcerplan-out-regs pl))
+           (tiny-c (fcer/make-fusedceretrievalcfg 'bf16 8 0 16 0 'mean -100 1.0 1.0e-100 1.0e-100 1.0e-100 t t))
+           (tpl (fcer/fcer-logits-plan-build tiny-c refs kids)))
       (assert-true "5 distinct out regs"
                    (and (fx= (len os) 5) (not (fx= (at os 0) (at os 1))) (not (fx= (at os 1) (at os 2)))
-                        (not (fx= (at os 2) (at os 3))) (not (fx= (at os 3) (at os 4))))))
+                        (not (fx= (at os 2) (at os 3))) (not (fx= (at os 3) (at os 4)))))
+      (assert-true "sub-f32 scalars flush to s:f32:0.0"
+                   (fx< (string-find (string-join (fcer/fcerplan-lines tpl) "\n") "1e-100" 0) 0)))
     (print "[PASS] Gate 1b: fail-closed config/bounds/auto-chunk/flags/distinct-out-regs invariants\n")
     t))
 
