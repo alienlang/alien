@@ -346,11 +346,23 @@
         (let ((long-woke (recv-match ('park-woke t) ((:after 500) nil))))
           (and ready ready2 short-woke long-woke (fx< elapsed 250000000)))))))
 
+;; Regression: stopped HTTP pool RPCs (stats, request, second stop) fast-fail with zero stale DOWN mail.
+(def- test-pool-dead-fast-fail () -> bool (!io !actors)
+  (let* ((p (http/acr-http-pool-start 4 5000))
+         (s1 (http/acr-http-pool-stop p))
+         (t0 (sys-time-ns))
+         (st (http/acr-http-pool-stats p))
+         (rq (http/acr-http-pool-request p "127.0.0.1" 1 "GET" "/" nil "" 500))
+         (s2 (http/acr-http-pool-stop p))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
+    (and s1 (not s2) (null rq) (fx= (get st 'idle) 0) (fx< dt-ms 500) (not stale))))
+
 ;; Main test driver.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (let* ((tcp-ok (test-sharded-tcp))
          (reuse-ok (test-reuseport))
-         (pool-ok (test-http-pool))
+         (pool-ok (and (test-http-pool) (test-pool-dead-fast-fail)))
          (udp-ok (test-udp-sharded))
          (smuggle-ok (test-smuggling))
          (exclusive-ok (test-exclusive-port))

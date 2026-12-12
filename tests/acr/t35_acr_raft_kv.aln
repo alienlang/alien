@@ -561,6 +561,23 @@
       (and (not (cdr r4)) (fx= (raft/raftnodestate-last-index (car r4)) 0)))
     t))
 
+;; Regression: stopped Raft cluster RPCs (await-leader, leader, kv-put, double stop) fast-fail with zero stale mail.
+(def- test-dead-router-fast-fail () -> bool (!io !actors)
+  (let* ((cl (raft/raft-cluster-start 1))
+         (_s1 (assert-ok "dead-router: stop succeeds" (raft/raft-cluster-stop cl)))
+         (t0 (sys-time-ns))
+         (lid (raft/raft-await-leader cl 100))
+         (put-ok (raft/raft-kv-put cl "k" "v" 3000))
+         (s2 (raft/raft-cluster-stop cl))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
+    (assert-ok "dead-router: await-leader returns -1" (fx= lid -1))
+    (assert-ok "dead-router: kv-put returns nil" (not put-ok))
+    (assert-ok "dead-router: second stop returns nil" (not s2))
+    (assert-ok "dead-router: all dead RPCs fast-fail (< 500ms)" (fx< elapsed-ms 500))
+    (assert-ok "dead-router: zero stale DOWN notices" (not stale))
+    t))
+
 ;; Run pure Raft unit tests, then every cluster scenario on autonomous replica actors.
 (def xa-cli-main () -> i64 (!io !actors)
   (test-figure8-commit)
@@ -571,6 +588,7 @@
   (test-noop-and-read-index)
   (test-log-scaling)
   (test-single-node)
+  (test-dead-router-fast-fail)
   (test-stale-reply-correlation)
   (test-three-node-cluster)
   (test-five-node-chaos)
