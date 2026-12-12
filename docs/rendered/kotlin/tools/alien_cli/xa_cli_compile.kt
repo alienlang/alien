@@ -756,17 +756,23 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                         xacErrOpts(opts, "compile", "output aliases the XAO linker", 1L, t0)
                     } else {
                         val manOpt = opts["manifest"]
+                        val mtxt = run {
+                            if (manOpt == null) {
+                                val xfiles = opts["xao-files"]
+                                if (xfiles == null) {
+                                    opts["file"] + "\n"
+                                } else {
+                                    stringJoin(xfiles, "\n") + "\n"
+                                }
+                            } else {
+                                null
+                            }
+                        }
                         xacLetOkWith(
                             e(xacErrOpts(opts, "compile", e, 1L, t0)),
-                            (tmpDir(if (manOpt == null) xacMktempDir("xa_cli_man") else Pair(true, null)))(),
+                            (manStage(if (manOpt == null) xacStageSource(mtxt) else Pair(true, null)))(),
                             run {
-                                val tmpMan = if (manOpt == null) xacPathJoin(tmpDir, "tmp.manifest") else null
-                                val manPath = if (manOpt == null) tmpMan else manOpt
-                                if (tmpMan != null) {
-                                    val xfiles = opts["xao-files"]
-                                    val mtxt = if (xfiles == null) opts["file"] + "\n" else stringJoin(xfiles, "\n") + "\n"
-                                    writeFile(tmpMan, mtxt)
-                                }
+                                val manPath = if (manOpt == null) manStage.second else manOpt
                                 val workersS = opts["workers"]
                                 val r0 = reverse(
                                     listOf(
@@ -807,7 +813,7 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                 val rc = nth(0L, ex)
                                 val out = nth(1L, ex)
                                 val err = nth(2L, ex)
-                                xacRmTempDir(tmpDir)
+                                xacCleanupSourceStage(manStage)
                                 when {
                                     (!(rc == 0L) &&
                                         xacElfExeTargetP(opts) != null &&
