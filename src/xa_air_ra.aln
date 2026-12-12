@@ -2690,7 +2690,7 @@
       (xa-air-ra-rpo-sort-hot (cdr ss) al (xa-air-ra-rpo-ins-depth s (xa-air-ra-rpo-edge-depth s al) al acc nil)))))
 
 ;; Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
-(def- xa-air-ra-lx-refill-occ (ivs loc-map idx-m occ)
+(def xa-air-ra-lx-refill-occ (ivs loc-map idx-m occ)
   (if (null ivs)
     occ
     (let* ((iv (car ivs))
@@ -2759,16 +2759,18 @@
               (vec-set occ r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ r)))
               (fxor used (fxshl 1 r)) rem)))))))
 
-;; Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
-;; fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+;; Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+;; intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
 (def xa-air-ra-lx-refill-spills (sorted-ivs cx st)
   (let ((spills (vec-ref st 2))
         (wm (vec-ref st 3)))
     (if (or (null spills) (vecp wm))
-      st
+      (if (fx> (vec-len cx) 16) (xa-air-ra-lx-recoal-only sorted-ivs cx st) st)
       (let* ((n (vec-len (vec-ref cx 4)))
              (occ (xa-air-ra-lx-refill-occ sorted-ivs (vec-ref st 0) (vec-ref cx 5) (xa-air-list-to-vec (xa-air-ra-lx-nils n nil))))
-             (res (xa-air-ra-lx-refill-loop (xa-air-ra-lx-refill-tag spills wm nil) cx (vec-ref st 0) occ (vec-ref st 4) nil))
+             (hk (xa-air-ra-lx-refill-split (xa-air-ra-lx-refill-tag spills wm nil) 256 nil))
+             (res0 (xa-air-ra-lx-refill-loop (car hk) cx (vec-ref st 0) occ (vec-ref st 4) nil))
+             (res (list (nth 0 res0) (xa-air-ra-lx-refill-rest (cdr hk) (nth 1 res0)) (nth 2 res0) (nth 3 res0)))
              (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx (nth 0 res) (nth 3 res) (nth 2 res))))
         (vec lm1 (vec-ref st 1) (nth 1 res) wm (nth 2 res) (vec-ref st 5))))))
 
@@ -2947,29 +2949,9 @@
 (def xa-air-ra-density-len ((w i64) (rlen i64)) -> i64
   (if (fx<= w 0) 0 (fx/ (fx* w 1024) (if (fx> rlen 0) (fx+ 16 rlen) 16))))
 
-;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-(def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
-  (if (fx>= i n)
-    wm
-    (let* ((vr (vec-ref vregs i))
-           (vid (vec-ref vr 0))
-           (nm (vec-ref vr 1)))
-      (xa-air-ra-wv-depri-pwf vregs
-        (fx+ i 1)
-        n
-        (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
-                 (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
-          (let ((cur (i64-vec-ref wm vid)))
-            (i64-vec-set wm
-              vid
-              (cond
-                ((fx> cur 8) (fxshr cur 3))
-                ((fx> cur 0) 1)
-                (t 0))))
-          wm)))))
 
 ;; Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-;; too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+;; too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
 (def xa-air-ra-evict-one-w (ent (s i64) (hot-end i64) (iv-len i64) (iv-d i64) (iv-w i64) weight-m) -> i64
   (let* ((other (cdr (cdr ent)))
          (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
@@ -2977,5 +2959,29 @@
          (ow (xa-air-ra-density-len w olen)))
     (cond
       ((and (fx< w iv-w) (or (fx< ow iv-d) (and (fx>= olen iv-len) (fx<= ow iv-d)))) ow)
-      ((and (fx<= w (fx* iv-w 2)) (fx> olen iv-len) (fx< (fx* ow 2) iv-d)) ow)
+      ((and (fx<= w (fx* iv-w 2)) (fx>= olen (fx* iv-len 32)) (fx< (fx* ow 4) iv-d)) ow)
       (t -1))))
+
+;; Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds.
+(def xa-air-ra-weight-evict-selftest ()
+  (let* ((m0 (vec (vec "l.add" nil (list (vec 'def 0 'any)) nil 0)
+                  (vec "l.ult" (list (vec 'use 0 'any)) (list (vec 'def 1 'any)) nil 0)
+                  (vec "br" (list (vec 'use 1 'any)) nil nil 0)))
+         (m1 (vec (vec "l.add" (list (vec 'use 0 'any) (vec 'use 2 'any)) (list (vec 'def 3 'any)) nil 0)))
+         (m2 (vec (vec "l.add" (list (vec 'use 2 'any) (vec 'use 2 'any) (vec 'use 2 'any) (vec 'use 2 'any)) nil nil 0)
+                  (vec "l.eq" (list (vec 'use 0 'any)) (list (vec 'def 2 'any)) nil 0)
+                  (vec "br" (list (vec 'use 2 'any)) nil nil 0)))
+         (blks (vec (vec 0 "e" nil nil m0 (list 1) nil nil) (vec 1 "l" nil nil m1 (list 1 2) nil nil)
+                    (vec 2 "x" nil nil m2 nil nil nil)))
+         (vrs (vec (vec 0 "c0" "i64") (vec 1 "b0" "b1") (vec 2 "pwf_0" "b1") (vec 3 "t" "i64")))
+         (wx (xa-air-ra-compute-weights-tgt (list 0 1 2) blks vrs (vec 'ra-target "x86-64")))
+         (wa (xa-air-ra-compute-weights (list 0 1 2) blks vrs))
+         (wm300 (put (map) 0 300)) (wm500 (put (map) 0 500))
+         (e200 (cons 209 (cons (list (cons 10 209)) (vec 0 "i64" 10 209))))
+         (e400 (cons 409 (cons (list (cons 10 409)) (vec 0 "i64" 10 409)))))
+    (list (fx= (i64-vec-ref wx 0) 8) (fx= (i64-vec-ref wa 0) 130)
+          (fx= (i64-vec-ref wx 1) 0) (fx= (i64-vec-ref wa 1) 0) (fx= (i64-vec-ref wx 2) 20)
+          (fx= (xa-air-ra-evict-one-w e200 10 500 10 7876 200 wm300) -1)
+          (fx= (xa-air-ra-evict-one-w e400 10 500 10 7876 200 wm300) 738)
+          (fx= (xa-air-ra-evict-one-w e400 10 500 10 7876 200 wm500) -1)
+          (fx= (xa-air-ra-evict-one-w e400 10 500 10 2000 200 wm300) -1))))

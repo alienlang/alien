@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0, xa_air_ra_lx_recoal_loop/5]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0, xa_air_ra_lx_recoal_loop/5, xa_air_ra_compute_weights_impl/4]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -5543,6 +5543,152 @@ xa_air_ra_lx_recoal_loop(Ivs, Cx, LocMap, Occ, Used) ->
                             xa_air_ra_lx_recoal_loop(al_cdr(Ivs), Cx, al_put(LocMap, Vid, al_at(al_at(Cx, 4), R)), Occ2, Used)
                     end
             end
+    end.
+
+%% True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag.
+% local
+% -spec xa_air_ra_fused_cmp_def_p(any(), integer()) -> boolean().
+xa_air_ra_fused_cmp_def_p(Mi, Cv) ->
+    Op = al_at(Mi, 0),
+    Ds = al_at(Mi, 2),
+    case ((is_list(Ds) andalso Ds =/= []) andalso
+        al_null(al_cdr(Ds)) andalso
+        (al_at(al_car(Ds), 1) =:= Cv)) of
+        true -> ((Op =:= "l.ult") orelse
+            (Op =:= "l.lt") orelse
+            (Op =:= "l.eq") orelse
+            (Op =:= "l.ne") orelse
+            (Op =:= "l.gt") orelse
+            (Op =:= "l.ge") orelse
+            (Op =:= "l.le") orelse
+            (Op =:= "l.ule") orelse
+            (Op =:= "l.ugt") orelse
+            (Op =:= "l.uge") orelse
+            (Op =:= "l.fcmp"));
+        false -> case ((is_list(Ds) andalso Ds =/= []) andalso
+            al_pairp(al_cdr(Ds)) andalso
+            (al_at(al_car(al_cdr(Ds)), 1) =:= Cv)) of
+            true -> ((Op =:= "l.add.ovf") orelse
+                (Op =:= "l.sub.ovf") orelse
+                (Op =:= "l.mul.ovf") orelse
+                (Op =:= "l.add.c") orelse
+                (Op =:= "l.sub.c"));
+            false -> nil
+        end
+    end.
+
+%% Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants.
+% local
+% !unique: Wm: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_wv_const_insts(any(), integer(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_wv_const_insts(Minsts, I, N, Wm) ->
+    case (I >= N) of
+        true -> Wm;
+        false ->
+            Mi = al_at(Minsts, I),
+            Ds = al_at(Mi, 2),
+            V = case (al_null(al_at(Mi, 1)) andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                (al_at(Mi, 0) =:= "l.add")) of
+                true -> al_at(al_car(Ds), 1);
+                false -> -1
+            end,
+            C = case (is_number(V) andalso (V >= 0) andalso (V < al_len(Wm))) of
+                true -> al_at(Wm, V);
+                false -> 0
+            end,
+            xa_air_ra_wv_const_insts(
+                Minsts,
+                al_wrap((I + 1)),
+                N,
+                case ((C > 0) andalso (C =< 450)) of
+                    true -> i64_vec_set(Wm, V, xa_air_ra_max2(1, (C bsr 4)));
+                    false -> Wm
+                end
+            )
+    end.
+
+%% Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants.
+% local
+% !unique: Wm: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_wv_post_blks(any(), any(), any(), any(), list(integer())) -> list(integer()).
+xa_air_ra_wv_post_blks(Ord, Blks, Dv, X64P, Wm) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> Wm;
+        false ->
+            Bid = al_car(Ord),
+            Blk = al_at(Blks, Bid),
+            Ms = al_at(Blk, 4),
+            Nm = al_len(Ms),
+            Bw = xa_air_ra_w_blk_bw(Blk, Bid, Dv),
+            W1 = case al_truthy(X64P) of
+                true -> xa_air_ra_wv_const_insts(Ms, 0, Nm, Wm);
+                false -> Wm
+            end,
+            Tm = case (Nm >= 2) of
+                true -> al_at(Ms, al_wrap((Nm - 1)));
+                false -> nil
+            end,
+            Tus = case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_at(Tm, 0) =:= "br")) of
+                true -> al_at(Tm, 1);
+                false -> nil
+            end,
+            Cv = case ((is_list(Tus) andalso Tus =/= []) andalso al_null(al_cdr(Tus))) of
+                true -> al_at(al_car(Tus), 1);
+                false -> -1
+            end,
+            ZeroP = case is_number(Cv) of
+                true ->
+                    case (Cv >= 0) of
+                        true ->
+                            case (Cv < al_len(W1)) of
+                                true ->
+                                    case (al_at(W1, Cv) =:= al_wrap((Bw * 2))) of
+                                        true ->
+                                            xa_air_ra_fused_cmp_def_p(al_at(Ms, al_wrap((Nm - 2))), Cv);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_ra_wv_post_blks(
+                al_cdr(Ord),
+                Blks,
+                Dv,
+                X64P,
+                case al_truthy(ZeroP) of
+                    true -> i64_vec_set(W1, Cv, 0);
+                    false -> W1
+                end
+            )
+    end.
+
+%% Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight).
+xa_air_ra_compute_weights_impl(Order, Blks, Vregs, Target) ->
+    Dv = xa_air_ra_loop_depths(Order, Blks),
+    N = case (is_tuple(Vregs) andalso element(1, Vregs) =:= al_vec) of
+        true -> xa_air_ra_w_dense_len(Vregs, 0, al_len(Vregs), 0);
+        false -> -1
+    end,
+    case (N < 0) of
+        true -> xa_air_ra_w_blks(Order, Blks, Dv, #{});
+        false ->
+            xa_air_ra_wv_depri_pwf(
+                Vregs,
+                0,
+                al_len(Vregs),
+                xa_air_ra_wv_post_blks(
+                    Order,
+                    Blks,
+                    Dv,
+                    ((not (Target =:= nil orelse Target =:= [])) andalso (xa_air_ra_tgt_name(Target) =:= "x86-64")),
+                    xa_air_ra_wv_blks(Order, Blks, Dv, al_vec(lists:duplicate(N, 0)))
+                )
+            )
     end.
 
 %% Alien semantics helpers

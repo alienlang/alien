@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4403,6 +4403,44 @@ export function xaAirRaLxRelocFixed(fi: bigint, rs: unknown, s: bigint, cx: unkn
         }
       }
     }
+  }
+}
+
+/** Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers. */
+export function xaAirRaLxRecoalOnly(sortedIvs: unknown, cx: unknown, st: unknown): unknown {
+  const n = al_len(al_vec_ref(cx, 4n));
+  const occ = xaAirRaLxRefillOcc(
+    sortedIvs,
+    al_vec_ref(st, 0n),
+    al_vec_ref(cx, 5n),
+    xaAirListToVec(xaAirRaLxNils(n, null))
+  );
+  const lm1 = xaAirRaLxRecoalLoop(sortedIvs, cx, al_vec_ref(st, 0n), occ, al_vec_ref(st, 4n));
+  return [
+    lm1,
+    al_vec_ref(st, 1n),
+    al_vec_ref(st, 2n),
+    al_vec_ref(st, 3n),
+    al_vec_ref(st, 4n),
+    al_vec_ref(st, 5n)
+  ];
+}
+
+/** Splits weight-sorted refill pairs into the first `k` (refill attempts) and the rest, returned as `(first . rest)`. */
+export function xaAirRaLxRefillSplit(pairs: unknown, k: bigint, acc: unknown): unknown {
+  if (((pairs === null) || (k <= 0n))) {
+    return cons(reverse(acc), pairs);
+  } else {
+    return xaAirRaLxRefillSplit(tail(pairs), al_wrap((k - 1n)), cons(head(pairs), acc));
+  }
+}
+
+/** Prepends the intervals of untried refill pairs to the remaining-spill list `rem`. */
+export function xaAirRaLxRefillRest(pairs: unknown, rem: unknown): unknown {
+  if ((pairs === null)) {
+    return rem;
+  } else {
+    return xaAirRaLxRefillRest(tail(pairs), cons(tail(head(pairs)), rem));
   }
 }
 
