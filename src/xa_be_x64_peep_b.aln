@@ -1756,12 +1756,51 @@
          nil)
         (t (xa-be-x64-avx-fn-prescan (cdr xs) seen has-back))))))
 
+;; True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+(def- xa-be-x64-avx-xmm-rep-p (rep)
+  (if (null rep)
+    nil
+    (let ((rk (xa-air-ra-rep-kind rep)))
+      (or (eq rk 'fp) (eq rk 'simd)))))
+
+;; True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+(def- xa-be-x64-avx-vrep-vec-xmm-p (v i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-x64-avx-xmm-rep-p (vec-ref v i)) t)
+    (t (xa-be-x64-avx-vrep-vec-xmm-p v (fx+ i 1) n))))
+
+;; True when any key in `ks` maps to an XMM/YMM rep in `m`.
+(def- xa-be-x64-avx-vrep-map-xmm-p (m ks)
+  (cond
+    ((null ks) nil)
+    ((xa-be-x64-avx-xmm-rep-p (get m (car ks))) t)
+    (t (xa-be-x64-avx-vrep-map-xmm-p m (cdr ks)))))
+
+;; True when any return type in `rets` lives in an XMM/YMM register.
+(def- xa-be-x64-avx-rets-xmm-p (rets)
+  (cond
+    ((null rets) nil)
+    ((xa-be-x64-avx-xmm-rep-p (xa-air-ra-norm-rep (car rets))) t)
+    (t (xa-be-x64-avx-rets-xmm-p (cdr rets)))))
+
+;; True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+(def- xa-be-x64-avx-fn-has-xmm-p (air-fn fr)
+  (let ((vm (if (null fr) nil (xa-be-x64-fr-vrep-m fr))))
+    (or (fx> (cdr (xa-be-x64-count-params-kinds (xa-air-fn-params air-fn) 0 0)) 0)
+        (xa-be-x64-avx-rets-xmm-p (xa-air-fn-rets air-fn))
+        (cond
+          ((null vm) nil)
+          ((vecp vm) (xa-be-x64-avx-vrep-vec-xmm-p vm 0 (vec-len vm)))
+          (t (xa-be-x64-avx-vrep-map-xmm-p vm (map-keys vm)))))))
+
 ;; True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 (def xa-be-x64-avx-fn-ok-p (ir air-fn fr cmod)
   (if (or (null ir) (null air-fn) (null cmod)
           (xa-cmod-sandbox-p cmod)
           (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod))
           (xa-be-x64-fr-has-simd fr)
+          (xa-be-x64-avx-fn-has-xmm-p air-fn fr)
           (xa-dws-ir-marked-p ir))
     nil
     (let ((fname (xa-air-fn-name air-fn))
