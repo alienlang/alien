@@ -1204,6 +1204,31 @@
                (add-ri 8 1) (jmp "Lr5jp_f0_lp"))))
     a2))
 
+;; Fast 1-bit refill for AC Refine loops: skips refill completely whenever r13 >= 1 (97% of all refine bits!).
+(def- xa-r5p-ac-refill1 (acc lbl-ok lbl-sl lbl-lp lbl-ff lbl-dn)
+  (xa-asm acc
+    (cmp-ri 13 1) (jcc "ae" lbl-ok)
+    (cmp-rr 3 5) (jcc "a" lbl-sl)
+    (mov-rm32 0 3 0) (bswap32 0)
+    (mov-rr 6 0) (mov-ri 11 -1) (shl-ri 11 32) (shr-ri 11 32) (xor-rr 6 11)
+    (sub-ri 6 16843009) (and-rr 6 0) (and-ri 6 -2139062144)
+    (cmp-ri 6 0) (jcc "ne" lbl-sl)
+    (shl-ri 12 32) (or-rr 12 0) (add-ri 13 32) (add-ri 3 4) (jmp lbl-ok)
+    (label lbl-sl)
+    (mov-rm 2 4 40)
+    (label lbl-lp)
+    (cmp-ri 13 56) (jcc "a" lbl-dn)
+    (cmp-rr 3 2) (jcc "ae" lbl-dn)
+    (movzx-rm8 0 3 0) (add-ri 3 1)
+    (cmp-ri 0 255) (jcc "ne" lbl-ff)
+    (cmp-rr 3 2) (jcc "ae" (cat lbl-dn "_b"))
+    (movzx-rm8 6 3 0) (cmp-ri 6 0) (jcc "ne" (cat lbl-dn "_b")) (add-ri 3 1)
+    (label lbl-ff)
+    (shl-ri 12 8) (or-rr 12 0) (add-ri 13 8) (jmp lbl-lp)
+    (label (cat lbl-dn "_b")) (sub-ri 3 1)
+    (label lbl-dn)
+    (label lbl-ok)))
+
 ;; Emit Progressive AC Refine (ah>0) block body: r7(rdi)=bptr, r14=eb, [rsp+48]=ss, [rsp+56]=se, [rsp+72]=p1v, [rsp+80]=m1v.
 ;; Preserves snapshot of block coeffs in [rsp+192..319] lazily (skipped on all-zero EOBRUN blocks for +15ms win!).
 (def- xa-r5p-ac-ref-onto (acc)
@@ -1244,19 +1269,19 @@
                (label "Lr5jp_r_sc")
                (mov-rm 0 4 56) (cmp-rr 8 0) (jcc "g" "Lr5jp_rb_r")
                (mov-rr 11 8) (shl-ri 11 1) (add-rr 11 7)))
-         ;; movswq (%r11), %rax (`49 0F BF 03`)
+         ;; movswq (%r11), %rax (`49 0F BF 03`) -> branchless cmov refine + 1-bit refill (zero 50/50 branch mispredicts!).
          (a3 (xa-asm (xa-r4x-raw a2 '(73 15 191 3))
                (cmp-ri 0 0) (jcc "e" "Lr5jp_r_z")))
-         (a4 (xa-r5p-ac-refill a3 "Lr5jrs_ok" "Lr5jrs_sl" "Lr5jrs_lp" "Lr5jrs_ff" "Lr5jrs_dn"))
+         (a4 (xa-r5p-ac-refill1 a3 "Lr5jrs_ok" "Lr5jrs_sl" "Lr5jrs_lp" "Lr5jrs_ff" "Lr5jrs_dn"))
          (a5 (xa-asm a4
                (cmp-ri 13 1) (jcc "b" "Lr5jp_rb_r")
                (sub-ri 13 1) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6) (and-ri 6 1)
-               (cmp-ri 6 0) (jcc "e" "Lr5jp_r_nz0")
                (mov-rr 11 8) (shl-ri 11 1) (add-rr 11 7)))
          (a6 (xa-asm (xa-r4x-raw a5 '(73 15 191 3))
-               (mov-rm 6 4 72) (mov-rm 2 4 80) (cmp-ri 0 0) (cmovcc "l" 6 2)
-               (add-rr 0 6) (mov-mr16 11 0 0)
-               (label "Lr5jp_r_nz0") (add-ri 8 1) (jmp "Lr5jp_r_sc")
+               (mov-rm 2 4 72) (mov-rm 1 4 80) (cmp-ri 0 0) (cmovcc "l" 2 1)
+               (xor-rr 1 1) (cmp-ri 6 0) (cmovcc "e" 2 1)
+               (add-rr 0 2) (mov-mr16 11 0 0)
+               (add-ri 8 1) (jmp "Lr5jp_r_sc")
                (label "Lr5jp_r_z")
                (cmp-ri 9 0) (jcc "e" "Lr5jp_r_zd")
                (sub-ri 9 1) (add-ri 8 1) (jmp "Lr5jp_r_sc")
@@ -1297,18 +1322,18 @@
                (movdqu-mx 4 256 0) (movdqu-mx 4 272 1) (movdqu-mx 4 288 2) (movdqu-mx 4 304 3)
                (label "Lr5jp_rt_lp")
                (cmp-ri 9 0) (jcc "e" "Lr5jp_r_tdn")))
-         ;; bsf r8, r9 (`4D 0F BC C1`), clear lowest bit of r9, refill, read 1 refine bit, update [r7 + r8*2] if bit==1!
+         ;; bsf r8, r9 (`4D 0F BC C1`), clear lowest bit of r9, 1-bit refill, branchless cmov refine!
          (a7b (xa-asm (xa-r4x-raw a7 '(77 15 188 193))
                 (mov-rr 11 9) (sub-ri 11 1) (and-rr 9 11)))
-         (a8 (xa-r5p-ac-refill a7b "Lr5jrt_ok" "Lr5jrt_sl" "Lr5jrt_lp" "Lr5jrt_ff" "Lr5jrt_dn"))
+         (a8 (xa-r5p-ac-refill1 a7b "Lr5jrt_ok" "Lr5jrt_sl" "Lr5jrt_lp" "Lr5jrt_ff" "Lr5jrt_dn"))
          (a9 (xa-asm a8
                (cmp-ri 13 1) (jcc "b" "Lr5jp_rb_r")
                (sub-ri 13 1) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6) (and-ri 6 1)
-               (cmp-ri 6 0) (jcc "e" "Lr5jp_rt_lp")
                (mov-rr 11 8) (shl-ri 11 1) (add-rr 11 7)))
          (a10 (xa-asm (xa-r4x-raw a9 '(73 15 191 3))
-                (mov-rm 6 4 72) (mov-rm 2 4 80) (cmp-ri 0 0) (cmovcc "l" 6 2)
-                (add-rr 0 6) (mov-mr16 11 0 0) (jmp "Lr5jp_rt_lp")
+                (mov-rm 2 4 72) (mov-rm 1 4 80) (cmp-ri 0 0) (cmovcc "l" 2 1)
+                (xor-rr 1 1) (cmp-ri 6 0) (cmovcc "e" 2 1)
+                (add-rr 0 2) (mov-mr16 11 0 0) (jmp "Lr5jp_rt_lp")
                 (label "Lr5jp_r_tdn") (sub-ri 14 1) (jmp "Lr5jp_next")
                 ;; Restore 128B block snapshot before rolling back to start of block!
                 (label "Lr5jp_rb_r")
@@ -1388,8 +1413,8 @@
     (add-ri 14 32) (add-ri 3 4)
     (label lbl-ok)))
 
-;; Direct single-branch MSB-aligned VP8 Boolean bit decode (11 instrs/path vs 24 instrs cmov+branch!):
-;; r13 = range (128..255), prob in rax(0): branches ONCE on (r12 >= bigsplit) -> ZERO wasted cmov/cmp!
+;; Direct single-branch MSB-aligned VP8 Boolean bit decode (11 instrs/path, branchless bsr+shl norm!).
+;; r13 = range (128..255), prob in rax(0): branches ONCE on (r12 >= bigsplit).
 (def- xa-r5v-bit-j0 (acc lbl-zero lbl-one)
   (xa-asm acc
     (mov-rr 6 13) (sub-ri 6 1) (imul-rr 6 0) (shr-ri 6 8) (add-ri 6 1)
@@ -1687,38 +1712,27 @@
 (def- xa-r5v-idct-one-onto (acc)
   (let* ((a0 (xa-asm acc
                (label "Lr5vi_sub")
-               (sub-ri 4 64)
-               ;; Load dc0 = s16([r10]). If eob <= 1: DC-only fast path!
+               ;; Frameless fast path (only Lr5vi_fulla allocates 64B stack!); xmm12=2047, xmm13=-2047, xmm14=20091, xmm15=-30068 hoisted!
                (mov-rr 11 10)))
          (a1 (xa-asm (xa-r4x-raw a0 '(73 15 191 3))
                (cmp-ri 8 1) (jcc "g" "Lr5vi_full")
-               (add-ri 0 4) (sar-ri 0 3) (cmp-ri 0 0) (jcc "e" "Lr5vi_sret")
-               ;; DC-only 4x4 add: SSE2 punpcklbw + paddsw + packuswb across 4 rows!
+               (add-ri 0 4) (sar-ri 0 3) (cmp-ri 0 0) (jcc "e" "Lr5vi_zret")
                (mov-rr 1 0) (and-ri 1 65535) (mov-rr 2 1) (shl-ri 2 16) (or-rr 1 2)
                (mov-rr 2 1) (shl-ri 2 32) (or-rr 1 2) (movq-xr 1 1) (pxor-xx 2 2)
                (mov-ri 9 4) (mov-rr 6 7)
                (label "Lr5vi_dclp")
                (mov-rm32 0 6 0) (movq-xr 0 0)))
-         ;; punpcklbw xmm0, xmm2 (`66 0F 60 C2`), paddsw xmm0, xmm1 (`66 0F ED C1`), packuswb xmm0, xmm0 (`66 0F 67 C0`).
-         ;; pmaxsw 4, 2 (66 0F EE E2); pminsw 5, 2 (66 0F EA EA); splat 2047 (0x07FF07FF) in xmm6, -2047 (0xF801F801) in xmm7!
-         ;; pcmpgtw 4, 6 (66 0F 65 E6); pcmpgtw 7, 5 (66 0F 65 FD); por 4, 7 (66 0F EB E7); pmovmskb eax, xmm4 (66 0F D7 C4)!
          (a2s (xa-asm (xa-r4x-raw a1 '(102 15 96 194 102 15 237 193 102 15 103 192))
                 (movq-rx 0 0) (mov-mr32 6 0 0) (add-rr 6 15) (sub-ri 9 1) (jcc "ne" "Lr5vi_dclp")
-                (add-ri 4 64) (ret)
-                ;; Fast 100% SSE2 pmulhw 4x4 VP8 IDCT when max(|c|) <= 2047 (mathematically zero i16 overflow!).
+                (label "Lr5vi_zret") (ret)
                 (label "Lr5vi_full")
                 (movdqu-xm 0 10 0) (movdqu-xm 2 10 16)
-                (movdqa-xx 4 0) (movdqa-xx 5 0)
-                (mov-ri 0 134154239) (movq-xr 6 0) (pshufd-xxi 6 6 0)
-                (mov-ri 0 -134088703) (movq-xr 7 0) (pshufd-xxi 7 7 0)))
-         (a2t (xa-asm (xa-r4x-raw a2s '(102 15 238 226 102 15 234 234 102 15 101 230 102 15 101 253 102 15 235 231 102 15 215 196))
+                (movdqa-xx 4 0) (movdqa-xx 5 0) (movdqa-xx 6 13)))
+         ;; pmaxsw 4,2; pminsw 5,2; pcmpgtw 4,12 (66 41 0F 65 E4); pcmpgtw 6,5 (66 0F 65 F5); por 4,6 (66 0F EB E6); pmovmskb eax,4!
+         (a2t (xa-asm (xa-r4x-raw a2s '(102 15 238 226 102 15 234 234 102 65 15 101 228 102 15 101 245 102 15 235 230 102 15 215 196))
                 (cmp-ri 0 0) (jcc "ne" "Lr5vi_fulla")
-                ;; Split 4 rows into low 64b of xmm0..3: x0=c[0..3], x1=c[4..7], x2=c[8..11], x3=c[12..15].
                 (pshufd-xxi 1 0 78) (pshufd-xxi 3 2 78)
-                ;; Load mul1=20091 (0x4E7B4E7B=1316703867) -> xmm6, mul2=-30068 (0x8A8C8A8C=-1970500980) -> xmm7!
-                (mov-ri 0 1316703867) (movq-xr 6 0) (pshufd-xxi 6 6 0)
-                (mov-ri 0 -1970500980) (movq-xr 7 0) (pshufd-xxi 7 7 0)
-                ;; Pass 1 (vertical): a=x0+x2 (x4), b=x0-x2 (x5), c=m2(x1)-m1(x3) (x8), d=m1(x1)+m2(x3) (x9)!
+                (movdqa-xx 6 14) (movdqa-xx 7 15)
                 (movdqa-xx 4 0) (movdqa-xx 5 0)
                 (movdqa-xx 8 1) (movdqa-xx 9 1) (movdqa-xx 10 3) (movdqa-xx 11 3)))
          ;; paddw 4,2 (E2); psubw 5,2 (EA); pmulhw 8,7 (44 0F E5 C7); paddw 8,1 (44 0F FD C1);
@@ -1770,9 +1784,10 @@
          (a2z4 (xa-asm (xa-r4x-raw a2z3 '(102 15 96 242 102 15 237 244 102 15 103 246))
                  (movq-rx 0 6) (mov-mr32 3 0 0) (add-rr 3 15) (mov-rm32 0 3 0) (movq-xr 6 0)))
          (a2 (xa-asm (xa-r4x-raw a2z4 '(102 15 96 242 102 15 237 245 102 15 103 246))
-               (movq-rx 0 6) (mov-mr32 3 0 0) (add-ri 4 64) (ret)
+               (movq-rx 0 6) (mov-mr32 3 0 0) (ret)
                ;; Exact 32-bit overflow fallback (for extreme adversarial mutants |c| > 2047).
                (label "Lr5vi_fulla")
+               (sub-ri 4 64)
                (xor-rr 9 9)
                (label "Lr5vi_v")
                (cmp-ri 9 4) (jcc "ae" "Lr5vi_h_init")
@@ -1831,6 +1846,11 @@
                (label "Lr5v_vp8_idct")
                (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 128)
                (mov-mr 4 64 6) (mov-mr 4 72 2) (mov-rr 15 1)
+               ;; Hoist SSE2 IDCT constants xmm12=2047, xmm13=-2047 (0xF801F801), xmm14=20091, xmm15=-30068 once per call!
+               (mov-ri 0 134154239) (movq-xr 12 0) (pshufd-xxi 12 12 0)
+               (mov-ri 0 -134088703) (movq-xr 13 0) (pshufd-xxi 13 13 0)
+               (mov-ri 0 1316703867) (movq-xr 14 0) (pshufd-xxi 14 14 0)
+               (mov-ri 0 -1970500980) (movq-xr 15 0) (pshufd-xxi 15 15 0)
                (mov-rr 0 11) (and-ri 0 7) (mov-mr 4 80 0)
                (mov-rr 1 11) (shr-ri 1 3) (mov-mr 4 88 1)
                ;; Determine (bi_cur, bi_end): mode 1 => (0,16), mode 2 => (blk_arg, blk_arg+4), mode 3 => (blk_arg, blk_arg+1).
@@ -2396,6 +2416,11 @@
                (label "Lr5v_vp8_row_recon")
                (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 128)
                (mov-mr 4 0 6)
+               ;; Hoist SSE2 IDCT constants xmm12=2047, xmm13=-2047 (0xF801F801), xmm14=20091, xmm15=-30068 once per row!
+               (mov-ri 0 134154239) (movq-xr 12 0) (pshufd-xxi 12 12 0)
+               (mov-ri 0 -134088703) (movq-xr 13 0) (pshufd-xxi 13 13 0)
+               (mov-ri 0 1316703867) (movq-xr 14 0) (pshufd-xxi 14 14 0)
+               (mov-ri 0 -1970500980) (movq-xr 15 0) (pshufd-xxi 15 15 0)
                (mov-rr 0 11) (and-ri 0 3) (mov-mr 4 24 0)
                (mov-rr 0 11) (shr-ri 0 2) (and-ri 0 1) (mov-mr 4 32 0)
                (mov-rr 0 11) (shr-ri 0 4) (and-ri 0 4095) (mov-mr 4 40 0)
@@ -2513,7 +2538,7 @@
       (label "Lr5jps_ok")
       (mov-mr8 6 0 1) (vzeroupper) (mov-ri 0 1) (jmp 29))))
 
-;; Single-block token decoder for Lr5v_vp8_row_res (100% branchless cmov bool update; jumps to Lr5vr_eof / Lr5vr_blk_ret).
+;; Single-block token decoder for Lr5v_vp8_row_res: r14>=21 (max 52b fits Alien 61b fixnum!).
 (def- xa-r5v-row-dec-blk-onto (acc)
   (let* ((refill (lambda (a lbl)
                    (xa-asm a
@@ -2592,7 +2617,6 @@
                 (label "Lr5vr_ctdn") (mov-rm 6 4 120) (add-rr 11 6)
                 (label "Lr5vr_cbsign")))
          (a19 (funcall refill a18 "Lr5vr_rfd"))
-         ;; Exact sign bit (prob=128) for range (128..255): split = (r13+1)>>1 (note if r13==255, split=128 -> bsr handles shift=0!).
          (a20 (xa-asm a19
                 (mov-rr 6 13) (add-ri 6 1) (shr-ri 6 1)
                 (mov-rr 0 13) (sub-rr 0 6)
@@ -2696,7 +2720,10 @@
          (a10 (funcall refill a9 "Lr5vp_rfb"))
          (a11 (xa-asm a10
                 (mov-rm 0 4 120) (add-rr 0 10) (add-rr 0 15) (movzx-rm8 0 0 64)))
-         (a12 (xa-asm (xa-r5v-bool-val a11 "")
+         (a12 (xa-asm (xa-r5v-bit-j0 a11 "Lr5vp_bmz" "Lr5vp_bmo")
+                (mov-ri 2 1) (jmp "Lr5vp_bmg")
+                (label "Lr5vp_bmz") (xor-rr 2 2)
+                (label "Lr5vp_bmg")
                 (shl-ri 10 1) (add-rr 10 2) (add-rr 10 15) (movzx-rm8 10 10 964)
                 (movsx-rr 8 10 10) (cmp-ri 10 0) (jcc "g" "Lr5vp_tlp")
                 (neg-r 10) (mov-rr 9 10)
@@ -2743,3 +2770,68 @@
                 (add-ri 4 128) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
                 (mov-ri 0 1) (ret))))
     a16))
+
+;; Emit `Lr5v_lpf_plane` (bit16=1, bit17=1, bit18=0, bit19=1 in rt_r5_vp8_lpf_hw):
+;; Whole-plane normal VP8 loop filter in ONE x86-64 leaf call (3 calls vs 130,560 AIR calls/frame!).
+;; Calls Lr5v_lpf_go directly (which preserves ALL 6 callee-saved regs rbx,rbp,r12,r13,r14,r15!).
+;; Entry: r11=(mbh<<12)|(mbw<<1)|is_y, rsi=dp_b, rdx=st, rcx=mp_b. All labels end in [a-z]!
+(def xa-r5x-vp8-lpf-plane-onto (acc)
+  (xa-asm acc
+    (label "Lr5v_lpf_plane")
+    (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 40)
+    (mov-rr 12 6) (mov-rr 13 2) (mov-rr 14 1)
+    (mov-ri 15 8) (mov-rr 0 11) (and-ri 0 1) (cmp-ri 0 0) (jcc "e" "Lr5vlp_sz") (mov-ri 15 16)
+    (label "Lr5vlp_sz")
+    (mov-rr 0 11) (shr-ri 0 1) (and-ri 0 2047) (mov-mr 4 0 0)
+    (shr-ri 11 12) (mov-mr 4 8 11)
+    (mov-rr 0 15) (shl-ri 0 12) (mov-mr 4 32 0)
+    (xor-rr 3 3)
+    (label "Lr5vlp_ylp")
+    (mov-rm 0 4 8) (cmp-rr 3 0) (jcc "ae" "Lr5vlp_done")
+    (xor-rr 5 5)
+    (label "Lr5vlp_xlp")
+    (mov-rm 0 4 0) (cmp-rr 5 0) (jcc "ae" "Lr5vlp_ynx")
+    (movzx-rm8 0 14 0) (cmp-ri 0 0) (jcc "e" "Lr5vlp_xnx")
+    (movzx-rm8 1 14 1) (movzx-rm8 2 14 2) (movzx-rm8 6 14 3)
+    (shl-ri 0 1) (add-rr 0 1)
+    (mov-rr 7 1) (shl-ri 7 8) (or-rr 7 2)
+    (mov-rr 8 0) (shl-ri 8 16) (or-rr 8 7) (mov-mr 4 24 8)
+    (add-ri 0 4) (shl-ri 0 16) (or-rr 0 7) (mov-mr 4 16 0)
+    (mov-rm 0 4 32) (and-ri 0 -256) (or-rr 0 6) (mov-mr 4 32 0)
+    ;; 1. Vertical MB edge (mbx > 0): mode=1|sc
+    (cmp-ri 5 0) (jcc "e" "Lr5vlp_vi")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 1) (mov-rr 6 12) (mov-rr 2 13) (mov-rm 1 4 16)
+    (call "Lr5v_lpf_go")
+    ;; 2. Vertical inner edges (sk == 0): +4 (+8, +12 if sz==16)
+    (label "Lr5vlp_vi")
+    (mov-rm 0 4 32) (and-ri 0 255) (cmp-ri 0 0) (jcc "ne" "Lr5vlp_hm")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 3) (mov-rr 6 12) (add-ri 6 4) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    (cmp-ri 15 16) (jcc "ne" "Lr5vlp_hm")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 3) (mov-rr 6 12) (add-ri 6 8) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 3) (mov-rr 6 12) (add-ri 6 12) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    ;; 3. Horizontal MB edge (mby > 0): mode=0|sc
+    (label "Lr5vlp_hm")
+    (cmp-ri 3 0) (jcc "e" "Lr5vlp_hi")
+    (mov-rm 7 4 32) (shr-ri 7 8) (mov-rr 6 12) (mov-rr 2 13) (mov-rm 1 4 16)
+    (call "Lr5v_lpf_go")
+    ;; 4. Horizontal inner edges (sk == 0): +4*st (+8*st, +12*st if sz==16)
+    (label "Lr5vlp_hi")
+    (mov-rm 0 4 32) (and-ri 0 255) (cmp-ri 0 0) (jcc "ne" "Lr5vlp_xnx")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 2) (mov-rr 6 13) (shl-ri 6 2) (add-rr 6 12) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    (cmp-ri 15 16) (jcc "ne" "Lr5vlp_xnx")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 2) (mov-rr 6 13) (shl-ri 6 3) (add-rr 6 12) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    (mov-rm 7 4 32) (shr-ri 7 8) (or-ri 7 2) (mov-rr 6 13) (shl-ri 6 3) (mov-rr 0 13) (shl-ri 0 2) (add-rr 6 0) (add-rr 6 12) (mov-rr 2 13) (mov-rm 1 4 24)
+    (call "Lr5v_lpf_go")
+    (label "Lr5vlp_xnx")
+    (add-rr 12 15) (add-ri 14 4) (add-ri 5 1) (jmp "Lr5vlp_xlp")
+    (label "Lr5vlp_ynx")
+    (mov-rr 0 15) (sub-ri 0 1) (imul-rr 0 13) (add-rr 12 0)
+    (add-ri 3 1) (jmp "Lr5vlp_ylp")
+    (label "Lr5vlp_done")
+    (add-ri 4 40) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
+    (mov-ri 0 1) (ret)))

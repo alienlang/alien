@@ -2947,21 +2947,41 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                         "if",
                         ["==", "is_opt", 0],
                         [
-                            "progn",
-                            ["set!", "k", 0],
+                            "if",
+                            ["<", "plen", 14336],
+                            ["set!", "ok", 0],
                             [
-                                "while",
-                                ["<", "k", 1024],
+                                "progn",
+                                ["set!", "k", 0],
                                 [
-                                    "if",
+                                    "while",
+                                    ["<", "k", 1024],
                                     [
-                                        "u>",
-                                        ["shr", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 2048, ["shl", "k", 2]]]], 16],
-                                        16
+                                        "if",
+                                        [
+                                            "u>",
+                                            ["shr", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 2048, ["shl", "k", 2]]]], 16],
+                                            16
+                                        ],
+                                        ["set!", "ok", 0]
                                     ],
-                                    ["set!", "ok", 0]
+                                    ["set!", "k", ["+", "k", 1]]
                                 ],
-                                ["set!", "k", ["+", "k", 1]]
+                                ["set!", "k", 0],
+                                [
+                                    "while",
+                                    ["<", "k", 2048],
+                                    [
+                                        "if",
+                                        [
+                                            "u>",
+                                            ["shr", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 6144, ["shl", "k", 2]]]], 16],
+                                            10
+                                        ],
+                                        ["set!", "ok", 0]
+                                    ],
+                                    ["set!", "k", ["+", "k", 1]]
+                                ]
                             ]
                         ]
                     ],
@@ -3124,7 +3144,7 @@ private func xaAirRtW1r5JpegDecExtRoutine() -> Any? {
                             ["u>", "st_off", "dlen"],
                             ["u<", ["-", "dlen", "st_off"], 64],
                             ["<", "st_off", ["*", "pw", 24]],
-                            ["<", "plen", 18944]
+                            ["<", "plen", 19456]
                         ],
                         ["tailcall", "rt_prim_oob_val"]
                     ],
@@ -3166,11 +3186,21 @@ private func xaAirRtW1r5JpegDecExtRoutine() -> Any? {
                         ["store", "i64", ["i64->ptr", "dp"], ["+", "st_off", 56], 0],
                         [
                             "while",
-                            ["<", "k", 64],
+                            ["<", "k", 128],
                             [
-                                "if",
-                                [">", ["zext", "i64", ["load", "i8", ["i64->ptr", "pp"], ["+", 16640, "k"]]], 63],
-                                ["set!", "ok", 0]
+                                "let",
+                                [
+                                    [
+                                        "bo",
+                                        "i64",
+                                        [
+                                            "and",
+                                            ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 16384, ["shl", "k", 2]]]],
+                                            65535
+                                        ]
+                                    ]
+                                ],
+                                ["if", ["or", [">", "bo", 126], ["!=", ["and", "bo", 1], 0]], ["set!", "ok", 0]]
                             ],
                             ["set!", "k", ["+", "k", 1]]
                         ],
@@ -4429,7 +4459,7 @@ private func xaAirRtW1r5JpegProgExtRoutine() -> Any? {
     ]
 }
 
-/// Whole-plane normal VP8 loop filter helper (flt=20 mode=7): 1 call for Y, 1 for U, 1 for V (replaces 130,560 Alien calls!).
+/// Whole-plane (rb==0) or single-row sliding-window (rb==1 no-top, rb==2 has-top at slot 1) normal VP8 loop filter (flt=20 mode=7).
 private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
     return [
         "routine",
@@ -4440,6 +4470,7 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
             ["raw", "val"],
             ["mbw", "i64"],
             ["mbh", "i64"],
+            ["rb", "i64"],
             ["affine", "i64"]
         ],
         "->",
@@ -4464,22 +4495,26 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                     ["sb", "i64", ["tc-load", "sandbox"]],
                     ["sz", "i64", ["if", ["!=", "is_y", 0], 16, 8]],
                     ["st", "i64", ["*", "mbw", "sz"]],
-                    ["s4", "i64", ["shl", "st", 2]]
+                    ["s4", "i64", ["shl", "st", 2]],
+                    ["sl_mode", "i64", ["if", ["!=", "rb", 0], 1, 0]],
+                    ["rows", "i64", ["if", ["!=", "sl_mode", 0], 1, "mbh"]],
+                    ["need_rows", "i64", ["if", ["!=", "sl_mode", 0], 2, "mbh"]]
                 ],
                 [
                     "if",
                     [
                         "or",
+                        ["u>", "rb", 2],
                         ["<", "mbw", 1],
                         ["u>", "mbw", 1024],
-                        ["<", "mbh", 1],
-                        ["u>", "mbh", 1024],
-                        ["u>", ["shl", ["*", "mbw", "mbh"], 2], "rlen"],
-                        ["u>", ["*", ["*", "mbh", "sz"], "st"], "dlen"]
+                        ["<", "rows", 1],
+                        ["u>", "rows", 1024],
+                        ["u>", ["shl", ["*", "mbw", "rows"], 2], "rlen"],
+                        ["u>", ["*", ["*", "need_rows", "sz"], "st"], "dlen"]
                     ],
                     ["tailcall", "rt_prim_oob_val"]
                 ],
-                ["if", ["==", "sb", 2], ["call-void", "rt_w1d_sb_charge", ["+", 1, ["*", "mbw", "mbh"]]]],
+                ["if", ["==", "sb", 2], ["call-void", "rt_w1d_sb_charge", ["+", 1, ["*", "mbw", "rows"]]]],
                 [
                     "let*",
                     [
@@ -4535,13 +4570,55 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                         ]
                     ],
                     [
+                        "if",
+                        ["and", ["==", "sl_mode", 0], ["!=", "use_hw", 0]],
+                        [
+                            "impl",
+                            ["wasm32", ["progn"]],
+                            ["windows", ["progn"]],
+                            ["aarch64", ["progn"]],
+                            [
+                                "portable",
+                                [
+                                    "let",
+                                    [
+                                        [
+                                            "cmd",
+                                            "i64",
+                                            [
+                                                "or",
+                                                720896,
+                                                [
+                                                    "or",
+                                                    ["shl", ["if", ["!=", "is_y", 0], 1, 0], 20],
+                                                    ["or", ["shl", "mbw", 21], ["shl", "mbh", 32]]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ["call-void", "rt_r5_vp8_lpf_hw", "cmd", "dp_b", "st", "mp_b"],
+                                    ["ret", "out"]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
                         "while",
-                        ["<", "mby", "mbh"],
+                        ["<", "mby", "rows"],
                         [
                             "let",
                             [
                                 ["mbx", "i64", 0],
-                                ["row_p", "i64", ["+", "dp_b", ["*", ["*", "mby", "sz"], "st"]]],
+                                [
+                                    "row_p",
+                                    "i64",
+                                    ["+", "dp_b", ["*", ["*", ["if", ["!=", "sl_mode", 0], 1, "mby"], "sz"], "st"]]
+                                ],
+                                [
+                                    "do_top",
+                                    "i64",
+                                    ["if", ["!=", "sl_mode", 0], ["if", ["==", "rb", 2], 1, 0], ["if", [">", "mby", 0], 1, 0]]
+                                ],
                                 ["hm", "i64", ["shl", "use_hw", 12]],
                                 ["sc", "i64", ["shl", "sz", 4]]
                             ],
@@ -4597,7 +4674,7 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                                                     ],
                                                     [
                                                         "if",
-                                                        [">", "mby", 0],
+                                                        ["!=", "do_top", 0],
                                                         ["call-void", "rt_r5_vp8_lpf_hw", ["or", "hm", ["or", 0, "sc"]], "p", "st", "mb_blh"]
                                                     ],
                                                     [
@@ -4659,7 +4736,7 @@ private func xaAirRtW1r5Vp8LpfPlaneRoutine() -> Any? {
                                                             ]
                                                         ]
                                                     ],
-                                                    ["if", [">", "mby", 0], ["call-void", "rt_w1r5_vp8_lpf_sw", 0, "p", "st", "sz", "mb_blh"]],
+                                                    ["if", ["!=", "do_top", 0], ["call-void", "rt_w1r5_vp8_lpf_sw", 0, "p", "st", "sz", "mb_blh"]],
                                                     [
                                                         "if",
                                                         ["==", "sk", 0],
@@ -4934,7 +5011,7 @@ private func xaAirRtW1r5Vp8ExtRoutine() -> Any? {
                 [
                     "if",
                     ["==", "mode", 7],
-                    ["tailcall", "rt_w1r5_vp8_lpf_plane", "dst", "doff", "raw", "roff", "poff", "affine"]
+                    ["tailcall", "rt_w1r5_vp8_lpf_plane", "dst", "doff", "raw", "roff", "poff", "rb", "affine"]
                 ],
                 [
                     "if",
