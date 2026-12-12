@@ -2636,12 +2636,15 @@ func xaAirOptR496Selftest() -> Any? {
         xaAirOptR496InstLenofOkP([p1Blk], 0, 1, xaAirFnValtbl(fPw), "vj1") != nil &&
         vrPw != nil &&
         vrPw.0 != nil)
-    return xaAirOptLicmStFails(
-        [
-            xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-            xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        nil
+    return append(
+        xaAirOptLicmStFails(
+            [
+                xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+                xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+            ],
+            nil
+        ),
+        xaAirOptLC3Selftest()
     )
 }
 

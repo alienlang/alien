@@ -3121,12 +3121,15 @@ function xaAirOptR496Selftest() {
       )
       : null
   );
-  return xaAirOptLicmStFails(
-    [
-      xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-      xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
-    ],
-    null
+  return append(
+    xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+        xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+      ],
+      null
+    ),
+    xaAirOptLC3Selftest()
   );
 }
 
