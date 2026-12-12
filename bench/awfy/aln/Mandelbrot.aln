@@ -1,0 +1,78 @@
+;; Are We Fast Yet: Mandelbrot (faithful port of smarr/are-we-fast-yet)
+
+(def- mandel-iter ((zrzr f64) (zi f64) (zizi f64) (cr f64) (ci f64) (z i64)) -> i64
+  (if (fx>= z 50)
+    0
+    (let* ((zr (f64+ (f64- zrzr zizi) cr))
+           (nzi (f64+ (f64* (f64* 2.0 zr) zi) ci))
+           (nzrzr (f64* zr zr))
+           (nzizi (f64* nzi nzi)))
+      (if (f64> (f64+ nzrzr nzizi) 4.0)
+        1
+        (mandel-iter nzrzr nzi nzizi cr ci (fx+ z 1))))))
+
+(def- mandel-x ((x i64) (size i64) (szf f64) (ci f64) (sum i64) (byte-acc i64) (bit-num i64)) -> (values i64 i64 i64)
+  (if (fx>= x size)
+    (values sum byte-acc bit-num)
+    (let* ((cr (f64- (f64/ (f64* 2.0 (f64 x)) szf) 1.5))
+           (esc (mandel-iter 0.0 0.0 0.0 cr ci 0))
+           (ba (fx+ (fxshl byte-acc 1) esc))
+           (bn (fx+ bit-num 1)))
+      (cond
+        ((fx= bn 8)
+         (mandel-x (fx+ x 1) size szf ci (fx+ sum ba) 0 0))
+        ((fx= x (fx- size 1))
+         (mandel-x (fx+ x 1) size szf ci (fx+ sum (fxshl ba (fx- 8 bn))) 0 0))
+        (t
+         (mandel-x (fx+ x 1) size szf ci sum ba bn))))))
+
+(def- mandel-y ((y i64) (size i64) (szf f64) (sum i64) (byte-acc i64) (bit-num i64)) -> i64
+  (if (fx>= y size)
+    sum
+    (let ((ci (f64- (f64/ (f64* 2.0 (f64 y)) szf) 1.0)))
+      (bind (s2 ba2 bn2) (mandel-x 0 size szf ci sum byte-acc bit-num)
+        (mandel-y (fx+ y 1) size szf s2 ba2 bn2)))))
+
+(def- verify-mandel ((res i64) (size i64)) -> bool
+  (cond
+    ((fx= size 500) (fx= res 3233055))
+    ((fx= size 750) (fx= res 7201862))
+    ((fx= size 1000) (fx= res 12761391))
+    ((fx= size 1) (fx= res 128))
+    (t t)))
+
+(def- run-inner ((size i64)) -> bool
+  (let* ((szf (f64 size))
+         (res (mandel-y 0 size szf 0 0 0)))
+    (verify-mandel res size)))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner inner))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 500)))
+    (let* ((_w1 (run-inner inner)) (_w2 (run-inner inner)) (_w3 (run-inner inner)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT Mandelbrot median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))
