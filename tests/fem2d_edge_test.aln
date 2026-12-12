@@ -109,11 +109,29 @@
          (res (ok (s/fem-solve-pcg (car sys) (cdr sys) 'jacobi 1.0e-8 2000))))
     (fx= (sp/solveresult-status res) 0)))
 
+;; Verifies fem-solve-pcg converges on extreme-scale RHS (1e-160 and 1e+200) via exact power-of-two rescaling.
+(def- extreme-pcg-scale-ok? () -> bool
+  (let* ((rows (i64-vec-from-list (list 0 0 1 1 1 2 2)))
+         (cols (i64-vec-from-list (list 0 1 0 1 2 1 2)))
+         (vals (f64-vec-from-list (list 4.0 -1.0 -1.0 4.0 -1.0 -1.0 4.0)))
+         (a (ok (sp/csr-from-coo 3 3 rows cols vals)))
+         (b1 (f64-vec-from-list (list 1.0e-160 2.0e-160 3.0e-160)))
+         (b2 (f64-vec-from-list (list 1.0e200 2.0e200 3.0e200))))
+    (match (s/fem-solve-pcg a b1 'jacobi 1.0e-12 200)
+      ((r/Err _) nil)
+      ((r/Ok r1)
+       (match (s/fem-solve-pcg a b2 'jacobi 1.0e-12 200)
+         ((r/Err _) nil)
+         ((r/Ok r2)
+          (and (fx= (sp/solveresult-status r1) 0) (fx= (sp/solveresult-status r2) 0)
+               (m/fem-finite-vector-p (sp/solveresult-x r1)) (m/fem-finite-vector-p (sp/solveresult-x r2))
+               (f64< (sp/solveresult-residual r1) 1.0e-170) (f64< (sp/solveresult-residual r2) 1.0e190))))))))
+
 ;; Runs the zero-capability regression and reports a marker only on completion of all trials.
 (def main () -> str
   (let* ((lim (m/fem-limits)) (mesh (ok (m/fem-mesh-rect 1 1 0.0 0.0 1.0 1.0 lim)))
          (bc (list (f/Dirichlet 1 f/fem-zero))) (sys (ok (a/fem-assemble-poisson mesh lim f/fem-one bc)))
          (v (make-fixture mesh lim sys (f64-vec-make (m/fem-node-count mesh) 0.0) bc)))
-    (if (and (structural mesh lim sys) (wasm-sym-stack lim) (fuzz v 0 1771))
+    (if (and (structural mesh lim sys) (wasm-sym-stack lim) (extreme-pcg-scale-ok?) (fuzz v 0 1771))
       "FEM2D_EDGE_OK TRIALS=64000 RAISES=0"
       (error "FEM edge regression"))))
