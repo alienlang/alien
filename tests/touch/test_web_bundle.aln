@@ -428,8 +428,6 @@
             "flagged regex /a/g must still permit safe local const folding"))
     0))
 
-;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
-;; multi-line template literal preservation, and fail-closed validation.
 ;; Repeats piece k times into sb.
 (def- rep-sb ((piece str) (k i64) (sb !strbuf)) -> str
   (if (<= k 0) (strbuf-to-str sb) (rep-sb piece (- k 1) (strbuf-push-str! sb piece))))
@@ -444,6 +442,62 @@
     (need (= nest-end (len nest)) "4000 nested template literals must scan to exact end")
     t))
 
+;; Build n sequential `${0}` interpolations inside one template literal (Wasm32 --wasm-no-tail-call stack test).
+(def- make-seq-tmpl ((n i64) (sb !strbuf)) -> str
+  (if (<= n 0)
+    (strbuf-to-str (strbuf-push-str! sb "`"))
+    (make-seq-tmpl (fx- n 1) (strbuf-push-str! sb "${0}"))))
+
+;; Build d-deep nested `` `${`${...}`}` `` template literals (stack-safety test).
+(def- make-nested-tmpl ((d i64) (pre !strbuf) (suf !strbuf)) -> str
+  (if (<= d 0)
+    (cat (strbuf-to-str pre) "0" (strbuf-to-str suf))
+    (make-nested-tmpl (fx- d 1) (strbuf-push-str! pre "`${") (strbuf-push-str! suf "}`"))))
+
+;; Regression checks for unified template scanner (regex-vs-div, deep nesting, sequential interpolations)
+;; and block-comment token-hazard guards (\u escapes, non-ASCII identifiers, numeric member dots).
+(def- test-template-and-hazard-regressions () -> i64
+  (let* ((re-src
+           (cat "const t1 = `${(() => { if (1) /`/; return 1; })()}`;\n"
+                "import { AlienWebHost as R1 } from \"./am_web_host.mjs\";\n"
+                "const t2 = `${ {a: 1} / 2 /* ` */ }`;\n"
+                "const t2b = \"`}`\" + `https://example.com`;\n"
+                "import { AlienWebHost as R2 } from \"./am_web_host.mjs\";\n"
+                "const t3 = `${ this.#in / 2 /* ` */ }`;\n"
+                "import { AlienWebHost as R3 } from \"./am_web_host.mjs\";\n"
+                "const t4 = `${ function(){}/2 /* ` */ }`;\n"
+                "import { AlienWebHost as R4 } from \"./am_web_host.mjs\";\n"))
+         (re-out (wb/rewrite-core-imports re-src))
+         (haz-src
+           (cat "function f(\\u0078){return/*c*/\\u0078;}\n"
+                "const/*c*/" (bytes-byte 206) (bytes-byte 177) "=1/*c*/.toString();\n"))
+         (haz-out (wb/minify-glue-js haz-src))
+         (seq-src (cat "const s=" (make-seq-tmpl 2000 (strbuf-push-str! (strbuf-new 8192) "`"))
+                       ";\nimport { AlienWebHost as S1 } from \"./am_web_host.mjs\";\n"))
+         (seq-out (wb/rewrite-core-imports seq-src))
+         (nest-src (cat "const n=" (make-nested-tmpl 500 (strbuf-new 2048) (strbuf-new 2048))
+                        ";\nimport { AlienWebHost as N1 } from \"./am_web_host.mjs\";\n"))
+         (nest-out (wb/rewrite-core-imports nest-src)))
+    (need (and (s/contains re-out "{AlienWebHost as R1}from \"./alien_touch_web.mjs\"")
+               (s/contains re-out "{AlienWebHost as R2}from \"./alien_touch_web.mjs\"")
+               (s/contains re-out "{AlienWebHost as R3}from \"./alien_touch_web.mjs\"")
+               (s/contains re-out "{AlienWebHost as R4}from \"./alien_touch_web.mjs\"")
+               (s/contains re-out "`https://example.com`")
+               (not (s/contains re-out "am_web_host.mjs")))
+          (cat "template ${...} regex-vs-div parity failed: got " re-out))
+    (need (and (s/contains haz-out "return \\u0078;")
+               (s/contains haz-out (cat "const " (bytes-byte 206) (bytes-byte 177) "=1 .toString();")))
+          (cat "block-comment token-hazard guard failed: got " haz-out))
+    (need (and (s/contains seq-out "{AlienWebHost as S1}from \"./alien_touch_web.mjs\"")
+               (not (s/contains seq-out "am_web_host.mjs")))
+          "2000 sequential template interpolations must scan in O(1) stack and rewrite imports")
+    (need (and (s/contains nest-out "{AlienWebHost as N1}from \"./alien_touch_web.mjs\"")
+               (not (s/contains nest-out "am_web_host.mjs")))
+          "500-deep nested template literals must scan in O(1) stack and rewrite imports")
+    0))
+
+;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
+;; multi-line template literal preservation, and fail-closed validation.
 (def xa-cli-main () -> i64 (!io)
   (let* ((proto "// protocol constants\nexport const MAGIC = 42;\nexport const NEG = -7;\nexport const UNUSED_CONST = 999;\nexport const X = 1, Y = (a, b) => a + b;\nexport function initHelper() { return MAGIC; }\nexport const INIT_VAL = initHelper();\nexport function usedFn(v) { return v === MAGIC; }\nexport function deadFn() { return UNUSED_CONST; }\n")
          (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\nexport const check = (v) => AM.usedFn(v) ? (AM.MAGIC - AM.NEG) : 0;\n")
@@ -789,5 +843,6 @@
     (test-pure-str-helpers)
     (test-w24b-bundler)
     (test-r536-template-stack)
+    (test-template-and-hazard-regressions)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
     0))

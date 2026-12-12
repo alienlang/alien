@@ -128,14 +128,16 @@
          (m (put m "leaves" nil)))
     m))
 
-;; Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+;; Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 (def xav-parse-pos-int-loop ((s str) (i i64) (n i64) (acc i64))
-  (if (fx>= i n)
-    acc
-    (let ((c (at s i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (xav-parse-pos-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
-        nil))))
+  (cond
+    ((fx> acc 16) nil)
+    ((fx>= i n) acc)
+    (t
+     (let ((c (at s i)))
+       (if (and (fx>= c 48) (fx<= c 57))
+         (xav-parse-pos-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+         nil)))))
 
 ;; Map a supported hosted or freestanding `--target` triple string to `(arch . fs-target-p)`, or nil when unknown.
 (def xav-parse-target-triple ((s str)) -> (? (pair str bool))
