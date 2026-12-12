@@ -227,18 +227,51 @@
       (if (check (and (not (f64< ess 1.0)) (not (f64> ess 4000.0))) "invalid Kitagawa ESS")
         (kit-score (cdr xs) truth (fx+ i 1) (f64+ s (f64* d d)) (cat digest (strbuf-to-str (append-f! (strbuf-new 40) v 0))))
         (cons s digest)))))
+;; Loop helper for batch 1-D pf-f parity test.
+(def- pf-f-b-loop ((t0 int) (i i64) (nc i64) (x f64-vec) (z f64-vec) (out !f64-vec)) -> f64-vec
+  (if (fx>= i nc) out
+    (let ((v (pf-f t0 (f64-vec-from-list (list (fv x i))) (f64-vec-from-list (list (fv z i))))))
+      (pf-f-b-loop t0 (fx+ i 1) nc x z (f64-vec-set out i (fv v 0))))))
+;; Batch adapter for 1-D pf-f used to verify bit-exact parity of nfilt-pf-run-batch against nfilt-pf-run.
+(def- pf-f-b ((t0 int) (nc i64) (x f64-vec) (z f64-vec)) -> f64-vec
+  (pf-f-b-loop t0 0 nc x z (f64-vec-make nc 0.0)))
+;; Loop helper for batch 1-D pf-h parity test.
+(def- pf-h-b-loop ((t0 int) (i i64) (nc i64) (x f64-vec) (y f64-vec) (out !f64-vec)) -> f64-vec
+  (if (fx>= i nc) out
+    (pf-h-b-loop t0 (fx+ i 1) nc x y (f64-vec-set out i (pf-h t0 (f64-vec-from-list (list (fv x i))) y)))))
+;; Batch adapter for 1-D pf-h used to verify bit-exact parity of nfilt-pf-run-batch against nfilt-pf-run.
+(def- pf-h-b ((t0 int) (nc i64) (x f64-vec) (y f64-vec)) -> f64-vec
+  (pf-h-b-loop t0 0 nc x y (f64-vec-make nc 0.0)))
+;; Verifies nfilt-pf-run-batch matches nfilt-pf-run bit-for-bit on systematic + stratified + regularized runs and rejects malformed callbacks.
+(def- check-batch-pf ((b0 pf/NfiltPfState) (y f64-vec) (o pf/NfiltPfOptions) (ref pf/NfiltPfRun) (lim g/NfiltLimits)) -> bool
+  (let* ((br (ok (pf/nfilt-pf-run-batch b0 y 1 pf-f-b pf-h-b o lim)))
+         (o-reg (ok (pf/nfilt-pf-options 1 0.8 0.15)))
+         (r-reg (ok (pf/nfilt-pf-run b0 y 1 pf-f pf-h o-reg lim)))
+         (b-reg (ok (pf/nfilt-pf-run-batch b0 y 1 pf-f-b pf-h-b o-reg lim)))
+         (bad-len (pf/nfilt-pf-run-batch b0 y 1 (lambda ((_t int) (_nc i64) (_x f64-vec) (_z f64-vec)) -> f64-vec (f64-vec-make 0 0.0)) pf-h-b o lim))
+         (bad-nan (pf/nfilt-pf-run-batch b0 y 1 (lambda ((_t int) (nc i64) (_x f64-vec) (_z f64-vec)) -> f64-vec (f64-vec-make nc (f64/ 0.0 0.0))) pf-h-b o lim))
+         (bad-ell (pf/nfilt-pf-run-batch b0 y 1 pf-f-b (lambda ((_t int) (nc i64) (_x f64-vec) (_y f64-vec)) -> f64-vec (f64-vec-make nc (f64/ 1.0 0.0))) o lim)))
+    (and (check (equal (at br 1) (at ref 1)) "nfilt-pf-run-batch systematic rows mismatch")
+         (check (f64= (at br 2) (at ref 2)) "nfilt-pf-run-batch systematic evidence mismatch")
+         (check (equal (at b-reg 1) (at r-reg 1)) "nfilt-pf-run-batch stratified/reg rows mismatch")
+         (check (f64= (at b-reg 2) (at r-reg 2)) "nfilt-pf-run-batch stratified/reg evidence mismatch")
+         (check (match bad-len ((r/Err _) t) ((r/Ok _) nil)) "nfilt-pf-run-batch must reject bad transition length")
+         (check (match bad-nan ((r/Err _) t) ((r/Ok _) nil)) "nfilt-pf-run-batch must reject NaN transition output")
+         (check (match bad-ell ((r/Err _) t) ((r/Ok _) nil)) "nfilt-pf-run-batch must reject +Inf log-likelihood"))))
 ;; Exercises deterministic stratified resampling as well as nonlinear multimodal inference.
 (def- particles ((lim g/NfiltLimits)) -> str
   (let* ((p (ok (g/nfilt-state (f64-vec-make 1 0.0) (iid 1 1.0) lim)))
          (b0 (ok (pf/nfilt-pf-gaussian 4000 p 258 lim))) (o (ok (pf/nfilt-pf-options 0 0.55 0.0)))
          (y (f64-vec-from-list (list 0.21 -0.1 0.32 0.07 -0.18 0.2)))
-         (run (ok (pf/nfilt-pf-run b0 y 1 pf-f pf-h o lim))) (e (pf-reference (at run 1) y 0 0.0 1.0 0.0 0.0 ""))
+         (run (ok (pf/nfilt-pf-run b0 y 1 pf-f pf-h o lim)))
+         (bp-ok (check-batch-pf b0 y o run lim))
+         (e (pf-reference (at run 1) y 0 0.0 1.0 0.0 0.0 ""))
          (ev (abs-f (f64- (at run 2) (at e 0)))) (kit (kit-data! (f64-vec-make 1 0.0) (rng/make-proprng 0 693) 0
                     (f64-vec-make 48 0.0) (f64-vec-make 48 0.0)))
          (o1 (ok (pf/nfilt-pf-options 1 0.65 0.0))) (t0 (ok (pf/nfilt-pf-run b0 (car kit) 1 kit-f kit-h o1 lim)))
          (d (kit-score (at t0 1) (cdr kit) 0 0.0 "")))
-    (if (check (and (f64< ev 0.05) (f64< (at e 1) 0.05) (f64< (car d) 9.0))
-          (cat "PF oracle error " (str (list (at e 1) ev (car d)))))
+    (if (and bp-ok (check (and (f64< ev 0.05) (f64< (at e 1) 0.05) (f64< (car d) 9.0))
+          (cat "PF oracle error " (str (list (at e 1) ev (car d))))))
       (cat "pf=" (str (list (at e 1) ev (car d))) ";sha=" (hash/sha256-hex (cat (at e 2) (cdr d)))) "")))
 
 ;; Cartesian position measurement for the maneuvering IMM fixture.
